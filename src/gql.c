@@ -28,12 +28,15 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
 
 #else
 
-/* GQL (ISO/IEC 39075:2024) linear queries, compiled into the SQL/PGQ
+/* GQL (ISO/IEC 39075:2024) queries, compiled into the SQL/PGQ
  * GRAPH_TABLE that runs them:
  *
  *   [USE graph] MATCH [ANY [SHORTEST]] path [, path ...] [WHERE condition]
- *   RETURN [DISTINCT] item [AS name], ... [GROUP BY ...] [ORDER BY ...]
+ *   [MATCH ... | OPTIONAL MATCH path [WHERE condition] | FILTER condition
+ *    | LET name = value, ...] ...
+ *   RETURN [DISTINCT] item [AS name], ... | * [GROUP BY ...] [ORDER BY ...]
  *   [OFFSET | SKIP n] [LIMIT n]
+ *   [UNION | EXCEPT | INTERSECT [ALL | DISTINCT] | OTHERWISE query ...]
  *
  * A path is (v[:label | IS label] [{prop: value, ...}] [WHERE ...])
  * joined by -[e:label]->, <-[e:label]-, -[e:label]- or ->, <-, -, an edge
@@ -41,10 +44,11 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
  * definition; anonymous elements are named; a property map and a
  * vertex's WHERE become filters, inline when GRAPH_TABLE takes them and
  * in the outer WHERE otherwise; several paths are joined on the keys of
- * the variables they share. RETURN of a bare element variable gives its
- * key. Both languages so run through the same graph matching, privileges
- * and row policies. Without USE the database's only property graph is
- * read. db_gql_rewrite leaves other statements alone (out NULL). */
+ * the variables they share, an OPTIONAL MATCH's path left joined. RETURN
+ * of a bare element variable gives its key. Both languages so run through
+ * the same graph matching, privileges and row policies. Without USE the
+ * database's only property graph is read. db_gql_rewrite leaves other
+ * statements alone (out NULL). */
 
 enum { T_END, T_IDENT, T_QIDENT, T_STRING, T_NUMBER, T_PARAM, T_PUNCT };
 
@@ -92,7 +96,22 @@ typedef struct elem {
 typedef struct path {
     size_t first, count;          /* Elements first .. first + count. */
     size_t prefix_at, prefix_end; /* ANY [SHORTEST] tokens. */
+    int optional;                 /* OPTIONAL MATCH: left joined, its WHERE in the join's ON. */
+    size_t where_at, where_end;
 } path_t;
+
+typedef struct range {
+    size_t at, end;
+} range_t;
+
+#define GQL_WHERES 16
+#define GQL_LETS 16
+
+/* LET name = value: the value's tokens, written wherever the name is read. */
+typedef struct let {
+    char name[64];
+    size_t at, end;
+} let_t;
 
 typedef struct column {
     char var[64], name[64];       /* Property, or the key for a bare variable. */
@@ -152,6 +171,10 @@ typedef struct gql {
     fresh_t fresh[GQL_FRESH];
     size_t nfresh;
     size_t computed;              /* The binding's "gql xN" columns. */
+    range_t wheres[GQL_WHERES];   /* MATCH's WHERE and FILTER conditions, all of them hold. */
+    size_t nwhere;
+    let_t lets[GQL_LETS];
+    size_t nlet;
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -388,17 +411,36 @@ static void column_name(const gql_t *g, out_t *o, size_t c)
     put(o, text);
 }
 
+static const let_t *find_let(const gql_t *g, const char *name)
+{
+    size_t i;
+    for (i = 0; i < g->nlet; i++)
+        if (!strcmp(g->lets[i].name, name)) return &g->lets[i];
+    return NULL;
+}
+
 /* Variables of the pattern in an expression: var.prop reads a column,
- * a bare element variable its key. Other text is copied as written. */
+ * a bare element variable its key, a LET name its value. Other text is
+ * copied as written. */
 static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
 {
     size_t t, c;
     char var[64], prop[64];
     elem_t *e;
+    const let_t *l;
     db_status_t status;
     for (t = from; t < to; t++) {
         if (t > from) put_n(o, g->sql + g->toks[t - 1].at + g->toks[t - 1].len,
                             g->toks[t].at - g->toks[t - 1].at - g->toks[t - 1].len);
+        if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            !find_var(g, var) && (l = find_let(g, var)) != NULL && !(t > from && is_punct(g, t - 1, ".")) &&
+            !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) {
+            put(o, "(");
+            status = put_expr(g, o, l->at, l->end);
+            if (status != DB_OK) return status;
+            put(o, ")");
+            continue;
+        }
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
             (e = find_var(g, var)) != NULL && !(t > from && is_punct(g, t - 1, "."))) {
             if (t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)) {
@@ -771,7 +813,8 @@ static size_t clause_end(const gql_t *g, size_t t)
 {
     static const char *const stops[] = {"where", "return", "group", "order", "offset", "skip", "limit",
                                         "match", "optional", "next", "let", "filter", "union", "insert",
-                                        "set", "remove", "delete", "detach", "nodetach"};
+                                        "set", "remove", "delete", "detach", "nodetach", "except",
+                                        "intersect", "otherwise"};
     size_t k;
     while (g->toks[t].kind != T_END && !is_punct(g, t, ";")) {
         if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) { t = skip_group(g, t); continue; }
@@ -782,36 +825,45 @@ static size_t clause_end(const gql_t *g, size_t t)
     return t;
 }
 
-typedef struct range {
-    size_t at, end;
-} range_t;
-
 /* " FROM" the paths' GRAPH_TABLEs, joined on the keys of the variables
- * they share, and " WHERE" the condition and the filters moved out of
- * the patterns; the columns that extra's token ranges read are made
- * first, since FROM names them all. */
-static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_end, const range_t *extra,
-                              size_t nextra)
+ * they share, and " WHERE" the conditions and the filters moved out of
+ * the patterns. An OPTIONAL MATCH's path is left joined: its WHERE and
+ * its moved filters go in the join's ON, so the rows before it stay. The
+ * columns that extra's token ranges read are made first, since FROM
+ * names them all. */
+static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t nextra)
 {
     size_t i;
     int any_where;
     db_status_t status;
-    out_t from, cond;
-    /* The outer condition: WHERE, moved filters, and the keys shared by
-     * paths, read before FROM is written so its columns exist. */
+    out_t from, cond, on[GQL_PATHS];
+    /* The outer condition: the WHEREs and FILTERs, moved filters, and the
+     * keys shared by paths, read before FROM is written so its columns
+     * exist. */
     memset(&cond, 0, sizeof(cond));
     cond.db = g->db;
+    memset(on, 0, sizeof(on));
+    for (i = 0; i < GQL_PATHS; i++) on[i].db = g->db;
     any_where = 0;
-    if (where_at) {
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < g->nwhere; i++) {
+        if (any_where++) put(&cond, " AND ");
         put(&cond, "(");
-        status = put_expr(g, &cond, where_at, where_end);
+        status = put_expr(g, &cond, g->wheres[i].at, g->wheres[i].end);
         put(&cond, ")");
-        any_where = 1;
-    } else status = DB_OK;
+    }
+    for (i = 0; status == DB_OK && i < g->npath; i++) {
+        if (!g->paths[i].optional || !g->paths[i].where_end) continue;
+        put(&on[i], " AND (");
+        status = put_expr(g, &on[i], g->paths[i].where_at, g->paths[i].where_end);
+        put(&on[i], ")");
+    }
     for (i = 0; status == DB_OK && i < g->nelem; i++) {
         elem_t *e;
+        out_t *to;
         size_t c, k;
         e = &g->elems[i];
+        to = g->paths[e->path].optional ? &on[e->path] : &cond;
         /* The inline choice is made as paths are written: decide it now. */
         e->inline_pair = !e->edge && e->pairs && single_value(g, e->pair_value[0]) &&
                          (!e->where_end || e->pair_value[0] < e->where_at) ? 0 : -1;
@@ -819,24 +871,31 @@ static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_
         for (k = 0; status == DB_OK && k < e->pairs; k++) {
             char prop[64];
             if ((int)k == e->inline_pair) continue;
-            if (e->quant_end > e->quant_at) return fail(g, e->pair_name[k], "filters on a quantified edge are not supported");
-            if (!name_of(g, e->pair_name[k], prop, NULL)) return fail(g, e->pair_name[k], "name too long");
+            if (e->quant_end > e->quant_at) {
+                status = fail(g, e->pair_name[k], "filters on a quantified edge are not supported");
+                break;
+            }
+            if (!name_of(g, e->pair_name[k], prop, NULL)) { status = fail(g, e->pair_name[k], "name too long"); break; }
             status = column_for(g, e->var, prop, 0, &c);
             if (status != DB_OK) break;
-            if (any_where++) put(&cond, " AND ");
-            column_name(g, &cond, c);
-            put(&cond, " = ");
-            put_tok(g, &cond, e->pair_value[k]);
+            if (to == &cond) { if (any_where++) put(to, " AND "); }
+            else put(to, " AND ");
+            column_name(g, to, c);
+            put(to, " = ");
+            put_tok(g, to, e->pair_value[k]);
         }
         if (status == DB_OK && e->where_end && !e->inline_where) {
-            if (e->quant_end > e->quant_at) return fail(g, e->where_at, "filters on a quantified edge are not supported");
-            if (any_where++) put(&cond, " AND ");
-            put(&cond, "(");
-            status = put_expr(g, &cond, e->where_at, e->where_end);
-            put(&cond, ")");
+            if (e->quant_end > e->quant_at) {
+                status = fail(g, e->where_at, "filters on a quantified edge are not supported");
+                break;
+            }
+            if (to == &cond) { if (any_where++) put(to, " AND "); }
+            else put(to, " AND ");
+            put(to, "(");
+            status = put_expr(g, to, e->where_at, e->where_end);
+            put(to, ")");
         }
     }
-    if (status != DB_OK) { db_free(g->db, cond.text); return status; }
     /* Each path after the first joins on the variables it shares. */
     memset(&from, 0, sizeof(from));
     from.db = g->db;
@@ -848,8 +907,8 @@ static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_
                 size_t left, right;
                 if (strcmp(g->elems[a].var, g->elems[b].var)) continue;
                 if (g->elems[a].edge != g->elems[b].edge || strcmp(g->elems[a].label, g->elems[b].label)) {
-                    db_free(g->db, cond.text);
-                    return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a shared variable has one label");
+                    status = db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a shared variable has one label");
+                    break;
                 }
                 status = key_column(g, &g->elems[b], key);
                 if (status == DB_OK) status = column_for(g, g->elems[b].var, key, 1, &left);
@@ -867,6 +926,7 @@ static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_
                 }
                 break;
             }
+            if (status != DB_OK) break;
         }
         if (!joined) put(&from, "TRUE");
         put(&from, "\001");
@@ -895,32 +955,31 @@ static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_
         g->columns[c].key = 1;
         g->columns[c].path = i;
     }
-    if (status != DB_OK) { db_free(g->db, cond.text); db_free(g->db, from.text); return status; }
-    put(o, " FROM ");
-    {
-        const char *on;
-        on = from.text;
+    if (status == DB_OK) {
+        const char *at;
+        put(o, " FROM ");
+        at = from.text;
         for (i = 0; i < g->npath; i++) {
-            if (i) put(o, " JOIN ");
+            if (i) put(o, g->paths[i].optional ? " LEFT JOIN " : " JOIN ");
             put_path(g, o, i);
             if (i) {
                 const char *end;
-                end = strchr(on, '\001');
+                end = strchr(at, '\001');
                 put(o, " ON ");
-                put_n(o, on, (size_t)(end - on));
-                on = end + 1;
+                put_n(o, at, (size_t)(end - at));
+                at = end + 1;
+                if (on[i].size) put_out(o, &on[i], 0, on[i].size);
             }
+        }
+        if (cond.size) {
+            put(o, " WHERE ");
+            put_out(o, &cond, 0, cond.size);
         }
     }
     db_free(g->db, from.text);
-    if (cond.size) {
-        put(o, " WHERE ");
-        put_out(o, &cond, 0, cond.size);
-    }
     db_free(g->db, cond.text);
-    /* Parameters in the outer condition came after the paths' in the
-     * GQL text only if they were written there: check the order below. */
-    return DB_OK;
+    for (i = 0; i < GQL_PATHS; i++) db_free(g->db, on[i].text);
+    return status;
 }
 
 /* The database's only property graph, as USE would name it. */
@@ -1548,7 +1607,7 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match)
     return DB_OK;
 }
 
-static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t where_at, size_t where_end, int match)
+static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int match)
 {
     db_status_t status;
     size_t i;
@@ -1598,10 +1657,11 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t where_at,
         }
     }
     if (is_punct(g, t, ";")) t++;
-    if (g->toks[t].kind != T_END) {
+    if (t != stop) {
         if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
             is_kw(g, t, "detach") || is_kw(g, t, "nodetach") || is_kw(g, t, "return"))
             return fail(g, t, "one data-changing clause per GQL statement here, and no RETURN after it");
+        if (g->toks[t].kind != T_END) return fail(g, t, "a composite query's parts are queries, not changes");
         return fail(g, t, "unexpected text after the GQL statement");
     }
     if (!match) {
@@ -1619,7 +1679,7 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t where_at,
     }
     put(o, "BEGIN ATOMIC CREATE TEMPORARY TABLE \"gql binding\" AS SELECT ");
     status = put_binding_list(g, o);
-    if (status == DB_OK) status = put_source(g, o, where_at, where_end, NULL, 0);
+    if (status == DB_OK) status = put_source(g, o, NULL, 0);
     if (status != DB_OK) return status;
     put(o, "; ");
     if (g->verb == 'S' || g->verb == 'R') status = put_sets(g, o);
@@ -1636,11 +1696,54 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t where_at,
     return DB_OK;
 }
 
-static db_status_t compile(gql_t *g, out_t *o, size_t start)
+/* LET name = value [, name = value]: values read the pattern's variables
+ * and earlier LETs, and are written where their names are read. */
+static db_status_t let_clause(gql_t *g, size_t *t)
 {
-    size_t t, where_at, where_end, ret_at, ret_end, group_at, group_end, order_at, order_end;
+    let_t *l;
+    size_t at;
+    for (;;) {
+        if (g->nlet == GQL_LETS) return fail(g, *t, "too many LET variables");
+        l = &g->lets[g->nlet];
+        if (!name_of(g, *t, l->name, NULL) || !is_punct(g, *t + 1, "="))
+            return fail(g, *t, "expected LET name = value");
+        if (find_var(g, l->name) || find_let(g, l->name)) return fail(g, *t, "LET names a variable already bound");
+        l->at = *t + 2;
+        for (at = l->at; g->toks[at].kind != T_END; at++) {
+            if (is_punct(g, at, "(") || is_punct(g, at, "[") || is_punct(g, at, "{")) {
+                at = skip_group(g, at) - 1;
+                continue;
+            }
+            if (is_punct(g, at, ",") || at == clause_end(g, at)) break;
+        }
+        l->end = at;
+        if (l->end == l->at) return fail(g, *t, "expected a LET value");
+        for (at = l->at; at < l->end; at++)
+            if (g->toks[at].kind == T_PARAM) return fail(g, at, "write a literal in LET, not ?");
+        g->nlet++;
+        *t = l->end;
+        if (!is_punct(g, *t, ",")) return DB_OK;
+        (*t)++;
+    }
+}
+
+static db_status_t add_where(gql_t *g, size_t at, size_t end)
+{
+    if (g->nwhere == GQL_WHERES) return fail(g, at, "too many WHERE and FILTER conditions");
+    if (end == at) return fail(g, at, "expected a condition");
+    g->wheres[g->nwhere].at = at;
+    g->wheres[g->nwhere].end = end;
+    g->nwhere++;
+    return DB_OK;
+}
+
+/* One linear query from start to stop: [USE graph] then MATCH, OPTIONAL
+ * MATCH, FILTER and LET statements, then RETURN or a change. */
+static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
+{
+    size_t t, ret_at, ret_end, group_at, group_end, order_at, order_end;
     size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
-    int distinct;
+    int distinct, star;
     char name[130];
     db_status_t status;
     t = start;
@@ -1663,41 +1766,76 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
             status = only_graph(g, name);
             if (status != DB_OK) return status;
         }
-        return compile_change(g, o, t, 0, 0, 0);
+        return compile_change(g, o, t, stop, 0);
     }
+    if (is_kw(g, t, "optional")) return fail(g, t, "OPTIONAL MATCH follows a MATCH");
     if (!is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
-    t++;
     if (!g->spec) {
         status = only_graph(g, name);
         if (status != DB_OK) return status;
     }
     for (;;) {
-        status = path(g, &t);
-        if (status != DB_OK) return status;
-        if (!is_punct(g, t, ",")) break;
-        t++;
+        if (is_kw(g, t, "match")) {
+            t++;
+            for (;;) {
+                status = path(g, &t);
+                if (status != DB_OK) return status;
+                if (!is_punct(g, t, ",")) break;
+                t++;
+            }
+            if (is_kw(g, t, "where")) {
+                size_t at;
+                at = ++t;
+                t = clause_end(g, t);
+                status = add_where(g, at, t);
+                if (status != DB_OK) return status;
+            }
+        } else if (is_kw(g, t, "optional") && is_kw(g, t + 1, "match")) {
+            path_t *p;
+            t += 2;
+            status = path(g, &t);
+            if (status != DB_OK) return status;
+            p = &g->paths[g->npath - 1];
+            p->optional = 1;
+            if (is_punct(g, t, ",")) return fail(g, t, "one path per OPTIONAL MATCH here");
+            if (is_kw(g, t, "where")) {
+                p->where_at = ++t;
+                t = p->where_end = clause_end(g, t);
+                if (p->where_end == p->where_at) return fail(g, t, "expected a condition");
+            }
+        } else if (is_kw(g, t, "filter")) {
+            size_t at;
+            t++;
+            if (is_kw(g, t, "where")) t++;
+            at = t;
+            t = clause_end(g, t);
+            status = add_where(g, at, t);
+            if (status != DB_OK) return status;
+        } else if (is_kw(g, t, "let")) {
+            t++;
+            status = let_clause(g, &t);
+            if (status != DB_OK) return status;
+        } else break;
     }
     status = resolve_labels(g);
     if (status != DB_OK) return status;
-    where_at = where_end = ret_at = ret_end = group_at = group_end = order_at = order_end = 0;
-    offset_at = offset_end = limit_at = limit_end = 0;
-    if (is_kw(g, t, "where")) { where_at = ++t; t = where_end = clause_end(g, t); }
     if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
         is_kw(g, t, "detach") || is_kw(g, t, "nodetach"))
-        return compile_change(g, o, t, where_at, where_end, 1);
+        return compile_change(g, o, t, stop, 1);
     if (!is_kw(g, t, "return")) {
-        if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "next") || is_kw(g, t, "let") ||
-            is_kw(g, t, "filter") || is_kw(g, t, "union"))
-            return fail(g, t, "one MATCH and one RETURN per GQL query here");
+        if (is_kw(g, t, "next")) return fail(g, t, "NEXT is not supported; write one query, or a composite one");
+        if (is_kw(g, t, "optional")) return fail(g, t, "expected OPTIONAL MATCH");
         return fail(g, t, "expected RETURN");
     }
     t++;
     distinct = 0;
     if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
     else if (is_kw(g, t, "all")) t++;
-    if (is_punct(g, t, "*")) return fail(g, t, "RETURN * is not supported; name the items");
+    star = is_punct(g, t, "*");
+    if (star) t++;
     ret_at = t;
-    t = ret_end = clause_end(g, t);
+    t = ret_end = star ? t : clause_end(g, t);
+    group_at = group_end = order_at = order_end = offset_at = offset_end = limit_at = limit_end = 0;
     if (is_kw(g, t, "group")) {
         if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
         group_at = t + 2;
@@ -1713,10 +1851,38 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
         if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
     }
     if (is_punct(g, t, ";")) t++;
-    if (g->toks[t].kind != T_END) return fail(g, t, "unexpected text after the GQL query");
+    if (is_kw(g, t, "next")) return fail(g, t, "NEXT is not supported; write one query, or a composite one");
+    if (t != stop) return fail(g, t, "unexpected text after the GQL query");
     /* RETURN items, each named. */
     put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
-    for (i = ret_at, items = 0; i < ret_end; i = j + 1) {
+    items = 0;
+    if (star) {
+        /* RETURN *: every variable written, then every LET. */
+        for (i = 0; i < g->nelem; i++) {
+            char key[64];
+            size_t c, k;
+            if (g->elems[i].generated) continue;
+            for (k = 0; k < i && strcmp(g->elems[k].var, g->elems[i].var); k++) {}
+            if (k < i) continue;
+            status = key_column(g, &g->elems[i], key);
+            if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
+            if (status != DB_OK) return status;
+            if (items++) put(o, ", ");
+            column_name(g, o, c);
+            put(o, " AS ");
+            put_quoted(o, g->elems[i].var);
+        }
+        for (i = 0; i < g->nlet; i++) {
+            if (items++) put(o, ", ");
+            put(o, "(");
+            status = put_expr(g, o, g->lets[i].at, g->lets[i].end);
+            if (status != DB_OK) return status;
+            put(o, ") AS ");
+            put_quoted(o, g->lets[i].name);
+        }
+        if (!items) return fail(g, ret_at, "RETURN * with no variable to return");
+    }
+    for (i = ret_at; i < ret_end; i = j + 1) {
         size_t as;
         int depth;
         char var[64];
@@ -1742,7 +1908,7 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
             put(o, " AS ");
             put_quoted(o, n.text);
             db_free(g->db, n.text);
-        } else if (j == i + 1 && name_of(g, i, var, NULL) && find_var(g, var)) {
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && (find_var(g, var) || find_let(g, var))) {
             put(o, " AS ");
             put_quoted(o, var);
         }
@@ -1753,11 +1919,9 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
         extra[1].at = order_at; extra[1].end = order_end;
         extra[2].at = offset_at; extra[2].end = offset_end;
         extra[3].at = limit_at; extra[3].end = limit_end;
-        status = put_source(g, o, where_at, where_end, extra, 4);
+        status = put_source(g, o, extra, 4);
         if (status != DB_OK) return status;
     }
-    /* Parameters in the outer condition came after the paths' in the
-     * GQL text only if they were written there: check the order below. */
     if (group_at) {
         put(o, " GROUP BY ");
         status = put_expr(g, o, group_at, group_end);
@@ -1787,6 +1951,91 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
         return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
                              "these ? parameters would change order in GRAPH_TABLE: write literals there");
     return DB_OK;
+}
+
+#define GQL_PARTS 16
+
+/* A part of a composite query starts afresh. */
+static void reset(gql_t *g)
+{
+    db_free(g->db, g->spec);
+    g->spec = NULL;
+    g->nelem = g->npath = g->ncolumn = 0;
+    g->graph[0] = g->graph_name[0] = '\0';
+    g->verb = g->detach = 0;
+    g->nchange = g->nfresh = g->computed = 0;
+    g->nwhere = g->nlet = 0;
+}
+
+/* query [UNION | EXCEPT | INTERSECT [ALL | DISTINCT] | OTHERWISE] query
+ * ...: each query compiled alone, combined from the left. OTHERWISE
+ * gives the left side's rows, or the right side's when there are none. */
+static db_status_t composite(gql_t *g, out_t *o, size_t start)
+{
+    size_t at[GQL_PARTS], end[GQL_PARTS], n, t, i;
+    int op[GQL_PARTS], all[GQL_PARTS], depth;
+    out_t acc, part, next;
+    db_status_t status;
+    n = 0;
+    at[0] = start;
+    for (t = start, depth = 0; g->toks[t].kind != T_END; t++) {
+        if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) depth++;
+        else if (is_punct(g, t, ")") || is_punct(g, t, "]") || is_punct(g, t, "}")) depth--;
+        if (depth || !(is_kw(g, t, "union") || is_kw(g, t, "except") || is_kw(g, t, "intersect") ||
+                       is_kw(g, t, "otherwise")))
+            continue;
+        if (n + 1 == GQL_PARTS) return fail(g, t, "too many parts in a composite query");
+        end[n] = t;
+        op[n] = is_kw(g, t, "union") ? 'U' : is_kw(g, t, "except") ? 'E' : is_kw(g, t, "intersect") ? 'I' : 'O';
+        all[n] = 0;
+        if (op[n] != 'O' && (is_kw(g, t + 1, "all") || is_kw(g, t + 1, "distinct"))) {
+            all[n] = is_kw(g, t + 1, "all");
+            t++;
+        }
+        at[++n] = t + 1;
+    }
+    end[n++] = t;
+    if (n == 1) return compile(g, o, start, t);
+    memset(&acc, 0, sizeof(acc));
+    acc.db = g->db;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < n; i++) {
+        memset(&part, 0, sizeof(part));
+        part.db = g->db;
+        reset(g);
+        if (at[i] == end[i]) status = fail(g, at[i], "expected a query");
+        if (status == DB_OK) status = compile(g, &part, at[i], end[i]);
+        if (status == DB_OK && g->verb) status = fail(g, at[i], "a composite query's parts are queries, not changes");
+        if (status != DB_OK) { db_free(g->db, part.text); break; }
+        memset(&next, 0, sizeof(next));
+        next.db = g->db;
+        if (!i) {
+            put(&next, "(");
+            put_out(&next, &part, 0, part.size);
+            put(&next, ")");
+        } else if (op[i - 1] == 'O') {
+            put(&next, "SELECT * EXCLUDE (\"gql side\") FROM (SELECT *, 0 AS \"gql side\" FROM (");
+            put_out(&next, &acc, 0, acc.size);
+            put(&next, ") AS \"gql a\" UNION ALL SELECT *, 1 AS \"gql side\" FROM (");
+            put_out(&next, &part, 0, part.size);
+            put(&next, ") AS \"gql b\") AS \"gql u\" ORDER BY \"gql side\" FETCH FIRST 1 ROWS WITH TIES");
+        } else {
+            put(&next, "(");
+            put_out(&next, &acc, 0, acc.size);
+            put(&next, op[i - 1] == 'U' ? ") UNION " : op[i - 1] == 'E' ? ") EXCEPT " : ") INTERSECT ");
+            put(&next, all[i - 1] ? "ALL (" : "(");
+            put_out(&next, &part, 0, part.size);
+            put(&next, ")");
+        }
+        db_free(g->db, part.text);
+        db_free(g->db, acc.text);
+        acc = next;
+        if (acc.failed) status = db_alloc_error(g->db);
+    }
+    if (status == DB_OK) put_out(o, &acc, 0, acc.size);
+    db_free(g->db, acc.text);
+    if (status == DB_OK && o->failed) status = db_alloc_error(g->db);
+    return status;
 }
 
 static int starts_with_word(const char *s, size_t size, size_t *at, const char *word)
@@ -1824,7 +2073,8 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     {
         size_t probe;
         probe = at;
-        if (!starts_with_word(sql, size, &probe, "match") && !gql_insert(sql, size, at)) {
+        if (!starts_with_word(sql, size, &probe, "match") && !gql_insert(sql, size, at) &&
+            !(starts_with_word(sql, size, &probe, "optional") && starts_with_word(sql, size, &probe, "match"))) {
             /* USE graph MATCH, not MySQL's USE database. */
             probe = at;
             if (!starts_with_word(sql, size, &probe, "use")) return DB_OK;
@@ -1851,7 +2101,7 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
             put_n(&o, sql, prefix);
             put(&o, " ");
         }
-        status = compile(g, &o, start);
+        status = composite(g, &o, start);
     }
     db_free(db, g->spec);
     db_free(db, g->toks);

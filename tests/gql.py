@@ -1,10 +1,12 @@
-"""GQL linear queries (MATCH ... RETURN) against a Python oracle on random
-graphs of two vertex labels and two edge labels: labels written as : or
-IS and inferred, property maps, vertex WHERE, edges in each direction,
-quantified and ANY paths, several path patterns joined on shared
-variables, RETURN with DISTINCT, aliases, aggregates and GROUP BY, ORDER
-BY, SKIP/OFFSET and LIMIT, bare element variables, ? parameters, EXPLAIN,
-column names, a row policy, and the errors for what is not supported."""
+"""GQL queries against a Python oracle on random graphs of two vertex
+labels and two edge labels: labels written as : or IS and inferred,
+property maps, vertex WHERE, edges in each direction, quantified and ANY
+paths, several path patterns joined on shared variables, several MATCH
+statements, OPTIONAL MATCH with and without WHERE, FILTER, LET, RETURN
+with DISTINCT, *, aliases, aggregates and GROUP BY, ORDER BY,
+SKIP/OFFSET and LIMIT, bare element variables, ? parameters, composite
+queries (UNION, EXCEPT, INTERSECT, ALL, OTHERWISE), EXPLAIN, column
+names, a row policy, and the errors for what is not supported."""
 import collections
 import importlib.util
 import random
@@ -146,6 +148,76 @@ def oracle(db, rng, people, cities, knows, lives):
     check(q, [(n,) for n, a in sorted(people.values()) if a > 30][1:3], 'parameters')
 
 
+def statements(db, rng, people, cities, knows, lives):
+    """Several MATCH statements, OPTIONAL MATCH, FILTER, LET, RETURN * and
+    composite queries."""
+    name = {i: n for i, (n, a) in people.items()}
+    age = {i: a for i, (n, a) in people.items()}
+    where = collections.defaultdict(list)
+    for w, c in lives.values():
+        where[w].append(c)
+    out = collections.defaultdict(list)
+    for a, b, s in knows.values():
+        out[a].append(b)
+    rows = lambda q, *args: sorted(db.execute(q, *args), key=repr)
+    want = lambda r: sorted(r, key=repr)
+    q = rows("MATCH (a:person)-[:knows]->(b) MATCH (b)-[:lives]->(c) RETURN a.name, c.name")
+    check(q, want([(name[a], cities[c]) for a, b, s in knows.values() for c in where[b]]), 'two MATCH')
+    limit, avoid = rng.randint(20, 60), rng.choice(list(cities.values()))
+    q = rows("MATCH (a:person) WHERE a.age > ? MATCH (a)-[:lives]->(c) WHERE c.name <> ? RETURN a.name, c.name",
+             (limit, avoid))
+    check(q, want([(name[p], cities[c]) for p in people if age[p] > limit for c in where[p] if cities[c] != avoid]),
+          'two MATCH with WHERE')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c) RETURN a.name, c.name")
+    check(q, want([(name[p], cities[c]) for p in people for c in where[p]] +
+                  [(name[p], None) for p in people if not where[p]]), 'optional')
+    city = rng.choice(list(cities.values()))
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c) WHERE c.name = '%s' RETURN a.name, c.name" % city)
+    hit = {p: [c for c in where[p] if cities[c] == city] for p in people}
+    check(q, want([(name[p], cities[c]) for p in people for c in hit[p]] +
+                  [(name[p], None) for p in people if not hit[p]]), 'optional with WHERE')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b) OPTIONAL MATCH (b)-[:lives]->(c) "
+             "RETURN a.name, b.name, c.name")
+    expected = []
+    for p in people:
+        if not out[p]:
+            expected.append((name[p], None, None))
+        for b in out[p]:
+            expected.extend([(name[p], name[b], cities[c]) for c in where[b]] or [(name[p], name[b], None)])
+    check(q, want(expected), 'optional after optional')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c) MATCH (a)-[:knows]->(b) RETURN a.name, c.name, b.name")
+    check(q, want([(name[p], cities[c] if c is not None else None, name[b]) for p in people
+                   for c in (where[p] or [None]) for b in out[p]]), 'MATCH after OPTIONAL MATCH')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c) FILTER c.name IS NULL RETURN a.name")
+    check(q, want([(name[p],) for p in people if not where[p]]), 'FILTER after OPTIONAL MATCH')
+    q = rows("MATCH (a:person) FILTER WHERE a.age > %d RETURN a.name" % limit)
+    check(q, want([(name[p],) for p in people if age[p] > limit]), 'FILTER')
+    q = rows("MATCH (a:person) LET y = a.age + 1, z = y * 2 FILTER z > %d RETURN a.name, y, z" % (2 * limit))
+    check(q, want([(name[p], age[p] + 1, 2 * (age[p] + 1)) for p in people if 2 * (age[p] + 1) > 2 * limit]), 'LET')
+    q = rows("MATCH (a:person)-[e:knows]->(b) RETURN *")
+    check(q, want([(a, k, b) for k, (a, b, s) in knows.items()]), 'RETURN *')
+    older = lambda limit: {name[p] for p in people if age[p] > limit}
+    has_city = {name[p] for p in people if where[p]}
+    knows_any = {name[a] for a, b, s in knows.values()}
+    q = rows("MATCH (a:person) WHERE a.age > ? RETURN a.name UNION MATCH (a:person)-[:lives]->(c) RETURN a.name",
+             (limit,))
+    check(q, want([(n,) for n in older(limit) | has_city]), 'UNION')
+    q = rows("MATCH (a:person) WHERE a.age > ? RETURN a.name UNION ALL MATCH (a:person)-[:lives]->(c) RETURN a.name",
+             (limit,))
+    check(q, want([(n,) for n in older(limit)] + [(name[w],) for w, c in lives.values()]), 'UNION ALL')
+    q = rows("MATCH (a:person) RETURN a.name EXCEPT MATCH (a:person)-[:knows]->(b) RETURN a.name")
+    check(q, want([(n,) for n in set(name.values()) - knows_any]), 'EXCEPT')
+    q = rows("MATCH (a:person)-[:lives]->(c) RETURN a.name INTERSECT MATCH (a:person)-[:knows]->(b) RETURN a.name")
+    check(q, want([(n,) for n in has_city & knows_any]), 'INTERSECT')
+    q = rows("MATCH (a:person) WHERE a.age > ? RETURN a.name OTHERWISE MATCH (c:city) RETURN c.name", (limit,))
+    check(q, want([(n,) for n in older(limit)] or [(n,) for n in cities.values()]), 'OTHERWISE')
+    q = rows("MATCH (a:person) WHERE a.age > 1000 RETURN a.name OTHERWISE MATCH (c:city) RETURN c.name")
+    check(q, want([(n,) for n in cities.values()]), 'OTHERWISE when empty')
+    q = rows("MATCH (a:person) RETURN a.name UNION MATCH (c:city) RETURN c.name EXCEPT "
+             "MATCH (a:person) WHERE a.age > ? RETURN a.name", (limit,))
+    check(q, want([(n,) for n in (set(name.values()) | set(cities.values())) - older(limit)]), 'from the left')
+
+
 def basics():
     with dsadb.connect() as db:
         failure(db, "MATCH (a)-[e]->(b) RETURN a", "no property graph", 'no graph')
@@ -154,10 +226,17 @@ def basics():
         check('MATERIALIZE gql_p0' in plan, True, 'explain')
         failure(db, "MATCH (a:nobody) RETURN a", "unknown vertex label", 'unknown label')
         failure(db, "MATCH (a:person&city) RETURN a", "label expressions", 'label expression')
-        failure(db, "MATCH (a:person) RETURN *", "RETURN *", 'return star')
         failure(db, "MATCH (a:person) WHERE a.name = $n RETURN a", "$name", 'dollar parameter')
         failure(db, "MATCH (a:person) RETURN a MATCH (b) RETURN b", "unexpected text", 'two statements')
-        failure(db, "MATCH (a:person) MATCH (b:city) RETURN a", "one MATCH", 'two MATCH')
+        failure(db, "OPTIONAL MATCH (a:person) RETURN a", "follows a MATCH", 'optional first')
+        failure(db, "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:lives]->(c) RETURN a",
+                "one path per OPTIONAL MATCH", 'two optional paths')
+        failure(db, "MATCH (a:person) RETURN a NEXT MATCH (b:city) RETURN b", "NEXT", 'next')
+        failure(db, "MATCH (a:person) LET x = ? RETURN x", "literal in LET", 'parameter in LET', (1,))
+        failure(db, "MATCH (a:person) LET a = 1 RETURN a", "already bound", 'LET over a variable')
+        failure(db, "MATCH (a:person) RETURN a UNION MATCH (a:person) DELETE a", "not changes", 'change in a union')
+        check(db.execute("MATCH (a:person) MATCH (b:city) RETURN count(*)"), [(len(people) * len(cities),)],
+              'two MATCH without a shared variable')
         failure(db, "MATCH p = (a:person) RETURN a", "path variables", 'path variable')
         failure(db, "MATCH (a:person)-[e:knows]->*(b) RETURN a", "{m,n}", 'star quantifier')
         failure(db, "MATCH (a:person {name: ?}) RETURN ?, a.name", "change order", 'parameter in RETURN', ('p1', 1))
@@ -212,5 +291,7 @@ if len(sys.argv) > 2:
 for seed in range(12):
     rng = random.Random(seed)
     with dsadb.connect() as db:
-        oracle(db, rng, *build(db, rng))
+        graph = build(db, rng)
+        oracle(db, rng, *graph)
+        statements(db, rng, *graph)
 print("GQL: %d checks passed" % checks)

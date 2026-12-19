@@ -1,7 +1,7 @@
 # GQL
 
-dsadb reads GQL (ISO/IEC 39075:2024) linear queries next to SQL, on the
-same connection, through the same API and server:
+dsadb reads GQL (ISO/IEC 39075:2024) queries next to SQL, on the same
+connection, through the same API and server:
 
 ```sql
 CREATE PROPERTY GRAPH world
@@ -25,6 +25,14 @@ MATCH (a)-[:knows]->(b), (b)-[:lives]->(c)
 RETURN c.name, count(*) AS n GROUP BY c.name ORDER BY n DESC LIMIT 5;
 
 MATCH (c:city) RETURN c.name;
+
+MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c)
+LET decade = a.age / 10 FILTER decade > 2
+RETURN a.name, c.name, decade;
+
+MATCH (a:person)-[:lives]->(c {name: 'rome'}) RETURN a.name
+UNION
+MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 ```
 
 ## What a query may contain
@@ -37,7 +45,9 @@ MATCH (c:city) RETURN c.name;
 | Quantifiers | `{m,n}` on an edge (every walk, as SQL/PGQ); `{m,}` and `{m,n}` under `MATCH ANY` or `ANY SHORTEST` |
 | Paths | one or more, separated by commas, joined on the variables they share |
 | Filters | `WHERE` after the patterns, any SQL condition over `v.property` |
-| RETURN | `[DISTINCT]` items with `AS`, aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
+| Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
+| RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
+| Composite queries | queries joined by `UNION`, `EXCEPT` or `INTERSECT` (`DISTINCT` unless `ALL`) and `OTHERWISE` (the left side's rows, or the right side's when it has none), taken from the left |
 | Parameters | `?`, in the order they appear |
 | `EXPLAIN [ANALYZE]` | before the query |
 
@@ -52,9 +62,12 @@ named as written (`a.name`), or by `AS`.
 ## How it runs
 
 A GQL query is compiled into the SQL/PGQ `GRAPH_TABLE` query that answers
-it: one `GRAPH_TABLE` per path, joined on the keys of shared variables,
-with `WHERE`, `RETURN`, `GROUP BY`, `ORDER BY`, `OFFSET` and `LIMIT` around
-them. Both languages run the same graph matching, take the same
+it: one `GRAPH_TABLE` per path, joined on the keys of shared variables
+(an `OPTIONAL MATCH`'s left joined, with its `WHERE` in the join), with
+`WHERE`, `RETURN`, `GROUP BY`, `ORDER BY`, `OFFSET` and `LIMIT` around
+them; a `LET` name is its value wherever it is read, and a composite
+query is SQL's `UNION`, `EXCEPT` or `INTERSECT` of its parts (`OTHERWISE`
+keeps the first part's rows, or the second's when there are none). Both languages run the same graph matching, take the same
 privileges and row policies, and use the same plans (the `WHERE` key
 pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
 over a compressed sparse row).
@@ -110,12 +123,12 @@ RETURN after it.
 
 ## Not yet
 
-`MATCH` chains (`MATCH ... MATCH`, `OPTIONAL MATCH`, `NEXT`, `LET`,
-`FILTER`), path variables (`p = ...`), label expressions (`a:x&y`),
-`$name` parameters, `RETURN *`, several data-changing clauses in one
-statement, `SET` of labels or of whole property maps, and graph types.
-The two-language design keeps the semantic layer shared: these come as
-extensions of the same compilation.
+`NEXT`, several paths in one `OPTIONAL MATCH`, path variables (`p =
+...`), label expressions (`a:x&y`), `$name` parameters, several
+data-changing clauses in one statement, `SET` of labels or of whole
+property maps, and graph types. The two-language design keeps the
+semantic layer shared: these come as extensions of the same
+compilation.
 
 tests/gql.py checks every form above against a Python model of random
 graphs with two vertex and two edge labels, the result column names, a row
