@@ -8,7 +8,11 @@ followed by " | COSTS " and one entry per base table it can estimate,
 each naming an engine dsadb_engines lists. After ANALYZE, the rows kept
 by one table's equality and range conditions must be near the true
 counts; costs must follow cost_row and cost_probe; (COSTS OFF) and plain
-EXPLAIN must not change.
+EXPLAIN must not change. Each entry lists the paths rejected, priced the
+same way: each an engine dsadb_engines lists (or a hash join), never the
+chosen one, a cost and "costs more" only when it costs at least as much,
+and the reasons an index cannot serve (a range on a hash index or a
+unique key, no condition on its first column).
 
 Usage: explain_costs.py DSADB_MODULE.so
 """
@@ -32,6 +36,24 @@ def check(ok, what):
 
 
 ENTRY = re.compile(r"^(\w+): ([a-z -]+), (\d+) rows, keeps (\d+), cost ([0-9.e+]+)( .*)?$")
+REJECTED = re.compile(r"^(row scan|primary key|btree index|hash index|hash join)(?: (\w+))?"
+                      r"(?: cost ([0-9.e+]+)([a-z ,]*))? \(([^()]+)\)$")
+
+
+def rejected(m):
+    """An entry's rejected paths: (engine, name, cost, unit, reason)."""
+    tail = m.group(6) or ""
+    if " [rejected: " not in tail:
+        return []
+    body = tail.split(" [rejected: ", 1)[1]
+    assert body.endswith("]"), tail
+    out = []
+    for part in re.split(r"(?<=\)), ", body[:-1]):
+        r = REJECTED.match(part)
+        assert r, (part, tail)
+        out.append((r.group(1), r.group(2), float(r.group(3)) if r.group(3) else None, r.group(4) or "",
+                    r.group(5)))
+    return out
 
 SHAPES = [
     "SELECT * FROM t",
@@ -91,6 +113,13 @@ def main():
                 check(m is not None, ("an entry's form", q, costs))
                 check(m.group(2) in engines, ("an engine dsadb_engines lists", q, m.group(2)))
                 check(int(m.group(4)) <= int(m.group(3)) + 1, ("keeps no more than it has", q, costs))
+                for engine, name, cost, unit, reason in rejected(m):
+                    check(engine in engines, ("a rejected engine dsadb_engines lists", q, engine))
+                    check(engine != m.group(2) or name, ("never the chosen path", q, costs))
+                    check((cost is None) == (reason not in ("costs more", "cheaper by this estimate, not chosen by "
+                                                            "the planner's rules")), ("a cost with a price", q, costs))
+                    if reason == "costs more" and not unit and not (m.group(6) or "").startswith(" a row"):
+                        check(cost >= float(m.group(5)), ("costs more costs more", q, costs))
     # Estimates near the truth, by the statistics.
     for cond in ("g = 7", "g < 10", "g BETWEEN 3 AND 9", "id = 7", "id < 100", "v = 'v42'"):
         actual = db.execute("SELECT count(*) FROM t WHERE " + cond)[0][0]
@@ -106,6 +135,30 @@ def main():
     db.execute("SET cost_probe = 1000")
     key = entries(db.execute("EXPLAIN (COSTS) SELECT * FROM t WHERE id = 7")[0][0])[0]
     check(key.group(2) == "primary key" and float(key.group(5)) == 1000 + 1 * 200, ("a probe's cost", key.group(0)))
+    # The paths not taken.
+    db.execute("RESET cost_row")
+    db.execute("RESET cost_probe")
+    db.execute("CREATE INDEX tvh ON t USING HASH (v)")
+
+    def paths(q):
+        m = entries(db.execute("EXPLAIN (COSTS) " + q)[0][0])[0]
+        return m, {(e, n): (c, r) for e, n, c, u, r in rejected(m)}
+    m, alt = paths("SELECT * FROM t WHERE g = 7")
+    check(m.group(2) == "btree index" and alt[("row scan", None)] == (1000000.0, "costs more"), ("over a scan", alt))
+    check(alt[("hash index", "tvh")] == (None, "no condition on its first column"), ("an index unused", alt))
+    m, alt = paths("SELECT * FROM t WHERE id = 7 AND g = 3")
+    check(m.group(2) == "primary key" and alt[("btree index", "tg")][1] == "costs more" and
+          alt[("btree index", "tg")][0] > float(m.group(5)), ("a key over an index", m.group(0)))
+    m, alt = paths("SELECT * FROM t WHERE v > 'v5'")
+    check(m.group(2) == "row scan" and alt[("hash index", "tvh")] == (None, "a hash index answers only equality"),
+          ("a range on a hash index", alt))
+    m, alt = paths("SELECT * FROM t WHERE v = 'v5'")
+    check(alt.get(("row scan", None), (0, ""))[1] == "costs more", ("an equality on a hash index", m.group(0)))
+    check(not rejected(paths("SELECT * FROM t")[0]), "no conditions, nothing rejected")
+    m = entries(db.execute("EXPLAIN (COSTS) SELECT * FROM u JOIN t ON t.id = u.t_id WHERE u.w = 3")[0][0])
+    alt = {(e, n): (c, r) for e, n, c, u, r in rejected(m[1])}
+    check(m[1].group(2) == "primary key" and ("hash join", None) in alt and ("row scan", None) in alt,
+          ("a join's paths", m[1].group(0)))
     db.close()
     print("explain costs: %d checks passed" % CHECKS[0])
 

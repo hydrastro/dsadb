@@ -1199,6 +1199,53 @@ static db_expr_t *conjoin(db_stmt_t *s, db_expr_t *left, db_expr_t *right)
     return e;
 }
 
+/* Each table's own conditions (their selectivity in its local), the keys
+ * between two tables, and the rest. */
+static void weigh(reorder_t *r)
+{
+    size_t i, k;
+    for (k = 0; k < r->count; k++) {
+        conjunct_t *c;
+        size_t a, ac, b, bc;
+        unsigned long other;
+        c = &r->conj[k];
+        if (!c->mask) {
+            c->selectivity = 1;
+            continue;
+        }
+        if (bits(c->mask) == 1) {
+            for (i = 0; !(c->mask & (1UL << i)); i++) continue;
+            c->selectivity = clamp(local_selectivity(r, i, c->expr, 0));
+            r->items[i].local *= c->selectivity;
+            continue;
+        }
+        c->selectivity = c->expr->op == OP_NE ? 1 - DEFAULT_EQ : DEFAULT_INEQ;
+        if (c->expr->op != OP_EQ || bits(c->mask) != 2) continue;
+        if (column_of(r, c->expr->left, &a, &ac) && column_of(r, c->expr->right, &b, &bc) && a != b) {
+            c->key = 1;
+            c->left_item = a;
+            c->left_column = ac;
+            c->right_item = b;
+            c->right_column = bc;
+            c->selectivity = (1 - nulls_of(&r->items[a], ac)) * (1 - nulls_of(&r->items[b], bc)) /
+                             (distinct_of(&r->items[a], ac) > distinct_of(&r->items[b], bc) ?
+                              distinct_of(&r->items[a], ac) : distinct_of(&r->items[b], bc));
+        } else if (column_of(r, c->expr->left, &a, &ac) || column_of(r, c->expr->right, &a, &ac)) {
+            /* A column of one table equal to an expression of the other. */
+            other = c->mask & ~(1UL << a);
+            if (!other) continue;
+            c->key = 1;
+            c->left_item = a;
+            c->left_column = ac;
+            for (b = 0; !(other & (1UL << b)); b++) continue;
+            c->right_item = b;
+            c->right_column = DB_NONE;
+            c->selectivity = (1 - nulls_of(&r->items[a], ac)) / distinct_of(&r->items[a], ac);
+        }
+        c->selectivity = clamp(c->selectivity);
+    }
+}
+
 /* A table of the FROM list as reorder_t needs it; 0 when it is not one
  * this can move. */
 static int take_item(reorder_t *r, char *name, char *alias, size_t i)
@@ -1280,47 +1327,7 @@ db_status_t db_reorder_joins(db_stmt_t *s)
         }
     }
     for (i = 0; i < r->n; i++) r->items[i].stats = db_table_statistics(s->db, r->items[i].table);
-    /* Each table's own conditions, the keys between two, and the rest. */
-    for (k = 0; k < r->count; k++) {
-        conjunct_t *c;
-        size_t a, ac, b, bc;
-        unsigned long other;
-        c = &r->conj[k];
-        if (!c->mask) {
-            c->selectivity = 1;
-            continue;
-        }
-        if (bits(c->mask) == 1) {
-            for (i = 0; !(c->mask & (1UL << i)); i++) continue;
-            c->selectivity = clamp(local_selectivity(r, i, c->expr, 0));
-            r->items[i].local *= c->selectivity;
-            continue;
-        }
-        c->selectivity = c->expr->op == OP_NE ? 1 - DEFAULT_EQ : DEFAULT_INEQ;
-        if (c->expr->op != OP_EQ || bits(c->mask) != 2) continue;
-        if (column_of(r, c->expr->left, &a, &ac) && column_of(r, c->expr->right, &b, &bc) && a != b) {
-            c->key = 1;
-            c->left_item = a;
-            c->left_column = ac;
-            c->right_item = b;
-            c->right_column = bc;
-            c->selectivity = (1 - nulls_of(&r->items[a], ac)) * (1 - nulls_of(&r->items[b], bc)) /
-                             (distinct_of(&r->items[a], ac) > distinct_of(&r->items[b], bc) ?
-                              distinct_of(&r->items[a], ac) : distinct_of(&r->items[b], bc));
-        } else if (column_of(r, c->expr->left, &a, &ac) || column_of(r, c->expr->right, &a, &ac)) {
-            /* A column of one table equal to an expression of the other. */
-            other = c->mask & ~(1UL << a);
-            if (!other) continue;
-            c->key = 1;
-            c->left_item = a;
-            c->left_column = ac;
-            for (b = 0; !(other & (1UL << b)); b++) continue;
-            c->right_item = b;
-            c->right_column = DB_NONE;
-            c->selectivity = (1 - nulls_of(&r->items[a], ac)) / distinct_of(&r->items[a], ac);
-        }
-        c->selectivity = clamp(c->selectivity);
-    }
+    weigh(r);
     /* The first table's access: a probe or range of an index its own
      * conditions on one column allow, else a scan of every row. */
     for (i = 0; i < r->n; i++) {
@@ -1414,6 +1421,174 @@ failed:
 
 /* ---- EXPLAIN (COSTS) ------------------------------------------------------ */
 
+#define MAX_PATHS 12
+
+/* An access path of one table: its engine, the index or key it reads, its
+ * cost (and the unit the entry prints), its total over the rows before
+ * it, or why it cannot serve. */
+typedef struct path {
+    const char *engine;
+    char name[64];
+    const void *what;              /* The index or unique constraint. */
+    double cost, total;
+    const char *unit, *unusable;
+} path_t;
+
+/* How a condition of item's own can drive an access on a column: 'e'
+ * equality, 'i' an IN list (count values), 'r' a range; 0 for none. */
+static int drives(reorder_t *r, size_t item, const db_expr_t *e, size_t *column, size_t *count)
+{
+    size_t it;
+    *count = 1;
+    if (!e) return 0;
+    switch (e->op) {
+    case OP_EQ: case OP_LT: case OP_LE: case OP_GT: case OP_GE: {
+        const db_expr_t *other;
+        unsigned long mask;
+        if (column_of(r, e->left, &it, column) && it == item) other = e->right;
+        else if (e->right && column_of(r, e->right, &it, column) && it == item) other = e->left;
+        else return 0;
+        mask = 0;
+        if (expr_mask(r, other, &mask, 0, 0) < 0 || (mask & (1UL << item))) return 0;
+        return e->op == OP_EQ ? 'e' : 'r';
+    }
+    case OP_BETWEEN:
+        return e->left && column_of(r, e->left, &it, column) && it == item ? 'r' : 0;
+    case OP_IN: {
+        const db_expr_t *arg;
+        if (!e->left || !column_of(r, e->left, &it, column) || it != item) return 0;
+        *count = 0;
+        for (arg = e->left->next; arg; arg = arg->next) (*count)++;
+        return *count ? 'i' : 0;
+    }
+    case OP_LIKE: {
+        db_value_t pattern;
+        if (!e->left || !e->left->next || !column_of(r, e->left, &it, column) || it != item ||
+            !constant(e->left->next, &pattern) || pattern.type != DB_TEXT || !pattern.u.basic.text.size ||
+            pattern.u.basic.text.data[0] == '%' || pattern.u.basic.text.data[0] == '_')
+            return 0;
+        return 'r';
+    }
+    default:
+        return 0;
+    }
+}
+
+/* The ways each of the table's keys and indexes could read it, beside a
+ * row scan: by its own conditions for the first table, by a join key for
+ * a joined one (costs a row before, totals over the rows before). */
+static size_t alternatives(reorder_t *r, size_t i, int joined, double before, double row, double probe,
+                           path_t *paths)
+{
+    const db_table_t *t;
+    const item_t *it;
+    size_t n, x, k, column, count, keys, uniques;
+    int conditioned;
+    t = r->items[i].table;
+    it = &r->items[i];
+    n = 0;
+    memset(&paths[n], 0, sizeof(paths[n]));
+    paths[n].engine = "row scan";
+    paths[n].cost = it->rows * row;
+    paths[n].total = joined ? before * paths[n].cost : paths[n].cost;
+    paths[n].unit = joined ? " a row before" : "";
+    n++;
+    uniques = ds_vec_size((ds_vec_t *)&t->uniques);
+    keys = uniques + ds_vec_size((ds_vec_t *)&t->indexes) + 1;
+    conditioned = 0;
+    for (k = 0; k < r->count; k++)
+        if (joined ? r->conj[k].key && (r->conj[k].mask & (1UL << i)) : r->conj[k].mask == 1UL << i) conditioned = 1;
+    for (x = 0; x < keys && n < MAX_PATHS; x++) {
+        path_t best;
+        size_t first;
+        int hash, found;
+        /* The INTEGER primary key, then the unique constraints and the indexes. */
+        memset(&best, 0, sizeof(best));
+        if (!x) {
+            if (t->primary == DB_NONE) continue;
+            first = t->primary;
+            hash = 1;
+            best.engine = "primary key";
+        } else if (x - 1 < uniques) {
+            const db_unique_t *u;
+            u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, x - 1);
+            if (u->count != 1 || u->overlaps) continue;
+            first = u->columns[0];
+            hash = 1;
+            best.engine = "btree index";
+            if (u->name) strncpy(best.name, u->name, sizeof(best.name) - 1);
+            best.what = u;
+        } else {
+            const db_index_t *ix;
+            ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, x - 1 - uniques);
+            if (!ix->count || (ix->options.method != DB_METHOD_BTREE && ix->options.method != DB_METHOD_HASH))
+                continue;
+            first = ix->columns[0];
+            hash = ix->options.method == DB_METHOD_HASH;
+            best.engine = hash ? "hash index" : "btree index";
+            if (ix->name) strncpy(best.name, ix->name, sizeof(best.name) - 1);
+            best.what = ix;
+        }
+        found = 0;
+        for (k = 0; k < r->count; k++) {
+            const conjunct_t *c;
+            double cost, total;
+            int how;
+            c = &r->conj[k];
+            if (!joined) {
+                if (c->mask != 1UL << i) continue;
+                how = drives(r, i, c->expr, &column, &count);
+                if (!how || column != first) continue;
+                if (hash && how == 'r') {
+                    if (!found) best.unusable = x && x - 1 < uniques ? "a unique key answers only equality" :
+                                                "a hash index answers only equality";
+                    continue;
+                }
+                cost = (double)count * probe + it->rows * clamp(local_selectivity(r, i, c->expr, 0)) * row;
+                total = cost;
+            } else {
+                /* A key of this table equal to a column of a table before it. */
+                if (!c->key || (c->mask & ~((1UL << (i + 1)) - 1)) || !(c->mask & (1UL << i))) continue;
+                if (!(c->left_item == i && c->left_column == first) &&
+                    !(c->right_item == i && c->right_column == first))
+                    continue;
+                cost = probe + it->rows / distinct_of(it, first) * row;
+                total = before * cost;
+            }
+            if (!found || total < best.total) {
+                best.cost = cost;
+                best.total = total;
+                best.unit = joined ? " a row before" : "";
+                best.unusable = NULL;
+            }
+            found = 1;
+        }
+        if (!found && !best.unusable) {
+            /* Unusable: worth naming only beside a condition that is not its. */
+            if (!x || !conditioned) continue;
+            best.unusable = joined ? "no join key on its first column" : "no condition on its first column";
+        }
+        paths[n++] = best;
+    }
+    if (joined && n < MAX_PATHS)
+        /* A hash table built on a join key, then a lookup a row before. */
+        for (k = 0; k < r->count; k++) {
+            const conjunct_t *c;
+            c = &r->conj[k];
+            if (c->key && !(c->mask & ~((1UL << (i + 1)) - 1)) && (c->mask & (1UL << i)) &&
+                (c->left_item == i || (c->right_item == i && c->right_column != DB_NONE))) {
+                memset(&paths[n], 0, sizeof(paths[n]));
+                paths[n].engine = "hash join";
+                paths[n].cost = it->rows * row;
+                paths[n].total = paths[n].cost + before * row;
+                paths[n].unit = " to build, a lookup a row before";
+                n++;
+                break;
+            }
+        }
+    return n;
+}
+
 static void put_number(char *out, double x)
 {
     if (x < 0) x = 0;
@@ -1468,13 +1643,12 @@ db_status_t db_plan_costs(db_stmt_t *s)
         c = &r->conj[k];
         c->mask = 0;
         r->beyond = 0;
-        if (expr_mask(r, c->expr, &c->mask, 0, 0) < 0 || r->beyond) continue;
-        for (i = 0; i < r->n; i++)
-            if (c->mask == 1UL << i) r->items[i].local *= clamp(local_selectivity(r, i, c->expr, 0));
+        if (expr_mask(r, c->expr, &c->mask, 0, 0) < 0 || r->beyond) c->mask = 0;
     }
+    weigh(r);
     row = db_cost_row(s->db);
     probe = db_cost_probe(s->db);
-    room = strlen(s->plan_base) + 16 + r->n * 200;
+    room = strlen(s->plan_base) + 16 + r->n * (200 + MAX_PATHS * 256);
     for (i = 0; i < r->n; i++) room += strlen(r->items[i].alias);
     text = (char *)db_alloc(s->db, room);
     if (!text) {
@@ -1487,11 +1661,16 @@ db_status_t db_plan_costs(db_stmt_t *s)
     for (i = 0; i < r->n; i++) {
         const item_t *it;
         const char *engine, *unit;
-        double rows, kept, cost;
+        const void *chosen;
+        double rows, kept, cost, total, before;
+        path_t paths[MAX_PATHS];
+        size_t npaths, p;
         it = &r->items[i];
         rows = it->rows;
         kept = rows * it->local;
         unit = "";
+        chosen = NULL;
+        before = i ? card(r, (1UL << i) - 1) : 1;
         if (!source[i]) {
             /* The statement's own table, by its access path. */
             const db_index_t *ix;
@@ -1505,21 +1684,26 @@ db_status_t db_plan_costs(db_stmt_t *s)
             else if (s->lookup || s->lookup_row_id || s->probe_list || s->key_range || s->lower_id || s->upper_id)
                 engine = "primary key";
             else engine = "row scan";
+            chosen = s->unique_probe ? (const void *)s->unique_probe : (const void *)ix;
             cost = !strcmp(engine, "row scan") ? rows * row : probe + kept * row;
+            total = cost;
         } else {
             const db_join_t *j;
             j = &joins[source[i] - 1];
             if (j->hash_column != DB_NONE) {
                 engine = "hash join";
                 cost = rows * row;
+                total = cost + before * row;
                 unit = " to build, a lookup a row before";
             } else if (j->probe != DB_NONE) {
                 engine = "primary key";
                 cost = probe + row;
+                total = before * cost;
                 unit = " a row before";
             } else {
                 engine = "row scan";
                 cost = rows * row;
+                total = before * cost;
                 unit = " a row before";
             }
         }
@@ -1531,6 +1715,27 @@ db_status_t db_plan_costs(db_stmt_t *s)
         k = strlen(entry);
         memcpy(text + used, entry, k + 1);
         used += k;
+        /* The paths not taken, priced the same way, and why each lost. */
+        npaths = alternatives(r, i, source[i] != 0, before, row, probe, paths);
+        for (p = 0, k = 0; p < npaths; p++) {
+            const path_t *alt;
+            const char *reason;
+            alt = &paths[p];
+            if (!strcmp(alt->engine, engine) && (!alt->what || !chosen || alt->what == chosen)) continue;
+            if (alt->unusable) reason = alt->unusable;
+            else if (alt->total >= total) reason = "costs more";
+            else reason = "cheaper by this estimate, not chosen by the planner's rules";
+            put_number(number[2], alt->cost);
+            sprintf(entry, "%s%s%s%.63s%s%s%s (%s)", k++ ? ", " : " [rejected: ", alt->engine,
+                    alt->name[0] ? " " : "", alt->name, alt->unusable ? "" : " cost ", alt->unusable ? "" : number[2],
+                    alt->unusable ? "" : alt->unit, reason);
+            memcpy(text + used, entry, strlen(entry) + 1);
+            used += strlen(entry);
+        }
+        if (k) {
+            memcpy(text + used, "]", 2);
+            used++;
+        }
     }
     db_free(s->db, s->costs_text);
     s->plan = s->costs_text = text;

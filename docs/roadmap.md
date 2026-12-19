@@ -269,9 +269,6 @@ indexes need their own transaction, recovery and policy contract.
   window comparisons to native text and geometry operators in other engines.
   Measure the crossover between retaining changed points and rebuilding
   the tree before considering any change to the default.
-- **Rejected plans in EXPLAIN (U05).** `EXPLAIN (COSTS)` names the
-  engine chosen for each table; list the others considered, their costs
-  and why each lost.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.

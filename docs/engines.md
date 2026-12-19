@@ -85,6 +85,29 @@ made when the statement runs, so a prepared `EXPLAIN (COSTS)` follows
 `EXPLAIN` print the plan alone, as before; `EXPLAIN (ANALYZE, COSTS)`
 puts the estimates beside the counts of the run.
 
+Each entry then lists the paths the plan did not take, priced the same
+way, and why each lost:
+
+```
+SEARCH USING INTEGER PRIMARY KEY | COSTS t: primary key, 10000 rows, keeps 1, cost 6402
+  [rejected: row scan cost 1000000 (costs more), btree index tg cost 26400 (costs more),
+   hash index th (no condition on its first column)]
+```
+
+A table read first weighs a scan against its integer primary key, its
+single-column unique keys and its btree and hash indexes, each driven by
+one of the table's own conditions on its first column (an equality, an
+`IN` list, a range, a `LIKE` prefix), costing its probes and the rows
+that condition keeps. A joined table weighs a scan for each row before
+it, a probe of each key or index on a join key, and a hash table built
+once; these compare by their totals over the rows the tables before it
+are estimated to give. The reasons are `costs more`; `cheaper by this
+estimate, not chosen by the planner's rules` (the access paths are still
+chosen by rules, so this names where the two disagree); `a hash index
+answers only equality` or `a unique key answers only equality` for a
+range; and `no condition on its first column` (or `no join key`) for an
+index beside other conditions.
+
 ## Where this goes
 
 This registry is the first layer of an operator IR: plans as trees of
