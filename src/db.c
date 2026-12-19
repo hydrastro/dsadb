@@ -1677,6 +1677,7 @@ static void restart_cursor(db_stmt_t *stmt)
     stmt->leading_state = 0;
     stmt->order_done = 0;
     stmt->point_row = DB_NONE; stmt->cancelled = 0;
+    stmt->scan_fallback = 0;
     stmt->covered_count = stmt->filtered_prefixes = 0;
     stmt->key_cursor = stmt->index_cursor = 0;
     if (stmt->point_columns) return;
@@ -6945,12 +6946,18 @@ size_t db_exact_row_slot(db_table_t *table, const db_value_t *bound)
     return exact_row_slot(table, bound);
 }
 
+/* A key value's slot. A DOUBLE equals the integer it rounds from: none
+ * for a fraction, and from 2^53 on several neighbours, read by a scan the
+ * WHERE decides (scan_fallback). */
 static size_t resident_point_slot(db_stmt_t *s, const db_value_t *value)
 {
     db_key_t key;
     size_t *slot;
+    int found;
     if (s->lookup_row_id) return exact_row_slot(s->table, value);
-    if (!db_primary_key(value, &key)) return DB_NONE;
+    found = db_probe_key(value, &key);
+    if (found < 0) s->scan_fallback = 1;
+    if (found <= 0) return DB_NONE;
     slot = db_keymap_get(&s->table->index, &key);
     return slot ? *slot : DB_NONE;
 }
@@ -6961,14 +6968,22 @@ static size_t probe_slot(db_stmt_t *s, const db_value_t *v)
 {
     db_key_t key;
     size_t *slot, pos;
+    int found;
     if (v->type == DB_NULL) return DB_NONE;
     if (s->probe_row_id) {
         if (!s->table->disk) return exact_row_slot(s->table, v);
         pos = db_disk_boundary(s->db, s->table, v, 0, 0);
         return pos < db_disk_boundary(s->db, s->table, v, 1, 0) ? pos : DB_NONE;
     }
-    if (!db_primary_key(v, &key)) return DB_NONE;
-    if (s->table->disk) return db_disk_key_block(s->table, v);
+    found = db_probe_key(v, &key);
+    if (found < 0) s->scan_fallback = 1;
+    if (found <= 0) return DB_NONE;
+    if (s->table->disk) {
+        db_value_t exact;
+        if (v->type != DB_DOUBLE) return db_disk_key_block(s->table, v);
+        db_decode_bigint(&key, &exact);
+        return db_disk_key_block(s->table, &exact);
+    }
     slot = db_keymap_get(&s->table->index, &key);
     return slot ? *slot : DB_NONE;
 }
@@ -8743,6 +8758,7 @@ static db_status_t execute_statement(db_stmt_t *stmt)
             return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
         key = bound_value(stmt, stmt->lookup);
         stmt->point_row = resident_point_slot(stmt, &key);
+        if (stmt->scan_fallback) return db_execute_at(stmt, NULL);
         if (stmt->db->transaction) stmt->db->txn_queried = 1;
         if (stmt->db->ssi) {
             if (stmt->lookup_row_id) db_ssi_read_table(stmt->db, stmt->table);
@@ -10091,7 +10107,7 @@ static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out)
         if (status != DB_OK) goto failed;
     }
     if (stmt->returning || stmt->buffered) status = fetch_returned(stmt);
-    else if (stmt->point_columns) status=fetch_point(stmt);
+    else if (stmt->point_columns && !stmt->scan_fallback) status=fetch_point(stmt);
     else if (stmt->values_query && !ds_vec_size(&stmt->order)) status = fetch_values(stmt);
     else status = db_fetch_select(stmt);
     /* An evicted row that could not come back: no row of it goes out. */

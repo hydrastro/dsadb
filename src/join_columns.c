@@ -100,9 +100,13 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
     if (!db_comparable_types(left->column->type, column->type))
         return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");
     used[right] = 1;
-    if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI)
-        return db_join_add_key(s, join, left->slot, right, 0, DB_NONE, DB_NULL,
-                               left->column->collation ? left->column->collation : column->collation);
+    if (join->kind == JOIN_SEMI || join->kind == JOIN_ANTI) {
+        status = db_join_add_key(s, join, left->slot, right, 0, DB_NONE, DB_NULL,
+                                 left->column->collation ? left->column->collation : column->collation);
+        if (status == DB_OK && db_mixed_exact_approx(left->column->type, column->type))
+            db_join_key_approx(join, left->slot, right);
+        return status;
+    }
     merged = *left;
     left->merged = 1;
     slot = DB_NONE;
@@ -117,6 +121,7 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
     status = db_join_add_key(s, join, left->slot, right, 0, slot, merged.column->type,
                              left->column->collation ? left->column->collation : column->collation);
     if (status != DB_OK) return status;
+    if (db_mixed_exact_approx(left->column->type, column->type)) db_join_key_approx(join, left->slot, right);
     return ds_vec_push(out, &merged) == DS_OK ? DB_OK : db_alloc_error(s->db);
 }
 

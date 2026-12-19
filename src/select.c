@@ -76,7 +76,7 @@ static db_status_t build_int_hash(db_stmt_t *s, db_join_t *join, db_join_hash_t 
     db_table_t *input;
     size_t i, count, total;
     unsigned long size, b;
-    if (join->key_count != 1 || join->keys->nulls_match) return DB_DONE;
+    if (join->key_count != 1 || join->keys->nulls_match || join->keys->approx) return DB_DONE;
     input = join_input(join);
     total = DB_VSIZE(&input->rows);
     count = 0;
@@ -165,6 +165,14 @@ static const db_value_t *hash_key(const db_join_t *join, const db_value_t *row,
     for (key = join->keys; key; key = key->next) {
         cell = row + (build ? key->right : key->left);
         if (!key->nulls_match && cell->type == DB_NULL) return NULL;
+        if (key->approx && cell->type != DB_DOUBLE && cell->type != DB_NULL) {
+            /* Both sides as the comparison reads them: 2^53 + 1 meets 2^53e0. */
+            db_value_clear(&cells[n]);
+            cells[n].type = DB_DOUBLE;
+            cells[n].u.real = db_to_double(cell);
+            n++;
+            continue;
+        }
         if (join->key_count == 1 && !key->collation) return cell;
         cells[n] = *cell;
         if (key->collation && cells[n].type == DB_TEXT) cells[n].zone = (short)(DB_COLLATE_TAG | key->collation);
@@ -286,6 +294,24 @@ static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value
         return (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), i), &join->held);
     }
     if (join->probe != DB_NONE && join->hash_column == DB_NONE) {
+        if (row[join->probe].type == DB_DOUBLE) {
+            /* A DOUBLE equals the integers that round to it: none, one,
+             * or from 2^53 on a few neighbours, each probed in turn. */
+            long first;
+            size_t n;
+            n = db_double_keys(row[join->probe].u.real, &first);
+            while (join->position < n) {
+                db_long_key((long)((unsigned long)first + join->position++), &key);
+                hit = db_keymap_get(&join_input(join)->index, &key);
+                if (!hit) continue;
+                *slot = *hit;
+                db_row_mark(join_input(join), *hit);
+                right = (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), *hit),
+                                                  &join->held);
+                if (right) return right;
+            }
+            return NULL;
+        }
         if (join->position || row[join->probe].type == DB_NULL) return NULL;
         join->position = 1;
         if (!db_primary_key(&row[join->probe],&key)) return NULL;
@@ -549,7 +575,10 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     first = 0;
     input = s->left_copy ? s->left_copy : s->table;
     total = input ? ds_vec_size(&input->rows) : 1;
-    if (s->probe_list || s->range_active) total=s->probe_count;
+    /* A DOUBLE key that several integer keys round to: every row, the
+     * WHERE deciding (scan_fallback). */
+    if (s->scan_fallback) {}
+    else if (s->probe_list || s->range_active) total=s->probe_count;
     else if (s->lookup) total = s->point_row == DB_NONE ? 0 : 1;
     else if (s->lower_id || s->upper_id) {
         first = s->scan_first;
@@ -557,7 +586,8 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
     }
     while (s->position < total) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        if (s->probe_list || s->range_active) i=s->probe_slots[s->id_order<0 ? total-1-s->position : s->position];
+        if (s->scan_fallback) i = s->position;
+        else if (s->probe_list || s->range_active) i=s->probe_slots[s->id_order<0 ? total-1-s->position : s->position];
         else if (s->lookup) i = s->point_row;
         else if (s->id_order < 0) i = first + (total - 1 - s->position);
         else i = first + s->position;
@@ -659,6 +689,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
 {
     size_t block, bytes_per_row;
     const db_value_t *key;
+    db_value_t exact;
     db_status_t status;
     if (join->table->disk) {
         block = DB_NONE;
@@ -666,6 +697,21 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
             if (join->position) return DB_DONE;
             key = s->joined_row + join->probe;
             if (key->type == DB_NULL) return DB_DONE;
+            if (key->type == DB_DOUBLE) {
+                /* The integer a DOUBLE equals, probed as itself; none for a
+                 * fraction; from 2^53 on several neighbours, so every row
+                 * streams by and ON decides. */
+                db_key_t k;
+                int found;
+                found = db_probe_key(key, &k);
+                if (!found) return DB_DONE;
+                if (found < 0) {
+                    join->streaming = 1;
+                    return db_disk_join_next(s, join, DB_NONE, row, slot);
+                }
+                db_decode_bigint(&k, &exact);
+                key = &exact;
+            }
             if (db_disk_indexed(join->table)) {
                 status = db_disk_probe(s, join, DB_NONE, key, row, slot);
                 if (status != DB_OK) {
@@ -1052,7 +1098,7 @@ static db_status_t source_next(db_stmt_t *s, const db_value_t **out)
         if (s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) db_rewind_text(s);
         status = s->joined_row ? joined_next(s, out) : left_next(s, out);
         if (status != DB_ROW) return status;
-        if (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row)) {
+        if (!s->scan_fallback && (s->probe_exact || (s->range_active && s->range_decides && !s->joined_row))) {
             status = skip_locked(s) ? DB_DONE : DB_ROW;
             continue;
         }
@@ -4062,7 +4108,10 @@ db_status_t db_fetch_select(db_stmt_t *s)
             if (!s->limit) return DB_DONE;
         }
     }
-    while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->batch_capacity) {
+    /* A single-row statement's vectors hold one row (a key probe that fell
+     * back to a scan reads through them). */
+    while ((s->with_ties || s->emitted < s->limit) && s->batch.row_count < s->batch_capacity &&
+           s->batch.row_count < s->vector_capacity) {
         if (s->materialized) {
             if (s->keep) {
                 if (s->best_next >= s->best_count) break;

@@ -1200,6 +1200,7 @@ typedef struct db_join_key {
     db_type_t merged_type;
     int nulls_match;
     int collation;                 /* The columns compare under it: hash cells carry it. */
+    int approx;                    /* An exact number beside a DOUBLE: both hash as DOUBLEs, as = compares them. */
 } db_join_key_t;
 
 /* A nested query owns a private, unindexed result relation. The parent
@@ -2451,6 +2452,7 @@ struct db_stmt {
     const void *parallel_slots;
     unsigned long parallel_serial, parallel_launched, parallel_statement;
     size_t point_row;
+    int scan_fallback;             /* This execution's key probe reads every row: a DOUBLE key near 2^53 and beyond. */
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     /* SERIALIZABLE (ssi.c): the key the table's probe read, when one did. */
@@ -3017,6 +3019,14 @@ size_t db_key_order_find(const db_table_t *t, const db_value_t *bound, int open,
 db_status_t db_key_order_check(db_t *db, db_table_t *t);
 db_status_t db_next_key(db_t *db, db_table_t *t, db_key_t *next, db_value_t *out);
 void db_decode_bigint(const db_key_t *key, db_value_t *out);
+/* An exact number compared with a DOUBLE is read as a DOUBLE: raw keys of
+ * the exact side would tell apart values the comparison finds equal. */
+#define db_mixed_exact_approx(a, b) ((((a) == DB_DOUBLE) != ((b) == DB_DOUBLE)) && db_is_numeric(a) && \
+                                     db_is_numeric(b))
+void db_join_key_approx(db_join_t *join, size_t left, size_t right);
+void db_long_key(long k, db_key_t *out);
+size_t db_double_keys(double x, long *first);
+int db_probe_key(const db_value_t *v, db_key_t *out);
 void db_key_config(db_t *db, ds_rh_map_config_t *config);
 void db_plan_select_window(db_stmt_t *s);
 int db_compare_order(const void *a, const void *b, void *user);

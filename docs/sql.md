@@ -539,6 +539,16 @@ DOUBLE and comparisons with INTEGER, BIGINT and DECIMAL convert the exact
 operand. Values are always finite: an overflow, a division by zero, NaN or
 infinity raises `DB_RANGE`, and negative zero becomes zero.
 
+Every access path keeps that comparison's answer. An integer primary key
+looked up by a DOUBLE (`WHERE id = 3e0`, a float bound by Python's driver,
+an `IN` list, `UPDATE` and `DELETE` by key) probes the one integer the
+value equals, or none for a fraction; from 2^53 on, where neighbouring
+integers round to one binary64 value (`9007199254740993 = 9007199254740992e0`
+holds), it reads every candidate. A join of an exact column with a DOUBLE
+one hashes both sides as DOUBLEs, and a DOUBLE probing an integer primary
+key probes each integer that rounds to it, on resident and paged tables
+alike. `tests/mixed_keys.py` checks these paths against a model.
+
 | Function | Result |
 | --- | --- |
 | `SQRT`, `CBRT`, `EXP`, `LN`, `LOG10`, `LOG(x)`, `LOG(base, x)` | Roots, exponential and logarithms |

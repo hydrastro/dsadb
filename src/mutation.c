@@ -704,7 +704,7 @@ static db_status_t mutate_in_place(db_stmt_t *stmt, size_t pos, size_t end)
     status = DB_OK;
     for (; pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
-        slot = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
+        slot = (stmt->probe_list || stmt->range_active) && !stmt->scan_fallback ? stmt->probe_slots[pos] : pos;
         if (!db_slot(t, slot)->stored) continue;
         stmt->left_id = db_slot(t, slot)->id;
         if (stmt->predicate != NULL && !(stmt->range_active && stmt->range_decides)) {
@@ -753,7 +753,10 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     db_status_t status;
     size_t pos, end;
     pos = 0; end = ds_vec_size(&stmt->table->rows);
-    if (stmt->probe_list || stmt->range_active) end = stmt->probe_count;
+    /* A DOUBLE key several integer keys round to: every row, the WHERE
+     * deciding (scan_fallback). */
+    if (stmt->scan_fallback) {}
+    else if (stmt->probe_list || stmt->range_active) end = stmt->probe_count;
     else if (stmt->lookup != NULL) {
         pos = stmt->point_row;
         if (pos != DB_NONE) end = pos + 1;
@@ -763,8 +766,8 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     }
     ds_vec_init(&change->items, sizeof(edit), &stmt->db->context);
     /* A key range bounds the edits; reserving it keeps the pushes cheap. */
-    if (end > pos && end - pos <= 4096 && (stmt->lookup || stmt->lower_id || stmt->upper_id ||
-                                            stmt->probe_list || stmt->range_active))
+    if (end > pos && end - pos <= 4096 && !stmt->scan_fallback && (stmt->lookup || stmt->lower_id ||
+                                            stmt->upper_id || stmt->probe_list || stmt->range_active))
         (void)ds_vec_reserve(&change->items, end - pos);
     status = stmt->portion_name ? portion_bounds(stmt) : DB_OK;
     if (stmt->kind == ST_UPDATE) {
@@ -791,7 +794,8 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     }
     for (; status == DB_OK && pos < end; pos++) {
         if (DB_INTERRUPTED(stmt->db)) { status = DB_CANCELLED; break; }
-        edit.position = (stmt->probe_list || stmt->range_active) ? stmt->probe_slots[pos] : pos;
+        edit.position = (stmt->probe_list || stmt->range_active) && !stmt->scan_fallback ?
+                        stmt->probe_slots[pos] : pos;
         edit.after = NULL;
         if (db_slot(stmt->table, edit.position)->stored == NULL) continue;
         stmt->left_id = db_slot(stmt->table, edit.position)->id;

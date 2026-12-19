@@ -1837,6 +1837,13 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
     return DB_OK;
 }
 
+void db_join_key_approx(db_join_t *join, size_t left, size_t right)
+{
+    db_join_key_t *key;
+    for (key = join->keys; key; key = key->next)
+        if (key->left == left && key->right == right) key->approx = 1;
+}
+
 /* Constant for one execution. An outer reference is constant for one
  * evaluation of its subquery, which re-executes when the value changes. */
 static int is_bound_value(const db_expr_t *expr)
@@ -2048,6 +2055,7 @@ static db_status_t plan_computed_key(db_stmt_t *s, db_join_t *join, db_expr_t *e
 static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 {
     db_expr_t *column, *key;
+    db_status_t status;
     if (!join) plan_page_key(s, expr);
     if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT) {
         if (!join && s->table) plan_id_range(s, expr);
@@ -2084,9 +2092,12 @@ static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *exp
     }
     if (column->index < join->start) { column = expr->right; key = expr->left; }
     if (key->index >= join->start || column->index < join->start) return DB_OK;
-    return db_join_add_key(s, join, key->index, column->index - join->start,
-                           expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL,
-                           key->collation ? key->collation : column->collation);
+    status = db_join_add_key(s, join, key->index, column->index - join->start,
+                             expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL,
+                             key->collation ? key->collation : column->collation);
+    if (status == DB_OK && db_mixed_exact_approx(key->value.type, column->value.type))
+        db_join_key_approx(join, key->index, column->index - join->start);
+    return status;
 }
 
 
@@ -2363,7 +2374,7 @@ static void plan_unique_probe(db_stmt_t *s, db_join_t *join)
             const db_join_key_t *key;
             for (key = join->keys; key; key = key->next)
                 if (key->right == u->columns[k] && !key->nulls_match && key->collation == (int)u->collations[k] &&
-                    key->merged == DB_NONE)
+                    key->merged == DB_NONE && !key->approx)
                     break;
             if (!key) covered = 0;
             else join->unique_left[k] = key->left;

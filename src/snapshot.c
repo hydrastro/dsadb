@@ -2292,7 +2292,7 @@ static void block_window(const db_stmt_t *s, db_disk_scan_t *scan)
     scan->at = 0;
     scan->stop = b->count;
     if (!b->sorted || !b->count) return;
-    if (s->probe_list && s->probe_values) {
+    if (s->probe_list && s->probe_values && !s->scan_fallback) {
         pk = b->table->primary;
         first = last = NULL;
         for (i = 0; i < s->probe_value_count; i++) {
@@ -2827,8 +2827,10 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     size_t width;
     int use_slots;
     disk = s->table->disk;
-    use_slots = disk->index ? s->range_active && (s->probe_list || s->probe_query) :
-                             s->probe_list || s->range_active;
+    /* scan_fallback: a DOUBLE key several integer keys round to reads every
+     * block, the WHERE deciding. */
+    use_slots = s->scan_fallback ? 0 : disk->index ? s->range_active && (s->probe_list || s->probe_query) :
+                s->probe_list || s->range_active;
     scan = s->disk_scan;
     if (!scan) {
         scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));

@@ -778,6 +778,59 @@ int db_primary_key(const db_value_t *v, db_key_t *out)
     return 1;
 }
 
+/* A BIGINT's key from its value: two's complement, low byte first, as
+ * db_primary_key writes it. */
+void db_long_key(long k, db_key_t *out)
+{
+    unsigned long u;
+    int j;
+    memset(out, 0, sizeof(*out));
+    u = (unsigned long)k;
+    for (j = 0; j < 8; j++) {
+        out->bytes[j] = (unsigned char)(u & 255UL);
+        u >>= 8;
+    }
+    if (sizeof(long) < 8 && k < 0) memset(out->bytes + sizeof(long), 255, 8 - sizeof(long));
+}
+
+/* The integers a DOUBLE equals, as a comparison of an exact number with a
+ * DOUBLE reads them (the integer rounded to binary64): none for a fraction
+ * or a value past BIGINT, one below 2^53, and from 2^53 on every
+ * neighbour that rounds to it. Returns how many, *first the lowest. */
+size_t db_double_keys(double x, long *first)
+{
+    long k, lo, hi;
+    *first = 0;
+    if (x - x != 0.0) return 0;
+    if (x >= 9223372036854775808.0) {
+        if (x > 9223372036854775808.0 || sizeof(long) < 8) return 0;
+        k = LONG_MAX;
+    } else if (x < -9223372036854775808.0) return 0;
+    else if (sizeof(long) < 8 && (x > (double)LONG_MAX || x < (double)LONG_MIN)) return 0;
+    else k = (long)x;
+    if ((double)k != x) return 0;
+    lo = hi = k;
+    if (x >= 9007199254740992.0 || x <= -9007199254740992.0) {
+        while (hi < LONG_MAX && (double)(hi + 1) == x) hi++;
+        while (lo > LONG_MIN && (double)(lo - 1) == x) lo--;
+    }
+    *first = lo;
+    return (size_t)((unsigned long)hi - (unsigned long)lo) + 1;
+}
+
+/* A value a probe of an integer key reads: 1 with its key, 0 when no key
+ * can equal it, -1 when several can (a DOUBLE from 2^53 on). */
+int db_probe_key(const db_value_t *v, db_key_t *out)
+{
+    long first;
+    size_t n;
+    if (v->type != DB_DOUBLE) return db_primary_key(v, out);
+    n = db_double_keys(v->u.real, &first);
+    if (n != 1) return n ? -1 : 0;
+    db_long_key(first, out);
+    return 1;
+}
+
 void db_decode_bigint(const db_key_t *key, db_value_t *out)
 {
     magnitude_t a;
