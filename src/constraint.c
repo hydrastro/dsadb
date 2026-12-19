@@ -589,7 +589,7 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
     if (ds_vec_size(&t->foreign_keys) == DB_MAX_FOREIGN_KEYS)
         return db_fail(db, DB_CORRUPT, 0, "too many stored foreign keys");
     return db_foreign_key_load(db, t, name, parent, columns, parent_columns, count, flags & 7,
-                               (flags >> 3) & 7, (flags >> 6) & 1, (flags >> 8) & 3);
+                               (flags >> 3) & 7, (flags >> 6) & 1, (flags >> 8) & 7);
 }
 
 /* Log replay of tag 14. The kind has always been recorded. A CHECK

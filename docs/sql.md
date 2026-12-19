@@ -1794,9 +1794,47 @@ rows with equal key columns as long as their periods do not overlap. It
 is checked once each statement is complete, including referential
 actions and MERGE, so rows may trade periods within one statement. NULL
 key columns never conflict unless the key says NULLS NOT DISTINCT. Such
-a key cannot be referenced by a foreign key or used as an ON CONFLICT
-target, and an INTEGER PRIMARY KEY with WITHOUT OVERLAPS is a composite
-key, not the table's integer key.
+a key can be referenced only by a temporal foreign key (below), cannot
+be an ON CONFLICT target, and an INTEGER PRIMARY KEY with WITHOUT
+OVERLAPS is a composite key, not the table's integer key.
+
+### Temporal foreign keys
+
+```sql
+CREATE TABLE products (id INTEGER, price DECIMAL(8,2), vf DATE, vt DATE,
+    PERIOD FOR valid (vf, vt),
+    PRIMARY KEY (id, valid WITHOUT OVERLAPS));
+CREATE TABLE offers (offer INTEGER, product INTEGER, vf DATE, vt DATE,
+    PERIOD FOR valid (vf, vt),
+    FOREIGN KEY (product, PERIOD valid) REFERENCES products (id, PERIOD valid));
+
+INSERT INTO products VALUES (5, 10.00, DATE '2024-01-01', DATE '2024-07-01'),
+                            (5, 12.00, DATE '2024-07-01', DATE '2025-01-01');
+INSERT INTO offers VALUES (1, 5, DATE '2024-06-01', DATE '2024-09-01');   -- covered by both rows
+INSERT INTO offers VALUES (2, 5, DATE '2024-12-01', DATE '2025-02-01');   -- 23503: past the product
+DELETE FROM products FOR PORTION OF valid FROM DATE '2024-06-15' TO DATE '2024-06-20'
+ WHERE id = 5;                                                           -- 23503: offer 1 needs it
+```
+
+`FOREIGN KEY (columns, PERIOD p) REFERENCES parent (columns, PERIOD q)`
+(SQL:2011's temporal referential constraint, spelled as in PostgreSQL
+18) names the table's period last on both sides; `REFERENCES parent`
+alone takes the parent's primary key. The referenced columns must be a
+`WITHOUT OVERLAPS` key of the parent, and both periods DATE or TIMESTAMP.
+A child row with all key columns non-NULL needs parent rows with its key
+whose periods, joined, cover its own period [start, end) without a gap:
+one parent row, or several that meet. It is checked like any foreign
+key: after each statement, or at COMMIT when the constraint is DEFERRABLE
+and deferred, against the rows as the statement left them. So a parent's
+DELETE, a narrowed period, a changed key, and UPDATE or DELETE ... FOR
+PORTION OF on either table fail only when some child is left with a gap,
+and a statement may move periods between parent rows as long as every
+child stays covered. As in PostgreSQL, the actions are NO ACTION only:
+ON DELETE or ON UPDATE with RESTRICT, CASCADE, SET NULL or SET DEFAULT
+are refused (0A000). MATCH FULL refuses partly NULL keys; a table may
+reference itself. A snapshot transaction that relied on a parent row
+another transaction has since removed or given another period retries
+(40001). `pg_get_constraintdef` and dumps write the PERIOD back.
 
 Period predicates (T502) compare a period named by the table (`p` or `alias.p`) or `PERIOD (start, end)` with another period:
 `OVERLAPS`, `EQUALS`, `CONTAINS`, `PRECEDES`, `SUCCEEDS`,

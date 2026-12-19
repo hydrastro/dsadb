@@ -146,7 +146,31 @@ static db_unique_t *referenced_unique(const db_foreign_key_t *fk, const db_table
 
 static int is_primary(const db_foreign_key_t *fk, const db_table_t *parent)
 {
-    return fk->count == 1 && parent->primary != DB_NONE && parent->primary == fk->parent_columns[0];
+    return !fk->temporal && fk->count == 1 && parent->primary != DB_NONE &&
+           parent->primary == fk->parent_columns[0];
+}
+
+/* A temporal key references a WITHOUT OVERLAPS key on the same columns:
+ * its period is the parent's. */
+static db_unique_t *temporal_unique(const db_foreign_key_t *fk, const db_table_t *parent)
+{
+    db_unique_t *u;
+    size_t i, j, k;
+    for (i = 0; i < ds_vec_size(&parent->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&parent->uniques, i);
+        if (u->count != fk->count || !u->overlaps) continue;
+        for (j = 0; j < u->count; j++) {
+            for (k = 0; k < fk->count && fk->parent_columns[k] != u->columns[j]; k++) {}
+            if (k == fk->count) break;
+        }
+        if (j == u->count) return u;
+    }
+    return NULL;
+}
+
+static db_unique_t *referenced_key(const db_foreign_key_t *fk, const db_table_t *parent)
+{
+    return fk->temporal ? temporal_unique(fk, parent) : referenced_unique(fk, parent);
 }
 
 /* Does a constraint of another table, or of t, reference this UNIQUE? */
@@ -163,7 +187,7 @@ int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u)
         child = *(db_table_t **)value;
         for (i = 0; i < ds_vec_size(&child->foreign_keys); i++) {
             fk = fk_at(child, i);
-            if (fk->parent == t && !is_primary(fk, t) && referenced_unique(fk, t) == u) return 1;
+            if (fk->parent == t && !is_primary(fk, t) && referenced_key(fk, t) == u) return 1;
         }
     }
     return 0;
@@ -173,7 +197,7 @@ const char *db_foreign_key_target(const db_foreign_key_t *fk)
 {
     db_unique_t *u;
     if (!fk->parent || is_primary(fk, fk->parent)) return NULL;
-    u = referenced_unique(fk, fk->parent);
+    u = referenced_key(fk, fk->parent);
     return u ? u->name : NULL;
 }
 
@@ -183,7 +207,7 @@ size_t db_foreign_key_position(const db_foreign_key_t *fk, size_t j)
     db_unique_t *u;
     size_t k;
     if (!fk->parent || is_primary(fk, fk->parent)) return 1;
-    u = referenced_unique(fk, fk->parent);
+    u = referenced_key(fk, fk->parent);
     for (k = 0; u && k < u->count; k++)
         if (u->columns[k] == fk->parent_columns[j]) return k + 1;
     return j + 1;
@@ -208,7 +232,17 @@ static db_status_t bind_parent(db_t *db, const db_table_t *t, db_foreign_key_t *
     for (j = 0; j < fk->count; j++)
         if (fk->columns[j] >= ds_vec_size(&t->columns) || fk->parent_columns[j] >= ds_vec_size(&parent->columns))
             return db_fail(db, code, offset, "invalid foreign key column");
-    if (!is_primary(fk, parent) && !referenced_unique(fk, parent))
+    if (fk->temporal) {
+        /* Both periods: DATE with DATE or TIMESTAMP, like keys. */
+        if (!t->period_name || !parent->period_name)
+            return db_fail(db, code, offset, "a PERIOD foreign key joins two tables with periods");
+        child_col = (db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, t->period_start);
+        parent_col = (db_column_t *)ds_vec_at(&parent->columns, parent->period_start);
+        if (key_class(child_col->type) != key_class(parent_col->type))
+            return db_fail(db, code, offset, "the periods of a PERIOD foreign key have incompatible types");
+        if (!temporal_unique(fk, parent))
+            return db_fail(db, code, offset, "referenced columns are not a WITHOUT OVERLAPS key");
+    } else if (!is_primary(fk, parent) && !referenced_unique(fk, parent))
         return db_fail(db, code, offset, "referenced columns are not a PRIMARY KEY or UNIQUE constraint");
     for (j = 0; j < fk->count; j++) {
         child_col = (db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, fk->columns[j]);
@@ -270,13 +304,22 @@ db_status_t db_attach_foreign_keys(db_stmt_t *s, db_table_t *t)
         fk->match_full = def->match_full;
         fk->deferrable = def->deferrable;
         fk->initially_deferred = def->initially_deferred;
+        fk->temporal = def->period != NULL;
         status = DB_OK;
-        if (!def->parent_count) {
+        if (def->period && (!t->period_name || strcmp(def->period, t->period_name)))
+            status = db_fail(db, DB_NOT_FOUND, def->offset, "PERIOD names the table's period");
+        else if (def->parent_period && (!parent->period_name || strcmp(def->parent_period, parent->period_name)))
+            status = db_fail(db, DB_NOT_FOUND, def->offset, "PERIOD names the referenced table's period");
+        else if (!def->parent_count) {
             db_unique_t *key;
             key = db_unique_primary(parent);
-            if (!db_has_primary(parent) || (key && key->overlaps))
-                status = db_fail(db, DB_CONSTRAINT, def->offset, key ? "a foreign key cannot reference a WITHOUT OVERLAPS key" :
-                                 "referenced table has no primary key");
+            if (!db_has_primary(parent) || (key && !key->overlaps != !fk->temporal))
+                status = db_fail(db, DB_CONSTRAINT, def->offset,
+                                 !key ? "referenced table has no primary key" :
+                                 fk->temporal ? "a PERIOD foreign key references a WITHOUT OVERLAPS key" :
+                                 "a foreign key cannot reference a WITHOUT OVERLAPS key");
+            else if (fk->temporal && !key)
+                status = db_fail(db, DB_CONSTRAINT, def->offset, "a PERIOD foreign key references a WITHOUT OVERLAPS key");
             else if (def->count != (key ? key->count : 1))
                 status = db_fail(db, DB_CONSTRAINT, def->offset, "foreign key and primary key widths differ");
             else if (key) memcpy(fk->parent_columns, key->columns, key->count * sizeof(*key->columns));
@@ -327,6 +370,7 @@ db_status_t db_foreign_key_load(db_t *db, db_table_t *t, const char *name, const
     fk->match_full = match_full;
     fk->deferrable = deferral & 1;
     fk->initially_deferred = (deferral >> 1) & 1;
+    fk->temporal = (deferral >> 2) & 1;
     fk->name = db_copy(db, name, strlen(name));
     if (!fk->name) { db_free(db, fk); return db_alloc_error(db); }
     status = DB_OK;
@@ -487,9 +531,184 @@ static db_status_t check_parent(db_t *db, const db_foreign_key_t *fk, db_value_t
                          "could not serialize foreign key check: referenced key changed after snapshot");
 }
 
+/* ---- temporal keys --------------------------------------------------------- */
+
+/* A parent row's period, for the asked key it belongs to. */
+typedef struct span {
+    size_t group, pos;
+    db_value_t start, end;
+} span_t;
+
+static int span_order(const void *a, const void *b)
+{
+    const span_t *x, *y;
+    int c;
+    x = (const span_t *)a;
+    y = (const span_t *)b;
+    if (x->group != y->group) return x->group < y->group ? -1 : 1;
+    c = db_compare_values(&x->start, &y->start);
+    if (c) return c;
+    return (x->pos > y->pos) - (x->pos < y->pos);
+}
+
+/* A snapshot transaction leans on the parent rows it saw: one that
+ * another transaction has since removed, rekeyed or given another period
+ * means a retry, as for an ordinary key. */
+static db_status_t span_still_there(db_t *db, const db_foreign_key_t *fk, const span_t *span)
+{
+    const db_edit_t *edit;
+    const db_table_t *parent;
+    db_value_t key[DB_MAX_COLUMNS], latest[DB_MAX_COLUMNS];
+    parent = fk->parent;
+    edit = db_snapshot_last_edit(db, parent, span->pos);
+    if (!edit) return DB_OK;
+    if (edit->after && edit->before && row_key(fk, edit->before, 0, key) > 0 &&
+        row_key(fk, edit->after, 0, latest) > 0) {
+        tag_parent_keys(fk, key);
+        tag_parent_keys(fk, latest);
+        if (same_key(fk, key, latest) &&
+            !db_compare_values(&edit->after[parent->period_start], &span->start) &&
+            !db_compare_values(&edit->after[parent->period_end], &span->end)) return DB_OK;
+    }
+    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                         "could not serialize foreign key check: referenced period changed after snapshot");
+}
+
+/* Temporal keys (T181's PERIOD): each child row's period [start, end)
+ * must lie within the union of the periods of the parent rows with its
+ * key. The asked rows stay in memory meanwhile; their keys are chained in
+ * a map, then one pass over the parent collects the periods of those keys
+ * alone, as WITHOUT OVERLAPS checks do (unique.c). A gap fails the
+ * child's insert or update, or, from the parent's side, its change. */
+static db_status_t check_periods(db_t *db, const db_foreign_key_t *fk, const db_table_t *child,
+                                 const db_value_t *const *rows, size_t count, int parent_side)
+{
+    db_map_t groups;
+    db_row_holder_t held;
+    db_value_t key[DB_MAX_COLUMNS], cursor;
+    const db_value_t *row;
+    const db_table_t *parent;
+    ds_vec_t spans;
+    span_t span, *all;
+    size_t width, i, k, n, groups_count, *group, *first, *ask_group;
+    db_status_t status;
+    bool inserted;
+    int covered;
+    if (!count) return DB_OK;
+    parent = fk->parent;
+    width = fk->count;
+    status = db_tuple_map_db(db, &groups, &width, sizeof(size_t), DB_MAP_ROLE_OTHER);
+    if (status != DB_OK) return status;
+    ask_group = (size_t *)db_alloc(db, count * sizeof(size_t));
+    if (!ask_group) {
+        db_map_destroy(&groups);
+        return db_alloc_error(db);
+    }
+    groups_count = 0;
+    for (i = 0; status == DB_OK && i < count; i++) {
+        ask_group[i] = DB_NONE;
+        if (row_key(fk, rows[i], 1, key) <= 0) continue;
+        tag_parent_keys(fk, key);
+        group = (size_t *)db_map_emplace(&groups, key, &inserted);
+        if (!group) { status = db_alloc_error(db); break; }
+        if (inserted) *group = groups_count++;
+        ask_group[i] = *group;
+    }
+    memset(&held, 0, sizeof(held));
+    ds_vec_init(&spans, sizeof(span_t), &db->context);
+    for (k = 0; status == DB_OK && groups_count && k < ds_vec_size((ds_vec_t *)&parent->rows); k++) {
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        row = db_row_peek(db, (db_table_t *)parent, db_slot((db_table_t *)parent, k), &held);
+        if (!row || row_key(fk, row, 0, key) <= 0) continue;
+        tag_parent_keys(fk, key);
+        group = (size_t *)db_map_get(&groups, key);
+        if (!group) continue;
+        span.group = *group;
+        span.pos = k;
+        span.start = row[parent->period_start];
+        span.end = row[parent->period_end];
+        if (span.start.type == DB_NULL || span.end.type == DB_NULL) continue;
+        if (ds_vec_push(&spans, &span) != DS_OK) status = db_alloc_error(db);
+    }
+    db_row_holder_release(db, &held);
+    if (status == DB_OK) status = db_row_fault_check(db);
+    n = ds_vec_size(&spans);
+    all = n ? (span_t *)ds_vec_at(&spans, 0) : NULL;
+    if (n > 1) qsort(all, n, sizeof(span_t), span_order);
+    /* first[g] .. first[g + 1]: group g's periods, by start. */
+    first = NULL;
+    if (status == DB_OK) {
+        first = (size_t *)db_calloc(db, groups_count + 1, sizeof(size_t));
+        if (!first) status = db_alloc_error(db);
+    }
+    if (status == DB_OK) {
+        for (k = 0; k < n; k++) first[all[k].group + 1]++;
+        for (k = 0; k < groups_count; k++) first[k + 1] += first[k];
+    }
+    for (i = 0; status == DB_OK && i < count; i++) {
+        const db_value_t *start, *end;
+        if (ask_group[i] == DB_NONE) continue;
+        start = &rows[i][child->period_start];
+        end = &rows[i][child->period_end];
+        if (start->type == DB_NULL || end->type == DB_NULL || db_compare_values(start, end) >= 0) continue;
+        cursor = *start;
+        covered = 0;
+        for (k = first[ask_group[i]]; status == DB_OK && k < first[ask_group[i] + 1]; k++) {
+            if (db_compare_values(&all[k].end, &cursor) <= 0) continue;
+            if (db_compare_values(&all[k].start, &cursor) > 0) break;
+            if (db->hidden) status = span_still_there(db, fk, &all[k]);
+            cursor = all[k].end;
+            if (db_compare_values(&cursor, end) >= 0) { covered = 1; break; }
+        }
+        if (status == DB_OK && !covered)
+            status = parent_side ? parent_violation(db, fk, child) : child_violation(db, fk);
+    }
+    db_free(db, first);
+    ds_vec_destroy(&spans);
+    db_free(db, ask_group);
+    db_map_destroy(&groups);
+    return status;
+}
+
+/* Rows a check pass asks of temporal keys, checked together at its end. */
+typedef struct period_ask {
+    const db_foreign_key_t *fk;
+    const db_table_t *child;
+    const db_value_t *row;
+} period_ask_t;
+
+static db_status_t check_period_asks(db_t *db, ds_vec_t *asks)
+{
+    const db_value_t **rows;
+    period_ask_t *a, *b;
+    size_t i, j, n, total;
+    db_status_t status;
+    total = ds_vec_size(asks);
+    if (!total) return DB_OK;
+    rows = (const db_value_t **)db_alloc(db, total * sizeof(*rows));
+    if (!rows) return db_alloc_error(db);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < total; i++) {
+        a = (period_ask_t *)ds_vec_at(asks, i);
+        if (!a->fk) continue;
+        n = 0;
+        for (j = i; j < total; j++) {
+            b = (period_ask_t *)ds_vec_at(asks, j);
+            if (b->fk != a->fk) continue;
+            rows[n++] = b->row;
+            if (j > i) b->fk = NULL;
+        }
+        status = check_periods(db, a->fk, a->child, rows, n, 0);
+    }
+    db_free(db, rows);
+    return status;
+}
+
 /* A new or changed child row must have its parent. Rows that an action
- * set to a default value are checked here too, so every changed row is. */
-static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, const check_scope_t *scope)
+ * set to a default value are checked here too, so every changed row is.
+ * A temporal key's rows join `asks`, checked together afterwards. */
+static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, const check_scope_t *scope,
+                                   ds_vec_t *asks)
 {
     db_foreign_key_t *fk;
     db_value_t key[DB_MAX_COLUMNS];
@@ -504,7 +723,13 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
             sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
             return db_fail(db, DB_CONSTRAINT, 0, message);
         }
-        if (state) {
+        if (state && fk->temporal) {
+            period_ask_t ask;
+            ask.fk = fk;
+            ask.child = t;
+            ask.row = row;
+            if (ds_vec_push(asks, &ask) != DS_OK) return db_alloc_error(db);
+        } else if (state) {
             db_status_t status;
             status = check_parent(db, fk, key);
             if (status != DB_OK) return status;
@@ -513,12 +738,44 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
     return DB_OK;
 }
 
+/* Every stored row of a temporal key's child, against its parents. */
+static db_status_t validate_periods(db_t *db, db_table_t *t, const db_foreign_key_t *fk)
+{
+    const db_value_t **rows;
+    db_value_t key[DB_MAX_COLUMNS];
+    size_t pos, n;
+    db_status_t status;
+    int state;
+    rows = (const db_value_t **)db_alloc(db, (ds_vec_size(&t->rows) + 1) * sizeof(*rows));
+    if (!rows) return db_alloc_error(db);
+    n = 0;
+    status = DB_OK;
+    for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
+        const db_value_t *row;
+        if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
+        /* Evicted rows come back: their cells must last the check. */
+        row = db_row_get(db, t, db_slot(t, pos));
+        if (!row) continue;
+        state = row_key(fk, row, 1, key);
+        if (state < 0) {
+            char message[160];
+            sprintf(message, "MATCH FULL foreign key %.63s is partly NULL", fk->name);
+            status = db_fail(db, DB_CONSTRAINT, 0, message);
+        } else if (state) rows[n++] = row;
+    }
+    if (status == DB_OK) status = db_row_fault_check(db);
+    if (status == DB_OK) status = check_periods(db, fk, t, rows, n, 0);
+    db_free(db, rows);
+    return status;
+}
+
 static db_status_t validate_rows(db_t *db, db_table_t *t, const db_foreign_key_t *fk, db_row_holder_t *held)
 {
     db_row_slot_t *slot;
     db_value_t key[DB_MAX_COLUMNS];
     size_t pos;
     int state;
+    if (fk->temporal) return validate_periods(db, t, fk);
     for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
         if (DB_INTERRUPTED(db)) return DB_CANCELLED;
         slot = db_slot(t, pos);
@@ -557,6 +814,13 @@ db_status_t db_check_references(db_t *db, db_table_t *t)
     for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
         fk = fk_at(t, i);
         if (!fk->parent || fk->parent->disk || t->disk) continue;
+        if (fk->temporal) {
+            db_status_t status;
+            status = validate_periods(db, t, fk);
+            if (status == DB_CONSTRAINT) status = db_fail(db, DB_CORRUPT, 0, "stored row violates a foreign key");
+            if (status != DB_OK) { db_row_holder_release(db, &held); return status; }
+            continue;
+        }
         for (pos = 0; pos < ds_vec_size(&t->rows); pos++) {
             slot = db_slot(t, pos);
             if (!slot->stored) continue;
@@ -822,16 +1086,19 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     db_row_slot_t *slot;
     db_row_holder_t held;
     db_stmt_t *rules;
+    ds_vec_t asked;
     size_t width, pos, r, *hit, columns, *candidates, candidate_count, at, end;
     ds_status_t rc;
     db_status_t status;
     int scan;
     memset(&held, 0, sizeof(held));
+    ds_vec_init(&asked, sizeof(const db_value_t *), &db->context);
     columns = fk->count;
     status = db_tuple_map_db(db, &removed, &columns, sizeof(size_t), DB_MAP_ROLE_OTHER);
-    if (status != DB_OK) return status;
+    if (status != DB_OK) { ds_vec_destroy(&asked); return status; }
     if (db_map_reserve(&removed, count) != DS_OK) {
         db_map_destroy(&removed);
+        ds_vec_destroy(&asked);
         return db_alloc_error(db);
     }
     for (r = 0; r < count; r++) {
@@ -841,6 +1108,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         rc = db_map_insert(&removed, tagged, &r);
         if (rc != DS_OK && rc != DS_EXISTS) {
             db_map_destroy(&removed);
+            ds_vec_destroy(&asked);
             return db_alloc_error(db);
         }
     }
@@ -848,6 +1116,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         status = check_new_children(db, child, fk, &removed);
         if (status != DB_OK) {
             db_map_destroy(&removed);
+            ds_vec_destroy(&asked);
             return status;
         }
     }
@@ -878,6 +1147,13 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         tag_parent_keys(fk, key);
         hit = (size_t *)db_map_get(&removed, key);
         if (!hit) continue;
+        if (fk->temporal) {
+            /* The child may still lie within what is left of its parents. */
+            const db_value_t *kept;
+            kept = db_row_get(db, child, slot);
+            if (kept && ds_vec_push(&asked, &kept) != DS_OK) status = db_alloc_error(db);
+            continue;
+        }
         if (action == REF_NO_ACTION || action == REF_RESTRICT) { status = parent_violation(db, fk, child); break; }
         /* The row changes: the slot's own, back in memory (evict.c). */
         status = db_row_load(db, child, slot, &before);
@@ -897,6 +1173,9 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     }
     db_row_holder_release(db, &held);
     if (status == DB_OK) status = db_row_fault_check(db);
+    if (status == DB_OK && ds_vec_size(&asked))
+        status = check_periods(db, fk, child, (const db_value_t *const *)ds_vec_data(&asked), ds_vec_size(&asked), 1);
+    ds_vec_destroy(&asked);
     db_map_destroy(&removed);
     db_free(db, candidates);
     if (status == DB_OK && ds_vec_size(&change.items)) {
@@ -912,9 +1191,18 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     return status;
 }
 
+/* An UPDATE kept a row's period as it was. */
+static int same_period(const db_table_t *t, const db_edit_t *edit)
+{
+    return edit->after && !db_compare_values(&edit->before[t->period_start], &edit->after[t->period_start]) &&
+           !db_compare_values(&edit->before[t->period_end], &edit->after[t->period_end]);
+}
+
 /* Parent keys that the journal entries [start, end) removed through one
  * constraint: keys of deleted rows, or keys an UPDATE changed. In the
- * final pass (NO ACTION) a key that the parent holds again is not gone. */
+ * final pass (NO ACTION) a key that the parent holds again is not gone.
+ * A temporal key's parent also loses time when a period shrinks: its
+ * children are checked again against what remains. */
 static db_status_t parent_changes(db_t *db, const fk_ref_t *ref, size_t start, size_t end, int deleting,
                                   int final, rules_cache_t *cache)
 {
@@ -946,9 +1234,9 @@ static db_status_t parent_changes(db_t *db, const fk_ref_t *ref, size_t start, s
             if (!edit->before || row_key(fk, edit->before, 0, old) <= 0) continue;
             if (!deleting) {
                 state = row_key(fk, edit->after, 0, fresh);
-                if (state > 0 && same_key(fk, old, fresh)) continue;
+                if (state > 0 && same_key(fk, old, fresh) && (!fk->temporal || same_period(fk->parent, edit))) continue;
             }
-            if (final && parent_slot(fk, old)) continue;
+            if (final && !fk->temporal && parent_slot(fk, old)) continue;
             count++;
         }
     }
@@ -983,10 +1271,12 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
     db_row_slot_t *slot;
     db_table_t *t;
     fk_ref_t *ref;
+    ds_vec_t asks;
     size_t i, j, end;
     db_status_t status;
     end = ds_vec_size(&db->journal);
     status = DB_OK;
+    ds_vec_init(&asks, sizeof(period_ask_t), &db->context);
     for (i = mark; status == DB_OK && i < end; i++) {
         entry = (db_change_t *)ds_vec_at(&db->journal, i);
         t = entry->table;
@@ -995,16 +1285,18 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
             for (j = 0; status == DB_OK && j < entry->count && entry->first + j < ds_vec_size(&t->rows); j++) {
                 /* The transaction's own rows: never evicted (evict.c). */
                 slot = db_slot(t, entry->first + j);
-                if (slot->stored) status = check_child_row(db, t, slot->stored, scope);
+                if (slot->stored) status = check_child_row(db, t, slot->stored, scope, &asks);
             }
         } else if (entry->kind == ST_UPDATE) {
             for (j = 0; status == DB_OK && j < ds_vec_size(&entry->items); j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
                 if (edit->after && db_slot(t, edit->position)->stored == edit->after)
-                    status = check_child_row(db, t, edit->after, scope);
+                    status = check_child_row(db, t, edit->after, scope, &asks);
             }
         }
     }
+    if (status == DB_OK) status = check_period_asks(db, &asks);
+    ds_vec_destroy(&asks);
     for (i = 0; status == DB_OK && i < ds_vec_size(refs); i++) {
         ref = (fk_ref_t *)ds_vec_at(refs, i);
         if (!in_scope(db, scope, ref->fk)) continue;

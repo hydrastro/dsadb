@@ -299,18 +299,29 @@ static const db_generated_t *generated_of(const db_table_t *t, size_t column)
     return NULL;
 }
 
+/* A key's columns, then a temporal key's PERIOD. */
+static void put_key_columns(db_sql_text_t *b, const db_table_t *t, const size_t *columns, size_t count, int temporal)
+{
+    put_columns(b, t, columns, count);
+    if (!temporal || !t->period_name || !b->size) return;
+    b->size--;
+    db_sql_put(b, ", PERIOD ");
+    put_name(b, t->period_name);
+    db_sql_put(b, ")");
+}
+
 /* A foreign key's clause: FOREIGN KEY (...) REFERENCES parent (...) .... */
 static void put_foreign_key(db_sql_text_t *b, const db_table_t *t, const db_foreign_key_t *f)
 {
     db_sql_put(b, "CONSTRAINT ");
     put_name(b, f->name);
     db_sql_put(b, " FOREIGN KEY ");
-    put_columns(b, t, f->columns, f->count);
+    put_key_columns(b, t, f->columns, f->count, f->temporal);
     db_sql_put(b, " REFERENCES ");
     if (f->parent) {
         put_key(b, f->parent->name);
         db_sql_put(b, " ");
-        put_columns(b, f->parent, f->parent_columns, f->count);
+        put_key_columns(b, f->parent, f->parent_columns, f->count, f->temporal);
     } else if (f->parent_name) put_key(b, f->parent_name);
     if (f->match_full) db_sql_put(b, " MATCH FULL");
     if (f->on_delete != REF_NO_ACTION) {

@@ -367,6 +367,17 @@ static void write_view(snapshot_stream_t *s, db_table_t *view)
 /* The parent's name for a table record. A log record of CREATE replays
  * before the later renames of its transaction, so it names the parent as
  * it was when the child was created. */
+/* A foreign key's action byte: ON DELETE, ON UPDATE << 3, MATCH FULL <<
+ * 6, and 128 when a second byte follows: INITIALLY DEFERRED, a temporal
+ * key (PERIOD) << 1, NOT DEFERRABLE << 2. */
+static void write_actions(snapshot_stream_t *s, const db_foreign_key_t *fk)
+{
+    int more;
+    more = fk->deferrable || fk->temporal;
+    write_byte(s, fk->on_delete | (fk->on_update << 3) | (fk->match_full << 6) | (more ? 128 : 0));
+    if (more) write_byte(s, fk->initially_deferred | (fk->temporal << 1) | (fk->deferrable ? 0 : 4));
+}
+
 static const char *parent_name_at(snapshot_stream_t *s, const db_table_t *table, const db_foreign_key_t *fk,
                                   const db_change_t *creation)
 {
@@ -734,9 +745,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                 write_byte(s, (int)fk->count);
                 for (j = 0; j < fk->count; j++) write_byte(s, (int)fk->columns[j]);
                 for (j = 0; j < fk->count; j++) write_byte(s, (int)positions[j]);
-                write_byte(s, fk->on_delete | (fk->on_update << 3) | (fk->match_full << 6) |
-                              (fk->deferrable ? 128 : 0));
-                if (fk->deferrable) write_byte(s, fk->initially_deferred);
+                write_actions(s, fk);
             }
         }
         if (ds_vec_size(&table->indexes)) {
@@ -3536,9 +3545,10 @@ typedef struct stored_foreign {
     int flags, deferral;
 } stored_foreign_t;
 
-/* The action byte; bit 7 announces a deferral byte (bit 0 INITIALLY
- * DEFERRED). Returns the actions, sets deferral to DEFERRABLE | INITIALLY
- * DEFERRED << 1. */
+/* The action byte; bit 7 announces a second byte (bit 0 INITIALLY
+ * DEFERRED, bit 1 a temporal key, bit 2 NOT DEFERRABLE). Returns the
+ * actions, sets deferral to DEFERRABLE | INITIALLY DEFERRED << 1 |
+ * PERIOD << 2. */
 static int read_actions(snapshot_stream_t *s, int *deferral)
 {
     int flags, extra;
@@ -3547,8 +3557,8 @@ static int read_actions(snapshot_stream_t *s, int *deferral)
     if (s->status != DB_OK) return 0;
     if (flags & 128) {
         extra = read_byte(s);
-        if (s->status == DB_OK && extra > 1) corrupt(s);
-        *deferral = 1 | (extra << 1);
+        if (s->status == DB_OK && (extra > 7 || (extra & 5) == 5)) corrupt(s);
+        *deferral = (extra & 4 ? 0 : 1) | ((extra & 1) << 1) | ((extra & 2) << 1);
         flags &= 127;
     }
     if (s->status == DB_OK && ((flags & 7) > REF_SET_DEFAULT || ((flags >> 3) & 7) > REF_SET_DEFAULT)) corrupt(s);
@@ -4459,8 +4469,7 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
         for (j = 0; j < fk->count; j++) write_byte(s, (int)fk->columns[j]);
         parent_columns_at(s, fk, entry, positions);
         for (j = 0; j < fk->count; j++) write_byte(s, (int)positions[j]);
-        write_byte(s, fk->on_delete | (fk->on_update << 3) | (fk->match_full << 6) | (fk->deferrable ? 128 : 0));
-        if (fk->deferrable) write_byte(s, fk->initially_deferred);
+        write_actions(s, fk);
     }
 }
 

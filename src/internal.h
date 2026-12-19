@@ -582,6 +582,7 @@ typedef struct db_foreign_key {
     size_t parent_columns[DB_MAX_COLUMNS];
     int on_delete, on_update, match_full;
     int deferrable, initially_deferred;
+    int temporal;                  /* PERIOD: the child's period lies within its parents' (T181). */
     int separate_wal;              /* ALTER added it after the table's CREATE. */
     unsigned long mode_serial;     /* SET CONSTRAINTS in transaction number mode_serial: */
     int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
@@ -1604,6 +1605,7 @@ typedef struct db_foreign_key_def {
     char *columns[DB_MAX_COLUMNS];
     char *parent;
     char *parent_columns[DB_MAX_COLUMNS];
+    char *period, *parent_period;  /* FOREIGN KEY (k, PERIOD p) REFERENCES t (k, PERIOD q) */
     int on_delete, on_update, match_full;
     int deferrable, initially_deferred;
 } db_foreign_key_def_t;

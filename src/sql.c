@@ -8652,8 +8652,23 @@ static int reference_action(parser_t *p)
     return REF_SET_DEFAULT;
 }
 
-/* [FOREIGN KEY (columns)] REFERENCES parent [(columns)] [MATCH FULL|SIMPLE]
- * [ON DELETE action] [ON UPDATE action], after FOREIGN or REFERENCES. */
+/* A key list's last item may be PERIOD name (a temporal foreign key):
+ * takes it and returns 1. A column named period is just a column. */
+static int period_item(parser_t *p, char **period)
+{
+    parser_t look;
+    if (!keyword(p, "period")) return 0;
+    look = *p;
+    advance(&look);
+    if (look.token == TK_COMMA || look.token == TK_RPAREN) return 0;
+    advance(p);
+    *period = identifier(p);
+    return 1;
+}
+
+/* [FOREIGN KEY (columns [, PERIOD p])] REFERENCES parent [(columns [, PERIOD
+ * q])] [MATCH FULL|SIMPLE] [ON DELETE action] [ON UPDATE action], after
+ * FOREIGN or REFERENCES. */
 static void foreign_key(parser_t *p, char *name, char *column)
 {
     db_foreign_key_def_t def;
@@ -8667,6 +8682,7 @@ static void foreign_key(parser_t *p, char *name, char *column)
         expect(p, TK_LPAREN);
         while (p->status == DB_OK) {
             if (def.count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many FOREIGN KEY columns"); return; }
+            if (period_item(p, &def.period)) break;
             def.columns[def.count++] = identifier(p);
             if (p->token != TK_COMMA) break;
             advance(p);
@@ -8679,11 +8695,21 @@ static void foreign_key(parser_t *p, char *name, char *column)
         advance(p);
         while (p->status == DB_OK) {
             if (def.parent_count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many referenced columns"); return; }
+            if (period_item(p, &def.parent_period)) break;
             def.parent_columns[def.parent_count++] = identifier(p);
             if (p->token != TK_COMMA) break;
             advance(p);
         }
         expect(p, TK_RPAREN);
+        /* Both lists name a PERIOD, or neither does. */
+        if (p->status == DB_OK && !def.period != !def.parent_period) {
+            parse_fail(p, DB_SYNTAX, "a PERIOD foreign key names a PERIOD in both column lists");
+            return;
+        }
+    }
+    if (p->status == DB_OK && def.period && !def.count) {
+        parse_fail(p, DB_SYNTAX, "a PERIOD foreign key needs another key column");
+        return;
     }
     if (p->status == DB_OK) {
         /* Referencing needs REFERENCES on the columns (or the key) named. */
@@ -8736,6 +8762,11 @@ static void foreign_key(parser_t *p, char *name, char *column)
     if (p->status != DB_OK) return;
     if (def.initially_deferred && !def.deferrable) {
         parse_fail(p, DB_SYNTAX, "INITIALLY DEFERRED needs DEFERRABLE"); return;
+    }
+    /* A temporal key's other actions would change only part of a period:
+     * like PostgreSQL, NO ACTION alone. */
+    if (def.period && (def.on_delete != REF_NO_ACTION || def.on_update != REF_NO_ACTION)) {
+        parse_fail(p, DB_UNSUPPORTED, "a PERIOD foreign key supports only NO ACTION"); return;
     }
     if (p->stmt->db->foreign_checks_off && p->stmt->kind == ST_CREATE && p->stmt->table_name) {
         /* FOREIGN_KEY_CHECKS = 0 (MySQL's dumps): the key waits, as ALTER

@@ -495,6 +495,16 @@ static char rule_code(int rule)
     }
 }
 
+/* A column list's last item: ", PERIOD p)" for a temporal foreign key, or
+ * ", p WITHOUT OVERLAPS)" for its key (PostgreSQL 18's spellings). */
+static void period_suffix(char *out, const char *period, const char *after)
+{
+    out[strlen(out) - 1] = '\0';
+    strcat(out, after ? ", " : ", PERIOD ");
+    put_ident(out, period);
+    strcat(out, after ? after : ")");
+}
+
 /* pg_get_constraintdef's text; out has room for 1,000 bytes. */
 static void constraint_definition(const constraint_t *c, char *out, size_t capacity)
 {
@@ -503,16 +513,20 @@ static void constraint_definition(const constraint_t *c, char *out, size_t capac
         strcpy(out, c->type == 'p' ? "PRIMARY KEY " : "UNIQUE ");
         if (c->index.nulls_not_distinct) strcpy(out, "UNIQUE NULLS NOT DISTINCT ");
         column_list(c->table, c->index.columns, c->index.count, out);
+        if (c->index.u && c->index.u->overlaps && c->table->period_name)
+            period_suffix(out, c->table->period_name, " WITHOUT OVERLAPS)");
     } else if (c->type == 'f') {
         const db_foreign_key_t *fk;
         const char *rule;
         fk = c->fk;
         strcpy(out, "FOREIGN KEY ");
         column_list(c->table, fk->columns, fk->count, out);
+        if (fk->temporal && c->table->period_name) period_suffix(out, c->table->period_name, NULL);
         strcat(out, " REFERENCES ");
         if (fk->parent) {
             qualified(fk->parent->name, out + strlen(out));
             column_list(fk->parent, fk->parent_columns, fk->count, out);
+            if (fk->temporal && fk->parent->period_name) period_suffix(out, fk->parent->period_name, NULL);
         } else if (fk->parent_name) put_ident(out, fk->parent_name);
         if (fk->match_full) strcat(out, " MATCH FULL");
         rule = rule_text(fk->on_update);
