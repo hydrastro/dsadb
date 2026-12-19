@@ -293,12 +293,6 @@ indexes need their own transaction, recovery and policy contract.
   data-changing statements over the same graphs.
 - **A binary document codec (D01)**, versioned, beside the JSON text.
 
-### Tests
-
-- **The randomized two-hop search in CI (R16).** Vary supplier edges,
-  duplicates, roles, k and budgets; compare forced relational, native and
-  automatic plans, record each seed and reduce mismatches.
-
 ## Not planned
 
 These come from a wider task list and are left out on purpose:

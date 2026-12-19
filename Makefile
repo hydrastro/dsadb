@@ -342,6 +342,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/bitmaps.py $(abspath $(PYTHON_MODULE)) 6
 	$(PYTHON) tests/text_indexes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/bm25.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/two_hop_random.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
@@ -586,6 +587,12 @@ demo-graph-risk: $(PYTHON_MODULE)
 	@echo "Open $(BUILD_DIR)/graph-risk-demo.html"
 
 .PHONY: bench-hybrid test-hybrid
+SEEDS ?= 40
+FIRST ?= 1
+.PHONY: test-two-hop
+test-two-hop: $(PYTHON_MODULE)
+	$(PYTHON) tests/two_hop_random.py $(abspath $(PYTHON_MODULE)) $(SEEDS) $(FIRST)
+
 test-hybrid: test-window-hybrid test-hybrid-reference test-hybrid-indexes $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) tests/hybrid.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/hybrid/windows.py $(abspath $(PYTHON_MODULE))

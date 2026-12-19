@@ -318,7 +318,15 @@ parameters, fallback and candidate counts with and without forced eviction.
 It also interrupts warmed probes, injects allocation failures and checks
 the next execution of the same statement. `make test-hybrid-reference`
 compares a seven-scenario SQL fixture and an independent C89 enumeration
-to reviewed rows. `make test-hybrid` runs both targets and compares window
+to reviewed rows. `make test-two-hop` draws the same search at random
+(`SEEDS=400 FIRST=1` to change how many and which): parallel routes and
+self-loops, permissions on routes and vertices, tenants, budgets, k,
+hidden offers and system-time versions. Each seed's ranked rows must be
+equal five ways: a Python enumeration, the relational query of joins,
+and GRAPH_TABLE's `MATCH ANY` within two hops under a role whose row
+policies hide what it may not use, with `native_graph_search` off, on
+(its plan naming the native search) and as built. A mismatch prints its
+seed and the smallest instance that still disagrees, as SQL. `make test-hybrid` runs both targets and compares window
 results with SQLite over the same token, plain coordinates and squared
 distances. Additional checks compare L1, cosine and inner-product ranks
 with scalar arithmetic. The tests cover NULLs, ties, updates, rollback,
