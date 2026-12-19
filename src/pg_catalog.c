@@ -737,6 +737,10 @@ static const db_info_field_t dsadb_index_advice_fields[] = {
     {"schemaname", T}, {"relname", T}, {"column_name", T}, {"condition", T}, {"scans", L}, {"rows_read", L},
     {"rows_kept", L}, {"saving", L}, {"last_scan", DB_TIMESTAMP_TZ}, {"suggestion", T}
 };
+/* Each ledger table's rows and the hash a digest records (ledger.c). */
+static const db_info_field_t dsadb_ledger_fields[] = {
+    {"ledger_id", L}, {"schemaname", T}, {"relname", T}, {"rows", L}, {"hash", T}
+};
 /* The engines behind the planner and their costs (engine.c). */
 static const db_info_field_t dsadb_engines_fields[] = {
     {"engine", T}, {"model", T}, {"answers", T}, {"cost", T}, {"in_build", B}
@@ -845,6 +849,7 @@ static const struct {
     R("dsadb_engines", INFO_DSADB_ENGINES, dsadb_engines_fields),
     R("dsadb_cubes", INFO_DSADB_CUBES, dsadb_cubes_fields),
     R("dsadb_index_advice", INFO_DSADB_INDEX_ADVICE, dsadb_index_advice_fields),
+    R("dsadb_ledger", INFO_DSADB_LEDGER, dsadb_ledger_fields),
     R("pg_stats", INFO_PG_STATS, pg_stats_fields),
     R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
     R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
@@ -2008,6 +2013,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return db_cube_rows(db, view);
     case INFO_DSADB_INDEX_ADVICE:
         return advice_rows(db, view);
+    case INFO_DSADB_LEDGER:
+        return db_ledger_rows(db, view);
     case INFO_DSADB_BUFFER_POOL: {
         db_heap_stats_t heap;
         db_value_t cells[18];
@@ -2482,7 +2489,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_terminate_backend", PGF_TERMINATE_BACKEND, 1, 2, DB_BOOLEAN},
     {"dsadb_regclass", PGF_REGCLASS, 1, 1, DB_TEXT}, {"dsadb_regtype", PGF_REGTYPE, 1, 1, DB_TEXT},
     {"dsadb_regnamespace", PGF_REGNAMESPACE, 1, 1, DB_TEXT}, {"dsadb_regrole", PGF_REGROLE, 1, 1, DB_TEXT},
-    {"dsadb_regproc", PGF_REGPROC, 1, 1, DB_TEXT}
+    {"dsadb_regproc", PGF_REGPROC, 1, 1, DB_TEXT},
+    {"dsadb_ledger_digest", PGF_LEDGER_DIGEST, 0, 0, DB_TEXT},
+    {"dsadb_ledger_verify", PGF_LEDGER_VERIFY, 1, 1, DB_BIGINT}
 };
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
 
@@ -2570,6 +2579,10 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             if (args[k].type == DB_NULL) return DB_OK;
     }
     switch (code) {
+    case PGF_LEDGER_DIGEST:
+        return db_ledger_digest(s, out);
+    case PGF_LEDGER_VERIFY:
+        return db_ledger_verify(s, &args[0], out);
     case PGF_FORMAT_TYPE:
         format_type(db, oid, args[1].type == DB_NULL ? -1 : oid_argument(&args[1]), buffer);
         return text_result(s, buffer, out);

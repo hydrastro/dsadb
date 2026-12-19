@@ -9123,13 +9123,68 @@ static int storage_choice(parser_t *p)
     return 0;
 }
 
+/* ledger = on | off (true, false, yes, no, 1, 0, or the word quoted):
+ * 1 on, 2 off. */
+static int ledger_choice(parser_t *p)
+{
+    static const char *const names[] = {"on", "true", "yes", "1", "off", "false", "no", "0"};
+    size_t i, size;
+    const char *text;
+    char digit[2];
+    int number;
+    text = NULL;
+    size = 0;
+    number = 0;
+    if (p->token == TK_STRING && !p->binary) {
+        text = string_literal(p, &size);
+        if (!text) return 0;
+    } else if (p->token == TK_NUMBER && p->end - p->start == 1) {
+        digit[0] = p->sql[p->start];
+        digit[1] = '\0';
+        text = digit;
+        size = 1;
+        number = 1;
+    }
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (text ? size == strlen(names[i]) && !ascii_differ(text, names[i]) : keyword(p, names[i])) {
+            if (!text || number) advance(p);
+            return i < 4 ? 1 : 2;
+        }
+    }
+    parse_fail(p, DB_SYNTAX, "expected ledger = on or off");
+    return 0;
+}
+
 /* WITH (parameter [= value], ...) of a table: storage sets its policy,
- * the others (PostgreSQL's fillfactor, autovacuum_*, ...) change nothing. */
+ * ledger makes it a ledger table (ledger.c), the others (PostgreSQL's
+ * fillfactor, autovacuum_*, ...) change nothing. */
 static void table_parameters(parser_t *p, int reset)
 {
     expect(p, TK_LPAREN);
     while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) {
-        if (keyword(p, "storage") && (reset || followed_by(p, TK_EQ, NULL))) {
+        if (keyword(p, "ledger") && (reset || followed_by(p, TK_EQ, NULL))) {
+            advance(p);
+            if (reset) p->stmt->ledger = 2;
+            else {
+                advance(p);
+                p->stmt->ledger = ledger_choice(p);
+            }
+        } else if (keyword(p, "ledger_id") && !reset && followed_by(p, TK_EQ, NULL)) {
+            /* The number a dump gives the ledger table back (ledger.c). */
+            unsigned long n;
+            size_t i;
+            advance(p);
+            advance(p);
+            n = 0;
+            if (p->token == TK_NUMBER && p->end - p->start <= 9)
+                for (i = p->start; i < p->end; i++) n = n * 10 + (unsigned long)(p->sql[i] - '0');
+            if (!n || p->stmt->kind != ST_CREATE) {
+                parse_fail(p, DB_SYNTAX, "ledger_id takes a positive number, in CREATE TABLE");
+                return;
+            }
+            p->stmt->ledger_id = n;
+            advance(p);
+        } else if (keyword(p, "storage") && (reset || followed_by(p, TK_EQ, NULL))) {
             advance(p);
             if (reset) p->stmt->storage_policy = DB_STORAGE_AUTO + 1;
             else {

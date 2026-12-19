@@ -1178,6 +1178,23 @@ db_status_t db_row_encode(db_t *db, db_table_t *table, const db_value_t *row, ds
     return s.status;
 }
 
+/* Some of a row's cells as a snapshot stores them, appended to out: the
+ * columns at columns[0 .. count - 1], in that order (ledger.c hashes
+ * them). */
+db_status_t db_cells_encode(db_t *db, const db_table_t *table, const db_value_t *row, const size_t *columns,
+                            size_t count, ds_vec_t *out)
+{
+    snapshot_stream_t s;
+    size_t i;
+    memset(&s, 0, sizeof(s));
+    s.db = db;
+    s.status = DB_OK;
+    s.bytes_out = out;
+    for (i = 0; i < count && s.status == DB_OK; i++)
+        write_cell(&s, (const db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, columns[i]), &row[columns[i]]);
+    return s.status;
+}
+
 /* The row db_row_encode wrote, in exactly size bytes, under the same
  * columns. */
 db_status_t db_row_decode(db_t *db, db_table_t *table, const unsigned char *bytes, size_t size,

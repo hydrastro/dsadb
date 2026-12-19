@@ -211,6 +211,8 @@ int db_txn_parkable(db_t *db)
         if (!t || t->disk || t->detached || entry->unjournaled || t->info || t->view_text) return 0;
         if (entry->kind == ST_INSERT && ds_vec_size((ds_vec_t *)&entry->items) != entry_rows(entry)) return 0;
         if (db_references_involved(db, t) || db_has_overlaps((db_table_t *)t)) return 0;
+        /* A ledger table's rows join it in commit order (ledger.c). */
+        if (db_is_ledger(db, (db_table_t *)t)) return 0;
         rows += entry_rows(entry);
         if (rows > DB_PARK_ROWS) return 0;
     }

@@ -225,10 +225,10 @@ indexes need their own transaction, recovery and policy contract.
   tree: recent writes in memory, sorted runs with Bloom filters, and
   compaction, under the same log, snapshots and constraints. CQL's
   workloads are its first users.
-- **Ledger tables (L01, L02).** An opt-in table whose changes cannot go
-  unnoticed: each commit's rows join a hash chain, a digest can be kept
-  elsewhere, and a call verifies the table against it, after SQL
-  Server's ledger tables.
+- **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
+  take inserts only. Let them take updates and deletes too, the versions
+  they replace kept as history and every change hashed in commit order,
+  as SQL Server's updatable ledger tables do.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
@@ -328,7 +328,7 @@ These come from a wider task list and are left out on purpose:
 | Plain or encrypted files | most / SQLCipher, TDE | planned (S10) | plain |
 | B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | planned (W03) | B+ tree |
 | Exact or approximate vectors | exact scans / HNSW, IVFFlat | exact SQL, opt-in [native cosine candidates](vector-ann.md); persistent indexes planned (V01) | exact |
-| Plain or tamper-evident tables | most / SQL Server's ledger tables | planned (L01) | plain |
+| Plain or tamper-evident tables | most / SQL Server's ledger tables | `WITH (ledger = on)`: [ledger tables](sql.md#ledger-tables), append-only | plain |
 
 ## How a feature is accepted
 

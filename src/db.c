@@ -1044,6 +1044,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     defining = db->defining;
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_matview_guard(stmt);
+    if (status == DB_OK) status = db_ledger_guard(stmt);
     if (status == DB_OK && db->writer && !db_paged_allowed(stmt))
         status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
     if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
@@ -1076,6 +1077,7 @@ db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *sco
     defining = db->defining;
     status = db_parse(stmt, sql, strlen(sql));
     if (status == DB_OK) status = db_matview_guard(stmt);
+    if (status == DB_OK) status = db_ledger_guard(stmt);
     /* A procedure reads a paged database; it cannot change it. */
     if (status == DB_OK && db->read_store && ((stmt->kind != ST_SELECT && stmt->kind != ST_CALL) || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
@@ -6651,22 +6653,29 @@ static db_status_t execute_instead(db_stmt_t *stmt)
 
 static db_status_t execute_changes(db_stmt_t *stmt);
 
-/* Assertions are checked when the outermost data change ends: the change
- * runs in a transaction of its own when none is open. */
+/* Assertions are checked when the outermost data change ends, and that
+ * no row of a ledger table changed or went (ledger.c): the change runs
+ * in a transaction of its own when none is open. */
 static db_status_t execute_write(db_stmt_t *stmt)
 {
     db_t *db;
     db_status_t status;
     size_t mark;
-    int implicit;
+    int implicit, ledger;
     db = stmt->db;
-    if (!db->has_assertions || db->trigger_depth || (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE &&
-        stmt->kind != ST_DELETE && stmt->kind != ST_MERGE && stmt->kind != ST_TRUNCATE))
+    if (db->trigger_depth || (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE &&
+        stmt->kind != ST_MERGE && stmt->kind != ST_TRUNCATE))
         return execute_changes(stmt);
+    /* What could reach a ledger table's rows: the statement's own table,
+     * a MERGE, a trigger or a foreign key's action. */
+    ledger = db_ledger_present(db) && (stmt->kind == ST_MERGE || db->has_triggers || db->foreign_keys ||
+                                       !stmt->table || db_is_ledger(db, stmt->table));
+    if (!db->has_assertions && !ledger) return execute_changes(stmt);
     implicit = begin_implicit(db);
     mark = ds_vec_size(&db->journal);
     status = execute_changes(stmt);
-    if (status == DB_OK) status = db_check_assertions(db, mark, 0, NULL);
+    if (status == DB_OK && ledger) status = db_ledger_check(db, mark);
+    if (status == DB_OK && db->has_assertions) status = db_check_assertions(db, mark, 0, NULL);
     return end_implicit(db, implicit, mark, status);
 }
 

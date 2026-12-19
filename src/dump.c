@@ -787,6 +787,8 @@ static void table_rows(dump_t *d, const object_t *o)
     }
     db_sql_put(&q, " FROM ");
     db_sql_qualified(&q, o->key);
+    /* A ledger table's rows come back in their order, keeping its hash. */
+    if (db_is_ledger(d->db, t)) db_sql_put(&q, " ORDER BY ROW_ID()");
     db_sql_put(&head, overriding ? ") OVERRIDING SYSTEM VALUE VALUES\n" : ") VALUES\n");
     if (q.failed || head.failed) d->status = db_alloc_error(d->db);
     if (d->status != DB_OK || !count) {

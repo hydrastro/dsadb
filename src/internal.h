@@ -482,7 +482,8 @@ typedef enum db_info_kind {
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
     INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES,
     INFO_DSADB_CUBES,              /* The cubes MDX reads (cube.c). */
-    INFO_DSADB_INDEX_ADVICE        /* Indexes the scans seen would have used (analyze.c). */
+    INFO_DSADB_INDEX_ADVICE,       /* Indexes the scans seen would have used (analyze.c). */
+    INFO_DSADB_LEDGER              /* Each ledger table's rows and hash (ledger.c). */
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* analyze.c: index advice. A scan of a table whose own condition on a
@@ -543,7 +544,8 @@ enum {
     PGF_IS_IN_RECOVERY, PGF_CURRENT_WAL_LSN, PGF_LAST_WAL_REPLAY_LSN, PGF_LAST_XACT_REPLAY_TIMESTAMP,
     PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
-    PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE
+    PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
+    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -673,6 +675,10 @@ typedef struct db_table {
     int storage;
     const void *storage_source;
     unsigned long storage_serial;
+    /* Whether it is a ledger table (ledger.c), cached the same way. */
+    int ledger;
+    const void *ledger_source;
+    unsigned long ledger_serial;
     char *name;
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
@@ -2506,6 +2512,8 @@ struct db_stmt {
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
     int storage_policy;            /* WITH (storage = ...) or SET: DB_STORAGE_* + 1; 0 none. */
+    int ledger;                    /* WITH (ledger = ...) or SET: 1 on, 2 off; 0 none. */
+    unsigned long ledger_id;       /* WITH (ledger_id = n): the ledger table's number, as dumps keep it. */
     char *partition_key_text;      /* WITH (partition_key = '...'): key_layout.c reads it. */
     char *clustering_order_text;   /* WITH (clustering_order = '...'). */
     int owner_change;              /* ALTER SCHEMA ... OWNER TO: its entry replaced. */
@@ -2829,7 +2837,7 @@ struct db_stmt {
     /* db_comment_need's answers, asked before the statement ran: whether
      * its storage policy and its key layout follow it (CREATE ... IF NOT
      * EXISTS of a table that is there changes neither). */
-    int follow_storage, follow_layout;
+    int follow_storage, follow_layout, follow_ledger;
     int language;                  /* Prepared from a client's text: DB_LANGUAGE_* + 1; 0 internal. */
     char *cql_info[4];             /* CQL text's types, marker names and table (db_cql_info). */
     struct mdx_query *mdx;         /* ST_MDX: the query, its cube read (mdx.c). */
@@ -3441,6 +3449,20 @@ int db_key_layout_set(db_t *db, const db_table_t *t);
 db_status_t db_key_layout_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
 int db_key_layout_need(db_stmt_t *s);
 db_status_t db_key_layout_follow(db_stmt_t *s);
+/* Ledger tables (ledger.c): tamper-evident tables that take inserts only. */
+int db_ledger_present(db_t *db);
+int db_is_ledger(db_t *db, db_table_t *t);
+int db_ledger_need(db_stmt_t *s);
+db_status_t db_ledger_follow(db_stmt_t *s);
+db_status_t db_ledger_set(db_t *db, db_table_t *t, int on);
+db_status_t db_ledger_guard(db_stmt_t *s);
+db_status_t db_ledger_check(db_t *db, size_t mark);
+db_status_t db_ledger_ddl(db_t *db, db_table_t *t, db_sql_text_t *b);
+db_status_t db_ledger_digest(db_stmt_t *s, db_value_t *out);
+db_status_t db_ledger_verify(db_stmt_t *s, const db_value_t *digest, db_value_t *out);
+db_status_t db_ledger_rows(db_t *db, db_table_t *view);
+db_status_t db_cells_encode(db_t *db, const db_table_t *table, const db_value_t *row, const size_t *columns,
+                            size_t count, ds_vec_t *out);
 
 /* A table's column mirror, as dsadb_storage shows it. */
 typedef struct db_mirror_info {

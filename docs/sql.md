@@ -2,7 +2,7 @@
 
 The SQL dsadb runs: most of SQL:2023's relational language. PostgreSQL's and MySQL's dialects are in [compatibility.md](compatibility.md).
 
-**On this page:** [SQL at a glance](#sql-at-a-glance) · [Character and numeric columns](#character-and-numeric-columns) · [Defaults, averages and scalar functions](#defaults-averages-and-scalar-functions) · [Dates, times and timestamps](#dates-times-and-timestamps) · [Bitwise SQL](#bitwise-sql) · [Generating rows and dates](#generating-rows-and-dates) · [Selecting, grouping and sorting projected columns](#selecting-grouping-and-sorting-projected-columns) · [Querying for matches and missing matches](#querying-for-matches-and-missing-matches) · [Grouping by a primary key](#grouping-by-a-primary-key) · [Create a table from a query](#create-a-table-from-a-query) · [Named queries and derived tables](#named-queries-and-derived-tables) · [Subqueries in expressions](#subqueries-in-expressions) · [Combine query results](#combine-query-results) · [Window functions](#window-functions) · [Comma-separated FROM lists](#comma-separated-from-lists) · [Recursive queries](#recursive-queries) · [Approximate numbers](#approximate-numbers) · [CHECK constraints](#check-constraints) · [RETURNING](#returning) · [Correlated subqueries](#correlated-subqueries) · [Generated primary keys and ANY_VALUE](#generated-primary-keys-and-any_value) · [Grouping sets](#grouping-sets) · [Views](#views) · [Storage policies](#storage-policies) · [Changing columns](#changing-columns) · [UNIQUE constraints](#unique-constraints) · [MERGE](#merge) · [SQL:2023 literals](#sql2023-literals) · [Regression and correlation](#regression-and-correlation) · [Ordered aggregates](#ordered-aggregates) · [approx_count_distinct: HyperLogLog from DSA](#approx_count_distinct-hyperloglog-from-dsa) · [LATERAL](#lateral) · [Sequences and identity columns](#sequences-and-identity-columns) · [Generated columns](#generated-columns) · [SIMILAR TO and more string functions](#similar-to-and-more-string-functions) · [Foreign keys](#foreign-keys) · [Changing constraints](#changing-constraints) · [Row membership, column aliases and transaction modes](#row-membership-column-aliases-and-transaction-modes) · [Deferred constraints](#deferred-constraints) · [Regular expressions](#regular-expressions) · [SEARCH and CYCLE in recursive queries](#search-and-cycle-in-recursive-queries) · [Sampling, percentages and CORRESPONDING](#sampling-percentages-and-corresponding) · [Unicode case mapping and trims](#unicode-case-mapping-and-trims) · [Intervals](#intervals) · [SQL-invoked functions](#sql-invoked-functions) · [Triggers](#triggers) · [OVERLAPS and UNIQUE predicates](#overlaps-and-unique-predicates) · [Row pattern recognition (MATCH_RECOGNIZE)](#row-pattern-recognition-match_recognize) · [Domains](#domains) · [The MATCH predicate](#the-match-predicate) · [Assertions](#assertions) · [Unicode normalization](#unicode-normalization) · [LIKE, chained transactions and session values](#like-chained-transactions-and-session-values) · [Data change delta tables](#data-change-delta-tables) · [Primary keys of any type, and upserts on any key](#primary-keys-of-any-type-and-upserts-on-any-key) · [Application-time periods and WITHOUT OVERLAPS](#application-time-periods-and-without-overlaps) · [UPDATE and DELETE FOR PORTION OF, and correlation names](#update-and-delete-for-portion-of-and-correlation-names) · [System-versioned tables](#system-versioned-tables) · [DROP ... RESTRICT and CASCADE, DEFAULT in MERGE](#drop--restrict-and-cascade-default-in-merge) · [Extended CASE, row values, hypothetical set functions and more syntax](#extended-case-row-values-hypothetical-set-functions-and-more-syntax) · [SQLSTATE codes and hash grouping within the sort budget](#sqlstate-codes-and-hash-grouping-within-the-sort-budget) · [Temporary tables, column type changes, and faster paged probes](#temporary-tables-column-type-changes-and-faster-paged-probes) · [Binary strings and dynamic SQL](#binary-strings-and-dynamic-sql) · [Time zones](#time-zones) · [Cursors](#cursors) · [Session statements](#session-statements) · [Schemas](#schemas) · [Arrays and multisets](#arrays-and-multisets) · [Roles and privileges](#roles-and-privileges) · [Procedures and SQL/PSM](#procedures-and-sqlpsm) · [Functions with SQL/PSM bodies](#functions-with-sqlpsm-bodies) · [Conformance metadata](#conformance-metadata) · [Named arguments, schema and dynamic statements in procedures](#named-arguments-schema-and-dynamic-statements-in-procedures) · [Result sets from procedures](#result-sets-from-procedures) · [Modules](#modules) · [Subqueries in CHECK](#subqueries-in-check) · [Overloaded routines](#overloaded-routines) · [Table functions](#table-functions) · [COMMENT ON](#comment-on) · [Materialized views](#materialized-views) · [UUIDs](#uuids) · [Collations](#collations) · [Enumerated types](#enumerated-types) · [Vectors](#vectors) · [Full-text search](#full-text-search) · [Row-level security](#row-level-security) · [Foreign tables](#foreign-tables) · [Spatial functions](#spatial-functions) · [Partitioned tables](#partitioned-tables) · [Named time zones](#named-time-zones)
+**On this page:** [SQL at a glance](#sql-at-a-glance) · [Character and numeric columns](#character-and-numeric-columns) · [Defaults, averages and scalar functions](#defaults-averages-and-scalar-functions) · [Dates, times and timestamps](#dates-times-and-timestamps) · [Bitwise SQL](#bitwise-sql) · [Generating rows and dates](#generating-rows-and-dates) · [Selecting, grouping and sorting projected columns](#selecting-grouping-and-sorting-projected-columns) · [Querying for matches and missing matches](#querying-for-matches-and-missing-matches) · [Grouping by a primary key](#grouping-by-a-primary-key) · [Create a table from a query](#create-a-table-from-a-query) · [Named queries and derived tables](#named-queries-and-derived-tables) · [Subqueries in expressions](#subqueries-in-expressions) · [Combine query results](#combine-query-results) · [Window functions](#window-functions) · [Comma-separated FROM lists](#comma-separated-from-lists) · [Recursive queries](#recursive-queries) · [Approximate numbers](#approximate-numbers) · [CHECK constraints](#check-constraints) · [RETURNING](#returning) · [Correlated subqueries](#correlated-subqueries) · [Generated primary keys and ANY_VALUE](#generated-primary-keys-and-any_value) · [Grouping sets](#grouping-sets) · [Views](#views) · [Storage policies](#storage-policies) · [Changing columns](#changing-columns) · [UNIQUE constraints](#unique-constraints) · [MERGE](#merge) · [SQL:2023 literals](#sql2023-literals) · [Regression and correlation](#regression-and-correlation) · [Ordered aggregates](#ordered-aggregates) · [approx_count_distinct: HyperLogLog from DSA](#approx_count_distinct-hyperloglog-from-dsa) · [LATERAL](#lateral) · [Sequences and identity columns](#sequences-and-identity-columns) · [Generated columns](#generated-columns) · [SIMILAR TO and more string functions](#similar-to-and-more-string-functions) · [Foreign keys](#foreign-keys) · [Changing constraints](#changing-constraints) · [Row membership, column aliases and transaction modes](#row-membership-column-aliases-and-transaction-modes) · [Deferred constraints](#deferred-constraints) · [Regular expressions](#regular-expressions) · [SEARCH and CYCLE in recursive queries](#search-and-cycle-in-recursive-queries) · [Sampling, percentages and CORRESPONDING](#sampling-percentages-and-corresponding) · [Unicode case mapping and trims](#unicode-case-mapping-and-trims) · [Intervals](#intervals) · [SQL-invoked functions](#sql-invoked-functions) · [Triggers](#triggers) · [OVERLAPS and UNIQUE predicates](#overlaps-and-unique-predicates) · [Row pattern recognition (MATCH_RECOGNIZE)](#row-pattern-recognition-match_recognize) · [Domains](#domains) · [The MATCH predicate](#the-match-predicate) · [Assertions](#assertions) · [Unicode normalization](#unicode-normalization) · [LIKE, chained transactions and session values](#like-chained-transactions-and-session-values) · [Data change delta tables](#data-change-delta-tables) · [Primary keys of any type, and upserts on any key](#primary-keys-of-any-type-and-upserts-on-any-key) · [Application-time periods and WITHOUT OVERLAPS](#application-time-periods-and-without-overlaps) · [UPDATE and DELETE FOR PORTION OF, and correlation names](#update-and-delete-for-portion-of-and-correlation-names) · [System-versioned tables](#system-versioned-tables) · [Ledger tables](#ledger-tables) · [DROP ... RESTRICT and CASCADE, DEFAULT in MERGE](#drop--restrict-and-cascade-default-in-merge) · [Extended CASE, row values, hypothetical set functions and more syntax](#extended-case-row-values-hypothetical-set-functions-and-more-syntax) · [SQLSTATE codes and hash grouping within the sort budget](#sqlstate-codes-and-hash-grouping-within-the-sort-budget) · [Temporary tables, column type changes, and faster paged probes](#temporary-tables-column-type-changes-and-faster-paged-probes) · [Binary strings and dynamic SQL](#binary-strings-and-dynamic-sql) · [Time zones](#time-zones) · [Cursors](#cursors) · [Session statements](#session-statements) · [Schemas](#schemas) · [Arrays and multisets](#arrays-and-multisets) · [Roles and privileges](#roles-and-privileges) · [Procedures and SQL/PSM](#procedures-and-sqlpsm) · [Functions with SQL/PSM bodies](#functions-with-sqlpsm-bodies) · [Conformance metadata](#conformance-metadata) · [Named arguments, schema and dynamic statements in procedures](#named-arguments-schema-and-dynamic-statements-in-procedures) · [Result sets from procedures](#result-sets-from-procedures) · [Modules](#modules) · [Subqueries in CHECK](#subqueries-in-check) · [Overloaded routines](#overloaded-routines) · [Table functions](#table-functions) · [COMMENT ON](#comment-on) · [Materialized views](#materialized-views) · [UUIDs](#uuids) · [Collations](#collations) · [Enumerated types](#enumerated-types) · [Vectors](#vectors) · [Full-text search](#full-text-search) · [Row-level security](#row-level-security) · [Foreign tables](#foreign-tables) · [Spatial functions](#spatial-functions) · [Partitioned tables](#partitioned-tables) · [Named time zones](#named-time-zones)
 
 ## SQL at a glance
 
@@ -1989,6 +1989,65 @@ history; `db_set_clock(db, NULL)` returns to the system clock.
 Fixes: an upsert (`ON CONFLICT ... DO UPDATE`) did not check WITHOUT
 OVERLAPS keys; DEFAULT in INSERT, UPDATE and MERGE for a NOT NULL
 generated column failed with a NOT NULL error.
+
+## Ledger tables
+
+```sql
+CREATE TABLE payments (id INTEGER PRIMARY KEY, payee TEXT, amount DECIMAL(12,2))
+  WITH (ledger = on);
+INSERT INTO payments VALUES (1, 'alice', 10.00), (2, 'bob', 7.50);
+SELECT dsadb_ledger_digest();               -- keep this text somewhere else
+-- {"time": "2026-12-19T17:35:01Z", "tables": [{"id": 1, "schema": "public",
+--   "table": "payments", "rows": 2, "hash": "bdd7f254...2e19"}], "hash": "0f4b19e5...b1b3"}
+UPDATE payments SET amount = 0 WHERE id = 1;   -- 42809: a ledger table takes inserts only
+SELECT dsadb_ledger_verify(?);              -- the digest: 2 rows verified, or XX001
+SELECT * FROM dsadb_ledger;                 -- ledger_id, schemaname, relname, rows, hash
+```
+
+A ledger table only ever gains rows, and whoever holds a digest of it
+can check that the rows the digest counted are all still there,
+unchanged and in their order: SQL Server's append-only ledger tables.
+`WITH (ledger = on)` makes one, and `ALTER TABLE t SET (ledger = on)`
+turns a table into one, its rows so far the first. A ledger table stays
+one (`ledger = off` and `RESET (ledger)` are refused) and is never
+temporary. UPDATE, DELETE, TRUNCATE, `ON CONFLICT ... DO UPDATE`,
+`SET DATA TYPE`, DROP COLUMN, ADD COLUMN with a default, NOT NULL or a
+generation clause, and routines or triggers holding one fail with 42809
+as they are prepared; a change that reaches a row some other way (a
+MERGE, a foreign key's CASCADE or SET NULL) fails its statement as it
+ends. Inserts of every kind, ADD COLUMN of a nullable column, renames,
+indexes, constraints that hold and grants are fine. A transaction that
+inserts into a ledger table keeps the database until it ends, the other
+sessions waiting, so the rows' ROW_ID order is the order they were
+committed in.
+
+A table's hash is SHA-256 over `dsadb ledger 1` and a newline, then,
+for each row in ROW_ID order, the size of its encoding in four
+big-endian bytes and the encoding: each visible column's cell as a
+snapshot stores it (a presence byte, then the value), up to the last
+one that is not NULL, so that a column added later leaves the rows
+before it as they hashed. `dsadb_ledger_digest()` returns as JSON each
+ledger table the session may read: its number (`id`, which follows
+renames), schema, name, rows and hash, and a hash of them all. Keep it
+where whoever could change the database cannot: another system, a
+write-once store, a timestamping service. `dsadb_ledger_verify(digest)`
+computes each table's hash over as many rows as the digest counted, so
+rows added since do not matter, and returns the rows verified. A row
+changed, removed, moved or put between others, a table dropped (its
+number stays taken) and a digest edited fail with XX001 naming the
+table. Both wait for the transaction's own ledger rows to commit
+(25001), and a table the session may not read fails verification with
+42501. Dumps write the table with `WITH (ledger = on, ledger_id = n)`
+and its rows in ROW_ID order, so a restored copy verifies against the
+same digests.
+
+A digest vouches for what it counted: rows added after the latest one
+wait for the next, and someone able to rewrite both the database and
+every copy of its digests can rewrite its history. A paged reader does
+not read ledgers (0A000). Hashing takes about half a microsecond per
+row. `tests/ledger.py` checks the hashes against a model of random
+tables and inserts, and the verdicts against tampered copies, edited
+digests, reopened files, restored dumps and concurrent sessions.
 
 ## DROP ... RESTRICT and CASCADE, DEFAULT in MERGE
 
