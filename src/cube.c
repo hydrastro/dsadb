@@ -193,6 +193,8 @@ static int stops(ddl_t *d, const char *const *words)
 /* An SQL expression up to , or ) or one of words, outside parentheses
  * and brackets: its tokens as written, each run of space and comments
  * one space, so it splices into SQL as one balanced piece. */
+static int type_clause(const ddl_t *d);
+
 static char *expression(ddl_t *d, const char *const *words, const char *what)
 {
     db_sql_text_t b;
@@ -206,7 +208,7 @@ static char *expression(ddl_t *d, const char *const *words, const char *what)
         int t;
         t = d->lex.token;
         if (t == MT_END) break;
-        if (!depth && (t == MT_COMMA || t == MT_RPAREN || stops(d, words))) break;
+        if (!depth && (t == MT_COMMA || t == MT_RPAREN || stops(d, words) || (tokens && type_clause(d)))) break;
         if (t == MT_SEMI || t == MT_PARAM) {
             syntax(d, t == MT_SEMI ? "unexpected ;" : "parameters cannot appear in a cube");
             break;
@@ -251,6 +253,20 @@ static char *bare_column(ddl_t *d, const char *expr)
     return out;
 }
 
+/* TYPE followed by one of its words: a stop for a level's expressions,
+ * so that a column called type still reads as one. */
+static int type_clause(const ddl_t *d)
+{
+    mdx_lex_t look;
+    size_t i;
+    if (!mdx_word(&d->lex, "type")) return 0;
+    look = d->lex;
+    mdx_next(&look);
+    for (i = 1; mdx_level_types[i]; i++)
+        if (mdx_word(&look, mdx_level_types[i])) return 1;
+    return 0;
+}
+
 static int level(ddl_t *d, mdx_level_def_t *lv)
 {
     static const char *const key_stops[] = {"as", "caption", "order", NULL};
@@ -273,6 +289,13 @@ static int level(ddl_t *d, mdx_level_def_t *lv)
             if (!keyword(d, "by")) return 0;
             if (lv->order) return syntax(d, "ORDER BY is given twice");
             lv->order = expression(d, other_stops, "an ordering");
+        } else if (type_clause(d)) {
+            size_t i;
+            mdx_next(&d->lex);
+            if (lv->type) return syntax(d, "TYPE is given twice");
+            for (i = 1; mdx_level_types[i] && !mdx_word(&d->lex, mdx_level_types[i]); i++) {}
+            lv->type = (int)i;
+            mdx_next(&d->lex);
         } else break;
     }
     return !failed(d);
@@ -280,6 +303,7 @@ static int level(ddl_t *d, mdx_level_def_t *lv)
 
 static int levels(ddl_t *d, mdx_hier_def_t *h)
 {
+    size_t i, last;
     if (!keyword(d, "levels") || !punct(d, MT_LPAREN, "expected (")) return 0;
     do {
         if (h->level_count == MDX_MAX_LEVELS) return syntax(d, "too many levels in a hierarchy");
@@ -288,6 +312,12 @@ static int levels(ddl_t *d, mdx_hier_def_t *h)
         if (d->lex.token != MT_COMMA) break;
         mdx_next(&d->lex);
     } while (!failed(d));
+    /* Typed levels go from coarse to fine, each type once. */
+    for (i = last = 0; !failed(d) && i < h->level_count; i++) {
+        if (!h->levels[i].type) continue;
+        if ((size_t)h->levels[i].type <= last) return syntax(d, "level types go from YEARS down to SECONDS, each once");
+        last = (size_t)h->levels[i].type;
+    }
     return punct(d, MT_RPAREN, "expected , or )");
 }
 
@@ -489,6 +519,10 @@ static void canonical(db_sql_text_t *b, const mdx_cube_def_t *c)
                 if (lv->order) {
                     db_sql_put(b, " ORDER BY ");
                     db_sql_put(b, lv->order);
+                }
+                if (lv->type) {
+                    db_sql_put(b, " TYPE ");
+                    db_sql_put(b, mdx_level_types[lv->type]);
                 }
             }
             db_sql_put(b, ")");

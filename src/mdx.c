@@ -523,6 +523,7 @@ static const mdx_function_t functions[] = {
     {"MemberValue", MDX_F_MEMBERVALUE, 1, 1, 1},
     {"Mid", MDX_F_MID, 2, 3, 0},
     {"Min", MDX_F_MIN, 1, 2, 0},
+    {"Mtd", MDX_F_MTD, 0, 1, 0},
     {"Name", MDX_F_NAME, 1, 1, 1},
     {"NextMember", MDX_F_NEXTMEMBER, 1, 1, 1},
     {"NonEmpty", MDX_F_NONEMPTY, 1, 2, 0},
@@ -536,6 +537,7 @@ static const mdx_function_t functions[] = {
     {"Power", MDX_F_POWER, 2, 2, 0},
     {"PrevMember", MDX_F_PREVMEMBER, 1, 1, 1},
     {"Properties", MDX_F_PROPERTIES, 2, 3, 0},
+    {"Qtd", MDX_F_QTD, 0, 1, 0},
     {"Rank", MDX_F_RANK, 2, 3, 0},
     {"Right", MDX_F_RIGHT, 2, 2, 0},
     {"Round", MDX_F_ROUND, 1, 2, 0},
@@ -568,7 +570,13 @@ static const mdx_function_t functions[] = {
     {"Variance", MDX_F_VAR, 1, 2, 0},
     {"VarianceP", MDX_F_VARP, 1, 2, 0},
     {"VarP", MDX_F_VARP, 1, 2, 0},
-    {"Ytd", MDX_F_YTD, 1, 1, 0}
+    {"Wtd", MDX_F_WTD, 0, 1, 0},
+    {"Ytd", MDX_F_YTD, 0, 1, 0}
+};
+
+/* TYPE's words, by MDX_LEVEL_*. */
+const char *const mdx_level_types[] = {
+    "REGULAR", "YEARS", "HALF_YEARS", "QUARTERS", "MONTHS", "WEEKS", "DAYS", "HOURS", "MINUTES", "SECONDS", NULL
 };
 
 const mdx_function_t *mdx_function(const char *name, size_t length)

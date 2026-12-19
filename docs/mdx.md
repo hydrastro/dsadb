@@ -74,7 +74,8 @@ CREATE [OR REPLACE] CUBE [IF NOT EXISTS] name ON fact_table (
     , ...
     [, CALCULATED MEASURE name AS 'mdx expression' [SOLVE_ORDER n]]...
 )
-level := expression [AS name] [CAPTION expression] [ORDER BY expression]
+level := expression [AS name] [CAPTION expression] [ORDER BY expression] [TYPE type]
+type  := YEARS | HALF_YEARS | QUARTERS | MONTHS | WEEKS | DAYS | HOURS | MINUTES | SECONDS
 DROP CUBE [IF EXISTS] name [, name]...
 ```
 
@@ -88,7 +89,10 @@ DROP CUBE [IF EXISTS] name [, name]...
   (2024, then Q1, then 3): names need only be unique among siblings.
   `CAPTION` gives the members' names (a month number shown as its name);
   `ORDER BY` orders siblings (otherwise by their keys, NULL last). A NULL
-  level value is a member named `#null`.
+  level value is a member named `#null`. `TYPE` marks a time level, as
+  Analysis Services' level types do: the types of one hierarchy go from
+  `YEARS` down to `SECONDS`, each once, and `Ytd`, `Qtd`, `Mtd` and `Wtd`
+  find their levels by them.
 - **Measures** are SQL aggregates over the fact's columns: `SUM(amount)`,
   `COUNT(*)`, `COUNT(DISTINCT customer)`, `AVG(price)`,
   `SUM(amount) / NULLIF(SUM(qty), 0)`, `COUNT(*) FILTER (WHERE amount >
@@ -177,7 +181,7 @@ older MDX writes it (`AS '[Measures].[a] * 2'`).
 | Kind | Functions |
 | --- | --- |
 | Members | `Members`, `AllMembers`, `Children`, `Parent`, `CurrentMember`, `DefaultMember`, `FirstChild`, `LastChild`, `FirstSibling`, `LastSibling`, `Siblings`, `PrevMember`, `NextMember`, `Lag`, `Lead`, `Ancestor`, `Ancestors`, `Ascendants`, `Descendants` (with `SELF`, `AFTER`, `BEFORE`, `BEFORE_AND_AFTER`, `SELF_AND_AFTER`, `SELF_AND_BEFORE`, `SELF_BEFORE_AFTER`, `LEAVES`), `Cousin`, `Item`, `DataMember`, `StrToMember`, `m1 : m2` ranges (open with `NULL`) |
-| Periods | `ParallelPeriod`, `OpeningPeriod`, `ClosingPeriod`, `PeriodsToDate`, `LastPeriods`, `Ytd` (to date within the hierarchy's first level) |
+| Periods | `ParallelPeriod`, `OpeningPeriod`, `ClosingPeriod`, `PeriodsToDate`, `LastPeriods`, `Ytd`, `Qtd`, `Mtd`, `Wtd` (to date within the level of type `YEARS`, `QUARTERS`, `MONTHS` or `WEEKS`; with no argument, of the current member of the first hierarchy that has one; `Ytd` on a hierarchy without types uses its first level) |
 | Sets | `{...}`, `CrossJoin` and `*`, `NonEmptyCrossJoin`, `Union` and `+`, `Except` and `-`, `Intersect` (each with `ALL`), `Distinct`, `Hierarchize` (`POST`), `Order` (`ASC`, `DESC`, `BASC`, `BDESC`), `TopCount`, `BottomCount`, `TopSum`, `BottomSum`, `TopPercent`, `BottomPercent`, `Filter`, `Head`, `Tail`, `Subset`, `NonEmpty`, `Generate` (of sets, or of strings with a delimiter), `Extract`, `DrilldownLevel`, `DrilldownMember` (`RECURSIVE`), `AddCalculatedMembers`, `StripCalculatedMembers`, `StrToSet`, `StrToTuple`, `Current`, `CurrentOrdinal` |
 | Values | `Sum`, `Avg`, `Min`, `Max`, `Median`, `Var`, `VarP`, `Stdev`, `StdevP`, `Aggregate`, `Count` (`INCLUDEEMPTY`, `EXCLUDEEMPTY`), `Rank`, `IIf`, `CASE`, `IsEmpty`, `CoalesceEmpty`, `IsLeaf`, `IsAncestor`, `IsSibling`, `IsGeneration`, `Value`, `StrToValue` |
 | Metadata | `Name`, `Caption`, `UniqueName`, `Key`, `MemberValue`, `Properties` (`KEY`, `NAME`, `CAPTION`, `UNIQUE_NAME`, `MEMBER_VALUE`, `LEVEL_NUMBER`, `CHILDREN_CARDINALITY`), `Level`, `Levels`, `Hierarchy`, `Dimension`, `Ordinal`, `SetToStr`, `TupleToStr` |
@@ -352,8 +356,7 @@ few percent.
 
 Subselects in `FROM` (a `WHERE` set slices the same way), session-scoped
 `CREATE MEMBER` and `CREATE SET`, `$system` schema rowsets (`dsadb_cubes`
-lists the cubes), level types (`Ytd` uses the hierarchy's first level;
-`Qtd`, `Mtd` and `Wtd` need them), `FORMAT_STRING` and cell properties in
+lists the cubes), `FORMAT_STRING` and cell properties in
 the result (they are read and ignored), writeback, and XMLA.
 
 ## Tests
@@ -370,6 +373,7 @@ lists, descendants and their flags, ranges, set operations, `Head` and
 `Tail`, `Hierarchize`, `TopCount`, `Filter`, `Order`, crossjoins under
 `NON EMPTY` with pruning on and off, calculated measures, `Lag`,
 `Aggregate` members, a cube's calculated measure, and slicers of members
-and sets), and random `DRILLTHROUGH`s of one cell with random `RETURN`
+and sets), `Ytd` and `Mtd` by level type in each model's own month order,
+and random `DRILLTHROUGH`s of one cell with random `RETURN`
 columns and `MAXROWS`, answered by a model in Python that reads the rows
 itself.

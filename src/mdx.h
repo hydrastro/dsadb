@@ -65,11 +65,19 @@ int mdx_same(const char *a, size_t an, const char *b, size_t bn);   /* ASCII cas
 
 /* ---- Cube definitions (cube.c) -------------------------------------- */
 
+/* A level's TYPE: what Ytd, Qtd, Mtd and Wtd look for. */
+enum {
+    MDX_LEVEL_REGULAR, MDX_LEVEL_YEARS, MDX_LEVEL_HALF_YEARS, MDX_LEVEL_QUARTERS, MDX_LEVEL_MONTHS,
+    MDX_LEVEL_WEEKS, MDX_LEVEL_DAYS, MDX_LEVEL_HOURS, MDX_LEVEL_MINUTES, MDX_LEVEL_SECONDS
+};
+extern const char *const mdx_level_types[];
+
 typedef struct mdx_level_def {
     char *name;
     char *key;                     /* SQL expressions over the dimension's relation. */
     char *caption;                 /* NULL: the key's text. */
     char *order;                   /* NULL: the key. */
+    int type;                      /* MDX_LEVEL_*. */
 } mdx_level_def_t;
 
 typedef struct mdx_hier_def {
@@ -175,7 +183,7 @@ enum {
     MDX_F_ISANCESTOR, MDX_F_ISSIBLING, MDX_F_ISGENERATION, MDX_F_ABS, MDX_F_ROUND, MDX_F_INT, MDX_F_SQRT,
     MDX_F_POWER, MDX_F_EXP, MDX_F_LN, MDX_F_LEN, MDX_F_LEFT, MDX_F_RIGHT, MDX_F_MID, MDX_F_UCASE,
     MDX_F_LCASE, MDX_F_TRIM, MDX_F_INSTR, MDX_F_CSTR, MDX_F_CDBL, MDX_F_CINT, MDX_F_YTD,
-    MDX_F_CURRENT, MDX_F_CURRENTORDINAL, MDX_F_DATAMEMBER,
+    MDX_F_CURRENT, MDX_F_CURRENTORDINAL, MDX_F_DATAMEMBER, MDX_F_QTD, MDX_F_MTD, MDX_F_WTD,
     MDX_F_NAMED_CHILD               /* object.[name] after a function: the child named so. */
 };
 

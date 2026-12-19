@@ -58,6 +58,7 @@ typedef struct mx_level {
     mx_hier_t *hier;
     size_t depth;
     const char *name;
+    int type;                      /* MDX_LEVEL_*. */
 } mx_level_t;
 
 typedef struct mx_dim {
@@ -735,6 +736,7 @@ static db_status_t setup(mx_engine_t *e)
                 h->levels[l + 1].hier = h;
                 h->levels[l + 1].depth = l + 1;
                 h->levels[l + 1].name = h->def->levels[l].name;
+                h->levels[l + 1].type = h->def->levels[l].type;
             }
             h->all.hier = h;
             h->all.kind = MK_ALL;
@@ -2921,6 +2923,22 @@ static int symbol(const mdx_node_t *n, const char *word)
     return n && n->kind == MN_ID && n->seg_count == 1 && !n->segs[0].quoted && seg_is(&n->segs[0], word);
 }
 
+/* The level of a type, or with type 0 any typed level; NULL if none. */
+static mx_level_t *typed_level(mx_hier_t *h, int type)
+{
+    size_t l;
+    for (l = 1; h->def && l <= h->level_count; l++)
+        if (type ? h->levels[l].type == type : h->levels[l].type != MDX_LEVEL_REGULAR) return &h->levels[l];
+    return NULL;
+}
+
+static db_status_t no_level_type(mx_engine_t *e, const mdx_node_t *n, int type)
+{
+    char message[96];
+    sprintf(message, "no hierarchy here has a level of TYPE %s", mdx_level_types[type]);
+    return db_fail_state(e->db, "42704", DB_NOT_FOUND, n ? n->at : 0, message);
+}
+
 static int absent(const mdx_node_t *n, size_t i)
 {
     return i >= n->arg_count || n->args[i]->kind == MN_MISSING;
@@ -3974,9 +3992,28 @@ static db_status_t call(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, 
         return level_range(e, n, from, to, out);
     }
     case MDX_F_YTD:
-        TRY(member_of(e, n, 0, c, &m));
+    case MDX_F_QTD:
+    case MDX_F_MTD:
+    case MDX_F_WTD: {
+        mx_level_t *level;
+        size_t k;
+        int want;
+        want = n->fn == MDX_F_YTD ? MDX_LEVEL_YEARS : n->fn == MDX_F_QTD ? MDX_LEVEL_QUARTERS :
+               n->fn == MDX_F_MTD ? MDX_LEVEL_MONTHS : MDX_LEVEL_WEEKS;
+        if (absent(n, 0)) {
+            /* The current member of the first hierarchy with such a level. */
+            for (k = 1; k < e->hier_count && !typed_level(&e->hiers[k], want); k++) {}
+            if (k == e->hier_count) return no_level_type(e, n, want);
+            m = c->m[k];
+        } else TRY(member_of(e, n, 0, c, &m));
         if (!m) return level_range(e, n, NULL, NULL, out);
-        return periods_to_date(e, n, &m->hier->levels[m->hier->level_count ? 1 : 0], m, out);
+        level = typed_level(m->hier, want);
+        /* Ytd on a hierarchy without types: its first level. */
+        if (!level && want == MDX_LEVEL_YEARS && !typed_level(m->hier, 0))
+            level = &m->hier->levels[m->hier->level_count ? 1 : 0];
+        if (!level) return no_level_type(e, n, want);
+        return periods_to_date(e, n, level, m, out);
+    }
     case MDX_F_LEVEL:
         TRY(member_of(e, n, 0, c, &m));
         if (!m) return fail(e, n, "a null member has no level");

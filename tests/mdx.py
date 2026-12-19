@@ -171,6 +171,31 @@ def fixed(dsadb):
          "SELECT [Measures].[ytd] ON 0, [time].[month].Members ON 1 FROM sales_cube",
          [(2023, "Q1", "Jan", D("350.50")), (2023, "Q1", "Feb", D("380.50")), (2023, "Q2", "Apr", D("500.50")),
           (2024, "Q1", "Jan", D("15.25")), (2024, "Q2", "May", D("360.25"))])
+    # Level types: Ytd, Qtd and Mtd find their levels by TYPE; with no
+    # argument, the current member of the first hierarchy that has one.
+    q("CREATE CUBE typed ON sales (DIMENSION time FROM dates KEY date_id REFERENCES id LEVELS "
+      "(y AS year TYPE YEARS, q AS quarter TYPE QUARTERS, m AS month CAPTION mname ORDER BY m TYPE MONTHS), "
+      "DIMENSION channel LEVELS (channel), MEASURE revenue AS SUM(amount))")
+    rows("WITH MEMBER [Measures].[ytd] AS Sum(Ytd(), [Measures].[revenue]) "
+         "MEMBER [Measures].[qtd] AS Sum(Qtd(), [Measures].[revenue]) "
+         "MEMBER [Measures].[mtd] AS Sum(Mtd(), [Measures].[revenue]) "
+         "SELECT {[Measures].[ytd], [Measures].[qtd], [Measures].[mtd]} ON 0, [time].[month].Members ON 1 FROM typed",
+         [(2023, "Q1", "Jan", D("350.50"), D("350.50"), D("350.50")),
+          (2023, "Q1", "Feb", D("380.50"), D("380.50"), D("30.00")),
+          (2023, "Q2", "Apr", D("500.50"), D("120.00"), D("120.00")),
+          (2024, "Q1", "Jan", D("15.25"), D("15.25"), D("15.25")),
+          (2024, "Q2", "May", D("360.25"), D("345.00"), D("345.00"))])
+    rows("WITH MEMBER [Measures].[q] AS Sum(Qtd([time].[2023]), [Measures].[revenue]) SELECT [Measures].[q] ON 0 "
+         "FROM typed", [(None,)])
+    raises(lambda: q("WITH MEMBER [Measures].[w] AS Sum(Wtd(), [Measures].[revenue]) SELECT [Measures].[w] ON 0 "
+                     "FROM typed"), "TYPE WEEKS")
+    raises(lambda: q("WITH MEMBER [Measures].[w] AS Sum(Qtd([channel].[web]), [Measures].[revenue]) "
+                     "SELECT [Measures].[w] ON 0 FROM typed"), "TYPE QUARTERS")
+    check("q AS \"quarter\" TYPE QUARTERS" in q("SELECT definition FROM dsadb_cubes WHERE cube_name = 'typed'")[0][0],
+          "TYPE kept in the definition")
+    raises(lambda: q("CREATE CUBE bad ON sales (DIMENSION time FROM dates KEY date_id REFERENCES id LEVELS "
+                     "(y AS year TYPE MONTHS, m AS month TYPE YEARS), MEASURE r AS SUM(amount))"), "YEARS down to")
+    q("DROP CUBE typed")
     # Sets: top-n, ordering, filters, ranges, descendants, set algebra.
     rows("SELECT [Measures].[revenue] ON 0, TopCount([product].[category].[name].Members, 2, [Measures].[revenue]) "
          "ON 1 FROM sales_cube", [("Bikes", "Mountain", "M200", D("550.50")), ("Bikes", "Road", "R100", D("220.00"))])
@@ -555,8 +580,9 @@ class Model:
                     "(%s)" % ", ".join(lit(r[c]) for c in cols) for r in rows)))
         out.append("CREATE CUBE m ON fact (DIMENSION geo FROM geo KEY gid REFERENCES id LEVELS (region, country, city),"
                    " DIMENSION prod FROM prod KEY pid REFERENCES id HIERARCHY main LEVELS (cat, sub) "
-                   "HIERARCHY brand LEVELS (brand), DIMENSION day FROM day KEY did REFERENCES id LEVELS (y AS year, "
-                   "m AS month CAPTION mname ORDER BY -m), DIMENSION chan LEVELS (chan), MEASURE rev AS SUM(amt), "
+                   "HIERARCHY brand LEVELS (brand), DIMENSION day FROM day KEY did REFERENCES id LEVELS (y AS year "
+                   "TYPE YEARS, m AS month CAPTION mname ORDER BY -m TYPE MONTHS), DIMENSION chan LEVELS (chan), "
+                   "MEASURE rev AS SUM(amt), "
                    "MEASURE q AS SUM(qty), MEASURE n AS COUNT(*), MEASURE lo AS MIN(amt), MEASURE hi AS MAX(qty), "
                    "MEASURE avgq AS AVG(qty), MEASURE dc AS COUNT(DISTINCT chan), "
                    "CALCULATED MEASURE cq AS '[Measures].[q] * 2 + [Measures].[n]')")
@@ -917,6 +943,17 @@ def random_runs(dsadb, seed, count):
                 raise AssertionError((mdx, str(e)))
             same_rows(got, want, mdx)
             done += 1
+        # Ytd and Mtd find their levels by TYPE, in the hierarchy's order.
+        hd = [h for h in model.hiers if h.dim == "day"][0]
+        want = []
+        for p in hd.levels_order[2]:
+            sibs = hd.children[p[:1]]
+            vals = [v for v in (model.value({hd: x}, "q") for x in sibs[:sibs.index(p) + 1]) if v is not None]
+            want.append((hd.caption[p[:1]], hd.caption[p], sum(vals) if vals else None, model.value({hd: p}, "q")))
+        mdx = ("WITH MEMBER [Measures].[ytd] AS Sum(Ytd(), [Measures].[q]) MEMBER [Measures].[mtd] AS "
+               "Sum(Mtd([day].CurrentMember), [Measures].[q]) SELECT {[Measures].[ytd], [Measures].[mtd]} ON 0, "
+               "[day].[month].Members ON 1 FROM m")
+        same_rows(db.execute(mdx), want, mdx)
         for _ in range(4):
             mdx, want, limit = random_drill(model, rng)
             try:
