@@ -5666,6 +5666,10 @@ db_status_t db_compile(db_stmt_t *s)
         s->plan = s->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
         return DB_OK;
     }
+    if (s->kind == ST_CUBE) {
+        s->plan = (s->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
+        return DB_OK;
+    }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||
         s->kind == ST_PARTITION || s->kind == ST_FOREIGN || s->kind == ST_DROP_LIST || s->kind == ST_OWNED ||
         s->kind == ST_EXPR_INDEX || s->kind == ST_ALTER_INDEX || s->kind == ST_TABLE_STORAGE) {

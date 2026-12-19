@@ -93,6 +93,12 @@
 #ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
 #define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
 #endif
+#ifndef DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING
+#define DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING 1024
+#endif
+#ifndef DSADB_DEFAULT_MDX_COLUMN_NAMES
+#define DSADB_DEFAULT_MDX_COLUMN_NAMES 0
+#endif
 #ifndef DSADB_DEFAULT_LANGUAGE
 #define DSADB_DEFAULT_LANGUAGE 0
 #endif
@@ -176,7 +182,8 @@ static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
 static const char *const log_statement_names[] = { "none", "ddl", "mod", "all", NULL };
 static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL };
 static const char *const replacement_names[] = { "lru", "fifo", "clock", "sieve", NULL };
-static const char *const language_names[] = { "sql", "cql", NULL };
+static const char *const language_names[] = { "sql", "cql", "mdx", NULL };
+static const char *const mdx_column_names[] = { "caption", "unique", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (applied and synced)
@@ -195,6 +202,7 @@ static const char *const *choices(int which)
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
     case DB_SETTING_LANGUAGE: return language_names;
+    case DB_SETTING_MDX_COLUMN_NAMES: return mdx_column_names;
     default: return serializable_names;
     }
 }
@@ -340,9 +348,15 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "cost_column_build", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_COST_COLUMN_BUILD,
       "the cost of building one row into a column copy, in cost_row's units: a build is made when the queries "
       "it is expected to answer save more (dsadb_engines)", NULL },
-    { "language", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_LANGUAGE,
-      "the language the session's statements are read in: sql, or cql (Cassandra's query language, compiled "
-      "into SQL over the same tables)", NULL }
+    { "language", SETTING_CHOICE, 0, 2, DSADB_DEFAULT_LANGUAGE,
+      "the language the session's statements are read in: sql, cql (Cassandra's query language, compiled "
+      "into SQL over the same tables) or mdx (queries of cubes; other statements stay SQL)", NULL },
+    { "mdx_column_names", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_MDX_COLUMN_NAMES,
+      "how an MDX result names a column of the COLUMNS axis: caption (its members' captions, joined by /) or "
+      "unique (its tuple's unique names, as MDX writes the tuple)", NULL },
+    { "mdx_crossjoin_pruning", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING,
+      "the size from which a NON EMPTY axis's crossjoin first reads, in one SQL query, which of its tuples have "
+      "facts, and keeps only those; 0 never does", NULL }
 };
 
 static int spec_kind(int kind)
@@ -451,6 +465,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:
+    case DB_SETTING_MDX_COLUMN_NAMES: case DB_SETTING_MDX_CROSSJOIN_PRUNING:
         return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:

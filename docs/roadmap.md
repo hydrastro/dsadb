@@ -126,6 +126,16 @@ and after rollback, live reopen, and indexed-snapshot reads.
   (v4), with prepared statements, paging, batches, passwords and TLS,
   and read the schema from `system_schema`. TTLs, and `SELECT JSON` and
   `INSERT JSON`, remain open.
+- [MDX](mdx.md) answers queries of cubes declared over star schemas
+  (`CREATE CUBE`): calculated members with solve orders, named sets,
+  slicers, `NON EMPTY` (pruned by one query of the facts for large
+  crossjoins), and over a hundred functions, evaluated in passes whose
+  cells are read by one GROUP BY a shape with the session's privileges,
+  coarser shapes rolled up from finer ones. Cubes carry calculated
+  measures, and `DRILLTHROUGH` returns the fact rows under a cell. The
+  result is one table, flattened as OLE DB for OLAP flattens a cell set,
+  over every protocol; a model in Python checks random queries and
+  drillthroughs.
 
 ## Labeled property graphs
 
@@ -202,9 +212,12 @@ indexes need their own transaction, recovery and policy contract.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
-- **More languages over the same kernel.** MDX over cubes declared on
-  star schemas, answered by the column mirrors; protocol compression for
-  Cassandra's drivers.
+- **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
+  column mirrors that hold decimals and join a fact to its dimensions
+  would answer them at the speed of the mirrors' single-table aggregates.
+  Subselects, session `CREATE MEMBER`, and level types for `Qtd` and
+  `Mtd` remain open.
+- **More of the same kernel.** Protocol compression for Cassandra's drivers.
 - **Hybrid planning.** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
   to calibrate the point trial under skewed text frequencies, mixed reads
   and writes and concurrent clients. Extend the SQLite

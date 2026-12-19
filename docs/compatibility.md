@@ -360,3 +360,16 @@ node in `system.local`, read the schema from `system_schema`, prepare
 statements, page through results, and send batches, passwords
 (`PlainTextAuthProvider`) and TLS. DataStax's Python driver is tested
 against it. See [Cassandra's native protocol](cql.md#cassandras-native-protocol).
+
+## MDX clients
+
+MDX is the language of Analysis Services, Mondrian, icCube and the BI
+tools that query them. dsadb reads it over PostgreSQL's protocol, the
+shell, the Python module and the C library: a tool that sends MDX text
+and reads a table gets the cell set flattened as OLE DB for OLAP
+flattens it (row headers by level, one column per column tuple). MDX
+text is recognized in an SQL session, or every `SELECT` is MDX after
+`SET language = mdx`. `DRILLTHROUGH` (with `MAXROWS` and `RETURN`) gives
+the fact rows under a cell, as Excel's "show details" asks. XMLA, and
+the schema rowsets it carries, are not served; `dsadb_cubes` lists the
+cubes. See [MDX](mdx.md).

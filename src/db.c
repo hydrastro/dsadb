@@ -1272,6 +1272,8 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
     case ST_COMMENT: return "COMMENT";
     case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
+    case ST_CUBE: return (stmt->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
+    case ST_MDX: return "SELECT";
     case ST_ALTER_INDEX: return "ALTER INDEX";
     case ST_TABLE_STORAGE: return "ALTER TABLE";
     case ST_SET_TRANSACTION: case ST_SET_ZONE: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: return "SET";
@@ -1825,6 +1827,7 @@ void db_finalize(db_stmt_t *stmt)
         db_free(db, stmt->cql_info[i]);
         stmt->cql_info[i] = NULL;
     }
+    if (stmt->mdx) db_mdx_free(stmt);
     db_finalize(stmt->insert_source);
     db_finalize(stmt->copy_query);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
@@ -9488,6 +9491,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
      * with, not those it was prepared with. */
     if (status == DB_OK && stmt->explain_only && stmt->explain_costs) status = db_plan_costs(stmt);
     if (status != DB_OK) goto failed;
+    if (stmt->kind == ST_MDX) {
+        /* Its rows, all of them, as a result set: their columns are the
+         * axes' tuples, known once it runs. */
+        status = db_mdx_execute(stmt);
+        if (status != DB_OK) goto failed;
+        stmt->result_index = 1;
+        stmt->result_row = 0;
+        stmt->state = ST_RUNNING;
+        return DB_OK;
+    }
     if (!stmt->explain_only) {
         if (stmt->left_derived) {
             if (stmt->pushdown) push_values(stmt, stmt->left_derived, 0);
@@ -9662,13 +9675,16 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     } else if (stmt->kind == ST_MATVIEW || stmt->kind == ST_COMMENT || stmt->kind == ST_COLLATION ||
                stmt->kind == ST_POLICY || stmt->kind == ST_PARTITION || stmt->kind == ST_FOREIGN ||
                stmt->kind == ST_DROP_LIST || stmt->kind == ST_OWNED || stmt->kind == ST_EXPR_INDEX ||
-               stmt->kind == ST_ALTER_INDEX || stmt->kind == ST_PROPERTY_GRAPH || stmt->kind == ST_TABLE_STORAGE) {
+               stmt->kind == ST_ALTER_INDEX || stmt->kind == ST_PROPERTY_GRAPH || stmt->kind == ST_TABLE_STORAGE ||
+               stmt->kind == ST_CUBE) {
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
-        if (stmt->kind == ST_PROPERTY_GRAPH && (stmt->db->read_only || (!stmt->db->transaction &&
+        if ((stmt->kind == ST_PROPERTY_GRAPH || stmt->kind == ST_CUBE) &&
+            (stmt->db->read_only || (!stmt->db->transaction &&
             (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
-            status = db_fail_state(stmt->db, "25006", DB_STATE, 0,
+            status = db_fail_state(stmt->db, "25006", DB_STATE, 0, stmt->kind == ST_CUBE ?
+                                   "cannot change a cube in a read-only transaction" :
                                    "cannot change a property graph in a read-only transaction");
             goto failed;
         }
@@ -9676,6 +9692,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         mark = ds_vec_size(&stmt->db->journal);
         status = db_graph_dependency(stmt);
         if (status == DB_OK) status = stmt->kind == ST_PROPERTY_GRAPH ? db_property_graph(stmt) :
+                                      stmt->kind == ST_CUBE ? db_cube_ddl(stmt) :
                  stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
                  stmt->kind == ST_POLICY ? db_policy(stmt) : stmt->kind == ST_PARTITION ? db_partition(stmt) :
@@ -10448,6 +10465,12 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
         }
         return status;
     }
+    if (!session_text(sql) && db_mdx_text(sql, size, db->settings[DB_SETTING_LANGUAGE] == DB_LANGUAGE_MDX)) {
+        /* MDX (mdx.c): a query of a cube, in either language. */
+        status = db_mdx_prepare(db, sql, size, out);
+        if (status == DB_OK) (*out)->language = (int)db->settings[DB_SETTING_LANGUAGE] + 1;
+        return status;
+    }
     status = db_mysql_rewrite(db, sql, size, &text);
     if (status != DB_OK) return status;
     {
@@ -10476,6 +10499,6 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     }
     status = db_prepare_sql(db, text ? text : sql, out);
     db_free(db, text);
-    if (status == DB_OK && !session_text(sql)) (*out)->language = DB_LANGUAGE_SQL + 1;
+    if (status == DB_OK && !session_text(sql)) (*out)->language = (int)db->settings[DB_SETTING_LANGUAGE] + 1;
     return status;
 }

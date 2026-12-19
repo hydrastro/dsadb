@@ -713,6 +713,11 @@ static const db_info_field_t dsadb_storage_fields[] = {
     {"schemaname", T}, {"relname", T}, {"storage", T}, {"mirror_current", B}, {"mirror_rows", L},
     {"mirror_columns", I}, {"mirror_bytes", L}, {"mirror_builds", L}, {"mirror_catch_ups", L}
 };
+/* The cubes MDX reads (cube.c): each one's parts and its CREATE CUBE. */
+static const db_info_field_t dsadb_cubes_fields[] = {
+    {"cube_name", T}, {"owner", T}, {"fact_table", T}, {"dimensions", T}, {"hierarchies", T}, {"levels", T},
+    {"measures", T}, {"definition", T}
+};
 /* The engines behind the planner and their costs (engine.c). */
 static const db_info_field_t dsadb_engines_fields[] = {
     {"engine", T}, {"model", T}, {"answers", T}, {"cost", T}, {"in_build", B}
@@ -819,6 +824,7 @@ static const struct {
     R("dsadb_buffer_pool", INFO_DSADB_BUFFER_POOL, dsadb_buffer_pool_fields),
     R("dsadb_storage", INFO_DSADB_STORAGE, dsadb_storage_fields),
     R("dsadb_engines", INFO_DSADB_ENGINES, dsadb_engines_fields),
+    R("dsadb_cubes", INFO_DSADB_CUBES, dsadb_cubes_fields),
     R("pg_stats", INFO_PG_STATS, pg_stats_fields),
     R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
     R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
@@ -1897,6 +1903,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     char schema[64];
     status = DB_OK;
     switch (view->info) {
+    case INFO_DSADB_CUBES:
+        return db_cube_rows(db, view);
     case INFO_DSADB_BUFFER_POOL: {
         db_heap_stats_t heap;
         db_value_t cells[18];

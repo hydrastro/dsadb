@@ -1172,6 +1172,7 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     if (d.status == DB_OK) foreign_data(&d);
     for (i = 0; d.status == DB_OK && i < d.count; i++) definition(&d, &d.objects[d.order[i]]);
     if (d.status == DB_OK) d.status = db_graph_dump(db, write, user);
+    if (d.status == DB_OK) d.status = db_cube_dump(db, write, user);
     /* Expression and partial indexes add hidden generated columns. Do
      * this with no pending rows, after routine/domain dependencies exist. */
     for (i = 0; d.status == DB_OK && i < d.count; i++) {

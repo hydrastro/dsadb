@@ -480,7 +480,8 @@ typedef enum db_info_kind {
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
-    INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES
+    INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES,
+    INFO_DSADB_CUBES               /* The cubes MDX reads (cube.c). */
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* monitor.c: the counters' clock and hooks. */
@@ -1678,7 +1679,9 @@ typedef enum db_kind {
     ST_ROLLBACK_PREPARED,          /* ROLLBACK PREPARED 'gid'. */
     ST_LOGICAL,                    /* CREATE, ALTER, DROP PUBLICATION or SUBSCRIPTION (logical.c); gid holds it. */
     ST_PROPERTY_GRAPH,             /* CREATE or DROP PROPERTY GRAPH (graph_catalog.c). */
-    ST_TABLE_STORAGE               /* ALTER TABLE ... SET/RESET (storage), SET ACCESS METHOD (storage_policy.c). */
+    ST_TABLE_STORAGE,              /* ALTER TABLE ... SET/RESET (storage), SET ACCESS METHOD (storage_policy.c). */
+    ST_CUBE,                       /* CREATE or DROP CUBE (cube.c). */
+    ST_MDX                         /* An MDX query (mdx.c): its rows a result set made as it runs. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1868,6 +1871,8 @@ enum {
     DB_SETTING_COST_COLUMN_ROW,
     DB_SETTING_COST_COLUMN_BUILD,
     DB_SETTING_LANGUAGE,
+    DB_SETTING_MDX_COLUMN_NAMES,
+    DB_SETTING_MDX_CROSSJOIN_PRUNING,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2790,6 +2795,9 @@ struct db_stmt {
     int follow_storage, follow_layout;
     int language;                  /* Prepared from a client's text: DB_LANGUAGE_* + 1; 0 internal. */
     char *cql_info[4];             /* CQL text's types, marker names and table (db_cql_info). */
+    struct mdx_query *mdx;         /* ST_MDX: the query, its cube read (mdx.c). */
+    char *cube_text;               /* ST_CUBE: the text after CUBE. */
+    int cube_flags;                /* ST_CUBE: 1 CREATE, 2 OR REPLACE. */
     char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
     char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */
     struct db_profile *profile;
@@ -3313,6 +3321,17 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
 /* The language statements are read in (SET language): DB_LANGUAGE_*. */
 #define DB_LANGUAGE_SQL 0
 #define DB_LANGUAGE_CQL 1
+#define DB_LANGUAGE_MDX 2
+/* mdx.c, mdx_eval.c, cube.c: MDX over cubes. db_mdx_text: text MDX
+ * reads (mdx_mode: the session's language is MDX), else 0. */
+int db_mdx_text(const char *sql, size_t size, int mdx_mode);
+db_status_t db_mdx_prepare(db_t *db, const char *sql, size_t size, db_stmt_t **out);
+db_status_t db_mdx_execute(db_stmt_t *s);
+void db_mdx_free(db_stmt_t *s);
+db_status_t db_cube_ddl(db_stmt_t *s);
+db_status_t db_cube_dump(db_t *db, db_dump_writer_t write, void *user);
+db_status_t db_cube_rows(db_t *db, struct db_table *view);
+db_status_t db_cube_check(db_stmt_t *s, size_t base);
 /* cql.c: CQL statements compiled into SQL. */
 db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* key_layout.c: a table's partition key and clustering order. */
