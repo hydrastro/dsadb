@@ -48,6 +48,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Filters | `WHERE` after the patterns, any SQL condition over `v.property` |
 | Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
 | RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
+| Path variables | `p = (a)-[e]->(b)` over a path without quantifiers: `p` reads as a JSON array of its elements' keys in order; `PATH_LENGTH(p)` (or `LENGTH(p)`) its edges; `NODES(p)`, `EDGES(p)` and `ELEMENTS(p)` those keys |
 | `NEXT` | `RETURN ... NEXT` then another part (`MATCH`, `OPTIONAL MATCH`, `FILTER`, `LET`, `RETURN`): it reads what the part before returned, an element by its key and label, a value by its name |
 | Composite queries | queries joined by `UNION`, `EXCEPT` or `INTERSECT` (`DISTINCT` unless `ALL`) and `OTHERWISE` (the left side's rows, or the right side's when it has none), taken from the left |
 | Parameters | `?`, in the order they appear, and `$name` anywhere, one parameter however often named |
@@ -145,8 +146,9 @@ RETURN after it.
 
 ## Not yet
 
-Several paths in one `OPTIONAL MATCH`, path variables (`p = ...`),
-several data-changing clauses in one statement, a change after `NEXT`,
+Several paths in one `OPTIONAL MATCH`, a path variable over a
+quantified edge, several data-changing clauses in one statement, a change
+after `NEXT`,
 `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.

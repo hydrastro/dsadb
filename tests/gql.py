@@ -149,6 +149,25 @@ def oracle(db, rng, people, cities, knows, lives):
     check(q, [(n,) for n, a in sorted(people.values()) if a > 30][1:3], 'parameters')
     labels(db, people, cities, knows, lives)
     chained(db, people, cities, knows, lives)
+    path_values(db, people, cities, knows, lives)
+
+
+def path_values(db, people, cities, knows, lives):
+    """p = ...: the path's keys as a JSON array; PATH_LENGTH, NODES and
+    EDGES of it."""
+    sorted_rows = lambda rows: sorted(rows, key=repr)
+    j = lambda *keys: '[' + ','.join(str(k) for k in keys) + ']'
+    q = db.execute("MATCH p = (a:person)-[e:knows]->(b) RETURN p, path_length(p), nodes(p), edges(p)")
+    check(sorted_rows(q), sorted_rows([(j(a, k, b), 1, j(a, b), j(k)) for k, (a, b, s) in knows.items()]), 'path value')
+    where = {w: (k, c) for k, (w, c) in lives.items()}
+    q = db.execute("MATCH p = (a)-[:knows]->(b)-[:lives]->(c) RETURN p, length(p)")
+    check(sorted_rows(q), sorted_rows([(j(a, k, b, where[b][0], where[b][1]), 2) for k, (a, b, s) in knows.items()
+                                       if b in where]), 'a longer path')
+    q = db.execute("MATCH p = (a)-[e]->(b) RETURN p")
+    edges = [j(a, k, b) for k, (a, b, s) in knows.items()] + [j(w, k, c) for k, (w, c) in lives.items()]
+    check(sorted_rows(q), sorted_rows([(x,) for x in edges]), 'a path over label alternatives')
+    q = db.execute("MATCH p = (a:person) RETURN p NEXT RETURN p")
+    check(sorted_rows(q), sorted_rows([(j(i),) for i in people]), 'a path value across NEXT')
 
 
 def chained(db, people, cities, knows, lives):
@@ -355,7 +374,8 @@ def basics():
         failure(db, "MATCH (a:person) RETURN a UNION MATCH (a:person) DELETE a", "not changes", 'change in a union')
         check(db.execute("MATCH (a:person) MATCH (b:city) RETURN count(*)"), [(len(people) * len(cities),)],
               'two MATCH without a shared variable')
-        failure(db, "MATCH p = (a:person) RETURN a", "path variables", 'path variable')
+        failure(db, "MATCH p = (a:person)-[:knows]->{1,2}(b) RETURN p", "quantified", 'path over a quantifier')
+        failure(db, "MATCH a = (a:person) RETURN a", "names an element", 'path variable named as an element')
         failure(db, "MATCH (a:person)-[e:knows]->*(b) RETURN a", "{m,n}", 'star quantifier')
         failure(db, "MATCH (a:person {name: ?}) RETURN ?, a.name", "change order", 'parameter in RETURN', ('p1', 1))
         failure(db, "MATCH (a)-[e]->(b) SET a.name = 'x'", "one label", 'change over label alternatives')

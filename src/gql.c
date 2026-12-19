@@ -97,6 +97,7 @@ typedef struct elem {
 } elem_t;
 
 typedef struct path {
+    char var[64];                 /* p = ...: its path variable, or "". */
     size_t first, count;          /* Elements first .. first + count. */
     size_t prefix_at, prefix_end; /* ANY [SHORTEST] tokens. */
     int optional;                 /* OPTIONAL MATCH: left joined, its WHERE in the join's ON. */
@@ -496,6 +497,9 @@ static const let_t *find_let(const gql_t *g, const char *name)
 /* Variables of the pattern in an expression: var.prop reads a column,
  * a bare element variable its key, a LET name its value. Other text is
  * copied as written. */
+static const path_t *find_path_var(const gql_t *g, const char *name);
+static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which);
+
 static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
 {
     size_t t, c;
@@ -513,6 +517,34 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
             status = put_expr(g, o, l->at, l->end);
             if (status != DB_OK) return status;
             put(o, ")");
+            continue;
+        }
+        if (g->toks[t].kind == T_IDENT && t + 3 < to && is_punct(g, t + 1, "(") && is_punct(g, t + 3, ")") &&
+            name_of(g, t + 2, var, NULL) && find_path_var(g, var) &&
+            (is_kw(g, t, "path_length") || is_kw(g, t, "length") || is_kw(g, t, "nodes") ||
+             is_kw(g, t, "edges") || is_kw(g, t, "elements"))) {
+            /* PATH_LENGTH(p), LENGTH(p): its edges; NODES, EDGES and
+             * ELEMENTS: those elements' keys. */
+            const path_t *pv;
+            size_t i, edges;
+            char text[32];
+            pv = find_path_var(g, var);
+            if (is_kw(g, t, "path_length") || is_kw(g, t, "length")) {
+                for (i = pv->first, edges = 0; i < pv->first + pv->count; i++) edges += g->elems[i].edge != 0;
+                sprintf(text, "%lu", (unsigned long)edges);
+                put(o, text);
+            } else {
+                status = put_path_value(g, o, pv, is_kw(g, t, "nodes") ? 1 : is_kw(g, t, "edges") ? 2 : 0);
+                if (status != DB_OK) return status;
+            }
+            t += 3;
+            continue;
+        }
+        if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            !find_var(g, var) && find_path_var(g, var) && !(t > from && is_punct(g, t - 1, ".")) &&
+            !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) {
+            status = put_path_value(g, o, find_path_var(g, var), 0);
+            if (status != DB_OK) return status;
             continue;
         }
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
@@ -641,15 +673,19 @@ static db_status_t path(gql_t *g, size_t *t)
     db_status_t status;
     if (g->npath == GQL_PATHS) return fail(g, *t, "too many GQL path patterns");
     p = &g->paths[g->npath];
+    memset(p, 0, sizeof(*p));
     p->first = g->nelem;
+    /* p = ...: a path variable, the path's elements' keys in order. */
+    if ((g->toks[*t].kind == T_IDENT || g->toks[*t].kind == T_QIDENT) && is_punct(g, *t + 1, "=")) {
+        if (!name_of(g, *t, p->var, NULL)) return fail(g, *t, "name too long");
+        *t += 2;
+    }
     p->prefix_at = p->prefix_end = *t;
     if (is_kw(g, *t, "any") || is_kw(g, *t, "all")) {
         (*t)++;
         if (is_kw(g, *t, "shortest")) (*t)++;
         p->prefix_end = *t;
     }
-    if ((g->toks[*t].kind == T_IDENT || g->toks[*t].kind == T_QIDENT) && is_punct(g, *t + 1, "="))
-        return fail(g, *t, "path variables are not supported");
     for (;;) {
         if (!is_punct(g, *t, "(")) return fail(g, *t, "expected ( to start a vertex");
         (*t)++;
@@ -698,7 +734,43 @@ static db_status_t path(gql_t *g, size_t *t)
         }
     }
     p->count = g->nelem - p->first;
+    if (p->var[0]) {
+        size_t i;
+        for (i = p->first; i < g->nelem; i++)
+            if (g->elems[i].quant_end > g->elems[i].quant_at)
+                return fail(g, g->elems[i].quant_at, "a path variable over a quantified edge is not supported");
+        for (i = 0; i < g->nelem; i++)
+            if (!strcmp(g->elems[i].var, p->var)) return fail(g, *t, "a path variable names an element too");
+    }
     g->npath++;
+    return DB_OK;
+}
+
+static const path_t *find_path_var(const gql_t *g, const char *name)
+{
+    size_t i;
+    for (i = 0; i < g->npath; i++)
+        if (g->paths[i].var[0] && !strcmp(g->paths[i].var, name)) return &g->paths[i];
+    return NULL;
+}
+
+/* A path variable's elements' keys as a JSON array: every element
+ * (which 0), its vertices (1) or its edges (2). */
+static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which)
+{
+    size_t i, c, n;
+    char key[64];
+    db_status_t status;
+    put(o, "JSON_ARRAY(");
+    for (i = p->first, n = 0; i < p->first + p->count; i++) {
+        if ((which == 1 && g->elems[i].edge) || (which == 2 && !g->elems[i].edge)) continue;
+        status = key_column(g, &g->elems[i], key);
+        if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
+        if (status != DB_OK) return status;
+        if (n++) put(o, ", ");
+        column_name(g, o, c);
+    }
+    put(o, ")");
     return DB_OK;
 }
 
@@ -2366,6 +2438,10 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             }
             put(o, " ");
             for (as++; as < j; as++) put_tok(g, o, as);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && find_path_var(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+            export_name(g, var, NULL, NULL);
         } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && !find_let(g, var) &&
                    find_import(g, var)) {
             put(o, " AS ");
