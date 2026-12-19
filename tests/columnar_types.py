@@ -14,7 +14,7 @@ equality and ordering (<, <=, >, >=, BETWEEN) with literals, parameters,
 absent strings and an explicit COLLATE, and MIN and MAX of strings.
 
 Grouped queries (GROUP BY an INTEGER, an INTEGER modulo a constant, a
-DATE or a string) compare their groups in order, with and without ORDER BY.
+DATE, a string, or two or three of these) compare their groups in order, with and without ORDER BY.
 
 Usage: columnar_types.py DSADB_MODULE.so [ROUNDS]
 """
@@ -198,7 +198,7 @@ def query(rng):
     if rng.random() < 0.35:
         # Grouped: by an INTEGER or a DATE, the groups in the row path's
         # order (no ORDER BY) or sorted.
-        key = rng.choice(["g", "d", "g % 3", "s", "s"])
+        key = rng.choice(["g", "d", "g % 3", "s", "s", "g, s", "s, d", "d, g", "g, s, d", "s, c"])
         parts = [key] + [p for p in parts if not p.startswith(("sum(x)", "avg(x)"))] + ["count(*)"]
     sql = "SELECT %s FROM m" % ", ".join(parts)
     params = []
@@ -262,6 +262,8 @@ def scale(dsadb):
                    "FROM generate_series(1, ?) AS s(i)", (days, rows))
         for where in ("", " WHERE x > 400", " WHERE s = 'b' AND g < 3", " WHERE d >= DATE '2024-03-01'"):
             both(db, "SELECT d, count(*), max(x), min(g) FROM e%s GROUP BY d" % where)
+            both(db, "SELECT g, d, count(*), max(x) FROM e%s GROUP BY g, d" % where)
+            both(db, "SELECT s, g, count(*), min(d) FROM e%s GROUP BY s, g" % where)
             both(db, "SELECT g, count(d), max(d) FROM e%s GROUP BY g" % where)
     db.close()
     # Groups by strings: few and many, with a sort budget that holds them
@@ -281,6 +283,7 @@ def scale(dsadb):
                 both(db, "SELECT s, count(*), max(x), min(g), count(s) FROM w%s GROUP BY s" % where)
                 both(db, "SELECT s, count(*) FROM w%s GROUP BY s HAVING count(*) > 2 ORDER BY 2 DESC, 1" % where)
                 both(db, "SELECT s, count(*) FROM w%s GROUP BY s" % where)
+                both(db, "SELECT g, s, count(*), max(x) FROM w%s GROUP BY g, s" % where)
         db.close()
 
 

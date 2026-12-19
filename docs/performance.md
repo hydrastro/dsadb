@@ -391,8 +391,10 @@ table of the codes that pass, made once per query from the dictionary;
 a string no row holds matches nothing, at once), joined by AND
 and OR, nested (each term a mask of the rows for which it is TRUE; a
 conjunction narrows one mask, a disjunction combines them); `GROUP BY` one INTEGER column, such a
-column modulo a constant, a DATE column or a string column, with
-HAVING, ORDER BY, LIMIT and cursors over the groups. Groups come out in
+column modulo a constant, a DATE column or a string column, or two to
+four INTEGER, DATE or string columns (a row's slot combining each key's,
+with one slot per key for NULL), with HAVING, ORDER BY, LIMIT and
+cursors over the groups. Groups come out in
 the order the row scan gives them even without ORDER BY: the mirror
 fills the scan's hash map in the scan's order, presizes it where the
 scan does, copies string keys as the scan does, and leaves the query to
@@ -444,6 +446,8 @@ five:
 | `MAX(price) WHERE (status = 'paid' OR status = 'new') AND amount < 100` | 30.4 ms | 5.6 ms |
 | `MIN(city), MAX(city)`, 5,000 distinct cities | 39.2 ms | 1.8 ms |
 | `SUM(amount) WHERE city BETWEEN 'city1' AND 'city2'` | 34.0 ms | 1.9 ms |
+| `country, status, COUNT(*), SUM(amount) GROUP BY country, status` | 71.1 ms | 8.2 ms |
+| `day, country, MAX(amount) WHERE status = 'paid' GROUP BY day, country` | 66.4 ms | 4.9 ms |
 
 The trade-off with small writes. An insert does not make the arrays
 stale: when every write since the last query only appended rows, the
