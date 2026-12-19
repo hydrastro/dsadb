@@ -1145,6 +1145,21 @@ def named_values_and_batches(port):
     res = c.query("INSERT INTO nv (k, a, b) VALUES (30, 'v', 1) IF NOT EXISTS")
     check((res[1]["columns"][0][0], decoded(res)), ("[applied]", [(True,)]), "IF NOT EXISTS")
     check(decoded(c.query("INSERT INTO nv (k, a, b) VALUES (30, 'w', 1) IF NOT EXISTS")), [(False,)], "not applied")
+    # JSON: INSERT JSON's one marker, named [json]; SELECT JSON's one column.
+    pid, markers, _ = c.prepare("INSERT INTO nv JSON ?")
+    check([(m[0], m[3]) for m in markers["columns"]], [("[json]", (0x0D,))], "INSERT JSON's marker")
+    c.execute(pid, ['{"k": 40, "a": "j\u00e9", "b": 7}'], markers)
+    res = c.query("SELECT JSON k, a, b FROM nv WHERE k = 40")
+    check([(m[0], m[3]) for m in res[1]["columns"]], [("[json]", (0x0D,))], "SELECT JSON's column")
+    check([json.loads(v) for (v,) in decoded(res)], [{"k": 40, "a": "j\u00e9", "b": 7}], "a row as JSON")
+    pid, markers, _ = c.prepare("INSERT INTO nv JSON ? DEFAULT UNSET")
+    c.execute(pid, ['{"k": 40, "b": 8}'], markers)
+    check(decoded(c.query("SELECT a, b FROM nv WHERE k = 40")), [("j\u00e9", 8)], "DEFAULT UNSET keeps a")
+    try:
+        c.execute(pid, ['{"k": 40, "zz": 1}'], markers)
+        raise AssertionError("an unknown member")
+    except Error as e:
+        check((e.code, "unrecognized column: zz" in e.message), (0x2200, True), "an unknown member")
     c.close()
 
 
@@ -1457,6 +1472,21 @@ def driver(port, auth=None):
         rest = session.execute(statement, paging_state=page.paging_state)
         seen += [r.id for r in rest]
         check(sorted(seen), sorted(ids), "a page resumed from its paging state")
+        # JSON both ways, a prepared INSERT JSON and fromJson() bound.
+        session.execute("CREATE TABLE IF NOT EXISTS docs (id int PRIMARY KEY, tags set<text>, at timestamp, "
+                        "n decimal, m map<int, text>)")
+        put_json = session.prepare("INSERT INTO docs JSON ?")
+        check([c.name for c in put_json.column_metadata], ["[json]"], "the driver sees INSERT JSON's marker")
+        session.execute(put_json, ['{"id": 1, "tags": ["b", "a"], "at": 1700000000123, "n": "1.50", '
+                                   '"m": {"2": "two", "1": "one"}}'])
+        row = session.execute("SELECT JSON * FROM docs WHERE id = 1").one()
+        check(json.loads(row[0]), {"id": 1, "at": "2023-11-14 22:13:20.123Z", "m": {"1": "one", "2": "two"},
+                                   "n": 1.5, "tags": ["a", "b"]}, "SELECT JSON through the driver")
+        session.execute(session.prepare("UPDATE docs SET tags = fromJson(?) WHERE id = ?"), ['["z"]', 1])
+        row = session.execute("SELECT id, toJson(tags) AS t FROM docs WHERE id = 1").one()
+        check((row.id, row.t), (1, '["z"]'), "fromJson bound, toJson read")
+        session.execute(put_json, ['{"id": 1}'])
+        check(session.execute("SELECT tags, at FROM docs WHERE id = 1").one(), (None, None), "DEFAULT NULL")
         # Errors arrive as the driver's exceptions.
         from cassandra import InvalidRequest
         try:

@@ -3328,6 +3328,11 @@ db_status_t db_storage_follow(db_stmt_t *s);
 db_status_t db_table_storage_statement(db_stmt_t *s);
 /* cql_functions.c: the CQL front end's functions (OP_CQL). */
 int db_cql_function(const char *name, size_t count);
+/* INSERT JSON's literal object against the columns' names: present[k] set
+ * for each one a member names; 0, -1 when doc is no JSON object, -2 out of
+ * memory, or 1 with the first member that names no column in unknown. */
+int db_cql_json_members(db_t *db, const char *doc, size_t size, const char *const *names, size_t count,
+                        int *present, char *unknown, size_t room);
 int db_cql_volatile(int code);
 db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
 db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);

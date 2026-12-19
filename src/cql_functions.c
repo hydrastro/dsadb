@@ -16,8 +16,21 @@
  *   cql_map_put(m, k, v, numeric)     m with key k set to v, or taken out for NULL
  *   cql_map_merge(m, other, numeric)  m with other's entries set
  *   cql_map_remove(m, keys, numeric)  m without keys (a collection, or a JSON array)
+ *   cql_to_json(v, type)              v as Cassandra's toJson() writes a value of the CQL type
+ *   cql_json_members(name, v, type, ...)   "name": toJson(v), ...: a row of SELECT JSON, without
+ *                                     its braces
+ *   cql_from_json(typed, json, type)  fromJson(): the JSON text read as a value of the CQL type,
+ *                                     of typed's SQL type (a typed NULL)
+ *   cql_json_field(typed, json, column, type, key)   INSERT JSON: the object's member for the
+ *                                     column (NULL when there is none), read as fromJson reads;
+ *                                     key 1 or 2 for a partition or clustering column, which
+ *                                     cannot be null
+ *   cql_json_has(json, column)        whether the object has a member for the column
+ *   cql_json_columns(json, names)     TRUE, or an error naming a member that is no column of the
+ *                                     newline-separated names
  *
- * As in CQL, an empty collection is NULL. */
+ * As in CQL, an empty collection is NULL. Members name columns as INSERT
+ * JSON reads them: "\"Name\"" exactly, other names in lower case. */
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 
@@ -30,7 +43,8 @@
 enum {
     CQLF_TOKEN, CQLF_TIMEUUID, CQLF_UUID_TIMESTAMP, CQLF_UUID_ORDER, CQLF_MIN_TIMEUUID, CQLF_MAX_TIMEUUID,
     CQLF_ADD, CQLF_REMOVE, CQLF_LIST_SET, CQLF_LIST_DELETE, CQLF_MAP, CQLF_MAP_PUT, CQLF_MAP_MERGE,
-    CQLF_MAP_REMOVE
+    CQLF_MAP_REMOVE, CQLF_TO_JSON, CQLF_JSON_MEMBERS, CQLF_FROM_JSON, CQLF_JSON_FIELD, CQLF_JSON_HAS,
+    CQLF_JSON_COLUMNS
 };
 
 static const struct {
@@ -44,7 +58,10 @@ static const struct {
     { "cql_add", CQLF_ADD, 3, 3 }, { "cql_remove", CQLF_REMOVE, 2, 2 }, { "cql_list_set", CQLF_LIST_SET, 3, 3 },
     { "cql_list_delete", CQLF_LIST_DELETE, 2, 2 }, { "cql_map", CQLF_MAP, 2, 2 },
     { "cql_map_put", CQLF_MAP_PUT, 4, 4 }, { "cql_map_merge", CQLF_MAP_MERGE, 3, 3 },
-    { "cql_map_remove", CQLF_MAP_REMOVE, 3, 3 }
+    { "cql_map_remove", CQLF_MAP_REMOVE, 3, 3 }, { "cql_to_json", CQLF_TO_JSON, 2, 2 },
+    { "cql_json_members", CQLF_JSON_MEMBERS, 3, 63 }, { "cql_from_json", CQLF_FROM_JSON, 3, 3 },
+    { "cql_json_field", CQLF_JSON_FIELD, 5, 5 }, { "cql_json_has", CQLF_JSON_HAS, 2, 2 },
+    { "cql_json_columns", CQLF_JSON_COLUMNS, 2, 2 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -77,6 +94,15 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         if (!db_is_collection(type))
             return db_fail(db, DB_TYPE, offset, "a CQL collection function needs a typed list or set");
         *out = type;
+        return DB_OK;
+    case CQLF_FROM_JSON: case CQLF_JSON_FIELD:
+        /* The typed NULL's type. */
+        type = (int)args[0].u.basic.integer;
+        if (type == DB_NULL) return db_fail(db, DB_TYPE, offset, "fromJson needs the type it reads");
+        *out = type;
+        return DB_OK;
+    case CQLF_JSON_HAS: case CQLF_JSON_COLUMNS:
+        *out = DB_BOOLEAN;
         return DB_OK;
     default:
         *out = DB_TEXT;
@@ -1198,6 +1224,822 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
     return status;
 }
 
+/* ---- JSON: toJson, fromJson, SELECT JSON and INSERT JSON ----------------- */
+
+/* A CQL type's parts, frozen<> taken off: 0 for a scalar (bare), 'l',
+ * 's' or 'm' with the element type, or the key and value types. */
+static int json_type_parts(const char *type, char *bare, char *first, char *second)
+{
+    char body[96];
+    size_t n;
+    const char *comma;
+    n = strlen(type);
+    if (n >= sizeof(body)) n = sizeof(body) - 1;
+    memcpy(body, type, n);
+    body[n] = '\0';
+    while (!strncmp(body, "frozen<", 7) && n > 8 && body[n - 1] == '>') {
+        memmove(body, body + 7, n - 8);
+        n -= 8;
+        body[n] = '\0';
+    }
+    first[0] = second[0] = '\0';
+    strcpy(bare, body);
+    if (n < 6 || body[n - 1] != '>') return 0;
+    if (!strncmp(body, "list<", 5) || !strncmp(body, "set<", 4)) {
+        size_t open;
+        open = body[0] == 'l' ? 5 : 4;
+        memcpy(first, body + open, n - open - 1);
+        first[n - open - 1] = '\0';
+        return body[0] == 'l' ? 'l' : 's';
+    }
+    if (!strncmp(body, "map<", 4) && (comma = strchr(body, ',')) != NULL) {
+        memcpy(first, body + 4, (size_t)(comma - body) - 4);
+        first[comma - body - 4] = '\0';
+        comma++;
+        while (*comma == ' ') comma++;
+        memcpy(second, comma, strlen(comma) - 1);
+        second[strlen(comma) - 1] = '\0';
+        return 'm';
+    }
+    return 0;
+}
+
+static int json_type_is_string(const char *t)
+{
+    return !strcmp(t, "text") || !strcmp(t, "ascii") || !strcmp(t, "varchar") || !strcmp(t, "inet") ||
+           !strcmp(t, "uuid") || !strcmp(t, "timeuuid");
+}
+
+static int json_type_is_integer(const char *t)
+{
+    return !strcmp(t, "int") || !strcmp(t, "bigint") || !strcmp(t, "smallint") || !strcmp(t, "tinyint") ||
+           !strcmp(t, "varint") || !strcmp(t, "counter");
+}
+
+#define JSON_NAME 128
+
+/* The SQL type a scalar CQL type's values take. */
+static int json_sql_type(const char *t)
+{
+    if (!strcmp(t, "int") || !strcmp(t, "smallint") || !strcmp(t, "tinyint")) return DB_INTEGER;
+    if (!strcmp(t, "bigint") || !strcmp(t, "counter")) return DB_BIGINT;
+    if (!strcmp(t, "varint") || !strcmp(t, "decimal")) return DB_DECIMAL;
+    if (!strcmp(t, "float") || !strcmp(t, "double")) return DB_DOUBLE;
+    if (!strcmp(t, "boolean")) return DB_BOOLEAN;
+    if (!strcmp(t, "blob")) return DB_BINARY;
+    if (!strcmp(t, "date")) return DB_DATE;
+    if (!strcmp(t, "time")) return DB_TIME;
+    if (!strcmp(t, "timestamp")) return DB_TIMESTAMP_TZ;
+    return DB_TEXT;
+}
+
+/* A value CAST to the SQL type of the CQL type, with its precision. */
+static db_status_t json_cast(db_stmt_t *s, size_t offset, int type, const char *cql, const db_value_t *in,
+                             db_value_t *out)
+{
+    db_instruction_t cast;
+    db_value_t from;
+    from = *in;
+    if (type == DB_TEXT && from.type == DB_TEXT) {
+        *out = from;
+        return DB_OK;
+    }
+    memset(&cast, 0, sizeof(cast));
+    cast.op = OP_CAST;
+    cast.value.type = (db_type_t)type;
+    cast.offset = offset;
+    if (type == DB_DECIMAL) {
+        cast.value.u.cast.precision = 38;
+        cast.value.u.cast.scale = (unsigned char)(strcmp(cql, "varint") ? 18 : 0);
+    } else if (type == DB_INTEGER) cast.value.u.cast.smallint = (unsigned char)(cql[0] == 's' || cql[1] == 'i');
+    else if (db_zoneless(type) == DB_TIMESTAMP) cast.value.u.cast.precision = 3;
+    else if (db_zoneless(type) == DB_TIME) cast.value.u.cast.precision = 6;
+    return db_scalar(s, &cast, &from, out);
+}
+
+/* A JSON number's text: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?; 2
+ * when it is an integer, 1 when it has a fraction or exponent. */
+static int json_number_text(const char *t, size_t n)
+{
+    size_t i;
+    int whole;
+    i = n && t[0] == '-' ? 1 : 0;
+    if (i == n || t[i] < '0' || t[i] > '9') return 0;
+    if (t[i] == '0' && i + 1 < n && t[i + 1] >= '0' && t[i + 1] <= '9') return 0;
+    while (i < n && t[i] >= '0' && t[i] <= '9') i++;
+    whole = 2;
+    if (i < n && t[i] == '.') {
+        i++;
+        if (i == n || t[i] < '0' || t[i] > '9') return 0;
+        while (i < n && t[i] >= '0' && t[i] <= '9') i++;
+        whole = 1;
+    }
+    if (i < n && (t[i] == 'e' || t[i] == 'E')) {
+        i++;
+        if (i < n && (t[i] == '+' || t[i] == '-')) i++;
+        if (i == n || t[i] < '0' || t[i] > '9') return 0;
+        while (i < n && t[i] >= '0' && t[i] <= '9') i++;
+        whole = 1;
+    }
+    return i == n ? whole : 0;
+}
+
+static db_status_t json_bad(db_t *db, size_t offset, const char *type, const char *what, const char *t, size_t n)
+{
+    char message[200];
+    sprintf(message, "Error decoding JSON value for %.40s: expected %s, got %.*s", type, what, (int)(n > 60 ? 60 : n),
+            t);
+    return db_fail_state(db, "22000", DB_TYPE, offset, message);
+}
+
+/* Text read as a value of a scalar CQL type: what a JSON string holds,
+ * or a map's key. */
+static db_status_t json_from_string(db_stmt_t *s, size_t offset, const char *type, int sql, const char *t,
+                                    size_t n, db_value_t *out)
+{
+    db_value_t text;
+    db_status_t status;
+    db_value_clear(out);
+    if (json_type_is_string(type)) {
+        char *copy;
+        size_t i;
+        if (!strcmp(type, "uuid") || !strcmp(type, "timeuuid")) {
+            for (i = 0; i < n; i++)
+                if (i == 8 || i == 13 || i == 18 || i == 23 ? t[i] != '-' : hex_digit((unsigned char)t[i]) < 0)
+                    break;
+            if (n != 36 || i != 36) return json_bad(s->db, offset, type, "a UUID", t, n);
+        }
+        status = text_result(s, t, n, out);
+        if (status != DB_OK) return status;
+        copy = (char *)out->u.basic.text.data;
+        if (!strcmp(type, "uuid") || !strcmp(type, "timeuuid"))
+            for (i = 0; i < n; i++) if (copy[i] >= 'A' && copy[i] <= 'Z') copy[i] = (char)(copy[i] + 32);
+        return json_cast(s, offset, sql, type, out, out);
+    }
+    if (!strcmp(type, "blob")) {
+        unsigned char *bytes;
+        size_t i;
+        if (n < 2 || t[0] != '0' || (t[1] != 'x' && t[1] != 'X') || n % 2)
+            return json_bad(s->db, offset, type, "a blob as 0x and hexadecimal digits", t, n);
+        bytes = (unsigned char *)db_text_alloc(s, n / 2);
+        if (!bytes) return db_alloc_error(s->db);
+        for (i = 2; i < n; i += 2) {
+            int hi, lo;
+            hi = hex_digit((unsigned char)t[i]);
+            lo = hex_digit((unsigned char)t[i + 1]);
+            if (hi < 0 || lo < 0) return json_bad(s->db, offset, type, "a blob as 0x and hexadecimal digits", t, n);
+            bytes[i / 2 - 1] = (unsigned char)(hi * 16 + lo);
+        }
+        out->type = DB_BINARY;
+        out->u.basic.text.data = (const char *)bytes;
+        out->u.basic.text.size = n / 2 - 1;
+        return DB_OK;
+    }
+    if (!strcmp(type, "boolean")) {
+        if (n == 4 && (t[0] == 't' || t[0] == 'T') && (t[1] == 'r' || t[1] == 'R') && (t[2] == 'u' || t[2] == 'U') &&
+            (t[3] == 'e' || t[3] == 'E')) out->u.basic.integer = 1;
+        else if (!(n == 5 && (t[0] == 'f' || t[0] == 'F') && (t[1] == 'a' || t[1] == 'A') &&
+                   (t[2] == 'l' || t[2] == 'L') && (t[3] == 's' || t[3] == 'S') && (t[4] == 'e' || t[4] == 'E')))
+            return json_bad(s->db, offset, type, "true or false", t, n);
+        out->type = DB_BOOLEAN;
+        return DB_OK;
+    }
+    text.type = DB_TEXT;
+    text.zone = 0;
+    text.u.basic.integer = 0;
+    text.u.basic.text.data = t;
+    text.u.basic.text.size = n;
+    if (json_type_is_integer(type) || !strcmp(type, "float") || !strcmp(type, "double") ||
+        !strcmp(type, "decimal")) {
+        int number;
+        db_value_t read;
+        number = json_number_text(t, n);
+        if (!number || (number == 1 && json_type_is_integer(type)))
+            return json_bad(s->db, offset, type, json_type_is_integer(type) ? "an integer" : "a number", t, n);
+        status = db_untyped_value(s->db, &text, sql, &read, offset);
+        if (status != DB_OK) return status;
+        return json_cast(s, offset, sql, type, &read, out);
+    }
+    return json_cast(s, offset, sql, type, &text, out);
+}
+
+/* The JSON value t[at..end) as a value of a scalar CQL type. */
+static db_status_t json_scalar(db_stmt_t *s, size_t offset, const char *type, int sql, const char *t, size_t at,
+                               size_t end, db_value_t *out)
+{
+    db_value_clear(out);
+    if (end - at == 4 && !memcmp(t + at, "null", 4)) return DB_OK;
+    if (t[at] == '"') {
+        char *text;
+        size_t size, i;
+        int got;
+        db_status_t status;
+        i = at;
+        got = read_string(s->db, t, &i, end, &text, &size);
+        if (got < 0) return db_alloc_error(s->db);
+        if (!got || i != end) return json_bad(s->db, offset, type, "a JSON string", t + at, end - at);
+        status = json_from_string(s, offset, type, sql, text, size, out);
+        db_free(s->db, text);
+        return status;
+    }
+    if (t[at] == 't' || t[at] == 'f') {
+        if (strcmp(type, "boolean")) return json_bad(s->db, offset, type, "a string or a number", t + at, end - at);
+        if (!(end - at == 4 && !memcmp(t + at, "true", 4)) && !(end - at == 5 && !memcmp(t + at, "false", 5)))
+            return json_bad(s->db, offset, type, "true or false", t + at, end - at);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = t[at] == 't';
+        return DB_OK;
+    }
+    if (t[at] == '-' || (t[at] >= '0' && t[at] <= '9')) {
+        if (!strcmp(type, "timestamp")) {
+            /* Milliseconds since the epoch. */
+            long ms, days;
+            char digits[24];
+            if (json_number_text(t + at, end - at) != 2 || end - at > 18)
+                return json_bad(s->db, offset, type, "whole milliseconds", t + at, end - at);
+            memcpy(digits, t + at, end - at);
+            digits[end - at] = '\0';
+            ms = strtol(digits, NULL, 10);
+            days = floor_div(ms, 86400000L);
+            ms -= days * 86400000L;
+            out->type = DB_TIMESTAMP_TZ;
+            out->u.temporal.day = days + EPOCH_DAY;
+            out->u.temporal.second = ms / 1000;
+            out->u.temporal.microsecond = ms % 1000 * 1000;
+            return json_cast(s, offset, sql, type, out, out);
+        }
+        if (json_type_is_integer(type) || !strcmp(type, "float") || !strcmp(type, "double") ||
+            !strcmp(type, "decimal"))
+            return json_from_string(s, offset, type, sql, t + at, end - at, out);
+        return json_bad(s->db, offset, type, "a string", t + at, end - at);
+    }
+    return json_bad(s->db, offset, type, "a scalar", t + at, end - at);
+}
+
+static int compare_elements(const void *a, const void *b)
+{
+    return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
+}
+
+/* The JSON value t[at..end) as a value of the CQL type, sql its SQL type:
+ * lists and sets from arrays, maps from objects, either also from a
+ * string holding one. */
+static db_status_t json_read(db_stmt_t *s, size_t offset, const char *type, int sql, const char *t, size_t at,
+                             size_t end, db_value_t *out)
+{
+    char bare[96], first[96], second[96], *inner;
+    int kind;
+    db_status_t status;
+    kind = json_type_parts(type, bare, first, second);
+    if (!kind) return json_scalar(s, offset, bare, sql, t, at, end, out);
+    db_value_clear(out);
+    if (end - at == 4 && !memcmp(t + at, "null", 4)) return DB_OK;
+    inner = NULL;
+    if (t[at] == '"') {
+        /* A collection as a string of JSON: read that. */
+        size_t size, i;
+        int got;
+        i = at;
+        got = read_string(s->db, t, &i, end, &inner, &size);
+        if (got < 0) return db_alloc_error(s->db);
+        if (!got || i != end) return json_bad(s->db, offset, type, "a JSON value", t + at, end - at);
+        t = inner;
+        at = skip_space(t, 0, size);
+        end = size;
+        while (end > at && (t[end - 1] == ' ' || t[end - 1] == '\n' || t[end - 1] == '\t' || t[end - 1] == '\r'))
+            end--;
+        if (at >= end || skip_value(t, at, end, 0) != end) {
+            db_free(s->db, inner);
+            return json_bad(s->db, offset, type, "a JSON value", t, size);
+        }
+    }
+    if (kind == 'm') {
+        entries_t e;
+        size_t i;
+        memset(&e, 0, sizeof(e));
+        e.db = s->db;
+        e.numeric = json_type_is_integer(first) || !strcmp(first, "float") || !strcmp(first, "double") ||
+                    !strcmp(first, "decimal");
+        status = DB_OK;
+        if (t[at] != '{') status = json_bad(s->db, offset, type, "a JSON object", t + at, end - at);
+        i = skip_space(t, at + 1, end);
+        while (status == DB_OK && i < end && t[i] != '}') {
+            char *key, *key_text_out, *value_text;
+            size_t key_size, key_text_size, value_size, value_end;
+            db_value_t typed_key, typed_value;
+            int got;
+            if (t[i] != '"') { status = json_bad(s->db, offset, type, "a JSON object", t + at, end - at); break; }
+            got = read_string(s->db, t, &i, end, &key, &key_size);
+            if (got <= 0) { status = got < 0 ? db_alloc_error(s->db) : json_bad(s->db, offset, type,
+                                                                                 "a JSON object", t + at, end - at);
+                break; }
+            i = skip_space(t, i, end);
+            if (i >= end || t[i] != ':') {
+                db_free(s->db, key);
+                status = json_bad(s->db, offset, type, "a JSON object", t + at, end - at);
+                break;
+            }
+            i = skip_space(t, i + 1, end);
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) {
+                db_free(s->db, key);
+                status = json_bad(s->db, offset, type, "a JSON object", t + at, end - at);
+                break;
+            }
+            status = json_from_string(s, offset, first, json_sql_type(first), key, key_size, &typed_key);
+            db_free(s->db, key);
+            if (status == DB_OK && value_end - i == 4 && !memcmp(t + i, "null", 4))
+                status = db_fail_state(s->db, "22004", DB_TYPE, offset, "Invalid null value in map");
+            if (status == DB_OK)
+                status = json_scalar(s, offset, second, json_sql_type(second), t, i, value_end, &typed_value);
+            if (status == DB_OK) status = key_text(s->db, &typed_key, offset, &key_text_out, &key_text_size);
+            if (status == DB_OK) {
+                status = json_text(s->db, &typed_value, offset, &value_text, &value_size);
+                if (status != DB_OK) db_free(s->db, key_text_out);
+                else status = entries_add(&e, key_text_out, key_text_size, value_text, value_size, value_text);
+            }
+            i = skip_space(t, value_end, end);
+            if (status == DB_OK && i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        if (status == DB_OK) status = write_object(s, &e, out);
+        entries_free(&e);
+    } else {
+        db_value_t *items;
+        size_t count, room, i, k;
+        int element;
+        items = NULL;
+        count = room = 0;
+        element = db_element_type(sql);
+        status = DB_OK;
+        if (t[at] != '[') status = json_bad(s->db, offset, type, "a JSON array", t + at, end - at);
+        i = skip_space(t, at + 1, end);
+        while (status == DB_OK && i < end && t[i] != ']') {
+            size_t value_end;
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) { status = json_bad(s->db, offset, type, "a JSON array", t + at, end - at); break; }
+            if (value_end - i == 4 && !memcmp(t + i, "null", 4)) {
+                status = db_fail_state(s->db, "22004", DB_TYPE, offset, "null is not supported inside collections");
+                break;
+            }
+            if (count == room) {
+                db_value_t *grown;
+                room = room ? room * 2 : 8;
+                grown = (db_value_t *)db_alloc(s->db, room * sizeof(*grown));
+                if (!grown) { status = db_alloc_error(s->db); break; }
+                if (count) memcpy(grown, items, count * sizeof(*grown));
+                db_free(s->db, items);
+                items = grown;
+            }
+            status = json_scalar(s, offset, first, element, t, i, value_end, &items[count]);
+            if (status == DB_OK) count++;
+            i = skip_space(t, value_end, end);
+            if (status == DB_OK && i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        if (status == DB_OK && kind == 's' && count > 1) {
+            qsort(items, count, sizeof(*items), compare_elements);
+            for (i = 1, k = 1; i < count; i++)
+                if (db_compare_values(&items[i], &items[k - 1])) items[k++] = items[i];
+            count = k;
+        }
+        if (status == DB_OK) {
+            if (count) status = db_collection_build(s, offset, sql, items, count, out);
+            else db_value_clear(out);
+        }
+        db_free(s->db, items);
+    }
+    db_free(s->db, inner);
+    return status;
+}
+
+/* A shortest decimal text that reads back as d (as a float when narrow). */
+static size_t json_real(double d, int narrow, char *out)
+{
+    int precision;
+    for (precision = narrow ? 6 : 15; precision < (narrow ? 9 : 17); precision++) {
+        double back;
+        sprintf(out, "%.*g", precision, d);
+        back = strtod(out, NULL);
+        if (narrow ? (float)back == (float)d : back == d) break;
+    }
+    sprintf(out, "%.*g", precision, d);
+    return strlen(out);
+}
+
+/* A string as Cassandra's JSON writes it: \n, \t, \r, \b and \f short. */
+static void json_out_string(db_sql_text_t *b, const char *t, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i, plain;
+    db_sql_add(b, "\"", 1);
+    for (i = 0, plain = 0; i < n; i++) {
+        unsigned char c;
+        char escape[7];
+        c = (unsigned char)t[i];
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        db_sql_add(b, t + plain, i - plain);
+        plain = i + 1;
+        escape[0] = '\\';
+        escape[2] = '\0';
+        switch (c) {
+        case '"': escape[1] = '"'; break;
+        case '\\': escape[1] = '\\'; break;
+        case '\n': escape[1] = 'n'; break;
+        case '\t': escape[1] = 't'; break;
+        case '\r': escape[1] = 'r'; break;
+        case '\b': escape[1] = 'b'; break;
+        case '\f': escape[1] = 'f'; break;
+        default:
+            escape[1] = 'u';
+            escape[2] = '0';
+            escape[3] = '0';
+            escape[4] = hex[c >> 4];
+            escape[5] = hex[c & 15];
+            escape[6] = '\0';
+        }
+        db_sql_put(b, escape);
+    }
+    db_sql_add(b, t + plain, n - plain);
+    db_sql_add(b, "\"", 1);
+}
+
+/* A value of the CQL type as Cassandra's toJson writes it, onto b. */
+static db_status_t json_write(db_stmt_t *s, size_t offset, db_sql_text_t *b, const db_value_t *v, const char *type)
+{
+    char bare[96], first[96], second[96], buffer[96];
+    int kind;
+    long y, m, d;
+    if (v->type == DB_NULL) {
+        db_sql_put(b, "null");
+        return DB_OK;
+    }
+    kind = json_type_parts(type, bare, first, second);
+    if ((kind == 'l' || kind == 's') && db_is_collection(v->type)) {
+        db_value_t *items;
+        size_t count, i;
+        db_status_t status;
+        status = db_collection_unpack(s->db, v, &items, &count);
+        if (status != DB_OK) return status;
+        db_sql_put(b, "[");
+        for (i = 0; status == DB_OK && i < count; i++) {
+            if (i) db_sql_put(b, ", ");
+            status = json_write(s, offset, b, &items[i], first);
+        }
+        db_sql_put(b, "]");
+        db_free(s->db, items);
+        return status;
+    }
+    if (kind == 'm' && v->type == DB_TEXT) {
+        entries_t e;
+        size_t i;
+        db_status_t status;
+        memset(&e, 0, sizeof(e));
+        e.db = s->db;
+        status = read_object(&e, &v->u.basic.text, offset);
+        db_sql_put(b, "{");
+        for (i = 0; status == DB_OK && i < e.count; i++) {
+            db_value_t typed;
+            db_sql_text_t key;
+            size_t value_end;
+            if (i) db_sql_put(b, ", ");
+            /* The key as its type writes it, in quotes when it is no string. */
+            memset(&key, 0, sizeof(key));
+            key.db = s->db;
+            status = json_from_string(s, offset, first, json_sql_type(first), e.items[i].key,
+                                      e.items[i].key_size, &typed);
+            if (status == DB_OK) status = json_write(s, offset, &key, &typed, first);
+            if (status == DB_OK && key.failed) status = db_alloc_error(s->db);
+            if (status != DB_OK) {
+                db_clear_error(s->db);
+                status = DB_OK;
+                json_out_string(b, e.items[i].key, e.items[i].key_size);
+            } else if (key.size && key.data[0] == '"') db_sql_add(b, key.data, key.size);
+            else json_out_string(b, key.data, key.size);
+            db_free(s->db, key.data);
+            db_sql_put(b, ": ");
+            /* The value read in its type, else as it is kept. */
+            value_end = e.items[i].value_size;
+            status = json_scalar(s, offset, second, json_sql_type(second), e.items[i].value, 0, value_end,
+                                 &typed);
+            if (status == DB_OK) status = json_write(s, offset, b, &typed, second);
+            else {
+                db_clear_error(s->db);
+                status = DB_OK;
+                db_sql_add(b, e.items[i].value, e.items[i].value_size);
+            }
+        }
+        db_sql_put(b, "}");
+        entries_free(&e);
+        return status;
+    }
+    switch (v->type) {
+    case DB_TEXT:
+        json_out_string(b, v->u.basic.text.data, v->u.basic.text.size);
+        return DB_OK;
+    case DB_BOOLEAN:
+        db_sql_put(b, v->u.basic.integer ? "true" : "false");
+        return DB_OK;
+    case DB_INTEGER:
+        sprintf(buffer, "%ld", v->u.basic.integer);
+        db_sql_put(b, buffer);
+        return DB_OK;
+    case DB_DOUBLE:
+        if (v->u.real != v->u.real || v->u.real - v->u.real != 0) db_sql_put(b, "null");
+        else db_sql_add(b, buffer, json_real(v->u.real, !strcmp(bare, "float"), buffer));
+        return DB_OK;
+    case DB_BINARY: {
+        static const char hex[] = "0123456789abcdef";
+        size_t i;
+        db_sql_put(b, "\"0x");
+        for (i = 0; i < v->u.basic.text.size; i++) {
+            char pair[2];
+            pair[0] = hex[(unsigned char)v->u.basic.text.data[i] >> 4];
+            pair[1] = hex[(unsigned char)v->u.basic.text.data[i] & 15];
+            db_sql_add(b, pair, 2);
+        }
+        db_sql_put(b, "\"");
+        return DB_OK;
+    }
+    case DB_DATE:
+        db_decode_date(v->u.temporal.day, &y, &m, &d);
+        sprintf(buffer, "\"%04ld-%02ld-%02ld\"", y, m, d);
+        db_sql_put(b, buffer);
+        return DB_OK;
+    case DB_TIME:
+    case DB_TIME_TZ:
+        sprintf(buffer, "\"%02ld:%02ld:%02ld.%06ld000\"", v->u.temporal.second / 3600, v->u.temporal.second / 60 % 60,
+                v->u.temporal.second % 60, v->u.temporal.microsecond);
+        db_sql_put(b, buffer);
+        return DB_OK;
+    case DB_TIMESTAMP:
+    case DB_TIMESTAMP_TZ:
+        /* The instant in UTC, as Cassandra writes it. */
+        db_decode_date(v->u.temporal.day, &y, &m, &d);
+        sprintf(buffer, "\"%04ld-%02ld-%02ld %02ld:%02ld:%02ld.%03ldZ\"", y, m, d, v->u.temporal.second / 3600,
+                v->u.temporal.second / 60 % 60, v->u.temporal.second % 60, v->u.temporal.microsecond / 1000);
+        db_sql_put(b, buffer);
+        return DB_OK;
+    default:
+        if (db_is_wide(v->type)) {
+            size_t n;
+            n = db_format_number(v, buffer);
+            if (v->type == DB_DECIMAL && memchr(buffer, '.', n)) {
+                /* No trailing zeros of the scale. */
+                while (n && buffer[n - 1] == '0') n--;
+                if (n && buffer[n - 1] == '.') n--;
+            }
+            db_sql_add(b, buffer, n);
+            return DB_OK;
+        }
+        return db_fail(s->db, DB_TYPE, offset, "toJson of a value of this type");
+    }
+}
+
+static db_status_t json_result(db_stmt_t *s, db_sql_text_t *b, db_status_t status, db_value_t *out)
+{
+    if (status == DB_OK && b->failed) status = db_alloc_error(s->db);
+    if (status == DB_OK) status = text_result(s, b->data ? b->data : "", b->size, out);
+    db_free(s->db, b->data);
+    return status;
+}
+
+/* The JSON document args holds: its value's span, or an error. */
+static db_status_t json_document(db_t *db, size_t offset, const db_value_t *doc, size_t *at, size_t *end)
+{
+    const char *t;
+    size_t n;
+    if (doc->type != DB_TEXT) return db_fail(db, DB_TYPE, offset, "JSON is text");
+    t = doc->u.basic.text.data;
+    n = doc->u.basic.text.size;
+    *at = skip_space(t, 0, n);
+    *end = *at < n ? skip_value(t, *at, n, 0) : 0;
+    if (!*end || skip_space(t, *end, n) != n)
+        return db_fail_state(db, "22032", DB_TYPE, offset, "could not decode the JSON string");
+    return DB_OK;
+}
+
+/* Whether member key k (decoded) names the column, as INSERT JSON reads
+ * names: a quoted name exactly, others in lower case. */
+static int json_names(const char *k, size_t n, const char *column, size_t cn)
+{
+    size_t i;
+    if (n >= 2 && k[0] == '"' && k[n - 1] == '"') return n - 2 == cn && !memcmp(k + 1, column, cn);
+    if (n != cn) return 0;
+    for (i = 0; i < n; i++) {
+        int c;
+        c = (unsigned char)k[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != (unsigned char)column[i]) return 0;
+    }
+    return 1;
+}
+
+/* The object's last member for the column: its value's span; 0 if none,
+ * -1 when the document is no object, -2 out of memory. */
+static int json_member(db_t *db, const char *t, size_t at, size_t end, const char *column, size_t *vat, size_t *vend)
+{
+    size_t i, cn;
+    int found;
+    cn = strlen(column);
+    if (t[at] != '{') return -1;
+    found = 0;
+    i = skip_space(t, at + 1, end);
+    while (i < end && t[i] == '"') {
+        char *key;
+        size_t key_size, value_end;
+        int got;
+        got = read_string(db, t, &i, end, &key, &key_size);
+        if (got <= 0) return got < 0 ? -2 : -1;
+        i = skip_space(t, i, end);
+        if (i >= end || t[i] != ':') {
+            db_free(db, key);
+            return -1;
+        }
+        i = skip_space(t, i + 1, end);
+        value_end = skip_value(t, i, end, 0);
+        if (!value_end) {
+            db_free(db, key);
+            return -1;
+        }
+        if (json_names(key, key_size, column, cn)) {
+            *vat = i;
+            *vend = value_end;
+            found = 1;
+        }
+        db_free(db, key);
+        i = skip_space(t, value_end, end);
+        if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+    }
+    return found;
+}
+
+int db_cql_json_members(db_t *db, const char *doc, size_t size, const char *const *names, size_t count,
+                        int *present, char *unknown, size_t room)
+{
+    size_t at, end, i, k;
+    at = skip_space(doc, 0, size);
+    end = at < size ? skip_value(doc, at, size, 0) : 0;
+    if (!end || skip_space(doc, end, size) != size || doc[at] != '{') return -1;
+    i = skip_space(doc, at + 1, end);
+    while (i < end && doc[i] == '"') {
+        char *key;
+        size_t key_size, value_end;
+        int got, known;
+        got = read_string(db, doc, &i, end, &key, &key_size);
+        if (got <= 0) return got < 0 ? -2 : -1;
+        known = 0;
+        for (k = 0; k < count; k++)
+            if (json_names(key, key_size, names[k], strlen(names[k]))) {
+                present[k] = 1;
+                known = 1;
+            }
+        if (!known) {
+            size_t n;
+            n = key_size < room - 1 ? key_size : room - 1;
+            memcpy(unknown, key, n);
+            unknown[n] = '\0';
+            db_free(db, key);
+            return 1;
+        }
+        db_free(db, key);
+        i = skip_space(doc, i, end);
+        if (i >= end || doc[i] != ':') return -1;
+        i = skip_space(doc, i + 1, end);
+        value_end = skip_value(doc, i, end, 0);
+        if (!value_end) return -1;
+        i = skip_space(doc, value_end, end);
+        if (i < end && doc[i] == ',') i = skip_space(doc, i + 1, end);
+    }
+    return 0;
+}
+
+static const char *json_arg_text(const db_value_t *v, char *buffer, size_t room)
+{
+    size_t n;
+    if (v->type != DB_TEXT) return "";
+    n = v->u.basic.text.size < room - 1 ? v->u.basic.text.size : room - 1;
+    memcpy(buffer, v->u.basic.text.data, n);
+    buffer[n] = '\0';
+    return buffer;
+}
+
+static db_status_t json_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    char type[96], column[JSON_NAME + 1];
+    size_t at, end, vat, vend;
+    int code, found;
+    code = (int)ins->value.u.basic.integer;
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    switch (code) {
+    case CQLF_TO_JSON:
+        status = json_write(s, ins->offset, &b, &args[0], json_arg_text(&args[1], type, sizeof(type)));
+        return json_result(s, &b, status, out);
+    case CQLF_JSON_MEMBERS: {
+        size_t i;
+        status = DB_OK;
+        for (i = 0; status == DB_OK && i + 2 < ins->index; i += 3) {
+            if (i) db_sql_put(&b, ", ");
+            if (args[i].type == DB_TEXT) json_out_string(&b, args[i].u.basic.text.data, args[i].u.basic.text.size);
+            else db_sql_put(&b, "\"\"");
+            db_sql_put(&b, ": ");
+            status = json_write(s, ins->offset, &b, &args[i + 1], json_arg_text(&args[i + 2], type, sizeof(type)));
+        }
+        return json_result(s, &b, status, out);
+    }
+    case CQLF_FROM_JSON:
+        if (args[1].type == DB_NULL) return DB_OK;
+        status = json_document(s->db, ins->offset, &args[1], &at, &end);
+        if (status != DB_OK) return status;
+        return json_read(s, ins->offset, json_arg_text(&args[2], type, sizeof(type)), ins->result_type,
+                         args[1].u.basic.text.data, at, end, out);
+    case CQLF_JSON_FIELD: case CQLF_JSON_HAS: {
+        /* cql_json_has(json, column); cql_json_field(typed, json, column, ...). */
+        const db_value_t *doc;
+        doc = code == CQLF_JSON_HAS ? &args[0] : &args[1];
+        if (doc->type == DB_NULL && code == CQLF_JSON_HAS) return DB_OK;
+        if (doc->type == DB_NULL) found = 0;
+        else {
+            status = json_document(s->db, ins->offset, doc, &at, &end);
+            if (status != DB_OK) return status;
+            found = json_member(s->db, doc->u.basic.text.data, at, end,
+                                json_arg_text(doc + 1, column, sizeof(column)), &vat, &vend);
+            if (found == -2) return db_alloc_error(s->db);
+            if (found < 0)
+                return db_fail_state(s->db, "22032", DB_TYPE, ins->offset, "INSERT JSON needs a JSON object");
+        }
+        if (code == CQLF_JSON_HAS) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = found;
+            return DB_OK;
+        }
+    }
+        status = found ? json_read(s, ins->offset, json_arg_text(&args[3], type, sizeof(type)), ins->result_type,
+                                   args[1].u.basic.text.data, vat, vend, out) : DB_OK;
+        if (status == DB_OK && out->type == DB_NULL && args[4].type == DB_INTEGER && args[4].u.basic.integer) {
+            char message[JSON_NAME + 64];
+            sprintf(message, "Invalid null value for %s key part %s",
+                    args[4].u.basic.integer == 1 ? "partition" : "clustering", column);
+            return db_fail_state(s->db, "22004", DB_TYPE, ins->offset, message);
+        }
+        return status;
+    default: {
+        /* CQLF_JSON_COLUMNS: every member names one of the columns. */
+        const char *t, *names;
+        size_t i, names_size;
+        if (args[0].type == DB_NULL) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = 1;
+            return DB_OK;
+        }
+        status = json_document(s->db, ins->offset, &args[0], &at, &end);
+        if (status != DB_OK) return status;
+        t = args[0].u.basic.text.data;
+        if (t[at] != '{') return db_fail_state(s->db, "22032", DB_TYPE, ins->offset, "INSERT JSON needs a JSON object");
+        names = args[1].type == DB_TEXT ? args[1].u.basic.text.data : "";
+        names_size = args[1].type == DB_TEXT ? args[1].u.basic.text.size : 0;
+        i = skip_space(t, at + 1, end);
+        while (i < end && t[i] == '"') {
+            char *key;
+            size_t key_size, value_end, from;
+            int got, known;
+            got = read_string(s->db, t, &i, end, &key, &key_size);
+            if (got < 0) return db_alloc_error(s->db);
+            if (!got) break;
+            known = 0;
+            for (from = 0; from <= names_size && !known;) {
+                size_t to;
+                for (to = from; to < names_size && names[to] != '\n'; to++) {}
+                if (to - from <= JSON_NAME) {
+                    memcpy(column, names + from, to - from);
+                    column[to - from] = '\0';
+                    known = json_names(key, key_size, column, to - from);
+                }
+                from = to + 1;
+            }
+            if (!known) {
+                char message[JSON_NAME + 96];
+                sprintf(message, "JSON values map contains unrecognized column: %.*s",
+                        (int)(key_size > JSON_NAME ? JSON_NAME : key_size), key);
+                db_free(s->db, key);
+                return db_fail_state(s->db, "42703", DB_NOT_FOUND, ins->offset, message);
+            }
+            db_free(s->db, key);
+            i = skip_space(t, i, end);
+            if (i < end && t[i] == ':') i = skip_space(t, i + 1, end);
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) break;
+            i = skip_space(t, value_end, end);
+            if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        return DB_OK;
+    }
+    }
+}
+
 db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     int code;
@@ -1210,6 +2052,9 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return collection_op(s, ins, args, out);
     case CQLF_MAP: case CQLF_MAP_PUT: case CQLF_MAP_MERGE: case CQLF_MAP_REMOVE:
         return map_op(s, ins, args, out);
+    case CQLF_TO_JSON: case CQLF_JSON_MEMBERS: case CQLF_FROM_JSON: case CQLF_JSON_FIELD: case CQLF_JSON_HAS:
+    case CQLF_JSON_COLUMNS:
+        return json_op(s, ins, args, out);
     default:
         break;
     }

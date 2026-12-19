@@ -117,12 +117,52 @@ Not supported, with an error that says so: TTLs (`USING TTL` other than
 0, `default_time_to_live`), `USING TIMESTAMP`, static columns, tuples,
 user types, durations, vectors, `frozen` collections nested in
 collections, indexes on collections, materialized views, user-defined
-functions and aggregates, roles, `SELECT JSON` and `INSERT JSON`,
+functions and aggregates, roles, `SELECT JSON` of the system tables,
 `WRITETIME` and `TTL`, and bind markers inside a `BEGIN BATCH` text (a
 protocol `BATCH` binds each of its statements' markers). A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
 infinities. A `decimal` keeps 38 digits, 18 of them after the point; a
 `time` keeps microseconds.
+
+### JSON
+
+```sql
+INSERT INTO readings JSON '{"sensor": 1, "day": "2026-12-19", "at": "50554d6e-29bb-11e5-b345-feff819cdc9f",
+                            "value": 20.5, "tags": ["hot"]}';
+INSERT INTO readings JSON ? DEFAULT UNSET;          -- members left out keep their values
+SELECT JSON sensor, value, tags FROM readings WHERE sensor = 1 AND day = '2026-12-19';
+-- {"sensor": 1, "value": 20.5, "tags": ["hot"]}
+UPDATE readings SET tags = fromJson('["cold", "dry"]') WHERE sensor = 1 AND day = '2026-12-19' AND at = ?;
+SELECT toJson(tags) FROM readings WHERE sensor = 1 AND day = '2026-12-19';
+```
+
+`SELECT JSON` answers one text column, `[json]`, with a JSON object per
+row; its members are named as the result's columns are: a column or an
+alias, in double quotes when it is not a lower-case name (`"\"Name\""`),
+and a function's text with `system.` before a native function
+(`system.tojson(tags)`). `toJson()` writes a value as Cassandra does:
+numbers as numbers, blobs as `"0x..."`, timestamps as
+`"2026-12-19 12:30:15.250Z"` (UTC), times with nine digits of fraction,
+lists and sets as arrays, maps as objects whose keys are strings.
+
+`INSERT JSON` takes a string or a bind marker (named `[json]`, as
+Cassandra names it). Its object's members name columns as Cassandra
+reads them: a quoted member name (`"\"Name\""`) exactly, others in
+lower case. A member naming no column is an error, and so is a key
+column left out. Columns the object leaves out become null (`DEFAULT
+NULL`, the default) or keep their values (`DEFAULT UNSET`). Values are
+read as `fromJson()` reads them: integers as numbers or strings of
+digits, decimals and floats as numbers or strings, booleans as `true`
+and `false` or their strings, blobs as `"0x..."`, timestamps as strings
+or milliseconds, and collections as arrays and objects or strings of
+JSON holding them. A null inside a collection is an error, as in
+Cassandra.
+
+A literal object is read when the statement is compiled, so its
+members choose the columns written. A marker's object is read as the
+statement runs, by `cql_json_field()` (below) from a one-row table of
+the marker; with `DEFAULT UNSET` the statement is a `MERGE` whose
+update keeps the columns the object does not name.
 
 ## Tables, as SQL sees them
 
@@ -171,6 +211,9 @@ SELECT cql_token('int,text', 1, 'a');                    -- Cassandra's token of
 SELECT cql_timeuuid(), cql_uuid_timestamp(cql_timeuuid());
 SELECT cql_add(ARRAY[1, 2], ARRAY[3], 'a'), cql_remove(ARRAY[1, 2, 1], ARRAY[1]);
 SELECT cql_map_put('{"a":1}', 'b', 2, FALSE);            -- {"a":1,"b":2}
+SELECT cql_to_json(ARRAY[1, 2], 'list<int>');             -- [1, 2]
+SELECT cql_from_json(CAST(NULL AS INTEGER ARRAY), '["3", 1]', 'list<int>');
+SELECT cql_json_field(CAST(NULL AS DATE), '{"Day": "2026-12-19"}', 'day', 'date', 0);
 ```
 
 `cql_token` gives Cassandra's tokens: for the int keys 1 to 5 they are

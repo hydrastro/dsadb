@@ -881,6 +881,46 @@ static void function_term(cql_t *c, const col_t *target)
         put(c, ")");
         set_type(c, type);
         return;
+    } else if (!strcmp(name, "tojson")) {
+        db_sql_text_t saved;
+        char *inner;
+        char type[96];
+        expect_punct(c, "(");
+        capture_begin(c, &saved);
+        term(c, NULL);
+        strcpy(type, c->last_type);
+        inner = capture_end(c, &saved);
+        expect_punct(c, ")");
+        if (!inner) return;
+        if (!type[0]) { invalid(c, "toJson() needs an argument of a known type"); return; }
+        put(c, "cql_to_json(");
+        put(c, inner);
+        put(c, ", ");
+        db_sql_text_literal(&c->out, type, strlen(type));
+        put(c, ")");
+        set_type(c, "text");
+        return;
+    } else if (!strcmp(name, "fromjson")) {
+        col_t text;
+        if (!target || !target->sql[0]) {
+            c->at--;
+            invalid(c, "fromJson() cannot be used in the selection clause of a SELECT statement");
+            return;
+        }
+        memset(&text, 0, sizeof(text));
+        describe_type(&text, "text");
+        text.name = target->name;
+        expect_punct(c, "(");
+        put(c, "cql_from_json(CAST(NULL AS ");
+        put(c, target->sql);
+        put(c, "), ");
+        term(c, &text);
+        put(c, ", ");
+        db_sql_text_literal(&c->out, target->type, strlen(target->type));
+        put(c, ")");
+        expect_punct(c, ")");
+        set_type(c, target->type);
+        return;
     } else if (!strcmp(name, "blobastext") || !strcmp(name, "textasblob")) {
         call_args(c, name[0] == 'b' ? "CAST" : "CAST", 1);
         unsupported(c, "blob conversions are not supported");
@@ -2187,6 +2227,201 @@ static void using_clause(cql_t *c)
     } while (take(c, "and"));
 }
 
+/* A cql_json_field call: column col's value from the JSON in source. */
+static void put_json_field(cql_t *c, const col_t *col, const char *source)
+{
+    int position;
+    char flag[4];
+    position = key_position(c, col);
+    put(c, "cql_json_field(CAST(NULL AS ");
+    put(c, col->sql);
+    put(c, "), ");
+    put(c, source);
+    put(c, ", ");
+    db_sql_text_literal(&c->out, col->name, strlen(col->name));
+    put(c, ", ");
+    db_sql_text_literal(&c->out, col->type, strlen(col->type));
+    sprintf(flag, ", %d", position < 0 ? 0 : position < (int)c->layout.partition ? 1 : 2);
+    put(c, flag);
+    put(c, ")");
+}
+
+/* INSERT INTO t JSON 'object' or JSON ?, [DEFAULT NULL | DEFAULT UNSET],
+ * [IF NOT EXISTS], [USING ...]: the object's members name columns; the
+ * columns it leaves out become null (DEFAULT NULL) or keep their values
+ * (DEFAULT UNSET). A literal object is read here: its members choose the
+ * columns. A marker's is read as the statement runs: every column is
+ * written, by INSERT ... SELECT from the one-row table of the marker; for
+ * DEFAULT UNSET, by MERGE, keeping a column the object does not name. */
+static void insert_json(cql_t *c)
+{
+    col_t text, *cols[DB_MAX_COLUMNS];
+    char *source, *names;
+    size_t n, i, k, size;
+    int literal, unset, if_not, present[DB_MAX_COLUMNS];
+    db_sql_text_t list;
+    memset(&text, 0, sizeof(text));
+    describe_type(&text, "text");
+    text.name = "[json]";
+    literal = cur(c)->kind == K_STRING || cur(c)->kind == K_DOLLAR;
+    if (!literal && cur(c)->kind != K_MARK && cur(c)->kind != K_NAMED) {
+        fail(c, "INSERT JSON takes a string or a bind marker");
+        return;
+    }
+    memset(present, 0, sizeof(present));
+    if (literal) {
+        /* The members, read now: each must name a column. */
+        const char *column_names[DB_MAX_COLUMNS];
+        char *doc, unknown[160];
+        int got;
+        doc = string_text(c, cur(c), &size);
+        if (!doc) return;
+        for (i = 0; i < c->ncols; i++) column_names[i] = c->cols[i].name;
+        got = db_cql_json_members(c->db, doc, size, column_names, c->ncols, present, unknown, sizeof(unknown));
+        if (got == -2) { c->status = db_alloc_error(c->db); return; }
+        if (got < 0) { invalid(c, "could not decode the JSON string: expected a JSON object"); return; }
+        if (got > 0) {
+            char message[220];
+            sprintf(message, "JSON values map contains unrecognized column: %.150s", unknown);
+            invalid(c, message);
+            return;
+        }
+    }
+    source = term_text(c, &text);
+    if (c->status != DB_OK || !source) return;
+    unset = 0;
+    if (take(c, "default")) {
+        if (take(c, "unset")) unset = 1;
+        else expect(c, "null");
+    }
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    using_clause(c);
+    if (c->status != DB_OK) return;
+    if (!at_end(c)) { fail(c, "unexpected text after INSERT"); return; }
+    for (i = 0; i < c->ncols; i++)
+        if (c->cols[i].counter) {
+            invalid(c, "INSERT statements are not allowed on counter tables, use UPDATE instead");
+            return;
+        }
+    /* The columns written. */
+    n = 0;
+    for (i = 0; i < c->ncols; i++)
+        if (!literal || !unset || present[i] || key_position(c, &c->cols[i]) >= 0) cols[n++] = &c->cols[i];
+    if (literal)
+        for (i = 0; i < c->layout.count; i++) {
+            for (k = 0; k < c->ncols && c->cols[k].index != c->layout.columns[i]; k++) {}
+            if (k < c->ncols && !present[k]) {
+                char message[160];
+                sprintf(message, i < c->layout.partition ? "Invalid null value for partition key part %.60s" :
+                        "Invalid null value for clustering key part %.60s", c->cols[k].name);
+                invalid(c, message);
+                return;
+            }
+        }
+    /* The column names, a line each, for the check of the members. */
+    memset(&list, 0, sizeof(list));
+    list.db = c->db;
+    for (i = 0; i < c->ncols; i++) {
+        if (i) db_sql_put(&list, "\n");
+        db_sql_put(&list, c->cols[i].name);
+    }
+    if (list.failed) { db_free(c->db, list.data); c->status = db_alloc_error(c->db); return; }
+    names = keep(c, list.data ? list.data : "", list.size);
+    db_free(c->db, list.data);
+    if (!names) return;
+    if (!literal && unset && !if_not) {
+        size_t regular;
+        put(c, "MERGE INTO ");
+        put_table(c);
+        put(c, " AS \"cql target\" USING (VALUES (");
+        put(c, source);
+        put(c, ")) AS \"cql json\" (j) ON cql_json_columns(\"cql json\".j, ");
+        db_sql_text_literal(&c->out, names, strlen(names));
+        put(c, ")");
+        for (i = 0; i < c->layout.count; i++) {
+            put(c, " AND \"cql target\".");
+            put_ident(c, key_col(c, i)->name);
+            put(c, " = ");
+            put_json_field(c, key_col(c, i), "\"cql json\".j");
+        }
+        regular = 0;
+        for (i = 0; i < c->ncols; i++) {
+            if (key_position(c, &c->cols[i]) >= 0) continue;
+            put(c, regular++ ? ", " : " WHEN MATCHED THEN UPDATE SET ");
+            put_ident(c, c->cols[i].name);
+            put(c, " = CASE WHEN cql_json_has(\"cql json\".j, ");
+            db_sql_text_literal(&c->out, c->cols[i].name, strlen(c->cols[i].name));
+            put(c, ") THEN ");
+            put_json_field(c, &c->cols[i], "\"cql json\".j");
+            put(c, " ELSE \"cql target\".");
+            put_ident(c, c->cols[i].name);
+            put(c, " END");
+        }
+        put(c, " WHEN NOT MATCHED THEN INSERT (");
+        for (i = 0; i < n; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, cols[i]->name);
+        }
+        put(c, ") VALUES (");
+        for (i = 0; i < n; i++) {
+            if (i) put(c, ", ");
+            put_json_field(c, cols[i], "\"cql json\".j");
+        }
+        put(c, ")");
+        return;
+    }
+    if (if_not) {
+        if (c->in_batch) { unsupported(c, "conditional statements in a BATCH are not supported"); return; }
+        put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM NEW TABLE (");
+        db_sql_put(&c->columns, "boolean");
+    }
+    put(c, "INSERT INTO ");
+    put_table(c);
+    put(c, " (");
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, cols[i]->name);
+    }
+    put(c, ") SELECT ");
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put_json_field(c, cols[i], "\"cql json\".j");
+    }
+    put(c, " FROM (VALUES (");
+    put(c, source);
+    put(c, ")) AS \"cql json\" (j)");
+    if (!literal) {
+        put(c, " WHERE cql_json_columns(\"cql json\".j, ");
+        db_sql_text_literal(&c->out, names, strlen(names));
+        put(c, ")");
+    }
+    put(c, " ON CONFLICT (");
+    for (i = 0; i < c->layout.count; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, key_col(c, i)->name);
+    }
+    put(c, ") DO ");
+    k = 0;
+    for (i = 0; i < n; i++) if (key_position(c, cols[i]) < 0) k++;
+    if (if_not || !k) put(c, "NOTHING");
+    else {
+        put(c, "UPDATE SET ");
+        for (i = 0, k = 0; i < n; i++) {
+            if (key_position(c, cols[i]) >= 0) continue;
+            if (k++) put(c, ", ");
+            put_ident(c, cols[i]->name);
+            put(c, " = EXCLUDED.");
+            put_ident(c, cols[i]->name);
+        }
+    }
+    if (if_not) put(c, ")");
+}
+
 static void insert_statement(cql_t *c)
 {
     col_t *cols[DB_MAX_COLUMNS];
@@ -2195,7 +2430,10 @@ static void insert_statement(cql_t *c)
     int if_not, keys, counter;
     expect(c, "into");
     if (!table_ref(c, 1)) return;
-    if (take(c, "json")) { unsupported(c, "INSERT JSON is not supported"); return; }
+    if (take(c, "json")) {
+        insert_json(c);
+        return;
+    }
     expect_punct(c, "(");
     n = 0;
     while (c->status == DB_OK) {
@@ -2859,6 +3097,7 @@ typedef struct selector {
     int aggregate;
     col_t *col;                    /* A bare column. */
     char type[96];                 /* Its CQL type, "" unknown. */
+    size_t from, to;               /* Its tokens, for the name SELECT JSON gives it. */
 } selector_t;
 
 /* ---- system tables ---------------------------------------------------------- */
@@ -3101,6 +3340,55 @@ static void describe_statement(cql_t *c)
     }
 }
 
+/* The name SELECT JSON gives a selector, as Cassandra names it: its
+ * alias or column, quoted when it is no lower-case name; a function's
+ * text otherwise, with system. before a native function's name. */
+static void json_name(cql_t *c, const selector_t *sel, char *out)
+{
+    const char *name;
+    size_t i, n, k;
+    name = sel->alias[0] ? sel->alias : sel->col ? sel->col->name : NULL;
+    if (name) {
+        int plain;
+        plain = name[0] >= 'a' && name[0] <= 'z';
+        for (i = 0; name[i]; i++)
+            if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_'))
+                plain = 0;
+        if (plain) {
+            strcpy(out, name);
+            return;
+        }
+        n = 0;
+        out[n++] = '"';
+        for (i = 0; name[i] && n < 150; i++) {
+            if (name[i] == '"') out[n++] = '"';
+            out[n++] = name[i];
+        }
+        out[n++] = '"';
+        out[n] = '\0';
+        return;
+    }
+    n = 0;
+    if (sel->to > sel->from && c->tok[sel->from].kind == K_NAME && is_punct_at(c, sel->from + 1, "(") &&
+        !is_word_at(c, sel->from, "cast") && !is_word_at(c, sel->from, "count") &&
+        !is_word_at(c, sel->from, "writetime") && !is_word_at(c, sel->from, "ttl") &&
+        !is_word_at(c, sel->from, "maxwritetime")) {
+        strcpy(out, "system.");
+        n = 7;
+    }
+    for (k = sel->from; k < sel->to && n < 150; k++) {
+        const token_t *t;
+        t = &c->tok[k];
+        if (k > sel->from && t->at > c->tok[k - 1].at + c->tok[k - 1].len && n < 150) out[n++] = ' ';
+        for (i = 0; i < t->len && n < 150; i++) {
+            int ch;
+            ch = (unsigned char)c->src[t->at + i];
+            out[n++] = (char)(t->kind == K_NAME && ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        }
+    }
+    out[n] = '\0';
+}
+
 static void select_statement(cql_t *c)
 {
     selector_t *sel;
@@ -3116,7 +3404,6 @@ static void select_statement(cql_t *c)
     size_t select_at, from_at;
     json = take(c, "json");
     distinct = take(c, "distinct");
-    if (json) { unsupported(c, "SELECT JSON is not supported"); return; }
     /* The selectors need the table: find FROM first. */
     select_at = c->at;
     {
@@ -3131,6 +3418,7 @@ static void select_statement(cql_t *c)
     expect(c, "from");
     if (c->status == DB_OK && is_punct_at(c, c->at + 1, ".") &&
         (word(c, "system") || word(c, "system_schema") || word(c, "system_virtual_schema"))) {
+        if (json) { unsupported(c, "SELECT JSON of the system tables is not supported"); return; }
         system_select(c, select_at, distinct);
         return;
     }
@@ -3177,6 +3465,7 @@ static void select_statement(cql_t *c)
             db_sql_text_t saved;
             if (nsel == room) { unsupported(c, "too many selectors"); break; }
             memset(&sel[nsel], 0, sizeof(selector_t));
+            sel[nsel].from = c->at;
             if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(") &&
                 !word(c, "true") && !word(c, "false") && !word(c, "null")) {
                 sel[nsel].col = column_ref(c);
@@ -3239,6 +3528,7 @@ static void select_statement(cql_t *c)
                 strcpy(sel[nsel].type, c->last_type);
                 sel[nsel].sql = capture_end(c, &saved);
             }
+            sel[nsel].to = c->at;
             if (take(c, "as")) {
                 if (!ident(c, sel[nsel].alias)) break;
             }
@@ -3407,12 +3697,26 @@ static void select_statement(cql_t *c)
             invalid(c, "SELECT DISTINCT queries must request all the partition key columns");
     }
     if (c->status != DB_OK) goto done;
-    /* The SQL, and its columns' CQL types. */
+    /* The SQL, and its columns' CQL types. SELECT JSON: one column, a
+     * JSON object per row, its members in groups of 21 selectors (63
+     * arguments). */
     put(c, "SELECT ");
+    if (json) {
+        db_sql_put(&c->columns, "text");
+        put(c, "'{' || ");
+    }
     for (i = 0; i < nsel; i++) {
-        if (i) db_sql_put(&c->columns, "\n");
-        db_sql_put(&c->columns, sel[i].col ? sel[i].col->type : sel[i].type);
-        if (i) put(c, ", ");
+        if (json) {
+            char key[160];
+            json_name(c, &sel[i], key);
+            put(c, i % 21 ? ", " : i ? " || ', ' || cql_json_members(" : "cql_json_members(");
+            db_sql_text_literal(&c->out, key, strlen(key));
+            put(c, ", ");
+        } else {
+            if (i) db_sql_put(&c->columns, "\n");
+            db_sql_put(&c->columns, sel[i].col ? sel[i].col->type : sel[i].type);
+            if (i) put(c, ", ");
+        }
         if (sel[i].col) {
             int grouped;
             grouped = 1;
@@ -3423,18 +3727,31 @@ static void select_statement(cql_t *c)
             if (!grouped) put(c, "ANY_VALUE(");
             put_ident(c, sel[i].col->name);
             if (!grouped) put(c, ")");
-            if (!grouped || sel[i].alias[0]) {
+            if (!json && (!grouped || sel[i].alias[0])) {
                 put(c, " AS ");
                 put_ident(c, sel[i].alias[0] ? sel[i].alias : sel[i].col->name);
             }
         } else {
+            int loose;
+            /* A function of the columns beside aggregates: of any row. */
+            loose = !sel[i].aggregate && (ngroup || (aggregates && !distinct));
+            if (loose) put(c, "ANY_VALUE(");
             put(c, sel[i].sql);
-            if (sel[i].alias[0]) {
+            if (loose) put(c, ")");
+            if (!json && sel[i].alias[0]) {
                 put(c, " AS ");
                 put_ident(c, sel[i].alias);
             }
         }
+        if (json) {
+            const char *type;
+            type = sel[i].col ? sel[i].col->type : sel[i].type;
+            put(c, ", ");
+            db_sql_text_literal(&c->out, type, strlen(type));
+            if (i % 21 == 20 || i + 1 == nsel) put(c, ")");
+        }
     }
+    if (json) put(c, nsel ? " || '}' AS \"[json]\"" : "'}' AS \"[json]\"");
     put(c, " FROM ");
     if (per_partition) {
         /* Ranked within each partition in the query's order. */

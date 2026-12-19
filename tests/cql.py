@@ -17,6 +17,13 @@ Checks, under SET language = cql:
     counters, ORDER BY outside clustering columns, bind markers in BATCH;
   - timeuuid order, minTimeuuid/maxTimeuuid ranges and toTimestamp;
   - bind markers of every kind, sets and dicts from Python;
+  - JSON: random rows of every type written by INSERT JSON (a literal
+    and a marker, DEFAULT NULL and DEFAULT UNSET, IF NOT EXISTS), with
+    values spelled each way Cassandra reads them (numbers as strings,
+    timestamps as milliseconds, collections as strings of JSON, names in
+    any case and quoted), and by fromJson() in UPDATE; read back by
+    SELECT JSON and toJson() against a model of Cassandra's JSON, and
+    their refusals;
   - SET language switching with cached statements, and a live directory
     reopened: its tables' key layouts and CQL types kept.
 
@@ -522,6 +529,243 @@ def run_types(db):
                   (decimal.Decimal("-98765432109876543.000000000000000001"), None)], ("decimals", got))
 
 
+# ---- JSON ---------------------------------------------------------------------
+
+JSON_COLUMNS = [("k", "int"), ("c", "text"), ("i", "int"), ("b", "bigint"), ("s", "smallint"), ("t", "tinyint"),
+                ("vi", "varint"), ("d", "decimal"), ("f", "float"), ("db", "double"), ("ok", "boolean"),
+                ("tx", "text"), ("a", "ascii"), ("bl", "blob"), ("u", "uuid"), ("tu", "timeuuid"),
+                ("ts", "timestamp"), ("dt", "date"), ("tm", "time"), ("ip", "inet"), ("li", "list<int>"),
+                ("st", "set<text>"), ("mp", "map<text, int>"), ("mi", "map<int, timestamp>"),
+                ("ml", "list<timestamp>"), ("Odd", "int")]
+EPOCH = datetime.datetime(1970, 1, 1)
+
+
+def f32(x):
+    import struct
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def stamp_text(ms):
+    when = EPOCH + datetime.timedelta(milliseconds=ms)
+    return "%04d-%02d-%02d %02d:%02d:%02d.%03dZ" % (when.year, when.month, when.day, when.hour, when.minute,
+                                                    when.second, when.microsecond // 1000)
+
+
+def json_value(rng, kind):
+    """A random value of the CQL type, as the model keeps it."""
+    if kind == "list<int>":
+        return [json_value(rng, "int") for _ in range(rng.randint(0, 4))] or None
+    if kind == "set<text>":
+        return {json_value(rng, "text") for _ in range(rng.randint(0, 4))} or None
+    if kind == "map<text, int>":
+        return {json_value(rng, "text"): json_value(rng, "int") for _ in range(rng.randint(0, 3))} or None
+    if kind == "map<int, timestamp>":
+        return {json_value(rng, "int"): json_value(rng, "timestamp") for _ in range(rng.randint(0, 3))} or None
+    if kind == "list<timestamp>":
+        return [json_value(rng, "timestamp") for _ in range(rng.randint(0, 3))] or None
+    if kind == "int":
+        v = rng.randint(-2 ** 31, 2 ** 31 - 1)
+    elif kind == "bigint":
+        v = rng.randint(-2 ** 63, 2 ** 63 - 1)
+    elif kind == "smallint":
+        v = rng.randint(-32768, 32767)
+    elif kind == "tinyint":
+        v = rng.randint(-128, 127)
+    elif kind == "varint":
+        v = rng.randint(-10 ** 30, 10 ** 30)
+    elif kind == "decimal":
+        v = decimal.Decimal(rng.randint(-10 ** 20, 10 ** 20)).scaleb(-rng.randint(0, 18))
+    elif kind == "float":
+        v = f32(rng.uniform(-1e6, 1e6) * rng.choice([1, 1e-3, 1e3]))
+    elif kind == "double":
+        v = rng.uniform(-1e12, 1e12) * rng.choice([1, 1e-9, 1e9])
+    elif kind == "boolean":
+        v = rng.random() < 0.5
+    elif kind == "text":
+        v = "".join(rng.choice("ab\"\\\n\t\u00e9\u20ac/x ") for _ in range(rng.randint(0, 12)))
+    elif kind == "ascii":
+        v = "".join(rng.choice("abc XYZ019_-'") for _ in range(rng.randint(0, 12)))
+    elif kind == "blob":
+        v = bytes(rng.randrange(256) for _ in range(rng.randint(0, 10)))
+    elif kind == "uuid":
+        v = str(uuid.UUID(int=rng.getrandbits(128), version=4))
+    elif kind == "timeuuid":
+        v = str(uuid.UUID(fields=(rng.getrandbits(32), rng.getrandbits(16), 0x1000 | rng.getrandbits(12),
+                                  0x80 | rng.getrandbits(6), rng.getrandbits(8), rng.getrandbits(48))))
+    elif kind == "timestamp":
+        v = rng.randint(-2208988800000, 4102444800000)
+    elif kind == "date":
+        v = datetime.date(1900, 1, 1) + datetime.timedelta(days=rng.randint(0, 73000))
+    elif kind == "time":
+        v = rng.randint(0, 86400 * 10 ** 6 - 1)
+    elif kind == "inet":
+        v = "%d.%d.%d.%d" % tuple(rng.randrange(256) for _ in range(4))
+    else:
+        raise AssertionError(kind)
+    return v
+
+
+def json_spelled(rng, kind, v):
+    """v as a JSON value INSERT JSON reads, in one of the ways it reads."""
+    if v is None:
+        return None
+    if kind == "list<int>":
+        items = [json_spelled(rng, "int", x) for x in v]
+    elif kind == "set<text>":
+        items = [json_spelled(rng, "text", x) for x in sorted(v)]
+        rng.shuffle(items)
+    elif kind == "list<timestamp>":
+        items = [json_spelled(rng, "timestamp", x) for x in v]
+    elif kind in ("map<text, int>", "map<int, timestamp>"):
+        inner = "int" if kind == "map<text, int>" else "timestamp"
+        items = {str(key): json_spelled(rng, inner, x) for key, x in v.items()}
+    else:
+        items = None
+    if items is not None:
+        # Collections also come as a string holding their JSON.
+        return json.dumps(items) if rng.random() < 0.2 else items
+    as_text = rng.random() < 0.3
+    if kind in ("int", "bigint", "smallint", "tinyint", "varint"):
+        return str(v) if as_text else v
+    if kind == "decimal":
+        return str(v) if as_text else float(v) if abs(v) < 1e9 and v == decimal.Decimal(repr(float(v))) else str(v)
+    if kind in ("float", "double"):
+        return repr(v) if as_text else v
+    if kind == "boolean":
+        return rng.choice(["true", "TRUE", "False", "false"][:2] if v else ["false", "FALSE"]) if as_text else v
+    if kind == "blob":
+        return "0x" + v.hex()
+    if kind == "timestamp":
+        return v if rng.random() < 0.4 else stamp_text(v) if rng.random() < 0.5 else stamp_text(v)[:-1] + "+00:00"
+    if kind == "date":
+        return v.isoformat()
+    if kind == "time":
+        return "%02d:%02d:%02d.%06d" % (v // 3600000000, v // 60000000 % 60, v // 1000000 % 60, v % 1000000)
+    if kind == "uuid" or kind == "timeuuid":
+        return v.upper() if rng.random() < 0.3 else v
+    return v
+
+
+def json_expected(kind, v):
+    """What SELECT JSON writes for v, as json.loads reads it back."""
+    if v is None:
+        return None
+    if kind == "list<int>":
+        return list(v)
+    if kind == "set<text>":
+        return sorted(v, key=lambda x: x.encode())
+    if kind == "map<text, int>":
+        return dict(v)
+    if kind == "map<int, timestamp>":
+        return {str(key): stamp_text(x) for key, x in v.items()}
+    if kind == "list<timestamp>":
+        return [stamp_text(x) for x in v]
+    if kind == "blob":
+        return "0x" + v.hex()
+    if kind == "timestamp":
+        return stamp_text(v)
+    if kind == "date":
+        return v.isoformat()
+    if kind == "time":
+        return "%02d:%02d:%02d.%06d000" % (v // 3600000000, v // 60000000 % 60, v // 1000000 % 60, v % 1000000)
+    return v
+
+
+def json_same(kind, got, want):
+    if kind == "float":
+        return got is not None and f32(got) == f32(want)
+    if kind == "double":
+        return got is not None and float(got) == want
+    if kind == "decimal":
+        return got is not None and decimal.Decimal(str(got)) == want
+    return got == want
+
+
+def run_json(db, rng, steps):
+    db.execute("CREATE TABLE js (%s, PRIMARY KEY (k, c))" % ", ".join(
+        ('"%s" %s' % (n, t)) if n != n.lower() else "%s %s" % (n, t) for n, t in JSON_COLUMNS))
+    kinds = dict(JSON_COLUMNS)
+    model = {}
+    for step in range(steps):
+        key = (rng.randint(0, 6), rng.choice(["x", "y", "z\u00e9"]))
+        names = [n for n, _ in JSON_COLUMNS[2:] if rng.random() < 0.5]
+        values = {n: json_value(rng, kinds[n]) if rng.random() < 0.85 else None for n in names}
+        doc = {}
+        for n in ["k", "c"] + names:
+            v = key[0] if n == "k" else key[1] if n == "c" else values[n]
+            name = '"%s"' % n if n != n.lower() else n.upper() if rng.random() < 0.2 else n
+            doc[name] = json_spelled(rng, kinds[n], v)
+        text = json.dumps(doc, ensure_ascii=rng.random() < 0.5)
+        unset = rng.random() < 0.4
+        if_not = rng.random() < 0.15
+        tail = (" DEFAULT UNSET" if unset else rng.choice(["", " DEFAULT NULL"])) + (" IF NOT EXISTS" if if_not else "")
+        if rng.random() < 0.5:
+            got = db.execute("INSERT INTO js JSON '%s'%s" % (text.replace("'", "''"), tail))
+        else:
+            got = db.execute("INSERT INTO js JSON ?%s" % tail, (text,))
+        before = model.get(key)
+        if if_not:
+            check(got == [(before is None,)], ("IF NOT EXISTS applied", got, before is None))
+            if before is not None:
+                continue
+        row = dict(before) if before is not None and unset else {n: None for n, _ in JSON_COLUMNS[2:]}
+        row.update(values)
+        model[key] = row
+        if rng.random() < 0.2:
+            # fromJson() in an UPDATE.
+            n = rng.choice([n for n, _ in JSON_COLUMNS[2:]])
+            v = json_value(rng, kinds[n])
+            quoted = '"%s"' % n if n != n.lower() else n
+            db.execute("UPDATE js SET %s = fromJson(?) WHERE k = ? AND c = ?" % quoted,
+                       (json.dumps(json_spelled(rng, kinds[n], v)), key[0], key[1]))
+            model[key][n] = v
+    # SELECT JSON of every row, and of a partition.
+    rows = [json.loads(r[0], parse_float=decimal.Decimal) for r in db.execute("SELECT JSON * FROM js")]
+    check(len(rows) == len(model), ("SELECT JSON's rows", len(rows), len(model)))
+    for got in rows:
+        key = (got["k"], got["c"])
+        check(key in model, ("a row of the model", key))
+        check(list(got) == ["k", "c"] + sorted((n if n == n.lower() else '"%s"' % n for n, _ in JSON_COLUMNS[2:]),
+                                               key=lambda x: x.strip('"')),
+              ("members in the order of SELECT *", list(got)))
+        for n, kind in JSON_COLUMNS[2:]:
+            member = n if n == n.lower() else '"%s"' % n
+            value = got[member]
+            if kind == "float" and value is not None:
+                value = float(value)
+            want = json_expected(kind, model[key][n])
+            check(want is None and value is None or want is not None and json_same(kind, value, want),
+                  ("SELECT JSON", key, n, value, want))
+    for k in range(7):
+        part = db.execute("SELECT JSON c, toJson(li), mi AS \"Stamps\" FROM js WHERE k = ?", (k,))
+        want = sorted(c for (kk, c) in model if kk == k)
+        got = [json.loads(r[0]) for r in part]
+        check(sorted(g["c"] for g in got) == want, ("a partition's rows", k))
+        for g in got:
+            row = model[(k, g["c"])]
+            check(json.loads(g["system.tojson(li)"]) == json_expected("list<int>", row["li"]), ("toJson", g))
+            check(g['"Stamps"'] == json_expected("map<int, timestamp>", row["mi"]), ("an alias quoted", g))
+    count = db.execute("SELECT JSON count(*) FROM js")
+    check(json.loads(count[0][0]) == {"count": len(model)}, ("count(*) as JSON", count))
+    # Refusals.
+    raises(lambda: db.execute("INSERT INTO js JSON '{\"k\": 1, \"c\": \"x\", \"nope\": 1}'"), "unrecognized column")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "Nope": 1}',)), "unrecognized column")
+    raises(lambda: db.execute("INSERT INTO js JSON '{\"c\": \"x\"}'"), "partition key part k")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1}',)), "clustering key part c")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "i": 1.5}',)), "expected an integer")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "tx": 5}',)), "expected a string")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "bl": "00ff"}',)), "0x")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "li": [1, null]}',)), "inside collections")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "mp": {"a": null}}',)), "null value in map")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ('{"k": 1, "c": "x", "u": "not-a-uuid"}',)), "a UUID")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ("[1, 2]",)), "JSON object")
+    raises(lambda: db.execute("INSERT INTO js JSON ?", ("{",)), "could not decode")
+    raises(lambda: db.execute("SELECT fromJson(c) FROM js"), "selection clause")
+    raises(lambda: db.execute("INSERT INTO js JSON 5"), "a string or a bind marker")
+    raises(lambda: db.execute("SELECT JSON * FROM system.local"), "not supported")
+    check(db.execute("SELECT count(*) FROM js") == [(len(model),)], "the refusals changed nothing")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -587,6 +831,7 @@ def main():
     run_counters(db, rng)
     run_refusals(db)
     run_types(db)
+    run_json(db, rng, max(steps // 2, 50))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")

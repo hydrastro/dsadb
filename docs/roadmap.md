@@ -31,7 +31,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
-| Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. DataStax's Python driver and cqlsh are checked against it. | TTLs, and `SELECT JSON` and `INSERT JSON`. Write-optimized storage is its own task (W03). |
+| Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. DataStax's Python driver and cqlsh are checked against it. | TTLs and `WRITETIME`. Write-optimized storage is its own task (W03). |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. | Incrementally maintained aggregates (A04); subselects, session `CREATE MEMBER`, and level types for `Qtd` and `Mtd`. |
 | Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design (V01). The temporary projection is not a persistent ANN index. |
 | Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
@@ -297,8 +297,7 @@ indexes need their own transaction, recovery and policy contract.
   REFERENCES parent (k, PERIOD p)` holds when the parent's periods for
   the key cover the child's, as in SQL:2011 and PostgreSQL 18; joins over
   application time follow.
-- **CQL's remaining features.** TTLs, `SELECT JSON` and `INSERT JSON`,
-  and `WRITETIME`.
+- **CQL's remaining features.** TTLs and `WRITETIME`.
 - **MDX's remaining statements.** Subselects in `FROM`, session
   `CREATE MEMBER` and `CREATE SET`, and level types for `Qtd`, `Mtd`
   and `Wtd`.
