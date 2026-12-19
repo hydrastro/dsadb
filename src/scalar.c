@@ -276,6 +276,37 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_TEXT;
         return DB_OK;
     }
+    if (op == OP_DATE_BIN || op == OP_TIME_BUCKET) {
+        /* A width (an interval, its text, or for TIME_BUCKET an integer),
+         * then datetimes (or their text); TIME_BUCKET of integers gives
+         * integers, and of a date a date. DATE_BIN of a date is a
+         * timestamp, as in PostgreSQL. */
+        int width, source, origin, integral;
+        width = (int)args[0].u.basic.integer;
+        source = (int)args[1].u.basic.integer;
+        origin = ins->index > 2 ? (int)args[2].u.basic.integer : DB_NULL;
+        integral = op == OP_TIME_BUCKET && (width == DB_INTEGER || width == DB_BIGINT || source == DB_INTEGER ||
+                                            source == DB_BIGINT);
+        if (integral) {
+            if ((width != DB_INTEGER && width != DB_BIGINT && width != DB_NULL && width != DB_UNKNOWN) ||
+                (source != DB_INTEGER && source != DB_BIGINT && source != DB_NULL && source != DB_UNKNOWN) ||
+                (origin != DB_INTEGER && origin != DB_BIGINT && origin != DB_NULL && origin != DB_UNKNOWN))
+                goto mismatch;
+            *out = source == DB_INTEGER || source == DB_BIGINT ? source : width == DB_BIGINT ? DB_BIGINT : DB_INTEGER;
+            return DB_OK;
+        }
+        if (!db_is_interval(width) && width != DB_TEXT && width != DB_NULL && width != DB_UNKNOWN) goto mismatch;
+        for (i = 1; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TIMESTAMP && actual != DB_TIMESTAMP_TZ && actual != DB_DATE && actual != DB_TEXT &&
+                actual != DB_NULL && actual != DB_UNKNOWN)
+                goto mismatch;
+        }
+        if (source == DB_TIMESTAMP || source == DB_TIMESTAMP_TZ) *out = source;
+        else if (source == DB_DATE) *out = op == OP_TIME_BUCKET ? DB_DATE : DB_TIMESTAMP;
+        else *out = origin == DB_TIMESTAMP_TZ ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
+        return DB_OK;
+    }
     if (op == OP_ADD_MONTHS || op == OP_MONTHS_BETWEEN || op == OP_DATEDIFF) {
         for (i = 0; i < 2; i++) {
             actual = (int)args[i].u.basic.integer;

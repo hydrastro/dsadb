@@ -257,8 +257,9 @@ indexes need their own transaction, recovery and policy contract.
   recomputing only the groups a change cannot adjust (MIN and MAX after
   a delete), and keep cubes' aggregates the same way. Check every view
   against a full `REFRESH` after random writes, deletes and rollbacks.
-- **Time series (A05).** `date_bin`, gap filling, and continuous
-  aggregates built on incremental views.
+- **Continuous aggregates (A05).** `DATE_BIN`, `TIME_BUCKET` and gap
+  filling (`LOCF`, `INTERPOLATE`) are done; aggregates of time buckets
+  kept up to date by incremental views (A04) remain.
 - **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
   column mirrors that hold decimals and join a fact to its dimensions
   would answer them at the speed of the mirrors' single-table aggregates.

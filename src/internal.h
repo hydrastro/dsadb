@@ -771,6 +771,9 @@ typedef enum db_op {
     /* Oracle's ADD_MONTHS and MONTHS_BETWEEN; SQL Server's DATEDIFF, which
      * counts the unit's boundaries crossed (the unit in value). */
     OP_ADD_MONTHS, OP_MONTHS_BETWEEN, OP_DATEDIFF,
+    /* PostgreSQL's DATE_BIN (stride, source, origin) and TimescaleDB's
+     * TIME_BUCKET (width, source[, origin or offset]). */
+    OP_DATE_BIN, OP_TIME_BUCKET,
     OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or
@@ -967,7 +970,10 @@ typedef struct db_view_check {
 typedef enum db_window_fn {
     WIN_AGGREGATE, WIN_ROW_NUMBER, WIN_RANK, WIN_DENSE_RANK, WIN_PERCENT_RANK,
     WIN_CUME_DIST, WIN_NTILE, WIN_LAG, WIN_LEAD, WIN_FIRST_VALUE, WIN_LAST_VALUE,
-    WIN_NTH_VALUE
+    WIN_NTH_VALUE,
+    /* Gap filling, after TimescaleDB's: the last non-NULL value so far, and
+     * a NULL drawn on the line between its non-NULL neighbours. */
+    WIN_LOCF, WIN_INTERPOLATE
 } db_window_fn_t;
 typedef enum db_frame_mode { FRAME_DEFAULT, FRAME_ROWS, FRAME_RANGE, FRAME_GROUPS } db_frame_mode_t;
 typedef enum db_frame_bound {
@@ -3586,6 +3592,9 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
                                    size_t offset, db_value_t *out);
 db_status_t db_interval_average(db_t *db, int type, db_value_t *v);
 int db_add_months(long day, double months, long *out);
+/* An interval's length: whole months for YEAR TO MONTH, microseconds for
+ * DAY TO SECOND (exact below 2^53, about 285 years). */
+double db_interval_length(const db_value_t *v);
 unsigned long db_unicode_lower(unsigned long cp);
 unsigned long db_unicode_upper(unsigned long cp);
 typedef struct db_regex db_regex_t;

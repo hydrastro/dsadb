@@ -209,6 +209,16 @@ expressions use UTC. On NixOS, run the event-duration report with
   anniversaries. Fixed-duration differences truncate toward zero.
   Supported units are YEAR, QUARTER, MONTH, WEEK, DAY, HOUR, MINUTE,
   SECOND, MILLISECOND and MICROSECOND. Week truncation begins on Monday.
+- `DATE_BIN(stride, source, origin)` is PostgreSQL's: the start of the
+  stride-wide bin that holds the source, bins counted from the origin in
+  both directions. The stride is a day-to-second interval or its text
+  (`'15 minutes'`); months and years are refused, as in PostgreSQL. A
+  `TIMESTAMP WITH TIME ZONE` is binned as an instant and shown in its own
+  zone; a DATE source gives a TIMESTAMP. `TIME_BUCKET(width, source[,
+  origin])` is TimescaleDB's: the origin defaults to Monday 2000-01-03
+  (2000-01-01 for widths of months and years, which it allows), a DATE
+  gives a DATE, and on integers `TIME_BUCKET(width, x[, offset])` is
+  `floor((x - offset) / width) * width + offset`.
 - `BETWEEN SYMMETRIC` accepts its inclusive bounds in either order.
   `BETWEEN ASYMMETRIC` spells out the usual ordered-bounds behavior.
 - C callers bind ISO strings with `db_bind_date`, `db_bind_time` and
@@ -443,6 +453,8 @@ moving average and the best row per group.
 | `NTILE(n)` | BIGINT bucket number from 1 to n |
 | `LAG(x [, offset [, default]])`, `LEAD(...)` | Value from an earlier or later row of the partition |
 | `FIRST_VALUE(x)`, `LAST_VALUE(x)`, `NTH_VALUE(x, n)` | Value from the window frame |
+| `LOCF(x)` | The last non-NULL value at or before the row (last observation carried forward) |
+| `INTERPOLATE(x [, position])` | x, or for a NULL the value on the line between the nearest non-NULL rows before and after it, as DOUBLE; positions are numbers, datetimes or intervals, else the rows' places |
 | `COUNT`, `COUNT_IF`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`/`EVERY`, `BOOL_OR`, `BIT_AND`, `BIT_OR`, `BIT_XOR` | Aggregate over the window frame, with optional `FILTER (WHERE …)` |
 
 `OVER` accepts `PARTITION BY`, `ORDER BY` with direction and NULL placement,
@@ -463,6 +475,29 @@ filters rows after window evaluation and may use output aliases that are not
 input column names. Window calls are allowed in the select list, `ORDER BY`
 and `QUALIFY`, can take aggregates as arguments in grouped queries, and may
 not be nested or appear in `WHERE`, `GROUP BY` or `HAVING`.
+
+### Gap filling
+
+Time buckets with no rows are filled by joining the groups to every
+bucket, then carrying values forward or drawing them between neighbours.
+`LOCF` and `INTERPOLATE` are TimescaleDB's, as window functions over the
+ordered buckets; they ignore a frame, and their names call a function of
+the name when `OVER` does not follow.
+
+```sql
+SELECT g.value AS hour, a.avg_v,
+       LOCF(a.avg_v) OVER (ORDER BY g.value) AS carried,
+       INTERPOLATE(a.avg_v, g.value) OVER (ORDER BY g.value) AS drawn
+FROM generate_series(TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-01 23:00:00', INTERVAL '1' HOUR) AS g
+LEFT JOIN (SELECT time_bucket('1 hour', at) AS hour, AVG(v) AS avg_v
+           FROM readings GROUP BY 1) AS a ON a.hour = g.value
+ORDER BY g.value;
+```
+
+A bucket before the first value stays NULL for both, and one after the
+last value stays NULL for `INTERPOLATE`. `tests/time_series.py` checks
+`DATE_BIN` and `TIME_BUCKET` against a model on random datetimes, strides
+and origins, and both window functions on random partitions with gaps.
 
 Rows are numbered in a stable order. Peers in the window ordering keep the
 order in which the input produced them, so add a unique key for repeatable

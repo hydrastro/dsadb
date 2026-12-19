@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <sys/time.h>
 #include <time.h>
@@ -949,6 +952,174 @@ static db_status_t at_zone(db_t *db, const db_instruction_t *ins, const db_value
     return db_zone_shift(db, &zoned, zone, ins->offset, out);
 }
 
+/* ---- DATE_BIN and TIME_BUCKET ---------------------------------------------- */
+
+/* Microseconds since 0001-01-01 in a long when it has 64 bits (exact
+ * across the years 0001 to 9999), else in a double (exact to 2^53). */
+#if LONG_MAX > 2147483647L
+typedef long instant_t;
+#define INSTANT_EXACT 1
+#else
+typedef double instant_t;
+#define INSTANT_EXACT 0
+#endif
+
+static instant_t instant_of(const db_temporal_t *t)
+{
+    return ((instant_t)t->day * 86400 + (instant_t)t->second) * 1000000 + (instant_t)t->microsecond;
+}
+
+static instant_t instant_floor(instant_t a, instant_t b)
+{
+#if INSTANT_EXACT
+    instant_t q;
+    q = a / b;
+    if (a % b != 0 && (a < 0) != (b < 0)) q--;
+    return q;
+#else
+    return floor(a / b);
+#endif
+}
+
+static int temporal_at(instant_t us, db_temporal_t *t)
+{
+    instant_t day, rest;
+    day = instant_floor(us, (instant_t)86400 * 1000000);
+    rest = us - day * 86400 * 1000000;
+    if (day < 1 || day > DB_LAST_DAY) return 0;
+    t->day = (long)day;
+    t->second = (long)(rest / 1000000);
+    t->microsecond = (long)(rest - (instant_t)t->second * 1000000);
+    return 1;
+}
+
+/* A datetime argument as the type: its text read, a date at midnight, an
+ * instant moved into or out of a time zone through the session's. */
+static db_status_t bin_operand(db_t *db, size_t offset, const db_value_t *v, int type, db_value_t *out)
+{
+    db_status_t status;
+    if (v->type == DB_TEXT) return db_parse_temporal(db, v->u.basic.text.data, v->u.basic.text.size,
+                                                     (db_type_t)type, offset, out);
+    *out = *v;
+    if (v->type == DB_DATE) {
+        out->type = DB_TIMESTAMP;
+        if (type == DB_TIMESTAMP_TZ)
+            return db_zone_from_local(db, out, db_session_minutes_for(db, out), offset, out);
+        return DB_OK;
+    }
+    if (v->type == DB_TIMESTAMP && type == DB_TIMESTAMP_TZ)
+        return db_zone_from_local(db, v, db_session_minutes_for(db, v), offset, out);
+    if (v->type == DB_TIMESTAMP_TZ && type == DB_TIMESTAMP) {
+        status = db_zone_shift(db, v, db_session_minutes_at(db, v), offset, out);
+        if (status != DB_OK) return status;
+        *out = db_zone_local(out);
+    }
+    return DB_OK;
+}
+
+static db_status_t bin_range(db_t *db, size_t offset)
+{
+    return db_fail(db, DB_RANGE, offset, "the bucket is out of the datetime range");
+}
+
+/* TIME_BUCKET of integers: floor((x - offset) / width) * width + offset. */
+static db_status_t bucket_integer(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t zero, shifted, quotient, product, back, one;
+    db_status_t status;
+    db_value_clear(&zero);
+    zero.type = DB_INTEGER;
+    one = zero;
+    one.u.basic.integer = 1;
+    status = db_apply(db, OP_GT, &args[0], &zero, ins->offset, &back);
+    if (status != DB_OK) return status;
+    if (!back.u.basic.integer) return db_fail(db, DB_RANGE, ins->offset, "the bucket width must be greater than zero");
+    shifted = args[1];
+    if (ins->index > 2) {
+        status = db_apply(db, OP_SUB, &args[1], &args[2], ins->offset, &shifted);
+        if (status != DB_OK) return status;
+    }
+    status = db_apply(db, OP_DIV, &shifted, &args[0], ins->offset, &quotient);
+    if (status == DB_OK) status = db_apply(db, OP_MUL, &quotient, &args[0], ins->offset, &product);
+    if (status != DB_OK) return status;
+    if (db_compare_values(&product, &shifted) > 0) {
+        /* Division truncated toward zero: a step lower for a negative rest. */
+        status = db_apply(db, OP_SUB, &quotient, &one, ins->offset, &back);
+        if (status == DB_OK) status = db_apply(db, OP_MUL, &back, &args[0], ins->offset, &product);
+        if (status != DB_OK) return status;
+    }
+    if (ins->index > 2) return db_apply(db, OP_ADD, &product, &args[2], ins->offset, out);
+    *out = product;
+    return DB_OK;
+}
+
+static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t stride, source, origin;
+    db_temporal_t start;
+    db_status_t status;
+    int type, bucket;
+    double length;
+    bucket = ins->op == OP_TIME_BUCKET;
+    if (bucket && (args[0].type == DB_INTEGER || args[0].type == DB_BIGINT))
+        return bucket_integer(db, ins, args, out);
+    type = ins->result_type == DB_DATE ? DB_TIMESTAMP : ins->result_type;
+    stride = args[0];
+    if (stride.type == DB_TEXT) {
+        status = db_parse_interval_units(db, stride.u.basic.text.data, stride.u.basic.text.size, 0, ins->offset,
+                                         &stride);
+        if (status != DB_OK) return status;
+    }
+    if (!db_is_interval(stride.type)) return db_fail(db, DB_TYPE, ins->offset, "the bucket width is an interval");
+    if (stride.type == DB_INTERVAL_YM && !bucket)
+        return db_fail(db, DB_UNSUPPORTED, ins->offset,
+                       "timestamps cannot be binned into intervals containing months or years");
+    length = db_interval_length(&stride);
+    if (length <= 0) return db_fail(db, DB_RANGE, ins->offset, "stride must be greater than zero");
+    status = bin_operand(db, ins->offset, &args[1], type, &source);
+    if (status != DB_OK) return status;
+    if (ins->index > 2) status = bin_operand(db, ins->offset, &args[2], type, &origin);
+    else {
+        /* TimescaleDB's origins: Monday 2000-01-03, or 2000-01-01 for months. */
+        db_value_clear(&origin);
+        origin.type = DB_TIMESTAMP;
+        if (!encode_date(2000, 1, stride.type == DB_INTERVAL_YM ? 1 : 3, &origin.u.temporal.day))
+            return bin_range(db, ins->offset);
+        if (type == DB_TIMESTAMP_TZ) {
+            /* In UTC, as TimescaleDB buckets a timestamptz. */
+            origin.type = DB_TIMESTAMP_TZ;
+            origin.zone = 0;
+        }
+    }
+    if (status != DB_OK) return status;
+    if (stride.type == DB_INTERVAL_YM) {
+        /* Whole months from the origin, the last start at or before the
+         * datetime. */
+        long sy, sm, sd, oy, om, od, months, width, q;
+        decode_date(source.u.temporal.day, &sy, &sm, &sd);
+        decode_date(origin.u.temporal.day, &oy, &om, &od);
+        width = (long)length;
+        months = (sy * 12 + sm) - (oy * 12 + om);
+        q = months >= 0 ? months / width : -((-months + width - 1) / width);
+        for (;;) {
+            start = origin.u.temporal;
+            if (!db_add_months(origin.u.temporal.day, (double)(q * width), &start.day))
+                return bin_range(db, ins->offset);
+            if (instant_of(&start) <= instant_of(&source.u.temporal)) break;
+            q--;
+        }
+    } else {
+        instant_t width, from;
+        width = (instant_t)length;
+        from = instant_of(&origin.u.temporal);
+        if (!temporal_at(from + instant_floor(instant_of(&source.u.temporal) - from, width) * width, &start))
+            return bin_range(db, ins->offset);
+    }
+    *out = db_temporal_part((db_type_t)ins->result_type, start);
+    if (ins->result_type == DB_TIMESTAMP_TZ) out->zone = source.zone;
+    return DB_OK;
+}
+
 db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
                                  const db_value_t *args, db_value_t *out)
 {
@@ -968,6 +1139,7 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return DB_OK;
     }
     if (ins->op == OP_TIMESTAMPADD) return timestamp_add(db,ins,args,out);
+    if (ins->op == OP_DATE_BIN || ins->op == OP_TIME_BUCKET) return bin_datetime(db, ins, args, out);
     if (ins->op == OP_ADD_MONTHS) return add_months(db, ins, args, out);
     if (ins->op == OP_MONTHS_BETWEEN) {
         months_between(args, out);

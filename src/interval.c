@@ -143,6 +143,14 @@ int db_interval_minutes(const db_value_t *v, long *minutes)
     return 1;
 }
 
+double db_interval_length(const db_value_t *v)
+{
+    span_t s;
+    if (v->type == DB_INTERVAL_YM) return get_months(v);
+    get_span(v, &s);
+    return (s.seconds * 1000000.0 + (double)s.micros) * (s.negative ? -1 : 1);
+}
+
 static double signed_seconds(const span_t *s)
 {
     return s->negative ? -s->seconds : s->seconds;

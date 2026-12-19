@@ -23,7 +23,7 @@ static const struct {
     { "cume_dist", WIN_CUME_DIST, 0, 0 }, { "ntile", WIN_NTILE, 1, 1 },
     { "lag", WIN_LAG, 1, 3 }, { "lead", WIN_LEAD, 1, 3 },
     { "first_value", WIN_FIRST_VALUE, 1, 1 }, { "last_value", WIN_LAST_VALUE, 1, 1 },
-    { "nth_value", WIN_NTH_VALUE, 2, 2 }
+    { "nth_value", WIN_NTH_VALUE, 2, 2 }, { "locf", WIN_LOCF, 1, 1 }, { "interpolate", WIN_INTERPOLATE, 1, 2 }
 };
 
 int db_window_function(const char *name, db_window_fn_t *fn, size_t *lo, size_t *hi)
@@ -58,7 +58,14 @@ static int ranking(db_window_fn_t fn)
 {
     return fn == WIN_ROW_NUMBER || fn == WIN_RANK || fn == WIN_DENSE_RANK ||
            fn == WIN_PERCENT_RANK || fn == WIN_CUME_DIST || fn == WIN_NTILE ||
-           fn == WIN_LAG || fn == WIN_LEAD;
+           fn == WIN_LAG || fn == WIN_LEAD || fn == WIN_LOCF || fn == WIN_INTERPOLATE;
+}
+
+/* Gap filling's positions: numbers, datetimes (as seconds) and intervals. */
+static int position_type(int type)
+{
+    return db_is_numeric(type) || db_is_temporal(type) || db_is_interval(type) || type == DB_NULL ||
+           type == DB_UNKNOWN;
 }
 
 static int counting_type(int type)
@@ -460,8 +467,15 @@ db_status_t db_window_type(db_stmt_t *s, const db_instruction_t *ins, int *out)
             return db_fail(s->db, DB_TYPE, w->offset, "NTH_VALUE position requires INTEGER or BIGINT");
         *out = value;
         return DB_OK;
-    case WIN_FIRST_VALUE: case WIN_LAST_VALUE:
+    case WIN_FIRST_VALUE: case WIN_LAST_VALUE: case WIN_LOCF:
         *out = value;
+        return DB_OK;
+    case WIN_INTERPOLATE:
+        if (!db_is_numeric(value) && value != DB_NULL && value != DB_UNKNOWN)
+            return db_fail(s->db, DB_TYPE, w->offset, "INTERPOLATE requires a number");
+        if (w->arg_count > 1 && !position_type(w->args[1]->type))
+            return db_fail(s->db, DB_TYPE, w->offset, "INTERPOLATE's position is a number, a datetime or an interval");
+        *out = DB_DOUBLE;
         return DB_OK;
     default:
         return db_aggregate_type(s->db, w->aggregate, value, w->offset, out);
@@ -1188,6 +1202,71 @@ static db_status_t ntile_partition(window_ctx_t *c, const db_window_t *w)
     return DB_OK;
 }
 
+/* LOCF: the last non-NULL value at or before each row. */
+static db_status_t locf_partition(window_ctx_t *c, const db_window_t *w)
+{
+    size_t j, last;
+    last = DB_NONE;
+    for (j = 0; j < c->m; j++) {
+        if (CELL(c, j, w->arg_slot[0]).type != DB_NULL) last = j;
+        db_value_clear(&CELL(c, j, w->slot));
+        if (last != DB_NONE) CELL(c, j, w->slot) = CELL(c, last, w->arg_slot[0]);
+    }
+    return DB_OK;
+}
+
+/* A gap-filling position as a number: seconds for datetimes and intervals,
+ * the row's place when there is none. 0 for a NULL. */
+static int position_of(window_ctx_t *c, const db_window_t *w, size_t j, double *out)
+{
+    const db_value_t *v;
+    if (w->arg_count < 2) {
+        *out = (double)j;
+        return 1;
+    }
+    v = &CELL(c, j, w->arg_slot[1]);
+    if (v->type == DB_NULL) return 0;
+    if (db_is_numeric(v->type)) *out = db_to_double(v);
+    else if (db_is_interval(v->type)) *out = db_interval_length(v) / (v->type == DB_INTERVAL_YM ? 1.0 : 1000000.0);
+    else *out = ((double)v->u.temporal.day * 86400.0 + (double)v->u.temporal.second) +
+                (double)v->u.temporal.microsecond / 1000000.0;
+    return 1;
+}
+
+/* INTERPOLATE: a number, or a NULL between two numbers drawn on the line
+ * between them at its position. */
+static db_status_t interpolate_partition(window_ctx_t *c, const db_window_t *w)
+{
+    size_t j, before, after;
+    db_status_t status;
+    before = DB_NONE;
+    after = 0;
+    for (j = 0; j < c->m; j++) {
+        const db_value_t *v;
+        double x0, x1, x, y0, y1;
+        v = &CELL(c, j, w->arg_slot[0]);
+        db_value_clear(&CELL(c, j, w->slot));
+        if (v->type != DB_NULL) {
+            before = j;
+            status = db_double_value(c->s->db, db_to_double(v), w->offset, &CELL(c, j, w->slot));
+            if (status != DB_OK) return status;
+            continue;
+        }
+        if (before == DB_NONE) continue;
+        if (after <= j)
+            for (after = j + 1; after < c->m && CELL(c, after, w->arg_slot[0]).type == DB_NULL; after++) {}
+        if (after >= c->m) continue;
+        if (!position_of(c, w, before, &x0) || !position_of(c, w, after, &x1) || !position_of(c, w, j, &x) ||
+            x1 == x0)
+            continue;
+        y0 = db_to_double(&CELL(c, before, w->arg_slot[0]));
+        y1 = db_to_double(&CELL(c, after, w->arg_slot[0]));
+        status = db_double_value(c->s->db, y0 + (y1 - y0) * (x - x0) / (x1 - x0), w->offset, &CELL(c, j, w->slot));
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 static db_status_t window_partition(window_ctx_t *c, const db_window_t *w)
 {
     size_t j, g;
@@ -1197,6 +1276,8 @@ static db_status_t window_partition(window_ctx_t *c, const db_window_t *w)
     case WIN_LAG: case WIN_LEAD: return offset_partition(c, w);
     case WIN_NTILE: return ntile_partition(c, w);
     case WIN_FIRST_VALUE: case WIN_LAST_VALUE: case WIN_NTH_VALUE: return value_partition(c, w);
+    case WIN_LOCF: return locf_partition(c, w);
+    case WIN_INTERPOLATE: return interpolate_partition(c, w);
     default: break;
     }
     for (j = 0; j < c->m; j++) {

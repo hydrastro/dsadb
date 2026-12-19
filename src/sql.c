@@ -2739,6 +2739,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "hex", OP_HEX, 1, 1 }, { "unhex", OP_UNHEX, 1, 1 },
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
+        { "date_bin", OP_DATE_BIN, 3, 3 }, { "time_bucket", OP_TIME_BUCKET, 2, 3 },
         { "year", OP_YEAR, 1, 1 }, { "month", OP_MONTH, 1, 1 }, { "day", OP_DAY, 1, 1 },
         { "quarter", OP_QUARTER, 1, 1 }, { "dayofyear", OP_DOY, 1, 1 },
         { "hour", OP_HOUR, 1, 1 }, { "minute", OP_MINUTE, 1, 1 }, { "second", OP_SECOND, 1, 1 },
@@ -3313,6 +3314,22 @@ static int window_call(parser_t *p, db_expr_t *expr)
     size_t lo, hi;
     db_expr_t *tail;
     if (!db_window_function(expr->name, &fn, &lo, &hi)) return 0;
+    if (fn == WIN_LOCF || fn == WIN_INTERPOLATE) {
+        /* Gap filling's names are window functions only before OVER; a
+         * function of the name is called otherwise. */
+        parser_t look;
+        int depth;
+        look = *p;
+        depth = 0;
+        while (look.status == DB_OK && look.token != TK_END) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && !--depth) break;
+            advance(&look);
+        }
+        if (look.status != DB_OK || look.token != TK_RPAREN) return 0;
+        advance(&look);
+        if (look.status != DB_OK || !keyword(&look, "over")) return 0;
+    }
     if (fn == WIN_RANK || fn == WIN_DENSE_RANK || fn == WIN_PERCENT_RANK || fn == WIN_CUME_DIST) {
         parser_t look;
         look = *p;
