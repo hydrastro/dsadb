@@ -2780,6 +2780,10 @@ struct db_stmt {
     const char *drop_verb;
     int explain_only;
     int explain_costs;             /* EXPLAIN (COSTS): db_plan_costs after the plan. */
+    /* db_comment_need's answers, asked before the statement ran: whether
+     * its storage policy and its key layout follow it (CREATE ... IF NOT
+     * EXISTS of a table that is there changes neither). */
+    int follow_storage, follow_layout;
     int language;                  /* Prepared from a client's text: DB_LANGUAGE_* + 1; 0 internal. */
     char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
     char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */

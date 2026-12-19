@@ -410,7 +410,7 @@ static const struct {
 } scalars[] = {
     { "ascii", "TEXT", "CHECK (OCTET_LENGTH(VALUE) = CHAR_LENGTH(VALUE))", 1 },
     { "bigint", "BIGINT", NULL, 0 }, { "blob", "BLOB", NULL, 0 }, { "boolean", "BOOLEAN", NULL, 0 },
-    { "counter", "BIGINT", NULL, 1 }, { "date", "DATE", NULL, 0 }, { "decimal", "DECIMAL", NULL, 0 },
+    { "counter", "BIGINT", NULL, 1 }, { "date", "DATE", NULL, 0 }, { "decimal", "DECIMAL(38, 18)", NULL, 0 },
     { "double", "DOUBLE PRECISION", NULL, 0 }, { "float", "REAL", NULL, 1 },
     { "inet", "VARCHAR(45)", NULL, 1 }, { "int", "INTEGER", NULL, 0 }, { "smallint", "SMALLINT", NULL, 0 },
     { "text", "TEXT", NULL, 0 }, { "time", "TIME(6)", NULL, 0 },

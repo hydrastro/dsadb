@@ -154,7 +154,8 @@ nix run . -- --sort-memory 1 --sort-stats < examples/group-memory.sql
 The numeric branch adds signed 64-bit BIGINT, including indexed primary keys, and
 exact DECIMAL(p,s) with up to 38 digits. NUMERIC is an alias. DECIMAL(p)
 uses scale zero and bare DECIMAL means DECIMAL(38,0). Larger integer
-literals select BIGINT, and a decimal point selects DECIMAL. Numeric CAST
+literals select BIGINT, integer literals past BIGINT's range select
+DECIMAL (up to 38 digits), and a decimal point selects DECIMAL. Numeric CAST
 accepts numeric values and base-ten text. Ordinary INTEGER arithmetic
 retains its checked 32-bit behavior.
 

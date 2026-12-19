@@ -2673,7 +2673,10 @@ static void test_wide_numeric(void)
     scalar(db,"SELECT CAST(NULL AS DECIMAL(8,2))",DB_NULL,0);
     expect_error(db,"SELECT 9223372036854775807+1",DB_RANGE);
     expect_error(db,"SELECT -9223372036854775808/-1",DB_RANGE);
-    expect_error(db,"SELECT 9223372036854775808",DB_RANGE);
+    /* An integer literal past BIGINT is an exact DECIMAL, to 38 digits. */
+    scalar(db,"SELECT 9223372036854775808=CAST('9223372036854775808' AS DECIMAL(38,0))",DB_BOOLEAN,1);
+    scalar(db,"SELECT -9223372036854775809<-9223372036854775808",DB_BOOLEAN,1);
+    expect_error(db,"SELECT 123456789012345678901234567890123456789",DB_RANGE);
     expect_error(db,"SELECT 1.0/0",DB_RANGE);
     expect_error(db,"SELECT CAST(99.995 AS DECIMAL(4,2))",DB_RANGE);
     scalar(db,"SELECT CAST(1.1 AS BIGINT)=1",DB_BOOLEAN,1);

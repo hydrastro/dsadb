@@ -23,6 +23,7 @@ Checks, under SET language = cql:
 Usage: cql.py DSADB_MODULE.so [SEED] [STEPS]
 """
 import datetime
+import decimal
 import importlib.util
 import json
 import os
@@ -512,6 +513,13 @@ def run_types(db):
     check(db.execute("SELECT s FROM bag WHERE k = 3") == [(None,)], "an empty set is null")
     check(db.execute("SELECT k FROM bag WHERE s CONTAINS 'c' ALLOW FILTERING") == [(1,)], "CONTAINS")
     check(db.execute("SELECT k FROM bag WHERE m CONTAINS KEY 9 ALLOW FILTERING") == [(1,)], "CONTAINS KEY")
+    # A decimal keeps its fraction: 38 digits, 18 after the point.
+    db.execute("CREATE TABLE money (k int PRIMARY KEY, d decimal, v varint)")
+    db.execute("INSERT INTO money (k, d, v) VALUES (1, 12.345, 123456789012345678901234567890)")
+    db.execute("INSERT INTO money (k, d) VALUES (2, ?)", (decimal.Decimal("-98765432109876543.000000000000000001"),))
+    got = db.execute("SELECT d, v FROM money WHERE k IN (1, 2)")
+    check(got == [(decimal.Decimal("12.345"), 123456789012345678901234567890),
+                  (decimal.Decimal("-98765432109876543.000000000000000001"), None)], ("decimals", got))
 
 
 def run_schema(db, path, module):

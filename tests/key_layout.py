@@ -3,7 +3,7 @@
 
 CREATE TABLE ... WITH (partition_key = '(...)', clustering_order = '(...)')
 records which first primary key columns form the partition key and which
-clustering columns descend. SHOW CREATE TABLE (and dumps) write it back,
+clustering columns descend, IF NOT EXISTS too when it makes the table. SHOW CREATE TABLE (and dumps) write it back,
 and what it writes creates the same layout again. The layout follows
 RENAME of the table and of its columns, goes with DROP, survives a live
 reopen, and is CQL's view of a table made in SQL. Names out of order,
@@ -62,6 +62,15 @@ def main():
         text = ddl(db, '"Mixed"')
         check(text.endswith("WITH (storage = row, partition_key = '(\"A b\")', clustering_order = "
                             "'(c ASC, d DESC)')"), text)
+        # IF NOT EXISTS: a table it makes has its layout and storage; one that
+        # is there keeps its own.
+        db.execute("CREATE TABLE IF NOT EXISTS made (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) "
+                   "WITH (storage = column, clustering_order = '(b DESC)')")
+        check(ddl(db, "made").endswith("WITH (storage = column, partition_key = '(a)', clustering_order = "
+                                       "'(b DESC)')"), ("IF NOT EXISTS keeps the layout", ddl(db, "made")))
+        db.execute("CREATE TABLE IF NOT EXISTS made (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) "
+                   "WITH (clustering_order = '(b ASC)')")
+        check(ddl(db, "made").endswith("clustering_order = '(b DESC)')"), ("one that is there", ddl(db, "made")))
         db.execute("CREATE TABLE plain (a INTEGER, b INTEGER, PRIMARY KEY (a, b))")
         check(ddl(db, "plain").endswith(")") and "WITH" not in ddl(db, "plain"), ddl(db, "plain"))
         db.execute("CREATE TABLE asc_only (a INTEGER, b INTEGER, PRIMARY KEY (a, b)) WITH (clustering_order = 'b')")

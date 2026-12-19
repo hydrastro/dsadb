@@ -311,6 +311,26 @@ static const char *literal_text(const parser_t *p, size_t *size)
     *size = p->end - p->start;
     return p->sql + p->start;
 }
+
+/* An integer literal past INTEGER's range: BIGINT, or past BIGINT's an
+ * exact DECIMAL of up to 38 digits, as PostgreSQL reads one. */
+static db_status_t wide_literal(parser_t *p, const char *text, size_t size, int negative, size_t offset,
+                                db_value_t *out)
+{
+    char digits[20];
+    size_t i, n;
+    int leading;
+    for (i = 0, n = 0, leading = 1; i < size; i++) {
+        if (text[i] < '0' || text[i] > '9' || (leading && text[i] == '0')) continue;
+        leading = 0;
+        if (n < sizeof(digits)) digits[n] = text[i];
+        n++;
+    }
+    if (n < 19 || (n == 19 && memcmp(digits, negative ? "9223372036854775808" : "9223372036854775807", 19) <= 0))
+        return db_parse_number(p->stmt->db, text, size, negative, DB_BIGINT, offset, out);
+    return db_parse_number(p->stmt->db, text, size, negative, DB_DECIMAL, offset, out);
+}
+
 static int space(int ch)
 {
     return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f';
@@ -3976,7 +3996,7 @@ static db_expr_t *prefix(parser_t *p)
                 const char *text;
                 size_t size;
                 text = literal_text(p, &size);
-                p->status = db_parse_number(p->stmt->db, text, size, 1, DB_BIGINT, offset, &expr->value);
+                p->status = wide_literal(p, text, size, 1, offset, &expr->value);
             }
             advance(p);
             return expr;
@@ -4046,8 +4066,8 @@ static db_expr_t *prefix(parser_t *p)
         const char *text;
         size_t size;
         text = literal_text(p, &size);
-        p->status = db_parse_number(p->stmt->db, text, size, 0,
-            p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, offset, &expr->value);
+        p->status = p->token == TK_WIDE ? wide_literal(p, text, size, 0, offset, &expr->value) :
+                    db_parse_number(p->stmt->db, text, size, 0, DB_DECIMAL, offset, &expr->value);
         advance(p);
     } else if (p->token == TK_FLOAT) {
         const char *text;
@@ -5086,8 +5106,8 @@ static int literal_default(parser_t *p, db_column_t *column)
             const char *text;
             size_t size;
             text = literal_text(p, &size);
-            p->status = db_parse_number(p->stmt->db, text, size,
-                negative, p->token == TK_WIDE ? DB_BIGINT : DB_DECIMAL, p->start, value);
+            p->status = p->token == TK_WIDE ? wide_literal(p, text, size, negative, p->start, value) :
+                        db_parse_number(p->stmt->db, text, size, negative, DB_DECIMAL, p->start, value);
         }
         advance(p);
     } else if (uuid_default(p)) {

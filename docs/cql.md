@@ -131,7 +131,8 @@ after the CQL type:
 
 | CQL | SQL |
 | --- | --- |
-| `int`, `bigint`, `smallint`, `text`/`varchar`, `boolean`, `double`, `decimal`, `date`, `blob` | the SQL type of that name |
+| `int`, `bigint`, `smallint`, `text`/`varchar`, `boolean`, `double`, `date`, `blob` | the SQL type of that name |
+| `decimal` | `DECIMAL(38, 18)` |
 | `time`, `timestamp` | `TIME(6)`, `TIMESTAMP(3) WITH TIME ZONE` |
 | `counter`, `float`, `varint`, `inet` | domains `cql_counter` (`BIGINT`), `cql_float` (`REAL`), `cql_varint` (`DECIMAL(38, 0)`), `cql_inet` |
 | `ascii`, `tinyint`, `uuid`, `timeuuid` | domains whose checks are Cassandra's: ASCII only, -128 to 127, 36 characters, version 1 |

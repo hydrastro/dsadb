@@ -28,6 +28,16 @@ for _ in range(120):
         check(f"({x:f}) {op} ({y:f})", value)
     check(f"CAST({x:f} AS DECIMAL(38,2))", x.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
 
+# Integer literals past BIGINT are exact DECIMALs, to 38 digits.
+for _ in range(40):
+    n = rng.randrange(2**63, 10**37) * rng.choice((-1, 1))
+    check(f"{n}", n)
+    check(f"{n} + 1", n + 1)
+check("9223372036854775807", 2**63 - 1)
+check("-9223372036854775808", -(2**63))
+check("9223372036854775808", 2**63)
+check("-9223372036854775809", -(2**63) - 1)
+
 query = "".join(f"SELECT {expr} AS v;\n" for expr, _ in cases)
 run = subprocess.run([sys.argv[1]], input=query, capture_output=True, text=True)
 assert run.returncode == 0, run.stderr
