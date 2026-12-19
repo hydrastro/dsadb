@@ -1,4 +1,5 @@
 #include "db.h"
+#include "db_arrow.h"
 
 int main(void)
 {

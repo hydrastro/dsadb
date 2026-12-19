@@ -272,8 +272,10 @@ indexes need their own transaction, recovery and policy contract.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.
-- **Arrow export (N03).** Result batches through Arrow's C data
-  interface, which pandas, polars and DuckDB read directly.
+- **Arrow from the engine's values (N03).** [Arrow export](embedding.md#arrow)
+  reads the batches' views, so decimals, datetimes and BIGINTs are
+  formatted as text and parsed back. Read the stored values instead,
+  and import Arrow streams as tables.
 
 ### Search
 

@@ -61,6 +61,13 @@ before reading a vector element; the unused data pointer can be NULL.
 DOUBLE columns come as shortest round-trip text unless the statement is set
 with `db_raw_doubles(stmt, 1)`: then `reals` holds the binary64 values and
 nothing is formatted (the Python module reads them that way).
+[include/db_arrow.h](../include/db_arrow.h) gives the same rows as Arrow:
+`db_arrow_stream(stmt, chunk_rows, &stream)` after `db_execute` fills an
+`ArrowArrayStream` (Arrow's C stream interface; the structs are Arrow's
+own, unless its `abi.h` came first) whose struct arrays of `chunk_rows`
+rows each (65,536 by default) are malloc'd and outlive the statement,
+which must stay open until the stream is released (see [Arrow](#arrow)
+for the types).
 `db_version()` returns the library's version; a program compares it with
 the `DB_VERSION` of the header it was built with, since a structure such
 as `db_vector_t` can change between versions.
@@ -122,6 +129,36 @@ db.close()
 `results()` returns every result of a statement, as a `CALL` of a
 procedure with result sets has; `integrity_check()` and `set_clock()`
 mirror their C counterparts, and a connection is a context manager.
+
+### Arrow
+
+```python
+import pyarrow, polars
+
+table = pyarrow.table(db.arrow("SELECT * FROM orders WHERE day >= ?", ("2026-01-01",)))
+frame = polars.DataFrame(db.arrow("SELECT * FROM orders", chunk_rows=100_000))
+frame = table.to_pandas()
+```
+
+`arrow(sql, params=(), chunk_rows=0)` runs a statement of its own and
+returns an object with `__arrow_c_stream__`, Arrow's PyCapsule
+interface, which pyarrow, polars, pandas (through pyarrow) and DuckDB
+read without a Python object per value. Columns come in Arrow's own
+types: INTEGER int32, BIGINT int64, DOUBLE float64, DECIMAL(p, s)
+decimal128(p, s), TEXT string, BINARY binary, BOOLEAN bool, DATE
+date32, TIME time64[us], TIMESTAMP timestamp[us], WITH TIME ZONE
+timestamp[us, UTC], INTERVAL DAY TO SECOND duration[us], YEAR TO MONTH
+month_day_nano, arrays and multisets lists (of strings for decimals),
+TIME WITH TIME ZONE string, a column of no type null. A decimal whose
+scale depends on its rows (a VALUES list, a CASE) takes the largest
+scale of the first chunk; a later value needing more fails the stream,
+so CAST such a column to read past it. The stream is read once; it
+keeps its statement and the connection until it is released (closing
+the connection meanwhile fails with DB_BUSY), and it reads under the GIL,
+whatever thread the reader uses. A million rows of five columns arrive
+in pyarrow about twice as fast as tuples, and integer and double
+columns three times as fast. `tests/arrow.py` compares every type,
+NULLs included, with the tuples, through pyarrow, polars and pandas.
 
 ## SQL/CLI
 

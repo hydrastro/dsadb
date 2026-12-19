@@ -9,6 +9,7 @@
  *   db = dsadb.connect(live="dir")              # live directory, read-write
  *   db = dsadb.connect(live="dir", reader=True) # paged, read-only live view
  *   rows = db.execute("SELECT ... WHERE id=?", (7,))   # list of tuples
+ *   table = pyarrow.table(db.arrow("SELECT ..."))      # Arrow, by its stream
  *
  * Prepared statements are cached by SQL text. A connection is not
  * thread-safe; the GIL is held while the engine runs. */
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 #include "db.h"
+#include "db_arrow.h"
 
 #define CACHE_LIMIT 256
 
@@ -653,6 +655,203 @@ static PyObject *Connection_execute(Connection *c, PyObject *args)
     if (check_open(c) < 0) return NULL;
     return run_cached(c, sql, params, 1);
 }
+
+#ifdef DB_ARROW
+/* Arrow (db_arrow.h): Connection.arrow runs a statement of its own and
+ * returns an object with __arrow_c_stream__, Arrow's PyCapsule
+ * interface, which pyarrow.table, polars.DataFrame and DuckDB read. The
+ * stream keeps the statement and the connection until it is released,
+ * and takes the GIL to read, so the GIL keeps the connection to one
+ * caller at a time even when the reader runs on another thread. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *connection;
+    db_stmt_t *stmt;               /* Until __arrow_c_stream__ hands it on. */
+    size_t chunk_rows;
+} ArrowResult;
+
+typedef struct {
+    struct ArrowArrayStream inner;
+    db_stmt_t *stmt;
+    PyObject *connection;
+} gil_stream_t;
+
+static int gil_get_schema(struct ArrowArrayStream *s, struct ArrowSchema *out)
+{
+    gil_stream_t *g;
+    PyGILState_STATE state;
+    int rc;
+    g = (gil_stream_t *)s->private_data;
+    state = PyGILState_Ensure();
+    rc = g->inner.get_schema(&g->inner, out);
+    PyGILState_Release(state);
+    return rc;
+}
+
+static int gil_get_next(struct ArrowArrayStream *s, struct ArrowArray *out)
+{
+    gil_stream_t *g;
+    PyGILState_STATE state;
+    int rc;
+    g = (gil_stream_t *)s->private_data;
+    state = PyGILState_Ensure();
+    rc = g->inner.get_next(&g->inner, out);
+    PyGILState_Release(state);
+    return rc;
+}
+
+static const char *gil_last_error(struct ArrowArrayStream *s)
+{
+    gil_stream_t *g;
+    g = (gil_stream_t *)s->private_data;
+    return g->inner.get_last_error(&g->inner);
+}
+
+static void gil_release(struct ArrowArrayStream *s)
+{
+    gil_stream_t *g;
+    PyGILState_STATE state;
+    if (!s->release) return;
+    g = (gil_stream_t *)s->private_data;
+    state = PyGILState_Ensure();
+    if (g->inner.release) g->inner.release(&g->inner);
+    db_finalize(g->stmt);
+    Py_XDECREF(g->connection);
+    PyGILState_Release(state);
+    free(g);
+    s->release = NULL;
+}
+
+static void stream_capsule_free(PyObject *capsule)
+{
+    struct ArrowArrayStream *s;
+    s = (struct ArrowArrayStream *)PyCapsule_GetPointer(capsule, "arrow_array_stream");
+    if (!s) {
+        PyErr_Clear();
+        return;
+    }
+    if (s->release) s->release(s);
+    free(s);
+}
+
+static PyObject *ArrowResult_stream(ArrowResult *self, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"requested_schema", NULL};
+    PyObject *requested, *capsule;
+    struct ArrowArrayStream *s;
+    gil_stream_t *g;
+    requested = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|O:__arrow_c_stream__", names, &requested)) return NULL;
+    if (!self->stmt) return raise_module("55000", "the Arrow result was read already");
+    s = (struct ArrowArrayStream *)calloc(1, sizeof(*s));
+    g = (gil_stream_t *)calloc(1, sizeof(*g));
+    if (!s || !g) {
+        free(s);
+        free(g);
+        return PyErr_NoMemory();
+    }
+    if (db_arrow_stream(self->stmt, self->chunk_rows, &g->inner) != DB_OK) {
+        free(s);
+        free(g);
+        return PyErr_NoMemory();
+    }
+    g->stmt = self->stmt;
+    g->connection = self->connection;
+    self->stmt = NULL;
+    self->connection = NULL;
+    s->get_schema = gil_get_schema;
+    s->get_next = gil_get_next;
+    s->get_last_error = gil_last_error;
+    s->release = gil_release;
+    s->private_data = g;
+    capsule = PyCapsule_New(s, "arrow_array_stream", stream_capsule_free);
+    if (!capsule) {
+        gil_release(s);
+        free(s);
+    }
+    return capsule;
+}
+
+static void ArrowResult_dealloc(ArrowResult *self)
+{
+    if (self->stmt) db_finalize(self->stmt);
+    Py_XDECREF(self->connection);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static PyMethodDef ArrowResult_methods[] = {
+    {"__arrow_c_stream__", (PyCFunction)(void (*)(void))ArrowResult_stream, METH_VARARGS | METH_KEYWORDS,
+     "__arrow_c_stream__(requested_schema=None) -> PyCapsule of an ArrowArrayStream (once)."},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyTypeObject ArrowResultType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    "dsadb.ArrowResult",
+    sizeof(ArrowResult),
+};
+
+static PyObject *Connection_arrow(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"sql", "params", "chunk_rows", NULL};
+    PyObject *sql, *params;
+    Py_ssize_t chunk_rows;
+    ArrowResult *result;
+    db_stmt_t *stmt;
+    db_status_t status;
+    const char *text;
+    size_t i, n;
+    params = Py_None;
+    chunk_rows = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|On:arrow", names, &sql, &params, &chunk_rows)) return NULL;
+    if (chunk_rows < 0) {
+        PyErr_SetString(PyExc_ValueError, "chunk_rows must not be negative");
+        return NULL;
+    }
+    if (check_open(c) < 0) return NULL;
+    text = PyUnicode_AsUTF8(sql);
+    if (!text) return NULL;
+    status = db_prepare(c->db, text, &stmt);
+    if (status != DB_OK) return raise_status(c->db, status);
+    db_raw_doubles(stmt, 1);
+    n = db_parameter_count(stmt);
+    if (params != Py_None) {
+        PyObject *seq;
+        seq = PySequence_Fast(params, "parameters must be a sequence");
+        if (!seq) { db_finalize(stmt); return NULL; }
+        if ((size_t)PySequence_Fast_GET_SIZE(seq) != n) {
+            Py_DECREF(seq);
+            db_finalize(stmt);
+            return raise_module("07001", "wrong number of parameters");
+        }
+        for (i = 0; i < n; i++)
+            if (bind_one(stmt, i + 1, PySequence_Fast_GET_ITEM(seq, i), c->db) < 0) {
+                Py_DECREF(seq);
+                db_finalize(stmt);
+                return NULL;
+            }
+        Py_DECREF(seq);
+    } else if (n) {
+        db_finalize(stmt);
+        return raise_module("07001", "wrong number of parameters");
+    }
+    arm_timeout(c);
+    status = db_execute(stmt);
+    if (status != DB_OK) {
+        PyObject *raised;
+        raised = raise_failure(c, status);
+        db_finalize(stmt);
+        return raised;
+    }
+    result = PyObject_New(ArrowResult, &ArrowResultType);
+    if (!result) { db_finalize(stmt); return NULL; }
+    Py_INCREF(c);
+    result->connection = (PyObject *)c;
+    result->stmt = stmt;
+    result->chunk_rows = (size_t)chunk_rows;
+    return (PyObject *)result;
+}
+#endif
 
 static PyObject *graph_tuple(const db_graph_path_t *path)
 {
@@ -1876,6 +2075,10 @@ static PyMethodDef Connection_methods[] = {
      "lookup_integers(sql, keys) returns (found, integer_or_None) pairs in input order."},
     {"execute", (PyCFunction)Connection_execute, METH_VARARGS,
      "execute(sql, params=()) -> list of tuples"},
+#ifdef DB_ARROW
+    {"arrow", (PyCFunction)(void (*)(void))Connection_arrow, METH_VARARGS | METH_KEYWORDS,
+     "arrow(sql, params=(), chunk_rows=0) -> an object with __arrow_c_stream__ (pyarrow.table, polars, DuckDB)."},
+#endif
     {"results", (PyCFunction)Connection_results, METH_VARARGS,
      "Run one statement and return each of its results as a list of rows: a CALL's OUT parameters' "
      "row first, if it has OUT parameters, then the result sets its procedure returns."},
@@ -2152,6 +2355,12 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     if (PyType_Ready(&KeyViewType) < 0) return NULL;
     if (VectorIndex_ready() < 0) return NULL;
     if (PyType_Ready(&ConnectionType) < 0) return NULL;
+#ifdef DB_ARROW
+    ArrowResultType.tp_dealloc = (destructor)ArrowResult_dealloc;
+    ArrowResultType.tp_flags = Py_TPFLAGS_DEFAULT;
+    ArrowResultType.tp_methods = ArrowResult_methods;
+    if (PyType_Ready(&ArrowResultType) < 0) return NULL;
+#endif
     m = PyModule_Create(&module);
     if (!m) return NULL;
     decimal = PyImport_ImportModule("decimal");

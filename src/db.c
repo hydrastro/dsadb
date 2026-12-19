@@ -3054,6 +3054,20 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     return 0;
 }
 
+/* A DECIMAL result column's precision and scale when every row has them
+ * (1), or 0 when its scale depends on the rows (arrow.c). */
+int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale)
+{
+    db_column_t c;
+    int varies;
+    if (i >= ds_vec_size(&s->projections)) return 0;
+    c.name = NULL;
+    varies = result_column(s, i, &c);
+    *precision = c.precision ? c.precision : DB_PRECISION;
+    *scale = c.scale;
+    return !varies && c.type == DB_DECIMAL;
+}
+
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count)
 {
     return db_query_schema(d->query, alias, names, count, &d->table);
