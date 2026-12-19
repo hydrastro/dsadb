@@ -22,7 +22,7 @@ Neither check provides a percentage of SQL:2023 conformance.
 | --- | --- | --- |
 | SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
-| Property graph | Durable public labeled mappings, one-hop key and declared property projection, and a read-only key-mapping API. Projection scope includes backing grants and row policies; the old native shortest-path interface is homogeneous. | Extend property metadata and stored-object dependencies, then explicit graph ACLs before widening path syntax. No full SQL/PGQ or standalone GQL claim. |
+| Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s linear `MATCH ... RETURN` compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and the GQL statements beyond linear queries. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching. |
 | Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design. The temporary projection is not a persistent ANN index. |
@@ -93,8 +93,9 @@ through the C and Python APIs. Batches share one projection and search
 once per distinct source. Distance-only requests can reverse the graph
 to share searches by destination. Role and row-policy tests cover both
 APIs.
-Persistent graph indexes and full SQL/PGQ remain open; the labeled
-property-graph catalog below is a restricted binding.
+[GQL](gql.md) and `GRAPH_TABLE` now read quantified paths over the
+property-graph catalog below, and `MATCH ANY` runs this breadth-first
+search natively. Persistent graph indexes and full SQL/PGQ remain open.
 
 ## Cross-model integration milestones
 
@@ -104,14 +105,16 @@ one transaction. It compares all paths with independent oracles before
 and after rollback, live reopen, and indexed-snapshot reads.
 
 - [Graph dependency rounds](graph-topology.md) add native ordering and
-  cycle witnesses over visible SQL projections. This does not add
-  persistent graph definitions or implement SQL/PGQ or standalone GQL.
+  cycle witnesses over visible SQL projections, without persistent graph
+  definitions; property graphs, `GRAPH_TABLE` and GQL are below.
 - [JSON text queries](sql-json.md) provide a bounded SQL/JSON slice.
   Native persisted JSON and a full path evaluator remain separate type
   and expression-engine tasks.
-- [Hybrid search](hybrid-search.md) can skip a spatial index probe for a
-  small complete candidate set and recheck the full predicate exactly.
-  The setting is off by default. [Vector metrics](sql.md#vectors) remain
+- [Hybrid search](hybrid-search.md), on by default, intersects range,
+  text and point candidates before exact ranking. It can also skip a
+  spatial index probe for a small complete candidate set and recheck the
+  full predicate exactly; that limit (`hybrid_spatial_recheck_rows`) is
+  zero, off, by default. [Vector metrics](sql.md#vectors) remain
   exact; the checked benchmark in [bench/README](../bench/README.md) does
   not measure approximate indexing.
 - [Range-limited expiry](integer-maps.md#key-expiry) lets a caller
@@ -124,7 +127,8 @@ and after rollback, live reopen, and indexed-snapshot reads.
   index, and joins and MERGE on composite keys probe the key's map.
   Cassandra's drivers connect over [its native protocol](cql.md#cassandras-native-protocol)
   (v4), with prepared statements, paging, batches, passwords and TLS,
-  and read the schema from `system_schema`. TTLs, and `SELECT JSON` and
+  and read the schema from `system_schema`; DataStax's Python driver and
+  `cqlsh` are checked against it. TTLs, and `SELECT JSON` and
   `INSERT JSON`, remain open.
 - [MDX](mdx.md) answers queries of cubes declared over star schemas
   (`CREATE CUBE`): calculated members with solve orders, named sets,
@@ -146,8 +150,10 @@ follow the transaction journal and physical snapshots. Mapped tables
 and columns are protected from incompatible DDL until the graph is
 dropped. Creation and drop currently need a resident owner connection.
 
-The bounded `GRAPH_TABLE` source projects mapped IDs and declared
-ordinary-column properties for one explicitly labeled directed hop. The endpoints' identity includes their label:
+`GRAPH_TABLE` projects mapped IDs and declared ordinary-column properties
+for labeled hops in either direction and for quantified paths (`{m,n}`),
+which [GQL](gql.md) queries compile to as well. The endpoints' identity
+includes their label:
 the same integer key in two vertex tables does not identify one shared
 vertex. The generated joins use caller SELECT grants and row policies;
 prepared reads invalidate when their catalog mapping or role/policy
@@ -178,8 +184,8 @@ deferred foreign keys, immediate edge foreign keys, a declared graph
 property and a JSON object used as data. It requires late failure to
 leave the preexisting target state intact before a retry. This does
 not certify arbitrary logical scripts. On graph semantics, add
-property metadata, stored-object dependencies and explicit graph ACLs
-before considering variable-length paths.
+property metadata, stored-object dependencies and explicit graph ACLs;
+variable-length paths already run, bounded, as quantified patterns.
 
 ## Explicit native vector candidates
 
