@@ -3200,6 +3200,33 @@ static db_status_t double_result(db_value_t *out, double x)
     return DB_OK;
 }
 
+static db_status_t bm25(db_stmt_t *s, fts_mem_t *m, const db_instruction_t *ins, const db_value_t *args,
+                        db_value_t *out);
+
+/* RRF (k, rank, ...): the sum of 1 / (k + rank) over the ranks that are
+ * not NULL (a list the row is missing from), NULL when none is. */
+static db_status_t reciprocal_rank(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out)
+{
+    double k, sum, r;
+    size_t i;
+    int any;
+    if (args[0].type == DB_NULL) return DB_OK;
+    k = db_to_double(&args[0]);
+    if (k < 0) return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, "RRF's k must not be negative");
+    sum = 0;
+    any = 0;
+    for (i = 1; i < ins->index; i++) {
+        if (args[i].type == DB_NULL) continue;
+        r = db_to_double(&args[i]);
+        if (r < 1) return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, "a rank counts from 1");
+        sum += 1.0 / (k + r);
+        any = 1;
+    }
+    if (!any) return DB_OK;
+    return db_double_value(s->db, sum, ins->offset, out);
+}
+
 /* args: OP_TO_TSVECTOR ([config,] text), OP_TO_TSQUERY, OP_PLAINTO_TSQUERY,
  * OP_PHRASETO_TSQUERY, OP_WEBSEARCH_TO_TSQUERY ([config,] text),
  * OP_TS_MATCH (vector, query), OP_TS_RANK ([weights,] vector, query
@@ -3218,6 +3245,7 @@ db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_
     op = ins->op;
     n = ins->index;
     db_value_clear(out);
+    if (op == OP_RRF) return reciprocal_rank(s, ins, args, out);
     for (i = 0; i < n; i++) if (args[i].type == DB_NULL) return DB_OK;
     m.db = s->db;
     m.blocks = NULL;
@@ -3273,6 +3301,9 @@ db_status_t db_fts_function(db_stmt_t *s, const db_instruction_t *ins, const db_
         out->type = DB_BOOLEAN;
         out->u.basic.integer = q ? matches(&m, &v, q) : 0;
         if (m.failed) status = db_alloc_error(s->db);
+        break;
+    case OP_TS_RANK_BM25:
+        status = bm25(s, &m, ins, args, out);
         break;
     case OP_TS_RANK: {
         float weights[4];
@@ -3419,10 +3450,12 @@ db_status_t db_fts_type(db_stmt_t *s, const db_instruction_t *ins, const db_valu
         if (ins->op == OP_TS_RANK && i == 3 && t == DB_INTEGER) continue;
         if (ins->op == OP_MATCH_AGAINST && i == 0) continue;
         if (ins->op == OP_MATCH_AGAINST && i >= 2) continue;
+        if ((ins->op == OP_RRF || (ins->op == OP_TS_RANK_BM25 && i >= 2)) && db_is_numeric(t)) continue;
+        if (ins->op == OP_RRF) return db_fail(s->db, DB_TYPE, ins->offset, "RRF takes numbers: k, then ranks");
         if (t != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "text search operands are character strings");
     }
-    *out = ins->op == OP_TS_MATCH ? DB_BOOLEAN : ins->op == OP_TS_RANK || ins->op == OP_MATCH_AGAINST ? DB_DOUBLE :
-           DB_TEXT;
+    *out = ins->op == OP_TS_MATCH ? DB_BOOLEAN : ins->op == OP_TS_RANK || ins->op == OP_MATCH_AGAINST ||
+           ins->op == OP_TS_RANK_BM25 || ins->op == OP_RRF ? DB_DOUBLE : DB_TEXT;
     return DB_OK;
 }
 
@@ -3580,9 +3613,13 @@ static int text_add(struct db_index_text *x, const db_table_t *t, const db_index
     ds_vec_clear(&x->tokens);
     ok = 1;
     for (i = 0; ok && i < vector.count; i++) {
+        /* A lexeme once for each position (once when stripped): its
+         * frequency and the document's length are BM25's. */
+        size_t times;
         term.text = vector.entries[i].text;
         term.length = vector.entries[i].size;
-        ok = ds_vec_push(&x->tokens, &term) == DS_OK;
+        for (times = vector.entries[i].count ? vector.entries[i].count : 1; ok && times; times--)
+            ok = ds_vec_push(&x->tokens, &term) == DS_OK;
     }
     doc = x->next_doc;
     ok = ok && ds_invidx_add(&x->inv, doc, (const ds_invidx_term_t *)ds_vec_data(&x->tokens),
@@ -3999,6 +4036,84 @@ static int text_room(db_stmt_t *s, size_t n)
     s->index_slots = bigger;
     s->index_capacity = n ? n : 1;
     return 1;
+}
+
+/* The query's lexemes that count for BM25: those a document is searched
+ * for, not those under NOT; each once. */
+static size_t bm25_terms(const fts_node_t *q, const fts_node_t **out, size_t n, size_t room, int negated)
+{
+    size_t i;
+    if (!q || n >= room) return n;
+    if (q->kind == Q_NOT) return bm25_terms(q->left, out, n, room, !negated);
+    if (q->kind != Q_LEXEME) {
+        n = bm25_terms(q->left, out, n, room, negated);
+        return bm25_terms(q->right, out, n, room, negated);
+    }
+    if (negated) return n;
+    for (i = 0; i < n; i++)
+        if (out[i]->size == q->size && !memcmp(out[i]->text, q->text, q->size)) return n;
+    out[n++] = q;
+    return n;
+}
+
+/* TS_RANK_BM25 (vector, query [, k1 [, b]]): Okapi BM25 of the row's
+ * tsvector for the query's lexemes, with the collection's statistics read
+ * from the text index plan.c bound: its documents, their average length
+ * and each lexeme's document frequency (deleted documents compacted out
+ * first, so the counts are exact). Term frequencies and the length are
+ * the row's: positions, once for a stripped lexeme. A prefix lexeme
+ * (:*) counts its exact spelling. */
+static db_status_t bm25(db_stmt_t *s, fts_mem_t *m, const db_instruction_t *ins, const db_value_t *args,
+                        db_value_t *out)
+{
+    const fts_node_t *terms[64];
+    struct db_index_text *x;
+    db_index_t *ix;
+    fts_vector_t v;
+    fts_node_t *q;
+    db_status_t status;
+    double k1, b, documents, average, length, score;
+    size_t i, k, count, position;
+    position = (size_t)ins->value.u.basic.integer;
+    if (!position || !s->table || s->table->disk || position > ds_vec_size(&s->table->indexes))
+        return db_fail_state(s->db, "0A000", DB_UNSUPPORTED, ins->offset,
+                             "TS_RANK_BM25 reads a text index's statistics: index the document "
+                             "(CREATE INDEX ... USING GIN) and rank the indexed column or expression");
+    k1 = ins->index > 2 ? db_to_double(&args[2]) : 1.2;
+    b = ins->index > 3 ? db_to_double(&args[3]) : 0.75;
+    if (k1 < 0 || b < 0 || b > 1)
+        return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, "BM25 needs k1 >= 0 and b from 0 to 1");
+    ix = *(db_index_t **)ds_vec_at(&s->table->indexes, position - 1);
+    status = text_ready(s->db, s->table, ix);
+    if (status != DB_OK) return status;
+    x = ix->text;
+    if (!x || x->broken)
+        return db_fail(s->db, DB_TYPE, ins->offset, "the text index holds a value that is no tsvector");
+    if (ds_invidx_deleted(&x->inv) && ds_invidx_compact(&x->inv) != DS_OK) return db_alloc_error(s->db);
+    status = vector_operand(m, s, FTS_ENGLISH, &args[0], &v);
+    if (status == DB_OK) status = query_operand(m, s, FTS_ENGLISH, &args[1], &q);
+    if (status != DB_OK) return status;
+    documents = (double)ds_invidx_documents(&x->inv);
+    if (documents < 1) return double_result(out, 0);
+    average = (double)(x->inv.total_tokens - x->inv.deleted_tokens) / documents;
+    length = 0;
+    for (i = 0; i < v.count; i++) length += v.entries[i].count ? (double)v.entries[i].count : 1;
+    count = bm25_terms(q, terms, 0, sizeof(terms) / sizeof(terms[0]), 0);
+    score = 0;
+    for (k = 0; k < count; k++) {
+        double tf, df, idf;
+        tf = 0;
+        for (i = 0; i < v.count; i++)
+            if (v.entries[i].size == terms[k]->size && !memcmp(v.entries[i].text, terms[k]->text, terms[k]->size)) {
+                tf = v.entries[i].count ? (double)v.entries[i].count : 1;
+                break;
+            }
+        if (tf == 0) continue;
+        df = (double)ds_invidx_document_frequency(&x->inv, terms[k]->text, terms[k]->size);
+        idf = log(1.0 + (documents - df + 0.5) / (df + 0.5));
+        score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * (average > 0 ? length / average : 0)));
+    }
+    return double_result(out, score);
 }
 
 int db_text_index_built(const db_index_t *ix)

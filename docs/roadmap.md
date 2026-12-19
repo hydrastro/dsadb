@@ -283,9 +283,6 @@ indexes need their own transaction, recovery and policy contract.
   IVF, optionally quantized, chosen per index, under the contract in
   [explicit native vector candidates](#explicit-native-vector-candidates).
   Measure recall against the exact filtered answer while rows change.
-- **Ranked hybrid search (V04).** BM25 beside `ts_rank`, and an explicit
-  fusion of text and vector scores with stable ties. Boolean text
-  filters stay separate from ranking.
 - **Persistent graph adjacency (G02).** Adjacency kept up to date by
   writes, instead of the compressed adjacency built for each query.
 

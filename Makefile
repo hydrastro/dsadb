@@ -341,6 +341,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/optimizer.py $(abspath $(PYTHON_MODULE)) 6
 	$(PYTHON) tests/bitmaps.py $(abspath $(PYTHON_MODULE)) 6
 	$(PYTHON) tests/text_indexes.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/bm25.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)

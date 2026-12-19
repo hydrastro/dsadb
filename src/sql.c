@@ -2761,6 +2761,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "plainto_tsquery", OP_PLAINTO_TSQUERY, 1, 2 }, { "phraseto_tsquery", OP_PHRASETO_TSQUERY, 1, 2 },
         { "websearch_to_tsquery", OP_WEBSEARCH_TO_TSQUERY, 1, 2 }, { "ts_rank", OP_TS_RANK, 2, 4 },
         { "ts_rank_cd", OP_TS_RANK, 2, 4 }, { "setweight", OP_SETWEIGHT, 2, 2 }, { "strip", OP_STRIP, 1, 1 },
+        { "ts_rank_bm25", OP_TS_RANK_BM25, 2, 4 }, { "rrf", OP_RRF, 2, DB_NONE },
         { "ts_headline", OP_TS_HEADLINE, 2, 4 },
         { "set_config", OP_SET_CONFIG, 3, 3 },
         { "current_setting", OP_CURRENT_SETTING, 1, 2 },

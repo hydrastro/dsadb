@@ -821,6 +821,10 @@ typedef enum db_op {
      * tsvector and tsquery, and MySQL's MATCH ... AGAINST. */
     OP_TO_TSVECTOR, OP_TO_TSQUERY, OP_PLAINTO_TSQUERY, OP_PHRASETO_TSQUERY, OP_WEBSEARCH_TO_TSQUERY,
     OP_TSVECTOR_IN, OP_TSQUERY_IN, OP_TS_MATCH, OP_TS_RANK, OP_SETWEIGHT, OP_STRIP, OP_TS_HEADLINE,
+    /* TS_RANK_BM25 (vector, query [, k1 [, b]]): value.u.basic.integer is
+     * 1 + the position of the text index whose statistics it reads (plan.c
+     * binds it), 0 for none. RRF (k, rank...): reciprocal rank fusion. */
+    OP_TS_RANK_BM25, OP_RRF,
     OP_MATCH_AGAINST,
     /* Spatial functions (spatial.c): OP_ST_GEOMFROMTEXT to OP_MBR_EQUALS. */
     OP_SET_CONFIG,                 /* PostgreSQL's set_config(name, value, local): the value. */

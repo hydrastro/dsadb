@@ -3684,6 +3684,62 @@ static size_t stored_vectors(db_stmt_t *s, db_expr_t *expr, const hidden_key_t *
     return 0;
 }
 
+/* Two expressions as parsed, before binding: the same operators and
+ * literals over the same column names. */
+static int same_parsed(const db_expr_t *a, const db_expr_t *b, size_t depth)
+{
+    const db_expr_t *x, *y;
+    if (!a || !b) return a == b;
+    if (depth > 64 || a->op != b->op) return 0;
+    if (a->op == OP_COLUMN) return a->name && b->name && !strcmp(a->name, b->name);
+    if (a->op == OP_LITERAL) {
+        if (a->value.type != b->value.type) return 0;
+        if (db_is_string(a->value.type))
+            return a->value.u.basic.text.size == b->value.u.basic.text.size &&
+                   !memcmp(a->value.u.basic.text.data, b->value.u.basic.text.data, a->value.u.basic.text.size);
+        return a->value.type == DB_NULL || !db_compare_values(&a->value, &b->value);
+    }
+    if (a->op == OP_SUBQUERY || a->op == OP_CALL || a->index != b->index) return 0;
+    for (x = a->left, y = b->left; x || y; x = x->next, y = y->next)
+        if (!x || !y || !same_parsed(x, y, depth + 1)) return 0;
+    return same_parsed(a->right, b->right, depth + 1);
+}
+
+/* TS_RANK_BM25 calls whose document is an indexed tsvector column, or the
+ * expression an index of tsvectors keeps: bound to that index, whose
+ * statistics they read (fts.c). Before the expressions are bound. */
+static void bind_bm25(db_stmt_t *s, db_expr_t *e, const hidden_key_t *keys, size_t key_count, size_t depth)
+{
+    db_expr_t *arg;
+    size_t i;
+    if (!e || depth > 64) return;
+    if (e->op == OP_TS_RANK_BM25 && e->left && !e->value.u.basic.integer) {
+        for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+            const db_index_t *ix;
+            const db_expr_t *key;
+            const db_column_t *col;
+            ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+            if (!ix->count || ix->columns[0] >= s->left_width) continue;
+            key = column_key(keys, key_count, ix->columns[0]);
+            if (!tsvector_column(s, ix->columns[0], key)) continue;
+            col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+            if (key ? !same_parsed(e->left, key, 0) :
+                e->left->op != OP_COLUMN || !e->left->name || strcmp(e->left->name, col->name))
+                continue;
+            e->value.u.basic.integer = (long)i + 1;
+            break;
+        }
+    }
+    if (e->op == OP_WINDOW && e->value.u.window_def) {
+        /* An OVER clause's keys: ranking by BM25 orders a window. */
+        const db_window_key_t *w;
+        for (w = e->value.u.window_def->partition; w; w = w->next) bind_bm25(s, w->expr, keys, key_count, depth + 1);
+        for (w = e->value.u.window_def->order; w; w = w->next) bind_bm25(s, w->expr, keys, key_count, depth + 1);
+    }
+    for (arg = e->left; arg; arg = arg->next) bind_bm25(s, arg, keys, key_count, depth + 1);
+    bind_bm25(s, e->right, keys, key_count, depth + 1);
+}
+
 static int reads_text_search(const db_expr_t *expr, size_t depth)
 {
     if (!expr || depth > 64) return 0;
@@ -5835,6 +5891,17 @@ db_status_t db_compile(db_stmt_t *s)
     if (status != DB_OK) return status;
     status = compile_group_keys(s);
     if (status != DB_OK) return status;
+    if (s->kind == ST_SELECT && s->table && !s->table->disk && !s->left_derived && !s->series && !s->info &&
+        !ds_vec_size(&s->joins) && ds_vec_size(&s->table->indexes) && s->left_width <= DB_MAX_COLUMNS) {
+        /* BM25's statistics come from the table's text index. */
+        hidden_key_t keys[DB_MAX_COLUMNS];
+        size_t key_count;
+        key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
+        for (i = 0; i < ds_vec_size(&s->projections); i++)
+            bind_bm25(s, ((db_projection_t *)ds_vec_at(&s->projections, i))->expr, keys, key_count, 0);
+        for (i = 0; i < ds_vec_size(&s->order); i++)
+            bind_bm25(s, ((db_order_t *)ds_vec_at(&s->order, i))->expr, keys, key_count, 0);
+    }
     for (i = 0; i < ds_vec_size(&s->projections); i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
         if (s->returning) continue;  /* After the write programs, see below. */

@@ -3001,6 +3001,50 @@ of tsvectors (see Indexes): `CREATE INDEX ... USING GIN
 expression read only the matching rows. MATCH ... AGAINST reads every
 row: FULLTEXT indexes are accepted and do not narrow it.
 
+### BM25 and rank fusion
+
+```sql
+CREATE INDEX notes_text ON notes USING GIN (to_tsvector('english', body));
+SELECT id, ts_rank_bm25(to_tsvector('english', body), to_tsquery('english', 'fox & quick')) AS score
+FROM notes WHERE to_tsvector('english', body) @@ to_tsquery('english', 'fox & quick')
+ORDER BY score DESC, id LIMIT 10;
+```
+
+`TS_RANK_BM25(vector, query [, k1 [, b]])` is Okapi BM25 (k1 1.2 and b
+0.75 unless given): for each lexeme the query searches for (not those
+under `!`), `idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length /
+average))` with `idf = ln(1 + (N - df + 0.5) / (df + 0.5))`. The term
+frequencies and the length are the row's (positions; once for a
+stripped lexeme); the documents N, their average length and each
+lexeme's document frequency df are the table's, read from the text
+index on the vector, so the vector must be a column or expression an
+index of tsvectors keeps (`USING GIN` on a TSVECTOR column or on
+`to_tsvector(...)`), and the table the statement's only one. The index
+counts deleted and updated documents out before it answers, so the
+statistics are exact. A prefix lexeme (`fox:*`) counts its own
+spelling.
+
+`RRF(k, rank, ...)` fuses ranked lists by reciprocal rank: the sum of
+`1 / (k + rank)` over the ranks that are not NULL, NULL when none is.
+Ranks come from `ROW_NUMBER()` over each list's order with the key last,
+so equal scores rank the same way every time:
+
+```sql
+SELECT d.id, RRF(60, t.r, v.r) AS score
+FROM docs AS d
+LEFT JOIN (SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_bm25(tsv, to_tsquery('english', 'fox')) DESC, id) AS r
+           FROM docs WHERE tsv @@ to_tsquery('english', 'fox')) AS t ON t.id = d.id
+LEFT JOIN (SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <-> '[0.1, 0.2, 0.3]', id) AS r
+           FROM docs ORDER BY embedding <-> '[0.1, 0.2, 0.3]' LIMIT 50) AS v ON v.id = d.id
+WHERE t.r IS NOT NULL OR v.r IS NOT NULL
+ORDER BY score DESC, d.id LIMIT 10;
+```
+
+The text filter (`@@`) chooses rows and the scores rank them; neither
+changes the other. `tests/bm25.py` checks every score against Okapi BM25
+computed from the rows after random inserts, updates and deletes, both
+kinds of text index, given and default k1 and b, and fused lists.
+
 ## Row-level security
 
 ```sql
