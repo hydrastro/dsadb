@@ -22658,12 +22658,13 @@ static void parse_statement(parser_t *pp)
         return;
     }
     if (take_keyword(&p, "explain")) {
-        int analyze;
+        int analyze, costs;
         analyze = 0;
         if (p.token == TK_LPAREN) {
             /* PostgreSQL's (option [value], ...): ANALYZE runs the query;
-             * VERBOSE, COSTS, BUFFERS, TIMING, SUMMARY, SETTINGS, WAL and
-             * FORMAT TEXT change nothing here. */
+             * COSTS adds each table's engine, rows and cost (analyze.c);
+             * VERBOSE, BUFFERS, TIMING, SUMMARY, SETTINGS, WAL and FORMAT
+             * TEXT change nothing here. */
             parser_t look;
             look = p;
             advance(&look);
@@ -22682,10 +22683,13 @@ static void parse_statement(parser_t *pp)
                         parse_fail(&p, DB_SYNTAX, "unknown EXPLAIN option"); return;
                     }
                     on = keyword(&p, "analyze") || keyword(&p, "analyse");
+                    costs = keyword(&p, "costs");
                     advance(&p);
+                    if (costs) stmt->explain_costs = 1;
                     if (keyword(&p, "true") || keyword(&p, "on") || p.token == TK_NUMBER) advance(&p);
                     else if (keyword(&p, "false") || keyword(&p, "off")) {
                         if (on) analyze = 0;
+                        if (costs) stmt->explain_costs = 0;
                         advance(&p);
                     }
                     if (p.token != TK_COMMA) break;

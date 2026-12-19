@@ -24,7 +24,7 @@ The SQL dsadb runs: most of SQL:2023's relational language. PostgreSQL's and MyS
 | Scalar functions | `ABS`, `SIGN`, `MOD`, remainder operator `%`, `TRIM`, `LTRIM`, `RTRIM`, `OCTET_LENGTH`, `CHAR_LENGTH`/`CHARACTER_LENGTH`, `SUBSTRING`, `POSITION`, `OCCURRENCES_REGEX`, `POSITION_REGEX`, `SUBSTRING_REGEX`, `TRANSLATE_REGEX` and the `REGEXP_` forms |
 | Literals | Integers with `0x`/`0o`/`0b` prefixes and `_` separators, decimals, `1e3` approximate numbers, `TRUE`, `FALSE`, `NULL`, single-quoted text with doubled quotes and newline continuation, `U&'…'` with `UESCAPE`, `N'…'`, `DATE`/`TIME`/`TIMESTAMP` literals |
 | Names | ASCII unquoted identifiers folded to lowercase; double-quoted identifiers preserved; 1–63 bytes |
-| Plans | `EXPLAIN SELECT ...` and `db_explain()` |
+| Plans | `EXPLAIN SELECT ...`, `EXPLAIN (COSTS)` ([engines and estimates](engines.md#explain-costs)) and `db_explain()` |
 | Input | Whitespace, `--` comments, nonnested `/* ... */` comments; one statement per prepare |
 
 `INTEGER` has fixed signed 32-bit semantics on both 32-bit and 64-bit `long`

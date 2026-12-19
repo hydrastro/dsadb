@@ -2761,6 +2761,9 @@ struct db_stmt {
     size_t drop_list_count;
     const char *drop_verb;
     int explain_only;
+    int explain_costs;             /* EXPLAIN (COSTS): db_plan_costs after the plan. */
+    char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
+    char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */
     struct db_profile *profile;
     int read_guard;
     int cancelled;
@@ -4108,6 +4111,8 @@ void db_stats_free(db_t *db, db_table_t *t);
 const db_table_stats_t *db_table_statistics(db_t *db, db_table_t *t);
 db_status_t db_stats_rows(db_t *db, db_table_t *view);
 db_status_t db_reorder_joins(db_stmt_t *s);
+/* EXPLAIN (COSTS): each base table's engine, rows and cost after the plan. */
+db_status_t db_plan_costs(db_stmt_t *s);
 unsigned long db_sketch_hash(const db_value_t *value);
 /* A value's 64-bit sort key (spill.c): type DB_DOUBLE keys DOUBLEs, any
  * other INTEGER, BIGINT and DECIMAL of scale 0 in one space; 0 when the

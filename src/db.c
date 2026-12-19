@@ -1812,6 +1812,8 @@ void db_finalize(db_stmt_t *stmt)
     db_reset(stmt);
     release_vectors(stmt);
     db_clear_bindings(stmt);
+    db_free(db, stmt->costs_text);
+    stmt->costs_text = NULL;
     db_finalize(stmt->insert_source);
     db_finalize(stmt->copy_query);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
@@ -9467,6 +9469,9 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     }
     status = check_execution(stmt);
     if (status == DB_OK) status = authorize(stmt);
+    /* EXPLAIN (COSTS) estimates by the settings and statistics it runs
+     * with, not those it was prepared with. */
+    if (status == DB_OK && stmt->explain_only && stmt->explain_costs) status = db_plan_costs(stmt);
     if (status != DB_OK) goto failed;
     if (!stmt->explain_only) {
         if (stmt->left_derived) {

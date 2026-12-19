@@ -6065,5 +6065,7 @@ db_status_t db_compile(db_stmt_t *s)
         status = db_values_types(s);
         if (status != DB_OK) return status;
     }
-    return describe_plan(s);
+    status = describe_plan(s);
+    if (status == DB_OK && s->explain_costs) status = db_plan_costs(s);
+    return status;
 }

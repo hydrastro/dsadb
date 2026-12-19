@@ -56,13 +56,42 @@ read whole once otherwise. On the
 1073741824`). The join order (`ANALYZE`, [statistics](performance.md#statistics-and-the-cost-based-join-order))
 keeps its own estimates of rows.
 
+## EXPLAIN (COSTS)
+
+`EXPLAIN (COSTS)` adds to the plan, for each table it reads, the engine
+that reads it, its rows, the rows its own conditions keep, and the cost
+in these units:
+
+```sql
+EXPLAIN (COSTS) SELECT * FROM orders JOIN customers ON customers.id = orders.customer
+  WHERE orders.status = 'open' AND customers.region < 10;
+```
+
+```
+SCAN TABLE | FILTER LEFT INPUT | INNER JOIN USING INTEGER PRIMARY KEY | FILTER JOIN OUTPUT
+  | COSTS orders: row scan, 30000 rows, keeps 4286, cost 3000000;
+    customers: primary key, 10000 rows, keeps 2000, cost 6500 a row before
+```
+
+(one line in the output). A table read first costs its scan (`rows *
+cost_row`) or its probe (`cost_probe + kept * cost_row`); a joined table
+costs that much per row before it, or, for a hash join, its build once
+and a lookup per row before it. Rows kept come from the statistics
+(`ANALYZE`, see [statistics](performance.md#statistics-and-the-cost-based-join-order)),
+and from the defaults the join order uses without them. The estimate is
+made when the statement runs, so a prepared `EXPLAIN (COSTS)` follows
+`SET cost_row` and a later `ANALYZE`. `EXPLAIN (COSTS OFF)` and plain
+`EXPLAIN` print the plan alone, as before; `EXPLAIN (ANALYZE, COSTS)`
+puts the estimates beside the counts of the run.
+
 ## Where this goes
 
 This registry is the first layer of an operator IR: plans as trees of
 operators, each answered by an engine that reports its cost in these
 units, so one planner weighs a column copy against an index, an R-tree
-against a text index, a graph search against a join. The next layers
-move the remaining fixed rules (which hybrid candidate list to read
-first, when the native graph search replaces the recursive query) onto
-these costs, then let EXPLAIN show
-each operator's engine and estimate.
+against a text index, a graph search against a join. Column copies and
+keyed joins are chosen by these costs, and `EXPLAIN (COSTS)` shows each
+table's engine and estimate. The next layers move the remaining fixed
+rules (which hybrid candidate list to read first, when the native graph
+search replaces the recursive query) onto these costs, once each engine's
+per-step cost is measured rather than assumed.

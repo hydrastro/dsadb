@@ -32,6 +32,8 @@
  * tables are; SELECT * still lists the columns in the written order. */
 #include "internal.h"
 
+#include <stdio.h>
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1409,3 +1411,130 @@ failed:
     db_free(s->db, r);
     return db_alloc_error(s->db);
 }
+
+/* ---- EXPLAIN (COSTS) ------------------------------------------------------ */
+
+static void put_number(char *out, double x)
+{
+    if (x < 0) x = 0;
+    if (x > 1e18) sprintf(out, "%.3g", x);
+    else sprintf(out, "%.0f", x + 0.5 >= 1 || x == 0 ? x : 1.0);
+}
+
+/* EXPLAIN (COSTS): for each base table the plan reads, the engine that
+ * reads it (as dsadb_engines names it), its rows, the rows its own
+ * conditions keep (by ANALYZE's statistics, or the planner's defaults
+ * without them) and the read's cost in the engines' units, after the
+ * plan: " | COSTS t: row scan, 10000 rows, keeps 1200, cost 1000000; ...".
+ * Tables it cannot estimate (derived tables, paged and system tables)
+ * are left out. */
+db_status_t db_plan_costs(db_stmt_t *s)
+{
+    reorder_t *r;
+    size_t i, k, source[MAX_ITEMS];
+    db_join_t *joins;
+    char *text, number[3][48], entry[320];
+    size_t room, used;
+    double row, probe;
+    if (!s->plan) return DB_OK;
+    if (!s->plan_base) s->plan_base = s->plan;
+    r = (reorder_t *)db_calloc(s->db, 1, sizeof(*r));
+    if (!r) return db_alloc_error(s->db);
+    r->s = s;
+    r->db = s->db;
+    joins = (db_join_t *)ds_vec_data(&s->joins);
+    /* The tables, the statement's own first (source 0), then its joins'
+     * (source i + 1). */
+    if (s->table && s->table_name && !s->left_derived && !s->series && !s->info &&
+        take_item(r, s->table_name, s->alias, r->n))
+        source[r->n++] = 0;
+    for (i = 0; i < ds_vec_size(&s->joins) && r->n < MAX_ITEMS; i++)
+        if (!joins[i].derived && !joins[i].info && joins[i].name && take_item(r, joins[i].name, joins[i].alias, r->n))
+            source[r->n++] = i + 1;
+    for (i = 0; i < r->n; i++)
+        for (k = 0; k < i; k++)
+            if (!strcmp(r->items[i].alias, r->items[k].alias)) r->n = 0;
+    if (!r->n) {
+        db_free(s->db, r);
+        return DB_OK;
+    }
+    for (i = 0; i < r->n; i++) r->items[i].stats = db_table_statistics(s->db, r->items[i].table);
+    /* Each table's own conditions: WHERE's and the joins' ON. */
+    if (split(r, s->where, 0, 0) < 0) r->count = 0;
+    for (i = 0; i < ds_vec_size(&s->joins) && r->count; i++)
+        if (split(r, joins[i].on, 1, 0) < 0) r->count = 0;
+    for (k = 0; k < r->count; k++) {
+        conjunct_t *c;
+        c = &r->conj[k];
+        c->mask = 0;
+        r->beyond = 0;
+        if (expr_mask(r, c->expr, &c->mask, 0, 0) < 0 || r->beyond) continue;
+        for (i = 0; i < r->n; i++)
+            if (c->mask == 1UL << i) r->items[i].local *= clamp(local_selectivity(r, i, c->expr, 0));
+    }
+    row = db_cost_row(s->db);
+    probe = db_cost_probe(s->db);
+    room = strlen(s->plan_base) + 16 + r->n * 200;
+    for (i = 0; i < r->n; i++) room += strlen(r->items[i].alias);
+    text = (char *)db_alloc(s->db, room);
+    if (!text) {
+        db_free(s->db, r);
+        return db_alloc_error(s->db);
+    }
+    strcpy(text, s->plan_base);
+    strcat(text, " | COSTS ");
+    used = strlen(text);
+    for (i = 0; i < r->n; i++) {
+        const item_t *it;
+        const char *engine, *unit;
+        double rows, kept, cost;
+        it = &r->items[i];
+        rows = it->rows;
+        kept = rows * it->local;
+        unit = "";
+        if (!source[i]) {
+            /* The statement's own table, by its access path. */
+            const db_index_t *ix;
+            ix = s->unique_probe ? NULL : s->index_probe ? s->index_probe : s->range_index ? s->range_index :
+                 s->order_index;
+            if (s->spatial_index) engine = "r-tree";
+            else if (s->period_index) engine = "interval tree";
+            else if (s->range_index && s->range_text) engine = "text index";
+            else if (s->unique_probe) engine = "btree index";
+            else if (ix) engine = ix->options.method == DB_METHOD_HASH ? "hash index" : "btree index";
+            else if (s->lookup || s->lookup_row_id || s->probe_list || s->key_range || s->lower_id || s->upper_id)
+                engine = "primary key";
+            else engine = "row scan";
+            cost = !strcmp(engine, "row scan") ? rows * row : probe + kept * row;
+        } else {
+            const db_join_t *j;
+            j = &joins[source[i] - 1];
+            if (j->hash_column != DB_NONE) {
+                engine = "hash join";
+                cost = rows * row;
+                unit = " to build, a lookup a row before";
+            } else if (j->probe != DB_NONE) {
+                engine = "primary key";
+                cost = probe + row;
+                unit = " a row before";
+            } else {
+                engine = "row scan";
+                cost = rows * row;
+                unit = " a row before";
+            }
+        }
+        put_number(number[0], rows);
+        put_number(number[1], kept);
+        put_number(number[2], cost);
+        sprintf(entry, "%s%.63s: %s, %s rows, keeps %s, cost %s%s", i ? "; " : "", it->alias, engine, number[0],
+                number[1], number[2], unit);
+        k = strlen(entry);
+        memcpy(text + used, entry, k + 1);
+        used += k;
+    }
+    db_free(s->db, s->costs_text);
+    s->plan = s->costs_text = text;
+    db_free(s->db, r);
+    return DB_OK;
+}
+
