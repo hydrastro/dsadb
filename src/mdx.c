@@ -1382,11 +1382,16 @@ static db_status_t cube_members(db_t *db, mdx_query_t *q)
 {
     const mdx_cube_def_t *c;
     mdx_with_t *all;
-    size_t i;
+    size_t i, n, objects;
     db_status_t status;
     c = q->cube;
-    if (!c->calc_count) return DB_OK;
-    all = (mdx_with_t *)mdx_alloc(&q->pool, (c->calc_count + q->with_count) * sizeof(*all));
+    for (i = objects = 0; i < ds_vec_size(&db->mdx_objects); i++) {
+        const db_mdx_object_t *o;
+        o = (const db_mdx_object_t *)ds_vec_at(&db->mdx_objects, i);
+        if (mdx_same(o->cube, strlen(o->cube), c->name, strlen(c->name))) objects++;
+    }
+    if (!c->calc_count && !objects) return DB_OK;
+    all = (mdx_with_t *)mdx_alloc(&q->pool, (c->calc_count + objects + q->with_count) * sizeof(*all));
     if (!all) return db->error.code;
     for (i = 0; i < c->calc_count; i++) {
         mdx_with_t *w;
@@ -1410,11 +1415,262 @@ static db_status_t cube_members(db_t *db, mdx_query_t *q)
         }
         unplace(w->formula, 0);
     }
-    if (q->with_count) memcpy(all + c->calc_count, q->withs, q->with_count * sizeof(*all));
+    /* Then the session's members and sets of the cube, as CREATEd. */
+    for (i = 0, n = c->calc_count; i < ds_vec_size(&db->mdx_objects); i++) {
+        const db_mdx_object_t *o;
+        mdx_with_t *w;
+        parser_t p;
+        char *text;
+        o = (const db_mdx_object_t *)ds_vec_at(&db->mdx_objects, i);
+        if (!mdx_same(o->cube, strlen(o->cube), c->name, strlen(c->name))) continue;
+        w = &all[n++];
+        memset(w, 0, sizeof(*w));
+        memset(&p, 0, sizeof(p));
+        p.pool = &q->pool;
+        p.db = db;
+        text = mdx_copy(&q->pool, o->path, strlen(o->path));
+        if (!text) return db->error.code;
+        mdx_lex_init(&p.lex, db, &q->pool, text, strlen(text), 0);
+        if (failed(&p) || !path(&p, &w->segs, &w->seg_count)) return p.lex.status;
+        w->set = o->set;
+        w->solve_order = o->solve_order;
+        status = mdx_parse_expression(db, &q->pool, o->formula, strlen(o->formula), &w->formula);
+        if (status != DB_OK) {
+            db->error.offset = 0;
+            return status;
+        }
+        unplace(w->formula, 0);
+    }
+    if (q->with_count) memcpy(all + n, q->withs, q->with_count * sizeof(*all));
     q->withs = all;
-    q->with_count += c->calc_count;
-    q->cube_withs = c->calc_count;
+    q->with_count += n;
+    q->cube_withs = n;
     return DB_OK;
+}
+
+/* ---- Session members and sets -------------------------------------------- */
+
+typedef struct session_item {
+    int set;
+    mdx_seg_t *segs;               /* The cube, then the name's own segments. */
+    size_t seg_count;
+    char *formula;                 /* CREATE: the formula as text. */
+    long solve_order;
+} session_item_t;
+
+/* The text after CREATE or DROP: [SESSION] [CALCULATED] MEMBER
+ * cube.dimension...name [AS formula [, property = value]...], or
+ * [SESSION] SET cube.name [AS formula]. The formula is parsed now and kept
+ * as text; its names are resolved by each query, as a cube's are. */
+static db_status_t session_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t size, size_t base,
+                                 int creating, session_item_t *out)
+{
+    parser_t p;
+    size_t at, i;
+    memset(out, 0, sizeof(*out));
+    memset(&p, 0, sizeof(p));
+    p.pool = pool;
+    p.db = db;
+    mdx_lex_init(&p.lex, db, pool, text, size, 0);
+    p.lex.base = base;
+    mdx_take(&p.lex, "session");
+    if (creating) mdx_take(&p.lex, "calculated");
+    if (!mdx_word(&p.lex, "member") && !mdx_word(&p.lex, "set")) return mdx_syntax(&p.lex, "expected MEMBER or SET");
+    out->set = mdx_word(&p.lex, "set");
+    mdx_next(&p.lex);
+    at = p.lex.start;
+    if (!path(&p, &out->segs, &out->seg_count)) return p.lex.status;
+    for (i = 0; i < out->seg_count && !out->segs[i].key; i++) {}
+    if (i < out->seg_count || out->seg_count < (out->set ? 2u : 3u) || (out->set && out->seg_count > 2) ||
+        mdx_same(out->segs[0].name, out->segs[0].length, "currentcube", 11)) {
+        p.lex.start = at;
+        return mdx_syntax(&p.lex, out->set ? "expected [cube].[set's name]" :
+                                  "expected [cube].[dimension or Measures]...[member's name]");
+    }
+    if (creating) {
+        size_t from, end;
+        if (!mdx_take(&p.lex, "as")) return mdx_syntax(&p.lex, "expected AS");
+        from = p.lex.start;
+        if (p.lex.token == MT_STRING) {
+            out->formula = mdx_copy(pool, p.lex.value, p.lex.length);
+            if (!out->formula) return db->error.code;
+        }
+        if (!formula(&p)) return p.lex.status;
+        if (!out->formula) {
+            end = p.lex.start;
+            while (end > from && (text[end - 1] == ' ' || text[end - 1] == '\n' || text[end - 1] == '\t' ||
+                                  text[end - 1] == '\r')) end--;
+            out->formula = mdx_copy(pool, text + from, end - from);
+            if (!out->formula) return db->error.code;
+        }
+        while (!failed(&p) && p.lex.token == MT_COMMA) {
+            /* Properties: SOLVE_ORDER = n counts; the rest are read. */
+            mdx_node_t *value;
+            int solve;
+            mdx_next(&p.lex);
+            if (p.lex.token != MT_NAME) return mdx_syntax(&p.lex, "expected a property's name");
+            solve = mdx_word(&p.lex, "solve_order");
+            mdx_next(&p.lex);
+            if (!expect(&p, MT_EQ, "expected =")) return p.lex.status;
+            value = expression(&p);
+            if (!value) return p.lex.status;
+            if (!solve) continue;
+            if (value->kind == MN_UNARY && value->args[0]->kind == MN_NUMBER && value->args[0]->integral)
+                out->solve_order = -value->args[0]->integer;
+            else if (value->kind == MN_NUMBER && value->integral) out->solve_order = value->integer;
+            else {
+                p.lex.start = value->at - base;
+                return mdx_syntax(&p.lex, "SOLVE_ORDER needs an integer");
+            }
+        }
+    }
+    if (!failed(&p) && p.lex.token != MT_END) return mdx_syntax(&p.lex, "unexpected text after the statement");
+    return failed(&p) ? p.lex.status : DB_OK;
+}
+
+/* [segment].[segment]...: the name's own segments after the cube. */
+static char *session_path(mdx_pool_t *pool, const session_item_t *item)
+{
+    db_sql_text_t b;
+    size_t i, j;
+    char *out;
+    memset(&b, 0, sizeof(b));
+    b.db = pool->db;
+    for (i = 1; i < item->seg_count; i++) {
+        if (i > 1) db_sql_add(&b, ".", 1);
+        db_sql_add(&b, "[", 1);
+        for (j = 0; j < item->segs[i].length; j++) {
+            db_sql_add(&b, item->segs[i].name + j, 1);
+            if (item->segs[i].name[j] == ']') db_sql_add(&b, "]", 1);
+        }
+        db_sql_add(&b, "]", 1);
+    }
+    out = b.failed ? NULL : mdx_copy(pool, b.data ? b.data : "", b.size);
+    db_free(pool->db, b.data);
+    return out;
+}
+
+static void object_free(db_t *db, db_mdx_object_t *o)
+{
+    db_free(db, o->cube);
+    db_free(db, o->path);
+    db_free(db, o->formula);
+}
+
+void db_mdx_objects_free(db_t *db, ds_vec_t *objects)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(objects); i++) object_free(db, (db_mdx_object_t *)ds_vec_at(objects, i));
+    ds_vec_destroy(objects);
+}
+
+db_status_t db_mdx_session_check(db_stmt_t *s, size_t base)
+{
+    mdx_pool_t pool;
+    session_item_t item;
+    db_status_t status;
+    mdx_pool_init(&pool, s->db);
+    status = session_parse(s->db, &pool, s->cube_text, strlen(s->cube_text), base, s->cube_flags & 1, &item);
+    if (status == DB_OK && item.set) s->cube_flags |= 8;
+    mdx_pool_free(&pool);
+    return status;
+}
+
+const char *db_mdx_session_tag(const db_stmt_t *s)
+{
+    if (s->cube_flags & 1) return (s->cube_flags & 8) ? "CREATE SET" : "CREATE MEMBER";
+    return (s->cube_flags & 8) ? "DROP SET" : "DROP MEMBER";
+}
+
+/* A member's dimension (or Measures) must be the cube's; a measure's name
+ * must not be one the cube has. */
+static db_status_t session_names(db_t *db, const mdx_cube_def_t *c, const session_item_t *item)
+{
+    const mdx_seg_t *d, *last;
+    size_t i;
+    char message[MDX_MAX_NAME + 80];
+    if (item->set) return DB_OK;
+    d = &item->segs[1];
+    last = &item->segs[item->seg_count - 1];
+    if (mdx_same(d->name, d->length, "measures", 8)) {
+        int taken;
+        taken = 0;
+        for (i = 0; i < c->measure_count; i++)
+            if (mdx_same(c->measures[i].name, strlen(c->measures[i].name), last->name, last->length)) taken = 1;
+        for (i = 0; i < c->calc_count; i++)
+            if (mdx_same(c->calcs[i].name, strlen(c->calcs[i].name), last->name, last->length)) taken = 1;
+        if (!taken) return DB_OK;
+        sprintf(message, "the cube already has a measure %.*s", (int)(last->length > 100 ? 100 : last->length),
+                last->name);
+        return db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
+    }
+    for (i = 0; i < c->dim_count; i++)
+        if (mdx_same(c->dims[i].name, strlen(c->dims[i].name), d->name, d->length)) return DB_OK;
+    sprintf(message, "the cube has no dimension %.*s", (int)(d->length > 100 ? 100 : d->length), d->name);
+    return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+}
+
+db_status_t db_mdx_session(db_stmt_t *s)
+{
+    db_t *db;
+    mdx_pool_t pool;
+    session_item_t item;
+    mdx_cube_def_t *cube;
+    db_mdx_object_t o, *x;
+    char *path, message[MDX_MAX_NAME + 80];
+    size_t i, n;
+    db_status_t status;
+    db = s->db;
+    mdx_pool_init(&pool, db);
+    path = NULL;
+    status = session_parse(db, &pool, s->cube_text, strlen(s->cube_text), 0, s->cube_flags & 1, &item);
+    if (status == DB_OK) {
+        status = mdx_cube_load(db, &pool, item.segs[0].name, item.segs[0].length, &cube);
+        if (status == DB_NOT_FOUND) {
+            n = item.segs[0].length > 100 ? 100 : item.segs[0].length;
+            sprintf(message, "unknown cube %.*s", (int)n, item.segs[0].name);
+            status = db_fail_state(db, "42P01", DB_NOT_FOUND, 0, message);
+        }
+    }
+    if (status == DB_OK) {
+        path = session_path(&pool, &item);
+        if (!path) status = db_alloc_error(db);
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&db->mdx_objects); i++) {
+        x = (db_mdx_object_t *)ds_vec_at(&db->mdx_objects, i);
+        if (x->set == item.set && mdx_same(x->cube, strlen(x->cube), cube->name, strlen(cube->name)) &&
+            mdx_same(x->path, strlen(x->path), path, strlen(path))) break;
+    }
+    if (status == DB_OK && !(s->cube_flags & 1)) {
+        if (i == ds_vec_size(&db->mdx_objects)) {
+            sprintf(message, "the session has no %s %.*s", item.set ? "set" : "member", 100, path);
+            status = db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+        } else {
+            object_free(db, (db_mdx_object_t *)ds_vec_at(&db->mdx_objects, i));
+            ds_vec_erase(&db->mdx_objects, i, NULL);
+        }
+    } else if (status == DB_OK) {
+        if (i < ds_vec_size(&db->mdx_objects)) {
+            sprintf(message, "the session already has the %s %.*s; drop it first", item.set ? "set" : "member", 100,
+                    path);
+            status = db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
+        }
+        if (status == DB_OK) status = session_names(db, cube, &item);
+        if (status == DB_OK) {
+            memset(&o, 0, sizeof(o));
+            o.cube = db_copy(db, cube->name, strlen(cube->name));
+            o.path = db_copy(db, path, strlen(path));
+            o.formula = db_copy(db, item.formula, strlen(item.formula));
+            o.solve_order = item.solve_order;
+            o.set = item.set;
+            if (!o.cube || !o.path || !o.formula || ds_vec_push(&db->mdx_objects, &o) != DS_OK) {
+                object_free(db, &o);
+                status = db_alloc_error(db);
+            }
+        }
+    }
+    mdx_pool_free(&pool);
+    return status;
 }
 
 static db_status_t finish(parser_t *p, mdx_query_t *q, db_status_t status)

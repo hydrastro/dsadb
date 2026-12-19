@@ -196,6 +196,34 @@ def fixed(dsadb):
     raises(lambda: q("CREATE CUBE bad ON sales (DIMENSION time FROM dates KEY date_id REFERENCES id LEVELS "
                      "(y AS year TYPE MONTHS, m AS month TYPE YEARS), MEASURE r AS SUM(amount))"), "YEARS down to")
     q("DROP CUBE typed")
+    # Session members and sets: every query of their cube has them, a
+    # query's own WITH of the same name hides them, DROP ends them.
+    q("CREATE SESSION MEMBER [sales_cube].[Measures].[price] AS '[Measures].[revenue] / [Measures].[units]', "
+      "SOLVE_ORDER = 5")
+    q("CREATE SET [sales_cube].[top2] AS TopCount([product].[category].[name].Members, 2, [Measures].[revenue])")
+    q("CREATE MEMBER [sales_cube].[time].[both] AS Aggregate({[time].[2023], [time].[2024]})")
+    rows("SELECT {[Measures].[revenue], [Measures].[price]} ON 0, [channel].[channel].[channel].Members ON 1 "
+         "FROM sales_cube", [("store", D("415.50"), 415.5 / 5), ("web", D("445.25"), 445.25 / 10)])
+    rows("SELECT [Measures].[revenue] ON 0, [top2] ON 1 FROM sales_cube",
+         [("Bikes", "Mountain", "M200", D("550.50")), ("Bikes", "Road", "R100", D("220.00"))])
+    rows("SELECT [Measures].[orders] ON 0, {[time].[2023], [time].[both]} ON 1 FROM sales_cube",
+         [("2023", 4), ("both", 7)])
+    rows("WITH MEMBER [Measures].[price] AS 1 SELECT [Measures].[price] ON 0 FROM sales_cube", [(1,)])
+    raises(lambda: q("CREATE MEMBER [sales_cube].[Measures].[price] AS 2"), "drop it first")
+    raises(lambda: q("CREATE MEMBER [sales_cube].[Measures].[revenue] AS 2"), "already has a measure")
+    raises(lambda: q("CREATE MEMBER [sales_cube].[nodim].[x] AS 2"), "no dimension nodim")
+    raises(lambda: q("CREATE MEMBER [nocube].[Measures].[x] AS 2"), "unknown cube")
+    raises(lambda: q("CREATE MEMBER CURRENTCUBE.[Measures].[x] AS 2"), "expected [cube]")
+    raises(lambda: q("CREATE MEMBER [sales_cube].[Measures].[x] AS ([Measures].[revenue]"), "expected")
+    other = dsadb.connect()
+    run_script(other, SCHEMA)
+    raises(lambda: other.execute("SELECT [Measures].[price] ON 0 FROM sales_cube"), "unknown")
+    other.close()
+    q("DROP MEMBER [sales_cube].[Measures].[price]")
+    q("DROP SET [sales_cube].[top2]")
+    q("DROP SESSION MEMBER [sales_cube].[time].[both]")
+    raises(lambda: q("SELECT [Measures].[price] ON 0 FROM sales_cube"), "unknown")
+    raises(lambda: q("DROP MEMBER [sales_cube].[Measures].[price]"), "has no member")
     # Sets: top-n, ordering, filters, ranges, descendants, set algebra.
     rows("SELECT [Measures].[revenue] ON 0, TopCount([product].[category].[name].Members, 2, [Measures].[revenue]) "
          "ON 1 FROM sales_cube", [("Bikes", "Mountain", "M200", D("550.50")), ("Bikes", "Road", "R100", D("220.00"))])
@@ -1047,6 +1075,28 @@ def wire(program):
         check([d.name for d in cur.description] == ["time.month", "key(time.month)", "product.brand.brand",
                                                     "revenue"], cur.description)
         check(cur.fetchall() == [("Apr", 4, "Acme", D("120.00"))], "drillthrough returning")
+        # A session's members are its own: another connection has none.
+        cur.execute("CREATE SESSION MEMBER [sales_cube].[Measures].[twice] AS [Measures].[orders] * 2")
+        check(cur.statusmessage == "CREATE MEMBER", cur.statusmessage)
+        cur.execute("SELECT FROM sales_cube WHERE [Measures].[twice]")
+        check(cur.fetchall() == [(14,)], "a session member")
+        con2 = psycopg.connect(dsn, autocommit=True)
+        cur2 = con2.cursor()
+        try:
+            cur2.execute("SELECT FROM [sales_cube] WHERE [Measures].[twice]")
+            check(False, "another session's member")
+        except psycopg.Error as e:
+            check(e.sqlstate == "42704", e.sqlstate)
+        con2.close()
+        cur.execute("SELECT FROM sales_cube WHERE [Measures].[twice]")
+        check(cur.fetchall() == [(14,)], "still the session's")
+        con.close()
+        con = psycopg.connect(dsn, autocommit=True)
+        try:
+            con.execute("SELECT FROM [sales_cube] WHERE [Measures].[twice]")
+            check(False, "a member past its session")
+        except psycopg.Error as e:
+            check(e.sqlstate == "42704", e.sqlstate)
         con.close()
     finally:
         server.terminate()

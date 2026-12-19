@@ -22737,6 +22737,33 @@ static void cube_statement(parser_t *p, int creating, int replace)
     while (p->status == DB_OK && p->token != TK_END) advance(p);
 }
 
+/* CREATE [SESSION] [CALCULATED] MEMBER, CREATE [SESSION] SET, DROP
+ * [SESSION] MEMBER and DROP [SESSION] SET: MDX's session objects, read by
+ * mdx.c from the text after CREATE or DROP. */
+static void mdx_session_statement(parser_t *p, int creating)
+{
+    db_stmt_t *s;
+    size_t begin, end;
+    db_status_t status;
+    s = p->stmt;
+    s->kind = ST_CUBE;
+    s->cube_flags = 4 | (creating ? 1 : 0);
+    begin = p->start;
+    end = p->size;
+    while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+    s->cube_text = db_arena_copy(s, p->sql + begin, end - begin);
+    if (!s->cube_text) {
+        p->status = db_alloc_error(s->db);
+        return;
+    }
+    status = db_cube_check(s, begin);
+    if (status != DB_OK) {
+        p->status = status;
+        return;
+    }
+    while (p->status == DB_OK && p->token != TK_END) advance(p);
+}
+
 static void property_graph_statement(parser_t *p, int creating)
 {
     db_graph_spec_t *g;
@@ -22933,6 +22960,7 @@ static void parse_statement(parser_t *pp)
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
         if (take_keyword(&p, "property")) property_graph_statement(&p, 0);
         else if (take_keyword(&p, "cube")) cube_statement(&p, 0, 0);
+        else if (keyword(&p, "member") || keyword(&p, "set") || keyword(&p, "session")) mdx_session_statement(&p, 0);
         else if (take_keyword(&p, "policy")) policy_statement(&p, 3);
         else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
             advance(&p);
@@ -23245,6 +23273,8 @@ static void parse_statement(parser_t *pp)
             }
         } else if (take_keyword(&p, "property")) property_graph_statement(&p, 1);
         else if (take_keyword(&p, "cube")) cube_statement(&p, 1, 0);
+        else if (keyword(&p, "member") || keyword(&p, "set") || keyword(&p, "session") || keyword(&p, "calculated"))
+            mdx_session_statement(&p, 1);
         else if (take_keyword(&p, "view")) create_view(&p, 0);
         else if (take_keyword(&p, "materialized")) {
             expect_keyword(&p, "view");

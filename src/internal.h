@@ -2166,6 +2166,7 @@ struct db {
     unsigned long ddl_serial;       /* Counts schema changes and undone changes. */
     unsigned long order_serial;     /* Numbers each arrangement of an index's ordered view. */
     ds_vec_t prepared;              /* db_prepared_t: PREPARE's statement names. */
+    ds_vec_t mdx_objects;           /* db_mdx_object_t: CREATE SESSION MEMBER and SET (mdx.c). */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
     ds_vec_t cursors;               /* db_cursor_t *: DECLARE CURSOR. */
@@ -3344,6 +3345,20 @@ db_status_t db_cube_ddl(db_stmt_t *s);
 db_status_t db_cube_dump(db_t *db, db_dump_writer_t write, void *user);
 db_status_t db_cube_rows(db_t *db, struct db_table *view);
 db_status_t db_cube_check(db_stmt_t *s, size_t base);
+/* CREATE [SESSION] MEMBER and SET, DROP MEMBER and SET: a session's own
+ * calculated members and named sets of a cube, which every query of the
+ * cube has until the session ends (ST_CUBE with cube_flags & 4). */
+typedef struct db_mdx_object {
+    char *cube;                    /* The cube's name as written. */
+    char *path;                    /* [dimension]...[name], canonical. */
+    char *formula;
+    long solve_order;
+    int set;
+} db_mdx_object_t;
+db_status_t db_mdx_session(db_stmt_t *s);
+db_status_t db_mdx_session_check(db_stmt_t *s, size_t base);
+const char *db_mdx_session_tag(const db_stmt_t *s);
+void db_mdx_objects_free(db_t *db, ds_vec_t *objects);
 /* cql.c: CQL statements compiled into SQL. */
 db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out);
 /* key_layout.c: a table's partition key and clustering order. */

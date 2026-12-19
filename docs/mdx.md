@@ -140,6 +140,31 @@ DROP CUBE [IF EXISTS] name [, name]...
 - **Privileges.** Every query of a cube runs with the session's own
   privileges: reading a cube is reading its tables.
 
+## Session members and sets
+
+```
+CREATE [SESSION] [CALCULATED] MEMBER [cube].[Measures].[name] AS 'formula' [, SOLVE_ORDER = n]
+CREATE [SESSION] [CALCULATED] MEMBER [cube].[dimension]...[name] AS 'formula'
+CREATE [SESSION] SET [cube].[name] AS 'set'
+DROP [SESSION] MEMBER [cube].[...].[name]
+DROP [SESSION] SET [cube].[name]
+```
+
+A session's own calculated members and named sets of a cube, as
+Analysis Services' session `CREATE MEMBER` and `CREATE SET` make them:
+every query of the cube in the session has them, as if it began with
+`WITH MEMBER` or `WITH SET`, after the cube's calculated measures. A
+query's own `WITH` of the same name hides one. They last until `DROP`
+or the end of the session, are seen by no other session (each
+connection of the server has its own), are kept nowhere, and are not
+undone by `ROLLBACK`. The formula is parsed at `CREATE` and its names are
+resolved by each query; the cube must exist, a member's first name must
+be `Measures` or one of the cube's dimensions, and a measure cannot take
+the name of one the cube has. Creating a name the session already has
+is an error (42710): drop it first. The statements are read in SQL and
+in MDX sessions alike, and answer `CREATE MEMBER`, `CREATE SET`, `DROP
+MEMBER` or `DROP SET`.
+
 ## Queries
 
 ```
@@ -354,9 +379,8 @@ few percent.
 
 ## Not supported
 
-Subselects in `FROM` (a `WHERE` set slices the same way), session-scoped
-`CREATE MEMBER` and `CREATE SET`, `$system` schema rowsets (`dsadb_cubes`
-lists the cubes), `FORMAT_STRING` and cell properties in
+Subselects in `FROM` (a `WHERE` set slices the same way), `$system` schema
+rowsets (`dsadb_cubes` lists the cubes), `FORMAT_STRING` and cell properties in
 the result (they are read and ignored), writeback, and XMLA.
 
 ## Tests
@@ -364,7 +388,8 @@ the result (they are read and ignored), writeback, and XMLA.
 `tests/mdx.py` checks the functions on a small star schema against
 answers worked by hand; `CREATE CUBE` and `DROP CUBE` with their errors,
 ownership and privileges, dumps and reopened directories; the cubes'
-calculated measures and `DRILLTHROUGH`; MDX over
+calculated measures and `DRILLTHROUGH`; session members and sets, their
+errors, and that another session does not see them; MDX over
 PostgreSQL's protocol (simple and extended queries, a statement described
 before it runs, column names and types, errors and their positions); and
 random star schemas (dangling and NULL keys, NULL measures, captions and

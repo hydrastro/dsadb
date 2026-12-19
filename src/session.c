@@ -14,7 +14,7 @@ struct db_session {
     int session_read_only, session_zone, next_access_mode, next_isolation, text_mode, foreign_checks_off;
     const struct db_zone *session_named;
     char *session_user, *session_role, *session_schema, *login_user;
-    ds_vec_t prepared, cursors;
+    ds_vec_t prepared, cursors, mdx_objects;
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
     unsigned long txn_stamp;
@@ -39,6 +39,7 @@ static void blank(db_t *db, db_session_t *s)
     for (i = 0; i < DB_SETTING_COUNT; i++) s->settings[i] = db_setting_default(i);
     ds_vec_init(&s->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
+    ds_vec_init(&s->mdx_objects, sizeof(db_mdx_object_t), &db->context);
     ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
@@ -97,6 +98,7 @@ static void save(db_t *db, db_session_t *s)
     s->login_user = db->login_user;
     s->prepared = db->prepared;
     s->cursors = db->cursors;
+    s->mdx_objects = db->mdx_objects;
 }
 
 /* s's state moves into the handle; s then holds none. */
@@ -116,9 +118,11 @@ static void load(db_t *db, db_session_t *s)
     db->login_user = s->login_user;
     db->prepared = s->prepared;
     db->cursors = s->cursors;
+    db->mdx_objects = s->mdx_objects;
     s->session_user = s->session_role = s->session_schema = s->login_user = NULL;
     ds_vec_init(&s->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);
+    ds_vec_init(&s->mdx_objects, sizeof(db_mdx_object_t), &db->context);
 }
 
 /* The open transaction (parked) moves into s; the handle has none. */
@@ -262,6 +266,7 @@ static void release(db_t *db, db_session_t *s)
         db_free(db, entry.text);
     }
     ds_vec_destroy(&s->prepared);
+    db_mdx_objects_free(db, &s->mdx_objects);
     keep = db->cursors;
     db->cursors = s->cursors;
     db_destroy_cursors(db);

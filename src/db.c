@@ -118,6 +118,7 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
+    ds_vec_init(&db->mdx_objects, sizeof(db_mdx_object_t), &db->context);
     ds_vec_init(&db->cursors, sizeof(db_cursor_t *), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&db->pending_keys, sizeof(char *), &db->context);
@@ -326,6 +327,7 @@ db_status_t db_close(db_t *db)
         db_free(db, entry.text);
     }
     ds_vec_destroy(&db->prepared);
+    db_mdx_objects_free(db, &db->mdx_objects);
     while (ds_vec_size(&db->pending_keys)) {
         char *text;
         ds_vec_pop(&db->pending_keys, &text);
@@ -1273,7 +1275,8 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
     case ST_COMMENT: return "COMMENT";
     case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
-    case ST_CUBE: return (stmt->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
+    case ST_CUBE: return (stmt->cube_flags & 4) ? db_mdx_session_tag(stmt) :
+                         (stmt->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
     case ST_MDX: return "SELECT";
     case ST_ALTER_INDEX: return "ALTER INDEX";
     case ST_TABLE_STORAGE: return "ALTER TABLE";
@@ -9697,7 +9700,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         /* Its statements commit or roll back together. */
         size_t mark;
         int implicit;
-        if ((stmt->kind == ST_PROPERTY_GRAPH || stmt->kind == ST_CUBE) &&
+        if ((stmt->kind == ST_PROPERTY_GRAPH || (stmt->kind == ST_CUBE && !(stmt->cube_flags & 4))) &&
             (stmt->db->read_only || (!stmt->db->transaction &&
             (stmt->db->next_access_mode ? stmt->db->next_access_mode == 1 : stmt->db->session_read_only)))) {
             status = db_fail_state(stmt->db, "25006", DB_STATE, 0, stmt->kind == ST_CUBE ?

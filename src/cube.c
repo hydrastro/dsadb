@@ -960,7 +960,7 @@ static db_status_t drop(db_stmt_t *s)
 db_status_t db_cube_ddl(db_stmt_t *s)
 {
     db_status_t status;
-    status = (s->cube_flags & 1) ? create(s) : drop(s);
+    status = (s->cube_flags & 4) ? db_mdx_session(s) : (s->cube_flags & 1) ? create(s) : drop(s);
     if (status == DB_OK) {
         /* MDX prepared against the old definition prepares again. */
         s->db->ddl_serial++;
@@ -975,6 +975,7 @@ db_status_t db_cube_check(db_stmt_t *s, size_t base)
     mdx_pool_t pool;
     mdx_cube_def_t *c;
     db_status_t status;
+    if (s->cube_flags & 4) return db_mdx_session_check(s, base);
     if (!(s->cube_flags & 1)) return DB_OK;
     mdx_pool_init(&pool, s->db);
     status = mdx_cube_parse(s->db, &pool, s->cube_text, strlen(s->cube_text), base, &c, NULL);
