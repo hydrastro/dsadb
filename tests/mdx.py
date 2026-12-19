@@ -224,6 +224,31 @@ def fixed(dsadb):
     q("DROP SESSION MEMBER [sales_cube].[time].[both]")
     raises(lambda: q("SELECT [Measures].[price] ON 0 FROM sales_cube"), "unknown")
     raises(lambda: q("DROP MEMBER [sales_cube].[Measures].[price]"), "has no member")
+    # Subselects: the space the query reads. Facts outside it are gone
+    # from every cell (totals are of what it holds), and so are the
+    # members of its dimensions outside it; its WHERE is its own context.
+    rows("SELECT [Measures].[revenue] ON 0, [time].Members ON 1 FROM (SELECT {[time].[2023].[Q1]} ON 0 "
+         "FROM sales_cube)",
+         [(None, None, None, D("380.50")), (2023, None, None, D("380.50")), (2023, "Q1", None, D("380.50")),
+          (2023, "Q1", "Jan", D("350.50")), (2023, "Q1", "Feb", D("30.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, [channel].Members ON 1 FROM (SELECT {[time].[2024]} ON 0 FROM sales_cube)",
+         [(None, D("360.25")), ("store", D("45.00")), ("web", D("315.25"))])
+    rows("SELECT FROM (SELECT {[time].[2024]} ON 0, {[channel].[web]} ON 1 FROM sales_cube)", [(D("315.25"),)])
+    rows("SELECT [Measures].[revenue] ON 0, [product].[brand].[brand].Members ON 1 FROM "
+         "(SELECT {[product].[category].[Bikes].[Road]} ON 0 FROM sales_cube)", [("Acme", D("220.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, [time].[year].Members ON 1 FROM (SELECT {[time].[2023]} ON 0 FROM "
+         "(SELECT {[time].[2023].[Q2], [time].[2024]} ON 0 FROM sales_cube))", [(2023, D("120.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, [product].[category].[name].Members ON 1 FROM (SELECT NON EMPTY "
+         "[product].[category].[name].Members ON 0 FROM sales_cube WHERE [channel].[store])",
+         [("Bikes", "Mountain", "M200", D("550.50")), ("Bikes", "Road", "R100", D("220.00")),
+          ("Gear", "Helmets", "H1", D("75.00"))])
+    rows("SELECT [Measures].[revenue] ON 0 FROM (SELECT {[time].[All]} ON 0 FROM sales_cube)", [(D("860.75"),)])
+    rows("DRILLTHROUGH SELECT FROM (SELECT {[channel].[web]} ON 0 FROM sales_cube) WHERE [time].[2023]",
+         [(1, 1, "web", D("100.00"), 1), (2, 3, "web", D("30.00"), 3)])
+    raises(lambda: q("WITH MEMBER [time].[x] AS 1 SELECT [Measures].[revenue] ON 0 FROM "
+                     "(SELECT {[time].[x]} ON 0 FROM sales_cube)"), "cube's own members")
+    raises(lambda: q("SELECT [Measures].[revenue] ON 0 FROM (SELECT {[time].[2024]} ON 0 FROM sales_cube"),
+           "expected )")
     # Sets: top-n, ordering, filters, ranges, descendants, set algebra.
     rows("SELECT [Measures].[revenue] ON 0, TopCount([product].[category].[name].Members, 2, [Measures].[revenue]) "
          "ON 1 FROM sales_cube", [("Bikes", "Mountain", "M200", D("550.50")), ("Bikes", "Road", "R100", D("220.00"))])
@@ -624,8 +649,13 @@ class Model:
     # The cell's fact rows: those matching every constrained hierarchy.
     def rows_of(self, ctx):
         rows = []
+        space = ctx.get("space")
         for f in self.fact:
             ok = True
+            if space is not None:
+                row = self.row_of(space[0], f)
+                if row is None or not any(space[0].path(row)[:len(x)] == x for x in space[1]):
+                    continue
             for h in self.hiers:
                 m = ctx.get(h)
                 if m is None or m == ():
@@ -890,6 +920,43 @@ def random_query(model, rng):
     return mdx, [tuple(h) + tuple(c) for h, c in out]
 
 
+def random_subselect(model, rng):
+    """A query FROM a subselect that keeps some members of one
+    hierarchy: the facts outside them are gone from every cell, totals
+    included, and so are the members of that dimension outside them."""
+    hs = rng.choice(model.hiers)
+    depth = rng.randint(1, len(hs.levels))
+    cands = hs.levels_order[depth] + ([p for p in hs.preorder if p] if rng.random() < 0.3 else [])
+    if not cands:
+        return None
+    paths = rng.sample(cands, rng.randint(1, min(3, len(cands))))
+    ho = rng.choice(model.hiers)
+    od = rng.randint(1, len(ho.levels))
+    measures = rng.sample(["rev", "q", "n", "hi"], rng.randint(1, 2))
+    shown = ho
+    if ho.dim == hs.dim:
+        source = model.dims[ho.dim][2].values() if ho.table else model.fact
+        kept = [r for r in source if any(hs.path(r)[:len(x)] == x for x in paths)]
+        shown = Hier(ho.dim, ho.name, ho.levels, ho.table, ho.default)
+        shown.build(kept)
+    level_text = "[%s].[%s].[%s]" % (ho.dim, ho.name, ho.levels[od - 1].name)
+    inner = "{%s}" % ", ".join(member_text(hs, p) for p in paths)
+    mdx = ("SELECT {%s} ON 0, %s.Members ON 1 FROM (SELECT %s ON 0 FROM m)"
+           % (", ".join("[Measures].[%s]" % x for x in measures), level_text, inner))
+    out = []
+    for p in shown.levels_order[od] if od < len(shown.levels_order) else []:
+        header = [shown.caption[p[:level]] for level in range(1, od + 1)]
+        out.append((header, [model.value({ho: p, "space": (hs, paths)}, x) for x in measures]))
+    if out:
+        for c in range(len(out[0][0])):
+            kinds = set(type(h[c]) for h, _ in out if h[c] is not None)
+            if len(kinds) > 1:
+                for h, _ in out:
+                    if h[c] is not None:
+                        h[c] = str(h[c])
+    return mdx, [tuple(h) + tuple(c) for h, c in out]
+
+
 def sorted_rows(rows):
     def key(v):
         if v is None:
@@ -982,6 +1049,16 @@ def random_runs(dsadb, seed, count):
                "Sum(Mtd([day].CurrentMember), [Measures].[q]) SELECT {[Measures].[ytd], [Measures].[mtd]} ON 0, "
                "[day].[month].Members ON 1 FROM m")
         same_rows(db.execute(mdx), want, mdx)
+        for _ in range(3):
+            sub = random_subselect(model, rng)
+            if sub is None:
+                continue
+            mdx, want = sub
+            try:
+                got = db.execute(mdx)
+            except Exception as e:
+                raise AssertionError((mdx, str(e)))
+            same_rows(got, want, mdx)
         for _ in range(4):
             mdx, want, limit = random_drill(model, rng)
             try:

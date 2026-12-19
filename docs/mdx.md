@@ -245,6 +245,39 @@ older MDX writes it (`AS '[Measures].[a] * 2'`).
   multiply as integers, and decimals as decimals; a division, or an
   overflow, gives a double.
 
+### Subselects
+
+```
+SELECT [Measures].[revenue] ON 0, [time].Members ON 1
+FROM (SELECT {[time].[2023].[Q1]} ON 0 FROM sales_cube);
+```
+
+```
+time.year | time.quarter | time.month | revenue
+----------+--------------+------------+--------
+          |              |            |  380.50
+2023      |              |            |  380.50
+2023      | Q1           |            |  380.50
+2023      | Q1           | Jan        |  350.50
+2023      | Q1           | Feb        |   30.00
+```
+
+`FROM (SELECT axes FROM cube [WHERE slicer])` reads the cube in a
+smaller space, as Analysis Services' subselects do. The members the
+subselect's axes hold (the tuples `NON EMPTY` keeps) are the space of
+their hierarchies: facts outside it are gone from every cell, so the
+`All` member and every parent total only what the space holds ("visual
+totals"), and the members of those dimensions outside it are gone too,
+from every hierarchy of the dimension (the brands of a subselected
+category alone remain), while other dimensions keep all their members.
+A hierarchy's `All` in a subselect leaves it whole. Subselects nest: the
+inner one's space holds while the outer one is read, and the query reads
+the members inside every one of them. A subselect's own `WHERE` is the
+context of its axes only (which members `NON EMPTY` keeps); unlike the
+outer `WHERE`, a subselect fixes no current member. Its axes hold the
+cube's own members: a calculated member is refused. `DRILLTHROUGH`
+reads a subselect's space as well.
+
 ### NON EMPTY
 
 `NON EMPTY` on an axis drops its tuples whose cells are all empty. On
@@ -379,9 +412,9 @@ few percent.
 
 ## Not supported
 
-Subselects in `FROM` (a `WHERE` set slices the same way), `$system` schema
-rowsets (`dsadb_cubes` lists the cubes), `FORMAT_STRING` and cell properties in
-the result (they are read and ignored), writeback, and XMLA.
+`$system` schema rowsets (`dsadb_cubes` lists the cubes), `FORMAT_STRING`
+and cell properties in the result (they are read and ignored),
+writeback, and XMLA.
 
 ## Tests
 
@@ -389,7 +422,8 @@ the result (they are read and ignored), writeback, and XMLA.
 answers worked by hand; `CREATE CUBE` and `DROP CUBE` with their errors,
 ownership and privileges, dumps and reopened directories; the cubes'
 calculated measures and `DRILLTHROUGH`; session members and sets, their
-errors, and that another session does not see them; MDX over
+errors, and that another session does not see them; subselects, nested,
+with `NON EMPTY` and under `DRILLTHROUGH`; MDX over
 PostgreSQL's protocol (simple and extended queries, a statement described
 before it runs, column names and types, errors and their positions); and
 random star schemas (dangling and NULL keys, NULL measures, captions and
@@ -399,6 +433,7 @@ lists, descendants and their flags, ranges, set operations, `Head` and
 `NON EMPTY` with pruning on and off, calculated measures, `Lag`,
 `Aggregate` members, a cube's calculated measure, and slicers of members
 and sets), `Ytd` and `Mtd` by level type in each model's own month order,
+random subselects of members at any depth read through any hierarchy,
 and random `DRILLTHROUGH`s of one cell with random `RETURN`
 columns and `MAXROWS`, answered by a model in Python that reads the rows
 itself.

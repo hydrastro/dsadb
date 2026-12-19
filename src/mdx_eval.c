@@ -121,10 +121,23 @@ typedef struct mx_iter {
     size_t index;
 } mx_iter_t;
 
+/* A subselect's space (FROM (SELECT ...)): the key paths one hierarchy
+ * keeps. A hierarchy loads only the rows of its dimension inside every
+ * space of that dimension, and every fact query keeps only the facts
+ * inside every space, so the totals are of what the space holds. */
+typedef struct mx_space {
+    size_t hier;                   /* The hierarchy's index. */
+    size_t count;
+    size_t *depths;                /* Each path's length. */
+    db_value_t *keys;              /* Path i's keys from keys[i * MDX_MAX_LEVELS]. */
+    struct mx_space *next;
+} mx_space_t;
+
 typedef struct mx_engine {
     db_t *db;
     db_stmt_t *stmt;
     mdx_query_t *q;
+    mx_space_t *spaces;
     const mdx_cube_def_t *cube;
     mdx_pool_t pool;               /* The execution's: members, cells. */
     mdx_pool_t pass;               /* A pass's: sets, strings. */
@@ -161,6 +174,11 @@ typedef struct mx_engine {
 static db_status_t eval(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out);
 static db_status_t cell_value(mx_engine_t *e, const mx_ctx_t *c, mx_val_t *out);
 static db_status_t load_hierarchy(mx_engine_t *e, mx_hier_t *h);
+typedef struct params {
+    db_value_t *values;
+    size_t count, cap;
+} params_t;
+static db_status_t space_condition(mx_engine_t *e, db_sql_text_t *b, params_t *p, const mx_space_t *sp, int raw);
 
 /* ---- Errors ------------------------------------------------------------- */
 
@@ -970,7 +988,20 @@ static db_status_t load_hierarchy(mx_engine_t *e, mx_hier_t *h)
     L.h = h;
     L.count = 0;
     sprintf(what, "members of [%.60s].[%.60s]: ", h->dim->name, h->name);
-    status = run_sql(e, &b, NULL, 0, member_row, &L, what);
+    {
+        /* A subselect's space of this dimension: only its rows' members. */
+        const mx_space_t *sp;
+        params_t p;
+        size_t tests;
+        memset(&p, 0, sizeof(p));
+        status = DB_OK;
+        for (sp = e->spaces, tests = 0; status == DB_OK && sp; sp = sp->next) {
+            if (e->hiers[sp->hier].dim != h->dim) continue;
+            db_sql_put(&b, tests++ ? " AND " : " WHERE ");
+            status = space_condition(e, &b, &p, sp, 1);
+        }
+        if (status == DB_OK) status = run_sql(e, &b, p.values, p.count, member_row, &L, what);
+    }
     db_free(e->db, b.data);
     if (status != DB_OK) return status;
     sort_members(&h->all);
@@ -1777,10 +1808,7 @@ typedef struct group {
     size_t *column_of;             /* A measure's column among the values read. */
 } group_t;
 
-typedef struct params {
-    db_value_t *values;
-    size_t count, cap;
-} params_t;
+
 
 static db_status_t param(mx_engine_t *e, params_t *p, const db_value_t *v)
 {
@@ -1832,6 +1860,40 @@ static void level_column(mx_engine_t *e, db_sql_text_t *b, const mx_hier_t *h, s
                 (unsigned long)level);
         db_sql_put(b, name);
     } else put_expr(b, h->def->levels[level - 1].key);
+}
+
+/* A space's paths as one test: their levels' joined columns, or (raw) the
+ * levels' expressions over the dimension's own table, against the keys. */
+static db_status_t space_condition(mx_engine_t *e, db_sql_text_t *b, params_t *p, const mx_space_t *sp, int raw)
+{
+    const mx_hier_t *h;
+    size_t i, l;
+    db_status_t status;
+    h = &e->hiers[sp->hier];
+    db_sql_put(b, sp->count ? "(" : "(FALSE");
+    for (i = 0; i < sp->count; i++) {
+        db_sql_put(b, i ? " OR (" : "(");
+        if (!sp->depths[i]) db_sql_put(b, "TRUE");
+        for (l = 1; l <= sp->depths[i]; l++) {
+            const db_value_t *k;
+            k = &sp->keys[i * MDX_MAX_LEVELS + l - 1];
+            if (l > 1) db_sql_put(b, " AND ");
+            if (raw) {
+                db_sql_put(b, "(");
+                put_expr(b, h->def->levels[l - 1].key);
+                db_sql_put(b, ")");
+            } else level_column(e, b, h, l);
+            if (k->type == DB_NULL) db_sql_put(b, " IS NULL");
+            else {
+                db_sql_put(b, " = ?");
+                status = param(e, p, k);
+                if (status != DB_OK) return status;
+            }
+        }
+        db_sql_put(b, ")");
+    }
+    db_sql_put(b, ")");
+    return DB_OK;
 }
 
 /* m's key path: one test per level, its keys as parameters. */
@@ -2104,6 +2166,10 @@ static db_status_t put_joins(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_m
         if (m->kind == MK_AGG) aggregate_dims(m, dims, 0);
         else if (m->kind != MK_ALL || grouped[h]) dims[e->hiers[h].dim->index] = 1;
     }
+    {
+        const mx_space_t *sp;
+        for (sp = e->spaces; sp; sp = sp->next) dims[e->hiers[sp->hier].dim->index] = 1;
+    }
     db_sql_put(b, " FROM ");
     db_sql_put(b, e->cube->fact);
     db_sql_put(b, " AS \"mdx$f\"");
@@ -2163,6 +2229,15 @@ static db_status_t put_joins(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_m
             db_sql_put(b, ")");
         }
         if (status != DB_OK) return status;
+    }
+    {
+        /* Every subselect's space: the facts inside it alone. */
+        const mx_space_t *sp;
+        for (sp = e->spaces; sp; sp = sp->next) {
+            db_sql_put(b, (*filters)++ ? " AND " : " WHERE ");
+            status = space_condition(e, b, p, sp, 0);
+            if (status != DB_OK) return status;
+        }
     }
     return DB_OK;
 }
@@ -5604,45 +5679,158 @@ static void finish(mx_engine_t *e)
     db_free(e->db, e->log.data);
 }
 
-db_status_t mdx_run(db_stmt_t *s, mdx_query_t *q)
+static mx_engine_t *engine_new(db_stmt_t *s, mdx_query_t *q, mx_space_t *spaces)
 {
     mx_engine_t *e;
-    pass_result_t r;
-    db_status_t status;
-    size_t i;
     e = (mx_engine_t *)db_calloc(s->db, 1, sizeof(*e));
-    if (!e) return db_alloc_error(s->db);
+    if (!e) return NULL;
     e->db = s->db;
     e->stmt = s;
     e->q = q;
     e->cube = q->cube;
+    e->spaces = spaces;
     mdx_pool_init(&e->pool, s->db);
     mdx_pool_init(&e->pass, s->db);
     e->log.db = s->db;
+    return e;
+}
+
+/* Passes until every cell is read: the last one's axes and grid in r. */
+static db_status_t passes(mx_engine_t *e, pass_result_t *r)
+{
+    size_t i;
+    db_status_t status;
     status = setup(e);
     if (status == DB_OK) status = define_members(e);
     while (status == DB_OK) {
-        if (e->passes == MAX_PASSES) {
-            status = db_fail_state(e->db, "54000", DB_LIMIT, 0, "an MDX query needed too many passes");
-            break;
-        }
+        if (e->passes == MAX_PASSES)
+            return db_fail_state(e->db, "54000", DB_LIMIT, 0, "an MDX query needed too many passes");
         e->passes++;
         mdx_pool_free(&e->pass);
-        mdx_pool_init(&e->pass, s->db);
-        for (i = 0; i < q->with_count; i++) e->with_state[i] = 0;
+        mdx_pool_init(&e->pass, e->db);
+        for (i = 0; i < e->q->with_count; i++) e->with_state[i] = 0;
         e->missing = 0;
         e->iter_count = 0;
         e->depth = 0;
-        status = run_pass(e, &r);
-        if (status != DB_OK) break;
-        if (!e->missing) {
-            status = q->drillthrough ? drill(e, &r) : q->explain ? explain(e) : build(e, &r);
-            break;
-        }
+        status = run_pass(e, r);
+        if (status != DB_OK || !e->missing) break;
         status = read_pending(e);
     }
+    return status;
+}
+
+/* A subselect's axes, read in the space of the subselects inside it: the
+ * members of each hierarchy they hold (the tuples NON EMPTY keeps) become
+ * a space. An axis that holds a hierarchy's All leaves it whole. The
+ * subselect's WHERE is its axes' context only. */
+static db_status_t sub_spaces(db_stmt_t *s, mdx_query_t *q, mdx_query_t *sub, mdx_pool_t *pool, mx_space_t **spaces)
+{
+    mdx_query_t pseudo;
+    mx_engine_t *e;
+    pass_result_t r;
+    mx_space_t *mine[MDX_MAX_HIERARCHIES];
+    size_t counts[MDX_MAX_HIERARCHIES], k, t, j, l;
+    int whole[MDX_MAX_HIERARCHIES];
+    db_status_t status;
+    if (sub->sub) {
+        status = sub_spaces(s, q, sub->sub, pool, spaces);
+        if (status != DB_OK) return status;
+    }
+    pseudo = *q;
+    memcpy(pseudo.axes, sub->axes, sizeof(pseudo.axes));
+    pseudo.axis_count = sub->axis_count;
+    pseudo.slicer = sub->slicer;
+    pseudo.drillthrough = 0;
+    pseudo.explain = 0;
+    pseudo.returns = NULL;
+    pseudo.return_count = 0;
+    pseudo.max_rows = 0;
+    pseudo.sub = NULL;
+    e = engine_new(s, &pseudo, *spaces);
+    if (!e) return db_alloc_error(s->db);
+    status = passes(e, &r);
+    memset(counts, 0, sizeof(counts));
+    memset(whole, 0, sizeof(whole));
+    memset(mine, 0, sizeof(mine));
+    for (k = 0; status == DB_OK && k < pseudo.axis_count; k++)
+        for (t = 0; status == DB_OK && t < r.kept_count[k]; t++)
+            for (j = 0; j < r.axes[k]->arity; j++) {
+                mx_member_t *m;
+                m = TUPLE(r.axes[k], r.kept[k][t])[j];
+                if (!m->hier->index) continue;
+                if (m->kind == MK_ALL) whole[m->hier->index] = 1;
+                else if (m->kind != MK_REAL) {
+                    status = db_fail_state(e->db, "42804", DB_TYPE, pseudo.axes[k].at,
+                                           "a subselect's axes hold the cube's own members");
+                    break;
+                } else counts[m->hier->index]++;
+            }
+    for (k = 1; status == DB_OK && k < e->hier_count; k++) {
+        if (!counts[k] || whole[k]) continue;
+        mine[k] = (mx_space_t *)mdx_alloc(pool, sizeof(mx_space_t));
+        if (!mine[k]) { status = memory(e); break; }
+        memset(mine[k], 0, sizeof(mx_space_t));
+        mine[k]->hier = k;
+        mine[k]->depths = (size_t *)mdx_alloc(pool, counts[k] * sizeof(size_t));
+        mine[k]->keys = (db_value_t *)mdx_alloc(pool, counts[k] * MDX_MAX_LEVELS * sizeof(db_value_t));
+        if (!mine[k]->depths || !mine[k]->keys) { status = memory(e); break; }
+    }
+    for (k = 0; status == DB_OK && k < pseudo.axis_count; k++)
+        for (t = 0; status == DB_OK && t < r.kept_count[k]; t++)
+            for (j = 0; status == DB_OK && j < r.axes[k]->arity; j++) {
+                mx_member_t *m;
+                mx_space_t *sp;
+                m = TUPLE(r.axes[k], r.kept[k][t])[j];
+                sp = mine[m->hier->index];
+                if (!sp || m->kind != MK_REAL) continue;
+                for (l = 1; status == DB_OK && l <= m->depth; l++) {
+                    db_value_t *out;
+                    out = &sp->keys[sp->count * MDX_MAX_LEVELS + l - 1];
+                    *out = ancestor_at(m, l)->key;
+                    if (db_is_string(out->type)) {
+                        char *copy;
+                        copy = mdx_copy(pool, out->u.basic.text.data, out->u.basic.text.size);
+                        if (!copy) status = memory(e);
+                        else out->u.basic.text.data = copy;
+                    }
+                }
+                sp->depths[sp->count++] = m->depth;
+            }
+    for (k = 1; status == DB_OK && k < e->hier_count; k++)
+        if (mine[k]) {
+            mine[k]->next = *spaces;
+            *spaces = mine[k];
+        }
     if (e->log.failed && status == DB_OK) status = db_alloc_error(e->db);
     finish(e);
     db_free(s->db, e);
+    return status;
+}
+
+db_status_t mdx_run(db_stmt_t *s, mdx_query_t *q)
+{
+    mx_engine_t *e;
+    pass_result_t r;
+    mdx_pool_t space_pool;
+    mx_space_t *spaces;
+    db_status_t status;
+    mdx_pool_init(&space_pool, s->db);
+    spaces = NULL;
+    status = q->sub ? sub_spaces(s, q, q->sub, &space_pool, &spaces) : DB_OK;
+    if (status != DB_OK) {
+        mdx_pool_free(&space_pool);
+        return status;
+    }
+    e = engine_new(s, q, spaces);
+    if (!e) {
+        mdx_pool_free(&space_pool);
+        return db_alloc_error(s->db);
+    }
+    status = passes(e, &r);
+    if (status == DB_OK) status = q->drillthrough ? drill(e, &r) : q->explain ? explain(e) : build(e, &r);
+    if (e->log.failed && status == DB_OK) status = db_alloc_error(e->db);
+    finish(e);
+    db_free(s->db, e);
+    mdx_pool_free(&space_pool);
     return status;
 }

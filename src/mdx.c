@@ -1673,6 +1673,45 @@ db_status_t db_mdx_session(db_stmt_t *s)
     return status;
 }
 
+/* FROM ( SELECT axes FROM cube-or-subselect [WHERE slicer] ): a
+ * subselect, whose axes' members become the space the query reads. */
+static int subselect(parser_t *p, mdx_query_t *owner, mdx_seg_t **cube, size_t *cube_count, size_t *cube_at)
+{
+    mdx_query_t *sub;
+    if (++p->depth > MAX_NESTING) {
+        mdx_syntax(&p->lex, "subselects nest too deeply");
+        return 0;
+    }
+    mdx_next(&p->lex);
+    if (!mdx_take(&p->lex, "select")) {
+        mdx_syntax(&p->lex, "expected SELECT in the subselect");
+        return 0;
+    }
+    sub = (mdx_query_t *)mdx_alloc(p->pool, sizeof(*sub));
+    if (!sub) {
+        p->lex.status = p->db->error.code;
+        return 0;
+    }
+    memset(sub, 0, sizeof(*sub));
+    if (!axes(p, sub)) return 0;
+    if (!mdx_take(&p->lex, "from")) {
+        mdx_syntax(&p->lex, "expected FROM");
+        return 0;
+    }
+    *cube_at = p->lex.start;
+    if (p->lex.token == MT_LPAREN) {
+        if (!subselect(p, sub, cube, cube_count, cube_at)) return 0;
+    } else if (!path(p, cube, cube_count)) return 0;
+    if (mdx_take(&p->lex, "where")) {
+        sub->slicer = expression(p);
+        if (!sub->slicer) return 0;
+    }
+    if (!expect(p, MT_RPAREN, "expected ) after the subselect")) return 0;
+    p->depth--;
+    owner->sub = sub;
+    return 1;
+}
+
 static db_status_t finish(parser_t *p, mdx_query_t *q, db_status_t status)
 {
     if (status != DB_OK) {
@@ -1725,9 +1764,9 @@ db_status_t mdx_parse_query(db_t *db, const char *text, size_t size, mdx_query_t
     if (!axes(&p, q)) return finish(&p, q, p.lex.status);
     if (!mdx_take(&p.lex, "from")) return finish(&p, q, mdx_syntax(&p.lex, "expected FROM"));
     cube_at = p.lex.start;
-    if (p.lex.token == MT_LPAREN)
-        return finish(&p, q, mdx_syntax(&p.lex, "subselects in FROM are not supported; use WHERE"));
-    if (!path(&p, &cube, &cube_count)) return finish(&p, q, p.lex.status);
+    if (p.lex.token == MT_LPAREN) {
+        if (!subselect(&p, q, &cube, &cube_count, &cube_at)) return finish(&p, q, p.lex.status);
+    } else if (!path(&p, &cube, &cube_count)) return finish(&p, q, p.lex.status);
     if (cube_count != 1 || cube[0].key) {
         p.lex.start = cube_at;
         return finish(&p, q, mdx_syntax(&p.lex, "expected a cube's name"));
@@ -1866,6 +1905,11 @@ static int mdx_select(scan_t *s)
     if (scan_word(s, "non") || s->kind == '{') return 1;
     if (scan_word(s, "from")) {
         scan_next(s);
+        if (s->kind == '(') {
+            /* SELECT FROM (SELECT ...): MDX when the subselect is. */
+            scan_next(s);
+            return scan_word(s, "select") && mdx_select(s);
+        }
         return s->kind == '[';
     }
     depth = 0;

@@ -226,6 +226,7 @@ typedef struct mdx_query {
     mdx_node_t **returns;          /* DRILLTHROUGH RETURN: levels and measures. */
     size_t return_count;
     size_t cube_withs;             /* withs[0..cube_withs): the cube's CALCULATED MEASUREs. */
+    struct mdx_query *sub;         /* FROM (SELECT ...): the subselect whose axes are the cube's space. */
 } mdx_query_t;
 
 /* Parse text as an MDX query against the cube it names. */
