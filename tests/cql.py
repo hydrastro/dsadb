@@ -466,8 +466,14 @@ def run_refusals(db):
     raises(lambda: db.execute("DELETE FROM r WHERE a = 1"), "partition key parts are missing: b")
     raises(lambda: db.execute("SELECT nope FROM r"), "undefined column name nope")
     raises(lambda: db.execute("SELECT * FROM nope"), "does not exist")
-    raises(lambda: db.execute("BEGIN BATCH INSERT INTO r (a, b, c) VALUES (?, 1, 1) APPLY BATCH"),
-           "bind markers in a BATCH")
+    # Bind markers in a BATCH's text, positional, named and IN ?.
+    db.execute("BEGIN BATCH INSERT INTO r (a, b, c, d) VALUES (?, 1, ?, ?); "
+               "INSERT INTO r (a, b, c, d) VALUES (:x, 1, 2, 'm') APPLY BATCH", (70, 1, "q", 71))
+    check(sorted(db.execute("SELECT a, c, d FROM r WHERE a IN (70, 71) AND b = 1")) == [(70, 1, "q"), (71, 2, "m")],
+          "markers in a batch")
+    db.execute("BEGIN BATCH DELETE FROM r WHERE a IN ? AND b = 1 AND c = ? APPLY BATCH", ([70, 71], 1))
+    check(db.execute("SELECT a FROM r WHERE a IN (70, 71) AND b = 1") == [(71,)], "IN ? in a batch")
+    db.execute("DELETE FROM r WHERE a = 71 AND b = 1 AND c = 2")
     raises(lambda: db.execute("INSERT INTO r (a, b, c) VALUES (1, 1, 1) USING TTL 10"), "TTL is not supported")
     raises(lambda: db.execute("CREATE TABLE bad (a int PRIMARY KEY, n counter, x int)"), "cannot mix counter")
     raises(lambda: db.execute("CREATE TABLE bad (a int PRIMARY KEY, x int static)"), "static columns")

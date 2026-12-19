@@ -1443,6 +1443,12 @@ def driver(port, auth=None):
         session.execute(batch)
         feed = [r.v for r in session.execute("SELECT v FROM feed WHERE k = 1")]
         check(feed, ["v4", "v3", "v2", "v1", "v0"], "newest first")
+        # A BEGIN BATCH text prepared with markers: its parameters, in order.
+        texts = session.prepare("BEGIN BATCH INSERT INTO feed (k, at, v) VALUES (?, now(), ?); "
+                                "INSERT INTO feed (k, at, v) VALUES (?, now(), ?) APPLY BATCH")
+        session.execute(texts, (2, "x", 2, "y"))
+        check(sorted(r.v for r in session.execute("SELECT v FROM feed WHERE k = 2")), ["x", "y"],
+              "a prepared batch text")
         # Every type the driver binds and reads back, prepared and by name.
         session.execute("CREATE TABLE IF NOT EXISTS kinds (id int PRIMARY KEY, b boolean, i bigint, d double, "
                         "t timestamp, bl blob, l list<int>, m map<text, int>, s smallint, ti tinyint, "

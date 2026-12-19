@@ -1207,7 +1207,6 @@ static void term(cql_t *c, const col_t *target)
         char named[64];
         if (t->kind == K_NAMED) marker_name(c, t, named);
         c->at++;
-        if (c->in_batch) { unsupported(c, "bind markers in a BATCH are not supported"); return; }
         if (target && target->sql[0]) {
             put(c, target->kind == 's' ? "SET(CAST(" : target->kind == 'm' ? "cql_map(CAST(" : "CAST(");
             put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
@@ -1953,7 +1952,6 @@ static void relation(cql_t *c, rel_t *r)
         if (cur(c)->kind == K_MARK) {
             r->kind = R_IN_MARK;
             c->at++;
-            if (c->in_batch) unsupported(c, "bind markers in a BATCH are not supported");
             put_ident(c, r->col->name);
             put(c, " = ANY (CAST(");
             {

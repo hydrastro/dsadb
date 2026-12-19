@@ -1333,8 +1333,6 @@ static db_status_t bind_block(db_stmt_t *s, const char *text, char **out)
             db_sql_put(&b, "CAST(");
             status = db_sql_literal(s->db, &b, &c, &p->value);
             db_sql_put(&b, " AS DOUBLE PRECISION)");
-        } else if (db_is_collection(c.type)) {
-            status = db_fail_state(s->db, "0A000", DB_UNSUPPORTED, 0, "a block takes no array or multiset parameter");
         } else status = db_sql_literal(s->db, &b, &c, &p->value);
     }
     if (status == DB_OK) db_sql_put(&b, text + from);

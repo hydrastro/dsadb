@@ -118,8 +118,8 @@ Not supported, with an error that says so: TTLs (`USING TTL` other than
 user types, durations, vectors, `frozen` collections nested in
 collections, indexes on collections, materialized views, user-defined
 functions and aggregates, roles, `SELECT JSON` of the system tables,
-`WRITETIME` and `TTL`, and bind markers inside a `BEGIN BATCH` text (a
-protocol `BATCH` binds each of its statements' markers). A `double` or
+and `WRITETIME` and `TTL`. Bind markers in a `BEGIN BATCH` text are the
+batch's parameters, in order, as in a protocol `BATCH`. A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
 infinities. A `decimal` keeps 38 digits, 18 of them after the point; a
 `time` keeps microseconds.
