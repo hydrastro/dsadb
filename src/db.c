@@ -279,6 +279,7 @@ db_status_t db_close(db_t *db)
     db_config_t config;
     int unsynced;
     if (db == NULL) return DB_ERROR;
+    db_ivm_free(db);
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     if (db->vector_indexes) return db_fail(db, DB_BUSY, 0, "free vector projections before closing");
     if (db->writer) db_paged_undo(db, 0);
@@ -1045,6 +1046,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     status = db_parse(stmt, sql, size);
     if (status == DB_OK) status = db_matview_guard(stmt);
     if (status == DB_OK) status = db_ledger_guard(stmt);
+    if (status == DB_OK) status = db_ivm_guard(stmt);
     if (status == DB_OK && db->writer && !db_paged_allowed(stmt))
         status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
     if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
@@ -1078,6 +1080,7 @@ db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *sco
     status = db_parse(stmt, sql, strlen(sql));
     if (status == DB_OK) status = db_matview_guard(stmt);
     if (status == DB_OK) status = db_ledger_guard(stmt);
+    if (status == DB_OK) status = db_ivm_guard(stmt);
     /* A procedure reads a paged database; it cannot change it. */
     if (status == DB_OK && db->read_store && ((stmt->kind != ST_SELECT && stmt->kind != ST_CALL) || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
@@ -6684,13 +6687,29 @@ static db_status_t execute_write(db_stmt_t *stmt)
      * a MERGE, a trigger or a foreign key's action. */
     ledger = db_ledger_present(db) && (stmt->kind == ST_MERGE || db->has_triggers || db->foreign_keys ||
                                        !stmt->table || db_is_ledger(db, stmt->table));
-    if (!db->has_assertions && !ledger) return execute_changes(stmt);
+    /* Incremental views are kept inside the statement's transaction. */
+    if (!db->has_assertions && !ledger && !db_ivm_present(db)) return execute_changes(stmt);
     implicit = begin_implicit(db);
     mark = ds_vec_size(&db->journal);
     status = execute_changes(stmt);
     if (status == DB_OK && ledger) status = db_ledger_check(db, mark);
     if (status == DB_OK && db->has_assertions) status = db_check_assertions(db, mark, 0, NULL);
     return end_implicit(db, implicit, mark, status);
+}
+
+/* The statement's changes, then the incremental views that read what
+ * they changed (incremental.c), before any AFTER trigger. */
+static db_status_t write_kept(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    size_t mark;
+    db = stmt->db;
+    if (!db_ivm_present(db) || !db->transaction) return write_changes(stmt);
+    mark = ds_vec_size(&db->journal);
+    status = write_changes(stmt);
+    if (status == DB_OK) status = db_ivm_maintain(db, mark);
+    return status;
 }
 
 static db_status_t execute_changes(db_stmt_t *stmt)
@@ -6734,12 +6753,12 @@ static db_status_t execute_changes(db_stmt_t *stmt)
         if (status == DB_OK && stmt->drop_behavior) status = drop_dependents(stmt, mark);
         return end_implicit(db, implicit, mark, status);
     }
-    if (!db_triggers_possible(stmt)) return write_changes(stmt);
+    if (!db_triggers_possible(stmt)) return write_kept(stmt);
     status = db_trigger_begin(stmt);
     if (status != DB_OK) return status;
     if (!db_trigger_relevant(stmt)) {
         db_trigger_finish(stmt);
-        return write_changes(stmt);
+        return write_kept(stmt);
     }
     if (db->trigger_depth >= DB_MAX_TRIGGER_DEPTH) {
         db_trigger_finish(stmt);
@@ -6750,6 +6769,7 @@ static db_status_t execute_changes(db_stmt_t *stmt)
     db->trigger_depth++;
     status = db_trigger_statement(stmt, 1);
     if (status == DB_OK) status = write_changes(stmt);
+    if (status == DB_OK && db_ivm_present(db)) status = db_ivm_maintain(db, mark);
     if (status == DB_OK) status = db_trigger_after(stmt, mark);
     db->trigger_depth--;
     db_trigger_finish(stmt);
@@ -9920,7 +9940,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
         stmt->fast_insert_version = t->version;
     }
     if (stmt->fast_insert != 1 || db->has_triggers || db->has_assertions || db->trigger_depth ||
-        (db->live && (db->uncertain || db->read_store)))
+        (db->live && (db->uncertain || db->read_store)) || db_ivm_reads(db, t))
         return DB_DONE;
     /* The table as it is now: constraints and indexes come and go. */
     if (t->disk || t->detached || t->on_commit_delete || t->identity || t->sequence || t->view_text || t->info ||

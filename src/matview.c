@@ -240,6 +240,24 @@ static db_status_t ensure_hidden(db_t *db)
                NULL, NULL);
 }
 
+db_status_t db_matview_record(db_t *db, const char *key, const char *query)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    status = ensure_hidden(db);
+    if (status != DB_OK) return status;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "INSERT INTO " HIDDEN_MATVIEWS " VALUES (");
+    db_sql_quoted(&b, key, '\'');
+    db_sql_put(&b, ", ");
+    db_sql_quoted(&b, query, '\'');
+    db_sql_put(&b, ")");
+    status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+
 static db_status_t create(db_stmt_t *s)
 {
     db_t *db;
@@ -250,6 +268,7 @@ static db_status_t create(db_stmt_t *s)
     db = s->db;
     key = s->table_name;
     if (s->if_not_exists && ds_rh_map_contains(&db->catalog, &key)) return DB_OK;
+    if (s->matview_action == 4) return db_ivm_create(s);
     memset(&b, 0, sizeof(b));
     b.db = db;
     db_sql_put(&b, "CREATE TABLE ");
@@ -265,15 +284,7 @@ static db_status_t create(db_stmt_t *s)
     db_scope_enter(db, &scope, key);
     status = db_sql_run_text(db, &b, 0, NULL, NULL);
     db_scope_leave(db, &scope);
-    if (status == DB_OK) status = ensure_hidden(db);
-    if (status == DB_OK) {
-        db_sql_put(&b, "INSERT INTO " HIDDEN_MATVIEWS " VALUES (");
-        db_sql_quoted(&b, key, '\'');
-        db_sql_put(&b, ", ");
-        db_sql_quoted(&b, s->cursor_query, '\'');
-        db_sql_put(&b, ")");
-        status = db_sql_run_text(db, &b, 1, NULL, NULL);
-    }
+    if (status == DB_OK) status = db_matview_record(db, key, s->cursor_query);
     db_free(db, b.data);
     return status;
 }
@@ -294,6 +305,10 @@ static db_status_t refresh(db_stmt_t *s)
         return ds_rh_map_contains(&db->catalog, &key) ?
                db_fail_state(db, "42809", DB_TYPE, 0, "not a materialized view") :
                db_fail(db, DB_NOT_FOUND, 0, "unknown table");
+    }
+    if (db_is_incremental(db, s->table_name)) {
+        db_free(db, d.query);
+        return db_ivm_refresh(db, s->table_name, s->no_data);
     }
     memset(&b, 0, sizeof(b));
     b.db = db;
@@ -349,6 +364,7 @@ static db_status_t drop(db_stmt_t *s)
         db_sql_quoted(&b, s->table_name, '\'');
         status = db_sql_run_text(db, &b, 1, NULL, NULL);
     }
+    if (status == DB_OK) status = db_ivm_forget(db, s->table_name, 0);
     db_free(db, b.data);
     return status;
 }
@@ -356,7 +372,7 @@ static db_status_t drop(db_stmt_t *s)
 db_status_t db_matview(db_stmt_t *s)
 {
     switch (s->matview_action) {
-    case 1: return create(s);
+    case 1: case 4: return create(s);
     case 2: return refresh(s);
     default: return drop(s);
     }
@@ -387,5 +403,6 @@ db_status_t db_matview_forget_schema(db_t *db, const char *schema_key)
     db_sql_quoted(&b, prefix, '\'');
     status = db_sql_run_text(db, &b, 1, NULL, NULL);
     db_free(db, b.data);
+    if (status == DB_OK) status = db_ivm_forget(db, prefix, 1);
     return status;
 }

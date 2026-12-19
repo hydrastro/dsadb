@@ -1247,6 +1247,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
         if ((*found)->temporary && s->db->defining)
             return db_fail(s->db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
         *out = *found;
+        /* An incremental view's query reads a table's changed rows. */
+        if (s->db->ivm_shadows && s->kind == ST_SELECT) *out = db_ivm_shadow(s->db, *out);
     }
     (*out)->plan_refs++;
     *width = ds_vec_size(&(*out)->columns);

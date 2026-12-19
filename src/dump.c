@@ -579,6 +579,7 @@ static void definition(dump_t *d, const object_t *o)
 {
     db_table_t *t;
     char key[80];
+    int incremental;
     t = o->t;
     switch (o->kind) {
     case OBJ_DOMAIN:
@@ -626,10 +627,14 @@ static void definition(dump_t *d, const object_t *o)
         put(d, t->view_text);
         break;
     default:
-        put(d, "CREATE MATERIALIZED VIEW ");
+        /* An incremental view is kept from the REFRESH at the end, not
+         * while the rows go in. */
+        incremental = db_is_incremental(d->db, o->key);
+        put(d, incremental ? "CREATE INCREMENTAL MATERIALIZED VIEW " : "CREATE MATERIALIZED VIEW ");
         put_key(d, o->key);
         put(d, " AS ");
         put(d, o->text ? o->text : "");
+        if (incremental) put(d, " WITH NO DATA");
         break;
     }
     put(d, ";\n");

@@ -23361,6 +23361,12 @@ static void parse_statement(parser_t *pp)
         else if (take_keyword(&p, "materialized")) {
             expect_keyword(&p, "view");
             if (p.status == DB_OK) matview_statement(&p, 1);
+        } else if (keyword(&p, "incremental") && followed_by(&p, TK_END, "materialized")) {
+            advance(&p);
+            advance(&p);
+            expect_keyword(&p, "view");
+            if (p.status == DB_OK) matview_statement(&p, 1);
+            stmt->matview_action = 4;
         }
         else if (take_keyword(&p, "schema") || take_keyword(&p, "database")) create_schema(&p);
         else if (take_keyword(&p, "role")) role_statement(&p, 0);

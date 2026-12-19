@@ -32,7 +32,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. DataStax's Python driver and cqlsh are checked against it. | TTLs and `WRITETIME`. Write-optimized storage is its own task (W03). |
-| OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. | Incrementally maintained aggregates (A04). |
+| OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates, DISTINCT and joined rows from each statement's changes. | Cubes answered from incremental views; outer joins and HAVING in them (A04). |
 | Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design (V01). The temporary projection is not a persistent ANN index. |
 | Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
@@ -252,14 +252,12 @@ indexes need their own transaction, recovery and policy contract.
 
 ### Query engine and analytics
 
-- **Incremental materialized views (A04, X04).** `REFRESH` runs a view's
-  query again. Maintain a view from each commit's changes instead,
-  recomputing only the groups a change cannot adjust (MIN and MAX after
-  a delete), and keep cubes' aggregates the same way. Check every view
-  against a full `REFRESH` after random writes, deletes and rollbacks.
-- **Continuous aggregates (A05).** `DATE_BIN`, `TIME_BUCKET` and gap
-  filling (`LOCF`, `INTERPOLATE`) are done; aggregates of time buckets
-  kept up to date by incremental views (A04) remain.
+- **Incremental materialized views (A04, X04).** [Incremental views](sql.md#incremental-materialized-views)
+  are kept by each statement from the rows it changed, recomputing only
+  the groups a change cannot adjust, and over time buckets they are
+  continuous aggregates (A05). Remaining: cubes' aggregates kept the
+  same way, outer joins, self-joins and HAVING in the query, and
+  maintenance deferred to COMMIT for bulk loads.
 - **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
   column mirrors that hold decimals and join a fact to its dimensions
   would answer them at the speed of the mirrors' single-table aggregates.

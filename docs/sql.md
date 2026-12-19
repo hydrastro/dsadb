@@ -2,7 +2,7 @@
 
 The SQL dsadb runs: most of SQL:2023's relational language. PostgreSQL's and MySQL's dialects are in [compatibility.md](compatibility.md).
 
-**On this page:** [SQL at a glance](#sql-at-a-glance) · [Character and numeric columns](#character-and-numeric-columns) · [Defaults, averages and scalar functions](#defaults-averages-and-scalar-functions) · [Dates, times and timestamps](#dates-times-and-timestamps) · [Bitwise SQL](#bitwise-sql) · [Generating rows and dates](#generating-rows-and-dates) · [Selecting, grouping and sorting projected columns](#selecting-grouping-and-sorting-projected-columns) · [Querying for matches and missing matches](#querying-for-matches-and-missing-matches) · [Grouping by a primary key](#grouping-by-a-primary-key) · [Create a table from a query](#create-a-table-from-a-query) · [Named queries and derived tables](#named-queries-and-derived-tables) · [Subqueries in expressions](#subqueries-in-expressions) · [Combine query results](#combine-query-results) · [Window functions](#window-functions) · [Comma-separated FROM lists](#comma-separated-from-lists) · [Recursive queries](#recursive-queries) · [Approximate numbers](#approximate-numbers) · [CHECK constraints](#check-constraints) · [RETURNING](#returning) · [Correlated subqueries](#correlated-subqueries) · [Generated primary keys and ANY_VALUE](#generated-primary-keys-and-any_value) · [Grouping sets](#grouping-sets) · [Views](#views) · [Storage policies](#storage-policies) · [Changing columns](#changing-columns) · [UNIQUE constraints](#unique-constraints) · [MERGE](#merge) · [SQL:2023 literals](#sql2023-literals) · [Regression and correlation](#regression-and-correlation) · [Ordered aggregates](#ordered-aggregates) · [approx_count_distinct: HyperLogLog from DSA](#approx_count_distinct-hyperloglog-from-dsa) · [LATERAL](#lateral) · [Sequences and identity columns](#sequences-and-identity-columns) · [Generated columns](#generated-columns) · [SIMILAR TO and more string functions](#similar-to-and-more-string-functions) · [Foreign keys](#foreign-keys) · [Changing constraints](#changing-constraints) · [Row membership, column aliases and transaction modes](#row-membership-column-aliases-and-transaction-modes) · [Deferred constraints](#deferred-constraints) · [Regular expressions](#regular-expressions) · [SEARCH and CYCLE in recursive queries](#search-and-cycle-in-recursive-queries) · [Sampling, percentages and CORRESPONDING](#sampling-percentages-and-corresponding) · [Unicode case mapping and trims](#unicode-case-mapping-and-trims) · [Intervals](#intervals) · [SQL-invoked functions](#sql-invoked-functions) · [Triggers](#triggers) · [OVERLAPS and UNIQUE predicates](#overlaps-and-unique-predicates) · [Row pattern recognition (MATCH_RECOGNIZE)](#row-pattern-recognition-match_recognize) · [Domains](#domains) · [The MATCH predicate](#the-match-predicate) · [Assertions](#assertions) · [Unicode normalization](#unicode-normalization) · [LIKE, chained transactions and session values](#like-chained-transactions-and-session-values) · [Data change delta tables](#data-change-delta-tables) · [Primary keys of any type, and upserts on any key](#primary-keys-of-any-type-and-upserts-on-any-key) · [Application-time periods and WITHOUT OVERLAPS](#application-time-periods-and-without-overlaps) · [UPDATE and DELETE FOR PORTION OF, and correlation names](#update-and-delete-for-portion-of-and-correlation-names) · [System-versioned tables](#system-versioned-tables) · [Ledger tables](#ledger-tables) · [DROP ... RESTRICT and CASCADE, DEFAULT in MERGE](#drop--restrict-and-cascade-default-in-merge) · [Extended CASE, row values, hypothetical set functions and more syntax](#extended-case-row-values-hypothetical-set-functions-and-more-syntax) · [SQLSTATE codes and hash grouping within the sort budget](#sqlstate-codes-and-hash-grouping-within-the-sort-budget) · [Temporary tables, column type changes, and faster paged probes](#temporary-tables-column-type-changes-and-faster-paged-probes) · [Binary strings and dynamic SQL](#binary-strings-and-dynamic-sql) · [Time zones](#time-zones) · [Cursors](#cursors) · [Session statements](#session-statements) · [Schemas](#schemas) · [Arrays and multisets](#arrays-and-multisets) · [Roles and privileges](#roles-and-privileges) · [Procedures and SQL/PSM](#procedures-and-sqlpsm) · [Functions with SQL/PSM bodies](#functions-with-sqlpsm-bodies) · [Conformance metadata](#conformance-metadata) · [Named arguments, schema and dynamic statements in procedures](#named-arguments-schema-and-dynamic-statements-in-procedures) · [Result sets from procedures](#result-sets-from-procedures) · [Modules](#modules) · [Subqueries in CHECK](#subqueries-in-check) · [Overloaded routines](#overloaded-routines) · [Table functions](#table-functions) · [COMMENT ON](#comment-on) · [Materialized views](#materialized-views) · [UUIDs](#uuids) · [Collations](#collations) · [Enumerated types](#enumerated-types) · [Vectors](#vectors) · [Full-text search](#full-text-search) · [Row-level security](#row-level-security) · [Foreign tables](#foreign-tables) · [Spatial functions](#spatial-functions) · [Partitioned tables](#partitioned-tables) · [Named time zones](#named-time-zones)
+**On this page:** [SQL at a glance](#sql-at-a-glance) · [Character and numeric columns](#character-and-numeric-columns) · [Defaults, averages and scalar functions](#defaults-averages-and-scalar-functions) · [Dates, times and timestamps](#dates-times-and-timestamps) · [Bitwise SQL](#bitwise-sql) · [Generating rows and dates](#generating-rows-and-dates) · [Selecting, grouping and sorting projected columns](#selecting-grouping-and-sorting-projected-columns) · [Querying for matches and missing matches](#querying-for-matches-and-missing-matches) · [Grouping by a primary key](#grouping-by-a-primary-key) · [Create a table from a query](#create-a-table-from-a-query) · [Named queries and derived tables](#named-queries-and-derived-tables) · [Subqueries in expressions](#subqueries-in-expressions) · [Combine query results](#combine-query-results) · [Window functions](#window-functions) · [Comma-separated FROM lists](#comma-separated-from-lists) · [Recursive queries](#recursive-queries) · [Approximate numbers](#approximate-numbers) · [CHECK constraints](#check-constraints) · [RETURNING](#returning) · [Correlated subqueries](#correlated-subqueries) · [Generated primary keys and ANY_VALUE](#generated-primary-keys-and-any_value) · [Grouping sets](#grouping-sets) · [Views](#views) · [Storage policies](#storage-policies) · [Changing columns](#changing-columns) · [UNIQUE constraints](#unique-constraints) · [MERGE](#merge) · [SQL:2023 literals](#sql2023-literals) · [Regression and correlation](#regression-and-correlation) · [Ordered aggregates](#ordered-aggregates) · [approx_count_distinct: HyperLogLog from DSA](#approx_count_distinct-hyperloglog-from-dsa) · [LATERAL](#lateral) · [Sequences and identity columns](#sequences-and-identity-columns) · [Generated columns](#generated-columns) · [SIMILAR TO and more string functions](#similar-to-and-more-string-functions) · [Foreign keys](#foreign-keys) · [Changing constraints](#changing-constraints) · [Row membership, column aliases and transaction modes](#row-membership-column-aliases-and-transaction-modes) · [Deferred constraints](#deferred-constraints) · [Regular expressions](#regular-expressions) · [SEARCH and CYCLE in recursive queries](#search-and-cycle-in-recursive-queries) · [Sampling, percentages and CORRESPONDING](#sampling-percentages-and-corresponding) · [Unicode case mapping and trims](#unicode-case-mapping-and-trims) · [Intervals](#intervals) · [SQL-invoked functions](#sql-invoked-functions) · [Triggers](#triggers) · [OVERLAPS and UNIQUE predicates](#overlaps-and-unique-predicates) · [Row pattern recognition (MATCH_RECOGNIZE)](#row-pattern-recognition-match_recognize) · [Domains](#domains) · [The MATCH predicate](#the-match-predicate) · [Assertions](#assertions) · [Unicode normalization](#unicode-normalization) · [LIKE, chained transactions and session values](#like-chained-transactions-and-session-values) · [Data change delta tables](#data-change-delta-tables) · [Primary keys of any type, and upserts on any key](#primary-keys-of-any-type-and-upserts-on-any-key) · [Application-time periods and WITHOUT OVERLAPS](#application-time-periods-and-without-overlaps) · [UPDATE and DELETE FOR PORTION OF, and correlation names](#update-and-delete-for-portion-of-and-correlation-names) · [System-versioned tables](#system-versioned-tables) · [Ledger tables](#ledger-tables) · [DROP ... RESTRICT and CASCADE, DEFAULT in MERGE](#drop--restrict-and-cascade-default-in-merge) · [Extended CASE, row values, hypothetical set functions and more syntax](#extended-case-row-values-hypothetical-set-functions-and-more-syntax) · [SQLSTATE codes and hash grouping within the sort budget](#sqlstate-codes-and-hash-grouping-within-the-sort-budget) · [Temporary tables, column type changes, and faster paged probes](#temporary-tables-column-type-changes-and-faster-paged-probes) · [Binary strings and dynamic SQL](#binary-strings-and-dynamic-sql) · [Time zones](#time-zones) · [Cursors](#cursors) · [Session statements](#session-statements) · [Schemas](#schemas) · [Arrays and multisets](#arrays-and-multisets) · [Roles and privileges](#roles-and-privileges) · [Procedures and SQL/PSM](#procedures-and-sqlpsm) · [Functions with SQL/PSM bodies](#functions-with-sqlpsm-bodies) · [Conformance metadata](#conformance-metadata) · [Named arguments, schema and dynamic statements in procedures](#named-arguments-schema-and-dynamic-statements-in-procedures) · [Result sets from procedures](#result-sets-from-procedures) · [Modules](#modules) · [Subqueries in CHECK](#subqueries-in-check) · [Overloaded routines](#overloaded-routines) · [Table functions](#table-functions) · [COMMENT ON](#comment-on) · [Materialized views](#materialized-views) · [Incremental materialized views](#incremental-materialized-views) · [UUIDs](#uuids) · [Collations](#collations) · [Enumerated types](#enumerated-types) · [Vectors](#vectors) · [Full-text search](#full-text-search) · [Row-level security](#row-level-security) · [Foreign tables](#foreign-tables) · [Spatial functions](#spatial-functions) · [Partitioned tables](#partitioned-tables) · [Named time zones](#named-time-zones)
 
 ## SQL at a glance
 
@@ -2911,8 +2911,78 @@ a transaction or as their own; the query is read in the view's schema
 and with the session's privileges each time. information_schema.tables
 lists the view as `MATERIALIZED VIEW`. The definition lives in a hidden
 table, so snapshots, live databases and readers keep it. Not done:
-incremental refresh, and dependencies (dropping a table the query reads
-leaves the rows; REFRESH then fails).
+dependencies (dropping a table the query reads leaves the rows; REFRESH
+then fails). [Incremental materialized views](#incremental-materialized-views)
+are kept without REFRESH.
+
+## Incremental materialized views
+
+```sql
+CREATE INCREMENTAL MATERIALIZED VIEW by_region AS
+  SELECT h.region, COUNT(*) AS n, SUM(s.amount) AS total, AVG(s.amount) AS mean,
+         MAX(s.amount) AS top
+  FROM sales s JOIN shops h ON s.shop = h.id
+  WHERE s.amount > 0 GROUP BY h.region;
+
+CREATE INCREMENTAL MATERIALIZED VIEW hourly AS
+  SELECT TIME_BUCKET(INTERVAL '1' HOUR, ts) AS hour, device, AVG(v) AS mean
+  FROM metrics GROUP BY 1, 2;
+```
+
+An incremental materialized view is kept current by every statement that
+changes a table it reads, from the rows that statement changed: a new
+sale adjusts its region's row without reading the other sales. The view
+changes inside the statement's own transaction, after the statement's
+cascades and before its AFTER triggers, so the rest of the transaction
+sees it as the tables are and a rollback undoes both. Otherwise it is a
+materialized view as above: read and indexed like a table, refreshed,
+dropped, and listed in information_schema. Time buckets make it a
+continuous aggregate, as `hourly` is.
+
+The query is one SELECT over tables or other materialized views, inner
+joined (`JOIN ... ON`, `USING`, `NATURAL`, or commas), each table once,
+with a WHERE and one of:
+
+- GROUP BY and aggregates, or aggregates of all its rows. `COUNT`,
+  `SUM` and `AVG` adjust to each change, and `MIN` and `MAX` to rows
+  added. A group that loses its `MIN` or `MAX`, or that has another
+  aggregate (`STRING_AGG`, `COUNT(DISTINCT x)`, an expression of
+  aggregates), runs the query again for that group alone. GROUP BY
+  takes expressions, positions and output names.
+- SELECT DISTINCT.
+- Rows, each kept with the ROW_IDs of the rows it was made from.
+
+It cannot have outer joins, self-joins, subqueries, set operations,
+WITH, HAVING, window functions, ORDER BY, LIMIT, DISTINCT ON, grouping
+sets, parameters, or functions whose value changes from one run to the
+next (`RANDOM()`, `CURRENT_TIMESTAMP`, sequences, the current user). It
+cannot read views or temporary, foreign or partitioned tables, tables
+with row-level security, or a paged database (0A000).
+
+Hidden columns after the view's own hold what adjusting needs: the
+GROUP BY values, the rows of each group and the counts and sums behind
+`SUM` and `AVG`. They have indexes of their own. `SELECT *`,
+information_schema and dumps leave them out. While the view exists, a
+table it reads keeps its name and columns: DROP TABLE, RENAME and
+column changes fail with 2BP01, as does dropping a materialized view
+that another one reads. TRUNCATE runs the view's query again. So does a
+statement whose cascades change more than three tables of one grouped
+view. `WITH NO DATA`, or `REFRESH ... WITH NO DATA`, leaves the view
+empty and unkept until the next REFRESH. Dumps create the views that
+way and refresh them once the rows are back. `SUM` and `AVG` of `DOUBLE
+PRECISION` add and subtract as rows come and go, so their last digits
+can differ from a fresh sum.
+
+Creating one requires owning the schema, as `CREATE TABLE` does. Its
+query reads with the owner's privileges. A session that may change the
+tables keeps the view without any privilege on the view itself.
+
+With a grouped view over 100,000 rows, a one-row insert takes about
+10 µs more than without one. A REFRESH takes about 4 ms.
+tests/incremental.py runs random inserts, updates, deletes, cascades,
+MERGE, upserts, triggers, savepoints and rollbacks against views of
+every kind, views over views among them. After every statement it
+compares each view with its query.
 
 ## UUIDs
 

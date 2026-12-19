@@ -679,6 +679,9 @@ typedef struct db_table {
     int ledger;
     const void *ledger_source;
     unsigned long ledger_serial;
+    /* An incremental materialized view reads it (incremental.c): its
+     * views' cache was built with this serial. */
+    unsigned long ivm_serial;
     char *name;
     ds_vec_t columns;
     size_t star_columns;           /* When set, * lists only the first ones (CONNECT BY's). */
@@ -2231,6 +2234,10 @@ struct db {
     void *progress_user;
     size_t progress_interval, progress_remaining;
     int matview_writes;            /* A materialized view's own statements are running. */
+    struct db_ivm *ivm;            /* Incremental views, as their tables' changes need them. */
+    struct db_table *ivm_hidden;   /* Their hidden table, looked up once per ddl_serial... */
+    unsigned long ivm_hidden_serial; /* ...this one plus one. */
+    struct db_ivm_shadows *ivm_shadows; /* Tables bound to their changed rows while preparing. */
     unsigned long random_state[4];  /* RANDOM() and UUIDs: xoshiro128**, 32-bit words. */
     int random_seeded;
     size_t sort_memory;
@@ -2543,7 +2550,7 @@ struct db_stmt {
     int auto_key;                  /* INSERT omits the INTEGER primary key. */
     int default_key;               /* VALUES writes DEFAULT into the INTEGER primary key. */
     int lock_any;                  /* LOCK TABLES or UNLOCK TABLES: outside a transaction too. */
-    int matview_action;            /* ST_MATVIEW: 1 CREATE, 2 REFRESH, 3 DROP. */
+    int matview_action;            /* ST_MATVIEW: 1 CREATE, 2 REFRESH, 3 DROP, 4 CREATE INCREMENTAL. */
     char *matview_columns;         /* CREATE MATERIALIZED VIEW name (columns): the list's text. */
     int comment_kind;              /* COMMENT ON: DB_COMMENT_TABLE, ... */
     int collation_action;          /* ST_COLLATION: 1 CREATE, 2 DROP. */
@@ -2949,6 +2956,21 @@ db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
  * SELECT *, INSERT without a column list, information_schema, SHOW
  * CREATE TABLE and dumps leave it out. */
 #define db_hidden_column(col) ((col)->name[0] == '.')
+
+/* Incremental materialized views (incremental.c): kept by every
+ * statement that changes the tables they read. */
+int db_ivm_present(db_t *db);
+int db_is_incremental(db_t *db, const char *key);
+db_status_t db_ivm_create(db_stmt_t *s);
+db_status_t db_ivm_refresh(db_t *db, const char *key, int no_data);
+db_status_t db_ivm_forget(db_t *db, const char *key, int schema);
+db_status_t db_ivm_maintain(db_t *db, size_t mark);
+int db_ivm_reads(db_t *db, db_table_t *t);
+db_status_t db_ivm_guard(db_stmt_t *s);
+db_table_t *db_ivm_shadow(db_t *db, db_table_t *t);
+void db_ivm_free(db_t *db);
+/* The hidden ".matviews" row of a new materialized view (matview.c). */
+db_status_t db_matview_record(db_t *db, const char *key, const char *query);
 /* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the
  * collection column col's type, packed in arena's text memory. */
 db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,

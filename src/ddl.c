@@ -197,6 +197,12 @@ static int include_index(const db_table_t *t, const size_t *columns, size_t coun
     return parts & (expression_index(t, columns, count) ? DB_DDL_EXPRESSION_INDEXES : DB_DDL_INDEXES);
 }
 
+/* An incremental view's own index (incremental.c): its CREATE makes it. */
+static int own_index(const char *name)
+{
+    return !strncmp(name, ".ivm ", 5);
+}
+
 /* CREATE INDEX rejects a CHECK's name but ALTER ADD CHECK allows an
  * existing index name. Emit a colliding CHECK after that ordinary
  * index, without changing either object's identity or namespace. */
@@ -528,7 +534,7 @@ indexes:
     /* After the table: ";\nCREATE INDEX ..." each; alone: "CREATE INDEX ...;\n". */
     for (i = 0; (parts & (DB_DDL_INDEXES | DB_DDL_EXPRESSION_INDEXES)) && i < ds_vec_size(&t->uniques); i++) {
         u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (!u->index || !include_index(t, u->columns, u->count, parts)) continue;
+        if (!u->index || own_index(u->name) || !include_index(t, u->columns, u->count, parts)) continue;
         db_sql_put(b, parts & DB_DDL_TABLE ? ";\nCREATE UNIQUE INDEX " : "CREATE UNIQUE INDEX ");
         put_name(b, u->name);
         db_sql_put(b, " ON ");
@@ -540,7 +546,7 @@ indexes:
     }
     for (i = 0; (parts & (DB_DDL_INDEXES | DB_DDL_EXPRESSION_INDEXES)) && i < ds_vec_size(&t->indexes); i++) {
         x = *(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
-        if (!x->count || !include_index(t, x->columns, x->count, parts)) continue;
+        if (!x->count || own_index(x->name) || !include_index(t, x->columns, x->count, parts)) continue;
         db_sql_put(b, parts & DB_DDL_TABLE ? ";\nCREATE INDEX " : "CREATE INDEX ");
         put_name(b, x->name);
         db_sql_put(b, " ON ");
