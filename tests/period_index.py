@@ -140,6 +140,33 @@ def exercise(kind, period, seed, limit):
         return stats
 
 
+def rollback_tail():
+    # The tree built before and during a transaction: the rolled-back tail
+    # is neither a candidate nor spends the budget, and its slot comes back.
+    for warm in (False, True):
+        with dsadb.connect() as db:
+            db.execute("SET period_delta_limit = 256")
+            db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s INTEGER, e INTEGER)")
+            db.execute("CREATE INDEX t_win ON t(s,e)")
+            db.execute("INSERT INTO t VALUES (1,0,10),(2,20,25),(3,50,55)")
+            q = "SELECT id FROM t WHERE s <= 5 AND 5 < e"
+            if warm:
+                check(db.execute(q), [(1,)], 'initial period probe')
+            db.execute("BEGIN")
+            db.execute("INSERT INTO t VALUES (4,4,8)")
+            check(db.execute(q), [(1,), (4,)], 'own insert')
+            db.execute("ROLLBACK")
+            check(db.execute(q), [(1,)], 'rolled-back period tail')
+            check(db.search_stats['period_candidates'], 1, 'the tail is no candidate')
+            db.execute("SET candidate_budget = 1")
+            check(db.execute(q), [(1,)], 'a one-candidate budget')
+            check(db.search_stats['period_used'], True, 'the period index still answers')
+            db.execute("RESET candidate_budget")
+            db.execute("INSERT INTO t VALUES (5,3,7)")
+            check(db.execute(q), [(1,), (5,)], 'the tail slot used again')
+
+
+rollback_tail()
 for kind in ('DATE', 'TIMESTAMP', 'INTEGER'):
     for period in ((True, False) if kind != 'INTEGER' else (False,)):
         for limit in (0, 3, 256):

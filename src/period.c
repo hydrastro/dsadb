@@ -185,13 +185,17 @@ fallback:
 typedef struct period_hits {
     db_t *db;
     const struct db_index_period *x;
-    size_t **slots, *capacity, *count, cap;
+    size_t **slots, *capacity, *count, cap, rows;
     int failed;
 } period_hits_t;
 
 static int record(period_hits_t *h, size_t pos)
 {
     size_t *grown, room;
+    /* A rollback shortens the table while the tree and the change list
+     * still hold its old tail: keep them for the slots' reuse, offer none
+     * past the rows there are, and spend no candidate on them. */
+    if (pos >= h->rows) return 1;
     if (*h->count >= h->cap) return 0;
     if (*h->count == *h->capacity) {
         room = *h->capacity ? *h->capacity * 2 : 64;
@@ -248,6 +252,7 @@ int db_period_candidates(db_stmt_t *s, db_table_t *t, db_index_t *ix, const db_v
     h.capacity = capacity;
     h.count = count;
     h.cap = cap;
+    h.rows = ds_vec_size(&t->rows);
     h.failed = 0;
     for (i = 0; i < x->count; i++)
         if (!record(&h, x->changed[i])) return 0;
