@@ -275,9 +275,14 @@ metadata, token map and schema agreement come from the system tables.
 - random statements, the same through the protocol and through the
   embedded module, compared.
 
-With `cassandra-driver` installed, it also checks DataStax's Python driver
-with its default settings: metadata, prepared statements, paging, batches
-and decimals.
+With `cassandra-driver` installed (3.30 is the version checked), it also
+checks DataStax's Python driver with its default settings: protocol
+negotiation, schema metadata and its refresh after DDL, prepared
+statements bound by name for every type, paging and a page resumed from
+its paging state, batches, conditional writes and their `[applied]`,
+asynchronous calls, and `InvalidRequest` for an error. With `cqlsh`
+installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
+`EXPAND` and `PAGING` is run through it and its output read.
 
 `tests/cql.py` checks:
 

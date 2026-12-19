@@ -1182,8 +1182,85 @@ def driver(port):
         session.execute(batch)
         feed = [r.v for r in session.execute("SELECT v FROM feed WHERE k = 1")]
         check(feed, ["v4", "v3", "v2", "v1", "v0"], "newest first")
+        # Every type the driver binds and reads back, prepared and by name.
+        session.execute("CREATE TABLE IF NOT EXISTS kinds (id int PRIMARY KEY, b boolean, i bigint, d double, "
+                        "t timestamp, bl blob, l list<int>, m map<text, int>, s smallint, ti tinyint, "
+                        "u timeuuid, a ascii, vi varint, f float, ip inet)")
+        put = session.prepare("INSERT INTO kinds (id, b, i, d, t, bl, l, m, s, ti, u, a, vi, f, ip) "
+                              "VALUES (:id, :b, :i, :d, :t, :bl, :l, :m, :s, :ti, :u, :a, :vi, :f, :ip)")
+        stamp = datetime.datetime(2026, 12, 19, 12, 30, 15, 250000)
+        moment = uuid.uuid1()
+        values = {"id": 1, "b": True, "i": -2 ** 62, "d": 2.5, "t": stamp, "bl": b"\x00\xffraw",
+                  "l": [3, 1, 2], "m": {"x": 1, "y": -2}, "s": -300, "ti": 7, "u": moment, "a": "plain",
+                  "vi": 10 ** 30, "f": 1.5, "ip": "192.168.0.1"}
+        session.execute(put, values)
+        row = session.execute("SELECT * FROM kinds WHERE id = 1").one()
+        check((row.b, row.i, row.d, row.t, row.bl, row.l, dict(row.m), row.s, row.ti, row.u, row.a, row.vi,
+               row.f, row.ip),
+              (True, -2 ** 62, 2.5, stamp, b"\x00\xffraw", [3, 1, 2], {"x": 1, "y": -2}, -300, 7, moment,
+               "plain", 10 ** 30, 1.5, "192.168.0.1"), "every type, read back")
+        # Conditional writes answer [applied]; asynchronous calls; a page resumed by its state.
+        first = session.execute("INSERT INTO kinds (id, a) VALUES (2, 'once') IF NOT EXISTS").one()
+        again = session.execute("INSERT INTO kinds (id, a) VALUES (2, 'twice') IF NOT EXISTS").one()
+        check((first[0], again[0]), (True, False), "IF NOT EXISTS applied once")
+        future = session.execute_async("SELECT a FROM kinds WHERE id = 2")
+        check(future.result().one().a, "once", "an asynchronous query")
+        statement = SimpleStatement("SELECT id FROM users", fetch_size=10)
+        page = session.execute(statement)
+        seen = [r.id for r in page.current_rows]
+        rest = session.execute(statement, paging_state=page.paging_state)
+        seen += [r.id for r in rest]
+        check(sorted(seen), sorted(ids), "a page resumed from its paging state")
+        # Errors arrive as the driver's exceptions.
+        from cassandra import InvalidRequest
+        try:
+            session.execute("SELECT * FROM missing_table")
+            check(True, False, "an error for a missing table")
+        except InvalidRequest:
+            check(True, True, "InvalidRequest for a missing table")
+        session.execute("DROP KEYSPACE drv")
+        check("drv" in cluster.metadata.keyspaces, False, "the dropped keyspace leaves the driver's metadata")
     finally:
         cluster.shutdown()
+
+
+def cqlsh(port):
+    """cqlsh, Cassandra's shell, when it is installed: a script of DDL,
+    writes, reads, DESCRIBE and its own commands, read as its output."""
+    import shutil as which
+    program = which.which("cqlsh")
+    if not program:
+        print("cqlwire: no cqlsh, the shell's checks skipped")
+        return
+    script = tempfile.NamedTemporaryFile("w", suffix=".cql", delete=False)
+    script.write("""CREATE KEYSPACE shell WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+USE shell;
+CREATE TABLE items (id int PRIMARY KEY, name text, tags set<text>, qty bigint);
+INSERT INTO items (id, name, tags, qty) VALUES (1, 'bolt', {'metal'}, 40);
+INSERT INTO items (id, name, tags, qty) VALUES (2, 'nut', {'metal', 'small'}, 7);
+SELECT * FROM items;
+DESCRIBE TABLE items;
+DESCRIBE KEYSPACES;
+EXPAND ON;
+SELECT name FROM items WHERE id = 2;
+EXPAND OFF;
+PAGING 1;
+SELECT id FROM items;
+DROP KEYSPACE shell;
+""")
+    script.close()
+    try:
+        done = subprocess.run([program, "127.0.0.1", str(port), "-f", script.name], capture_output=True,
+                              text=True, timeout=60)
+    finally:
+        os.unlink(script.name)
+    out = done.stdout
+    check(done.returncode, 0, ("cqlsh exits cleanly", done.stderr[-2000:]))
+    for piece in (" id | name | qty | tags", "  1 | bolt |  40 |          {'metal'}",
+                  "  2 |  nut |   7 | {'metal', 'small'}", "(2 rows)", "CREATE TABLE shell.items (",
+                  "    id int PRIMARY KEY,", "    tags set<text>", "shell", "@ Row 1", " name | nut",
+                  "Page size: 1"):
+        check(piece in out, True, ("cqlsh printed", piece, out[-3000:]))
 
 
 def main():
@@ -1206,6 +1283,7 @@ def main():
             lock_wait(server.cql)
             statements = differential(server.cql, module, rng, steps)
             driver(server.cql)
+            cqlsh(server.cql)
         finally:
             server.stop()
         passwords(program, root)

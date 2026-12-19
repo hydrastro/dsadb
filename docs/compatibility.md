@@ -358,8 +358,10 @@ With `--cql-port`, the server speaks Cassandra's native protocol (v4).
 Cassandra's drivers connect with their default settings: they find one
 node in `system.local`, read the schema from `system_schema`, prepare
 statements, page through results, and send batches, passwords
-(`PlainTextAuthProvider`) and TLS. DataStax's Python driver is tested
-against it. See [Cassandra's native protocol](cql.md#cassandras-native-protocol).
+(`PlainTextAuthProvider`) and TLS. DataStax's Python driver (3.30) and
+`cqlsh` (6.2) are tested against it: every type bound by name, paging
+states, conditional writes, asynchronous calls, errors, `DESCRIBE` and the
+shell's own commands. See [Cassandra's native protocol](cql.md#cassandras-native-protocol).
 
 ## MDX clients
 
