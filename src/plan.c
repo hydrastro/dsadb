@@ -2298,6 +2298,12 @@ static void place_computed_keys(db_stmt_t *s)
             if (key->left >= low && key->left != DB_NONE) key->left = s->input_width + (DB_NONE - 1 - key->left);
         if (join->probe >= low && join->probe != DB_NONE)
             join->probe = s->input_width + (DB_NONE - 1 - join->probe);
+        if (join->unique) {
+            size_t k;
+            for (k = 0; k < join->unique->count; k++)
+                if (join->unique_left[k] >= low && join->unique_left[k] != DB_NONE)
+                    join->unique_left[k] = s->input_width + (DB_NONE - 1 - join->unique_left[k]);
+        }
     }
 }
 
@@ -2334,6 +2340,39 @@ static db_status_t bind_join_table(db_stmt_t *s, size_t i)
 }
 
 /* A join's LATERAL references and ON condition, and its keys. */
+
+/* Equalities on every column of a resident table's UNIQUE key: probe its
+ * map per prefix (select.c) rather than hash the whole table. Not for
+ * RIGHT and FULL joins, which read every right row anyway, nor under
+ * SERIALIZABLE, whose read tracking knows primary-key and hash probes. */
+static void plan_unique_probe(db_stmt_t *s, db_join_t *join)
+{
+    size_t i, k;
+    join->unique = NULL;
+    if (join->hash_column == DB_NONE || join->key_count < 2 || join->lateral_refs || join->table->disk ||
+        join->kind == JOIN_RIGHT || join->kind == JOIN_FULL || s->db->ssi || join->table->view_text)
+        return;
+    for (i = 0; i < ds_vec_size(&join->table->uniques); i++) {
+        const db_unique_t *u;
+        int covered;
+        u = *(const db_unique_t *const *)ds_vec_at(&join->table->uniques, i);
+        if (u->overlaps || u->count > join->key_count) continue;
+        covered = 1;
+        for (k = 0; covered && k < u->count; k++) {
+            const db_join_key_t *key;
+            for (key = join->keys; key; key = key->next)
+                if (key->right == u->columns[k] && !key->nulls_match && key->collation == (int)u->collations[k] &&
+                    key->merged == DB_NONE)
+                    break;
+            if (!key) covered = 0;
+            else join->unique_left[k] = key->left;
+        }
+        if (covered) {
+            join->unique = u;
+            return;
+        }
+    }
+}
 static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
 {
     db_join_t *join;
@@ -2353,6 +2392,7 @@ static db_status_t bind_join_condition(db_stmt_t *s, size_t i)
     if (status != DB_OK) return status;
     status = plan_equality(s, join, join->on);
     if (status != DB_OK) return status;
+    plan_unique_probe(s, join);
     /* A hash or key probe of INTEGERs finds exactly the rows a lone
      * equality accepts (joined_next checks the types). */
     join->keys_decide = join->on && join->on->op == OP_EQ && join->key_count == 1 && !join->natural &&
@@ -2542,6 +2582,11 @@ static const char *join_description(db_join_t *j)
         { " | SEMI JOIN NESTED LOOP", " | SEMI JOIN USING INTEGER PRIMARY KEY", " | SEMI HASH JOIN", " | SEMI HASH JOIN (COMPOSITE KEY)" },
         { " | ANTI JOIN NESTED LOOP", " | ANTI JOIN USING INTEGER PRIMARY KEY", " | ANTI HASH JOIN", " | ANTI HASH JOIN (COMPOSITE KEY)" }
     };
+    static const char *const unique_plans[] = {
+        "", " | INNER JOIN USING UNIQUE KEY", " | LEFT JOIN USING UNIQUE KEY", "", "", "",
+        " | SEMI JOIN USING UNIQUE KEY", " | ANTI JOIN USING UNIQUE KEY"
+    };
+    if (j->unique && unique_plans[j->kind][0]) return unique_plans[j->kind];
     return plans[j->kind][j->hash_column != DB_NONE ? (j->key_count > 1 ? 3 : 2) : j->probe != DB_NONE ? 1 : 0];
 }
 

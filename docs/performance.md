@@ -673,6 +673,31 @@ Trailing sort keys from the right still require ordering inside a repeated
 left ID. An INNER or LEFT join on the right primary key preserves left-key
 uniqueness, which can also eliminate redundant DISTINCT work.
 
+## Joins on composite unique keys
+
+A join whose ON condition equates every column of the right table's
+composite primary key, or of one of its UNIQUE constraints or UNIQUE
+indexes, does not hash the right table. For each row before it, the join
+looks the key up in the constraint's own map:
+
+```sql
+EXPLAIN SELECT * FROM lines AS l JOIN stock AS s ON s.warehouse = l.warehouse AND s.item = l.item;
+-- SCAN TABLE | INNER JOIN USING UNIQUE KEY
+```
+
+INNER, LEFT, semi and anti joins (`EXISTS`, `NOT EXISTS`, `IN`) use it,
+and so does MERGE, which joins its source to the target this way. Keys of
+another numeric or datetime type than the column's, and text under the
+key's collation, are found as equals. Values the map cannot find (a
+NULL, another type) make the join read every row for that one prefix,
+with ON deciding. RIGHT and FULL joins, SERIALIZABLE transactions, and
+tables in pages keep the hash join.
+
+On a 50,000-row table keyed by two INTEGER columns, a one-row join went
+from 7 ms (building the hash table) to 1.3 µs, and a one-row MERGE from
+7 ms to 4.4 µs. `tests/unique_join.py` compares every kind of join with
+the same tables without the key, and checks that a probe reads one row.
+
 ## Streaming groups
 
 GROUP BY a stored left primary key or ROW_ID can use the order in which the

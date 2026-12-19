@@ -228,6 +228,43 @@ static db_value_t *right_candidate(db_stmt_t *s, db_join_t *join, const db_value
     db_key_t key;
     db_value_t *right, cells[DB_MAX_COLUMNS];
     const db_value_t *tuple;
+    if (join->unique && !join->unique_scanning) {
+        /* One probe of the UNIQUE key's map per prefix (plan.c). */
+        db_value_t probe[DB_MAX_COLUMNS];
+        const db_unique_t *u;
+        size_t k;
+        u = join->unique;
+        if (join->position) return NULL;
+        join->position = 1;
+        for (k = 0; k < u->count; k++) {
+            const db_column_t *column;
+            int a, b;
+            probe[k] = row[join->unique_left[k]];
+            if (probe[k].type == DB_NULL) return NULL;
+            /* The map finds a value under the key column's collation, and
+             * numbers and datetimes of another type as equals. */
+            if (db_collation_tag(&probe[k]) && (db_collation_tag(&probe[k]) & 0x7F) != u->collations[k]) break;
+            column = (const db_column_t *)ds_vec_at(&join->table->columns, u->columns[k]);
+            a = column->type;
+            b = probe[k].type;
+            if (a != b && !((a == DB_INTEGER || db_is_wide(a)) && (b == DB_INTEGER || db_is_wide(b))) &&
+                !((a == DB_DATE || a == DB_TIMESTAMP) && (b == DB_DATE || b == DB_TIMESTAMP)))
+                break;
+        }
+        if (k == u->count) {
+            join->stats.hash_probes++;
+            db_unique_tag(u, probe);
+            hit = (size_t *)db_map_get(&u->map, probe);
+            if (!hit) return NULL;
+            *slot = *hit;
+            db_row_mark(join_input(join), *hit);
+            return (db_value_t *)db_row_peek(s->db, join_input(join), db_slot(join_input(join), *hit), &join->held);
+        }
+        /* Values its map cannot find (other types, collations): every row,
+         * the ON condition deciding. */
+        join->unique_scanning = 1;
+        join->position = 0;
+    }
     if (join->hash) {
         if (join->position == DB_NONE) return NULL;
         i = join->position;
@@ -668,7 +705,7 @@ static db_status_t next_candidate(db_stmt_t *s, db_join_t *join,
         if (join->streaming)
             return db_disk_join_next(s, join, block, row, slot);
     }
-    if (join->hash_column != DB_NONE && !join->hash && !join->scan_only) {
+    if (join->hash_column != DB_NONE && !join->hash && !join->scan_only && !join->unique) {
         status = build_join_hash(s, join);
         if (status == DB_LIMIT) {
             drop_join_hash(s->db, join);
@@ -849,6 +886,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
                 return DB_ROW;
             }
             join->position = 0;
+            join->unique_scanning = 0;
             join->matched = join->extended = 0;
             join->lateral_stale = 1;
             s->join_depth--;
@@ -914,6 +952,7 @@ static db_status_t joined_next(db_stmt_t *s, const db_value_t **out)
         } else {
             if (join->page_reader) db_disk_join_close(s, join);
             join->position = 0;
+            join->unique_scanning = 0;
             join->matched = join->extended = 0;
             join->lateral_stale = 1;
             s->join_depth--;
