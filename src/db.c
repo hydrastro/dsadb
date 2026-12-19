@@ -287,6 +287,9 @@ db_status_t db_close(db_t *db)
     db_prepared_release(db);
     db_snapshot_close(db);
     db_sessions_close(db);
+    db_free(db, db->settings_saved);
+    db->settings_saved = NULL;
+    db->settings_changed = 0;
     /* After the sessions: a parked serializable transaction's goes with
      * its session first. */
     db_ssi_close(db);

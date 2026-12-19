@@ -1940,6 +1940,12 @@ db_query_stats_t *db_query_stats_entry(db_t *db, const char *text, size_t size);
 void db_query_stats_reset(db_t *db);
 void db_query_stats_free(db_t *db);
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
+/* A transaction's SETs: each changed setting's value before the first
+ * and after the last plain (not LOCAL) one. */
+typedef struct db_settings_saved {
+    long before[DB_SETTING_COUNT], after[DB_SETTING_COUNT];
+    unsigned char changed[DB_SETTING_COUNT];
+} db_settings_saved_t;
 void db_settings_init(db_t *db);
 int db_setting_find(const char *name, size_t size);
 const char *db_setting_name(int which);
@@ -1950,7 +1956,7 @@ const char *db_setting_type(int which);
 const char *db_setting_category(int which);
 int db_setting_parse(int which, const char *text, size_t size, long *out);
 void db_setting_text(const db_t *db, int which, char *out, size_t room);
-void db_setting_assign(db_t *db, int which, long value, int local);
+db_status_t db_setting_assign(db_t *db, int which, long value, int local);
 const char *db_setting_report(const db_t *db, const char *name, size_t size, char *buffer);
 void db_sessions_close(db_t *db);
 void db_settings_end(db_t *db, int committed);
@@ -2192,8 +2198,10 @@ struct db {
     /* The settings this transaction changed (bits by setting): their
      * values when it started, and the values a commit keeps (SET; SET
      * LOCAL's end with the transaction). */
-    unsigned long settings_changed; /* A bit per setting (32 at least). */
-    long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
+    /* SET in the open transaction (settings.c): what its end restores,
+     * made at the first such SET and kept for later transactions. */
+    struct db_settings_saved *settings_saved;
+    int settings_changed;           /* settings_saved holds this transaction's. */
     /* SET FOREIGN_KEY_CHECKS = 0: the foreign keys of tables created
      * meanwhile wait, each an ALTER TABLE ... ADD statement (char *), until
      * the checks are on again. */

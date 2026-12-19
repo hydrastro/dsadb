@@ -319,8 +319,7 @@ db_status_t db_control(db_stmt_t *stmt)
         /* The default for later transactions, implicit ones included:
          * SET SESSION CHARACTERISTICS sets default_transaction_isolation. */
         if (stmt->access_mode) db->session_read_only = stmt->access_mode == 1;
-        if (stmt->isolation) db_setting_assign(db, DB_SETTING_DEFAULT_ISOLATION, stmt->isolation, 0);
-        return DB_OK;
+        return stmt->isolation ? db_setting_assign(db, DB_SETTING_DEFAULT_ISOLATION, stmt->isolation, 0) : DB_OK;
     }
     if (stmt->kind == ST_SET_TRANSACTION && !db->transaction) {
         /* Outside a transaction: the next transaction's modes (17.2). */
@@ -340,11 +339,18 @@ db_status_t db_control(db_stmt_t *stmt)
          * and engine settings (SET, RESET). */
         int i;
         if (stmt->reset_settings) {
-            for (i = 0; i < DB_SETTING_COUNT; i++) db_setting_assign(db, i, db_setting_default(i), 0);
+            for (i = 0; i < DB_SETTING_COUNT; i++) {
+                db_status_t status;
+                status = db_setting_assign(db, i, db_setting_default(i), 0);
+                if (status != DB_OK) return status;
+            }
             (void)db_set_time_zone(db, NULL, 0);
         }
-        for (i = 0; i < stmt->set_count; i++)
-            db_setting_assign(db, stmt->set_which[i], stmt->set_value[i], stmt->set_local);
+        for (i = 0; i < stmt->set_count; i++) {
+            db_status_t status;
+            status = db_setting_assign(db, stmt->set_which[i], stmt->set_value[i], stmt->set_local);
+            if (status != DB_OK) return status;
+        }
         if (stmt->set_text_mode)
             db->text_mode = (db->text_mode & DB_TEXT_LIKE_BACKSLASH) | (stmt->set_text_mode - 1);
         if (stmt->set_foreign_checks == 2) db->foreign_checks_off = 1;

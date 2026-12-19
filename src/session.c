@@ -25,8 +25,8 @@ struct db_session {
     int isolation, txn_queried;     /* Its transaction's level, and whether a statement ran in it. */
     db_ssi_xact_t *ssi;             /* Its transaction's watch (SERIALIZABLE, ssi.c). */
     ds_vec_t journal, savepoints, marks;
-    unsigned long settings_changed; /* A bit per setting (32 at least). */
-    long settings_before[DB_SETTING_COUNT], settings_after[DB_SETTING_COUNT];
+    struct db_settings_saved *settings_saved; /* Its transaction's SETs (settings.c). */
+    int settings_changed;
     db_temporal_t version_time;
     int version_time_set;
 };
@@ -151,8 +151,12 @@ static void save_transaction(db_t *db, db_session_t *s)
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
     s->settings_changed = db->settings_changed;
-    memcpy(s->settings_before, db->settings_before, sizeof(s->settings_before));
-    memcpy(s->settings_after, db->settings_after, sizeof(s->settings_after));
+    if (db->settings_changed) {
+        db_settings_saved_t *swap;
+        swap = s->settings_saved;
+        s->settings_saved = db->settings_saved;
+        db->settings_saved = swap;
+    }
     s->version_time = db->version_time;
     s->version_time_set = db->version_time_set;
     db->transaction = db->read_only = db->doomed = db->pinned = 0;
@@ -184,8 +188,12 @@ static void load_transaction(db_t *db, db_session_t *s)
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
     db->settings_changed = s->settings_changed;
-    memcpy(db->settings_before, s->settings_before, sizeof(db->settings_before));
-    memcpy(db->settings_after, s->settings_after, sizeof(db->settings_after));
+    if (s->settings_changed) {
+        db_settings_saved_t *swap;
+        swap = db->settings_saved;
+        db->settings_saved = s->settings_saved;
+        s->settings_saved = swap;
+    }
     db->version_time = s->version_time;
     db->version_time_set = s->version_time_set;
     s->transaction = s->read_only = s->doomed = 0;
@@ -276,6 +284,7 @@ static void release(db_t *db, db_session_t *s)
     db_free(db, s->session_role);
     db_free(db, s->session_schema);
     db_free(db, s->login_user);
+    db_free(db, s->settings_saved);
     db_free(db, s);
 }
 

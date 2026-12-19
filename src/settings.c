@@ -607,22 +607,32 @@ db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size)
 /* SET (local 0) or SET LOCAL (1). In a transaction a rollback undoes
  * either, and SET LOCAL's value ends with the transaction; outside one,
  * SET LOCAL changes nothing, as PostgreSQL's. */
-void db_setting_assign(db_t *db, int which, long value, int local)
+db_status_t db_setting_assign(db_t *db, int which, long value, int local)
 {
-    unsigned long bit;
-    bit = 1UL << which;
+    db_settings_saved_t *saved;
+    if (db->transaction && !db->settings_saved) {
+        db->settings_saved = (db_settings_saved_t *)db_alloc(db, sizeof(*db->settings_saved));
+        if (!db->settings_saved) return db_alloc_error(db);
+        db->settings_changed = 0;
+    }
     /* Statements prepared under the other AT TIME ZONE prepare again. */
     if (which == DB_SETTING_AT_TIME_ZONE && db->settings[which] != value) db->resolution_serial++;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
-        return;
+        return DB_OK;
     }
-    if (!(db->settings_changed & bit)) {
-        db->settings_changed |= bit;
-        db->settings_before[which] = db->settings_after[which] = db->settings[which];
+    saved = db->settings_saved;
+    if (!db->settings_changed) {
+        memset(saved->changed, 0, sizeof(saved->changed));
+        db->settings_changed = 1;
+    }
+    if (!saved->changed[which]) {
+        saved->changed[which] = 1;
+        saved->before[which] = saved->after[which] = db->settings[which];
     }
     db->settings[which] = value;
-    if (!local) db->settings_after[which] = value;
+    if (!local) saved->after[which] = value;
+    return DB_OK;
 }
 
 /* The transaction ended: SET's values stay after a commit. */
@@ -640,9 +650,9 @@ void db_settings_end(db_t *db, int committed)
     db->txn_queried = 0;
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)
-        if (db->settings_changed & (1UL << i)) {
+        if (db->settings_saved->changed[i]) {
             long value;
-            value = committed ? db->settings_after[i] : db->settings_before[i];
+            value = committed ? db->settings_saved->after[i] : db->settings_saved->before[i];
             if (i == DB_SETTING_AT_TIME_ZONE && db->settings[i] != value) db->resolution_serial++;
             db->settings[i] = value;
         }
@@ -742,6 +752,7 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     char text[64];
     int which;
     long value;
+    db_status_t status;
     db = s->db;
     which = db_setting_find(args[0].u.basic.text.data, args[0].u.basic.text.size);
     if (ins->op == OP_CURRENT_SETTING) {
@@ -762,7 +773,6 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
         const char *report;
         size_t n;
         int zone;
-        db_status_t status;
         n = args[1].u.basic.text.size;
         if (n >= sizeof(name)) n = sizeof(name) - 1;
         memcpy(name, args[1].u.basic.text.data, n);
@@ -779,7 +789,8 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     }
     if (!db_setting_parse(which, args[1].u.basic.text.data, args[1].u.basic.text.size, &value))
         return db_fail(db, DB_RANGE, 0, "invalid value for parameter");
-    db_setting_assign(db, which, value, args[2].type == DB_BOOLEAN && args[2].u.basic.integer);
+    status = db_setting_assign(db, which, value, args[2].type == DB_BOOLEAN && args[2].u.basic.integer);
+    if (status != DB_OK) return status;
     db_setting_text(db, which, text, sizeof(text));
     return setting_result(s, text, out);
 }
