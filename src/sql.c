@@ -13418,42 +13418,78 @@ static db_derived_t *graph_vertex_source(parser_t *p, char **alias, db_graph_mat
                 break;
             }
     }
-    if (!vertex || !edge || !other) {
+    if (!vertex) {
         db_free(p->stmt->db, spec);
-        p->status = vertex ? db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset,
-                                           "a vertex alone needs its label on some edge of the graph")
-                           : db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, m->offset, "unknown vertex label");
+        p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, m->offset, "unknown vertex label");
         return NULL;
     }
-    m->src_label = db_arena_copy(p->stmt, slot ? other : vertex->label, strlen(slot ? other : vertex->label));
-    m->edge_label = db_arena_copy(p->stmt, edge->label, strlen(edge->label));
-    m->dst_label = db_arena_copy(p->stmt, slot ? vertex->label : other, strlen(slot ? vertex->label : other));
-    db_free(p->stmt->db, spec);
-    if (!m->src_label || !m->edge_label || !m->dst_label) { p->status = db_alloc_error(p->stmt->db); return NULL; }
-    p->status = db_graph_edge_get(p->stmt->db, m->graph, m->src_label, m->edge_label, m->dst_label, &m->edge);
-    if (p->status != DB_OK) return NULL;
-    key = slot ? m->edge.dst_id : m->edge.src_id;
-    filter = pat->filters[0];
-    count = 0;
-    for (i = 0; i < n; i++) {
-        columns[i] = !strcmp(fields[i], key) ? key : NULL;
-        if (!columns[i]) count++;
-    }
-    if (filter.field && !strcmp(filter.field, key)) filter.column = key;
-    else if (filter.field) count++;
-    if (count) {
-        m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, count * sizeof(*m->fields));
-        if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
-        memset(m->fields, 0, count * sizeof(*m->fields));
-        m->field_count = count;
-        for (i = at = 0; i < n; i++)
-            if (!columns[i]) { m->fields[at].slot = slot; m->fields[at++].name = fields[i]; }
-        if (filter.field && !filter.column) { m->fields[at].slot = slot; m->fields[at++].name = filter.field; }
-        labels[0] = m->src_label; labels[1] = m->edge_label; labels[2] = m->dst_label;
-        p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, &m->edge, m->fields, count, 0);
+    if (!edge || !other) {
+        /* No edge touches the label: the vertex's own definition, its
+         * properties bound by name (edge_label NULL marks the match). */
+        memset(&m->edge, 0, sizeof(m->edge));
+        strcpy(m->edge.src_table, vertex->table);
+        strcpy(m->edge.src_id, vertex->id);
+        m->src_label = db_arena_copy(p->stmt, vertex->label, strlen(vertex->label));
+        db_free(p->stmt->db, spec);
+        if (!m->src_label) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        m->edge_label = m->dst_label = NULL;
+        slot = 0;
+        key = m->edge.src_id;
+        filter = pat->filters[0];
+        count = 0;
+        for (i = 0; i < n; i++) {
+            columns[i] = !strcmp(fields[i], key) ? key : NULL;
+            if (!columns[i]) count++;
+        }
+        if (filter.field && !strcmp(filter.field, key)) filter.column = key;
+        else if (filter.field) count++;
+        if (count) {
+            m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, count * sizeof(*m->fields));
+            if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+            memset(m->fields, 0, count * sizeof(*m->fields));
+            m->field_count = count;
+            for (i = at = 0; i < n; i++)
+                if (!columns[i]) m->fields[at++].name = fields[i];
+            if (filter.field && !filter.column) m->fields[at++].name = filter.field;
+            for (i = 0; i < count; i++) {
+                p->status = db_graph_property_column(p->stmt->db, m->graph, 0, m->src_label, m->fields[i].name,
+                                                     key, m->fields[i].column);
+                if (p->status != DB_OK) return NULL;
+            }
+            for (i = at = 0; i < n; i++) if (!columns[i]) columns[i] = m->fields[at++].column;
+            if (filter.field && !filter.column) filter.column = m->fields[at].column;
+        }
+    } else {
+        m->src_label = db_arena_copy(p->stmt, slot ? other : vertex->label, strlen(slot ? other : vertex->label));
+        m->edge_label = db_arena_copy(p->stmt, edge->label, strlen(edge->label));
+        m->dst_label = db_arena_copy(p->stmt, slot ? vertex->label : other, strlen(slot ? vertex->label : other));
+        db_free(p->stmt->db, spec);
+        if (!m->src_label || !m->edge_label || !m->dst_label) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        p->status = db_graph_edge_get(p->stmt->db, m->graph, m->src_label, m->edge_label, m->dst_label, &m->edge);
         if (p->status != DB_OK) return NULL;
-        for (i = at = 0; i < n; i++) if (!columns[i]) columns[i] = m->fields[at++].column;
-        if (filter.field && !filter.column) filter.column = m->fields[at].column;
+        key = slot ? m->edge.dst_id : m->edge.src_id;
+        filter = pat->filters[0];
+        count = 0;
+        for (i = 0; i < n; i++) {
+            columns[i] = !strcmp(fields[i], key) ? key : NULL;
+            if (!columns[i]) count++;
+        }
+        if (filter.field && !strcmp(filter.field, key)) filter.column = key;
+        else if (filter.field) count++;
+        if (count) {
+            m->fields = (db_graph_field_t *)db_arena_alloc(p->stmt, count * sizeof(*m->fields));
+            if (!m->fields) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+            memset(m->fields, 0, count * sizeof(*m->fields));
+            m->field_count = count;
+            for (i = at = 0; i < n; i++)
+                if (!columns[i]) { m->fields[at].slot = slot; m->fields[at++].name = fields[i]; }
+            if (filter.field && !filter.column) { m->fields[at].slot = slot; m->fields[at++].name = filter.field; }
+            labels[0] = m->src_label; labels[1] = m->edge_label; labels[2] = m->dst_label;
+            p->status = db_graph_bind_fields(p->stmt->db, m->graph, labels, &m->edge, m->fields, count, 0);
+            if (p->status != DB_OK) return NULL;
+            for (i = at = 0; i < n; i++) if (!columns[i]) columns[i] = m->fields[at++].column;
+            if (filter.field && !filter.column) filter.column = m->fields[at].column;
+        }
     }
     scan = (graph_scan_t *)db_arena_alloc(p->stmt, sizeof(*scan));
     if (!scan) { p->status = db_alloc_error(p->stmt->db); return NULL; }
@@ -23119,7 +23155,8 @@ static void property_graph_statement(parser_t *p, int creating)
         advance(p);
     } while (p->status == DB_OK);
     expect(p, TK_RPAREN);
-    expect_keyword(p, "edge");
+    /* EDGE TABLES are optional: a graph of vertices alone. */
+    if (p->status != DB_OK || !take_keyword(p, "edge")) return;
     expect_keyword(p, "tables");
     expect(p, TK_LPAREN);
     do {

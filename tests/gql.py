@@ -268,6 +268,39 @@ def statements(db, rng, people, cities, knows, lives):
     check(q, want([(n,) for n in (set(name.values()) | set(cities.values())) - older(limit)]), 'from the left')
 
 
+def lone_vertices():
+    """A label no edge touches, and a graph of vertices alone: matched from
+    the vertex's own definition, dumped and read back."""
+    with dsadb.connect() as db:
+        for sql in ("CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT, size INTEGER)",
+                    "INSERT INTO item VALUES (1, 'a', 3), (2, 'b', 5), (3, 'c', 5)",
+                    "CREATE PROPERTY GRAPH shelf VERTEX TABLES (item KEY (id) LABEL thing PROPERTIES (name, size))"):
+            db.execute(sql)
+        check(db.execute("MATCH (n) RETURN count(*)"), [(3,)], 'vertices alone counted')
+        check(db.execute("MATCH (n:thing WHERE n.size = 5) RETURN n.name ORDER BY 1"), [('b',), ('c',)],
+              'a filter on a vertex alone')
+        check(db.execute("MATCH (n:thing {name: ?}) RETURN n", ('c',)), [(3,)], 'a property map')
+        check(sorted(db.execute("SELECT s FROM GRAPH_TABLE (shelf MATCH (x IS thing) COLUMNS (x.size AS s)) g")),
+              [(3,), (5,), (5,)], 'GRAPH_TABLE over a graph without edges')
+        text = db.dump()
+        check('CREATE PROPERTY GRAPH "shelf"' in text and 'EDGE TABLES' not in text, True, 'dumped without edges')
+        db.execute("CREATE TABLE tag (id INTEGER PRIMARY KEY, word TEXT)")
+        db.execute("CREATE TABLE near (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
+        db.execute("INSERT INTO tag VALUES (7, 'red'), (8, 'blue')")
+        db.execute("INSERT INTO near VALUES (1, 1, 2)")
+        db.execute("""CREATE PROPERTY GRAPH store VERTEX TABLES (item KEY (id) LABEL thing PROPERTIES (name),
+                      tag KEY (id) LABEL tag PROPERTIES (word))
+                      EDGE TABLES (near KEY (id) SOURCE KEY (a) REFERENCES item (id)
+                                   DESTINATION KEY (b) REFERENCES item (id) LABEL near)""")
+        check(db.execute("USE store MATCH (t:tag) RETURN t.word ORDER BY 1"), [('blue',), ('red',)],
+              'a label no edge touches')
+        check(db.execute("USE store MATCH (n) RETURN count(*)"), [(5,)], 'every vertex of both labels')
+        failure(db, "ALTER TABLE tag RENAME COLUMN word TO term", "property graph", 'a graph keeps its columns')
+        db.execute("DROP PROPERTY GRAPH store")
+        q = "SELECT word FROM GRAPH_TABLE (store MATCH (t IS tag) COLUMNS (t.word AS word)) g"
+        failure(db, q, "", 'the graph dropped')
+
+
 def basics():
     with dsadb.connect() as db:
         failure(db, "MATCH (a)-[e]->(b) RETURN a", "no property graph", 'no graph')
@@ -340,6 +373,7 @@ def column_names(shell):
 
 
 basics()
+lone_vertices()
 if len(sys.argv) > 2:
     column_names(sys.argv[2])
 for seed in range(12):

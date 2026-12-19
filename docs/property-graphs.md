@@ -47,6 +47,11 @@ SQL identifier rules; a property name cannot duplicate a declared key
 or another property of that member. A label with no `PROPERTIES`
 exposes only its mapped key. See the [one-hop query example](named-graph-query.md#declared-properties).
 
+`EDGE TABLES` may be left out: a graph of vertices alone. A pattern of a
+lone vertex (`GRAPH_TABLE (g MATCH (x IS item) ...)`, GQL's `MATCH (n)`)
+reads its label's table and properties from the vertex's own mapping,
+whether or not an edge touches the label.
+
 The existing native named shortest-path adapter still works for graphs
 with one vertex table and one edge table, including definitions created
 by the previous release. It rejects heterogeneous graphs instead of

@@ -74,6 +74,32 @@ db_status_t db_graph_check_matches(db_stmt_t *s)
     const char *labels[3];
     db_status_t status;
     for (m = s->graph_matches; m; m = m->next) {
+        if (!m->edge_label) {
+            /* A vertex alone, from its own definition: the same table and
+             * key, and each property still the same column. */
+            db_graph_spec_t *spec;
+            size_t i;
+            char column[64];
+            if (m->auth_serial != s->db->auth_serial || m->resolution_serial != s->db->resolution_serial)
+                return db_fail(s->db, DB_STATE, m->offset, "graph read context changed; prepare again");
+            status = db_graph_spec_get(s->db, m->graph, &spec);
+            if (status != DB_OK) return status;
+            for (i = 0; i < spec->vertices && strcmp(spec->vertex[i].label, m->src_label); i++) {}
+            if (i == spec->vertices || strcmp(spec->vertex[i].table, m->edge.src_table) ||
+                strcmp(spec->vertex[i].id, m->edge.src_id)) {
+                db_free(s->db, spec);
+                return db_fail(s->db, DB_STATE, m->offset, "property graph mapping changed; prepare again");
+            }
+            db_free(s->db, spec);
+            for (i = 0; i < m->field_count; i++) {
+                status = db_graph_property_column(s->db, m->graph, 0, m->src_label, m->fields[i].name,
+                                                  m->edge.src_id, column);
+                if (status != DB_OK) return status;
+                if (strcmp(column, m->fields[i].column))
+                    return db_fail(s->db, DB_STATE, m->offset, "property graph mapping changed; prepare again");
+            }
+            continue;
+        }
         status = db_graph_edge_get(s->db, m->graph, m->src_label, m->edge_label, m->dst_label, &now);
         if (status != DB_OK) return status;
         /* Even a formerly unrestricted scan is stale when policies

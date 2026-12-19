@@ -352,7 +352,7 @@ static db_status_t read_spec(db_t *db, const char *name, db_named_graph_t *old, 
     status = catalog_sql(db, "SELECT kind,label,relation,id_key,src_key,dst_key,"
                          "src_table,src_id,dst_table,dst_id FROM " GRAPH_MEMBERS " WHERE name = ?",
                          &name, 1, member_row, g);
-    if (status == DB_OK && (!g->vertices || !g->edges))
+    if (status == DB_OK && !g->vertices)
         status = db_fail(db, DB_CORRUPT, 0, "incomplete property graph definition");
     if (status == DB_OK) *out = g;
     else db_free(db, g);
@@ -971,7 +971,7 @@ static db_status_t graph_dump_send(graph_dump_t *d)
     if (!d->name[0]) return DB_OK;
     b = &d->statement;
     g = d->spec;
-    if (!name_ok(d->name) || !g->vertices || !g->edges)
+    if (!name_ok(d->name) || !g->vertices)
         return db_fail(b->db, DB_CORRUPT, 0, "incomplete property graph definition");
     if (d->properties && d->origin == 1) {
         memset(d->properties, 0, 2 * DB_GRAPH_MAPPINGS * sizeof(*d->properties));
@@ -994,7 +994,8 @@ static db_status_t graph_dump_send(graph_dump_t *d)
         db_sql_quoted(b, v->label, '"');
         graph_dump_properties(b, v->properties);
     }
-    db_sql_put(b, ") EDGE TABLES (");
+    /* A graph of vertices alone has no EDGE TABLES. */
+    db_sql_put(b, g->edges ? ") EDGE TABLES (" : ")");
     for (i = 0; i < g->edges; ++i) {
         e = &g->edge[i];
         if (i) db_sql_put(b, ", ");
@@ -1014,7 +1015,7 @@ static db_status_t graph_dump_send(graph_dump_t *d)
         db_sql_quoted(b, e->label, '"');
         graph_dump_properties(b, e->properties);
     }
-    db_sql_put(b, ");\n");
+    db_sql_put(b, g->edges ? ");\n" : ";\n");
     if (b->failed) return db_alloc_error(b->db);
     /* A caller callback must not inherit the internal catalog reader's
      * elevated name resolution, even while the sorted scan is open. */
