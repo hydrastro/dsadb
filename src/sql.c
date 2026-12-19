@@ -17811,6 +17811,15 @@ static void block_statement(parser_t *p)
     s->call_name = "block";
     s->call_text = text;
     s->call_count = 0;
+    {
+        /* Its ? markers are the statement's parameters, written into
+         * the block as literals of their values when it runs (db_call). */
+        size_t n;
+        db_parameter_t none;
+        memset(&none, 0, sizeof(none));
+        for (n = db_block_markers(text, NULL, 0); p->status == DB_OK && n; n--)
+            if (ds_vec_push(&s->parameters, &none) != DS_OK) p->status = db_alloc_error(s->db);
+    }
 }
 
 static void transaction_statement(parser_t *p)

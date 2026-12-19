@@ -715,6 +715,49 @@ db_status_t db_graph_inspect(db_t *db, const char *name, db_graph_definition_t *
     return !owner && status == DB_NOT_FOUND ? inspect_denied(db) : status;
 }
 
+typedef struct property_find {
+    char kind;
+    const char *label, *property;
+    char *column;
+    int found;
+} property_find_t;
+
+static db_status_t find_property_row(db_t *db, const db_batch_t *b, size_t i, void *u)
+{
+    property_find_t *f;
+    db_graph_property_t p;
+    db_status_t status;
+    char kind, label[64];
+    f = (property_find_t *)u;
+    status = property_row(db, b, i, &kind, label, &p);
+    if (status != DB_OK) return status;
+    if (kind == f->kind && !strcmp(label, f->label) && !strcmp(p.name, f->property)) {
+        strcpy(f->column, p.column);
+        f->found = 1;
+    }
+    return DB_OK;
+}
+
+db_status_t db_graph_property_column(db_t *db, const char *graph, int edge, const char *label,
+                                     const char *property, const char *key, char *column)
+{
+    property_find_t f;
+    db_status_t status;
+    f.kind = edge ? 'E' : 'V';
+    f.label = label;
+    f.property = property;
+    f.column = column;
+    f.found = 0;
+    status = read_properties(db, graph, find_property_row, &f);
+    if (status != DB_OK) return status;
+    if (f.found) return DB_OK;
+    if (!strcmp(property, key)) {
+        strcpy(column, key);
+        return DB_OK;
+    }
+    return db_fail_state(db, "42703", DB_NOT_FOUND, 0, "unknown graph property");
+}
+
 static db_status_t insert_properties(db_t *db, const char *name, const char *kind,
                                      const char *label, const db_graph_properties_t *properties)
 {

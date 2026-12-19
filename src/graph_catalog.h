@@ -59,6 +59,10 @@ db_status_t db_graph_edge_get(db_t *db, const char *graph, const char *source_la
 
 /* Bind/revalidate only projected properties (the ordinary generated join
  * checks grants and policies again under the invoking SQL identity). */
+/* The column backing a member's property: one it declares, or its key
+ * (named as its column). */
+db_status_t db_graph_property_column(db_t *db, const char *graph, int edge, const char *label,
+                                     const char *property, const char *key, char *column);
 db_status_t db_graph_bind_fields(db_t *db, const char *graph, const char *const *labels,
                                  const db_named_graph_edge_t *edge, db_graph_field_t *fields,
                                  size_t count, int recheck);

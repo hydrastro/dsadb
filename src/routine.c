@@ -1265,6 +1265,89 @@ static db_psm_var_t *param_var(db_routine_t *r, size_t i)
     return NULL;
 }
 
+size_t db_block_markers(const char *text, size_t *offsets, size_t room)
+{
+    size_t i, n;
+    n = 0;
+    for (i = 0; text[i]; i++) {
+        char c;
+        c = text[i];
+        if (c == '\'' || c == '"') {
+            for (i++; text[i]; i++)
+                if (text[i] == c) {
+                    if (text[i + 1] != c) break;
+                    i++;
+                }
+            if (!text[i]) break;
+        } else if (c == '-' && text[i + 1] == '-') {
+            while (text[i + 1] && text[i + 1] != '\n') i++;
+        } else if (c == '/' && text[i + 1] == '*') {
+            for (i += 2; text[i] && !(text[i] == '*' && text[i + 1] == '/'); i++) {}
+            if (!text[i]) break;
+            i++;
+        } else if (c == '?') {
+            if (offsets && n < room) offsets[n] = i;
+            n++;
+        }
+    }
+    return n;
+}
+
+/* A block's text with each ? its parameter's value, as a literal. */
+static db_status_t bind_block(db_stmt_t *s, const char *text, char **out)
+{
+    db_sql_text_t b;
+    size_t *at, n, i, from;
+    db_status_t status;
+    *out = NULL;
+    n = ds_vec_size(&s->parameters);
+    at = (size_t *)db_alloc(s->db, n * sizeof(size_t));
+    if (!at) return db_alloc_error(s->db);
+    if (db_block_markers(text, at, n) != n) {
+        db_free(s->db, at);
+        return db_fail(s->db, DB_STATE, 0, "the block's parameters changed; prepare again");
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    status = DB_OK;
+    for (i = 0, from = 0; i < n && status == DB_OK; i++) {
+        const db_parameter_t *p;
+        db_column_t c;
+        p = (const db_parameter_t *)ds_vec_at(&s->parameters, i);
+        if (!p->bound) {
+            status = db_fail_state(s->db, "07002", DB_STATE, 0, "a parameter of the block is not bound");
+            break;
+        }
+        db_sql_add(&b, text + from, at[i] - from);
+        from = at[i] + 1;
+        memset(&c, 0, sizeof(c));
+        c.type = p->value.type;
+        c.char_limit = -1;
+        if (c.type == DB_INTERVAL_YM) c.precision = DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH);
+        if (c.type == DB_INTERVAL_DT) {
+            c.precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+            c.scale = 6;
+        }
+        if (c.type == DB_DOUBLE) {
+            /* As itself, not as the decimal its digits spell. */
+            db_sql_put(&b, "CAST(");
+            status = db_sql_literal(s->db, &b, &c, &p->value);
+            db_sql_put(&b, " AS DOUBLE PRECISION)");
+        } else if (db_is_collection(c.type)) {
+            status = db_fail_state(s->db, "0A000", DB_UNSUPPORTED, 0, "a block takes no array or multiset parameter");
+        } else status = db_sql_literal(s->db, &b, &c, &p->value);
+    }
+    if (status == DB_OK) db_sql_put(&b, text + from);
+    db_free(s->db, at);
+    if (status == DB_OK && b.failed) status = db_alloc_error(s->db);
+    if (status != DB_OK) {
+        db_free(s->db, b.data);
+        return status;
+    }
+    *out = b.data;
+    return DB_OK;
+}
+
 /* Run CALL: arguments to the parameters, the body, OUT values back. */
 db_status_t db_call(db_stmt_t *s)
 {
@@ -1277,9 +1360,11 @@ db_status_t db_call(db_stmt_t *s)
     db_value_t value;
     db_status_t status;
     size_t i;
+    char *bound;
     db = s->db;
     key = s->call_name;
     found = NULL;
+    bound = NULL;
     if (!s->call_text) {
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
         if (!found || !db_is_procedure(*found)) return db_fail(db, DB_NOT_FOUND, 0, "unknown procedure");
@@ -1293,7 +1378,13 @@ db_status_t db_call(db_stmt_t *s)
         db_free(db, x);
         return db_alloc_error(db);
     }
-    status = found ? run_new(db, (*found)->name, (*found)->view_text, r, x) : run_new(db, NULL, s->call_text, r, x);
+    if (found) status = run_new(db, (*found)->name, (*found)->view_text, r, x);
+    else if (ds_vec_size(&s->parameters)) {
+        /* A block's parameters, written in as literals; the routine
+         * reads its text until it ends. */
+        status = bind_block(s, s->call_text, &bound);
+        if (status == DB_OK) status = run_new(db, NULL, bound, r, x);
+    } else status = run_new(db, NULL, s->call_text, r, x);
     for (i = 0; status == DB_OK && i < r->count; i++) {
         status = db_eval(s, s->call_programs[i], NULL, &value);
         if (status == DB_OK && r->modes[i] != 2) status = assign(x, param_var(r, i), &value);
@@ -1312,6 +1403,7 @@ db_status_t db_call(db_stmt_t *s)
     db_routine_free(db, r);
     db_free(db, r);
     db_free(db, x);
+    db_free(db, bound);
     return status;
 }
 

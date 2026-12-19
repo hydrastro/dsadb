@@ -289,8 +289,9 @@ indexes need their own transaction, recovery and policy contract.
 ### Languages
 
 - **CQL's remaining features.** TTLs and `WRITETIME`.
-- **GQL beyond linear queries (G03).** Composite queries and GQL's
-  data-changing statements over the same graphs.
+- **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph)
+  run; composite queries (`MATCH ... MATCH`, `OPTIONAL MATCH`, `NEXT`,
+  `UNION`) and several changes per statement remain.
 - **A binary document codec (D01)**, versioned, beside the JSON text.
 
 ## Not planned

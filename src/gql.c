@@ -109,6 +109,27 @@ typedef struct out {
     int params_lost;
 } out_t;
 
+#define GQL_CHANGES 32
+#define GQL_FRESH 32
+
+/* SET var.prop = value, REMOVE var.prop, DELETE var. */
+typedef struct change {
+    char var[64], prop[64];
+    size_t value_at, value_end;   /* SET's value; equal for the others. */
+    int column;                   /* The binding's "gql xN" holding the value, or -1: written in place. */
+} change_t;
+
+/* An element of an INSERT's patterns. */
+typedef struct fresh {
+    int edge, direction;          /* Edges: '>' (->) or '<' (<-). */
+    char var[64], label[64];
+    int label_quoted;
+    int bound;                    /* A vertex variable of the MATCH. */
+    int again;                    /* A new vertex named before in the INSERT. */
+    size_t name_at[GQL_PAIRS], value_at[GQL_PAIRS], value_end[GQL_PAIRS], pairs;
+    int column[GQL_PAIRS];        /* Values that read variables: their "gql xN", or -1. */
+} fresh_t;
+
 typedef struct gql {
     db_t *db;
     const char *sql;
@@ -123,6 +144,14 @@ typedef struct gql {
     size_t ncolumn;
     db_graph_spec_t *spec;
     char graph[130];
+    char graph_name[130];         /* As the catalog keeps it. */
+    int verb;                     /* A data change: 'I', 'S', 'R' or 'D'; 0 for a query. */
+    int detach;
+    change_t changes[GQL_CHANGES];
+    size_t nchange;
+    fresh_t fresh[GQL_FRESH];
+    size_t nfresh;
+    size_t computed;              /* The binding's "gql xN" columns. */
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -741,7 +770,8 @@ static db_status_t put_path(gql_t *g, out_t *o, size_t p)
 static size_t clause_end(const gql_t *g, size_t t)
 {
     static const char *const stops[] = {"where", "return", "group", "order", "offset", "skip", "limit",
-                                        "match", "optional", "next", "let", "filter", "union"};
+                                        "match", "optional", "next", "let", "filter", "union", "insert",
+                                        "set", "remove", "delete", "detach", "nodetach"};
     size_t k;
     while (g->toks[t].kind != T_END && !is_punct(g, t, ";")) {
         if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) { t = skip_group(g, t); continue; }
@@ -752,119 +782,21 @@ static size_t clause_end(const gql_t *g, size_t t)
     return t;
 }
 
-static db_status_t compile(gql_t *g, out_t *o, size_t start)
+typedef struct range {
+    size_t at, end;
+} range_t;
+
+/* " FROM" the paths' GRAPH_TABLEs, joined on the keys of the variables
+ * they share, and " WHERE" the condition and the filters moved out of
+ * the patterns; the columns that extra's token ranges read are made
+ * first, since FROM names them all. */
+static db_status_t put_source(gql_t *g, out_t *o, size_t where_at, size_t where_end, const range_t *extra,
+                              size_t nextra)
 {
-    size_t t, where_at, where_end, ret_at, ret_end, group_at, group_end, order_at, order_end;
-    size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
-    int distinct, any_where;
-    char name[130];
+    size_t i;
+    int any_where;
     db_status_t status;
     out_t from, cond;
-    t = start;
-    g->graph[0] = '\0';
-    if (is_kw(g, t, "use")) {
-        int quoted;
-        t++;
-        if (!name_of(g, t, name, &quoted)) return fail(g, t, "expected a graph name after USE");
-        strcpy(g->graph, "");
-        memcpy(g->graph, g->sql + g->toks[t].at, g->toks[t].len < 129 ? g->toks[t].len : 129);
-        g->graph[g->toks[t].len < 129 ? g->toks[t].len : 129] = '\0';
-        status = db_graph_spec_get(g->db, name, &g->spec);
-        if (status != DB_OK) return status;
-        t++;
-    }
-    if (!is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
-    t++;
-    if (!g->spec) {
-        /* The database's only property graph. */
-        status = db_graph_only(g->db, name);
-        if (status != DB_OK) return status;
-        g->graph[0] = '\0';
-        {
-            out_t q;
-            memset(&q, 0, sizeof(q));
-            q.db = g->db;
-            put_quoted(&q, name);
-            if (q.failed || q.size >= sizeof(g->graph)) { db_free(g->db, q.text); return db_alloc_error(g->db); }
-            strcpy(g->graph, q.text);
-            db_free(g->db, q.text);
-        }
-        status = db_graph_spec_get(g->db, name, &g->spec);
-        if (status != DB_OK) return status;
-    }
-    for (;;) {
-        status = path(g, &t);
-        if (status != DB_OK) return status;
-        if (!is_punct(g, t, ",")) break;
-        t++;
-    }
-    status = resolve_labels(g);
-    if (status != DB_OK) return status;
-    where_at = where_end = ret_at = ret_end = group_at = group_end = order_at = order_end = 0;
-    offset_at = offset_end = limit_at = limit_end = 0;
-    if (is_kw(g, t, "where")) { where_at = ++t; t = where_end = clause_end(g, t); }
-    if (!is_kw(g, t, "return")) {
-        if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "next") || is_kw(g, t, "let") ||
-            is_kw(g, t, "filter") || is_kw(g, t, "union"))
-            return fail(g, t, "one MATCH and one RETURN per GQL query here");
-        return fail(g, t, "expected RETURN");
-    }
-    t++;
-    distinct = 0;
-    if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
-    else if (is_kw(g, t, "all")) t++;
-    if (is_punct(g, t, "*")) return fail(g, t, "RETURN * is not supported; name the items");
-    ret_at = t;
-    t = ret_end = clause_end(g, t);
-    if (is_kw(g, t, "group")) {
-        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
-        group_at = t + 2;
-        t = group_end = clause_end(g, t + 2);
-    }
-    if (is_kw(g, t, "order")) {
-        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected ORDER BY");
-        order_at = t + 2;
-        t = order_end = clause_end(g, t + 2);
-    }
-    for (i = 0; i < 2; i++) {
-        if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
-        if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
-    }
-    if (is_punct(g, t, ";")) t++;
-    if (g->toks[t].kind != T_END) return fail(g, t, "unexpected text after the GQL query");
-    /* RETURN items, each named. */
-    put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
-    for (i = ret_at, items = 0; i < ret_end; i = j + 1) {
-        size_t as;
-        int depth;
-        char var[64];
-        for (j = i, depth = 0, as = 0; j < ret_end; j++) {
-            if (is_punct(g, j, "(") || is_punct(g, j, "[")) depth++;
-            else if (is_punct(g, j, ")") || is_punct(g, j, "]")) depth--;
-            else if (!depth && is_punct(g, j, ",")) break;
-            else if (!depth && is_kw(g, j, "as")) as = j;
-        }
-        if (j == i) return fail(g, i, "expected a RETURN item");
-        if (items++) put(o, ", ");
-        status = put_expr(g, o, i, as ? as : j);
-        if (status != DB_OK) return status;
-        if (as) {
-            put(o, " ");
-            for (as++; as < j; as++) put_tok(g, o, as);
-        } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) && find_var(g, var)) {
-            out_t n;
-            memset(&n, 0, sizeof(n));
-            n.db = g->db;
-            put_n(&n, g->sql + g->toks[i].at, g->toks[i + 2].at + g->toks[i + 2].len - g->toks[i].at);
-            if (n.failed) return db_alloc_error(g->db);
-            put(o, " AS ");
-            put_quoted(o, n.text);
-            db_free(g->db, n.text);
-        } else if (j == i + 1 && name_of(g, i, var, NULL) && find_var(g, var)) {
-            put(o, " AS ");
-            put_quoted(o, var);
-        }
-    }
     /* The outer condition: WHERE, moved filters, and the keys shared by
      * paths, read before FROM is written so its columns exist. */
     memset(&cond, 0, sizeof(cond));
@@ -944,10 +876,8 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
         out_t scratch;
         memset(&scratch, 0, sizeof(scratch));
         scratch.db = g->db;
-        if (status == DB_OK && group_at) status = put_expr(g, &scratch, group_at, group_end);
-        if (status == DB_OK && order_at) status = put_expr(g, &scratch, order_at, order_end);
-        if (status == DB_OK && offset_at) status = put_expr(g, &scratch, offset_at, offset_end);
-        if (status == DB_OK && limit_at) status = put_expr(g, &scratch, limit_at, limit_end);
+        for (i = 0; status == DB_OK && i < nextra; i++)
+            if (extra[i].end > extra[i].at) status = put_expr(g, &scratch, extra[i].at, extra[i].end);
         db_free(g->db, scratch.text);
     }
     /* A path with no column reads its first element's key. */
@@ -988,6 +918,844 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start)
         put_out(o, &cond, 0, cond.size);
     }
     db_free(g->db, cond.text);
+    /* Parameters in the outer condition came after the paths' in the
+     * GQL text only if they were written there: check the order below. */
+    return DB_OK;
+}
+
+/* The database's only property graph, as USE would name it. */
+static db_status_t only_graph(gql_t *g, char *name)
+{
+    db_status_t status;
+    out_t q;
+    status = db_graph_only(g->db, name);
+    if (status != DB_OK) return status;
+    g->graph[0] = '\0';
+    memset(&q, 0, sizeof(q));
+    q.db = g->db;
+    put_quoted(&q, name);
+    if (q.failed || q.size >= sizeof(g->graph)) { db_free(g->db, q.text); return db_alloc_error(g->db); }
+    strcpy(g->graph, q.text);
+    db_free(g->db, q.text);
+    status = db_graph_spec_get(g->db, name, &g->spec);
+    if (status == DB_OK) strcpy(g->graph_name, name);
+    return status;
+}
+
+/* ---- data-changing statements -----------------------------------------
+ *
+ *   [USE graph] INSERT pattern [, pattern ...]
+ *   [USE graph] MATCH ... [WHERE ...] INSERT pattern [, ...]
+ *                                   | SET var.prop = value [, ...]
+ *                                   | REMOVE var.prop [, ...]
+ *                                   | [DETACH | NODETACH] DELETE var [, ...]
+ *
+ * become one BEGIN ATOMIC block. The MATCH runs once, into the temporary
+ * table "gql binding" (each variable's key, and each value that reads a
+ * variable), as GQL's binding table; the change then reads that table:
+ * an UPDATE or MERGE per variable SET, DELETEs (DETACH first deleting
+ * the edges of the vertices it deletes, NODETACH refusing them with
+ * G1001), INSERTs of each new vertex, then of each new edge, its ends
+ * the keys bound or the new vertices' own. */
+
+static int is_var_at(gql_t *g, size_t t, size_t from, size_t to)
+{
+    char var[64];
+    return (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+           find_var(g, var) != NULL && !(t > from && is_punct(g, t - 1, ".")) &&
+           !(t + 1 < to && is_punct(g, t + 1, "(") && !is_punct(g, t + 1, "."));
+}
+
+/* Whether the value's tokens read a variable of the MATCH. */
+static int reads_vars(gql_t *g, size_t from, size_t to)
+{
+    size_t t;
+    for (t = from; t < to; t++)
+        if (is_var_at(g, t, from, to)) return 1;
+    return 0;
+}
+
+/* A value's end: a , or ; at its depth, or the } or ) it is inside. */
+static size_t value_end(const gql_t *g, size_t t)
+{
+    int depth;
+    for (depth = 0; g->toks[t].kind != T_END; t++) {
+        if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) depth++;
+        else if (is_punct(g, t, ")") || is_punct(g, t, "]") || is_punct(g, t, "}")) {
+            if (!depth) break;
+            depth--;
+        } else if (!depth && (is_punct(g, t, ",") || is_punct(g, t, ";"))) break;
+    }
+    return t;
+}
+
+/* Inside ( ) or [ ] of an INSERT: [var] [: label | IS label] [{k: value, ...}]. */
+static db_status_t fresh_element(gql_t *g, size_t *t, int edge, const char *close)
+{
+    fresh_t *f;
+    if (g->nfresh == GQL_FRESH) return fail(g, *t, "too many elements to insert");
+    f = &g->fresh[g->nfresh];
+    memset(f, 0, sizeof(*f));
+    f->edge = edge;
+    if ((g->toks[*t].kind == T_IDENT && !is_kw(g, *t, "is")) || g->toks[*t].kind == T_QIDENT) {
+        if (!name_of(g, *t, f->var, NULL)) return fail(g, *t, "name too long");
+        (*t)++;
+    }
+    if (is_punct(g, *t, ":") || is_kw(g, *t, "is")) {
+        (*t)++;
+        if (!name_of(g, *t, f->label, &f->label_quoted)) return fail(g, *t, "expected a label");
+        (*t)++;
+        if (is_punct(g, *t, "&") || is_punct(g, *t, "|") || is_punct(g, *t, "!") || is_punct(g, *t, "%"))
+            return fail(g, *t, "label expressions are not supported; name one label");
+    }
+    if (is_punct(g, *t, "{")) {
+        (*t)++;
+        while (!is_punct(g, *t, "}")) {
+            if (f->pairs == GQL_PAIRS) return fail(g, *t, "too many properties in one map");
+            if (g->toks[*t].kind != T_IDENT && g->toks[*t].kind != T_QIDENT) return fail(g, *t, "expected a property");
+            f->name_at[f->pairs] = *t;
+            (*t)++;
+            if (!is_punct(g, *t, ":")) return fail(g, *t, "expected : in a property map");
+            (*t)++;
+            f->value_at[f->pairs] = *t;
+            *t = value_end(g, *t);
+            if (*t == f->value_at[f->pairs]) return fail(g, *t, "expected a value");
+            f->value_end[f->pairs] = *t;
+            f->column[f->pairs] = -1;
+            f->pairs++;
+            if (is_punct(g, *t, ",")) (*t)++;
+            else if (!is_punct(g, *t, "}")) return fail(g, *t, "expected , or } in a property map");
+        }
+        (*t)++;
+    }
+    if (!is_punct(g, *t, close))
+        return fail(g, *t, close[0] == ')' ? "expected ) after a vertex" : "expected ] after an edge");
+    (*t)++;
+    g->nfresh++;
+    return DB_OK;
+}
+
+static db_status_t fresh_pattern(gql_t *g, size_t *t)
+{
+    db_status_t status;
+    for (;;) {
+        if (!is_punct(g, *t, "(")) return fail(g, *t, "expected ( to start a vertex");
+        (*t)++;
+        status = fresh_element(g, t, 0, ")");
+        if (status != DB_OK) return status;
+        if (is_punct(g, *t, "-") && is_punct(g, *t + 1, "[")) {
+            *t += 2;
+            status = fresh_element(g, t, 1, "]");
+            if (status != DB_OK) return status;
+            if (!is_punct(g, *t, "->")) return fail(g, *t, "an inserted edge has a direction: -[...]->");
+            g->fresh[g->nfresh - 1].direction = '>';
+            (*t)++;
+        } else if (is_punct(g, *t, "<-") && is_punct(g, *t + 1, "[")) {
+            *t += 2;
+            status = fresh_element(g, t, 1, "]");
+            if (status != DB_OK) return status;
+            if (!is_punct(g, *t, "-")) return fail(g, *t, "expected - after <-[...]");
+            g->fresh[g->nfresh - 1].direction = '<';
+            (*t)++;
+        } else if (is_punct(g, *t, "->") || is_punct(g, *t, "<-")) {
+            if (g->nfresh == GQL_FRESH) return fail(g, *t, "too many elements to insert");
+            memset(&g->fresh[g->nfresh], 0, sizeof(fresh_t));
+            g->fresh[g->nfresh].edge = 1;
+            g->fresh[g->nfresh].direction = is_punct(g, *t, "->") ? '>' : '<';
+            g->nfresh++;
+            (*t)++;
+        } else if (is_punct(g, *t, "-")) {
+            return fail(g, *t, "an inserted edge has a direction: -> or <-");
+        } else return DB_OK;
+    }
+}
+
+static const db_graph_vertex_def_t *vertex_def(const gql_t *g, const char *label)
+{
+    size_t i;
+    for (i = 0; i < g->spec->vertices; i++)
+        if (!strcmp(g->spec->vertex[i].label, label)) return &g->spec->vertex[i];
+    return NULL;
+}
+
+static const db_graph_edge_def_t *edge_def(const gql_t *g, const char *label)
+{
+    size_t i;
+    for (i = 0; i < g->spec->edges; i++)
+        if (!strcmp(g->spec->edge[i].label, label)) return &g->spec->edge[i];
+    return NULL;
+}
+
+/* A label as written, as the graph stores it. */
+static int stored_label(const gql_t *g, int edge, char *label, int quoted)
+{
+    size_t i, n;
+    n = edge ? g->spec->edges : g->spec->vertices;
+    for (i = 0; i < n; i++) {
+        const char *stored;
+        stored = edge ? g->spec->edge[i].label : g->spec->vertex[i].label;
+        if (quoted ? !strcmp(stored, label) : !ci_cmp(stored, label)) {
+            strcpy(label, stored);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The table and key of an element variable of the MATCH. */
+static db_status_t var_member(gql_t *g, const char *var, const char **table, const char **key, int *edge,
+                              size_t *index)
+{
+    elem_t *e;
+    e = find_var(g, var);
+    if (!e) return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a variable the MATCH does not bind");
+    *index = (size_t)(e - g->elems);
+    *edge = e->edge;
+    if (e->edge) {
+        const db_graph_edge_def_t *d;
+        d = edge_def(g, e->label);
+        if (!d) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown graph label");
+        *table = d->table;
+        *key = d->id;
+    } else {
+        const db_graph_vertex_def_t *d;
+        d = vertex_def(g, e->label);
+        if (!d) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown graph label");
+        *table = d->table;
+        *key = d->id;
+    }
+    return DB_OK;
+}
+
+static void put_key_name(out_t *o, size_t index)
+{
+    char text[32];
+    sprintf(text, "\"gql k%lu\"", (unsigned long)index);
+    put(o, text);
+}
+
+static void put_computed(out_t *o, int column)
+{
+    char text[32];
+    sprintf(text, "\"gql x%d\"", column);
+    put(o, text);
+}
+
+/* `IN (SELECT key FROM "gql binding")`, or through the vertex's own
+ * table when the edge refers to another of its columns. */
+static void put_bound_keys(out_t *o, size_t index, const char *table, const char *key, const char *referenced)
+{
+    put(o, " IN (SELECT ");
+    if (strcmp(referenced, key)) {
+        put_quoted(o, referenced);
+        put(o, " FROM ");
+        put_quoted(o, table);
+        put(o, " WHERE ");
+        put_quoted(o, key);
+        put(o, " IN (SELECT ");
+        put_key_name(o, index);
+        put(o, " FROM \"gql binding\"))");
+        return;
+    }
+    put_key_name(o, index);
+    put(o, " FROM \"gql binding\")");
+}
+
+/* A value: in place, or its binding column. */
+static db_status_t put_value(gql_t *g, out_t *o, size_t at, size_t end, int column, const char *row)
+{
+    if (column >= 0) {
+        if (row) {
+            put(o, row);
+            put(o, ".");
+        }
+        put_computed(o, column);
+        return DB_OK;
+    }
+    put(o, "(");
+    put_expr(g, o, at, end);
+    put(o, ")");
+    return DB_OK;
+}
+
+/* The fresh vertex an edge's end is: the one before or after it. */
+static fresh_t *end_vertex(gql_t *g, size_t edge, int after)
+{
+    fresh_t *v;
+    size_t i;
+    v = &g->fresh[after ? edge + 1 : edge - 1];
+    if (!v->again) return v;
+    for (i = 0; i < g->nfresh; i++)
+        if (!g->fresh[i].edge && !g->fresh[i].again && !g->fresh[i].bound && !strcmp(g->fresh[i].var, v->var))
+            return &g->fresh[i];
+    return v;
+}
+
+/* The value of a fresh vertex's column, for an edge to it. */
+static db_status_t fresh_column_value(gql_t *g, out_t *o, fresh_t *v, const char *column, int match)
+{
+    const db_graph_vertex_def_t *d;
+    size_t k;
+    char prop[64], backing[64];
+    db_status_t status;
+    if (v->bound) {
+        const char *table, *key;
+        int edge;
+        size_t index;
+        status = var_member(g, v->var, &table, &key, &edge, &index);
+        if (status != DB_OK) return status;
+        if (!strcmp(column, key)) {
+            put(o, "\"gql m\".");
+            put_key_name(o, index);
+        } else {
+            put(o, "(SELECT ");
+            put_quoted(o, column);
+            put(o, " FROM ");
+            put_quoted(o, table);
+            put(o, " WHERE ");
+            put_quoted(o, key);
+            put(o, " = \"gql m\".");
+            put_key_name(o, index);
+            put(o, ")");
+        }
+        return DB_OK;
+    }
+    d = vertex_def(g, v->label);
+    for (k = 0; d && k < v->pairs; k++) {
+        if (!name_of(g, v->name_at[k], prop, NULL)) continue;
+        status = db_graph_property_column(g->db, g->graph_name, 0, v->label, prop, d->id, backing);
+        if (status != DB_OK) return status;
+        if (!strcmp(backing, column)) return put_value(g, o, v->value_at[k], v->value_end[k], v->column[k],
+                                                       match ? "\"gql m\"" : NULL);
+    }
+    return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "an edge to a new vertex needs the vertex's key property");
+}
+
+/* The labels of an INSERT's elements: written, or for an edge the only
+ * one between its ends. */
+static db_status_t fresh_labels(gql_t *g, int match)
+{
+    size_t i, j;
+    for (i = 0; i < g->nfresh; i++) {
+        fresh_t *f;
+        f = &g->fresh[i];
+        if (f->edge) continue;
+        if (f->var[0] && match && find_var(g, f->var)) {
+            elem_t *e;
+            e = find_var(g, f->var);
+            if (e->edge) return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "an edge variable where a vertex goes");
+            if (f->label[0] || f->pairs)
+                return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a vertex the MATCH binds takes no label or "
+                                     "properties in an INSERT");
+            f->bound = 1;
+            strcpy(f->label, e->label);
+            continue;
+        }
+        for (j = 0; f->var[0] && j < i; j++)
+            if (!g->fresh[j].edge && !strcmp(g->fresh[j].var, f->var)) break;
+        if (f->var[0] && j < i) {
+            if (f->label[0] || f->pairs)
+                return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a new vertex takes its label and properties once");
+            f->again = 1;
+            strcpy(f->label, g->fresh[j].label);
+            f->bound = g->fresh[j].bound;
+            continue;
+        }
+        if (f->label[0]) {
+            if (!stored_label(g, 0, f->label, f->label_quoted))
+                return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown vertex label");
+        } else if (g->spec->vertices == 1) strcpy(f->label, g->spec->vertex[0].label);
+        else return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "give a new vertex its label");
+    }
+    for (i = 0; i < g->nfresh; i++) {
+        fresh_t *f, *a, *b;
+        const char *source, *target;
+        size_t found, pick;
+        f = &g->fresh[i];
+        if (!f->edge) continue;
+        if (f->var[0] && match && find_var(g, f->var))
+            return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "an INSERT makes new edges, not the MATCH's");
+        a = end_vertex(g, i, 0);
+        b = end_vertex(g, i, 1);
+        source = vertex_def(g, f->direction == '>' ? a->label : b->label)->table;
+        target = vertex_def(g, f->direction == '>' ? b->label : a->label)->table;
+        if (f->label[0]) {
+            const db_graph_edge_def_t *d;
+            if (!stored_label(g, 1, f->label, f->label_quoted))
+                return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown edge label");
+            d = edge_def(g, f->label);
+            if (strcmp(d->src_table, source) || strcmp(d->dst_table, target))
+                return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "the edge's label joins other vertex labels");
+            continue;
+        }
+        for (j = found = pick = 0; j < g->spec->edges; j++)
+            if (!strcmp(g->spec->edge[j].src_table, source) && !strcmp(g->spec->edge[j].dst_table, target)) {
+                found++;
+                pick = j;
+            }
+        if (found != 1) return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "cannot tell an edge's label: give it one");
+        strcpy(f->label, g->spec->edge[pick].label);
+    }
+    return DB_OK;
+}
+
+/* The binding's columns: each variable's key and each value that reads
+ * a variable, as written in the GQL. */
+static db_status_t put_binding_list(gql_t *g, out_t *o)
+{
+    size_t i, k, n, index;
+    unsigned char keyed[GQL_ELEMENTS];
+    db_status_t status;
+    memset(keyed, 0, sizeof(keyed));
+    n = 0;
+    for (i = 0; i < g->nchange; i++) {
+        const char *table, *key;
+        int edge;
+        status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
+        if (status != DB_OK) return status;
+        keyed[index] = 1;
+    }
+    for (i = 0; i < g->nfresh; i++)
+        if (g->fresh[i].bound) {
+            const char *table, *key;
+            int edge;
+            status = var_member(g, g->fresh[i].var, &table, &key, &edge, &index);
+            if (status != DB_OK) return status;
+            keyed[index] = 1;
+        }
+    for (i = 0; i < g->nelem; i++) {
+        size_t c;
+        char key[64];
+        if (!keyed[i]) continue;
+        status = key_column(g, &g->elems[i], key);
+        if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
+        if (status != DB_OK) return status;
+        if (n++) put(o, ", ");
+        column_name(g, o, c);
+        put(o, " AS ");
+        put_key_name(o, i);
+    }
+    for (i = 0; i < g->nchange; i++) {
+        change_t *c;
+        c = &g->changes[i];
+        if (c->value_end == c->value_at || !reads_vars(g, c->value_at, c->value_end)) continue;
+        c->column = (int)g->computed++;
+        if (n++) put(o, ", ");
+        put(o, "(");
+        status = put_expr(g, o, c->value_at, c->value_end);
+        if (status != DB_OK) return status;
+        put(o, ") AS ");
+        put_computed(o, c->column);
+    }
+    for (i = 0; i < g->nfresh; i++)
+        for (k = 0; k < g->fresh[i].pairs; k++) {
+            fresh_t *f;
+            f = &g->fresh[i];
+            if (!reads_vars(g, f->value_at[k], f->value_end[k])) continue;
+            f->column[k] = (int)g->computed++;
+            if (n++) put(o, ", ");
+            put(o, "(");
+            status = put_expr(g, o, f->value_at[k], f->value_end[k]);
+            if (status != DB_OK) return status;
+            put(o, ") AS ");
+            put_computed(o, f->column[k]);
+        }
+    if (!n) put(o, "1 AS \"gql one\"");
+    return DB_OK;
+}
+
+/* SET and REMOVE: per variable, an UPDATE of its rows, or a MERGE when a
+ * value reads the binding. */
+static db_status_t put_sets(gql_t *g, out_t *o)
+{
+    size_t i, j, index;
+    unsigned char done[GQL_CHANGES];
+    db_status_t status;
+    memset(done, 0, sizeof(done));
+    for (i = 0; i < g->nchange; i++) {
+        const char *table, *key;
+        int edge, merge, n;
+        char column[64];
+        if (done[i]) continue;
+        status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
+        if (status != DB_OK) return status;
+        for (j = i, merge = 0; j < g->nchange; j++)
+            if (!strcmp(g->changes[j].var, g->changes[i].var) && g->changes[j].column >= 0) merge = 1;
+        if (merge) {
+            put(o, "MERGE INTO ");
+            put_quoted(o, table);
+            put(o, " USING (SELECT DISTINCT ");
+            put_key_name(o, index);
+            for (j = i; j < g->nchange; j++)
+                if (!strcmp(g->changes[j].var, g->changes[i].var) && g->changes[j].column >= 0) {
+                    put(o, ", ");
+                    put_computed(o, g->changes[j].column);
+                }
+            put(o, " FROM \"gql binding\") AS \"gql m\" ON ");
+            put_quoted(o, table);
+            put(o, ".");
+            put_quoted(o, key);
+            put(o, " = \"gql m\".");
+            put_key_name(o, index);
+            put(o, " WHEN MATCHED THEN UPDATE SET ");
+        } else {
+            put(o, "UPDATE ");
+            put_quoted(o, table);
+            put(o, " SET ");
+        }
+        for (j = i, n = 0; j < g->nchange; j++) {
+            change_t *c;
+            c = &g->changes[j];
+            if (strcmp(c->var, g->changes[i].var)) continue;
+            done[j] = 1;
+            status = db_graph_property_column(g->db, g->graph_name, edge, find_var(g, c->var)->label, c->prop, key,
+                                              column);
+            if (status != DB_OK) return status;
+            if (!strcmp(column, key))
+                return db_fail_state(g->db, "0A000", DB_SYNTAX, 0, "a key property cannot change");
+            if (n++) put(o, ", ");
+            put_quoted(o, column);
+            put(o, " = ");
+            if (c->value_end == c->value_at) put(o, "NULL");
+            else put_value(g, o, c->value_at, c->value_end, c->column, "\"gql m\"");
+        }
+        if (!merge) {
+            put(o, " WHERE ");
+            put_quoted(o, key);
+            put_bound_keys(o, index, table, key, key);
+        }
+        put(o, "; ");
+    }
+    return DB_OK;
+}
+
+/* DELETE: the edges named, then the vertices', after their edges went
+ * (DETACH) or were found to be none (NODETACH). */
+static db_status_t put_deletes(gql_t *g, out_t *o)
+{
+    size_t i, j, index;
+    int pass;
+    db_status_t status;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < g->nchange; i++) {
+            const char *table, *key;
+            int edge;
+            status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
+            if (status != DB_OK) return status;
+            if (edge != !pass) continue;
+            for (j = 0; !edge && j < g->spec->edges; j++) {
+                const db_graph_edge_def_t *d;
+                int from, to;
+                d = &g->spec->edge[j];
+                from = !strcmp(d->src_table, table);
+                to = !strcmp(d->dst_table, table);
+                if (!from && !to) continue;
+                put(o, g->detach ? "DELETE FROM " : "IF EXISTS (SELECT 1 FROM ");
+                put_quoted(o, d->table);
+                put(o, " WHERE ");
+                if (from) {
+                    put_quoted(o, d->src);
+                    put_bound_keys(o, index, table, key, d->src_id);
+                }
+                if (from && to) put(o, " OR ");
+                if (to) {
+                    put_quoted(o, d->dst);
+                    put_bound_keys(o, index, table, key, d->dst_id);
+                }
+                put(o, g->detach ? "; " : ") THEN SIGNAL SQLSTATE 'G1001' SET MESSAGE_TEXT = "
+                                          "'a vertex to delete has edges: DETACH DELETE deletes them'; END IF; ");
+            }
+            put(o, "DELETE FROM ");
+            put_quoted(o, table);
+            put(o, " WHERE ");
+            put_quoted(o, key);
+            put_bound_keys(o, index, table, key, key);
+            put(o, "; ");
+        }
+    return DB_OK;
+}
+
+/* INSERT: each new vertex, then each new edge. */
+static db_status_t put_inserts(gql_t *g, out_t *o, int match)
+{
+    size_t i, k;
+    int pass;
+    db_status_t status;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < g->nfresh; i++) {
+            fresh_t *f;
+            const char *table, *key;
+            char column[64], prop[64];
+            size_t n;
+            f = &g->fresh[i];
+            if (f->edge != pass || (!f->edge && (f->bound || f->again))) continue;
+            if (f->edge) {
+                const db_graph_edge_def_t *d;
+                d = edge_def(g, f->label);
+                table = d->table;
+                key = d->id;
+            } else {
+                const db_graph_vertex_def_t *d;
+                d = vertex_def(g, f->label);
+                table = d->table;
+                key = d->id;
+            }
+            put(o, "INSERT INTO ");
+            put_quoted(o, table);
+            if (!f->pairs && !f->edge && !match) {
+                put(o, " DEFAULT VALUES; ");
+                continue;
+            }
+            if (!f->pairs && !f->edge)
+                return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "give the new vertex a property");
+            put(o, " (");
+            for (k = n = 0; k < f->pairs; k++) {
+                if (!name_of(g, f->name_at[k], prop, NULL)) return fail(g, f->name_at[k], "name too long");
+                status = db_graph_property_column(g->db, g->graph_name, f->edge, f->label, prop, key, column);
+                if (status != DB_OK) return status;
+                if (n++) put(o, ", ");
+                put_quoted(o, column);
+            }
+            if (f->edge) {
+                const db_graph_edge_def_t *d;
+                d = edge_def(g, f->label);
+                if (n++) put(o, ", ");
+                put_quoted(o, d->src);
+                put(o, ", ");
+                put_quoted(o, d->dst);
+            }
+            put(o, match ? ") SELECT " : ") VALUES (");
+            for (k = n = 0; k < f->pairs; k++) {
+                if (n++) put(o, ", ");
+                status = put_value(g, o, f->value_at[k], f->value_end[k], f->column[k], match ? "\"gql m\"" : NULL);
+                if (status != DB_OK) return status;
+            }
+            if (f->edge) {
+                const db_graph_edge_def_t *d;
+                fresh_t *source, *target;
+                d = edge_def(g, f->label);
+                source = end_vertex(g, i, f->direction == '<');
+                target = end_vertex(g, i, f->direction == '>');
+                if (n++) put(o, ", ");
+                status = fresh_column_value(g, o, source, d->src_id, match);
+                if (status != DB_OK) return status;
+                put(o, ", ");
+                status = fresh_column_value(g, o, target, d->dst_id, match);
+                if (status != DB_OK) return status;
+            }
+            put(o, match ? " FROM \"gql binding\" AS \"gql m\"; " : "); ");
+        }
+    return DB_OK;
+}
+
+static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t where_at, size_t where_end, int match)
+{
+    db_status_t status;
+    size_t i;
+    if (is_kw(g, t, "detach") || is_kw(g, t, "nodetach")) {
+        g->detach = is_kw(g, t, "detach");
+        t++;
+        if (!is_kw(g, t, "delete")) return fail(g, t, "expected DELETE");
+    }
+    if (is_kw(g, t, "insert")) {
+        g->verb = 'I';
+        t++;
+        for (;;) {
+            status = fresh_pattern(g, &t);
+            if (status != DB_OK) return status;
+            if (!is_punct(g, t, ",")) break;
+            t++;
+        }
+        status = fresh_labels(g, match);
+        if (status != DB_OK) return status;
+    } else {
+        g->verb = is_kw(g, t, "set") ? 'S' : is_kw(g, t, "remove") ? 'R' : 'D';
+        t++;
+        for (;;) {
+            change_t *c;
+            if (g->nchange == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
+            c = &g->changes[g->nchange];
+            memset(c, 0, sizeof(*c));
+            c->column = -1;
+            if (!name_of(g, t, c->var, NULL)) return fail(g, t, "expected a variable");
+            t++;
+            if (g->verb != 'D') {
+                if (!is_punct(g, t, ".") || !name_of(g, t + 1, c->prop, NULL))
+                    return fail(g, t, is_punct(g, t, ":") ? "labels are tables here: SET and REMOVE take var.property"
+                                                         : "expected var.property");
+                t += 2;
+                if (g->verb == 'S') {
+                    if (!is_punct(g, t, "=")) return fail(g, t, "expected = in SET");
+                    c->value_at = ++t;
+                    t = c->value_end = value_end(g, t);
+                    if (c->value_end == c->value_at) return fail(g, t, "expected a value");
+                }
+            }
+            if (!find_var(g, c->var)) return fail(g, t - 1, "a variable the MATCH does not bind");
+            g->nchange++;
+            if (!is_punct(g, t, ",")) break;
+            t++;
+        }
+    }
+    if (is_punct(g, t, ";")) t++;
+    if (g->toks[t].kind != T_END) {
+        if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
+            is_kw(g, t, "detach") || is_kw(g, t, "nodetach") || is_kw(g, t, "return"))
+            return fail(g, t, "one data-changing clause per GQL statement here, and no RETURN after it");
+        return fail(g, t, "unexpected text after the GQL statement");
+    }
+    if (!match) {
+        for (i = 0; i < g->nfresh; i++) {
+            size_t k;
+            for (k = 0; k < g->fresh[i].pairs; k++)
+                if (reads_vars(g, g->fresh[i].value_at[k], g->fresh[i].value_end[k]))
+                    return fail(g, g->fresh[i].value_at[k], "a value reads a variable no MATCH binds");
+        }
+        put(o, "BEGIN ATOMIC ");
+        status = put_inserts(g, o, 0);
+        if (status != DB_OK) return status;
+        put(o, "END");
+        return o->failed ? db_alloc_error(g->db) : DB_OK;
+    }
+    put(o, "BEGIN ATOMIC CREATE TEMPORARY TABLE \"gql binding\" AS SELECT ");
+    status = put_binding_list(g, o);
+    if (status == DB_OK) status = put_source(g, o, where_at, where_end, NULL, 0);
+    if (status != DB_OK) return status;
+    put(o, "; ");
+    if (g->verb == 'S' || g->verb == 'R') status = put_sets(g, o);
+    else if (g->verb == 'D') status = put_deletes(g, o);
+    else status = put_inserts(g, o, 1);
+    if (status != DB_OK) return status;
+    put(o, "DROP TABLE \"gql binding\"; END");
+    if (o->failed) return db_alloc_error(g->db);
+    for (i = 1; i < o->nparam && !o->params_lost; i++)
+        if (o->params[i - 1] > o->params[i]) break;
+    if (o->params_lost || i < o->nparam)
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                             "these ? parameters would change order: write literals in values that read variables");
+    return DB_OK;
+}
+
+static db_status_t compile(gql_t *g, out_t *o, size_t start)
+{
+    size_t t, where_at, where_end, ret_at, ret_end, group_at, group_end, order_at, order_end;
+    size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
+    int distinct;
+    char name[130];
+    db_status_t status;
+    t = start;
+    g->graph[0] = '\0';
+    if (is_kw(g, t, "use")) {
+        int quoted;
+        t++;
+        if (!name_of(g, t, name, &quoted)) return fail(g, t, "expected a graph name after USE");
+        strcpy(g->graph, "");
+        memcpy(g->graph, g->sql + g->toks[t].at, g->toks[t].len < 129 ? g->toks[t].len : 129);
+        g->graph[g->toks[t].len < 129 ? g->toks[t].len : 129] = '\0';
+        status = db_graph_spec_get(g->db, name, &g->spec);
+        if (status != DB_OK) return status;
+        strcpy(g->graph_name, name);
+        t++;
+    }
+    if (is_kw(g, t, "insert")) {
+        /* INSERT alone: no MATCH. */
+        if (!g->spec) {
+            status = only_graph(g, name);
+            if (status != DB_OK) return status;
+        }
+        return compile_change(g, o, t, 0, 0, 0);
+    }
+    if (!is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
+    t++;
+    if (!g->spec) {
+        status = only_graph(g, name);
+        if (status != DB_OK) return status;
+    }
+    for (;;) {
+        status = path(g, &t);
+        if (status != DB_OK) return status;
+        if (!is_punct(g, t, ",")) break;
+        t++;
+    }
+    status = resolve_labels(g);
+    if (status != DB_OK) return status;
+    where_at = where_end = ret_at = ret_end = group_at = group_end = order_at = order_end = 0;
+    offset_at = offset_end = limit_at = limit_end = 0;
+    if (is_kw(g, t, "where")) { where_at = ++t; t = where_end = clause_end(g, t); }
+    if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
+        is_kw(g, t, "detach") || is_kw(g, t, "nodetach"))
+        return compile_change(g, o, t, where_at, where_end, 1);
+    if (!is_kw(g, t, "return")) {
+        if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "next") || is_kw(g, t, "let") ||
+            is_kw(g, t, "filter") || is_kw(g, t, "union"))
+            return fail(g, t, "one MATCH and one RETURN per GQL query here");
+        return fail(g, t, "expected RETURN");
+    }
+    t++;
+    distinct = 0;
+    if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
+    else if (is_kw(g, t, "all")) t++;
+    if (is_punct(g, t, "*")) return fail(g, t, "RETURN * is not supported; name the items");
+    ret_at = t;
+    t = ret_end = clause_end(g, t);
+    if (is_kw(g, t, "group")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
+        group_at = t + 2;
+        t = group_end = clause_end(g, t + 2);
+    }
+    if (is_kw(g, t, "order")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected ORDER BY");
+        order_at = t + 2;
+        t = order_end = clause_end(g, t + 2);
+    }
+    for (i = 0; i < 2; i++) {
+        if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
+        if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
+    }
+    if (is_punct(g, t, ";")) t++;
+    if (g->toks[t].kind != T_END) return fail(g, t, "unexpected text after the GQL query");
+    /* RETURN items, each named. */
+    put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
+    for (i = ret_at, items = 0; i < ret_end; i = j + 1) {
+        size_t as;
+        int depth;
+        char var[64];
+        for (j = i, depth = 0, as = 0; j < ret_end; j++) {
+            if (is_punct(g, j, "(") || is_punct(g, j, "[")) depth++;
+            else if (is_punct(g, j, ")") || is_punct(g, j, "]")) depth--;
+            else if (!depth && is_punct(g, j, ",")) break;
+            else if (!depth && is_kw(g, j, "as")) as = j;
+        }
+        if (j == i) return fail(g, i, "expected a RETURN item");
+        if (items++) put(o, ", ");
+        status = put_expr(g, o, i, as ? as : j);
+        if (status != DB_OK) return status;
+        if (as) {
+            put(o, " ");
+            for (as++; as < j; as++) put_tok(g, o, as);
+        } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) && find_var(g, var)) {
+            out_t n;
+            memset(&n, 0, sizeof(n));
+            n.db = g->db;
+            put_n(&n, g->sql + g->toks[i].at, g->toks[i + 2].at + g->toks[i + 2].len - g->toks[i].at);
+            if (n.failed) return db_alloc_error(g->db);
+            put(o, " AS ");
+            put_quoted(o, n.text);
+            db_free(g->db, n.text);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && find_var(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+        }
+    }
+    {
+        range_t extra[4];
+        extra[0].at = group_at; extra[0].end = group_end;
+        extra[1].at = order_at; extra[1].end = order_end;
+        extra[2].at = offset_at; extra[2].end = offset_end;
+        extra[3].at = limit_at; extra[3].end = limit_end;
+        status = put_source(g, o, where_at, where_end, extra, 4);
+        if (status != DB_OK) return status;
+    }
     /* Parameters in the outer condition came after the paths' in the
      * GQL text only if they were written there: check the order below. */
     if (group_at) {
@@ -1032,6 +1800,14 @@ static int starts_with_word(const char *s, size_t size, size_t *at, const char *
     return 1;
 }
 
+/* GQL's INSERT: INSERT and a (, which SQL never writes there. */
+static int gql_insert(const char *sql, size_t size, size_t at)
+{
+    if (!starts_with_word(sql, size, &at, "insert")) return 0;
+    while (at < size && isspace((unsigned char)sql[at])) at++;
+    return at < size && sql[at] == '(';
+}
+
 db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
 {
     gql_t *g;
@@ -1048,7 +1824,7 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     {
         size_t probe;
         probe = at;
-        if (!starts_with_word(sql, size, &probe, "match")) {
+        if (!starts_with_word(sql, size, &probe, "match") && !gql_insert(sql, size, at)) {
             /* USE graph MATCH, not MySQL's USE database. */
             probe = at;
             if (!starts_with_word(sql, size, &probe, "use")) return DB_OK;
@@ -1057,7 +1833,7 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
                 for (probe++; probe < size && sql[probe] != '"'; probe++) {}
                 probe++;
             } else while (probe < size && (isalnum((unsigned char)sql[probe]) || sql[probe] == '_')) probe++;
-            if (!starts_with_word(sql, size, &probe, "match")) return DB_OK;
+            if (!gql_insert(sql, size, probe) && !starts_with_word(sql, size, &probe, "match")) return DB_OK;
         }
     }
     g = (gql_t *)db_calloc(db, 1, sizeof(*g));
