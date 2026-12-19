@@ -698,6 +698,7 @@ typedef struct term {
     size_t column;
     int type;                      /* The column's, which the key is of. */
     const db_value_t *text;        /* DB_TEXT: the constant, keyed once the dictionary is. */
+    unsigned char *accept;         /* DB_TEXT ordered: by code, whether the string passes. */
     long modulo;                   /* 0: the column itself. */
     int op;                        /* OP_EQ .. OP_GE */
     long value;
@@ -807,15 +808,15 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             if ((a->kind != 0 && a->kind != 2) || b->kind != 1) return 0;
             terms[used].text = NULL;
             if (a->type == DB_TEXT) {
-                /* Equality of strings under the default collation: their
-                 * bytes. */
-                if ((op != OP_EQ && op != OP_NE) || b->constant->type != DB_TEXT || b->constant->zone ||
-                    b->constant->u.basic.integer)
-                    return 0;
+                /* Strings under the default collation: equal as their
+                 * bytes, ordered as their code points, which UTF-8's
+                 * bytes keep. */
+                if (b->constant->type != DB_TEXT || b->constant->zone || b->constant->u.basic.integer) return 0;
                 terms[used].text = b->constant;
                 b->value = -1;
             } else if (!constant_key(b->constant, a->type, &b->value))
                 return 0;
+            terms[used].accept = NULL;
             terms[used].column = a->column;
             terms[used].type = a->type;
             terms[used].modulo = a->kind == 2 ? a->modulo : 0;
@@ -835,12 +836,24 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             x = &stack[top - 3];
             lo = &stack[top - 2];
             hi = &stack[top - 1];
-            if ((x->kind != 0 && x->kind != 2) || x->type == DB_TEXT || lo->kind != 1 || hi->kind != 1 ||
-                !constant_key(lo->constant, x->type, &lo->value) || !constant_key(hi->constant, x->type, &hi->value))
+            if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1) return 0;
+            terms[used].text = terms[used + 1].text = NULL;
+            terms[used].accept = terms[used + 1].accept = NULL;
+            if (x->type == DB_TEXT) {
+                const db_value_t *c[2];
+                size_t k;
+                c[0] = lo->constant;
+                c[1] = hi->constant;
+                for (k = 0; k < 2; k++)
+                    if (c[k]->type != DB_TEXT || c[k]->zone || c[k]->u.basic.integer) return 0;
+                terms[used].text = c[0];
+                terms[used + 1].text = c[1];
+                lo->value = hi->value = -1;
+            } else if (!constant_key(lo->constant, x->type, &lo->value) ||
+                       !constant_key(hi->constant, x->type, &hi->value))
                 return 0;
             terms[used].column = terms[used + 1].column = x->column;
             terms[used].type = terms[used + 1].type = x->type;
-            terms[used].text = terms[used + 1].text = NULL;
             terms[used].modulo = terms[used + 1].modulo = x->kind == 2 ? x->modulo : 0;
             terms[used].op = OP_GE;
             terms[used].value = lo->value;
@@ -915,6 +928,32 @@ static int run_program(db_t *db, const term_t *terms, const int *ops, size_t cou
     return 1;
 }
 
+/* A dictionary string against a constant: <0, 0, >0 by bytes. */
+static int dict_compare(const mirror_dict_t *d, size_t code, const db_value_t *v)
+{
+    size_t a, b;
+    int r;
+    a = d->sizes[code];
+    b = v->u.basic.text.size;
+    r = memcmp(d->text + d->offsets[code], v->u.basic.text.data, a < b ? a : b);
+    return r ? r : a < b ? -1 : a > b;
+}
+
+/* The codes that pass an ordered comparison of strings; NULL on memory. */
+static unsigned char *dict_accept(db_t *db, const mirror_dict_t *d, int op, const db_value_t *v)
+{
+    unsigned char *accept;
+    size_t c;
+    accept = (unsigned char *)db_alloc(db, d->count ? d->count : 1);
+    if (!accept) return NULL;
+    for (c = 0; c < d->count; c++) {
+        int r;
+        r = dict_compare(d, c, v);
+        accept[c] = (unsigned char)(op == OP_LT ? r < 0 : op == OP_LE ? r <= 0 : op == OP_GT ? r > 0 : r >= 0);
+    }
+    return accept;
+}
+
 static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char *mask, size_t n)
 {
     const long *v;
@@ -925,6 +964,10 @@ static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char 
     ok = c->valid;
     k = t->value;
     m = t->modulo;
+    if (t->accept) {
+        for (i = 0; i < n; i++) mask[i] &= (unsigned char)(ok[i] & t->accept[v[i]]);
+        return;
+    }
     for (i = 0; i < n; i++) mask[i] &= ok[i];
     if (m) {
         switch (t->op) {
@@ -1062,6 +1105,15 @@ int db_columnar_text(db_stmt_t *s, size_t column, long code, db_value_t *out)
     return 1;
 }
 
+static void release_accepts(db_t *db, term_t *terms, size_t count)
+{
+    size_t i;
+    for (i = 0; i < count; i++) {
+        db_free(db, terms[i].accept);
+        terms[i].accept = NULL;
+    }
+}
+
 /* Scratch the mirror keeps for its callers, at least `bytes` long, until
  * the next call or the mirror's next build; NULL without memory. */
 void *db_columnar_scratch(db_stmt_t *s, size_t bytes)
@@ -1112,12 +1164,22 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         *out = m->live;
         return DB_OK;
     }
+    for (i = 0; i < terms_count; i++)
+        if (m->columns[terms[i].column].type != terms[i].type) return DB_DONE;
     for (i = 0; i < terms_count; i++) {
         const mirror_dict_t *d;
-        if (m->columns[terms[i].column].type != terms[i].type) return DB_DONE;
         if (!terms[i].text) continue;
-        /* A string no row holds: -1, the key of none. */
         d = m->columns[terms[i].column].dict;
+        if (terms[i].op != OP_EQ && terms[i].op != OP_NE) {
+            terms[i].accept = dict_accept(s->db, d, terms[i].op, terms[i].text);
+            if (!terms[i].accept) {
+                release_accepts(s->db, terms, i);
+                db_clear_error(s->db);
+                return DB_DONE;
+            }
+            continue;
+        }
+        /* A string no row holds: -1, the key of none. */
         terms[i].value = dict_find(d, terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size,
                                    text_hash(terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size));
     }
@@ -1126,6 +1188,7 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
     if (any_or) {
         /* A disjunction: masks combined. */
         if (!run_program(s->db, terms, ops, ops_count, m->columns, m->live, m->mask, n)) {
+            release_accepts(s->db, terms, terms_count);
             db_clear_error(s->db);
             return DB_DONE;
         }
@@ -1134,6 +1197,7 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         memcpy(m->mask, m->live, n);
         for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
     }
+    release_accepts(s->db, terms, terms_count);
     *out = m->mask;
     return DB_OK;
 }
@@ -1161,7 +1225,9 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
         }
         ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
         if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN || ins->index >= DB_MAX_COLUMNS ||
-            (!mirror_type(ins->result_type) && (ins->result_type != DB_TEXT || agg->kind != AGG_COUNT)))
+            (!mirror_type(ins->result_type) &&
+             (ins->result_type != DB_TEXT ||
+              (agg->kind != AGG_COUNT && agg->kind != AGG_MIN && agg->kind != AGG_MAX))))
             return DB_DONE;
         if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
             agg->kind != AGG_AVG)
@@ -1204,6 +1270,40 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             for (k = 0; k < n; k++) rows += mask[k] & c->valid[k];
             state[i].type = DB_INTEGER;
             state[i].u.basic.integer = rows > DB_INTEGER_MAX ? DB_INTEGER_MAX : rows;
+        } else if (c->type == DB_TEXT) {
+            /* MIN or MAX of strings: the codes the kept rows hold, marked
+             * in one pass, then their strings compared once each; the best
+             * folded as the rows fold it. */
+            unsigned char *present;
+            size_t code, count;
+            long best;
+            int any;
+            count = c->dict->count;
+            present = (unsigned char *)db_calloc(db, count ? count : 1, 1);
+            if (!present) return db_alloc_error(db);
+            for (k = 0; k < n; k++)
+                if (mask[k] & c->valid[k]) present[c->values[k]] = 1;
+            any = 0;
+            best = 0;
+            for (code = 0; code < count; code++) {
+                db_value_t candidate;
+                int r;
+                if (!present[code]) continue;
+                if (any) {
+                    db_columnar_text(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index,
+                                     (long)code, &candidate);
+                    r = dict_compare(c->dict, (size_t)best, &candidate);
+                    if (agg->kind == AGG_MAX ? r >= 0 : r <= 0) continue;
+                }
+                best = (long)code;
+                any = 1;
+            }
+            db_free(db, present);
+            if (any) {
+                db_value_t x;
+                db_columnar_text(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index, best, &x);
+                status = db_fold_value(s, agg, &state[i], x);
+            }
         } else if (c->type != DB_INTEGER && agg->kind != AGG_MIN && agg->kind != AGG_MAX) {
             /* SUM and AVG of DOUBLEs (or of what the fold refuses): the
              * row path's fold, over the values in the rows' order. */

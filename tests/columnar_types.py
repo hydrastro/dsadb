@@ -10,8 +10,8 @@ DOUBLEs, and mixed types the mirror must refuse. Every query runs with
 columnar_scans on and off; results must be equal, values and types.
 DOUBLEs include -0.0, which the mirror has no key for. TEXT: a VARCHAR
 (a dictionary keys it), a CHAR(4) and a NOCASE column (left to rows),
-equality with literals, parameters, absent strings and an explicit
-COLLATE, and an ordering the dictionary cannot answer.
+equality and ordering (<, <=, >, >=, BETWEEN) with literals, parameters,
+absent strings and an explicit COLLATE, and MIN and MAX of strings.
 
 Grouped queries (GROUP BY an INTEGER, an INTEGER modulo a constant, a
 DATE or a string) compare their groups in order, with and without ORDER BY.
@@ -138,12 +138,13 @@ def text_term(rng):
     word = rng.choice(WORDS + ["absent"])
     if column == "c" and len(word) > 4:
         word = "ab"
-    op = rng.choice(["=", "<>"])
+    op = rng.choice(["=", "<>", "<", "<=", ">", ">="])
     if rng.random() < 0.1:
         # An explicit collation: rows decide.
         return "%s %s 'red' COLLATE NOCASE" % (column, op), []
-    if rng.random() < 0.05:
-        return "%s < 'b'" % column, []
+    if rng.random() < 0.15:
+        lo, hi = sorted(rng.sample(WORDS + ["absent", "m"], 2))
+        return "%s BETWEEN ? AND ?" % column, [lo, hi]
     if rng.random() < 0.5:
         return ("? %s %s" % (op, column) if rng.random() < 0.3 else "%s %s ?" % (column, op)), [word]
     return "%s %s '%s'" % (column, op, word), []
@@ -189,7 +190,7 @@ def query(rng):
     parts = []
     for _ in range(rng.randint(1, 4)):
         column = rng.choice(["x", "d", "ts", "t", "x", "g", "s", "c"])
-        kinds = ["count"] if column in ("s", "c") else ["count", "min", "max"] + (["sum", "avg"] if column in ("x", "g") else [])
+        kinds = ["count", "min", "max"] if column in ("s", "c") else ["count", "min", "max"] + (["sum", "avg"] if column in ("x", "g") else [])
         parts.append("%s(%s)" % (rng.choice(kinds), column))
     if rng.random() < 0.2:
         parts.append("count(*)")

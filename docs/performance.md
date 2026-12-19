@@ -377,14 +377,18 @@ not their whole value, and strings under a collation other than the
 default, CHAR columns and enumerations, whose equality is not their
 bytes'.
 
-What the arrays answer: `COUNT(*)`; `COUNT` of any of those columns;
-`MIN` and `MAX` of all but strings; `SUM` and `AVG` of INTEGERs, and of DOUBLEs through the
+What the arrays answer: `COUNT(*)`; `COUNT`, `MIN` and `MAX` of any of
+those columns (strings by code point, as the default collation orders
+them: the codes the kept rows hold are marked, then their strings
+compared once each); `SUM` and `AVG` of INTEGERs, and of DOUBLEs through the
 row path's own fold, over the values in the rows' order, so the
 rounding is the same; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
 `>`, `>=`, `BETWEEN`) between a column, or an INTEGER column modulo a
 constant, and constants or parameters of the column's type (or INTEGERs
-against a DOUBLE), and `=` and `<>` between a string column and a
-string (one no row holds matches nothing, at once), joined by AND
+against a DOUBLE), and `=`, `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`
+between a string column and strings (equality by code; an ordering by a
+table of the codes that pass, made once per query from the dictionary;
+a string no row holds matches nothing, at once), joined by AND
 and OR, nested (each term a mask of the rows for which it is TRUE; a
 conjunction narrows one mask, a disjunction combines them); `GROUP BY` one INTEGER column, such a
 column modulo a constant, a DATE column or a string column, with
@@ -393,8 +397,7 @@ the order the row scan gives them even without ORDER BY: the mirror
 fills the scan's hash map in the scan's order, presizes it where the
 scan does, copies string keys as the scan does, and leaves the query to
 the scan when the keys' text would pass the sort budget. Anything else (joins, NOT, other
-expressions, a DATE compared with a TIMESTAMP, strings ordered, MIN
-or MAX of strings, an explicit COLLATE, DISTINCT or FILTER, tables of fewer than
+expressions, a DATE compared with a TIMESTAMP, an explicit COLLATE, DISTINCT or FILTER, tables of fewer than
 64 rows) runs on rows as before. The results are the same either
 way, the groups in the same order, and a SUM past the INTEGER range fails
 as it does on rows; a randomized test compares the two paths after
@@ -439,6 +442,8 @@ five:
 | `country, MAX(price) WHERE status = 'paid' GROUP BY country` | 78.8 ms | 7.6 ms |
 | `COUNT(*), SUM(amount) WHERE status = 'new' OR amount > 990` | 33.3 ms | 4.2 ms |
 | `MAX(price) WHERE (status = 'paid' OR status = 'new') AND amount < 100` | 30.4 ms | 5.6 ms |
+| `MIN(city), MAX(city)`, 5,000 distinct cities | 39.2 ms | 1.8 ms |
+| `SUM(amount) WHERE city BETWEEN 'city1' AND 'city2'` | 34.0 ms | 1.9 ms |
 
 The trade-off with small writes. An insert does not make the arrays
 stale: when every write since the last query only appended rows, the
