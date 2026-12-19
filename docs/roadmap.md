@@ -9,14 +9,19 @@ the current behavior, so programs do not change when a switch arrives.
 
 ## Where the roadmap stands
 
-DSADB has a working embedded SQL engine and scoped server, graph, JSON, KV
-and vector features. The short-term goal is reliable recovery and
-authorization for those features, not a larger syntax checklist. A test
-can be green for the current slice while the complete SQL feature is
-still absent or unverified. Run [the core release gate](testing.md#core-release-gate)
+dsadb answers eight languages and APIs over one kernel: SQL, [GQL](gql.md),
+MongoDB's [document calls](documents.md), [key-value maps](integer-maps.md),
+[CQL](cql.md) with Cassandra's protocol, [MDX](mdx.md) on cubes, and the
+C library's [embedded API](embedding.md) and native calls
+([graph searches](graph-api.md), [vector candidates](vector-ann.md)).
+Each compiles into the same plans, transactions, log and catalog
+([engines](engines.md)), and each is a subset of its language, not a
+conformance claim. A test can be green for the current slice while the
+complete feature is still absent or unverified. Run [the core release gate](testing.md#core-release-gate)
 against the build you intend to use. For sampling ISO capability claims,
 use the separate [capability report](testing.md#capability-and-deployment-report).
-Neither check provides a percentage of SQL:2023 conformance.
+Neither check provides a percentage of SQL:2023 conformance. Codes in
+parentheses, such as S05, name tasks in the project's planner.
 
 | Track | Current implementation and evidence | Gate before expanding |
 | --- | --- | --- |
@@ -24,9 +29,12 @@ Neither check provides a percentage of SQL:2023 conformance.
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
 | Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s linear `MATCH ... RETURN` compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and the GQL statements beyond linear queries. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
-| KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching. |
-| Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design. The temporary projection is not a persistent ANN index. |
-| Server | Same-host TCP concurrent commit-prefix, promotion and rewind regression. A separate direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
+| Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
+| KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
+| Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords and TLS. DataStax's Python driver and cqlsh are checked against it. | TTLs, `SELECT JSON` and `INSERT JSON`, and compressed frames. Write-optimized storage is its own task (W03). |
+| OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. | Incrementally maintained aggregates (A04); subselects, session `CREATE MEMBER`, and level types for `Qtd` and `Mtd`. |
+| Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design (V01). The temporary projection is not a persistent ANN index. |
+| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
 ## Local search and transactions
 
@@ -200,36 +208,129 @@ indexes need their own transaction, recovery and policy contract.
 
 ## Still open
 
-- **Incremental index maintenance.** Move changed slot and primary key metadata
+### Storage and transactions
+
+- **Incremental index maintenance (S03, S04).** Move changed slot and primary key metadata
   onto pages. Publish new trees alongside pinned generations, reclaim
   old trees safely and bound replay memory when the tail grows. Persist
   secondary changes, reduce UNIQUE validation cost and add ranges and composite keys.
-- **Transactions larger than memory.** S05 spills private paged-writer
-  payloads and groups undo metadata. Extend the bound to individual
+- **Transactions larger than memory (S05).** The paged writer spills its
+  private payloads and groups undo metadata. Extend the bound to individual
   statements, distinct changed slots, prepared state and resident sessions.
-- **Compressed and encrypted pages**, as a layer under the page store.
-- **A standby's own log**, so a synchronous standby can acknowledge a
-  commit once it holds the record rather than once it has applied it.
-- **The server on more than one core.** One thread serves every
-  connection today; it is fast for a single core, but it is one core.
-- **pg_dump.** The server answers psql, the drivers and the monitoring
-  tools, but not yet every catalog query pg_dump sends. `dsadb --dump`
-  writes a database as SQL in the meantime.
+- **Compressed and encrypted pages (S10)**, as a layer under the page store.
+- **Online index builds (S07).** `CREATE INDEX CONCURRENTLY` is accepted
+  but builds as `CREATE INDEX` does. Build while writes continue, catch
+  up from the log, and publish the index in one step.
+- **Write-optimized tables (W03).** An LSM table option beside the B+
+  tree: recent writes in memory, sorted runs with Bloom filters, and
+  compaction, under the same log, snapshots and constraints. CQL's
+  workloads are its first users.
+- **Ledger tables (L01, L02).** An opt-in table whose changes cannot go
+  unnoticed: each commit's rows join a hash chain, a digest can be kept
+  elsewhere, and a call verifies the table against it, after SQL
+  Server's ledger tables.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
+
+### Server and replication
+
+- **A standby's own log (S13)**, so a synchronous standby can acknowledge a
+  commit once it holds the record rather than once it has applied it.
+- **The server on more than one core (S12).** One thread serves every
+  connection today; it is fast for a single core, but it is one core.
+- **pg_dump (B08).** The server answers psql, the drivers and the monitoring
+  tools, but not yet every catalog query pg_dump sends. `dsadb --dump`
+  writes a database as SQL in the meantime.
+- **Changes in PostgreSQL's format (S06).** Logical replication between
+  dsadb servers uses this engine's own protocol. Sending `pgoutput`
+  would let PostgreSQL's subscribers and Debezium read the same changes.
+- **Automatic failover (C01, C02).** A deterministic simulation of
+  failures first, then leader election with fencing over the existing
+  log stream, so a standby takes over without an outside tool such as
+  Patroni.
+
+### Query engine and analytics
+
+- **Incremental materialized views (A04, X04).** `REFRESH` runs a view's
+  query again. Maintain a view from each commit's changes instead,
+  recomputing only the groups a change cannot adjust (MIN and MAX after
+  a delete), and keep cubes' aggregates the same way. Check every view
+  against a full `REFRESH` after random writes, deletes and rollbacks.
+- **Time series (A05).** `date_bin`, gap filling, and continuous
+  aggregates built on incremental views.
 - **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
   column mirrors that hold decimals and join a fact to its dimensions
   would answer them at the speed of the mirrors' single-table aggregates.
-  Subselects, session `CREATE MEMBER`, and level types for `Qtd` and
-  `Mtd` remain open.
-- **More of the same kernel.** Protocol compression for Cassandra's drivers.
-- **Hybrid planning.** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
+- **Hybrid planning (H05).** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
   to calibrate the point trial under skewed text frequencies, mixed reads
   and writes and concurrent clients. Extend the SQLite
   window comparisons to native text and geometry operators in other engines.
   Measure the crossover between retaining changed points and rebuilding
   the tree before considering any change to the default.
+- **Rejected plans in EXPLAIN (U05).** `EXPLAIN (COSTS)` names the
+  engine chosen for each table; list the others considered, their costs
+  and why each lost.
+- **SIMD loops (X01).** Behind a compile flag, for column aggregates and
+  vector distances, with the portable loop as the reference that
+  differential tests compare against. No GPU.
+- **Index advice (X02).** A view suggesting indexes from the scans it has
+  seen and how many rows they kept. Nothing is created automatically.
+- **Arrow export (N03).** Result batches through Arrow's C data
+  interface, which pandas, polars and DuckDB read directly.
+
+### Search
+
+- **Persistent approximate vector indexes (V01, V02, V03).** HNSW or
+  IVF, optionally quantized, chosen per index, under the contract in
+  [explicit native vector candidates](#explicit-native-vector-candidates).
+  Measure recall against the exact filtered answer while rows change.
+- **Ranked hybrid search (V04).** BM25 beside `ts_rank`, and an explicit
+  fusion of text and vector scores with stable ties. Boolean text
+  filters stay separate from ranking.
+- **Persistent graph adjacency (G02).** Adjacency kept up to date by
+  writes, instead of the compressed adjacency built for each query.
+
+### Languages
+
+- **Temporal foreign keys and joins (T02).** `FOREIGN KEY (k, PERIOD p)
+  REFERENCES parent (k, PERIOD p)` holds when the parent's periods for
+  the key cover the child's, as in SQL:2011 and PostgreSQL 18; joins over
+  application time follow.
+- **CQL's remaining features.** TTLs, `SELECT JSON` and `INSERT JSON`,
+  `WRITETIME`, and compressed frames (lz4, snappy) for Cassandra's
+  drivers.
+- **MDX's remaining statements.** Subselects in `FROM`, session
+  `CREATE MEMBER` and `CREATE SET`, and level types for `Qtd`, `Mtd`
+  and `Wtd`.
+- **GQL beyond linear queries (G03).** Composite queries and GQL's
+  data-changing statements over the same graphs.
+- **A binary document codec (D01)**, versioned, beside the JSON text.
+
+### Tests
+
+- **The randomized two-hop search in CI (R16).** Vary supplier edges,
+  duplicates, roles, k and budgets; compare forced relational, native and
+  automatic plans, record each seed and reduce mismatches.
+
+## Not planned
+
+These come from a wider task list and are left out on purpose:
+
+- **Sharding, range moves and distributed joins (C03 to C07).** Years
+  of work; reconsider once automatic failover exists.
+- **Array tiles, sparse tensors and numerical kernels (N01, N02).** SQL
+  arrays and vectors cover the database side, and Arrow export hands
+  data to numerical libraries.
+- **Disaggregated storage (X03).** A design for cloud services; dsadb is
+  embedded first.
+- **Proofs attached to individual results (U08).** Ledger tables cover
+  tamper evidence; receipts for each returned row remain research.
+- **A shared operator contract (U02 to U04).** Its row input providers
+  (R14) measured no gain on a million rows. Revisit when a feature needs
+  the interface.
+- **An approval workflow for tasks.** [How a feature is accepted](#how-a-feature-is-accepted)
+  already asks for evidence.
 
 ## Both sides of every trade-off
 
@@ -245,8 +346,11 @@ indexes need their own transaction, recovery and policy contract.
 | One thread or parallel scans | SQLite / PostgreSQL, DuckDB | `max_parallel_workers_per_gather`, `min_parallel_rows` | 2 workers past 100,000 rows |
 | Hash maps and ordered structures | each engine's one choice | `join_map`, `group_map`, `distinct_map`, `unique_map`, `index_map`, `index_order` | swiss, auto |
 | Checkpoint frequency | SQLite / PostgreSQL | `SET checkpoint_pages`, `compact_ratio` | 1,024 pages |
-| Plain or compressed pages | most / InnoDB, ClickHouse | planned | plain |
-| Plain or encrypted files | most / SQLCipher, TDE | planned | plain |
+| Plain or compressed pages | most / InnoDB, ClickHouse | planned (S10) | plain |
+| Plain or encrypted files | most / SQLCipher, TDE | planned (S10) | plain |
+| B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | planned (W03) | B+ tree |
+| Exact or approximate vectors | exact scans / HNSW, IVFFlat | exact SQL, opt-in [native cosine candidates](vector-ann.md); persistent indexes planned (V01) | exact |
+| Plain or tamper-evident tables | most / SQL Server's ledger tables | planned (L01) | plain |
 
 ## How a feature is accepted
 
