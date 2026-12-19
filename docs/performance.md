@@ -384,13 +384,15 @@ rounding is the same; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
 `>`, `>=`, `BETWEEN`) between a column, or an INTEGER column modulo a
 constant, and constants or parameters of the column's type (or INTEGERs
 against a DOUBLE), and `=` and `<>` between a string column and a
-string (one no row holds matches nothing, at once), joined by AND; `GROUP BY` one INTEGER column, such a
+string (one no row holds matches nothing, at once), joined by AND
+and OR, nested (each term a mask of the rows for which it is TRUE; a
+conjunction narrows one mask, a disjunction combines them); `GROUP BY` one INTEGER column, such a
 column modulo a constant, a DATE column or a string column, with
 HAVING, ORDER BY, LIMIT and cursors over the groups. Groups come out in
 the order the row scan gives them even without ORDER BY: the mirror
 fills the scan's hash map in the scan's order, presizes it where the
 scan does, copies string keys as the scan does, and leaves the query to
-the scan when the keys' text would pass the sort budget. Anything else (joins, OR, other
+the scan when the keys' text would pass the sort budget. Anything else (joins, NOT, other
 expressions, a DATE compared with a TIMESTAMP, strings ordered, MIN
 or MAX of strings, an explicit COLLATE, DISTINCT or FILTER, tables of fewer than
 64 rows) runs on rows as before. The results are the same either
@@ -435,6 +437,8 @@ five:
 | `COUNT(country) WHERE country = 'US'`, a string no row holds | 52.0 ms | 3.4 ms |
 | `status, COUNT(*), SUM(amount) GROUP BY status` | 58.7 ms | 9.6 ms |
 | `country, MAX(price) WHERE status = 'paid' GROUP BY country` | 78.8 ms | 7.6 ms |
+| `COUNT(*), SUM(amount) WHERE status = 'new' OR amount > 990` | 33.3 ms | 4.2 ms |
+| `MAX(price) WHERE (status = 'paid' OR status = 'new') AND amount < 100` | 30.4 ms | 5.6 ms |
 
 The trade-off with small writes. An insert does not make the arrays
 stale: when every write since the last query only appended rows, the

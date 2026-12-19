@@ -703,8 +703,12 @@ typedef struct term {
     long value;
 } term_t;
 
+/* A WHERE as a postfix program over the terms: a term's index, or
+ * OP_AND or OP_OR negated (two masks combined). */
+#define MAX_OPS (MAX_TERMS * 2)
+
 typedef struct node {
-    int kind;                      /* 0 column, 1 constant, 2 column % k, 3 conjunction */
+    int kind;                      /* 0 column, 1 constant, 2 column % k, 3 condition: ops[first, first + count) */
     size_t column;
     int type;                      /* kind 0 and 2: the column's. */
     const db_value_t *constant;    /* kind 1. */
@@ -748,14 +752,15 @@ static int flip(int op)
 
 /* The predicate's terms, all of which a row must pass; 0 when the
  * predicate is not such a conjunction. */
-static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, size_t *count)
+static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, size_t *count, int *ops,
+                   size_t *ops_count)
 {
     node_t stack[MAX_TERMS * 3];
-    size_t top, i, n, used;
+    size_t top, i, n, used, emitted;
     const db_instruction_t *code;
     code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code);
     n = ds_vec_size((ds_vec_t *)&p->code);
-    top = used = 0;
+    top = used = emitted = 0;
     for (i = 0; i < n; i++) {
         const db_instruction_t *ins;
         ins = &code[i];
@@ -816,8 +821,10 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             terms[used].modulo = a->kind == 2 ? a->modulo : 0;
             terms[used].op = op;
             terms[used].value = b->value;
+            if (emitted == MAX_OPS) return 0;
+            ops[emitted] = (int)used++;
             a->kind = 3;
-            a->first = used++;
+            a->first = emitted++;
             a->count = 1;
             top--;
             break;
@@ -839,20 +846,26 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             terms[used].value = lo->value;
             terms[used + 1].op = OP_LE;
             terms[used + 1].value = hi->value;
+            if (emitted + 3 > MAX_OPS) return 0;
+            ops[emitted] = (int)used;
+            ops[emitted + 1] = (int)used + 1;
+            ops[emitted + 2] = -OP_AND;
             x->kind = 3;
-            x->first = used;
-            x->count = 2;
+            x->first = emitted;
+            x->count = 3;
+            emitted += 3;
             used += 2;
             top -= 2;
             break;
         }
-        case OP_AND:
-            /* Terms are made in order: two conjunctions side by side are
-             * contiguous. */
+        case OP_AND: case OP_OR:
+            /* Conditions are made in order: two side by side are
+             * contiguous in the program, which takes their operator. */
             if (top < 2 || stack[top - 2].kind != 3 || stack[top - 1].kind != 3 ||
-                stack[top - 2].first + stack[top - 2].count != stack[top - 1].first)
+                stack[top - 2].first + stack[top - 2].count != stack[top - 1].first || emitted == MAX_OPS)
                 return 0;
-            stack[top - 2].count += stack[top - 1].count;
+            ops[emitted++] = -(int)ins->op;
+            stack[top - 2].count += stack[top - 1].count + 1;
             top--;
             break;
         default:
@@ -861,6 +874,44 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
     }
     if (top != 1 || stack[0].kind != 3) return 0;
     *count = used;
+    *ops_count = emitted;
+    return 1;
+}
+
+static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char *mask, size_t n);
+
+/* The WHERE's program over masks: one per pending operand, each the
+ * rows for which it is TRUE (TRUE OR unknown is TRUE, FALSE OR unknown
+ * is not, as WHERE reads them), into out. 0 without memory. */
+static int run_program(db_t *db, const term_t *terms, const int *ops, size_t count, const mirror_column_t *columns,
+                       const unsigned char *live, unsigned char *out, size_t n)
+{
+    unsigned char *stack;
+    size_t top, i, k, depth;
+    depth = 0;
+    for (i = 0, top = 0; i < count; i++) {
+        top = ops[i] >= 0 ? top + 1 : top - 1;
+        if (top > depth) depth = top;
+    }
+    stack = (unsigned char *)db_alloc(db, (depth ? depth : 1) * (n ? n : 1));
+    if (!stack) return 0;
+    top = 0;
+    for (i = 0; i < count; i++) {
+        unsigned char *a, *b;
+        if (ops[i] >= 0) {
+            a = stack + top++ * n;
+            memcpy(a, live, n);
+            apply_term(&terms[ops[i]], &columns[terms[ops[i]].column], a, n);
+            continue;
+        }
+        a = stack + (top - 2) * n;
+        b = stack + (top - 1) * n;
+        if (-ops[i] == OP_AND) for (k = 0; k < n; k++) a[k] &= b[k];
+        else for (k = 0; k < n; k++) a[k] |= b[k];
+        top--;
+    }
+    memcpy(out, stack, n);
+    db_free(db, stack);
     return 1;
 }
 
@@ -1039,11 +1090,12 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
                              size_t *rows)
 {
     term_t terms[MAX_TERMS];
-    size_t terms_count, i, n, wanted[DB_MAX_COLUMNS + MAX_TERMS];
+    int ops[MAX_OPS], any_or;
+    size_t terms_count, ops_count, i, n, wanted[DB_MAX_COLUMNS + MAX_TERMS];
     struct db_column_mirror *m;
     if (!mirror_table(s) || count > DB_MAX_COLUMNS) return DB_DONE;
-    terms_count = 0;
-    if (s->predicate && !compile(s, s->predicate, terms, &terms_count)) return DB_DONE;
+    terms_count = ops_count = 0;
+    if (s->predicate && !compile(s, s->predicate, terms, &terms_count, ops, &ops_count)) return DB_DONE;
     for (i = 0; i < count; i++) wanted[i] = columns[i];
     for (i = 0; i < terms_count; i++) wanted[count + i] = terms[i].column;
     switch (mirror_prepare(s->db, s->table, wanted, count + terms_count)) {
@@ -1069,8 +1121,19 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         terms[i].value = dict_find(d, terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size,
                                    text_hash(terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size));
     }
-    memcpy(m->mask, m->live, n);
-    for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
+    any_or = 0;
+    for (i = 0; i < ops_count; i++) any_or |= ops[i] == -OP_OR;
+    if (any_or) {
+        /* A disjunction: masks combined. */
+        if (!run_program(s->db, terms, ops, ops_count, m->columns, m->live, m->mask, n)) {
+            db_clear_error(s->db);
+            return DB_DONE;
+        }
+    } else {
+        /* A conjunction: each term narrows the one mask. */
+        memcpy(m->mask, m->live, n);
+        for (i = 0; i < terms_count; i++) apply_term(&terms[i], &m->columns[terms[i].column], m->mask, n);
+    }
     *out = m->mask;
     return DB_OK;
 }

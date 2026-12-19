@@ -3,7 +3,8 @@
 
 Random tables of those types (and a TIMESTAMP WITH TIME ZONE, which the
 mirror leaves to rows), random writes, and random aggregates (COUNT,
-MIN, MAX, SUM, AVG) under random WHEREs: comparisons and BETWEEN with
+MIN, MAX, SUM, AVG) under random WHEREs of AND and OR, nested:
+comparisons and BETWEEN with
 literals and parameters of the column's type, INTEGER constants against
 DOUBLEs, and mixed types the mirror must refuse. Every query runs with
 columnar_scans on and off; results must be equal, values and types.
@@ -171,6 +172,19 @@ def term(rng):
     return "%s %s %s" % (column, op, text), params
 
 
+def condition(rng, depth):
+    """Terms joined by AND and OR, nested in parentheses; parameters in
+    the order they appear."""
+    if depth > 2 or rng.random() < 0.45:
+        return term(rng)
+    parts = [condition(rng, depth + 1) for _ in range(rng.randint(2, 3))]
+    joiner = rng.choice([" AND ", " OR "])
+    params = []
+    for _, p in parts:
+        params += p
+    return "(" + joiner.join(t for t, _ in parts) + ")", params
+
+
 def query(rng):
     parts = []
     for _ in range(rng.randint(1, 4)):
@@ -188,10 +202,8 @@ def query(rng):
     sql = "SELECT %s FROM m" % ", ".join(parts)
     params = []
     if rng.random() < 0.7:
-        terms = [term(rng) for _ in range(rng.randint(1, 3))]
-        sql += " WHERE " + " AND ".join(t for t, _ in terms)
-        for _, p in terms:
-            params += p
+        text, params = condition(rng, 0)
+        sql += " WHERE " + text
     if key:
         sql += " GROUP BY " + key
         if rng.random() < 0.3:
