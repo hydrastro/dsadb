@@ -1,0 +1,1219 @@
+#!/usr/bin/env python3
+"""dsadb --serve --cql-port: Cassandra's native protocol (version 4).
+
+A client of the protocol's own, frame by frame: OPTIONS, STARTUP, the
+version a driver tries first, every CQL type sent and read back in its
+binary form (random values, seeded), marker names and dict binding,
+paging (from the result a connection keeps, and from another
+connection's paging state), named values, BATCH all or nothing,
+UNPREPARED, the error codes, Schema_change and Set_keyspace,
+system.local, system.peers and system_schema against the tables made,
+a statement waiting for another connection's row lock, passwords
+(PasswordAuthenticator), and TLS when openssl is there. Then random
+statements, the same through the wire and through the embedded module
+(SET language = cql), compared. With cassandra-driver installed, the
+DataStax driver too, with its default settings.
+
+Usage: cqlwire.py DSADB_CLI PYTHON_MODULE [SEED] [STEPS]
+"""
+import datetime
+import decimal
+import importlib.util
+import ipaddress
+import json
+import os
+import random
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+CHECKS = [0]
+
+
+def check(got, want, context):
+    CHECKS[0] += 1
+    assert got == want, (context, got, want)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Server:
+    def __init__(self, program, directory, extra=()):
+        self.port = free_port()
+        self.cql = free_port()
+        args = [program, directory, "--serve", "--port", str(self.port), "--cql-port", str(self.cql),
+                "--no-socket"] + list(extra)
+        # Its log to a file: read at the end, for what a sanitizer found.
+        self.log = tempfile.TemporaryFile(mode="w+")
+        self.process = subprocess.Popen(args, stderr=self.log, text=True)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", self.cql), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("server did not start")
+
+    def stop(self):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.log.seek(0)
+        log = self.log.read()
+        self.log.close()
+        assert "ERROR: AddressSanitizer" not in log and "runtime error" not in log, log[-4000:]
+
+
+# ---- frames ---------------------------------------------------------------
+
+OPTIONS, STARTUP, READY, AUTHENTICATE, SUPPORTED, QUERY, RESULT, PREPARE, EXECUTE, REGISTER, BATCH = (
+    0x05, 0x01, 0x02, 0x03, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0D)
+ERROR, AUTH_RESPONSE, AUTH_SUCCESS = 0x00, 0x0F, 0x10
+
+
+def short(n):
+    return struct.pack(">H", n)
+
+
+def string(s):
+    b = s.encode()
+    return short(len(b)) + b
+
+
+def long_string(s):
+    b = s.encode()
+    return struct.pack(">i", len(b)) + b
+
+
+def bytes_value(b):
+    if b is None:
+        return struct.pack(">i", -1)
+    return struct.pack(">i", len(b)) + b
+
+
+def string_map(d):
+    out = short(len(d))
+    for k, v in d.items():
+        out += string(k) + string(v)
+    return out
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+        self.at = 0
+
+    def take(self, n):
+        out = self.data[self.at:self.at + n]
+        assert len(out) == n, ("short frame", n, len(out))
+        self.at += n
+        return out
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def short(self):
+        return struct.unpack(">H", self.take(2))[0]
+
+    def int(self):
+        return struct.unpack(">i", self.take(4))[0]
+
+    def string(self):
+        return self.take(self.short()).decode()
+
+    def long_string(self):
+        return self.take(self.int()).decode()
+
+    def bytes(self):
+        n = self.int()
+        return None if n < 0 else self.take(n)
+
+    def short_bytes(self):
+        return self.take(self.short())
+
+    def string_list(self):
+        return [self.string() for _ in range(self.short())]
+
+    def string_multimap(self):
+        return {self.string(): self.string_list() for _ in range(self.short())}
+
+    def option(self):
+        kind = self.short()
+        if kind in (0x20, 0x22):
+            return (kind, self.option())
+        if kind == 0x21:
+            return (kind, self.option(), self.option())
+        if kind == 0x00:
+            return (kind, self.string())
+        return (kind,)
+
+
+class Error(Exception):
+    def __init__(self, code, message, rest):
+        super().__init__("%#06x %s" % (code, message))
+        self.code = code
+        self.message = message
+        self.rest = rest
+
+
+class Conn:
+    def __init__(self, port, tls=None, startup=True, auth=None):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=20)
+        self.sock = tls.wrap_socket(raw, server_hostname="localhost") if tls else raw
+        self.stream = 0
+        if startup:
+            op, body = self.request(STARTUP, string_map({"CQL_VERSION": "3.4.5", "DRIVER_NAME": "cqlwire.py"}))
+            if op == AUTHENTICATE:
+                assert auth, "a password is asked for"
+                user, password = auth
+                op, body = self.request(AUTH_RESPONSE, bytes_value(b"\0" + user.encode() + b"\0" + password.encode()))
+                check(op, AUTH_SUCCESS, "authenticated")
+            else:
+                check(op, READY, "STARTUP answers READY")
+
+    def close(self):
+        self.sock.close()
+
+    def read(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise ConnectionError("closed")
+            out += chunk
+        return out
+
+    def send(self, opcode, body, version=4, flags=0, stream=None):
+        if stream is None:
+            self.stream = (self.stream + 1) % 32768
+            stream = self.stream
+        self.sock.sendall(struct.pack(">BBhBi", version, flags, stream, opcode, len(body)) + body)
+        return stream
+
+    def receive(self):
+        version, flags, stream, opcode, length = struct.unpack(">BBhBi", self.read(9))
+        return version, flags, stream, opcode, self.read(length)
+
+    def request(self, opcode, body, raise_error=False):
+        stream = self.send(opcode, body)
+        version, flags, got, op, data = self.receive()
+        check(version, 0x84, "a response in version 4")
+        check(got, stream, "the response's stream")
+        if op == ERROR and raise_error:
+            r = Reader(data)
+            raise Error(r.int(), r.string(), r)
+        return op, data
+
+    def query(self, cql, values=None, names=None, page_size=None, state=None, skip_metadata=False, types=None):
+        flags = 0
+        body = long_string(cql) + short(1)
+        tail = b""
+        if values is not None:
+            flags |= 0x01
+            tail += short(len(values))
+            for i, v in enumerate(values):
+                if names:
+                    flags |= 0x40
+                    tail += string(names[i])
+                tail += bytes_value(v if types is None else encode(types[i], v))
+        if skip_metadata:
+            flags |= 0x02
+        if page_size:
+            flags |= 0x04
+            tail += struct.pack(">i", page_size)
+        if state is not None:
+            flags |= 0x08
+            tail += bytes_value(state)
+        op, data = self.request(QUERY, body + bytes([flags]) + tail, raise_error=True)
+        check(op, RESULT, "QUERY answers RESULT")
+        return result(data)
+
+    def prepare(self, cql):
+        op, data = self.request(PREPARE, long_string(cql), raise_error=True)
+        check(op, RESULT, "PREPARE answers RESULT")
+        r = Reader(data)
+        check(r.int(), 0x0004, "a Prepared result")
+        pid = r.short_bytes()
+        markers = metadata(r, prepared=True)
+        columns = metadata(r)
+        return pid, markers, columns
+
+    def execute(self, pid, values, markers, page_size=None, state=None, skip_metadata=False):
+        flags = 0x01
+        tail = short(len(values))
+        for v, (name, ks, table, option) in zip(values, markers["columns"]):
+            tail += bytes_value(encode(option, v))
+        if skip_metadata:
+            flags |= 0x02
+        if page_size:
+            flags |= 0x04
+            tail += struct.pack(">i", page_size)
+        if state is not None:
+            flags |= 0x08
+            tail += bytes_value(state)
+        op, data = self.request(EXECUTE, short(len(pid)) + pid + short(1) + bytes([flags]) + tail, raise_error=True)
+        check(op, RESULT, "EXECUTE answers RESULT")
+        return result(data)
+
+
+def metadata(r, prepared=False):
+    flags = r.int()
+    count = r.int()
+    out = {"flags": flags, "count": count, "columns": [], "state": None}
+    if prepared:
+        out["pk"] = [r.short() for _ in range(r.int())]
+    if flags & 0x0002:
+        out["state"] = r.bytes()
+    if flags & 0x0004:
+        return out
+    ks = table = None
+    if flags & 0x0001:
+        ks, table = r.string(), r.string()
+    for _ in range(count):
+        if flags & 0x0001:
+            cks, ctable = ks, table
+        else:
+            cks, ctable = r.string(), r.string()
+        name = r.string()
+        out["columns"].append((name, cks, ctable, r.option()))
+    return out
+
+
+def result(data, columns=None):
+    r = Reader(data)
+    kind = r.int()
+    if kind == 0x0001:
+        return ("void",)
+    if kind == 0x0003:
+        return ("keyspace", r.string())
+    if kind == 0x0005:
+        change, target = r.string(), r.string()
+        rest = [r.string()]
+        if target != "KEYSPACE":
+            rest.append(r.string())
+        return ("schema", change, target) + tuple(rest)
+    check(kind, 0x0002, "a Rows result")
+    meta = metadata(r)
+    rows = []
+    for _ in range(r.int()):
+        rows.append(tuple(r.bytes() for _ in range(meta["count"])))
+    return ("rows", meta, rows)
+
+
+def decoded(res, options=None):
+    """A Rows result's rows as Python values."""
+    _, meta, rows = res
+    options = options or [c[3] for c in meta["columns"]]
+    return [tuple(decode(o, v) for o, v in zip(options, row)) for row in rows]
+
+
+# ---- values ---------------------------------------------------------------
+
+TYPE_IDS = {"ascii": 0x01, "bigint": 0x02, "blob": 0x03, "boolean": 0x04, "counter": 0x05, "decimal": 0x06,
+            "double": 0x07, "float": 0x08, "int": 0x09, "timestamp": 0x0B, "uuid": 0x0C, "text": 0x0D,
+            "varint": 0x0E, "timeuuid": 0x0F, "inet": 0x10, "date": 0x11, "time": 0x12, "smallint": 0x13,
+            "tinyint": 0x14}
+
+
+def option_of(cql_type):
+    t = cql_type.replace(" ", "")
+    if t.startswith("frozen<"):
+        return option_of(t[7:-1])
+    for kind, word in ((0x20, "list<"), (0x22, "set<")):
+        if t.startswith(word):
+            return (kind, option_of(t[len(word):-1]))
+    if t.startswith("map<"):
+        inner, depth = t[4:-1], 0
+        for i, ch in enumerate(inner):
+            depth += ch == "<"
+            depth -= ch == ">"
+            if ch == "," and not depth:
+                return (0x21, option_of(inner[:i]), option_of(inner[i + 1:]))
+    return (TYPE_IDS[t],)
+
+
+def varint_bytes(n):
+    length = max(1, (n.bit_length() + 8) // 8)
+    return n.to_bytes(length, "big", signed=True)
+
+
+def encode(option, v):
+    if v is None:
+        return None
+    kind = option[0]
+    if kind in (0x20, 0x22):
+        items = list(v)
+        return struct.pack(">i", len(items)) + b"".join(bytes_value(encode(option[1], x)) for x in items)
+    if kind == 0x21:
+        out = struct.pack(">i", len(v))
+        for k, x in v.items():
+            out += bytes_value(encode(option[1], k)) + bytes_value(encode(option[2], x))
+        return out
+    if kind in (0x01, 0x0D):
+        return v.encode()
+    if kind in (0x02, 0x05):
+        return struct.pack(">q", v)
+    if kind == 0x03:
+        return v
+    if kind == 0x04:
+        return b"\x01" if v else b"\x00"
+    if kind == 0x06:
+        sign, digits, exponent = v.as_tuple()
+        unscaled = int("".join(map(str, digits)) or "0") * (-1 if sign else 1)
+        return struct.pack(">i", -exponent) + varint_bytes(unscaled)
+    if kind == 0x07:
+        return struct.pack(">d", v)
+    if kind == 0x08:
+        return struct.pack(">f", v)
+    if kind == 0x09:
+        return struct.pack(">i", v)
+    if kind == 0x0B:
+        return struct.pack(">q", v)
+    if kind in (0x0C, 0x0F):
+        return v.bytes
+    if kind == 0x0E:
+        return varint_bytes(v)
+    if kind == 0x10:
+        return ipaddress.ip_address(v).packed
+    if kind == 0x11:
+        return struct.pack(">I", v + 2 ** 31)
+    if kind == 0x12:
+        return struct.pack(">q", v)
+    if kind == 0x13:
+        return struct.pack(">h", v)
+    if kind == 0x14:
+        return struct.pack(">b", v)
+    raise ValueError(option)
+
+
+def decode(option, b):
+    if b is None:
+        return None
+    kind = option[0]
+    if kind in (0x20, 0x22):
+        r = Reader(b)
+        items = [decode(option[1], r.bytes()) for _ in range(r.int())]
+        check(r.at, len(b), "a collection's bytes, all read")
+        return items if kind == 0x20 else frozenset(items)
+    if kind == 0x21:
+        r = Reader(b)
+        out = {}
+        for _ in range(r.int()):
+            k = decode(option[1], r.bytes())
+            out[k] = decode(option[2], r.bytes())
+        check(r.at, len(b), "a map's bytes, all read")
+        return out
+    if kind in (0x01, 0x0D):
+        return b.decode()
+    if kind in (0x02, 0x05, 0x0B, 0x12):
+        check(len(b), 8, "an eight-byte value")
+        return struct.unpack(">q", b)[0]
+    if kind == 0x03:
+        return b
+    if kind == 0x04:
+        return b != b"\x00"
+    if kind == 0x06:
+        scale = struct.unpack(">i", b[:4])[0]
+        return decimal.Decimal(int.from_bytes(b[4:], "big", signed=True)).scaleb(-scale, decimal.Context(prec=100))
+    if kind == 0x07:
+        return struct.unpack(">d", b)[0]
+    if kind == 0x08:
+        return struct.unpack(">f", b)[0]
+    if kind == 0x09:
+        return struct.unpack(">i", b)[0]
+    if kind in (0x0C, 0x0F):
+        return uuid.UUID(bytes=b)
+    if kind == 0x0E:
+        check(b, varint_bytes(int.from_bytes(b, "big", signed=True)), "a varint in its shortest form")
+        return int.from_bytes(b, "big", signed=True)
+    if kind == 0x10:
+        return str(ipaddress.ip_address(b))
+    if kind == 0x11:
+        return struct.unpack(">I", b)[0] - 2 ** 31
+    if kind == 0x13:
+        return struct.unpack(">h", b)[0]
+    if kind == 0x14:
+        return struct.unpack(">b", b)[0]
+    raise ValueError(option)
+
+
+def random_text(rng, n=None):
+    alphabet = "ab'\"\\ \n\té€😀z,;:{}[]0"
+    return "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12) if n is None else n))
+
+
+def random_value(rng, t):
+    if t == "int":
+        return rng.randint(-2 ** 31, 2 ** 31 - 1)
+    if t == "bigint":
+        return rng.randint(-2 ** 63, 2 ** 63 - 1)
+    if t == "smallint":
+        return rng.randint(-2 ** 15, 2 ** 15 - 1)
+    if t == "tinyint":
+        return rng.randint(-128, 127)
+    if t == "varint":
+        return rng.randint(-10 ** 37, 10 ** 37)
+    if t == "decimal":
+        with decimal.localcontext() as context:
+            context.prec = 60
+            whole = rng.randint(-10 ** 19, 10 ** 19)
+            scale = rng.randint(0, 18)
+            return decimal.Decimal(rng.randint(-10 ** 18, 10 ** 18)).scaleb(-scale) + whole
+    if t == "float":
+        return struct.unpack(">f", struct.pack(">f", rng.uniform(-1e30, 1e30)))[0]
+    if t == "double":
+        return rng.choice([rng.uniform(-1e300, 1e300), rng.random(), -0.0, 1e-300, 2.0 ** 52 + 1])
+    if t == "boolean":
+        return rng.random() < 0.5
+    if t == "text":
+        return random_text(rng)
+    if t == "ascii":
+        return "".join(chr(rng.randint(32, 126)) for _ in range(rng.randint(0, 10)))
+    if t == "blob":
+        return bytes(rng.randint(0, 255) for _ in range(rng.randint(0, 12)))
+    if t == "uuid":
+        return uuid.UUID(int=rng.getrandbits(128), version=4)
+    if t == "timeuuid":
+        return uuid.UUID(fields=(rng.getrandbits(32), rng.getrandbits(16), (rng.getrandbits(12) | 0x1000),
+                                 0x80 | rng.getrandbits(6), rng.getrandbits(8), rng.getrandbits(48)))
+    if t == "timestamp":
+        return rng.randint(-2208988800000, 4102444800000)
+    if t == "date":
+        return rng.randint(-25567, 47482)
+    if t == "time":
+        return rng.randrange(0, 86400 * 10 ** 6) * 1000
+    if t == "inet":
+        if rng.random() < 0.5:
+            return str(ipaddress.IPv4Address(rng.getrandbits(32)))
+        return str(ipaddress.IPv6Address(rng.getrandbits(128)))
+    if t == "list<int>":
+        return [random_value(rng, "int") for _ in range(rng.randint(1, 4))]
+    if t == "list<timestamp>":
+        return [random_value(rng, "timestamp") for _ in range(rng.randint(1, 3))]
+    if t == "set<text>":
+        return frozenset(random_text(rng) for _ in range(rng.randint(1, 4)))
+    if t == "set<uuid>":
+        return frozenset(random_value(rng, "uuid") for _ in range(rng.randint(1, 3)))
+    if t == "map<text, int>":
+        return {random_text(rng): random_value(rng, "int") for _ in range(rng.randint(1, 4))}
+    if t == "map<int, text>":
+        return {random_value(rng, "int"): random_text(rng) for _ in range(rng.randint(1, 4))}
+    if t == "map<text, double>":
+        return {random_text(rng): rng.uniform(-1e6, 1e6) for _ in range(rng.randint(1, 3))}
+    raise ValueError(t)
+
+
+TYPES = ["int", "bigint", "smallint", "tinyint", "varint", "decimal", "float", "double", "boolean", "text", "ascii",
+         "blob", "uuid", "timeuuid", "timestamp", "date", "time", "inet", "list<int>", "list<timestamp>",
+         "set<text>", "set<uuid>", "map<text, int>", "map<int, text>", "map<text, double>"]
+
+
+def same(t, got, want):
+    if want is None or t not in ("decimal", "set<text>", "set<uuid>"):
+        return got == want
+    if t == "decimal":
+        return got is not None and got == want
+    return frozenset(got) == frozenset(want)
+
+
+# ---- the protocol ---------------------------------------------------------
+
+def handshake(port):
+    c = Conn(port, startup=False)
+    op, data = c.request(OPTIONS, b"")
+    check(op, SUPPORTED, "OPTIONS answers SUPPORTED")
+    supported = Reader(data).string_multimap()
+    check(supported["PROTOCOL_VERSIONS"], ["4/v4"], "version 4 only")
+    check(supported["COMPRESSION"], [], "no compression")
+    check(supported["CQL_VERSION"], ["3.4.5"], "CQL 3.4.5")
+    op, data = c.request(QUERY, long_string("SELECT * FROM system.local") + short(1) + b"\0")
+    check(op, ERROR, "a query before STARTUP fails")
+    check(Reader(data).int(), 0x000A, "as a protocol error")
+    op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5", "COMPRESSION": "lz4"}))
+    check((op, Reader(data).int()), (ERROR, 0x000A), "compression refused")
+    op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
+    check(op, READY, "STARTUP answers READY")
+    op, data = c.request(REGISTER, short(1) + string("SCHEMA_CHANGE"))
+    check(op, READY, "REGISTER answers READY")
+    c.send(QUERY, long_string("SELECT * FROM system.local") + short(1) + b"\0", flags=0x01)
+    _, _, _, op, data = c.receive()
+    check((op, Reader(data).int()), (ERROR, 0x000A), "a compressed frame refused")
+    c.close()
+    # A driver tries 5 first, and reads the versions it may use.
+    for version in (5, 3):
+        c = Conn(port, startup=False)
+        c.send(STARTUP, string_map({"CQL_VERSION": "3.4.5"}), version=version)
+        got_version, _, _, op, data = c.receive()
+        r = Reader(data)
+        check((got_version, op, r.int()), (0x80 | version, ERROR, 0x000A), "version %d refused" % version)
+        check("4/v4" in r.string(), True, "naming version 4")
+        c.close()
+
+
+def schema_changes(port):
+    c = Conn(port)
+    check(c.query("CREATE KEYSPACE wire WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}"),
+          ("schema", "CREATED", "KEYSPACE", "wire"), "CREATE KEYSPACE")
+    check(c.query("CREATE KEYSPACE IF NOT EXISTS wire WITH replication = {'class': 'SimpleStrategy', "
+                  "'replication_factor': 1}"), ("schema", "CREATED", "KEYSPACE", "wire"), "IF NOT EXISTS")
+    try:
+        c.query("CREATE KEYSPACE wire WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+        raise AssertionError("a second keyspace of the name")
+    except Error as e:
+        check(e.code, 0x2400, "AlreadyExists")
+    check(c.query("USE wire"), ("keyspace", "wire"), "Set_keyspace")
+    check(c.query('USE "wire"'), ("keyspace", "wire"), "Set_keyspace of a quoted name")
+    check(c.query("CREATE TABLE t (k int, c int, v text, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC)"),
+          ("schema", "CREATED", "TABLE", "wire", "t"), "CREATE TABLE")
+    check(c.query("CREATE INDEX t_v ON t (v)"), ("schema", "UPDATED", "TABLE", "wire", "t"), "CREATE INDEX")
+    check(c.query("CREATE INDEX t_w ON t (c)"), ("schema", "UPDATED", "TABLE", "wire", "t"), "another")
+    check(c.query("DROP INDEX t_w"), ("schema", "UPDATED", "TABLE", "wire", "t"), "DROP INDEX: its table")
+    check(c.query("CREATE TABLE gone (k int PRIMARY KEY)"), ("schema", "CREATED", "TABLE", "wire", "gone"), "made")
+    check(c.query("DROP TABLE gone"), ("schema", "DROPPED", "TABLE", "wire", "gone"), "DROP TABLE")
+    try:
+        c.query("USE nowhere")
+        raise AssertionError("USE of no keyspace")
+    except Error as e:
+        check(e.code, 0x2200, "USE of no keyspace")
+    c.query("USE wire")
+    check(c.query("ALTER TABLE t ADD w int"), ("schema", "UPDATED", "TABLE", "wire", "t"), "ALTER TABLE")
+    try:
+        c.query("CREATE TABLE t (k int PRIMARY KEY)")
+        raise AssertionError("a second table of the name")
+    except Error as e:
+        check(e.code, 0x2400, "AlreadyExists for a table")
+    for bad, code in (("SELEC * FROM t", 0x2000), ("SELECT * FROM nowhere", 0x2200),
+                      ("SELECT * FROM t WHERE v = 'x' AND w = 1", 0x2200), ("INSERT INTO t (k) VALUES (1)", 0x2200)):
+        try:
+            c.query(bad)
+            raise AssertionError(bad)
+        except Error as e:
+            check(e.code, code, bad)
+    check(c.query("INSERT INTO t (k, c, v) VALUES (1, 1, 'a')"), ("void",), "Void")
+    c.close()
+
+
+def system_tables(port):
+    c = Conn(port)
+    local = c.query("SELECT * FROM system.local WHERE key = 'local'")
+    names = [col[0] for col in local[1]["columns"]]
+    row = dict(zip(names, decoded(local)[0]))
+    check(row["key"], "local", "system.local's row")
+    check(row["partitioner"], "org.apache.cassandra.dht.Murmur3Partitioner", "the partitioner")
+    check(row["native_protocol_version"], "4", "the protocol")
+    check(len(row["tokens"]), 1, "one token owns the ring")
+    check(isinstance(row["host_id"], uuid.UUID) and isinstance(row["schema_version"], uuid.UUID), True, "uuids")
+    check(local[1]["columns"][0][1:3], ("system", "local"), "the columns' table")
+    check(decoded(c.query("SELECT * FROM system.peers")), [], "no peers")
+    check(decoded(c.query("SELECT peer, peer_port, native_address FROM system.peers_v2")), [], "no peers_v2")
+    version = decoded(c.query("SELECT schema_version FROM system.local"))[0][0]
+    c.query("CREATE TABLE IF NOT EXISTS wire.extra (a int, b text, c double, d set<int>, PRIMARY KEY ((a, b), c))")
+    check(decoded(c.query("SELECT schema_version FROM system.local"))[0][0] != version, True,
+          "the schema version follows the schema")
+    keyspaces = [r[0] for r in decoded(c.query("SELECT keyspace_name FROM system_schema.keyspaces"))]
+    check("wire" in keyspaces and "public" in keyspaces, True, "the keyspaces")
+    check(keyspaces, sorted(keyspaces), "in order")
+    rows = decoded(c.query("SELECT keyspace_name, durable_writes, replication FROM system_schema.keyspaces "
+                           "WHERE keyspace_name = 'wire'"))
+    check(rows, [("wire", True, {"class": "org.apache.cassandra.locator.SimpleStrategy",
+                                 "replication_factor": "1"})], "a keyspace's row")
+    tables = decoded(c.query("SELECT table_name, flags FROM system_schema.tables WHERE keyspace_name = ?",
+                             ["wire"], types=[(0x0D,)]))
+    check([t[0] for t in tables], ["extra", "t"], "the keyspace's tables")
+    check(tables[0][1], frozenset(["compound"]), "compound tables")
+    cols = decoded(c.query("SELECT column_name, kind, position, clustering_order, type FROM system_schema.columns "
+                           "WHERE keyspace_name = 'wire' AND table_name IN ('extra', 't')"))
+    check(sorted(cols), sorted([("a", "partition_key", 0, "none", "int"), ("b", "partition_key", 1, "none", "text"),
+                                ("c", "clustering", 0, "asc", "double"), ("d", "regular", -1, "none", "set<int>"),
+                                ("k", "partition_key", 0, "none", "int"), ("c", "clustering", 0, "desc", "int"),
+                                ("v", "regular", -1, "none", "text"), ("w", "regular", -1, "none", "int")]),
+          "system_schema.columns")
+    indexes = decoded(c.query("SELECT index_name, kind, options FROM system_schema.indexes "
+                              "WHERE keyspace_name = 'wire'"))
+    check(indexes, [("t_v", "COMPOSITES", {"target": "v"})], "the CQL index, not the partition key's own")
+    for empty in ("views", "types", "functions", "aggregates", "triggers"):
+        check(decoded(c.query("SELECT * FROM system_schema.%s" % empty)), [], empty)
+    check(decoded(c.query("SELECT * FROM system_virtual_schema.keyspaces")), [], "no virtual keyspaces")
+    try:
+        c.query("SELECT * FROM system_schema.nothing")
+        raise AssertionError("an unknown system table")
+    except Error as e:
+        check(e.code, 0x2200, "an unknown system table")
+    pid, markers, columns = c.prepare("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?")
+    check([m[0] for m in markers["columns"]], ["keyspace_name"], "a system marker's name")
+    check(decoded(c.execute(pid, ["wire"], markers)), [("extra",), ("t",)], "prepared")
+    c.query("CREATE TABLE wire.later (k int PRIMARY KEY)")
+    check(decoded(c.execute(pid, ["wire"], markers)), [("extra",), ("later",), ("t",)],
+          "prepared again as it runs, it sees the later table")
+    # A statement whose columns changed: UNPREPARED, and a driver prepares it again.
+    c.query("CREATE TABLE wire.shape (k int PRIMARY KEY, a int)")
+    c.query("INSERT INTO wire.shape (k, a) VALUES (1, 2)")
+    pid, markers, columns = c.prepare("SELECT * FROM wire.shape WHERE k = ?")
+    check([col[0] for col in columns["columns"]], ["k", "a"], "the columns as prepared")
+    c.query("ALTER TABLE wire.shape ADD b text")
+    try:
+        c.execute(pid, [1], markers)
+        raise AssertionError("a statement whose columns changed")
+    except Error as e:
+        check(e.code, 0x2500, "its columns changed: UNPREPARED")
+        check(e.rest.short_bytes(), pid, "naming its id")
+    again, markers, columns = c.prepare("SELECT * FROM wire.shape WHERE k = ?")
+    check((again, [col[0] for col in columns["columns"]]), (pid, ["k", "a", "b"]), "prepared again, the same id")
+    check(decoded(c.execute(pid, [1], markers)), [(1, 2, None)], "then its new columns")
+    # Another connection's USE changes no statement's shape here.
+    other = Conn(port)
+    other.query("USE wire")
+    check(decoded(c.execute(pid, [1], markers)), [(1, 2, None)], "after another connection's USE")
+    other.close()
+    c.close()
+
+
+def describe(port):
+    """DESCRIBE as Cassandra 4 answers it, cqlsh's way to show the schema."""
+    c = Conn(port)
+    c.query("CREATE KEYSPACE shown WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    c.query('CREATE TABLE shown.ev (k int, b text, at timeuuid, "Odd" list<int>, v map<text, int>, '
+            'PRIMARY KEY ((k, b), at)) WITH CLUSTERING ORDER BY (at DESC)')
+    c.query("CREATE TABLE shown.one (id uuid PRIMARY KEY, name text, tags set<text>)")
+    c.query("CREATE INDEX one_name ON shown.one (name)")
+    res = c.query("DESCRIBE KEYSPACES")
+    check([col[0] for col in res[1]["columns"]], ["keyspace_name", "type", "name"], "DESCRIBE KEYSPACES' columns")
+    rows = decoded(res)
+    check(("shown", "keyspace", "shown") in rows and ("public", "keyspace", "public") in rows, True, "keyspaces")
+    tables = decoded(c.query("DESCRIBE TABLES"))
+    check([t for t in tables if t[0] == "shown"], [("shown", "table", "ev"), ("shown", "table", "one")], "tables")
+    check([t[0] for t in tables], sorted(t[0] for t in tables), "by keyspace")
+    c.query("USE shown")
+    check(decoded(c.query("DESCRIBE TABLES")), [("shown", "table", "ev"), ("shown", "table", "one")],
+          "the keyspace in use's tables")
+    res = c.query("DESCRIBE TABLE ev")
+    check([col[0] for col in res[1]["columns"]], ["keyspace_name", "type", "name", "create_statement"],
+          "DESCRIBE TABLE's columns")
+    ev = decoded(res)
+    check(ev, [("shown", "table", "ev", 'CREATE TABLE shown.ev (\n    k int,\n    b text,\n    at timeuuid,\n'
+                '    "Odd" list<int>,\n    v map<text, int>,\n    PRIMARY KEY ((k, b), at)\n'
+                ') WITH CLUSTERING ORDER BY (at DESC);')], "a table's statement")
+    one = decoded(c.query("DESCRIBE shown.one"))
+    check([r[1:3] for r in one], [("table", "one"), ("index", "one_name")], "a table and its index")
+    check(one[1][3], "CREATE INDEX one_name ON shown.one (name);", "an index's statement")
+    check(decoded(c.query("DESCRIBE INDEX one_name")), one[1:], "DESCRIBE INDEX")
+    whole = decoded(c.query("DESCRIBE KEYSPACE shown"))
+    check([r[1:3] for r in whole], [("keyspace", "shown"), ("table", "ev"), ("table", "one"), ("index", "one_name")],
+          "a keyspace's statements")
+    check(whole[0][3].startswith("CREATE KEYSPACE shown WITH replication"), True, "the keyspace's statement")
+    check(decoded(c.query("DESCRIBE shown")), whole, "DESCRIBE of a keyspace's name")
+    # The statements make the same tables again.
+    c.query("DROP TABLE ev")
+    c.query(ev[0][3])
+    check(decoded(c.query("DESCRIBE TABLE ev")), ev, "made again from its statement")
+    check(decoded(c.query("DESCRIBE CLUSTER")), [("dsadb", "org.apache.cassandra.dht.Murmur3Partitioner",
+                                                  "org.apache.cassandra.locator.SimpleSnitch")], "DESCRIBE CLUSTER")
+    for empty in ("TYPES", "FUNCTIONS", "AGGREGATES"):
+        check(decoded(c.query("DESCRIBE " + empty)), [], empty)
+    for missing in ("DESCRIBE TABLE nothing", "DESCRIBE KEYSPACE nothing", "DESCRIBE INDEX nothing"):
+        try:
+            c.query(missing)
+            raise AssertionError(missing)
+        except Error as e:
+            check(e.code, 0x2200, missing)
+    c.close()
+
+
+def types_round_trip(port, rng):
+    c = Conn(port)
+    c.query("USE wire")
+    columns = ", ".join("c%d %s" % (i, t) for i, t in enumerate(TYPES))
+    c.query("CREATE TABLE types (k int PRIMARY KEY, %s)" % columns)
+    names = ", ".join("c%d" % i for i in range(len(TYPES)))
+    marks = ", ".join("?" for _ in TYPES)
+    pid, markers, cols = c.prepare("INSERT INTO types (k, %s) VALUES (?, %s)" % (names, marks))
+    check([m[0] for m in markers["columns"]], ["k"] + ["c%d" % i for i in range(len(TYPES))], "marker names")
+    check([m[3] for m in markers["columns"]], [(0x09,)] + [option_of(t) for t in TYPES], "marker types")
+    check(markers["columns"][0][1:3], ("wire", "types"), "the markers' table")
+    check(cols["count"], 0, "an INSERT has no columns")
+    star = c.prepare("SELECT * FROM types WHERE k = ?")[2]
+    check([col[0] for col in star["columns"]], ["k"] + sorted("c%d" % i for i in range(len(TYPES))),
+          "*: the key, then the others by name")
+    sel, smarkers, scols = c.prepare("SELECT k, %s FROM types WHERE k = ?" % names)
+    check([col[3] for col in scols["columns"]], [(0x09,)] + [option_of(t) for t in TYPES], "column types")
+    expected = {}
+    for k in range(60):
+        row = [None if rng.random() < 0.15 else random_value(rng, t) for t in TYPES]
+        if k == 0:
+            row = [random_value(rng, t) for t in TYPES]
+        check(c.execute(pid, [k] + row, markers), ("void",), "INSERT")
+        expected[k] = row
+    for k, row in expected.items():
+        got = decoded(c.execute(sel, [k], smarkers))
+        check(len(got), 1, "one row")
+        for t, value, want in zip(TYPES, got[0][1:], row):
+            CHECKS[0] += 1
+            assert same(t, value, want), (k, t, value, want)
+    # skip_metadata: rows only, read with the prepared columns.
+    res = c.execute(sel, [0], smarkers, skip_metadata=True)
+    check(res[1]["flags"] & 0x0004, 0x0004, "No_metadata")
+    check(len(decoded(res, [col[3] for col in scols["columns"]])[0]), len(TYPES) + 1, "the row, all of it")
+    # NaN and the infinities: SQL's DOUBLE PRECISION holds finite numbers.
+    dpid, dmarkers, _ = c.prepare("INSERT INTO types (k, c7) VALUES (?, ?)")
+    for k, v in ((1000, float("inf")), (1001, float("-inf")), (1002, float("nan"))):
+        try:
+            c.execute(dpid, [k, v], dmarkers)
+            raise AssertionError("a double that is no number")
+        except Error as e:
+            check(e.code, 0x2200, "%r refused" % v)
+    # Values that are no values of their type.
+    try:
+        c.request(EXECUTE, short(len(dpid)) + dpid + short(1) + b"\x01" + short(2) + bytes_value(b"\0\0\0\1") +
+                  bytes_value(b"\1\2"), raise_error=True)
+        raise AssertionError("a two-byte double")
+    except Error as e:
+        check(e.code, 0x2200, "a two-byte double")
+    try:
+        c.request(EXECUTE, short(len(dpid)) + dpid + short(1) + b"\x01" + short(1) + bytes_value(b"\0\0\0\1"),
+                  raise_error=True)
+        raise AssertionError("too few values")
+    except Error as e:
+        check(e.code, 0x2200, "too few values")
+    # Counters.
+    c.query("CREATE TABLE hits (k int PRIMARY KEY, n counter)")
+    upd, umarkers, _ = c.prepare("UPDATE hits SET n = n + ? WHERE k = ?")
+    check([m[0] for m in umarkers["columns"]], ["n", "k"], "a counter's markers")
+    total = 0
+    for _ in range(20):
+        step = rng.randint(-1000, 1000)
+        total += step
+        c.execute(upd, [step, 7], umarkers)
+    check(decoded(c.query("SELECT n FROM hits WHERE k = 7")), [(total,)], "a counter")
+    # IN ? and LIMIT ?, by name.
+    pin, pmarkers, _ = c.prepare("SELECT k FROM types WHERE k IN ? LIMIT ?")
+    check([m[0] for m in pin and pmarkers["columns"]], ["in(k)", "[limit]"], "IN and LIMIT markers")
+    check(decoded(c.execute(pin, [[3, 1, 2, 999], 2], pmarkers)), [(1,), (2,)], "IN ? LIMIT ?")
+    c.close()
+    return expected
+
+
+def paging(port, rng):
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE pages (k int, c int, v text, PRIMARY KEY (k, c))")
+    pid, markers, _ = c.prepare("INSERT INTO pages (k, c, v) VALUES (?, ?, ?)")
+    want = []
+    for k in range(3):
+        for i in range(37):
+            v = random_text(rng)
+            c.execute(pid, [k, i, v], markers)
+            want.append((k, i, v))
+    want_by_key = {k: [w for w in want if w[0] == k] for k in range(3)}
+    for size in (1, 5, 36, 37, 38, 1000):
+        state, got, pages = None, [], 0
+        while True:
+            assert pages <= 40, "too many pages"
+            res = c.query("SELECT k, c, v FROM pages WHERE k = 1", page_size=size, state=state)
+            got += decoded(res)
+            pages += 1
+            state = res[1]["state"]
+            if not res[1]["flags"] & 0x0002:
+                check(state, None, "no state on the last page")
+                break
+            check(len(res[2]), size, "a full page")
+        check(got, want_by_key[1], "page size %d" % size)
+        check(pages, max(1, -(-37 // size)) if size < 1000 else 1, "pages of %d" % size)
+    # Prepared, with skip_metadata on the pages after the first.
+    sel, smarkers, scols = c.prepare("SELECT k, c, v FROM pages WHERE k = ?")
+    res = c.execute(sel, [2], smarkers, page_size=10)
+    got, state = decoded(res), res[1]["state"]
+    options = [col[3] for col in scols["columns"]]
+    while state:
+        assert len(got) <= 37, "rows past the result's"
+        res = c.execute(sel, [2], smarkers, page_size=10, state=state, skip_metadata=True)
+        got += decoded(res, options)
+        state = res[1]["state"]
+    check(got, want_by_key[2], "prepared pages")
+    # A paging state taken to another connection: the statement runs again.
+    res = c.query("SELECT k, c, v FROM pages WHERE k = 0", page_size=7)
+    first = decoded(res)
+    other = Conn(port)
+    other.query("USE wire")
+    rest = []
+    state = res[1]["state"]
+    while state:
+        assert len(rest) <= 37, "rows past the result's"
+        r = other.query("SELECT k, c, v FROM pages WHERE k = 0", page_size=7, state=state)
+        rest += decoded(r)
+        state = r[1]["state"]
+    check(first + rest, want_by_key[0], "pages on another connection")
+    try:
+        other.query("SELECT k, c, v FROM pages WHERE k = 2", page_size=7, state=res[1]["state"])
+        raise AssertionError("a paging state of another query")
+    except Error as e:
+        check(e.code, 0x000A, "a paging state of another query")
+    # Pages taken in turn on two connections: each one runs the statement again.
+    for size in (1, 4, 9):
+        conns, rows, state, turn = (c, other), [], None, 0
+        while True:
+            assert len(rows) <= 37, "rows past the result's"
+            r = conns[turn % 2].query("SELECT k, c, v FROM pages WHERE k = 1", page_size=size, state=state)
+            rows += decoded(r)
+            state, turn = r[1]["state"], turn + 1
+            if not state:
+                break
+        check(rows, want_by_key[1], "pages of %d on two connections in turn" % size)
+    # The same statement with other values: their paging states are not each other's.
+    r1 = c.execute(sel, [1], smarkers, page_size=5)
+    r2 = c.execute(sel, [2], smarkers, page_size=5)
+    try:
+        c.execute(sel, [2], smarkers, page_size=5, state=r1[1]["state"])
+        raise AssertionError("a paging state of other values")
+    except Error as e:
+        check(e.code, 0x000A, "a paging state of other values")
+    check(decoded(c.execute(sel, [2], smarkers, page_size=5, state=r2[1]["state"])), want_by_key[2][5:10],
+          "the right one")
+    other.close()
+    # Many results paged at once: the oldest give way, and run again.
+    states = []
+    for k in (0, 1, 2) * 4:
+        r = c.query("SELECT k, c, v FROM pages WHERE k = %d" % k, page_size=3)
+        states.append((k, r[1]["state"]))
+    for k, state in states:
+        got = []
+        while state:
+            assert len(got) <= 37, "rows past the result's"
+            r = c.query("SELECT k, c, v FROM pages WHERE k = %d" % k, page_size=3, state=state)
+            got += decoded(r)
+            state = r[1]["state"]
+        check(got, want_by_key[k][3:], "a result paged among many")
+    c.close()
+
+
+def named_values_and_batches(port):
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE nv (k int PRIMARY KEY, a text, b int)")
+    c.query("INSERT INTO nv (k, a, b) VALUES (:k, :a, :b)", values=["x", 5, 1], names=["a", "b", "k"],
+            types=[(0x0D,), (0x09,), (0x09,)])
+    check(decoded(c.query("SELECT k, a, b FROM nv WHERE k = :key", values=[1], names=["key"], types=[(0x09,)])),
+          [(1, "x", 5)], "named values, in another order")
+    c.query("INSERT INTO nv (k, a, b) VALUES (?, ?, ?)", values=[2, "y", 6], names=["k", "a", "b"],
+            types=[(0x09,), (0x0D,), (0x09,)])
+    check(decoded(c.query("SELECT a FROM nv WHERE k = 2")), [("y",)], "values named after the columns")
+    try:
+        c.query("SELECT a FROM nv WHERE k = :key", values=[1], names=["nope"], types=[(0x09,)])
+        raise AssertionError("an unknown name")
+    except Error as e:
+        check(e.code, 0x2200, "an unknown name")
+    pid, markers, _ = c.prepare("INSERT INTO nv (k, a, b) VALUES (?, ?, ?)")
+
+    def batch(statements, kind=0):
+        body = bytes([kind]) + short(len(statements))
+        for s in statements:
+            if isinstance(s, tuple):
+                body += b"\x01" + short(len(s[0])) + s[0] + short(len(s[1]))
+                for v, m in zip(s[1], markers["columns"]):
+                    body += bytes_value(encode(m[3], v))
+            else:
+                body += b"\x00" + long_string(s) + short(0)
+        return c.request(BATCH, body + short(1) + b"\0")
+
+    op, data = batch(["INSERT INTO nv (k, a, b) VALUES (10, 'p', 1)", (pid, [11, "q", 2]),
+                      "UPDATE nv SET b = 3 WHERE k = 10"])
+    check((op, result(data)), (RESULT, ("void",)), "a BATCH")
+    check(decoded(c.query("SELECT k, a, b FROM nv WHERE k IN (10, 11)")), [(10, "p", 3), (11, "q", 2)],
+          "the BATCH's rows")
+    op, data = batch(["INSERT INTO nv (k, a, b) VALUES (20, 'r', 1)", "INSERT INTO nv (k, a, b) VALUES (21, 's', 'x')"])
+    check((op, Reader(data).int()), (ERROR, 0x2200), "a BATCH that fails")
+    check(decoded(c.query("SELECT k FROM nv WHERE k IN (20, 21)")), [], "changes nothing")
+    op, data = batch(["INSERT INTO nv (k, a, b) VALUES (22, 't', 1)", (b"\0" * 16, [23, "u", 2])])
+    r = Reader(data)
+    check((op, r.int()), (ERROR, 0x2500), "an unprepared statement in a BATCH")
+    r.string()
+    check(r.short_bytes(), b"\0" * 16, "names its id")
+    check(decoded(c.query("SELECT k FROM nv WHERE k = 22")), [], "and changes nothing")
+    op, data = c.request(EXECUTE, short(16) + b"\1" * 16 + short(1) + b"\0")
+    r = Reader(data)
+    check((op, r.int()), (ERROR, 0x2500), "EXECUTE of an unknown id")
+    r.string()
+    check(r.short_bytes(), b"\1" * 16, "names its id")
+    again, _, _ = c.prepare("INSERT INTO nv (k, a, b) VALUES (?, ?, ?)")
+    check(again, pid, "preparing again finds it")
+    # Lightweight transactions answer [applied].
+    res = c.query("INSERT INTO nv (k, a, b) VALUES (30, 'v', 1) IF NOT EXISTS")
+    check((res[1]["columns"][0][0], decoded(res)), ("[applied]", [(True,)]), "IF NOT EXISTS")
+    check(decoded(c.query("INSERT INTO nv (k, a, b) VALUES (30, 'w', 1) IF NOT EXISTS")), [(False,)], "not applied")
+    c.close()
+
+
+def lock_wait(port):
+    """A statement waits for another connection's transaction, and runs once it ends."""
+    a, b = Conn(port), Conn(port)
+    a.query("USE wire")
+    b.query("USE wire")
+    a.query("CREATE TABLE locked (k int PRIMARY KEY, v int)")
+    a.query("INSERT INTO locked (k, v) VALUES (1, 0)")
+    a.query("BEGIN")
+    a.query("UPDATE locked SET v = 1 WHERE k = 1")
+    stream = b.send(QUERY, long_string("UPDATE locked SET v = 11 WHERE k = 1") + short(1) + b"\0")
+    b.sock.settimeout(0.5)
+    try:
+        b.receive()
+        raise AssertionError("the UPDATE did not wait")
+    except socket.timeout:
+        pass
+    CHECKS[0] += 1
+    b.sock.settimeout(20)
+    a.query("COMMIT")
+    _, _, got, op, data = b.receive()
+    check((got, op, result(data)), (stream, RESULT, ("void",)), "it ran once the other committed")
+    check(decoded(a.query("SELECT v FROM locked WHERE k = 1")), [(11,)], "after the other's change")
+    a.close()
+    b.close()
+
+
+def passwords(program, root):
+    directory = os.path.join(root, "auth")
+    os.makedirs(directory)
+    subprocess.run([program, directory, "-e", "CREATE ROLE alice LOGIN PASSWORD 'secret'"], check=True,
+                   capture_output=True)
+    server = Server(program, directory, ["--auth", "scram-sha-256"])
+    try:
+        c = Conn(server.cql, auth=("alice", "secret"))
+        check(c.query("SELECT key FROM system.local")[0], "rows", "a password that matches")
+        c.close()
+        for user, password in (("alice", "wrong"), ("nobody", "secret")):
+            c = Conn(server.cql, startup=False)
+            op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
+            r = Reader(data)
+            check((op, r.string()), (AUTHENTICATE, "org.apache.cassandra.auth.PasswordAuthenticator"),
+                  "a password asked for")
+            op, data = c.request(AUTH_RESPONSE, bytes_value(b"\0" + user.encode() + b"\0" + password.encode()))
+            check((op, Reader(data).int()), (ERROR, 0x0100), "bad credentials for %s" % user)
+            c.close()
+        c = Conn(server.cql, startup=False)
+        c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
+        op, data = c.request(QUERY, long_string("SELECT key FROM system.local") + short(1) + b"\0")
+        check((op, Reader(data).int()), (ERROR, 0x000A), "nothing runs before the password")
+        c.close()
+    finally:
+        server.stop()
+
+
+def tls(program, root):
+    if not shutil.which("openssl"):
+        print("cqlwire: no openssl, TLS skipped")
+        return
+    key, cert = os.path.join(root, "key.pem"), os.path.join(root, "cert.pem")
+    made = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+                           "-days", "1", "-subj", "/CN=localhost"], capture_output=True)
+    if made.returncode:
+        print("cqlwire: openssl could not make a certificate, TLS skipped")
+        return
+    directory = os.path.join(root, "tls")
+    os.makedirs(directory)
+    for require in (False, True):
+        extra = ["--tls-cert", cert, "--tls-key", key] + (["--require-tls"] if require else [])
+        server = Server(program, directory, extra)
+        try:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            c = Conn(server.cql, tls=context)
+            check(c.sock.version() is not None, True, "TLS")
+            check(decoded(c.query("SELECT key FROM system.local")), [("local",)], "a query over TLS")
+            c.close()
+            c = Conn(server.cql, startup=False)
+            op, data = c.request(STARTUP, string_map({"CQL_VERSION": "3.4.5"}))
+            if require:
+                check((op, Reader(data).int()), (ERROR, 0x000A), "--require-tls refuses the clear")
+            else:
+                check(op, READY, "the clear, beside TLS")
+            c.close()
+        finally:
+            server.stop()
+
+
+# ---- the same statements through the wire and the module --------------------
+
+def load(path):
+    spec = importlib.util.spec_from_file_location("dsadb", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def normal(v):
+    """A value as both sides can show it."""
+    if v is None:
+        return None
+    if isinstance(v, (list, tuple)):
+        return [normal(x) for x in v]
+    if isinstance(v, (set, frozenset)):
+        return sorted(normal(x) for x in v)
+    if isinstance(v, dict):
+        return sorted((str(k), normal(x)) for k, x in v.items())
+    if isinstance(v, decimal.Decimal):
+        return str(v.normalize()) if v else "0"
+    if isinstance(v, uuid.UUID):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    return v
+
+
+def differential(port, module_path, rng, steps):
+    module = load(module_path)
+    db = module.connect(memory_limit=1 << 30)
+    db.execute("SET language = cql")
+    c = Conn(port)
+    c.query("CREATE KEYSPACE diff WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    db.execute("CREATE KEYSPACE diff WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    c.query("USE diff")
+    db.execute("USE diff")
+    ddl = ("CREATE TABLE d (p int, c int, t text, n bigint, x double, s set<int>, m map<text, int>, l list<text>, "
+           "PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)")
+    c.query(ddl)
+    db.execute(ddl)
+    statements = 0
+    for step in range(steps):
+        p, k = rng.randint(0, 4), rng.randint(0, 9)
+        choice = rng.random()
+        if choice < 0.3:
+            cql = "INSERT INTO d (p, c, t, n, x) VALUES (%d, %d, '%s', %d, %r)" % (
+                p, k, random_text(rng, 3).replace("'", "''"), rng.randint(-10 ** 12, 10 ** 12), rng.uniform(-9, 9))
+        elif choice < 0.45:
+            cql = "UPDATE d SET s = s + {%d, %d}, m['%s'] = %d WHERE p = %d AND c = %d" % (
+                rng.randint(0, 9), rng.randint(0, 9), rng.choice("abc"), rng.randint(0, 99), p, k)
+        elif choice < 0.55:
+            cql = "UPDATE d SET l = l + ['%s'], n = %d WHERE p = %d AND c = %d" % (
+                rng.choice("xyz"), rng.randint(0, 9), p, k)
+        elif choice < 0.65:
+            cql = "DELETE FROM d WHERE p = %d AND c = %d" % (p, k)
+        elif choice < 0.7:
+            cql = "DELETE s FROM d WHERE p = %d AND c = %d" % (p, k)
+        elif choice < 0.85:
+            cql = "SELECT * FROM d WHERE p = %d" % p
+        elif choice < 0.95:
+            cql = "SELECT p, c, t, s, m FROM d WHERE p = %d AND c >= %d" % (p, k)
+        else:
+            cql = "SELECT * FROM d"
+        try:
+            want = db.execute(cql)
+            want_error = None
+        except Exception as e:
+            want, want_error = None, e
+        options = None
+        try:
+            got = c.query(cql, page_size=rng.choice([None, 1, 3, 100]))
+            if got[0] == "rows":
+                options = [col[3] for col in got[1]["columns"]]
+                rows = decoded(got)
+                state = got[1]["state"]
+                while state:
+                    assert len(rows) <= 1000, "rows past the result's"
+                    more = c.query(cql, page_size=rng.choice([1, 3, 100]), state=state)
+                    rows += decoded(more)
+                    state = more[1]["state"]
+                got = rows
+            else:
+                got = []
+            got_error = None
+        except Error as e:
+            got, got_error = None, e
+        check(got_error is None, want_error is None, (cql, got_error, want_error))
+        if want_error is None:
+            # The module gives a map as the JSON object CQL keeps it as.
+            want = [[json.loads(v) if options and o[0] == 0x21 and isinstance(v, str) else v
+                     for v, o in zip(r, options or [None] * len(r))] for r in want or []]
+            check([normal(list(r)) for r in got], [normal(list(r)) for r in want], cql)
+        statements += 1
+    c.close()
+    return statements
+
+
+def driver(port):
+    try:
+        from cassandra.cluster import Cluster
+        from cassandra.query import SimpleStatement, BatchStatement
+    except ImportError:
+        print("cqlwire: no cassandra-driver, the DataStax driver skipped")
+        return
+    cluster = Cluster(["127.0.0.1"], port=port, connect_timeout=10, control_connection_timeout=10)
+    try:
+        session = cluster.connect()
+        check(cluster.protocol_version, 4, "the driver settles on version 4")
+        session.execute("CREATE KEYSPACE IF NOT EXISTS drv WITH replication = "
+                        "{'class': 'SimpleStrategy', 'replication_factor': 1}")
+        session.set_keyspace("drv")
+        session.execute("CREATE TABLE IF NOT EXISTS users (id uuid PRIMARY KEY, name text, born date, "
+                        "tags set<text>, score decimal)")
+        session.execute("CREATE TABLE IF NOT EXISTS feed (k int, at timeuuid, v text, PRIMARY KEY (k, at)) "
+                        "WITH CLUSTERING ORDER BY (at DESC)")
+        table = cluster.metadata.keyspaces["drv"].tables["feed"]
+        check(([c.name for c in table.partition_key], [c.name for c in table.clustering_key]), (["k"], ["at"]),
+              "the driver's table metadata")
+        check(table.clustering_key[0].cql_type, "timeuuid", "a clustering column's type")
+        check("CLUSTERING ORDER BY (at DESC)" in table.export_as_string(), True, "its clustering order")
+        insert = session.prepare("INSERT INTO users (id, name, born, tags, score) VALUES (?, ?, ?, ?, ?)")
+        ids = [uuid.uuid4() for _ in range(25)]
+        for i, uid in enumerate(ids):
+            session.execute(insert, {"id": uid, "name": "n%d" % i, "born": datetime.date(1990, 1, 1 + i % 28),
+                                     "tags": {"a", "b%d" % i}, "score": decimal.Decimal("%d.25" % i)})
+        rows = list(session.execute(SimpleStatement("SELECT * FROM users", fetch_size=4)))
+        check(sorted(r.id for r in rows), sorted(ids), "paged by the driver")
+        row = session.execute("SELECT * FROM users WHERE id = %s", (ids[3],)).one()
+        check((row.name, row.score, sorted(row.tags)), ("n3", decimal.Decimal("3.25"), ["a", "b3"]), "a row")
+        batch = BatchStatement()
+        for i in range(5):
+            batch.add(SimpleStatement("INSERT INTO feed (k, at, v) VALUES (%s, now(), %s)"), (1, "v%d" % i))
+        session.execute(batch)
+        feed = [r.v for r in session.execute("SELECT v FROM feed WHERE k = 1")]
+        check(feed, ["v4", "v3", "v2", "v1", "v0"], "newest first")
+    finally:
+        cluster.shutdown()
+
+
+def main():
+    program = os.path.abspath(sys.argv[1])
+    module = os.path.abspath(sys.argv[2])
+    seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    steps = int(sys.argv[4]) if len(sys.argv) > 4 else 300
+    rng = random.Random(seed)
+    root = tempfile.mkdtemp(prefix="dsadb-cqlwire-")
+    try:
+        server = Server(program, os.path.join(root, "live"))
+        try:
+            handshake(server.cql)
+            schema_changes(server.cql)
+            system_tables(server.cql)
+            describe(server.cql)
+            types_round_trip(server.cql, rng)
+            paging(server.cql, rng)
+            named_values_and_batches(server.cql)
+            lock_wait(server.cql)
+            statements = differential(server.cql, module, rng, steps)
+            driver(server.cql)
+        finally:
+            server.stop()
+        passwords(program, root)
+        tls(program, root)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("CQL's native protocol: %d checks (%d statements beside the module)" % (CHECKS[0], statements))
+
+
+if __name__ == "__main__":
+    main()

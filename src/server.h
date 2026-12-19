@@ -8,6 +8,7 @@
 typedef struct db_server_options {
     const char *host;               /* TCP address to listen on; NULL: no TCP. */
     int port;                       /* TCP port, and the Unix socket's number. */
+    int cql_port;                   /* CQL's native protocol on this TCP port (cqlwire.inc); 0: none. */
     const char *socket_directory;   /* Where .s.PGSQL.<port> goes; NULL: none. */
     int max_connections;
     /* A connection idle inside a transaction block this long (ms) is

@@ -2,7 +2,7 @@
 
 What dsadb reads of PostgreSQL's, MySQL's and other engines' SQL, and what PostgreSQL's drivers and tools need from it. The server itself is in [server.md](server.md).
 
-**On this page:** [Statements from other engines](#statements-from-other-engines) · [PIVOT and UNPIVOT](#pivot-and-unpivot) · [Format models](#format-models) · [More statements from other engines](#more-statements-from-other-engines) · [Hierarchical queries (CONNECT BY)](#hierarchical-queries-connect-by) · [Other engines' functions and syntax](#other-engines-functions-and-syntax) · [Set-returning functions in the select list](#set-returning-functions-in-the-select-list) · [UPDATE ... FROM and DELETE ... USING](#update--from-and-delete--using) · [DISTINCT ON](#distinct-on) · [Strings read as other types](#strings-read-as-other-types) · [SHOW CREATE TABLE](#show-create-table) · [Loading MySQL dumps](#loading-mysql-dumps) · [Loading PostgreSQL dumps](#loading-postgresql-dumps) · [What PostgreSQL's drivers and tools ask for](#what-postgresqls-drivers-and-tools-ask-for)
+**On this page:** [Statements from other engines](#statements-from-other-engines) · [PIVOT and UNPIVOT](#pivot-and-unpivot) · [Format models](#format-models) · [More statements from other engines](#more-statements-from-other-engines) · [Hierarchical queries (CONNECT BY)](#hierarchical-queries-connect-by) · [Other engines' functions and syntax](#other-engines-functions-and-syntax) · [Set-returning functions in the select list](#set-returning-functions-in-the-select-list) · [UPDATE ... FROM and DELETE ... USING](#update--from-and-delete--using) · [DISTINCT ON](#distinct-on) · [Strings read as other types](#strings-read-as-other-types) · [SHOW CREATE TABLE](#show-create-table) · [Loading MySQL dumps](#loading-mysql-dumps) · [Loading PostgreSQL dumps](#loading-postgresql-dumps) · [What PostgreSQL's drivers and tools ask for](#what-postgresqls-drivers-and-tools-ask-for) · [Cassandra's drivers](#cassandras-drivers)
 
 ## Statements from other engines
 
@@ -351,3 +351,12 @@ SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
   (psycopg's named cursors): a `DECLARE` opens its cursor as
   PostgreSQL's does, a cursor's columns are described like a portal's,
   and its query takes `$n` parameters.
+
+## Cassandra's drivers
+
+With `--cql-port`, the server speaks Cassandra's native protocol (v4).
+Cassandra's drivers connect with their default settings: they find one
+node in `system.local`, read the schema from `system_schema`, prepare
+statements, page through results, and send batches, passwords
+(`PlainTextAuthProvider`) and TLS. DataStax's Python driver is tested
+against it. See [Cassandra's native protocol](cql.md#cassandras-native-protocol).

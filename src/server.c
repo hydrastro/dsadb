@@ -542,6 +542,15 @@ typedef struct client {
      * or the change stream (WAL_STREAMING: the next serial to send); the
      * replica's status (written, flushed, replayed) and lags. */
     int replication, walsender;
+    /* A connection to --cql-port: CQL's native protocol (cqlwire.inc):
+     * the stream of the frame it runs (errors answer on it), its prepared
+     * statements, results it pages through, the keyspace USE last named,
+     * and whether its first byte was looked at for a TLS handshake. */
+    int cql, cql_sniffed;
+    unsigned cql_stream, cql_login_stream;
+    struct cql_prepared *cql_prepared;
+    struct cql_pages *cql_pages;
+    char cql_keyspace[64];
     unsigned long backup_page, backup_pages, backup_generation;
     /* A logical walsender (START_REPLICATION LOGICAL publication): the
      * publication whose changes it sends (logical.c). */
@@ -563,8 +572,9 @@ typedef struct server {
 #endif
     db_t *db;
     db_server_options_t options;
-    int listeners[2];
-    int listener_local[2];
+    int listeners[3];
+    int listener_local[3];          /* 0 TCP, 1 the Unix socket, 2 CQL's port. */
+    unsigned long cql_page_ids;     /* Numbers the results CQL connections page through. */
     int listener_count;
     char socket_path[200];
     client_t *clients;
@@ -1003,11 +1013,20 @@ static char *copy_text(const char *s, size_t n)
 
 /* ---- replies ----------------------------------------------------------- */
 
+static void cql_state_error(client_t *c, const char *sqlstate, const char *message);
+
 static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
                               long position)
 {
     size_t at;
     char number[24];
+    if (c->cql) {
+        /* A CQL connection's: an ERROR frame (cqlwire.inc). */
+        (void)severity;
+        (void)position;
+        cql_state_error(c, sqlstate, message);
+        return;
+    }
     at = begin(&c->held, 'E');
     put_byte(&c->held, 'S'); put_string(&c->held, severity);
     put_byte(&c->held, 'V'); put_string(&c->held, severity);
@@ -1025,6 +1044,7 @@ static void send_notice(client_t *c, const char *severity, const char *sqlstate,
                         const char *detail)
 {
     size_t at;
+    if (c->cql) return;
     at = begin(&c->held, 'N');
     put_byte(&c->held, 'S'); put_string(&c->held, severity);
     put_byte(&c->held, 'V'); put_string(&c->held, severity);
@@ -1061,6 +1081,7 @@ static void ready(server_t *s, client_t *c)
 {
     size_t at;
     const char *zone;
+    if (c->cql) return;
     c->cancel_pending = 0;
     /* A changed TimeZone is reported, as PostgreSQL reports it. */
     zone = db_current_time_zone(s->db);
@@ -1972,7 +1993,7 @@ static void accept_client(server_t *s, int listener, int local);
 static int server_progress(void *user)
 {
     server_t *s;
-    struct pollfd fds[2];
+    struct pollfd fds[3];
     client_t *c;
     int k, hit;
     s = (server_t *)user;
@@ -1989,7 +2010,7 @@ static int server_progress(void *user)
     for (c = s->clients; c; c = c->next) {
         unsigned char packet[16];
         const unsigned char *p;
-        if (!c->startup || c->closing || c->tls || c->tls_start) continue;
+        if (!c->startup || c->closing || c->tls || c->tls_start || c->cql) continue;
         if (c->in.used - c->consumed >= 16) p = c->in.data + c->consumed;
         else if (c->in.used == c->consumed && recv(c->fd, packet, 16, MSG_PEEK | MSG_DONTWAIT) == 16) p = packet;
         else continue;
@@ -5517,8 +5538,11 @@ static void promote(server_t *s)
 }
 
 /* Handles the complete messages read; 0 when the connection is to close. */
+static int cql_messages(server_t *s, client_t *c, int *budget);
+
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
+    if (c->cql) return cql_messages(s, c, budget);
     while (*budget > 0 && !c->closing) {
         size_t available, length, header, start;
         const unsigned char *p;
@@ -5655,7 +5679,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
 
 /* ---- the loop ---------------------------------------------------------- */
 
-static int listen_tcp(server_t *s)
+static int listen_tcp(server_t *s, int number)
 {
     struct addrinfo hints, *found, *a;
     char port[16];
@@ -5664,7 +5688,7 @@ static int listen_tcp(server_t *s)
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
-    sprintf(port, "%d", s->options.port);
+    sprintf(port, "%d", number);
     if (getaddrinfo(s->options.host, port, &hints, &found) != 0) return -1;
     fd = -1;
     for (a = found; a; a = a->ai_next) {
@@ -5732,16 +5756,18 @@ static void accept_client(server_t *s, int listener, int local)
     }
     c->fd = fd;
     c->startup = 1;
-    c->local = local;
+    c->local = local == 1;
+    c->cql = local == 2;
+    strcpy(c->cql_keyspace, "public");
     c->pid = ++s->next_pid;
     c->secret = cancel_key(s);
     c->active = time(NULL);
     c->backend_start = c->state_change = now_seconds();
-    if (!local && peer.ss_family == AF_INET) {
+    if (local != 1 && peer.ss_family == AF_INET) {
         const struct sockaddr_in *in4;
         in4 = (const struct sockaddr_in *)&peer;
         if (inet_ntop(AF_INET, &in4->sin_addr, c->addr, sizeof(c->addr))) c->port = ntohs(in4->sin_port);
-    } else if (!local && peer.ss_family == AF_INET6) {
+    } else if (local != 1 && peer.ss_family == AF_INET6) {
         const struct sockaddr_in6 *in6;
         in6 = (const struct sockaddr_in6 *)&peer;
         if (inet_ntop(AF_INET6, &in6->sin6_addr, c->addr, sizeof(c->addr))) c->port = ntohs(in6->sin6_port);
@@ -5749,6 +5775,8 @@ static void accept_client(server_t *s, int listener, int local)
     c->next = s->clients;
     s->clients = c;
 }
+
+static void cql_client_free(client_t *c);
 
 static void free_client(server_t *s, client_t *c)
 {
@@ -5787,6 +5815,7 @@ static void free_client(server_t *s, client_t *c)
         c->statements = st->next;
         free_statement(s, st);
     }
+    cql_client_free(c);
     if (c->session) {
         /* Away from its session (its transaction parks there), which then
          * goes with its transaction. */
@@ -5899,6 +5928,8 @@ static int read_tls(client_t *c)
     }
 }
 #endif
+
+#include "cqlwire.inc"
 
 int db_server_tls_available(void)
 {
@@ -6026,7 +6057,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     }
     if (server.options.host) {
         int fd;
-        fd = listen_tcp(&server);
+        fd = listen_tcp(&server, server.options.port);
         if (fd < 0) {
             fprintf(stderr, "dsadb: cannot listen on %s:%d: %s\n", server.options.host, server.options.port,
                     strerror(errno));
@@ -6045,6 +6076,19 @@ int db_serve(db_t *db, const db_server_options_t *options)
             return 1;
         }
         server.listener_local[server.listener_count] = 1;
+        server.listeners[server.listener_count++] = fd;
+    }
+    if (server.options.cql_port) {
+        /* CQL's native protocol (cqlwire.inc), on the same address. */
+        int fd;
+        fd = listen_tcp(&server, server.options.cql_port);
+        if (fd < 0) {
+            fprintf(stderr, "dsadb: cannot listen for CQL on %s:%d: %s\n",
+                    server.options.host ? server.options.host : "*", server.options.cql_port, strerror(errno));
+            for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
+            return 1;
+        }
+        server.listener_local[server.listener_count] = 2;
         server.listeners[server.listener_count++] = fd;
     }
     if (!server.listener_count) {
@@ -6102,6 +6146,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 tcp && server.options.socket_directory ? " and " : "",
                 server.options.socket_directory ? "a Unix socket in " : "",
                 server.options.socket_directory ? server.options.socket_directory : "", server.options.port);
+        if (server.options.cql_port)
+            fprintf(stderr, "dsadb: CQL's native protocol on port %d\n", server.options.cql_port);
         if (tcp && server.options.auth == DB_AUTH_TRUST && strcmp(server.options.host, "127.0.0.1") &&
             strcmp(server.options.host, "localhost") && strcmp(server.options.host, "::1"))
             fprintf(stderr, "dsadb: warning: trust authentication on %s: whoever reaches the port connects as "
@@ -6305,8 +6351,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
         if (poll(fds, (nfds_t)n, pending ? 0 : wait_ms) < 0 && errno != EINTR) break;
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {
-            if (fds[n].revents & (POLLIN | POLLHUP | POLLERR))
+            if (fds[n].revents & (POLLIN | POLLHUP | POLLERR)) {
+                if (c->cql && !c->cql_sniffed) cql_sniff(&server, c);
                 if (!read_client(c)) c->closing = c->out.used ? 1 : 2;
+            }
             if ((fds[n].revents & POLLOUT) && !flush_client(c)) c->closing = 2;
         }
         for (k = 0; k < server.listener_count; k++)

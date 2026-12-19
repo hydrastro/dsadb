@@ -29,7 +29,9 @@ SELECT avg(value) FROM metrics.readings;                                        
 ```
 
 The shell, the server's PostgreSQL protocol, the Python module and the
-C library all accept CQL text once the setting is made. `SET`, `RESET`,
+C library all accept CQL text once the setting is made. Cassandra's own
+drivers connect too, over [Cassandra's native protocol](#cassandras-native-protocol)
+on the server's `--cql-port`. `SET`, `RESET`,
 `SHOW`, `EXPLAIN` and transaction statements keep their SQL forms in
 both languages. A statement prepared in one language is prepared again
 if the session has since switched to the other: the same text can mean a
@@ -116,10 +118,11 @@ Not supported, with an error that says so: TTLs (`USING TTL` other than
 user types, durations, vectors, `frozen` collections nested in
 collections, indexes on collections, materialized views, user-defined
 functions and aggregates, roles, `SELECT JSON` and `INSERT JSON`,
-`WRITETIME` and `TTL`, and bind markers inside a `BEGIN BATCH` text.
-A `double` or `float` holds finite numbers: SQL's `DOUBLE PRECISION` has
-no NaN or infinities. A `decimal` keeps 38 digits, 18 of them after the
-point; a `time` keeps microseconds.
+`WRITETIME` and `TTL`, and bind markers inside a `BEGIN BATCH` text (a
+protocol `BATCH` binds each of its statements' markers). A `double` or
+`float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
+infinities. A `decimal` keeps 38 digits, 18 of them after the point; a
+`time` keeps microseconds.
 
 ## Tables, as SQL sees them
 
@@ -182,7 +185,99 @@ sort of the partition's rows. A full-key read, `INSERT`, `UPDATE` (a
 microseconds; see [joins on composite keys](performance.md#joins-on-composite-unique-keys).
 A scan of the whole table sorts by token.
 
+Over the protocol, on two cores, one connection from a Python client
+gets about 180,000 pipelined prepared point reads a second, and a
+50,000-row table read whole (four columns, one frame) takes about 30 ms.
+Values are encoded by a codec read once per column, and doubles travel
+from the engine's binary64 values with no text between.
+
+## Cassandra's native protocol
+
+```sh
+dsadb ./data --serve --cql-port 9042        # PostgreSQL's protocol on 5432, Cassandra's on 9042
+```
+
+```python
+import uuid
+from cassandra.cluster import Cluster       # DataStax's driver, with its default settings
+session = Cluster(["127.0.0.1"]).connect()
+session.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+session.set_keyspace("app")
+session.execute("CREATE TABLE users (id uuid PRIMARY KEY, name text, tags set<text>)")
+insert = session.prepare("INSERT INTO users (id, name, tags) VALUES (?, ?, ?)")
+session.execute(insert, {"id": uuid.uuid4(), "name": "ann", "tags": {"a"}})
+for row in session.execute("SELECT * FROM users"):     # paged, fetch_size rows at a time
+    print(row.name)
+```
+
+`cqlsh 127.0.0.1 9042` connects too, and its `DESCRIBE` works.
+
+The server speaks version 4 of Cassandra's protocol on `--cql-port`, in
+the same loop as its PostgreSQL connections. Each connection has a
+session of its own whose language is CQL. A statement commits on its
+own, as in Cassandra, and a `BATCH` runs in one transaction: all of it
+or none. A statement waits for a row another connection's transaction
+holds, as a PostgreSQL connection's would, and its reply waits for
+synchronous standbys. The connection shows in `pg_stat_activity` with its
+driver's name as its application.
+
+- **Requests.** `OPTIONS`, `STARTUP`, `AUTH_RESPONSE`, `REGISTER`,
+  `QUERY`, `PREPARE`, `EXECUTE` and `BATCH`. Results are `Void`, `Rows`,
+  `Set_keyspace`, `Prepared` and `Schema_change`.
+- **Values.** Every CQL type above travels in Cassandra's binary form.
+  Markers are typed and named as Cassandra types and names them, so a
+  driver binds a `dict` by name. Values sent with names (the names flag)
+  bind each marker of the name.
+- **Paging.** Rows come in pages of the size a driver asks for. The rest
+  of a result waits on its connection: up to eight results at once, the
+  oldest going first. A paging state brought to another connection, or
+  one whose result has gone, runs the statement again from the row it
+  names. A paging state works only with the statement and the values it
+  came from.
+- **Prepared statements.** An id is the digest of the statement's text,
+  so preparing it again finds the same id. A statement the catalog
+  changed under is prepared again as it runs if its markers and columns
+  read the same as before. Otherwise its `EXECUTE` answers `UNPREPARED`,
+  and the driver prepares it again and gets the new columns.
+- **Errors.** An SQLSTATE becomes Cassandra's error code: `42601`
+  `SYNTAX_ERROR`, existing objects `ALREADY_EXISTS`, `42501`
+  `UNAUTHORIZED`, `28xxx` `BAD_CREDENTIALS`, `53xxx` `OVERLOADED`, data
+  and other statement errors `INVALID`, and the rest `SERVER_ERROR`.
+- **Passwords.** With `--auth` other than `trust`, the server asks for a
+  password with `PasswordAuthenticator` and checks it against the role's,
+  as for PostgreSQL's connections. Drivers send it with their
+  `PlainTextAuthProvider`.
+- **TLS.** With `--tls-cert` and `--tls-key`, a connection whose first
+  byte begins a TLS handshake gets TLS, as with Cassandra's optional client
+  encryption. `--require-tls` refuses the others.
+
+Not here: compression (lz4, snappy), protocol versions other than 4
+(a driver asking for 5 is told to use 4), events (`REGISTER` is answered,
+and no event follows), and consistency levels, which one node meets
+already. Drivers run as they do against one Cassandra node: their
+metadata, token map and schema agreement come from the system tables.
+
 ## Tests
+
+`tests/cqlwire.py` speaks the protocol frame by frame and checks:
+
+- `OPTIONS`, `STARTUP` and the version a driver tries first;
+- every type above, sent and read back with random values;
+- marker names, `dict` binding and values sent with names;
+- paging, including paging states taken to another connection and
+  paging states of other values;
+- `BATCH`es that fail and change nothing, and `UNPREPARED`;
+- the error codes, `Schema_change` and `Set_keyspace`;
+- the system tables against the tables made, and `DESCRIBE`, whose
+  statements make the tables again;
+- a statement waiting for another connection's row lock;
+- passwords, and TLS when `openssl` is installed;
+- random statements, the same through the protocol and through the
+  embedded module, compared.
+
+With `cassandra-driver` installed, it also checks DataStax's Python driver
+with its default settings: metadata, prepared statements, paging, batches
+and decimals.
 
 `tests/cql.py` checks:
 

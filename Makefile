@@ -76,7 +76,8 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
-PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h
+PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h \
+  src/cqlwire.inc
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
@@ -309,6 +310,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/key_layout.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/cql.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/blocks.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/cqlwire.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/copy_files.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mysql_compat.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/fts.py $(abspath $(PYTHON_MODULE))

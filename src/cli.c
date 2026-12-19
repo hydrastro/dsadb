@@ -676,6 +676,7 @@ static void usage(FILE *out)
         "  --memory-stats  --sort-stats  --join-stats  --scan-stats\n",
         "\nThe server (--serve):\n",
         "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
+        "  --cql-port N      Cassandra's native protocol (v4) for CQL on port N too (9042, say)\n",
         "  --auth METHOD --auth-local METHOD    trust, password, md5, scram-sha-256\n",
         "  --tls-cert FILE --tls-key FILE [--require-tls]\n",
         "  --idle-transaction-timeout MS  --max-prepared-transactions N  --no-shapes  --verbose\n",
@@ -876,6 +877,10 @@ int main(int argc, char **argv)
             size_t port;
             if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
             serve.port = (int)port;
+        } else if (!strcmp(argv[i], "--cql-port")) {
+            size_t port;
+            if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
+            serve.cql_port = (int)port;
         } else if (!strcmp(argv[i], "--socket-dir")) serve.socket_directory = argv[++i];
         else if (!strcmp(argv[i], "--tls-cert")) serve.tls_cert = argv[++i];
         else if (!strcmp(argv[i], "--tls-key")) serve.tls_key = argv[++i];

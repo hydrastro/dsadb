@@ -165,6 +165,19 @@ permanent `t` they hide, and the tables (with their sequences) go when
 their connection does. Before, the server's connections shared one
 namespace and kept them.
 
+## Cassandra's drivers (`--cql-port`)
+
+```sh
+dsadb --database ./data --serve --cql-port 9042
+```
+
+`--cql-port` adds a listener for Cassandra's native protocol (v4) on the
+same address. Cassandra's drivers connect there, and their statements
+run as [CQL](cql.md) against the same tables, transactions, row locks and
+synchronous standbys as the PostgreSQL connections. `--auth`, `--tls-cert`
+and `--require-tls` apply to it too. See
+[Cassandra's native protocol](cql.md#cassandras-native-protocol).
+
 ## Operations: pg_stat_activity, cancelling, terminating, statement logs
 
 ```sql
