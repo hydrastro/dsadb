@@ -32,6 +32,8 @@ Costs are in one currency, set per session or per build:
 | --- | --- | --- |
 | `cost_row` | 100 | reading one row in a scan |
 | `cost_probe` | 6400 | one index probe (here, as 64 rows read) |
+| `cost_column_row` | 10 | one row read from a column copy's arrays |
+| `cost_column_build` | 120 | building one row into a column copy |
 
 ```sql
 SET cost_probe = 3200;          -- probes are cheaper on this machine
@@ -40,7 +42,12 @@ RESET cost_probe;
 
 Builds take `-DDSADB_DEFAULT_COST_ROW=` and `-DDSADB_DEFAULT_COST_PROBE=`.
 
-The planner's cost-based choices read these. So far: a join into a
+The planner's cost-based choices read these. A column copy is built
+when the queries a build is expected to answer (a halving average of
+what past builds answered) save more than the build costs: `reuse *
+(cost_row - cost_column_row) >= cost_column_build`; `SET
+cost_column_build = 0` builds after every write, a large value only when
+two queries meet with no write between them. And a join into a
 derived table, view or history is filled by key, per row before it, when
 `rows before * arms * cost_probe <= rows of the arms * cost_row`, and
 read whole once otherwise. On the
@@ -55,7 +62,7 @@ This registry is the first layer of an operator IR: plans as trees of
 operators, each answered by an engine that reports its cost in these
 units, so one planner weighs a column copy against an index, an R-tree
 against a text index, a graph search against a join. The next layers
-move the remaining fixed rules (when a column copy is worth building,
-which hybrid candidate list to read first, when the native graph search
-replaces the recursive query) onto these costs, then let EXPLAIN show
+move the remaining fixed rules (which hybrid candidate list to read
+first, when the native graph search replaces the recursive query) onto
+these costs, then let EXPLAIN show
 each operator's engine and estimate.

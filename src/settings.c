@@ -84,6 +84,12 @@
 #ifndef DSADB_DEFAULT_COST_PROBE
 #define DSADB_DEFAULT_COST_PROBE 6400
 #endif
+#ifndef DSADB_DEFAULT_COST_COLUMN_ROW
+#define DSADB_DEFAULT_COST_COLUMN_ROW 10
+#endif
+#ifndef DSADB_DEFAULT_COST_COLUMN_BUILD
+#define DSADB_DEFAULT_COST_COLUMN_BUILD 120
+#endif
 #ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
 #define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
 #endif
@@ -323,7 +329,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "the cost of reading one row in a scan, the unit the engines' costs are in (dsadb_engines)", NULL },
     { "cost_probe", SETTING_INT, 1, 1L << 30, DSADB_DEFAULT_COST_PROBE,
       "the cost of one index probe, in cost_row's units: 6400 against 100, a probe costs as 64 rows read "
-      "(dsadb_engines)", NULL }
+      "(dsadb_engines)", NULL },
+    { "cost_column_row", SETTING_INT, 0, 1L << 20, DSADB_DEFAULT_COST_COLUMN_ROW,
+      "the cost of one row read from a column copy's arrays, in cost_row's units (dsadb_engines)", NULL },
+    { "cost_column_build", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_COST_COLUMN_BUILD,
+      "the cost of building one row into a column copy, in cost_row's units: a build is made when the queries "
+      "it is expected to answer save more (dsadb_engines)", NULL }
 };
 
 static int spec_kind(int kind)

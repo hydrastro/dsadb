@@ -5,7 +5,8 @@ Policies: WITH (storage = ...), USING heap | columnar, ALTER TABLE SET /
 RESET (storage), SET ACCESS METHOD; the policy shows in dsadb_storage and
 SHOW CREATE TABLE, survives a reopened live directory, a snapshot and a
 dump, follows RENAME, goes with DROP, and IF NOT EXISTS leaves it alone.
-row builds no mirror; column keeps one whatever the writes.
+row builds no mirror; column keeps one whatever the writes; under auto
+the build is a cost choice (cost_column_build).
 
 Catch-up: a mirror reads only the appended rows when every write since
 its build was a pure append. Random rounds mix appends (one row, many,
@@ -150,6 +151,18 @@ def behavior(dsadb):
     builds_a = counters(db, "a")[0]
     check(builds_c >= 12, True, ("column rebuilds after every write", builds_c))
     check(builds_a < builds_c, True, ("auto backs off", builds_a, builds_c))
+    # The build is a cost choice: free builds are made after every write,
+    # priced-out ones never (with a write before every query).
+    for build, want in ((0, "always"), (1 << 30, "never")):
+        db.execute("CREATE TABLE k%d (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)" % build)
+        db.execute("INSERT INTO k%d SELECT x, x %% 7, x FROM generate_series(1, 500) AS s(x)" % build)
+        db.execute("SET cost_column_build = %d" % build)
+        for i in range(10):
+            db.execute("UPDATE k%d SET v = v + 1 WHERE id = ?" % build, (i + 1,))
+            both(db, "SELECT g, sum(v) FROM k%d GROUP BY g ORDER BY g" % build)
+        builds = counters(db, "k%d" % build)[0]
+        check(builds >= 10 if want == "always" else builds == 0, True, ("cost_column_build", build, builds))
+        db.execute("RESET cost_column_build")
     # Appends between queries: catch-ups, no builds.
     before = counters(db, "a")
     both(db, "SELECT sum(v) FROM a")

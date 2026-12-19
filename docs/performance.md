@@ -460,7 +460,12 @@ next query build the columns it reads again, in one pass, about what one
 scan of the rows costs. When such writes come between every two
 aggregate queries, a table with the default policy goes back to rows
 until two queries meet with no write between them, so that pattern costs
-what it did before.
+what it did before. Going back is a cost choice: each table keeps the
+number of queries its builds answered (a halving average, 2 to begin
+with), and builds again only while that many queries save more than a
+build costs, `reuse * (cost_row - cost_column_row) >= cost_column_build`
+(defaults 100, 10 and 120: after one wasted build it builds, after two
+it does not; see [engines and costs](engines.md)).
 
 A 1,000,000-row table, a one-row insert before every grouped SUM (16
 groups), through the shell:

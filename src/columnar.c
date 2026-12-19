@@ -49,7 +49,7 @@ struct db_column_mirror {
     int ready;                     /* live[] and the stamps are the table's. */
     unsigned long uses;            /* Queries this build answered. */
     unsigned long builds, catch_ups; /* Since the mirror was made. */
-    unsigned waste;                /* Builds in a row that answered one query. */
+    unsigned reuse;                /* Queries a build answers, expected, in sixteenths; 0: none yet (2). */
     unsigned long skipped;         /* Write serial + 1 at the last query sent to the row path. */
     struct db_column_mirror *next, *prev; /* The db's mirrors. */
     size_t bytes;                  /* Of arrays, as db->mirror_bytes counts them. */
@@ -547,23 +547,26 @@ static int mirror_prepare(db_t *db, db_table_t *t, const size_t *columns, size_t
         if (caught) goto current;
     }
     if (m->ready && !mirror_current(t, m)) {
-        /* Stale: was the build worth making? */
-        if (m->uses <= 1) {
-            if (m->waste < 100) m->waste++;
-        } else m->waste = 0;
+        /* Stale: how many queries did the build answer? A halving
+         * average of them is the next build's expectation. */
+        unsigned uses;
+        uses = m->uses > 4096 ? 4096 : (unsigned)m->uses;
+        m->reuse = ((m->reuse ? m->reuse : 32) + uses * 16) / 2;
         drop_columns(db, m);
     }
     n = ds_vec_size(&t->rows);
     slots = (const db_row_slot_t *)ds_vec_data((ds_vec_t *)&t->rows);
     if (!m->ready) {
-        /* storage = column: the mirror, whatever the writes cost it. */
-        if (policy == DB_STORAGE_COLUMN) m->waste = 0;
-        if (m->waste >= 2) {
+        /* A build pays when the queries it is expected to answer save
+         * more than it costs (engine.c); storage = column builds always.
+         * Two queries that meet with no write between them build
+         * anyway: the writes may have stopped. */
+        if (policy != DB_STORAGE_COLUMN && !db_cost_column_build(db, m->reuse ? m->reuse : 32)) {
             if (m->skipped != t->write_serial + 1) {
                 m->skipped = t->write_serial + 1;
                 return 0;
             }
-            m->waste = 0;
+            m->reuse = 32;
         }
         m->skipped = 0;
         m->live = (unsigned char *)mirror_alloc(db, m, n);

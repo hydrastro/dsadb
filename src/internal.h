@@ -1856,6 +1856,8 @@ enum {
     DB_SETTING_NATIVE_GRAPH_SEARCH,
     DB_SETTING_COST_ROW,
     DB_SETTING_COST_PROBE,
+    DB_SETTING_COST_COLUMN_ROW,
+    DB_SETTING_COST_COLUMN_BUILD,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3289,6 +3291,7 @@ const db_engine_t *db_engines(size_t *count);
 double db_cost_row(const db_t *db);
 double db_cost_probe(const db_t *db);
 int db_cost_keyed_join(const db_t *db, double rows_before, double arms, double rows_whole);
+int db_cost_column_build(const db_t *db, unsigned reuse);
 
 /* ddl.c: a catalog key as SQL; an index's definition after ON t. */
 void db_sql_key(db_sql_text_t *b, const char *key);

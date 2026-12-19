@@ -17,7 +17,8 @@ static const db_engine_t engines[] = {
     {"hash index", "relational", "= and IN on its columns", "cost_probe + matches * cost_row", 1},
     {"column copy", "analytics",
      "COUNT, SUM, MIN, MAX, AVG and GROUP BY over one table, comparisons joined by AND",
-     "a column at a time; built once in one pass, caught up after inserts", 1},
+     "rows * cost_column_row a query; a build, rows * cost_column_build, when the queries it is expected to "
+     "answer save more", 1},
     {"keyed join", "relational, history",
      "a join into a derived table, view or history, by key per row before it",
      "rows before * arms * cost_probe, against rows of the arms * cost_row whole", 1},
@@ -91,6 +92,16 @@ double db_cost_row(const db_t *db)
 double db_cost_probe(const db_t *db)
 {
     return (double)db->settings[DB_SETTING_COST_PROBE];
+}
+
+/* A column copy's build against the queries it is expected to answer
+ * (reuse, in sixteenths): each saves a row read per row, the build costs
+ * cost_column_build per row. */
+int db_cost_column_build(const db_t *db, unsigned reuse)
+{
+    double saved;
+    saved = (double)reuse / 16.0 * (db_cost_row(db) - (double)db->settings[DB_SETTING_COST_COLUMN_ROW]);
+    return saved >= (double)db->settings[DB_SETTING_COST_COLUMN_BUILD];
 }
 
 /* A keyed join's fill against one whole fill: the first cheaper. */
