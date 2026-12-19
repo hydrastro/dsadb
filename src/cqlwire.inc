@@ -76,6 +76,8 @@ typedef struct cql_query {
     const unsigned char *state;
     long state_size;
     unsigned long values;
+    int timestamped;               /* The client's timestamp for its writes, in two halves. */
+    unsigned long time_high, time_low;
 } cql_query_t;
 
 /* ---- writing ------------------------------------------------------------ */
@@ -1405,7 +1407,9 @@ static int cql_run(server_t *s, client_t *c, unsigned stream, db_stmt_t *stmt, c
             }
     }
     db_raw_doubles(stmt, 1);              /* Doubles as they are: no text to format and parse back. */
+    db_cql_write_time(s->db, q->timestamped, q->time_high, q->time_low);
     status = db_execute(stmt);
+    db_cql_write_time(s->db, 0, 0, 0);
     if (status != DB_OK) {
         db_reset(stmt);
         if (p && stale(s->db)) return 0;
@@ -1583,7 +1587,12 @@ static int cql_parameters(client_t *c, cql_reader_t *r, db_stmt_t *stmt, cql_que
     if (flags & 0x10) (void)cql_read_short(r);
     if (flags & 0x20) {
         if (r->at + 8 > r->n) r->bad = 1;
-        else r->at += 8;
+        else {
+            q->timestamped = 1;
+            q->time_high = get_int32(r->p + r->at);
+            q->time_low = get_int32(r->p + r->at + 4);
+            r->at += 8;
+        }
     }
     return r->bad ? 0 : 1;
 }
@@ -1640,6 +1649,39 @@ static int cql_control(server_t *s, const char *sql)
 }
 
 /* A BATCH: its statements in one transaction, all of them or none. */
+/* The client's timestamp after a BATCH's statements, read ahead: its
+ * statements write at it. */
+static void cql_batch_time(cql_reader_t *r, unsigned count, cql_query_t *q)
+{
+    cql_reader_t ahead;
+    unsigned k, v, values;
+    int flags;
+    ahead = *r;
+    memset(q, 0, sizeof(*q));
+    for (k = 0; k < count && !ahead.bad; k++) {
+        long n;
+        if (cql_read_byte(&ahead) == 0) n = cql_read_int(&ahead);
+        else n = (long)cql_read_short(&ahead);
+        if (ahead.bad || n < 0 || (size_t)n > ahead.n - ahead.at) return;
+        ahead.at += (size_t)n;
+        values = cql_read_short(&ahead);
+        for (v = 0; v < values && !ahead.bad; v++) {
+            n = cql_read_int(&ahead);
+            if (n > 0) {
+                if ((size_t)n > ahead.n - ahead.at) return;
+                ahead.at += (size_t)n;
+            }
+        }
+    }
+    (void)cql_read_short(&ahead);
+    flags = cql_read_byte(&ahead);
+    if (flags & 0x10) (void)cql_read_short(&ahead);
+    if (ahead.bad || !(flags & 0x20) || ahead.at + 8 > ahead.n) return;
+    q->timestamped = 1;
+    q->time_high = get_int32(ahead.p + ahead.at);
+    q->time_low = get_int32(ahead.p + ahead.at + 4);
+}
+
 static void cql_batch(server_t *s, client_t *c, unsigned stream, cql_reader_t *r)
 {
     unsigned count, k;
@@ -1651,12 +1693,14 @@ static void cql_batch(server_t *s, client_t *c, unsigned stream, cql_reader_t *r
     unsigned missing_size;
     size_t values_at;
     int again;
+    cql_query_t timing;
     (void)cql_read_byte(r);
     count = cql_read_short(r);
     if (r->bad) {
         cql_error(c, stream, CQLE_PROTOCOL, "a malformed BATCH");
         return;
     }
+    cql_batch_time(r, count, &timing);
     if (db_in_transaction(s->db)) {
         cql_error(c, stream, CQLE_INVALID, "a BATCH cannot run inside a transaction block");
         return;
@@ -1723,12 +1767,14 @@ static void cql_batch(server_t *s, client_t *c, unsigned stream, cql_reader_t *r
                 }
             }
             if (failed || r->bad || !stmt) break;
+            db_cql_write_time(s->db, timing.timestamped, timing.time_high, timing.time_low);
             status = db_execute(stmt);
             if (status == DB_OK) {
                 const db_batch_t *ignored;
                 while ((status = db_next(stmt, &ignored)) == DB_ROW) {}
                 if (status == DB_DONE) status = DB_OK;
             }
+            db_cql_write_time(s->db, 0, 0, 0);
             db_reset(stmt);
             if (status == DB_OK) break;
             if (p && stale(s->db)) {

@@ -414,9 +414,9 @@ static void table_row(db_t *db, row_writer_t *w, const db_table_t *t, const char
     static const char *const compression[] = {
         "chunk_length_in_kb", "16", "class", "org.apache.cassandra.io.compress.LZ4Compressor"
     };
-    char id[40];
-    (void)db;
+    char id[40], ttl[24];
     make_uuid(text_hash(t->name), (unsigned long)strlen(t->name), id);
+    sprintf(ttl, "%ld", db_default_ttl(db, t));
     row_begin(w);
     text_value(w, keyspace);
     text_value(w, name);
@@ -429,7 +429,7 @@ static void table_row(db_t *db, row_writer_t *w, const db_table_t *t, const char
     map_value(w, compression, 2);
     value(w, "1.0");
     value(w, "0.0");
-    value(w, "0");
+    value(w, ttl);
     text_value(w, "{}");
     value(w, "MULTISET['compound']");
     value(w, "864000");
@@ -454,6 +454,7 @@ static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const ch
         int place;
         size_t n;
         column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (db_hidden_column(column)) continue;
         place = -1;
         for (k = 0; k < layout.count; k++)
             if (layout.columns[k] == i) place = (int)k;
@@ -653,7 +654,7 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
         column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
         for (j = 0, key = 0; j < layout.count; j++)
             if (layout.columns[j] == i) key = 1;
-        if (key) continue;
+        if (key || db_hidden_column(column)) continue;
         for (j = k; j > layout.count && strcmp(order[j - 1], column->name) > 0; j--) order[j] = order[j - 1];
         order[j] = column->name;
         k++;
@@ -690,6 +691,12 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
             db_sql_put(b, layout.descending[i] ? " DESC" : " ASC");
         }
         db_sql_put(b, ")");
+    }
+    if (db_default_ttl(db, t) > 0) {
+        char ttl[64];
+        sprintf(ttl, "%s default_time_to_live = %ld", layout.partition < layout.count ? "\n    AND" : " WITH",
+                db_default_ttl(db, t));
+        db_sql_put(b, ttl);
     }
     db_sql_put(b, ";");
     db_free(db, order);

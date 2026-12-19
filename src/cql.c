@@ -25,9 +25,14 @@
  * map<text, int> (a JSON object with its keys sorted). The functions
  * behind tokens, timeuuids and collection updates are cql_functions.c's.
  *
- * Not here: TTL and USING TIMESTAMP, static columns, tuples, user types,
- * durations, materialized views, user functions, and bind markers in a
- * BATCH. */
+ * Write times and TTLs: CQL makes its tables WITH (write_times = on)
+ * (write_times.c), stamps each cell it writes with the write's time and
+ * TTL, keeps a cell's later write (USING TIMESTAMP, the BATCH's, the
+ * client's or the clock's), and reads a cell whose TTL has run out as
+ * NULL and a row with nothing live as gone (cql_cell, cql_alive).
+ *
+ * Not here: static columns, tuples, user types, durations, materialized
+ * views and user functions. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -54,6 +59,8 @@ typedef struct col {
     char element[48], key[48];     /* A list's or set's element type; a map's key and value types. */
     char value[48];
     int counter, timeuuid, numeric_keys;
+    int hidden;                    /* A system column (write_times.c): no name CQL knows. */
+    unsigned long id;              /* Its cell's id in the write times (db_cell_id). */
 } col_t;
 
 #define MAX_SQL 8
@@ -75,6 +82,16 @@ typedef struct cql {
     col_t *cols;
     size_t ncols;
     int in_batch;
+    /* Write times (write_times.c): whether the table keeps them, and its
+     * default TTL. */
+    int keeps;
+    long default_ttl;
+    /* USING TTL and TIMESTAMP: their SQL, NULL when absent; ttl_first when
+     * TTL came first, as markers bind in the text's order; ttl_zero for a
+     * literal 0. A BATCH's timestamp, which its statements take. */
+    char *using_ttl, *using_ts;
+    int ttl_first, ttl_zero;
+    const char *batch_ts;
     int selecting;                 /* In SELECT's selectors: a name is a column. */
     char last_type[96];            /* The CQL type of the term just compiled, "" unknown. */
     db_sql_text_t columns;         /* A SELECT's result columns' CQL types, a line each. */
@@ -593,6 +610,8 @@ static void free_table(cql_t *c)
     c->cols = NULL;
     c->ncols = 0;
     c->table = NULL;
+    c->keeps = 0;
+    c->default_ttl = 0;
 }
 
 /* [keyspace.]name, into c->schema, c->name and c->key; the table, if it
@@ -639,7 +658,14 @@ static int table_ref(cql_t *c, int must_exist)
         memset(&c->cols[i], 0, sizeof(col_t));
         c->cols[i].index = i;
         c->cols[i].name = column->name;
+        c->cols[i].hidden = db_hidden_column(column);
+        c->cols[i].id = db_cell_id(column->name);
         column_type(column, &c->cols[i]);
+    }
+    {
+        size_t times, ttl;
+        c->keeps = db_write_times_columns(c->table, &times, &ttl);
+        c->default_ttl = c->keeps ? db_default_ttl(c->db, c->table) : 0;
     }
     return 1;
 }
@@ -648,7 +674,7 @@ static col_t *find_col(cql_t *c, const char *name)
 {
     size_t i;
     for (i = 0; i < c->ncols; i++)
-        if (!strcmp(c->cols[i].name, name)) return &c->cols[i];
+        if (!c->cols[i].hidden && !strcmp(c->cols[i].name, name)) return &c->cols[i];
     return NULL;
 }
 
@@ -688,6 +714,231 @@ static int is_partition(const cql_t *c, const col_t *col)
 static col_t *key_col(cql_t *c, size_t i)
 {
     return &c->cols[c->layout.columns[i]];
+}
+
+/* ---- write times --------------------------------------------------------- */
+
+/* In a table that keeps write times (write_times.c), a column as CQL reads
+ * it: NULL once its TTL has run out. qualifier: "" or "name.". */
+static void put_col_as(cql_t *c, const col_t *col, const char *qualifier)
+{
+    char id[32];
+    if (!c->keeps || key_position(c, col) >= 0) {
+        put(c, qualifier);
+        put_ident(c, col->name);
+        return;
+    }
+    sprintf(id, ", %lu, ", col->id);
+    put(c, "cql_cell(");
+    put(c, qualifier);
+    put(c, "\".ttl\"");
+    put(c, id);
+    put(c, qualifier);
+    put_ident(c, col->name);
+    put(c, ")");
+}
+
+static void put_col(cql_t *c, const col_t *col)
+{
+    put_col_as(c, col, "");
+}
+
+/* Whether a column's cell is live. */
+static void put_live(cql_t *c, const col_t *col)
+{
+    char id[32];
+    sprintf(id, ", %lu)", col->id);
+    put(c, "cql_live(\".ttl\"");
+    put(c, id);
+}
+
+/* Whether the row is there as CQL sees it: its marker or a cell live. */
+static void put_alive(cql_t *c, const char *qualifier)
+{
+    size_t i;
+    put(c, "(cql_alive(");
+    put(c, qualifier);
+    put(c, "\".ttl\", ");
+    put(c, qualifier);
+    put(c, "\".cql\"");
+    for (i = 0; i < c->ncols; i++) {
+        char id[32];
+        if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
+        sprintf(id, ", %lu, ", c->cols[i].id);
+        put(c, id);
+        put(c, qualifier);
+        put_ident(c, c->cols[i].name);
+    }
+    put(c, "))");
+}
+
+static char *alive_text(cql_t *c, const char *qualifier)
+{
+    db_sql_text_t saved;
+    capture_begin(c, &saved);
+    put_alive(c, qualifier);
+    return capture_end(c, &saved);
+}
+
+/* "\"name\".", the table's rows in ON CONFLICT's DO UPDATE; kept. */
+static char *row_qualifier(cql_t *c)
+{
+    db_sql_text_t saved;
+    capture_begin(c, &saved);
+    put_ident(c, c->name);
+    put(c, ".");
+    return capture_end(c, &saved);
+}
+
+/* The ids of the regular columns written, the row marker's first when
+ * marker: a string literal, kept. */
+static char *ids_text(cql_t *c, col_t *const *cols, size_t n, int marker)
+{
+    db_sql_text_t list, saved;
+    size_t i, k;
+    char id[32];
+    memset(&list, 0, sizeof(list));
+    list.db = c->db;
+    if (marker) db_sql_put(&list, "0");
+    for (i = 0; i < n; i++) {
+        if (cols[i]->hidden || key_position(c, cols[i]) >= 0) continue;
+        for (k = 0; k < i && cols[k] != cols[i]; k++) {}
+        if (k < i) continue;
+        sprintf(id, "%s%lu", list.size ? "," : "", cols[i]->id);
+        db_sql_put(&list, id);
+    }
+    if (list.failed) {
+        db_free(c->db, list.data);
+        c->status = db_alloc_error(c->db);
+        return NULL;
+    }
+    capture_begin(c, &saved);
+    db_sql_text_literal(&c->out, list.data ? list.data : "", list.size);
+    db_free(c->db, list.data);
+    return capture_end(c, &saved);
+}
+
+/* The write's time: USING TIMESTAMP's, the BATCH's, or the client's or
+ * the clock's (cql_write_time). */
+static void put_time(cql_t *c)
+{
+    put(c, c->using_ts ? c->using_ts : c->batch_ts ? c->batch_ts : "cql_write_time()");
+}
+
+/* The write's TTL: USING TTL's, else the table's default. */
+static void put_ttl(cql_t *c)
+{
+    char number[32];
+    if (c->using_ttl) {
+        put(c, c->using_ttl);
+        return;
+    }
+    sprintf(number, "%ld", c->default_ttl);
+    put(c, number);
+}
+
+/* cql_stamp(ids, time) and cql_expire(ids, ttl) in USING's order, each
+ * AS "w" and AS "x" when aliased. */
+static void put_meta(cql_t *c, const char *ids, int aliased)
+{
+    int k, ttl;
+    for (k = 0; k < 2; k++) {
+        ttl = k ? !c->ttl_first : c->ttl_first;
+        if (k) put(c, ", ");
+        put(c, ttl ? "cql_expire(" : "cql_stamp(");
+        put(c, ids);
+        put(c, ", ");
+        if (ttl) put_ttl(c);
+        else put_time(c);
+        put(c, ")");
+        if (aliased) put(c, ttl ? " AS \"x\"" : " AS \"w\"");
+    }
+}
+
+/* The system columns in put_meta's order. */
+static void put_meta_names(cql_t *c, const char *prefix)
+{
+    put(c, prefix);
+    put(c, c->ttl_first ? "\".ttl\", \".cql\"" : "\".cql\", \".ttl\"");
+}
+
+/* SET's merges of a write's times and expiries into the row's; added:
+ * NULL, or the ids of the collections added to. */
+static void put_merges_added(cql_t *c, const char *qualifier, const char *times, const char *ttl, const char *added)
+{
+    put(c, "\".ttl\" = cql_merge_ttl(");
+    put(c, qualifier);
+    put(c, "\".ttl\", ");
+    put(c, qualifier);
+    put(c, "\".cql\", ");
+    put(c, ttl);
+    put(c, ", ");
+    put(c, times);
+    if (added) {
+        put(c, ", ");
+        put(c, added);
+    }
+    put(c, "), \".cql\" = cql_merge(");
+    put(c, qualifier);
+    put(c, "\".cql\", ");
+    put(c, times);
+    put(c, ")");
+}
+
+static void put_merges(cql_t *c, const char *qualifier, const char *times, const char *ttl)
+{
+    put_merges_added(c, qualifier, times, ttl, NULL);
+}
+
+/* A plain assignment of a later write: CASE WHEN cql_newer(...) THEN; its
+ * end is put_newer_end. */
+static void put_newer(cql_t *c, const col_t *col, const char *qualifier, const char *times)
+{
+    char id[32];
+    put(c, "CASE WHEN cql_newer(");
+    put(c, qualifier);
+    put(c, "\".cql\", ");
+    put(c, times);
+    sprintf(id, ", %lu) THEN ", col->id);
+    put(c, id);
+}
+
+static void put_newer_end(cql_t *c, const col_t *col, const char *qualifier)
+{
+    put(c, " ELSE ");
+    put(c, qualifier);
+    put_ident(c, col->name);
+    put(c, " END");
+}
+
+/* USING TTL and TIMESTAMP where they cannot be: 0 with the error. */
+static int using_allowed(cql_t *c, int conditional)
+{
+    size_t i;
+    int counter;
+    counter = 0;
+    for (i = 0; i < c->ncols; i++)
+        if (c->cols[i].counter) counter = 1;
+    if (counter && (c->using_ts || c->batch_ts)) {
+        invalid(c, "Cannot provide custom timestamp for counter updates");
+        return 0;
+    }
+    if (counter && c->using_ttl && !c->ttl_zero) {
+        invalid(c, "Cannot provide custom TTL for counter updates");
+        return 0;
+    }
+    if (conditional && (c->using_ts || c->batch_ts)) {
+        invalid(c, "Cannot provide custom timestamp for conditional updates");
+        return 0;
+    }
+    if (!c->keeps && (c->using_ts || c->batch_ts || (c->using_ttl && !c->ttl_zero)) && !counter) {
+        char message[220];
+        sprintf(message, "table %.60s keeps no write times: USING TTL and TIMESTAMP need a table CQL created, "
+                "or one created WITH (write_times = on)", c->key);
+        invalid(c, message);
+        return 0;
+    }
+    return 1;
 }
 
 /* ---- terms -------------------------------------------------------------- */
@@ -1282,7 +1533,7 @@ static void term(cql_t *c, const col_t *target)
             col_t *col;
             col = column_ref(c);
             if (col) {
-                put_ident(c, col->name);
+                put_col(c, col);
                 set_type(c, col->type);
             }
             return;
@@ -1294,7 +1545,7 @@ static void term(cql_t *c, const col_t *target)
             col_t *col;
             col = column_ref(c);
             if (col) {
-                put_ident(c, col->name);
+                put_col(c, col);
                 set_type(c, col->type);
             }
             return;
@@ -1349,7 +1600,7 @@ static void put_token(cql_t *c, const char *qualifier)
 static void put_order_column(cql_t *c, const col_t *col, int descending)
 {
     if (col->timeuuid) put(c, "cql_uuid_order(");
-    put_ident(c, col->name);
+    put_col(c, col);
     if (col->timeuuid) put(c, ")");
     if (descending) put(c, " DESC");
 }
@@ -1455,12 +1706,14 @@ static void put_column_type(cql_t *c, const char *schema, const col_t *col)
     put_domain_name(c, schema, col);
 }
 
-/* WITH option = value AND ...: CLUSTERING ORDER BY, comment; the rest is
- * Cassandra's storage tuning, read and left. */
+/* WITH option = value AND ...: CLUSTERING ORDER BY, comment,
+ * default_time_to_live (*ttl; -1 when not given); the rest is Cassandra's
+ * storage tuning, read and left. */
 static void table_options(cql_t *c, new_col_t *cols, size_t n, const size_t *key, size_t nkey, size_t partition,
-                          unsigned char *descending, char **comment)
+                          unsigned char *descending, char **comment, long *ttl)
 {
     *comment = NULL;
+    *ttl = -1;
     if (!take(c, "with")) return;
     do {
         if (take(c, "clustering")) {
@@ -1492,10 +1745,19 @@ static void table_options(cql_t *c, new_col_t *cols, size_t n, const size_t *key
                 size_t size;
                 *comment = string_text(c, cur(c), &size);
                 c->at++;
-            } else if (!strcmp(name, "default_time_to_live") && cur(c)->kind == K_NUMBER &&
-                       !(cur(c)->len == 1 && c->src[cur(c)->at] == '0')) {
-                unsupported(c, "TTL is not supported");
-                return;
+            } else if (!strcmp(name, "default_time_to_live")) {
+                size_t i;
+                if (cur(c)->kind != K_NUMBER || cur(c)->len > 9 || memchr(c->src + cur(c)->at, '.', cur(c)->len)) {
+                    invalid(c, "default_time_to_live takes a number of seconds");
+                    return;
+                }
+                *ttl = 0;
+                for (i = 0; i < cur(c)->len; i++) *ttl = *ttl * 10 + (c->src[cur(c)->at + i] - '0');
+                if (*ttl > 630720000L) {
+                    invalid(c, "default_time_to_live must be at most 630720000 seconds (20 years)");
+                    return;
+                }
+                c->at++;
             } else if (punct(c, "{")) {
                 size_t depth;
                 depth = 0;
@@ -1518,6 +1780,7 @@ static void create_table(cql_t *c)
     unsigned char descending[DB_MAX_COLUMNS];
     char *comment;
     int if_not, counters, others;
+    long ttl;
     if_not = 0;
     if (take(c, "if")) {
         expect(c, "not");
@@ -1613,7 +1876,9 @@ static void create_table(cql_t *c)
         else others++;
     }
     if (c->status == DB_OK && counters && others) invalid(c, "cannot mix counter and non counter columns in the same table");
-    table_options(c, cols, n, key, nkey, partition, descending, &comment);
+    table_options(c, cols, n, key, nkey, partition, descending, &comment, &ttl);
+    if (c->status == DB_OK && counters && ttl > 0)
+        invalid(c, "Cannot set default_time_to_live on a table with counters");
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE TABLE");
     if (c->status != DB_OK) {
         db_free(c->db, cols);
@@ -1644,6 +1909,16 @@ static void create_table(cql_t *c)
         int any;
         any = partition > 1;
         for (i = partition; i < nkey; i++) if (descending[i]) any = 1;
+        if (!counters) {
+            /* Write times and TTLs (write_times.c). */
+            char number[48];
+            put(c, " WITH (write_times = on");
+            if (ttl > 0) {
+                sprintf(number, ", default_time_to_live = %ld", ttl);
+                put(c, number);
+            }
+            put(c, any ? ", " : ")");
+        }
         if (any) {
             memset(&list, 0, sizeof(list));
             list.db = c->db;
@@ -1653,7 +1928,7 @@ static void create_table(cql_t *c)
                 put_ident_to(&list, cols[key[i]].name);
             }
             db_sql_add(&list, ")", 1);
-            put(c, " WITH (partition_key = ");
+            put(c, counters ? " WITH (partition_key = " : "partition_key = ");
             db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
             if (partition < nkey) {
                 list.size = 0;
@@ -1794,17 +2069,40 @@ static void alter_table(cql_t *c)
         unsigned char descending[1];
         char *comment;
         new_col_t none[1];
+        long ttl;
         key[0] = 0;
         descending[0] = 0;
         if (is_word_at(c, c->at + 1, "clustering")) { invalid(c, "the clustering order cannot change"); return; }
-        table_options(c, none, 0, key, 0, 0, descending, &comment);
+        table_options(c, none, 0, key, 0, 0, descending, &comment, &ttl);
         if (c->status != DB_OK) return;
+        if (ttl >= 0 && !c->keeps) {
+            size_t i;
+            for (i = 0; i < c->ncols && !c->cols[i].counter; i++) {}
+            if (i < c->ncols) invalid(c, "Cannot set default_time_to_live on a table with counters");
+            else if (ttl > 0) {
+                char message[200];
+                sprintf(message, "table %.60s keeps no write times: a default TTL needs a table CQL created", c->key);
+                invalid(c, message);
+            }
+            if (c->status != DB_OK) return;
+            ttl = -1;
+        }
+        put(c, "BEGIN ATOMIC ");
+        if (ttl >= 0) {
+            char number[64];
+            put(c, "ALTER TABLE ");
+            put_table(c);
+            sprintf(number, " SET (default_time_to_live = %ld); ", ttl);
+            put(c, number);
+        }
         if (comment) {
             put(c, "COMMENT ON TABLE ");
             put_table(c);
             put(c, " IS ");
             db_sql_text_literal(&c->out, comment, strlen(comment));
-        } else put(c, "BEGIN ATOMIC END");
+            put(c, "; ");
+        }
+        put(c, "END");
     } else if (take(c, "alter")) {
         invalid(c, "altering a column's type is not allowed");
     } else fail(c, "expected ADD, DROP, RENAME or WITH");
@@ -2100,8 +2398,17 @@ static void put_where(cql_t *c, const where_t *w, const char *extra)
     size_t i, n;
     n = 0;
     for (i = 0; i < w->count; i++) {
+        const rel_t *r;
+        r = &w->rels[i];
         put(c, n++ ? " AND " : " WHERE ");
-        put(c, w->rels[i].sql);
+        if (c->keeps && r->col && key_position(c, r->col) < 0) {
+            /* A regular column's relation holds of a live cell only. */
+            put(c, "(");
+            put(c, r->sql);
+            put(c, " AND ");
+            put_live(c, r->col);
+            put(c, ")");
+        } else put(c, r->sql);
     }
     if (extra && *extra) {
         put(c, n++ ? " AND " : " WHERE ");
@@ -2204,25 +2511,156 @@ static int full_key(cql_t *c, where_t *w, int allow_slice)
 
 /* ---- INSERT ------------------------------------------------------------------ */
 
-/* USING TTL / TIMESTAMP: unsupported but TTL 0. */
+/* A USING value: a whole number, maybe negative, or a marker, as SQL of
+ * the type; kept. */
+static char *using_value(cql_t *c, const char *type, const char *name, const char *sql, int *zero)
+{
+    char text[160];
+    *zero = 0;
+    if (cur(c)->kind == K_MARK || cur(c)->kind == K_NAMED) {
+        char named[64], *tag;
+        if (cur(c)->kind == K_NAMED) marker_name(c, cur(c), named);
+        tag = marker_tag(c, type, cur(c)->kind == K_NAMED ? named : name);
+        c->at++;
+        if (!tag) return NULL;
+        sprintf(text, "CAST(%.100s AS %s)", tag, sql);
+        return keep(c, text, strlen(text));
+    }
+    if (cur(c)->kind == K_NUMBER || (punct(c, "-") && c->tok[c->at + 1].kind == K_NUMBER)) {
+        size_t n;
+        int negative;
+        negative = take_punct(c, "-");
+        n = cur(c)->len;
+        if (n > 20 || memchr(c->src + cur(c)->at, '.', n) || memchr(c->src + cur(c)->at, 'e', n) ||
+            memchr(c->src + cur(c)->at, 'E', n)) {
+            invalid(c, "USING takes a whole number");
+            return NULL;
+        }
+        sprintf(text, "CAST(%s%.*s AS %s)", negative ? "-" : "", (int)n, c->src + cur(c)->at, sql);
+        *zero = !negative && n == 1 && c->src[cur(c)->at] == '0';
+        c->at++;
+        return keep(c, text, strlen(text));
+    }
+    fail(c, "expected a number or a bind marker");
+    return NULL;
+}
+
+/* USING TTL n AND TIMESTAMP t, in either order (write_times.c). */
 static void using_clause(cql_t *c)
 {
     if (!take(c, "using")) return;
     do {
         if (take(c, "ttl")) {
-            if (!(cur(c)->kind == K_NUMBER && cur(c)->len == 1 && c->src[cur(c)->at] == '0')) {
-                unsupported(c, "TTL is not supported");
+            if (c->using_ttl) { invalid(c, "a TTL is given twice"); return; }
+            c->using_ttl = using_value(c, "int", "[ttl]", "INTEGER", &c->ttl_zero);
+            if (!c->using_ts) c->ttl_first = 1;
+        } else if (take(c, "timestamp")) {
+            int zero;
+            if (c->using_ts) { invalid(c, "a timestamp is given twice"); return; }
+            if (c->batch_ts) {
+                invalid(c, "Timestamp must be set either on BATCH or individual statements");
                 return;
             }
-            c->at++;
-        } else if (take(c, "timestamp")) {
-            unsupported(c, "USING TIMESTAMP is not supported");
-            return;
+            c->using_ts = using_value(c, "bigint", "[timestamp]", "BIGINT", &zero);
         } else {
             fail(c, "expected TTL or TIMESTAMP");
             return;
         }
-    } while (take(c, "and"));
+    } while (c->status == DB_OK && take(c, "and"));
+}
+
+/* ON CONFLICT's DO of a write to a table that keeps write times: a row
+ * there takes each cell this write is later for; IF NOT EXISTS, a row
+ * whose TTL has run out is written over whole. */
+static void put_conflict_times(cql_t *c, col_t *const *cols, size_t n, int if_not)
+{
+    char *row;
+    size_t i, k;
+    row = row_qualifier(c);
+    if (!row) return;
+    put(c, "UPDATE SET ");
+    for (i = 0; i < c->ncols; i++) {
+        col_t *col;
+        col = &c->cols[i];
+        if (col->hidden || key_position(c, col) >= 0) continue;
+        for (k = 0; !if_not && k < n && cols[k] != col; k++) {}
+        if (!if_not && k == n) continue;
+        put_ident(c, col->name);
+        put(c, " = ");
+        if (!if_not) put_newer(c, col, row, "EXCLUDED.\".cql\"");
+        put(c, "EXCLUDED.");
+        put_ident(c, col->name);
+        if (!if_not) put_newer_end(c, col, row);
+        put(c, ", ");
+    }
+    if (if_not) {
+        put(c, "\".cql\" = EXCLUDED.\".cql\", \".ttl\" = EXCLUDED.\".ttl\" WHERE NOT ");
+        put_alive(c, row);
+    } else put_merges(c, row, "EXCLUDED.\".cql\"", "EXCLUDED.\".ttl\"");
+}
+
+/* The write's time and TTL as values of a row, in USING's order (for a
+ * JSON object's row: its markers bind after the object's), and their
+ * names there. */
+static void put_using_values(cql_t *c)
+{
+    put(c, ", ");
+    if (c->ttl_first) put_ttl(c);
+    else put_time(c);
+    put(c, ", ");
+    if (c->ttl_first) put_time(c);
+    else put_ttl(c);
+}
+
+static void put_using_names(cql_t *c)
+{
+    put(c, c->ttl_first ? ", l, t" : ", t, l");
+}
+
+/* cql_stamp and cql_expire of ids at the time and TTL of a row's t and
+ * l, in put_meta_names' order. */
+static void put_meta_of(cql_t *c, const char *ids, const char *row)
+{
+    int k, ttl;
+    for (k = 0; k < 2; k++) {
+        ttl = k ? !c->ttl_first : c->ttl_first;
+        put(c, ttl ? ", cql_expire(" : ", cql_stamp(");
+        put(c, ids);
+        put(c, ", ");
+        put(c, row);
+        put(c, ttl ? ".l)" : ".t)");
+    }
+}
+
+/* The ids a JSON object writes, read as the statement runs: the row
+ * marker's, and each regular column's that the object names. */
+static char *json_ids(cql_t *c, const char *json)
+{
+    db_sql_text_t saved, names, ids;
+    size_t i;
+    memset(&names, 0, sizeof(names));
+    names.db = c->db;
+    ids = names;
+    for (i = 0; i < c->ncols; i++) {
+        char id[32];
+        if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
+        if (names.size) db_sql_put(&names, "\n");
+        db_sql_put(&names, c->cols[i].name);
+        sprintf(id, "%s%lu", ids.size ? "," : "", c->cols[i].id);
+        db_sql_put(&ids, id);
+    }
+    capture_begin(c, &saved);
+    put(c, "cql_json_ids(");
+    put(c, json);
+    put(c, ", ");
+    db_sql_text_literal(&c->out, names.data ? names.data : "", names.size);
+    put(c, ", ");
+    db_sql_text_literal(&c->out, ids.data ? ids.data : "", ids.size);
+    put(c, ")");
+    if (names.failed || ids.failed) c->out.failed = 1;
+    db_free(c->db, names.data);
+    db_free(c->db, ids.data);
+    return capture_end(c, &saved);
 }
 
 /* A cql_json_field call: column col's value from the JSON in source. */
@@ -2274,7 +2712,7 @@ static void insert_json(cql_t *c)
         int got;
         doc = string_text(c, cur(c), &size);
         if (!doc) return;
-        for (i = 0; i < c->ncols; i++) column_names[i] = c->cols[i].name;
+        for (i = 0; i < c->ncols; i++) column_names[i] = c->cols[i].hidden ? "" : c->cols[i].name;
         got = db_cql_json_members(c->db, doc, size, column_names, c->ncols, present, unknown, sizeof(unknown));
         if (got == -2) { c->status = db_alloc_error(c->db); return; }
         if (got < 0) { invalid(c, "could not decode the JSON string: expected a JSON object"); return; }
@@ -2306,10 +2744,12 @@ static void insert_json(cql_t *c)
             invalid(c, "INSERT statements are not allowed on counter tables, use UPDATE instead");
             return;
         }
+    if (!using_allowed(c, if_not)) return;
     /* The columns written. */
     n = 0;
     for (i = 0; i < c->ncols; i++)
-        if (!literal || !unset || present[i] || key_position(c, &c->cols[i]) >= 0) cols[n++] = &c->cols[i];
+        if (!c->cols[i].hidden && (!literal || !unset || present[i] || key_position(c, &c->cols[i]) >= 0))
+            cols[n++] = &c->cols[i];
     if (literal)
         for (i = 0; i < c->layout.count; i++) {
             for (k = 0; k < c->ncols && c->cols[k].index != c->layout.columns[i]; k++) {}
@@ -2325,7 +2765,8 @@ static void insert_json(cql_t *c)
     memset(&list, 0, sizeof(list));
     list.db = c->db;
     for (i = 0; i < c->ncols; i++) {
-        if (i) db_sql_put(&list, "\n");
+        if (c->cols[i].hidden) continue;
+        if (list.size) db_sql_put(&list, "\n");
         db_sql_put(&list, c->cols[i].name);
     }
     if (list.failed) { db_free(c->db, list.data); c->status = db_alloc_error(c->db); return; }
@@ -2334,11 +2775,17 @@ static void insert_json(cql_t *c)
     if (!names) return;
     if (!literal && unset && !if_not) {
         size_t regular;
+        char *ids;
+        ids = NULL;
+        if (c->keeps && !(ids = json_ids(c, "\"cql json\".j"))) return;
         put(c, "MERGE INTO ");
         put_table(c);
         put(c, " AS \"cql target\" USING (VALUES (");
         put(c, source);
-        put(c, ")) AS \"cql json\" (j) ON cql_json_columns(\"cql json\".j, ");
+        if (c->keeps) put_using_values(c);
+        put(c, ")) AS \"cql json\" (j");
+        if (c->keeps) put_using_names(c);
+        put(c, ") ON cql_json_columns(\"cql json\".j, ");
         db_sql_text_literal(&c->out, names, strlen(names));
         put(c, ")");
         for (i = 0; i < c->layout.count; i++) {
@@ -2349,27 +2796,52 @@ static void insert_json(cql_t *c)
         }
         regular = 0;
         for (i = 0; i < c->ncols; i++) {
-            if (key_position(c, &c->cols[i]) >= 0) continue;
+            if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
             put(c, regular++ ? ", " : " WHEN MATCHED THEN UPDATE SET ");
             put_ident(c, c->cols[i].name);
             put(c, " = CASE WHEN cql_json_has(\"cql json\".j, ");
             db_sql_text_literal(&c->out, c->cols[i].name, strlen(c->cols[i].name));
+            if (c->keeps) {
+                char id[160];
+                sprintf(id, ") AND cql_newer(\"cql target\".\".cql\", cql_stamp('%lu', \"cql json\".t), %lu",
+                        c->cols[i].id, c->cols[i].id);
+                put(c, id);
+            }
             put(c, ") THEN ");
             put_json_field(c, &c->cols[i], "\"cql json\".j");
             put(c, " ELSE \"cql target\".");
             put_ident(c, c->cols[i].name);
             put(c, " END");
         }
+        if (c->keeps) {
+            db_sql_text_t saved;
+            char *times, *ttl;
+            capture_begin(c, &saved);
+            put(c, "cql_stamp(");
+            put(c, ids);
+            put(c, ", \"cql json\".t)");
+            times = capture_end(c, &saved);
+            capture_begin(c, &saved);
+            put(c, "cql_expire(");
+            put(c, ids);
+            put(c, ", \"cql json\".l)");
+            ttl = capture_end(c, &saved);
+            if (!times || !ttl) return;
+            put(c, regular ? ", " : " WHEN MATCHED THEN UPDATE SET ");
+            put_merges(c, "\"cql target\".", times, ttl);
+        }
         put(c, " WHEN NOT MATCHED THEN INSERT (");
         for (i = 0; i < n; i++) {
             if (i) put(c, ", ");
             put_ident(c, cols[i]->name);
         }
+        if (c->keeps) put_meta_names(c, ", ");
         put(c, ") VALUES (");
         for (i = 0; i < n; i++) {
             if (i) put(c, ", ");
             put_json_field(c, cols[i], "\"cql json\".j");
         }
+        if (c->keeps) put_meta_of(c, ids, "\"cql json\"");
         put(c, ")");
         return;
     }
@@ -2385,14 +2857,24 @@ static void insert_json(cql_t *c)
         if (i) put(c, ", ");
         put_ident(c, cols[i]->name);
     }
+    if (c->keeps) put_meta_names(c, ", ");
     put(c, ") SELECT ");
     for (i = 0; i < n; i++) {
         if (i) put(c, ", ");
         put_json_field(c, cols[i], "\"cql json\".j");
     }
+    if (c->keeps) {
+        char *ids;
+        ids = literal || !unset ? ids_text(c, cols, n, 1) : json_ids(c, "\"cql json\".j");
+        if (!ids) return;
+        put_meta_of(c, ids, "\"cql json\"");
+    }
     put(c, " FROM (VALUES (");
     put(c, source);
-    put(c, ")) AS \"cql json\" (j)");
+    if (c->keeps) put_using_values(c);
+    put(c, ")) AS \"cql json\" (j");
+    if (c->keeps) put_using_names(c);
+    put(c, ")");
     if (!literal) {
         put(c, " WHERE cql_json_columns(\"cql json\".j, ");
         db_sql_text_literal(&c->out, names, strlen(names));
@@ -2406,7 +2888,8 @@ static void insert_json(cql_t *c)
     put(c, ") DO ");
     k = 0;
     for (i = 0; i < n; i++) if (key_position(c, cols[i]) < 0) k++;
-    if (if_not || !k) put(c, "NOTHING");
+    if (c->keeps) put_conflict_times(c, cols, n, if_not);
+    else if (if_not || !k) put(c, "NOTHING");
     else {
         put(c, "UPDATE SET ");
         for (i = 0, k = 0; i < n; i++) {
@@ -2464,6 +2947,7 @@ static void insert_statement(cql_t *c)
     counter = 0;
     for (i = 0; i < c->ncols; i++) if (c->cols[i].counter) counter = 1;
     if (counter) { invalid(c, "INSERT statements are not allowed on counter tables, use UPDATE instead"); return; }
+    if (!using_allowed(c, if_not)) return;
     for (i = 0; i < c->layout.count; i++) {
         for (k = 0; k < n && cols[k]->index != c->layout.columns[i]; k++) {}
         if (k == n) {
@@ -2486,10 +2970,19 @@ static void insert_statement(cql_t *c)
         if (i) put(c, ", ");
         put_ident(c, cols[i]->name);
     }
+    if (c->keeps) put_meta_names(c, ", ");
     put(c, ") VALUES (");
     for (i = 0; i < n; i++) {
         if (i) put(c, ", ");
         put(c, values[i]);
+    }
+    if (c->keeps) {
+        /* Write times: the row marker and the cells written. */
+        char *ids;
+        ids = ids_text(c, cols, n, 1);
+        if (!ids) return;
+        put(c, ", ");
+        put_meta(c, ids, 0);
     }
     put(c, ") ON CONFLICT (");
     for (i = 0; i < c->layout.count; i++) {
@@ -2499,7 +2992,8 @@ static void insert_statement(cql_t *c)
     put(c, ") DO ");
     keys = 0;
     for (i = 0; i < n; i++) if (key_position(c, cols[i]) < 0) keys++;
-    if (if_not || !keys) put(c, "NOTHING");
+    if (c->keeps) put_conflict_times(c, cols, n, if_not);
+    else if (if_not || !keys) put(c, "NOTHING");
     else {
         put(c, "UPDATE SET ");
         for (i = 0, k = 0; i < n; i++) {
@@ -2749,7 +3243,7 @@ static void if_clause(cql_t *c, int *exists, char **conditions)
         }
         if (take(c, "in")) {
             size_t n;
-            put_ident(c, col->name);
+            put_col(c, col);
             put(c, " IN (");
             expect_punct(c, "(");
             n = 0;
@@ -2764,10 +3258,10 @@ static void if_clause(cql_t *c, int *exists, char **conditions)
             t = term_text(c, col);
             if (!t) break;
             if (!strcmp(t, "NULL") || !strcmp(t, "null")) {
-                put_ident(c, col->name);
+                put_col(c, col);
                 put(c, strcmp(op, "!=") ? " IS NULL" : " IS NOT NULL");
             } else {
-                put_ident(c, col->name);
+                put_col(c, col);
                 put(c, " ");
                 put(c, !strcmp(op, "!=") ? "IS DISTINCT FROM" : op);
                 put(c, " ");
@@ -2810,16 +3304,61 @@ static void update_statement(cql_t *c)
     if_clause(c, &exists, &conditions);
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after UPDATE");
     if (c->status == DB_OK) full_key(c, w, 0);
+    if (c->status == DB_OK) using_allowed(c, exists || conditions != NULL);
     if (c->status == DB_OK && (exists || conditions)) {
         /* A conditional update: the row there and the conditions met. */
         if (c->in_batch) unsupported(c, "conditional statements in a BATCH are not supported");
         for (k = 0; k < w->count; k++)
             if (w->rels[k].kind != R_EQ) invalid(c, "IN on the primary key is not supported with conditional updates");
         if (c->status == DB_OK) {
+            char *extra;
             put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM FINAL TABLE (UPDATE ");
             db_sql_put(&c->columns, "boolean");
             put_table(c);
             put(c, " SET ");
+            extra = conditions;
+            if (c->keeps) {
+                /* Written now, the TTL's marker first; on a live row. */
+                col_t *assigned[DB_MAX_COLUMNS];
+                db_sql_text_t saved;
+                char *ids;
+                for (i = 0; i < n; i++) assigned[i] = sets[i].col;
+                ids = ids_text(c, assigned, n, 0);
+                if (!ids) {
+                    where_free(c, w);
+                    db_free(c->db, w);
+                    return;
+                }
+                put(c, "\".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", cql_expire(");
+                put(c, ids);
+                put(c, ", ");
+                put_ttl(c);
+                put(c, "), cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time())");
+                {
+                    col_t *added[DB_MAX_COLUMNS];
+                    size_t nadded;
+                    char *list;
+                    for (i = nadded = 0; i < n; i++)
+                        if (sets[i].kind != A_SET) added[nadded++] = sets[i].col;
+                    list = nadded ? ids_text(c, added, nadded, 0) : NULL;
+                    if (list) {
+                        put(c, ", ");
+                        put(c, list);
+                    }
+                }
+                put(c, "), \".cql\" = cql_merge(\".cql\", cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time())), ");
+                capture_begin(c, &saved);
+                if (conditions) {
+                    put(c, conditions);
+                    put(c, " AND ");
+                }
+                put_alive(c, "");
+                extra = capture_end(c, &saved);
+            }
             for (i = 0; i < n; i++) {
                 db_sql_text_t saved;
                 char *name;
@@ -2831,11 +3370,11 @@ static void update_statement(cql_t *c)
                 put_ident(c, sets[i].col->name);
                 put(c, " = ");
                 capture_begin(c, &saved);
-                put_ident(c, sets[i].col->name);
+                put_col(c, sets[i].col);
                 name = capture_end(c, &saved);
                 if (name) put_column_value(c, sets, n, i, name, values, indexes, 0);
             }
-            put_where(c, w, conditions);
+            put_where(c, w, extra);
             put(c, ")");
         }
         where_free(c, w);
@@ -2854,6 +3393,20 @@ static void update_statement(cql_t *c)
     put(c, "MERGE INTO ");
     put_table(c);
     put(c, " AS \"cql target\" USING (SELECT ");
+    if (c->keeps) {
+        /* The write's times and expiries, as "w" and "x". */
+        col_t *assigned[DB_MAX_COLUMNS];
+        char *ids;
+        for (i = 0; i < n; i++) assigned[i] = sets[i].col;
+        ids = ids_text(c, assigned, n, 0);
+        if (!ids) {
+            where_free(c, w);
+            db_free(c->db, w);
+            return;
+        }
+        put_meta(c, ids, 1);
+        put(c, ", ");
+    }
     for (i = 0; i < n; i++) {
         char alias[48];
         if (sets[i].kind == A_ELEMENT) {
@@ -2921,16 +3474,31 @@ static void update_statement(cql_t *c)
     for (i = 0; i < n; i++) {
         db_sql_text_t saved;
         char *current;
+        int newer;
         for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
         if (k < i) continue;
         if (i) put(c, ", ");
         put_ident(c, sets[i].col->name);
         put(c, " = ");
         capture_begin(c, &saved);
-        put(c, "\"cql target\".");
-        put_ident(c, sets[i].col->name);
+        put_col_as(c, sets[i].col, "\"cql target\".");
         current = capture_end(c, &saved);
+        /* A value set whole is the later write's; a collection's
+         * elements and a counter's count are added to. */
+        newer = c->keeps && sets[i].kind == A_SET;
+        if (newer) put_newer(c, sets[i].col, "\"cql target\".", "\"cql source\".\"w\"");
         if (current) put_column_value(c, sets, n, i, current, values, indexes, 0);
+        if (newer) put_newer_end(c, sets[i].col, "\"cql target\".");
+    }
+    if (c->keeps) {
+        col_t *added[DB_MAX_COLUMNS];
+        size_t nadded;
+        char *ids;
+        for (i = nadded = 0; i < n; i++)
+            if (sets[i].kind != A_SET) added[nadded++] = sets[i].col;
+        ids = nadded ? ids_text(c, added, nadded, 0) : NULL;
+        put(c, ", ");
+        put_merges_added(c, "\"cql target\".", "\"cql source\".\"w\"", "\"cql source\".\"x\"", ids);
     }
     creating = 0;
     for (i = 0; i < n; i++)
@@ -2954,6 +3522,7 @@ static void update_statement(cql_t *c)
             put(c, ", ");
             put_ident(c, sets[i].col->name);
         }
+        if (c->keeps) put(c, ", \".cql\", \".ttl\"");
         put(c, ") VALUES (");
         for (i = 0; i < c->layout.count; i++) {
             if (i) put(c, ", ");
@@ -2968,6 +3537,7 @@ static void update_statement(cql_t *c)
             start = missing_value(c, sets[i].col);
             if (start) put_column_value(c, sets, n, i, start, values, indexes, 1);
         }
+        if (c->keeps) put(c, ", \"cql source\".\"w\", \"cql source\".\"x\"");
         put(c, ")");
     }
     where_free(c, w);
@@ -2976,13 +3546,81 @@ static void update_statement(cql_t *c)
 
 /* ---- DELETE ----------------------------------------------------------------- */
 
+typedef struct target {
+    char name[64];
+    size_t at;                     /* The token after the name. */
+    size_t element;                /* The element's token, or 0. */
+} target_t;
+
+/* DELETE ... USING TIMESTAMP t from a table that keeps write times: the
+ * cells written at or before t become NULL, and a row with none written
+ * after it goes; the row marker's deletion is a cell already expired. */
+static void delete_at(cql_t *c, const where_t *w, const target_t *targets, size_t n)
+{
+    col_t *cols[DB_MAX_COLUMNS];
+    db_sql_text_t saved;
+    char *ids, *stamp;
+    size_t i, count;
+    count = 0;
+    if (n) {
+        for (i = 0; i < n; i++) {
+            col_t *col;
+            col = find_col(c, targets[i].name);
+            if (!col) {
+                char message[128];
+                sprintf(message, "undefined column name %.60s", targets[i].name);
+                invalid(c, message);
+                return;
+            }
+            if (key_position(c, col) >= 0) {
+                char message[128];
+                sprintf(message, "invalid identifier %.60s for deletion (should not be a PRIMARY KEY part)",
+                        col->name);
+                invalid(c, message);
+                return;
+            }
+            if (targets[i].element) {
+                unsupported(c, "deleting elements USING TIMESTAMP is not supported");
+                return;
+            }
+            cols[count++] = col;
+        }
+    } else
+        for (i = 0; i < c->ncols; i++)
+            if (!c->cols[i].hidden && key_position(c, &c->cols[i]) < 0) cols[count++] = &c->cols[i];
+    ids = ids_text(c, cols, count, !n);
+    if (!ids) return;
+    capture_begin(c, &saved);
+    put(c, "cql_stamp(");
+    put(c, ids);
+    put(c, ", \"cql source\".\"w\")");
+    stamp = capture_end(c, &saved);
+    if (!stamp) return;
+    put(c, "MERGE INTO ");
+    put_table(c);
+    put(c, " AS \"cql target\" USING (SELECT ");
+    put_time(c);
+    put(c, " AS \"w\") AS \"cql source\" ON ");
+    for (i = 0; i < w->count; i++) {
+        if (i) put(c, " AND ");
+        put(c, w->rels[i].sql);
+    }
+    if (!w->count) put(c, "TRUE");
+    if (!n) put(c, " WHEN MATCHED AND cql_before(\"cql target\".\".cql\", \"cql source\".\"w\") THEN DELETE");
+    put(c, " WHEN MATCHED THEN UPDATE SET ");
+    for (i = 0; i < count; i++) {
+        put_ident(c, cols[i]->name);
+        put(c, " = ");
+        put_newer(c, cols[i], "\"cql target\".", stamp);
+        put(c, "NULL");
+        put_newer_end(c, cols[i], "\"cql target\".");
+        put(c, ", ");
+    }
+    put_merges(c, "\"cql target\".", stamp, n ? "NULL" : "cql_dead('0')");
+}
+
 static void delete_statement(cql_t *c)
 {
-    typedef struct target {
-        char name[64];
-        size_t at;                 /* The token after the name. */
-        size_t element;            /* The element's token, or 0. */
-    } target_t;
     target_t targets[DB_MAX_COLUMNS];
     size_t n, i, mark;
     where_t *w;
@@ -3010,6 +3648,10 @@ static void delete_statement(cql_t *c)
     expect(c, "from");
     if (!table_ref(c, 1)) return;
     using_clause(c);
+    if (c->status == DB_OK && c->using_ttl) {
+        invalid(c, "a DELETE takes no TTL");
+        return;
+    }
     w = (where_t *)db_alloc(c->db, sizeof(where_t));
     if (!w) { c->status = db_alloc_error(c->db); return; }
     w->count = 0;
@@ -3018,6 +3660,24 @@ static void delete_statement(cql_t *c)
     if_clause(c, &exists, &conditions);
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after DELETE");
     if (c->status == DB_OK) full_key(c, w, !n);
+    if (c->status == DB_OK) using_allowed(c, exists || conditions != NULL);
+    if (c->status == DB_OK && c->keeps && (exists || conditions)) {
+        /* Conditions read the row as CQL sees it, there only when live. */
+        db_sql_text_t saved;
+        capture_begin(c, &saved);
+        if (conditions) {
+            put(c, conditions);
+            put(c, " AND ");
+        }
+        put_alive(c, "");
+        conditions = capture_end(c, &saved);
+    }
+    if (c->status == DB_OK && c->keeps && (c->using_ts || c->batch_ts)) {
+        delete_at(c, w, targets, n);
+        where_free(c, w);
+        db_free(c->db, w);
+        return;
+    }
     if (c->status == DB_OK && (exists || conditions)) {
         if (c->in_batch) unsupported(c, "conditional statements in a BATCH are not supported");
         else {
@@ -3032,6 +3692,9 @@ static void delete_statement(cql_t *c)
         put_where(c, w, conditions);
         if (exists || conditions) put(c, ")");
     } else if (c->status == DB_OK) {
+        col_t *whole[DB_MAX_COLUMNS];
+        size_t nwhole;
+        nwhole = 0;
         if (exists || conditions) put(c, "FINAL TABLE (");
         put(c, "UPDATE ");
         put_table(c);
@@ -3056,8 +3719,10 @@ static void delete_statement(cql_t *c)
             if (i) put(c, ", ");
             put_ident(c, col->name);
             put(c, " = ");
-            if (!targets[i].element) put(c, "NULL");
-            else {
+            if (!targets[i].element) {
+                put(c, "NULL");
+                whole[nwhole++] = col;
+            } else {
                 col_t index;
                 c->at = targets[i].element;
                 if (col->kind == 'm') {
@@ -3080,6 +3745,18 @@ static void delete_statement(cql_t *c)
             }
         }
         c->at = mark;
+        if (c->status == DB_OK && c->keeps && nwhole) {
+            /* The cells deleted now: written NULL, with no TTL. */
+            char *ids;
+            ids = ids_text(c, whole, nwhole, 0);
+            if (ids) {
+                put(c, ", \".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", NULL, cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time())), \".cql\" = cql_merge(\".cql\", cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time()))");
+            }
+        }
         put_where(c, w, conditions);
         if (exists || conditions) put(c, ")");
     }
@@ -3448,7 +4125,7 @@ static void select_statement(cql_t *c)
             col_t *next;
             next = NULL;
             for (i = 0; i < c->ncols; i++) {
-                if (key_position(c, &c->cols[i]) >= 0) continue;
+                if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
                 if (nsel && sel[nsel - 1].col && key_position(c, sel[nsel - 1].col) < 0 &&
                     strcmp(c->cols[i].name, sel[nsel - 1].col->name) <= 0) continue;
                 if (!next || strcmp(c->cols[i].name, next->name) < 0) next = &c->cols[i];
@@ -3479,7 +4156,7 @@ static void select_statement(cql_t *c)
                     col = column_ref(c);
                     if (col) {
                         put(c, "COUNT(");
-                        put_ident(c, col->name);
+                        put_col(c, col);
                         put(c, ")");
                     }
                 }
@@ -3516,8 +4193,46 @@ static void select_statement(cql_t *c)
                 aggregates = 1;
             } else if ((word(c, "writetime") || word(c, "ttl") || word(c, "maxwritetime")) &&
                        is_punct_at(c, c->at + 1, "(")) {
-                unsupported(c, "WRITETIME and TTL are not supported");
-                break;
+                /* A cell's write time (bigint, microseconds) and the seconds
+                 * its TTL has left (int): NULL for a NULL cell. */
+                char fn[16];
+                col_t *col;
+                int ttl;
+                if (word(c, "maxwritetime")) {
+                    unsupported(c, "MAXWRITETIME is not supported");
+                    break;
+                }
+                ident(c, fn);
+                ttl = !strcmp(fn, "ttl");
+                c->at++;
+                capture_begin(c, &saved);
+                col = column_ref(c);
+                if (col) {
+                    char message[160], id[32];
+                    const char *name;
+                    name = ttl ? "ttl" : "writeTime";
+                    message[0] = '\0';
+                    if (key_position(c, col) >= 0)
+                        sprintf(message, "Cannot use selection function %s on PRIMARY KEY part %.60s", name, col->name);
+                    else if (col->counter)
+                        sprintf(message, "Cannot use selection function %s on counter column %.60s", name, col->name);
+                    else if (col->kind && strncmp(col->type, "frozen<", 7))
+                        sprintf(message, "Cannot use selection function %s on non-frozen collection %.60s", name,
+                                col->name);
+                    if (message[0]) invalid(c, message);
+                    else if (!c->keeps) put(c, ttl ? "CAST(NULL AS INTEGER)" : "CAST(NULL AS BIGINT)");
+                    else {
+                        put(c, ttl ? "cql_ttl(\".ttl\", " : "cql_writetime(\".cql\", \".ttl\", ");
+                        sprintf(id, "%lu, ", col->id);
+                        put(c, id);
+                        put_ident(c, col->name);
+                        put(c, ")");
+                    }
+                    sprintf(sel[nsel].alias, "%s(%.50s)", ttl ? "ttl" : "writetime", col->name);
+                }
+                expect_punct(c, ")");
+                sel[nsel].sql = capture_end(c, &saved);
+                strcpy(sel[nsel].type, ttl ? "int" : "bigint");
             } else {
                 capture_begin(c, &saved);
                 c->selecting = 1;
@@ -3723,9 +4438,9 @@ static void select_statement(cql_t *c)
                 for (k = 0; k < ngroup; k++) if (group_cols[k] == sel[i].col) grouped = 1;
             }
             if (!grouped) put(c, "ANY_VALUE(");
-            put_ident(c, sel[i].col->name);
+            put_col(c, sel[i].col);
             if (!grouped) put(c, ")");
-            if (!json && (!grouped || sel[i].alias[0])) {
+            if (!json && (!grouped || sel[i].alias[0] || (c->keeps && key_position(c, sel[i].col) < 0))) {
                 put(c, " AS ");
                 put_ident(c, sel[i].alias[0] ? sel[i].alias : sel[i].col->name);
             }
@@ -3755,6 +4470,8 @@ static void select_statement(cql_t *c)
         /* Ranked within each partition in the query's order. */
         put(c, "(SELECT ");
         for (i = 0; i < c->ncols; i++) {
+            /* The system columns too: the query reads cells through them. */
+            if (c->cols[i].hidden && !db_system_column_name(c->cols[i].name)) continue;
             put_ident(c, c->cols[i].name);
             put(c, ", ");
         }
@@ -3772,14 +4489,14 @@ static void select_statement(cql_t *c)
         }
         put(c, ") AS \"cql rank\" FROM ");
         put_table(c);
-        put_where(c, w, NULL);
+        put_where(c, w, c->keeps ? alive_text(c, "") : NULL);
         put(c, ") AS ");
         put_ident(c, c->name);
         put(c, " WHERE \"cql rank\" <= ");
         put(c, per_partition);
     } else {
         put_table(c);
-        put_where(c, w, NULL);
+        put_where(c, w, c->keeps ? alive_text(c, "") : NULL);
     }
     if (distinct || ngroup) {
         size_t count;
@@ -3953,6 +4670,10 @@ static void batch_statement(cql_t *c)
     if (take(c, "unlogged") || take(c, "logged") || take(c, "counter")) {}
     expect(c, "batch");
     using_clause(c);
+    if (c->status == DB_OK && c->using_ttl)
+        invalid(c, "a BATCH takes USING TIMESTAMP only: give its statements the TTL");
+    if (c->status == DB_OK && c->using_ts && strstr(c->using_ts, "?/*cql:"))
+        unsupported(c, "a bind marker for a BATCH's timestamp is not supported");
     put(c, "BEGIN ATOMIC ");
     c->in_batch = 1;
     n = 0;
@@ -3986,6 +4707,7 @@ static void batch_statement(cql_t *c)
             inner.count = end + 1;
             inner.at = start;
             inner.in_batch = 1;
+            inner.batch_ts = c->using_ts;
             inner.out.db = c->db;
             /* The inner statement sees K_END at its end. */
             {

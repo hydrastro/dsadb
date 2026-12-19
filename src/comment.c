@@ -135,7 +135,7 @@ db_status_t db_comment(db_stmt_t *s)
 int db_comment_need(db_stmt_t *s)
 {
     s->follow_storage = db_storage_need(s);
-    s->follow_layout = db_key_layout_need(s);
+    s->follow_layout = db_key_layout_need(s) | (db_write_times_need(s) << 1);
     s->follow_ledger = db_ledger_need(s);
     if (s->follow_storage || s->follow_layout || s->follow_ledger || db_history_index_need(s)) return 1;
     if (!present(s->db) || s->db->internal_auth) return 0;
@@ -203,8 +203,12 @@ db_status_t db_comment_follow(db_stmt_t *s)
         status = db_storage_follow(s);
         if (status != DB_OK) return status;
     }
-    if (s->follow_layout) {
+    if (s->follow_layout & 1) {
         status = db_key_layout_follow(s);
+        if (status != DB_OK) return status;
+    }
+    if (s->follow_layout & 2) {
+        status = db_write_times_follow(s);
         if (status != DB_OK) return status;
     }
     if (s->follow_ledger) {

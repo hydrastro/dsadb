@@ -29,6 +29,36 @@
  *   cql_json_columns(json, names)     TRUE, or an error naming a member that is no column of the
  *                                     newline-separated names
  *
+ * Write times and TTLs (write_times.c keeps the columns): a table that
+ * keeps write times has the system columns ".cql", each written cell's
+ * write time, and ".ttl", the expiry of each cell written with a TTL,
+ * NULL when none has one. Cells are known by a 32-bit id, a hash of the
+ * column's name (cql_id), 0 for the row marker an INSERT writes; entries
+ * are the id then a big-endian time: 8 bytes of microseconds in ".cql",
+ * 4 bytes of seconds since 1970 in ".ttl". A deletion is a write whose
+ * expiry has passed. Ids are lists of decimal numbers: '0,1234,987'.
+ *
+ *   cql_stamp(ids, time)              ids written at time (microseconds)
+ *   cql_expire(ids, ttl)              ids expiring in ttl seconds; NULL for 0
+ *   cql_dead(ids)                     ids expired already
+ *   cql_write_time()                  the write's time: the client's, else the clock's
+ *   cql_merge(old, new)               each id's later write; new's on a tie
+ *   cql_merge_ttl(old_ttl, old, new_ttl, new [, added])   the expiries of the writes cql_merge
+ *                                     keeps; a collection added to (ids added) lives as long as
+ *                                     the longer of its old and new expiries
+ *   cql_newer(old, new, id)           whether new's write of id is kept
+ *   cql_live(ttl, id)                 whether id's cell has not expired
+ *   cql_cell(ttl, id, value)          value while id's cell has not expired, then NULL
+ *   cql_alive(ttl, times, id, value, ...)   whether the row is there: its marker live, or a
+ *                                     value not NULL whose cell is live
+ *   cql_writetime(times, ttl, id, value)   the cell's write time; NULL when it is NULL
+ *   cql_ttl(ttl, id, value)           the seconds the cell has left; NULL for none
+ *   cql_before(times, time)           whether no cell was written after time
+ *   cql_expired(ttl)                  whether a cell has expired
+ *   cql_prune(times, ttl)             times without the expired cells; cql_prune_ttl(ttl)
+ *   cql_json_ids(json, names, ids)    '0' and the ids of the names (a line each) the JSON object
+ *                                     has members for: what INSERT JSON ... DEFAULT UNSET writes
+ *
  * As in CQL, an empty collection is NULL. Members name columns as INSERT
  * JSON reads them: "\"Name\"" exactly, other names in lower case. */
 #define _POSIX_C_SOURCE 200809L
@@ -44,7 +74,9 @@ enum {
     CQLF_TOKEN, CQLF_TIMEUUID, CQLF_UUID_TIMESTAMP, CQLF_UUID_ORDER, CQLF_MIN_TIMEUUID, CQLF_MAX_TIMEUUID,
     CQLF_ADD, CQLF_REMOVE, CQLF_LIST_SET, CQLF_LIST_DELETE, CQLF_MAP, CQLF_MAP_PUT, CQLF_MAP_MERGE,
     CQLF_MAP_REMOVE, CQLF_TO_JSON, CQLF_JSON_MEMBERS, CQLF_FROM_JSON, CQLF_JSON_FIELD, CQLF_JSON_HAS,
-    CQLF_JSON_COLUMNS
+    CQLF_JSON_COLUMNS, CQLF_STAMP, CQLF_EXPIRE, CQLF_DEAD, CQLF_WRITE_TIME, CQLF_MERGE, CQLF_MERGE_TTL,
+    CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
+    CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL
 };
 
 static const struct {
@@ -61,7 +93,13 @@ static const struct {
     { "cql_map_remove", CQLF_MAP_REMOVE, 3, 3 }, { "cql_to_json", CQLF_TO_JSON, 2, 2 },
     { "cql_json_members", CQLF_JSON_MEMBERS, 3, 63 }, { "cql_from_json", CQLF_FROM_JSON, 3, 3 },
     { "cql_json_field", CQLF_JSON_FIELD, 5, 5 }, { "cql_json_has", CQLF_JSON_HAS, 2, 2 },
-    { "cql_json_columns", CQLF_JSON_COLUMNS, 2, 2 }
+    { "cql_json_columns", CQLF_JSON_COLUMNS, 2, 2 }, { "cql_stamp", CQLF_STAMP, 2, 2 },
+    { "cql_expire", CQLF_EXPIRE, 2, 2 }, { "cql_dead", CQLF_DEAD, 1, 1 }, { "cql_write_time", CQLF_WRITE_TIME, 0, 0 },
+    { "cql_merge", CQLF_MERGE, 2, 2 }, { "cql_merge_ttl", CQLF_MERGE_TTL, 4, 5 }, { "cql_newer", CQLF_NEWER, 3, 3 },
+    { "cql_live", CQLF_LIVE, 2, 2 }, { "cql_alive", CQLF_ALIVE, 2, 2 + 2 * DB_MAX_COLUMNS },
+    { "cql_writetime", CQLF_WRITETIME, 4, 4 }, { "cql_ttl", CQLF_TTL, 3, 3 }, { "cql_before", CQLF_BEFORE, 2, 2 },
+    { "cql_expired", CQLF_EXPIRED, 1, 1 }, { "cql_prune", CQLF_PRUNE, 2, 2 }, { "cql_prune_ttl", CQLF_PRUNE_TTL, 1, 1 },
+    { "cql_json_ids", CQLF_JSON_IDS, 3, 3 }, { "cql_cell", CQLF_CELL, 3, 3 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -78,7 +116,9 @@ int db_cql_function(const char *name, size_t count)
 /* Whether the function may give another value for the same arguments. */
 int db_cql_volatile(int code)
 {
-    return code == CQLF_TIMEUUID;
+    return code == CQLF_TIMEUUID || code == CQLF_EXPIRE || code == CQLF_DEAD || code == CQLF_WRITE_TIME ||
+           code == CQLF_LIVE || code == CQLF_CELL || code == CQLF_ALIVE || code == CQLF_WRITETIME || code == CQLF_TTL ||
+           code == CQLF_EXPIRED || code == CQLF_PRUNE || code == CQLF_PRUNE_TTL;
 }
 
 db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
@@ -101,8 +141,25 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         if (type == DB_NULL) return db_fail(db, DB_TYPE, offset, "fromJson needs the type it reads");
         *out = type;
         return DB_OK;
-    case CQLF_JSON_HAS: case CQLF_JSON_COLUMNS:
+    case CQLF_JSON_HAS: case CQLF_JSON_COLUMNS: case CQLF_NEWER: case CQLF_LIVE: case CQLF_ALIVE:
+    case CQLF_BEFORE: case CQLF_EXPIRED:
         *out = DB_BOOLEAN;
+        return DB_OK;
+    case CQLF_STAMP: case CQLF_EXPIRE: case CQLF_DEAD: case CQLF_MERGE: case CQLF_MERGE_TTL: case CQLF_PRUNE:
+    case CQLF_PRUNE_TTL:
+        *out = DB_BINARY;
+        return DB_OK;
+    case CQLF_JSON_IDS:
+        *out = DB_TEXT;
+        return DB_OK;
+    case CQLF_CELL:
+        *out = (int)args[2].u.basic.integer;
+        return DB_OK;
+    case CQLF_WRITETIME: case CQLF_WRITE_TIME:
+        *out = DB_BIGINT;
+        return DB_OK;
+    case CQLF_TTL:
+        *out = DB_INTEGER;
         return DB_OK;
     default:
         *out = DB_TEXT;
@@ -1922,6 +1979,49 @@ static const char *json_arg_text(const db_value_t *v, char *buffer, size_t room)
     return buffer;
 }
 
+/* cql_json_ids(json, names, ids): '0', then the id of each name the
+ * object has a member for. */
+static db_status_t json_ids(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_sql_text_t b;
+    const char *names, *ids;
+    size_t at, end, names_size, ids_size, from, id_from;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return text_result(s, "0", 1, out);
+    status = json_document(s->db, ins->offset, &args[0], &at, &end);
+    if (status != DB_OK) return status;
+    names = db_base_type(args[1].type) == DB_TEXT ? args[1].u.basic.text.data : "";
+    names_size = db_base_type(args[1].type) == DB_TEXT ? args[1].u.basic.text.size : 0;
+    ids = db_base_type(args[2].type) == DB_TEXT ? args[2].u.basic.text.data : "";
+    ids_size = db_base_type(args[2].type) == DB_TEXT ? args[2].u.basic.text.size : 0;
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    db_sql_put(&b, "0");
+    for (from = id_from = 0; from < names_size && id_from < ids_size;) {
+        char name[JSON_NAME];
+        size_t to, id_to, vat, vend;
+        int found;
+        for (to = from; to < names_size && names[to] != '\n'; to++) {}
+        for (id_to = id_from; id_to < ids_size && ids[id_to] != ','; id_to++) {}
+        if (to - from < sizeof(name)) {
+            memcpy(name, names + from, to - from);
+            name[to - from] = '\0';
+            found = json_member(s->db, args[0].u.basic.text.data, at, end, name, &vat, &vend);
+            if (found == -2) status = db_alloc_error(s->db);
+            if (found > 0) {
+                db_sql_put(&b, ",");
+                db_sql_add(&b, ids + id_from, id_to - id_from);
+            }
+        }
+        from = to + 1;
+        id_from = id_to + 1;
+    }
+    if (status == DB_OK && b.failed) status = db_alloc_error(s->db);
+    if (status == DB_OK) status = text_result(s, b.data, b.size, out);
+    db_free(s->db, b.data);
+    return status;
+}
+
 static db_status_t json_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     db_sql_text_t b;
@@ -2040,6 +2140,371 @@ static db_status_t json_op(db_stmt_t *s, const db_instruction_t *ins, const db_v
     }
 }
 
+/* ---- write times and TTLs ------------------------------------------------- */
+
+#define TIME_ENTRY 12
+#define TTL_ENTRY 8
+#define MAX_TTL 630720000L         /* Cassandra's: 20 years. */
+#define MAX_ENTRIES (DB_MAX_COLUMNS + 1)
+
+typedef struct cell {
+    unsigned long id;
+    u64_t time;                    /* Microseconds; in ".ttl", the expiry in seconds in lo. */
+} cell_t;
+
+typedef struct cells {
+    cell_t at[MAX_ENTRIES];
+    size_t count;
+} cells_t;
+
+static unsigned long now_seconds(void)
+{
+    struct timeval now;
+    if (gettimeofday(&now, NULL)) return 0;
+    return (unsigned long)now.tv_sec;
+}
+
+static unsigned long get32(const unsigned char *p)
+{
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | p[3];
+}
+
+static void put32(unsigned char *p, unsigned long v)
+{
+    p[0] = (unsigned char)((v >> 24) & 255UL);
+    p[1] = (unsigned char)((v >> 16) & 255UL);
+    p[2] = (unsigned char)((v >> 8) & 255UL);
+    p[3] = (unsigned char)(v & 255UL);
+}
+
+/* The entries of a ".cql" (times) or ".ttl" value; none for NULL. */
+static void read_cells(const db_value_t *v, int times, cells_t *out)
+{
+    const unsigned char *p;
+    size_t n, size, step;
+    out->count = 0;
+    if (v->type != DB_BINARY && v->type != DB_TEXT) return;
+    p = (const unsigned char *)v->u.basic.text.data;
+    size = v->u.basic.text.size;
+    step = times ? TIME_ENTRY : TTL_ENTRY;
+    for (n = 0; n + step <= size && out->count < MAX_ENTRIES; n += step) {
+        cell_t *c;
+        c = &out->at[out->count++];
+        c->id = get32(p + n);
+        if (times) c->time = u64(get32(p + n + 4), get32(p + n + 8));
+        else c->time = u64(0, get32(p + n + 4));
+    }
+}
+
+static cell_t *find_cell(cells_t *c, unsigned long id)
+{
+    size_t i;
+    for (i = 0; i < c->count; i++)
+        if (c->at[i].id == id) return &c->at[i];
+    return NULL;
+}
+
+static void set_cell(cells_t *c, unsigned long id, u64_t time)
+{
+    cell_t *found;
+    found = find_cell(c, id);
+    if (!found) {
+        if (c->count == MAX_ENTRIES) return;
+        found = &c->at[c->count++];
+        found->id = id;
+    }
+    found->time = time;
+}
+
+static void drop_cell(cells_t *c, unsigned long id)
+{
+    size_t i;
+    for (i = 0; i < c->count; i++)
+        if (c->at[i].id == id) {
+            c->at[i] = c->at[--c->count];
+            return;
+        }
+}
+
+static int by_id(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = ((const cell_t *)a)->id;
+    y = ((const cell_t *)b)->id;
+    return x < y ? -1 : x > y;
+}
+
+/* The entries as a value, in id order; NULL when there are none. */
+static db_status_t write_cells(db_stmt_t *s, cells_t *c, int times, db_value_t *out)
+{
+    unsigned char *bytes;
+    size_t i, step;
+    out->type = DB_NULL;
+    if (!c->count) return DB_OK;
+    qsort(c->at, c->count, sizeof(cell_t), by_id);
+    step = times ? TIME_ENTRY : TTL_ENTRY;
+    bytes = (unsigned char *)db_text_alloc(s, c->count * step + 1);
+    if (!bytes) return db_alloc_error(s->db);
+    for (i = 0; i < c->count; i++) {
+        put32(bytes + i * step, c->at[i].id);
+        if (times) {
+            put32(bytes + i * step + 4, c->at[i].time.hi);
+            put32(bytes + i * step + 8, c->at[i].time.lo);
+        } else put32(bytes + i * step + 4, c->at[i].time.lo);
+    }
+    bytes[c->count * step] = '\0';
+    out->type = DB_BINARY;
+    out->u.basic.text.data = (char *)bytes;
+    out->u.basic.text.size = c->count * step;
+    return DB_OK;
+}
+
+/* The ids of a list '0,12,345'; 0 when it is malformed. */
+static int read_ids(const db_value_t *v, unsigned long *ids, size_t *count)
+{
+    const char *at, *end;
+    *count = 0;
+    if (v->type == DB_NULL) return 1;
+    if (db_base_type(v->type) != DB_TEXT) return 0;
+    at = v->u.basic.text.data;
+    end = at + v->u.basic.text.size;
+    while (at < end) {
+        unsigned long id;
+        if (*at < '0' || *at > '9' || *count == MAX_ENTRIES) return 0;
+        for (id = 0; at < end && *at >= '0' && *at <= '9'; at++) id = id * 10 + (unsigned long)(*at - '0');
+        ids[(*count)++] = id & 0xFFFFFFFFUL;
+        if (at < end && *at++ != ',') return 0;
+    }
+    return 1;
+}
+
+/* a later than b, as signed 64-bit numbers. */
+static int later(u64_t a, u64_t b)
+{
+    unsigned long ah, bh;
+    ah = a.hi ^ 0x80000000UL;
+    bh = b.hi ^ 0x80000000UL;
+    return ah > bh || (ah == bh && a.lo > b.lo);
+}
+
+static int live_at(cells_t *ttl, unsigned long id, unsigned long now)
+{
+    cell_t *e;
+    e = find_cell(ttl, id);
+    return !e || e->time.lo > now;
+}
+
+static int integer_arg(const db_value_t *v, long *out)
+{
+    u64_t n;
+    if (v->type == DB_NULL || !integer64(v, &n)) return 0;
+    *out = (long)n.lo;
+    if (n.hi & 0x80000000UL) {
+        if (n.hi != 0xFFFFFFFFUL || !(n.lo & 0x80000000UL)) *out = -2147483647L - 1;
+        else *out = -(long)((~n.lo & 0xFFFFFFFFUL) + 1);
+    } else if (n.hi || n.lo > 0x7FFFFFFFUL) *out = 2147483647L;
+    return 1;
+}
+
+void db_cql_write_time(db_t *db, int set, unsigned long high, unsigned long low)
+{
+    if (!db) return;
+    db->cql_write_set = set;
+    db->cql_write_hi = high & 0xFFFFFFFFUL;
+    db->cql_write_lo = low & 0xFFFFFFFFUL;
+}
+
+/* A cell's id: 0 to 2^32 - 1. */
+static int id_arg(const db_value_t *v, unsigned long *out)
+{
+    u64_t n;
+    if (v->type == DB_NULL || !integer64(v, &n) || n.hi) return 0;
+    *out = n.lo & 0xFFFFFFFFUL;
+    return 1;
+}
+
+static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                          size_t count, db_value_t *out)
+{
+    cells_t a, b, c, d;
+    unsigned long ids[MAX_ENTRIES], now;
+    size_t n, i;
+    u64_t time;
+    long seconds;
+    out->type = DB_NULL;
+    switch (code) {
+    case CQLF_STAMP:
+        if (!read_ids(&args[0], ids, &n))
+            return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "malformed write-time ids");
+        if (args[1].type == DB_NULL || !integer64(&args[1], &time))
+            return db_fail_state(s->db, "22004", DB_RANGE, ins->offset, "Invalid null value of timestamp");
+        a.count = 0;
+        for (i = 0; i < n; i++) set_cell(&a, ids[i], time);
+        return write_cells(s, &a, 1, out);
+    case CQLF_EXPIRE: case CQLF_DEAD:
+        if (!read_ids(&args[0], ids, &n))
+            return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "malformed write-time ids");
+        seconds = -1;
+        if (code == CQLF_EXPIRE) {
+            char message[96];
+            if (!integer_arg(&args[1], &seconds))
+                return db_fail_state(s->db, "22004", DB_RANGE, ins->offset, "Invalid null value of TTL");
+            if (seconds < 0) {
+                sprintf(message, "A TTL must be greater or equal to 0, but was %ld", seconds);
+                return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, message);
+            }
+            if (seconds > MAX_TTL) {
+                sprintf(message, "ttl is too large. requested (%ld) maximum (%ld)", seconds, MAX_TTL);
+                return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, message);
+            }
+            if (!seconds) return DB_OK;
+        }
+        now = now_seconds();
+        a.count = 0;
+        for (i = 0; i < n; i++) set_cell(&a, ids[i], u64(0, seconds < 0 ? 1UL : now + (unsigned long)seconds));
+        return write_cells(s, &a, 0, out);
+    case CQLF_MERGE:
+        read_cells(&args[0], 1, &a);
+        read_cells(&args[1], 1, &b);
+        for (i = 0; i < b.count; i++) {
+            cell_t *old;
+            old = find_cell(&a, b.at[i].id);
+            if (!old || !later(old->time, b.at[i].time)) set_cell(&a, b.at[i].id, b.at[i].time);
+        }
+        return write_cells(s, &a, 1, out);
+    case CQLF_MERGE_TTL:
+        /* old_ttl, old times, new_ttl, new times [, ids added to]. */
+        read_cells(&args[0], 0, &a);
+        read_cells(&args[1], 1, &b);
+        read_cells(&args[2], 0, &c);
+        read_cells(&args[3], 1, &d);
+        n = 0;
+        if (count > 4 && !read_ids(&args[4], ids, &n))
+            return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "malformed write-time ids");
+        for (i = 0; i < d.count; i++) {
+            cell_t *old, *expiry, *had;
+            size_t k;
+            old = find_cell(&b, d.at[i].id);
+            expiry = find_cell(&c, d.at[i].id);
+            for (k = 0; k < n && ids[k] != d.at[i].id; k++) {}
+            if (k < n && old) {
+                /* Elements added: the cell lives while any may. */
+                had = find_cell(&a, d.at[i].id);
+                if (!had || !expiry) drop_cell(&a, d.at[i].id);
+                else if (expiry->time.lo > had->time.lo) had->time = expiry->time;
+                continue;
+            }
+            if (old && later(old->time, d.at[i].time)) continue;
+            if (expiry) set_cell(&a, d.at[i].id, expiry->time);
+            else drop_cell(&a, d.at[i].id);
+        }
+        return write_cells(s, &a, 0, out);
+    case CQLF_NEWER: {
+        cell_t *old, *young;
+        unsigned long id;
+        read_cells(&args[0], 1, &a);
+        read_cells(&args[1], 1, &b);
+        if (!id_arg(&args[2], &id)) return DB_OK;
+        old = find_cell(&a, id);
+        young = find_cell(&b, id);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = young && (!old || !later(old->time, young->time));
+        return DB_OK;
+    }
+    case CQLF_LIVE: {
+        unsigned long id;
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        if (args[0].type == DB_NULL || !id_arg(&args[1], &id)) return DB_OK;
+        read_cells(&args[0], 0, &a);
+        out->u.basic.integer = live_at(&a, id, now_seconds());
+        return DB_OK;
+    }
+    case CQLF_CELL: {
+        unsigned long id;
+        if (args[0].type != DB_NULL && id_arg(&args[1], &id)) {
+            read_cells(&args[0], 0, &a);
+            if (!live_at(&a, id, now_seconds())) return DB_OK;
+        }
+        *out = args[2];
+        return DB_OK;
+    }
+    case CQLF_ALIVE:
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        if (args[0].type == DB_NULL) return DB_OK;
+        read_cells(&args[0], 0, &a);
+        read_cells(&args[1], 1, &b);
+        now = now_seconds();
+        if (find_cell(&b, 0) && live_at(&a, 0, now)) return DB_OK;
+        for (i = 2; i + 1 < count; i += 2) {
+            unsigned long id;
+            if (args[i + 1].type == DB_NULL || !id_arg(&args[i], &id)) continue;
+            if (live_at(&a, id, now)) return DB_OK;
+        }
+        out->u.basic.integer = 0;
+        return DB_OK;
+    case CQLF_WRITETIME: case CQLF_TTL: {
+        cell_t *e;
+        unsigned long id;
+        size_t value;
+        value = code == CQLF_WRITETIME ? 3 : 2;
+        if (args[value].type == DB_NULL || !id_arg(&args[value - 1], &id)) return DB_OK;
+        now = now_seconds();
+        read_cells(&args[code == CQLF_WRITETIME ? 1 : 0], 0, &a);
+        if (!live_at(&a, id, now)) return DB_OK;
+        if (code == CQLF_TTL) {
+            e = find_cell(&a, id);
+            if (e) {
+                out->type = DB_INTEGER;
+                out->u.basic.integer = (long)(e->time.lo - now);
+            }
+            return DB_OK;
+        }
+        read_cells(&args[0], 1, &b);
+        e = find_cell(&b, id);
+        if (e) bigint_value(e->time, out);
+        return DB_OK;
+    }
+    case CQLF_BEFORE:
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        if (args[1].type == DB_NULL || !integer64(&args[1], &time)) return DB_OK;
+        read_cells(&args[0], 1, &a);
+        for (i = 0; i < a.count; i++)
+            if (later(a.at[i].time, time)) out->u.basic.integer = 0;
+        return DB_OK;
+    case CQLF_EXPIRED:
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 0;
+        read_cells(&args[0], 0, &a);
+        now = now_seconds();
+        for (i = 0; i < a.count; i++)
+            if (a.at[i].time.lo <= now) out->u.basic.integer = 1;
+        return DB_OK;
+    case CQLF_PRUNE: case CQLF_PRUNE_TTL:
+        read_cells(&args[code == CQLF_PRUNE ? 1 : 0], 0, &a);
+        now = now_seconds();
+        if (code == CQLF_PRUNE) read_cells(&args[0], 1, &b);
+        else b = a;
+        for (i = 0; i < a.count; i++)
+            if (a.at[i].time.lo <= now) drop_cell(&b, a.at[i].id);
+        return write_cells(s, &b, code == CQLF_PRUNE, out);
+    default: {
+        struct timeval clock;
+        if (s->db->cql_write_set) {
+            bigint_value(u64(s->db->cql_write_hi, s->db->cql_write_lo), out);
+            return DB_OK;
+        }
+        if (gettimeofday(&clock, NULL)) return db_fail(s->db, DB_RANGE, 0, "could not read the clock");
+        time = add64(mul64(from_double((double)clock.tv_sec), u64(0, 1000000UL)),
+                     u64(0, (unsigned long)clock.tv_usec));
+        bigint_value(time, out);
+        return DB_OK;
+    }
+    }
+}
+
 db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     int code;
@@ -2055,6 +2520,11 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
     case CQLF_TO_JSON: case CQLF_JSON_MEMBERS: case CQLF_FROM_JSON: case CQLF_JSON_FIELD: case CQLF_JSON_HAS:
     case CQLF_JSON_COLUMNS:
         return json_op(s, ins, args, out);
+    case CQLF_JSON_IDS: return json_ids(s, ins, args, out);
+    case CQLF_STAMP: case CQLF_EXPIRE: case CQLF_DEAD: case CQLF_WRITE_TIME: case CQLF_MERGE: case CQLF_MERGE_TTL:
+    case CQLF_NEWER: case CQLF_LIVE: case CQLF_CELL: case CQLF_ALIVE: case CQLF_WRITETIME: case CQLF_TTL:
+    case CQLF_BEFORE: case CQLF_EXPIRED: case CQLF_PRUNE: case CQLF_PRUNE_TTL:
+        return ttl_op(s, ins, code, args, ins->index, out);
     default:
         break;
     }

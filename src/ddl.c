@@ -516,6 +516,7 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
         }
         status = db_key_layout_ddl(db, t, b);
         if (status == DB_OK) status = db_ledger_ddl(db, (db_table_t *)t, b);
+        if (status == DB_OK) status = db_write_times_ddl(db, t, b);
         if (status != DB_OK) return status;
         if (b->size == mark + 7) {
             b->size = mark;

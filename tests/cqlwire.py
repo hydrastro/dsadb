@@ -1493,6 +1493,35 @@ def driver(port, auth=None):
         check((row.id, row.t), (1, '["z"]'), "fromJson bound, toJson read")
         session.execute(put_json, ['{"id": 1}'])
         check(session.execute("SELECT tags, at FROM docs WHERE id = 1").one(), (None, None), "DEFAULT NULL")
+        # The driver's client timestamps are its writes' times: the later
+        # wins, a statement's USING TIMESTAMP over the driver's; a batch's.
+        session.execute("CREATE TABLE IF NOT EXISTS stamped (k int PRIMARY KEY, v text)")
+        generator = cluster.timestamp_generator
+        try:
+            for stamp, value in ((2000, "first"), (1500, "older"), (2500, "later")):
+                cluster.timestamp_generator = lambda stamp=stamp: stamp
+                session.execute("INSERT INTO stamped (k, v) VALUES (1, %s) USING TTL 600", (value,))
+            row = session.execute("SELECT v, writetime(v), ttl(v) FROM stamped WHERE k = 1").one()
+            check((row[0], row[1], 590 <= row[2] <= 600), ("later", 2500, True), "client timestamps")
+            cluster.timestamp_generator = lambda: 9000
+            session.execute("UPDATE stamped USING TIMESTAMP 3000 SET v = 'own' WHERE k = 1")
+            check(tuple(session.execute("SELECT v, writetime(v) FROM stamped WHERE k = 1").one()), ("own", 3000),
+                  "a statement's own timestamp first")
+            cluster.timestamp_generator = lambda: 4000
+            stamped = BatchStatement()
+            stamped.add(SimpleStatement("UPDATE stamped SET v = %s WHERE k = 1"), ("batched",))
+            stamped.add(SimpleStatement("INSERT INTO stamped (k, v) VALUES (2, %s)"), ("two",))
+            session.execute(stamped)
+            check(sorted(tuple(r) for r in session.execute("SELECT k, writetime(v) FROM stamped")),
+                  [(1, 4000), (2, 4000)], "a batch's timestamp")
+        finally:
+            cluster.timestamp_generator = generator
+        prepared_ttl = session.prepare("INSERT INTO stamped (k, v) VALUES (?, ?) USING TTL ? AND TIMESTAMP ?")
+        check([c.name for c in prepared_ttl.column_metadata], ["k", "v", "[ttl]", "[timestamp]"],
+              "USING's markers, as Cassandra names them")
+        session.execute(prepared_ttl, (3, "t", 100, 5))
+        row = session.execute("SELECT writetime(v), ttl(v) FROM stamped WHERE k = 3").one()
+        check((row[0], 90 <= row[1] <= 100), (5, True), "USING's markers bound")
         # Errors arrive as the driver's exceptions.
         from cassandra import InvalidRequest
         try:

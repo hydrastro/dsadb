@@ -9125,7 +9125,7 @@ static int storage_choice(parser_t *p)
 
 /* ledger = on | off (true, false, yes, no, 1, 0, or the word quoted):
  * 1 on, 2 off. */
-static int ledger_choice(parser_t *p)
+static int ledger_choice(parser_t *p, const char *parameter)
 {
     static const char *const names[] = {"on", "true", "yes", "1", "off", "false", "no", "0"};
     size_t i, size;
@@ -9151,13 +9151,18 @@ static int ledger_choice(parser_t *p)
             return i < 4 ? 1 : 2;
         }
     }
-    parse_fail(p, DB_SYNTAX, "expected ledger = on or off");
+    {
+        char message[64];
+        sprintf(message, "expected %s = on or off", parameter);
+        parse_fail(p, DB_SYNTAX, message);
+    }
     return 0;
 }
 
 /* WITH (parameter [= value], ...) of a table: storage sets its policy,
- * ledger makes it a ledger table (ledger.c), the others (PostgreSQL's
- * fillfactor, autovacuum_*, ...) change nothing. */
+ * ledger makes it a ledger table (ledger.c), write_times and
+ * default_time_to_live keep CQL's write times and TTLs (write_times.c),
+ * the others (PostgreSQL's fillfactor, autovacuum_*, ...) change nothing. */
 static void table_parameters(parser_t *p, int reset)
 {
     expect(p, TK_LPAREN);
@@ -9167,7 +9172,7 @@ static void table_parameters(parser_t *p, int reset)
             if (reset) p->stmt->ledger = 2;
             else {
                 advance(p);
-                p->stmt->ledger = ledger_choice(p);
+                p->stmt->ledger = ledger_choice(p, "ledger");
             }
         } else if (keyword(p, "ledger_id") && !reset && followed_by(p, TK_EQ, NULL)) {
             /* The number a dump gives the ledger table back (ledger.c). */
@@ -9184,6 +9189,33 @@ static void table_parameters(parser_t *p, int reset)
             }
             p->stmt->ledger_id = n;
             advance(p);
+        } else if (keyword(p, "write_times") && (reset || followed_by(p, TK_EQ, NULL))) {
+            advance(p);
+            if (reset) p->stmt->write_times = 2;
+            else {
+                advance(p);
+                p->stmt->write_times = ledger_choice(p, "write_times");
+            }
+        } else if (keyword(p, "default_time_to_live") && (reset || followed_by(p, TK_EQ, NULL))) {
+            /* Seconds, as CQL's table option; kept + 1, 0 being none. */
+            unsigned long n;
+            size_t i;
+            advance(p);
+            n = 0;
+            if (!reset) {
+                advance(p);
+                if (p->token != TK_NUMBER || p->end - p->start > 9) {
+                    parse_fail(p, DB_SYNTAX, "default_time_to_live takes a number of seconds");
+                    return;
+                }
+                for (i = p->start; i < p->end; i++) n = n * 10 + (unsigned long)(p->sql[i] - '0');
+                if (n > 630720000UL) {
+                    parse_fail(p, DB_RANGE, "default_time_to_live must be at most 630720000 seconds (20 years)");
+                    return;
+                }
+                advance(p);
+            }
+            p->stmt->default_ttl = (int)n + 1;
         } else if (keyword(p, "storage") && (reset || followed_by(p, TK_EQ, NULL))) {
             advance(p);
             if (reset) p->stmt->storage_policy = DB_STORAGE_AUTO + 1;
@@ -9874,6 +9906,24 @@ static void create_table(parser_t *p)
         parse_fail(p, DB_SYNTAX, "a temporary table cannot be partitioned");
     if (p->status == DB_OK && p->stmt->temporary && p->stmt->system_versioning)
         parse_fail(p, DB_TYPE, "a temporary table cannot be system-versioned");
+    if (p->status == DB_OK && (p->stmt->write_times == 1 || p->stmt->default_ttl > 1)) {
+        /* Write times (write_times.c): the system columns, last. */
+        static char times[] = ".cql", expiries[] = ".ttl";
+        db_column_t column;
+        if (p->stmt->temporary || p->stmt->partition_keys || p->stmt->mysql_partition_count) {
+            parse_fail(p, DB_SYNTAX, "write times are kept by ordinary tables, not temporary or partitioned ones");
+            return;
+        }
+        if (p->stmt->write_times == 2) { parse_fail(p, DB_SYNTAX, "a default TTL needs write times"); return; }
+        memset(&column, 0, sizeof(column));
+        column.type = DB_BINARY;
+        column.char_limit = -1;
+        column.name = times;
+        if (ds_vec_push(&p->stmt->columns, &column) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+        column.name = expiries;
+        if (p->status == DB_OK && ds_vec_push(&p->stmt->columns, &column) != DS_OK)
+            p->status = db_alloc_error(p->stmt->db);
+    }
     if (p->status == DB_OK) system_versioning(p);
 }
 

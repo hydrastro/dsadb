@@ -36,8 +36,10 @@ import json
 import os
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 CHECKS = [0]
@@ -474,7 +476,11 @@ def run_refusals(db):
     db.execute("BEGIN BATCH DELETE FROM r WHERE a IN ? AND b = 1 AND c = ? APPLY BATCH", ([70, 71], 1))
     check(db.execute("SELECT a FROM r WHERE a IN (70, 71) AND b = 1") == [(71,)], "IN ? in a batch")
     db.execute("DELETE FROM r WHERE a = 71 AND b = 1 AND c = 2")
-    raises(lambda: db.execute("INSERT INTO r (a, b, c) VALUES (1, 1, 1) USING TTL 10"), "TTL is not supported")
+    raises(lambda: db.execute("INSERT INTO r (a, b, c) VALUES (1, 1, 1) USING TTL -1"), "greater or equal to 0")
+    raises(lambda: db.execute("INSERT INTO r (a, b, c) VALUES (1, 1, 1) USING TTL 630720001"), "ttl is too large")
+    raises(lambda: db.execute("SELECT writetime(a) FROM r"), "PRIMARY KEY part a")
+    raises(lambda: db.execute("INSERT INTO r (a, b, c) VALUES (1, 1, 1) IF NOT EXISTS USING TIMESTAMP 5"),
+           "custom timestamp for conditional updates")
     raises(lambda: db.execute("CREATE TABLE bad (a int PRIMARY KEY, n counter, x int)"), "cannot mix counter")
     raises(lambda: db.execute("CREATE TABLE bad (a int PRIMARY KEY, x int static)"), "static columns")
     raises(lambda: db.execute("CREATE TABLE r (a int PRIMARY KEY)"), "already exists")
@@ -483,6 +489,124 @@ def run_refusals(db):
     raises(lambda: db.execute("BEGIN BATCH INSERT INTO r (a, b, c) VALUES (5, 5, 5); "
                               "INSERT INTO r (a, b, c, n) VALUES (5, 5, 6, 300) APPLY BATCH"), "check constraint")
     check(db.execute("SELECT count(*) FROM r WHERE a = 5 AND b = 5") == [(0,)], "batch atomic")
+
+
+def run_write_times(db, module):
+    """Write times and TTLs: the later write wins, cell by cell; a TTL
+    expires its cells, and a row with nothing live goes; USING TIMESTAMP,
+    deletions at a time, a BATCH's timestamp, defaults, markers in their
+    order, INSERT JSON and VACUUM."""
+    db.execute("CREATE KEYSPACE wtk WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    db.execute("USE wtk")
+    db.execute("CREATE TABLE wt (k int, c int, a int, b text, s set<int>, PRIMARY KEY (k, c))")
+    db.execute("INSERT INTO wt (k, c, a, b) VALUES (1, 1, 1, 'x') USING TIMESTAMP 100")
+    db.execute("UPDATE wt USING TIMESTAMP 50 SET a = 2, b = 'y' WHERE k = 1 AND c = 1")
+    check(db.execute("SELECT a, b, writetime(a) FROM wt WHERE k = 1 AND c = 1") == [(1, "x", 100)], "older loses")
+    db.execute("UPDATE wt USING TIMESTAMP 150 SET b = 'z' WHERE k = 1 AND c = 1")
+    check(db.execute("SELECT a, b, writetime(a), writetime(b) FROM wt WHERE k = 1 AND c = 1") ==
+          [(1, "z", 100, 150)], "cell by cell")
+    db.execute("INSERT INTO wt (k, c, a) VALUES (1, 1, 3) USING TIMESTAMP 120")
+    check(db.execute("SELECT a, b FROM wt WHERE k = 1 AND c = 1") == [(3, "z")], "an INSERT later for a")
+    db.execute("DELETE b FROM wt USING TIMESTAMP 140 WHERE k = 1 AND c = 1")
+    check(db.execute("SELECT b FROM wt WHERE k = 1 AND c = 1") == [("z",)], "a deletion older than the write")
+    db.execute("DELETE FROM wt USING TIMESTAMP 130 WHERE k = 1 AND c = 1")
+    check(db.execute("SELECT a, b, writetime(a) FROM wt WHERE k = 1 AND c = 1") == [(None, "z", None)],
+          "a row deletion at a time: older cells go, later ones stay")
+    db.execute("DELETE FROM wt USING TIMESTAMP 200 WHERE k = 1")
+    check(db.execute("SELECT * FROM wt WHERE k = 1") == [], "a partition deleted at a later time")
+    db.execute("UPDATE wt USING TIMESTAMP 10 SET a = 5 WHERE k = 1 AND c = 2")
+    check(db.execute("SELECT a FROM wt WHERE k = 1 AND c = 2") == [(5,)], "no tombstone is kept")
+    # Markers bind in the text's order, TTL and TIMESTAMP either way round.
+    db.execute("INSERT INTO wt (k, c, a) VALUES (?, ?, ?) USING TIMESTAMP ? AND TTL ?", (2, 1, 7, 1000, 600))
+    db.execute("UPDATE wt USING TTL ? AND TIMESTAMP ? SET b = ? WHERE k = ? AND c = ?", (300, 1001, "q", 2, 1))
+    got = db.execute("SELECT a, b, writetime(a), writetime(b), ttl(a), ttl(b) FROM wt WHERE k = 2 AND c = 1")
+    check(got[0][:4] == (7, "q", 1000, 1001) and 595 <= got[0][4] <= 600 and 295 <= got[0][5] <= 300,
+          ("markers in order", got))
+    # A BATCH's timestamp is its statements'.
+    db.execute("BEGIN BATCH USING TIMESTAMP 5000 INSERT INTO wt (k, c, a) VALUES (3, 1, 1); "
+               "UPDATE wt SET b = 'w' WHERE k = 3 AND c = 2 APPLY BATCH")
+    check(db.execute("SELECT c, writetime(a), writetime(b) FROM wt WHERE k = 3") == [(1, 5000, None), (2, None, 5000)],
+          "a BATCH's timestamp")
+    raises(lambda: db.execute("BEGIN BATCH USING TIMESTAMP 1 INSERT INTO wt (k, c) VALUES (3, 3) "
+                              "USING TIMESTAMP 2 APPLY BATCH"), "either on BATCH or individual statements")
+    # TTLs: cells expire, a row with nothing live goes; an element added
+    # keeps the set alive as long as the longer TTL.
+    db.execute("INSERT INTO wt (k, c, a, b) VALUES (4, 1, 1, 'x') USING TTL 1")
+    db.execute("INSERT INTO wt (k, c, a) VALUES (4, 2, 2)")
+    db.execute("UPDATE wt USING TTL 1 SET b = 'y' WHERE k = 4 AND c = 2")
+    db.execute("UPDATE wt USING TTL 1 SET a = 3 WHERE k = 4 AND c = 3")
+    db.execute("UPDATE wt SET s = s + {1} WHERE k = 4 AND c = 4")
+    db.execute("UPDATE wt USING TTL 1 SET s = s + {2} WHERE k = 4 AND c = 4")
+    db.execute("INSERT INTO wt JSON '{\"k\": 4, \"c\": 5, \"a\": 9}' USING TTL 1")
+    check(len(db.execute("SELECT * FROM wt WHERE k = 4")) == 5, "all there")
+    time.sleep(2.2)
+    check(db.execute("SELECT c, a, b, s FROM wt WHERE k = 4") == [(2, 2, None, None), (4, None, None, [1, 2])],
+          "expired cells and rows")
+    check(db.execute("SELECT count(*) FROM wt WHERE k = 4") == [(1 + 1,)], "counted as gone")
+    check(db.execute("SELECT c FROM wt WHERE k = 4 AND b = 'y' ALLOW FILTERING") == [], "filtered as NULL")
+    check(db.execute("INSERT INTO wt (k, c, a) VALUES (4, 1, 8) IF NOT EXISTS") == [(True,)], "an expired row")
+    check(db.execute("UPDATE wt SET a = 0 WHERE k = 4 AND c = 3 IF EXISTS") == [(False,)], "is not there")
+    db.execute("UPDATE wt USING TTL 0 SET a = 4 WHERE k = 4 AND c = 2")
+    check(db.execute("SELECT ttl(a) FROM wt WHERE k = 4 AND c = 2") == [(None,)], "TTL 0 is none")
+    # Defaults, as DESCRIBE and system_schema show them.
+    db.execute("CREATE TABLE wd (k int PRIMARY KEY, v int) WITH default_time_to_live = 1000")
+    db.execute("INSERT INTO wd (k, v) VALUES (1, 1)")
+    check(990 <= db.execute("SELECT ttl(v) FROM wd WHERE k = 1")[0][0] <= 1000, "the default TTL")
+    check("default_time_to_live = 1000" in db.execute("DESCRIBE TABLE wd")[0][3], "DESCRIBE shows it")
+    db.execute("ALTER TABLE wd WITH default_time_to_live = 0")
+    db.execute("INSERT INTO wd (k, v) VALUES (2, 2)")
+    check(db.execute("SELECT ttl(v) FROM wd WHERE k = 2") == [(None,)], "a default TTL taken back")
+    check(db.execute("SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = 'wtk' "
+                     "AND table_name = 'wd'") == [(0,)], "system_schema's default TTL")
+    raises(lambda: db.execute("CREATE TABLE wc (k int PRIMARY KEY, n counter) WITH default_time_to_live = 5"),
+           "with counters")
+    # VACUUM removes what expired; SQL sees the stored values until then.
+    db.execute("SET language = sql")
+    check(db.execute("SELECT count(*) FROM wtk.wt WHERE k = 4") == [(5,)], "SQL sees the stored rows")
+    db.execute("VACUUM")
+    check(db.execute("SELECT c, b FROM wtk.wt WHERE k = 4 ORDER BY c") == [(1, None), (2, None), (4, None)],
+          "VACUUM removed the expired rows and cells")
+    db.execute("SET language = cql")
+    db.execute("USE public")
+
+
+def write_times_persist(module, directory):
+    """Write times survive a reopened database and a dump read back."""
+    path = os.path.join(directory, "times")
+    db = module.connect(live=path)
+    db.execute("SET language = cql")
+    db.execute("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    db.execute("USE ks")
+    db.execute("CREATE TABLE p (k int PRIMARY KEY, v text) WITH default_time_to_live = 5000")
+    db.execute("INSERT INTO p (k, v) VALUES (1, 'a') USING TIMESTAMP 77")
+    db.close()
+    db = module.connect(live=path)
+    db.execute("SET language = cql")
+    db.execute("USE ks")
+    got = db.execute("SELECT writetime(v), ttl(v) FROM p WHERE k = 1")
+    check(got[0][0] == 77 and 4990 <= got[0][1] <= 5000, ("reopened", got))
+    db.execute("INSERT INTO p (k, v) VALUES (1, 'b') USING TIMESTAMP 76")
+    check(db.execute("SELECT v FROM p WHERE k = 1") == [("a",)], "times resolve after reopening")
+    db.execute("SET language = sql")
+    dump = db.dump()
+    dump = dump if isinstance(dump, str) else "".join(dump)
+    db.close()
+    check("write_times = on" in dump and "default_time_to_live = 5000" in dump, "the dump keeps them")
+    # Read back by the shell beside the module's build, into a snapshot.
+    cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1]))), "dsadb")
+    if not os.path.exists(cli):
+        return
+    script = os.path.join(directory, "times.sql")
+    snap = os.path.join(directory, "times.snap")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(dump)
+    with open(script, "rb") as f:
+        done = subprocess.run([cli, "--save", snap], stdin=f, capture_output=True)
+    check(done.returncode == 0, ("the dump read back", done.stderr[-500:]))
+    copy = module.connect(load=snap)
+    copy.execute("SET language = cql")
+    copy.execute("USE ks")
+    check(copy.execute("SELECT v, writetime(v) FROM p WHERE k = 1") == [("a", 77)], "read back from the dump")
 
 
 def run_types(db):
@@ -836,6 +960,7 @@ def main():
     run_model(db, rng, steps)
     run_counters(db, rng)
     run_refusals(db)
+    run_write_times(db, dsadb)
     run_types(db)
     run_json(db, rng, max(steps // 2, 50))
     # The session's language: SQL reads the same tables; cached statements
@@ -861,6 +986,7 @@ def main():
         db.execute("SET language = cql")
         db = run_schema(db, live, dsadb)
         db.close()
+        write_times_persist(dsadb, directory)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
     print("cql: %d checks passed" % CHECKS[0])

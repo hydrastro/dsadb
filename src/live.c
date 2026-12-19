@@ -594,6 +594,9 @@ db_status_t db_vacuum(db_t *db)
     if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
     /* Prepared transactions keep slot positions in their segments. */
     if (db_prepared_count(db)) return db_fail_state(db, "55000", DB_STATE, 0, "VACUUM waits for the prepared transactions to end");
+    /* The cells and rows whose TTL has run out (write_times.c). */
+    status = db_write_times_purge(db);
+    if (status != DB_OK) return status;
     if (db->live != NULL) {
         status = write_live(db, 1, db->live_index);
         if (status != DB_OK) return status;

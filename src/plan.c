@@ -47,7 +47,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
     /* Expanded unqualified stars already carry a bound slot and type. */
     if (!expr->name) return DB_OK;
     /* An index's hidden column: the engine's own statements only. */
-    if (expr->name[0] == '.' && !s->db->internal_auth)
+    if (expr->name[0] == '.' && !s->db->internal_auth && !db_system_column_name(expr->name))
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
     if (expr->period_part) {
         found = find_period(s, expr, 1);
@@ -1142,7 +1142,8 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         memset(assigned, 0, sizeof(assigned));
         for (a = stmt->upsert; a; a = a->next) {
             for (a->dst = 0; a->dst < width && strcmp(columns[a->dst].name,a->target); a->dst++) {}
-            if (a->dst == width || (db_hidden_column(&columns[a->dst]) && !stmt->db->internal_auth))
+            if (a->dst == width || (db_hidden_column(&columns[a->dst]) && !stmt->db->internal_auth &&
+                                    !db_system_column_name(columns[a->dst].name)))
                 return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown upsert column");
             if (assigned[a->dst])
                 return db_fail(stmt->db, DB_CONSTRAINT, 0, "duplicate upsert target");
@@ -1190,7 +1191,8 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         target = (db_target_t *)ds_vec_at(&stmt->targets, i);
         for (j = 0; j < width; j++)
             if (strcmp(columns[j].name, target->name) == 0) break;
-        if (j == width || (db_hidden_column(&columns[j]) && !stmt->db->internal_auth))
+        if (j == width || (db_hidden_column(&columns[j]) && !stmt->db->internal_auth &&
+                           !db_system_column_name(columns[j].name)))
             return db_fail(stmt->db, DB_NOT_FOUND, target->offset, "unknown target column");
         if (assigned[j])
             return db_fail(stmt->db, DB_CONSTRAINT, target->offset, "duplicate target column");
@@ -5662,9 +5664,12 @@ static db_status_t compile_merge(db_stmt_t *s)
         memset(seen, 0, sizeof(seen));
         for (j = 0; j < c->count; j++) {
             if (c->named) {
-                for (k = 0; k < width; k++)
-                    if (!db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, k)) &&
-                        !strcmp(((db_column_t *)ds_vec_at(&s->table->columns, k))->name, c->names[j])) break;
+                for (k = 0; k < width; k++) {
+                    const db_column_t *column;
+                    column = (const db_column_t *)ds_vec_at(&s->table->columns, k);
+                    if ((!db_hidden_column(column) || db_system_column_name(column->name)) &&
+                        !strcmp(column->name, c->names[j])) break;
+                }
                 if (k == width) return db_fail(s->db, DB_NOT_FOUND, c->offset, "unknown target column");
             } else {
                 size_t n;

@@ -2080,8 +2080,8 @@ struct db {
      * store's replay met, to know which prepared files were committed. */
     ds_vec_t prepared_xacts, prepared_markers;
     int prepared_ready;
-    long max_prepared;
     int notifies_pending;           /* db_set_notifies_pending: the session queued NOTIFYs. */
+    long max_prepared;
     unsigned long statement_serial; /* Top-level statements run: parallel marks hold within one. */
     int logical_publications;       /* A publication exists: commits write their changes in logical form. */
     unsigned long subscriptions_serial; /* Bumped by subscription statements: the server looks again. */
@@ -2100,6 +2100,9 @@ struct db {
     unsigned long cql_ticks_hi, cql_ticks_lo;
     unsigned char cql_uuid_rest[8];
     int cql_uuid_ready;
+    /* cql_write_time(): the client's timestamp for the statement running,
+     * in microseconds, when cql_write_set (CQL's protocol gives it). */
+    unsigned long cql_write_hi, cql_write_lo;
     /* The CQL statement last compiled (cql.c): what db_cql_info gives of
      * it, by DB_CQL_*, for CQL's protocol; NULL for what it had none of. */
     char *cql_info[4];
@@ -2234,14 +2237,15 @@ struct db {
     void *progress_user;
     size_t progress_interval, progress_remaining;
     int matview_writes;            /* A materialized view's own statements are running. */
+    int cql_write_set;             /* cql_write_hi and cql_write_lo hold the client's timestamp. */
     struct db_ivm *ivm;            /* Incremental views, as their tables' changes need them. */
     struct db_table *ivm_hidden;   /* Their hidden table, looked up once per ddl_serial... */
     unsigned long ivm_hidden_serial; /* ...this one plus one. */
     struct db_ivm_shadows *ivm_shadows; /* Tables bound to their changed rows while preparing. */
     unsigned long random_state[4];  /* RANDOM() and UUIDs: xoshiro128**, 32-bit words. */
-    int random_seeded;
     size_t sort_memory;
     char *temp_directory;
+    int random_seeded;
     db_status_t allocation_error;
     db_error_t error;
 };
@@ -2520,10 +2524,12 @@ struct db_stmt {
     int or_replace;                /* CREATE OR REPLACE VIEW */
     int storage_policy;            /* WITH (storage = ...) or SET: DB_STORAGE_* + 1; 0 none. */
     int ledger;                    /* WITH (ledger = ...) or SET: 1 on, 2 off; 0 none. */
+    int write_times;               /* WITH (write_times = ...) or SET: 1 on, 2 off; 0 none. */
     unsigned long ledger_id;       /* WITH (ledger_id = n): the ledger table's number, as dumps keep it. */
     char *partition_key_text;      /* WITH (partition_key = '...'): key_layout.c reads it. */
     char *clustering_order_text;   /* WITH (clustering_order = '...'). */
     int owner_change;              /* ALTER SCHEMA ... OWNER TO: its entry replaced. */
+    int default_ttl;               /* WITH (default_time_to_live = n) or SET: n + 1; 0 none. */
     char **conflict_columns;       /* ON CONFLICT (columns) */
     size_t conflict_count;
     size_t conflict_unique;        /* 0: the INTEGER primary key; else the UNIQUE map at index - 1 */
@@ -2956,6 +2962,9 @@ db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
  * SELECT *, INSERT without a column list, information_schema, SHOW
  * CREATE TABLE and dumps leave it out. */
 #define db_hidden_column(col) ((col)->name[0] == '.')
+/* The system columns of a table that keeps write times (write_times.c):
+ * hidden, but any statement may name them. */
+#define db_system_column_name(name) (!strcmp((name), ".cql") || !strcmp((name), ".ttl"))
 
 /* Incremental materialized views (incremental.c): kept by every
  * statement that changes the tables they read. */
@@ -3474,6 +3483,15 @@ db_status_t db_key_layout_follow(db_stmt_t *s);
 /* Ledger tables (ledger.c): tamper-evident tables that take inserts only. */
 int db_ledger_present(db_t *db);
 int db_is_ledger(db_t *db, db_table_t *t);
+/* write_times.c: CQL's write times and TTLs on a table. */
+unsigned long db_cell_id(const char *name);
+int db_write_times_columns(const db_table_t *t, size_t *times, size_t *ttl);
+long db_default_ttl(db_t *db, const db_table_t *t);
+db_status_t db_write_times_set(db_stmt_t *s, db_table_t *t);
+int db_write_times_need(db_stmt_t *s);
+db_status_t db_write_times_follow(db_stmt_t *s);
+db_status_t db_write_times_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
+db_status_t db_write_times_purge(db_t *db);
 int db_ledger_need(db_stmt_t *s);
 db_status_t db_ledger_follow(db_stmt_t *s);
 db_status_t db_ledger_set(db_t *db, db_table_t *t, int on);

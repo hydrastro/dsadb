@@ -101,8 +101,9 @@ These match Cassandra:
   Cassandra 4's server does: names, or the statements that make the
   objects again, which cqlsh prints.
 
-These differ from Cassandra, because a dsadb row is not a set of
-timestamped cells:
+These differ from Cassandra, because a dsadb row keeps one write time
+per cell, not a set of timestamped cells
+([write times and TTLs](#write-times-and-ttls) has the rest):
 
 - A row an `UPDATE` made stays when its cells are later set to null.
 - Two statements of one `BATCH` that touch the same row apply in
@@ -113,16 +114,61 @@ timestamped cells:
 - Writes go through dsadb's transactions, so they are isolated.
   `SERIAL` and `LOCAL_SERIAL` consistency levels do not apply here.
 
-Not supported, with an error that says so: TTLs (`USING TTL` other than
-0, `default_time_to_live`), `USING TIMESTAMP`, static columns, tuples,
+Not supported, with an error that says so: static columns, tuples,
 user types, durations, vectors, `frozen` collections nested in
 collections, indexes on collections, materialized views, user-defined
 functions and aggregates, roles, `SELECT JSON` of the system tables,
-and `WRITETIME` and `TTL`. Bind markers in a `BEGIN BATCH` text are the
+`MAXWRITETIME`, and a bind marker for a `BATCH`'s own timestamp.
+Bind markers in a `BEGIN BATCH` text are the
 batch's parameters, in order, as in a protocol `BATCH`. A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
 infinities. A `decimal` keeps 38 digits, 18 of them after the point; a
 `time` keeps microseconds.
+
+### Write times and TTLs
+
+Every cell a CQL write touches carries its write time, in microseconds,
+and may carry a TTL. The later write of a cell wins, whichever arrives
+first, as Cassandra resolves them:
+
+```sql
+INSERT INTO sessions (id, data) VALUES (?, ?) USING TTL 86400;
+UPDATE sessions USING TTL 3600 AND TIMESTAMP 1766140800000000 SET data = ? WHERE id = ?;
+SELECT data, writetime(data), ttl(data) FROM sessions WHERE id = ?;
+DELETE data FROM sessions USING TIMESTAMP 1766140800000001 WHERE id = ?;
+BEGIN BATCH USING TIMESTAMP 1766140800000002 ... APPLY BATCH;
+CREATE TABLE cache (k text PRIMARY KEY, v blob) WITH default_time_to_live = 600;
+```
+
+- **Times.** A write's time is its `USING TIMESTAMP`, else its batch's,
+  else the timestamp the driver sends with the statement (Cassandra's
+  drivers send one by default), else the server's clock. A write older
+  than a cell's last write leaves that cell alone. `writetime(col)` is a
+  cell's time and `ttl(col)` the seconds its TTL has left; both are null
+  for a null cell.
+- **Expiry.** A cell whose TTL has run out reads as null, in results,
+  conditions, filters and the current values that collection and
+  `IF` updates read. A row whose marker (an `INSERT`'s) and cells have
+  all expired is gone: `INSERT ... IF NOT EXISTS` writes over it.
+  `USING TTL 0` writes without one; `default_time_to_live` is the TTL of
+  the writes that give none, and `ALTER TABLE ... WITH
+  default_time_to_live = n` changes it.
+- **Deletions at a time.** `DELETE ... USING TIMESTAMP t` deletes the
+  cells written at or before `t`; a row with nothing written after `t`
+  goes.
+- **Where the times are kept.** A CQL table keeps them in two hidden
+  system columns, `.cql` and `.ttl`, which SQL can name. The table is a
+  SQL table `WITH (write_times = on[, default_time_to_live = n])`, as
+  `SHOW CREATE TABLE` and dumps write it. SQL statements read and write
+  the stored values: an expired cell stays until `VACUUM` removes it,
+  and rows and cells a SQL statement writes carry no time. Tables made
+  by SQL without `write_times` take no `USING TTL` or `USING TIMESTAMP`.
+- **Differences.** A collection is one cell: elements added with a TTL
+  keep the whole collection as long as the longer of its TTLs, and a
+  collection set or deleted at an older time than its last write stays
+  as it is. A deletion leaves no tombstone once its row is gone, so a
+  later write with an older time is not shadowed; `VACUUM` forgets the
+  times of deleted and expired cells the same way.
 
 ### JSON
 

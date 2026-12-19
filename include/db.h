@@ -655,6 +655,10 @@ size_t db_parameter_count(const db_stmt_t *stmt);
 #define DB_CQL_MARKER_NAMES 2
 #define DB_CQL_TABLE 3
 const char *db_cql_info(const db_stmt_t *stmt, int what);
+/* The client's timestamp for the CQL writes that run next, in
+ * microseconds since 1970 as two 32-bit halves (CQL's protocol sends it);
+ * set 0 to write at the clock's time again. */
+void db_cql_write_time(db_t *db, int set, unsigned long high, unsigned long low);
 size_t db_column_count(const db_stmt_t *stmt);
 const char *db_column_name(const db_stmt_t *stmt, size_t column);
 /* The type db_next's vector for the column will have; DB_NULL when no
