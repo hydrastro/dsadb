@@ -1596,6 +1596,127 @@ static void put_number(char *out, double x)
     else sprintf(out, "%.0f", x + 0.5 >= 1 || x == 0 ? x : 1.0);
 }
 
+/* ---- index advice ------------------------------------------------------- */
+
+int db_advice_indexed(const db_table_t *t, size_t column)
+{
+    size_t i;
+    if (t->primary == column) return 1;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->count >= 1 && u->columns[0] == column && !u->overlaps) return 1;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++) {
+        const db_index_t *x;
+        x = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (x->count >= 1 && x->columns[0] == column &&
+            (x->options.method == DB_METHOD_BTREE || x->options.method == DB_METHOD_HASH))
+            return 1;
+    }
+    return 0;
+}
+
+void db_advice_free(db_t *db)
+{
+    size_t i;
+    for (i = 0; i < db->advice_count; i++) {
+        db_free(db, db->advice[i].table);
+        db_free(db, db->advice[i].column);
+    }
+    db_free(db, db->advice);
+    db->advice = NULL;
+    db->advice_count = db->advice_room = 0;
+}
+
+static void advise(db_t *db, const char *table, const char *column, int kind, double read, double kept,
+                   double probes)
+{
+    db_advice_t *a;
+    size_t i;
+    for (i = 0; i < db->advice_count; i++) {
+        a = &db->advice[i];
+        if (a->kind == kind && !strcmp(a->table, table) && !strcmp(a->column, column)) break;
+    }
+    if (i == db->advice_count) {
+        if (db->advice_count == DB_ADVICE_LIMIT) return;
+        if (db->advice_count == db->advice_room) {
+            db_advice_t *grown;
+            size_t room;
+            room = db->advice_room ? db->advice_room * 2 : 8;
+            grown = (db_advice_t *)db_alloc(db, room * sizeof(*grown));
+            if (!grown) return;
+            if (db->advice_count) memcpy(grown, db->advice, db->advice_count * sizeof(*grown));
+            db_free(db, db->advice);
+            db->advice = grown;
+            db->advice_room = room;
+        }
+        a = &db->advice[i];
+        memset(a, 0, sizeof(*a));
+        a->table = db_copy(db, table, strlen(table));
+        a->column = db_copy(db, column, strlen(column));
+        if (!a->table || !a->column) {
+            db_free(db, a->table);
+            db_free(db, a->column);
+            return;
+        }
+        a->kind = kind;
+        db->advice_count++;
+    }
+    a->scans++;
+    a->read += read;
+    a->kept += kept;
+    a->probes += probes;
+    a->last = db_wall_seconds();
+}
+
+/* A scan of the statement's own table just ran: its conditions on one
+ * column that an index leading with the column would have driven, noted
+ * with the rows the scan read and those each condition keeps. */
+void db_advice_note(db_stmt_t *s)
+{
+    reorder_t *r;
+    size_t k, column, count;
+    db_t *db;
+    db = s->db;
+    if (!s->table || !s->table_name || s->left_derived || s->series || s->info || s->table->disk ||
+        s->rows_before < DB_ADVICE_MIN_ROWS)
+        return;
+    r = (reorder_t *)db_calloc(db, 1, sizeof(*r));
+    if (!r) {
+        db_clear_error(db);
+        return;
+    }
+    r->s = s;
+    r->db = db;
+    if (!take_item(r, s->table_name, s->alias, 0)) goto done;
+    r->n = 1;
+    r->items[0].rows = s->rows_before;     /* The rows the scan read, as it started. */
+    r->items[0].stats = db_table_statistics(db, r->items[0].table);
+    if (split(r, s->where, 0, 0) < 0) goto done;
+    for (k = 0; k < r->count; k++) {
+        conjunct_t *c;
+        c = &r->conj[k];
+        r->beyond = 0;
+        if (expr_mask(r, c->expr, &c->mask, 0, 0) < 0 || r->beyond) c->mask = 0;
+    }
+    weigh(r);
+    for (k = 0; k < r->count; k++) {
+        const db_column_t *col;
+        int how;
+        if (r->conj[k].mask != 1) continue;
+        how = drives(r, 0, r->conj[k].expr, &column, &count);
+        if (!how || db_advice_indexed(s->table, column)) continue;
+        col = (const db_column_t *)ds_vec_at(&s->table->columns, column);
+        if (db_hidden_column((db_column_t *)col)) continue;
+        advise(db, s->table->name, col->name, r->conj[k].expr->op == OP_LIKE ? 'l' : how, r->items[0].rows,
+               r->items[0].rows * r->conj[k].selectivity, (double)count);
+    }
+done:
+    db_free(db, r);
+    db_clear_error(db);
+}
+
 /* EXPLAIN (COSTS): for each base table the plan reads, the engine that
  * reads it (as dsadb_engines names it), its rows, the rows its own
  * conditions keep (by ANALYZE's statistics, or the planner's defaults

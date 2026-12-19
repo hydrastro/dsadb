@@ -61,7 +61,7 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 47, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 48, "SHOW ALL rows")
     check(show(db, "language"), "sql", "statements are SQL by default")
     check(show(db, "mdx_column_names"), "caption", "MDX names columns by captions by default")
     check(show(db, "mdx_crossjoin_pruning"), "1024", "MDX prunes NON EMPTY crossjoins from 1024 tuples")

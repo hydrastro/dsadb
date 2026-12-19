@@ -339,6 +339,7 @@ db_status_t db_close(db_t *db)
     db_free(db, db->session_user);
     db_free(db, db->login_user);
     db_query_stats_free(db);
+    db_advice_free(db);
     db_free(db, db->session_role);
     db_auth_destroy(db);
     ds_vec_destroy(&db->savepoints);
@@ -8829,6 +8830,7 @@ static void count_reads(db_stmt_t *stmt)
             t->stat_scans++;
             t->stat_scanned += ds_vec_size(&t->rows) - t->holes;
             t->stat_last_scan = now;
+            if (stmt->where && stmt->db->settings[DB_SETTING_INDEX_ADVICE]) db_advice_note(stmt);
         }
     }
     for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
@@ -9081,6 +9083,8 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
         if (implicit) db->isolation = 3;
     }
     mark = ds_vec_size(&db->journal);
+    if (stmt->table && !stmt->table->info)
+        stmt->rows_before = (double)(ds_vec_size(&stmt->table->rows) - stmt->table->holes);
     if (!stmt->db->execute_depth) stmt->db->statement_serial++;
     stmt->db->execute_depth++;
     if (stmt->kind == ST_ROLLBACK || stmt->kind == ST_ROLLBACK_TO) {

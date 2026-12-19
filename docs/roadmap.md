@@ -272,8 +272,6 @@ indexes need their own transaction, recovery and policy contract.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.
-- **Index advice (X02).** A view suggesting indexes from the scans it has
-  seen and how many rows they kept. Nothing is created automatically.
 - **Arrow export (N03).** Result batches through Arrow's C data
   interface, which pandas, polars and DuckDB read directly.
 

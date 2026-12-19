@@ -732,6 +732,11 @@ static const db_info_field_t dsadb_cubes_fields[] = {
     {"cube_name", T}, {"owner", T}, {"fact_table", T}, {"dimensions", T}, {"hierarchies", T}, {"levels", T},
     {"measures", T}, {"definition", T}
 };
+/* Indexes the scans it has seen would have used (analyze.c). */
+static const db_info_field_t dsadb_index_advice_fields[] = {
+    {"schemaname", T}, {"relname", T}, {"column_name", T}, {"condition", T}, {"scans", L}, {"rows_read", L},
+    {"rows_kept", L}, {"saving", L}, {"last_scan", DB_TIMESTAMP_TZ}, {"suggestion", T}
+};
 /* The engines behind the planner and their costs (engine.c). */
 static const db_info_field_t dsadb_engines_fields[] = {
     {"engine", T}, {"model", T}, {"answers", T}, {"cost", T}, {"in_build", B}
@@ -839,6 +844,7 @@ static const struct {
     R("dsadb_storage", INFO_DSADB_STORAGE, dsadb_storage_fields),
     R("dsadb_engines", INFO_DSADB_ENGINES, dsadb_engines_fields),
     R("dsadb_cubes", INFO_DSADB_CUBES, dsadb_cubes_fields),
+    R("dsadb_index_advice", INFO_DSADB_INDEX_ADVICE, dsadb_index_advice_fields),
     R("pg_stats", INFO_PG_STATS, pg_stats_fields),
     R("pg_stat_database", INFO_PG_STAT_DATABASE, pg_stat_database_fields),
     R("pg_stat_database_conflicts", INFO_PG_STAT_DATABASE_CONFLICTS, pg_stat_database_conflicts_fields),
@@ -1694,6 +1700,87 @@ static db_status_t logical_rows(db_t *db, db_table_t *view)
     return status != DB_OK ? status : w.status;
 }
 
+/* A name as SQL reads it back: in double quotes unless it is a plain
+ * lower-case identifier. */
+static size_t put_name(char *out, const char *name)
+{
+    size_t i, n;
+    int plain;
+    plain = name[0] >= 'a' && name[0] <= 'z';
+    for (i = 0; name[i]; i++)
+        if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_')) plain = 0;
+    if (plain) {
+        strcpy(out, name);
+        return i;
+    }
+    n = 0;
+    out[n++] = '"';
+    for (i = 0; name[i]; i++) {
+        if (name[i] == '"') out[n++] = '"';
+        out[n++] = name[i];
+    }
+    out[n++] = '"';
+    out[n] = '\0';
+    return n;
+}
+
+/* dsadb_index_advice: each noted column of a table that still exists,
+ * whose column still does and that no key or index leads with yet; the
+ * saving is the scans' cost against probing an index for the rows kept,
+ * in the engines' units (dsadb_engines). */
+static db_status_t advice_rows(db_t *db, db_table_t *view)
+{
+    static const char *const kinds[] = {"equality", "in list", "range", "prefix"};
+    db_status_t status;
+    size_t i;
+    status = DB_OK;
+    for (i = 0; i < db->advice_count && status == DB_OK; i++) {
+        const db_advice_t *a;
+        db_table_t **found;
+        const db_table_t *t;
+        db_value_t v[10];
+        char schema[64], *suggestion;
+        const char *bare;
+        size_t c, n;
+        a = &db->advice[i];
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &a->table);
+        if (!found) continue;
+        t = *found;
+        for (c = 0; c < ds_vec_size((ds_vec_t *)&t->columns); c++)
+            if (!strcmp(((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, c))->name, a->column)) break;
+        if (c == ds_vec_size((ds_vec_t *)&t->columns) || db_advice_indexed(t, c)) continue;
+        nulls(v, 10);
+        v[0] = schema_text(t->name, schema);
+        bare = db_bare_name(t->name);
+        v[1] = text(bare);
+        v[2] = text(a->column);
+        v[3] = text(kinds[a->kind == 'e' ? 0 : a->kind == 'i' ? 1 : a->kind == 'r' ? 2 : 3]);
+        v[4] = counter((double)a->scans);
+        v[5] = counter(a->read);
+        v[6] = counter(a->kept);
+        v[7] = counter(a->read * (double)db_cost_row(db) -
+                       (a->probes * (double)db_cost_probe(db) + a->kept * (double)db_cost_row(db)));
+        v[8] = stamp(a->last);
+        n = 2 * (v[0].u.basic.text.size + strlen(bare) + strlen(a->column)) + 48;
+        suggestion = (char *)db_alloc(db, n);
+        if (!suggestion) return db_alloc_error(db);
+        strcpy(suggestion, "CREATE INDEX ON ");
+        n = strlen(suggestion);
+        n += put_name(suggestion + n, v[0].u.basic.text.data);
+        suggestion[n++] = '.';
+        n += put_name(suggestion + n, bare);
+        suggestion[n++] = ' ';
+        suggestion[n++] = '(';
+        n += put_name(suggestion + n, a->column);
+        suggestion[n++] = ')';
+        suggestion[n] = '\0';
+        v[9] = text(suggestion);
+        status = db_info_append(db, view, v);
+        db_free(db, suggestion);
+    }
+    return status;
+}
+
 static db_status_t monitor_rows(db_t *db, db_table_t *view)
 {
     db_value_t v[28];
@@ -1919,6 +2006,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     switch (view->info) {
     case INFO_DSADB_CUBES:
         return db_cube_rows(db, view);
+    case INFO_DSADB_INDEX_ADVICE:
+        return advice_rows(db, view);
     case INFO_DSADB_BUFFER_POOL: {
         db_heap_stats_t heap;
         db_value_t cells[18];

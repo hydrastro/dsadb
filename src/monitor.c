@@ -201,7 +201,9 @@ void db_stat_reset(db_t *db, int shared, struct db_table *table)
         db_archive_reset_stats(db);
         return;
     }
-    /* pg_stat_reset: the database's counters and its tables'. */
+    /* pg_stat_reset: the database's counters and its tables', and the
+     * index advice they gave. */
+    db_advice_free(db);
     db->stat_commits = db->stat_rollbacks = db->stat_deadlocks = db->stat_conflicts = 0;
     db->stat_temp_files = db->stat_sessions = db->stat_sessions_killed = 0;
     db->stat_sessions_fatal = db->stat_sessions_abandoned = 0;

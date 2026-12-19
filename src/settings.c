@@ -93,6 +93,9 @@
 #ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
 #define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
 #endif
+#ifndef DSADB_DEFAULT_INDEX_ADVICE
+#define DSADB_DEFAULT_INDEX_ADVICE 1
+#endif
 #ifndef DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING
 #define DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING 1024
 #endif
@@ -356,7 +359,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "unique (its tuple's unique names, as MDX writes the tuple)", NULL },
     { "mdx_crossjoin_pruning", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING,
       "the size from which a NON EMPTY axis's crossjoin first reads, in one SQL query, which of its tuples have "
-      "facts, and keeps only those; 0 never does", NULL }
+      "facts, and keeps only those; 0 never does", NULL },
+    { "index_advice", SETTING_BOOL, 0, 1, DSADB_DEFAULT_INDEX_ADVICE,
+      "on notes each scan of a table whose condition on a column an index could have read, for "
+      "dsadb_index_advice; nothing is created", NULL }
 };
 
 static int spec_kind(int kind)
@@ -467,7 +473,8 @@ const char *db_setting_category(int which)
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:
     case DB_SETTING_MDX_COLUMN_NAMES: case DB_SETTING_MDX_CROSSJOIN_PRUNING:
         return "Client Connection Defaults / Statement Behavior";
-    case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
+    case DB_SETTING_TRACK_STATEMENTS: case DB_SETTING_INDEX_ADVICE:
+        return "Statistics / Cumulative Query and Index Statistics";
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";

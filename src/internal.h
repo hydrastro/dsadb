@@ -481,9 +481,27 @@ typedef enum db_info_kind {
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
     INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES,
-    INFO_DSADB_CUBES               /* The cubes MDX reads (cube.c). */
+    INFO_DSADB_CUBES,              /* The cubes MDX reads (cube.c). */
+    INFO_DSADB_INDEX_ADVICE        /* Indexes the scans seen would have used (analyze.c). */
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
+/* analyze.c: index advice. A scan of a table whose own condition on a
+ * column no key or index leads with could have read an index instead:
+ * how often, the rows it read and those the condition kept (estimated
+ * as EXPLAIN (COSTS) does). In memory, kept by names; pg_stat_reset()
+ * clears it. */
+typedef struct db_advice {
+    char *table, *column;          /* Owned. */
+    int kind;                      /* 'e' equality, 'i' IN list, 'r' range, 'l' LIKE prefix. */
+    unsigned long scans;
+    double read, kept, probes, last;   /* Probes an index would make: an IN list's values. */
+} db_advice_t;
+#define DB_ADVICE_MIN_ROWS 1000
+#define DB_ADVICE_LIMIT 1024
+void db_advice_note(db_stmt_t *s);
+void db_advice_free(db_t *db);
+/* Whether a key or an index of the table leads with the column. */
+int db_advice_indexed(const struct db_table *t, size_t column);
 /* monitor.c: the counters' clock and hooks. */
 double db_wall_seconds(void);
 void db_stat_transaction_end(db_t *db, int committed);
@@ -1886,6 +1904,7 @@ enum {
     DB_SETTING_LANGUAGE,
     DB_SETTING_MDX_COLUMN_NAMES,
     DB_SETTING_MDX_CROSSJOIN_PRUNING,
+    DB_SETTING_INDEX_ADVICE,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2092,6 +2111,8 @@ struct db {
     char *login_user;               /* db_session_login's user; NULL: none (embedded). */
     /* pg_stat_statements: entries, and an index of them by hash (stats.c). */
     db_query_stats_t *query_stats;
+    db_advice_t *advice;           /* Index advice (analyze.c). */
+    size_t advice_count, advice_room;
     size_t query_stats_count, query_stats_capacity;
     size_t *query_stats_index;
     size_t query_stats_slots;
@@ -2804,6 +2825,7 @@ struct db_stmt {
     const char *drop_verb;
     int explain_only;
     int explain_costs;             /* EXPLAIN (COSTS): db_plan_costs after the plan. */
+    double rows_before;            /* Its table's live rows as it started (index advice). */
     /* db_comment_need's answers, asked before the statement ran: whether
      * its storage policy and its key layout follow it (CREATE ... IF NOT
      * EXISTS of a table that is there changes neither). */

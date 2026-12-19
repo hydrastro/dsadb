@@ -316,6 +316,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/cross_model.py $(abspath $(PYTHON_MODULE)) 2
 	$(PYTHON) tests/history_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/explain_costs.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/index_advice.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/unique_join.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/key_layout.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/cql.py $(abspath $(PYTHON_MODULE))

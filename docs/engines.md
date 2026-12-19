@@ -108,6 +108,38 @@ answers only equality` or `a unique key answers only equality` for a
 range; and `no condition on its first column` (or `no join key`) for an
 index beside other conditions.
 
+## Index advice
+
+`dsadb_index_advice` lists the indexes the scans it has seen would have
+used, and never makes one:
+
+```sql
+SELECT column_name, condition, scans, rows_read, rows_kept, saving, suggestion
+FROM dsadb_index_advice ORDER BY saving DESC;
+```
+
+```
+ column_name | condition | scans | rows_read | rows_kept | saving | suggestion
+ g           | equality  |    40 |    160000 |      4000 |  15344000 | CREATE INDEX ON public.big (g)
+ h           | range     |    12 |     48000 |      2400 |   4483200 | CREATE INDEX ON public.big (h)
+```
+
+Each time a statement (`SELECT`, `UPDATE` or `DELETE`) scans its table,
+each of the table's own conditions on one column that an index leading
+with the column would have driven (an equality, an `IN` list, a range
+or `BETWEEN`, a `LIKE` prefix) is noted with the rows the scan read and
+the rows the condition keeps, estimated as `EXPLAIN (COSTS)` estimates
+them. The saving is the scans' cost less what the index would have
+cost: its probes (one per `IN` value) and the rows kept, in the
+engines' units. A column a key or an index leads with is left out, so
+creating the index takes its advice out of the view; tables below 1,000
+rows, a joined table's conditions and conditions no index could drive
+(`g + h = 3`, `LIKE '%x'`, an `OR`) are not noted. The notes are in
+memory, kept by table and column name; `pg_stat_reset()` clears them
+and `SET index_advice = off` (or `-DDSADB_DEFAULT_INDEX_ADVICE=0`) stops
+them. `tests/index_advice.py` checks the advice against a model of
+random statements.
+
 ## Where this goes
 
 This registry is the first layer of an operator IR: plans as trees of
