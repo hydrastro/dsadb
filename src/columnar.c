@@ -699,6 +699,7 @@ typedef struct term {
     int type;                      /* The column's, which the key is of. */
     const db_value_t *text;        /* DB_TEXT: the constant, keyed once the dictionary is. */
     unsigned char *accept;         /* DB_TEXT ordered: by code, whether the string passes. */
+    int nulls;                     /* 1: IS NULL, 2: IS NOT NULL; 0: a comparison. */
     long modulo;                   /* 0: the column itself. */
     int op;                        /* OP_EQ .. OP_GE */
     long value;
@@ -817,6 +818,7 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             } else if (!constant_key(b->constant, a->type, &b->value))
                 return 0;
             terms[used].accept = NULL;
+            terms[used].nulls = 0;
             terms[used].column = a->column;
             terms[used].type = a->type;
             terms[used].modulo = a->kind == 2 ? a->modulo : 0;
@@ -839,6 +841,7 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             if ((x->kind != 0 && x->kind != 2) || lo->kind != 1 || hi->kind != 1) return 0;
             terms[used].text = terms[used + 1].text = NULL;
             terms[used].accept = terms[used + 1].accept = NULL;
+            terms[used].nulls = terms[used + 1].nulls = 0;
             if (x->type == DB_TEXT) {
                 const db_value_t *c[2];
                 size_t k;
@@ -871,6 +874,26 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             top -= 2;
             break;
         }
+        case OP_IS_NULL: case OP_IS_NOT_NULL: {
+            node_t *a;
+            if (top < 1 || used >= MAX_TERMS || emitted == MAX_OPS) return 0;
+            a = &stack[top - 1];
+            if (a->kind != 0) return 0;
+            memset(&terms[used], 0, sizeof(terms[used]));
+            terms[used].column = a->column;
+            terms[used].type = a->type;
+            terms[used].nulls = ins->op == OP_IS_NULL ? 1 : 2;
+            ops[emitted] = (int)used++;
+            a->kind = 3;
+            a->first = emitted++;
+            a->count = 1;
+            break;
+        }
+        case OP_NOT:
+            if (top < 1 || stack[top - 1].kind != 3 || emitted == MAX_OPS) return 0;
+            ops[emitted++] = -OP_NOT;
+            stack[top - 1].count++;
+            break;
         case OP_AND: case OP_OR:
             /* Conditions are made in order: two side by side are
              * contiguous in the program, which takes their operator. */
@@ -893,9 +916,11 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
 
 static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char *mask, size_t n);
 
-/* The WHERE's program over masks: one per pending operand, each the
- * rows for which it is TRUE (TRUE OR unknown is TRUE, FALSE OR unknown
- * is not, as WHERE reads them), into out. 0 without memory. */
+/* The WHERE's program over masks, in three-valued logic: each operand a
+ * pair, the rows for which it is TRUE and those for which it is FALSE
+ * (unknown: neither). AND: TRUE in both, FALSE in either; OR: TRUE in
+ * either, FALSE in both; NOT: the pair swapped. WHERE keeps the TRUE
+ * rows, into out. 0 without memory. */
 static int run_program(db_t *db, const term_t *terms, const int *ops, size_t count, const mirror_column_t *columns,
                        const unsigned char *live, unsigned char *out, size_t n)
 {
@@ -903,24 +928,53 @@ static int run_program(db_t *db, const term_t *terms, const int *ops, size_t cou
     size_t top, i, k, depth;
     depth = 0;
     for (i = 0, top = 0; i < count; i++) {
-        top = ops[i] >= 0 ? top + 1 : top - 1;
+        if (ops[i] >= 0) top++;
+        else if (-ops[i] != OP_NOT) top--;
         if (top > depth) depth = top;
     }
-    stack = (unsigned char *)db_alloc(db, (depth ? depth : 1) * (n ? n : 1));
+    stack = (unsigned char *)db_alloc(db, (depth ? depth : 1) * 2 * (n ? n : 1));
     if (!stack) return 0;
     top = 0;
     for (i = 0; i < count; i++) {
-        unsigned char *a, *b;
+        unsigned char *t, *f, *t2, *f2;
         if (ops[i] >= 0) {
-            a = stack + top++ * n;
-            memcpy(a, live, n);
-            apply_term(&terms[ops[i]], &columns[terms[ops[i]].column], a, n);
+            const term_t *term;
+            const unsigned char *valid;
+            term = &terms[ops[i]];
+            t = stack + top * 2 * n;
+            f = t + n;
+            top++;
+            memcpy(t, live, n);
+            apply_term(term, &columns[term->column], t, n);
+            valid = columns[term->column].valid;
+            for (k = 0; k < n; k++) f[k] = (unsigned char)(live[k] & (term->nulls ? 1 : valid[k]) & !t[k]);
             continue;
         }
-        a = stack + (top - 2) * n;
-        b = stack + (top - 1) * n;
-        if (-ops[i] == OP_AND) for (k = 0; k < n; k++) a[k] &= b[k];
-        else for (k = 0; k < n; k++) a[k] |= b[k];
+        t = stack + (top - 1) * 2 * n;
+        f = t + n;
+        if (-ops[i] == OP_NOT) {
+            for (k = 0; k < n; k++) {
+                unsigned char x;
+                x = t[k];
+                t[k] = f[k];
+                f[k] = x;
+            }
+            continue;
+        }
+        t2 = t;
+        f2 = f;
+        t = stack + (top - 2) * 2 * n;
+        f = t + n;
+        if (-ops[i] == OP_AND)
+            for (k = 0; k < n; k++) {
+                t[k] &= t2[k];
+                f[k] |= f2[k];
+            }
+        else
+            for (k = 0; k < n; k++) {
+                t[k] |= t2[k];
+                f[k] &= f2[k];
+            }
         top--;
     }
     memcpy(out, stack, n);
@@ -964,6 +1018,10 @@ static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char 
     ok = c->valid;
     k = t->value;
     m = t->modulo;
+    if (t->nulls) {
+        for (i = 0; i < n; i++) mask[i] &= (unsigned char)(t->nulls == 1 ? !ok[i] : ok[i]);
+        return;
+    }
     if (t->accept) {
         for (i = 0; i < n; i++) mask[i] &= (unsigned char)(ok[i] & t->accept[v[i]]);
         return;
@@ -1184,9 +1242,9 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
                                    text_hash(terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size));
     }
     any_or = 0;
-    for (i = 0; i < ops_count; i++) any_or |= ops[i] == -OP_OR;
+    for (i = 0; i < ops_count; i++) any_or |= ops[i] == -OP_OR || ops[i] == -OP_NOT;
     if (any_or) {
-        /* A disjunction: masks combined. */
+        /* OR or NOT: the three-valued program. */
         if (!run_program(s->db, terms, ops, ops_count, m->columns, m->live, m->mask, n)) {
             release_accepts(s->db, terms, terms_count);
             db_clear_error(s->db);

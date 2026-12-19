@@ -3,7 +3,8 @@
 
 Random tables of those types (and a TIMESTAMP WITH TIME ZONE, which the
 mirror leaves to rows), random writes, and random aggregates (COUNT,
-MIN, MAX, SUM, AVG) under random WHEREs of AND and OR, nested:
+MIN, MAX, SUM, AVG) under random WHEREs of AND, OR, NOT and IS [NOT]
+NULL, nested:
 comparisons and BETWEEN with
 literals and parameters of the column's type, INTEGER constants against
 DOUBLEs, and mixed types the mirror must refuse. Every query runs with
@@ -176,7 +177,12 @@ def term(rng):
 def condition(rng, depth):
     """Terms joined by AND and OR, nested in parentheses; parameters in
     the order they appear."""
+    if rng.random() < 0.12:
+        inner, params = condition(rng, depth + 1)
+        return "NOT (%s)" % inner, params
     if depth > 2 or rng.random() < 0.45:
+        if rng.random() < 0.15:
+            return "%s IS %sNULL" % (rng.choice(["x", "d", "ts", "t", "s", "g"]), rng.choice(["", "NOT "])), []
         return term(rng)
     parts = [condition(rng, depth + 1) for _ in range(rng.randint(2, 3))]
     joiner = rng.choice([" AND ", " OR "])

@@ -388,9 +388,11 @@ constant, and constants or parameters of the column's type (or INTEGERs
 against a DOUBLE), and `=`, `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`
 between a string column and strings (equality by code; an ordering by a
 table of the codes that pass, made once per query from the dictionary;
-a string no row holds matches nothing, at once), joined by AND
-and OR, nested (each term a mask of the rows for which it is TRUE; a
-conjunction narrows one mask, a disjunction combines them); `GROUP BY` one INTEGER column, such a
+a string no row holds matches nothing, at once), and `IS [NOT] NULL`,
+joined by AND, OR and NOT, nested (a conjunction narrows one mask of the
+rows for which each term is TRUE; with OR or NOT each operand is a pair
+of masks, TRUE and FALSE, combined as three-valued logic combines them);
+`GROUP BY` one INTEGER column, such a
 column modulo a constant, a DATE column or a string column, or two to
 four INTEGER, DATE or string columns (a row's slot combining each key's,
 with one slot per key for NULL), with HAVING, ORDER BY, LIMIT and
@@ -398,7 +400,7 @@ cursors over the groups. Groups come out in
 the order the row scan gives them even without ORDER BY: the mirror
 fills the scan's hash map in the scan's order, presizes it where the
 scan does, copies string keys as the scan does, and leaves the query to
-the scan when the keys' text would pass the sort budget. Anything else (joins, NOT, other
+the scan when the keys' text would pass the sort budget. Anything else (joins, other
 expressions, a DATE compared with a TIMESTAMP, an explicit COLLATE, DISTINCT or FILTER, tables of fewer than
 64 rows) runs on rows as before. The results are the same either
 way, the groups in the same order, and a SUM past the INTEGER range fails
