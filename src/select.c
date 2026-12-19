@@ -1642,6 +1642,51 @@ static db_status_t aggregate_step(db_stmt_t *s, db_aggregate_t *agg,
     return db_fold_value(s, agg, state, value);
 }
 
+/* state += value for two DECIMALs of one scale, a digit pair at a time
+ * in their own base-100 form: 0 when the sum needs more digits than a
+ * DECIMAL holds (db_apply decides then). */
+static int decimal_add(db_value_t *state, const db_value_t *value)
+{
+    db_number_t r;
+    const db_number_t *a, *b, *big, *small;
+    int i, carry, t;
+    a = &state->u.num;
+    b = &value->u.num;
+    if (a->scale != b->scale) return 0;
+    r = *a;
+    if (a->negative == b->negative) {
+        carry = 0;
+        for (i = 0; i < DB_PRECISION / 2; i++) {
+            t = a->pair[i] + b->pair[i] + carry;
+            carry = t >= 100;
+            r.pair[i] = (unsigned char)(carry ? t - 100 : t);
+        }
+        if (carry) return 0;
+        state->u.num = r;
+        return 1;
+    }
+    /* Opposite signs: the larger magnitude less the smaller, its sign. */
+    for (i = DB_PRECISION / 2 - 1; i >= 0 && a->pair[i] == b->pair[i]; i--) {}
+    if (i < 0) {
+        memset(&r, 0, sizeof(r));
+        r.scale = a->scale;
+        state->u.num = r;
+        return 1;
+    }
+    big = a->pair[i] > b->pair[i] ? a : b;
+    small = big == a ? b : a;
+    carry = 0;
+    for (i = 0; i < DB_PRECISION / 2; i++) {
+        t = big->pair[i] - small->pair[i] - carry;
+        carry = t < 0;
+        r.pair[i] = (unsigned char)(carry ? t + 100 : t);
+    }
+    r.negative = big->negative;
+    r.scale = a->scale;
+    state->u.num = r;
+    return 1;
+}
+
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value)
 {
     db_value_t sum;
@@ -1694,6 +1739,7 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         op = agg->kind == AGG_BIT_AND ? OP_BITAND : agg->kind == AGG_BIT_OR ? OP_BITOR : OP_BITXOR;
         db_bitwise(op, state, &value, state);
     } else if (agg->kind == AGG_SUM) {
+        if (state->type == DB_DECIMAL && value.type == DB_DECIMAL && decimal_add(state, &value)) return DB_OK;
         status = db_apply(s->db, OP_ADD, state, &value, 0, &sum);
         if (status != DB_OK) return status;
         *state = sum;
