@@ -48,6 +48,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Filters | `WHERE` after the patterns, any SQL condition over `v.property` |
 | Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
 | RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
+| `NEXT` | `RETURN ... NEXT` then another part (`MATCH`, `OPTIONAL MATCH`, `FILTER`, `LET`, `RETURN`): it reads what the part before returned, an element by its key and label, a value by its name |
 | Composite queries | queries joined by `UNION`, `EXCEPT` or `INTERSECT` (`DISTINCT` unless `ALL`) and `OTHERWISE` (the left side's rows, or the right side's when it has none), taken from the left |
 | Parameters | `?`, in the order they appear, and `$name` anywhere, one parameter however often named |
 | `EXPLAIN [ANALYZE]` | before the query |
@@ -75,6 +76,13 @@ privileges and row policies, and use the same plans (the `WHERE` key
 pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
 over a compressed sparse row).
 `EXPLAIN MATCH ...` shows that plan.
+
+A part after `NEXT` reads the part before as a derived table: its
+paths join it on the keys of the elements it returned (`MATCH (a:person)
+RETURN a NEXT MATCH (a)-[:knows]->(b) RETURN b.name`), a value it
+returned is read by name (`RETURN count(*) AS n NEXT RETURN n * 2`), and
+an element it returned keeps its row through an `OPTIONAL MATCH` after
+it. Each part may end in `NEXT` again.
 
 A path whose elements may take more than one label is a `UNION ALL` of a
 `GRAPH_TABLE` per assignment of labels that fits (32 at most): each arm
@@ -137,9 +145,9 @@ RETURN after it.
 
 ## Not yet
 
-`NEXT`, several paths in one `OPTIONAL MATCH`, path variables (`p =
-...`), several data-changing clauses in one statement, `SET` of labels
-or of whole property maps, and graph types. The two-language design keeps the
+Several paths in one `OPTIONAL MATCH`, path variables (`p = ...`),
+several data-changing clauses in one statement, a change after `NEXT`,
+`SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.
 

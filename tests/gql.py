@@ -148,6 +148,35 @@ def oracle(db, rng, people, cities, knows, lives):
     q = db.execute("MATCH (a:person) WHERE a.age > ? RETURN a.name ORDER BY a.name OFFSET ? LIMIT ?", (30, 1, 2))
     check(q, [(n,) for n, a in sorted(people.values()) if a > 30][1:3], 'parameters')
     labels(db, people, cities, knows, lives)
+    chained(db, people, cities, knows, lives)
+
+
+def chained(db, people, cities, knows, lives):
+    """NEXT: the part before's RETURN is the next part's input, an element
+    joined on its key, a value read by name."""
+    name = {i: n for i, (n, a) in people.items()}
+    age = {i: a for i, (n, a) in people.items()}
+    where = {w: c for w, c in lives.values()}
+    sorted_rows = lambda rows: sorted(rows, key=repr)
+    q = db.execute("MATCH (a:person) WHERE a.age > 40 RETURN a NEXT MATCH (a)-[:knows]->(b) RETURN a.name, b.name")
+    check(sorted_rows(q), sorted_rows([(name[a], name[b]) for a, b, s in knows.values() if age[a] > 40]),
+          'next: an element joined on its key')
+    q = db.execute("MATCH (a:person) RETURN a, a.age AS years NEXT MATCH (a)-[:lives]->(c) RETURN a.name, c.name, years")
+    check(sorted_rows(q), sorted_rows([(name[p], cities[c], age[p]) for p, c in where.items()]), 'next: a value')
+    check(db.execute("MATCH (a:person) RETURN count(*) AS n NEXT RETURN n * 2 AS twice"), [(2 * len(people),)],
+          'next after an aggregate')
+    q = db.execute("MATCH (a:person) RETURN a NEXT OPTIONAL MATCH (a)-[:lives]->(c) RETURN a.name, c.name")
+    check(sorted_rows(q), sorted_rows([(name[p], cities[where[p]] if p in where else None) for p in people]),
+          'next: OPTIONAL MATCH keeps the input')
+    q = db.execute("MATCH (a:person) RETURN a NEXT RETURN a.name, a")
+    check(sorted_rows(q), sorted_rows([(name[p], p) for p in people]), 'next: a property of the input alone')
+    q = db.execute("MATCH (a)-[:knows]->(b) RETURN b NEXT MATCH (b)-[:knows]->(c) RETURN b, c NEXT RETURN count(*)")
+    check(q, [(sum(1 for a, b, s in knows.values() for x, y, t in knows.values() if x == b),)], 'two NEXTs')
+    q = db.execute("MATCH (a:person) WHERE a.age > ? RETURN a NEXT FILTER a.age < ? RETURN a.name", (30, 50))
+    check(sorted_rows(q), sorted_rows([(name[p],) for p in people if 30 < age[p] < 50]), 'next: ? in each part')
+    q = db.execute("MATCH (a:person) RETURN a.name AS who, a.age AS years NEXT FILTER years > $min RETURN who",
+                   {'min': 40})
+    check(sorted_rows(q), sorted_rows([(name[p],) for p in people if age[p] > 40]), 'next: FILTER on a value')
 
 
 def labels(db, people, cities, knows, lives):
@@ -318,7 +347,9 @@ def basics():
         failure(db, "OPTIONAL MATCH (a:person) RETURN a", "follows a MATCH", 'optional first')
         failure(db, "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:lives]->(c) RETURN a",
                 "one path per OPTIONAL MATCH", 'two optional paths')
-        failure(db, "MATCH (a:person) RETURN a NEXT MATCH (b:city) RETURN b", "NEXT", 'next')
+        failure(db, "MATCH (a:person) NEXT MATCH (b:city) RETURN b", "NEXT follows a RETURN", 'next without RETURN')
+        failure(db, "MATCH (a:person) RETURN a NEXT MATCH (a) SET a.age = 1", "after NEXT", 'change after NEXT')
+        failure(db, "MATCH (a:person) RETURN a.age AS a NEXT MATCH (a:person) RETURN a", "value", 'value as element')
         failure(db, "MATCH (a:person) LET x = ? RETURN x", "literal in LET", 'parameter in LET', (1,))
         failure(db, "MATCH (a:person) LET a = 1 RETURN a", "already bound", 'LET over a variable')
         failure(db, "MATCH (a:person) RETURN a UNION MATCH (a:person) DELETE a", "not changes", 'change in a union')

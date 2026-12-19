@@ -27,7 +27,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | --- | --- | --- |
 | SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
-| Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and GQL's `NEXT` and path variables. No full SQL/PGQ or GQL conformance claim. |
+| Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and GQL's path variables. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
@@ -290,9 +290,9 @@ privileges and policies and ranks exactly.
   static columns, tuples and user types.
 - **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph),
   several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, `RETURN *`,
-  label expressions and composite queries (`UNION`, `EXCEPT`,
-  `INTERSECT`, `OTHERWISE`) run; `NEXT`, path variables and several
-  changes per statement remain.
+  label expressions, `NEXT` and composite queries (`UNION`, `EXCEPT`,
+  `INTERSECT`, `OTHERWISE`) run; path variables and several changes per
+  statement remain.
 - **A binary document codec (D01)**, versioned, beside the JSON text.
 
 ## Not planned

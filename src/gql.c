@@ -133,6 +133,14 @@ typedef struct out {
 
 #define GQL_CHANGES 32
 #define GQL_FRESH 32
+#define GQL_IMPORTS 32
+
+/* A name the part before NEXT returned: a value, or an element's key
+ * with the element's label. */
+typedef struct import {
+    char name[64], label[64];
+    int element, edge;
+} import_t;
 
 /* SET var.prop = value, REMOVE var.prop, DELETE var. */
 typedef struct change {
@@ -186,6 +194,12 @@ typedef struct gql {
     unsigned char arm_def[GQL_PATHS][GQL_ARMS][GQL_PATH_ELEMENTS];
     size_t narms[GQL_PATHS];
     int naming;                   /* 2 while an arm is written: a property its label lacks is NULL. */
+    /* After NEXT: the part before's SQL, read FROM as gql_n, and what it
+     * returned; then what this part returns, for a NEXT after it. */
+    char *input;
+    size_t input_params[64], ninput_param; /* Its ? tokens, noted again where it is written. */
+    import_t imports[GQL_IMPORTS], exports[GQL_IMPORTS];
+    size_t nimport, nexport;
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -386,24 +400,35 @@ static elem_t *find_var(gql_t *g, const char *var)
     return NULL;
 }
 
+/* The path a variable's properties are read from: its first one not
+ * an OPTIONAL MATCH's, else its first. */
+static size_t var_path(gql_t *g, const char *var)
+{
+    size_t i;
+    elem_t *e;
+    for (i = 0; i < g->nelem; i++)
+        if (!strcmp(g->elems[i].var, var) && !g->paths[g->elems[i].path].optional) return g->elems[i].path;
+    e = find_var(g, var);
+    return e ? e->path : 0;
+}
+
 /* The output column for a variable's property (key: its key column). */
 static db_status_t column_for(gql_t *g, const char *var, const char *name, int key, size_t *out)
 {
-    elem_t *e;
-    size_t i;
+    size_t i, p;
+    p = var_path(g, var);
     /* A variable's key is one column whatever its label's key is named. */
     for (i = 0; i < g->ncolumn; i++)
-        if (!strcmp(g->columns[i].var, var) && g->columns[i].key == key &&
+        if (!strcmp(g->columns[i].var, var) && g->columns[i].key == key && g->columns[i].path == p &&
             (key || !strcmp(g->columns[i].name, name))) {
             *out = i;
             return DB_OK;
         }
     if (g->ncolumn == GQL_COLUMNS) return db_fail(g->db, DB_LIMIT, 0, "too many GQL columns");
-    e = find_var(g, var);
     strcpy(g->columns[g->ncolumn].var, var);
     strcpy(g->columns[g->ncolumn].name, name);
     g->columns[g->ncolumn].key = key;
-    g->columns[g->ncolumn].path = e ? e->path : 0;
+    g->columns[g->ncolumn].path = p;
     *out = g->ncolumn++;
     return DB_OK;
 }
@@ -452,6 +477,14 @@ static void column_name(gql_t *g, out_t *o, size_t c)
     put(o, text);
 }
 
+static const import_t *find_import(const gql_t *g, const char *name)
+{
+    size_t i;
+    for (i = 0; i < g->nimport; i++)
+        if (!strcmp(g->imports[i].name, name)) return &g->imports[i];
+    return NULL;
+}
+
 static const let_t *find_let(const gql_t *g, const char *name)
 {
     size_t i;
@@ -480,6 +513,14 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
             status = put_expr(g, o, l->at, l->end);
             if (status != DB_OK) return status;
             put(o, ")");
+            continue;
+        }
+        if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            !find_var(g, var) && !find_let(g, var) && find_import(g, var) && !(t > from && is_punct(g, t - 1, ".")) &&
+            !(t + 1 < to && is_punct(g, t + 1, "("))) {
+            /* A name the part before NEXT returned. */
+            put(o, "gql_n.");
+            put_quoted(o, var);
             continue;
         }
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
@@ -1080,6 +1121,25 @@ static size_t clause_end(const gql_t *g, size_t t)
  * its moved filters go in the join's ON, so the rows before it stay. The
  * columns that extra's token ranges read are made first, since FROM
  * names them all. */
+/* Path p's column of element a's key, made when it has none. */
+static db_status_t path_key(gql_t *g, size_t a, size_t p, size_t *out)
+{
+    size_t c;
+    for (c = 0; c < g->ncolumn; c++)
+        if (g->columns[c].key && g->columns[c].path == p && !strcmp(g->columns[c].var, g->elems[a].var)) {
+            if (out) *out = c;
+            return DB_OK;
+        }
+    if (g->ncolumn == GQL_COLUMNS) return db_fail(g->db, DB_LIMIT, 0, "too many GQL columns");
+    c = g->ncolumn++;
+    strcpy(g->columns[c].var, g->elems[a].var);
+    g->columns[c].name[0] = '\0';
+    g->columns[c].key = 1;
+    g->columns[c].path = p;
+    if (out) *out = c;
+    return DB_OK;
+}
+
 /* The outer condition (the WHEREs and FILTERs, the filters moved out of
  * the patterns) into cond, and each OPTIONAL MATCH path's into on[]. */
 static db_status_t conditions(gql_t *g, out_t *cond, out_t *on)
@@ -1215,6 +1275,17 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
             if (extra[i].end > extra[i].at) status = put_expr(g, &scratch, extra[i].at, extra[i].end);
         db_free(g->db, scratch.text);
     }
+    /* After NEXT: each path's key column of every element the part
+     * before returned, to join on. */
+    for (i = 0; status == DB_OK && i < g->npath; i++) {
+        size_t a;
+        for (a = g->paths[i].first; status == DB_OK && a < g->paths[i].first + g->paths[i].count; a++) {
+            const import_t *im;
+            im = find_import(g, g->elems[a].var);
+            if (!im || !im->element) continue;
+            status = path_key(g, a, i, NULL);
+        }
+    }
     /* A path with no column reads its first element's key. */
     for (i = 0; status == DB_OK && i < g->npath; i++) {
         size_t c, k;
@@ -1233,16 +1304,37 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
     if (status == DB_OK) {
         const char *at;
         put(o, " FROM ");
+        if (g->input) {
+            size_t k;
+            put(o, "(");
+            put(o, g->input);
+            put(o, ") AS gql_n");
+            for (k = 0; k < g->ninput_param; k++) note_param(o, g->input_params[k]);
+        }
         at = from.text;
         for (i = 0; i < g->npath; i++) {
-            if (i) put(o, g->paths[i].optional ? " LEFT JOIN " : " JOIN ");
+            if (i || g->input) put(o, g->paths[i].optional ? " LEFT JOIN " : " JOIN ");
             put_path(g, o, i);
-            if (i) {
-                const char *end;
-                end = strchr(at, '\001');
+            if (i || g->input) {
+                size_t a, c;
                 put(o, " ON ");
-                put_n(o, at, (size_t)(end - at));
-                at = end + 1;
+                if (i) {
+                    const char *end;
+                    end = strchr(at, '\001');
+                    put_n(o, at, (size_t)(end - at));
+                    at = end + 1;
+                } else put(o, "TRUE");
+                /* The elements the part before NEXT returned, by key. */
+                for (a = g->paths[i].first; a < g->paths[i].first + g->paths[i].count; a++) {
+                    const import_t *im;
+                    char text[64];
+                    im = find_import(g, g->elems[a].var);
+                    if (!im || !im->element || path_key(g, a, i, &c) != DB_OK) continue;
+                    put(o, " AND gql_n.");
+                    put_quoted(o, im->name);
+                    sprintf(text, " = gql_p%lu.gql_c%lu", (unsigned long)i, (unsigned long)c);
+                    put(o, text);
+                }
                 if (on[i].size) put_out(o, &on[i], 0, on[i].size);
             }
         }
@@ -2014,16 +2106,97 @@ static db_status_t add_where(gql_t *g, size_t at, size_t end)
 
 /* One linear query from start to stop: [USE graph] then MATCH, OPTIONAL
  * MATCH, FILTER and LET statements, then RETURN or a change. */
+/* The part after NEXT starts afresh but for the graph. */
+static void reset_part(gql_t *g)
+{
+    g->nelem = g->npath = g->ncolumn = 0;
+    g->verb = g->detach = 0;
+    g->nchange = g->nfresh = g->computed = 0;
+    g->nwhere = g->nlet = 0;
+    g->naming = 0;
+}
+
+/* After NEXT: an element the part before returned takes its label, and
+ * one this part reads a property of without matching it again is matched
+ * alone, joined on its key. */
+static db_status_t bind_imports(gql_t *g, size_t from, size_t to)
+{
+    const import_t *im;
+    char var[64];
+    elem_t *e;
+    size_t i, t;
+    for (i = 0; i < g->nelem; i++) {
+        e = &g->elems[i];
+        im = find_import(g, e->var);
+        if (!im) continue;
+        if (!im->element) return fail(g, from, "a value returned before NEXT is matched as an element");
+        if (im->edge != e->edge) return fail(g, from, "an element returned before NEXT is matched as another kind");
+        if (!e->label[0] && e->label_end == e->label_at) {
+            strcpy(e->label, im->label);
+            e->label_quoted = 1;
+        }
+    }
+    for (t = from; t + 2 < to; t++) {
+        if ((g->toks[t].kind != T_IDENT && g->toks[t].kind != T_QIDENT) || (t > from && is_punct(g, t - 1, ".")) ||
+            !name_of(g, t, var, NULL)) continue;
+        im = find_import(g, var);
+        if (!im || !im->element) continue;
+        /* Read through a path of its own unless a MATCH (not an OPTIONAL
+         * one) has it: the input binds it in every row. */
+        for (i = 0; i < g->nelem; i++)
+            if (!strcmp(g->elems[i].var, var) && !g->paths[g->elems[i].path].optional) break;
+        if (i < g->nelem || (!is_punct(g, t + 1, ".") && !find_var(g, var))) continue;
+        if (im->edge) return fail(g, t, "an edge returned before NEXT is read by matching it again");
+        if (g->npath == GQL_PATHS || g->nelem == GQL_ELEMENTS) return fail(g, t, "too many GQL paths");
+        e = &g->elems[g->nelem];
+        memset(e, 0, sizeof(*e));
+        strcpy(e->var, var);
+        strcpy(e->label, im->label);
+        e->label_quoted = 1;
+        e->inline_pair = -1;
+        e->path = g->npath;
+        memset(&g->paths[g->npath], 0, sizeof(g->paths[g->npath]));
+        g->paths[g->npath].first = g->nelem;
+        g->paths[g->npath].count = 1;
+        g->nelem++;
+        g->npath++;
+    }
+    return DB_OK;
+}
+
+/* A RETURN item kept for the part after NEXT: a value, or an element's
+ * key with its label. */
+static void export_name(gql_t *g, const char *name, const elem_t *e, const import_t *im)
+{
+    import_t *x;
+    if (g->nexport == GQL_IMPORTS || strlen(name) >= sizeof(x->name)) return;
+    x = &g->exports[g->nexport++];
+    memset(x, 0, sizeof(*x));
+    strcpy(x->name, name);
+    if (e) {
+        x->element = 1;
+        x->edge = e->edge;
+        strcpy(x->label, e->label);
+    } else if (im && im->element) {
+        *x = *im;
+        strcpy(x->name, name);
+    }
+}
+
 static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
 {
     size_t t, ret_at, ret_end, group_at, group_end, order_at, order_end;
-    size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
+    size_t offset_at, offset_end, limit_at, limit_end, i, j, items, mark, pmark, next_at;
     int distinct, star;
     char name[130];
     db_status_t status;
     t = start;
-    g->graph[0] = '\0';
-    if (is_kw(g, t, "use")) {
+    mark = o->size;
+    pmark = o->nparam;
+    next_at = 0;
+    g->nexport = 0;
+    if (!g->input) g->graph[0] = '\0';
+    if (!g->input && is_kw(g, t, "use")) {
         int quoted;
         t++;
         if (!name_of(g, t, name, &quoted)) return fail(g, t, "expected a graph name after USE");
@@ -2035,7 +2208,7 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         strcpy(g->graph_name, name);
         t++;
     }
-    if (is_kw(g, t, "insert")) {
+    if (!g->input && is_kw(g, t, "insert")) {
         /* INSERT alone: no MATCH. */
         if (!g->spec) {
             status = only_graph(g, name);
@@ -2043,8 +2216,8 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         }
         return compile_change(g, o, t, stop, 0);
     }
-    if (is_kw(g, t, "optional")) return fail(g, t, "OPTIONAL MATCH follows a MATCH");
-    if (!is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
+    if (!g->input && is_kw(g, t, "optional")) return fail(g, t, "OPTIONAL MATCH follows a MATCH");
+    if (!g->input && !is_kw(g, t, "match")) return fail(g, t, "expected MATCH");
     if (!g->spec) {
         status = only_graph(g, name);
         if (status != DB_OK) return status;
@@ -2092,17 +2265,22 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             if (status != DB_OK) return status;
         } else break;
     }
+    if (g->input) {
+        status = bind_imports(g, start, stop);
+        if (status != DB_OK) return status;
+    }
     status = resolve_labels(g);
     if (status != DB_OK) return status;
     if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
         is_kw(g, t, "detach") || is_kw(g, t, "nodetach")) {
+        if (g->input) return fail(g, t, "a change after NEXT is not supported");
         for (i = 0; i < g->npath; i++)
             if (!one_arm(g, i))
                 return fail(g, t, "a data-changing statement's MATCH names one label for each element");
         return compile_change(g, o, t, stop, 1);
     }
     if (!is_kw(g, t, "return")) {
-        if (is_kw(g, t, "next")) return fail(g, t, "NEXT is not supported; write one query, or a composite one");
+        if (is_kw(g, t, "next")) return fail(g, t, "NEXT follows a RETURN");
         if (is_kw(g, t, "optional")) return fail(g, t, "expected OPTIONAL MATCH");
         return fail(g, t, "expected RETURN");
     }
@@ -2129,9 +2307,11 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
         if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
     }
-    if (is_punct(g, t, ";")) t++;
-    if (is_kw(g, t, "next")) return fail(g, t, "NEXT is not supported; write one query, or a composite one");
-    if (t != stop) return fail(g, t, "unexpected text after the GQL query");
+    if (is_kw(g, t, "next")) next_at = t;
+    else {
+        if (is_punct(g, t, ";")) t++;
+        if (t != stop) return fail(g, t, "unexpected text after the GQL query");
+    }
     /* RETURN items, each named. */
     put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
     items = 0;
@@ -2150,6 +2330,7 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             column_name(g, o, c);
             put(o, " AS ");
             put_quoted(o, g->elems[i].var);
+            export_name(g, g->elems[i].var, &g->elems[i], NULL);
         }
         for (i = 0; i < g->nlet; i++) {
             if (items++) put(o, ", ");
@@ -2158,6 +2339,7 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             if (status != DB_OK) return status;
             put(o, ") AS ");
             put_quoted(o, g->lets[i].name);
+            export_name(g, g->lets[i].name, NULL, NULL);
         }
         if (!items) return fail(g, ret_at, "RETURN * with no variable to return");
     }
@@ -2176,8 +2358,19 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         status = put_expr(g, o, i, as ? as : j);
         if (status != DB_OK) return status;
         if (as) {
+            char alias[64];
+            if (as + 2 == j && name_of(g, as + 1, alias, NULL)) {
+                /* Kept for NEXT: an element's key keeps its label. */
+                export_name(g, alias, as == i + 1 && name_of(g, i, var, NULL) ? find_var(g, var) : NULL,
+                            as == i + 1 && name_of(g, i, var, NULL) ? find_import(g, var) : NULL);
+            }
             put(o, " ");
             for (as++; as < j; as++) put_tok(g, o, as);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && !find_let(g, var) &&
+                   find_import(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+            export_name(g, var, NULL, find_import(g, var));
         } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) && find_var(g, var)) {
             out_t n;
             memset(&n, 0, sizeof(n));
@@ -2186,10 +2379,12 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             if (n.failed) return db_alloc_error(g->db);
             put(o, " AS ");
             put_quoted(o, n.text);
+            export_name(g, n.text, NULL, NULL);
             db_free(g->db, n.text);
         } else if (j == i + 1 && name_of(g, i, var, NULL) && (find_var(g, var) || find_let(g, var))) {
             put(o, " AS ");
             put_quoted(o, var);
+            export_name(g, var, find_var(g, var), NULL);
         }
     }
     {
@@ -2228,7 +2423,29 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         if (o->params[i - 1] > o->params[i]) break;
     if (o->params_lost || i < o->nparam)
         return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
-                             "these ? parameters would change order in GRAPH_TABLE: write literals there");
+                             "these ? parameters would change order in GRAPH_TABLE: write literals there, or name "
+                             "them ($name)");
+    if (next_at) {
+        /* NEXT: this part's query is the next part's input, its RETURN
+         * names what the next part reads. */
+        char *text;
+        text = (char *)db_alloc(g->db, o->size - mark + 1);
+        if (!text) return db_alloc_error(g->db);
+        memcpy(text, o->text + mark, o->size - mark);
+        text[o->size - mark] = '\0';
+        o->size = mark;
+        db_free(g->db, g->input);
+        g->input = text;
+        g->ninput_param = 0;
+        for (i = pmark; i < o->nparam && g->ninput_param < sizeof(g->input_params) / sizeof(g->input_params[0]); i++)
+            g->input_params[g->ninput_param++] = o->params[i];
+        if (o->nparam - pmark > g->ninput_param) o->params_lost = 1;
+        o->nparam = pmark;
+        memcpy(g->imports, g->exports, g->nexport * sizeof(g->exports[0]));
+        g->nimport = g->nexport;
+        reset_part(g);
+        return compile(g, o, next_at + 1, stop);
+    }
     return DB_OK;
 }
 
@@ -2245,7 +2462,11 @@ static void reset(gql_t *g)
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
+    db_free(g->db, g->input);
+    g->input = NULL;
+    g->ninput_param = g->nimport = g->nexport = 0;
 }
+
 
 /* query [UNION | EXCEPT | INTERSECT [ALL | DISTINCT] | OTHERWISE] query
  * ...: each query compiled alone, combined from the left. OTHERWISE
