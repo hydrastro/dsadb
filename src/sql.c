@@ -1901,7 +1901,9 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         target.type = DB_INTEGER;
         goto made;
     }
-    if (keyword(p, "name") || (keyword(p, "char") && p->quoted)) {
+    if (keyword(p, "name") || (p->token == TK_NAME && p->quoted && p->end - p->start == 6 &&
+                               !memcmp(p->sql + p->start, "\"char\"", 6))) {
+        /* PostgreSQL's name and its one-byte "char". */
         advance(p);
         target.type = DB_TEXT;
         target.char_limit = -1;
@@ -2806,7 +2808,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "months_between", OP_MONTHS_BETWEEN, 2, 2 }, { "dayofmonth", OP_DAY, 1, 1 },
         { "weekofyear", OP_WEEK, 1, 1 },
         { "string_to_array", OP_STRING_TO_ARRAY, 2, 3 }, { "array_to_string", OP_ARRAY_TO_STRING, 2, 3 },
-        { "array_position", OP_ARRAY_POSITION, 2, 3 },
+        { "array_position", OP_ARRAY_POSITION, 2, 3 }, { "array_remove", OP_ARRAY_REMOVE, 2, 2 },
+        { "array_replace", OP_ARRAY_REPLACE, 3, 3 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
         { "ceil", OP_CEIL, 1, 1 }, { "ceiling", OP_CEIL, 1, 1 },
@@ -11809,6 +11812,59 @@ static db_derived_t *view_source(parser_t *p, db_table_t *view, char *name)
 
 /* Oracle's and MySQL's DUAL, when no table has the name: one row, its
  * column DUMMY 'X'. */
+/* PostgreSQL's sequence read as a relation: its one row, last_value,
+ * log_cnt and is_called, from pg_sequences as the statement runs. */
+static db_derived_t *sequence_source(parser_t *p, char *name)
+{
+    parser_t q;
+    db_derived_t *d, **tail;
+    text_buffer_t b;
+    size_t schema;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    schema = db_schema_length(name);
+    text_put(&b, "SELECT CASE WHEN last_value IS NULL THEN start_value ELSE last_value END AS last_value, "
+             "CAST(0 AS BIGINT) AS log_cnt, last_value IS NOT NULL AS is_called FROM pg_catalog.pg_sequences "
+             "WHERE schemaname = '");
+    if (schema) {
+        size_t i;
+        for (i = 0; i < schema; i++) text_add(&b, name[i] == '\'' ? "''" : name + i, name[i] == '\'' ? 2 : 1);
+    } else text_put(&b, "public");
+    text_put(&b, "' AND sequencename = '");
+    {
+        const char *bare;
+        bare = db_bare_name(name);
+        for (; *bare; bare++) text_add(&b, *bare == '\'' ? "''" : bare, *bare == '\'' ? 2 : 1);
+    }
+    text_put(&b, "'");
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(d, 0, sizeof(*d));
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.in_function = p->in_function;
+    q.closed = 1;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    p->queries = q.queries;
+    p->status = q.status;
+    if (p->status != DB_OK) return NULL;
+    d->parameters = 0;
+    p->status = db_derived_schema(d, name, NULL, 0);
+    return p->status == DB_OK ? d : NULL;
+}
+
 static db_derived_t *dual_source(parser_t *p, char *name)
 {
     static const char text[] = "SELECT CAST('X' AS VARCHAR(1)) AS dummy";
@@ -11950,6 +12006,9 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
         return name;
     }
     if (found && (*found)->view_text) *source = view_source(p, *found, name);
+    else if (((found && (*found)->sequence) || (!found && db_identity_sequence(p->stmt->db, name))) &&
+             p->stmt->kind == ST_SELECT)
+        *source = sequence_source(p, name);
     else if (!found && !qualified && !strcmp(name, "dual")) *source = dual_source(p, name);
     else if (found && !(*found)->info && db_foreign_present(p->stmt->db) &&
              (!p->rls_skip || strcmp(p->rls_skip, name)) && db_is_foreign_table(p->stmt->db, name)) {
@@ -12097,6 +12156,59 @@ static void unnest_offsets(db_stmt_t *s, const unnest_map_t *m)
  *   (SELECT (c1)[[n]], ..., n FROM generate_series(1, GREATEST(
  *    COALESCE(CARDINALITY(c1), 0), ..., 0)) AS "unnest positions"(n))
  * which, like LATERAL, may read the FROM items before it. */
+/* PostgreSQL's pg_options_to_table(options) as the first FROM item: a
+ * row of option_name and option_value for each 'name=value'. */
+static db_derived_t *options_source(parser_t *p, char **alias_out)
+{
+    parser_t q, look;
+    text_buffer_t b;
+    size_t depth, call_start, call_end, open, n;
+    db_derived_t *d;
+    char *alias, *names[DB_MAX_COLUMNS];
+    look = *p;
+    call_start = look.start;
+    advance(&look);
+    depth = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) depth--;
+        advance(&look);
+    } while (look.status == DB_OK && depth && look.token != TK_END);
+    if (look.status != DB_OK) { p->status = look.status; return NULL; }
+    call_end = look.start;
+    for (open = call_start; open < call_end && p->sql[open] != '('; open++) {}
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "(SELECT CASE WHEN POSITION('=' IN \"dsadb o\".o) > 0 THEN SUBSTRING(\"dsadb o\".o "
+             "FROM 1 FOR POSITION('=' IN \"dsadb o\".o) - 1) ELSE \"dsadb o\".o END AS option_name, "
+             "CASE WHEN POSITION('=' IN \"dsadb o\".o) > 0 THEN SUBSTRING(\"dsadb o\".o FROM "
+             "POSITION('=' IN \"dsadb o\".o) + 1) END AS option_value FROM UNNEST");
+    text_add(&b, p->sql + open, call_end - open);
+    text_put(&b, " AS \"dsadb o\"(o))");
+    while (p->status == DB_OK && p->start < call_end) advance(p);
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    q.correlate = 1;
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!alias) alias = "pg_options_to_table";
+    p->status = db_derived_schema(d, alias, names, n);
+    *alias_out = alias;
+    return p->status == DB_OK ? d : NULL;
+}
+
 static db_derived_t *unnest_source(parser_t *p, char **alias)
 {
     size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], n, depth, start, size, i, width;
@@ -15486,6 +15598,13 @@ static void from_clause(parser_t *p)
             s->left_derived = delta_source(p, &s->alias);
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
+        } else if (keyword(p, "pg_options_to_table") && followed_by(p, TK_LPAREN, NULL)) {
+            s->left_derived = options_source(p, &s->alias);
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = outer_operands(p, s->left_derived, NULL);
+            if (p->status != DB_OK) return;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
         } else {
             db_type_t type;
             type=keyword(p,"generate_series") ? DB_INTEGER : keyword(p,"generate_dates") ? DB_DATE : DB_NULL;
@@ -15623,6 +15742,7 @@ static void from_clause(parser_t *p)
             if (p->status != DB_OK) return;
             join.name = join.alias;
         } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates") ||
+                    keyword(p, "pg_options_to_table") ||
                     (p->token == TK_NAME && !p->quoted && !strncmp(p->sql + p->start, "pg_", 3) &&
                      p->end - p->start < 64 && pg_function_named(p))) && !p->quoted &&
                    followed_by(p, TK_LPAREN, NULL)) {
@@ -15650,7 +15770,18 @@ static void from_clause(parser_t *p)
             call_end = look.start;
             memset(&b, 0, sizeof(b));
             b.db = p->stmt->db;
-            if (!keyword(p, "generate_series") && !keyword(p, "generate_dates")) {
+            if (keyword(p, "pg_options_to_table")) {
+                /* PostgreSQL's options, 'name=value' each: a row each. */
+                size_t open;
+                for (open = call_start; open < call_end && p->sql[open] != '('; open++) {}
+                text_put(&b, "(SELECT CASE WHEN POSITION('=' IN \"dsadb o\".o) > 0 THEN SUBSTRING(\"dsadb o\".o "
+                         "FROM 1 FOR POSITION('=' IN \"dsadb o\".o) - 1) ELSE \"dsadb o\".o END AS option_name, "
+                         "CASE WHEN POSITION('=' IN \"dsadb o\".o) > 0 THEN SUBSTRING(\"dsadb o\".o FROM "
+                         "POSITION('=' IN \"dsadb o\".o) + 1) END AS option_value FROM UNNEST");
+                text_add(&b, p->sql + open, call_end - open);
+                text_put(&b, " AS \"dsadb o\"(o))");
+                while (p->status == DB_OK && p->start < call_end) advance(p);
+            } else if (!keyword(p, "generate_series") && !keyword(p, "generate_dates")) {
                 /* PostgreSQL's function in FROM: its one value, a row,
                  * [WITH ORDINALITY] numbered. */
                 text_put(&b, "(SELECT ");
@@ -18182,12 +18313,15 @@ static void transaction_statement(parser_t *p)
                 parse_fail(p, DB_SYNTAX, "a statement cannot contain NUL");
         } else {
             if (p->token == TK_LPAREN) {
-                db_column_t ignored;
+                /* The types, any of PostgreSQL's (pg_catalog.oid, int4[],
+                 * numeric(10, 2)): read past, as the statement types its
+                 * parameters itself. */
+                size_t depth;
+                depth = 0;
                 advance(p);
-                while (p->status == DB_OK) {
-                    memset(&ignored, 0, sizeof(ignored));
-                    column_type(p, &ignored);
-                    if (p->token != TK_COMMA) break;
+                while (p->status == DB_OK && p->token != TK_END && (depth || p->token != TK_RPAREN)) {
+                    if (p->token == TK_LPAREN) depth++;
+                    else if (p->token == TK_RPAREN) depth--;
                     advance(p);
                 }
                 expect(p, TK_RPAREN);
@@ -18610,8 +18744,9 @@ db_status_t db_parse_expression(db_stmt_t *stmt, const char *owner, const char *
 /* Conservative: any identifier token spelled like name counts, including
  * function and type names. A lexical failure also counts. */
 /* EXECUTE IMMEDIATE 'text' (1) or EXECUTE name [USING values] (2) (20.7,
- * 20.8); 0 for any other statement, -1 with an error. USING's values are
- * returned as the span [begin, end) of the text. */
+ * 20.8), or PostgreSQL's EXECUTE name (values) (3); 0 for any other
+ * statement, -1 with an error. USING's values, or those in parentheses,
+ * are returned as the span [begin, end) of the text. */
 int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **name, char **text,
                      size_t *begin, size_t *end)
 {
@@ -18635,7 +18770,21 @@ int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **na
     } else {
         kind = 2;
         *name = identifier(&p);
-        if (p.status == DB_OK && take_keyword(&p, "using")) {
+        if (p.status == DB_OK && p.token == TK_LPAREN) {
+            /* PostgreSQL's EXECUTE name (values): its $n, the n-th. */
+            size_t depth;
+            *begin = p.end;
+            depth = 0;
+            advance(&p);
+            while (p.status == DB_OK && p.token != TK_END && (depth || p.token != TK_RPAREN)) {
+                if (p.token == TK_LPAREN) depth++;
+                else if (p.token == TK_RPAREN) depth--;
+                advance(&p);
+            }
+            *end = p.start;
+            expect(&p, TK_RPAREN);
+            kind = 3;
+        } else if (p.status == DB_OK && take_keyword(&p, "using")) {
             if (p.token == TK_END || p.token == TK_SEMI) parse_fail(&p, DB_SYNTAX, "expected USING values");
             *begin = p.start;
             for (at = size; at > p.start && (space((unsigned char)sql[at - 1]) || sql[at - 1] == ';'); at--) {}

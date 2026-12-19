@@ -2,7 +2,7 @@
 
 What dsadb reads of PostgreSQL's, MySQL's and other engines' SQL, and what PostgreSQL's drivers and tools need from it. The server itself is in [server.md](server.md).
 
-**On this page:** [Statements from other engines](#statements-from-other-engines) · [PIVOT and UNPIVOT](#pivot-and-unpivot) · [Format models](#format-models) · [More statements from other engines](#more-statements-from-other-engines) · [Hierarchical queries (CONNECT BY)](#hierarchical-queries-connect-by) · [Other engines' functions and syntax](#other-engines-functions-and-syntax) · [Set-returning functions in the select list](#set-returning-functions-in-the-select-list) · [UPDATE ... FROM and DELETE ... USING](#update--from-and-delete--using) · [DISTINCT ON](#distinct-on) · [Strings read as other types](#strings-read-as-other-types) · [SHOW CREATE TABLE](#show-create-table) · [Loading MySQL dumps](#loading-mysql-dumps) · [Loading PostgreSQL dumps](#loading-postgresql-dumps) · [What PostgreSQL's drivers and tools ask for](#what-postgresqls-drivers-and-tools-ask-for) · [Cassandra's drivers](#cassandras-drivers)
+**On this page:** [Statements from other engines](#statements-from-other-engines) · [PIVOT and UNPIVOT](#pivot-and-unpivot) · [Format models](#format-models) · [More statements from other engines](#more-statements-from-other-engines) · [Hierarchical queries (CONNECT BY)](#hierarchical-queries-connect-by) · [Other engines' functions and syntax](#other-engines-functions-and-syntax) · [Set-returning functions in the select list](#set-returning-functions-in-the-select-list) · [UPDATE ... FROM and DELETE ... USING](#update--from-and-delete--using) · [DISTINCT ON](#distinct-on) · [Strings read as other types](#strings-read-as-other-types) · [SHOW CREATE TABLE](#show-create-table) · [Loading MySQL dumps](#loading-mysql-dumps) · [Loading PostgreSQL dumps](#loading-postgresql-dumps) · [Dumping with PostgreSQL's pg_dump](#dumping-with-postgresqls-pg_dump) · [What PostgreSQL's drivers and tools ask for](#what-postgresqls-drivers-and-tools-ask-for) · [Cassandra's drivers](#cassandras-drivers)
 
 ## Statements from other engines
 
@@ -322,6 +322,29 @@ every object: objects belong to their schema's owner here, and `ALTER
 SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
 `ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
 (`jsonb` is kept as text) and intervals mixing months with days.
+
+## Dumping with PostgreSQL's pg_dump
+
+```sh
+pg_dump -h 127.0.0.1 -p 5432 -U dsadb dsadb > shop.sql     # against dsadb --serve
+psql -h 127.0.0.1 -p 5432 -U dsadb -d dsadb -f shop.sql    # into another dsadb server
+```
+
+PostgreSQL 16's pg_dump reads the server's catalog as it reads
+PostgreSQL's and writes the tables, views, sequences (with `setval`),
+identity columns (as `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME
+...)`), SQL functions (`RETURN ...` or their compound bodies),
+constraints, indexes, comments and every row, which psql loads back into
+a dsadb server; the copy dumps the same again. For that the catalog has
+`tableoid`, `acldefault`, `pg_get_function_sqlbody`, `pg_options_to_table`,
+`pg_depend` rows for identity and owned sequences, a sequence read as a
+one-row relation (`SELECT last_value, is_called FROM s`), `PREPARE name
+(types) AS ... $1` with `EXECUTE name (values)`, `array_remove` and
+`array_replace`, a `name`'s characters by subscript, and the catalogs of
+what dsadb has none of (operators, casts, text search, foreign data
+wrappers, default privileges, large objects), empty. Grants are dsadb's
+own, so the dump writes none. `dsadb --dump` writes everything dsadb
+keeps, its own features included.
 
 ## What PostgreSQL's drivers and tools ask for
 

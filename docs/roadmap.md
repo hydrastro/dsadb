@@ -240,9 +240,6 @@ indexes need their own transaction, recovery and policy contract.
   commit once it holds the record rather than once it has applied it.
 - **The server on more than one core (S12).** One thread serves every
   connection today; it is fast for a single core, but it is one core.
-- **pg_dump (B08).** The server answers psql, the drivers and the monitoring
-  tools, but not yet every catalog query pg_dump sends. `dsadb --dump`
-  writes a database as SQL in the meantime.
 - **Changes in PostgreSQL's format (S06).** Logical replication between
   dsadb servers uses this engine's own protocol. Sending `pgoutput`
   would let PostgreSQL's subscribers and Debezium read the same changes.

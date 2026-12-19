@@ -122,6 +122,25 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
             start = join->start;
         }
     }
+    if (!found && !strcmp(expr->name, "tableoid")) {
+        /* PostgreSQL's system column: the oid of the relation the rows
+         * come from, the FROM item the qualifier names or the first. */
+        table = s->table;
+        alias = s->alias;
+        for (source = 0; table; source++) {
+            if (!expr->qualifier || (alias && !strcmp(expr->qualifier, alias))) {
+                expr->op = OP_LITERAL;
+                expr->name = NULL;
+                expr->value.type = DB_INTEGER;
+                expr->value.u.basic.integer = db_pg_table_oid(s->db, table);
+                return DB_OK;
+            }
+            if (source == ds_vec_size(&s->joins)) break;
+            join = (db_join_t *)ds_vec_at(&s->joins, source);
+            table = join->table;
+            alias = join->hidden ? NULL : join->alias;
+        }
+    }
     return found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, expr->offset, "unknown column");
 }
 

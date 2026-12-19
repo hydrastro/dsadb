@@ -483,7 +483,15 @@ typedef enum db_info_kind {
     INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES,
     INFO_DSADB_CUBES,              /* The cubes MDX reads (cube.c). */
     INFO_DSADB_INDEX_ADVICE,       /* Indexes the scans seen would have used (analyze.c). */
-    INFO_DSADB_LEDGER              /* Each ledger table's rows and hash (ledger.c). */
+    INFO_DSADB_LEDGER,             /* Each ledger table's rows and hash (ledger.c). */
+    /* pg_catalog's relations of what dsadb has none of, empty, as pg_dump
+     * and other tools read them (pg_catalog.c). */
+    INFO_PG_OPERATOR, INFO_PG_OPCLASS, INFO_PG_OPFAMILY, INFO_PG_CONVERSION, INFO_PG_CAST, INFO_PG_AGGREGATE,
+    INFO_PG_EVENT_TRIGGER, INFO_PG_TRANSFORM, INFO_PG_TS_PARSER, INFO_PG_TS_DICT, INFO_PG_TS_TEMPLATE,
+    INFO_PG_TS_CONFIG, INFO_PG_TS_CONFIG_MAP, INFO_PG_FOREIGN_DATA_WRAPPER, INFO_PG_FOREIGN_SERVER,
+    INFO_PG_FOREIGN_TABLE, INFO_PG_USER_MAPPING, INFO_PG_DEFAULT_ACL, INFO_PG_INIT_PRIVS,
+    INFO_PG_LARGEOBJECT_METADATA, INFO_PG_PARTITIONED_TABLE, INFO_PG_SECLABEL, INFO_PG_SHSECLABEL,
+    INFO_PG_SHDESCRIPTION, INFO_PG_RANGE, INFO_PG_SHDEPEND, INFO_PG_AMOP, INFO_PG_AMPROC, INFO_PG_SECLABELS
 } db_info_kind_t;
 db_info_kind_t db_pg_catalog_view(const char *name);
 /* analyze.c: index advice. A scan of a table whose own condition on a
@@ -545,7 +553,7 @@ enum {
     PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
-    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY
+    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -557,6 +565,7 @@ db_status_t db_pg_function_call(struct db_stmt *s, const struct db_instruction *
 /* 'name'::regclass (kind PGF_REGCLASS, PGF_REGTYPE, ...): its oid. */
 db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out);
 long db_pg_name_oid(const char *name);
+long db_pg_table_oid(db_t *db, const struct db_table *t);
 long db_pg_role_oid(const char *name);
 
 /* A sequence generator (SQL:2023 T176), standalone or behind an identity
@@ -836,8 +845,9 @@ typedef enum db_op {
     OP_ARRAY, OP_MULTISET, OP_ELEMENT_AT, OP_ELEMENT_OR_NULL, OP_CARDINALITY, OP_MAX_CARDINALITY,
     OP_TRIM_ARRAY, OP_MULTISET_UNION, OP_MULTISET_INTERSECT, OP_MULTISET_EXCEPT, OP_MULTISET_SET,
     OP_MULTISET_ELEMENT, OP_MEMBER_OF, OP_SUBMULTISET, OP_IS_A_SET, OP_IS_EMPTY,
-    /* PostgreSQL's STRING_TO_ARRAY, ARRAY_TO_STRING and ARRAY_POSITION. */
-    OP_STRING_TO_ARRAY, OP_ARRAY_TO_STRING, OP_ARRAY_POSITION,
+    /* PostgreSQL's STRING_TO_ARRAY, ARRAY_TO_STRING, ARRAY_POSITION,
+     * ARRAY_REMOVE and ARRAY_REPLACE. */
+    OP_STRING_TO_ARRAY, OP_ARRAY_TO_STRING, OP_ARRAY_POSITION, OP_ARRAY_REMOVE, OP_ARRAY_REPLACE,
     OP_ARRAY_ASSIGN,
     /* Vectors (vector.c): <->, <=>, <#> and INNER_PRODUCT, <+>, the
      * operator <=> (cosine distance, or MySQL's NULL-safe equality), and
@@ -3006,6 +3016,7 @@ db_status_t db_owned_each(db_t *db, db_owned_row_t row, void *user);
 /* The table whose identity column PostgreSQL's sequence name key names
  * (its SEQUENCE NAME, or table_column_seq), or NULL. */
 db_table_t *db_identity_sequence(db_t *db, const char *key);
+void db_identity_sequence_name(db_t *db, const db_table_t *t, char *out, size_t room);
 /* Indexes on an expression and UNIQUE ... WHERE (exprindex.c). */
 db_status_t db_expression_index(db_stmt_t *s);
 db_status_t db_alter_index(db_stmt_t *s);

@@ -891,6 +891,8 @@ static db_prepared_t *find_prepared(db_t *db, const char *name, size_t *at)
 
 /* PREPARE checks its statement by preparing it, then names it, replacing
  * any statement of that name; DEALLOCATE forgets one name or all. */
+static int has_dollar_parameters(const char *t);
+
 db_status_t db_prepared_statement(db_stmt_t *stmt)
 {
     db_t *db;
@@ -917,11 +919,14 @@ db_status_t db_prepared_statement(db_stmt_t *stmt)
         return DB_OK;
     }
     if (db->dynamic_depth >= 8) return db_fail(db, DB_LIMIT, 0, "dynamic statements nested too deeply");
-    db->dynamic_depth++;
-    status = db_prepare(db, stmt->prepare_text, &check);
-    db->dynamic_depth--;
-    if (status != DB_OK) return status;
-    db_finalize(check);
+    if (!has_dollar_parameters(stmt->prepare_text)) {
+        /* PostgreSQL's $n are checked when EXECUTE gives their values. */
+        db->dynamic_depth++;
+        status = db_prepare(db, stmt->prepare_text, &check);
+        db->dynamic_depth--;
+        if (status != DB_OK) return status;
+        db_finalize(check);
+    }
     fresh.name = db_copy(db, stmt->prepare_name, strlen(stmt->prepare_name));
     fresh.text = db_copy(db, stmt->prepare_text, strlen(stmt->prepare_text));
     fresh.serial = ++db->prepared_serial;
@@ -939,16 +944,139 @@ db_status_t db_prepared_statement(db_stmt_t *stmt)
     return DB_OK;
 }
 
+/* The end of the quoted text, dollar-quoted text or comment at i, or i. */
+static size_t skip_quoted(const char *t, size_t n, size_t i)
+{
+    size_t k;
+    if (t[i] == '\'' || t[i] == '"') {
+        char q;
+        q = t[i];
+        for (k = i + 1; k < n; k++)
+            if (t[k] == q) {
+                if (k + 1 < n && t[k + 1] == q) k++;
+                else return k + 1;
+            }
+        return n;
+    }
+    if (t[i] == '-' && i + 1 < n && t[i + 1] == '-') {
+        for (k = i; k < n && t[k] != '\n'; k++) {}
+        return k;
+    }
+    if (t[i] == '/' && i + 1 < n && t[i + 1] == '*') {
+        for (k = i + 2; k + 1 < n && !(t[k] == '*' && t[k + 1] == '/'); k++) {}
+        return k + 2 <= n ? k + 2 : n;
+    }
+    if (t[i] == '$' && !(i + 1 < n && t[i + 1] >= '0' && t[i + 1] <= '9')) {
+        size_t tag;
+        for (tag = i + 1; tag < n && (t[tag] == '_' || (t[tag] >= 'a' && t[tag] <= 'z') ||
+                                       (t[tag] >= 'A' && t[tag] <= 'Z') || (t[tag] >= '0' && t[tag] <= '9')); tag++) {}
+        if (tag < n && t[tag] == '$') {
+            size_t length;
+            length = tag + 1 - i;
+            for (k = tag + 1; k + length <= n; k++)
+                if (t[k] == '$' && !memcmp(t + k, t + i, length)) return k + length;
+            return n;
+        }
+    }
+    return i;
+}
+
+/* Whether text has PostgreSQL's $n parameters. */
+static int has_dollar_parameters(const char *t)
+{
+    size_t i, n, next;
+    n = strlen(t);
+    for (i = 0; i < n; i++) {
+        next = skip_quoted(t, n, i);
+        if (next != i) {
+            i = next - 1;
+            continue;
+        }
+        if (t[i] == '$' && i + 1 < n && t[i + 1] >= '1' && t[i + 1] <= '9' &&
+            !(i && (t[i - 1] == '_' || (t[i - 1] >= 'a' && t[i - 1] <= 'z') || (t[i - 1] >= 'A' && t[i - 1] <= 'Z'))))
+            return 1;
+    }
+    return 0;
+}
+
+/* PostgreSQL's EXECUTE name (values): the prepared text with each $n
+ * made (the n-th value), the values split at their top-level commas. */
+static char *with_values(db_t *db, const char *text, const char *values, size_t size)
+{
+    size_t starts[100], ends[100], count, i, n, depth, next, from;
+    db_sql_text_t b;
+    count = 0;
+    depth = 0;
+    from = 0;
+    for (i = 0; i <= size; i++) {
+        if (i < size) {
+            next = skip_quoted(values, size, i);
+            if (next != i) {
+                i = next - 1;
+                continue;
+            }
+            if (values[i] == '(' || values[i] == '[') depth++;
+            else if ((values[i] == ')' || values[i] == ']') && depth) depth--;
+        }
+        if (i == size || (values[i] == ',' && !depth)) {
+            if (count == 100) {
+                db_fail(db, DB_LIMIT, 0, "EXECUTE takes at most 100 values");
+                return NULL;
+            }
+            starts[count] = from;
+            ends[count++] = i;
+            from = i + 1;
+        }
+    }
+    if (count == 1 && starts[0] == ends[0]) count = 0;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    n = strlen(text);
+    for (i = 0; i < n; ) {
+        next = skip_quoted(text, n, i);
+        if (next != i) {
+            db_sql_add(&b, text + i, next - i);
+            i = next;
+            continue;
+        }
+        if (text[i] == '$' && i + 1 < n && text[i + 1] >= '1' && text[i + 1] <= '9' &&
+            !(i && (text[i - 1] == '_' || (text[i - 1] >= 'a' && text[i - 1] <= 'z') ||
+                    (text[i - 1] >= 'A' && text[i - 1] <= 'Z')))) {
+            unsigned long k;
+            for (k = 0, i++; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+                k = k * 10 + (unsigned long)(text[i] - '0');
+            if (k > count) {
+                db_free(db, b.data);
+                db_fail_state(db, "42P02", DB_SYNTAX, 0, "there is no parameter $n for that n");
+                return NULL;
+            }
+            db_sql_add(&b, "(", 1);
+            db_sql_add(&b, values + starts[k - 1], ends[k - 1] - starts[k - 1]);
+            db_sql_add(&b, ")", 1);
+            continue;
+        }
+        db_sql_add(&b, text + i, 1);
+        i++;
+    }
+    if (b.failed || !b.data) {
+        db_free(db, b.data);
+        db_alloc_error(db);
+        return NULL;
+    }
+    return b.data;
+}
+
 /* EXECUTE IMMEDIATE 'text' and EXECUTE name [USING values] are prepared
  * as the statement they run: its text, with USING's values bound to its
- * parameters (evaluated once, as VALUES (...) would). *handled is 0 for
- * any other statement. */
+ * parameters (evaluated once, as VALUES (...) would). PostgreSQL's
+ * EXECUTE name (values) puts each value where its $n is. *handled is 0
+ * for any other statement. */
 static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_stmt_t **out, int *handled)
 {
     db_stmt_t *scratch = NULL, *values = NULL;
     db_prepared_t *entry;
     const db_batch_t *batch = NULL;
-    char *name, *text, *query;
+    char *name, *text, *query, *substituted;
     size_t begin, end, i, count;
     int kind;
     db_status_t status;
@@ -970,18 +1098,32 @@ static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_st
     if (!kind) { db_finalize(scratch); return DB_OK; }
     *handled = 1;
     if (kind < 0) { status = db->error.code; db_finalize(scratch); return status; }
-    if (kind == 2) {
+    substituted = NULL;
+    if (kind == 2 || kind == 3) {
         entry = find_prepared(db, name, NULL);
         if (!entry) { db_finalize(scratch); return db_fail(db, DB_NOT_FOUND, 0, "unknown prepared statement"); }
         text = entry->text;
     }
+    if (kind == 3) {
+        substituted = with_values(db, text, sql + begin, end - begin);
+        if (!substituted) {
+            status = db->error.code;
+            db_finalize(scratch);
+            return status;
+        }
+        text = substituted;
+        begin = end = 0;
+        kind = 2;
+    }
     if (db->dynamic_depth >= 8) {
+        db_free(db, substituted);
         db_finalize(scratch);
         return db_fail(db, DB_LIMIT, 0, "dynamic statements nested too deeply");
     }
     db->dynamic_depth++;
     status = db_prepare(db, text, out);
     db->dynamic_depth--;
+    db_free(db, substituted);
     if (status == DB_OK && kind == 1 && db_parameter_count(*out))
         status = db_fail(db, DB_SYNTAX, 0, "EXECUTE IMMEDIATE takes no parameters");
     if (status == DB_OK && kind == 2) {

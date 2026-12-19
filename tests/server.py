@@ -2567,6 +2567,64 @@ def psql_and_pgbench(server):
         check((run.returncode, "number of failed transactions: 0" in run.stdout), (0, True), run.stdout + run.stderr)
 
 
+PG_DUMP_SCHEMA = """
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x', score NUMERIC(10,2));
+INSERT INTO t VALUES (1, 'a', 1.5), (2, 'b', NULL), (3, 'it''s', -0.25);
+CREATE TABLE child (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id) ON DELETE CASCADE,
+                    note VARCHAR(20) UNIQUE, CHECK (id > 0));
+INSERT INTO child VALUES (10, 1, 'n1'), (11, 2, NULL);
+CREATE INDEX child_t ON child (t_id);
+CREATE SEQUENCE s START 5;
+SELECT nextval('s');
+CREATE VIEW v AS SELECT t.id, t.name, child.note FROM t JOIN child ON child.t_id = t.id;
+CREATE SCHEMA app;
+CREATE TABLE app.items (k BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label TEXT, tags TEXT[]);
+INSERT INTO app.items (label, tags) VALUES ('one', ARRAY['a', 'b']), ('two', NULL);
+COMMENT ON TABLE t IS 'the t table';
+COMMENT ON COLUMN t.name IS 'a name';
+CREATE FUNCTION add1(x INTEGER) RETURNS INTEGER LANGUAGE SQL RETURN x + 1;
+"""
+
+
+def pg_dump_round_trip(program, root):
+    """PostgreSQL's pg_dump reads the server's catalog; psql loads its
+    output into a new server, which dumps the same again and holds the
+    same rows, identity and sequence where they were."""
+    psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
+    pg_dump = os.path.join(os.path.dirname(psql), "pg_dump")
+    if not os.path.exists(psql) or not os.path.exists(pg_dump):
+        print("server: no pg_dump, its round trip skipped")
+        return
+    first = Server(program, os.path.join(root, "dump-from"))
+    second = Server(program, os.path.join(root, "dump-to"))
+    try:
+        base = ["-h", "127.0.0.1", "-U", "dsadb", "-d", "dsadb"]
+        run = subprocess.run([psql, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-p", str(first.port)] + base,
+                             input=PG_DUMP_SCHEMA, capture_output=True, text=True, timeout=60)
+        check(run.returncode, 0, run.stderr)
+        dumped = subprocess.run([pg_dump, "-p", str(first.port)] + base, capture_output=True, text=True, timeout=60)
+        check(dumped.returncode, 0, dumped.stderr)
+        for piece in ("CREATE TABLE public.t", "ADD CONSTRAINT pk_t PRIMARY KEY (id)", "FOREIGN KEY (t_id)",
+                      "ADD GENERATED ALWAYS AS IDENTITY", "CREATE VIEW public.v AS", "COMMENT ON COLUMN public.t.name",
+                      "setval('public.s', 5, true)", "CREATE FUNCTION public.add1(x integer)", "COPY public.t"):
+            check(piece in dumped.stdout, True, ("pg_dump wrote", piece))
+        run = subprocess.run([psql, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-p", str(second.port)] + base,
+                             input=dumped.stdout, capture_output=True, text=True, timeout=60)
+        check(run.returncode, 0, run.stderr)
+        again = subprocess.run([pg_dump, "-p", str(second.port)] + base, capture_output=True, text=True, timeout=60)
+        strip = lambda text: [line for line in text.splitlines() if not line.startswith(("\\restrict", "\\unrestrict"))]
+        check(strip(again.stdout), strip(dumped.stdout), "the restored database dumps the same")
+        script = ("INSERT INTO app.items (label) VALUES ('three') RETURNING k;\n"
+                  "SELECT string_agg(id || ':' || name || ':' || coalesce(note, '-'), ',' ORDER BY id) FROM v;\n"
+                  "SELECT nextval('s');\nSELECT add1(41);\n")
+        run = subprocess.run([psql, "-X", "-q", "-A", "-t", "-p", str(second.port)] + base, input=script,
+                             capture_output=True, text=True, timeout=60)
+        check(run.stdout.split(), ["3", "1:a:n1,2:b:-", "6", "42"], run.stderr)
+    finally:
+        first.stop()
+        second.stop()
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     try:
@@ -2594,6 +2652,7 @@ def main():
             psql_and_pgbench(server)
         finally:
             server.stop()
+        pg_dump_round_trip(program, root)
         if psycopg:
             idle_timeout(psycopg, program)
             operations(psycopg, program)

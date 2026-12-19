@@ -379,3 +379,57 @@ db_table_t *db_identity_sequence(db_t *db, const char *key)
     }
     return NULL;
 }
+
+typedef struct naming {
+    char *out;
+    size_t room;
+    int found;
+} naming_t;
+
+static db_status_t identity_name_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    naming_t *n;
+    size_t size;
+    (void)db;
+    n = (naming_t *)user;
+    size = b->columns[0].texts[r].size;
+    if (n->found || size >= n->room) return DB_OK;
+    memcpy(n->out, b->columns[0].texts[r].data, size);
+    n->out[size] = '\0';
+    n->found = 1;
+    return DB_OK;
+}
+
+/* The catalog key of a table's identity sequence, as NEXTVAL and the
+ * catalogs name it: its SEQUENCE NAME, or table_column_seq. */
+void db_identity_sequence_name(db_t *db, const db_table_t *t, char *out, size_t room)
+{
+    naming_t n;
+    const char *column;
+    size_t schema;
+    out[0] = '\0';
+    if (!t->identity || room < 8) return;
+    n.out = out;
+    n.room = room;
+    n.found = 0;
+    if (present(db)) {
+        db_sql_text_t b;
+        memset(&b, 0, sizeof(b));
+        b.db = db;
+        db_sql_put(&b, "SELECT sequence FROM " HIDDEN_OWNED " WHERE kind = 'I' AND owner = ");
+        db_sql_quoted(&b, t->name, '\'');
+        if (db_sql_run_text(db, &b, 1, identity_name_row, &n) != DB_OK) db_clear_error(db);
+        db_free(db, b.data);
+        if (n.found) return;
+    }
+    column = ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, t->identity_column))->name;
+    schema = db_schema_length(t->name);
+    if (schema + strlen(db_bare_name(t->name)) + strlen(column) + 8 > room) return;
+    memcpy(out, t->name, schema);
+    out[schema] = '\0';
+    if (schema) strcat(out, ".");
+    strcat(out, db_bare_name(t->name));
+    strcat(out, "_");
+    strcat(out, column);
+    strcat(out, "_seq");
+}

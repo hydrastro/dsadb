@@ -7998,7 +7998,10 @@ static void test_sequences(void)
     expect_error(db, "CREATE SEQUENCE bad START 5 MAXVALUE 4", DB_RANGE);
     expect_error(db, "CREATE SEQUENCE s", DB_CONSTRAINT);
     execute(db, "CREATE SEQUENCE IF NOT EXISTS s");
-    expect_error(db, "SELECT * FROM s", DB_TYPE);
+    /* PostgreSQL's one-row relation of a sequence: its state. */
+    scalar(db, "SELECT CAST(last_value AS INT) FROM s WHERE is_called", DB_INTEGER, 30);
+    CHECK(row_count(db, "SELECT * FROM s") == 1);
+    expect_error(db, "DELETE FROM s", DB_TYPE);
     expect_error(db, "DROP TABLE s", DB_CONSTRAINT);
     expect_error(db, "DROP SEQUENCE t", DB_CONSTRAINT);
     expect_error(db, "SELECT nextval('t')", DB_TYPE);

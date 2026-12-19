@@ -493,6 +493,12 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         *out = (op == OP_ARRAY ? DB_ARRAY : DB_MULTISET) + element;
         return DB_OK;
     case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
+        if (a == DB_TEXT && op == OP_ELEMENT_AT) {
+            /* PostgreSQL's name[i]: its character at i, from 0. */
+            if (!integral(b)) return db_fail(s->db, DB_TYPE, ins->offset, "a position is an integer");
+            *out = DB_TEXT;
+            return DB_OK;
+        }
         if (known(a) && !db_is_collection(a)) goto not_collection;
         if (op == OP_ELEMENT_AT && known(a) && !db_is_array(a))
             return db_fail(s->db, DB_TYPE, ins->offset, "only an array has element positions");
@@ -532,6 +538,12 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         if (ins->index > 2 && !integral((int)args[2].u.basic.integer))
             return db_fail(s->db, DB_TYPE, ins->offset, "an array position is an integer");
         *out = DB_INTEGER;
+        return DB_OK;
+    case OP_ARRAY_REMOVE: case OP_ARRAY_REPLACE:
+        if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_REMOVE needs an array");
+        if (known(a) && known(b) && db_element_type(a) != DB_NULL && !db_comparable_types(b, db_element_type(a)))
+            return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_REMOVE compares values of different types");
+        *out = known(a) ? a : DB_UNKNOWN;
         return DB_OK;
     case OP_ARRAY_ASSIGN:
         if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "only an array element can be assigned");
@@ -914,6 +926,33 @@ static db_status_t array_to_string(db_stmt_t *s, const db_instruction_t *ins, co
     return DB_OK;
 }
 
+/* ARRAY_REMOVE (array, value) and ARRAY_REPLACE (array, value, new): the
+ * elements NOT DISTINCT FROM value left out, or replaced by new. */
+static db_status_t array_remove(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *a, with;
+    size_t na, i, k;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    status = db_collection_unpack(s->db, &args[0], &a, &na);
+    if (status != DB_OK) return status;
+    db_value_clear(&with);
+    if (ins->op == OP_ARRAY_REPLACE) {
+        with = args[2];
+        status = convert(s, ins, db_element_type(args[0].type), &with);
+    }
+    for (i = k = 0; status == DB_OK && i < na; i++) {
+        int same;
+        same = a[i].type == DB_NULL ? args[1].type == DB_NULL :
+               args[1].type != DB_NULL && !db_compare_values(&a[i], &args[1]);
+        if (!same) a[k++] = a[i];
+        else if (ins->op == OP_ARRAY_REPLACE) a[k++] = with;
+    }
+    if (status == DB_OK) status = db_collection_pack(s->db, s, args[0].type, a, k, out);
+    db_free(s->db, a);
+    return status;
+}
+
 /* ARRAY_POSITION (array, value [, start]): the first position from start
  * whose element IS NOT DISTINCT FROM value; NULL when there is none. */
 static db_status_t array_position(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
@@ -960,6 +999,7 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     if (ins->op == OP_STRING_TO_ARRAY) return string_to_array(s, ins, args, out);
     if (ins->op == OP_ARRAY_TO_STRING) return array_to_string(s, ins, args, out);
     if (ins->op == OP_ARRAY_POSITION) return array_position(s, ins, args, out);
+    if (ins->op == OP_ARRAY_REMOVE || ins->op == OP_ARRAY_REPLACE) return array_remove(s, ins, args, out);
     if (ins->op == OP_ARRAY || ins->op == OP_MULTISET) {
         elements = (db_value_t *)db_alloc(db, (ins->index + 1) * sizeof(*elements));
         if (!elements) return db_alloc_error(db);
@@ -1001,6 +1041,30 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     if (ins->op == OP_CARDINALITY) {
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)db_collection_count(&args[0]);
+        return DB_OK;
+    }
+    if (ins->op == OP_ELEMENT_AT && args[0].type == DB_TEXT) {
+        /* A name's character at a position from 0; past its end, ''. */
+        long at;
+        const char *t;
+        size_t size, i;
+        at = integer_of(&args[1], &ok);
+        t = args[0].u.basic.text.data;
+        size = args[0].u.basic.text.size;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = t;
+        out->u.basic.text.size = 0;
+        for (i = 0; ok && at >= 0 && i < size; i++) {
+            size_t width;
+            width = 1;
+            while (i + width < size && ((unsigned char)t[i + width] & 0xC0) == 0x80) width++;
+            if (!at--) {
+                out->u.basic.text.data = t + i;
+                out->u.basic.text.size = width;
+                break;
+            }
+            i += width - 1;
+        }
         return DB_OK;
     }
     a = b = NULL;

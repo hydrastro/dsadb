@@ -201,6 +201,9 @@ typedef struct relation {
     long table_oid;
     const db_index_t *ix;           /* A secondary index's own: its method and structures. */
     const db_unique_t *u;           /* A UNIQUE index's or key's own. */
+    /* An identity column's sequence (kind S, table its owner): its key. */
+    int identity;
+    char sequence[160];
 } relation_t;
 
 typedef struct walk {
@@ -275,6 +278,13 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
     r->oid = tagged_oid(t->name, 1, r->index_name);
 }
 
+/* A relation's catalog key: a table's, an index's bare name, an
+ * identity sequence's. */
+static const char *relation_key(const relation_t *r)
+{
+    return r->kind == 'i' ? r->index_name : r->identity ? r->sequence : r->table->name;
+}
+
 static int relation_next(db_t *db, walk_t *w, relation_t *r)
 {
     const void *key;
@@ -283,6 +293,18 @@ static int relation_next(db_t *db, walk_t *w, relation_t *r)
         if (w->table && w->step < index_count(w->table)) {
             index_at(w->table, w->step++, r);
             return 1;
+        }
+        if (w->table && w->step == index_count(w->table) && w->table->identity) {
+            /* Its identity's sequence, as PostgreSQL lists one. */
+            w->step++;
+            memset(r, 0, sizeof(*r));
+            r->table = w->table;
+            r->kind = 'S';
+            r->identity = 1;
+            db_identity_sequence_name(db, w->table, r->sequence, sizeof(r->sequence));
+            r->oid = db_pg_name_oid(r->sequence);
+            r->table_oid = db_pg_name_oid(w->table->name);
+            if (r->sequence[0]) return 1;
         }
         w->table = NULL;
         if (!ds_rh_map_next(&db->catalog, &w->cursor, &key, &entry)) return 0;
@@ -389,7 +411,7 @@ static const char *method_name(const relation_t *r)
 
 static long method_oid(const relation_t *r)
 {
-    static const long oids[DB_METHODS] = {403, 405, 783, 2742, 3580, 4000, 16385, 16386, 783};
+    static const long oids[DB_METHODS] = {403, 405, 783, 2742, 3580, 4000, 16380, 16381, 783};
     return oids[r->ix ? r->ix->options.method : DB_METHOD_BTREE];
 }
 
@@ -690,6 +712,113 @@ static const db_info_field_t pg_rewrite[] = {
     {"oid", I}, {"rulename", T}, {"ev_class", I}, {"ev_type", T}, {"ev_enabled", T}, {"is_instead", B},
     {"ev_qual", T}, {"ev_action", T}
 };
+/* Catalogs of what dsadb has none of: PostgreSQL's columns, no rows. */
+static const db_info_field_t pg_operator[] = {
+    {"oid", I}, {"oprname", T}, {"oprnamespace", I}, {"oprowner", I}, {"oprkind", T}, {"oprcanmerge", B},
+    {"oprcanhash", B}, {"oprleft", I}, {"oprright", I}, {"oprresult", I}, {"oprcom", I}, {"oprnegate", I},
+    {"oprcode", I}, {"oprrest", I}, {"oprjoin", I}
+};
+static const db_info_field_t pg_opclass[] = {
+    {"oid", I}, {"opcmethod", I}, {"opcname", T}, {"opcnamespace", I}, {"opcowner", I}, {"opcfamily", I},
+    {"opcintype", I}, {"opcdefault", B}, {"opckeytype", I}
+};
+static const db_info_field_t pg_opfamily[] = {
+    {"oid", I}, {"opfmethod", I}, {"opfname", T}, {"opfnamespace", I}, {"opfowner", I}
+};
+static const db_info_field_t pg_conversion[] = {
+    {"oid", I}, {"conname", T}, {"connamespace", I}, {"conowner", I}, {"conforencoding", I},
+    {"contoencoding", I}, {"conproc", I}, {"condefault", B}
+};
+static const db_info_field_t pg_cast[] = {
+    {"oid", I}, {"castsource", I}, {"casttarget", I}, {"castfunc", I}, {"castcontext", T}, {"castmethod", T}
+};
+static const db_info_field_t pg_aggregate[] = {
+    {"aggfnoid", I}, {"aggkind", T}, {"aggnumdirectargs", I}, {"aggtransfn", I}, {"aggfinalfn", I},
+    {"aggcombinefn", I}, {"aggserialfn", I}, {"aggdeserialfn", I}, {"aggmtransfn", I}, {"aggminvtransfn", I},
+    {"aggmfinalfn", I}, {"aggfinalextra", B}, {"aggmfinalextra", B}, {"aggfinalmodify", T},
+    {"aggmfinalmodify", T}, {"aggsortop", I}, {"aggtranstype", I}, {"aggtransspace", I}, {"aggmtranstype", I},
+    {"aggmtransspace", I}, {"agginitval", T}, {"aggminitval", T}
+};
+static const db_info_field_t pg_event_trigger[] = {
+    {"oid", I}, {"evtname", T}, {"evtevent", T}, {"evtowner", I}, {"evtfoid", I}, {"evtenabled", T},
+    {"evttags", TA}
+};
+static const db_info_field_t pg_transform[] = {
+    {"oid", I}, {"trftype", I}, {"trflang", I}, {"trffromsql", I}, {"trftosql", I}
+};
+static const db_info_field_t pg_ts_parser[] = {
+    {"oid", I}, {"prsname", T}, {"prsnamespace", I}, {"prsstart", I}, {"prstoken", I}, {"prsend", I},
+    {"prsheadline", I}, {"prslextype", I}
+};
+static const db_info_field_t pg_ts_dict[] = {
+    {"oid", I}, {"dictname", T}, {"dictnamespace", I}, {"dictowner", I}, {"dicttemplate", I},
+    {"dictinitoption", T}
+};
+static const db_info_field_t pg_ts_template[] = {
+    {"oid", I}, {"tmplname", T}, {"tmplnamespace", I}, {"tmplinit", I}, {"tmpllexize", I}
+};
+static const db_info_field_t pg_ts_config[] = {
+    {"oid", I}, {"cfgname", T}, {"cfgnamespace", I}, {"cfgowner", I}, {"cfgparser", I}
+};
+static const db_info_field_t pg_ts_config_map[] = {
+    {"mapcfg", I}, {"maptokentype", I}, {"mapseqno", I}, {"mapdict", I}
+};
+static const db_info_field_t pg_foreign_data_wrapper[] = {
+    {"oid", I}, {"fdwname", T}, {"fdwowner", I}, {"fdwhandler", I}, {"fdwvalidator", I}, {"fdwacl", TA},
+    {"fdwoptions", TA}
+};
+static const db_info_field_t pg_foreign_server[] = {
+    {"oid", I}, {"srvname", T}, {"srvowner", I}, {"srvfdw", I}, {"srvtype", T}, {"srvversion", T},
+    {"srvacl", TA}, {"srvoptions", TA}
+};
+static const db_info_field_t pg_foreign_table[] = {
+    {"ftrelid", I}, {"ftserver", I}, {"ftoptions", TA}
+};
+static const db_info_field_t pg_user_mapping[] = {
+    {"oid", I}, {"umuser", I}, {"umserver", I}, {"umoptions", TA}
+};
+static const db_info_field_t pg_default_acl[] = {
+    {"oid", I}, {"defaclrole", I}, {"defaclnamespace", I}, {"defaclobjtype", T}, {"defaclacl", TA}
+};
+static const db_info_field_t pg_init_privs[] = {
+    {"objoid", I}, {"classoid", I}, {"objsubid", I}, {"privtype", T}, {"initprivs", TA}
+};
+static const db_info_field_t pg_largeobject_metadata[] = {
+    {"oid", I}, {"lomowner", I}, {"lomacl", TA}
+};
+static const db_info_field_t pg_partitioned_table[] = {
+    {"partrelid", I}, {"partstrat", T}, {"partnatts", I}, {"partdefid", I}, {"partattrs", IA},
+    {"partclass", IA}, {"partcollation", IA}, {"partexprs", T}
+};
+static const db_info_field_t pg_seclabel[] = {
+    {"objoid", I}, {"classoid", I}, {"objsubid", I}, {"provider", T}, {"label", T}
+};
+static const db_info_field_t pg_shseclabel[] = {
+    {"objoid", I}, {"classoid", I}, {"provider", T}, {"label", T}
+};
+static const db_info_field_t pg_seclabels[] = {
+    {"objoid", I}, {"classoid", I}, {"objsubid", I}, {"objtype", T}, {"objnamespace", I}, {"objname", T},
+    {"provider", T}, {"label", T}
+};
+static const db_info_field_t pg_shdescription[] = {
+    {"objoid", I}, {"classoid", I}, {"description", T}
+};
+static const db_info_field_t pg_range[] = {
+    {"rngtypid", I}, {"rngsubtype", I}, {"rngmultitypid", I}, {"rngcollation", I}, {"rngsubopc", I},
+    {"rngcanonical", I}, {"rngsubdiff", I}
+};
+static const db_info_field_t pg_shdepend[] = {
+    {"dbid", I}, {"classid", I}, {"objid", I}, {"objsubid", I}, {"refclassid", I}, {"refobjid", I},
+    {"deptype", T}
+};
+static const db_info_field_t pg_amop[] = {
+    {"oid", I}, {"amopfamily", I}, {"amoplefttype", I}, {"amoprighttype", I}, {"amopstrategy", I},
+    {"amoppurpose", T}, {"amopopr", I}, {"amopmethod", I}, {"amopsortfamily", I}
+};
+static const db_info_field_t pg_amproc[] = {
+    {"oid", I}, {"amprocfamily", I}, {"amproclefttype", I}, {"amprocrighttype", I}, {"amprocnum", I},
+    {"amproc", I}
+};
 static const db_info_field_t pg_extension[] = {
     {"oid", I}, {"extname", T}, {"extowner", I}, {"extnamespace", I}, {"extrelocatable", B}, {"extversion", T},
     {"extconfig", IA}, {"extcondition", TA}
@@ -804,7 +933,9 @@ static const db_info_field_t pg_publication_tables_fields[] = {
 };
 static const db_info_field_t pg_subscription_fields[] = {
     {"oid", I}, {"subdbid", I}, {"subname", T}, {"subowner", I}, {"subenabled", B}, {"subconninfo", T},
-    {"subslotname", T}, {"subsynccommit", T}, {"subpublications", T}
+    {"subslotname", T}, {"subsynccommit", T}, {"subpublications", T}, {"subskiplsn", T}, {"subbinary", B},
+    {"substream", T}, {"subtwophasestate", T}, {"subdisableonerr", B}, {"subpasswordrequired", B},
+    {"subrunasowner", B}, {"suborigin", T}
 };
 static const db_info_field_t pg_ls_waldir_fields[] = {
     {"name", T}, {"size", L}, {"modification", DB_TIMESTAMP_TZ}
@@ -866,7 +997,26 @@ static const struct {
     R("pg_stat_user_functions", INFO_PG_STAT_USER_FUNCTIONS, pg_stat_user_functions_fields),
     R("dsadb_wal_files", INFO_PG_LS_WALDIR, pg_ls_waldir_fields),
     R("pg_publication_tables", INFO_PG_PUBLICATION_TABLES, pg_publication_tables_fields),
-    R("pg_subscription", INFO_PG_SUBSCRIPTION, pg_subscription_fields)
+    R("pg_subscription", INFO_PG_SUBSCRIPTION, pg_subscription_fields),
+    R("pg_operator", INFO_PG_OPERATOR, pg_operator), R("pg_opclass", INFO_PG_OPCLASS, pg_opclass),
+    R("pg_opfamily", INFO_PG_OPFAMILY, pg_opfamily), R("pg_conversion", INFO_PG_CONVERSION, pg_conversion),
+    R("pg_cast", INFO_PG_CAST, pg_cast), R("pg_aggregate", INFO_PG_AGGREGATE, pg_aggregate),
+    R("pg_event_trigger", INFO_PG_EVENT_TRIGGER, pg_event_trigger),
+    R("pg_transform", INFO_PG_TRANSFORM, pg_transform), R("pg_ts_parser", INFO_PG_TS_PARSER, pg_ts_parser),
+    R("pg_ts_dict", INFO_PG_TS_DICT, pg_ts_dict), R("pg_ts_template", INFO_PG_TS_TEMPLATE, pg_ts_template),
+    R("pg_ts_config", INFO_PG_TS_CONFIG, pg_ts_config),
+    R("pg_ts_config_map", INFO_PG_TS_CONFIG_MAP, pg_ts_config_map),
+    R("pg_foreign_data_wrapper", INFO_PG_FOREIGN_DATA_WRAPPER, pg_foreign_data_wrapper),
+    R("pg_foreign_server", INFO_PG_FOREIGN_SERVER, pg_foreign_server),
+    R("pg_foreign_table", INFO_PG_FOREIGN_TABLE, pg_foreign_table),
+    R("pg_user_mapping", INFO_PG_USER_MAPPING, pg_user_mapping),
+    R("pg_default_acl", INFO_PG_DEFAULT_ACL, pg_default_acl), R("pg_init_privs", INFO_PG_INIT_PRIVS, pg_init_privs),
+    R("pg_largeobject_metadata", INFO_PG_LARGEOBJECT_METADATA, pg_largeobject_metadata),
+    R("pg_partitioned_table", INFO_PG_PARTITIONED_TABLE, pg_partitioned_table),
+    R("pg_seclabel", INFO_PG_SECLABEL, pg_seclabel), R("pg_shseclabel", INFO_PG_SHSECLABEL, pg_shseclabel),
+    R("pg_shdescription", INFO_PG_SHDESCRIPTION, pg_shdescription), R("pg_range", INFO_PG_RANGE, pg_range),
+    R("pg_shdepend", INFO_PG_SHDEPEND, pg_shdepend), R("pg_amop", INFO_PG_AMOP, pg_amop),
+    R("pg_amproc", INFO_PG_AMPROC, pg_amproc), R("pg_seclabels", INFO_PG_SECLABELS, pg_seclabels)
 #undef R
 };
 #define RELATION_COUNT (sizeof(relations) / sizeof(relations[0]))
@@ -1010,8 +1160,8 @@ static db_status_t class_rows(db_t *db, db_table_t *view)
         t = r.table;
         nulls(v, 33);
         v[0] = integer(r.oid);
-        v[1] = text(r.kind == 'i' ? r.index_name : db_bare_name(t->name));
-        v[2] = integer(namespace_oid(t->name));
+        v[1] = text(r.kind == 'i' ? r.index_name : db_bare_name(relation_key(&r)));
+        v[2] = integer(namespace_oid(r.identity ? r.sequence : t->name));
         v[3] = v[4] = integer(0);
         v[5] = integer(db_pg_role_oid(db_schema_owner(db, t->name)));
         v[6] = integer(r.kind == 'i' ? method_oid(&r) : r.kind == 'r' || r.kind == 'm' ? 2 : 0);
@@ -1317,10 +1467,11 @@ static db_status_t attrdef_rows(db_t *db, db_table_t *view)
     return status;
 }
 
+/* Access methods, all built in: oids below 16384, so pg_dump leaves them. */
 static const struct { long oid; const char *name, *handler, *type; } methods[] = {
     {2, "heap", "heap_tableam_handler", "t"}, {403, "btree", "bthandler", "i"}, {405, "hash", "hashhandler", "i"},
     {783, "gist", "gisthandler", "i"}, {2742, "gin", "ginhandler", "i"}, {4000, "spgist", "spghandler", "i"},
-    {3580, "brin", "brinhandler", "i"}, {16385, "hnsw", "hnswhandler", "i"}, {16386, "ivfflat", "ivfflathandler", "i"}
+    {3580, "brin", "brinhandler", "i"}, {16380, "hnsw", "hnswhandler", "i"}, {16381, "ivfflat", "ivfflathandler", "i"}
 };
 
 static db_status_t role_row(db_t *db, db_table_t *view, const char *name, int shadow)
@@ -1388,6 +1539,7 @@ typedef struct comment_walk {
     long oid;
     long sub;
     char *found;
+    int public_comment;            /* The public schema has a comment of its own. */
 } comment_walk_t;
 
 /* A comment's pg_description row: tables', views', columns' (classoid
@@ -1429,6 +1581,7 @@ static db_status_t description_row(db_t *db, const char *kind, const char *objec
     long oid, classoid, sub;
     walk = (comment_walk_t *)user;
     if (!comment_target(db, kind, object, column, &oid, &classoid, &sub)) return DB_OK;
+    if (oid == 2200 && classoid == 2615) walk->public_comment = 1;
     if (walk->view) {
         v[0] = integer(oid);
         v[1] = integer(classoid);
@@ -1441,6 +1594,77 @@ static db_status_t description_row(db_t *db, const char *kind, const char *objec
         if (!walk->found) return db_alloc_error(db);
     }
     return DB_OK;
+}
+
+typedef struct owned_walk {
+    db_table_t *view;
+    db_status_t status;
+} owned_walk_t;
+
+/* A sequence OWNED BY a column: pg_depend's 'a' row. */
+static db_status_t owned_row(db_t *db, const db_batch_t *b, size_t row, void *user)
+{
+    owned_walk_t *o;
+    char sequence[160], owner[160], column[64];
+    const char *key;
+    db_table_t **found;
+    db_value_t v[7];
+    size_t i, n;
+    o = (owned_walk_t *)user;
+    for (i = 0; i < 3; i++)
+        if (!b->columns[i].valid[row] || b->columns[i].texts[row].size >= (i == 2 ? 64 : 160)) return DB_OK;
+    memcpy(sequence, b->columns[0].texts[row].data, b->columns[0].texts[row].size);
+    sequence[b->columns[0].texts[row].size] = '\0';
+    memcpy(owner, b->columns[1].texts[row].data, b->columns[1].texts[row].size);
+    owner[b->columns[1].texts[row].size] = '\0';
+    memcpy(column, b->columns[2].texts[row].data, b->columns[2].texts[row].size);
+    column[b->columns[2].texts[row].size] = '\0';
+    key = owner;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) return DB_OK;
+    n = ds_vec_size(&(*found)->columns);
+    for (i = 0; i < n && strcmp(column_name(*found, i), column); i++) {}
+    if (i == n) return DB_OK;
+    v[0] = integer(1259);
+    v[1] = integer(db_pg_name_oid(sequence));
+    v[2] = integer(0);
+    v[3] = integer(1259);
+    v[4] = integer(db_pg_name_oid(owner));
+    v[5] = integer(attnum(*found, i));
+    v[6] = text("a");
+    return db_info_append(db, o->view, v);
+}
+
+/* pg_depend: identity columns' sequences ('i') and the sequences columns
+ * own ('a'), as pg_dump reads them. */
+static db_status_t depend_rows(db_t *db, db_table_t *view)
+{
+    walk_t w;
+    relation_t r;
+    db_value_t v[7];
+    db_status_t status;
+    const char *key;
+    status = DB_OK;
+    memset(&w, 0, sizeof(w));
+    while (status == DB_OK && relation_next(db, &w, &r)) {
+        if (!r.identity) continue;
+        v[0] = integer(1259);
+        v[1] = integer(r.oid);
+        v[2] = integer(0);
+        v[3] = integer(1259);
+        v[4] = integer(r.table_oid);
+        v[5] = integer(attnum(r.table, r.table->identity_column));
+        v[6] = text("i");
+        status = db_info_append(db, view, v);
+    }
+    key = ".owned";
+    if (status == DB_OK && ds_rh_map_contains(&db->catalog, &key)) {
+        owned_walk_t o;
+        o.view = view;
+        o.status = DB_OK;
+        status = db_sql_run(db, "SELECT sequence, owner, col FROM \".owned\" WHERE kind = 'S'", 1, owned_row, &o);
+    }
+    return status;
 }
 
 static db_status_t proc_rows(db_t *db, db_table_t *view)
@@ -1488,7 +1712,7 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[8] = text("-");
         v[9] = text(sig->procedure ? "p" : "f");
         v[10] = v[11] = boolean(0);
-        v[12] = boolean(!sig->null_input);
+        v[12] = boolean(sig->null_input);
         v[13] = boolean(sig->table);
         v[14] = text(sig->deterministic ? "i" : "v");
         v[15] = text("u");
@@ -1504,6 +1728,54 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
     }
     db_free(db, sig);
     db_free(db, args);
+    return status;
+}
+
+/* pg_get_function_sqlbody: a routine's body as the SQL standard writes
+ * it after its header, RETURN expression or a compound statement. */
+static db_status_t function_body(db_stmt_t *s, long oid, db_value_t *out)
+{
+    db_t *db;
+    size_t cursor;
+    const void *key;
+    void *entry;
+    db_signature_t *sig;
+    db_status_t status;
+    db = s->db;
+    sig = (db_signature_t *)db_alloc(db, sizeof(*sig));
+    if (!sig) return db_alloc_error(db);
+    status = DB_OK;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *f;
+        db_scope_t scope;
+        const char *body;
+        char *text;
+        size_t n;
+        int compound;
+        f = *(db_table_t **)entry;
+        if (!db_is_function(f) || db_pg_name_oid(f->name) != oid) continue;
+        db_scope_enter(db, &scope, f->name);
+        status = db_function_signature(db, f->view_text, sig);
+        db_scope_leave(db, &scope);
+        if (status != DB_OK || !sig->body) break;
+        body = sig->body;
+        while (*body == ' ' || *body == '\n' || *body == '\t' || *body == '\r') body++;
+        compound = sig->procedure || ((body[0] | 32) == 'b' && (body[1] | 32) == 'e' && (body[2] | 32) == 'g' &&
+                                      (body[3] | 32) == 'i' && (body[4] | 32) == 'n');
+        n = strlen(body);
+        text = (char *)db_text_alloc(s, n + 8);
+        if (!text) {
+            status = db_alloc_error(db);
+            break;
+        }
+        sprintf(text, "%s%s", compound ? "" : "RETURN ", body);
+        out->type = DB_TEXT;
+        out->u.basic.text.data = text;
+        out->u.basic.text.size = strlen(text);
+        break;
+    }
+    db_free(db, sig);
     return status;
 }
 
@@ -1668,12 +1940,12 @@ static void publication_seen(void *user, const char *name, int all_tables, const
 static void subscription_seen_row(void *user, const db_subscription_t *sub)
 {
     logical_walk_t *w;
-    db_value_t v[9];
+    db_value_t v[17];
     char publications[300];
     size_t i;
     w = (logical_walk_t *)user;
     if (w->status != DB_OK) return;
-    for (i = 0; i < 9; i++) db_value_clear(&v[i]);
+    for (i = 0; i < 17; i++) db_value_clear(&v[i]);
     sprintf(publications, "{%.255s}", sub->publication);
     v[0] = integer(++w->oid + 95000);
     v[1] = integer(16384);
@@ -1684,6 +1956,14 @@ static void subscription_seen_row(void *user, const db_subscription_t *sub)
     v[6] = text(sub->name);
     v[7] = text("off");
     v[8] = text(publications);
+    v[9] = text("0/0");
+    v[10] = boolean(0);
+    v[11] = text("f");
+    v[12] = text("d");
+    v[13] = boolean(0);
+    v[14] = boolean(1);
+    v[15] = boolean(0);
+    v[16] = text("any");
     w->status = db_info_append(w->db, w->view, v);
 }
 
@@ -2061,6 +2341,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_CONSTRAINT: return constraint_rows(db, view);
     case INFO_PG_ATTRDEF: return attrdef_rows(db, view);
     case INFO_PG_PROC: return proc_rows(db, view);
+    case INFO_PG_DEPEND: return depend_rows(db, view);
     case INFO_PG_STATS: return db_stats_rows(db, view);
     case INFO_PG_AM:
         for (i = 0; status == DB_OK && i < sizeof(methods) / sizeof(methods[0]); i++) {
@@ -2088,7 +2369,17 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         comment_walk_t walk;
         memset(&walk, 0, sizeof(walk));
         walk.view = view;
-        return db_comment_each(db, description_row, &walk);
+        status = db_comment_each(db, description_row, &walk);
+        if (status == DB_OK && !walk.public_comment) {
+            /* PostgreSQL's own comment of the public schema, as pg_dump
+             * expects of a schema left as it was made. */
+            v[0] = integer(2200);
+            v[1] = integer(2615);
+            v[2] = integer(0);
+            v[3] = text("standard public schema");
+            status = db_info_append(db, view, v);
+        }
+        return status;
     }
     case INFO_PG_COLLATION: {
         static const struct { long oid; const char *name, *provider; } fixed[] = {
@@ -2113,7 +2404,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         while (status == DB_OK && relation_next(db, &w, &r)) {
             const db_sequence_t *seq;
             if (r.kind != 'S') continue;
-            seq = r.table->sequence;
+            seq = r.identity ? r.table->identity : r.table->sequence;
+            if (!seq) continue;
             nulls(v, 11);
             if (view->info == INFO_PG_SEQUENCE) {
                 v[0] = integer(r.oid);
@@ -2125,8 +2417,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
                 v[6] = bigint(1);
                 v[7] = boolean(seq->cycle);
             } else {
-                v[0] = schema_text(r.table->name, schema);
-                v[1] = text(db_bare_name(r.table->name));
+                v[0] = schema_text(relation_key(&r), schema);
+                v[1] = text(db_bare_name(relation_key(&r)));
                 v[2] = text(db_schema_owner(db, r.table->name));
                 v[3] = text(seq->type == DB_BIGINT ? "bigint" : seq->smallint ? "smallint" : "integer");
                 sequence_value(db, &seq->start, &v[4]);
@@ -2491,7 +2783,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"dsadb_regnamespace", PGF_REGNAMESPACE, 1, 1, DB_TEXT}, {"dsadb_regrole", PGF_REGROLE, 1, 1, DB_TEXT},
     {"dsadb_regproc", PGF_REGPROC, 1, 1, DB_TEXT},
     {"dsadb_ledger_digest", PGF_LEDGER_DIGEST, 0, 0, DB_TEXT},
-    {"dsadb_ledger_verify", PGF_LEDGER_VERIFY, 1, 1, DB_BIGINT}
+    {"dsadb_ledger_verify", PGF_LEDGER_VERIFY, 1, 1, DB_BIGINT},
+    {"acldefault", PGF_ACLDEFAULT, 2, 2, DB_ARRAY + DB_TEXT},
+    {"pg_get_function_sqlbody", PGF_FUNCTION_SQLBODY, 1, 1, DB_TEXT}
 };
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
 
@@ -2525,6 +2819,25 @@ static db_status_t text_result(db_stmt_t *s, const char *t, db_value_t *out)
     out->type = DB_TEXT;
     out->u.basic.text.data = copy;
     out->u.basic.text.size = size;
+    return DB_OK;
+}
+
+/* A view's query as pg_get_viewdef gives it: ending in ';'. */
+static db_status_t view_definition(db_stmt_t *s, const char *query, db_value_t *out)
+{
+    size_t n;
+    char *copy;
+    n = strlen(query);
+    while (n && (query[n - 1] == ' ' || query[n - 1] == '\n' || query[n - 1] == '\t')) n--;
+    copy = (char *)db_text_alloc(s, n + 2);
+    if (!copy) return db_alloc_error(s->db);
+    memcpy(copy, query, n);
+    if (!n || query[n - 1] != ';') copy[n++] = ';';
+    copy[n] = '\0';
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = n;
     return DB_OK;
 }
 
@@ -2579,6 +2892,12 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             if (args[k].type == DB_NULL) return DB_OK;
     }
     switch (code) {
+    case PGF_ACLDEFAULT:
+        /* An object's default privileges: none listed, as grants are
+         * dsadb's own (pg_dump then writes no GRANT or REVOKE). */
+        return DB_OK;
+    case PGF_FUNCTION_SQLBODY:
+        return function_body(s, oid, out);
     case PGF_LEDGER_DIGEST:
         return db_ledger_digest(s, out);
     case PGF_LEDGER_VERIFY:
@@ -2607,6 +2926,8 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         constraint_definition(&c, buffer, sizeof(buffer));
         return text_result(s, buffer, out);
     case PGF_GET_VIEWDEF:
+        /* The query, ending in ';' as PostgreSQL's does (pg_dump takes
+         * the last character off). */
         if (args[0].type == DB_TEXT && !strtol(args[0].u.basic.text.data, NULL, 10)) {
             /* By name. */
             const char *name;
@@ -2614,18 +2935,18 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             name = args[0].u.basic.text.data;
             found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
             if (!found || !(*found)->view_text) return DB_OK;
-            return text_result(s, (*found)->view_text, out);
+            return view_definition(s, (*found)->view_text, out);
         }
         if (!relation_by_oid(db, oid, &r)) return DB_OK;
         if (r.kind == 'm') {
             char *query;
             db_status_t status;
             query = db_matview_text(db, r.table->name);
-            status = text_result(s, query, out);
+            status = query ? view_definition(s, query, out) : DB_OK;
             db_free(db, query);
             return status;
         }
-        return text_result(s, r.table->view_text, out);
+        return r.table->view_text ? view_definition(s, r.table->view_text, out) : DB_OK;
     case PGF_FUNCTION_RESULT: case PGF_FUNCTION_ARGUMENTS: {
         int found;
         db_status_t status;
@@ -2708,6 +3029,14 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             const db_column_t *col;
             col = (const db_column_t *)ds_vec_at(&(*found)->columns, i);
             if (strcmp(col->name, args[1].u.basic.text.data)) continue;
+            if ((*found)->identity && (*found)->identity_column == i) {
+                char key[160];
+                db_identity_sequence_name(db, *found, key, sizeof(key));
+                buffer[0] = '\0';
+                if (!db_schema_length(key)) strcpy(buffer, "public.");
+                qualified(key, buffer + strlen(buffer));
+                return text_result(s, buffer, out);
+            }
             if (db_sequence_default(col)) {
                 buffer[0] = '\0';
                 qualified(col->sequence, buffer);
@@ -2730,7 +3059,7 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             put_ident(buffer, r.index_name);
             return text_result(s, buffer, out);
         }
-        qualified(r.table->name, buffer);
+        qualified(relation_key(&r), buffer);
         return text_result(s, buffer, out);
     case PGF_REGTYPE:
         format_type(db, oid, -1, buffer);
@@ -2988,6 +3317,50 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     }
 }
 
+/* PostgreSQL's catalogs' own oids, as its pg_class has them. */
+static const struct { const char *name; long oid; } catalog_oids[] = {
+    {"pg_class", 1259}, {"pg_proc", 1255}, {"pg_type", 1247}, {"pg_attribute", 1249},
+    {"pg_constraint", 2606}, {"pg_trigger", 2620}, {"pg_namespace", 2615}, {"pg_index", 2610},
+    {"pg_rewrite", 2618}, {"pg_description", 2609}, {"pg_database", 1262}, {"pg_authid", 1260},
+    {"pg_collation", 3456}, {"pg_policy", 3256}, {"pg_am", 2601}, {"pg_extension", 3079},
+    {"pg_depend", 2608}, {"pg_attrdef", 2604}, {"pg_inherits", 2611}, {"pg_language", 2612},
+    {"pg_enum", 3501}, {"pg_sequence", 2224}, {"pg_tablespace", 1213}, {"pg_publication", 6104},
+    {"pg_publication_rel", 6106}, {"pg_publication_namespace", 6237}, {"pg_subscription", 6100},
+    {"pg_statistic_ext", 3381}, {"pg_auth_members", 1261}, {"pg_cast", 2605}, {"pg_operator", 2617},
+    {"pg_opclass", 2616}, {"pg_opfamily", 2753}, {"pg_conversion", 2607}, {"pg_aggregate", 2600},
+    {"pg_event_trigger", 3466}, {"pg_foreign_data_wrapper", 2328}, {"pg_foreign_server", 1417},
+    {"pg_foreign_table", 3118}, {"pg_user_mapping", 1418}, {"pg_default_acl", 826}, {"pg_init_privs", 3394},
+    {"pg_seclabel", 3596}, {"pg_shdescription", 2396}, {"pg_transform", 3576}, {"pg_ts_config", 3602},
+    {"pg_ts_dict", 3600}, {"pg_ts_parser", 3601}, {"pg_ts_template", 3764}, {"pg_largeobject_metadata", 2995},
+    {"pg_partitioned_table", 3350}, {"pg_range", 3541}, {"pg_roles", 1260}, {"pg_user", 1260},
+    {"pg_amop", 2602}, {"pg_amproc", 2603}, {"pg_statistic", 2619}, {"pg_largeobject", 2613},
+    {"pg_db_role_setting", 2964}, {"pg_parameter_acl", 6243}, {"pg_subscription_rel", 6102},
+    {"pg_replication_origin", 6000}, {"pg_statistic_ext_data", 3429}, {"pg_shdepend", 1214},
+    {"pg_ts_config_map", 3603}
+};
+
+static long catalog_oid(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof(catalog_oids) / sizeof(catalog_oids[0]); i++)
+        if (!strcmp(catalog_oids[i].name, name)) return catalog_oids[i].oid;
+    return 0;
+}
+
+/* PostgreSQL's tableoid: the oid of the relation a row is in. */
+long db_pg_table_oid(db_t *db, const db_table_t *t)
+{
+    long oid;
+    if (!t || !t->name) return 0;
+    if (t->info) return catalog_oid(db_bare_name(t->name));
+    oid = 0;
+    if (db_pg_lookup_oid(db, PGF_REGCLASS, t->name, &oid) != DB_OK) {
+        db_clear_error(db);
+        return 0;
+    }
+    return oid;
+}
+
 /* 'name'::regclass and its kind: the oid a name has (a number is one). */
 db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
 {
@@ -3028,18 +3401,7 @@ db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
     }
     /* A relation: [schema.]name, quotes and pg_catalog's own (a fixed oid). */
     if (!strncmp(name, "pg_catalog.", 11)) {
-        static const struct { const char *name; long oid; } catalogs[] = {
-            {"pg_class", 1259}, {"pg_proc", 1255}, {"pg_type", 1247}, {"pg_attribute", 1249},
-            {"pg_constraint", 2606}, {"pg_trigger", 2620}, {"pg_namespace", 2615}, {"pg_index", 2610},
-            {"pg_rewrite", 2618}, {"pg_description", 2609}, {"pg_database", 1262}, {"pg_authid", 1260},
-            {"pg_collation", 3456}, {"pg_policy", 3256}, {"pg_am", 2601}
-        };
-        for (i = 0; i < sizeof(catalogs) / sizeof(catalogs[0]); i++)
-            if (!strcmp(catalogs[i].name, name + 11)) {
-                *out = catalogs[i].oid;
-                return DB_OK;
-            }
-        *out = 0;
+        *out = catalog_oid(name + 11);
         return DB_OK;
     }
     if (!strncmp(name, "public.", 7)) name += 7;
@@ -3047,15 +3409,21 @@ db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
     bare = dot ? dot + 1 : name;
     memset(&w, 0, sizeof(w));
     while (relation_next(db, &w, &r)) {
-        const char *rname;
-        rname = r.kind == 'i' ? r.index_name : db_bare_name(r.table->name);
+        const char *rname, *owner;
+        rname = r.kind == 'i' ? r.index_name : db_bare_name(relation_key(&r));
+        owner = r.identity ? r.sequence : r.table->name;
         if (strcmp(rname, bare)) continue;
         if (dot) {
             size_t n;
-            n = db_schema_length(r.table->name);
-            if (n != (size_t)(dot - name) || strncmp(r.table->name, name, n)) continue;
-        } else if (db_schema_length(r.table->name)) continue;
+            n = db_schema_length(owner);
+            if (n != (size_t)(dot - name) || strncmp(owner, name, n)) continue;
+        } else if (db_schema_length(owner)) continue;
         *out = r.oid;
+        return DB_OK;
+    }
+    /* pg_catalog is searched first, whatever search_path says. */
+    if (!dot && catalog_oid(name)) {
+        *out = catalog_oid(name);
         return DB_OK;
     }
     {

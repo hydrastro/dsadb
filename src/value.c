@@ -221,6 +221,13 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
         column.type = type;
         status = db_collection_literal(stmt, &column, ins->value.u.basic.text.data, ins->value.u.basic.text.size,
                                        &typed);
+        if (status == DB_OK && typed.u.basic.text.data) {
+            /* The constant outlives the execution's scratch text. */
+            char *kept;
+            kept = db_arena_copy(stmt, typed.u.basic.text.data, typed.u.basic.text.size);
+            if (!kept) return db_alloc_error(stmt->db);
+            typed.u.basic.text.data = kept;
+        }
     } else status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
     if (status != DB_OK) return status;
     ins->value = typed;
@@ -244,6 +251,31 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
             if ((int)stmt->stack[first + k].u.basic.integer == DB_UNKNOWN)
                 parameter_wants(stmt, program, stmt->stack[first + k].u.basic.text.size,
                                 db_spatial_argument(ins->op, k));
+        return DB_OK;
+    }
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
+        /* CASE's results: an untyped string beside an array result reads
+         * as PostgreSQL's array text ('{}'), as the result's type. */
+        size_t start;
+        start = ins->op == OP_SIMPLE_CASE ? 1 : 0;
+        n = ins->index;
+        anchor = DB_NULL;
+        for (k = start; k < n && anchor == DB_NULL; k++) {
+            if (k != n - 1 && (k - start) % 2 == 0) continue;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            if (db_is_array(type) && !untyped_at(program, stmt->stack[first + k].u.basic.text.size)) anchor = type;
+        }
+        if (anchor == DB_NULL) return DB_OK;
+        for (k = start; k < n; k++) {
+            if (k != n - 1 && (k - start) % 2 == 0) continue;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            if (type == DB_TEXT && untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
+                int slot;
+                status = coerce_at(stmt, program, stmt->stack[first + k].u.basic.text.size, anchor, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
         return DB_OK;
     }
     if (ins->op != OP_IN && ins->op != OP_BETWEEN && ins->op != OP_BETWEEN_SYMMETRIC && ins->op != OP_COALESCE &&
