@@ -74,10 +74,10 @@ Since dynamic row-level policies can change without executing SQL,
 non-owners cannot build a retained index on a database with row
 security configured. Use an ordinary SQL query under those roles.
 
-This is not a persistent index, a SQL operator, a remote API, or an HNSW
-or IVFFlat implementation. Existing index declarations work as before.
-Ordinary SQL nearest-neighbor queries still rank exhaustively over their
-eligible candidates. All C calls require the same external serialization
+This is not a persistent index, a SQL operator or a remote API. SQL's
+own approximate search is the [HNSW index](sql.md#hnsw-indexes): a
+catalog object kept as rows change, which ordinary `ORDER BY` a distance
+`LIMIT n` queries read. All C calls require the same external serialization
 as the rest of the database API.
 
 ## Python

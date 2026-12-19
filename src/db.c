@@ -8945,6 +8945,116 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken, size_t limit)
     return DB_OK;
 }
 
+/* ORDER BY a vector distance LIMIT n through an HNSW index (plan.c's
+ * vector_index): the rows the graph finds nearest the query vector are
+ * the candidates the top-N weighs, each read and ranked by its exact
+ * distance. With a WHERE, the search widens until n of them meet it. The
+ * statement reads every row as before when that would weigh a quarter of
+ * the graph, when the graph proposes fewer rows than n, when the graph
+ * cannot answer the query vector, or when rows it does not hold could
+ * rank among the first (NULL vectors under NULLS FIRST, vectors it cannot
+ * hold). */
+static db_status_t vector_access(db_stmt_t *s, int *taken)
+{
+    db_index_t *ix;
+    const db_order_t *key;
+    const db_expr_t *e, *a, *b;
+    const db_value_t *row;
+    db_row_holder_t held;
+    db_value_t query;
+    double *values;
+    size_t count, window, ef, n, i, passed, live;
+    int usable;
+    db_status_t status;
+    if (s->pushed_active) {
+        s->range_active = s->probe_exact = 0;
+        s->probe_count = 0;
+        s->pushed_active = 0;
+    }
+    window = s->keep;
+    if (!s->db->settings[DB_SETTING_VECTOR_INDEX_SCANS] || !window || !s->table || s->table->disk ||
+        (size_t)s->vector_index > ds_vec_size(&s->table->indexes)) return DB_OK;
+    ix = *(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1);
+    if (ix->options.method != DB_METHOD_HNSW || ix->count != 1) return DB_OK;
+    key = (const db_order_t *)DB_VDATA(&s->order);
+    e = key->expr ? key->expr : ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].expr;
+    a = e->left;
+    b = e->right ? e->right : a->next;
+    query = bound_value(s, a->op == OP_COLUMN ? b : a);
+    status = db_vector_numbers(s->db, &query, &values, &count);
+    if (status != DB_OK || !values) {
+        /* The full read gives a NULL query's ranks and a bad one's error. */
+        db_clear_error(s->db);
+        return DB_OK;
+    }
+    status = db_hnsw_ready(s->db, s->table, ix);
+    if (status == DB_CANCELLED) {
+        db_free(s->db, values);
+        return status;
+    }
+    if (status != DB_OK) {
+        db_free(s->db, values);
+        db_clear_error(s->db);
+        return DB_OK;
+    }
+    live = db_hnsw_live(ix);
+    {
+        /* Rows the graph does not hold: NULL vectors rank first under
+         * NULLS FIRST, the ascending default; other ones the full read
+         * ranks or reports. */
+        size_t nulls, odd;
+        db_hnsw_excluded(ix, &nulls, &odd);
+        if (odd || (nulls && key->nulls_first)) {
+            db_free(s->db, values);
+            return DB_OK;
+        }
+    }
+    ef = (size_t)s->db->settings[DB_SETTING_HNSW_EF_SEARCH];
+    if (ef < window) ef = window;
+    passed = 0;
+    for (;;) {
+        status = db_hnsw_search(s->db, ix, values, count, ef, &s->index_slots, &s->index_capacity, &n, &usable);
+        if (status != DB_OK || !usable) break;
+        if (!s->predicate) {
+            passed = n;
+            break;
+        }
+        for (i = passed = 0; i < n; i++) {
+            memset(&held, 0, sizeof(held));
+            row = db_row_peek(s->db, s->table, db_slot(s->table, s->index_slots[i]), &held);
+            s->left_id = db_slot(s->table, s->index_slots[i])->id;
+            status = row ? db_test(s, s->predicate, row) : DB_DONE;
+            db_row_holder_release(s->db, &held);
+            if (status == DB_ROW) s->index_slots[passed++] = s->index_slots[i];
+            else if (status != DB_DONE) {
+                db_free(s->db, values);
+                return status;
+            }
+        }
+        status = DB_OK;
+        if (passed >= window || n < ef || ef >= live / 4) break;
+        ef = ef * 2 < live ? ef * 2 : live;
+    }
+    db_free(s->db, values);
+    if (status != DB_OK) {
+        db_clear_error(s->db);
+        return DB_OK;
+    }
+    if (!usable || passed < window) return DB_OK;
+    sort_slots(s->db, s->index_slots, passed);
+    s->probe_slots = s->index_slots;
+    s->probe_count = passed;
+    s->range_active = 1;
+    s->probe_exact = 0;
+    s->pushed_active = 1;
+    if (s->profile) {
+        s->profile->access = "hnsw index";
+        s->profile->candidates = passed;
+    }
+    *taken = 1;
+    return DB_OK;
+}
+
 /* The values the statement fixes for a column of a FROM derived table,
  * handed to its arms for this materialization (clear: taken back). */
 static void push_values(db_stmt_t *s, const db_derived_t *d, int clear)
@@ -9831,6 +9941,11 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     /* The window and the table's size now: heap or full sort. */
     if (stmt->kind == ST_SELECT && !stmt->explain_only) db_plan_select_window(stmt);
     indexed = pushed = 0;
+    if (stmt->vector_index && !stmt->explain_only) {
+        status = vector_access(stmt, &indexed);
+        if (status != DB_OK) goto failed;
+        pushed = indexed;
+    }
     /* Values pushed into an arm with its own index access: they come
      * first while they hold fewer rows than its index range (when its
      * ordered view is current), or a few; the arm's access otherwise. */

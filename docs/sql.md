@@ -3115,7 +3115,8 @@ distance, between any two arrays of numbers or such strings; the
 functions L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT, L1_DISTANCE,
 VECTOR_DIMS, VECTOR_NORM and L2_NORMALIZE take them too. The operators
 bind more tightly than comparisons and less than `+`, as in PostgreSQL.
-Nearest-neighbour ranking is exact. A [filtered search](hybrid-search.md)
+Nearest-neighbour ranking is exact, unless an [HNSW index](#hnsw-indexes)
+on the column proposes the rows. A [filtered search](hybrid-search.md)
 combines range, text and point indexes (`hybrid_search`, on by default)
 before evaluating vector distances. Whole-partition aggregates and
 [ordered ranks with QUALIFY](hybrid-search.md#nearest-matches-per-region)
@@ -3124,15 +3125,67 @@ predicates before the rank cutoff and pagination. For point indexes,
 `SET spatial_delta_limit = 512` reserves room for up to 512 changed slots
 at the next point probe.
 The default is 64 and the allowed range is 0 through 4096.
-HNSW and IVFFlat index definitions (with their operator classes and
-parameters) are accepted and build an ordinary index, so the search
-stays exact. Vectors of different dimensions, or with a NULL element,
-are an error; a cosine distance with a zero vector is NULL. The engine
+Vectors of different dimensions, or with a NULL element, are an error;
+a cosine distance with a zero vector is NULL. The engine
 rescales extreme finite inputs when evaluating L2 distance, cosine distance,
 VECTOR_NORM and L2_NORMALIZE so that large or tiny intermediate squares
 do not cause false overflow, zero or NULL results. If the final distance
 or norm is outside DOUBLE PRECISION range, it still raises `22003`.
 Between two operands that are not arrays, `<=>` is MySQL's NULL-safe equality.
+
+### HNSW indexes
+
+```sql
+CREATE INDEX items_embedding ON items USING hnsw (embedding vector_cosine_ops);
+SELECT id FROM items ORDER BY embedding <=> ? LIMIT 10;
+SELECT id FROM items WHERE category = 7 ORDER BY embedding <=> ? NULLS LAST LIMIT 10;
+SET hnsw_ef_search = 100;       -- more of the true nearest rows, slower
+SET vector_index_scans = off;   -- rank every row, exactly
+```
+
+An HNSW index is a hierarchical navigable small world graph (Malkov and
+Yashunin) over a vector column: `ORDER BY` the column's distance to a
+literal or parameter `LIMIT n`, on a statement that reads that one table
+whole, takes its rows from the graph instead of ranking every row. The
+operator class names the distance: `vector_l2_ops` (`<->`, the default),
+`vector_ip_ops` (`<#>`), `vector_cosine_ops` (`<=>`) or `vector_l1_ops`
+(`<+>`); a query by another distance ranks every row. `EXPLAIN` shows `IF
+vector_index_scans HNSW CANDIDATES USING INDEX name`.
+
+The answer is approximate as pgvector's is: the graph proposes the
+`hnsw_ef_search` rows (40 by default, at least `LIMIT` plus `OFFSET`) it
+finds nearest, and a near row it misses is left out. Each proposed row is
+read under the statement's own snapshot, privileges and row policies and
+ranked by its exact distance, so the rows returned are real ones, in
+their true order. With a `WHERE`, the search widens, doubling, until
+enough proposed rows meet it; when that would weigh a quarter of the
+graph, the statement ranks every row instead, so a filtered query never
+returns fewer rows than it should. It ranks every row, too, when rows the
+graph does not hold could come first: NULL vectors under `NULLS FIRST`
+(the ascending default here; write `NULLS LAST` to let the graph answer),
+or vectors it cannot hold (another dimension, a zero vector under the
+cosine distance, a non-finite element), whose distances the full read
+gives or reports.
+
+`CREATE INDEX` makes the graph from the rows, with `hnsw_m` links per
+node a layer (16, twice that on the bottom layer) and `hnsw_ef_construction`
+candidates weighed for each node (64); pgvector's `WITH (m, ef_construction)`
+is accepted and these settings decide. Writes are noted and folded in by
+the next search: a changed or deleted row leaves a dead node that
+searches pass through, `VACUUM`'s moves keep the graph, and past as many
+dead nodes as live ones it is made again. The graph lives in memory under
+`memory_limit`; a store reopened from its log or a snapshot keeps the
+index and its operator class and makes the graph at the first query. One
+that does not fit the budget is not tried again until the table grows or
+shrinks by an eighth, and the queries rank every row meanwhile.
+
+Over 100,000 vectors of 128 dimensions with the structure of real
+embeddings, `ORDER BY embedding <=> ? LIMIT 10` took 0.44 ms against 34
+ms for the exact ranking, finding 99.5% of the true ten (`hnsw_ef_search`
+40; 100% at 100, 0.73 ms); making the graph took 12 s. Vectors without
+structure, such as uniformly random ones in many dimensions, need a much
+larger `hnsw_ef_search` for the same share, as with any HNSW
+implementation. `OMIT=vector` builds keep the index as an ordinary one.
 
 ## Full-text search
 

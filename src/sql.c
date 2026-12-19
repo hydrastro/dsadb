@@ -8158,9 +8158,21 @@ static void index_parts(parser_t *p, db_unique_def_t *def, size_t *expressions)
             (*expressions)++;
         }
         p->stmt->index_parts_count++;
-        /* An operator class (vector_l2_ops, text_pattern_ops, ...). */
+        /* An operator class (vector_l2_ops, text_pattern_ops, ...): a
+         * vector index's names the distance it ranks by. */
         if (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "asc") && !keyword(p, "desc") &&
-            !keyword(p, "nulls") && !keyword(p, "collate")) advance(p);
+            !keyword(p, "nulls") && !keyword(p, "collate")) {
+            char name[32];
+            size_t size;
+            size = p->end - p->start;
+            if (def->count == 1 && size < sizeof(name)) {
+                size_t i;
+                for (i = 0; i < size; i++) name[i] = (char)tolower((unsigned char)p->sql[p->start + i]);
+                name[size] = '\0';
+                p->stmt->index_options.metric = db_vector_metric_find(name);
+            }
+            advance(p);
+        }
         if (!take_keyword(p, "asc")) take_keyword(p, "desc");
         if (take_keyword(p, "nulls")) {
             if (!take_keyword(p, "first")) expect_keyword(p, "last");

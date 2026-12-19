@@ -1,0 +1,353 @@
+"""HNSW indexes (CREATE INDEX ... USING hnsw (column opclass)): ORDER BY a
+vector distance LIMIT n takes its rows from the graph and ranks them by
+the exact distance. Each answer is checked against a Python model: the
+rows are real ones in exact distance order, meet the WHERE, and number
+min(n, the rows that qualify); recall against the exact answer stays
+high through inserts, updates, deletes, rollbacks, VACUUM and TRUNCATE;
+NULL vectors, vectors the graph cannot hold and a row policy keep the
+full read's answer; the operator class survives dumps and snapshots."""
+import importlib.util
+import math
+import os
+import random
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location('dsadb', sys.argv[1])
+dsadb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dsadb)
+checks = 0
+D = 8
+
+
+def check(got, want, label):
+    global checks
+    if got != want:
+        raise AssertionError((label, got, want))
+    checks += 1
+
+
+def l2(a, b):
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def cosine(a, b):
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    if not na or not nb:
+        return None
+    return 1.0 - sum(x * y for x, y in zip(a, b)) / (na * nb)
+
+
+def neg_ip(a, b):
+    return -sum(x * y for x, y in zip(a, b))
+
+
+def l1(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b))
+
+
+METRICS = {'l2': ('<->', l2), 'cosine': ('<=>', cosine), 'ip': ('<#>', neg_ip), 'l1': ('<+>', l1)}
+
+
+def vec(rng):
+    return [round(rng.uniform(-10, 10), 3) for _ in range(D)]
+
+
+class Model:
+    def __init__(self):
+        self.rows = {}
+
+    def answer(self, metric, q, k, where=lambda r: True):
+        f = METRICS[metric][1]
+        ranked = sorted((f(r['v'], q), i) for i, r in self.rows.items() if r['v'] is not None and where(r))
+        return ranked[:k]
+
+
+def query(db, metric, q, k, where='', nulls=''):
+    op = METRICS[metric][0]
+    sql = "SELECT id, embedding %s ? AS d FROM items %s ORDER BY embedding %s ? %s LIMIT %d" % (
+        op, ('WHERE ' + where) if where else '', op, nulls, k)
+    return db.execute(sql, (q, q))
+
+
+def verify(db, model, metric, q, k, where='', pred=lambda r: True, label=''):
+    """Real rows, exact distances in order, the WHERE met, the count full;
+    the share of the exact answer found."""
+    got = query(db, metric, q, k, where, 'NULLS LAST')
+    f = METRICS[metric][1]
+    want = model.answer(metric, q, k, pred)
+    check(len(got), len(want), ('count', label, metric, where))
+    last = None
+    for rid, d in got:
+        r = model.rows.get(rid)
+        check(r is not None and pred(r), True, ('real row meeting WHERE', label, rid))
+        exact = f(r['v'], q)
+        check(abs(d - exact) <= 1e-9 * max(1.0, abs(exact)), True, ('exact distance', label, rid, d, exact))
+        if last is not None:
+            check(d >= last - 1e-12, True, ('ordered', label))
+        last = d
+    found = set(rid for rid, _ in got)
+    # Ties at the cut may differ: count a row found when its distance is
+    # within the exact answer's.
+    cut = want[-1][0] if want else None
+    hits = sum(1 for rid in found if cut is not None and f(model.rows[rid]['v'], q) <= cut + 1e-12)
+    return hits, len(want)
+
+
+def plan(db, metric, where=''):
+    op = METRICS[metric][0]
+    return db.execute("EXPLAIN SELECT id FROM items %s ORDER BY embedding %s ? LIMIT 5" % (
+        ('WHERE ' + where) if where else '', op), ([0.0] * D,))[0][0]
+
+
+def load(db, model, rng, n, metric, nulls=0):
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, note TEXT, embedding VECTOR(%d))" % D)
+    db.execute("BEGIN")
+    for i in range(1, n + 1):
+        v = None if i <= nulls else vec(rng)
+        db.execute("INSERT INTO items VALUES (?, ?, ?, ?)", (i, i % 7, 'n%d' % i, v))
+        model.rows[i] = {'id': i, 'cat': i % 7, 'v': v}
+    db.execute("COMMIT")
+    db.execute("CREATE INDEX items_v ON items USING hnsw (embedding vector_%s_ops)" % metric)
+
+
+def recall_round(db, model, rng, metric, label, rounds=40, k=10, floor=0.9):
+    hits = total = 0
+    for _ in range(rounds):
+        q = vec(rng)
+        h, t = verify(db, model, metric, q, k, label=label)
+        hits += h
+        total += t
+    check(total == 0 or hits / float(total) >= floor, True, ('recall', label, metric, hits, total))
+
+
+def basics(metric, seed):
+    rng = random.Random(seed)
+    model = Model()
+    with dsadb.connect(memory_limit=1 << 28) as db:
+        load(db, model, rng, 1500, metric)
+        check('HNSW CANDIDATES USING INDEX items_v' in plan(db, metric), True, ('plan', metric))
+        other = [m for m in METRICS if m != metric][0]
+        check('HNSW' in plan(db, other), False, ('another distance reads every row', metric))
+        db.execute("SET hnsw_ef_search = 100")
+        recall_round(db, model, rng, metric, 'loaded')
+        # Filters: the search widens until n rows meet the WHERE.
+        for where in ("cat = 3", "cat IN (1, 2) AND id > 400", "id < 30", "note LIKE 'n1%'", "id = 7"):
+            allowed = set(r[0] for r in db.execute("SELECT id FROM items WHERE %s" % where))
+            for _ in range(8):
+                verify(db, model, metric, vec(rng), 10, where, lambda r, a=allowed: r['id'] in a,
+                       label='filtered')
+        # Changes: inserts, updates of the vector and of other columns,
+        # deletes, in transactions, some rolled back.
+        next_id = 1501
+        for step in range(6):
+            db.execute("BEGIN")
+            changes = []
+            for _ in range(60):
+                kind = rng.random()
+                ids = list(model.rows)
+                if kind < 0.35:
+                    v = vec(rng)
+                    db.execute("INSERT INTO items VALUES (?, ?, ?, ?)", (next_id, next_id % 7, 'x', v))
+                    changes.append(('ins', next_id, {'id': next_id, 'cat': next_id % 7, 'v': v}))
+                    next_id += 1
+                elif kind < 0.6:
+                    rid = rng.choice(ids)
+                    v = vec(rng)
+                    db.execute("UPDATE items SET embedding = ? WHERE id = ?", (v, rid))
+                    changes.append(('upd', rid, v))
+                elif kind < 0.75:
+                    rid = rng.choice(ids)
+                    db.execute("UPDATE items SET note = 'touched' WHERE id = ?", (rid,))
+                else:
+                    rid = rng.choice(ids)
+                    db.execute("DELETE FROM items WHERE id = ?", (rid,))
+                    changes.append(('del', rid, None))
+                applied = Model()
+                applied.rows = dict((i, dict(r)) for i, r in model.rows.items())
+                for c in changes:
+                    if c[0] == 'ins':
+                        applied.rows[c[1]] = dict(c[2])
+                    elif c[0] == 'upd' and c[1] in applied.rows:
+                        applied.rows[c[1]]['v'] = c[2]
+                    elif c[0] == 'del':
+                        applied.rows.pop(c[1], None)
+                if rng.random() < 0.1:
+                    verify(db, applied, metric, vec(rng), 10, label='in transaction')
+                model_now = applied
+            if step % 3 == 2:
+                db.execute("ROLLBACK")
+            else:
+                db.execute("COMMIT")
+                model.rows = model_now.rows
+            recall_round(db, model, rng, metric, 'after step %d' % step, rounds=15)
+        db.execute("VACUUM")
+        recall_round(db, model, rng, metric, 'after vacuum', rounds=15)
+        # Exact without the index.
+        db.execute("SET vector_index_scans = off")
+        q = vec(rng)
+        got = query(db, metric, q, 10, '', 'NULLS LAST')
+        want = model.answer(metric, q, 10)
+        check([r[0] for r in got], [i for _, i in want], ('exact when off', metric))
+        db.execute("SET vector_index_scans = on")
+        db.execute("TRUNCATE items")
+        model.rows.clear()
+        check(query(db, metric, vec(rng), 5), [], ('empty after truncate', metric))
+        for i in range(1, 200):
+            v = vec(rng)
+            db.execute("INSERT INTO items VALUES (?, ?, ?, ?)", (i, i % 7, 'y', v))
+            model.rows[i] = {'id': i, 'cat': i % 7, 'v': v}
+        recall_round(db, model, rng, metric, 'refilled', rounds=10)
+
+
+def nulls_and_odd_vectors():
+    rng = random.Random(11)
+    model = Model()
+    with dsadb.connect() as db:
+        load(db, model, rng, 400, 'l2', nulls=5)
+        q = vec(rng)
+        # NULLs first, the ascending default: the NULL vectors lead, as a
+        # full read gives.
+        got = db.execute("SELECT id FROM items ORDER BY embedding <-> ? LIMIT 8", (q,))
+        db.execute("SET vector_index_scans = off")
+        want = db.execute("SELECT id FROM items ORDER BY embedding <-> ? LIMIT 8", (q,))
+        db.execute("SET vector_index_scans = on")
+        check(got, want, 'NULL vectors first')
+        check(sorted(r[0] for r in got[:5]), [1, 2, 3, 4, 5], 'the NULL ones')
+        verify(db, model, 'l2', q, 8, label='NULLS LAST')
+        # A vector of another dimension: the full read reports it.
+        db.execute("ALTER TABLE items ADD COLUMN other DOUBLE PRECISION ARRAY")
+        db.execute("CREATE TABLE loose (id INTEGER PRIMARY KEY, embedding DOUBLE PRECISION ARRAY)")
+        db.execute("CREATE INDEX loose_v ON loose USING hnsw (embedding)")
+        db.execute("INSERT INTO loose VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[2.0, 2.0]), (3, ARRAY[0.0, 1.0])")
+        check(db.execute("SELECT id FROM loose ORDER BY embedding <-> ARRAY[1.0, 1.0], id LIMIT 2"),
+              [(1,), (3,)], 'small table')
+        db.execute("INSERT INTO loose VALUES (4, ARRAY[1.0, 1.0, 1.0])")
+        try:
+            db.execute("SELECT id FROM loose ORDER BY embedding <-> ARRAY[1.0, 1.0] LIMIT 2")
+        except dsadb.Error:
+            checks_ok = True
+        else:
+            checks_ok = False
+        check(checks_ok, True, 'another dimension still reported')
+        try:
+            db.execute("SELECT id FROM items ORDER BY embedding <-> ARRAY[1.0, 2.0] LIMIT 2")
+        except dsadb.Error:
+            checks_ok = True
+        else:
+            checks_ok = False
+        check(checks_ok, True, 'a query of another dimension reported')
+        # Cosine: a zero vector has no direction; the full read ranks it.
+        db.execute("CREATE TABLE dirs (id INTEGER PRIMARY KEY, embedding VECTOR(3))")
+        db.execute("CREATE INDEX dirs_v ON dirs USING hnsw (embedding vector_cosine_ops)")
+        db.execute("INSERT INTO dirs SELECT x, ARRAY[CAST(x AS DOUBLE PRECISION), 1.0, 2.0] "
+                   "FROM generate_series(1, 300) AS g(x)")
+        db.execute("INSERT INTO dirs VALUES (1000, '[0, 0, 0]')")
+        a = db.execute("SELECT id FROM dirs ORDER BY embedding <=> '[1, 1, 1]' NULLS LAST LIMIT 3")
+        db.execute("SET vector_index_scans = off")
+        b = db.execute("SELECT id FROM dirs ORDER BY embedding <=> '[1, 1, 1]' NULLS LAST LIMIT 3")
+        db.execute("SET vector_index_scans = on")
+        check(a, b, 'cosine with a zero vector')
+
+
+def policy():
+    rng = random.Random(3)
+    with dsadb.connect() as db:
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, owner TEXT, embedding VECTOR(%d))" % D)
+        rows = []
+        for i in range(1, 1201):
+            v = vec(rng)
+            rows.append((i, 'bob' if i % 3 == 0 else 'ann', v))
+        db.execute("BEGIN")
+        db.executemany("INSERT INTO items VALUES (?, ?, ?)", rows)
+        db.execute("COMMIT")
+        db.execute("CREATE INDEX items_v ON items USING hnsw (embedding)")
+        for sql in ("CREATE ROLE reader", "GRANT SELECT ON items TO reader",
+                    "ALTER TABLE items ENABLE ROW LEVEL SECURITY",
+                    "CREATE POLICY mine ON items USING (owner <> 'bob')"):
+            db.execute(sql)
+        db.execute("SET SESSION AUTHORIZATION reader")
+        for _ in range(20):
+            q = vec(rng)
+            got = db.execute("SELECT id, owner FROM items ORDER BY embedding <-> ? NULLS LAST LIMIT 10", (q,))
+            check(len(got), 10, 'policy count')
+            check(all(o != 'bob' for _, o in got), True, 'no row the policy hides')
+
+
+def persistence():
+    rng = random.Random(9)
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'live')
+        with dsadb.connect(live=path) as db:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(%d))" % D)
+            db.execute("CREATE INDEX items_cos ON items USING hnsw (embedding vector_cosine_ops)")
+            db.execute("CREATE INDEX items_ip ON items USING hnsw (embedding vector_ip_ops)")
+            db.execute("BEGIN")
+            db.executemany("INSERT INTO items VALUES (?, ?)", [(i, vec(rng)) for i in range(1, 300)])
+            db.execute("COMMIT")
+            text = db.dump()
+            check('USING hnsw ("embedding" vector_cosine_ops)' in text, True, ('dump', text[-400:]))
+        with dsadb.connect(live=path) as db:
+            check('items_cos' in db.execute("EXPLAIN SELECT id FROM items ORDER BY embedding <=> ? LIMIT 3",
+                                            ([1.0] * D,))[0][0], True, 'cosine after reopen')
+            check('items_ip' in db.execute("EXPLAIN SELECT id FROM items ORDER BY embedding <#> ? LIMIT 3",
+                                           ([1.0] * D,))[0][0], True, 'inner product after reopen')
+            check('HNSW' in db.execute("EXPLAIN SELECT id FROM items ORDER BY embedding <-> ? LIMIT 3",
+                                       ([1.0] * D,))[0][0], False, 'L2 has no index after reopen')
+            ddl = db.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'items_cos'")
+            check(len(ddl) == 1 and 'vector_cosine_ops' in ddl[0][0], True, ('indexdef', ddl))
+        snap = os.path.join(folder, 'items.snap')
+        with dsadb.connect() as db:
+            db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(%d))" % D)
+            db.execute("CREATE INDEX items_l1 ON items USING hnsw (embedding vector_l1_ops)")
+            db.execute("INSERT INTO items VALUES (1, ?)", (vec(rng),))
+            db.save(snap)
+        with dsadb.connect(load=snap) as db:
+            check('items_l1' in db.execute("EXPLAIN SELECT id FROM items ORDER BY embedding <+> ? LIMIT 3",
+                                           ([1.0] * D,))[0][0], True, 'L1 after a snapshot')
+
+
+def budget():
+    """A graph that does not fit memory_limit: the full read answers, and
+    later queries do not make it again."""
+    rng = random.Random(2)
+    dims = 256
+    with dsadb.connect(memory_limit=9 << 20) as db:
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, embedding VECTOR(%d))" % dims)
+        db.execute("CREATE INDEX items_v ON items USING hnsw (embedding)")
+        for i in range(1, 3001):
+            db.execute("INSERT INTO items VALUES (?, ?)", (i, [rng.uniform(-1, 1) for _ in range(dims)]))
+        for _ in range(3):
+            q = [rng.uniform(-1, 1) for _ in range(dims)]
+            got = db.execute("SELECT id FROM items ORDER BY embedding <-> ? LIMIT 5", (q,))
+            db.execute("SET vector_index_scans = off")
+            want = db.execute("SELECT id FROM items ORDER BY embedding <-> ? LIMIT 5", (q,))
+            db.execute("SET vector_index_scans = on")
+            check(got, want, 'over the budget, the full read')
+
+
+def settings():
+    with dsadb.connect() as db:
+        check(db.execute("SHOW hnsw_ef_search"), [('40',)], 'ef_search default')
+        check(db.execute("SHOW hnsw_m"), [('16',)], 'm default')
+        check(db.execute("SHOW hnsw_ef_construction"), [('64',)], 'ef_construction default')
+        check(db.execute("SHOW vector_index_scans"), [('on',)], 'scans default')
+        for bad in ("SET hnsw_ef_search = 0", "SET hnsw_m = 1", "SET hnsw_ef_construction = 1001"):
+            try:
+                db.execute(bad)
+            except dsadb.Error:
+                ok = True
+            else:
+                ok = False
+            check(ok, True, ('refused', bad))
+
+
+for metric, seed in (('l2', 1), ('cosine', 2), ('ip', 4), ('l1', 5)):
+    basics(metric, seed)
+nulls_and_odd_vectors()
+policy()
+persistence()
+budget()
+settings()
+print("HNSW indexes: %d checks passed" % checks)

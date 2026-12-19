@@ -43,6 +43,10 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | `serializable_isolation` | ssi | how SERIALIZABLE runs: ssi, beside the others with its dependencies watched ([serializable](transactions.md#serializable-beside-other-sessions-serializable-snapshot-isolation)); exclusive, keeping the database until it ends |
 | `max_pred_locks_per_relation` | 256 | SERIALIZABLE: past this many keys of one table read or rows written, the whole table is held |
 | `predicate_lock_map` | swiss | the map a SERIALIZABLE transaction keeps its holds in: any of the seven |
+| `vector_index_scans` | on | off: `ORDER BY` a vector distance ranks every row instead of the rows an [HNSW index](sql.md#hnsw-indexes) proposes |
+| `hnsw_ef_search` | 40 | the candidates an HNSW search weighs (at least the LIMIT): more finds more of the true nearest rows, slower |
+| `hnsw_m` | 16 | links per node on each layer of an HNSW graph made from now on (twice that on the bottom layer) |
+| `hnsw_ef_construction` | 64 | candidates weighed for each node an HNSW graph made from now on takes |
 
 With synchronous_commit off a one-row commit through the Python module
 took 15 µs at the median (on: 53 to 64 µs, the fsync's). `db_sync`

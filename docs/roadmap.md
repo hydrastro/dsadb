@@ -33,7 +33,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. Write-optimized storage is its own task (W03). |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates, DISTINCT and joined rows from each statement's changes. | Cubes answered from incremental views; outer joins and HAVING in them (A04). |
-| Vector | Exact SQL metrics, plus opt-in native C/Python cosine candidate search with a contiguous exact traversal and bounded Python search batches. | Workload-specific recall and latency evidence, plus a separate persistence/security design (V01). The temporary projection is not a persistent ANN index. |
+| Vector | Exact SQL metrics; [HNSW indexes](sql.md#hnsw-indexes) by any of pgvector's four distances, whose graph proposes the rows of `ORDER BY` a distance `LIMIT n` and the statement ranks them exactly under its snapshot, `WHERE` and row policies, kept as rows change; opt-in native C/Python cosine candidate search. | IVFFlat, quantized nodes, and the graph kept in snapshots instead of made again at open (V01). |
 | Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
 ## Local search and transactions
@@ -122,9 +122,10 @@ and after rollback, live reopen, and indexed-snapshot reads.
   text and point candidates before exact ranking. It can also skip a
   spatial index probe for a small complete candidate set and recheck the
   full predicate exactly; that limit (`hybrid_spatial_recheck_rows`) is
-  zero, off, by default. [Vector metrics](sql.md#vectors) remain
-  exact; the checked benchmark in [bench/README](../bench/README.md) does
-  not measure approximate indexing.
+  zero, off, by default. [Vector metrics](sql.md#vectors) are exact
+  unless an [HNSW index](sql.md#hnsw-indexes) proposes the rows
+  (`vector_index_scans`); the checked benchmark in
+  [bench/README](../bench/README.md) does not measure approximate indexing.
 - [Range-limited expiry](integer-maps.md#key-expiry) lets a caller
   reclaim a specific key band through ordinary transaction, WAL and
   constraint semantics.
@@ -204,8 +205,10 @@ copies vectors into a same-session in-memory handle and has an explicit
 exhaustive comparator. It cannot change ordinary SQL plans, retain a
 transactional index, or claim HNSW/IVFFlat support. The independent
 benchmark records recall as well as work; restrictive radius/candidate
-settings are workload choices, not defaults. Persistent approximate
-indexes need their own transaction, recovery and policy contract.
+settings are workload choices, not defaults. SQL's
+[HNSW indexes](sql.md#hnsw-indexes) have their own contract: the graph
+only proposes rows, which each statement reads under its snapshot,
+privileges and policies and ranks exactly.
 
 ## Still open
 
@@ -275,10 +278,9 @@ indexes need their own transaction, recovery and policy contract.
 
 ### Search
 
-- **Persistent approximate vector indexes (V01, V02, V03).** HNSW or
-  IVF, optionally quantized, chosen per index, under the contract in
-  [explicit native vector candidates](#explicit-native-vector-candidates).
-  Measure recall against the exact filtered answer while rows change.
+- **More approximate vector indexes (V01, V02, V03).** IVFFlat beside
+  [HNSW](sql.md#hnsw-indexes), quantized nodes chosen per index, and the
+  graph kept in snapshots and the log instead of made again at open.
 - **Persistent graph adjacency (G02).** Adjacency kept up to date by
   writes, instead of the compressed adjacency built for each query.
 
@@ -329,7 +331,7 @@ These come from a wider task list and are left out on purpose:
 | Plain or compressed pages | most / InnoDB, ClickHouse | planned (S10) | plain |
 | Plain or encrypted files | most / SQLCipher, TDE | planned (S10) | plain |
 | B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | planned (W03) | B+ tree |
-| Exact or approximate vectors | exact scans / HNSW, IVFFlat | exact SQL, opt-in [native cosine candidates](vector-ann.md); persistent indexes planned (V01) | exact |
+| Exact or approximate vectors | exact scans / HNSW, IVFFlat | [HNSW indexes](sql.md#hnsw-indexes) (`vector_index_scans`, `hnsw_ef_search`, `hnsw_m`, `hnsw_ef_construction`), opt-in [native cosine candidates](vector-ann.md); IVFFlat planned (V01) | approximate with an HNSW index, exact without |
 | Plain or tamper-evident tables | most / SQL Server's ledger tables | `WITH (ledger = on)`: [ledger tables](sql.md#ledger-tables), append-only | plain |
 
 ## How a feature is accepted

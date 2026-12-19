@@ -434,7 +434,16 @@ static void index_definition(db_t *db, const relation_t *r, char *out)
     parts = NULL;
     if (i < r->count && db_index_expression_text(db, r->index_name, &parts) != DB_OK) db_clear_error(db);
     if (parts && strlen(parts) < 1800) strcat(out, parts);
-    else column_list(r->table, r->columns, r->count, out);
+    else {
+        column_list(r->table, r->columns, r->count, out);
+        if (r->ix && r->count == 1 && db_vector_metric_name(r->ix->options.metric)) {
+            /* A vector index's operator class after its column. */
+            out[strlen(out) - 1] = '\0';
+            strcat(out, " ");
+            strcat(out, db_vector_metric_name(r->ix->options.metric));
+            strcat(out, ")");
+        }
+    }
     db_free(db, parts);
     if (r->nulls_not_distinct) strcat(out, " NULLS NOT DISTINCT");
     if (r->ix) {

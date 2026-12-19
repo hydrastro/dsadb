@@ -1023,6 +1023,7 @@ void db_index_default_options(const db_t *db, int method, db_index_options_t *ou
     out->map = db->settings[DB_SETTING_INDEX_MAP];
     out->order = method == DB_METHOD_HASH ? DB_MAP_SPEC(DB_ORDER_NONE, 0, 0, 0) : db->settings[DB_SETTING_INDEX_ORDER];
     out->method = method;
+    out->metric = 0;
 }
 
 /* The WITH clause that makes these structures again (map and order where
@@ -1050,7 +1051,7 @@ void db_index_with_text(const db_index_options_t *o, char *out, size_t room)
 /* Whether a store must keep the options: the built-in defaults are not. */
 int db_index_options_tuned(const db_index_options_t *o)
 {
-    return o->map != 0 || o->order != 0 || o->method != 0;
+    return o->map != 0 || o->order != 0 || o->method != 0 || o->metric != 0;
 }
 
 /* Whether stored options are ones CREATE INDEX could have made: each spec
@@ -1060,6 +1061,8 @@ int db_index_options_valid(const db_index_options_t *o)
     char text[96];
     long again;
     if (o->method < 0 || o->method >= DB_METHODS || o->map < 0 || o->order < 0) return 0;
+    if (o->metric < 0 || o->metric >= DB_VECTOR_METRICS ||
+        (o->metric && o->method != DB_METHOD_HNSW && o->method != DB_METHOD_IVFFLAT)) return 0;
     if (DB_MAP_KIND(o->map) >= DB_MAP_KINDS || DB_MAP_KIND(o->order) >= DB_ORDER_KINDS) return 0;
     db_map_spec_text(o->map, text, sizeof(text));
     if (!db_map_spec_parse(text, strlen(text), &again) || again != o->map || !db_map_spec_reserves(o->map)) return 0;
@@ -1115,6 +1118,7 @@ void db_index_free(db_t *db, db_index_t *ix)
     db_text_drop(ix);
     db_spatial_drop(ix);
     db_period_drop(ix);
+    db_hnsw_drop(ix);
     chains_destroy(db, &ix->chains);
     db_free(db, ix->name);
     db_free(db, ix);
@@ -1156,6 +1160,7 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
         if (ix->text) db_text_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
         if (ix->period) db_period_note(ix, pos);
+        if (ix->vector) db_hnsw_note(ix, pos);
     }
 }
 
@@ -1180,6 +1185,7 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
         if (ix->text) db_text_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
         if (ix->period) db_period_note(ix, pos);
+        if (ix->vector) db_hnsw_note(ix, pos);
     }
 }
 
@@ -1193,12 +1199,14 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = index_at(t, i);
         c = &ix->chains;
-        /* Rows renumbered: the view is built again when next wanted. */
+        /* Rows renumbered: the view is built again when next wanted; an
+         * HNSW graph's nodes follow their rows. */
         if (from != to) {
             order_drop(ix);
             db_text_drop(ix);
             db_spatial_drop(ix);
             db_period_drop(ix);
+            db_hnsw_repoint(ix, from, to);
         }
         if (from == to || !row_hash(ix, row, &h)) continue;
         c->next[to] = c->next[from];
@@ -1239,6 +1247,7 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
         db_text_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
         db_period_drop(index_at(t, i));
+        db_hnsw_drop(index_at(t, i));
     }
     *old = chains;
     return DB_OK;
@@ -1253,6 +1262,7 @@ void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t co
         db_text_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
         db_period_drop(index_at(t, i));
+        db_hnsw_drop(index_at(t, i));
     }
     for (i = 0; i < count; i++) {
         if (keep_current || i >= ds_vec_size(&t->indexes)) chains_destroy(db, &old[i]);

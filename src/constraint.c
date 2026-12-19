@@ -417,7 +417,14 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
         db_index_default_options(db, s->index_options.method, &options);
         if (s->index_given & 1) options.map = s->index_options.map;
         if (s->index_given & 2) options.order = s->index_options.order;
+        if (options.method == DB_METHOD_HNSW || options.method == DB_METHOD_IVFFLAT)
+            options.metric = s->index_options.metric;
         status = db_index_new(db, t, def->name, def->index, def->count, &options, &ix);
+        /* An HNSW index's graph is made now, not by the first query. */
+        if (status == DB_OK && options.method == DB_METHOD_HNSW && !t->disk) {
+            status = db_hnsw_ready(db, t, ix);
+            if (status != DB_OK) db_index_free(db, ix);
+        }
     }
     if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
     ds_vec_push(&t->indexes, &ix);

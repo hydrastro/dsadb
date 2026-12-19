@@ -2833,6 +2833,54 @@ static int distance_order(const db_stmt_t *s)
     return db_leaf_distance(p);
 }
 
+/* ORDER BY a vector distance between a column and a fixed vector, with a
+ * LIMIT, over a table read whole by a statement that reads one table: an
+ * HNSW index on the column by the same distance proposes the rows the
+ * top-N weighs (db.c's vector_access), when vector_index_scans is on as
+ * the statement runs. 1 + the index's place, or 0. */
+static int plan_vector_index(const db_stmt_t *s)
+{
+    const db_order_t *key;
+    const db_expr_t *e, *a, *b, *column, *other;
+    const db_index_t *ix;
+    size_t i;
+    int metric;
+    if (!s->distance_order || s->kind != ST_SELECT || !s->table || s->table->disk || s->info ||
+        ds_vec_size(&s->joins) || s->left_derived || s->compound || s->grouped || s->windowed || s->distinct ||
+        (s->limit == DB_NONE && !s->limit_parameter) || s->percent || s->with_ties || s->series ||
+        s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id ||
+        s->upper_id || s->auto_value || s->unique_probe || s->index_probe || s->spatial_index ||
+        s->period_index || s->range_index || s->order_index || s->filter_text || s->bitmap_count ||
+        s->uses_sample || s->sample_filter || ds_vec_size(&s->outer_refs)) return 0;
+    key = (const db_order_t *)DB_VDATA(&s->order);
+    if (key->descending) return 0;
+    e = key->expr;
+    if (!e && key->slot < ds_vec_size(&s->projections))
+        e = ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].expr;
+    if (!e) return 0;
+    switch (e->op) {
+    case OP_L2_DISTANCE: metric = DB_VECTOR_L2; break;
+    case OP_NEG_INNER_PRODUCT: metric = DB_VECTOR_IP; break;
+    case OP_COSINE_DISTANCE: case OP_SPACESHIP: metric = DB_VECTOR_COSINE; break;
+    case OP_L1_DISTANCE: metric = DB_VECTOR_L1; break;
+    default: return 0;
+    }
+    a = e->left;
+    b = a ? (e->right ? e->right : a->next) : NULL;
+    if (!a || !b) return 0;
+    column = a->op == OP_COLUMN ? a : b->op == OP_COLUMN ? b : NULL;
+    other = column == a ? b : a;
+    if (!column || (other->op != OP_LITERAL && other->op != OP_PARAM) || column->index >= s->left_width ||
+        column->index >= ds_vec_size(&s->table->columns)) return 0;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(const db_index_t **)ds_vec_at((ds_vec_t *)&s->table->indexes, i);
+        if (ix->options.method != DB_METHOD_HNSW || ix->count != 1 || ix->columns[0] != column->index ||
+            (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
+        return (int)i + 1;
+    }
+    return 0;
+}
+
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
 #define REACH_PLAN " | NATIVE BREADTH FIRST SEARCH OVER CSR"
@@ -2841,7 +2889,7 @@ static int distance_order(const db_stmt_t *s)
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *window;
-    const char *page_build, *page_probe;
+    const char *page_build, *page_probe, *vector_name;
     db_derived_t *source;
     db_join_t *join;
     size_t i, n;
@@ -2976,7 +3024,11 @@ static db_status_t describe_plan(db_stmt_t *s)
                               s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
     s->distance_order = distance_order(s);
+    s->vector_index = plan_vector_index(s);
+    vector_name = s->vector_index ?
+        (*(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1))->name : NULL;
     n = (s->spatial_radius ? strlen(" (RADIUS)") : 0) +
+        (vector_name ? strlen(" | IF vector_index_scans HNSW CANDIDATES USING INDEX ") + strlen(vector_name) : 0) +
         (s->spatial_index ? strlen(" | IF hybrid_search RTREE CANDIDATES WITH RECHECK ") + strlen(s->spatial_index->name) : 0) +
         (s->distance_order ? strlen(" | EXACT VECTOR RANK") : 0) +
         (s->filter_text ? strlen(" | IF hybrid_search ADAPTIVE TEXT INTERSECTION USING INDEX ") +
@@ -3034,6 +3086,10 @@ static db_status_t describe_plan(db_stmt_t *s)
         strcat(s->plan, " | IF hybrid_search RTREE CANDIDATES WITH RECHECK ");
         strcat(s->plan, s->spatial_index->name);
         if (s->spatial_radius) strcat(s->plan, " (RADIUS)");
+    }
+    if (vector_name) {
+        strcat(s->plan, " | IF vector_index_scans HNSW CANDIDATES USING INDEX ");
+        strcat(s->plan, vector_name);
     }
     if (s->distance_order) strcat(s->plan, " | EXACT VECTOR RANK");
     strcat(s->plan, group);

@@ -444,7 +444,8 @@ static void write_index_options(snapshot_stream_t *s, const db_index_options_t *
 {
     write_u32(s, (size_t)o->map);
     write_u32(s, (size_t)o->order);
-    write_byte(s, o->method);
+    /* A vector index's operator class in the high half of the method's byte. */
+    write_byte(s, o->method | (o->metric << 4));
 }
 
 /* Only integer keys fit the 32-bit key suffix. Other tables retain
@@ -3626,6 +3627,8 @@ static void read_index_options(snapshot_stream_t *s, db_index_options_t *o)
     o->map = (long)read_u32(s);
     o->order = (long)read_u32(s);
     o->method = read_byte(s);
+    o->metric = o->method >> 4;
+    o->method &= 15;
     if (s->status == DB_OK && !db_index_options_valid(o)) corrupt(s);
 }
 

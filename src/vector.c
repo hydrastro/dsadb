@@ -7,6 +7,32 @@
 #include <stdlib.h>
 #include <time.h>
 
+/* pgvector's operator classes for vector indexes, by DB_VECTOR_*. */
+static const char *const metric_names[DB_VECTOR_METRICS] = {
+    NULL, "vector_l2_ops", "vector_ip_ops", "vector_cosine_ops", "vector_l1_ops"
+};
+
+const char *db_vector_metric_name(int metric)
+{
+    return metric > 0 && metric < DB_VECTOR_METRICS ? metric_names[metric] : NULL;
+}
+
+/* An operator class's DB_VECTOR_*, halfvec's as vector's; 0 for another. */
+int db_vector_metric_find(const char *name)
+{
+    int i;
+    if (!name) return 0;
+    if (!strncmp(name, "halfvec_", 8)) {
+        char text[32];
+        if (strlen(name) >= sizeof(text) - 1) return 0;
+        sprintf(text, "vector_%s", name + 8);
+        return db_vector_metric_find(text);
+    }
+    for (i = 1; i < DB_VECTOR_METRICS; i++)
+        if (!strcmp(name, metric_names[i])) return i;
+    return 0;
+}
+
 #ifdef DSADB_OMIT_VECTOR
 /* This build leaves vectors out (make OMIT=...): calls that need it fail
  * with SQLSTATE 0A000, and the engine keeps working without it. */
@@ -46,6 +72,13 @@ db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_v
 {
     (void)ins; (void)args; (void)out;
     return omitted(s->db);
+}
+db_status_t db_vector_numbers(db_t *db, const db_value_t *v, double **values, size_t *count)
+{
+    (void)v;
+    *values = NULL;
+    *count = 0;
+    return omitted(db);
 }
 
 #else
@@ -205,6 +238,34 @@ static db_status_t view_vector(db_t *db, const db_value_t *v, vector_view_t *out
     }
     db_free(db, elements);
     out->count = n;
+    return DB_OK;
+}
+
+db_status_t db_vector_numbers(db_t *db, const db_value_t *v, double **values, size_t *count)
+{
+    vector_view_t view;
+    db_status_t status;
+    *values = NULL;
+    *count = 0;
+    if (v->type == DB_NULL) return DB_OK;
+    status = view_vector(db, v, &view);
+    if (status != DB_OK) {
+        /* A NULL element: no vector, as a NULL one. */
+        if (db->error.code == DB_TYPE && !strcmp(db->error.sqlstate, "22004")) {
+            db_clear_error(db);
+            return DB_OK;
+        }
+        return status;
+    }
+    if (!view.owned) {
+        double *copy;
+        copy = (double *)db_alloc(db, (view.count ? view.count : 1) * sizeof(double));
+        if (!copy) return db_alloc_error(db);
+        if (view.count) memcpy(copy, view.values, view.count * sizeof(double));
+        view.values = copy;
+    }
+    *values = view.values;
+    *count = view.count;
     return DB_OK;
 }
 

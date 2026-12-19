@@ -72,6 +72,30 @@
 #ifndef DSADB_DEFAULT_HYBRID_SEARCH
 #define DSADB_DEFAULT_HYBRID_SEARCH 1
 #endif
+/* HNSW indexes (hnsw.c): whether nearest-neighbour queries read them,
+ * the candidates a search weighs, and the graph's links per node and the
+ * candidates weighed for each node it takes; pgvector's defaults. */
+#ifndef DSADB_DEFAULT_VECTOR_INDEX_SCANS
+#define DSADB_DEFAULT_VECTOR_INDEX_SCANS 1
+#endif
+#ifndef DSADB_DEFAULT_HNSW_EF_SEARCH
+#define DSADB_DEFAULT_HNSW_EF_SEARCH 40
+#endif
+#ifndef DSADB_DEFAULT_HNSW_M
+#define DSADB_DEFAULT_HNSW_M 16
+#endif
+#ifndef DSADB_DEFAULT_HNSW_EF_CONSTRUCTION
+#define DSADB_DEFAULT_HNSW_EF_CONSTRUCTION 64
+#endif
+#if DSADB_DEFAULT_HNSW_EF_SEARCH < 1 || DSADB_DEFAULT_HNSW_EF_SEARCH > 1000
+#error DSADB_DEFAULT_HNSW_EF_SEARCH must be between 1 and 1000
+#endif
+#if DSADB_DEFAULT_HNSW_M < 2 || DSADB_DEFAULT_HNSW_M > 100
+#error DSADB_DEFAULT_HNSW_M must be between 2 and 100
+#endif
+#if DSADB_DEFAULT_HNSW_EF_CONSTRUCTION < 4 || DSADB_DEFAULT_HNSW_EF_CONSTRUCTION > 1000
+#error DSADB_DEFAULT_HNSW_EF_CONSTRUCTION must be between 4 and 1000
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_PROBE_LIMIT
 #define DSADB_DEFAULT_HYBRID_PROBE_LIMIT 16
 #endif
@@ -362,7 +386,18 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "facts, and keeps only those; 0 never does", NULL },
     { "index_advice", SETTING_BOOL, 0, 1, DSADB_DEFAULT_INDEX_ADVICE,
       "on notes each scan of a table whose condition on a column an index could have read, for "
-      "dsadb_index_advice; nothing is created", NULL }
+      "dsadb_index_advice; nothing is created", NULL },
+    { "vector_index_scans", SETTING_BOOL, 0, 1, DSADB_DEFAULT_VECTOR_INDEX_SCANS,
+      "on takes the rows of ORDER BY a vector distance LIMIT n from an HNSW index's graph, ranked exactly "
+      "(approximate: a near row the graph misses is left out); off ranks every row", NULL },
+    { "hnsw_ef_search", SETTING_INT, 1, 1000, DSADB_DEFAULT_HNSW_EF_SEARCH,
+      "candidates an HNSW search weighs (at least the LIMIT): more finds more of the true nearest rows, "
+      "slower", NULL },
+    { "hnsw_m", SETTING_INT, 2, 100, DSADB_DEFAULT_HNSW_M,
+      "links per node on each layer of an HNSW graph made after (twice that on the bottom layer)", NULL },
+    { "hnsw_ef_construction", SETTING_INT, 4, 1000, DSADB_DEFAULT_HNSW_EF_CONSTRUCTION,
+      "candidates weighed for each node an HNSW graph made after takes: more makes a better graph, slower",
+      NULL }
 };
 
 static int spec_kind(int kind)
@@ -482,7 +517,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
-    case DB_SETTING_DISTINCT_MAP:
+    case DB_SETTING_DISTINCT_MAP: case DB_SETTING_VECTOR_INDEX_SCANS: case DB_SETTING_HNSW_EF_SEARCH:
         return "Query Tuning / Planner Method Configuration";
     case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
         return "Query Tuning / Other Planner Options";

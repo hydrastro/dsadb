@@ -165,7 +165,14 @@ int db_spec_choice(int family, int i, const char **name, char *parameters, size_
 typedef struct db_index_options {
     long map, order;
     int method;                     /* USING: DB_METHOD_*. */
+    int metric;                     /* A vector index's operator class: DB_VECTOR_*, 0 when none was named. */
 } db_index_options_t;
+/* pgvector's operator classes: the distance a vector index ranks by. */
+#define DB_VECTOR_L2 1             /* vector_l2_ops: <-> */
+#define DB_VECTOR_IP 2             /* vector_ip_ops: <#> */
+#define DB_VECTOR_COSINE 3         /* vector_cosine_ops: <=> */
+#define DB_VECTOR_L1 4             /* vector_l1_ops: <+> */
+#define DB_VECTOR_METRICS 5
 /* The access methods CREATE INDEX ... USING names, kept to show and dump:
  * a hash index keeps no ordered view unless WITH (order = ...) asks; every
  * other builds what btree does. */
@@ -398,6 +405,8 @@ typedef struct db_index {
     struct db_index_space *space; /* Optional dsa R-tree, discarded on mutation. */
     struct db_index_period *period; /* Optional dsa interval tree on (start, end) (period.c). */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
+    struct db_index_vector *vector; /* USING hnsw: its graph, once a nearest-neighbour query wanted it (hnsw.c). */
+    size_t vector_refused;          /* 1 + the rows its graph ran out of memory at, 0 if it did not. */
     unsigned long stat_scans;      /* pg_stat_user_indexes: its probes and range reads. */
     double stat_last_scan;
 } db_index_t;
@@ -1924,6 +1933,10 @@ enum {
     DB_SETTING_MDX_COLUMN_NAMES,
     DB_SETTING_MDX_CROSSJOIN_PRUNING,
     DB_SETTING_INDEX_ADVICE,
+    DB_SETTING_VECTOR_INDEX_SCANS,
+    DB_SETTING_HNSW_EF_SEARCH,
+    DB_SETTING_HNSW_M,
+    DB_SETTING_HNSW_EF_CONSTRUCTION,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2434,6 +2447,7 @@ struct db_stmt {
     struct db_spill *spill;
     db_search_stats_t search_stats;
     int distance_order;           /* Pure two-leaf vector distance as first sort key. */
+    int vector_index;             /* 1 + the HNSW index whose graph proposes that sort's rows (plan.c), or 0. */
     db_sort_stats_t sort_stats, group_sort_stats, distinct_sort_stats;
     int sorted_distinct, with_ties, ties_done;
     struct db_group_cursor *group_cursor;
@@ -3202,6 +3216,26 @@ db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper);
 size_t db_index_order_size(const db_index_t *ix);
 int db_index_order_current(const db_table_t *t, const db_index_t *ix);
+/* An HNSW index's graph (hnsw.c): made or brought up to date with the
+ * table's rows; the slots of up to ef live rows nearest a query vector,
+ * nearest first (*usable 0 when the graph cannot answer it: another
+ * dimension, a zero vector under cosine); rows noted as they change or
+ * move; let go. */
+db_status_t db_hnsw_ready(db_t *db, db_table_t *t, db_index_t *ix);
+db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t dimensions, size_t ef,
+                           size_t **slots, size_t *capacity, size_t *count, int *usable);
+size_t db_hnsw_live(const db_index_t *ix);
+void db_hnsw_excluded(const db_index_t *ix, size_t *nulls, size_t *odd);
+void db_hnsw_note(db_index_t *ix, size_t slot);
+void db_hnsw_repoint(db_index_t *ix, size_t from, size_t to);
+void db_hnsw_drop(db_index_t *ix);
+int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dead, size_t *pending,
+                  int *levels);
+/* A vector value's numbers (vector.c), copied into *values (made, or
+ * NULL when it is NULL or has a NULL element) and their count. */
+db_status_t db_vector_numbers(db_t *db, const db_value_t *v, double **values, size_t *count);
+const char *db_vector_metric_name(int metric);
+int db_vector_metric_find(const char *name);
 db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t *ix, size_t first, size_t end,
                                  size_t **slots, size_t *capacity, size_t *count);
 size_t db_index_order_values(const db_index_t *ix);

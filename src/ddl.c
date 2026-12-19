@@ -255,12 +255,19 @@ db_status_t db_table_late_checks(db_t *db, const char *key, const db_table_t *t,
 /* An index's parts: its columns, or for an expression index the parts
  * and condition it was made with. */
 static db_status_t put_index_parts(db_t *db, db_sql_text_t *b, const db_table_t *t, const char *name,
-                                   const size_t *columns, size_t count)
+                                   const size_t *columns, size_t count, int metric)
 {
     char *text;
     db_status_t status;
     if (!expression_index(t, columns, count)) {
         put_columns(b, t, columns, count);
+        if (metric && db_vector_metric_name(metric) && b->size && !b->failed) {
+            /* A vector index's operator class after its column. */
+            b->size--;
+            db_sql_put(b, " ");
+            db_sql_put(b, db_vector_metric_name(metric));
+            db_sql_put(b, ")");
+        }
         return DB_OK;
     }
     status = db_index_expression_text(db, name, &text);
@@ -541,7 +548,7 @@ indexes:
         db_sql_put(b, " ON ");
         put_key(b, key);
         db_sql_put(b, " ");
-        status = put_index_parts(db, b, t, u->name, u->columns, u->count);
+        status = put_index_parts(db, b, t, u->name, u->columns, u->count, 0);
         if (status != DB_OK) return status;
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
@@ -559,7 +566,7 @@ indexes:
             db_sql_put(b, db_index_method_name(x->options.method));
             db_sql_put(b, " ");
         }
-        status = put_index_parts(db, b, t, x->name, x->columns, x->count);
+        status = put_index_parts(db, b, t, x->name, x->columns, x->count, x->options.metric);
         if (status != DB_OK) return status;
         {
             char with[200];
@@ -597,7 +604,7 @@ db_status_t db_index_definition(db_t *db, const db_table_t *t, const char *name,
             db_sql_put(b, db_index_method_name(x->options.method));
             db_sql_put(b, " ");
         }
-        status = put_index_parts(db, b, t, x->name, x->columns, x->count);
+        status = put_index_parts(db, b, t, x->name, x->columns, x->count, x->options.metric);
         if (status != DB_OK) return status;
         db_index_with_text(&x->options, with, sizeof(with));
         if (with[0]) {
@@ -610,7 +617,7 @@ db_status_t db_index_definition(db_t *db, const db_table_t *t, const char *name,
         const db_unique_t *u;
         u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
         if (!u->index || !u->name || strcmp(u->name, name)) continue;
-        return put_index_parts(db, b, t, u->name, u->columns, u->count);
+        return put_index_parts(db, b, t, u->name, u->columns, u->count, 0);
     }
     return DB_NOT_FOUND;
 }
