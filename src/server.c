@@ -3254,6 +3254,8 @@ static portal_t *find_portal(client_t *c, const char *name)
     return NULL;
 }
 
+static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql);
+
 static void describe_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
     const char *name;
@@ -3278,7 +3280,12 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
         put_int16(&c->held, st->params);
         for (k = 1; k <= st->params; k++) put_int32(&c->held, (long)wanted_oid(st, k));
         finish(&c->held, at);
-        if (st->stmt && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
+        if (st->stmt && db_describes_late(st->stmt) && !st->params && !c->failed && !st->busy) {
+            /* Columns known once it runs (MDX): run it for them. */
+            if (db_execute(st->stmt) == DB_OK && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
+            else simple_message(c, 'n');
+            db_reset(st->stmt);
+        } else if (st->stmt && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
         else simple_message(c, 'n');
     } else {
         portal_t *p;
@@ -3306,11 +3313,63 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
             c->skipping = 1;
             return;
         }
+        if (p->stmt && !p->started && !p->done && db_describes_late(p->stmt) && !c->failed &&
+            !start_portal(s, c, p, p->source->sql))
+            return;
         if (p->stmt && db_column_count(p->stmt)) {
             if (!p->started) (void)db_describe(p->stmt);
             row_description(c, p->stmt, p->formats, p->format_count);
         } else simple_message(c, 'n');
     }
+}
+
+/* Run a portal's statement, its rows then to read: 0 when it failed or
+ * waits (the message runs again once the other transaction ends). */
+static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
+{
+    db_status_t status;
+    status = db_execute(p->stmt);
+    if (status == DB_BUSY) {
+        int wait;
+        /* Another transaction holds a row it needs: the Execute runs
+         * again once that one ends; a deadlock fails it. */
+        wait = must_wait(s, c);
+        if (wait > 0) {
+            settle_owner(s, c);
+            return 0;
+        }
+        if (wait < 0) {
+            statement_failed(s, c);
+            c->skipping = 1;
+            p->done = 1;
+            settle_owner(s, c);
+            return 0;
+        }
+    }
+    if (status != DB_OK && stale(s->db) && !p->own) {
+        /* The catalog changed under it: prepare again and rebind. */
+        send_db_error(s, c, sql);
+        statement_failed(s, c);
+        c->skipping = 1;
+        if (p->source->stmt) {
+            db_finalize(p->source->stmt);
+            p->source->stmt = NULL;
+            (void)db_prepare(s->db, p->source->sql, &p->source->stmt);
+            p->stmt = NULL;
+        }
+        settle_owner(s, c);
+        return 0;
+    }
+    if (status != DB_OK) {
+        send_db_error(s, c, sql);
+        statement_failed(s, c);
+        c->skipping = 1;
+        p->done = 1;
+        settle_owner(s, c);
+        return 0;
+    }
+    p->started = 1;
+    return 1;
 }
 
 static void execute_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
@@ -3375,49 +3434,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         complete_tag(c, p->stmt, sql, 0);
         return;
     }
-    if (!p->started) {
-        status = db_execute(p->stmt);
-        if (status == DB_BUSY) {
-            int wait;
-            /* Another transaction holds a row it needs: the Execute runs
-             * again once that one ends; a deadlock fails it. */
-            wait = must_wait(s, c);
-            if (wait > 0) {
-                settle_owner(s, c);
-                return;
-            }
-            if (wait < 0) {
-                statement_failed(s, c);
-                c->skipping = 1;
-                p->done = 1;
-                settle_owner(s, c);
-                return;
-            }
-        }
-        if (status != DB_OK && stale(s->db) && !p->own) {
-            /* The catalog changed under it: prepare again and rebind. */
-            send_db_error(s, c, sql);
-            statement_failed(s, c);
-            c->skipping = 1;
-            if (p->source->stmt) {
-                db_finalize(p->source->stmt);
-                p->source->stmt = NULL;
-                (void)db_prepare(s->db, p->source->sql, &p->source->stmt);
-                p->stmt = NULL;
-            }
-            settle_owner(s, c);
-            return;
-        }
-        if (status != DB_OK) {
-            send_db_error(s, c, sql);
-            statement_failed(s, c);
-            c->skipping = 1;
-            p->done = 1;
-            settle_owner(s, c);
-            return;
-        }
-        p->started = 1;
-    }
+    if (!p->started && !start_portal(s, c, p, sql)) return;
     if (db_column_count(p->stmt)) {
         unsigned long sent;
         sent = 0;

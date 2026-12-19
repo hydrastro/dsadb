@@ -178,6 +178,14 @@ synchronous standbys as the PostgreSQL connections. `--auth`, `--tls-cert`
 and `--require-tls` apply to it too. See
 [Cassandra's native protocol](cql.md#cassandras-native-protocol).
 
+## MDX over PostgreSQL's protocol
+
+[MDX](mdx.md) queries of cubes are sent like SQL, in simple or extended
+queries. An MDX result's columns are its axes' tuples, known once it
+runs: a Describe of a portal runs the query then (its Execute sends the
+rows already read), and a Describe of a prepared statement runs it once
+to answer with its columns.
+
 ## Operations: pg_stat_activity, cancelling, terminating, statement logs
 
 ```sql

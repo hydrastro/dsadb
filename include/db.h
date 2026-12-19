@@ -725,6 +725,9 @@ db_status_t db_next(db_stmt_t *stmt, const db_batch_t **out);
 /* With on nonzero, the statement's DOUBLE result columns come as reals
  * (no base-ten views to format and parse back); from the next execute. */
 void db_raw_doubles(db_stmt_t *stmt, int on);
+/* Nonzero for a statement whose columns are known only once it runs (an
+ * MDX query: its columns are its axes' tuples): run it to describe it. */
+int db_describes_late(const db_stmt_t *stmt);
 /* After CALL of a procedure that returns result sets (T471), the next one
  * becomes the statement's result: column count, names, types and next
  * read it. The first is current after db_execute unless the procedure has

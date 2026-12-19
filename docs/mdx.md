@@ -252,8 +252,11 @@ a cell set:
   double, `text` when any is a string, `boolean` when all are; empty
   cells are NULL.
 
-A prepared MDX statement prepares again after any DDL, a cube's
-included.
+A cell set's columns are known only once the query runs, so a client
+that describes a statement before running it (PostgreSQL's Describe)
+gets the columns of a run made for the purpose; `db_describes_late()`
+tells a C program the same. A prepared MDX statement prepares again
+after any DDL, a cube's included.
 
 ## DRILLTHROUGH
 
@@ -358,7 +361,10 @@ the result (they are read and ignored), writeback, and XMLA.
 `tests/mdx.py` checks the functions on a small star schema against
 answers worked by hand; `CREATE CUBE` and `DROP CUBE` with their errors,
 ownership and privileges, dumps and reopened directories; the cubes'
-calculated measures and `DRILLTHROUGH`; and random star schemas (dangling and NULL keys, NULL measures, captions and
+calculated measures and `DRILLTHROUGH`; MDX over
+PostgreSQL's protocol (simple and extended queries, a statement described
+before it runs, column names and types, errors and their positions); and
+random star schemas (dangling and NULL keys, NULL measures, captions and
 orderings, a degenerate dimension) with random queries (levels, children,
 lists, descendants and their flags, ranges, set operations, `Head` and
 `Tail`, `Hierarchize`, `TopCount`, `Filter`, `Order`, crossjoins under

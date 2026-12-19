@@ -15,6 +15,10 @@ Checks:
   - cubes' CALCULATED MEASUREs (every query's, hidden by a query's own
     member of the name, dumped and restored) and DRILLTHROUGH (the fact
     rows under one cell, RETURN's columns, MAXROWS);
+  - PostgreSQL's protocol (with psycopg when it is installed): simple
+    and extended queries, the columns' names and types, a statement
+    described before it runs, errors and their positions, DRILLTHROUGH's
+    columns;
   - random star schemas (dangling and NULL keys, NULL measures, captions
     and orderings, a degenerate dimension), random queries and random
     drillthroughs, answered by a model in Python that reads the rows
@@ -931,12 +935,99 @@ def random_runs(dsadb, seed, count):
         db.close()
 
 
+def wire(program):
+    """MDX through the server's PostgreSQL protocol."""
+    try:
+        import psycopg
+    except ImportError:
+        print("mdx: psycopg is not installed; the protocol checks are skipped")
+        return
+    import socket
+    import subprocess
+    import time
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    sockets = tempfile.mkdtemp(prefix="dsadb-mdx-sock-")
+    server = subprocess.Popen([program, "--serve", "--port", str(port), "--socket-dir", sockets],
+                              stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
+        dsn = "host=127.0.0.1 port=%d user=tester dbname=db" % port
+        con = psycopg.connect(dsn, autocommit=True)
+        cur = con.cursor()
+        for statement in SCHEMA.split(";\n"):
+            if statement.strip():
+                cur.execute(statement)
+        text = ("SELECT {[Measures].[revenue], [Measures].[units]} ON COLUMNS, [time].[year].Members ON ROWS "
+                "FROM [sales_cube]")
+        for prepare in (False, True, True):
+            cur.execute(text, prepare=prepare)
+            check([d.name for d in cur.description] == ["time.year", "revenue", "units"], cur.description)
+            check([d.type_code for d in cur.description] == [23, 1700, 20], cur.description)
+            check(cur.fetchall() == [(2023, D("500.50"), 7), (2024, D("360.25"), 8)], "extended")
+        simple = psycopg.ClientCursor(con)
+        simple.execute(text)
+        check(simple.fetchall() == [(2023, D("500.50"), 7), (2024, D("360.25"), 8)], "simple")
+        # A statement described before it runs: its columns come from running it.
+        pg = con.pgconn
+        pg.prepare(b"mdx_statement", text.encode())
+        described = pg.describe_prepared(b"mdx_statement")
+        check(described.nfields == 3 and described.fname(1) == b"revenue", described.nfields)
+        cur.execute("SET mdx_column_names = unique")
+        cur.execute("SELECT {[time].[2023], [time].[2024]} * {[Measures].[units]} ON 0 FROM sales_cube")
+        check([d.name for d in cur.description] == ["([time].[2023], [Measures].[units])",
+                                                    "([time].[2024], [Measures].[units])"], cur.description)
+        cur.execute("RESET mdx_column_names")
+        cur.execute("SELECT {[time].[2023], [time].[2024]} * {[Measures].[units]} ON 0 FROM sales_cube")
+        check([d.name for d in cur.description] == ["2023 / units", "2024 / units"], cur.description)
+        cur.execute("SET language = mdx")
+        cur.execute("SELECT FROM sales_cube WHERE [Measures].[orders]")
+        check(cur.fetchall() == [(7,)], "mdx session")
+        try:
+            cur.execute("SELECT [time].[nope].Children ON 0 FROM sales_cube")
+            check(False, "an error")
+        except psycopg.Error as e:
+            check(e.sqlstate == "42704" and e.diag.statement_position == "8", (e.sqlstate, e.diag.statement_position))
+        cur.execute("SELECT [time].[2023].Children ON 0 FROM sales_cube")
+        check([d.name for d in cur.description] == ["Q1", "Q2"], cur.description)
+        # DRILLTHROUGH: the fact's columns, or RETURN's named as the rows' headers are.
+        cur.execute("DRILLTHROUGH SELECT FROM sales_cube WHERE [time].[2023].[Q2]")
+        check([d.name for d in cur.description] == ["date_id", "product_id", "channel", "amount", "qty"],
+              cur.description)
+        check(cur.fetchall() == [(3, 1, "store", D("120.00"), 1)], "drillthrough")
+        cur.execute("DRILLTHROUGH SELECT FROM sales_cube WHERE [time].[2023].[Q2] RETURN [time].[month], "
+                    "Key([time].[month]), [product].[brand].[brand], [Measures].[revenue]", prepare=True)
+        check([d.name for d in cur.description] == ["time.month", "key(time.month)", "product.brand.brand",
+                                                    "revenue"], cur.description)
+        check(cur.fetchall() == [("Apr", 4, "Acme", D("120.00"))], "drillthrough returning")
+        con.close()
+    finally:
+        server.terminate()
+        _, err = server.communicate(timeout=20)
+        shutil.rmtree(sockets, ignore_errors=True)
+        check(server.returncode == 0, err)
+        check("ERROR: AddressSanitizer" not in err and "runtime error" not in err, err)
+
+
 def main():
     dsadb = load(sys.argv[1])
+    program = sys.argv[2] if len(sys.argv) > 2 else None
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     count = int(sys.argv[4]) if len(sys.argv) > 4 else 600
     fixed(dsadb)
     ddl(dsadb)
+    if program:
+        wire(program)
     random_runs(dsadb, seed, count)
     print("mdx checks passed: %d" % CHECKS[0])
 

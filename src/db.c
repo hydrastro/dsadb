@@ -1159,6 +1159,7 @@ db_type_t db_column_type(const db_stmt_t *stmt, size_t column)
     return type == DB_UNKNOWN ? DB_NULL : (db_type_t)type;
 }
 const char *db_explain(const db_stmt_t *stmt) { return stmt != NULL ? stmt->plan : NULL; }
+int db_describes_late(const db_stmt_t *stmt) { return stmt != NULL && stmt->kind == ST_MDX && !stmt->result_index; }
 
 const char *db_cql_info(const db_stmt_t *stmt, int what)
 {
