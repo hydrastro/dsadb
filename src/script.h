@@ -6,14 +6,18 @@
 #include <stddef.h>
 
 /* Words outside quotes and comments: in CREATE PROCEDURE, FUNCTION or
- * TRIGGER, BEGIN ... END keeps its semicolons, with CASE ... END and the
- * statements that end in END IF, END LOOP, END WHILE, END REPEAT, END FOR
- * and END CASE inside it. */
+ * TRIGGER, and in a statement that is BEGIN [NOT] ATOMIC ... END, BEGIN
+ * ... END keeps its semicolons, with CASE ... END and the statements that
+ * end in END IF, END LOOP, END WHILE, END REPEAT, END FOR and END CASE
+ * inside it. CQL's BEGIN [UNLOGGED | COUNTER] BATCH keeps them until
+ * APPLY BATCH. */
 typedef struct script_block {
     char word[16];
     size_t length;
     int words, create, routine, depth, cases, ended;
     int module, after_end;         /* CREATE MODULE: 1 until END MODULE, then 2. */
+    int begin;                     /* A statement's first word was BEGIN: 1, then 2 after NOT, 3 after UNLOGGED. */
+    int batch, after_apply;        /* BEGIN ... BATCH: 1 until APPLY BATCH, then 2. */
 } script_block_t;
 
 void script_block_word(script_block_t *b);

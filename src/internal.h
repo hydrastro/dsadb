@@ -822,6 +822,7 @@ typedef enum db_op {
     OP_CURRENT_SETTING,            /* current_setting(name [, missing_ok]): an engine setting's text. */
     OP_PG_CATALOG,                 /* A pg_catalog function (pg_catalog.c); value: its PGF_ code. */
     OP_ADVISORY,                   /* An advisory lock function (advisory.c); value: its code. */
+    OP_CQL,                        /* A function of the CQL front end (cql_functions.c); value: its code. */
     /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
      * the comparison in value.u.basic.integer. */
     OP_ANY_ARRAY, OP_ALL_ARRAY,
@@ -1866,6 +1867,7 @@ enum {
     DB_SETTING_COST_PROBE,
     DB_SETTING_COST_COLUMN_ROW,
     DB_SETTING_COST_COLUMN_BUILD,
+    DB_SETTING_LANGUAGE,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -2047,6 +2049,11 @@ struct db {
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
+    /* cql_timeuuid(): the last time it gave, in 100 ns ticks since 1582,
+     * and the clock sequence and node of this database's UUIDs. */
+    unsigned long cql_ticks_hi, cql_ticks_lo;
+    unsigned char cql_uuid_rest[8];
+    int cql_uuid_ready;
     int has_triggers;               /* A trigger may exist; cleared by a scan finding none. */
     int defining;                   /* Preparing a stored definition: no temporary tables. */
     int overloads;                  /* Some routine has overloads (T341): name#2, name#3, ... */
@@ -2454,6 +2461,8 @@ struct db_stmt {
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
     int storage_policy;            /* WITH (storage = ...) or SET: DB_STORAGE_* + 1; 0 none. */
+    char *partition_key_text;      /* WITH (partition_key = '...'): key_layout.c reads it. */
+    char *clustering_order_text;   /* WITH (clustering_order = '...'). */
     int owner_change;              /* ALTER SCHEMA ... OWNER TO: its entry replaced. */
     char **conflict_columns;       /* ON CONFLICT (columns) */
     size_t conflict_count;
@@ -2614,6 +2623,7 @@ struct db_stmt {
     size_t vector_count, vector_capacity; /* The result vectors kept across executions. */
     /* CALL: the procedure, its arguments, and the OUT values it returns. */
     char *call_name;
+    char *call_text;               /* BEGIN [NOT] ATOMIC ... END run as a statement: its routine text. */
     db_expr_t **call_args;
     char **call_arg_names;         /* A named argument's parameter, NULL for a positional one. */
     db_program_t **call_programs;
@@ -2770,6 +2780,7 @@ struct db_stmt {
     const char *drop_verb;
     int explain_only;
     int explain_costs;             /* EXPLAIN (COSTS): db_plan_costs after the plan. */
+    int language;                  /* Prepared from a client's text: DB_LANGUAGE_* + 1; 0 internal. */
     char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
     char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */
     struct db_profile *profile;
@@ -3285,6 +3296,29 @@ const char *db_storage_name(int storage);
 int db_storage_need(db_stmt_t *s);
 db_status_t db_storage_follow(db_stmt_t *s);
 db_status_t db_table_storage_statement(db_stmt_t *s);
+/* cql_functions.c: the CQL front end's functions (OP_CQL). */
+int db_cql_function(const char *name, size_t count);
+int db_cql_volatile(int code);
+db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
+db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* The language statements are read in (SET language): DB_LANGUAGE_*. */
+#define DB_LANGUAGE_SQL 0
+#define DB_LANGUAGE_CQL 1
+/* cql.c: CQL statements compiled into SQL. */
+db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out);
+/* key_layout.c: a table's partition key and clustering order. */
+typedef struct db_key_layout {
+    size_t count;                  /* Primary key columns, 0 without a primary key. */
+    size_t columns[DB_MAX_COLUMNS];
+    size_t partition;              /* The first ones that form the partition key (1 at least). */
+    unsigned char descending[DB_MAX_COLUMNS]; /* Per primary key column: a clustering column that descends. */
+} db_key_layout_t;
+size_t db_primary_columns(const db_table_t *t, size_t *out);
+void db_key_layout(db_t *db, const db_table_t *t, db_key_layout_t *out);
+int db_key_layout_set(db_t *db, const db_table_t *t);
+db_status_t db_key_layout_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
+int db_key_layout_need(db_stmt_t *s);
+db_status_t db_key_layout_follow(db_stmt_t *s);
 
 /* A table's column mirror, as dsadb_storage shows it. */
 typedef struct db_mirror_info {

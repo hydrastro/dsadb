@@ -119,6 +119,11 @@ and after rollback, live reopen, and indexed-snapshot reads.
   constraint semantics.
 - [Capability evidence](testing.md) separates catalog declarations from
   executable release checks. It is not a complete ISO audit.
+- [CQL](cql.md) compiles Cassandra's query language into SQL over
+  tables with a key layout. Partitions are read through their key's
+  index, and joins and MERGE on composite keys probe the key's map.
+  Cassandra's binary protocol, TTLs, and `SELECT JSON` and `INSERT JSON`
+  remain open.
 
 ## Labeled property graphs
 
@@ -195,6 +200,9 @@ indexes need their own transaction, recovery and policy contract.
 - **Finer foreign-key concurrency.** A parent replaced in a different
   slot or an intermediate matching child version can still require a
   retry. Measure contention before narrowing transaction guards further.
+- **More languages over the same kernel.** Cassandra's native protocol
+  (v4), so its drivers and cqlsh connect; MDX over cubes declared on star
+  schemas, answered by the column mirrors.
 - **Hybrid planning.** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
   to calibrate the point trial under skewed text frequencies, mixed reads
   and writes and concurrent clients. Extend the SQLite

@@ -1852,7 +1852,8 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
     if (!expr || depth > 64) return 0;
     if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
-        expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG || expr->op == OP_ADVISORY) return 0;
+        expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG || expr->op == OP_ADVISORY ||
+        (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer))) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!constant_tree(arg, depth + 1)) return 0;
     return !expr->right || constant_tree(expr->right, depth + 1);
@@ -3443,7 +3444,8 @@ static int computed_bound(const db_expr_t *expr, size_t depth)
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
         expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG ||
-        expr->op == OP_ADVISORY) return 0;
+        expr->op == OP_ADVISORY || (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer)))
+        return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!computed_bound(arg, depth + 1)) return 0;
     return !expr->right || computed_bound(expr->right, depth + 1);

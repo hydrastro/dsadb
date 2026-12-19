@@ -24,7 +24,7 @@ static PyObject *DsadbError;
 static PyObject *Missing;
 typedef struct KeyView KeyView;
 typedef struct VectorIndex VectorIndex;
-static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type;
+static PyObject *decimal_type, *datetime_type, *date_type, *time_type, *counter_type, *json_dumps;
 
 typedef struct {
     PyObject_HEAD
@@ -265,6 +265,16 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
         PyBuffer_Release(&view);
     }
     else if (PyList_Check(v)) return bind_list(stmt, i, v, db, DB_ARRAY);
+    else if (PyAnySet_Check(v)) {
+        /* A set or frozenset: a multiset of its elements, once each. */
+        PyObject *list;
+        int result;
+        list = PySequence_List(v);
+        if (!list) return -1;
+        result = bind_list(stmt, i, list, db, DB_MULTISET);
+        Py_DECREF(list);
+        return result;
+    }
     else if (PyObject_IsInstance(v, counter_type) == 1) {
         /* collections.Counter: a multiset, each element as often as counted. */
         PyObject *elements, *list;
@@ -276,6 +286,19 @@ static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
         result = bind_list(stmt, i, list, db, DB_MULTISET);
         Py_DECREF(list);
         return result;
+    }
+    else if (PyDict_Check(v)) {
+        /* A dict (not a Counter, a multiset above): its JSON text (a CQL
+         * map, a JSON column). */
+        PyObject *text;
+        const char *data;
+        Py_ssize_t size;
+        text = PyObject_CallFunctionObjArgs(json_dumps, v, NULL);
+        if (!text) return -1;
+        data = PyUnicode_AsUTF8AndSize(text, &size);
+        status = data ? db_bind_text(stmt, i, data, (size_t)size) : DB_ERROR;
+        Py_DECREF(text);
+        if (!data) return -1;
     }
     else if (PyObject_IsInstance(v, decimal_type) == 1) {
         PyObject *text;
@@ -2148,6 +2171,11 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     counter_type = PyObject_GetAttrString(decimal, "Counter");
     Py_DECREF(decimal);
     if (!counter_type) { Py_DECREF(m); return NULL; }
+    decimal = PyImport_ImportModule("json");
+    if (!decimal) { Py_DECREF(m); return NULL; }
+    json_dumps = PyObject_GetAttrString(decimal, "dumps");
+    Py_DECREF(decimal);
+    if (!json_dumps) { Py_DECREF(m); return NULL; }
     DsadbError = PyErr_NewException("dsadb.Error", NULL, NULL);
     if (!DsadbError) { Py_DECREF(m); return NULL; }
     Py_INCREF(DsadbError);

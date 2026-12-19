@@ -487,11 +487,24 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
     }
     db_sql_put(b, "\n)");
     {
+        /* WITH (storage = ..., partition_key = ..., clustering_order = ...). */
         int storage;
+        size_t mark;
         storage = db_table_storage(db, (db_table_t *)t);
+        mark = b->size;
+        db_sql_put(b, " WITH (");
         if (storage != DB_STORAGE_AUTO) {
-            db_sql_put(b, " WITH (storage = ");
+            db_sql_put(b, ", storage = ");
             db_sql_put(b, db_storage_name(storage));
+        }
+        status = db_key_layout_ddl(db, t, b);
+        if (status != DB_OK) return status;
+        if (b->size == mark + 7) {
+            b->size = mark;
+            b->data[mark] = '\0';
+        } else if (!b->failed) {
+            memmove(b->data + mark + 7, b->data + mark + 9, b->size - mark - 9);
+            b->size -= 2;
             db_sql_put(b, ")");
         }
     }

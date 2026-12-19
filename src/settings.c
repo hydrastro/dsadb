@@ -93,6 +93,9 @@
 #ifndef DSADB_DEFAULT_NATIVE_GRAPH_SEARCH
 #define DSADB_DEFAULT_NATIVE_GRAPH_SEARCH 1
 #endif
+#ifndef DSADB_DEFAULT_LANGUAGE
+#define DSADB_DEFAULT_LANGUAGE 0
+#endif
 
 #ifndef DSADB_DEFAULT_PERIOD_DELTA_LIMIT
 #define DSADB_DEFAULT_PERIOD_DELTA_LIMIT 256
@@ -173,6 +176,7 @@ static const char *const serializable_names[] = { "ssi", "exclusive", NULL };
 static const char *const log_statement_names[] = { "none", "ddl", "mod", "all", NULL };
 static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL };
 static const char *const replacement_names[] = { "lru", "fifo", "clock", "sieve", NULL };
+static const char *const language_names[] = { "sql", "cql", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (applied and synced)
@@ -190,6 +194,7 @@ static const char *const *choices(int which)
     case DB_SETTING_AT_TIME_ZONE: return at_time_zone_names;
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
+    case DB_SETTING_LANGUAGE: return language_names;
     default: return serializable_names;
     }
 }
@@ -334,7 +339,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "the cost of one row read from a column copy's arrays, in cost_row's units (dsadb_engines)", NULL },
     { "cost_column_build", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_COST_COLUMN_BUILD,
       "the cost of building one row into a column copy, in cost_row's units: a build is made when the queries "
-      "it is expected to answer save more (dsadb_engines)", NULL }
+      "it is expected to answer save more (dsadb_engines)", NULL },
+    { "language", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_LANGUAGE,
+      "the language the session's statements are read in: sql, or cql (Cassandra's query language, compiled "
+      "into SQL over the same tables)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -442,7 +450,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_PAGED_WAL_PAGES:
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
-    case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION:
+    case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:
         return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: return "Statistics / Cumulative Query and Index Statistics";
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:

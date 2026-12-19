@@ -1,0 +1,3410 @@
+/* CQL, Cassandra's query language, compiled into SQL when a statement is
+ * prepared under SET language = cql. Keyspaces are schemas and tables are
+ * tables, so CQL and SQL read and write the same rows, in the same
+ * transactions, with the same indexes, log and snapshots.
+ *
+ *   CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+ *   USE ks;
+ *   CREATE TABLE readings (sensor int, day date, at timeuuid, value double, tags set<text>,
+ *                          PRIMARY KEY ((sensor, day), at)) WITH CLUSTERING ORDER BY (at DESC);
+ *   INSERT INTO readings (sensor, day, at, value) VALUES (1, '2026-12-19', now(), 20.5);
+ *   UPDATE readings SET tags = tags + {'hot'} WHERE sensor = 1 AND day = '2026-12-19' AND at = ?;
+ *   SELECT * FROM readings WHERE sensor = 1 AND day = '2026-12-19' LIMIT 10;
+ *
+ * As in Cassandra: INSERT and UPDATE write whether or not the row is
+ * there; IF NOT EXISTS, IF EXISTS and IF conditions answer [applied];
+ * rows come back in token order, then in each partition's clustering
+ * order; a query that would filter needs ALLOW FILTERING; counters count
+ * from 0; empty collections are null; BATCH is atomic.
+ *
+ * The layout: a table's primary key is its partition key, then its
+ * clustering columns, kept in the table's key layout (key_layout.c). CQL
+ * types SQL has under another name are domains named by the CQL type, in
+ * the keyspace: counter, ascii, uuid and timeuuid, list<int> (an INTEGER
+ * ARRAY), set<text> (a TEXT MULTISET, kept sorted and without duplicates),
+ * map<text, int> (a JSON object with its keys sorted). The functions
+ * behind tokens, timeuuids and collection updates are cql_functions.c's.
+ *
+ * Not here: TTL and USING TIMESTAMP, static columns, tuples, user types,
+ * durations, materialized views, user functions, and bind markers in a
+ * BATCH. */
+#include "internal.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+/* ---- tokens --------------------------------------------------------------- */
+
+enum { K_END, K_NAME, K_QNAME, K_STRING, K_DOLLAR, K_NUMBER, K_HEX, K_UUID, K_MARK, K_NAMED, K_PUNCT, K_DURATION };
+
+typedef struct token {
+    int kind;
+    size_t at, len;
+} token_t;
+
+/* A column as CQL sees it. */
+typedef struct col {
+    size_t index;                  /* In the table; DB_NONE for an element's type. */
+    const char *name;
+    char type[96];                 /* The CQL type: int, list<text>, map<int, text>, ... */
+    char sql[96];                  /* The SQL type a value is cast to. */
+    int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map. */
+    char element[48], key[48];     /* A list's or set's element type; a map's key and value types. */
+    char value[48];
+    int counter, timeuuid, numeric_keys;
+} col_t;
+
+#define MAX_SQL 8
+
+typedef struct cql {
+    db_t *db;
+    const char *src;
+    size_t size;
+    token_t *tok;
+    size_t count, at;
+    db_status_t status;
+    db_sql_text_t out;
+    char **kept;                   /* Text the compilation allocated, freed at its end. */
+    size_t kept_count, kept_room;
+    /* The statement's table. */
+    char schema[64], name[64], key[130];
+    db_table_t *table;
+    db_key_layout_t layout;
+    col_t *cols;
+    size_t ncols;
+    int in_batch;
+    int selecting;                 /* In SELECT's selectors: a name is a column. */
+} cql_t;
+
+static int letter(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+static int digit(int c) { return c >= '0' && c <= '9'; }
+static int hexdigit(int c) { return digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+static db_status_t fail_at(cql_t *c, const char *sqlstate, db_status_t code, size_t offset, const char *message)
+{
+    if (c->status == DB_OK) c->status = db_fail_state(c->db, sqlstate, code, offset, message);
+    return c->status;
+}
+
+static size_t offset_of(const cql_t *c)
+{
+    return c->at < c->count ? c->tok[c->at].at : c->size;
+}
+
+static db_status_t fail(cql_t *c, const char *message)
+{
+    return fail_at(c, "42601", DB_SYNTAX, offset_of(c), message);
+}
+
+/* Cassandra's InvalidRequest: a well-formed statement it will not run. */
+static db_status_t invalid(cql_t *c, const char *message)
+{
+    return fail_at(c, "42000", DB_SYNTAX, offset_of(c), message);
+}
+
+static db_status_t unsupported(cql_t *c, const char *message)
+{
+    return fail_at(c, "0A000", DB_UNSUPPORTED, offset_of(c), message);
+}
+
+static int uuid_at(const char *s, size_t n)
+{
+    size_t i;
+    if (n < 36) return 0;
+    for (i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return 0;
+        } else if (!hexdigit((unsigned char)s[i])) return 0;
+    }
+    return n == 36 || !(letter((unsigned char)s[36]) || digit((unsigned char)s[36]));
+}
+
+static db_status_t lex(cql_t *c)
+{
+    const char *s;
+    size_t n, i, room;
+    s = c->src;
+    n = c->size;
+    room = 16;
+    c->tok = (token_t *)db_alloc(c->db, room * sizeof(token_t));
+    if (!c->tok) return db_alloc_error(c->db);
+    i = 0;
+    for (;;) {
+        token_t t;
+        int ch;
+        while (i < n) {
+            ch = (unsigned char)s[i];
+            if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f') i++;
+            else if ((ch == '-' && i + 1 < n && s[i + 1] == '-') || (ch == '/' && i + 1 < n && s[i + 1] == '/'))
+                while (i < n && s[i] != '\n') i++;
+            else if (ch == '/' && i + 1 < n && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+                if (i + 1 >= n) return fail_at(c, "42601", DB_SYNTAX, n, "unterminated comment");
+                i += 2;
+            } else break;
+        }
+        if (c->count + 1 >= room) {
+            token_t *grown;
+            room *= 2;
+            grown = (token_t *)db_alloc(c->db, room * sizeof(token_t));
+            if (!grown) return db_alloc_error(c->db);
+            memcpy(grown, c->tok, c->count * sizeof(token_t));
+            db_free(c->db, c->tok);
+            c->tok = grown;
+        }
+        t.at = i;
+        if (i >= n) {
+            t.kind = K_END;
+            t.len = 0;
+            c->tok[c->count++] = t;
+            return DB_OK;
+        }
+        ch = (unsigned char)s[i];
+        if (hexdigit(ch) && uuid_at(s + i, n - i)) {
+            t.kind = K_UUID;
+            i += 36;
+        } else if (ch == '0' && i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+            t.kind = K_HEX;
+            i += 2;
+            while (i < n && hexdigit((unsigned char)s[i])) i++;
+        } else if (digit(ch)) {
+            t.kind = K_NUMBER;
+            while (i < n && digit((unsigned char)s[i])) i++;
+            if (i + 1 < n && s[i] == '.' && digit((unsigned char)s[i + 1])) {
+                i++;
+                while (i < n && digit((unsigned char)s[i])) i++;
+            }
+            if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+                size_t k;
+                k = i + 1;
+                if (k < n && (s[k] == '+' || s[k] == '-')) k++;
+                if (k < n && digit((unsigned char)s[k])) {
+                    i = k;
+                    while (i < n && digit((unsigned char)s[i])) i++;
+                }
+            }
+            if (i < n && (letter((unsigned char)s[i]))) {
+                /* 1h30m: a duration. */
+                t.kind = K_DURATION;
+                while (i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i]))) i++;
+            }
+        } else if (letter(ch)) {
+            t.kind = K_NAME;
+            while (i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i]))) i++;
+        } else if (ch == '"') {
+            t.kind = K_QNAME;
+            for (i++; i < n; i++)
+                if (s[i] == '"') {
+                    if (i + 1 < n && s[i + 1] == '"') i++;
+                    else break;
+                }
+            if (i >= n) return fail_at(c, "42601", DB_SYNTAX, t.at, "unterminated quoted name");
+            i++;
+        } else if (ch == '\'') {
+            t.kind = K_STRING;
+            for (i++; i < n; i++)
+                if (s[i] == '\'') {
+                    if (i + 1 < n && s[i + 1] == '\'') i++;
+                    else break;
+                }
+            if (i >= n) return fail_at(c, "42601", DB_SYNTAX, t.at, "unterminated string");
+            i++;
+        } else if (ch == '$' && i + 1 < n && s[i + 1] == '$') {
+            t.kind = K_DOLLAR;
+            for (i += 2; i + 1 < n && !(s[i] == '$' && s[i + 1] == '$'); i++) {}
+            if (i + 1 >= n) return fail_at(c, "42601", DB_SYNTAX, t.at, "unterminated $$ string");
+            i += 2;
+        } else if (ch == '?') {
+            t.kind = K_MARK;
+            i++;
+        } else if (ch == ':' && i + 1 < n && letter((unsigned char)s[i + 1])) {
+            t.kind = K_NAMED;
+            for (i++; i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i])); i++) {}
+        } else {
+            t.kind = K_PUNCT;
+            if (i + 1 < n && ((ch == '<' && s[i + 1] == '=') || (ch == '>' && s[i + 1] == '=') ||
+                              (ch == '!' && s[i + 1] == '=') || (ch == '+' && s[i + 1] == '=') ||
+                              (ch == '-' && s[i + 1] == '=')))
+                i += 2;
+            else if (strchr("()[]{},;.:=<>+-*/%", ch)) i++;
+            else return fail_at(c, "42601", DB_SYNTAX, i, "unexpected character");
+        }
+        t.len = i - t.at;
+        c->tok[c->count++] = t;
+    }
+}
+
+/* ---- reading tokens -------------------------------------------------------- */
+
+static const token_t *cur(const cql_t *c)
+{
+    return &c->tok[c->at < c->count ? c->at : c->count - 1];
+}
+
+static int is_word_at(const cql_t *c, size_t i, const char *w)
+{
+    const token_t *t;
+    size_t k;
+    if (i >= c->count) return 0;
+    t = &c->tok[i];
+    if (t->kind != K_NAME || t->len != strlen(w)) return 0;
+    for (k = 0; k < t->len; k++) {
+        int ch;
+        ch = (unsigned char)c->src[t->at + k];
+        if (ch >= 'A' && ch <= 'Z') ch += 32;
+        if (ch != w[k]) return 0;
+    }
+    return 1;
+}
+
+static int word(const cql_t *c, const char *w) { return is_word_at(c, c->at, w); }
+
+static int take(cql_t *c, const char *w)
+{
+    if (!word(c, w)) return 0;
+    c->at++;
+    return 1;
+}
+
+static void expect(cql_t *c, const char *w)
+{
+    char message[64];
+    if (take(c, w) || c->status != DB_OK) return;
+    sprintf(message, "expected %.40s", w);
+    fail(c, message);
+}
+
+static int is_punct_at(const cql_t *c, size_t i, const char *p)
+{
+    const token_t *t;
+    if (i >= c->count) return 0;
+    t = &c->tok[i];
+    return t->kind == K_PUNCT && t->len == strlen(p) && !memcmp(c->src + t->at, p, t->len);
+}
+
+static int punct(const cql_t *c, const char *p) { return is_punct_at(c, c->at, p); }
+
+static int take_punct(cql_t *c, const char *p)
+{
+    if (!punct(c, p)) return 0;
+    c->at++;
+    return 1;
+}
+
+static void expect_punct(cql_t *c, const char *p)
+{
+    char message[32];
+    if (take_punct(c, p) || c->status != DB_OK) return;
+    sprintf(message, "expected %s", p);
+    fail(c, message);
+}
+
+static int at_end(const cql_t *c)
+{
+    return cur(c)->kind == K_END || (punct(c, ";") && c->tok[c->at + 1].kind == K_END);
+}
+
+/* A name: unquoted ones folded to lower case, quoted ones as written. */
+static int ident(cql_t *c, char *out)
+{
+    const token_t *t;
+    size_t i, n;
+    t = cur(c);
+    n = 0;
+    if (t->kind == K_NAME) {
+        if (t->len > 63) { fail(c, "a name has at most 63 bytes"); return 0; }
+        for (i = 0; i < t->len; i++) {
+            int ch;
+            ch = (unsigned char)c->src[t->at + i];
+            out[n++] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        }
+    } else if (t->kind == K_QNAME) {
+        for (i = t->at + 1; i + 1 < t->at + t->len; i++) {
+            if (n == 63) { fail(c, "a name has at most 63 bytes"); return 0; }
+            out[n++] = c->src[i];
+            if (c->src[i] == '"') i++;
+        }
+        if (!n) { fail(c, "a name cannot be empty"); return 0; }
+    } else {
+        fail(c, "expected a name");
+        return 0;
+    }
+    out[n] = '\0';
+    if (strchr(out, '.')) { invalid(c, "a CQL name cannot contain a period"); return 0; }
+    c->at++;
+    return 1;
+}
+
+/* ---- output ------------------------------------------------------------------ */
+
+static void put(cql_t *c, const char *s) { db_sql_put(&c->out, s); }
+
+static void put_n(cql_t *c, const char *s, size_t n) { db_sql_add(&c->out, s, n); }
+
+static void put_ident_to(db_sql_text_t *b, const char *name)
+{
+    const char *p;
+    db_sql_add(b, "\"", 1);
+    for (p = name; *p; p++) db_sql_add(b, *p == '"' ? "\"\"" : p, *p == '"' ? 2 : 1);
+    db_sql_add(b, "\"", 1);
+}
+
+static void put_ident(cql_t *c, const char *name) { put_ident_to(&c->out, name); }
+
+static void put_table(cql_t *c)
+{
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    put_ident(c, c->name);
+}
+
+/* Text kept until the compilation ends. */
+static char *keep(cql_t *c, const char *s, size_t n)
+{
+    char *copy;
+    if (c->kept_count == c->kept_room) {
+        char **grown;
+        size_t room;
+        room = c->kept_room ? c->kept_room * 2 : 16;
+        grown = (char **)db_alloc(c->db, room * sizeof(char *));
+        if (!grown) { c->status = db_alloc_error(c->db); return NULL; }
+        if (c->kept_count) memcpy(grown, c->kept, c->kept_count * sizeof(char *));
+        db_free(c->db, c->kept);
+        c->kept = grown;
+        c->kept_room = room;
+    }
+    copy = db_copy(c->db, s, n);
+    if (!copy) { c->status = db_alloc_error(c->db); return NULL; }
+    c->kept[c->kept_count++] = copy;
+    return copy;
+}
+
+/* Runs fn with the output redirected; what it wrote, kept. */
+static char *capture_begin(cql_t *c, db_sql_text_t *saved)
+{
+    *saved = c->out;
+    memset(&c->out, 0, sizeof(c->out));
+    c->out.db = c->db;
+    return NULL;
+}
+
+static char *capture_end(cql_t *c, db_sql_text_t *saved)
+{
+    char *text;
+    if (c->out.failed && c->status == DB_OK) c->status = db_alloc_error(c->db);
+    text = c->status == DB_OK ? keep(c, c->out.data ? c->out.data : "", c->out.size) : NULL;
+    db_free(c->db, c->out.data);
+    c->out = *saved;
+    return text;
+}
+
+/* ---- types --------------------------------------------------------------- */
+
+static const struct {
+    const char *cql, *sql, *check;
+    int domain;
+} scalars[] = {
+    { "ascii", "TEXT", "CHECK (OCTET_LENGTH(VALUE) = CHAR_LENGTH(VALUE))", 1 },
+    { "bigint", "BIGINT", NULL, 0 }, { "blob", "BLOB", NULL, 0 }, { "boolean", "BOOLEAN", NULL, 0 },
+    { "counter", "BIGINT", NULL, 1 }, { "date", "DATE", NULL, 0 }, { "decimal", "DECIMAL", NULL, 0 },
+    { "double", "DOUBLE PRECISION", NULL, 0 }, { "float", "REAL", NULL, 1 },
+    { "inet", "VARCHAR(45)", NULL, 1 }, { "int", "INTEGER", NULL, 0 }, { "smallint", "SMALLINT", NULL, 0 },
+    { "text", "TEXT", NULL, 0 }, { "time", "TIME(6)", NULL, 0 },
+    { "timestamp", "TIMESTAMP(3) WITH TIME ZONE", NULL, 0 },
+    { "timeuuid", "VARCHAR(36)", "CHECK (CHAR_LENGTH(VALUE) = 36 AND SUBSTRING(VALUE FROM 15 FOR 1) = '1')", 1 },
+    { "tinyint", "SMALLINT", "CHECK (VALUE BETWEEN -128 AND 127)", 1 },
+    { "uuid", "VARCHAR(36)", "CHECK (CHAR_LENGTH(VALUE) = 36)", 1 },
+    { "varint", "DECIMAL(38, 0)", NULL, 1 }
+};
+
+static int scalar_index(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof(scalars) / sizeof(scalars[0]); i++)
+        if (!strcmp(scalars[i].cql, name)) return (int)i;
+    return -1;
+}
+
+static int numeric_type(const char *t)
+{
+    return !strcmp(t, "int") || !strcmp(t, "bigint") || !strcmp(t, "smallint") || !strcmp(t, "tinyint") ||
+           !strcmp(t, "varint") || !strcmp(t, "decimal") || !strcmp(t, "float") || !strcmp(t, "double") ||
+           !strcmp(t, "counter");
+}
+
+/* Splits a CQL type's text into the col's fields. 0 when it is no type
+ * this front end stores. */
+static int describe_type(col_t *col, const char *type)
+{
+    const char *open, *inner;
+    char body[96];
+    size_t n;
+    int k;
+    memset(col->element, 0, sizeof(col->element));
+    memset(col->key, 0, sizeof(col->key));
+    memset(col->value, 0, sizeof(col->value));
+    col->kind = 0;
+    col->counter = col->timeuuid = col->numeric_keys = 0;
+    if (strlen(type) >= sizeof(col->type)) return 0;
+    strcpy(col->type, type);
+    if (!strncmp(type, "frozen<", 7)) {
+        n = strlen(type);
+        if (n < 9 || type[n - 1] != '>' || n - 8 >= sizeof(body)) return 0;
+        memcpy(body, type + 7, n - 8);
+        body[n - 8] = '\0';
+        if (!describe_type(col, body)) return 0;
+        strcpy(col->type, type);
+        return 1;
+    }
+    open = strchr(type, '<');
+    if (!open) {
+        k = scalar_index(type);
+        if (k < 0) return 0;
+        strcpy(col->sql, scalars[k].sql);
+        col->counter = !strcmp(type, "counter");
+        col->timeuuid = !strcmp(type, "timeuuid");
+        return 1;
+    }
+    inner = open + 1;
+    n = strlen(inner);
+    if (!n || inner[n - 1] != '>' || n >= sizeof(body)) return 0;
+    memcpy(body, inner, n - 1);
+    body[n - 1] = '\0';
+    if (!strncmp(type, "list<", 5) || !strncmp(type, "set<", 4)) {
+        k = scalar_index(body);
+        if (k < 0 || !strcmp(body, "counter")) return 0;
+        col->kind = type[0] == 'l' ? 'l' : 's';
+        strcpy(col->element, body);
+        sprintf(col->sql, "%s %s", scalars[k].sql, col->kind == 'l' ? "ARRAY" : "MULTISET");
+        return 1;
+    }
+    if (!strncmp(type, "map<", 4)) {
+        char *comma;
+        comma = strchr(body, ',');
+        if (!comma || comma[1] != ' ') return 0;
+        *comma = '\0';
+        if (scalar_index(body) < 0 || scalar_index(comma + 2) < 0 || strlen(body) >= sizeof(col->key) ||
+            strlen(comma + 2) >= sizeof(col->value) || !strcmp(body, "counter") || !strcmp(comma + 2, "counter"))
+            return 0;
+        col->kind = 'm';
+        strcpy(col->key, body);
+        strcpy(col->value, comma + 2);
+        col->numeric_keys = numeric_type(body);
+        strcpy(col->sql, "TEXT");
+        return 1;
+    }
+    return 0;
+}
+
+/* Reads a type: name, or name<type, ...>, into out as Cassandra prints it. */
+static int read_type(cql_t *c, char *out, size_t room, int depth)
+{
+    char name[64];
+    size_t n;
+    if (!ident(c, name)) return 0;
+    if (!strcmp(name, "varchar")) strcpy(name, "text");
+    if (depth > 3 || strlen(name) + 1 >= room) { unsupported(c, "this type nests too deeply"); return 0; }
+    strcpy(out, name);
+    if (!take_punct(c, "<")) {
+        if (scalar_index(name) < 0) {
+            char message[256];
+            sprintf(message, "unknown type %.60s, or one this front end does not store (tuples, user types, "
+                    "durations, vectors)", name);
+            if (!strcmp(name, "duration") || !strcmp(name, "tuple") || !strcmp(name, "vector"))
+                unsupported(c, message);
+            else invalid(c, message);
+            return 0;
+        }
+        return 1;
+    }
+    if (strcmp(name, "list") && strcmp(name, "set") && strcmp(name, "map") && strcmp(name, "frozen")) {
+        unsupported(c, "tuples, vectors and user types are not supported");
+        return 0;
+    }
+    n = strlen(out);
+    out[n++] = '<';
+    out[n] = '\0';
+    for (;;) {
+        if (!read_type(c, out + n, room - n, depth + 1)) return 0;
+        n += strlen(out + n);
+        if (!take_punct(c, ",")) break;
+        if (n + 3 >= room) { unsupported(c, "this type is too long"); return 0; }
+        out[n++] = ',';
+        out[n++] = ' ';
+        out[n] = '\0';
+    }
+    /* A >> closes two levels in some spellings: list<frozen<list<int>>>. */
+    expect_punct(c, ">");
+    if (n + 2 >= room) { unsupported(c, "this type is too long"); return 0; }
+    out[n++] = '>';
+    out[n] = '\0';
+    return c->status == DB_OK;
+}
+
+/* A column of an SQL table, as CQL types it. */
+static void column_type(const db_column_t *column, col_t *col)
+{
+    char type[96];
+    int base;
+    if (column->domain) {
+        const char *name;
+        name = db_bare_name(column->domain);
+        if (!strncmp(name, "cql_", 4) && describe_type(col, name + 4)) return;
+        if (strchr(name, '<') && describe_type(col, name)) return;
+    }
+    base = db_base_type(column->type);
+    switch (base) {
+    case DB_INTEGER: strcpy(type, column->smallint ? "smallint" : "int"); break;
+    case DB_BIGINT: strcpy(type, "bigint"); break;
+    case DB_DECIMAL: strcpy(type, "decimal"); break;
+    case DB_DOUBLE: strcpy(type, "double"); break;
+    case DB_BOOLEAN: strcpy(type, "boolean"); break;
+    case DB_BINARY: strcpy(type, "blob"); break;
+    case DB_DATE: strcpy(type, "date"); break;
+    case DB_TIME: case DB_TIME_TZ: strcpy(type, "time"); break;
+    case DB_TIMESTAMP: case DB_TIMESTAMP_TZ: strcpy(type, "timestamp"); break;
+    default: strcpy(type, "text"); break;
+    }
+    if (db_is_array(column->type) || db_is_multiset(column->type)) {
+        char element[48];
+        strcpy(element, type);
+        sprintf(type, "%s<%s>", db_is_array(column->type) ? "list" : "set", element);
+    }
+    if (!describe_type(col, type)) describe_type(col, "text");
+}
+
+/* ---- the statement's table ---------------------------------------------- */
+
+static void free_table(cql_t *c)
+{
+    db_free(c->db, c->cols);
+    c->cols = NULL;
+    c->ncols = 0;
+    c->table = NULL;
+}
+
+/* [keyspace.]name, into c->schema, c->name and c->key; the table, if it
+ * exists, into c->table and its columns. */
+static int table_ref(cql_t *c, int must_exist)
+{
+    char first[64], second[64];
+    const char *key;
+    db_table_t **found;
+    size_t i;
+    free_table(c);
+    if (!ident(c, first)) return 0;
+    if (take_punct(c, ".")) {
+        if (!ident(c, second)) return 0;
+        strcpy(c->schema, strcmp(first, "public") ? first : "");
+        strcpy(c->name, second);
+    } else {
+        const char *schema;
+        schema = db_name_schema(c->db);
+        strcpy(c->schema, schema ? schema : "");
+        strcpy(c->name, first);
+    }
+    if (c->schema[0]) sprintf(c->key, "%s.%s", c->schema, c->name);
+    else strcpy(c->key, c->name);
+    key = c->key;
+    found = (db_table_t **)ds_rh_map_get(&c->db->catalog, &key);
+    if (!found || (*found)->view_text || (*found)->info || (*found)->sequence) {
+        if (must_exist) {
+            char message[160];
+            sprintf(message, "table %.60s does not exist", c->key);
+            invalid(c, message);
+            return 0;
+        }
+        return 1;
+    }
+    c->table = *found;
+    db_key_layout(c->db, c->table, &c->layout);
+    c->ncols = ds_vec_size(&c->table->columns);
+    c->cols = (col_t *)db_alloc(c->db, (c->ncols + 1) * sizeof(col_t));
+    if (!c->cols) { c->status = db_alloc_error(c->db); return 0; }
+    for (i = 0; i < c->ncols; i++) {
+        const db_column_t *column;
+        column = (const db_column_t *)ds_vec_at(&c->table->columns, i);
+        memset(&c->cols[i], 0, sizeof(col_t));
+        c->cols[i].index = i;
+        c->cols[i].name = column->name;
+        column_type(column, &c->cols[i]);
+    }
+    return 1;
+}
+
+static col_t *find_col(cql_t *c, const char *name)
+{
+    size_t i;
+    for (i = 0; i < c->ncols; i++)
+        if (!strcmp(c->cols[i].name, name)) return &c->cols[i];
+    return NULL;
+}
+
+static col_t *column_ref(cql_t *c)
+{
+    char name[64];
+    col_t *col;
+    if (!ident(c, name)) return NULL;
+    col = find_col(c, name);
+    if (!col) {
+        char message[128];
+        sprintf(message, "undefined column name %.60s", name);
+        c->at--;
+        invalid(c, message);
+        return NULL;
+    }
+    return col;
+}
+
+/* The column's place in the primary key: 0..partition-1 partition key,
+ * then clustering columns; -1 for a regular column. */
+static int key_position(const cql_t *c, const col_t *col)
+{
+    size_t i;
+    for (i = 0; i < c->layout.count; i++)
+        if (c->layout.columns[i] == col->index) return (int)i;
+    return -1;
+}
+
+static int is_partition(const cql_t *c, const col_t *col)
+{
+    int k;
+    k = key_position(c, col);
+    return k >= 0 && (size_t)k < c->layout.partition;
+}
+
+static col_t *key_col(cql_t *c, size_t i)
+{
+    return &c->cols[c->layout.columns[i]];
+}
+
+/* ---- terms -------------------------------------------------------------- */
+
+static void term(cql_t *c, const col_t *target);
+
+static void element_col(const col_t *of, int part, col_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->index = DB_NONE;
+    out->name = of->name;
+    describe_type(out, part == 'k' ? of->key : part == 'v' ? of->value : of->element);
+}
+
+/* A CQL string token's text, its quotes undone, into kept text. */
+static char *string_text(cql_t *c, const token_t *t, size_t *size)
+{
+    char *s;
+    size_t i, n;
+    if (t->kind == K_DOLLAR) {
+        *size = t->len - 4;
+        return keep(c, c->src + t->at + 2, t->len - 4);
+    }
+    s = keep(c, c->src + t->at + 1, t->len - 2);
+    if (!s) return NULL;
+    for (i = 0, n = 0; i < t->len - 2; i++) {
+        s[n++] = s[i];
+        if (s[i] == '\'') i++;
+    }
+    s[n] = '\0';
+    *size = n;
+    return s;
+}
+
+/* A timestamp given as milliseconds since 1970, as an SQL literal. */
+static void put_millis(cql_t *c, const char *digits, int negative)
+{
+    double ms;
+    time_t whole;
+    struct tm *utc;
+    char text[160];
+    long rest;
+    ms = 0;
+    while (*digits) ms = ms * 10 + (*digits++ - '0');
+    if (negative) ms = -ms;
+    whole = (time_t)(ms >= 0 ? ms / 1000 : (ms - 999) / 1000);
+    rest = (long)(ms - (double)whole * 1000.0);
+    utc = gmtime(&whole);
+    if (!utc) { invalid(c, "timestamp out of range"); return; }
+    sprintf(text, "CAST('%04d-%02d-%02d %02d:%02d:%02d.%03ld+00:00' AS TIMESTAMP(3) WITH TIME ZONE)",
+            utc->tm_year + 1900, utc->tm_mon + 1, utc->tm_mday, utc->tm_hour, utc->tm_min, utc->tm_sec, rest);
+    put(c, text);
+}
+
+/* A function call's arguments, each a term of no known type. */
+static void call_args(cql_t *c, const char *sql_name, size_t want)
+{
+    size_t n;
+    put(c, sql_name);
+    put(c, "(");
+    n = 0;
+    expect_punct(c, "(");
+    while (c->status == DB_OK && !punct(c, ")")) {
+        if (n) put(c, ", ");
+        term(c, NULL);
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    put(c, ")");
+    if (want != DB_NONE && n != want && c->status == DB_OK) invalid(c, "wrong number of arguments");
+}
+
+/* A term in a token's place: token(a, b) inside a WHERE's comparison. */
+static void token_call(cql_t *c, const char *types)
+{
+    size_t n;
+    put(c, "cql_token(");
+    db_sql_text_literal(&c->out, types, strlen(types));
+    expect_punct(c, "(");
+    n = 0;
+    while (c->status == DB_OK && !punct(c, ")")) {
+        col_t partition;
+        put(c, ", ");
+        if (n < c->layout.partition && c->table) term(c, key_col(c, n));
+        else {
+            memset(&partition, 0, sizeof(partition));
+            term(c, NULL);
+        }
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    put(c, ")");
+    if (c->table && n != c->layout.partition && c->status == DB_OK)
+        invalid(c, "token() takes the partition key's columns");
+}
+
+static const char *partition_types(cql_t *c);
+
+/* Functions in terms: now(), uuid(), toTimestamp(...), and the rest. */
+static void function_term(cql_t *c, const col_t *target)
+{
+    char name[64];
+    if (!ident(c, name)) return;
+    if (!strcmp(name, "now") || !strcmp(name, "currenttimeuuid")) {
+        expect_punct(c, "(");
+        expect_punct(c, ")");
+        put(c, "cql_timeuuid()");
+    } else if (!strcmp(name, "uuid")) {
+        expect_punct(c, "(");
+        expect_punct(c, ")");
+        put(c, "GEN_RANDOM_UUID()");
+    } else if (!strcmp(name, "currenttimestamp")) {
+        expect_punct(c, "(");
+        expect_punct(c, ")");
+        put(c, "CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3) WITH TIME ZONE)");
+    } else if (!strcmp(name, "currentdate")) {
+        expect_punct(c, "(");
+        expect_punct(c, ")");
+        put(c, "CURRENT_DATE");
+    } else if (!strcmp(name, "currenttime")) {
+        expect_punct(c, "(");
+        expect_punct(c, ")");
+        put(c, "LOCALTIME");
+    } else if (!strcmp(name, "totimestamp") || !strcmp(name, "dateof") || !strcmp(name, "todate") ||
+               !strcmp(name, "tounixtimestamp") || !strcmp(name, "unixtimestampof")) {
+        /* Of a timeuuid, a date or a timestamp. */
+        col_t any;
+        db_sql_text_t saved;
+        char *inner;
+        int is_uuid;
+        expect_punct(c, "(");
+        is_uuid = 0;
+        if (cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) {
+            size_t mark;
+            char arg[64];
+            mark = c->at;
+            if (ident(c, arg)) {
+                col_t *col;
+                col = c->table && !punct(c, "(") ? find_col(c, arg) : NULL;
+                is_uuid = (col && (col->timeuuid || !strcmp(col->type, "uuid"))) || !strcmp(arg, "now") ||
+                          !strcmp(arg, "currenttimeuuid");
+            }
+            c->at = mark;
+        } else is_uuid = cur(c)->kind == K_UUID;
+        capture_begin(c, &saved);
+        memset(&any, 0, sizeof(any));
+        term(c, NULL);
+        inner = capture_end(c, &saved);
+        expect_punct(c, ")");
+        if (!inner) return;
+        if (!strcmp(name, "tounixtimestamp") || !strcmp(name, "unixtimestampof")) {
+            put(c, "CAST(EXTRACT(EPOCH FROM ");
+            if (is_uuid) put(c, "cql_uuid_timestamp(");
+            else put(c, "CAST(");
+            put(c, inner);
+            put(c, is_uuid ? ")" : " AS TIMESTAMP(3) WITH TIME ZONE)");
+            put(c, ") * 1000 AS BIGINT)");
+        } else {
+            put(c, "CAST(");
+            if (is_uuid) put(c, "cql_uuid_timestamp(");
+            put(c, inner);
+            if (is_uuid) put(c, ")");
+            put(c, !strcmp(name, "todate") ? " AS DATE)" : " AS TIMESTAMP(3) WITH TIME ZONE)");
+        }
+    } else if (!strcmp(name, "mintimeuuid") || !strcmp(name, "maxtimeuuid")) {
+        col_t ts;
+        memset(&ts, 0, sizeof(ts));
+        describe_type(&ts, "timestamp");
+        put(c, name[1] == 'i' ? "cql_min_timeuuid(" : "cql_max_timeuuid(");
+        expect_punct(c, "(");
+        term(c, &ts);
+        expect_punct(c, ")");
+        put(c, ")");
+    } else if (!strcmp(name, "token")) {
+        token_call(c, partition_types(c));
+    } else if (!strcmp(name, "cast")) {
+        char type[96];
+        col_t to;
+        expect_punct(c, "(");
+        put(c, "CAST(");
+        term(c, NULL);
+        expect(c, "as");
+        if (!read_type(c, type, sizeof(type), 0)) return;
+        if (!describe_type(&to, type) || to.kind) { unsupported(c, "CAST to this type"); return; }
+        expect_punct(c, ")");
+        put(c, " AS ");
+        put(c, !strcmp(type, "text") || !strcmp(type, "ascii") ? "VARCHAR" : to.sql);
+        put(c, ")");
+    } else if (!strcmp(name, "blobastext") || !strcmp(name, "textasblob")) {
+        call_args(c, name[0] == 'b' ? "CAST" : "CAST", 1);
+        unsupported(c, "blob conversions are not supported");
+    } else {
+        char message[128];
+        sprintf(message, "unknown function %.60s", name);
+        c->at--;
+        invalid(c, message);
+    }
+    (void)target;
+}
+
+/* A collection literal: [..], {..} or {k: v, ..}. */
+static void collection_term(cql_t *c, const col_t *target)
+{
+    col_t element, key, value;
+    int open_square, is_map, empty;
+    size_t mark, n;
+    open_square = punct(c, "[");
+    c->at++;
+    empty = punct(c, open_square ? "]" : "}");
+    /* A map when the first element is followed by a colon. */
+    is_map = 0;
+    if (!open_square && !empty) {
+        size_t depth;
+        mark = c->at;
+        depth = 0;
+        while (c->at < c->count && cur(c)->kind != K_END) {
+            if (punct(c, "(") || punct(c, "[") || punct(c, "{")) depth++;
+            else if (punct(c, ")") || punct(c, "]") || punct(c, "}")) {
+                if (!depth) break;
+                depth--;
+            } else if (!depth && punct(c, ",")) break;
+            else if (!depth && punct(c, ":")) { is_map = 1; break; }
+            c->at++;
+        }
+        c->at = mark;
+    }
+    if (target && target->kind && c->status == DB_OK) {
+        if ((target->kind == 'l' && !open_square) || (target->kind != 'l' && open_square) ||
+            (target->kind == 'm' && !is_map && !empty) || (target->kind == 's' && is_map)) {
+            char message[160];
+            sprintf(message, "invalid collection literal for %.40s of type %.60s", target->name, target->type);
+            invalid(c, message);
+            return;
+        }
+    } else if (target && !target->kind && c->status == DB_OK) {
+        char message[160];
+        sprintf(message, "invalid collection literal for %.40s of type %.60s", target->name, target->type);
+        invalid(c, message);
+        return;
+    }
+    if (empty) {
+        c->at++;
+        put(c, "NULL");
+        return;
+    }
+    if (is_map) {
+        /* cql_map_put(cql_map_put(NULL, k1, v1, n), k2, v2, n): the keys
+         * sorted, the last of equal ones kept. */
+        size_t opened, i;
+        char numeric[8];
+        db_sql_text_t saved;
+        char **pieces;
+        size_t room;
+        if (target) {
+            element_col(target, 'k', &key);
+            element_col(target, 'v', &value);
+        }
+        strcpy(numeric, target && target->numeric_keys ? "TRUE" : "FALSE");
+        room = 16;
+        pieces = (char **)db_alloc(c->db, room * sizeof(char *));
+        if (!pieces) { c->status = db_alloc_error(c->db); return; }
+        opened = 0;
+        while (c->status == DB_OK) {
+            char *k, *v;
+            if (!target && opened == 0) strcpy(numeric, cur(c)->kind == K_NUMBER ? "TRUE" : "FALSE");
+            capture_begin(c, &saved);
+            term(c, target ? &key : NULL);
+            k = capture_end(c, &saved);
+            expect_punct(c, ":");
+            capture_begin(c, &saved);
+            term(c, target ? &value : NULL);
+            v = capture_end(c, &saved);
+            if (!k || !v) break;
+            if (opened * 2 + 2 > room) {
+                char **grown;
+                grown = (char **)db_alloc(c->db, room * 2 * sizeof(char *));
+                if (!grown) { c->status = db_alloc_error(c->db); break; }
+                memcpy(grown, pieces, room * sizeof(char *));
+                db_free(c->db, pieces);
+                pieces = grown;
+                room *= 2;
+            }
+            pieces[opened * 2] = k;
+            pieces[opened * 2 + 1] = v;
+            opened++;
+            if (!take_punct(c, ",")) break;
+        }
+        expect_punct(c, "}");
+        if (c->status == DB_OK) {
+            for (i = 0; i < opened; i++) put(c, "cql_map_put(");
+            put(c, "NULL");
+            for (i = 0; i < opened; i++) {
+                put(c, ", ");
+                put(c, pieces[i * 2]);
+                put(c, ", ");
+                put(c, pieces[i * 2 + 1]);
+                put(c, ", ");
+                put(c, numeric);
+                put(c, ")");
+            }
+        }
+        db_free(c->db, pieces);
+        return;
+    }
+    if (target) element_col(target, 'e', &element);
+    if (!open_square) put(c, "SET(");
+    put(c, open_square ? "ARRAY[" : "MULTISET[");
+    n = 0;
+    while (c->status == DB_OK) {
+        if (n++) put(c, ", ");
+        term(c, target ? &element : NULL);
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, open_square ? "]" : "}");
+    put(c, "]");
+    if (!open_square) put(c, ")");
+}
+
+static void term(cql_t *c, const col_t *target)
+{
+    const token_t *t;
+    if (c->status != DB_OK) return;
+    t = cur(c);
+    switch (t->kind) {
+    case K_STRING: case K_DOLLAR: {
+        size_t size;
+        char *text;
+        text = string_text(c, t, &size);
+        if (!text) return;
+        c->at++;
+        if (memchr(text, '\0', size)) { invalid(c, "a string cannot contain NUL"); return; }
+        if (target && !target->kind && strcmp(target->sql, "TEXT") && strncmp(target->sql, "VARCHAR", 7)) {
+            if (!strcmp(target->type, "blob") || numeric_type(target->type) || !strcmp(target->type, "boolean")) {
+                char message[160];
+                sprintf(message, "invalid string constant for %.40s of type %.40s", target->name, target->type);
+                c->at--;
+                invalid(c, message);
+                return;
+            }
+            put(c, "CAST(");
+            db_sql_text_literal(&c->out, text, size);
+            put(c, " AS ");
+            put(c, target->sql);
+            put(c, ")");
+        } else db_sql_text_literal(&c->out, text, size);
+        return;
+    }
+    case K_NUMBER:
+        c->at++;
+        if (target && !target->kind && !strcmp(target->type, "timestamp")) {
+            char digits[32];
+            if (t->len >= sizeof(digits) || memchr(c->src + t->at, '.', t->len) || memchr(c->src + t->at, 'e', t->len))
+            { invalid(c, "a timestamp is whole milliseconds"); return; }
+            memcpy(digits, c->src + t->at, t->len);
+            digits[t->len] = '\0';
+            put_millis(c, digits, 0);
+            return;
+        }
+        put_n(c, c->src + t->at, t->len);
+        return;
+    case K_HEX:
+        c->at++;
+        put(c, "X'");
+        put_n(c, c->src + t->at + 2, t->len - 2);
+        put(c, "'");
+        return;
+    case K_UUID: {
+        char text[40];
+        size_t i;
+        c->at++;
+        for (i = 0; i < 36; i++) {
+            int ch;
+            ch = (unsigned char)c->src[t->at + i];
+            text[i] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        }
+        text[36] = '\0';
+        put(c, "'");
+        put(c, text);
+        put(c, "'");
+        return;
+    }
+    case K_MARK:
+        c->at++;
+        if (c->in_batch) { unsupported(c, "bind markers in a BATCH are not supported"); return; }
+        if (target && target->sql[0]) {
+            put(c, target->kind == 's' ? "SET(CAST(? AS " : target->kind == 'm' ? "cql_map(CAST(? AS " : "CAST(? AS ");
+            put(c, target->sql);
+            put(c, ")");
+            if (target->kind == 's') put(c, ")");
+            else if (target->kind == 'm') put(c, target->numeric_keys ? ", TRUE)" : ", FALSE)");
+        } else put(c, "?");
+        return;
+    case K_NAMED:
+        unsupported(c, "named bind markers are not supported; use ?");
+        return;
+    case K_DURATION:
+        unsupported(c, "durations are not supported");
+        return;
+    case K_PUNCT:
+        if (punct(c, "-") && c->tok[c->at + 1].kind == K_NUMBER) {
+            const token_t *number;
+            c->at++;
+            number = cur(c);
+            c->at++;
+            if (target && !target->kind && !strcmp(target->type, "timestamp")) {
+                char digits[32];
+                if (number->len >= sizeof(digits)) { invalid(c, "timestamp out of range"); return; }
+                memcpy(digits, c->src + number->at, number->len);
+                digits[number->len] = '\0';
+                put_millis(c, digits, 1);
+                return;
+            }
+            put(c, "-");
+            put_n(c, c->src + number->at, number->len);
+            return;
+        }
+        if (punct(c, "[") || punct(c, "{")) {
+            collection_term(c, target);
+            return;
+        }
+        if (punct(c, "(")) {
+            /* (type) term: a type hint. */
+            char type[96];
+            col_t hinted;
+            c->at++;
+            if (!read_type(c, type, sizeof(type), 0)) return;
+            expect_punct(c, ")");
+            if (!describe_type(&hinted, type)) { unsupported(c, "this type hint"); return; }
+            hinted.name = target ? target->name : "value";
+            term(c, &hinted);
+            return;
+        }
+        fail(c, "expected a value");
+        return;
+    case K_NAME:
+        if (word(c, "true") || word(c, "false") || word(c, "null")) {
+            put_n(c, c->src + t->at, t->len);
+            c->at++;
+            return;
+        }
+        if (word(c, "nan") || word(c, "infinity")) {
+            unsupported(c, "NaN and Infinity are not stored here");
+            return;
+        }
+        if (is_punct_at(c, c->at + 1, "(")) {
+            function_term(c, target);
+            return;
+        }
+        if (c->selecting) {
+            col_t *col;
+            col = column_ref(c);
+            if (col) put_ident(c, col->name);
+            return;
+        }
+        fail(c, "expected a value");
+        return;
+    case K_QNAME:
+        if (c->selecting) {
+            col_t *col;
+            col = column_ref(c);
+            if (col) put_ident(c, col->name);
+            return;
+        }
+        fail(c, "expected a value");
+        return;
+    default:
+        fail(c, "expected a value");
+    }
+}
+
+/* The partition key's CQL types, comma-separated, kept. */
+static const char *partition_types(cql_t *c)
+{
+    char types[512];
+    size_t i, n;
+    if (!c->table) return "";
+    n = 0;
+    types[0] = '\0';
+    for (i = 0; i < c->layout.partition; i++) {
+        const char *t;
+        t = key_col(c, i)->type;
+        if (!strncmp(t, "frozen<", 7) || n + strlen(t) + 2 >= sizeof(types)) return "unsupported";
+        if (i) types[n++] = ',';
+        strcpy(types + n, t);
+        n += strlen(t);
+    }
+    return keep(c, types, n);
+}
+
+static void put_token(cql_t *c, const char *qualifier)
+{
+    size_t i;
+    put(c, "cql_token(");
+    {
+        const char *types;
+        types = partition_types(c);
+        if (types) db_sql_text_literal(&c->out, types, strlen(types));
+    }
+    for (i = 0; i < c->layout.partition; i++) {
+        put(c, ", ");
+        if (qualifier) {
+            put(c, qualifier);
+            put(c, ".");
+        }
+        put_ident(c, key_col(c, i)->name);
+    }
+    put(c, ")");
+}
+
+/* A column in an ORDER BY: a timeuuid by its time. */
+static void put_order_column(cql_t *c, const col_t *col, int descending)
+{
+    if (col->timeuuid) put(c, "cql_uuid_order(");
+    put_ident(c, col->name);
+    if (col->timeuuid) put(c, ")");
+    if (descending) put(c, " DESC");
+}
+
+/* ---- keyspaces ------------------------------------------------------------ */
+
+/* WITH replication = {...} AND durable_writes = ...: read, and kept by
+ * nobody: one node. */
+static void keyspace_options(cql_t *c)
+{
+    if (!take(c, "with")) return;
+    do {
+        char name[64];
+        if (!ident(c, name)) return;
+        expect_punct(c, "=");
+        if (punct(c, "{")) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (punct(c, "{")) depth++;
+                else if (punct(c, "}")) depth--;
+                if (cur(c)->kind == K_END) { fail(c, "expected }"); return; }
+                c->at++;
+            } while (depth && c->status == DB_OK);
+        } else if (cur(c)->kind != K_END) c->at++;
+    } while (c->status == DB_OK && take(c, "and"));
+}
+
+static void create_keyspace(cql_t *c)
+{
+    char name[64];
+    int if_not;
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    if (!ident(c, name)) return;
+    keyspace_options(c);
+    put(c, if_not ? "CREATE SCHEMA IF NOT EXISTS " : "CREATE SCHEMA ");
+    put_ident(c, name);
+}
+
+/* ---- CREATE TABLE ---------------------------------------------------------- */
+
+typedef struct new_col {
+    char name[64];
+    char type[96];
+    col_t col;
+} new_col_t;
+
+/* A CQL type's domain: cql_uuid for a scalar (some are SQL's names too),
+ * list<int> as it is. */
+static void put_domain_name(cql_t *c, const char *schema, const col_t *col)
+{
+    char name[100];
+    if (schema[0]) {
+        put_ident(c, schema);
+        put(c, ".");
+    }
+    sprintf(name, "%s%.90s", col->kind || !strncmp(col->type, "frozen<", 7) ? "" : "cql_", col->type);
+    put_ident(c, name);
+}
+
+/* CREATE DOMAIN for the CQL types SQL names otherwise, in a block that
+ * lets one that is there already be. */
+static void put_domains(cql_t *c, const char *schema, new_col_t *cols, size_t n)
+{
+    size_t i, k, written;
+    written = 0;
+    for (i = 0; i < n; i++) {
+        const col_t *col;
+        int s;
+        col = &cols[i].col;
+        s = col->kind ? -1 : scalar_index(col->type);
+        if (s >= 0 && !scalars[s].domain) continue;
+        for (k = 0; k < i && strcmp(cols[k].col.type, col->type); k++) {}
+        if (k < i) continue;
+        if (!written++) put(c, "BEGIN NOT ATOMIC DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END; ");
+        put(c, "CREATE DOMAIN ");
+        put_domain_name(c, schema, col);
+        put(c, " AS ");
+        put(c, col->sql);
+        if (col->kind == 'm') put(c, " CHECK (VALUE IS JSON OBJECT)");
+        else if (s >= 0 && scalars[s].check) {
+            put(c, " ");
+            put(c, scalars[s].check);
+        }
+        put(c, "; ");
+    }
+    if (written) put(c, "END; ");
+}
+
+static void put_column_type(cql_t *c, const char *schema, const col_t *col)
+{
+    int s;
+    s = col->kind ? -1 : scalar_index(col->type);
+    if (s >= 0 && !scalars[s].domain) {
+        put(c, col->sql);
+        return;
+    }
+    put_domain_name(c, schema, col);
+}
+
+/* WITH option = value AND ...: CLUSTERING ORDER BY, comment; the rest is
+ * Cassandra's storage tuning, read and left. */
+static void table_options(cql_t *c, new_col_t *cols, size_t n, const size_t *key, size_t nkey, size_t partition,
+                          unsigned char *descending, char **comment)
+{
+    *comment = NULL;
+    if (!take(c, "with")) return;
+    do {
+        if (take(c, "clustering")) {
+            size_t i;
+            expect(c, "order");
+            expect(c, "by");
+            expect_punct(c, "(");
+            i = partition;
+            while (c->status == DB_OK) {
+                char name[64];
+                if (!ident(c, name)) return;
+                if (i >= nkey || strcmp(cols[key[i]].name, name)) {
+                    invalid(c, "CLUSTERING ORDER BY names the clustering columns in their order");
+                    return;
+                }
+                if (take(c, "desc")) descending[i] = 1;
+                else take(c, "asc");
+                i++;
+                if (!take_punct(c, ",")) break;
+            }
+            expect_punct(c, ")");
+        } else if (take(c, "compact")) {
+            expect(c, "storage");
+        } else {
+            char name[64];
+            if (!ident(c, name)) return;
+            expect_punct(c, "=");
+            if (!strcmp(name, "comment") && (cur(c)->kind == K_STRING || cur(c)->kind == K_DOLLAR)) {
+                size_t size;
+                *comment = string_text(c, cur(c), &size);
+                c->at++;
+            } else if (!strcmp(name, "default_time_to_live") && cur(c)->kind == K_NUMBER &&
+                       !(cur(c)->len == 1 && c->src[cur(c)->at] == '0')) {
+                unsupported(c, "TTL is not supported");
+                return;
+            } else if (punct(c, "{")) {
+                size_t depth;
+                depth = 0;
+                do {
+                    if (punct(c, "{")) depth++;
+                    else if (punct(c, "}")) depth--;
+                    if (cur(c)->kind == K_END) { fail(c, "expected }"); return; }
+                    c->at++;
+                } while (depth && c->status == DB_OK);
+            } else if (cur(c)->kind != K_END) c->at++;
+        }
+    } while (c->status == DB_OK && take(c, "and"));
+    (void)n;
+}
+
+static void create_table(cql_t *c)
+{
+    new_col_t *cols;
+    size_t n, i, key[DB_MAX_COLUMNS], nkey, partition;
+    unsigned char descending[DB_MAX_COLUMNS];
+    char *comment;
+    int if_not, counters, others;
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    if (!table_ref(c, 0)) return;
+    if (c->table && !if_not) {
+        char message[160];
+        sprintf(message, "table %.60s already exists", c->key);
+        fail_at(c, "42P07", DB_CONSTRAINT, offset_of(c), message);
+        return;
+    }
+    if (c->schema[0] && !db_schema_exists(c->db, c->schema, strlen(c->schema))) {
+        char message[128];
+        sprintf(message, "keyspace %.60s does not exist", c->schema);
+        invalid(c, message);
+        return;
+    }
+    cols = (new_col_t *)db_alloc(c->db, DB_MAX_COLUMNS * sizeof(new_col_t));
+    if (!cols) { c->status = db_alloc_error(c->db); return; }
+    n = nkey = 0;
+    partition = 0;
+    memset(descending, 0, sizeof(descending));
+    expect_punct(c, "(");
+    while (c->status == DB_OK) {
+        if (take(c, "primary")) {
+            /* PRIMARY KEY ((a, b), c, d) or (a, c, d). */
+            expect(c, "key");
+            expect_punct(c, "(");
+            if (nkey) { invalid(c, "multiple PRIMARY KEYs specified"); break; }
+            if (take_punct(c, "(")) {
+                while (c->status == DB_OK) {
+                    char name[64];
+                    if (!ident(c, name)) break;
+                    for (i = 0; i < n && strcmp(cols[i].name, name); i++) {}
+                    if (i == n) { invalid(c, "a PRIMARY KEY names an undefined column"); break; }
+                    key[nkey++] = i;
+                    if (!take_punct(c, ",")) break;
+                }
+                expect_punct(c, ")");
+                partition = nkey;
+            }
+            while (c->status == DB_OK && !punct(c, ")")) {
+                char name[64];
+                if (nkey && !take_punct(c, ",") && partition) { expect_punct(c, ","); break; }
+                if (!ident(c, name)) break;
+                for (i = 0; i < n && strcmp(cols[i].name, name); i++) {}
+                if (i == n) { invalid(c, "a PRIMARY KEY names an undefined column"); break; }
+                key[nkey++] = i;
+                if (!partition) partition = 1;
+            }
+            expect_punct(c, ")");
+        } else {
+            if (n == DB_MAX_COLUMNS) { unsupported(c, "too many columns"); break; }
+            if (!ident(c, cols[n].name)) break;
+            for (i = 0; i < n && strcmp(cols[i].name, cols[n].name); i++) {}
+            if (i < n) { invalid(c, "a column is defined twice"); break; }
+            if (!read_type(c, cols[n].type, sizeof(cols[n].type), 0)) break;
+            memset(&cols[n].col, 0, sizeof(col_t));
+            cols[n].col.name = cols[n].name;
+            if (!describe_type(&cols[n].col, cols[n].type)) {
+                unsupported(c, "collections of collections are not supported");
+                break;
+            }
+            if (take(c, "static")) { unsupported(c, "static columns are not supported"); break; }
+            if (take(c, "primary")) {
+                expect(c, "key");
+                if (nkey) { invalid(c, "multiple PRIMARY KEYs specified"); break; }
+                key[nkey++] = n;
+                partition = 1;
+            }
+            n++;
+        }
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    if (c->status == DB_OK && !nkey) invalid(c, "a table needs a PRIMARY KEY");
+    for (i = 0; c->status == DB_OK && i < nkey; i++) {
+        size_t k;
+        for (k = 0; k < i; k++)
+            if (key[k] == key[i]) invalid(c, "a column is in the PRIMARY KEY twice");
+        if (cols[key[i]].col.kind && strncmp(cols[key[i]].col.type, "frozen<", 7))
+            invalid(c, "a PRIMARY KEY column cannot be a non-frozen collection");
+        if (cols[key[i]].col.counter) invalid(c, "a counter cannot be part of the PRIMARY KEY");
+    }
+    counters = others = 0;
+    for (i = 0; i < n; i++) {
+        size_t k;
+        for (k = 0; k < nkey && key[k] != i; k++) {}
+        if (k < nkey) continue;
+        if (cols[i].col.counter) counters++;
+        else others++;
+    }
+    if (c->status == DB_OK && counters && others) invalid(c, "cannot mix counter and non counter columns in the same table");
+    table_options(c, cols, n, key, nkey, partition, descending, &comment);
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE TABLE");
+    if (c->status != DB_OK) {
+        db_free(c->db, cols);
+        return;
+    }
+    put(c, "BEGIN ATOMIC ");
+    put_domains(c, c->schema, cols, n);
+    put(c, if_not ? "CREATE TABLE IF NOT EXISTS " : "CREATE TABLE ");
+    put_table(c);
+    put(c, " (");
+    for (i = 0; i < n; i++) {
+        size_t k;
+        if (i) put(c, ", ");
+        put_ident(c, cols[i].name);
+        put(c, " ");
+        put_column_type(c, c->schema, &cols[i].col);
+        for (k = 0; k < nkey && key[k] != i; k++) {}
+        if (k < nkey) put(c, " NOT NULL");
+    }
+    put(c, ", PRIMARY KEY (");
+    for (i = 0; i < nkey; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, cols[key[i]].name);
+    }
+    put(c, "))");
+    {
+        db_sql_text_t list;
+        int any;
+        any = partition > 1;
+        for (i = partition; i < nkey; i++) if (descending[i]) any = 1;
+        if (any) {
+            memset(&list, 0, sizeof(list));
+            list.db = c->db;
+            db_sql_add(&list, "(", 1);
+            for (i = 0; i < partition; i++) {
+                if (i) db_sql_add(&list, ", ", 2);
+                put_ident_to(&list, cols[key[i]].name);
+            }
+            db_sql_add(&list, ")", 1);
+            put(c, " WITH (partition_key = ");
+            db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+            if (partition < nkey) {
+                list.size = 0;
+                db_sql_add(&list, "(", 1);
+                for (i = partition; i < nkey; i++) {
+                    if (i > partition) db_sql_add(&list, ", ", 2);
+                    put_ident_to(&list, cols[key[i]].name);
+                    db_sql_put(&list, descending[i] ? " DESC" : " ASC");
+                }
+                db_sql_add(&list, ")", 1);
+                put(c, ", clustering_order = ");
+                db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+            }
+            put(c, ")");
+            if (list.failed) c->status = db_alloc_error(c->db);
+            db_free(c->db, list.data);
+        }
+    }
+    put(c, "; ");
+    if (partition < nkey) {
+        /* Rows are read by partition: an index on the partition key, as the
+         * primary key's own map answers whole keys only. */
+        char index[100];
+        sprintf(index, "%.48s_partition_key", c->name);
+        put(c, if_not ? "CREATE INDEX IF NOT EXISTS " : "CREATE INDEX ");
+        put_ident(c, index);
+        put(c, " ON ");
+        put_table(c);
+        put(c, " (");
+        for (i = 0; i < partition; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, cols[key[i]].name);
+        }
+        put(c, "); ");
+    }
+    if (comment) {
+        put(c, "COMMENT ON TABLE ");
+        put_table(c);
+        put(c, " IS ");
+        db_sql_text_literal(&c->out, comment, strlen(comment));
+        put(c, "; ");
+    }
+    put(c, "END");
+    db_free(c->db, cols);
+}
+
+/* ---- ALTER TABLE ------------------------------------------------------------ */
+
+static void alter_table(cql_t *c)
+{
+    if (!table_ref(c, 1)) return;
+    if (take(c, "add")) {
+        new_col_t cols[16];
+        size_t n, i;
+        int paren;
+        paren = take_punct(c, "(");
+        n = 0;
+        while (c->status == DB_OK) {
+            if (n == 16) { unsupported(c, "at most 16 columns at a time"); return; }
+            if (!ident(c, cols[n].name)) return;
+            if (find_col(c, cols[n].name)) { invalid(c, "a column of that name exists"); return; }
+            if (!read_type(c, cols[n].type, sizeof(cols[n].type), 0)) return;
+            memset(&cols[n].col, 0, sizeof(col_t));
+            cols[n].col.name = cols[n].name;
+            if (!describe_type(&cols[n].col, cols[n].type)) {
+                unsupported(c, "collections of collections are not supported");
+                return;
+            }
+            if (take(c, "static")) { unsupported(c, "static columns are not supported"); return; }
+            n++;
+            if (!paren || !take_punct(c, ",")) break;
+        }
+        if (paren) expect_punct(c, ")");
+        if (c->status != DB_OK) return;
+        put(c, "BEGIN ATOMIC ");
+        put_domains(c, c->schema, cols, n);
+        for (i = 0; i < n; i++) {
+            put(c, "ALTER TABLE ");
+            put_table(c);
+            put(c, " ADD COLUMN ");
+            put_ident(c, cols[i].name);
+            put(c, " ");
+            put_column_type(c, c->schema, &cols[i].col);
+            put(c, "; ");
+        }
+        put(c, "END");
+    } else if (take(c, "drop")) {
+        int paren, n;
+        paren = take_punct(c, "(");
+        n = 0;
+        put(c, "BEGIN ATOMIC ");
+        while (c->status == DB_OK) {
+            col_t *col;
+            col = column_ref(c);
+            if (!col) return;
+            if (key_position(c, col) >= 0) {
+                char message[128];
+                sprintf(message, "cannot drop PRIMARY KEY column %.60s", col->name);
+                invalid(c, message);
+                return;
+            }
+            put(c, "ALTER TABLE ");
+            put_table(c);
+            put(c, " DROP COLUMN ");
+            put_ident(c, col->name);
+            put(c, "; ");
+            n++;
+            if (!paren || !take_punct(c, ",")) break;
+        }
+        if (paren) expect_punct(c, ")");
+        put(c, "END");
+    } else if (take(c, "rename")) {
+        put(c, "BEGIN ATOMIC ");
+        do {
+            col_t *col;
+            char to[64];
+            col = column_ref(c);
+            if (!col) return;
+            expect(c, "to");
+            if (!ident(c, to)) return;
+            if (key_position(c, col) < 0) {
+                char message[128];
+                sprintf(message, "cannot rename non PRIMARY KEY column %.60s", col->name);
+                invalid(c, message);
+                return;
+            }
+            put(c, "ALTER TABLE ");
+            put_table(c);
+            put(c, " RENAME COLUMN ");
+            put_ident(c, col->name);
+            put(c, " TO ");
+            put_ident(c, to);
+            put(c, "; ");
+        } while (c->status == DB_OK && take(c, "and"));
+        put(c, "END");
+    } else if (word(c, "with")) {
+        size_t key[1];
+        unsigned char descending[1];
+        char *comment;
+        new_col_t none[1];
+        key[0] = 0;
+        descending[0] = 0;
+        if (is_word_at(c, c->at + 1, "clustering")) { invalid(c, "the clustering order cannot change"); return; }
+        table_options(c, none, 0, key, 0, 0, descending, &comment);
+        if (c->status != DB_OK) return;
+        if (comment) {
+            put(c, "COMMENT ON TABLE ");
+            put_table(c);
+            put(c, " IS ");
+            db_sql_text_literal(&c->out, comment, strlen(comment));
+        } else put(c, "BEGIN ATOMIC END");
+    } else if (take(c, "alter")) {
+        invalid(c, "altering a column's type is not allowed");
+    } else fail(c, "expected ADD, DROP, RENAME or WITH");
+}
+
+/* ---- WHERE ------------------------------------------------------------------ */
+
+enum { R_EQ, R_IN, R_IN_MARK, R_SLICE, R_TOKEN, R_TUPLE, R_CONTAINS, R_CONTAINS_KEY, R_NEQ, R_LIKE };
+
+typedef struct rel {
+    int kind;
+    col_t *col;                    /* NULL for token and tuple relations. */
+    char op[3];
+    char **terms;                  /* SQL of each term (IN lists); kept text. */
+    size_t nterms;
+    char *sql;                     /* The whole relation's SQL. */
+    size_t first, last;            /* A tuple's columns: key positions. */
+} rel_t;
+
+typedef struct where {
+    rel_t rels[64];
+    size_t count;
+} where_t;
+
+static void put_rel_list(cql_t *c, char **terms, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put(c, terms[i]);
+    }
+}
+
+static int comparison(cql_t *c, char *op)
+{
+    static const char *const ops[] = {"<=", ">=", "<", ">", "=", "!="};
+    size_t i;
+    for (i = 0; i < 6; i++)
+        if (punct(c, ops[i])) {
+            strcpy(op, ops[i]);
+            c->at++;
+            return 1;
+        }
+    return 0;
+}
+
+static char *term_text(cql_t *c, const col_t *target)
+{
+    db_sql_text_t saved;
+    capture_begin(c, &saved);
+    term(c, target);
+    return capture_end(c, &saved);
+}
+
+/* One relation: col op term, col IN (...) | ?, col CONTAINS [KEY] term,
+ * (c1, c2) op (t1, t2), token(a, b) op term. */
+static void relation(cql_t *c, rel_t *r)
+{
+    db_sql_text_t saved;
+    memset(r, 0, sizeof(*r));
+    capture_begin(c, &saved);
+    if (punct(c, "(")) {
+        /* A tuple of clustering columns. */
+        col_t *tuple[DB_MAX_COLUMNS];
+        size_t n, i;
+        r->kind = R_TUPLE;
+        c->at++;
+        n = 0;
+        put(c, "(");
+        while (c->status == DB_OK) {
+            tuple[n] = column_ref(c);
+            if (!tuple[n]) break;
+            if (n) put(c, ", ");
+            put_ident(c, tuple[n]->name);
+            n++;
+            if (!take_punct(c, ",")) break;
+        }
+        expect_punct(c, ")");
+        put(c, ")");
+        if (c->status == DB_OK) {
+            int k0;
+            k0 = key_position(c, tuple[0]);
+            if (k0 < (int)c->layout.partition) invalid(c, "a multi-column relation names clustering columns");
+            for (i = 0; c->status == DB_OK && i < n; i++)
+                if (key_position(c, tuple[i]) != k0 + (int)i)
+                    invalid(c, "a multi-column relation names clustering columns in their order");
+            r->first = (size_t)k0;
+            r->last = (size_t)k0 + n - 1;
+        }
+        if (c->status == DB_OK && take(c, "in")) {
+            unsupported(c, "IN on a tuple of columns is not supported");
+        } else if (c->status == DB_OK && comparison(c, r->op)) {
+            put(c, " ");
+            put(c, r->op);
+            put(c, " (");
+            if (cur(c)->kind == K_MARK) unsupported(c, "a bind marker for a whole tuple is not supported");
+            expect_punct(c, "(");
+            for (i = 0; c->status == DB_OK && i < n; i++) {
+                if (i) { expect_punct(c, ","); put(c, ", "); }
+                term(c, tuple[i]);
+            }
+            expect_punct(c, ")");
+            put(c, ")");
+        } else if (c->status == DB_OK) fail(c, "expected a comparison");
+        r->sql = capture_end(c, &saved);
+        return;
+    }
+    if (word(c, "token") && is_punct_at(c, c->at + 1, "(")) {
+        size_t i;
+        r->kind = R_TOKEN;
+        c->at++;
+        expect_punct(c, "(");
+        for (i = 0; c->status == DB_OK && i < c->layout.partition; i++) {
+            col_t *col;
+            if (i) expect_punct(c, ",");
+            col = column_ref(c);
+            if (col && col != key_col(c, i)) invalid(c, "token() takes the partition key's columns, in order");
+        }
+        expect_punct(c, ")");
+        put_token(c, NULL);
+        if (c->status == DB_OK && !comparison(c, r->op)) fail(c, "expected a comparison");
+        if (!strcmp(r->op, "!=")) invalid(c, "unsupported \"!=\" relation");
+        put(c, " ");
+        put(c, r->op);
+        put(c, " ");
+        if (word(c, "token") && is_punct_at(c, c->at + 1, "(")) {
+            c->at++;
+            token_call(c, partition_types(c));
+        } else {
+            col_t big;
+            memset(&big, 0, sizeof(big));
+            describe_type(&big, "bigint");
+            big.name = "token";
+            term(c, &big);
+        }
+        r->sql = capture_end(c, &saved);
+        return;
+    }
+    r->col = column_ref(c);
+    if (!r->col) {
+        r->sql = capture_end(c, &saved);
+        return;
+    }
+    if (take(c, "in")) {
+        if (cur(c)->kind == K_MARK) {
+            r->kind = R_IN_MARK;
+            c->at++;
+            if (c->in_batch) unsupported(c, "bind markers in a BATCH are not supported");
+            put_ident(c, r->col->name);
+            put(c, " = ANY (CAST(? AS ");
+            put(c, r->col->kind ? "TEXT" : r->col->sql);
+            put(c, " ARRAY))");
+        } else {
+            size_t room;
+            r->kind = R_IN;
+            expect_punct(c, "(");
+            room = 8;
+            r->terms = (char **)db_alloc(c->db, room * sizeof(char *));
+            if (!r->terms) { c->status = db_alloc_error(c->db); return; }
+            while (c->status == DB_OK && !punct(c, ")")) {
+                char *t;
+                if (r->nterms == room) {
+                    char **grown;
+                    grown = (char **)db_alloc(c->db, room * 2 * sizeof(char *));
+                    if (!grown) { c->status = db_alloc_error(c->db); break; }
+                    memcpy(grown, r->terms, room * sizeof(char *));
+                    db_free(c->db, r->terms);
+                    r->terms = grown;
+                    room *= 2;
+                }
+                t = term_text(c, r->col);
+                if (!t) break;
+                r->terms[r->nterms++] = t;
+                if (!take_punct(c, ",")) break;
+            }
+            expect_punct(c, ")");
+            if (c->status == DB_OK) {
+                if (!r->nterms) put(c, "FALSE");
+                else {
+                    put_ident(c, r->col->name);
+                    put(c, " IN (");
+                    put_rel_list(c, r->terms, r->nterms);
+                    put(c, ")");
+                }
+            }
+        }
+    } else if (take(c, "contains")) {
+        int key;
+        col_t element;
+        char *t;
+        key = take(c, "key");
+        if (!r->col->kind || (key && r->col->kind != 'm')) {
+            invalid(c, key ? "CONTAINS KEY applies to maps" : "CONTAINS applies to collections");
+        } else if (r->col->kind == 'm' && !key) {
+            unsupported(c, "CONTAINS on a map's values is not supported");
+        }
+        r->kind = key ? R_CONTAINS_KEY : R_CONTAINS;
+        if (c->status == DB_OK) {
+            element_col(r->col, key ? 'k' : 'e', &element);
+            t = term_text(c, &element);
+            if (t && key) {
+                put(c, "cql_map_remove(");
+                put_ident(c, r->col->name);
+                put(c, ", MULTISET[");
+                put(c, t);
+                put(c, "], ");
+                put(c, r->col->numeric_keys ? "TRUE" : "FALSE");
+                put(c, ") IS DISTINCT FROM ");
+                put_ident(c, r->col->name);
+            } else if (t) {
+                put(c, t);
+                put(c, " = ANY (");
+                if (r->col->kind == 's') {
+                    /* A set's elements as an array. */
+                    put(c, "ARRAY(SELECT \"cql element\" FROM UNNEST(");
+                    put_ident(c, r->col->name);
+                    put(c, ") AS \"cql elements\"(\"cql element\"))");
+                } else put_ident(c, r->col->name);
+                put(c, ")");
+            }
+        }
+    } else if (take(c, "like")) {
+        char *t;
+        r->kind = R_LIKE;
+        t = term_text(c, r->col);
+        if (t) {
+            put_ident(c, r->col->name);
+            put(c, " LIKE ");
+            put(c, t);
+        }
+    } else if (comparison(c, r->op)) {
+        char *t;
+        if (r->col->kind && strcmp(r->op, "=")) invalid(c, "collections compare only for equality");
+        r->kind = !strcmp(r->op, "=") ? R_EQ : !strcmp(r->op, "!=") ? R_NEQ : R_SLICE;
+        if (r->col->timeuuid && r->kind == R_SLICE) {
+            t = term_text(c, r->col);
+            if (t) {
+                put(c, "cql_uuid_order(");
+                put_ident(c, r->col->name);
+                put(c, ") ");
+                put(c, r->op);
+                put(c, " cql_uuid_order(");
+                put(c, t);
+                put(c, ")");
+            }
+        } else {
+            t = term_text(c, r->col);
+            r->terms = NULL;
+            if (t) {
+                put_ident(c, r->col->name);
+                put(c, " ");
+                put(c, !strcmp(r->op, "!=") ? "<>" : r->op);
+                put(c, " ");
+                put(c, t);
+                r->terms = (char **)db_alloc(c->db, sizeof(char *));
+                if (!r->terms) c->status = db_alloc_error(c->db);
+                else {
+                    r->terms[0] = t;
+                    r->nterms = 1;
+                }
+            }
+        }
+    } else fail(c, "expected a relation");
+    r->sql = capture_end(c, &saved);
+}
+
+static void where_free(cql_t *c, where_t *w)
+{
+    size_t i;
+    for (i = 0; i < w->count; i++) db_free(c->db, w->rels[i].terms);
+    w->count = 0;
+}
+
+static void where_clause(cql_t *c, where_t *w)
+{
+    w->count = 0;
+    if (!take(c, "where")) return;
+    do {
+        if (w->count == 64) { unsupported(c, "too many relations"); return; }
+        relation(c, &w->rels[w->count]);
+        w->count++;
+    } while (c->status == DB_OK && take(c, "and"));
+}
+
+static void put_where(cql_t *c, const where_t *w, const char *extra)
+{
+    size_t i, n;
+    n = 0;
+    for (i = 0; i < w->count; i++) {
+        put(c, n++ ? " AND " : " WHERE ");
+        put(c, w->rels[i].sql);
+    }
+    if (extra && *extra) {
+        put(c, n++ ? " AND " : " WHERE ");
+        put(c, extra);
+    }
+}
+
+/* The restriction on key column i: its relation, or NULL. */
+static rel_t *key_rel(cql_t *c, where_t *w, size_t i)
+{
+    size_t k;
+    for (k = 0; k < w->count; k++)
+        if (w->rels[k].col && w->rels[k].col->index == c->layout.columns[i]) return &w->rels[k];
+    return NULL;
+}
+
+/* UPDATE's and column DELETE's WHERE: every key column by = or IN, nothing else. */
+static int full_key(cql_t *c, where_t *w, int allow_slice)
+{
+    size_t i;
+    char missing[256];
+    size_t k;
+    for (k = 0; k < w->count; k++) {
+        rel_t *r;
+        r = &w->rels[k];
+        if (r->kind == R_TOKEN) { invalid(c, "the token function cannot be used in this statement's WHERE"); return 0; }
+        if (r->kind == R_TUPLE) {
+            if (!allow_slice || !strcmp(r->op, "!=")) {
+                invalid(c, "multi-column relations are not supported in this statement's WHERE");
+                return 0;
+            }
+            continue;
+        }
+        if (r->col && key_position(c, r->col) < 0) {
+            char message[160];
+            sprintf(message, "non PRIMARY KEY columns found in where clause: %.60s", r->col->name);
+            invalid(c, message);
+            return 0;
+        }
+        if (r->kind != R_EQ && r->kind != R_IN && r->kind != R_IN_MARK &&
+            !(allow_slice && r->kind == R_SLICE && !is_partition(c, r->col))) {
+            invalid(c, allow_slice ? "invalid restriction on a PRIMARY KEY column" :
+                    "slice restrictions are not supported on the clustering columns in UPDATE statements");
+            return 0;
+        }
+    }
+    missing[0] = '\0';
+    for (i = 0; i < c->layout.partition; i++) {
+        rel_t *r;
+        r = key_rel(c, w, i);
+        if (!r) {
+            if (missing[0]) strcat(missing, ", ");
+            if (strlen(missing) + strlen(key_col(c, i)->name) < 200) strcat(missing, key_col(c, i)->name);
+        }
+    }
+    if (missing[0]) {
+        char message[300];
+        sprintf(message, "some partition key parts are missing: %s", missing);
+        invalid(c, message);
+        return 0;
+    }
+    if (allow_slice) {
+        int gap;
+        gap = 0;
+        for (i = c->layout.partition; i < c->layout.count; i++) {
+            rel_t *r;
+            size_t k;
+            r = key_rel(c, w, i);
+            for (k = 0; !r && k < w->count; k++)
+                if (w->rels[k].kind == R_TUPLE && w->rels[k].first == i) {
+                    gap = 1;
+                    break;
+                }
+            if (!r) { gap = 1; continue; }
+            if (gap) {
+                char message[160];
+                sprintf(message, "PRIMARY KEY column \"%.50s\" cannot be restricted as preceding column is not",
+                        key_col(c, i)->name);
+                invalid(c, message);
+                return 0;
+            }
+            if (r->kind == R_SLICE) gap = 1;
+        }
+        return 1;
+    }
+    for (i = c->layout.partition; i < c->layout.count; i++) {
+        if (!key_rel(c, w, i)) {
+            if (missing[0]) strcat(missing, ", ");
+            if (strlen(missing) + strlen(key_col(c, i)->name) < 200) strcat(missing, key_col(c, i)->name);
+        }
+    }
+    if (missing[0]) {
+        char message[300];
+        sprintf(message, "some clustering keys are missing: %s", missing);
+        invalid(c, message);
+        return 0;
+    }
+    return 1;
+}
+
+/* ---- INSERT ------------------------------------------------------------------ */
+
+/* USING TTL / TIMESTAMP: unsupported but TTL 0. */
+static void using_clause(cql_t *c)
+{
+    if (!take(c, "using")) return;
+    do {
+        if (take(c, "ttl")) {
+            if (!(cur(c)->kind == K_NUMBER && cur(c)->len == 1 && c->src[cur(c)->at] == '0')) {
+                unsupported(c, "TTL is not supported");
+                return;
+            }
+            c->at++;
+        } else if (take(c, "timestamp")) {
+            unsupported(c, "USING TIMESTAMP is not supported");
+            return;
+        } else {
+            fail(c, "expected TTL or TIMESTAMP");
+            return;
+        }
+    } while (take(c, "and"));
+}
+
+static void insert_statement(cql_t *c)
+{
+    col_t *cols[DB_MAX_COLUMNS];
+    char *values[DB_MAX_COLUMNS];
+    size_t n, i, k;
+    int if_not, keys, counter;
+    expect(c, "into");
+    if (!table_ref(c, 1)) return;
+    if (take(c, "json")) { unsupported(c, "INSERT JSON is not supported"); return; }
+    expect_punct(c, "(");
+    n = 0;
+    while (c->status == DB_OK) {
+        if (n == DB_MAX_COLUMNS) { invalid(c, "too many columns"); return; }
+        cols[n] = column_ref(c);
+        if (!cols[n]) return;
+        for (k = 0; k < n; k++)
+            if (cols[k] == cols[n]) { invalid(c, "multiple definitions found for a column"); return; }
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    expect(c, "values");
+    expect_punct(c, "(");
+    for (i = 0; c->status == DB_OK && i < n; i++) {
+        if (i) expect_punct(c, ",");
+        values[i] = term_text(c, cols[i]);
+    }
+    if (c->status == DB_OK && !punct(c, ")")) invalid(c, "unmatched column names and values");
+    expect_punct(c, ")");
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    using_clause(c);
+    if (c->status != DB_OK) return;
+    if (!at_end(c)) { fail(c, "unexpected text after INSERT"); return; }
+    counter = 0;
+    for (i = 0; i < c->ncols; i++) if (c->cols[i].counter) counter = 1;
+    if (counter) { invalid(c, "INSERT statements are not allowed on counter tables, use UPDATE instead"); return; }
+    for (i = 0; i < c->layout.count; i++) {
+        for (k = 0; k < n && cols[k]->index != c->layout.columns[i]; k++) {}
+        if (k == n) {
+            char message[160];
+            sprintf(message, i < c->layout.partition ? "some partition key parts are missing: %.60s" :
+                    "some clustering keys are missing: %.60s", key_col(c, i)->name);
+            invalid(c, message);
+            return;
+        }
+    }
+    if (if_not) {
+        if (c->in_batch) { unsupported(c, "conditional statements in a BATCH are not supported"); return; }
+        put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM NEW TABLE (");
+    }
+    put(c, "INSERT INTO ");
+    put_table(c);
+    put(c, " (");
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, cols[i]->name);
+    }
+    put(c, ") VALUES (");
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put(c, values[i]);
+    }
+    put(c, ") ON CONFLICT (");
+    for (i = 0; i < c->layout.count; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, key_col(c, i)->name);
+    }
+    put(c, ") DO ");
+    keys = 0;
+    for (i = 0; i < n; i++) if (key_position(c, cols[i]) < 0) keys++;
+    if (if_not || !keys) put(c, "NOTHING");
+    else {
+        put(c, "UPDATE SET ");
+        for (i = 0, k = 0; i < n; i++) {
+            if (key_position(c, cols[i]) >= 0) continue;
+            if (k++) put(c, ", ");
+            put_ident(c, cols[i]->name);
+            put(c, " = EXCLUDED.");
+            put_ident(c, cols[i]->name);
+        }
+    }
+    if (if_not) put(c, ")");
+}
+
+/* ---- UPDATE -------------------------------------------------------------- */
+
+enum { A_SET, A_ADD, A_PREPEND, A_REMOVE, A_COUNTER, A_ELEMENT };
+
+typedef struct assign {
+    col_t *col;
+    int kind;
+    char *value;                   /* The term's SQL: the value, the items, the delta, an element's value. */
+    char *index;                   /* A list's index or a map's key. */
+    int negative;                  /* A counter's minus. */
+} assign_t;
+
+/* The new value of an assignment, from current, the column's current
+ * value (SQL), and value, the assignment's term (SQL). */
+static void put_assigned(cql_t *c, const assign_t *a, const char *current, const char *value, const char *index)
+{
+    switch (a->kind) {
+    case A_SET:
+        put(c, value);
+        return;
+    case A_COUNTER:
+        put(c, "COALESCE(");
+        put(c, current);
+        put(c, ", 0) ");
+        put(c, a->negative ? "- " : "+ ");
+        put(c, "(");
+        put(c, value);
+        put(c, ")");
+        return;
+    case A_ADD: case A_PREPEND: case A_REMOVE:
+        if (a->col->kind == 'm') {
+            put(c, a->kind == A_REMOVE ? "cql_map_remove(" : "cql_map_merge(");
+            put(c, current);
+            put(c, ", ");
+            put(c, value);
+            put(c, a->col->numeric_keys ? ", TRUE)" : ", FALSE)");
+            return;
+        }
+        put(c, a->kind == A_REMOVE ? "cql_remove(" : "cql_add(");
+        put(c, current);
+        put(c, ", ");
+        put(c, value);
+        if (a->kind != A_REMOVE) put(c, a->kind == A_PREPEND ? ", 'p')" : a->col->kind == 's' ? ", 's')" : ", 'a')");
+        else put(c, ")");
+        return;
+    default:
+        /* A_ELEMENT: l[i] = v or m[k] = v. */
+        put(c, a->col->kind == 'm' ? "cql_map_put(" : "cql_list_set(");
+        put(c, current);
+        put(c, ", ");
+        put(c, index);
+        put(c, ", ");
+        put(c, value);
+        put(c, a->col->kind == 'm' ? (a->col->numeric_keys ? ", TRUE)" : ", FALSE)") : ")");
+    }
+}
+
+/* The column's new value after every assignment to it in order (several
+ * may change one map or list): start is its value before them. values[i]
+ * and indexes[i] are assignment i's term and index SQL. */
+static void put_column_value(cql_t *c, const assign_t *sets, size_t n, size_t first, const char *start,
+                             char **values, char **indexes, int missing)
+{
+    char *current;
+    size_t i;
+    current = keep(c, start, strlen(start));
+    for (i = first; current && i < n; i++) {
+        db_sql_text_t saved;
+        if (sets[i].col != sets[first].col) continue;
+        /* A missing row's list has no element to set: MERGE computes both
+         * branches, and the matched one fails as Cassandra does. */
+        if (missing && sets[i].kind == A_ELEMENT && sets[i].col->kind == 'l') continue;
+        capture_begin(c, &saved);
+        put_assigned(c, &sets[i], current, values[i], indexes[i]);
+        current = capture_end(c, &saved);
+    }
+    if (current) put(c, current);
+}
+
+/* The SQL of a column's value in a row that is not there yet. */
+static char *missing_value(cql_t *c, const col_t *col)
+{
+    char text[128];
+    if (col->counter) return keep(c, "0", 1);
+    if (col->kind == 'm' || !col->kind) return keep(c, "NULL", 4);
+    sprintf(text, "CAST(NULL AS %.100s)", col->sql);
+    return keep(c, text, strlen(text));
+}
+
+static int read_assignment(cql_t *c, assign_t *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->col = column_ref(c);
+    if (!a->col) return 0;
+    if (key_position(c, a->col) >= 0) {
+        char message[128];
+        sprintf(message, "PRIMARY KEY part %.60s found in SET part", a->col->name);
+        c->at--;
+        invalid(c, message);
+        return 0;
+    }
+    if (take_punct(c, "[")) {
+        col_t index;
+        if (a->col->kind != 'l' && a->col->kind != 'm') {
+            invalid(c, "element assignment applies to lists and maps");
+            return 0;
+        }
+        if (a->col->kind == 'm') element_col(a->col, 'k', &index);
+        else {
+            memset(&index, 0, sizeof(index));
+            describe_type(&index, "int");
+            index.name = "index";
+        }
+        a->index = term_text(c, &index);
+        expect_punct(c, "]");
+        expect_punct(c, "=");
+        if (c->status != DB_OK) return 0;
+        a->kind = A_ELEMENT;
+        {
+            col_t element;
+            element_col(a->col, a->col->kind == 'm' ? 'v' : 'e', &element);
+            a->value = term_text(c, &element);
+        }
+        return a->value != NULL;
+    }
+    if (take_punct(c, "+=") || take_punct(c, "-=")) {
+        int minus;
+        minus = c->src[c->tok[c->at - 1].at] == '-';
+        if (a->col->counter) {
+            col_t big;
+            a->kind = A_COUNTER;
+            a->negative = minus;
+            memset(&big, 0, sizeof(big));
+            describe_type(&big, "bigint");
+            big.name = a->col->name;
+            a->value = term_text(c, &big);
+        } else if (a->col->kind) {
+            a->kind = minus ? A_REMOVE : A_ADD;
+            a->value = term_text(c, a->col);
+        } else {
+            invalid(c, "invalid operation for a non counter, non collection column");
+            return 0;
+        }
+        return a->value != NULL;
+    }
+    expect_punct(c, "=");
+    if (c->status != DB_OK) return 0;
+    /* col = col + term, col = col - term, col = term + col, col = term. */
+    if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(")) {
+        size_t mark;
+        char name[64];
+        mark = c->at;
+        if (ident(c, name) && !strcmp(name, a->col->name) && (punct(c, "+") || punct(c, "-"))) {
+            int minus;
+            minus = punct(c, "-");
+            c->at++;
+            if (a->col->counter) {
+                col_t big;
+                a->kind = A_COUNTER;
+                a->negative = minus;
+                memset(&big, 0, sizeof(big));
+                describe_type(&big, "bigint");
+                big.name = a->col->name;
+                a->value = term_text(c, &big);
+            } else if (a->col->kind) {
+                if (a->col->kind == 'm' && minus) {
+                    /* m - {'k1', 'k2'}: the keys, a set. */
+                    col_t keys;
+                    char type[110];
+                    memset(&keys, 0, sizeof(keys));
+                    sprintf(type, "set<%s>", a->col->key);
+                    describe_type(&keys, type);
+                    keys.name = a->col->name;
+                    a->value = term_text(c, &keys);
+                } else a->value = term_text(c, a->col);
+                a->kind = minus ? A_REMOVE : A_ADD;
+            } else {
+                char message[256];
+                sprintf(message, "invalid operation (%.40s = %.40s %c ...) for non counter column %.40s", name, name,
+                        minus ? '-' : '+', name);
+                invalid(c, message);
+                return 0;
+            }
+            return a->value != NULL;
+        }
+        c->status = DB_OK;
+        c->at = mark;
+    }
+    a->value = term_text(c, a->col->counter ? NULL : a->col);
+    if (!a->value) return 0;
+    if (take_punct(c, "+")) {
+        char name[64];
+        if (!ident(c, name) || strcmp(name, a->col->name)) {
+            invalid(c, "only expressions of the form X = <value> + X are supported");
+            return 0;
+        }
+        if (a->col->counter) a->kind = A_COUNTER;
+        else if (a->col->kind == 'l') a->kind = A_PREPEND;
+        else if (a->col->kind) a->kind = A_ADD;
+        else {
+            invalid(c, "invalid operation for a non counter, non collection column");
+            return 0;
+        }
+        return 1;
+    }
+    if (a->col->counter) {
+        invalid(c, "cannot set the value of counter column (only increments and decrements are allowed)");
+        return 0;
+    }
+    a->kind = A_SET;
+    return 1;
+}
+
+/* IF EXISTS, or IF col op term AND ...: into conditions (kept SQL). */
+static void if_clause(cql_t *c, int *exists, char **conditions)
+{
+    db_sql_text_t saved;
+    *exists = 0;
+    *conditions = NULL;
+    if (!take(c, "if")) return;
+    if (take(c, "exists")) {
+        *exists = 1;
+        return;
+    }
+    capture_begin(c, &saved);
+    do {
+        col_t *col;
+        char op[3], *t;
+        col = column_ref(c);
+        if (!col) break;
+        if (key_position(c, col) >= 0) {
+            invalid(c, "PRIMARY KEY column found in IF conditions");
+            break;
+        }
+        if (take(c, "in")) {
+            size_t n;
+            put_ident(c, col->name);
+            put(c, " IN (");
+            expect_punct(c, "(");
+            n = 0;
+            while (c->status == DB_OK && !punct(c, ")")) {
+                if (n++) put(c, ", ");
+                term(c, col);
+                if (!take_punct(c, ",")) break;
+            }
+            expect_punct(c, ")");
+            put(c, ")");
+        } else if (comparison(c, op)) {
+            t = term_text(c, col);
+            if (!t) break;
+            if (!strcmp(t, "NULL") || !strcmp(t, "null")) {
+                put_ident(c, col->name);
+                put(c, strcmp(op, "!=") ? " IS NULL" : " IS NOT NULL");
+            } else {
+                put_ident(c, col->name);
+                put(c, " ");
+                put(c, !strcmp(op, "!=") ? "IS DISTINCT FROM" : op);
+                put(c, " ");
+                put(c, t);
+            }
+        } else fail(c, "expected a condition");
+        if (word(c, "and")) put(c, " AND ");
+    } while (c->status == DB_OK && take(c, "and"));
+    *conditions = capture_end(c, &saved);
+}
+
+static void update_statement(cql_t *c)
+{
+    assign_t sets[DB_MAX_COLUMNS];
+    char *values[DB_MAX_COLUMNS], *indexes[DB_MAX_COLUMNS];
+    size_t n, i, k;
+    where_t *w;
+    int exists, creating;
+    char *conditions;
+    if (!table_ref(c, 1)) return;
+    using_clause(c);
+    expect(c, "set");
+    n = 0;
+    while (c->status == DB_OK) {
+        if (n == DB_MAX_COLUMNS) { invalid(c, "too many assignments"); return; }
+        if (!read_assignment(c, &sets[n])) return;
+        for (k = 0; k < n; k++)
+            if (sets[k].col == sets[n].col && (sets[k].kind == A_SET || sets[n].kind == A_SET)) {
+                invalid(c, "multiple incompatible setting of a column");
+                return;
+            }
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    w = (where_t *)db_alloc(c->db, sizeof(where_t));
+    if (!w) { c->status = db_alloc_error(c->db); return; }
+    w->count = 0;
+    if (c->status == DB_OK && !word(c, "where")) fail(c, "expected WHERE");
+    where_clause(c, w);
+    if_clause(c, &exists, &conditions);
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after UPDATE");
+    if (c->status == DB_OK) full_key(c, w, 0);
+    if (c->status == DB_OK && (exists || conditions)) {
+        /* A conditional update: the row there and the conditions met. */
+        if (c->in_batch) unsupported(c, "conditional statements in a BATCH are not supported");
+        for (k = 0; k < w->count; k++)
+            if (w->rels[k].kind != R_EQ) invalid(c, "IN on the primary key is not supported with conditional updates");
+        if (c->status == DB_OK) {
+            put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM FINAL TABLE (UPDATE ");
+            put_table(c);
+            put(c, " SET ");
+            for (i = 0; i < n; i++) {
+                db_sql_text_t saved;
+                char *name;
+                values[i] = sets[i].value;
+                indexes[i] = sets[i].index;
+                for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
+                if (k < i) continue;
+                if (i) put(c, ", ");
+                put_ident(c, sets[i].col->name);
+                put(c, " = ");
+                capture_begin(c, &saved);
+                put_ident(c, sets[i].col->name);
+                name = capture_end(c, &saved);
+                if (name) put_column_value(c, sets, n, i, name, values, indexes, 0);
+            }
+            put_where(c, w, conditions);
+            put(c, ")");
+        }
+        where_free(c, w);
+        db_free(c->db, w);
+        return;
+    }
+    if (c->status != DB_OK) {
+        where_free(c, w);
+        db_free(c->db, w);
+        return;
+    }
+    /* MERGE: each term computed once, in the source, in the statement's
+     * order (an element's index before its value, SET before WHERE); the
+     * row's current values when it is there; a missing row made only when
+     * some value would make it, as in Cassandra. */
+    put(c, "MERGE INTO ");
+    put_table(c);
+    put(c, " AS \"cql target\" USING (SELECT ");
+    for (i = 0; i < n; i++) {
+        char alias[48];
+        if (sets[i].kind == A_ELEMENT) {
+            put(c, sets[i].index);
+            sprintf(alias, " AS \"i%lu\", ", (unsigned long)i);
+            put(c, alias);
+            sprintf(alias, "\"cql source\".\"i%lu\"", (unsigned long)i);
+            indexes[i] = keep(c, alias, strlen(alias));
+        } else indexes[i] = NULL;
+        put(c, sets[i].value);
+        sprintf(alias, " AS \"v%lu\", ", (unsigned long)i);
+        put(c, alias);
+        sprintf(alias, "\"cql source\".\"v%lu\"", (unsigned long)i);
+        values[i] = keep(c, alias, strlen(alias));
+    }
+    for (i = 0; i < c->layout.count; i++) {
+        char qualifier[32];
+        if (i) put(c, ", ");
+        sprintf(qualifier, "\"k%lu\".", (unsigned long)i);
+        put(c, qualifier);
+        put_ident(c, key_col(c, i)->name);
+    }
+    put(c, " FROM ");
+    for (k = 0; k < w->count; k++) {
+        rel_t *r;
+        char alias[32];
+        r = &w->rels[k];
+        sprintf(alias, "\"k%d\"", key_position(c, r->col));
+        if (k) put(c, ", ");
+        if (r->kind == R_IN_MARK) {
+            put(c, "UNNEST(CAST(? AS ");
+            put(c, r->col->sql);
+            put(c, " ARRAY)) AS ");
+        } else {
+            put(c, "(VALUES ");
+            for (i = 0; i < r->nterms; i++) {
+                if (i) put(c, ", ");
+                put(c, "(CAST(");
+                put(c, r->terms[i]);
+                put(c, " AS ");
+                put(c, r->col->sql);
+                put(c, "))");
+            }
+            put(c, ") AS ");
+        }
+        put(c, alias);
+        put(c, "(");
+        put_ident(c, r->col->name);
+        put(c, ")");
+    }
+    put(c, ") AS \"cql source\" ON (");
+    for (i = 0; i < c->layout.count; i++) {
+        if (i) put(c, " AND ");
+        put(c, "\"cql target\".");
+        put_ident(c, key_col(c, i)->name);
+        put(c, " = \"cql source\".");
+        put_ident(c, key_col(c, i)->name);
+    }
+    put(c, ") WHEN MATCHED THEN UPDATE SET ");
+    for (i = 0; i < n; i++) {
+        db_sql_text_t saved;
+        char *current;
+        for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
+        if (k < i) continue;
+        if (i) put(c, ", ");
+        put_ident(c, sets[i].col->name);
+        put(c, " = ");
+        capture_begin(c, &saved);
+        put(c, "\"cql target\".");
+        put_ident(c, sets[i].col->name);
+        current = capture_end(c, &saved);
+        if (current) put_column_value(c, sets, n, i, current, values, indexes, 0);
+    }
+    creating = 0;
+    for (i = 0; i < n; i++)
+        if (sets[i].kind != A_REMOVE && !(sets[i].kind == A_ELEMENT && sets[i].col->kind == 'l')) creating = 1;
+    if (creating) {
+        put(c, " WHEN NOT MATCHED AND (");
+        for (i = 0, k = 0; i < n; i++) {
+            if (sets[i].kind == A_REMOVE || (sets[i].kind == A_ELEMENT && sets[i].col->kind == 'l')) continue;
+            if (k++) put(c, " OR ");
+            put(c, values[i]);
+            put(c, " IS NOT NULL");
+        }
+        put(c, ") THEN INSERT (");
+        for (i = 0; i < c->layout.count; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, key_col(c, i)->name);
+        }
+        for (i = 0; i < n; i++) {
+            for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
+            if (k < i) continue;
+            put(c, ", ");
+            put_ident(c, sets[i].col->name);
+        }
+        put(c, ") VALUES (");
+        for (i = 0; i < c->layout.count; i++) {
+            if (i) put(c, ", ");
+            put(c, "\"cql source\".");
+            put_ident(c, key_col(c, i)->name);
+        }
+        for (i = 0; i < n; i++) {
+            char *start;
+            for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
+            if (k < i) continue;
+            put(c, ", ");
+            start = missing_value(c, sets[i].col);
+            if (start) put_column_value(c, sets, n, i, start, values, indexes, 1);
+        }
+        put(c, ")");
+    }
+    where_free(c, w);
+    db_free(c->db, w);
+}
+
+/* ---- DELETE ----------------------------------------------------------------- */
+
+static void delete_statement(cql_t *c)
+{
+    typedef struct target {
+        char name[64];
+        size_t at;                 /* The token after the name. */
+        size_t element;            /* The element's token, or 0. */
+    } target_t;
+    target_t targets[DB_MAX_COLUMNS];
+    size_t n, i, mark;
+    where_t *w;
+    int exists;
+    char *conditions;
+    n = 0;
+    /* The columns come before the table: remember them, read them after. */
+    while (c->status == DB_OK && !word(c, "from")) {
+        if (n == DB_MAX_COLUMNS) { invalid(c, "too many columns"); return; }
+        if (!ident(c, targets[n].name)) return;
+        targets[n].element = 0;
+        if (take_punct(c, "[")) {
+            size_t depth;
+            targets[n].element = c->at;
+            depth = 1;
+            while (depth && cur(c)->kind != K_END) {
+                if (punct(c, "[")) depth++;
+                else if (punct(c, "]")) depth--;
+                c->at++;
+            }
+        }
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect(c, "from");
+    if (!table_ref(c, 1)) return;
+    using_clause(c);
+    w = (where_t *)db_alloc(c->db, sizeof(where_t));
+    if (!w) { c->status = db_alloc_error(c->db); return; }
+    w->count = 0;
+    if (c->status == DB_OK && !word(c, "where")) fail(c, "expected WHERE");
+    where_clause(c, w);
+    if_clause(c, &exists, &conditions);
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after DELETE");
+    if (c->status == DB_OK) full_key(c, w, !n);
+    if (c->status == DB_OK && (exists || conditions)) {
+        if (c->in_batch) unsupported(c, "conditional statements in a BATCH are not supported");
+        else put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM ");
+    }
+    if (c->status == DB_OK && !n) {
+        if (exists || conditions) put(c, "OLD TABLE (");
+        put(c, "DELETE FROM ");
+        put_table(c);
+        put_where(c, w, conditions);
+        if (exists || conditions) put(c, ")");
+    } else if (c->status == DB_OK) {
+        if (exists || conditions) put(c, "FINAL TABLE (");
+        put(c, "UPDATE ");
+        put_table(c);
+        put(c, " SET ");
+        mark = c->at;
+        for (i = 0; c->status == DB_OK && i < n; i++) {
+            col_t *col;
+            col = find_col(c, targets[i].name);
+            if (!col) {
+                char message[128];
+                sprintf(message, "undefined column name %.60s", targets[i].name);
+                invalid(c, message);
+                break;
+            }
+            if (key_position(c, col) >= 0) {
+                char message[128];
+                sprintf(message, "invalid identifier %.60s for deletion (should not be a PRIMARY KEY part)",
+                        col->name);
+                invalid(c, message);
+                break;
+            }
+            if (i) put(c, ", ");
+            put_ident(c, col->name);
+            put(c, " = ");
+            if (!targets[i].element) put(c, "NULL");
+            else {
+                col_t index;
+                c->at = targets[i].element;
+                if (col->kind == 'm') {
+                    element_col(col, 'k', &index);
+                    put(c, "cql_map_remove(");
+                    put_ident(c, col->name);
+                    put(c, ", MULTISET[");
+                    term(c, &index);
+                    put(c, col->numeric_keys ? "], TRUE)" : "], FALSE)");
+                } else if (col->kind == 'l') {
+                    memset(&index, 0, sizeof(index));
+                    describe_type(&index, "int");
+                    index.name = "index";
+                    put(c, "cql_list_delete(");
+                    put_ident(c, col->name);
+                    put(c, ", ");
+                    term(c, &index);
+                    put(c, ")");
+                } else invalid(c, "element deletion applies to lists and maps");
+            }
+        }
+        c->at = mark;
+        put_where(c, w, conditions);
+        if (exists || conditions) put(c, ")");
+    }
+    where_free(c, w);
+    db_free(c->db, w);
+}
+
+/* ---- SELECT ----------------------------------------------------------------- */
+
+typedef struct selector {
+    char *sql;
+    char alias[64];
+    int aggregate;
+    col_t *col;                    /* A bare column. */
+} selector_t;
+
+static void select_statement(cql_t *c)
+{
+    selector_t *sel;
+    size_t nsel, i, k, room;
+    int json, distinct, star, allow, filtering, aggregates, partition_eq, partition_restricted;
+    int order_given, order_reversed;
+    where_t *w;
+    char *limit, *per_partition;
+    col_t *order_cols[DB_MAX_COLUMNS];
+    int order_desc[DB_MAX_COLUMNS];
+    size_t norder, ngroup;
+    col_t *group_cols[DB_MAX_COLUMNS];
+    size_t select_at, from_at;
+    json = take(c, "json");
+    distinct = take(c, "distinct");
+    if (json) { unsupported(c, "SELECT JSON is not supported"); return; }
+    /* The selectors need the table: find FROM first. */
+    select_at = c->at;
+    {
+        size_t depth;
+        depth = 0;
+        while (cur(c)->kind != K_END && !(depth == 0 && word(c, "from"))) {
+            if (punct(c, "(") || punct(c, "[") || punct(c, "{")) depth++;
+            else if (punct(c, ")") || punct(c, "]") || punct(c, "}")) { if (depth) depth--; }
+            c->at++;
+        }
+    }
+    expect(c, "from");
+    if (!table_ref(c, 1)) return;
+    from_at = c->at;
+    c->at = select_at;
+    room = c->ncols + 8;
+    sel = (selector_t *)db_alloc(c->db, room * sizeof(selector_t));
+    w = (where_t *)db_alloc(c->db, sizeof(where_t));
+    if (!sel || !w) {
+        db_free(c->db, sel);
+        db_free(c->db, w);
+        c->status = db_alloc_error(c->db);
+        return;
+    }
+    w->count = 0;
+    nsel = 0;
+    star = 0;
+    aggregates = 0;
+    if (take_punct(c, "*")) {
+        /* Partition key, clustering columns, then the rest by name. */
+        star = 1;
+        for (i = 0; i < c->layout.count && nsel < room; i++) {
+            memset(&sel[nsel], 0, sizeof(selector_t));
+            sel[nsel].col = key_col(c, i);
+            nsel++;
+        }
+        for (;;) {
+            col_t *next;
+            next = NULL;
+            for (i = 0; i < c->ncols; i++) {
+                if (key_position(c, &c->cols[i]) >= 0) continue;
+                if (nsel && sel[nsel - 1].col && key_position(c, sel[nsel - 1].col) < 0 &&
+                    strcmp(c->cols[i].name, sel[nsel - 1].col->name) <= 0) continue;
+                if (!next || strcmp(c->cols[i].name, next->name) < 0) next = &c->cols[i];
+            }
+            if (!next || nsel >= room) break;
+            memset(&sel[nsel], 0, sizeof(selector_t));
+            sel[nsel].col = next;
+            nsel++;
+        }
+    } else {
+        while (c->status == DB_OK) {
+            db_sql_text_t saved;
+            if (nsel == room) { unsupported(c, "too many selectors"); break; }
+            memset(&sel[nsel], 0, sizeof(selector_t));
+            if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(") &&
+                !word(c, "true") && !word(c, "false") && !word(c, "null")) {
+                sel[nsel].col = column_ref(c);
+                if (!sel[nsel].col) break;
+            } else if (word(c, "count") && is_punct_at(c, c->at + 1, "(")) {
+                c->at += 2;
+                capture_begin(c, &saved);
+                if (take_punct(c, "*") || (cur(c)->kind == K_NUMBER && cur(c)->len == 1 && c->src[cur(c)->at] == '1' &&
+                                           (c->at++, 1)))
+                    put(c, "COUNT(*)");
+                else {
+                    col_t *col;
+                    col = column_ref(c);
+                    if (col) {
+                        put(c, "COUNT(");
+                        put_ident(c, col->name);
+                        put(c, ")");
+                    }
+                }
+                expect_punct(c, ")");
+                sel[nsel].sql = capture_end(c, &saved);
+                sel[nsel].aggregate = 1;
+                strcpy(sel[nsel].alias, "count");
+                aggregates = 1;
+            } else if ((word(c, "min") || word(c, "max") || word(c, "sum") || word(c, "avg")) &&
+                       is_punct_at(c, c->at + 1, "(")) {
+                char name[8];
+                col_t *col;
+                ident(c, name);
+                c->at++;
+                capture_begin(c, &saved);
+                col = column_ref(c);
+                if (col) {
+                    char upper[8];
+                    for (k = 0; name[k]; k++) upper[k] = (char)(name[k] - 32);
+                    upper[k] = '\0';
+                    if (col->kind) invalid(c, "aggregates apply to scalar columns");
+                    put(c, upper);
+                    put(c, "(");
+                    put_order_column(c, col, 0);
+                    put(c, ")");
+                    if (col->timeuuid) invalid(c, "aggregates of timeuuids are not supported");
+                    sprintf(sel[nsel].alias, "system.%s(%.40s)", name, col->name);
+                }
+                expect_punct(c, ")");
+                sel[nsel].sql = capture_end(c, &saved);
+                sel[nsel].aggregate = 1;
+                aggregates = 1;
+            } else if ((word(c, "writetime") || word(c, "ttl") || word(c, "maxwritetime")) &&
+                       is_punct_at(c, c->at + 1, "(")) {
+                unsupported(c, "WRITETIME and TTL are not supported");
+                break;
+            } else {
+                capture_begin(c, &saved);
+                c->selecting = 1;
+                term(c, NULL);
+                c->selecting = 0;
+                sel[nsel].sql = capture_end(c, &saved);
+            }
+            if (take(c, "as")) {
+                if (!ident(c, sel[nsel].alias)) break;
+            }
+            nsel++;
+            if (!take_punct(c, ",")) break;
+        }
+    }
+    if (c->status == DB_OK && !word(c, "from")) fail(c, "expected FROM");
+    c->at = from_at;
+    where_clause(c, w);
+    limit = per_partition = NULL;
+    ngroup = norder = 0;
+    order_given = order_reversed = 0;
+    if (c->status == DB_OK && take(c, "group")) {
+        expect(c, "by");
+        while (c->status == DB_OK) {
+            col_t *col;
+            col = column_ref(c);
+            if (!col) break;
+            if (key_position(c, col) != (int)ngroup) {
+                invalid(c, "group by currently only supports groups of columns following their declared order in "
+                        "the PRIMARY KEY");
+                break;
+            }
+            group_cols[ngroup++] = col;
+            if (!take_punct(c, ",")) break;
+        }
+        if (c->status == DB_OK && ngroup < c->layout.partition)
+            invalid(c, "group by needs the whole partition key");
+    }
+    if (c->status == DB_OK && take(c, "order")) {
+        expect(c, "by");
+        order_given = 1;
+        while (c->status == DB_OK) {
+            col_t *col;
+            int desc;
+            col = column_ref(c);
+            if (!col) break;
+            desc = take(c, "desc");
+            if (!desc) take(c, "asc");
+            if (key_position(c, col) < (int)c->layout.partition) {
+                char message[160];
+                sprintf(message, "order by is currently only supported on the clustered columns of the PRIMARY "
+                        "KEY, got %.40s", col->name);
+                invalid(c, message);
+                break;
+            }
+            if (key_position(c, col) != (int)(c->layout.partition + norder)) {
+                invalid(c, "order by currently only supports the ordering of columns following their declared "
+                        "order in the PRIMARY KEY");
+                break;
+            }
+            if (!norder) order_reversed = desc != c->layout.descending[c->layout.partition];
+            else if ((desc != c->layout.descending[c->layout.partition + norder]) != order_reversed) {
+                invalid(c, "unsupported order by relation");
+                break;
+            }
+            order_cols[norder] = col;
+            order_desc[norder] = desc;
+            norder++;
+            if (!take_punct(c, ",")) break;
+        }
+    }
+    if (c->status == DB_OK && take(c, "per")) {
+        col_t integer;
+        expect(c, "partition");
+        expect(c, "limit");
+        memset(&integer, 0, sizeof(integer));
+        describe_type(&integer, "int");
+        integer.name = "limit";
+        per_partition = term_text(c, &integer);
+    }
+    if (c->status == DB_OK && take(c, "limit")) {
+        /* A row count is a literal or a bare marker. */
+        if (cur(c)->kind == K_MARK) {
+            c->at++;
+            limit = keep(c, "?", 1);
+        } else if (cur(c)->kind == K_NUMBER) {
+            limit = keep(c, c->src + cur(c)->at, cur(c)->len);
+            c->at++;
+        } else fail(c, "expected a row count");
+    }
+    allow = 0;
+    if (c->status == DB_OK && take(c, "allow")) {
+        expect(c, "filtering");
+        allow = 1;
+    }
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after SELECT");
+    /* Whether the query filters (Cassandra's rules, simplified). */
+    filtering = 0;
+    partition_eq = 1;
+    partition_restricted = 0;
+    for (i = 0; c->status == DB_OK && i < c->layout.partition; i++) {
+        rel_t *r;
+        r = key_rel(c, w, i);
+        if (!r) partition_eq = 0;
+        else {
+            partition_restricted = 1;
+            if (r->kind != R_EQ && r->kind != R_IN && r->kind != R_IN_MARK) {
+                partition_eq = 0;
+                filtering = 1;
+            }
+            if (r->kind != R_EQ) partition_eq = partition_eq == 1 ? 2 : partition_eq;
+        }
+    }
+    if (partition_restricted && !partition_eq) filtering = 1;
+    for (k = 0; c->status == DB_OK && k < w->count; k++) {
+        rel_t *r;
+        r = &w->rels[k];
+        if (r->kind == R_TOKEN) {
+            if (partition_restricted) invalid(c, "the partition key cannot be restricted by both a token and its "
+                                              "columns");
+            continue;
+        }
+        if (r->kind == R_NEQ || r->kind == R_LIKE || r->kind == R_CONTAINS || r->kind == R_CONTAINS_KEY ||
+            (r->col && key_position(c, r->col) < 0)) {
+            /* A regular column: answered by an index on it, or filtered. */
+            if (r->kind == R_EQ && r->col) {
+                size_t x;
+                int indexed;
+                indexed = 0;
+                for (x = 0; x < ds_vec_size(&c->table->indexes); x++) {
+                    const db_index_t *ix;
+                    ix = *(const db_index_t *const *)ds_vec_at(&c->table->indexes, x);
+                    if (ix->count >= 1 && ix->columns[0] == r->col->index) indexed = 1;
+                }
+                if (indexed) continue;
+            }
+            filtering = 1;
+        }
+    }
+    if (c->status == DB_OK) {
+        /* Clustering restrictions: a prefix by = or IN, the last may be a
+         * slice; with the partition key restricted. */
+        int gap;
+        gap = 0;
+        for (i = c->layout.partition; i < c->layout.count; i++) {
+            rel_t *r;
+            int tuple;
+            r = key_rel(c, w, i);
+            tuple = 0;
+            for (k = 0; !r && k < w->count; k++)
+                if (w->rels[k].kind == R_TUPLE && i >= w->rels[k].first && i <= w->rels[k].last)
+                    tuple = i == w->rels[k].first ? 1 : 2;
+            if (tuple == 2) continue;   /* The rest of a tuple already seen. */
+            if (!r && !tuple) { gap = 1; continue; }
+            if (gap) filtering = 1;
+            if (!partition_eq) filtering = 1;
+            if (tuple || (r && r->kind == R_SLICE)) gap = 1;
+        }
+    }
+    if (c->status == DB_OK && filtering && !allow)
+        invalid(c, "cannot execute this query as it might involve data filtering and thus may have unpredictable "
+                "performance; to run it anyway, use ALLOW FILTERING");
+    if (c->status == DB_OK && order_given && !partition_eq)
+        invalid(c, "ORDER BY is only supported when the partition key is restricted by an EQ or an IN");
+    if (c->status == DB_OK && distinct) {
+        for (i = 0; i < nsel; i++)
+            if (!sel[i].col || !is_partition(c, sel[i].col)) {
+                invalid(c, "SELECT DISTINCT queries must only request partition key columns");
+                break;
+            }
+        if (c->status == DB_OK && nsel != c->layout.partition)
+            invalid(c, "SELECT DISTINCT queries must request all the partition key columns");
+    }
+    if (c->status != DB_OK) goto done;
+    /* The SQL. */
+    put(c, "SELECT ");
+    for (i = 0; i < nsel; i++) {
+        if (i) put(c, ", ");
+        if (sel[i].col) {
+            int grouped;
+            grouped = 1;
+            if (ngroup || (aggregates && !distinct)) {
+                grouped = 0;
+                for (k = 0; k < ngroup; k++) if (group_cols[k] == sel[i].col) grouped = 1;
+            }
+            if (!grouped) put(c, "ANY_VALUE(");
+            put_ident(c, sel[i].col->name);
+            if (!grouped) put(c, ")");
+            if (!grouped || sel[i].alias[0]) {
+                put(c, " AS ");
+                put_ident(c, sel[i].alias[0] ? sel[i].alias : sel[i].col->name);
+            }
+        } else {
+            put(c, sel[i].sql);
+            if (sel[i].alias[0]) {
+                put(c, " AS ");
+                put_ident(c, sel[i].alias);
+            }
+        }
+    }
+    put(c, " FROM ");
+    if (per_partition) {
+        /* Ranked within each partition in the query's order. */
+        put(c, "(SELECT ");
+        for (i = 0; i < c->ncols; i++) {
+            put_ident(c, c->cols[i].name);
+            put(c, ", ");
+        }
+        put(c, "ROW_NUMBER() OVER (PARTITION BY ");
+        for (i = 0; i < c->layout.partition; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, key_col(c, i)->name);
+        }
+        if (c->layout.partition < c->layout.count) {
+            put(c, " ORDER BY ");
+            for (i = c->layout.partition; i < c->layout.count; i++) {
+                if (i > c->layout.partition) put(c, ", ");
+                put_order_column(c, key_col(c, i), c->layout.descending[i] != order_reversed);
+            }
+        }
+        put(c, ") AS \"cql rank\" FROM ");
+        put_table(c);
+        put_where(c, w, NULL);
+        put(c, ") AS ");
+        put_ident(c, c->name);
+        put(c, " WHERE \"cql rank\" <= ");
+        put(c, per_partition);
+    } else {
+        put_table(c);
+        put_where(c, w, NULL);
+    }
+    if (distinct || ngroup) {
+        size_t count;
+        count = distinct ? c->layout.partition : ngroup;
+        put(c, " GROUP BY ");
+        for (i = 0; i < count; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, key_col(c, i)->name);
+        }
+        put(c, " ORDER BY ");
+        if (partition_eq != 1) {
+            put_token(c, NULL);
+            put(c, count > c->layout.partition ? ", " : "");
+        }
+        for (i = c->layout.partition; i < count; i++) {
+            if (i > c->layout.partition) put(c, ", ");
+            put_order_column(c, key_col(c, i), c->layout.descending[i]);
+        }
+        if (partition_eq == 1 && count == c->layout.partition) {
+            c->out.size -= 10;
+            c->out.data[c->out.size] = '\0';
+        }
+    } else if (!aggregates) {
+        /* Token order, then each partition's clustering order. */
+        int written;
+        written = 0;
+        if (order_given) {
+            put(c, " ORDER BY ");
+            for (i = 0; i < norder; i++) {
+                if (i) put(c, ", ");
+                put_order_column(c, order_cols[i], order_desc[i]);
+            }
+            written = 1;
+        } else {
+            if (partition_eq != 1) {
+                put(c, " ORDER BY ");
+                put_token(c, NULL);
+                written = 1;
+            }
+            for (i = c->layout.partition; i < c->layout.count; i++) {
+                put(c, written ? ", " : " ORDER BY ");
+                written = 1;
+                put_order_column(c, key_col(c, i), c->layout.descending[i]);
+            }
+        }
+    }
+    if (limit) {
+        put(c, " LIMIT ");
+        put(c, limit);
+    }
+    (void)star;
+done:
+    where_free(c, w);
+    db_free(c->db, w);
+    db_free(c->db, sel);
+}
+
+/* ---- indexes, drops, truncate, use ---------------------------------------- */
+
+static void create_index(cql_t *c)
+{
+    char name[64];
+    int if_not, named;
+    col_t *col;
+    if (take(c, "custom")) { /* SASI and SAI classes: one kind of index here. */ }
+    expect(c, "index");
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    named = 0;
+    if (!word(c, "on")) {
+        if (!ident(c, name)) return;
+        named = 1;
+    }
+    expect(c, "on");
+    if (!table_ref(c, 1)) return;
+    expect_punct(c, "(");
+    if ((word(c, "keys") || word(c, "values") || word(c, "entries") || word(c, "full")) &&
+        is_punct_at(c, c->at + 1, "(")) {
+        unsupported(c, "indexes on collections are not supported");
+        return;
+    }
+    col = column_ref(c);
+    if (!col) return;
+    expect_punct(c, ")");
+    if (take(c, "using")) {
+        if (cur(c)->kind == K_STRING) c->at++;
+        else fail(c, "expected the index class");
+        if (take(c, "with")) {
+            expect(c, "options");
+            expect_punct(c, "=");
+            if (punct(c, "{")) {
+                while (cur(c)->kind != K_END && !punct(c, "}")) c->at++;
+                expect_punct(c, "}");
+            }
+        }
+    }
+    if (c->status == DB_OK && col->kind) unsupported(c, "indexes on collections are not supported");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE INDEX");
+    if (c->status != DB_OK) return;
+    if (!named) {
+        if (strlen(c->name) + strlen(col->name) + 5 > 63) {
+            invalid(c, "name the index: the default name would be too long");
+            return;
+        }
+        {
+            char made[160];
+            sprintf(made, "%s_%s_idx", c->name, col->name);
+            strcpy(name, made);
+        }
+    }
+    put(c, if_not ? "CREATE INDEX IF NOT EXISTS " : "CREATE INDEX ");
+    put_ident(c, name);
+    put(c, " ON ");
+    put_table(c);
+    put(c, " (");
+    put_ident(c, col->name);
+    put(c, ")");
+}
+
+static void drop_statement(cql_t *c)
+{
+    int if_exists;
+    if (take(c, "keyspace") || take(c, "schema")) {
+        char name[64];
+        if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
+        if (!ident(c, name)) return;
+        put(c, if_exists ? "DROP SCHEMA IF EXISTS " : "DROP SCHEMA ");
+        put_ident(c, name);
+        put(c, " CASCADE");
+    } else if (take(c, "table") || take(c, "columnfamily")) {
+        if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
+        if (!table_ref(c, !if_exists)) return;
+        put(c, if_exists ? "DROP TABLE IF EXISTS " : "DROP TABLE ");
+        put_table(c);
+    } else if (take(c, "index")) {
+        if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
+        if (!table_ref(c, 0)) return;
+        put(c, if_exists ? "DROP INDEX IF EXISTS " : "DROP INDEX ");
+        put_table(c);
+    } else unsupported(c, "this DROP is not supported");
+}
+
+/* ---- statements -------------------------------------------------------------- */
+
+static void statement(cql_t *c);
+
+static void batch_statement(cql_t *c)
+{
+    size_t n;
+    if (take(c, "unlogged") || take(c, "logged") || take(c, "counter")) {}
+    expect(c, "batch");
+    using_clause(c);
+    put(c, "BEGIN ATOMIC ");
+    c->in_batch = 1;
+    n = 0;
+    while (c->status == DB_OK && !word(c, "apply")) {
+        if (!word(c, "insert") && !word(c, "update") && !word(c, "delete")) {
+            fail(c, "a BATCH holds INSERT, UPDATE and DELETE statements");
+            break;
+        }
+        /* Each statement up to the next ; or statement word. */
+        {
+            size_t start, end, depth;
+            cql_t inner;
+            start = c->at;
+            depth = 0;
+            for (end = c->at + 1; end < c->count; end++) {
+                if (is_punct_at(c, end, "(") || is_punct_at(c, end, "[") || is_punct_at(c, end, "{")) depth++;
+                else if (is_punct_at(c, end, ")") || is_punct_at(c, end, "]") || is_punct_at(c, end, "}")) {
+                    if (depth) depth--;
+                }
+                if (depth) continue;
+                if (is_punct_at(c, end, ";") || c->tok[end].kind == K_END || is_word_at(c, end, "apply") ||
+                    is_word_at(c, end, "insert") || is_word_at(c, end, "delete") ||
+                    (is_word_at(c, end, "update") && !is_word_at(c, end - 1, "on")))
+                    break;
+            }
+            memset(&inner, 0, sizeof(inner));
+            inner.db = c->db;
+            inner.src = c->src;
+            inner.size = c->tok[end].at;
+            inner.tok = c->tok;
+            inner.count = end + 1;
+            inner.at = start;
+            inner.in_batch = 1;
+            inner.out.db = c->db;
+            /* The inner statement sees K_END at its end. */
+            {
+                token_t saved_token;
+                saved_token = c->tok[end];
+                c->tok[end].kind = K_END;
+                statement(&inner);
+                c->tok[end] = saved_token;
+            }
+            if (inner.status == DB_OK && inner.out.failed) inner.status = db_alloc_error(c->db);
+            if (inner.status != DB_OK) c->status = inner.status;
+            else {
+                put_n(c, inner.out.data ? inner.out.data : "", inner.out.size);
+                put(c, "; ");
+            }
+            db_free(c->db, inner.out.data);
+            {
+                size_t i;
+                for (i = 0; i < inner.kept_count; i++) db_free(c->db, inner.kept[i]);
+                db_free(c->db, inner.kept);
+            }
+            free_table(&inner);
+            c->at = end;
+            take_punct(c, ";");
+            n++;
+        }
+    }
+    expect(c, "apply");
+    expect(c, "batch");
+    put(c, "END");
+    if (c->status == DB_OK && !n) invalid(c, "an empty BATCH");
+}
+
+static void statement(cql_t *c)
+{
+    if (take(c, "select")) select_statement(c);
+    else if (take(c, "insert")) insert_statement(c);
+    else if (take(c, "update")) update_statement(c);
+    else if (take(c, "delete")) delete_statement(c);
+    else if (word(c, "begin")) {
+        c->at++;
+        batch_statement(c);
+    } else if (take(c, "use")) {
+        char name[64];
+        if (!ident(c, name)) return;
+        if (strcmp(name, "public") && !db_schema_exists(c->db, name, strlen(name))) {
+            char message[128];
+            sprintf(message, "keyspace '%.60s' does not exist", name);
+            invalid(c, message);
+            return;
+        }
+        put(c, "SET SCHEMA ");
+        db_sql_text_literal(&c->out, name, strlen(name));
+    } else if (take(c, "create")) {
+        if (take(c, "keyspace") || take(c, "schema")) create_keyspace(c);
+        else if (take(c, "table") || take(c, "columnfamily")) create_table(c);
+        else if (word(c, "index") || word(c, "custom")) create_index(c);
+        else unsupported(c, "this CREATE is not supported: types, functions, aggregates, materialized views, "
+                         "triggers and roles are not");
+    } else if (take(c, "alter")) {
+        if (take(c, "keyspace") || take(c, "schema")) {
+            char name[64];
+            if (!ident(c, name)) return;
+            if (strcmp(name, "public") && !db_schema_exists(c->db, name, strlen(name))) {
+                char message[128];
+                sprintf(message, "keyspace '%.60s' does not exist", name);
+                invalid(c, message);
+                return;
+            }
+            keyspace_options(c);
+            put(c, "BEGIN ATOMIC END");
+        } else if (take(c, "table") || take(c, "columnfamily")) alter_table(c);
+        else unsupported(c, "this ALTER is not supported");
+    } else if (take(c, "drop")) drop_statement(c);
+    else if (take(c, "truncate")) {
+        if (!take(c, "table")) take(c, "columnfamily");
+        if (!table_ref(c, 1)) return;
+        put(c, "TRUNCATE TABLE ");
+        put_table(c);
+    } else fail(c, "expected a CQL statement");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after the statement");
+}
+
+/* Statements every language shares: kept as they are. */
+static int shared(cql_t *c)
+{
+    if (word(c, "set") || word(c, "reset") || word(c, "show") || word(c, "commit") || word(c, "rollback") ||
+        word(c, "savepoint") || word(c, "release") || word(c, "start") || word(c, "checkpoint") ||
+        word(c, "prepare") || word(c, "execute") || word(c, "deallocate"))
+        return 1;
+    if (word(c, "begin"))
+        return !is_word_at(c, c->at + 1, "batch") && !is_word_at(c, c->at + 1, "unlogged") &&
+               !is_word_at(c, c->at + 1, "logged") && !is_word_at(c, c->at + 1, "counter");
+    return 0;
+}
+
+db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out)
+{
+    cql_t c;
+    size_t i;
+    int explain;
+    *out = NULL;
+    memset(&c, 0, sizeof(c));
+    c.db = db;
+    c.src = sql;
+    c.size = size;
+    c.out.db = db;
+    c.status = lex(&c);
+    if (c.status == DB_OK && shared(&c)) {
+        db_free(db, c.tok);
+        return DB_OK;
+    }
+    explain = 0;
+    if (c.status == DB_OK && take(&c, "explain")) {
+        explain = 1;
+        put(&c, "EXPLAIN ");
+        if (take_punct(&c, "(")) {
+            /* EXPLAIN's options, as SQL has them. */
+            put(&c, "(");
+            while (c.status == DB_OK && !punct(&c, ")") && cur(&c)->kind != K_END) {
+                put_n(&c, c.src + cur(&c)->at, cur(&c)->len);
+                put(&c, " ");
+                c.at++;
+            }
+            expect_punct(&c, ")");
+            put(&c, ") ");
+        } else if (take(&c, "analyze")) put(&c, "ANALYZE ");
+    }
+    if (c.status == DB_OK) statement(&c);
+    (void)explain;
+    if (c.status == DB_OK && c.out.failed) c.status = db_alloc_error(db);
+    if (c.status == DB_OK) *out = c.out.data;
+    else db_free(db, c.out.data);
+    for (i = 0; i < c.kept_count; i++) db_free(db, c.kept[i]);
+    db_free(db, c.kept);
+    free_table(&c);
+    db_free(db, c.tok);
+    return c.status;
+}

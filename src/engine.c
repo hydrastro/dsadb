@@ -68,6 +68,9 @@ static const db_engine_t engines[] = {
      1},
     {"documents", "documents", "MongoDB shell calls, compiled into SQL over the engines above",
      "the compiled statement's", 1},
+    {"wide column", "wide column", "CQL statements: partitions by their key's index, rows in token and "
+     "clustering order, upserts, counters and collections, compiled into SQL",
+     "cost_probe per partition + its rows * cost_row", 1},
     {"key-value", "key-value", "db_kv_* calls: get, put, scans, TTLs, compare-and-exchange",
      "cost_probe per key",
 #ifdef DSADB_OMIT_KV

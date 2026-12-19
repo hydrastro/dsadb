@@ -22,6 +22,7 @@ SELECT engine, model, answers, cost, in_build FROM dsadb_engines;
 | exact vector scan, approximate vectors | vectors |
 | graph csr, recursive query | graphs ([GQL](gql.md), GRAPH_TABLE) |
 | documents | the [Document API](documents.md), compiled into SQL |
+| wide column | [CQL](cql.md), compiled into SQL over tables with a key layout |
 | key-value | the C library's `db_kv_*` calls |
 
 ## Cost units

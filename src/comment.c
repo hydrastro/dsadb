@@ -134,7 +134,7 @@ db_status_t db_comment(db_stmt_t *s)
 
 int db_comment_need(db_stmt_t *s)
 {
-    if (db_storage_need(s) || db_history_index_need(s)) return 1;
+    if (db_storage_need(s) || db_key_layout_need(s) || db_history_index_need(s)) return 1;
     if (!present(s->db) || s->db->internal_auth) return 0;
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN: case ST_DROP_INDEX:
@@ -198,6 +198,10 @@ db_status_t db_comment_follow(db_stmt_t *s)
     db = s->db;
     if (db_storage_need(s)) {
         status = db_storage_follow(s);
+        if (status != DB_OK) return status;
+    }
+    if (db_key_layout_need(s)) {
+        status = db_key_layout_follow(s);
         if (status != DB_OK) return status;
     }
     if (db_history_index_need(s)) {

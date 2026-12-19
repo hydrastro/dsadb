@@ -69,11 +69,16 @@ def types(dsadb):
         raise AssertionError("object bound")
     except TypeError:
         pass
-    # A list binds as an array, a Counter as a multiset; a dict does not bind.
+    # A list binds as an array, a Counter or a set as a multiset, a dict as
+    # its JSON text.
     assert db.execute("SELECT ?", ([1],)) == [([1],)]
+    assert db.execute("SELECT ?", ({3, 1},)) == [([1, 3],)]
+    assert db.execute("SELECT ?", (frozenset(["b"]),)) == [(["b"],)]
+    assert db.execute("SELECT ?", ({"a": [1, None], "b": "x"},)) == [('{"a": [1, null], "b": "x"}',)]
+    assert db.execute("SELECT JSON_VALUE(?, '$.b')", ({"b": "x"},)) == [("x",)]
     try:
-        db.execute("SELECT ?", ({1: 2},))
-        raise AssertionError("dict bound")
+        db.execute("SELECT ?", ({1: object()},))
+        raise AssertionError("dict of an object bound")
     except TypeError:
         pass
     raises(dsadb, -6, db.execute, "SELECT ?", (float("nan"),))

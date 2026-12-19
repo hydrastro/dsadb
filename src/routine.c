@@ -317,9 +317,10 @@ static db_status_t prepare_text(run_t *x, const db_psm_var_t *scope, char *sql, 
     db_scope_t saved;
     db_status_t status;
     if (!sql) return db_alloc_error(x->db);
-    db_scope_enter(x->db, &saved, x->key);
+    /* A block's names resolve as its caller's; a routine's in its schema. */
+    if (x->key) db_scope_enter(x->db, &saved, x->key);
     status = db_prepare_scoped(x->db, sql, scope, out);
-    db_scope_leave(x->db, &saved);
+    if (x->key) db_scope_leave(x->db, &saved);
     db_free(x->db, sql);
     return status;
 }
@@ -1115,7 +1116,7 @@ static db_status_t run_new(db_t *db, const char *key, const char *text, db_routi
     x->key = key;
     status = db_routine_parse(db, text, 1, r);
     if (status != DB_OK) return status;
-    db_routine_label(r, db_bare_name(key));
+    db_routine_label(r, key ? db_bare_name(key) : "block");
     x->r = r;
     status = frame_grow(x, r->slots);
     if (status == DB_OK && r->cursors) {
@@ -1158,10 +1159,15 @@ db_status_t db_call_prepare(db_stmt_t *s)
     db_status_t status;
     size_t i, outs;
     key = s->call_name;
-    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
-    if ((!found || !db_is_procedure(*found)) && !s->db->overloads)
-        return db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
-    status = found && db_is_procedure(*found) ? db_routine_parse(s->db, (*found)->view_text, 0, &r) : DB_NOT_FOUND;
+    found = NULL;
+    if (s->call_text) status = db_routine_parse(s->db, s->call_text, 0, &r);
+    else {
+        found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+        if ((!found || !db_is_procedure(*found)) && !s->db->overloads)
+            return db_fail(s->db, DB_NOT_FOUND, 0, "unknown procedure");
+        status = found && db_is_procedure(*found) ? db_routine_parse(s->db, (*found)->view_text, 0, &r) :
+                 DB_NOT_FOUND;
+    }
     if (status != DB_OK && status != DB_NOT_FOUND) return status;
     if (status == DB_NOT_FOUND || r.count != s->call_count) {
         /* Overloads (T341): procedures of the name differ in how many
@@ -1273,8 +1279,11 @@ db_status_t db_call(db_stmt_t *s)
     size_t i;
     db = s->db;
     key = s->call_name;
-    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
-    if (!found || !db_is_procedure(*found)) return db_fail(db, DB_NOT_FOUND, 0, "unknown procedure");
+    found = NULL;
+    if (!s->call_text) {
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!found || !db_is_procedure(*found)) return db_fail(db, DB_NOT_FOUND, 0, "unknown procedure");
+    }
     if (db->call_depth >= 32) return db_fail(db, DB_LIMIT, 0, "procedure calls nest too deeply");
     /* On the heap: calls nest, and the C stack is the caller's. */
     r = (db_routine_t *)db_calloc(db, 1, sizeof(*r));
@@ -1284,7 +1293,7 @@ db_status_t db_call(db_stmt_t *s)
         db_free(db, x);
         return db_alloc_error(db);
     }
-    status = run_new(db, (*found)->name, (*found)->view_text, r, x);
+    status = found ? run_new(db, (*found)->name, (*found)->view_text, r, x) : run_new(db, NULL, s->call_text, r, x);
     for (i = 0; status == DB_OK && i < r->count; i++) {
         status = db_eval(s, s->call_programs[i], NULL, &value);
         if (status == DB_OK && r->modes[i] != 2) status = assign(x, param_var(r, i), &value);
@@ -1295,7 +1304,7 @@ db_status_t db_call(db_stmt_t *s)
     if (status == DB_OK) status = run_statement(x, r->body);
     if (status == DB_OK && x->control == EXITING) x->control = 0;
     db->call_depth--;
-    if (status != DB_OK && status != DB_NOMEM) db_prefix_error(db, "procedure", db_bare_name(key), 0);
+    if (status != DB_OK && status != DB_NOMEM && found) db_prefix_error(db, "procedure", db_bare_name(key), 0);
     if (status == DB_OK && s->returning) status = db_return_row(s, NULL);
     if (status == DB_OK && x->results) hand_results(x, s);
     db->frame = frame;

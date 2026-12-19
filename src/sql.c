@@ -2466,6 +2466,29 @@ static int pg_catalog_call(parser_t *p, db_expr_t *expr)
     return 1;
 }
 
+/* The CQL front end's functions (cql_functions.c): cql_token and the others. */
+static int cql_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    int code;
+    if (strncmp(expr->name, "cql_", 4) || db_cql_function(expr->name, 0) == -1) return 0;
+    expr->op = OP_CQL;
+    tail = NULL;
+    if (followed_by(p, TK_RPAREN, NULL)) {
+        advance(p);
+        advance(p);
+    } else arg_list(p, expr, &tail);
+    if (p->status != DB_OK) return 1;
+    code = db_cql_function(expr->name, expr->index);
+    if (code < 0) {
+        parse_fail(p, DB_SYNTAX, "wrong argument count for a CQL function");
+        return 1;
+    }
+    db_value_clear(&expr->value);
+    expr->value.u.basic.integer = code;
+    return 1;
+}
+
 /* Advisory locks (advisory.c): pg_advisory_lock and the others. */
 static int advisory_call(parser_t *p, db_expr_t *expr)
 {
@@ -4240,6 +4263,7 @@ static db_expr_t *prefix(parser_t *p)
             }
             if (pg_catalog_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (advisory_call(p, expr)) return p->status == DB_OK ? expr : NULL;
+            if (cql_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (scalar_call(p, expr)) return expr;
             if (window_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             expr->op = OP_AGG;
@@ -9043,6 +9067,27 @@ static void table_parameters(parser_t *p, int reset)
                 advance(p);
                 p->stmt->storage_policy = storage_choice(p);
             }
+        } else if (keyword(p, "partition_key") || keyword(p, "clustering_order")) {
+            /* The key layout (key_layout.c), read once the table exists. */
+            int partition;
+            char *text;
+            size_t size;
+            partition = keyword(p, "partition_key");
+            if (p->stmt->kind != ST_CREATE) {
+                parse_fail(p, DB_SYNTAX, "a table's partition key and clustering order are set when it is created");
+                return;
+            }
+            advance(p);
+            expect(p, TK_EQ);
+            if (p->status == DB_OK && (p->token != TK_STRING || p->binary)) {
+                parse_fail(p, DB_SYNTAX, "expected the key layout as a string");
+                return;
+            }
+            text = p->status == DB_OK ? string_literal(p, &size) : NULL;
+            if (!text) return;
+            if (memchr(text, '\0', size)) { parse_fail(p, DB_SYNTAX, "a key layout cannot contain NUL"); return; }
+            if (partition) p->stmt->partition_key_text = text;
+            else p->stmt->clustering_order_text = text;
         } else {
             size_t depth;
             depth = 0;
@@ -17611,10 +17656,52 @@ static void gid_literal(parser_t *p)
     p->stmt->gid = text;
 }
 
+/* BEGIN [NOT] ATOMIC ... END as a statement of its own: SQL/PSM's
+ * compound statement, run once as a procedure without a name or
+ * parameters would be (routine.c), its names resolved as the session's. */
+static void block_statement(parser_t *p)
+{
+    db_stmt_t *s;
+    db_routine_t *r;
+    db_status_t status;
+    char *text;
+    size_t begin, end, mark;
+    s = p->stmt;
+    begin = p->start;
+    end = p->size;
+    while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+    text = routine_text(p, "PROCEDURE () ", begin, end, &mark);
+    if (!text) return;
+    r = (db_routine_t *)db_alloc(s->db, sizeof(*r));
+    if (!r) { p->status = db_alloc_error(s->db); return; }
+    status = db_routine_parse(s->db, text, 1, r);
+    if (status == DB_OK) db_routine_free(s->db, r);
+    db_free(s->db, r);
+    if (status != DB_OK) {
+        p->status = status;
+        if (s->db->error.offset >= 13 + mark) s->db->error.offset += begin - 13 - mark;
+        return;
+    }
+    while (p->status == DB_OK && p->token != TK_END) advance(p);
+    s->kind = ST_CALL;
+    s->call_name = "block";
+    s->call_text = text;
+    s->call_count = 0;
+}
+
 static void transaction_statement(parser_t *p)
 {
     db_stmt_t *s;
     s = p->stmt;
+    if (keyword(p, "begin")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "atomic") || (keyword(&look, "not") && followed_by(&look, TK_END, "atomic"))) {
+            block_statement(p);
+            return;
+        }
+    }
     if (take_keyword(p, "start")) {
         expect_keyword(p, "transaction"); s->kind = ST_BEGIN;
         transaction_modes(p);
@@ -21243,7 +21330,7 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a value"); return NULL; }
         m->r->returns_count++;
     } else if (keyword(p, "create") || keyword(p, "drop") || keyword(p, "alter") || keyword(p, "grant") ||
-               keyword(p, "revoke")) {
+               keyword(p, "revoke") || keyword(p, "comment")) {
         /* SQL-schema statements in procedures (T651); a function changes
          * nothing, its schema included. */
         if (m->r->function) {

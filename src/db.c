@@ -2794,6 +2794,9 @@ static db_status_t check_execution(db_stmt_t *stmt)
     }
     if (stmt->table && stmt->table->detached)
         return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
+    /* Text read in another language than the session's now. */
+    if (stmt->language && stmt->language != stmt->db->settings[DB_SETTING_LANGUAGE] + 1)
+        return db_fail(stmt->db, DB_STATE, 0, "the session's language changed; prepare again");
     /* Names without a schema may find other objects now. */
     if (stmt->resolves && stmt->resolution_serial != stmt->db->resolution_serial)
         return db_fail(stmt->db, DB_STATE, 0, "the default schema or its objects changed; prepare again");
@@ -4233,7 +4236,8 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
         for (j = 0; j < n; j++) {
             if (code[j].op == OP_RANDOM || code[j].op == OP_UUID || code[j].op == OP_NEXTVAL ||
                 code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL ||
-                code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING || code[j].op == OP_ADVISORY) return 0;
+                code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING || code[j].op == OP_ADVISORY ||
+                (code[j].op == OP_CQL && db_cql_volatile((int)code[j].value.u.basic.integer))) return 0;
             if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
         }
     }
@@ -10380,6 +10384,21 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     return status;
 }
 
+/* SET, RESET and SHOW read the same in every language. */
+static int session_text(const char *sql)
+{
+    static const char *const words[] = {"set", "reset", "show"};
+    size_t i, k, at;
+    for (at = 0; sql[at] == ' ' || sql[at] == '\t' || sql[at] == '\n' || sql[at] == '\r'; at++) {}
+    for (i = 0; i < 3; i++) {
+        for (k = 0; words[i][k] && (sql[at + k] | 32) == words[i][k]; k++) {}
+        if (!words[i][k] && !((sql[at + k] >= 'a' && sql[at + k] <= 'z') || (sql[at + k] >= 'A' && sql[at + k] <= 'Z') ||
+                              (sql[at + k] >= '0' && sql[at + k] <= '9') || sql[at + k] == '_'))
+            return 1;
+    }
+    return 0;
+}
+
 static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
 {
     char *text;
@@ -10390,6 +10409,15 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     if (size > db->config.max_sql_bytes) {
         db_clear_error(db);
         return db_fail(db, DB_LIMIT, size, "SQL size limit exceeded");
+    }
+    if (db->settings[DB_SETTING_LANGUAGE] == DB_LANGUAGE_CQL) {
+        /* CQL (cql.c): compiled into SQL, or a session statement as it is. */
+        status = db_cql_rewrite(db, sql, size, &text);
+        if (status != DB_OK) return status;
+        status = db_prepare_sql(db, text ? text : sql, out);
+        db_free(db, text);
+        if (status == DB_OK && !session_text(sql)) (*out)->language = DB_LANGUAGE_CQL + 1;
+        return status;
     }
     status = db_mysql_rewrite(db, sql, size, &text);
     if (status != DB_OK) return status;
@@ -10417,8 +10445,8 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
             text = doc;
         }
     }
-    if (!text) return db_prepare_sql(db, sql, out);
-    status = db_prepare_sql(db, text, out);
+    status = db_prepare_sql(db, text ? text : sql, out);
     db_free(db, text);
+    if (status == DB_OK && !session_text(sql)) (*out)->language = DB_LANGUAGE_SQL + 1;
     return status;
 }

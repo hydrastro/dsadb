@@ -1,0 +1,1223 @@
+/* Functions of the CQL front end (cql.c), callable from SQL as well:
+ *
+ *   cql_token(types, v, ...)          Cassandra's Murmur3Partitioner token of a partition key whose
+ *                                     columns have the CQL types listed in types ('int,text')
+ *   cql_timeuuid()                    a new version 1 (time-based) UUID, increasing within the database
+ *   cql_uuid_timestamp(u)             a version 1 UUID's time
+ *   cql_uuid_order(u)                 text that sorts version 1 UUIDs as Cassandra's timeuuid does
+ *   cql_min_timeuuid(t), cql_max_timeuuid(t)   the first and last timeuuid of t's millisecond
+ *   cql_add(c, items, mode)           a list with items appended ('a') or prepended ('p'), or a
+ *                                     set (a multiset kept sorted) with them added ('s')
+ *   cql_remove(c, items)              c without the elements equal to one of items
+ *   cql_list_set(l, i, v)             l with element i (from 0) replaced, or taken out for NULL
+ *   cql_list_delete(l, i)             l without element i
+ *   cql_map(m, numeric)               a map (a JSON object) with its keys sorted, the last of equal
+ *                                     keys kept; numeric: the keys are numbers
+ *   cql_map_put(m, k, v, numeric)     m with key k set to v, or taken out for NULL
+ *   cql_map_merge(m, other, numeric)  m with other's entries set
+ *   cql_map_remove(m, keys, numeric)  m without keys (a collection, or a JSON array)
+ *
+ * As in CQL, an empty collection is NULL. */
+#define _POSIX_C_SOURCE 200809L
+#include "internal.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+enum {
+    CQLF_TOKEN, CQLF_TIMEUUID, CQLF_UUID_TIMESTAMP, CQLF_UUID_ORDER, CQLF_MIN_TIMEUUID, CQLF_MAX_TIMEUUID,
+    CQLF_ADD, CQLF_REMOVE, CQLF_LIST_SET, CQLF_LIST_DELETE, CQLF_MAP, CQLF_MAP_PUT, CQLF_MAP_MERGE,
+    CQLF_MAP_REMOVE
+};
+
+static const struct {
+    const char *name;
+    int code;
+    size_t min, max;
+} functions[] = {
+    { "cql_token", CQLF_TOKEN, 2, 33 }, { "cql_timeuuid", CQLF_TIMEUUID, 0, 0 },
+    { "cql_uuid_timestamp", CQLF_UUID_TIMESTAMP, 1, 1 }, { "cql_uuid_order", CQLF_UUID_ORDER, 1, 1 },
+    { "cql_min_timeuuid", CQLF_MIN_TIMEUUID, 1, 1 }, { "cql_max_timeuuid", CQLF_MAX_TIMEUUID, 1, 1 },
+    { "cql_add", CQLF_ADD, 3, 3 }, { "cql_remove", CQLF_REMOVE, 2, 2 }, { "cql_list_set", CQLF_LIST_SET, 3, 3 },
+    { "cql_list_delete", CQLF_LIST_DELETE, 2, 2 }, { "cql_map", CQLF_MAP, 2, 2 },
+    { "cql_map_put", CQLF_MAP_PUT, 4, 4 }, { "cql_map_merge", CQLF_MAP_MERGE, 3, 3 },
+    { "cql_map_remove", CQLF_MAP_REMOVE, 3, 3 }
+};
+
+/* The function's code for count arguments; -2 for a CQL function name
+ * with another count, -1 for another name. */
+int db_cql_function(const char *name, size_t count)
+{
+    size_t i;
+    for (i = 0; i < sizeof(functions) / sizeof(functions[0]); i++)
+        if (!strcmp(functions[i].name, name))
+            return count >= functions[i].min && count <= functions[i].max ? functions[i].code : -2;
+    return -1;
+}
+
+/* Whether the function may give another value for the same arguments. */
+int db_cql_volatile(int code)
+{
+    return code == CQLF_TIMEUUID;
+}
+
+db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
+{
+    int type;
+    switch (code) {
+    case CQLF_TOKEN: *out = DB_BIGINT; return DB_OK;
+    case CQLF_UUID_TIMESTAMP: *out = DB_TIMESTAMP_TZ; return DB_OK;
+    case CQLF_ADD: case CQLF_REMOVE: case CQLF_LIST_SET: case CQLF_LIST_DELETE:
+        type = (int)args[0].u.basic.integer;
+        if (!db_is_collection(type) && count > 1 && code != CQLF_LIST_SET && code != CQLF_LIST_DELETE)
+            type = (int)args[1].u.basic.integer;
+        if (!db_is_collection(type))
+            return db_fail(db, DB_TYPE, offset, "a CQL collection function needs a typed list or set");
+        *out = type;
+        return DB_OK;
+    default:
+        *out = DB_TEXT;
+        return DB_OK;
+    }
+}
+
+/* ---- 64-bit arithmetic in two 32-bit halves (C89 has no long long) ---- */
+
+#define M32 0xFFFFFFFFUL
+
+typedef struct { unsigned long hi, lo; } u64_t;
+
+static u64_t u64(unsigned long hi, unsigned long lo)
+{
+    u64_t r;
+    r.hi = hi & M32;
+    r.lo = lo & M32;
+    return r;
+}
+
+static u64_t add64(u64_t a, u64_t b)
+{
+    u64_t r;
+    r.lo = (a.lo + b.lo) & M32;
+    r.hi = (a.hi + b.hi + (r.lo < a.lo ? 1UL : 0UL)) & M32;
+    return r;
+}
+
+static u64_t xor64(u64_t a, u64_t b)
+{
+    return u64(a.hi ^ b.hi, a.lo ^ b.lo);
+}
+
+static u64_t shl64(u64_t a, int n)
+{
+    if (n == 0) return a;
+    if (n >= 64) return u64(0, 0);
+    if (n >= 32) return u64(a.lo << (n - 32), 0);
+    return u64((a.hi << n) | (a.lo >> (32 - n)), a.lo << n);
+}
+
+static u64_t shr64(u64_t a, int n)
+{
+    if (n == 0) return a;
+    if (n >= 64) return u64(0, 0);
+    if (n >= 32) return u64(0, a.hi >> (n - 32));
+    return u64(a.hi >> n, (a.lo >> n) | (a.hi << (32 - n)));
+}
+
+static u64_t rotl64(u64_t a, int n)
+{
+    u64_t l, r;
+    l = shl64(a, n);
+    r = shr64(a, 64 - n);
+    return u64(l.hi | r.hi, l.lo | r.lo);
+}
+
+/* The 64-bit product of two 32-bit values, in 16-bit pieces. */
+static u64_t mul32(unsigned long x, unsigned long y)
+{
+    unsigned long x0, x1, y0, y1, p01, p10;
+    u64_t r;
+    x0 = x & 0xFFFFUL;
+    x1 = (x >> 16) & 0xFFFFUL;
+    y0 = y & 0xFFFFUL;
+    y1 = (y >> 16) & 0xFFFFUL;
+    p01 = x0 * y1;
+    p10 = x1 * y0;
+    r = u64(x1 * y1, x0 * y0);
+    r = add64(r, u64(p01 >> 16, (p01 << 16) & M32));
+    return add64(r, u64(p10 >> 16, (p10 << 16) & M32));
+}
+
+static u64_t mul64(u64_t a, u64_t b)
+{
+    u64_t r;
+    r = mul32(a.lo, b.lo);
+    r.hi = (r.hi + ((a.hi * b.lo) & M32) + ((a.lo * b.hi) & M32)) & M32;
+    return r;
+}
+
+static u64_t fmix(u64_t k)
+{
+    k = xor64(k, shr64(k, 33));
+    k = mul64(k, u64(0xff51afd7UL, 0xed558ccdUL));
+    k = xor64(k, shr64(k, 33));
+    k = mul64(k, u64(0xc4ceb9feUL, 0x1a85ec53UL));
+    return xor64(k, shr64(k, 33));
+}
+
+static u64_t block(const unsigned char *p)
+{
+    return u64((unsigned long)p[4] | ((unsigned long)p[5] << 8) | ((unsigned long)p[6] << 16) |
+               ((unsigned long)p[7] << 24),
+               (unsigned long)p[0] | ((unsigned long)p[1] << 8) | ((unsigned long)p[2] << 16) |
+               ((unsigned long)p[3] << 24));
+}
+
+/* A byte as Java's (long) key.get(i) has it: sign-extended. */
+static u64_t signed_byte(unsigned char b)
+{
+    return b < 128 ? u64(0, b) : u64(M32, (M32 & ~0xFFUL) | b);
+}
+
+/* Cassandra's MurmurHash.hash3_x64_128 with seed 0: the first half. Its
+ * tail reads bytes as signed, which the token keeps. */
+static u64_t murmur3(const unsigned char *key, size_t length)
+{
+    static const unsigned long c1hi = 0x87c37b91UL, c1lo = 0x114253d5UL, c2hi = 0x4cf5ad43UL, c2lo = 0x2745937fUL;
+    u64_t h1, h2, k1, k2, c1, c2;
+    size_t blocks, i, tail;
+    c1 = u64(c1hi, c1lo);
+    c2 = u64(c2hi, c2lo);
+    h1 = h2 = u64(0, 0);
+    blocks = length / 16;
+    for (i = 0; i < blocks; i++) {
+        k1 = block(key + i * 16);
+        k2 = block(key + i * 16 + 8);
+        k1 = mul64(k1, c1); k1 = rotl64(k1, 31); k1 = mul64(k1, c2); h1 = xor64(h1, k1);
+        h1 = rotl64(h1, 27); h1 = add64(h1, h2);
+        h1 = add64(mul64(h1, u64(0, 5)), u64(0, 0x52dce729UL));
+        k2 = mul64(k2, c2); k2 = rotl64(k2, 33); k2 = mul64(k2, c1); h2 = xor64(h2, k2);
+        h2 = rotl64(h2, 31); h2 = add64(h2, h1);
+        h2 = add64(mul64(h2, u64(0, 5)), u64(0, 0x38495ab5UL));
+    }
+    key += blocks * 16;
+    tail = length & 15;
+    k1 = k2 = u64(0, 0);
+    for (i = tail; i > 8; i--) k2 = xor64(k2, shl64(signed_byte(key[i - 1]), (int)(8 * (i - 9))));
+    if (tail > 8) {
+        k2 = mul64(k2, c2); k2 = rotl64(k2, 33); k2 = mul64(k2, c1); h2 = xor64(h2, k2);
+    }
+    for (i = tail < 8 ? tail : 8; i > 0; i--) k1 = xor64(k1, shl64(signed_byte(key[i - 1]), (int)(8 * (i - 1))));
+    if (tail) {
+        k1 = mul64(k1, c1); k1 = rotl64(k1, 31); k1 = mul64(k1, c2); h1 = xor64(h1, k1);
+    }
+    h1 = xor64(h1, u64(0, (unsigned long)length));
+    h2 = xor64(h2, u64(0, (unsigned long)length));
+    h1 = add64(h1, h2);
+    h2 = add64(h2, h1);
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    return add64(h1, h2);
+}
+
+/* A BIGINT from a 64-bit two's complement value. */
+static void bigint_value(u64_t v, db_value_t *out)
+{
+    db_key_t key;
+    int i;
+    for (i = 0; i < 4; i++) {
+        key.bytes[i] = (unsigned char)((v.lo >> (8 * i)) & 255UL);
+        key.bytes[4 + i] = (unsigned char)((v.hi >> (8 * i)) & 255UL);
+    }
+    db_decode_bigint(&key, out);
+}
+
+/* An integral value as 64-bit two's complement; 0 when it is none. */
+static int integer64(const db_value_t *v, u64_t *out)
+{
+    db_key_t key;
+    if (!db_primary_key(v, &key)) return 0;
+    *out = u64((unsigned long)key.bytes[4] | ((unsigned long)key.bytes[5] << 8) | ((unsigned long)key.bytes[6] << 16) |
+               ((unsigned long)key.bytes[7] << 24),
+               (unsigned long)key.bytes[0] | ((unsigned long)key.bytes[1] << 8) | ((unsigned long)key.bytes[2] << 16) |
+               ((unsigned long)key.bytes[3] << 24));
+    return 1;
+}
+
+/* A whole number of at most 2^53 in magnitude as 64-bit two's complement. */
+static u64_t from_double(double x)
+{
+    double hi;
+    u64_t r;
+    int negative;
+    negative = x < 0;
+    if (negative) x = -x;
+    hi = (double)(unsigned long)(x / 4294967296.0);
+    r = u64((unsigned long)hi, (unsigned long)(x - hi * 4294967296.0));
+    if (negative) r = add64(u64(~r.hi, ~r.lo), u64(0, 1));
+    return r;
+}
+
+static void put_be(unsigned char *p, u64_t v, int bytes)
+{
+    int i;
+    for (i = 0; i < bytes; i++) {
+        int shift;
+        shift = 8 * (bytes - 1 - i);
+        p[i] = (unsigned char)((shift >= 32 ? v.hi >> (shift - 32) : v.lo >> shift) & 255UL);
+    }
+}
+
+static int hex_digit(int c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* A UUID's 16 bytes from its text; 0 when it is no UUID. */
+static int uuid_bytes(const db_text_t *t, unsigned char *out)
+{
+    size_t i, n;
+    int hi, lo;
+    if (t->size != 36) return 0;
+    for (i = 0, n = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (t->data[i] != '-') return 0;
+            continue;
+        }
+        hi = hex_digit((unsigned char)t->data[i]);
+        lo = i + 1 < 36 ? hex_digit((unsigned char)t->data[i + 1]) : -1;
+        if (hi < 0 || lo < 0) return 0;
+        out[n++] = (unsigned char)(hi * 16 + lo);
+        i++;
+    }
+    return n == 16;
+}
+
+static long floor_div(long a, long b)
+{
+    return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+
+#define EPOCH_DAY 719162L
+
+static double epoch_ms(const db_value_t *v)
+{
+    return ((double)(v->u.temporal.day - EPOCH_DAY) * 86400.0 + (double)v->u.temporal.second) * 1000.0 +
+           (double)floor_div(v->u.temporal.microsecond, 1000);
+}
+
+static int type_is(const char *types, size_t n, const char *name)
+{
+    return strlen(name) == n && !memcmp(types, name, n);
+}
+
+/* One partition key column's value as Cassandra serializes it. */
+static db_status_t serialize(db_t *db, const char *type, size_t tn, const db_value_t *v, unsigned char *buffer,
+                             const unsigned char **bytes, size_t *size, size_t offset)
+{
+    u64_t n;
+    *bytes = buffer;
+    if (type_is(type, tn, "int") || type_is(type, tn, "bigint") || type_is(type, tn, "counter") ||
+        type_is(type, tn, "smallint") || type_is(type, tn, "tinyint")) {
+        int width;
+        if (!integer64(v, &n)) return db_fail(db, DB_TYPE, offset, "cql_token: expected an integer");
+        width = type_is(type, tn, "int") ? 4 : type_is(type, tn, "smallint") ? 2 : type_is(type, tn, "tinyint") ? 1 : 8;
+        put_be(buffer, n, width);
+        *size = (size_t)width;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "text") || type_is(type, tn, "varchar") || type_is(type, tn, "ascii") ||
+        type_is(type, tn, "blob") || type_is(type, tn, "inet_text")) {
+        if (!db_is_string(v->type) || db_is_collection(v->type))
+            return db_fail(db, DB_TYPE, offset, "cql_token: expected a string");
+        *bytes = (const unsigned char *)v->u.basic.text.data;
+        *size = v->u.basic.text.size;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "uuid") || type_is(type, tn, "timeuuid")) {
+        if (v->type != DB_TEXT || !uuid_bytes(&v->u.basic.text, buffer))
+            return db_fail(db, DB_TYPE, offset, "cql_token: expected a UUID");
+        *size = 16;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "boolean")) {
+        if (v->type != DB_BOOLEAN) return db_fail(db, DB_TYPE, offset, "cql_token: expected a Boolean");
+        buffer[0] = (unsigned char)(v->u.basic.integer != 0);
+        *size = 1;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "double") || type_is(type, tn, "float")) {
+        unsigned char raw[8];
+        unsigned int one;
+        int i, little, width;
+        double d;
+        float f;
+        if (!db_is_numeric(v->type)) return db_fail(db, DB_TYPE, offset, "cql_token: expected a number");
+        d = db_to_double(v);
+        one = 1;
+        little = *(unsigned char *)&one == 1;
+        width = type_is(type, tn, "double") ? 8 : 4;
+        if (width == 8) memcpy(raw, &d, 8);
+        else {
+            f = (float)d;
+            memcpy(raw, &f, 4);
+        }
+        for (i = 0; i < width; i++) buffer[i] = raw[little ? width - 1 - i : i];
+        *size = (size_t)width;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "timestamp")) {
+        if (v->type != DB_TIMESTAMP && v->type != DB_TIMESTAMP_TZ)
+            return db_fail(db, DB_TYPE, offset, "cql_token: expected a timestamp");
+        put_be(buffer, from_double(epoch_ms(v)), 8);
+        *size = 8;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "date")) {
+        if (v->type != DB_DATE) return db_fail(db, DB_TYPE, offset, "cql_token: expected a date");
+        put_be(buffer, add64(from_double((double)(v->u.temporal.day - EPOCH_DAY)), u64(0, 0x80000000UL)), 4);
+        *size = 4;
+        return DB_OK;
+    }
+    if (type_is(type, tn, "time")) {
+        if (v->type != DB_TIME) return db_fail(db, DB_TYPE, offset, "cql_token: expected a time");
+        put_be(buffer, from_double(((double)v->u.temporal.second * 1000000.0 + (double)v->u.temporal.microsecond) *
+                                   1000.0), 8);
+        *size = 8;
+        return DB_OK;
+    }
+    return db_fail_state(db, "0A000", DB_UNSUPPORTED, offset, "cql_token: a partition key of this type");
+}
+
+static db_status_t token(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    unsigned char *key, buffer[16];
+    const unsigned char *bytes;
+    const char *types, *end, *comma;
+    size_t i, n, size, used, room;
+    db_status_t status;
+    u64_t h;
+    if (args[0].type != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "cql_token: expected the key's types");
+    n = ins->index - 1;
+    for (i = 1; i <= n; i++) if (args[i].type == DB_NULL) return DB_OK;
+    room = 0;
+    for (i = 1; i <= n; i++) room += 3 + (db_is_string(args[i].type) ? args[i].u.basic.text.size : 16);
+    key = (unsigned char *)db_alloc(s->db, room + 1);
+    if (!key) return db_alloc_error(s->db);
+    types = args[0].u.basic.text.data;
+    end = types + args[0].u.basic.text.size;
+    used = size = 0;
+    bytes = NULL;
+    status = DB_OK;
+    for (i = 1; i <= n && status == DB_OK; i++) {
+        comma = (const char *)memchr(types, ',', (size_t)(end - types));
+        if (!comma) comma = end;
+        status = serialize(s->db, types, (size_t)(comma - types), &args[i], buffer, &bytes, &size, ins->offset);
+        if (status != DB_OK) break;
+        if (n == 1) {
+            memcpy(key, bytes, size);
+            used = size;
+        } else {
+            if (size > 65535) {
+                status = db_fail(s->db, DB_RANGE, ins->offset, "cql_token: a key component exceeds 65535 bytes");
+                break;
+            }
+            key[used++] = (unsigned char)(size >> 8);
+            key[used++] = (unsigned char)(size & 255);
+            memcpy(key + used, bytes, size);
+            used += size;
+            key[used++] = 0;
+        }
+        types = comma < end ? comma + 1 : end;
+    }
+    if (status == DB_OK) {
+        h = murmur3(key, used);
+        /* Long.MIN_VALUE is no token: Cassandra takes Long.MAX_VALUE. */
+        if (h.hi == 0x80000000UL && h.lo == 0) h = u64(0x7FFFFFFFUL, M32);
+        bigint_value(h, out);
+    }
+    db_free(s->db, key);
+    return status;
+}
+
+/* ---- time-based UUIDs ------------------------------------------------- */
+
+/* 100-nanosecond intervals from 1582-10-15 to 1970-01-01. */
+#define GREGORIAN_HI 0x01B21DD2UL
+#define GREGORIAN_LO 0x13814000UL
+
+static u64_t ticks_of_ms(double ms)
+{
+    return add64(mul64(from_double(ms), u64(0, 10000)), u64(GREGORIAN_HI, GREGORIAN_LO));
+}
+
+static void format_uuid(u64_t ticks, const unsigned char *rest, char *out)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned char b[16];
+    size_t i, k;
+    /* time_low, time_mid, version 1 and time_high. */
+    put_be(b, u64(0, ticks.lo), 4);
+    b[4] = (unsigned char)((ticks.hi >> 8) & 255UL);
+    b[5] = (unsigned char)(ticks.hi & 255UL);
+    b[6] = (unsigned char)(0x10 | ((ticks.hi >> 24) & 0x0F));
+    b[7] = (unsigned char)((ticks.hi >> 16) & 255UL);
+    memcpy(b + 8, rest, 8);
+    for (i = 0, k = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[k++] = '-';
+        out[k++] = hex[b[i] >> 4];
+        out[k++] = hex[b[i] & 15];
+    }
+    out[36] = '\0';
+}
+
+static db_status_t text_result(db_stmt_t *s, const char *text, size_t n, db_value_t *out)
+{
+    char *copy;
+    copy = (char *)db_text_alloc(s, n + 1);
+    if (!copy) return db_alloc_error(s->db);
+    memcpy(copy, text, n);
+    copy[n] = '\0';
+    out->type = DB_TEXT;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = n;
+    return DB_OK;
+}
+
+static db_status_t timeuuid(db_stmt_t *s, db_value_t *out)
+{
+    db_t *db;
+    struct timeval now;
+    u64_t ticks, last;
+    char text[40];
+    db = s->db;
+    if (!db->cql_uuid_ready) {
+        /* A random clock sequence and node, the node marked multicast
+         * as RFC 9562 has random nodes. */
+        char random[37];
+        size_t i, k;
+        db_uuid_format(db, random);
+        for (i = 0, k = 0; i < 36 && k < 8; i++) {
+            if (random[i] == '-' || hex_digit((unsigned char)random[i]) < 0) continue;
+            db->cql_uuid_rest[k] = (unsigned char)(hex_digit((unsigned char)random[i]) * 16 +
+                                                    hex_digit((unsigned char)random[i + 1]));
+            k++;
+            i++;
+        }
+        db->cql_uuid_rest[0] = (unsigned char)(0x80 | (db->cql_uuid_rest[0] & 0x3F));
+        db->cql_uuid_rest[2] |= 0x01;
+        db->cql_uuid_ready = 1;
+    }
+    if (gettimeofday(&now, NULL)) return db_fail(db, DB_RANGE, 0, "could not read the clock");
+    ticks = add64(add64(mul64(from_double((double)now.tv_sec), u64(0, 10000000UL)),
+                        mul64(u64(0, (unsigned long)now.tv_usec), u64(0, 10))),
+                  u64(GREGORIAN_HI, GREGORIAN_LO));
+    last = u64(db->cql_ticks_hi, db->cql_ticks_lo);
+    /* Increasing even when the clock is not. */
+    if (ticks.hi < last.hi || (ticks.hi == last.hi && ticks.lo <= last.lo)) ticks = add64(last, u64(0, 1));
+    db->cql_ticks_hi = ticks.hi;
+    db->cql_ticks_lo = ticks.lo;
+    format_uuid(ticks, db->cql_uuid_rest, text);
+    return text_result(s, text, 36, out);
+}
+
+/* A version 1 UUID's timestamp (its 60 bits) and its other eight bytes. */
+static int v1_parts(const db_value_t *v, u64_t *ticks, unsigned char *rest)
+{
+    unsigned char b[16];
+    if (v->type != DB_TEXT || !uuid_bytes(&v->u.basic.text, b) || (b[6] >> 4) != 1) return 0;
+    *ticks = u64(((unsigned long)(b[6] & 0x0F) << 24) | ((unsigned long)b[7] << 16) | ((unsigned long)b[4] << 8) | b[5],
+                 ((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) | b[3]);
+    memcpy(rest, b + 8, 8);
+    return 1;
+}
+
+/* The millisecond of a tick count since 1582, from 1970. */
+static double ms_of_ticks(u64_t ticks)
+{
+    u64_t since;
+    since = add64(ticks, add64(u64(~GREGORIAN_HI & M32, ~GREGORIAN_LO & M32), u64(0, 1)));
+    if (since.hi & 0x80000000UL) {
+        u64_t back;
+        back = add64(u64(~since.hi & M32, ~since.lo & M32), u64(0, 1));
+        return -((double)back.hi * 4294967296.0 + (double)back.lo) / 10000.0;
+    }
+    return ((double)since.hi * 4294967296.0 + (double)since.lo) / 10000.0;
+}
+
+static db_status_t uuid_timestamp(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *v, db_value_t *out)
+{
+    u64_t ticks;
+    unsigned char rest[8];
+    double ms, day, in_day;
+    if (!v1_parts(v, &ticks, rest)) return db_fail(s->db, DB_TYPE, ins->offset, "expected a version 1 UUID");
+    ms = floor(ms_of_ticks(ticks));
+    day = floor(ms / 86400000.0);
+    in_day = ms - day * 86400000.0;
+    db_value_clear(out);
+    out->type = DB_TIMESTAMP_TZ;
+    out->u.temporal.day = (long)day + EPOCH_DAY;
+    out->u.temporal.second = (long)(in_day / 1000.0);
+    out->u.temporal.microsecond = ((long)in_day % 1000L) * 1000L;
+    return DB_OK;
+}
+
+static db_status_t uuid_order(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *v, db_value_t *out)
+{
+    static const char hex[] = "0123456789abcdef";
+    u64_t ticks;
+    unsigned char rest[8];
+    char text[32];
+    int i;
+    if (!v1_parts(v, &ticks, rest)) {
+        if (v->type == DB_TEXT) return text_result(s, v->u.basic.text.data, v->u.basic.text.size, out);
+        return db_fail(s->db, DB_TYPE, ins->offset, "expected a UUID");
+    }
+    /* Fifteen digits of the time, then the rest as signed bytes compare. */
+    for (i = 0; i < 15; i++) {
+        int shift;
+        shift = 4 * (14 - i);
+        text[i] = hex[(shift >= 32 ? ticks.hi >> (shift - 32) : ticks.lo >> shift) & 15];
+    }
+    for (i = 0; i < 8; i++) {
+        text[15 + 2 * i] = hex[(rest[i] ^ 0x80) >> 4];
+        text[16 + 2 * i] = hex[(rest[i] ^ 0x80) & 15];
+    }
+    return text_result(s, text, 31, out);
+}
+
+static db_status_t bound_timeuuid(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *v, int last,
+                                  db_value_t *out)
+{
+    static const unsigned char low[8] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+    static const unsigned char high[8] = {0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f};
+    u64_t ticks;
+    char text[40];
+    if (v->type != DB_TIMESTAMP && v->type != DB_TIMESTAMP_TZ)
+        return db_fail(s->db, DB_TYPE, ins->offset, "expected a timestamp");
+    ticks = ticks_of_ms(epoch_ms(v));
+    if (last) ticks = add64(ticks, u64(0, 9999));
+    format_uuid(ticks, last ? high : low, text);
+    return text_result(s, text, 36, out);
+}
+
+/* ---- lists and sets ----------------------------------------------------- */
+
+static db_status_t finish_collection(db_stmt_t *s, const db_instruction_t *ins, int type, db_value_t *elements,
+                                     size_t count, db_value_t *out)
+{
+    if (!count) {
+        db_value_clear(out);
+        return DB_OK;
+    }
+    return db_collection_build(s, ins->offset, type, elements, count, out);
+}
+
+static int compare_values(const void *a, const void *b)
+{
+    return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
+}
+
+static db_status_t collection_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_t *db;
+    db_value_t *a, *b, *all;
+    size_t na, nb, n, i, k;
+    int code, type;
+    db_status_t status;
+    db = s->db;
+    code = (int)ins->value.u.basic.integer;
+    type = ins->result_type;
+    a = b = all = NULL;
+    na = nb = 0;
+    status = db_collection_unpack(db, &args[0], &a, &na);
+    if (status == DB_OK && (code == CQLF_ADD || code == CQLF_REMOVE))
+        status = db_collection_unpack(db, &args[1], &b, &nb);
+    if (status != DB_OK) goto done;
+    all = (db_value_t *)db_alloc(db, (na + nb + 1) * sizeof(*all));
+    if (!all) { status = db_alloc_error(db); goto done; }
+    n = 0;
+    if (code == CQLF_ADD) {
+        const char *mode;
+        mode = args[2].type == DB_TEXT && args[2].u.basic.text.size ? args[2].u.basic.text.data : "a";
+        if (*mode == 'p') {
+            for (i = 0; i < nb; i++) all[n++] = b[i];
+            for (i = 0; i < na; i++) all[n++] = a[i];
+        } else {
+            for (i = 0; i < na; i++) all[n++] = a[i];
+            for (i = 0; i < nb; i++) all[n++] = b[i];
+        }
+        if (*mode == 's' && n > 1) {
+            qsort(all, n, sizeof(*all), compare_values);
+            for (i = 1, k = 1; i < n; i++)
+                if (db_compare_values(&all[i], &all[k - 1])) all[k++] = all[i];
+            n = k;
+        }
+    } else if (code == CQLF_REMOVE) {
+        for (i = 0; i < na; i++) {
+            for (k = 0; k < nb && db_compare_values(&a[i], &b[k]); k++) {}
+            if (k == nb) all[n++] = a[i];
+        }
+    } else {
+        long at;
+        at = args[1].type == DB_INTEGER ? args[1].u.basic.integer : 0;
+        if (args[1].type != DB_INTEGER) {
+            status = db_fail(db, DB_TYPE, ins->offset, "a list index is an integer");
+            goto done;
+        }
+        if (args[0].type == DB_NULL) {
+            status = db_fail(db, DB_RANGE, ins->offset, code == CQLF_LIST_SET ?
+                             "attempted to set an element on a list which is null" :
+                             "attempted to delete an element from a list which is null");
+            goto done;
+        }
+        if (at < 0 || (unsigned long)at >= (unsigned long)na) {
+            char message[96];
+            sprintf(message, "list index %ld out of bound, list has size %lu", at, (unsigned long)na);
+            status = db_fail(db, DB_RANGE, ins->offset, message);
+            goto done;
+        }
+        for (i = 0; i < na; i++) {
+            if (i != (size_t)at) all[n++] = a[i];
+            else if (code == CQLF_LIST_SET && args[2].type != DB_NULL) all[n++] = args[2];
+        }
+    }
+    status = finish_collection(s, ins, type, all, n, out);
+done:
+    db_free(db, a);
+    db_free(db, b);
+    db_free(db, all);
+    return status;
+}
+
+/* ---- maps: JSON objects with sorted keys -------------------------------- */
+
+typedef struct entry {
+    char *key;                     /* Decoded, owned. */
+    size_t key_size;
+    const char *value;             /* Raw JSON, borrowed. */
+    size_t value_size;
+    char *owned;                   /* A value made here, or NULL. */
+    size_t order;
+} entry_t;
+
+typedef struct entries {
+    db_t *db;
+    entry_t *items;
+    size_t count, capacity;
+    int numeric;
+} entries_t;
+
+static void entries_free(entries_t *e)
+{
+    size_t i;
+    for (i = 0; i < e->count; i++) {
+        db_free(e->db, e->items[i].key);
+        db_free(e->db, e->items[i].owned);
+    }
+    db_free(e->db, e->items);
+    e->items = NULL;
+    e->count = e->capacity = 0;
+}
+
+static db_status_t entries_add(entries_t *e, char *key, size_t key_size, const char *value, size_t value_size,
+                               char *owned)
+{
+    if (e->count == e->capacity) {
+        entry_t *grown;
+        size_t room;
+        room = e->capacity ? e->capacity * 2 : 8;
+        grown = (entry_t *)db_alloc(e->db, room * sizeof(*grown));
+        if (!grown) {
+            db_free(e->db, key);
+            db_free(e->db, owned);
+            return db_alloc_error(e->db);
+        }
+        if (e->count) memcpy(grown, e->items, e->count * sizeof(*grown));
+        db_free(e->db, e->items);
+        e->items = grown;
+        e->capacity = room;
+    }
+    e->items[e->count].key = key;
+    e->items[e->count].key_size = key_size;
+    e->items[e->count].value = value;
+    e->items[e->count].value_size = value_size;
+    e->items[e->count].owned = owned;
+    e->items[e->count].order = e->count;
+    e->count++;
+    return DB_OK;
+}
+
+static size_t skip_space(const char *t, size_t at, size_t n)
+{
+    while (at < n && (t[at] == ' ' || t[at] == '\t' || t[at] == '\n' || t[at] == '\r')) at++;
+    return at;
+}
+
+static void put_utf8(char *out, size_t *n, unsigned long c)
+{
+    if (c < 0x80) out[(*n)++] = (char)c;
+    else if (c < 0x800) {
+        out[(*n)++] = (char)(0xC0 | (c >> 6));
+        out[(*n)++] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        out[(*n)++] = (char)(0xE0 | (c >> 12));
+        out[(*n)++] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[(*n)++] = (char)(0x80 | (c & 0x3F));
+    } else {
+        out[(*n)++] = (char)(0xF0 | (c >> 18));
+        out[(*n)++] = (char)(0x80 | ((c >> 12) & 0x3F));
+        out[(*n)++] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[(*n)++] = (char)(0x80 | (c & 0x3F));
+    }
+}
+
+static int hex4(const char *t, size_t at, size_t n, unsigned long *out)
+{
+    size_t i;
+    int d;
+    if (at + 4 > n) return 0;
+    *out = 0;
+    for (i = 0; i < 4; i++) {
+        d = hex_digit((unsigned char)t[at + i]);
+        if (d < 0) return 0;
+        *out = *out * 16 + (unsigned long)d;
+    }
+    return 1;
+}
+
+/* A JSON string at t[*at] ('"' there), decoded into a new buffer. */
+static int read_string(db_t *db, const char *t, size_t *at, size_t n, char **out, size_t *size)
+{
+    size_t i, k;
+    char *s;
+    i = *at + 1;
+    s = (char *)db_alloc(db, n - *at + 1);
+    if (!s) return -1;
+    k = 0;
+    while (i < n && t[i] != '"') {
+        if ((unsigned char)t[i] < 0x20) break;
+        if (t[i] != '\\') { s[k++] = t[i++]; continue; }
+        if (++i >= n) break;
+        switch (t[i]) {
+        case '"': case '\\': case '/': s[k++] = t[i]; break;
+        case 'b': s[k++] = '\b'; break;
+        case 'f': s[k++] = '\f'; break;
+        case 'n': s[k++] = '\n'; break;
+        case 'r': s[k++] = '\r'; break;
+        case 't': s[k++] = '\t'; break;
+        case 'u': {
+            unsigned long c, low;
+            if (!hex4(t, i + 1, n, &c)) goto bad;
+            i += 4;
+            if (c >= 0xD800 && c < 0xDC00) {
+                if (i + 6 >= n || t[i + 1] != '\\' || t[i + 2] != 'u' || !hex4(t, i + 3, n, &low) ||
+                    low < 0xDC00 || low > 0xDFFF) goto bad;
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                i += 6;
+            } else if (c >= 0xDC00 && c < 0xE000) goto bad;
+            put_utf8(s, &k, c);
+            break;
+        }
+        default: goto bad;
+        }
+        i++;
+    }
+    if (i >= n) goto bad;
+    *at = i + 1;
+    s[k] = '\0';
+    *out = s;
+    *size = k;
+    return 1;
+bad:
+    db_free(db, s);
+    return 0;
+}
+
+/* Past one JSON value at t[at]; 0 when there is none. */
+static size_t skip_value(const char *t, size_t at, size_t n, int depth)
+{
+    if (at >= n || depth > 64) return 0;
+    if (t[at] == '"') {
+        for (at++; at < n && t[at] != '"'; at++)
+            if (t[at] == '\\') at++;
+        return at < n ? at + 1 : 0;
+    }
+    if (t[at] == '{' || t[at] == '[') {
+        char close;
+        close = t[at] == '{' ? '}' : ']';
+        at = skip_space(t, at + 1, n);
+        if (at < n && t[at] == close) return at + 1;
+        for (;;) {
+            if (close == '}') {
+                at = skip_value(t, at, n, depth + 1);
+                if (!at || t[at - 1] != '"') return 0;
+                at = skip_space(t, at, n);
+                if (at >= n || t[at] != ':') return 0;
+                at = skip_space(t, at + 1, n);
+            }
+            at = skip_value(t, at, n, depth + 1);
+            if (!at) return 0;
+            at = skip_space(t, at, n);
+            if (at < n && t[at] == ',') { at = skip_space(t, at + 1, n); continue; }
+            return at < n && t[at] == close ? at + 1 : 0;
+        }
+    }
+    if (n - at >= 4 && (!memcmp(t + at, "true", 4) || !memcmp(t + at, "null", 4))) return at + 4;
+    if (n - at >= 5 && !memcmp(t + at, "false", 5)) return at + 5;
+    if (t[at] == '-' || (t[at] >= '0' && t[at] <= '9')) {
+        size_t start;
+        start = at;
+        if (t[at] == '-') at++;
+        while (at < n && ((t[at] >= '0' && t[at] <= '9') || t[at] == '.' || t[at] == 'e' || t[at] == 'E' ||
+                          t[at] == '+' || t[at] == '-')) at++;
+        return at > start + (t[start] == '-') ? at : 0;
+    }
+    return 0;
+}
+
+static db_status_t read_object(entries_t *e, const db_text_t *text, size_t offset)
+{
+    const char *t;
+    size_t n, at, end;
+    char *key;
+    size_t key_size;
+    int got;
+    t = text->data;
+    n = text->size;
+    at = skip_space(t, 0, n);
+    if (at >= n || t[at] != '{') goto bad;
+    at = skip_space(t, at + 1, n);
+    if (at < n && t[at] == '}') return skip_space(t, at + 1, n) == n ? DB_OK : db_fail(e->db, DB_TYPE, offset,
+                                                                                         "a map is a JSON object");
+    for (;;) {
+        if (at >= n || t[at] != '"') goto bad;
+        got = read_string(e->db, t, &at, n, &key, &key_size);
+        if (got < 0) return db_alloc_error(e->db);
+        if (!got) goto bad;
+        at = skip_space(t, at, n);
+        if (at >= n || t[at] != ':') { db_free(e->db, key); goto bad; }
+        at = skip_space(t, at + 1, n);
+        end = skip_value(t, at, n, 0);
+        if (!end) { db_free(e->db, key); goto bad; }
+        {
+            db_status_t status;
+            status = entries_add(e, key, key_size, t + at, end - at, NULL);
+            if (status != DB_OK) return status;
+        }
+        at = skip_space(t, end, n);
+        if (at < n && t[at] == ',') { at = skip_space(t, at + 1, n); continue; }
+        if (at < n && t[at] == '}' && skip_space(t, at + 1, n) == n) return DB_OK;
+        goto bad;
+    }
+bad:
+    return db_fail_state(e->db, "22032", DB_TYPE, offset, "a map is a JSON object");
+}
+
+static int integer_text(const char *k, size_t n)
+{
+    size_t i;
+    i = n && k[0] == '-' ? 1 : 0;
+    if (i == n) return 0;
+    for (; i < n; i++) if (k[i] < '0' || k[i] > '9') return 0;
+    return 1;
+}
+
+static int compare_keys(const entry_t *a, const entry_t *b, int numeric)
+{
+    size_t n;
+    int c;
+    if (numeric) {
+        if (integer_text(a->key, a->key_size) && integer_text(b->key, b->key_size)) {
+            int na, nb;
+            const char *x, *y;
+            size_t lx, ly;
+            na = a->key[0] == '-';
+            nb = b->key[0] == '-';
+            if (na != nb) return na ? -1 : 1;
+            x = a->key + na;
+            y = b->key + nb;
+            lx = a->key_size - (size_t)na;
+            ly = b->key_size - (size_t)nb;
+            while (lx > 1 && *x == '0') { x++; lx--; }
+            while (ly > 1 && *y == '0') { y++; ly--; }
+            c = lx != ly ? (lx < ly ? -1 : 1) : memcmp(x, y, lx);
+            return na ? -c : c;
+        } else {
+            double x, y;
+            x = strtod(a->key, NULL);
+            y = strtod(b->key, NULL);
+            if (x != y) return x < y ? -1 : 1;
+        }
+    }
+    n = a->key_size < b->key_size ? a->key_size : b->key_size;
+    c = memcmp(a->key, b->key, n);
+    if (c) return c;
+    return a->key_size < b->key_size ? -1 : a->key_size > b->key_size;
+}
+
+/* Insertion sort, stable: maps are small. */
+static void sort_entries(entries_t *e)
+{
+    size_t i, j;
+    entry_t item;
+    for (i = 1; i < e->count; i++) {
+        item = e->items[i];
+        for (j = i; j > 0 && compare_keys(&e->items[j - 1], &item, e->numeric) > 0; j--) e->items[j] = e->items[j - 1];
+        e->items[j] = item;
+    }
+}
+
+static void put_json_string(db_sql_text_t *b, const char *s, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i;
+    db_sql_add(b, "\"", 1);
+    for (i = 0; i < n; i++) {
+        unsigned char c;
+        c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            db_sql_add(b, "\\", 1);
+            db_sql_add(b, s + i, 1);
+        } else if (c < 0x20) {
+            char esc[7];
+            esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+            esc[4] = hex[c >> 4]; esc[5] = hex[c & 15]; esc[6] = '\0';
+            db_sql_add(b, esc, 6);
+        } else db_sql_add(b, s + i, 1);
+    }
+    db_sql_add(b, "\"", 1);
+}
+
+/* The entries, the last of equal keys kept, as a JSON object; NULL when none. */
+static db_status_t write_object(db_stmt_t *s, entries_t *e, db_value_t *out)
+{
+    db_sql_text_t b;
+    size_t i, k;
+    db_status_t status;
+    sort_entries(e);
+    for (i = 0, k = 0; i < e->count; i++) {
+        if (k && !compare_keys(&e->items[k - 1], &e->items[i], e->numeric)) {
+            db_free(e->db, e->items[k - 1].key);
+            db_free(e->db, e->items[k - 1].owned);
+            e->items[k - 1] = e->items[i];
+        } else e->items[k++] = e->items[i];
+    }
+    e->count = k;
+    for (i = 0, k = 0; i < e->count; i++) {
+        /* A NULL value takes its key out. */
+        if (e->items[i].value_size == 4 && !memcmp(e->items[i].value, "null", 4)) {
+            db_free(e->db, e->items[i].key);
+            db_free(e->db, e->items[i].owned);
+        } else e->items[k++] = e->items[i];
+    }
+    e->count = k;
+    db_value_clear(out);
+    if (!e->count) return DB_OK;
+    memset(&b, 0, sizeof(b));
+    b.db = e->db;
+    db_sql_add(&b, "{", 1);
+    for (i = 0; i < e->count; i++) {
+        if (i) db_sql_add(&b, ",", 1);
+        put_json_string(&b, e->items[i].key, e->items[i].key_size);
+        db_sql_add(&b, ":", 1);
+        db_sql_add(&b, e->items[i].value, e->items[i].value_size);
+    }
+    db_sql_add(&b, "}", 1);
+    status = b.failed ? db_alloc_error(e->db) : text_result(s, b.data, b.size, out);
+    db_free(e->db, b.data);
+    return status;
+}
+
+/* A value as a map key's text: strings as they are, others as printed. */
+static db_status_t key_text(db_t *db, const db_value_t *v, size_t offset, char **out, size_t *size)
+{
+    char buffer[96];
+    const char *text;
+    size_t n;
+    if (v->type == DB_TEXT) {
+        text = v->u.basic.text.data;
+        n = v->u.basic.text.size;
+    } else if (v->type == DB_INTEGER) {
+        sprintf(buffer, "%ld", v->u.basic.integer);
+        text = buffer;
+        n = strlen(buffer);
+    } else if (db_is_wide(v->type)) {
+        n = db_format_number(v, buffer);
+        text = buffer;
+    } else if (v->type == DB_DOUBLE) {
+        n = db_format_double(v->u.real, buffer);
+        text = buffer;
+    } else if (v->type == DB_BOOLEAN) {
+        text = v->u.basic.integer ? "true" : "false";
+        n = strlen(text);
+    } else if (v->type == DB_DATE || v->type == DB_TIME || v->type == DB_TIMESTAMP || db_has_zone(v->type)) {
+        n = db_format_temporal(v, buffer);
+        text = buffer;
+    } else return db_fail(db, DB_TYPE, offset, "a map key of this type");
+    *out = db_copy(db, text, n);
+    if (!*out) return db_alloc_error(db);
+    *size = n;
+    return DB_OK;
+}
+
+/* A value as JSON text, owned. */
+static db_status_t json_text(db_t *db, const db_value_t *v, size_t offset, char **out, size_t *size)
+{
+    db_sql_text_t b;
+    char buffer[96];
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    if (v->type == DB_NULL) db_sql_put(&b, "null");
+    else if (v->type == DB_TEXT) put_json_string(&b, v->u.basic.text.data, v->u.basic.text.size);
+    else if (v->type == DB_INTEGER) {
+        sprintf(buffer, "%ld", v->u.basic.integer);
+        db_sql_put(&b, buffer);
+    } else if (db_is_wide(v->type)) db_sql_add(&b, buffer, db_format_number(v, buffer));
+    else if (v->type == DB_DOUBLE) db_sql_add(&b, buffer, db_format_double(v->u.real, buffer));
+    else if (v->type == DB_BOOLEAN) db_sql_put(&b, v->u.basic.integer ? "true" : "false");
+    else if (v->type == DB_DATE || v->type == DB_TIME || v->type == DB_TIMESTAMP || db_has_zone(v->type))
+        put_json_string(&b, buffer, db_format_temporal(v, buffer));
+    else if (v->type == DB_BINARY) {
+        static const char hex[] = "0123456789abcdef";
+        size_t i;
+        db_sql_put(&b, "\"0x");
+        for (i = 0; i < v->u.basic.text.size; i++) {
+            char pair[2];
+            pair[0] = hex[(unsigned char)v->u.basic.text.data[i] >> 4];
+            pair[1] = hex[(unsigned char)v->u.basic.text.data[i] & 15];
+            db_sql_add(&b, pair, 2);
+        }
+        db_sql_put(&b, "\"");
+    } else return db_fail(db, DB_TYPE, offset, "a map value of this type");
+    if (b.failed) return db_alloc_error(db);
+    *out = b.data;
+    *size = b.size;
+    return DB_OK;
+}
+
+static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    entries_t e;
+    db_status_t status;
+    int code;
+    size_t last;
+    code = (int)ins->value.u.basic.integer;
+    memset(&e, 0, sizeof(e));
+    e.db = s->db;
+    last = ins->index - 1;
+    e.numeric = args[last].type != DB_NULL && (args[last].type == DB_BOOLEAN || args[last].type == DB_INTEGER) &&
+                args[last].u.basic.integer != 0;
+    status = DB_OK;
+    if (args[0].type == DB_TEXT) status = read_object(&e, &args[0].u.basic.text, ins->offset);
+    else if (args[0].type != DB_NULL) status = db_fail(s->db, DB_TYPE, ins->offset, "a map is a JSON object");
+    if (status == DB_OK && code == CQLF_MAP_PUT) {
+        char *key, *value;
+        size_t key_size, value_size;
+        key = value = NULL;
+        key_size = value_size = 0;
+        if (args[1].type == DB_NULL) status = db_fail(s->db, DB_TYPE, ins->offset, "a map key cannot be null");
+        else {
+            status = key_text(s->db, &args[1], ins->offset, &key, &key_size);
+            if (status == DB_OK) {
+                status = json_text(s->db, &args[2], ins->offset, &value, &value_size);
+                if (status != DB_OK) db_free(s->db, key);
+                else status = entries_add(&e, key, key_size, value, value_size, value);
+            }
+        }
+    } else if (status == DB_OK && code == CQLF_MAP_MERGE && args[1].type != DB_NULL) {
+        if (args[1].type != DB_TEXT) status = db_fail(s->db, DB_TYPE, ins->offset, "a map is a JSON object");
+        else status = read_object(&e, &args[1].u.basic.text, ins->offset);
+    } else if (status == DB_OK && code == CQLF_MAP_REMOVE && args[1].type != DB_NULL) {
+        /* The keys: a collection's elements, or a JSON array's. */
+        entries_t gone;
+        size_t i, k;
+        memset(&gone, 0, sizeof(gone));
+        gone.db = s->db;
+        gone.numeric = e.numeric;
+        if (db_is_collection(args[1].type)) {
+            db_value_t *items;
+            size_t n;
+            status = db_collection_unpack(s->db, &args[1], &items, &n);
+            for (i = 0; status == DB_OK && i < n; i++) {
+                char *key;
+                size_t key_size;
+                if (items[i].type == DB_NULL) continue;
+                status = key_text(s->db, &items[i], ins->offset, &key, &key_size);
+                if (status == DB_OK) status = entries_add(&gone, key, key_size, "", 0, NULL);
+            }
+            db_free(s->db, items);
+        } else if (args[1].type == DB_TEXT) {
+            const char *t;
+            size_t n, at, end;
+            t = args[1].u.basic.text.data;
+            n = args[1].u.basic.text.size;
+            at = skip_space(t, 0, n);
+            if (at >= n || t[at] != '[') status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
+            else at = skip_space(t, at + 1, n);
+            while (status == DB_OK && at < n && t[at] != ']') {
+                char *key;
+                size_t key_size;
+                int got;
+                key = NULL;
+                key_size = 0;
+                end = at;
+                if (t[at] == '"') {
+                    got = read_string(s->db, t, &at, n, &key, &key_size);
+                    if (got < 0) status = db_alloc_error(s->db);
+                    else if (!got) status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
+                    end = at;
+                } else {
+                    end = skip_value(t, at, n, 0);
+                    if (!end) status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
+                    else {
+                        key = db_copy(s->db, t + at, end - at);
+                        key_size = end - at;
+                        if (!key) status = db_alloc_error(s->db);
+                    }
+                }
+                if (status == DB_OK) status = entries_add(&gone, key, key_size, "", 0, NULL);
+                at = skip_space(t, end, n);
+                if (at < n && t[at] == ',') at = skip_space(t, at + 1, n);
+            }
+        } else status = db_fail(s->db, DB_TYPE, ins->offset, "expected the keys to take out");
+        for (i = 0; status == DB_OK && i < e.count; i++)
+            for (k = 0; k < gone.count; k++)
+                if (!compare_keys(&e.items[i], &gone.items[k], e.numeric)) {
+                    e.items[i].value = "null";
+                    e.items[i].value_size = 4;
+                    break;
+                }
+        entries_free(&gone);
+    }
+    if (status == DB_OK) status = write_object(s, &e, out);
+    entries_free(&e);
+    return status;
+}
+
+db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    int code;
+    code = (int)ins->value.u.basic.integer;
+    db_value_clear(out);
+    switch (code) {
+    case CQLF_TOKEN: return token(s, ins, args, out);
+    case CQLF_TIMEUUID: return timeuuid(s, out);
+    case CQLF_ADD: case CQLF_REMOVE: case CQLF_LIST_SET: case CQLF_LIST_DELETE:
+        return collection_op(s, ins, args, out);
+    case CQLF_MAP: case CQLF_MAP_PUT: case CQLF_MAP_MERGE: case CQLF_MAP_REMOVE:
+        return map_op(s, ins, args, out);
+    default:
+        break;
+    }
+    if (args[0].type == DB_NULL) return DB_OK;
+    switch (code) {
+    case CQLF_UUID_TIMESTAMP: return uuid_timestamp(s, ins, &args[0], out);
+    case CQLF_UUID_ORDER: return uuid_order(s, ins, &args[0], out);
+    case CQLF_MIN_TIMEUUID: return bound_timeuuid(s, ins, &args[0], 0, out);
+    default: return bound_timeuuid(s, ins, &args[0], 1, out);
+    }
+}

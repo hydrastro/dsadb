@@ -763,6 +763,20 @@ table read a column copy of it, and how hard the engine keeps that copy
 current. [Storage policies](performance.md#storage-policies) has the
 details and `dsadb_storage` shows each table's policy.
 
+A table's key layout is the wide-column view of its primary key: which
+first columns form the partition key, and which of the rest (its
+clustering columns) descend. [CQL](cql.md) reads it, and dumps keep it:
+
+```sql
+CREATE TABLE readings (sensor INTEGER, day DATE, at TIMESTAMP, v DOUBLE PRECISION, PRIMARY KEY (sensor, day, at))
+  WITH (partition_key = '(sensor, day)', clustering_order = '(at DESC)');
+```
+
+The lists name the primary key's columns in order, the clustering ones
+with an optional `ASC` or `DESC`; both are set when the table is created.
+Without them the partition key is the first key column and clustering
+columns ascend.
+
 ## Changing columns
 
 ```sql
@@ -2322,9 +2336,10 @@ rows give NULL. `information_schema.columns` reports `ARRAY` or
 `information_schema.element_types` describes the elements of each
 collection column and domain. The C API binds collections with
 `db_bind_collection` and reads them with `db_collection_size` and
-`db_collection_next`; the Python module binds a list as an array and a
-`collections.Counter` as a multiset, and returns lists (a multiset's
-sorted, NULLs first); the CLI prints `ARRAY[...]` literals. Not done: a
+`db_collection_next`; the Python module binds a list as an array, a
+`collections.Counter`, a `set` or a `frozenset` as a multiset (and a
+`dict` as its JSON text), and returns lists (a multiset's sorted, NULLs
+first); the CLI prints `ARRAY[...]` literals. Not done: a
 collection of collections, and `UNNEST(?)` needs a CAST to type its
 parameter.
 
@@ -2458,6 +2473,26 @@ DO ... END FOR`, `LEAVE label`, `ITERATE label`, `OPEN`, `FETCH [NEXT]
 DIAGNOSTICS` with ROW_COUNT and NUMBER, or `CONDITION 1` with
 RETURNED_SQLSTATE, MESSAGE_TEXT, MESSAGE_LENGTH, CLASS_ORIGIN and
 SUBCLASS_ORIGIN.
+
+A compound statement also runs as a statement of its own, once, as a
+procedure without a name or parameters would (DB2's dynamic compound
+statement, PostgreSQL's `DO`); its names resolve in the session's
+schema, and as one statement it is atomic:
+
+```sql
+BEGIN ATOMIC
+  DECLARE n INTEGER DEFAULT 0;
+  WHILE n < 3 DO
+    SET n = n + 1;
+    INSERT INTO log VALUES (n, 'step');
+  END WHILE;
+END;
+```
+
+The shell and the server keep its semicolons, as they do a procedure's
+(CQL's `BEGIN BATCH ... APPLY BATCH` runs as one; see [CQL](cql.md)).
+Schema statements and `COMMENT ON` may appear in compound statements of
+procedures and blocks.
 
 A name that no column binds is a variable or parameter, the innermost
 first: a column of a table hides a variable of its name, and `label.v`

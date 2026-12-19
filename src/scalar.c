@@ -315,6 +315,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = db_advisory_type((int)ins->value.u.basic.integer);
         return DB_OK;
     }
+    if (op == OP_CQL)
+        return db_cql_function_type(s->db, (int)ins->value.u.basic.integer, args, ins->index, ins->offset, out);
     if (op == OP_CURRENT_SETTING) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -1333,6 +1335,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     }
     if (op == OP_PG_CATALOG && ins->index && args[0].type != DB_NULL)
         return db_pg_function_call(stmt, ins, args, out);   /* format_type(oid, NULL) has a value. */
+    if (op == OP_CQL) return db_cql_function_call(stmt, ins, args, out);   /* NULLs mean empty collections. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);

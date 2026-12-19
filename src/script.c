@@ -10,6 +10,23 @@ void script_block_word(script_block_t *b)
     b->word[b->length < sizeof(b->word) ? b->length : sizeof(b->word) - 1] = '\0';
     w = b->word;
     if (b->length && b->length < sizeof(b->word)) {
+        if (!b->words) b->begin = !strcmp(w, "begin");
+        else if (b->begin && b->words < 3) {
+            /* BEGIN [NOT] ATOMIC opens a block the BEGIN already began;
+             * BEGIN [UNLOGGED | LOGGED | COUNTER] BATCH a CQL batch. */
+            if (!strcmp(w, "atomic") && (b->words == 1 || b->begin == 2)) {
+                b->routine = 1;
+                b->depth = 1;
+            } else if (!strcmp(w, "batch") && (b->words == 1 || b->begin == 3)) b->batch = 1;
+            else if (b->words == 1 && !strcmp(w, "not")) b->begin = 2;
+            else if (b->words == 1 && (!strcmp(w, "unlogged") || !strcmp(w, "logged") || !strcmp(w, "counter")))
+                b->begin = 3;
+            b->begin = b->routine || b->batch || b->words == 1 ? b->begin : 0;
+        }
+        if (b->batch == 1) {
+            if (b->after_apply && !strcmp(w, "batch") && b->words > 2) b->batch = 2;
+            b->after_apply = !strcmp(w, "apply");
+        }
         if (!b->words) b->create = !strcmp(w, "create");
         else if (b->words == 1 && b->create && !strcmp(w, "module")) b->module = 1;
         else if (b->words < 4 && b->create &&
@@ -40,6 +57,7 @@ int script_block_open(script_block_t *b)
 {
     script_block_word(b);
     if (b->module) return b->module == 1;
+    if (b->batch) return b->batch == 1;
     if (b->ended == 1 && b->depth) b->depth--;
     b->ended = 0;
     return b->depth != 0;

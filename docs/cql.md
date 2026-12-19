@@ -1,0 +1,185 @@
+# CQL
+
+dsadb reads Cassandra's query language. Once a session sets the
+language, each statement is compiled into SQL when it is prepared:
+keyspaces are schemas, CQL tables are tables, and CQL, SQL, GQL and the
+Document API all read and write the same rows. They also share the same
+transactions, indexes, log and snapshots.
+
+```sql
+SET language = cql;
+```
+
+```sql
+CREATE KEYSPACE metrics WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+USE metrics;
+CREATE TABLE readings (
+    sensor int, day date, at timeuuid,
+    value double, tags set<text>, notes list<text>, attrs map<text, int>,
+    PRIMARY KEY ((sensor, day), at)
+) WITH CLUSTERING ORDER BY (at DESC) AND comment = 'one partition per sensor and day';
+
+INSERT INTO readings (sensor, day, at, value) VALUES (1, '2026-12-19', now(), 20.5);
+UPDATE readings SET tags = tags + {'hot'}, attrs['peak'] = 3
+    WHERE sensor = 1 AND day = '2026-12-19' AND at = ?;
+SELECT at, value FROM readings WHERE sensor = 1 AND day = '2026-12-19' LIMIT 10;   -- newest first
+SELECT sensor, day, count(*) FROM readings GROUP BY sensor, day;
+SET language = sql;
+SELECT avg(value) FROM metrics.readings;                                           -- the same rows
+```
+
+The shell, the server's PostgreSQL protocol, the Python module and the
+C library all accept CQL text once the setting is made. `SET`, `RESET`,
+`SHOW`, `EXPLAIN` and transaction statements keep their SQL forms in
+both languages. A statement prepared in one language is prepared again
+if the session has since switched to the other: the same text can mean a
+different statement in each. In CQL, for example, `INSERT` writes over
+an existing row, while SQL refuses the duplicate key.
+
+## What a statement means
+
+These match Cassandra:
+
+- **Writes.** `INSERT` writes the row whether or not it is there.
+  `UPDATE` does the same for the full key it names.
+- **Making rows.** An `UPDATE` that sets only nulls, or only removes
+  collection elements, makes no row.
+- **Conditional writes.** `IF NOT EXISTS` on `INSERT`, and `IF EXISTS`
+  and `IF col = value AND ...` on `UPDATE` and `DELETE`, return one row
+  with a Boolean `[applied]`.
+- **Counters.** A `counter` column changes only with `c = c + n`,
+  `c = c - n` or `c += n`, and starts from 0. A table with counters has
+  no other non-key columns and takes no `INSERT`.
+- **Collections.** Lists keep their order and duplicates. Sets are kept
+  sorted and without duplicates. Maps are kept sorted by key, in the
+  order of the key's type (`map<int, text>` sorts numerically). An empty
+  collection is null.
+- **Collection changes.** Collections support `+` and `-`, `l = [x] + l`,
+  `l[i] = v` and `m[k] = v` (null takes the key out), and
+  `DELETE l[i], m[k] FROM ...`. Setting `l[i]` on a missing or null
+  list fails, as in Cassandra.
+- **Row order.** Rows come back in token order. A token is computed
+  as Cassandra's `Murmur3Partitioner` computes it, so `token()` gives the
+  same numbers. Within a partition, rows follow its clustering order.
+  `ORDER BY` can reverse that order when the partition key is restricted
+  by `=` or `IN`. A `timeuuid` clustering column sorts by its time.
+- **Restrictions.** A query that would have to filter needs
+  `ALLOW FILTERING`. Cassandra's rules apply:
+  - the partition key by `=` or `IN`;
+  - clustering columns as a prefix, the last of which may be a slice
+    (`c > x`, or `(c1, c2) > (x, y)`);
+  - a regular column only by `=`, and only with an index on it.
+- **Required keys.** `INSERT` and `UPDATE` need the full primary key.
+  `DELETE` needs the partition key, plus either a clustering prefix or a
+  range on clustering columns.
+- **Other clauses.** `PER PARTITION LIMIT`, `SELECT DISTINCT`
+  (partition key columns), `GROUP BY` (a primary key prefix with the
+  whole partition key), `count`, `min`, `max`, `sum`, `avg`,
+  `CONTAINS` and `CONTAINS KEY`.
+- **Functions.** `token`, `now`, `uuid`, `toTimestamp`, `toDate`,
+  `toUnixTimestamp`, `dateOf`, `minTimeuuid`, `maxTimeuuid`,
+  `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`
+  and `CAST`. Timestamps may be strings or milliseconds since 1970.
+- **Batches.** `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` is
+  atomic. Its statements apply in the order written.
+- **Bind markers.** `?` works anywhere a value can go, including
+  `IN ?` and `LIMIT ?`. From Python, a `list` binds a list, a `set` binds
+  a set, and a `dict` binds a map.
+
+These differ from Cassandra, because a dsadb row is not a set of
+timestamped cells:
+
+- A row an `UPDATE` made stays when its cells are later set to null.
+- Two statements of one `BATCH` that touch the same row apply in
+  sequence, so the last one counts. In Cassandra, the delete would win
+  regardless of order.
+- A failed conditional write returns `[applied]` only, without the
+  current row.
+- Writes go through dsadb's transactions, so they are isolated.
+  `SERIAL` and `LOCAL_SERIAL` consistency levels do not apply here.
+
+Not supported, with an error that says so: TTLs (`USING TTL` other than
+0, `default_time_to_live`), `USING TIMESTAMP`, static columns, tuples,
+user types, durations, vectors, `frozen` collections nested in
+collections, indexes on collections, materialized views, user-defined
+functions and aggregates, roles, `SELECT JSON` and `INSERT JSON`,
+`WRITETIME` and `TTL`, named bind markers and bind markers inside a
+`BATCH`.
+
+## Tables, as SQL sees them
+
+```sql
+CREATE TABLE metrics.readings (
+  "sensor" INTEGER NOT NULL, "day" DATE NOT NULL, "at" metrics.cql_timeuuid NOT NULL,
+  "value" DOUBLE PRECISION, "tags" metrics."set<text>", "notes" metrics."list<text>",
+  "attrs" metrics."map<text, int>",
+  PRIMARY KEY ("sensor", "day", "at")
+) WITH (partition_key = '("sensor", "day")', clustering_order = '("at" DESC)');
+CREATE INDEX "readings_partition_key" ON metrics.readings ("sensor", "day");
+```
+
+The primary key lists the partition key, then the clustering columns.
+The table's key layout records how many columns form the partition key
+and which clustering columns descend. It is plain SQL: any table can
+have a key layout (`WITH (partition_key = ..., clustering_order = ...)`
+when it is created), and dumps write it back. A table with clustering
+columns gets an index on its partition key, so a partition is read with
+one probe.
+
+CQL types that SQL spells differently are domains in the keyspace, named
+after the CQL type:
+
+| CQL | SQL |
+| --- | --- |
+| `int`, `bigint`, `smallint`, `text`/`varchar`, `boolean`, `double`, `decimal`, `date`, `blob` | the SQL type of that name |
+| `time`, `timestamp` | `TIME(6)`, `TIMESTAMP(3) WITH TIME ZONE` |
+| `counter`, `float`, `varint`, `inet` | domains `cql_counter` (`BIGINT`), `cql_float` (`REAL`), `cql_varint` (`DECIMAL(38, 0)`), `cql_inet` |
+| `ascii`, `tinyint`, `uuid`, `timeuuid` | domains whose checks are Cassandra's: ASCII only, -128 to 127, 36 characters, version 1 |
+| `list<t>`, `set<t>` | domains over `t ARRAY` and `t MULTISET` |
+| `map<k, v>` | a domain over `TEXT` holding a JSON object |
+
+A table made in SQL is read by CQL too. Its partition key is its first
+key column unless it has a key layout, and its columns' types are
+read from their SQL types.
+
+## Functions
+
+The functions behind tokens, timeuuids and collection changes can also be
+called from SQL:
+
+```sql
+SELECT cql_token('int,text', 1, 'a');                    -- Cassandra's token of the partition key (1, 'a')
+SELECT cql_timeuuid(), cql_uuid_timestamp(cql_timeuuid());
+SELECT cql_add(ARRAY[1, 2], ARRAY[3], 'a'), cql_remove(ARRAY[1, 2, 1], ARRAY[1]);
+SELECT cql_map_put('{"a":1}', 'b', 2, FALSE);            -- {"a":1,"b":2}
+```
+
+`cql_token` gives Cassandra's tokens: for the int keys 1 to 5 they are
+-4069959284402364209, -3248873570005575792, 9010454139840013625,
+-2729420104000364805 and -7509452495886106294.
+
+## Performance
+
+A partition read is one probe of the partition key index, followed by a
+sort of the partition's rows. A full-key read, `INSERT`, `UPDATE` (a
+`MERGE` that probes the primary key) and `DELETE` each take a few
+microseconds; see [joins on composite keys](performance.md#joins-on-composite-unique-keys).
+A scan of the whole table sorts by token.
+
+## Tests
+
+`tests/cql.py` checks:
+
+- the int tokens above, and a model of Cassandra's hash for `int`,
+  `bigint`, `text` and composite keys;
+- a model of the statements' semantics over a random run of writes,
+  conditional writes and batches. The run is read back with partition
+  reads, reversed orders, slices, tuple slices, `IN`, full scans in
+  token order, `PER PARTITION LIMIT`, `DISTINCT`, `GROUP BY` and token
+  ranges;
+- counters, against a model's sums;
+- Cassandra's refusals;
+- timeuuid order and ranges;
+- the domains' checks;
+- collections bound from Python;
+- a live directory reopened with its key layouts and types.
