@@ -2966,7 +2966,13 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     p = (db_projection_t *)ds_vec_at(&s->projections, i);
     out->type = (db_type_t)(s->values_query ? p->values_type : p->program->type);
     if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
-    if (out->type == DB_TIME || out->type == DB_TIMESTAMP) out->precision = 6;
+    if (db_zoneless(out->type) == DB_TIME || db_zoneless(out->type) == DB_TIMESTAMP) out->precision = 6;
+    /* A collection made by an expression keeps its elements' fractions:
+     * datetimes to the microsecond, and decimals as they are (precision 0,
+     * see db_collection_assign). */
+    if (db_is_collection(out->type) &&
+        (db_zoneless(db_element_type(out->type)) == DB_TIME || db_zoneless(db_element_type(out->type)) == DB_TIMESTAMP))
+        out->precision = 6;
     if (out->type == DB_INTERVAL_YM) out->precision = DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH);
     if (out->type == DB_INTERVAL_DT) {
         out->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);

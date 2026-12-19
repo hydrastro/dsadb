@@ -1221,8 +1221,15 @@ db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_v
     stored = (db_value_t *)db_calloc(db, count + 1, sizeof(*stored));
     if (!stored) { db_free(db, elements); return db_alloc_error(db); }
     status = DB_OK;
-    for (i = 0; i < count && status == DB_OK; i++)
+    for (i = 0; i < count && status == DB_OK; i++) {
+        if (element.type == DB_DECIMAL && !column->precision) {
+            /* No declared precision (a collection an expression made, as a
+             * derived table's column): each decimal keeps its own scale. */
+            element.precision = DB_PRECISION;
+            element.scale = (unsigned char)(elements[i].type == DB_DECIMAL ? elements[i].u.num.scale : 0);
+        }
         status = db_copy_cell(db, &element, &elements[i], &stored[i]);
+    }
     if (status == DB_OK) status = db_collection_pack(db, NULL, column->type, stored, count, target);
     for (i = 0; i < count; i++) db_value_release(db, &stored[i]);
     db_free(db, stored);

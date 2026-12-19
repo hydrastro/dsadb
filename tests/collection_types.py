@@ -859,6 +859,15 @@ def rules(folder):
          [(2, 3), (3, 4), (4, 5), (11, 12)])
     fails("SELECT * FROM r, (SELECT r.k) AS d", "42703")
     fails("SELECT * FROM (SELECT x) AS d(x)", "42703")
+    # A derived table's collection keeps its elements' fractions: seconds
+    # to the microsecond, and each decimal's own scale.
+    same("SELECT * FROM (SELECT ARRAY[CAST('2026-06-28 12:25:58.808+00:00' AS TIMESTAMP(3) WITH TIME ZONE)] AS v) "
+         "AS d", [(["2026-06-28 12:25:58.808+00:00"],)])
+    same("SELECT * FROM (SELECT ARRAY[TIME '12:25:58.123456'] AS a, MULTISET[TIMESTAMP '2026-01-01 00:00:00.5'] AS b) "
+         "AS d",
+         [(["12:25:58.123456"], ["2026-01-01 00:00:00.5"])])
+    same("SELECT * FROM (SELECT ARRAY[CAST(1.25 AS DECIMAL(10, 2)), 3.125] AS v) AS d",
+         [([decimal.Decimal("1.25"), decimal.Decimal("3.125")],)])
 
     # information_schema: collection columns and their element types.
     same("SELECT column_name, data_type, character_maximum_length, maximum_cardinality, dtd_identifier "
