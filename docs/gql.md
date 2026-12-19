@@ -41,6 +41,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 |---|---|
 | Graph | `USE graph`, or none when the database has exactly one property graph |
 | Vertices | `(v)`, `(v:label)`, `(v IS label)`, `(:label)`, `()`; a property map `{name: value, ...}` of literals or `?`; `WHERE` on the vertex |
+| Labels | a name, or an expression: `a\|b`, `a&b`, `!a`, `%` (any label) and parentheses, `!` binding tightest |
 | Edges | `-[e:label]->`, `<-[e:label]-`, `-[e:label]-` (either direction), and `->`, `<-`, `-` without a variable |
 | Quantifiers | `{m,n}` on an edge (every walk, as SQL/PGQ); `{m,}` and `{m,n}` under `MATCH ANY` or `ANY SHORTEST` |
 | Paths | one or more, separated by commas, joined on the variables they share |
@@ -51,10 +52,12 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Parameters | `?`, in the order they appear |
 | `EXPLAIN [ANALYZE]` | before the query |
 
-A missing label is taken from the graph: from the only label of its kind,
-from an edge beside the vertex, from the same variable elsewhere, or for an
-edge from the only edge label joining its two vertex labels. When none of
-these settles it, the query asks for the label.
+A label expression, or a missing label, stands for every table of its
+kind whose labels meet it and that the path's edges and variables let
+fit: `MATCH (n) RETURN count(*)` counts every vertex, `MATCH (a)-[e]->(b)`
+reads every edge, and `MATCH (n:!person)` every vertex that is no person.
+A property its table lacks reads as NULL (`MATCH (n:person|city) RETURN
+n.age`), and a label expression no table meets matches no rows.
 
 `RETURN v` of a bare vertex or edge variable gives its key. Columns are
 named as written (`a.name`), or by `AS`.
@@ -72,6 +75,16 @@ privileges and row policies, and use the same plans (the `WHERE` key
 pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
 over a compressed sparse row).
 `EXPLAIN MATCH ...` shows that plan.
+
+A path whose elements may take more than one label is a `UNION ALL` of a
+`GRAPH_TABLE` per assignment of labels that fits (32 at most): each arm
+gives every column the query reads, NULL for a property its labels lack,
+and the label of each variable another path names. Paths that share a
+variable join on its key and its label, so an `OPTIONAL MATCH` over
+label alternatives keeps a row with nulls only when no alternative
+matches, and a filter on such a path is applied to the union rather than
+inside each pattern. A data-changing statement's `MATCH` names one label
+for each element.
 
 A property map's first pair and a vertex `WHERE` of the form `v.p = value`
 filter inside the pattern; other filters join the outer `WHERE`. A `?`
@@ -124,9 +137,8 @@ RETURN after it.
 ## Not yet
 
 `NEXT`, several paths in one `OPTIONAL MATCH`, path variables (`p =
-...`), label expressions (`a:x&y`), `$name` parameters, several
-data-changing clauses in one statement, `SET` of labels or of whole
-property maps, and graph types. The two-language design keeps the
+...`), `$name` parameters, several data-changing clauses in one
+statement, `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.
 

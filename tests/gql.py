@@ -1,5 +1,6 @@
 """GQL queries against a Python oracle on random graphs of two vertex
-labels and two edge labels: labels written as : or IS and inferred,
+labels and two edge labels: labels written as : or IS, inferred, as
+expressions (| & ! %) and missing, over a union of the labels that fit,
 property maps, vertex WHERE, edges in each direction, quantified and ANY
 paths, several path patterns joined on shared variables, several MATCH
 statements, OPTIONAL MATCH with and without WHERE, FILTER, LET, RETURN
@@ -146,6 +147,55 @@ def oracle(db, rng, people, cities, knows, lives):
     check(q, [(n,) for n, a in sorted(people.values(), key=lambda r: (-r[1], r[0]))[1:4]], 'order skip limit')
     q = db.execute("MATCH (a:person) WHERE a.age > ? RETURN a.name ORDER BY a.name OFFSET ? LIMIT ?", (30, 1, 2))
     check(q, [(n,) for n, a in sorted(people.values()) if a > 30][1:3], 'parameters')
+    labels(db, people, cities, knows, lives)
+
+
+def labels(db, people, cities, knows, lives):
+    """Label expressions and missing labels: every definition that fits,
+    as a UNION ALL of the path's arms, a property its label lacks NULL."""
+    name = {i: n for i, (n, a) in people.items()}
+    name.update(cities)
+    age = {i: a for i, (n, a) in people.items()}
+    sorted_rows = lambda rows: sorted(rows, key=repr)
+    vertices = len(people) + len(cities)
+    for text in ("MATCH (n) RETURN count(*)", "MATCH (n:%) RETURN count(*)", "MATCH (n:person|city) RETURN count(*)",
+                 "MATCH (n IS city|person) RETURN count(*)", "MATCH (n:(person|city)&%) RETURN count(*)"):
+        check(db.execute(text), [(vertices,)], text)
+    check(db.execute("MATCH (n:!person) RETURN count(*)"), [(len(cities),)], 'negation')
+    check(db.execute("MATCH (n:!person&!city) RETURN count(*)"), [(0,)], 'nothing left')
+    check(sorted_rows(db.execute("MATCH (n:person|city) RETURN n.name, n.age")),
+          sorted_rows([(name[i], age.get(i)) for i in name]), 'property only one label has')
+    check(db.execute("MATCH (a)-[e]->(b) RETURN count(*)"), [(len(knows) + len(lives),)], 'any edge')
+    check(db.execute("MATCH (a)-[e:knows|lives]->(b) RETURN count(*)"), [(len(knows) + len(lives),)], 'two edges')
+    check(db.execute("MATCH (a)<-[e]-(b) RETURN count(*)"), [(len(knows) + len(lives),)], 'any edge reversed')
+    edges = [(a, b) for a, b, s in knows.values()] + list(lives.values())
+    check(sorted_rows(db.execute("MATCH (a)-[]->(b) RETURN a.name, b.name")),
+          sorted_rows([(name[a], name[b]) for a, b in edges]), 'endpoints of any edge')
+    q = db.execute("MATCH (a:person)-[e]->(b) WHERE b.age > 30 RETURN a.name, b.name")
+    check(sorted_rows(q), sorted_rows([(name[a], name[b]) for a, b, s in knows.values() if age[b] > 30]),
+          'a filter on a property one label lacks')
+    for target in list(cities)[:2] + list(people)[:2]:
+        check(db.execute("MATCH (n) WHERE n.name = ? RETURN n", (name[target],)),
+              [(i,) for i in sorted(name) if name[i] == name[target]], ('parameter over alternatives', target))
+        check(db.execute("MATCH (n {name: ?}) RETURN n", (name[target],)),
+              [(i,) for i in sorted(name) if name[i] == name[target]], ('property map over alternatives', target))
+    # OPTIONAL MATCH keeps a row only when no alternative matches.
+    out = collections.defaultdict(list)
+    for a, b in edges:
+        out[a].append(name[b])
+    want = []
+    for p in people:
+        want += [(name[p], n) for n in out[p]] or [(name[p], None)]
+    q = db.execute("MATCH (a:person) OPTIONAL MATCH (a)-[e]->(b) RETURN a.name, b.name")
+    check(sorted_rows(q), sorted_rows(want), 'optional match over alternatives')
+    where = {w: c for w, c in lives.values()}
+    want = [(name[i], cities[where[i]] if i in where else None) for i in name]
+    q = db.execute("MATCH (a) OPTIONAL MATCH (a)-[:lives]->(c) RETURN a.name, c.name")
+    check(sorted_rows(q), sorted_rows(want), 'optional lives from any vertex')
+    # A shared variable is one element: its label in both paths.
+    check(db.execute("MATCH (a:person), (a:city) RETURN count(*)"), [(0,)], 'two labels for one variable')
+    q = db.execute("MATCH (x), (x)-[:knows]->(y) RETURN x.name, y.name")
+    check(sorted_rows(q), sorted_rows([(name[a], name[b]) for a, b, s in knows.values()]), 'shared over arms')
 
 
 def statements(db, rng, people, cities, knows, lives):
@@ -225,7 +275,10 @@ def basics():
         plan = db.execute("EXPLAIN MATCH (a:person)-[:knows]->(b) RETURN b.name")[0][0]
         check('MATERIALIZE gql_p0' in plan, True, 'explain')
         failure(db, "MATCH (a:nobody) RETURN a", "unknown vertex label", 'unknown label')
-        failure(db, "MATCH (a:person&city) RETURN a", "label expressions", 'label expression')
+        check(db.execute("MATCH (a:person&city) RETURN a"), [], 'no label fits')
+        check(db.execute("MATCH (a:person&city) RETURN count(*)"), [(0,)], 'no label fits, counted')
+        failure(db, "MATCH (a:person|nobody) RETURN a", "unknown vertex label", 'unknown label in an expression')
+        failure(db, "MATCH (a:(person|city) RETURN a", "expected )", 'unbalanced label expression')
         failure(db, "MATCH (a:person) WHERE a.name = $n RETURN a", "$name", 'dollar parameter')
         failure(db, "MATCH (a:person) RETURN a MATCH (b) RETURN b", "unexpected text", 'two statements')
         failure(db, "OPTIONAL MATCH (a:person) RETURN a", "follows a MATCH", 'optional first')
@@ -240,7 +293,7 @@ def basics():
         failure(db, "MATCH p = (a:person) RETURN a", "path variables", 'path variable')
         failure(db, "MATCH (a:person)-[e:knows]->*(b) RETURN a", "{m,n}", 'star quantifier')
         failure(db, "MATCH (a:person {name: ?}) RETURN ?, a.name", "change order", 'parameter in RETURN', ('p1', 1))
-        failure(db, "MATCH (a)-[e]->(b) RETURN a", "label", 'no labels to infer')
+        failure(db, "MATCH (a)-[e]->(b) SET a.name = 'x'", "one label", 'change over label alternatives')
         check(db.execute("USE world MATCH (c:city) RETURN count(*)"), [(len(cities),)], 'use')
         # SQL/PGQ takes a vertex alone too.
         check(sorted(db.execute("SELECT n FROM GRAPH_TABLE (world MATCH (c IS city) COLUMNS (c.name AS n)) g")),

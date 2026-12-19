@@ -77,6 +77,8 @@ typedef struct tok {
 } tok_t;
 
 #define GQL_ELEMENTS 64
+#define GQL_ARMS 32
+#define GQL_PATH_ELEMENTS 17
 #define GQL_PATHS 8
 #define GQL_PAIRS 8
 #define GQL_COLUMNS 128
@@ -85,6 +87,7 @@ typedef struct elem {
     int edge, direction;          /* Edges: '>' (->), '<' (<-), '-' (either). */
     char var[64], label[64];
     int generated, label_quoted;
+    size_t label_at, label_end;   /* A label expression's tokens (a|b, !a, %), or equal. */
     size_t path;
     size_t quant_at, quant_end;   /* Token range of {m,n}, or equal. */
     size_t pair_name[GQL_PAIRS], pair_value[GQL_PAIRS], pairs;
@@ -175,6 +178,14 @@ typedef struct gql {
     size_t nwhere;
     let_t lets[GQL_LETS];
     size_t nlet;
+    /* A path whose elements' labels are expressions, or missing and not
+     * settled by the graph: each assignment of labels the path allows is
+     * an arm of a UNION ALL (arm_def: the definition of each element,
+     * from the path's first). One arm writes its labels in; none makes a
+     * path without rows. */
+    unsigned char arm_def[GQL_PATHS][GQL_ARMS][GQL_PATH_ELEMENTS];
+    size_t narms[GQL_PATHS];
+    int naming;                   /* 2 while an arm is written: a property its label lacks is NULL. */
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -376,8 +387,10 @@ static db_status_t column_for(gql_t *g, const char *var, const char *name, int k
 {
     elem_t *e;
     size_t i;
+    /* A variable's key is one column whatever its label's key is named. */
     for (i = 0; i < g->ncolumn; i++)
-        if (!strcmp(g->columns[i].var, var) && !strcmp(g->columns[i].name, name) && g->columns[i].key == key) {
+        if (!strcmp(g->columns[i].var, var) && g->columns[i].key == key &&
+            (key || !strcmp(g->columns[i].name, name))) {
             *out = i;
             return DB_OK;
         }
@@ -404,7 +417,31 @@ static db_status_t key_column(gql_t *g, const elem_t *e, char *key)
     return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown graph label");
 }
 
-static void column_name(const gql_t *g, out_t *o, size_t c)
+/* The element of a variable in a path. */
+static elem_t *path_var(gql_t *g, const char *var, size_t path)
+{
+    size_t i;
+    for (i = g->paths[path].first; i < g->paths[path].first + g->paths[path].count; i++)
+        if (!strcmp(g->elems[i].var, var)) return &g->elems[i];
+    return find_var(g, var);
+}
+
+/* Whether the current arm's label of the column's variable has the
+ * column's property (its key always). */
+static int column_here(gql_t *g, size_t c)
+{
+    elem_t *e;
+    char column[64];
+    if (g->columns[c].key) return 1;
+    e = path_var(g, g->columns[c].var, g->columns[c].path);
+    if (!e) return 0;
+    if (db_graph_property_column(g->db, g->graph_name, e->edge, e->label, g->columns[c].name, "", column) == DB_OK)
+        return 1;
+    db_clear_error(g->db);
+    return 0;
+}
+
+static void column_name(gql_t *g, out_t *o, size_t c)
 {
     char text[48];
     sprintf(text, "gql_p%lu.gql_c%lu", (unsigned long)g->columns[c].path, (unsigned long)c);
@@ -499,11 +536,23 @@ static db_status_t element(gql_t *g, size_t *t, int edge, const char *close)
         e->generated = 1;
     }
     if (is_punct(g, *t, ":") || is_kw(g, *t, "is")) {
+        int depth;
         (*t)++;
-        if (!name_of(g, *t, e->label, &e->label_quoted)) return fail(g, *t, "expected a label");
-        (*t)++;
-        if (is_punct(g, *t, "&") || is_punct(g, *t, "|") || is_punct(g, *t, "!") || is_punct(g, *t, "%"))
-            return fail(g, *t, "label expressions are not supported; name one label");
+        /* A label, or an expression of them: | & ! % and parentheses. */
+        e->label_at = *t;
+        for (depth = 0;; (*t)++) {
+            if (is_punct(g, *t, "(")) depth++;
+            else if (is_punct(g, *t, ")") && depth) depth--;
+            else if (!((g->toks[*t].kind == T_IDENT && !is_kw(g, *t, "where")) || g->toks[*t].kind == T_QIDENT ||
+                       is_punct(g, *t, "|") || is_punct(g, *t, "&") || is_punct(g, *t, "!") ||
+                       is_punct(g, *t, "%")) || (!depth && is_punct(g, *t, ")"))) break;
+        }
+        e->label_end = *t;
+        if (e->label_end == e->label_at) return fail(g, *t, "expected a label");
+        if (e->label_end == e->label_at + 1 && !is_punct(g, e->label_at, "%")) {
+            if (!name_of(g, e->label_at, e->label, &e->label_quoted)) return fail(g, e->label_at, "expected a label");
+            e->label_end = e->label_at;
+        }
     }
     if (is_punct(g, *t, "{")) {
         (*t)++;
@@ -615,111 +664,220 @@ static int label_eq(const char *stored, const elem_t *e)
     return e->label_quoted ? !strcmp(stored, e->label) : !ci_cmp(stored, e->label);
 }
 
-static const char *vertex_table(const gql_t *g, const char *label)
+static size_t defs_of(const gql_t *g, int edge)
+{
+    return edge ? g->spec->edges : g->spec->vertices;
+}
+
+static const char *def_label(const gql_t *g, int edge, size_t i)
+{
+    return edge ? g->spec->edge[i].label : g->spec->vertex[i].label;
+}
+
+static const char *def_table(const gql_t *g, int edge, size_t i)
+{
+    return edge ? g->spec->edge[i].table : g->spec->vertex[i].table;
+}
+
+/* Whether table (of the element's kind) meets a label expression: names,
+ * % (any label), !x, x & y, x | y and parentheses, ! binding tightest. */
+static db_status_t label_or(gql_t *g, size_t *t, size_t end, int edge, const char *table, int *truth);
+
+static db_status_t label_unary(gql_t *g, size_t *t, size_t end, int edge, const char *table, int *truth)
+{
+    char name[64];
+    int quoted, known;
+    size_t i;
+    db_status_t status;
+    if (*t >= end) return fail(g, *t, "expected a label");
+    if (is_punct(g, *t, "!")) {
+        (*t)++;
+        status = label_unary(g, t, end, edge, table, truth);
+        *truth = !*truth;
+        return status;
+    }
+    if (is_punct(g, *t, "%")) {
+        (*t)++;
+        *truth = 1;
+        return DB_OK;
+    }
+    if (is_punct(g, *t, "(")) {
+        (*t)++;
+        status = label_or(g, t, end, edge, table, truth);
+        if (status != DB_OK) return status;
+        if (*t >= end || !is_punct(g, *t, ")")) return fail(g, *t, "expected ) in a label expression");
+        (*t)++;
+        return DB_OK;
+    }
+    if (!name_of(g, *t, name, &quoted)) return fail(g, *t, "expected a label");
+    (*t)++;
+    *truth = known = 0;
+    for (i = 0; i < defs_of(g, edge); i++) {
+        if (quoted ? strcmp(def_label(g, edge, i), name) : ci_cmp(def_label(g, edge, i), name)) continue;
+        known = 1;
+        if (!strcmp(def_table(g, edge, i), table)) *truth = 1;
+    }
+    if (!known)
+        return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, edge ? "unknown edge label" : "unknown vertex label");
+    return DB_OK;
+}
+
+static db_status_t label_and(gql_t *g, size_t *t, size_t end, int edge, const char *table, int *truth)
+{
+    int other;
+    db_status_t status;
+    status = label_unary(g, t, end, edge, table, truth);
+    while (status == DB_OK && *t < end && is_punct(g, *t, "&")) {
+        (*t)++;
+        status = label_unary(g, t, end, edge, table, &other);
+        *truth = *truth && other;
+    }
+    return status;
+}
+
+static db_status_t label_or(gql_t *g, size_t *t, size_t end, int edge, const char *table, int *truth)
+{
+    int other;
+    db_status_t status;
+    status = label_and(g, t, end, edge, table, truth);
+    while (status == DB_OK && *t < end && is_punct(g, *t, "|")) {
+        (*t)++;
+        status = label_and(g, t, end, edge, table, &other);
+        *truth = *truth || other;
+    }
+    return status;
+}
+
+/* The definitions an element may take: its label's, its expression's
+ * tables', or, with none, every table of its kind; a table with several
+ * labels stands once, by its first. A bit per definition. */
+static db_status_t element_defs(gql_t *g, const elem_t *e, unsigned int *mask)
+{
+    size_t i, j, t;
+    int truth;
+    db_status_t status;
+    *mask = 0;
+    if (e->label[0]) {
+        for (i = 0; i < defs_of(g, e->edge); i++)
+            if (label_eq(def_label(g, e->edge, i), e)) {
+                *mask = 1u << i;
+                return DB_OK;
+            }
+        return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, e->edge ? "unknown edge label" : "unknown vertex label");
+    }
+    for (i = 0; i < defs_of(g, e->edge); i++) {
+        for (j = 0; j < i && strcmp(def_table(g, e->edge, j), def_table(g, e->edge, i)); j++) {}
+        if (j < i) continue;
+        truth = 1;
+        if (e->label_end > e->label_at) {
+            t = e->label_at;
+            status = label_or(g, &t, e->label_end, e->edge, def_table(g, e->edge, i), &truth);
+            if (status != DB_OK) return status;
+            if (t != e->label_end) return fail(g, t, "unexpected text in a label expression");
+        }
+        if (truth) *mask |= 1u << i;
+    }
+    return DB_OK;
+}
+
+/* Whether the edge definition d joins vertex definitions l and r of the
+ * elements around it, in the edge's direction. */
+static int edge_fits(const gql_t *g, const elem_t *e, size_t d, size_t l, size_t r)
+{
+    const db_graph_edge_def_t *x;
+    const char *lt, *rt;
+    x = &g->spec->edge[d];
+    lt = g->spec->vertex[l].table;
+    rt = g->spec->vertex[r].table;
+    if (e->direction != '<' && !strcmp(lt, x->src_table) && !strcmp(rt, x->dst_table)) return 1;
+    if (e->direction != '>' && !strcmp(lt, x->dst_table) && !strcmp(rt, x->src_table)) return 1;
+    return 0;
+}
+
+/* The definitions of path p's elements from element i on, chosen in
+ * turn: one variable takes one definition, and an edge joins the
+ * vertices beside it. Every complete choice is an arm of the path. */
+static db_status_t choose(gql_t *g, size_t p, const unsigned int *masks, unsigned char *pick, size_t i)
+{
+    size_t d, j, first, end;
+    elem_t *e;
+    db_status_t status;
+    first = g->paths[p].first;
+    end = first + g->paths[p].count;
+    if (i == end) {
+        if (g->narms[p] == GQL_ARMS)
+            return db_fail_state(g->db, "54000", DB_LIMIT, 0,
+                                 "a path's labels allow more than 32 combinations: name more labels");
+        memcpy(g->arm_def[p][g->narms[p]++], pick + first, g->paths[p].count);
+        return DB_OK;
+    }
+    e = &g->elems[i];
+    for (d = 0; d < defs_of(g, e->edge); d++) {
+        if (!(masks[i] & (1u << d))) continue;
+        for (j = first; j < i; j++)
+            if (!strcmp(g->elems[j].var, e->var) && (g->elems[j].edge != e->edge || pick[j] != d)) break;
+        if (j < i) continue;
+        /* A vertex after an edge: the edge joins it to the one before. */
+        if (!e->edge && i > first && !edge_fits(g, &g->elems[i - 1], pick[i - 1], pick[i - 2], d)) continue;
+        pick[i] = (unsigned char)d;
+        status = choose(g, p, masks, pick, i + 1);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* The path's arm a's labels written into its elements. */
+static void use_arm(gql_t *g, size_t p, size_t a)
 {
     size_t i;
-    for (i = 0; i < g->spec->vertices; i++)
-        if (!strcmp(g->spec->vertex[i].label, label)) return g->spec->vertex[i].table;
-    return NULL;
-}
-
-static int vertex_label_of(const gql_t *g, const char *table, char *out)
-{
-    size_t i, found;
-    for (i = found = 0; i < g->spec->vertices; i++)
-        if (!strcmp(g->spec->vertex[i].table, table)) {
-            if (found++) return 0;
-            strcpy(out, g->spec->vertex[i].label);
-        }
-    return found == 1;
-}
-
-/* Every element's label as stored: written ones checked, missing ones
- * inferred from edges, shared variables and a graph's only label. */
-static db_status_t resolve_labels(gql_t *g)
-{
-    size_t i, j, k, guard;
-    int changed;
-    elem_t *e, *other;
-    for (i = 0; i < g->nelem; i++) {
-        e = &g->elems[i];
-        if (!e->label[0]) continue;
-        if (!e->edge) {
-            for (j = 0; j < g->spec->vertices && !label_eq(g->spec->vertex[j].label, e); j++) {}
-            if (j == g->spec->vertices) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown vertex label");
-            strcpy(e->label, g->spec->vertex[j].label);
-        } else {
-            for (j = 0; j < g->spec->edges && !label_eq(g->spec->edge[j].label, e); j++) {}
-            if (j == g->spec->edges) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown edge label");
-            strcpy(e->label, g->spec->edge[j].label);
-        }
+    for (i = 0; i < g->paths[p].count; i++) {
+        elem_t *e;
+        e = &g->elems[g->paths[p].first + i];
+        strcpy(e->label, def_label(g, e->edge, g->arm_def[p][a][i]));
         e->label_quoted = 1;
     }
-    for (guard = 0, changed = 1; changed && guard < 64; guard++) {
-        changed = 0;
-        for (i = 0; i < g->nelem; i++) {
-            e = &g->elems[i];
-            if (e->label[0]) continue;
-            /* The same variable labeled elsewhere. */
-            for (j = 0; j < g->nelem; j++) {
-                other = &g->elems[j];
-                if (j != i && other->label[0] && !strcmp(other->var, e->var)) {
-                    strcpy(e->label, other->label);
-                    changed = 1;
-                    break;
-                }
-            }
-            if (e->label[0]) continue;
-            if (!e->edge) {
-                if (g->spec->vertices == 1) { strcpy(e->label, g->spec->vertex[0].label); changed = 1; continue; }
-                /* From a labeled edge beside it in its path. */
-                for (k = 0; k < 2 && !e->label[0]; k++) {
-                    const elem_t *edge;
-                    const char *table;
-                    size_t at;
-                    if (k == 0 && (i == g->paths[e->path].first)) continue;
-                    if (k == 1 && i + 1 >= g->paths[e->path].first + g->paths[e->path].count) continue;
-                    at = k == 0 ? i - 1 : i + 1;
-                    edge = &g->elems[at];
-                    if (!edge->label[0]) continue;
-                    for (j = 0; j < g->spec->edges && strcmp(g->spec->edge[j].label, edge->label); j++) {}
-                    if (j == g->spec->edges) continue;
-                    /* The vertex before an edge -> is its source. */
-                    if (edge->direction == '-' &&
-                        strcmp(g->spec->edge[j].src_table, g->spec->edge[j].dst_table)) continue;
-                    table = (k == 0) == (edge->direction == '<') ? g->spec->edge[j].src_table :
-                            g->spec->edge[j].dst_table;
-                    if (vertex_label_of(g, table, e->label)) changed = 1;
-                }
-            } else {
-                const elem_t *left, *right;
-                size_t found, pick;
-                left = &g->elems[i - 1];
-                right = &g->elems[i + 1];
-                for (j = found = pick = 0; j < g->spec->edges; j++) {
-                    const db_graph_edge_def_t *d;
-                    const char *lt, *rt;
-                    int fits;
-                    d = &g->spec->edge[j];
-                    lt = left->label[0] ? vertex_table(g, left->label) : NULL;
-                    rt = right->label[0] ? vertex_table(g, right->label) : NULL;
-                    fits = 0;
-                    if (e->direction != '<' && (!lt || !strcmp(lt, d->src_table)) && (!rt || !strcmp(rt, d->dst_table)))
-                        fits = 1;
-                    if (e->direction != '>' && (!lt || !strcmp(lt, d->dst_table)) && (!rt || !strcmp(rt, d->src_table)))
-                        fits = 1;
-                    if (fits) { found++; pick = j; }
-                }
-                if (found == 1) { strcpy(e->label, g->spec->edge[pick].label); changed = 1; }
-            }
-        }
+}
+
+/* Every element's label as stored. Written ones are checked; an
+ * expression, or no label, allows each definition it matches that the
+ * path's edges and variables let fit. A path's one assignment writes its
+ * labels in; several make its arms (put_path), none a path of no rows.
+ * Paths that share a variable join on its key and, where a label may
+ * vary, on its label too. */
+static db_status_t resolve_labels(gql_t *g)
+{
+    unsigned int masks[GQL_ELEMENTS];
+    unsigned char pick[GQL_ELEMENTS];
+    size_t i, p;
+    db_status_t status;
+    for (i = 0; i < g->nelem; i++) {
+        status = element_defs(g, &g->elems[i], &masks[i]);
+        if (status != DB_OK) return status;
     }
-    for (i = 0; i < g->nelem; i++)
-        if (!g->elems[i].label[0])
-            return db_fail_state(g->db, "42601", DB_SYNTAX, 0,
-                                 g->elems[i].edge ? "cannot tell an edge's label: give it one" :
-                                                    "cannot tell a vertex's label: give it one");
+    memset(pick, 0, sizeof(pick));
+    for (p = 0; p < g->npath; p++) {
+        if (g->paths[p].count > GQL_PATH_ELEMENTS) return db_fail(g->db, DB_LIMIT, 0, "a GQL path is too long");
+        g->narms[p] = 0;
+        status = choose(g, p, masks, pick, g->paths[p].first);
+        if (status != DB_OK) return status;
+        if (!g->narms[p]) {
+            /* No labels fit: the path has no rows, its elements a label
+             * each for the names the query reads. */
+            for (i = g->paths[p].first; i < g->paths[p].first + g->paths[p].count; i++) {
+                strcpy(g->elems[i].label, def_label(g, g->elems[i].edge, 0));
+                g->elems[i].label_quoted = 1;
+            }
+            continue;
+        }
+        use_arm(g, p, 0);
+    }
     return DB_OK;
+}
+
+/* Whether a path's elements take one label each (it is a GRAPH_TABLE). */
+static int one_arm(const gql_t *g, size_t p)
+{
+    return g->narms[p] == 1;
 }
 
 /* ---- the SQL --------------------------------------------------------- */
@@ -744,7 +902,8 @@ static void put_element(gql_t *g, out_t *o, elem_t *e)
     put_quoted(o, e->var);
     put(o, " IS ");
     put_quoted(o, e->label);
-    if (e->edge) return;
+    /* An arm of a union filters outside its pattern (put_source). */
+    if (e->edge || !one_arm(g, e->path)) return;
     if (e->pairs && single_value(g, e->pair_value[0]) && (!e->where_end || e->pair_value[0] < e->where_at)) {
         e->inline_pair = 0;
         put(o, " WHERE ");
@@ -766,7 +925,18 @@ static void put_element(gql_t *g, out_t *o, elem_t *e)
     }
 }
 
-static db_status_t put_path(gql_t *g, out_t *o, size_t p)
+/* A string literal. */
+static void put_literal(out_t *o, const char *text)
+{
+    put(o, "'");
+    for (; *text; text++) {
+        if (*text == '\'') put(o, "''");
+        else put_n(o, text, 1);
+    }
+    put(o, "'");
+}
+
+static void graph_table(gql_t *g, out_t *o, size_t p, const char *alias)
 {
     path_t *path;
     elem_t *e;
@@ -795,18 +965,93 @@ static db_status_t put_path(gql_t *g, out_t *o, size_t p)
     }
     put(o, " COLUMNS (");
     for (i = n = 0; i < g->ncolumn; i++) {
-        if (g->columns[i].path != p) continue;
+        char key[64];
+        if (g->columns[i].path != p || (g->naming == 2 && !column_here(g, i))) continue;
         if (n++) put(o, ", ");
         put_quoted(o, g->columns[i].var);
         put(o, ".");
-        put_quoted(o, g->columns[i].name);
+        if (g->columns[i].key && key_column(g, path_var(g, g->columns[i].var, p), key) == DB_OK) put_quoted(o, key);
+        else put_quoted(o, g->columns[i].name);
         sprintf(text, " AS gql_c%lu", (unsigned long)i);
         put(o, text);
     }
     put(o, ")) AS ");
-    sprintf(text, "gql_p%lu", (unsigned long)p);
+    put(o, alias);
+}
+
+/* Whether path p's element i is a variable another path names too. */
+static int shared_var(const gql_t *g, size_t p, size_t i)
+{
+    size_t j;
+    for (j = g->paths[p].first; j < i; j++)
+        if (!strcmp(g->elems[j].var, g->elems[i].var)) return 0;
+    for (j = 0; j < g->nelem; j++)
+        if (g->elems[j].path != p && !strcmp(g->elems[j].var, g->elems[i].var)) return 1;
+    return 0;
+}
+
+/* A path's rows: its GRAPH_TABLE, or with label alternatives a UNION ALL
+ * of one per arm, each with every column of the path (NULL for a
+ * property its labels lack) and each shared variable's label as gql_tN. */
+static db_status_t put_path(gql_t *g, out_t *o, size_t p)
+{
+    size_t a, c, i, n;
+    char text[64];
+    if (one_arm(g, p)) {
+        sprintf(text, "gql_p%lu", (unsigned long)p);
+        graph_table(g, o, p, text);
+        return DB_OK;
+    }
+    put(o, "(");
+    for (a = 0; a < g->narms[p] || (!a && !g->narms[p]); a++) {
+        if (g->narms[p]) use_arm(g, p, a);
+        g->naming = 2;
+        if (a) put(o, " UNION ALL ");
+        put(o, "SELECT ");
+        for (c = n = 0; c < g->ncolumn; c++) {
+            if (g->columns[c].path != p) continue;
+            if (n++) put(o, ", ");
+            if (g->narms[p] && column_here(g, c)) {
+                sprintf(text, "gql_a.gql_c%lu", (unsigned long)c);
+                put(o, text);
+            } else put(o, "NULL");
+            sprintf(text, " AS gql_c%lu", (unsigned long)c);
+            put(o, text);
+        }
+        for (i = g->paths[p].first; i < g->paths[p].first + g->paths[p].count; i++) {
+            if (!shared_var(g, p, i)) continue;
+            if (n++) put(o, ", ");
+            if (g->narms[p]) put_literal(o, g->elems[i].label);
+            else put(o, "CAST(NULL AS TEXT)");
+            sprintf(text, " AS gql_t%lu", (unsigned long)i);
+            put(o, text);
+        }
+        if (g->narms[p]) {
+            put(o, " FROM ");
+            graph_table(g, o, p, "gql_a");
+        } else put(o, " WHERE FALSE");
+        g->naming = 0;
+    }
+    if (g->narms[p]) use_arm(g, p, 0);
+    sprintf(text, ") AS gql_p%lu", (unsigned long)p);
     put(o, text);
     return DB_OK;
+}
+
+/* A shared variable's label in path p (its first element i there): its
+ * one label as a literal, or the arm's column. */
+static void put_label_of(gql_t *g, out_t *o, size_t p, size_t i)
+{
+    char text[64];
+    size_t j;
+    for (j = g->paths[p].first; j < i; j++)
+        if (!strcmp(g->elems[j].var, g->elems[i].var)) { i = j; break; }
+    if (one_arm(g, p)) {
+        put_literal(o, g->elems[i].label);
+        return;
+    }
+    sprintf(text, "gql_p%lu.gql_t%lu", (unsigned long)p, (unsigned long)i);
+    put(o, text);
 }
 
 static size_t clause_end(const gql_t *g, size_t t)
@@ -831,26 +1076,20 @@ static size_t clause_end(const gql_t *g, size_t t)
  * its moved filters go in the join's ON, so the rows before it stay. The
  * columns that extra's token ranges read are made first, since FROM
  * names them all. */
-static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t nextra)
+/* The outer condition (the WHEREs and FILTERs, the filters moved out of
+ * the patterns) into cond, and each OPTIONAL MATCH path's into on[]. */
+static db_status_t conditions(gql_t *g, out_t *cond, out_t *on)
 {
     size_t i;
     int any_where;
     db_status_t status;
-    out_t from, cond, on[GQL_PATHS];
-    /* The outer condition: the WHEREs and FILTERs, moved filters, and the
-     * keys shared by paths, read before FROM is written so its columns
-     * exist. */
-    memset(&cond, 0, sizeof(cond));
-    cond.db = g->db;
-    memset(on, 0, sizeof(on));
-    for (i = 0; i < GQL_PATHS; i++) on[i].db = g->db;
     any_where = 0;
     status = DB_OK;
     for (i = 0; status == DB_OK && i < g->nwhere; i++) {
-        if (any_where++) put(&cond, " AND ");
-        put(&cond, "(");
-        status = put_expr(g, &cond, g->wheres[i].at, g->wheres[i].end);
-        put(&cond, ")");
+        if (any_where++) put(cond, " AND ");
+        put(cond, "(");
+        status = put_expr(g, cond, g->wheres[i].at, g->wheres[i].end);
+        put(cond, ")");
     }
     for (i = 0; status == DB_OK && i < g->npath; i++) {
         if (!g->paths[i].optional || !g->paths[i].where_end) continue;
@@ -863,11 +1102,13 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
         out_t *to;
         size_t c, k;
         e = &g->elems[i];
-        to = g->paths[e->path].optional ? &on[e->path] : &cond;
-        /* The inline choice is made as paths are written: decide it now. */
-        e->inline_pair = !e->edge && e->pairs && single_value(g, e->pair_value[0]) &&
+        to = g->paths[e->path].optional ? &on[e->path] : cond;
+        /* The inline choice is made as paths are written: decide it now.
+         * Arms of a union filter outside the patterns. */
+        e->inline_pair = one_arm(g, e->path) && !e->edge && e->pairs && single_value(g, e->pair_value[0]) &&
                          (!e->where_end || e->pair_value[0] < e->where_at) ? 0 : -1;
-        e->inline_where = !e->edge && e->inline_pair < 0 && e->where_end && simple_where(g, e);
+        e->inline_where = one_arm(g, e->path) && !e->edge && e->inline_pair < 0 && e->where_end &&
+                          simple_where(g, e);
         for (k = 0; status == DB_OK && k < e->pairs; k++) {
             char prop[64];
             if ((int)k == e->inline_pair) continue;
@@ -878,7 +1119,7 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
             if (!name_of(g, e->pair_name[k], prop, NULL)) { status = fail(g, e->pair_name[k], "name too long"); break; }
             status = column_for(g, e->var, prop, 0, &c);
             if (status != DB_OK) break;
-            if (to == &cond) { if (any_where++) put(to, " AND "); }
+            if (to == cond) { if (any_where++) put(to, " AND "); }
             else put(to, " AND ");
             column_name(g, to, c);
             put(to, " = ");
@@ -889,13 +1130,34 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
                 status = fail(g, e->where_at, "filters on a quantified edge are not supported");
                 break;
             }
-            if (to == &cond) { if (any_where++) put(to, " AND "); }
+            if (to == cond) { if (any_where++) put(to, " AND "); }
             else put(to, " AND ");
             put(to, "(");
             status = put_expr(g, to, e->where_at, e->where_end);
             put(to, ")");
         }
     }
+    return status;
+}
+
+/* " FROM" the paths' GRAPH_TABLEs, joined on the keys of the variables
+ * they share, and " WHERE" the conditions and the filters moved out of
+ * the patterns. An OPTIONAL MATCH's path is left joined: its WHERE and
+ * its moved filters go in the join's ON, so the rows before it stay. The
+ * columns that extra's token ranges read are made first, since FROM
+ * names them all. A path with label alternatives is a UNION ALL of its
+ * arms (put_path). */
+static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t nextra)
+{
+    size_t i;
+    db_status_t status;
+    out_t from, cond, on[GQL_PATHS];
+    memset(&cond, 0, sizeof(cond));
+    cond.db = g->db;
+    memset(on, 0, sizeof(on));
+    for (i = 0; i < GQL_PATHS; i++) on[i].db = g->db;
+    /* Read before FROM is written so its columns exist. */
+    status = conditions(g, &cond, on);
     /* Each path after the first joins on the variables it shares. */
     memset(&from, 0, sizeof(from));
     from.db = g->db;
@@ -906,8 +1168,8 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
                 char key[64];
                 size_t left, right;
                 if (strcmp(g->elems[a].var, g->elems[b].var)) continue;
-                if (g->elems[a].edge != g->elems[b].edge || strcmp(g->elems[a].label, g->elems[b].label)) {
-                    status = db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a shared variable has one label");
+                if (g->elems[a].edge != g->elems[b].edge) {
+                    status = db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a variable is a vertex or an edge");
                     break;
                 }
                 status = key_column(g, &g->elems[b], key);
@@ -919,10 +1181,19 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
                 g->columns[right].path = i;
                 {
                     char text[64];
+                    size_t pb;
                     put(&from, joined++ ? " AND " : "");
                     sprintf(text, "gql_p%lu.gql_c%lu = gql_p%lu.gql_c%lu", (unsigned long)g->columns[left].path,
                             (unsigned long)left, (unsigned long)i, (unsigned long)right);
                     put(&from, text);
+                    /* The same element: the same label too. */
+                    pb = g->elems[b].path;
+                    if (!one_arm(g, pb) || !one_arm(g, i)) {
+                        put(&from, " AND ");
+                        put_label_of(g, &from, pb, b);
+                        put(&from, " = ");
+                        put_label_of(g, &from, i, a);
+                    } else if (strcmp(g->elems[a].label, g->elems[b].label)) put(&from, " AND FALSE");
                 }
                 break;
             }
@@ -1820,8 +2091,12 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
     status = resolve_labels(g);
     if (status != DB_OK) return status;
     if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
-        is_kw(g, t, "detach") || is_kw(g, t, "nodetach"))
+        is_kw(g, t, "detach") || is_kw(g, t, "nodetach")) {
+        for (i = 0; i < g->npath; i++)
+            if (!one_arm(g, i))
+                return fail(g, t, "a data-changing statement's MATCH names one label for each element");
         return compile_change(g, o, t, stop, 1);
+    }
     if (!is_kw(g, t, "return")) {
         if (is_kw(g, t, "next")) return fail(g, t, "NEXT is not supported; write one query, or a composite one");
         if (is_kw(g, t, "optional")) return fail(g, t, "expected OPTIONAL MATCH");
@@ -1965,6 +2240,7 @@ static void reset(gql_t *g)
     g->verb = g->detach = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
+    g->naming = 0;
 }
 
 /* query [UNION | EXCEPT | INTERSECT [ALL | DISTINCT] | OTHERWISE] query
