@@ -465,6 +465,13 @@ static void advance(parser_t *p)
             p->end = p->position;
             return;
         }
+        if (tag > p->position) {
+            /* $name: a named parameter (parameter_slot). */
+            p->position = tag;
+            p->token = TK_PARAMETER;
+            p->end = p->position;
+            return;
+        }
     }
     if ((ch == 'e' || ch == 'E') && p->position < p->size && p->sql[p->position] == '\'') {
         /* E'...': backslash escapes (PostgreSQL). */
@@ -3995,13 +4002,14 @@ static const hier_item_t *hier_at(const parser_t *p)
     return NULL;
 }
 
+static size_t parameter_slot(parser_t *p, int wanted);
+
 static db_expr_t *prefix(parser_t *p)
 {
     db_expr_t *expr;
     db_expr_t *child;
     db_op_t op;
     size_t offset;
-    db_parameter_t parameter;
     int quoted;
     offset = p->start;
     if (p->token == TK_MINUS || p->token == TK_PLUS || keyword(p, "not")) {
@@ -4164,12 +4172,9 @@ static db_expr_t *prefix(parser_t *p)
         expr->left = null;
         advance(p);
     } else if (p->token == TK_PARAMETER) {
-        memset(&parameter, 0, sizeof(parameter));
         expr->op = OP_PARAM;
-        expr->index = ds_vec_size(&p->stmt->parameters);
-        if (ds_vec_push(&p->stmt->parameters, &parameter) != DS_OK) {
-            p->status = db_alloc_error(p->stmt->db); return NULL;
-        }
+        expr->index = parameter_slot(p, DB_NULL);
+        if (expr->index == DB_NONE) return NULL;
         advance(p);
     } else if (p->token == TK_NAME) {
         const hier_item_t *item;
@@ -16219,16 +16224,42 @@ static void order_clause(parser_t *p)
     }
 }
 
+/* The statement's parameter for the token at p, ? or $name: a new slot
+ * for ?, the slot already named for a $name used before in this query.
+ * Its index, or DB_NONE on failure. */
+static size_t parameter_slot(parser_t *p, int wanted)
+{
+    db_parameter_t slot, *x;
+    size_t i, size;
+    const char *name;
+    memset(&slot, 0, sizeof(slot));
+    slot.wanted = wanted;
+    if (p->sql[p->start] == '$') {
+        name = p->sql + p->start + 1;
+        size = p->end - p->start - 1;
+        for (i = 0; i < ds_vec_size(&p->stmt->parameters); i++) {
+            x = (db_parameter_t *)ds_vec_at(&p->stmt->parameters, i);
+            if (x->name && strlen(x->name) == size && !memcmp(x->name, name, size)) return i;
+        }
+        slot.name = db_arena_copy(p->stmt, name, size);
+        if (!slot.name) {
+            p->status = db_alloc_error(p->stmt->db);
+            return DB_NONE;
+        }
+    }
+    if (ds_vec_push(&p->stmt->parameters, &slot) != DS_OK) {
+        p->status = db_alloc_error(p->stmt->db);
+        return DB_NONE;
+    }
+    return ds_vec_size(&p->stmt->parameters) - 1;
+}
+
 static size_t window_count(parser_t *p, size_t *parameter)
 {
-    size_t count;
-    db_parameter_t slot;
+    size_t count, slot;
     if (p->token == TK_PARAMETER) {
-        memset(&slot, 0, sizeof(slot));
-        slot.wanted = DB_INTEGER;
-        if (ds_vec_push(&p->stmt->parameters, &slot) != DS_OK)
-            p->status = db_alloc_error(p->stmt->db);
-        *parameter = ds_vec_size(&p->stmt->parameters);
+        slot = parameter_slot(p, DB_INTEGER);
+        *parameter = slot == DB_NONE ? 0 : slot + 1;
         advance(p);
         return 0;
     }

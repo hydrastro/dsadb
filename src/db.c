@@ -1272,6 +1272,25 @@ size_t db_parameter_count(const db_stmt_t *stmt)
     for (d = stmt->sources; d; d = d->next) count += d->parameters;
     return count;
 }
+const char *db_parameter_name(const db_stmt_t *stmt, size_t index)
+{
+    const db_derived_t *d;
+    if (!stmt || stmt->dynamic_bound || stmt->cursor_fetch || (stmt->current_of && index >= stmt->current_of))
+        return NULL;
+    if (stmt->insert_source) {
+        size_t source_count;
+        source_count = db_parameter_count(stmt->insert_source);
+        if (index <= source_count) return db_parameter_name(stmt->insert_source, index);
+        index -= source_count;
+    }
+    for (d = stmt->sources; d && index > d->preceding; d = d->next) {
+        if (index - d->preceding <= d->parameters) return db_parameter_name(d->query, index - d->preceding);
+        index -= d->parameters;
+    }
+    if (index == 0 || index > ds_vec_size(&stmt->parameters)) return NULL;
+    return ((const db_parameter_t *)ds_vec_at((ds_vec_t *)&stmt->parameters, index - 1))->name;
+}
+
 /* The result set a CALL reads now, when one of its dynamic result sets. */
 static const db_result_set_t *current_result(const db_stmt_t *stmt)
 {

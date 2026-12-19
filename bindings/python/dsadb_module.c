@@ -502,6 +502,31 @@ static PyObject *raise_failure(Connection *c, db_status_t status)
     return raise_status(c->db, status);
 }
 
+/* A dict's values for $name parameters: each index takes the value of
+ * its name (a name in a subquery too); a ? has none. */
+static int bind_named(Connection *c, db_stmt_t *stmt, PyObject *params, size_t n)
+{
+    PyObject *value;
+    const char *name;
+    char message[200];
+    size_t i;
+    for (i = 0; i < n; i++) {
+        name = db_parameter_name(stmt, i + 1);
+        if (!name) {
+            raise_module("07001", "a ? parameter takes its value from a sequence, not a dict");
+            return -1;
+        }
+        value = PyDict_GetItemString(params, name);
+        if (!value) {
+            sprintf(message, "no value for parameter $%.120s", name);
+            raise_module("07001", message);
+            return -1;
+        }
+        if (bind_one(stmt, i + 1, value, c->db) < 0) return -1;
+    }
+    return 0;
+}
+
 /* Bind, execute and collect every row as a tuple. With retry, a stale
  * statement sets *retry and returns NULL without raising. */
 static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int collect, int *retry)
@@ -511,7 +536,9 @@ static PyObject *run(Connection *c, db_stmt_t *stmt, PyObject *params, int colle
     db_status_t status;
     size_t i, n, r, k;
     n = db_parameter_count(stmt);
-    if (params && params != Py_None) {
+    if (params && PyDict_Check(params)) {
+        if (bind_named(c, stmt, params, n) < 0) return NULL;
+    } else if (params && params != Py_None) {
         PyObject *seq;
         seq = PySequence_Fast(params, "parameters must be a sequence");
         if (!seq) return NULL;
@@ -815,7 +842,9 @@ static PyObject *Connection_arrow(Connection *c, PyObject *args, PyObject *kwarg
     if (status != DB_OK) return raise_status(c->db, status);
     db_raw_doubles(stmt, 1);
     n = db_parameter_count(stmt);
-    if (params != Py_None) {
+    if (PyDict_Check(params)) {
+        if (bind_named(c, stmt, params, n) < 0) { db_finalize(stmt); return NULL; }
+    } else if (params != Py_None) {
         PyObject *seq;
         seq = PySequence_Fast(params, "parameters must be a sequence");
         if (!seq) { db_finalize(stmt); return NULL; }

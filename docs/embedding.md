@@ -10,7 +10,10 @@ The complete example is [examples/embedded.c](../examples/embedded.c).
 The API is in [include/db.h](../include/db.h). The basic lifecycle is:
 
 1. `db_config_init()`, then `db_open()` for an in-memory database or `db_open_live()` for a live directory.
-2. `db_prepare()` once; bind parameters by one-based position.
+2. `db_prepare()` once; bind parameters by one-based position. A
+   statement may name them, `$name`: a name used again in one query is
+   one parameter, and `db_parameter_name()` gives each position's name
+   (NULL for a `?`), so a caller binds every position of a name.
 3. `db_execute()` to run a write or open a read cursor.
 4. `db_next()` until `DB_DONE`; each `DB_ROW` contains a bounded column batch.
 5. Rebind and execute again, or `db_finalize()`; finally `db_close()`.
@@ -101,7 +104,8 @@ was rolled back returns `DB_STATE` when executed again.
 
 `make python` builds the module into `build/python` (with Nix:
 `nix build .#dsadb-python`). It calls the C library directly; statements
-take `?` parameters and return lists of tuples.
+take `?` parameters (a sequence of values) or `$name` ones (a dict), and
+return lists of tuples.
 
 ```python
 import dsadb
@@ -115,6 +119,8 @@ db = dsadb.connect(snapshot="accounts.snap")            # a snapshot, read in pl
 db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")
 db.executemany("INSERT INTO t VALUES (?, ?)", [(1, "ann"), (2, "bo")])
 db.execute("SELECT * FROM t WHERE id >= ?", (2,))       # [(2, 'bo')]
+db.execute("SELECT name FROM t WHERE id IN ($a, $a + 1)", {"a": 1})   # [('ann',), ('bo',)]
+db.executemany("INSERT INTO t VALUES ($id, $name)", [{"id": 3, "name": "cy"}])
 try:
     db.execute("INSERT INTO t VALUES (1, 'x')")
 except dsadb.Error as error:

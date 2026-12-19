@@ -256,8 +256,11 @@ static db_status_t lex(gql_t *g)
         } else if (c == '?') {
             if (!push_tok(g, &cap, T_PARAM, i, 1)) return db_alloc_error(g->db);
             j = i + 1;
-        } else if (c == '$') {
-            return db_fail_state(g->db, "0A000", DB_SYNTAX, i, "GQL $name parameters are not supported; use ?");
+        } else if (c == '$' && i + 1 < g->size && (isalpha((unsigned char)s[i + 1]) || s[i + 1] == '_')) {
+            /* $name: a named parameter, written into the SQL as it is. */
+            j = i + 1;
+            while (j < g->size && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+            if (!push_tok(g, &cap, T_PARAM, i, j - i)) return db_alloc_error(g->db);
         } else {
             static const char *const two[] = {"->", "<-", "<=", ">=", "<>", "!=", "||", "::"};
             size_t k, len;
@@ -359,7 +362,8 @@ static void note_param(out_t *o, size_t t)
 
 static void put_tok(gql_t *g, out_t *o, size_t t)
 {
-    if (g->toks[t].kind == T_PARAM) note_param(o, t);
+    /* A ? keeps its place; a $name is the same wherever it is written. */
+    if (g->toks[t].kind == T_PARAM && g->sql[g->toks[t].at] == '?') note_param(o, t);
     put_n(o, g->sql + g->toks[t].at, g->toks[t].len);
 }
 

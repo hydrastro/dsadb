@@ -1614,6 +1614,7 @@ typedef struct db_projection {
 
 typedef struct db_parameter {
     int bound;
+    char *name;                    /* $name's name, one slot however often named; NULL for ?. */
     db_value_t value;
     /* The type the parameter's use asks for, when preparing learns one
      * (a column it is compared with or assigned to): db_parameter_type,

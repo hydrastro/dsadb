@@ -309,6 +309,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/candidates.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/pushdown.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/vector_index.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/named_parameters.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/period_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/gql.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/storage_policy.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)

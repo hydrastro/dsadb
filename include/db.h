@@ -643,6 +643,11 @@ const char *db_status_sqlstate(db_status_t status);
  * The statement owns a copy of all SQL data it retains. */
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out);
 size_t db_parameter_count(const db_stmt_t *stmt);
+/* The name of parameter `index` (1-based) when the statement wrote it as
+ * $name, without the $; NULL for a ?. A name used again in the same query
+ * is one parameter; a subquery's use of it is another, of the same name:
+ * bind every index whose name it is. */
+const char *db_parameter_name(const db_stmt_t *stmt, size_t index);
 /* What CQL's protocol says of a statement prepared from CQL text (SET
  * language = cql), one line each ('\n' between them): DB_CQL_COLUMN_TYPES
  * its result columns' CQL types; DB_CQL_MARKER_TYPES its bind markers'

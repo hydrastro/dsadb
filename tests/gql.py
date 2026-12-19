@@ -279,7 +279,8 @@ def basics():
         check(db.execute("MATCH (a:person&city) RETURN count(*)"), [(0,)], 'no label fits, counted')
         failure(db, "MATCH (a:person|nobody) RETURN a", "unknown vertex label", 'unknown label in an expression')
         failure(db, "MATCH (a:(person|city) RETURN a", "expected )", 'unbalanced label expression')
-        failure(db, "MATCH (a:person) WHERE a.name = $n RETURN a", "$name", 'dollar parameter')
+        check(db.execute("MATCH (a:person) WHERE a.name = $n RETURN count(*)", {'n': 'p1'}), [(1,)],
+              'dollar parameter')
         failure(db, "MATCH (a:person) RETURN a MATCH (b) RETURN b", "unexpected text", 'two statements')
         failure(db, "OPTIONAL MATCH (a:person) RETURN a", "follows a MATCH", 'optional first')
         failure(db, "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:lives]->(c) RETURN a",

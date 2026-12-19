@@ -49,7 +49,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
 | RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
 | Composite queries | queries joined by `UNION`, `EXCEPT` or `INTERSECT` (`DISTINCT` unless `ALL`) and `OTHERWISE` (the left side's rows, or the right side's when it has none), taken from the left |
-| Parameters | `?`, in the order they appear |
+| Parameters | `?`, in the order they appear, and `$name` anywhere, one parameter however often named |
 | `EXPLAIN [ANALYZE]` | before the query |
 
 A label expression, or a missing label, stands for every table of its
@@ -90,7 +90,8 @@ A property map's first pair and a vertex `WHERE` of the form `v.p = value`
 filter inside the pattern; other filters join the outer `WHERE`. A `?`
 must keep its place: a query whose parameters would change order (one in
 `RETURN` before one in the pattern, for instance) is refused with a note to
-write a literal there.
+write a literal there, or name the parameter: a `$name` may stand
+anywhere, as often as needed.
 
 ## Changing the graph
 
@@ -137,8 +138,8 @@ RETURN after it.
 ## Not yet
 
 `NEXT`, several paths in one `OPTIONAL MATCH`, path variables (`p =
-...`), `$name` parameters, several data-changing clauses in one
-statement, `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
+...`), several data-changing clauses in one statement, `SET` of labels
+or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.
 
