@@ -115,6 +115,8 @@ MATCH (p:person {name: 'cy'}) REMOVE p.age;
 MATCH (a)-[e:knows]->(b) WHERE e.since < 2000 DELETE e;
 MATCH (p:person {name: 'ann'}) DETACH DELETE p;     -- with its edges
 MATCH (p:person {name: 'ann'}) DELETE p;            -- G1001 while it has edges
+MATCH (a:person {name: 'ann'})-[e:knows]->(b) SET a.age = 31 REMOVE b.age DELETE e;
+INSERT (x:person {id: 4, name: 'dee'}) INSERT (x)-[:knows {id: 11}]->(:person {id: 5, name: 'eve'});
 ```
 
 GQL's data-changing statements (`INSERT`, `SET`, `REMOVE`, `DELETE`)
@@ -141,14 +143,22 @@ moves the bindings it acts on, and a failure (a duplicate key, G1001,
 21000 when two bindings set one property two ways) changes nothing.
 Privileges and row policies apply as to the SQL it runs. `?` works as in
 queries; a `?` inside a value that reads a variable must keep its place
-after the MATCH's own. One data-changing clause per statement, and no
-RETURN after it.
+after the MATCH's own.
+
+Several data-changing clauses may follow one MATCH, or none for
+INSERTs: they run in their order over the bindings the MATCH found, in
+the same block, so a failure in a later one undoes the earlier ones too,
+and a vertex an INSERT made can be an edge's end in a later INSERT.
+Values come from the bindings as the MATCH found them, so a value that
+reads a property an earlier clause of the statement changed, and a
+clause that uses a variable an earlier DELETE deleted, are refused with
+0A000 rather than given what the MATCH saw. No RETURN or NEXT follows the
+changes yet.
 
 ## Not yet
 
 Several paths in one `OPTIONAL MATCH`, a path variable over a
-quantified edge, several data-changing clauses in one statement, a change
-after `NEXT`,
+quantified edge, a RETURN after changes, a change after `NEXT`,
 `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.

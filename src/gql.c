@@ -134,6 +134,7 @@ typedef struct out {
 
 #define GQL_CHANGES 32
 #define GQL_FRESH 32
+#define GQL_CLAUSES 16
 #define GQL_IMPORTS 32
 
 /* A name the part before NEXT returned: a value, or an element's key
@@ -161,6 +162,14 @@ typedef struct fresh {
     int column[GQL_PAIRS];        /* Values that read variables: their "gql xN", or -1. */
 } fresh_t;
 
+/* A data-changing clause: INSERT, SET, REMOVE or DELETE, with its part
+ * of g->changes (or of g->fresh for an INSERT). A statement's clauses
+ * run in their order over the one binding the MATCH made. */
+typedef struct clause {
+    int verb, detach;
+    size_t from, to;
+} clause_t;
+
 typedef struct gql {
     db_t *db;
     const char *sql;
@@ -176,8 +185,9 @@ typedef struct gql {
     db_graph_spec_t *spec;
     char graph[130];
     char graph_name[130];         /* As the catalog keeps it. */
-    int verb;                     /* A data change: 'I', 'S', 'R' or 'D'; 0 for a query. */
-    int detach;
+    int verb;                     /* A data change: its first clause's 'I', 'S', 'R' or 'D'; 0 for a query. */
+    clause_t clauses[GQL_CLAUSES];
+    size_t nclause;
     change_t changes[GQL_CHANGES];
     size_t nchange;
     fresh_t fresh[GQL_FRESH];
@@ -1473,9 +1483,15 @@ static int reads_vars(gql_t *g, size_t from, size_t to)
     return 0;
 }
 
-/* A value's end: a , or ; at its depth, or the } or ) it is inside. */
+/* A value's end: a , or ; at its depth, the } or ) it is inside, or at
+ * its depth the word that starts the next clause (NEXT VALUE FOR is a
+ * value's). */
 static size_t value_end(const gql_t *g, size_t t)
 {
+    static const char *const stops[] = {"insert", "set", "remove", "delete", "detach", "nodetach", "return",
+                                        "next", "match", "optional", "filter", "let", "union", "except",
+                                        "intersect", "otherwise"};
+    size_t k;
     int depth;
     for (depth = 0; g->toks[t].kind != T_END; t++) {
         if (is_punct(g, t, "(") || is_punct(g, t, "[") || is_punct(g, t, "{")) depth++;
@@ -1483,6 +1499,10 @@ static size_t value_end(const gql_t *g, size_t t)
             if (!depth) break;
             depth--;
         } else if (!depth && (is_punct(g, t, ",") || is_punct(g, t, ";"))) break;
+        else if (!depth && g->toks[t].kind == T_IDENT && !(is_kw(g, t, "next") && is_kw(g, t + 1, "value"))) {
+            for (k = 0; k < sizeof(stops) / sizeof(stops[0]); k++)
+                if (is_kw(g, t, stops[k])) return t;
+        }
     }
     return t;
 }
@@ -1864,27 +1884,27 @@ static db_status_t put_binding_list(gql_t *g, out_t *o)
 
 /* SET and REMOVE: per variable, an UPDATE of its rows, or a MERGE when a
  * value reads the binding. */
-static db_status_t put_sets(gql_t *g, out_t *o)
+static db_status_t put_sets(gql_t *g, out_t *o, const clause_t *cl)
 {
     size_t i, j, index;
     unsigned char done[GQL_CHANGES];
     db_status_t status;
     memset(done, 0, sizeof(done));
-    for (i = 0; i < g->nchange; i++) {
+    for (i = cl->from; i < cl->to; i++) {
         const char *table, *key;
         int edge, merge, n;
         char column[64];
         if (done[i]) continue;
         status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
         if (status != DB_OK) return status;
-        for (j = i, merge = 0; j < g->nchange; j++)
+        for (j = i, merge = 0; j < cl->to; j++)
             if (!strcmp(g->changes[j].var, g->changes[i].var) && g->changes[j].column >= 0) merge = 1;
         if (merge) {
             put(o, "MERGE INTO ");
             put_quoted(o, table);
             put(o, " USING (SELECT DISTINCT ");
             put_key_name(o, index);
-            for (j = i; j < g->nchange; j++)
+            for (j = i; j < cl->to; j++)
                 if (!strcmp(g->changes[j].var, g->changes[i].var) && g->changes[j].column >= 0) {
                     put(o, ", ");
                     put_computed(o, g->changes[j].column);
@@ -1901,7 +1921,7 @@ static db_status_t put_sets(gql_t *g, out_t *o)
             put_quoted(o, table);
             put(o, " SET ");
         }
-        for (j = i, n = 0; j < g->nchange; j++) {
+        for (j = i, n = 0; j < cl->to; j++) {
             change_t *c;
             c = &g->changes[j];
             if (strcmp(c->var, g->changes[i].var)) continue;
@@ -1929,13 +1949,13 @@ static db_status_t put_sets(gql_t *g, out_t *o)
 
 /* DELETE: the edges named, then the vertices', after their edges went
  * (DETACH) or were found to be none (NODETACH). */
-static db_status_t put_deletes(gql_t *g, out_t *o)
+static db_status_t put_deletes(gql_t *g, out_t *o, const clause_t *cl)
 {
     size_t i, j, index;
     int pass;
     db_status_t status;
     for (pass = 0; pass < 2; pass++)
-        for (i = 0; i < g->nchange; i++) {
+        for (i = cl->from; i < cl->to; i++) {
             const char *table, *key;
             int edge;
             status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
@@ -1948,7 +1968,7 @@ static db_status_t put_deletes(gql_t *g, out_t *o)
                 from = !strcmp(d->src_table, table);
                 to = !strcmp(d->dst_table, table);
                 if (!from && !to) continue;
-                put(o, g->detach ? "DELETE FROM " : "IF EXISTS (SELECT 1 FROM ");
+                put(o, cl->detach ? "DELETE FROM " : "IF EXISTS (SELECT 1 FROM ");
                 put_quoted(o, d->table);
                 put(o, " WHERE ");
                 if (from) {
@@ -1960,7 +1980,7 @@ static db_status_t put_deletes(gql_t *g, out_t *o)
                     put_quoted(o, d->dst);
                     put_bound_keys(o, index, table, key, d->dst_id);
                 }
-                put(o, g->detach ? "; " : ") THEN SIGNAL SQLSTATE 'G1001' SET MESSAGE_TEXT = "
+                put(o, cl->detach ? "; " : ") THEN SIGNAL SQLSTATE 'G1001' SET MESSAGE_TEXT = "
                                           "'a vertex to delete has edges: DETACH DELETE deletes them'; END IF; ");
             }
             put(o, "DELETE FROM ");
@@ -1974,13 +1994,13 @@ static db_status_t put_deletes(gql_t *g, out_t *o)
 }
 
 /* INSERT: each new vertex, then each new edge. */
-static db_status_t put_inserts(gql_t *g, out_t *o, int match)
+static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl)
 {
     size_t i, k;
     int pass;
     db_status_t status;
     for (pass = 0; pass < 2; pass++)
-        for (i = 0; i < g->nfresh; i++) {
+        for (i = cl->from; i < cl->to; i++) {
             fresh_t *f;
             const char *table, *key;
             char column[64], prop[64];
@@ -2046,17 +2066,31 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match)
     return DB_OK;
 }
 
-static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int match)
+static int change_word(gql_t *g, size_t t)
 {
+    return is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
+           is_kw(g, t, "detach") || is_kw(g, t, "nodetach");
+}
+
+/* One data-changing clause at *at: INSERT and its patterns, or SET,
+ * REMOVE or [DETACH | NODETACH] DELETE and its list. */
+static db_status_t change_clause(gql_t *g, size_t *at)
+{
+    clause_t *cl;
+    size_t t;
     db_status_t status;
-    size_t i;
+    t = *at;
+    if (g->nclause == GQL_CLAUSES) return fail(g, t, "too many data-changing clauses in one statement");
+    cl = &g->clauses[g->nclause];
+    memset(cl, 0, sizeof(*cl));
     if (is_kw(g, t, "detach") || is_kw(g, t, "nodetach")) {
-        g->detach = is_kw(g, t, "detach");
+        cl->detach = is_kw(g, t, "detach");
         t++;
         if (!is_kw(g, t, "delete")) return fail(g, t, "expected DELETE");
     }
     if (is_kw(g, t, "insert")) {
-        g->verb = 'I';
+        cl->verb = 'I';
+        cl->from = g->nfresh;
         t++;
         for (;;) {
             status = fresh_pattern(g, &t);
@@ -2064,10 +2098,10 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
             if (!is_punct(g, t, ",")) break;
             t++;
         }
-        status = fresh_labels(g, match);
-        if (status != DB_OK) return status;
+        cl->to = g->nfresh;
     } else {
-        g->verb = is_kw(g, t, "set") ? 'S' : is_kw(g, t, "remove") ? 'R' : 'D';
+        cl->verb = is_kw(g, t, "set") ? 'S' : is_kw(g, t, "remove") ? 'R' : 'D';
+        cl->from = g->nchange;
         t++;
         for (;;) {
             change_t *c;
@@ -2077,12 +2111,12 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
             c->column = -1;
             if (!name_of(g, t, c->var, NULL)) return fail(g, t, "expected a variable");
             t++;
-            if (g->verb != 'D') {
+            if (cl->verb != 'D') {
                 if (!is_punct(g, t, ".") || !name_of(g, t + 1, c->prop, NULL))
                     return fail(g, t, is_punct(g, t, ":") ? "labels are tables here: SET and REMOVE take var.property"
                                                          : "expected var.property");
                 t += 2;
-                if (g->verb == 'S') {
+                if (cl->verb == 'S') {
                     if (!is_punct(g, t, "=")) return fail(g, t, "expected = in SET");
                     c->value_at = ++t;
                     t = c->value_end = value_end(g, t);
@@ -2094,15 +2128,102 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
             if (!is_punct(g, t, ",")) break;
             t++;
         }
+        cl->to = g->nchange;
+    }
+    if (!g->nclause) g->verb = cl->verb;
+    g->nclause++;
+    *at = t;
+    return DB_OK;
+}
+
+/* Whether a clause before clause k deletes var, or (verb 'S') sets or
+ * removes its property prop (any of them when prop is NULL). */
+static int done_before(const gql_t *g, size_t k, int verb, const char *var, const char *prop)
+{
+    size_t c, i;
+    for (c = 0; c < k; c++) {
+        const clause_t *cl;
+        cl = &g->clauses[c];
+        if (cl->verb == 'I' || (verb == 'D') != (cl->verb == 'D')) continue;
+        for (i = cl->from; i < cl->to; i++)
+            if (!strcmp(g->changes[i].var, var) && (!prop || verb == 'D' || !strcmp(g->changes[i].prop, prop)))
+                return 1;
+    }
+    return 0;
+}
+
+/* The binding holds every value as the MATCH found it, so a value of a
+ * later clause must not read what an earlier one changed, and no clause
+ * changes what an earlier one deleted. */
+static db_status_t values_in_order(gql_t *g, size_t k, size_t at, size_t end)
+{
+    size_t t;
+    for (t = at; t < end; t++) {
+        char var[64], prop[64];
+        if (!is_var_at(g, t, at, end) || !name_of(g, t, var, NULL)) continue;
+        if (done_before(g, k, 'D', var, NULL))
+            return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[t].at,
+                                 "a value reads a variable an earlier DELETE of the statement deleted");
+        if (t + 2 < end && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)
+                ? done_before(g, k, 'S', var, prop) : done_before(g, k, 'S', var, NULL))
+            return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[t].at,
+                                 "a value reads a property an earlier clause of the statement changes: "
+                                 "write it in a statement of its own");
+    }
+    return DB_OK;
+}
+
+static db_status_t clauses_in_order(gql_t *g)
+{
+    size_t k, i, p;
+    db_status_t status;
+    for (k = 1; k < g->nclause; k++) {
+        const clause_t *cl;
+        cl = &g->clauses[k];
+        for (i = cl->from; i < cl->to; i++) {
+            const char *var;
+            if (cl->verb == 'I') {
+                const fresh_t *f;
+                f = &g->fresh[i];
+                for (p = 0; p < f->pairs; p++) {
+                    status = values_in_order(g, k, f->value_at[p], f->value_end[p]);
+                    if (status != DB_OK) return status;
+                }
+                if (!f->bound) continue;
+                var = f->var;
+            } else {
+                status = values_in_order(g, k, g->changes[i].value_at, g->changes[i].value_end);
+                if (status != DB_OK) return status;
+                var = g->changes[i].var;
+            }
+            if (done_before(g, k, 'D', var, NULL))
+                return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                                     "a clause uses a variable an earlier DELETE of the statement deleted");
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int match)
+{
+    db_status_t status;
+    size_t i;
+    while (t != stop && change_word(g, t)) {
+        status = change_clause(g, &t);
+        if (status != DB_OK) return status;
     }
     if (is_punct(g, t, ";")) t++;
     if (t != stop) {
-        if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
-            is_kw(g, t, "detach") || is_kw(g, t, "nodetach") || is_kw(g, t, "return"))
-            return fail(g, t, "one data-changing clause per GQL statement here, and no RETURN after it");
+        if (is_kw(g, t, "return") || is_kw(g, t, "next"))
+            return fail(g, t, "no RETURN or NEXT after a data-changing clause here");
+        if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "filter") || is_kw(g, t, "let"))
+            return fail(g, t, "MATCH, FILTER and LET come before the data-changing clauses here");
         if (g->toks[t].kind != T_END) return fail(g, t, "a composite query's parts are queries, not changes");
         return fail(g, t, "unexpected text after the GQL statement");
     }
+    status = fresh_labels(g, match);
+    if (status == DB_OK) status = clauses_in_order(g);
+    if (status != DB_OK) return status;
     if (!match) {
         for (i = 0; i < g->nfresh; i++) {
             size_t k;
@@ -2111,8 +2232,10 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
                     return fail(g, g->fresh[i].value_at[k], "a value reads a variable no MATCH binds");
         }
         put(o, "BEGIN ATOMIC ");
-        status = put_inserts(g, o, 0);
-        if (status != DB_OK) return status;
+        for (i = 0; i < g->nclause; i++) {
+            status = put_inserts(g, o, 0, &g->clauses[i]);
+            if (status != DB_OK) return status;
+        }
         put(o, "END");
         return o->failed ? db_alloc_error(g->db) : DB_OK;
     }
@@ -2121,10 +2244,14 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
     if (status == DB_OK) status = put_source(g, o, NULL, 0);
     if (status != DB_OK) return status;
     put(o, "; ");
-    if (g->verb == 'S' || g->verb == 'R') status = put_sets(g, o);
-    else if (g->verb == 'D') status = put_deletes(g, o);
-    else status = put_inserts(g, o, 1);
-    if (status != DB_OK) return status;
+    for (i = 0; i < g->nclause; i++) {
+        const clause_t *cl;
+        cl = &g->clauses[i];
+        if (cl->verb == 'S' || cl->verb == 'R') status = put_sets(g, o, cl);
+        else if (cl->verb == 'D') status = put_deletes(g, o, cl);
+        else status = put_inserts(g, o, 1, cl);
+        if (status != DB_OK) return status;
+    }
     put(o, "DROP TABLE \"gql binding\"; END");
     if (o->failed) return db_alloc_error(g->db);
     for (i = 1; i < o->nparam && !o->params_lost; i++)
@@ -2182,7 +2309,8 @@ static db_status_t add_where(gql_t *g, size_t at, size_t end)
 static void reset_part(gql_t *g)
 {
     g->nelem = g->npath = g->ncolumn = 0;
-    g->verb = g->detach = 0;
+    g->verb = 0;
+    g->nclause = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
@@ -2534,7 +2662,8 @@ static void reset(gql_t *g)
     g->spec = NULL;
     g->nelem = g->npath = g->ncolumn = 0;
     g->graph[0] = g->graph_name[0] = '\0';
-    g->verb = g->detach = 0;
+    g->verb = 0;
+    g->nclause = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;

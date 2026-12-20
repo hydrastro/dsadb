@@ -6,11 +6,13 @@ in cities) and runs random statements: INSERT of new vertices and edges
 alone, MATCH ... INSERT of edges between bound vertices (with values
 read from them), MATCH ... SET and REMOVE of properties, values reading
 other variables included, and MATCH ... DELETE of edges, DETACH DELETE
-and NODETACH DELETE of vertices, with literals and ? parameters. The
-model applies GQL's meaning to its own tables: the MATCH's bindings are
-found first, then the change applies to them all; a statement that
-fails (a duplicate key, a vertex NODETACH would leave with edges, two
-bindings setting one property two ways) changes nothing. After every
+and NODETACH DELETE of vertices, with literals and ? parameters, and
+statements of several such clauses, after one MATCH or none. The model
+applies GQL's meaning to its own tables: the MATCH's bindings are found
+first, then each change applies to them all in the statement's order;
+a statement that fails (a duplicate key, a vertex NODETACH would leave
+with edges, two bindings setting one property two ways, a value reading
+what an earlier clause changed) changes nothing. After every
 statement each table must equal the model's, and the errors their
 SQLSTATEs. Then a role without UPDATE meets 42501 and a row policy hides
 rows from MATCH ... SET as it hides them from SQL.
@@ -271,11 +273,101 @@ class Run:
                 del m.person[p]
         return text, (name,), apply
 
+    def several(self):
+        """One MATCH (or none), then several clauses, each applied to all
+        the bindings in the statement's order."""
+        rng = self.rng
+        name, age, year = rng.choice(NAMES), rng.randint(1, 90), rng.randint(1990, 2025)
+        kind = rng.randrange(6)
+        if kind == 0:
+            text = ("MATCH (a:person {name: %s})-[e:knows]->(b:person) "
+                    "SET a.age = %d REMOVE b.age SET e.since = %d" % (lit(name), age, year))
+
+            def apply(m):
+                rows = [(k, v[0], v[1]) for k, v in sorted(m.knows.items())
+                        if v[0] in m.person and v[1] in m.person and m.person[v[0]][0] == name]
+                for _, a, _ in rows:
+                    m.person[a][1] = age
+                for _, _, b in rows:
+                    m.person[b][1] = None
+                for k, _, _ in rows:
+                    m.knows[k][2] = year
+            return text, (), apply
+        if kind == 1:
+            detach = rng.random() < 0.5
+            text = "MATCH (p:person {name: ?}) SET p.age = %d %sDELETE p" % (age, "DETACH " if detach else "")
+
+            def apply(m):
+                gone = {p for p, v in m.person.items() if v[0] == name}
+                for p in gone:
+                    m.person[p][1] = age
+                touching = [k for k, v in m.knows.items() if v[0] in gone or v[1] in gone]
+                living = [k for k, v in m.lives.items() if v[0] in gone]
+                if not detach and (touching or living):
+                    raise Fail("G1001")
+                for k in touching:
+                    del m.knows[k]
+                for k in living:
+                    del m.lives[k]
+                for p in gone:
+                    del m.person[p]
+            return text, (name,), apply
+        if kind == 2:
+            text = ("MATCH (a:person {name: %s})-[e:knows]->(b:person) WHERE e.since < %d "
+                    "DELETE e SET b.age = %d" % (lit(name), year, age))
+
+            def apply(m):
+                rows = [(k, v[1]) for k, v in sorted(m.knows.items())
+                        if v[0] in m.person and v[1] in m.person and m.person[v[0]][0] == name
+                        and v[2] is not None and v[2] < year]
+                for k, _ in rows:
+                    del m.knows[k]
+                for _, b in rows:
+                    m.person[b][1] = age
+            return text, (), apply
+        if kind == 3:
+            x, y, e = self.some_id(self.m.person), self.fresh(), self.some_id(self.m.knows)
+            nx, ny = rng.choice(NAMES), rng.choice(NAMES)
+            text = ("INSERT (x:person {id: %d, name: %s}) INSERT (y:person {id: %d, name: %s}), "
+                    "(x)-[:knows {id: %d, since: %d}]->(y)" % (x, lit(nx), y, lit(ny), e, year))
+
+            def apply(m):
+                if x in m.person or e in m.knows:
+                    raise Fail("23505")
+                m.person[x] = [nx, None]
+                m.person[y] = [ny, None]
+                m.knows[e] = [x, y, year]
+            return text, (), apply
+        if kind == 4:
+            city = rng.choice(["rome", "oslo", "lima", "kyiv"])
+            base = self.fresh()
+            self.next_id += 1000
+            text = ("MATCH (p:person {name: %s}), (c:city {name: %s}) SET p.age = %d "
+                    "INSERT (p)-[:lives {id: p.id * 7 + c.id * 13 + %d}]->(c)" % (lit(name), lit(city), age, base))
+
+            def apply(m):
+                rows = [(p, c) for p in sorted(m.person) for c in sorted(m.city)
+                        if m.person[p][0] == name and m.city[c][0] == city]
+                for p, _ in rows:
+                    m.person[p][1] = age
+                for p, c in rows:
+                    lid = p * 7 + c * 13 + base
+                    if lid in m.lives:
+                        raise Fail("23505")
+                    m.lives[lid] = [p, c]
+            return text, (), apply
+        # A value reading what an earlier clause changed is refused.
+        text = "MATCH (p:person {name: %s}) REMOVE p.age SET p.name = p.age" % lit(name)
+
+        def apply(m):
+            raise Fail("0A000")
+        return text, (), apply
+
     def step(self):
         rng = self.rng
         maker = rng.choice([self.insert_person, self.insert_person, self.insert_pair, self.insert_city,
                             self.match_insert, self.lives_in, self.set_age, self.set_name, self.set_from_friend,
-                            self.remove_age, self.set_since, self.delete_edges,
+                            self.remove_age, self.set_since, self.delete_edges, self.several, self.several,
                             lambda: self.delete_people(True), lambda: self.delete_people(False)])
         text, params, apply = maker()
         trial = self.m.copy()
@@ -324,7 +416,10 @@ def rules(dsadb, checks):
                        ("INSERT (a:person {id: 7})-[:lives {id: 1}]->(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {name: 'x'})-[:knows {id: 1}]->(b:person {id: 8})", "42601"),
                        ("MATCH (p:person) DELETE p RETURN p", "42601"),
-                       ("MATCH (p:person) SET p.age = 1 DELETE p", "42601"),
+                       ("MATCH (p:person) DELETE p SET p.age = 1", "0A000"),
+                       ("MATCH (p:person) SET p.age = 1 SET p.name = p.age", "0A000"),
+                       ("MATCH (p:person) SET p.age = 1 NEXT MATCH (q:person) RETURN q", "42601"),
+                       ("MATCH (p:person {name: 'ann'}) SET p.age = 99 SET p.age = (SELECT 1 / 0)", "22012"),
                        ("MATCH (a:person), (b:person) INSERT (a)-[e:knows]->(b)", None),
                        ("MATCH (p:person {name: 'ann'}) SET p.age = (SELECT 1 / 0)", "22012")):
         got = failure(db, sql)

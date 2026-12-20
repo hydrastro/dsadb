@@ -288,11 +288,12 @@ privileges and policies and ranks exactly.
 
 - **CQL's remaining features.** Per-element write times in collections,
   static columns, tuples and user types.
-- **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph),
-  several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, `RETURN *`,
-  label expressions, `NEXT`, path variables and composite queries
-  (`UNION`, `EXCEPT`, `INTERSECT`, `OTHERWISE`) run; path variables over
-  quantified edges and several changes per statement remain.
+- **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph)
+  (several to a statement), several `MATCH`es, `OPTIONAL MATCH`,
+  `FILTER`, `LET`, `RETURN *`, label expressions, `NEXT`, path variables
+  and composite queries (`UNION`, `EXCEPT`, `INTERSECT`, `OTHERWISE`) run;
+  path variables over quantified edges, and a RETURN after changes,
+  remain.
 - **A binary document codec (D01)**, versioned, beside the JSON text.
 
 ## Not planned
