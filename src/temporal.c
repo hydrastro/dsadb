@@ -1157,7 +1157,7 @@ static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_
     db_value_t stride, source, origin;
     db_temporal_t start;
     db_status_t status;
-    int type, bucket;
+    int type, bucket, monthly;
     double length;
     bucket = ins->op == OP_TIME_BUCKET;
     if (bucket && (args[0].type == DB_INTEGER || args[0].type == DB_BIGINT))
@@ -1165,16 +1165,29 @@ static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_
     type = ins->result_type == DB_DATE ? DB_TIMESTAMP : ins->result_type;
     stride = args[0];
     if (stride.type == DB_TEXT) {
-        status = db_parse_interval_units(db, stride.u.basic.text.data, stride.u.basic.text.size, 0, ins->offset,
+        status = db->settings[DB_SETTING_INTERVAL_MODEL] ?
+                 db_pgi_parse(db, stride.u.basic.text.data, stride.u.basic.text.size, 0, 6, ins->offset, &stride) :
+                 db_parse_interval_units(db, stride.u.basic.text.data, stride.u.basic.text.size, 0, ins->offset,
                                          &stride);
         if (status != DB_OK) return status;
     }
-    if (!db_is_interval(stride.type)) return db_fail(db, DB_TYPE, ins->offset, "the bucket width is an interval");
-    if (stride.type == DB_INTERVAL_YM && !bucket)
+    if (!db_is_any_interval(stride.type)) return db_fail(db, DB_TYPE, ins->offset, "the bucket width is an interval");
+    if (stride.type == DB_INTERVAL) {
+        /* PostgreSQL's: months alone (TIME_BUCKET's), or days and time. */
+        long months, days, micros;
+        db_pgi_of(&stride, &months, &days, &micros);
+        monthly = months != 0;
+        if (monthly && bucket && (days || micros))
+            return db_fail(db, DB_UNSUPPORTED, ins->offset, "month intervals cannot have day or time component");
+        length = monthly ? (double)months : (double)days * 86400e6 + (double)micros;
+    } else {
+        monthly = stride.type == DB_INTERVAL_YM;
+        length = db_interval_length(&stride);
+    }
+    if (monthly && !bucket)
         return db_fail(db, DB_UNSUPPORTED, ins->offset,
                        "timestamps cannot be binned into intervals containing months or years");
-    length = db_interval_length(&stride);
-    if (length <= 0) return db_fail(db, DB_RANGE, ins->offset, "stride must be greater than zero");
+    if (length <= 0) return db_fail_state(db, "22008", DB_RANGE, ins->offset, "stride must be greater than zero");
     status = bin_operand(db, ins->offset, &args[1], type, &source);
     if (status != DB_OK) return status;
     if (ins->index > 2) status = bin_operand(db, ins->offset, &args[2], type, &origin);
@@ -1182,7 +1195,7 @@ static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_
         /* TimescaleDB's origins: Monday 2000-01-03, or 2000-01-01 for months. */
         db_value_clear(&origin);
         origin.type = DB_TIMESTAMP;
-        if (!encode_date(2000, 1, stride.type == DB_INTERVAL_YM ? 1 : 3, &origin.u.temporal.day))
+        if (!encode_date(2000, 1, monthly ? 1 : 3, &origin.u.temporal.day))
             return bin_range(db, ins->offset);
         if (type == DB_TIMESTAMP_TZ) {
             /* In UTC, as TimescaleDB buckets a timestamptz. */
@@ -1191,7 +1204,7 @@ static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_
         }
     }
     if (status != DB_OK) return status;
-    if (stride.type == DB_INTERVAL_YM) {
+    if (monthly) {
         /* Whole months from the origin, the last start at or before the
          * datetime. */
         long sy, sm, sd, oy, om, od, months, width, q;
@@ -1295,6 +1308,8 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         *out = db_temporal_part(DB_TIME,v);
     } else if (ins->op == OP_MAKE_TIMESTAMP)
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
+    else if (ins->op == OP_DATE_TRUNC && args[1].type == DB_INTERVAL)
+        return db_pgi_trunc(db, args[0].u.basic.text.data, args[0].u.basic.text.size, &args[1], ins->offset, out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
     else if (args->type == DB_INTERVAL) return db_pgi_extract(db,ins->op,args,ins->offset,out);
     else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);

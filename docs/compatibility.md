@@ -437,7 +437,9 @@ keeps, its own features included.
   (`interval_model = postgresql`): months, days and microseconds, read,
   printed, compared (a month as 30 days), computed and sent on the wire,
   text and binary, as PostgreSQL 16 does, with `justify_*`,
-  `make_interval` and `age` ([PostgreSQL's interval](sql.md#postgresqls-interval)).
+  `make_interval`, `age`, `to_char`, `date_trunc`, `date_bin`, RANGE
+  window offsets and `generate_series` by an interval
+  ([PostgreSQL's interval](sql.md#postgresqls-interval)).
   An interval's time can reach 2562047788 hours as there; a datetime
   stays within the years 1 to 9999. `abs(interval)` and a unary `+` work
   here where PostgreSQL has neither. The library keeps SQL's two interval

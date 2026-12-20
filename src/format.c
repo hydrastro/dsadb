@@ -114,6 +114,28 @@ static void split(const db_value_t *v, parts_t *p)
     db_temporal_t t;
     long thursday, y, m, d;
     memset(p, 0, sizeof(*p));
+    if (v->type == DB_INTERVAL) {
+        /* PostgreSQL's interval: years and months of its months, its days,
+         * hours (past 24 too), minutes, seconds and microseconds of its
+         * time, each with its sign. */
+        long months, days, time, sign;
+        unsigned long mag;
+        db_pgi_of(v, &months, &days, &time);
+        p->interval = 1;
+        p->year = months < 0 ? -(-months / 12) : months / 12;
+        p->month = months - p->year * 12;
+        p->day = days;
+        sign = time < 0 ? -1 : 1;
+        mag = time < 0 ? 0UL - (unsigned long)time : (unsigned long)time;
+        p->hour = sign * (long)(mag / 3600000000UL);
+        mag %= 3600000000UL;
+        p->minute = sign * (long)(mag / 60000000UL);
+        mag %= 60000000UL;
+        p->second = sign * (long)(mag / 1000000UL);
+        p->microsecond = sign * (long)(mag % 1000000UL);
+        p->doy = (p->year * 12 + p->month) * 30 + p->day;
+        return;
+    }
     if (db_is_interval(v->type)) {
         /* PostgreSQL's fields of an interval: its own, each signed; a
          * "day of the year" of 30-day months. */
@@ -747,7 +769,7 @@ db_status_t db_format_function(db_stmt_t *s, const db_instruction_t *ins, const 
     if (ins->op == OP_TO_HEX) return args[0].type == DB_NULL ? DB_OK : to_hex(s, ins, &args[0], out);
     if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
     if (ins->op == OP_TO_CHAR) {
-        if (db_is_temporal(args[0].type) || db_is_interval(args[0].type))
+        if (db_is_temporal(args[0].type) || db_is_any_interval(args[0].type))
             return format_datetime(s, &args[0], &args[1].u.basic.text, out);
         return format_number(s, &args[0], &args[1].u.basic.text, out);
     }

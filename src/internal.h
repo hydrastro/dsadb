@@ -3991,6 +3991,8 @@ db_status_t db_pgi_difference(db_t *db, const db_value_t *a, const db_value_t *b
                               db_value_t *out);
 db_status_t db_pgi_age(db_t *db, const db_value_t *a, const db_value_t *b, size_t offset, db_value_t *out);
 db_status_t db_pgi_extract(db_t *db, db_op_t op, const db_value_t *v, size_t offset, db_value_t *out);
+db_status_t db_pgi_trunc(db_t *db, const char *unit_text, size_t size, const db_value_t *v, size_t offset,
+                         db_value_t *out);
 int db_interval_minutes(const db_value_t *v, long *minutes);
 int db_interval_class(int qualifier);
 size_t db_format_interval(const db_value_t *v, char *out);

@@ -690,8 +690,8 @@ static db_status_t prepare_frame(window_ctx_t *c, const db_window_t *w, frame_in
     if (info->valued_lo < info->valued_hi) {
         int type, intervals;
         type = CELL(c, info->valued_lo, info->key_slot).type;
-        intervals = (w->start_offset && db_is_interval(info->start_value.type)) ||
-                    (w->end_offset && db_is_interval(info->end_value.type));
+        intervals = (w->start_offset && db_is_any_interval(info->start_value.type)) ||
+                    (w->end_offset && db_is_any_interval(info->end_value.type));
         if (intervals) {
             /* Datetime keys take interval offsets (T614). */
             if ((w->start_offset && db_interval_arithmetic_type(OP_ADD, type, info->start_value.type) < 0) ||
@@ -728,7 +728,7 @@ static db_status_t range_bound(window_ctx_t *c, const frame_info_t *info, size_t
     distance = *offset;
     /* INTEGER keys keep checked 32-bit arithmetic: a target outside that
      * range lies beyond every key, just like an infinite one. */
-    if (db_is_interval(distance.type)) {
+    if (db_is_any_interval(distance.type)) {
         /* Datetime keys move by intervals (SQL:2023 T614). */
         if (db_interval_arithmetic_type(OP_ADD, value.type, distance.type) < 0)
             return db_fail(c->s->db, DB_TYPE, 0, "an interval RANGE offset needs a matching datetime key");

@@ -1164,6 +1164,56 @@ db_status_t db_pgi_age(db_t *db, const db_value_t *a, const db_value_t *b, size_
                       ((hour * 60 + min) * 60 + sec) * USECS_PER_SEC + fsec, offset, out);
 }
 
+/* ---- date_trunc ---------------------------------------------------------- */
+
+/* interval_trunc: the fields below the unit zeroed (a quarter keeps its
+ * first month, a decade, century or millennium its first year). */
+db_status_t db_pgi_trunc(db_t *db, const char *unit_text, size_t size, const db_value_t *v, size_t offset,
+                         db_value_t *out)
+{
+    char word[64], message[128];
+    size_t i;
+    long months, days, time, year, mon, hour, min, sec, usec;
+    int unit;
+    for (i = 0; i < size && i < sizeof(word) - 1; i++) word[i] = (char)tolower((unsigned char)unit_text[i]);
+    word[i] = '\0';
+    unit = unit_of(word);
+    if (unit == U_NONE || unit == U_AGO || unit == U_IGNORE) {
+        sprintf(message, "unit \"%.60s\" not recognized for type interval", word);
+        return db_fail_state(db, "22023", DB_RANGE, offset, message);
+    }
+    db_pgi_of(v, &months, &days, &time);
+    year = tdiv(months, MONTHS_PER_YEAR);
+    mon = trem(months, MONTHS_PER_YEAR);
+    hour = tdiv(time, USECS_PER_HOUR);
+    time -= hour * USECS_PER_HOUR;
+    min = tdiv(time, USECS_PER_MINUTE);
+    time -= min * USECS_PER_MINUTE;
+    sec = tdiv(time, USECS_PER_SEC);
+    usec = time - sec * USECS_PER_SEC;
+    switch (unit) {
+    case U_MILLENNIUM: year = tdiv(year, 1000) * 1000; /* FALLTHROUGH */
+    case U_CENTURY: year = tdiv(year, 100) * 100; /* FALLTHROUGH */
+    case U_DECADE: year = tdiv(year, 10) * 10; /* FALLTHROUGH */
+    case U_YEAR: mon = 0; /* FALLTHROUGH */
+    case U_QUARTER: mon = 3 * tdiv(mon, 3); /* FALLTHROUGH */
+    case U_MONTH: days = 0; /* FALLTHROUGH */
+    case U_DAY: hour = 0; /* FALLTHROUGH */
+    case U_HOUR: min = 0; /* FALLTHROUGH */
+    case U_MINUTE: sec = 0; /* FALLTHROUGH */
+    case U_SECOND: usec = 0; break;
+    case U_MILLI: usec = tdiv(usec, 1000) * 1000; break;
+    case U_MICRO: break;
+    default:
+        sprintf(message, "unit \"%.60s\" not supported for type interval", word);
+        return db_fail_state(db, "0A000", DB_UNSUPPORTED, offset, message);
+    }
+    if (!mul_ok(hour, USECS_PER_HOUR, &time) || !add_ok(time, min * USECS_PER_MINUTE, &time) ||
+        !add_ok(time, sec * USECS_PER_SEC + usec, &time))
+        return out_of_range(db, offset);
+    return db_pgi_set(db, year * MONTHS_PER_YEAR + mon, days, time, offset, out);
+}
+
 /* ---- EXTRACT -------------------------------------------------------------- */
 
 static db_status_t decimal_of(db_t *db, long whole, long micros, size_t offset, db_value_t *out)

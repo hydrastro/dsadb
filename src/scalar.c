@@ -512,7 +512,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             actual = (int)args[i].u.basic.integer;
             if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
             if (op == OP_DATE_TRUNC && i == 1) {
-                if (!db_is_temporal(actual)) goto mismatch;
+                if (!db_is_temporal(actual) && actual != DB_INTERVAL) goto mismatch;
             } else {
                 type = op == OP_MAKE_TIMESTAMP ? (i ? DB_TIME : DB_DATE) :
                        op == OP_DATE_TRUNC ? DB_TEXT : DB_INTEGER;

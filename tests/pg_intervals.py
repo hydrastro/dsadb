@@ -5,7 +5,8 @@ microseconds, read, written, compared and computed as PostgreSQL 16 does.
 Every query of tests/intervals_postgres16.txt (hand-written cases, then
 seeded random ones: texts of every kind, arithmetic with datetimes,
 intervals and numbers, comparisons, EXTRACT, justify_*, make_interval,
-age; errors by their SQLSTATE) must give PostgreSQL's answer. Then:
+age, to_char, date_trunc, date_bin, RANGE frames and generate_series;
+errors by their SQLSTATE) must give PostgreSQL's answer. Then:
 columns of the type through reopening, a checkpoint and a dump restored
 under interval_model = standard (pg_catalog.interval names the type
 whatever the model says); arrays; GROUP BY, DISTINCT, joins, an index,

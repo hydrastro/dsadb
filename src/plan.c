@@ -6100,6 +6100,14 @@ db_status_t db_compile(db_stmt_t *s)
             type = s->series->program[0]->type;
             if (s->series->program[1] && db_zone_mixed(type, s->series->program[1]->type))
                 type = DB_TIMESTAMP_TZ;
+            if (type == DB_DATE && s->series->program[2] && db_is_any_interval(s->series->program[2]->type)) {
+                /* Dates by an interval: PostgreSQL's timestamptz series
+                 * under interval_model postgresql (prepared again when it
+                 * changes). */
+                s->resolves = 1;
+                s->resolution_serial = s->db->resolution_serial;
+                if (s->db->settings[DB_SETTING_INTERVAL_MODEL]) type = DB_TIMESTAMP_TZ;
+            }
             s->series->type = (db_type_t)type;
             ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
             s->series->temporal = 1;

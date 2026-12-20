@@ -1444,8 +1444,15 @@ PostgreSQL's reading (`time '10:00' + '1 hour'`, `timestamp '2024-01-02'
 365.25 days), SUM and AVG add field by field, and `justify_hours`,
 `justify_days`, `justify_interval`, `make_interval` (by position or by
 name) and `age` (with one datetime: from today's midnight) are
-PostgreSQL's. The binary wire form is PostgreSQL's too. Months and days
-stay within 32 bits and microseconds within 64, as in PostgreSQL.
+PostgreSQL's. So are `to_char(interval, format)` (hours past 24 kept),
+`date_trunc('unit', interval)` (a quarter keeps its first month, a
+decade, century or millennium its first year; `week` is refused, as
+there), `date_bin` and `time_bucket` widths (months alone bucket by
+months in `time_bucket`; `date_bin` refuses them), RANGE window offsets
+over datetime and interval keys, and `generate_series` of dates by an
+interval, which counts in timestamptz as PostgreSQL's does. The binary
+wire form is PostgreSQL's too. Months and days stay within 32 bits and
+microseconds within 64, as in PostgreSQL.
 
 A column keeps its type whatever the model says later. `pg_catalog.interval`
 names PostgreSQL's interval under either model, and `SHOW CREATE TABLE`
