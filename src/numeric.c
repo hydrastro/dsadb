@@ -130,6 +130,43 @@ static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scal
     }
 }
 
+/* A value (its digits and scale) as PostgreSQL's base 10000 digits see
+ * it: the weight of its first nonzero digit, and that digit (0 and 0
+ * for zero). */
+static void base10000(const magnitude_t *a, int scale, int *weight, int *first)
+{
+    int e, w, i, at, v;
+    if (!a->n) {
+        *weight = *first = 0;
+        return;
+    }
+    e = a->n - 1 - scale;
+    w = e >= 0 ? e / 4 : -((3 - e) / 4);
+    for (i = 3, v = 0; i >= 0; i--) {
+        at = 4 * w + i + scale;
+        v = v * 10 + (at >= 0 && at < a->n ? a->d[at] : 0);
+    }
+    *weight = w;
+    *first = v;
+}
+
+/* A quotient's scale as PostgreSQL chooses it (select_div_scale): enough
+ * for 16 significant digits, no less than either operand's scale, and
+ * here no more than a decimal holds. */
+static int division_scale(const magnitude_t *a, int sa, const magnitude_t *b, int sb)
+{
+    int w1, w2, f1, f2, q, scale;
+    base10000(a, sa, &w1, &f1);
+    base10000(b, sb, &w2, &f2);
+    q = w1 - w2;
+    if (f1 <= f2) q--;
+    scale = 16 - q * 4;
+    if (scale < sa) scale = sa;
+    if (scale < sb) scale = sb;
+    if (scale < 0) scale = 0;
+    return scale > DB_PRECISION ? DB_PRECISION : scale;
+}
+
 static void pack(db_value_t *v, db_type_t type, const magnitude_t *a, int negative, int scale)
 {
     int i;
@@ -496,12 +533,27 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
     } else if (op == OP_DIV || op == OP_REM) {
         if (!b.n) return db_fail(db,DB_RANGE,offset,"division by zero");
         if (op == OP_DIV && type == DB_DECIMAL) {
-            scale = sa > sb ? sa : sb;
-            if (scale < 6) scale = 6;
-            shift(&a, scale+sb-sa);
+            int drop;
+            /* PostgreSQL's scale, its last digit rounded half away from
+             * zero; digits past what a decimal holds rounded off. */
+            scale = division_scale(&a, sa, &b, sb);
+            if (scale + sb - sa < 0) {
+                shift(&a, scale + sb - sa);
+                trim(&a);
+            } else shift(&a, scale+sb-sa);
             divide(&a,&b,&r,&rem);
-            add(&rem,&rem);
-            if (compare(&rem,&b) >= 0) increment(&r);
+            drop = r.n > DB_PRECISION ? r.n - DB_PRECISION : 0;
+            if (drop > scale) drop = scale;
+            if (drop) {
+                int up;
+                up = r.d[drop-1] >= 5;
+                shift(&r, -drop);
+                scale -= drop;
+                if (up) increment(&r);
+            } else {
+                add(&rem,&rem);
+                if (compare(&rem,&b) >= 0) increment(&r);
+            }
         } else {
             scale = align_scales(&a,sa,&b,sb);
             divide(&a,&b,&r,&rem);
@@ -733,8 +785,13 @@ void db_average_result(const db_average_t *avg, db_value_t *out)
     count.n = 0;
     for (n = avg->count; n; n /= 10)
         count.d[count.n++] = (unsigned char)(n % 10);
-    scale = avg->scale < 6 ? 6 : avg->scale;
-    shift(&sum, scale - avg->scale);
+    /* The scale of the sum divided by the count, as PostgreSQL's AVG
+     * gives it. */
+    scale = division_scale(&sum, avg->scale, &count, 0);
+    if (scale < avg->scale) {
+        shift(&sum, scale - avg->scale);
+        trim(&sum);
+    } else shift(&sum, scale - avg->scale);
     divide(&sum, &count, &quotient, &rem);
     drop = quotient.n > DB_PRECISION ? quotient.n - DB_PRECISION : 0;
     if (drop) {

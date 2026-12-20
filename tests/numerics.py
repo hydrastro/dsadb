@@ -8,6 +8,24 @@ getcontext().prec = 160
 rng = random.Random(120)
 cases = []
 
+def division(x, y):
+    """x / y as PostgreSQL rounds it (select_div_scale: 16 significant
+    digits, at least either operand's scale), with digits past 38 rounded
+    off as a DECIMAL holds them."""
+    def first(d):
+        if not d:
+            return 0, 0
+        w = d.adjusted() // 4
+        return w, int(abs(d).scaleb(-4 * w))
+    (w1, f1), (w2, f2) = first(x), first(y)
+    q = w1 - w2 - (1 if f1 <= f2 else 0)
+    scale = min(max(16 - 4 * q, -x.as_tuple().exponent, -y.as_tuple().exponent, 0), 38)
+    exact = abs(x) / abs(y)
+    digits = len(str(int(exact.scaleb(scale))))
+    scale -= min(max(digits - 38, 0), scale)
+    value = exact.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+    return -value if (x < 0) != (y < 0) else value
+
 def check(expression, value):
     if isinstance(value, Decimal):
         value = format(value if value else abs(value), "f")
@@ -22,9 +40,7 @@ for _ in range(120):
             check(f"CAST({a} AS BIGINT) {op} ({b})", value)
     x = Decimal(rng.randrange(-10**18, 10**18)).scaleb(-rng.randrange(1, 12))
     y = Decimal(rng.randrange(1, 10**16) * rng.choice((-1, 1))).scaleb(-rng.randrange(1, 12))
-    digits = max(6, -x.as_tuple().exponent, -y.as_tuple().exponent)
-    for op, value in (("+", x+y), ("-", x-y), ("*", x*y), ("%", x%y),
-                      ("/", (x/y).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))):
+    for op, value in (("+", x+y), ("-", x-y), ("*", x*y), ("%", x%y), ("/", division(x, y))):
         check(f"({x:f}) {op} ({y:f})", value)
     check(f"CAST({x:f} AS DECIMAL(38,2))", x.quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
 

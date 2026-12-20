@@ -163,7 +163,10 @@ For example, `SELECT CAST(0.10 + 0.20 AS DECIMAL(8,2));` returns `0.30`.
 Assignment to DECIMAL rounds halfway away from zero before checking
 precision; assignment and casts to INTEGER, SMALLINT and BIGINT round the
 same way (`CAST(2.5 AS INT)` is 3), as SQL:2023 permits. Decimal
-division rounds to the larger operand scale with a minimum of six places.
+division and `AVG` choose PostgreSQL's scale: enough places for 16
+significant digits and never fewer than either operand has, the last
+place rounded half away from zero (`1 / 3.0` is
+`0.33333333333333333333`, `AVG` of 1, 2 and 2 is `1.6666666666666667`).
 Other arithmetic preserves exact results or reports DB_RANGE when the
 result exceeds the supported precision. BIGINT division truncates toward
 zero. Wide numeric C vectors use exact base-ten strings in `texts`.

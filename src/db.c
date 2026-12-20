@@ -3269,8 +3269,6 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
                 in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
                 if (in && in->type == DB_DECIMAL) out->scale = in->scale;
                 else if (arg->op == OP_CAST || arg->op == OP_TRY_CAST || arg->op == OP_JSON_VALUE) out->scale = arg->value.u.cast.scale;
-                /* AVG gives at least six decimal places (numeric.c). */
-                if (a->kind == AGG_AVG && out->scale < 6) out->scale = 6;
             }
         }
         return 1;

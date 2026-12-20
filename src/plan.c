@@ -1433,8 +1433,16 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
         for (i = 0; i < count; i++) {
             p = (db_projection_t *)ds_vec_at(&s->projections, i);
             if (p->named && strcmp(p->name, expr->name) == 0) {
-                if (key->slot != DB_NONE)
-                    return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous ORDER BY name");
+                /* Two output columns of the name: the same expression
+                 * twice is no ambiguity, as in PostgreSQL. */
+                if (key->slot != DB_NONE) {
+                    const db_projection_t *first;
+                    first = (const db_projection_t *)ds_vec_at(&s->projections, key->slot);
+                    if (first->program && p->program && first->window == p->window &&
+                        same_program(first->program, p->program))
+                        continue;
+                    return db_fail_state(s->db, "42702", DB_TYPE, expr->offset, "ambiguous ORDER BY name");
+                }
                 key->slot = i;
             }
         }
