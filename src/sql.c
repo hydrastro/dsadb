@@ -13,7 +13,8 @@ enum token_kind {
     TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
     /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
     TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
-    TK_EXISTS_ANY, TK_EXISTS_ALL
+    TK_EXISTS_ANY, TK_EXISTS_ALL,
+    TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT  /* & | # << >>: PostgreSQL's bitwise operators */
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -604,8 +605,9 @@ static void advance(parser_t *p)
             } else if (p->position < p->size && p->sql[p->position] == '-') {
                 p->position++;
                 p->token = TK_HASH_MINUS;
-            } else parse_fail(p, DB_SYNTAX, "unsupported SQL character");
+            } else p->token = TK_HASH;
             break;
+        case '&': p->token = TK_AMP; break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
@@ -629,7 +631,7 @@ static void advance(parser_t *p)
         case '|':
             if (p->position < p->size && p->sql[p->position]=='|') {
                 p->position++; p->token=TK_PIPE;
-            } else parse_fail(p,DB_SYNTAX,"expected ||");
+            } else p->token = TK_BAR;
             break;
         case '+': p->token = TK_PLUS; break;
         case '-':
@@ -664,12 +666,16 @@ static void advance(parser_t *p)
             } else if (p->position < p->size && p->sql[p->position] == '@') {
                 /* JSONB's <@ (is contained by). */
                 p->token = TK_CONTAINED; p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '<') {
+                p->token = TK_SHIFT_LEFT; p->position++;
             }
             break;
         case '>':
             p->token = TK_GT;
             if (p->position < p->size && p->sql[p->position] == '=') {
                 p->token = TK_GE; p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '>') {
+                p->token = TK_SHIFT_RIGHT; p->position++;
             }
             break;
         case '!':
@@ -4179,6 +4185,18 @@ static db_expr_t *prefix(parser_t *p)
         if (expr != NULL) expr->left = child;
         return expr;
     }
+    if (p->token == TK_TILDE) {
+        /* ~ x: PostgreSQL's bitwise NOT, with its operators' precedence
+         * (~ 1 + 1 is ~ 2). */
+        db_expr_t *tail;
+        advance(p);
+        child = expression(p, 46);
+        expr = node(p, OP_BITNOT, offset);
+        if (!expr) return NULL;
+        tail = NULL;
+        add_arg(expr, &tail, child);
+        return expr;
+    }
     if (keyword(p, "exists") || keyword(p, "unique")) {
         parser_t next;
         int unique;
@@ -4573,6 +4591,11 @@ static int infix(parser_t *p, db_op_t *op)
         if (p->end - p->start != 1) break;
         *op = OP_JSONB_EXISTS;
         return 45;
+    case TK_AMP: *op = OP_BITAND; return 45;
+    case TK_BAR: *op = OP_BITOR; return 45;
+    case TK_HASH: *op = OP_BITXOR; return 45;
+    case TK_SHIFT_LEFT: *op = OP_SHIFT_LEFT; return 45;
+    case TK_SHIFT_RIGHT: *op = OP_SHIFT_RIGHT; return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -4993,7 +5016,8 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             continue;
         }
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
-            op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op)) {
+            op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op) || op == OP_BITAND || op == OP_BITOR ||
+            op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;

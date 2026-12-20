@@ -834,7 +834,7 @@ typedef enum db_op {
     OP_COLLATE,
     OP_ENUM,                       /* A label of the enumerated type whose labels are value's text. */
     OP_ASCII, OP_CHR, OP_WIDTH_BUCKET, OP_ENCODE, OP_DECODE,
-    OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_BIT_COUNT,
+    OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT, OP_SHIFT_LEFT, OP_SHIFT_RIGHT, OP_BIT_COUNT,
     OP_RANDOM, OP_UUID, OP_MD5, OP_SHA256, OP_SHA1, OP_CRC32, /* digest.c */
     OP_TO_CHAR, OP_TO_DATE, OP_TO_TIMESTAMP, OP_TO_NUMBER, OP_TO_HEX, /* format.c */
     /* DOUBLE PRECISION functions, contiguous from OP_SQRT to OP_PI. */

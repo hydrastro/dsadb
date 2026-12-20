@@ -241,6 +241,13 @@ Use `BITAND(a,b)`, `BITOR(a,b)`, `BITXOR(a,b)`, `BITNOT(a)` and
 operation to 64 bits. INTEGER uses 32 bits. BIT_COUNT returns an INTEGER
 and counts the bits of a negative value in its declared width.
 
+PostgreSQL's operators do the same: `a & b`, `a | b`, `a # b` (exclusive
+or), `~ a`, and the shifts `a << n` and `a >> n`. A shift is as wide as
+what it shifts, takes `n` modulo that width in bits (`1 << 33` is 2), and
+`>>` keeps the sign (`-8 >> 1` is -4); overflow wraps (`2147483647 << 1`
+is -2). These operators, `~` included, bind more loosely than `+` and
+`*` (`1 + 2 & 3` is 3, `~ 1 + 1` is `~ 2`), as in PostgreSQL.
+
 `BIT_AND`, `BIT_OR` and `BIT_XOR` are aggregate extensions. They ignore
 NULLs, return NULL on empty input, and support DISTINCT and FILTER through
 the memory and spill paths. `ANY` and `SOME` are boolean aggregate spellings

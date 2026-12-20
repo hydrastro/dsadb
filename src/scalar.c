@@ -241,8 +241,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         type = DB_INTEGER;
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
-            if (actual == DB_BIGINT) type = DB_BIGINT;
-            else if (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN)
+            /* A shift is as wide as what it shifts. */
+            if (actual == DB_BIGINT && (i == 0 || (op != OP_SHIFT_LEFT && op != OP_SHIFT_RIGHT))) type = DB_BIGINT;
+            else if (actual != DB_INTEGER && actual != DB_BIGINT && actual != DB_NULL && actual != DB_UNKNOWN)
                 goto mismatch;
         }
         *out = op == OP_BIT_COUNT ? DB_INTEGER : type;

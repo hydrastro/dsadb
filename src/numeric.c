@@ -941,11 +941,36 @@ void db_bitwise(db_op_t op, const db_value_t *left, const db_value_t *right, db_
     unsigned int bits;
     unsigned long low;
     long count;
-    width = left->type == DB_BIGINT || right->type == DB_BIGINT ? 8 : 4;
+    int shift;
+    shift = op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT;
+    width = left->type == DB_BIGINT || (!shift && right->type == DB_BIGINT) ? 8 : 4;
     db_primary_key(left, &a);
     if (op != OP_BITNOT && op != OP_BIT_COUNT) db_primary_key(right, &b);
     count = 0;
-    for (i = 0; i < width; i++) {
+    if (shift) {
+        /* PostgreSQL's x << n and x >> n: n taken modulo the width in bits
+         * (as the processor does), >> keeping the sign. */
+        db_key_t r;
+        size_t whole, from;
+        unsigned int part, fill, lo, hi;
+        whole = (size_t)(b.bytes[0] & (unsigned char)(width * 8 - 1));
+        part = (unsigned int)(whole % 8);
+        whole /= 8;
+        fill = op == OP_SHIFT_RIGHT && (a.bytes[width - 1] & 0x80U) ? 0xFFU : 0;
+        for (i = 0; i < width; i++) {
+            if (op == OP_SHIFT_LEFT) {
+                lo = i >= whole ? a.bytes[i - whole] : 0;
+                hi = i >= whole + 1 ? a.bytes[i - whole - 1] : 0;
+                r.bytes[i] = (unsigned char)(((lo << part) | (part ? hi >> (8 - part) : 0)) & 0xFFU);
+            } else {
+                from = i + whole;
+                lo = from < width ? a.bytes[from] : fill;
+                hi = from + 1 < width ? a.bytes[from + 1] : fill;
+                r.bytes[i] = (unsigned char)(((lo >> part) | (part ? hi << (8 - part) : 0)) & 0xFFU);
+            }
+        }
+        for (i = 0; i < width; i++) a.bytes[i] = r.bytes[i];
+    } else for (i = 0; i < width; i++) {
         if (op == OP_BITAND) a.bytes[i] &= b.bytes[i];
         else if (op == OP_BITOR) a.bytes[i] |= b.bytes[i];
         else if (op == OP_BITXOR) a.bytes[i] ^= b.bytes[i];
