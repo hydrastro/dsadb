@@ -1961,17 +1961,20 @@ static PyObject *Connection_rekey(Connection *c, PyObject *args, PyObject *kwarg
 
 static PyObject *Connection_backup(Connection *c, PyObject *args, PyObject *kwargs)
 {
-    static char *names[] = {"directory", "key", "plain", "iterations", NULL};
-    const char *directory, *bytes;
+    static char *names[] = {"directory", "key", "plain", "iterations", "compression", NULL};
+    const char *directory, *bytes, *compression;
     PyObject *key;
     int plain, has;
     unsigned long iterations;
     Py_ssize_t size;
+    db_config_t target;
     db_status_t status;
     key = NULL;
     plain = 0;
     iterations = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$Opk:backup", names, &directory, &key, &plain, &iterations))
+    compression = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$Opkz:backup", names, &directory, &key, &plain, &iterations,
+                                     &compression))
         return NULL;
     if (check_open(c) < 0) return NULL;
     has = key_bytes(key, &bytes, &size);
@@ -1980,8 +1983,20 @@ static PyObject *Connection_backup(Connection *c, PyObject *args, PyObject *kwar
         PyErr_SetString(PyExc_ValueError, "choose key or plain");
         return NULL;
     }
-    status = has || plain ? db_backup_with_key(c->db, directory, bytes, (size_t)size, iterations) :
-                            db_backup(c->db, directory);
+    if (compression && strcmp(compression, "lz4") && strcmp(compression, "off")) {
+        PyErr_SetString(PyExc_ValueError, "compression is 'lz4' or 'off'");
+        return NULL;
+    }
+    if (compression && !has && !plain && db_encrypted(c->db)) {
+        PyErr_SetString(PyExc_ValueError, "an encrypted store's copy with other compression needs key= or plain=True");
+        return NULL;
+    }
+    db_config_init(&target);
+    target.encryption_key = has ? bytes : NULL;
+    target.encryption_key_size = has ? (size_t)size : 0;
+    target.encryption_iterations = iterations;
+    target.page_compression = compression ? !strcmp(compression, "lz4") : db_compressed(c->db);
+    status = has || plain || compression ? db_backup_as(c->db, directory, &target) : db_backup(c->db, directory);
     if (status != DB_OK) return raise_status(c->db, status);
     Py_RETURN_NONE;
 }
@@ -1991,6 +2006,13 @@ static PyObject *Connection_get_encrypted(Connection *c, void *closure)
     (void)closure;
     if (check_open(c) < 0) return NULL;
     return PyBool_FromLong(db_encrypted(c->db));
+}
+
+static PyObject *Connection_get_compressed(Connection *c, void *closure)
+{
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    return PyBool_FromLong(db_compressed(c->db));
 }
 
 static PyObject *Connection_vacuum_indexed(Connection *c, PyObject *unused)
@@ -2200,8 +2222,8 @@ static PyMethodDef Connection_methods[] = {
     {"rekey", (PyCFunction)(void (*)(void))Connection_rekey, METH_VARARGS | METH_KEYWORDS,
      "rekey(key, iterations=0): an encrypted store's new key (str or bytes); no page is rewritten."},
     {"backup", (PyCFunction)(void (*)(void))Connection_backup, METH_VARARGS | METH_KEYWORDS,
-     "backup(directory, *, key=None, plain=False, iterations=0): a base backup, sealed as the store is, "
-     "under a key of its own, or plain."},
+     "backup(directory, *, key=None, plain=False, iterations=0, compression=None): a base backup, sealed and "
+     "compressed as the store is, or under a key of its own, plain, compressed ('lz4') or not ('off')."},
     {"integrity_check", (PyCFunction)Connection_integrity_check, METH_NOARGS,
      "Raise unless the stored rows, keys and indexes are consistent."},
     {"set_clock", (PyCFunction)Connection_set_clock, METH_VARARGS,
@@ -2245,6 +2267,7 @@ static PyGetSetDef Connection_getset[] = {
     {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
     {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
     {"encrypted", (getter)Connection_get_encrypted, NULL, "Whether the live store is encrypted.", NULL},
+    {"compressed", (getter)Connection_get_compressed, NULL, "Whether the live store's pages are compressed.", NULL},
     {"paged_spill_stats", (getter)Connection_get_paged_spill_stats, NULL, "Private transaction I/O or None.", NULL},
     {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},
     {"live_index_stats", (getter)Connection_get_live_index_stats, NULL, "Live index replay counters or None.", NULL},
@@ -2267,11 +2290,12 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout",
                             "buffer_pool", "paged_write", "write_memory", "temp_directory", "write_spill_limit",
-                            "key", "key_iterations", NULL};
+                            "key", "key_iterations", "page_compression", NULL};
     const char *snapshot, *load, *live, *temp_directory, *key_data;
     int reader, paged_write;
     Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit, key_size;
     unsigned long key_iterations;
+    const char *page_compression;
     PyObject *timeout, *key;
     db_config_t config;
     db_status_t status;
@@ -2283,10 +2307,16 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     memory_limit = sort_memory = buffer_pool = write_memory = write_spill_limit = -1;
     timeout = key = NULL;
     key_iterations = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnznOk:connect", names, &snapshot, &load,
+    page_compression = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnznOkz:connect", names, &snapshot, &load,
                                      &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool, &paged_write,
-                                     &write_memory, &temp_directory, &write_spill_limit, &key, &key_iterations))
+                                     &write_memory, &temp_directory, &write_spill_limit, &key, &key_iterations,
+                                     &page_compression))
         return NULL;
+    if (page_compression && strcmp(page_compression, "lz4") && strcmp(page_compression, "off")) {
+        PyErr_SetString(PyExc_ValueError, "page_compression is 'lz4' or 'off'");
+        return NULL;
+    }
     if (key_bytes(key, &key_data, &key_size) < 0) return NULL;
     if (key_data && !live) {
         PyErr_SetString(PyExc_ValueError, "key applies to live directories");
@@ -2318,6 +2348,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     config.encryption_key = key_data;
     config.encryption_key_size = (size_t)key_size;
     config.encryption_iterations = key_iterations;
+    config.page_compression = page_compression && !strcmp(page_compression, "lz4");
     db = NULL;
     if (snapshot) status = db_open_snapshot_reader(&config, snapshot, &db);
     else if (load) status = db_open_snapshot(&config, load, &db);
@@ -2463,7 +2494,7 @@ static PyMethodDef module_methods[] = {
     {"connect", (PyCFunction)(void (*)(void))dsadb_connect, METH_VARARGS | METH_KEYWORDS,
      "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None, "
      "timeout=None, buffer_pool=None, paged_write=False, write_memory=-1, temp_directory=None, write_spill_limit=-1, "
-     "key=None, key_iterations=0)"},
+     "key=None, key_iterations=0, page_compression=None)"},
     {NULL, NULL, 0, NULL}
 };
 

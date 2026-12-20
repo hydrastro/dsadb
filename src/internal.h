@@ -493,6 +493,7 @@ typedef enum db_info_kind {
     INFO_DSADB_CUBES,              /* The cubes MDX reads (cube.c). */
     INFO_DSADB_INDEX_ADVICE,       /* Indexes the scans seen would have used (analyze.c). */
     INFO_DSADB_LEDGER,             /* Each ledger table's rows and hash (ledger.c). */
+    INFO_DSADB_STORE,              /* The live store's files: sealed, compressed (live.c). */
     /* pg_catalog's relations of what dsadb has none of, empty, as pg_dump
      * and other tools read them (pg_catalog.c). */
     INFO_PG_OPERATOR, INFO_PG_OPCLASS, INFO_PG_OPFAMILY, INFO_PG_CONVERSION, INFO_PG_CAST, INFO_PG_AGGREGATE,
@@ -3775,6 +3776,8 @@ void db_sha256_compress(unsigned long h[8], const unsigned char *block);
 void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16]);
 /* Pages of an encrypted store that failed their tag (live.c). */
 unsigned long db_store_seal_failures(const db_t *db);
+/* A live store whose pages are compressed (pack.c). */
+int db_store_compressed(const db_t *db);
 void db_pbkdf2_sha256(const unsigned char *password, size_t size, const unsigned char *salt, size_t salt_size,
                       unsigned long rounds, unsigned char out[32]);
 unsigned long db_random32(db_t *db);

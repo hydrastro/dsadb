@@ -9,6 +9,10 @@ live index, paged readers and the buffer pool's heap over sealed pages,
 sorts and a paged writer's transaction spilled to sealed temporary files,
 a writer killed mid-stream, and the command line's options.
 
+The stores here keep their pages plain under the seal, whose layout the
+damage checks write to: tests/compression.py damages compressed ones
+(sealed too when DSADB_TEST_KEY is set).
+
     python3 tests/encryption.py PYTHON_MODULE DSADB LIBDSADB.so
 """
 import ctypes
@@ -25,6 +29,8 @@ import time
 
 PAGE = 4096
 SEALED = PAGE + 32
+# make test-compressed's switch: not for these stores (above).
+os.environ.pop("DSADB_TEST_COMPRESS", None)
 CHECKS = [0]
 
 

@@ -34,14 +34,14 @@ SIMD_CFLAGS = $(if $(filter 1 native,$(SIMD)),-DDSADB_SIMD -ffp-contract=off) $(
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/incremental.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/hnsw.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/write_times.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c src/ledger.c src/arrow.c src/simd.c src/cipher.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/incremental.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/hnsw.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/write_times.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c src/ledger.c src/arrow.c src/simd.c src/cipher.c src/pack.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
 PYTHON_SUFFIX ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")' 2>/dev/null)
 PYTHON_MODULE = $(BUILD_DIR)/python/dsadb$(PYTHON_SUFFIX)
 
-.PHONY: all test check-headers test-differential test-torture test-encrypted test-python python bench bench-complete clean install deps
+.PHONY: all test check-headers test-differential test-torture test-encrypted test-compressed test-python python bench bench-complete clean install deps
 all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb-cli.a
 
 $(BUILD_DIR):
@@ -157,6 +157,15 @@ $(BUILD_DIR)/test-cipher-portable: tests/test_cipher.c src/cipher.c $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -DDB_POLY_PORTABLE $(INCLUDES) $(LDFLAGS) \
 	  -o $@ tests/test_cipher.c src/cipher.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+# Compressed pages against a model, reopened, and crashed every way.
+$(BUILD_DIR)/test-pack: tests/test_pack.c $(BUILD_DIR)/libdsadb.a src/pack.h | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ tests/test_pack.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-pack
+test-pack: $(BUILD_DIR)/test-pack
+	./$(BUILD_DIR)/test-pack
+
 .PHONY: test-cipher
 test-cipher: $(BUILD_DIR)/test-cipher $(BUILD_DIR)/test-cipher-portable
 	./$(BUILD_DIR)/test-cipher > $(BUILD_DIR)/cipher-wide.txt
@@ -241,7 +250,7 @@ $(BUILD_DIR)/test-live-io: tests/live_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=pread,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-$(BUILD_DIR)/test-wal-crash: tests/wal_crash.c $(BUILD_DIR)/libdsadb.a src/snapshot.h src/cipher.h
+$(BUILD_DIR)/test-wal-crash: tests/wal_crash.c $(BUILD_DIR)/libdsadb.a src/snapshot.h src/cipher.h src/pack.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
@@ -319,6 +328,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/replication.py $(abspath $(BUILD_DIR)/libdsadb.so) 4
 	$(PYTHON) tests/simulation.py $(abspath $(BUILD_DIR)/libdsadb.so) 8
 	$(PYTHON) tests/encryption.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/compression.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/buffer.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -415,7 +425,7 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings test-compress test-simd test-cipher test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
+test-embedded: embedded test-postings test-compress test-simd test-cipher test-pack test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-graph-partition
@@ -529,6 +539,18 @@ test-encrypted: all $(PYTHON_MODULE) $(BUILD_DIR)/test-db $(BUILD_DIR)/test-sqlc
 	DSADB_TEST_KEY=dsadb-test ./$(BUILD_DIR)/test-live-io
 	./$(BUILD_DIR)/test-wal-crash
 	DSADB_TEST_KEY=dsadb-test $(MAKE) test-python
+
+# Every live store made with compressed pages (DSADB_TEST_COMPRESS:
+# pack.c's map and records under every data file); with DSADB_TEST_KEY
+# set as well, compressed and encrypted.
+test-compressed: all $(PYTHON_MODULE) $(BUILD_DIR)/test-db $(BUILD_DIR)/test-sqlcli $(BUILD_DIR)/test-live-io \
+                 $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-pack
+	./$(BUILD_DIR)/test-pack
+	DSADB_TEST_COMPRESS=1 ./$(BUILD_DIR)/test-db
+	DSADB_TEST_COMPRESS=1 ./$(BUILD_DIR)/test-sqlcli
+	DSADB_TEST_COMPRESS=1 ./$(BUILD_DIR)/test-live-io
+	./$(BUILD_DIR)/test-wal-crash
+	DSADB_TEST_COMPRESS=1 $(MAKE) test-python
 
 bench: $(BUILD_DIR)/bench
 	./$(BUILD_DIR)/bench

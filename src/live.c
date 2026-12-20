@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "snapshot.h"
 #include "cipher.h"
+#include "pack.h"
 #include <dsa/structures/posix_store.h>
 #include <dsa/structures/wal_store.h>
 #include <errno.h>
@@ -44,6 +45,7 @@ typedef struct live_key {
     unsigned long rounds;
     int given;                      /* The caller's, not DSADB_TEST_KEY's. */
     const db_keyring_t *adopt;      /* Another store's keys: a base backup's copy. */
+    int compress;                   /* A new store's pages compressed (pack.c). */
 } live_key_t;
 
 static db_status_t checkpoint_committed(db_t *db);
@@ -323,12 +325,15 @@ db_status_t db_open_live_store_keyed(const db_config_t *config, const char *path
  * missing). Sealed with config's key when config is given (NULL bytes:
  * plain), else with a copy of keys: an encrypted source's, so that the
  * backup opens with the same passphrase. */
-db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, const db_config_t *config,
-                                 int existing, db_t **out)
+db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, int compress,
+                                 const db_config_t *config, int existing, db_t **out)
 {
     live_key_t key;
     key_of(config, &key);
-    if (!config) key.adopt = keys;
+    if (!config) {
+        key.adopt = keys;
+        key.compress |= compress;
+    }
     if (existing) return open_store_only(path, &key, out);
     return open_live_keyed(NULL, &key, path, NULL, LIVE_RESIDENT, out);
 }
@@ -346,6 +351,16 @@ int db_encrypted(const db_t *db)
 unsigned long db_store_seal_failures(const db_t *db)
 {
     return db_keyring_failures(db_store_keys(db));
+}
+
+int db_store_compressed(const db_t *db)
+{
+    return db && db->live && db_pack_stats(&db->live->data, NULL);
+}
+
+int db_store_pack_stats(const db_t *db, db_pack_stats_t *out)
+{
+    return db && db->live && db_pack_stats(&db->live->data, out);
 }
 
 db_status_t db_rekey(db_t *db, const void *key, size_t size, unsigned long iterations)
@@ -728,25 +743,58 @@ static db_status_t open_member(db_t *db, const char *name, int creating,
     return DB_OK;
 }
 
-/* A member's pages: plain, or sealed (an encrypted store's, a page of
- * DB_PAGE_BYTES kept as DB_CIPHER_PAGE). */
-static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd, unsigned member)
+/* A member's blocks of size bytes (pages; a compressed data file's
+ * blocks of four): plain, or sealed (an encrypted store's, each kept in
+ * DB_CIPHER_TRAILER bytes more). */
+static db_status_t attach_blocks(db_t *db, ds_page_store_t *store, int *fd, unsigned member, size_t size)
 {
     ds_page_store_t inner;
     db_status_t status;
     ds_status_t rc;
     if (!db->live->keys) {
-        rc = ds_page_store_posix_fd(store, *fd, DB_PAGE_BYTES, &db->context);
+        rc = ds_page_store_posix_fd(store, *fd, size, &db->context);
         if (rc != DS_OK) return db_store_error(db, rc);
         *fd = -1;
         return DB_OK;
     }
-    rc = ds_page_store_posix_fd(&inner, *fd, DB_CIPHER_PAGE, &db->context);
+    rc = ds_page_store_posix_fd(&inner, *fd, size + DB_CIPHER_TRAILER, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     *fd = -1;
     status = db_cipher_store(db, store, &inner, db->live->keys, member);
     if (status != DB_OK) ds_page_store_close(&inner);
     return status;
+}
+
+static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd, unsigned member)
+{
+    return attach_blocks(db, store, fd, member, DB_PAGE_BYTES);
+}
+
+/* Whether a data file holds compressed pages: a superblock's magic in
+ * either slot (read through the seal when the store is encrypted); -1
+ * when it cannot be read, -2 without memory. */
+static int packed_file(db_t *db, int fd)
+{
+    unsigned char *block, magic[4];
+    unsigned long slot;
+    ssize_t n;
+    int found;
+    found = 0;
+    block = db->live->keys ? (unsigned char *)db_alloc(db, 2 * DB_PACK_BLOCK + DB_CIPHER_TRAILER) : NULL;
+    if (db->live->keys && !block) return -2;
+    for (slot = 0; slot < 2 && !found; slot++) {
+        if (block) found = db_cipher_block(db->live->keys, fd, DB_MEMBER_DATA, slot, DB_PACK_BLOCK,
+                                           block + DB_PACK_BLOCK, block) && !memcmp(block, "DSPK", 4);
+        else {
+            do { n = pread(fd, magic, 4, (off_t)(slot * DB_PACK_BLOCK)); } while (n < 0 && errno == EINTR);
+            found = n == 4 && !memcmp(magic, "DSPK", 4);
+        }
+    }
+    if (block) {
+        db_wipe(block, 2 * DB_PACK_BLOCK + DB_CIPHER_TRAILER);
+        db_free(db, block);
+    }
+    return found;
 }
 
 /* The bytes a page of the store's files takes. */
@@ -1028,7 +1076,7 @@ static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
     return DB_OK;
 }
 
-static db_status_t open_stores(db_t *db, int creating)
+static db_status_t open_stores(db_t *db, int creating, int compress)
 {
     struct db_live *live;
     struct stat data_info, log_info;
@@ -1043,11 +1091,15 @@ static db_status_t open_stores(db_t *db, int creating)
     if (status != DB_OK) goto done;
     if (creating) {
         /* An initializing directory has never admitted a transaction
-         * (its log may hold the two pages a plain attempt wrote). */
-        if (data_info.st_size != 0 || log_info.st_size > 2 * (off_t)DB_CIPHER_PAGE) {
+         * (its log may hold the two pages a plain attempt wrote, its data
+         * file the superblocks a compressed one did). */
+        if (data_info.st_size > 2 * (off_t)(DB_PACK_BLOCK + DB_CIPHER_TRAILER) ||
+            log_info.st_size > 2 * (off_t)DB_CIPHER_PAGE) {
             status = DB_CORRUPT; goto done;
         }
-        if (ftruncate(log_fd, 0) != 0 || sync_fd(data_fd) != 0) { status = DB_IO; goto done; }
+        if (ftruncate(log_fd, 0) != 0 || ftruncate(data_fd, 0) != 0 || sync_fd(data_fd) != 0) {
+            status = DB_IO; goto done;
+        }
     } else if (log_info.st_size < 2 * page) {
         status = DB_CORRUPT; goto done;
     }
@@ -1061,7 +1113,21 @@ static db_status_t open_stores(db_t *db, int creating)
         if (status != DB_OK) goto done;
     }
     live->opening = live->mode == LIVE_READER || live->mode == LIVE_WRITER;
-    status = attach(db, &live->data, &data_fd, DB_MEMBER_DATA);
+    /* Compressed pages: made so with the store, found by their superblock. */
+    {
+        int packed;
+        packed = creating ? compress : packed_file(db, data_fd);
+        if (packed < 0) status = packed == -2 ? db_alloc_error(db) : DB_IO;
+        else if (!packed) status = attach(db, &live->data, &data_fd, DB_MEMBER_DATA);
+        else {
+            ds_page_store_t inner;
+            status = attach_blocks(db, &inner, &data_fd, DB_MEMBER_DATA, DB_PACK_BLOCK);
+            if (status == DB_OK) {
+                status = db_pack_open(db, &live->data, &inner, creating, live->mode == LIVE_READER);
+                if (status != DB_OK) ds_page_store_close(&inner);
+            }
+        }
+    }
     if (status == DB_OK) status = attach_log(db, &live->log, &log_fd);
     if (status == DB_OK) status = wal_open(db);
     /* A recovered commit marker may have survived an earlier failed sync
@@ -1082,6 +1148,10 @@ static void key_of(const db_config_t *config, live_key_t *key)
 {
     const char *test;
     memset(key, 0, sizeof(*key));
+    /* DSADB_TEST_COMPRESS: every store made compressed (make
+     * test-compressed). */
+    test = getenv("DSADB_TEST_COMPRESS");
+    key->compress = (config && config->page_compression > 0) || (test && *test && strcmp(test, "0"));
     if (config && config->encryption_key && config->encryption_key_size) {
         key->bytes = (const unsigned char *)config->encryption_key;
         key->size = config->encryption_key_size;
@@ -1191,7 +1261,7 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     }
     status = open_keys(db, dir, !ready, key);
     if (status != DB_OK) return status;
-    status = open_stores(db, !ready);
+    status = open_stores(db, !ready, key ? key->compress : 0);
     if (status != DB_OK) return status;
     if (!ready) {
         /* Persist both member names before publishing the ready marker. */

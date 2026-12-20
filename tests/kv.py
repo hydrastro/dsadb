@@ -1,6 +1,7 @@
 """K01 integer maps compared against a dictionary and a separate SQL table."""
 import importlib.util
 from pathlib import Path
+import os
 import random
 import sys
 import tempfile
@@ -10,6 +11,13 @@ dsadb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dsadb)
 missing = dsadb.MISSING
 
+
+# A compressed store (make test-compressed) reads and fills blocks of four
+# pages: its paged reader holds one more, its writer two and a compression
+# buffer, and a sealed one's writer another to seal a block in.
+COMPRESSED = bool(os.environ.get("DSADB_TEST_COMPRESS"))
+READER_ROOM = 20480 if COMPRESSED else 0
+WRITER_ROOM = 40960 + (16384 if os.environ.get("DSADB_TEST_KEY") else 0) if COMPRESSED else 0
 
 def error(kind, fn, *args, **kwargs):
     try:
@@ -481,7 +489,7 @@ def walk_runs(folder):
         m.put(88,None)
         m.put(-7777,1)
         db.execute("COMMIT")
-    with dsadb.connect(live=path,reader=True,memory_limit=196608) as db:
+    with dsadb.connect(live=path,reader=True,memory_limit=196608+READER_ROOM) as db:
         m = db.kv("t","k","v")
         expected = {k:k for k in range(-10000,10001) if k not in (7001,0) and not 45 <= k <= 899}
         expected.update({10501:0,41:-41,-41:41,88:None,-7777:1})
@@ -489,7 +497,7 @@ def walk_runs(folder):
             counters = db.indexed_stats
             assert m.scan(limit=25000,reverse=rev) == sorted(expected.items(),reverse=rev)
             assert db.indexed_stats["key_probes"] - counters["key_probes"] == 1
-            assert db.memory_stats["peak"] <= 196608
+            assert db.memory_stats["peak"] <= 196608+READER_ROOM
         db.integrity_check()
     print("Forward and reverse live B+ tree walks across edits and sparse IDs passed")
 
@@ -602,7 +610,7 @@ def sweep_ranges(folder, paged):
     path = str(folder / ("sweep-paged" if paged else "sweep-resident"))
     earlier, now = "2040-01-01 00:00:00", "2040-01-02 00:00:00"
     future = "2040-01-03 00:00:00"
-    cap = 384 * 1024 if paged else 16 * 1024**2
+    cap = 384 * 1024 + WRITER_ROOM if paged else 16 * 1024**2
     n = 12000 if paged else 300
     with dsadb.connect(live=path) as init:
         init.execute("CREATE TABLE t(k INT PRIMARY KEY, v INT, e TIMESTAMP(6))")
@@ -697,7 +705,7 @@ def sweep_pages(folder, paged):
             init.execute("INSERT INTO t SELECT value, value, NULL FROM generate_series(10000,22000)")
         init.execute("COMMIT")
         init.vacuum_indexed()
-    cap = 384 * 1024 if paged else 16 * 1024**2
+    cap = 384 * 1024 + WRITER_ROOM if paged else 16 * 1024**2
     selected = "SELECT k FROM t WHERE k<10000 OR k>=2147483646 ORDER BY k"
     with dsadb.connect(live=path,paged_write=paged,memory_limit=cap) as db:
         db.set_clock(now)
@@ -762,7 +770,7 @@ def multiple_maps(folder, paged):
         if paged:
             init.execute("INSERT INTO a SELECT value,value,NULL FROM generate_series(10000,22000)")
         init.vacuum_indexed()
-    cap = 512 * 1024 if paged else 16 * 1024**2
+    cap = 512 * 1024 + WRITER_ROOM if paged else 16 * 1024**2
     with dsadb.connect(live=path,paged_write=paged,memory_limit=cap) as db:
         a, b = [db.kv(name,"k","v",expiry="e") for name in "ab"]
         alias = db.kv("a","k","v","e")

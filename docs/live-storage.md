@@ -52,7 +52,10 @@ A missing member in an established store is an error. For a portable copy,
 export a snapshot with `--database directory --save backup.snap </dev/null`.
 An [encrypted store](storage.md#encrypted-stores) has a third member,
 `dsadb.keys`, written and synced before `dsadb.ready` is published, and
-keeps each logical page below sealed in 4128 bytes.
+keeps each logical page below sealed in 4128 bytes. A store made with
+[compressed pages](storage.md#compressed-pages) keeps the data file's
+logical pages LZ4-compressed in blocks of 16384 bytes under a map of its
+own; the log's pages are as below.
 
 Each nonempty SQL commit appends a page-aligned segment to the logical DSA
 page store. The existing snapshot codec supplies the column types and cell

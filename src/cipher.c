@@ -393,9 +393,11 @@ struct db_keyring {
     long pid;
     int ephemeral;
     unsigned char file[DB_KEYS_BYTES];
-    /* One inner page that the stores sealed with these keys share: each
-     * call fills and empties it before returning, and a handle's stores
-     * are called from one thread at a time. */
+    /* One inner page, the largest a store sealed with these keys has
+     * needed (made at its first call, not before: a reader of compressed
+     * pages, which reads in place, never makes one of a block's size),
+     * that they share: each call fills and empties it before returning,
+     * and a handle's stores are called from one thread at a time. */
     unsigned char *page;
     size_t page_size;
 };
@@ -704,7 +706,6 @@ typedef struct cipher_store {
     db_t *db;
     unsigned member;
     size_t size;                    /* A page's bytes; the inner store's are DB_CIPHER_TRAILER more. */
-    unsigned char *page;            /* One inner page: the keys' shared one. */
 } cipher_store_t;
 
 /* A page's associated data: its member, number and key generation. */
@@ -738,21 +739,47 @@ static int open_page(db_keyring_t *k, unsigned member, unsigned long page, const
     return db_aead_open(k->key, t, aad, sizeof(aad), in, out, size, t + DB_CIPHER_NONCE);
 }
 
+/* The shared inner page, as wide as c's. */
+static ds_status_t room(cipher_store_t *c)
+{
+    unsigned char *larger;
+    db_keyring_t *k;
+    k = c->keys;
+    if (k->page_size >= c->size + DB_CIPHER_TRAILER) return DS_OK;
+    larger = (unsigned char *)db_alloc(c->db, c->size + DB_CIPHER_TRAILER);
+    if (!larger) return DS_ERR_ALLOC;
+    if (k->page) {
+        db_wipe(k->page, k->page_size);
+        db_free(c->db, k->page);
+    }
+    k->page = larger;
+    k->page_size = c->size + DB_CIPHER_TRAILER;
+    return DS_OK;
+}
+
+/* The inner page in held (as wide as the inner store's), opened in place
+ * into its first c->size bytes. */
+static void open_in_place(cipher_store_t *c, unsigned long page, unsigned char *held, unsigned char *out)
+{
+    if (unwritten(held + c->size)) {
+        memset(out, 0, c->size);
+        return;
+    }
+    if (!open_page(c->keys, c->member, page, held, out, c->size)) {
+        c->keys->failures++;
+        memset(out, 0xA5, c->size);
+    }
+}
+
 static ds_status_t cipher_read(void *impl, unsigned long page, void *buf)
 {
     cipher_store_t *c;
     ds_status_t rc;
     c = (cipher_store_t *)impl;
-    rc = ds_page_store_read(&c->inner, page, c->page);
+    rc = room(c);
+    if (rc == DS_OK) rc = ds_page_store_read(&c->inner, page, c->keys->page);
     if (rc != DS_OK) return rc;
-    if (unwritten(c->page + c->size)) {
-        memset(buf, 0, c->size);
-        return DS_OK;
-    }
-    if (!open_page(c->keys, c->member, page, c->page, (unsigned char *)buf, c->size)) {
-        c->keys->failures++;
-        memset(buf, 0xA5, c->size);
-    }
+    open_in_place(c, page, c->keys->page, (unsigned char *)buf);
     return DS_OK;
 }
 
@@ -760,14 +787,17 @@ static ds_status_t cipher_write(void *impl, unsigned long page, const void *buf)
 {
     cipher_store_t *c;
     unsigned char aad[16], *t;
+    ds_status_t rc;
     c = (cipher_store_t *)impl;
-    t = c->page + c->size;
+    rc = room(c);
+    if (rc != DS_OK) return rc;
+    t = c->keys->page + c->size;
     if (!next_nonce(c->keys, t)) return DS_ERR_IO;
     put32(t + DB_CIPHER_NONCE + DB_CIPHER_TAG, c->keys->generation);
     page_aad(aad, c->member, page, c->keys->generation);
-    db_aead_seal(c->keys->key, t, aad, sizeof(aad), (const unsigned char *)buf, c->page, c->size,
+    db_aead_seal(c->keys->key, t, aad, sizeof(aad), (const unsigned char *)buf, c->keys->page, c->size,
                  t + DB_CIPHER_NONCE);
-    return ds_page_store_write(&c->inner, page, c->page);
+    return ds_page_store_write(&c->inner, page, c->keys->page);
 }
 
 static ds_status_t cipher_sync(void *impl)
@@ -790,7 +820,7 @@ static void cipher_close(void *impl)
     cipher_store_t *c;
     c = (cipher_store_t *)impl;
     ds_page_store_close(&c->inner);
-    db_wipe(c->page, c->size + DB_CIPHER_TRAILER);
+    if (c->keys->page) db_wipe(c->keys->page, c->keys->page_size);
     db_free(c->db, c);
 }
 
@@ -808,13 +838,6 @@ db_status_t db_cipher_store(db_t *db, ds_page_store_t *store, ds_page_store_t *i
     cipher_store_t *c;
     if (inner->page_size <= DB_CIPHER_TRAILER + 16)
         return db_fail(db, DB_ERROR, 0, "encrypted pages need a wider store");
-    if (keys->page && keys->page_size != inner->page_size)
-        return db_fail(db, DB_ERROR, 0, "one key seals pages of one size");
-    if (!keys->page) {
-        keys->page = (unsigned char *)db_alloc(db, inner->page_size);
-        if (!keys->page) return db_alloc_error(db);
-        keys->page_size = inner->page_size;
-    }
     c = (cipher_store_t *)db_alloc(db, sizeof(*c));
     if (!c) return db_alloc_error(db);
     c->inner = *inner;
@@ -822,28 +845,46 @@ db_status_t db_cipher_store(db_t *db, ds_page_store_t *store, ds_page_store_t *i
     c->db = db;
     c->member = member;
     c->size = inner->page_size - DB_CIPHER_TRAILER;
-    c->page = keys->page;
     store->ops = &cipher_ops[inner->ops->traits & 7u];
     store->impl = c;
     store->page_size = c->size;
     return DB_OK;
 }
 
+ds_status_t db_cipher_read_into(ds_page_store_t *store, unsigned long page, unsigned char *buf)
+{
+    cipher_store_t *c;
+    ds_status_t rc;
+    int i, ours;
+    for (i = ours = 0; i < 8; i++) ours |= store->ops == &cipher_ops[i];
+    if (!ours) return ds_page_store_read(store, page, buf);
+    c = (cipher_store_t *)store->impl;
+    rc = ds_page_store_read(&c->inner, page, buf);
+    if (rc == DS_OK) open_in_place(c, page, buf, buf);
+    return rc;
+}
+
 int db_cipher_first_page(db_keyring_t *keys, int fd, unsigned member, unsigned char *out)
 {
     unsigned char page[DB_CIPHER_PAGE];
-    size_t done;
-    ssize_t n;
     int ok;
+    ok = db_cipher_block(keys, fd, member, 0, DB_PAGE_BYTES, page, out);
+    db_wipe(page, sizeof(page));
+    return ok;
+}
+
+int db_cipher_block(db_keyring_t *keys, int fd, unsigned member, unsigned long index, size_t size,
+                    unsigned char *scratch, unsigned char *out)
+{
+    size_t done, physical;
+    ssize_t n;
+    physical = size + DB_CIPHER_TRAILER;
     done = 0;
-    while (done < sizeof(page)) {
-        n = pread(fd, page + done, sizeof(page) - done, (off_t)done);
+    while (done < physical) {
+        n = pread(fd, scratch + done, physical - done, (off_t)(index * physical + done));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         done += (size_t)n;
     }
-    ok = done == sizeof(page) && !unwritten(page + DB_PAGE_BYTES) &&
-         open_page(keys, member, 0, page, out, DB_PAGE_BYTES);
-    db_wipe(page, sizeof(page));
-    return ok;
+    return done == physical && !unwritten(scratch + size) && open_page(keys, member, index, scratch, out, size);
 }

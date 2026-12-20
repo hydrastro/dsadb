@@ -1235,7 +1235,7 @@ static db_status_t backup_into(db_t *db, const char *directory, int refresh, uns
     from = 0;
     copy = NULL;
     if (refresh && db_backup_label_read(directory, &label) &&
-        db_open_backup_store(directory, db_store_keys(db), target, 1, &copy) == DB_OK) {
+        db_open_backup_store(directory, db_store_keys(db), db_store_compressed(db), target, 1, &copy) == DB_OK) {
         from = refresh_from(db, copy, &label, pages);
         status = db_store_refresh_begin(copy);
         if (status != DB_OK) {
@@ -1244,7 +1244,7 @@ static db_status_t backup_into(db_t *db, const char *directory, int refresh, uns
             return status;
         }
     } else {
-        status = db_open_backup_store(directory, db_store_keys(db), target, 0, &copy);
+        status = db_open_backup_store(directory, db_store_keys(db), db_store_compressed(db), target, 0, &copy);
         if (status != DB_OK) return db_fail(db, status, 0, "cannot make the backup's live directory");
         if (db_store_pages(copy) != 0) {
             db_close(copy);
@@ -1293,7 +1293,22 @@ db_status_t db_backup_with_key(db_t *db, const char *directory, const void *key,
     target.encryption_key = key;
     target.encryption_key_size = key ? size : 0;
     target.encryption_iterations = iterations;
+    target.page_compression = db_store_compressed(db);
     return backup_into(db, directory, 0, NULL, &target);
+}
+
+db_status_t db_backup_as(db_t *db, const char *directory, const db_config_t *target)
+{
+    db_config_t full;
+    if (!target) return db_backup(db, directory);
+    full = *target;
+    if (!full.encryption_key) full.encryption_key_size = 0;
+    return backup_into(db, directory, 0, NULL, &full);
+}
+
+int db_compressed(const db_t *db)
+{
+    return db_store_compressed(db);
 }
 
 db_status_t db_backup_refresh(db_t *db, const char *directory, unsigned long *first)

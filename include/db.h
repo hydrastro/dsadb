@@ -113,6 +113,11 @@ typedef struct db_config {
     const void *encryption_key;
     size_t encryption_key_size;
     unsigned long encryption_iterations;
+    /* A live store made with page_compression 1 keeps its data file's
+     * pages LZ4-compressed, packed into its blocks under a map written at
+     * each checkpoint; 0 keeps them plain. An existing store keeps what it
+     * was made with. */
+    int page_compression;
 } db_config_t;
 
 typedef enum db_sort_method {
@@ -500,6 +505,11 @@ db_status_t db_backup(db_t *db, const char *directory);
  * encrypted, an encrypted one plain, or one gets a new store key. */
 db_status_t db_backup_with_key(db_t *db, const char *directory, const void *key, size_t size,
                                unsigned long iterations);
+/* A base backup made as target says: its encryption key (none: plain)
+ * and page_compression, the source's whatever they are. */
+db_status_t db_backup_as(db_t *db, const char *directory, const db_config_t *target);
+/* 1 for a live store whose pages are compressed. */
+int db_compressed(const db_t *db);
 /* A base backup made before into directory brought up to now (dsadb
  * --base-backup DIR --incremental): when neither store was rewritten
  * since its label (their instances, page 0 alike), only the pages from

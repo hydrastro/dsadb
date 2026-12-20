@@ -716,6 +716,7 @@ static void usage(FILE *out)
         "                    database: a new one made with it is encrypted, an existing one needs it\n",
         "  --key-iterations N  PBKDF2 rounds for a key a store is made or rekeyed with (256000)\n",
         "  --new-key-file FILE  give an encrypted database (--database DIR --key-file OLD) a new key\n",
+        "  --page-compression lz4|off  a new live database's data file compressed (or not)\n",
         "  --memory-stats  --sort-stats  --join-stats  --scan-stats\n",
         "\nThe server (--serve):\n",
         "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
@@ -730,6 +731,7 @@ static void usage(FILE *out)
         "          [--recovery-min-apply-delay MS]\n",
         "  --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n",
         "          [--backup-key-file FILE | --backup-plain]   the copy under its own key, or plain\n",
+        "          [--backup-compression lz4|off]              the copy's pages compressed, or not\n",
         "  --database DIR --rewind-from CONNINFO\n",
         "  --database DIR --recover-from ARCHIVE [--recovery-target-time TIME |\n",
         "          --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n",
@@ -763,7 +765,7 @@ int main(int argc, char **argv)
     const char *key_file, *new_key_file, *backup_key_file;
     unsigned char *key, *new_key, *backup_key;
     size_t key_size, new_key_size, backup_key_size;
-    int backup_plain;
+    int backup_plain, backup_compression;
     size_t target_serial;
     int target_exclusive, incremental;
     size_t max_prepared;
@@ -786,6 +788,7 @@ int main(int argc, char **argv)
     key = new_key = backup_key = NULL;
     key_size = new_key_size = backup_key_size = 0;
     backup_plain = 0;
+    backup_compression = -1;
     target_serial = 0;
     target_exclusive = 0;
     incremental = 0;
@@ -1026,6 +1029,13 @@ int main(int argc, char **argv)
             new_key_file = argv[++i];
         } else if (!strcmp(argv[i], "--backup-key-file") && !backup_key_file && !backup_plain) {
             backup_key_file = argv[++i];
+        } else if (!strcmp(argv[i], "--page-compression") || !strcmp(argv[i], "--backup-compression")) {
+            int lz4;
+            lz4 = !strcasecmp(argv[i + 1], "lz4") || !strcasecmp(argv[i + 1], "on");
+            if (!lz4 && strcasecmp(argv[i + 1], "off") && strcasecmp(argv[i + 1], "none")) goto usage;
+            if (argv[i][2] == 'p') config.page_compression = lz4;
+            else backup_compression = lz4;
+            i++;
         } else if (!strcmp(argv[i], "--key-iterations") && !config.encryption_iterations) {
             size_t rounds;
             if (!parse_size(argv[++i], &rounds) || !rounds || rounds > 0xFFFFFFFFUL) goto usage;
@@ -1056,7 +1066,8 @@ int main(int argc, char **argv)
         return shell_main(&shell);
     }
     if (shell.command_count || shell.file_count) shell_wanted = 1;
-    if ((backup_key_file || backup_plain) && (!base_backup_dir || !directory || incremental)) goto usage;
+    if ((backup_key_file || backup_plain || backup_compression >= 0) && (!base_backup_dir || !directory || incremental))
+        goto usage;
     if (new_key_file && (!directory || !key_file || serving || shell_wanted || base_backup_dir || paged ||
                          argument || load_path || save_path || dump || rewind_from || recover_from)) goto usage;
     if (key_file) {
@@ -1152,10 +1163,24 @@ int main(int argc, char **argv)
         }
         {
             unsigned long first;
+            db_config_t target;
             first = 0;
+            db_config_init(&target);
+            target.encryption_iterations = config.encryption_iterations;
+            /* The copy's key and compression: as asked, else the source's. */
+            if (backup_key) {
+                target.encryption_key = backup_key;
+                target.encryption_key_size = backup_key_size;
+            }
+            target.page_compression = backup_compression >= 0 ? backup_compression : db_compressed(db);
+            if (backup_compression >= 0 && !backup_key && !backup_plain && db_encrypted(db)) {
+                fputs("dsadb: an encrypted database's copy with other compression needs --backup-key-file "
+                      "(the same key will do) or --backup-plain\n", stderr);
+                db_close(db);
+                return EXIT_FAILURE;
+            }
             if ((incremental ? db_backup_refresh(db, base_backup_dir, &first) :
-                 backup_key || backup_plain ?
-                 db_backup_with_key(db, base_backup_dir, backup_key, backup_key_size, config.encryption_iterations) :
+                 backup_key || backup_plain || backup_compression >= 0 ? db_backup_as(db, base_backup_dir, &target) :
                  db_backup(db, base_backup_dir)) != DB_OK) {
                 report_error(db);
                 db_close(db);

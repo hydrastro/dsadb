@@ -8,6 +8,7 @@
  * built-in types, access methods, the owner (10) and the schemas
  * pg_catalog (11) and public (2200) keep PostgreSQL's own. */
 #include "internal.h"
+#include "pack.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -864,6 +865,12 @@ static const db_info_field_t dsadb_buffer_pool_fields[] = {
     {"rows_evicted", L}, {"rows_restored", L}, {"rows_read_evicted", L}, {"eviction_passes", L},
     {"memory_used", L}, {"memory_limit", L}, {"eviction_threshold", I}, {"eviction_target", I}
 };
+/* The live store: encryption (cipher.c), compression (pack.c) and what
+ * the compressed data file holds. */
+static const db_info_field_t dsadb_store_fields[] = {
+    {"live", B}, {"encryption", T}, {"compression", T}, {"pages", L}, {"stored_pages", L},
+    {"plain_pages", L}, {"blocks", L}, {"free_blocks", L}, {"record_bytes", L}, {"checksum_failures", L}
+};
 /* Each table's storage: its policy and its column mirror (columnar.c). */
 static const db_info_field_t dsadb_storage_fields[] = {
     {"schemaname", T}, {"relname", T}, {"storage", T}, {"mirror_current", B}, {"mirror_rows", L},
@@ -990,6 +997,7 @@ static const struct {
     R("dsadb_indexes", INFO_DSADB_INDEXES, dsadb_indexes), R("dsadb_structures", INFO_DSADB_STRUCTURES, dsadb_structures),
     R("dsadb_buffer_pool", INFO_DSADB_BUFFER_POOL, dsadb_buffer_pool_fields),
     R("dsadb_storage", INFO_DSADB_STORAGE, dsadb_storage_fields),
+    R("dsadb_store", INFO_DSADB_STORE, dsadb_store_fields),
     R("dsadb_engines", INFO_DSADB_ENGINES, dsadb_engines_fields),
     R("dsadb_cubes", INFO_DSADB_CUBES, dsadb_cubes_fields),
     R("dsadb_index_advice", INFO_DSADB_INDEX_ADVICE, dsadb_index_advice_fields),
@@ -2309,6 +2317,25 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return advice_rows(db, view);
     case INFO_DSADB_LEDGER:
         return db_ledger_rows(db, view);
+    case INFO_DSADB_STORE: {
+        db_pack_stats_t pack;
+        int packed;
+        packed = db_store_pack_stats(db, &pack);
+        nulls(v, 10);
+        v[0] = boolean(db_live_directory(db) >= 0);
+        v[1] = text(db_encrypted(db) ? "chacha20-poly1305" : "off");
+        v[2] = text(packed ? "lz4" : "off");
+        if (packed) {
+            v[3] = counter((double)pack.pages);
+            v[4] = counter((double)pack.stored);
+            v[5] = counter((double)pack.raw);
+            v[6] = counter((double)pack.blocks);
+            v[7] = counter((double)pack.free);
+            v[8] = counter(pack.bytes);
+        }
+        v[9] = counter((double)db_store_seal_failures(db));
+        return db_info_append(db, view, v);
+    }
     case INFO_DSADB_BUFFER_POOL: {
         db_heap_stats_t heap;
         db_value_t cells[18];

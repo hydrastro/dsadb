@@ -776,6 +776,7 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
     /* An encrypted store's cipher (cipher.c); every page has a checksum. */
     if (same_name(name, "data_encryption", size)) return db_encrypted(db) ? "chacha20-poly1305" : "off";
     if (same_name(name, "data_checksums", size)) return "on";
+    if (same_name(name, "data_compression", size)) return db_store_compressed(db) ? "lz4" : "off";
     if (same_name(name, "default_transaction_read_only", size))
         return db->standby || db->session_read_only ? "on" : "off";
     if (same_name(name, "transaction_read_only", size))

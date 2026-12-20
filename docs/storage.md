@@ -2,7 +2,7 @@
 
 Where the data lives: in memory, in a live directory, in snapshots, and past memory in the buffer pool. The live directory's format and recovery are in [live-storage.md](live-storage.md), the snapshot format in [snapshot-format.md](snapshot-format.md).
 
-**On this page:** [Stable row IDs and snapshot scans](#stable-row-ids-and-snapshot-scans) · [Page-backed SQL reads](#page-backed-sql-reads) · [Small commits share pages](#small-commits-share-pages) · [Buffer pool: data larger than memory](#buffer-pool-data-larger-than-memory) · [Encrypted stores](#encrypted-stores) · [Dumps](#dumps) · [COPY, LOAD DATA and INTO OUTFILE](#copy-load-data-and-into-outfile) · [Import upserts](#import-upserts)
+**On this page:** [Stable row IDs and snapshot scans](#stable-row-ids-and-snapshot-scans) · [Page-backed SQL reads](#page-backed-sql-reads) · [Small commits share pages](#small-commits-share-pages) · [Buffer pool: data larger than memory](#buffer-pool-data-larger-than-memory) · [Encrypted stores](#encrypted-stores) · [Compressed pages](#compressed-pages) · [Dumps](#dumps) · [COPY, LOAD DATA and INTO OUTFILE](#copy-load-data-and-into-outfile) · [Import upserts](#import-upserts)
 
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
@@ -251,6 +251,71 @@ again.
   the temporary files of sorts and paged transactions through `/proc` while
   they live: a plain store's hold its rows, an encrypted store's none; and
   `tests/sort_io.c` fails each stdio call of sealed sort tapes in turn.
+
+## Compressed pages
+
+```sh
+dsadb --database /srv/main --page-compression lz4 --serve             # made with compressed pages
+dsadb --database /srv/main --base-backup /srv/packed --backup-compression lz4   # an existing store, compressed
+```
+
+```python
+db = dsadb.connect(live="/srv/main", page_compression="lz4")
+db.backup("/backups/plain", compression="off")
+```
+
+```sql
+SHOW data_compression;                                               -- lz4, or off
+SELECT stored_pages, plain_pages, blocks, free_blocks, record_bytes FROM dsadb_store;
+```
+
+A live directory made with page compression (`page_compression` in
+`db_config_t`, `--page-compression lz4`, `page_compression="lz4"`) keeps
+its data file's pages compressed with LZ4 (the codec in this tree, as
+CQL's frames use) and packed into blocks of four pages: a page that
+compresses to half takes about 2 kB, eight to a block; a page of zeros
+takes nothing, and one that does not compress below 3.5 kB is kept as it
+is. The log stays as it was, its pages written once and recycled. A store
+keeps what it was made with: a base backup copies a store compressed or
+not (`--backup-compression`, `compression=`), and with
+[encryption](#encrypted-stores) the compressed blocks are sealed.
+
+Where each page is, is a map kept in the file itself, written at each
+checkpoint copy-on-write beside a directory of its blocks, and named by a
+superblock in one of two slots, the newer of which a reopening reads:
+records and map blocks only ever go to blocks that the last durable map
+does not name, and a block that a checkpoint leaves unused is free only
+once the next superblock is durable. A crash anywhere leaves the store as
+of one checkpoint or the next, and the log replays what came after. Each
+record carries its page's number and a CRC-32, so a block that is
+damaged or holds another page fails as a damaged page does. When more
+than an eighth of the file is free (after VACUUM rewrote every page), the
+checkpoint moves the records of the highest blocks down, makes that
+durable too, and cuts the file.
+
+A store's memory grows by the blocks it works in: a paged reader holds
+the block it last read (16 kB) and the map, a writer also the block it
+fills and a compression buffer. A reader keeps a map of more than one
+block (a data file of over 2047 pages, 8 MB) on disk and reads a block of
+it at a time, so its memory does not grow with the store; an encrypted
+block is opened where it was read, with no second copy.
+
+- **Cost.** `bench/compression.py` here (medians of three rounds,
+  200,000 rows): a table of short, repetitive text rows took 4.7 MB
+  against 16.2 plain (29%), and one of numbers 5.2 MB against 5.6 (92%).
+  A durable one-row commit took 49 µs either way for the text table (59
+  against 50 for the numbers'), a load of the rows in one statement
+  0.36 s either way, reopening the store 0.073 s against 0.062, and a
+  paged reader's scan 0.077 s against 0.072. A page compresses in about
+  5.5 µs and opens in 4.8.
+- `make test-compressed` runs the C suites, the fault cases of a live store
+  and `make test-python`'s suites with every store compressed
+  (`DSADB_TEST_COMPRESS`), with `DSADB_TEST_KEY` set too compressed and
+  encrypted; `tests/test_pack.c` checks the store against a model through
+  reopenings and 240 crashes, some in the middle of a checkpoint;
+  `tests/wal_crash.c` crashes the log over compressed and sealed pages;
+  `tests/compression.py` runs a compressed store beside a plain one under
+  a random workload and damages blocks on disk.
 
 ## Dumps
 

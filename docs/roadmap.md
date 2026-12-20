@@ -26,7 +26,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Track | Current implementation and evidence | Gate before expanding |
 | --- | --- | --- |
 | SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
-| Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
+| Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
 | Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and GQL's path variables over quantified edges. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
@@ -221,9 +221,9 @@ privileges and policies and ranks exactly.
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads and groups undo metadata. Extend the bound to individual
   statements, distinct changed slots, prepared state and resident sessions.
-- **Compressed pages (S10)**, as a layer under the page store, beside the
-  [encrypted one](storage.md#encrypted-stores); and an encrypted server's
-  archive sealed too.
+- **A sealed archive (S14).** An [encrypted store](storage.md#encrypted-stores)'s
+  `--archive` written under its key, as its pages, its log and its
+  temporary files are.
 - **Online index builds (S07).** `CREATE INDEX CONCURRENTLY` is accepted
   but builds as `CREATE INDEX` does. Build while writes continue, catch
   up from the log, and publish the index in one step.
@@ -329,7 +329,7 @@ These come from a wider task list and are left out on purpose:
 | One thread or parallel scans | SQLite / PostgreSQL, DuckDB | `max_parallel_workers_per_gather`, `min_parallel_rows` | 2 workers past 100,000 rows |
 | Hash maps and ordered structures | each engine's one choice | `join_map`, `group_map`, `distinct_map`, `unique_map`, `index_map`, `index_order` | swiss, auto |
 | Checkpoint frequency | SQLite / PostgreSQL | `SET checkpoint_pages`, `compact_ratio` | 1,024 pages |
-| Plain or compressed pages | most / InnoDB, ClickHouse | planned (S10) | plain |
+| Plain or compressed pages | most / InnoDB, ClickHouse | `--page-compression lz4`, `page_compression` when a live store is made ([compressed pages](storage.md#compressed-pages)) | plain |
 | Plain or encrypted files | most / SQLCipher, TDE | a key when a live store is made ([encrypted stores](storage.md#encrypted-stores): `--key-file`, `encryption_key`, `key=`) | plain |
 | B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | planned (W03) | B+ tree |
 | Exact or approximate vectors | exact scans / HNSW, IVFFlat | [HNSW indexes](sql.md#hnsw-indexes) (`vector_index_scans`, `hnsw_ef_search`, `hnsw_m`, `hnsw_ef_construction`), opt-in [native cosine candidates](vector-ann.md); `USING ivfflat` gets the same graph | approximate with an HNSW index, exact without |

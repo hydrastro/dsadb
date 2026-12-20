@@ -77,14 +77,22 @@ void db_keyring_free(db_t *db, db_keyring_t *k);
  * (a trailer of zeros) reads as zeros. */
 db_status_t db_cipher_store(db_t *db, ds_page_store_t *store, ds_page_store_t *inner, db_keyring_t *keys,
                             unsigned member);
+/* A page of store read into buf, which has DB_CIPHER_TRAILER bytes more
+ * than the page: a sealed store's is opened in place, without the keys'
+ * shared page; any other store's is read as it is. */
+ds_status_t db_cipher_read_into(ds_page_store_t *store, unsigned long page, unsigned char *buf);
 /* Physical page 0 of a file of this member, opened: 1, or 0 if it does
  * not open. */
 int db_cipher_first_page(db_keyring_t *keys, int fd, unsigned member, unsigned char *out);
+/* Physical block index of a file sealed in blocks of size bytes, read
+ * into scratch (size + DB_CIPHER_TRAILER bytes) and opened into out. */
+int db_cipher_block(db_keyring_t *keys, int fd, unsigned member, unsigned long index, size_t size,
+                    unsigned char *scratch, unsigned char *out);
 
 /* live.c: the store's keys (NULL: plain or not live), and a base
  * backup's directory opened sealed like its source or under config's key. */
 db_keyring_t *db_store_keys(const db_t *db);
-db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, const db_config_t *config,
-                                 int existing, db_t **out);
+db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, int compress,
+                                 const db_config_t *config, int existing, db_t **out);
 
 #endif
