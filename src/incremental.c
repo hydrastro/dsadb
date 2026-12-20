@@ -2092,6 +2092,34 @@ db_status_t db_ivm_maintain(db_t *db, size_t mark)
     return status;
 }
 
+db_status_t db_ivm_keep(db_t *db, size_t mark)
+{
+    size_t i;
+    if (!db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE]) return db_ivm_maintain(db, mark);
+    for (i = mark; i < ds_vec_size(&db->journal); i++) ((db_change_t *)ds_vec_at(&db->journal, i))->ivm_deferred = 1;
+    return DB_OK;
+}
+
+/* The changes noted since the first one are kept together: the journal
+ * from there holds each row's image before them. While they are, the
+ * views' own writes keep the views over them at once. */
+db_status_t db_ivm_flush(db_t *db)
+{
+    size_t i, first, end;
+    long saved;
+    db_status_t status;
+    end = ds_vec_size(&db->journal);
+    for (first = 0; first < end; first++)
+        if (((db_change_t *)ds_vec_at(&db->journal, first))->ivm_deferred) break;
+    if (first == end) return DB_OK;
+    for (i = first; i < end; i++) ((db_change_t *)ds_vec_at(&db->journal, i))->ivm_deferred = 0;
+    saved = db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE];
+    db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE] = 0;
+    status = db_ivm_maintain(db, first);
+    db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE] = saved;
+    return status;
+}
+
 /* ---- statements ---------------------------------------------------------- */
 
 int db_is_incremental(db_t *db, const char *key)

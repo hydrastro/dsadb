@@ -11,6 +11,10 @@ then runs random statements: inserts, updates, deletes, cascades through the
 foreign key, MERGE, upserts, a trigger that changes the other table, rolled
 back transactions and savepoints, TRUNCATE and REFRESH. After every
 statement each view must hold its query's rows, DOUBLE sums within rounding.
+Every third seed runs with incremental_maintenance = commit: inside a
+transaction each view must stay as it was at BEGIN, and hold its query's
+rows again after COMMIT (or ROLLBACK), and after a SET back to statement
+in the middle of one.
 Then: what a view's query may not have, the tables it reads keeping their
 shape, a view created WITH NO DATA, privileges, and a database reopened and
 dumped and restored keeping its views kept.
@@ -149,9 +153,10 @@ def same_rows(got, want):
 
 
 class Run:
-    def __init__(self, dsadb, rng, checks, db=None):
+    def __init__(self, dsadb, rng, checks, db=None, deferred=False):
         self.rng = rng
         self.checks = checks
+        self.deferred = deferred
         self.db = db or dsadb.connect(memory_limit=256 << 20)
         self.views = []
         self.next_fact = 1
@@ -189,6 +194,8 @@ class Run:
                 db.execute("REFRESH MATERIALIZED VIEW %s" % name)
             self.views.append((name, query))
         self.compare("created")
+        if self.deferred:
+            db.execute("SET incremental_maintenance = commit")
 
     def add_dim(self):
         ident = self.next_dim
@@ -282,17 +289,27 @@ class Run:
         db.execute(sql)
         self.compare(sql)
 
+    def held(self):
+        return {name: sorted(self.db.execute("SELECT * FROM %s" % name), key=sort_key) for name, _ in self.views}
+
     def transaction(self):
         db = self.db
         rng = self.rng
         dims = list(self.dims)
         db.execute("BEGIN")
+        self.before = self.held() if self.deferred else None
         self.statement_in()
         if rng.random() < 0.5:
             db.execute("SAVEPOINT s")
             self.statement_in()
             db.execute("ROLLBACK TO SAVEPOINT s")
-            self.compare("ROLLBACK TO SAVEPOINT")
+            if not self.before:
+                self.compare("ROLLBACK TO SAVEPOINT")
+        if self.before and rng.random() < 0.3:
+            # Back to statements: what was noted is kept at once.
+            db.execute("SET incremental_maintenance = statement")
+            self.before = None
+            self.compare("SET incremental_maintenance = statement")
         self.statement_in()
         if rng.random() < 0.4:
             db.execute("ROLLBACK")
@@ -301,6 +318,9 @@ class Run:
         else:
             db.execute("COMMIT")
             self.compare("COMMIT")
+        if self.deferred:
+            db.execute("SET incremental_maintenance = commit")
+            self.before = None
 
     def statement_in(self):
         rng = self.rng
@@ -311,6 +331,14 @@ class Run:
         else:
             sql = "DELETE FROM fact WHERE id IN (%s)" % ", ".join(str(i) for i in self.some_facts())
         self.db.execute(sql)
+        if getattr(self, "before", None):
+            got = self.held()
+            self.checks.eq(got.keys() == self.before.keys(), True, "views")
+            for name in got:
+                self.checks.count += 1
+                if not same_rows(got[name], self.before[name]):
+                    raise AssertionError("%s changed inside a transaction kept at COMMIT, after %s" % (name, sql))
+            return
         self.compare(sql + " in a transaction")
 
 
@@ -422,7 +450,7 @@ def main():
     checks = Checks()
     for seed in range(first, first + seeds):
         rng = random.Random(seed)
-        run = Run(dsadb, rng, checks)
+        run = Run(dsadb, rng, checks, deferred=seed % 3 == 0)
         try:
             run.setup()
             for _ in range(rng.randint(60, 140)):

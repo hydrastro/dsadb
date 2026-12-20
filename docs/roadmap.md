@@ -257,9 +257,9 @@ privileges and policies and ranks exactly.
   are kept by each statement from the rows it changed, recomputing only
   the groups a change cannot adjust, and over time buckets they are
   continuous aggregates (A05); with HAVING, each group a change touches
-  is made again. Remaining: cubes' aggregates kept the same way, outer
-  joins and self-joins in the query, and maintenance deferred to COMMIT
-  for bulk loads.
+  is made again, and `incremental_maintenance = commit` keeps them once
+  per transaction. Remaining: cubes' aggregates kept the same way, and
+  outer joins and self-joins in the query.
 - **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
   column mirrors that hold decimals and join a fact to its dimensions
   would answer them at the speed of the mirrors' single-table aggregates.

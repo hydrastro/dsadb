@@ -1860,6 +1860,7 @@ typedef struct db_change {
     db_table_contents_t *retired;    /* Previous storage for TRUNCATE undo. */
     int restart_identity, full_table_image;
     int constraint;                  /* ADD/DROP CONSTRAINT: DB_CONSTRAINT_CHECK, ... */
+    int ivm_deferred;                /* Incremental views not yet kept from it (incremental_maintenance). */
     ds_vec_t items;                 /* db_edit_t for UPDATE/DELETE, row pointers for live INSERT */
     int keys_kept;                  /* UPDATE: no edit can change a primary key. */
     int unjournaled;                /* Nothing reads the change after it is applied. */
@@ -1939,6 +1940,7 @@ enum {
     DB_SETTING_HNSW_M,
     DB_SETTING_HNSW_EF_CONSTRUCTION,
     DB_SETTING_HNSW_KEEP_GRAPHS,
+    DB_SETTING_INCREMENTAL_MAINTENANCE,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3020,6 +3022,12 @@ int db_ivm_reads(db_t *db, db_table_t *t);
 db_status_t db_ivm_guard(db_stmt_t *s);
 db_table_t *db_ivm_shadow(db_t *db, db_table_t *t);
 void db_ivm_free(db_t *db);
+/* A statement's changes for the incremental views: kept now, or with
+ * incremental_maintenance = commit noted for the transaction's end; the
+ * changes noted so far kept (at COMMIT, at an autocommit statement's end,
+ * and when the setting turns back to statement). */
+db_status_t db_ivm_keep(db_t *db, size_t mark);
+db_status_t db_ivm_flush(db_t *db);
 /* The hidden ".matviews" row of a new materialized view (matview.c). */
 db_status_t db_matview_record(db_t *db, const char *key, const char *query);
 /* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the

@@ -6675,6 +6675,7 @@ static int begin_implicit(db_t *db)
 static db_status_t end_implicit(db_t *db, int implicit, size_t mark, db_status_t status)
 {
     if (implicit) {
+        if (status == DB_OK && db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE]) status = db_ivm_flush(db);
         if (status == DB_OK) status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status == DB_OK) status = db_finish_transaction(db);
@@ -6872,7 +6873,7 @@ static db_status_t write_kept(db_stmt_t *stmt)
     if (!db_ivm_present(db) || !db->transaction) return write_changes(stmt);
     mark = ds_vec_size(&db->journal);
     status = write_changes(stmt);
-    if (status == DB_OK) status = db_ivm_maintain(db, mark);
+    if (status == DB_OK) status = db_ivm_keep(db, mark);
     return status;
 }
 
@@ -6933,7 +6934,7 @@ static db_status_t execute_changes(db_stmt_t *stmt)
     db->trigger_depth++;
     status = db_trigger_statement(stmt, 1);
     if (status == DB_OK) status = write_changes(stmt);
-    if (status == DB_OK && db_ivm_present(db)) status = db_ivm_maintain(db, mark);
+    if (status == DB_OK && db_ivm_present(db)) status = db_ivm_keep(db, mark);
     if (status == DB_OK) status = db_trigger_after(stmt, mark);
     db->trigger_depth--;
     db_trigger_finish(stmt);

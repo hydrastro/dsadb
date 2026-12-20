@@ -429,7 +429,8 @@ db_status_t db_control(db_stmt_t *stmt)
         db_status_t status;
         int read_only, level;
         read_only = db->read_only;
-        status = db_check_deferred(db, NULL);
+        status = db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE] ? db_ivm_flush(db) : DB_OK;
+        if (status == DB_OK) status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
         if (status != DB_OK) {
             if (db->writer) db_paged_undo(db, 0);

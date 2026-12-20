@@ -87,6 +87,10 @@
 #ifndef DSADB_DEFAULT_HNSW_EF_CONSTRUCTION
 #define DSADB_DEFAULT_HNSW_EF_CONSTRUCTION 64
 #endif
+/* Incremental views kept by each statement, or once at COMMIT. */
+#ifndef DSADB_DEFAULT_INCREMENTAL_MAINTENANCE
+#define DSADB_DEFAULT_INCREMENTAL_MAINTENANCE 0
+#endif
 /* Snapshots and compactions keep each HNSW graph beside its table, so an
  * open finds it made. */
 #ifndef DSADB_DEFAULT_HNSW_KEEP_GRAPHS
@@ -216,6 +220,7 @@ static const char *const at_time_zone_names[] = { "standard", "postgresql", NULL
 static const char *const replacement_names[] = { "lru", "fifo", "clock", "sieve", NULL };
 static const char *const language_names[] = { "sql", "cql", "mdx", NULL };
 static const char *const mdx_column_names[] = { "caption", "unique", NULL };
+static const char *const maintenance_names[] = { "statement", "commit", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (applied and synced)
@@ -235,6 +240,7 @@ static const char *const *choices(int which)
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
     case DB_SETTING_LANGUAGE: return language_names;
     case DB_SETTING_MDX_COLUMN_NAMES: return mdx_column_names;
+    case DB_SETTING_INCREMENTAL_MAINTENANCE: return maintenance_names;
     default: return serializable_names;
     }
 }
@@ -405,7 +411,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       NULL },
     { "hnsw_keep_graphs", SETTING_BOOL, 0, 1, DSADB_DEFAULT_HNSW_KEEP_GRAPHS,
       "on keeps each HNSW graph in snapshots and compactions, so opening them finds it made (its links, and "
-      "dead nodes' vectors); off writes none, and the first search after an open makes it again", NULL }
+      "dead nodes' vectors); off writes none, and the first search after an open makes it again", NULL },
+    { "incremental_maintenance", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_INCREMENTAL_MAINTENANCE,
+      "statement keeps incremental materialized views from each statement's changes; commit keeps them once, "
+      "from all of a transaction's, when it commits (inside it they stay as they were)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -514,6 +523,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:
+    case DB_SETTING_INCREMENTAL_MAINTENANCE:
     case DB_SETTING_MDX_COLUMN_NAMES: case DB_SETTING_MDX_CROSSJOIN_PRUNING:
         return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: case DB_SETTING_INDEX_ADVICE:
@@ -653,6 +663,12 @@ db_status_t db_get_setting(db_t *db, const char *name, char *out, size_t size)
 db_status_t db_setting_assign(db_t *db, int which, long value, int local)
 {
     db_settings_saved_t *saved;
+    /* Back to keeping views by statement: what was noted is kept first. */
+    if (which == DB_SETTING_INCREMENTAL_MAINTENANCE && db->settings[which] && !value && db->transaction) {
+        db_status_t status;
+        status = db_ivm_flush(db);
+        if (status != DB_OK) return status;
+    }
     if (db->transaction && !db->settings_saved) {
         db->settings_saved = (db_settings_saved_t *)db_alloc(db, sizeof(*db->settings_saved));
         if (!db->settings_saved) return db_alloc_error(db);
