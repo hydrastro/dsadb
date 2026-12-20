@@ -211,6 +211,11 @@ typedef struct gql {
     size_t input_params[64], ninput_param; /* Its ? tokens, noted again where it is written. */
     import_t imports[GQL_IMPORTS], exports[GQL_IMPORTS];
     size_t nimport, nexport;
+    /* A RETURN after a change: the one element the change wrote, read
+     * from the change's delta table "gql d" while the RETURN is written
+     * (delta_on); its label, key and table. */
+    char delta_var[64], delta_label[64], delta_key[64], delta_table[130];
+    int delta_on, delta_edge;
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -520,6 +525,24 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
     for (t = from; t < to; t++) {
         if (t > from) put_n(o, g->sql + g->toks[t - 1].at + g->toks[t - 1].len,
                             g->toks[t].at - g->toks[t - 1].at - g->toks[t - 1].len);
+        if (g->delta_on && (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            !strcmp(var, g->delta_var) && !(t > from && is_punct(g, t - 1, ".")) &&
+            !(t + 1 < to && is_punct(g, t + 1, "("))) {
+            /* The changed element, as the change left it. */
+            char column[64];
+            if (t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)) {
+                status = db_graph_property_column(g->db, g->graph_name, g->delta_edge, g->delta_label, prop,
+                                                  g->delta_key, column);
+                if (status != DB_OK) return status;
+                t += 2;
+            } else strcpy(column, g->delta_key);
+            /* 1: the delta table's row; 2: the row the change writes. */
+            if (g->delta_on == 2) put_quoted(o, g->delta_table);
+            else put(o, "\"gql d\"");
+            put(o, ".");
+            put_quoted(o, column);
+            continue;
+        }
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
             !find_var(g, var) && (l = find_let(g, var)) != NULL && !(t > from && is_punct(g, t - 1, ".")) &&
             !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) {
@@ -2066,6 +2089,9 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl
     return DB_OK;
 }
 
+static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t *next_at);
+static db_status_t delta_shape(gql_t *g, size_t at, int match);
+
 static int change_word(gql_t *g, size_t t)
 {
     return is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
@@ -2212,10 +2238,20 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
         status = change_clause(g, &t);
         if (status != DB_OK) return status;
     }
+    if (is_kw(g, t, "return")) {
+        size_t next_at;
+        status = fresh_labels(g, match);
+        if (status == DB_OK) status = clauses_in_order(g);
+        if (status == DB_OK) status = delta_shape(g, t, match);
+        if (status != DB_OK) return status;
+        next_at = 0;
+        status = put_return(g, o, t + 1, stop, &next_at);
+        if (status == DB_OK && next_at) return fail(g, next_at, "NEXT after a change is not supported");
+        return status;
+    }
     if (is_punct(g, t, ";")) t++;
     if (t != stop) {
-        if (is_kw(g, t, "return") || is_kw(g, t, "next"))
-            return fail(g, t, "no RETURN or NEXT after a data-changing clause here");
+        if (is_kw(g, t, "next")) return fail(g, t, "no NEXT after a data-changing clause here");
         if (is_kw(g, t, "match") || is_kw(g, t, "optional") || is_kw(g, t, "filter") || is_kw(g, t, "let"))
             return fail(g, t, "MATCH, FILTER and LET come before the data-changing clauses here");
         if (g->toks[t].kind != T_END) return fail(g, t, "a composite query's parts are queries, not changes");
@@ -2311,6 +2347,8 @@ static void reset_part(gql_t *g)
     g->nelem = g->npath = g->ncolumn = 0;
     g->verb = 0;
     g->nclause = 0;
+    g->delta_var[0] = g->delta_table[0] = '\0';
+    g->delta_on = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
@@ -2383,11 +2421,284 @@ static void export_name(gql_t *g, const char *name, const elem_t *e, const impor
     }
 }
 
+/* " FROM FINAL TABLE (the change) AS "gql d"" for a RETURN after it:
+ * a MERGE of the changed element's rows by the keys the MATCH binds, its
+ * values reading the row's own columns, or the INSERT of the new vertex.
+ * The MERGE reads the bindings before its SET, as the GQL does, so ?
+ * parameters keep their order. */
+static db_status_t put_delta(gql_t *g, out_t *o)
+{
+    const clause_t *cl;
+    db_status_t status;
+    size_t i, n;
+    cl = &g->clauses[0];
+    put(o, " FROM FINAL TABLE (");
+    if (cl->verb == 'I') {
+        size_t mark;
+        mark = o->size;
+        status = put_inserts(g, o, 0, cl);
+        if (status != DB_OK) return status;
+        if (o->size >= mark + 2 && o->text && o->text[o->size - 2] == ';') o->size -= 2;
+    } else {
+        const char *table, *key;
+        int edge;
+        size_t index, c;
+        status = var_member(g, g->delta_var, &table, &key, &edge, &index);
+        if (status != DB_OK) return status;
+        put(o, "MERGE INTO ");
+        put_quoted(o, table);
+        put(o, " USING (SELECT DISTINCT ");
+        status = column_for(g, g->delta_var, key, 1, &c);
+        if (status != DB_OK) return status;
+        column_name(g, o, c);
+        put(o, " AS \"gql k\"");
+        status = put_source(g, o, NULL, 0);
+        if (status != DB_OK) return status;
+        put(o, ") AS \"gql m\" ON ");
+        put_quoted(o, table);
+        put(o, ".");
+        put_quoted(o, key);
+        put(o, " = \"gql m\".\"gql k\" WHEN MATCHED THEN UPDATE SET ");
+        for (i = cl->from, n = 0; i < cl->to; i++) {
+            change_t *ch;
+            char column[64];
+            ch = &g->changes[i];
+            status = db_graph_property_column(g->db, g->graph_name, edge, find_var(g, ch->var)->label, ch->prop, key,
+                                              column);
+            if (status != DB_OK) return status;
+            if (!strcmp(column, key))
+                return db_fail_state(g->db, "0A000", DB_SYNTAX, 0, "a key property cannot change");
+            if (n++) put(o, ", ");
+            put_quoted(o, column);
+            put(o, " = ");
+            if (ch->value_end == ch->value_at) put(o, "NULL");
+            else {
+                /* The one element's properties, as the row has them: its
+                 * values follow the MATCH's in the text, as in the GQL. */
+                put(o, "(");
+                g->delta_on = 2;
+                status = put_expr(g, o, ch->value_at, ch->value_end);
+                g->delta_on = 0;
+                if (status != DB_OK) return status;
+                put(o, ")");
+            }
+        }
+    }
+    put(o, ") AS \"gql d\"");
+    return o->failed ? db_alloc_error(g->db) : DB_OK;
+}
+
+/* Whether a RETURN can follow the change, and which element it reads:
+ * one SET or REMOVE clause of the one element a MATCH binds, or the
+ * INSERT of one new vertex. */
+static db_status_t delta_shape(gql_t *g, size_t at, int match)
+{
+    const clause_t *cl;
+    const char *table, *key;
+    int edge;
+    size_t index, i;
+    db_status_t status;
+    cl = &g->clauses[0];
+    if (g->nclause == 1 && !match && cl->verb == 'I' && cl->to == cl->from + 1 && !g->fresh[cl->from].edge &&
+        g->fresh[cl->from].var[0]) {
+        const fresh_t *f;
+        const db_graph_vertex_def_t *d;
+        f = &g->fresh[cl->from];
+        d = vertex_def(g, f->label);
+        if (!d) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown vertex label");
+        strcpy(g->delta_var, f->var);
+        strcpy(g->delta_label, f->label);
+        strcpy(g->delta_key, d->id);
+        sprintf(g->delta_table, "%.129s", d->table);
+        g->delta_edge = 0;
+        return DB_OK;
+    }
+    if (g->nclause == 1 && match && (cl->verb == 'S' || cl->verb == 'R') && g->nelem == 1 &&
+        !g->elems[0].generated) {
+        for (i = cl->from; i < cl->to; i++)
+            if (strcmp(g->changes[i].var, g->elems[0].var)) break;
+        if (i == cl->to) {
+            status = var_member(g, g->elems[0].var, &table, &key, &edge, &index);
+            if (status != DB_OK) return status;
+            strcpy(g->delta_var, g->elems[0].var);
+            strcpy(g->delta_label, g->elems[0].label);
+            strcpy(g->delta_key, key);
+            sprintf(g->delta_table, "%.129s", table);
+            g->delta_edge = edge;
+            return DB_OK;
+        }
+    }
+    return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[at].at,
+                         "a RETURN after a change reads one element: MATCH (n ...) then SET or REMOVE of n's "
+                         "properties, or INSERT (n ...) of one vertex");
+}
+
+/* A RETURN and what follows it (GROUP BY, ORDER BY, OFFSET, LIMIT), from
+ * t after the word; *next_at a NEXT after it, or left. Its rows come from
+ * the paths, or after a change from the change's delta table. */
+static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t *next_at)
+{
+    size_t ret_at, ret_end, group_at, group_end, order_at, order_end;
+    size_t offset_at, offset_end, limit_at, limit_end, i, j, items;
+    int distinct, star;
+    db_status_t status;
+    distinct = 0;
+    if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
+    else if (is_kw(g, t, "all")) t++;
+    star = is_punct(g, t, "*");
+    if (star && g->delta_table[0]) return fail(g, t, "RETURN * after a change is not supported: name what to return");
+    if (star) t++;
+    ret_at = t;
+    t = ret_end = star ? t : clause_end(g, t);
+    group_at = group_end = order_at = order_end = offset_at = offset_end = limit_at = limit_end = 0;
+    if (is_kw(g, t, "group")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
+        group_at = t + 2;
+        t = group_end = clause_end(g, t + 2);
+    }
+    if (is_kw(g, t, "order")) {
+        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected ORDER BY");
+        order_at = t + 2;
+        t = order_end = clause_end(g, t + 2);
+    }
+    for (i = 0; i < 2; i++) {
+        if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
+        if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
+    }
+    if (is_kw(g, t, "next")) *next_at = t;
+    else {
+        if (is_punct(g, t, ";")) t++;
+        if (t != stop) return fail(g, t, "unexpected text after the GQL query");
+    }
+    /* RETURN items, each named. */
+    put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
+    g->delta_on = g->delta_table[0] != 0;
+    items = 0;
+    if (star) {
+        /* RETURN *: every variable written, then every LET. */
+        for (i = 0; i < g->nelem; i++) {
+            char key[64];
+            size_t c, k;
+            if (g->elems[i].generated) continue;
+            for (k = 0; k < i && strcmp(g->elems[k].var, g->elems[i].var); k++) {}
+            if (k < i) continue;
+            status = key_column(g, &g->elems[i], key);
+            if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
+            if (status != DB_OK) return status;
+            if (items++) put(o, ", ");
+            column_name(g, o, c);
+            put(o, " AS ");
+            put_quoted(o, g->elems[i].var);
+            export_name(g, g->elems[i].var, &g->elems[i], NULL);
+        }
+        for (i = 0; i < g->nlet; i++) {
+            if (items++) put(o, ", ");
+            put(o, "(");
+            status = put_expr(g, o, g->lets[i].at, g->lets[i].end);
+            if (status != DB_OK) return status;
+            put(o, ") AS ");
+            put_quoted(o, g->lets[i].name);
+            export_name(g, g->lets[i].name, NULL, NULL);
+        }
+        if (!items) return fail(g, ret_at, "RETURN * with no variable to return");
+    }
+    for (i = ret_at; i < ret_end; i = j + 1) {
+        size_t as;
+        int depth;
+        char var[64];
+        for (j = i, depth = 0, as = 0; j < ret_end; j++) {
+            if (is_punct(g, j, "(") || is_punct(g, j, "[")) depth++;
+            else if (is_punct(g, j, ")") || is_punct(g, j, "]")) depth--;
+            else if (!depth && is_punct(g, j, ",")) break;
+            else if (!depth && is_kw(g, j, "as")) as = j;
+        }
+        if (j == i) return fail(g, i, "expected a RETURN item");
+        if (items++) put(o, ", ");
+        status = put_expr(g, o, i, as ? as : j);
+        if (status != DB_OK) return status;
+        if (as) {
+            char alias[64];
+            if (as + 2 == j && name_of(g, as + 1, alias, NULL)) {
+                /* Kept for NEXT: an element's key keeps its label. */
+                export_name(g, alias, as == i + 1 && name_of(g, i, var, NULL) ? find_var(g, var) : NULL,
+                            as == i + 1 && name_of(g, i, var, NULL) ? find_import(g, var) : NULL);
+            }
+            put(o, " ");
+            for (as++; as < j; as++) put_tok(g, o, as);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && find_path_var(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+            export_name(g, var, NULL, NULL);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && !find_let(g, var) &&
+                   find_import(g, var)) {
+            put(o, " AS ");
+            put_quoted(o, var);
+            export_name(g, var, NULL, find_import(g, var));
+        } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) &&
+                   (find_var(g, var) || (g->delta_on && !strcmp(var, g->delta_var)))) {
+            out_t n;
+            memset(&n, 0, sizeof(n));
+            n.db = g->db;
+            put_n(&n, g->sql + g->toks[i].at, g->toks[i + 2].at + g->toks[i + 2].len - g->toks[i].at);
+            if (n.failed) return db_alloc_error(g->db);
+            put(o, " AS ");
+            put_quoted(o, n.text);
+            export_name(g, n.text, NULL, NULL);
+            db_free(g->db, n.text);
+        } else if (j == i + 1 && name_of(g, i, var, NULL) &&
+                   (find_var(g, var) || find_let(g, var) || (g->delta_on && !strcmp(var, g->delta_var)))) {
+            put(o, " AS ");
+            put_quoted(o, var);
+            export_name(g, var, find_var(g, var), NULL);
+        }
+    }
+    {
+        range_t extra[4];
+        extra[0].at = group_at; extra[0].end = group_end;
+        extra[1].at = order_at; extra[1].end = order_end;
+        extra[2].at = offset_at; extra[2].end = offset_end;
+        extra[3].at = limit_at; extra[3].end = limit_end;
+        g->delta_on = 0;
+        status = g->delta_table[0] ? put_delta(g, o) : put_source(g, o, extra, 4);
+        if (status != DB_OK) return status;
+        g->delta_on = g->delta_table[0] != 0;
+    }
+    if (group_at) {
+        put(o, " GROUP BY ");
+        status = put_expr(g, o, group_at, group_end);
+        if (status != DB_OK) return status;
+    }
+    if (order_at) {
+        put(o, " ORDER BY ");
+        status = put_expr(g, o, order_at, order_end);
+        if (status != DB_OK) return status;
+    }
+    if (offset_at) {
+        put(o, " OFFSET ");
+        status = put_expr(g, o, offset_at, offset_end);
+        if (status != DB_OK) return status;
+        put(o, " ROWS");
+    }
+    if (limit_at) {
+        put(o, " FETCH FIRST ");
+        status = put_expr(g, o, limit_at, limit_end);
+        if (status != DB_OK) return status;
+        put(o, " ROWS ONLY");
+    }
+    g->delta_on = 0;
+    if (o->failed) return db_alloc_error(g->db);
+    for (i = 1; i < o->nparam && !o->params_lost; i++)
+        if (o->params[i - 1] > o->params[i]) break;
+    if (o->params_lost || i < o->nparam)
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                             "these ? parameters would change order in GRAPH_TABLE: write literals there, or name "
+                             "them ($name)");
+    return DB_OK;
+}
+
 static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
 {
-    size_t t, ret_at, ret_end, group_at, group_end, order_at, order_end;
-    size_t offset_at, offset_end, limit_at, limit_end, i, j, items, mark, pmark, next_at;
-    int distinct, star;
+    size_t t, i, mark, pmark, next_at;
     char name[130];
     db_status_t status;
     t = start;
@@ -2484,151 +2795,8 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         if (is_kw(g, t, "optional")) return fail(g, t, "expected OPTIONAL MATCH");
         return fail(g, t, "expected RETURN");
     }
-    t++;
-    distinct = 0;
-    if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
-    else if (is_kw(g, t, "all")) t++;
-    star = is_punct(g, t, "*");
-    if (star) t++;
-    ret_at = t;
-    t = ret_end = star ? t : clause_end(g, t);
-    group_at = group_end = order_at = order_end = offset_at = offset_end = limit_at = limit_end = 0;
-    if (is_kw(g, t, "group")) {
-        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected GROUP BY");
-        group_at = t + 2;
-        t = group_end = clause_end(g, t + 2);
-    }
-    if (is_kw(g, t, "order")) {
-        if (!is_kw(g, t + 1, "by")) return fail(g, t, "expected ORDER BY");
-        order_at = t + 2;
-        t = order_end = clause_end(g, t + 2);
-    }
-    for (i = 0; i < 2; i++) {
-        if ((is_kw(g, t, "offset") || is_kw(g, t, "skip")) && !offset_at) { offset_at = ++t; t = offset_end = clause_end(g, t); }
-        if (is_kw(g, t, "limit") && !limit_at) { limit_at = ++t; t = limit_end = clause_end(g, t); }
-    }
-    if (is_kw(g, t, "next")) next_at = t;
-    else {
-        if (is_punct(g, t, ";")) t++;
-        if (t != stop) return fail(g, t, "unexpected text after the GQL query");
-    }
-    /* RETURN items, each named. */
-    put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
-    items = 0;
-    if (star) {
-        /* RETURN *: every variable written, then every LET. */
-        for (i = 0; i < g->nelem; i++) {
-            char key[64];
-            size_t c, k;
-            if (g->elems[i].generated) continue;
-            for (k = 0; k < i && strcmp(g->elems[k].var, g->elems[i].var); k++) {}
-            if (k < i) continue;
-            status = key_column(g, &g->elems[i], key);
-            if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
-            if (status != DB_OK) return status;
-            if (items++) put(o, ", ");
-            column_name(g, o, c);
-            put(o, " AS ");
-            put_quoted(o, g->elems[i].var);
-            export_name(g, g->elems[i].var, &g->elems[i], NULL);
-        }
-        for (i = 0; i < g->nlet; i++) {
-            if (items++) put(o, ", ");
-            put(o, "(");
-            status = put_expr(g, o, g->lets[i].at, g->lets[i].end);
-            if (status != DB_OK) return status;
-            put(o, ") AS ");
-            put_quoted(o, g->lets[i].name);
-            export_name(g, g->lets[i].name, NULL, NULL);
-        }
-        if (!items) return fail(g, ret_at, "RETURN * with no variable to return");
-    }
-    for (i = ret_at; i < ret_end; i = j + 1) {
-        size_t as;
-        int depth;
-        char var[64];
-        for (j = i, depth = 0, as = 0; j < ret_end; j++) {
-            if (is_punct(g, j, "(") || is_punct(g, j, "[")) depth++;
-            else if (is_punct(g, j, ")") || is_punct(g, j, "]")) depth--;
-            else if (!depth && is_punct(g, j, ",")) break;
-            else if (!depth && is_kw(g, j, "as")) as = j;
-        }
-        if (j == i) return fail(g, i, "expected a RETURN item");
-        if (items++) put(o, ", ");
-        status = put_expr(g, o, i, as ? as : j);
-        if (status != DB_OK) return status;
-        if (as) {
-            char alias[64];
-            if (as + 2 == j && name_of(g, as + 1, alias, NULL)) {
-                /* Kept for NEXT: an element's key keeps its label. */
-                export_name(g, alias, as == i + 1 && name_of(g, i, var, NULL) ? find_var(g, var) : NULL,
-                            as == i + 1 && name_of(g, i, var, NULL) ? find_import(g, var) : NULL);
-            }
-            put(o, " ");
-            for (as++; as < j; as++) put_tok(g, o, as);
-        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && find_path_var(g, var)) {
-            put(o, " AS ");
-            put_quoted(o, var);
-            export_name(g, var, NULL, NULL);
-        } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && !find_let(g, var) &&
-                   find_import(g, var)) {
-            put(o, " AS ");
-            put_quoted(o, var);
-            export_name(g, var, NULL, find_import(g, var));
-        } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) && find_var(g, var)) {
-            out_t n;
-            memset(&n, 0, sizeof(n));
-            n.db = g->db;
-            put_n(&n, g->sql + g->toks[i].at, g->toks[i + 2].at + g->toks[i + 2].len - g->toks[i].at);
-            if (n.failed) return db_alloc_error(g->db);
-            put(o, " AS ");
-            put_quoted(o, n.text);
-            export_name(g, n.text, NULL, NULL);
-            db_free(g->db, n.text);
-        } else if (j == i + 1 && name_of(g, i, var, NULL) && (find_var(g, var) || find_let(g, var))) {
-            put(o, " AS ");
-            put_quoted(o, var);
-            export_name(g, var, find_var(g, var), NULL);
-        }
-    }
-    {
-        range_t extra[4];
-        extra[0].at = group_at; extra[0].end = group_end;
-        extra[1].at = order_at; extra[1].end = order_end;
-        extra[2].at = offset_at; extra[2].end = offset_end;
-        extra[3].at = limit_at; extra[3].end = limit_end;
-        status = put_source(g, o, extra, 4);
-        if (status != DB_OK) return status;
-    }
-    if (group_at) {
-        put(o, " GROUP BY ");
-        status = put_expr(g, o, group_at, group_end);
-        if (status != DB_OK) return status;
-    }
-    if (order_at) {
-        put(o, " ORDER BY ");
-        status = put_expr(g, o, order_at, order_end);
-        if (status != DB_OK) return status;
-    }
-    if (offset_at) {
-        put(o, " OFFSET ");
-        status = put_expr(g, o, offset_at, offset_end);
-        if (status != DB_OK) return status;
-        put(o, " ROWS");
-    }
-    if (limit_at) {
-        put(o, " FETCH FIRST ");
-        status = put_expr(g, o, limit_at, limit_end);
-        if (status != DB_OK) return status;
-        put(o, " ROWS ONLY");
-    }
-    if (o->failed) return db_alloc_error(g->db);
-    for (i = 1; i < o->nparam && !o->params_lost; i++)
-        if (o->params[i - 1] > o->params[i]) break;
-    if (o->params_lost || i < o->nparam)
-        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
-                             "these ? parameters would change order in GRAPH_TABLE: write literals there, or name "
-                             "them ($name)");
+    status = put_return(g, o, t + 1, stop, &next_at);
+    if (status != DB_OK) return status;
     if (next_at) {
         /* NEXT: this part's query is the next part's input, its RETURN
          * names what the next part reads. */
@@ -2664,6 +2832,8 @@ static void reset(gql_t *g)
     g->graph[0] = g->graph_name[0] = '\0';
     g->verb = 0;
     g->nclause = 0;
+    g->delta_var[0] = g->delta_table[0] = '\0';
+    g->delta_on = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;

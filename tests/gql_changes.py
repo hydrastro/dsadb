@@ -415,7 +415,7 @@ def rules(dsadb, checks):
                        ("INSERT (a:person {id: 7})-[:knows {id: 1}]-(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {id: 7})-[:lives {id: 1}]->(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {name: 'x'})-[:knows {id: 1}]->(b:person {id: 8})", "42601"),
-                       ("MATCH (p:person) DELETE p RETURN p", "42601"),
+                       ("MATCH (p:person) DELETE p RETURN p", "0A000"),
                        ("MATCH (p:person) DELETE p SET p.age = 1", "0A000"),
                        ("MATCH (p:person) SET p.age = 1 SET p.name = p.age", "0A000"),
                        ("MATCH (p:person) SET p.age = 1 NEXT MATCH (q:person) RETURN q", "42601"),
@@ -446,6 +446,46 @@ def rules(dsadb, checks):
     db.close()
 
 
+def returned(dsadb, checks):
+    """A RETURN after a change reads the element it changed: SET and REMOVE
+    of the one element a MATCH binds (the rows of a MERGE's delta table),
+    or the INSERT of one vertex; other shapes are refused."""
+    db = dsadb.connect()
+    for sql in ("CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
+                "CREATE TABLE city (id INTEGER PRIMARY KEY, name TEXT)",
+                "CREATE TABLE knows (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, since INTEGER)",
+                "CREATE TABLE lives (id INTEGER PRIMARY KEY, who INTEGER, place INTEGER)", GRAPH,
+                "INSERT INTO person VALUES (1, 'ann', 30), (2, 'bob', 40), (3, 'cy', 50)",
+                "INSERT INTO knows VALUES (10, 1, 2, 2000)"):
+        db.execute(sql)
+    checks.eq(db.execute("MATCH (p:person {name: 'ann'}) SET p.age = 31 RETURN p.name, p.age"), [("ann", 31)],
+              "SET then RETURN")
+    checks.eq(db.execute("MATCH (p:person) WHERE p.age > ? SET p.age = p.age + ? RETURN p.id, p.age ORDER BY p.id",
+                         (35, 1)), [(2, 41), (3, 51)], "values reading the element, ? in order")
+    checks.eq(db.execute("INSERT (n:person {id: 7, name: 'dee', age: ?}) RETURN n, n.name, n.age", (20,)),
+              [(7, "dee", 20)], "INSERT then RETURN")
+    checks.eq(db.execute("MATCH (p:person {id: 7}) REMOVE p.age RETURN p.age"), [(None,)], "REMOVE then RETURN")
+    checks.eq(db.execute("MATCH (p:person) SET p.age = 0 RETURN count(*) AS n"), [(4,)], "an aggregate of them")
+    checks.eq(db.execute("SELECT id, age FROM person ORDER BY id"), [(1, 0), (2, 0), (3, 0), (7, 0)], "changed")
+    checks.eq(failure(db, "MATCH (p:person {id: 1}) SET p.age = (SELECT 1 / 0) RETURN p.age"), "22012",
+              "a failing change")
+    for sql, state in (("MATCH (a:person)-[:knows]->(b) SET a.age = 1 RETURN a.name", "0A000"),
+                       ("MATCH (p:person {id: 1}) DELETE p RETURN p.name", "0A000"),
+                       ("MATCH (p:person {id: 1}) SET p.age = 1 SET p.name = 'x' RETURN p.name", "0A000"),
+                       ("MATCH (p:person {id: 1}) SET p.age = 1 RETURN *", "42601"),
+                       ("MATCH (p:person {id: 1}) SET p.age = 1 RETURN p.age NEXT MATCH (q) RETURN q", "42601"),
+                       ("INSERT (a:person {id: 8})-[:knows {id: 11}]->(b:person {id: 9}) RETURN a", "0A000"),
+                       ("MATCH (p:person {id: 1}) SET p.id = 5 RETURN p", "0A000")):
+        checks.eq(failure(db, sql), state, sql)
+    checks.eq(db.execute("SELECT id, name, age FROM person ORDER BY id"),
+              [(1, "ann", 0), (2, "bob", 0), (3, "cy", 0), (7, "dee", 0)], "nothing changed by the refused")
+    db.execute("CREATE USER viewer")
+    db.execute("GRANT SELECT ON person TO viewer")
+    db.execute("SET SESSION AUTHORIZATION viewer")
+    checks.eq(failure(db, "MATCH (p:person {id: 1}) SET p.age = 2 RETURN p.age"), "42501", "no UPDATE privilege")
+    db.close()
+
+
 def failure(db, sql, params=()):
     try:
         db.execute(sql, params) if params else db.execute(sql)
@@ -471,6 +511,7 @@ def main():
         finally:
             run.db.close()
     rules(dsadb, checks)
+    returned(dsadb, checks)
     print("GQL changes: %d checks passed" % checks.count)
 
 

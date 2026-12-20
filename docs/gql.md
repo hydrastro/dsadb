@@ -117,6 +117,8 @@ MATCH (p:person {name: 'ann'}) DETACH DELETE p;     -- with its edges
 MATCH (p:person {name: 'ann'}) DELETE p;            -- G1001 while it has edges
 MATCH (a:person {name: 'ann'})-[e:knows]->(b) SET a.age = 31 REMOVE b.age DELETE e;
 INSERT (x:person {id: 4, name: 'dee'}) INSERT (x)-[:knows {id: 11}]->(:person {id: 5, name: 'eve'});
+MATCH (p:person {id: ?}) SET p.age = p.age + 1 RETURN p.name, p.age;
+INSERT (n:person {id: 6, name: 'fay'}) RETURN n, n.name;
 ```
 
 GQL's data-changing statements (`INSERT`, `SET`, `REMOVE`, `DELETE`)
@@ -152,13 +154,23 @@ and a vertex an INSERT made can be an edge's end in a later INSERT.
 Values come from the bindings as the MATCH found them, so a value that
 reads a property an earlier clause of the statement changed, and a
 clause that uses a variable an earlier DELETE deleted, are refused with
-0A000 rather than given what the MATCH saw. No RETURN or NEXT follows the
-changes yet.
+0A000 rather than given what the MATCH saw. No NEXT follows the changes
+yet.
+
+A RETURN may follow one SET or REMOVE clause of the one element a MATCH
+binds, or the INSERT of one vertex: the change runs as a data change delta
+table (`FINAL TABLE`) of a MERGE by the keys the MATCH binds, or of the
+INSERT, and the RETURN reads the changed rows as the change left them,
+with DISTINCT, aggregates, GROUP BY, ORDER BY, OFFSET and LIMIT. The
+values read the element's own columns, so `?` parameters keep their order.
+Other shapes (a path, DELETE, several clauses, `RETURN *`) are refused
+with 0A000.
 
 ## Not yet
 
 Several paths in one `OPTIONAL MATCH`, a path variable over a
-quantified edge, a RETURN after changes, a change after `NEXT`,
+quantified edge, a RETURN after changes to a path or after several
+clauses, a change after `NEXT`,
 `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.

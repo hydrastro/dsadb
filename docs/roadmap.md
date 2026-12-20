@@ -290,8 +290,8 @@ privileges and policies and ranks exactly.
   (several to a statement), several `MATCH`es, `OPTIONAL MATCH`,
   `FILTER`, `LET`, `RETURN *`, label expressions, `NEXT`, path variables
   and composite queries (`UNION`, `EXCEPT`, `INTERSECT`, `OTHERWISE`) run;
-  path variables over quantified edges, and a RETURN after changes,
-  remain.
+  a RETURN after a change to one element runs; path variables over
+  quantified edges, and a RETURN after changes to paths, remain.
 - **A binary document codec (D01)**, versioned, beside the JSON text.
 
 ## Not planned
