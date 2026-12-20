@@ -98,6 +98,7 @@ typedef struct view {
     int kind, populated, global, redo, averages, broken;
     int keeping;                   /* Its own writes reach views over it, not it. */
     char *list, *from, *where, *group;
+    char *having;                  /* Its groups are those that meet it: each changed one is made again. */
     char *keys[DB_MAX_COLUMNS];
     size_t key_count;
     int item[DB_MAX_COLUMNS];
@@ -281,6 +282,7 @@ static int listed(const char *s, const token_t *t, const char *const *words)
 typedef struct shape {
     int distinct;
     size_t items_at, items_end, from_at, from_end, where_at, where_end, group_at, group_end;
+    size_t having_at, having_end;
     size_t elements;
     size_t element_at[DB_MAX_COLUMNS], element_end[DB_MAX_COLUMNS];
 } shape_t;
@@ -378,6 +380,13 @@ static db_status_t read_shape(db_t *db, const char *s, shape_t *sh)
             clause = 2;
             continue;
         }
+        if (clause == 3 && word_is(s, &t, "having")) {
+            sh->group_end = trim_end(s, sh->group_at, t.at);
+            sh->having_at = at;
+            clause = 4;
+            continue;
+        }
+        if (clause <= 2 && word_is(s, &t, "having")) return refuse(db, "HAVING without GROUP BY");
         if (clause <= 2 && word_is(s, &t, "group")) {
             u = next_token(s, n, &at);
             if (!word_is(s, &u, "by")) return db_fail(db, DB_SYNTAX, 0, "expected GROUP BY");
@@ -393,8 +402,12 @@ static db_status_t read_shape(db_t *db, const char *s, shape_t *sh)
     if (!clause) return refuse(db, "a query without FROM");
     if (clause == 1) sh->from_end = trim_end(s, sh->from_at, n);
     else if (clause == 2) sh->where_end = trim_end(s, sh->where_at, n);
-    else sh->group_end = trim_end(s, sh->group_at, n);
-    if (clause == 3) {
+    else if (clause == 3) sh->group_end = trim_end(s, sh->group_at, n);
+    else {
+        sh->having_end = trim_end(s, sh->having_at, n);
+        if (sh->having_end == sh->having_at) return db_fail(db, DB_SYNTAX, 0, "expected a HAVING condition");
+    }
+    if (clause >= 3) {
         size_t start;
         at = sh->group_at;
         start = at;
@@ -634,7 +647,6 @@ static db_status_t read_plan(db_t *db, view_t *v, const shape_t *sh, db_stmt_t *
     if (s->kind != ST_SELECT || !s->table) return refuse(db, "a query without tables");
     if (s->uses_clock) return refuse(db, "functions whose values change from one run to the next");
     if (s->uses_sample) return refuse(db, "TABLESAMPLE");
-    if (s->having) return refuse(db, "HAVING");
     status = add_base(db, v, s->table, s->alias);
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->joins); i++) {
         j = (const db_join_t *)ds_vec_at(&s->joins, i);
@@ -734,6 +746,10 @@ static db_status_t build_texts(db_t *db, view_t *v, const shape_t *sh)
     if (v->kind == KIND_GROUPS && sh->group_at) {
         v->group = span(db, q, sh->group_at, sh->group_end);
         if (!v->group) return db_alloc_error(db);
+        if (sh->having_at) {
+            v->having = span(db, q, sh->having_at, sh->having_end);
+            if (!v->having) return db_alloc_error(db);
+        }
     } else if (v->kind == KIND_DISTINCT) {
         text_init(db, &b);
         for (i = 0; i < v->width; i++) {
@@ -746,8 +762,9 @@ static db_status_t build_texts(db_t *db, view_t *v, const shape_t *sh)
     return DB_OK;
 }
 
-/* The query kept, optionally with the conditions of one group. */
-static void put_query(db_sql_text_t *b, const view_t *v, size_t nulls, int restricted)
+/* The query kept, optionally with the conditions of one group; with its
+ * HAVING but for a change's delta, whose groups are partial. */
+static void put_query(db_sql_text_t *b, const view_t *v, size_t nulls, int restricted, int filtered)
 {
     size_t i;
     int any;
@@ -771,6 +788,11 @@ static void put_query(db_sql_text_t *b, const view_t *v, size_t nulls, int restr
     if (v->group) {
         db_sql_put(b, " GROUP BY ");
         db_sql_put(b, v->group);
+    }
+    if (v->having && filtered) {
+        db_sql_put(b, " HAVING (");
+        db_sql_put(b, v->having);
+        db_sql_put(b, ")");
     }
 }
 
@@ -1252,7 +1274,7 @@ static db_status_t refresh_whole(db_t *db, view_t *v, int data)
     db_sql_put(&b, " (");
     put_columns(&b, v);
     db_sql_put(&b, ") ");
-    put_query(&b, v, 0, 0);
+    put_query(&b, v, 0, 0, 1);
     return run_text(db, v, &b);
 }
 
@@ -1261,7 +1283,7 @@ static db_status_t delta_statement(db_t *db, view_t *v, unsigned mask)
     db_sql_text_t b;
     if (v->delta[mask]) return DB_OK;
     text_init(db, &b);
-    put_query(&b, v, 0, 0);
+    put_query(&b, v, 0, 0, 0);
     return prepare(db, v, mask, &b, &v->delta[mask]);
 }
 
@@ -1346,7 +1368,7 @@ static db_status_t keep_rows(db_t *db, view_t *v, const size_t *changed, size_t 
                 db_sql_put(&b, " (");
                 put_columns(&b, v);
                 db_sql_put(&b, ") ");
-                put_query(&b, v, 0, 0);
+                put_query(&b, v, 0, 0, 0);
                 status = prepare(db, v, 1u << i, &b, &v->restore[i]);
             }
             if (status == DB_OK) status = run(db, v->restore[i], NULL, 0, NULL, 1);
@@ -1615,7 +1637,7 @@ static db_status_t finish(db_t *db, view_t *v, ds_vec_t *marks)
             if (!s) {
                 db_sql_text_t b;
                 text_init(db, &b);
-                put_query(&b, v, nulls, 1);
+                put_query(&b, v, nulls, 1, 1);
                 status = prepare(db, v, 0, &b, &s);
                 if (status == DB_OK && nulls < MASKS && v->key_count <= 64) v->again[nulls] = s;
             }
@@ -1648,6 +1670,108 @@ static db_status_t finish(db_t *db, view_t *v, ds_vec_t *marks)
         }
         rows_free(db, &row);
     }
+    return status;
+}
+
+/* A view with HAVING holds only the groups that meet it, so the state of
+ * one that does not is nowhere to adjust: each group a change touched is
+ * made again, the query for that group alone with its HAVING, which
+ * replaces the view's row of it, puts one in, or takes it out. */
+static int same_keys(const view_t *v, const db_value_t *a, const db_value_t *b)
+{
+    size_t j;
+    for (j = 0; j < v->key_count; j++) {
+        const db_value_t *x, *y;
+        x = &a[v->key_at + j];
+        y = &b[v->key_at + j];
+        if ((x->type == DB_NULL) != (y->type == DB_NULL)) return 0;
+        if (x->type != DB_NULL && db_compare_values(x, y)) return 0;
+    }
+    return 1;
+}
+
+static db_status_t remake(db_t *db, view_t *v, const db_value_t *row)
+{
+    rows_t found, again;
+    const db_value_t *params[DB_MAX_COLUMNS + 1];
+    db_value_t id;
+    db_stmt_t *s;
+    size_t j, n, nulls;
+    db_status_t status;
+    nulls = 0;
+    for (j = n = 0; j < v->key_count; j++) {
+        if (row[v->key_at + j].type == DB_NULL) { if (j < 64) nulls |= (size_t)1 << j; }
+        else params[n++] = &row[v->key_at + j];
+    }
+    s = nulls < MASKS && v->key_count <= 64 ? v->again[nulls] : NULL;
+    status = DB_OK;
+    if (!s) {
+        db_sql_text_t b;
+        text_init(db, &b);
+        put_query(&b, v, nulls, 1, 1);
+        status = prepare(db, v, 0, &b, &s);
+        if (status == DB_OK && nulls < MASKS && v->key_count <= 64) v->again[nulls] = s;
+    }
+    memset(&again, 0, sizeof(again));
+    memset(&found, 0, sizeof(found));
+    if (status == DB_OK) status = run(db, s, params, n, &again, 1);
+    if (s && !(nulls < MASKS && v->key_count <= 64)) db_finalize(s);
+    if (status == DB_OK) status = find(db, v, row, &found);
+    if (status == DB_OK && found.count) integer_value(&id, integer_of(&found.cells[0]));
+    if (status == DB_OK && again.count) {
+        status = own_statement(db, v, found.count ? &v->write : &v->put, found.count ? 3 : 0);
+        for (j = 0; j < v->columns; j++) params[j] = &again.cells[j];
+        params[v->columns] = &id;
+        if (status == DB_OK) status = run(db, found.count ? v->write : v->put, params,
+                                          v->columns + (found.count != 0), NULL, 1);
+    } else if (status == DB_OK && found.count) {
+        status = own_statement(db, v, &v->cut, 1);
+        params[0] = &id;
+        if (status == DB_OK) status = run(db, v->cut, params, 1, NULL, 1);
+    }
+    rows_free(db, &again);
+    rows_free(db, &found);
+    return status;
+}
+
+typedef struct touched {
+    unsigned long hash;
+    size_t row;
+} touched_t;
+
+static int by_hash(const void *a, const void *b)
+{
+    const touched_t *x, *y;
+    x = (const touched_t *)a;
+    y = (const touched_t *)b;
+    if (x->hash != y->hash) return x->hash < y->hash ? -1 : 1;
+    return x->row < y->row ? -1 : x->row > y->row;
+}
+
+/* Each group of the delta rows once, however many of them it has. */
+static db_status_t regroup(db_t *db, view_t *v, const rows_t *delta)
+{
+    touched_t *t;
+    size_t i, k;
+    db_status_t status;
+    if (!delta->count) return DB_OK;
+    t = (touched_t *)db_alloc(db, delta->count * sizeof(*t));
+    if (!t) return db_alloc_error(db);
+    for (i = 0; i < delta->count; i++) {
+        t[i].hash = db_tuple_hash(&delta->cells[i * delta->width + v->key_at], v->key_count);
+        t[i].row = i;
+    }
+    qsort(t, delta->count, sizeof(*t), by_hash);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < delta->count; i++) {
+        const db_value_t *row;
+        row = &delta->cells[t[i].row * delta->width];
+        for (k = i; k-- > 0 && t[k].hash == t[i].hash;)
+            if (same_keys(v, row, &delta->cells[t[k].row * delta->width])) break;
+        if (k < i && t[k].hash == t[i].hash) continue;
+        status = remake(db, v, row);
+    }
+    db_free(db, t);
     return status;
 }
 
@@ -1686,6 +1810,11 @@ static db_status_t keep_groups(db_t *db, view_t *v, const size_t *changed, size_
         }
     }
     for (i = 0; i < count; i++) empty(db, &v->bases[changed[i]]);
+    if (v->having) {
+        if (status == DB_OK) status = regroup(db, v, &delta);
+        rows_free(db, &delta);
+        return status;
+    }
     ds_vec_init(&marks, sizeof(mark_t), &db->context);
     whole = 0;
     for (pass = 0; status == DB_OK && pass < 2 && !whole; pass++)
@@ -1754,6 +1883,7 @@ static void view_free(db_t *db, view_t *v)
     db_free(db, v->from);
     db_free(db, v->where);
     db_free(db, v->group);
+    db_free(db, v->having);
     db_free(db, v->key);
     db_free(db, v->query);
     db_free(db, v);
@@ -2105,7 +2235,7 @@ db_status_t db_ivm_create(db_stmt_t *s)
             db_sql_put(&b, ")");
         }
         db_sql_put(&b, " AS (");
-        put_query(&b, v, 0, 0);
+        put_query(&b, v, 0, 0, 1);
         db_sql_put(&b, ") WITH NO DATA");
         saved = db->internal_auth;
         db->internal_auth = 1;

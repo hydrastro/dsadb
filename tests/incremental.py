@@ -5,7 +5,8 @@ tests/incremental.py MODULE CLI [SEEDS] [FIRST]
 Each seed fills two tables, a dimension and a fact table whose rows cascade
 from it, creates incremental views of every kind over them (groups with
 COUNT, SUM, AVG, MIN, MAX and other aggregates, a whole-table aggregate,
-DISTINCT, rows of a join, GROUP BY expressions, ordinals and output names),
+DISTINCT, rows of a join, GROUP BY expressions, ordinals and output names,
+HAVING over aggregates listed or not),
 then runs random statements: inserts, updates, deletes, cascades through the
 foreign key, MERGE, upserts, a trigger that changes the other table, rolled
 back transactions and savepoints, TRUNCATE and REFRESH. After every
@@ -59,6 +60,11 @@ VIEWS = [
     ("named", "SELECT d.g AS grp, COUNT(f.id) AS c, AVG(f.x) AS ax FROM dim d JOIN fact f ON f.d = d.id "
               "GROUP BY grp"),
     ("hidden", "SELECT SUM(v) AS s, MAX(k) AS mk FROM fact GROUP BY t, d"),
+    # HAVING: groups come and go as they meet it.
+    ("busy", "SELECT k, COUNT(*) AS n, SUM(v) AS s FROM fact GROUP BY k HAVING COUNT(*) > 2"),
+    ("rich", "SELECT d.g, SUM(f.v) AS s, MAX(f.x) AS mx FROM fact f JOIN dim d ON f.d = d.id GROUP BY d.g "
+             "HAVING SUM(f.v) > 10 AND MIN(f.k) < 5"),
+    ("few", "SELECT t, AVG(x) AS ax FROM fact GROUP BY t HAVING COUNT(*) BETWEEN 2 AND 6"),
     # Views over views: kept by the writes that keep the ones they read.
     ("totals", "SELECT SUM(n) AS rows, MAX(s) AS top, COUNT(*) AS groups FROM counts"),
     ("labels", "SELECT r.g, COUNT(*) AS n FROM rows r GROUP BY r.g"),
@@ -66,7 +72,7 @@ VIEWS = [
 NEEDS = {"totals": "counts", "labels": "rows"}
 
 REFUSED = [
-    "SELECT k, COUNT(*) FROM fact GROUP BY k HAVING COUNT(*) > 1",
+    "SELECT COUNT(*) FROM fact HAVING COUNT(*) > 1",
     "SELECT k FROM fact ORDER BY k",
     "SELECT k FROM fact LIMIT 3",
     "SELECT k FROM fact WHERE k IN (SELECT id FROM dim)",

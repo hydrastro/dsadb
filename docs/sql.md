@@ -2975,12 +2975,16 @@ with a WHERE and one of:
   added. A group that loses its `MIN` or `MAX`, or that has another
   aggregate (`STRING_AGG`, `COUNT(DISTINCT x)`, an expression of
   aggregates), runs the query again for that group alone. GROUP BY
-  takes expressions, positions and output names.
+  takes expressions, positions and output names. With `HAVING`, the
+  view holds the groups that meet it: each group a change touches runs
+  the query again for that group alone, `HAVING` included, so a group
+  comes into the view or leaves it as its aggregates cross the
+  condition (an index on the grouped columns makes each run a probe).
 - SELECT DISTINCT.
 - Rows, each kept with the ROW_IDs of the rows it was made from.
 
 It cannot have outer joins, self-joins, subqueries, set operations,
-WITH, HAVING, window functions, ORDER BY, LIMIT, DISTINCT ON, grouping
+WITH, HAVING without GROUP BY, window functions, ORDER BY, LIMIT, DISTINCT ON, grouping
 sets, parameters, or functions whose value changes from one run to the
 next (`RANDOM()`, `CURRENT_TIMESTAMP`, sequences, the current user). It
 cannot read views or temporary, foreign or partitioned tables, tables
