@@ -807,6 +807,13 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
                     form.data = buffer;
                     form.size = db_format_reading(s->db, &args[i], buffer);
                     if (!append(dst,&used,form)) goto too_large;
+                } else if (args[i].type == DB_BOOLEAN && s->db->settings[DB_SETTING_BOOLEAN_TEXT]) {
+                    /* PostgreSQL's: || casts (true), concat writes (t). */
+                    db_text_t form;
+                    form.data = op == OP_PIPE ? (args[i].u.basic.integer ? "true" : "false") :
+                                (args[i].u.basic.integer ? "t" : "f");
+                    form.size = strlen(form.data);
+                    if (!append(dst,&used,form)) goto too_large;
                 } else if (db_is_collection(args[i].type)) {
                     /* An array as PostgreSQL prints it. */
                     db_text_t form;

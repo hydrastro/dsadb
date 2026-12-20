@@ -2025,6 +2025,7 @@ enum {
     DB_SETTING_GRAPH_ADJACENCY,
     DB_SETTING_NULL_ORDER,
     DB_SETTING_TIMESTAMPTZ_MODEL,
+    DB_SETTING_BOOLEAN_TEXT,
     DB_SETTING_COUNT
 };
 /* default_null_order (DuckDB's names): where a sort key without NULLS

@@ -1728,7 +1728,9 @@ bad_boolean:
             out->u.basic.text.data = copy;
             out->u.basic.text.size = len;
         } else if (args->type == DB_BOOLEAN) {
-            out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
+            /* SQL's TRUE and FALSE, or PostgreSQL's true and false. */
+            if (db->settings[DB_SETTING_BOOLEAN_TEXT]) out->u.basic.text.data = args->u.basic.integer ? "true" : "false";
+            else out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
         } else if (db_is_collection(args->type)) {
             len = db_array_pg_text(args->type, &args->u.basic.text, NULL, 0);

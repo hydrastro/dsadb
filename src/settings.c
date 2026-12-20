@@ -102,6 +102,11 @@
 #ifndef DSADB_DEFAULT_TIMESTAMPTZ_MODEL
 #define DSADB_DEFAULT_TIMESTAMPTZ_MODEL 0
 #endif
+/* How a BOOLEAN reads as text: SQL's TRUE and FALSE, or PostgreSQL's
+ * true and false (t and f from concat; a server's). */
+#ifndef DSADB_DEFAULT_BOOLEAN_TEXT
+#define DSADB_DEFAULT_BOOLEAN_TEXT 0
+#endif
 #ifndef DSADB_DEFAULT_GRAPH_ADJACENCY
 #define DSADB_DEFAULT_GRAPH_ADJACENCY 0
 #endif
@@ -258,7 +263,8 @@ static const char *const *choices(int which)
     switch (which) {
     case DB_SETTING_DEFAULT_ISOLATION: return isolation_names;
     case DB_SETTING_LOG_STATEMENT: return log_statement_names;
-    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_TIMESTAMPTZ_MODEL: return at_time_zone_names;
+    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_TIMESTAMPTZ_MODEL: case DB_SETTING_BOOLEAN_TEXT:
+        return at_time_zone_names;
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
     case DB_SETTING_LANGUAGE: return language_names;
@@ -457,7 +463,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "timestamptz_model", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_TIMESTAMPTZ_MODEL,
       "how a TIMESTAMP WITH TIME ZONE reads: standard (SQL's: in the displacement it was given, a library's "
       "default) or postgresql (PostgreSQL's timestamptz, a server's: an instant shown, EXTRACTed, truncated, "
-      "formatted and moved by days and months in the session's zone)", NULL }
+      "formatted and moved by days and months in the session's zone)", NULL },
+    { "boolean_text", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_BOOLEAN_TEXT,
+      "how a BOOLEAN reads as text: standard (TRUE and FALSE, as SQL's CAST writes them; a library's default) "
+      "or postgresql (true and false from a cast or ||, t and f from concat, as PostgreSQL writes them; a "
+      "server's)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -649,6 +659,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
     case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_NULL_ORDER: case DB_SETTING_TIMESTAMPTZ_MODEL:
+    case DB_SETTING_BOOLEAN_TEXT:
         return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:

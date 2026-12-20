@@ -93,6 +93,12 @@ CASES += [
     ("SELECT ARRAY[E'\\\\x01'::bytea]::text, ARRAY[DATE '2024-01-02', NULL]::text",
      "array\tarray", ['{"\\\\\\\\x01"}\t{2024-01-02,NULL}']),
 ]
+# boolean_text: SQL's TRUE and FALSE, or PostgreSQL's true, false, t and f.
+MODEL_CASES = [
+    ("postgresql", "SELECT true::text, false || 'x', concat(true, 1), CAST(false AS VARCHAR(3)), format('%s', true)",
+     "text\t?column?\tconcat\tvarchar\tformat", ["true\tfalsex\tt1\tfal\tt"]),
+    ("standard", "SELECT true::text, concat(true, 1)", "text\tconcat", ["TRUE\tTRUE1"]),
+]
 ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"), ("SELECT format('%')", "22023"),
           ("SELECT to_char(INTERVAL '1' DAY, 'Mon')", "22007"), ("SELECT to_char(INTERVAL '1' DAY, 'D')", "22007"),
           ("SELECT string_agg(s, ',' ORDER BY s) OVER () FROM fa", "0A000"),
@@ -105,6 +111,13 @@ for sql, header, rows in CASES:
     assert run.returncode == 0, (sql, run.stderr)
     got = run.stdout.splitlines()[3:]
     assert got == [header] + rows, (sql, got, [header] + rows)
+    checks += 1
+for model, sql, header, rows in MODEL_CASES:
+    run = subprocess.run([CLI], input=SETUP + "SET boolean_text = %s;\n" % model + sql + ";\n", capture_output=True,
+                         text=True)
+    assert run.returncode == 0, (sql, run.stderr)
+    got = run.stdout.splitlines()[4:]
+    assert got == [header] + rows, (model, sql, got, [header] + rows)
     checks += 1
 for sql, state in ERRORS:
     run = subprocess.run([CLI], input=SETUP + sql + ";\n", capture_output=True, text=True)

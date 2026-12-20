@@ -428,6 +428,10 @@ keeps, its own features included.
   (psycopg's named cursors): a `DECLARE` opens its cursor as
   PostgreSQL's does, a cursor's columns are described like a portal's,
   and its query takes `$n` parameters.
+- Over the server, booleans read as text as PostgreSQL writes them
+  (`boolean_text = postgresql`): `true` and `false` from a cast or `||`,
+  `t` and `f` from `concat` and `format`; the library writes SQL's `TRUE`
+  and `FALSE`.
 - Prepared statements as PostgreSQL keeps them. The protocol's prepared
   statements (a driver's Parse) share PREPARE's names: `DEALLOCATE name`
   drops one (psycopg does when its cache of prepared statements is full)
