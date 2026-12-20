@@ -1126,6 +1126,68 @@ def sets_and_aggregates(dsadb, rng):
           (len(arrays), len(objects)))
 
 
+def index(dsadb, rng):
+    """A JSONB index answering @>, ?, ?| and ?&: the rows a scan finds,
+    as rows are written between the queries, under EXPLAIN's plan."""
+    db = dsadb.connect()
+    db.execute('CREATE TABLE x(id INTEGER PRIMARY KEY, j JSONB)')
+    docs = {}
+    for i in range(1, 301):
+        docs[i] = document(rng)
+        db.execute('INSERT INTO x VALUES (?, ?)', (i, model_text(docs[i])))
+    db.execute('CREATE INDEX xj ON x USING GIN (j)')
+    queries = 0
+    next_id = 301
+    for round_ in range(400):
+        # Writes the index folds in at its next query.
+        k = rng.random()
+        if k < 0.15:
+            docs[next_id] = document(rng)
+            db.execute('INSERT INTO x VALUES (?, ?)', (next_id, model_text(docs[next_id])))
+            next_id += 1
+        elif k < 0.3 and docs:
+            i = rng.choice(sorted(docs))
+            docs[i] = document(rng)
+            db.execute('UPDATE x SET j = ? WHERE id = ?', (model_text(docs[i]), i))
+        elif k < 0.35 and docs:
+            i = rng.choice(sorted(docs))
+            del docs[i]
+            db.execute('DELETE FROM x WHERE id = ?', (i,))
+        # A probe from a document, or made up.
+        source = docs[rng.choice(sorted(docs))] if docs and rng.random() < 0.7 else document(rng)
+        kind = rng.randrange(4)
+        if kind == 0:
+            probe = source
+            if composite(source) and rng.random() < 0.7:
+                parts = members(source) if is_object(source) else list(source)
+                if parts:
+                    pick = rng.sample(parts, rng.randint(1, len(parts)))
+                    probe = obj(pick) if is_object(source) else pick
+            sql, param = 'SELECT id FROM x WHERE j @> ? ORDER BY id', model_text(probe)
+            want = sorted(i for i in docs if contains(docs[i], probe))
+        elif kind == 1:
+            key = random_step(rng, source)
+            sql, param = 'SELECT id FROM x WHERE j ? ? ORDER BY id', key
+            want = sorted(i for i in docs if exists(docs[i], key))
+        else:
+            ks = [random_step(rng, source) for _ in range(rng.randint(1, 3))]
+            op = '?|' if kind == 2 else '?&'
+            sql = 'SELECT id FROM x WHERE j %s %s ORDER BY id' % (op, path_literal(ks))
+            param = None
+            test = any if kind == 2 else all
+            want = sorted(i for i in docs if test(exists(docs[i], x) for x in ks))
+        got = [r[0] for r in (db.execute(sql, (param,)) if param is not None else db.execute(sql))]
+        check(got == want, (sql, param, len(got), len(want)))
+        queries += 1
+        if round_ % 50 == 0:
+            plan = db.execute('EXPLAIN ' + sql, (param,)) if param is not None else db.execute('EXPLAIN ' + sql)
+            check('JSONB SEARCH USING INDEX xj' in plan[0][0], ('the index answers', plan))
+            check(db.integrity_check() is None, 'integrity')
+    check(rows(db, "SELECT inverted_built FROM dsadb_indexes WHERE indexname = 'xj'") == [(True,)], 'built')
+    db.close()
+    print('jsonb: %d searches through a JSONB index, as rows change, find what a scan finds' % queries)
+
+
 def main():
     module, binary = sys.argv[1:3]
     spec = importlib.util.spec_from_file_location('dsadb', module)
@@ -1139,6 +1201,7 @@ def main():
         fuzz(dsadb, rng)
         operators(dsadb, rng)
         sets_and_aggregates(dsadb, rng)
+        index(dsadb, rng)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print('jsonb: %d checks passed' % CHECKS[0])

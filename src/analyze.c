@@ -1817,7 +1817,8 @@ db_status_t db_plan_costs(db_stmt_t *s)
                  s->order_index;
             if (s->spatial_index) engine = "r-tree";
             else if (s->period_index) engine = "interval tree";
-            else if (s->range_index && s->range_text) engine = "text index";
+            else if (s->range_index && s->range_text)
+                engine = s->range_text->op == OP_TS_MATCH ? "text index" : "jsonb index";
             else if (s->unique_probe) engine = "btree index";
             else if (ix) engine = ix->options.method == DB_METHOD_HASH ? "hash index" : "btree index";
             else if (s->lookup || s->lookup_row_id || s->probe_list || s->key_range || s->lower_id || s->upper_id)

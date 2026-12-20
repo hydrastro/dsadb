@@ -2898,6 +2898,15 @@ static int plan_vector_index(const db_stmt_t *s)
 #define REACH_PLAN " | NATIVE BREADTH FIRST SEARCH OVER CSR"
 #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
+/* What a range index's candidates come from, as EXPLAIN names it. */
+static const char *range_label(const db_stmt_t *s)
+{
+    if (s->range_in) return "IN-LIST RANGE";
+    if (s->range_like) return "PREFIX RANGE";
+    if (s->range_text) return s->range_text->op == OP_TS_MATCH ? "TEXT SEARCH" : "JSONB SEARCH";
+    return "RANGE";
+}
+
 static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *window;
@@ -2989,13 +2998,11 @@ static db_status_t describe_plan(db_stmt_t *s)
             sprintf(text, "%s IN ORDER USING INDEX %s", s->range_like ? "PREFIX RANGE" : "RANGE",
                     s->range_index->name);
         else if (s->range_index && s->order_index)
-            sprintf(text, "ADAPTIVE %s USING INDEX %s OR ORDER USING INDEX %s",
-                    s->range_in ? "IN-LIST RANGE" : s->range_like ? "PREFIX RANGE" : s->range_text ? "TEXT SEARCH" :
-                    "RANGE", s->range_index->name, s->order_index->name);
+            sprintf(text, "ADAPTIVE %s USING INDEX %s OR ORDER USING INDEX %s", range_label(s),
+                    s->range_index->name, s->order_index->name);
         else if (s->range_index)
             sprintf(text, s->key_order_plan ? "ADAPTIVE %s USING INDEX %s OR PRIMARY KEY ORDER" : "%s USING INDEX %s",
-                    s->range_in ? "IN-LIST RANGE" : s->range_like ? "PREFIX RANGE" : s->range_text ? "TEXT SEARCH" :
-                    "RANGE", s->range_index->name);
+                    range_label(s), s->range_index->name);
         else sprintf(text, "ORDER USING INDEX %s", s->order_index->name);
         access = text;
     }
@@ -3703,6 +3710,22 @@ static db_expr_t *text_match(db_stmt_t *s, db_expr_t *expr, size_t column, const
         return found ? found : text_match(s, expr->right, column, key);
     }
     if (expr->op != OP_TS_MATCH || !expr->left || !expr->left->next || expr->left->next->next ||
+        !reads_column(s, expr->left, column, key) || !range_operand(expr->left->next)) return NULL;
+    return expr;
+}
+
+/* A conjunct j @> b, j ? k, j ?| keys or j ?& keys (or their functions)
+ * whose j reads the column (or the expression an index keeps in it), its
+ * other side fixed for one run: what a JSONB index answers. */
+static db_expr_t *jsonb_match(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key)
+{
+    db_expr_t *found;
+    if (expr->op == OP_AND) {
+        found = jsonb_match(s, expr->left, column, key);
+        return found ? found : jsonb_match(s, expr->right, column, key);
+    }
+    if ((expr->op != OP_JSONB_CONTAINS && expr->op != OP_JSONB_EXISTS && expr->op != OP_JSONB_EXISTS_ANY &&
+         expr->op != OP_JSONB_EXISTS_ALL) || !expr->left || !expr->left->next || expr->left->next->next ||
         !reads_column(s, expr->left, column, key) || !range_operand(expr->left->next)) return NULL;
     return expr;
 }
@@ -4647,6 +4670,22 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
         s->range_index = ix;
         s->range_text = match;
         /* The search alone is the WHERE: an exact query's rows pass it. */
+        s->range_index_decides = s->where == match && !ds_vec_size(&s->joins);
+    }
+    /* Else a JSONB document's keys or contents (jsonb_index.c), by the
+     * same path: the candidates a text search's would take. */
+    for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
+        db_expr_t *match;
+        const db_column_t *col;
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || ix->columns[0] >= s->left_width) continue;
+        col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+        if (col->type != DB_JSONB) continue;
+        key = column_key(keys, key_count, ix->columns[0]);
+        match = jsonb_match(s, s->where, ix->columns[0], key);
+        if (!match) continue;
+        s->range_index = ix;
+        s->range_text = match;
         s->range_index_decides = s->where == match && !ds_vec_size(&s->joins);
     }
 }

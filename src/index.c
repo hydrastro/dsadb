@@ -682,6 +682,7 @@ void db_index_drop_orders(db_table_t *t)
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         order_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
         db_text_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
+        db_json_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
         db_spatial_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
         db_period_drop(*(db_index_t **)ds_vec_at(&t->indexes, i));
     }
@@ -1116,6 +1117,7 @@ void db_index_free(db_t *db, db_index_t *ix)
     if (!ix) return;
     order_drop(ix);
     db_text_drop(ix);
+    db_json_drop(ix);
     db_spatial_drop(ix);
     db_period_drop(ix);
     db_hnsw_drop(ix);
@@ -1158,6 +1160,7 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
         if (row_hash(ix, row, &h)) link_slot(ix, h, pos);
         if (ix->order) order_note(ix, pos);
         if (ix->text) db_text_note(ix, pos);
+        if (ix->json) db_json_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
         if (ix->period) db_period_note(ix, pos);
         if (ix->vector) db_hnsw_note(ix, pos);
@@ -1183,6 +1186,7 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
         ix = index_at(t, i);
         if (pos < ix->chains.capacity && row_hash(ix, row, &h)) unlink_slot(ix, h, pos);
         if (ix->text) db_text_note(ix, pos);
+        if (ix->json) db_json_note(ix, pos);
         if (ix->space) db_spatial_note(ix, pos);
         if (ix->period) db_period_note(ix, pos);
         if (ix->vector) db_hnsw_note(ix, pos);
@@ -1204,6 +1208,7 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
         if (from != to) {
             order_drop(ix);
             db_text_drop(ix);
+            db_json_drop(ix);
             db_spatial_drop(ix);
             db_period_drop(ix);
             db_hnsw_repoint(ix, from, to);
@@ -1245,6 +1250,7 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
         chains[i] = swap;
         order_drop(index_at(t, i));
         db_text_drop(index_at(t, i));
+        db_json_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
         db_period_drop(index_at(t, i));
         db_hnsw_drop(index_at(t, i));
@@ -1260,6 +1266,7 @@ void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t co
     for (i = 0; i < count && i < ds_vec_size(&t->indexes); i++) {
         order_drop(index_at(t, i));
         db_text_drop(index_at(t, i));
+        db_json_drop(index_at(t, i));
         db_spatial_drop(index_at(t, i));
         db_period_drop(index_at(t, i));
         db_hnsw_drop(index_at(t, i));
@@ -1339,6 +1346,7 @@ db_status_t db_index_check(db_t *db, db_table_t *t)
         if (chained != live) return db_fail(db, DB_CORRUPT, 0, "index chains hold the wrong rows");
         if (ix->order && order_check(db, t, ix) != DB_OK) return db->error.code;
         if (ix->text && db_text_check(db, t, ix) != DB_OK) return db->error.code;
+        if (ix->json && db_json_check(db, t, ix) != DB_OK) return db->error.code;
         if (ix->space && !db_spatial_valid(ix)) return db_fail(db, DB_CORRUPT, 0, "invalid spatial index");
         if (ix->period && !db_period_valid(ix)) return db_fail(db, DB_CORRUPT, 0, "invalid period index");
     }

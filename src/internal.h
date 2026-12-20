@@ -407,6 +407,7 @@ typedef struct db_index {
     struct db_index_space *space; /* Optional dsa R-tree, discarded on mutation. */
     struct db_index_period *period; /* Optional dsa interval tree on (start, end) (period.c). */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
+    struct db_index_json *json;    /* Its documents inverted, once @> or ? wanted them (jsonb_index.c). */
     struct db_index_vector *vector; /* USING hnsw: its graph, once a nearest-neighbour query wanted it (hnsw.c). */
     size_t vector_refused;          /* 1 + the rows its graph ran out of memory at, 0 if it did not. */
     unsigned long stat_scans;      /* pg_stat_user_indexes: its probes and range reads. */
@@ -3247,6 +3248,12 @@ size_t db_like_prefix(const char *pattern, size_t size, int esc, char *out);
 void db_text_note(db_index_t *ix, size_t slot);
 void db_text_drop(db_index_t *ix);
 int db_text_index_built(const db_index_t *ix);
+/* jsonb_index.c: a JSONB column's documents inverted for @>, ?, ?| and ?&. */
+void db_json_drop(db_index_t *ix);
+void db_json_note(db_index_t *ix, size_t slot);
+int db_json_index_built(const db_index_t *ix);
+int db_json_candidates(db_stmt_t *s, db_index_t *ix, int op, const db_value_t *query, size_t *count, int *exact);
+db_status_t db_json_check(db_t *db, db_table_t *t, db_index_t *ix);
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
                        size_t limit, size_t range);
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);

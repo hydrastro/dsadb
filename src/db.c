@@ -8339,6 +8339,12 @@ static int index_text_slots(db_stmt_t *s, db_index_t *ix, db_expr_t *match, size
         *exact = s->range_index_decides;
         return 1;
     }
+    if (match->op != OP_TS_MATCH) {
+        /* A JSONB index's candidates, in slot order already. */
+        if (!db_json_candidates(s, ix, match->op, &query, count, &found)) return 0;
+        *exact = found && s->range_index_decides;
+        return 1;
+    }
     /* Under ORDER BY the key ascending, the first rows in key order. */
     if (!db_text_candidates(s, ix, &query, &n, &found,
                             !s->filter_text && s->key_order_plan > 0 && s->keep && s->range_index_decides ? s->keep : DB_NONE,

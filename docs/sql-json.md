@@ -301,9 +301,12 @@ inside it.
   form in place: a member is found by a binary search of its keys, an
   element by its offset, and no document is parsed again. A new document
   (`||`, `-`, `jsonb_set`, ...) is written once from the parts it keeps.
+- **Indexes**: an index on a JSONB column (or a JSONB expression) keeps
+  the documents in order for `=`, ranges and `ORDER BY`, and answers
+  `@>`, `?`, `?|` and `?&` from an inverted index of them (below).
 - **Not yet**: arrays of JSONB, casts to types other than text,
-  `jsonb_each` in a select list (a record), the jsonpath operators `@?`
-  and `@@`, and an index that answers `@>` and `?`.
+  `jsonb_each` in a select list (a record), and the jsonpath operators
+  `@?` and `@@`.
 
 ### Operators and functions
 
@@ -342,6 +345,29 @@ SELECT e.id, t.value FROM events e, jsonb_array_elements_text(e.body -> 'tags') 
 SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;               -- a | [2], b | 1
 SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
 ```
+
+### An index for `@>` and `?`
+
+```sql
+CREATE INDEX events_body ON events USING GIN (body);
+SELECT id FROM events WHERE body @> '{"user": "ada"}';   -- JSONB SEARCH USING INDEX events_body
+SELECT id FROM events WHERE body ?| ARRAY['score', 'n'];
+```
+
+The first `@>`, `?`, `?|` or `?&` on an indexed JSONB column builds an
+inverted index of its documents (`src/jsonb_index.c`, over DSA's
+inverted index), as PostgreSQL's GIN over jsonb does; later writes are
+folded in at the next search, and a rebuild takes over past many. A
+document's terms are its top-level keys (and a top-level array's
+strings), each object member's path of keys, and each scalar under its
+path, numbers by value. `?`, `?|` and `?&` find exactly their rows from
+the keys; `a @> b` intersects every path and scalar of `b`, and the
+`WHERE` judges those candidates, since array positions are not in the
+terms. A `b` with neither (`{}`, `[]`) reads the table. The other side
+may be a parameter or any value fixed for the statement; `EXPLAIN` shows
+`JSONB SEARCH USING INDEX name`, and `dsadb_indexes.inverted_built` says
+whether it has been built. The method named (`GIN`, `BTREE`, ...) does
+not matter.
 
 The set-returning functions are read as a derived table over the
 document's positions, the document evaluated once; a function's NULL

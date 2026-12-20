@@ -2495,7 +2495,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
             }
             v[13] = text(r.ix ? db_index_method_name(r.ix->options.method) : method_name(&r));
             v[14] = text(r.ix ? "secondary chains" : r.u ? "unique map" : "primary key map");
-            v[15] = boolean(r.ix && db_text_index_built(r.ix));
+            v[15] = boolean(r.ix && (db_text_index_built(r.ix) || db_json_index_built(r.ix)));
             v[0] = schema_text(r.table->name, schema);
             v[1] = text(db_bare_name(r.table->name));
             v[2] = text(r.index_name);
