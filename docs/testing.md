@@ -10,7 +10,7 @@ where they are installed; the tests that need them say so and skip.
 | `make test-release-core` | A focused portable-storage, graph, SQL/JSON, KV, native ANN, and loopback replication gate. See the scope below. |
 | `make test` | The C suites. `test-db` makes hundreds of millions of checks through the C API, many of them with an allocation failure injected at each allocation in turn. `test-sqlcli` checks the SQL/CLI layer, and `test-sort-io`, `test-snapshot-io`, `test-live-io` and `test-wal-crash` check storage faults and crashes, simulated by wrapping fsync, writes, truncation and renames. Then the header check, `examples/demo.sql` and `examples/embedded.c`. |
 | `make test-differential` | Randomized suites that compare dsadb's answers with SQLite's or with exact Python models (joins, grouping, windows, indexes, constraints, triggers, periods, regular expressions, intervals and more), then `make test-python`. |
-| `make test-python` | The Python module, the server over PostgreSQL's protocol, the CQL front end and Cassandra's protocol, MDX over cubes against a model in Python, sessions side by side under every scheduler and isolation level, replication and point-in-time recovery, monitoring, parallel scans and the buffer pool. Last, the shell (`tests/shell.py`): scripts and their output, the terminal side through a pseudo-terminal (prompts, history, Ctrl-C, Tab, Ctrl-R, paste), connections with each password method and TLS, and, where psql is installed, the same scripts through psql with the output compared byte for byte. |
+| `make test-python` | The Python module, the server over PostgreSQL's protocol, the CQL front end and Cassandra's protocol, MDX over cubes against a model in Python, sessions side by side under every scheduler and isolation level, replication and point-in-time recovery, the change stream under seeded [failures](#failure-simulation), monitoring, parallel scans and the buffer pool. Last, the shell (`tests/shell.py`): scripts and their output, the terminal side through a pseudo-terminal (prompts, history, Ctrl-C, Tab, Ctrl-R, paste), connections with each password method and TLS, and, where psql is installed, the same scripts through psql with the output compared byte for byte. |
 | `./scripts/sanitize.sh` | The engine and DSA built with AddressSanitizer and UndefinedBehaviorSanitizer (leak detection on), then the C suites and a selection of the Python ones against the instrumented library. |
 | `make test-torture` | The C suites and `test-differential` again with `DSADB_EVICT_TORTURE=1`: every database gets a buffer pool and evicts every row it can at every statement, so every read path meets evicted rows. |
 | `make test-profile` | Builds the smallest [build profile](build-profiles.md) (`OMIT` with every item) into `build/profile-min` and runs `tests/build_profile.sh`: the core engine answers and every left-out feature fails with SQLSTATE `0A000`. |
@@ -86,6 +86,36 @@ DSA_DIR=../dsa ./scripts/sanitize.sh   # with an existing DSA checkout
 The script respects `ASAN_OPTIONS` and `UBSAN_OPTIONS`. It needs a
 writable DSA source tree, including inside a Nix shell: the archive in
 the Nix store is not an instrumented build.
+
+## Failure simulation
+
+```sh
+make test-simulation                                   # eight seeds
+python3 tests/simulation.py build/libdsadb.so 200 1    # two hundred
+python3 tests/simulation.py build/libdsadb.so --replay /tmp/dsadb-simulation-7.json --shrink
+```
+
+`tests/simulation.py` drives a primary and two replicas in one process
+through the change stream, under a schedule drawn from a seed:
+statements on the primary, alone and in blocks committed or rolled
+back; a network to each replica that drops, doubles and swaps records,
+and is cut off for a while; and crashes, a replica or the primary
+closed and opened again from its directory at any step. A replica
+applies only the next serial: a gap is refused with 55000 and the
+replica asks again from its own serial, as a reconnected one does, and a
+duplicate is passed over. After every event each replica holds exactly
+what the primary held at its serial and refuses writes, and a reopened
+database holds what it held; once the network heals, every replica
+holds what the primary holds.
+
+The schedule is made as the run goes and kept: a failing seed writes
+its events to a file and prints the command that replays it, exactly.
+With `--shrink` the replay first removes events, halves, then quarters,
+down to single ones, for as long as the same kind of failure stays, and
+prints the minimal history it found: a failure planted on one statement
+shrank from 44 events to that one. Eight seeds run in `make test-python`
+in about a second (7281 checks); sixty seeds made 54293 checks, through
+779 crashes, 293 gaps and 203 duplicates.
 
 ## Benchmarks
 

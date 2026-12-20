@@ -127,6 +127,12 @@ test-postings: $(BUILD_DIR)/test-postings
 $(BUILD_DIR)/test-compress: tests/compress.c src/compress.c src/compress.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Isrc $(LDFLAGS) -o $@ tests/compress.c src/compress.c
 
+# The change stream under seeded drops, duplicates, swaps, partitions and
+# crashes (tests/simulation.py: replay and shrink a failing seed).
+.PHONY: test-simulation
+test-simulation: $(BUILD_DIR)/libdsadb.so
+	$(PYTHON) tests/simulation.py $(abspath $(BUILD_DIR)/libdsadb.so) 8
+
 .PHONY: test-compress
 test-compress: $(BUILD_DIR)/test-compress
 	./$(BUILD_DIR)/test-compress
@@ -294,6 +300,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/row_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/advisory_locks.py $(abspath $(BUILD_DIR)/libdsadb.so) 20
 	$(PYTHON) tests/replication.py $(abspath $(BUILD_DIR)/libdsadb.so) 4
+	$(PYTHON) tests/simulation.py $(abspath $(BUILD_DIR)/libdsadb.so) 8
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/buffer.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
