@@ -419,6 +419,10 @@ db_status_t db_rls_conditions(db_t *db, const char *key, int command, char **vis
     db_free(db, b.data);
     memset(&out, 0, sizeof(out));
     out.db = db;
+    /* A term the buffers could not hold would leave a condition short. */
+    if (status == DB_OK && (g.permissive.failed || g.restrictive.failed || g.check_permissive.failed ||
+                            g.check_restrictive.failed))
+        status = db_alloc_error(db);
     if (status == DB_OK) {
         /* No permissive policy: no rows. */
         db_sql_put(&out, "(");
