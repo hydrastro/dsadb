@@ -225,6 +225,24 @@ def prepared_again(psycopg, server):
             check((e.sqlstate, str(e).strip()), ("0A000", "cached plan must not change result type"), "changed")
     a.execute("DROP TABLE again_t")
     b.execute("DROP SCHEMA again_s")
+    # A prepared statement keeps its RowDescription: each Describe still
+    # gives the result formats of its Bind, and the column's new length
+    # after an ALTER elsewhere.
+    a.execute("CREATE TABLE again_d (id INTEGER PRIMARY KEY, v VARCHAR(40), n INTEGER)")
+    a.execute("INSERT INTO again_d VALUES (1, 'one', 10)")
+    for binary in (False, True, False, True, True, False):
+        cur = a.cursor(binary=binary)
+        cur.execute("SELECT v, n FROM again_d WHERE id = %s", (1,))
+        check((cur.fetchone(), cur.pgresult.fformat(0), cur.pgresult.fformat(1)),
+              (("one", 10), int(binary), int(binary)), ("described formats", binary))
+        check([(col.name, col.type_code, col.display_size) for col in cur.description],
+              [("v", 1043, 40), ("n", 23, None)], ("described columns", binary))
+    b.execute("ALTER TABLE again_d ALTER COLUMN v TYPE VARCHAR(80)")
+    cur = a.cursor()
+    cur.execute("SELECT v, n FROM again_d WHERE id = %s", (1,))
+    check([(col.name, col.type_code, col.display_size) for col in cur.description],
+          [("v", 1043, 80), ("n", 23, None)], "described again after an ALTER")
+    a.execute("DROP TABLE again_d")
     a.close()
     b.close()
 
@@ -2577,7 +2595,9 @@ def operations(psycopg, program):
                 (pid["c"],)).fetchone():
             time.sleep(0.02)
         check(a.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (pid["c"],)).fetchone(),
-              ("Lock",), "pg_stat_activity shows the wait")
+              ("Lock",), ("pg_stat_activity shows the wait", failures,
+                          a.execute("SELECT state, wait_event_type, wait_event, query FROM pg_stat_activity "
+                                    "WHERE pid = %s", (pid["c"],)).fetchone()))
         check(a.execute("SELECT pg_cancel_backend(%s), pg_cancel_backend(999999)", (pid["c"],)).fetchone(),
               (True, False), "pg_cancel_backend")
         t.join(10)

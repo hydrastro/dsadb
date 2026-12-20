@@ -90,29 +90,33 @@ static void put_bytes(buffer_t *b, const void *data, size_t size)
     b->used += size;
 }
 
+/* The bytes and integers of every message: written in place, no copy. */
 static void put_byte(buffer_t *b, int c)
 {
-    unsigned char ch;
-    ch = (unsigned char)c;
-    put_bytes(b, &ch, 1);
+    if (!reserve(b, 1)) return;
+    b->data[b->used++] = (unsigned char)c;
 }
 
 static void put_int16(buffer_t *b, long v)
 {
-    unsigned char x[2];
+    unsigned char *x;
+    if (!reserve(b, 2)) return;
+    x = b->data + b->used;
     x[0] = (unsigned char)((unsigned long)v >> 8);
     x[1] = (unsigned char)v;
-    put_bytes(b, x, 2);
+    b->used += 2;
 }
 
 static void put_int32(buffer_t *b, long v)
 {
-    unsigned char x[4];
+    unsigned char *x;
     unsigned long u;
+    if (!reserve(b, 4)) return;
+    x = b->data + b->used;
     u = (unsigned long)v;
     x[0] = (unsigned char)(u >> 24); x[1] = (unsigned char)(u >> 16);
     x[2] = (unsigned char)(u >> 8); x[3] = (unsigned char)u;
-    put_bytes(b, x, 4);
+    b->used += 4;
 }
 
 static void put_string(buffer_t *b, const char *s)
@@ -459,6 +463,18 @@ typedef struct statement {
     unsigned long *oids;            /* Declared by Parse, per $n (0: none). */
     int busy;                       /* A portal of it is suspended. */
     int notify;                     /* LISTEN, UNLISTEN, NOTIFY or ALTER SYSTEM: the server's own. */
+    char words[3][32];              /* Its first words, lower case (pgtext_first_words). */
+    int end_kind;                   /* A plain COMMIT 'C' or ROLLBACK 'R' (plain_end), or 0. */
+    /* Its last RowDescription, sent again while the engine's statement,
+     * the result formats and the columns' types (which follow the bound
+     * parameters') are those it was made for: a Describe costs a copy. */
+    db_stmt_t *described;
+    unsigned char *description;
+    size_t description_size;
+    short *described_formats;
+    int described_format_count;
+    int *described_types;
+    size_t described_columns;
 } statement_t;
 
 typedef struct portal {
@@ -469,6 +485,7 @@ typedef struct portal {
     int own;                        /* stmt is the portal's own copy. */
     short *formats;                 /* Result formats per column (0 text, 1 binary). */
     int format_count;
+    short format_inline[4];         /* formats when there are 4 or fewer. */
     int started, done, suspended;
     const db_batch_t *batch;        /* A batch read, and the next row of it. */
     size_t row;
@@ -1385,15 +1402,18 @@ static int plain_end(const char *sql)
 
 /* A plain COMMIT or ROLLBACK outside a transaction block warns and
  * completes, as PostgreSQL's do (the library refuses it: 25P01). */
-static int ends_no_block(server_t *s, client_t *c, const char *sql)
+static int ends_no_block_as(server_t *s, client_t *c, int kind)
 {
-    int kind;
-    if (c->failed || db_in_transaction(s->db)) return 0;
-    kind = plain_end(sql);
-    if (!kind) return 0;
+    if (!kind || c->failed || db_in_transaction(s->db)) return 0;
     send_notice(c, "WARNING", "25P01", "there is no transaction in progress", NULL);
     command_complete(c, kind == 'C' ? "COMMIT" : "ROLLBACK");
     return 1;
+}
+
+static int ends_no_block(server_t *s, client_t *c, const char *sql)
+{
+    if (c->failed || db_in_transaction(s->db)) return 0;
+    return ends_no_block_as(s, c, plain_end(sql));
 }
 
 /* ---- values ------------------------------------------------------------ */
@@ -1873,6 +1893,51 @@ static void row_description(client_t *c, db_stmt_t *stmt, const short *formats, 
     finish(&c->held, at);
 }
 
+/* A prepared statement's RowDescription: the one it keeps, while the
+ * engine's statement, the formats and the columns' types are the same;
+ * else made, and kept. */
+static void describe_rows(client_t *c, statement_t *st, db_stmt_t *stmt, const short *formats, int format_count)
+{
+    size_t i, columns, start, size;
+    int same;
+    columns = db_column_count(stmt);
+    same = st->described == stmt && st->described_columns == columns && st->described_format_count == format_count &&
+           (!format_count || !memcmp(st->described_formats, formats, (size_t)format_count * sizeof(short)));
+    for (i = 0; same && i < columns; i++) same = st->described_types[i] == (int)db_column_type(stmt, i);
+    if (same) {
+        put_bytes(&c->held, st->description, st->description_size);
+        return;
+    }
+    start = c->held.used;
+    row_description(c, stmt, formats, format_count);
+    if (c->held.failed) return;
+    /* Kept for the next Describe; without the memory, not kept. */
+    st->described = NULL;
+    size = c->held.used - start;
+    free(st->description);
+    free(st->described_formats);
+    free(st->described_types);
+    st->description = (unsigned char *)malloc(size);
+    st->described_formats = (short *)malloc((size_t)format_count * sizeof(short) + 1);
+    st->described_types = (int *)malloc(columns * sizeof(int) + 1);
+    if (!st->description || !st->described_formats || !st->described_types) {
+        free(st->description);
+        free(st->described_formats);
+        free(st->described_types);
+        st->description = NULL;
+        st->described_formats = NULL;
+        st->described_types = NULL;
+        return;
+    }
+    memcpy(st->description, c->held.data + start, size);
+    st->description_size = size;
+    if (format_count) memcpy(st->described_formats, formats, (size_t)format_count * sizeof(short));
+    st->described_format_count = format_count;
+    for (i = 0; i < columns; i++) st->described_types[i] = (int)db_column_type(stmt, i);
+    st->described_columns = columns;
+    st->described = stmt;
+}
+
 /* One row of batch as a DataRow; 0 when a binary format is not to be had.
  * widths: each binary INTEGER column's bytes (NULL: 4). */
 static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short *formats, int format_count,
@@ -1923,6 +1988,14 @@ static void complete_tag(client_t *c, db_stmt_t *stmt, const char *sql, unsigned
 {
     char tag[96];
     pgtext_tag(stmt, sql, rows, tag);
+    command_complete(c, tag);
+}
+
+/* The same for a prepared statement, from the first words it keeps. */
+static void complete_tag_of(client_t *c, db_stmt_t *stmt, statement_t *st, unsigned long rows)
+{
+    char tag[96];
+    pgtext_tag_words(stmt, st->words, rows, tag);
     command_complete(c, tag);
 }
 
@@ -2572,16 +2645,22 @@ static void free_statement(server_t *s, statement_t *st)
     free(st->text);
     free(st->occurrence);
     free(st->oids);
+    free(st->description);
+    free(st->described_formats);
+    free(st->described_types);
     free(st);
 }
+
+/* The unnamed portal's name: one string, not one each Bind. */
+static char unnamed[1];
 
 static void close_portal(portal_t *p)
 {
     if (p->stmt && p->own) db_finalize(p->stmt);
     else if (p->stmt && (p->started && !p->done)) db_reset(p->stmt);
     if (p->source && p->suspended) p->source->busy = 0;
-    free(p->name);
-    free(p->formats);
+    if (p->name != unnamed) free(p->name);
+    if (p->formats != p->format_inline) free(p->formats);
     free(p->widths);
     free(p);
 }
@@ -3212,6 +3291,8 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
         for (k = 0; k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
     }
     st->notify = is_server_command(words);
+    pgtext_first_words(st->sql, strlen(st->sql), st->words);
+    st->end_kind = plain_end(st->sql);
     if (!st->notify && pgtext_skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
         free_statement(s, st);
         c->skipping = 1;
@@ -3348,6 +3429,7 @@ static int again(server_t *s, client_t *c, statement_t *st)
     }
     db_finalize(st->stmt);
     st->stmt = fresh;
+    st->described = NULL;
     return 1;
 }
 
@@ -3401,7 +3483,7 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
     if (st->stmt && !st->busy && db_stale(st->stmt) && !again(s, c, st)) return;
     p = (portal_t *)calloc(1, sizeof(*p));
     if (!p) goto memory;
-    p->name = copy_text(portal_name, strlen(portal_name));
+    p->name = portal_name[0] ? copy_text(portal_name, strlen(portal_name)) : unnamed;
     p->source = st;
     if (!p->name) { free(p); goto memory; }
     if (st->stmt && st->busy) {
@@ -3417,28 +3499,39 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
         p->stmt = st->stmt;
         if (p->stmt) db_reset(p->stmt);
     }
-    /* The values: each $n to every ? it became. */
+    /* The values: each $n to every ? it became (up to 16 on the stack). */
     {
-        const unsigned char **data;
-        long *lengths;
-        data = (const unsigned char **)calloc((size_t)values + 1, sizeof(*data));
-        lengths = (long *)calloc((size_t)values + 1, sizeof(*lengths));
-        if (!data || !lengths) { free(data); free(lengths); close_portal(p); goto memory; }
+        const unsigned char **data, *data_few[16];
+        long *lengths, lengths_few[16];
+        if (values <= 16) {
+            data = data_few;
+            lengths = lengths_few;
+        } else {
+            data = (const unsigned char **)calloc((size_t)values + 1, sizeof(*data));
+            lengths = (long *)calloc((size_t)values + 1, sizeof(*lengths));
+            if (!data || !lengths) { free(data); free(lengths); close_portal(p); goto memory; }
+        }
         for (k = 0; k < values; k++) {
-            if (i + 4 > size) { free(data); free(lengths); close_portal(p); goto malformed; }
+            if (i + 4 > size) {
+                if (data != data_few) { free(data); free(lengths); }
+                close_portal(p);
+                goto malformed;
+            }
             lengths[k] = get_int32_signed(body + i);
             i += 4;
             data[k] = body + i;
             if (lengths[k] > 0) {
-                if (i + (size_t)lengths[k] > size) { free(data); free(lengths); close_portal(p); goto malformed; }
+                if (i + (size_t)lengths[k] > size) {
+                    if (data != data_few) { free(data); free(lengths); }
+                    close_portal(p);
+                    goto malformed;
+                }
                 i += (size_t)lengths[k];
             }
         }
         status = DB_OK;
         {
-            char words[3][32];
-            pgtext_first_words(st->sql, strlen(st->sql), words);
-            if (!strcmp(words[0], "declare") && st->occurrences) {
+            if (!strcmp(st->words[0], "declare") && st->occurrences) {
                 /* OPEN reads the text again. */
                 char *text;
                 int *binary;
@@ -3469,8 +3562,10 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
             status = bind_one(p->stmt, (size_t)k + 1, wanted_oid(st, number), format, data[number - 1],
                               lengths[number - 1]);
         }
-        free(data);
-        free(lengths);
+        if (data != data_few) {
+            free(data);
+            free(lengths);
+        }
         if (status != DB_OK) {
             if (db_last_error(s->db)->code != DB_OK) send_db_error(s, c, st->sql);
             else send_error_fields(c, "ERROR", "22P02", "invalid parameter value", 0);
@@ -3485,7 +3580,7 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
     i += 2;
     if (results < 0 || i + 2 * (size_t)results > size) { close_portal(p); goto malformed; }
     if (results) {
-        p->formats = (short *)malloc((size_t)results * sizeof(short));
+        p->formats = results <= 4 ? p->format_inline : (short *)malloc((size_t)results * sizeof(short));
         if (!p->formats) { close_portal(p); goto memory; }
         for (k = 0; k < results; k++) p->formats[k] = (short)get_int16(body + i + 2 * (size_t)k);
         p->format_count = results;
@@ -3542,7 +3637,7 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
             if (db_execute(st->stmt) == DB_OK && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
             else simple_message(c, 'n');
             db_reset(st->stmt);
-        } else if (st->stmt && db_column_count(st->stmt)) row_description(c, st->stmt, NULL, 0);
+        } else if (st->stmt && db_column_count(st->stmt)) describe_rows(c, st, st->stmt, NULL, 0);
         else simple_message(c, 'n');
     } else {
         portal_t *p;
@@ -3575,7 +3670,10 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
             return;
         if (p->stmt && db_column_count(p->stmt)) {
             if (!p->started) (void)db_describe(p->stmt);
-            row_description(c, p->stmt, p->formats, p->format_count);
+            /* The statement's own engine statement: its kept description. */
+            if (p->stmt == p->source->stmt && !db_describes_late(p->stmt))
+                describe_rows(c, p->source, p->stmt, p->formats, p->format_count);
+            else row_description(c, p->stmt, p->formats, p->format_count);
         } else simple_message(c, 'n');
     }
 }
@@ -3621,6 +3719,7 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
         if (p->source->stmt) {
             db_finalize(p->source->stmt);
             p->source->stmt = NULL;
+            p->source->described = NULL;
             (void)db_prepare(s->db, p->source->sql, &p->source->stmt);
             p->stmt = NULL;
         }
@@ -3647,7 +3746,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     long limit;
     db_status_t status;
     const char *sql;
-    char words[3][32];
+    char (*words)[32];
     name = (const char *)body;
     if (strlen(name) + 5 > size) {
         send_error_fields(c, "ERROR", "08P01", "malformed Execute message", 0);
@@ -3678,7 +3777,8 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         c->skipping = 1;
         return;
     }
-    pgtext_first_words(sql, strlen(sql), words);
+    /* The statement's first words, kept since Parse. */
+    words = p->source->words;
     if (c->failed && !ends_failed_block(words)) {
         send_error_fields(c, "ERROR", "25P02",
                           "current transaction is aborted, commands ignored until end of transaction block", 0);
@@ -3697,14 +3797,14 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         settle_owner(s, c);
         return;
     }
-    if (!p->started && ends_no_block(s, c, sql)) {
+    if (!p->started && ends_no_block_as(s, c, p->source->end_kind)) {
         p->done = 1;
         settle_owner(s, c);
         return;
     }
     if (p->done) {
         /* Its rows were all sent: PostgreSQL completes it again, empty. */
-        complete_tag(c, p->stmt, sql, 0);
+        complete_tag_of(c, p->stmt, p->source, 0);
         return;
     }
     if (!p->started && !start_portal(s, c, p, sql)) return;
@@ -3766,7 +3866,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     p->done = 1;
     p->suspended = 0;
     if (!p->own) p->source->busy = 0;
-    complete_tag(c, p->stmt, sql, p->rows);
+    complete_tag_of(c, p->stmt, p->source, p->rows);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
         c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");

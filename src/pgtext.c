@@ -225,33 +225,54 @@ void pgtext_text_tag(char w[3][32], char *tag)
     for (k = 0; tag[k]; k++) if (tag[k] >= 'a' && tag[k] <= 'z') tag[k] = (char)(tag[k] - 32);
 }
 
+/* A tag and a count, "SELECT 3": every reply has one, so no sprintf. */
+static void tag_count(char tag[96], const char *prefix, unsigned long n)
+{
+    char digits[24];
+    size_t k, at;
+    k = 0;
+    do {
+        digits[k++] = (char)('0' + (int)(n % 10));
+        n /= 10;
+    } while (n);
+    for (at = 0; prefix[at] && at < 64; at++) tag[at] = prefix[at];
+    tag[at++] = ' ';
+    while (k) tag[at++] = digits[--k];
+    tag[at] = '\0';
+}
+
 void pgtext_tag(db_stmt_t *stmt, const char *sql, unsigned long rows, char tag[96])
 {
     char words[3][32];
-    const char *engine;
     pgtext_first_words(sql, strlen(sql), words);
+    pgtext_tag_words(stmt, words, rows, tag);
+}
+
+void pgtext_tag_words(db_stmt_t *stmt, char words[3][32], unsigned long rows, char tag[96])
+{
+    const char *engine;
     engine = db_command_tag(stmt);
     if (!strcmp(words[0], "copy") && db_column_count(stmt) == 0) {
         /* COPY: its rows, whichever way they went. */
-        sprintf(tag, "COPY %lu", (unsigned long)db_changes(stmt));
+        tag_count(tag, "COPY", (unsigned long)db_changes(stmt));
         return;
     }
     if (engine && !strcmp(engine, "SELECT")) {
         if (!strcmp(words[0], "show")) strcpy(tag, "SHOW");
         else if (!strcmp(words[0], "explain")) strcpy(tag, "EXPLAIN");
         else if (!strcmp(words[0], "fetch") || !strcmp(words[0], "move"))
-            sprintf(tag, "%s %lu", words[0][0] == 'f' ? "FETCH" : "MOVE", rows);
-        else if (!strcmp(words[0], "create")) sprintf(tag, "SELECT %lu", (unsigned long)db_changes(stmt));
-        else sprintf(tag, "SELECT %lu", rows);
+            tag_count(tag, words[0][0] == 'f' ? "FETCH" : "MOVE", rows);
+        else if (!strcmp(words[0], "create")) tag_count(tag, "SELECT", (unsigned long)db_changes(stmt));
+        else tag_count(tag, "SELECT", rows);
     } else if (engine && !strcmp(engine, "INSERT"))
-        sprintf(tag, "INSERT 0 %lu", (unsigned long)db_changes(stmt));
+        tag_count(tag, "INSERT 0", (unsigned long)db_changes(stmt));
     else if (engine && (!strcmp(engine, "UPDATE") || !strcmp(engine, "DELETE") || !strcmp(engine, "MERGE")))
-        sprintf(tag, "%s %lu", engine, (unsigned long)db_changes(stmt));
+        tag_count(tag, engine, (unsigned long)db_changes(stmt));
     else if (engine && !strcmp(engine, "ROLLBACK") && !strcmp(words[0], "release")) strcpy(tag, "RELEASE");
     else if (engine && strcmp(engine, "SET")) {
         if (!strcmp(words[0], "start")) strcpy(tag, "START TRANSACTION");
         else strcpy(tag, engine);
-    } else if (!strcmp(words[0], "copy")) sprintf(tag, "COPY %lu", (unsigned long)db_changes(stmt));
+    } else if (!strcmp(words[0], "copy")) tag_count(tag, "COPY", (unsigned long)db_changes(stmt));
     else pgtext_text_tag(words, tag);
 }
 

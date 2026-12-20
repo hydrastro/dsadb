@@ -34,6 +34,9 @@ void pgtext_text_tag(char w[3][32], char *tag);
 /* The tag of an executed statement, as PostgreSQL's CommandComplete
  * names it (rows: those sent for a query). */
 void pgtext_tag(db_stmt_t *stmt, const char *sql, unsigned long rows, char tag[96]);
+/* The same from the statement's first words (pgtext_first_words), as a
+ * prepared statement keeps them. */
+void pgtext_tag_words(db_stmt_t *stmt, char words[3][32], unsigned long rows, char tag[96]);
 
 /* COPY ... FROM STDIN or TO STDOUT: where that word starts (*at), and
  * which it is (*in: 1 for STDIN). */

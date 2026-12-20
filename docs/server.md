@@ -102,6 +102,14 @@ idle connections open, a prepared point query costs the server about
 or built with `CPPFLAGS=-DDSADB_NO_EPOLL`, `poll()` watches every
 connection each round.
 
+A prepared statement keeps what every run of it would work out again:
+its first words (for the command tag and the transaction checks) and its
+RowDescription, sent again while the engine's statement, the result
+formats and the columns' types are those it was made for. A Bind with
+16 parameters or fewer allocates nothing for them, nor for the unnamed
+portal's name. Together these bring a prepared point query's server cost
+from 11,400 instructions to about 7,700.
+
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 
 `dsadb --serve --auth scram-sha-256` asks every connection for its
