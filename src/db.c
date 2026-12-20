@@ -1504,6 +1504,16 @@ db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text,
     value.u.basic.text.size = bytes;
     p = public_parameter(stmt, parameter);
     type = p ? p->wanted : DB_NULL;
+    if (db_is_collection(type) && type != DB_ARRAY + DB_NULL) {
+        /* An array wanted: PostgreSQL's array text, '{a,b}'. */
+        db_column_t column;
+        memset(&column, 0, sizeof(column));
+        column.type = type;
+        db_clear_error(stmt->db);
+        status = db_collection_literal(stmt, &column, text ? text : "", bytes, &typed);
+        if (status != DB_OK) return status;
+        return bind_value(stmt, parameter, &typed);
+    }
     if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
           type == DB_JSONB))
         return bind_value(stmt, parameter, &value);

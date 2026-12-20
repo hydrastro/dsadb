@@ -62,10 +62,21 @@ size_t db_jsonb_text(const db_jsonb_t *v, int form, char *out, size_t room);
 /* PostgreSQL's jsonb order: null, strings (bytewise), numbers (by value),
  * false, true, arrays (the longer greater, else element by element), then
  * objects (the more members greater, else key and value by value in key
- * order). Negative, 0 or positive. */
+ * order); but an empty array, as a document, below every scalar, as
+ * PostgreSQL's is. Negative, 0 or positive. */
 int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b);
 /* A hash that values equal under db_jsonb_compare share. */
 unsigned long db_jsonb_hash(const db_jsonb_t *v);
+/* PostgreSQL's a @> b: 1 or 0. */
+int db_jsonb_contains(const db_jsonb_t *a, const db_jsonb_t *b);
+/* JSONB's operators and functions (jsonb_sql.c): argument types, results,
+ * and untyped strings' types where documents or paths go. */
+db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
+db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                              db_value_t *out);
+/* What argument k of op takes: DB_JSONB, DB_ARRAY + DB_TEXT (a path), or
+ * DB_NULL (anything else, left as it is). */
+int db_jsonb_argument(int op, size_t k);
 
 /* JSONB values (db_value_t of DB_JSONB, the document in u.basic.text). */
 /* Text as a new JSONB value (db_alloc'd: db_value_release frees it):

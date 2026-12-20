@@ -195,6 +195,22 @@ def compare(a, b):
     return 0
 
 
+def top_compare(a, b):
+    """The order of documents: PostgreSQL keeps a scalar document as an
+    array of one, so an empty array sorts below every scalar, at the top
+    alone."""
+    def empty(v):
+        return isinstance(v, list) and not v
+
+    def scalar(v):
+        return not isinstance(v, (list, tuple))
+    if empty(a) and scalar(b):
+        return -1
+    if empty(b) and scalar(a):
+        return 1
+    return compare(a, b)
+
+
 def identity(v):
     """Equal documents' common key."""
     if isinstance(v, Num):
@@ -204,6 +220,336 @@ def identity(v):
     if isinstance(v, tuple):
         return ('o', tuple((k, identity(x)) for k, x in members(v)))
     return ('s', v) if isinstance(v, str) else ('v', v)
+
+
+# ---- the model of the operators and functions: PostgreSQL's ------------------
+
+SQLNULL = object()      # an SQL NULL, apart from JSON's null
+INT_MIN, INT_MAX = -2 ** 31, 2 ** 31 - 1
+
+
+class Refused(Exception):
+    def __init__(self, state):
+        Exception.__init__(self, state)
+        self.state = state
+
+
+def is_object(v):
+    return isinstance(v, tuple)
+
+
+def composite(v):
+    return isinstance(v, (list, tuple))
+
+
+def kind_of(v):
+    return 'object' if is_object(v) else 'array' if isinstance(v, list) else 'scalar'
+
+
+def size_of(v):
+    return len(members(v)) if is_object(v) else len(v)
+
+
+def obj(pairs):
+    return ('object', list(pairs))
+
+
+def position(step):
+    """A path step as PostgreSQL's strtoint reads it, or None."""
+    i, n = 0, len(step)
+    while i < n and step[i] in ' \t\n\v\f\r':
+        i += 1
+    j = i
+    if j < n and step[j] in '+-':
+        j += 1
+    if j == n or any(c not in '0123456789' for c in step[j:]):
+        return None
+    value = int(step[i:])
+    return value if INT_MIN <= value <= INT_MAX else None
+
+
+def member(v, key):
+    for k, x in members(v):
+        if k == key:
+            return x
+    return SQLNULL
+
+
+def element(v, at):
+    n = len(v)
+    if at < 0:
+        if at < -n:
+            return SQLNULL
+        at += n
+    return v[at] if at < n else SQLNULL
+
+
+def as_text(v):
+    if v is SQLNULL or v is None:
+        return SQLNULL
+    return v if isinstance(v, str) else pg_text(v)
+
+
+def get(v, key):
+    """-> by text or position (an int)."""
+    if isinstance(key, str):
+        return member(v, key) if is_object(v) else SQLNULL
+    if isinstance(v, list):
+        return element(v, key)
+    if is_object(v):
+        return SQLNULL
+    return v if key in (0, -1) else SQLNULL
+
+
+def path_get(v, steps):
+    if any(x is None for x in steps):
+        return SQLNULL
+    for step in steps:
+        if is_object(v):
+            v = member(v, step)
+        elif isinstance(v, list):
+            at = position(step)
+            v = SQLNULL if at is None else element(v, at)
+        else:
+            return SQLNULL
+        if v is SQLNULL:
+            return v
+    return v
+
+
+def same_scalar(a, b):
+    return not composite(a) and not composite(b) and compare(a, b) == 0
+
+
+def contains(a, b, top=True):
+    if not composite(b):
+        if not composite(a):
+            return same_scalar(a, b)
+        return top and isinstance(a, list) and any(same_scalar(x, b) for x in a)
+    if kind_of(a) != kind_of(b):
+        return False
+    if is_object(b):
+        mine = dict(members(a))
+        theirs = members(b)
+        if len(theirs) > len(mine):
+            return False
+        for k, y in theirs:
+            if k not in mine:
+                return False
+            x = mine[k]
+            if composite(y):
+                if kind_of(x) != kind_of(y) or not contains(x, y, False):
+                    return False
+            elif not same_scalar(x, y):
+                return False
+        return True
+    for y in b:
+        if composite(y):
+            found = any(kind_of(x) == kind_of(y) and contains(x, y, False) for x in a)
+        else:
+            found = any(same_scalar(x, y) for x in a)
+        if not found:
+            return False
+    return True
+
+
+def exists(v, key):
+    if is_object(v):
+        return member(v, key) is not SQLNULL
+    if isinstance(v, list):
+        return any(isinstance(x, str) and not isinstance(x, bool) and x == key for x in v)
+    return isinstance(v, str) and v == key
+
+
+def concat(a, b):
+    if is_object(a) and is_object(b):
+        merged = dict(members(a))
+        merged.update(dict(members(b)))
+        return obj(merged.items())
+    return (a if isinstance(a, list) else [a]) + (b if isinstance(b, list) else [b])
+
+
+def delete(v, key):
+    """jsonb - text, - text[] (a list) and - integer."""
+    if not composite(v):
+        raise Refused('22023')
+    if isinstance(key, int):
+        if is_object(v):
+            raise Refused('22023')
+        n = len(v)
+        if key < 0:
+            key = n if -key > n else n + key
+        return v if key >= n else v[:key] + v[key + 1:]
+    keys = set(k for k in (key if isinstance(key, list) else [key]) if k is not None)
+    if is_object(v):
+        return obj((k, x) for k, x in members(v) if k not in keys)
+    return [x for x in v if not (isinstance(x, str) and x in keys)]
+
+
+def set_path(v, path, level, value, how):
+    """PostgreSQL's setPath: how is create, replace, before, after or
+    delete."""
+    if path[level] is None:
+        raise Refused('22004')
+    last = level == len(path) - 1
+    creates = how in ('create', 'before', 'after')
+    if is_object(v):
+        out, found = [], False
+        for k, x in members(v):
+            if k != path[level]:
+                out.append((k, x))
+                continue
+            found = True
+            if last:
+                if how in ('before', 'after'):
+                    raise Refused('22023')
+                if how != 'delete':
+                    out.append((k, value))
+            else:
+                out.append((k, set_path(x, path, level + 1, value, how)))
+        if not found and last and creates:
+            out.append((path[level], value))
+        return obj(out)
+    if not isinstance(v, list):
+        return v
+    at = position(path[level])
+    if at is None:
+        raise Refused('22P02')
+    n, front = len(v), False
+    if at < 0:
+        if -at > n:
+            front = True
+        else:
+            at += n
+    out, done = [], False
+    if (front or not n) and last and creates:
+        out.append(value)
+        done = True
+    for i, x in enumerate(v):
+        if front or i != at:
+            out.append(x)
+            continue
+        done = True
+        if not last:
+            out.append(set_path(x, path, level + 1, value, how))
+            continue
+        if how == 'before':
+            out.append(value)
+        if how in ('before', 'after'):
+            out.append(x)
+        if how in ('create', 'replace', 'after'):
+            out.append(value)
+    if not done and last and creates:
+        out.append(value)
+    return out
+
+
+def jsonb_set(v, path, value, create=True):
+    if not composite(v):
+        raise Refused('22023')
+    if (not size_of(v) and not create) or not path:
+        return v
+    return set_path(v, path, 0, value, 'create' if create else 'replace')
+
+
+def jsonb_insert(v, path, value, after=False):
+    if not composite(v):
+        raise Refused('22023')
+    if not path:
+        return v
+    return set_path(v, path, 0, value, 'after' if after else 'before')
+
+
+def delete_path(v, path):
+    if not composite(v):
+        raise Refused('22023')
+    if not size_of(v) or not path:
+        return v
+    return set_path(v, path, 0, None, 'delete')
+
+
+def strip_nulls(v):
+    if is_object(v):
+        return obj((k, strip_nulls(x)) for k, x in members(v) if x is not None)
+    if isinstance(v, list):
+        return [strip_nulls(x) for x in v]
+    return v
+
+
+def pretty(v, level=0):
+    pad = '    '
+    if not composite(v):
+        return pg_text(v)
+    items = (['%s: %s' % (quote(k), pretty(x, level + 1)) for k, x in members(v)] if is_object(v)
+             else [pretty(x, level + 1) for x in v])
+    head, tail = ('{', '}') if is_object(v) else ('[', ']')
+    inner = ''.join(('\n' if i == 0 else ',\n') + pad * (level + 1) + item for i, item in enumerate(items))
+    return head + inner + '\n' + pad * level + tail
+
+
+def type_of(v):
+    if v is None:
+        return 'null'
+    if isinstance(v, bool):
+        return 'boolean'
+    if isinstance(v, Num):
+        return 'number'
+    if isinstance(v, str):
+        return 'string'
+    return 'array' if isinstance(v, list) else 'object'
+
+
+def array_length(v):
+    if not isinstance(v, list):
+        raise Refused('22023')
+    return len(v)
+
+
+# SQL values for the builders: ('int', 5), ('text', s), ('bool', b),
+# ('null',), ('dec', '1.50') and ('jsonb', model).
+def sql_literal(x):
+    if x[0] == 'int':
+        return str(x[1])
+    if x[0] == 'text':
+        return "CAST('%s' AS TEXT)" % x[1].replace("'", "''")
+    if x[0] == 'bool':
+        return 'TRUE' if x[1] else 'FALSE'
+    if x[0] == 'null':
+        return 'CAST(NULL AS INTEGER)'
+    if x[0] == 'dec':
+        return x[1]
+    return document_literal(x[1])
+
+
+def json_of(x):
+    if x[0] in ('int', 'dec'):
+        return Num(str(x[1]))
+    if x[0] in ('text', 'bool'):
+        return x[1]
+    if x[0] == 'null':
+        return None
+    return x[1]
+
+
+def key_of(x):
+    if x[0] == 'null':
+        raise Refused('22023')
+    if x[0] == 'jsonb':
+        raise Refused('22023')
+    if x[0] == 'bool':
+        return 'true' if x[1] else 'false'
+    return str(x[1])
+
+
+def document_literal(v):
+    return "CAST('%s' AS JSONB)" % model_text(v).replace("'", "''")
+
+
+def path_literal(steps):
+    if not steps:
+        return "CAST('{}' AS TEXT ARRAY)"
+    return 'ARRAY[%s]' % ', '.join('CAST(NULL AS TEXT)' if x is None else "'%s'" % x.replace("'", "''")
+                                   for x in steps)
 
 
 # ---- random documents -------------------------------------------------------
@@ -335,10 +681,10 @@ def documents(dsadb, root, rng):
     want = [(i, pg_text(model[i])) for i in sorted(model)]
     check(rows(db, 'SELECT id, j FROM d WHERE id > 0 ORDER BY id') == want, 'printed as PostgreSQL prints jsonb')
     check(rows(db, 'SELECT id, CAST(j AS TEXT) FROM d WHERE id > 0 ORDER BY id') == want, 'CAST AS TEXT')
-    order = sorted(model, key=functools.cmp_to_key(lambda a, b: compare(model[a], model[b]) or (a > b) - (a < b)))
+    order = sorted(model, key=functools.cmp_to_key(lambda a, b: top_compare(model[a], model[b]) or (a > b) - (a < b)))
     check([r[0] for r in rows(db, 'SELECT id FROM d WHERE id > 0 ORDER BY j, id')] == order, 'jsonb order')
     check([r[0] for r in rows(db, 'SELECT id FROM d WHERE id > 0 ORDER BY j DESC, id')] ==
-          sorted(model, key=functools.cmp_to_key(lambda a, b: compare(model[b], model[a]) or (a > b) - (a < b))),
+          sorted(model, key=functools.cmp_to_key(lambda a, b: top_compare(model[b], model[a]) or (a > b) - (a < b))),
           'descending')
     classes = {}
     for i, v in model.items():
@@ -481,6 +827,224 @@ def fuzz(dsadb, rng):
     print('jsonb: %d changed texts accepted and %d refused, as a strict reader takes them' % (accepted, refused))
 
 
+def keys_in(v, out):
+    if is_object(v):
+        for k, x in members(v):
+            out.append(k)
+            keys_in(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            keys_in(x, out)
+    return out
+
+
+def random_step(rng, v):
+    # A key from the document, but none with a NUL, which SQL text can't hold.
+    found = [k for k in keys_in(v, []) if '\x00' not in k]
+    k = rng.random()
+    if found and k < 0.4:
+        return rng.choice(found)
+    if k < 0.6:
+        return rng.choice(KEYS)
+    if k < 0.9:
+        return str(rng.randint(-4, 4))
+    return rng.choice([' 1', '+0', '01', '1x', '', '2147483647', '-2147483648', '99999999999'])
+
+
+def random_path(rng, v):
+    return [None if rng.random() < 0.04 else random_step(rng, v) for _ in range(rng.randint(0, 4))]
+
+
+def random_sql(rng, depth=0):
+    k = rng.randrange(7)
+    if k == 0:
+        return ('int', rng.randint(-50, 50))
+    if k == 1:
+        return ('text', rng.choice(KEYS + ['', 'two words', 'q"uote', 'back\\slash']))
+    if k == 2:
+        return ('bool', rng.random() < 0.5)
+    if k == 3:
+        return ('null',)
+    if k == 4:
+        return ('dec', rng.choice(['1.50', '-0.001', '12345.6789', '0.0']))
+    return ('jsonb', document(rng))
+
+
+def document(rng):
+    """A random document, a container more often than not."""
+    for _ in range(3):
+        v = strict(text_of(rng)[0])
+        if composite(v):
+            break
+    return v
+
+
+def operation(rng):
+    """A random operator or function: its SQL and the model's result, a
+    thunk that may raise Refused."""
+    v, w = document(rng), document(rng)
+    if rng.random() < 0.3 and composite(v):
+        # Often a part of the first, to contain or be found.
+        parts = [x for _, x in members(v)] if is_object(v) else list(v)
+        if parts:
+            w = rng.choice(parts) if rng.random() < 0.5 else v
+    a, b = document_literal(v), document_literal(w)
+    k = rng.randrange(25)
+    if k == 0:
+        key = random_step(rng, v)
+        return '%s -> %s' % (a, "'%s'" % key.replace("'", "''")), lambda: ('doc', get(v, key))
+    if k == 1:
+        at = rng.randint(-4, 4)
+        return '%s -> %d' % (a, at), lambda: ('doc', get(v, at))
+    if k == 2:
+        key = random_step(rng, v)
+        return '%s ->> %s' % (a, "'%s'" % key.replace("'", "''")), lambda: ('text', as_text(get(v, key)))
+    if k == 3:
+        at = rng.randint(-4, 4)
+        return '%s ->> %d' % (a, at), lambda: ('text', as_text(get(v, at)))
+    if k == 4:
+        p = random_path(rng, v)
+        return '%s #> %s' % (a, path_literal(p)), lambda: ('doc', path_get(v, p))
+    if k == 5:
+        p = random_path(rng, v)
+        return '%s #>> %s' % (a, path_literal(p)), lambda: ('text', as_text(path_get(v, p)))
+    if k == 6:
+        return '%s @> %s' % (a, b), lambda: ('bool', contains(v, w))
+    if k == 7:
+        return '%s <@ %s' % (b, a), lambda: ('bool', contains(v, w))
+    if k == 8:
+        key = random_step(rng, v)
+        return "%s ? '%s'" % (a, key.replace("'", "''")), lambda: ('bool', exists(v, key))
+    if k in (9, 10):
+        keys = [None if rng.random() < 0.1 else random_step(rng, v) for _ in range(rng.randint(0, 3))]
+        live = [x for x in keys if x is not None]
+        if k == 9:
+            return '%s ?| %s' % (a, path_literal(keys)), lambda: ('bool', any(exists(v, x) for x in live))
+        return '%s ?& %s' % (a, path_literal(keys)), lambda: ('bool', all(exists(v, x) for x in live))
+    if k == 11:
+        return '%s || %s' % (a, b), lambda: ('doc', concat(v, w))
+    if k == 12:
+        key = random_step(rng, v)
+        return "%s - '%s'" % (a, key.replace("'", "''")), lambda: ('doc', delete(v, key))
+    if k == 13:
+        at = rng.randint(-4, 4)
+        return '%s - %d' % (a, at), lambda: ('doc', delete(v, at))
+    if k == 14:
+        keys = [None if rng.random() < 0.1 else random_step(rng, v) for _ in range(rng.randint(1, 3))]
+        return '%s - %s' % (a, path_literal(keys)), lambda: ('doc', delete(v, keys))
+    if k == 15:
+        p = random_path(rng, v)
+        return '%s #- %s' % (a, path_literal(p)), lambda: ('doc', delete_path(v, p))
+    if k in (16, 17):
+        p = random_path(rng, v)
+        flag = rng.choice([None, True, False])
+        name = 'jsonb_set' if k == 16 else 'jsonb_insert'
+        sql = '%s(%s, %s, %s%s)' % (name, a, path_literal(p), b, '' if flag is None else ', %s' % flag)
+        if k == 16:
+            return sql, lambda: ('doc', jsonb_set(v, p, w, True if flag is None else flag))
+        return sql, lambda: ('doc', jsonb_insert(v, p, w, bool(flag)))
+    if k == 18:
+        return 'jsonb_strip_nulls(%s)' % a, lambda: ('doc', strip_nulls(v))
+    if k == 19:
+        return 'jsonb_pretty(%s)' % a, lambda: ('text', pretty(v))
+    if k == 20:
+        return 'jsonb_typeof(%s)' % a, lambda: ('text', type_of(v))
+    if k == 21:
+        return 'jsonb_array_length(%s)' % a, lambda: ('int', array_length(v))
+    if k == 22:
+        steps = [random_step(rng, v) for _ in range(rng.randint(1, 3))]
+        name = rng.choice(['jsonb_extract_path', 'jsonb_extract_path_text'])
+        sql = '%s(%s, %s)' % (name, a, ', '.join("'%s'" % x.replace("'", "''") for x in steps))
+        if name == 'jsonb_extract_path':
+            return sql, lambda: ('doc', path_get(v, steps))
+        return sql, lambda: ('text', as_text(path_get(v, steps)))
+    if k == 23:
+        args = [random_sql(rng) for _ in range(rng.randint(0, 4))]
+        if rng.random() < 0.5:
+            def built():
+                return ('doc', [json_of(x) for x in args])
+            return 'jsonb_build_array(%s)' % ', '.join(sql_literal(x) for x in args), built
+        pairs = [(args[i], args[i + 1]) for i in range(0, len(args) - 1, 2)]
+        for i, (key, x) in enumerate(pairs):
+            if rng.random() < 0.85:
+                pairs[i] = (('text', random_step(rng, v)), x)
+
+        def built():
+            return ('doc', obj((key_of(key), json_of(x)) for key, x in pairs))
+        return 'jsonb_build_object(%s)' % ', '.join(sql_literal(key) + ', ' + sql_literal(x) for key, x in pairs), built
+    x = random_sql(rng)
+    return 'to_jsonb(%s)' % sql_literal(x), lambda: ('doc', SQLNULL if x[0] == 'null' else json_of(x))
+
+
+def expected(result):
+    tag, value = result
+    if value is SQLNULL:
+        return None
+    return pg_text(value) if tag == 'doc' else value
+
+
+def operators(dsadb, rng):
+    db = dsadb.connect()
+    errors = 0
+    for _ in range(3000):
+        sql, thunk = operation(rng)
+        try:
+            want = expected(thunk())
+        except Refused as e:
+            want = e
+        try:
+            got = db.execute('SELECT ' + sql)[0][0]
+        except dsadb.Error as e:
+            check(isinstance(want, Refused) and e.sqlstate == want.state, (sql, e.sqlstate, str(e), want))
+            errors += 1
+            continue
+        check(not isinstance(want, Refused) and got == want, (sql, got, want))
+    # The same over a table's rows, nulls among them, and with parameters.
+    db.execute('CREATE TABLE o(id INTEGER PRIMARY KEY, j JSONB)')
+    docs = {}
+    for i in range(1, 121):
+        docs[i] = document(rng)
+        db.execute('INSERT INTO o VALUES (?, ?)', (i, model_text(docs[i])))
+    db.execute('INSERT INTO o VALUES (0, NULL)')
+    for _ in range(12):
+        probe = document(rng)
+        key = rng.choice(KEYS)
+        at = rng.randint(-2, 2)
+        p = random_path(rng, probe)
+        while None in p:
+            p = random_path(rng, probe)
+        sql = ("SELECT id, j -> '%s', j ->> %d, j #> %s, j @> %s, j ? '%s', j || %s, j - '%s', jsonb_typeof(j), "
+               "jsonb_strip_nulls(j) FROM o ORDER BY id" %
+               (key.replace("'", "''"), at, path_literal(p), document_literal(probe), key.replace("'", "''"),
+                document_literal(probe), key.replace("'", "''")))
+        want = [(0,) + (None,) * 9]
+        for i in sorted(docs):
+            v = docs[i]
+            try:
+                removed = pg_text(delete(v, key))
+            except Refused:
+                removed = 'refused'
+            want.append((i, expected(('doc', get(v, key))), expected(('text', as_text(get(v, at)))),
+                         expected(('doc', path_get(v, p))), contains(v, probe), exists(v, key),
+                         pg_text(concat(v, probe)), removed, type_of(v), pg_text(strip_nulls(v))))
+        if any(r[7] == 'refused' for r in want):
+            # A scalar's row refuses the whole query.
+            try:
+                rows(db, sql)
+                check(False, ('a scalar refused', sql))
+            except dsadb.Error as e:
+                check(e.sqlstate == '22023', ('a scalar refused', sql, e.sqlstate))
+            sql = sql.replace('FROM o', "FROM o WHERE jsonb_typeof(j) IN ('object', 'array') OR j IS NULL")
+            want = [r for r in want if r[7] != 'refused']
+        check(rows(db, sql) == want, ('over the table', sql))
+        found = sorted(r[0] for r in db.execute('SELECT id FROM o WHERE j @> ?', (model_text(probe),)))
+        check(found == sorted(i for i in docs if contains(docs[i], probe)), ('@> ?', model_text(probe)))
+        found = sorted(r[0] for r in db.execute('SELECT id FROM o WHERE j ? ?', (key,)))
+        check(found == sorted(i for i in docs if exists(docs[i], key)), ('? ?', key))
+    db.close()
+    print('jsonb: 3000 operators and functions as PostgreSQL\'s (%d refused alike), and over a table' % errors)
+
+
 def main():
     module, binary = sys.argv[1:3]
     spec = importlib.util.spec_from_file_location('dsadb', module)
@@ -492,6 +1056,7 @@ def main():
         path, model, want = documents(dsadb, root, rng)
         stores(dsadb, binary, root, path, model, want)
         fuzz(dsadb, rng)
+        operators(dsadb, rng)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print('jsonb: %d checks passed' % CHECKS[0])

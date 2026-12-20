@@ -1076,7 +1076,7 @@ static int bytes_order(const db_text_t *a, const db_text_t *b)
     return a->size < b->size ? -1 : a->size > b->size;
 }
 
-int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b)
+static int compare_values(const db_jsonb_t *a, const db_jsonb_t *b)
 {
     db_text_t x, y;
     db_jsonb_t u, v;
@@ -1115,10 +1115,29 @@ int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b)
             c = bytes_order(&x, &y);
             if (c) return c;
         }
-        c = db_jsonb_compare(&u, &v);
+        c = compare_values(&u, &v);
         if (c) return c;
     }
     return 0;
+}
+
+static int empty_array(const db_jsonb_t *v)
+{
+    return db_jsonb_kind(v) == DB_JSONB_ARRAY && !db_jsonb_count(v);
+}
+
+static int scalar(const db_jsonb_t *v)
+{
+    return db_jsonb_kind(v) != DB_JSONB_ARRAY && db_jsonb_kind(v) != DB_JSONB_OBJECT;
+}
+
+int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b)
+{
+    /* PostgreSQL keeps a document's scalar as an array of one, and so an
+     * empty array sorts below every scalar there: at the top alone. */
+    if (empty_array(a) && scalar(b)) return -1;
+    if (empty_array(b) && scalar(a)) return 1;
+    return compare_values(a, b);
 }
 
 static unsigned long mix(unsigned long h, const void *p, size_t n)
@@ -1186,6 +1205,65 @@ static unsigned long hash_value(unsigned long h, const db_jsonb_t *v)
 unsigned long db_jsonb_hash(const db_jsonb_t *v)
 {
     return hash_value(2166136261UL, v);
+}
+
+/* ---- containment ------------------------------------------------------------- */
+
+static int composite(const db_jsonb_t *v)
+{
+    return db_jsonb_kind(v) == DB_JSONB_ARRAY || db_jsonb_kind(v) == DB_JSONB_OBJECT;
+}
+
+/* PostgreSQL's @>: an object's members (each value contained in the one
+ * of its key, scalars equal, containers of the same kind), an array's
+ * elements (each in some element), scalars equal; at the top an array
+ * contains a scalar it holds. */
+static int contains(const db_jsonb_t *a, const db_jsonb_t *b, int top)
+{
+    db_jsonb_t x, y;
+    db_text_t key;
+    size_t i, j, n, m;
+    if (!composite(b)) {
+        if (!composite(a)) return db_jsonb_compare(a, b) == 0 && rank(a) == rank(b);
+        if (!top || db_jsonb_kind(a) != DB_JSONB_ARRAY) return 0;
+        n = db_jsonb_count(a);
+        for (i = 0; i < n; i++) {
+            (void)db_jsonb_element(a, i, &x);
+            if (!composite(&x) && db_jsonb_compare(&x, b) == 0) return 1;
+        }
+        return 0;
+    }
+    if (db_jsonb_kind(a) != db_jsonb_kind(b)) return 0;
+    n = db_jsonb_count(a);
+    m = db_jsonb_count(b);
+    if (db_jsonb_kind(b) == DB_JSONB_OBJECT) {
+        if (m > n) return 0;
+        for (j = 0; j < m; j++) {
+            sorted_member(b, j, &key, &y);
+            if (!db_jsonb_member(a, key.data, key.size, &x)) return 0;
+            if (composite(&y) ? db_jsonb_kind(&x) != db_jsonb_kind(&y) || !contains(&x, &y, 0) :
+                composite(&x) || db_jsonb_compare(&x, &y) != 0)
+                return 0;
+        }
+        return 1;
+    }
+    for (j = 0; j < m; j++) {
+        int found;
+        (void)db_jsonb_element(b, j, &y);
+        found = 0;
+        for (i = 0; i < n && !found; i++) {
+            (void)db_jsonb_element(a, i, &x);
+            if (composite(&y)) found = db_jsonb_kind(&x) == db_jsonb_kind(&y) && contains(&x, &y, 0);
+            else found = !composite(&x) && db_jsonb_compare(&x, &y) == 0;
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+int db_jsonb_contains(const db_jsonb_t *a, const db_jsonb_t *b)
+{
+    return contains(a, b, 1);
 }
 
 /* ---- values ---------------------------------------------------------------- */

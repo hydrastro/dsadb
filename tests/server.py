@@ -173,6 +173,15 @@ def types_and_parameters(psycopg, server):
         c.execute("SELECT d::text FROM docs WHERE id = 1")
         check(c.fetchone(), ('{"a": {"x": "y\u00e9"}, "b": [1, 2.5, null, true], "n": 100.0}',),
               ("jsonb text", binary))
+        # PostgreSQL's operators and functions, parameters typed by them.
+        c.execute("SELECT d -> 'a', d ->> 'n', d #> '{b,1}', d ? 'b', d @> %s, jsonb_typeof(d) "
+                  "FROM docs ORDER BY id", (Jsonb({"a": {"x": "y\u00e9"}}),))
+        check(c.fetchall(), [({"x": "y\u00e9"}, "100.0", 2.5, True, True, "object"),
+                             (None, None, None, False, False, "array")], ("jsonb operators", binary))
+        c.execute("SELECT id FROM docs WHERE d ?| %s ORDER BY id", (["zz", "two"],))
+        check(c.fetchall(), [(2,)], ("?| with a list", binary))
+        c.execute("SELECT jsonb_set(d, %s, %s) - 'b' FROM docs WHERE id = 1", (["a", "x"], Jsonb([1])))
+        check(c.fetchone(), ({"a": {"x": [1]}, "n": 100.0},), ("jsonb_set", binary))
     conn.commit()
     conn.close()
 

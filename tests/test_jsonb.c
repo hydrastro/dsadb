@@ -456,6 +456,18 @@ static int model_compare(const node_t *a, const node_t *b)
     }
 }
 
+/* The order of whole documents: an empty array below every scalar, as
+ * PostgreSQL keeps a scalar document as an array of one. */
+static int model_top_compare(const node_t *a, const node_t *b)
+{
+    int ea, eb;
+    ea = a->kind == '[' && !a->count;
+    eb = b->kind == '[' && !b->count;
+    if (ea && model_rank(b) < 4) return -1;
+    if (eb && model_rank(a) < 4) return 1;
+    return model_compare(a, b);
+}
+
 /* A number spelled another way, of the same value. */
 static void respell(const buf_t *spelling, buf_t *out)
 {
@@ -1015,7 +1027,7 @@ int main(void)
             int c;
             db_jsonb_root(prior_doc, prior_size, &against);
             c = sign(db_jsonb_compare(&root, &against));
-            CHECK(c == model_compare(m, prior) && -c == sign(db_jsonb_compare(&against, &root)));
+            CHECK(c == model_top_compare(m, prior) && -c == sign(db_jsonb_compare(&against, &root)));
             if (!c) {
                 CHECK(db_jsonb_hash(&root) == db_jsonb_hash(&against));
                 equal++;

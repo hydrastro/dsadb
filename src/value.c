@@ -195,6 +195,16 @@ static int untyped_at(const db_program_t *program, size_t root)
     return ins->op == OP_LITERAL && ins->index == DB_UNTYPED_LITERAL && ins->value.type == DB_TEXT;
 }
 
+/* An operand of || that makes it JSONB's: a document, or what reads as
+ * one (an untyped string, a parameter, NULL). */
+static int jsonb_operand(const db_program_t *program, const db_value_t *slot)
+{
+    int type;
+    type = (int)slot->u.basic.integer;
+    return type == DB_JSONB || type == DB_UNKNOWN || type == DB_NULL ||
+           (type == DB_TEXT && untyped_at(program, slot->u.basic.text.size));
+}
+
 /* Preparing (no values bound): a parameter beside an operand of a known
  * type wants that type, as a quoted string there would take it. */
 static void parameter_wants(db_stmt_t *stmt, const db_program_t *program, size_t root, int type)
@@ -259,6 +269,26 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     size_t k, n;
     int anchor, type;
     db_status_t status;
+    if (DB_JSONB_OP(ins->op)) {
+        /* Documents and paths where JSONB's operators take them: an
+         * untyped string read as one, a parameter wanting one. */
+        for (k = 0; k < ins->index; k++) {
+            size_t root;
+            int wanted;
+            wanted = db_jsonb_argument(ins->op, k);
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            root = stmt->stack[first + k].u.basic.text.size;
+            if (wanted == DB_NULL) continue;
+            if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, wanted);
+            else if (type == DB_TEXT && untyped_at(program, root)) {
+                int slot;
+                status = coerce_at(stmt, program, root, wanted, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
+        return DB_OK;
+    }
     if (ins->op >= OP_ST_GEOMFROMTEXT && ins->op <= OP_MBR_EQUALS) {
         for (k = 0; k < ins->index; k++)
             if ((int)stmt->stack[first + k].u.basic.integer == DB_UNKNOWN)
@@ -355,6 +385,19 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             program->links[i].child = child;
             program->links[i].first = child == DB_NONE ? i : program->links[child].first;
             program->links[i].plain = plain;
+        }
+        if ((ins->op == OP_SUB || ins->op == OP_PIPE) && top >= 2) {
+            /* PostgreSQL's jsonb - key and jsonb || jsonb (jsonb_sql.c). */
+            int left, right;
+            left = (int)stmt->stack[top - 2].u.basic.integer;
+            right = (int)stmt->stack[top - 1].u.basic.integer;
+            if (ins->op == OP_SUB && left == DB_JSONB) {
+                ins->op = OP_JSONB_DELETE;
+                ins->index = 2;
+            } else if (ins->op == OP_PIPE && (left == DB_JSONB || right == DB_JSONB) &&
+                       jsonb_operand(program, &stmt->stack[top - 2]) &&
+                       jsonb_operand(program, &stmt->stack[top - 1]))
+                ins->op = OP_JSONB_CONCAT;
         }
         if (ins->op >= OP_ABS) {
             db_status_t status;

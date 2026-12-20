@@ -282,7 +282,9 @@ inside it.
 - **Equal and ordered** as PostgreSQL's jsonb: null, then strings, numbers
   (by value), Booleans, arrays and objects (the larger first by size,
   else item by item, objects key by key in key order), so `1.0` equals
-  `1` and the order members were written in does not matter. Comparisons,
+  `1` and the order members were written in does not matter. An empty
+  array as a whole document sorts below every scalar document, as in
+  PostgreSQL, which keeps a scalar as an array of one. Comparisons,
   `ORDER BY`, `GROUP BY`, `DISTINCT`, indexes and keys all go by it.
 - **SQL/JSON** functions (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`,
   `IS JSON`, `json_type`, `json_set`, `json_remove`) take a JSONB
@@ -295,8 +297,54 @@ inside it.
   text or in binary (its version byte, then the text), so psycopg gives
   Python values. COPY, dumps (`CAST('...' AS JSONB)`), the shell and Arrow
   use the text.
-- **Not yet**: arrays of JSONB, casts to types other than text, and
-  PostgreSQL's operators (`->`, `->>`, `@>`, `?`) and `jsonb_*` functions.
+- **Operators and functions**: PostgreSQL's, below, reading the binary
+  form in place: a member is found by a binary search of its keys, an
+  element by its offset, and no document is parsed again. A new document
+  (`||`, `-`, `jsonb_set`, ...) is written once from the parts it keeps.
+- **Not yet**: arrays of JSONB, casts to types other than text, the
+  functions returning sets (`jsonb_each`, `jsonb_array_elements`,
+  `jsonb_object_keys`), `jsonb_agg` and `jsonb_object_agg`, the jsonpath
+  operators `@?` and `@@`, and an index that answers `@>` and `?`.
+
+### Operators and functions
+
+```sql
+SELECT body -> 'tags' -> 0, body ->> 'user', body #> '{tags,1}' FROM events;   -- "a" | ada | "b"
+SELECT id FROM events WHERE body @> '{"tags": ["b"]}' AND body ? 'score';      -- 1
+UPDATE events SET body = jsonb_set(body, '{score}', '2') - 'n' WHERE id = 1;
+SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
+```
+
+| Operator or function | Result |
+|---|---|
+| `j -> 'key'`, `j -> n` | The member of a key, or the element at a position (from the end when negative), as JSONB; NULL when there is none |
+| `j ->> 'key'`, `j ->> n` | The same as text: a string's own text, null as NULL |
+| `j #> path`, `j #>> path` | Down a path of keys and positions (`'{a,0,b}'`, a `TEXT ARRAY`), as JSONB or text |
+| `jsonb_extract_path(j, VARIADIC keys)`, `jsonb_extract_path_text` | The same, the path as arguments |
+| `a @> b`, `b <@ a` | `a` contains `b`: each member of an object, each element of an array somewhere in the other, scalars equal; an array contains a scalar it holds |
+| `j ? 'key'`, `j ?\| keys`, `j ?& keys` | A key of an object, or a string of an array, is there: the one, any or all of a `TEXT ARRAY` (NULLs skipped) |
+| `a \|\| b` | Objects merged (`b`'s members replace `a`'s), arrays joined, any other value an element beside the other |
+| `j - 'key'`, `j - keys`, `j - n` | Without a key (or an array's strings equal to it), the keys of a `TEXT ARRAY`, or the element at a position |
+| `j #- path` | Without what the path leads to |
+| `jsonb_set(j, path, value [, create])` | The value at the path, replaced, or added as the path's last member or element when `create` (by default) |
+| `jsonb_insert(j, path, value [, after])` | The value inserted before (or after) the element at the path, or as a new member |
+| `jsonb_strip_nulls(j)` | Without object members whose value is null, at any depth |
+| `jsonb_pretty(j)` | Indented text, four spaces a level |
+| `jsonb_typeof(j)`, `jsonb_array_length(j)` | `object`, `array`, `string`, `number`, `boolean` or `null`; an array's length |
+| `jsonb_build_object(k, v, ...)`, `jsonb_build_array(v, ...)`, `to_jsonb(v)` | SQL values as JSON: numbers, Booleans, text as strings, datetimes in ISO 8601, arrays as arrays, documents as they are |
+
+All of them are PostgreSQL's to the error: a path step that is no
+integer where an array is (22P02), a NULL step on the way (22004), a key
+`jsonb_insert` would replace, a scalar asked to lose a member, or an
+array length asked of what is no array (22023). A quoted string beside a
+document reads as one (`body || '{"a": 1}'`) and beside a path as a
+`TEXT ARRAY`; a parameter there takes that type, so `body @> ?` takes a
+dict or JSON text and `body ?| ?` a list. A `?` that follows an operand
+is the operator, and a parameter anywhere else; in a function's body, a
+`CHECK` with a subquery or an assertion, where parameters are refused,
+write `jsonb_exists(j, 'key')`, `jsonb_exists_any` or `jsonb_exists_all`.
+`tests/jsonb.py` checks every operator and function against a model of
+PostgreSQL's, itself checked against PostgreSQL 16.
 - `tests/test_jsonb.c` checks the codec against a model (both printed
   forms, every lookup, order and hash) and fuzzes texts and encodings;
   `tests/jsonb.py` checks the type against a model of PostgreSQL's jsonb,

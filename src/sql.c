@@ -10,7 +10,10 @@ enum token_kind {
     TK_COLON, TK_AT, TK_ATAT,
     TK_TILDE, TK_TILDE_STAR, TK_NOT_TILDE, TK_NOT_TILDE_STAR,   /* ~ ~* !~ !~* */
     TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1,  /* <-> <=> <#> <+> */
-    TK_LBRACE, TK_RBRACE                    /* { }, path quantifiers */
+    TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
+    /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
+    TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
+    TK_EXISTS_ANY, TK_EXISTS_ALL
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -577,7 +580,32 @@ static void advance(parser_t *p)
     } else {
         switch (ch) {
         case '.': p->token = TK_DOT; break;
-        case '?': p->token = TK_PARAMETER; break;
+        case '?':
+            /* ?| and ?& (JSONB), unless ?|| (a parameter, then ||). */
+            p->token = TK_PARAMETER;
+            if (p->position < p->size && p->sql[p->position] == '&') {
+                p->token = TK_EXISTS_ALL;
+                p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '|' &&
+                       (p->position + 1 >= p->size || p->sql[p->position + 1] != '|')) {
+                p->token = TK_EXISTS_ANY;
+                p->position++;
+            }
+            break;
+        case '#':
+            /* JSONB's #>, #>> and #-. */
+            if (p->position < p->size && p->sql[p->position] == '>') {
+                p->position++;
+                p->token = TK_HASH_ARROW;
+                if (p->position < p->size && p->sql[p->position] == '>') {
+                    p->position++;
+                    p->token = TK_HASH_ARROW_TEXT;
+                }
+            } else if (p->position < p->size && p->sql[p->position] == '-') {
+                p->position++;
+                p->token = TK_HASH_MINUS;
+            } else parse_fail(p, DB_SYNTAX, "unsupported SQL character");
+            break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
@@ -592,6 +620,10 @@ static void advance(parser_t *p)
             if (p->position < p->size && p->sql[p->position] == '@') {
                 p->token = TK_ATAT;
                 p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '>') {
+                /* JSONB's @> (contains). */
+                p->token = TK_CONTAINS;
+                p->position++;
             }
             break;
         case '|':
@@ -600,7 +632,18 @@ static void advance(parser_t *p)
             } else parse_fail(p,DB_SYNTAX,"expected ||");
             break;
         case '+': p->token = TK_PLUS; break;
-        case '-': p->token = TK_MINUS; break;
+        case '-':
+            /* JSONB's -> and ->>. */
+            p->token = TK_MINUS;
+            if (p->position < p->size && p->sql[p->position] == '>') {
+                p->position++;
+                p->token = TK_ARROW;
+                if (p->position < p->size && p->sql[p->position] == '>') {
+                    p->position++;
+                    p->token = TK_ARROW_TEXT;
+                }
+            }
+            break;
         case '*': p->token = TK_STAR; break;
         case '%': p->token = TK_PERCENT; break;
         case '/': p->token = TK_SLASH; break;
@@ -618,6 +661,9 @@ static void advance(parser_t *p)
                 p->token = TK_LE; p->position++;
             } else if (p->position < p->size && p->sql[p->position] == '>') {
                 p->token = TK_NE; p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '@') {
+                /* JSONB's <@ (is contained by). */
+                p->token = TK_CONTAINED; p->position++;
             }
             break;
         case '>':
@@ -2768,6 +2814,16 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "gen_random_uuid", OP_UUID, 0, 0 }, { "uuid", OP_UUID, 0, 0 }, { "uuid_generate_v4", OP_UUID, 0, 0 },
         { "md5", OP_MD5, 1, 1 }, { "sha256", OP_SHA256, 1, 1 },
         { "sha1", OP_SHA1, 1, 1 }, { "sha", OP_SHA1, 1, 1 }, { "crc32", OP_CRC32, 1, 1 },
+        { "jsonb_typeof", OP_JSONB_TYPEOF, 1, 1 }, { "jsonb_array_length", OP_JSONB_ARRAY_LENGTH, 1, 1 },
+        { "jsonb_extract_path", OP_JSONB_EXTRACT_PATH, 2, 64 },
+        { "jsonb_extract_path_text", OP_JSONB_EXTRACT_PATH_TEXT, 2, 64 },
+        { "jsonb_set", OP_JSONB_SET, 3, 4 }, { "jsonb_insert", OP_JSONB_INSERT, 3, 4 },
+        { "jsonb_strip_nulls", OP_JSONB_STRIP_NULLS, 1, 1 }, { "jsonb_pretty", OP_JSONB_PRETTY, 1, 1 },
+        { "jsonb_build_object", OP_JSONB_BUILD_OBJECT, 0, 64 }, { "jsonb_build_array", OP_JSONB_BUILD_ARRAY, 0, 64 },
+        { "to_jsonb", OP_TO_JSONB, 1, 1 }, { "jsonb_exists", OP_JSONB_EXISTS, 2, 2 },
+        { "jsonb_exists_any", OP_JSONB_EXISTS_ANY, 2, 2 }, { "jsonb_exists_all", OP_JSONB_EXISTS_ALL, 2, 2 },
+        { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
+        { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
         { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
         { "inner_product", OP_INNER_PRODUCT, 2, 2 }, { "negative_inner_product", OP_NEG_INNER_PRODUCT, 2, 2 },
         { "l1_distance", OP_L1_DISTANCE, 2, 2 }, { "vector_dims", OP_VECTOR_DIMS, 1, 1 },
@@ -3116,6 +3172,17 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
             advance(p);
             expect(p, TK_RPAREN);
             return 1;
+        }
+        if (!funcs[i].lo) {
+            /* Any arguments, none too: name (). */
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (look.token == TK_RPAREN) {
+                advance(p);
+                advance(p);
+                return 1;
+            }
         }
         arg_list(p, expr, &tail);
         if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
@@ -4441,6 +4508,20 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_NEG_IP: *op = OP_NEG_INNER_PRODUCT; return 45;
     case TK_L1: *op = OP_L1_DISTANCE; return 45;
     case TK_ATAT: *op = OP_TS_MATCH; return 45;
+    case TK_ARROW: *op = OP_JSONB_GET; return 45;
+    case TK_ARROW_TEXT: *op = OP_JSONB_GET_TEXT; return 45;
+    case TK_HASH_ARROW: *op = OP_JSONB_PATH; return 45;
+    case TK_HASH_ARROW_TEXT: *op = OP_JSONB_PATH_TEXT; return 45;
+    case TK_HASH_MINUS: *op = OP_JSONB_DELETE_PATH; return 45;
+    case TK_CONTAINS: *op = OP_JSONB_CONTAINS; return 45;
+    case TK_CONTAINED: *op = OP_JSONB_CONTAINED; return 45;
+    case TK_EXISTS_ANY: *op = OP_JSONB_EXISTS_ANY; return 45;
+    case TK_EXISTS_ALL: *op = OP_JSONB_EXISTS_ALL; return 45;
+    case TK_PARAMETER:
+        /* ? after an operand: JSONB's key exists. */
+        if (p->end - p->start != 1) break;
+        *op = OP_JSONB_EXISTS;
+        return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -4861,14 +4942,14 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             continue;
         }
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
-            op == OP_L1_DISTANCE || op == OP_TS_MATCH) {
+            op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op)) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;
             add_arg(parent,&tail,left);
             add_arg(parent,&tail,expression(p,precedence+1));
             if (op == OP_TS_MATCH) parent->index = 2;
-            else if (op != OP_PIPE) {
+            else if (op != OP_PIPE && !DB_JSONB_OP(op)) {
                 vector_literal(p, parent->left);
                 if (parent->left) vector_literal(p, parent->left->next);
             }
@@ -12802,10 +12883,14 @@ static db_status_t graph_pattern(parser_t *p, graph_pattern_t *pat, int reach, s
         if (p->token == TK_LT) { s->dir = 1; advance(p); }
         expect(p, TK_MINUS);
         graph_pattern_item(p, TK_LBRACKET, TK_RBRACKET, &s->var, &s->label);
-        expect(p, TK_MINUS);
+        if (p->status == DB_OK && s->dir != 1 && p->token == TK_ARROW) advance(p);    /* ]-> as one token */
+        else {
+            expect(p, TK_MINUS);
+            if (p->status != DB_OK) return p->status;
+            if (s->dir != 1 && p->token == TK_GT) advance(p);
+            else if (s->dir != 1) s->dir = 2;
+        }
         if (p->status != DB_OK) return p->status;
-        if (s->dir != 1 && p->token == TK_GT) advance(p);
-        else if (s->dir != 1) s->dir = 2;
         /* {n} or {m,n}: every path of m to n such edges. */
         s->lo = s->hi = 1;
         s->quantified = p->status == DB_OK && p->token == TK_LBRACE;
