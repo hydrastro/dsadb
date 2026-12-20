@@ -7,7 +7,9 @@ high through inserts, updates, deletes, rollbacks, VACUUM and TRUNCATE;
 NULL vectors, vectors the graph cannot hold and a row policy keep the
 full read's answer; the operator class survives dumps and snapshots, and
 snapshots and compactions keep the graph itself (hnsw_keep_graphs), rows
-written since its last search included, answering as before."""
+written since its last search included, answering as before; and graphs
+whose nodes keep their vectors in eight bits (hnsw_quantization = int8)
+answer the same way, through changes and a snapshot."""
 import importlib.util
 import math
 import os
@@ -379,6 +381,40 @@ def kept_graphs():
             check(db.execute(GRAPH)[0][1], 300, 'made')
 
 
+def quantized():
+    """Nodes in eight bits: a different graph, the same exactness, the
+    same recall floor."""
+    for metric, seed in (('l2', 21), ('cosine', 22), ('ip', 23), ('l1', 24)):
+        rng = random.Random(seed)
+        model = Model()
+        with tempfile.TemporaryDirectory() as folder:
+            snap = os.path.join(folder, 'q.snap')
+            with dsadb.connect() as db:
+                db.execute("SET hnsw_quantization = int8")
+                load(db, model, rng, 1200, metric)
+                check(db.execute("SELECT graph_quantization FROM dsadb_indexes WHERE indexname = 'items_v'"),
+                      [('int8',)], ('quantized', metric))
+                db.execute("SET hnsw_ef_search = 80")
+                recall_round(db, model, rng, metric, 'int8', rounds=20)
+                for i in rng.sample(sorted(model.rows), 200):
+                    v = vec(rng)
+                    db.execute("UPDATE items SET embedding = ? WHERE id = ?", (v, i))
+                    model.rows[i]['v'] = v
+                db.execute("DELETE FROM items WHERE id % 5 = 0")
+                for i in [i for i in model.rows if i % 5 == 0]:
+                    del model.rows[i]
+                recall_round(db, model, rng, metric, 'int8 after changes', rounds=20)
+                db.save(snap)
+                probe = vec(random.Random(seed + 100))
+                before = query(db, metric, probe, 10, nulls='NULLS LAST')
+            with dsadb.connect(load=snap) as db:
+                check(db.execute("SELECT graph_quantization FROM dsadb_indexes WHERE indexname = 'items_v'"),
+                      [('int8',)], ('kept quantized', metric))
+                db.execute("SET hnsw_ef_search = 80")
+                check(query(db, metric, probe, 10, nulls='NULLS LAST'), before,
+                      ('a kept int8 graph answers as before', metric))
+
+
 def budget():
     """A graph that does not fit memory_limit: the full read answers, and
     later queries do not make it again."""
@@ -421,6 +457,7 @@ def settings():
         check(db.execute("SHOW hnsw_ef_construction"), [('64',)], 'ef_construction default')
         check(db.execute("SHOW vector_index_scans"), [('on',)], 'scans default')
         check(db.execute("SHOW hnsw_keep_graphs"), [('on',)], 'keep graphs default')
+        check(db.execute("SHOW hnsw_quantization"), [('none',)], 'quantization default')
         for bad in ("SET hnsw_ef_search = 0", "SET hnsw_m = 1", "SET hnsw_ef_construction = 1001"):
             try:
                 db.execute(bad)
@@ -437,6 +474,7 @@ nulls_and_odd_vectors()
 policy()
 persistence()
 kept_graphs()
+quantized()
 ivfflat()
 budget()
 settings()

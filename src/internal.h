@@ -1941,6 +1941,7 @@ enum {
     DB_SETTING_HNSW_EF_CONSTRUCTION,
     DB_SETTING_HNSW_KEEP_GRAPHS,
     DB_SETTING_INCREMENTAL_MAINTENANCE,
+    DB_SETTING_HNSW_QUANTIZATION,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3249,6 +3250,9 @@ int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dea
 typedef void (*db_hnsw_emit_fn)(void *context, const unsigned char *bytes, size_t size);
 typedef int (*db_hnsw_take_fn)(void *context, unsigned char *bytes, size_t size);
 int db_hnsw_keepable(const db_index_t *ix);
+/* How a graph's nodes keep their vectors: "none" (floats) or "int8";
+ * NULL without a graph. */
+const char *db_hnsw_quantization(const db_index_t *ix);
 db_status_t db_hnsw_save(db_t *db, const db_table_t *t, const db_index_t *ix, size_t slots, db_hnsw_emit_fn emit,
                          void *context);
 db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t size,

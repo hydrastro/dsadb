@@ -48,6 +48,7 @@ with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 | `hnsw_m` | 16 | links per node on each layer of an HNSW graph made from now on (twice that on the bottom layer) |
 | `hnsw_ef_construction` | 64 | candidates weighed for each node an HNSW graph made from now on takes |
 | `hnsw_keep_graphs` | on | snapshots and compactions keep each HNSW graph, so opening them finds it made; off: the first search after an open makes it |
+| `hnsw_quantization` | none | int8: the nodes of an HNSW graph made from now on keep their vectors in eight bits each and a scale, half the graph's memory; the rows it proposes are still ranked exactly |
 | `incremental_maintenance` | statement | when incremental materialized views are kept: after each statement, or once at COMMIT from all of a transaction's changes ([incremental views](sql.md#incremental-materialized-views)) |
 
 With synchronous_commit off a one-row commit through the Python module

@@ -58,6 +58,7 @@ int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dea
     return 0;
 }
 int db_hnsw_keepable(const db_index_t *ix) { (void)ix; return 0; }
+const char *db_hnsw_quantization(const db_index_t *ix) { (void)ix; return NULL; }
 db_status_t db_hnsw_save(db_t *db, const db_table_t *t, const db_index_t *ix, size_t slots, db_hnsw_emit_fn emit,
                          void *context)
 {
@@ -118,7 +119,11 @@ struct db_index_vector {
     size_t m, m0, ef_construction;
     double level_factor;            /* 1 / ln(m) */
     size_t count, capacity;         /* Nodes, dead ones too. */
-    float *vectors;                 /* count * dimensions */
+    int precision;                  /* PRECISION_FLOAT, or PRECISION_INT8 (hnsw_quantization). */
+    size_t node_bytes;              /* A node's vector: its floats, or a byte each and their scale. */
+    unsigned char *vectors;         /* count * node_bytes */
+    float *decoded;                 /* A node's vector as floats, for the distance between two nodes. */
+    unsigned char *encoded;         /* A vector as a node keeps it, to compare with one. */
     size_t *slots;                  /* Each node's row slot, DB_NONE once dead. */
     unsigned char *levels;
     hnsw_id_t **links;              /* Each node's lists, layer 0 first: a count, then its neighbours. */
@@ -208,7 +213,69 @@ static float distance(const struct db_index_vector *v, const float *a, const flo
     return -simd_dot_float(a, b, v->dimensions);
 }
 
-#define VECTOR_AT(v, node) ((v)->vectors + (size_t)(node) * (v)->dimensions)
+#define NODE_AT(v, node) ((v)->vectors + (size_t)(node) * (v)->node_bytes)
+#define PRECISION_FLOAT 0
+#define PRECISION_INT8 1
+
+/* A vector as a node keeps it: its floats, or in 8 bits, each element
+ * c * s with c in [-127, 127] and s, the largest magnitude over 127,
+ * after them. */
+static void encode(const struct db_index_vector *v, const float *in, unsigned char *out)
+{
+    float largest, scale, x;
+    size_t i;
+    int c;
+    if (v->precision == PRECISION_FLOAT) {
+        memcpy(out, in, v->dimensions * sizeof(float));
+        return;
+    }
+    largest = 0.0f;
+    for (i = 0; i < v->dimensions; i++) if ((float)fabs(in[i]) > largest) largest = (float)fabs(in[i]);
+    scale = largest / 127.0f;
+    for (i = 0; i < v->dimensions; i++) {
+        x = scale > 0.0f ? in[i] / scale : 0.0f;
+        c = (int)floor(x + 0.5f);
+        if (c > 127) c = 127;
+        if (c < -127) c = -127;
+        out[i] = (unsigned char)(signed char)c;
+    }
+    memcpy(out + v->dimensions, &scale, sizeof(scale));
+}
+
+static void decode(const struct db_index_vector *v, const unsigned char *in, float *out)
+{
+    float scale;
+    size_t i;
+    if (v->precision == PRECISION_FLOAT) {
+        memcpy(out, in, v->dimensions * sizeof(float));
+        return;
+    }
+    memcpy(&scale, in + v->dimensions, sizeof(scale));
+    for (i = 0; i < v->dimensions; i++) out[i] = scale * (float)(signed char)in[i];
+}
+
+/* A float vector's distance to a node. */
+static float node_distance(const struct db_index_vector *v, const float *q, hnsw_id_t node)
+{
+    const unsigned char *p;
+    float scale;
+    p = NODE_AT(v, node);
+    if (v->precision == PRECISION_FLOAT) return distance(v, q, (const float *)p);
+    memcpy(&scale, p + v->dimensions, sizeof(scale));
+    if (v->metric == DB_VECTOR_L2) return simd_l2sq_q8(q, (const signed char *)p, scale, v->dimensions);
+    if (v->metric == DB_VECTOR_L1) return simd_l1_q8(q, (const signed char *)p, scale, v->dimensions);
+    return -simd_dot_q8(q, (const signed char *)p, scale, v->dimensions);
+}
+
+/* What a precision needs beside the nodes: a node's size, and buffers. */
+static int set_precision(struct db_index_vector *v, int precision)
+{
+    v->precision = precision;
+    v->node_bytes = precision == PRECISION_INT8 ? v->dimensions + sizeof(float) : v->dimensions * sizeof(float);
+    v->decoded = (float *)db_alloc(v->db, v->dimensions * sizeof(float));
+    v->encoded = (unsigned char *)db_alloc(v->db, v->node_bytes);
+    return v->decoded && v->encoded;
+}
 
 /* A vector of doubles as the graph keeps it, in out: 0 when it has a
  * non-finite element or does not fit single precision, or is a zero
@@ -275,7 +342,7 @@ static int grow_nodes(struct db_index_vector *v)
 {
     db_t *db;
     size_t capacity;
-    float *vectors;
+    unsigned char *vectors;
     size_t *slots;
     unsigned char *levels;
     hnsw_id_t **links, *marks;
@@ -286,7 +353,7 @@ static int grow_nodes(struct db_index_vector *v)
         return 0;
     }
     capacity = v->capacity ? v->capacity * 2 : 256;
-    vectors = (float *)db_alloc(db, capacity * v->dimensions * sizeof(float));
+    vectors = (unsigned char *)db_alloc(db, capacity * v->node_bytes);
     slots = (size_t *)db_alloc(db, capacity * sizeof(size_t));
     levels = (unsigned char *)db_alloc(db, capacity);
     links = (hnsw_id_t **)db_alloc(db, capacity * sizeof(*links));
@@ -301,7 +368,7 @@ static int grow_nodes(struct db_index_vector *v)
         return 0;
     }
     if (v->count) {
-        memcpy(vectors, v->vectors, v->count * v->dimensions * sizeof(float));
+        memcpy(vectors, v->vectors, v->count * v->node_bytes);
         memcpy(slots, v->slots, v->count * sizeof(size_t));
         memcpy(levels, v->levels, v->count);
         memcpy(links, v->links, v->count * sizeof(*links));
@@ -388,7 +455,7 @@ static int search_layer(struct db_index_vector *v, const float *q, size_t ef, in
             e = list[i];
             if (v->marks[e] == v->epoch) continue;
             v->marks[e] = v->epoch;
-            d = distance(v, q, VECTOR_AT(v, e));
+            d = node_distance(v, q, e);
             if (v->far.size < ef || d < v->far.items[0].distance) {
                 if (!heap_push(v->db, &v->near, d, e) || !heap_push(v->db, &v->far, d, e)) return 0;
                 if (v->far.size > ef) heap_pop(&v->far);
@@ -407,13 +474,13 @@ static int descend(struct db_index_vector *v, const float *q, int stop)
     size_t i;
     int layer, changed;
     best = v->entry;
-    best_distance = distance(v, q, VECTOR_AT(v, best));
+    best_distance = node_distance(v, q, best);
     for (layer = v->top; layer > stop; layer--) {
         do {
             changed = 0;
             list = links_at(v, best, layer);
             for (i = 1; i <= list[0]; i++) {
-                d = distance(v, q, VECTOR_AT(v, list[i]));
+                d = node_distance(v, q, list[i]);
                 if (d < best_distance) {
                     best_distance = d;
                     best = list[i];
@@ -456,9 +523,14 @@ static size_t select_neighbours(struct db_index_vector *v, hnsw_pair_t *pairs, s
     int good;
     kept = 0;
     for (i = 0; i < n && kept < room; i++) {
+        const float *at;
         good = 1;
+        /* The candidate's vector as floats once, for its distances to
+         * every kept one. */
+        at = v->precision == PRECISION_FLOAT ? (const float *)NODE_AT(v, pairs[i].node) : v->decoded;
+        if (kept && v->precision != PRECISION_FLOAT) decode(v, NODE_AT(v, pairs[i].node), v->decoded);
         for (j = 0; j < kept && good; j++)
-            if (distance(v, VECTOR_AT(v, pairs[i].node), VECTOR_AT(v, pairs[j].node)) < pairs[i].distance) good = 0;
+            if (node_distance(v, at, pairs[j].node) < pairs[i].distance) good = 0;
         if (good) pairs[kept++] = pairs[i];
     }
     return kept;
@@ -482,9 +554,11 @@ static int link_back(struct db_index_vector *v, hnsw_id_t from, hnsw_id_t to, fl
     }
     pairs = (hnsw_pair_t *)db_alloc(v->db, (n + 1) * sizeof(*pairs));
     if (!pairs) return 0;
+    if (v->precision != PRECISION_FLOAT) decode(v, NODE_AT(v, from), v->decoded);
     for (i = 0; i < n; i++) {
         pairs[i].node = list[i + 1];
-        pairs[i].distance = distance(v, VECTOR_AT(v, from), VECTOR_AT(v, list[i + 1]));
+        pairs[i].distance = node_distance(v, v->precision == PRECISION_FLOAT ? (const float *)NODE_AT(v, from) :
+                                             v->decoded, list[i + 1]);
     }
     pairs[n].node = to;
     pairs[n].distance = d;
@@ -523,7 +597,7 @@ static int insert_node(struct db_index_vector *v, size_t slot, const float *vect
         db_free(v->db, v->links[node]);
         return 0;
     }
-    memcpy(VECTOR_AT(v, node), vector, v->dimensions * sizeof(float));
+    encode(v, vector, NODE_AT(v, node));
     v->slots[node] = slot;
     v->levels[node] = (unsigned char)level;
     v->marks[node] = 0;
@@ -586,6 +660,8 @@ static void destroy(struct db_index_vector *v)
     db_free(db, v->chosen);
     db_free(db, v->query);
     db_free(db, v->scratch);
+    db_free(db, v->decoded);
+    db_free(db, v->encoded);
     ds_vec_destroy(&v->pending);
     db_free(db, v);
 }
@@ -693,7 +769,7 @@ static int fold_slot(struct db_index_vector *v, db_table_t *t, size_t column, si
         v->dimensions = count;
         v->query = (float *)db_alloc(v->db, count * sizeof(float));
         v->scratch = (float *)db_alloc(v->db, count * sizeof(float));
-        if (!v->query || !v->scratch) {
+        if (!v->query || !v->scratch || !set_precision(v, v->precision)) {
             db_free(v->db, values);
             db_alloc_error(v->db);
             return 0;
@@ -701,8 +777,8 @@ static int fold_slot(struct db_index_vector *v, db_table_t *t, size_t column, si
     }
     indexable = values && count && count == v->dimensions && convert(v, values, v->scratch);
     db_free(v->db, values);
-    kept = indexable && node != NO_NODE &&
-           !memcmp(VECTOR_AT(v, node), v->scratch, v->dimensions * sizeof(float));
+    if (indexable) encode(v, v->scratch, v->encoded);
+    kept = indexable && node != NO_NODE && !memcmp(NODE_AT(v, node), v->encoded, v->node_bytes);
     if (kept) return 1;
     if (node != NO_NODE) kill_node(v, node);
     if (indexable) return insert_node(v, slot, v->scratch);
@@ -754,6 +830,7 @@ db_status_t db_hnsw_ready(db_t *db, db_table_t *t, db_index_t *ix)
         v->m = (size_t)db->settings[DB_SETTING_HNSW_M];
         v->m0 = 2 * v->m;
         v->ef_construction = (size_t)db->settings[DB_SETTING_HNSW_EF_CONSTRUCTION];
+        v->precision = db->settings[DB_SETTING_HNSW_QUANTIZATION] ? PRECISION_INT8 : PRECISION_FLOAT;
         if (v->ef_construction < v->m) v->ef_construction = v->m;
         v->level_factor = 1.0 / log((double)v->m);
         v->entry = NO_NODE;
@@ -830,11 +907,12 @@ db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t
  * when the graph is put back. All words are 32 bits, little-endian:
  *
  *   version, metric, dimensions, m, m0, ef_construction, seed, nodes,
- *   entry, top; then per node: level | 256 when dead, its row's position
- *   unless dead, per layer a count and its neighbours, a dead node's
- *   vector (single precision). */
+ *   entry, top, precision (version 2: 0 floats, 1 eight bits); then per
+ *   node: level | 256 when dead, its row's position unless dead, per layer
+ *   a count and its neighbours, a dead node's vector (single precision,
+ *   as the node gives it back). */
 
-#define IMAGE_VERSION 1UL
+#define IMAGE_VERSION 2UL
 #define IMAGE_DEAD 256UL
 
 typedef struct image_out {
@@ -890,6 +968,12 @@ static float word_float(unsigned long w)
     return f;
 }
 
+const char *db_hnsw_quantization(const db_index_t *ix)
+{
+    if (!ix->vector) return NULL;
+    return ix->vector->precision == PRECISION_INT8 ? "int8" : "none";
+}
+
 int db_hnsw_keepable(const db_index_t *ix)
 {
     const struct db_index_vector *v;
@@ -913,6 +997,7 @@ static void put_image(const struct db_index_vector *v, const hnsw_id_t *rank, si
     out_word(o, (unsigned long)v->count);
     out_word(o, (unsigned long)v->entry);
     out_word(o, (unsigned long)v->top);
+    out_word(o, (unsigned long)v->precision);
     for (node = 0; node < v->count; node++) {
         size_t slot;
         int dead;
@@ -927,8 +1012,10 @@ static void put_image(const struct db_index_vector *v, const hnsw_id_t *rank, si
             out_word(o, (unsigned long)n);
             for (k = 0; k < n; k++) out_word(o, (unsigned long)list[k + 1]);
         }
-        if (dead)
-            for (k = 0; k < v->dimensions; k++) out_word(o, float_word(VECTOR_AT(v, node)[k]));
+        if (dead) {
+            decode(v, NODE_AT(v, (hnsw_id_t)node), v->decoded);
+            for (k = 0; k < v->dimensions; k++) out_word(o, float_word(v->decoded[k]));
+        }
     }
 }
 
@@ -1008,7 +1095,8 @@ static int reserve_nodes(struct db_index_vector *v, size_t want)
     db_t *db;
     db = v->db;
     if (want < 256) want = 256;
-    v->vectors = (float *)db_alloc(db, want * v->dimensions * sizeof(float));
+    if (!set_precision(v, v->precision)) return 0;
+    v->vectors = (unsigned char *)db_alloc(db, want * v->node_bytes);
     v->slots = (size_t *)db_alloc(db, want * sizeof(size_t));
     v->levels = (unsigned char *)db_alloc(db, want);
     v->links = (hnsw_id_t **)db_alloc(db, want * sizeof(*v->links));
@@ -1024,7 +1112,7 @@ db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t s
 {
     struct db_index_vector *v;
     image_in_t in;
-    unsigned long word, nodes, entry, top;
+    unsigned long word, nodes, entry, top, version;
     size_t node, k, n;
     int layer;
     *out = NULL;
@@ -1038,7 +1126,8 @@ db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t s
     v->far.farthest = 1;
     v->entry = NO_NODE;
     ds_vec_init(&v->pending, sizeof(size_t), &db->context);
-    if (in_word(&in) != IMAGE_VERSION) in.bad = 1;
+    version = in_word(&in);
+    if (version != 1 && version != IMAGE_VERSION) in.bad = 1;
     v->metric = (int)in_word(&in);
     v->dimensions = (size_t)in_word(&in);
     v->m = (size_t)in_word(&in);
@@ -1048,6 +1137,10 @@ db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t s
     nodes = in_word(&in);
     entry = in_word(&in);
     top = in_word(&in);
+    /* Version 1 kept floats. */
+    word = version >= 2 ? in_word(&in) : PRECISION_FLOAT;
+    if (word > PRECISION_INT8) in.bad = 1;
+    v->precision = (int)word;
     if (v->metric < DB_VECTOR_L2 || v->metric > DB_VECTOR_L1 || !v->dimensions || v->dimensions > 65535 ||
         v->m < 2 || v->m > 1024 || v->m0 < v->m || v->m0 > 2048 || v->ef_construction < v->m || !nodes ||
         (size_t)nodes >= NODE_LIMIT || entry >= nodes || top > TOP_LEVEL || !v->seed || sizeof(float) != 4)
@@ -1091,7 +1184,10 @@ db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t s
             }
         }
         if (dead)
-            for (k = 0; k < v->dimensions; k++) VECTOR_AT(v, node)[k] = word_float(in_word(&in));
+            {
+                for (k = 0; k < v->dimensions; k++) v->decoded[k] = word_float(in_word(&in));
+                encode(v, v->decoded, NODE_AT(v, (hnsw_id_t)node));
+            }
     }
     if (!in.bad && !in.failed && (in.left || v->levels[entry] != top)) in.bad = 1;
     if (!in.failed && in.bad) {
@@ -1151,7 +1247,8 @@ void db_hnsw_attach(db_t *db, db_table_t *t, db_index_t *ix, struct db_index_vec
         count = 0;
         status = row ? db_vector_numbers(db, &row[column], &values, &count) : DB_CORRUPT;
         db_row_holder_release(db, &held);
-        fits = status == DB_OK && values && count == v->dimensions && convert(v, values, VECTOR_AT(v, node));
+        fits = status == DB_OK && values && count == v->dimensions && convert(v, values, v->scratch);
+        if (fits) encode(v, v->scratch, NODE_AT(v, (hnsw_id_t)node));
         db_free(db, values);
         if (!fits || !map_slot(v, (size_t)slot, (hnsw_id_t)node)) goto unused;
         v->live++;

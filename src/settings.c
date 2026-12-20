@@ -87,6 +87,10 @@
 #ifndef DSADB_DEFAULT_HNSW_EF_CONSTRUCTION
 #define DSADB_DEFAULT_HNSW_EF_CONSTRUCTION 64
 #endif
+/* HNSW nodes' vectors: floats, or eight bits each and a scale. */
+#ifndef DSADB_DEFAULT_HNSW_QUANTIZATION
+#define DSADB_DEFAULT_HNSW_QUANTIZATION 0
+#endif
 /* Incremental views kept by each statement, or once at COMMIT. */
 #ifndef DSADB_DEFAULT_INCREMENTAL_MAINTENANCE
 #define DSADB_DEFAULT_INCREMENTAL_MAINTENANCE 0
@@ -221,6 +225,7 @@ static const char *const replacement_names[] = { "lru", "fifo", "clock", "sieve"
 static const char *const language_names[] = { "sql", "cql", "mdx", NULL };
 static const char *const mdx_column_names[] = { "caption", "unique", NULL };
 static const char *const maintenance_names[] = { "statement", "commit", NULL };
+static const char *const quantization_names[] = { "none", "int8", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (applied and synced)
@@ -241,6 +246,7 @@ static const char *const *choices(int which)
     case DB_SETTING_LANGUAGE: return language_names;
     case DB_SETTING_MDX_COLUMN_NAMES: return mdx_column_names;
     case DB_SETTING_INCREMENTAL_MAINTENANCE: return maintenance_names;
+    case DB_SETTING_HNSW_QUANTIZATION: return quantization_names;
     default: return serializable_names;
     }
 }
@@ -414,7 +420,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "dead nodes' vectors); off writes none, and the first search after an open makes it again", NULL },
     { "incremental_maintenance", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_INCREMENTAL_MAINTENANCE,
       "statement keeps incremental materialized views from each statement's changes; commit keeps them once, "
-      "from all of a transaction's, when it commits (inside it they stay as they were)", NULL }
+      "from all of a transaction's, when it commits (inside it they stay as they were)", NULL },
+    { "hnsw_quantization", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_HNSW_QUANTIZATION,
+      "how the nodes of an HNSW graph made after keep their vectors: none as floats, int8 in eight bits each "
+      "and a scale, a quarter of the memory (the rows the graph proposes are still ranked exactly)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -536,6 +545,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP: case DB_SETTING_VECTOR_INDEX_SCANS: case DB_SETTING_HNSW_EF_SEARCH:
+    case DB_SETTING_HNSW_QUANTIZATION:
         return "Query Tuning / Planner Method Configuration";
     case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
         return "Query Tuning / Other Planner Options";

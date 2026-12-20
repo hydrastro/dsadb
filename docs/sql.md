@@ -3201,8 +3201,20 @@ after the compaction noted for the next search. A store reopened from its
 log alone keeps the index and its operator class and makes the graph at
 the first query, as does a snapshot written with `hnsw_keep_graphs` off.
 `dsadb_indexes` shows each graph: `graph_nodes`, `graph_live`,
-`graph_dead`, `graph_pending` (rows noted for the next search) and
-`graph_levels`.
+`graph_dead`, `graph_pending` (rows noted for the next search),
+`graph_levels` and `graph_quantization`.
+
+`SET hnsw_quantization = int8` makes the graphs made after it keep each
+node's vector in eight bits: every element as a whole number from -127
+to 127 times the vector's own scale (its largest magnitude over 127).
+The graph then takes half the memory (390 bytes a node instead of 805
+for 128 dimensions with 16 links), searches compare the query's floats
+with those bytes, and the rows proposed are still ranked by their exact
+distance, so only which rows are proposed can change: over 30,000
+vectors of 128 dimensions every query found the same ten rows as with
+floats (L2 and cosine, `hnsw_ef_search` 40 and 100). Making the graph
+takes about 1.6 times as long. A graph keeps its quantization in
+snapshots and compactions; one made again takes the setting then.
 
 Over 100,000 vectors of 128 dimensions with the structure of real
 embeddings, `ORDER BY embedding <=> ? LIMIT 10` took 0.44 ms against 34

@@ -75,6 +75,59 @@ SIMD_KEPT static float simd_l1_float_portable(const float *a, const float *b, si
     return (s0 + s1) + (s2 + s3);
 }
 
+/* A float query against a node kept in 8 bits: element i is s * c[i]. */
+SIMD_KEPT static float simd_l2sq_q8(const float *q, const signed char *c, float s, size_t n)
+{
+    float s0, s1, s2, s3, d0, d1, d2, d3;
+    size_t i;
+    s0 = s1 = s2 = s3 = 0.0f;
+    for (i = 0; i + 4 <= n; i += 4) {
+        d0 = q[i] - s * (float)c[i];
+        d1 = q[i + 1] - s * (float)c[i + 1];
+        d2 = q[i + 2] - s * (float)c[i + 2];
+        d3 = q[i + 3] - s * (float)c[i + 3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    for (; i < n; i++) {
+        d0 = q[i] - s * (float)c[i];
+        s0 += d0 * d0;
+    }
+    return (s0 + s1) + (s2 + s3);
+}
+
+SIMD_KEPT static float simd_dot_q8(const float *q, const signed char *c, float s, size_t n)
+{
+    float s0, s1, s2, s3;
+    size_t i;
+    s0 = s1 = s2 = s3 = 0.0f;
+    for (i = 0; i + 4 <= n; i += 4) {
+        s0 += q[i] * (float)c[i];
+        s1 += q[i + 1] * (float)c[i + 1];
+        s2 += q[i + 2] * (float)c[i + 2];
+        s3 += q[i + 3] * (float)c[i + 3];
+    }
+    for (; i < n; i++) s0 += q[i] * (float)c[i];
+    return s * ((s0 + s1) + (s2 + s3));
+}
+
+SIMD_KEPT static float simd_l1_q8(const float *q, const signed char *c, float s, size_t n)
+{
+    float s0, s1, s2, s3;
+    size_t i;
+    s0 = s1 = s2 = s3 = 0.0f;
+    for (i = 0; i + 4 <= n; i += 4) {
+        s0 += (float)fabs(q[i] - s * (float)c[i]);
+        s1 += (float)fabs(q[i + 1] - s * (float)c[i + 1]);
+        s2 += (float)fabs(q[i + 2] - s * (float)c[i + 2]);
+        s3 += (float)fabs(q[i + 3] - s * (float)c[i + 3]);
+    }
+    for (; i < n; i++) s0 += (float)fabs(q[i] - s * (float)c[i]);
+    return (s0 + s1) + (s2 + s3);
+}
+
 #if LANES_AT_ONCE
 typedef float flanes_t __attribute__((vector_size(4 * sizeof(float))));
 typedef union flanes {

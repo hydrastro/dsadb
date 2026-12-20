@@ -853,7 +853,8 @@ static const db_info_field_t dsadb_indexes[] = {
     {"map_entries", L}, {"ordered_view", T}, {"view_built", B}, {"view_structure", T}, {"view_entries", L},
     {"view_pending", L}, {"view_height", L},
     {"declared_method", T}, {"physical_index", T}, {"inverted_built", B}, {"rtree_built", B},
-    {"graph_nodes", L}, {"graph_live", L}, {"graph_dead", L}, {"graph_pending", L}, {"graph_levels", I}
+    {"graph_nodes", L}, {"graph_live", L}, {"graph_dead", L}, {"graph_pending", L}, {"graph_levels", I},
+    {"graph_quantization", T}
 };
 /* The buffer pool (heap.c, evict.c): its frames, the heap file's pages
  * and evicted rows, and what moved in and out. */
@@ -2449,7 +2450,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         while (status == DB_OK && relation_next(db, &w, &r)) {
             char spec[96], order[96];
             if (r.kind != 'i') continue;
-            nulls(v, 22);
+            nulls(v, 23);
             v[16] = boolean(r.ix && r.ix->space);
             if (r.ix) {
                 size_t nodes, live, dead, pending;
@@ -2460,6 +2461,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
                     v[19] = bigint((long)dead);
                     v[20] = bigint((long)pending);
                     v[21] = integer(levels);
+                    v[22] = text(db_hnsw_quantization(r.ix));
                 }
             }
             v[13] = text(r.ix ? db_index_method_name(r.ix->options.method) : method_name(&r));
