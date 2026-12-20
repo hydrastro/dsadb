@@ -2426,10 +2426,19 @@ from types without a zone, storing into such columns and
 local time (unchanged with the default UTC). EXTRACT reads the local
 fields, `TIMEZONE_HOUR` and `TIMEZONE_MINUTE` the displacement and EPOCH
 the instant; adding an interval keeps the zone and subtracting two zoned
-values gives the exact interval. Values with and without a time zone do
-not compare or combine without a CAST or AT (a TYPE error), and
-`CURRENT_TIMESTAMP` stays a `TIMESTAMP` without a zone, as it was; write
-`CURRENT_TIMESTAMP AT LOCAL` for the zoned value. Zones may also be named
+values gives the exact interval. A `DATE`, `TIMESTAMP` or `TIME` beside a
+value WITH TIME ZONE (compared or subtracted, or in CASE, COALESCE,
+NULLIF, GREATEST, LEAST, IN, BETWEEN, a UNION or VALUES column, or
+GENERATE_SERIES) is read in the session's zone and the result is WITH TIME
+ZONE, as PostgreSQL resolves them. `CURRENT_TIMESTAMP`, `now()` and
+`CURRENT_TIME` are WITH TIME ZONE, in the session's zone (6.32);
+`LOCALTIMESTAMP` and `LOCALTIME` are its local time without one. Text read
+as a `TIMESTAMP` or `TIME` drops a trailing displacement or zone name, as
+PostgreSQL does (`CAST('2026-01-01 10:00:00+02' AS TIMESTAMP)` is 10:00);
+an unknown area/location name is an error (22023). Oracle's, MySQL's and
+SQL Server's date functions (ADD_MONTHS, LAST_DAY, MONTHS_BETWEEN,
+DATEDIFF, DATEADD, TIMESTAMPADD, TIMESTAMPDIFF) and period predicates read
+a zoned value as the session's local datetime. Zones may also be named
 (`'Europe/Rome'`, from the tz database: see [Named time
 zones](#named-time-zones)). The C API's `db_bind_time` and
 `db_bind_timestamp` take a trailing displacement, and the Python module

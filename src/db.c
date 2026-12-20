@@ -3377,7 +3377,8 @@ static db_status_t append_rows(db_t *db, db_table_t *t, ds_vec_t *rows, const db
                 status = db_copy_cell(db, column, &value, &slot.stored[j]);
                 if (status != DB_OK) return status;
             } else {
-                db_widen(&value, column->type);
+                status = db_widen_zoned(db, &value, column->type, 0);
+                if (status != DB_OK) return status;
                 slot.stored[j] = value;
             }
         }
@@ -3434,7 +3435,10 @@ static db_status_t derived_row(void *user, const db_value_t *values)
                 return status;
             }
         } else {
-            if (value.type != column[j].type && value.type != DB_NULL) db_widen(&value, (int)column[j].type);
+            if (value.type != column[j].type && value.type != DB_NULL) {
+                status = db_widen_zoned(sink->db, &value, (int)column[j].type, 0);
+                if (status != DB_OK) return status;
+            }
             slot.stored[j] = value;
         }
     }
@@ -3813,7 +3817,11 @@ static db_status_t queue_row(void *user, const db_value_t *values)
                 return status;
             }
         } else {
-            db_widen(&value, column->type);
+            status = db_widen_zoned(q->db, &value, column->type, 0);
+            if (status != DB_OK) {
+                db_row_destroy(q->db, slot.stored, width);
+                return status;
+            }
             slot.stored[j] = value;
         }
     }
@@ -4006,7 +4014,11 @@ static db_status_t keep_versions(db_stmt_t *s, db_derived_t *d)
         status = db_eval(s, d->system_programs[i], NULL, &bound[i]);
         if (status != DB_OK) return status;
         if (bound[i].type == DB_NULL) none = 1;
-        else if (bound[i].type != DB_DATE && bound[i].type != DB_TIMESTAMP)
+        else if (bound[i].type == DB_TIMESTAMP_TZ) {
+            /* System times are UTC instants, as a zoned value holds its own. */
+            bound[i].type = DB_TIMESTAMP;
+            bound[i].zone = 0;
+        } else if (bound[i].type != DB_DATE && bound[i].type != DB_TIMESTAMP)
             return db_fail(s->db, DB_TYPE, 0, "FOR SYSTEM_TIME bounds are timestamps");
     }
     if (!none && d->system_time == SYSTEM_TIME_BETWEEN && d->symmetric &&
@@ -4135,6 +4147,10 @@ static db_status_t time_bound(db_stmt_t *s, db_derived_t *d)
         if (!d->system_programs[i]) continue;
         status = db_eval(s, d->system_programs[i], NULL, &bound[i]);
         if (status != DB_OK) return status;
+        if (bound[i].type == DB_TIMESTAMP_TZ) {
+            bound[i].type = DB_TIMESTAMP;
+            bound[i].zone = 0;
+        }
         /* NULL keeps no version, another type fails: keep_versions says. */
         if (bound[i].type != DB_DATE && bound[i].type != DB_TIMESTAMP) return DB_OK;
     }
@@ -4883,6 +4899,13 @@ db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argumen
     }
     all = d->kind == SOURCE_ALL;
     if (count && argument->type == DB_NULL) return DB_OK;
+    if (db_zone_mixed(argument->type, ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type)) {
+        /* A datetime beside rows of the other kind (with or without a
+         * time zone): the argument as theirs, through the session's zone. */
+        status = db_zone_as(s->db, argument, ((db_column_t *)ds_vec_at(&d->table->columns, 0))->type, offset, &tagged);
+        if (status != DB_OK) return status;
+        argument = &tagged;
+    }
     if (argument->type == DB_TEXT && (db_collation_tag(argument) || d->sorted_collation)) {
         int tag, want;
         tag = db_collation_tag(argument);
@@ -7706,6 +7729,11 @@ static db_status_t probe_auto_index(db_stmt_t *s)
         status = db_eval(s, s->auto_program, NULL, &value);
         if (status != DB_OK) return status;
     } else value = bound_value(s, s->auto_value);
+    /* A datetime of the other kind (with or without a time zone) probes as
+     * the column holds them. */
+    status = db_zone_as(s->db, &value, ((db_column_t *)ds_vec_at(&s->table->columns, s->auto_column))->type, 0,
+                        &value);
+    if (status != DB_OK) return status;
     if (value.type == DB_TEXT && (s->auto_collation || value.zone)) {
         /* Strings compare under the equality's collation: sort under it. */
         int want;
@@ -7735,6 +7763,9 @@ static db_status_t probe_auto_index(db_stmt_t *s)
             status = db_eval(s, s->auto_programs[k], NULL, &values[width]);
             if (status != DB_OK) return status;
         } else values[width] = bound_value(s, s->auto_values[k]);
+        status = db_zone_as(s->db, &values[width],
+                            ((db_column_t *)ds_vec_at(&s->table->columns, s->auto_columns[k]))->type, 0, &values[width]);
+        if (status != DB_OK) return status;
         if (values[width].type == DB_NULL) return DB_OK;
         if (values[width].type == DB_TEXT && values[width].zone) break;
     }
@@ -9704,9 +9735,10 @@ db_status_t db_series_step(db_stmt_t *s, db_series_t *g, db_value_t *next)
     return DB_OK;
 }
 
-/* GENERATE_SERIES (start, stop[, step]) of DATEs or TIMESTAMPs: a DATE
- * series steps by days (an INTEGER, 1 by default) or by an interval, a
- * TIMESTAMP series by an interval. */
+/* GENERATE_SERIES (start, stop[, step]) of DATEs or TIMESTAMPs, with a
+ * time zone when either end has one (the other read in the session's): a
+ * DATE series steps by days (an INTEGER, 1 by default) or by an interval,
+ * a TIMESTAMP series by an interval. */
 static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
 {
     db_value_t v[3], next;
@@ -9721,9 +9753,12 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
         rc = db_eval(s, g->program[i], NULL, &v[i]);
         if (rc != DB_OK) return rc;
         if (v[i].type == DB_NULL) empty = 1;
-        else if (i < 2 && v[i].type != DB_DATE && v[i].type != DB_TIMESTAMP)
+        else if (i < 2 && v[i].type != DB_DATE && v[i].type != DB_TIMESTAMP && v[i].type != DB_TIMESTAMP_TZ)
             return db_fail(s->db, DB_TYPE, 0, "invalid series argument type");
-        else if (i < 2) db_widen(&v[i], g->type);
+        else if (i < 2) {
+            rc = db_widen_zoned(s->db, &v[i], g->type, 0);
+            if (rc != DB_OK) return rc;
+        }
     }
     g->done = empty;
     if (empty) return DB_OK;
@@ -10550,7 +10585,8 @@ db_status_t db_eval_values_row(db_stmt_t *s, size_t index, db_value_t *out)
     for (i = 0; i < width; i++) {
         status = db_eval(s, programs[i], NULL, out+i);
         if (status != DB_OK) return status;
-        db_widen(out+i, s->vectors[i].type);
+        status = db_widen_zoned(s->db, out+i, s->vectors[i].type, 0);
+        if (status != DB_OK) return status;
     }
     return DB_OK;
 }

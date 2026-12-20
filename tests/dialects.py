@@ -178,11 +178,11 @@ def rules():
                 "SET NAMES utf8mb4", "SET NAMES utf8mb4 COLLATE utf8mb4_bin", "SET CHARACTER SET utf8",
                 "SET autocommit = 1"]:
         same(db, sql, [])
-    # SET timezone moves CURRENT_TIMESTAMP as SET TIME ZONE does.
+    # SET timezone moves LOCALTIMESTAMP as SET TIME ZONE does.
     stamps = []
     for zone in ("'UTC'", "'+05:30'"):
         db.execute("SET timezone TO " + zone)
-        stamps.append(datetime.datetime.strptime(db.execute("SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR(40))")[0][0],
+        stamps.append(datetime.datetime.strptime(db.execute("SELECT CAST(LOCALTIMESTAMP AS VARCHAR(40))")[0][0],
                                                  "%Y-%m-%d %H:%M:%S.%f"))
     assert abs((stamps[1] - stamps[0]).total_seconds() - 19800) < 5, stamps
     fails(db, "SET timezone TO 'Mars/Olympus'", "22023")  # PostgreSQL's invalid_parameter_value

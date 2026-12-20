@@ -40,6 +40,13 @@ int db_unify_types(int *type, int other)
 {
     if (other == DB_NULL) return 1;
     if (*type == DB_NULL || *type == DB_UNKNOWN) { *type = other; return 1; }
+    if (db_zone_mixed(*type, other)) {
+        /* A DATE, TIMESTAMP or TIME beside the type WITH TIME ZONE: that
+         * type, the local value read in the session's zone (SQL's
+         * comparable datetimes, PostgreSQL's timestamptz and timetz). */
+        *type = db_zoneless(*type) == DB_TIME ? DB_TIME_TZ : DB_TIMESTAMP_TZ;
+        return 1;
+    }
     if (db_comparable_types(*type, other)) {
         if (other > *type) *type = other;
         return 1;
@@ -188,7 +195,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         /* Datetimes of one kind on both sides; DATE compares with TIMESTAMP. */
         type = DB_NULL;
         for (i = 0; i < ins->index; i++) {
-            actual = (int)args[i].u.basic.integer;
+            actual = db_zoneless((int)args[i].u.basic.integer);
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_DATE && actual != DB_TIMESTAMP)
                 return db_fail(s->db, DB_TYPE, ins->offset, "a period predicate compares dates or timestamps");
         }
@@ -269,7 +276,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_LAST_DAY || op == OP_DAYS_IN_MONTH || op == OP_LEAP_YEAR) {
-        actual = (int)args->u.basic.integer;
+        actual = db_zoneless((int)args->u.basic.integer);
         if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
             goto mismatch;
         *out = op == OP_LAST_DAY ? DB_DATE : op == OP_LEAP_YEAR ? DB_BOOLEAN : DB_INTEGER;
@@ -318,11 +325,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
             if (op == OP_ADD_MONTHS && i == 1) {
                 if (actual != DB_INTEGER) goto mismatch;
-            } else if (actual != DB_DATE && actual != DB_TIMESTAMP) goto mismatch;
+            } else if (actual != DB_DATE && db_zoneless(actual) != DB_TIMESTAMP) goto mismatch;
         }
         actual = (int)args[0].u.basic.integer;
         *out = op == OP_MONTHS_BETWEEN ? DB_DOUBLE : op == OP_DATEDIFF ? DB_BIGINT :
-               actual == DB_TIMESTAMP ? DB_TIMESTAMP : DB_DATE;
+               db_zoneless(actual) == DB_TIMESTAMP ? actual : DB_DATE;
         return DB_OK;
     }
     if (op >= OP_TO_CHAR && op <= OP_TO_NUMBER) {
@@ -422,9 +429,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
             if (op == OP_TIMESTAMPADD && i == 0) {
                 if (actual != DB_INTEGER) goto mismatch;
-            } else if (actual != DB_DATE && actual != DB_TIMESTAMP) goto mismatch;
+            } else if (actual != DB_DATE && db_zoneless(actual) != DB_TIMESTAMP) goto mismatch;
         }
-        *out = op == OP_TIMESTAMPDIFF ? DB_BIGINT :
+        *out = op == OP_TIMESTAMPDIFF ? DB_BIGINT : (int)args[1].u.basic.integer == DB_TIMESTAMP_TZ ? DB_TIMESTAMP_TZ :
                ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
         return DB_OK;
     }
@@ -1169,6 +1176,40 @@ static db_status_t collated_like(db_stmt_t *stmt, const db_instruction_t *ins,
     return like(stmt->db, ins, folded, out);
 }
 
+/* Oracle's, MySQL's and SQL Server's date functions, and period
+ * predicates, read a value WITH TIME ZONE as the session's local datetime
+ * (as a cast to TIMESTAMP does), and give a result of that type back the
+ * same way. */
+static int reads_local_time(db_op_t op)
+{
+    return op == OP_LAST_DAY || op == OP_DAYS_IN_MONTH || op == OP_LEAP_YEAR || op == OP_ADD_MONTHS ||
+           op == OP_MONTHS_BETWEEN || op == OP_DATEDIFF || op == OP_TIMESTAMPADD || op == OP_TIMESTAMPDIFF ||
+           op == OP_PERIOD_PREDICATE;
+}
+
+#define LOCAL_ARGUMENTS 4          /* a period predicate's two periods */
+
+static db_status_t zoned_as_local(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
+                                  db_value_t *out)
+{
+    db_value_t local[LOCAL_ARGUMENTS];
+    db_status_t status;
+    size_t i;
+    if (ins->index > LOCAL_ARGUMENTS) return db_fail(stmt->db, DB_TYPE, ins->offset, "too many arguments");
+    for (i = 0; i < ins->index; i++) {
+        local[i] = args[i];
+        if (!db_has_zone(args[i].type)) continue;
+        status = db_zone_shift(stmt->db, &args[i], db_session_minutes_at(stmt->db, &args[i]), ins->offset,
+                               &local[i]);
+        if (status != DB_OK) return status;
+        local[i] = db_zone_local(&local[i]);
+    }
+    status = db_scalar(stmt, ins, local, out);
+    if (status != DB_OK || !db_has_zone(ins->result_type) || !db_zone_mixed(out->type, ins->result_type))
+        return status;
+    return db_zone_from_local(stmt->db, out, db_session_minutes_for(stmt->db, out), ins->offset, out);
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -1180,6 +1221,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (reads_local_time(op))
+        for (i = 0; i < ins->index; i++)
+            if (db_has_zone(args[i].type)) return zoned_as_local(stmt, ins, args, out);
     if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
     if (DB_JSONB_OP(op)) return db_jsonb_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
@@ -1354,11 +1398,14 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return DB_OK;
     }
     if (op == OP_IN) {
+        db_status_t status;
         unknown = 0;
         for (i = 1; i < ins->index; i++) {
             if (args[0].type == DB_NULL || args[i].type == DB_NULL) unknown = 1;
-            else if (!db_compare_values(args, &args[i])) {
-                out->type = DB_BOOLEAN; out->u.basic.integer = 1; return DB_OK;
+            else {
+                status = db_compare_zoned(db, args, &args[i], ins->offset, &cmp);
+                if (status != DB_OK) return status;
+                if (!cmp) { out->type = DB_BOOLEAN; out->u.basic.integer = 1; return DB_OK; }
             }
         }
         if (!unknown) out->type = DB_BOOLEAN;
@@ -1369,23 +1416,36 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         lo = args+1;
         hi = args+2;
         if (op == OP_BETWEEN_SYMMETRIC) {
+            db_status_t status;
             if (lo->type == DB_NULL || hi->type == DB_NULL) return DB_OK;
-            if (db_compare_values(lo,hi) > 0) { lo = args+2; hi = args+1; }
+            status = db_compare_zoned(db, lo, hi, ins->offset, &cmp);
+            if (status != DB_OK) return status;
+            if (cmp > 0) { lo = args+2; hi = args+1; }
         }
         db_apply(db, OP_GE, args, lo, ins->offset, &lower);
         db_apply(db, OP_LE, args, hi, ins->offset, &upper);
         return db_apply(db, OP_AND, &lower, &upper, ins->offset, out);
     }
     if (op == OP_NULLIF) {
-        if (args[1].type == DB_NULL || db_compare_values(args, args+1))
-            *out = args[0];
+        db_status_t status;
+        cmp = 1;
+        if (args[0].type != DB_NULL && args[1].type != DB_NULL) {
+            status = db_compare_zoned(db, args, args + 1, ins->offset, &cmp);
+            if (status != DB_OK) return status;
+        } else if (args[0].type == DB_NULL && args[1].type == DB_NULL) cmp = 0;
+        if (args[1].type == DB_NULL || cmp) *out = args[0];
         return DB_OK;
     }
     /* GREATEST/LEAST ignore NULL inputs. */
     if (op == OP_GREATEST || op == OP_LEAST) {
+        db_status_t status;
         for (i = 0; i < ins->index; i++) {
             if (args[i].type == DB_NULL) continue;
-            cmp = db_compare_values(&args[i], out);
+            cmp = 0;
+            if (out->type != DB_NULL) {
+                status = db_compare_zoned(db, &args[i], out, ins->offset, &cmp);
+                if (status != DB_OK) return status;
+            }
             if (out->type == DB_NULL || (op == OP_LEAST ? cmp < 0 : cmp > 0)) *out = args[i];
         }
         return DB_OK;

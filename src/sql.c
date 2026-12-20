@@ -1355,9 +1355,13 @@ static int session_value(const parser_t *p)
 
 static db_type_t clock_keyword(const parser_t *p)
 {
+    /* CURRENT_TIME and CURRENT_TIMESTAMP are WITH TIME ZONE (6.32), as in
+     * PostgreSQL; LOCALTIME and LOCALTIMESTAMP the session's local time. */
     if (keyword(p,"current_date")) return DB_DATE;
-    if (keyword(p,"current_time") || keyword(p,"localtime")) return DB_TIME;
-    if (keyword(p,"current_timestamp") || keyword(p,"localtimestamp")) return DB_TIMESTAMP;
+    if (keyword(p,"current_time")) return DB_TIME_TZ;
+    if (keyword(p,"localtime")) return DB_TIME;
+    if (keyword(p,"current_timestamp")) return DB_TIMESTAMP_TZ;
+    if (keyword(p,"localtimestamp")) return DB_TIMESTAMP;
     return DB_NULL;
 }
 
@@ -2218,9 +2222,9 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "newid", 0, "UUID()" },
         { "isnull", 1, "(\"$1\" IS NULL)" }, { "isnull", 2, "COALESCE(\"$1\", \"$2\")" },
         { "eomonth", 1, "LAST_DAY(\"$1\")" }, { "eomonth", 2, "LAST_DAY(ADD_MONTHS(\"$1\", \"$2\"))" },
-        { "unix_timestamp", 0, "CAST(EXTRACT(EPOCH FROM LOCALTIMESTAMP) AS BIGINT)" },
+        { "unix_timestamp", 0, "CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT)" },
         { "unix_timestamp", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
-        { "unixepoch", 0, "CAST(EXTRACT(EPOCH FROM LOCALTIMESTAMP) AS BIGINT)" },
+        { "unixepoch", 0, "CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT)" },
         { "unixepoch", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
         { "from_unixtime", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
         { "to_timestamp", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
@@ -3084,9 +3088,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     if (!strcmp(expr->name, "now")) {
-        /* PostgreSQL's and MySQL's NOW(): CURRENT_TIMESTAMP, a TIMESTAMP here. */
+        /* PostgreSQL's and MySQL's NOW(): CURRENT_TIMESTAMP. */
         expr->op = OP_CLOCK;
-        expr->value.type = DB_TIMESTAMP;
+        expr->value.type = DB_TIMESTAMP_TZ;
         p->stmt->uses_clock = 1;
         advance(p);
         expect(p, TK_RPAREN);
@@ -5455,7 +5459,8 @@ static int literal_default(parser_t *p, db_column_t *column)
         advance(p);
         advance(p);
     } else if (clock_keyword(p) != DB_NULL) {
-        if (column->type != clock_keyword(p) && db_zoneless(column->type) != clock_keyword(p)) {
+        /* With or without a zone, the column's own type decides. */
+        if (db_zoneless(column->type) != db_zoneless(clock_keyword(p))) {
             parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
         }
         column->clock_default = 1;
@@ -8949,7 +8954,7 @@ static void alter_columns(parser_t *p)
         if (take_keyword(p, "default")) {
             p->stmt->alter_action = 1;
             if (clock_keyword(p) != DB_NULL) column.type = clock_keyword(p);
-            else if (now_call(p)) column.type = DB_TIMESTAMP;
+            else if (now_call(p)) column.type = DB_TIMESTAMP_TZ;
             /* The column's type is checked as the change runs. */
             if (uuid_default(p)) { column.type = DB_TEXT; column.char_limit = -1; }
             column_default(p, &column);

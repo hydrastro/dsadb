@@ -2785,7 +2785,10 @@ static void test_temporal(void)
     expect_error(db,"SELECT DATE '1900-02-29'",DB_RANGE);
     /* Fractions past microseconds round (F555). */
     scalar(db,"SELECT CAST('12:00:00.1234567' AS TIME) = TIME '12:00:00.123457'",DB_BOOLEAN,1);
-    expect_error(db,"SELECT CAST('12:00:00.1234567z' AS TIME)",DB_RANGE);
+    /* A zone after a TIME is read and ignored, as PostgreSQL does; other
+     * text is not a time. */
+    scalar(db,"SELECT CAST('12:00:00.1234567z' AS TIME) = TIME '12:00:00.123457'",DB_BOOLEAN,1);
+    expect_error(db,"SELECT CAST('12:00:00.1234567q' AS TIME)",DB_RANGE);
     expect_error(db,"SELECT TIMESTAMPADD(DAY,-1,DATE '0001-01-01')",DB_RANGE);
     expect_error(db,"SELECT CAST(TIMESTAMP '9999-12-31 23:59:59.9' AS TIMESTAMP(0))",DB_RANGE);
     expect_error(db,"SELECT EXTRACT(YEAR FROM TIME '10:00:00')",DB_TYPE);

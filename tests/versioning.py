@@ -576,9 +576,9 @@ def fixed(library):
     lib.db_finalize(stmt)
     # The clock: fixed, then the system's again.
     assert lib.db_set_clock(e.db, b"2000-01-01 00:00:00") == 0
-    case("SELECT CURRENT_TIMESTAMP", [("2000-01-01 00:00:00",)])
+    case("SELECT CURRENT_TIMESTAMP", [("2000-01-01 00:00:00+00:00",)])
     assert lib.db_set_clock(e.db, b"not a time") != 0
-    case("SELECT CURRENT_TIMESTAMP", [("2000-01-01 00:00:00",)])
+    case("SELECT CURRENT_TIMESTAMP", [("2000-01-01 00:00:00+00:00",)])
     assert lib.db_set_clock(e.db, None) == 0
     got = e.run("SELECT CURRENT_TIMESTAMP > TIMESTAMP '2000-01-01 00:00:00'")
     assert got == [(True,)], got

@@ -234,9 +234,9 @@ def scalars(dsadb):
     db.set_clock("2024-02-29 23:59:59.987654")
     got = db.execute("SELECT CURRENT_TIMESTAMP(0), CURRENT_TIMESTAMP(1), CURRENT_TIMESTAMP(3), "
                      "CURRENT_TIMESTAMP(6), LOCALTIMESTAMP(2), CURRENT_TIME(0), LOCALTIME(4), CURRENT_TIMESTAMP")
-    assert got == [("2024-03-01 00:00:00", "2024-03-01 00:00:00", "2024-02-29 23:59:59.988",
-                    "2024-02-29 23:59:59.987654", "2024-02-29 23:59:59.99", "00:00:00", "23:59:59.9877",
-                    "2024-02-29 23:59:59.987654")], got
+    assert got == [("2024-03-01 00:00:00+00:00", "2024-03-01 00:00:00+00:00", "2024-02-29 23:59:59.988+00:00",
+                    "2024-02-29 23:59:59.987654+00:00", "2024-02-29 23:59:59.99", "00:00:00+00:00",
+                    "23:59:59.9877", "2024-02-29 23:59:59.987654+00:00")], got
     for p in range(7):
         assert db.execute("SELECT CURRENT_TIMESTAMP(%d) = CAST(CURRENT_TIMESTAMP AS TIMESTAMP(%d))" % (p, p)) == \
             [(True,)]

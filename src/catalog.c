@@ -769,8 +769,7 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             } else if (definition->clock_default && definition->type == DB_TEXT) {
                 if (col->type != DB_TEXT || (col->char_limit > 0 && col->char_limit < 36))
                     status = db_fail(db, DB_TYPE, 0, "a UUID default needs a character column of 36 or more");
-            } else if (definition->clock_default && definition->type != col->type &&
-                db_zoneless(col->type) != definition->type)
+            } else if (definition->clock_default && db_zoneless(definition->type) != db_zoneless(col->type))
                 status = db_fail(db, DB_TYPE, 0, "current time default must match column type");
             if (status == DB_OK && !definition->clock_default && db_is_collection(col->type) &&
                 definition->default_value.type == DB_TEXT) {

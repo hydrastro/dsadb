@@ -555,6 +555,7 @@ void db_stat_temp_file(db_t *db, double bytes);
 /* A TIMESTAMP or DATE and a TIMESTAMP WITH TIME ZONE: comparable, and
  * subtracted, the first read in the session's zone (value.c). */
 int db_zone_mixed(int a, int b);
+db_status_t db_compare_zoned(db_t *db, const db_value_t *a, const db_value_t *b, size_t offset, int *cmp);
 void db_stat_wal_write(db_t *db, double bytes);
 void db_stat_wal_sync(db_t *db, double ms);
 void db_stat_checkpoint(db_t *db, double ms, unsigned long pages);
@@ -3196,6 +3197,8 @@ db_value_t db_clock_value(db_t *db, db_type_t type, db_temporal_t utc);
 int db_temporal_zoned(const char *str, size_t size, int dated);
 int db_zone_text(const char *text, size_t size, int *zone);
 db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size_t offset, db_value_t *out);
+db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset);
+db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out);
 db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out);
 int db_can_assign_type(int source, int target);
 int db_comparable_types(int a, int b);

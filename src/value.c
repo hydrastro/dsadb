@@ -784,8 +784,31 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
  * in the session's time zone. */
 int db_zone_mixed(int a, int b)
 {
+    /* A local time of day beside one WITH TIME ZONE is read in the
+     * session's zone too (LOCALTIME = CURRENT_TIME). */
     return (a == DB_TIMESTAMP_TZ && (b == DB_TIMESTAMP || b == DB_DATE)) ||
-           (b == DB_TIMESTAMP_TZ && (a == DB_TIMESTAMP || a == DB_DATE));
+           (b == DB_TIMESTAMP_TZ && (a == DB_TIMESTAMP || a == DB_DATE)) ||
+           (a == DB_TIME_TZ && b == DB_TIME) || (b == DB_TIME_TZ && a == DB_TIME);
+}
+
+/* db_compare_values, a DATE, TIMESTAMP or TIME beside a value WITH TIME
+ * ZONE read first in the session's zone, as db_apply compares them. */
+db_status_t db_compare_zoned(db_t *db, const db_value_t *a, const db_value_t *b, size_t offset, int *cmp)
+{
+    db_value_t zoned;
+    db_status_t status;
+    if (!db_zone_mixed(a->type, b->type)) {
+        *cmp = db_compare_values(a, b);
+        return DB_OK;
+    }
+    if (db_has_zone(a->type)) {
+        status = db_zone_from_local(db, b, db_session_minutes_for(db, b), offset, &zoned);
+        if (status == DB_OK) *cmp = db_compare_values(a, &zoned);
+    } else {
+        status = db_zone_from_local(db, a, db_session_minutes_for(db, a), offset, &zoned);
+        if (status == DB_OK) *cmp = db_compare_values(&zoned, b);
+    }
+    return status;
 }
 
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
@@ -797,7 +820,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         db_value_t zoned;
         const db_value_t *local;
         db_status_t status;
-        local = a->type == DB_TIMESTAMP_TZ ? b : a;
+        local = db_has_zone(a->type) ? b : a;
         status = db_zone_from_local(db, local, db_session_minutes_for(db, local), offset, &zoned);
         if (status != DB_OK) return status;
         return local == a ? db_apply(db, op, &zoned, b, offset, out) : db_apply(db, op, a, &zoned, offset, out);
@@ -946,7 +969,7 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
             t.microsecond = 0;
             if (++t.second == 86400L) {
                 t.second = 0;
-                if (now.type == DB_TIMESTAMP) t.day++;
+                if (now.type == DB_TIMESTAMP || now.type == DB_TIMESTAMP_TZ) t.day++;
             }
         }
         if (t.day <= DB_LAST_DAY) now.u.temporal = t;
@@ -2192,10 +2215,15 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
         }
         if (ins->op == OP_EXTENDED_CASE) return extended_case(s, p, row, child, base, &test, out);
         while ((arm = p->links[child].sibling) != DB_NONE) {
+            int cmp;
             status = eval_branch(s, p, row, child, base, &value);
             if (status != DB_OK) return status;
-            match = ins->op == OP_CASE ? value.type == DB_BOOLEAN && value.u.basic.integer :
-                test.type != DB_NULL && value.type != DB_NULL && !db_compare_values(&test, &value);
+            cmp = 1;
+            if (ins->op != OP_CASE && test.type != DB_NULL && value.type != DB_NULL) {
+                status = db_compare_zoned(s->db, &test, &value, ins->offset, &cmp);
+                if (status != DB_OK) return status;
+            }
+            match = ins->op == OP_CASE ? value.type == DB_BOOLEAN && value.u.basic.integer : !cmp;
             if (match) return eval_branch(s, p, row, arm, base, out);
             child = p->links[arm].sibling;
         }
@@ -2233,7 +2261,7 @@ static db_status_t eval_branch(db_stmt_t *s, const db_program_t *p, const db_val
     status = eval_node(s,p,row,pc,base,out);
     if (status == DB_OK) {
         ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&p->code,pc);
-        db_widen(out,ins->result_type);
+        status = db_widen_zoned(s->db, out, ins->result_type, ins->offset);
     }
     return status;
 }
@@ -3327,7 +3355,8 @@ db_status_t db_eval(db_stmt_t *stmt, const db_program_t *program,
         return db_eval_program(stmt, program, row, out);
     }
     *out = *x;
-    if ((int)out->type != ins->result_type && out->type != DB_NULL) db_widen(out, ins->result_type);
+    if ((int)out->type != ins->result_type && out->type != DB_NULL)
+        return db_widen_zoned(stmt->db, out, ins->result_type, ins->offset);
     return DB_OK;
 }
 
@@ -3345,7 +3374,8 @@ db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
         ins = (db_instruction_t *)DB_VDATA(&program->code);
         if (ins->op < OP_NEG) {
             *out = leaf(stmt, ins, row);
-            if ((int)out->type != ins->result_type && out->type != DB_NULL) db_widen(out, ins->result_type);
+            if ((int)out->type != ins->result_type && out->type != DB_NULL)
+                return db_widen_zoned(stmt->db, out, ins->result_type, ins->offset);
             return DB_OK;
         }
     }
@@ -3388,7 +3418,10 @@ db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
         }
         /* Most results already have their type: widen only the others. */
         slot = &stmt->stack[top++];
-        if ((int)slot->type != ins->result_type && slot->type != DB_NULL) db_widen(slot, ins->result_type);
+        if ((int)slot->type != ins->result_type && slot->type != DB_NULL) {
+            status = db_widen_zoned(stmt->db, slot, ins->result_type, ins->offset);
+            if (status != DB_OK) return status;
+        }
     }
     *out = stmt->stack[0];
     return DB_OK;

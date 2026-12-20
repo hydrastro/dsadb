@@ -231,6 +231,31 @@ db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size
     return DB_OK;
 }
 
+/* v widened to type, as db_widen, and a DATE, TIMESTAMP or TIME to the
+ * type WITH TIME ZONE read in the session's zone. */
+db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset)
+{
+    if (db_has_zone(type) && db_zone_mixed(v->type, type))
+        return db_zone_from_local(db, v, db_session_minutes_for(db, v), offset, v);
+    db_widen(v, type);
+    return DB_OK;
+}
+
+/* A datetime as the kind of type, with or without a time zone, through
+ * the session's zone (as a cast goes); any other value as it is. */
+db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out)
+{
+    db_status_t status;
+    if (!db_zone_mixed(v->type, type)) {
+        *out = *v;
+        return DB_OK;
+    }
+    if (!db_has_zone(v->type)) return db_zone_from_local(db, v, db_session_minutes_for(db, v), offset, out);
+    status = db_zone_shift(db, v, db_session_minutes_at(db, v), offset, out);
+    if (status == DB_OK) *out = db_zone_local(out);
+    return status;
+}
+
 /* The same instant shown in another zone. */
 db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out)
 {
@@ -360,6 +385,34 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
         if (status != DB_OK) return status;
         if (!given) zone = named ? db_zone_minutes_for(db, named, &local) : db_session_minutes_for(db, &local);
         return db_zone_from_local(db, &local, zone, offset, out);
+    }
+    if (type == DB_TIMESTAMP || type == DB_TIME) {
+        /* A displacement or zone after a datetime WITHOUT TIME ZONE is
+         * read and ignored, as PostgreSQL does (now()'s text, bound to a
+         * TIMESTAMP parameter). */
+        size_t at, end;
+        int zone;
+        at = zone_name_start(str, size, type == DB_TIMESTAMP);
+        if (at < size) {
+            if (!db_zone_text(str + at, size - at, &zone) && !db_zone_find(db, str + at, size - at)) {
+                /* An area/location name not known; another word is text
+                 * that is no datetime. */
+                if (memchr(str + at, '/', size - at)) {
+                    char message[160];
+                    sprintf(message, "time zone \"%.*s\" not recognized", (int)(size - at < 100 ? size - at : 100),
+                            str + at);
+                    return db_fail_state(db, "22023", DB_RANGE, offset, message);
+                }
+                at = size;
+            }
+        } else {
+            at = zone_start(str, size, type == DB_TIMESTAMP);
+            if (at < size && !parse_zone(str + at, size - at, &zone)) at = size;
+        }
+        if (at < size) {
+            for (end = at; end > 0 && str[end - 1] == ' '; end--) {}
+            size = end;
+        }
     }
     memset(&v,0,sizeof(v));
     if (type != DB_TIME) {

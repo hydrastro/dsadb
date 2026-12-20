@@ -231,7 +231,8 @@ reader merges them in. WHERE bounds on the column (`<`, `<=`, `>`, `>=`,
 rows between them (`RANGE USING INDEX`); when the bounds are the whole
 WHERE the rows need no other test, and `count(*)` counts them. A range
 that holds much of the table scans it instead. A bound may be computed,
-as `CAST(? AS DATE)`, `? + 1` or `lower(?)`: it is worked out once per
+as `CAST(? AS DATE)`, `? + 1`, `lower(?)` or `now() - INTERVAL '1' DAY`
+(the clock is read once per execution): it is worked out once per
 execution, unless it changes from row to row (random(), uuid(), user
 functions), when the WHERE reads every row. `col IN (values)` reads each
 value's rows (`IN-LIST RANGE USING INDEX`), and `col LIKE pattern [ESCAPE

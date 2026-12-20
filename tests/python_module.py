@@ -172,7 +172,8 @@ def transactions(dsadb):
     db.execute("COMMIT")
     assert db.execute("SELECT * FROM a") == [(2,)]
     db.set_clock("2030-05-06 07:08:09")
-    assert db.execute("SELECT CURRENT_TIMESTAMP") == [("2030-05-06 07:08:09",)]
+    assert db.execute("SELECT CURRENT_TIMESTAMP, LOCALTIMESTAMP") == [("2030-05-06 07:08:09+00:00",
+                                                                     "2030-05-06 07:08:09")]
     db.set_clock(None)
     raises(dsadb, -6, db.set_clock, "not a time")
     db.close()

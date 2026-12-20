@@ -117,7 +117,8 @@ static db_status_t operand(db_stmt_t *s, db_set_t *node, db_set_t *child)
         memcpy(s->set_row, moved, node->width * sizeof(*moved));
     }
     for (i = 0; i < node->width; i++) {
-        db_widen(s->set_row + i, node->types[i]);
+        status = db_widen_zoned(s->db, s->set_row + i, node->types[i], 0);
+        if (status != DB_OK) return status;
         if (node->collations[i] && s->set_row[i].type == DB_TEXT)
             s->set_row[i].zone = (short)(DB_COLLATE_TAG | node->collations[i]);
     }

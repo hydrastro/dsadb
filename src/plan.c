@@ -648,7 +648,7 @@ static db_status_t system_time_bounds(db_stmt_t *s)
                 if (code[j].op == OP_COLUMN || code[j].op == OP_ROW_ID || code[j].op == OP_SUBQUERY)
                     return db_fail(s->db, DB_TYPE, code[j].offset, "FOR SYSTEM_TIME bounds cannot read rows");
             if (program->type != DB_NULL && program->type != DB_UNKNOWN && program->type != DB_DATE &&
-                program->type != DB_TIMESTAMP)
+                program->type != DB_TIMESTAMP && program->type != DB_TIMESTAMP_TZ)
                 return db_fail(s->db, DB_TYPE, d->system_bounds[i]->offset, "FOR SYSTEM_TIME bounds are timestamps");
             d->system_programs[i] = program;
         }
@@ -1903,12 +1903,13 @@ static int is_bound_value(const db_expr_t *expr)
 }
 
 /* No input column, aggregate, window or subquery: the value is fixed for
- * one execution of the statement. */
+ * one execution of the statement, as the clock is (read once, before). */
 static int constant_tree(const db_expr_t *expr, size_t depth)
 {
     const db_expr_t *arg;
     if (!expr || depth > 64) return 0;
-    if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE) return 1;
+    if (expr->op == OP_LITERAL || expr->op == OP_PARAM || expr->op == OP_OUTER || expr->op == OP_VARIABLE ||
+        expr->op == OP_CLOCK) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG || expr->op == OP_ADVISORY ||
         (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer))) return 0;
@@ -2143,6 +2144,9 @@ static db_status_t plan_comparison(db_stmt_t *s, db_join_t *join, db_expr_t *exp
     }
     if (column->index < join->start) { column = expr->right; key = expr->left; }
     if (key->index >= join->start || column->index < join->start) return DB_OK;
+    /* A datetime with a time zone beside one without compares through
+     * the session's zone; as a hash or probe key it would not. */
+    if (db_zone_mixed(key->value.type, column->value.type)) return DB_OK;
     status = db_join_add_key(s, join, key->index, column->index - join->start,
                              expr->op == OP_NOT_DISTINCT, DB_NONE, DB_NULL,
                              key->collation ? key->collation : column->collation);
@@ -3388,6 +3392,13 @@ static void plan_query_probes(db_stmt_t *s, db_expr_t *expr)
     if (column->op == OP_ROW_ID && column->index == 0) s->probe_row_id = 1;
     else if (column->op != OP_COLUMN || column->index != s->table->primary ||
              (s->table->disk && !db_disk_keys_ordered(s->table) && !db_disk_indexed(s->table))) return;
+    /* Keys of the other kind of datetime (with or without a time zone)
+     * would be looked up as stored: the WHERE compares them instead. */
+    if (db_zone_mixed(((db_column_t *)ds_vec_at(&s->table->columns, column->index))->type,
+                      ((db_column_t *)ds_vec_at(&query->value.u.query->table->columns, 0))->type)) {
+        s->probe_row_id = 0;
+        return;
+    }
     s->probe_query = query;
 }
 
@@ -3565,13 +3576,13 @@ static int reads_column(const db_stmt_t *s, const db_expr_t *e, size_t column, c
  * value fixed for one execution, BETWEEN, and equality (a prefix of a
  * longer index). The first of each side found is kept. */
 /* A range bound fixed for one execution though computed, as CAST(? AS
- * DATE) or ? + 1: no column, subquery, sequence, user function, or value
- * that changes from row to row. */
+ * DATE), ? + 1 or now() - INTERVAL '1' DAY: no column, subquery,
+ * sequence, user function, or value that changes from row to row. */
 static int computed_bound(const db_expr_t *expr, size_t depth)
 {
     const db_expr_t *arg;
     if (!expr || depth > 64) return 0;
-    if (is_bound_value(expr)) return 1;
+    if (is_bound_value(expr) || expr->op == OP_CLOCK) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
         expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG ||
@@ -6081,8 +6092,14 @@ db_status_t db_compile(db_stmt_t *s)
             s->series->program[i]=program;
         }
         if (s->series->type == DB_INTEGER &&
-            (s->series->program[0]->type == DB_DATE || s->series->program[0]->type == DB_TIMESTAMP)) {
-            s->series->type = (db_type_t)s->series->program[0]->type;
+            (s->series->program[0]->type == DB_DATE || s->series->program[0]->type == DB_TIMESTAMP ||
+             s->series->program[0]->type == DB_TIMESTAMP_TZ)) {
+            int type;
+            /* A TIMESTAMP WITH TIME ZONE at either end makes the series one. */
+            type = s->series->program[0]->type;
+            if (s->series->program[1] && db_zone_mixed(type, s->series->program[1]->type))
+                type = DB_TIMESTAMP_TZ;
+            s->series->type = (db_type_t)type;
             ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = s->series->type;
             s->series->temporal = 1;
         }
