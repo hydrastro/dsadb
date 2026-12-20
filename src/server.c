@@ -2196,6 +2196,21 @@ static int must_wait(server_t *s, client_t *c)
     return 1;
 }
 
+/* A COMMIT whose foreign key checks waited and gave up (a deadlock, a
+ * lock timeout, a cancel) fails as PostgreSQL's does: the transaction
+ * rolls back. */
+static void commit_abandoned(server_t *s, db_stmt_t *stmt)
+{
+    const char *tag;
+    db_stmt_t *end;
+    tag = db_command_tag(stmt);
+    if (!db_in_transaction(s->db) || !tag || (strcmp(tag, "COMMIT") && strcmp(tag, "PREPARE TRANSACTION")))
+        return;
+    if (db_prepare(s->db, "ROLLBACK", &end) != DB_OK) return;
+    (void)db_execute(end);
+    db_finalize(end);
+}
+
 static int suspended_portal(client_t *c)
 {
     portal_t *p;
@@ -2811,6 +2826,7 @@ again:
             db_reset(stmt);
             if (wait > 0) return -1;
             if (wait < 0) {
+                commit_abandoned(s, stmt);
                 statement_failed(s, c);
                 settle_owner(s, c);
                 return 0;
@@ -2829,9 +2845,13 @@ again:
             goto again;
         }
         wait = status == DB_BUSY && resumable ? must_wait(s, c) : 0;
-        db_finalize(stmt);
-        if (wait > 0) return -1;
+        if (wait > 0) {
+            db_finalize(stmt);
+            return -1;
+        }
         if (!wait) send_db_error(s, c, sql);
+        if (status == DB_BUSY) commit_abandoned(s, stmt);
+        db_finalize(stmt);
         statement_failed(s, c);
         settle_owner(s, c);
         return 0;
@@ -3430,6 +3450,7 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
             return 0;
         }
         if (wait < 0) {
+            commit_abandoned(s, p->stmt);
             statement_failed(s, c);
             c->skipping = 1;
             p->done = 1;
@@ -3453,6 +3474,7 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
     }
     if (status != DB_OK) {
         send_db_error(s, c, sql);
+        if (status == DB_BUSY) commit_abandoned(s, p->stmt);
         statement_failed(s, c);
         c->skipping = 1;
         p->done = 1;

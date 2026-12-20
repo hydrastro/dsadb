@@ -423,8 +423,48 @@ db_status_t db_resolve_references(db_t *db)
  * transaction. Referential actions never wait. */
 int db_foreign_key_deferred(const db_t *db, const db_foreign_key_t *fk)
 {
+    int deferred;
     if (!fk->deferrable || !db->transaction) return 0;
-    return fk->mode_serial == db->transaction_serial ? fk->mode_deferred : fk->initially_deferred;
+    return db_constraint_mode(db, fk, &deferred) ? deferred : fk->initially_deferred;
+}
+
+/* The mode the open transaction's latest SET CONSTRAINTS naming the
+ * constraint, or ALL, gave it: 0 when none did. The modes belong to the
+ * transaction (they park with it, session.c), and ROLLBACK TO a
+ * savepoint takes back those set after it, as PostgreSQL's do. */
+int db_constraint_mode(const db_t *db, const void *constraint, int *deferred)
+{
+    size_t i;
+    for (i = ds_vec_size((ds_vec_t *)&db->constraint_modes); i-- > 0;) {
+        const db_constraint_mode_t *m;
+        m = (const db_constraint_mode_t *)ds_vec_at((ds_vec_t *)&db->constraint_modes, i);
+        if (!m->constraint || m->constraint == constraint) {
+            *deferred = m->deferred;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A transaction begins or ends: no SET CONSTRAINTS. */
+void db_constraint_modes_end(db_t *db)
+{
+    ds_vec_clear(&db->constraint_modes);
+}
+
+static db_status_t set_mode(db_t *db, const void *constraint, int deferred)
+{
+    db_constraint_mode_t m;
+    m.constraint = constraint;
+    m.deferred = deferred;
+    if (!constraint) {
+        /* ALL: what was set since the last savepoint no longer counts. */
+        size_t keep;
+        keep = ds_vec_size(&db->savepoints) ?
+               ((db_savepoint_t *)ds_vec_at(&db->savepoints, ds_vec_size(&db->savepoints) - 1))->mode_count : 0;
+        if (keep < ds_vec_size(&db->constraint_modes)) ds_vec_resize(&db->constraint_modes, keep, NULL);
+    }
+    return ds_vec_push(&db->constraint_modes, &m) == DS_OK ? DB_OK : db_alloc_error(db);
 }
 
 /* ---- keys ------------------------------------------------------------------ */
@@ -479,6 +519,15 @@ static int same_key(const db_foreign_key_t *fk, const db_value_t *a, const db_va
     return 1;
 }
 
+/* Does one of t's constraints reference periods of time (T181)? */
+int db_temporal_child(const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->foreign_keys); i++)
+        if (fk_at(t, i)->temporal) return 1;
+    return 0;
+}
+
 static db_status_t child_violation(db_t *db, const db_foreign_key_t *fk)
 {
     char message[160];
@@ -499,7 +548,30 @@ static db_status_t parent_violation(db_t *db, const db_foreign_key_t *fk, const 
 typedef struct check_scope {
     int deferred;
     const db_foreign_key_t *only;
+    /* Parent rows locked FOR KEY SHARE (db_key_share): 0 none (a check
+     * of a transaction back from parked), 1 waits for another's
+     * conflicting lock, 2 also keeps the lock; the row locked last. */
+    int lock;
+    const db_table_t *last_table;
+    size_t last_position;
 } check_scope_t;
+
+/* How a check pass locks: nothing without sessions (nothing parks);
+ * kept while the open transaction may park, for one that goes on. */
+static int lock_level(db_t *db, int goes_on)
+{
+    if (!db->session_serial) return 0;
+    return goes_on && db->transaction && db_txn_parkable(db) ? 2 : 1;
+}
+
+static void scope_init(check_scope_t *scope, int deferred, const db_foreign_key_t *only, int lock)
+{
+    scope->deferred = deferred;
+    scope->only = only;
+    scope->lock = lock;
+    scope->last_table = NULL;
+    scope->last_position = 0;
+}
 
 static int in_scope(const db_t *db, const check_scope_t *scope, const db_foreign_key_t *fk)
 {
@@ -511,14 +583,24 @@ static void tag_parent_keys(const db_foreign_key_t *fk, db_value_t *key);
 
 /* Keep snapshot visibility, but never accept a parent that disappeared
  * or no longer has this key. An unrelated change to its payload is fine.
- * A replacement in a different slot requires a transaction retry. */
-static db_status_t check_parent(db_t *db, const db_foreign_key_t *fk, db_value_t *key)
+ * A replacement in a different slot requires a transaction retry. The
+ * parent row is locked FOR KEY SHARE, as PostgreSQL's check does: it
+ * waits for a parked transaction that deleted the row or changed its key,
+ * and a later deletion waits for this transaction. */
+static db_status_t check_parent(db_t *db, const db_foreign_key_t *fk, db_value_t *key, check_scope_t *scope)
 {
     const size_t *pos;
     const db_edit_t *edit;
     db_value_t latest[DB_MAX_COLUMNS];
     pos = parent_slot(fk, key);
     if (!pos) return child_violation(db, fk);
+    if (scope->lock && (scope->last_table != fk->parent || scope->last_position != *pos)) {
+        db_status_t status;
+        status = db_key_share(db, fk->parent, *pos, scope->lock == 2);
+        if (status != DB_OK) return status;
+        scope->last_table = fk->parent;
+        scope->last_position = *pos;
+    }
     if (!db->hidden) return DB_OK;
     edit = db_snapshot_last_edit(db, fk->parent, *pos);
     if (!edit) return DB_OK;
@@ -707,7 +789,7 @@ static db_status_t check_period_asks(db_t *db, ds_vec_t *asks)
 /* A new or changed child row must have its parent. Rows that an action
  * set to a default value are checked here too, so every changed row is.
  * A temporal key's rows join `asks`, checked together afterwards. */
-static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, const check_scope_t *scope,
+static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *row, check_scope_t *scope,
                                    ds_vec_t *asks)
 {
     db_foreign_key_t *fk;
@@ -731,7 +813,7 @@ static db_status_t check_child_row(db_t *db, db_table_t *t, const db_value_t *ro
             if (ds_vec_push(asks, &ask) != DS_OK) return db_alloc_error(db);
         } else if (state) {
             db_status_t status;
-            status = check_parent(db, fk, key);
+            status = check_parent(db, fk, key, scope);
             if (status != DB_OK) return status;
         }
     }
@@ -847,6 +929,7 @@ typedef struct fk_ref {
 typedef struct rules_cache {
     ds_vec_t tables;               /* db_table_t * */
     ds_vec_t rules;                /* db_stmt_t * */
+    int lock;                      /* As check_scope_t's: a referencing row's wait. */
 } rules_cache_t;
 
 static void quote_name(char *out, const char *name)
@@ -1042,35 +1125,75 @@ static db_status_t child_candidates(db_t *db, db_table_t *child, const db_foreig
     return DB_OK;
 }
 
+static unsigned long pointer_hash(const void *key, void *user)
+{
+    unsigned long h;
+    (void)user;
+    h = (unsigned long)(size_t)*(const void *const *)key * 0x9E3779B1UL;
+    h ^= h >> 15;
+    return (h * 0x2C1B3C6DUL) & 0xFFFFFFFFUL;
+}
+
+static bool pointer_equal(const void *a, const void *b, void *user)
+{
+    (void)user;
+    return *(const void *const *)a == *(const void *const *)b;
+}
+
 /* A parent-side action cannot silently miss a newly referencing row or
  * cascade into a version this snapshot cannot see. Match after-images
- * against the very same map as the action. An intermediate matching
- * version can conservatively cause a retry. Retained rows are pinned. */
-static db_status_t check_new_children(db_t *db, const db_table_t *child,
-                                      const db_foreign_key_t *fk, const db_map_t *removed)
+ * against the very same map as the action. The commits are read newest
+ * first: a version a later change replaced (an intermediate one) is not
+ * there any more, and does not count, as PostgreSQL's check of the latest
+ * rows would not see it. A row that references a removed key fails NO
+ * ACTION and RESTRICT as a violation (PostgreSQL's check finds it among
+ * the latest rows), and an action that would change it with 40001.
+ * Retained rows are pinned. */
+static db_status_t check_new_children(db_t *db, const db_table_t *child, const db_foreign_key_t *fk,
+                                      const db_map_t *removed, int action)
 {
     const ds_vec_t *journal;
     db_value_t key[DB_MAX_COLUMNS];
+    db_map_t replaced;
     size_t i, j, k;
-    for (i = 0; (journal = db_snapshot_journal(db, i)) != NULL; i++)
-        for (j = 0; j < ds_vec_size((ds_vec_t *)journal); j++) {
+    db_status_t status;
+    if (db_map_init_spec(&replaced, DB_MAP_SPEC(DB_MAP_SWISS, 0, 0, 0), sizeof(const void *), 0, pointer_hash,
+                         pointer_equal, NULL, &db->context) != DS_OK)
+        return db_alloc_error(db);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && (journal = db_snapshot_journal(db, i)) != NULL; i++)
+        for (j = ds_vec_size((ds_vec_t *)journal); status == DB_OK && j-- > 0;) {
             const db_change_t *entry;
             entry = (const db_change_t *)ds_vec_at((ds_vec_t *)journal, j);
-            if (entry->table != child || entry->kind == ST_DELETE) continue;
-            for (k = 0; k < ds_vec_size((ds_vec_t *)&entry->items); k++) {
+            if (entry->table != child) continue;
+            for (k = 0; status == DB_OK && entry->kind != ST_DELETE && k < ds_vec_size((ds_vec_t *)&entry->items);
+                 k++) {
                 const db_value_t *row;
                 const void *item;
-                if (DB_INTERRUPTED(db)) return DB_CANCELLED;
+                if (DB_INTERRUPTED(db)) {
+                    status = DB_CANCELLED;
+                    break;
+                }
                 item = ds_vec_at((ds_vec_t *)&entry->items, k);
                 row = entry->kind == ST_INSERT ? *(db_value_t *const *)item : ((const db_edit_t *)item)->after;
-                if (!row || row_key(fk, row, 1, key) <= 0) continue;
+                if (!row || db_map_contains(&replaced, &row) || row_key(fk, row, 1, key) <= 0) continue;
                 tag_parent_keys(fk, key);
-                if (db_map_contains(removed, key))
-                    return db_fail_state(db, "40001", DB_CONSTRAINT, 0,
-                                         "could not serialize foreign key action: child changed after snapshot");
+                if (!db_map_contains(removed, key)) continue;
+                if (action == REF_NO_ACTION || action == REF_RESTRICT) status = parent_violation(db, fk, child);
+                else
+                    status = db_fail_state(db, "40001", DB_CONSTRAINT, 0,
+                                           "could not serialize foreign key action: child changed after snapshot");
+            }
+            /* The versions this change replaced: older ones, read later. */
+            for (k = 0; status == DB_OK && entry->kind != ST_INSERT && k < ds_vec_size((ds_vec_t *)&entry->items);
+                 k++) {
+                const db_value_t *before;
+                before = ((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, k))->before;
+                if (before && db_map_insert(&replaced, &before, NULL) == DS_ERR_ALLOC) status = db_alloc_error(db);
             }
         }
-    return DB_OK;
+    db_map_destroy(&replaced);
+    return status;
 }
 
 /* Find the child rows that reference one of `count` removed parent keys
@@ -1113,7 +1236,7 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
         }
     }
     if (db->hidden) {
-        status = check_new_children(db, child, fk, &removed);
+        status = check_new_children(db, child, fk, &removed, action);
         if (status != DB_OK) {
             db_map_destroy(&removed);
             ds_vec_destroy(&asked);
@@ -1154,7 +1277,16 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
             if (kept && ds_vec_push(&asked, &kept) != DS_OK) status = db_alloc_error(db);
             continue;
         }
-        if (action == REF_NO_ACTION || action == REF_RESTRICT) { status = parent_violation(db, fk, child); break; }
+        if (action == REF_NO_ACTION || action == REF_RESTRICT) {
+            /* A row another transaction is deleting, or moving to another
+             * key, may yet go: wait for it, as PostgreSQL's check does. */
+            if (cache->lock) {
+                status = db_key_share(db, child, pos, 0);
+                if (status != DB_OK) break;
+            }
+            status = parent_violation(db, fk, child);
+            break;
+        }
         /* The row changes: the slot's own, back in memory (evict.c). */
         status = db_row_load(db, child, slot, &before);
         if (status != DB_OK) break;
@@ -1203,8 +1335,20 @@ static int same_period(const db_table_t *t, const db_edit_t *edit)
  * final pass (NO ACTION) a key that the parent holds again is not gone.
  * A temporal key's parent also loses time when a period shrinks: its
  * children are checked again against what remains. */
+static db_status_t parent_changes_as(db_t *db, const fk_ref_t *ref, size_t start, size_t end, int deleting,
+                                     int final, rules_cache_t *cache, int action);
+
 static db_status_t parent_changes(db_t *db, const fk_ref_t *ref, size_t start, size_t end, int deleting,
                                   int final, rules_cache_t *cache)
+{
+    return parent_changes_as(db, ref, start, end, deleting, final, cache,
+                             deleting ? ref->fk->on_delete : ref->fk->on_update);
+}
+
+/* action: what to do with the children of the keys gone, REF_NO_ACTION
+ * to find that there are none. */
+static db_status_t parent_changes_as(db_t *db, const fk_ref_t *ref, size_t start, size_t end, int deleting,
+                                     int final, rules_cache_t *cache, int action)
 {
     db_foreign_key_t *fk;
     db_change_t *entry;
@@ -1240,8 +1384,7 @@ static db_status_t parent_changes(db_t *db, const fk_ref_t *ref, size_t start, s
             count++;
         }
     }
-    status = count ? act_on_child(db, ref->child, fk, keys, count, deleting,
-                                  deleting ? fk->on_delete : fk->on_update, cache) : DB_OK;
+    status = count ? act_on_child(db, ref->child, fk, keys, count, deleting, action, cache) : DB_OK;
     db_free(db, keys);
     return status;
 }
@@ -1263,14 +1406,14 @@ static db_status_t gather(db_t *db, ds_vec_t *refs)
     return DB_OK;
 }
 
-static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cache_t *cache,
-                                const check_scope_t *scope)
+/* Every row the journal entries from mark inserted or changed in a child
+ * table has its parent (in scope). */
+static db_status_t child_checks(db_t *db, size_t mark, check_scope_t *scope)
 {
     db_change_t *entry;
     db_edit_t *edit;
     db_row_slot_t *slot;
     db_table_t *t;
-    fk_ref_t *ref;
     ds_vec_t asks;
     size_t i, j, end;
     db_status_t status;
@@ -1297,6 +1440,17 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
     }
     if (status == DB_OK) status = check_period_asks(db, &asks);
     ds_vec_destroy(&asks);
+    return status;
+}
+
+static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cache_t *cache,
+                                check_scope_t *scope)
+{
+    fk_ref_t *ref;
+    size_t i, end;
+    db_status_t status;
+    end = ds_vec_size(&db->journal);
+    status = child_checks(db, mark, scope);
     for (i = 0; status == DB_OK && i < ds_vec_size(refs); i++) {
         ref = (fk_ref_t *)ds_vec_at(refs, i);
         if (!in_scope(db, scope, ref->fk)) continue;
@@ -1304,6 +1458,43 @@ static db_status_t final_checks(db_t *db, ds_vec_t *refs, size_t mark, rules_cac
         if (status == DB_OK && ref->fk->on_update == REF_NO_ACTION)
             status = parent_changes(db, ref, mark, end, 0, 1, cache);
     }
+    return status;
+}
+
+/* A READ COMMITTED transaction back from parked (concurrency.c): its
+ * changes are in the tables again beside what others committed while it
+ * waited, and its immediate foreign keys must still hold. Each row it
+ * inserted or changed has its parent, and no row references a parent key
+ * it took away, whatever that key's action (an action ran over the
+ * children there were then, not over those committed since). A failure
+ * (DB_CONSTRAINT) dooms the transaction. */
+db_status_t db_references_hold(db_t *db)
+{
+    ds_vec_t refs;
+    rules_cache_t cache;
+    check_scope_t scope;
+    fk_ref_t *ref;
+    size_t i, end;
+    db_status_t status;
+    if (!db->foreign_keys) return DB_OK;
+    ds_vec_init(&refs, sizeof(fk_ref_t), &db->context);
+    ds_vec_init(&cache.tables, sizeof(db_table_t *), &db->context);
+    ds_vec_init(&cache.rules, sizeof(db_stmt_t *), &db->context);
+    cache.lock = 0;
+    scope_init(&scope, 0, NULL, 0);
+    end = ds_vec_size(&db->journal);
+    status = gather(db, &refs);
+    if (status == DB_OK) status = child_checks(db, 0, &scope);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&refs); i++) {
+        ref = (fk_ref_t *)ds_vec_at(&refs, i);
+        if (!in_scope(db, &scope, ref->fk)) continue;
+        status = parent_changes_as(db, ref, 0, end, 1, 1, &cache, REF_NO_ACTION);
+        if (status == DB_OK) status = parent_changes_as(db, ref, 0, end, 0, 1, &cache, REF_NO_ACTION);
+    }
+    for (i = 0; i < ds_vec_size(&cache.rules); i++) db_finalize(*(db_stmt_t **)ds_vec_at(&cache.rules, i));
+    ds_vec_destroy(&cache.tables);
+    ds_vec_destroy(&cache.rules);
+    ds_vec_destroy(&refs);
     return status;
 }
 
@@ -1327,8 +1518,9 @@ db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only)
         ref = (fk_ref_t *)ds_vec_at(&refs, i);
         if (only ? ref->fk == only : db_foreign_key_deferred(db, ref->fk)) any = 1;
     }
-    scope.deferred = 1;
-    scope.only = only;
+    /* SET CONSTRAINTS ... IMMEDIATE goes on; COMMIT ends the locks. */
+    scope_init(&scope, 1, only, lock_level(db, only != NULL));
+    cache.lock = scope.lock;
     if (status == DB_OK && any) status = final_checks(db, &refs, 0, &cache, &scope);
     for (i = 0; i < ds_vec_size(&cache.rules); i++) db_finalize(*(db_stmt_t **)ds_vec_at(&cache.rules, i));
     ds_vec_destroy(&cache.tables);
@@ -1397,9 +1589,9 @@ db_status_t db_set_constraints(db_stmt_t *s)
                     if (!db_foreign_key_deferred(db, fk)) continue;
                     status = db_check_deferred(db, fk);
                     if (status != DB_OK) return status;
-                } else {
-                    fk->mode_serial = db->transaction_serial;
-                    fk->mode_deferred = s->constraints_deferred;
+                } else if (ds_vec_size(&s->check_defs)) {
+                    status = set_mode(db, fk, s->constraints_deferred);
+                    if (status != DB_OK) return status;
                 }
             }
             if (!db_is_assertion(t) || !assertion_deferrable(t)) continue;
@@ -1409,13 +1601,14 @@ db_status_t db_set_constraints(db_stmt_t *s)
             if (pass == 0) {
                 status = db_check_assertions(db, 0, 1, t);
                 if (status != DB_OK) return status;
-            } else {
-                t->mode_serial = db->transaction_serial;
-                t->mode_deferred = s->constraints_deferred;
+            } else if (ds_vec_size(&s->check_defs)) {
+                status = set_mode(db, t, s->constraints_deferred);
+                if (status != DB_OK) return status;
             }
         }
     }
-    return DB_OK;
+    /* ALL: one mode for every constraint, those made later too. */
+    return ds_vec_size(&s->check_defs) ? DB_OK : set_mode(db, NULL, s->constraints_deferred);
 }
 
 db_status_t db_enforce_references(db_t *db, size_t mark)
@@ -1425,9 +1618,17 @@ db_status_t db_enforce_references(db_t *db, size_t mark)
     fk_ref_t *ref;
     size_t start, end, i;
     db_status_t status;
+    /* The rows the statement wrote are locked before its constraints
+     * are checked, as PostgreSQL's row locks come before its foreign key
+     * triggers: a row another transaction holds waits first. */
+    if (db->parked && db->transaction && db->execute_depth <= 1) {
+        status = db_txn_conflicts(db, mark);
+        if (status != DB_OK) return status;
+    }
     ds_vec_init(&refs, sizeof(fk_ref_t), &db->context);
     ds_vec_init(&cache.tables, sizeof(db_table_t *), &db->context);
     ds_vec_init(&cache.rules, sizeof(db_stmt_t *), &db->context);
+    cache.lock = lock_level(db, 1);
     status = gather(db, &refs);
     /* Phase one: actions and RESTRICT, a generation of entries at a time. */
     for (start = mark; status == DB_OK && start < ds_vec_size(&db->journal); start = end) {
@@ -1446,8 +1647,7 @@ db_status_t db_enforce_references(db_t *db, size_t mark)
     /* Phase two: what must hold once the statement and its actions are done. */
     if (status == DB_OK) {
         check_scope_t scope;
-        scope.deferred = 0;
-        scope.only = NULL;
+        scope_init(&scope, 0, NULL, cache.lock);
         status = final_checks(db, &refs, mark, &cache, &scope);
     }
     for (i = 0; i < ds_vec_size(&cache.rules); i++) db_finalize(*(db_stmt_t **)ds_vec_at(&cache.rules, i));

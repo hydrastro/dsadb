@@ -126,6 +126,7 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     if (db->buffer_pool_size > chosen.memory_limit / 2) db->buffer_pool_size = chosen.memory_limit / 2;
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
+    ds_vec_init(&db->constraint_modes, sizeof(db_constraint_mode_t), &db->context);
     ds_vec_init(&db->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&db->mdx_objects, sizeof(db_mdx_object_t), &db->context);
     ds_vec_init(&db->cursors, sizeof(db_cursor_t *), &db->context);
@@ -333,6 +334,7 @@ db_status_t db_close(db_t *db)
     db_free(db, db->heap_directory);
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->marks);
+    ds_vec_destroy(&db->constraint_modes);
     while (ds_vec_size(&db->prepared)) {
         db_prepared_t entry;
         ds_vec_pop(&db->prepared, &entry);
@@ -6723,6 +6725,7 @@ static int begin_implicit(db_t *db)
     if (db->transaction) return 0;
     db->transaction = 1;
     db->txn_stamp = ++db->transaction_serial;
+    db_constraint_modes_end(db);
     db->pinned = db->doomed = 0;
     return 1;
 }

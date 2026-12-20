@@ -437,6 +437,30 @@ int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_
     return 0;
 }
 
+static int same_cell(const db_value_t *a, const db_value_t *b)
+{
+    if ((a->type == DB_NULL) != (b->type == DB_NULL)) return 0;
+    return a->type == DB_NULL || !db_compare_values(a, b);
+}
+
+/* Does a row's new version keep every key of its old one, the primary
+ * key's and each UNIQUE key's columns? PostgreSQL's test for an UPDATE
+ * that locks FOR NO KEY UPDATE rather than FOR UPDATE: what a foreign
+ * key's FOR KEY SHARE does not wait for. */
+int db_unique_keys_kept(const db_table_t *t, const db_value_t *before, const db_value_t *after)
+{
+    const db_unique_t *u;
+    size_t i, j;
+    if (!before || !after) return 0;
+    if (t->primary != DB_NONE && !same_cell(&before[t->primary], &after[t->primary])) return 0;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        for (j = 0; j < u->count; j++)
+            if (!same_cell(&before[u->columns[j]], &after[u->columns[j]])) return 0;
+    }
+    return 1;
+}
+
 /* The hashes of a row's keys (its primary key's, then each UNIQUE key's
  * that has no NULL), each mixed with its key's place: rows with a key in
  * common share a hash (concurrency.c's key holds look them up so). At

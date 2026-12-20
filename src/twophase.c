@@ -491,6 +491,8 @@ db_status_t db_prepare_transaction(db_stmt_t *stmt)
                              "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY");
     /* What COMMIT checks; a failure rolls the transaction back. */
     status = db_check_deferred(db, NULL);
+    /* A check that waits for another transaction: PREPARE runs again. */
+    if (status == DB_BUSY) return status;
     if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
     if (status == DB_OK && db->ssi) status = db_ssi_precommit(db);
     if (status == DB_OK && db->hidden) status = db_snapshot_rebase(db);

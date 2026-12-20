@@ -650,9 +650,15 @@ typedef struct db_foreign_key {
     int deferrable, initially_deferred;
     int temporal;                  /* PERIOD: the child's period lies within its parents' (T181). */
     int separate_wal;              /* ALTER added it after the table's CREATE. */
-    unsigned long mode_serial;     /* SET CONSTRAINTS in transaction number mode_serial: */
-    int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
 } db_foreign_key_t;
+
+/* SET CONSTRAINTS in the open transaction (reference.c): a constraint (a
+ * foreign key, or an assertion's table), or NULL for ALL, set DEFERRED
+ * (1) or IMMEDIATE (0). The latest that names a constraint decides. */
+typedef struct db_constraint_mode {
+    const void *constraint;
+    int deferred;
+} db_constraint_mode_t;
 
 /* An INTEGER primary key's row positions (keymap.c): runs of keys in
  * order, read by subtraction, and a map for the rest. */
@@ -757,8 +763,6 @@ typedef struct db_table {
     char *enum_labels;             /* An enumerated domain's labels (db_enum_labels), once read. */
     int enum_read;
     unsigned long version;         /* Changes when the column layout changes. */
-    unsigned long mode_serial;     /* An assertion: SET CONSTRAINTS in transaction mode_serial: */
-    int mode_deferred;             /* ... DEFERRED (1) or IMMEDIATE (0). */
     ds_vec_t uniques;              /* db_unique_t *, stable addresses for the hasher. */
     db_sequence_t *sequence;       /* A standalone sequence: no columns or rows. */
     db_sequence_t *identity;       /* The identity column's generator, if any. */
@@ -1932,6 +1936,7 @@ typedef struct db_savepoint {
     size_t change_count;
     size_t mark_count;             /* The row locks taken before it (concurrency.c). */
     unsigned long advisory_serial; /* The advisory lock changes before it (advisory.c). */
+    size_t mode_count;             /* The SET CONSTRAINTS before it (reference.c). */
 } db_savepoint_t;
 enum { DELTA_NONE, DELTA_OLD, DELTA_NEW, DELTA_FINAL };
 enum {
@@ -2065,6 +2070,8 @@ struct db {
      * running transaction's rows (row_mark_t), and the parked transactions'
      * by row: row_marks maps a row to its first holder in mark_pool. */
     ds_vec_t marks;
+    /* The open transaction's SET CONSTRAINTS (db_constraint_mode_t). */
+    ds_vec_t constraint_modes;
     /* pg_stat_activity's rows, from a server (db_set_activity_source), and
      * the pg_cancel_backend and pg_terminate_backend requests it carries
      * out (pid, terminate). */
@@ -3421,7 +3428,11 @@ int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u);
 int db_references_involved(db_t *db, const db_table_t *t);
 db_status_t db_enforce_references(db_t *db, size_t mark);
 int db_foreign_key_deferred(const db_t *db, const db_foreign_key_t *fk);
+int db_constraint_mode(const db_t *db, const void *constraint, int *deferred);
+void db_constraint_modes_end(db_t *db);
 db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only);
+db_status_t db_references_hold(db_t *db);
+int db_temporal_child(const db_table_t *t);
 db_status_t db_set_constraints(db_stmt_t *s);
 int db_referenced_by_other(db_t *db, const db_table_t *t);
 int db_column_referenced(db_t *db, const db_table_t *t, size_t column);
@@ -3579,7 +3590,7 @@ long db_setting_global(const db_t *db, int which);
 /* concurrency.c */
 int db_txn_parkable(db_t *db);
 db_status_t db_txn_park(db_t *db, const void *owner);
-db_status_t db_txn_unpark(db_t *db, const void *owner);
+db_status_t db_txn_unpark(db_t *db, const void *owner, int recheck);
 void db_txn_committed(db_t *db);
 ds_vec_t *db_session_journal(db_session_t *s);
 void db_session_doom(db_t *db, db_session_t *s, int reason);
@@ -3591,6 +3602,7 @@ int db_txn_concurrent(const db_stmt_t *stmt);
 const void *db_txn_any_parked(db_t *db);
 void db_txn_close(db_t *db);
 int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_t *b);
+int db_unique_keys_kept(const db_table_t *t, const db_value_t *before, const db_value_t *after);
 size_t db_unique_key_hashes(const db_table_t *t, const db_value_t *row, unsigned long *out, size_t room);
 #define DB_MEMORY_RESERVE 262144UL
 size_t db_memory_room(const db_t *db);
@@ -4554,6 +4566,7 @@ int db_session_minutes_for(db_t *db, const db_value_t *local);
 /* Row locks (concurrency.c). */
 const void *db_row_holder(db_t *db, const db_table_t *t, size_t position, int mode);
 db_status_t db_row_lock(db_t *db, const db_table_t *t, size_t position, int mode, int wait, int *skipped);
+db_status_t db_key_share(db_t *db, const db_table_t *t, size_t position, int keep);
 void db_marks_truncate(db_t *db, size_t count);
 void db_marks_forget(db_t *db, const void *owner, ds_vec_t *marks);
 /* Serializable snapshot isolation (ssi.c). */

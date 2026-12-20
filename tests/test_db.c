@@ -5954,7 +5954,10 @@ static void test_snapshot_reference_faults(void)
             calls = fault.calls;
             fault.fail_at = 0;
             CHECK(status == DB_NOMEM || status == DB_CONSTRAINT);
-            if (status == DB_CONSTRAINT) CHECK(!strcmp(db_last_error(db)->sqlstate, "40001"));
+            /* A child committed after the snapshot still references the
+             * key: a violation, as PostgreSQL reports it. */
+            if (status == DB_CONSTRAINT)
+                CHECK(!strcmp(db_last_error(db)->sqlstate, mode == 1 ? "23503" : "40001"));
             (void)run_status(db, "ROLLBACK");
             CHECK(db_session_use(db, NULL) == DB_OK);
             CHECK(db_session_free(db, a) == DB_OK && db_session_free(db, b) == DB_OK);

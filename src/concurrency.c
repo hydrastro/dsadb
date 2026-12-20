@@ -17,13 +17,25 @@
  * changes are dropped and it can only roll back (40001).
  *
  * Only plain row changes park: a transaction that changed the schema, a
- * table that foreign keys or WITHOUT OVERLAPS keys involve, a database
- * with assertions, more than DB_PARK_ROWS rows, an open cursor, or a
- * SERIALIZABLE transaction under serializable_isolation = exclusive keeps
- * the database until it ends (it is pinned). REPEATABLE READ and
- * SERIALIZABLE otherwise park on a snapshot (below, and ssi.c). While transactions are parked, statements that
- * change the schema wait for them, and a statement outside a transaction
- * that writes runs in one of its own, so it can be checked and undone.
+ * table that WITHOUT OVERLAPS keys or temporal foreign keys involve, a
+ * database with assertions, more than DB_PARK_ROWS rows, an open cursor,
+ * or a SERIALIZABLE transaction under serializable_isolation = exclusive
+ * keeps the database until it ends (it is pinned). REPEATABLE READ and
+ * SERIALIZABLE otherwise park on a snapshot (below, and ssi.c). While
+ * transactions are parked, statements that change the schema wait for
+ * them, and a statement outside a transaction that writes runs in one of
+ * its own, so it can be checked and undone.
+ *
+ * Foreign keys hold as PostgreSQL's do between transactions: a check that
+ * a row's parent exists locks the parent FOR KEY SHARE (db_key_share),
+ * so it waits for a parked transaction that deleted the parent or changed
+ * its key, and the pessimistic scheduler keeps the lock: deleting the
+ * parent, or changing its key, then waits for the checking transaction.
+ * A parent's removal that finds a referencing row another transaction is
+ * deleting waits for it too, before it fails. A transaction coming back
+ * after others committed checks its immediate foreign keys again, and one
+ * that no longer holds dooms it (40001): the net under the optimistic
+ * scheduler, whose writers keep no locks.
  *
  * The scheduler (concurrency_control) decides which rows a parking
  * transaction locks: pessimistic locks them all and holds the keys of its
@@ -210,7 +222,7 @@ int db_txn_parkable(db_t *db)
         t = entry->table;
         if (!t || t->disk || t->detached || entry->unjournaled || t->info || t->view_text) return 0;
         if (entry->kind == ST_INSERT && ds_vec_size((ds_vec_t *)&entry->items) != entry_rows(entry)) return 0;
-        if (db_references_involved(db, t) || db_has_overlaps((db_table_t *)t)) return 0;
+        if (db_has_overlaps((db_table_t *)t) || db_temporal_child(t)) return 0;
         /* A ledger table's rows join it in commit order (ledger.c). */
         if (db_is_ledger(db, (db_table_t *)t)) return 0;
         rows += entry_rows(entry);
@@ -480,7 +492,7 @@ static int still_current(db_t *db, const db_change_t *entry)
     return 1;
 }
 
-db_status_t db_txn_unpark(db_t *db, const void *owner)
+db_status_t db_txn_unpark(db_t *db, const void *owner, int recheck)
 {
     size_t i, n;
     db_status_t status;
@@ -499,6 +511,12 @@ db_status_t db_txn_unpark(db_t *db, const void *owner)
             break;
         }
         status = show_entry(db, entry);
+    }
+    /* Others committed meanwhile: the foreign keys must still hold. */
+    if (status == DB_OK && recheck && db->foreign_keys) {
+        status = db_references_hold(db);
+        if (status == DB_OK) return DB_OK;
+        i = n + 1;
     }
     if (status == DB_OK) return DB_OK;
     /* Entry i - 1 left itself hidden; those before it go again. */
@@ -704,8 +722,9 @@ static const void *key_holder(db_t *db, const db_table_t *t, const db_value_t *r
  * (DB_BUSY, as a write does: the server runs the statement again once
  * the holder ends), fails at once with NOWAIT (55P03), or with SKIP
  * LOCKED leaves the row out. An UPDATE or DELETE meets them as FOR NO KEY
- * UPDATE (an UPDATE that keeps the primary key) or FOR UPDATE. Under a
- * snapshot, locking a row a later commit changed fails with 40001. */
+ * UPDATE (an UPDATE that keeps the row's primary and UNIQUE keys) or FOR
+ * UPDATE. Under a snapshot, locking a row a later commit changed fails
+ * with 40001. */
 
 typedef struct mark_holder {
     const void *owner;
@@ -911,6 +930,97 @@ db_status_t db_row_lock(db_t *db, const db_table_t *t, size_t position, int mode
     return DB_OK;
 }
 
+/* Whether owner's parked changes to the row keep its keys: a row it
+ * updated without moving a key is held FOR NO KEY UPDATE, which FOR KEY
+ * SHARE does not wait for. */
+static int keeps_key(const void *owner, const db_table_t *t, size_t position)
+{
+    ds_vec_t *journal;
+    size_t i, j;
+    int found;
+    journal = db_session_journal((db_session_t *)owner);
+    found = 0;
+    for (i = 0; journal && i < ds_vec_size(journal); i++) {
+        const db_change_t *entry;
+        entry = (const db_change_t *)ds_vec_at(journal, i);
+        if (entry->table != t || (entry->kind != ST_UPDATE && entry->kind != ST_DELETE)) continue;
+        for (j = 0; j < ds_vec_size((ds_vec_t *)&entry->items); j++) {
+            const db_edit_t *edit;
+            edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j);
+            if (edit->position != position) continue;
+            if (entry->kind == ST_DELETE || !db_unique_keys_kept(t, edit->before, edit->after)) return 0;
+            found = 1;
+        }
+    }
+    return found;
+}
+
+/* The other transaction a FOR KEY SHARE lock on the row waits for: one
+ * whose locking clause holds it FOR UPDATE, or one that wrote it (locked,
+ * or unlocked by an optimistic scheduler) and did not keep its keys. */
+static const void *key_share_holder(db_t *db, const db_table_t *t, size_t position)
+{
+    row_lock_t key;
+    const void *self, *holder;
+    const void **written;
+    size_t i, j, k;
+    if (!db->parked || !db->row_locks_ready) return NULL;
+    self = db->current_session ? (const void *)db->current_session : (const void *)db->home_session;
+    key.table = t;
+    key.position = position;
+    holder = mark_conflict(db, &key, self, DB_ROW_KEY_SHARE);
+    if (holder) return holder;
+    written = (const void **)db_map_get(&db->row_locks, &key);
+    if (written && *written != self) return keeps_key(*written, t, position) ? NULL : *written;
+    for (i = 0; i < ds_vec_size(&db->loose_owners); i++) {
+        const void *owner;
+        ds_vec_t *journal;
+        int wrote;
+        owner = *(const void **)ds_vec_at(&db->loose_owners, i);
+        if (owner == self) continue;
+        journal = db_session_journal((db_session_t *)owner);
+        wrote = 0;
+        for (j = 0; !wrote && journal && j < ds_vec_size(journal); j++) {
+            const db_change_t *entry;
+            entry = (const db_change_t *)ds_vec_at(journal, j);
+            if (entry->table != t || (entry->kind != ST_UPDATE && entry->kind != ST_DELETE)) continue;
+            for (k = 0; !wrote && k < ds_vec_size((ds_vec_t *)&entry->items); k++)
+                wrote = ((const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, k))->position == position;
+        }
+        if (wrote && !keeps_key(owner, t, position)) return owner;
+    }
+    return NULL;
+}
+
+/* A foreign key check's FOR KEY SHARE lock on a row of t (reference.c):
+ * the parent a referencing row needs, or a referencing row that stops a
+ * parent's removal. Another's conflicting lock: DB_BUSY to wait,
+ * db->lock_holder its owner. With keep, under the pessimistic scheduler,
+ * the open transaction holds the lock until it ends: a parent's deletion,
+ * or a change of its key, then waits for it. */
+db_status_t db_key_share(db_t *db, const db_table_t *t, size_t position, int keep)
+{
+    const void *holder;
+    row_mark_t m;
+    size_t n;
+    holder = key_share_holder(db, t, position);
+    if (holder) {
+        db->lock_holder = holder;
+        return db_fail_state(db, "55P03", DB_BUSY, 0, "could not obtain lock on row: another transaction holds it");
+    }
+    if (!keep || !db->transaction || scheduler(db) != DB_CC_PESSIMISTIC) return DB_OK;
+    n = ds_vec_size(&db->marks);
+    if (n) {
+        const row_mark_t *last;
+        last = (const row_mark_t *)ds_vec_at(&db->marks, n - 1);
+        if (last->table == t && last->position == position) return DB_OK;
+    }
+    m.table = t;
+    m.position = position;
+    m.mode = DB_ROW_KEY_SHARE;
+    return ds_vec_push(&db->marks, &m) == DS_OK ? DB_OK : db_alloc_error(db);
+}
+
 /* A statement's changes against the parked transactions' locks and holds:
  * on a conflict they are undone, and DB_BUSY names the holder. */
 db_status_t db_txn_conflicts(db_t *db, size_t mark)
@@ -950,10 +1060,11 @@ db_status_t db_txn_conflicts(db_t *db, size_t mark)
                     heat_bump(db, entry->table, edit->position);
                 }
                 /* A row another's locking clause holds: an UPDATE that
-                 * keeps the primary key is a FOR NO KEY UPDATE. */
+                 * keeps the row's keys is a FOR NO KEY UPDATE. */
                 if (!holder)
-                    holder = mark_conflict(db, &key, self, entry->kind == ST_UPDATE && entry->keys_kept ?
-                                                               DB_ROW_NO_KEY_UPDATE : DB_ROW_UPDATE);
+                    holder = mark_conflict(db, &key, self, entry->kind == ST_UPDATE &&
+                                           db_unique_keys_kept(entry->table, edit->before, edit->after) ?
+                                           DB_ROW_NO_KEY_UPDATE : DB_ROW_UPDATE);
                 row = edit->after;
             }
             if (!row || holder || !holds_keys(entry->table)) continue;

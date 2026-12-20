@@ -57,9 +57,11 @@ a transaction of its own, so it can be checked and undone.
 Some transactions keep the database until they end, the other sessions
 waiting (`db_session_use` fails with DB_BUSY): a SERIALIZABLE one under
 `serializable_isolation = exclusive`; one that changed the schema, ran
-`LOCK TABLE`, or wrote a table that foreign keys or WITHOUT OVERLAPS
-keys involve; one of more than 1,024 rows; one with an open cursor; any
-in a database with assertions.
+`LOCK TABLE`, or wrote a table that WITHOUT OVERLAPS keys or temporal
+foreign keys involve; one of more than 1,024 rows; one with an open
+cursor; any in a database with assertions. Foreign keys do not keep it:
+[they hold between transactions](#foreign-keys-between-transactions) as
+PostgreSQL's row locks make them hold.
 While transactions are parked, statements that change the schema wait
 for them. A transaction whose changes could not come back (a key taken
 meanwhile, which the holds prevent) is doomed: its statements fail with
@@ -79,6 +81,60 @@ against a model of the committed rows and each session's changes, and
 the slot order after reopening). pgbench's TPC-B with four clients went
 from 2,658 to 4,338 transactions per second against PostgreSQL's 3,338
 (see [the server](server.md#a-server-postgresqls-protocol-dsadb---serve)).
+
+### Foreign keys between transactions
+
+A transaction that writes tables foreign keys involve parks like any
+other, and its keys hold the way PostgreSQL's locks make them hold:
+
+| One transaction, still open | Another, meanwhile | |
+|---|---|---|
+| inserts or updates a child of parent 7 | deletes parent 7, or changes its key | waits |
+| | updates parent 7 without changing a key | goes on |
+| deletes parent 7, or changes its key | inserts a child of 7 | waits |
+| updates parent 7 without changing a key | inserts a child of 7 | goes on |
+| deletes the last child of 7 | deletes parent 7 (NO ACTION, RESTRICT) | waits, then goes on |
+| updates a child of 7 (any column) | deletes parent 7 with ON DELETE CASCADE | waits |
+| inserts a child of 7 (DEFERRABLE INITIALLY DEFERRED) | deletes parent 7 | goes on; the first one's COMMIT fails |
+
+A row's check of its parent locks the parent FOR KEY SHARE. Under the
+pessimistic scheduler the lock lasts until the transaction ends, so
+deleting the parent or changing its key waits for it. A check that meets
+a parent another open transaction deleted, or gave a new key, waits for
+that transaction; one that only updated other columns holds the row FOR
+NO KEY UPDATE, which a check does not wait for. A key is the primary key
+or any UNIQUE key, compared row by row, so `UPDATE p SET id = id` keeps
+it, as PostgreSQL's does. Removing a parent waits for a referencing row
+another transaction is deleting before it reports a violation. The rows a
+statement wrote are locked before its foreign keys are checked, so a
+parent's deletion that meets a lock waits whatever its check would have
+said. Deferred keys are checked at COMMIT, which waits the same way; a
+COMMIT whose wait gives up (a deadlock or `lock_timeout`) rolls back.
+`SET CONSTRAINTS` belongs to its transaction: another session keeps its
+own modes, and `ROLLBACK TO SAVEPOINT` takes back what was set after the
+savepoint.
+
+Under the optimistic scheduler no lock is kept: whoever commits first
+wins. A transaction that comes back after others committed checks its
+immediate foreign keys again, and if one no longer holds it is doomed
+(40001). A row it wrote is still held FOR UPDATE, so a check that meets
+it waits, as under the other schedulers.
+
+`tests/fk_concurrency.py` runs these cases, then random rounds under each
+scheduler: sessions insert, update and delete parents and children of
+every action in transactions with savepoints. Committed rows never orphan
+a child, and the pessimistic scheduler never dooms a transaction. With
+PostgreSQL at hand, random sessions run the same statements on both
+servers under `lock_timeout`, and each statement's outcome (row count or
+SQLSTATE) and the final rows must match. pgbench running a transaction
+that inserts an order and three items and updates the customer (foreign
+keys from items to orders to customers) here:
+
+| Clients | Before (the writer kept the database) | Now | PostgreSQL |
+|---|---|---|---|
+| 1 | 3,863 tps | 3,835 tps | 2,856 tps |
+| 4 | 4,499 tps | 6,727 tps | 7,710 tps |
+| 8 | 4,531 tps (1.77 ms) | 7,978 tps (1.00 ms) | 7,523 tps (1.06 ms) |
 
 ## Choose your scheduler: pessimistic, optimistic or adaptive
 
@@ -180,12 +236,16 @@ rolls back. Foreign-key checks first find a parent in the transaction's
 view. A parent first inserted after the snapshot remains invisible. If a
 newer commit changed the visible parent, the check also compares its
 latest committed key. A deletion, replacement in another slot or key
-change fails with 40001. A payload-only edit can pass. On the parent side,
-removing a key checks the newer child images against the same key set as
-the referential action. A hit causes a retry, conservatively including an
-intermediate image. A foreign-key writer retains the database until the
-transaction ends. A prepared writer holds the related tables. Deferred
-checks run at SET CONSTRAINTS or commit, including before PREPARE. A commit history cannot take out (one on disk, unjournaled)
+change fails with 40001, as PostgreSQL's lock on the row it sees does. A
+payload-only edit can pass. On the parent side, removing a key checks the
+latest child rows committed after the snapshot against the same key set
+as the referential action: one that references a removed key is a
+violation (23503) under NO ACTION and RESTRICT and a retry (40001) for an
+action that would change it, as in PostgreSQL; a version a later commit
+replaced does not count. A foreign-key writer parks like any other
+([between transactions](#foreign-keys-between-transactions)). A prepared
+writer holds the related tables. Deferred checks run at SET CONSTRAINTS
+or commit, including before PREPARE. A commit history cannot take out (one on disk, unjournaled)
 or history past a million rows ends the open snapshots (40001 at their
 next statement); history no snapshot needs is released in commit order,
 as the commits would have released it. VACUUM and CHECKPOINT refuse to

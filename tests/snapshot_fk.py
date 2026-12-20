@@ -26,6 +26,13 @@ def exercise(engine, level, live):
         run("ROLLBACK")
         check(other(NO_ORPHAN), [(0,)], sql)
 
+    def referenced(sql):
+        # A newer child among the latest rows: a violation, as
+        # PostgreSQL's check reports it.
+        r.fails(a, sql, "23503")
+        run("ROLLBACK")
+        check(other(NO_ORPHAN), [(0,)], sql)
+
     db.run("CREATE TABLE p(id INTEGER PRIMARY KEY, label TEXT, val INTEGER, UNIQUE(label, val))")
     db.run("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))")
     db.run("CREATE TABLE d(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)")
@@ -70,10 +77,10 @@ def exercise(engine, level, live):
     # Parent actions must see newer child keys, including reparenting.
     start()
     other("INSERT INTO c VALUES (107,30)")
-    retry("DELETE FROM p WHERE id=30")
+    referenced("DELETE FROM p WHERE id=30")
     start()
     other("UPDATE c SET pid=60 WHERE id=107")
-    retry("UPDATE p SET id=61 WHERE id=60")
+    referenced("UPDATE p SET id=61 WHERE id=60")
     start()
     other("UPDATE c SET pid=30 WHERE id=107")
     run("INSERT INTO p VALUES (8,'h',8)")
@@ -93,13 +100,21 @@ def exercise(engine, level, live):
     start()
     other("INSERT INTO e VALUES (3,7,'g')")
     retry("DELETE FROM p WHERE id=7")
-    # Reverse order. A reference-holding transaction cannot be parked.
+    # A version a later commit replaced is no longer there: no retry.
+    other("INSERT INTO p VALUES (9,'i',9)")
+    start()
+    other("INSERT INTO c VALUES (110,9)")
+    other("UPDATE c SET pid=1 WHERE id=110")
+    check(run("DELETE FROM p WHERE id=9 RETURNING id"), [(9,)], "an intermediate child version")
+    run("ROLLBACK")
+    # Reverse order. A reference-holding transaction parks, its parent
+    # locked FOR KEY SHARE: the parent's deletion waits for it.
     start()
     run("INSERT INTO c VALUES (109,60)")
     try:
         other("DELETE FROM p WHERE id=60")
     except Failure as err:
-        check(err.state, "55P03", "parent writer waits")
+        check((err.code, err.state), (-9, "55P03"), "parent writer waits")
     else:
         raise AssertionError("foreign key transaction gave up its guard")
     run("COMMIT")

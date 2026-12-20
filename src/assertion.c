@@ -39,9 +39,10 @@ int db_assertion_deferred(const db_t *db, const db_table_t *assertion)
 {
     const char *condition;
     size_t length;
-    int deferrable, deferred;
+    int deferrable, deferred, set;
     if (db_assertion_parse(assertion->view_text, &deferrable, &deferred, &condition, &length) != DB_OK) return 0;
-    return assertion->mode_serial == db->transaction_serial ? assertion->mode_deferred : deferred;
+    if (deferrable && db->transaction && db_constraint_mode(db, assertion, &set)) return set;
+    return deferred;
 }
 
 /* The condition as a query: false is a violation, unknown is not. */

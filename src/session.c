@@ -25,6 +25,8 @@ struct db_session {
     int isolation, txn_queried;     /* Its transaction's level, and whether a statement ran in it. */
     db_ssi_xact_t *ssi;             /* Its transaction's watch (SERIALIZABLE, ssi.c). */
     ds_vec_t journal, savepoints, marks;
+    ds_vec_t constraint_modes;      /* Its transaction's SET CONSTRAINTS (reference.c). */
+    unsigned long parked_serial;    /* The commits counted when it parked. */
     struct db_settings_saved *settings_saved; /* Its transaction's SETs (settings.c). */
     int settings_changed;
     db_temporal_t version_time;
@@ -43,6 +45,7 @@ static void blank(db_t *db, db_session_t *s)
     ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
+    ds_vec_init(&s->constraint_modes, sizeof(db_constraint_mode_t), &db->context);
 }
 
 /* A new session starts with the settings of the handle's own session (a
@@ -144,12 +147,16 @@ static void save_transaction(db_t *db, db_session_t *s)
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     ds_vec_destroy(&s->marks);
+    ds_vec_destroy(&s->constraint_modes);
     s->journal = db->journal;
     s->savepoints = db->savepoints;
     s->marks = db->marks;
+    s->constraint_modes = db->constraint_modes;
+    s->parked_serial = db->commit_serial;
     ds_vec_init(&db->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&db->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&db->marks, sizeof(row_mark_t), &db->context);
+    ds_vec_init(&db->constraint_modes, sizeof(db_constraint_mode_t), &db->context);
     s->settings_changed = db->settings_changed;
     if (db->settings_changed) {
         db_settings_saved_t *swap;
@@ -181,12 +188,15 @@ static void load_transaction(db_t *db, db_session_t *s)
     ds_vec_destroy(&db->journal);
     ds_vec_destroy(&db->savepoints);
     ds_vec_destroy(&db->marks);
+    ds_vec_destroy(&db->constraint_modes);
     db->journal = s->journal;
     db->savepoints = s->savepoints;
     db->marks = s->marks;
+    db->constraint_modes = s->constraint_modes;
     ds_vec_init(&s->journal, sizeof(db_change_t), &db->context);
     ds_vec_init(&s->savepoints, sizeof(db_savepoint_t), &db->context);
     ds_vec_init(&s->marks, sizeof(row_mark_t), &db->context);
+    ds_vec_init(&s->constraint_modes, sizeof(db_constraint_mode_t), &db->context);
     db->settings_changed = s->settings_changed;
     if (s->settings_changed) {
         db_settings_saved_t *swap;
@@ -243,7 +253,7 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
     db->temp_id = session ? session->temp_id : 0;
     /* A snapshot's view before its changes return. */
     db_snapshot_enter(db);
-    if (db->transaction) (void)db_txn_unpark(db, to);
+    if (db->transaction) (void)db_txn_unpark(db, to, to->parked_serial != db->commit_serial);
     /* Statements resolve names and privileges again under another schema
      * or user; PREPARE's names are another set. */
     if (!same_text(from->session_schema, db->session_schema) || !same_text(from->session_user, db->session_user) ||
@@ -267,6 +277,7 @@ static void release(db_t *db, db_session_t *s)
     ds_vec_destroy(&s->journal);
     ds_vec_destroy(&s->savepoints);
     ds_vec_destroy(&s->marks);
+    ds_vec_destroy(&s->constraint_modes);
     while (ds_vec_size(&s->prepared)) {
         db_prepared_t entry;
         ds_vec_pop(&s->prepared, &entry);

@@ -329,6 +329,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/schedulers.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshots.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshot_fk.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	$(PYTHON) tests/fk_concurrency.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/snapshot_search.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/snapshot_pushdown.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/serializable.py $(abspath $(BUILD_DIR)/libdsadb.so) 20

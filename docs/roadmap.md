@@ -231,9 +231,6 @@ privileges and policies and ranks exactly.
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,
   as SQL Server's updatable ledger tables do.
-- **Finer foreign-key concurrency.** A parent replaced in a different
-  slot or an intermediate matching child version can still require a
-  retry. Measure contention before narrowing transaction guards further.
 
 ### Server and replication
 

@@ -269,6 +269,7 @@ static db_status_t chain(db_t *db, int read_only, int level)
     db_status_t status;
     db->transaction = 1;
     db->txn_stamp = ++db->transaction_serial;
+    db_constraint_modes_end(db);
     db->read_only = read_only;
     db->pinned = db->doomed = 0;
     db->txn_queried = 0;
@@ -301,6 +302,7 @@ db_status_t db_control(db_stmt_t *stmt)
         if (db->transaction) return db_fail(db, DB_STATE, 0, "transaction already active");
         db->transaction = 1;
         db->txn_stamp = ++db->transaction_serial;
+        db_constraint_modes_end(db);
         db->doomed = 0;
         db->txn_queried = 0;
         status = begin_isolation(db, stmt->isolation ? stmt->isolation : default_level(db));
@@ -432,6 +434,8 @@ db_status_t db_control(db_stmt_t *stmt)
         status = db->settings[DB_SETTING_INCREMENTAL_MAINTENANCE] ? db_ivm_flush(db) : DB_OK;
         if (status == DB_OK) status = db_check_deferred(db, NULL);
         if (status == DB_OK) status = db_check_assertions(db, 0, 1, NULL);
+        /* A check that waits for another transaction: COMMIT runs again. */
+        if (status == DB_BUSY) return status;
         if (status != DB_OK) {
             if (db->writer) db_paged_undo(db, 0);
             else db_undo_to(db, 0);
@@ -466,6 +470,7 @@ db_status_t db_control(db_stmt_t *stmt)
         mark.change_count = db->writer ? db_paged_pending(db) : ds_vec_size(&db->journal);
         mark.mark_count = ds_vec_size(&db->marks);
         mark.advisory_serial = db_advisory_serial(db);
+        mark.mode_count = ds_vec_size(&db->constraint_modes);
         if (ds_vec_push(&db->savepoints, &mark) != DS_OK) return db_alloc_error(db);
         return DB_OK;
     }
@@ -478,6 +483,8 @@ db_status_t db_control(db_stmt_t *stmt)
                 if (db->writer) db_paged_undo(db, found->change_count);
                 else db_undo_to(db, found->change_count);
                 db_marks_truncate(db, found->mark_count);
+                if (ds_vec_size(&db->constraint_modes) > found->mode_count)
+                    ds_vec_resize(&db->constraint_modes, found->mode_count, NULL);
                 /* Transaction-level advisory locks taken since go too. */
                 db_advisory_undo(db, found->advisory_serial, 1);
                 n++; /* Retain the named savepoint for further rollbacks. */
