@@ -4435,8 +4435,14 @@ void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
 int db_live_directory(db_t *db);
-db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned long seconds, unsigned long micros,
-                          unsigned long target_serial, int inclusive, unsigned long *applied);
+/* db_recover_with_key's: up to a time (UTC seconds and microseconds) or a
+ * serial; pass, when given, opens files sealed under another store's keys
+ * (with their key file in the archive). */
+db_status_t db_recover_to(db_t *db, const char *archive, const void *pass, size_t pass_size, int has_time,
+                          unsigned long seconds, unsigned long micros, unsigned long target_serial, int inclusive,
+                          unsigned long *applied);
+/* The archive's copy of the store's key file again (after db_rekey). */
+void db_archive_keys_changed(db_t *db);
 /* Named time zones (zones.c). */
 typedef struct db_zone db_zone_t;
 const db_zone_t *db_zone_find(db_t *db, const char *name, size_t size);

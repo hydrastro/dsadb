@@ -402,9 +402,15 @@ struct db_keyring {
     size_t page_size;
 };
 
+/* A prefix of eight 0xFF bytes is never drawn: its nonces are the check
+ * value's (db_keyring_check). */
 static int fresh_prefix(db_keyring_t *k)
 {
-    if (!db_random_bytes(k->prefix, sizeof(k->prefix))) return 0;
+    int i, all;
+    do {
+        if (!db_random_bytes(k->prefix, sizeof(k->prefix))) return 0;
+        for (i = all = 0; i < 8; i++) all += k->prefix[i] == 0xFF;
+    } while (all == 8);
     k->counter = 0;
     k->pid = (long)getpid();
     return 1;
@@ -557,16 +563,33 @@ db_keyring_t *db_keyring_create(db_t *db, int dir, const unsigned char *pass, si
 
 db_keyring_t *db_keyring_open(db_t *db, int dir, const unsigned char *pass, size_t size)
 {
+    unsigned char f[DB_KEYS_BYTES];
+    int got;
+    got = read_keys(dir, f);
+    if (got <= 0) {
+        (void)db_fail(db, got == 0 ? DB_NOT_FOUND : DB_CORRUPT, 0, "dsadb.keys is missing or damaged");
+        return NULL;
+    }
+    return db_keyring_unwrap(db, f, pass, size);
+}
+
+const unsigned char *db_keyring_file(const db_keyring_t *k)
+{
+    return k->file;
+}
+
+db_keyring_t *db_keyring_unwrap(db_t *db, const unsigned char *file, const unsigned char *pass, size_t size)
+{
     db_keyring_t *k;
     unsigned char kek[32];
     unsigned char *f;
-    int got, opened;
+    int opened;
     k = keyring_new(db);
     if (!k) return NULL;
     f = k->file;
-    got = read_keys(dir, f);
-    if (got <= 0 || memcmp(f, "DSKY", 4) || get32(f + 124) != db_crc32(0, f, 124)) {
-        (void)db_fail(db, got == 0 ? DB_NOT_FOUND : DB_CORRUPT, 0, "dsadb.keys is missing or damaged");
+    memcpy(f, file, DB_KEYS_BYTES);
+    if (memcmp(f, "DSKY", 4) || get32(f + 124) != db_crc32(0, f, 124)) {
+        (void)db_fail(db, DB_CORRUPT, 0, "dsadb.keys is missing or damaged");
         db_keyring_free(db, k);
         return NULL;
     }
@@ -696,6 +719,57 @@ void db_keyring_stream(const db_keyring_t *k, const unsigned char nonce[12], uns
         at = 0;
     }
     db_wipe(block, sizeof(block));
+}
+
+/* ---- sealed records ------------------------------------------------------------ */
+
+void db_keyring_check(const db_keyring_t *k, unsigned char out[16])
+{
+    unsigned char nonce[DB_CIPHER_NONCE], block[64];
+    memset(nonce, 0xFF, sizeof(nonce));
+    db_keyring_block(k, nonce, 0, block);
+    memcpy(out, block, 16);
+    db_wipe(block, sizeof(block));
+}
+
+int db_keyring_seal_chunks(db_keyring_t *k, const unsigned char *aad, size_t aad_size, const unsigned char *in,
+                           size_t n, int (*put)(void *user, const unsigned char *chunk, size_t size), void *user,
+                           unsigned char trailer[DB_CIPHER_NONCE + DB_CIPHER_TAG])
+{
+    static const unsigned char zeros[16] = { 0 };
+    unsigned char nonce[DB_CIPHER_NONCE], chunk[4096], otk[64], lengths[16];
+    poly_t p;
+    size_t done, m;
+    int ok;
+    if (!next_nonce(k, nonce)) return 0;
+    /* RFC 8439's construction, as db_aead_seal, a chunk at a time: block
+     * 0 keys Poly1305, the text takes blocks from 1 on. */
+    db_keyring_block(k, nonce, 0, otk);
+    poly_init(&p, otk);
+    poly_update(&p, aad, aad_size);
+    if (aad_size % 16) poly_update(&p, zeros, 16 - aad_size % 16);
+    ok = 1;
+    for (done = 0; done < n && ok; done += m) {
+        m = n - done < sizeof(chunk) ? n - done : sizeof(chunk);
+        db_chacha20(k->key, nonce, 1 + (unsigned long)(done / 64), in + done, chunk, m);
+        poly_update(&p, chunk, m);
+        ok = !put(user, chunk, m);
+    }
+    if (n % 16) poly_update(&p, zeros, 16 - n % 16);
+    put32(lengths, (unsigned long)aad_size); put32(lengths + 4, 0);
+    put32(lengths + 8, (unsigned long)n); put32(lengths + 12, 0);
+    poly_update(&p, lengths, 16);
+    memcpy(trailer, nonce, DB_CIPHER_NONCE);
+    poly_finish(&p, trailer + DB_CIPHER_NONCE);
+    db_wipe(chunk, sizeof(chunk));
+    db_wipe(otk, sizeof(otk));
+    return ok;
+}
+
+int db_keyring_open_record(const db_keyring_t *k, const unsigned char *aad, size_t aad_size, unsigned char *buf,
+                           size_t n, const unsigned char trailer[DB_CIPHER_NONCE + DB_CIPHER_TAG])
+{
+    return db_aead_open(k->key, trailer, aad, aad_size, buf, buf, n, trailer + DB_CIPHER_NONCE);
 }
 
 /* ---- the page layer --------------------------------------------------------- */

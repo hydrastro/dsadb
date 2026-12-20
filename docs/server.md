@@ -266,7 +266,12 @@ everything here is built on those records:
   after a record, when full, and at `pg_switch_wal()`. A torn record at
   the end after a crash is cut off when archiving resumes. One server
   writes a history at a time (its directory's `.lock`). `pg_stat_archiver`
-  shows the counts, the last file and any failure.
+  shows the counts, the last file and any failure. An encrypted store's
+  files are sealed under its key (see
+  [encrypted stores](storage.md#encrypted-stores)); in Python,
+  `db.archive(DIR)` archives and `db.recover(ARCHIVE, time=..., serial=...)`
+  brings a backup forward (`key=` the archiving store's passphrase, for
+  an archive it sealed; `--archive-key-file` on the command line).
 - **Base backups.** `--base-backup DIR` copies a store's pages: over the
   network from a server (`--replica-of`, the `BASE_BACKUP` replication
   command) or from a local directory (`--database`). It also copies the

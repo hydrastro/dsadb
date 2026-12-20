@@ -181,6 +181,7 @@ db = dsadb.connect(live="/srv/main", key="correct horse battery staple")
 db.rekey("another passphrase")
 db.backup("/backups/monday")                     # sealed as the store is: the same key opens it
 db.backup("/backups/offsite", key=offsite_key)   # under a random key of its own, behind offsite_key
+db.archive("/srv/archive")                       # every change kept, sealed under the store's key
 ```
 
 ```sql
@@ -230,11 +231,28 @@ again.
   a plain store becomes encrypted, an encrypted one plain, or a store gets
   a new random key. A replica made from a server's base backup (`--replica-of`)
   is sealed under its own `--key-file`, or plain without one.
+- **The archive** (`--archive`, `db_set_archive`, `archive()`) of an
+  encrypted store is sealed: each record's bytes under the store's key,
+  with the history's identity and the record's serial, time and kind
+  bound to them, and each file names the key by a check value. The
+  history's directory keeps a copy of the store's `dsadb.keys`
+  (`dsadb-CHECK.keys`, renewed when a new key wraps the same keys).
+  Recovery (`--recover-from`, `db_recover`, `recover()`) reads the
+  archive with the keys of the store it runs in, the store itself or a
+  base backup that kept them; any other store (a backup under another
+  key, a plain one, a replica's) reads it given the archiving store's
+  passphrase (`--archive-key-file`, by default `--key-file`'s;
+  `recover(..., key=)`; `db_recover_with_key`), which opens that copy.
+  Without it the recovery is refused with `DB_DENIED` (28P01), and a
+  record altered on disk with `DB_CORRUPT`. Archiving goes on in the last
+  file only if it is sealed the same way: a history that a plain store
+  began goes on in sealed files once a backup of it is encrypted.
 - **What stays in the clear**: what leaves the store by request
   (`--save` snapshots, dumps, `COPY TO`), and the change stream between
-  servers (use TLS) and its `--archive`. The names of the files, their
-  sizes, and when pages change are visible too, and replacing a whole
-  file, or every file, with an earlier copy of it is not detected.
+  servers (use TLS). The names of the files, their sizes, and when pages
+  change are visible too, and replacing a whole file, or every file,
+  with an earlier copy of it is not detected; so is an archive file
+  removed from the end of a history.
 - **Cost.** `bench/encryption.py` here (medians of three rounds): a
   durable one-row commit took 74 µs against 49 plain, loading 200,000 rows
   in one statement 0.34 s against 0.26, reopening the store 0.08 s against
@@ -247,7 +265,8 @@ again.
   (a sealed page's buffer and the keys);
   `tests/wal_crash.c` crashes, tears and replays the log through sealed
   pages; `tests/encryption.py` checks the cipher against RFC 8439 and the
-  cryptography package, changes, swaps and tears pages on disk, and reads
+  cryptography package, changes, swaps and tears pages on disk, opens an
+  archive's records with the key it unwraps from `dsadb.keys`, and reads
   the temporary files of sorts and paged transactions through `/proc` while
   they live: a plain store's hold its rows, an encrypted store's none; and
   `tests/sort_io.c` fails each stdio call of sealed sort tapes in turn.

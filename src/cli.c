@@ -735,6 +735,7 @@ static void usage(FILE *out)
         "  --database DIR --rewind-from CONNINFO\n",
         "  --database DIR --recover-from ARCHIVE [--recovery-target-time TIME |\n",
         "          --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n",
+        "          [--archive-key-file FILE]   the archiving store's key, for an archive it sealed\n",
         "\nSnapshots:\n",
         "  --list-snapshot FILE    --scan-snapshot FILE TABLE    (with --memory-limit, --memory-stats)\n",
         "\n  --version, --help\n"
@@ -762,9 +763,9 @@ int main(int argc, char **argv)
     db_server_options_t serve;
     int serving;
     const char *archive_dir, *base_backup_dir, *recover_from, *target_time, *rewind_from;
-    const char *key_file, *new_key_file, *backup_key_file;
-    unsigned char *key, *new_key, *backup_key;
-    size_t key_size, new_key_size, backup_key_size;
+    const char *key_file, *new_key_file, *backup_key_file, *archive_key_file;
+    unsigned char *key, *new_key, *backup_key, *archive_key;
+    size_t key_size, new_key_size, backup_key_size, archive_key_size;
     int backup_plain, backup_compression;
     size_t target_serial;
     int target_exclusive, incremental;
@@ -784,9 +785,9 @@ int main(int argc, char **argv)
     shell_wanted = 0;
     shell_status = 0;
     archive_dir = base_backup_dir = recover_from = target_time = rewind_from = NULL;
-    key_file = new_key_file = backup_key_file = NULL;
-    key = new_key = backup_key = NULL;
-    key_size = new_key_size = backup_key_size = 0;
+    key_file = new_key_file = backup_key_file = archive_key_file = NULL;
+    key = new_key = backup_key = archive_key = NULL;
+    key_size = new_key_size = backup_key_size = archive_key_size = 0;
     backup_plain = 0;
     backup_compression = -1;
     target_serial = 0;
@@ -1029,6 +1030,8 @@ int main(int argc, char **argv)
             new_key_file = argv[++i];
         } else if (!strcmp(argv[i], "--backup-key-file") && !backup_key_file && !backup_plain) {
             backup_key_file = argv[++i];
+        } else if (!strcmp(argv[i], "--archive-key-file") && !archive_key_file) {
+            archive_key_file = argv[++i];
         } else if (!strcmp(argv[i], "--page-compression") || !strcmp(argv[i], "--backup-compression")) {
             int lz4;
             lz4 = !strcasecmp(argv[i + 1], "lz4") || !strcasecmp(argv[i + 1], "on");
@@ -1077,6 +1080,8 @@ int main(int argc, char **argv)
     }
     if (new_key_file && !read_key_file(new_key_file, &new_key, &new_key_size)) return EXIT_FAILURE;
     if (backup_key_file && !read_key_file(backup_key_file, &backup_key, &backup_key_size)) return EXIT_FAILURE;
+    if (archive_key_file && !recover_from) goto usage;
+    if (archive_key_file && !read_key_file(archive_key_file, &archive_key, &archive_key_size)) return EXIT_FAILURE;
     if (new_key) {
         /* --new-key-file: the database's key sealed again, nothing else. */
         status = db_open_live(&config, directory, &db);
@@ -1246,8 +1251,15 @@ int main(int argc, char **argv)
         unsigned long applied;
         char before[17];
         sprintf(before, "%.16s", db_identity(db));
-        if (db_recover(db, recover_from, target_time, (unsigned long)target_serial, !target_exclusive, &applied) !=
-            DB_OK) {
+        /* An archive an encrypted store sealed: read with this store's
+         * keys, or else that store's key file and --archive-key-file's
+         * key (by default --key-file's). */
+        if (!archive_key) {
+            archive_key = key;
+            archive_key_size = key_size;
+        }
+        if (db_recover_with_key(db, recover_from, archive_key, archive_key_size, target_time,
+                                (unsigned long)target_serial, !target_exclusive, &applied) != DB_OK) {
             report_error(db);
             db_close(db);
             return EXIT_FAILURE;

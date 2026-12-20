@@ -2001,6 +2001,55 @@ static PyObject *Connection_backup(Connection *c, PyObject *args, PyObject *kwar
     Py_RETURN_NONE;
 }
 
+static PyObject *Connection_archive(Connection *c, PyObject *args)
+{
+    const char *directory;
+    db_status_t status;
+    directory = NULL;
+    if (!PyArg_ParseTuple(args, "z:archive", &directory)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    status = db_set_archive(c->db, directory);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Connection_recover(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"archive", "time", "serial", "inclusive", "key", NULL};
+    const char *archive, *time, *bytes;
+    unsigned long serial, applied;
+    int inclusive, has;
+    PyObject *key;
+    Py_ssize_t size;
+    db_status_t status;
+    time = NULL;
+    serial = 0;
+    inclusive = 1;
+    key = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$zkpO:recover", names, &archive, &time, &serial, &inclusive,
+                                     &key))
+        return NULL;
+    if (check_open(c) < 0) return NULL;
+    if (time && serial) {
+        PyErr_SetString(PyExc_ValueError, "choose time or serial");
+        return NULL;
+    }
+    has = key_bytes(key, &bytes, &size);
+    if (has < 0) return NULL;
+    applied = 0;
+    status = db_recover_with_key(c->db, archive, has ? bytes : NULL, has ? (size_t)size : 0, time, serial, inclusive,
+                                 &applied);
+    if (status != DB_OK) return raise_status(c->db, status);
+    return PyLong_FromUnsignedLong(applied);
+}
+
+static PyObject *Connection_get_identity(Connection *c, void *closure)
+{
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    return PyUnicode_FromString(db_identity(c->db));
+}
+
 static PyObject *Connection_get_encrypted(Connection *c, void *closure)
 {
     (void)closure;
@@ -2221,6 +2270,11 @@ static PyMethodDef Connection_methods[] = {
      "Compact a live store and publish a B+ tree for paged readers."},
     {"rekey", (PyCFunction)(void (*)(void))Connection_rekey, METH_VARARGS | METH_KEYWORDS,
      "rekey(key, iterations=0): an encrypted store's new key (str or bytes); no page is rewritten."},
+    {"archive", (PyCFunction)Connection_archive, METH_VARARGS,
+     "archive(directory): keep every change from now on in an archive directory (None stops)."},
+    {"recover", (PyCFunction)(void (*)(void))Connection_recover, METH_VARARGS | METH_KEYWORDS,
+     "recover(archive, *, time=None, serial=0, inclusive=True, key=None): an archive's later changes applied; "
+     "their count. key: the archiving store's, for an archive it sealed."},
     {"backup", (PyCFunction)(void (*)(void))Connection_backup, METH_VARARGS | METH_KEYWORDS,
      "backup(directory, *, key=None, plain=False, iterations=0, compression=None): a base backup, sealed and "
      "compressed as the store is, or under a key of its own, plain, compressed ('lz4') or not ('off')."},
@@ -2267,6 +2321,7 @@ static PyGetSetDef Connection_getset[] = {
     {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
     {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
     {"encrypted", (getter)Connection_get_encrypted, NULL, "Whether the live store is encrypted.", NULL},
+    {"identity", (getter)Connection_get_identity, NULL, "The history the database's changes belong to.", NULL},
     {"compressed", (getter)Connection_get_compressed, NULL, "Whether the live store's pages are compressed.", NULL},
     {"paged_spill_stats", (getter)Connection_get_paged_spill_stats, NULL, "Private transaction I/O or None.", NULL},
     {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},

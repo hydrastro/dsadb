@@ -7,7 +7,10 @@ a new key that rewrites no page, a page changed, moved or torn on disk
 refused, base backups sealed the same, under another key or plain, the
 live index, paged readers and the buffer pool's heap over sealed pages,
 sorts and a paged writer's transaction spilled to sealed temporary files,
-a writer killed mid-stream, and the command line's options.
+the archive of changes sealed (read back here with the key file's key)
+and replayed by the store's backups, or by any store given the archiving
+store's passphrase, a writer killed mid-stream,
+and the command line's options.
 
 The stores here keep their pages plain under the seal, whose layout the
 damage checks write to: tests/compression.py damages compressed ones
@@ -16,6 +19,7 @@ damage checks write to: tests/compression.py damages compressed ones
     python3 tests/encryption.py PYTHON_MODULE DSADB LIBDSADB.so
 """
 import ctypes
+import hashlib
 import importlib.util
 import os
 import random
@@ -26,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 PAGE = 4096
 SEALED = PAGE + 32
@@ -288,6 +293,145 @@ def backups(dsadb, root, path, expected):
     print('backups: sealed the same, under their own key, and plain')
 
 
+def unwrap(path, passphrase):
+    """A store's key, out of its dsadb.keys by the cipher here."""
+    f = open(os.path.join(path, 'dsadb.keys'), 'rb').read()
+    check(f[:4] == b'DSKY' and struct.unpack('<I', f[124:])[0] == zlib.crc32(f[:124]), 'a key file')
+    rounds = struct.unpack('<I', f[16:20])[0]
+    kek = hashlib.pbkdf2_hmac('sha256', passphrase, f[24:40], rounds, 32)
+    key = chacha20(kek, f[40:52], 1, f[52:84])
+    check(aead_seal(kek, f[40:52], f[:40], key) == (f[52:84], f[84:100]), 'the passphrase opens the key file')
+    return key
+
+
+def sealed_records(folder, key):
+    """A history's sealed archive files, record by record (serial, kind,
+    bytes), opened by the cipher here: their CRCs and tags checked."""
+    out = []
+    for name in sorted(n for n in os.listdir(folder) if n.endswith('.dsar')):
+        data = open(os.path.join(folder, name), 'rb').read()
+        check(data[:4] == b'DSAR' and struct.unpack('<I', data[4:8])[0] == 2, 'a sealed file')
+        check(data[32:48] == chacha_block(key, 0, b'\xff' * 12)[:16], 'the key check value')
+        identity, at = data[8:24], 48
+        while at < len(data):
+            head = data[at:at + 29]
+            size = struct.unpack('<I', head[:4])[0]
+            body = data[at + 29:at + 29 + size]
+            trailer = data[at + 29 + size:at + 61 + size]
+            check(struct.unpack('<I', head[4:8])[0] == zlib.crc32(head[8:]), 'a head CRC')
+            check(struct.unpack('<I', trailer[28:])[0] == zlib.crc32(body + trailer[:28]), 'a trailer CRC')
+            plain = chacha20(key, trailer[:12], 1, body)
+            check(aead_seal(key, trailer[:12], identity + head[8:], plain) == (body, trailer[12:28]), 'a tag')
+            high, low = struct.unpack('<II', head[8:16])
+            out.append((high << 32 | low, head[28:], plain))
+            at += 61 + size
+    return out
+
+
+def archives(dsadb, binary, root):
+    src, folder = os.path.join(root, 'archived'), os.path.join(root, 'archive')
+    same, again, other, plain, cli_copy = (os.path.join(root, 'archived-' + n)
+                                           for n in ('same', 'again', 'other', 'plain', 'cli'))
+    c = dsadb.connect(live=src, key='archive key', key_iterations=1000)
+    c.execute('CREATE TABLE r(id INTEGER PRIMARY KEY, v TEXT)')
+    c.backup(same)
+    c.backup(again)
+    c.backup(other, key='other key', iterations=1000)
+    c.backup(plain, plain=True)
+    c.backup(cli_copy, plain=True)
+    c.archive(folder)
+    for i in range(150):
+        c.execute("INSERT INTO r VALUES (%d, 'archived secret %04d')" % (i, i))
+    c.close()
+    # Reopened under a new key: the keys are the same, the file goes on.
+    c = dsadb.connect(live=src, key='archive key')
+    c.rekey('archive key 2', iterations=1000)
+    c.archive(folder)
+    for i in range(150, 300):
+        c.execute("INSERT INTO r VALUES (%d, 'archived secret %04d')" % (i, i))
+    c.execute("UPDATE r SET v = v || ' changed' WHERE id % 7 = 0")
+    expected = c.execute('SELECT id, v FROM r ORDER BY id')
+    history = os.path.join(folder, c.identity)
+    c.close()
+    files = [n for n in os.listdir(history) if n.endswith('.dsar')]
+    check(len(files) == 1, 'archiving goes on in its file: %s' % files)
+    check(b'archived secret' not in open(os.path.join(history, files[0]), 'rb').read(), 'nothing in the clear')
+    records = sealed_records(history, unwrap(src, b'archive key 2'))
+    serials = [r[0] for r in records]
+    check(serials == list(range(serials[0], serials[0] + len(serials))) and len(serials) >= 300, 'every serial')
+    check(sum(b'archived secret 0042' in r[2] for r in records) >= 1, 'the records open under the key file\'s key')
+    # A backup with the store's keys replays it; another key or none is refused.
+    c = dsadb.connect(live=same, key='archive key')
+    check(c.recover(folder) == len(records), 'every record replayed')
+    check(c.execute('SELECT id, v FROM r ORDER BY id') == expected, 'a backup with the keys brought forward')
+    c.close()
+    # The archive keeps the store's key file, wrapped under its latest key.
+    kept = [n for n in os.listdir(history) if n.endswith('.keys')]
+    check(len(kept) == 1 and open(os.path.join(history, kept[0]), 'rb').read() ==
+          open(os.path.join(src, 'dsadb.keys'), 'rb').read(), 'the archive keeps the key file: %s' % kept)
+    for path, key, words in ((other, 'other key', "another store's key"), (plain, None, 'opened with its key')):
+        c = dsadb.connect(live=path, key=key) if key else dsadb.connect(live=path)
+        for given in (None, 'archive key'):
+            try:
+                c.recover(folder, key=given)
+                check(False, 'a sealed archive replayed without its keys')
+            except dsadb.Error as e:
+                check(getattr(e, 'status', None) == 'DENIED' and (given or words in str(e)), str(e))
+            check(c.execute('SELECT count(*) FROM r') == [(0,)], 'nothing replayed')
+        # The archiving store's passphrase opens the key file it keeps.
+        check(c.recover(folder, key='archive key 2') == len(records), 'replayed with the passphrase')
+        check(c.execute('SELECT id, v FROM r ORDER BY id') == expected, 'brought forward with the passphrase')
+        c.close()
+    # The command line: --archive-key-file, or none.
+    kf = os.path.join(root, 'archive.key')
+    with open(kf, 'wb') as f:
+        f.write(b'archive key 2')
+    r = subprocess.run([binary, '--database', cli_copy, '--recover-from', folder], capture_output=True, text=True)
+    check(r.returncode != 0 and 'DENIED' in r.stderr, r.stderr)
+    r = subprocess.run([binary, '--database', cli_copy, '--recover-from', folder, '--archive-key-file', kf],
+                       capture_output=True, text=True)
+    check(r.returncode == 0 and 'recovered %d records' % len(records) in r.stderr, r.stderr)
+    # A record altered on disk, its CRCs made good: refused as altered.
+    altered = os.path.join(root, 'archive-altered')
+    shutil.copytree(folder, altered)
+    name = os.path.join(altered, os.path.basename(history), files[0])
+    data = bytearray(open(name, 'rb').read())
+    at = 48
+    for _ in range(40):
+        at += 61 + struct.unpack('<I', data[at:at + 4])[0]
+    size = struct.unpack('<I', data[at:at + 4])[0]
+    data[at + 29 + size // 2] ^= 0x20
+    end = at + 29 + size + 28
+    data[end:end + 4] = struct.pack('<I', zlib.crc32(bytes(data[at + 29:end])))
+    open(name, 'wb').write(bytes(data))
+    c = dsadb.connect(live=again, key='archive key')
+    try:
+        c.recover(altered)
+        check(False, 'an altered record replayed')
+    except dsadb.Error as e:
+        check(getattr(e, 'status', None) == 'CORRUPT' and 'altered' in str(e), str(e))
+    c.close()
+    # A plain store's history, then the same history encrypted: a sealed
+    # file begins where the plain one ends.
+    mixed = os.path.join(root, 'archive-mixed')
+    p = dsadb.connect(live=os.path.join(root, 'archived-p'))
+    p.execute('CREATE TABLE q(id INTEGER PRIMARY KEY, v TEXT)')
+    p.archive(mixed)
+    p.execute("INSERT INTO q VALUES (1, 'plain row')")
+    p.backup(os.path.join(root, 'archived-p-sealed'), key='later key', iterations=1000)
+    p.close()
+    e = dsadb.connect(live=os.path.join(root, 'archived-p-sealed'), key='later key')
+    e.archive(mixed)
+    e.execute("INSERT INTO q VALUES (2, 'sealed row')")
+    history = os.path.join(mixed, e.identity)
+    e.close()
+    versions = [struct.unpack('<I', open(os.path.join(history, n), 'rb').read()[4:8])[0]
+                for n in sorted(os.listdir(history)) if n.endswith('.dsar')]
+    check(versions == [1, 2], 'a plain file, then a sealed one: %s' % versions)
+    print('archive: sealed, read back with the key file, replayed by backups with the keys, '
+          'refused to others, %d records' % len(records))
+
+
 def heap_and_paged(dsadb, root, secret):
     path = os.path.join(root, 'pool')
     c = dsadb.connect(live=path, key='pool key', key_iterations=1000, memory_limit=8 << 20, buffer_pool=1 << 20)
@@ -474,6 +618,7 @@ def main():
     try:
         path, expected, secret = stores(dsadb, root)
         backups(dsadb, root, path, expected)
+        archives(dsadb, binary, root)
         heap_and_paged(dsadb, root, secret)
         temporary(dsadb, root, secret)
         spill_files(binary, root)

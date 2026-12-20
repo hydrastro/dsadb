@@ -46,6 +46,10 @@ db_keyring_t *db_keyring_create(db_t *db, int dir, const unsigned char *pass, si
 /* An existing store's: NULL with db's error set (DB_DENIED: the key does
  * not open it; DB_CORRUPT: the file is damaged). */
 db_keyring_t *db_keyring_open(db_t *db, int dir, const unsigned char *pass, size_t size);
+/* The same from a key file's DB_KEYS_BYTES bytes, read elsewhere. */
+db_keyring_t *db_keyring_unwrap(db_t *db, const unsigned char *file, const unsigned char *pass, size_t size);
+/* The key file's bytes as the keys last wrote them. */
+const unsigned char *db_keyring_file(const db_keyring_t *k);
 /* The same keys again (a base backup's copy is sealed with them), and
  * written to dir's dsadb.keys when dir is not negative. */
 db_keyring_t *db_keyring_copy(db_t *db, const db_keyring_t *from, int dir);
@@ -65,6 +69,20 @@ void db_keyring_block(const db_keyring_t *k, const unsigned char nonce[12], unsi
 void db_keyring_stream(const db_keyring_t *k, const unsigned char nonce[12], unsigned long offset,
                        unsigned char *data, size_t n);
 /* Whether the store's file holds these keys (the same key and wrapping). */
+/* The keys' check value (sixteen bytes of a nonce nothing else uses): the
+ * same for the keys of a store and its copies, which a file sealed with
+ * them names so that another key is told from damage. */
+void db_keyring_check(const db_keyring_t *k, unsigned char out[16]);
+/* n bytes of in sealed under the keys with aad (RFC 8439), a chunk of at
+ * most 4096 bytes at a time given to put (a nonzero answer stops it);
+ * trailer gets the nonce and the tag. 1 when every chunk went, else 0. */
+int db_keyring_seal_chunks(db_keyring_t *k, const unsigned char *aad, size_t aad_size, const unsigned char *in,
+                           size_t n, int (*put)(void *user, const unsigned char *chunk, size_t size), void *user,
+                           unsigned char trailer[DB_CIPHER_NONCE + DB_CIPHER_TAG]);
+/* buf's n bytes, sealed by db_keyring_seal_chunks, opened in place: 1, or
+ * 0 (buf unchanged) when the tag does not hold. */
+int db_keyring_open_record(const db_keyring_t *k, const unsigned char *aad, size_t aad_size, unsigned char *buf,
+                           size_t n, const unsigned char trailer[DB_CIPHER_NONCE + DB_CIPHER_TAG]);
 int db_keyring_matches(const db_keyring_t *k, int dir);
 unsigned long db_keyring_failures(const db_keyring_t *k);
 unsigned long db_keyring_iterations(const db_keyring_t *k);

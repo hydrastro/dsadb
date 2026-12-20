@@ -365,13 +365,16 @@ int db_store_pack_stats(const db_t *db, db_pack_stats_t *out)
 
 db_status_t db_rekey(db_t *db, const void *key, size_t size, unsigned long iterations)
 {
+    db_status_t status;
     if (!db) return DB_ERROR;
     db_clear_error(db);
     if (!db_store_keys(db)) return db_fail(db, DB_STATE, 0, "only an encrypted live store takes a new key");
     if (!key || !size) return db_fail(db, DB_RANGE, 0, "a key has at least one byte");
     if (db->live->mode == LIVE_READER) return db_fail(db, DB_STATE, 0, "a reader cannot change the key");
-    return db_keyring_rewrap(db, db->live->keys, db->live->directory, (const unsigned char *)key, size,
-                             iterations);
+    status = db_keyring_rewrap(db, db->live->keys, db->live->directory, (const unsigned char *)key, size,
+                               iterations);
+    if (status == DB_OK) db_archive_keys_changed(db);
+    return status;
 }
 
 /* A base backup's pages written into an empty store (or one a refresh

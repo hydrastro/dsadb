@@ -495,6 +495,11 @@ int db_archive_stats(db_t *db, db_archive_stats_t *out);
 db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
                             int (*fn)(void *user, const db_stream_record_t *record), void *user,
                             unsigned long *next);
+/* The same, files sealed under another store's keys opened with that
+ * store's passphrase (pass_size bytes) and the key file the archive keeps. */
+db_status_t db_archive_read_keyed(db_t *db, const char *directory, const void *pass, size_t pass_size,
+                                  unsigned long from, int (*fn)(void *user, const db_stream_record_t *record),
+                                  void *user, unsigned long *next);
 /* A base backup into a new directory: the store as of now, its identity,
  * and backup_label (identity, serial, pages, time). An encrypted store's
  * backup is sealed with the same key (dsadb.keys copied): it opens with
@@ -550,6 +555,13 @@ db_status_t db_open_live_rewound(const db_config_t *config, const char *path, un
  * database takes a new identity (db_identity), and archives elsewhere. */
 db_status_t db_recover(db_t *db, const char *archive, const char *target_time, unsigned long target_serial,
                        int inclusive, unsigned long *applied);
+/* The same, with the passphrase of the store that archived (key_size
+ * bytes): an archive an encrypted store sealed is read with the keys of
+ * the store recovering, or else with the copy of the archiving store's
+ * key file it keeps, opened with key. */
+db_status_t db_recover_with_key(db_t *db, const char *archive, const void *key, size_t key_size,
+                                const char *target_time, unsigned long target_serial, int inclusive,
+                                unsigned long *applied);
 /* A base backup sent by a server and written by a replica: the store's
  * logical pages (4096 bytes each) as of now, and into an empty store,
  * then synced (the handle is then reopened to read the rows). */

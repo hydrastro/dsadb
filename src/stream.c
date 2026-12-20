@@ -32,7 +32,18 @@
  * switched (pg_switch_wal), at close, and at most a second after a
  * record. A torn record at a file's end (a crash while appending) ends the
  * history read from it and is cut off when archiving resumes. One writer
- * per history: its directory's .lock is held (fcntl) while archiving. */
+ * per history: its directory's .lock is held (fcntl) while archiving.
+ *
+ * An encrypted store's files are sealed (version 2): the head goes on
+ * with the keys' check value (db_keyring_check), and each record's bytes
+ * are sealed under the store's keys (ChaCha20-Poly1305) with the history's
+ * identity and the record's serial, time and kind as associated data; its
+ * CRC-32 then covers the head's fields alone, and the sealed bytes are
+ * followed by the nonce, the tag and a CRC-32 of the three. Reading one
+ * takes the keys that wrote it: the store's own, and its base backups'
+ * (which keep them); or the history's copy of the writer's key file
+ * (dsadb-CHECK.keys, by its check value in hex) and that store's
+ * passphrase. */
 #define _POSIX_C_SOURCE 200809L
 #include "snapshot.h"
 #include "cipher.h"
@@ -49,7 +60,9 @@
 #include <unistd.h>
 
 #define ARCHIVE_HEAD 32
+#define SEALED_HEAD 48
 #define RECORD_HEAD 29
+#define SEAL_TRAILER 32
 #ifndef DSADB_ARCHIVE_FILE_BYTES
 #define DSADB_ARCHIVE_FILE_BYTES (16L * 1024L * 1024L)
 #endif
@@ -78,6 +91,7 @@ struct db_archive {
     char last_name[40], failed_name[40];
     double last_time, failed_time, reset_time;
     char error[200];
+    db_keyring_t *keys;             /* The store's, when its files are sealed. */
 };
 
 /* ---- bytes and time ---------------------------------------------------- */
@@ -543,7 +557,8 @@ static int archive_file_first(const char *name, unsigned long *first)
     return 1;
 }
 
-static void record_head(unsigned char *h, const pending_t *p)
+/* A record's head; its CRC-32 covers the bytes too unless sealed. */
+static void record_head(unsigned char *h, const pending_t *p, int sealed)
 {
     put32(h + 8, high_half(p->serial));
     put32(h + 12, p->serial & 0xFFFFFFFFUL);
@@ -552,7 +567,16 @@ static void record_head(unsigned char *h, const pending_t *p)
     put32(h + 24, p->micros);
     h[28] = (unsigned char)p->kind;
     put32(h, (unsigned long)p->size);
-    put32(h + 4, db_crc32(db_crc32(0, h + 8, RECORD_HEAD - 8), p->bytes ? p->bytes : h, p->bytes ? p->size : 0));
+    put32(h + 4, db_crc32(db_crc32(0, h + 8, RECORD_HEAD - 8), p->bytes && !sealed ? p->bytes : h,
+                          p->bytes && !sealed ? p->size : 0));
+}
+
+/* A sealed record's associated data: the history's identity, then the
+ * head's serial, time and kind. */
+static void record_aad(unsigned char aad[16 + RECORD_HEAD - 8], const char *identity, const unsigned char *h)
+{
+    memcpy(aad, identity, 16);
+    memcpy(aad + 16, h + 8, RECORD_HEAD - 8);
 }
 
 /* The files of an archive, by first serial. */
@@ -602,35 +626,57 @@ static int list_archive(const char *path, archive_files_t *out)
 }
 
 /* One file's records from its start: fn for each (a nonzero answer stops
- * the reading); the offset after the last whole record, its serial, and
- * the file's identity. 0 ends cleanly; -1 a header that is no archive's. */
+ * the reading); the offset after the last whole record, its serial, the
+ * file's identity and its format (ARCHIVE_PLAIN, ARCHIVE_OURS: sealed with
+ * keys, or ARCHIVE_OTHER: sealed with others or none given). 0 ends
+ * cleanly; -1 a header that is no archive's; -2 a sealed file whose
+ * records fn would take and keys do not open (none read); -3 a sealed
+ * record whose bytes are whole but whose tag does not hold (altered),
+ * after the records before it. */
 typedef int (*record_fn)(void *user, const db_stream_record_t *record);
+enum { ARCHIVE_PLAIN, ARCHIVE_OURS, ARCHIVE_OTHER };
 
 static int read_archive_file(const char *path, unsigned long first, char identity[17], unsigned long *last,
-                             long *end, record_fn fn, void *user, int *stopped)
+                             long *end, record_fn fn, void *user, int *stopped, const db_keyring_t *keys,
+                             int *format, unsigned char sealed_by[16])
 {
     char name[40], full[1100];
-    unsigned char head[ARCHIVE_HEAD], rec[RECORD_HEAD];
+    unsigned char head[SEALED_HEAD], rec[RECORD_HEAD], trailer[SEAL_TRAILER], check[16];
+    unsigned char aad[16 + RECORD_HEAD - 8];
     unsigned char *bytes;
     size_t capacity;
+    unsigned long version;
     long at;
-    int fd;
+    int fd, altered;
     *stopped = 0;
+    *format = ARCHIVE_PLAIN;
     archive_file_name(first, name);
     sprintf(full, "%.1000s/%s", path, name);
     fd = open(full, O_RDONLY);
     if (fd < 0) return -1;
-    if (read_all(fd, head, sizeof(head)) != 0 || memcmp(head, "DSAR", 4) || get32(head + 4) != 1 ||
-        join_halves(get32(head + 24), get32(head + 28)) != first) {
+    version = 0;
+    if (read_all(fd, head, ARCHIVE_HEAD) == 0 && !memcmp(head, "DSAR", 4)) version = get32(head + 4);
+    if ((version != 1 && version != 2) || join_halves(get32(head + 24), get32(head + 28)) != first ||
+        (version == 2 && read_all(fd, head + ARCHIVE_HEAD, SEALED_HEAD - ARCHIVE_HEAD) != 0)) {
         (void)close(fd);
         return -1;
     }
+    if (version == 2) {
+        memcpy(sealed_by, head + ARCHIVE_HEAD, 16);
+        if (keys) db_keyring_check(keys, check);
+        *format = keys && !memcmp(check, head + ARCHIVE_HEAD, 16) ? ARCHIVE_OURS : ARCHIVE_OTHER;
+        if (fn && *format != ARCHIVE_OURS) {
+            (void)close(fd);
+            return -2;
+        }
+    }
     memcpy(identity, head + 8, 16);
     identity[16] = '\0';
-    at = ARCHIVE_HEAD;
+    at = version == 2 ? SEALED_HEAD : ARCHIVE_HEAD;
     *last = first - 1;
     bytes = NULL;
     capacity = 0;
+    altered = 0;
     for (;;) {
         unsigned long size, serial;
         db_stream_record_t r;
@@ -646,7 +692,23 @@ static int read_archive_file(const char *path, unsigned long first, char identit
             capacity = size;
         }
         if (size && read_all(fd, bytes, size) != 0) break;
-        if (get32(rec + 4) != db_crc32(db_crc32(0, rec + 8, RECORD_HEAD - 8), size ? bytes : rec, size)) break;
+        if (version == 1) {
+            if (get32(rec + 4) != db_crc32(db_crc32(0, rec + 8, RECORD_HEAD - 8), size ? bytes : rec, size)) break;
+        } else {
+            /* The head's CRC, the trailer's over the sealed bytes, then
+             * (when the records are read) the tag. */
+            if (get32(rec + 4) != db_crc32(0, rec + 8, RECORD_HEAD - 8) ||
+                read_all(fd, trailer, sizeof(trailer)) != 0 ||
+                get32(trailer + SEAL_TRAILER - 4) !=
+                    db_crc32(db_crc32(0, size ? bytes : rec, size), trailer, SEAL_TRAILER - 4))
+                break;
+            record_aad(aad, identity, rec);
+            if (fn && !db_keyring_open_record(keys, aad, sizeof(aad), bytes, size, trailer)) {
+                altered = 1;
+                break;
+            }
+            at += SEAL_TRAILER;
+        }
         *last = serial;
         at += RECORD_HEAD + (long)size;
         if (fn && !*stopped) {
@@ -665,7 +727,7 @@ static int read_archive_file(const char *path, unsigned long first, char identit
     free(bytes);
     (void)close(fd);
     *end = at;
-    return 0;
+    return altered ? -3 : 0;
 }
 
 static void archive_failed(db_t *db, const char *what)
@@ -683,7 +745,7 @@ static void archive_failed(db_t *db, const char *what)
 static int archive_start_file(db_t *db, unsigned long first)
 {
     struct db_archive *a;
-    unsigned char head[ARCHIVE_HEAD];
+    unsigned char head[SEALED_HEAD];
     char name[40], full[1100];
     a = db->archive;
     archive_file_name(first, name);
@@ -695,17 +757,18 @@ static int archive_start_file(db_t *db, unsigned long first)
     }
     memset(head, 0, sizeof(head));
     memcpy(head, "DSAR", 4);
-    put32(head + 4, 1);
+    put32(head + 4, a->keys ? 2 : 1);
     memcpy(head + 8, db_identity(db), 16);
     put32(head + 24, high_half(first));
     put32(head + 28, first & 0xFFFFFFFFUL);
-    if (write_all(a->fd, head, sizeof(head)) != 0) {
+    if (a->keys) db_keyring_check(a->keys, head + ARCHIVE_HEAD);
+    if (write_all(a->fd, head, a->keys ? SEALED_HEAD : ARCHIVE_HEAD) != 0) {
         archive_failed(db, "cannot write an archive file");
         return 0;
     }
     (void)sync_directory(a->path);
     a->first = first;
-    a->size = ARCHIVE_HEAD;
+    a->size = a->keys ? SEALED_HEAD : ARCHIVE_HEAD;
     return 1;
 }
 
@@ -715,6 +778,36 @@ static void archive_sync_file(db_t *db)
     a = db->archive;
     if (a->fd >= 0 && sync_fd(a->fd) != 0) archive_failed(db, "cannot sync an archive file");
     a->synced = now_double();
+}
+
+/* A sealed record's bytes, written as they are sealed, under a CRC-32. */
+typedef struct sealing {
+    int fd;
+    unsigned long crc;
+} sealing_t;
+
+static int put_sealed(void *user, const unsigned char *chunk, size_t size)
+{
+    sealing_t *w;
+    w = (sealing_t *)user;
+    w->crc = db_crc32(w->crc, chunk, size);
+    return write_all(w->fd, chunk, size) != 0;
+}
+
+/* The head, the record's bytes sealed and the trailer: 1 when written. */
+static int append_sealed(db_t *db, const unsigned char *head, const pending_t *p)
+{
+    unsigned char aad[16 + RECORD_HEAD - 8], trailer[SEAL_TRAILER];
+    sealing_t w;
+    if (write_all(db->archive->fd, head, RECORD_HEAD) != 0) return 0;
+    record_aad(aad, db_identity(db), head);
+    w.fd = db->archive->fd;
+    w.crc = 0;
+    if (!db_keyring_seal_chunks(db->archive->keys, aad, sizeof(aad), p->bytes, p->bytes ? p->size : 0, put_sealed,
+                                &w, trailer))
+        return 0;
+    put32(trailer + SEAL_TRAILER - 4, db_crc32(w.crc, trailer, SEAL_TRAILER - 4));
+    return write_all(db->archive->fd, trailer, sizeof(trailer)) == 0;
 }
 
 static void archive_append(db_t *db, const pending_t *p)
@@ -732,8 +825,14 @@ static void archive_append(db_t *db, const pending_t *p)
         }
         if (!archive_start_file(db, p->serial)) return;
     }
-    record_head(head, p);
-    if (write_all(a->fd, head, sizeof(head)) != 0 || (p->size && write_all(a->fd, p->bytes, p->size) != 0)) {
+    record_head(head, p, a->keys != NULL);
+    if (a->keys) {
+        if (!append_sealed(db, head, p)) {
+            archive_failed(db, "cannot append to an archive file");
+            return;
+        }
+        a->size += SEAL_TRAILER;
+    } else if (write_all(a->fd, head, sizeof(head)) != 0 || (p->size && write_all(a->fd, p->bytes, p->size) != 0)) {
         archive_failed(db, "cannot append to an archive file");
         return;
     }
@@ -787,6 +886,61 @@ static int lock_history(const char *path)
     return fd;
 }
 
+/* A key file's name in a history's directory: by its keys' check value. */
+static void keys_name(const unsigned char check[16], char out[48])
+{
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    strcpy(out, "dsadb-");
+    for (i = 0; i < 16; i++) {
+        out[6 + 2 * i] = hex[check[i] >> 4];
+        out[7 + 2 * i] = hex[check[i] & 15];
+    }
+    strcpy(out + 38, ".keys");
+}
+
+/* The store's key file beside the history's sealed files (replaced when
+ * a new key wraps the same keys): a recovery that holds the store's
+ * passphrase reads them with it. 1 when it is there. */
+static int keep_keys(const db_keyring_t *keys, const char *path)
+{
+    unsigned char check[16], now[DB_KEYS_BYTES];
+    char name[48], full[1100], temp[1100];
+    const unsigned char *file;
+    int fd, same;
+    db_keyring_check(keys, check);
+    keys_name(check, name);
+    sprintf(full, "%.1000s/%s", path, name);
+    file = db_keyring_file(keys);
+    fd = open(full, O_RDONLY);
+    if (fd >= 0) {
+        same = read_all(fd, now, sizeof(now)) == 0 && !memcmp(now, file, sizeof(now));
+        (void)close(fd);
+        if (same) return 1;
+    }
+    sprintf(temp, "%.1000s/%s.new", path, name);
+    fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 0;
+    if (write_all(fd, file, DB_KEYS_BYTES) != 0 || sync_fd(fd) != 0) {
+        (void)close(fd);
+        (void)unlink(temp);
+        return 0;
+    }
+    (void)close(fd);
+    if (rename(temp, full) != 0) {
+        (void)unlink(temp);
+        return 0;
+    }
+    (void)sync_directory(path);
+    return 1;
+}
+
+void db_archive_keys_changed(db_t *db)
+{
+    if (db && db->archive && db->archive->keys && !keep_keys(db->archive->keys, db->archive->path))
+        archive_failed(db, "cannot keep the store's key file in the archive");
+}
+
 /* Archiving into directory (made if missing), in its directory for this
  * history: every synced write from now on, after its last record. A
  * history's archive ahead of this store, or another server writing it,
@@ -833,12 +987,21 @@ db_status_t db_set_archive(db_t *db, const char *directory)
     a->lock = lock;
     a->last = db->stream_serial;
     a->reset_time = now_double();
+    a->keys = db_store_keys(db);
+    if (a->keys && !keep_keys(a->keys, path)) {
+        free(files.firsts);
+        (void)close(lock);
+        db_free(db, a);
+        return db_fail(db, DB_IO, 0, "cannot keep the store's key file in the archive");
+    }
     if (files.count) {
         unsigned long last, first;
+        unsigned char sealed_by[16];
         long end;
-        int stopped;
+        int stopped, format;
         first = files.firsts[files.count - 1];
-        if (read_archive_file(path, first, identity, &last, &end, NULL, NULL, &stopped) != 0) {
+        if (read_archive_file(path, first, identity, &last, &end, NULL, NULL, &stopped, a->keys, &format,
+                              sealed_by) != 0) {
             free(files.firsts);
             (void)close(lock);
             db_free(db, a);
@@ -857,8 +1020,11 @@ db_status_t db_set_archive(db_t *db, const char *directory)
             return db_fail(db, DB_STATE, 0, "the archive holds changes this database does not have: bring it "
                                             "forward from the archive (--recover-from) first");
         }
-        if (last == db->stream_serial && last >= first) {
-            /* Go on in that file, a torn record cut off. */
+        /* Go on in that file, a torn record cut off: one sealed with these
+         * keys, or plain if the store is (else the next record begins a
+         * file of its own). */
+        if (last == db->stream_serial && last >= first &&
+            format == (a->keys ? ARCHIVE_OURS : ARCHIVE_PLAIN)) {
             char name[40], full[1100];
             archive_file_name(first, name);
             sprintf(full, "%.1000s/%s", path, name);
@@ -954,14 +1120,40 @@ static int bounded_record(void *user, const db_stream_record_t *r)
     return b->fn ? b->fn(b->user, r) : 0;
 }
 
+/* Keys for files a history sealed under another store's: that store's
+ * key file in the history's directory, opened with pass (or, with none,
+ * DSADB_TEST_KEY's, as a store made without a key takes it). */
+static db_keyring_t *other_keys(db_t *db, const char *path, const unsigned char sealed_by[16],
+                                const unsigned char *pass, size_t size)
+{
+    unsigned char file[DB_KEYS_BYTES];
+    char name[48], full[1100];
+    int fd, got;
+    if (!pass) {
+        pass = (const unsigned char *)getenv("DSADB_TEST_KEY");
+        size = pass ? strlen((const char *)pass) : 0;
+    }
+    if (!pass || !size) return NULL;
+    keys_name(sealed_by, name);
+    sprintf(full, "%.1000s/%s", path, name);
+    fd = open(full, O_RDONLY);
+    if (fd < 0) return NULL;
+    got = read_all(fd, file, sizeof(file)) == 0;
+    (void)close(fd);
+    return got ? db_keyring_unwrap(db, file, pass, size) : NULL;
+}
+
 static db_status_t read_history_dir(db_t *db, const char *path, const char *identity, unsigned long from,
-                                    unsigned long limit, record_fn fn, void *user, unsigned long *next, int *stopped)
+                                    unsigned long limit, record_fn fn, void *user, unsigned long *next, int *stopped,
+                                    const unsigned char *pass, size_t pass_size)
 {
     archive_files_t files;
     size_t i;
     unsigned long expected;
     db_status_t status;
     bounded_t b;
+    db_keyring_t *other;
+    unsigned char other_check[16];
     *stopped = 0;
     *next = from;
     if (list_archive(path, &files) != 0) return db_fail(db, DB_IO, 0, "cannot read the archive directory");
@@ -971,18 +1163,44 @@ static db_status_t read_history_dir(db_t *db, const char *path, const char *iden
     b.user = user;
     b.limit = limit;
     b.past = 0;
+    other = NULL;
     for (i = 0; i < files.count && status == DB_OK; i++) {
         char found[17];
+        unsigned char sealed_by[16];
         unsigned long last;
         long end;
-        int halted;
+        int halted, rc, format;
         /* A later file starts past from: this one may hold it. */
         if (i + 1 < files.count && files.firsts[i + 1] <= from) continue;
         if (files.firsts[i] > expected) {
             if (expected <= limit) status = db_fail(db, DB_STATE, 0, "the archive has a gap before the records asked for");
             break;
         }
-        if (read_archive_file(path, files.firsts[i], found, &last, &end, bounded_record, &b, &halted) != 0) {
+        rc = read_archive_file(path, files.firsts[i], found, &last, &end, bounded_record, &b, &halted,
+                               db ? db_store_keys(db) : NULL, &format, sealed_by);
+        if (rc == -2) {
+            /* Sealed under another store's keys: its key file's. */
+            if (other && memcmp(other_check, sealed_by, 16)) {
+                db_keyring_free(db, other);
+                other = NULL;
+            }
+            if (!other && (other = other_keys(db, path, sealed_by, pass, pass_size)) != NULL)
+                db_keyring_check(other, other_check);
+            if (other)
+                rc = read_archive_file(path, files.firsts[i], found, &last, &end, bounded_record, &b, &halted,
+                                       other, &format, sealed_by);
+        }
+        if (rc == -2) {
+            status = db_fail_state(db, "28P01", DB_DENIED, 0, db && db_store_keys(db) ?
+                                   "the archive is sealed with another store's key" :
+                                   "the archive is sealed: read it from a store opened with its key");
+            break;
+        }
+        if (rc == -3) {
+            status = db_fail(db, DB_CORRUPT, 0, "an archive record was altered: it does not open under the key");
+            break;
+        }
+        if (rc != 0) {
             status = db_fail(db, DB_CORRUPT, 0, "an archive file is no archive file");
             break;
         }
@@ -1002,6 +1220,7 @@ static db_status_t read_history_dir(db_t *db, const char *path, const char *iden
         }
     }
     free(files.firsts);
+    if (other) db_keyring_free(db, other);
     *next = expected;
     return status;
 }
@@ -1015,6 +1234,13 @@ static db_status_t read_history_dir(db_t *db, const char *path, const char *iden
 db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
                             int (*fn)(void *user, const db_stream_record_t *record), void *user,
                             unsigned long *next)
+{
+    return db_archive_read_keyed(db, directory, NULL, 0, from, fn, user, next);
+}
+
+db_status_t db_archive_read_keyed(db_t *db, const char *directory, const void *pass, size_t pass_size,
+                                  unsigned long from, int (*fn)(void *user, const db_stream_record_t *record),
+                                  void *user, unsigned long *next)
 {
     char path[1100], own[17], ancestor[17];
     const char *history, *p;
@@ -1037,12 +1263,14 @@ db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
         while (*p && *p != ' ') p++;
         if (at > fork) continue;
         sprintf(path, "%.1000s/%s", directory, ancestor);
-        status = read_history_dir(db, path, ancestor, at, fork, fn, user, next, &stopped);
+        status = read_history_dir(db, path, ancestor, at, fork, fn, user, next, &stopped,
+                                  (const unsigned char *)pass, pass_size);
         if (status != DB_OK || stopped || *next <= fork) return status;
         at = *next;
     }
     history_path(directory, own[0] ? own : NULL, 0, path);
-    status = read_history_dir(db, path, own[0] ? own : NULL, at, (unsigned long)-1, fn, user, next, &stopped);
+    status = read_history_dir(db, path, own[0] ? own : NULL, at, (unsigned long)-1, fn, user, next, &stopped,
+                              (const unsigned char *)pass, pass_size);
     return status;
 }
 
@@ -1358,8 +1586,9 @@ static int recover_record(void *user, const db_stream_record_t *r)
  * in order up to a target: a time (UTC seconds and microseconds; records
  * at it included unless exclusive), or a serial (0: none). With neither,
  * to the archive's end. *applied counts them. */
-db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned long seconds, unsigned long micros,
-                          unsigned long target_serial, int inclusive, unsigned long *applied)
+db_status_t db_recover_to(db_t *db, const char *archive, const void *pass, size_t pass_size, int has_time,
+                          unsigned long seconds, unsigned long micros, unsigned long target_serial, int inclusive,
+                          unsigned long *applied)
 {
     recovery_t rc;
     unsigned long next;
@@ -1382,10 +1611,16 @@ db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned 
     /* One sync at the end: recovery's commits wait for it. */
     saved = db->settings[DB_SETTING_SYNCHRONOUS_COMMIT];
     db->settings[DB_SETTING_SYNCHRONOUS_COMMIT] = 0;
-    status = db_archive_read(db, archive, db->stream_serial + 1, recover_record, &rc, &next);
+    status = db_archive_read_keyed(db, archive, pass, pass_size, db->stream_serial + 1, recover_record, &rc, &next);
     db->settings[DB_SETTING_SYNCHRONOUS_COMMIT] = saved;
     if (status == DB_OK) status = rc.status;
-    if (db->live && db_sync(db) != DB_OK && status == DB_OK) status = db->error.code;
+    /* What was applied made durable; a failure's message kept. */
+    if (db->live) {
+        db_error_t failure;
+        failure = db->error;
+        if (db_sync(db) != DB_OK && status == DB_OK) status = db->error.code;
+        else if (status != DB_OK) db->error = failure;
+    }
     /* Stopped short of the archive's end: the archive goes on past this
      * point, and the database's later changes would take serials it has
      * already given other records. A history of its own begins here (as
@@ -1397,6 +1632,13 @@ db_status_t db_recover_to(db_t *db, const char *archive, int has_time, unsigned 
 
 db_status_t db_recover(db_t *db, const char *archive, const char *target_time, unsigned long target_serial,
                        int inclusive, unsigned long *applied)
+{
+    return db_recover_with_key(db, archive, NULL, 0, target_time, target_serial, inclusive, applied);
+}
+
+db_status_t db_recover_with_key(db_t *db, const char *archive, const void *key, size_t key_size,
+                                const char *target_time, unsigned long target_serial, int inclusive,
+                                unsigned long *applied)
 {
     db_value_t at;
     db_status_t status;
@@ -1413,7 +1655,8 @@ db_status_t db_recover(db_t *db, const char *archive, const char *target_time, u
         seconds = (unsigned long)(at.u.temporal.day - 719162L) * 86400UL + (unsigned long)at.u.temporal.second;
         micros = (unsigned long)at.u.temporal.microsecond;
     }
-    return db_recover_to(db, archive, target_time != NULL, seconds, micros, target_serial, inclusive, applied);
+    return db_recover_to(db, archive, key_size ? key : NULL, key_size, target_time != NULL, seconds, micros,
+                         target_serial, inclusive, applied);
 }
 
 /* ---- standby ----------------------------------------------------------------- */
