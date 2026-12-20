@@ -66,6 +66,7 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/window.c` | Window function binding, row buffering, partition sorts, frames and QUALIFY |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
+| `src/jsonb.c` | Binary documents: JSON parsed once into a versioned, canonical form navigated in place, checked before it is trusted; printed as written or as PostgreSQL's jsonb, with jsonb's order and a matching hash |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |
 | `src/mutation.c` | Stage row updates/deletes, validate primary-key changes, evaluate CHECK and RETURNING |
 | `src/reference.c` | Foreign keys: binding parents, statement-level checks and referential actions over the journal |

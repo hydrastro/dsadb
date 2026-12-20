@@ -1,0 +1,70 @@
+#ifndef DSADB_JSONB_H
+#define DSADB_JSONB_H
+
+#include "internal.h"
+
+/* jsonb.c: binary documents. JSON parsed once into a form navigated
+ * without parsing it again: an object's members found by a binary search
+ * of their keys, an array's elements by their position, any value's
+ * extent from its first bytes. The form is versioned (its first byte) and
+ * canonical: a document has one encoding, which db_jsonb_check accepts
+ * and no other bytes, so equal documents are equal bytes and a document
+ * read back from disk or the network is checked before it is trusted. */
+
+#define DB_JSONB_VERSION 1
+/* Containers nested deeper are refused, as JSON text's are. */
+#define DB_JSONB_MAX_DEPTH 128
+
+typedef enum db_jsonb_kind {
+    DB_JSONB_NULL, DB_JSONB_FALSE, DB_JSONB_TRUE, DB_JSONB_NUMBER, DB_JSONB_STRING, DB_JSONB_ARRAY,
+    DB_JSONB_OBJECT
+} db_jsonb_kind_t;
+
+/* A value inside a checked document: its first byte and its bytes. */
+typedef struct db_jsonb {
+    const unsigned char *at;
+    size_t size;
+} db_jsonb_t;
+
+/* JSON text (RFC 8259) as a new document in *out (db_alloc'd, *size
+ * bytes). DB_FORMAT for text that is no JSON, with the byte where it
+ * fails in *error_at; DB_RANGE for a document over 4 GB. Whitespace goes;
+ * numbers keep their spelling; of members of one key the last is kept, in
+ * its place. */
+db_status_t db_jsonb_encode(db_t *db, const char *text, size_t n, unsigned char **out, size_t *size,
+                            size_t *error_at);
+/* 1 if doc is a document's one encoding, else 0. Reads no byte past size. */
+int db_jsonb_check(const unsigned char *doc, size_t size);
+/* A checked document's value. */
+void db_jsonb_root(const unsigned char *doc, size_t size, db_jsonb_t *out);
+db_jsonb_kind_t db_jsonb_kind(const db_jsonb_t *v);
+/* An array's elements or an object's members; 0 for any other value. */
+size_t db_jsonb_count(const db_jsonb_t *v);
+/* An array's element i: 1, or 0 past its end or for no array. */
+int db_jsonb_element(const db_jsonb_t *array, size_t i, db_jsonb_t *out);
+/* An object's member of key (n bytes, UTF-8): 1, or 0. */
+int db_jsonb_member(const db_jsonb_t *object, const char *key, size_t n, db_jsonb_t *out);
+/* An object's member i in its document order, its key and value: 1, or 0. */
+int db_jsonb_member_at(const db_jsonb_t *object, size_t i, db_text_t *key, db_jsonb_t *value);
+/* The same in key order: a shorter key first, keys of one length bytewise
+ * (PostgreSQL's jsonb order). */
+int db_jsonb_member_sorted(const db_jsonb_t *object, size_t i, db_text_t *key, db_jsonb_t *value);
+/* A string's bytes or a number's spelling: 1, or 0 for another value. */
+int db_jsonb_scalar(const db_jsonb_t *v, db_text_t *out);
+/* The value as JSON text, strings escaped only where JSON must be: in
+ * DB_JSONB_TEXT_DOCUMENT form compact, members in document order and
+ * numbers as spelled; in DB_JSONB_TEXT_SQL form as PostgreSQL prints
+ * jsonb (members in key order, ", " and ": " between, numbers as its
+ * numeric prints them: 1e2 as 100, 1.50 as 1.50). Writes at most room
+ * bytes of it to out (which may be NULL) and returns its whole length. */
+enum { DB_JSONB_TEXT_DOCUMENT, DB_JSONB_TEXT_SQL };
+size_t db_jsonb_text(const db_jsonb_t *v, int form, char *out, size_t room);
+/* PostgreSQL's jsonb order: null, strings (bytewise), numbers (by value),
+ * false, true, arrays (the longer greater, else element by element), then
+ * objects (the more members greater, else key and value by value in key
+ * order). Negative, 0 or positive. */
+int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b);
+/* A hash that values equal under db_jsonb_compare share. */
+unsigned long db_jsonb_hash(const db_jsonb_t *v);
+
+#endif

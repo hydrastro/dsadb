@@ -29,7 +29,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, with their temporary files and their archive of changes sealed too, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
 | Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and GQL's path variables over quantified edges. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
-| Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | A versioned binary document codec (D01). |
+| Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. | The JSONB type over the binary document codec, and its path operators (D01). |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. Write-optimized storage is its own task (W03). |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates (with HAVING), DISTINCT and joined rows from each statement's changes. | Cubes answered from incremental views; outer joins in them (A04). |
@@ -291,7 +291,13 @@ privileges and policies and ranks exactly.
   and composite queries (`UNION`, `EXCEPT`, `INTERSECT`, `OTHERWISE`) run;
   a RETURN after a change to one element runs; path variables over
   quantified edges, and a RETURN after changes to paths, remain.
-- **A binary document codec (D01)**, versioned, beside the JSON text.
+- **Binary documents (D01).** The codec (`src/jsonb.c`) is in: JSON
+  parsed once into a versioned, canonical form that is navigated in
+  place (members by a binary search of their keys, elements by
+  position), checked before it is trusted, and printed in the document's
+  own order or as PostgreSQL prints jsonb, with jsonb's order and a hash
+  to match. The `JSONB` type over it, which is still kept as text, and
+  its path operators remain.
 
 ## Not planned
 
