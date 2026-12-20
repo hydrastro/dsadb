@@ -281,8 +281,12 @@ typedef struct db_value {
         struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
         struct db_table *relation;        /* Sequence functions: the bound sequence. */
         /* bytea: the type spelled BYTEA, whose text input is PostgreSQL's
-         * (\x hex, or backslash escapes) rather than the text's bytes. */
-        struct { unsigned char precision, scale, smallint, fixed_char, bytea; long char_limit, cardinality; } cast;
+         * (\x hex, or backslash escapes) rather than the text's bytes;
+         * style: SQL Server's CONVERT style plus one (0 for none). */
+        struct {
+            unsigned char precision, scale, smallint, fixed_char, bytea, style;
+            long char_limit, cardinality;
+        } cast;
         struct { int type; unsigned char scale; } variable; /* OP_VARIABLE: the declared type. */
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
@@ -4013,6 +4017,9 @@ enum {
     DB_DATEPART_MILLISECOND, DB_DATEPART_MICROSECOND, DB_DATEPART_NANOSECOND, DB_DATEPART_TZOFFSET,
     DB_DATEPART_ISO_WEEK
 };
+db_status_t db_convert_styled(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
+                              db_value_t *out);
+db_status_t db_format_net(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_dialect_date_function(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
                                      db_value_t *out);
 /* SQLite's date and time functions (sqlite_dates.c): NULL where SQLite

@@ -679,6 +679,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             return DB_OK;
         }
     }
+    if (op == OP_FORMAT && (ins->index == 2 || ins->index == 3) &&
+        (db_is_temporal((int)args[0].u.basic.integer) || db_is_numeric((int)args[0].u.basic.integer))) {
+        /* SQL Server's FORMAT (value, format[, culture]). */
+        for (i = 1; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_FORMAT) {
         /* format(text, ...): a format string, then values of any type. */
         for (i = 0; i < ins->index; i++) {
@@ -1444,6 +1454,8 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         out->u.basic.text.size=strlen(name);
         return DB_OK;
     }
+    if (op == OP_FORMAT && ins->index >= 2 && (db_is_temporal(args[0].type) || db_is_numeric(args[0].type)))
+        return db_format_net(stmt, ins, args, out);     /* SQL Server's FORMAT (value, format[, culture]). */
     if ((op >= OP_CONCAT && op <= OP_OVERLAY) || op == OP_FORMAT) return db_string_function(stmt,ins,args,out);
     if (op == OP_ASCII || op == OP_CHR || op == OP_WIDTH_BUCKET) return db_code_function(stmt, ins, args, out);
     if (op == OP_ENCODE || op == OP_DECODE) return db_codec_function(stmt, ins, args, out);
@@ -1714,6 +1726,7 @@ numeric_range:
         }
         return rc;
     }
+    if (op == OP_CAST && ins->value.u.cast.style) return db_convert_styled(stmt, ins, args, out);
     if (op == OP_TRUNC && db_is_temporal(args[0].type)) {
         db_instruction_t trunc;
         trunc = *ins;

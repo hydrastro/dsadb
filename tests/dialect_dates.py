@@ -7,9 +7,10 @@ seeded random ones, under three time zones) giving SQLite's answer; with
 a Python whose SQLite is as new as the corpus's, seeded random queries
 are compared with it as well. MySQL: WEEK and YEARWEEK in their eight
 modes, INTERVAL n unit (and the compound units), DATE and TIME of a
-datetime. Oracle: TRUNC of datetimes by its formats. SQL Server: DATEPART
-and DATENAME. Then the same through a table, a view and a reopened
-database.
+datetime. Oracle: TRUNC of datetimes by its formats, SYSDATE and
+SYSTIMESTAMP. SQL Server: DATEPART and DATENAME, CONVERT with its date
+styles both ways, FORMAT with .NET's format strings, and its type names.
+Then the same through a table, a view and a reopened database.
 
 Usage: dialect_dates.py DSADB_MODULE.so
 """
@@ -167,6 +168,100 @@ CASES = [
     ("DATENAME(weekday, '2007-10-30')", "Tuesday"), ("DATENAME(year, '2007-10-30')", "2007"),
     ("DATENAME(tzoffset, TIMESTAMPTZ '2007-10-30 12:15:32-05:10')", "-05:10"),
     ("DATENAME(dw, DATE '2024-05-19')", "Sunday"),
+    # CONVERT's date styles, to text.
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.123456', 0)", "Jan 31 2024 10:20AM"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-05 09:05:30.123456', 100)", "Jan  5 2024  9:05AM"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 1)", "01/31/24"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 101)", "01/31/2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 2)", "24.01.31"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 102)", "2024.01.31"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 103)", "31/01/2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 104)", "31.01.2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 105)", "31-01-2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 106)", "31 Jan 2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 107)", "Jan 31, 2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 108)", "10:20:30"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 22:20:30.123456', 109)", "Jan 31 2024 10:20:30:123PM"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 110)", "01-31-2024"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 111)", "2024/01/31"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 112)", "20240131"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 113)", "31 Jan 2024 10:20:30:500"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 114)", "10:20:30:500"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 120)", "2024-01-31 10:20:30"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 121)", "2024-01-31 10:20:30.500"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 126)", "2024-01-31T10:20:30.500"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30', 126)", "2024-01-31T10:20:30"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 10:20:30.5', 127)", "2024-01-31T10:20:30.500Z"),
+    ("CONVERT(VARCHAR(30), TIMESTAMP '2024-01-31 15:20:30', 22)", "01/31/24  3:20:30 PM"),
+    ("CONVERT(VARCHAR(10), TIMESTAMP '2024-01-31 10:20:30', 120)", "2024-01-31"),
+    ("CONVERT(VARCHAR(30), DATE '2024-01-31', 100)", "Jan 31 2024"),
+    ("CONVERT(VARCHAR(30), TIME '10:20:30', 100)", "10:20AM"),
+    ("CONVERT(VARCHAR(40), TIMESTAMPTZ '2024-07-05 21:05:03.25+02', 126)", "2024-07-05T21:05:03.250+02:00"),
+    ("CONVERT(VARCHAR(40), TIMESTAMPTZ '2024-07-05 21:05:03.25+02', 127)", "2024-07-05T19:05:03.250Z"),
+    # And from text.
+    ("CONVERT(DATE, '31/01/2024', 103)", "2024-01-31"),
+    ("CONVERT(DATETIME, '01/31/2024 10:20 PM', 101)", "2024-01-31 22:20:00"),
+    ("CONVERT(DATETIME, '20240131', 112)", "2024-01-31 00:00:00"),
+    ("CONVERT(DATETIME, 'Jan 31 2024 10:20AM', 100)", "2024-01-31 10:20:00"),
+    ("CONVERT(DATETIME2, '31 Jan 2024 10:20:30:123', 113)", "2024-01-31 10:20:30.123"),
+    ("CONVERT(DATE, '31.01.24', 4)", "2024-01-31"), ("CONVERT(DATE, '31.01.60', 4)", "1960-01-31"),
+    ("CONVERT(DATETIME, '2024-01-31T10:20:30Z', 127)", "2024-01-31 10:20:30"),
+    ("CONVERT(DATE, 'January 31, 2024', 107)", "2024-01-31"),
+    ("CONVERT(DATETIME, '31/13/2024', 103)", "ERR 22007"), ("CONVERT(DATE, 'nonsense', 103)", "ERR 22007"),
+    ("CONVERT(VARCHAR(30), DATE '2024-01-31', 50)", "ERR 22007"),
+    # CONVERT without a style, and MySQL's CONVERT.
+    ("CONVERT(INT, '42')", "42"), ("CONVERT(DECIMAL(10,2), '3.14159')", "3.14"), ("CONVERT(VARCHAR, 42)", "42"),
+    ("TRY_CONVERT(INT, 'x')", None), ("CONVERT('42', SIGNED)", "42"), ("CONVERT('2024-01-31', DATE)", "2024-01-31"),
+    ("CONVERT('abc' USING utf8mb4)", "abc"), ("CONVERT(3.7, CHAR)", "3.7"), ("CONVERT(3.7, CHAR(1))", "3"),
+    # SQL Server's type names.
+    ("CAST('2024-01-31 10:20:30.123456' AS DATETIME2)", "2024-01-31 10:20:30.123456"),
+    ("CAST('2024-01-31 10:20:30.123456' AS DATETIME2(7))", "2024-01-31 10:20:30.123456"),
+    ("CAST('2024-01-31 10:20:30.5' AS SMALLDATETIME)", "2024-01-31 10:20:31"),
+    ("CAST(1 AS BIT)", "1"), ("CAST('12.345678' AS MONEY)", "12.3457"), ("CAST('-5' AS SIGNED)", "-5"),
+    ("CAST('abc' AS VARCHAR(MAX))", "abc"), ("CAST('abc' AS NVARCHAR(MAX))", "abc"),
+    ("CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UNIQUEIDENTIFIER)", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+    ("DATEPART(tzoffset, CAST('2007-10-30 12:15:32 +05:10' AS DATETIMEOFFSET(7)))", "310"),
+    # FORMAT: datetimes.
+    ("FORMAT(TIMESTAMP '2024-01-05 09:05:03.1234', 'yyyy-MM-dd HH:mm:ss.fff')", "2024-01-05 09:05:03.123"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'dddd, MMMM d, yyyy h:mm tt')", "Friday, January 5, 2024 9:05 PM"),
+    ("FORMAT(DATE '2024-01-05', 'd')", "1/5/2024"), ("FORMAT(DATE '2024-01-05', 'D')", "Friday, January 5, 2024"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'g')", "1/5/2024 9:05 PM"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'G')", "1/5/2024 9:05:03 PM"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'f')", "Friday, January 5, 2024 9:05 PM"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'F')", "Friday, January 5, 2024 9:05:03 PM"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'M')", "January 5"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'Y')", "January 2024"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03.5', 'o')", "2024-01-05T21:05:03.5000000"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 's')", "2024-01-05T21:05:03"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'u')", "2024-01-05 21:05:03Z"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'R')", "Fri, 05 Jan 2024 21:05:03 GMT"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'MMM dd yy')", "Jan 05 24"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'ss.FFF')", "03"),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'h')", None), ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', '%h')", "9"),
+    ("FORMAT(TIMESTAMPTZ '2024-07-05 21:05:03+02', 'yyyy-MM-dd HH:mm zzz K')", "2024-07-05 21:05 +02:00 +02:00"),
+    ("FORMAT(TIMESTAMPTZ '2024-07-05 21:05:03+02', 'o')", "2024-07-05T21:05:03.0000000+02:00"),
+    ("FORMAT(TIMESTAMPTZ '2024-07-05 21:05:03+02', 'u')", "2024-07-05 19:05:03Z"),
+    # Times, as .NET's TimeSpan (the reference's examples first).
+    ("FORMAT(TIME '07:35:00', 'hh\\.mm')", "07.35"), ("FORMAT(TIME '07:35:00', 'hh:mm')", None),
+    ("FORMAT(TIME '07:35:12.5', 'c')", "07:35:12.5000000"), ("FORMAT(TIME '07:35:12.5', 'g')", "7:35:12.5"),
+    ("FORMAT(TIME '07:35:12', 'G')", "0:07:35:12.0000000"),
+    # Numbers.
+    ("FORMAT(1234567.891, 'N')", "1,234,567.89"), ("FORMAT(1234567.891, 'N0')", "1,234,568"),
+    ("FORMAT(-1234.5, 'C')", "($1,234.50)"), ("FORMAT(0.1234, 'P')", "12.34 %"), ("FORMAT(0.1234, 'P1')", "12.3 %"),
+    ("FORMAT(42, 'D5')", "00042"), ("FORMAT(-42, 'D')", "-42"), ("FORMAT(255, 'X')", "FF"),
+    ("FORMAT(255, 'x4')", "00ff"), ("FORMAT(-1, 'X')", "FFFFFFFF"), ("FORMAT(1.5, 'D')", None),
+    ("FORMAT(1234.5678, 'E')", "1.234568E+003"), ("FORMAT(1234.5678, 'e2')", "1.23e+003"),
+    ("FORMAT(1234.5678, 'F')", "1234.57"), ("FORMAT(1234.5678, 'F3')", "1234.568"),
+    ("FORMAT(1234.5678, 'G')", "1234.5678"), ("FORMAT(CAST(2.675 AS DOUBLE PRECISION), 'F2')", "2.68"),
+    ("FORMAT(CAST(1 AS DOUBLE PRECISION) / 3, 'G')", "0.333333333333333"),
+    ("FORMAT(123456789, '###-##-####')", "123-45-6789"), ("FORMAT(1234567890, '(###) ###-####')", "(123) 456-7890"),
+    ("FORMAT(1234.5, '#,##0.00')", "1,234.50"), ("FORMAT(0.5, '#.##')", ".5"), ("FORMAT(0, '#.##')", ""),
+    ("FORMAT(5, '000')", "005"), ("FORMAT(0.256, '0.0%')", "25.6%"), ("FORMAT(-5, '0;(0);zero')", "(5)"),
+    ("FORMAT(0, '0;(0);zero')", "zero"), ("FORMAT(1234567, '#,0,')", "1,235"),
+    ("FORMAT(12.3, '$#,##0.00')", "$12.30"), ("FORMAT(12, '0.00 ''units''')", "12.00 units"),
+    ("FORMAT(NULL, 'N')", None), ("FORMAT(1.5, NULL)", None), ("FORMAT(DATE '2024-01-01', 'Q')", None),
+    ("FORMAT(TIMESTAMP '2024-01-05 21:05:03', 'd', 'en-US')", "1/5/2024"),
+    ("FORMAT(1.5, 'N', 'de-DE')", "ERR 0A000"),
     # PostgreSQL's format stays PostgreSQL's.
     ("format('%s-%s', 1, 2)", "1-2"),
 ]
@@ -181,23 +276,38 @@ def cases(dsadb):
         except dsadb.Error as e:
             got = "ERR " + e.sqlstate
         check(got, want, expression)
+    # Oracle's SYSDATE (whole seconds) and SYSTIMESTAMP, in defaults too.
+    row = db.execute("SELECT CAST(SYSDATE AS TEXT), SYSTIMESTAMP IS NOT NULL, SYSDATE() IS NOT NULL")[0]
+    check((len(row[0]), row[0][10], row[1], row[2]), (19, " ", True, True), "SYSDATE")
+    db.execute("CREATE TABLE stamped (id INTEGER, d DATE DEFAULT SYSDATE, ts TIMESTAMP DEFAULT SYSDATE, "
+               "tz TIMESTAMP WITH TIME ZONE DEFAULT SYSTIMESTAMP)")
+    db.execute("INSERT INTO stamped (id) VALUES (1)")
+    check(db.execute("SELECT d = CURRENT_DATE, ts IS NOT NULL, tz IS NOT NULL, TRUNC(SYSDATE) = CURRENT_DATE "
+                     "FROM stamped")[0], (True, True, True, True), "SYSDATE defaults")
     # A column named interval is still a column.
     db.execute("CREATE TABLE spans (interval INTEGER)")
     db.execute("INSERT INTO spans VALUES (5)")
     check(db.execute("SELECT interval + 1 FROM spans")[0][0], 6, "column named interval")
+    # CONVERT's styles tell expressions apart.
+    db.execute("CREATE TABLE moments (at TIMESTAMP, n DECIMAL(12,3))")
+    db.execute("INSERT INTO moments VALUES (TIMESTAMP '2024-01-31 10:20:30', 1234.5), "
+               "(TIMESTAMP '2024-02-01 08:00:00', -2), (TIMESTAMP '2024-01-31 23:00:00', 0)")
+    rows = db.execute("SELECT CONVERT(VARCHAR(10), at, 103), CONVERT(VARCHAR(10), at, 101), COUNT(*) FROM moments "
+                      "GROUP BY CONVERT(VARCHAR(10), at, 103), CONVERT(VARCHAR(10), at, 101) ORDER BY 1")
+    check([tuple(r) for r in rows], [("01/02/2024", "02/01/2024", 1), ("31/01/2024", "01/31/2024", 2)], "styles")
 
 
 def reopened(dsadb):
-    """A view's dialect functions through a reopened database."""
+    """A view's CONVERT and FORMAT through a reopened database."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "db")
         db = dsadb.connect(live=path)
         db.execute("CREATE TABLE moments (at TIMESTAMP, n DECIMAL(12,3))")
         db.execute("INSERT INTO moments VALUES (TIMESTAMP '2024-01-31 10:20:30', 1234.5)")
-        db.execute("CREATE VIEW shown AS SELECT DATENAME(month, at) AS day, WEEK(at, 3) AS amount, "
+        db.execute("CREATE VIEW shown AS SELECT CONVERT(VARCHAR(10), at, 103) AS day, FORMAT(n, 'N2') AS amount, "
                    "DATEPART(week, at) AS week, strftime('%j', at) AS yday, TRUNC(at, 'MM') AS month FROM moments")
         want = db.execute("SELECT day, amount, week, yday, CAST(month AS TEXT) FROM shown")[0]
-        check(tuple(want), ("January", 5, 5, "031", "2024-01-01 00:00:00"), "view")
+        check(tuple(want), ("31/01/2024", "1,234.50", 5, "031", "2024-01-01 00:00:00"), "view")
         db.close()
         db = dsadb.connect(live=path)
         check(tuple(db.execute("SELECT day, amount, week, yday, CAST(month AS TEXT) FROM shown")[0]), tuple(want),

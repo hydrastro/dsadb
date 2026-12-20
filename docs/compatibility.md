@@ -194,6 +194,8 @@ SELECT date('2024-01-31', '+1 month', 'floor'), strftime('%j %W', d), julianday(
 SELECT DATE_ADD(d, INTERVAL 2 WEEK), d - INTERVAL '1-2' YEAR_MONTH, WEEK(d, 3), YEARWEEK(d), DATE(ts);
 SELECT TRUNC(d, 'MM'), TRUNC(ts, 'HH'), TRUNC(d, 'IW');                       -- Oracle
 SELECT DATEPART(iso_week, d), DATENAME(weekday, d), DATEPART(tzoffset, tz);   -- SQL Server
+SELECT CONVERT(VARCHAR(10), ts, 103), CONVERT(DATETIME, '31/01/2024', 103), FORMAT(n, 'N2'),
+       FORMAT(ts, 'dddd, MMMM d, yyyy'), FORMAT(n, '#,##0.00;(#,##0.00)'), SYSDATE;
 ```
 
 SQLite's `date`, `time`, `datetime`, `julianday`, `unixepoch` and
@@ -222,6 +224,29 @@ time; another format is 22007. SQL Server's DATEPART and DATENAME take
 every datepart and its abbreviations (weeks start on Sunday, as with
 DATEFIRST 7; ISO_WEEK; TZOFFSET of a zoned value), a time's date parts
 being January 1, 1900's.
+
+SQL Server's CONVERT(type, x[, style]) and TRY_CONVERT write and read
+datetimes by its date styles: 0 to 14 and 100 to 114, 20 to 25, 120,
+121, 126 and 127, styles 1 to 12 with two-digit years (read as 1950 to
+2049); a date leaves out a style's time, a time its date. Without a
+style CONVERT is CAST, and MySQL's CONVERT(x, type) and CONVERT(x USING
+utf8mb4) are its CAST too (CHAR without a length keeps the whole text).
+FORMAT(value, format[, culture]) is SQL Server's when the value is a
+datetime or a number: .NET's custom and standard date formats (`d`,
+`D`, `f`, `F`, `g`, `G`, `M`, `o`, `R`, `s`, `t`, `T`, `u`, `Y`), a TIME
+as .NET's TimeSpan (`hh\.mm`, `c`, `g`, `G`), and numbers by C, D, E,
+F, G, N, P, R and X with a precision, or by custom patterns (`#,##0.00`,
+`(###) ###-####`, sections for negatives and zero, `%`, quoted text),
+as .NET Framework writes them in the en-US culture: a double is read to
+15 digits and rounded half away from zero, `P` puts a space before `%`,
+and `C` writes a negative amount in parentheses. Other cultures are
+0A000, and a format .NET rejects gives NULL, as in SQL Server.
+FORMAT(text, ...) stays PostgreSQL's. DATETIME2, SMALLDATETIME,
+DATETIMEOFFSET, MONEY, SMALLMONEY, UNIQUEIDENTIFIER, VARCHAR(MAX) and
+NVARCHAR(MAX) name types (DATETIME2(7) and DATETIMEOFFSET(7) keep
+microseconds), as do MySQL's SIGNED and UNSIGNED in CAST. Oracle's
+SYSDATE (to the second) and SYSTIMESTAMP need no parentheses, in queries
+and in column defaults.
 
 ## Other engines' functions and syntax
 

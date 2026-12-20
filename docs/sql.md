@@ -238,8 +238,9 @@ expressions use UTC. On NixOS, run the event-duration report with
 - Other engines' date functions answer as those engines do: SQLite's
   `date`, `time`, `datetime`, `julianday`, `unixepoch` and `strftime`
   with its modifiers, MySQL's `INTERVAL n unit`, `WEEK` and `YEARWEEK`,
-  Oracle's `TRUNC` of a datetime, and SQL Server's `DATEPART` and
-  `DATENAME` ([details](compatibility.md#other-engines-date-and-time-functions)).
+  Oracle's `TRUNC` of a datetime and `SYSDATE`, and SQL Server's
+  `DATEPART`, `DATENAME`, `CONVERT` with its date styles and `FORMAT`
+  ([details](compatibility.md#other-engines-date-and-time-functions)).
 - C callers bind ISO strings with `db_bind_date`, `db_bind_time` and
   `db_bind_timestamp`. Results carry their temporal type tag and expose
   NUL-terminated ISO strings in the vector's counted `texts` array.

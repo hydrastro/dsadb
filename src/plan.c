@@ -250,6 +250,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
             x->value.u.cast.scale != y->value.u.cast.scale ||
             x->value.u.cast.smallint != y->value.u.cast.smallint ||
             x->value.u.cast.fixed_char != y->value.u.cast.fixed_char ||
+            x->value.u.cast.style != y->value.u.cast.style ||
             x->value.u.cast.char_limit != y->value.u.cast.char_limit)) return 0;
         if (x->op == OP_LITERAL && (x->value.type != y->value.type ||
             (x->value.type == DB_DECIMAL && x->value.u.num.scale != y->value.u.num.scale) ||

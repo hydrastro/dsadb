@@ -1343,15 +1343,16 @@ static db_type_t temporal_keyword(const parser_t *p)
     if (keyword(p,"date")) return DB_DATE;
     if (keyword(p,"time")) return DB_TIME;
     if (keyword(p,"timestamp")) return DB_TIMESTAMP;
-    /* MySQL's DATETIME: a TIMESTAMP without a time zone. */
-    if (keyword(p,"datetime")) return DB_TIMESTAMP;
+    /* MySQL's DATETIME: a TIMESTAMP without a time zone; SQL Server's
+     * DATETIME2 and SMALLDATETIME too. */
+    if (keyword(p,"datetime") || keyword(p, "datetime2") || keyword(p, "smalldatetime")) return DB_TIMESTAMP;
     return DB_NULL;
 }
 
 /* TIMESTAMPTZ and TIMETZ, as PostgreSQL abbreviates WITH TIME ZONE. */
 static db_type_t zoned_keyword(const parser_t *p)
 {
-    if (keyword(p,"timestamptz")) return DB_TIMESTAMP_TZ;
+    if (keyword(p,"timestamptz") || keyword(p, "datetimeoffset")) return DB_TIMESTAMP_TZ;
     if (keyword(p,"timetz")) return DB_TIME_TZ;
     return DB_NULL;
 }
@@ -1372,7 +1373,12 @@ static int session_value(const parser_t *p)
 static db_type_t clock_keyword(const parser_t *p)
 {
     /* CURRENT_TIME and CURRENT_TIMESTAMP are WITH TIME ZONE (6.32), as in
-     * PostgreSQL; LOCALTIME and LOCALTIMESTAMP the session's local time. */
+     * PostgreSQL; LOCALTIME and LOCALTIMESTAMP the session's local time;
+     * Oracle's SYSDATE (whole seconds) and SYSTIMESTAMP without
+     * parentheses. */
+    if ((keyword(p, "sysdate") || keyword(p, "systimestamp")) && !p->quoted &&
+        !followed_by(p, TK_LPAREN, NULL) && !followed_by(p, TK_DOT, NULL))
+        return keyword(p, "sysdate") ? DB_TIMESTAMP : DB_TIMESTAMP_TZ;
     if (keyword(p,"current_date")) return DB_DATE;
     if (keyword(p,"current_time")) return DB_TIME_TZ;
     if (keyword(p,"localtime")) return DB_TIME;
@@ -1831,16 +1837,19 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         return 1;
     }
     if (zoned_keyword(p) != DB_NULL) {
+        int seven;
+        /* SQL Server's DATETIMEOFFSET(7): microseconds here. */
+        seven = keyword(p, "datetimeoffset");
         column->type = zoned_keyword(p);
         column->precision = 6;
         advance(p);
         if (p->token == TK_LPAREN) {
             advance(p);
-            if (p->token != TK_NUMBER || p->number > 6) {
+            if (p->token != TK_NUMBER || p->number > (seven ? 7UL : 6UL)) {
                 parse_fail(p,DB_RANGE,"fractional seconds precision must be 0 through 6");
                 return 1;
             }
-            column->precision = (unsigned char)p->number;
+            column->precision = (unsigned char)(p->number > 6 ? 6 : p->number);
             advance(p);
             expect(p,TK_RPAREN);
         }
@@ -1878,20 +1887,23 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         return 1;
     }
     if (temporal != DB_NULL) {
-        int mysql;
-        /* MySQL's DATETIME has whole seconds unless it says otherwise. */
-        mysql = keyword(p, "datetime");
+        int mysql, seven;
+        /* MySQL's DATETIME and SQL Server's SMALLDATETIME have whole
+         * seconds unless they say otherwise; DATETIME2(7) keeps
+         * microseconds here. */
+        mysql = keyword(p, "datetime") || keyword(p, "smalldatetime");
+        seven = keyword(p, "datetime2");
         column->type = temporal;
         advance(p);
         if (temporal != DB_DATE) {
             column->precision = mysql ? 0 : 6;
             if (p->token == TK_LPAREN) {
                 advance(p);
-                if (p->token != TK_NUMBER || p->number > 6) {
+                if (p->token != TK_NUMBER || p->number > (seven ? 7UL : 6UL)) {
                     parse_fail(p,DB_RANGE,"fractional seconds precision must be 0 through 6");
                     return 1;
                 }
-                column->precision = (unsigned char)p->number;
+                column->precision = (unsigned char)(p->number > 6 ? 6 : p->number);
                 advance(p);
                 expect(p,TK_RPAREN);
             }
@@ -1952,6 +1964,13 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
     } else if (take_keyword(p, "bigint") || take_keyword(p, "int8")) {
         column->type = DB_BIGINT;
         if (p->token == TK_LPAREN) display_width(p, 0);
+    }
+    else if (keyword(p, "money") || keyword(p, "smallmoney")) {
+        /* SQL Server's MONEY and SMALLMONEY: four places. */
+        column->type = DB_DECIMAL;
+        column->precision = keyword(p, "money") ? 19 : 10;
+        column->scale = 4;
+        advance(p);
     }
     else if (take_keyword(p, "decimal") || take_keyword(p, "numeric")) {
         /* Without a precision: PostgreSQL's unconstrained numeric (and
@@ -2249,11 +2268,16 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         if (close) expect(p, TK_RPAREN);
         return;
     }
-    if (take_keyword(p,"text") || take_keyword(p, "regconfig")) target.type = DB_TEXT;
+    if (keyword(p, "signed") || keyword(p, "unsigned")) {
+        /* MySQL's SIGNED and UNSIGNED [INTEGER]: a BIGINT. */
+        advance(p);
+        if (!take_keyword(p, "integer")) (void)take_keyword(p, "int");
+        target.type = DB_BIGINT;
+    } else if (take_keyword(p,"text") || take_keyword(p, "regconfig")) target.type = DB_TEXT;
     else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
     else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
-             keyword(p, "uuid"))
+             keyword(p, "uuid") || keyword(p, "uniqueidentifier") || keyword(p, "bit"))
         column_type(p, &target);
     else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
         parse_fail(p,DB_SYNTAX,"expected CAST target type");
@@ -2303,6 +2327,139 @@ made:
         db_value_clear(&expr->value);
         expr->value.u.rules = rules;
     }
+}
+
+/* MySQL's CONVERT (x, type): the text after the comma is one of MySQL's
+ * cast types and closes the call. */
+static int mysql_convert_type(const parser_t *p)
+{
+    static const char *const types[] = {
+        "binary", "char", "date", "datetime", "decimal", "double", "float", "json", "nchar", "real", "signed",
+        "time", "unsigned", "year", NULL
+    };
+    parser_t look;
+    size_t k;
+    int depth;
+    if (p->token != TK_NAME || p->quoted) return 0;
+    for (k = 0; types[k] && !keyword(p, types[k]); k++) {}
+    if (!types[k]) return 0;
+    look = *p;
+    advance(&look);
+    if (keyword(&look, "integer") || keyword(&look, "int")) advance(&look);
+    if (look.token == TK_LPAREN) {
+        for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && !--depth) break;
+        }
+        advance(&look);
+    }
+    while (keyword(&look, "character") || keyword(&look, "charset") || keyword(&look, "set") ||
+           (look.token == TK_NAME && keyword(&look, "utf8mb4")))
+        advance(&look);
+    return look.status == DB_OK && look.token == TK_RPAREN;
+}
+
+/* SQL Server's CONVERT (type, x[, style]) and TRY_CONVERT, and MySQL's
+ * CONVERT (x, type) and CONVERT (x USING charset): a CAST, with the style
+ * kept for datetimes to and from text. */
+static void convert_call(parser_t *p, db_expr_t *expr)
+{
+    static const char *const sqlserver_only[] = {
+        "varchar", "nvarchar", "int", "integer", "bigint", "smallint", "tinyint", "bit", "money", "smallmoney",
+        "datetime2", "datetimeoffset", "smalldatetime", "uniqueidentifier", "numeric", "float", "real", "nchar",
+        "char", "text", "ntext", "varbinary", "decimal", "character", "boolean", "timestamp", "double", NULL
+    };
+    parser_t look;
+    db_expr_t *operand, *inner;
+    size_t k;
+    int sqlserver, depth;
+    expr->op = !strcmp(expr->name, "convert") ? OP_CAST : OP_TRY_CAST;
+    expr->index = 1;
+    advance(p);
+    /* SQL Server's form when the first argument reads as a type and
+     * what follows its comma is not one of MySQL's types. */
+    look = *p;
+    sqlserver = 0;
+    if (look.token == TK_NAME && !look.quoted) {
+        for (k = 0; sqlserver_only[k] && !keyword(&look, sqlserver_only[k]); k++) {}
+        if (sqlserver_only[k] || keyword(&look, "date") || keyword(&look, "time") || keyword(&look, "datetime") ||
+            keyword(&look, "datetimeoffset") || keyword(&look, "nvarchar")) {
+            int strong;
+            strong = sqlserver_only[k] != NULL;
+            advance(&look);
+            if (keyword(&look, "varying") || keyword(&look, "precision")) advance(&look);
+            if (look.token == TK_LPAREN) {
+                strong = 1;
+                for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+                    if (look.token == TK_LPAREN) depth++;
+                    else if (look.token == TK_RPAREN && !--depth) break;
+                }
+                advance(&look);
+            }
+            if (look.status == DB_OK && look.token == TK_COMMA) {
+                advance(&look);
+                sqlserver = strong || !mysql_convert_type(&look);
+            }
+        }
+    }
+    if (sqlserver) {
+        cast_target(p, expr, 0);
+        if (p->status != DB_OK) return;
+        expect(p, TK_COMMA);
+        operand = expression(p, 0);
+        inner = expr->op == OP_DOMAIN ? expr->left : expr;
+        inner->left = operand;
+        if (p->token == TK_COMMA) {
+            db_expr_t *style;
+            long value;
+            int negative;
+            advance(p);
+            style = expression(p, 0);
+            if (p->status != DB_OK || !style) return;
+            negative = 0;
+            if (style->op == OP_NEG && style->left && style->left->op == OP_LITERAL) {
+                negative = 1;
+                style = style->left;
+            }
+            if (style->op != OP_LITERAL || (style->value.type != DB_INTEGER && style->value.type != DB_BIGINT)) {
+                parse_fail(p, DB_UNSUPPORTED, "CONVERT's style must be an integer constant");
+                return;
+            }
+            value = negative ? -style->value.u.basic.integer : style->value.u.basic.integer;
+            if (value < 0 || value > 254) {
+                parse_fail(p, DB_RANGE, "CONVERT's style is not one of its styles");
+                return;
+            }
+            inner->value.u.cast.style = (unsigned char)(value + 1);
+        }
+        expect(p, TK_RPAREN);
+        return;
+    }
+    operand = expression(p, 0);
+    if (take_keyword(p, "using")) {
+        /* The text in a character set: only UTF-8 is kept here. */
+        if (!take_keyword(p, "utf8mb4") && !take_keyword(p, "utf8") && !take_keyword(p, "utf8mb3")) {
+            parse_fail(p, DB_UNSUPPORTED, "CONVERT ... USING converts to UTF-8 only");
+            return;
+        }
+        expr->left = operand;
+        expr->value.type = DB_TEXT;
+        expr->value.u.cast.char_limit = -1;
+        expect(p, TK_RPAREN);
+        return;
+    }
+    expect(p, TK_COMMA);
+    expr->left = operand;
+    if (p->status != DB_OK) return;
+    if ((keyword(p, "char") || keyword(p, "nchar")) && !followed_by(p, TK_LPAREN, NULL)) {
+        /* MySQL's CHAR without a length: the whole text. */
+        advance(p);
+        expr->value.type = DB_TEXT;
+        expr->value.u.cast.char_limit = -1;
+        expect(p, TK_RPAREN);
+        return;
+    }
+    cast_target(p, expr, 1);
 }
 
 /* A datepart of SQL Server's DATEADD and DATEDIFF: a unit's name or its
@@ -3619,6 +3776,10 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         match_against(p, expr);
         return 1;
     }
+    if (!strcmp(expr->name, "convert") || !strcmp(expr->name, "try_convert")) {
+        convert_call(p, expr);
+        return 1;
+    }
     if (!strcmp(expr->name, "cast") || !strcmp(expr->name,"try_cast")) {
         expr->op = !strcmp(expr->name,"cast") ? OP_CAST : OP_TRY_CAST;
         expr->index = 1;
@@ -4827,6 +4988,7 @@ static db_expr_t *prefix(parser_t *p)
         expr->op = OP_CLOCK;
         expr->value.type = clock_keyword(p);
         p->stmt->uses_clock = 1;
+        if (keyword(p, "sysdate")) expr->index = 1;     /* Oracle's DATE: whole seconds. */
         advance(p);
         if (p->token == TK_LPAREN && expr->value.type != DB_DATE) {
             /* CURRENT_TIMESTAMP (p): p fractional second digits, the rest cut off. */
@@ -5871,8 +6033,10 @@ static int literal_default(parser_t *p, db_column_t *column)
         advance(p);
         advance(p);
     } else if (clock_keyword(p) != DB_NULL) {
-        /* With or without a zone, the column's own type decides. */
-        if (db_zoneless(column->type) != db_zoneless(clock_keyword(p))) {
+        /* With or without a zone, the column's own type decides (Oracle's
+         * SYSDATE for a date too). */
+        if (db_zoneless(column->type) != db_zoneless(clock_keyword(p)) &&
+            !(keyword(p, "sysdate") && column->type == DB_DATE)) {
             parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
         }
         column->clock_default = 1;
@@ -8555,8 +8719,9 @@ static void base_column_type(parser_t *p, db_column_t *column)
         expect(p, TK_RPAREN);
         column->type = DB_TEXT;
     }
-    else if (take_keyword(p, "uuid")) {
-        /* PostgreSQL's UUID: its 36 characters, as VARCHAR(36). */
+    else if (take_keyword(p, "uuid") || take_keyword(p, "uniqueidentifier")) {
+        /* PostgreSQL's UUID (SQL Server's UNIQUEIDENTIFIER): its 36
+         * characters, as VARCHAR(36). */
         column->type = DB_TEXT;
         column->char_limit = 36;
     }
@@ -8601,6 +8766,15 @@ static void base_column_type(parser_t *p, db_column_t *column)
         }
         column->type = DB_TEXT;
         column->char_limit = column->fixed_char ? 1 : -1;
+        if (p->token == TK_LPAREN && !column->fixed_char && followed_by(p, TK_NAME, "max")) {
+            /* SQL Server's VARCHAR(MAX): no limit. */
+            advance(p);
+            advance(p);
+            expect(p, TK_RPAREN);
+            column->char_limit = -1;
+            character_set(p);
+            return;
+        }
         if (p->token == TK_LPAREN) {
             advance(p);
             if (p->token != TK_NUMBER || !p->number || p->number > (unsigned long)DB_INTEGER_MAX) {
