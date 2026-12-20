@@ -514,6 +514,7 @@ static const let_t *find_let(const gql_t *g, const char *name)
  * copied as written. */
 static const path_t *find_path_var(const gql_t *g, const char *name);
 static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which);
+static int quantified_path(const gql_t *g, const path_t *p);
 
 static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
 {
@@ -562,7 +563,11 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
             size_t i, edges;
             char text[32];
             pv = find_path_var(g, var);
-            if (is_kw(g, t, "path_length") || is_kw(g, t, "length")) {
+            if ((is_kw(g, t, "path_length") || is_kw(g, t, "length")) && quantified_path(g, pv)) {
+                i = (size_t)(pv - g->paths);
+                sprintf(text, "gql_p%lu.gql_pl%lu", (unsigned long)i, (unsigned long)i);
+                put(o, text);
+            } else if (is_kw(g, t, "path_length") || is_kw(g, t, "length")) {
                 for (i = pv->first, edges = 0; i < pv->first + pv->count; i++) edges += g->elems[i].edge != 0;
                 sprintf(text, "%lu", (unsigned long)edges);
                 put(o, text);
@@ -769,15 +774,27 @@ static db_status_t path(gql_t *g, size_t *t)
     p->count = g->nelem - p->first;
     if (p->var[0]) {
         size_t i;
-        for (i = p->first; i < g->nelem; i++)
-            if (g->elems[i].quant_end > g->elems[i].quant_at)
-                return fail(g, g->elems[i].quant_at, "a path variable over a quantified edge is not supported");
         for (i = 0; i < g->nelem; i++)
             if (!strcmp(g->elems[i].var, p->var)) return fail(g, *t, "a path variable names an element too");
     }
     g->npath++;
     return DB_OK;
 }
+
+/* Whether a path takes a quantified edge: its path variable's values
+ * then come from its GRAPH_TABLE, which knows each path's steps
+ * (ELEMENTS, NODES, EDGES and PATH_LENGTH of the variable there, as
+ * gql_pe, gql_pn, gql_pd and gql_pl followed by the path's number). */
+static int quantified_path(const gql_t *g, const path_t *p)
+{
+    size_t i;
+    for (i = p->first; i < p->first + p->count; i++)
+        if (g->elems[i].quant_end > g->elems[i].quant_at) return 1;
+    return 0;
+}
+
+static const char *const path_functions[] = {"ELEMENTS", "NODES", "EDGES", "PATH_LENGTH"};
+static const char path_suffixes[] = "endl";
 
 static const path_t *find_path_var(const gql_t *g, const char *name)
 {
@@ -794,6 +811,12 @@ static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which
     size_t i, c, n;
     char key[64];
     db_status_t status;
+    if (quantified_path(g, p)) {
+        i = (size_t)(p - g->paths);
+        sprintf(key, "gql_p%lu.gql_p%c%lu", (unsigned long)i, path_suffixes[which], (unsigned long)i);
+        put(o, key);
+        return DB_OK;
+    }
     put(o, "JSON_ARRAY(");
     for (i = p->first, n = 0; i < p->first + p->count; i++) {
         if ((which == 1 && g->elems[i].edge) || (which == 2 && !g->elems[i].edge)) continue;
@@ -1096,6 +1119,10 @@ static void graph_table(gql_t *g, out_t *o, size_t p, const char *alias)
     put(o, "GRAPH_TABLE (");
     put(o, g->graph);
     put(o, " MATCH ");
+    if (path->var[0] && quantified_path(g, path)) {
+        put_quoted(o, path->var);
+        put(o, " = ");
+    }
     for (t = path->prefix_at; t < path->prefix_end; t++) {
         put_tok(g, o, t);
         put(o, " ");
@@ -1123,6 +1150,14 @@ static void graph_table(gql_t *g, out_t *o, size_t p, const char *alias)
         if (g->columns[i].key && key_column(g, path_var(g, g->columns[i].var, p), key) == DB_OK) put_quoted(o, key);
         else put_quoted(o, g->columns[i].name);
         sprintf(text, " AS gql_c%lu", (unsigned long)i);
+        put(o, text);
+    }
+    for (i = 0; path->var[0] && quantified_path(g, path) && i < 4; i++) {
+        if (n++) put(o, ", ");
+        put(o, path_functions[i]);
+        put(o, "(");
+        put_quoted(o, path->var);
+        sprintf(text, ") AS gql_p%c%lu", path_suffixes[i], (unsigned long)p);
         put(o, text);
     }
     put(o, ")) AS ");
@@ -1174,6 +1209,14 @@ static db_status_t put_path(gql_t *g, out_t *o, size_t p)
             if (g->narms[p]) put_literal(o, g->elems[i].label);
             else put(o, "CAST(NULL AS TEXT)");
             sprintf(text, " AS gql_t%lu", (unsigned long)i);
+            put(o, text);
+        }
+        for (i = 0; g->paths[p].var[0] && quantified_path(g, &g->paths[p]) && i < 4; i++) {
+            if (n++) put(o, ", ");
+            if (g->narms[p]) sprintf(text, "gql_a.gql_p%c%lu", path_suffixes[i], (unsigned long)p);
+            else strcpy(text, "NULL");
+            put(o, text);
+            sprintf(text, " AS gql_p%c%lu", path_suffixes[i], (unsigned long)p);
             put(o, text);
         }
         if (g->narms[p]) {
@@ -2629,6 +2672,12 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
             put(o, " AS ");
             put_quoted(o, var);
             export_name(g, var, NULL, NULL);
+        } else if (j == i + 4 && g->toks[i].kind == T_IDENT && is_punct(g, i + 1, "(") && is_punct(g, i + 3, ")") &&
+                   name_of(g, i + 2, var, NULL) && find_path_var(g, var) &&
+                   quantified_path(g, find_path_var(g, var))) {
+            /* A column of the path's GRAPH_TABLE: named as an expression,
+             * as the same function of a path without quantifiers is. */
+            put(o, " AS expr");
         } else if (j == i + 1 && name_of(g, i, var, NULL) && !find_var(g, var) && !find_let(g, var) &&
                    find_import(g, var)) {
             put(o, " AS ");

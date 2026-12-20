@@ -8,7 +8,8 @@ multigraphs with cycles, self-loops, parallel and dangling edges and
 NULL properties; while the edges change between executions of the same
 prepared statements, inside transactions that roll back, and under a
 row policy that hides edges. Several edge patterns aggregate each its
-own; and the errors.
+own. A path variable, MATCH p = ..., gives each path's keys in order
+(ELEMENTS, NODES, EDGES) and its length. And the errors.
 
 Usage: graph_edge_groups.py DSADB_PYTHON_MODULE
 """
@@ -231,6 +232,50 @@ def several_patterns():
                     edit(db, vertices, edges, rng, next_id)
 
 
+def path_variables():
+    """MATCH p = ...: ELEMENTS(p) (or p), NODES(p), EDGES(p) and
+    PATH_LENGTH(p) per path, the vertices between steps included, in
+    path order, against the enumerator, while the edges change."""
+    rng = random.Random(311)
+    j = lambda keys: '[' + ','.join(str(k) for k in keys) + ']'
+    for trial in range(8):
+        with dsadb.connect() as db:
+            db.execute("CREATE TABLE city (id INTEGER PRIMARY KEY, kind INTEGER)")
+            db.execute("CREATE TABLE road (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, km INTEGER, tag TEXT, "
+                       "fee DECIMAL(6,2))")
+            db.execute(GRAPH)
+            vertices = set(range(1, rng.randint(3, 7)))
+            for v in vertices:
+                db.execute("INSERT INTO city VALUES (%d, %d)" % (v, v % 3))
+            edges = {}
+            next_id = [100]
+            for _ in range(rng.randint(2, 9)):
+                edit(db, vertices, edges, rng, next_id)
+            for round_ in range(4):
+                for arrow, lo, hi in (('->', 1, 3), ('<-', 2, 3), ('-', 1, 2)):
+                    sql = ("SELECT * FROM GRAPH_TABLE (net MATCH p = (x IS place)%s{%d,%d}(y IS place) COLUMNS ("
+                           "p AS path, NODES(p) AS nodes, EDGES(p) AS edges, PATH_LENGTH(p) AS n, "
+                           "ARRAY_AGG(r.id) AS route)) g" % ({'->': "-[r IS road]->", '<-': "<-[r IS road]-",
+                                                             '-': "-[r IS road]-"}[arrow], lo, hi))
+                    by_from = collections.defaultdict(list)
+                    for a, b, e in steps(edges, arrow):
+                        if a in vertices and b in vertices:
+                            by_from[a].append((b, e))
+                    want, frontier = [], [((v,), ()) for v in vertices]
+                    for length in range(1, hi + 1):
+                        frontier = [(ns + (w,), es + (e,)) for ns, es in frontier for w, e in by_from[ns[-1]]]
+                        if length >= lo:
+                            for ns, es in frontier:
+                                elements = [ns[0]]
+                                for e, w in zip(es, ns[1:]):
+                                    elements += [e, w]
+                                want.append((j(elements), j(ns), j(es), len(es), es))
+                    got = [(path, nodes, edges_, n, tuple(route)) for path, nodes, edges_, n, route in db.execute(sql)]
+                    check(got, want, ('path variable', trial, round_, arrow))
+                for _ in range(3):
+                    edit(db, vertices, edges, rng, next_id)
+
+
 def errors():
     with dsadb.connect() as db:
         db.execute("CREATE TABLE city (id INTEGER PRIMARY KEY, kind INTEGER)")
@@ -247,7 +292,11 @@ def errors():
                 ("SELECT * FROM GRAPH_TABLE (net MATCH (x IS place)-[r IS road]->{1,2}(y IS place) "
                  "COLUMNS (STRING_AGG(r.tag) AS n)) g", None),
                 ("SELECT * FROM GRAPH_TABLE (net MATCH (x IS place)-[r IS road]->{1,2}(y IS place) "
-                 "COLUMNS (SUM(r.missing) AS n)) g", None)):
+                 "COLUMNS (SUM(r.missing) AS n)) g", None),
+                ("SELECT * FROM GRAPH_TABLE (net MATCH p = (x IS place)-[r IS road]->{1,2}(y IS place) "
+                 "COLUMNS (NODES(q) AS n)) g", '42703'),
+                ("SELECT * FROM GRAPH_TABLE (net MATCH p = ANY (x IS place)-[r IS road]->{1,2}(y IS place) "
+                 "COLUMNS (p AS n)) g", '0A000')):
             try:
                 db.execute(sql)
             except dsadb.Error as e:
@@ -266,5 +315,6 @@ def errors():
 
 random_graphs()
 several_patterns()
+path_variables()
 errors()
 print("graph edge groups: %d checks passed" % CHECKS[0])

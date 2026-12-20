@@ -155,6 +155,20 @@ ORDER BY g.hops;   -- ARRAY[12] 1, ARRAY[10, 11] 2
 With a declared property, `SUM(r.km)` is each path's length in
 kilometres and `LISTAGG(r.name, ' > ')` its itinerary.
 
+A path variable, `MATCH p = (x IS place)-[r IS road]->{1,3}(y IS place)`
+(before or after `ANY`), names each path whole: in COLUMNS, `p` or
+`ELEMENTS(p)` is a JSON array of its vertices' and edges' keys in path
+order, the vertices between a quantified edge's steps included,
+`NODES(p)` and `EDGES(p)` those of its vertices or its edges, and
+`PATH_LENGTH(p)` its number of edges, as GQL's functions of a path
+variable are. Under `MATCH ANY`, whose rows are pairs of ends, a path
+variable is refused (0A000).
+
+```sql
+SELECT g.path FROM GRAPH_TABLE(net MATCH p = (x IS place WHERE x.id = 1)-[r IS road]->{2}(y IS place)
+                               COLUMNS (p AS path)) g;   -- [1,10,2,11,3]
+```
+
 Each length's chain reads its edges' values through one lateral
 subquery per edge pattern, so the aggregates are the engine's own, with
 their types; `MATCH ANY` returns pairs of ends, not paths, and takes

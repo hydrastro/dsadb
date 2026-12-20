@@ -13050,6 +13050,7 @@ typedef struct graph_segment {
 
 typedef struct graph_pattern {
     size_t count;     /* edge patterns */
+    char *path_var;   /* p = ...: the path's variable, or NULL. */
     char *vars[GRAPH_SEGMENT_LIMIT + 1];
     const char *labels[GRAPH_SEGMENT_LIMIT + 1];
     graph_filter_t filters[GRAPH_SEGMENT_LIMIT + 1];
@@ -13303,16 +13304,58 @@ static void graph_reach_path_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *sc
  * edges an edge pattern's variable names in each path, in path order (the
  * group of a quantified edge; one edge otherwise). */
 enum { GRAPH_AGG_NONE, GRAPH_AGG_COUNT, GRAPH_AGG_SUM, GRAPH_AGG_AVG, GRAPH_AGG_MIN, GRAPH_AGG_MAX,
-       GRAPH_AGG_LISTAGG, GRAPH_AGG_STRING_AGG, GRAPH_AGG_ARRAY_AGG };
+       GRAPH_AGG_LISTAGG, GRAPH_AGG_STRING_AGG, GRAPH_AGG_ARRAY_AGG,
+       /* A path variable's values, as GQL's functions of it: its
+        * elements', vertices' or edges' keys in order, its edges. */
+       GRAPH_PATH_ELEMENTS, GRAPH_PATH_NODES, GRAPH_PATH_EDGES, GRAPH_PATH_LENGTH };
+#define GRAPH_PATH_ITEM(kind) ((kind) >= GRAPH_PATH_ELEMENTS)
 
 static int graph_aggregate_kind(const parser_t *p)
 {
-    static const char *const words[] = {"count", "sum", "avg", "min", "max", "listagg", "string_agg", "array_agg"};
+    static const char *const words[] = {"count", "sum", "avg", "min", "max", "listagg", "string_agg", "array_agg",
+                                        "elements", "nodes", "edges", "path_length"};
     size_t i;
     if (p->token != TK_NAME || p->quoted || !followed_by(p, TK_LPAREN, NULL)) return GRAPH_AGG_NONE;
     for (i = 0; i < sizeof(words) / sizeof(*words); i++)
         if (keyword(p, words[i])) return (int)i + 1;
     return GRAPH_AGG_NONE;
+}
+
+/* A path's keys in order as a JSON array, per arm: its vertices and edges
+ * (ELEMENTS), its vertices (NODES) or its edges (EDGES), the vertices
+ * between a quantified edge's steps included; or its length. */
+static void graph_path_value_sql(db_sql_text_t *b, int kind, size_t K, const size_t *lens,
+                                 const db_named_graph_edge_t *walk)
+{
+    char here[64];
+    size_t v, hop, total, n;
+    if (kind == GRAPH_PATH_LENGTH) {
+        for (v = total = 0; v < K; v++) total += lens[v];
+        sprintf(here, "%lu", (unsigned long)total);
+        db_sql_put(b, here);
+        return;
+    }
+    db_sql_put(b, "JSON_ARRAY(");
+    for (v = n = 0; v <= K; v++) {
+        if (kind != GRAPH_PATH_EDGES) {
+            if (n++) db_sql_put(b, ", ");
+            graph_vertex_alias(here, v);
+            graph_match_key(b, here, v < K ? walk[v].src_id : walk[K - 1].dst_id);
+        }
+        for (hop = 1; v < K && hop <= lens[v]; hop++) {
+            if (kind != GRAPH_PATH_NODES) {
+                if (n++) db_sql_put(b, ", ");
+                sprintf(here, "ge%lu_%lu", (unsigned long)v, (unsigned long)hop);
+                graph_match_key(b, here, walk[v].edge_id);
+            }
+            if (hop < lens[v] && kind != GRAPH_PATH_EDGES) {
+                if (n++) db_sql_put(b, ", ");
+                sprintf(here, "gm%lu_%lu", (unsigned long)v, (unsigned long)hop);
+                graph_match_key(b, here, walk[v].dst_id);
+            }
+        }
+    }
+    db_sql_put(b, ")");
 }
 
 /* Whether COLUMNS (...), next, has an aggregate. */
@@ -13346,7 +13389,7 @@ static void graph_group_sql(db_sql_text_t *b, size_t s, size_t length, size_t n,
     int text;
     db_sql_put(b, " CROSS JOIN LATERAL (SELECT ");
     for (i = k = 0; i < n; i++) {
-        if (!aggs[i] || where[i] != s) continue;
+        if (!aggs[i] || GRAPH_PATH_ITEM(aggs[i]) || where[i] != s) continue;
         text = aggs[i] == GRAPH_AGG_LISTAGG || aggs[i] == GRAPH_AGG_STRING_AGG;
         if (k++) db_sql_put(b, ", ");
         db_sql_put(b, names[aggs[i]]);
@@ -13368,7 +13411,7 @@ static void graph_group_sql(db_sql_text_t *b, size_t s, size_t length, size_t n,
         db_sql_put(b, here);
         if (hop == 1) db_sql_put(b, " AS o");
         for (i = 0; i < n; i++) {
-            if (!aggs[i] || where[i] != s) continue;
+            if (!aggs[i] || GRAPH_PATH_ITEM(aggs[i]) || where[i] != s) continue;
             text = aggs[i] == GRAPH_AGG_LISTAGG || aggs[i] == GRAPH_AGG_STRING_AGG;
             db_sql_put(b, ", ");
             if (text || types[i]) db_sql_put(b, "CAST(");
@@ -13442,11 +13485,30 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many GRAPH_TABLE columns"); return NULL; }
         aggs[n] = (unsigned char)graph_aggregate_kind(p);
         separators[n] = NULL;
+        fields[n] = NULL;
         if (aggs[n]) {
             advance(p);
             expect(p, TK_LPAREN);
         }
         vars_out[n] = identifier(p);
+        if (p->status != DB_OK) return NULL;
+        /* p, ELEMENTS(p), NODES(p), EDGES(p), PATH_LENGTH(p). */
+        if (pat->path_var && !strcmp(vars_out[n], pat->path_var) && p->token != TK_DOT &&
+            (!aggs[n] || GRAPH_PATH_ITEM(aggs[n]))) {
+            if (!aggs[n]) aggs[n] = GRAPH_PATH_ELEMENTS;
+            else expect(p, TK_RPAREN);
+            expect_keyword(p, "as");
+            names[n++] = identifier(p);
+            if (p->status != DB_OK) return NULL;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+            continue;
+        }
+        if (GRAPH_PATH_ITEM(aggs[n])) {
+            p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, m0->offset,
+                                      "a path function reads the pattern's path variable");
+            return NULL;
+        }
         expect(p, TK_DOT);
         fields[n] = identifier(p);
         if (aggs[n]) {
@@ -13552,6 +13614,21 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
     /* Each output and filter is a vertex (kind 0, where = v) or an edge
      * (kind 1, where = s), bound through an edge pattern's catalog slots. */
     for (i = 0; i < n; i++) {
+        if (GRAPH_PATH_ITEM(aggs[i])) {
+            if (reach) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
+                                          "MATCH ANY finds one row per pair of end vertices, not paths");
+                return NULL;
+            }
+            kinds[i] = 2;
+            where[i] = 0;
+            for (j = 0; j < i; j++) if (!strcmp(names[i], names[j])) {
+                p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, m0->offset,
+                                          "duplicate GRAPH_TABLE column alias");
+                return NULL;
+            }
+            continue;
+        }
         for (v = 0; v <= K && strcmp(vars_out[i], pat->vars[v]); v++) {}
         for (s = 0; v > K && s < K && strcmp(vars_out[i], pat->seg[s].var); s++) {}
         if (v > K && s == K) {
@@ -13584,7 +13661,13 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
     }
     /* Keys need no binding: they are part of the edge pattern's mapping. */
     for (i = 0; i < n; i++) {
-        const char *key = kinds[i] ? walk[where[i]].edge_id : where[i] < K ? walk[where[i]].src_id : walk[K - 1].dst_id;
+        const char *key;
+        if (kinds[i] == 2) {
+            keyed[i] = 1;
+            columns[i] = NULL;
+            continue;
+        }
+        key = kinds[i] ? walk[where[i]].edge_id : where[i] < K ? walk[where[i]].src_id : walk[K - 1].dst_id;
         keyed[i] = !strcmp(fields[i], key);
         if (keyed[i]) columns[i] = key;
     }
@@ -13635,7 +13718,8 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
                 pat->filters[v].column = f[c++].column;
     }
     for (i = 0; i < n; i++)
-        group_types[i] = aggs[i] ? graph_group_type(p, walk[where[i]].edge_table, columns[i], types[i]) : NULL;
+        group_types[i] = aggs[i] && kinds[i] != 2 ?
+                         graph_group_type(p, walk[where[i]].edge_table, columns[i], types[i]) : NULL;
     if (reach) {
         /* A seed, then per edge pattern a step within it and one into the
          * next, each of a vertex, one or two edges and a vertex; and the
@@ -13692,7 +13776,8 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         db_sql_put(&b, "SELECT ");
         for (i = 0; i < n; i++) {
             if (i) db_sql_put(&b, ", ");
-            if (aggs[i]) {
+            if (kinds[i] == 2) graph_path_value_sql(&b, aggs[i], K, lens, walk);
+            else if (aggs[i]) {
                 sprintf(here, "graph_agg%lu", (unsigned long)where[i]);
                 sprintf(next, "a%lu", (unsigned long)i);
                 graph_match_key(&b, here, next);
@@ -13760,7 +13845,7 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         }
         for (s = 0; s < K; s++)
             for (i = 0; i < n; i++)
-                if (aggs[i] && where[i] == s) {
+                if (aggs[i] && kinds[i] != 2 && where[i] == s) {
                     graph_group_sql(&b, s, lens[s], n, aggs, where, columns, separators, group_types);
                     break;
                 }
@@ -13983,6 +14068,7 @@ static db_derived_t *graph_vertex_source(parser_t *p, char **alias, db_graph_mat
 static db_derived_t *graph_table_source(parser_t *p, char **alias)
 {
     static const char *const sql_alias[] = {"gv0", "ge1", "gv1"};
+    char *path_var;
     db_graph_match_t *m;
     db_named_graph_edge_t *edge;
     db_derived_t *d;
@@ -14009,6 +14095,12 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
     expect(p, TK_LPAREN);
     m->graph = graph_public_name(p, 0);
     expect_keyword(p, "match");
+    /* p = ...: the path's variable, before or after its prefix. */
+    path_var = NULL;
+    if (p->status == DB_OK && p->token == TK_NAME && followed_by(p, TK_EQ, NULL)) {
+        path_var = identifier(p);
+        expect(p, TK_EQ);
+    }
     /* ANY or ANY SHORTEST: one row per pair of end vertices joined by a
      * path of the allowed lengths, found breadth first. */
     reach = p->status == DB_OK && keyword(p, "any");
@@ -14016,10 +14108,15 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         advance(p);
         if (p->status == DB_OK && keyword(p, "shortest")) advance(p);
     }
+    if (!path_var && p->status == DB_OK && p->token == TK_NAME && followed_by(p, TK_EQ, NULL)) {
+        path_var = identifier(p);
+        expect(p, TK_EQ);
+    }
     unbounded = 0;
     filters[1].field = filters[1].value = NULL;
     filters[1].column = NULL;
     if (graph_pattern(p, &pat, reach, m->offset) != DB_OK) return NULL;
+    pat.path_var = path_var;
     if (!pat.count) {
         if (reach) {
             p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m->offset, "MATCH ANY needs an edge pattern");
@@ -14027,7 +14124,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         }
         return graph_vertex_source(p, alias, m, &pat);
     }
-    if (pat.count > 1 || graph_columns_aggregate(p)) return graph_path_source(p, alias, m, &pat, reach);
+    if (pat.count > 1 || path_var || graph_columns_aggregate(p)) return graph_path_source(p, alias, m, &pat, reach);
     /* One edge pattern of several lengths with filters: filtering around
      * the union keeps each filter once. */
     if (!reach && pat.seg[0].lo != pat.seg[0].hi && (pat.filters[0].field || pat.filters[1].field))

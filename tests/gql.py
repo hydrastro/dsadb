@@ -168,6 +168,43 @@ def path_values(db, people, cities, knows, lives):
     check(sorted_rows(q), sorted_rows([(x,) for x in edges]), 'a path over label alternatives')
     q = db.execute("MATCH p = (a:person) RETURN p NEXT RETURN p")
     check(sorted_rows(q), sorted_rows([(j(i),) for i in people]), 'a path value across NEXT')
+    # Over a quantified edge: every walk, with the vertices between its
+    # steps, in path order, whichever way the edges point.
+    for arrow, lo, hi in (('->', 1, 3), ('<-', 2, 2), ('-', 1, 2)):
+        steps = collections.defaultdict(list)
+        for k, (a, b, s) in knows.items():
+            if arrow in ('->', '-'):
+                steps[a].append((k, b))
+            if arrow == '<-' or (arrow == '-' and a != b):
+                steps[b].append((k, a))
+        walks, frontier = [], [((v,), ()) for v in people]
+        for length in range(1, hi + 1):
+            frontier = [(nodes + (w,), edges + (k,)) for nodes, edges in frontier for k, w in steps[nodes[-1]]]
+            if length >= lo:
+                walks.extend(frontier)
+        edge = {'->': '-[:knows]->', '<-': '<-[:knows]-', '-': '-[:knows]-'}[arrow]
+        q = db.execute("MATCH p = (a:person)%s{%d,%d}(b) RETURN p, path_length(p), nodes(p), edges(p), b.id"
+                       % (edge, lo, hi))
+        want = []
+        for nodes, edges in walks:
+            elements = [nodes[0]]
+            for k, v in zip(edges, nodes[1:]):
+                elements += [k, v]
+            want.append((j(*elements), len(edges), j(*nodes), j(*edges), nodes[-1]))
+        check(sorted_rows(q), sorted_rows(want), ('a path over a quantified edge', arrow, lo, hi))
+    q = db.execute("MATCH p = (a:person)-[:knows]->(b)-[:knows]->{1,2}(c) RETURN length(p), p")
+    want = []
+    for k, (a, b, s) in knows.items():
+        for k2, (x, y, t) in knows.items():
+            if x == b:
+                want.append((2, j(a, k, b, k2, y)))
+                want += [(3, j(a, k, b, k2, y, k3, z)) for k3, (u, z, r) in knows.items() if u == y]
+    check(sorted_rows(q), sorted_rows(want), 'a path of a quantified edge after another')
+    start = min(people)
+    q = db.execute("MATCH p = (a:person {id: %d})-[:knows]->{2}(b) RETURN edges(p)" % start)
+    check(sorted_rows(q), sorted_rows([(j(k, k2),) for k, (a, b, s) in knows.items() if a == start
+                                       for k2, (x, y, t) in knows.items() if x == b]),
+          'a quantified path from one vertex')
 
 
 def chained(db, people, cities, knows, lives):
@@ -374,7 +411,7 @@ def basics():
         failure(db, "MATCH (a:person) RETURN a UNION MATCH (a:person) DELETE a", "not changes", 'change in a union')
         check(db.execute("MATCH (a:person) MATCH (b:city) RETURN count(*)"), [(len(people) * len(cities),)],
               'two MATCH without a shared variable')
-        failure(db, "MATCH p = (a:person)-[:knows]->{1,2}(b) RETURN p", "quantified", 'path over a quantifier')
+        failure(db, "MATCH p = ANY (a:person)-[:knows]->{1,2}(b) RETURN p", "not paths", 'a path value of MATCH ANY')
         failure(db, "MATCH a = (a:person) RETURN a", "names an element", 'path variable named as an element')
         failure(db, "MATCH (a:person)-[e:knows]->*(b) RETURN a", "{m,n}", 'star quantifier')
         failure(db, "MATCH (a:person {name: ?}) RETURN ?, a.name", "change order", 'parameter in RETURN', ('p1', 1))
