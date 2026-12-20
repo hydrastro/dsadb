@@ -96,7 +96,16 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     db = (db_t *)chosen.allocate(sizeof(*db), chosen.allocator_user);
     if (db == NULL) return DB_NOMEM;
     memset(db, 0, sizeof(*db));
-    db->config = chosen;
+    db->config.memory_limit = chosen.memory_limit;
+    db->config.max_sql_bytes = chosen.max_sql_bytes;
+    db->config.max_expression_nodes = chosen.max_expression_nodes;
+    db->config.max_expression_depth = chosen.max_expression_depth;
+    db->config.batch_rows = chosen.batch_rows;
+    db->config.allocate = chosen.allocate;
+    db->config.release = chosen.release;
+    db->config.allocator_user = chosen.allocator_user;
+    db->config.buffer_pool_size = chosen.buffer_pool_size;
+    db->config.paged_secondary = chosen.paged_secondary;
     db->sort_memory = chosen.memory_limit / 8;
     if (db->sort_memory > 67108864UL) db->sort_memory = 67108864UL;
     db->used = db->peak = sizeof(*db);
@@ -276,7 +285,7 @@ db_status_t db_close(db_t *db)
     size_t cursor;
     const void *key;
     void *value;
-    db_config_t config;
+    db_kept_config_t config;
     int unsynced;
     if (db == NULL) return DB_ERROR;
     db_ivm_free(db);

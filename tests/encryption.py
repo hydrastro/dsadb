@@ -1,0 +1,380 @@
+"""Encrypted stores (src/cipher.c, docs/storage.md#encrypted-stores).
+
+The cipher against two oracles: a ChaCha20-Poly1305 written here from
+RFC 8439, and the cryptography package's where it is installed. Then
+stores: nothing written in the clear, the wrong key and no key refused,
+a new key that rewrites no page, a page changed, moved or torn on disk
+refused, base backups sealed the same, under another key or plain, the
+live index, paged readers and the buffer pool's heap over sealed pages, a
+writer killed mid-stream, and the command line's options.
+
+    python3 tests/encryption.py PYTHON_MODULE DSADB LIBDSADB.so
+"""
+import ctypes
+import importlib.util
+import os
+import random
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+PAGE = 4096
+SEALED = PAGE + 32
+CHECKS = [0]
+
+
+def check(ok, what):
+    CHECKS[0] += 1
+    if not ok:
+        raise AssertionError(what)
+
+
+# ---- a reference ChaCha20-Poly1305 (RFC 8439) -------------------------------
+
+def rotl(v, c):
+    return ((v << c) & 0xffffffff) | (v >> (32 - c))
+
+
+def quarter(x, a, b, c, d):
+    x[a] = (x[a] + x[b]) & 0xffffffff; x[d] = rotl(x[d] ^ x[a], 16)
+    x[c] = (x[c] + x[d]) & 0xffffffff; x[b] = rotl(x[b] ^ x[c], 12)
+    x[a] = (x[a] + x[b]) & 0xffffffff; x[d] = rotl(x[d] ^ x[a], 8)
+    x[c] = (x[c] + x[d]) & 0xffffffff; x[b] = rotl(x[b] ^ x[c], 7)
+
+
+def chacha_block(key, counter, nonce):
+    s = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574] + list(struct.unpack('<8I', key)) + \
+        [counter & 0xffffffff] + list(struct.unpack('<3I', nonce))
+    x = s[:]
+    for _ in range(10):
+        quarter(x, 0, 4, 8, 12); quarter(x, 1, 5, 9, 13); quarter(x, 2, 6, 10, 14); quarter(x, 3, 7, 11, 15)
+        quarter(x, 0, 5, 10, 15); quarter(x, 1, 6, 11, 12); quarter(x, 2, 7, 8, 13); quarter(x, 3, 4, 9, 14)
+    return struct.pack('<16I', *[(a + b) & 0xffffffff for a, b in zip(x, s)])
+
+
+def chacha20(key, nonce, counter, data):
+    out = bytearray()
+    for i in range(0, len(data), 64):
+        stream = chacha_block(key, counter + i // 64, nonce)
+        out += bytes(a ^ b for a, b in zip(data[i:i + 64], stream))
+    return bytes(out)
+
+
+def poly1305(key, message):
+    r = int.from_bytes(key[:16], 'little') & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    s = int.from_bytes(key[16:], 'little')
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(message), 16):
+        acc = (acc + int.from_bytes(message[i:i + 16] + b'\x01', 'little')) * r % p
+    return ((acc + s) % (1 << 128)).to_bytes(16, 'little')
+
+
+def aead_seal(key, nonce, aad, plain):
+    one_time = chacha_block(key, 0, nonce)[:32]
+    sealed = chacha20(key, nonce, 1, plain)
+    pad = lambda b: b + b'\x00' * (-len(b) % 16)
+    tag = poly1305(one_time, pad(aad) + pad(sealed) + struct.pack('<QQ', len(aad), len(sealed)))
+    return sealed, tag
+
+
+def primitives(lib_path):
+    lib = ctypes.CDLL(lib_path)
+    lib.db_aead_seal.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+                                 ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+    lib.db_aead_open.argtypes = lib.db_aead_seal.argtypes
+    lib.db_aead_open.restype = ctypes.c_int
+    lib.db_poly1305.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+
+    def seal(key, nonce, aad, plain):
+        out = ctypes.create_string_buffer(len(plain) + 1)
+        tag = ctypes.create_string_buffer(16)
+        lib.db_aead_seal(key, nonce, aad, len(aad), plain, out, len(plain), tag)
+        return out.raw[:len(plain)], tag.raw
+
+    def opened(key, nonce, aad, sealed, tag):
+        out = ctypes.create_string_buffer(len(sealed) + 1)
+        ok = lib.db_aead_open(key, nonce, aad, len(aad), sealed, out, len(sealed), tag)
+        return out.raw[:len(sealed)] if ok else None
+
+    rng = random.Random(8439)
+    other = None
+    if importlib.util.find_spec('cryptography'):
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        other = ChaCha20Poly1305
+    for n in list(range(0, 140)) + [255, 256, 257, 1000, 4095, 4096, 4097, 8192]:
+        key, nonce = rng.randbytes(32), rng.randbytes(12)
+        aad, plain = rng.randbytes(rng.randrange(0, 40)), rng.randbytes(n)
+        sealed, tag = seal(key, nonce, aad, plain)
+        if n <= 600:
+            check((sealed, tag) == aead_seal(key, nonce, aad, plain), 'seal differs from RFC 8439 at %d' % n)
+            mac_key = rng.randbytes(32)
+            out = ctypes.create_string_buffer(16)
+            lib.db_poly1305(mac_key, plain, n, out)
+            check(out.raw == poly1305(mac_key, plain), 'poly1305 differs at %d' % n)
+        if other:
+            check(sealed + tag == other(key).encrypt(nonce, plain, aad), 'seal differs from cryptography at %d' % n)
+        check(opened(key, nonce, aad, sealed, tag) == plain, 'open fails at %d' % n)
+        if n:
+            i = rng.randrange(n)
+            bad = sealed[:i] + bytes([sealed[i] ^ (1 << rng.randrange(8))]) + sealed[i + 1:]
+            check(opened(key, nonce, aad, bad, tag) is None, 'a changed byte opens at %d' % n)
+        check(opened(key, nonce, aad + b'x', sealed, tag) is None, 'other associated data opens')
+    print('cipher agrees with RFC 8439%s on %d messages' % (' and cryptography' if other else '', 148))
+
+
+# ---- stores -------------------------------------------------------------------------
+
+def raw(path):
+    data = b''
+    for name in ('dsadb.pages', 'dsadb.wal', 'dsadb.idx'):
+        full = os.path.join(path, name)
+        if os.path.exists(full):
+            with open(full, 'rb') as f:
+                data += f.read()
+    return data
+
+
+def expect_error(dsadb, what, **kwargs):
+    try:
+        dsadb.connect(**kwargs).close()
+    except dsadb.Error as e:
+        return str(e)
+    raise AssertionError(what + ': opened')
+
+
+def stores(dsadb, root):
+    secret = 'the-plaintext-%d' % random.randrange(10 ** 9)
+    path = os.path.join(root, 'a')
+    c = dsadb.connect(live=path, key='first key', key_iterations=2000)
+    check(c.encrypted, 'a store made with a key is encrypted')
+    c.execute('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER)')
+    for i in range(400):
+        c.execute('INSERT INTO t VALUES (?, ?, ?)', (i, '%s %d' % (secret, i), i * i))
+    c.execute('CHECKPOINT')
+    for i in range(0, 400, 7):
+        c.execute('UPDATE t SET n = n + 1 WHERE id = ?', (i,))
+    check(c.execute('SHOW data_encryption') == [('chacha20-poly1305',)], 'SHOW data_encryption')
+    c.close()
+    check(secret.encode() not in raw(path), 'the store holds no plaintext')
+    check(os.path.getsize(os.path.join(path, 'dsadb.wal')) % SEALED == 0, 'the log is in sealed pages')
+    check(os.path.getsize(os.path.join(path, 'dsadb.keys')) == 128, 'dsadb.keys')
+
+    def contents(p, key):
+        c = dsadb.connect(live=p, key=key)
+        rows = c.execute('SELECT id, v, n FROM t ORDER BY id')
+        c.close()
+        return rows
+
+    expected = contents(path, 'first key')
+    check(len(expected) == 400 and expected[7][2] == 50, 'the rows read back')
+    check('does not open' in expect_error(dsadb, 'wrong key', live=path, key='second key'), 'wrong key')
+    check('give its key' in expect_error(dsadb, 'no key', live=path), 'no key')
+    check('does not open' in expect_error(dsadb, 'wrong reader key', live=path, key='nope', reader=True), 'reader')
+
+    # A new key: dsadb.keys alone changes.
+    before = raw(path)
+    keys_before = open(os.path.join(path, 'dsadb.keys'), 'rb').read()
+    c = dsadb.connect(live=path, key='first key')
+    c.rekey('second key', iterations=1000)
+    c.close()
+    check(raw(path) == before, 'a new key rewrites no page')
+    check(open(os.path.join(path, 'dsadb.keys'), 'rb').read() != keys_before, 'dsadb.keys changed')
+    check('does not open' in expect_error(dsadb, 'old key', live=path, key='first key'), 'old key refused')
+    check(contents(path, 'second key') == expected, 'the new key opens it')
+    c = dsadb.connect(live=path, key=b'second key')
+    try:
+        c.rekey('')
+        check(False, 'an empty key')
+    except ValueError:
+        pass
+    c.close()
+
+    # A plain store refuses a key; a key opens nothing plain.
+    plain = os.path.join(root, 'plain')
+    c = dsadb.connect(live=plain)
+    check(not c.encrypted, 'plain')
+    c.execute('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER)')
+    c.close()
+    check('plain store' in expect_error(dsadb, 'key on plain', live=plain, key='x'), 'key on a plain store')
+
+    # Pages changed, moved and swapped on disk: refused, as damaged ones.
+    c = dsadb.connect(live=path, key='second key')
+    c.execute('VACUUM')
+    c.close()
+    pages = os.path.join(path, 'dsadb.pages')
+    good = open(pages, 'rb').read()
+    check(len(good) >= 3 * SEALED, 'vacuum leaves pages home')
+    for how in ('flip', 'swap', 'trailer'):
+        data = bytearray(good)
+        if how == 'flip':
+            data[SEALED + 100] ^= 0x10
+        elif how == 'swap':
+            data[0:SEALED], data[SEALED:2 * SEALED] = good[SEALED:2 * SEALED], good[0:SEALED]
+        else:
+            data[2 * SEALED - 5] ^= 1
+        open(pages, 'wb').write(bytes(data))
+        message = expect_error(dsadb, how, live=path, key='second key')
+        check('CORRUPT' in message or 'FORMAT' in message, '%s: %s' % (how, message))
+    open(pages, 'wb').write(good)
+    check(contents(path, 'second key') == expected, 'the store opens again once repaired')
+
+    # A failed page counts in pg_stat_database.checksum_failures: a
+    # paged reader reads its pages as needed.
+    c = dsadb.connect(live=path, key='second key')
+    c.vacuum_indexed()
+    c.close()
+    check(b'DSLI' not in raw(path) and secret.encode() not in raw(path), 'the live index is sealed too')
+    r = dsadb.connect(live=path, key='second key', reader=True)
+    check(r.execute('SELECT count(*) FROM t') == [(400,)], 'a paged reader reads sealed pages')
+    check(r.execute('SELECT checksum_failures FROM pg_stat_database')[0][0] == 0, 'no failures')
+    r.close()
+    data = bytearray(good := open(pages, 'rb').read())
+    last = len(data) // SEALED - 1
+    data[last * SEALED + 7] ^= 0xFF
+    open(pages, 'wb').write(bytes(data))
+    try:
+        r = dsadb.connect(live=path, key='second key', reader=True)
+        try:
+            r.execute('SELECT sum(n) FROM t')
+            failed = False
+        except dsadb.Error:
+            failed = True
+        check(failed, 'a damaged page fails the query')
+        check(r.execute('SELECT checksum_failures FROM pg_stat_database')[0][0] >= 1, 'the failure counted')
+        r.close()
+    except dsadb.Error:
+        pass
+    open(pages, 'wb').write(good)
+    return path, expected, secret
+
+
+def backups(dsadb, root, path, expected):
+    def contents(p, key):
+        c = dsadb.connect(live=p, key=key)
+        rows = c.execute('SELECT id, v, n FROM t ORDER BY id')
+        encrypted = c.encrypted
+        c.close()
+        return rows, encrypted
+
+    c = dsadb.connect(live=path, key='second key')
+    same, other, plain = (os.path.join(root, n) for n in ('same', 'other', 'plain-copy'))
+    c.backup(same)
+    c.backup(other, key='third key', iterations=1000)
+    c.backup(plain, plain=True)
+    c.close()
+    check(contents(same, 'second key') == (expected, True), 'a backup opens with the same key')
+    check(open(os.path.join(same, 'dsadb.keys'), 'rb').read() ==
+          open(os.path.join(path, 'dsadb.keys'), 'rb').read(), 'the same keys')
+    check(contents(other, 'third key') == (expected, True), 'a backup under its own key')
+    check('does not open' in expect_error(dsadb, 'other with old', live=other, key='second key'), 'its own')
+    check(contents(plain, None) == (expected, False), 'a plain backup')
+    # A plain store made encrypted, and back.
+    c = dsadb.connect(live=plain)
+    c.backup(os.path.join(root, 'sealed-again'), key='fourth key', iterations=1000)
+    c.close()
+    check(contents(os.path.join(root, 'sealed-again'), 'fourth key') == (expected, True), 'plain made sealed')
+    print('backups: sealed the same, under their own key, and plain')
+
+
+def heap_and_paged(dsadb, root, secret):
+    path = os.path.join(root, 'pool')
+    c = dsadb.connect(live=path, key='pool key', key_iterations=1000, memory_limit=8 << 20, buffer_pool=1 << 20)
+    c.execute('CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT)')
+    pad = 'x' * 200
+    for i in range(0, 20000, 500):
+        c.execute('INSERT INTO big SELECT n, ? || CAST(n AS TEXT) FROM generate_series(?, ?) AS g(n)',
+                  (secret + pad, i, i + 499))
+    pool = c.execute('SELECT evicted_rows FROM dsadb_buffer_pool')
+    rows = c.execute("SELECT count(*), sum(length(v)), min(v) FROM big WHERE v LIKE '%' || ?",
+                     ('9999',))
+    check(rows[0][0] == 2 and rows[0][2].startswith(secret), 'rows read back through the sealed heap')
+    check(c.execute('SELECT count(*) FROM big') == [(20000,)], 'every row')
+    c.close()
+    check(pool and pool[0][0] > 0, 'rows left memory for the heap file: %r' % (pool,))
+    check(secret.encode() not in raw(path), 'no plaintext')
+    print('buffer pool over a sealed heap: %d rows evicted' % pool[0][0])
+
+
+def killed(dsadb_binary, root):
+    path = os.path.join(root, 'killed')
+    key = os.path.join(root, 'kill.key')
+    open(key, 'w').write('kill key\n')
+    subprocess.run([dsadb_binary, '--database', path, '--key-file', key, '--key-iterations', '1000', '-e',
+                    'CREATE TABLE k(id INTEGER PRIMARY KEY, v TEXT);'], check=True, capture_output=True)
+    script = ''.join("INSERT INTO k VALUES (%d, 'row %d');\n" % (i, i) for i in range(1, 200001))
+    p = subprocess.Popen([dsadb_binary, '--database', path, '--key-file', key], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p.stdin.write(script.encode()[:3000000])
+    p.stdin.flush()
+    time.sleep(1.5)
+    os.kill(p.pid, signal.SIGKILL)
+    p.wait()
+    out = subprocess.run([dsadb_binary, '--database', path, '--key-file', key, '-e',
+                          'SELECT count(*), max(id), sum(CAST(id AS BIGINT)) FROM k;'], capture_output=True, text=True)
+    check(out.returncode == 0, 'reopens after a kill: %s' % out.stderr)
+    count, top, total = (int(x) for x in out.stdout.split('\n')[1].split('\t'))
+    check(count == top and total == top * (top + 1) // 2, 'a prefix of the commits: %d %d' % (count, top))
+    print('a writer killed after %d commits reopens with all of them' % count)
+
+
+def cli(dsadb_binary, root):
+    def run(*args):
+        return subprocess.run([dsadb_binary] + list(args), capture_output=True, text=True)
+
+    k1, k2, k3 = (os.path.join(root, n) for n in ('one.key', 'two.key', 'three.key'))
+    open(k1, 'w').write('one\n')
+    open(k2, 'wb').write(b'\x00two\xff')
+    open(k3, 'w').write('three\r\n')
+    path = os.path.join(root, 'cli')
+    r = run('--database', path, '--key-file', k1, '--key-iterations', '1000', '-e',
+            "CREATE TABLE c(v TEXT); INSERT INTO c VALUES ('cli secret');")
+    check(r.returncode == 0, r.stderr)
+    check(b'cli secret' not in raw(path), 'no plaintext')
+    r = run('--database', path, '-e', 'SELECT 1;')
+    check(r.returncode and 'give its key with --key-file' in r.stderr, r.stderr)
+    r = run('--database', path, '--key-file', k2, '-e', 'SELECT 1;')
+    check(r.returncode and 'does not open' in r.stderr, r.stderr)
+    r = run('--database', path, '--key-file', k1, '--new-key-file', k2)
+    check(r.returncode == 0 and 'new key' in r.stderr, r.stderr)
+    r = run('--database', path, '--key-file', k2, '-e', 'SELECT v FROM c;')
+    check(r.returncode == 0 and 'cli secret' in r.stdout, r.stderr)
+    copy, plain = os.path.join(root, 'cli-copy'), os.path.join(root, 'cli-plain')
+    r = run('--database', path, '--key-file', k2, '--base-backup', copy, '--backup-key-file', k3)
+    check(r.returncode == 0, r.stderr)
+    r = run('--database', copy, '--key-file', k3, '-e', 'SELECT v FROM c;')
+    check(r.returncode == 0 and 'cli secret' in r.stdout, r.stderr)
+    r = run('--database', path, '--key-file', k2, '--base-backup', plain, '--backup-plain')
+    check(r.returncode == 0, r.stderr)
+    r = run('--database', plain, '-e', 'SELECT v FROM c;')
+    check(r.returncode == 0 and 'cli secret' in r.stdout, r.stderr)
+    r = run('--database', plain, '--key-file', k1, '-e', 'SELECT 1;')
+    check(r.returncode != 0, 'a key on a plain store')
+    print('command line: --key-file, --new-key-file, --backup-key-file, --backup-plain')
+
+
+def main():
+    module, binary, lib = sys.argv[1:4]
+    spec = importlib.util.spec_from_file_location('dsadb', module)
+    dsadb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dsadb)
+    os.environ.pop('DSADB_TEST_KEY', None)
+    primitives(lib)
+    root = tempfile.mkdtemp(prefix='dsadb-encryption-')
+    try:
+        path, expected, secret = stores(dsadb, root)
+        backups(dsadb, root, path, expected)
+        heap_and_paged(dsadb, root, secret)
+        killed(binary, root)
+        cli(binary, root)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print('encryption: %d checks passed' % CHECKS[0])
+
+
+if __name__ == '__main__':
+    main()

@@ -1,5 +1,6 @@
 """Concurrent paged handles pin independent committed WAL generations."""
 import importlib.util
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -118,7 +119,7 @@ def pressure(path):
         w.execute("UPDATE t SET n=2 WHERE k=1")
         assert w.live_view_stats["wal_pages"] == 6, w.live_view_stats
         before = w.live_view_stats["serial"]
-        assert (path/"dsadb.wal").stat().st_size <= 6*4096
+        assert (path/"dsadb.wal").stat().st_size <= 6*(4128 if os.environ.get("DSADB_TEST_KEY") else 4096)
         expect("BUSY", w.execute, "DELETE FROM t WHERE k=1")
         assert not w.in_transaction and w.paged_write_stats["pending_bytes"] == 0
         assert w.execute("SELECT n FROM t WHERE k=1") == [(2,)]

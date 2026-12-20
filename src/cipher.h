@@ -1,0 +1,80 @@
+#ifndef DSADB_CIPHER_H
+#define DSADB_CIPHER_H
+
+#include "snapshot.h"
+
+/* cipher.c: ChaCha20 and Poly1305 as RFC 8439 defines them, their AEAD,
+ * and the encrypted page layer of an encrypted store.
+ *
+ * A page of DB_PAGE_BYTES is kept as DB_CIPHER_PAGE bytes: the page
+ * encrypted, then a trailer of its nonce (12 bytes, fresh at every write),
+ * its tag (16) and the generation of the key that sealed it (4). The tag
+ * covers the store member, the page's number and the generation, so a
+ * page moved to another place or file fails as a damaged one does. */
+#define DB_CIPHER_KEY 32
+#define DB_CIPHER_NONCE 12
+#define DB_CIPHER_TAG 16
+#define DB_CIPHER_TRAILER 32
+#define DB_CIPHER_PAGE (DB_PAGE_BYTES + DB_CIPHER_TRAILER)
+#define DB_KEYS_NAME "dsadb.keys"
+#define DB_KEYS_BYTES 128
+/* PBKDF2-HMAC-SHA-256 rounds for a passphrase when none are given. */
+#define DB_CIPHER_ITERATIONS 256000UL
+
+/* The members a page's tag names. */
+enum { DB_MEMBER_DATA = 1, DB_MEMBER_LOG = 2, DB_MEMBER_INDEX = 3, DB_MEMBER_HEAP = 4 };
+
+void db_chacha20(const unsigned char key[32], const unsigned char nonce[12], unsigned long counter,
+                 const unsigned char *in, unsigned char *out, size_t n);
+void db_poly1305(const unsigned char key[32], const unsigned char *m, size_t n, unsigned char tag[16]);
+void db_aead_seal(const unsigned char key[32], const unsigned char nonce[12], const unsigned char *aad,
+                  size_t aad_size, const unsigned char *in, unsigned char *out, size_t n, unsigned char tag[16]);
+/* 1 and the plaintext in out when the tag holds; 0 and out untouched. */
+int db_aead_open(const unsigned char key[32], const unsigned char nonce[12], const unsigned char *aad,
+                 size_t aad_size, const unsigned char *in, unsigned char *out, size_t n,
+                 const unsigned char tag[16]);
+/* n bytes from the system's source of randomness: 1, or 0 without one. */
+int db_random_bytes(unsigned char *out, size_t n);
+void db_wipe(void *p, size_t n);
+
+/* An encrypted store's keys: its own random key, wrapped in dsadb.keys
+ * by a key derived from the passphrase. */
+typedef struct db_keyring db_keyring_t;
+/* A new store's keys, written to dsadb.keys in dir (synced). */
+db_keyring_t *db_keyring_create(db_t *db, int dir, const unsigned char *pass, size_t size,
+                                unsigned long iterations);
+/* An existing store's: NULL with db's error set (DB_DENIED: the key does
+ * not open it; DB_CORRUPT: the file is damaged). */
+db_keyring_t *db_keyring_open(db_t *db, int dir, const unsigned char *pass, size_t size);
+/* The same keys again (a base backup's copy is sealed with them), and
+ * written to dir's dsadb.keys when dir is not negative. */
+db_keyring_t *db_keyring_copy(db_t *db, const db_keyring_t *from, int dir);
+/* A key that lives as long as the process: temporary files. */
+db_keyring_t *db_keyring_ephemeral(db_t *db);
+/* A new passphrase for the same key, dsadb.keys replaced atomically. */
+db_status_t db_keyring_rewrap(db_t *db, db_keyring_t *k, int dir, const unsigned char *pass, size_t size,
+                              unsigned long iterations);
+/* Whether the store's file holds these keys (the same key and wrapping). */
+int db_keyring_matches(const db_keyring_t *k, int dir);
+unsigned long db_keyring_failures(const db_keyring_t *k);
+unsigned long db_keyring_iterations(const db_keyring_t *k);
+void db_keyring_free(db_t *db, db_keyring_t *k);
+
+/* A store of pages DB_CIPHER_TRAILER bytes narrower than inner's (a
+ * store's DB_PAGE_BYTES over DB_CIPHER_PAGE); it takes inner over
+ * (closing it closes inner). A page that fails its tag reads as 0xA5
+ * bytes, which no page format accepts, and is counted; an unwritten one
+ * (a trailer of zeros) reads as zeros. */
+db_status_t db_cipher_store(db_t *db, ds_page_store_t *store, ds_page_store_t *inner, db_keyring_t *keys,
+                            unsigned member);
+/* Physical page 0 of a file of this member, opened: 1, or 0 if it does
+ * not open. */
+int db_cipher_first_page(db_keyring_t *keys, int fd, unsigned member, unsigned char *out);
+
+/* live.c: the store's keys (NULL: plain or not live), and a base
+ * backup's directory opened sealed like its source or under config's key. */
+db_keyring_t *db_store_keys(const db_t *db);
+db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, const db_config_t *config,
+                                 int existing, db_t **out);
+
+#endif

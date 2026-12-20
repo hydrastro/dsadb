@@ -26,6 +26,7 @@
  * after deletions wait on a stack for the next records; a page every
  * record left is reused whole. */
 #include "internal.h"
+#include "cipher.h"
 
 #include <dsa/structures/pager.h>
 #include <dsa/structures/posix_store.h>
@@ -65,6 +66,7 @@ struct db_heap {
     unsigned long fill;                  /* The page taking records, or 0 for none. */
     unsigned char *scratch;              /* One page, to compact. */
     db_heap_stats_t stats;
+    db_keyring_t *keys;                  /* An encrypted store's heap: a key for this file alone. */
 };
 
 static unsigned get16(const unsigned char *p)
@@ -167,11 +169,27 @@ db_status_t db_heap_open(db_t *db, const char *directory, size_t bytes, int poli
     if (!h->scratch) { status = db_alloc_error(db); goto failed; }
     fd = temp_file(directory);
     if (fd < 0) { status = db_fail(db, DB_IO, 0, "buffer pool: cannot create the heap file"); goto failed; }
-    rc = ds_page_store_posix_fd(&h->store, fd, PAGE, &db->context);
-    if (rc != DS_OK) {
-        close(fd);
-        status = heap_error(db, rc);
-        goto failed;
+    /* An encrypted store's rows leave sealed too, under a key that dies
+     * with the file. */
+    if (db_store_keys(db)) {
+        ds_page_store_t inner;
+        h->keys = db_keyring_ephemeral(db);
+        if (!h->keys) { close(fd); status = db->error.code; goto failed; }
+        rc = ds_page_store_posix_fd(&inner, fd, PAGE + DB_CIPHER_TRAILER, &db->context);
+        if (rc != DS_OK) {
+            close(fd);
+            status = heap_error(db, rc);
+            goto failed;
+        }
+        status = db_cipher_store(db, &h->store, &inner, h->keys, DB_MEMBER_HEAP);
+        if (status != DB_OK) { ds_page_store_close(&inner); goto failed; }
+    } else {
+        rc = ds_page_store_posix_fd(&h->store, fd, PAGE, &db->context);
+        if (rc != DS_OK) {
+            close(fd);
+            status = heap_error(db, rc);
+            goto failed;
+        }
     }
     h->store_open = 1;
     /* Page 0 is never a record's: ids of 0 stay free. */
@@ -197,6 +215,7 @@ void db_heap_close(db_t *db, db_heap_t *h)
     if (!h) return;
     if (h->pager_open) ds_pager_discard(&h->pager);
     if (h->store_open) ds_page_store_close(&h->store);
+    db_keyring_free(db, h->keys);
     ds_vec_destroy(&h->room);
     ds_vec_destroy(&h->reuse);
     ds_vec_destroy(&h->empty);

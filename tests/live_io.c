@@ -501,6 +501,7 @@ static int trial(enum operation op, enum fault how, int which, int total)
         CHECK(closedir(d) == 0);
     }
     CHECK(unlink("live/dsadb.pages") == 0 && unlink("live/dsadb.wal") == 0);
+    (void)unlink("live/dsadb.keys");
     CHECK(rmdir("live/dsadb.ready") == 0 && rmdir(directory) == 0);
     return how == COUNT ? code - 100 : 1;
 }

@@ -1,5 +1,8 @@
-/* Exercise the SQL change codec over DSA's volatile/durable storage model. */
+/* Exercise the SQL change codec over DSA's volatile/durable storage model,
+ * plain and through the encrypted page layer (cipher.c): there a crash
+ * tears sealed pages, which must read as damaged ones do. */
 #include "snapshot.h"
+#include "cipher.h"
 #include <dsa/structures/fault_store.h>
 #include <dsa/structures/wal_store.h>
 #include <stdio.h>
@@ -59,19 +62,59 @@ static int verify(ds_page_store_t *wal)
     return newer;
 }
 
+/* A store passed through without being owned: the layer stacked on it
+ * closes, the fault store underneath stays to be crashed. */
+static ds_status_t borrow_read(void *impl, unsigned long page, void *buf)
+{
+    return ds_page_store_read((ds_page_store_t *)impl, page, buf);
+}
+static ds_status_t borrow_write(void *impl, unsigned long page, const void *buf)
+{
+    return ds_page_store_write((ds_page_store_t *)impl, page, buf);
+}
+static ds_status_t borrow_sync(void *impl) { return ds_page_store_sync((ds_page_store_t *)impl); }
+static unsigned long borrow_count(const void *impl) { return ds_page_store_count((const ds_page_store_t *)impl); }
+static ds_status_t borrow_truncate(void *impl, unsigned long pages)
+{
+    return ds_page_store_truncate((ds_page_store_t *)impl, pages);
+}
+static void borrow_close(void *impl) { (void)impl; }
+static const ds_page_store_ops_t borrow_ops = {
+    "borrowed", 0, borrow_read, borrow_write, borrow_sync, borrow_count, borrow_truncate, borrow_close
+};
+
+static int sealed;
+static db_keyring_t *keys;
+
+/* The store the WAL sees over a fault store: itself, or sealed. */
+static void over(db_t *db, ds_page_store_t *fault, unsigned member, ds_page_store_t *out)
+{
+    ds_page_store_t borrowed;
+    if (!sealed) { *out = *fault; return; }
+    borrowed.ops = &borrow_ops;
+    borrowed.impl = fault;
+    borrowed.page_size = fault->page_size;
+    CHECK(db_cipher_store(db, out, &borrowed, keys, member) == DB_OK);
+}
+
 static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
 {
     db_t *db;
     db_stmt_t *s;
     static char large[9000];
-    ds_page_store_t home, log, volatile_home, volatile_log, wal;
+    ds_page_store_t home, log, volatile_home, volatile_log, wal, data_view, log_view;
     int newer;
+    size_t page;
     CHECK(db_open(NULL, &db) == DB_OK);
-    CHECK(ds_page_store_memory(&home, DB_PAGE_BYTES, &db->context) == DS_OK);
-    CHECK(ds_page_store_memory(&log, DB_PAGE_BYTES, &db->context) == DS_OK);
+    page = sealed ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
+    if (sealed) CHECK((keys = db_keyring_ephemeral(db)) != NULL);
+    CHECK(ds_page_store_memory(&home, page, &db->context) == DS_OK);
+    CHECK(ds_page_store_memory(&log, page, &db->context) == DS_OK);
     CHECK(ds_page_store_fault(&volatile_home, &home, NULL, NULL, &db->context) == DS_OK);
     CHECK(ds_page_store_fault(&volatile_log, &log, NULL, NULL, &db->context) == DS_OK);
-    CHECK(ds_page_store_wal(&wal, &volatile_home, &volatile_log, NULL, &db->context) == DS_OK);
+    over(db, &volatile_home, DB_MEMBER_DATA, &data_view);
+    over(db, &volatile_log, DB_MEMBER_LOG, &log_view);
+    CHECK(ds_page_store_wal(&wal, &data_view, &log_view, NULL, &db->context) == DS_OK);
     sql(db, "BEGIN"); sql(db, "CREATE TABLE t(id INT PRIMARY KEY,n INT)");
     sql(db, "INSERT INTO t VALUES (1,10),(2,20)");
     sql(db, "CREATE TABLE old_name(n INT PRIMARY KEY)");
@@ -115,30 +158,38 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
         }
     }
     ds_page_store_close(&wal);
+    if (sealed) { ds_page_store_close(&data_view); ds_page_store_close(&log_view); }
     CHECK(ds_fault_store_set(&volatile_log, NULL, NULL) == DS_OK);
     CHECK(ds_fault_store_set(&volatile_home, NULL, NULL) == DS_OK);
     CHECK(ds_fault_store_crash(&volatile_home, mode, seed) == DS_OK);
     CHECK(ds_fault_store_crash(&volatile_log, mode, seed + 1) == DS_OK);
-    CHECK(ds_page_store_wal(&wal, &volatile_home, &volatile_log, NULL, &db->context) == DS_OK);
+    over(db, &volatile_home, DB_MEMBER_DATA, &data_view);
+    over(db, &volatile_log, DB_MEMBER_LOG, &log_view);
+    CHECK(ds_page_store_wal(&wal, &data_view, &log_view, NULL, &db->context) == DS_OK);
     newer = verify(&wal);
     if (phase == 0 || (phase == 1 && mode == DS_FAULT_CRASH_LOSE)) CHECK(!newer);
     if (phase >= 2 || (phase == 1 && mode == DS_FAULT_CRASH_ALL)) CHECK(newer);
-    ds_page_store_close(&wal); ds_page_store_close(&volatile_log); ds_page_store_close(&volatile_home);
-    ds_page_store_close(&log); ds_page_store_close(&home); CHECK(db_close(db) == DB_OK);
+    ds_page_store_close(&wal);
+    if (sealed) { ds_page_store_close(&data_view); ds_page_store_close(&log_view); }
+    ds_page_store_close(&volatile_log); ds_page_store_close(&volatile_home);
+    ds_page_store_close(&log); ds_page_store_close(&home);
+    if (sealed) { db_keyring_free(db, keys); keys = NULL; }
+    CHECK(db_close(db) == DB_OK);
 }
 
 int main(void)
 {
     int phase, mode, n, cases;
     cases = 0;
-    for (phase = 0; phase <= 9; phase++) {
-        for (mode = DS_FAULT_CRASH_LOSE; mode <= DS_FAULT_CRASH_TORN; mode++) {
-            for (n = 0; n < (mode >= DS_FAULT_CRASH_SUBSET ? 32 : 1); n++) {
-                trial(phase, (ds_fault_crash_t)mode, (unsigned long)n * 3457UL);
-                cases++;
+    for (sealed = 0; sealed <= 1; sealed++)
+        for (phase = 0; phase <= 9; phase++) {
+            for (mode = DS_FAULT_CRASH_LOSE; mode <= DS_FAULT_CRASH_TORN; mode++) {
+                for (n = 0; n < (mode >= DS_FAULT_CRASH_SUBSET ? 32 : 1); n++) {
+                    trial(phase, (ds_fault_crash_t)mode, (unsigned long)n * 3457UL);
+                    cases++;
+                }
             }
         }
-    }
-    printf("DSA simulated storage crash cases passed: %d\n", cases);
+    printf("DSA simulated storage crash cases passed: %d, plain and sealed\n", cases);
     return 0;
 }

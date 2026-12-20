@@ -1,5 +1,6 @@
 """Reopen a compacted generation plus committed changes through two independent readers."""
 import importlib.util
+import os
 import random
 import re
 import struct
@@ -7,6 +8,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# A page of the store's files: 4096 bytes, sealed 4128 (make test-encrypted).
+SEALED = bool(os.environ.get("DSADB_TEST_KEY"))
+PAGE = 4128 if SEALED else 4096
+
+
+def same_index(data, base):
+    """The same index: byte for byte, or sealed (fresh nonces) as long."""
+    return len(data) == len(base) if SEALED else data == base
 
 EXE = sys.argv[1]
 
@@ -58,7 +68,7 @@ def cli(folder):
       CREATE TABLE empty(k INT PRIMARY KEY);
       CREATE VIEW v AS SELECT k,label FROM t WHERE k>4900;
       COMMIT;""", "--vacuum-indexed")
-    assert idx.read_bytes()[:4] == b"DSLI"
+    assert SEALED or idx.read_bytes()[:4] == b"DSLI"
     assert idx.stat().st_size < (d / "dsadb.pages").stat().st_size
     base = idx.read_bytes()
     hit = match("SELECT k,label,ROW_ID() FROM t WHERE k=47")
@@ -90,7 +100,7 @@ def cli(folder):
       UPDATE t SET k=-7000 WHERE k=60270;
       ALTER TABLE extra RENAME TO side;
       INSERT INTO big VALUES(-2147483649);""")
-    assert idx.read_bytes() == base
+    assert same_index(idx.read_bytes(), base)
     # Rebuild from the original generation, never from the current SQL
     # table. Sparse slots, later DDL and multiple edits survive untouched.
     def authoritative():
@@ -98,9 +108,9 @@ def cli(folder):
     original = authoritative()
     idx.unlink()
     run(d, None, rebuild)
-    assert idx.read_bytes() == base and authoritative() == original
+    assert same_index(idx.read_bytes(), base) and authoritative() == original
     run(d, None, rebuild, "--memory-limit", "32768", fail=True)
-    assert idx.read_bytes() == base and authoritative() == original
+    assert same_index(idx.read_bytes(), base) and authoritative() == original
     run(d, "SELECT 1", rebuild, fail=True)
     run(d, None, rebuild, "--vacuum-indexed", fail=True)
     for sql in [
@@ -157,7 +167,7 @@ def cli(folder):
     assert "index_base_serial" not in read("SELECT * FROM t WHERE k=50010").stderr
     idx.unlink()
     assert "moved" in read("SELECT * FROM t WHERE k=50010").stdout
-    idx.write_bytes(current[:-4096])
+    idx.write_bytes(current[:-PAGE])
     assert "index_base_serial" not in read("SELECT 1").stderr
     damaged = bytearray(current)
     damaged[99] ^= 1

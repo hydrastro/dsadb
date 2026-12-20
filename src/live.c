@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "snapshot.h"
+#include "cipher.h"
 #include <dsa/structures/posix_store.h>
 #include <dsa/structures/wal_store.h>
 #include <errno.h>
@@ -33,12 +34,26 @@ struct db_live {
     int writer_fd, data_fd, log_fd; /* data/log descriptors belong to the stores */
     unsigned long deferred, checkpoints;
     int opening, limit_hit;
+    db_keyring_t *keys;             /* An encrypted store's (cipher.c). */
 };
+
+/* The key a live directory opens or is made with. */
+typedef struct live_key {
+    const unsigned char *bytes;     /* A passphrase; NULL: none. */
+    size_t size;
+    unsigned long rounds;
+    int given;                      /* The caller's, not DSADB_TEST_KEY's. */
+    const db_keyring_t *adopt;      /* Another store's keys: a base backup's copy. */
+} live_key_t;
 
 static db_status_t checkpoint_committed(db_t *db);
 static ds_status_t log_flush(db_t *db);
 static int sync_fd(int fd);
-static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode);
+static db_status_t open_live_keyed(const db_config_t *config, const live_key_t *key, const char *path,
+                                   const char *snapshot, enum live_mode paged, db_t **out);
+static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode,
+                                  const live_key_t *key);
+static void key_of(const db_config_t *config, live_key_t *key);
 
 /* Nonblocking for compatibility with the rest of the live API. An
  * overlapping capture can make a commit retryable, but a long-lived
@@ -86,6 +101,7 @@ int db_live_close(db_t *db)
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
+    db_keyring_free(db, live->keys);
     if (live->writer_fd >= 0) (void)close(live->writer_fd);
     if (live->directory >= 0) (void)close(live->directory);
     db_free(db, live);
@@ -272,7 +288,7 @@ db_status_t db_store_truncate(db_t *db, unsigned long pages)
 
 /* A live directory's store alone, not replayed: a base backup refreshed
  * in place. One a refresh left unfinished opens too (still marked). */
-db_status_t db_open_live_store(const char *path, db_t **out)
+static db_status_t open_store_only(const char *path, const live_key_t *key, db_t **out)
 {
     db_t *db;
     db_status_t status;
@@ -281,11 +297,66 @@ db_status_t db_open_live_store(const char *path, db_t **out)
     if (path == NULL || !*path) return DB_ERROR;
     status = db_open(NULL, &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, 1, 1, LIVE_RESIDENT);
+    status = open_directory(db, path, 1, 1, LIVE_RESIDENT, key);
     if (status == DB_OK) status = wal_open(db);
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
     return DB_OK;
+}
+
+db_status_t db_open_live_store(const char *path, db_t **out)
+{
+    live_key_t key;
+    key_of(NULL, &key);
+    return open_store_only(path, &key, out);
+}
+
+db_status_t db_open_live_store_keyed(const db_config_t *config, const char *path, db_t **out)
+{
+    live_key_t key;
+    key_of(config, &key);
+    return open_store_only(path, &key, out);
+}
+
+/* A base backup's directory (stream.c): its store alone when existing
+ * (as db_open_live_store), else opened as db_open_live does (made when
+ * missing). Sealed with config's key when config is given (NULL bytes:
+ * plain), else with a copy of keys: an encrypted source's, so that the
+ * backup opens with the same passphrase. */
+db_status_t db_open_backup_store(const char *path, const db_keyring_t *keys, const db_config_t *config,
+                                 int existing, db_t **out)
+{
+    live_key_t key;
+    key_of(config, &key);
+    if (!config) key.adopt = keys;
+    if (existing) return open_store_only(path, &key, out);
+    return open_live_keyed(NULL, &key, path, NULL, LIVE_RESIDENT, out);
+}
+
+db_keyring_t *db_store_keys(const db_t *db)
+{
+    return db && db->live ? db->live->keys : NULL;
+}
+
+int db_encrypted(const db_t *db)
+{
+    return db_store_keys(db) != NULL;
+}
+
+unsigned long db_store_seal_failures(const db_t *db)
+{
+    return db_keyring_failures(db_store_keys(db));
+}
+
+db_status_t db_rekey(db_t *db, const void *key, size_t size, unsigned long iterations)
+{
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (!db_store_keys(db)) return db_fail(db, DB_STATE, 0, "only an encrypted live store takes a new key");
+    if (!key || !size) return db_fail(db, DB_RANGE, 0, "a key has at least one byte");
+    if (db->live->mode == LIVE_READER) return db_fail(db, DB_STATE, 0, "a reader cannot change the key");
+    return db_keyring_rewrap(db, db->live->keys, db->live->directory, (const unsigned char *)key, size,
+                             iterations);
 }
 
 /* A base backup's pages written into an empty store (or one a refresh
@@ -657,13 +728,31 @@ static db_status_t open_member(db_t *db, const char *name, int creating,
     return DB_OK;
 }
 
-static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd)
+/* A member's pages: plain, or sealed (an encrypted store's, a page of
+ * DB_PAGE_BYTES kept as DB_CIPHER_PAGE). */
+static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd, unsigned member)
 {
+    ds_page_store_t inner;
+    db_status_t status;
     ds_status_t rc;
-    rc = ds_page_store_posix_fd(store, *fd, DB_PAGE_BYTES, &db->context);
+    if (!db->live->keys) {
+        rc = ds_page_store_posix_fd(store, *fd, DB_PAGE_BYTES, &db->context);
+        if (rc != DS_OK) return db_store_error(db, rc);
+        *fd = -1;
+        return DB_OK;
+    }
+    rc = ds_page_store_posix_fd(&inner, *fd, DB_CIPHER_PAGE, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     *fd = -1;
-    return DB_OK;
+    status = db_cipher_store(db, store, &inner, db->live->keys, member);
+    if (status != DB_OK) ds_page_store_close(&inner);
+    return status;
+}
+
+/* The bytes a page of the store's files takes. */
+static size_t physical_page(const db_t *db)
+{
+    return db->live && db->live->keys ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
 }
 
 /* The log keeps its blocks. A log restart after a checkpoint truncates it
@@ -678,9 +767,10 @@ static db_status_t attach(db_t *db, ds_page_store_t *store, int *fd)
 #define LOG_GROWTH 256UL
 
 typedef struct reuse_log {
-    ds_page_store_t inner;          /* The POSIX store; it owns the descriptor. */
+    ds_page_store_t inner;          /* The POSIX store (sealed when encrypted); it owns the descriptor. */
     db_t *db;
     int fd;
+    size_t page;                    /* A page's bytes in the file. */
     unsigned long count, physical;  /* Logical pages, and pages the file holds. */
     int shrink;                     /* An explicit CHECKPOINT: truncation frees blocks. */
     /* synchronous_commit off: a sync only marks the log unsynced, and
@@ -705,9 +795,9 @@ static ds_status_t log_grow(reuse_log_t *r, unsigned long page)
     if (r->db->live->mode == LIVE_WRITER && r->db->settings[DB_SETTING_PAGED_WAL_PAGES] > 0 &&
         end > (unsigned long)r->db->settings[DB_SETTING_PAGED_WAL_PAGES])
         end = (unsigned long)r->db->settings[DB_SETTING_PAGED_WAL_PAGES];
-    at = (off_t)r->physical * (off_t)DB_PAGE_BYTES;
-    stop = (off_t)end * (off_t)DB_PAGE_BYTES;
-    if (stop / (off_t)DB_PAGE_BYTES != (off_t)end) return DS_OK;
+    at = (off_t)r->physical * (off_t)r->page;
+    stop = (off_t)end * (off_t)r->page;
+    if (stop / (off_t)r->page != (off_t)end) return DS_OK;
     while (at < stop) {
         n = stop - at < (off_t)sizeof(log_zeros) ? (size_t)(stop - at) : sizeof(log_zeros);
         done = pwrite(r->fd, log_zeros, n, at);
@@ -926,7 +1016,8 @@ static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
     if (!r) return db_alloc_error(db);
     r->db = db;
     r->fd = *fd;
-    status = attach(db, &r->inner, fd);
+    r->page = physical_page(db);
+    status = attach(db, &r->inner, fd, DB_MEMBER_LOG);
     if (status != DB_OK) { db_free(db, r); return status; }
     r->count = r->physical = ds_page_store_count(&r->inner);
     r->shrink = r->lazy = r->unsynced = 0;
@@ -943,18 +1034,21 @@ static db_status_t open_stores(db_t *db, int creating)
     struct stat data_info, log_info;
     int data_fd, log_fd;
     db_status_t status;
+    off_t page;
     live = db->live;
     data_fd = log_fd = -1;
+    page = (off_t)physical_page(db);
     status = open_member(db, DATA_NAME, creating, &data_fd, &data_info);
     if (status == DB_OK) status = open_member(db, LOG_NAME, creating, &log_fd, &log_info);
     if (status != DB_OK) goto done;
     if (creating) {
-        /* An initializing directory has never admitted a transaction. */
-        if (data_info.st_size != 0 || log_info.st_size > 2 * DB_PAGE_BYTES) {
+        /* An initializing directory has never admitted a transaction
+         * (its log may hold the two pages a plain attempt wrote). */
+        if (data_info.st_size != 0 || log_info.st_size > 2 * (off_t)DB_CIPHER_PAGE) {
             status = DB_CORRUPT; goto done;
         }
         if (ftruncate(log_fd, 0) != 0 || sync_fd(data_fd) != 0) { status = DB_IO; goto done; }
-    } else if (log_info.st_size < 2 * DB_PAGE_BYTES) {
+    } else if (log_info.st_size < 2 * page) {
         status = DB_CORRUPT; goto done;
     }
     live->data_fd = data_fd;
@@ -967,7 +1061,7 @@ static db_status_t open_stores(db_t *db, int creating)
         if (status != DB_OK) goto done;
     }
     live->opening = live->mode == LIVE_READER || live->mode == LIVE_WRITER;
-    status = attach(db, &live->data, &data_fd);
+    status = attach(db, &live->data, &data_fd, DB_MEMBER_DATA);
     if (status == DB_OK) status = attach_log(db, &live->log, &log_fd);
     if (status == DB_OK) status = wal_open(db);
     /* A recovered commit marker may have survived an earlier failed sync
@@ -982,7 +1076,67 @@ done:
     return status;
 }
 
-static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode)
+/* The config's key, or DSADB_TEST_KEY's (every suite then runs over
+ * encrypted stores: make test-encrypted), with few rounds. */
+static void key_of(const db_config_t *config, live_key_t *key)
+{
+    const char *test;
+    memset(key, 0, sizeof(*key));
+    if (config && config->encryption_key && config->encryption_key_size) {
+        key->bytes = (const unsigned char *)config->encryption_key;
+        key->size = config->encryption_key_size;
+        key->rounds = config->encryption_iterations;
+        key->given = 1;
+        return;
+    }
+    test = getenv("DSADB_TEST_KEY");
+    if (test && *test) {
+        key->bytes = (const unsigned char *)test;
+        key->size = strlen(test);
+        key->rounds = 64;
+    }
+}
+
+/* An encrypted store's keys, made with a new store (dsadb.keys) or read
+ * from an existing one. A plain store refuses a key its caller gave. */
+static db_status_t open_keys(db_t *db, int dir, int creating, const live_key_t *key)
+{
+    struct stat info;
+    int present;
+    present = entry(dir, DB_KEYS_NAME, &info);
+    if (present < 0) return DB_IO;
+    if (creating) {
+        if (key && key->adopt) db->live->keys = db_keyring_copy(db, key->adopt, dir);
+        else if (key && key->bytes) db->live->keys = db_keyring_create(db, dir, key->bytes, key->size, key->rounds);
+        else {
+            /* A plain store: no keys left over from an earlier attempt. */
+            if (present && (unlinkat(dir, DB_KEYS_NAME, 0) != 0 || sync_fd(dir) != 0))
+                return db_fail(db, DB_IO, 0, "cannot remove an unused dsadb.keys");
+            return DB_OK;
+        }
+        return db->live->keys ? DB_OK : db->error.code;
+    }
+    if (!present) {
+        if (key && key->adopt) return db_fail(db, DB_STATE, 0, "the backup is plain and its source encrypted");
+        if (key && key->given)
+            return db_fail(db, DB_STATE, 0, "the store is not encrypted (a base backup into a new directory "
+                                            "with a key makes an encrypted copy)");
+        return DB_OK;
+    }
+    if (key && key->adopt) {
+        if (!db_keyring_matches(key->adopt, dir))
+            return db_fail(db, DB_STATE, 0, "the backup is sealed with another key than its source");
+        db->live->keys = db_keyring_copy(db, key->adopt, -1);
+        return db->live->keys ? DB_OK : db->error.code;
+    }
+    if (!key || !key->bytes)
+        return db_fail_state(db, "28000", DB_DENIED, 0, "the store is encrypted: open it with its key");
+    db->live->keys = db_keyring_open(db, dir, key->bytes, key->size);
+    return db->live->keys ? DB_OK : db->error.code;
+}
+
+static db_status_t open_directory(db_t *db, const char *path, int existing, int restoring_ok, enum live_mode mode,
+                                  const live_key_t *key)
 {
     struct db_live *live;
     struct stat info;
@@ -1035,6 +1189,8 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
         status = try_lock(live->writer_fd, LOCK_EX);
         if (status != DB_OK) return status;
     }
+    status = open_keys(db, dir, !ready, key);
+    if (status != DB_OK) return status;
     status = open_stores(db, !ready);
     if (status != DB_OK) return status;
     if (!ready) {
@@ -1075,8 +1231,8 @@ static db_status_t seed(db_t *db)
     return db_finish_transaction(db);
 }
 
-static db_status_t open_live(const db_config_t *config, const char *path,
-                             const char *snapshot, enum live_mode paged, db_t **out)
+static db_status_t open_live_keyed(const db_config_t *config, const live_key_t *key, const char *path,
+                                   const char *snapshot, enum live_mode paged, db_t **out)
 {
     db_t *db;
     db_status_t status;
@@ -1085,7 +1241,7 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     if (path == NULL || !*path) return DB_ERROR;
     status = snapshot ? db_open_snapshot(config, snapshot, &db) : db_open(config, &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, paged != LIVE_RESIDENT, 0, paged);
+    status = open_directory(db, path, paged != LIVE_RESIDENT, 0, paged, key);
     if (status == DB_OK && paged) {
         db->read_store = &db->live->wal;
         db_live_index_open(db);
@@ -1107,6 +1263,14 @@ static db_status_t open_live(const db_config_t *config, const char *path,
     if (status != DB_OK) { db_close(db); return status; }
     *out = db;
     return DB_OK;
+}
+
+static db_status_t open_live(const db_config_t *config, const char *path,
+                             const char *snapshot, enum live_mode paged, db_t **out)
+{
+    live_key_t key;
+    key_of(config, &key);
+    return open_live_keyed(config, &key, path, snapshot, paged, out);
 }
 
 db_status_t db_open_live_sized(const db_config_t *config, size_t size, const char *path, db_t **out)
@@ -1133,13 +1297,15 @@ db_status_t db_open_live_rewound_sized(const db_config_t *config, size_t size, c
     db_status_t status;
     ds_status_t rc;
     db_config_t full;
+    live_key_t key;
     if (error && room) error[0] = '\0';
     if (out == NULL) return DB_ERROR;
     *out = NULL;
     if (path == NULL || !*path || !serial) return DB_ERROR;
     status = db_open(db_config_complete(config, size, &full), &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, 0, 0, LIVE_RESIDENT);
+    key_of(db_config_complete(config, size, &full), &key);
+    status = open_directory(db, path, 0, 0, LIVE_RESIDENT, &key);
     if (status == DB_OK) {
         db->rewind_to = serial;
         status = db_delta_replay(db, &db->live->wal);
@@ -1216,10 +1382,12 @@ db_status_t db_rebuild_live_index_sized(const db_config_t *config, size_t size, 
     db_config_t full;
     db_t *db;
     db_status_t status, closed;
+    live_key_t key;
     if (!path || !*path) return DB_ERROR;
     status = db_open(db_config_complete(config, size, &full), &db);
     if (status != DB_OK) return status;
-    status = open_directory(db, path, 1, 0, LIVE_RESIDENT);
+    key_of(db_config_complete(config, size, &full), &key);
+    status = open_directory(db, path, 1, 0, LIVE_RESIDENT, &key);
     if (status == DB_OK) status = db_live_index_publish(db, &db->live->wal, 0);
     closed = db_close(db);
     return status == DB_OK ? closed : status;

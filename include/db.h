@@ -101,6 +101,18 @@ typedef struct db_config {
      * -1 uses the build default, 0 selects v1, 1 selects v2. Reading
      * an index always uses its header to determine the actual format. */
     int paged_secondary;
+    /* An encrypted live store: the key, any bytes (a passphrase). A
+     * directory made with a key is encrypted, each page sealed with
+     * ChaCha20-Poly1305 under a random key of its own that dsadb.keys
+     * keeps sealed by this one, and opens only with it; a directory
+     * made without one is plain and refuses a key (DB_STATE). Opening
+     * with the wrong key fails with DB_DENIED (SQLSTATE 28P01), without
+     * one with DB_DENIED (28000). The passphrase goes through
+     * encryption_iterations rounds of PBKDF2-HMAC-SHA-256 when a store
+     * is made or rekeyed (0: 256,000). The bytes are read at the call. */
+    const void *encryption_key;
+    size_t encryption_key_size;
+    unsigned long encryption_iterations;
 } db_config_t;
 
 typedef enum db_sort_method {
@@ -184,6 +196,12 @@ void db_set_group_commit(db_t *db, int on);
 int db_sync_owed(const db_t *db);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
+/* An encrypted live store's new passphrase: its key sealed again under
+ * it (dsadb.keys replaced atomically), no page rewritten. iterations 0
+ * keeps the store's rounds. DB_STATE for a plain store. */
+db_status_t db_rekey(db_t *db, const void *key, size_t size, unsigned long iterations);
+/* 1 for an encrypted live store. */
+int db_encrypted(const db_t *db);
 /* Repack a live store and publish a derived, on-disk B+ tree over the
  * compacted generation. A failed publication can follow a committed
  * VACUUM. The live pages and WAL remain authoritative. */
@@ -473,8 +491,15 @@ db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
                             int (*fn)(void *user, const db_stream_record_t *record), void *user,
                             unsigned long *next);
 /* A base backup into a new directory: the store as of now, its identity,
- * and backup_label (identity, serial, pages, time). */
+ * and backup_label (identity, serial, pages, time). An encrypted store's
+ * backup is sealed with the same key (dsadb.keys copied): it opens with
+ * the same passphrase. */
 db_status_t db_backup(db_t *db, const char *directory);
+/* A base backup sealed under a key of its own (a new random key, behind
+ * this passphrase), or plain with key NULL: how a plain store becomes
+ * encrypted, an encrypted one plain, or one gets a new store key. */
+db_status_t db_backup_with_key(db_t *db, const char *directory, const void *key, size_t size,
+                               unsigned long iterations);
 /* A base backup made before into directory brought up to now (dsadb
  * --base-backup DIR --incremental): when neither store was rewritten
  * since its label (their instances, page 0 alike), only the pages from
@@ -528,6 +553,8 @@ unsigned long db_store_generation(db_t *db);
  * being restored (and another instance) so pages may be rewritten, and
  * cut to the source's page count, before db_store_written. */
 db_status_t db_open_live_store(const char *path, db_t **out);
+/* The same for an encrypted store, with config's key. */
+db_status_t db_open_live_store_keyed(const db_config_t *config, const char *path, db_t **out);
 db_status_t db_store_refresh_begin(db_t *db);
 db_status_t db_store_truncate(db_t *db, unsigned long pages);
 /* A replica (hot standby): statements that would write fail (25006). */

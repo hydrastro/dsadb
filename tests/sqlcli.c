@@ -478,6 +478,7 @@ static void live(void)
     CHECK(SQLFreeConnect(second) == SQL_SUCCESS && SQLFreeConnect(dbc) == SQL_SUCCESS && SQLFreeEnv(env) == SQL_SUCCESS);
     sprintf(server, "%s/db/dsadb.pages", directory); CHECK(unlink(server) == 0);
     sprintf(server, "%s/db/dsadb.wal", directory); CHECK(unlink(server) == 0);
+    sprintf(server, "%s/db/dsadb.keys", directory); (void)unlink(server);
     sprintf(server, "%s/db/dsadb.ready", directory); CHECK(rmdir(server) == 0);
     sprintf(server, "%s/db", directory); CHECK(rmdir(server) == 0);
     CHECK(rmdir(directory) == 0);

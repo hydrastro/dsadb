@@ -50,6 +50,9 @@ store. The engine syncs the files and directory, renames the marker directory
 to `dsadb.ready`, and syncs that directory entry before accepting writes.
 A missing member in an established store is an error. For a portable copy,
 export a snapshot with `--database directory --save backup.snap </dev/null`.
+An [encrypted store](storage.md#encrypted-stores) has a third member,
+`dsadb.keys`, written and synced before `dsadb.ready` is published, and
+keeps each logical page below sealed in 4128 bytes.
 
 Each nonempty SQL commit appends a page-aligned segment to the logical DSA
 page store. The existing snapshot codec supplies the column types and cell

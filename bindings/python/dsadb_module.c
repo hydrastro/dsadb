@@ -1916,6 +1916,83 @@ static PyObject *Connection_integrity_check(Connection *c, PyObject *unused)
     Py_RETURN_NONE;
 }
 
+/* A key given as str (its UTF-8 bytes) or bytes: 1, 0 with no key
+ * (None), -1 with an exception set. */
+static int key_bytes(PyObject *key, const char **bytes, Py_ssize_t *size)
+{
+    *bytes = NULL;
+    *size = 0;
+    if (!key || key == Py_None) return 0;
+    if (PyUnicode_Check(key)) {
+        *bytes = PyUnicode_AsUTF8AndSize(key, size);
+        if (!*bytes) return -1;
+    } else if (PyBytes_Check(key)) {
+        if (PyBytes_AsStringAndSize(key, (char **)bytes, size) < 0) return -1;
+    } else {
+        PyErr_SetString(PyExc_TypeError, "a key is str or bytes");
+        return -1;
+    }
+    if (!*size) {
+        PyErr_SetString(PyExc_ValueError, "a key has at least one byte");
+        return -1;
+    }
+    return 1;
+}
+
+static PyObject *Connection_rekey(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"key", "iterations", NULL};
+    PyObject *key;
+    unsigned long iterations;
+    const char *bytes;
+    Py_ssize_t size;
+    db_status_t status;
+    iterations = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|k:rekey", names, &key, &iterations)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    if (key_bytes(key, &bytes, &size) <= 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "rekey needs a key");
+        return NULL;
+    }
+    status = db_rekey(c->db, bytes, (size_t)size, iterations);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Connection_backup(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"directory", "key", "plain", "iterations", NULL};
+    const char *directory, *bytes;
+    PyObject *key;
+    int plain, has;
+    unsigned long iterations;
+    Py_ssize_t size;
+    db_status_t status;
+    key = NULL;
+    plain = 0;
+    iterations = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "s|$Opk:backup", names, &directory, &key, &plain, &iterations))
+        return NULL;
+    if (check_open(c) < 0) return NULL;
+    has = key_bytes(key, &bytes, &size);
+    if (has < 0) return NULL;
+    if (has && plain) {
+        PyErr_SetString(PyExc_ValueError, "choose key or plain");
+        return NULL;
+    }
+    status = has || plain ? db_backup_with_key(c->db, directory, bytes, (size_t)size, iterations) :
+                            db_backup(c->db, directory);
+    if (status != DB_OK) return raise_status(c->db, status);
+    Py_RETURN_NONE;
+}
+
+static PyObject *Connection_get_encrypted(Connection *c, void *closure)
+{
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    return PyBool_FromLong(db_encrypted(c->db));
+}
+
 static PyObject *Connection_vacuum_indexed(Connection *c, PyObject *unused)
 {
     db_status_t status;
@@ -2120,6 +2197,11 @@ static PyMethodDef Connection_methods[] = {
     {"dump", (PyCFunction)Connection_dump, METH_NOARGS, "The database as SQL that makes it again."},
     {"vacuum_indexed", (PyCFunction)Connection_vacuum_indexed, METH_NOARGS,
      "Compact a live store and publish a B+ tree for paged readers."},
+    {"rekey", (PyCFunction)(void (*)(void))Connection_rekey, METH_VARARGS | METH_KEYWORDS,
+     "rekey(key, iterations=0): an encrypted store's new key (str or bytes); no page is rewritten."},
+    {"backup", (PyCFunction)(void (*)(void))Connection_backup, METH_VARARGS | METH_KEYWORDS,
+     "backup(directory, *, key=None, plain=False, iterations=0): a base backup, sealed as the store is, "
+     "under a key of its own, or plain."},
     {"integrity_check", (PyCFunction)Connection_integrity_check, METH_NOARGS,
      "Raise unless the stored rows, keys and indexes are consistent."},
     {"set_clock", (PyCFunction)Connection_set_clock, METH_VARARGS,
@@ -2162,6 +2244,7 @@ static PyObject *Connection_get_search_stats(Connection *c, void *closure)
 static PyGetSetDef Connection_getset[] = {
     {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
     {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
+    {"encrypted", (getter)Connection_get_encrypted, NULL, "Whether the live store is encrypted.", NULL},
     {"paged_spill_stats", (getter)Connection_get_paged_spill_stats, NULL, "Private transaction I/O or None.", NULL},
     {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},
     {"live_index_stats", (getter)Connection_get_live_index_stats, NULL, "Live index replay counters or None.", NULL},
@@ -2183,11 +2266,13 @@ static PyTypeObject ConnectionType = {
 static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout",
-                            "buffer_pool", "paged_write", "write_memory", "temp_directory", "write_spill_limit", NULL};
-    const char *snapshot, *load, *live, *temp_directory;
+                            "buffer_pool", "paged_write", "write_memory", "temp_directory", "write_spill_limit",
+                            "key", "key_iterations", NULL};
+    const char *snapshot, *load, *live, *temp_directory, *key_data;
     int reader, paged_write;
-    Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit;
-    PyObject *timeout;
+    Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit, key_size;
+    unsigned long key_iterations;
+    PyObject *timeout, *key;
     db_config_t config;
     db_status_t status;
     db_t *db;
@@ -2196,11 +2281,17 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     snapshot = load = live = temp_directory = NULL;
     reader = paged_write = 0;
     memory_limit = sort_memory = buffer_pool = write_memory = write_spill_limit = -1;
-    timeout = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnzn:connect", names, &snapshot, &load,
+    timeout = key = NULL;
+    key_iterations = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnznOk:connect", names, &snapshot, &load,
                                      &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool, &paged_write,
-                                     &write_memory, &temp_directory, &write_spill_limit))
+                                     &write_memory, &temp_directory, &write_spill_limit, &key, &key_iterations))
         return NULL;
+    if (key_bytes(key, &key_data, &key_size) < 0) return NULL;
+    if (key_data && !live) {
+        PyErr_SetString(PyExc_ValueError, "key applies to live directories");
+        return NULL;
+    }
     if ((snapshot != NULL) + (load != NULL) + (live != NULL) > 1) {
         PyErr_SetString(PyExc_ValueError, "choose one of snapshot, load and live");
         return NULL;
@@ -2224,6 +2315,9 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     db_config_init(&config);
     if (memory_limit >= 0) config.memory_limit = (size_t)memory_limit;
     if (buffer_pool >= 0) config.buffer_pool_size = (size_t)buffer_pool;
+    config.encryption_key = key_data;
+    config.encryption_key_size = (size_t)key_size;
+    config.encryption_iterations = key_iterations;
     db = NULL;
     if (snapshot) status = db_open_snapshot_reader(&config, snapshot, &db);
     else if (load) status = db_open_snapshot(&config, load, &db);
@@ -2239,7 +2333,14 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
             exc = PyObject_CallFunction(DsadbError, "s", "");
             if (exc) {
                 PyObject *message;
-                message = PyUnicode_FromFormat("cannot open %s: %s", path, db_status_name(status));
+                message = status == DB_DENIED && live ?
+                    PyUnicode_FromFormat("cannot open %s: %s (%s)", path, db_status_name(status),
+                                         key_data ? "the key does not open this encrypted store"
+                                                  : "the store is encrypted: give its key") :
+                    status == DB_STATE && live && key_data ?
+                    PyUnicode_FromFormat("cannot open %s: %s (a key was given for a plain store, or the store "
+                                         "cannot be opened in this mode)", path, db_status_name(status)) :
+                    PyUnicode_FromFormat("cannot open %s: %s", path, db_status_name(status));
                 if (message) {
                     PyObject *args;
                     args = PyTuple_Pack(1, message);
@@ -2361,7 +2462,8 @@ static PyMethodDef module_methods[] = {
      "Rebuild a closed live directory's index from its existing compacted generation."},
     {"connect", (PyCFunction)(void (*)(void))dsadb_connect, METH_VARARGS | METH_KEYWORDS,
      "connect(*, snapshot=None, load=None, live=None, reader=False, memory_limit=None, sort_memory=None, "
-     "timeout=None, buffer_pool=None, paged_write=False, write_memory=-1, temp_directory=None, write_spill_limit=-1)"},
+     "timeout=None, buffer_pool=None, paged_write=False, write_memory=-1, temp_directory=None, write_spill_limit=-1, "
+     "key=None, key_iterations=0)"},
     {NULL, NULL, 0, NULL}
 };
 

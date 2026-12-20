@@ -3,6 +3,7 @@
  * is published (snapshot_file.c). Each pager has its own page numbers. */
 #define _POSIX_C_SOURCE 200809L
 #include "snapshot.h"
+#include "cipher.h"
 #include <dsa/structures/paged_btree.h>
 #include <dsa/structures/posix_store.h>
 #include <errno.h>
@@ -481,15 +482,21 @@ void db_live_index_close(db_t *db)
     }
 }
 
+/* The index's pages: sealed as the store's are when it is encrypted. */
 static db_status_t live_file(db_t *db, int fd, int writing, db_isnap_t **out)
 {
-    ds_page_store_t file;
+    ds_page_store_t file, inner;
     db_isnap_t *x;
     ds_status_t rc;
-    rc = ds_page_store_posix_fd(&file, fd, DB_PAGE_BYTES, &db->context);
+    rc = ds_page_store_posix_fd(db_store_keys(db) ? &inner : &file, fd,
+                                db_store_keys(db) ? DB_CIPHER_PAGE : DB_PAGE_BYTES, &db->context);
     if (rc != DS_OK) {
         (void)close(fd);
         return db_store_error(db, rc);
+    }
+    if (db_store_keys(db) && db_cipher_store(db, &file, &inner, db_store_keys(db), DB_MEMBER_INDEX) != DB_OK) {
+        ds_page_store_close(&inner);
+        return db->error.code;
     }
     x = (db_isnap_t *)db_alloc(db, sizeof(*x));
     if (!x) { ds_page_store_close(&file); return db_alloc_error(db); }
@@ -511,12 +518,14 @@ void db_live_index_open(db_t *db)
     db_error_t saved;
     db_status_t allocation;
     unsigned long pages, count;
+    size_t page;
     int fd;
     if (sizeof(unsigned long) < 8) return;
     fd = openat(db_live_directory(db), DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
+    page = db_store_keys(db) ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
-        info.st_size < 3 * DB_PAGE_BYTES || info.st_size % DB_PAGE_BYTES) {
+        info.st_size < 3 * (off_t)page || info.st_size % (off_t)page) {
         (void)close(fd);
         return;
     }
@@ -589,16 +598,18 @@ static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long seria
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
 
-/* Avoid replacing an unrelated file in a pre-existing store directory. */
-static int replaceable_index(int dir)
+/* Avoid replacing an unrelated file in a pre-existing store directory
+ * (an encrypted store's index is read through its seal). */
+static int replaceable_index(db_t *db, int dir)
 {
     struct stat st;
-    char magic[4];
+    unsigned char magic[DB_PAGE_BYTES];
     int fd, ok;
     fd = openat(dir, DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT;
     ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
-         read(fd, magic, 4) == 4 && !memcmp(magic, "DSLI", 4);
+         (db_store_keys(db) ? db_cipher_first_page(db_store_keys(db), fd, DB_MEMBER_INDEX, magic)
+                            : read(fd, magic, 4) == 4) && !memcmp(magic, "DSLI", 4);
     (void)close(fd);
     return ok;
 }
@@ -622,7 +633,7 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
         return db_fail(db, DB_BUSY, 0, "finish readers and transactions before indexed vacuum");
     if (sizeof(unsigned long) < 8)
         return db_fail(db, DB_LIMIT, 0, "live indexes require 64-bit unsigned long");
-    if (!replaceable_index(dir))
+    if (!replaceable_index(db, dir))
         return db_fail(db, DB_IO, 0, "refusing to overwrite an unrecognized dsadb.idx");
     pages = serial = used = 0;
     if (!existing && !*db_store_instance(db))

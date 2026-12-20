@@ -2137,7 +2137,8 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
         v[13] = counter((double)db->stat_temp_files);
         v[14] = counter(db->stat_temp_bytes);
         v[15] = counter((double)db->stat_deadlocks);
-        v[16] = counter(0);
+        /* An encrypted store's pages that failed their tag. */
+        v[16] = counter((double)db_store_seal_failures(db));
         v[18] = v[19] = v[20] = v[21] = v[22] = real(0);
         v[23] = counter((double)db->stat_sessions);
         v[24] = counter((double)db->stat_sessions_abandoned);

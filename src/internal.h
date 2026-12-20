@@ -1979,8 +1979,19 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
 void db_sessions_close(db_t *db);
 void db_settings_end(db_t *db, int committed);
 
+/* What a handle keeps of the db_config_t it was opened with: all but the
+ * encryption key, which an open reads and never keeps. */
+typedef struct db_kept_config {
+    size_t memory_limit, max_sql_bytes, max_expression_nodes, max_expression_depth, batch_rows;
+    void *(*allocate)(size_t bytes, void *user);
+    void (*release)(void *pointer, void *user);
+    void *allocator_user;
+    size_t buffer_pool_size;
+    int paged_secondary;
+} db_kept_config_t;
+
 struct db {
-    db_config_t config;
+    db_kept_config_t config;
     ds_context_t context;
     ds_rh_map_t catalog;
     unsigned long layout_epoch;     /* Source of table layout versions. */
@@ -3762,6 +3773,10 @@ db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_val
 /* Digests for logins (digest.c, login.c). */
 void db_sha256_compress(unsigned long h[8], const unsigned char *block);
 void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16]);
+/* Pages of an encrypted store that failed their tag (live.c). */
+unsigned long db_store_seal_failures(const db_t *db);
+void db_pbkdf2_sha256(const unsigned char *password, size_t size, const unsigned char *salt, size_t salt_size,
+                      unsigned long rounds, unsigned char out[32]);
 unsigned long db_random32(db_t *db);
 /* A password's stored form: a SCRAM-SHA-256 verifier (or the verifier or
  * md5 hash given as the password, kept as it is). */

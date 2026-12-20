@@ -1155,6 +1155,7 @@ static void test_live_index_allocations(void)
     CHECK(!fault.blocks && !fault.bytes);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.idx", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.instance", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
@@ -1255,6 +1256,7 @@ static void test_paged_write_allocations(int secondary)
     }
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.idx", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.instance", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
@@ -1307,6 +1309,7 @@ static void test_live_allocations(void)
     close_db(db); CHECK(fault.blocks == 0 && fault.bytes == 0);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("live commit/reopen allocation failures checked: %lu\n", (unsigned long)failures);
@@ -4002,6 +4005,7 @@ static void test_double_precision(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
 }
@@ -4185,6 +4189,7 @@ static void test_returning_and_checks(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
 
@@ -4433,6 +4438,7 @@ static void test_generated_keys(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("generated key allocation failures checked: %lu\n", (unsigned long)failures);
@@ -4630,6 +4636,7 @@ static void test_views(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("view allocation failures checked: %lu\n", (unsigned long)failures);
@@ -4754,6 +4761,7 @@ static void test_alter_columns(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("column change allocation failures checked: %lu\n", (unsigned long)failures);
@@ -4871,6 +4879,7 @@ static void test_unique_constraints(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("UNIQUE allocation failures checked: %lu\n", (unsigned long)failures);
@@ -5402,6 +5411,7 @@ static void test_generated_columns(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("generated column allocation failures checked: %lu\n", (unsigned long)failures);
@@ -5581,6 +5591,7 @@ static void test_foreign_keys(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("foreign key allocation failures checked: %lu\n", (unsigned long)failures);
@@ -5724,6 +5735,7 @@ static void test_constraint_changes(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("constraint change allocation failures checked: %lu\n", (unsigned long)failures);
@@ -5871,6 +5883,7 @@ static void test_indexes(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("index allocation failures checked: %lu\n", (unsigned long)failures);
@@ -6563,6 +6576,7 @@ static void test_deferred_constraints(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("deferred constraint allocation failures checked: %lu\n", (unsigned long)failures);
@@ -6689,6 +6703,7 @@ static void test_regex(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("regular expression allocation failures checked: %lu\n", (unsigned long)failures);
@@ -6950,6 +6965,7 @@ static void test_intervals(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("interval allocation failures checked: %lu\n", (unsigned long)failures);
@@ -7102,6 +7118,7 @@ static void test_sql_functions(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("SQL-invoked function allocation failures checked: %lu\n", (unsigned long)failures);
@@ -7201,6 +7218,7 @@ static void test_triggers(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("trigger allocation failures checked: %lu\n", (unsigned long)failures);
@@ -7312,6 +7330,7 @@ static void test_updatable_views(void)
     CHECK(remove(path) == 0);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("updatable view allocation failures checked: %lu\n", (unsigned long)failures);
@@ -7415,6 +7434,7 @@ static void test_instead_triggers(void)
     CHECK(remove(path) == 0);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("INSTEAD OF trigger allocation failures checked: %lu\n", (unsigned long)failures);
@@ -7523,6 +7543,7 @@ static void test_domains(void)
     CHECK(remove(path) == 0);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     /* A domain's checks keep no text from one value to the next. */
@@ -8090,6 +8111,7 @@ static void test_sequences(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("sequence allocation failures checked: %lu\n", (unsigned long)failures);
@@ -8370,6 +8392,7 @@ static void test_replace_view(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("view replacement allocation failures checked: %lu\n", (unsigned long)failures);
@@ -8500,6 +8523,7 @@ static void test_merge(void)
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
+    sprintf(path, "%s/dsadb.keys", dir); (void)unlink(path);
     sprintf(path, "%s/dsadb.ready", dir); CHECK(rmdir(path) == 0);
     CHECK(rmdir(dir) == 0);
     printf("MERGE allocation failures checked: %lu\n", (unsigned long)failures);

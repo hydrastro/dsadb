@@ -331,7 +331,9 @@ def packing(dsadb, root):
 
 
 def log_bound(dsadb, root):
-    """checkpoint_pages bounds the log; 0 leaves it to CHECKPOINT."""
+    """checkpoint_pages bounds the log; 0 leaves it to CHECKPOINT. The
+    log grows in runs of 256 pages (of 4096 bytes, 4128 when sealed)."""
+    run = 256 * (4128 if os.environ.get("DSADB_TEST_KEY") else 4096)
     for pages, bounded in ((16, True), (0, False)):
         directory = os.path.join(root, "log_%d" % pages)
         db = dsadb.connect(live=directory)
@@ -340,9 +342,9 @@ def log_bound(dsadb, root):
         for i in range(600):
             db.execute("INSERT INTO l VALUES (?, 'v')", (i,))
         log = file_size(directory, "dsadb.wal")
-        check(log <= 1024 * 1024, bounded, "log of %d bytes, checkpoint_pages %d" % (log, pages))
+        check(log <= run, bounded, "log of %d bytes, checkpoint_pages %d" % (log, pages))
         db.execute("CHECKPOINT")
-        check(file_size(directory, "dsadb.wal") <= 1024 * 1024, True, "CHECKPOINT shrinks the log")
+        check(file_size(directory, "dsadb.wal") <= run, True, "CHECKPOINT shrinks the log")
         db.close()
         db = dsadb.connect(live=directory)
         check(db.execute("SELECT count(*) FROM l"), [(600,)], "log_bound reopen")

@@ -133,6 +133,13 @@ static void salted_password(const unsigned char *password, size_t size, const un
     }
 }
 
+/* The same for cipher.c's keys, with the rounds' full range. */
+void db_pbkdf2_sha256(const unsigned char *password, size_t size, const unsigned char *salt, size_t salt_size,
+                      unsigned long rounds, unsigned char out[32])
+{
+    salted_password(password, size, salt, salt_size, rounds > 0x7FFFFFFFUL ? 0x7FFFFFFFL : (long)rounds, out);
+}
+
 static void scram_keys(const unsigned char salted[32], unsigned char client_key[32], unsigned char stored_key[32],
                        unsigned char server_key[32])
 {

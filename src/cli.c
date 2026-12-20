@@ -430,6 +430,44 @@ static int parse_size(const char *text, size_t *out)
     return 1;
 }
 
+/* ---- encrypted databases ------------------------------------------------- */
+
+/* Why an open failed, with the key's part in it. */
+static void open_error(db_status_t status, const char *what, int key_given)
+{
+    fprintf(stderr, "%s: cannot open %s\n", db_status_name(status), what);
+    if (status == DB_DENIED)
+        fputs(key_given ? "dsadb: the key does not open this encrypted database\n" :
+                          "dsadb: the database is encrypted: give its key with --key-file FILE\n", stderr);
+}
+
+/* A key file's bytes, one final newline (or CR LF) dropped: 1, or 0 for
+ * an unreadable, empty or larger than 64 kB file. *out is the caller's. */
+static int read_key_file(const char *path, unsigned char **out, size_t *size)
+{
+    FILE *f;
+    unsigned char *bytes;
+    size_t n;
+    f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "dsadb: cannot read the key file %s\n", path);
+        return 0;
+    }
+    bytes = (unsigned char *)malloc(65537);
+    n = bytes ? fread(bytes, 1, 65537, f) : 0;
+    (void)fclose(f);
+    if (n && bytes[n - 1] == '\n') n--;
+    if (n && bytes[n - 1] == '\r') n--;
+    if (!bytes || !n || n > 65536) {
+        fprintf(stderr, "dsadb: the key file %s is empty or larger than 64 kB\n", path);
+        free(bytes);
+        return 0;
+    }
+    *out = bytes;
+    *size = n;
+    return 1;
+}
+
 /* ---- replicas, base backups, recovery ------------------------------------ */
 
 /* No database in directory yet: missing, empty, or a base backup that did
@@ -486,7 +524,8 @@ static int fetch_base_backup(const db_config_t *config, const char *conninfo, co
         return 0;
     }
     memset(&backup, 0, sizeof(backup));
-    refresh = incremental && db_backup_label_read(directory, &label) && db_open_live_store(directory, &db) == DB_OK;
+    refresh = incremental && db_backup_label_read(directory, &label) &&
+              db_open_live_store_keyed(config, directory, &db) == DB_OK;
     if (refresh) {
         unsigned char head[4096];
         /* The refresh asks for the pages from the label's last on while
@@ -673,6 +712,10 @@ static void usage(FILE *out)
         "  --dump            the database as SQL on stdout\n",
         "  --dump-to FILE    publish a complete SQL dump at a new file\n",
         "  --integrity-check\n",
+        "  --key-file FILE   the key (any bytes; one final newline ignored) of an encrypted\n",
+        "                    database: a new one made with it is encrypted, an existing one needs it\n",
+        "  --key-iterations N  PBKDF2 rounds for a key a store is made or rekeyed with (256000)\n",
+        "  --new-key-file FILE  give an encrypted database (--database DIR --key-file OLD) a new key\n",
         "  --memory-stats  --sort-stats  --join-stats  --scan-stats\n",
         "\nThe server (--serve):\n",
         "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
@@ -686,6 +729,7 @@ static void usage(FILE *out)
         "  --serve --replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS]\n",
         "          [--recovery-min-apply-delay MS]\n",
         "  --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n",
+        "          [--backup-key-file FILE | --backup-plain]   the copy under its own key, or plain\n",
         "  --database DIR --rewind-from CONNINFO\n",
         "  --database DIR --recover-from ARCHIVE [--recovery-target-time TIME |\n",
         "          --recovery-target-serial N] [--recovery-target-exclusive] [--serve ...]\n",
@@ -716,6 +760,10 @@ int main(int argc, char **argv)
     db_server_options_t serve;
     int serving;
     const char *archive_dir, *base_backup_dir, *recover_from, *target_time, *rewind_from;
+    const char *key_file, *new_key_file, *backup_key_file;
+    unsigned char *key, *new_key, *backup_key;
+    size_t key_size, new_key_size, backup_key_size;
+    int backup_plain;
     size_t target_serial;
     int target_exclusive, incremental;
     size_t max_prepared;
@@ -734,6 +782,10 @@ int main(int argc, char **argv)
     shell_wanted = 0;
     shell_status = 0;
     archive_dir = base_backup_dir = recover_from = target_time = rewind_from = NULL;
+    key_file = new_key_file = backup_key_file = NULL;
+    key = new_key = backup_key = NULL;
+    key_size = new_key_size = backup_key_size = 0;
+    backup_plain = 0;
     target_serial = 0;
     target_exclusive = 0;
     incremental = 0;
@@ -859,6 +911,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--require-tls")) { serve.require_tls = 1; continue; }
         if (!strcmp(argv[i], "--recovery-target-exclusive")) { target_exclusive = 1; continue; }
         if (!strcmp(argv[i], "--incremental")) { incremental = 1; continue; }
+        if (!strcmp(argv[i], "--backup-plain") && !backup_key_file) { backup_plain = 1; continue; }
         if (i + 1 == argc) goto usage;
         if (strcmp(argv[i], "-e") == 0 && argument == NULL) argument = argv[++i];
         else if (!strcmp(argv[i], "--timeout-ms")) {
@@ -967,6 +1020,16 @@ int main(int argc, char **argv)
             memory_set = 1;
         } else if (!strcmp(argv[i], "--buffer-pool") && !config.buffer_pool_size) {
             if (!parse_size(argv[++i], &config.buffer_pool_size) || !config.buffer_pool_size) goto usage;
+        } else if (!strcmp(argv[i], "--key-file") && !key_file) {
+            key_file = argv[++i];
+        } else if (!strcmp(argv[i], "--new-key-file") && !new_key_file) {
+            new_key_file = argv[++i];
+        } else if (!strcmp(argv[i], "--backup-key-file") && !backup_key_file && !backup_plain) {
+            backup_key_file = argv[++i];
+        } else if (!strcmp(argv[i], "--key-iterations") && !config.encryption_iterations) {
+            size_t rounds;
+            if (!parse_size(argv[++i], &rounds) || !rounds || rounds > 0xFFFFFFFFUL) goto usage;
+            config.encryption_iterations = (unsigned long)rounds;
         } else if (!strcmp(argv[i], "--list-snapshot") && !visit_path) {
             visit_path = argv[++i];
         } else if (!strcmp(argv[i], "--scan-snapshot") && !visit_path && i + 2 < argc) {
@@ -993,6 +1056,31 @@ int main(int argc, char **argv)
         return shell_main(&shell);
     }
     if (shell.command_count || shell.file_count) shell_wanted = 1;
+    if ((backup_key_file || backup_plain) && (!base_backup_dir || !directory || incremental)) goto usage;
+    if (new_key_file && (!directory || !key_file || serving || shell_wanted || base_backup_dir || paged ||
+                         argument || load_path || save_path || dump || rewind_from || recover_from)) goto usage;
+    if (key_file) {
+        if (!read_key_file(key_file, &key, &key_size)) return EXIT_FAILURE;
+        config.encryption_key = key;
+        config.encryption_key_size = key_size;
+    }
+    if (new_key_file && !read_key_file(new_key_file, &new_key, &new_key_size)) return EXIT_FAILURE;
+    if (backup_key_file && !read_key_file(backup_key_file, &backup_key, &backup_key_size)) return EXIT_FAILURE;
+    if (new_key) {
+        /* --new-key-file: the database's key sealed again, nothing else. */
+        status = db_open_live(&config, directory, &db);
+        if (status != DB_OK) {
+            open_error(status, directory, 1);
+            return EXIT_FAILURE;
+        }
+        if (db_rekey(db, new_key, new_key_size, config.encryption_iterations) != DB_OK) {
+            report_error(db);
+            db_close(db);
+            return EXIT_FAILURE;
+        }
+        fprintf(stderr, "dsadb: %s has a new key\n", directory);
+        return db_close(db) == DB_OK ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (dump_path && (serving || shell_wanted || base_backup_dir || recover_from || rewind_from ||
                      save_path || vacuum_indexed)) goto usage;
     if ((write_set || spill_set) && paged != 2) goto usage;
@@ -1059,14 +1147,16 @@ int main(int argc, char **argv)
         if (!directory || serve.replica_of || serving || load_path) goto usage;
         status = db_open_live(&config, directory, &db);
         if (status != DB_OK) {
-            fprintf(stderr, "%s: cannot open %s\n", db_status_name(status), directory);
+            open_error(status, directory, key != NULL);
             return EXIT_FAILURE;
         }
         {
             unsigned long first;
             first = 0;
-            if ((incremental ? db_backup_refresh(db, base_backup_dir, &first) : db_backup(db, base_backup_dir)) !=
-                DB_OK) {
+            if ((incremental ? db_backup_refresh(db, base_backup_dir, &first) :
+                 backup_key || backup_plain ?
+                 db_backup_with_key(db, base_backup_dir, backup_key, backup_key_size, config.encryption_iterations) :
+                 db_backup(db, base_backup_dir)) != DB_OK) {
                 report_error(db);
                 db_close(db);
                 return EXIT_FAILURE;
@@ -1116,8 +1206,7 @@ int main(int argc, char **argv)
         status = load_path ? db_seed_live(&config, directory, load_path, &db) : db_open_live(&config, directory, &db);
     else status = load_path ? db_open_snapshot(&config, load_path, &db) : db_open(&config, &db);
     if (status != DB_OK) {
-        fprintf(stderr, "%s: cannot open %s\n", db_status_name(status),
-                directory ? directory : (load_path ? load_path : "database"));
+        open_error(status, directory ? directory : (load_path ? load_path : "database"), key != NULL);
         if (paged == 2 && status == DB_STATE)
             fputs("paged writes require an existing live index and a supported catalog\n", stderr);
         if (paged && directory && status == DB_UNSUPPORTED)

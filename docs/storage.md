@@ -2,7 +2,7 @@
 
 Where the data lives: in memory, in a live directory, in snapshots, and past memory in the buffer pool. The live directory's format and recovery are in [live-storage.md](live-storage.md), the snapshot format in [snapshot-format.md](snapshot-format.md).
 
-**On this page:** [Stable row IDs and snapshot scans](#stable-row-ids-and-snapshot-scans) · [Page-backed SQL reads](#page-backed-sql-reads) · [Small commits share pages](#small-commits-share-pages) · [Buffer pool: data larger than memory](#buffer-pool-data-larger-than-memory) · [Dumps](#dumps) · [COPY, LOAD DATA and INTO OUTFILE](#copy-load-data-and-into-outfile) · [Import upserts](#import-upserts)
+**On this page:** [Stable row IDs and snapshot scans](#stable-row-ids-and-snapshot-scans) · [Page-backed SQL reads](#page-backed-sql-reads) · [Small commits share pages](#small-commits-share-pages) · [Buffer pool: data larger than memory](#buffer-pool-data-larger-than-memory) · [Encrypted stores](#encrypted-stores) · [Dumps](#dumps) · [COPY, LOAD DATA and INTO OUTFILE](#copy-load-data-and-into-outfile) · [Import upserts](#import-upserts)
 
 The sections below were written as each feature landed. Measurements name the machine and, in parentheses, the release they were taken on.
 
@@ -166,6 +166,83 @@ durable updates 54 µs (51); a full scan took 0.18 s (0.13) and the load
 the store. With every row resident the pool costs nothing measurable:
 without one, the embedded benchmark and pgbench ran within their
 run-to-run spread.
+
+## Encrypted stores
+
+```sh
+dsadb --database /srv/main --key-file /etc/dsadb/main.key --serve        # made encrypted; opens with the key alone
+dsadb --database /srv/main --key-file old.key --new-key-file new.key     # a new key: no page is rewritten
+dsadb --database /srv/plain --base-backup /srv/sealed --backup-key-file main.key   # a plain store, encrypted
+dsadb --database /srv/sealed --key-file main.key --base-backup /srv/open --backup-plain
+```
+
+```python
+db = dsadb.connect(live="/srv/main", key="correct horse battery staple")
+db.rekey("another passphrase")
+db.backup("/backups/monday")                     # sealed as the store is: the same key opens it
+db.backup("/backups/offsite", key=offsite_key)   # under a random key of its own, behind offsite_key
+```
+
+```sql
+SHOW data_encryption;                             -- chacha20-poly1305, or off
+SELECT checksum_failures FROM pg_stat_database;   -- pages that failed their tag
+```
+
+A live directory made with a key (`encryption_key` in `db_config_t`,
+`--key-file FILE`, `key=` in Python) is encrypted, and opens only with
+it; one made without a key is plain, and refuses one (`DB_STATE`), so a
+store is never half one and half the other. The key is any bytes, a
+passphrase: it goes through PBKDF2-HMAC-SHA-256, 256,000 rounds over a
+random salt (`encryption_iterations`, `--key-iterations`), and the result
+seals the store's own key, 32 random bytes drawn when the store was made,
+in `dsadb.keys`. A wrong key fails with `DB_DENIED` and SQLSTATE 28P01,
+no key with 28000; a damaged `dsadb.keys` with `DB_CORRUPT`. Without
+`dsadb.keys` the store cannot be read: back it up with the store.
+
+Every page of `dsadb.pages`, `dsadb.wal` and the live index `dsadb.idx`
+is sealed with ChaCha20-Poly1305 (RFC 8439, written in this tree, with
+no library to link) under the store's key. A page of 4096 bytes takes
+4128 on disk: the sealed page, its nonce (12 bytes, fresh at every
+write: eight random bytes drawn at open and a counter), its tag (16) and
+the generation of the key (4). The tag covers the file, the page's
+number and the generation, so a page changed, torn, or moved to another
+place or file fails as a damaged page does; such a page reads as bytes
+that no page format accepts, the log ends there as it does at a torn
+page, and `pg_stat_database.checksum_failures` counts it. The buffer
+pool's heap file is sealed the same way under a key that exists only in
+memory and dies with the file.
+
+- **A new key** (`db_rekey`, `rekey()`, `--new-key-file`) seals the same
+  store key under the new passphrase and replaces `dsadb.keys` at once (a
+  new file renamed over the old): no page is rewritten, and the old
+  passphrase stops working.
+- **Base backups** (`db_backup`, `--base-backup`) of an encrypted store
+  are sealed with the same key: `dsadb.keys` goes with them, and the same
+  passphrase opens them. `db_backup_with_key` (`--backup-key-file`,
+  `key=`) seals a copy under a new store key behind another passphrase,
+  and `--backup-plain` (`plain=True`) writes it in the clear: that is how
+  a plain store becomes encrypted, an encrypted one plain, or a store gets
+  a new random key. A replica made from a server's base backup (`--replica-of`)
+  is sealed under its own `--key-file`, or plain without one.
+- **What stays in the clear**: what leaves the store by request
+  (`--save` snapshots, dumps, `COPY TO`), the change stream between servers
+  (use TLS) and its `--archive`, sorts and hashes spilled to temporary
+  files, and a paged writer's private transaction file. The names of the
+  files, their sizes, and when pages change are visible too, and replacing
+  a whole file, or every file, with an earlier copy of it is not detected.
+- **Cost.** `bench/encryption.py` here (medians of three rounds): a
+  durable one-row commit took 74 µs against 49 plain, loading 200,000 rows
+  in one statement 0.34 s against 0.26, reopening the store 0.08 s against
+  0.06, and a paged reader's scan of them 0.094 s against 0.065; the files
+  were 0.8% larger. Sealing a page takes about 12 µs (ChaCha20 8, Poly1305
+  2.6), opening one as long.
+- `make test-encrypted` runs the C suites, the fault cases of a live store
+  and `make test-python`'s suites with every store encrypted
+  (`DSADB_TEST_KEY`); an encrypted store needs about 4.5 kB more memory
+  (a sealed page's buffer and the keys);
+  `tests/wal_crash.c` crashes, tears and replays the log through sealed
+  pages; `tests/encryption.py` checks the cipher against RFC 8439 and the
+  cryptography package, and changes, swaps and tears pages on disk.
 
 ## Dumps
 

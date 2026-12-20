@@ -1,5 +1,6 @@
 """Opt-in DSIX/DSLI v2 equality, v1 fallback, row agreement and live replay."""
 import importlib.util
+import os
 import re
 import random
 import struct
@@ -10,6 +11,11 @@ import zlib
 from pathlib import Path
 
 EXE, MODULE = sys.argv[1:]
+if os.environ.get("DSADB_TEST_KEY"):
+    # The files' plain headers are read and rewritten here: sealed stores
+    # (make test-encrypted) show none.
+    print("paged secondary keys: skipped over sealed stores")
+    sys.exit(0)
 spec = importlib.util.spec_from_file_location("dsadb", MODULE)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
