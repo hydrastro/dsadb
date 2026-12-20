@@ -492,6 +492,44 @@ def drivers(psycopg, server):
     b.close()
 
 
+def idle_connections(psycopg, server):
+    """With many idle connections, what another's statement gives an idle
+    one goes out at once: NOTIFY reaches a listener that sends nothing,
+    and pg_terminate_backend ends an idle connection in the same round
+    (pg_stat_activity no longer shows it, and it hears why)."""
+    import select
+    idle = [psycopg.connect(server.dsn(), autocommit=True) for _ in range(40)]
+    listener = psycopg.connect(server.dsn(), autocommit=True)
+    sender = psycopg.connect(server.dsn(), autocommit=True)
+    listener.execute("LISTEN idle_jobs")
+    took = []
+    for i in range(20):
+        start = time.monotonic()
+        if i % 4 == 3:
+            sender.execute("BEGIN")
+            sender.execute("NOTIFY idle_jobs, 'n%d'" % i)
+            sender.execute("COMMIT")
+        else:
+            sender.execute("NOTIFY idle_jobs, 'n%d'" % i)
+        got = [n.payload for n in listener.notifies(timeout=2, stop_after=1)]
+        took.append(time.monotonic() - start)
+        check(got, ["n%d" % i], "a notification to an idle listener")
+    took.sort()
+    check(took[len(took) // 2] < 0.05, True, "notifications reach an idle listener at once")
+    count = sender.execute("SELECT count(*) FROM pg_stat_activity").fetchone()[0]
+    for k in range(5):
+        victim = idle.pop()
+        check(sender.execute("SELECT pg_terminate_backend(%s)", (victim.info.backend_pid,)).fetchone(), (True,),
+              "an idle connection terminated")
+        check(sender.execute("SELECT count(*) FROM pg_stat_activity").fetchone(), (count - k - 1,),
+              "the terminated idle connection is gone")
+        check(bool(select.select([victim.fileno()], [], [], 2.0)[0]), True, "the terminated connection hears it")
+        victim.close()
+    check(sender.execute("SELECT count(*) FROM pg_stat_activity").fetchone(), (count - 5,), "the others stay")
+    for c in idle + [listener, sender]:
+        c.close()
+
+
 def holding(psycopg, server):
     """Transaction blocks run side by side (READ COMMITTED): a reader sees
     the committed row at once; a writer of a row another open block wrote
@@ -2814,6 +2852,7 @@ def main():
                 copy(psycopg, server)
                 sessions(psycopg, server)
                 drivers(psycopg, server)
+                idle_connections(psycopg, server)
                 holding(psycopg, server)
                 deadlock_policies(psycopg, server)
                 resumed_query(psycopg, server)

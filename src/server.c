@@ -34,6 +34,12 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#if defined(__linux__) && !defined(DSADB_NO_EPOLL)
+/* Linux: connections wait in one epoll set, so a round costs what the
+ * connections with something to do cost, not what all of them do. */
+#include <sys/epoll.h>
+#define SERVER_EPOLL 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,7 +480,10 @@ typedef struct portal {
 
 typedef struct client {
     struct client *next;
+    struct client *visit_next;      /* The visit list's next connection. */
     int fd;
+    int watched;                    /* What the epoll set waits for on it: 1 reading, 2 writing. */
+    int listed;                     /* On the visit list. */
     buffer_t in;
     size_t consumed;
     buffer_t out;
@@ -666,7 +675,36 @@ typedef struct server {
     char *saved[8];                 /* ALTER SYSTEM's texts, by setting; NULL: none. */
     db_server_options_t start;      /* The options at start, RESET's values. */
     char report_text[600];
+    /* The connections' epoll set (-1: none, poll() watches them all);
+     * the visit list, the connections the rounds look at, and its end;
+     * whether a connection may wait for another (wake_waiters looks only
+     * then); when every connection was last visited. */
+    int epfd;
+    client_t *visit;
+    client_t **visit_tail;
+    int waiting;
+    long swept_at;
 } server_t;
+
+/* The rounds visit the connection: input or a reply came for it, a signal,
+ * a close. Once on the list; the flush pass takes it off. */
+static void visit_client(server_t *s, client_t *c)
+{
+    if (c->listed) return;
+    c->listed = 1;
+    c->visit_next = NULL;
+    *s->visit_tail = c;
+    s->visit_tail = &c->visit_next;
+}
+
+/* A connection the next round visits again though nothing comes for it:
+ * input not handled yet, a login, a build, a wait, a stream to pump, a
+ * transfer, the start of a connection, replies held, a close. */
+static int keeps_visit(const client_t *c)
+{
+    return c->consumed < c->in.used || c->login_pending || c->building || c->closing || c->startup || c->auth ||
+           c->waits_for || c->walsender || c->copy || c->held.used || c->sync_wait;
+}
 
 #define WAL_BACKUP 1
 #define WAL_STREAMING 2
@@ -2112,6 +2150,7 @@ static int cancel_backend(server_t *s, long pid, unsigned long key, int check_ke
     for (t = s->clients; t && t->pid != pid; t = t->next) continue;
     if (!t || t->startup || t->auth || t->closing || (check_key && (unsigned long)t->secret != key)) return 0;
     if (t == s->running) return 1;
+    visit_client(s, t);
     if (t->sync_wait) {
         /* As PostgreSQL's: the commit stands, its wait for the
          * synchronous standbys ends with a warning. */
@@ -2188,6 +2227,7 @@ static void drain_signals(server_t *s, client_t *c)
         send_error_fields(t, "FATAL", "57P01", "terminating connection due to administrator command", 0);
         db_note_event(s->db, DB_EVENT_KILLED);
         t->closing = 1;
+        visit_client(s, t);
         if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld terminated by connection %ld\n", t->pid, c->pid);
     }
 }
@@ -2207,11 +2247,17 @@ static long cancel_key(server_t *s)
 static void wake_waiters(server_t *s, client_t *c)
 {
     client_t *w;
+    int left;
+    /* Nobody waits for anybody (the usual case): nothing to look at. */
+    if (!s->waiting) return;
+    left = 0;
     for (w = s->clients; w; w = w->next)
         if (w->waits_for == c) {
             w->waits_for = NULL;
             s->woken = 1;
-        }
+            visit_client(s, w);
+        } else if (w->waits_for) left = 1;
+    s->waiting = left;
 }
 
 /* A statement failed with DB_BUSY: another session's transaction holds
@@ -2293,6 +2339,7 @@ static int must_wait(server_t *s, client_t *c)
     }
     if (!c->wait_deadline && db_lock_timeout(s->db) > 0) c->wait_deadline = now_ms() + db_lock_timeout(s->db);
     c->waits_for = h;
+    s->waiting = 1;
     c->busy = 1;
     if (s->options.verbose) fprintf(stderr, "dsadb: connection %ld waits for connection %ld\n", c->pid, h->pid);
     return 1;
@@ -2399,6 +2446,7 @@ static void deliver(server_t *s, client_t *from, const char *channel, const char
                 put_string(&c->held, channel);
                 put_string(&c->held, payload);
                 finish(&c->held, at);
+                visit_client(s, c);
                 break;
             }
 }
@@ -5155,7 +5203,8 @@ static void pump_walsender(server_t *s, client_t *c)
 static void pump_walsenders(server_t *s)
 {
     client_t *c;
-    for (c = s->clients; c; c = c->next)
+    /* Streaming connections are on every round's visit list. */
+    for (c = s->visit; c; c = c->visit_next)
         if (c->walsender) pump_walsender(s, c);
 }
 
@@ -5966,6 +6015,7 @@ static void replica_apply(server_t *s)
                     send_error_fields(c, "FATAL", "40001", "terminating connection due to conflict with recovery", 0);
                     db_note_event(s->db, DB_EVENT_CONFLICT);
                     c->closing = 1;
+                    visit_client(s, c);
                 }
         return;
     }
@@ -5998,7 +6048,10 @@ static void end_walsenders(server_t *s, const char *why)
 {
     client_t *c;
     for (c = s->clients; c; c = c->next)
-        if (c->walsender) walsender_fails(s, c, "57P01", why);
+        if (c->walsender) {
+            walsender_fails(s, c, "57P01", why);
+            visit_client(s, c);
+        }
 }
 
 /* The upstream's history began from this replica's: it takes that
@@ -6224,6 +6277,7 @@ static void promote(server_t *s)
         if (!c->startup && !c->auth && !c->login_pending && !c->replication) {
             parameter_status(c, "in_hot_standby", "off");
             parameter_status(c, "default_transaction_read_only", "off");
+            visit_client(s, c);
         }
     if (!db_is_standby(s->db) || (!s->options.replica_of && !s->failover)) {
         db_set_standby(s->db, 0);
@@ -6851,8 +6905,23 @@ static void accept_client(server_t *s, int listener, int local)
         in6 = (const struct sockaddr_in6 *)&peer;
         if (inet_ntop(AF_INET6, &in6->sin6_addr, c->addr, sizeof(c->addr))) c->port = ntohs(in6->sin6_port);
     }
+#ifdef SERVER_EPOLL
+    if (s->epfd >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = c;
+        if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, fd, &ev) == 0) c->watched = 1;
+        else {
+            /* The set refuses it: poll() watches every connection again. */
+            close(s->epfd);
+            s->epfd = -1;
+        }
+    }
+#endif
     c->next = s->clients;
     s->clients = c;
+    visit_client(s, c);
 }
 
 static void cql_client_free(client_t *c);
@@ -6925,6 +6994,13 @@ static void free_client(server_t *s, client_t *c)
         if (c->tls) (void)SSL_shutdown(c->ssl);
         SSL_free(c->ssl);
         ERR_clear_error();
+    }
+#endif
+#ifdef SERVER_EPOLL
+    if (s->epfd >= 0 && c->watched) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        (void)epoll_ctl(s->epfd, EPOLL_CTL_DEL, c->fd, &ev);
     }
 #endif
     close(c->fd);
@@ -7113,6 +7189,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
     size_t capacity;
     int k;
     memset(&server, 0, sizeof(server));
+    server.epfd = -1;
+    server.visit_tail = &server.visit;
     server.db = db;
     server.options = *options;
     if (server.options.max_connections <= 0) server.options.max_connections = 1000;
@@ -7326,14 +7404,40 @@ int db_serve(db_t *db, const db_server_options_t *options)
     }
     capacity = 0;
     fds = NULL;
+#ifdef SERVER_EPOLL
+    /* The epoll set: the listeners, and each connection as it comes. */
+    server.epfd = epoll_create(64);
+    if (server.epfd >= 0) (void)fcntl(server.epfd, F_SETFD, FD_CLOEXEC);
+    for (k = 0; server.epfd >= 0 && k < server.listener_count; k++) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = &server.listeners[k];
+        if (epoll_ctl(server.epfd, EPOLL_CTL_ADD, server.listeners[k], &ev) != 0) {
+            close(server.epfd);
+            server.epfd = -1;
+        }
+    }
+#endif
     while (!stopping) {
         client_t *c, **at;
         size_t n;
-        int pending, budget, wait_ms;
+        int pending, budget, wait_ms, sweep, closing;
+        long round_at;
+        /* The round visits the connections on the visit list: those
+         * with something to do (keeps_visit), input or a reply come;
+         * every connection when no epoll set watches them, and every
+         * 100 ms (timeouts). */
+        round_at = now_ms();
+        sweep = server.epfd < 0 || round_at - server.swept_at >= 100 || round_at < server.swept_at;
+        if (sweep) {
+            server.swept_at = round_at;
+            for (c = server.clients; c; c = c->next) visit_client(&server, c);
+        }
         /* The round: every connection's complete messages, the database's
          * holder alone while there is one. */
         pending = 0;
-        for (c = server.clients; c; c = c->next) {
+        for (c = server.visit; c; c = c->visit_next) {
             budget = ROUND_MESSAGES;
             server.running = c;
             if (!c->closing && !handle_messages(&server, c, &budget)) c->closing = 2;
@@ -7345,7 +7449,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
          * of the round go on and keep the rows already linked. While a
          * connection holds the database, builds wait. A cancelled one is
          * dropped; a finished one's statement runs again. */
-        for (c = server.clients; c; c = c->next) {
+        for (c = server.visit; c; c = c->visit_next) {
             int done;
             double started, took;
             if (!c->building || c->closing || server.owner) continue;
@@ -7425,6 +7529,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
                         c->held.used = 0;
                         send_error_fields(c, "PANIC", "58030", "could not sync the log; the database stopped", 0);
                         c->closing = 1;
+                        visit_client(&server, c);
                     }
                 stopping = 1;
             }
@@ -7436,22 +7541,54 @@ int db_serve(db_t *db, const db_server_options_t *options)
         pump_walsenders(&server);
         /* Synchronous replication: the replies the standbys' confirmations free. */
         sync_compute(&server);
-        for (c = server.clients; c; c = c->next) {
-            if (!sync_holds(&server, c)) release_held(c);
-            if (c->out.failed || c->in.failed) c->closing = 2;
-            if (c->out.used && !flush_client(c)) c->closing = 2;
+        /* The visited connections' replies go out, those another's
+         * statement gave one (NOTIFY) too: the list is taken, and those
+         * that keep something to do go on the next one. */
+        closing = 0;
+        {
+            client_t *next;
+            next = server.visit;
+            server.visit = NULL;
+            server.visit_tail = &server.visit;
+            while ((c = next) != NULL) {
+                next = c->visit_next;
+                c->listed = 0;
+                if (!sync_holds(&server, c)) release_held(c);
+                if (c->out.failed || c->in.failed) c->closing = 2;
+                if (c->out.used && !flush_client(c)) c->closing = 2;
+                closing |= c->closing;
+#ifdef SERVER_EPOLL
+                if (server.epfd >= 0 && c->closing != 2) {
+                    int want;
+                    want = (c->closing ? 0 : 1) | (c->out.used || c->tls_want_write ? 2 : 0);
+                    if (want != c->watched) {
+                        struct epoll_event ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.events = (want & 1 ? EPOLLIN : 0) | (want & 2 ? EPOLLOUT : 0);
+                        ev.data.ptr = c;
+                        if (epoll_ctl(server.epfd, EPOLL_CTL_MOD, c->fd, &ev) == 0) c->watched = want;
+                    }
+                }
+#endif
+                if (keeps_visit(c)) visit_client(&server, c);
+            }
         }
         /* A connection that has not authenticated within a minute is
          * closed (PostgreSQL's authentication_timeout). */
-        for (c = server.clients; c; c = c->next)
-            if ((c->startup || c->auth) && !c->closing && time(NULL) - c->active >= 60) {
-                send_error_fields(c, "FATAL", "08006", "canceling authentication due to timeout", 0);
-                release_held(c);
-                (void)flush_client(c);
-                c->closing = 2;
-            }
+        {
+            time_t clock_now;
+            clock_now = time(NULL);
+            for (c = server.visit; c; c = c->visit_next)
+                if ((c->startup || c->auth) && !c->closing && clock_now - c->active >= 60) {
+                    send_error_fields(c, "FATAL", "08006", "canceling authentication due to timeout", 0);
+                    release_held(c);
+                    (void)flush_client(c);
+                    c->closing = 2;
+                    closing = 1;
+                }
+        }
         /* Idle in a transaction block too long: rolled back and closed. */
-        if (server.options.idle_transaction_ms > 0)
+        if (server.options.idle_transaction_ms > 0 && sweep)
             for (c = server.clients; c; c = c->next) {
                 if ((c != server.owner && !c->in_transaction) || c->waits_for || c->closing) continue;
                 if ((time(NULL) - c->active) * 1000L < server.options.idle_transaction_ms) continue;
@@ -7459,16 +7596,30 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 release_held(c);
                 (void)flush_client(c);
                 c->closing = 2;
+                closing = 1;
             }
-        for (at = &server.clients; *at; ) {
-            c = *at;
-            if (c->closing == 2 || (c->closing == 1 && !c->out.used)) {
-                *at = c->next;
-                free_client(&server, c);
-            } else at = &c->next;
+        if (closing) {
+            /* The visit list loses the connections about to go. */
+            for (at = &server.visit; *at; ) {
+                c = *at;
+                if (c->closing == 2 || (c->closing == 1 && !c->out.used)) *at = c->visit_next;
+                else at = &c->visit_next;
+            }
+            server.visit_tail = at;
+            for (at = &server.clients; *at; ) {
+                c = *at;
+                if (c->closing == 2 || (c->closing == 1 && !c->out.used)) {
+                    *at = c->next;
+                    free_client(&server, c);
+                } else at = &c->next;
+            }
         }
-        n = (size_t)server.listener_count + 1;
-        for (c = server.clients; c; c = c->next) n++;
+        /* What the wait watches: the epoll set (the listeners and the
+         * connections), or else the listeners and every connection; the
+         * upstream, the subscriptions' connections. */
+        n = (size_t)server.listener_count + 2;
+        if (server.epfd < 0)
+            for (c = server.clients; c; c = c->next) n++;
         {
             subscriber_t *w;
             for (w = server.subscribers; w; w = w->next) n++;
@@ -7480,16 +7631,18 @@ int db_serve(db_t *db, const db_server_options_t *options)
             fds = grown;
             capacity = n * 2;
         }
-        for (k = 0; k < server.listener_count; k++) {
-            fds[k].fd = server.listeners[k];
-            fds[k].events = POLLIN;
-            fds[k].revents = 0;
-        }
-        n = (size_t)server.listener_count;
-        for (c = server.clients; c; c = c->next, n++) {
-            fds[n].fd = c->fd;
-            fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used || c->tls_want_write ? POLLOUT : 0));
-            fds[n].revents = 0;
+        n = 0;
+        if (server.epfd < 0) {
+            for (k = 0; k < server.listener_count; k++, n++) {
+                fds[n].fd = server.listeners[k];
+                fds[n].events = POLLIN;
+                fds[n].revents = 0;
+            }
+            for (c = server.clients; c; c = c->next, n++) {
+                fds[n].fd = c->fd;
+                fds[n].events = (short)((c->closing ? 0 : POLLIN) | (c->out.used || c->tls_want_write ? POLLOUT : 0));
+                fds[n].revents = 0;
+            }
         }
         if (server.upstream) {
             /* The replica's connection to its primary. */
@@ -7539,13 +7692,13 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
         }
         /* A trusted connection that logs in once the database is free. */
-        for (c = server.clients; c && !pending; c = c->next)
+        for (c = server.visit; c && !pending; c = c->visit_next)
             if (c->login_pending && !c->closing && !(server.owner && server.owner != c) && !server.draining)
                 pending = 1;
         /* lock_timeout: a wait past its deadline runs its statement
          * again, which fails; the poll wakes for the next deadline. */
         wait_ms = 1000;
-        for (c = server.clients; c; c = c->next)
+        for (c = server.visit; c; c = c->visit_next)
             if (c->waits_for && c->wait_deadline) {
                 long left;
                 left = c->wait_deadline - now_ms();
@@ -7575,6 +7728,42 @@ int db_serve(db_t *db, const db_server_options_t *options)
             if (wait == 0 && !server.apply_blocked_since) pending = 1;
             else if (wait > 0 && wait < (double)wait_ms) wait_ms = (int)wait + 1;
         }
+#ifdef SERVER_EPOLL
+        if (server.epfd >= 0) {
+            /* The epoll set alone: epoll_wait() waits; with the upstream or
+             * a subscription's connection, poll() waits on them and the
+             * set. A ready listener accepts; a ready connection reads or
+             * writes, and the next round visits it. */
+            struct epoll_event events[256];
+            int got, e;
+            if (n) {
+                fds[n].fd = server.epfd;
+                fds[n].events = POLLIN;
+                fds[n].revents = 0;
+                if (poll(fds, (nfds_t)(n + 1), pending ? 0 : wait_ms) < 0 && errno != EINTR) break;
+                got = (fds[n].revents & POLLIN) ? epoll_wait(server.epfd, events, 256, 0) : 0;
+            } else {
+                got = epoll_wait(server.epfd, events, 256, pending ? 0 : wait_ms);
+                if (got < 0 && errno != EINTR) break;
+            }
+            for (e = 0; e < got; e++) {
+                for (k = 0; k < server.listener_count && events[e].data.ptr != (void *)&server.listeners[k]; k++)
+                    continue;
+                if (k < server.listener_count) {
+                    accept_client(&server, server.listeners[k], server.listener_local[k]);
+                    continue;
+                }
+                c = (client_t *)events[e].data.ptr;
+                if (events[e].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
+                    if (c->cql && !c->cql_sniffed) cql_sniff(&server, c);
+                    if (!read_client(c)) c->closing = c->out.used ? 1 : 2;
+                }
+                if ((events[e].events & EPOLLOUT) && !flush_client(c)) c->closing = 2;
+                visit_client(&server, c);
+            }
+            continue;
+        }
+#endif
         if (poll(fds, (nfds_t)n, pending ? 0 : wait_ms) < 0 && errno != EINTR) break;
         n = (size_t)server.listener_count;
         for (c = server.clients; c; c = c->next, n++) {
@@ -7599,6 +7788,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server.subscribers = w->next;
         subscriber_free(&server, w);
     }
+    if (server.epfd >= 0) close(server.epfd);
     (void)db_session_use(db, NULL);
     (void)db_sync(db);
     db_set_group_commit(db, 0);

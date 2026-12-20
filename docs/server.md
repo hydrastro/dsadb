@@ -92,6 +92,16 @@ against 9,694 / 8,628. pg_stat_statements costs nothing measurable.
 Serving connections on more than one core is on the
 [roadmap](roadmap.md).
 
+Idle connections cost nothing per query. On Linux the server waits on one
+epoll set, and a round visits only the connections with something to do:
+input, a reply another connection's statement gave them (`NOTIFY`, a
+termination), a lock wait, a replication stream, a login, a close. Every
+connection is visited every 100 ms besides, for the timeouts. With 300
+idle connections open, a prepared point query costs the server about
+11,800 instructions, against 11,400 with none (43,700 before). Elsewhere,
+or built with `CPPFLAGS=-DDSADB_NO_EPOLL`, `poll()` watches every
+connection each round.
+
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 
 `dsadb --serve --auth scram-sha-256` asks every connection for its
