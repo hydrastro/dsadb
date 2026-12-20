@@ -662,6 +662,40 @@ void db_keyring_free(db_t *db, db_keyring_t *k)
     db_free(db, k);
 }
 
+/* ---- temporary files: streams under the keys -------------------------------- */
+
+int db_keyring_nonce(db_keyring_t *k, unsigned char nonce[12])
+{
+    return next_nonce(k, nonce);
+}
+
+void db_keyring_block(const db_keyring_t *k, const unsigned char nonce[12], unsigned long counter,
+                      unsigned char out[64])
+{
+    u32 s[16], x[16];
+    int j;
+    chacha_setup(s, k->key, nonce, counter);
+    chacha_block(s, x);
+    for (j = 0; j < 16; j++) put32(out + 4 * j, x[j]);
+    db_wipe(x, sizeof(x));
+    db_wipe(s, sizeof(s));
+}
+
+void db_keyring_stream(const db_keyring_t *k, const unsigned char nonce[12], unsigned long offset,
+                       unsigned char *data, size_t n)
+{
+    unsigned char block[64];
+    size_t at, i;
+    at = offset % 64;
+    offset /= 64;
+    while (n) {
+        db_keyring_block(k, nonce, offset++, block);
+        for (i = at; i < 64 && n; i++, n--) *data++ ^= block[i];
+        at = 0;
+    }
+    db_wipe(block, sizeof(block));
+}
+
 /* ---- the page layer --------------------------------------------------------- */
 
 typedef struct cipher_store {

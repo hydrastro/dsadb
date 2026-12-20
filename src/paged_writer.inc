@@ -50,12 +50,56 @@ static unsigned long partial_crc(db_paged_writer_t *w)
     return db_crc32(0, (const unsigned char *)ds_vec_data(&w->bytes) + n - last, last);
 }
 
+/* The sealed private file in runs: each run's bytes, from its start to
+ * the next run's, under a nonce of its own (ChaCha20 at the offset from
+ * the run's start). Bytes go only at the end; a write below the furthest
+ * offset any write reached (after a savepoint's rewind, or a failed
+ * write) starts a new run, so no nonce ever seals two texts at one
+ * offset, and no byte before the rewind is written again. */
+typedef struct paged_seal {
+    size_t at;
+    unsigned char nonce[12];
+} paged_seal_t;
+
 static void discard_spill(db_paged_writer_t *w)
 {
     if (w->fd >= 0) (void)close(w->fd);
     w->fd = -1;
     w->spilled = 0;
+    w->sealed = 0;
     ds_vec_clear(&w->checks);
+    if (ds_vec_size(&w->seals)) db_wipe(ds_vec_data(&w->seals), ds_vec_size(&w->seals) * sizeof(paged_seal_t));
+    ds_vec_clear(&w->seals);
+}
+
+/* The run for bytes written at at: the last one, or a new one when the
+ * file reached past at before. */
+static db_status_t seal_run(db_t *db, db_paged_writer_t *w, size_t at)
+{
+    paged_seal_t run;
+    while (ds_vec_size(&w->seals) && ((paged_seal_t *)ds_vec_back(&w->seals))->at >= at)
+        ds_vec_pop(&w->seals, NULL);
+    if (ds_vec_size(&w->seals) && at >= w->sealed) return DB_OK;
+    run.at = at;
+    if (!db_keyring_nonce(w->keys, run.nonce)) return db_fail(db, DB_IO, 0, "an encrypted store needs /dev/urandom");
+    return ds_vec_push(&w->seals, &run) == DS_OK ? DB_OK : db_alloc_error(db);
+}
+
+/* n bytes read from at, opened run by run. */
+static void seal_open(db_paged_writer_t *w, size_t at, unsigned char *p, size_t n)
+{
+    const paged_seal_t *run;
+    size_t i, upto, part;
+    i = ds_vec_size(&w->seals);
+    while (i > 1 && ((const paged_seal_t *)ds_vec_at(&w->seals, i - 1))->at > at) i--;
+    while (n && i > 0) {
+        run = (const paged_seal_t *)ds_vec_at(&w->seals, i - 1);
+        upto = i < ds_vec_size(&w->seals) ? ((const paged_seal_t *)ds_vec_at(&w->seals, i))->at : (size_t)-1;
+        part = upto - at < n ? upto - at : n;
+        db_keyring_stream(w->keys, run->nonce, (unsigned long)(at - run->at), p, part);
+        at += part; p += part; n -= part;
+        i++;
+    }
 }
 
 static void pending_rewind(db_t *db, size_t size, unsigned long crc)
@@ -104,14 +148,35 @@ static db_status_t spill_append(db_t *db, const unsigned char *p, size_t size)
         part = at % DB_PAGE_BYTES;
         n = DB_PAGE_BYTES - part;
         if (n > size) n = size;
-        done = 0;
-        while (done < n) {
-            written = pwrite(w->fd, p + done, n - done, (off_t)(at + done));
-            if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) return db_fail(db, DB_IO, 0, "cannot write private transaction file");
-            done += (size_t)written;
-            w->spill_stats.bytes_written += (size_t)written;
-            db->stat_temp_bytes += (double)written;
+        {
+            unsigned char sealed[DB_PAGE_BYTES];
+            const unsigned char *out;
+            out = p;
+            if (w->keys) {
+                paged_seal_t *run;
+                db_status_t status;
+                status = seal_run(db, w, at);
+                if (status != DB_OK) return status;
+                run = (paged_seal_t *)ds_vec_back(&w->seals);
+                memcpy(sealed, p, n);
+                db_keyring_stream(w->keys, run->nonce, (unsigned long)(at - run->at), sealed, n);
+                /* Whatever happens next, these offsets are used. */
+                if (at + n > w->sealed) w->sealed = at + n;
+                out = sealed;
+            }
+            done = 0;
+            while (done < n) {
+                written = pwrite(w->fd, out + done, n - done, (off_t)(at + done));
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) {
+                    db_wipe(sealed, sizeof(sealed));
+                    return db_fail(db, DB_IO, 0, "cannot write private transaction file");
+                }
+                done += (size_t)written;
+                w->spill_stats.bytes_written += (size_t)written;
+                db->stat_temp_bytes += (double)written;
+            }
+            if (w->keys) db_wipe(sealed, n);
         }
         crc = (unsigned long *)ds_vec_at(&w->checks, at / DB_PAGE_BYTES);
         *crc = db_crc32(part ? *crc : 0, p, n);
@@ -204,6 +269,7 @@ static ds_status_t spill_block(db_paged_writer_t *w, size_t at, unsigned char *o
         done += (size_t)got;
         w->spill_stats.bytes_read += (size_t)got;
     }
+    if (w->keys) seal_open(w, at, out, n);
     if (db_crc32(0, out, n) != *(unsigned long *)ds_vec_at(&w->checks, at / DB_PAGE_BYTES))
         return DS_ERR_INVALID;
     return DS_OK;
@@ -379,6 +445,8 @@ db_status_t db_paged_enable(db_t *db)
     w->spill_stats.file_limit = DB_NONE;
     if (w->spill_stats.memory_threshold > 262144) w->spill_stats.memory_threshold = 262144;
     ds_vec_init(&w->checks, sizeof(unsigned long), &db->context);
+    ds_vec_init(&w->seals, sizeof(paged_seal_t), &db->context);
+    w->keys = db_store_keys(db);
     ds_vec_init(&w->undo, sizeof(paged_undo_t), &db->context);
     w->view.ops = &staged_ops;
     w->view.page_size = DB_PAGE_BYTES;
@@ -394,6 +462,7 @@ void db_paged_close(db_t *db)
     if (!db->writer) return;
     discard_spill(db->writer);
     ds_vec_destroy(&db->writer->checks);
+    ds_vec_destroy(&db->writer->seals);
     ds_vec_destroy(&db->writer->undo);
     ds_vec_destroy(&db->writer->bytes);
     db_free(db, db->writer);

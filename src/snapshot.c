@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "snapshot.h"
+#include "cipher.h"
 #include "postings.h"
 #include <dsa/algorithms/hash.h>
 #include <stdio.h>
@@ -89,6 +90,11 @@ typedef struct snapshot_stream {
 typedef struct db_paged_writer {
     ds_page_store_t view, *wal;
     ds_vec_t bytes, undo, checks;
+    /* An encrypted store's private file is sealed: seals holds its runs
+     * (paged_writer.inc), sealed the furthest offset a write reached. */
+    ds_vec_t seals;
+    size_t sealed;
+    db_keyring_t *keys;
     size_t spilled, records;
     int fd;
     db_paged_spill_stats_t spill_stats;

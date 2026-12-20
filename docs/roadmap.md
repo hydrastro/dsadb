@@ -222,9 +222,8 @@ privileges and policies and ranks exactly.
   private payloads and groups undo metadata. Extend the bound to individual
   statements, distinct changed slots, prepared state and resident sessions.
 - **Compressed pages (S10)**, as a layer under the page store, beside the
-  [encrypted one](storage.md#encrypted-stores); and the files that leave an
-  encrypted store in the clear (spilled sorts, a paged writer's private
-  file, the archive) sealed too.
+  [encrypted one](storage.md#encrypted-stores); and an encrypted server's
+  archive sealed too.
 - **Online index builds (S07).** `CREATE INDEX CONCURRENTLY` is accepted
   but builds as `CREATE INDEX` does. Build while writes continue, catch
   up from the log, and publish the index in one step.

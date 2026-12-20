@@ -54,6 +54,16 @@ db_keyring_t *db_keyring_ephemeral(db_t *db);
 /* A new passphrase for the same key, dsadb.keys replaced atomically. */
 db_status_t db_keyring_rewrap(db_t *db, db_keyring_t *k, int dir, const unsigned char *pass, size_t size,
                               unsigned long iterations);
+/* Temporary files, sealed under a store's keys with no tag: a fresh nonce
+ * for each file (1, or 0 without randomness), then the bytes at each
+ * offset XORed with ChaCha20's stream there (64-byte blocks, counter
+ * offset / 64). A file's bytes are each sealed once per nonce: what is
+ * written again at an offset takes another nonce. */
+int db_keyring_nonce(db_keyring_t *k, unsigned char nonce[12]);
+void db_keyring_block(const db_keyring_t *k, const unsigned char nonce[12], unsigned long counter,
+                      unsigned char out[64]);
+void db_keyring_stream(const db_keyring_t *k, const unsigned char nonce[12], unsigned long offset,
+                       unsigned char *data, size_t n);
 /* Whether the store's file holds these keys (the same key and wrapping). */
 int db_keyring_matches(const db_keyring_t *k, int dir);
 unsigned long db_keyring_failures(const db_keyring_t *k);

@@ -148,6 +148,39 @@ static unsigned long fault_sweep(db_t *db, const char *query, size_t expected, i
     return trials;
 }
 
+/* The same faults where the tapes are sealed: an encrypted live store's. */
+static unsigned long sealed_sweeps(void)
+{
+    static const char key[] = "sort tapes";
+    char directory[] = "sort-sealed-XXXXXX", name[600];
+    unsigned long trials;
+    db_config_t config;
+    db_t *db;
+    DIR *d;
+    struct dirent *e;
+    CHECK(mkdtemp(directory) != NULL);
+    db_config_init(&config);
+    config.batch_rows = 1;
+    config.encryption_key = key;
+    config.encryption_key_size = sizeof(key) - 1;
+    config.encryption_iterations = 100;
+    CHECK(db_open_live(&config, directory, &db) == DB_OK && db_encrypted(db));
+    db_set_sort_memory(db, 1);
+    sql(db, "CREATE TABLE t(k INT,v TEXT)");
+    sql(db, "INSERT INTO t VALUES (1,'alpha'),(2,'beta'),(3,NULL),(4,''),(2,'beta'),(1,'alpha')");
+    trials = fault_sweep(db, "SELECT DISTINCT k,v FROM t ORDER BY v,k OFFSET 1 ROW", 3, 1);
+    trials += fault_sweep(db, "SELECT v,COUNT(DISTINCT k) FROM t GROUP BY v ORDER BY v", 4, 0);
+    CHECK(db_close(db) == DB_OK);
+    CHECK((d = opendir(directory)) != NULL);
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        sprintf(name, "%.200s/%.300s", directory, e->d_name);
+        CHECK(unlink(name) == 0 || rmdir(name) == 0);
+    }
+    CHECK(closedir(d) == 0 && rmdir(directory) == 0);
+    return trials;
+}
+
 int main(void)
 {
     static const char query[] = "SELECT DISTINCT k,v FROM t ORDER BY v,k OFFSET 1 ROW";
@@ -180,6 +213,7 @@ int main(void)
     CHECK(consume(s, &count) == DB_DONE && count == 3);
     CHECK(rmdir(path) == 0 && open_files() == files);
     db_finalize(s); CHECK(db_close(db) == DB_OK);
-    printf("Temporary sort I/O failures checked: %lu\n", trials);
+    trials += sealed_sweeps();
+    printf("Temporary sort I/O failures checked: %lu, plain and sealed\n", trials);
     return EXIT_SUCCESS;
 }

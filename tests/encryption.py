@@ -5,8 +5,9 @@ RFC 8439, and the cryptography package's where it is installed. Then
 stores: nothing written in the clear, the wrong key and no key refused,
 a new key that rewrites no page, a page changed, moved or torn on disk
 refused, base backups sealed the same, under another key or plain, the
-live index, paged readers and the buffer pool's heap over sealed pages, a
-writer killed mid-stream, and the command line's options.
+live index, paged readers and the buffer pool's heap over sealed pages,
+sorts and a paged writer's transaction spilled to sealed temporary files,
+a writer killed mid-stream, and the command line's options.
 
     python3 tests/encryption.py PYTHON_MODULE DSADB LIBDSADB.so
 """
@@ -300,6 +301,105 @@ def heap_and_paged(dsadb, root, secret):
     print('buffer pool over a sealed heap: %d rows evicted' % pool[0][0])
 
 
+def temporary(dsadb, root, secret):
+    """Sorts that spill and a paged writer's private file, sealed: the
+    answers match a plain store's, and the files were written."""
+    rows = [(i, '%s %06d %s' % (secret, (i * 7919) % 5000, 'y' * (i % 50))) for i in range(5000)]
+    answers = {}
+    for key in (None, 'temporary key'):
+        path = os.path.join(root, 'temporary-%s' % ('sealed' if key else 'plain'))
+        kw = {'key': key, 'key_iterations': 1000} if key else {}
+        c = dsadb.connect(live=path, sort_memory=4096, **kw)
+        c.execute('CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT)')
+        c.executemany('INSERT INTO s VALUES (?, ?)', rows)
+        before = c.execute('SELECT temp_files FROM pg_stat_database')[0][0]
+        got = c.execute('SELECT v, id FROM s ORDER BY v DESC, id')
+        got += c.execute('SELECT DISTINCT substr(v, 1, 40) FROM s ORDER BY 1')
+        spilled = c.execute('SELECT temp_files FROM pg_stat_database')[0][0] - before
+        c.execute('VACUUM')
+        c.vacuum_indexed()
+        c.close()
+        check(spilled > 0, 'the sorts spilled')
+        # A paged writer's transaction past its memory, rewound by
+        # savepoints into the middle of what it spilled, then committed.
+        w = dsadb.connect(live=path, paged_write=True, write_memory=4096, write_spill_limit=1 << 24, **kw)
+        w.execute('BEGIN')
+        for i in range(5000, 5600):
+            w.execute('INSERT INTO s VALUES (?, ?)', (i, '%s paged %d' % (secret, i)))
+        w.execute('SAVEPOINT a')
+        for i in range(5600, 6400):
+            w.execute('INSERT INTO s VALUES (?, ?)', (i, 'gone %d' % i))
+        w.execute('ROLLBACK TO a')
+        for i in range(5600, 6000):
+            w.execute('INSERT INTO s VALUES (?, ?)', (i, '%s kept %d' % (secret, i)))
+        w.execute('SAVEPOINT b')
+        w.execute('UPDATE s SET v = v || ? WHERE id BETWEEN 5590 AND 5610', ('!',))
+        w.execute('ROLLBACK TO b')
+        check(w.paged_spill_stats['files'] >= 1, 'the transaction spilled: %r' % (w.paged_spill_stats,))
+        w.execute('COMMIT')
+        w.close()
+        c = dsadb.connect(live=path, **kw)
+        got += c.execute('SELECT id, v FROM s WHERE id >= 5000 ORDER BY id')
+        c.close()
+        answers[key] = got
+        check(len(got) > 6000, 'the rows came back')
+    check(answers[None] == answers['temporary key'], 'sealed temporary files answer as plain ones')
+    print('temporary files: sorts spilled and a paged writer rewound into its file, sealed')
+
+
+def spill_files(dsadb_binary, root):
+    """The temporary files themselves, read through /proc while they live:
+    a plain store's sorts and paged transactions spill in the clear, an
+    encrypted one's never."""
+    if not os.path.isdir('/proc/self/fd'):
+        print('spill files: no /proc, not inspected')
+        return
+    key = os.path.join(root, 'spill.key')
+    open(key, 'w').write('spill key')
+    sealed, plain = os.path.join(root, 'spill-sealed'), os.path.join(root, 'spill-plain')
+    big = ['--memory-limit', '1GB']
+    fill = ("CREATE TABLE s(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO s SELECT n, 'SPILLMARK-' || "
+            "CAST((CAST(n AS BIGINT) * 7919) % 100000 AS TEXT) || repeat('z', 200) FROM generate_series(1, 150000) "
+            "AS g(n);")
+    subprocess.run([dsadb_binary, '--database', sealed, '--key-file', key, '--key-iterations', '1000',
+                    '--vacuum-indexed', '-e', fill] + big, check=True, capture_output=True)
+    subprocess.run([dsadb_binary, '--database', sealed, '--key-file', key, '--base-backup', plain, '--backup-plain']
+                   + big, check=True, capture_output=True)
+    subprocess.run([dsadb_binary, '--database', plain, '--vacuum-indexed', '-e', 'SELECT 1;'] + big, check=True,
+                   capture_output=True)
+
+    def probe(args, sql):
+        p = subprocess.Popen([dsadb_binary] + args + big + ['-e', sql], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        seen = clear = 0
+        while p.poll() is None:
+            for fd in os.listdir('/proc/%d/fd' % p.pid) if os.path.isdir('/proc/%d/fd' % p.pid) else []:
+                path = '/proc/%d/fd/%s' % (p.pid, fd)
+                try:
+                    if 'deleted' not in os.readlink(path):
+                        continue
+                    data = open(path, 'rb').read()
+                except OSError:
+                    continue
+                if len(data) > 65536:
+                    seen += 1
+                    clear += b'SPILLMARK' in data
+            time.sleep(0.01)
+        out, err = p.communicate()
+        check(p.returncode == 0, err.decode())
+        return seen, clear
+
+    sort = 'SELECT count(*) FROM (SELECT v FROM s ORDER BY v DESC) AS x;'
+    write = ("BEGIN; INSERT INTO s SELECT n, 'SPILLMARK-' || CAST(n AS TEXT) || repeat('w', 200) "
+             "FROM generate_series(200001, 260000) AS g(n); SELECT count(*) FROM s; ROLLBACK;")
+    for what, args, sql in (('sort', ['--sort-memory', '65536'], sort),
+                            ('paged transaction', ['--paged-write', '--write-memory', '65536'], write)):
+        seen, clear = probe(['--database', plain] + args, sql)
+        check(seen and clear, '%s: a plain store spills in the clear (%d of %d)' % (what, clear, seen))
+        seen, clear = probe(['--database', sealed, '--key-file', key] + args, sql)
+        check(seen and not clear, '%s: sealed spills (%d of %d in the clear)' % (what, clear, seen))
+        print('spill files of a %s: %d looks, none in the clear' % (what, seen))
+
+
 def killed(dsadb_binary, root):
     path = os.path.join(root, 'killed')
     key = os.path.join(root, 'kill.key')
@@ -369,6 +469,8 @@ def main():
         path, expected, secret = stores(dsadb, root)
         backups(dsadb, root, path, expected)
         heap_and_paged(dsadb, root, secret)
+        temporary(dsadb, root, secret)
+        spill_files(binary, root)
         killed(binary, root)
         cli(binary, root)
     finally:

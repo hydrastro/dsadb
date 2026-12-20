@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include "cipher.h"
 #include <dsa/algorithms/sort.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -8,14 +9,80 @@
 
 /* Two input tapes alternate runs. Each merge pass writes alternate runs
  * to the other pair, so even one-row runs need at most four open files.
- * The native scalar encoding is private to one cursor in this process. */
+ * The native scalar encoding is private to one cursor in this process.
+ * An encrypted store's tapes are sealed (cipher.c): each is written once,
+ * from its start, under a nonce of its own, then read from its start. */
+typedef struct tape {
+    FILE *f;
+    unsigned long at;               /* The next byte's offset, written or read. */
+    unsigned long block;            /* stream's block of the key stream, + 1 (0: none). */
+    unsigned char nonce[12], stream[64];
+} tape_t;
+
 typedef struct db_spill {
-    FILE *tape[4];
+    tape_t tape[4];
     char buffers[4][1024];
     size_t runs;
     int exhausted;
     unsigned int base;
+    db_keyring_t *keys;             /* An encrypted store's: the tapes sealed. */
 } db_spill_t;
+
+static void tape_seal(db_spill_t *p, tape_t *t, unsigned char *data, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++, t->at++) {
+        if (t->block != t->at / 64 + 1) {
+            db_keyring_block(p->keys, t->nonce, t->at / 64, t->stream);
+            t->block = t->at / 64 + 1;
+        }
+        data[i] ^= t->stream[t->at % 64];
+    }
+}
+
+static int tape_write(db_spill_t *p, tape_t *t, const void *data, size_t n)
+{
+    unsigned char chunk[256];
+    const unsigned char *in;
+    size_t k;
+    if (!p->keys) return fwrite(data, 1, n, t->f) == n;
+    in = (const unsigned char *)data;
+    while (n) {
+        k = n < sizeof(chunk) ? n : sizeof(chunk);
+        memcpy(chunk, in, k);
+        tape_seal(p, t, chunk, k);
+        if (fwrite(chunk, 1, k, t->f) != k) return 0;
+        in += k;
+        n -= k;
+    }
+    return 1;
+}
+
+static int tape_putc(db_spill_t *p, tape_t *t, int c)
+{
+    unsigned char b;
+    b = (unsigned char)c;
+    if (p->keys) tape_seal(p, t, &b, 1);
+    return fputc(b, t->f) != EOF;
+}
+
+static int tape_read(db_spill_t *p, tape_t *t, void *data, size_t n)
+{
+    if (fread(data, 1, n, t->f) != n) return 0;
+    if (p->keys) tape_seal(p, t, (unsigned char *)data, n);
+    return 1;
+}
+
+static int tape_getc(db_spill_t *p, tape_t *t)
+{
+    unsigned char b;
+    int c;
+    c = fgetc(t->f);
+    if (c == EOF || !p->keys) return c;
+    b = (unsigned char)c;
+    tape_seal(p, t, &b, 1);
+    return b;
+}
 
 static db_status_t io_error(db_stmt_t *s)
 {
@@ -66,19 +133,21 @@ static db_status_t new_tape(db_stmt_t *s, FILE **out)
     return DB_OK;
 }
 
-static db_status_t output_tape(db_stmt_t *s, unsigned int i, FILE **out)
+static db_status_t output_tape(db_stmt_t *s, unsigned int i, tape_t **out)
 {
     db_spill_t *p;
     db_status_t status;
     p = s->spill;
-    if (!p->tape[i]) {
-        status = new_tape(s, &p->tape[i]);
+    if (!p->tape[i].f) {
+        status = new_tape(s, &p->tape[i].f);
         if (status != DB_OK) return status;
-        if (fcntl(fileno(p->tape[i]), F_SETFD, FD_CLOEXEC) < 0) return io_error(s);
-        if (setvbuf(p->tape[i], p->buffers[i], _IOFBF, sizeof(p->buffers[i])) != 0)
+        if (fcntl(fileno(p->tape[i].f), F_SETFD, FD_CLOEXEC) < 0) return io_error(s);
+        if (setvbuf(p->tape[i].f, p->buffers[i], _IOFBF, sizeof(p->buffers[i])) != 0)
             return io_error(s);
+        p->tape[i].at = p->tape[i].block = 0;
+        if (p->keys && !db_keyring_nonce(p->keys, p->tape[i].nonce)) return io_error(s);
     }
-    *out = p->tape[i];
+    *out = &p->tape[i];
     return DB_OK;
 }
 
@@ -97,17 +166,18 @@ void db_sort_close(db_stmt_t *s)
     s->run_room = 0;
     if (!s->spill) return;
     for (i = 0; i < 4; i++)
-        if (s->spill->tape[i]) {
+        if (s->spill->tape[i].f) {
             long size;
-            size = ftell(s->spill->tape[i]);
+            size = ftell(s->spill->tape[i].f);
             if (size > 0) s->db->stat_temp_bytes += (double)size;
-            fclose(s->spill->tape[i]);
+            fclose(s->spill->tape[i].f);
         }
+    db_wipe(s->spill->tape, sizeof(s->spill->tape));
     db_free(s->db, s->spill);
     s->spill = NULL;
 }
 
-static int write_row(FILE *f, const db_value_t *row, size_t width)
+static int write_row(db_spill_t *p, tape_t *f, const db_value_t *row, size_t width)
 {
     size_t i;
     for (i = 0; i < width; i++) {
@@ -115,44 +185,46 @@ static int write_row(FILE *f, const db_value_t *row, size_t width)
         tag = row[i].type == DB_TEXT && row[i].u.basic.integer ? FIXED_CHAR_TAG : (int)row[i].type;
         if (row[i].type == DB_TEXT && row[i].zone) {
             /* A collation's or an enumerated type's tag. */
-            if (fputc(COLLATED_TAG, f) == EOF || fputc((row[i].zone >> 8) & 0xFF, f) == EOF ||
-                fputc(row[i].zone & 0xFF, f) == EOF) return 0;
+            if (!tape_putc(p, f, COLLATED_TAG) || !tape_putc(p, f, (row[i].zone >> 8) & 0xFF) ||
+                !tape_putc(p, f, row[i].zone & 0xFF)) return 0;
         }
-        if (fputc(tag, f) == EOF) return 0;
+        if (!tape_putc(p, f, tag)) return 0;
         if (db_is_string(row[i].type)) {
-            if (fwrite(&row[i].u.basic.text.size, sizeof(size_t), 1, f) != 1) return 0;
+            if (!tape_write(p, f, &row[i].u.basic.text.size, sizeof(size_t))) return 0;
             if (row[i].u.basic.text.size &&
-                fwrite(row[i].u.basic.text.data, 1, row[i].u.basic.text.size, f) != row[i].u.basic.text.size) return 0;
+                !tape_write(p, f, row[i].u.basic.text.data, row[i].u.basic.text.size)) return 0;
         } else if (db_is_temporal(row[i].type)) {
-            if (fwrite(&row[i].u.temporal,sizeof(db_temporal_t),1,f) != 1) return 0;
-            if (db_has_zone(row[i].type) && fwrite(&row[i].zone,sizeof(row[i].zone),1,f) != 1) return 0;
+            if (!tape_write(p, f, &row[i].u.temporal, sizeof(db_temporal_t))) return 0;
+            if (db_has_zone(row[i].type) && !tape_write(p, f, &row[i].zone, sizeof(row[i].zone))) return 0;
         } else if (db_is_wide(row[i].type) || db_is_interval(row[i].type)) {
-            if (fwrite(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return 0;
+            if (!tape_write(p, f, &row[i].u.num, sizeof(db_number_t))) return 0;
         } else if (row[i].type == DB_DOUBLE) {
-            if (fwrite(&row[i].u.real,sizeof(double),1,f) != 1) return 0;
+            if (!tape_write(p, f, &row[i].u.real, sizeof(double))) return 0;
         } else if ((int)row[i].type == DB_PAIR) {
-            if (fwrite(&row[i].u.pair,sizeof(row[i].u.pair),1,f) != 1) return 0;
+            if (!tape_write(p, f, &row[i].u.pair, sizeof(row[i].u.pair))) return 0;
         } else if (row[i].type != DB_NULL &&
-                   fwrite(&row[i].u.basic.integer, sizeof(long), 1, f) != 1) return 0;
+                   !tape_write(p, f, &row[i].u.basic.integer, sizeof(long))) return 0;
     }
     return 1;
 }
 
-static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_block_t **owned)
+static db_status_t read_row(db_stmt_t *s, tape_t *f, db_value_t *row, db_text_block_t **owned)
 {
+    db_spill_t *p;
     size_t i, n;
     int type;
     db_text_block_t *block;
-    type = fgetc(f);
+    p = s->spill;
+    type = tape_getc(p, f);
     if (type == RUN_END) return DB_DONE;
     for (i = 0; i < s->result_width; i++) {
-        if (i) type = fgetc(f);
+        if (i) type = tape_getc(p, f);
         db_value_clear(&row[i]);
         if (type == COLLATED_TAG) {
             int high, low;
-            high = fgetc(f);
-            low = fgetc(f);
-            type = fgetc(f);
+            high = tape_getc(p, f);
+            low = tape_getc(p, f);
+            type = tape_getc(p, f);
             if (high == EOF || low == EOF || type == EOF) return io_error(s);
             row[i].zone = (short)((high << 8) | low);
         }
@@ -164,7 +236,7 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
             return io_error(s);
         row[i].type = (db_type_t)type;
         if (db_is_string(type)) {
-            if (fread(&n, sizeof(n), 1, f) != 1 || n > DB_NONE - sizeof(*block))
+            if (!tape_read(p, f, &n, sizeof(n)) || n > DB_NONE - sizeof(*block))
                 return io_error(s);
             row[i].u.basic.text.size = n;
             row[i].u.basic.text.data = "";
@@ -174,18 +246,18 @@ static db_status_t read_row(db_stmt_t *s, FILE *f, db_value_t *row, db_text_bloc
                 block->next = *owned;
                 *owned = block;
                 row[i].u.basic.text.data = (const char *)(block + 1);
-                if (fread(block + 1, 1, n, f) != n) return io_error(s);
+                if (!tape_read(p, f, block + 1, n)) return io_error(s);
             }
         } else if (db_is_temporal(type)) {
-            if (fread(&row[i].u.temporal,sizeof(db_temporal_t),1,f) != 1) return io_error(s);
-            if (db_has_zone(type) && fread(&row[i].zone,sizeof(row[i].zone),1,f) != 1) return io_error(s);
+            if (!tape_read(p, f, &row[i].u.temporal, sizeof(db_temporal_t))) return io_error(s);
+            if (db_has_zone(type) && !tape_read(p, f, &row[i].zone, sizeof(row[i].zone))) return io_error(s);
         } else if (db_is_wide(type) || db_is_interval(type)) {
-            if (fread(&row[i].u.num,sizeof(db_number_t),1,f) != 1) return io_error(s);
+            if (!tape_read(p, f, &row[i].u.num, sizeof(db_number_t))) return io_error(s);
         } else if (type == DB_DOUBLE) {
-            if (fread(&row[i].u.real,sizeof(double),1,f) != 1) return io_error(s);
+            if (!tape_read(p, f, &row[i].u.real, sizeof(double))) return io_error(s);
         } else if (type == DB_PAIR) {
-            if (fread(&row[i].u.pair,sizeof(row[i].u.pair),1,f) != 1) return io_error(s);
-        } else if (type != DB_NULL && fread(&row[i].u.basic.integer, sizeof(long), 1, f) != 1)
+            if (!tape_read(p, f, &row[i].u.pair, sizeof(row[i].u.pair))) return io_error(s);
+        } else if (type != DB_NULL && !tape_read(p, f, &row[i].u.basic.integer, sizeof(long)))
             return io_error(s);
     }
     return DB_ROW;
@@ -487,22 +559,23 @@ static void sort_run(db_stmt_t *s)
 static db_status_t flush_run(db_stmt_t *s)
 {
     size_t i, count;
-    FILE *f;
+    tape_t *f;
     db_status_t status;
     count = ds_vec_size(&s->results);
     if (!count) return DB_OK;
     if (!s->spill) {
         s->spill = (db_spill_t *)db_calloc(s->db, 1, sizeof(*s->spill));
         if (!s->spill) return db_alloc_error(s->db);
+        s->spill->keys = db_store_keys(s->db);
     }
     status = output_tape(s, (unsigned int)(s->spill->runs % 2), &f);
     if (status != DB_OK) return status;
     sort_run(s);
     count = ds_vec_size(&s->results);
     for (i = 0; i < count; i++)
-        if (!write_row(f, (const db_value_t *)ds_vec_at(&s->results, i), s->result_width))
+        if (!write_row(s->spill, f, (const db_value_t *)ds_vec_at(&s->results, i), s->result_width))
             return io_error(s);
-    if (fputc(RUN_END, f) == EOF) return io_error(s);
+    if (!tape_putc(s->spill, f, RUN_END)) return io_error(s);
     s->spill->runs++;
     s->sort_stats.method = DB_SORT_EXTERNAL;
     s->sort_stats.initial_runs++;
@@ -549,24 +622,25 @@ db_status_t db_sort_append(db_stmt_t *s, const db_value_t *values)
 static db_status_t rewind_inputs(db_stmt_t *s)
 {
     unsigned int i;
-    FILE *f;
+    tape_t *t;
     for (i = 0; i < 2; i++) {
-        f = s->spill->tape[s->spill->base + i];
-        if (f && (fflush(f) != 0 || fseek(f, 0L, SEEK_SET) != 0)) return io_error(s);
+        t = &s->spill->tape[s->spill->base + i];
+        if (t->f && (fflush(t->f) != 0 || fseek(t->f, 0L, SEEK_SET) != 0)) return io_error(s);
+        t->at = 0;
     }
     return DB_OK;
 }
 
-static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t *cells)
+static db_status_t merge_pair(db_stmt_t *s, tape_t *out, int has_right, db_value_t *cells)
 {
-    FILE *input[2];
+    tape_t *input[2];
     db_value_t *row[2];
     db_text_block_t *owned[2];
     db_status_t state[2], status;
     unsigned int pick, i;
     int cmp, equal;
-    input[0] = s->spill->tape[s->spill->base];
-    input[1] = s->spill->tape[s->spill->base + 1];
+    input[0] = &s->spill->tape[s->spill->base];
+    input[1] = &s->spill->tape[s->spill->base + 1];
     row[0] = cells; row[1] = cells + s->result_width;
     owned[0] = owned[1] = NULL;
     state[0] = read_row(s, input[0], row[0], &owned[0]);
@@ -583,7 +657,7 @@ static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t
               db_compare_order(row[0], row[1], s);
         pick = cmp > 0;
         equal = s->sorted_distinct && !cmp;
-        if (!write_row(out, row[pick], s->result_width)) { status = io_error(s); break; }
+        if (!write_row(s->spill, out, row[pick], s->result_width)) { status = io_error(s); break; }
         /* The two inputs are individually unique. An equal pair advances both. */
         for (i = 0; i < 2; i++) {
             if (i != pick && !equal) continue;
@@ -595,14 +669,14 @@ static db_status_t merge_pair(db_stmt_t *s, FILE *out, int has_right, db_value_t
     }
     db_free_text(s->db, &owned[0]);
     db_free_text(s->db, &owned[1]);
-    if (status == DB_OK && fputc(RUN_END, out) == EOF) status = io_error(s);
+    if (status == DB_OK && !tape_putc(s->spill, out, RUN_END)) status = io_error(s);
     return status;
 }
 
 static db_status_t merge_pass(db_stmt_t *s, db_value_t *cells)
 {
     db_spill_t *p;
-    FILE *out;
+    tape_t *out;
     size_t runs, written;
     unsigned int i, dest;
     db_status_t status;
@@ -620,10 +694,10 @@ static db_status_t merge_pass(db_stmt_t *s, db_value_t *cells)
     }
     for (i = p->base; i < p->base + 2; i++) {
         long size;
-        size = ftell(p->tape[i]);
+        size = ftell(p->tape[i].f);
         if (size > 0) s->db->stat_temp_bytes += (double)size;
-        fclose(p->tape[i]);
-        p->tape[i] = NULL;
+        fclose(p->tape[i].f);
+        p->tape[i].f = NULL;
     }
     p->base = dest;
     p->runs = written;
@@ -638,7 +712,7 @@ db_status_t db_sort_read(db_stmt_t *s)
     db_status_t status;
     p = s->spill;
     if (p->exhausted) return DB_DONE;
-    status = read_row(s, p->tape[p->base], s->candidate, &s->batch_text);
+    status = read_row(s, &p->tape[p->base], s->candidate, &s->batch_text);
     if (status == DB_DONE) p->exhausted = 1;
     return status;
 }

@@ -210,7 +210,13 @@ place or file fails as a damaged page does; such a page reads as bytes
 that no page format accepts, the log ends there as it does at a torn
 page, and `pg_stat_database.checksum_failures` counts it. The buffer
 pool's heap file is sealed the same way under a key that exists only in
-memory and dies with the file.
+memory and dies with the file. Temporary files are sealed too, under the
+store's key with ChaCha20 alone: each tape of a sort that spills under a
+nonce of its own, and a paged writer's private transaction file in runs,
+each under its own: a write below the furthest offset written (after a
+savepoint's rollback, or a failed write) starts a new run, so that no
+nonce ever seals two texts and no byte before the rollback is written
+again.
 
 - **A new key** (`db_rekey`, `rekey()`, `--new-key-file`) seals the same
   store key under the new passphrase and replaces `dsadb.keys` at once (a
@@ -225,11 +231,10 @@ memory and dies with the file.
   a new random key. A replica made from a server's base backup (`--replica-of`)
   is sealed under its own `--key-file`, or plain without one.
 - **What stays in the clear**: what leaves the store by request
-  (`--save` snapshots, dumps, `COPY TO`), the change stream between servers
-  (use TLS) and its `--archive`, sorts and hashes spilled to temporary
-  files, and a paged writer's private transaction file. The names of the
-  files, their sizes, and when pages change are visible too, and replacing
-  a whole file, or every file, with an earlier copy of it is not detected.
+  (`--save` snapshots, dumps, `COPY TO`), and the change stream between
+  servers (use TLS) and its `--archive`. The names of the files, their
+  sizes, and when pages change are visible too, and replacing a whole
+  file, or every file, with an earlier copy of it is not detected.
 - **Cost.** `bench/encryption.py` here (medians of three rounds): a
   durable one-row commit took 74 µs against 49 plain, loading 200,000 rows
   in one statement 0.34 s against 0.26, reopening the store 0.08 s against
@@ -242,7 +247,10 @@ memory and dies with the file.
   (a sealed page's buffer and the keys);
   `tests/wal_crash.c` crashes, tears and replays the log through sealed
   pages; `tests/encryption.py` checks the cipher against RFC 8439 and the
-  cryptography package, and changes, swaps and tears pages on disk.
+  cryptography package, changes, swaps and tears pages on disk, and reads
+  the temporary files of sorts and paged transactions through `/proc` while
+  they live: a plain store's hold its rows, an encrypted store's none; and
+  `tests/sort_io.c` fails each stdio call of sealed sort tapes in turn.
 
 ## Dumps
 
