@@ -61,8 +61,10 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
 
 ## Scope
 
-- Ordinary indexed base tables with one explicit integer primary key or no
-  primary key. Reads can also access other recovered tables.
+- Ordinary indexed base tables with one explicit INTEGER primary key or no
+  primary key. Reads can also access other recovered tables. The indexed
+  store keeps 32-bit keys, so a BIGINT (or other) primary key is written by
+  a resident writer; the paged writer says so (55000).
 - Single-target INSERT, UPDATE and DELETE, including prepared parameters,
   multi-row VALUES, RETURNING, CHECK, NOT NULL, ordinary defaults and
   ON CONFLICT DO NOTHING or [DO UPDATE](#conditional-upserts).

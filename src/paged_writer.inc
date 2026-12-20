@@ -512,6 +512,10 @@ db_status_t db_paged_validate(db_stmt_t *s)
     if (!db_paged_allowed(s)) return db_fail(s->db, DB_STATE, 0, "statement requires a resident writer");
     if (s->kind != ST_INSERT && s->kind != ST_UPDATE && s->kind != ST_DELETE) return DB_OK;
     t = s->table;
+    if (t && t->primary != DB_NONE && ((db_column_t *)ds_vec_at(&t->columns, t->primary))->type != DB_INTEGER)
+        /* The indexed store keeps 32-bit keys (snapshot.c indexed_table). */
+        return db_fail(s->db, DB_STATE, 0,
+                       "paged writes need an INTEGER primary key or none; write this table with a resident writer");
     if (!db_disk_indexed(t) || t->identity || t->sequence || t->view_text || t->period_name ||
         db_versioned(t, NULL, NULL) || !paged_secondary_write(s, t) ||
         ds_vec_size(&t->foreign_keys) || s->triggers || s->portion_name ||

@@ -279,6 +279,26 @@ def guards(root):
     cli(path, "SELECT 1", "--paged", "--paged-write", fail=True)
     cli(path, "CREATE TABLE child(v INT REFERENCES t(k)); VACUUM (INDEXED)")
     cli(path, "SELECT 1", "--paged-write", fail=True)
+    # The indexed store keeps 32-bit keys: a BIGINT key is a resident
+    # writer's, and the paged writer says so; reads and other tables work.
+    wide = root / "wide"
+    db = dsadb.connect(live=str(wide))
+    db.execute("CREATE TABLE w(k BIGINT PRIMARY KEY, v INT)")
+    db.execute("CREATE TABLE n(k INT PRIMARY KEY, v INT)")
+    db.execute("INSERT INTO w VALUES(3, 0), (9007199254740993, 1)")
+    db.execute("INSERT INTO n VALUES(3, 0)")
+    db.vacuum_indexed()
+    db.close()
+    db = dsadb.connect(live=str(wide), paged_write=True)
+    try:
+        db.execute("UPDATE w SET v = 2 WHERE k = 3")
+        raise AssertionError("a paged write on a BIGINT key")
+    except dsadb.Error as e:
+        assert e.sqlstate == "55000" and "INTEGER primary key" in str(e), (e.sqlstate, str(e))
+    db.execute("UPDATE n SET v = 2 WHERE k = 3")
+    assert sorted(db.execute("SELECT k, v FROM w")) == [(3, 0), (9007199254740993, 1)]
+    assert db.execute("SELECT v FROM n") == [(2,)]
+    db.close()
 
 
 with tempfile.TemporaryDirectory() as work:
