@@ -1101,7 +1101,8 @@ int db_txn_concurrent(const db_stmt_t *stmt)
     switch (stmt->kind) {
     case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_MERGE:
     case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
-    case ST_SET_TRANSACTION: case ST_PREPARE: case ST_DEALLOCATE: case ST_SET_ZONE: case ST_DECLARE_CURSOR:
+    case ST_SET_TRANSACTION: case ST_PREPARE: case ST_DEALLOCATE: case ST_DISCARD: case ST_SET_ZONE:
+    case ST_DECLARE_CURSOR:
     case ST_OPEN_CURSOR: case ST_CLOSE_CURSOR: case ST_MOVE_CURSOR: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA:
     case ST_MAINTENANCE: case ST_COPY_OUT:
         return 1;

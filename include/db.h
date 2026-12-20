@@ -473,6 +473,19 @@ void db_set_activity_source(db_t *db, db_activity_fn source, void *user);
  * for a server to carry out: 1 with the pid (*terminate: end the
  * connection), 0 when none is left. */
 int db_next_signal(db_t *db, long *pid, int *terminate);
+/* pg_prepared_statements' rows of the protocol's prepared statements: a
+ * server's running connection's, named ones, given by source one at a
+ * time as db_activity_fn's are. The arrays are type oids, the source's
+ * until its next call; prepared_at is seconds since 1970. */
+typedef struct db_statement_info {
+    const char *name, *text;
+    double prepared_at;
+    size_t params, results;
+    const unsigned long *param_oids, *result_oids;
+    unsigned long executions;
+} db_statement_info_t;
+typedef int (*db_statement_fn)(void *user, size_t index, db_statement_info_t *out);
+void db_set_statement_source(db_t *db, db_statement_fn source, void *user);
 /* log_min_duration_statement for the running session: milliseconds, -1 off. */
 long db_log_min_duration(db_t *db);
 /* log_statement for the running session: 0 none, 1 ddl, 2 mod, 3 all. */

@@ -494,6 +494,8 @@ typedef struct statement {
     int notify;                     /* LISTEN, UNLISTEN, NOTIFY or ALTER SYSTEM: the server's own. */
     char words[3][32];              /* Its first words, lower case (pgtext_first_words). */
     int end_kind;                   /* A plain COMMIT 'C' or ROLLBACK 'R' (plain_end), or 0. */
+    double prepared_at;             /* When Parse made it (pg_prepared_statements). */
+    unsigned long executions;       /* Executes started. */
     /* Its last RowDescription, sent again while the engine's statement,
      * the result formats and the columns' types (which follow the bound
      * parameters') are those it was made for: a Describe costs a copy. */
@@ -742,6 +744,8 @@ typedef struct server {
     pthread_cond_t io_go, io_done;
     client_t **io_jobs;
     size_t io_capacity;
+    unsigned long *type_oids;       /* statement_of's types, until its next call. */
+    size_t type_capacity;
 } server_t;
 
 /* The rounds visit the connection: input or a reply came for it, a signal,
@@ -2287,6 +2291,47 @@ static int cancel_backend(server_t *s, long pid, unsigned long key, int check_ke
 
 static void accept_client(server_t *s, int listener, int local);
 
+/* pg_prepared_statements' protocol rows: the running connection's named
+ * statements, their parameters' and columns' types. */
+static int statement_of(void *user, size_t index, db_statement_info_t *out)
+{
+    server_t *s;
+    statement_t *st;
+    size_t k, params, columns;
+    s = (server_t *)user;
+    if (!s->running) return 0;
+    for (st = s->running->statements, k = 0; st; st = st->next) {
+        if (!st->name[0]) continue;
+        if (k++ == index) break;
+    }
+    if (!st) return 0;
+    params = st->params > 0 ? (size_t)st->params : 0;
+    columns = st->stmt && !st->notify ? db_column_count(st->stmt) : 0;
+    if (params + columns > s->type_capacity) {
+        unsigned long *grown;
+        grown = (unsigned long *)realloc(s->type_oids, (params + columns) * sizeof(*grown));
+        if (!grown) return 0;
+        s->type_oids = grown;
+        s->type_capacity = params + columns;
+    }
+    memset(out, 0, sizeof(*out));
+    out->name = st->name;
+    out->text = st->text;
+    out->prepared_at = st->prepared_at;
+    out->executions = st->executions;
+    for (k = 0; k < params; k++) s->type_oids[k] = wanted_oid(st, (int)k + 1);
+    for (k = 0; k < columns; k++) {
+        int size;
+        long typmod;
+        s->type_oids[params + k] = describe_column(st->stmt, k, &size, &typmod);
+    }
+    out->params = params;
+    out->results = columns;
+    out->param_oids = s->type_oids;
+    out->result_oids = s->type_oids + params;
+    return 1;
+}
+
 /* The progress handler, every so many steps of a running statement: new
  * connections are taken, and a CancelRequest on one stops the statement
  * if it is the one it names. Other startup messages wait for the loop. */
@@ -2764,6 +2809,91 @@ static void drop_statement(server_t *s, client_t *c, const char *name)
         }
 }
 
+/* DEALLOCATE [PREPARE] name, or ALL: 1 with the name (as an identifier
+ * reads: folded unless quoted), 2 for ALL, 0 for other text. */
+static int deallocate_target(const char *sql, char *name, size_t room)
+{
+    size_t n, i, k;
+    char word[32];
+    n = strlen(sql);
+    i = pgtext_skip_space(sql, n, 0);
+    i = pgtext_word_at(sql, n, i, word);
+    if (strcmp(word, "deallocate")) return 0;
+    i = pgtext_skip_space(sql, n, i);
+    k = pgtext_word_at(sql, n, i, word);
+    if (!strcmp(word, "prepare")) {
+        i = pgtext_skip_space(sql, n, k);
+        k = pgtext_word_at(sql, n, i, word);
+    }
+    if (!strcmp(word, "all") && (k >= n || sql[k] == ';' || sql[k] == ' ' || sql[k] == '\t' || sql[k] == '\n'))
+        return 2;
+    k = 0;
+    if (i < n && sql[i] == '"') {
+        for (i++; i < n && k + 1 < room; i++) {
+            if (sql[i] == '"' && i + 1 < n && sql[i + 1] == '"') i++;
+            else if (sql[i] == '"') break;
+            name[k++] = sql[i];
+        }
+        if (i >= n) return 0;
+    } else
+        for (; i < n && k + 1 < room && ((sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z') ||
+                                          (sql[i] >= '0' && sql[i] <= '9') || sql[i] == '_' || sql[i] == '$'); i++)
+            name[k++] = (char)(sql[i] >= 'A' && sql[i] <= 'Z' ? sql[i] + 32 : sql[i]);
+    name[k] = '\0';
+    return k > 0;
+}
+
+/* PostgreSQL's DEALLOCATE drops the protocol's prepared statements too
+ * (they share PREPARE's names): one of this connection's, named, is
+ * dropped here, without the engine; 1 when it was. The statement running
+ * (self) stays. */
+static int deallocate_protocol(server_t *s, client_t *c, const char *sql, const statement_t *self)
+{
+    char name[128];
+    statement_t *st;
+    if (deallocate_target(sql, name, sizeof(name)) != 1) return 0;
+    st = find_statement(c, name);
+    if (!st || st == self) return 0;
+    drop_statement(s, c, name);
+    command_complete(c, "DEALLOCATE");
+    return 1;
+}
+
+/* After DEALLOCATE ALL and DISCARD ALL: the connection's named protocol
+ * statements go too, the unnamed one and the one running (self) staying,
+ * as PostgreSQL's; DISCARD ALL also closes its portals but the one running
+ * (current) and listens on no channel. */
+static void forget_protocol(server_t *s, client_t *c, char words[3][32], const statement_t *self,
+                            const portal_t *current)
+{
+    statement_t **at, *st;
+    int discard;
+    discard = !strcmp(words[0], "discard") && !strcmp(words[1], "all");
+    if (!discard && !(!strcmp(words[0], "deallocate") &&
+                      (!strcmp(words[1], "all") || (!strcmp(words[1], "prepare") && !strcmp(words[2], "all")))))
+        return;
+    for (at = &c->statements; *at; ) {
+        st = *at;
+        if (st->name[0] && st != self && !(current && current->source == st)) {
+            *at = st->next;
+            drop_portals_of(c, st);
+            free_statement(s, st);
+        } else at = &st->next;
+    }
+    if (!discard) return;
+    {
+        portal_t **pa, *p;
+        for (pa = &c->portals; *pa; ) {
+            p = *pa;
+            if (p != current) {
+                *pa = p->next;
+                close_portal(p);
+            } else pa = &p->next;
+        }
+    }
+    while (c->channel_count) free(c->channels[--c->channel_count]);
+}
+
 /* PostgreSQL's DECLARE opens its cursor; the engine's waits for OPEN,
  * which follows a DECLARE here. */
 static void open_declared(server_t *s, const char *sql)
@@ -3053,6 +3183,10 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
         server_statement(s, c, sql);
         return 1;
     }
+    if (!strcmp(words[0], "deallocate") && deallocate_protocol(s, c, sql, NULL)) {
+        settle_owner(s, c);
+        return 1;
+    }
     if (ends_no_block(s, c, sql)) {
         settle_owner(s, c);
         return 1;
@@ -3154,6 +3288,7 @@ again:
     complete_tag(c, stmt, sql, rows);
     if (shaped) db_reset(stmt);
     else db_finalize(stmt);
+    forget_protocol(s, c, words, NULL, NULL);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
         c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
@@ -3322,7 +3457,13 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
     st = (statement_t *)calloc(1, sizeof(*st));
     if (!st) goto memory;
     st->name = copy_text(name, strlen(name));
-    st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
+    /* $n in PREPARE's statement, or in a routine's body, are theirs, not
+     * the protocol's parameters: that text goes as a simple query's does. */
+    if (!strcmp(words[0], "prepare") ||
+        (!strcmp(words[0], "create") && (!strcmp(words[1], "function") || !strcmp(words[1], "procedure") ||
+                                         (!strcmp(words[1], "or") && !strcmp(words[2], "replace")))))
+        st->sql = copy_text(query, end);
+    else st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
     st->text = copy_text(query, end);
     if (!st->name || !st->sql || !st->text) { free_statement(s, st); goto memory; }
     if (count > st->params) st->params = count;
@@ -3334,6 +3475,7 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
     st->notify = is_server_command(words);
     pgtext_first_words(st->sql, strlen(st->sql), st->words);
     st->end_kind = plain_end(st->sql);
+    st->prepared_at = now_seconds();
     if (!st->notify && pgtext_skip_space(st->sql, strlen(st->sql), 0) != strlen(st->sql) && !prepare_statement(s, c, st)) {
         free_statement(s, st);
         c->skipping = 1;
@@ -3811,6 +3953,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     }
     sql = p->source->sql;
     if (!p->started && p->source->text) activity_start(s, c, 'E', p->source->text, strlen(p->source->text));
+    if (!p->started) p->source->executions++;
     if (c->cancel_pending) {
         c->cancel_pending = 0;
         send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
@@ -3839,6 +3982,11 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         return;
     }
     if (!p->started && ends_no_block_as(s, c, p->source->end_kind)) {
+        p->done = 1;
+        settle_owner(s, c);
+        return;
+    }
+    if (!p->started && !strcmp(words[0], "deallocate") && deallocate_protocol(s, c, sql, p->source)) {
         p->done = 1;
         settle_owner(s, c);
         return;
@@ -3908,6 +4056,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     p->suspended = 0;
     if (!p->own) p->source->busy = 0;
     complete_tag_of(c, p->stmt, p->source, p->rows);
+    forget_protocol(s, c, words, p->source, p);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
         c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
@@ -7509,6 +7658,7 @@ static void server_stop_setup(server_t *s)
     db_set_replication_source(s->db, NULL, NULL);
     db_set_report_source(s->db, NULL, NULL);
     db_set_activity_source(s->db, NULL, NULL);
+    db_set_statement_source(s->db, NULL, NULL);
     db_set_progress_handler(s->db, 0, NULL, NULL);
     for (k = 0; k < s->listener_count; k++) close(s->listeners[k]);
     if (s->socket_path[0]) (void)unlink(s->socket_path);
@@ -7602,6 +7752,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     db_set_group_commit(db, 1);
     db_set_concurrent_builds(db, 1);
     db_set_activity_source(db, activity_of, &server);
+    db_set_statement_source(db, statement_of, &server);
     /* Every 16384 steps of a statement: a CancelRequest stops it. */
     db_set_progress_handler(db, 16384, server_progress, &server);
     /* Replication and archiving: the change stream's records into the
@@ -8139,6 +8290,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         free_client(&server, c);
     }
     free(server.io_jobs);
+    free(server.type_oids);
     while (server.subscribers) {
         subscriber_t *w;
         w = server.subscribers;
@@ -8150,6 +8302,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     (void)db_sync(db);
     db_set_group_commit(db, 0);
     db_set_activity_source(db, NULL, NULL);
+    db_set_statement_source(db, NULL, NULL);
     db_set_progress_handler(db, 0, NULL, NULL);
     if (server.random_fd >= 0) close(server.random_fd);
     upstream_close(server.upstream);

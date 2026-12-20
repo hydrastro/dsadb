@@ -979,6 +979,11 @@ static const db_info_field_t pg_replication_slots_fields[] = {
 static const db_info_field_t pg_prepared_xacts_fields[] = {
     {"transaction", L}, {"gid", T}, {"prepared", Z}, {"owner", T}, {"database", T}
 };
+/* PostgreSQL's regtype[] columns are text[] of the same names. */
+static const db_info_field_t pg_prepared_statements_fields[] = {
+    {"name", T}, {"statement", T}, {"prepare_time", Z}, {"parameter_types", DB_ARRAY + DB_TEXT},
+    {"result_types", DB_ARRAY + DB_TEXT}, {"from_sql", B}, {"generic_plans", L}, {"custom_plans", L}
+};
 static const db_info_field_t pg_publication_tables_fields[] = {
     {"pubname", T}, {"schemaname", T}, {"tablename", T}
 };
@@ -1046,6 +1051,7 @@ static const struct {
     R("pg_statio_all_indexes", INFO_PG_STATIO_INDEXES, pg_statio_indexes_fields),
     R("pg_replication_slots", INFO_PG_REPLICATION_SLOTS, pg_replication_slots_fields),
     R("pg_prepared_xacts", INFO_PG_PREPARED_XACTS, pg_prepared_xacts_fields),
+    R("pg_prepared_statements", INFO_PG_PREPARED_STATEMENTS, pg_prepared_statements_fields),
     R("pg_stat_user_functions", INFO_PG_STAT_USER_FUNCTIONS, pg_stat_user_functions_fields),
     R("dsadb_wal_files", INFO_PG_LS_WALDIR, pg_ls_waldir_fields),
     R("pg_publication_tables", INFO_PG_PUBLICATION_TABLES, pg_publication_tables_fields),
@@ -2400,6 +2406,89 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
     }
 }
 
+/* The type names of oids as a text[] (format_type's), owned: the caller
+ * frees it. */
+static db_status_t type_names(db_t *db, const unsigned long *oids, size_t count, db_value_t *out)
+{
+    db_value_t *elements;
+    char *names;
+    size_t i;
+    db_status_t status;
+    elements = (db_value_t *)db_alloc(db, (count + 1) * sizeof(*elements));
+    names = (char *)db_alloc(db, (count + 1) * 128);
+    if (!elements || !names) {
+        db_free(db, elements);
+        db_free(db, names);
+        return db_alloc_error(db);
+    }
+    for (i = 0; i < count; i++) {
+        format_type(db, (long)oids[i], -1, names + i * 128);
+        elements[i] = text(names + i * 128);
+    }
+    status = db_collection_pack(db, NULL, DB_ARRAY + DB_TEXT, elements, count, out);
+    db_free(db, elements);
+    db_free(db, names);
+    return status;
+}
+
+/* pg_prepared_statements: the session's PREPAREd statements (from_sql),
+ * then a server connection's own from the protocol's Parse, named ones
+ * (db_set_statement_source). A PREPARE's types are left NULL: its text
+ * is prepared when EXECUTE runs it. A statement without columns has NULL
+ * result_types. */
+static db_status_t prepared_statement_rows(db_t *db, db_table_t *view)
+{
+    db_value_t v[8];
+    db_statement_info_t s;
+    db_status_t status;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&db->prepared); i++) {
+        const db_prepared_t *p;
+        char *statement;
+        size_t n;
+        p = (const db_prepared_t *)ds_vec_at(&db->prepared, i);
+        n = strlen(p->name) + strlen(p->text) + 16;
+        statement = (char *)db_alloc(db, n);
+        if (!statement) return db_alloc_error(db);
+        sprintf(statement, "PREPARE %s AS %s", p->name, p->text);
+        nulls(v, 8);
+        v[0] = text(p->name);
+        v[1] = text(statement);
+        v[2] = stamp(p->prepared_at);
+        v[5] = boolean(1);
+        v[6] = counter(0);
+        v[7] = counter(0);
+        status = db_info_append(db, view, v);
+        db_free(db, statement);
+        if (status != DB_OK) return status;
+    }
+    for (i = 0; db->statement_source && db->statement_source(db->statement_user, i, &s); i++) {
+        db_value_t params, results;
+        nulls(v, 8);
+        db_value_clear(&params);
+        db_value_clear(&results);
+        status = type_names(db, s.param_oids, s.params, &params);
+        /* No columns (no RowDescription): NULL, as PostgreSQL's. */
+        if (status == DB_OK && s.results) status = type_names(db, s.result_oids, s.results, &results);
+        if (status == DB_OK) {
+            v[0] = text(s.name);
+            v[1] = text(s.text);
+            v[2] = stamp(s.prepared_at);
+            v[3] = params;
+            v[4] = results;
+            v[5] = boolean(0);
+            /* One plan, kept: every run uses it. */
+            v[6] = counter((double)s.executions);
+            v[7] = counter(0);
+            status = db_info_append(db, view, v);
+        }
+        if (params.type != DB_NULL) db_free(db, (void *)params.u.basic.text.data);
+        if (results.type != DB_NULL) db_free(db, (void *)results.u.basic.text.data);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
 {
     db_value_t v[33];
@@ -2468,6 +2557,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return db_info_append(db, view, cells);
     }
     case INFO_PG_REPLICATION_SLOTS: return slot_rows(db, view);
+    case INFO_PG_PREPARED_STATEMENTS: return prepared_statement_rows(db, view);
     case INFO_PG_STAT_DATABASE: case INFO_PG_STAT_DATABASE_CONFLICTS: case INFO_PG_STAT_BGWRITER:
     case INFO_PG_STAT_WAL: case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_TABLES: case INFO_PG_STATIO_INDEXES:
     case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
@@ -3604,6 +3694,13 @@ db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
         sprintf(message, "relation \"%.80s\" does not exist", name);
         return db_fail_state(db, "42P01", DB_NOT_FOUND, 0, message);
     }
+}
+
+void db_set_statement_source(db_t *db, db_statement_fn source, void *user)
+{
+    if (!db) return;
+    db->statement_source = source;
+    db->statement_user = user;
 }
 
 void db_set_activity_source(db_t *db, db_activity_fn source, void *user)

@@ -299,6 +299,7 @@ db_status_t db_control(db_stmt_t *stmt)
     if (stmt->kind == ST_VACUUM) return stmt->vacuum_indexed ? db_vacuum_indexed(db) : db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
+    if (stmt->kind == ST_DISCARD) return db_discard_statement(stmt);
     if (stmt->kind == ST_PREPARE_TRANSACTION) return db_prepare_transaction(stmt);
     if (stmt->kind == ST_LOGICAL) return db_logical_command(stmt);
     if (stmt->kind == ST_COMMIT_PREPARED || stmt->kind == ST_ROLLBACK_PREPARED)

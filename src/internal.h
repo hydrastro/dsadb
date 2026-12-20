@@ -515,6 +515,7 @@ typedef enum db_info_kind {
     INFO_PG_STAT_DATABASE, INFO_PG_STAT_DATABASE_CONFLICTS, INFO_PG_STAT_BGWRITER, INFO_PG_STAT_WAL,
     INFO_PG_STAT_INDEXES, INFO_PG_STATIO_TABLES, INFO_PG_STATIO_INDEXES, INFO_PG_REPLICATION_SLOTS,
     INFO_PG_PREPARED_XACTS, INFO_PG_STAT_USER_FUNCTIONS, INFO_PG_STAT_SYS_TABLES, INFO_PG_LS_WALDIR,
+    INFO_PG_PREPARED_STATEMENTS,
     INFO_PG_PUBLICATION_TABLES, INFO_PG_SUBSCRIPTION,
     INFO_DSADB_BUFFER_POOL, INFO_DSADB_STORAGE, INFO_DSADB_ENGINES,
     INFO_DSADB_CUBES,              /* The cubes MDX reads (cube.c). */
@@ -1817,7 +1818,8 @@ typedef enum db_kind {
     ST_PROPERTY_GRAPH,             /* CREATE or DROP PROPERTY GRAPH (graph_catalog.c). */
     ST_TABLE_STORAGE,              /* ALTER TABLE ... SET/RESET (storage), SET ACCESS METHOD (storage_policy.c). */
     ST_CUBE,                       /* CREATE or DROP CUBE (cube.c). */
-    ST_MDX                         /* An MDX query (mdx.c): its rows a result set made as it runs. */
+    ST_MDX,                        /* An MDX query (mdx.c): its rows a result set made as it runs. */
+    ST_DISCARD                     /* DISCARD ALL, PLANS, SEQUENCES, TEMP: prepare_name names which. */
 } db_kind_t;
 
 /* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
@@ -1887,6 +1889,7 @@ typedef struct db_prepared {
     char *name;
     char *text;
     unsigned long serial;
+    double prepared_at;             /* When PREPARE ran (pg_prepared_statements). */
 } db_prepared_t;
 
 typedef struct db_edit {
@@ -2099,6 +2102,10 @@ struct db {
     db_activity_fn activity;
     void *activity_user;
     ds_vec_t signals;
+    /* pg_prepared_statements' protocol rows, from a server
+     * (db_set_statement_source). */
+    db_statement_fn statement_source;
+    void *statement_user;
     int signals_ready;
     /* The change stream (stream.c): segments in the store's history, the
      * bytes of the one being written (tee), records written and not yet
@@ -3536,6 +3543,7 @@ void db_close_cursors(db_t *db, int commit);
 void db_destroy_cursors(db_t *db);
 db_status_t db_prepared_statement(db_stmt_t *stmt);
 db_status_t db_return_row(db_stmt_t *s, const db_value_t *row);
+db_status_t db_discard_statement(db_stmt_t *stmt);
 void db_clear_returned(db_stmt_t *s);
 db_status_t db_buffer_batch(db_stmt_t *s, const db_batch_t *batch);
 db_status_t db_check_final(db_stmt_t *s, size_t offset);

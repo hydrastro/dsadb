@@ -5978,6 +5978,7 @@ db_status_t db_compile(db_stmt_t *s)
         if (s->kind == ST_SET_CONSTRAINTS) s->plan = "SET CONSTRAINTS";
         if (s->kind == ST_PREPARE) s->plan = "PREPARE";
         if (s->kind == ST_DEALLOCATE) s->plan = "DEALLOCATE";
+        if (s->kind == ST_DISCARD) s->plan = "DISCARD";
         if (s->kind == ST_SET_ZONE) s->plan = "SET TIME ZONE";
         if (s->kind == ST_SET_AUTHORIZATION) s->plan = "SET AUTHORIZATION";
         if (s->kind == ST_SET_SCHEMA) s->plan = "SET SCHEMA";

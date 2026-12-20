@@ -907,6 +907,81 @@ static db_prepared_t *find_prepared(db_t *db, const char *name, size_t *at)
  * any statement of that name; DEALLOCATE forgets one name or all. */
 static int has_dollar_parameters(const char *t);
 
+/* Text run to its end, its rows read and dropped. */
+static db_status_t run_to_end(db_t *db, const char *sql)
+{
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db_status_t status;
+    status = db_prepare(db, sql, &s);
+    if (status != DB_OK) return status;
+    status = db_execute(s);
+    while (status == DB_OK && db_column_count(s)) {
+        status = db_next(s, &batch);
+        if (status == DB_ROW) status = DB_OK;
+        else if (status == DB_DONE) break;
+    }
+    db_finalize(s);
+    return status == DB_DONE ? DB_OK : status;
+}
+
+/* PostgreSQL's DISCARD: what the session set up goes. ALL, outside a
+ * transaction block only, closes its cursors, resets its settings and its
+ * authorization, forgets its PREPAREd statements and lets go of its
+ * advisory locks, then does TEMP; TEMP drops its temporary tables. PLANS
+ * and SEQUENCES have nothing to forget: statements here prepare again
+ * when the catalog changes under them, and currval is the database's. A
+ * server forgets the protocol's prepared statements too. */
+db_status_t db_discard_statement(db_stmt_t *stmt)
+{
+    db_t *db;
+    db_status_t status;
+    int all;
+    db = stmt->db;
+    all = !strcmp(stmt->prepare_name, "all");
+    if (all) {
+        if (db->transaction)
+            return db_fail_state(db, "25001", DB_STATE, 0, "DISCARD ALL cannot run inside a transaction block");
+        if (db->dynamic_depth >= 8) return db_fail(db, DB_LIMIT, 0, "dynamic statements nested too deeply");
+        db->dynamic_depth++;
+        status = run_to_end(db, "CLOSE ALL");
+        if (status == DB_OK) status = run_to_end(db, "RESET ALL");
+        if (status == DB_OK) status = run_to_end(db, "SET SESSION AUTHORIZATION DEFAULT");
+        if (status == DB_OK) status = run_to_end(db, "DEALLOCATE ALL");
+        if (status == DB_OK) status = run_to_end(db, "SELECT pg_advisory_unlock_all()");
+        db->dynamic_depth--;
+        if (status != DB_OK) return status;
+    }
+    if (!all && strcmp(stmt->prepare_name, "temp")) return DB_OK;
+    if (db->temp_id) {
+        db_drop_temporary(db, db->temp_id);
+        return DB_OK;
+    }
+    /* Without sessions, the temporary tables are the catalog's own: each
+     * dropped by name. */
+    for (;;) {
+        char sql[600], *at;
+        size_t cursor;
+        const void *key;
+        void *value;
+        db_table_t *t;
+        cursor = 0;
+        t = NULL;
+        while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+            t = *(db_table_t **)value;
+            if (t->temporary && !t->detached && strlen(t->name) < 250) break;
+            t = NULL;
+        }
+        if (!t) return DB_OK;
+        at = sql + sprintf(sql, "DROP TABLE ");
+        (void)quoted(at, t->name);
+        db->dynamic_depth++;
+        status = run_to_end(db, sql);
+        db->dynamic_depth--;
+        if (status != DB_OK) return status;
+    }
+}
+
 db_status_t db_prepared_statement(db_stmt_t *stmt)
 {
     db_t *db;
@@ -944,6 +1019,7 @@ db_status_t db_prepared_statement(db_stmt_t *stmt)
     fresh.name = db_copy(db, stmt->prepare_name, strlen(stmt->prepare_name));
     fresh.text = db_copy(db, stmt->prepare_text, strlen(stmt->prepare_text));
     fresh.serial = ++db->prepared_serial;
+    fresh.prepared_at = db_wall_seconds();
     entry = find_prepared(db, stmt->prepare_name, NULL);
     if (!fresh.name || !fresh.text || (!entry && ds_vec_push(&db->prepared, &fresh) != DS_OK)) {
         db_free(db, fresh.name);
@@ -1207,7 +1283,8 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
         status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
     if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         !(db->paged_layout_rules && stmt->kind == ST_UPDATE) &&
-        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_SET_ZONE &&
+        stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_DISCARD &&
+        stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&
         stmt->kind != ST_SET_AUTHORIZATION && stmt->kind != ST_SET_TRANSACTION && stmt->kind != ST_SET_SCHEMA &&
         stmt->kind != ST_CALL)
@@ -1451,7 +1528,10 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_CALL: return "CALL";
     case ST_LOCK: return "LOCK TABLE";
     case ST_PREPARE: return "PREPARE";
-    case ST_DEALLOCATE: return "DEALLOCATE";
+    case ST_DEALLOCATE: return stmt->prepare_name ? "DEALLOCATE" : "DEALLOCATE ALL";
+    case ST_DISCARD:
+        return !strcmp(stmt->prepare_name, "all") ? "DISCARD ALL" : !strcmp(stmt->prepare_name, "plans") ?
+               "DISCARD PLANS" : !strcmp(stmt->prepare_name, "sequences") ? "DISCARD SEQUENCES" : "DISCARD TEMP";
     case ST_DECLARE_CURSOR: return "DECLARE CURSOR";
     case ST_CLOSE_CURSOR: return "CLOSE CURSOR";
     case ST_COMMENT: return "COMMENT";
@@ -9494,6 +9574,7 @@ static const char *standby_refuses(db_stmt_t *stmt)
     case ST_SELECT: return stmt->lock_mode ? "SELECT FOR UPDATE" : NULL;
     case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
     case ST_SET_TRANSACTION: case ST_SET_CONSTRAINTS: case ST_PREPARE: case ST_DEALLOCATE: case ST_SET_ZONE:
+    case ST_DISCARD:
     case ST_DECLARE_CURSOR: case ST_OPEN_CURSOR: case ST_CLOSE_CURSOR: case ST_MOVE_CURSOR:
     case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: case ST_CALL: case ST_LOCK: case ST_MAINTENANCE:
     case ST_COPY_OUT: case ST_CHECKPOINT:

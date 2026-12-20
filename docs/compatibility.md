@@ -428,6 +428,25 @@ keeps, its own features included.
   (psycopg's named cursors): a `DECLARE` opens its cursor as
   PostgreSQL's does, a cursor's columns are described like a portal's,
   and its query takes `$n` parameters.
+- Prepared statements as PostgreSQL keeps them. The protocol's prepared
+  statements (a driver's Parse) share PREPARE's names: `DEALLOCATE name`
+  drops one (psycopg does when its cache of prepared statements is full)
+  and `DEALLOCATE ALL` drops them all, the unnamed one and the one
+  running staying. `$n` in `PREPARE`'s statement and in a routine's body
+  are theirs, not the protocol's parameters, whichever protocol sends
+  them. `pg_prepared_statements` lists both kinds: name, statement,
+  prepare time, the parameters' and the columns' types (NULL for a
+  `PREPARE`'s, whose text is prepared when `EXECUTE` gives it values, and
+  for a statement without columns), `from_sql`, and the runs of the one
+  plan a statement keeps as `generic_plans`.
+- `DISCARD ALL` (what a connection pooler sends between clients), outside
+  a transaction block: closes the cursors, resets the settings and the
+  session authorization, deallocates the prepared statements (the
+  protocol's too), lets go of the session's advisory locks, listens on no
+  channel and drops the temporary tables. `DISCARD TEMP` drops the
+  temporary tables; `DISCARD PLANS` and `DISCARD SEQUENCES` have nothing
+  to forget here (statements prepare again when the catalog changes under
+  them, and `currval` is the database's, not a session's).
 
 ## Cassandra's drivers
 

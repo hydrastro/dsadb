@@ -247,6 +247,78 @@ def prepared_again(psycopg, server):
     b.close()
 
 
+def prepared_statements(psycopg, server):
+    """PREPARE, DEALLOCATE and DISCARD as PostgreSQL's: the protocol's
+    statements (Parse) share PREPARE's names, so DEALLOCATE name drops one
+    (psycopg's cache does when it is full) and DEALLOCATE ALL and DISCARD
+    ALL drop them all; $n in PREPARE's statement or a routine's body are
+    theirs, not the protocol's; pg_prepared_statements lists both kinds."""
+    a = psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=0)
+    a.execute("CREATE TABLE ps_t (id INTEGER PRIMARY KEY, v VARCHAR(40), n NUMERIC(10,2))")
+    a.execute("INSERT INTO ps_t VALUES (1, 'one', 1.50), (2, 'two', 2.50)")
+    # $n of PREPARE and of a routine's body, sent with the extended protocol.
+    a.execute("PREPARE ps_q AS SELECT v FROM ps_t WHERE id = $1")
+    check(a.execute("EXECUTE ps_q(2)").fetchall(), [("two",)], "PREPARE's $1")
+    a.execute("CREATE FUNCTION ps_add(x INTEGER) RETURNS INTEGER LANGUAGE SQL RETURN $1 + 1")
+    check(a.execute("SELECT ps_add(41)").fetchone(), (42,), "a routine body's $1")
+    check(a.execute("SELECT v, n FROM ps_t WHERE id = %s", (1,)).fetchone(), ("one", decimal.Decimal("1.50")),
+          "a parameter")
+    rows = a.execute("SELECT name, statement, prepare_time IS NOT NULL, parameter_types::text, result_types::text, "
+                     "from_sql FROM pg_prepared_statements ORDER BY from_sql DESC, statement").fetchall()
+    check(rows[0], ("ps_q", "PREPARE ps_q AS SELECT v FROM ps_t WHERE id = $1", True, None, None, True),
+          "PREPARE's statement")
+    by_text = {r[1]: r for r in rows[1:]}
+    check(by_text["SELECT v, n FROM ps_t WHERE id = $1"][2:],
+          (True, "{smallint}", '{"character varying",numeric}', False), "a Parse's statement")
+    check(by_text["CREATE TABLE ps_t (id INTEGER PRIMARY KEY, v VARCHAR(40), n NUMERIC(10,2))"][3:],
+          ("{}", None, False), "a statement without columns")
+    check(all(r[0].startswith("_pg3_") for r in rows[1:]), True, "the protocol's names")
+    # psycopg's cache, full, DEALLOCATEs its oldest statement by name.
+    a.prepared_max = 2
+    for i in range(6):
+        check(a.execute("SELECT %s + " + str(i), (i,)).fetchone(), (2 * i,), ("a rotating cache", i))
+    # DEALLOCATE ALL: PREPARE's and the protocol's, named; its tag.
+    cur = a.execute("DEALLOCATE ALL")
+    check(cur.statusmessage, "DEALLOCATE ALL", "DEALLOCATE ALL's tag")
+    check(a.execute("SELECT count(*) FROM pg_prepared_statements WHERE name LIKE '_pg3%%' AND "
+                    "statement NOT LIKE '%%pg_prepared_statements%%'").fetchone(), (0,), "all deallocated")
+    try:
+        a.execute("EXECUTE ps_q(1)")
+        check("ran", "deallocated", "EXECUTE after DEALLOCATE ALL")
+    except psycopg.Error as e:
+        check(e.sqlstate, "26000", "PREPARE's statement deallocated")
+    # DISCARD ALL: statements, cursors, settings, channels and temporary
+    # tables go; not inside a transaction block.
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    b.execute("PREPARE ps_r AS SELECT 1")
+    b.execute("SET deadlock_policy = no_wait")
+    b.execute("CREATE TEMPORARY TABLE ps_temp (x INTEGER)")
+    b.execute("LISTEN ps_channel")
+    b.execute("BEGIN")
+    try:
+        b.execute("DISCARD ALL")
+        check("ran", "refused", "DISCARD ALL in a block")
+    except psycopg.Error as e:
+        check(e.sqlstate, "25001", "DISCARD ALL in a block")
+    b.execute("ROLLBACK")
+    check(b.execute("DISCARD ALL").statusmessage, "DISCARD ALL", "DISCARD ALL's tag")
+    check(b.execute("SHOW deadlock_policy").fetchone(), ("detect",), "settings reset")
+    check(b.execute("SELECT count(*) FROM pg_prepared_statements").fetchone(), (0,), "statements gone")
+    try:
+        b.execute("SELECT * FROM ps_temp")
+        check("ran", "dropped", "a temporary table after DISCARD ALL")
+    except psycopg.Error as e:
+        check(e.sqlstate, "42P01", "temporary tables dropped")
+    a.execute("NOTIFY ps_channel, 'after'")
+    check([n.payload for n in b.notifies(timeout=0.3)], [], "no channel listened to")
+    for what in ("PLANS", "SEQUENCES", "TEMP"):
+        check(b.execute("DISCARD " + what).statusmessage, "DISCARD " + what, ("DISCARD", what))
+    a.execute("DROP FUNCTION ps_add(INTEGER)")
+    a.execute("DROP TABLE ps_t")
+    a.close()
+    b.close()
+
+
 def types_and_parameters(psycopg, server):
     conn = psycopg.connect(server.dsn())
     cur = conn.cursor()
@@ -2864,6 +2936,7 @@ def main():
             if psycopg:
                 types_and_parameters(psycopg, server)
                 prepared_again(psycopg, server)
+                prepared_statements(psycopg, server)
                 like_escapes(psycopg, server)
                 null_order(psycopg, server, program)
                 timestamptz_reading(psycopg, server)

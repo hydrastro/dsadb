@@ -19556,6 +19556,14 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "prepare");
         s->kind = ST_DEALLOCATE;
         if (!take_keyword(p, "all")) s->prepare_name = identifier(p);
+    } else if (take_keyword(p, "discard")) {
+        /* PostgreSQL's DISCARD ALL | PLANS | SEQUENCES | TEMP[ORARY]. */
+        s->kind = ST_DISCARD;
+        if (take_keyword(p, "all")) s->prepare_name = "all";
+        else if (take_keyword(p, "plans")) s->prepare_name = "plans";
+        else if (take_keyword(p, "sequences")) s->prepare_name = "sequences";
+        else if (take_keyword(p, "temp") || take_keyword(p, "temporary")) s->prepare_name = "temp";
+        else parse_fail(p, DB_SYNTAX, "DISCARD takes ALL, PLANS, SEQUENCES or TEMP");
     }
     else parse_fail(p, DB_SYNTAX, "unknown SQL statement");
 }
