@@ -664,6 +664,31 @@ db_status_t db_store_refresh_begin(db_t *db);
 db_status_t db_store_truncate(db_t *db, unsigned long pages);
 /* A replica (hot standby): statements that would write fail (25006). */
 void db_set_standby(db_t *db, int on);
+/* An engine thread's copy of a server's database (the server's
+ * --engine-threads): an in-memory database opened from the primary's
+ * snapshot, taken at serial, that then applies the primary's change
+ * records (db_stream_apply). It answers reads only: a statement other
+ * than a SELECT, a locking read, and what only the primary can answer
+ * (sequences, set_config, advisory locks, the server's activity,
+ * statistics, sizes and log positions) fail, and the server runs that
+ * statement on the primary instead. */
+db_status_t db_reader_copy_begin(db_t *db, unsigned long serial);
+int db_is_reader_copy(const db_t *db);
+/* The running session's state that a read depends on: its settings,
+ * time zone, read-only default, text modes, user, role, schema and pid,
+ * as bytes the same build reads back. *size: the bytes it took (at most
+ * DB_SESSION_STATE_MAX); DB_LIMIT when capacity is short. */
+#define DB_SESSION_STATE_MAX 8192
+db_status_t db_session_state_save(db_t *db, unsigned char *out, size_t capacity, size_t *size);
+/* Another database's session state (an engine thread's copy takes its
+ * client's) for the running session: what differs changes, as SET, SET
+ * ROLE or SET SCHEMA would change it. Outside a transaction. */
+db_status_t db_session_state_load(db_t *db, const unsigned char *in, size_t size);
+/* The running session made temporary objects: reads that might name
+ * them stay where they are. Once made, it stays. */
+int db_session_made_temporaries(const db_t *db);
+/* The running session's next transaction would be SERIALIZABLE. */
+int db_session_serializable(const db_t *db);
 /* pg_wal_replay_pause was called (and not pg_wal_replay_resume): a
  * replica's server applies nothing until it is resumed or promoted. */
 int db_replay_paused(db_t *db);

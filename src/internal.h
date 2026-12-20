@@ -2153,6 +2153,9 @@ struct db {
     struct db_archive *archive;
     int standby, restoring, promote_requested, applying;
     int fenced;                     /* A primary without its quorum (failover): it refuses writes. */
+    /* An engine thread's copy of a server's database (reader.c): reads
+     * only, and nothing only the primary can answer. */
+    int reader_copy;
     int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
@@ -2325,6 +2328,9 @@ struct db {
      * the handle's own, whose temporary tables keep bare names), and the
      * last number a session took. */
     unsigned long temp_id, session_serial;
+    /* The running session made temporary objects (reader.c): kept with
+     * the session, never cleared. */
+    int session_temporaries;
     /* Snapshot isolation (concurrency.c): REPEATABLE READ beside other
      * sessions. Commits are counted; the open transaction's snapshot is
      * the count when it began (snapshot_on); snapshots lists the open
@@ -4017,6 +4023,11 @@ enum {
     DB_DATEPART_MILLISECOND, DB_DATEPART_MICROSECOND, DB_DATEPART_NANOSECOND, DB_DATEPART_TZOFFSET,
     DB_DATEPART_ISO_WEEK
 };
+/* An engine thread's copy refuses what only the primary can answer
+ * (reader.c): DB_STATE naming it, DB_OK elsewhere. */
+db_status_t db_reader_refuses(db_t *db, const char *what);
+int db_reader_refuses_view(int info);
+int db_reader_refuses_function(int code);
 db_status_t db_convert_styled(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
                               db_value_t *out);
 db_status_t db_format_net(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);

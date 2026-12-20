@@ -1135,6 +1135,7 @@ static char *qualified_name(parser_t *p, db_info_kind_t *info, int *qualified)
 static char *temp_key(parser_t *p, const char *name)
 {
     char schema[32];
+    p->stmt->db->session_temporaries = 1;
     if (!p->stmt->db->temp_id) {
         char *copy;
         copy = db_arena_copy(p->stmt, name, strlen(name));

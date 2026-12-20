@@ -2670,6 +2670,7 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
     if (status == DB_OK) {
         change->table->temporary = s->temporary;
         change->table->on_commit_delete = s->temporary && s->on_commit_delete;
+        if (s->temporary) s->db->session_temporaries = 1;
     }
     if (status == DB_OK && (s->primary_name || s->period_name)) {
         if (s->primary_name)
@@ -9629,6 +9630,8 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* pg_stat_database: a statement outside a block is a transaction. */
     outside = !db->transaction && !db->execute_depth;
     ended = db->stat_commits + db->stat_rollbacks;
+    if (db->reader_copy && !db->applying && (stmt->kind != ST_SELECT || stmt->lock_mode) && !stmt->explain_only)
+        return db_reader_refuses(db, "a statement that is not a plain SELECT");
     if (db->standby || db->fenced) {
         const char *what;
         what = standby_refuses(stmt);

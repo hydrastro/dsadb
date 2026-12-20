@@ -1973,6 +1973,7 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
     char pk[70], schema[64], parent_schema[64];
     db_status_t status;
     size_t i, cursor;
+    if (db->reader_copy && db_reader_refuses_view(view->info)) return db_reader_refuses(db, "this view");
     for (i = 0; i < ds_vec_size(&view->rows); i++)
         db_row_destroy(db, db_slot(view, i)->stored, ds_vec_size(&view->columns));
     ds_vec_clear(&view->rows);

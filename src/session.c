@@ -15,6 +15,7 @@ struct db_session {
     const struct db_zone *session_named;
     char *session_user, *session_role, *session_schema, *login_user;
     ds_vec_t prepared, cursors, mdx_objects;
+    int temporaries;                /* It made temporary objects (reader.c). */
     /* Its transaction, parked: its changes out of the tables. */
     int transaction, read_only, doomed;
     unsigned long txn_stamp;
@@ -103,6 +104,7 @@ static void save(db_t *db, db_session_t *s)
     s->prepared = db->prepared;
     s->cursors = db->cursors;
     s->mdx_objects = db->mdx_objects;
+    s->temporaries = db->session_temporaries;
 }
 
 /* s's state moves into the handle; s then holds none. */
@@ -123,6 +125,7 @@ static void load(db_t *db, db_session_t *s)
     db->prepared = s->prepared;
     db->cursors = s->cursors;
     db->mdx_objects = s->mdx_objects;
+    db->session_temporaries = s->temporaries;
     s->session_user = s->session_role = s->session_schema = s->login_user = NULL;
     ds_vec_init(&s->prepared, sizeof(db_prepared_t), &db->context);
     ds_vec_init(&s->cursors, sizeof(db_cursor_t *), &db->context);

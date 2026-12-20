@@ -1400,6 +1400,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         db_table_t *rel;
         db_sequence_t *seq;
+        if (db->reader_copy) return db_reader_refuses(db, "a sequence function");
         rel = ins->value.u.relation;
         seq = rel->sequence ? rel->sequence : rel->identity;
         if (op == OP_NEXTVAL) return db_sequence_next(db, rel, seq, out);
@@ -1647,6 +1648,10 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
+    if (db->reader_copy && (op == OP_SET_CONFIG || op == OP_ADVISORY ||
+                            (op == OP_PG_CATALOG && db_reader_refuses_function((int)ins->value.u.basic.integer))))
+        return db_reader_refuses(db, op == OP_SET_CONFIG ? "set_config" : op == OP_ADVISORY ? "an advisory lock" :
+                                 "this function of the server's state");
     if (op == OP_SET_CONFIG || op == OP_CURRENT_SETTING) return db_setting_function(stmt, ins, args, out);
     if (op == OP_ADVISORY) return db_advisory_call(stmt, ins, args, out);
     if (op == OP_PG_CATALOG) return db_pg_function_call(stmt, ins, args, out);
