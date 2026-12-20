@@ -862,9 +862,9 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
     if (same_name(name, "data_checksums", size)) return "on";
     if (same_name(name, "data_compression", size)) return db_store_compressed(db) ? "lz4" : "off";
     if (same_name(name, "default_transaction_read_only", size))
-        return db->standby || db->session_read_only ? "on" : "off";
+        return db->standby || db->fenced || db->session_read_only ? "on" : "off";
     if (same_name(name, "transaction_read_only", size))
-        return db->standby || db->read_only ||
+        return db->standby || db->fenced || db->read_only ||
                (!db->transaction && (db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only)) ?
                "on" : "off";
     if (db->report) {

@@ -88,8 +88,10 @@ $(BUILD_DIR)/test-sqlcli: tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ tests/sqlcli.c $(BUILD_DIR)/libdsadb-cli.a $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstream.c src/pgtext.c src/shell.c src/editor.c src/pgwire.c
-PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/pgtext.h src/shell.h src/editor.h src/pgwire.h \
+PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstream.c src/failover.c src/pgtext.c src/shell.c \
+  src/editor.c src/pgwire.c
+PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/failover.h src/pgtext.h src/shell.h \
+  src/editor.h src/pgwire.h \
   src/cqlwire.inc src/compress.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
@@ -429,6 +431,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/standby_log.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/online_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/failover.py $(abspath $(BUILD_DIR)/dsadb) 1
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 

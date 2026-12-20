@@ -41,6 +41,12 @@ int upstream_base_backup(const upstream_conninfo_t *ci, db_t *db, upstream_backu
  * serial and its history text. Blocking. 1, or 0 with an error. */
 int upstream_identify(const upstream_conninfo_t *ci, char identity[17], unsigned long *serial, char *history,
                       size_t history_room, char *error, size_t room);
+/* A replication command on a connection of its own (FAILOVER_STATE and
+ * the like, failover.c): the first columns of its one row into cells,
+ * 128 bytes each, at most 8. Blocking, at most timeout_ms. 1, or 0 with
+ * an error. */
+int upstream_command(const upstream_conninfo_t *ci, const char *command, char cells[][128], size_t columns,
+                     long timeout_ms, char *error, size_t room);
 typedef struct upstream upstream_t;
 /* Streaming from serial from on, the primary's identity checked against
  * identity: a connection started (non-blocking), its handshake driven by

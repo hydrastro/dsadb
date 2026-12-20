@@ -6,6 +6,7 @@
 #include "server.h"
 #include "shell.h"
 #include "upstream.h"
+#include "failover.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -742,6 +743,9 @@ static void usage(FILE *out)
         "          [--synchronous-standby-names NAMES]\n",
         "  --serve --replica-of CONNINFO [--max-standby-streaming-delay MS] [--wal-receiver-timeout MS]\n",
         "          [--recovery-min-apply-delay MS]\n",
+        "  --serve --name NAME --member NAME=CONNINFO ... [--failover-timeout MS]\n",
+        "          automatic failover between three members or more, each listed with how\n",
+        "          the others reach it; the first one started without --replica-of leads\n",
         "  --base-backup DIR (--replica-of CONNINFO | --database SRC) [--incremental]\n",
         "          [--backup-key-file FILE | --backup-plain]   the copy under its own key, or plain\n",
         "          [--backup-compression lz4|off]              the copy's pages compressed, or not\n",
@@ -1009,6 +1013,26 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--synchronous-standby-names")) {
             serve.synchronous_standby_names = argv[++i];
             serve.given |= DB_SERVER_GIVEN_SYNC_NAMES;
+        } else if (!strcmp(argv[i], "--member")) {
+            /* NAME=CONNINFO: a member of the cluster, for automatic failover. */
+            const char *at;
+            size_t length;
+            char *name;
+            at = strchr(argv[i + 1], '=');
+            if (!at || at == argv[i + 1] || serve.member_count == DB_SERVER_MEMBERS) goto usage;
+            length = (size_t)(at - argv[i + 1]);
+            name = (char *)malloc(length + 1);
+            if (!name) goto usage;
+            memcpy(name, argv[i + 1], length);
+            name[length] = '\0';
+            serve.member_names[serve.member_count] = name;
+            serve.member_conninfos[serve.member_count++] = at + 1;
+            i++;
+        } else if (!strcmp(argv[i], "--name")) serve.name = argv[++i];
+        else if (!strcmp(argv[i], "--failover-timeout")) {
+            size_t ms;
+            if (!parse_bytes(argv[++i], &ms) || ms < 100 || ms > 3600000UL) goto usage;
+            serve.failover_timeout_ms = (long)ms;
         } else if (!strcmp(argv[i], "--base-backup")) base_backup_dir = argv[++i];
         else if (!strcmp(argv[i], "--recover-from")) recover_from = argv[++i];
         else if (!strcmp(argv[i], "--rewind-from")) rewind_from = argv[++i];
@@ -1219,6 +1243,48 @@ int main(int argc, char **argv)
         if (!directory || serving || load_path || paged || recover_from || serve.replica_of) goto usage;
         return rewind_store(&config, rewind_from, directory) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (serve.member_count) {
+        /* Automatic failover: the members say which one leads; this one
+         * follows it, cut back first if its store went past where the
+         * leader's history left it. With none leading, the first start
+         * without --replica-of leads, and a member that has been one
+         * waits for an election. */
+        static char leader_conninfo[1024];
+        failover_state_t st;
+        failover_member_t m;
+        char error[256];
+        unsigned long best;
+        int k, leader, known;
+        if (!serving || !directory || load_path || paged || !serve.name || failover_member(&serve, serve.name) < 0 ||
+            serve.member_count < 3)
+            goto usage;
+        known = failover_load(directory, &st, error, sizeof(error));
+        if (known < 0) {
+            fprintf(stderr, "dsadb: failover: %s\n", error);
+            return EXIT_FAILURE;
+        }
+        for (k = 0, leader = -1, best = 0; k < serve.member_count; k++) {
+            if (!strcmp(serve.member_names[k], serve.name)) continue;
+            failover_ask_state(&serve, k, 1000, &m);
+            /* A primary that holds its majority, or a fenced one of a
+             * term as recent as this member's. */
+            if (m.reached && (!strcmp(m.role, "primary") || (!strcmp(m.role, "fenced") && m.term >= st.term)) &&
+                (leader < 0 || m.term > best)) {
+                leader = k;
+                best = m.term;
+            }
+        }
+        if (leader >= 0) {
+            failover_conninfo_text(&serve, leader, leader_conninfo);
+            fprintf(stderr, "dsadb: failover: %s leads term %lu: %s follows it\n", serve.member_names[leader], best,
+                    serve.name);
+            if (!store_absent(directory) && !rewind_store(&config, leader_conninfo, directory)) return EXIT_FAILURE;
+            serve.replica_of = leader_conninfo;
+        } else if (known) {
+            serve.replica_of = NULL;
+            serve.failover_standby = 1;
+        }
+    }
     if (serve.replica_of) {
         /* A replica: a new one starts from its primary's base backup. */
         if (!serving || !directory || load_path || paged) goto usage;
@@ -1321,6 +1387,8 @@ int main(int argc, char **argv)
         failed = db_serve(db, &serve);
         status = db_close(db);
         if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));
+        /* Another member leads now: exit 3, to be started again. */
+        if (failed == DB_SERVE_SUPERSEDED && status == DB_OK) return DB_SERVE_SUPERSEDED;
         return failed || status != DB_OK ? EXIT_FAILURE : EXIT_SUCCESS;
     }
     if (timeout.milliseconds) db_set_progress_handler(db, 128, timeout_elapsed, &timeout);

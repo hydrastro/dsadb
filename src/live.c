@@ -465,7 +465,7 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
     ds_page_store_t *wal;
     db_status_t status;
     if (!db->live || owner->temporary || pending_schema(db, owner)) return DB_OK;
-    if (db->standby && !db->applying)
+    if ((db->standby || db->fenced) && !db->applying)
         return db_fail_state(db, "25006", DB_STATE, 0, "cannot execute nextval() in a read-only transaction");
     status = wal_open(db);
     if (status != DB_OK) return status;

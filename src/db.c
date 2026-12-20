@@ -9477,12 +9477,13 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* pg_stat_database: a statement outside a block is a transaction. */
     outside = !db->transaction && !db->execute_depth;
     ended = db->stat_commits + db->stat_rollbacks;
-    if (db->standby) {
+    if (db->standby || db->fenced) {
         const char *what;
         what = standby_refuses(stmt);
         if (what) {
-            char message[96];
-            sprintf(message, "cannot execute %s in a read-only transaction", what);
+            char message[160];
+            if (db->standby) sprintf(message, "cannot execute %s in a read-only transaction", what);
+            else sprintf(message, "cannot execute %s: this primary has lost its quorum of members (failover)", what);
             return db_fail_state(db, "25006", DB_STATE, 0, message);
         }
     }

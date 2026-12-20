@@ -38,7 +38,9 @@
 /* What is read ahead of the parsing: 16 MiB, or one message larger. */
 #define READ_AHEAD (16UL * 1024UL * 1024UL)
 
-enum { UP_CONNECTING, UP_AUTH, UP_IDENTIFY, UP_START, UP_STREAMING, UP_BACKUP, UP_DONE, UP_FAILED };
+enum { UP_CONNECTING, UP_AUTH, UP_IDENTIFY, UP_START, UP_STREAMING, UP_BACKUP, UP_DONE, UP_FAILED, UP_COMMAND };
+
+#define COMMAND_COLUMNS 8
 
 struct upstream {
     int fd, state, backup;
@@ -66,6 +68,10 @@ struct upstream {
     char since[17], since_check[9], since_kept[9], backup_instance[17];
     char publication[256];          /* A logical subscription's: START_REPLICATION LOGICAL. */
     unsigned long since_page, backup_first;
+    /* upstream_command: the command, and its row's columns. */
+    char command[256];
+    char cells[COMMAND_COLUMNS][128];
+    int got_row;
 };
 
 static double now_seconds(void)
@@ -431,7 +437,13 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
     case 'N': case 'S': case 'K': case 'T': case 'C': return 0;
     case 'R': authenticate(u, body, n); return 0;
     case 'Z':
-        if (u->state == UP_AUTH) {
+        if (u->state == UP_AUTH && u->backup == 3) {
+            /* upstream_command: its command, then the answer. */
+            send_query(u, u->command);
+            u->state = UP_COMMAND;
+        } else if (u->state == UP_COMMAND) {
+            u->state = UP_DONE;
+        } else if (u->state == UP_AUTH) {
             send_query(u, "IDENTIFY_SYSTEM");
             u->state = UP_IDENTIFY;
         } else if (u->state == UP_IDENTIFY) {
@@ -483,7 +495,16 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
         } else if (u->state == UP_BACKUP && u->copy_done) u->state = UP_DONE;
         return 0;
     case 'D':
-        if (u->state == UP_IDENTIFY) {
+        if (u->state == UP_COMMAND) {
+            char *outs[COMMAND_COLUMNS];
+            size_t i;
+            for (i = 0; i < COMMAND_COLUMNS; i++) {
+                outs[i] = u->cells[i];
+                u->cells[i][0] = '\0';
+            }
+            row_columns(body, n, outs, COMMAND_COLUMNS, sizeof(u->cells[0]));
+            u->got_row = 1;
+        } else if (u->state == UP_IDENTIFY) {
             char *outs[1];
             outs[0] = u->primary;
             row_columns(body, n, outs, 1, sizeof(u->primary));
@@ -915,6 +936,50 @@ int upstream_identify(const upstream_conninfo_t *ci, char identity[17], unsigned
         *serial = u->primary_serial;
         memcpy(history, u->history, strlen(u->history) + 1);
     }
+    upstream_close(u);
+    return ok;
+}
+
+int upstream_command(const upstream_conninfo_t *ci, const char *command, char cells[][128], size_t columns,
+                     long timeout_ms, char *error, size_t room)
+{
+    upstream_t *u;
+    double deadline;
+    size_t i;
+    int ok;
+    if (strlen(command) >= sizeof(u->command)) {
+        sprintf(error, "%.*s", (int)(room - 1), "the command is too long");
+        return 0;
+    }
+    u = make(ci, 0, NULL, 3, error, room);
+    if (!u) return 0;
+    strcpy(u->command, command);
+    deadline = now_seconds() + (double)timeout_ms / 1000.0;
+    ok = 1;
+    while (ok && u->state != UP_DONE) {
+        struct pollfd p;
+        double left;
+        left = deadline - now_seconds();
+        if (left <= 0) {
+            sprintf(error, "%.*s", (int)(room - 1), "no answer in time");
+            ok = 0;
+            break;
+        }
+        p.fd = u->fd;
+        p.events = (short)(POLLIN | (upstream_wants_write(u) ? POLLOUT : 0));
+        p.revents = 0;
+        if (poll(&p, 1, (int)(left * 1000.0) + 1) < 0 && errno != EINTR) {
+            sprintf(error, "%.*s", (int)(room - 1), "poll failed");
+            ok = 0;
+            break;
+        }
+        if (!upstream_step(u, NULL, NULL, error, room)) ok = 0;
+    }
+    if (ok && !u->got_row) {
+        sprintf(error, "%.*s", (int)(room - 1), "the command returned no row");
+        ok = 0;
+    }
+    for (i = 0; ok && i < columns && i < COMMAND_COLUMNS; i++) memcpy(cells[i], u->cells[i], sizeof(u->cells[i]));
     upstream_close(u);
     return ok;
 }

@@ -2,7 +2,7 @@
 
 `dsadb --serve`: PostgreSQL's protocol, passwords, TLS, replication, backups and monitoring.
 
-**On this page:** [A server: PostgreSQL's protocol (dsadb --serve)](#a-server-postgresqls-protocol-dsadb---serve) · [Passwords (SCRAM-SHA-256), psql's \d, and pg_stat_statements](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements) · [TLS, and each connection's temporary tables](#tls-and-each-connections-temporary-tables) · [Operations: pg_stat_activity, cancelling, terminating, statement logs](#operations-pg_stat_activity-cancelling-terminating-statement-logs) · [Replication, hot standbys and point-in-time recovery](#replication-hot-standbys-and-point-in-time-recovery) · [Monitoring, rewinding an old primary, and incremental base backups](#monitoring-rewinding-an-old-primary-and-incremental-base-backups) · [Two-phase commit, parallel scans and logical replication](#two-phase-commit-parallel-scans-and-logical-replication)
+**On this page:** [A server: PostgreSQL's protocol (dsadb --serve)](#a-server-postgresqls-protocol-dsadb---serve) · [Passwords (SCRAM-SHA-256), psql's \d, and pg_stat_statements](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements) · [TLS, and each connection's temporary tables](#tls-and-each-connections-temporary-tables) · [Operations: pg_stat_activity, cancelling, terminating, statement logs](#operations-pg_stat_activity-cancelling-terminating-statement-logs) · [Replication, hot standbys and point-in-time recovery](#replication-hot-standbys-and-point-in-time-recovery) · [Automatic failover](#automatic-failover) · [Monitoring, rewinding an old primary, and incremental base backups](#monitoring-rewinding-an-old-primary-and-incremental-base-backups) · [Two-phase commit, parallel scans and logical replication](#two-phase-commit-parallel-scans-and-logical-replication)
 
 ## A server: PostgreSQL's protocol (`dsadb --serve`)
 
@@ -428,6 +428,77 @@ PostgreSQL's (`IDENTIFY_SYSTEM`, `BASE_BACKUP`, `START_REPLICATION SERIAL
 n` or `X/Y`, CopyBoth, standby status updates), but the records are this
 engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a dsadb
 primary, and the replicas must be dsadb servers.
+
+## Automatic failover
+
+```sh
+# Three members; each lists the others as it reaches them, and its own name.
+M="--member east=host=east.lan --member west=host=west.lan --member south=host=south.lan"
+dsadb --database /srv/db --serve --name east  $M                                   # leads first
+dsadb --database /srv/db --serve --name west  $M --replica-of "host=east.lan user=dsadb"
+dsadb --database /srv/db --serve --name south $M --replica-of "host=east.lan user=dsadb"
+```
+
+Members elect their primary themselves, as Raft does, over the
+replication connections they already have: no outside tool such as
+Patroni or etcd. `--member NAME=CONNINFO` lists each member of the
+cluster (three or more), `--name` says which one this server is, and
+`--failover-timeout MS` (3,000 by default) how long a replica waits
+without hearing from its primary.
+
+- **Terms.** Each primary leads a term, numbered; every member keeps the
+  latest term it knows of, its vote in it and the leader it follows in
+  `DIR/dsadb.term`, synced before it answers anyone.
+- **The lease.** The primary asks every member for a reply eight times a
+  timeout. While a majority (itself among them) has answered within half
+  the timeout it takes writes. Without that it is fenced: statements that
+  would write fail with 25006, and `transaction_read_only` is on, so
+  libpq's `target_session_attrs=read-write` passes it over. A primary cut
+  off from the others therefore takes no writes. A new primary is fenced
+  until its majority answers. Its commits wait for a quorum of the other
+  members (`synchronous_standby_names` is set to `ANY n` of them, n
+  being a majority less one), so every commit it reports is held by a
+  majority.
+- **Elections.** A replica that has heard nothing from its primary for the
+  timeout, plus up to half again at random, first asks the members
+  whether one of them leads; if one does, it follows it. Otherwise it
+  asks whether a majority would vote for it (a pre-vote that changes
+  nothing, so that a member cut off from the others does not raise its
+  term again and again). Then it stands for the next term. A member
+  votes once per term, only for a history at least as recent as its own
+  (the term that made it, then its serial). It does not vote while it
+  still hears from its primary, and a primary never votes. With a
+  majority the candidate applies what it received, is promoted, and
+  tells the others, who follow it. Any majority holds every reported
+  commit and votes only for a history that holds them, so no reported
+  commit is lost.
+- **A superseded primary.** A fenced primary asks the members once a
+  timeout who leads. When another member leads a later term, it stops
+  with exit status 3 (`DB_SERVE_SUPERSEDED`). Started again with the same
+  command line (systemd's `Restart=always`, for one), it asks the members
+  which one leads, cuts its store back to where that history left its
+  own (as `--rewind-from` does), and follows it. A replica that learns it
+  holds changes the leader's history does not stops the same way.
+- **Starting.** A member started with no leader to follow and no
+  `dsadb.term` leads term 1 (a new store is written once, so the others
+  can copy it). A member that has been in the cluster before waits for an
+  election instead.
+
+Commits under `synchronous_commit = off` or `local` do not wait for the
+quorum, and a failover can lose them, as in PostgreSQL. A leader keeps
+writing until its lease lapses, half a timeout after it last heard from
+a majority. A new leader can only be elected after a full timeout of
+silence, so the two never take writes at once as long as the members'
+clocks run at about the same rate.
+
+`tests/failover.py` runs three members, each reaching the others through
+links the test can cut. A writer inserts through whichever member leads
+while seeded rounds of failures kill the leader or a replica (SIGKILL),
+or cut one off for a while. A supervisor starts again any member that
+stopped. Afterwards every member holds the same rows and no commit the
+writer was told of is lost. No two members ever led the same term. A
+cut-off leader refused writes once its lease had lapsed, and every store
+passes its integrity check.
 
 ## Monitoring, rewinding an old primary, and incremental base backups
 

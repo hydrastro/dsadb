@@ -647,8 +647,15 @@ void db_set_standby(db_t *db, int on);
  * replica's server applies nothing until it is resumed or promoted. */
 int db_replay_paused(db_t *db);
 int db_is_standby(db_t *db);
+/* A primary that lost its quorum of members (the server's automatic
+ * failover) is fenced: it refuses writes as a standby does (25006) and
+ * reports transaction_read_only, until it has its quorum again. */
+void db_set_fenced(db_t *db, int on);
+int db_is_fenced(db_t *db);
 /* pg_promote's request, for the server to carry out: 1 once asked. */
 int db_promote_requested(db_t *db);
+/* The same request from the server itself (an election won). */
+void db_request_promote(db_t *db);
 /* pg_stat_replication's rows (a primary) and pg_stat_wal_receiver's row
  * (a replica), from a server: index from 0, 1 with *out filled. */
 typedef struct db_replication {

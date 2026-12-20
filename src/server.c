@@ -20,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
 #include "compress.h"
+#include "failover.h"
 #include "pgtext.h"
 #include "script.h"
 #include "upstream.h"
@@ -582,6 +583,7 @@ typedef struct client {
     unsigned long send_next, written, flushed, replayed;
     double reply_time, write_lag, flush_lag, replay_lag, last_send;
     int pinged;                     /* A keepalive asked for a reply not yet given. */
+    double asked_at;                /* Failover: when its last keepalive asked for a reply. */
     /* Synchronous replication: its replies wait until the standbys
      * confirm this serial: written (1), flushed (2) or applied (3). */
     unsigned long sync_wait;
@@ -637,6 +639,16 @@ typedef struct server {
     double apply_blocked_since;
     int replica, apply_broken, promoting;
     char upstream_error[256];
+    /* Automatic failover (failover.c): this member's place among the
+     * members and its state; when a replica last heard from its primary
+     * and when it stands for election next; when a fenced primary asks
+     * the members who leads next; a promotion won in an election, under
+     * way; another member leads now: the server stops. */
+    int failover, self;
+    failover_state_t fo;
+    double heard_at, stand_at, fenced_check_at;
+    int fo_streaming, fo_winning, superseded;
+    int fo_leads;                   /* The upstream streaming is the leader (not a replica). */
     /* The store is due for a rewrite (db_compaction_due): new transactions
      * wait until the open ones end and it is done, or a second passes. */
     int draining;
@@ -5059,6 +5071,12 @@ static void pump_walsender(server_t *s, client_t *c)
         }
         /* Half the timeout without a word: a keepalive that asks for one. */
         ask = s->options.sender_timeout_ms > 0 && quiet >= (double)s->options.sender_timeout_ms / 2 && !c->pinged;
+        /* Failover: a member's reply holds the lease; asked for often. */
+        if (s->failover && !c->pgoutput && !c->logical &&
+            (now - c->asked_at) * 1000.0 >= (double)s->options.failover_timeout_ms / 8) {
+            ask = 1;
+            c->asked_at = now;
+        }
         if (ask || now - c->last_send >= 10.0) {
             /* A keepalive: the primary's position. */
             size_t at;
@@ -5393,6 +5411,8 @@ static void start_pgoutput(server_t *s, client_t *c, const char *name, const cha
     pump_walsender(s, c);
 }
 
+static int failover_command(server_t *s, client_t *c, const char *word, const char *rest);
+
 /* IDENTIFY_SYSTEM, BASE_BACKUP and START_REPLICATION on a replication
  * connection; 0 for anything else, which runs as SQL. */
 static int replication_command(server_t *s, client_t *c, const char *sql)
@@ -5405,6 +5425,7 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
     for (k = 0; k < sizeof(word) - 1 && (isalpha((unsigned char)*p) || *p == '_'); p++)
         word[k++] = (char)toupper((unsigned char)*p);
     word[k] = '\0';
+    if (!strncmp(word, "FAILOVER_", 9)) return failover_command(s, c, word, p);
     if (!strcmp(word, "IDENTIFY_SYSTEM")) {
         /* PostgreSQL's columns, and the history's ancestors (its
          * timeline: one more than they are). */
@@ -5813,7 +5834,7 @@ static void replica_connect(server_t *s)
 {
     char error[256];
     if (!s->replica || s->upstream || s->apply_broken || s->promoting || db_promote_requested(s->db) ||
-        time(NULL) < s->upstream_retry)
+        time(NULL) < s->upstream_retry || !s->primary.host[0])
         return;
     s->upstream = upstream_start(&s->primary, db_stream_serial(s->db) + 1, db_identity(s->db), error, sizeof(error));
     if (!s->upstream) {
@@ -6146,7 +6167,7 @@ static void promote(server_t *s)
             parameter_status(c, "in_hot_standby", "off");
             parameter_status(c, "default_transaction_read_only", "off");
         }
-    if (!db_is_standby(s->db) || !s->options.replica_of) {
+    if (!db_is_standby(s->db) || (!s->options.replica_of && !s->failover)) {
         db_set_standby(s->db, 0);
         return;
     }
@@ -6157,6 +6178,371 @@ static void promote(server_t *s)
     end_walsenders(s, "terminating walsender process to force cascaded standby to update timeline and reconnect");
     if (s->options.archive && db_set_archive(s->db, s->options.archive) != DB_OK)
         fprintf(stderr, "dsadb: archiving after the promotion: %s\n", db_last_error(s->db)->message);
+}
+
+
+/* ---- automatic failover (failover.c) -------------------------------------- */
+
+static double fo_seconds(const server_t *s)
+{
+    return (double)s->options.failover_timeout_ms / 1000.0;
+}
+
+/* A question to another member waits a fifth of the timeout at most. */
+static long fo_ask_ms(const server_t *s)
+{
+    long ms;
+    ms = s->options.failover_timeout_ms / 5;
+    return ms < 50 ? 50 : ms > 1000 ? 1000 : ms;
+}
+
+static void fo_save(server_t *s)
+{
+    char error[256];
+    if (!failover_save(s->options.directory, &s->fo, error, sizeof(error)))
+        fprintf(stderr, "dsadb: failover: %s\n", error);
+}
+
+static const char *fo_name(const server_t *s)
+{
+    return s->options.name;
+}
+
+/* When a replica stands next: the timeout past from, and up to half
+ * again at random, so that two seldom stand at once. */
+static void fo_stand_later(server_t *s, double from)
+{
+    s->stand_at = from + fo_seconds(s) * (1.0 + (double)rand() / (double)RAND_MAX / 2.0);
+}
+
+/* How far this member's history goes: what it applied or holds received. */
+static unsigned long fo_serial(const server_t *s)
+{
+    unsigned long serial;
+    serial = db_stream_serial(s->db);
+    if (s->queue_count && s->queue[s->queue_count - 1].serial > serial) serial = s->queue[s->queue_count - 1].serial;
+    return serial;
+}
+
+/* A primary's commits wait for a quorum of the other members, so that a
+ * commit it reports is held by a majority. */
+static void fo_quorum(server_t *s)
+{
+    char text[1200], error[256];
+    size_t n;
+    int i, first;
+    n = (size_t)sprintf(text, "ANY %d (", failover_majority(&s->options) - 1);
+    for (i = 0, first = 1; i < s->options.member_count; i++) {
+        if (i == s->self) continue;
+        n += (size_t)sprintf(text + n, "%s%.60s", first ? "" : ", ", s->options.member_names[i]);
+        first = 0;
+    }
+    strcpy(text + n, ")");
+    if (!server_setting_set(s, 0, text, error)) fprintf(stderr, "dsadb: failover: %s\n", error);
+}
+
+/* Another member leads a later term: this primary stops (db_serve
+ * answers DB_SERVE_SUPERSEDED); started again, it follows that one. */
+static void fo_superseded(server_t *s, unsigned long term, const char *leader)
+{
+    s->fo.term = term;
+    sprintf(s->fo.leader, "%.63s", leader);
+    s->fo.voted[0] = '\0';
+    fo_save(s);
+    db_set_fenced(s->db, 1);
+    s->superseded = 1;
+    fprintf(stderr, "dsadb: failover: %s leads term %lu: this server stops; started again it follows %s\n", leader,
+            term, leader);
+}
+
+/* A replica follows member i, the leader of term (its own term is kept
+ * when later: a candidacy that failed while the leader held its
+ * majority). */
+static void fo_follow(server_t *s, int i, unsigned long term)
+{
+    upstream_conninfo_t ci;
+    char error[256];
+    if (term > s->fo.term) {
+        s->fo.voted[0] = '\0';
+        s->fo.term = term;
+    }
+    sprintf(s->fo.leader, "%.63s", s->options.member_names[i]);
+    fo_save(s);
+    s->heard_at = now_seconds();
+    fo_stand_later(s, s->heard_at);
+    if (!failover_conninfo(&s->options, i, &ci, error, sizeof(error))) {
+        fprintf(stderr, "dsadb: failover: member %s: %s\n", s->options.member_names[i], error);
+        return;
+    }
+    if (!strcmp(ci.host, s->primary.host) && ci.port == s->primary.port && s->upstream) return;
+    fprintf(stderr, "dsadb: failover: following %s, the leader of term %lu\n", s->options.member_names[i], term);
+    s->primary = ci;
+    if (s->upstream) replica_disconnect(s, NULL);
+    s->upstream_retry = 0;
+    s->upstream_error[0] = '\0';
+}
+
+/* This member leads its term: its history, its quorum, fenced until the
+ * members answer it, and they are told. */
+static void fo_lead(server_t *s, int announce)
+{
+    int i;
+    sprintf(s->fo.leader, "%.63s", fo_name(s));
+    s->fo.history_term = s->fo.term;
+    fo_save(s);
+    fo_quorum(s);
+    db_set_fenced(s->db, 1);
+    s->fenced_check_at = now_seconds() + fo_seconds(s);
+    fprintf(stderr, "dsadb: failover: %s leads term %lu\n", fo_name(s), s->fo.term);
+    for (i = 0; announce && i < s->options.member_count; i++)
+        if (i != s->self) (void)failover_tell_leader(&s->options, i, s->fo.term, fo_ask_ms(s));
+}
+
+/* The primary: its lease while a majority answers within half the
+ * timeout; fenced without one, it asks the members once a timeout who
+ * leads, and stops when another member leads a later term. */
+static void fo_primary(server_t *s)
+{
+    client_t *c;
+    double now;
+    int i, heard;
+    now = now_seconds();
+    for (i = 0, heard = 1; i < s->options.member_count; i++) {
+        if (i == s->self) continue;
+        for (c = s->clients; c; c = c->next)
+            if (c->walsender == WAL_STREAMING && !c->closing && !strcmp(c->application, s->options.member_names[i]) &&
+                (now - c->reply_time) * 2.0 <= fo_seconds(s)) {
+                heard++;
+                break;
+            }
+    }
+    if (heard >= failover_majority(&s->options)) {
+        if (db_is_fenced(s->db)) {
+            db_set_fenced(s->db, 0);
+            fprintf(stderr, "dsadb: failover: %s has its quorum (%d of %d members): it takes writes\n", fo_name(s),
+                    heard, s->options.member_count);
+        }
+        return;
+    }
+    if (!db_is_fenced(s->db)) {
+        db_set_fenced(s->db, 1);
+        fprintf(stderr, "dsadb: failover: %s hears from %d of %d members: fenced, it refuses writes\n", fo_name(s),
+                heard, s->options.member_count);
+    }
+    if (now < s->fenced_check_at) return;
+    s->fenced_check_at = now + fo_seconds(s);
+    for (i = 0; i < s->options.member_count && !s->superseded; i++) {
+        failover_member_t m;
+        if (i == s->self) continue;
+        failover_ask_state(&s->options, i, fo_ask_ms(s), &m);
+        if (!m.reached || m.term <= s->fo.term) continue;
+        if (!strcmp(m.role, "primary") || !strcmp(m.role, "fenced"))
+            fo_superseded(s, m.term, s->options.member_names[i]);
+        else if (m.leader[0] && strcmp(m.leader, fo_name(s))) fo_superseded(s, m.term, m.leader);
+    }
+}
+
+/* Whether a member's answer makes it the one to follow: a primary that
+ * holds its majority, or a fenced one of a term as recent as this
+ * member's. */
+static int fo_leading(const char *role, unsigned long term, unsigned long mine)
+{
+    return !strcmp(role, "primary") || (!strcmp(role, "fenced") && term >= mine);
+}
+
+/* A replica's upstream streams: whether it leads (a member that is a
+ * replica itself is no primary to hear from), and if so its term and
+ * history learned. */
+static int fo_learn(server_t *s)
+{
+    char cells[6][128], error[256];
+    unsigned long term;
+    if (!upstream_command(&s->primary, "FAILOVER_STATE", cells, 6, fo_ask_ms(s), error, sizeof(error))) return 0;
+    term = strtoul(cells[0], NULL, 10);
+    if (!fo_leading(cells[1], term, s->fo.term)) return 0;
+    if (term > s->fo.term) {
+        s->fo.voted[0] = '\0';
+        s->fo.term = term;
+    }
+    sprintf(s->fo.leader, "%.63s", cells[2]);
+    s->fo.history_term = strtoul(cells[3], NULL, 10);
+    fo_save(s);
+    return 1;
+}
+
+/* A replica that heard nothing for the timeout: a member that leads a
+ * term as recent as its own is followed; else it stands for the next
+ * term, and with a majority of votes it is promoted. */
+static void fo_stand(server_t *s)
+{
+    failover_member_t m;
+    unsigned long best, their;
+    int i, leader, votes;
+    double now;
+    for (i = 0, leader = -1, best = 0; i < s->options.member_count; i++) {
+        if (i == s->self) continue;
+        failover_ask_state(&s->options, i, fo_ask_ms(s), &m);
+        if (m.reached && fo_leading(m.role, m.term, s->fo.term) && (leader < 0 || m.term > best)) {
+            leader = i;
+            best = m.term;
+        }
+    }
+    if (leader >= 0) {
+        fo_follow(s, leader, best);
+        return;
+    }
+    /* A pre-vote: would a majority vote for it in the next term? */
+    for (i = 0, votes = 1; i < s->options.member_count; i++)
+        if (i != s->self && failover_ask_vote(&s->options, i, s->fo.term + 1, s->fo.history_term, fo_serial(s), 1,
+                                              fo_ask_ms(s), &their) == 1)
+            votes++;
+    if (votes < failover_majority(&s->options)) {
+        s->stand_at = now_seconds() + fo_seconds(s) * (0.5 + (double)rand() / (double)RAND_MAX / 2.0);
+        return;
+    }
+    s->fo.term++;
+    sprintf(s->fo.voted, "%.63s", fo_name(s));
+    s->fo.leader[0] = '\0';
+    fo_save(s);
+    for (i = 0, votes = 1; i < s->options.member_count; i++) {
+        int granted;
+        if (i == s->self) continue;
+        granted = failover_ask_vote(&s->options, i, s->fo.term, s->fo.history_term, fo_serial(s), 0, fo_ask_ms(s),
+                                    &their);
+        if (their > s->fo.term) {
+            /* A later term: this one is lost. */
+            s->fo.term = their;
+            s->fo.voted[0] = '\0';
+            fo_save(s);
+            votes = 0;
+            break;
+        }
+        if (granted == 1) votes++;
+    }
+    now = now_seconds();
+    if (votes >= failover_majority(&s->options)) {
+        fprintf(stderr, "dsadb: failover: %s won term %lu with %d of %d votes: promoting\n", fo_name(s), s->fo.term,
+                votes, s->options.member_count);
+        s->fo_winning = 1;
+        db_request_promote(s->db);
+        return;
+    }
+    if (votes) fprintf(stderr, "dsadb: failover: %s had %d of %d votes for term %lu\n", fo_name(s), votes,
+                       s->options.member_count, s->fo.term);
+    s->stand_at = now + fo_seconds(s) * (0.5 + (double)rand() / (double)RAND_MAX / 2.0);
+}
+
+static void fo_replica(server_t *s)
+{
+    if (s->upstream && upstream_streaming(s->upstream)) {
+        double last;
+        if (!s->fo_streaming) {
+            s->fo_streaming = 1;
+            s->fo_leads = fo_learn(s);
+        }
+        last = upstream_last_receipt(s->upstream);
+        if (s->fo_leads && last > s->heard_at) {
+            s->heard_at = last;
+            fo_stand_later(s, last);
+        }
+    } else s->fo_streaming = s->fo_leads = 0;
+    if (s->apply_broken || s->promoting || s->fo_winning || db_promote_requested(s->db)) return;
+    if (now_seconds() >= s->stand_at) fo_stand(s);
+}
+
+/* FAILOVER_STATE, FAILOVER_VOTE and FAILOVER_LEADER (failover.h). */
+static int failover_command(server_t *s, client_t *c, const char *word, const char *rest)
+{
+    char term_text[24], history_text[24], serial_text[24], name[64], role[16];
+    const char *values[6];
+    unsigned long term, history, serial;
+    int i;
+    if (!s->failover) {
+        send_error_fields(c, "ERROR", "55000", "this server is no member of a cluster (dsadb --member)", 0);
+        ready_idle(c);
+        return 1;
+    }
+    if (!strcmp(word, "FAILOVER_STATE")) {
+        static const char *const names[6] = { "term", "role", "leader", "history_term", "serial", "identity" };
+        strcpy(role, s->replica ? "replica" : db_is_fenced(s->db) ? "fenced" : "primary");
+        sprintf(term_text, "%lu", s->fo.term);
+        sprintf(history_text, "%lu", s->fo.history_term);
+        sprintf(serial_text, "%lu", fo_serial(s));
+        values[0] = term_text;
+        values[1] = role;
+        values[2] = s->fo.leader;
+        values[3] = history_text;
+        values[4] = serial_text;
+        values[5] = db_identity(s->db);
+        text_columns(c, names, 6);
+        text_row(c, values, 6);
+        command_complete(c, "FAILOVER_STATE");
+        ready_idle(c);
+        return 1;
+    }
+    name[0] = '\0';
+    term = history = serial = 0;
+    if (!strcmp(word, "FAILOVER_VOTE") && sscanf(rest, "%lu %63s %lu %lu", &term, name, &history, &serial) == 4 &&
+        (i = failover_member(&s->options, name)) >= 0 && i != s->self) {
+        static const char *const names[2] = { "term", "granted" };
+        char flag[8];
+        int granted, pre;
+        double now;
+        now = now_seconds();
+        granted = 0;
+        flag[0] = '\0';
+        pre = sscanf(rest, "%*u %*s %*u %*u %7s", flag) == 1 && !strcmp(flag, "PRE");
+        if (pre) {
+            /* Whether it would vote: the same tests, nothing kept. */
+            granted = term > s->fo.term && s->replica && (now - s->heard_at) >= fo_seconds(s) * 0.75 &&
+                      (history > s->fo.history_term || (history == s->fo.history_term && serial >= fo_serial(s)));
+        }
+        /* No vote from a primary, nor from a replica that still hears its
+         * own: that would only unseat one that holds its majority. */
+        else if (term >= s->fo.term && s->replica && (now - s->heard_at) >= fo_seconds(s) * 0.75) {
+            if (term > s->fo.term) {
+                s->fo.term = term;
+                s->fo.voted[0] = '\0';
+                s->fo.leader[0] = '\0';
+            }
+            if ((!s->fo.voted[0] || !strcmp(s->fo.voted, name)) &&
+                (history > s->fo.history_term || (history == s->fo.history_term && serial >= fo_serial(s)))) {
+                sprintf(s->fo.voted, "%.63s", name);
+                granted = 1;
+                /* It does not stand against the one it voted for. */
+                fo_stand_later(s, now);
+            }
+            fo_save(s);
+        }
+        sprintf(term_text, "%lu", s->fo.term);
+        values[0] = term_text;
+        values[1] = granted ? "t" : "f";
+        text_columns(c, names, 2);
+        text_row(c, values, 2);
+        command_complete(c, "FAILOVER_VOTE");
+        ready_idle(c);
+        return 1;
+    }
+    if (!strcmp(word, "FAILOVER_LEADER") && sscanf(rest, "%lu %63s", &term, name) == 2 &&
+        (i = failover_member(&s->options, name)) >= 0 && i != s->self) {
+        static const char *const names[1] = { "term" };
+        if (term >= s->fo.term) {
+            if (!s->replica) {
+                if (term > s->fo.term || strcmp(s->fo.leader, name)) fo_superseded(s, term, name);
+            } else fo_follow(s, i, term);
+        }
+        sprintf(term_text, "%lu", s->fo.term);
+        values[0] = term_text;
+        text_columns(c, names, 1);
+        text_row(c, values, 1);
+        command_complete(c, "FAILOVER_LEADER");
+        ready_idle(c);
+        return 1;
+    }
+    send_error_fields(c, "ERROR", "42601", "FAILOVER_STATE, FAILOVER_VOTE term name history serial, or "
+                      "FAILOVER_LEADER term name (of another member)", 0);
+    ready_idle(c);
+    return 1;
 }
 
 /* Handles the complete messages read; 0 when the connection is to close. */
@@ -6642,6 +7028,7 @@ void db_server_options_init(db_server_options_t *options)
     options->standby_delay_ms = 30000;
     options->sender_timeout_ms = 60000;
     options->receiver_timeout_ms = 60000;
+    options->failover_timeout_ms = 3000;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -6768,7 +7155,45 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server_stop_setup(&server);
         return 1;
     }
-    if (server.options.replica_of) {
+    if (server.options.member_count) {
+        /* Automatic failover: this member's place and state. */
+        char error[256];
+        server.failover = 1;
+        server.self = failover_member(&server.options, server.options.name);
+        if (server.self < 0 || !server.options.directory || server.options.member_count < 3 ||
+            server.options.failover_timeout_ms < 100) {
+            fputs("dsadb: failover needs --database, three members or more (--member NAME=CONNINFO), --name "
+                  "one of them, and --failover-timeout of 100 ms or more\n", stderr);
+            server_stop_setup(&server);
+            return 1;
+        }
+        if (failover_load(server.options.directory, &server.fo, error, sizeof(error)) < 0) {
+            fprintf(stderr, "dsadb: failover: %s\n", error);
+            server_stop_setup(&server);
+            return 1;
+        }
+        srand((unsigned)(time(NULL) ^ ((unsigned long)getpid() << 8)));
+        server.heard_at = now_seconds();
+        fo_stand_later(&server, server.heard_at);
+    }
+    if (server.failover && server.options.failover_standby && !server.options.replica_of) {
+        /* A member with no primary known: a replica that waits for one,
+         * or stands for election. */
+        server.replica = 1;
+        db_set_standby(db, 1);
+        if (db_received_open(db, 1) != DB_OK)
+            fprintf(stderr, "dsadb: the standby's log: %s\n", db_last_error(db)->message);
+        else if (db_receiving(db)) {
+            unsigned long next;
+            if (db_received_read(db, db_stream_serial(db) + 1, requeue_record, &server, &next) != DB_OK) {
+                clear_queue(&server);
+                (void)db_received_restart(db, db_stream_serial(db));
+            }
+            server.received_synced = server.queue_count ? server.queue[server.queue_count - 1].serial : 0;
+        }
+        fprintf(stderr, "dsadb: failover: %s waits for a primary at serial %lu (term %lu)\n", server.options.name,
+                db_stream_serial(db), server.fo.term);
+    } else if (server.options.replica_of) {
         char error[256];
         if (!upstream_parse(server.options.replica_of, &server.primary, error, sizeof(error))) {
             fprintf(stderr, "dsadb: --replica-of: %s\n", error);
@@ -6817,6 +7242,15 @@ int db_serve(db_t *db, const db_server_options_t *options)
         db_received_close(db, 1);
         if (db_stream_serial(db) != before)
             fprintf(stderr, "dsadb: applied what the standby had received, to serial %lu\n", db_stream_serial(db));
+    }
+    if (server.failover && !server.replica) {
+        /* The cluster's first primary: term 1, fenced until a majority
+         * of the members answer it. A new store is written once first,
+         * so that the others can copy it (a base backup needs pages). */
+        if (!server.fo.term) server.fo.term = 1;
+        if (!db_store_pages(db) && db_compact(db) != DB_OK)
+            fprintf(stderr, "dsadb: failover: the new store: %s\n", db_last_error(db)->message);
+        fo_lead(&server, 0);
     }
     {
         int tcp;
@@ -6885,8 +7319,17 @@ int db_serve(db_t *db, const db_server_options_t *options)
                  * reading waits, and the primary's sending with it. */
                 upstream_hold(server.upstream, server.queue_bytes > 64UL * 1024UL * 1024UL);
                 if (!upstream_alive(server.upstream, server.options.receiver_timeout_ms, error, sizeof(error)) ||
-                    !upstream_step(server.upstream, enqueue_record, &server, error, sizeof(error)))
+                    !upstream_step(server.upstream, enqueue_record, &server, error, sizeof(error))) {
+                    /* Failover: changes past where the leader's history left
+                     * this one's; started again, the server is cut back. */
+                    if (server.failover && strstr(error, "rewind it")) {
+                        fprintf(stderr, "dsadb: failover: %s holds changes the leader's history does not: it "
+                                "stops, and started again it is cut back to follow %s\n", fo_name(&server),
+                                server.fo.leader);
+                        server.superseded = 1;
+                    }
                     replica_disconnect(&server, error);
+                }
                 else if (server.received_dirty && db_received_sync(db) != DB_OK) {
                     /* What was received is not held: the primary sends it again. */
                     sprintf(error, "the standby's log: %.200s", db_last_error(db)->message);
@@ -6905,6 +7348,16 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
             replica_apply(&server);
             if (db_promote_requested(db)) promote(&server);
+        }
+        if (server.failover) {
+            /* Automatic failover: the replica's clock and elections, the
+             * primary's lease; a promotion won leads its term. */
+            if (server.replica) fo_replica(&server);
+            else if (server.fo_winning) {
+                server.fo_winning = 0;
+                fo_lead(&server, 1);
+            } else fo_primary(&server);
+            if (server.superseded) stopping = 1;
         }
         if (db_sync_owed(db)) {
             /* One sync for the commits of the round; then their replies. */
@@ -7047,6 +7500,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server.woken = 0;
         /* A replica waiting to connect again; records a socket held back. */
         if (server.replica && !server.upstream && wait_ms > 500) wait_ms = 500;
+        /* Failover: the lease's keepalives and the election clock. */
+        if (server.failover && wait_ms > server.options.failover_timeout_ms / 16)
+            wait_ms = (int)(server.options.failover_timeout_ms / 16) + 1;
         if (server.apply_blocked_since && server.options.standby_delay_ms >= 0) {
             /* Wake when max_standby_streaming_delay runs out. */
             double left;
@@ -7102,5 +7558,5 @@ int db_serve(db_t *db, const db_server_options_t *options)
     if (server.tls) SSL_CTX_free(server.tls);
 #endif
     fputs("dsadb: stopped\n", stderr);
-    return 0;
+    return server.superseded ? DB_SERVE_SUPERSEDED : 0;
 }

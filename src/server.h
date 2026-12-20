@@ -5,6 +5,8 @@
 
 #include "db.h"
 
+#define DB_SERVER_MEMBERS 9
+
 typedef struct db_server_options {
     const char *host;               /* TCP address to listen on; NULL: no TCP. */
     int port;                       /* TCP port, and the Unix socket's number. */
@@ -60,7 +62,23 @@ typedef struct db_server_options {
     /* DB_SERVER_GIVEN_*: the settings the command line gave, which the
      * values ALTER SYSTEM kept do not override. */
     unsigned given;
+    /* Automatic failover (failover.c): the cluster's members by name and
+     * conninfo, this server among them as name. A replica that hears
+     * nothing from its primary for failover_timeout_ms (and up to half
+     * again, at random) stands for election; a primary that has heard
+     * from too few members for half of it refuses writes until it hears
+     * from enough. member_count 0: no failover. */
+    const char *member_names[DB_SERVER_MEMBERS], *member_conninfos[DB_SERVER_MEMBERS];
+    int member_count;
+    const char *name;
+    long failover_timeout_ms;
+    /* A member started with no primary known: a replica that waits for
+     * one, or for an election. */
+    int failover_standby;
 } db_server_options_t;
+/* db_serve's answer when another member took over: the server stopped,
+ * and started again it follows the new primary (rewound if need be). */
+#define DB_SERVE_SUPERSEDED 3
 #define DB_SERVER_GIVEN_SYNC_NAMES 1u
 #define DB_SERVER_GIVEN_SENDER_TIMEOUT 2u
 #define DB_SERVER_GIVEN_RECEIVER_TIMEOUT 4u

@@ -2127,6 +2127,21 @@ int db_is_standby(db_t *db)
     return db && db->standby;
 }
 
+void db_request_promote(db_t *db)
+{
+    if (db && db->standby) db->promote_requested = 1;
+}
+
+void db_set_fenced(db_t *db, int on)
+{
+    if (db) db->fenced = on != 0;
+}
+
+int db_is_fenced(db_t *db)
+{
+    return db && db->fenced;
+}
+
 void db_stream_close(db_t *db)
 {
     size_t i;

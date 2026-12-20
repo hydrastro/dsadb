@@ -239,10 +239,6 @@ privileges and policies and ranks exactly.
 - **Finer LSNs.** An LSN is a commit's serial, so the changes of one
   commit share it. Positions within a commit would let tools that resume
   or stop at a change's LSN do so exactly.
-- **Automatic failover (C01, C02).** A deterministic simulation of
-  failures first, then leader election with fencing over the existing
-  log stream, so a standby takes over without an outside tool such as
-  Patroni.
 
 ### Query engine and analytics
 

@@ -2095,6 +2095,7 @@ struct db {
     void *stream_user;
     struct db_archive *archive;
     int standby, restoring, promote_requested, applying;
+    int fenced;                     /* A primary without its quorum (failover): it refuses writes. */
     int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
