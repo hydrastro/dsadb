@@ -3247,6 +3247,32 @@ db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t s
                          struct db_index_vector **out);
 void db_hnsw_attach(db_t *db, db_table_t *t, db_index_t *ix, struct db_index_vector *image);
 void db_hnsw_discard(struct db_index_vector *image);
+/* Loops over numbers (simd.c), in four lanes whatever the build: vector
+ * distances over doubles `stride` bytes apart (8 in an array of them, 9
+ * in a packed collection), the same over floats side by side, and the
+ * sum of a column's values whose mask and valid bytes are set (which must
+ * not overflow on the way). The _portable ones are the reference a make
+ * SIMD=1 build is checked against; db_simd_build says which this is. */
+int db_simd_build(void);
+double db_simd_l2sq(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+double db_simd_dot(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+double db_simd_l1(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+void db_simd_cosine(const unsigned char *a, const unsigned char *b, size_t stride, size_t n, double *dot,
+                    double *na, double *nb);
+float db_simd_l2sq_float(const float *a, const float *b, size_t n);
+float db_simd_dot_float(const float *a, const float *b, size_t n);
+float db_simd_l1_float(const float *a, const float *b, size_t n);
+long db_simd_sum(const long *values, const unsigned char *valid, const unsigned char *mask, size_t n, int *any);
+double db_simd_l2sq_portable(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+double db_simd_dot_portable(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+double db_simd_l1_portable(const unsigned char *a, const unsigned char *b, size_t stride, size_t n);
+void db_simd_cosine_portable(const unsigned char *a, const unsigned char *b, size_t stride, size_t n,
+                             double *dot, double *na, double *nb);
+float db_simd_l2sq_float_portable(const float *a, const float *b, size_t n);
+float db_simd_dot_float_portable(const float *a, const float *b, size_t n);
+float db_simd_l1_float_portable(const float *a, const float *b, size_t n);
+long db_simd_sum_portable(const long *values, const unsigned char *valid, const unsigned char *mask, size_t n,
+                          int *any);
 /* A vector value's numbers (vector.c), copied into *values (made, or
  * NULL when it is NULL or has a NULL element) and their count. */
 db_status_t db_vector_numbers(db_t *db, const db_value_t *v, double **values, size_t *count);

@@ -20,6 +20,7 @@
  * vector under the cosine distance or one with a non-finite element is
  * not in the graph: a query the graph cannot answer ranks every row. */
 #include "internal.h"
+#include "simd.h"
 #include <math.h>
 #include <float.h>
 
@@ -202,46 +203,9 @@ static hnsw_pair_t heap_pop(hnsw_heap_t *h)
  * SQL distance does. */
 static float distance(const struct db_index_vector *v, const float *a, const float *b)
 {
-    size_t i, n;
-    float s0, s1, s2, s3, d0, d1, d2, d3;
-    n = v->dimensions;
-    s0 = s1 = s2 = s3 = 0.0f;
-    i = 0;
-    if (v->metric == DB_VECTOR_L2) {
-        for (; i + 4 <= n; i += 4) {
-            d0 = a[i] - b[i];
-            d1 = a[i + 1] - b[i + 1];
-            d2 = a[i + 2] - b[i + 2];
-            d3 = a[i + 3] - b[i + 3];
-            s0 += d0 * d0;
-            s1 += d1 * d1;
-            s2 += d2 * d2;
-            s3 += d3 * d3;
-        }
-        for (; i < n; i++) {
-            d0 = a[i] - b[i];
-            s0 += d0 * d0;
-        }
-        return (s0 + s1) + (s2 + s3);
-    }
-    if (v->metric == DB_VECTOR_L1) {
-        for (; i + 4 <= n; i += 4) {
-            s0 += (float)fabs(a[i] - b[i]);
-            s1 += (float)fabs(a[i + 1] - b[i + 1]);
-            s2 += (float)fabs(a[i + 2] - b[i + 2]);
-            s3 += (float)fabs(a[i + 3] - b[i + 3]);
-        }
-        for (; i < n; i++) s0 += (float)fabs(a[i] - b[i]);
-        return (s0 + s1) + (s2 + s3);
-    }
-    for (; i + 4 <= n; i += 4) {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-    }
-    for (; i < n; i++) s0 += a[i] * b[i];
-    return -((s0 + s1) + (s2 + s3));
+    if (v->metric == DB_VECTOR_L2) return simd_l2sq_float(a, b, v->dimensions);
+    if (v->metric == DB_VECTOR_L1) return simd_l1_float(a, b, v->dimensions);
+    return -simd_dot_float(a, b, v->dimensions);
 }
 
 #define VECTOR_AT(v, node) ((v)->vectors + (size_t)(node) * (v)->dimensions)

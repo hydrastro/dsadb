@@ -1061,8 +1061,17 @@ static db_status_t sum_column(db_stmt_t *s, db_value_t *state, const mirror_colu
     size_t i;
     long w;
     int any;
+    unsigned long bound;
     any = 0;
     w = 0;
+    /* No sum of the column's values can leave the range: simd.c's lanes,
+     * without a check per value. */
+    bound = c->low < 0 ? 0UL - (unsigned long)c->low : (unsigned long)c->low;
+    if (c->high > 0 && (unsigned long)c->high > bound) bound = (unsigned long)c->high;
+    if (!c->count || bound <= (unsigned long)DB_INTEGER_MAX / c->count) {
+        w = db_simd_sum(c->values, c->valid, mask, n, &any);
+        n = 0;
+    }
     for (i = 0; i < n; i++) {
         long v;
         if (!(mask[i] & c->valid[i])) continue;

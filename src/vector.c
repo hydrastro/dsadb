@@ -397,45 +397,44 @@ static db_status_t finish_distance(db_stmt_t *s, const db_instruction_t *ins,
     return db_double_value(s->db, sum, ins->offset, out);
 }
 
+static int host_little(void)
+{
+    unsigned long probe;
+    probe = 1;
+    return *(const unsigned char *)&probe == 1 && sizeof(double) == 8;
+}
+
+/* A distance's sums over two vectors' doubles (simd.c's four lanes): the
+ * squares of the differences, the absolute differences, the products,
+ * or for the cosine the products and each one's squares. */
+static void distance_sums(int op, const unsigned char *a, const unsigned char *b, size_t stride, size_t n,
+                          double *sum, double *na, double *nb)
+{
+    *na = *nb = 0.0;
+    if (op == OP_L2_DISTANCE) *sum = db_simd_l2sq(a, b, stride, n);
+    else if (op == OP_L1_DISTANCE) *sum = db_simd_l1(a, b, stride, n);
+    else if (op == OP_NEG_INNER_PRODUCT || op == OP_INNER_PRODUCT) *sum = db_simd_dot(a, b, stride, n);
+    else db_simd_cosine(a, b, stride, n, sum, na, nb);
+}
+
 db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     vector_view_t a, b;
     db_status_t status;
-    double sum, x, y, na, nb;
+    double sum, na, nb;
     size_t i, n, m;
     db_value_clear(out);
     if (ins->index == 2 && args[0].type != DB_NULL && args[1].type != DB_NULL &&
         (ins->op != OP_SPACESHIP || db_is_array(args[0].type) || db_is_array(args[1].type)))
         s->search_stats.distance_calls++;
     if (ins->index == 2 && ins->op != OP_VECTOR_DIMS && ins->op != OP_VECTOR_NORM && ins->op != OP_L2_NORMALIZE &&
-        args[0].type != DB_NULL && args[1].type != DB_NULL &&
+        args[0].type != DB_NULL && args[1].type != DB_NULL && host_little() &&
         plain_doubles(&args[0], &n) && plain_doubles(&args[1], &m) && n == m) {
-        /* Two arrays of DOUBLEs, read in place: no copies per row. */
-        sum = na = nb = 0;
-        /* Dispatch once per vector. Sum in the original order, with
-         * exactly the same distance and zero-norm rules as the scalar VM. */
-        if (ins->op == OP_L2_DISTANCE) {
-            for (i = 0; i < n; i++) {
-                x = double_at(&args[0], i) - double_at(&args[1], i);
-                sum += x * x;
-            }
-        } else if (ins->op == OP_L1_DISTANCE) {
-            for (i = 0; i < n; i++) {
-                x = double_at(&args[0], i);
-                y = double_at(&args[1], i);
-                sum += x > y ? x - y : y - x;
-            }
-        } else if (ins->op == OP_NEG_INNER_PRODUCT || ins->op == OP_INNER_PRODUCT) {
-            for (i = 0; i < n; i++) sum += double_at(&args[0], i) * double_at(&args[1], i);
-        } else {
-            for (i = 0; i < n; i++) {
-                x = double_at(&args[0], i);
-                y = double_at(&args[1], i);
-                sum += x * y;
-                na += x * x;
-                nb += y * y;
-            }
-        }
+        /* Two arrays of DOUBLEs, read in place, each element after its
+         * tag byte: no copies per row. The same loops as converted
+         * operands' below, so both give the same bits. */
+        distance_sums(ins->op, (const unsigned char *)args[0].u.basic.text.data + 5,
+                      (const unsigned char *)args[1].u.basic.text.data + 5, 9, n, &sum, &na, &nb);
         return finish_distance(s, ins, args, NULL, NULL, n, sum, na, nb, out);
     }
     if (ins->op == OP_SPACESHIP && !db_is_array(args[0].type) && !db_is_array(args[1].type) &&
@@ -499,17 +498,8 @@ db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const 
         release(s->db, &b);
         return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, message);
     }
-    sum = na = nb = 0;
-    for (i = 0; i < a.count; i++) {
-        x = a.values[i];
-        y = b.values[i];
-        switch (ins->op) {
-        case OP_L2_DISTANCE: sum += (x - y) * (x - y); break;
-        case OP_L1_DISTANCE: sum += x > y ? x - y : y - x; break;
-        case OP_INNER_PRODUCT: case OP_NEG_INNER_PRODUCT: sum += x * y; break;
-        default: sum += x * y; na += x * x; nb += y * y; break;
-        }
-    }
+    distance_sums(ins->op, (const unsigned char *)a.values, (const unsigned char *)b.values, sizeof(double),
+                  a.count, &sum, &na, &nb);
     status = finish_distance(s, ins, args, a.values, b.values, a.count, sum, na, nb, out);
     release(s->db, &a);
     release(s->db, &b);

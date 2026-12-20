@@ -45,6 +45,25 @@ the SQL engine, the storage and the server, which every profile keeps.
 The point of a profile is a smaller surface to audit and to ship, not a
 much smaller file.
 
+## SIMD loops
+
+```sh
+make SIMD=1          # four lanes at once through GCC's vector extensions
+make SIMD=native     # the same, built for this machine's widest instructions
+make test-simd       # those loops against the portable ones, bit for bit
+```
+
+Vector distances, the float distances an HNSW search computes and a
+column mirror's integer sums run in four lanes in every build: element i
+in lane i mod 4, the elements past the last four in lane 0, the lanes
+added as (l0 + l1) + (l2 + l3). The portable loop is the reference;
+`SIMD=1` does each step for the four lanes at once, without fused
+multiply-adds, so its results are the same bits, which `make test-simd`
+checks over 369,200 sums of every scale. With GCC on x86-64 the flag
+gains nothing measurable, since the compiler already vectorizes the
+portable lanes at `-O2`; it is there for compilers and targets that do
+not.
+
 ## Testing a profile
 
 `make test-profile` builds the smallest profile into

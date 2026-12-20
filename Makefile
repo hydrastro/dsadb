@@ -26,10 +26,15 @@ OMITTABLE = gql native_graph period spatial fts vector kv
 OMIT_CFLAGS = $(foreach f,$(OMIT),$(if $(filter $(f),$(OMITTABLE)),-DDSADB_OMIT_$(shell echo $(f) | tr a-z A-Z),$(error unknown OMIT item $(f); choose from $(OMITTABLE))))
 DSADB_TZDIR ?=
 ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
+# SIMD loops (simd.c): make SIMD=1 adds and multiplies four lanes at once
+# with GCC's vector extensions, SIMD=native for this machine's widest
+# instructions too; the same bits as the portable loops either way.
+SIMD ?= 0
+SIMD_CFLAGS = $(if $(filter 1 native,$(SIMD)),-DDSADB_SIMD -ffp-contract=off) $(if $(filter native,$(SIMD)),-march=native)
 STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
-SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/incremental.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/hnsw.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/write_times.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c src/ledger.c src/arrow.c
+SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/transaction.c src/live.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/incremental.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/hnsw.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/write_times.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c src/ledger.c src/arrow.c src/simd.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -50,6 +55,10 @@ $(BUILD_DIR)/arrow.o: include/db_arrow.h
 
 $(BUILD_DIR)/zones.o: src/zones.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(ZONE_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
+
+$(BUILD_DIR)/simd.o $(BUILD_DIR)/hnsw.o: $(BUILD_DIR)/%.o: src/%.c src/simd.h include/db.h src/internal.h Makefile \
+  | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(SIMD_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
 $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/indexed_snapshot.o $(BUILD_DIR)/snapshot_file.o $(BUILD_DIR)/live.o: src/snapshot.h
 $(BUILD_DIR)/snapshot.o: src/paged_writer.inc
@@ -121,6 +130,23 @@ $(BUILD_DIR)/test-compress: tests/compress.c src/compress.c src/compress.h Makef
 .PHONY: test-compress
 test-compress: $(BUILD_DIR)/test-compress
 	./$(BUILD_DIR)/test-compress
+
+# simd.c's loops built both ways, portable and four lanes at once (make
+# SIMD=1), against the portable references: both print the same digest.
+$(BUILD_DIR)/test-simd: tests/test_simd.c src/simd.c src/simd.h src/internal.h include/db.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) -o $@ tests/test_simd.c src/simd.c -lm
+
+$(BUILD_DIR)/test-simd-lanes: tests/test_simd.c src/simd.c src/simd.h src/internal.h include/db.h Makefile \
+  | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -DDSADB_SIMD -ffp-contract=off $(INCLUDES) $(LDFLAGS) -o $@ \
+	  tests/test_simd.c src/simd.c -lm
+
+.PHONY: test-simd
+test-simd: $(BUILD_DIR)/test-simd $(BUILD_DIR)/test-simd-lanes
+	./$(BUILD_DIR)/test-simd > $(BUILD_DIR)/simd-portable.txt
+	./$(BUILD_DIR)/test-simd-lanes > $(BUILD_DIR)/simd-lanes.txt
+	cat $(BUILD_DIR)/simd-portable.txt $(BUILD_DIR)/simd-lanes.txt
+	test "$$(sed 's/.*digest //' $(BUILD_DIR)/simd-portable.txt)" = "$$(sed 's/.*digest //' $(BUILD_DIR)/simd-lanes.txt)"
 
 $(BUILD_DIR)/test-vector-ann: tests/vector_ann.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
@@ -364,7 +390,7 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings test-compress test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
+test-embedded: embedded test-postings test-compress test-simd test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology
 	./$(BUILD_DIR)/test-db
 	./$(BUILD_DIR)/test-kv
 	./$(BUILD_DIR)/test-graph-partition
