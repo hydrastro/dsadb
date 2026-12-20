@@ -803,6 +803,12 @@ const char *db_column_name(const db_stmt_t *stmt, size_t column);
 /* The type db_next's vector for the column will have; DB_NULL when no
  * value fixes it yet (SELECT ?, before the parameter is bound). */
 db_type_t db_column_type(const db_stmt_t *stmt, size_t column);
+/* An INTEGER, TEXT or DECIMAL column as PostgreSQL's RowDescription types
+ * it: int2 for SMALLINT, int8 for COUNT, integer SUMs and ranks, varchar
+ * or bpchar with a declared length, numeric with its precision and scale
+ * when every row has them; *size is the type's (-1 when it varies) and
+ * *typmod its modifier (-1 for none). 0 for other columns. */
+unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long *typmod);
 /* 1 when the statement must be prepared again before it runs: the
  * catalog, a table's columns, the default schema or the session's
  * language changed since it was prepared (a server prepares it again

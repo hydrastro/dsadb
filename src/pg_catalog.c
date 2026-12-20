@@ -68,6 +68,27 @@ static const pg_type_t *type_of(long oid)
     return NULL;
 }
 
+unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long *typmod)
+{
+    db_column_t c;
+    int type, bigint;
+    long oid;
+    *typmod = -1;
+    *size = -1;
+    type = (int)db_column_type(stmt, column);
+    if (type != DB_INTEGER && type != DB_TEXT && type != DB_DECIMAL) return 0;
+    db_result_wire(stmt, column, &c, &bigint);
+    if ((int)c.type != type) return 0;
+    c.domain = NULL;
+    if (bigint) {
+        *size = 8;
+        return 20;
+    }
+    oid = db_pg_type_oid(&c, typmod);
+    *size = oid == 21 ? 2 : oid == 23 ? 4 : -1;
+    return (unsigned long)oid;
+}
+
 /* A column's type oid and typmod, as PostgreSQL's catalog gives them. */
 long db_pg_type_oid(const db_column_t *c, long *typmod)
 {

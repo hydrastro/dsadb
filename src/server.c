@@ -467,6 +467,7 @@ typedef struct portal {
     const db_batch_t *batch;        /* A batch read, and the next row of it. */
     size_t row;
     unsigned long rows;             /* Rows sent so far. */
+    unsigned char *widths;          /* Binary INTEGER columns' bytes (integer_widths), or NULL. */
 } portal_t;
 
 /* ---- connections ------------------------------------------------------- */
@@ -1780,6 +1781,37 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
 
 /* ---- results ----------------------------------------------------------- */
 
+/* Result column i's type as PostgreSQL describes it: int2 for SMALLINT,
+ * int8 for COUNT, integer SUMs and ranks (INTEGER here), varchar(n) and
+ * bpchar(n) for declared lengths, numeric(p,s) for a fixed scale. */
+static unsigned long describe_column(db_stmt_t *stmt, size_t i, int *size, long *typmod)
+{
+    unsigned long oid;
+    int type;
+    type = (int)db_column_type(stmt, i);
+    oid = db_column_pg_type(stmt, i, size, typmod);
+    if (oid) return oid;
+    *typmod = -1;
+    if (type == DB_NULL) {
+        *size = -1;
+        return 25;
+    }
+    return type_oid(type, size);
+}
+
+/* The bytes of each binary INTEGER result column: 2, 4 or 8 as described. */
+static void integer_widths(db_stmt_t *stmt, unsigned char *widths, size_t count)
+{
+    size_t i;
+    int size;
+    long typmod;
+    for (i = 0; i < count; i++) {
+        widths[i] = 4;
+        if ((int)db_column_type(stmt, i) == DB_INTEGER && describe_column(stmt, i, &size, &typmod) != 23)
+            widths[i] = (unsigned char)size;
+    }
+}
+
 static void row_description(client_t *c, db_stmt_t *stmt, const short *formats, int format_count)
 {
     size_t at, i, columns;
@@ -1787,25 +1819,26 @@ static void row_description(client_t *c, db_stmt_t *stmt, const short *formats, 
     at = begin(&c->held, 'T');
     put_int16(&c->held, (long)columns);
     for (i = 0; i < columns; i++) {
-        int type, size, format;
+        int size, format;
         unsigned long oid;
-        type = (int)db_column_type(stmt, i);
-        oid = type == DB_NULL ? 25 : type_oid(type, &size);
-        if (type == DB_NULL) size = -1;
+        long typmod;
+        oid = describe_column(stmt, i, &size, &typmod);
         format = format_count == 1 ? formats[0] : (int)i < format_count ? formats[i] : 0;
         put_string(&c->held, db_column_name(stmt, i));
         put_int32(&c->held, 0);
         put_int16(&c->held, 0);
         put_int32(&c->held, (long)oid);
         put_int16(&c->held, size);
-        put_int32(&c->held, -1);
+        put_int32(&c->held, typmod);
         put_int16(&c->held, format);
     }
     finish(&c->held, at);
 }
 
-/* One row of batch as a DataRow; 0 when a binary format is not to be had. */
-static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short *formats, int format_count)
+/* One row of batch as a DataRow; 0 when a binary format is not to be had.
+ * widths: each binary INTEGER column's bytes (NULL: 4). */
+static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short *formats, int format_count,
+                    const unsigned char *widths)
 {
     size_t at, k, start;
     start = c->held.used;
@@ -1819,7 +1852,19 @@ static int data_row(client_t *c, const db_batch_t *batch, size_t r, const short 
         format = format_count == 1 ? formats[0] : (int)k < format_count ? formats[k] : 0;
         if (!v->valid[r]) { put_int32(&c->held, -1); continue; }
         integer = v->integers ? v->integers[r] : 0;
-        if (format == 1) {
+        if (format == 1 && v->type == DB_INTEGER && widths && widths[k] != 4) {
+            /* As int2 or int8, two's complement and big-endian. */
+            unsigned long bits;
+            unsigned char x[8];
+            int j, n;
+            n = widths[k];
+            bits = (unsigned long)integer;
+            for (j = 0; j < n; j++)
+                x[n - 1 - j] = j < (int)sizeof(bits) ? (unsigned char)((bits >> (8 * j)) & 0xFFUL) :
+                               (unsigned char)(integer < 0 ? 0xFF : 0);
+            put_int32(&c->held, n);
+            put_bytes(&c->held, x, (size_t)n);
+        } else if (format == 1) {
             if (!value_binary(&c->held, (int)v->type, integer, v->texts ? &v->texts[r] : NULL)) {
                 c->held.used = start;
                 return 0;
@@ -2489,6 +2534,7 @@ static void close_portal(portal_t *p)
     if (p->source && p->suspended) p->source->busy = 0;
     free(p->name);
     free(p->formats);
+    free(p->widths);
     free(p);
 }
 
@@ -2923,7 +2969,7 @@ again:
         row_description(c, stmt, NULL, 0);
         while ((status = db_next(stmt, &batch)) == DB_ROW) {
             size_t r;
-            for (r = 0; r < batch->row_count; r++) data_row(c, batch, r, NULL, 0);
+            for (r = 0; r < batch->row_count; r++) data_row(c, batch, r, NULL, 0, NULL);
             rows += (unsigned long)batch->row_count;
         }
         if (status != DB_DONE) {
@@ -3616,6 +3662,18 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     if (!p->started && !start_portal(s, c, p, sql)) return;
     if (db_column_count(p->stmt)) {
         unsigned long sent;
+        int k, binary;
+        for (k = binary = 0; k < p->format_count; k++) binary |= p->formats[k] == 1;
+        if (binary && !p->widths) {
+            /* Binary integers take the widths RowDescription gave them. */
+            p->widths = (unsigned char *)malloc(db_column_count(p->stmt));
+            if (!p->widths) {
+                send_error_fields(c, "ERROR", "53200", "out of memory", 0);
+                c->skipping = 1;
+                return;
+            }
+            integer_widths(p->stmt, p->widths, db_column_count(p->stmt));
+        }
         sent = 0;
         for (;;) {
             if (!p->batch || p->row >= p->batch->row_count) {
@@ -3644,7 +3702,7 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
                 settle_owner(s, c);
                 return;
             }
-            if (!data_row(c, p->batch, p->row, p->formats, p->format_count)) {
+            if (!data_row(c, p->batch, p->row, p->formats, p->format_count, p->widths)) {
                 send_error_fields(c, "ERROR", "0A000", "binary format is not supported for this column type", 0);
                 c->skipping = 1;
                 p->done = 1;

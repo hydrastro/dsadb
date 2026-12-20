@@ -132,6 +132,40 @@ def null_order(psycopg, server, program):
         other.stop()
 
 
+def wire_types(psycopg, server):
+    """RowDescription types columns as PostgreSQL does: int2 for SMALLINT
+    (and its MIN and MAX), int8 for COUNT, integer SUMs, ROW_NUMBER, RANK
+    and DENSE_RANK, varchar and bpchar with their lengths, numeric with its
+    precision and scale (none when unconstrained); binary results take
+    those widths."""
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    conn.execute("CREATE TABLE wire_t (i INTEGER, s SMALLINT, v VARCHAR(20), ch CHAR(3), n NUMERIC(10,2), u NUMERIC)")
+    conn.execute("INSERT INTO wire_t VALUES (1, 2, 'x', 'ab', 1.5, 2.25), (-5, -7, 'z', 'c', -2.75, 3)")
+    want = [("i", 23, 4, None), ("s", 21, 2, None), ("v", 1043, None, 20), ("ch", 1042, None, 3),
+            ("n", 1700, None, (10, 2)), ("u", 1700, None, None), ("count", 20, 8, None), ("sum", 20, 8, None),
+            ("max", 21, 2, None), ("row_number", 20, 8, None), ("rank", 20, 8, None), ("sum", 20, 8, None)]
+    sql = ("SELECT i, s, v, ch, n, u, count(*) OVER (), sum(i) OVER (), max(s) OVER (), row_number() OVER (ORDER BY i), "
+           "rank() OVER (ORDER BY i), sum(s) OVER () FROM wire_t ORDER BY i")
+    for binary in (False, True):
+        cur = conn.cursor(binary=binary)
+        cur.execute(sql)
+        got = []
+        for d in cur.description:
+            extra = d.display_size if d.type_code in (1042, 1043) else \
+                (d.precision, d.scale) if d.type_code == 1700 and d.precision is not None else None
+            got.append((d.name, d.type_code, d.internal_size if d.type_code in (20, 21, 23) else None, extra))
+        check(got, want, ("RowDescription", binary))
+        check(cur.fetchall(), [(-5, -7, "z", "c  ", decimal.Decimal("-2.75"), decimal.Decimal("3"), 2, -4, 2, 1, 1, -5),
+                               (1, 2, "x", "ab ", decimal.Decimal("1.50"), decimal.Decimal("2.25"), 2, -4, 2, 2, 2, -5)],
+              ("values", binary))
+    cur = conn.cursor(binary=True)
+    cur.execute("SELECT count(*), sum(i), min(s), max(s) FROM wire_t")
+    check(cur.fetchall(), [(2, -4, -7, 2)], "binary aggregates")
+    check([d.type_code for d in cur.description], [20, 20, 21, 21], "aggregate types")
+    conn.execute("DROP TABLE wire_t")
+    conn.close()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -2742,6 +2776,7 @@ def main():
                 prepared_again(psycopg, server)
                 like_escapes(psycopg, server)
                 null_order(psycopg, server, program)
+                wire_types(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)

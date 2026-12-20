@@ -378,6 +378,14 @@ keeps, its own features included.
   outside a transaction block completes with PostgreSQL's warning
   (25P01, "there is no transaction in progress"); with `AND CHAIN` it is
   an error, as in PostgreSQL. The library itself refuses both.
+- Result columns are typed on the wire as PostgreSQL types them: `int2`
+  for SMALLINT (and its MIN and MAX), `int8` for COUNT, SUM of integers,
+  ROW_NUMBER, RANK and DENSE_RANK (INTEGER inside the engine), `varchar`
+  and `bpchar` with their declared lengths, and `numeric` with its
+  precision and scale (none when unconstrained); binary results use the
+  same widths, so drivers such as asyncpg and the JDBC driver read the
+  types they expect. Not yet: `numeric` for SUM of BIGINT and `bigint`
+  for arithmetic on counts.
 - Over the server, NULLs sort above every value, last ascending and first
   descending, as in PostgreSQL (`default_null_order`; the library sorts
   them below, as SQLite does). Unnamed result columns take PostgreSQL's

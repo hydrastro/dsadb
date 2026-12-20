@@ -3741,6 +3741,12 @@ db_status_t db_cells_encode(db_t *db, const db_table_t *table, const db_value_t 
 size_t db_block_markers(const char *text, size_t *offsets, size_t room);
 /* A DECIMAL result column's precision and scale, when fixed (arrow.c). */
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale);
+/* Result column i as a table's column would describe it (a declared
+ * length, SMALLINT, a decimal's precision and scale: 0 precision when
+ * the scale depends on the rows); *bigint is set for what PostgreSQL
+ * types bigint and this engine INTEGER (COUNT, SUM of INTEGER,
+ * ROW_NUMBER, RANK, DENSE_RANK, over windows too). */
+void db_result_wire(db_stmt_t *s, size_t i, db_column_t *out, int *bigint);
 
 /* A table's column mirror, as dsadb_storage shows it. */
 typedef struct db_mirror_info {

@@ -3264,6 +3264,48 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
 
 /* A DECIMAL result column's precision and scale when every row has them
  * (1), or 0 when its scale depends on the rows (arrow.c). */
+void db_result_wire(db_stmt_t *s, size_t i, db_column_t *out, int *bigint)
+{
+    db_projection_t *p;
+    db_instruction_t *ins;
+    *bigint = 0;
+    memset(out, 0, sizeof(*out));
+    if (i >= ds_vec_size(&s->projections)) return;
+    if (result_column(s, i, out) && out->type == DB_DECIMAL) out->precision = out->scale = 0;
+    p = (db_projection_t *)ds_vec_at(&s->projections, i);
+    if (s->values_query || !p->program || out->type != DB_INTEGER || !ds_vec_size(&p->program->code)) return;
+    ins = (db_instruction_t *)ds_vec_back(&p->program->code);
+    if (ins->op == OP_AGG) {
+        const db_aggregate_t *a;
+        const db_instruction_t *arg;
+        a = (const db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
+        *bigint = a->kind == AGG_COUNT || a->kind == AGG_COUNT_IF || a->kind == AGG_REGR_COUNT ||
+                  (a->kind == AGG_SUM && a->argument && a->argument->type == DB_INTEGER);
+        /* MIN and MAX of a SMALLINT column are SMALLINT. */
+        if ((a->kind == AGG_MIN || a->kind == AGG_MAX) && a->argument && ds_vec_size(&a->argument->code)) {
+            const db_column_t *in;
+            arg = (const db_instruction_t *)ds_vec_back(&a->argument->code);
+            in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
+            if (in && in->smallint) out->smallint = 1;
+        }
+    } else if (ins->op == OP_WINDOW && ins->value.u.window) {
+        const db_window_t *w;
+        w = ins->value.u.window;
+        *bigint = w->fn == WIN_ROW_NUMBER || w->fn == WIN_RANK || w->fn == WIN_DENSE_RANK ||
+                  (w->fn == WIN_AGGREGATE && (w->aggregate == AGG_COUNT || w->aggregate == AGG_COUNT_IF ||
+                                              (w->aggregate == AGG_SUM && w->args[0] &&
+                                               w->args[0]->type == DB_INTEGER)));
+        if (w->fn == WIN_AGGREGATE && (w->aggregate == AGG_MIN || w->aggregate == AGG_MAX) && w->args[0] &&
+            ds_vec_size(&w->args[0]->code)) {
+            const db_instruction_t *arg;
+            const db_column_t *in;
+            arg = (const db_instruction_t *)ds_vec_back(&w->args[0]->code);
+            in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
+            if (in && in->smallint) out->smallint = 1;
+        }
+    }
+}
+
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale)
 {
     db_column_t c;
