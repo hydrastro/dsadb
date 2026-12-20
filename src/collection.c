@@ -100,7 +100,7 @@ static size_t element_size(int type, const db_value_t *v)
     case DB_BIGINT: case DB_DECIMAL: case DB_INTERVAL_YM: case DB_INTERVAL_DT: return 2 + PAIRS;
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: return 12;
     case DB_TIME_TZ: case DB_TIMESTAMP_TZ: return 14;
-    case DB_TEXT: case DB_BINARY: return 4 + v->u.basic.text.size;
+    case DB_TEXT: case DB_BINARY: case DB_JSONB: return 4 + v->u.basic.text.size;
     default: return 0;
     }
 }
@@ -125,7 +125,7 @@ static unsigned char *put_element(unsigned char *p, int type, const db_value_t *
         p[12] = (unsigned char)(((long)v->zone + 32768L) & 255L);
         p[13] = (unsigned char)((((long)v->zone + 32768L) >> 8) & 255L);
         return p + 14;
-    case DB_TEXT: case DB_BINARY:
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
         put32(p, (unsigned long)v->u.basic.text.size);
         if (v->u.basic.text.size) memcpy(p + 4, v->u.basic.text.data, v->u.basic.text.size);
         return p + 4 + v->u.basic.text.size;
@@ -196,7 +196,7 @@ static int get_element(const unsigned char **at, const unsigned char *end, int t
             p += 2;
         }
         break;
-    case DB_TEXT: case DB_BINARY:
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
         if (end - p < 4) return 0;
         n = get32(p);
         p += 4;
@@ -1360,6 +1360,136 @@ db_status_t db_collection_text(db_t *db, int type, const db_text_t *view, char *
     return DB_OK;
 }
 
+/* ---- PostgreSQL's array text ---------------------------------------------- */
+
+typedef struct pg_writer {
+    char *out;
+    size_t room, n;
+} pg_writer_t;
+
+static void pg_put(pg_writer_t *w, const char *s, size_t n)
+{
+    if (w->out && w->n < w->room) memcpy(w->out + w->n, s, n < w->room - w->n ? n : w->room - w->n);
+    w->n += n;
+}
+
+/* An element is quoted when it is empty, NULL's spelling, or holds a
+ * quote, a backslash, a brace, a comma or white space (array_out's). */
+static int pg_needs_quotes(const char *s, size_t n)
+{
+    size_t i;
+    if (!n || (n == 4 && (s[0] == 'N' || s[0] == 'n') && (s[1] == 'U' || s[1] == 'u') &&
+               (s[2] == 'L' || s[2] == 'l') && (s[3] == 'L' || s[3] == 'l')))
+        return 1;
+    for (i = 0; i < n; i++)
+        if (s[i] == '"' || s[i] == '\\' || s[i] == '{' || s[i] == '}' || s[i] == ',' || s[i] == ' ' ||
+            s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f')
+            return 1;
+    return 0;
+}
+
+static void pg_element(pg_writer_t *w, const char *s, size_t n)
+{
+    size_t i, from;
+    if (!pg_needs_quotes(s, n)) {
+        pg_put(w, s, n);
+        return;
+    }
+    pg_put(w, "\"", 1);
+    for (i = from = 0; i < n; i++)
+        if (s[i] == '"' || s[i] == '\\') {
+            pg_put(w, s + from, i - from);
+            pg_put(w, "\\", 1);
+            from = i;
+        }
+    pg_put(w, s + from, n - from);
+    pg_put(w, "\"", 1);
+}
+
+static void pg_array(pg_writer_t *w, int type, const db_text_t *view)
+{
+    static const char hex[] = "0123456789abcdef";
+    int element, valid, first;
+    size_t offset;
+    long integer;
+    db_text_t text;
+    char scratch[DB_ELEMENT_BUFFER];
+    element = type >= DB_MULTISET ? type - DB_MULTISET : type - DB_ARRAY;
+    pg_put(w, "{", 1);
+    offset = 0;
+    first = 1;
+    while (db_collection_next(view, (db_type_t)element, &offset, &valid, &integer, &text, scratch)) {
+        char number[32], interval[DB_INTERVAL_TEXT];
+        if (!first) pg_put(w, ",", 1);
+        first = 0;
+        if (!valid) {
+            pg_put(w, "NULL", 4);
+            continue;
+        }
+        if (element >= DB_ARRAY) {
+            pg_array(w, element, &text);
+            continue;
+        }
+        switch (element) {
+        case DB_INTEGER:
+            sprintf(number, "%ld", integer);
+            pg_put(w, number, strlen(number));
+            break;
+        case DB_BOOLEAN:
+            pg_put(w, integer ? "t" : "f", 1);
+            break;
+        case DB_BINARY: {
+            /* \x and hex digits; the backslash quotes it. */
+            size_t i;
+            pg_put(w, "\"\\\\x", 4);
+            for (i = 0; i < text.size; i++) {
+                pg_put(w, &hex[((const unsigned char *)text.data)[i] >> 4], 1);
+                pg_put(w, &hex[((const unsigned char *)text.data)[i] & 15], 1);
+            }
+            pg_put(w, "\"", 1);
+            break;
+        }
+        case DB_INTERVAL_YM: case DB_INTERVAL_DT:
+            pg_element(w, interval, db_interval_pg_text(element, text.data, text.size, interval));
+            break;
+        case DB_JSONB: {
+            size_t n;
+            char *json;
+            n = db_jsonb_view_text(&text, NULL, 0);
+            json = (char *)malloc(n + 1);
+            if (!json) {
+                pg_put(w, "NULL", 4);
+                break;
+            }
+            (void)db_jsonb_view_text(&text, json, n + 1);
+            pg_element(w, json, n);
+            free(json);
+            break;
+        }
+        case DB_TIMESTAMP_TZ: case DB_TIME_TZ:
+            /* +HH:00 as PostgreSQL writes it, +HH. */
+            if (text.size >= 6 && (text.data[text.size - 6] == '+' || text.data[text.size - 6] == '-') &&
+                text.data[text.size - 3] == ':' && text.data[text.size - 2] == '0' && text.data[text.size - 1] == '0')
+                text.size -= 3;
+            pg_element(w, text.data, text.size);
+            break;
+        default:
+            pg_element(w, text.data, text.size);
+        }
+    }
+    pg_put(w, "}", 1);
+}
+
+size_t db_array_pg_text(int type, const db_text_t *view, char *out, size_t room)
+{
+    pg_writer_t w;
+    w.out = out;
+    w.room = room;
+    w.n = 0;
+    pg_array(&w, type, view);
+    return w.n;
+}
+
 size_t db_collection_size(const db_text_t *view)
 {
     if (!view || view->size < 4) return 0;
@@ -1385,7 +1515,7 @@ int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *of
     if (v.type == DB_NULL) return 1;
     *valid = 1;
     if (v.type == DB_INTEGER || v.type == DB_BOOLEAN) *integer = v.u.basic.integer;
-    else if (db_is_string(v.type)) *text = v.u.basic.text;
+    else if (db_is_string(v.type) || v.type == DB_JSONB) *text = v.u.basic.text;
     else {
         text->data = buffer;
         text->size = db_is_interval(v.type) ? db_format_interval(&v, buffer) :

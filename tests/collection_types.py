@@ -713,7 +713,8 @@ def rules(folder):
          "CAST(MULTISET[2, 1] AS BIGINT MULTISET)", [([1, 2], ["ab"], [1, 2])])
     fails("SELECT CAST(ARRAY[1, 2, 3] AS INTEGER ARRAY[2])", "2202F", "right truncation")
     fails("SELECT CAST(ARRAY[1] AS INTEGER MULTISET)", "42804")
-    fails("SELECT CAST(ARRAY[1] AS VARCHAR(10))", "42804")
+    # To text, as PostgreSQL prints an array.
+    same("SELECT CAST(ARRAY[1] AS VARCHAR(10)), CAST(MULTISET[2, 1] AS TEXT)", [("{1}", "{1,2}")])
     fails("SELECT CAST(ARRAY['x'] AS INTEGER ARRAY)", "22018")
 
     # ARRAY(query) and MULTISET(query) keep the query's order and NULLs (6.37, 6.39).

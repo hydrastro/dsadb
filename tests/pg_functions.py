@@ -79,6 +79,20 @@ CASES = [
      "to_char(-(INTERVAL '3 04:05:06' DAY TO SECOND), 'DD \"d\" HH12 WW')",
      "to_char\tto_char", ["-01:-30 -1st\t-3 d -04 01"]),
 ]
+# Arrays as text: PostgreSQL's array text, from a cast, format and concat;
+# arrays of jsonb.
+CASES += [
+    ("SELECT CAST(ARRAY[1,2,3] AS TEXT), ARRAY['a b', 'c\"d', NULL]::text, ARRAY[1.5, 2]::text",
+     "array\tarray\tarray", ['{1,2,3}\t{"a b","c\\\\"d",NULL}\t{1.5,2}']),
+    ("SELECT ARRAY['null', 'NULL', '']::text, ARRAY[true,false]::text, ARRAY[]::int[]::text, ARRAY[1,2]::varchar(3)",
+     "array\tarray\tarray\tarray", ['{"null","NULL",""}\t{t,f}\t{}\t{1,']),
+    ("SELECT format('%s|%L', ARRAY[1,2], ARRAY['a']), concat('a', ARRAY[1], 'b'), concat_ws('-', ARRAY['x y'], 3)",
+     "format\tconcat\tconcat_ws", ["{1,2}|'{a}'\ta{1}b\t{\"x y\"}-3"]),
+    ("SELECT ARRAY['{\"a\":1}'::jsonb, NULL]::text, (ARRAY['{\"a\":1}'::jsonb])[1] -> 'a'",
+     "array\t?column?", ['{"{\\\\"a\\\\": 1}",NULL}\t1']),
+    ("SELECT ARRAY[E'\\\\x01'::bytea]::text, ARRAY[DATE '2024-01-02', NULL]::text",
+     "array\tarray", ['{"\\\\\\\\x01"}\t{2024-01-02,NULL}']),
+]
 ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"), ("SELECT format('%')", "22023"),
           ("SELECT to_char(INTERVAL '1' DAY, 'Mon')", "22007"), ("SELECT to_char(INTERVAL '1' DAY, 'D')", "22007"),
           ("SELECT string_agg(s, ',' ORDER BY s) OVER () FROM fa", "0A000"),

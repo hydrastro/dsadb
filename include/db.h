@@ -358,6 +358,10 @@ db_status_t db_close(db_t *db);
 size_t db_collection_size(const db_text_t *view);
 int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *offset, int *valid,
                        long *integer, db_text_t *text, char buffer[DB_ELEMENT_BUFFER]);
+/* A collection's text as PostgreSQL prints an array ({1,2}, {"a b",NULL},
+ * {{1,2},{3,4}}): at most room bytes of it into out (which may be NULL);
+ * its whole length. */
+size_t db_array_pg_text(int type, const db_text_t *view, char *out, size_t room);
 
 const db_error_t *db_last_error(const db_t *db);
 void db_memory_stats(const db_t *db, db_memory_stats_t *out);

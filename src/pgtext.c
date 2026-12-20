@@ -45,19 +45,6 @@ static void put_byte(pgtext_t *b, int c)
     pgtext_put(b, &ch, 1);
 }
 
-static int needs_array_quotes(const char *s, size_t n)
-{
-    size_t i;
-    if (!n || (n == 4 && (s[0] == 'N' || s[0] == 'n') && (s[1] == 'U' || s[1] == 'u') &&
-               (s[2] == 'L' || s[2] == 'l') && (s[3] == 'L' || s[3] == 'l')))
-        return 1;
-    for (i = 0; i < n; i++)
-        if (s[i] == '"' || s[i] == '\\' || s[i] == '{' || s[i] == '}' || s[i] == ',' || s[i] == ' ' ||
-            s[i] == '\t' || s[i] == '\n' || s[i] == '\r')
-            return 1;
-    return 0;
-}
-
 /* An interval view as PostgreSQL prints it ("postgres" style). */
 static void interval_text(pgtext_t *b, int type, const char *s, size_t n)
 {
@@ -112,40 +99,13 @@ static void scalar_text(pgtext_t *b, int type, long integer, const char *text, s
     }
 }
 
+/* An array as PostgreSQL prints it (the library's db_array_pg_text, which
+ * CAST(array AS TEXT) writes too). */
 static void array_text(pgtext_t *b, int type, const db_text_t *view)
 {
-    int element, valid, first;
-    size_t offset;
-    long integer;
-    db_text_t text;
-    char scratch[DB_ELEMENT_BUFFER];
-    element = type >= DB_MULTISET ? type - DB_MULTISET : type - DB_ARRAY;
-    put_byte(b, '{');
-    offset = 0;
-    first = 1;
-    while (db_collection_next(view, (db_type_t)element, &offset, &valid, &integer, &text, scratch)) {
-        if (!first) put_byte(b, ',');
-        first = 0;
-        if (!valid) { pgtext_put(b, "NULL", 4); continue; }
-        if (element >= DB_ARRAY) { array_text(b, element, &text); continue; }
-        {
-            pgtext_t one;
-            memset(&one, 0, sizeof(one));
-            scalar_text(&one, element, integer, text.data, text.size);
-            if (one.failed) b->failed = 1;
-            else if (needs_array_quotes((const char *)one.data, one.used)) {
-                size_t i;
-                put_byte(b, '"');
-                for (i = 0; i < one.used; i++) {
-                    if (one.data[i] == '"' || one.data[i] == '\\') put_byte(b, '\\');
-                    put_byte(b, one.data[i]);
-                }
-                put_byte(b, '"');
-            } else pgtext_put(b, one.data, one.used);
-            free(one.data);
-        }
-    }
-    put_byte(b, '}');
+    size_t n;
+    n = db_array_pg_text(type, view, NULL, 0);
+    if (pgtext_reserve(b, n)) b->used += db_array_pg_text(type, view, (char *)b->data + b->used, n);
 }
 
 void pgtext_value(pgtext_t *b, int type, long integer, const db_text_t *view)

@@ -2580,9 +2580,15 @@ collection column and domain. The C API binds collections with
 `db_collection_next`; the Python module binds a list as an array, a
 `collections.Counter`, a `set` or a `frozenset` as a multiset (and a
 `dict` as its JSON text), and returns lists (a multiset's sorted, NULLs
-first); the CLI prints `ARRAY[...]` literals. Not done: a
-collection of collections, and `UNNEST(?)` needs a CAST to type its
-parameter.
+first); the CLI prints `ARRAY[...]` literals. A collection cast to a
+character type (`CAST(a AS TEXT)`, `a::varchar(n)`), and one that
+`format`, `concat` or `concat_ws` writes, reads as PostgreSQL prints an
+array: `{1,2,3}`, `{"a b","c\"d",NULL}`, an element quoted when it is
+empty, `NULL` in any case, or holds a quote, a backslash, a brace, a
+comma or white space; booleans `t` and `f`; `JSONB` elements as their
+JSON text, quoted. Arrays of `JSONB` are stored like arrays of text. Not
+done: a collection of collections, and `UNNEST(?)` needs a CAST to type
+its parameter.
 
 ## Roles and privileges
 

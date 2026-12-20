@@ -704,6 +704,17 @@ static db_status_t format_text(db_stmt_t *s, const db_instruction_t *ins, const 
                 text.data = type == 'L' ? "NULL" : "";
                 text.size = type == 'L' ? 4 : 0;
                 size = text.size;
+            } else if (db_is_collection(value->type)) {
+                /* An array as PostgreSQL prints it. */
+                char *copy;
+                size = db_array_pg_text(value->type, &value->u.basic.text, NULL, 0);
+                copy = (char *)db_text_alloc(s, size + 1);
+                if (!copy) return db_alloc_error(s->db);
+                (void)db_array_pg_text(value->type, &value->u.basic.text, copy, size);
+                text.data = copy;
+                text.size = size;
+                size = type == 's' ? text.size : type == 'I' ? db_quote_ident(text.data, text.size, NULL) :
+                       db_quote_literal(text.data, text.size, NULL);
             } else {
                 db_value_t shown;
                 shown = db_zone_reading(s->db, value);
@@ -795,6 +806,16 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
                     db_text_t form;
                     form.data = buffer;
                     form.size = db_format_reading(s->db, &args[i], buffer);
+                    if (!append(dst,&used,form)) goto too_large;
+                } else if (db_is_collection(args[i].type)) {
+                    /* An array as PostgreSQL prints it. */
+                    db_text_t form;
+                    char *copy;
+                    form.size = db_array_pg_text(args[i].type, &args[i].u.basic.text, NULL, 0);
+                    copy = (char *)db_text_alloc(s, form.size + 1);
+                    if (!copy) return db_alloc_error(s->db);
+                    (void)db_array_pg_text(args[i].type, &args[i].u.basic.text, copy, form.size);
+                    form.data = copy;
                     if (!append(dst,&used,form)) goto too_large;
                 } else if (!append_form(dst,&used,&args[i], buffer)) goto too_large;
                 joined=1;

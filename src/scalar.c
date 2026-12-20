@@ -606,17 +606,17 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
             if (!i && actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
-            if (db_is_collection(actual) || actual == DB_PAIR) goto mismatch;
+            if (actual == DB_PAIR) goto mismatch;
         }
         *out = DB_TEXT;
         return DB_OK;
     }
     if (op == OP_CONCAT || op == OP_CONCAT_WS) {
         /* CONCAT and CONCAT_WS take any values, as CAST (x AS TEXT) writes
-         * them; NULLs are left out. */
+         * them (an array as PostgreSQL prints it); NULLs are left out. */
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
-            if (db_is_collection(actual) || actual == DB_PAIR) goto mismatch;
+            if ((db_is_collection(actual) && op == OP_CONCAT_WS && !i) || actual == DB_PAIR) goto mismatch;
         }
         *out = DB_TEXT;
         return DB_OK;
@@ -633,6 +633,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op == OP_CAST || op == OP_TRY_CAST) {
         actual = (int)args[0].u.basic.integer;
+        if (db_is_collection(actual) && ins->value.type == DB_TEXT) {
+            /* A collection to text: PostgreSQL's array text ({1,2}). */
+            *out = DB_TEXT;
+            return DB_OK;
+        }
         if (db_is_collection(ins->value.type) || db_is_collection(actual)) {
             /* A collection casts to a collection of its kind, element by
              * element (6.13). */
@@ -1725,6 +1730,14 @@ bad_boolean:
         } else if (args->type == DB_BOOLEAN) {
             out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
+        } else if (db_is_collection(args->type)) {
+            len = db_array_pg_text(args->type, &args->u.basic.text, NULL, 0);
+            copy = (char *)db_text_alloc(stmt, len + 1);
+            if (!copy) return db_alloc_error(db);
+            (void)db_array_pg_text(args->type, &args->u.basic.text, copy, len);
+            copy[len] = '\0';
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = len;
         } else {
             len = db_is_interval(args->type) ? db_format_interval(args,buf) :
                   db_is_temporal(args->type) ? db_format_reading(db,args,buf) :
