@@ -59,7 +59,7 @@ def scoping(dsadb):
     check(show(db, "checkpoint_pages"), "1024", "default")
     check(show(db, "paged_secondary"), "off", "version 1 indexes by default")
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
-    check(show(db, "wal_writer_delay"), "200", "default")
+    check(show(db, "wal_writer_delay"), "200ms", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
     check(len(db.execute("SHOW ALL")), 56, "SHOW ALL rows")
     check(show(db, "vector_index_scans"), "on", "HNSW indexes read by default")
@@ -89,14 +89,14 @@ def scoping(dsadb):
     db.execute("SET synchronous_commit TO DEFAULT")
     check(show(db, "synchronous_commit"), "on", "DEFAULT")
     db.execute("SET checkpoint_pages = 64, wal_writer_delay TO '5'")
-    check((show(db, "checkpoint_pages"), show(db, "wal_writer_delay")), ("64", "5"), "two at once")
+    check((show(db, "checkpoint_pages"), show(db, "wal_writer_delay")), ("64", "5ms"), "two at once")
     check(db.execute("SELECT current_setting('Checkpoint_Pages')"), [("64",)], "current_setting")
     check(db.execute("SHOW CHECKPOINT_PAGES"), [("64",)], "case")
     db.execute("RESET checkpoint_pages")
     check(show(db, "checkpoint_pages"), "1024", "RESET")
     db.execute("SET synchronous_commit = off")
     db.execute("RESET ALL")
-    check((show(db, "synchronous_commit"), show(db, "wal_writer_delay")), ("on", "200"), "RESET ALL")
+    check((show(db, "synchronous_commit"), show(db, "wal_writer_delay")), ("on", "200ms"), "RESET ALL")
     # Transactions: a rollback undoes SET; SET LOCAL ends with the transaction.
     db.execute("BEGIN")
     db.execute("SET synchronous_commit = off")
@@ -130,10 +130,10 @@ def scoping(dsadb):
     check(show(db, "synchronous_commit"), "on", "set_config applied")
     check(db.execute("SELECT set_config('search_path', 'public', false)"), [("public",)], "foreign name")
     db.execute("BEGIN")
-    check(db.execute("SELECT set_config('wal_writer_delay', '50', true)"), [("50",)], "local set_config")
-    check(show(db, "wal_writer_delay"), "50", "local set_config applied")
+    check(db.execute("SELECT set_config('wal_writer_delay', '50', true)"), [("50ms",)], "local set_config")
+    check(show(db, "wal_writer_delay"), "50ms", "local set_config applied")
     db.execute("COMMIT")
-    check(show(db, "wal_writer_delay"), "200", "local set_config ended")
+    check(show(db, "wal_writer_delay"), "200ms", "local set_config ended")
     check(db.execute("SELECT current_setting('no_such', true)"), [(None,)], "missing_ok")
     check(db.execute("SELECT current_setting(name) FROM (VALUES ('checkpoint_pages')) AS v(name)"),
           [("8",)], "computed name")
@@ -468,12 +468,40 @@ def compaction(dsadb, root):
     db.close()
 
 
+def time_units(dsadb):
+    """Times take and show PostgreSQL's units: a number of milliseconds,
+    or a number (a fraction allowed) with us, ms, s, min, h or d, rounded
+    to the nearest millisecond, half to even; SHOW gives the largest unit
+    the value is a whole number of, pg_settings the milliseconds and 'ms'."""
+    db = dsadb.connect()
+    for given, shown in (("0", "0"), ("200", "200ms"), ("5000", "5s"), ("1500", "1500ms"), ("60000", "1min"),
+                         ("3600000", "1h"), ("'1.5s'", "1500ms"), ("'500us'", "0"), ("'1500us'", "2ms"),
+                         ("'2.6ms'", "3ms"), ("'5 ms'", "5ms"), ("'2min'", "2min"), ("'1d'", "1d")):
+        db.execute("SET lock_timeout = " + given)
+        check(show(db, "lock_timeout"), shown, ("lock_timeout", given))
+    check(db.execute("SELECT setting, unit, vartype FROM pg_settings WHERE name = 'lock_timeout'"),
+          [("86400000", "ms", "integer")], "pg_settings: milliseconds and the unit")
+    for bad in ("'5MS'", "'abc'", "'-5'", "'1y'", "'2d'"):
+        fails(db, "SET lock_timeout = " + bad, "22023", dsadb)
+    db.execute("SET statement_timeout = '90s'")
+    check(show(db, "statement_timeout"), "90s", "statement_timeout")
+    check(db.execute("SELECT current_setting('statement_timeout')"), [("90s",)], "current_setting")
+    db.execute("SET log_min_duration_statement = -1")
+    check(show(db, "log_min_duration_statement"), "-1", "a negative time is bare")
+    db.execute("SET log_min_duration_statement = '250ms'")
+    check(show(db, "log_min_duration_statement"), "250ms", "log_min_duration_statement")
+    db.execute("SET wal_writer_delay = '1s'")
+    check(show(db, "wal_writer_delay"), "1s", "wal_writer_delay")
+    db.close()
+
+
 def main():
     module_path, library, program = sys.argv[1], sys.argv[2], sys.argv[3]
     old_module = os.environ.get("DSADB_OLD_MODULE")
     rounds = int(os.environ.get("DSADB_SETTINGS_ROUNDS", "6"))
     dsadb = load(module_path)
     scoping(dsadb)
+    time_units(dsadb)
     c_api(library)
     with tempfile.TemporaryDirectory() as root:
         cli(program, os.path.join(root, "cli"))

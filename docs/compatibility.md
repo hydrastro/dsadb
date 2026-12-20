@@ -370,8 +370,14 @@ keeps, its own features included.
   `pg_table_is_visible()` and `pg_get_userbyid()` exist, and so does the
   rest of the catalog psql's `\d` reads (see
   [Passwords](server.md#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
-- `SET statement_timeout = ms`: a statement that runs longer (in
-  processor time) is cancelled with SQLSTATE 57014 and the next one runs.
+- `SET statement_timeout = ms` (or `'5s'`, `'2min'`: times take
+  PostgreSQL's units, and `SHOW` gives them back so): a statement that
+  runs longer (in processor time) is cancelled with SQLSTATE 57014 and
+  the next one runs.
+- Over the server, a plain `COMMIT` or `ROLLBACK` (`END`, `ABORT`)
+  outside a transaction block completes with PostgreSQL's warning
+  (25P01, "there is no transaction in progress"); with `AND CHAIN` it is
+  an error, as in PostgreSQL. The library itself refuses both.
 - Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
   channel [, 'payload']`, delivered at once outside a transaction block,
   at its COMMIT inside one and never after ROLLBACK; server-side cursors

@@ -17,6 +17,13 @@ made in its transaction, as PostgreSQL's does. A build changes a default
 with `-DDSADB_DEFAULT_<NAME>=value` (a structure's as a string:
 `-DDSADB_DEFAULT_GROUP_MAP='"robin_hood"'`).
 
+A time (`wal_writer_delay`, `statement_timeout`, `lock_timeout`,
+`log_min_duration_statement`) takes PostgreSQL's units: a number of
+milliseconds, or a number with `us`, `ms`, `s`, `min`, `h` or `d`
+(`SET lock_timeout = '1.5s'`), rounded to the nearest millisecond. `SHOW`
+gives it in the largest unit it is a whole number of (`1500ms`, `2min`),
+and `pg_settings` its milliseconds with the unit `ms`.
+
 | setting | default | what it switches |
 | --- | --- | --- |
 | `synchronous_commit` | on | off: a commit returns once its log is written, synced at the next checkpoint, synchronous commit or close, or once the last sync is `wal_writer_delay` old: a system crash can lose those commits, never consistency (a killed process loses none) |

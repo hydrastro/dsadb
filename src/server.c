@@ -1300,6 +1300,51 @@ static int ends_failed_block(char w[3][32])
     return !strcmp(w[0], "rollback") || !strcmp(w[0], "abort") || !strcmp(w[0], "commit") || !strcmp(w[0], "end");
 }
 
+/* COMMIT, END, ROLLBACK or ABORT, with WORK or TRANSACTION and AND NO
+ * CHAIN at most: 'C' for a commit, 'R' for a rollback, else 0. */
+static int plain_end(const char *sql)
+{
+    char word[16], last[16];
+    const char *p;
+    size_t n, count;
+    int kind, chain;
+    kind = chain = 0;
+    last[0] = '\0';
+    for (p = sql, count = 0;;) {
+        while (*p && !isalpha((unsigned char)*p)) {
+            if (*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ';') return 0;
+            p++;
+        }
+        if (!*p) break;
+        for (n = 0; isalpha((unsigned char)*p); p++)
+            if (n < sizeof(word) - 1) word[n++] = (char)tolower((unsigned char)*p);
+        word[n] = '\0';
+        if (count++ == 0) {
+            if (!strcmp(word, "commit") || !strcmp(word, "end")) kind = 'C';
+            else if (!strcmp(word, "rollback") || !strcmp(word, "abort")) kind = 'R';
+            else return 0;
+        } else if (!strcmp(word, "chain")) {
+            if (strcmp(last, "no")) chain = 1;
+        } else if (strcmp(word, "work") && strcmp(word, "transaction") && strcmp(word, "and") && strcmp(word, "no"))
+            return 0;
+        strcpy(last, word);
+    }
+    return chain ? 0 : kind;
+}
+
+/* A plain COMMIT or ROLLBACK outside a transaction block warns and
+ * completes, as PostgreSQL's do (the library refuses it: 25P01). */
+static int ends_no_block(server_t *s, client_t *c, const char *sql)
+{
+    int kind;
+    if (c->failed || db_in_transaction(s->db)) return 0;
+    kind = plain_end(sql);
+    if (!kind) return 0;
+    send_notice(c, "WARNING", "25P01", "there is no transaction in progress", NULL);
+    command_complete(c, kind == 'C' ? "COMMIT" : "ROLLBACK");
+    return 1;
+}
+
 /* ---- values ------------------------------------------------------------ */
 
 static int little_endian(void)
@@ -2782,6 +2827,10 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
         server_statement(s, c, sql);
         return 1;
     }
+    if (ends_no_block(s, c, sql)) {
+        settle_owner(s, c);
+        return 1;
+    }
     if (pgtext_copy_target(sql, strlen(sql), &at, &in)) {
         int ok;
         if (!in) {
@@ -3539,6 +3588,11 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         c->failed = 0;
         c->rolled_back = 1;
         command_complete(c, "ROLLBACK");
+        settle_owner(s, c);
+        return;
+    }
+    if (!p->started && ends_no_block(s, c, sql)) {
+        p->done = 1;
         settle_owner(s, c);
         return;
     }

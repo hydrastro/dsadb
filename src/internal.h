@@ -2037,6 +2037,7 @@ const char *db_setting_description(int which);
 long db_setting_default(int which);
 int db_setting_is_spec(int which);
 const char *db_setting_type(int which);
+const char *db_setting_unit(int which);
 const char *db_setting_category(int which);
 int db_setting_parse(int which, const char *text, size_t size, long *out);
 void db_setting_text(const db_t *db, int which, char *out, size_t room);

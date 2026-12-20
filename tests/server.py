@@ -261,6 +261,20 @@ def errors_and_blocks(psycopg, server):
     check(cur.statusmessage, "COMMIT", "commit tag")
     cur.execute("SELECT id FROM t WHERE id > 500 ORDER BY id")
     check(cur.fetchall(), [(501,), (502,)], "savepoint")
+    # A plain COMMIT or ROLLBACK outside a block warns and completes, as
+    # PostgreSQL's do; with AND CHAIN it is an error.
+    notices = []
+    conn.add_notice_handler(lambda d: notices.append((d.severity, d.sqlstate, d.message_primary)))
+    for sql, tag in (("ROLLBACK", "ROLLBACK"), ("END", "COMMIT"), ("COMMIT WORK AND NO CHAIN", "COMMIT"),
+                     ("ABORT", "ROLLBACK")):
+        check(conn.execute(sql).statusmessage, tag, sql + " outside a block")
+    check(notices, [("WARNING", "25P01", "there is no transaction in progress")] * 4, "each warns")
+    try:
+        conn.execute("COMMIT AND CHAIN")
+        got = None
+    except psycopg.Error as e:
+        got = (e.sqlstate, e.diag.message_primary)
+    check(got, ("25P01", "COMMIT AND CHAIN can only be used in transaction blocks"), "AND CHAIN outside a block")
     # COMMIT of a failed block is a ROLLBACK.
     cur.execute("BEGIN")
     cur.execute("INSERT INTO t (id) VALUES (503)")
@@ -562,7 +576,10 @@ def deadlock_policies(psycopg, server):
     a.execute("BEGIN")
     a.execute("UPDATE dp SET v = 300 WHERE id = 1")
     b.execute("SET lock_timeout = 200")
-    check(b.execute("SHOW lock_timeout").fetchone(), ("200",), "lock_timeout is a setting")
+    check(b.execute("SHOW lock_timeout").fetchone(), ("200ms",), "lock_timeout is a setting, shown with its unit")
+    b.execute("SET lock_timeout = '0.2s'")
+    check(b.execute("SELECT setting, unit FROM pg_settings WHERE name = 'lock_timeout'").fetchone(), ("200", "ms"),
+          "a time takes PostgreSQL's units")
     b.execute("BEGIN")
     b.execute("SAVEPOINT s")
     started = time.monotonic()
@@ -1098,7 +1115,7 @@ def serializable(psycopg, server):
     c = psycopg.connect(server.dsn(), autocommit=True,
                         options="-c default_transaction_isolation=serializable --statement-timeout=5000")
     check(c.execute("SHOW default_transaction_isolation").fetchone(), ("serializable",), "options -c")
-    check(c.execute("SHOW statement_timeout").fetchone(), ("5000",), "options --name=value")
+    check(c.execute("SHOW statement_timeout").fetchone(), ("5s",), "options --name=value")
     c.close()
     try:
         psycopg.connect(server.dsn(), options="-c serializable_isolation=sometimes").close()

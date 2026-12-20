@@ -6,7 +6,9 @@
 #include "settings_defaults.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef DSADB_DEFAULT_SYNCHRONOUS_COMMIT
@@ -209,6 +211,7 @@
 #define SETTING_SCHEDULER 5        /* concurrency_control's. */
 #define SETTING_DEADLOCK 6         /* deadlock_policy's. */
 #define SETTING_CHOICE 7           /* One of choices, by number. */
+#define SETTING_MS 8               /* Milliseconds, with PostgreSQL's time units. */
 
 typedef struct setting_def {
     const char *name;
@@ -265,10 +268,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "checkpoint_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_CHECKPOINT_PAGES,
       "a live database checkpoints after a commit once its log holds this many 4096-byte pages; 0 only on "
       "CHECKPOINT", NULL },
-    { "wal_writer_delay", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_WAL_WRITER_DELAY,
+    { "wal_writer_delay", SETTING_MS, 0, 86400000L, DSADB_DEFAULT_WAL_WRITER_DELAY,
       "milliseconds: with synchronous_commit off, a commit still syncs the log once the last sync is this old, "
       "which bounds the commits a crash can lose; 0 never by time", NULL },
-    { "statement_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_STATEMENT_TIMEOUT,
+    { "statement_timeout", SETTING_MS, 0, 86400000L, DSADB_DEFAULT_STATEMENT_TIMEOUT,
       "milliseconds of processor time a statement may run before it is cancelled (57014); 0 without limit", NULL },
     { "columnar_scans", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COLUMNAR_SCANS,
       "on: aggregates over one table read its INTEGER columns as arrays kept while the table is unchanged; "
@@ -307,7 +310,7 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "cycle fails with 40P01), no_wait (fails, 55P03), wait_die (an older transaction waits, a younger "
       "fails with 40P01) or wound_wait (an older one dooms the younger holder and goes on, a younger waits)",
       DSADB_DEFAULT_DEADLOCK_POLICY },
-    { "lock_timeout", SETTING_INT, 0, 86400000L, DSADB_DEFAULT_LOCK_TIMEOUT,
+    { "lock_timeout", SETTING_MS, 0, 86400000L, DSADB_DEFAULT_LOCK_TIMEOUT,
       "milliseconds a statement of this session waits in the server for a row another transaction locked "
       "before it fails (55P03); 0 waits until that transaction ends", NULL },
     { "hll_precision", SETTING_INT, 4, 16, DSADB_DEFAULT_HLL_PRECISION,
@@ -336,7 +339,7 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "predicate_lock_map", SETTING_MAP, 0, 0, 0,
       "the hash map a SERIALIZABLE transaction keeps the keys and tables it read and wrote in: any map kind",
       DSADB_DEFAULT_PRED_LOCK_MAP },
-    { "log_min_duration_statement", SETTING_INT, -1, 2147483647L, DSADB_DEFAULT_LOG_MIN_DURATION,
+    { "log_min_duration_statement", SETTING_MS, -1, 2147483647L, DSADB_DEFAULT_LOG_MIN_DURATION,
       "milliseconds: a server logs (to its standard error) each statement of this session that ran at least "
       "this long, with its text; 0 every statement, -1 none", NULL },
     { "log_statement", SETTING_CHOICE, 0, 3, DSADB_DEFAULT_LOG_STATEMENT,
@@ -530,8 +533,71 @@ const char *db_setting_choice_name(int which, long value)
 /* pg_settings' vartype. */
 const char *db_setting_type(int which)
 {
-    return settings[which].kind == SETTING_BOOL ? "bool" : settings[which].kind == SETTING_INT ? "integer" :
+    return settings[which].kind == SETTING_BOOL ? "bool" :
+           settings[which].kind == SETTING_INT || settings[which].kind == SETTING_MS ? "integer" :
            settings[which].kind == SETTING_CHOICE ? "enum" : "string";
+}
+
+/* pg_settings' unit: "ms" for a time, else NULL. */
+const char *db_setting_unit(int which)
+{
+    return settings[which].kind == SETTING_MS ? "ms" : NULL;
+}
+
+/* PostgreSQL's time units, in milliseconds, largest first. */
+static const struct {
+    const char *name;
+    double ms;
+} time_units[] = {
+    { "d", 86400000.0 }, { "h", 3600000.0 }, { "min", 60000.0 }, { "s", 1000.0 }, { "ms", 1.0 }, { "us", 0.001 }
+};
+
+/* A time as PostgreSQL takes one: a number, a fraction allowed, then a
+ * unit (us, ms, s, min, h, d; none: milliseconds), spaces between them
+ * allowed. Rounded to the nearest millisecond, half to even. */
+static int parse_ms(const char *text, size_t size, long *out)
+{
+    char buffer[64], *end;
+    double value, whole, part;
+    size_t i, n;
+    if (!size || size >= sizeof(buffer)) return 0;
+    memcpy(buffer, text, size);
+    buffer[size] = '\0';
+    if (!isdigit((unsigned char)buffer[0]) && buffer[0] != '-' && buffer[0] != '.') return 0;
+    value = strtod(buffer, &end);
+    if (end == buffer) return 0;
+    while (*end == ' ') end++;
+    if (*end) {
+        n = strlen(end);
+        for (i = 0; i < sizeof(time_units) / sizeof(*time_units); i++)
+            if (strlen(time_units[i].name) == n && !memcmp(end, time_units[i].name, n)) break;
+        if (i == sizeof(time_units) / sizeof(*time_units)) return 0;
+        value *= time_units[i].ms;
+    }
+    if (value > 2147483647.0 || value < -2147483648.0) return 0;
+    whole = floor(value);
+    part = value - whole;
+    if (part > 0.5 || (part == 0.5 && fmod(whole, 2.0) != 0.0)) whole += 1.0;
+    *out = (long)whole;
+    return 1;
+}
+
+/* A time as PostgreSQL shows one: in the largest unit it is a whole
+ * number of, 0 and negative values bare. */
+static void show_ms(long value, char *out, size_t room)
+{
+    size_t i;
+    if (room < 24) {
+        if (room) out[0] = '\0';
+        return;
+    }
+    if (value <= 0) {
+        sprintf(out, "%ld", value);
+        return;
+    }
+    for (i = 0; i < sizeof(time_units) / sizeof(*time_units) - 1; i++)
+        if (value % (long)time_units[i].ms == 0) break;
+    sprintf(out, "%ld%s", value / (long)time_units[i].ms, time_units[i].name);
 }
 
 /* pg_settings' category. */
@@ -603,7 +669,9 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
         else return 0;
         return 1;
     }
-    {
+    if (d->kind == SETTING_MS) {
+        if (!parse_ms(text, size, &value)) return 0;
+    } else {
         int negative;
         negative = size && text[0] == '-' && d->minimum < 0;
         if (negative) text++, size--;
@@ -646,6 +714,10 @@ void db_setting_text(const db_t *db, int which, char *out, size_t room)
     if (settings[which].kind == SETTING_BOOL) {
         strncpy(out, db->settings[which] ? "on" : "off", room);
         out[room - 1] = '\0';
+        return;
+    }
+    if (settings[which].kind == SETTING_MS) {
+        show_ms(db->settings[which], out, room);
         return;
     }
     if (room >= 24) sprintf(out, "%ld", db->settings[which]);

@@ -433,6 +433,10 @@ db_status_t db_control(db_stmt_t *stmt)
         }
         return DB_OK;
     }
+    if (!db->transaction && stmt->chain && (stmt->kind == ST_COMMIT || stmt->kind == ST_ROLLBACK))
+        return db_fail_state(db, "25P01", DB_STATE, 0, stmt->kind == ST_COMMIT ?
+                             "COMMIT AND CHAIN can only be used in transaction blocks" :
+                             "ROLLBACK AND CHAIN can only be used in transaction blocks");
     if (!db->transaction) return db_fail(db, DB_STATE, 0, "no active transaction");
     if (stmt->kind == ST_COMMIT) {
         /* Deferred constraints decide the commit; a violation rolls back. */

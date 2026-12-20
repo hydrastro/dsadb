@@ -1811,14 +1811,20 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
         for (i = 0; i < DB_SETTING_COUNT && status == DB_OK; i++) {
             char text[64], boot[64];
             long saved;
-            db_setting_text(db, (int)i, text, sizeof(text));
+            const char *unit;
+            /* A time: its number of milliseconds, the unit beside it. */
+            unit = db_setting_unit((int)i);
+            if (unit) sprintf(text, "%ld", db->settings[i]);
+            else db_setting_text(db, (int)i, text, sizeof(text));
             saved = db->settings[i];
             db->settings[i] = db_setting_default((int)i);
-            db_setting_text(db, (int)i, boot, sizeof(boot));
+            if (unit) sprintf(boot, "%ld", db->settings[i]);
+            else db_setting_text(db, (int)i, boot, sizeof(boot));
             db->settings[i] = saved;
             v[0] = text_value(db_setting_name((int)i));
             v[1] = text_value(text);
-            db_value_clear(&v[2]);
+            if (unit) v[2] = text_value(unit);
+            else db_value_clear(&v[2]);
             v[3] = text_value(db_setting_category((int)i));
             v[4] = text_value(db_setting_description((int)i));
             v[5] = text_value("user");
