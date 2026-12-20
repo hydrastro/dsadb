@@ -425,6 +425,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/two_hop_random.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 

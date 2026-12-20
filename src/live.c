@@ -36,6 +36,8 @@ struct db_live {
     unsigned long deferred, checkpoints;
     int opening, limit_hit;
     db_keyring_t *keys;             /* An encrypted store's (cipher.c). */
+    char *path;                     /* As opened. */
+    struct db_archive *retained;    /* Its replication slots' history (stream.c). */
 };
 
 /* The key a live directory opens or is made with. */
@@ -98,6 +100,7 @@ int db_live_close(db_t *db)
     live = db->live;
     if (live == NULL) return 0;
     failed = log_flush(db) != DS_OK;
+    db_retention_close(db, 0);
     db_paged_close(db);
     db_live_index_close(db);
     ds_page_store_close(&live->wal);
@@ -106,9 +109,20 @@ int db_live_close(db_t *db)
     db_keyring_free(db, live->keys);
     if (live->writer_fd >= 0) (void)close(live->writer_fd);
     if (live->directory >= 0) (void)close(live->directory);
+    db_free(db, live->path);
     db_free(db, live);
     db->live = NULL;
     return failed ? -1 : 0;
+}
+
+const char *db_live_path(db_t *db)
+{
+    return db && db->live && db->live->mode == LIVE_RESIDENT ? db->live->path : NULL;
+}
+
+struct db_archive **db_live_retained(db_t *db)
+{
+    return db && db->live && db->live->mode == LIVE_RESIDENT && db->live->path ? &db->live->retained : NULL;
 }
 
 static db_status_t wal_open(db_t *db)
@@ -687,6 +701,12 @@ db_status_t db_vacuum(db_t *db)
     status = db_write_times_purge(db);
     if (status != DB_OK) return status;
     if (db->live != NULL) {
+        /* The segments the compaction rewrites are in the slots' history,
+         * durably, first: the lazy commits synced, then the history. */
+        if (db->live->retained && log_flush(db) != DS_OK)
+            return db_fail(db, DB_IO, 0, "cannot sync the log before the compaction");
+        status = db_retention_sync(db);
+        if (status != DB_OK) return status;
         status = write_live(db, 1, db->live_index);
         if (status != DB_OK) return status;
     }
@@ -1220,6 +1240,8 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     live->directory = live->writer_fd = live->data_fd = live->log_fd = -1;
     live->mode = mode;
     db->live = live;
+    live->path = db_copy(db, path, strlen(path));
+    if (!live->path) return db_alloc_error(db);
     if (!existing && mkdir(path, 0700) != 0 && errno != EEXIST) return DB_IO;
     dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return errno == ENOENT ? DB_NOT_FOUND : DB_IO;
@@ -1321,8 +1343,12 @@ static db_status_t open_live_keyed(const db_config_t *config, const live_key_t *
         if (paged == LIVE_WRITER && !db->live_index)
             status = db_fail(db, DB_STATE, 0, "paged writes require a live index");
     }
+    /* The replication slots' history: what a crash took from its end is
+     * written again as the replay reads the store's segments. */
+    if (status == DB_OK && !paged && !snapshot) status = db_retention_open(db, 0);
     if (status == DB_OK)
         status = snapshot ? seed(db) : db_delta_replay(db, &db->live->wal);
+    if (status == DB_OK && !paged && !snapshot) status = db_retention_settled(db);
     if (status == DB_OK && (paged == LIVE_WRITER || paged == LIVE_MIGRATION)) {
         struct stat info;
         if (!fstatat(db_live_directory(db), "dsadb.prepared", &info, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)

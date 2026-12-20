@@ -92,6 +92,10 @@ struct db_archive {
     double last_time, failed_time, reset_time;
     char error[200];
     db_keyring_t *keys;             /* The store's, when its files are sealed. */
+    /* The store's own history for its replication slots (dsadb.slots):
+     * synced before a compaction and at close, not every second, since
+     * opening the store writes again what a crash took from its end. */
+    int retained;
 };
 
 /* ---- bytes and time ---------------------------------------------------- */
@@ -234,18 +238,21 @@ db_status_t db_stream_written(db_t *db, int kind)
     return DB_OK;
 }
 
-static void archive_append(db_t *db, const pending_t *p);
+static void archive_append(db_t *db, struct db_archive *a, const pending_t *p);
 
 /* The log is synced: what was written is durable, and goes out. */
 void db_stream_synced(db_t *db)
 {
     size_t i, n;
+    struct db_archive **retained;
     if (!db->stream_pending_ready || !(n = ds_vec_size(&db->stream_pending))) return;
     for (i = 0; i < n; i++) {
         pending_t *p;
         db_stream_record_t r;
         p = (pending_t *)ds_vec_at(&db->stream_pending, i);
-        if (db->archive) archive_append(db, p);
+        if (db->archive) archive_append(db, db->archive, p);
+        retained = db_live_retained(db);
+        if (retained && *retained) archive_append(db, *retained, p);
         if (db->stream_fn) {
             r.kind = p->kind;
             r.serial = p->serial;
@@ -265,7 +272,7 @@ db_status_t db_set_change_stream(db_t *db, db_stream_fn fn, void *user)
     if (!db) return DB_ERROR;
     db->stream_fn = fn;
     db->stream_user = user;
-    db->stream_capture = fn != NULL || db->archive != NULL;
+    db->stream_capture = fn != NULL || db->archive != NULL || db_retaining(db);
     return DB_OK;
 }
 
@@ -730,10 +737,8 @@ static int read_archive_file(const char *path, unsigned long first, char identit
     return altered ? -3 : 0;
 }
 
-static void archive_failed(db_t *db, const char *what)
+static void archive_failed(struct db_archive *a, const char *what)
 {
-    struct db_archive *a;
-    a = db->archive;
     a->failed++;
     a->failed_time = now_double();
     archive_file_name(a->first, a->failed_name);
@@ -742,17 +747,15 @@ static void archive_failed(db_t *db, const char *what)
     a->fd = -1;
 }
 
-static int archive_start_file(db_t *db, unsigned long first)
+static int archive_start_file(db_t *db, struct db_archive *a, unsigned long first)
 {
-    struct db_archive *a;
     unsigned char head[SEALED_HEAD];
     char name[40], full[1100];
-    a = db->archive;
     archive_file_name(first, name);
     sprintf(full, "%.1000s/%s", a->path, name);
     a->fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
     if (a->fd < 0) {
-        archive_failed(db, "cannot create an archive file");
+        archive_failed(a, "cannot create an archive file");
         return 0;
     }
     memset(head, 0, sizeof(head));
@@ -763,7 +766,7 @@ static int archive_start_file(db_t *db, unsigned long first)
     put32(head + 28, first & 0xFFFFFFFFUL);
     if (a->keys) db_keyring_check(a->keys, head + ARCHIVE_HEAD);
     if (write_all(a->fd, head, a->keys ? SEALED_HEAD : ARCHIVE_HEAD) != 0) {
-        archive_failed(db, "cannot write an archive file");
+        archive_failed(a, "cannot write an archive file");
         return 0;
     }
     (void)sync_directory(a->path);
@@ -772,11 +775,9 @@ static int archive_start_file(db_t *db, unsigned long first)
     return 1;
 }
 
-static void archive_sync_file(db_t *db)
+static void archive_sync_file(struct db_archive *a)
 {
-    struct db_archive *a;
-    a = db->archive;
-    if (a->fd >= 0 && sync_fd(a->fd) != 0) archive_failed(db, "cannot sync an archive file");
+    if (a->fd >= 0 && sync_fd(a->fd) != 0) archive_failed(a, "cannot sync an archive file");
     a->synced = now_double();
 }
 
@@ -795,45 +796,42 @@ static int put_sealed(void *user, const unsigned char *chunk, size_t size)
 }
 
 /* The head, the record's bytes sealed and the trailer: 1 when written. */
-static int append_sealed(db_t *db, const unsigned char *head, const pending_t *p)
+static int append_sealed(db_t *db, struct db_archive *a, const unsigned char *head, const pending_t *p)
 {
     unsigned char aad[16 + RECORD_HEAD - 8], trailer[SEAL_TRAILER];
     sealing_t w;
-    if (write_all(db->archive->fd, head, RECORD_HEAD) != 0) return 0;
+    if (write_all(a->fd, head, RECORD_HEAD) != 0) return 0;
     record_aad(aad, db_identity(db), head);
-    w.fd = db->archive->fd;
+    w.fd = a->fd;
     w.crc = 0;
-    if (!db_keyring_seal_chunks(db->archive->keys, aad, sizeof(aad), p->bytes, p->bytes ? p->size : 0, put_sealed,
-                                &w, trailer))
+    if (!db_keyring_seal_chunks(a->keys, aad, sizeof(aad), p->bytes, p->bytes ? p->size : 0, put_sealed, &w, trailer))
         return 0;
     put32(trailer + SEAL_TRAILER - 4, db_crc32(w.crc, trailer, SEAL_TRAILER - 4));
-    return write_all(db->archive->fd, trailer, sizeof(trailer)) == 0;
+    return write_all(a->fd, trailer, sizeof(trailer)) == 0;
 }
 
-static void archive_append(db_t *db, const pending_t *p)
+static void archive_append(db_t *db, struct db_archive *a, const pending_t *p)
 {
-    struct db_archive *a;
     unsigned char head[RECORD_HEAD];
-    a = db->archive;
     if (p->serial <= a->last) return;
     if (a->fd < 0 || p->serial != a->last + 1) {
         /* A file of its own after a gap, or after a failure. */
         if (a->fd >= 0) {
-            archive_sync_file(db);
+            archive_sync_file(a);
             (void)close(a->fd);
             a->fd = -1;
         }
-        if (!archive_start_file(db, p->serial)) return;
+        if (!archive_start_file(db, a, p->serial)) return;
     }
     record_head(head, p, a->keys != NULL);
     if (a->keys) {
-        if (!append_sealed(db, head, p)) {
-            archive_failed(db, "cannot append to an archive file");
+        if (!append_sealed(db, a, head, p)) {
+            archive_failed(a, "cannot append to an archive file");
             return;
         }
         a->size += SEAL_TRAILER;
     } else if (write_all(a->fd, head, sizeof(head)) != 0 || (p->size && write_all(a->fd, p->bytes, p->size) != 0)) {
-        archive_failed(db, "cannot append to an archive file");
+        archive_failed(a, "cannot append to an archive file");
         return;
     }
     a->size += RECORD_HEAD + (long)p->size;
@@ -842,10 +840,10 @@ static void archive_append(db_t *db, const pending_t *p)
     a->last_time = now_double();
     archive_file_name(a->first, a->last_name);
     if (a->size >= DSADB_ARCHIVE_FILE_BYTES) {
-        archive_sync_file(db);
+        archive_sync_file(a);
         if (a->fd >= 0) (void)close(a->fd);
         a->fd = -1;
-    } else if (a->last_time - a->synced >= 1.0) archive_sync_file(db);
+    } else if (!a->retained && a->last_time - a->synced >= 1.0) archive_sync_file(a);
 }
 
 /* The history's directory in an archive: DIR/identity when there is one
@@ -938,7 +936,7 @@ static int keep_keys(const db_keyring_t *keys, const char *path)
 void db_archive_keys_changed(db_t *db)
 {
     if (db && db->archive && db->archive->keys && !keep_keys(db->archive->keys, db->archive->path))
-        archive_failed(db, "cannot keep the store's key file in the archive");
+        archive_failed(db->archive, "cannot keep the store's key file in the archive");
 }
 
 /* Archiving into directory (made if missing), in its directory for this
@@ -955,7 +953,7 @@ db_status_t db_set_archive(db_t *db, const char *directory)
     db_clear_error(db);
     if (!directory) {
         db_archive_close(db);
-        db->stream_capture = db->stream_fn != NULL;
+        db->stream_capture = db->stream_fn != NULL || db_retaining(db);
         return DB_OK;
     }
     if (!db->live) return db_fail(db, DB_STATE, 0, "archiving needs a live database (--database)");
@@ -1053,7 +1051,7 @@ db_status_t db_archive_switch(db_t *db)
 {
     if (!db || !db->archive) return DB_OK;
     if (db->archive->fd >= 0) {
-        archive_sync_file(db);
+        archive_sync_file(db->archive);
         if (db->archive->fd >= 0) (void)close(db->archive->fd);
         db->archive->fd = -1;
     }
@@ -1064,7 +1062,7 @@ void db_archive_close(db_t *db)
 {
     if (!db || !db->archive) return;
     if (db->archive->fd >= 0) {
-        archive_sync_file(db);
+        archive_sync_file(db->archive);
         if (db->archive->fd >= 0) (void)close(db->archive->fd);
     }
     if (db->archive->lock >= 0) (void)close(db->archive->lock);
@@ -1310,6 +1308,275 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
         db->applied_micros = record->micros;
     }
     return status;
+}
+
+/* ---- the store's own history for its replication slots ---------------------- */
+
+/* A live store with replication slots keeps the records they have not
+ * confirmed in dsadb.slots, beside its pages: files as an archive's,
+ * appended as the log is synced. Unlike an archive's they are not synced
+ * every second. The store itself holds every segment since its last
+ * compaction, so opening it writes again what a crash took from the end
+ * of the files (db_retention_heal), and a compaction syncs them before it
+ * rewrites the segments (db_retention_sync). The files every slot has
+ * confirmed go (db_retention_prune); the last slot's drop removes the
+ * directory. One process holds a store alone (resident), so one writer. */
+
+#define RETAINED_NAME "dsadb.slots"
+#define NO_SERIAL ((unsigned long)-1)
+
+static int retained_dir(db_t *db, char out[1100])
+{
+    const char *store;
+    store = db_live_path(db);
+    if (!store || strlen(store) + sizeof(RETAINED_NAME) + 1 > 1000) return 0;
+    sprintf(out, "%s/%s", store, RETAINED_NAME);
+    return 1;
+}
+
+int db_retaining(db_t *db)
+{
+    struct db_archive **slot;
+    slot = db_live_retained(db);
+    return slot && *slot;
+}
+
+static struct db_archive *retained_of(db_t *db)
+{
+    struct db_archive **slot;
+    slot = db_live_retained(db);
+    return slot ? *slot : NULL;
+}
+
+/* The history's files go (its lock and directory stay). */
+static void remove_retained_files(const char *path)
+{
+    archive_files_t files;
+    size_t i;
+    char name[40], full[1100];
+    if (list_archive(path, &files) != 0) return;
+    for (i = 0; i < files.count; i++) {
+        archive_file_name(files.firsts[i], name);
+        sprintf(full, "%.1000s/%s", path, name);
+        (void)unlink(full);
+    }
+    free(files.firsts);
+    (void)sync_directory(path);
+}
+
+/* A history that begins at the store's serial: its first file, empty,
+ * names the next one. */
+static db_status_t begin_retained(db_t *db, struct db_archive *a)
+{
+    if (a->fd >= 0) (void)close(a->fd);
+    a->fd = -1;
+    remove_retained_files(a->path);
+    a->last = db->stream_serial;
+    if (!archive_start_file(db, a, a->last + 1)) return db_fail(db, DB_IO, 0, "cannot write the slots' history");
+    archive_sync_file(a);
+    return a->fd >= 0 ? DB_OK : db_fail(db, DB_IO, 0, "cannot sync the slots' history");
+}
+
+static void retained_free(db_t *db, struct db_archive *a)
+{
+    if (a->fd >= 0) {
+        archive_sync_file(a);
+        if (a->fd >= 0) (void)close(a->fd);
+    }
+    if (a->lock >= 0) (void)close(a->lock);
+    db_free(db, a);
+}
+
+/* The slots' history opened: made (create) to begin at the store's next
+ * serial, or found beside the store and gone on with after its last whole
+ * record (a torn one cut off). Files of another history, or that do not
+ * read, begin again once the store is open (db_retention_settled). */
+db_status_t db_retention_open(db_t *db, int create)
+{
+    struct db_archive **slot, *a;
+    archive_files_t files;
+    char path[1100], identity[17];
+    struct stat st;
+    int lock;
+    slot = db_live_retained(db);
+    if (!slot) return create ? db_fail_state(db, "55000", DB_STATE, 0, "replication slots need a live database that "
+                                             "one process holds (--database)") : DB_OK;
+    if (*slot) return DB_OK;
+    if (!retained_dir(db, path)) return db_fail(db, DB_RANGE, 0, "the store's path is too long for its slots' history");
+    if (stat(path, &st) != 0) {
+        if (!create) return DB_OK;
+        if (mkdir(path, 0700) != 0 && errno != EEXIST)
+            return db_fail(db, DB_IO, 0, "cannot make the slots' history directory");
+        (void)sync_directory(db_live_path(db));
+    } else if (!S_ISDIR(st.st_mode)) return db_fail(db, DB_FORMAT, 0, "dsadb.slots is not a directory");
+    lock = lock_history(path);
+    if (lock < 0) return db_fail(db, lock == -2 ? DB_BUSY : DB_IO, 0, "cannot lock the slots' history");
+    a = (struct db_archive *)db_alloc(db, sizeof(*a));
+    if (!a) {
+        (void)close(lock);
+        return db_alloc_error(db);
+    }
+    memset(a, 0, sizeof(*a));
+    strcpy(a->path, path);
+    a->fd = -1;
+    a->lock = lock;
+    a->retained = 1;
+    a->last = NO_SERIAL;
+    a->reset_time = a->synced = now_double();
+    a->keys = db_store_keys(db);
+    if (list_archive(path, &files) != 0) {
+        retained_free(db, a);
+        return db_fail(db, DB_IO, 0, "cannot read the slots' history");
+    }
+    if (files.count) {
+        unsigned long last, first;
+        unsigned char sealed_by[16];
+        long end;
+        int stopped, format;
+        first = files.firsts[files.count - 1];
+        if (read_archive_file(path, first, identity, &last, &end, NULL, NULL, &stopped, a->keys, &format,
+                              sealed_by) == 0 && !strcmp(identity, db_identity(db)) &&
+            format == (a->keys ? ARCHIVE_OURS : ARCHIVE_PLAIN)) {
+            char name[40], full[1100];
+            archive_file_name(first, name);
+            sprintf(full, "%.1000s/%s", path, name);
+            a->fd = open(full, O_WRONLY | O_APPEND);
+            if (a->fd >= 0 && ftruncate(a->fd, (off_t)end) != 0) {
+                (void)close(a->fd);
+                a->fd = -1;
+            }
+            if (a->fd >= 0) {
+                a->first = first;
+                a->size = end;
+                a->last = last;
+            }
+        }
+    }
+    free(files.firsts);
+    *slot = a;
+    db->stream_capture = 1;
+    if (create && a->last == NO_SERIAL) return begin_retained(db, a);
+    return DB_OK;
+}
+
+/* Opening the store: the segments its replay reads that the history
+ * lacks go to it (an image's as a marker, without its bytes). */
+int db_retention_wants(db_t *db, unsigned long serial)
+{
+    struct db_archive *a;
+    a = retained_of(db);
+    return a && a->last != NO_SERIAL && serial > a->last;
+}
+
+void db_retention_heal(db_t *db, int kind, unsigned long serial, const unsigned char *bytes, size_t size)
+{
+    struct db_archive *a;
+    pending_t p;
+    a = retained_of(db);
+    if (!a || a->last == NO_SERIAL || serial <= a->last) return;
+    memset(&p, 0, sizeof(p));
+    p.kind = kind;
+    p.serial = serial;
+    now_parts(&p.seconds, &p.micros);
+    p.bytes = (unsigned char *)bytes;
+    p.size = bytes ? size : 0;
+    archive_append(db, a, &p);
+}
+
+/* The store open: what was healed made durable; a history ahead of the
+ * store (an older copy of the store put back) or none readable begins
+ * again at the store's serial. */
+db_status_t db_retention_settled(db_t *db)
+{
+    struct db_archive *a;
+    a = retained_of(db);
+    if (!a) return DB_OK;
+    if (a->last == NO_SERIAL || a->last > db->stream_serial) return begin_retained(db, a);
+    archive_sync_file(a);
+    return DB_OK;
+}
+
+/* Before a compaction rewrites the store's segments, the history holds
+ * them durably. */
+db_status_t db_retention_sync(db_t *db)
+{
+    struct db_archive *a;
+    unsigned long failed;
+    a = retained_of(db);
+    if (!a) return DB_OK;
+    failed = a->failed;
+    if (a->fd >= 0) archive_sync_file(a);
+    if (sync_directory(a->path) != 0 || a->failed != failed)
+        return db_fail(db, DB_IO, 0, "cannot sync the slots' history before the compaction");
+    return DB_OK;
+}
+
+/* The files whose records every slot has confirmed (all at or before
+ * serial) go; the one being written stays. */
+void db_retention_prune(db_t *db, unsigned long serial)
+{
+    struct db_archive *a;
+    archive_files_t files;
+    size_t i;
+    char name[40], full[1100];
+    a = retained_of(db);
+    if (!a || list_archive(a->path, &files) != 0) return;
+    for (i = 0; i + 1 < files.count; i++) {
+        if (files.firsts[i + 1] > serial + 1 || files.firsts[i] == a->first) break;
+        archive_file_name(files.firsts[i], name);
+        sprintf(full, "%.1000s/%s", a->path, name);
+        (void)unlink(full);
+    }
+    free(files.firsts);
+}
+
+/* At close; or (remove) when the last slot goes, with its directory. */
+void db_retention_close(db_t *db, int remove)
+{
+    struct db_archive **slot;
+    char path[1100];
+    slot = db_live_retained(db);
+    if (!slot || !*slot) return;
+    strcpy(path, (*slot)->path);
+    retained_free(db, *slot);
+    *slot = NULL;
+    if (remove) {
+        char lock[1100];
+        remove_retained_files(path);
+        sprintf(lock, "%.1000s/.lock", path);
+        (void)unlink(lock);
+        (void)rmdir(path);
+        (void)sync_directory(db_live_path(db));
+    }
+    db->stream_capture = db->stream_fn != NULL || db->archive != NULL;
+}
+
+db_status_t db_slot_history_read(db_t *db, unsigned long from,
+                                 int (*fn)(void *user, const db_stream_record_t *record), void *user,
+                                 unsigned long *next)
+{
+    struct db_archive *a;
+    int stopped;
+    if (!db || !next) return DB_ERROR;
+    *next = from;
+    a = retained_of(db);
+    if (!a) return DB_OK;
+    return read_history_dir(db, a->path, NULL, from, NO_SERIAL, fn, user, next, &stopped, NULL, 0);
+}
+
+int db_slot_history_first(db_t *db, unsigned long *first)
+{
+    struct db_archive *a;
+    archive_files_t files;
+    a = retained_of(db);
+    if (!a || list_archive(a->path, &files) != 0) return 0;
+    if (!files.count) {
+        free(files.firsts);
+        return 0;
+    }
+    *first = files.firsts[0];
+    free(files.firsts);
+    return 1;
 }
 
 /* ---- base backups ------------------------------------------------------------ */

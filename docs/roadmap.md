@@ -34,7 +34,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. Write-optimized storage is its own task (W03). |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates (with HAVING), DISTINCT and joined rows from each statement's changes. | Cubes answered from incremental views; outer joins in them (A04). |
 | Vector | Exact SQL metrics; [HNSW indexes](sql.md#hnsw-indexes) by any of pgvector's four distances, whose graph proposes the rows of `ORDER BY` a distance `LIMIT n` and the statement ranks them exactly under its snapshot, `WHERE` and row policies, kept as rows change and in snapshots and compactions, its nodes in floats or eight bits; opt-in native C/Python cosine candidate search. | |
-| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
+| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | One thread serves every connection (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
 ## Local search and transactions
 
@@ -242,9 +242,12 @@ privileges and policies and ranks exactly.
   commit once it holds the record rather than once it has applied it.
 - **The server on more than one core (S12).** One thread serves every
   connection today; it is fast for a single core, but it is one core.
-- **Changes in PostgreSQL's format (S06).** Logical replication between
-  dsadb servers uses this engine's own protocol. Sending `pgoutput`
-  would let PostgreSQL's subscribers and Debezium read the same changes.
+- **Replica identity settings.** `ALTER TABLE ... REPLICA IDENTITY`
+  (FULL, NOTHING, USING INDEX) is not read yet: a table's key decides
+  what `pgoutput` sends for its updates and deletes.
+- **Finer LSNs.** An LSN is a commit's serial, so the changes of one
+  commit share it. Positions within a commit would let tools that resume
+  or stop at a change's LSN do so exactly.
 - **Automatic failover (C01, C02).** A deterministic simulation of
   failures first, then leader election with fencing over the existing
   log stream, so a standby takes over without an outside tool such as

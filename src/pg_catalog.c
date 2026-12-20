@@ -1991,6 +1991,65 @@ static void subscription_seen_row(void *user, const db_subscription_t *sub)
 
 /* Logical replication's catalog (logical.c): the owner's alone reads the
  * subscriptions' connections, as PostgreSQL keeps subconninfo. */
+typedef struct slot_seen {
+    db_t *db;
+    db_table_t *view;
+    db_status_t status;
+} slot_seen_t;
+
+/* The server's walsender streaming the slot: its pid and the serial its
+ * consumer has flushed (fresher than the slot's row, kept lazily). */
+static long slot_streamer(db_t *db, const char *name, unsigned long *flushed)
+{
+    db_replication_t r;
+    size_t i;
+    if (!db->replication) return 0;
+    for (i = 0; db->replication(db->replication_user, i, &r); i++)
+        if (!r.receiver && r.slot && !strcmp(r.slot, name)) {
+            if (r.flushed > *flushed) *flushed = r.flushed;
+            return r.pid;
+        }
+    return 0;
+}
+
+static void slot_seen(void *user, const char *name, const char *plugin, unsigned long confirmed)
+{
+    slot_seen_t *w;
+    db_value_t v[16];
+    char lsn[40];
+    unsigned long first;
+    long pid;
+    w = (slot_seen_t *)user;
+    if (w->status != DB_OK) return;
+    nulls(v, 16);
+    pid = slot_streamer(w->db, name, &confirmed);
+    sprintf(lsn, "%lX/%lX", (confirmed >> 16) >> 16, confirmed & 0xFFFFFFFFUL);
+    v[0] = text(name);
+    v[1] = text(plugin);
+    v[2] = text("logical");
+    v[3] = integer(16384);
+    v[4] = text("dsadb");
+    v[5] = v[14] = v[15] = boolean(0);
+    v[6] = boolean(pid != 0);
+    if (pid) v[7] = integer(pid);
+    v[10] = v[11] = text(lsn);
+    /* lost: the history the store keeps begins after what it needs. */
+    v[12] = text(db_slot_history_first(w->db, &first) && confirmed + 1 < first ? "lost" : "reserved");
+    w->status = db_info_append(w->db, w->view, v);
+}
+
+/* pg_replication_slots: PostgreSQL's logical slots (logical.c). */
+static db_status_t slot_rows(db_t *db, db_table_t *view)
+{
+    slot_seen_t w;
+    db_status_t status;
+    w.db = db;
+    w.view = view;
+    w.status = DB_OK;
+    status = db_slots(db, slot_seen, &w);
+    return status != DB_OK ? status : w.status;
+}
+
 static db_status_t logical_rows(db_t *db, db_table_t *view)
 {
     logical_walk_t w;
@@ -2369,9 +2428,10 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         cells[17] = integer(db_setting_global(db, DB_SETTING_EVICTION_TARGET));
         return db_info_append(db, view, cells);
     }
+    case INFO_PG_REPLICATION_SLOTS: return slot_rows(db, view);
     case INFO_PG_STAT_DATABASE: case INFO_PG_STAT_DATABASE_CONFLICTS: case INFO_PG_STAT_BGWRITER:
     case INFO_PG_STAT_WAL: case INFO_PG_STAT_INDEXES: case INFO_PG_STATIO_TABLES: case INFO_PG_STATIO_INDEXES:
-    case INFO_PG_REPLICATION_SLOTS: case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
+    case INFO_PG_PREPARED_XACTS: case INFO_PG_STAT_USER_FUNCTIONS:
     case INFO_PG_STAT_SYS_TABLES: case INFO_PG_LS_WALDIR: case INFO_DSADB_STORAGE: case INFO_DSADB_ENGINES:
         return monitor_rows(db, view);
     case INFO_PG_PUBLICATION: case INFO_PG_PUBLICATION_TABLES: case INFO_PG_SUBSCRIPTION:
@@ -2778,6 +2838,7 @@ static long pg_hash_bytes(const unsigned char *k, size_t keylen)
 static const struct { const char *name; int code; size_t lo, hi; int type; } functions[] = {
     {"format_type", PGF_FORMAT_TYPE, 2, 2, DB_TEXT}, {"pg_get_expr", PGF_GET_EXPR, 2, 3, DB_TEXT},
     {"pg_get_indexdef", PGF_GET_INDEXDEF, 1, 3, DB_TEXT},
+    {"pg_get_replica_identity_index", PGF_REPLICA_IDENTITY_INDEX, 1, 1, DB_INTEGER},
     {"pg_get_constraintdef", PGF_GET_CONSTRAINTDEF, 1, 2, DB_TEXT},
     {"pg_get_viewdef", PGF_GET_VIEWDEF, 1, 2, DB_TEXT},
     {"pg_get_function_result", PGF_FUNCTION_RESULT, 1, 1, DB_TEXT},
@@ -2975,6 +3036,17 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         }
         index_definition(db, &r, buffer);
         return text_result(s, buffer, out);
+    case PGF_REPLICA_IDENTITY_INDEX: {
+        /* The primary key's index: what identifies a replicated row. */
+        walk_t w;
+        memset(&w, 0, sizeof(w));
+        while (relation_next(db, &w, &r))
+            if (r.kind == 'i' && r.primary && r.table_oid == oid) {
+                *out = integer(r.oid);
+                return DB_OK;
+            }
+        return DB_OK;
+    }
     case PGF_GET_CONSTRAINTDEF:
         if (!constraint_by_oid(db, oid, &c)) return DB_OK;
         constraint_definition(&c, buffer, sizeof(buffer));

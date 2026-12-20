@@ -415,6 +415,26 @@ db_status_t db_logical_snapshot(db_t *db, const char *publication, unsigned char
 db_status_t db_logical_apply(db_t *db, const char *subscription, unsigned long serial, int copied,
                              const unsigned char *changes, size_t size);
 void db_free_bytes(db_t *db, void *bytes);
+/* PostgreSQL's logical replication slots, kept in a hidden table: a name,
+ * its output plugin, and the serial its consumer has confirmed. While one
+ * exists, the store keeps the records its slots have not confirmed (in
+ * dsadb.slots, beside its pages), across restarts and crashes. */
+db_status_t db_slot_create(db_t *db, const char *name, const char *plugin, unsigned long serial);
+db_status_t db_slot_drop(db_t *db, const char *name);
+db_status_t db_slot_confirm(db_t *db, const char *name, unsigned long serial);
+/* 1 with the slot's plugin (64 bytes) and confirmed serial, else 0. */
+int db_slot_find(db_t *db, const char *name, char plugin[64], unsigned long *confirmed);
+typedef void (*db_slot_fn)(void *user, const char *name, const char *plugin, unsigned long confirmed);
+db_status_t db_slots(db_t *db, db_slot_fn fn, void *user);
+/* A segment's commit as pgoutput's messages (PostgreSQL's logical
+ * replication protocol, text values) for the publications named (comma
+ * separated): Begin, a Relation before each table's changes, Insert,
+ * Update, Delete and Truncate, then Commit, its LSN the serial; each with
+ * its length (4 bytes, big-endian) before it. None (*out NULL) when the
+ * commit changes none of the publications' tables. */
+db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsigned char *segment, size_t size,
+                                unsigned long serial, unsigned long seconds, unsigned long micros,
+                                unsigned char **out, size_t *out_size);
 typedef struct db_subscription {
     const char *name, *conninfo, *publication;
     int enabled, copy;              /* copy: the first copy of the tables is still to come. */
@@ -513,6 +533,15 @@ db_status_t db_archive_read(db_t *db, const char *directory, unsigned long from,
 db_status_t db_archive_read_keyed(db_t *db, const char *directory, const void *pass, size_t pass_size,
                                   unsigned long from, int (*fn)(void *user, const db_stream_record_t *record),
                                   void *user, unsigned long *next);
+/* The records a store keeps for its replication slots (db_slot_create):
+ * the kept records from serial from on, in order, to fn until it answers
+ * nonzero; *next: the serial after the last one read. An error when the
+ * history begins after from. */
+db_status_t db_slot_history_read(db_t *db, unsigned long from,
+                                 int (*fn)(void *user, const db_stream_record_t *record), void *user,
+                                 unsigned long *next);
+/* 1 with the first serial kept, 0 when nothing is. */
+int db_slot_history_first(db_t *db, unsigned long *first);
 /* A base backup into a new directory: the store as of now, its identity,
  * and backup_label (identity, serial, pages, time). An encrypted store's
  * backup is sealed with the same key (dsadb.keys copied): it opens with
@@ -610,6 +639,7 @@ typedef struct db_replication {
     unsigned long sent, written, flushed, replayed;
     double backend_start, reply_time, write_lag, flush_lag, replay_lag;
     int sync_priority;               /* synchronous_standby_names' rank; 0: asynchronous. */
+    const char *slot;                /* The logical replication slot it streams, if any. */
 } db_replication_t;
 typedef int (*db_replication_fn)(void *user, size_t index, db_replication_t *out);
 void db_set_replication_source(db_t *db, db_replication_fn fn, void *user);

@@ -338,6 +338,13 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op == OP_ANY_ARRAY || op == OP_ALL_ARRAY) {
         actual = (int)args[1].u.basic.integer;
+        type = (int)args[0].u.basic.integer;
+        /* A number against text: PostgreSQL's int2vector or oidvector
+         * ("1 2"), as the catalogs here keep pg_index.indkey. */
+        if (actual == DB_TEXT && (db_is_numeric(type) || type == DB_NULL || type == DB_UNKNOWN)) {
+            *out = DB_BOOLEAN;
+            return DB_OK;
+        }
         if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_collection(actual)) goto mismatch;
         *out = DB_BOOLEAN;
         return DB_OK;
@@ -1352,8 +1359,37 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         int wanted, unknown;
         db_status_t status;
         if (args[1].type == DB_NULL) return DB_OK;
-        status = db_collection_unpack(db, &args[1], &elements, &count);
-        if (status != DB_OK) return status;
+        if (args[1].type == DB_TEXT) {
+            /* An int2vector's text: its numbers, spaces between. */
+            const char *t;
+            size_t n, at, k;
+            t = args[1].u.basic.text.data;
+            n = args[1].u.basic.text.size;
+            elements = (db_value_t *)db_alloc(db, (n / 2 + 1) * sizeof(*elements));
+            if (!elements) return db_alloc_error(db);
+            count = 0;
+            for (at = 0; at < n;) {
+                long v;
+                int negative;
+                while (at < n && t[at] == ' ') at++;
+                if (at == n) break;
+                negative = t[at] == '-';
+                if (negative) at++;
+                for (k = at, v = 0; at < n && t[at] >= '0' && t[at] <= '9' && at - k < 10; at++)
+                    v = v * 10 + (t[at] - '0');
+                if (at == k || (at < n && t[at] != ' ')) {
+                    db_free(db, elements);
+                    return db_fail_state(db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type int2vector");
+                }
+                db_value_clear(&elements[count]);
+                elements[count].type = DB_INTEGER;
+                elements[count++].u.basic.integer = negative ? -v : v;
+            }
+            status = DB_OK;
+        } else {
+            status = db_collection_unpack(db, &args[1], &elements, &count);
+            if (status != DB_OK) return status;
+        }
         wanted = op == OP_ANY_ARRAY;
         unknown = 0;
         for (i = 0; i < count; i++) {

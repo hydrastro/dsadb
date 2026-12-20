@@ -314,6 +314,8 @@ static db_status_t count_row(db_t *db, const db_batch_t *batch, size_t r, void *
 }
 
 /* Whether commits write their changes in logical form: a publication. */
+static void slots_changed(db_t *db);
+
 db_status_t db_logical_refresh(db_t *db)
 {
     long n;
@@ -322,6 +324,9 @@ db_status_t db_logical_refresh(db_t *db)
     status = DB_OK;
     if (hidden(db, ".publications")) status = run(db, "SELECT count(*) FROM " PUBLICATIONS, NULL, 0, count_row, &n);
     db->logical_publications = n > 0;
+    /* A history kept with no slot left to read it (a crash between the
+     * two) goes. */
+    if (status == DB_OK && db_retaining(db)) slots_changed(db);
     return status;
 }
 
@@ -1135,4 +1140,539 @@ void db_free_bytes(db_t *db, void *bytes)
 unsigned long db_subscriptions_serial(const db_t *db)
 {
     return db ? db->subscriptions_serial : 0;
+}
+
+/* ---- replication slots ------------------------------------------------------------ */
+
+#define SLOTS "\".replication_slots\""
+
+static db_status_t ensure_slots(db_t *db)
+{
+    if (hidden(db, ".replication_slots")) return DB_OK;
+    return run(db, "CREATE TABLE " SLOTS " (name TEXT PRIMARY KEY, plugin TEXT, confirmed BIGINT, created BIGINT)",
+               NULL, 0, NULL, NULL);
+}
+
+typedef struct slot_walk {
+    db_slot_fn fn;
+    void *user;
+    int found;
+    char plugin[64];
+    unsigned long confirmed;
+} slot_walk_t;
+
+static db_status_t slot_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    slot_walk_t *w;
+    char name[64], plugin[64];
+    unsigned long confirmed;
+    (void)db;
+    w = (slot_walk_t *)user;
+    sprintf(name, "%.*s", (int)(b->columns[0].texts[r].size < 63 ? b->columns[0].texts[r].size : 63),
+            b->columns[0].texts[r].data);
+    sprintf(plugin, "%.*s", (int)(b->columns[1].valid[r] && b->columns[1].texts[r].size < 63 ?
+                                  b->columns[1].texts[r].size : 0), b->columns[1].texts[r].data);
+    confirmed = b->columns[2].valid[r] ? strtoul(b->columns[2].texts[r].data, NULL, 10) : 0;
+    w->found = 1;
+    strcpy(w->plugin, plugin);
+    w->confirmed = confirmed;
+    if (w->fn) w->fn(w->user, name, plugin, confirmed);
+    return DB_OK;
+}
+
+static db_status_t slot_named(db_t *db, const char *name)
+{
+    size_t i;
+    char message[160];
+    for (i = 0; name[i]; i++)
+        if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_')) break;
+    if (i && !name[i] && i < 64) return DB_OK;
+    sprintf(message, "replication slot name \"%.63s\" contains invalid character", name);
+    return db_fail_state(db, "42602", DB_SYNTAX, 0, i >= 64 ? "replication slot name is too long" : message);
+}
+
+/* How many slots there are, and the oldest serial they have confirmed:
+ * the history before it is no longer needed. */
+typedef struct slot_floor {
+    unsigned long count, oldest;
+} slot_floor_t;
+
+static db_status_t floor_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    slot_floor_t *f;
+    (void)db;
+    f = (slot_floor_t *)user;
+    f->count = b->columns[0].valid[r] ? strtoul(b->columns[0].texts[r].data, NULL, 10) : 0;
+    f->oldest = b->columns[1].valid[r] ? strtoul(b->columns[1].texts[r].data, NULL, 10) : 0;
+    return DB_OK;
+}
+
+static db_status_t slots_floor(db_t *db, slot_floor_t *f)
+{
+    memset(f, 0, sizeof(*f));
+    if (!hidden(db, ".replication_slots")) return DB_OK;
+    return run(db, "SELECT CAST(count(*) AS TEXT), CAST(min(confirmed) AS TEXT) FROM " SLOTS, NULL, 0, floor_row, f);
+}
+
+/* The history the slots keep, after a change to them: pruned to the
+ * oldest confirmed serial, or gone with the last slot. */
+static void slots_changed(db_t *db)
+{
+    slot_floor_t f;
+    db_error_t saved;
+    saved = db->error;
+    if (slots_floor(db, &f) == DB_OK) {
+        if (!f.count) db_retention_close(db, 1);
+        else db_retention_prune(db, f.oldest);
+    }
+    db->error = saved;
+}
+
+int db_slot_find(db_t *db, const char *name, char plugin[64], unsigned long *confirmed)
+{
+    slot_walk_t w;
+    const char *args[1];
+    memset(&w, 0, sizeof(w));
+    if (!db || !hidden(db, ".replication_slots")) return 0;
+    args[0] = name;
+    if (run(db, "SELECT name, plugin, CAST(confirmed AS TEXT) FROM " SLOTS " WHERE name = ?", args, 1, slot_row,
+            &w) != DB_OK)
+        return 0;
+    if (w.found) {
+        if (plugin) strcpy(plugin, w.plugin);
+        if (confirmed) *confirmed = w.confirmed;
+    }
+    return w.found;
+}
+
+db_status_t db_slot_create(db_t *db, const char *name, const char *plugin, unsigned long serial)
+{
+    const char *args[4];
+    char number[32], message[160];
+    db_status_t status;
+    if (!db || !name || !plugin) return DB_ERROR;
+    status = slot_named(db, name);
+    if (status != DB_OK) return status;
+    if (db_slot_find(db, name, NULL, NULL)) {
+        sprintf(message, "replication slot \"%.63s\" already exists", name);
+        return db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
+    }
+    status = ensure_slots(db);
+    if (status != DB_OK) return status;
+    /* The store keeps its history from the next record on: the slot's
+     * own row's included, so its consumer reads on from serial. */
+    status = db_retention_open(db, 1);
+    if (status != DB_OK) return status;
+    sprintf(number, "%lu", serial);
+    args[0] = name;
+    args[1] = plugin;
+    args[2] = args[3] = number;
+    status = run(db, "INSERT INTO " SLOTS " VALUES (?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT))", args, 4, NULL, NULL);
+    if (status != DB_OK) slots_changed(db);
+    return status;
+}
+
+db_status_t db_slot_drop(db_t *db, const char *name)
+{
+    const char *args[1];
+    char message[160];
+    db_status_t status;
+    if (!db || !name) return DB_ERROR;
+    if (!db_slot_find(db, name, NULL, NULL)) {
+        sprintf(message, "replication slot \"%.63s\" does not exist", name);
+        return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+    }
+    args[0] = name;
+    status = run(db, "DELETE FROM " SLOTS " WHERE name = ?", args, 1, NULL, NULL);
+    if (status == DB_OK) slots_changed(db);
+    return status;
+}
+
+db_status_t db_slot_confirm(db_t *db, const char *name, unsigned long serial)
+{
+    const char *args[3];
+    char number[32];
+    db_status_t status;
+    if (!db || !name) return DB_ERROR;
+    if (!hidden(db, ".replication_slots")) return DB_OK;
+    sprintf(number, "%lu", serial);
+    args[0] = number;
+    args[1] = name;
+    args[2] = number;
+    status = run(db, "UPDATE " SLOTS " SET confirmed = CAST(? AS BIGINT) "
+                 "WHERE name = ? AND confirmed < CAST(? AS BIGINT)", args, 3, NULL, NULL);
+    if (status == DB_OK) slots_changed(db);
+    return status;
+}
+
+db_status_t db_slots(db_t *db, db_slot_fn fn, void *user)
+{
+    slot_walk_t w;
+    if (!db || !fn) return DB_ERROR;
+    if (!hidden(db, ".replication_slots")) return DB_OK;
+    memset(&w, 0, sizeof(w));
+    w.fn = fn;
+    w.user = user;
+    return run(db, "SELECT name, plugin, CAST(confirmed AS TEXT) FROM " SLOTS " ORDER BY name", NULL, 0, slot_row, &w);
+}
+
+/* ---- PostgreSQL's pgoutput ---------------------------------------------------------- */
+
+/* Big-endian, as the protocol has them. */
+static void net16(buf_t *b, unsigned long n)
+{
+    unsigned char p[2];
+    p[0] = (unsigned char)((n >> 8) & 255);
+    p[1] = (unsigned char)(n & 255);
+    put(b, p, 2);
+}
+
+static void net32(buf_t *b, unsigned long n)
+{
+    unsigned char p[4];
+    p[0] = (unsigned char)((n >> 24) & 255);
+    p[1] = (unsigned char)((n >> 16) & 255);
+    p[2] = (unsigned char)((n >> 8) & 255);
+    p[3] = (unsigned char)(n & 255);
+    put(b, p, 4);
+}
+
+/* A serial as an LSN, its high and low halves. */
+static void net64(buf_t *b, unsigned long n)
+{
+    net32(b, (n >> 16) >> 16);
+    net32(b, n & 0xFFFFFFFFUL);
+}
+
+static void net_string(buf_t *b, const char *s, size_t n)
+{
+    put(b, s, n);
+    put8(b, 0);
+}
+
+/* PostgreSQL's timestamp: microseconds since 2000-01-01. */
+static void net_time(buf_t *b, unsigned long seconds, unsigned long micros)
+{
+    double t, high;
+    t = ((double)seconds - 946684800.0) * 1000000.0 + (double)micros;
+    if (t < 0) t = 0;
+    high = (double)(unsigned long)(t / 4294967296.0);
+    net32(b, (unsigned long)high);
+    net32(b, (unsigned long)(t - high * 4294967296.0));
+}
+
+/* Where each message starts and ends: one message, its length first. */
+static size_t message_start(buf_t *b)
+{
+    size_t at;
+    at = b->used;
+    net32(b, 0);
+    return at;
+}
+
+static void message_end(buf_t *b, size_t at)
+{
+    unsigned long n;
+    if (b->failed) return;
+    n = (unsigned long)(b->used - at - 4);
+    b->data[at] = (unsigned char)((n >> 24) & 255);
+    b->data[at + 1] = (unsigned char)((n >> 16) & 255);
+    b->data[at + 2] = (unsigned char)((n >> 8) & 255);
+    b->data[at + 3] = (unsigned char)(n & 255);
+}
+
+/* A change's column as the relation sends it: the record's column, its
+ * table's, and whether it identifies the row. */
+typedef struct sent_column {
+    size_t record, table;
+    int key;
+} sent_column_t;
+
+typedef struct sent_relation {
+    const db_table_t *table;
+    sent_column_t columns[DB_MAX_COLUMNS];
+    size_t count;
+    int full;                      /* No primary key: whole rows identify. */
+    long oid;
+} sent_relation_t;
+
+static int generated_column(const db_table_t *t, size_t column)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->generated); i++)
+        if (((const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i))->column == column) return 1;
+    return 0;
+}
+
+static int key_column(const db_table_t *t, size_t column)
+{
+    size_t i, k;
+    if (t->primary != DB_NONE) return column == t->primary;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->primary) continue;
+        for (k = 0; k < u->count; k++)
+            if (u->columns[k] == column) return 1;
+        return 0;
+    }
+    return 0;
+}
+
+static int has_key(const db_table_t *t)
+{
+    size_t i;
+    if (t->primary != DB_NONE) return 1;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++)
+        if ((*(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i))->primary) return 1;
+    return 0;
+}
+
+/* The relation of a change: the table's columns the record names, but its
+ * hidden and generated ones, as PostgreSQL sends a table's. 0 when the
+ * table is gone. */
+static int relation_of(db_t *db, const char *table, const char **names, const size_t *sizes, size_t columns,
+                       sent_relation_t *r)
+{
+    db_table_t **found;
+    const char *lookup;
+    size_t i, j;
+    lookup = table;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &lookup);
+    if (!found) return 0;
+    r->table = *found;
+    r->full = !has_key(r->table);
+    r->oid = db_pg_table_oid(db, r->table);
+    r->count = 0;
+    for (j = 0; j < ds_vec_size((ds_vec_t *)&r->table->columns); j++) {
+        const db_column_t *col;
+        col = (const db_column_t *)ds_vec_at((ds_vec_t *)&r->table->columns, j);
+        if (db_hidden_column(col) || generated_column(r->table, j)) continue;
+        for (i = 0; i < columns; i++)
+            if (strlen(col->name) == sizes[i] && !memcmp(col->name, names[i], sizes[i])) break;
+        if (i == columns) continue;
+        r->columns[r->count].record = i;
+        r->columns[r->count].table = j;
+        r->columns[r->count].key = r->full || key_column(r->table, j);
+        r->count++;
+    }
+    return 1;
+}
+
+static void relation_message(buf_t *b, const sent_relation_t *r)
+{
+    size_t at, i;
+    const char *name, *dot;
+    at = message_start(b);
+    put8(b, 'R');
+    net32(b, (unsigned long)r->oid & 0xFFFFFFFFUL);
+    name = r->table->name;
+    dot = strchr(name, '.');
+    if (dot) {
+        net_string(b, name, (size_t)(dot - name));
+        name = dot + 1;
+    } else net_string(b, "public", 6);
+    net_string(b, name, strlen(name));
+    put8(b, r->full ? 'f' : 'd');
+    net16(b, (unsigned long)r->count);
+    for (i = 0; i < r->count; i++) {
+        const db_column_t *col;
+        long type, typmod;
+        col = (const db_column_t *)ds_vec_at((ds_vec_t *)&r->table->columns, r->columns[i].table);
+        typmod = -1;
+        type = db_pg_type_oid(col, &typmod);
+        put8(b, r->columns[i].key);
+        net_string(b, col->name, strlen(col->name));
+        net32(b, (unsigned long)type & 0xFFFFFFFFUL);
+        net32(b, (unsigned long)typmod & 0xFFFFFFFFUL);
+    }
+    message_end(b, at);
+}
+
+/* A value of the record as PostgreSQL's text: t and f, bytea's \x, its
+ * intervals and zones; the rest as written. */
+static void tuple_value(buf_t *b, int type, const char *text, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i;
+    if (type == DB_BOOLEAN) {
+        net32(b, 1);
+        put8(b, n && (text[0] == 'T' || text[0] == 't') ? 't' : 'f');
+        return;
+    }
+    if (type == DB_BINARY) {
+        net32(b, (unsigned long)(2 + 2 * n));
+        put(b, "\\x", 2);
+        for (i = 0; i < n; i++) {
+            put8(b, hex[(unsigned char)text[i] >> 4]);
+            put8(b, hex[(unsigned char)text[i] & 15]);
+        }
+        return;
+    }
+    if (db_is_interval(type)) {
+        char out[DB_INTERVAL_TEXT];
+        size_t k;
+        k = db_interval_pg_text(type, text, n, out);
+        net32(b, (unsigned long)k);
+        put(b, out, k);
+        return;
+    }
+    if ((type == DB_TIMESTAMP_TZ || type == DB_TIME_TZ) && n >= 6 && (text[n - 6] == '+' || text[n - 6] == '-') &&
+        text[n - 3] == ':' && text[n - 2] == '0' && text[n - 1] == '0')
+        n -= 3;
+    net32(b, (unsigned long)n);
+    put(b, text, n);
+}
+
+/* TupleData: each column 'n', or 't' and its text; an old key's other
+ * columns 'n'. */
+static void tuple(buf_t *b, const sent_relation_t *r, const value_ref_t *row, int keys_only)
+{
+    size_t i;
+    net16(b, (unsigned long)r->count);
+    for (i = 0; i < r->count; i++) {
+        const value_ref_t *v;
+        const db_column_t *col;
+        v = &row[r->columns[i].record];
+        if (v->null || (keys_only && !r->columns[i].key)) {
+            put8(b, 'n');
+            continue;
+        }
+        col = (const db_column_t *)ds_vec_at((ds_vec_t *)&r->table->columns, r->columns[i].table);
+        put8(b, 't');
+        tuple_value(b, col->type, v->text, v->size);
+    }
+}
+
+static int publications_have(db_t *db, const char *list, const char *table, size_t n, db_status_t *status)
+{
+    const char *p, *end;
+    char name[256];
+    tables_of_t tables;
+    int yes;
+    yes = 0;
+    for (p = list; *p && !yes; p = *end ? end + 1 : end) {
+        end = strchr(p, ',');
+        if (!end) end = p + strlen(p);
+        sprintf(name, "%.*s", (int)(end - p < 255 ? end - p : 255), p);
+        *status = publication_tables(db, name, &tables);
+        if (*status != DB_OK) return 0;
+        yes = in_publication(&tables, table, n);
+        db_free(db, tables.list);
+    }
+    return yes;
+}
+
+db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsigned char *segment, size_t size,
+                                unsigned long serial, unsigned long seconds, unsigned long micros,
+                                unsigned char **out, size_t *out_size)
+{
+    const unsigned char *record;
+    size_t length, count, i, j, k, at, kept;
+    reader_t r;
+    buf_t b;
+    db_status_t status;
+    sent_relation_t *relation;
+    *out = NULL;
+    *out_size = 0;
+    record = changes_record(segment, size, &length);
+    if (!record || length < 4) return DB_OK;
+    relation = (sent_relation_t *)db_alloc(db, sizeof(*relation));
+    if (!relation) return db_alloc_error(db);
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    status = DB_OK;
+    /* Begin: the commit's LSN (its serial), time and transaction. */
+    at = message_start(&b);
+    put8(&b, 'B');
+    net64(&b, serial);
+    net_time(&b, seconds, micros);
+    net32(&b, (serial & 0x7FFFFFFFUL) + 3);
+    message_end(&b, at);
+    r.at = record;
+    r.end = record + length;
+    r.bad = 0;
+    count = (size_t)take(&r, 4);
+    kept = 0;
+    for (i = 0; i < count && !r.bad && status == DB_OK; i++) {
+        const char *table, *names[DB_MAX_COLUMNS];
+        size_t n, columns, rows, sizes[DB_MAX_COLUMNS];
+        value_ref_t before[DB_MAX_COLUMNS], after[DB_MAX_COLUMNS];
+        char name[256];
+        int kind, wanted;
+        kind = (int)take(&r, 1);
+        n = (size_t)take(&r, 2);
+        table = take_bytes(&r, n);
+        columns = (size_t)take(&r, 2);
+        if (r.bad || columns > DB_MAX_COLUMNS || n > 255) {
+            r.bad = 1;
+            break;
+        }
+        for (j = 0; j < columns; j++) {
+            sizes[j] = (size_t)take(&r, 2);
+            names[j] = take_bytes(&r, sizes[j]);
+        }
+        rows = (size_t)take(&r, 4);
+        if (r.bad) break;
+        sprintf(name, "%.*s", (int)n, table);
+        wanted = publications_have(db, publications, table, n, &status) && relation_of(db, name, names, sizes, columns,
+                                                                                         relation);
+        if (status != DB_OK) break;
+        if (wanted) {
+            relation_message(&b, relation);
+            kept++;
+        }
+        if (kind == 'T') {
+            if (wanted) {
+                at = message_start(&b);
+                put8(&b, 'T');
+                net32(&b, 1);
+                put8(&b, 0);
+                net32(&b, (unsigned long)relation->oid & 0xFFFFFFFFUL);
+                message_end(&b, at);
+            }
+            continue;
+        }
+        for (k = 0; k < rows && !r.bad; k++) {
+            if (kind == 'I') read_row(&r, after, columns);
+            else {
+                read_row(&r, before, columns);
+                if (kind == 'U') read_row(&r, after, columns);
+            }
+            if (r.bad || !wanted) continue;
+            at = message_start(&b);
+            put8(&b, kind);
+            net32(&b, (unsigned long)relation->oid & 0xFFFFFFFFUL);
+            if (kind != 'I') {
+                /* The old row: its key, or the whole of it without one. */
+                put8(&b, relation->full ? 'O' : 'K');
+                tuple(&b, relation, before, !relation->full);
+            }
+            if (kind != 'D') {
+                put8(&b, 'N');
+                tuple(&b, relation, after, 0);
+            }
+            message_end(&b, at);
+        }
+    }
+    db_free(db, relation);
+    if (status == DB_OK && !r.bad && kept) {
+        /* Commit: its LSN, the end of it, and its time. */
+        at = message_start(&b);
+        put8(&b, 'C');
+        put8(&b, 0);
+        net64(&b, serial);
+        net64(&b, serial);
+        net_time(&b, seconds, micros);
+        message_end(&b, at);
+    }
+    if (status != DB_OK || r.bad || b.failed || !kept) {
+        db_free(db, b.data);
+        if (status != DB_OK) return status;
+        if (r.bad) return db_fail(db, DB_CORRUPT, 0, "a damaged logical change record");
+        return b.failed ? db_alloc_error(db) : DB_OK;
+    }
+    *out = b.data;
+    *out_size = b.used;
+    return DB_OK;
 }

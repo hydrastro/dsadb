@@ -566,7 +566,7 @@ enum {
     PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
-    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY
+    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -4465,6 +4465,18 @@ void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
 int db_live_directory(db_t *db);
+/* A resident live store's path, and its slots' history (NULL otherwise). */
+const char *db_live_path(db_t *db);
+struct db_archive **db_live_retained(db_t *db);
+/* The slots' history (stream.c): kept while a replication slot exists. */
+int db_retaining(db_t *db);
+db_status_t db_retention_open(db_t *db, int create);
+int db_retention_wants(db_t *db, unsigned long serial);
+void db_retention_heal(db_t *db, int kind, unsigned long serial, const unsigned char *bytes, size_t size);
+db_status_t db_retention_settled(db_t *db);
+db_status_t db_retention_sync(db_t *db);
+void db_retention_prune(db_t *db, unsigned long serial);
+void db_retention_close(db_t *db, int remove);
 /* db_recover_with_key's: up to a time (UTC seconds and microseconds) or a
  * serial; pass, when given, opens files sealed under another store's keys
  * (with their key file in the archive). */

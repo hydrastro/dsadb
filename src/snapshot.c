@@ -73,6 +73,9 @@ typedef struct snapshot_stream {
     ds_vec_t *tee;
     int serial_set;
     unsigned long serial_value;
+    /* Opening the store: a segment's bytes as read, for the replication
+     * slots' history when it lacks the segment (stream.c). */
+    ds_vec_t *read_tee;
     /* Replaying another store's segment: a schema record, or a record of
      * a hidden table (roles, grants), seen; caches built since go. */
     int schema_seen, hidden_seen;
@@ -964,6 +967,10 @@ static void read_bytes(snapshot_stream_t *s, void *target, size_t size)
         if (p) {
             memcpy(p, s->page + HEADER_BYTES + s->position, n);
             p += n;
+        }
+        if (s->read_tee && ds_vec_append(s->read_tee, s->page + HEADER_BYTES + s->position, n) != DS_OK) {
+            s->status = db_alloc_error(s->db);
+            return;
         }
         s->position += n;
         size -= n;
@@ -5171,16 +5178,30 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
     snapshot_stream_t s;
     unsigned long records;
     ds_status_t rc;
-    int tag;
+    int tag, image;
+    ds_vec_t heal;
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDL";
     rc = ds_pager_init(&s.pager, wal, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     if (counting && db->read_store) s.index = db->live_index;
+    ds_vec_init(&heal, 1, &db->context);
     while (s.status == DB_OK && (s.pages_seen < ds_pager_page_count(&s.pager) || s.position != s.used)) {
+        /* The slots' history lacks this segment: its bytes as read. */
+        image = 0;
+        s.read_tee = NULL;
+        if (counting && db_retention_wants(db, db->stream_serial + 1)) {
+            ds_vec_clear(&heal);
+            s.read_tee = &heal;
+        }
         records = read_u32(&s);
         if (!records) corrupt(&s);
         while (records != 0 && s.status == DB_OK) {
             tag = read_byte(&s);
+            if (tag == 16) {
+                /* A compaction's image: a marker in the history. */
+                s.read_tee = NULL;
+                image = 1;
+            }
             if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18)
                 s.schema_seen = 1;
             if (tag == 1) read_table(&s, NULL);
@@ -5221,6 +5242,10 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
             } else if (db->live_index) db_live_index_segment(db);
             db->stream_serial = s.serial_set ? s.serial_value : db->stream_serial + 1;
             s.serial_set = 0;
+            if ((s.read_tee || image) && db_retention_wants(db, db->stream_serial))
+                db_retention_heal(db, image ? 'P' : 'S', db->stream_serial, image ? NULL : ds_vec_data(&heal),
+                                  ds_vec_size(&heal));
+            s.read_tee = NULL;
             if (db->rewind_to && db->stream_serial >= db->rewind_to) {
                 /* Rewinding: the store ends with this segment. */
                 if (db->stream_serial > db->rewind_to) {
@@ -5251,6 +5276,7 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
         s.position = s.used = 0;
     }
     ds_pager_discard(&s.pager);
+    ds_vec_destroy(&heal);
     if (!counting && (s.schema_seen || s.hidden_seen)) {
         /* Statements prepared on a replica before the change prepare
          * again; roles and grants are read anew. */

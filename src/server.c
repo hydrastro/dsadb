@@ -558,7 +558,16 @@ typedef struct client {
     /* A logical walsender (START_REPLICATION LOGICAL publication): the
      * publication whose changes it sends (logical.c). */
     int logical;
-    char publication[256];
+    char publication[512];
+    /* PostgreSQL's logical replication (START_REPLICATION SLOT s
+     * LOGICAL): pgoutput's messages for the publications listed, from
+     * slot s; the serial its consumer has confirmed, and the one written
+     * to the slot (with when); a temporary slot of this connection's,
+     * gone with it, and its serial. */
+    int pgoutput;
+    char slot[64], temporary_slot[64];
+    unsigned long slot_confirmed, slot_kept, temporary_serial;
+    double slot_kept_at;
     unsigned char *backup_tail;
     unsigned long send_next, written, flushed, replayed;
     double reply_time, write_lag, flush_lag, replay_lag, last_send;
@@ -3715,7 +3724,10 @@ static void finish_startup(server_t *s, client_t *c)
     put_int32(&c->held, 0);
     finish(&c->held, at);
     if (!c->replication) db_note_event(s->db, DB_EVENT_SESSION);
-    parameter_status(c, "server_version", "16.0 (DSA DB " DB_VERSION ")");
+    /* A replication connection hears 14: a subscriber then asks for no
+     * column lists or row filters, which publications here do not keep. */
+    parameter_status(c, "server_version", c->replication ? "14.0 (DSA DB " DB_VERSION ")" :
+                     "16.0 (DSA DB " DB_VERSION ")");
     parameter_status(c, "server_encoding", "UTF8");
     parameter_status(c, "client_encoding", "UTF8");
     parameter_status(c, "DateStyle", "ISO, MDY");
@@ -3892,7 +3904,9 @@ static int startup_message(server_t *s, client_t *c, const unsigned char *body, 
             c->application[sizeof(c->application) - 1] = '\0';
         } else if (!strcmp(key, "options")) startup_options(c, value);
         else if (!strcmp(key, "replication"))
-            c->replication = strcmp(value, "false") && strcmp(value, "off") && strcmp(value, "0") && strcmp(value, "no");
+            /* 2: replication=database, a logical walsender's. */
+            c->replication = !strcmp(value, "database") ? 2 : strcmp(value, "false") && strcmp(value, "off") &&
+                             strcmp(value, "0") && strcmp(value, "no");
         else if (strcmp(key, "database") && strcmp(key, "replication") && strcmp(key, "client_encoding"))
             startup_set(c, 0, key, strlen(key), value, strlen(value));
     }
@@ -4343,6 +4357,9 @@ static const char *server_report(void *user, const char *name, size_t size)
     server_t *s;
     int which;
     s = (server_t *)user;
+    /* PostgreSQL's tools ask it first (pg_recvlogical, pg_basebackup):
+     * the store's directory is made owner-only. */
+    if (size == 19 && !strncmp(name, "data_directory_mode", 19)) return "0700";
     which = server_setting_named(name, size);
     if (which < 0) return NULL;
     if (which == PRIMARY_CONNINFO) {
@@ -4736,6 +4753,53 @@ static void record_frame(client_t *c, int kind, unsigned long serial, unsigned l
 
 static void walsender_fails(server_t *s, client_t *c, const char *sqlstate, const char *message);
 
+/* Now as PostgreSQL's timestamps count: microseconds since 2000-01-01,
+ * the high and low halves. */
+static void put_pg_now(buffer_t *b)
+{
+    double t, high;
+    t = (now_seconds() - 946684800.0) * 1e6;
+    if (t < 0) t = 0;
+    high = (double)(unsigned long)(t / 4294967296.0);
+    put_int32(b, (long)(unsigned long)high);
+    put_int32(b, (long)(unsigned long)(t - high * 4294967296.0));
+}
+
+/* A commit for a pgoutput consumer: each of its messages in an XLogData
+ * frame, at the commit's serial as an LSN. */
+static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long serial, unsigned long seconds,
+                         unsigned long micros, const unsigned char *bytes, size_t size)
+{
+    unsigned char *messages;
+    size_t n, i, length;
+    messages = NULL;
+    n = 0;
+    if (kind == 'S' &&
+        db_logical_pgoutput(s->db, c->publication, bytes, size, serial, seconds, micros, &messages, &n) != DB_OK) {
+        walsender_fails(s, c, db_last_error(s->db)->sqlstate[0] ? db_last_error(s->db)->sqlstate : "XX000",
+                        db_last_error(s->db)->message);
+        return 0;
+    }
+    for (i = 0; i + 4 <= n; i += 4 + length) {
+        size_t at;
+        length = (size_t)get_int32(messages + i);
+        if (length > n - i - 4) break;
+        at = begin(&c->held, 'd');
+        put_byte(&c->held, 'w');
+        put_int64(&c->held, serial);
+        put_int64(&c->held, db_stream_serial(s->db));
+        put_pg_now(&c->held);
+        put_bytes(&c->held, messages + i + 4, length);
+        finish(&c->held, at);
+    }
+    if (messages) {
+        db_free_bytes(s->db, messages);
+        c->last_send = now_seconds();
+    }
+    c->send_next = serial + 1;
+    return 1;
+}
+
 /* A record for a walsender: as it is, or for a logical one its
  * publication's changes (kind L), nothing when it has none. 0 when the
  * walsender failed. */
@@ -4744,6 +4808,7 @@ static int send_record(server_t *s, client_t *c, int kind, unsigned long serial,
 {
     unsigned char *changes;
     size_t n;
+    if (c->pgoutput) return send_pgoutput(s, c, kind, serial, seconds, micros, bytes, size);
     if (!c->logical) {
         record_frame(c, kind, serial, seconds, micros, bytes, size);
         return 1;
@@ -4839,6 +4904,18 @@ static void pump_walsender(server_t *s, client_t *c)
         first = s->ring_count ? s->ring[s->ring_first].serial : db_stream_serial(s->db) + 1;
         /* Not written yet, or written and not yet synced: later. */
         if (c->send_next >= first || c->send_next > db_stream_serial(s->db)) break;
+        {
+            /* Older than the ring: the history the store keeps for its
+             * replication slots, then the archive. */
+            unsigned long next, before;
+            catch_up_state_t k;
+            before = c->send_next;
+            k.s = s;
+            k.c = c;
+            if (db_slot_history_read(s->db, c->send_next, catch_up, &k, &next) == DB_OK && c->send_next != before)
+                continue;
+            if (c->walsender != WAL_STREAMING) return;
+        }
         if (s->options.archive) {
             unsigned long next, before;
             catch_up_state_t k;
@@ -4878,7 +4955,8 @@ static void pump_walsender(server_t *s, client_t *c)
             at = begin(&c->held, 'd');
             put_byte(&c->held, 'k');
             put_int64(&c->held, db_stream_serial(s->db));
-            put_int64(&c->held, (unsigned long)time(NULL));
+            if (c->pgoutput) put_pg_now(&c->held);
+            else put_int64(&c->held, (unsigned long)time(NULL));
             put_byte(&c->held, ask);
             finish(&c->held, at);
             c->last_send = now;
@@ -4893,6 +4971,23 @@ static void pump_walsenders(server_t *s)
     client_t *c;
     for (c = s->clients; c; c = c->next)
         if (c->walsender) pump_walsender(s, c);
+}
+
+/* A pgoutput consumer's confirmed serial into its slot's row, from the
+ * server's own session (not the consumer's transaction); a temporary
+ * slot's in memory only. */
+static void keep_slot(server_t *s, client_t *c)
+{
+    c->slot_kept_at = now_seconds();
+    if (!c->slot[0] || c->slot_confirmed <= c->slot_kept) return;
+    if (!strcmp(c->slot, c->temporary_slot)) {
+        c->temporary_serial = c->slot_confirmed;
+        c->slot_kept = c->slot_confirmed;
+        return;
+    }
+    if (s->owner && s->owner != c) return;
+    if (db_session_use(s->db, NULL) != DB_OK) return;
+    if (db_slot_confirm(s->db, c->slot, c->slot_confirmed) == DB_OK) c->slot_kept = c->slot_confirmed;
 }
 
 /* A replica's status update: its positions, and the lags they show. */
@@ -4922,8 +5017,264 @@ static void replica_status(server_t *s, client_t *c, const unsigned char *p, siz
     }
     c->reply_time = now;
     c->pinged = 0;
+    /* A pgoutput consumer's flush confirms its slot. */
+    if (c->pgoutput && values[1] > c->slot_confirmed) {
+        c->slot_confirmed = values[1];
+        if (now - c->slot_kept_at >= 10.0) keep_slot(s, c);
+    }
     /* It asks for a reply: a keepalive at once. */
     if (p[33]) c->last_send = 0;
+}
+
+
+/* A word of a replication command: a name (lower case unless in double
+ * quotes), into out (size room); where it ends. */
+static const char *command_word(const char *p, char *out, size_t room)
+{
+    size_t k;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    k = 0;
+    if (*p == '"') {
+        for (p++; *p && !(*p == '"' && p[1] != '"'); p++) {
+            if (*p == '"') p++;
+            if (k + 1 < room) out[k++] = *p;
+        }
+        if (*p == '"') p++;
+    } else
+        for (; *p && (isalnum((unsigned char)*p) || *p == '_' || *p == '/' || *p == '.'); p++)
+            if (k + 1 < room) out[k++] = (char)tolower((unsigned char)*p);
+    out[k] = '\0';
+    return p;
+}
+
+/* A slot's serial, whoever holds it: this connection's temporary slot, or
+ * the slots' table. 0 when there is no such slot. */
+static int slot_serial(server_t *s, client_t *c, const char *name, unsigned long *serial)
+{
+    char plugin[64];
+    if (c->temporary_slot[0] && !strcmp(c->temporary_slot, name)) {
+        *serial = c->temporary_serial;
+        return 1;
+    }
+    (void)db_session_use(s->db, NULL);
+    return db_slot_find(s->db, name, plugin, serial);
+}
+
+/* The connection streaming from a slot, if any. */
+static client_t *slot_user(server_t *s, const char *name)
+{
+    client_t *c;
+    for (c = s->clients; c; c = c->next)
+        if (c->pgoutput && c->walsender == WAL_STREAMING && !strcmp(c->slot, name)) return c;
+    return NULL;
+}
+
+/* CREATE_REPLICATION_SLOT name [TEMPORARY] LOGICAL pgoutput [options]:
+ * a slot at this serial. USE_SNAPSHOT (or SNAPSHOT 'use') in a
+ * transaction that has read nothing takes its snapshot again, now, so
+ * that what it reads is what the slot's stream follows. */
+static void create_slot(server_t *s, client_t *c, const char *p)
+{
+    static const char *const names[4] = { "slot_name", "consistent_point", "snapshot_name", "output_plugin" };
+    const char *values[4];
+    char name[64], word[64], plugin[64], lsn[40], message[200];
+    unsigned long serial;
+    int temporary, use;
+    p = command_word(p, name, sizeof(name));
+    p = command_word(p, word, sizeof(word));
+    temporary = !strcmp(word, "temporary");
+    if (temporary) p = command_word(p, word, sizeof(word));
+    if (strcmp(word, "logical")) {
+        send_error_fields(c, "ERROR", "0A000", strcmp(word, "physical") ? "CREATE_REPLICATION_SLOT name LOGICAL "
+                          "pgoutput" : "physical replication slots are not kept here: a standby follows serials", 0);
+        ready_idle(c);
+        return;
+    }
+    p = command_word(p, plugin, sizeof(plugin));
+    if (strcmp(plugin, "pgoutput")) {
+        sprintf(message, "could not access file \"%.60s\": No such file or directory", plugin);
+        send_error_fields(c, "ERROR", "58P01", message, 0);
+        ready_idle(c);
+        return;
+    }
+    use = strstr(p, "USE_SNAPSHOT") || strstr(p, "use_snapshot") || strstr(p, "'use'");
+    if (!db_store_pages(s->db)) {
+        send_error_fields(c, "ERROR", "55000", "logical replication needs a live database (--database)", 0);
+        ready_idle(c);
+        return;
+    }
+    if (use && c->in_transaction) {
+        /* Again from now: the transaction's snapshot and the slot's
+         * serial are the same moment. */
+        db_stmt_t *again;
+        db_status_t status;
+        status = db_session_use(s->db, c->session);
+        if (status == DB_OK) status = db_prepare(s->db, "ROLLBACK", &again);
+        if (status == DB_OK) {
+            status = db_execute(again);
+            db_finalize(again);
+        }
+        if (status == DB_OK || status == DB_DONE) status = db_prepare(s->db,
+                                                                      "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ",
+                                                                      &again);
+        if (status == DB_OK) {
+            status = db_execute(again);
+            db_finalize(again);
+        }
+        if (status != DB_OK && status != DB_DONE) {
+            send_db_error(s, c, "CREATE_REPLICATION_SLOT");
+            ready_idle(c);
+            return;
+        }
+    }
+    serial = db_stream_serial(s->db);
+    if (temporary) {
+        if (c->temporary_slot[0] || slot_serial(s, c, name, &serial)) {
+            sprintf(message, "replication slot \"%.63s\" already exists", name);
+            send_error_fields(c, "ERROR", "42710", message, 0);
+            ready_idle(c);
+            return;
+        }
+        serial = db_stream_serial(s->db);
+        sprintf(c->temporary_slot, "%.63s", name);
+        c->temporary_serial = serial;
+    } else {
+        if (db_session_use(s->db, NULL) != DB_OK || db_slot_create(s->db, name, plugin, serial) != DB_OK) {
+            send_db_error(s, c, "CREATE_REPLICATION_SLOT");
+            ready_idle(c);
+            return;
+        }
+    }
+    if (use && c->in_transaction) (void)db_session_use(s->db, c->session);
+    sprintf(lsn, "%lX/%lX", (serial >> 16) >> 16, serial & 0xFFFFFFFFUL);
+    values[0] = name;
+    values[1] = lsn;
+    values[2] = NULL;
+    values[3] = plugin;
+    text_columns(c, names, 4);
+    text_row(c, values, 4);
+    command_complete(c, "CREATE_REPLICATION_SLOT");
+    ready_idle(c);
+}
+
+/* DROP_REPLICATION_SLOT name [WAIT]. */
+static void drop_slot(server_t *s, client_t *c, const char *p)
+{
+    char name[64], message[200];
+    client_t *user;
+    p = command_word(p, name, sizeof(name));
+    user = slot_user(s, name);
+    if (user && user != c) {
+        sprintf(message, "replication slot \"%.63s\" is active for PID %ld", name, user->pid);
+        send_error_fields(c, "ERROR", "55006", message, 0);
+    } else if (c->temporary_slot[0] && !strcmp(c->temporary_slot, name)) {
+        c->temporary_slot[0] = '\0';
+        command_complete(c, "DROP_REPLICATION_SLOT");
+    } else if (db_session_use(s->db, NULL) != DB_OK || db_slot_drop(s->db, name) != DB_OK)
+        send_db_error(s, c, "DROP_REPLICATION_SLOT");
+    else command_complete(c, "DROP_REPLICATION_SLOT");
+    ready_idle(c);
+}
+
+/* START_REPLICATION SLOT name LOGICAL X/Y [(options)]: pgoutput's
+ * messages for publication_names from past the later of X/Y and the
+ * slot's serial. */
+static void start_pgoutput(server_t *s, client_t *c, const char *name, const char *p)
+{
+    char lsn[64], message[300], list[512];
+    const char *q, *at;
+    unsigned long from, kept;
+    size_t n, at_byte;
+    client_t *user;
+    p = command_word(p, lsn, sizeof(lsn));
+    from = 0;
+    if (strchr(lsn, '/')) {
+        unsigned long high, low;
+        high = strtoul(lsn, NULL, 16);
+        low = strtoul(strchr(lsn, '/') + 1, NULL, 16);
+        from = ((high << 16) << 16) | low;
+    }
+    if (!slot_serial(s, c, name, &kept)) {
+        sprintf(message, "replication slot \"%.63s\" does not exist", name);
+        send_error_fields(c, "ERROR", "42704", message, 0);
+        ready_idle(c);
+        return;
+    }
+    user = slot_user(s, name);
+    if (user && user != c) {
+        sprintf(message, "replication slot \"%.63s\" is active for PID %ld", name, user->pid);
+        send_error_fields(c, "ERROR", "55006", message, 0);
+        ready_idle(c);
+        return;
+    }
+    /* Its options: proto_version 1 to 4 and publication_names, text. */
+    at = strstr(p, "proto_version");
+    if (at) {
+        long version;
+        q = strchr(at, '\'');
+        version = q ? strtol(q + 1, NULL, 10) : 0;
+        if (version < 1 || version > 4) {
+            sprintf(message, "client sent proto_version=%ld but server only supports protocol 1 to 4", version);
+            send_error_fields(c, "ERROR", "0A000", message, 0);
+            ready_idle(c);
+            return;
+        }
+    }
+    at = strstr(p, "binary");
+    if (at && (q = strchr(at, '\'')) && (q[1] == 't' || q[1] == 'o')) {
+        send_error_fields(c, "ERROR", "0A000", "pgoutput's binary format is not sent here: subscribe without binary",
+                          0);
+        ready_idle(c);
+        return;
+    }
+    list[0] = '\0';
+    at = strstr(p, "publication_names");
+    q = at ? strchr(at, '\'') : NULL;
+    if (q) {
+        /* '"a","b"': the names, unquoted, commas between. */
+        q++;
+        n = 0;
+        while (*q && !(*q == '\'' && q[1] != '\'') && n + 2 < sizeof(list)) {
+            if (*q == '\'') q++;
+            if (*q == '"') {
+                for (q++; *q && !(*q == '"' && q[1] != '"') && n + 2 < sizeof(list); q++) {
+                    if (*q == '"' || *q == '\'') q++;
+                    list[n++] = *q;
+                }
+                if (*q == '"') q++;
+            } else if (*q == ',' || *q == ' ') {
+                if (*q == ',' && n) list[n++] = ',';
+                q++;
+            } else list[n++] = (char)tolower((unsigned char)*q++);
+        }
+        list[n] = '\0';
+    }
+    if (!list[0]) {
+        send_error_fields(c, "ERROR", "42601", "publication_names parameter missing", 0);
+        ready_idle(c);
+        return;
+    }
+    sprintf(c->publication, "%.511s", list);
+    sprintf(c->slot, "%.63s", name);
+    c->pgoutput = 1;
+    c->logical = 0;
+    if (from < kept) from = kept;
+    if (from > db_stream_serial(s->db)) from = db_stream_serial(s->db);
+    c->slot_confirmed = c->slot_kept = from;
+    c->slot_kept_at = now_seconds();
+    at_byte = begin(&c->held, 'W');
+    put_byte(&c->held, 0);
+    put_int16(&c->held, 0);
+    finish(&c->held, at_byte);
+    c->walsender = WAL_STREAMING;
+    c->send_next = from + 1;
+    c->written = c->flushed = c->replayed = from;
+    c->write_lag = c->flush_lag = c->replay_lag = -1;
+    c->reply_time = c->last_send = now_seconds();
+    if (s->options.verbose)
+        fprintf(stderr, "dsadb: connection %ld: pgoutput of %s from slot %s past serial %lu\n", c->pid, list, name,
+                from);
+    pump_walsender(s, c);
 }
 
 /* IDENTIFY_SYSTEM, BASE_BACKUP and START_REPLICATION on a replication
@@ -4952,7 +5303,9 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         sprintf(timeline, "%lu", count);
         values[1] = timeline;
         values[2] = lsn;
-        values[3] = NULL;
+        /* A database's replication connection names it (pg_recvlogical
+         * asks): the one database, as pg_stat_database names it. */
+        values[3] = c->replication == 2 ? "dsadb" : NULL;
         values[4] = db_identity_history(s->db);
         text_columns(c, names, 5);
         text_row(c, values, 5);
@@ -5053,14 +5406,32 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         pump_walsender(s, c);
         return 1;
     }
+    if (!strcmp(word, "CREATE_REPLICATION_SLOT")) {
+        create_slot(s, c, p);
+        return 1;
+    }
+    if (!strcmp(word, "DROP_REPLICATION_SLOT")) {
+        drop_slot(s, c, p);
+        return 1;
+    }
     if (!strcmp(word, "START_REPLICATION")) {
         /* START_REPLICATION SERIAL n, or PostgreSQL's [SLOT s] [PHYSICAL] X/Y;
          * START_REPLICATION LOGICAL publication SERIAL n: its changes
-         * (logical.c), a first copy of its tables for serial 0. */
+         * (logical.c), a first copy of its tables for serial 0;
+         * START_REPLICATION SLOT s LOGICAL X/Y (options): pgoutput's. */
         const char *last, *q;
         unsigned long from;
         size_t at;
         while (*p == ' ') p++;
+        if (!strncmp(p, "SLOT ", 5)) {
+            char name[64], kind[16];
+            q = command_word(p + 5, name, sizeof(name));
+            q = command_word(q, kind, sizeof(kind));
+            if (!strcmp(kind, "logical")) {
+                start_pgoutput(s, c, name, q);
+                return 1;
+            }
+        }
         if (!strncmp(p, "LOGICAL ", 8)) {
             char name[256];
             unsigned char *copy;
@@ -5183,6 +5554,7 @@ static int replication_rows(void *user, size_t index, db_replication_t *out)
         out->replay_lag = c->replay_lag;
         out->reply_time = c->reply_time;
         out->sync_state = sync_state(s, c, &out->sync_priority);
+        if (c->pgoutput && c->slot[0]) out->slot = c->slot;
         return 1;
     }
     if (s->replica && k == index) {
@@ -5648,9 +6020,22 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         p += 5;
         length -= 4;
         if (c->walsender) {
-            /* A replica's status updates while it streams; its end. */
+            /* A replica's status updates while it streams; its end. A
+             * pgoutput consumer's CopyDone ends the stream alone: the
+             * connection goes on (to drop a slot, say). PostgreSQL's
+             * subscriber reads two completions, as its walsender sends. */
             if (type == 'd' && c->walsender == WAL_STREAMING) replica_status(s, c, p, length);
-            else if (type == 'X' || type == 'c') return 0;
+            else if (type == 'c' && c->pgoutput) {
+                keep_slot(s, c);
+                simple_message(c, 'c');
+                command_complete(c, "COPY 0");
+                command_complete(c, "START_REPLICATION");
+                ready_idle(c);
+                c->walsender = 0;
+                c->pgoutput = 0;
+                c->slot[0] = '\0';
+                release_held(c);
+            } else if (type == 'X' || type == 'c') return 0;
             continue;
         }
         if (!use_session(s, c)) {
@@ -5848,6 +6233,7 @@ static void free_client(server_t *s, client_t *c)
     statement_t *st;
     portal_t *p;
     shapes_free(c);
+    if (c->pgoutput) keep_slot(s, c);
     if (c->login) {
         db_login_free(c->login);
         c->login = NULL;

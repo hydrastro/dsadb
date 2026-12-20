@@ -606,9 +606,80 @@ How it works:
 - An error, such as a missing table, stops the stream; it is logged and
   retried every five seconds. The subscriber stays writable throughout.
 
-As in PostgreSQL, DDL is not replicated. Unlike it, the protocol is this
-engine's own (no `pgoutput`), triggers fire on applied changes, and the
-first copy goes as one record (at most 64 MiB). A subscriber that falls
-behind across a publisher's restart needs the publisher's `--archive`.
+As in PostgreSQL, DDL is not replicated. Unlike it, between dsadb
+servers the protocol is this engine's own, triggers fire on applied
+changes, and the first copy goes as one record (at most 64 MiB). A dsadb
+subscriber that falls behind across a publisher's restart needs the
+publisher's `--archive`. PostgreSQL's subscribers use `pgoutput` and a
+replication slot (below).
+
+**PostgreSQL's subscribers: replication slots and pgoutput.** A
+PostgreSQL server (14 or later) subscribes to a dsadb publication with
+its own `CREATE SUBSCRIPTION`. So do the tools that read `pgoutput`, such
+as Debezium and `pg_recvlogical`.
+
+```sql
+-- On PostgreSQL, its tables made first (DDL is not replicated):
+CREATE SUBSCRIPTION from_dsadb CONNECTION 'host=dsadb.lan port=5433 user=dsadb dbname=dsadb' PUBLICATION shop;
+-- On dsadb:
+SELECT slot_name, active, confirmed_flush_lsn, wal_status FROM pg_replication_slots;
+```
+
+- Its replication commands: `CREATE_REPLICATION_SLOT name [TEMPORARY]
+  LOGICAL pgoutput [USE_SNAPSHOT]` (or PostgreSQL 15's option list),
+  `DROP_REPLICATION_SLOT name` and `START_REPLICATION SLOT name LOGICAL
+  X/Y (proto_version '1'..'4', publication_names '...')`.
+- A slot keeps the serial its consumer has confirmed, which is the flush
+  position of its status updates. It is written at most every ten
+  seconds and when the stream ends. A consumer that comes back reads on
+  after it, with nothing twice. A temporary slot lasts as long as its
+  connection.
+- `pg_replication_slots` lists the slots. A slot being streamed shows as
+  active, with its walsender's pid.
+- The messages are pgoutput's, in text: Begin, a Relation for each table
+  a commit changes, Insert, Update, Delete, Truncate and Commit. An LSN
+  is a serial: a commit's begin, commit and end LSNs are all its serial.
+  Commits that change none of the publication's tables are not sent.
+- Every message of a commit carries the commit's serial as its LSN, where
+  PostgreSQL gives each change its own. A tool that stops at an LSN, such
+  as `pg_recvlogical --endpos`, stops at the first message of the commit
+  it names: give it the next serial.
+- Updates and deletes send the old primary key ('K'). A table without one
+  sends its whole old row ('O', as replica identity FULL), where
+  PostgreSQL would refuse to publish the change.
+- Values are in PostgreSQL's text: booleans as t and f, bytea as `\x` hex,
+  arrays, its interval style, and zones as +HH.
+- A replication connection reports server_version 14. PostgreSQL 15 and
+  16 subscribers then ask for no column lists and no row filters, and
+  none are sent.
+- `USE_SNAPSHOT` in a `BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ`
+  block makes the block's snapshot the slot's point. `COPY ... TO STDOUT`
+  then reads each table as of the slot, and the stream carries every
+  commit after it. PostgreSQL's table synchronization works this way.
+- Not sent: the binary format (refused with 0A000), large transactions
+  streamed while in progress, two-phase decoding, origins and logical
+  decoding messages. Exported snapshot names are not kept.
+
+**The history kept for slots.** While a slot exists, the store keeps the
+records its slots have not confirmed in `dsadb.slots/`, beside its
+pages. They are files as an archive's, appended as the log is synced. A
+consumer that is behind the server's memory reads them: after a restart,
+after writes made while the server was down, or after a compaction. Each
+commit costs a write to them, not a sync.
+- The store itself holds every segment since its last compaction.
+  Opening it writes again whatever a crash (kill -9, power loss) took
+  from the end of the files.
+- A compaction syncs the files before it rewrites the segments.
+- Files whose records every slot has confirmed are removed, 16 MiB at a
+  time. The last slot's drop removes the directory.
+- As in PostgreSQL, a slot that never comes back keeps its history
+  growing until it is dropped. `wal_status` says `lost` when the history
+  it needs is gone.
+- Only a store that one process holds keeps this history: the server's,
+  or an embedded resident open. A paged writer's commits are written to
+  it at the next resident open.
+- Embedded, the calls are `db_slot_create`, `db_slot_drop`,
+  `db_slot_confirm`, `db_slots`, `db_slot_history_read` and
+  `db_logical_pgoutput`.
 
 Where they are not used, these paths cost nothing measurable.
