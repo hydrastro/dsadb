@@ -502,6 +502,35 @@ def drivers(dsadb):
           [(4, 4, 1, 3, True, True)], "pg_stat_user_tables")
 
 
+def bytea_text(dsadb):
+    """A quoted string as PostgreSQL's bytea reads it, as pg_dump --inserts
+    writes bytea: \\x and hexadecimal pairs (spaces between them), or the
+    bytes with \\\\ and \\ooo escapes. In INSERT and UPDATE, a column's
+    DEFAULT, comparisons, IN lists, ::bytea and CAST(... AS BYTEA); BLOB
+    and VARBINARY keep a text's own bytes, as MySQL does. PostgreSQL's
+    errors, word for word."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE b (id INTEGER PRIMARY KEY, raw BYTEA, other BYTEA DEFAULT '\\x00ff')", [])
+    case(db, "INSERT INTO b (id, raw) VALUES (1, '\\x0041ff'), (2, 'abc'), (3, '\\001\\134x'), (4, '\\x 00 41'), "
+             "(5, '\\x'), (6, '')", [])
+    case(db, "UPDATE b SET other = '\\x99' WHERE id = 6", [])
+    case(db, "SELECT id, raw, other FROM b ORDER BY id",
+         [(1, b"\x00A\xff", b"\x00\xff"), (2, b"abc", b"\x00\xff"), (3, b"\x01\\x", b"\x00\xff"),
+          (4, b"\x00A", b"\x00\xff"), (5, b"", b"\x00\xff"), (6, b"", b"\x99")])
+    case(db, "SELECT id FROM b WHERE raw = '\\x0041ff' OR raw IN ('abc', '\\x0041') ORDER BY id", [(1,), (2,), (4,)])
+    case(db, "SELECT '\\x0041ff'::bytea, CAST('\\x41' AS BYTEA), CAST('\\x41' AS BLOB), "
+             "CAST('\\x41' AS VARBINARY(10)), 'a\\\\b\\001'::bytea",
+         [(b"\x00A\xff", b"A", b"\\x41", b"\\x41", b"a\\b\x01")])
+    for text, message in (("\\x4", "invalid hexadecimal data: odd number of digits"),
+                          ("\\xzz", 'invalid hexadecimal digit: "z"'),
+                          ("\\xé", 'invalid hexadecimal digit: "é"'),
+                          ("a\\b", "invalid input syntax for type bytea"),
+                          ("x\\400", "invalid input syntax for type bytea")):
+        case(db, "SELECT '%s'::bytea" % text, message)
+        case(db, "INSERT INTO b (id, raw) VALUES (9, '%s')" % text, message)
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -511,6 +540,7 @@ def main():
         drivers(dsadb)
         persistence(dsadb, work)
         expression_defaults(dsadb)
+        bytea_text(dsadb)
         ownership(dsadb)
         identities(dsadb)
         sample(dsadb, cli, work)

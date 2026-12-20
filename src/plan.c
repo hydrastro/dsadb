@@ -1058,12 +1058,12 @@ static db_status_t untyped_assignment(db_stmt_t *s, db_expr_t *expr, size_t slot
     }
     if (column->domain || !(db_is_numeric(column->type) || column->type == DB_BOOLEAN ||
                             db_is_temporal(column->type) || db_is_interval(column->type) ||
-                            column->type == DB_JSONB))
+                            column->type == DB_JSONB || column->type == DB_BINARY))
         return DB_OK;
     status = db_untyped_value(s->db, &expr->value, column->type, &typed, expr->offset);
     if (status != DB_OK) return status;
-    if (typed.type == DB_JSONB) {
-        /* The document, kept by the plan in its arena. */
+    if (typed.type == DB_JSONB || typed.type == DB_BINARY) {
+        /* The document or octets, kept by the plan in its arena. */
         char *copy;
         copy = db_arena_copy(s, typed.u.basic.text.data, typed.u.basic.text.size);
         db_free(s->db, (void *)typed.u.basic.text.data);

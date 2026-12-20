@@ -246,8 +246,13 @@ def rules():
     assert db.execute("SELECT f, v FROM r WHERE f = X'01020304'") == [(b"\x01\x02\x03\x04", b"\x01\x00\x00")]
     expect_error(db, "INSERT INTO r (v) VALUES (X'01020304')", (), "CONSTRAINT", "VARBINARY length limit")
     expect_error(db, "INSERT INTO r (f) VALUES (X'0102030405')", (), "CONSTRAINT", "BINARY length limit")
-    expect_error(db, "INSERT INTO r (v) VALUES ('abc')", (), "TYPE")
+    # A quoted string reads as PostgreSQL's bytea input (pg_compat.py has
+    # its forms); a text value stays a type error.
+    db.execute("INSERT INTO r (v) VALUES ('abc'), ('\\x0a0b')")
+    assert db.execute("SELECT v FROM r WHERE v IN ('abc', '\\x0a0b') ORDER BY v") == [(b"\n\x0b",), (b"abc",)]
+    db.execute("DELETE FROM r WHERE v IN (X'616263', X'0A0B')")
     expect_error(db, "INSERT INTO r (v) VALUES (?)", ("abc",), "TYPE")
+    expect_error(db, "INSERT INTO r (v) VALUES (CAST('abc' AS TEXT))", (), "TYPE")
     db.execute("INSERT INTO r (v) VALUES (?)", (b"ab",))
     checks += 7
     literals = [("X''", b""), ("X'00'", b"\x00"), ("x'aBcD'", b"\xab\xcd"), ("X'01 02  03'", b"\x01\x02\x03"),
@@ -286,12 +291,16 @@ def rules():
         got = db.execute(sql)
         assert got == expected, (sql, got, expected)
         checks += 1
-    for sql in ["SELECT X'01' = 'a'", "SELECT UPPER(X'01')", "SELECT X'01' LIKE X'01'", "SELECT X'01' + 1",
-                "SELECT CAST(X'01' AS INTEGER)", "SELECT CAST(1 AS VARBINARY(4))", "SELECT X'01' || 'a'",
-                "SELECT SUM(b) FROM (VALUES (X'01')) AS v (b)", "SELECT CAST(X'01' AS DATE)",
-                "SELECT COALESCE(X'01', 'a')"]:
+    for sql in ["SELECT X'01' = CAST('a' AS TEXT)", "SELECT UPPER(X'01')", "SELECT X'01' LIKE X'01'",
+                "SELECT X'01' + 1", "SELECT CAST(X'01' AS INTEGER)", "SELECT CAST(1 AS VARBINARY(4))",
+                "SELECT X'01' || 'a'", "SELECT SUM(b) FROM (VALUES (X'01')) AS v (b)", "SELECT CAST(X'01' AS DATE)",
+                "SELECT COALESCE(X'01', CAST('a' AS TEXT))"]:
         expect_error(db, sql, (), "TYPE")
         checks += 1
+    # A quoted string beside a binary string: PostgreSQL's bytea input.
+    assert db.execute("SELECT X'01' = 'a', X'61' = 'a', X'61' = '\\x61', COALESCE(X'01', 'a')") == \
+        [(False, True, True, b"\x01")]
+    checks += 1
     # ENCODE and DECODE: hex and base64, against Python's codecs.
     import base64
     rng = random.Random(7)

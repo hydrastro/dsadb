@@ -1515,7 +1515,7 @@ db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text,
         return bind_value(stmt, parameter, &typed);
     }
     if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
-          type == DB_JSONB))
+          type == DB_JSONB || type == DB_BINARY))
         return bind_value(stmt, parameter, &value);
     db_clear_error(stmt->db);
     status = db_untyped_value(stmt->db, &value, type, &typed, 0);

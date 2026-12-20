@@ -2,6 +2,7 @@
 #include "jsonb.h"
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 
 static int accepts(int actual, int wanted)
 {
@@ -86,6 +87,59 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
     return DB_OK;
 }
 
+/* The bad character of a bytea's hexadecimal text, whole, for its error. */
+static db_status_t bad_hex(db_t *db, const char *s, size_t left, size_t offset)
+{
+    char message[64];
+    int c, length;
+    c = (unsigned char)*s;
+    length = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+    if ((size_t)length > left) length = (int)left;
+    sprintf(message, "invalid hexadecimal digit: \"%.*s\"", length, s);
+    return db_fail_state(db, "22023", DB_TYPE, offset, message);
+}
+
+static int hex_digit(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+db_status_t db_bytea_input(db_t *db, const char *s, size_t n, char *out, size_t *size, size_t offset)
+{
+    size_t i, k;
+    k = 0;
+    if (n >= 2 && s[0] == '\\' && s[1] == 'x') {
+        for (i = 2; i < n; ) {
+            int high, low;
+            if (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r') { i++; continue; }
+            high = hex_digit((unsigned char)s[i]);
+            if (high < 0) return bad_hex(db, s + i, n - i, offset);
+            if (i + 1 >= n)
+                return db_fail_state(db, "22023", DB_TYPE, offset, "invalid hexadecimal data: odd number of digits");
+            low = hex_digit((unsigned char)s[i + 1]);
+            if (low < 0) return bad_hex(db, s + i + 1, n - i - 1, offset);
+            out[k++] = (char)(high * 16 + low);
+            i += 2;
+        }
+    } else {
+        for (i = 0; i < n; ) {
+            if (s[i] != '\\') { out[k++] = s[i++]; continue; }
+            if (i + 1 < n && s[i + 1] == '\\') {
+                out[k++] = '\\';
+                i += 2;
+            } else if (i + 3 < n && s[i + 1] >= '0' && s[i + 1] <= '3' && s[i + 2] >= '0' && s[i + 2] <= '7' &&
+                       s[i + 3] >= '0' && s[i + 3] <= '7') {
+                out[k++] = (char)((s[i + 1] - '0') * 64 + (s[i + 2] - '0') * 8 + (s[i + 3] - '0'));
+                i += 4;
+            } else return db_fail_state(db, "22P02", DB_TYPE, offset, "invalid input syntax for type bytea");
+        }
+    }
+    *size = k;
+    return DB_OK;
+}
+
 /* A quoted string's value as type: a number reads as the literal it
  * spells, so '1.50' stays exact; other types as CAST reads text. */
 db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset)
@@ -99,6 +153,24 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
     end = at + text->u.basic.text.size;
     /* A document, db_alloc'd as db_value_release frees it. */
     if (type == DB_JSONB) return db_jsonb_value(db, at, text->u.basic.text.size, offset, out);
+    if (type == DB_BINARY) {
+        /* bytea's text, as PostgreSQL reads a quoted string beside one;
+         * db_alloc'd too. */
+        char *bytes;
+        size_t size;
+        bytes = (char *)db_alloc(db, text->u.basic.text.size + 1);
+        if (!bytes) return db_alloc_error(db);
+        status = db_bytea_input(db, at, text->u.basic.text.size, bytes, &size, offset);
+        if (status != DB_OK) {
+            db_free(db, bytes);
+            return status;
+        }
+        bytes[size] = '\0';
+        out->type = DB_BINARY;
+        out->u.basic.text.data = bytes;
+        out->u.basic.text.size = size;
+        return DB_OK;
+    }
     if (db_is_numeric(type)) {
         int negative, dot, exponent, digits;
         while (at < end && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r')) at++;
@@ -188,7 +260,7 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
 static int coercible(int type)
 {
     return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
-           db_is_array(type) || type == DB_JSONB;
+           db_is_array(type) || type == DB_JSONB || type == DB_BINARY;
 }
 
 /* Whether the code at root is a quoted string with no type. */
@@ -248,8 +320,8 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
         }
     } else {
         status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
-        if (status == DB_OK && typed.type == DB_JSONB) {
-            /* The document, a constant of the plan, in its arena. */
+        if (status == DB_OK && (typed.type == DB_JSONB || typed.type == DB_BINARY)) {
+            /* The document or octets, a constant of the plan, in its arena. */
             char *kept;
             kept = db_arena_copy(stmt, typed.u.basic.text.data, typed.u.basic.text.size);
             db_free(stmt->db, (void *)typed.u.basic.text.data);

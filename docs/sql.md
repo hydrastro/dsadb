@@ -2325,6 +2325,18 @@ binary strings and returns `bytes` (it bound `bytes` as text before); the
 CLI prints binary values as `X'...'`; information_schema reports `binary`,
 `binary varying` and `binary large object`.
 
+A quoted string beside a binary string reads as PostgreSQL's bytea input
+does: in INSERT and UPDATE, a column's DEFAULT, comparisons and IN
+lists, as `pg_dump --inserts` writes bytea. So do `'...'::bytea` and
+`CAST(text AS BYTEA)`.
+- `'\x0041ff'` is hexadecimal pairs, with spaces allowed between them.
+- Otherwise the text's bytes count, with `\\` for a backslash and `\ooo`
+  for an octet in octal.
+- PostgreSQL's errors apply: an odd number of digits or a bad digit is
+  22023, and any other backslash is 22P02.
+- `CAST(text AS BLOB)` and `VARBINARY` keep the text's own bytes, as
+  MySQL does.
+
 Dynamic SQL at the SQL level (20.6 to 20.10): `PREPARE name FROM 'text'`
 (or `PREPARE name [(types)] AS statement`) checks a statement and names
 it for the connection, replacing a statement of that name; `EXECUTE name

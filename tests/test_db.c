@@ -2523,7 +2523,11 @@ static void test_binary_strings(void)
     scalar(db, "SELECT COUNT(*) FROM b WHERE k > X'00' AND k < X'01'", DB_INTEGER, 1);
     scalar(db, "SELECT POSITION(X'FF' IN f) FROM b WHERE k = X'00'", DB_INTEGER, 2);
     expect_error(db, "INSERT INTO b(k) VALUES (X'010203040506070809')", DB_CONSTRAINT);
-    expect_error(db, "SELECT k FROM b WHERE k = 'x'", DB_TYPE);
+    /* A quoted string reads as bytea's text beside a binary string; a
+     * text value does not compare with one. */
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k = 'x' OR k = '\\x0001'", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k = '\\x00'", DB_INTEGER, 1);
+    expect_error(db, "SELECT k FROM b WHERE k = CAST('x' AS TEXT)", DB_TYPE);
     close_db(db);
     /* Allocation failures: the statement fails whole or succeeds whole. */
     failures = 0;

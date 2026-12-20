@@ -274,7 +274,9 @@ typedef struct db_value {
         struct { double y, x; } pair;     /* DB_PAIR */
         struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
         struct db_table *relation;        /* Sequence functions: the bound sequence. */
-        struct { unsigned char precision, scale, smallint, fixed_char; long char_limit, cardinality; } cast;
+        /* bytea: the type spelled BYTEA, whose text input is PostgreSQL's
+         * (\x hex, or backslash escapes) rather than the text's bytes. */
+        struct { unsigned char precision, scale, smallint, fixed_char, bytea; long char_limit, cardinality; } cast;
         struct { int type; unsigned char scale; } variable; /* OP_VARIABLE: the declared type. */
         struct db_window_def *window_def; /* Parsed OVER clause. */
         struct db_window *window;         /* Bound window call (OP_WINDOW). */
@@ -1008,6 +1010,10 @@ typedef struct db_expr {
 #define DB_UNTYPED_LITERAL ((size_t)-2)
 /* A quoted string's value as a type t: numbers keep their own exactness. */
 db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset);
+/* PostgreSQL's bytea input: \x and hexadecimal pairs (spaces between them
+ * allowed), else the bytes with \\ and \ooo escapes. Into out (room for n
+ * bytes: never more); *size its length. */
+db_status_t db_bytea_input(db_t *db, const char *s, size_t n, char *out, size_t *size, size_t offset);
 
 /* A row of a pattern match: rows mapped to the variables in mask, up to
  * the current row (RUNNING) or the match's end (FINAL); the offset-th from

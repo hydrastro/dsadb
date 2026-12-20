@@ -1906,7 +1906,7 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
 {
     db_column_t target;
     db_table_t *domain;
-    int reg;
+    int reg, bytea;
     memset(&target,0,sizeof(target));
     domain = NULL;
     /* PostgreSQL's pg_catalog.type names the type. */
@@ -1914,6 +1914,8 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         advance(p);
         advance(p);
     }
+    /* PostgreSQL's BYTEA reads text as its bytea input does. */
+    bytea = keyword(p, "bytea");
     reg = keyword(p, "regclass") ? PGF_REGCLASS : keyword(p, "regtype") ? PGF_REGTYPE :
           keyword(p, "regnamespace") ? PGF_REGNAMESPACE : keyword(p, "regrole") ? PGF_REGROLE :
           keyword(p, "regproc") || keyword(p, "regprocedure") ? PGF_REGPROC : -1;
@@ -2008,6 +2010,7 @@ made:
     expr->value.u.cast.fixed_char = (unsigned char)target.fixed_char;
     expr->value.u.cast.char_limit = target.char_limit;
     expr->value.u.cast.cardinality = target.cardinality;
+    expr->value.u.cast.bytea = (unsigned char)(bytea && target.type == DB_BINARY);
     if (close) expect(p,TK_RPAREN);
     if (domain && p->status == DB_OK) {
         db_expr_t *cast;
@@ -5327,12 +5330,12 @@ static int literal_default(parser_t *p, db_column_t *column)
          * MySQL write them: the string cast to the column's type. */
         if (p->status == DB_OK && value->type == DB_TEXT && !column->domain && !continues_expression(p) &&
             (db_is_numeric(column->type) || column->type == DB_BOOLEAN || db_is_temporal(column->type) ||
-             db_is_interval(column->type) || column->type == DB_JSONB)) {
+             db_is_interval(column->type) || column->type == DB_JSONB || column->type == DB_BINARY)) {
             db_value_t typed, stored;
             db_value_clear(&stored);
             p->status = db_untyped_value(p->stmt->db, value, column->type, &typed, offset);
-            if (p->status == DB_OK && typed.type == DB_JSONB) {
-                /* DEFAULT '{}': the document, in the statement's arena. */
+            if (p->status == DB_OK && (typed.type == DB_JSONB || typed.type == DB_BINARY)) {
+                /* DEFAULT '{}' or '\x00': its bytes, in the statement's arena. */
                 char *kept;
                 kept = db_arena_copy(p->stmt, typed.u.basic.text.data, typed.u.basic.text.size);
                 db_free(p->stmt->db, (void *)typed.u.basic.text.data);

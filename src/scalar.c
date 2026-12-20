@@ -1553,12 +1553,24 @@ bad_boolean:
     }
     if (op == OP_CAST && ins->value.type == DB_BINARY) {
         /* To a binary string: its octets, or a text's UTF-8 bytes; cut to
-         * the length (a cast truncates) and padded with X'00' if fixed. */
+         * the length (a cast truncates) and padded with X'00' if fixed.
+         * BYTEA reads a text as PostgreSQL's bytea input: \x hex, or the
+         * bytes with \\ and \ooo escapes. */
         size_t size, limit;
         char *copy;
         out->type = DB_BINARY;
         out->u.basic.text = args->u.basic.text;
         out->u.basic.integer = 0;
+        if (ins->value.u.cast.bytea && args->type == DB_TEXT) {
+            db_status_t read;
+            copy = (char *)db_text_alloc(stmt, args->u.basic.text.size + 1);
+            if (!copy) return db_alloc_error(db);
+            read = db_bytea_input(db, args->u.basic.text.data, args->u.basic.text.size, copy, &size, ins->offset);
+            if (read != DB_OK) return read;
+            copy[size] = '\0';
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = size;
+        }
         size = out->u.basic.text.size;
         if (ins->value.u.cast.char_limit > 0) {
             limit = (size_t)ins->value.u.cast.char_limit;
