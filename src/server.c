@@ -51,6 +51,11 @@
 #define MAX_MESSAGE (1UL << 30)
 #define READ_CHUNK 65536
 #define ROUND_MESSAGES 4096
+/* CREATE INDEX CONCURRENTLY: the rows a build links between two rounds
+ * at first; then as many as take about a millisecond, within bounds. */
+#define BUILD_ROWS 4096
+#define BUILD_ROWS_MIN 256
+#define BUILD_ROWS_MAX 262144
 
 /* ---- buffers ---------------------------------------------------------- */
 
@@ -536,6 +541,11 @@ typedef struct client {
     char *query;
     const char *wait_event;
     int cancel_pending, rerun;
+    /* Its CREATE INDEX CONCURRENTLY builds the index between rounds, the
+     * statement waiting to run again: the table's and the index's names. */
+    int building;
+    char build_table[128], build_index[128];
+    size_t build_rows;
     char zone_reported[64];         /* The TimeZone its ParameterStatus last gave. */
     /* Replication (a replica's connection, replication=dsadb at startup):
      * sending a base backup (WAL_BACKUP: its next page, its pages, the
@@ -1969,7 +1979,8 @@ static int activity_of(void *user, size_t index, db_activity_t *out)
             return 1;
         }
     }
-    if (c == s->running) {
+    if (c == s->running || c->building) {
+        /* Running, or building its index between the rounds. */
         out->state = "active";
         out->xact_start = c->xact_start ? c->xact_start : c->query_start;
     } else if (c->waits_for || (c->in.used > c->consumed && !c->copy)) {
@@ -2783,6 +2794,16 @@ again:
         }
     }
     status = db_execute(stmt);
+    if (status != DB_OK && status == DB_BUSY && resumable &&
+        db_index_build_of(stmt, c->build_table, sizeof(c->build_table), c->build_index, sizeof(c->build_index))) {
+        /* CREATE INDEX CONCURRENTLY: the index is built between rounds,
+         * and the statement runs again to publish it. */
+        if (shaped) db_reset(stmt);
+        else db_finalize(stmt);
+        c->building = 1;
+        c->busy = 1;
+        return -1;
+    }
     if (status != DB_OK) {
         int wait;
         if (shaped) {
@@ -3390,6 +3411,15 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
 {
     db_status_t status;
     status = db_execute(p->stmt);
+    if (status == DB_BUSY &&
+        db_index_build_of(p->stmt, c->build_table, sizeof(c->build_table), c->build_index, sizeof(c->build_index))) {
+        /* CREATE INDEX CONCURRENTLY: built between rounds; the Execute
+         * runs again to publish it. */
+        c->building = 1;
+        c->busy = 1;
+        settle_owner(s, c);
+        return 0;
+    }
     if (status == DB_BUSY) {
         int wait;
         /* Another transaction holds a row it needs: the Execute runs
@@ -6062,7 +6092,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
          * waits for is open, or the store is being rewritten and this one
          * would start a transaction: only startup goes on. */
         if (!c->startup && !c->walsender &&
-            ((s->owner && s->owner != c) || c->waits_for || (s->draining && !c->in_transaction)))
+            ((s->owner && s->owner != c) || c->waits_for || c->building || (s->draining && !c->in_transaction)))
             return 1;
         if (c->login_pending) {
             if (!use_session(s, c)) return 1;
@@ -6306,6 +6336,10 @@ static void free_client(server_t *s, client_t *c)
     statement_t *st;
     portal_t *p;
     shapes_free(c);
+    if (c->building) {
+        db_index_build_cancel(s->db, c->build_table, c->build_index);
+        c->building = 0;
+    }
     if (c->pgoutput) keep_slot(s, c);
     if (c->login) {
         db_login_free(c->login);
@@ -6626,6 +6660,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     server.random_fd = open("/dev/urandom", O_RDONLY);
     db_set_group_commit(db, 1);
+    db_set_concurrent_builds(db, 1);
     db_set_activity_source(db, activity_of, &server);
     /* Every 16384 steps of a statement: a CancelRequest stops it. */
     db_set_progress_handler(db, 16384, server_progress, &server);
@@ -6730,6 +6765,31 @@ int db_serve(db_t *db, const db_server_options_t *options)
             if (!c->closing && !handle_messages(&server, c, &budget)) c->closing = 2;
             server.running = NULL;
             if (budget == 0) pending = 1;
+        }
+        /* CREATE INDEX CONCURRENTLY: each build's next rows, between the
+         * rounds, in the database's own session (no transaction): writes
+         * of the round go on and keep the rows already linked. While a
+         * connection holds the database, builds wait. A cancelled one is
+         * dropped; a finished one's statement runs again. */
+        for (c = server.clients; c; c = c->next) {
+            int done;
+            double started, took;
+            if (!c->building || c->closing || server.owner) continue;
+            done = 1;
+            if (!c->build_rows) c->build_rows = BUILD_ROWS;
+            if (c->cancel_pending) db_index_build_cancel(db, c->build_table, c->build_index);
+            else if (db_session_use(db, NULL) != DB_OK) done = 0;
+            else {
+                started = now_seconds();
+                (void)db_index_build_step(db, c->build_table, c->build_index, c->build_rows, &done);
+                took = now_seconds() - started;
+                if (took < 0.0005 && c->build_rows < BUILD_ROWS_MAX) c->build_rows *= 2;
+                else if (took > 0.002 && c->build_rows > BUILD_ROWS_MIN) c->build_rows /= 2;
+            }
+            if (done) {
+                c->building = 0;
+                server.woken = 1;
+            } else pending = 1;
         }
         /* Logical replication's subscriptions (logical.c). */
         subscribers_sync(&server);

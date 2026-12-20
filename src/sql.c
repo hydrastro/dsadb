@@ -8395,7 +8395,7 @@ static void create_index(parser_t *p)
     /* MySQL's FULLTEXT and SPATIAL indexes: ordinary ones here. */
     if (!p->stmt->index_unique && !take_keyword(p, "fulltext")) take_keyword(p, "spatial");
     expect_keyword(p, "index");
-    take_keyword(p, "concurrently");
+    if (take_keyword(p, "concurrently")) p->stmt->index_given |= DB_INDEX_CONCURRENTLY;
     memset(&def, 0, sizeof(def));
     if (take_keyword(p, "if")) {
         expect_keyword(p, "not");

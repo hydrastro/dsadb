@@ -377,6 +377,42 @@ static int pending_expression_key(db_t *db, const db_table_t *t, const db_unique
  * in this transaction folds into the CREATE TABLE record, as does a
  * UNIQUE expression index whose hidden column had to be there first.
  * Ordinary UNIQUE indexes take effect at their own WAL record. */
+/* CREATE INDEX CONCURRENTLY in a server (index.c's builds): the first
+ * run begins the build and fails with DB_BUSY, which the server meets by
+ * stepping the build between rounds and running the statement again;
+ * once the build has passed every row, the run publishes its index. */
+static db_status_t concurrent_index(db_stmt_t *s, db_table_t *t, const db_unique_def_t *def,
+                                    const db_index_options_t *options, db_index_t **out)
+{
+    db_t *db;
+    db_index_build_t *b;
+    db_status_t status;
+    db = s->db;
+    if (db->transaction)
+        return db_fail_state(db, "25001", DB_STATE, 0,
+                             "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
+    b = t->build;
+    if (b && !strcmp(b->index->name, def->name)) {
+        if (b->failed) {
+            int failed;
+            failed = b->failed;
+            db_index_build_free(db, t);
+            return failed == 1 ?
+                db_fail_state(db, "55000", DB_STATE, 0, "the table's columns changed while the index was built") :
+                db_alloc_error(db);
+        }
+        if (b->restart || b->next < b->end)
+            return db_fail_state(db, "55006", DB_BUSY, 0, "the index is being built");
+        *out = b->index;
+        db_free(db, b);
+        t->build = NULL;
+        return DB_OK;
+    }
+    if (b) return db_fail_state(db, "55006", DB_STATE, 0, "another index is being built on this table");
+    status = db_index_build_begin(db, t, def->name, def->index, def->count, options);
+    return status == DB_OK ? db_fail_state(db, "55006", DB_BUSY, 0, "the index is being built") : status;
+}
+
 db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;
@@ -419,6 +455,13 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
         if (s->index_given & 2) options.order = s->index_options.order;
         if (options.method == DB_METHOD_HNSW || options.method == DB_METHOD_IVFFLAT)
             options.metric = s->index_options.metric;
+        if ((s->index_given & DB_INDEX_CONCURRENTLY) && db->concurrent_builds && !t->disk && !t->temporary &&
+            options.method != DB_METHOD_HNSW && options.method != DB_METHOD_IVFFLAT) {
+            status = concurrent_index(s, t, def, &options, &ix);
+            if (status != DB_OK) ds_vec_destroy(&change->items);
+            if (status != DB_OK) return status;
+            goto built;
+        }
         status = db_index_new(db, t, def->name, def->index, def->count, &options, &ix);
         /* An HNSW index's graph is made now, not by the first query. */
         if (status == DB_OK && (options.method == DB_METHOD_HNSW || options.method == DB_METHOD_IVFFLAT) &&
@@ -428,6 +471,7 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
         }
     }
     if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
+built:
     ds_vec_push(&t->indexes, &ix);
     ds_vec_push(&change->items, &ix);
     change->constraint = DB_CONSTRAINT_INDEX;

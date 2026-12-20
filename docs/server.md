@@ -239,6 +239,41 @@ in libpq's `options` (`-c log_statement=mod`) or for the server
 default format, so log analyzers read them:
 `2025-06-01 10:41:55.253 UTC [7] LOG:  duration: 312.044 ms  statement: SELECT ...`.
 
+## Building an index while others write (`CREATE INDEX CONCURRENTLY`)
+
+```sql
+CREATE INDEX CONCURRENTLY orders_customer ON orders (customer);
+```
+
+In the server, `CREATE INDEX CONCURRENTLY` builds the index between the
+server's rounds, about a millisecond of it at a time, while the other
+connections go on reading and writing; the connection that asked waits
+(`pg_stat_activity` shows it `active`) and gets `CREATE INDEX` once the
+index is published. The build links the table's rows in order, each as
+it then is. Writes keep what the build has passed, as they keep any
+index, and leave alone the rows it has yet to reach, so once it has
+passed them all the index is the one a build would make then; publishing
+it is one catalog change, which waits for open transactions as any
+`CREATE INDEX` does. Until then no plan uses the index.
+
+A plain `CREATE INDEX` builds at once and holds every other statement
+back until it ends. Over a million rows here, the build of an index on
+a TEXT column took about 250 ms; a writer meanwhile ran 43 rounds of an
+insert, an update and a delete, about 1.7 ms a statement.
+
+As in PostgreSQL, a transaction block refuses it (25001), and one table
+builds one index at a time (55006 for another). A `TRUNCATE` or `VACUUM`
+of the table starts the build over; an `ALTER TABLE` that changes its
+columns fails it (55000). A cancel fails it with 57014 and a closed
+connection drops it, leaving no index behind; so does a crash, after
+which the index is there exactly when `CREATE INDEX` returned (never an
+invalid index, as PostgreSQL leaves one). `UNIQUE`, expression and
+vector indexes build at once, as does the statement embedded, where no
+other connection writes. tests/online_index.py runs random writes and
+transactions during builds and compares every key's rows through the
+index with a scan's; and the refusals, cancels and `kill -9` at random
+moments.
+
 ## Replication, hot standbys and point-in-time recovery
 
 ```sh

@@ -417,6 +417,28 @@ typedef struct db_index {
 } db_index_t;
 #define DB_MAX_INDEXES 32
 
+/* An index being built while writes go on (CREATE INDEX CONCURRENTLY,
+ * index.c): its chains hold the rows below next and every row from end
+ * on, inserted since the build began, and writes keep those as any
+ * index's; the rows between wait for the builder, which links each as it
+ * then is, and writes leave them alone. restart: rows moved (VACUUM,
+ * TRUNCATE), so the build starts over; failed: the table's columns
+ * changed, so the build ends in an error. Not in the table's indexes,
+ * so no plan uses it, until the statement runs again and publishes it. */
+/* Whether writes to a table's rows have keys or indexes to keep: its
+ * UNIQUE keys', its indexes', or a build's in progress. */
+#define db_rows_keyed(t) (ds_vec_size(&(t)->uniques) || ds_vec_size(&(t)->indexes) || (t)->build)
+
+typedef struct db_index_build {
+    db_index_t *index;
+    size_t next, end;
+    int restart, failed;           /* failed: 1 the columns changed, 2 memory ran out. */
+} db_index_build_t;
+db_status_t db_index_build_begin(db_t *db, struct db_table *t, const char *name, const size_t *columns,
+                                 size_t count, const db_index_options_t *options);
+db_status_t db_index_build_rows(db_t *db, struct db_table *t, size_t budget, int *done);
+void db_index_build_free(db_t *db, struct db_table *t);
+
 /* A CHECK constraint keeps its SQL source. Statements that write the
  * table parse and compile it against their own row layout. */
 typedef struct db_check {
@@ -746,6 +768,7 @@ typedef struct db_table {
     ds_vec_t foreign_keys;         /* db_foreign_key_t *, this table as the child. */
     ds_vec_t indexes;              /* db_index_t * */
     struct db_key_order *key_order; /* Ordered key view (keyorder.c), or NULL. */
+    struct db_index_build *build;  /* An index CREATE INDEX CONCURRENTLY builds (index.c), or NULL. */
     /* A derived table whose rows all come from blocks freed together
      * (db.c): the blocks, the free room in the newest, and its size. */
     int rows_in_blocks;
@@ -2033,6 +2056,9 @@ struct db {
     ds_context_t context;
     ds_rh_map_t catalog;
     unsigned long layout_epoch;     /* Source of table layout versions. */
+    /* CREATE INDEX CONCURRENTLY builds while others write (a server's,
+     * which steps the build between rounds; index.c). */
+    int concurrent_builds;
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
     /* Row locks (SELECT ... FOR UPDATE and the others, concurrency.c): the
@@ -2741,7 +2767,8 @@ struct db_stmt {
     int system_versioning;
     int index_unique;              /* CREATE UNIQUE INDEX; its columns are unique_defs[0] */
     db_index_options_t index_options; /* CREATE INDEX's USING and WITH (map = ..., order = ...), */
-    int index_given;               /* 1: map given, 2: order given (the others the defaults). */
+    int index_given;               /* 1: map given, 2: order given (the others the defaults), */
+#define DB_INDEX_CONCURRENTLY 4    /* 4: CREATE INDEX CONCURRENTLY. */
     int index_reset;               /* ALTER INDEX ... RESET: 1 map, 2 order. */
     /* CREATE INDEX on one expression, or CREATE UNIQUE INDEX ... WHERE
      * (ST_EXPR_INDEX, exprindex.c): the expression's text and place among

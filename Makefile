@@ -427,6 +427,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/standby_log.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/online_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 

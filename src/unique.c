@@ -354,7 +354,7 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
         if (db_map_reserve(&u->map, db_map_size(&u->map) + extra) != DS_OK)
             return db_alloc_error(db);
     }
-    return ds_vec_size(&t->indexes) ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
+    return ds_vec_size(&t->indexes) || t->build ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
 }
 
 /* After db_unique_check and db_unique_reserve: cannot fail. */
@@ -394,7 +394,7 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
         }
         return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
     }
-    if (ds_vec_size(&t->indexes)) {
+    if (ds_vec_size(&t->indexes) || t->build) {
         db_status_t status;
         status = db_index_insert(db, t, row, position);
         if (status != DB_OK) {

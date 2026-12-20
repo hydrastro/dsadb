@@ -223,9 +223,6 @@ privileges and policies and ranks exactly.
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads and groups undo metadata. Extend the bound to individual
   statements, distinct changed slots, prepared state and resident sessions.
-- **Online index builds (S07).** `CREATE INDEX CONCURRENTLY` is accepted
-  but builds as `CREATE INDEX` does. Build while writes continue, catch
-  up from the log, and publish the index in one step.
 - **Write-optimized tables (W03).** An LSM table option beside the B+
   tree: recent writes in memory, sorted runs with Bloom filters, and
   compaction, under the same log, snapshots and constraints. CQL's

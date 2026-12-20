@@ -137,7 +137,10 @@ timestamps by an interval (dates by whole days). CREATE USER, DROP USER
 and ALTER USER/ROLE are the role statements (`'name'@'host'` names the
 role; login options are accepted and ignored). ANALYZE, CLUSTER and
 OPTIMIZE TABLE check their tables and have nothing to do; INCLUDE
-columns must exist, and CONCURRENTLY and WITH options are accepted.
+columns must exist, and WITH options are accepted. CONCURRENTLY builds
+the index while others write when a server runs it
+([online index builds](server.md#building-an-index-while-others-write-create-index-concurrently)),
+and at once embedded.
 tests/compat.py compares 3,600 writes with SQLite and the date
 functions, TO_HEX and TOP with Python.
 

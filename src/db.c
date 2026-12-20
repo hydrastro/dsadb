@@ -10377,7 +10377,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
     /* The table as it is now: constraints and indexes come and go. */
     if (t->disk || t->detached || t->on_commit_delete || t->identity || t->sequence || t->view_text || t->info ||
         DB_VSIZE(&t->generated) || DB_VSIZE(&t->uniques) || DB_VSIZE(&t->checks) || DB_VSIZE(&t->indexes) ||
-        DB_VSIZE(&t->foreign_keys) || db_has_overlaps(t) || db_references_involved(db, t))
+        t->build || DB_VSIZE(&t->foreign_keys) || db_has_overlaps(t) || db_references_involved(db, t))
         return DB_DONE;
     /* The rows change, at the end: a column mirror catches up. */
     t->write_serial++;

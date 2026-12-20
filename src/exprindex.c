@@ -165,7 +165,7 @@ static void put_index_options(db_sql_text_t *b, const db_stmt_t *s, int before_p
         }
         return;
     }
-    if (!s->index_given) return;
+    if (!(s->index_given & 3)) return;
     db_sql_put(b, " WITH (");
     if (s->index_given & 1) {
         db_map_spec_text(s->index_options.map, spec, sizeof(spec));
@@ -487,7 +487,7 @@ db_status_t db_alter_index(db_stmt_t *s)
     status = db_check_owner(db, t->name);
     if (status != DB_OK) return status;
     if (u) {
-        if (s->new_name || s->index_given || s->index_reset)
+        if (s->new_name || (s->index_given & 3) || s->index_reset)
             return db_fail_state(db, "0A000", DB_SYNTAX, 0,
                                  "a UNIQUE index is its constraint's: its keys follow unique_map, its name the "
                                  "constraint's");

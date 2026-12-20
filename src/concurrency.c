@@ -275,7 +275,7 @@ static db_status_t show_inserts(db_t *db, db_change_t *entry)
                 break;
             }
         }
-        if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
+        if (db_rows_keyed(t)) {
             status = db_unique_insert(db, t, row, position);
             if (status != DB_OK) {
                 if (t->primary != DB_NONE && db_primary_key(&row[t->primary], &key))

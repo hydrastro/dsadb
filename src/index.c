@@ -1131,6 +1131,167 @@ void db_indexes_destroy(db_t *db, db_table_t *t)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->indexes); i++) db_index_free(db, index_at(t, i));
     ds_vec_destroy(&t->indexes);
+    db_index_build_free(db, t);
+}
+
+/* ---- builds while writes go on (CREATE INDEX CONCURRENTLY) --------------
+ * The index starts empty, its chains with room for the rows there are;
+ * the builder links them in order, a budget at a time, each as it then
+ * is, while writes keep the rows it has passed and the rows inserted
+ * since (db_index_build_t). Once it has passed them all, the index is
+ * the one a build now would make, and writes keep it whole until CREATE
+ * INDEX publishes it. */
+
+static db_status_t build_reset(db_t *db, db_table_t *t, db_index_build_t *b)
+{
+    db_index_chains_t *c;
+    db_status_t status;
+    c = &b->index->chains;
+    db_map_clear(&c->heads);
+    status = grow(db, c, ds_vec_size(&t->rows));
+    if (status == DB_OK && db_map_reserve(&c->heads, ds_vec_size(&t->rows) - t->holes) != DS_OK)
+        status = db_alloc_error(db);
+    b->next = 0;
+    b->end = ds_vec_size(&t->rows);
+    b->restart = status != DB_OK;
+    return status;
+}
+
+db_status_t db_index_build_begin(db_t *db, db_table_t *t, const char *name, const size_t *columns,
+                                 size_t count, const db_index_options_t *options)
+{
+    db_index_build_t *b;
+    db_index_t *ix;
+    db_status_t status;
+    if (t->build) return db_fail_state(db, "55006", DB_BUSY, 0, "another index is being built on this table");
+    b = (db_index_build_t *)db_calloc(db, 1, sizeof(*b));
+    ix = b ? (db_index_t *)db_calloc(db, 1, sizeof(*ix)) : NULL;
+    if (!ix) {
+        db_free(db, b);
+        return db_alloc_error(db);
+    }
+    ix->count = count;
+    memcpy(ix->columns, columns, count * sizeof(*columns));
+    if (options) ix->options = *options;
+    else db_index_default_options(db, DB_METHOD_BTREE, &ix->options);
+    ix->name = db_copy(db, name, strlen(name));
+    status = ix->name ? chains_init(db, &ix->chains, ix->options.map) : db_alloc_error(db);
+    if (status != DB_OK) {
+        db_free(db, ix->name);
+        db_free(db, ix);
+        db_free(db, b);
+        return status;
+    }
+    b->index = ix;
+    status = build_reset(db, t, b);
+    if (status != DB_OK) {
+        db_index_free(db, ix);
+        db_free(db, b);
+        return status;
+    }
+    t->build = b;
+    return DB_OK;
+}
+
+db_status_t db_index_build_rows(db_t *db, db_table_t *t, size_t budget, int *done)
+{
+    db_index_build_t *b;
+    const db_value_t *row;
+    db_row_holder_t held;
+    unsigned long h;
+    size_t stop;
+    db_status_t status;
+    *done = 0;
+    b = t->build;
+    if (!b) return db_fail(db, DB_NOT_FOUND, 0, "no index is being built on this table");
+    if (b->failed)
+        return db_fail_state(db, "55000", DB_STATE, 0, "the table's columns changed while the index was built");
+    if (b->restart) {
+        status = build_reset(db, t, b);
+        if (status != DB_OK) return status;
+    }
+    /* Rows the build began with may have grown; the chains have room for
+     * all of them, as inserts reserve it. */
+    stop = b->end - b->next > budget ? b->next + budget : b->end;
+    memset(&held, 0, sizeof(held));
+    for (; b->next < stop; b->next++) {
+        row = db_row_peek(db, t, db_slot(t, b->next), &held);
+        if (row && row_hash(b->index, row, &h)) link_slot(b->index, h, b->next);
+    }
+    db_row_holder_release(db, &held);
+    status = db_row_fault_check(db);
+    if (status != DB_OK) return status;
+    *done = b->next >= b->end;
+    return DB_OK;
+}
+
+void db_index_build_free(db_t *db, db_table_t *t)
+{
+    if (!t->build) return;
+    db_index_free(db, t->build->index);
+    db_free(db, t->build);
+    t->build = NULL;
+}
+
+/* The public face of the builds (db.h). */
+void db_set_concurrent_builds(db_t *db, int on)
+{
+    if (db) db->concurrent_builds = on != 0;
+}
+
+static db_table_t *build_table(db_t *db, const char *table, const char *index)
+{
+    db_table_t **found;
+    found = table ? (db_table_t **)ds_rh_map_get(&db->catalog, &table) : NULL;
+    if (!found || !*found || !(*found)->build || (index && strcmp((*found)->build->index->name, index))) return NULL;
+    return *found;
+}
+
+int db_index_build_of(db_stmt_t *stmt, char *table, size_t table_room, char *index, size_t index_room)
+{
+    const db_unique_def_t *def;
+    db_table_t *t;
+    if (!stmt || stmt->kind != ST_CREATE_INDEX || !(stmt->index_given & DB_INDEX_CONCURRENTLY) ||
+        !ds_vec_size(&stmt->unique_defs) || !table_room || !index_room)
+        return 0;
+    def = (const db_unique_def_t *)ds_vec_at((ds_vec_t *)&stmt->unique_defs, 0);
+    t = build_table(stmt->db, stmt->table_name, def->name);
+    if (!t || t->build->failed || (!t->build->restart && t->build->next >= t->build->end) ||
+        strlen(t->name) >= table_room || strlen(def->name) >= index_room)
+        return 0;
+    strcpy(table, t->name);
+    strcpy(index, def->name);
+    return 1;
+}
+
+db_status_t db_index_build_step(db_t *db, const char *table, const char *index, size_t budget, int *done)
+{
+    db_table_t *t;
+    db_status_t status;
+    *done = 0;
+    db_clear_error(db);
+    t = build_table(db, table, index);
+    if (!t) {
+        /* Gone (its table dropped): the statement says what remains. */
+        *done = 1;
+        return DB_OK;
+    }
+    status = db_index_build_rows(db, t, budget, done);
+    if (status != DB_OK) {
+        /* Its columns changed, or memory ran out: the statement, run
+         * again, says which. */
+        if (!t->build->failed) t->build->failed = 2;
+        *done = 1;
+        db_clear_error(db);
+    }
+    return DB_OK;
+}
+
+void db_index_build_cancel(db_t *db, const char *table, const char *index)
+{
+    db_table_t *t;
+    t = build_table(db, table, index);
+    if (t) db_index_build_free(db, t);
 }
 
 /* Room for `slots` row slots and `keys` more chains in every index. */
@@ -1146,7 +1307,20 @@ db_status_t db_index_reserve(db_t *db, db_table_t *t, size_t slots, size_t keys)
         if (db_map_reserve(&ix->chains.heads, db_map_size(&ix->chains.heads) + keys) != DS_OK)
             return db_alloc_error(db);
     }
+    if (t->build && !t->build->restart && !t->build->failed) {
+        ix = t->build->index;
+        status = grow(db, &ix->chains, slots);
+        if (status != DB_OK) return status;
+        if (db_map_reserve(&ix->chains.heads, db_map_size(&ix->chains.heads) + keys) != DS_OK)
+            return db_alloc_error(db);
+    }
     return DB_OK;
+}
+
+/* Whether a build in progress holds the row at pos (see db_index_build_t). */
+static int build_holds(const db_index_build_t *b, size_t pos)
+{
+    return !b->restart && !b->failed && (pos < b->next || pos >= b->end) && pos < b->index->chains.capacity;
 }
 
 /* After db_index_reserve: cannot fail. */
@@ -1165,6 +1339,8 @@ void db_index_link(db_table_t *t, const db_value_t *row, size_t pos)
         if (ix->period) db_period_note(ix, pos);
         if (ix->vector) db_hnsw_note(ix, pos);
     }
+    if (t->build && build_holds(t->build, pos) && row_hash(t->build->index, row, &h))
+        link_slot(t->build->index, h, pos);
 }
 
 /* Without a reservation: on failure the row is in no index. */
@@ -1191,6 +1367,8 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
         if (ix->period) db_period_note(ix, pos);
         if (ix->vector) db_hnsw_note(ix, pos);
     }
+    if (t->build && build_holds(t->build, pos) && row_hash(t->build->index, row, &h))
+        unlink_slot(t->build->index, h, pos);
 }
 
 /* VACUUM moves a row from slot `from` down to `to`, in increasing order. */
@@ -1200,6 +1378,8 @@ void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t 
     db_index_chains_t *c;
     unsigned long h;
     size_t i, *head;
+    /* Rows renumbered: a build in progress starts over. */
+    if (t->build && from != to) t->build->restart = 1;
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = index_at(t, i);
         c = &ix->chains;
@@ -1232,6 +1412,8 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
     size_t i, n;
     db_status_t status;
     *old = NULL;
+    /* TRUNCATE, or its undo: a build in progress starts over. */
+    if (t->build) t->build->restart = 1;
     n = ds_vec_size(&t->indexes);
     if (!n) return DB_OK;
     chains = (db_index_chains_t *)db_calloc(db, n, sizeof(*chains));
@@ -1262,6 +1444,7 @@ db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old
 void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t count, int keep_current)
 {
     size_t i;
+    if (t->build) t->build->restart = 1;
     if (!old) return;
     for (i = 0; i < count && i < ds_vec_size(&t->indexes); i++) {
         order_drop(index_at(t, i));
@@ -1303,6 +1486,8 @@ void db_index_shift(db_table_t *t, size_t column, int delta)
             else if (delta > 0 && ix->columns[j] >= column) ix->columns[j]++;
         }
     }
+    /* The columns changed under a build in progress: it fails. */
+    if (t->build) t->build->failed = 1;
 }
 
 /* The integrity check: every indexed row sits in the chain of its hash,

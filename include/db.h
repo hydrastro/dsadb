@@ -686,6 +686,21 @@ void db_note_event(db_t *db, int event);
  * Europe/Rome), UTC, or a displacement (+05:30). */
 const char *db_current_time_zone(db_t *db);
 db_session_t *db_lock_holder(db_t *db);
+/* CREATE INDEX CONCURRENTLY, as a server runs it: with builds on (off by
+ * default, when the statement builds at once), the statement, outside a
+ * transaction block, begins a build of the index while writes go on and
+ * fails with DB_BUSY; db_index_build_of names its table and index while
+ * the build goes on. db_index_build_step links the table's next rows (a
+ * budget of them) as they then are, writes keeping the rows passed, and
+ * sets *done once all are passed or the build ended (its table dropped
+ * or altered); the statement run again then publishes the index, as
+ * CREATE INDEX does (waiting, DB_BUSY, for open transactions as it
+ * does), or reports why it could not. db_index_build_cancel drops a
+ * build, for a connection that goes or is cancelled. */
+void db_set_concurrent_builds(db_t *db, int on);
+int db_index_build_of(db_stmt_t *stmt, char *table, size_t table_room, char *index, size_t index_room);
+db_status_t db_index_build_step(db_t *db, const char *table, const char *index, size_t budget, int *done);
+void db_index_build_cancel(db_t *db, const char *table, const char *index);
 /* A live database's log has outgrown its data (the setting compact_ratio):
  * db_compact rewrites the store as VACUUM does, with no transaction open
  * or parked (DB_BUSY otherwise). A commit does it by itself when it can;

@@ -303,7 +303,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
     t->write_serial++;
     edits = (db_edit_t *)ds_vec_data(&change->items);
     n = ds_vec_size(&change->items);
-    if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
+    if (db_rows_keyed(t)) {
         status = unique_edits(db, t, edits, n, reverse);
         if (status != DB_OK) return status;
     }
@@ -322,7 +322,7 @@ db_status_t db_apply_edits(db_t *db, db_change_t *change, int reverse)
                 for (j = 0; j < n; j++)
                     if (!same_key(t, &edits[j]))
                         change_key(db, t, reverse ? edits[j].after : edits[j].before, NULL, edits[j].position, 2);
-                if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes))
+                if (db_rows_keyed(t))
                     (void)unique_edits(db, t, edits, n, !reverse);
                 if (rc == DS_EXISTS) return db_fail(db, DB_CONSTRAINT, 0, "duplicate primary key");
                 return db_alloc_error(db);
@@ -669,7 +669,7 @@ static int update_in_place(const db_stmt_t *stmt, const db_change_t *change)
     return stmt->kind == ST_UPDATE && change->unjournaled && change->keys_kept && !stmt->triggers &&
            !stmt->returning && !stmt->portion_name && stmt->delta == DELTA_NONE && !DB_HAS_CHECKS(stmt) &&
            !ds_vec_size(&stmt->generated) && !ds_vec_size(&t->generated) && !ds_vec_size(&t->uniques) &&
-           !ds_vec_size(&t->indexes) && !t->disk && ds_vec_size(&stmt->targets) <= DB_MAX_COLUMNS;
+           !ds_vec_size(&t->indexes) && !t->build && !t->disk && ds_vec_size(&stmt->targets) <= DB_MAX_COLUMNS;
 }
 
 static db_status_t room_for_updates(db_stmt_t *stmt, size_t rows, size_t count)
@@ -941,7 +941,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
             ds_vec_pop(&t->rows, NULL);
             return db_alloc_error(s->db);
         }
-        if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes)) {
+        if (db_rows_keyed(t)) {
             status = db_unique_insert(s->db, t, slot.stored, pos);
             if (status != DB_OK) {
                 if (t->primary != DB_NONE) db_keymap_remove(&t->index, &key, NULL);
@@ -969,8 +969,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         db_row_destroy(s->db, edit.after, width);
         return db_alloc_error(s->db);
     }
-    if (ds_vec_size(&t->uniques) || ds_vec_size(&t->indexes) ||
-        db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
+    if (db_rows_keyed(t) || db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
         status = db_apply_edits(s->db, change, 0);
         if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
         return status;

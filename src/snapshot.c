@@ -1284,7 +1284,7 @@ static db_status_t append_stored_row(db_t *db, db_table_t *table, db_value_t *ro
             return db_alloc_error(db);
         db_note_key(db, table, &key);
     }
-    if (ds_vec_size(&table->uniques) || ds_vec_size(&table->indexes)) {
+    if (db_rows_keyed(table)) {
         db_status_t status;
         status = db_unique_insert(db, table, row, pos);
         if (status == DB_CONSTRAINT) return db_fail(db, DB_CORRUPT, 0, "duplicate stored UNIQUE key");
@@ -1325,7 +1325,7 @@ static void fill_row(snapshot_stream_t *s, db_table_t *table, size_t position)
         }
         db_note_key(s->db, table, &key);
     }
-    if (ds_vec_size(&table->uniques) || ds_vec_size(&table->indexes)) {
+    if (db_rows_keyed(table)) {
         s->status = db_unique_insert(s->db, table, row, position);
         if (s->status != DB_OK) {
             if (table->primary != DB_NONE) db_keymap_remove(&table->index, &key, NULL);
