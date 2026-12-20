@@ -132,6 +132,32 @@ static double decimal_text(const char *text)
 }
 
 /* A DAY TO SECOND interval as whole minutes: 0 when it has a fraction. */
+/* An interval's fields as PostgreSQL's to_char reads them, each with the
+ * value's sign: years and months of a year-month value; days, hours (below
+ * 24), minutes, seconds and microseconds of a day-time one. */
+void db_interval_fields(const db_value_t *v, long *field)
+{
+    span_t s;
+    double months, rest;
+    int k;
+    for (k = 0; k < 7; k++) field[k] = 0;
+    if (v->type == DB_INTERVAL_YM) {
+        months = get_months(v);
+        field[0] = (long)(months / 12);
+        field[1] = (long)(months - (double)field[0] * 12);
+        return;
+    }
+    get_span(v, &s);
+    field[2] = (long)floor(s.seconds / 86400);
+    rest = s.seconds - (double)field[2] * 86400;
+    field[3] = (long)(rest / 3600);
+    field[4] = (long)(rest / 60) % 60;
+    field[5] = (long)fmod(rest, 60);
+    field[6] = s.micros;
+    if (s.negative)
+        for (k = 2; k < 7; k++) field[k] = -field[k];
+}
+
 int db_interval_minutes(const db_value_t *v, long *minutes)
 {
     span_t s;

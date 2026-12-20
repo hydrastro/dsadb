@@ -71,8 +71,16 @@ CASES = [
                       "NULL\tARRAY[NULL, NULL]"]),
     ("SELECT DISTINCT s, jsonb_agg(x) FILTER (WHERE x IS NOT NULL) OVER (PARTITION BY s) FROM fa ORDER BY s",
      "s\tjsonb_agg", ["p\t[1, 1]", "q\t[2]", "r\tNULL", "NULL\tNULL"]),
+    # to_char of intervals: PostgreSQL's fields, each with the value's sign.
+    ("SELECT to_char(INTERVAL '1-2' YEAR TO MONTH, 'YYYY MM DDD Q'), "
+     "to_char(INTERVAL '3 04:05:06.789' DAY TO SECOND, 'DD HH24:MI:SS.MS SSSS AM')",
+     "to_char\tto_char", ["0001 02 420 1\t03 04:05:06.789 14706 AM"]),
+    ("SELECT to_char(INTERVAL '-90' MINUTE, 'HH24:MI FMHH24th'), "
+     "to_char(-(INTERVAL '3 04:05:06' DAY TO SECOND), 'DD \"d\" HH12 WW')",
+     "to_char\tto_char", ["-01:-30 -1st\t-3 d -04 01"]),
 ]
 ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"), ("SELECT format('%')", "22023"),
+          ("SELECT to_char(INTERVAL '1' DAY, 'Mon')", "22007"), ("SELECT to_char(INTERVAL '1' DAY, 'D')", "22007"),
           ("SELECT string_agg(s, ',' ORDER BY s) OVER () FROM fa", "0A000"),
           ("SELECT array_agg(DISTINCT x) OVER () FROM fa", "0A000"),
           ("SELECT format('%0$s', 1)", "22023"), ("SELECT format('%I', NULL)", "22004"),

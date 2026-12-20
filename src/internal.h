@@ -3201,6 +3201,7 @@ db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size
 db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset);
 db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out);
 size_t db_quote_ident(const char *s, size_t n, char *out);
+void db_interval_fields(const db_value_t *v, long *field);
 size_t db_quote_literal(const char *s, size_t n, char *out);
 db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out);
 int db_can_assign_type(int source, int target);

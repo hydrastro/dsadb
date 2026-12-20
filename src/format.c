@@ -105,7 +105,7 @@ static void name_case(const char *fmt, size_t i, int *upper, int *initial)
 typedef struct parts {
     long year, month, day, doy, dow, hour, minute, second, microsecond, julian;
     long iso_year, iso_week;
-    int zone, zoned, dated, timed;
+    int zone, zoned, dated, timed, interval;
 } parts_t;
 
 static void split(const db_value_t *v, parts_t *p)
@@ -114,6 +114,22 @@ static void split(const db_value_t *v, parts_t *p)
     db_temporal_t t;
     long thursday, y, m, d;
     memset(p, 0, sizeof(*p));
+    if (db_is_interval(v->type)) {
+        /* PostgreSQL's fields of an interval: its own, each signed; a
+         * "day of the year" of 30-day months. */
+        long field[7];
+        db_interval_fields(v, field);
+        p->interval = 1;
+        p->year = field[0];
+        p->month = field[1];
+        p->day = field[2];
+        p->hour = field[3];
+        p->minute = field[4];
+        p->second = field[5];
+        p->microsecond = field[6];
+        p->doy = (p->year * 12 + p->month) * 30 + p->day;
+        return;
+    }
     local = *v;
     if (db_has_zone(v->type)) {
         p->zoned = 1;
@@ -171,6 +187,80 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
         }
         value = -1;
         ordinal = 0;
+        if (p.interval) {
+            /* PostgreSQL's widths: digits after a sign for most fields; DD,
+             * DDD and WW count the sign. No names, weekdays or zones. */
+            static const char *const refused[] = { "MONTH", "MON", "DAY", "DY", "TZH", "TZM", "TZ", "OF", "IYYY",
+                                                   "IW", "ID", "D", "J" };
+            static const struct { const char *word; int width, sign_inside; } fields[] = {
+                { "YYYY", 4, 0 }, { "YYY", 3, 0 }, { "YY", 2, 0 }, { "Y", 1, 0 }, { "MM", 2, 0 }, { "DDD", 3, 1 },
+                { "DD", 2, 1 }, { "WW", 2, 1 }, { "W", 0, 0 }, { "CC", 2, 0 }, { "Q", 0, 0 }, { "HH24", 2, 0 },
+                { "HH12", 2, 0 }, { "HH", 2, 0 }, { "MI", 2, 0 }, { "SSSSS", 0, 0 }, { "SSSS", 0, 0 },
+                { "SS", 2, 0 }, { "MS", 3, 0 }, { "US", 6, 0 }
+            };
+            size_t k;
+            int found;
+            found = 0;
+            for (k = 0; k < sizeof(fields) / sizeof(fields[0]); k++) {
+                long x;
+                int width;
+                if (!starts(f, n, i, fields[k].word)) continue;
+                switch (k) {
+                case 0: x = p.year; break;
+                case 1: x = p.year % 1000; break;
+                case 2: x = p.year % 100; break;
+                case 3: x = p.year % 10; break;
+                case 4: x = p.month; break;
+                case 5: x = p.doy; break;
+                case 6: x = p.day; break;
+                case 7: x = (p.doy - 1) / 7 + 1; break;
+                case 8: x = (p.day - 1) / 7 + 1; break;
+                case 9: x = p.year / 100; break;
+                case 10: x = p.month ? (p.month - 1) / 3 + 1 : 0; break;
+                case 11: x = p.hour; break;
+                case 12: case 13: x = p.hour % 12 ? p.hour % 12 : 12; break;
+                case 14: x = p.minute; break;
+                case 15: case 16: x = p.hour * 3600 + p.minute * 60 + p.second; break;
+                case 17: x = p.second; break;
+                case 18: x = p.microsecond / 1000; break;
+                default: x = p.microsecond; break;
+                }
+                width = fields[k].width;
+                if (fields[k].sign_inside && x < 0) width--;
+                /* Q of no months is empty. */
+                if (k != 10 || p.month) put_number(&o, x, width, fill);
+                i += strlen(fields[k].word);
+                if (starts(f, n, i, "TH")) {
+                    put_ordinal(&o, x < 0 ? -x : x, f[i] == 'T');
+                    i += 2;
+                }
+                found = 1;
+                break;
+            }
+            if (found) continue;
+            if (starts(f, n, i, "FF") && i + 2 < n && f[i + 2] >= '1' && f[i + 2] <= '6') {
+                static const long scale[7] = { 1, 100000L, 10000L, 1000L, 100L, 10L, 1L };
+                put_number(&o, p.microsecond / scale[f[i + 2] - '0'], f[i + 2] - '0', 0);
+                i += 3;
+                continue;
+            }
+            if (starts(f, n, i, "AM") || starts(f, n, i, "PM") || starts(f, n, i, "A.M.") ||
+                starts(f, n, i, "P.M.")) {
+                int dots;
+                dots = f[i + 1] == '.';
+                put_name(&o, p.hour % 24 >= 12 ? (dots ? "p.m." : "pm") : (dots ? "a.m." : "am"),
+                         f[i] >= 'A' && f[i] <= 'Z', 0, 0, 0);
+                i += dots ? 4 : 2;
+                continue;
+            }
+            for (k = 0; k < sizeof(refused) / sizeof(refused[0]); k++)
+                if (starts(f, n, i, refused[k]))
+                    return db_fail_state(s->db, "22007", DB_RANGE, 0,
+                                         "invalid format specification for an interval value");
+            put_bytes(&o, &f[i], 1);
+            i++;
+            continue;
+        }
 #define FIELD(word, val, width) \
         if (value < 0 && starts(f, n, i, word)) { \
             put_number(&o, (val), (width), fill); value = (val); i += strlen(word); ordinal = 1; continue_after = 1; }
@@ -652,7 +742,8 @@ db_status_t db_format_function(db_stmt_t *s, const db_instruction_t *ins, const 
     if (ins->op == OP_TO_HEX) return args[0].type == DB_NULL ? DB_OK : to_hex(s, ins, &args[0], out);
     if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
     if (ins->op == OP_TO_CHAR) {
-        if (db_is_temporal(args[0].type)) return format_datetime(s, &args[0], &args[1].u.basic.text, out);
+        if (db_is_temporal(args[0].type) || db_is_interval(args[0].type))
+            return format_datetime(s, &args[0], &args[1].u.basic.text, out);
         return format_number(s, &args[0], &args[1].u.basic.text, out);
     }
     if (ins->op == OP_TO_NUMBER) return parse_number(s, &args[0].u.basic.text, &args[1].u.basic.text, out);

@@ -336,7 +336,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         actual = (int)args[0].u.basic.integer;
         type = (int)args[1].u.basic.integer;
         if (type != DB_TEXT && type != DB_NULL && type != DB_UNKNOWN) goto mismatch;
-        if (op == OP_TO_CHAR ? !db_is_temporal(actual) && !db_is_numeric(actual) && actual != DB_NULL &&
+        if (op == OP_TO_CHAR ? !db_is_temporal(actual) && !db_is_interval(actual) && !db_is_numeric(actual) &&
+                               actual != DB_NULL &&
                                actual != DB_UNKNOWN
                              : actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
             goto mismatch;

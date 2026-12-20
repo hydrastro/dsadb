@@ -78,6 +78,8 @@ BY and ORDER BY like any other. The clause cannot contain parameters
 SELECT TO_CHAR(TIMESTAMP '2025-03-14 13:05:09', 'FMDay, DDth FMMonth YYYY HH12:MI AM');
 -- Friday, 14th March 2025 01:05 PM
 SELECT TO_CHAR(DATE '2025-03-14', 'IYYY-"W"IW-ID "day" DDD "Q"Q');   -- 2025-W11-5 day 073 Q1
+SELECT TO_CHAR(TIMESTAMP '2025-03-15 02:00:00' - TIMESTAMP '2025-03-14 00:00:00',
+               'DD "days" HH24:MI');                                  -- 01 days 02:00
 SELECT TO_CHAR(1234567.891, 'FM9,999,999.00'),                      -- 1,234,567.89
        TO_CHAR(-42, 'S000'), TO_CHAR(-7, '9999PR');                 -- -042, <   7>
 SELECT TO_DATE('14/03/2025', 'DD/MM/YYYY'),                         -- 2025-03-14
@@ -90,7 +92,13 @@ Y, IYYY, MM, MONTH, MON, DD, DDD, D, ID, DAY, DY (each name in the case
 it is written: MONTH, Month or month), IW, WW, Q, J, CC, HH24, HH12, HH,
 MI, SS, SSSS, MS, US, FF1 to FF6, AM/PM and A.M./P.M., TZH, TZM and OF;
 FM turns padding off and on, TH or th adds an ordinal suffix, and
-"quoted" text is copied. For numbers: 9 and 0, `.` or D, `,` or G, S
+"quoted" text is copied. An interval takes PostgreSQL's fields of one:
+YYYY to Y (years), MM (months), DD (days), DDD (30-day months and days),
+WW, W, CC, Q, HH24 and the rest of the time fields, AM/PM, each with the
+value's sign (`-01:-30` for -90 minutes); names, D, ID, IW, IYYY, J and
+the zone fields are 22007, as in PostgreSQL. A day-time interval keeps
+hours below 24 here (`INTERVAL '26' HOUR` is 1 day 02:00), where
+PostgreSQL may keep 26. For numbers: 9 and 0, `.` or D, `,` or G, S
 (at either end), MI, PL, SG, PR and FM; a number too wide for its model
 prints as #s. TO_DATE and TO_TIMESTAMP read the same fields back: text
 that does not match the model is 22007, an impossible date 22008
