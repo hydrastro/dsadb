@@ -829,7 +829,10 @@ typedef enum db_op {
     OP_EXTENDED_CASE,
     OP_ROW_COMPARE, OP_ROW_ANY, OP_ROW_ALL, OP_ROW_BETWEEN, OP_ROW_BETWEEN_SYMMETRIC, OP_ANY_VALUES, OP_ALL_VALUES, OP_IN, OP_BETWEEN, OP_BETWEEN_SYMMETRIC, OP_ILIKE, OP_LIKE, OP_SIMILAR, OP_SUBSTRING_SIMILAR, OP_SUBSTRING, OP_POSITION, OP_CAST, OP_ROUND, OP_TRUNC, OP_FLOOR, OP_CEIL,
     OP_LEFT, OP_RIGHT, OP_STARTS_WITH, OP_ENDS_WITH, OP_BITS,
-    OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF, OP_TRY_CAST,
+    OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF,
+    OP_PG_TYPEOF,                  /* pg_typeof's name of a value's type, as PostgreSQL's. */
+    OP_SCALE, OP_MIN_SCALE, OP_TRIM_SCALE, /* PostgreSQL's numeric scale functions (numeric.c). */
+    OP_TRY_CAST,
     /* expr COLLATE name: one operand; value.u.basic.integer the tag. */
     OP_COLLATE,
     OP_ENUM,                       /* A label of the enumerated type whose labels are value's text. */
@@ -3741,6 +3744,8 @@ db_status_t db_cells_encode(db_t *db, const db_table_t *table, const db_value_t 
 size_t db_block_markers(const char *text, size_t *offsets, size_t room);
 /* A DECIMAL result column's precision and scale, when fixed (arrow.c). */
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale);
+/* scale, min_scale and trim_scale of a number (numeric.c). */
+db_status_t db_scale_function(db_op_t op, const db_value_t *v, db_value_t *out);
 /* Result column i as a table's column would describe it (a declared
  * length, SMALLINT, a decimal's precision and scale: 0 precision when
  * the scale depends on the rows); *bigint is set for what PostgreSQL

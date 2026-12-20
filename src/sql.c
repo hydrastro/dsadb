@@ -2205,7 +2205,6 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "statement_timestamp", 0, "CURRENT_TIMESTAMP" }, { "transaction_timestamp", 0, "CURRENT_TIMESTAMP" },
         { "newid", 0, "UUID()" },
         { "isnull", 1, "(\"$1\" IS NULL)" }, { "isnull", 2, "COALESCE(\"$1\", \"$2\")" },
-        { "pg_typeof", 1, "TYPEOF(\"$1\")" },
         { "eomonth", 1, "LAST_DAY(\"$1\")" }, { "eomonth", 2, "LAST_DAY(ADD_MONTHS(\"$1\", \"$2\"))" },
         { "unix_timestamp", 0, "CAST(EXTRACT(EPOCH FROM LOCALTIMESTAMP) AS BIGINT)" },
         { "unix_timestamp", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
@@ -2217,6 +2216,97 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "quote_literal", 1, "('''' || REPLACE(CAST(\"$1\" AS VARCHAR(65535)), '''', '''''') || '''')" },
         { "quote_nullable", 1,
           "COALESCE('''' || REPLACE(CAST(\"$1\" AS VARCHAR(65535)), '''', '''''') || '''', 'NULL')" },
+        { "isfinite", 1, "CASE WHEN \"$1\" IS NOT NULL THEN TRUE END" },
+        { "num_nulls", 1, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 2, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 3, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 4, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 5, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 6, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 7, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 8, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$8\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nulls", 9, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$8\" IS NULL THEN 1 ELSE 0 END) + "
+          "(CASE WHEN \"$9\" IS NULL THEN 1 ELSE 0 END))" },
+        { "num_nonnulls", 1, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 2, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 3, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 4, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 5, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 6, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 7, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 8, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$8\" IS NULL THEN 0 ELSE 1 END))" },
+        { "num_nonnulls", 9, "((CASE WHEN \"$1\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$2\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$3\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$4\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$5\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$6\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$7\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$8\" IS NULL THEN 0 ELSE 1 END) + "
+          "(CASE WHEN \"$9\" IS NULL THEN 0 ELSE 1 END))" },
         { "date_format", 2, NULL }, { "str_to_date", 2, NULL }
     };
     db_expr_t *args[9], *tree, *next;
@@ -2812,7 +2902,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "repeat", OP_REPEAT, 2, 2 }, { "reverse", OP_REVERSE, 1, 1 },
         { "replace", OP_REPLACE, 3, 3 }, { "split_part", OP_SPLIT_PART, 3, 3 },
         { "lpad", OP_LPAD, 2, 3 }, { "rpad", OP_RPAD, 2, 3 },
-        { "typeof", OP_TYPEOF, 1, 1 },
+        { "typeof", OP_TYPEOF, 1, 1 }, { "pg_typeof", OP_PG_TYPEOF, 1, 1 },
+        { "scale", OP_SCALE, 1, 1 }, { "min_scale", OP_MIN_SCALE, 1, 1 }, { "trim_scale", OP_TRIM_SCALE, 1, 1 },
         { "initcap", OP_INITCAP, 1, 1 }, { "translate", OP_TRANSLATE, 3, 3 },
         { "ascii", OP_ASCII, 1, 1 }, { "chr", OP_CHR, 1, 1 }, { "width_bucket", OP_WIDTH_BUCKET, 4, 4 },
         { "encode", OP_ENCODE, 2, 2 }, { "decode", OP_DECODE, 2, 2 },
@@ -2845,6 +2936,13 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "dsadb_jsonb_value", OP_JSONB_ITEM_VALUE, 2, 2 }, { "dsadb_jsonb_text", OP_JSONB_ITEM_TEXT, 2, 2 },
         { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
         { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
+        /* PostgreSQL's json functions, as their jsonb twins. */
+        { "json_typeof", OP_JSONB_TYPEOF, 1, 1 }, { "json_array_length", OP_JSONB_ARRAY_LENGTH, 1, 1 },
+        { "json_extract_path", OP_JSONB_EXTRACT_PATH, 2, 64 },
+        { "json_extract_path_text", OP_JSONB_EXTRACT_PATH_TEXT, 2, 64 },
+        { "json_strip_nulls", OP_JSONB_STRIP_NULLS, 1, 1 },
+        { "json_build_object", OP_JSONB_BUILD_OBJECT, 0, 64 }, { "json_build_array", OP_JSONB_BUILD_ARRAY, 0, 64 },
+        { "to_json", OP_TO_JSONB, 1, 1 },
         { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
         { "inner_product", OP_INNER_PRODUCT, 2, 2 }, { "negative_inner_product", OP_NEG_INNER_PRODUCT, 2, 2 },
         { "l1_distance", OP_L1_DISTANCE, 2, 2 }, { "vector_dims", OP_VECTOR_DIMS, 1, 1 },
@@ -3862,7 +3960,7 @@ static db_window_key_t *sort_key(parser_t *p, db_expr_t *expr)
     key = (db_window_key_t *)db_arena_alloc(p->stmt, sizeof(*key));
     if (!key) { p->status = db_alloc_error(p->stmt->db); return NULL; }
     key->expr = expr;
-    key->nulls_first = 1;
+    key->nulls_first = nulls_first(p, 0);
     return key;
 }
 
@@ -3887,7 +3985,7 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
          * jsonb_object_agg (key, value [ORDER BY keys]) of pairs. */
         int ordered;
         ordered = expr->aggregate == AGG_ARRAY_AGG || expr->aggregate >= AGG_JSONB_AGG;
-        if (expr->aggregate == AGG_JSONB_AGG) {
+        if (expr->aggregate == AGG_JSONB_AGG || expr->aggregate == AGG_ARRAY_AGG) {
             expr->distinct = take_keyword(p, "distinct");
             if (!expr->distinct) take_keyword(p, "all");
         }
@@ -4484,8 +4582,11 @@ static db_expr_t *prefix(parser_t *p)
             else if (!strcmp(expr->name, "percentile_disc")) expr->aggregate = AGG_PERCENTILE_DISC;
             else if (!strcmp(expr->name, "mode")) expr->aggregate = AGG_MODE;
             else if (!strcmp(expr->name, "array_agg")) expr->aggregate = AGG_ARRAY_AGG;
-            else if (!strcmp(expr->name, "jsonb_agg")) expr->aggregate = AGG_JSONB_AGG;
-            else if (!strcmp(expr->name, "jsonb_object_agg")) expr->aggregate = AGG_JSONB_OBJECT_AGG;
+            /* json_agg and json_object_agg: their jsonb twins. */
+            else if (!strcmp(expr->name, "jsonb_agg") || !strcmp(expr->name, "json_agg"))
+                expr->aggregate = AGG_JSONB_AGG;
+            else if (!strcmp(expr->name, "jsonb_object_agg") || !strcmp(expr->name, "json_object_agg"))
+                expr->aggregate = AGG_JSONB_OBJECT_AGG;
             else if (!strcmp(expr->name, "collect")) expr->aggregate = AGG_COLLECT;
             else if (!strcmp(expr->name, "fusion")) expr->aggregate = AGG_FUSION;
             else if (!strcmp(expr->name, "intersection")) expr->aggregate = AGG_INTERSECTION;
@@ -12284,8 +12385,11 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
 static int jsonb_set_function(const parser_t *p)
 {
     if (p->token != TK_NAME || p->quoted) return 0;
-    return keyword(p, "jsonb_array_elements") ? 1 : keyword(p, "jsonb_array_elements_text") ? 2 :
-           keyword(p, "jsonb_each") ? 3 : keyword(p, "jsonb_each_text") ? 4 : keyword(p, "jsonb_object_keys") ? 5 : 0;
+    return keyword(p, "jsonb_array_elements") || keyword(p, "json_array_elements") ? 1 :
+           keyword(p, "jsonb_array_elements_text") || keyword(p, "json_array_elements_text") ? 2 :
+           keyword(p, "jsonb_each") || keyword(p, "json_each") ? 3 :
+           keyword(p, "jsonb_each_text") || keyword(p, "json_each_text") ? 4 :
+           keyword(p, "jsonb_object_keys") || keyword(p, "json_object_keys") ? 5 : 0;
 }
 
 /* UNNEST ( collection, ... ) next, or a set-returning function of JSONB. */
@@ -17273,12 +17377,13 @@ static int srf_name(const parser_t *p)
 static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
 {
     parser_t look;
-    size_t depth, start;
+    size_t depth, start, name_end, i;
     int kind, parameters;
     kind = srf_name(p);
     if (!kind || !followed_by(p, TK_LPAREN, NULL)) return 0;
     look = *p;
     start = look.start;
+    name_end = look.end;
     advance(&look);
     depth = 0;
     parameters = 0;
@@ -17317,9 +17422,14 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
     if (take_keyword(p, "as") || bare_alias(p)) {
         projection->name = identifier(p);
         projection->named = 1;
-    } else projection->name = kind == 1 ? "unnest" : kind == 2 ? "generate_series" : kind == 3 ? "string_to_table" :
-                              kind == 4 ? "jsonb_array_elements" : kind == 5 ? "jsonb_array_elements_text" :
-                              "jsonb_object_keys";
+    } else if (kind <= 3) projection->name = kind == 1 ? "unnest" : kind == 2 ? "generate_series" : "string_to_table";
+    else {
+        /* The function's name as called (json_object_keys or jsonb_...). */
+        projection->name = db_arena_copy(p->stmt, p->sql + start, name_end - start);
+        if (!projection->name) { p->status = db_alloc_error(p->stmt->db); return -1; }
+        for (i = 0; projection->name[i]; i++)
+            projection->name[i] = (char)lower_ascii((unsigned char)projection->name[i]);
+    }
     return p->status == DB_OK ? 1 : -1;
 }
 

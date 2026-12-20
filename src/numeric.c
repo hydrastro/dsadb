@@ -405,6 +405,26 @@ static double digits_double(const db_value_t *v, const magnitude_t *a, int negat
     return negative ? -x : x;
 }
 
+/* PostgreSQL's scale(v) (its decimal places), min_scale(v) (the fewest
+ * that keep its value) and trim_scale(v) (v with those). */
+db_status_t db_scale_function(db_op_t op, const db_value_t *v, db_value_t *out)
+{
+    magnitude_t a;
+    int neg, scale, k;
+    unpack(v, &a, &neg, &scale);
+    for (k = 0; k < scale && (k >= a.n || !a.d[k]); k++) {}
+    db_value_clear(out);
+    if (op == OP_TRIM_SCALE) {
+        shift(&a, -k);
+        trim(&a);
+        pack(out, DB_DECIMAL, &a, neg && a.n, scale - k);
+        return DB_OK;
+    }
+    out->type = DB_INTEGER;
+    out->u.basic.integer = op == OP_SCALE ? scale : scale - k;
+    return DB_OK;
+}
+
 unsigned long db_numeric_hash(const db_value_t *v)
 {
     magnitude_t a;

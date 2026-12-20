@@ -494,7 +494,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = type;
         return DB_OK;
     }
-    if (op == OP_TYPEOF) { *out=DB_TEXT; return DB_OK; }
+    if (op == OP_TYPEOF || op == OP_PG_TYPEOF) { *out=DB_TEXT; return DB_OK; }
+    if (op == OP_SCALE || op == OP_MIN_SCALE || op == OP_TRIM_SCALE) {
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_INTEGER && actual != DB_BIGINT &&
+            actual != DB_DECIMAL) goto mismatch;
+        *out = op == OP_TRIM_SCALE ? DB_DECIMAL : DB_INTEGER;
+        return DB_OK;
+    }
     if (op == OP_SAMPLE) {
         actual = (int)args[1].u.basic.integer;
         if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -1238,6 +1245,29 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         if (ins->value.type != DB_INTEGER)
             return db_fail(db, DB_TYPE, ins->offset, "GROUPING requires grouped output");
         *out = ins->value;
+        return DB_OK;
+    }
+    if (op == OP_SCALE || op == OP_MIN_SCALE || op == OP_TRIM_SCALE) {
+        if (args->type == DB_NULL) { db_value_clear(out); return DB_OK; }
+        return db_scale_function(op, args, out);
+    }
+    if (op == OP_PG_TYPEOF) {
+        /* PostgreSQL's names (regtype's output), [] for an array. */
+        static const char *const names[] = {"unknown", "integer", "boolean", "text", "bigint", "numeric", "date",
+                                            "time without time zone", "timestamp without time zone",
+                                            "double precision", "interval", "interval", "bytea",
+                                            "time with time zone", "timestamp with time zone", "jsonb"};
+        static const char *const arrays[] = {"unknown[]", "integer[]", "boolean[]", "text[]", "bigint[]",
+                                             "numeric[]", "date[]", "time without time zone[]",
+                                             "timestamp without time zone[]", "double precision[]", "interval[]",
+                                             "interval[]", "bytea[]", "time with time zone[]",
+                                             "timestamp with time zone[]", "jsonb[]"};
+        int base;
+        base = db_is_collection(args->type) ? db_element_type(args->type) : args->type;
+        if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = db_is_collection(args->type) ? arrays[base] : names[base];
+        out->u.basic.text.size = strlen(out->u.basic.text.data);
         return DB_OK;
     }
     if (op==OP_TYPEOF) {

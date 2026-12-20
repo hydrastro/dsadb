@@ -184,9 +184,17 @@ MySQL's LOCATE, UCASE, LCASE, SPACE, CHAR, DATABASE, CURDATE, CURTIME,
 SYSDATE, ISNULL(x), UNIX_TIMESTAMP, FROM_UNIXTIME, SHA1, SHA2, CRC32,
 DATE_FORMAT and STR_TO_DATE (their % formats become format models); SQL
 Server's LEN, CHARINDEX, GETDATE, SYSDATETIME, NEWID, ISNULL(x, y) and
-EOMONTH; PostgreSQL's LOG2, DIV, PG_TYPEOF, QUOTE_LITERAL,
-QUOTE_NULLABLE, TO_TIMESTAMP(seconds), STATEMENT_TIMESTAMP and
-TRANSACTION_TIMESTAMP; SQLite's UNIXEPOCH; and VERSION() and SCHEMA().
+EOMONTH; PostgreSQL's LOG2, DIV, PG_TYPEOF (with PostgreSQL's names:
+`integer`, `numeric`, `double precision`, `timestamp without time zone`,
+`integer[]`), QUOTE_LITERAL, QUOTE_NULLABLE, TO_TIMESTAMP(seconds),
+STATEMENT_TIMESTAMP, TRANSACTION_TIMESTAMP, NUM_NULLS, NUM_NONNULLS,
+ISFINITE, SCALE, MIN_SCALE, TRIM_SCALE and `ARRAY_AGG(DISTINCT v)`, and
+its json functions (`json_agg`, `json_object_agg`, `json_build_object`,
+`json_build_array`, `to_json`, `json_typeof`, `json_array_length`,
+`json_extract_path[_text]`, `json_each[_text]`,
+`json_array_elements[_text]`, `json_object_keys`) as their jsonb twins,
+whose objects keep each key once, sorted, in jsonb's text; SQLite's
+UNIXEPOCH; and VERSION() and SCHEMA().
 PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
 strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$
 LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter; SET

@@ -194,18 +194,37 @@ static db_status_t finish_collection(db_stmt_t *s, db_aggregate_t *agg, db_value
 {
     db_ordered_t *o;
     db_collector_t c;
-    db_value_t common, next;
+    db_value_t common, next, previous;
     const db_value_t *row;
     db_status_t status;
-    int type, first;
+    int type, first, seen;
     o = agg->ordered;
     memset(&c, 0, sizeof(c));
     db_value_clear(&common);
+    db_value_clear(&previous);
     first = 1;
+    seen = 0;
     db_aggregate_type(s->db, agg->kind, agg->argument->type, 0, &type);
     while ((status = db_sort_next_record(&o->run->sort, &row)) == DB_ROW) {
         const db_value_t *value;
         value = &row[o->count + 1];
+        if (o->distinct && agg->kind == AGG_ARRAY_AGG) {
+            /* ARRAY_AGG (DISTINCT v): sorted by value, so duplicates
+             * (NULLs among them) are adjacent. */
+            if (seen && (previous.type == DB_NULL ? value->type == DB_NULL :
+                         value->type != DB_NULL && !db_compare_values(&previous, value))) continue;
+            db_value_release(s->db, &previous);
+            previous = *value;
+            if (db_is_string(value->type)) {
+                previous.u.basic.text.data = db_copy(s->db, value->u.basic.text.data, value->u.basic.text.size);
+                if (!previous.u.basic.text.data) {
+                    db_value_clear(&previous);
+                    status = db_alloc_error(s->db);
+                    break;
+                }
+            }
+            seen = 1;
+        }
         if (agg->kind == AGG_INTERSECTION) {
             if (first) status = db_collection_intersect(s->db, type, value, value, &common);
             else {
@@ -218,6 +237,7 @@ static db_status_t finish_collection(db_stmt_t *s, db_aggregate_t *agg, db_value
         else status = db_collector_add(s, &c, db_element_type(type), value);
         if (status != DB_OK) break;
     }
+    db_value_release(s->db, &previous);
     if (status != DB_DONE) {
         db_free(s->db, c.data);
         db_value_release(s->db, &common);
