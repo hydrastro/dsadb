@@ -355,14 +355,19 @@ def backreferences(engine, rng):
 
 
 def aliases(engine, rng, checks):
-    """REGEXP_ functions are the standard ones with positional arguments."""
+    """REGEXP_ functions are the standard ones with positional arguments, in
+    PostgreSQL's dialect: REGEXP_REPLACE replaces the first match unless 'g'
+    or an N of 0, and its replacement names groups \\1 and \\& (PostgreSQL
+    16's results); without a replacement every match goes (Oracle's)."""
     cases = [
         ("REGEXP_LIKE('Banana', '^b', 'i')", True),
         ("REGEXP_COUNT('banana', 'an', 3)", 1),
         ("REGEXP_INSTR('banana', '(a)(n)', 1, 2, 1, '', 2)", 6),
         ("REGEXP_SUBSTR('k1=v1;k2=v2', '(\\w+)=(\\w+)', 1, 2, '', 2)", "v2"),
-        ("REGEXP_REPLACE('banana', 'a', '<$0>')", "b<a>n<a>n<a>"),
+        ("REGEXP_REPLACE('banana', 'a', '<$0>')", "b<$0>nana"),
+        ("REGEXP_REPLACE('banana', 'a', '<\\&>', 'g')", "b<a>n<a>n<a>"),
         ("REGEXP_REPLACE('banana', 'a', 'o', 1, 2)", "banona"),
+        ("REGEXP_REPLACE('banana', 'a', 'o', 1, 0)", "bonono"),
         ("REGEXP_REPLACE('banana', 'a')", "bnn"),
     ]
     actual = engine.run("SELECT " + ", ".join(c for c, _ in cases))

@@ -1248,7 +1248,8 @@ SELECT OCCURRENCES_REGEX('a' IN 'banana'),                         -- 3
        POSITION_REGEX(AFTER 'an' IN 'banana' OCCURRENCE 2),        -- 6
        SUBSTRING_REGEX('(\w+)@(\w+)' IN 'mail bob@example' GROUP 2), -- example
        TRANSLATE_REGEX('(\w+) (\w+)' IN 'hello world' WITH '$2 $1'); -- world hello
-SELECT REGEXP_REPLACE(phone, '[^0-9]', '') FROM contacts;
+SELECT REGEXP_REPLACE(phone, '[^0-9]', '', 'g') FROM contacts;
+SELECT name FROM people WHERE name ~* '^\mmc[[:alpha:]]+';
 ```
 
 `LIKE_REGEX`, `OCCURRENCES_REGEX`, `POSITION_REGEX`, `SUBSTRING_REGEX` and
@@ -1263,9 +1264,24 @@ and `q` (literal pattern). The functions accept `FROM start`, `USING
 CHARACTERS | OCTETS`, `OCCURRENCE n` (or `ALL` for TRANSLATE_REGEX, the
 default), `GROUP g`, `START | AFTER` and `WITH replacement`, where `$N`
 names a group and `\$` and `\\` are literal. Patterns may be computed per
-row. `REGEXP_LIKE`, `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR` and
-`REGEXP_REPLACE` take the same patterns with Oracle-style positional
-arguments; REGEXP_REPLACE replaces every match unless given an occurrence.
+row.
+
+PostgreSQL's operators `~`, `~*`, `!~` and `!~*` and the functions
+`REGEXP_LIKE`, `REGEXP_COUNT`, `REGEXP_INSTR`, `REGEXP_SUBSTR` and
+`REGEXP_REPLACE` (with the positional arguments PostgreSQL and Oracle
+give them) read PostgreSQL's dialect instead: `.` and negated classes
+match a newline, POSIX classes in brackets (`[[:alpha:]]`, `[[:digit:]]`,
+`[[:alnum:]]`, `[[:space:]]`, `[[:punct:]]`, `[[:upper:]]`,
+`[[:lower:]]`, `[[:xdigit:]]`, ...), `\w` as `[[:alnum:]_]`, word
+boundaries `\m \M \y \Y`, `\A` and `\Z`, escapes `\x41 \u0041 \e \f \v`,
+a `]` first in brackets or alone as itself, embedded options `(?i)` and
+`***=` for a literal pattern. Their options are PostgreSQL's: `i`, `c`,
+`n` (newline-sensitive), `p`, `w`, `s`, `x`, `q`, and for REGEXP_REPLACE
+`g`. REGEXP_REPLACE replaces the first match unless `g` or an occurrence
+of 0 says every one; a fourth argument that is a string is its options,
+a number its start; its replacement names groups `\1` to `\9` and the
+whole match `\&`. Without a replacement (Oracle's form) every match is
+removed. Lookahead and lookbehind are not supported yet.
 
 Matching runs on Unicode code points (the subject must be UTF-8) with
 the priorities of a backtracking matcher: the leftmost match, preferring

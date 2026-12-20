@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <ctype.h>
 #include <stdlib.h>
 
 /* XQuery regular expressions for LIKE_REGEX, OCCURRENCES_REGEX,
@@ -23,12 +24,17 @@
 #define RX_CACHE_COUNT 16
 #define RX_CACHE_BYTES 1048576UL
 
-enum { F_S = 1, F_M = 2, F_I = 4, F_X = 8, F_Q = 16 };
+/* F_PG: PostgreSQL's advanced regular expressions (~ and the regexp_
+ * functions), whose syntax and classes differ from XQuery's. */
+enum { F_S = 1, F_M = 2, F_I = 4, F_X = 8, F_Q = 16, F_PG = 32 };
 
 /* Bit 0 of an instruction's mode: positions count octets. Bit 1:
  * occurrence 0 selects every match (REGEXP_REPLACE). */
 #define MODE_OCTETS 1
 #define MODE_ZERO_ALL 2
+/* Bit 2: PostgreSQL's dialect (F_PG), its flags ('g' replaces every
+ * match) and its replacement text (\1 and \&). */
+#define MODE_PG 4
 
 typedef struct rx_range { unsigned long lo, hi; } rx_range_t;
 
@@ -45,7 +51,10 @@ typedef struct rx_class {
 
 /* Consuming instructions and MATCH come first: only they enter thread lists. */
 enum { X_CHAR, X_ANY, X_ANYNL, X_CLASS, X_MATCH,
-       X_SPLIT, X_JMP, X_SAVE, X_BOL, X_EOL, X_MARK, X_CHECK, X_BACKREF };
+       X_SPLIT, X_JMP, X_SAVE, X_BOL, X_EOL, X_MARK, X_CHECK, X_BACKREF, X_ASSERT };
+/* X_ASSERT's kinds: PostgreSQL's \m (a word starts), \M (one ends),
+ * \y (either), \Y (neither), \A (the subject's start), \Z (its end). */
+enum { A_WORD_START, A_WORD_END, A_WORD_EDGE, A_NOT_EDGE, A_START, A_END };
 
 typedef struct rx_inst {
     int op;
@@ -62,6 +71,8 @@ struct db_regex {
     unsigned char *pattern;
     size_t pattern_size;
     int flags;
+    int asked;                     /* The flags the pattern was asked with (the cache's key). */
+    size_t word_class;             /* PostgreSQL's word characters, for \m \M \y \Y; RX_NONE. */
     rx_inst_t *code;
     size_t count, code_cap;
     rx_class_t *classes;
@@ -336,7 +347,7 @@ static int set_name_chars(db_t *db, rx_set_t *s, int initial)
 
 /* ---- Parser --------------------------------------------------------------- */
 
-enum { N_EMPTY, N_CHAR, N_CLASS, N_ANY, N_CAT, N_ALT, N_REPEAT, N_GROUP, N_BOL, N_EOL, N_BACKREF };
+enum { N_EMPTY, N_CHAR, N_CLASS, N_ANY, N_CAT, N_ALT, N_REPEAT, N_GROUP, N_BOL, N_EOL, N_BACKREF, N_ASSERT };
 
 typedef struct rx_node {
     int kind;
@@ -477,7 +488,9 @@ static int class_escape(rx_parser_t *P, rx_set_t *s)
     negate = e == 'S' || e == 'I' || e == 'C' || e == 'D' || e == 'W' || e == 'P';
     switch (e) {
     case 's': case 'S':
-        done = set_add(P->db, s, 9, 10) && set_add(P->db, s, 13, 13) && set_add(P->db, s, 32, 32);
+        /* PostgreSQL's [[:space:]] adds \v, \f and the separators. */
+        done = set_add(P->db, s, 9, 10) && set_add(P->db, s, 13, 13) && set_add(P->db, s, 32, 32) &&
+               (!(P->re->flags & F_PG) || (set_add(P->db, s, 11, 12) && set_category(P->db, s, "Z", 1) == 1));
         set_normalize(s);
         P->at++;
         break;
@@ -490,6 +503,15 @@ static int class_escape(rx_parser_t *P, rx_set_t *s)
         P->at++;
         break;
     case 'w': case 'W':
+        if (P->re->flags & F_PG) {
+            /* PostgreSQL's [[:alnum:]_]. */
+            done = set_category(P->db, s, "L", 1) == 1 && set_category(P->db, s, "Nd", 2) == 1 &&
+                   set_add(P->db, s, '_', '_');
+            if (done) set_normalize(s);
+            negate = e == 'W';
+            P->at++;
+            break;
+        }
         /* All characters except punctuation, separators and others. */
         done = set_category(P->db, s, "P", 1) == 1 && set_category(P->db, s, "Z", 1) == 1 &&
                set_category(P->db, s, "C", 1) == 1;
@@ -521,6 +543,39 @@ static int class_escape(rx_parser_t *P, rx_set_t *s)
     return 1;
 }
 
+/* A POSIX class's members, [:name:] in a bracket expression (PostgreSQL). */
+static int posix_class(rx_parser_t *P, const char *name, size_t length, rx_set_t *s)
+{
+    static const char *const names[] = { "alpha", "digit", "alnum", "upper", "lower", "space", "blank", "punct",
+                                         "cntrl", "graph", "print", "xdigit", "word", NULL };
+    size_t k;
+    int done;
+    for (k = 0; names[k] && !(strlen(names[k]) == length && !memcmp(names[k], name, length)); k++) {}
+    if (!names[k]) return -1;
+    switch (k) {
+    case 0: done = set_category(P->db, s, "L", 1) == 1; break;
+    case 1: done = set_category(P->db, s, "Nd", 2) == 1; break;
+    case 2: done = set_category(P->db, s, "L", 1) == 1 && set_category(P->db, s, "Nd", 2) == 1; break;
+    case 3: done = set_category(P->db, s, "Lu", 2) == 1; break;
+    case 4: done = set_category(P->db, s, "Ll", 2) == 1; break;
+    case 5: done = set_add(P->db, s, 9, 13) && set_add(P->db, s, 32, 32) && set_category(P->db, s, "Z", 1) == 1;
+        break;
+    case 6: done = set_add(P->db, s, 9, 9) && set_add(P->db, s, 32, 32); break;
+    case 7: done = set_category(P->db, s, "P", 1) == 1 && set_category(P->db, s, "S", 1) == 1; break;
+    case 8: done = set_category(P->db, s, "Cc", 2) == 1; break;
+    case 9: case 10:
+        done = set_category(P->db, s, "L", 1) == 1 && set_category(P->db, s, "M", 1) == 1 &&
+               set_category(P->db, s, "N", 1) == 1 && set_category(P->db, s, "P", 1) == 1 &&
+               set_category(P->db, s, "S", 1) == 1 && (k == 9 || set_add(P->db, s, 32, 32));
+        break;
+    case 11: done = set_add(P->db, s, '0', '9') && set_add(P->db, s, 'A', 'F') && set_add(P->db, s, 'a', 'f'); break;
+    default: done = set_category(P->db, s, "L", 1) == 1 && set_category(P->db, s, "Nd", 2) == 1 &&
+                    set_add(P->db, s, '_', '_');
+    }
+    if (done) set_normalize(s);
+    return done ? 1 : 0;
+}
+
 /* A character class expression after its '['; consumes the closing ']'. */
 static int class_group(rx_parser_t *P, rx_set_t *out)
 {
@@ -537,10 +592,47 @@ static int class_group(rx_parser_t *P, rx_set_t *out)
         if (P->status != DB_OK) goto fail;
         if (P->at >= P->n) { fail(P, DB_SYNTAX, "missing ] in regular expression"); goto fail; }
         c = P->p[P->at];
+        if (c == ']' && first && (P->re->flags & F_PG)) {
+            /* PostgreSQL: a ] first in the brackets is itself. */
+            P->at++;
+            if (!set_add(P->db, &lits, ']', ']')) { nomem(P); goto fail; }
+            first = 0;
+            continue;
+        }
         if (c == ']') {
             if (first) { fail(P, DB_SYNTAX, "empty character class in regular expression"); goto fail; }
             P->at++;
             break;
+        }
+        if (c == '[' && (P->re->flags & F_PG)) {
+            size_t start, end;
+            int kind;
+            if (P->at + 1 < P->n && (P->p[P->at + 1] == ':' || P->p[P->at + 1] == '.' || P->p[P->at + 1] == '=')) {
+                /* [:class:], or [.c.] and [=c=] of one character. */
+                kind = P->p[P->at + 1];
+                start = P->at + 2;
+                for (end = start; end + 1 < P->n && !(P->p[end] == kind && P->p[end + 1] == ']'); end++) {}
+                if (end + 1 >= P->n) { fail(P, DB_SYNTAX, "unterminated [: :] in regular expression"); goto fail; }
+                P->at = end + 2;
+                if (kind == ':') {
+                    memset(&esc, 0, sizeof(esc));
+                    kind = posix_class(P, (const char *)P->p + start, end - start, &esc);
+                    if (kind < 0) fail(P, DB_SYNTAX, "invalid character class in regular expression");
+                    else if (!kind || !set_union(P->db, &lits, &esc)) nomem(P);
+                    set_free(P->db, &esc);
+                    if (P->status != DB_OK) goto fail;
+                    first = 0;
+                    continue;
+                }
+                lo = decode(P->p, start, &len);
+                if (start + len != end) { fail(P, DB_SYNTAX, "invalid collating element in regular expression"); goto fail; }
+            } else {
+                lo = '[';
+                P->at++;
+            }
+            if (!set_add(P->db, &lits, lo, lo)) { nomem(P); goto fail; }
+            first = 0;
+            continue;
         }
         if (c == '-') {
             if (P->at + 1 < P->n && P->p[P->at + 1] == '[') {
@@ -646,6 +738,46 @@ static size_t parse_escape(rx_parser_t *P)
         P->at++;
         return literal(P, c);
     }
+    if (P->re->flags & F_PG) {
+        int kind;
+        kind = e == 'm' ? A_WORD_START : e == 'M' ? A_WORD_END : e == 'y' ? A_WORD_EDGE : e == 'Y' ? A_NOT_EDGE :
+               e == 'A' ? A_START : e == 'Z' ? A_END : -1;
+        if (kind >= 0) {
+            P->at++;
+            if (kind <= A_NOT_EDGE && P->re->word_class == RX_NONE) {
+                rx_set_t w;
+                memset(&w, 0, sizeof(w));
+                if (set_category(P->db, &w, "L", 1) != 1 || set_category(P->db, &w, "Nd", 2) != 1 ||
+                    !set_add(P->db, &w, '_', '_')) {
+                    set_free(P->db, &w);
+                    return nomem(P);
+                }
+                set_normalize(&w);
+                P->re->word_class = add_class(P, &w);
+                set_free(P->db, &w);
+                if (P->re->word_class == RX_NONE) return RX_NONE;
+            }
+            id = new_node(P, N_ASSERT);
+            if (id != RX_NONE) P->nodes[id].value = (unsigned long)kind;
+            return id;
+        }
+        if (e == 'x' || e == 'u' || e == 'U') {
+            /* \xhh..., \uhhhh and \Uhhhhhhhh: a code point. */
+            size_t most, digits;
+            most = e == 'x' ? 8 : e == 'u' ? 4 : 8;
+            P->at++;
+            for (c = 0, digits = 0; digits < most && P->at < P->n && isxdigit(P->p[P->at]); digits++, P->at++)
+                c = c * 16 + (unsigned long)(isdigit(P->p[P->at]) ? P->p[P->at] - '0' :
+                                             tolower(P->p[P->at]) - 'a' + 10);
+            if (!digits || c == 0 || c > 0x10FFFF) return fail(P, DB_SYNTAX, "invalid escape in regular expression");
+            return literal(P, c);
+        }
+        if (e == 'f' || e == 'v' || e == 'e' || e == 'a' || e == 'b' || e == 'B') {
+            P->at++;
+            return literal(P, e == 'f' ? 12UL : e == 'v' ? 11UL : e == 'e' ? 27UL : e == 'a' ? 7UL :
+                              e == 'b' ? 8UL : (unsigned long)'\\');
+        }
+    }
     if (e >= '1' && e <= '9') {
         unsigned long value;
         value = (unsigned long)(e - '0');
@@ -720,6 +852,10 @@ static size_t parse_atom(rx_parser_t *P)
     case '*': case '+': case '?': case '{':
         return fail(P, DB_SYNTAX, "quantifier without an operand in regular expression");
     case '}': case ']':
+        if (P->re->flags & F_PG) {
+            P->at++;
+            return literal(P, (unsigned long)c);
+        }
         return fail(P, DB_SYNTAX, "unescaped } or ] in regular expression");
     default:
         {
@@ -866,6 +1002,7 @@ static void gen(rx_parser_t *P, size_t id)
     case N_BOL: emit(P, X_BOL, 0); return;
     case N_EOL: emit(P, X_EOL, 0); return;
     case N_BACKREF: emit(P, X_BACKREF, x.value); return;
+    case N_ASSERT: emit(P, X_ASSERT, x.value); return;
     case N_CAT:
         for (child = x.child; child != RX_NONE && P->status == DB_OK; child = P->nodes[child].next)
             gen(P, child);
@@ -982,18 +1119,64 @@ static db_status_t parse_flags(db_t *db, const db_text_t *text, size_t offset, i
     return DB_OK;
 }
 
+/* One of PostgreSQL's regular expression options into *flags; 'g' (every
+ * match) into *global when it is wanted there. */
+static db_status_t pg_option(int *flags, int c, int *global)
+{
+    switch (c) {
+    case 'i': *flags |= F_I; break;
+    case 'c': *flags &= ~F_I; break;
+    case 'n': case 'm': *flags = (*flags & ~F_S) | F_M; break;  /* Newline-sensitive. */
+    case 's': *flags = (*flags | F_S) & ~F_M; break;
+    case 'p': *flags &= ~(F_S | F_M); break;                    /* Partial newline-sensitive. */
+    case 'w': *flags |= F_S | F_M; break;                       /* Inverse partial. */
+    case 'x': *flags |= F_X; break;
+    case 'q': *flags |= F_Q; break;
+    case 't': break;
+    case 'g':
+        if (!global) return DB_SYNTAX;
+        *global = 1;
+        break;
+    default: return DB_SYNTAX;
+    }
+    return DB_OK;
+}
+
 static db_status_t compile(db_t *db, const db_text_t *pattern, int flags, size_t offset, db_regex_t **out)
 {
     rx_parser_t P;
     db_regex_t *re;
     unsigned char *clean;
-    size_t root, i, depth, chars, pc;
+    size_t root, i, depth, chars, pc, pattern_skip;
     int escaped;
     *out = NULL;
+    pattern_skip = 0;
     if (!db_utf8_length(pattern, &chars))
         return db_fail(db, DB_TYPE, offset, "invalid UTF-8 in regular expression");
     re = (db_regex_t *)db_calloc(db, 1, sizeof(*re));
     if (!re) return db_alloc_error(db);
+    re->asked = flags;
+    re->word_class = RX_NONE;
+    if (flags & F_PG) {
+        /* PostgreSQL's ***= (the rest is literal), ***: (an ARE), and
+         * embedded options first: (?i), (?n), ... */
+        if (pattern->size >= 4 && !memcmp(pattern->data, "***", 3) &&
+            (pattern->data[3] == '=' || pattern->data[3] == ':')) {
+            if (pattern->data[3] == '=') flags |= F_Q;
+            pattern_skip = 4;
+        } else if (pattern->size >= 3 && pattern->data[0] == '(' && pattern->data[1] == '?' &&
+                   isalpha((unsigned char)pattern->data[2])) {
+            size_t k;
+            int options;
+            options = flags;
+            for (k = 2; k < pattern->size && isalpha((unsigned char)pattern->data[k]); k++)
+                if (pg_option(&options, pattern->data[k], NULL) != DB_OK) break;
+            if (k < pattern->size && pattern->data[k] == ')') {
+                flags = options;
+                pattern_skip = k + 1;
+            }
+        }
+    }
     re->flags = flags;
     re->prefix = -1;
     re->pattern = (unsigned char *)db_alloc(db, pattern->size + 1);
@@ -1005,8 +1188,8 @@ static db_status_t compile(db_t *db, const db_text_t *pattern, int flags, size_t
     P.re = re;
     P.offset = offset;
     P.status = DB_OK;
-    P.p = (const unsigned char *)pattern->data;
-    P.n = pattern->size;
+    P.p = (const unsigned char *)pattern->data + pattern_skip;
+    P.n = pattern->size - pattern_skip;
     clean = NULL;
     if ((flags & F_X) && !(flags & F_Q)) {
         /* Whitespace outside character class expressions is removed first. */
@@ -1015,7 +1198,7 @@ static db_status_t compile(db_t *db, const db_text_t *pattern, int flags, size_t
         depth = 0;
         escaped = 0;
         P.n = 0;
-        for (i = 0; i < pattern->size; i++) {
+        for (i = pattern_skip; i < pattern->size; i++) {
             unsigned char c;
             c = (unsigned char)pattern->data[i];
             if (!escaped && depth == 0 && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) continue;
@@ -1086,7 +1269,7 @@ static db_status_t lookup(db_t *db, const db_text_t *pattern, int flags, size_t 
     db_status_t status;
     *temporary = 0;
     for (link = &db->regex_cache; (re = *link) != NULL; link = &re->next) {
-        if (re->flags == flags && re->pattern_size == pattern->size &&
+        if (re->asked == flags && re->pattern_size == pattern->size &&
             (!pattern->size || !memcmp(re->pattern, pattern->data, pattern->size))) {
             *link = re->next;
             re->next = db->regex_cache;
@@ -1131,6 +1314,34 @@ static int consumes(const db_regex_t *re, const rx_inst_t *inst, unsigned long c
     case X_CLASS: return class_has(&re->classes[inst->arg], c);
     default: return 0;
     }
+}
+
+/* Whether a word character (PostgreSQL's [[:alnum:]_]) ends before pos or
+ * starts at pos. */
+static int word_before(const db_regex_t *re, const unsigned char *text, size_t pos)
+{
+    size_t start, len;
+    if (!pos) return 0;
+    for (start = pos - 1; start > 0 && (text[start] & 0xC0) == 0x80; start--) {}
+    return class_has(&re->classes[re->word_class], decode(text, start, &len));
+}
+
+static int word_at(const db_regex_t *re, const unsigned char *text, size_t size, size_t pos)
+{
+    size_t len;
+    return pos < size && class_has(&re->classes[re->word_class], decode(text, pos, &len));
+}
+
+static int assertion(const db_regex_t *re, unsigned long kind, const unsigned char *text, size_t size, size_t pos)
+{
+    int before, after;
+    if (kind == A_START) return pos == 0;
+    if (kind == A_END) return pos == size;
+    before = word_before(re, text, pos);
+    after = word_at(re, text, size, pos);
+    if (kind == A_WORD_START) return !before && after;
+    if (kind == A_WORD_END) return before && !after;
+    return kind == A_WORD_EDGE ? before != after : before == after;
 }
 
 static int at_bol(const db_regex_t *re, const unsigned char *text, size_t pos)
@@ -1238,6 +1449,9 @@ static void add_thread(db_regex_t *re, int list, size_t *length, size_t pc, size
             break;
         case X_EOL:
             if (at_eol(re, text, size, pos)) { stack[top].kind = 0; stack[top].a = pc + 1; top++; }
+            break;
+        case X_ASSERT:
+            if (assertion(re, inst->arg, text, size, pos)) { stack[top].kind = 0; stack[top].a = pc + 1; top++; }
             break;
         case X_MARK: case X_CHECK:
             stack[top].kind = 0; stack[top].a = pc + 1; top++;
@@ -1402,6 +1616,10 @@ static db_status_t backtrack(db_t *db, db_regex_t *re, const unsigned char *text
                 if (!at_eol(re, text, size, pos)) goto fail;
                 pc++;
                 continue;
+            case X_ASSERT:
+                if (!assertion(re, inst->arg, text, size, pos)) goto fail;
+                pc++;
+                continue;
             case X_BACKREF:
                 s = re->regs[2 * inst->arg];
                 e = re->regs[2 * inst->arg + 1];
@@ -1505,6 +1723,32 @@ static db_status_t check_replacement(db_t *db, const db_text_t *r, size_t offset
     return DB_OK;
 }
 
+/* PostgreSQL's replacement text: \N names group N (1 to 9), \& the
+ * whole match, \\ a backslash; any other character, a backslash before
+ * another included, is itself. Returns the size; writes when dst is set. */
+static size_t pg_expand(const db_text_t *r, const unsigned char *text, const size_t *caps, size_t groups, char *dst)
+{
+    size_t i, used, g, from, to;
+    used = 0;
+    for (i = 0; i < r->size; i++) {
+        if (r->data[i] == '\\' && i + 1 < r->size &&
+            ((r->data[i + 1] >= '1' && r->data[i + 1] <= '9') || r->data[i + 1] == '&')) {
+            g = r->data[i + 1] == '&' ? 0 : (size_t)(r->data[i + 1] - '0');
+            i++;
+            if (g > groups || caps[2 * g] == RX_NONE || caps[2 * g + 1] == RX_NONE) continue;
+            from = caps[2 * g];
+            to = caps[2 * g + 1];
+            if (dst) memcpy(dst + used, text + from, to - from);
+            used += to - from;
+            continue;
+        }
+        if (r->data[i] == '\\' && i + 1 < r->size && r->data[i + 1] == '\\') i++;
+        if (dst) dst[used] = r->data[i];
+        used++;
+    }
+    return used;
+}
+
 /* XQuery fn:replace: $N names a group, \\ and \$ are literal. Returns the
  * size; writes when dst is set. */
 static size_t expand(const db_text_t *r, const unsigned char *text, const size_t *caps, size_t groups,
@@ -1552,7 +1796,7 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
     db_regex_t *re;
     rx_call_t call;
     db_status_t status;
-    int flags, temporary, octets, found, after, all, beyond;
+    int flags, temporary, octets, found, after, all, beyond, global, pg;
     long start, occurrence, group, n;
     size_t chars, k, g, *caps, pass, used, copied, from, to;
     db_text_t subject, replacement;
@@ -1563,8 +1807,22 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
     subject = args[0].u.basic.text;
     if (!db_utf8_length(&subject, &chars))
         return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for regular expression subject");
-    status = parse_flags(db, &args[2].u.basic.text, ins->offset, &flags);
-    if (status != DB_OK) return status;
+    pg = (int)(ins->value.u.basic.integer & MODE_PG);
+    global = 0;
+    if (pg) {
+        /* PostgreSQL's options; newlines are ordinary unless n, p or w. */
+        flags = F_PG | F_S;
+        for (k = 0; k < args[2].u.basic.text.size; k++)
+            if (pg_option(&flags, (unsigned char)args[2].u.basic.text.data[k],
+                          op == OP_TRANSLATE_REGEX ? &global : NULL) != DB_OK)
+                return db_fail_state(db, "22023", DB_RANGE, ins->offset,
+                                     op != OP_TRANSLATE_REGEX && args[2].u.basic.text.data[k] == 'g' ?
+                                     "the \"global\" regular expression option is not supported here" :
+                                     "invalid regular expression option");
+    } else {
+        status = parse_flags(db, &args[2].u.basic.text, ins->offset, &flags);
+        if (status != DB_OK) return status;
+    }
     octets = (int)(ins->value.u.basic.integer & MODE_OCTETS);
     start = occurrence = 1;
     group = 0;
@@ -1584,10 +1842,10 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
         replacement = args[3].u.basic.text;
         start = args[4].u.basic.integer;
         occurrence = args[5].u.basic.integer;
-        all = occurrence == 0 && (ins->value.u.basic.integer & MODE_ZERO_ALL);
+        all = (occurrence == 0 && (ins->value.u.basic.integer & MODE_ZERO_ALL)) || global;
         if (!db_utf8_length(&replacement, &k))
             return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 in regular expression replacement");
-        status = check_replacement(db, &replacement, ins->offset);
+        status = pg ? DB_OK : check_replacement(db, &replacement, ins->offset);
         if (status != DB_OK) return status;
     }
     if (start < 1)
@@ -1699,7 +1957,8 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
             to = call.base + caps[1];
             if (dst) memcpy(dst + used, subject.data + copied, from - copied);
             used += from - copied;
-            k = expand(&replacement, call.text + call.base, caps, re->groups, dst ? dst + used : NULL);
+            k = pg ? pg_expand(&replacement, call.text + call.base, caps, re->groups, dst ? dst + used : NULL) :
+                     expand(&replacement, call.text + call.base, caps, re->groups, dst ? dst + used : NULL);
             if (k > DB_NONE / 2 - used) {
                 status = db_fail(db, DB_LIMIT, ins->offset, "string result exceeds host size");
                 goto done;

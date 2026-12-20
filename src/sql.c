@@ -1828,8 +1828,12 @@ static void regex_call(parser_t *p, db_expr_t *expr)
     regex_operands(p, expr, v);
 }
 
-/* Oracle-style REGEXP_LIKE, REGEXP_COUNT, REGEXP_INSTR, REGEXP_SUBSTR and
- * REGEXP_REPLACE, mapped onto the standard functions. */
+/* REGEXP_LIKE, REGEXP_COUNT, REGEXP_INSTR, REGEXP_SUBSTR and REGEXP_REPLACE
+ * (PostgreSQL's, which take Oracle's arguments), mapped onto the standard
+ * functions in PostgreSQL's dialect of regular expressions (regex.c
+ * MODE_PG, 4). REGEXP_REPLACE replaces the first match unless the 'g'
+ * option or an N of 0 says every one; a string fourth argument is its
+ * options, a number its start. */
 static int regexp_alias(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t hi; int map[7]; } aliases[] = {
@@ -1855,9 +1859,17 @@ static int regexp_alias(parser_t *p, db_expr_t *expr)
     }
     memset(v, 0, sizeof(v));
     for (i = 0, arg = expr->left; arg; arg = arg->next, i++) v[aliases[k].map[i]] = arg;
+    expr->value.u.basic.integer = 4;
     if (expr->op == OP_TRANSLATE_REGEX) {
-        expr->value.u.basic.integer = 2;
-        if (!v[5]) v[5] = default_operand(p, 0, 0);
+        expr->value.u.basic.integer |= 2;
+        if (expr->index == 4 && v[4] && v[4]->op == OP_LITERAL && v[4]->value.type == DB_TEXT) {
+            /* regexp_replace(source, pattern, replacement, options). */
+            v[2] = v[4];
+            v[4] = NULL;
+        }
+        /* Without a replacement (Oracle's form, not PostgreSQL's): every
+         * match goes. */
+        if (!v[5]) v[5] = default_operand(p, 0, expr->index == 2 ? 0 : 1);
     }
     regex_operands(p, expr, v);
     return 1;
@@ -4941,6 +4953,7 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             advance(p);
             parent = node(p, OP_LIKE_REGEX, offset);
             if (!parent) break;
+            parent->value.u.basic.integer = 4;     /* PostgreSQL's dialect (regex.c MODE_PG). */
             tail = NULL;
             add_arg(parent, &tail, left);
             add_arg(parent, &tail, expression(p, 41));
