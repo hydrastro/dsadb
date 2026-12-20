@@ -860,6 +860,9 @@ typedef enum db_op {
      * pattern, flags, then per function start, occurrence, group, AFTER or
      * the replacement; value.u.basic.integer holds the mode bits. */
     OP_LIKE_REGEX, OP_OCCURRENCES_REGEX, OP_POSITION_REGEX, OP_SUBSTRING_REGEX, OP_TRANSLATE_REGEX,
+    /* PostgreSQL's regexp_match and regexp_split_to_array (text[]), and
+     * regexp_matches' count of rows and n-th row (regex.c). */
+    OP_REGEXP_MATCH, OP_REGEXP_SPLIT, OP_REGEXP_MATCHES, OP_REGEXP_NTH,
     /* TABLESAMPLE (T613): ROW_ID, percentage, REPEATABLE seed or NULL; SYSTEM in value. */
     OP_SAMPLE,
     /* A user function: operands are its arguments; value.u.call has the body. */
@@ -3746,6 +3749,8 @@ size_t db_block_markers(const char *text, size_t *offsets, size_t room);
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale);
 /* scale, min_scale and trim_scale of a number (numeric.c). */
 db_status_t db_scale_function(db_op_t op, const db_value_t *v, db_value_t *out);
+/* OP_REGEXP_MATCH, OP_REGEXP_SPLIT, OP_REGEXP_MATCHES and OP_REGEXP_NTH. */
+db_status_t db_regexp_array(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* Result column i as a table's column would describe it (a declared
  * length, SMALLINT, a decimal's precision and scale: 0 precision when
  * the scale depends on the rows); *bigint is set for what PostgreSQL

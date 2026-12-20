@@ -1281,7 +1281,17 @@ a `]` first in brackets or alone as itself, embedded options `(?i)` and
 of 0 says every one; a fourth argument that is a string is its options,
 a number its start; its replacement names groups `\1` to `\9` and the
 whole match `\&`. Without a replacement (Oracle's form) every match is
-removed. Lookahead and lookbehind are not supported yet.
+removed. Lookahead `(?=…)` `(?!…)` and lookbehind `(?<=…)` `(?<!…)` work
+there too (their parentheses do not capture).
+
+`regexp_match(text, pattern [, options])` gives the first match's groups
+as `text[]` (the whole match without groups, NULL without a match);
+`regexp_matches(...)`, in the select list, a row per match with `'g'`
+(else the first); `regexp_split_to_array` and `regexp_split_to_table`
+the pieces between matches; `SUBSTRING(text FROM pattern)` (and
+`substring(text, pattern)` with a string pattern) the first group's match,
+else the match, and `SUBSTRING(text FROM pattern FOR escape)` the SIMILAR
+form, all as in PostgreSQL.
 
 Matching runs on Unicode code points (the subject must be UTF-8) with
 the priorities of a backtracking matcher: the leftmost match, preferring

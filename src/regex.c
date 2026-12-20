@@ -35,6 +35,9 @@ enum { F_S = 1, F_M = 2, F_I = 4, F_X = 8, F_Q = 16, F_PG = 32 };
 /* Bit 2: PostgreSQL's dialect (F_PG), its flags ('g' replaces every
  * match) and its replacement text (\1 and \&). */
 #define MODE_PG 4
+/* Bit 3: PostgreSQL's SUBSTRING (text FROM pattern): its first group's
+ * match when it has groups, else the whole match. */
+#define MODE_PG_GROUP 8
 
 typedef struct rx_range { unsigned long lo, hi; } rx_range_t;
 
@@ -51,7 +54,9 @@ typedef struct rx_class {
 
 /* Consuming instructions and MATCH come first: only they enter thread lists. */
 enum { X_CHAR, X_ANY, X_ANYNL, X_CLASS, X_MATCH,
-       X_SPLIT, X_JMP, X_SAVE, X_BOL, X_EOL, X_MARK, X_CHECK, X_BACKREF, X_ASSERT };
+       X_SPLIT, X_JMP, X_SAVE, X_BOL, X_EOL, X_MARK, X_CHECK, X_BACKREF, X_ASSERT, X_LOOK, X_LOOKEND };
+/* X_LOOK (PostgreSQL's lookaround, backtracking only): arg 0 (?=, 1 (?!,
+ * 2 (?<=, 3 (?<!; its pattern runs from x to an X_LOOKEND, then y goes on. */
 /* X_ASSERT's kinds: PostgreSQL's \m (a word starts), \M (one ends),
  * \y (either), \Y (neither), \A (the subject's start), \Z (its end). */
 enum { A_WORD_START, A_WORD_END, A_WORD_EDGE, A_NOT_EDGE, A_START, A_END };
@@ -347,7 +352,8 @@ static int set_name_chars(db_t *db, rx_set_t *s, int initial)
 
 /* ---- Parser --------------------------------------------------------------- */
 
-enum { N_EMPTY, N_CHAR, N_CLASS, N_ANY, N_CAT, N_ALT, N_REPEAT, N_GROUP, N_BOL, N_EOL, N_BACKREF, N_ASSERT };
+enum { N_EMPTY, N_CHAR, N_CLASS, N_ANY, N_CAT, N_ALT, N_REPEAT, N_GROUP, N_BOL, N_EOL, N_BACKREF, N_ASSERT,
+       N_LOOK };
 
 typedef struct rx_node {
     int kind;
@@ -367,6 +373,7 @@ typedef struct rx_parser {
     unsigned char *closed;         /* Per group: its ')' has been seen. */
     size_t closed_cap;
     size_t loops;
+    size_t look;                   /* Lookarounds open here: their parentheses do not capture. */
     db_status_t status;
 } rx_parser_t;
 
@@ -787,6 +794,7 @@ static size_t parse_escape(rx_parser_t *P)
             value = value * 10 + (unsigned long)(P->p[P->at] - '0');
             P->at++;
         }
+        if (P->look) return fail(P, DB_SYNTAX, "a back-reference cannot be inside a lookaround");
         if (value > P->re->groups) return fail(P, DB_SYNTAX, "back-reference to a missing group");
         if (!P->closed[value]) return fail(P, DB_SYNTAX, "back-reference to an unfinished group");
         P->re->backtrack = 1;
@@ -814,10 +822,30 @@ static size_t parse_atom(rx_parser_t *P)
     case '(':
         P->at++;
         group = 0;
+        if (peek(P) == '?' && (P->re->flags & F_PG) && P->at + 1 < P->n &&
+            (P->p[P->at + 1] == '=' || P->p[P->at + 1] == '!' ||
+             (P->p[P->at + 1] == '<' && P->at + 2 < P->n && (P->p[P->at + 2] == '=' || P->p[P->at + 2] == '!')))) {
+            /* PostgreSQL's lookahead (?= (?! and lookbehind (?<= (?<!. */
+            int kind;
+            kind = P->p[P->at + 1] == '<' ? (P->p[P->at + 2] == '=' ? 2 : 3) : P->p[P->at + 1] == '=' ? 0 : 1;
+            P->at += kind >= 2 ? 3 : 2;
+            P->look++;
+            inner = parse_regexp(P);
+            P->look--;
+            if (inner == RX_NONE) return RX_NONE;
+            if (peek(P) != ')') return fail(P, DB_SYNTAX, "missing ) in regular expression");
+            P->at++;
+            P->re->backtrack = 1;
+            id = new_node(P, N_LOOK);
+            if (id != RX_NONE) { P->nodes[id].value = (unsigned long)kind; P->nodes[id].child = inner; }
+            return id;
+        }
         if (peek(P) == '?') {
             if (P->at + 1 >= P->n || P->p[P->at + 1] != ':')
                 return fail(P, DB_SYNTAX, "unsupported (? group in regular expression");
             P->at += 2;
+        } else if (P->look) {
+            /* Inside a lookaround a group does not capture (PostgreSQL). */
         } else {
             group = ++P->re->groups;
             if (!grow(P->db, (void **)&P->closed, &P->closed_cap, group + 1, 1)) return nomem(P);
@@ -1003,6 +1031,14 @@ static void gen(rx_parser_t *P, size_t id)
     case N_EOL: emit(P, X_EOL, 0); return;
     case N_BACKREF: emit(P, X_BACKREF, x.value); return;
     case N_ASSERT: emit(P, X_ASSERT, x.value); return;
+    case N_LOOK:
+        jump = emit(P, X_LOOK, x.value);
+        if (jump == RX_NONE) return;
+        re->code[jump].x = re->count;
+        gen(P, x.child);
+        emit(P, X_LOOKEND, 0);
+        if (P->status == DB_OK) re->code[jump].y = re->count;
+        return;
     case N_CAT:
         for (child = x.child; child != RX_NONE && P->status == DB_OK; child = P->nodes[child].next)
             gen(P, child);
@@ -1558,6 +1594,112 @@ static db_status_t push(db_t *db, db_regex_t *re, size_t *top, size_t kind, size
 }
 
 /* Backtracking search for patterns with back-references. */
+static db_status_t look_match(db_t *db, db_regex_t *re, const unsigned char *text, size_t size,
+                              const rx_inst_t *look, size_t pos, size_t base, unsigned long *steps, int *ok,
+                              size_t offset);
+
+/* A lookaround's pattern from pc at pos, on the stack above base: *matched
+ * once it reaches its X_LOOKEND (at end, unless end is RX_NONE). The stack
+ * and the registers it used are as they were when it returns. */
+static db_status_t look_run(db_t *db, db_regex_t *re, const unsigned char *text, size_t size, size_t pc,
+                            size_t pos, size_t end, size_t base, unsigned long *steps, int *matched, size_t offset)
+{
+    size_t top, la;
+    unsigned long c;
+    const rx_inst_t *inst;
+    db_status_t status;
+    int ok;
+    *matched = 0;
+    top = base;
+    status = DB_OK;
+    for (;;) {
+        if (++*steps > RX_STEP_LIMIT) {
+            status = db_fail(db, DB_LIMIT, offset, "regular expression backtracking limit exceeded");
+            break;
+        }
+        inst = &re->code[pc];
+        switch (inst->op) {
+        case X_CHAR: case X_ANY: case X_ANYNL: case X_CLASS:
+            if (pos >= size) goto fail;
+            c = decode(text, pos, &la);
+            if (!consumes(re, inst, c)) goto fail;
+            pos += la;
+            pc++;
+            continue;
+        case X_SPLIT:
+            status = push(db, re, &top, 0, inst->y, pos);
+            if (status != DB_OK) goto done;
+            pc = inst->x;
+            continue;
+        case X_JMP:
+            pc = inst->x;
+            continue;
+        case X_SAVE: case X_MARK:
+            status = push(db, re, &top, 1, inst->arg, re->regs[inst->arg]);
+            if (status != DB_OK) goto done;
+            re->regs[inst->arg] = pos;
+            pc++;
+            continue;
+        case X_CHECK:
+            if (re->regs[inst->arg] == pos) goto fail;
+            pc++;
+            continue;
+        case X_BOL: if (!at_bol(re, text, pos)) goto fail; pc++; continue;
+        case X_EOL: if (!at_eol(re, text, size, pos)) goto fail; pc++; continue;
+        case X_ASSERT: if (!assertion(re, inst->arg, text, size, pos)) goto fail; pc++; continue;
+        case X_LOOK:
+            status = look_match(db, re, text, size, inst, pos, top, steps, &ok, offset);
+            if (status != DB_OK) goto done;
+            if (!ok) goto fail;
+            pc = inst->y;
+            continue;
+        case X_LOOKEND:
+            if (end != RX_NONE && pos != end) goto fail;
+            *matched = 1;
+            goto done;
+        default:                   /* X_BACKREF, X_MATCH: never inside a lookaround. */
+            goto fail;
+        }
+    fail:
+        while (top > base && re->stack[top - 1].kind) {
+            top--;
+            re->regs[re->stack[top].a] = re->stack[top].b;
+        }
+        if (top == base) break;
+        top--;
+        pc = re->stack[top].a;
+        pos = re->stack[top].b;
+    }
+done:
+    while (top > base) {
+        top--;
+        if (re->stack[top].kind) re->regs[re->stack[top].a] = re->stack[top].b;
+    }
+    return status;
+}
+
+/* Whether a lookaround holds at pos: (?= and (?! from pos on, (?<= and
+ * (?<! ending at pos (from any earlier character's start). */
+static db_status_t look_match(db_t *db, db_regex_t *re, const unsigned char *text, size_t size,
+                              const rx_inst_t *look, size_t pos, size_t base, unsigned long *steps, int *ok,
+                              size_t offset)
+{
+    size_t start;
+    int matched;
+    db_status_t status;
+    if (look->arg <= 1) status = look_run(db, re, text, size, look->x, pos, RX_NONE, base, steps, &matched, offset);
+    else {
+        for (start = pos;;) {
+            status = look_run(db, re, text, size, look->x, start, pos, base, steps, &matched, offset);
+            if (status != DB_OK || matched || start == 0) break;
+            do start--; while (start > 0 && (text[start] & 0xC0) == 0x80);
+        }
+    }
+    if (status != DB_OK) return status;
+    *ok = look->arg == 0 || look->arg == 2 ? matched : !matched;
+    return DB_OK;
+}
+
 static db_status_t backtrack(db_t *db, db_regex_t *re, const unsigned char *text, size_t size,
                              size_t from, size_t empty, size_t slots, size_t *out, int *found,
                              size_t offset)
@@ -1620,6 +1762,14 @@ static db_status_t backtrack(db_t *db, db_regex_t *re, const unsigned char *text
                 if (!assertion(re, inst->arg, text, size, pos)) goto fail;
                 pc++;
                 continue;
+            case X_LOOK: {
+                int ok;
+                status = look_match(db, re, text, size, inst, pos, top, &steps, &ok, offset);
+                if (status != DB_OK) return status;
+                if (!ok) goto fail;
+                pc = inst->y;
+                continue;
+            }
             case X_BACKREF:
                 s = re->regs[2 * inst->arg];
                 e = re->regs[2 * inst->arg + 1];
@@ -1854,6 +2004,7 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
         return db_fail(db, DB_RANGE, ins->offset, "regular expression occurrence must be positive");
     status = lookup(db, &args[1].u.basic.text, flags, ins->offset, &re, &temporary);
     if (status != DB_OK) return status;
+    if (ins->value.u.basic.integer & MODE_PG_GROUP) group = re->groups ? 1 : 0;
     if (group < 0 || (unsigned long)group > re->groups) {
         status = db_fail(db, DB_RANGE, ins->offset, "regular expression group does not exist");
         goto done;
@@ -1979,6 +2130,138 @@ db_status_t db_regex_function(db_stmt_t *s, const db_instruction_t *ins, const d
     out->u.basic.text.data = dst ? dst : "";
     out->u.basic.text.size = used;
     out->u.basic.integer = 0;
+done:
+    db_free(db, call.wide);
+    if (temporary) regex_free(db, re);
+    return status;
+}
+
+/* ---- PostgreSQL's array functions ------------------------------------------ */
+
+/* A match's groups as text[] (the whole match when there are none), an
+ * unmatched group NULL; regexp_match's and regexp_matches' row. */
+static db_status_t match_array(db_stmt_t *s, const db_regex_t *re, const rx_call_t *call, const size_t *caps,
+                               db_value_t *out)
+{
+    db_collector_t c;
+    db_value_t v;
+    db_status_t status;
+    size_t g, first, last;
+    memset(&c, 0, sizeof(c));
+    first = re->groups ? 1 : 0;
+    last = re->groups ? re->groups : 0;
+    status = DB_OK;
+    for (g = first; g <= last && status == DB_OK; g++) {
+        db_value_clear(&v);
+        if (caps[2 * g] != RX_NONE && caps[2 * g + 1] != RX_NONE) {
+            v.type = DB_TEXT;
+            v.u.basic.text.data = (const char *)call->text + call->base + caps[2 * g];
+            v.u.basic.text.size = caps[2 * g + 1] - caps[2 * g];
+        }
+        status = db_collector_add(s, &c, DB_TEXT, &v);
+    }
+    if (status != DB_OK) {
+        db_free(s->db, c.data);
+        return status;
+    }
+    return db_collector_finish(s->db, &c, (int)DB_ARRAY + DB_TEXT, out);
+}
+
+db_status_t db_regexp_array(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_t *db;
+    db_op_t op;
+    db_regex_t *re;
+    rx_call_t call;
+    db_status_t status;
+    const db_value_t *subject, *pattern, *options;
+    db_collector_t c;
+    db_value_t piece;
+    long wanted, n;
+    size_t k, *caps, chars, last;
+    int flags, global, temporary, found;
+    db = s->db;
+    op = ins->op;
+    db_value_clear(out);
+    wanted = 0;
+    if (op == OP_REGEXP_NTH) {
+        wanted = args[0].u.basic.integer;
+        args++;
+    }
+    subject = &args[0];
+    pattern = &args[1];
+    options = ins->index > (size_t)(op == OP_REGEXP_NTH ? 3 : 2) ? &args[2] : NULL;
+    if (!db_utf8_length(&subject->u.basic.text, &chars))
+        return db_fail(db, DB_TYPE, ins->offset, "invalid UTF-8 for regular expression subject");
+    flags = F_PG | F_S;
+    global = 0;
+    for (k = 0; options && k < options->u.basic.text.size; k++)
+        if (pg_option(&flags, (unsigned char)options->u.basic.text.data[k],
+                      op == OP_REGEXP_MATCH || op == OP_REGEXP_SPLIT ? NULL : &global) != DB_OK)
+            return db_fail_state(db, "22023", DB_RANGE, ins->offset,
+                                 options->u.basic.text.data[k] == 'g' ?
+                                 "the \"global\" regular expression option is not supported here" :
+                                 "invalid regular expression option");
+    status = lookup(db, &pattern->u.basic.text, flags, ins->offset, &re, &temporary);
+    if (status != DB_OK) return status;
+    memset(&call, 0, sizeof(call));
+    call.db = db;
+    call.re = re;
+    call.text = (const unsigned char *)subject->u.basic.text.data;
+    call.size = subject->u.basic.text.size;
+    call.offset = ins->offset;
+    call.empty = RX_NONE;
+    call.slots = 2 * (re->groups + 1);
+    if (call.slots > sizeof(call.caps) / sizeof(call.caps[0])) {
+        call.wide = (size_t *)db_alloc(db, call.slots * sizeof(size_t));
+        if (!call.wide) { status = db_alloc_error(db); goto done; }
+    }
+    status = prepare(db, re, re->backtrack ? 2 : call.slots, ins->offset);
+    if (status != DB_OK) goto done;
+    caps = call_caps(&call);
+    call.next = 0;
+    if (op == OP_REGEXP_SPLIT) {
+        /* The pieces between matches; an empty match at either end or
+         * right after another match splits nothing (PostgreSQL's rule). */
+        memset(&c, 0, sizeof(c));
+        last = 0;
+        for (;;) {
+            status = next_match(&call, &found);
+            if (status != DB_OK || !found) break;
+            if (caps[0] == caps[1] && (caps[0] == 0 || caps[0] >= call.size || caps[0] == last)) continue;
+            db_value_clear(&piece);
+            piece.type = DB_TEXT;
+            piece.u.basic.text.data = (const char *)call.text + last;
+            piece.u.basic.text.size = caps[0] - last;
+            status = db_collector_add(s, &c, DB_TEXT, &piece);
+            if (status != DB_OK) break;
+            last = caps[1];
+        }
+        if (status == DB_OK) {
+            db_value_clear(&piece);
+            piece.type = DB_TEXT;
+            piece.u.basic.text.data = (const char *)call.text + last;
+            piece.u.basic.text.size = call.size - last;
+            status = db_collector_add(s, &c, DB_TEXT, &piece);
+        }
+        if (status == DB_OK) status = db_collector_finish(db, &c, (int)DB_ARRAY + DB_TEXT, out);
+        else db_free(db, c.data);
+        goto done;
+    }
+    for (n = 0;;) {
+        status = next_match(&call, &found);
+        if (status != DB_OK || !found) break;
+        n++;
+        if (op == OP_REGEXP_MATCH || (op == OP_REGEXP_NTH && n == wanted)) {
+            status = match_array(s, re, &call, caps, out);
+            break;
+        }
+        if (op == OP_REGEXP_MATCHES && !global) break;
+    }
+    if (status == DB_OK && op == OP_REGEXP_MATCHES) {
+        out->type = DB_INTEGER;
+        out->u.basic.integer = n > DB_INTEGER_MAX ? DB_INTEGER_MAX : n;
+    }
 done:
     db_free(db, call.wide);
     if (temporary) regex_free(db, re);

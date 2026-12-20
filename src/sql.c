@@ -2948,6 +2948,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "dsadb_jsonb_value", OP_JSONB_ITEM_VALUE, 2, 2 }, { "dsadb_jsonb_text", OP_JSONB_ITEM_TEXT, 2, 2 },
         { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
         { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
+        { "regexp_match", OP_REGEXP_MATCH, 2, 3 }, { "regexp_split_to_array", OP_REGEXP_SPLIT, 2, 3 },
+        { "dsadb_regexp_matches", OP_REGEXP_MATCHES, 2, 3 }, { "dsadb_regexp_nth", OP_REGEXP_NTH, 3, 4 },
         /* PostgreSQL's json functions, as their jsonb twins. */
         { "json_typeof", OP_JSONB_TYPEOF, 1, 1 }, { "json_array_length", OP_JSONB_ARRAY_LENGTH, 1, 1 },
         { "json_extract_path", OP_JSONB_EXTRACT_PATH, 2, 64 },
@@ -3289,6 +3291,25 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
                 }
                 if (take_keyword(p, "for")) add_arg(expr, &tail, expression(p, 0));
                 expr->value.u.basic.integer = length_units(p);
+            }
+            if (p->status == DB_OK && expr->index == 2 && expr->left && expr->left->next &&
+                expr->left->next->op == OP_LITERAL && expr->left->next->value.type == DB_TEXT) {
+                /* PostgreSQL's SUBSTRING (text FROM pattern) and substring
+                 * (text, pattern): its first group's match, else the match. */
+                db_expr_t *v[7];
+                memset(v, 0, sizeof(v));
+                v[0] = expr->left;
+                v[1] = expr->left->next;
+                expr->op = OP_SUBSTRING_REGEX;
+                expr->value.u.basic.integer = 4 | 8;
+                regex_operands(p, expr, v);
+            } else if (p->status == DB_OK && expr->index == 3 && expr->left->next->op == OP_LITERAL &&
+                       expr->left->next->value.type == DB_TEXT && expr->left->next->next->op == OP_LITERAL &&
+                       expr->left->next->next->value.type == DB_TEXT) {
+                /* PostgreSQL's SUBSTRING (text FROM pattern FOR escape): the
+                 * standard's SUBSTRING (text SIMILAR pattern ESCAPE escape). */
+                expr->op = OP_SUBSTRING_SIMILAR;
+                expr->value.u.basic.integer = 0;
             }
         }
         expect(p, TK_RPAREN);
@@ -17372,7 +17393,8 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
  * reads, so each row of the other items repeats for each of its rows. */
 typedef struct srf_item {
     size_t start, end;             /* The call's text. */
-    int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's. */
+    int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's,
+                                    * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES. */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
 
@@ -17382,7 +17404,8 @@ static int srf_name(const parser_t *p)
     if (p->token != TK_NAME || p->quoted) return 0;
     k = jsonb_set_function(p);
     if (k == 1 || k == 2 || k == 5) return k == 5 ? 6 : k + 3;
-    return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 : 0;
+    return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 :
+           keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 : 0;
 }
 
 /* The item at p, when it is a set-returning call alone: 1 with its
@@ -17499,13 +17522,24 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
         text_put(&b, "(SELECT \"dsadb g\".v FROM ");
         text_add(&b, p->sql + srf->start, srf->end - srf->start);
         text_put(&b, " AS \"dsadb g\"(v))");
-    } else if (srf->kind == 3) {
-        /* STRING_TO_TABLE(text, delimiter): UNNEST(STRING_TO_ARRAY(...)). */
+    } else if (srf->kind == 3 || srf->kind == 7) {
+        /* STRING_TO_TABLE(text, delimiter): UNNEST(STRING_TO_ARRAY(...));
+         * REGEXP_SPLIT_TO_TABLE: UNNEST(REGEXP_SPLIT_TO_ARRAY(...)). */
         size_t open;
         for (open = srf->start; p->sql[open] != '('; open++) {}
-        text_put(&b, "UNNEST(STRING_TO_ARRAY");
+        text_put(&b, srf->kind == 3 ? "UNNEST(STRING_TO_ARRAY" : "UNNEST(REGEXP_SPLIT_TO_ARRAY");
         text_add(&b, p->sql + open, srf->end - open);
         text_put(&b, ")");
+    } else if (srf->kind == 8) {
+        /* REGEXP_MATCHES(text, pattern [, options]): a row per match (the
+         * first alone without 'g'), each its text[]. */
+        size_t open;
+        for (open = srf->start; p->sql[open] != '('; open++) {}
+        text_put(&b, "(SELECT DSADB_REGEXP_NTH(\"dsadb m\".n, ");
+        text_add(&b, p->sql + open + 1, srf->end - open - 1);
+        text_put(&b, " FROM GENERATE_SERIES(1, DSADB_REGEXP_MATCHES");
+        text_add(&b, p->sql + open, srf->end - open);
+        text_put(&b, ") AS \"dsadb m\"(n))");
     } else text_add(&b, p->sql + srf->start, srf->end - srf->start);
     text_put(&b, " AS \"dsadb srf\"(v)");
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }

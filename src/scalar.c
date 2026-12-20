@@ -511,6 +511,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_BOOLEAN;
         return DB_OK;
     }
+    if (op >= OP_REGEXP_MATCH && op <= OP_REGEXP_NTH) {
+        /* (n,) subject, pattern [, options]: n an INTEGER, the rest text. */
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            type = op == OP_REGEXP_NTH && i == 0 ? DB_INTEGER : DB_TEXT;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != type) goto mismatch;
+        }
+        *out = op == OP_REGEXP_MATCHES ? DB_INTEGER : (int)DB_ARRAY + DB_TEXT;
+        return DB_OK;
+    }
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) {
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -1449,6 +1459,11 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_CQL) return db_cql_function_call(stmt, ins, args, out);   /* NULLs mean empty collections. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
+    if (op >= OP_REGEXP_MATCH && op <= OP_REGEXP_NTH) {
+        for (i = 0; i < ins->index; i++)
+            if (args[i].type == DB_NULL) { db_value_clear(out); return DB_OK; }
+        return db_regexp_array(stmt, ins, args, out);
+    }
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)
         return db_digest_function(stmt, ins, args, out);
