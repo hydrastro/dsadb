@@ -665,10 +665,52 @@ db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, co
     /* datetime +/- interval, interval + datetime */
     {
         const db_value_t *when, *amount;
+        db_value_t shown, rest;
         int negate;
         when = ia ? b : a;
         amount = ia ? a : b;
         negate = op == OP_SUB;
+        if (when->type == DB_TIMESTAMP_TZ) {
+            /* Months move the local datetime, in the value's own zone or,
+             * as PostgreSQL reads timestamptz, the session's; there whole
+             * days do too, as long as the zone's daylight saving makes
+             * them. The rest of the time moves the instant. */
+            int session;
+            session = db->settings[DB_SETTING_TIMESTAMPTZ_MODEL] != 0;
+            shown = db_zone_reading(db, when);
+            if (amount->type == DB_INTERVAL_YM) {
+                db_value_t local;
+                double months;
+                months = get_months(amount);
+                local = db_zone_local(&shown);
+                status = add_months_to(db, &local, negate ? -months : months, offset);
+                if (status != DB_OK) return status;
+                return db_zone_from_local(db, &local, session ? db_session_minutes_for(db, &local) : shown.zone,
+                                          offset, out);
+            }
+            if (session && db->session_named) {
+                span_t s;
+                double days;
+                get_span(amount, &s);
+                days = floor(s.seconds / 86400);
+                if (days > 0) {
+                    db_value_t local;
+                    double day;
+                    local = db_zone_local(&shown);
+                    day = (double)local.u.temporal.day + (s.negative != negate ? -days : days);
+                    if (day < 0 || day > DB_LAST_DAY)
+                        return db_fail(db, DB_RANGE, offset, "datetime arithmetic exceeds years 0001 through 9999");
+                    local.u.temporal.day = (long)day;
+                    status = db_zone_from_local(db, &local, db_session_minutes_for(db, &local), offset, &shown);
+                    if (status != DB_OK) return status;
+                    s.seconds -= days * 86400;
+                    status = make_span(db, &s, offset, &rest);
+                    if (status != DB_OK) return status;
+                    amount = &rest;
+                }
+            }
+            when = &shown;
+        }
         *out = *when;
         if (amount->type == DB_INTERVAL_YM) {
             double months;

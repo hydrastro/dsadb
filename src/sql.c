@@ -1456,6 +1456,45 @@ static int interval_literal(parser_t *p, db_value_t *out)
     return 1;
 }
 
+static void cast_target(parser_t *p, db_expr_t *expr, int close);
+
+/* PostgreSQL's type 'text' for other types than datetimes and intervals
+ * (text, numeric, integer, boolean, jsonb, uuid, bytea and their kin):
+ * CAST ('text' AS type). */
+static int typed_literal(parser_t *p, db_expr_t *expr)
+{
+    static const char *const words[] = {
+        "text", "varchar", "bpchar", "numeric", "decimal", "int", "integer", "int2", "int4", "int8", "smallint",
+        "bigint", "real", "float4", "float8", "boolean", "bool", "json", "jsonb", "uuid", "bytea", NULL
+    };
+    parser_t look;
+    db_expr_t *value;
+    size_t k;
+    if (p->token != TK_NAME || p->quoted) return 0;
+    for (k = 0; words[k] && !keyword(p, words[k]); k++) {}
+    look = *p;
+    if (!words[k]) {
+        if (!keyword(p, "double") && !keyword(p, "character")) return 0;
+        advance(&look);
+        if (!keyword(&look, keyword(p, "double") ? "precision" : "varying")) return 0;
+    }
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_STRING || look.binary) return 0;
+    value = node(p, OP_LITERAL, look.start);
+    if (!value) return 1;
+    expr->op = OP_CAST;
+    expr->index = 1;
+    cast_target(p, expr, 0);
+    if (p->status != DB_OK) return 1;
+    if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a string after the type"); return 1; }
+    db_value_clear(&value->value);
+    value->value.type = DB_TEXT;
+    value->untyped = 1;
+    value->value.u.basic.text.data = string_literal(p, &value->value.u.basic.text.size);
+    expr->left = value;
+    return 1;
+}
+
 static int temporal_literal(parser_t *p, db_value_t *out)
 {
     db_type_t type;
@@ -3113,7 +3152,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     if (!strcmp(expr->name, "date_part")) {
-        /* DATE_PART('field', source): EXTRACT(field FROM source). */
+        /* DATE_PART('field', source): EXTRACT(field FROM source) as DOUBLE
+         * PRECISION, as PostgreSQL's date_part gives it. */
+        db_expr_t *extract;
         static const struct { const char *name; db_op_t op; } parts[] = {
             {"year",OP_YEAR}, {"month",OP_MONTH}, {"day",OP_DAY}, {"quarter",OP_QUARTER},
             {"doy",OP_DOY}, {"isodow",OP_ISODOW}, {"week",OP_WEEK}, {"isoyear",OP_ISOYEAR},
@@ -3121,7 +3162,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
             {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
             {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
             {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND},
-            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}
+            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}, {"timezone",OP_TZ_SECONDS}
         };
         char *field;
         advance(p);
@@ -3133,10 +3174,16 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         if (i == sizeof(parts) / sizeof(parts[0])) { parse_fail(p, DB_SYNTAX, "unknown EXTRACT field"); return 1; }
         advance(p);
         expect(p, TK_COMMA);
-        expr->op = parts[i].op;
-        expr->index = 1;
-        expr->left = expression(p, 0);
+        extract = node(p, parts[i].op, expr->offset);
+        if (!extract) return 1;
+        extract->index = 1;
+        extract->left = expression(p, 0);
         expect(p, TK_RPAREN);
+        expr->op = OP_CAST;
+        expr->index = 1;
+        expr->left = extract;
+        db_value_clear(&expr->value);
+        expr->value.type = DB_DOUBLE;
         return 1;
     }
     if (!strcmp(expr->name, "extract")) {
@@ -3147,7 +3194,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
             {"hour",OP_HOUR}, {"minute",OP_MINUTE}, {"second",OP_SECOND},
             {"millisecond",OP_MILLISECOND}, {"milliseconds",OP_MILLISECOND}, {"epoch",OP_EPOCH},
             {"microsecond",OP_MICROSECOND}, {"microseconds",OP_MICROSECOND},
-            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}
+            {"timezone_hour",OP_TZ_HOUR}, {"timezone_minute",OP_TZ_MINUTE}, {"timezone",OP_TZ_SECONDS}
         };
         advance(p);
         for (i=0; i<sizeof(fields)/sizeof(fields[0]); i++) {
@@ -4412,6 +4459,8 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.u.basic.text.data = string_literal(p, &expr->value.u.basic.text.size);
     } else if (temporal_literal(p,&expr->value)) {
         return expr;
+    } else if (typed_literal(p, expr)) {
+        return p->status == DB_OK ? expr : NULL;
     } else if (session_value(p)) {
         /* CURRENT_USER and its kin: the session's user (SET SESSION
          * AUTHORIZATION) and role (SET ROLE), one catalog and schema. */
@@ -17789,6 +17838,17 @@ static int name_figure(const parser_t *p, const name_token_t *t, int lo, int hi,
         return 2;
     }
     if (t[lo].kind != TK_NAME) return 0;
+    /* type 'text' (INTERVAL's fields after it): a typed literal, named as
+     * PostgreSQL names the cast it is, by its type. */
+    for (i = lo; i < hi && i - lo < 5 && t[i].kind == TK_NAME && !t[i].quoted; i++) continue;
+    if (i > lo && i < hi && t[i].kind == TK_STRING) {
+        for (k = i + 1; k < hi && (t[k].kind == TK_NAME || t[k].kind == TK_LPAREN || t[k].kind == TK_RPAREN ||
+                                   t[k].kind == TK_NUMBER || t[k].kind == TK_COMMA); k++) continue;
+        if (k == hi && (i + 1 == hi || name_word(p, &t[lo], "interval"))) {
+            name_type(p, t, lo, i, out, room);
+            return 1;
+        }
+    }
     /* A name, perhaps qualified: a column, a function, a value. */
     for (i = lo; i + 2 < hi && t[i + 1].kind == TK_DOT && t[i + 2].kind == TK_NAME; i += 2) continue;
     if (i + 1 == hi) {

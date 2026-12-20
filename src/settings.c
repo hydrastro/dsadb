@@ -97,6 +97,11 @@
 #ifndef DSADB_DEFAULT_NULL_ORDER
 #define DSADB_DEFAULT_NULL_ORDER 0
 #endif
+/* How a TIMESTAMP WITH TIME ZONE reads: SQL's own displacement, or
+ * PostgreSQL's session zone (a server's). */
+#ifndef DSADB_DEFAULT_TIMESTAMPTZ_MODEL
+#define DSADB_DEFAULT_TIMESTAMPTZ_MODEL 0
+#endif
 #ifndef DSADB_DEFAULT_GRAPH_ADJACENCY
 #define DSADB_DEFAULT_GRAPH_ADJACENCY 0
 #endif
@@ -253,7 +258,7 @@ static const char *const *choices(int which)
     switch (which) {
     case DB_SETTING_DEFAULT_ISOLATION: return isolation_names;
     case DB_SETTING_LOG_STATEMENT: return log_statement_names;
-    case DB_SETTING_AT_TIME_ZONE: return at_time_zone_names;
+    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_TIMESTAMPTZ_MODEL: return at_time_zone_names;
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
     case DB_SETTING_LANGUAGE: return language_names;
@@ -448,7 +453,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "where a sort key without NULLS FIRST or LAST puts NULLs, in statements prepared from then on: "
       "nulls_first_on_asc_last_on_desc below every value, as SQLite, MySQL and SQL Server (a library's "
       "default); nulls_last_on_asc_first_on_desc above every value, as PostgreSQL and Oracle (a server's); "
-      "nulls_first or nulls_last whichever the direction", NULL }
+      "nulls_first or nulls_last whichever the direction", NULL },
+    { "timestamptz_model", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_TIMESTAMPTZ_MODEL,
+      "how a TIMESTAMP WITH TIME ZONE reads: standard (SQL's: in the displacement it was given, a library's "
+      "default) or postgresql (PostgreSQL's timestamptz, a server's: an instant shown, EXTRACTed, truncated, "
+      "formatted and moved by days and months in the session's zone)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -639,7 +648,7 @@ const char *db_setting_category(int which)
         return "Query Tuning / Other Planner Options";
     case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
-    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_NULL_ORDER:
+    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_NULL_ORDER: case DB_SETTING_TIMESTAMPTZ_MODEL:
         return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:
@@ -780,7 +789,8 @@ db_status_t db_setting_assign(db_t *db, int which, long value, int local)
         db->settings_changed = 0;
     }
     /* Statements prepared under the other AT TIME ZONE prepare again. */
-    if ((which == DB_SETTING_AT_TIME_ZONE || which == DB_SETTING_NULL_ORDER) && db->settings[which] != value)
+    if ((which == DB_SETTING_AT_TIME_ZONE || which == DB_SETTING_NULL_ORDER ||
+         which == DB_SETTING_TIMESTAMPTZ_MODEL) && db->settings[which] != value)
         db->resolution_serial++;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
@@ -820,7 +830,8 @@ void db_settings_end(db_t *db, int committed)
         if (db->settings_saved->changed[i]) {
             long value;
             value = committed ? db->settings_saved->after[i] : db->settings_saved->before[i];
-            if ((i == DB_SETTING_AT_TIME_ZONE || i == DB_SETTING_NULL_ORDER) && db->settings[i] != value)
+            if ((i == DB_SETTING_AT_TIME_ZONE || i == DB_SETTING_NULL_ORDER || i == DB_SETTING_TIMESTAMPTZ_MODEL) &&
+                db->settings[i] != value)
                 db->resolution_serial++;
             db->settings[i] = value;
         }

@@ -444,7 +444,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_SECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
-    if (op == OP_TZ_HOUR || op == OP_TZ_MINUTE) {
+    if (op == OP_TZ_HOUR || op == OP_TZ_MINUTE || op == OP_TZ_SECONDS) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_NULL && actual != DB_UNKNOWN && !db_has_zone(actual)) goto mismatch;
         *out = DB_INTEGER;
@@ -1727,7 +1727,7 @@ bad_boolean:
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
         } else {
             len = db_is_interval(args->type) ? db_format_interval(args,buf) :
-                  db_is_temporal(args->type) ? db_format_temporal(args,buf) :
+                  db_is_temporal(args->type) ? db_format_reading(db,args,buf) :
                   args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
             copy = (char *)db_text_alloc(stmt,len+1);
             if (!copy) return db_alloc_error(db);

@@ -132,6 +132,38 @@ def null_order(psycopg, server, program):
         other.stop()
 
 
+def timestamptz_reading(psycopg, server):
+    """A server reads timestamptz as PostgreSQL does (timestamptz_model):
+    an instant shown, cast, extracted, truncated, formatted and moved by
+    days in the session's zone, through daylight saving; AT TIME ZONE is
+    PostgreSQL's; typed literals are named as their type. SET
+    timestamptz_model = standard gives SQL's reading back."""
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    q = lambda sql: conn.execute(sql).fetchall()
+    check(q("SHOW timestamptz_model"), [("postgresql",)], "a server's timestamptz model")
+    check(q("SHOW at_time_zone"), [("postgresql",)], "a server's AT TIME ZONE")
+    conn.execute("SET TIME ZONE 'Europe/Rome'")
+    check(q("SELECT CAST(TIMESTAMPTZ '2030-07-02 03:04:05+00' AS TEXT), "
+            "CAST(date_trunc('day', TIMESTAMPTZ '2030-03-31 12:00:00+00') AS TEXT), "
+            "CAST(TIMESTAMPTZ '2030-03-30 12:00:00+01' + INTERVAL '1 day' AS TEXT), "
+            "to_char(TIMESTAMPTZ '2030-01-02 23:04:05+00', 'YYYY-MM-DD HH24:MI')"),
+          [("2030-07-02 05:04:05+02", "2030-03-31 00:00:00+01", "2030-03-31 12:00:00+02", "2030-01-03 00:04")],
+          "the session's zone, through daylight saving")
+    check(q("SELECT CAST(extract(hour FROM TIMESTAMPTZ '2026-01-01 23:30:00+00') AS INTEGER), "
+            "CAST(extract(timezone FROM TIMESTAMPTZ '2030-01-02 00:00:00+00') AS INTEGER), "
+            "CAST(pg_typeof(now() AT TIME ZONE 'UTC') AS TEXT), date_part('day', DATE '2030-01-02')"),
+          [(0, 3600, "timestamp without time zone", 2.0)], "extract, AT TIME ZONE and date_part")
+    names = [d.name for d in conn.execute("SELECT DATE '2020-01-01', TIMESTAMPTZ '2020-01-01 00:00:00+00', "
+                                          "INTERVAL '1' DAY, TEXT 'x', JSONB '{}'").description]
+    check(names, ["date", "timestamptz", "interval", "text", "jsonb"], "typed literals named as their types")
+    conn.execute("SET timestamptz_model = standard")
+    check(q("SELECT CAST(TIMESTAMPTZ '2030-07-02 03:04:05+00' AS TEXT)"), [("2030-07-02 03:04:05+00:00",)],
+          "SQL's reading")
+    conn.execute("SET timestamptz_model = postgresql")
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.close()
+
+
 def wire_types(psycopg, server):
     """RowDescription types columns as PostgreSQL does: int2 for SMALLINT
     (and its MIN and MAX), int8 for COUNT, integer SUMs, ROW_NUMBER, RANK
@@ -2776,6 +2808,7 @@ def main():
                 prepared_again(psycopg, server)
                 like_escapes(psycopg, server)
                 null_order(psycopg, server, program)
+                timestamptz_reading(psycopg, server)
                 wire_types(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)

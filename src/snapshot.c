@@ -3599,7 +3599,7 @@ static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long ro
         row = read_values(s, table);
         if (!row) return;
         if (selected && visitor->row) {
-            for (i = 0; i < width; i++) db_store_vector_value(&vectors[i], 0, &row[i]);
+            for (i = 0; i < width; i++) db_store_vector_value(NULL, &vectors[i], 0, &row[i]);
             s->status = visitor->row(visitor->user, id, &batch);
         }
         db_row_destroy(s->db, row, width);

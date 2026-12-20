@@ -241,6 +241,36 @@ db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset)
     return DB_OK;
 }
 
+/* A TIMESTAMP WITH TIME ZONE as timestamptz_model reads it: standard, as
+ * it is; postgresql, the same instant in the session's zone (a value the
+ * session's zone cannot show, past year 9999, stays as it is). */
+db_value_t db_zone_reading(db_t *db, const db_value_t *v)
+{
+    db_value_t shown, local;
+    if (v->type != DB_TIMESTAMP_TZ || !db->settings[DB_SETTING_TIMESTAMPTZ_MODEL]) return *v;
+    shown = *v;
+    shown.zone = (short)db_session_minutes_at(db, v);
+    local = db_zone_local(&shown);
+    return local.u.temporal.day < 0 || local.u.temporal.day > DB_LAST_DAY ? *v : shown;
+}
+
+/* A datetime's text as timestamptz_model reads it: standard, its own;
+ * postgresql, a TIMESTAMP WITH TIME ZONE in the session's zone, and a
+ * whole-hour displacement as PostgreSQL writes it, +HH. */
+size_t db_format_reading(db_t *db, const db_value_t *v, char *out)
+{
+    db_value_t shown;
+    size_t n;
+    shown = db_zone_reading(db, v);
+    n = db_format_temporal(&shown, out);
+    if (db->settings[DB_SETTING_TIMESTAMPTZ_MODEL] && db_has_zone(v->type) && n >= 6 && out[n - 3] == ':' &&
+        out[n - 2] == '0' && out[n - 1] == '0') {
+        n -= 3;
+        out[n] = '\0';
+    }
+    return n;
+}
+
 /* A datetime as the kind of type, with or without a time zone, through
  * the session's zone (as a cast goes); any other value as it is. */
 db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out)
@@ -723,6 +753,22 @@ static db_status_t truncate_value(db_t *db, size_t offset, const db_value_t *arg
     db_time_unit_t unit;
     db_temporal_t v;
     long y,m,d;
+    if (db_has_zone(args[1].type)) {
+        /* The local datetime, in the value's own zone (the session's, read
+         * as PostgreSQL reads timestamptz), truncated and read back there. */
+        db_value_t part[2], shown, truncated;
+        db_status_t status;
+        int zone;
+        shown = db_zone_reading(db, &args[1]);
+        part[0] = args[0];
+        part[1] = db_zone_local(&shown);
+        status = truncate_value(db, offset, part, &truncated);
+        if (status != DB_OK) return status;
+        zone = shown.zone;
+        if (args[1].type == DB_TIMESTAMP_TZ && db->settings[DB_SETTING_TIMESTAMPTZ_MODEL])
+            zone = db_session_minutes_for(db, &truncated);
+        return db_zone_from_local(db, &truncated, zone, offset, out);
+    }
     unit = db_time_unit(args[0].u.basic.text.data,args[0].u.basic.text.size);
     v = args[1].u.temporal;
     if (unit == UNIT_INVALID || (unit <= UNIT_DAY && args[1].type == DB_TIME) ||
@@ -1219,12 +1265,14 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
     else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);
-    else if (ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE) {
-        /* The displacement's hours and minutes carry its sign. */
+    else if (ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE || ins->op == OP_TZ_SECONDS) {
+        /* The displacement's hours and minutes carry its sign (the
+         * session's, read as PostgreSQL reads timestamptz). */
         long zone;
-        zone = args->zone;
+        zone = db_zone_reading(db, args).zone;
         out->type = DB_INTEGER;
-        out->u.basic.integer = ins->op == OP_TZ_HOUR ? (zone < 0 ? -(-zone / 60) : zone / 60) :
+        out->u.basic.integer = ins->op == OP_TZ_SECONDS ? zone * 60 :
+                               ins->op == OP_TZ_HOUR ? (zone < 0 ? -(-zone / 60) : zone / 60) :
                                (zone < 0 ? -(-zone % 60) : zone % 60);
     } else if (ins->op == OP_AT_ZONE) return at_zone(db, ins, args, out);
     else if (ins->op == OP_EPOCH && db_has_zone(args->type)) {
@@ -1236,8 +1284,9 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
     }
     else if (ins->op == OP_EPOCH) return epoch_seconds(db,args,ins->offset,out);
     else if (db_has_zone(args->type)) {
-        db_value_t local;
-        local = db_zone_local(args);
+        db_value_t shown, local;
+        shown = db_zone_reading(db, args);
+        local = db_zone_local(&shown);
         extract_field(ins->op,&local.u.temporal,out);
     }
     else extract_field(ins->op,&args->u.temporal,out);

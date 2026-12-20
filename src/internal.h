@@ -849,7 +849,8 @@ typedef enum db_op {
     OP_YEAR, OP_MONTH, OP_DAY, OP_QUARTER, OP_DOY, OP_ISODOW, OP_DOW, OP_DECADE, OP_CENTURY, OP_MILLENNIUM,
     OP_WEEK, OP_ISOYEAR,
     OP_HOUR, OP_MINUTE, OP_SECOND, OP_MILLISECOND, OP_MICROSECOND, OP_EPOCH,
-    OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE. */
+    OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE, */
+    OP_TZ_SECONDS,                 /* and PostgreSQL's TIMEZONE, in seconds. */
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
     /* Oracle's ADD_MONTHS and MONTHS_BETWEEN; SQL Server's DATEDIFF, which
      * counts the unit's boundaries crossed (the unit in value). */
@@ -2020,6 +2021,7 @@ enum {
     DB_SETTING_HNSW_QUANTIZATION,
     DB_SETTING_GRAPH_ADJACENCY,
     DB_SETTING_NULL_ORDER,
+    DB_SETTING_TIMESTAMPTZ_MODEL,
     DB_SETTING_COUNT
 };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
@@ -3200,6 +3202,8 @@ int db_zone_text(const char *text, size_t size, int *zone);
 db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size_t offset, db_value_t *out);
 db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset);
 db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out);
+db_value_t db_zone_reading(db_t *db, const db_value_t *v);
+size_t db_format_reading(db_t *db, const db_value_t *v, char *out);
 size_t db_quote_ident(const char *s, size_t n, char *out);
 void db_interval_fields(const db_value_t *v, long *field);
 size_t db_quote_literal(const char *s, size_t n, char *out);
@@ -3495,7 +3499,7 @@ db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *
                            const db_value_t *inputs);
 db_status_t db_ordered_finish(db_stmt_t *s, db_value_t *state);
 void db_ordered_close(db_stmt_t *s, db_aggregate_t *agg);
-void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value);
+void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_value_t *value);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 db_status_t db_visible_start(db_stmt_t *s);
 db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);

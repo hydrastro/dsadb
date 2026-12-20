@@ -705,7 +705,9 @@ static db_status_t format_text(db_stmt_t *s, const db_instruction_t *ins, const 
                 text.size = type == 'L' ? 4 : 0;
                 size = text.size;
             } else {
-                text = format_form(value, buffer);
+                db_value_t shown;
+                shown = db_zone_reading(s->db, value);
+                text = format_form(&shown, buffer);
                 size = type == 's' ? text.size : type == 'I' ? db_quote_ident(text.data, text.size, NULL) :
                        db_quote_literal(text.data, text.size, NULL);
             }
@@ -788,7 +790,13 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
             for (i=op==OP_CONCAT_WS?1:0;i<ins->index;i++) {
                 if (args[i].type==DB_NULL) continue;
                 if (joined && op==OP_CONCAT_WS && !append(dst,&used,between)) goto too_large;
-                if (!append_form(dst,&used,&args[i], buffer)) goto too_large;
+                if (db_is_temporal(args[i].type)) {
+                    /* As a cast to text writes it (timestamptz_model). */
+                    db_text_t form;
+                    form.data = buffer;
+                    form.size = db_format_reading(s->db, &args[i], buffer);
+                    if (!append(dst,&used,form)) goto too_large;
+                } else if (!append_form(dst,&used,&args[i], buffer)) goto too_large;
                 joined=1;
             }
         } else if (op==OP_REPLACE) {

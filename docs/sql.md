@@ -3473,9 +3473,21 @@ the zone's rules. A local time in a gap or an overlap reads as
 PostgreSQL's does: the displacement before a spring-forward gap and the
 one after a fall-back overlap. Times of day use today's displacement.
 
-`at_time_zone` chooses what `AT TIME ZONE` means. `standard` (the default)
-is SQL's: the same instant shown in the zone, with a value without a zone
-read first in the session's. `postgresql` is PostgreSQL's:
+`timestamptz_model` chooses how a `TIMESTAMP WITH TIME ZONE` reads.
+`standard` (the library's default) is SQL's: in the displacement it was
+given, so EXTRACT, DATE_TRUNC, TO_CHAR and casts read its local datetime
+there and months move that local datetime. `postgresql` (a server's) is
+PostgreSQL's timestamptz: an instant, shown, cast to text (with `+01` for
+a whole hour), EXTRACTed (`TIMEZONE`, `TIMEZONE_HOUR` and
+`TIMEZONE_MINUTE` the session's displacement then), truncated, formatted
+and moved by months and whole days in the session's zone, a day being 23
+or 25 hours across its daylight saving change. A day-time interval keeps
+hours below 24 here, so `INTERVAL '24' HOUR` moves by a calendar day.
+
+`at_time_zone` chooses what `AT TIME ZONE` means. `standard` (the
+library's default) is SQL's: the same instant shown in the zone, with a
+value without a zone read first in the session's. `postgresql` (a
+server's) is PostgreSQL's:
 `timestamptz AT TIME ZONE z` is z's local `TIMESTAMP`, and `timestamp AT
 TIME ZONE z` (or a date) is the instant whose local time in z it is,
 shown in the session's zone. `AT TIME ZONE` chains left to right. A

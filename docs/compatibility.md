@@ -410,8 +410,18 @@ keeps, its own features included.
   descending, as in PostgreSQL (`default_null_order`; the library sorts
   them below, as SQLite does). Unnamed result columns take PostgreSQL's
   names (`?column?`, `count`, `coalesce`, `case`, a cast's column or
-  type), which ORDER BY, GROUP BY and DISTINCT ON can use, and a derived
-  table may repeat a name.
+  type, a typed literal's type: `date`, `timestamptz`, `text`), which
+  ORDER BY, GROUP BY and DISTINCT ON can use, and a derived table may
+  repeat a name.
+- Over the server, `timestamptz` reads as PostgreSQL's
+  (`timestamptz_model = postgresql`): an instant shown, cast to text
+  (`+01` for a whole hour), EXTRACTed, truncated, formatted and moved by
+  days and months in the session's zone, through its daylight saving; and
+  `AT TIME ZONE` is PostgreSQL's (`at_time_zone`), so `now() AT TIME ZONE
+  'UTC'` is a `timestamp`. The library keeps SQL's reading: a value's own
+  displacement. Typed literals take any of PostgreSQL's common types
+  (`TEXT 'x'`, `JSONB '{}'`, `BOOLEAN 'true'`, `NUMERIC '1.5'`), and
+  `date_part` is `double precision`.
 - Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
   channel [, 'payload']`, delivered at once outside a transaction block,
   at its COMMIT inside one and never after ROLLBACK; server-side cursors

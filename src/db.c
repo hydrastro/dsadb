@@ -7161,7 +7161,8 @@ static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
         }
     }
     for (n = 0; n < capacity && stmt->result_row < rs->count; n++, stmt->result_row++)
-        for (j = 0; j < rs->width; j++) db_store_vector_value(&stmt->vectors[j], n, &rs->rows[stmt->result_row][j]);
+        for (j = 0; j < rs->width; j++)
+            db_store_vector_value(stmt->db, &stmt->vectors[j], n, &rs->rows[stmt->result_row][j]);
     stmt->batch.columns = stmt->vectors;
     stmt->batch.column_count = rs->width;
     stmt->batch.row_count = n;
@@ -10605,7 +10606,7 @@ static db_status_t fetch_values(db_stmt_t *s)
         rc = db_eval_values_row(s, s->position, row);
         if (rc != DB_OK) return rc;
         for (i = 0; i < width; i++)
-            db_store_vector_value(&s->vectors[i], s->batch.row_count, row+i);
+            db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, row+i);
         s->position++;
         s->emitted++;
         s->batch.row_count++;
@@ -10625,8 +10626,8 @@ static db_status_t fetch_point(db_stmt_t *s)
         if (s->point_columns[i] == DB_NONE) {
             db_value_t id;
             id = db_row_id_value(db_slot(s->table, s->point_row)->id);
-            db_store_vector_value(&s->vectors[i], 0, &id);
-        } else db_store_vector_value(&s->vectors[i], 0, &row[s->point_columns[i]]);
+            db_store_vector_value(s->db, &s->vectors[i], 0, &id);
+        } else db_store_vector_value(s->db, &s->vectors[i], 0, &row[s->point_columns[i]]);
     }
     s->position=1;
     s->batch.row_count=1;
@@ -10642,7 +10643,7 @@ static db_status_t fetch_returned(db_stmt_t *s)
            s->returned_position < ds_vec_size(&s->returned)) {
         row = *(db_value_t **)ds_vec_at(&s->returned, s->returned_position++);
         for (i = 0; i < s->batch.column_count; i++)
-            db_store_vector_value(&s->vectors[i], s->batch.row_count, &row[i]);
+            db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, &row[i]);
         s->batch.row_count++;
     }
     return s->batch.row_count ? DB_ROW : DB_DONE;

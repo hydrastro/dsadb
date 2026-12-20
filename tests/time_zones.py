@@ -346,6 +346,50 @@ def mixed(rng, rounds):
     return checks
 
 
+def add_months(d, n):
+    """A local datetime n months on, its day kept within the month."""
+    import calendar
+    months = d.year * 12 + d.month - 1 + n
+    year, month = months // 12, months % 12 + 1
+    return d.replace(year=year, month=month, day=min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def readings(rng, rounds):
+    """timestamptz_model: standard reads a value WITH TIME ZONE in its own
+    displacement (DATE_TRUNC and months move its local datetime there);
+    postgresql in the session's (EXTRACT, DATE_TRUNC, TO_CHAR, casts to
+    text, with PostgreSQL's +HH), as Python's datetime does."""
+    db = dsadb.connect()
+    checks = 0
+    for _ in range(rounds):
+        instant = random_instant(rng).replace(microsecond=0)
+        if not 1960 <= instant.year <= 2090:
+            continue
+        own, session = random_zone(rng), random_zone(rng)
+        z = instant.astimezone(zone(own))
+        lit = "TIMESTAMP '%s'" % zoned_text(z)
+        n = rng.choice([-13, -1, 1, 2, 11, 25])
+        db.execute("SET timestamptz_model = standard")
+        db.execute("SET TIME ZONE INTERVAL '%s' HOUR TO MINUTE" % offset_text(session))
+        got = db.execute("SELECT DATE_TRUNC('day', {z}), DATE_TRUNC('hour', {z}), DATE_TRUNC('month', {z}), "
+                         "{z} + INTERVAL '{n}' MONTH, EXTRACT(HOUR FROM {z})".format(z=lit, n=n))[0]
+        want = (zoned_text(z.replace(hour=0, minute=0, second=0)), zoned_text(z.replace(minute=0, second=0)),
+                zoned_text(z.replace(day=1, hour=0, minute=0, second=0)), zoned_text(add_months(z, n)), z.hour)
+        assert got == want, ("standard", own, session, z, n, got, want)
+        db.execute("SET timestamptz_model = postgresql")
+        s = instant.astimezone(zone(session))
+        shown = local_text(s) + (offset_text(session)[:3] if session % 60 == 0 else offset_text(session))
+        got = db.execute("SELECT EXTRACT(HOUR FROM {z}), EXTRACT(TIMEZONE_HOUR FROM {z}), DATE_TRUNC('day', {z}), "
+                         "TO_CHAR({z}, 'YYYY-MM-DD HH24:MI:SS'), CAST({z} AS VARCHAR(40)), "
+                         "{z} + INTERVAL '{n}' MONTH".format(z=lit, n=n))[0]
+        want = (s.hour, int(session / 60), zoned_text(s.replace(hour=0, minute=0, second=0)),
+                s.strftime("%Y-%m-%d %H:%M:%S"), shown, zoned_text(add_months(s, n)))
+        assert got == want, ("postgresql", own, session, z, n, got, want)
+        checks += 2
+    db.close()
+    return checks
+
+
 def joins(rng, rounds):
     """Joins, subqueries and probes between TIMESTAMP, DATE and TIMESTAMP
     WITH TIME ZONE columns compare instants (the local values read in the
@@ -409,6 +453,7 @@ def main():
     checks += rules()
     checks += mixed(rng, rounds * 10)
     checks += joins(rng, rounds)
+    checks += readings(rng, rounds * 20)
     print("time zones: %d checks against Python's datetime over %d tables" % (checks, rounds))
 
 

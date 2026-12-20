@@ -170,7 +170,12 @@ static db_status_t format_datetime(db_stmt_t *s, const db_value_t *v, const db_t
     long value;
     memset(&o, 0, sizeof(o));
     o.s = s;
-    split(v, &p);
+    {
+        /* timestamptz in the session's zone, as timestamptz_model reads it. */
+        db_value_t shown;
+        shown = db_zone_reading(s->db, v);
+        split(&shown, &p);
+    }
     f = fmt->data;
     n = fmt->size;
     for (i = 0; i < n && !o.failed;) {

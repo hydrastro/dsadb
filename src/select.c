@@ -3924,8 +3924,15 @@ static db_status_t materialize(db_stmt_t *s)
     return DB_OK;
 }
 
-void db_store_vector_value(db_vector_t *vector, size_t pos, const db_value_t *value)
+/* A result value into its column's vector; a TIMESTAMP WITH TIME ZONE
+ * shown as timestamptz_model reads it (db NULL: as it is stored). */
+void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_value_t *value)
 {
+    db_value_t shown;
+    if (db && value->type == DB_TIMESTAMP_TZ && db->settings[DB_SETTING_TIMESTAMPTZ_MODEL]) {
+        shown = db_zone_reading(db, value);
+        value = &shown;
+    }
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
     if (vector->reals) {
         if (value->type != DB_NULL)
@@ -4014,7 +4021,7 @@ static db_status_t fetch_hybrid_groups(db_stmt_t *s)
                 status = db_hold_text(s->db, &value, 1, &s->batch_text);
                 if (status != DB_OK) return status;
             }
-            db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
+            db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, &value);
         }
         s->emitted++;
         s->batch.row_count++;
@@ -4049,7 +4056,7 @@ static db_status_t fetch_groups(db_stmt_t *s)
                 status = db_hold_text(s->db, &value, 1, &s->batch_text);
                 if (status != DB_OK) return status;
             }
-            db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
+            db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, &value);
         }
         s->emitted++;
         s->batch.row_count++;
@@ -4167,7 +4174,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                 continue;
             }
             for (i = 0; i < s->batch.column_count; i++)
-                db_store_vector_value(&s->vectors[i], s->batch.row_count, &row[i]);
+                db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, &row[i]);
         } else {
             status = source_next(s, &row);
             if (status == DB_DONE) break;
@@ -4220,7 +4227,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
                     status = db_hold_text(s->db, &value, 1, &s->batch_text);
                     if (status != DB_OK) return status;
                 }
-                db_store_vector_value(&s->vectors[i], s->batch.row_count, &value);
+                db_store_vector_value(s->db, &s->vectors[i], s->batch.row_count, &value);
             }
         }
         s->emitted++;
