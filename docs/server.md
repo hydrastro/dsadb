@@ -644,9 +644,25 @@ SELECT slot_name, active, confirmed_flush_lsn, wal_status FROM pg_replication_sl
   PostgreSQL gives each change its own. A tool that stops at an LSN, such
   as `pg_recvlogical --endpos`, stops at the first message of the commit
   it names: give it the next serial.
-- Updates and deletes send the old primary key ('K'). A table without one
-  sends its whole old row ('O', as replica identity FULL), where
-  PostgreSQL would refuse to publish the change.
+- `ALTER TABLE t REPLICA IDENTITY {DEFAULT | FULL | NOTHING | USING INDEX
+  name}` decides what an update or delete sends of the old row, as in
+  PostgreSQL:
+  - DEFAULT sends the primary key ('K'), on a delete, and on an update
+    only when the update changes the key.
+  - FULL sends the whole old row ('O').
+  - USING INDEX sends the columns of a unique index whose columns are NOT
+    NULL. The index is checked with PostgreSQL's errors: unknown,
+    nullable, not unique, partial or on an expression.
+  - NOTHING sends none, and a published table refuses updates and
+    deletes (55000), as PostgreSQL does.
+  - A table without a primary key under DEFAULT sends its whole old row,
+    where PostgreSQL would refuse to publish the change.
+- The setting shows in `pg_class.relreplident`,
+  `pg_index.indisreplident` and `pg_get_replica_identity_index`. It
+  follows a table's RENAME, and an index that is dropped leaves NOTHING.
+  Dumps write it back, and PostgreSQL's `pg_dump` reads it as its own.
+- A change is decoded when it is sent, normally right after its commit:
+  its table's columns and replica identity are read as they are then.
 - Values are in PostgreSQL's text: booleans as t and f, bytea as `\x` hex,
   arrays, its interval style, and zones as +HH.
 - A replication connection reports server_version 14. PostgreSQL 15 and

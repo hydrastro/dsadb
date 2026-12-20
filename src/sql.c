@@ -23846,6 +23846,22 @@ static void parse_statement(parser_t *pp)
             if (p.status == DB_OK && p.token == TK_COMMA)
                 p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start, "one partition at a time");
         } else if (row_security_follows(&p)) alter_row_security(&p);
+        else if (keyword(&p, "replica") && followed_by(&p, TK_END, "identity")) {
+            /* PostgreSQL's REPLICA IDENTITY: what pgoutput sends of the
+             * row an update or delete changes (logical.c). */
+            advance(&p);
+            advance(&p);
+            stmt->kind = ST_TABLE_STORAGE;
+            if (take_keyword(&p, "default")) stmt->cursor_flags = 'd';
+            else if (take_keyword(&p, "full")) stmt->cursor_flags = 'f';
+            else if (take_keyword(&p, "nothing")) stmt->cursor_flags = 'n';
+            else {
+                expect_keyword(&p, "using");
+                expect_keyword(&p, "index");
+                stmt->cursor_flags = 'i';
+                if (p.status == DB_OK) stmt->new_name = identifier(&p);
+            }
+        }
         else if ((keyword(&p, "set") || keyword(&p, "reset")) &&
                  (followed_by(&p, TK_LPAREN, NULL) || followed_by(&p, TK_END, "access"))) {
             /* SET (parameter = value, ...), RESET (parameter, ...), SET

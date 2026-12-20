@@ -242,9 +242,6 @@ privileges and policies and ranks exactly.
   commit once it holds the record rather than once it has applied it.
 - **The server on more than one core (S12).** One thread serves every
   connection today; it is fast for a single core, but it is one core.
-- **Replica identity settings.** `ALTER TABLE ... REPLICA IDENTITY`
-  (FULL, NOTHING, USING INDEX) is not read yet: a table's key decides
-  what `pgoutput` sends for its updates and deletes.
 - **Finer LSNs.** An LSN is a commit's serial, so the changes of one
   commit share it. Positions within a commit would let tools that resume
   or stop at a change's LSN do so exactly.

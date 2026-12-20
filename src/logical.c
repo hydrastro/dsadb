@@ -1316,6 +1316,340 @@ db_status_t db_slots(db_t *db, db_slot_fn fn, void *user)
     return run(db, "SELECT name, plugin, CAST(confirmed AS TEXT) FROM " SLOTS " ORDER BY name", NULL, 0, slot_row, &w);
 }
 
+/* ---- replica identity ------------------------------------------------------- */
+
+/* A table's REPLICA IDENTITY, as PostgreSQL's ALTER TABLE sets it: what
+ * pgoutput sends of the row an update or delete changes. DEFAULT (the
+ * usual) is the primary key, FULL the whole row, NOTHING none, USING
+ * INDEX a unique index's columns. A setting other than DEFAULT is a row of
+ * the hidden table ".replica_identity", keyed by the table's catalog key:
+ * journaled, logged and kept in snapshots, following RENAME and going
+ * with DROP. An index that goes leaves NOTHING, as in PostgreSQL. */
+
+#define IDENTITY_KEY ".replica_identity"
+#define IDENTITY "\".replica_identity\""
+
+static db_table_t *identity_table(db_t *db)
+{
+    const char *key;
+    db_table_t **found;
+    key = IDENTITY_KEY;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    return found ? *found : NULL;
+}
+
+static int cell_is(const db_value_t *v, const char *s)
+{
+    size_t n;
+    if (db_base_type(v->type) != DB_TEXT) return 0;
+    n = strlen(s);
+    return v->u.basic.text.size == n && !memcmp(v->u.basic.text.data, s, n);
+}
+
+/* The unique index or key named name on t: 1 with its columns, 0 when t
+ * has none of that name (*plain: an index of that name that is not
+ * unique). */
+static int unique_named(const db_table_t *t, const char *name, size_t *columns, size_t *count, int *plain)
+{
+    char primary[72];
+    size_t i, k;
+    *plain = 0;
+    if (t->primary != DB_NONE) {
+        db_primary_name(t, primary);
+        if (!strcmp(primary, name)) {
+            columns[0] = t->primary;
+            *count = 1;
+            return 1;
+        }
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->name || strcmp(db_bare_name(u->name), name)) continue;
+        if (u->overlaps) {
+            *plain = 1;
+            return 0;
+        }
+        for (k = 0; k < u->count; k++) columns[k] = u->columns[k];
+        *count = u->count;
+        return 1;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->indexes); i++)
+        if (!strcmp(db_bare_name((*(const db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i))->name), name))
+            *plain = 1;
+    return 0;
+}
+
+/* The primary key's columns. */
+static size_t primary_columns(const db_table_t *t, size_t *columns)
+{
+    size_t i, k;
+    if (t->primary != DB_NONE) {
+        columns[0] = t->primary;
+        return 1;
+    }
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        const db_unique_t *u;
+        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (!u->primary) continue;
+        for (k = 0; k < u->count; k++) columns[k] = u->columns[k];
+        return u->count;
+    }
+    return 0;
+}
+
+int db_replica_identity(db_t *db, const db_table_t *t, size_t *columns, size_t *count, char *index)
+{
+    db_table_t *h;
+    const db_row_slot_t *slots;
+    size_t i, n;
+    int plain;
+    *count = 0;
+    if (index) index[0] = '\0';
+    h = identity_table(db);
+    if (h && t && t->name) {
+        n = ds_vec_size(&h->rows);
+        slots = (const db_row_slot_t *)ds_vec_data(&h->rows);
+        /* A hidden table is never evicted (evict.c): its rows are resident. */
+        for (i = 0; i < n; i++) {
+            const db_value_t *row;
+            row = slots[i].stored;
+            if (!row || db_row_is_handle(row) || !cell_is(&row[0], t->name)) continue;
+            if (cell_is(&row[1], "f")) return 'f';
+            if (cell_is(&row[1], "i") && db_base_type(row[2].type) == DB_TEXT) {
+                char name[128];
+                sprintf(name, "%.*s", (int)(row[2].u.basic.text.size < 127 ? row[2].u.basic.text.size : 127),
+                        row[2].u.basic.text.data);
+                if (unique_named(t, name, columns, count, &plain)) {
+                    if (index) strcpy(index, name);
+                    return 'i';
+                }
+            }
+            /* NOTHING, or an index that is gone. */
+            *count = 0;
+            return 'n';
+        }
+    }
+    if (t) *count = primary_columns(t, columns);
+    return 'd';
+}
+
+/* Whether a publication covers the table: the hidden table's rows read
+ * directly (resident), as a statement's own check runs per execution. */
+static int published(db_t *db, const char *table)
+{
+    const char *key;
+    db_table_t **found;
+    const db_row_slot_t *slots;
+    size_t i, n, length;
+    key = ".publications";
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) return 0;
+    n = ds_vec_size(&(*found)->rows);
+    slots = (const db_row_slot_t *)ds_vec_data(&(*found)->rows);
+    length = strlen(table);
+    for (i = 0; i < n; i++) {
+        const db_value_t *row;
+        const char *p, *end, *comma;
+        row = slots[i].stored;
+        if (!row || db_row_is_handle(row)) continue;
+        if (row[1].type == DB_BOOLEAN && row[1].u.basic.integer) return 1;
+        if (db_base_type(row[2].type) != DB_TEXT) continue;
+        p = row[2].u.basic.text.data;
+        end = p + row[2].u.basic.text.size;
+        for (; p < end; p = comma + 1) {
+            comma = (const char *)memchr(p, ',', (size_t)(end - p));
+            if (!comma) comma = end;
+            if ((size_t)(comma - p) == length && !memcmp(p, table, length)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* A published table's update or delete when its identity is NOTHING:
+ * PostgreSQL refuses it, there being nothing to find the row by. */
+db_status_t db_replica_identity_check(db_t *db, const db_table_t *t, int deleting)
+{
+    size_t columns[DB_MAX_COLUMNS], count;
+    char message[200];
+    if (!identity_table(db) || db_replica_identity(db, t, columns, &count, NULL) != 'n' ||
+        !published(db, t->name))
+        return DB_OK;
+    sprintf(message, deleting ? "cannot delete from table \"%.63s\" because it does not have a replica identity "
+            "and publishes deletes" : "cannot update table \"%.63s\" because it does not have a replica identity "
+            "and publishes updates", db_bare_name(t->name));
+    return db_fail_state(db, "55000", DB_STATE, 0, message);
+}
+
+/* ALTER TABLE t REPLICA IDENTITY {DEFAULT | FULL | NOTHING | USING INDEX
+ * name}: s->cursor_flags the choice ('d', 'f', 'n', 'i'), s->new_name the
+ * index; the index checked as PostgreSQL checks it. */
+db_status_t db_replica_identity_set(db_stmt_t *s, db_table_t *t)
+{
+    db_t *db;
+    db_sql_text_t b;
+    db_status_t status;
+    size_t columns[DB_MAX_COLUMNS], count, k;
+    char message[300];
+    int plain;
+    db = s->db;
+    if (s->cursor_flags == 'i') {
+        const char *name;
+        name = s->new_name ? s->new_name : "";
+        if (!unique_named(t, name, columns, &count, &plain)) {
+            if (plain) sprintf(message, "cannot use non-unique index \"%.63s\" as replica identity", name);
+            else sprintf(message, "index \"%.63s\" for table \"%.63s\" does not exist", name, db_bare_name(t->name));
+            return db_fail_state(db, plain ? "42809" : "42704", plain ? DB_TYPE : DB_NOT_FOUND, 0, message);
+        }
+        for (k = 0; k < count; k++) {
+            const db_column_t *c;
+            c = (const db_column_t *)ds_vec_at(&t->columns, columns[k]);
+            if (db_hidden_column(c)) {
+                /* An expression's hidden column, or a WHERE's alone, a
+                 * BOOLEAN (exprindex.c). */
+                sprintf(message, "cannot use %s index \"%.63s\" as replica identity",
+                        c->type == DB_BOOLEAN ? "partial" : "expression", name);
+                return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, message);
+            }
+            if (!c->not_null && t->primary != columns[k]) {
+                sprintf(message, "index \"%.63s\" cannot be used as replica identity because column \"%.63s\" is "
+                        "nullable", name, c->name);
+                return db_fail_state(db, "42809", DB_TYPE, 0, message);
+            }
+        }
+    }
+    if (!identity_table(db)) {
+        if (s->cursor_flags == 'd') return DB_OK;
+        status = db_sql_run(db, "CREATE TABLE " IDENTITY " (object VARCHAR(127) PRIMARY KEY, mode VARCHAR(1) NOT NULL, "
+                            "index_name VARCHAR(127))", 1, NULL, NULL);
+        if (status != DB_OK) return status;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "DELETE FROM " IDENTITY " WHERE object = ");
+    db_sql_quoted(&b, t->name, '\'');
+    status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    if (status == DB_OK && s->cursor_flags != 'd') {
+        char mode[2];
+        mode[0] = (char)s->cursor_flags;
+        mode[1] = '\0';
+        b.size = 0;
+        db_sql_put(&b, "INSERT INTO " IDENTITY " VALUES (");
+        db_sql_quoted(&b, t->name, '\'');
+        db_sql_put(&b, ", ");
+        db_sql_quoted(&b, mode, '\'');
+        db_sql_put(&b, ", ");
+        if (s->cursor_flags == 'i') db_sql_quoted(&b, s->new_name, '\'');
+        else db_sql_put(&b, "NULL");
+        db_sql_put(&b, ")");
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    }
+    db_free(db, b.data);
+    return status;
+}
+
+int db_replica_identity_need(db_stmt_t *s)
+{
+    if (s->db->internal_auth || !identity_table(s->db)) return 0;
+    switch (s->kind) {
+    case ST_DROP: case ST_DROP_LIST: case ST_RENAME_TABLE: case ST_DROP_INDEX: case ST_DROP_CONSTRAINT:
+    case ST_DROP_COLUMN: case ST_ALTER_INDEX: case ST_ALTER_COLUMN:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+typedef struct identity_rows {
+    db_t *db;
+    ds_vec_t gone, nothing;         /* Tables gone; tables whose index is gone. */
+} identity_rows_t;
+
+static db_status_t identity_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    identity_rows_t *w;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    size_t columns[DB_MAX_COLUMNS], count;
+    int plain;
+    w = (identity_rows_t *)user;
+    name = db_copy(db, b->columns[0].texts[r].data, b->columns[0].texts[r].size);
+    if (!name) return db_alloc_error(db);
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) {
+        if (ds_vec_push(&w->gone, &name) != DS_OK) {
+            db_free(db, name);
+            return db_alloc_error(db);
+        }
+        return DB_OK;
+    }
+    if (b->columns[2].valid[r]) {
+        char index[128];
+        sprintf(index, "%.*s", (int)(b->columns[2].texts[r].size < 127 ? b->columns[2].texts[r].size : 127),
+                b->columns[2].texts[r].data);
+        if (!unique_named(*found, index, columns, &count, &plain) && ds_vec_push(&w->nothing, &name) == DS_OK)
+            return DB_OK;
+    }
+    db_free(db, name);
+    return DB_OK;
+}
+
+/* After a statement that may move or drop a table or an index: a renamed
+ * table's setting follows it, a renamed index's name follows, and a
+ * dropped table's goes; an identity whose index is gone becomes NOTHING. */
+db_status_t db_replica_identity_follow(db_stmt_t *s)
+{
+    db_t *db;
+    db_sql_text_t b;
+    db_status_t status;
+    identity_rows_t w;
+    size_t i;
+    db = s->db;
+    if (!identity_table(db)) return DB_OK;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    status = DB_OK;
+    if (s->kind == ST_RENAME_TABLE && s->table_name && s->new_name) {
+        db_sql_put(&b, "UPDATE " IDENTITY " SET object = ");
+        db_sql_quoted(&b, s->new_name, '\'');
+        db_sql_put(&b, " WHERE object = ");
+        db_sql_quoted(&b, s->table_name, '\'');
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    } else if (s->kind == ST_ALTER_INDEX && s->constraint_name && s->new_name) {
+        db_sql_put(&b, "UPDATE " IDENTITY " SET index_name = ");
+        db_sql_quoted(&b, s->new_name, '\'');
+        db_sql_put(&b, " WHERE index_name = ");
+        db_sql_quoted(&b, s->constraint_name, '\'');
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    }
+    memset(&w, 0, sizeof(w));
+    w.db = db;
+    ds_vec_init(&w.gone, sizeof(char *), &db->context);
+    ds_vec_init(&w.nothing, sizeof(char *), &db->context);
+    if (status == DB_OK)
+        status = db_sql_run(db, "SELECT object, mode, index_name FROM " IDENTITY, 1, identity_row, &w);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&w.gone); i++) {
+        b.size = 0;
+        db_sql_put(&b, "DELETE FROM " IDENTITY " WHERE object = ");
+        db_sql_quoted(&b, *(char **)ds_vec_at(&w.gone, i), '\'');
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    }
+    for (i = 0; status == DB_OK && i < ds_vec_size(&w.nothing); i++) {
+        b.size = 0;
+        db_sql_put(&b, "UPDATE " IDENTITY " SET mode = 'n', index_name = NULL WHERE object = ");
+        db_sql_quoted(&b, *(char **)ds_vec_at(&w.nothing, i), '\'');
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    }
+    for (i = 0; i < ds_vec_size(&w.gone); i++) db_free(db, *(char **)ds_vec_at(&w.gone, i));
+    for (i = 0; i < ds_vec_size(&w.nothing); i++) db_free(db, *(char **)ds_vec_at(&w.nothing, i));
+    ds_vec_destroy(&w.gone);
+    ds_vec_destroy(&w.nothing);
+    db_free(db, b.data);
+    return status;
+}
+
 /* ---- PostgreSQL's pgoutput ---------------------------------------------------------- */
 
 /* Big-endian, as the protocol has them. */
@@ -1392,7 +1726,7 @@ typedef struct sent_relation {
     const db_table_t *table;
     sent_column_t columns[DB_MAX_COLUMNS];
     size_t count;
-    int full;                      /* No primary key: whole rows identify. */
+    int identity;                  /* Its replica identity: 'd' a key, 'i' an index's, 'f' whole rows, 'n' none. */
     long oid;
 } sent_relation_t;
 
@@ -1401,30 +1735,6 @@ static int generated_column(const db_table_t *t, size_t column)
     size_t i;
     for (i = 0; i < ds_vec_size((ds_vec_t *)&t->generated); i++)
         if (((const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i))->column == column) return 1;
-    return 0;
-}
-
-static int key_column(const db_table_t *t, size_t column)
-{
-    size_t i, k;
-    if (t->primary != DB_NONE) return column == t->primary;
-    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
-        const db_unique_t *u;
-        u = *(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (!u->primary) continue;
-        for (k = 0; k < u->count; k++)
-            if (u->columns[k] == column) return 1;
-        return 0;
-    }
-    return 0;
-}
-
-static int has_key(const db_table_t *t)
-{
-    size_t i;
-    if (t->primary != DB_NONE) return 1;
-    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++)
-        if ((*(const db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i))->primary) return 1;
     return 0;
 }
 
@@ -1437,11 +1747,15 @@ static int relation_of(db_t *db, const char *table, const char **names, const si
     db_table_t **found;
     const char *lookup;
     size_t i, j;
+    size_t key[DB_MAX_COLUMNS], keys, k;
     lookup = table;
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &lookup);
     if (!found) return 0;
     r->table = *found;
-    r->full = !has_key(r->table);
+    r->identity = db_replica_identity(db, r->table, key, &keys, NULL);
+    /* DEFAULT without a key: whole rows, where PostgreSQL would refuse
+     * to publish the change. */
+    if (r->identity == 'd' && !keys) r->identity = 'f';
     r->oid = db_pg_table_oid(db, r->table);
     r->count = 0;
     for (j = 0; j < ds_vec_size((ds_vec_t *)&r->table->columns); j++) {
@@ -1453,7 +1767,9 @@ static int relation_of(db_t *db, const char *table, const char **names, const si
         if (i == columns) continue;
         r->columns[r->count].record = i;
         r->columns[r->count].table = j;
-        r->columns[r->count].key = r->full || key_column(r->table, j);
+        r->columns[r->count].key = r->identity == 'f';
+        for (k = 0; k < keys && r->identity != 'n'; k++)
+            if (key[k] == j) r->columns[r->count].key = 1;
         r->count++;
     }
     return 1;
@@ -1473,7 +1789,7 @@ static void relation_message(buf_t *b, const sent_relation_t *r)
         name = dot + 1;
     } else net_string(b, "public", 6);
     net_string(b, name, strlen(name));
-    put8(b, r->full ? 'f' : 'd');
+    put8(b, r->identity);
     net16(b, (unsigned long)r->count);
     for (i = 0; i < r->count; i++) {
         const db_column_t *col;
@@ -1542,6 +1858,26 @@ static void tuple(buf_t *b, const sent_relation_t *r, const value_ref_t *row, in
         put8(b, 't');
         tuple_value(b, col->type, v->text, v->size);
     }
+}
+
+/* Whether an update or delete sends its old values: a delete always; an
+ * update with FULL, or with a key one of whose columns it changes, as
+ * PostgreSQL's WAL has the old key only then; NOTHING's never. */
+static int old_values(const sent_relation_t *r, int kind, const value_ref_t *before, const value_ref_t *after)
+{
+    size_t i;
+    if (kind == 'D') return 1;
+    if (r->identity == 'f') return 1;
+    if (r->identity == 'n') return 0;
+    for (i = 0; i < r->count; i++) {
+        const value_ref_t *a, *b;
+        if (!r->columns[i].key) continue;
+        a = &before[r->columns[i].record];
+        b = &after[r->columns[i].record];
+        if (a->null != b->null || (!a->null && (a->size != b->size || memcmp(a->text, b->text, a->size))))
+            return 1;
+    }
+    return 0;
 }
 
 static int publications_have(db_t *db, const char *list, const char *table, size_t n, db_status_t *status)
@@ -1643,10 +1979,13 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
             at = message_start(&b);
             put8(&b, kind);
             net32(&b, (unsigned long)relation->oid & 0xFFFFFFFFUL);
-            if (kind != 'I') {
-                /* The old row: its key, or the whole of it without one. */
-                put8(&b, relation->full ? 'O' : 'K');
-                tuple(&b, relation, before, !relation->full);
+            if (kind != 'I' && old_values(relation, kind, before, after)) {
+                /* The old row: its key, or the whole of it (FULL; and
+                 * NOTHING's delete, which PostgreSQL would refuse). */
+                int whole;
+                whole = relation->identity == 'f' || relation->identity == 'n';
+                put8(&b, whole ? 'O' : 'K');
+                tuple(&b, relation, before, !whole);
             }
             if (kind != 'D') {
                 put8(&b, 'N');

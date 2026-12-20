@@ -3069,6 +3069,12 @@ static db_status_t check_execution(db_stmt_t *stmt)
     /* CALL itself writes nothing; what it runs is checked in turn. */
     if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0)
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
+    /* A published table whose replica identity is NOTHING takes no update
+     * or delete, as in PostgreSQL (logical.c). */
+    if (stmt->db->logical_publications && (stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && stmt->table) {
+        status = db_replica_identity_check(stmt->db, stmt->table, stmt->kind == ST_DELETE);
+        if (status != DB_OK) return status;
+    }
     return check_binding_types(stmt);
 }
 

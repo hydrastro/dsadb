@@ -1022,6 +1022,29 @@ static void triggers_and_assertions(dump_t *d)
     }
 }
 
+/* REPLICA IDENTITY other than DEFAULT (logical.c), after the indexes. */
+static void replica_identities(dump_t *d)
+{
+    rows_t rows;
+    size_t i;
+    select_rows(d, ".replica_identity", "SELECT object, mode, index_name FROM \".replica_identity\" ORDER BY object",
+                &rows);
+    for (i = 0; d->status == DB_OK && i < rows.count; i++) {
+        const char *mode;
+        mode = CELL(rows, i, 1);
+        put(d, "ALTER TABLE ");
+        put_key(d, CELL(rows, i, 0));
+        put(d, " REPLICA IDENTITY ");
+        if (mode && !strcmp(mode, "f")) put(d, "FULL");
+        else if (mode && !strcmp(mode, "i") && CELL(rows, i, 2)) {
+            put(d, "USING INDEX ");
+            put_name(d, CELL(rows, i, 2));
+        } else put(d, "NOTHING");
+        put(d, ";\n");
+    }
+    rows_free(d->db, &rows);
+}
+
 static void row_security(dump_t *d)
 {
     rows_t rows;
@@ -1238,6 +1261,7 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     if (d.status == DB_OK) owned_sequences(&d);
     if (d.status == DB_OK) triggers_and_assertions(&d);
     if (d.status == DB_OK) row_security(&d);
+    if (d.status == DB_OK) replica_identities(&d);
     if (d.status == DB_OK) privileges(&d);
     if (d.status == DB_OK) comments(&d);
     release(&d);

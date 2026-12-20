@@ -4483,6 +4483,15 @@ db_status_t db_retention_settled(db_t *db);
 db_status_t db_retention_sync(db_t *db);
 void db_retention_prune(db_t *db, unsigned long serial);
 void db_retention_close(db_t *db, int remove);
+/* A table's REPLICA IDENTITY (logical.c): 'd' its primary key, 'f' whole
+ * rows, 'n' nothing, 'i' a unique index's columns (its name into index,
+ * 128 bytes, when given); the key's columns into columns, *count their
+ * number. */
+int db_replica_identity(db_t *db, const db_table_t *t, size_t *columns, size_t *count, char *index);
+db_status_t db_replica_identity_set(db_stmt_t *s, db_table_t *t);
+db_status_t db_replica_identity_check(db_t *db, const db_table_t *t, int deleting);
+int db_replica_identity_need(db_stmt_t *s);
+db_status_t db_replica_identity_follow(db_stmt_t *s);
 /* db_recover_with_key's: up to a time (UTC seconds and microseconds) or a
  * serial; pass, when given, opens files sealed under another store's keys
  * (with their key file in the archive). */

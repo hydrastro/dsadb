@@ -531,6 +531,78 @@ def bytea_text(dsadb):
     db.close()
 
 
+def replica_identity(dsadb, cli, work):
+    """ALTER TABLE ... REPLICA IDENTITY as PostgreSQL has it, in pg_dump's
+    spelling too: DEFAULT, FULL, NOTHING and USING INDEX, the index checked
+    with PostgreSQL's errors; pg_class.relreplident, pg_index.indisreplident
+    and pg_get_replica_identity_index; a published table whose identity is
+    NOTHING refusing updates and deletes (55000); a renamed table keeping
+    its setting, a dropped index leaving NOTHING, and dumps writing it back."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE ri (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, c INTEGER NOT NULL)", [])
+    for sql in ("CREATE UNIQUE INDEX ri_a ON ri (a)", "CREATE UNIQUE INDEX ri_b ON ri (b)", "CREATE INDEX ri_c ON ri (c)",
+                "CREATE UNIQUE INDEX ri_part ON ri (c) WHERE c > 0",
+                "CREATE UNIQUE INDEX ri_low ON ri (lower(CAST(a AS TEXT)))",
+                "CREATE TABLE plain (x INTEGER, y TEXT)", "CREATE TABLE other (z INTEGER NOT NULL)",
+                "CREATE UNIQUE INDEX other_z ON other (z)"):
+        case(db, sql, [])
+    for name, message in (("nope", 'index "nope" for table "ri" does not exist'),
+                          ("ri_b", 'index "ri_b" cannot be used as replica identity because column "b" is nullable'),
+                          ("ri_c", 'cannot use non-unique index "ri_c" as replica identity'),
+                          ("ri_part", 'cannot use partial index "ri_part" as replica identity'),
+                          ("ri_low", 'cannot use expression index "ri_low" as replica identity'),
+                          ("other_z", 'index "other_z" for table "ri" does not exist')):
+        case(db, "ALTER TABLE ri REPLICA IDENTITY USING INDEX " + name, message)
+    case(db, "ALTER TABLE ONLY public.ri REPLICA IDENTITY USING INDEX ri_a", [])
+    case(db, "ALTER TABLE ONLY public.plain REPLICA IDENTITY FULL", [])
+    case(db, "ALTER TABLE other REPLICA IDENTITY NOTHING", [])
+    catalog = ("SELECT c.relname, c.relreplident, (SELECT ic.relname FROM pg_index i JOIN pg_class ic "
+               "ON ic.oid = i.indexrelid WHERE i.indrelid = c.oid AND i.indisreplident) FROM pg_class c "
+               "WHERE c.relname IN ('ri', 'plain', 'other', 'ri2') ORDER BY 1")
+    case(db, catalog, [("other", "n", None), ("plain", "f", None), ("ri", "i", "ri_a")])
+    case(db, "SELECT pg_get_replica_identity_index('ri'::regclass)::regclass, "
+             "pg_get_replica_identity_index('plain'::regclass)", [("ri_a", None)])
+    case(db, "SELECT relreplident FROM pg_class WHERE relname = 'ri_a'", [("n",)])
+    case(db, "CREATE PUBLICATION ripub FOR TABLE other, plain", [])
+    case(db, "INSERT INTO other VALUES (1), (2)", [])
+    case(db, "UPDATE other SET z = 3 WHERE z = 1",
+         'cannot update table "other" because it does not have a replica identity and publishes updates')
+    case(db, "DELETE FROM other WHERE z = 1",
+         'cannot delete from table "other" because it does not have a replica identity and publishes deletes')
+    case(db, "INSERT INTO plain VALUES (1, 'one')", [])
+    case(db, "UPDATE plain SET y = 'uno'", [])
+    case(db, "DROP PUBLICATION ripub", [])
+    case(db, "DELETE FROM other WHERE z = 1", [])
+    case(db, "ALTER TABLE ri RENAME TO ri2", [])
+    case(db, catalog, [("other", "n", None), ("plain", "f", None), ("ri2", "i", "ri_a")])
+    case(db, "DROP INDEX ri_a", [])
+    case(db, catalog, [("other", "n", None), ("plain", "f", None), ("ri2", "n", None)])
+    case(db, "ALTER TABLE ri2 REPLICA IDENTITY DEFAULT", [])
+    case(db, "SELECT pg_get_replica_identity_index('ri2'::regclass)::regclass", [("pk_ri2",)])
+    case(db, "DROP TABLE plain", [])
+    case(db, catalog, [("other", "n", None), ("ri2", "d", None)])
+    db.close()
+    # A store's dump writes them back.
+    store, copy = os.path.join(work, "ri"), os.path.join(work, "ri-copy")
+    run_cli = lambda *args: subprocess.run([cli] + list(args), capture_output=True, text=True, timeout=120)
+    made = run_cli(store, "-c", "CREATE TABLE k (id INTEGER PRIMARY KEY, w INTEGER NOT NULL)",
+                   "-c", "CREATE UNIQUE INDEX k_w ON k (w)", "-c", "CREATE TABLE f (a INTEGER)",
+                   "-c", "ALTER TABLE k REPLICA IDENTITY USING INDEX k_w", "-c", "ALTER TABLE f REPLICA IDENTITY FULL")
+    check(made.returncode, 0, made.stderr)
+    dumped = run_cli(store, "--dump")
+    check(dumped.returncode, 0, dumped.stderr)
+    check([line for line in dumped.stdout.splitlines() if "REPLICA IDENTITY" in line],
+          ['ALTER TABLE "f" REPLICA IDENTITY FULL;', 'ALTER TABLE "k" REPLICA IDENTITY USING INDEX "k_w";'], "dumped")
+    script = os.path.join(work, "ri.sql")
+    with open(script, "w") as f:
+        f.write(dumped.stdout)
+    loaded = run_cli(copy, "-f", script)
+    check(loaded.returncode, 0, loaded.stderr)
+    shown = run_cli(copy, "-c", "SELECT relname, relreplident FROM pg_class WHERE relname IN ('k', 'f') ORDER BY 1")
+    check(shown.stdout.split(), ["relname", "|", "relreplident", "---------+--------------", "f", "|", "f", "k",
+                                 "|", "i", "(2", "rows)"], "restored")
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -541,6 +613,7 @@ def main():
         persistence(dsadb, work)
         expression_defaults(dsadb)
         bytea_text(dsadb)
+        replica_identity(dsadb, cli, work)
         ownership(dsadb)
         identities(dsadb)
         sample(dsadb, cli, work)

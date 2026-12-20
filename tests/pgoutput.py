@@ -803,6 +803,79 @@ def protocol(program, seed):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def replica_identities(program):
+    """What pgoutput sends of an updated or deleted row under each REPLICA
+    IDENTITY, as PostgreSQL sends it: DEFAULT's key ('K') only when a key
+    column changes and on delete; FULL's whole old row ('O'); USING
+    INDEX's index columns, the Relation flagging them; NOTHING's none, a
+    published table refusing updates and deletes."""
+    root = tempfile.mkdtemp(prefix="dsadb-identity-")
+    server = Server(program, os.path.join(root, "db"))
+    try:
+        w = Connection(server.port, replication=False)
+        for sql in ("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT, w INTEGER NOT NULL)", "CREATE UNIQUE INDEX k_w ON k (w)",
+                    "CREATE PUBLICATION p FOR TABLE k", "INSERT INTO k VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)"):
+            w.query(sql)
+        r = Connection(server.port)
+        r.query("CREATE_REPLICATION_SLOT s LOGICAL pgoutput")
+        r.start("s")
+
+        def messages(statements):
+            """The changes' messages (Relation: its identity and flagged
+            columns), the statements run one by one with the stream open."""
+            for sql in statements:
+                w.query(sql)
+            w.query("INSERT INTO k VALUES (%d, 'marker', %d)" % (900 + len(seen), 900 + len(seen)))
+            got = []
+            while True:
+                kind, body = r.message(timeout=30)
+                if body[:1] != b"w":
+                    continue
+                m = decode(body[25:])
+                if m[0] == "R":
+                    got.append(("R", m[4], [c[1] for c in m[5] if c[0] & 1]))
+                elif m[0] in "UDI":
+                    if m[0] == "I" and m[2][0][1][1] == "marker":
+                        got.pop()
+                        seen.append(1)
+                        return got
+                    got.append((m[0],) + tuple(m[2]))
+        seen = []
+        check(messages(["UPDATE k SET v = 'A' WHERE id = 1", "UPDATE k SET id = 11 WHERE id = 1",
+                        "DELETE FROM k WHERE id = 11"]),
+              [("R", "d", ["id"]), ("U", ("N", ("1", "A", "10"))),
+               ("R", "d", ["id"]), ("U", ("K", ("1", None, None)), ("N", ("11", "A", "10"))),
+               ("R", "d", ["id"]), ("D", ("K", ("11", None, None)))], "DEFAULT")
+        w.query("ALTER TABLE k REPLICA IDENTITY FULL")
+        check(messages(["UPDATE k SET v = 'B' WHERE id = 2", "DELETE FROM k WHERE id = 2"]),
+              [("R", "f", ["id", "v", "w"]), ("U", ("O", ("2", "b", "20")), ("N", ("2", "B", "20"))),
+               ("R", "f", ["id", "v", "w"]), ("D", ("O", ("2", "B", "20")))], "FULL")
+        w.query("ALTER TABLE k REPLICA IDENTITY USING INDEX k_w")
+        check(messages(["UPDATE k SET v = 'C' WHERE id = 3", "UPDATE k SET w = 31 WHERE id = 3",
+                        "DELETE FROM k WHERE id = 3"]),
+              [("R", "i", ["w"]), ("U", ("N", ("3", "C", "30"))),
+               ("R", "i", ["w"]), ("U", ("K", (None, None, "30")), ("N", ("3", "C", "31"))),
+               ("R", "i", ["w"]), ("D", ("K", (None, None, "31")))], "USING INDEX")
+        w.query("ALTER TABLE k REPLICA IDENTITY NOTHING")
+        for sql, state in (("UPDATE k SET v = 'D' WHERE id = 900", "55000"), ("DELETE FROM k WHERE id = 900", "55000")):
+            try:
+                w.query(sql)
+                check(sql, "refused", "NOTHING")
+            except Failed as e:
+                check(e.sqlstate, state, sql)
+        check(messages(["INSERT INTO k VALUES (4, 'd', 40)"]), [("R", "n", []), ("I", ("N", ("4", "d", "40")))],
+              "NOTHING")
+        r.close()
+        w.close()
+        server.stop()
+    except BaseException:
+        if server.process.poll() is None:
+            server.kill()
+        raise
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def postgres_bin():
     if os.geteuid() == 0:
         return None
@@ -913,6 +986,7 @@ def main():
     program = os.path.abspath(sys.argv[1])
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     protocol(program, seed)
+    replica_identities(program)
     with_postgres(program, seed)
     print("pgoutput: %d checks passed" % CHECKS[0])
 

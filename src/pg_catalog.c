@@ -323,6 +323,15 @@ static int relation_next(db_t *db, walk_t *w, relation_t *r)
     }
 }
 
+/* An index REPLICA IDENTITY USING INDEX names (pg_index.indisreplident). */
+static int identity_index(db_t *db, const relation_t *r)
+{
+    size_t key[DB_MAX_COLUMNS], keys;
+    char index[128];
+    if (r->kind != 'i' || !r->index_name || db_replica_identity(db, r->table, key, &keys, index) != 'i') return 0;
+    return !strcmp(db_bare_name(r->index_name), index);
+}
+
 static int relation_by_oid(db_t *db, long oid, relation_t *r)
 {
     walk_t w;
@@ -1203,7 +1212,15 @@ static db_status_t class_rows(db_t *db, db_table_t *view)
         v[19] = v[20] = v[21] = v[22] = v[23] = boolean(0);
         if (r.kind == 'r') v[20] = boolean(referential(db, t));
         v[24] = boolean(1);
-        v[25] = text("d");
+        /* relreplident: a table's replica identity, a materialized view's
+         * DEFAULT, the rest's NOTHING, as PostgreSQL has them. */
+        if (r.kind == 'r' || r.kind == 'p') {
+            size_t key[DB_MAX_COLUMNS], keys;
+            static const char *const modes[] = {"d", "f", "n", "i"};
+            int mode;
+            mode = db_replica_identity(db, t, key, &keys, NULL);
+            v[25] = text(modes[mode == 'f' ? 1 : mode == 'n' ? 2 : mode == 'i' ? 3 : 0]);
+        } else v[25] = text(r.kind == 'm' ? "d" : "n");
         v[26] = boolean(0);
         v[27] = v[28] = v[29] = integer(0);
         status = db_info_append(db, view, v);
@@ -1376,7 +1393,8 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         v[8] = boolean(1);
         v[9] = boolean(0);
         v[10] = v[12] = v[13] = boolean(1);
-        v[11] = v[14] = boolean(0);
+        v[11] = boolean(0);
+        v[14] = boolean(identity_index(db, &r));
         key[0] = '\0';
         for (i = 0; i < r.count; i++) sprintf(key + strlen(key), i ? " %ld" : "%ld", attnum(r.table, r.columns[i]));
         v[15] = text(key);
@@ -3037,14 +3055,20 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         index_definition(db, &r, buffer);
         return text_result(s, buffer, out);
     case PGF_REPLICA_IDENTITY_INDEX: {
-        /* The primary key's index: what identifies a replicated row. */
+        /* What identifies a replicated row: the index REPLICA IDENTITY
+         * USING INDEX names, or with DEFAULT the primary key's. */
         walk_t w;
+        size_t key[DB_MAX_COLUMNS], keys;
+        int mode;
         memset(&w, 0, sizeof(w));
-        while (relation_next(db, &w, &r))
-            if (r.kind == 'i' && r.primary && r.table_oid == oid) {
+        while (relation_next(db, &w, &r)) {
+            if (r.kind != 'i' || r.table_oid != oid) continue;
+            mode = db_replica_identity(db, r.table, key, &keys, NULL);
+            if ((mode == 'd' && r.primary) || (mode == 'i' && identity_index(db, &r))) {
                 *out = integer(r.oid);
                 return DB_OK;
             }
+        }
         return DB_OK;
     }
     case PGF_GET_CONSTRAINTDEF:
