@@ -42,8 +42,14 @@ evaluate their operands eagerly. GREATEST and LEAST ignore NULL operands
 and return NULL if all are NULL. LIKE uses binary, case-sensitive matching.
 An underscore matches one byte and a percent matches any byte sequence.
 ESCAPE takes a single byte. The trim functions remove ASCII spaces. Only an explicit ORDER BY guarantees ordering.
-Include a unique tie-breaker when paginating. Ordering defaults to NULLs first
-for ascending keys and NULLs last for descending keys. LIMIT and OFFSET apply
+Include a unique tie-breaker when paginating. A key without `NULLS FIRST` or
+`NULLS LAST` places NULLs as `default_null_order` says: the library sorts
+them below every value, first ascending and last descending, as SQLite,
+MySQL and SQL Server do (`nulls_first_on_asc_last_on_desc`); a server sorts
+them above every value, last ascending and first descending, as PostgreSQL
+and Oracle do (`nulls_last_on_asc_first_on_desc`); `nulls_first` and
+`nulls_last` ignore the direction. The setting takes DuckDB's names and
+governs ORDER BY, window orderings and ordered aggregates. LIMIT and OFFSET apply
 after grouping, HAVING, DISTINCT and ordering. FETCH accepts nonnegative
 integer counts and defaults to one row. Parameters for LIMIT, OFFSET and
 FETCH are checked on each execution and must be nonnegative INTEGERs. WITH TIES requires ORDER BY and

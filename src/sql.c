@@ -3207,6 +3207,16 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
 }
 
 /* PARTITION BY and window ORDER BY lists. */
+/* NULLS FIRST unless written: the session's default_null_order decides,
+ * and changing it prepares the statement again. */
+static int nulls_first(parser_t *p, int descending)
+{
+    long order;
+    p->stmt->db->resolved_names++;
+    order = p->stmt->db->settings[DB_SETTING_NULL_ORDER];
+    return order == DB_NULLS_FIRST ? 1 : order == DB_NULLS_LAST ? 0 : order == DB_NULLS_HIGH ? descending : !descending;
+}
+
 static db_window_key_t *window_keys(parser_t *p, int ordered)
 {
     db_window_key_t *head, **tail, *key;
@@ -3224,11 +3234,10 @@ static db_window_key_t *window_keys(parser_t *p, int ordered)
         if (ordered) {
             key->descending = take_keyword(p, "desc");
             if (!key->descending) take_keyword(p, "asc");
-            key->nulls_first = !key->descending;
             if (take_keyword(p, "nulls")) {
                 key->nulls_first = take_keyword(p, "first");
                 if (!key->nulls_first) expect_keyword(p, "last");
-            }
+            } else key->nulls_first = nulls_first(p, key->descending);
         } else key->nulls_first = 1;
         *tail = key;
         tail = &key->next;
@@ -15217,11 +15226,10 @@ static void match_clause(parser_t *p, db_derived_t *d)
             key->column = (size_t)column_index;
             key->descending = take_keyword(p, "desc");
             if (!key->descending) take_keyword(p, "asc");
-            key->nulls_first = !key->descending;
             if (take_keyword(p, "nulls")) {
                 key->nulls_first = take_keyword(p, "first");
                 if (!key->nulls_first) expect_keyword(p, "last");
-            }
+            } else key->nulls_first = nulls_first(p, key->descending);
             if (p->token != TK_COMMA || m->order_count == DB_MAX_COLUMNS) break;
             advance(p);
         }
@@ -16816,11 +16824,10 @@ static void order_clause(parser_t *p)
         }
         key.descending = take_keyword(p, "desc");
         if (!key.descending) take_keyword(p, "asc");
-        key.nulls_first = !key.descending;
         if (take_keyword(p, "nulls")) {
             key.nulls_first = take_keyword(p, "first");
             if (!key.nulls_first) expect_keyword(p, "last");
-        }
+        } else key.nulls_first = nulls_first(p, key.descending);
         if (ds_vec_size(&p->stmt->order) == DB_MAX_COLUMNS) {
             parse_fail(p, DB_LIMIT, "too many ordering expressions"); return;
         }

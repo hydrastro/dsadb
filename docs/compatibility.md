@@ -378,6 +378,12 @@ keeps, its own features included.
   outside a transaction block completes with PostgreSQL's warning
   (25P01, "there is no transaction in progress"); with `AND CHAIN` it is
   an error, as in PostgreSQL. The library itself refuses both.
+- Over the server, NULLs sort above every value, last ascending and first
+  descending, as in PostgreSQL (`default_null_order`; the library sorts
+  them below, as SQLite does). Unnamed result columns take PostgreSQL's
+  names (`?column?`, `count`, `coalesce`, `case`, a cast's column or
+  type), which ORDER BY, GROUP BY and DISTINCT ON can use, and a derived
+  table may repeat a name.
 - Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
   channel [, 'payload']`, delivered at once outside a transaction block,
   at its COMMIT inside one and never after ROLLBACK; server-side cursors

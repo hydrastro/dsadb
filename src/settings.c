@@ -94,6 +94,9 @@
 #define DSADB_DEFAULT_HNSW_QUANTIZATION 0
 #endif
 /* Incremental views kept by each statement, or once at COMMIT. */
+#ifndef DSADB_DEFAULT_NULL_ORDER
+#define DSADB_DEFAULT_NULL_ORDER 0
+#endif
 #ifndef DSADB_DEFAULT_GRAPH_ADJACENCY
 #define DSADB_DEFAULT_GRAPH_ADJACENCY 0
 #endif
@@ -233,6 +236,9 @@ static const char *const mdx_column_names[] = { "caption", "unique", NULL };
 static const char *const maintenance_names[] = { "statement", "commit", NULL };
 static const char *const quantization_names[] = { "none", "int8", NULL };
 static const char *const adjacency_names[] = { "auto", "index", "build", NULL };
+static const char *const null_order_names[] = {
+    "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
+};
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
  * confirm it too for remote_write (received), on (synced in the
@@ -255,6 +261,7 @@ static const char *const *choices(int which)
     case DB_SETTING_INCREMENTAL_MAINTENANCE: return maintenance_names;
     case DB_SETTING_HNSW_QUANTIZATION: return quantization_names;
     case DB_SETTING_GRAPH_ADJACENCY: return adjacency_names;
+    case DB_SETTING_NULL_ORDER: return null_order_names;
     default: return serializable_names;
     }
 }
@@ -436,7 +443,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "index: MATCH ANY's native search follows an index on the edge table's source column (and one on its "
       "destination for edges read both ways), which writes keep, reading only the edges it reaches; build: it "
       "reads every edge and builds a compressed sparse row; auto follows the index unless the starts are a "
-      "quarter of the vertices, and builds once it has read a quarter of the edges", NULL }
+      "quarter of the vertices, and builds once it has read a quarter of the edges", NULL },
+    { "default_null_order", SETTING_CHOICE, 0, 3, DSADB_DEFAULT_NULL_ORDER,
+      "where a sort key without NULLS FIRST or LAST puts NULLs, in statements prepared from then on: "
+      "nulls_first_on_asc_last_on_desc below every value, as SQLite, MySQL and SQL Server (a library's "
+      "default); nulls_last_on_asc_first_on_desc above every value, as PostgreSQL and Oracle (a server's); "
+      "nulls_first or nulls_last whichever the direction", NULL }
 };
 
 static int spec_kind(int kind)
@@ -627,7 +639,8 @@ const char *db_setting_category(int which)
         return "Query Tuning / Other Planner Options";
     case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
-    case DB_SETTING_AT_TIME_ZONE: return "Version and Platform Compatibility / Other Platforms and Clients";
+    case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_NULL_ORDER:
+        return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:
         return "Resource Usage / Memory";
@@ -767,7 +780,8 @@ db_status_t db_setting_assign(db_t *db, int which, long value, int local)
         db->settings_changed = 0;
     }
     /* Statements prepared under the other AT TIME ZONE prepare again. */
-    if (which == DB_SETTING_AT_TIME_ZONE && db->settings[which] != value) db->resolution_serial++;
+    if ((which == DB_SETTING_AT_TIME_ZONE || which == DB_SETTING_NULL_ORDER) && db->settings[which] != value)
+        db->resolution_serial++;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
         return DB_OK;
@@ -806,7 +820,8 @@ void db_settings_end(db_t *db, int committed)
         if (db->settings_saved->changed[i]) {
             long value;
             value = committed ? db->settings_saved->after[i] : db->settings_saved->before[i];
-            if (i == DB_SETTING_AT_TIME_ZONE && db->settings[i] != value) db->resolution_serial++;
+            if ((i == DB_SETTING_AT_TIME_ZONE || i == DB_SETTING_NULL_ORDER) && db->settings[i] != value)
+                db->resolution_serial++;
             db->settings[i] = value;
         }
     db->settings_changed = 0;

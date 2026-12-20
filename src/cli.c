@@ -1367,6 +1367,8 @@ int main(int argc, char **argv)
     }
     /* A server counts its statements (pg_stat_statements) unless --set says not to. */
     if (serving) (void)db_set_setting(db, "track_statements", "on");
+    /* A server sorts NULLs above every value, as PostgreSQL does. */
+    if (serving) (void)db_set_setting(db, "default_null_order", "nulls_last_on_asc_first_on_desc");
     /* --set name=value: an engine setting, as SET name = value. */
     for (i = 0; i < (int)settings; i++) {
         char name[64];

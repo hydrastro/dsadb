@@ -2011,8 +2011,15 @@ enum {
     DB_SETTING_INCREMENTAL_MAINTENANCE,
     DB_SETTING_HNSW_QUANTIZATION,
     DB_SETTING_GRAPH_ADJACENCY,
+    DB_SETTING_NULL_ORDER,
     DB_SETTING_COUNT
 };
+/* default_null_order (DuckDB's names): where a sort key without NULLS
+ * FIRST or LAST puts NULLs. */
+#define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */
+#define DB_NULLS_HIGH 1            /* Above every value: last ascending (PostgreSQL, Oracle). */
+#define DB_NULLS_FIRST 2           /* First either way. */
+#define DB_NULLS_LAST 3            /* Last either way. */
 /* pg_stat_statements (stats.c): each statement text an application
  * prepared, its executions, time (ms) and rows. */
 typedef struct db_query_stats {

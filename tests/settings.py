@@ -61,7 +61,7 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200ms", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 56, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 57, "SHOW ALL rows")
     check(show(db, "vector_index_scans"), "on", "HNSW indexes read by default")
     check(show(db, "hnsw_ef_search"), "40", "pgvector's ef_search")
     check(show(db, "language"), "sql", "statements are SQL by default")
@@ -495,6 +495,34 @@ def time_units(dsadb):
     db.close()
 
 
+def null_order(dsadb):
+    """default_null_order (DuckDB's names) places NULLs for a sort key
+    without NULLS FIRST or LAST: ORDER BY, windows and ordered aggregates,
+    in statements prepared after the SET. A library starts SQLite's way."""
+    db = dsadb.connect()
+    db.execute("CREATE TABLE n (id INTEGER, s TEXT)")
+    db.execute("INSERT INTO n VALUES (1, NULL), (2, 'b'), (3, 'a')")
+    check(show(db, "default_null_order"), "nulls_first_on_asc_last_on_desc", "a library sorts NULLs low")
+    for mode, asc, desc in (("nulls_first_on_asc_last_on_desc", [1, 3, 2], [2, 3, 1]),
+                            ("nulls_last_on_asc_first_on_desc", [3, 2, 1], [1, 2, 3]),
+                            ("nulls_first", [1, 3, 2], [1, 2, 3]), ("nulls_last", [3, 2, 1], [2, 3, 1])):
+        db.execute("SET default_null_order = " + mode)
+        check([r[0] for r in db.execute("SELECT id FROM n ORDER BY s")], asc, (mode, "ascending"))
+        check([r[0] for r in db.execute("SELECT id FROM n ORDER BY s DESC")], desc, (mode, "descending"))
+        check(db.execute("SELECT string_agg(id::text, ',' ORDER BY s) FROM n"), [(",".join(map(str, asc)),)],
+              (mode, "an ordered aggregate"))
+        check([r[1] for r in db.execute("SELECT id, row_number() OVER (ORDER BY s DESC) FROM n ORDER BY id")],
+              [desc.index(i) + 1 for i in (1, 2, 3)], (mode, "a window"))
+        check([r[0] for r in db.execute("SELECT id FROM n ORDER BY s NULLS FIRST")], [1, 3, 2], (mode, "written"))
+    db.execute("BEGIN")
+    db.execute("SET LOCAL default_null_order = nulls_first_on_asc_last_on_desc")
+    check([r[0] for r in db.execute("SELECT id FROM n ORDER BY s")], [1, 3, 2], "SET LOCAL")
+    db.execute("COMMIT")
+    check([r[0] for r in db.execute("SELECT id FROM n ORDER BY s")], [3, 2, 1], "SET LOCAL ends with its transaction")
+    fails(db, "SET default_null_order = sideways", "22023", dsadb)
+    db.close()
+
+
 def main():
     module_path, library, program = sys.argv[1], sys.argv[2], sys.argv[3]
     old_module = os.environ.get("DSADB_OLD_MODULE")
@@ -502,6 +530,7 @@ def main():
     dsadb = load(module_path)
     scoping(dsadb)
     time_units(dsadb)
+    null_order(dsadb)
     c_api(library)
     with tempfile.TemporaryDirectory() as root:
         cli(program, os.path.join(root, "cli"))

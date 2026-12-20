@@ -105,6 +105,33 @@ def like_escapes(psycopg, server):
     conn.close()
 
 
+def null_order(psycopg, server, program):
+    """A server sorts NULLs above every value, as PostgreSQL does: last
+    ascending, first descending, in ORDER BY, windows and ordered
+    aggregates; SET default_null_order or --set changes it."""
+    conn = psycopg.connect(server.dsn(), autocommit=True)
+    q = lambda sql: conn.execute(sql).fetchall()
+    check(q("SHOW default_null_order"), [("nulls_last_on_asc_first_on_desc",)], "a server's NULL order")
+    conn.execute("CREATE TABLE null_t (id INTEGER, s TEXT)")
+    conn.execute("INSERT INTO null_t VALUES (1, NULL), (2, 'b'), (3, 'a')")
+    check(q("SELECT id FROM null_t ORDER BY s"), [(3,), (2,), (1,)], "NULLs last ascending")
+    check(q("SELECT id FROM null_t ORDER BY s DESC"), [(1,), (2,), (3,)], "NULLs first descending")
+    check(q("SELECT array_agg(id ORDER BY s), string_agg(id::text, ',' ORDER BY s DESC) FROM null_t"),
+          [([3, 2, 1], "1,2,3")], "ordered aggregates")
+    check(q("SELECT id, rank() OVER (ORDER BY s) FROM null_t ORDER BY id"), [(1, 3), (2, 2), (3, 1)], "a window")
+    conn.execute("SET default_null_order = nulls_first_on_asc_last_on_desc")
+    check(q("SELECT id FROM null_t ORDER BY s"), [(1,), (3,), (2,)], "SET")
+    conn.execute("DROP TABLE null_t")
+    conn.close()
+    other = Server(program, extra=("--set", "default_null_order=nulls_first"))
+    try:
+        conn = psycopg.connect(other.dsn(), autocommit=True)
+        check(conn.execute("SHOW default_null_order").fetchall(), [("nulls_first",)], "--set")
+        conn.close()
+    finally:
+        other.stop()
+
+
 def prepared_again(psycopg, server):
     """A statement prepared on the server (psycopg prepares one after a few
     runs; here at once) goes on after DDL elsewhere, prepared again as
@@ -2714,6 +2741,7 @@ def main():
                 types_and_parameters(psycopg, server)
                 prepared_again(psycopg, server)
                 like_escapes(psycopg, server)
+                null_order(psycopg, server, program)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
                 sessions(psycopg, server)

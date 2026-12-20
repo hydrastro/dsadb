@@ -56,6 +56,7 @@ and `pg_settings` its milliseconds with the unit `ms`.
 | `hnsw_ef_construction` | 64 | candidates weighed for each node an HNSW graph made from now on takes |
 | `hnsw_keep_graphs` | on | snapshots and compactions keep each HNSW graph, so opening them finds it made; off: the first search after an open makes it |
 | `hnsw_quantization` | none | int8: the nodes of an HNSW graph made from now on keep their vectors in eight bits each and a scale, half the graph's memory; the rows it proposes are still ranked exactly |
+| `default_null_order` | nulls_first_on_asc_last_on_desc (a server: nulls_last_on_asc_first_on_desc) | where a sort key without NULLS FIRST or LAST puts NULLs: below every value as SQLite does, above every value as PostgreSQL does, or `nulls_first` or `nulls_last` either way (DuckDB's names); statements prepared after a change use it (`DSADB_DEFAULT_NULL_ORDER`) |
 | `graph_adjacency` | auto | how MATCH ANY's native search finds the edges: `index` follows an index on the edge table's source column (and its destination, both ways), reading only the edges it reaches; `build` reads every edge into a compressed sparse row; `auto` follows the index unless the starts are many or the search has read a quarter of the edges ([graph queries](named-graph-query.md)) |
 | `incremental_maintenance` | statement | when incremental materialized views are kept: after each statement, or once at COMMIT from all of a transaction's changes ([incremental views](sql.md#incremental-materialized-views)) |
 
