@@ -9,18 +9,18 @@ binary = sys.argv[1]
 cases = [
     ("", 0, ""),
     (" ; ; -- only comment\n /*nothing*/ ", 0, ""),
-    ("SELECT 1; SELECT 2;", 0, "expr\n1\nexpr\n2\n"),
-    ("SELECT 'a;''b'; /* ; */ SELECT 4; -- ;\n", 0, "expr\na;'b\nexpr\n4\n"),
-    ("SELECT 1 /* ignored */; -- ignored\nSELECT 2", 0, "expr\n1\nexpr\n2\n"),
-    ("SELECT '/*foo*/ --';", 0, "expr\n/*foo*/ --\n"),
-    ("SELECT 1 / 2;", 0, "expr\n0\n"),
+    ("SELECT 1; SELECT 2;", 0, "?column?\n1\n?column?\n2\n"),
+    ("SELECT 'a;''b'; /* ; */ SELECT 4; -- ;\n", 0, "?column?\na;'b\n?column?\n4\n"),
+    ("SELECT 1 /* ignored */; -- ignored\nSELECT 2", 0, "?column?\n1\n?column?\n2\n"),
+    ("SELECT '/*foo*/ --';", 0, "?column?\n/*foo*/ --\n"),
+    ("SELECT 1 / 2;", 0, "?column?\n0\n"),
     ("/*/;", 1, None),
     ("/*", 1, None),
     ("/", 1, None),
     ("-", 1, None),
     ("SELECT 'unterminated;", 1, None),
     ("SELECT 1\x00;SELECT 2", 1, None),
-    ("SELECT 1; invalid; SELECT 2;", 1, "expr\n1\n"),
+    ("SELECT 1; invalid; SELECT 2;", 1, "?column?\n1\n"),
     # A trigger's BEGIN ATOMIC ... END keeps its semicolons, CASE ... END included.
     ("CREATE TABLE t(a INT, b TEXT); CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN ATOMIC "
      "SET new.b = CASE WHEN new.a > 0 THEN 'p;' ELSE 'n' END; SET new.a = ABS(new.a); end; "

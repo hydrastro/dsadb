@@ -1033,6 +1033,9 @@ typedef struct db_expr {
      * datetime or interval, or an assignment to such a column, reads as
      * that type. Its instruction's index is DB_UNTYPED_LITERAL. */
     int untyped;
+    /* OP_COLUMN a qualified star expanded: its place in its table, plus
+     * one, as names may repeat in a derived table. */
+    int star_column;
 } db_expr_t;
 #define DB_UNTYPED_LITERAL ((size_t)-2)
 /* A quoted string's value as a type t: numbers keep their own exactness. */

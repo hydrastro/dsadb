@@ -3300,16 +3300,15 @@ db_status_t db_query_schema(db_stmt_t *s, char *alias, char **names, size_t coun
 {
     db_column_t columns[DB_MAX_COLUMNS];
     db_projection_t *p;
-    size_t i, j, width;
+    size_t i, width;
     width = db_column_count(s);
     if (width > DB_MAX_COLUMNS || count > width)
         return db_fail(s->db, DB_LIMIT, 0, "derived column count out of range");
     for (i = 0; i < width; i++) {
         p = (db_projection_t *)ds_vec_at(&s->projections, i);
+        /* Names may repeat, as in PostgreSQL: a reference to one is
+         * ambiguous. */
         columns[i].name = i < count ? names[i] : p->name;
-        for (j = 0; j < i; j++)
-            if (!strcmp(columns[j].name, columns[i].name))
-                return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate derived column name");
         /* A private column can keep different decimal scales per row.
          * Zero precision tells a later CREATE AS to infer a common scale. */
         if (result_column(s, i, &columns[i])) columns[i].precision = 0;

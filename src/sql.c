@@ -1336,6 +1336,13 @@ static db_type_t zoned_keyword(const parser_t *p)
 
 static int session_value(const parser_t *p)
 {
+    parser_t look;
+    if (keyword(p, "user")) {
+        /* USER, the standard's CURRENT_USER, unless a name goes on. */
+        look = *p;
+        advance(&look);
+        return look.token != TK_DOT && look.token != TK_LPAREN;
+    }
     return keyword(p, "current_user") || keyword(p, "session_user") || keyword(p, "system_user") ||
            keyword(p, "current_role") || keyword(p, "current_schema") || keyword(p, "current_catalog");
 }
@@ -17343,6 +17350,288 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
     while (p->status == DB_OK && p->token != TK_END && p->start < end) advance(p);
 }
 
+/* ---- result column names, as PostgreSQL figures them ------------------------
+ *
+ * An unnamed select item is named from its syntax (FigureColname): a
+ * column by its name, a function call by the function's, CASE by its
+ * ELSE (else "case"), a cast by what it casts (else by the type's name),
+ * ARRAY, ROW and EXISTS by those words, an operator or a literal
+ * "?column?". A name's strength: 2 a real one, 1 a stand-in, 0 none. */
+
+typedef struct name_token {
+    enum token_kind kind;
+    size_t start, end;
+    int quoted;
+} name_token_t;
+
+#define NAME_TOKENS 48
+
+static int name_word(const parser_t *p, const name_token_t *t, const char *word)
+{
+    size_t i, n;
+    if (t->kind != TK_NAME || t->quoted) return 0;
+    n = strlen(word);
+    if (n != t->end - t->start) return 0;
+    for (i = 0; i < n; i++)
+        if (lower_ascii((unsigned char)p->sql[t->start + i]) != word[i]) return 0;
+    return 1;
+}
+
+static int name_cast_at(const name_token_t *t, int i, int hi)
+{
+    return i + 1 < hi && t[i].kind == TK_COLON && t[i + 1].kind == TK_COLON && t[i + 1].start == t[i].end;
+}
+
+/* Past the group t[i] opens with ( or [, or -1. */
+static int name_group_end(const name_token_t *t, int i, int hi)
+{
+    int depth;
+    for (depth = 0; i < hi; i++) {
+        if (t[i].kind == TK_LPAREN || t[i].kind == TK_LBRACKET) depth++;
+        else if ((t[i].kind == TK_RPAREN || t[i].kind == TK_RBRACKET) && !--depth) return i + 1;
+    }
+    return -1;
+}
+
+/* Past the END of the CASE at t[i], or -1. */
+static int name_case_end(const parser_t *p, const name_token_t *t, int i, int hi)
+{
+    int depth, parens;
+    for (depth = parens = 0; i < hi; i++) {
+        if (t[i].kind == TK_LPAREN) parens++;
+        else if (t[i].kind == TK_RPAREN) parens--;
+        else if (!parens && name_word(p, &t[i], "case")) depth++;
+        else if (!parens && name_word(p, &t[i], "end") && !--depth) return i + 1;
+    }
+    return -1;
+}
+
+static void name_copy(const parser_t *p, const name_token_t *t, char *out, size_t room)
+{
+    size_t i, n;
+    n = t->end - t->start;
+    if (t->quoted && n >= 2) {
+        /* A quoted name as written, without its quotes. */
+        n -= 2;
+        if (n >= room) n = room - 1;
+        memcpy(out, p->sql + t->start + 1, n);
+        out[n] = '\0';
+        return;
+    }
+    if (n >= room) n = room - 1;
+    for (i = 0; i < n; i++) out[i] = (char)lower_ascii((unsigned char)p->sql[t->start + i]);
+    out[n] = '\0';
+}
+
+/* A type's name as PostgreSQL's catalog has it (int4, float8, varchar). */
+static void name_type(const parser_t *p, const name_token_t *t, int lo, int hi, char *out, size_t room)
+{
+    static const char *const map[][2] = {
+        { "int", "int4" }, { "integer", "int4" }, { "smallint", "int2" }, { "bigint", "int8" },
+        { "real", "float4" }, { "float", "float8" }, { "double", "float8" }, { "boolean", "bool" },
+        { "decimal", "numeric" }, { "dec", "numeric" }, { "character", "bpchar" }, { "char", "bpchar" }
+    };
+    size_t i;
+    int at;
+    if (lo >= hi || t[lo].kind != TK_NAME) {
+        sprintf(out, "%.*s", (int)(room - 1), "?column?");
+        return;
+    }
+    /* A schema-qualified type: its last name. */
+    for (at = lo; at + 2 < hi && t[at + 1].kind == TK_DOT && t[at + 2].kind == TK_NAME; at += 2) continue;
+    name_copy(p, &t[at], out, room);
+    if (t[at].quoted) return;
+    if ((!strcmp(out, "character") || !strcmp(out, "char")) && at + 1 < hi && name_word(p, &t[at + 1], "varying")) {
+        sprintf(out, "%.*s", (int)(room - 1), "varchar");
+        return;
+    }
+    if ((!strcmp(out, "timestamp") || !strcmp(out, "time")) && at + 1 < hi && name_word(p, &t[at + 1], "with")) {
+        sprintf(out, "%.*s", (int)(room - 1), !strcmp(out, "time") ? "timetz" : "timestamptz");
+        return;
+    }
+    for (i = 0; i < sizeof(map) / sizeof(*map); i++)
+        if (!strcmp(out, map[i][0])) {
+            sprintf(out, "%.*s", (int)(room - 1), map[i][1]);
+            return;
+        }
+}
+
+static int name_figure(const parser_t *p, const name_token_t *t, int lo, int hi, char *out, size_t room)
+{
+    static const char *const operators[] = {
+        "and", "or", "not", "is", "between", "like", "ilike", "similar", "in", "overlaps", "escape", "isnull",
+        "notnull", "any", "some", "all", NULL
+    };
+    int i, depth, cast, end, k;
+    if (lo >= hi) return 0;
+    /* A parenthesized expression is named as the expression; a scalar
+     * subquery as its first item. */
+    if (t[lo].kind == TK_LPAREN && name_group_end(t, lo, hi) == hi) {
+        if (lo + 1 < hi && name_word(p, &t[lo + 1], "select")) {
+            int from;
+            from = lo + 2;
+            if (from < hi - 1 && (name_word(p, &t[from], "distinct") || name_word(p, &t[from], "all"))) from++;
+            for (i = from, depth = 0; i < hi - 1; i++) {
+                if (t[i].kind == TK_LPAREN) depth++;
+                else if (t[i].kind == TK_RPAREN) depth--;
+                else if (!depth && (t[i].kind == TK_COMMA || name_word(p, &t[i], "from"))) break;
+            }
+            if (i - 2 >= from && name_word(p, &t[i - 2], "as") && t[i - 1].kind == TK_NAME) {
+                name_copy(p, &t[i - 1], out, room);
+                return 2;
+            }
+            return name_figure(p, t, from, i, out, room);
+        }
+        return name_figure(p, t, lo + 1, hi - 1, out, room);
+    }
+    /* An operator at the top: no name; the last :: casts the rest. */
+    for (i = lo, depth = 0, cast = -1; i < hi; i++) {
+        if (t[i].kind == TK_LPAREN || t[i].kind == TK_LBRACKET) depth++;
+        else if (t[i].kind == TK_RPAREN || t[i].kind == TK_RBRACKET) depth--;
+        else if (depth) continue;
+        else if (name_word(p, &t[i], "case")) {
+            end = name_case_end(p, t, i, hi);
+            if (end < 0) return 0;
+            i = end - 1;
+        } else if (name_cast_at(t, i, hi)) {
+            cast = i;
+            i++;
+        } else if (t[i].kind != TK_NAME && t[i].kind != TK_DOT && t[i].kind != TK_STRING &&
+                   t[i].kind != TK_NUMBER && t[i].kind != TK_DECIMAL && t[i].kind != TK_FLOAT &&
+                   t[i].kind != TK_WIDE && t[i].kind != TK_PARAMETER)
+            return 0;
+        else if (t[i].kind == TK_NAME && !t[i].quoted) {
+            for (k = 0; operators[k]; k++)
+                if (name_word(p, &t[i], operators[k])) return 0;
+            if (name_word(p, &t[i], "at") && i + 1 < hi && name_word(p, &t[i + 1], "time")) {
+                sprintf(out, "%.*s", (int)(room - 1), "timezone");
+                return 2;
+            }
+        }
+    }
+    if (cast >= 0) {
+        int strength;
+        strength = name_figure(p, t, lo, cast, out, room);
+        if (strength > 1) return strength;
+        name_type(p, t, cast + 2, hi, out, room);
+        return 1;
+    }
+    /* x COLLATE c: as x. */
+    for (i = lo + 1; i < hi; i++)
+        if (name_word(p, &t[i], "collate")) return name_figure(p, t, lo, i, out, room);
+    if (name_word(p, &t[lo], "case")) {
+        int strength;
+        end = name_case_end(p, t, lo, hi);
+        if (end != hi) return 0;
+        for (i = lo + 1, depth = 0, k = -1; i < hi - 1; i++) {
+            if (t[i].kind == TK_LPAREN) depth++;
+            else if (t[i].kind == TK_RPAREN) depth--;
+            else if (!depth && name_word(p, &t[i], "case")) {
+                end = name_case_end(p, t, i, hi - 1);
+                if (end < 0) break;
+                i = end - 1;
+            } else if (!depth && name_word(p, &t[i], "else")) k = i;
+        }
+        strength = k >= 0 ? name_figure(p, t, k + 1, hi - 1, out, room) : 0;
+        if (strength > 1) return strength;
+        sprintf(out, "%.*s", (int)(room - 1), "case");
+        return 1;
+    }
+    if (name_word(p, &t[lo], "cast") && lo + 1 < hi && t[lo + 1].kind == TK_LPAREN &&
+        name_group_end(t, lo + 1, hi) == hi) {
+        int strength;
+        for (i = lo + 2, depth = 0; i < hi - 1; i++) {
+            if (t[i].kind == TK_LPAREN) depth++;
+            else if (t[i].kind == TK_RPAREN) depth--;
+            else if (!depth && name_word(p, &t[i], "as")) break;
+        }
+        strength = name_figure(p, t, lo + 2, i, out, room);
+        if (strength > 1) return strength;
+        name_type(p, t, i + 1, hi - 1, out, room);
+        return 1;
+    }
+    if (name_word(p, &t[lo], "array") || name_word(p, &t[lo], "row") || name_word(p, &t[lo], "exists")) {
+        name_copy(p, &t[lo], out, room);
+        return 2;
+    }
+    if (t[lo].kind != TK_NAME) return 0;
+    /* A name, perhaps qualified: a column, a function, a value. */
+    for (i = lo; i + 2 < hi && t[i + 1].kind == TK_DOT && t[i + 2].kind == TK_NAME; i += 2) continue;
+    if (i + 1 == hi) {
+        if (t[i].kind == TK_NAME && (name_word(p, &t[i], "true") || name_word(p, &t[i], "false") ||
+                                     name_word(p, &t[i], "null")))
+            return 0;
+        name_copy(p, &t[i], out, room);
+        return 2;
+    }
+    if (t[i + 1].kind == TK_LBRACKET) {
+        /* A subscript: as the array. */
+        return name_figure(p, t, lo, i + 1, out, room);
+    }
+    if (t[i + 1].kind != TK_LPAREN) return 0;
+    end = name_group_end(t, i + 1, hi);
+    if (end < 0) return 0;
+    /* After the call: WITHIN GROUP (...), FILTER (...), OVER w or (...). */
+    while (end < hi) {
+        if (name_word(p, &t[end], "within") && end + 2 < hi && t[end + 2].kind == TK_LPAREN)
+            end = name_group_end(t, end + 2, hi);
+        else if ((name_word(p, &t[end], "filter") || name_word(p, &t[end], "over")) && end + 1 < hi &&
+                 t[end + 1].kind == TK_LPAREN)
+            end = name_group_end(t, end + 1, hi);
+        else if (name_word(p, &t[end], "over") && end + 1 < hi && t[end + 1].kind == TK_NAME)
+            end += 2;
+        else return 0;
+        if (end < 0) return 0;
+    }
+    name_copy(p, &t[i], out, room);
+    if (!strcmp(out, "trim")) {
+        /* TRIM is btrim, ltrim (LEADING) or rtrim (TRAILING). */
+        const char *kind;
+        kind = "btrim";
+        if (i + 2 < hi && name_word(p, &t[i + 2], "leading")) kind = "ltrim";
+        else if (i + 2 < hi && name_word(p, &t[i + 2], "trailing")) kind = "rtrim";
+        sprintf(out, "%.*s", (int)(room - 1), kind);
+    }
+    return 2;
+}
+
+/* The name of the select item at [start, end) of the text. */
+static char *figure_name(parser_t *p, size_t start, size_t end)
+{
+    name_token_t small[NAME_TOKENS], *t;
+    parser_t q;
+    char name[128];
+    size_t n, count;
+    int strength;
+    q = *p;
+    q.size = end;
+    q.position = start;
+    q.status = DB_OK;
+    for (count = 0, advance(&q); q.status == DB_OK && q.token != TK_END; advance(&q)) count++;
+    strength = 0;
+    t = small;
+    if (q.status == DB_OK && count > NAME_TOKENS) {
+        if (count > 65535) t = NULL;
+        else if (!(t = (name_token_t *)db_alloc(p->stmt->db, count * sizeof(*t)))) return NULL;
+    }
+    if (t && q.status == DB_OK) {
+        q = *p;
+        q.size = end;
+        q.position = start;
+        q.status = DB_OK;
+        for (n = 0, advance(&q); n < count && q.status == DB_OK && q.token != TK_END; n++, advance(&q)) {
+            t[n].kind = q.token;
+            t[n].start = q.start;
+            t[n].end = q.end;
+            t[n].quoted = q.quoted;
+        }
+        if (n == count) strength = name_figure(p, t, 0, (int)n, name, sizeof(name));
+    }
+    if (t && t != small) db_free(p->stmt->db, t);
+    if (!strength) strcpy(name, "?column?");
+    return db_arena_copy(p->stmt, name, strlen(name));
+}
+
 static void projection_list(parser_t *p)
 {
     db_projection_t projection;
@@ -17371,7 +17660,7 @@ static void projection_list(parser_t *p)
             const char *bare;
             bare = db_bare_name(projection.expr->value.u.call->name);
             projection.name = db_arena_copy(p->stmt, bare, db_routine_name_length(bare));
-        } else projection.name = db_arena_copy(p->stmt, "expr", 4);
+        } else projection.name = figure_name(p, projection.text_start, projection.text_end);
         if (p->status != DB_OK) break;
         if (projection.name == NULL || ds_vec_push(&p->stmt->projections, &projection) != DS_OK) {
             p->status = db_alloc_error(p->stmt->db); break;

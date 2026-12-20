@@ -72,7 +72,12 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
             for (i = 0; i < ds_vec_size(&table->columns); i++) {
                 column = (db_column_t *)ds_vec_at(&table->columns, i);
                 if (strcmp(column->name, expr->name) != 0) continue;
-                if (found) return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous column");
+                if (expr->star_column && (size_t)expr->star_column != i + 1) continue;
+                if (found) {
+                    char message[96];
+                    sprintf(message, "column reference \"%.60s\" is ambiguous", expr->name);
+                    return db_fail_state(s->db, "42702", DB_TYPE, expr->offset, message);
+                }
                 found = 1;
                 expr->index = start + i;
                 expr->value.type = column->type;
@@ -1310,6 +1315,7 @@ static db_status_t append_column(db_stmt_t *s, ds_vec_t *out, db_column_t *colum
         p.expr->op = OP_COLUMN;
         p.expr->qualifier = alias;
         p.expr->name = alias ? p.name : NULL;
+        p.expr->star_column = alias ? (int)slot + 1 : 0;
         p.expr->index = slot;
         p.expr->value.type = column->type;
     }

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 
 /* Visible output order is independent of the physical slots needed by
  * qualified references. FULL JOIN adds one coalesced slot per named key. */
@@ -23,8 +24,18 @@ db_status_t db_visible_start(db_stmt_t *s)
     return append_table(s, &s->visible, s->table, 0, NULL);
 }
 
+/* PostgreSQL's 42702 for a name twice in the joined input: a reference
+ * (side NULL) or a USING or NATURAL column of the left or right side. */
+static db_status_t ambiguous(db_stmt_t *s, const char *name, const char *side, size_t offset)
+{
+    char message[128];
+    if (side) sprintf(message, "common column name \"%.60s\" appears more than once in %s table", name, side);
+    else sprintf(message, "column reference \"%.60s\" is ambiguous", name);
+    return db_fail_state(s->db, "42702", DB_TYPE, offset, message);
+}
+
 static db_status_t find_visible(db_stmt_t *s, const char *name, size_t offset,
-                                db_visible_column_t **found)
+                                db_visible_column_t **found, const char *side)
 {
     db_visible_column_t *v;
     size_t i;
@@ -32,7 +43,7 @@ static db_status_t find_visible(db_stmt_t *s, const char *name, size_t offset,
     for (i = 0; i < ds_vec_size(&s->visible); i++) {
         v = (db_visible_column_t *)ds_vec_at(&s->visible, i);
         if (strcmp(v->column->name, name) != 0) continue;
-        if (*found) return db_fail(s->db, DB_TYPE, offset, "ambiguous column in joined input");
+        if (*found) return ambiguous(s, name, side, offset);
         *found = v;
     }
     return *found ? DB_OK : db_fail(s->db, DB_NOT_FOUND, offset, "unknown column in joined input");
@@ -65,7 +76,7 @@ db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr)
 {
     db_visible_column_t *v;
     db_status_t status;
-    status = find_visible(s, expr->name, expr->offset, &v);
+    status = find_visible(s, expr->name, expr->offset, &v, NULL);
     if (status == DB_OK) {
         expr->index = v->slot;
         expr->value.type = v->column->type;
@@ -95,7 +106,10 @@ static db_status_t merge_column(db_stmt_t *s, db_join_t *join, ds_vec_t *out,
     if (right == DB_NONE) return db_fail(s->db, DB_NOT_FOUND, offset, "USING column absent from right input");
     if (used[right]) return db_fail(s->db, DB_TYPE, offset, "duplicate USING column");
     column = (db_column_t *)ds_vec_at(&join->table->columns, right);
-    status = find_visible(s, column->name, offset, &left);
+    for (slot = right + 1; slot < join->width; slot++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&join->table->columns, slot))->name, column->name))
+            return ambiguous(s, column->name, "right", offset);
+    status = find_visible(s, column->name, offset, &left, "left");
     if (status != DB_OK) return status;
     if (!db_comparable_types(left->column->type, column->type))
         return db_fail(s->db, DB_TYPE, offset, "incompatible types in named join columns");

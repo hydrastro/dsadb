@@ -433,6 +433,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/online_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/failover.py $(abspath $(BUILD_DIR)/dsadb) 1
 	$(PYTHON) tests/shapes.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/result_names.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 
 check-headers: | $(BUILD_DIR)
