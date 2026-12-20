@@ -3404,7 +3404,9 @@ static void test_derived_queries(void)
     scalar(db, "SELECT COUNT(*) FROM prices WHERE n IN (1.2,3.456)", DB_INTEGER, 2);
     CHECK(execute(db, "CREATE TABLE skeleton AS SELECT * FROM (SELECT 1/0 AS bad) d WITH NO DATA") == 0);
     expect_error(db, "SELECT * FROM (TABLE t)", DB_SYNTAX);
-    expect_error(db, "SELECT * FROM (SELECT 1,2) d(x,x)", DB_CONSTRAINT);
+    /* A derived table may repeat a name; a reference to it is ambiguous. */
+    scalar(db, "SELECT COUNT(*) FROM (SELECT * FROM (SELECT 1,2) d(x,x)) e", DB_INTEGER, 1);
+    expect_error(db, "SELECT x FROM (SELECT 1,2) d(x,x)", DB_TYPE);
     expect_error(db, "SELECT ROW_ID() FROM (TABLE t) d", DB_TYPE);
     expect_error(db, "SELECT * FROM t CROSS JOIN (SELECT t.k) d", DB_NOT_FOUND);
     expect_error(db, "WITH q AS (TABLE t),q AS (TABLE t) TABLE q", DB_CONSTRAINT);

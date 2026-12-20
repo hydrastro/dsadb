@@ -1438,7 +1438,8 @@ static db_status_t bind_order(db_stmt_t *s, db_order_t *key)
     } else if (expr->op == OP_COLUMN && !expr->qualifier) {
         for (i = 0; i < count; i++) {
             p = (db_projection_t *)ds_vec_at(&s->projections, i);
-            if (p->named && strcmp(p->name, expr->name) == 0) {
+            /* Any output name, as PostgreSQL names unnamed items too. */
+            if (p->name && strcmp(p->name, expr->name) == 0) {
                 /* Two output columns of the name: the same expression
                  * twice is no ambiguity, as in PostgreSQL. */
                 if (key->slot != DB_NONE) {
@@ -1532,6 +1533,7 @@ static db_status_t compile_group_keys(db_stmt_t *s)
     size_t i, j;
     db_group_key_t *key;
     db_expr_t *expr, *alias;
+    db_program_t *alias_program;
     db_projection_t *p;
     db_status_t status;
     for (i = 0; i < ds_vec_size(&s->groups); i++) {
@@ -1550,11 +1552,14 @@ static db_status_t compile_group_keys(db_stmt_t *s)
             if (status != DB_OK && status != DB_NOT_FOUND) return status;
             if (status == DB_NOT_FOUND) {
                 alias = NULL;
+                alias_program = NULL;
                 for (j = 0; j < ds_vec_size(&s->projections); j++) {
                     p = (db_projection_t *)ds_vec_at(&s->projections, j);
-                    if (p->named && strcmp(p->name, expr->name) == 0) {
-                        if (alias) return db_fail(s->db, DB_TYPE, expr->offset, "ambiguous GROUP BY alias");
+                    if (p->name && strcmp(p->name, expr->name) == 0) {
+                        if (alias && !(p->program && same_program(p->program, alias_program)))
+                            return db_fail_state(s->db, "42702", DB_TYPE, expr->offset, "ambiguous GROUP BY alias");
                         alias = p->expr;
+                        alias_program = p->program;
                     }
                 }
                 if (!alias) return status;

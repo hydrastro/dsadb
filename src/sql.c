@@ -16934,7 +16934,7 @@ static void distinct_item(parser_t *p, db_stmt_t *s, size_t start, size_t end, t
         for (i = 0; name && i < n; i++) {
             db_projection_t *candidate;
             candidate = (db_projection_t *)ds_vec_at(&s->projections, i);
-            if (candidate->named && candidate->name && !strcmp(candidate->name, name)) {
+            if (candidate->name && !strcmp(candidate->name, name)) {
                 projection = candidate;
                 break;
             }

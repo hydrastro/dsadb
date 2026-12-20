@@ -7,7 +7,8 @@ its function's, CASE by its ELSE or else "case", a cast by what it casts
 or else by the type's name, ARRAY, ROW and EXISTS by those words, and
 anything else "?column?". A derived table may repeat a name, as in
 PostgreSQL; a reference to a repeated name is ambiguous (42702), and so
-is a USING or NATURAL column that one side repeats.
+is a USING or NATURAL column that one side repeats. Implicit names
+count in ORDER BY, GROUP BY and DISTINCT ON, as in PostgreSQL.
 
 Usage: result_names.py DSADB_CLI
 """
@@ -69,6 +70,17 @@ DERIVED = [
     ("SELECT a + 1 AS v, a + 1 AS v FROM t ORDER BY v", "v\tv", ["3\t3"]),
     ("SELECT a AS v, id AS v FROM t ORDER BY v", "42702"),
     ("CREATE TABLE c AS SELECT 1, 2", "42701"),
+    # Implicit names count in ORDER BY, GROUP BY and DISTINCT ON.
+    ("SELECT upper(s) FROM t ORDER BY upper", "upper", ["X"]),
+    ("SELECT count(*) FROM t ORDER BY count", "count", ["1"]),
+    ("SELECT a + 1 FROM t ORDER BY \"?column?\"", "?column?", ["3"]),
+    ("SELECT upper(s) FROM t GROUP BY upper", "upper", ["X"]),
+    ("SELECT sum(a) FROM t GROUP BY id ORDER BY sum", "sum", ["2"]),
+    ("SELECT DISTINCT upper(s) FROM t ORDER BY upper", "upper", ["X"]),
+    ("SELECT DISTINCT ON (upper) upper(s) FROM t", "upper", ["X"]),
+    ("SELECT CASE WHEN a > 0 THEN 1 ELSE id END FROM t ORDER BY id", "id", ["1"]),
+    ("SELECT id, CASE WHEN a > 0 THEN 1 ELSE id END FROM t ORDER BY id", "42702"),
+    ("SELECT id, CASE WHEN a > 0 THEN 1 ELSE id END FROM t ORDER BY id + 0", "id\tid", ["1\t1"]),
 ]
 
 
