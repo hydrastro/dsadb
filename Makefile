@@ -650,6 +650,7 @@ test-graph-table: $(PYTHON_MODULE) $(BUILD_DIR)/test-graph-table $(BUILD_DIR)/ds
 	$(GRAPH_RUN) tests/graph_table.py
 	$(PYTHON) tests/graph_quantified.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/graph_adjacency.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/graph_edge_groups.py $(abspath $(PYTHON_MODULE))
 
 $(BUILD_DIR)/test-graph-table: tests/graph_table.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \

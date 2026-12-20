@@ -13299,6 +13299,120 @@ static void graph_reach_path_sql(db_sql_text_t *b, parser_t *p, graph_scan_t *sc
  * patterns meet at a vertex of one table. Each edge pattern keeps its own
  * catalog binding, revalidated like a single one. Filters are copied once:
  * into the chain when there is only one, otherwise around the union. */
+/* Horizontal aggregates in COLUMNS: AGG(e.field [, 'separator']) over the
+ * edges an edge pattern's variable names in each path, in path order (the
+ * group of a quantified edge; one edge otherwise). */
+enum { GRAPH_AGG_NONE, GRAPH_AGG_COUNT, GRAPH_AGG_SUM, GRAPH_AGG_AVG, GRAPH_AGG_MIN, GRAPH_AGG_MAX,
+       GRAPH_AGG_LISTAGG, GRAPH_AGG_STRING_AGG, GRAPH_AGG_ARRAY_AGG };
+
+static int graph_aggregate_kind(const parser_t *p)
+{
+    static const char *const words[] = {"count", "sum", "avg", "min", "max", "listagg", "string_agg", "array_agg"};
+    size_t i;
+    if (p->token != TK_NAME || p->quoted || !followed_by(p, TK_LPAREN, NULL)) return GRAPH_AGG_NONE;
+    for (i = 0; i < sizeof(words) / sizeof(*words); i++)
+        if (keyword(p, words[i])) return (int)i + 1;
+    return GRAPH_AGG_NONE;
+}
+
+/* Whether COLUMNS (...), next, has an aggregate. */
+static int graph_columns_aggregate(const parser_t *p)
+{
+    parser_t look;
+    size_t depth;
+    look = *p;
+    if (!take_keyword(&look, "columns") || look.token != TK_LPAREN) return 0;
+    advance(&look);
+    for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+        if (!depth && graph_aggregate_kind(&look)) return 1;
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && !depth--) return 0;
+    }
+    return 0;
+}
+
+/* An arm's aggregates over the edges of edge pattern s (aliases ge<s>_1
+ * to ge<s>_<length>): a lateral subquery over them, each edge one row
+ * with its place in the path, a<i> its aggregates, v<i> the values, cast
+ * to their column's type, which settles the group's. */
+static void graph_group_sql(db_sql_text_t *b, size_t s, size_t length, size_t n, const unsigned char *aggs,
+                            const size_t *where, const char *const *columns, const char *const *separators,
+                            const char *const *types)
+{
+    static const char *const names[] = {"", "COUNT", "SUM", "AVG", "MIN", "MAX", "LISTAGG", "STRING_AGG",
+                                        "ARRAY_AGG"};
+    char here[64];
+    size_t hop, i, k;
+    int text;
+    db_sql_put(b, " CROSS JOIN LATERAL (SELECT ");
+    for (i = k = 0; i < n; i++) {
+        if (!aggs[i] || where[i] != s) continue;
+        text = aggs[i] == GRAPH_AGG_LISTAGG || aggs[i] == GRAPH_AGG_STRING_AGG;
+        if (k++) db_sql_put(b, ", ");
+        db_sql_put(b, names[aggs[i]]);
+        sprintf(here, "(graph_group.v%lu", (unsigned long)i);
+        db_sql_put(b, here);
+        if (text) {
+            db_sql_put(b, ", ");
+            db_sql_text_literal(b, separators[i], strlen(separators[i]));
+        }
+        if (aggs[i] == GRAPH_AGG_STRING_AGG || aggs[i] == GRAPH_AGG_ARRAY_AGG) db_sql_put(b, " ORDER BY graph_group.o");
+        db_sql_put(b, ")");
+        if (aggs[i] == GRAPH_AGG_LISTAGG) db_sql_put(b, " WITHIN GROUP (ORDER BY graph_group.o)");
+        sprintf(here, " AS a%lu", (unsigned long)i);
+        db_sql_put(b, here);
+    }
+    db_sql_put(b, " FROM (");
+    for (hop = 1; hop <= length; hop++) {
+        sprintf(here, "%s%lu", hop > 1 ? " UNION ALL SELECT " : "SELECT ", (unsigned long)hop);
+        db_sql_put(b, here);
+        if (hop == 1) db_sql_put(b, " AS o");
+        for (i = 0; i < n; i++) {
+            if (!aggs[i] || where[i] != s) continue;
+            text = aggs[i] == GRAPH_AGG_LISTAGG || aggs[i] == GRAPH_AGG_STRING_AGG;
+            db_sql_put(b, ", ");
+            if (text || types[i]) db_sql_put(b, "CAST(");
+            sprintf(here, "ge%lu_%lu", (unsigned long)s, (unsigned long)hop);
+            graph_match_key(b, here, columns[i]);
+            if (text || types[i]) {
+                db_sql_put(b, " AS ");
+                db_sql_put(b, text ? "TEXT" : types[i]);
+                db_sql_put(b, ")");
+            }
+            if (hop == 1) {
+                sprintf(here, " AS v%lu", (unsigned long)i);
+                db_sql_put(b, here);
+            }
+        }
+    }
+    sprintf(here, ") AS graph_group) AS graph_agg%lu", (unsigned long)s);
+    db_sql_put(b, here);
+}
+
+/* The SQL type to cast an edge column to in a group: one that CAST
+ * names exactly, else none. */
+static const char *graph_group_type(parser_t *p, const char *table, const char *column, char *out)
+{
+    db_table_t **found;
+    const db_column_t *c;
+    const char *key;
+    size_t i;
+    key = table;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !*found) return NULL;
+    for (i = 0; i < ds_vec_size(&(*found)->columns); i++) {
+        c = (const db_column_t *)ds_vec_at(&(*found)->columns, i);
+        if (strcmp(c->name, column)) continue;
+        /* A collated string keeps its collation for MIN and MAX. */
+        if (c->type == DB_TEXT && c->collation) return NULL;
+        if (c->type != DB_TEXT && !db_is_numeric(c->type) && !db_is_temporal(c->type) && !db_is_interval(c->type) &&
+            c->type != DB_BOOLEAN && c->type != DB_BINARY && c->type != DB_JSONB) return NULL;
+        db_column_type_sql(c, out);
+        return out;
+    }
+    return NULL;
+}
+
 static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match_t *m0, graph_pattern_t *pat,
                                         int reach)
 {
@@ -13307,7 +13421,9 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
     int back[GRAPH_SEGMENT_LIMIT], both[GRAPH_SEGMENT_LIMIT];
     char *names[DB_MAX_COLUMNS], *fields[DB_MAX_COLUMNS], *vars_out[DB_MAX_COLUMNS];
     const char *columns[DB_MAX_COLUMNS], *labels[3], *edge_cols[DB_MAX_COLUMNS];
-    unsigned char kinds[DB_MAX_COLUMNS], ones[DB_MAX_COLUMNS], keyed[DB_MAX_COLUMNS];
+    const char *separators[DB_MAX_COLUMNS], *group_types[DB_MAX_COLUMNS];
+    char types[DB_MAX_COLUMNS][96];
+    unsigned char kinds[DB_MAX_COLUMNS], ones[DB_MAX_COLUMNS], keyed[DB_MAX_COLUMNS], aggs[DB_MAX_COLUMNS];
     size_t where[DB_MAX_COLUMNS], lens[GRAPH_SEGMENT_LIMIT], n, i, j, s, v, K, arms, arm, hop, count, k, ne, filters;
     graph_scan_t *scans, *scan;
     db_sql_text_t b;
@@ -13318,15 +13434,40 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
     K = pat->count;
     prev_key = NULL;
     prev[0] = '\0';
-    /* COLUMNS (var.field AS name, ...) */
+    /* COLUMNS (var.field AS name, AGG(var.field [, 'separator']) AS name, ...) */
     expect_keyword(p, "columns");
     expect(p, TK_LPAREN);
     n = 0;
     do {
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many GRAPH_TABLE columns"); return NULL; }
+        aggs[n] = (unsigned char)graph_aggregate_kind(p);
+        separators[n] = NULL;
+        if (aggs[n]) {
+            advance(p);
+            expect(p, TK_LPAREN);
+        }
         vars_out[n] = identifier(p);
         expect(p, TK_DOT);
         fields[n] = identifier(p);
+        if (aggs[n]) {
+            if (aggs[n] == GRAPH_AGG_LISTAGG || aggs[n] == GRAPH_AGG_STRING_AGG) {
+                separators[n] = "";
+                if (aggs[n] == GRAPH_AGG_STRING_AGG || p->token == TK_COMMA) {
+                    size_t size;
+                    expect(p, TK_COMMA);
+                    if (p->status == DB_OK && p->token != TK_STRING) {
+                        parse_fail(p, DB_SYNTAX, "expected a separator string");
+                        return NULL;
+                    }
+                    if (p->status == DB_OK) separators[n] = string_literal(p, &size);
+                    if (p->status == DB_OK && (!separators[n] || strlen(separators[n]) != size)) {
+                        parse_fail(p, DB_SYNTAX, "invalid separator");
+                        return NULL;
+                    }
+                }
+            }
+            expect(p, TK_RPAREN);
+        }
         expect_keyword(p, "as");
         names[n++] = identifier(p);
         if (p->status != DB_OK) return NULL;
@@ -13421,14 +13562,19 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
             p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, m0->offset, "duplicate GRAPH_TABLE column alias");
             return NULL;
         }
-        if (reach && (v > K || (v && v < K))) {
+        if (reach && (v > K || (v && v < K) || aggs[i])) {
             p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
                                       "MATCH ANY finds one row per pair of end vertices, and only they can be projected");
             return NULL;
         }
+        if (aggs[i] && v <= K) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
+                                      "a GRAPH_TABLE aggregate reads the edges of an edge pattern's variable");
+            return NULL;
+        }
         if (v <= K) { kinds[i] = 0; where[i] = v; }
         else {
-            if (pat->seg[s].quantified) {
+            if (pat->seg[s].quantified && !aggs[i]) {
                 p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, m0->offset,
                                           "an edge variable under a quantifier names a group of edges and cannot be projected");
                 return NULL;
@@ -13488,6 +13634,8 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
             if (pat->filters[v].field && !pat->filters[v].column && (v == s || (s == K - 1 && v == K)))
                 pat->filters[v].column = f[c++].column;
     }
+    for (i = 0; i < n; i++)
+        group_types[i] = aggs[i] ? graph_group_type(p, walk[where[i]].edge_table, columns[i], types[i]) : NULL;
     if (reach) {
         /* A seed, then per edge pattern a step within it and one into the
          * next, each of a vertex, one or two edges and a vertex; and the
@@ -13544,9 +13692,15 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
         db_sql_put(&b, "SELECT ");
         for (i = 0; i < n; i++) {
             if (i) db_sql_put(&b, ", ");
-            if (kinds[i] == 0) graph_vertex_alias(here, where[i]);
-            else sprintf(here, "ge%lu_1", (unsigned long)where[i]);
-            graph_match_key(&b, here, columns[i]);
+            if (aggs[i]) {
+                sprintf(here, "graph_agg%lu", (unsigned long)where[i]);
+                sprintf(next, "a%lu", (unsigned long)i);
+                graph_match_key(&b, here, next);
+            } else {
+                if (kinds[i] == 0) graph_vertex_alias(here, where[i]);
+                else sprintf(here, "ge%lu_1", (unsigned long)where[i]);
+                graph_match_key(&b, here, columns[i]);
+            }
             db_sql_put(&b, " AS ");
             db_sql_quoted(&b, names[i], '"');
         }
@@ -13604,6 +13758,12 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
                 prev_key = key;
             }
         }
+        for (s = 0; s < K; s++)
+            for (i = 0; i < n; i++)
+                if (aggs[i] && where[i] == s) {
+                    graph_group_sql(&b, s, lens[s], n, aggs, where, columns, separators, group_types);
+                    break;
+                }
         if (arms == 1)
             for (j = 0, v = 0; v <= K; v++)
                 if (pat->filters[v].field) {
@@ -13867,7 +14027,7 @@ static db_derived_t *graph_table_source(parser_t *p, char **alias)
         }
         return graph_vertex_source(p, alias, m, &pat);
     }
-    if (pat.count > 1) return graph_path_source(p, alias, m, &pat, reach);
+    if (pat.count > 1 || graph_columns_aggregate(p)) return graph_path_source(p, alias, m, &pat, reach);
     /* One edge pattern of several lengths with filters: filtering around
      * the union keeps each filter once. */
     if (!reach && pat.seg[0].lo != pat.seg[0].hi && (pat.filters[0].field || pat.filters[1].field))

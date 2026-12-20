@@ -125,13 +125,44 @@ Each length becomes a chain of inner joins over the vertex and edge
 tables, and the lengths are combined with UNION ALL. Every vertex on a
 path, its ends and those between, and every edge must be visible to the
 caller: row policies and privileges apply at each step, inside the
-caller's snapshot and transaction. The edge variable names a group of
-edges under a quantifier, so COLUMNS may name only the end vertices. The
-number of rows is the number of paths, which grows quickly on dense or
-cyclic graphs; use `EXISTS` or `DISTINCT` when only reachability matters.
-`make test-graph-table` compares random multigraphs with cycles,
-self-loops, parallel and dangling edges against an independent walk
-counter, with policies hiding vertices and edges along paths.
+caller's snapshot and transaction. The number of rows is the number of
+paths, which grows quickly on dense or cyclic graphs; use `EXISTS` or
+`DISTINCT` when only reachability matters. `make test-graph-table`
+compares random multigraphs with cycles, self-loops, parallel and
+dangling edges against an independent walk counter, with policies hiding
+vertices and edges along paths.
+
+#### Aggregates over a path's edges
+
+Under a quantifier the edge variable names a group of edges, one per
+step, so COLUMNS cannot read its fields directly; an aggregate reads
+them, per path, in path order (SQL/PGQ's horizontal aggregation):
+`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `LISTAGG(e.field [, 'separator'])`,
+`STRING_AGG(e.field, 'separator')` and `ARRAY_AGG(e.field)`. NULLs count
+as in the ordinary aggregates (`ARRAY_AGG` keeps them in place). An
+edge pattern without a quantifier is a group of one. Since every path
+is a row, two paths that differ only in a parallel edge come out as two
+rows, and `ARRAY_AGG(e.id)` tells them apart: the edges each path took.
+
+```sql
+-- Every way from A to C within three roads, and the roads it takes.
+SELECT g.route, g.hops
+FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.id = 1)-[r IS road]->{1,3}(y IS place WHERE y.id = 3)
+                 COLUMNS (ARRAY_AGG(r.id) AS route, COUNT(r.id) AS hops)) g
+ORDER BY g.hops;   -- ARRAY[12] 1, ARRAY[10, 11] 2
+```
+
+With a declared property, `SUM(r.km)` is each path's length in
+kilometres and `LISTAGG(r.name, ' > ')` its itinerary.
+
+Each length's chain reads its edges' values through one lateral
+subquery per edge pattern, so the aggregates are the engine's own, with
+their types; `MATCH ANY` returns pairs of ends, not paths, and takes
+none. `make test-graph-table` compares the bags of (start, end, edges,
+aggregates) for every direction against a brute-force walk enumerator,
+while the edges change between executions of the same prepared
+statements, inside rolled-back transactions and under a row policy
+hiding edges.
 
 ### Several edge patterns
 
