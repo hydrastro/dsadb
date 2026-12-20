@@ -2874,7 +2874,10 @@ static int plan_vector_index(const db_stmt_t *s)
         column->index >= ds_vec_size(&s->table->columns)) return 0;
     for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(const db_index_t **)ds_vec_at((ds_vec_t *)&s->table->indexes, i);
-        if (ix->options.method != DB_METHOD_HNSW || ix->count != 1 || ix->columns[0] != column->index ||
+        /* IVFFlat's declarations get the same graph: it needs no lists
+         * trained before the rows, and keeps up with writes. */
+        if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1 ||
+            ix->columns[0] != column->index ||
             (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
         return (int)i + 1;
     }

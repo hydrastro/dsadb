@@ -8994,7 +8994,8 @@ static db_status_t vector_access(db_stmt_t *s, int *taken)
     if (!s->db->settings[DB_SETTING_VECTOR_INDEX_SCANS] || !window || !s->table || s->table->disk ||
         (size_t)s->vector_index > ds_vec_size(&s->table->indexes)) return DB_OK;
     ix = *(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1);
-    if (ix->options.method != DB_METHOD_HNSW || ix->count != 1) return DB_OK;
+    if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1)
+        return DB_OK;
     key = (const db_order_t *)DB_VDATA(&s->order);
     e = key->expr ? key->expr : ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].expr;
     a = e->left;

@@ -3167,6 +3167,10 @@ or vectors it cannot hold (another dimension, a zero vector under the
 cosine distance, a non-finite element), whose distances the full read
 gives or reports.
 
+`USING ivfflat` (with pgvector's `WITH (lists)`) makes the same graph,
+which needs no lists trained before the rows and keeps up with writes, so
+an IVFFlat declaration's queries are approximate in the same way.
+
 `CREATE INDEX` makes the graph from the rows, with `hnsw_m` links per
 node a layer (16, twice that on the bottom layer) and `hnsw_ef_construction`
 candidates weighed for each node (64); pgvector's `WITH (m, ef_construction)`

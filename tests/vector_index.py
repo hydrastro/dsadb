@@ -327,6 +327,22 @@ def budget():
             check(got, want, 'over the budget, the full read')
 
 
+def ivfflat():
+    """USING ivfflat gets the same graph: its queries are approximate too."""
+    rng = random.Random(6)
+    model = Model()
+    with dsadb.connect() as db:
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, cat INTEGER, note TEXT, embedding VECTOR(%d))" % D)
+        db.execute("CREATE INDEX items_v ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 10)")
+        for i in range(1, 800):
+            v = vec(rng)
+            db.execute("INSERT INTO items VALUES (?, ?, ?, ?)", (i, i % 7, 'x', v))
+            model.rows[i] = {'id': i, 'cat': i % 7, 'v': v}
+        check('HNSW CANDIDATES USING INDEX items_v' in plan(db, 'l2'), True, 'ivfflat plan')
+        db.execute("SET hnsw_ef_search = 100")
+        recall_round(db, model, rng, 'l2', 'ivfflat', rounds=15)
+
+
 def settings():
     with dsadb.connect() as db:
         check(db.execute("SHOW hnsw_ef_search"), [('40',)], 'ef_search default')
@@ -348,6 +364,7 @@ for metric, seed in (('l2', 1), ('cosine', 2), ('ip', 4), ('l1', 5)):
 nulls_and_odd_vectors()
 policy()
 persistence()
+ivfflat()
 budget()
 settings()
 print("HNSW indexes: %d checks passed" % checks)

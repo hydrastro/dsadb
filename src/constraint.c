@@ -421,7 +421,8 @@ db_status_t db_create_index(db_stmt_t *s, db_change_t *change)
             options.metric = s->index_options.metric;
         status = db_index_new(db, t, def->name, def->index, def->count, &options, &ix);
         /* An HNSW index's graph is made now, not by the first query. */
-        if (status == DB_OK && options.method == DB_METHOD_HNSW && !t->disk) {
+        if (status == DB_OK && (options.method == DB_METHOD_HNSW || options.method == DB_METHOD_IVFFLAT) &&
+            !t->disk) {
             status = db_hnsw_ready(db, t, ix);
             if (status != DB_OK) db_index_free(db, ix);
         }
