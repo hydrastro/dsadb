@@ -653,11 +653,13 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
     values[7] = text_value(data_type(col));
     if (col->char_limit > 0 && !db_is_collection(col->type)) values[8] = integer_value(col->char_limit);
     if (db_is_numeric(col->type)) {
-        values[9] = integer_value(col->type == DB_DECIMAL ? col->precision :
-                                  col->type == DB_DOUBLE ? 53 :
-                                  col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
+        /* Unconstrained NUMERIC: no precision or scale, as PostgreSQL. */
+        if (col->type != DB_DECIMAL || col->precision)
+            values[9] = integer_value(col->type == DB_DECIMAL ? col->precision :
+                                      col->type == DB_DOUBLE ? 53 :
+                                      col->type == DB_BIGINT ? 64 : col->smallint ? 16 : 32);
         values[10] = integer_value(col->type == DB_DECIMAL ? 10 : 2);
-        values[11] = integer_value(col->scale);
+        if (col->type != DB_DECIMAL || col->precision) values[11] = integer_value(col->scale);
     }
     if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
     if (col->type == DB_INTERVAL_DT) values[12] = integer_value(col->scale);

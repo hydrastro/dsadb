@@ -290,7 +290,9 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         break;
     case DB_DECIMAL:
         write_byte(s,cell->u.num.negative);
-        write_bytes(s,cell->u.num.pair,(column->precision+1U)/2U); break;
+        /* An unconstrained column's cell: its scale, then 38 digits. */
+        if (!column->precision) write_byte(s, cell->u.num.scale);
+        write_bytes(s,cell->u.num.pair,column->precision ? (column->precision+1U)/2U : DB_PRECISION/2U); break;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT:
         /* Months below 10^9; seconds below 10^14 with six places. */
         write_byte(s,cell->u.num.negative);
@@ -1079,9 +1081,13 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
     case DB_DECIMAL: {
         size_t j, pairs;
         int nonzero;
-        pairs = (col->precision+1U)/2U;
+        pairs = col->precision ? (col->precision+1U)/2U : DB_PRECISION/2U;
         cell->u.num.scale = col->scale;
         cell->u.num.negative = (unsigned char)read_byte(s);
+        if (!col->precision) {
+            cell->u.num.scale = (unsigned char)read_byte(s);
+            if (cell->u.num.scale > DB_PRECISION) corrupt(s);
+        }
         read_bytes(s,cell->u.num.pair,pairs);
         nonzero = 0;
         for (j=0; j<pairs; j++) {
@@ -1177,7 +1183,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
         break;
     case DB_INTEGER: size = col->smallint ? 2 : 4; break;
     case DB_BOOLEAN: size = 1; break;
-    case DB_DECIMAL: size = 1 + (col->precision+1U)/2U; break;
+    case DB_DECIMAL: size = col->precision ? 1 + (col->precision+1U)/2U : 2 + DB_PRECISION/2U; break;
     case DB_INTERVAL_YM: size = 6; break;
     case DB_INTERVAL_DT: size = 11; break;
     case DB_DATE: size = 4; break;
@@ -4028,8 +4034,8 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         if (db_base_type(type) == DB_DECIMAL) {
             cols[i].precision = (unsigned char)read_byte(s);
             cols[i].scale = (unsigned char)read_byte(s);
-            if (!cols[i].precision || cols[i].precision > DB_PRECISION ||
-                cols[i].scale > cols[i].precision) { corrupt(s); return; }
+            /* Precision 0: unconstrained NUMERIC (scale 0 then). */
+            if (cols[i].precision > DB_PRECISION || cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
         if (db_is_interval(db_base_type(type))) {
             cols[i].precision = (unsigned char)read_byte(s);
@@ -4335,7 +4341,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     if (type == DB_DECIMAL) {
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);
-        if (!col->precision || col->precision > DB_PRECISION || col->scale > col->precision) corrupt(s);
+        if (col->precision > DB_PRECISION || col->scale > col->precision) corrupt(s);
     } else if (db_is_interval(type)) {
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);

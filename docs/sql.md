@@ -159,7 +159,12 @@ nix run . -- --sort-memory 1 --sort-stats < examples/group-memory.sql
 
 The numeric branch adds signed 64-bit BIGINT, including indexed primary keys, and
 exact DECIMAL(p,s) with up to 38 digits. NUMERIC is an alias. DECIMAL(p)
-uses scale zero and bare DECIMAL means DECIMAL(38,0). Larger integer
+uses scale zero. A bare DECIMAL or NUMERIC is unconstrained, as
+PostgreSQL's `numeric` (and Oracle's NUMBER) is: each value keeps its own
+scale within 38 digits, so 1.5 stays 1.5 and 1.50 stays 1.50 (they still
+compare and group as equal), and `CAST(x AS NUMERIC)` keeps the value as
+it is; a DOUBLE PRECISION value turns into fifteen significant digits.
+Larger integer
 literals select BIGINT, integer literals past BIGINT's range select
 DECIMAL (up to 38 digits), and a decimal point selects DECIMAL. Numeric CAST
 accepts numeric values and base-ten text. Ordinary INTEGER arithmetic
@@ -359,12 +364,12 @@ source. Writes stage rows in memory like `INSERT … SELECT`.
 
 Use unique query labels or supply a complete column name list. All new
 columns allow NULL and start without keys or defaults. Direct columns retain
-their declared widths and precision. A bare NULL becomes TEXT. Computed
-decimals use precision 38 and a common scale that preserves the returned
-values. Incompatible magnitudes fail the statement. Use an explicit
-`CAST(... AS DECIMAL(p,s))` on a SELECT output for a predictable schema,
-especially with empty results or `WITH NO DATA`, where an unknown scale
-defaults to zero. Schema-only copies still resolve names and binding types.
+their declared widths and precision. A bare NULL becomes TEXT. A computed
+decimal whose scale depends on the rows (a quotient, AVG, a mix of
+literals) makes an unconstrained NUMERIC column, as in PostgreSQL: every
+row keeps the value it returned. Use an explicit `CAST(... AS
+DECIMAL(p,s))` on a SELECT output for a fixed scale. Schema-only copies
+still resolve names and binding types.
 
 ## Named queries and derived tables
 

@@ -2288,8 +2288,7 @@ db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t
     return DB_OK;
 }
 
-static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record,
-                               const unsigned char *infer_scale)
+static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record)
 {
     db_t *db;
     ds_vec_t pending;
@@ -2401,14 +2400,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
                 row[slot] = value;
                 continue;
             }
-            if (infer_scale && infer_scale[slot] && value.type == DB_DECIMAL) {
-                /* Keep the exact coefficient until the common scale is known. */
-                if (value.u.num.scale > column->scale) column->scale = value.u.num.scale;
-                row[slot] = value;
-            } else {
-                status = db_copy_cell(db, column, &value, &row[slot]);
-                if (status != DB_OK) goto done;
-            }
+            status = db_copy_cell(db, column, &value, &row[slot]);
+            if (status != DB_OK) goto done;
         }
         if (batch) source_row++;
         if (stmt->default_key && row[table->primary].type != DB_NULL) {
@@ -2478,18 +2471,6 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     }
     count = ds_vec_size(&pending);
     if (!count) goto done;
-    if (infer_scale) for (j = 0; j < width; j++) {
-        if (!infer_scale[j]) continue;
-        column = (db_column_t *)ds_vec_at(&table->columns, j);
-        for (i = 0; i < count; i++) {
-            if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; goto done; }
-            row = *(db_value_t **)ds_vec_at(&pending, i);
-            value = row[j];
-            if (value.type == DB_NULL || value.u.num.scale == column->scale) continue;
-            status = db_copy_cell(db, column, &value, &row[j]);
-            if (status != DB_OK) goto done;
-        }
-    }
     if (count > DB_ROW_ID_MAX - table->last_id || count > DB_NONE - ds_vec_size(&table->rows)) {
         status = db_fail(db, DB_LIMIT, 0, "row count overflow"); goto done;
     }
@@ -3255,6 +3236,11 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->scale = ins->value.u.cast.scale;
         out->char_limit = ins->value.u.cast.char_limit;
         out->fixed_char = ins->value.u.cast.fixed_char;
+        if (out->type == DB_DECIMAL && !out->precision) {
+            /* To unconstrained NUMERIC: each value keeps its scale. */
+            out->precision = DB_PRECISION;
+            return 1;
+        }
     } else if (out->type == DB_DECIMAL) {
         out->scale = decimal_scale(s, ins);
         if (ins->op == OP_AGG) {
@@ -5447,7 +5433,6 @@ static db_status_t create_from_query(db_stmt_t *s)
     db_change_t entry, *record;
     db_status_t status;
     size_t i, mark;
-    unsigned char infer_scale[DB_MAX_COLUMNS];
     db = s->db;
     mark = ds_vec_size(&db->journal);
     if (s->or_replace && ds_rh_map_contains(&db->catalog, &s->table_name)) {
@@ -5471,7 +5456,10 @@ static db_status_t create_from_query(db_stmt_t *s)
     for (i = 0; i < s->insert_width; i++) {
         db_column_t *column;
         column = (db_column_t *)ds_vec_at(&s->columns, i);
-        infer_scale[i] = result_column(s->insert_source, i, column);
+        /* A decimal whose scale depends on the rows is unconstrained
+         * NUMERIC, as in PostgreSQL: each row keeps its value's scale. */
+        if (result_column(s->insert_source, i, column) && column->type == DB_DECIMAL)
+            column->precision = column->scale = 0;
         if (column->type == DB_NULL) column->type = DB_TEXT;
     }
     memset(&entry, 0, sizeof(entry));
@@ -5495,7 +5483,7 @@ static db_status_t create_from_query(db_stmt_t *s)
             status = db_alloc_error(db); goto done;
         }
         record = (db_change_t *)ds_vec_back(&db->journal);
-        status = insert_rows(s, table, record, infer_scale);
+        status = insert_rows(s, table, record);
         if (status != DB_OK || !s->changes) ds_vec_pop(&db->journal, NULL);
         else record->count = s->changes;
     }
@@ -6141,7 +6129,7 @@ static db_status_t written_changes(db_stmt_t *stmt)
     status = versioning_rules(stmt, &history);
     if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
-    if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL, NULL);
+    if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL);
     /* A statement prepared before its schema was dropped creates nothing. */
     if ((stmt->kind == ST_CREATE && stmt->table_name && schema_missing(db, stmt->table_name)) ||
         (stmt->kind == ST_RENAME_TABLE && stmt->new_name && schema_missing(db, stmt->new_name)))
@@ -6324,7 +6312,7 @@ static db_status_t written_changes(db_stmt_t *stmt)
         status = db_truncate_table(db, record);
         if (status == DB_OK)
             stmt->changes = ds_vec_size(&record->retired->rows) - record->retired->holes;
-    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, stmt->table, record, NULL);
+    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, stmt->table, record);
     else status = db_mutate(stmt, record);
     if (status != DB_OK) {
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
@@ -10236,7 +10224,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = db_paged_validate(stmt);
         if (status == DB_OK && stmt->returning) status = batch_create(stmt);
         if (status == DB_OK) status = stmt->kind == ST_INSERT ?
-            insert_rows(stmt, stmt->table, NULL, NULL) : db_paged_mutate(stmt);
+            insert_rows(stmt, stmt->table, NULL) : db_paged_mutate(stmt);
         if (status == DB_OK && stmt->returning) {
             stmt->state = ST_RUNNING;
             return DB_OK;

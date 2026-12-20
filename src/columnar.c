@@ -667,7 +667,10 @@ current:
                       : NULL;
             c->type = col ? (int)col->type : DB_NULL;
             c->scale = col ? (int)col->scale : 0;
-            if (!col || (!mirror_type(c->type) && !text_column(col))) {
+            /* Keys are at the column's scale: an unconstrained NUMERIC
+             * column, whose values keep their own, is read by rows. */
+            if (!col || (!mirror_type(c->type) && !text_column(col)) ||
+                (c->type == DB_DECIMAL && !col->precision)) {
                 c->failed = 1;
                 ok = 0;
                 break;

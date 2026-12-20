@@ -3343,8 +3343,10 @@ static void test_create_as(void)
     expect_error(db, "CREATE TABLE bad(a,a) AS TABLE v", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(a) AS TABLE v", DB_TYPE);
     expect_error(db, "CREATE TABLE bad AS SELECT 1 WITH NO", DB_SYNTAX);
-    expect_error(db, "CREATE TABLE bad AS VALUES (1234567890123456789012345678901234567.0),"
-                     "(0.001)", DB_RANGE);
+    /* Its column is unconstrained NUMERIC: each row keeps its scale. */
+    CHECK(execute(db, "CREATE TABLE wide AS VALUES (1234567890123456789012345678901234567.0),(0.001)") == 2);
+    scalar(db, "SELECT COUNT(*) FROM wide WHERE column1 IN (1234567890123456789012345678901234567,0.001)",
+           DB_INTEGER, 2);
     expect_error(db, "TABLE bad", DB_NOT_FOUND);
 
     execute(db, "BEGIN");

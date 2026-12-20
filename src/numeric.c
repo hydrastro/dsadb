@@ -460,6 +460,32 @@ static db_status_t assign_double(db_t *db, const db_column_t *c, const db_value_
     value = v->u.real;
     places = c->type == DB_DECIMAL ? c->scale : 0;
     if (fabs(value) >= 1e38) return db_fail(db, DB_RANGE, 0, "numeric assignment outside column range");
+    if (c->type == DB_DECIMAL && !c->precision) {
+        /* Unconstrained: fifteen significant digits, as PostgreSQL turns
+         * a double into numeric. */
+        int exponent, digits;
+        char *e, *end;
+        sprintf(text, "%.14e", fabs(value));
+        e = strchr(text, 'e');
+        if (!e) return db_fail(db, DB_RANGE, 0, "numeric assignment outside column range");
+        exponent = atoi(e + 1);
+        for (end = e; end > text && end[-1] == '0'; end--) {}
+        if (end > text && end[-1] == '.') end--;
+        digits = (int)(end - text) - (end - text > 1 ? 1 : 0);
+        places = digits - 1 - exponent;
+        if (places < 0) places = 0;
+        digits = exponent > 0 ? exponent + 1 : 1;
+        if (places + digits > DB_PRECISION) places = DB_PRECISION - digits;
+        if (places < 0) places = 0;
+        sprintf(text, "%.*f", places, value);
+        if (decimal_point() != '.') {
+            char *p;
+            for (p = text; *p; p++) if (*p == decimal_point()) *p = '.';
+        }
+        status = db_parse_number(db, text, strlen(text), 0, DB_DECIMAL, 0, &exact);
+        if (status != DB_OK) return status;
+        return db_numeric_assign(db, c, &exact, out);
+    }
     /* Two guard digits, within the 38 digits an exact value can hold. */
     sprintf(text, "%.0f", fabs(value));
     places += 2;
@@ -488,6 +514,13 @@ db_status_t db_numeric_assign(db_t *db, const db_column_t *c,
     if (c->type == DB_DOUBLE) return db_double_value(db, db_to_double(v), 0, out);
     if (v->type == DB_DOUBLE) return assign_double(db, c, v, out);
     unpack(v,&a,&neg,&scale);
+    if (c->type == DB_DECIMAL && !c->precision) {
+        /* Unconstrained: the value as it is, within 38 digits. */
+        trim(&a);
+        if (a.n > DB_PRECISION) goto range;
+        pack(out, DB_DECIMAL, &a, neg, scale);
+        return DB_OK;
+    }
     drop = scale - (c->type == DB_DECIMAL ? c->scale : 0);
     /* Fractions round half away from zero, for integer targets as well
      * (SQL:2023 lets an implementation round or truncate). */

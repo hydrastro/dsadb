@@ -1714,8 +1714,11 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         if (p->token == TK_LPAREN) display_width(p, 0);
     }
     else if (take_keyword(p, "decimal") || take_keyword(p, "numeric")) {
+        /* Without a precision: PostgreSQL's unconstrained numeric (and
+         * Oracle's NUMBER), each value keeping its own scale (precision
+         * 0); the standard leaves it to the implementation. */
         column->type = DB_DECIMAL;
-        column->precision = DB_PRECISION;
+        column->precision = 0;
         if (p->token != TK_LPAREN) return 1;
         advance(p);
         if (p->token != TK_NUMBER || !p->number || p->number > DB_PRECISION) {
