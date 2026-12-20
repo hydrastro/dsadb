@@ -336,32 +336,36 @@ static unsigned long magnitude_hash(magnitude_t *a, int neg, int scale)
     return ds_hash_combine32(h, (unsigned long)((scale-drop)*2+neg));
 }
 
-/* A DOUBLE equal to an exact value hashes like it: integral values use
- * their full digits, others their shortest round-trip decimal digits. */
+/* Comparisons with a DOUBLE compare doubles (db_value_compare converts
+ * both sides), so a DOUBLE hashes as the double it is: an integral one
+ * within a long as the INTEGER would, any other by its bits. An exact
+ * value that is not integral hashes as the double it converts to. */
 static unsigned long double_hash(double value)
 {
-    char text[64], *p;
-    magnitude_t a;
-    int neg, scale, point;
     if (value == 0.0) return 0;
     if (floor(value) == value && value >= (double)LONG_MIN && value < -(double)LONG_MIN)
         return DB_LONG_HASH((long)value);
-    if (fabs(value) < 1e38 && floor(value) == value) {
-        sprintf(text, "%.0f", value);
-    } else db_format_double(value, text);
-    if (strchr(text, 'e') || strchr(text, 'E'))
-        return ds_hash_combine32(ds_hash_fnv1a32(&value, sizeof(value)), (unsigned long)DB_DOUBLE);
-    neg = text[0] == '-';
-    a.n = scale = point = 0;
-    for (p = text + neg; *p && a.n < (int)sizeof(a.d); p++) {
-        if (*p < '0' || *p > '9') { point = 1; continue; }
-        shift(&a, 1);
-        if (!a.n) a.n = 1;
-        a.d[0] = (unsigned char)(*p - '0');
-        scale += point;
-    }
-    trim(&a);
-    return magnitude_hash(&a, neg, scale);
+    return ds_hash_combine32(ds_hash_fnv1a32(&value, sizeof(value)), (unsigned long)DB_DOUBLE);
+}
+
+/* Powers of ten a double holds exactly. */
+static const double exact_tens[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+    1e19, 1e20, 1e21, 1e22
+};
+
+/* The double an exact value converts to, as db_to_double gives it: from
+ * its digits when there are at most 15 of them and its scale is at most
+ * 22, since one division of two exact doubles rounds correctly. */
+static double digits_double(const db_value_t *v, const magnitude_t *a, int negative, int scale)
+{
+    double x;
+    int top;
+    for (top = a->n; top > 0 && !a->d[top - 1]; top--) {}
+    if (top > 15 || scale < 0 || scale > 22) return db_to_double(v);
+    for (x = 0.0; top-- > 0;) x = x * 10.0 + (double)a->d[top];
+    x /= exact_tens[scale];
+    return negative ? -x : x;
 }
 
 unsigned long db_numeric_hash(const db_value_t *v)
@@ -403,7 +407,9 @@ unsigned long db_numeric_hash(const db_value_t *v)
             if (neg && !n) return DB_LONG_HASH(0L);
         }
     }
-    return magnitude_hash(&a, neg, scale);
+    /* Intervals meet only intervals: their digits. */
+    if (db_is_interval(v->type)) return magnitude_hash(&a, neg, scale);
+    return double_hash(digits_double(v, &a, neg, scale));
 }
 
 /* Exact targets round a DOUBLE half away from zero, like ROUND. */

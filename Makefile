@@ -282,6 +282,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/cursors.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/schemas.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/collection_types.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/numeric_hashing.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/privileges.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/routines.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/conformance.py $(abspath $(PYTHON_MODULE))

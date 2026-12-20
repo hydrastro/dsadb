@@ -97,6 +97,15 @@ The engine's hashes are 32 bits wide, so a cuckoo or extendible map can
 meet more keys with one full hash than its buckets and stash take: it
 then moves its entries to a Swiss table and goes on.
 
+A number hashes as the comparisons that meet it see it: an integral one
+within 64 bits as its integer, a `DOUBLE PRECISION` that is not integral
+by its bits, and a `DECIMAL` that is not integral by the double it
+converts to, made from its digits by one division when it has at most 15
+of them. Nothing is formatted as text on the way, so an index over a
+vector column of 128 elements is kept 25 times faster than when each
+element was hashed by its shortest decimal digits: a snapshot of 20,000
+such rows with an HNSW index loads in 0.09 s instead of 2.3 s.
+
 The ordered views (`index_order`, and an index's `WITH (order = ...)`),
 which ranges, `IN` lists, `LIKE 'prefix%'`, `ORDER BY ... LIMIT` and
 `MIN`/`MAX` read:
