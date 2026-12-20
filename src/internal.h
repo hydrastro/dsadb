@@ -3470,6 +3470,8 @@ void db_count_change(const db_change_t *entry);
 /* columnar.c */
 db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state);
 db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, long total, unsigned long count);
+db_status_t db_average_total_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, const db_value_t *total,
+                                   unsigned long count);
 int db_columnar_column(db_stmt_t *s, size_t column, const long **values, const unsigned char **valid);
 db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, const unsigned char **out,
                              size_t *rows);
@@ -3478,6 +3480,7 @@ int db_columnar_range(db_stmt_t *s, size_t column, long *low, long *high, size_t
  * once mirrored (-1 otherwise), a key as its value, and a DATE key's step. */
 int db_columnar_typed(int type);
 int db_columnar_type(db_stmt_t *s, size_t column);
+void db_columnar_decode_column(db_stmt_t *s, size_t column, long key, db_value_t *out);
 void db_columnar_decode(long key, int type, db_value_t *out);
 long db_columnar_day(void);
 /* A TEXT column's string of a code: its bytes are the mirror's, valid

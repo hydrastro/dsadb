@@ -2378,6 +2378,20 @@ db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *stat
     return status;
 }
 
+/* The same for an exact total (a DECIMAL), as folding its values one at a
+ * time would leave the state: the digits' sum is exact either way. */
+db_status_t db_average_total_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, const db_value_t *total,
+                                   unsigned long count)
+{
+    db_average_t *avg;
+    db_status_t status;
+    if (!count) return DB_OK;
+    avg = average_state(agg, state);
+    status = db_average_add(s->db, avg, total, 0);
+    if (status == DB_OK) avg->count += count - 1;
+    return status;
+}
+
 /* GROUP BY one INTEGER column, or such a column modulo a constant, of one
  * resident table, with COUNT, SUM, MIN, MAX and AVG of INTEGER columns
  * (no FILTER, DISTINCT or ORDER BY): the groups folded from the column
@@ -2476,8 +2490,8 @@ static db_status_t columnar_states(db_stmt_t *s, const unsigned int *row_group, 
             if (agg->kind == AGG_COUNT) st->u.basic.integer = (long)tally[e];
             else if (agg->kind == AGG_AVG) status = db_average_total(s, agg, st, acc[e], tally[e]);
             else if (has[e])
-                db_columnar_decode(
-                    acc[e], (int)((const db_instruction_t *)ds_vec_data(&agg->argument->code))->result_type, st);
+                db_columnar_decode_column(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index,
+                                          acc[e], st);
         }
     }
     db_free(s->db, acc);
@@ -2544,8 +2558,9 @@ static db_status_t columnar_multi_entries(db_stmt_t *s, size_t stride, size_t of
         ins = (const db_instruction_t *)ds_vec_data(&agg->argument->code);
         if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN ||
             (ins->result_type != DB_INTEGER &&
-             (!db_columnar_typed(ins->result_type) || (agg->kind != AGG_COUNT && agg->kind != AGG_MIN &&
-                                                       agg->kind != AGG_MAX))))
+             (!db_columnar_typed(ins->result_type) ||
+              (agg->kind != AGG_COUNT && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
+               (agg->kind != AGG_SUM || ins->result_type != DB_DECIMAL)))))
             return DB_DONE;
         if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
             (agg->kind != AGG_AVG || sizeof(long) < 8))
@@ -2708,8 +2723,9 @@ static db_status_t columnar_group_entries(db_stmt_t *s, size_t stride, size_t of
          * INTEGERs. */
         if (ds_vec_size(&agg->argument->code) != 1 || ins->op != OP_COLUMN ||
             (ins->result_type != DB_INTEGER &&
-             (!db_columnar_typed(ins->result_type) || (agg->kind != AGG_COUNT && agg->kind != AGG_MIN &&
-                                                       agg->kind != AGG_MAX))))
+             (!db_columnar_typed(ins->result_type) ||
+              (agg->kind != AGG_COUNT && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&
+               (agg->kind != AGG_SUM || ins->result_type != DB_DECIMAL)))))
             return DB_DONE;
         /* AVG's total takes 62 bits. */
         if (agg->kind != AGG_COUNT && agg->kind != AGG_SUM && agg->kind != AGG_MIN && agg->kind != AGG_MAX &&

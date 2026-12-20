@@ -11,7 +11,11 @@ every kind of write the mirror must notice: inserts (one, many, INSERT
 deletes, upserts, MERGE, TRUNCATE, VACUUM, rollbacks, savepoints,
 foreign key cascades from a parent, a column added, an index created and
 a reopened live directory. Also the queries the mirror leaves to the rows
-(OR, expressions, AVG, joins) and the overflow error of SUM.
+(OR, expressions, AVG, joins) and the overflow error of SUM; and DECIMAL
+columns, whose keys are their digits at the column's scale: their SUM,
+MIN, MAX, AVG and COUNT, grouped or not, under comparisons with literals
+of any scale (one the column cannot hold exactly leaves the query to the
+rows), through writes, NULLs and sums past a long.
 
 Usage: columnar.py DSADB_MODULE.so [ROUNDS]
 """
@@ -219,6 +223,71 @@ def rounds(dsadb, count, root):
         db.close()
 
 
+def decimal_value(rng, scale, wide=False):
+    if rng.random() < 0.1:
+        return None
+    units = rng.randint(-10 ** 9, 10 ** 9) if wide else rng.randint(-5000, 5000)
+    return "%s" % (units / (10 ** scale)) if scale else str(units)
+
+
+def decimal_literal(rng):
+    whole = rng.randint(-60, 60)
+    return rng.choice(("%d" % whole, "%d.5" % whole, "%d.25" % whole, "%d.125" % whole, "%d.10" % whole,
+                       "%d.005" % whole, "%d.0000" % whole))
+
+
+def decimal_rounds(dsadb, count):
+    for seed in range(count):
+        rng = random.Random(1000 + seed)
+        CONTEXT.update(seed=1000 + seed, options="decimal")
+        db = dsadb.connect()
+        db.execute("CREATE TABLE dm (id INTEGER PRIMARY KEY, g INTEGER, m DECIMAL(9,2), n DECIMAL(18,4), "
+                   "w DECIMAL(38,0))")
+        nxt = [0]
+
+        def insert():
+            nxt[0] += 1
+            db.execute("INSERT INTO dm VALUES (?, ?, CAST(? AS DECIMAL(9,2)), CAST(? AS DECIMAL(18,4)), "
+                       "CAST(? AS DECIMAL(38,0)))",
+                       (nxt[0], rng.randint(0, 6), decimal_value(rng, 2), decimal_value(rng, 4),
+                        None if rng.random() < 0.1 else str(rng.choice((1, -1)) * rng.randint(0, 10 ** 18))))
+        for _ in range(300):
+            insert()
+        for step in range(150):
+            roll = rng.random()
+            if roll < 0.4:
+                insert()
+            elif roll < 0.6:
+                db.execute("UPDATE dm SET m = CAST(? AS DECIMAL(9,2)) WHERE id = ?",
+                           (decimal_value(rng, 2), rng.randint(1, nxt[0])))
+            elif roll < 0.7:
+                db.execute("DELETE FROM dm WHERE id = ?", (rng.randint(1, nxt[0]),))
+            elif roll < 0.75:
+                db.execute("UPDATE dm SET n = n * 2 WHERE g = ?", (rng.randint(0, 6),))
+            for _ in range(3):
+                column = rng.choice(("m", "n", "w"))
+                aggs = ["%s(%s)" % (rng.choice(("SUM", "MIN", "MAX", "AVG", "COUNT")), rng.choice(("m", "n", "w")))
+                        for _ in range(rng.randint(1, 3))]
+                terms = []
+                for _ in range(rng.choice((0, 1, 1, 2))):
+                    shape = rng.random()
+                    if shape < 0.7:
+                        terms.append("%s %s %s" % (column, rng.choice(("=", "<>", "<", "<=", ">", ">=")),
+                                                   decimal_literal(rng)))
+                    else:
+                        low = decimal_literal(rng)
+                        terms.append("%s BETWEEN %s AND %s + 20" % (column, low, low))
+                sql = "SELECT %s FROM dm" % ", ".join(aggs)
+                if terms:
+                    sql += " WHERE " + " AND ".join(terms)
+                if rng.random() < 0.4:
+                    key = rng.choice(("g", "g % 3"))
+                    sql = "SELECT %s, %s FROM dm%s GROUP BY %s" % (
+                        key, ", ".join(aggs), (" WHERE " + " AND ".join(terms)) if terms else "", key)
+                both(db, sql)
+        db.close()
+
+
 def fixed(dsadb):
     db = dsadb.connect()
     db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER, d DOUBLE PRECISION)")
@@ -374,6 +443,7 @@ def main():
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 6
     fixed(dsadb)
     memory(dsadb)
+    decimal_rounds(dsadb, max(2, count // 2))
     with tempfile.TemporaryDirectory() as root:
         rounds(dsadb, count, root)
     print("columnar checks passed: %d over %d rounds" % (CHECKS[0], count))

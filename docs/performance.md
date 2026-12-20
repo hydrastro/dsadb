@@ -384,20 +384,22 @@ DELETE through them against a twin table.
 ## Column mirrors: aggregates a column at a time
 
 An aggregate query over one table can run over arrays of the table's
-INTEGER, DOUBLE PRECISION, DATE, TIME, TIMESTAMP and VARCHAR or TEXT
-columns instead of its rows, as a column store reads them. The
+INTEGER, DECIMAL, DOUBLE PRECISION, DATE, TIME, TIMESTAMP and VARCHAR
+or TEXT columns instead of its rows, as a column store reads them. The
 first such query builds an array for each column it reads, in one pass
 over the rows; the queries after it read only the arrays, a column at a
 time, until a write changes the table. `SET columnar_scans = off` (or a
 build with `-DDSADB_DEFAULT_COLUMNAR_SCANS=0`) keeps every query on rows.
 
 Each array holds a column's values as 64-bit keys that sort as the
-values do: an INTEGER as itself, a DATE, TIME or TIMESTAMP as
+values do: an INTEGER as itself, a DECIMAL as its digits at the
+column's scale (12.34 in a DECIMAL(10,2) as 1234), a DATE, TIME or TIMESTAMP as
 microseconds from day 0, a DOUBLE as its bits with the negative ones'
 magnitude flipped, a string as its code in the column's dictionary
 (each distinct string numbered in the order the rows show it). A column
 with a value that has no key (a DOUBLE -0.0, which equals 0.0 but
-prints apart) stays on rows, as do zoned datetimes, whose UTC instant is
+prints apart; a DECIMAL whose digits pass 63 bits, or whose scale is
+not the column's) stays on rows, as do zoned datetimes, whose UTC instant is
 not their whole value, and strings under a collation other than the
 default, CHAR columns and enumerations, whose equality is not their
 bytes'.
@@ -405,12 +407,16 @@ bytes'.
 What the arrays answer: `COUNT(*)`; `COUNT`, `MIN` and `MAX` of any of
 those columns (strings by code point, as the default collation orders
 them: the codes the kept rows hold are marked, then their strings
-compared once each); `SUM` and `AVG` of INTEGERs, and of DOUBLEs through the
+compared once each); `SUM` and `AVG` of INTEGERs; `SUM` and `AVG` of
+DECIMALs as the exact total of their keys (grouped too for `SUM`; a
+total past 63 bits goes through the fold instead), and of DOUBLEs through the
 row path's own fold, over the values in the rows' order, so the
 rounding is the same; a WHERE of comparisons (`=`, `<>`, `<`, `<=`,
 `>`, `>=`, `BETWEEN`) between a column, or an INTEGER column modulo a
 constant, and constants or parameters of the column's type (or INTEGERs
-against a DOUBLE), and `=`, `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`
+against a DOUBLE, and INTEGERs or DECIMALs of any scale the column holds
+exactly against a DECIMAL: `amount > 500.25` in a DECIMAL(10,2), not
+`amount > 500.255`, which stays on rows), and `=`, `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`
 between a string column and strings (equality by code; an ordering by a
 table of the codes that pass, made once per query from the dictionary;
 a string no row holds matches nothing, at once), and `IS [NOT] NULL`,
@@ -432,6 +438,11 @@ way, the groups in the same order, and a SUM past the INTEGER range fails
 as it does on rows; a randomized test compares the two paths after
 inserts, updates, deletes, rollbacks, savepoints, cascades, VACUUM,
 ALTER TABLE and reopening, with each grouping strategy.
+
+On a million rows of a DECIMAL(10,2) `amount` in 50 regions, `SUM(amount)`
+took 0.7 ms on the arrays against 34 ms on rows, `AVG(amount)` 1.2 against
+65 ms, `SUM` and `MAX` under `WHERE amount > 500.25` 2.5 against 162 ms,
+and `SUM` and `MIN` grouped by region 7 against 131 ms.
 
 Median times through the Python module, a table of `id`, `grp` (100
 values) and `val` (1,000 values), on rows and on the arrays:

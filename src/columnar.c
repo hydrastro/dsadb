@@ -36,6 +36,7 @@ typedef struct mirror_column {
     int type;                      /* The column's: DB_INTEGER, DB_TEXT, or one mirror_type takes. */
     mirror_dict_t *dict;           /* DB_TEXT. */
     long *values;                  /* Keys (encode): in the values' order. */
+    int scale;                     /* DB_DECIMAL: the column's, of every key (the value times ten to it). */
     unsigned char *valid;
     long low, high;                /* The valid values' range, when any is. */
     size_t count;                  /* Valid values. */
@@ -83,11 +84,60 @@ static int mirror_type(int type)
 {
     if (type == DB_INTEGER) return 1;
     if (sizeof(long) < 8 || sizeof(double) != sizeof(long)) return 0;
-    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP || type == DB_DOUBLE;
+    return type == DB_DATE || type == DB_TIME || type == DB_TIMESTAMP || type == DB_DOUBLE || type == DB_DECIMAL;
 }
 
-static int encode(const db_value_t *v, int type, long *out)
+/* An exact value (or an INTEGER) as a DECIMAL column's key: its digits
+ * times ten to the column's scale, when they fit a long and no digit is
+ * lost; else 0. */
+static int decimal_key(const db_value_t *v, int scale, long *out)
 {
+    unsigned long n;
+    int i, s, negative;
+    if (v->type == DB_INTEGER) {
+        negative = v->u.basic.integer < 0;
+        n = negative ? 0UL - (unsigned long)v->u.basic.integer : (unsigned long)v->u.basic.integer;
+        s = 0;
+    } else if (v->type == DB_DECIMAL) {
+        negative = v->u.num.negative;
+        s = v->u.num.scale;
+        for (i = DB_PRECISION / 2 - 1; i >= 0 && !v->u.num.pair[i]; i--) {}
+        for (n = 0; i >= 0; i--) {
+            if (n > (ULONG_MAX - 99UL) / 100UL) return 0;
+            n = n * 100UL + v->u.num.pair[i];
+        }
+    } else return 0;
+    for (; s > scale; s--) {
+        if (n % 10UL) return 0;
+        n /= 10UL;
+    }
+    for (; s < scale; s++) {
+        if (n > ULONG_MAX / 10UL) return 0;
+        n *= 10UL;
+    }
+    if (n > (unsigned long)LONG_MAX) return 0;
+    *out = negative ? -(long)n : (long)n;
+    return 1;
+}
+
+static void decimal_value(long key, int scale, db_value_t *out)
+{
+    unsigned long n;
+    int i;
+    db_value_clear(out);
+    out->type = DB_DECIMAL;
+    out->u.num.negative = (unsigned char)(key < 0);
+    out->u.num.scale = (unsigned char)scale;
+    n = key < 0 ? 0UL - (unsigned long)key : (unsigned long)key;
+    for (i = 0; n; i++) {
+        out->u.num.pair[i] = (unsigned char)(n % 100UL);
+        n /= 100UL;
+    }
+}
+
+static int encode(const db_value_t *v, int type, int scale, long *out)
+{
+    if (type == DB_DECIMAL) return decimal_key(v, scale, out);
     if ((int)v->type != type) return 0;
     switch (type) {
     case DB_INTEGER:
@@ -117,8 +167,12 @@ static int encode(const db_value_t *v, int type, long *out)
     }
 }
 
-static void decode(long key, int type, db_value_t *out)
+static void decode(long key, int type, int scale, db_value_t *out)
 {
+    if (type == DB_DECIMAL) {
+        decimal_value(key, scale, out);
+        return;
+    }
     db_value_clear(out);
     out->type = (db_type_t)type;
     if (type == DB_INTEGER) out->u.basic.integer = key;
@@ -327,7 +381,7 @@ static int dict_key(db_t *db, struct db_column_mirror *m, mirror_column_t *c, co
 /* A value's key in column c: the dictionary's for TEXT. */
 static int column_key(db_t *db, struct db_column_mirror *m, mirror_column_t *c, const db_value_t *v, long *out)
 {
-    return c->type == DB_TEXT ? dict_key(db, m, c, v, out) : encode(v, c->type, out);
+    return c->type == DB_TEXT ? dict_key(db, m, c, v, out) : encode(v, c->type, c->scale, out);
 }
 
 static void drop_columns(db_t *db, struct db_column_mirror *m)
@@ -612,6 +666,7 @@ current:
                       ? (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, missing[j])
                       : NULL;
             c->type = col ? (int)col->type : DB_NULL;
+            c->scale = col ? (int)col->scale : 0;
             if (!col || (!mirror_type(c->type) && !text_column(col))) {
                 c->failed = 1;
                 ok = 0;
@@ -732,16 +787,25 @@ static const db_value_t *constant_of(const db_stmt_t *s, const db_instruction_t 
 
 /* A constant as a key of a column of `type`: of the type itself, or an
  * INTEGER under a DOUBLE (32 bits: exact). */
-static int constant_key(const db_value_t *v, int type, long *out)
+/* A DECIMAL column's scale, which its keys and its constants take. */
+static int column_scale(const db_stmt_t *s, size_t column)
+{
+    const db_column_t *c;
+    if (!s->table || column >= ds_vec_size((ds_vec_t *)&s->table->columns)) return 0;
+    c = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, column);
+    return (int)c->scale;
+}
+
+static int constant_key(const db_value_t *v, int type, int scale, long *out)
 {
     if (type == DB_DOUBLE && v->type == DB_INTEGER) {
         db_value_t d;
         db_value_clear(&d);
         d.type = DB_DOUBLE;
         d.u.real = (double)v->u.basic.integer;
-        return encode(&d, type, out);
+        return encode(&d, type, 0, out);
     }
-    return encode(v, type, out);
+    return encode(v, type, scale, out);
 }
 
 static int flip(int op)
@@ -818,7 +882,7 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
                 if (b->constant->type != DB_TEXT || b->constant->zone || b->constant->u.basic.integer) return 0;
                 terms[used].text = b->constant;
                 b->value = -1;
-            } else if (!constant_key(b->constant, a->type, &b->value))
+            } else if (!constant_key(b->constant, a->type, column_scale(s, a->column), &b->value))
                 return 0;
             terms[used].accept = NULL;
             terms[used].nulls = 0;
@@ -855,8 +919,8 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
                 terms[used].text = c[0];
                 terms[used + 1].text = c[1];
                 lo->value = hi->value = -1;
-            } else if (!constant_key(lo->constant, x->type, &lo->value) ||
-                       !constant_key(hi->constant, x->type, &hi->value))
+            } else if (!constant_key(lo->constant, x->type, column_scale(s, x->column), &lo->value) ||
+                       !constant_key(hi->constant, x->type, column_scale(s, x->column), &hi->value))
                 return 0;
             terms[used].column = terms[used + 1].column = x->column;
             terms[used].type = terms[used + 1].type = x->type;
@@ -1089,6 +1153,33 @@ static db_status_t sum_column(db_stmt_t *s, db_value_t *state, const mirror_colu
     return DB_OK;
 }
 
+/* A SUM of DECIMALs from their keys: the exact total, as the fold gives
+ * it (at the column's scale), when it stays within a long; 0 when it
+ * leaves it, for the fold to add the values instead. */
+static int decimal_sum(const mirror_column_t *c, const unsigned char *mask, size_t n, db_value_t *state)
+{
+    size_t i;
+    long w;
+    int any;
+    unsigned long bound;
+    w = 0;
+    any = 0;
+    bound = c->low < 0 ? 0UL - (unsigned long)c->low : (unsigned long)c->low;
+    if (c->high > 0 && (unsigned long)c->high > bound) bound = (unsigned long)c->high;
+    if (!c->count || bound <= (unsigned long)LONG_MAX / c->count) w = db_simd_sum(c->values, c->valid, mask, n, &any);
+    else
+        for (i = 0; i < n; i++) {
+            long v;
+            if (!(mask[i] & c->valid[i])) continue;
+            v = c->values[i];
+            if ((v > 0 && w > LONG_MAX - v) || (v < 0 && w < LONG_MIN - v)) return 0;
+            w += v;
+            any = 1;
+        }
+    if (any) decimal_value(w, c->scale, state);
+    return 1;
+}
+
 /* A table of the catalog, under its own name: its writes go through the
  * statements that keep the stamps. Derived tables, CTEs and transition
  * tables are filled again, and sorted, as their queries run. */
@@ -1151,7 +1242,15 @@ int db_columnar_type(db_stmt_t *s, size_t column)
 
 void db_columnar_decode(long key, int type, db_value_t *out)
 {
-    decode(key, type, out);
+    decode(key, type, 0, out);
+}
+
+/* A key of the mirror's column as its value: a DECIMAL's at its scale. */
+void db_columnar_decode_column(db_stmt_t *s, size_t column, long key, db_value_t *out)
+{
+    const struct db_column_mirror *m;
+    m = s->table->mirror;
+    decode(key, m->columns[column].type, m->columns[column].scale, out);
 }
 
 long db_columnar_day(void)
@@ -1279,9 +1378,11 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
     db_table_t *t;
     size_t n, i, k, used, columns[DB_MAX_COLUMNS];
     const unsigned char *mask;
+    db_value_t total_value;
     db_status_t status;
     db = s->db;
     t = s->table;
+    db_value_clear(&total_value);
     if (!mirror_table(s) || !ds_vec_size(&s->aggregates) || ds_vec_size(&t->rows) >= (size_t)DB_INTEGER_MAX)
         return DB_DONE;
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
@@ -1374,13 +1475,21 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
                 db_columnar_text(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index, best, &x);
                 status = db_fold_value(s, agg, &state[i], x);
             }
+        } else if (c->type == DB_DECIMAL && agg->kind == AGG_SUM && decimal_sum(c, mask, n, &state[i])) {
+            /* Done: the exact total of the keys, at the column's scale. */
+        } else if (c->type == DB_DECIMAL && agg->kind == AGG_AVG && decimal_sum(c, mask, n, &total_value)) {
+            unsigned long rows;
+            rows = 0;
+            for (k = 0; k < n; k++) rows += mask[k] & c->valid[k];
+            status = db_average_total_value(s, agg, &state[i], &total_value, rows);
         } else if (c->type != DB_INTEGER && agg->kind != AGG_MIN && agg->kind != AGG_MAX) {
-            /* SUM and AVG of DOUBLEs (or of what the fold refuses): the
-             * row path's fold, over the values in the rows' order. */
+            /* SUM and AVG of DOUBLEs and DECIMALs (or of what the fold
+             * refuses): the row path's fold, over the values in the rows'
+             * order. */
             db_value_t x;
             for (k = 0; k < n && status == DB_OK; k++) {
                 if (!(mask[k] & c->valid[k])) continue;
-                decode(c->values[k], c->type, &x);
+                decode(c->values[k], c->type, c->scale, &x);
                 status = db_fold_value(s, agg, &state[i], x);
             }
         } else if (agg->kind == AGG_SUM) status = sum_column(s, &state[i], c, mask, n);
@@ -1420,7 +1529,7 @@ db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state)
             }
             if (any) {
                 db_value_clear(&state[i]);
-                decode(best, c->type, &state[i]);
+                decode(best, c->type, c->scale, &state[i]);
             }
         }
     }
