@@ -2895,7 +2895,6 @@ static int plan_vector_index(const db_stmt_t *s)
 
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
-#define REACH_PLAN " | NATIVE BREADTH FIRST SEARCH OVER CSR"
 #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
 /* What a range index's candidates come from, as EXPLAIN names it. */
@@ -2911,6 +2910,7 @@ static db_status_t describe_plan(db_stmt_t *s)
 {
     const char *access, *group, *distinct, *sort, *window;
     const char *page_build, *page_probe, *vector_name;
+    char reach[256];
     db_derived_t *source;
     db_join_t *join;
     size_t i, n;
@@ -3067,7 +3067,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         n += strlen(" | MATCH_RECOGNIZE  []") +
              strlen(source->arm_label ? source->arm_label : source->call_arguments ? "" : source->table->name) +
              strlen(source->query->plan) + (source->time_arm ? strlen(TIME_PLAN) : 0) +
-             (source->reach ? strlen(REACH_PLAN) : 0);
+             (source->reach ? (db_reach_plan(s->db, source->reach, reach, sizeof(reach)), strlen(reach)) : 0);
     if (s->pushdown) n += strlen(PUSHED_PLAN);
     for (i = keyed = 0; i < ds_vec_size(&s->joins); i++)
         if (((db_join_t *)ds_vec_at(&s->joins, i))->keyed) keyed = 1;
@@ -3088,7 +3088,10 @@ static db_status_t describe_plan(db_stmt_t *s)
         strcat(s->plan, source->query->plan);
         strcat(s->plan, "]");
         if (source->time_arm) strcat(s->plan, TIME_PLAN);
-        if (source->reach) strcat(s->plan, REACH_PLAN);
+        if (source->reach) {
+            db_reach_plan(s->db, source->reach, reach, sizeof(reach));
+            strcat(s->plan, reach);
+        }
     }
     if (s->left_filters) strcat(s->plan, " | FILTER LEFT INPUT");
     for (i = 0; i < ds_vec_size(&s->joins); i++) {

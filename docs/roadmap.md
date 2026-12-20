@@ -27,7 +27,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | --- | --- | --- |
 | SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, with their temporary files and their archive of changes sealed too, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
-| Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency built per query. Projections use the caller's grants and row policies. | Persistent adjacency maintained by writes, edge identity and path bags under updates, and GQL's path variables over quantified edges. No full SQL/PGQ or GQL conformance claim. |
+| Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency, laid out from an index on the edges that writes keep when there is one, reading only the edges a search reaches, else built per query. Projections use the caller's grants and row policies. | Edge identity and path bags under updates, and GQL's path variables over quantified edges. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. JSONB keeps documents in binary form, with PostgreSQL's operators, functions, set-returning functions and aggregates over it, and an index answering `@>` and `?`. | The jsonpath operators `@?` and `@@` (D02). |
 | KV | Ordered integer maps, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Additional value types, durable deadline indexes and network batching (K02). |
@@ -103,7 +103,9 @@ to share searches by destination. Role and row-policy tests cover both
 APIs.
 [GQL](gql.md) and `GRAPH_TABLE` now read quantified paths over the
 property-graph catalog below, and `MATCH ANY` runs this breadth-first
-search natively. Persistent graph indexes and full SQL/PGQ remain open.
+search natively, following an index on the edges' source column, which
+writes keep, when there is one ([reachability](named-graph-query.md#reachability-match-any)).
+Full SQL/PGQ remains open.
 
 ## Cross-model integration milestones
 
@@ -273,11 +275,6 @@ privileges and policies and ranks exactly.
   reads the batches' views, so decimals, datetimes and BIGINTs are
   formatted as text and parsed back. Read the stored values instead,
   and import Arrow streams as tables.
-
-### Search
-
-- **Persistent graph adjacency (G02).** Adjacency kept up to date by
-  writes, instead of the compressed adjacency built for each query.
 
 ### Languages
 

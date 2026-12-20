@@ -645,10 +645,11 @@ $(BUILD_DIR)/test-graph-dump-auth: tests/graph_dump_auth.c $(BUILD_DIR)/libdsadb
 	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
 .PHONY: test-graph-table
-test-graph-table: $(PYTHON_MODULE) $(BUILD_DIR)/test-graph-table
+test-graph-table: $(PYTHON_MODULE) $(BUILD_DIR)/test-graph-table $(BUILD_DIR)/dsadb
 	./$(BUILD_DIR)/test-graph-table
 	$(GRAPH_RUN) tests/graph_table.py
 	$(PYTHON) tests/graph_quantified.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/graph_adjacency.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 
 $(BUILD_DIR)/test-graph-table: tests/graph_table.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \

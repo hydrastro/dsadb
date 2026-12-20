@@ -12619,8 +12619,9 @@ static int graph_table_follows(const parser_t *p)
     return keyword(p, "graph_table") && followed_by(p, TK_LPAREN, NULL);
 }
 
-/* dsadb_graph_reach(lo, hi, unbounded, (starts), (edges), (vertices)): MATCH ANY's
- * native search, only in the SQL GRAPH_TABLE generates. */
+/* dsadb_graph_reach(lo, hi, unbounded, both, 'edge table', 'source', 'destination',
+ * 'vertex table', 'key', (starts), (edges), (vertices)): MATCH ANY's native
+ * search, only in the SQL GRAPH_TABLE generates. */
 static int reach_follows(const parser_t *p)
 {
     return p->graph_scans && keyword(p, "dsadb_graph_reach") && followed_by(p, TK_LPAREN, NULL);
@@ -12638,12 +12639,23 @@ static db_derived_t *reach_source(parser_t *p, char **alias)
     memset(r, 0, sizeof(*r));
     advance(p);
     expect(p, TK_LPAREN);
-    for (i = 0; i < 3 && p->status == DB_OK; i++) {
+    for (i = 0; i < 4 && p->status == DB_OK; i++) {
         if (p->token != TK_NUMBER) { parse_fail(p, DB_SYNTAX, "expected a number"); return NULL; }
         if (i == 0) r->lo = (size_t)p->number;
         else if (i == 1) r->hi = (size_t)p->number;
-        else r->unbounded = p->number != 0;
+        else if (i == 2) r->unbounded = p->number != 0;
+        else r->both = p->number != 0;
         advance(p);
+        expect(p, TK_COMMA);
+    }
+    for (i = 0; i < 5 && p->status == DB_OK; i++) {
+        const char **name;
+        size_t size;
+        name = i == 0 ? &r->edge_table : i == 1 ? &r->edge_src : i == 2 ? &r->edge_dst :
+               i == 3 ? &r->vertex_table : &r->vertex_key;
+        if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a name"); return NULL; }
+        *name = string_literal(p, &size);
+        if (!*name) return NULL;
         expect(p, TK_COMMA);
     }
     expect(p, TK_LPAREN);
@@ -12852,8 +12864,21 @@ static void graph_reach_native(db_sql_text_t *b, parser_t *p, graph_scan_t *scan
 {
     char number[96];
     graph_scan_t *scan;
-    sprintf(number, "dsadb_graph_reach(%lu, %lu, %d, (SELECT ", (unsigned long)lo, (unsigned long)hi, unbounded);
+    const char *names[5];
+    size_t i;
+    sprintf(number, "dsadb_graph_reach(%lu, %lu, %d, %d", (unsigned long)lo, (unsigned long)hi, unbounded, both);
     db_sql_put(b, number);
+    /* The tables and columns, for following an index (graph_reach.c). */
+    names[0] = edge->edge_table;
+    names[1] = edge->edge_src;
+    names[2] = edge->edge_dst;
+    names[3] = edge->dst_table;
+    names[4] = edge->dst_id;
+    for (i = 0; i < 5; i++) {
+        db_sql_put(b, ", ");
+        db_sql_text_literal(b, names[i], strlen(names[i]));
+    }
+    db_sql_put(b, ", (SELECT ");
     graph_match_key(b, "gv0", edge->src_id);
     db_sql_put(b, " AS gs, ");
     graph_match_key(b, "gv0", edge->src_id);

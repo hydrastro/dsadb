@@ -1326,6 +1326,12 @@ typedef struct db_reach {
     struct db_derived *edges, *vertices;
     size_t lo, hi;
     int unbounded;
+    /* Where the edges come from, for following an index on them instead
+     * (graph_adjacency): the edge table and its source and destination
+     * columns, read both ways when both, and the destination vertices'
+     * table and key. NULL when the SQL named none. */
+    const char *edge_table, *edge_src, *edge_dst, *vertex_table, *vertex_key;
+    int both;
 } db_reach_t;
 
 typedef struct db_derived {
@@ -1458,6 +1464,8 @@ void db_pattern_free(db_t *db, struct db_pattern *pattern);
 int db_pattern_excludes(const struct db_pattern *pattern);
 db_status_t db_match_materialize(db_stmt_t *s, db_derived_t *d);
 db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d);
+/* EXPLAIN's words for the search: over the CSR, or the indexes it follows. */
+void db_reach_plan(db_t *db, const db_reach_t *r, char *out, size_t room);
 db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d);
 
 /* COPY (PostgreSQL), LOAD DATA and SELECT ... INTO OUTFILE (MySQL): rows
@@ -1971,6 +1979,7 @@ enum {
     DB_SETTING_HNSW_KEEP_GRAPHS,
     DB_SETTING_INCREMENTAL_MAINTENANCE,
     DB_SETTING_HNSW_QUANTIZATION,
+    DB_SETTING_GRAPH_ADJACENCY,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3352,6 +3361,8 @@ void db_index_shift(db_table_t *t, size_t column, int delta);
 db_index_t *db_index_named(db_t *db, const char *name, db_table_t **table, db_unique_t **unique);
 size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,
                      size_t capacity);
+db_status_t db_index_each(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key,
+                          db_status_t (*visit)(void *user, const db_value_t *row), void *user);
 int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count, const db_value_t *key);
 unsigned long db_tuple_hash(const db_value_t *cells, size_t width);
 db_status_t db_index_check(db_t *db, db_table_t *t);

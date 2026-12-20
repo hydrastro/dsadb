@@ -206,6 +206,39 @@ search from one vertex of 100,000 over 300,000 edges reaching 94,000
 vertices went from 573 ms as a recursive query to 113 ms; short searches
 cost about the same either way, the edge read setting the floor.
 
+An index on the edge table's source column lifts that floor. The index is
+an adjacency list that writes keep: an insert links its row into the
+chain of its source, a delete or an update unlinks it, a rollback (or a
+session's transaction parked while another runs, or commits a snapshot
+must not see) undoes both, and opening the database links the rows
+again. With one, the search reads a vertex's edges from the index the
+first time a search could leave that vertex, numbering vertices as it
+meets them, so what it lays out is the CSR of the part of the graph the
+searches reach, and nothing else is read. An edge pattern without
+direction needs an index on the destination column too.
+`graph_adjacency` (default `auto`, `DSADB_DEFAULT_GRAPH_ADJACENCY`)
+chooses: `index` always follows the indexes when they are there; `build`
+always reads every edge; `auto` follows them, but builds when the starts
+are a quarter of the vertices or more, and gives up following once it
+has read a quarter of the edges, where the build's sequential reads win.
+Row security that limits the session on either table means building, as
+the policies are in the queries. `EXPLAIN` shows `NATIVE BREADTH FIRST
+SEARCH OVER INDEX road_a` (`OVER INDEXES road_a, road_b` both ways, and
+`OR CSR` under `auto`).
+
+Over 100,000 vertices and 300,000 edges, here:
+
+| Search | Build | Index | `auto` |
+|---|---:|---:|---:|
+| one start, `{1,3}` | 25.7 ms | 0.1 ms | 0.05 ms |
+| one start, both ways, `{1,2}` | 144 ms | 0.1 ms | 0.05 ms |
+| one start, `{1,}`, reaching 25,000 vertices | 39.2 ms | 42.7 ms | 41.4 ms |
+| every vertex a start, `{1,1}` | 86.8 ms | 184 ms | 87.1 ms |
+
+```sql
+CREATE INDEX road_a ON road (a);   -- the adjacency MATCH ANY follows
+```
+
 ```sql
 -- Every city reachable from A, by any number of roads.
 SELECT g.to_name

@@ -1402,6 +1402,38 @@ int db_index_key_usable(const db_table_t *t, const size_t *columns, size_t count
     return 1;
 }
 
+/* Each row whose cells equal `key` (in index column order), newest
+ * first, passed to visit until it returns other than DB_OK, which ends
+ * the walk with that status. The row is valid only during the call. */
+db_status_t db_index_each(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key,
+                          db_status_t (*visit)(void *user, const db_value_t *row), void *user)
+{
+    const db_index_chains_t *c;
+    const size_t *head;
+    const db_value_t *row;
+    db_row_holder_t held;
+    unsigned long h;
+    size_t pos, j;
+    db_status_t status;
+    for (j = 0; j < ix->count; j++) if (key[j].type == DB_NULL) return DB_OK;
+    memset(&held, 0, sizeof(held));
+    c = &ix->chains;
+    h = db_tuple_hash(key, ix->count);
+    head = (const size_t *)db_map_get(&c->heads, &h);
+    status = DB_OK;
+    for (pos = head ? *head : DB_NONE; pos != DB_NONE && status == DB_OK; pos = c->next[pos]) {
+        row = db_row_peek(db, (db_table_t *)t, db_slot((db_table_t *)t, pos), &held);
+        if (!row) continue;
+        /* One INTEGER, the usual key, directly; the rest as compared. */
+        if (ix->count == 1 && key->type == DB_INTEGER && row[ix->columns[0]].type == DB_INTEGER)
+            j = row[ix->columns[0]].u.basic.integer == key->u.basic.integer;
+        else for (j = 0; j < ix->count && !db_compare_values(&row[ix->columns[j]], &key[j]); j++) {}
+        if (j == ix->count) status = visit(user, row);
+    }
+    db_row_holder_release(db, &held);
+    return status;
+}
+
 /* Slots whose cells equal `key` (in index column order), newest first;
  * returns how many there are, storing at most `capacity`. */
 size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,

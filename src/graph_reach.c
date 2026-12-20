@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <dsa/algorithms/sort.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #ifdef DSADB_OMIT_NATIVE_GRAPH
@@ -16,6 +17,13 @@ db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
 {
     (void)d;
     return omitted(s->db);
+}
+
+void db_reach_plan(db_t *db, const db_reach_t *r, char *out, size_t room)
+{
+    (void)db;
+    (void)r;
+    if (room) out[0] = '\0';
 }
 
 #else
@@ -34,7 +42,11 @@ db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
  * to a vertex decides, so one state per vertex is enough and the search
  * stops at layer hi; a start is its own end when an edge comes back to it
  * in time. Stamps per search make each start cost its own reach, not the
- * graph's size. Each (start, end) pair is one row. */
+ * graph's size. Each (start, end) pair is one row.
+ *
+ * With an index on the edges' source column (graph_adjacency = index, the
+ * default), the CSR is laid out from the index instead, as the searches
+ * reach it: no edge is read that no search could follow (below). */
 
 typedef struct reach_graph {
     long *ids;                   /* Dense index -> key. */
@@ -188,45 +200,73 @@ static db_status_t read_pairs(db_stmt_t *s, db_stmt_t *q, long **src_out, long *
     return DB_OK;
 }
 
-/* Keep the edges whose destination is a visible vertex: a bitmap over
- * the keys' range when compact, else binary search over sorted keys. */
-static db_status_t visible_edges(db_stmt_t *s, reach_graph_t *g, long *src, long *dst, long *visible, size_t nvisible)
+/* A set of vertex keys: a bitmap over their range when compact, else
+ * the keys sorted. */
+typedef struct key_set {
+    unsigned char *bits;
+    long lo, *keys;
+    size_t range, n;
+} key_set_t;
+
+/* Takes keys (db_alloc'd, n of them): the set keeps them sorted, or
+ * frees them once the bitmap has them; also on failure. */
+static db_status_t key_set_make(db_stmt_t *s, key_set_t *k, long *keys, size_t n)
 {
-    unsigned char *seen;
     long lo, hi;
-    size_t i, k, range;
+    size_t i;
     db_status_t status;
-    if (!nvisible) {
-        g->edges = 0;
+    memset(k, 0, sizeof(*k));
+    if (!n) {
+        db_free(s->db, keys);
         return DB_OK;
     }
-    lo = hi = visible[0];
-    for (i = 1; i < nvisible; i++) {
-        if (visible[i] < lo) lo = visible[i];
-        if (visible[i] > hi) hi = visible[i];
+    lo = hi = keys[0];
+    for (i = 1; i < n; i++) {
+        if (keys[i] < lo) lo = keys[i];
+        if (keys[i] > hi) hi = keys[i];
     }
-    if ((unsigned long)(hi - lo) < 8 * (unsigned long)nvisible + 4096) {
-        range = (size_t)(hi - lo) + 1;
-        seen = (unsigned char *)db_calloc(s->db, range, 1);
-        if (!seen) return db_alloc_error(s->db);
-        for (i = 0; i < nvisible; i++) seen[visible[i] - lo] = 1;
-        for (i = k = 0; i < g->edges; i++)
-            if (dst[i] >= lo && dst[i] <= hi && seen[dst[i] - lo]) {
-                src[k] = src[i];
-                dst[k++] = dst[i];
-            }
-        db_free(s->db, seen);
-    } else {
-        status = sort_unique(s, visible, &nvisible);
-        if (status != DB_OK) return status;
-        for (i = k = 0; i < g->edges; i++)
-            if (find_sorted(visible, nvisible, dst[i]) != DB_NONE) {
-                src[k] = src[i];
-                dst[k++] = dst[i];
-            }
+    if ((unsigned long)(hi - lo) < 8 * (unsigned long)n + 4096) {
+        k->range = (size_t)(hi - lo) + 1;
+        k->lo = lo;
+        k->bits = (unsigned char *)db_calloc(s->db, k->range, 1);
+        if (k->bits)
+            for (i = 0; i < n; i++) k->bits[keys[i] - lo] = 1;
+        db_free(s->db, keys);
+        return k->bits ? DB_OK : db_alloc_error(s->db);
     }
-    g->edges = k;
+    status = sort_unique(s, keys, &n);
+    if (status != DB_OK) {
+        db_free(s->db, keys);
+        return status;
+    }
+    k->keys = keys;
+    k->n = n;
     return DB_OK;
+}
+
+static int key_set_has(const key_set_t *k, long key)
+{
+    if (k->bits) return key >= k->lo && (unsigned long)(key - k->lo) < k->range && k->bits[key - k->lo];
+    return k->keys && find_sorted(k->keys, k->n, key) != DB_NONE;
+}
+
+static void key_set_free(db_t *db, key_set_t *k)
+{
+    db_free(db, k->bits);
+    db_free(db, k->keys);
+    memset(k, 0, sizeof(*k));
+}
+
+/* Keep the edges whose destination is a visible vertex. */
+static void visible_edges(reach_graph_t *g, long *src, long *dst, const key_set_t *visible)
+{
+    size_t i, k;
+    for (i = k = 0; i < g->edges; i++)
+        if (key_set_has(visible, dst[i])) {
+            src[k] = src[i];
+            dst[k++] = dst[i];
+        }
+    g->edges = k;
 }
 
 /* Dense numbering of the endpoints, then the CSR. */
@@ -345,39 +385,325 @@ static db_status_t search(db_stmt_t *s, db_derived_t *d, reach_graph_t *g, size_
     return DB_OK;
 }
 
+/* ---- following an index --------------------------------------------------
+ * An index on the edge table's source column is an adjacency list that
+ * every write keeps: an insert links its row into the chain of its
+ * source, a delete or an update unlinks it, a rollback or a parked
+ * transaction undoes both, and opening the database links the rows again.
+ * The search reads a vertex's edges from it the first time any search
+ * could leave that vertex (at a distance under the upper bound from some
+ * start), numbering vertices as it meets them. Vertices are read in the
+ * order they are numbered, a breadth-first order from all the starts, so
+ * the edges read form the CSR of the part of the graph the searches can
+ * reach, and search() runs over it unchanged. An edge counts, as in the
+ * build, when its destination is a key of the destination vertex table,
+ * which its INTEGER PRIMARY KEY's map answers (a graph's vertex keys are
+ * those). Edges read both ways need an index on the destination column
+ * too. The tables must be resident and row security
+ * must leave the session all their rows (the policies are in the
+ * queries); otherwise, and with graph_adjacency = build, the edges are
+ * all read and the CSR built. */
+
+/* graph_adjacency's choices. */
+#define GRAPH_AUTO 0
+#define GRAPH_INDEX 1
+#define GRAPH_BUILD 2
+
+typedef struct adjacency {
+    db_stmt_t *s;
+    db_table_t *edges, *vertices;
+    db_index_t *out, *in;          /* On the source column; on the destination, both ways. */
+    size_t src, dst, key;          /* Columns. */
+    db_map_t dense;                /* Vertex key -> its number. */
+    int dense_ready;
+    ds_vec_t ids, layers, offsets, targets;
+    long from;                     /* The vertex whose edges are read, */
+    size_t layer;                  /* and its distance from the starts plus one. */
+    int backward;                  /* Reading in: the neighbour is the edge's source. */
+    size_t read, limit;            /* Edges read; auto builds past limit (0: none). */
+    int abandoned;
+    int trusted;                   /* Every vertex numbered is a key (paths of several edges). */
+} adjacency_t;
+
+static db_table_t *resident_table(db_t *db, const char *key)
+{
+    db_table_t **found, *t;
+    if (!key) return NULL;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    t = found ? *found : NULL;
+    if (!t || t->detached || t->disk || t->info || t->view_text || t->sequence) return NULL;
+    return db_foreign_present(db) && db_is_foreign_table(db, key) ? NULL : t;
+}
+
+static size_t integer_column(const db_table_t *t, const char *name)
+{
+    const db_column_t *c;
+    size_t i;
+    if (!name) return DB_NONE;
+    for (i = 0; i < ds_vec_size(&t->columns); i++) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (!strcmp(c->name, name)) return c->type == DB_INTEGER ? i : DB_NONE;
+    }
+    return DB_NONE;
+}
+
+/* An index of the column alone: its chains link the rows of each value. */
+static db_index_t *index_on(const db_table_t *t, size_t column)
+{
+    db_index_t *ix;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&t->indexes, i);
+        if (ix->count == 1 && ix->columns[0] == column) return ix;
+    }
+    return NULL;
+}
+
+/* Whether row security leaves the session every row of the table. */
+static int unlimited(db_t *db, const char *key)
+{
+    char *visible, *accepted;
+    int all;
+    if (db_rls_conditions(db, key, 1, &visible, &accepted) != DB_OK) {
+        db_clear_error(db);
+        return 0;
+    }
+    all = visible == NULL;
+    db_free(db, visible);
+    db_free(db, accepted);
+    return all;
+}
+
+/* Whether the search can follow indexes: a's tables, columns, indexes. */
+static int adjacency_find(db_t *db, const db_reach_t *r, adjacency_t *a)
+{
+    if (db->settings[DB_SETTING_GRAPH_ADJACENCY] == GRAPH_BUILD || !r->edge_table) return 0;
+    a->edges = resident_table(db, r->edge_table);
+    a->vertices = resident_table(db, r->vertex_table);
+    if (!a->edges || !a->vertices) return 0;
+    a->src = integer_column(a->edges, r->edge_src);
+    a->dst = integer_column(a->edges, r->edge_dst);
+    a->key = integer_column(a->vertices, r->vertex_key);
+    if (a->src == DB_NONE || a->dst == DB_NONE || a->key == DB_NONE) return 0;
+    a->out = index_on(a->edges, a->src);
+    a->in = r->both ? index_on(a->edges, a->dst) : NULL;
+    if (!a->out || (r->both && !a->in) || a->vertices->primary != a->key) return 0;
+    return unlimited(db, r->edge_table) && unlimited(db, r->vertex_table);
+}
+
+void db_reach_plan(db_t *db, const db_reach_t *r, char *out, size_t room)
+{
+    adjacency_t a;
+    char text[256];
+    memset(&a, 0, sizeof(a));
+    if (adjacency_find(db, r, &a)) {
+        sprintf(text, " | NATIVE BREADTH FIRST SEARCH OVER INDEX%s %.63s", a.in ? "ES" : "", a.out->name);
+        if (a.in) sprintf(text + strlen(text), ", %.63s", a.in->name);
+        if (db->settings[DB_SETTING_GRAPH_ADJACENCY] == GRAPH_AUTO) strcat(text, " OR CSR");
+    } else strcpy(text, " | NATIVE BREADTH FIRST SEARCH OVER CSR");
+    if (!room) return;
+    strncpy(out, text, room - 1);
+    out[room - 1] = '\0';
+}
+
+static unsigned long vertex_hash(const void *key, void *user)
+{
+    (void)user;
+    return DB_LONG_HASH(*(const long *)key);
+}
+
+static bool vertex_equal(const void *a, const void *b, void *user)
+{
+    (void)user;
+    return *(const long *)a == *(const long *)b;
+}
+
+/* The vertex's number; a new one is numbered at the given layer. */
+static db_status_t vertex_number(adjacency_t *a, long key, size_t layer, size_t *out)
+{
+    size_t *slot;
+    bool inserted;
+    slot = (size_t *)db_map_emplace(&a->dense, &key, &inserted);
+    if (!slot) return db_alloc_error(a->s->db);
+    if (inserted) {
+        *slot = ds_vec_size(&a->ids);
+        if (ds_vec_push(&a->ids, &key) != DS_OK || ds_vec_push(&a->layers, &layer) != DS_OK)
+            return db_alloc_error(a->s->db);
+    }
+    *out = *slot;
+    return DB_OK;
+}
+
+/* An INTEGER key's eight bytes are its value's, as db_primary_key writes them. */
+static int vertex_visible(const adjacency_t *a, long key)
+{
+    db_key_t k;
+    db_long_key(key, &k);
+    return db_keymap_get(&a->vertices->index, &k) != NULL;
+}
+
+/* One edge of the vertex being read: its other end, numbered, if visible. */
+static db_status_t follow_edge(void *user, const db_value_t *row)
+{
+    adjacency_t *a;
+    const db_value_t *end;
+    size_t w;
+    db_status_t status;
+    const size_t *known;
+    long key;
+    a = (adjacency_t *)user;
+    if (a->limit && ++a->read > a->limit) {
+        a->abandoned = 1;
+        return DB_DONE;
+    }
+    end = &row[a->backward ? a->src : a->dst];
+    if (end->type != DB_INTEGER) return DB_OK;
+    key = end->u.basic.integer;
+    /* Read backward, a loop is the forward edge again, which the build's
+     * backward arm leaves out too. */
+    if (a->backward && key == a->from) return DB_OK;
+    /* A vertex met before is a key of the table: a start of a path of
+     * several edges is one of its rows (one table holds both ends). */
+    known = (const size_t *)db_map_get(&a->dense, &key);
+    if (known && a->trusted) w = *known;
+    else if (!vertex_visible(a, key)) return DB_OK;
+    else if (known) w = *known;
+    else {
+        status = vertex_number(a, key, a->layer, &w);
+        if (status != DB_OK) return status;
+    }
+    if (ds_vec_push(&a->targets, &w) != DS_OK) return db_alloc_error(a->s->db);
+    return DB_OK;
+}
+
+static void adjacency_release(adjacency_t *a)
+{
+    if (a->dense_ready) db_map_destroy(&a->dense);
+    ds_vec_destroy(&a->ids);
+    ds_vec_destroy(&a->layers);
+    ds_vec_destroy(&a->offsets);
+    ds_vec_destroy(&a->targets);
+}
+
+/* The CSR from the indexes, for the starts (keys, nstarts of them): the
+ * distinct ones are its first vertices, *count of them. Past a's limit
+ * of edges read it stops, abandoned, for the build. */
+static db_status_t adjacency_build(db_stmt_t *s, const db_reach_t *r, adjacency_t *a, reach_graph_t *g,
+                                   const long *starts, size_t nstarts, size_t *count)
+{
+    db_value_t probe;
+    size_t i, v, n, layer, zero;
+    db_status_t status;
+    a->s = s;
+    a->trusted = r->unbounded || r->hi > 1;
+    ds_vec_init(&a->ids, sizeof(long), &s->db->context);
+    ds_vec_init(&a->layers, sizeof(size_t), &s->db->context);
+    ds_vec_init(&a->offsets, sizeof(size_t), &s->db->context);
+    ds_vec_init(&a->targets, sizeof(size_t), &s->db->context);
+    if (db_map_init_spec(&a->dense, 0, sizeof(long), sizeof(size_t), vertex_hash, vertex_equal, NULL,
+                         &s->db->context) != DS_OK)
+        return db_alloc_error(s->db);
+    a->dense_ready = 1;
+    for (i = 0; i < nstarts; i++) {
+        status = vertex_number(a, starts[i], 0, &v);
+        if (status != DB_OK) return status;
+    }
+    *count = ds_vec_size(&a->ids);
+    zero = 0;
+    if (ds_vec_push(&a->offsets, &zero) != DS_OK) return db_alloc_error(s->db);
+    memset(&probe, 0, sizeof(probe));
+    probe.type = DB_INTEGER;
+    status = DB_OK;
+    for (v = 0; status == DB_OK && v < ds_vec_size(&a->ids); v++) {
+        layer = *(size_t *)ds_vec_at(&a->layers, v);
+        if (r->unbounded || layer < r->hi) {
+            a->from = probe.u.basic.integer = *(long *)ds_vec_at(&a->ids, v);
+            a->layer = layer + 1;
+            a->backward = 0;
+            status = db_index_each(s->db, a->out, a->edges, &probe, follow_edge, a);
+            if (status == DB_OK && a->in) {
+                a->backward = 1;
+                status = db_index_each(s->db, a->in, a->edges, &probe, follow_edge, a);
+            }
+        }
+        n = ds_vec_size(&a->targets);
+        if (status == DB_OK && ds_vec_push(&a->offsets, &n) != DS_OK) status = db_alloc_error(s->db);
+        if (status == DB_OK && !(v & 1023) && DB_INTERRUPTED(s->db)) status = DB_CANCELLED;
+    }
+    if (status == DB_DONE && a->abandoned) return DB_OK;
+    if (status != DB_OK) return status;
+    g->n = ds_vec_size(&a->ids);
+    g->edges = ds_vec_size(&a->targets);
+    g->ids = (long *)ds_vec_data(&a->ids);
+    g->offsets = (size_t *)ds_vec_data(&a->offsets);
+    g->targets = (size_t *)ds_vec_data(&a->targets);
+    return DB_OK;
+}
+
+static size_t live_rows(const db_table_t *t)
+{
+    return ds_vec_size(&t->rows) - t->holes;
+}
+
 db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
 {
     reach_graph_t g;
+    adjacency_t a;
+    key_set_t visible;
     db_reach_t *r;
-    long *src, *dst, *starts, *visible;
+    long *src, *dst, *starts, *keys;
     unsigned char *seen;
-    size_t i, k, v, nstarts, nvisible, cap, width;
+    size_t i, k, v, nstarts, nkeys, cap, width;
     unsigned epoch;
+    int follow, mode;
     db_status_t status;
     r = d->reach;
     memset(&g, 0, sizeof(g));
-    src = dst = starts = visible = NULL;
-    nstarts = nvisible = 0;
-    status = read_pairs(s, r->edges->query, &src, &dst, &g.edges);
-    if (status == DB_OK) status = read_pairs(s, r->vertices->query, &visible, NULL, &nvisible);
-    if (status == DB_OK) status = visible_edges(s, &g, src, dst, visible, nvisible);
-    if (status == DB_OK) status = build(s, &g, src, dst);
-    db_free(s->db, src);
-    db_free(s->db, dst);
-    db_free(s->db, visible);
-    /* The starts: visible vertices that some edge leaves, each once. */
-    if (status == DB_OK) status = read_pairs(s, d->query, &starts, NULL, &nstarts);
-    if (status == DB_OK && nstarts) {
-        seen = (unsigned char *)db_calloc(s->db, g.n + 1, 1);
-        if (!seen) status = db_alloc_error(s->db);
-        for (i = k = 0; status == DB_OK && i < nstarts; i++) {
-            v = index_of(&g, starts[i]);
-            if (v == DB_NONE || seen[v]) continue;
-            seen[v] = 1;
-            starts[k++] = (long)v;
+    memset(&a, 0, sizeof(a));
+    memset(&visible, 0, sizeof(visible));
+    src = dst = starts = keys = NULL;
+    nstarts = nkeys = k = 0;
+    a.s = s;
+    mode = (int)s->db->settings[DB_SETTING_GRAPH_ADJACENCY];
+    follow = adjacency_find(s->db, r, &a);
+    status = read_pairs(s, d->query, &starts, NULL, &nstarts);
+    /* auto: many starts reach most of the graph, which the build reads
+     * faster; so does a search that has read a quarter of the edges. */
+    if (follow && mode == GRAPH_AUTO) {
+        if (nstarts >= live_rows(a.vertices) / 4) follow = 0;
+        a.limit = live_rows(a.edges) / 4 + 1;
+    }
+    if (status == DB_OK && follow) {
+        /* The distinct starts are the first vertices. */
+        status = adjacency_build(s, r, &a, &g, starts, nstarts, &k);
+        if (a.abandoned) {
+            adjacency_release(&a);
+            memset(&g, 0, sizeof(g));
+            follow = 0;
+        } else nstarts = k;
+    }
+    if (status == DB_OK && !follow) {
+        status = read_pairs(s, r->edges->query, &src, &dst, &g.edges);
+        if (status == DB_OK) status = read_pairs(s, r->vertices->query, &keys, NULL, &nkeys);
+        if (status == DB_OK) status = key_set_make(s, &visible, keys, nkeys);
+        if (status == DB_OK) visible_edges(&g, src, dst, &visible);
+        if (status == DB_OK) status = build(s, &g, src, dst);
+        key_set_free(s->db, &visible);
+        db_free(s->db, src);
+        db_free(s->db, dst);
+        /* The starts: visible vertices that some edge leaves, each once. */
+        if (status == DB_OK && nstarts) {
+            seen = (unsigned char *)db_calloc(s->db, g.n + 1, 1);
+            if (!seen) status = db_alloc_error(s->db);
+            for (i = k = 0; status == DB_OK && i < nstarts; i++) {
+                v = index_of(&g, starts[i]);
+                if (v == DB_NONE || seen[v]) continue;
+                seen[v] = 1;
+                starts[k++] = (long)v;
+            }
+            nstarts = k;
+            db_free(s->db, seen);
         }
-        nstarts = k;
-        db_free(s->db, seen);
     }
     cap = r->lo == 1 ? 1 : (r->unbounded ? r->lo : r->hi);
     width = cap + 1;
@@ -396,13 +722,16 @@ db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d)
             memset(g.stamp, 0, g.states * sizeof(unsigned));
             epoch = 1;
         }
-        status = search(s, d, &g, (size_t)starts[i], epoch);
+        status = search(s, d, &g, follow ? i : (size_t)starts[i], epoch);
     }
     db_free(s->db, starts);
-    db_free(s->db, g.ids);
+    if (follow) adjacency_release(&a);
+    else {
+        db_free(s->db, g.ids);
+        db_free(s->db, g.offsets);
+        db_free(s->db, g.targets);
+    }
     db_free(s->db, g.direct);
-    db_free(s->db, g.offsets);
-    db_free(s->db, g.targets);
     db_free(s->db, g.queue);
     db_free(s->db, g.stamp);
     db_free(s->db, g.hit);

@@ -75,7 +75,8 @@ query is SQL's `UNION`, `EXCEPT` or `INTERSECT` of its parts (`OTHERWISE`
 keeps the first part's rows, or the second's when there are none). Both languages run the same graph matching, take the same
 privileges and row policies, and use the same plans (the `WHERE` key
 pushdown, joins filled per key, `MATCH ANY`'s native breadth-first search
-over a compressed sparse row).
+over a compressed sparse row, or over an index on the edges' source
+column that writes keep, reading only the edges it reaches).
 `EXPLAIN MATCH ...` shows that plan.
 
 A part after `NEXT` reads the part before as a derived table: its
