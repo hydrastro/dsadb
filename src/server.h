@@ -84,6 +84,17 @@ typedef struct db_server_options {
     int io_threads;
     int io_min_ready;
     long io_spin;
+    /* Engine threads (engines.inc): this many copies of the database
+     * answer reads beside the server's own engine (0: none, the default;
+     * -1: one per core but the server's and its I/O threads'), opened
+     * with engine_config (NULL: the defaults). They need a live database
+     * on a primary. */
+    int engine_threads;
+    const db_config_t *engine_config;
+    /* A read that took less than this many microseconds on an engine
+     * thread runs on the server's own (sooner than a hand-over), measured
+     * again now and then; 0: every read that can go goes. */
+    long engine_min_us;
 } db_server_options_t;
 /* db_serve's answer when another member took over: the server stopped,
  * and started again it follows the new primary (rewound if need be). */

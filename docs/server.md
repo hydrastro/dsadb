@@ -89,8 +89,9 @@ the kernel's reads and writes, one of each a transaction). With pgbench on
 two threads, select-only ran at 92,013 / 167,689 with 4 / 16 clients
 against PostgreSQL's 53,723 / 77,180, and simple update at 7,719 / 11,156
 against 9,694 / 8,628. pg_stat_statements costs nothing measurable.
-The sockets' reads and writes can go to [I/O threads](#io-threads);
-statements on more than one core are on the [roadmap](roadmap.md).
+The sockets' reads and writes can go to [I/O threads](#io-threads), and
+reads to [engine threads](#engine-threads), each with a copy of the
+database.
 
 Idle connections cost nothing per query. On Linux the server waits on one
 epoll set, and a round visits only the connections with something to do:
@@ -145,6 +146,92 @@ prints each one's rate beside the rate without I/O threads:
 NOTIFY and connections that leave mid-result with two I/O threads that
 take every round's work, and checks that the answers are those of a
 server without them.
+
+### Engine threads
+
+`--engine-threads N` (or `auto`: one per core but the server's own and
+its I/O threads') starts N engine threads, each with its own copy of the
+database, that answer reads beside the server's engine. The server must
+be a primary with a live database (`--database`). When it starts it
+saves a snapshot that each thread opens as an in-memory database; from
+then on every change record the primary syncs (the same records a hot
+standby receives) goes to the copies, which apply them in order. No
+engine state is shared between threads: records, statements and reply
+bytes are what move between them.
+
+A statement goes to an engine thread when that thread can answer it as
+the server's engine would:
+
+- a single `SELECT`, `WITH`, `VALUES` or `TABLE` statement, from a
+  simple query or from an extended-protocol Bind of the unnamed portal
+  followed by its Describe and Execute (all rows) and a Sync;
+- outside a transaction block, from a session that has made no temporary
+  objects and whose transactions are not SERIALIZABLE;
+- when every commit has already been handed to the copies (with
+  `synchronous_commit = off`, reads stay on the server's engine while
+  commits wait for their sync).
+
+The job carries the session's state: its settings, time zone, read-only
+default, user, role, schema and pid. It also carries the serial the copy
+must have applied first, so the statement sees every commit acknowledged
+before it arrived, from any connection, including its own. Until the job
+is done the connection reads no further messages, so replies go out in
+order. A copy refuses what only the primary can answer: statements other
+than plain `SELECT`s, locking reads, sequence functions, `set_config`,
+advisory locks, `txid_current`, the server's own views (activity, locks,
+statistics, replication, prepared statements and transactions, settings)
+and functions about the server's own state (sizes, log positions,
+recovery, cancelling backends). It also refuses any statement that fails
+there. The server's engine then runs the statement as if it had never
+left, so errors and their positions are always its own. A cancel (a
+CancelRequest, or `pg_cancel_backend`) stops a statement running on an
+engine thread.
+
+Handing a read over costs more than a quick read itself. The server
+therefore times each statement (each shape, for simple queries) on the
+engine threads. One that took less than `--engine-min-us` microseconds
+(50 by default) runs on the server's own engine from then on, and is
+measured again one run in 64. `--engine-min-us 0` sends every read that
+can go, which pays when the server's thread is the bottleneck and cores
+are free.
+
+The costs:
+
+- Each copy holds the data the database holds in memory, with the
+  database's memory limit.
+- Every write is applied once more on each copy.
+- A copy that cannot apply a record stops, and the others go on; with
+  none left, reads stay with the server's engine.
+- Statements an engine thread runs are not counted in the primary's
+  `pg_stat_statements`.
+
+`SHOW engine_threads` gives the threads that answer, and `SHOW
+engine_statements` and `SHOW engine_fallbacks` count the statements
+they answered and those they sent back. `SHOW engine_min_us` gives the
+threshold in use. `DSADB_DEFAULT_ENGINE_THREADS` and
+`DSADB_DEFAULT_ENGINE_MIN_US` set the defaults at build time.
+
+On two cores, with pgbench beside the server, two engine threads ran a
+prepared aggregate over 10,000 rows at 2.4 times the rate of the server
+alone, with half its latency. Point reads stayed with the server's
+engine, at the same rate as without engine threads (with every read
+sent, they ran at about half that rate here). `make bench-engine-threads`
+compares settings on point reads, range reads and a mix of reads and
+updates:
+
+    make bench-engine-threads BENCH_ARGS="--threads 0,1,2,4,8 --clients 1,8,32 --seconds 20"
+
+`tests/engine_threads.py` checks that a corpus of queries gives the same
+answers on the engine threads as on the server's engine, over both
+protocols and both formats, under changed time zones, search paths,
+users with row security, and date and interval styles. It also checks
+that every write is seen by the next read from any connection, with
+writers and readers running at once. Temporary tables, sequences,
+`set_config`, advisory locks, the server's views and errors must stay
+with the server's engine. Schema changes, `VACUUM` and a restart must
+reach the copies, and a long read must be cancellable. Finally, quick
+reads must stay and slow ones go, and pgbench's read-only run must
+succeed in each protocol mode.
 
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 

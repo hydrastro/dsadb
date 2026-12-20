@@ -1,0 +1,1032 @@
+/* Engine threads (--engine-threads N): reads answered on more than one
+ * core. Included by server.c, whose connections and replies it uses.
+ *
+ * Each engine thread owns a copy of the database (reader.c): opened from
+ * a snapshot of the primary when the server starts, then kept current by
+ * the primary's change records, which this thread hands over as the log
+ * is synced. The engine's state is never shared: a thread touches only
+ * its own copy, and what crosses between threads (records, jobs, their
+ * replies) goes through the pool's lock.
+ *
+ * A statement goes to an engine thread when it can answer as the primary
+ * would: a single SELECT (or WITH, VALUES, TABLE) from a simple query, or
+ * an unnamed portal's Bind [Describe] Execute before a Sync, outside a
+ * transaction block, from a session without temporary objects, when every
+ * commit the primary made has been handed to the copies. The job carries
+ * the session's state (reader.c) and the serial the copy must have
+ * applied before it runs: every commit acknowledged before the statement
+ * came. Its connection reads nothing more until the job is done; then its
+ * reply (or its cancellation) goes out in order. A job the copy refuses,
+ * or one that fails, runs on the primary as if it had never left: errors
+ * are always the primary's. */
+
+#define ENGINE_STATEMENTS 256       /* Statements an engine keeps prepared. */
+#define ENGINE_COSTS 4096           /* Statements whose time on an engine the server keeps. */
+#define ENGINE_REMEASURE 64         /* One run in this many of a quick statement measures it again. */
+#define ENGINE_BUCKETS 512
+#define ENGINE_MAX 64
+
+enum { JOB_QUERY = 1, JOB_BIND };
+enum { JOB_WAITING, JOB_DONE, JOB_PRIMARY, JOB_CANCELLED };
+
+typedef struct engine_record {
+    struct engine_record *next;
+    db_stream_record_t r;           /* Its bytes the record's own. */
+    int pending;                    /* Engines yet to apply it. */
+} engine_record_t;
+
+typedef struct engine_job {
+    struct engine_job *next;
+    client_t *client;               /* NULL once its connection closed. */
+    int kind, outcome;
+    unsigned long serial;           /* The copy applies this much first. */
+    char *sql;                      /* The statement to prepare (a Parse's with ? for $n). */
+    unsigned char *state;           /* The session's state (db_session_state_save). */
+    size_t state_size;
+    /* JOB_BIND: the Bind, Describe (none: NULL) and Execute messages, and
+     * the statement's $n of each ?, and the types Parse declared. */
+    unsigned char *bind, *describe, *execute;
+    size_t bind_size, describe_size, execute_size;
+    int *occurrence;
+    int occurrences, params;
+    unsigned long *oids;
+    buffer_t out;                   /* The reply's messages. */
+    volatile int cancel;            /* Set by the server's thread. */
+    unsigned long key;              /* Its statement's (its shape's) hash, for the costs. */
+    double took;                    /* Microseconds the engine took to run it and write its reply. */
+} engine_job_t;
+
+/* What a statement takes on an engine, smoothed: one that takes less than
+ * engine_min_us runs on the server's own engine, which answers it sooner
+ * than a hand-over would, and is measured again now and then. */
+typedef struct engine_cost {
+    unsigned long key;              /* 0: none. */
+    double us;
+    unsigned local;                 /* Runs on the server's own engine since the last measure. */
+} engine_cost_t;
+
+typedef struct engine_cached {
+    struct engine_cached *next;
+    char *sql;
+    db_stmt_t *stmt;
+    unsigned long used;
+} engine_cached_t;
+
+typedef struct engine {
+    pthread_t thread;
+    struct engines *pool;
+    db_t *db;
+    db_session_t *session;
+    unsigned long applied;          /* The copy's serial. */
+    int index, alive;
+    engine_job_t *job;              /* The job it runs, for its progress handler. */
+    engine_cached_t *cache[ENGINE_BUCKETS];
+    size_t cached;
+    unsigned long tick;
+    client_t shapes;                /* Its simple queries' shapes (shape_statement). */
+    shape_t shape;
+    server_t view;                  /* What shape_statement reads: the copy as db, the options. */
+} engine_t;
+
+typedef struct engines {
+    pthread_mutex_t lock;
+    pthread_cond_t work, loaded;
+    engine_record_t *records, **records_tail;
+    engine_job_t *queue, **queue_tail;
+    engine_job_t *done, **done_tail;
+    engine_job_t *deferred;         /* Back to the primary, waiting for the database (the loop's own). */
+    unsigned long handed;           /* The last record handed to the copies. */
+    unsigned long start_serial;
+    int count, alive, loaded_count, failed_count, stop;
+    int wake[2];                    /* A byte when a job is done: the loop wakes. */
+    engine_t *engines;
+    const db_config_t *config;
+    char snapshot[1100];
+    unsigned char home[DB_SESSION_STATE_MAX];
+    size_t home_size;
+    unsigned long jobs, primaries;  /* Jobs done there, and run on the primary instead. */
+    long min_us;                    /* engine_min_us. */
+    engine_cost_t costs[ENGINE_COSTS];
+} engines_t;
+
+static void engine_free_job(engine_job_t *job)
+{
+    if (!job) return;
+    free(job->sql);
+    free(job->state);
+    free(job->bind);
+    free(job->describe);
+    free(job->execute);
+    free(job->occurrence);
+    free(job->oids);
+    free(job->out.data);
+    free(job);
+}
+
+/* Records every copy applied leave (the pool's lock held). */
+static void engine_records_prune(engines_t *pool)
+{
+    while (pool->records && pool->records->pending <= 0) {
+        engine_record_t *r;
+        r = pool->records;
+        pool->records = r->next;
+        if (!pool->records) pool->records_tail = &pool->records;
+        free((void *)r->r.bytes);
+        free(r);
+    }
+}
+
+/* ---- an engine's statements ------------------------------------------- */
+
+static unsigned long engine_hash(const char *sql)
+{
+    unsigned long h;
+    h = 2166136261UL;
+    while (*sql) h = (h ^ (unsigned char)*sql++) * 16777619UL;
+    return h;
+}
+
+/* The prepared statement of sql (kept, reset), or NULL: the primary's. */
+static db_stmt_t *engine_statement(engine_t *e, const char *sql)
+{
+    engine_cached_t *c, **at;
+    unsigned long h;
+    h = engine_hash(sql) % ENGINE_BUCKETS;
+    for (c = e->cache[h]; c; c = c->next)
+        if (!strcmp(c->sql, sql)) break;
+    if (c && db_stale(c->stmt)) {
+        db_finalize(c->stmt);
+        c->stmt = NULL;
+        if (db_prepare(e->db, sql, &c->stmt) != DB_OK) c->stmt = NULL;
+    }
+    if (c) {
+        c->used = ++e->tick;
+        return c->stmt;
+    }
+    if (e->cached >= ENGINE_STATEMENTS) {
+        /* The least recently used goes. */
+        engine_cached_t *victim, **victim_at;
+        size_t k;
+        victim = NULL;
+        victim_at = NULL;
+        for (k = 0; k < ENGINE_BUCKETS; k++)
+            for (at = &e->cache[k]; *at; at = &(*at)->next)
+                if (!victim || (*at)->used < victim->used) {
+                    victim = *at;
+                    victim_at = at;
+                }
+        if (victim) {
+            *victim_at = victim->next;
+            db_finalize(victim->stmt);
+            free(victim->sql);
+            free(victim);
+            e->cached--;
+        }
+    }
+    c = (engine_cached_t *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->sql = copy_text(sql, strlen(sql));
+    if (!c->sql) {
+        free(c);
+        return NULL;
+    }
+    /* A statement that does not prepare is kept too: the next time it
+     * goes to the primary without trying. */
+    if (db_prepare(e->db, sql, &c->stmt) != DB_OK) c->stmt = NULL;
+    c->used = ++e->tick;
+    c->next = e->cache[h];
+    e->cache[h] = c;
+    e->cached++;
+    return c->stmt;
+}
+
+static void engine_cache_free(engine_t *e)
+{
+    size_t k;
+    for (k = 0; k < ENGINE_BUCKETS; k++)
+        while (e->cache[k]) {
+            engine_cached_t *c;
+            c = e->cache[k];
+            e->cache[k] = c->next;
+            db_finalize(c->stmt);
+            free(c->sql);
+            free(c);
+        }
+    e->cached = 0;
+    shapes_free(&e->shapes);
+    free(e->shape.text);
+    e->shape.text = NULL;
+}
+
+/* The job's cancel, every 4096 steps of its statement. */
+static int engine_progress(void *user)
+{
+    engine_t *e;
+    e = (engine_t *)user;
+    return e->job && e->job->cancel;
+}
+
+/* A Bind's parameters on stmt and its result formats: 0 when the primary
+ * should read it (it reports what is wrong). */
+static int engine_bind(engine_job_t *job, db_stmt_t *stmt, short **formats, int *format_count)
+{
+    const unsigned char *body, *format_at;
+    size_t size, i;
+    int count, values, k, results;
+    const unsigned char *data_few[16], **data;
+    long lengths_few[16], *lengths;
+    int ok;
+    body = job->bind;
+    size = job->bind_size;
+    i = strlen((const char *)body) + 1;
+    if (i >= size) return 0;
+    i += strlen((const char *)body + i) + 1;
+    if (i + 2 > size) return 0;
+    count = get_int16(body + i);
+    i += 2;
+    if (count < 0 || i + 2 * (size_t)count + 2 > size) return 0;
+    format_at = body + i;
+    i += 2 * (size_t)count;
+    values = get_int16(body + i);
+    i += 2;
+    if (values != job->params) return 0;
+    data = data_few;
+    lengths = lengths_few;
+    if (values > 16) {
+        data = (const unsigned char **)calloc((size_t)values, sizeof(*data));
+        lengths = (long *)calloc((size_t)values, sizeof(*lengths));
+    }
+    ok = data && lengths;
+    for (k = 0; ok && k < values; k++) {
+        if (i + 4 > size) {
+            ok = 0;
+            break;
+        }
+        lengths[k] = get_int32_signed(body + i);
+        i += 4;
+        data[k] = body + i;
+        if (lengths[k] > 0) {
+            if (i + (size_t)lengths[k] > size) {
+                ok = 0;
+                break;
+            }
+            i += (size_t)lengths[k];
+        }
+    }
+    for (k = 0; ok && k < job->occurrences; k++) {
+        int number, format;
+        number = job->occurrence[k];
+        if (number < 1 || number > values) {
+            ok = 0;
+            break;
+        }
+        format = count == 0 ? 0 : count == 1 ? get_int16(format_at) : get_int16(format_at + 2 * (number - 1));
+        ok = bind_one(stmt, (size_t)k + 1, job->oids[number - 1], format, data[number - 1], lengths[number - 1]) ==
+             DB_OK;
+    }
+    if (data != data_few) {
+        free((void *)data);
+        free(lengths);
+    }
+    if (!ok || i + 2 > size) return 0;
+    results = get_int16(body + i);
+    i += 2;
+    if (results < 0 || i + 2 * (size_t)results > size) return 0;
+    *format_count = results;
+    *formats = NULL;
+    if (results) {
+        *formats = (short *)malloc((size_t)results * sizeof(short));
+        if (!*formats) return 0;
+        for (k = 0; k < results; k++) (*formats)[k] = (short)get_int16(body + i + 2 * (size_t)k);
+    }
+    return 1;
+}
+
+/* Microseconds of a clock that only goes forward. */
+static double engine_clock(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+}
+
+/* A job on its engine: its reply in job->out (JOB_DONE), or JOB_PRIMARY
+ * or JOB_CANCELLED with none. */
+static void engine_run(engine_t *e, engine_job_t *job)
+{
+    client_t reply;
+    db_stmt_t *stmt;
+    db_status_t status;
+    const db_batch_t *batch;
+    shape_entry_t *shaped;
+    short *formats;
+    int format_count, ok;
+    unsigned long rows;
+    unsigned char *widths;
+    job->outcome = JOB_PRIMARY;
+    if (job->cancel) {
+        job->outcome = JOB_CANCELLED;
+        return;
+    }
+    if (db_session_state_load(e->db, job->state, job->state_size) != DB_OK) return;
+    shaped = NULL;
+    stmt = NULL;
+    if (job->kind == JOB_QUERY && e->view.options.shapes)
+        stmt = shape_statement(&e->view, &e->shapes, job->sql, &shaped, &e->shape);
+    if (stmt && db_stale(stmt)) {
+        /* Prepared before a change of the schema: the text, from now on. */
+        shape_drop(shaped);
+        shaped = NULL;
+        stmt = NULL;
+    }
+    if (!stmt) stmt = engine_statement(e, job->sql);
+    if (!stmt) return;
+    memset(&reply, 0, sizeof(reply));
+    formats = NULL;
+    format_count = 0;
+    widths = NULL;
+    rows = 0;
+    ok = 1;
+    job->took = engine_clock();
+    if (job->kind == JOB_BIND) {
+        if (db_describes_late(stmt) || !engine_bind(job, stmt, &formats, &format_count)) {
+            db_reset(stmt);
+            free(formats);
+            return;
+        }
+        simple_message(&reply, '2');
+    }
+    status = db_execute(stmt);
+    if (status != DB_OK) ok = 0;
+    if (ok && job->kind == JOB_BIND) {
+        size_t columns;
+        int k, binary;
+        columns = db_column_count(stmt);
+        if (job->describe) {
+            if (columns) row_description(&reply, stmt, formats, format_count);
+            else simple_message(&reply, 'n');
+        }
+        for (k = binary = 0; k < format_count; k++) binary |= formats[k] == 1;
+        if (columns && binary) {
+            widths = (unsigned char *)malloc(columns);
+            if (!widths) ok = 0;
+            else integer_widths(stmt, widths, columns);
+        }
+        while (ok && columns && (status = db_next(stmt, &batch)) == DB_ROW) {
+            size_t r;
+            for (r = 0; r < batch->row_count && ok; r++)
+                ok = data_row(&reply, batch, r, formats, format_count, widths);
+            rows += (unsigned long)batch->row_count;
+        }
+        if (ok && columns && status != DB_DONE) ok = 0;
+        if (ok) complete_tag(&reply, stmt, job->sql, rows);
+    } else if (ok) {
+        do {
+            if (!db_column_count(stmt)) continue;
+            row_description(&reply, stmt, NULL, 0);
+            while ((status = db_next(stmt, &batch)) == DB_ROW) {
+                size_t r;
+                for (r = 0; r < batch->row_count; r++) data_row(&reply, batch, r, NULL, 0, NULL);
+                rows += (unsigned long)batch->row_count;
+            }
+            if (status != DB_DONE) {
+                ok = 0;
+                break;
+            }
+        } while (db_next_result(stmt) == DB_OK);
+        if (ok) complete_tag(&reply, stmt, job->sql, rows);
+    }
+    if (!ok && status == DB_CANCELLED && job->cancel) job->outcome = JOB_CANCELLED;
+    db_reset(stmt);
+    free(formats);
+    free(widths);
+    if (!ok || reply.held.failed) {
+        free(reply.held.data);
+        return;
+    }
+    job->out = reply.held;
+    job->outcome = JOB_DONE;
+    job->took = engine_clock() - job->took;
+}
+
+static void *engine_main(void *argument)
+{
+    engine_t *e;
+    engines_t *pool;
+    db_status_t status;
+    e = (engine_t *)argument;
+    pool = e->pool;
+    /* Its copy: the primary's snapshot, the handle's own settings as the
+     * primary's, then a session of its own for the jobs. */
+    status = db_open_snapshot(pool->config, pool->snapshot, &e->db);
+    if (status == DB_OK) status = db_reader_copy_begin(e->db, pool->start_serial);
+    if (status == DB_OK) status = db_session_state_load(e->db, pool->home, pool->home_size);
+    if (status == DB_OK) status = db_session_new(e->db, &e->session);
+    if (status == DB_OK) status = db_session_use(e->db, e->session);
+    if (status == DB_OK) db_set_progress_handler(e->db, 4096, engine_progress, e);
+    e->view.db = e->db;
+    pthread_mutex_lock(&pool->lock);
+    if (status == DB_OK) {
+        e->alive = 1;
+        e->applied = pool->start_serial;
+        pool->loaded_count++;
+        pool->alive++;
+    } else {
+        if (e->db) {
+            fprintf(stderr, "dsadb: engine thread %d: %s\n", e->index, db_last_error(e->db)->message);
+            db_close(e->db);
+            e->db = NULL;
+        } else fprintf(stderr, "dsadb: engine thread %d cannot open its copy (%s)\n", e->index,
+                       db_status_name(status));
+        pool->failed_count++;
+    }
+    pthread_cond_broadcast(&pool->loaded);
+    while (e->alive && !pool->stop) {
+        engine_record_t *r;
+        engine_job_t *job;
+        for (r = pool->records; r && r->r.serial <= e->applied; r = r->next) continue;
+        if (r) {
+            /* The primary's next change first. */
+            pthread_mutex_unlock(&pool->lock);
+            status = db_stream_apply(e->db, &r->r);
+            pthread_mutex_lock(&pool->lock);
+            if (status != DB_OK) {
+                fprintf(stderr, "dsadb: engine thread %d stops: applying serial %lu: %s\n", e->index, r->r.serial,
+                        db_last_error(e->db)->message);
+                break;
+            }
+            r->pending--;
+            e->applied = r->r.serial;
+            engine_records_prune(pool);
+            continue;
+        }
+        job = pool->queue;
+        if (job && job->serial <= e->applied) {
+            pool->queue = job->next;
+            if (!pool->queue) pool->queue_tail = &pool->queue;
+            e->job = job;
+            pthread_mutex_unlock(&pool->lock);
+            engine_run(e, job);
+            pthread_mutex_lock(&pool->lock);
+            e->job = NULL;
+            job->next = NULL;
+            *pool->done_tail = job;
+            pool->done_tail = &job->next;
+            if (pool->wake[1] >= 0 && write(pool->wake[1], "e", 1) < 0) {}
+            continue;
+        }
+        pthread_cond_wait(&pool->work, &pool->lock);
+    }
+    if (e->alive) {
+        /* It stops: the records it would have applied are let go. */
+        engine_record_t *r;
+        for (r = pool->records; r; r = r->next)
+            if (r->r.serial > e->applied) r->pending--;
+        engine_records_prune(pool);
+        e->alive = 0;
+        pool->alive--;
+        /* Jobs waiting with no engine left: the loop sends them back. */
+        if (!pool->alive && pool->wake[1] >= 0 && write(pool->wake[1], "e", 1) < 0) {}
+    }
+    pthread_mutex_unlock(&pool->lock);
+    if (e->db) {
+        engine_cache_free(e);
+        (void)db_session_use(e->db, NULL);
+        if (e->session) (void)db_session_free(e->db, e->session);
+        e->session = NULL;
+        db_close(e->db);
+        e->db = NULL;
+    }
+    return NULL;
+}
+
+/* ---- the server's side ------------------------------------------------ */
+
+/* The engine threads start from a snapshot of the database: 1 when they
+ * run (or none was asked for), 0 when the server cannot start. */
+static int engines_start(server_t *s)
+{
+    engines_t *pool;
+    int count, k;
+    long cores;
+    count = s->options.engine_threads;
+    if (!count) return 1;
+    if (count < 0) {
+        /* auto: one per core but the server's own and its I/O threads'. */
+        cores = sysconf(_SC_NPROCESSORS_ONLN);
+        count = (int)(cores - 1 - (s->io_count > 0 ? s->io_count : 0));
+        if (count < 1) {
+            fputs("dsadb: --engine-threads auto: one core only; the server answers alone\n", stderr);
+            return 1;
+        }
+    }
+    if (count > ENGINE_MAX) count = ENGINE_MAX;
+    if (!s->options.directory || s->replica || s->failover) {
+        fprintf(stderr, "dsadb: --engine-threads needs a primary's live database (--database, no %s)\n",
+                s->replica ? "--replica-of" : s->failover ? "failover" : "in-memory database");
+        return 0;
+    }
+#ifndef SERVER_EPOLL
+    fputs("dsadb: --engine-threads needs epoll; the server answers alone\n", stderr);
+    return 1;
+#else
+    if (s->epfd < 0) {
+        fputs("dsadb: --engine-threads needs epoll; the server answers alone\n", stderr);
+        return 1;
+    }
+#endif
+    pool = (engines_t *)calloc(1, sizeof(*pool));
+    if (!pool) return 0;
+    pool->engines = (engine_t *)calloc((size_t)count, sizeof(engine_t));
+    if (!pool->engines || pipe(pool->wake) != 0) {
+        free(pool->engines);
+        free(pool);
+        return 0;
+    }
+    (void)fcntl(pool->wake[0], F_SETFL, fcntl(pool->wake[0], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(pool->wake[1], F_SETFL, fcntl(pool->wake[1], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(pool->wake[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pool->wake[1], F_SETFD, FD_CLOEXEC);
+    pthread_mutex_init(&pool->lock, NULL);
+    pthread_cond_init(&pool->work, NULL);
+    pthread_cond_init(&pool->loaded, NULL);
+    pool->records_tail = &pool->records;
+    pool->queue_tail = &pool->queue;
+    pool->done_tail = &pool->done;
+    pool->config = s->options.engine_config;
+    pool->count = count;
+    pool->min_us = s->options.engine_min_us;
+    /* The snapshot the copies open, and the handle's own session's state. */
+    sprintf(pool->snapshot, "%.1000s/dsadb.engines", s->options.directory);
+    (void)db_session_use(s->db, NULL);
+    if (db_session_state_save(s->db, pool->home, sizeof(pool->home), &pool->home_size) != DB_OK ||
+        db_save_snapshot(s->db, pool->snapshot) != DB_OK) {
+        fprintf(stderr, "dsadb: --engine-threads: cannot save the copies' snapshot: %s\n",
+                db_last_error(s->db)->message);
+        close(pool->wake[0]);
+        close(pool->wake[1]);
+        free(pool->engines);
+        free(pool);
+        return 0;
+    }
+    pool->start_serial = pool->handed = db_stream_serial(s->db);
+    for (k = 0; k < count; k++) {
+        engine_t *e;
+        e = &pool->engines[k];
+        e->pool = pool;
+        e->index = k + 1;
+        e->view.options = s->options;
+        if (pthread_create(&e->thread, NULL, engine_main, e) != 0) {
+            pool->count = k;
+            break;
+        }
+    }
+    pthread_mutex_lock(&pool->lock);
+    while (pool->loaded_count + pool->failed_count < pool->count) pthread_cond_wait(&pool->loaded, &pool->lock);
+    pthread_mutex_unlock(&pool->lock);
+    (void)unlink(pool->snapshot);
+    {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.ptr = &pool->wake[0];
+        if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, pool->wake[0], &ev) != 0) pool->alive = 0;
+    }
+    s->engines = pool;
+    if (s->options.verbose || !pool->alive)
+        fprintf(stderr, "dsadb: %d engine thread%s answer%s reads (from serial %lu)\n", pool->alive,
+                pool->alive == 1 ? "" : "s", pool->alive == 1 ? "s" : "", pool->start_serial);
+    return 1;
+}
+
+/* A change record for the copies (on_change_record's). */
+static void engines_feed(server_t *s, const db_stream_record_t *r)
+{
+    engines_t *pool;
+    engine_record_t *copy;
+    pool = s->engines;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->lock);
+    pool->handed = r->serial;
+    if (!pool->alive) {
+        pthread_mutex_unlock(&pool->lock);
+        return;
+    }
+    copy = (engine_record_t *)calloc(1, sizeof(*copy));
+    if (copy) {
+        copy->r = *r;
+        copy->r.bytes = NULL;
+        if (r->size) {
+            unsigned char *bytes;
+            bytes = (unsigned char *)malloc(r->size);
+            if (bytes) memcpy(bytes, r->bytes, r->size);
+            copy->r.bytes = bytes;
+            if (!bytes) {
+                free(copy);
+                copy = NULL;
+            }
+        }
+    }
+    if (copy) {
+        copy->pending = pool->alive;
+        *pool->records_tail = copy;
+        pool->records_tail = &copy->next;
+        pthread_cond_broadcast(&pool->work);
+    } else {
+        /* A record the copies cannot have: they stop; the primary answers. */
+        fputs("dsadb: out of memory handing a change to the engine threads: they stop\n", stderr);
+        pool->stop = 1;
+        pthread_cond_broadcast(&pool->work);
+    }
+    pthread_mutex_unlock(&pool->lock);
+}
+
+/* A simple query's statement for the costs: its text with its numbers
+ * and quoted strings left out (its literals aside, as its shape), read
+ * once and nothing allocated. Never 0. */
+static unsigned long engines_key(const char *sql, size_t n)
+{
+    unsigned long h;
+    size_t i;
+    h = 2166136261UL;
+    for (i = 0; i < n; i++) {
+        unsigned char ch;
+        ch = (unsigned char)sql[i];
+        if (ch == '\'') {
+            for (i++; i < n && !(sql[i] == '\'' && (i + 1 >= n || sql[i + 1] != '\'')); i++)
+                if (sql[i] == '\'') i++;
+            ch = '?';
+        } else if (ch >= '0' && ch <= '9' && !(i && (isalnum((unsigned char)sql[i - 1]) || sql[i - 1] == '_'))) {
+            while (i + 1 < n && (isdigit((unsigned char)sql[i + 1]) || sql[i + 1] == '.')) i++;
+            ch = '?';
+        } else ch = (unsigned char)tolower(ch);
+        h = (h ^ ch) * 16777619UL;
+    }
+    return h ? h : 1;
+}
+
+/* The statement of key goes to an engine: it takes long enough there, or
+ * has not been measured, or is measured again. */
+static int engines_route(engines_t *pool, unsigned long key)
+{
+    size_t probe;
+    if (pool->min_us <= 0) return 1;
+    for (probe = 0; probe < 8; probe++) {
+        engine_cost_t *c;
+        c = &pool->costs[(key + probe) % ENGINE_COSTS];
+        if (!c->key) return 1;
+        if (c->key == key) {
+            if (c->us >= (double)pool->min_us) return 1;
+            if (++c->local >= ENGINE_REMEASURE) {
+                c->local = 0;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void engines_note(engines_t *pool, unsigned long key, double us)
+{
+    size_t probe;
+    engine_cost_t *c;
+    for (probe = 0; probe < 8; probe++) {
+        c = &pool->costs[(key + probe) % ENGINE_COSTS];
+        if (c->key == key) {
+            c->us = c->us * 0.7 + us * 0.3;
+            return;
+        }
+        if (!c->key) break;
+    }
+    if (probe == 8) c = &pool->costs[key % ENGINE_COSTS];
+    c->key = key;
+    c->us = us;
+    c->local = 0;
+}
+
+/* The connection's statement can go to an engine (its session in use). */
+static int engines_eligible(server_t *s, client_t *c, char words[3][32])
+{
+    engines_t *pool;
+    pool = s->engines;
+    if (!pool || pool->stop || !pool->alive) return 0;
+    if (c->failed || c->in_transaction || c->copy || c->replication || c->cql || c->cancel_pending || c->resume ||
+        c->rerun || c->building || s->owner || db_in_transaction(s->db))
+        return 0;
+    if (strcmp(words[0], "select") && strcmp(words[0], "with") && strcmp(words[0], "values") &&
+        strcmp(words[0], "table"))
+        return 0;
+    /* A commit not yet handed to the copies (an unsynced one) would be
+     * missing there. */
+    if (db_stream_serial(s->db) != pool->handed) return 0;
+    if (db_session_made_temporaries(s->db) || db_session_serializable(s->db)) return 0;
+    return 1;
+}
+
+static engine_job_t *engines_job(server_t *s, client_t *c, int kind, const char *sql)
+{
+    engine_job_t *job;
+    unsigned char state[DB_SESSION_STATE_MAX];
+    size_t size;
+    if (db_session_state_save(s->db, state, sizeof(state), &size) != DB_OK) return NULL;
+    job = (engine_job_t *)calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->client = c;
+    job->kind = kind;
+    job->serial = s->engines->handed;
+    job->sql = copy_text(sql, strlen(sql));
+    job->state = (unsigned char *)malloc(size);
+    if (!job->sql || !job->state) {
+        engine_free_job(job);
+        return NULL;
+    }
+    memcpy(job->state, state, size);
+    job->state_size = size;
+    return job;
+}
+
+static void engines_submit(server_t *s, client_t *c, engine_job_t *job)
+{
+    engines_t *pool;
+    pool = s->engines;
+    c->engine_job = job;
+    pthread_mutex_lock(&pool->lock);
+    *pool->queue_tail = job;
+    pool->queue_tail = &job->next;
+    pthread_cond_signal(&pool->work);
+    pthread_mutex_unlock(&pool->lock);
+}
+
+/* A simple query's one statement to an engine: 1 when it went. */
+static int engines_take_query(server_t *s, client_t *c, const char *sql)
+{
+    char words[3][32];
+    engine_job_t *job;
+    unsigned long key;
+    size_t n;
+    if (!s->engines) return 0;
+    n = strlen(sql);
+    if (!one_statement(sql, n)) return 0;
+    pgtext_first_words(sql, n, words);
+    if (!engines_eligible(s, c, words)) return 0;
+    key = engines_key(sql, n);
+    if (!engines_route(s->engines, key)) return 0;
+    job = engines_job(s, c, JOB_QUERY, sql);
+    if (!job) return 0;
+    job->key = key;
+    engines_submit(s, c, job);
+    return 1;
+}
+
+/* The next whole message after at in the connection's input: its type
+ * and body, 0 when it is not all there. */
+static int engines_peek(client_t *c, size_t at, int *type, const unsigned char **body, size_t *size)
+{
+    size_t length;
+    if (c->in.used < at + 5) return 0;
+    length = get_int32(c->in.data + at + 1);
+    if (length < 4 || length > MAX_MESSAGE || c->in.used < at + 1 + length) return 0;
+    *type = c->in.data[at];
+    *body = c->in.data + at + 5;
+    *size = length - 4;
+    return 1;
+}
+
+/* A Bind of the unnamed portal followed by [Describe of it] and its
+ * Execute (all rows), then Sync, all read: the three to an engine, the
+ * Sync left for the loop. 1 when they went (consumed). */
+static int engines_take_bind(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const unsigned char *describe, *execute, *next;
+    size_t describe_size, execute_size, next_size, at, i;
+    const char *statement_name;
+    statement_t *st;
+    engine_job_t *job;
+    int type, k;
+    if (!s->engines || body[0] != '\0' || size < 2) return 0;
+    statement_name = (const char *)body + 1;
+    st = find_statement(c, statement_name);
+    if (!st || !st->stmt || st->busy || st->notify) return 0;
+    describe = NULL;
+    describe_size = 0;
+    at = c->consumed;
+    if (!engines_peek(c, at, &type, &next, &next_size)) return 0;
+    if (type == 'D') {
+        if (next_size != 2 || next[0] != 'P' || next[1] != '\0') return 0;
+        describe = next;
+        describe_size = next_size;
+        at += 1 + 4 + next_size;
+        if (!engines_peek(c, at, &type, &next, &next_size)) return 0;
+    }
+    if (type != 'E' || next_size != 5 || next[0] != '\0' || get_int32_signed(next + 1) != 0) return 0;
+    execute = next;
+    execute_size = next_size;
+    at += 1 + 4 + next_size;
+    if (!engines_peek(c, at, &type, &next, &next_size) || type != 'S') return 0;
+    if (!engines_eligible(s, c, st->words)) return 0;
+    {
+        unsigned long key;
+        key = shape_hash(st->sql, strlen(st->sql));
+        if (!key) key = 1;
+        if (!engines_route(s->engines, key)) return 0;
+        job = engines_job(s, c, JOB_BIND, st->sql);
+        if (!job) return 0;
+        job->key = key;
+    }
+    job->bind = (unsigned char *)malloc(size);
+    job->execute = (unsigned char *)malloc(execute_size);
+    job->describe = describe ? (unsigned char *)malloc(describe_size) : NULL;
+    job->occurrence = (int *)malloc(((size_t)st->occurrences + 1) * sizeof(int));
+    job->oids = (unsigned long *)malloc(((size_t)st->params + 1) * sizeof(unsigned long));
+    if (!job->bind || !job->execute || (describe && !job->describe) || !job->occurrence || !job->oids) {
+        engine_free_job(job);
+        return 0;
+    }
+    memcpy(job->bind, body, size);
+    job->bind_size = size;
+    memcpy(job->execute, execute, execute_size);
+    job->execute_size = execute_size;
+    if (describe) {
+        memcpy(job->describe, describe, describe_size);
+        job->describe_size = describe_size;
+    }
+    for (i = 0; i < (size_t)st->occurrences; i++) job->occurrence[i] = st->occurrence[i];
+    job->occurrences = st->occurrences;
+    job->params = st->params;
+    for (k = 1; k <= st->params; k++) job->oids[k - 1] = wanted_oid(st, k);
+    /* The unnamed portal is this Bind's, as on the primary; the Describe
+     * and Execute are read. */
+    drop_portal(c, "");
+    c->consumed = at;
+    st->executions++;
+    if (st->text) activity_start(s, c, 'E', st->text, strlen(st->text));
+    engines_submit(s, c, job);
+    return 1;
+}
+
+/* The engines' finished jobs: their replies go out in order, or they run
+ * on the primary; the connections read on. */
+static void engines_collect(server_t *s)
+{
+    engines_t *pool;
+    engine_job_t *list, *job;
+    char drain[64];
+    pool = s->engines;
+    /* Nothing came back since the last look (the wake pipe tells), and
+     * nothing waits for the database. */
+    if (!pool || (!s->engines_woken && !pool->deferred)) return;
+    s->engines_woken = 0;
+    while (read(pool->wake[0], drain, sizeof(drain)) > 0) continue;
+    pthread_mutex_lock(&pool->lock);
+    list = pool->done;
+    pool->done = NULL;
+    pool->done_tail = &pool->done;
+    if (!pool->alive && pool->queue) {
+        /* No engine left: the jobs waiting go back to the primary. */
+        for (job = pool->queue; job; job = job->next) job->outcome = JOB_PRIMARY;
+        *pool->queue_tail = list;
+        list = pool->queue;
+        pool->queue = NULL;
+        pool->queue_tail = &pool->queue;
+    }
+    pthread_mutex_unlock(&pool->lock);
+    /* Those that waited for the database come first, in their order. */
+    if (pool->deferred) {
+        engine_job_t **tail;
+        for (tail = &pool->deferred; *tail; tail = &(*tail)->next) continue;
+        *tail = list;
+        list = pool->deferred;
+        pool->deferred = NULL;
+    }
+    while ((job = list) != NULL) {
+        client_t *c;
+        list = job->next;
+        job->next = NULL;
+        c = job->client;
+        if (!c || c->closing) {
+            if (c) c->engine_job = NULL;
+            engine_free_job(job);
+            continue;
+        }
+        if (job->outcome == JOB_PRIMARY) {
+            /* The primary answers, as if it had all along: once the
+             * database is free for this connection. */
+            if ((s->owner && s->owner != c) || !use_session(s, c)) {
+                engine_job_t **tail;
+                for (tail = &pool->deferred; *tail; tail = &(*tail)->next) continue;
+                *tail = job;
+                continue;
+            }
+            pool->primaries++;
+            c->engine_job = NULL;
+            s->running = c;
+            c->rerun = 1;
+            if (job->kind == JOB_QUERY) {
+                if (!run_sql_text_from(s, c, job->sql, 0)) ready(s, c);
+            } else {
+                bind_message(s, c, job->bind, job->bind_size);
+                if (!c->skipping && job->describe) describe_message(s, c, job->describe, job->describe_size);
+                if (!c->skipping) execute_message(s, c, job->execute, job->execute_size);
+            }
+            c->busy = 0;
+            s->running = NULL;
+        } else {
+            /* Its reply, or its cancellation: outside a transaction block,
+             * as it ran (no database needed). */
+            c->engine_job = NULL;
+            c->cancel_pending = 0;
+            if (job->outcome == JOB_DONE) {
+                pool->jobs++;
+                engines_note(pool, job->key, job->took);
+                put_bytes(&c->held, job->out.data, job->out.used);
+            } else send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
+            if (job->kind == JOB_QUERY) ready_idle(c);
+            else if (job->outcome != JOB_DONE) c->skipping = 1;
+        }
+        c->rerun = 0;
+        activity_end(s, c, job->kind == JOB_QUERY ? 'Q' : 'E');
+        if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+        visit_client(s, c);
+        engine_free_job(job);
+    }
+}
+
+/* The engine threads that answer (SHOW engine_threads). */
+static int engines_alive(server_t *s)
+{
+    int alive;
+    if (!s->engines) return 0;
+    pthread_mutex_lock(&s->engines->lock);
+    alive = s->engines->alive;
+    pthread_mutex_unlock(&s->engines->lock);
+    return alive;
+}
+
+static unsigned long engines_count(server_t *s, int fallbacks)
+{
+    if (!s->engines) return 0;
+    return fallbacks ? s->engines->primaries : s->engines->jobs;
+}
+
+/* pg_cancel_backend or a CancelRequest for a connection whose job runs. */
+static void engines_cancel(client_t *c)
+{
+    if (c->engine_job) c->engine_job->cancel = 1;
+}
+
+/* A connection that closes while its job runs: the job is let go. */
+static void engines_forget(client_t *c)
+{
+    if (!c->engine_job) return;
+    c->engine_job->client = NULL;
+    c->engine_job->cancel = 1;
+    c->engine_job = NULL;
+}
+
+static void engines_stop(server_t *s)
+{
+    engines_t *pool;
+    engine_job_t *job;
+    int k;
+    pool = s->engines;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->lock);
+    pool->stop = 1;
+    for (job = pool->queue; job; job = job->next) job->cancel = 1;
+    pthread_cond_broadcast(&pool->work);
+    pthread_mutex_unlock(&pool->lock);
+    for (k = 0; k < pool->count; k++) pthread_join(pool->engines[k].thread, NULL);
+    while ((job = pool->queue) != NULL) {
+        pool->queue = job->next;
+        if (job->client) job->client->engine_job = NULL;
+        engine_free_job(job);
+    }
+    while ((job = pool->done) != NULL) {
+        pool->done = job->next;
+        if (job->client) job->client->engine_job = NULL;
+        engine_free_job(job);
+    }
+    while ((job = pool->deferred) != NULL) {
+        pool->deferred = job->next;
+        if (job->client) job->client->engine_job = NULL;
+        engine_free_job(job);
+    }
+    pool->records_tail = &pool->records;
+    while (pool->records) {
+        engine_record_t *r;
+        r = pool->records;
+        pool->records = r->next;
+        free((void *)r->r.bytes);
+        free(r);
+    }
+    if (s->epfd >= 0) (void)epoll_ctl(s->epfd, EPOLL_CTL_DEL, pool->wake[0], NULL);
+    close(pool->wake[0]);
+    close(pool->wake[1]);
+    pthread_mutex_destroy(&pool->lock);
+    pthread_cond_destroy(&pool->work);
+    pthread_cond_destroy(&pool->loaded);
+    free(pool->engines);
+    free(pool);
+    s->engines = NULL;
+}

@@ -71,6 +71,12 @@
 #define IO_MAX_THREADS 64
 /* The defaults of --io-threads (-1: auto) and --io-min-ready (0: two per
  * thread), at build time. */
+#ifndef DSADB_DEFAULT_ENGINE_THREADS
+#define DSADB_DEFAULT_ENGINE_THREADS 0
+#endif
+#ifndef DSADB_DEFAULT_ENGINE_MIN_US
+#define DSADB_DEFAULT_ENGINE_MIN_US 50
+#endif
 #ifndef DSADB_DEFAULT_IO_THREADS
 #define DSADB_DEFAULT_IO_THREADS 0
 #endif
@@ -648,6 +654,9 @@ typedef struct client {
      * confirm this serial: written (1), flushed (2) or applied (3). */
     unsigned long sync_wait;
     int sync_level;
+    /* Its statement runs on an engine thread (engines.inc): nothing more
+     * is read until it is done. */
+    struct engine_job *engine_job;
 } client_t;
 
 typedef struct server {
@@ -747,7 +756,16 @@ typedef struct server {
     size_t io_capacity;
     unsigned long *type_oids;       /* statement_of's types, until its next call. */
     size_t type_capacity;
+    struct engines *engines;        /* Engine threads (engines.inc), or NULL. */
+    int engines_woken;              /* Their wake pipe was ready: jobs came back. */
 } server_t;
+
+/* Engine threads (engines.inc, below). */
+static void engines_feed(server_t *s, const db_stream_record_t *r);
+static int engines_alive(server_t *s);
+static unsigned long engines_count(server_t *s, int fallbacks);
+static void engines_cancel(client_t *c);
+static void engines_forget(client_t *c);
 
 /* The rounds visit the connection: input or a reply came for it, a signal,
  * a close. Once on the list; the flush pass takes it off. */
@@ -1056,16 +1074,28 @@ static void shapes_free(client_t *c)
     c->shape_count = 0;
 }
 
+/* The server's own thread's work buffer for shapes (engine threads have
+ * theirs). */
+static shape_t shape_work;
+
 /* The prepared statement of the query's shape, its literals bound; NULL
  * when the text must run as it is. */
-static db_stmt_t *shape_statement(server_t *s, client_t *c, const char *sql, shape_entry_t **out)
+static db_stmt_t *shape_statement(server_t *s, client_t *c, const char *sql, shape_entry_t **out, shape_t *work)
 {
-    static shape_t sh;
+    shape_t sh;
     shape_entry_t *e, *victim;
     unsigned long h;
     size_t i, k;
     *out = NULL;
-    if (!query_shape(sql, strlen(sql), &sh)) return NULL;
+    /* The work buffer's text is kept from call to call. */
+    sh = *work;
+    if (!query_shape(sql, strlen(sql), &sh)) {
+        work->text = sh.text;
+        work->capacity = sh.capacity;
+        return NULL;
+    }
+    work->text = sh.text;
+    work->capacity = sh.capacity;
     h = shape_hash(sh.text, sh.size);
     e = NULL;
     for (i = 0; i < c->shape_count; i++)
@@ -2263,8 +2293,9 @@ static int activity_of(void *user, size_t index, db_activity_t *out)
             return 1;
         }
     }
-    if (c == s->running || c->building) {
-        /* Running, or building its index between the rounds. */
+    if (c == s->running || c->building || c->engine_job) {
+        /* Running (here or on an engine thread), or building its index
+         * between the rounds. */
         out->state = "active";
         out->xact_start = c->xact_start ? c->xact_start : c->query_start;
     } else if (c->waits_for || (c->in.used > c->consumed && !c->copy)) {
@@ -2294,6 +2325,10 @@ static int cancel_backend(server_t *s, long pid, unsigned long key, int check_ke
     for (t = s->clients; t && t->pid != pid; t = t->next) continue;
     if (!t || t->startup || t->auth || t->closing || (check_key && (unsigned long)t->secret != key)) return 0;
     if (t == s->running) return 1;
+    if (t->engine_job) {
+        engines_cancel(t);
+        return 0;
+    }
     visit_client(s, t);
     if (t->sync_wait) {
         /* As PostgreSQL's: the commit stands, its wait for the
@@ -3232,7 +3267,7 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
     retried = 0;
     shaped = NULL;
     /* A query like an earlier one but for its literals: its statement. */
-    stmt = s->options.shapes && !c->failed ? shape_statement(s, c, sql, &shaped) : NULL;
+    stmt = s->options.shapes && !c->failed ? shape_statement(s, c, sql, &shaped, &shape_work) : NULL;
 again:
     if (!stmt) {
         status = db_prepare(s->db, sql, &stmt);
@@ -4904,6 +4939,21 @@ static const char *server_report(void *user, const char *name, size_t size)
     /* PostgreSQL's tools ask it first (pg_recvlogical, pg_basebackup):
      * the store's directory is made owner-only. */
     if (size == 19 && !strncmp(name, "data_directory_mode", 19)) return "0700";
+    if (size == 14 && !strncmp(name, "engine_threads", 14)) {
+        sprintf(s->report_text, "%d", engines_alive(s));
+        return s->report_text;
+    }
+    if (size == 13 && !strncmp(name, "engine_min_us", 13)) {
+        sprintf(s->report_text, "%ld", s->options.engine_min_us);
+        return s->report_text;
+    }
+    if ((size == 17 && !strncmp(name, "engine_statements", 17)) ||
+        (size == 16 && !strncmp(name, "engine_fallbacks", 16))) {
+        /* Statements the engine threads answered, and those they sent
+         * back to the server's own engine. */
+        sprintf(s->report_text, "%lu", engines_count(s, size == 16));
+        return s->report_text;
+    }
     if ((size == 10 && !strncmp(name, "io_threads", 10)) || (size == 12 && !strncmp(name, "io_min_ready", 12))) {
         sprintf(s->report_text, "%d", size == 10 ? s->io_count : s->io_count ? s->io_min : 0);
         return s->report_text;
@@ -5234,6 +5284,7 @@ static void on_change_record(void *user, const db_stream_record_t *r)
     server_t *s;
     ring_record_t *slot;
     s = (server_t *)user;
+    engines_feed(s, r);
     if (s->ring_first + s->ring_count == s->ring_capacity) {
         if (s->ring_first && s->ring_first >= s->ring_capacity / 2) {
             memmove(s->ring, s->ring + s->ring_first, s->ring_count * sizeof(ring_record_t));
@@ -6984,10 +7035,12 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
 
+#include "engines.inc"
+
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
     if (c->cql) return cql_messages(s, c, budget);
-    while (*budget > 0 && !c->closing) {
+    while (*budget > 0 && !c->closing && !c->engine_job) {
         size_t available, length, header, start;
         const unsigned char *p;
         int type;
@@ -7089,12 +7142,20 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
                 free(sql);
                 break;
             }
+            if (engines_take_query(s, c, sql)) {
+                /* An engine thread answers; the reply comes in a later round. */
+                free(sql);
+                return 1;
+            }
             if (!run_sql_text_from(s, c, sql, 1)) ready(s, c);
             free(sql);
             break;
         }
         case 'P': parse_message(s, c, p, length); break;
-        case 'B': bind_message(s, c, p, length); break;
+        case 'B':
+            if (engines_take_bind(s, c, p, length)) return 1;
+            bind_message(s, c, p, length);
+            break;
         case 'D': describe_message(s, c, p, length); break;
         case 'E': execute_message(s, c, p, length); break;
         case 'C': close_message(s, c, p, length); break;
@@ -7254,6 +7315,7 @@ static void free_client(server_t *s, client_t *c)
 {
     statement_t *st;
     portal_t *p;
+    engines_forget(c);
     shapes_free(c);
     if (c->building) {
         db_index_build_cancel(s->db, c->build_table, c->build_index);
@@ -7673,6 +7735,8 @@ void db_server_options_init(db_server_options_t *options)
     options->io_threads = DSADB_DEFAULT_IO_THREADS;
     options->io_min_ready = DSADB_DEFAULT_IO_MIN_READY;
     options->io_spin = DSADB_DEFAULT_IO_SPIN;
+    options->engine_threads = DSADB_DEFAULT_ENGINE_THREADS;
+    options->engine_min_us = DSADB_DEFAULT_ENGINE_MIN_US;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -7932,11 +7996,19 @@ int db_serve(db_t *db, const db_server_options_t *options)
     }
 #endif
     io_start(&server);
+    if (!engines_start(&server)) {
+        io_end(&server);
+        server_stop_setup(&server);
+        return 1;
+    }
     while (!stopping) {
         client_t *c, **at;
         size_t n;
         int pending, budget, wait_ms, sweep, closing;
         long round_at;
+        /* The engine threads' finished statements: their replies, or the
+         * primary runs them. */
+        engines_collect(&server);
         /* The round visits the connections on the visit list: those
          * with something to do (keeps_visit), input or a reply come;
          * every connection when no epoll set watches them, and every
@@ -8272,6 +8344,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
             reads = 0;
             for (e = 0; e < got; e++) {
+                if (server.engines && events[e].data.ptr == (void *)&server.engines->wake[0]) {
+                    server.engines_woken = 1;
+                    continue;
+                }
                 for (k = 0; k < server.listener_count && events[e].data.ptr != (void *)&server.listeners[k]; k++)
                     continue;
                 if (k < server.listener_count) {
@@ -8308,6 +8384,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         for (k = 0; k < server.listener_count; k++)
             if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k], server.listener_local[k]);
     }
+    engines_stop(&server);
     io_end(&server);
     while (server.clients) {
         client_t *c;

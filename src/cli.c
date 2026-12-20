@@ -742,6 +742,11 @@ static void usage(FILE *out)
         "                    (auto: one per core but one; 0, the default: none)\n",
         "  --io-min-ready N  ready connections a round shares with them at the least (2 per thread)\n",
         "  --io-spin N       times a thread looks for work before it sleeps (10000; 0: sleeps at once)\n",
+        "  --engine-threads N|auto  reads answered by N copies of the database on their own threads\n",
+        "                    (a live --database; each copy takes the memory the database does;\n",
+        "                    auto: one per core but the server's and the I/O threads'; 0, the default: none)\n",
+        "  --engine-min-us N  reads quicker than N microseconds there run on the server's own engine\n",
+        "                    (measured as they run; 50 by default; 0: every read that can go goes)\n",
         "\nReplication and recovery:\n",
         "  --serve --archive DIR [--wal-keep-size BYTES] [--wal-sender-timeout MS]\n",
         "          [--synchronous-standby-names NAMES]\n",
@@ -972,6 +977,17 @@ int main(int argc, char **argv)
             else if (!parse_bytes(argv[i + 1], &count) || count > 64) goto usage;
             else serve.io_threads = (int)count;
             i++;
+        } else if (!strcmp(argv[i], "--engine-threads")) {
+            size_t count;
+            if (i + 1 >= argc) goto usage;
+            if (!strcmp(argv[i + 1], "auto")) serve.engine_threads = -1;
+            else if (!parse_bytes(argv[i + 1], &count) || count > 64) goto usage;
+            else serve.engine_threads = (int)count;
+            i++;
+        } else if (!strcmp(argv[i], "--engine-min-us")) {
+            size_t count;
+            if (!parse_bytes(argv[++i], &count) || count > 100000000UL) goto usage;
+            serve.engine_min_us = (long)count;
         } else if (!strcmp(argv[i], "--io-min-ready")) {
             size_t count;
             if (!parse_bytes(argv[++i], &count) || count > 100000) goto usage;
@@ -1412,6 +1428,7 @@ int main(int argc, char **argv)
         int failed;
         if (argument || dump || integrity || save_path) { db_close(db); goto usage; }
         serve.directory = directory;
+        serve.engine_config = &config;
         failed = db_serve(db, &serve);
         status = db_close(db);
         if (status != DB_OK) fprintf(stderr, "%s: closing the database\n", db_status_name(status));

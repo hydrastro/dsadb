@@ -234,13 +234,14 @@ privileges and policies and ranks exactly.
 
 ### Server and replication
 
-- **The server on more than one core (S12).** Statements run on one
-  thread; it is fast for a single core, but it is one core. Idle
-  connections already cost nothing (epoll), prepared statements keep
-  their descriptions, and the sockets' reads and writes can go to
-  [I/O threads](server.md#io-threads) (`--io-threads`, off by default).
-  Left: statements on more than one thread (an engine per thread, each
-  with its memory, as an option).
+- **The server on more than one core (S12).** Idle connections cost
+  nothing (epoll), prepared statements keep their descriptions, the
+  sockets' reads and writes can go to [I/O threads](server.md#io-threads)
+  (`--io-threads`), and reads to [engine threads](server.md#engine-threads)
+  (`--engine-threads`), each with a copy of the database kept current by
+  the primary's change records; both are off by default. Writes still
+  run on one thread. Left: measurements at 4 and 8 threads on a larger
+  machine, and Parse handed over with the rest of an unnamed statement.
 - **Finer LSNs.** An LSN is a commit's serial, so the changes of one
   commit share it. Positions within a commit would let tools that resume
   or stop at a change's LSN do so exactly.

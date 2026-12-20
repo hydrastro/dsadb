@@ -92,7 +92,7 @@ PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstre
   src/editor.c src/pgwire.c
 PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/failover.h src/pgtext.h src/shell.h \
   src/editor.h src/pgwire.h \
-  src/cqlwire.inc src/compress.h
+  src/cqlwire.inc src/engines.inc src/compress.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
@@ -284,6 +284,11 @@ bench-window-skew: $(PYTHON_MODULE)
 bench-window-clients: $(BUILD_DIR)/dsadb
 	$(PYTHON) -B bench/window_clients.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+# The server's engine threads against none, with pgbench (bench/engine_threads.py).
+.PHONY: bench-engine-threads
+bench-engine-threads: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/engine_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
 # The server's I/O threads against none, with pgbench (bench/io_threads.py).
 .PHONY: bench-io-threads
 bench-io-threads: $(BUILD_DIR)/dsadb
@@ -434,6 +439,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/io_threads.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/engine_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/standby_log.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/online_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
