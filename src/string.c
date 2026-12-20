@@ -41,7 +41,7 @@ db_text_t db_text_form(const db_value_t *x, char *buffer)
     t.data = buffer;
     if (x->type == DB_BOOLEAN) t.data = x->u.basic.integer ? "TRUE" : "FALSE";
     t.size = x->type == DB_BOOLEAN ? (x->u.basic.integer ? 4 : 5) :
-             db_is_interval(x->type) ? db_format_interval(x, buffer) :
+             db_is_any_interval(x->type) ? db_format_interval(x, buffer) :
              db_is_temporal(x->type) ? db_format_temporal(x, buffer) :
              x->type == DB_DOUBLE ? db_format_double(x->u.real, buffer) : db_format_number(x, buffer);
     return t;
@@ -612,7 +612,7 @@ static size_t format_chars(db_text_t t)
  * * or *n$, from an argument), and %% for a percent sign. */
 static db_status_t format_text(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
-    char buffer[DB_NUMBER_BUFFER];
+    char buffer[DB_VALUE_TEXT];
     const char *p, *end, *start;
     char *dst;
     size_t used, count, next, pad, chars, size;
@@ -794,7 +794,7 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
     for (pass=0;pass<2;pass++) {
         used=0;
         if (op==OP_CONCAT || op==OP_PIPE || op==OP_CONCAT_WS) {
-            char buffer[DB_NUMBER_BUFFER], separator[DB_NUMBER_BUFFER];
+            char buffer[DB_VALUE_TEXT], separator[DB_VALUE_TEXT];
             db_text_t between;
             joined=0;
             between = op==OP_CONCAT_WS ? db_text_form(args, separator) : input;

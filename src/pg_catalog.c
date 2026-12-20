@@ -119,7 +119,7 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_TIME_TZ: oid = 1266; break;
     case DB_TIMESTAMP: oid = 1114; break;
     case DB_TIMESTAMP_TZ: oid = 1184; break;
-    case DB_INTERVAL_YM: case DB_INTERVAL_DT: oid = 1186; break;
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT: case DB_INTERVAL: oid = 1186; break;
     case DB_BINARY: oid = 17; break;
     case DB_JSONB: oid = 3802; break;
     default: oid = 25; break;

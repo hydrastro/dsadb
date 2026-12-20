@@ -410,7 +410,7 @@ static db_status_t from_column(mx_engine_t *e, mdx_pool_t *pool, const db_vector
     case DB_BIGINT: case DB_DECIMAL: out->kind = V_DECIMAL; out->dec = v; return DB_OK;
     default: {
         db_text_t t;
-        char buffer[DB_NUMBER_BUFFER];
+        char buffer[DB_VALUE_TEXT];
         t = db_text_form(&v, buffer);
         out->kind = V_STRING;
         out->s = mdx_copy(pool, t.data, t.size);
@@ -432,7 +432,7 @@ static db_status_t to_text(mx_engine_t *e, const mx_val_t *v, const char **out, 
     case V_BOOL: strcpy(buffer, v->i ? "True" : "False"); break;
     case V_DOUBLE: {
         db_value_t d;
-        char number[DB_NUMBER_BUFFER];
+        char number[DB_VALUE_TEXT];
         db_value_clear(&d);
         d.type = DB_DOUBLE;
         d.u.real = v->d;
@@ -442,7 +442,7 @@ static db_status_t to_text(mx_engine_t *e, const mx_val_t *v, const char **out, 
         return *out ? DB_OK : memory(e);
     }
     case V_DECIMAL: {
-        char number[DB_NUMBER_BUFFER];
+        char number[DB_VALUE_TEXT];
         t = db_text_form(&v->dec, number);
         *out = mdx_copy(&e->pass, t.data, t.size);
         *length = t.size;
@@ -819,7 +819,7 @@ static db_status_t member_row(mx_engine_t *e, const db_batch_t *b, size_t row, v
         db_value_t key, caption, order;
         child_key_t ck;
         mx_member_t **found, *m;
-        char buffer[DB_NUMBER_BUFFER];
+        char buffer[DB_VALUE_TEXT];
         db_text_t text;
         lv = &h->def->levels[d - 1];
         status = db_vector_cell(e->db, &b->columns[col++], row, &key);
@@ -2015,7 +2015,7 @@ static mx_member_t *member_from_row(mx_engine_t *e, mx_hier_t *h, const db_batch
         db_value_t v;
         child_key_t k;
         mx_member_t **found;
-        char buffer[DB_NUMBER_BUFFER];
+        char buffer[DB_VALUE_TEXT];
         db_text_t text;
         *status = db_vector_cell(e->db, &b->columns[(*col)++], row, &v);
         if (*status != DB_OK) return NULL;
@@ -3059,7 +3059,7 @@ static db_status_t from_value(mx_engine_t *e, const db_value_t *v, mx_val_t *out
     case DB_BIGINT: case DB_DECIMAL: out->kind = V_DECIMAL; out->dec = *v; return DB_OK;
     default: {
         db_text_t t;
-        char buffer[DB_NUMBER_BUFFER];
+        char buffer[DB_VALUE_TEXT];
         t = db_text_form(v, buffer);
         return set_text(e, out, t.data, t.size);
     }
@@ -5228,7 +5228,7 @@ static db_status_t header_out(mx_engine_t *e, const header_t *hd, mx_member_t *m
         return DB_OK;
     }
     if (type == DB_TEXT && v.type != DB_TEXT) {
-        char buffer[DB_NUMBER_BUFFER];
+        char buffer[DB_VALUE_TEXT];
         db_text_t t;
         t = db_text_form(&v, buffer);
         return own_text(e, t.data, t.size, out);

@@ -921,7 +921,7 @@ static db_status_t get(db_stmt_t *s, const db_instruction_t *ins, const db_jsonb
     else {
         if (key->type == DB_INTEGER) at = key->u.basic.integer;
         else {
-            char number[DB_NUMBER_BUFFER];
+            char number[DB_VALUE_TEXT];
             db_text_t t;
             t = db_text_form(key, number);
             if (!position_text(&t, &at)) return DB_OK;
@@ -1199,7 +1199,7 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
             int first;
             if (args[1].type == DB_INTEGER) at = args[1].u.basic.integer;
             else {
-                char number[DB_NUMBER_BUFFER];
+                char number[DB_VALUE_TEXT];
                 db_text_t t;
                 t = db_text_form(&args[1], number);
                 if (!position_text(&t, &at)) return part(s, &root, out);

@@ -101,6 +101,7 @@ static size_t element_size(int type, const db_value_t *v)
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: return 12;
     case DB_TIME_TZ: case DB_TIMESTAMP_TZ: return 14;
     case DB_TEXT: case DB_BINARY: case DB_JSONB: return 4 + v->u.basic.text.size;
+    case DB_INTERVAL: return 24;
     default: return 0;
     }
 }
@@ -129,6 +130,12 @@ static unsigned char *put_element(unsigned char *p, int type, const db_value_t *
         put32(p, (unsigned long)v->u.basic.text.size);
         if (v->u.basic.text.size) memcpy(p + 4, v->u.basic.text.data, v->u.basic.text.size);
         return p + 4 + v->u.basic.text.size;
+    case DB_INTERVAL:
+        /* PostgreSQL's interval: months, days, microseconds. */
+        put_long(p, v->u.pgi.months);
+        put_long(p + 8, v->u.pgi.days);
+        put_long(p + 16, v->u.pgi.micros);
+        return p + 24;
     default: return p;
     }
 }
@@ -176,6 +183,16 @@ static int get_element(const unsigned char **at, const unsigned char *end, int t
         p += 2 + PAIRS;
         break;
     }
+    case DB_INTERVAL:
+        if (end - p < 24) return 0;
+        out->u.pgi.months = get_long(p);
+        out->u.pgi.days = get_long(p + 8);
+        out->u.pgi.micros = get_long(p + 16);
+        if (out->u.pgi.months > DB_INTEGER_MAX || out->u.pgi.months < DB_INTEGER_MIN ||
+            out->u.pgi.days > DB_INTEGER_MAX || out->u.pgi.days < DB_INTEGER_MIN)
+            return 0;
+        p += 24;
+        break;
     case DB_DATE: case DB_TIME: case DB_TIMESTAMP: case DB_TIME_TZ: case DB_TIMESTAMP_TZ:
         if (end - p < (db_has_zone(type) ? 14 : 12)) return 0;
         n = get32(p);
@@ -613,6 +630,10 @@ static db_status_t convert(db_stmt_t *s, const db_instruction_t *ins, int elemen
                                       (unsigned char)DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
         cast.value.u.cast.scale = 6;
     }
+    if (element == DB_INTERVAL) {
+        cast.value.u.cast.precision = 0;
+        cast.value.u.cast.scale = 6;
+    }
     status = db_scalar(s, &cast, v, &converted);
     if (status != DB_OK) return status;
     *v = converted;
@@ -889,7 +910,7 @@ static db_status_t array_to_string(db_stmt_t *s, const db_instruction_t *ins, co
 {
     db_value_t *elements;
     size_t count, i, used;
-    char buffer[DB_NUMBER_BUFFER], *data;
+    char buffer[DB_VALUE_TEXT], *data;
     db_text_t piece;
     db_status_t status;
     int pass, joined;
@@ -1335,7 +1356,7 @@ db_status_t db_collection_text(db_t *db, int type, const db_text_t *view, char *
             length = text.size;
             quote = element == DB_TEXT || element == DB_BINARY || element == DB_DATE || element == DB_TIME ||
                     element == DB_TIMESTAMP || element == DB_TIME_TZ || element == DB_TIMESTAMP_TZ ||
-                    db_is_interval(element);
+                    db_is_any_interval(element);
         }
         if (n + 2 * length + 8 > capacity) {
             while (n + 2 * length + 8 > capacity) capacity *= 2;
@@ -1518,7 +1539,7 @@ int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *of
     else if (db_is_string(v.type) || v.type == DB_JSONB) *text = v.u.basic.text;
     else {
         text->data = buffer;
-        text->size = db_is_interval(v.type) ? db_format_interval(&v, buffer) :
+        text->size = db_is_any_interval(v.type) ? db_format_interval(&v, buffer) :
                      db_is_temporal(v.type) ? db_format_temporal(&v, buffer) :
                      v.type == DB_DOUBLE ? db_format_double(v.u.real, buffer) : db_format_number(&v, buffer);
         buffer[text->size] = '\0';

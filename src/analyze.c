@@ -500,7 +500,7 @@ static void put(db_t *db, text_out_t *b, const char *s, size_t n)
 /* An array literal's element: quoted when PostgreSQL would quote it. */
 static void put_element(db_t *db, text_out_t *b, const db_value_t *v)
 {
-    char buffer[DB_NUMBER_BUFFER];
+    char buffer[DB_VALUE_TEXT];
     db_text_t text;
     size_t i;
     int quote;

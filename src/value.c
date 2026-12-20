@@ -60,7 +60,7 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = result == DB_UNKNOWN ? DB_UNKNOWN : result;
         return DB_OK;
     }
-    if ((kind == AGG_SUM || kind == AGG_AVG) && db_is_interval(result)) { *out = result; return DB_OK; }
+    if ((kind == AGG_SUM || kind == AGG_AVG) && db_is_any_interval(result)) { *out = result; return DB_OK; }
     if ((kind == AGG_SUM || kind == AGG_AVG || kind >= AGG_VAR_POP) &&
         !accepts(result, DB_INTEGER) && !db_is_wide(result) && result != DB_DOUBLE)
         return db_fail(db, DB_TYPE, offset, "aggregate requires numeric input");
@@ -230,6 +230,7 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
     memset(&column, 0, sizeof(column));
     column.type = type;
     if (db_zoneless(type) == DB_TIME || db_zoneless(type) == DB_TIMESTAMP) column.precision = 6;
+    if (type == DB_INTERVAL) column.scale = 6;
     if (db_is_interval(type)) {
         /* A bare interval, reading '1 day 2 hours' as well, whole: the
          * column's own fields apply as the value is assigned. */
@@ -259,7 +260,7 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
 
 static int coercible(int type)
 {
-    return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
+    return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_any_interval(type) ||
            db_is_array(type) || type == DB_JSONB || type == DB_BINARY;
 }
 
@@ -295,6 +296,29 @@ static void parameter_wants(db_stmt_t *stmt, const db_program_t *program, size_t
     if (ins->op != OP_PARAM || ins->index >= ds_vec_size(&stmt->parameters)) return;
     parameter = (db_parameter_t *)ds_vec_at(&stmt->parameters, ins->index);
     if (parameter->wanted == DB_NULL) parameter->wanted = type;
+}
+
+/* The type PostgreSQL reads an untyped string as beside a datetime or an
+ * interval in arithmetic (the string on the right when right is set):
+ * the datetime's own type for a subtraction or before TIME's or a
+ * timestamp's +; an interval beside them otherwise and beside an
+ * interval; a number for an interval's * and /. DB_NULL when none is
+ * (DATE + '...' is ambiguous in PostgreSQL). */
+static int untyped_beside(db_stmt_t *stmt, db_op_t op, int other, int right)
+{
+    int interval;
+    interval = stmt->db->settings[DB_SETTING_INTERVAL_MODEL] ? DB_INTERVAL : DB_INTERVAL_DT;
+    if (db_is_any_interval(other)) {
+        if (op == OP_ADD || op == OP_SUB) return other;
+        if (op == OP_MUL || (op == OP_DIV && right)) return DB_DOUBLE;
+        return DB_NULL;
+    }
+    if (!db_is_temporal(other)) return DB_NULL;
+    if (op == OP_SUB) return other;
+    if (op != OP_ADD || other == DB_DATE) return DB_NULL;
+    stmt->resolves = 1;
+    stmt->resolution_serial = stmt->db->resolution_serial;
+    return interval;
 }
 
 /* The untyped string at root read as type, in place; *slot its type. */
@@ -546,6 +570,12 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                     status = coerce_at(stmt, program, left_root, b, &a);
                 else if (b == DB_TEXT && (compare ? coercible(a) : db_is_numeric(a)) && untyped_at(program, right_root))
                     status = coerce_at(stmt, program, right_root, a, &b);
+                else if (!compare && b == DB_TEXT && untyped_at(program, right_root) &&
+                         untyped_beside(stmt, ins->op, a, 1) != DB_NULL)
+                    status = coerce_at(stmt, program, right_root, untyped_beside(stmt, ins->op, a, 1), &b);
+                else if (!compare && a == DB_TEXT && untyped_at(program, left_root) &&
+                         untyped_beside(stmt, ins->op, b, 0) != DB_NULL)
+                    status = coerce_at(stmt, program, left_root, untyped_beside(stmt, ins->op, b, 0), &a);
                 if (status != DB_OK) return status;
             }
             if (ins->op == OP_IS_NULL || ins->op == OP_IS_NOT_NULL) result = DB_BOOLEAN;
@@ -563,7 +593,14 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = DB_BOOLEAN;
             } else if (db_interval_arithmetic_type(ins->op, a, b) >= 0) {
                 result = db_interval_arithmetic_type(ins->op, a, b);
-            } else if (db_is_interval(a) || db_is_interval(b)) {
+                /* datetime - datetime is PostgreSQL's interval under its
+                 * model: a change of the setting prepares it again. */
+                if (result == DB_INTERVAL_DT && !db_is_any_interval(a) && !db_is_any_interval(b)) {
+                    stmt->resolves = 1;
+                    stmt->resolution_serial = stmt->db->resolution_serial;
+                    if (stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) result = DB_INTERVAL;
+                }
+            } else if (db_is_any_interval(a) || db_is_any_interval(b)) {
                 return db_fail(stmt->db, DB_TYPE, ins->offset, "unsupported interval arithmetic");
             } else if (db_is_temporal(a) || db_is_temporal(b)) {
                 result = db_temporal_arithmetic_type(ins->op,a,b);
@@ -754,6 +791,7 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
         y = db_to_double(b);
         return (x > y) - (x < y);
     }
+    if (a->type == DB_INTERVAL || b->type == DB_INTERVAL) return db_pgi_compare(a, b);
     if (db_is_wide(a->type) || db_is_wide(b->type) || db_is_interval(a->type)) return db_numeric_compare(a,b);
     if (db_is_collection(a->type)) return db_collection_compare(a, b);
     if (a->type == DB_JSONB && b->type == DB_JSONB) {
@@ -892,7 +930,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
     }
     if (a->type == DB_NULL || (op >= OP_ADD && b->type == DB_NULL)) return DB_OK;
     if ((op == OP_NEG || op == OP_POS || (op >= OP_ADD && op <= OP_DIV)) &&
-        (db_is_interval(a->type) || db_is_interval(b->type) ||
+        (db_is_any_interval(a->type) || db_is_any_interval(b->type) ||
          (op == OP_SUB && db_interval_arithmetic_type(op, a->type, b->type) == DB_INTERVAL_DT)))
         return db_interval_arithmetic(db,op,a,b,offset,out);
     if ((op == OP_ADD || op == OP_SUB) && (db_is_temporal(a->type) || db_is_temporal(b->type)))

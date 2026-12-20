@@ -144,7 +144,7 @@ static void put_columns(buf_t *b, const db_table_t *t)
 static void put_row(buf_t *b, const db_table_t *t, const db_value_t *row)
 {
     size_t i, n;
-    char number[DB_NUMBER_BUFFER];
+    char number[DB_VALUE_TEXT];
     db_text_t text;
     n = ds_vec_size((ds_vec_t *)&t->columns);
     for (i = 0; i < n; i++) {

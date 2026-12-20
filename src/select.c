@@ -1519,7 +1519,9 @@ static unsigned long tuple_hash(const void *key, void *user)
             t = &cells[i].u.temporal;
             value = TUPLE_FOLD(TUPLE_FOLD((unsigned long)t->day, (unsigned long)t->second),
                                (unsigned long)t->microsecond);
-        } else if (db_is_numeric(cells[i].type) || db_is_interval(cells[i].type))
+        } else if (db_is_any_interval(cells[i].type))
+            value = db_interval_hash(&cells[i]);
+        else if (db_is_numeric(cells[i].type))
             value = db_numeric_hash(&cells[i]);
         else value = cells[i].type == DB_NULL ? DB_NULL_HASH : (unsigned long)cells[i].u.basic.integer;
         hash = TUPLE_FOLD(hash, value & 0xFFFFFFFFUL);
@@ -1631,6 +1633,11 @@ static void finish_averages(db_stmt_t *s, db_value_t *state)
     for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
         agg = (db_aggregate_t *)ds_vec_at(&s->aggregates, i);
         if (DB_SKETCH_STATE(agg->kind)) sketch_result(agg, &state[i]);
+        if (agg->kind == AGG_AVG && state[i].type == DB_INTERVAL) {
+            /* The sum over the count, as PostgreSQL's interval_avg. */
+            (void)db_pgi_scale(s->db, &state[i], (double)average_state(agg, &state[i])->count, 1, 0, &state[i]);
+            continue;
+        }
         if (DB_AVERAGE_STATE(agg->kind)) {
             db_aggregate_result(agg->kind, average_state(agg, &state[i]), &state[i]);
             /* AVG of intervals averages their months or seconds. */
@@ -1765,6 +1772,16 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         sketch_add(agg, state, &value);
         return DB_OK;
     }
+    if (agg->kind == AGG_AVG && value.type == DB_INTERVAL) {
+        /* PostgreSQL's interval: the sum in the slot, the count beside. */
+        db_average_t *avg;
+        avg = average_state(agg, state);
+        if (avg->count == DB_INTEGER_MAX) return db_fail(s->db, DB_RANGE, 0, "AVG input count exceeds INTEGER range");
+        status = state->type == DB_NULL ? db_pgi_from(s->db, &value, 0, state) :
+                                          db_pgi_add(s->db, state, &value, 0, 0, state);
+        if (status == DB_OK) avg->count++;
+        return status;
+    }
     if (agg->kind == AGG_AVG)
         return db_average_add(s->db, average_state(agg, state), &value, agg->distinct);
     if (DB_PAIR_AGGREGATE(agg->kind))
@@ -1800,7 +1817,9 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
     } else {
         cmp = db_compare_values(&value, state);
         if (((agg->kind == AGG_MIN || agg->kind == AGG_EVERY) && cmp < 0) ||
-            ((agg->kind == AGG_MAX || agg->kind == AGG_BOOL_OR) && cmp > 0))
+            ((agg->kind == AGG_MAX || agg->kind == AGG_BOOL_OR) && cmp > 0) ||
+            /* Of equal intervals ('1 mon', '30 days') the later, as PostgreSQL's. */
+            (!cmp && value.type == DB_INTERVAL && (agg->kind == AGG_MIN || agg->kind == AGG_MAX)))
             *state = value;
     }
     return DB_OK;
@@ -3940,10 +3959,20 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
         return;
     }
     if (db_is_wide(value->type) || db_is_temporal(value->type) || value->type == DB_DOUBLE ||
-        db_is_interval(value->type)) {
+        db_is_any_interval(value->type)) {
         db_text_t *text;
         text = (db_text_t *)&vector->texts[pos];
-        text->size = db_is_interval(value->type) ? db_format_interval(value,(char *)text->data) :
+        if (value->type == DB_INTERVAL && vector->type != DB_INTERVAL) {
+            /* A slot of a number's room: as much as fits (not expected). */
+            char room[DB_VALUE_TEXT];
+            size_t n;
+            n = db_pgi_text(value, room);
+            if (n > DB_NUMBER_BUFFER - 1) n = DB_NUMBER_BUFFER - 1;
+            memcpy((char *)text->data, room, n);
+            text->size = n;
+            return;
+        }
+        text->size = db_is_any_interval(value->type) ? db_format_interval(value,(char *)text->data) :
                      db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
                      value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :
                                                    db_format_number(value,(char *)text->data);

@@ -1596,7 +1596,7 @@ db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text,
         if (status != DB_OK) return status;
         return bind_value(stmt, parameter, &typed);
     }
-    if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
+    if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_any_interval(type) ||
           type == DB_JSONB || type == DB_BINARY))
         return bind_value(stmt, parameter, &value);
     db_clear_error(stmt->db);
@@ -1649,6 +1649,16 @@ db_status_t db_bind_decimal(db_stmt_t *s, size_t index, const char *str)
 db_status_t db_bind_date(db_stmt_t *s, size_t index, const char *str)
 {
     return bind_formatted(s,index,str,DB_DATE);
+}
+
+db_status_t db_bind_interval(db_stmt_t *s, size_t index, const char *str)
+{
+    db_value_t v;
+    db_status_t status;
+    if (!s) return DB_ERROR;
+    if (!str) return db_fail(s->db, DB_TYPE, 0, "missing formatted binding");
+    status = db_pgi_parse(s->db, str, strlen(str), 0, 6, 0, &v);
+    return status == DB_OK ? bind_value(s, index, &v) : status;
 }
 
 db_status_t db_bind_time(db_stmt_t *s, size_t index, const char *str)
@@ -2302,6 +2312,8 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
         return db_parse_number(db, v->texts[i].data, v->texts[i].size, 0, v->type, 0, out);
     else if (v->type == DB_DOUBLE)
         return db_parse_double(db, v->texts[i].data, v->texts[i].size, 0, out);
+    else if (v->type == DB_INTERVAL)
+        return db_pgi_parse(db, v->texts[i].data, v->texts[i].size, 0, 6, 0, out);
     else if (db_is_interval(v->type))
         return db_parse_interval(db, v->texts[i].data, v->texts[i].size,
                                  v->type == DB_INTERVAL_YM ? DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH) :
@@ -7169,15 +7181,15 @@ static db_status_t batch_create(db_stmt_t *stmt)
                 vector->reals = (double *)db_calloc(stmt->db, capacity, sizeof(double));
             if (vector->reals == NULL) return db_alloc_error(stmt->db);
         } else if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
-            db_is_interval(vector->type)) {
+            db_is_any_interval(vector->type)) {
             if (!vector->texts) {
                 db_text_t *texts;
                 char *bytes;
                 size_t j;
-                texts = (db_text_t *)db_calloc(stmt->db,capacity,sizeof(*texts)+DB_NUMBER_BUFFER);
+                texts = (db_text_t *)db_calloc(stmt->db,capacity,sizeof(*texts)+DB_VECTOR_TEXT(vector->type));
                 if (!texts) return db_alloc_error(stmt->db);
                 bytes = (char *)(texts+capacity);
-                for (j=0; j<capacity; j++) texts[j].data = bytes+j*DB_NUMBER_BUFFER;
+                for (j=0; j<capacity; j++) texts[j].data = bytes+j*DB_VECTOR_TEXT(vector->type);
                 vector->texts = texts;
             }
         } else if (db_is_string(vector->type)) {
@@ -7222,14 +7234,14 @@ static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
         if (!vector->valid) vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (!vector->valid) return db_alloc_error(stmt->db);
         if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
-            db_is_interval(vector->type)) {
+            db_is_any_interval(vector->type)) {
             if (!vector->texts) {
                 db_text_t *texts;
                 char *bytes;
-                texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(*texts) + DB_NUMBER_BUFFER);
+                texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(*texts) + DB_VECTOR_TEXT(vector->type));
                 if (!texts) return db_alloc_error(stmt->db);
                 bytes = (char *)(texts + capacity);
-                for (j = 0; j < capacity; j++) texts[j].data = bytes + j * DB_NUMBER_BUFFER;
+                for (j = 0; j < capacity; j++) texts[j].data = bytes + j * DB_VECTOR_TEXT(vector->type);
                 vector->texts = texts;
             }
         } else if (db_is_string(vector->type)) {
@@ -9856,7 +9868,7 @@ static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
         g->direction = 0;
         return DB_OK;
     }
-    if (!db_is_interval(v[2].type))
+    if (!db_is_any_interval(v[2].type))
         return db_fail(s->db, DB_TYPE, 0, "a series of datetimes steps by an interval");
     g->value = v[0];
     g->limit = v[1];

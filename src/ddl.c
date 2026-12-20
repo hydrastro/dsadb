@@ -47,6 +47,20 @@ static void put_scalar_type(db_sql_text_t *b, const db_column_t *c, int type)
     case DB_TIMESTAMP: sprintf(out, "TIMESTAMP(%u)", (unsigned)c->precision); break;
     case DB_TIME_TZ: sprintf(out, "TIME(%u) WITH TIME ZONE", (unsigned)c->precision); break;
     case DB_TIMESTAMP_TZ: sprintf(out, "TIMESTAMP(%u) WITH TIME ZONE", (unsigned)c->precision); break;
+    case DB_INTERVAL:
+        /* PostgreSQL's interval: INTERVAL under interval_model postgresql,
+         * pg_catalog.interval whatever it says (as a dump restores it). */
+        if (!c->precision || c->precision == DB_PGI_FULL) {
+            strcpy(out, b->db && b->db->settings[DB_SETTING_INTERVAL_MODEL] ? "INTERVAL" : "pg_catalog.interval");
+            if (c->precision && c->scale < 6) sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        } else {
+            strcpy(out, b->db && b->db->settings[DB_SETTING_INTERVAL_MODEL] ? "INTERVAL " : "pg_catalog.interval ");
+            if (c->precision / 16 == c->precision % 16) strcat(out, fields[c->precision / 16 % 7]);
+            else sprintf(out + strlen(out), "%s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
+        }
+        if (c->precision && c->precision % 16 == 6 && c->scale < 6)
+            sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        break;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT:
         if (!c->precision) strcpy(out, "INTERVAL");
         else if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
@@ -172,7 +186,12 @@ static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c,
     status = db_convert_value(scratch, &text, v, &out);
     db_finalize(scratch);
     if (status != DB_OK) return status;
-    if (db_is_temporal(v->type) || db_is_interval(v->type) || db_is_collection(v->type)) {
+    if (v->type == DB_INTERVAL) {
+        /* PostgreSQL's way, whatever INTERVAL means where it is read. */
+        db_sql_put(b, "CAST('");
+        db_sql_add(b, out.u.basic.text.data, out.u.basic.text.size);
+        db_sql_put(b, "' AS pg_catalog.interval)");
+    } else if (db_is_temporal(v->type) || db_is_interval(v->type) || db_is_collection(v->type)) {
         if (v->type == DB_DATE) db_sql_put(b, "DATE ");
         else if (db_zoneless(v->type) == DB_TIME) db_sql_put(b, db_has_zone(v->type) ? "TIME WITH TIME ZONE " : "TIME ");
         else if (db_zoneless(v->type) == DB_TIMESTAMP)

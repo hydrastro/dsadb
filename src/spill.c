@@ -198,6 +198,8 @@ static int write_row(db_spill_t *p, tape_t *f, const db_value_t *row, size_t wid
             if (db_has_zone(row[i].type) && !tape_write(p, f, &row[i].zone, sizeof(row[i].zone))) return 0;
         } else if (db_is_wide(row[i].type) || db_is_interval(row[i].type)) {
             if (!tape_write(p, f, &row[i].u.num, sizeof(db_number_t))) return 0;
+        } else if (row[i].type == DB_INTERVAL) {
+            if (!tape_write(p, f, &row[i].u.pgi, sizeof(row[i].u.pgi))) return 0;
         } else if (row[i].type == DB_DOUBLE) {
             if (!tape_write(p, f, &row[i].u.real, sizeof(double))) return 0;
         } else if ((int)row[i].type == DB_PAIR) {
@@ -253,6 +255,8 @@ static db_status_t read_row(db_stmt_t *s, tape_t *f, db_value_t *row, db_text_bl
             if (db_has_zone(type) && !tape_read(p, f, &row[i].zone, sizeof(row[i].zone))) return io_error(s);
         } else if (db_is_wide(type) || db_is_interval(type)) {
             if (!tape_read(p, f, &row[i].u.num, sizeof(db_number_t))) return io_error(s);
+        } else if (type == DB_INTERVAL) {
+            if (!tape_read(p, f, &row[i].u.pgi, sizeof(row[i].u.pgi))) return io_error(s);
         } else if (type == DB_DOUBLE) {
             if (!tape_read(p, f, &row[i].u.real, sizeof(double))) return io_error(s);
         } else if (type == DB_PAIR) {

@@ -456,7 +456,8 @@ static const pg_type_t pg_types[] = {
     { DB_BIGINT, 20, 1016, 8 }, { DB_DECIMAL, 1700, 1231, -1 }, { DB_DATE, 1082, 1182, 4 },
     { DB_TIME, 1083, 1183, 8 }, { DB_TIMESTAMP, 1114, 1115, 8 }, { DB_DOUBLE, 701, 1022, 8 },
     { DB_INTERVAL_YM, 1186, 1187, 16 }, { DB_INTERVAL_DT, 1186, 1187, 16 }, { DB_BINARY, 17, 1001, -1 },
-    { DB_TIME_TZ, 1266, 1270, 12 }, { DB_TIMESTAMP_TZ, 1184, 1185, 8 }, { DB_JSONB, 3802, 3807, -1 }
+    { DB_TIME_TZ, 1266, 1270, 12 }, { DB_TIMESTAMP_TZ, 1184, 1185, 8 }, { DB_JSONB, 3802, 3807, -1 },
+    { DB_INTERVAL, 1186, 1187, 16 }
 };
 
 static unsigned long type_oid(int type, int *size)
@@ -1634,6 +1635,21 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
         put_int32(b, (negative ? -1 : 1) * (y * 12 + m));
         return 1;
     }
+    case DB_INTERVAL: {
+        /* PostgreSQL's: microseconds (64 bits), days, months. */
+        long months, days, micros;
+        int k;
+        if (!db_pgi_read(s, n, &months, &days, &micros)) return 0;
+        for (k = 0; k < 4; k++) {
+            x[3 - k] = (unsigned char)((unsigned long)((micros >> 16) >> 16) >> (8 * k));
+            x[7 - k] = (unsigned char)((unsigned long)micros >> (8 * k));
+        }
+        put_int32(b, 16);
+        put_bytes(b, x, 8);
+        put_int32(b, days);
+        put_int32(b, months);
+        return 1;
+    }
     case DB_INTERVAL_DT: {
         long days, seconds, micros;
         int negative;
@@ -1771,6 +1787,15 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
             sprintf(text, "%02ld:%02ld:%02ld.%06ld", seconds / 3600, seconds / 60 % 60, seconds % 60, micros);
             return db_bind_time(stmt, index, text);
         }
+        case 1186: {
+            /* Microseconds (64 bits), days, months: as text for the
+             * parameter's type to read. */
+            char micros[32];
+            if (length != 16) return DB_TYPE;
+            be64_text(data, micros);
+            sprintf(text, "%ld mon %ld day %s usec", get_int32_signed(data + 12), get_int32_signed(data + 8), micros);
+            return db_bind_interval(stmt, index, text);
+        }
         case 1700: {
             int count, weight, sign, dscale, k, digit;
             char *t;
@@ -1876,6 +1901,7 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
         case 1082: return db_bind_date(stmt, index, text);
         case 1083: return db_bind_time(stmt, index, text);
         case 1114: case 1184: return db_bind_timestamp(stmt, index, text);
+        case 1186: return db_bind_interval(stmt, index, text);
         default: break;
         }
     }

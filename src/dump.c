@@ -693,6 +693,12 @@ static void put_scalar(dump_t *d, db_type_t type, int valid, long integer, const
     case DB_TIME_TZ: put(d, "TIME WITH TIME ZONE "); break;
     case DB_TIMESTAMP: put(d, "TIMESTAMP "); break;
     case DB_TIMESTAMP_TZ: put(d, "TIMESTAMP WITH TIME ZONE "); break;
+    case DB_INTERVAL:
+        /* PostgreSQL's, whatever interval_model the restore reads under. */
+        put(d, "CAST(");
+        put_text_literal(d, text->data, text->size);
+        put(d, " AS pg_catalog.interval)");
+        return;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: {
         /* [-]Y-M, or [-][D ]HH:MM:SS[.f]: the day always given. */
         const char *at;

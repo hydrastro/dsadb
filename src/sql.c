@@ -119,6 +119,7 @@ typedef struct parser {
     int module_name;               /* DECLARE LOCAL TEMPORARY: names are MODULE's. */
     int qualified_call;            /* The function's name came with its schema. */
     int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
+    int pg_interval;               /* The type was named pg_catalog.interval: PostgreSQL's, whatever the model. */
     int closed;                    /* A view's query: no routine variables. */
     int top;                       /* SELECT TOP: 1, or 2 with PERCENT or WITH TIES. */
     hierarchy_t *hier;             /* The query's CONNECT BY, while its clauses parse. */
@@ -1390,6 +1391,14 @@ static unsigned char precision_argument(parser_t *p, unsigned long limit, unsign
  * DAY [(p)] [TO HOUR | TO MINUTE | TO SECOND [(s)]] | HOUR ... | MINUTE ... |
  * SECOND [(p [, s])]. Leading precisions up to 15 digits are accepted and
  * not enforced. Returns 0 when no field name follows. */
+/* The statement read INTERVAL as interval_model says: a change of the
+ * setting (which moves resolution_serial) prepares it again. */
+static void interval_model_read(parser_t *p)
+{
+    p->stmt->resolves = 1;
+    p->stmt->resolution_serial = p->stmt->db->resolution_serial;
+}
+
 static int interval_qualifier(parser_t *p, int *qualifier, int *fraction)
 {
     int start, end;
@@ -1398,7 +1407,12 @@ static int interval_qualifier(parser_t *p, int *qualifier, int *fraction)
     advance(p);
     *fraction = 6;
     if (start == DB_FIELD_SECOND) {
-        if (p->token == TK_LPAREN) {
+        if (p->token == TK_LPAREN) interval_model_read(p);
+        if (p->token == TK_LPAREN && p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
+            /* PostgreSQL's SECOND(p): the fraction's digits. */
+            *fraction = precision_argument(p, 6, 6);
+            expect(p, TK_RPAREN);
+        } else if (p->token == TK_LPAREN) {
             advance(p);
             if (p->token != TK_NUMBER || p->number > 15) { parse_fail(p, DB_RANGE, "interval precision out of range"); return 1; }
             advance(p);
@@ -1441,13 +1455,34 @@ static int interval_literal(parser_t *p, db_value_t *out)
     size_t size, offset;
     int qualifier, fraction;
     if (!keyword(p, "interval")) return 0;
+    interval_model_read(p);
     next = *p;
     advance(&next);
+    qualifier = 0;
+    fraction = 6;
+    if (next.status == DB_OK && next.token == TK_LPAREN && p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
+        /* PostgreSQL's INTERVAL (p) 'text': p fraction digits. */
+        advance(&next);
+        if (next.status != DB_OK || next.token != TK_NUMBER || next.number > 6) return 0;
+        fraction = (int)next.number;
+        advance(&next);
+        if (next.status != DB_OK || next.token != TK_RPAREN) return 0;
+        advance(&next);
+        qualifier = DB_PGI_FULL;
+    }
     if (next.status != DB_OK || next.token != TK_STRING) return 0;
     *p = next;
     offset = p->start;
     text = string_literal(p, &size);
     if (!text) return 1;
+    if (p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
+        /* PostgreSQL's interval; a qualifier gives a bare number its unit
+         * and keeps its fields. */
+        if (qualifier != DB_PGI_FULL && interval_qualifier(p, &qualifier, &fraction) && p->status != DB_OK)
+            return 1;
+        p->status = db_pgi_parse(p->stmt->db, text, size, qualifier, fraction, offset, out);
+        return 1;
+    }
     if (interval_qualifier(p, &qualifier, &fraction)) {
         if (p->status != DB_OK) return 1;
         p->status = db_parse_interval(p->stmt->db, text, size, qualifier, offset, out);
@@ -1667,8 +1702,13 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
     }
     temporal = temporal_keyword(p);
     if (take_keyword(p, "interval")) {
-        int qualifier, fraction;
-        /* A bare INTERVAL is DAY TO SECOND and reads text with units. */
+        int qualifier, fraction, pg;
+        /* A bare INTERVAL is DAY TO SECOND and reads text with units;
+         * under interval_model postgresql, any INTERVAL is PostgreSQL's,
+         * its qualifier the fields it keeps, INTERVAL(p) its precision. */
+        pg = p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL] != 0 || p->pg_interval;
+        if (!p->pg_interval) interval_model_read(p);
+        p->pg_interval = 0;
         if (interval_qualifier(p, &qualifier, &fraction)) {
             column->precision = (unsigned char)qualifier;
             column->scale = (unsigned char)fraction;
@@ -1676,8 +1716,19 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
             column->precision = 0;
             column->scale = 6;
             qualifier = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+            if (pg && p->token == TK_LPAREN) {
+                advance(p);
+                if (p->token != TK_NUMBER || p->number > 6) {
+                    parse_fail(p, DB_RANGE, "interval precision must be 0 through 6");
+                    return 1;
+                }
+                column->precision = (unsigned char)DB_PGI_FULL;
+                column->scale = (unsigned char)p->number;
+                advance(p);
+                expect(p, TK_RPAREN);
+            }
         }
-        column->type = (db_type_t)db_interval_class(qualifier);
+        column->type = pg ? (db_type_t)DB_INTERVAL : (db_type_t)db_interval_class(qualifier);
         return 1;
     }
     if (temporal != DB_NULL) {
@@ -1980,10 +2031,12 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
     int reg, bytea;
     memset(&target,0,sizeof(target));
     domain = NULL;
-    /* PostgreSQL's pg_catalog.type names the type. */
+    /* PostgreSQL's pg_catalog.type names the type (pg_catalog.interval
+     * PostgreSQL's interval, whatever interval_model says). */
     if (keyword(p, "pg_catalog") && followed_by(p, TK_DOT, NULL)) {
         advance(p);
         advance(p);
+        p->pg_interval = keyword(p, "interval");
     }
     /* PostgreSQL's BYTEA reads text as its bytea input does. */
     bytea = keyword(p, "bytea");
@@ -5584,7 +5637,7 @@ static int literal_default(parser_t *p, db_column_t *column)
          * MySQL write them: the string cast to the column's type. */
         if (p->status == DB_OK && value->type == DB_TEXT && !column->domain && !continues_expression(p) &&
             (db_is_numeric(column->type) || column->type == DB_BOOLEAN || db_is_temporal(column->type) ||
-             db_is_interval(column->type) || column->type == DB_JSONB || column->type == DB_BINARY)) {
+             db_is_any_interval(column->type) || column->type == DB_JSONB || column->type == DB_BINARY)) {
             db_value_t typed, stored;
             db_value_clear(&stored);
             p->status = db_untyped_value(p->stmt->db, value, column->type, &typed, offset);
@@ -6501,6 +6554,15 @@ static void type_sql(const db_column_t *c, char *out)
         if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
         else sprintf(out, "INTERVAL %s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
         if (c->precision % 16 == 6) sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        break;
+    case DB_INTERVAL:
+        if (!c->precision || c->precision == DB_PGI_FULL) {
+            strcpy(out, "INTERVAL");
+            if (c->precision && c->scale < 6) sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
+        } else if (c->precision / 16 == c->precision % 16) sprintf(out, "INTERVAL %s", fields[c->precision / 16 % 7]);
+        else sprintf(out, "INTERVAL %s TO %s", fields[c->precision / 16 % 7], fields[c->precision % 16 % 7]);
+        if (c->precision && c->precision % 16 == 6 && c->scale < 6)
+            sprintf(out + strlen(out), "(%u)", (unsigned)c->scale);
         break;
     case DB_BINARY:
         if (c->fixed_char && c->char_limit > 0) sprintf(out, "BINARY(%ld)", c->char_limit);
@@ -8136,6 +8198,12 @@ static void column_type(parser_t *p, db_column_t *column)
 
 static void base_column_type(parser_t *p, db_column_t *column)
 {
+    if (keyword(p, "pg_catalog") && !p->quoted && followed_by(p, TK_DOT, NULL)) {
+        /* PostgreSQL's pg_catalog.type names the type. */
+        advance(p);
+        advance(p);
+        p->pg_interval = keyword(p, "interval");
+    }
     if (scalar_target_type(p, column)) {
         /* A bare INTERVAL column is INTERVAL DAY TO SECOND. */
         if (db_is_interval(column->type) && !column->precision)
@@ -13705,8 +13773,9 @@ static const char *graph_group_type(parser_t *p, const char *table, const char *
         if (strcmp(c->name, column)) continue;
         /* A collated string keeps its collation for MIN and MAX. */
         if (c->type == DB_TEXT && c->collation) return NULL;
-        if (c->type != DB_TEXT && !db_is_numeric(c->type) && !db_is_temporal(c->type) && !db_is_interval(c->type) &&
-            c->type != DB_BOOLEAN && c->type != DB_BINARY && c->type != DB_JSONB) return NULL;
+        if (c->type != DB_TEXT && !db_is_numeric(c->type) && !db_is_temporal(c->type) &&
+            !db_is_any_interval(c->type) && c->type != DB_BOOLEAN && c->type != DB_BINARY && c->type != DB_JSONB)
+            return NULL;
         db_column_type_sql(c, out);
         return out;
     }

@@ -611,7 +611,11 @@ external serialization even for separate statements on the same database.
   sign-magnitude/ones'-complement hosts do not meet that requirement.
   Arithmetic checks preserve the SQL range on wider hosts too.
   Portable wider SQL types will require explicit representations, not an
-  accidental dependency on LP64 or `long long`.
+  accidental dependency on LP64 or `long long`. PostgreSQL's interval
+  (and Arrow's microsecond timestamps) are deliberate exceptions: their
+  microseconds are a `long`, so they need the 64-bit `long` of the LP64
+  hosts the build targets, which gives the interval PostgreSQL's whole
+  range.
 - No compiler atomics, TLS, or C11 memory-model assumptions appear in the
   engine. A future host layer must define mutex/atomic/thread/time/I/O
   contracts, with platform-specific implementations and a single-threaded

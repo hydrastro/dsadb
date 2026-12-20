@@ -65,7 +65,7 @@ static int ranking(db_window_fn_t fn)
 /* Gap filling's positions: numbers, datetimes (as seconds) and intervals. */
 static int position_type(int type)
 {
-    return db_is_numeric(type) || db_is_temporal(type) || db_is_interval(type) || type == DB_NULL ||
+    return db_is_numeric(type) || db_is_temporal(type) || db_is_any_interval(type) || type == DB_NULL ||
            type == DB_UNKNOWN;
 }
 
@@ -645,7 +645,7 @@ static db_status_t offset_value(db_stmt_t *s, const db_window_t *w, db_program_t
         return db_fail(s->db, DB_RANGE, w->offset, "frame offset must not be NULL");
     if (w->mode == FRAME_RANGE) {
         db_value_t zero;
-        if (!db_is_numeric(out->type) && !db_is_interval(out->type))
+        if (!db_is_numeric(out->type) && !db_is_any_interval(out->type))
             return db_fail(s->db, DB_TYPE, w->offset, "RANGE offset must be numeric or an interval");
         db_value_clear(&zero);
         zero.type = DB_INTEGER;
@@ -883,7 +883,10 @@ static db_status_t state_add(db_stmt_t *s, const db_window_t *w, db_aggregate_t 
     if (w->aggregate == AGG_MIN || w->aggregate == AGG_MAX) {
         if (st->value.type != DB_NULL) {
             cmp = db_compare_values(&v, &st->value);
-            if (w->aggregate == AGG_MIN ? cmp >= 0 : cmp <= 0) return DB_OK;
+            /* Of equal intervals the later, as PostgreSQL's. */
+            if (w->aggregate == AGG_MIN ? cmp >= 0 : cmp <= 0) {
+                if (cmp || v.type != DB_INTERVAL) return DB_OK;
+            }
         }
         st->value = v;
         return DB_OK;
@@ -893,6 +896,11 @@ static db_status_t state_add(db_stmt_t *s, const db_window_t *w, db_aggregate_t 
 
 static void state_result(db_t *db, const db_window_t *w, const window_state_t *st, db_value_t *out)
 {
+    if (w->aggregate == AGG_AVG && st->value.type == DB_INTERVAL) {
+        /* PostgreSQL's interval: the sum over the count. */
+        (void)db_pgi_scale(db, &st->value, (double)st->average.count, 1, 0, out);
+        return;
+    }
     if (DB_AVERAGE_STATE(w->aggregate)) {
         db_aggregate_result(w->aggregate, &st->average, out);
         /* AVG of intervals averages their months or seconds. */

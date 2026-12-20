@@ -8,7 +8,9 @@ int db_can_assign_type(int source, int target)
     if (db_is_collection(source) || db_is_collection(target)) return db_collection_assignable(source, target);
     return source == target || (db_is_numeric(source) && db_is_numeric(target)) ||
            (source == DB_DATE && (target == DB_TIMESTAMP || target == DB_TIMESTAMP_TZ)) ||
-           (db_zoneless(source) == db_zoneless(target) && db_is_temporal(source) && db_is_temporal(target));
+           (db_zoneless(source) == db_zoneless(target) && db_is_temporal(source) && db_is_temporal(target)) ||
+           /* Either interval class into PostgreSQL's interval. */
+           (db_is_interval(source) && target == DB_INTERVAL);
 }
 
 /* Comparable or unifiable types: assignable one way or the other, and not
@@ -56,6 +58,13 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     if (db_is_interval(column->type) && source->type == column->type) {
         *target = *source;
         return db_interval_assign(db, column->precision, column->scale, target, 0);
+    }
+    if (column->type == DB_INTERVAL && db_is_any_interval(source->type)) {
+        /* PostgreSQL's interval: its fields (a qualifier's) and precision. */
+        db_status_t status;
+        status = db_pgi_from(db, source, 0, target);
+        if (status == DB_OK) db_pgi_qualify(target, column->precision, column->scale);
+        return status;
     }
     if (db_is_collection(column->type) || db_is_collection(source->type))
         return db_collection_assign(db, column, source, target);

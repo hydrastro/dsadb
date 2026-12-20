@@ -19,7 +19,8 @@ static const info_field_t columns[] = {
     {"domain_schema", DB_TEXT}, {"domain_name", DB_TEXT}, {"is_identity", DB_TEXT},
     {"identity_generation", DB_TEXT}, {"is_generated", DB_TEXT}, {"generation_expression", DB_TEXT},
     {"maximum_cardinality", DB_INTEGER}, {"dtd_identifier", DB_TEXT},
-    {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT}
+    {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
+    {"interval_type", DB_TEXT}, {"interval_precision", DB_INTEGER}
 };
 static const info_field_t collations[] = {
     {"collation_catalog", DB_TEXT}, {"collation_schema", DB_TEXT}, {"collation_name", DB_TEXT},
@@ -434,7 +435,7 @@ static const char *data_type(const db_column_t *col)
     case DB_TIMESTAMP: return "timestamp without time zone";
     case DB_TIME_TZ: return "time with time zone";
     case DB_TIMESTAMP_TZ: return "timestamp with time zone";
-    case DB_INTERVAL_YM: case DB_INTERVAL_DT: return "interval";
+    case DB_INTERVAL_YM: case DB_INTERVAL_DT: case DB_INTERVAL: return "interval";
     case DB_BINARY: return col->fixed_char ? "binary" : col->char_limit > 0 ? "binary varying" : "binary large object";
     case DB_JSONB: return "jsonb";
     default: return "unknown";
@@ -572,6 +573,11 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
             strcpy(buffer, prefix);
             db_format_temporal(value, buffer + strlen(prefix));
             strcat(buffer, "'");
+        } else if (value->type == DB_INTERVAL) {
+            /* PostgreSQL's way. */
+            buffer[0] = '\'';
+            db_pgi_text(value, buffer + 1);
+            strcat(buffer, "'::interval");
         } else if (db_is_interval(value->type)) {
             strcpy(buffer, "INTERVAL '");
             db_format_interval(value, buffer + 10);
@@ -620,11 +626,11 @@ static size_t visible_ordinal(const db_table_t *t, size_t index)
 static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *values,
                                    const db_table_t *table, const db_column_t *col, size_t index)
 {
-    char buf[64], *owned, domain_schema[64], number[24];
+    char buf[64], *owned, domain_schema[64], number[24], interval_fields[24];
     db_status_t status;
     size_t g;
     owned = NULL;
-    memset(values+3, 0, 22*sizeof(*values));
+    memset(values+3, 0, 24*sizeof(*values));
     if (col->collation) {
         /* The column's collation, when not the default (F690). */
         values[22] = values[0];
@@ -662,7 +668,19 @@ static db_status_t describe_column(db_t *db, db_table_t *view, db_value_t *value
         if (col->type != DB_DECIMAL || col->precision) values[11] = integer_value(col->scale);
     }
     if (db_is_temporal(col->type)) values[12] = integer_value(col->precision);
-    if (col->type == DB_INTERVAL_DT) values[12] = integer_value(col->scale);
+    if (col->type == DB_INTERVAL_DT || col->type == DB_INTERVAL) values[12] = integer_value(col->scale);
+    if (db_is_any_interval(col->type) && col->precision && col->precision != DB_PGI_FULL) {
+        /* The fields, as YEAR TO MONTH or DAY TO SECOND name them. */
+        static const char *const names[] = {"", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"};
+        int start, end;
+        start = DB_QUALIFIER_START(col->precision);
+        end = DB_QUALIFIER_END(col->precision);
+        if (start >= 1 && start <= 6 && end >= 1 && end <= 6) {
+            if (start == end) sprintf(interval_fields, "%s", names[start]);
+            else sprintf(interval_fields, "%s TO %s", names[start], names[end]);
+            values[25] = text_value(interval_fields);
+        }
+    }
     if (db_is_collection(col->type))
         values[20] = integer_value(col->cardinality ? (long)col->cardinality : DB_MAX_CARDINALITY);
     sprintf(number, "%lu", (unsigned long)index + 1);

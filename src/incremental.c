@@ -501,7 +501,7 @@ static int classify(db_t *db, view_t *v, size_t i, const db_projection_t *p, int
         if (t.kind == T_OTHER && q[t.at] == '*' && next_token(q, arg_end, &at).kind == T_END) return ITEM_COUNT_ALL;
         return ITEM_COUNT;
     case AGG_SUM: case AGG_AVG:
-        if (db_is_interval(type)) return ITEM_OTHER;
+        if (db_is_any_interval(type)) return ITEM_OTHER;
         v->args[i] = span(db, q, arg_at, arg_end);
         if (!v->args[i]) return -1;
         return e->aggregate == AGG_SUM ? ITEM_SUM : ITEM_AVG;
@@ -1481,7 +1481,7 @@ static db_status_t adjust_statement(db_t *db, view_t *v, int more)
 static int ordered_type(int type)
 {
     return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE || db_is_temporal(type) ||
-           type == DB_BOOLEAN || db_is_interval(type);
+           type == DB_BOOLEAN || db_is_any_interval(type);
 }
 
 static db_status_t note(db_t *db, ds_vec_t *marks, unsigned long row, int flags)

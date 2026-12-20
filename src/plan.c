@@ -1062,7 +1062,7 @@ static db_status_t untyped_assignment(db_stmt_t *s, db_expr_t *expr, size_t slot
         return DB_OK;
     }
     if (column->domain || !(db_is_numeric(column->type) || column->type == DB_BOOLEAN ||
-                            db_is_temporal(column->type) || db_is_interval(column->type) ||
+                            db_is_temporal(column->type) || db_is_any_interval(column->type) ||
                             column->type == DB_JSONB || column->type == DB_BINARY))
         return DB_OK;
     status = db_untyped_value(s->db, &expr->value, column->type, &typed, expr->offset);

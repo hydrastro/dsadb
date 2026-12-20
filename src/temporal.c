@@ -1264,6 +1264,7 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
     } else if (ins->op == OP_MAKE_TIMESTAMP)
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC) return truncate_value(db,ins->offset,args,out);
+    else if (args->type == DB_INTERVAL) return db_pgi_extract(db,ins->op,args,ins->offset,out);
     else if (db_is_interval(args->type)) return db_interval_extract(db,ins->op,args,ins->offset,out);
     else if (ins->op == OP_TZ_HOUR || ins->op == OP_TZ_MINUTE || ins->op == OP_TZ_SECONDS) {
         /* The displacement's hours and minutes carry its sign (the

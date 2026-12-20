@@ -714,7 +714,7 @@ static db_status_t json_construct(db_stmt_t *stmt, const db_instruction_t *ins,
                                   const db_value_t *args, db_value_t *out)
 {
     json_output_t result;
-    char number[DB_NUMBER_BUFFER];
+    char number[DB_VALUE_TEXT];
     size_t i, length, ignored;
     const db_value_t *item;
     int pass, separator, object;

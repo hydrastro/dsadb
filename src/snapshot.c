@@ -20,6 +20,9 @@
 static int valid_qualifier(int type, int qualifier, int fraction)
 {
     int start, end;
+    /* PostgreSQL's interval: any qualifier, or none. */
+    if (type == DB_INTERVAL && (!qualifier || qualifier == DB_PGI_FULL)) return fraction <= 6;
+    if (type == DB_INTERVAL) type = db_interval_class(qualifier);
     start = DB_QUALIFIER_START(qualifier);
     end = DB_QUALIFIER_END(qualifier);
     if (start < DB_FIELD_YEAR || end < start || end > DB_FIELD_SECOND || fraction > 6) return 0;
@@ -297,6 +300,16 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         /* Months below 10^9; seconds below 10^14 with six places. */
         write_byte(s,cell->u.num.negative);
         write_bytes(s,cell->u.num.pair,cell->type == DB_INTERVAL_YM ? 5 : 10); break;
+    case DB_INTERVAL: {
+        /* PostgreSQL's: months and days (32 bits each), microseconds (64). */
+        unsigned char bytes[16];
+        put32(bytes, (unsigned long)cell->u.pgi.months);
+        put32(bytes + 4, (unsigned long)cell->u.pgi.days);
+        put32(bytes + 8, (unsigned long)cell->u.pgi.micros);
+        put32(bytes + 12, (unsigned long)((cell->u.pgi.micros >> 16) >> 16));
+        write_bytes(s, bytes, 16);
+        break;
+    }
     case DB_INTEGER:
         put32(buf, (unsigned long)cell->u.basic.integer);
         write_bytes(s, buf, column->smallint ? 2 : 4); break;
@@ -711,7 +724,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
                    (col->fixed_char ? COLUMN_CHAR : col->char_limit ? COLUMN_VARCHAR : 0) |
                    (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                    (!i && extras ? COLUMN_CHECKS : 0));
-        if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
+        if (db_base_type(col->type) == DB_DECIMAL || db_is_any_interval(db_base_type(col->type))) {
             write_byte(s,col->precision); write_byte(s,col->scale);
         } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
                    db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s,col->precision);
@@ -1114,6 +1127,23 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
             (col->type == DB_INTERVAL_YM && cell->u.num.pair[4] > 9)) corrupt(s);
         break;
     }
+    case DB_INTERVAL: {
+        unsigned char bytes[16];
+        unsigned long low, high;
+        read_bytes(s, bytes, 16);
+        if (s->status != DB_OK) return;
+        /* Signed 32-bit months and days; 64-bit microseconds. */
+        low = get32(bytes);
+        cell->u.pgi.months = low & 0x80000000UL ? -(long)(0xFFFFFFFFUL - low) - 1 : (long)low;
+        low = get32(bytes + 4);
+        cell->u.pgi.days = low & 0x80000000UL ? -(long)(0xFFFFFFFFUL - low) - 1 : (long)low;
+        low = get32(bytes + 8);
+        high = get32(bytes + 12);
+        cell->u.pgi.micros = (long)(((high << 16) << 16) | low);
+        /* A long narrower than 64 bits keeps less: what it cannot hold is corrupt. */
+        if (((unsigned long)((cell->u.pgi.micros >> 16) >> 16) & 0xFFFFFFFFUL) != high) corrupt(s);
+        break;
+    }
     case DB_INTEGER:
         if (col->smallint) {
             n = (unsigned long)read_byte(s);
@@ -1186,6 +1216,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     case DB_DECIMAL: size = col->precision ? 1 + (col->precision+1U)/2U : 2 + DB_PRECISION/2U; break;
     case DB_INTERVAL_YM: size = 6; break;
     case DB_INTERVAL_DT: size = 11; break;
+    case DB_INTERVAL: size = 16; break;
     case DB_DATE: size = 4; break;
     case DB_TIME: case DB_BIGINT: case DB_DOUBLE: size = 8; break;
     case DB_TIMESTAMP: size = 12; break;
@@ -3552,7 +3583,7 @@ static void visit_rows(snapshot_stream_t *s, db_table_t *table, unsigned long ro
     db_vector_t vectors[DB_MAX_COLUMNS];
     unsigned char valid[DB_MAX_COLUMNS];
     db_text_t texts[DB_MAX_COLUMNS];
-    char formatted[DB_MAX_COLUMNS][DB_NUMBER_BUFFER];
+    char formatted[DB_MAX_COLUMNS][DB_VALUE_TEXT];
     long integers[DB_MAX_COLUMNS];
     db_column_t *col;
     db_value_t *row;
@@ -4037,7 +4068,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             /* Precision 0: unconstrained NUMERIC (scale 0 then). */
             if (cols[i].precision > DB_PRECISION || cols[i].scale > cols[i].precision) { corrupt(s); return; }
         }
-        if (db_is_interval(db_base_type(type))) {
+        if (db_is_any_interval(db_base_type(type))) {
             cols[i].precision = (unsigned char)read_byte(s);
             cols[i].scale = (unsigned char)read_byte(s);
             if (!valid_qualifier(db_base_type(type), cols[i].precision, cols[i].scale)) { corrupt(s); return; }
@@ -4294,7 +4325,7 @@ static void write_column_def(snapshot_stream_t *s, const db_column_t *col, const
                (col->smallint ? COLUMN_SMALLINT : 0) | default_flags(col) |
                (col->collation ? COLUMN_COLLATED : 0));
     if (col->collation) write_byte(s, col->collation);
-    if (db_base_type(col->type) == DB_DECIMAL || db_is_interval(db_base_type(col->type))) {
+    if (db_base_type(col->type) == DB_DECIMAL || db_is_any_interval(db_base_type(col->type))) {
         write_byte(s, col->precision); write_byte(s, col->scale);
     } else if (db_zoneless(db_base_type(col->type)) == DB_TIME ||
                db_zoneless(db_base_type(col->type)) == DB_TIMESTAMP) write_byte(s, col->precision);
@@ -4342,7 +4373,7 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);
         if (col->precision > DB_PRECISION || col->scale > col->precision) corrupt(s);
-    } else if (db_is_interval(type)) {
+    } else if (db_is_any_interval(type)) {
         col->precision = (unsigned char)read_byte(s);
         col->scale = (unsigned char)read_byte(s);
         if (!valid_qualifier(type, col->precision, col->scale)) corrupt(s);

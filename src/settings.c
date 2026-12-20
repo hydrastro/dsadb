@@ -107,6 +107,11 @@
 #ifndef DSADB_DEFAULT_BOOLEAN_TEXT
 #define DSADB_DEFAULT_BOOLEAN_TEXT 0
 #endif
+/* What INTERVAL means without fields: SQL's day-time interval, or
+ * PostgreSQL's interval of months, days and time (a server's). */
+#ifndef DSADB_DEFAULT_INTERVAL_MODEL
+#define DSADB_DEFAULT_INTERVAL_MODEL 0
+#endif
 #ifndef DSADB_DEFAULT_GRAPH_ADJACENCY
 #define DSADB_DEFAULT_GRAPH_ADJACENCY 0
 #endif
@@ -264,6 +269,7 @@ static const char *const *choices(int which)
     case DB_SETTING_DEFAULT_ISOLATION: return isolation_names;
     case DB_SETTING_LOG_STATEMENT: return log_statement_names;
     case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_TIMESTAMPTZ_MODEL: case DB_SETTING_BOOLEAN_TEXT:
+    case DB_SETTING_INTERVAL_MODEL:
         return at_time_zone_names;
     case DB_SETTING_SYNCHRONOUS_COMMIT: return synchronous_commit_names;
     case DB_SETTING_BUFFER_REPLACEMENT: return replacement_names;
@@ -467,7 +473,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "boolean_text", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_BOOLEAN_TEXT,
       "how a BOOLEAN reads as text: standard (TRUE and FALSE, as SQL's CAST writes them; a library's default) "
       "or postgresql (true and false from a cast or ||, t and f from concat, as PostgreSQL writes them; a "
-      "server's)", NULL }
+      "server's)", NULL },
+    { "interval_model", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_INTERVAL_MODEL,
+      "what INTERVAL means, as a type and in INTERVAL 'text', in statements prepared from then on: standard "
+      "(SQL's year-month or day-time interval, by its fields or its text; a library's default) or postgresql "
+      "(PostgreSQL's interval of months, days and time, read and written as PostgreSQL does; a server's)",
+      NULL }
 };
 
 static int spec_kind(int kind)
@@ -659,7 +670,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_LOG_MIN_DURATION: return "Reporting and Logging / When to Log";
     case DB_SETTING_LOG_STATEMENT: return "Reporting and Logging / What to Log";
     case DB_SETTING_AT_TIME_ZONE: case DB_SETTING_NULL_ORDER: case DB_SETTING_TIMESTAMPTZ_MODEL:
-    case DB_SETTING_BOOLEAN_TEXT:
+    case DB_SETTING_BOOLEAN_TEXT: case DB_SETTING_INTERVAL_MODEL:
         return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:
@@ -801,7 +812,7 @@ db_status_t db_setting_assign(db_t *db, int which, long value, int local)
     }
     /* Statements prepared under the other AT TIME ZONE prepare again. */
     if ((which == DB_SETTING_AT_TIME_ZONE || which == DB_SETTING_NULL_ORDER ||
-         which == DB_SETTING_TIMESTAMPTZ_MODEL) && db->settings[which] != value)
+         which == DB_SETTING_TIMESTAMPTZ_MODEL || which == DB_SETTING_INTERVAL_MODEL) && db->settings[which] != value)
         db->resolution_serial++;
     if (!db->transaction) {
         if (!local) db->settings[which] = value;
@@ -841,8 +852,8 @@ void db_settings_end(db_t *db, int committed)
         if (db->settings_saved->changed[i]) {
             long value;
             value = committed ? db->settings_saved->after[i] : db->settings_saved->before[i];
-            if ((i == DB_SETTING_AT_TIME_ZONE || i == DB_SETTING_NULL_ORDER || i == DB_SETTING_TIMESTAMPTZ_MODEL) &&
-                db->settings[i] != value)
+            if ((i == DB_SETTING_AT_TIME_ZONE || i == DB_SETTING_NULL_ORDER || i == DB_SETTING_TIMESTAMPTZ_MODEL ||
+                 i == DB_SETTING_INTERVAL_MODEL) && db->settings[i] != value)
                 db->resolution_serial++;
             db->settings[i] = value;
         }

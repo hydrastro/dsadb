@@ -209,7 +209,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             start = (int)args[2 * i].u.basic.integer;
             finish = (int)args[2 * i + 1].u.basic.integer;
             if (start != DB_NULL && start != DB_UNKNOWN && !db_is_temporal(start)) goto mismatch;
-            end[i] = db_is_interval(finish) ? db_interval_arithmetic_type(OP_ADD, start, finish) : finish;
+            end[i] = db_is_any_interval(finish) ? db_interval_arithmetic_type(OP_ADD, start, finish) : finish;
             if (end[i] < 0 || (end[i] != DB_NULL && end[i] != DB_UNKNOWN && !db_is_temporal(end[i]))) goto mismatch;
             type = start;
             if (!db_unify_types(&type, end[i])) goto mismatch;
@@ -307,7 +307,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             *out = source == DB_INTEGER || source == DB_BIGINT ? source : width == DB_BIGINT ? DB_BIGINT : DB_INTEGER;
             return DB_OK;
         }
-        if (!db_is_interval(width) && width != DB_TEXT && width != DB_NULL && width != DB_UNKNOWN) goto mismatch;
+        if (!db_is_any_interval(width) && width != DB_TEXT && width != DB_NULL && width != DB_UNKNOWN) goto mismatch;
         for (i = 1; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
             if (actual != DB_TIMESTAMP && actual != DB_TIMESTAMP_TZ && actual != DB_DATE && actual != DB_TEXT &&
@@ -336,7 +336,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         actual = (int)args[0].u.basic.integer;
         type = (int)args[1].u.basic.integer;
         if (type != DB_TEXT && type != DB_NULL && type != DB_UNKNOWN) goto mismatch;
-        if (op == OP_TO_CHAR ? !db_is_temporal(actual) && !db_is_interval(actual) && !db_is_numeric(actual) &&
+        if (op == OP_TO_CHAR ? !db_is_temporal(actual) && !db_is_any_interval(actual) && !db_is_numeric(actual) &&
                                actual != DB_NULL &&
                                actual != DB_UNKNOWN
                              : actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
@@ -434,6 +434,12 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         }
         *out = op == OP_TIMESTAMPDIFF ? DB_BIGINT : (int)args[1].u.basic.integer == DB_TIMESTAMP_TZ ? DB_TIMESTAMP_TZ :
                ins->value.u.basic.integer > UNIT_DAY ? DB_TIMESTAMP : (int)args[1].u.basic.integer;
+        return DB_OK;
+    }
+    if (op >= OP_YEAR && op <= OP_EPOCH && (int)args[0].u.basic.integer == DB_INTERVAL) {
+        /* PostgreSQL's interval: its fields but the calendar's own. */
+        if (op == OP_DOY || op == OP_ISODOW || op == OP_DOW || op == OP_WEEK || op == OP_ISOYEAR) goto mismatch;
+        *out = op == OP_SECOND || op == OP_MILLISECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
     if (op >= OP_YEAR && op <= OP_EPOCH && db_is_interval((int)args[0].u.basic.integer)) {
@@ -664,6 +670,19 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                 goto mismatch;
             if (ins->value.type != DB_BINARY) goto mismatch;
             *out = DB_BINARY;
+            return DB_OK;
+        }
+        if (ins->value.type == DB_INTERVAL || actual == DB_INTERVAL) {
+            /* PostgreSQL's interval: from text, any interval or (with a
+             * single field) a number; to an interval class, or a TIME (its
+             * time of day, as PostgreSQL's interval::time). */
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && !db_is_any_interval(actual) &&
+                !(ins->value.type == DB_INTERVAL && db_is_numeric(actual) && ins->value.u.cast.precision &&
+                  DB_QUALIFIER_START(ins->value.u.cast.precision) == DB_QUALIFIER_END(ins->value.u.cast.precision)))
+                goto mismatch;
+            if (ins->value.type != DB_INTERVAL && !db_is_interval(ins->value.type) && ins->value.type != DB_TIME)
+                goto mismatch;
+            *out = ins->value.type;
             return DB_OK;
         }
         if (db_is_interval(ins->value.type) || db_is_interval(actual)) {
@@ -1107,7 +1126,7 @@ static db_status_t overlaps(db_t *db, const db_instruction_t *ins, const db_valu
     for (i = 0; i < 2; i++) {
         s[i] = args[2 * i];
         t[i] = args[2 * i + 1];
-        if (db_is_interval(t[i].type)) {
+        if (db_is_any_interval(t[i].type)) {
             if (s[i].type == DB_NULL) db_value_clear(&t[i]);
             else {
                 status = db_interval_arithmetic(db, OP_ADD, &s[i], &args[2 * i + 1], ins->offset, &t[i]);
@@ -1326,12 +1345,13 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         static const char *const names[] = {"unknown", "integer", "boolean", "text", "bigint", "numeric", "date",
                                             "time without time zone", "timestamp without time zone",
                                             "double precision", "interval", "interval", "bytea",
-                                            "time with time zone", "timestamp with time zone", "jsonb"};
+                                            "time with time zone", "timestamp with time zone", "jsonb",
+                                            "interval"};
         static const char *const arrays[] = {"unknown[]", "integer[]", "boolean[]", "text[]", "bigint[]",
                                              "numeric[]", "date[]", "time without time zone[]",
                                              "timestamp without time zone[]", "double precision[]", "interval[]",
                                              "interval[]", "bytea[]", "time with time zone[]",
-                                             "timestamp with time zone[]", "jsonb[]"};
+                                             "timestamp with time zone[]", "jsonb[]", "interval[]"};
         int base;
         base = db_is_collection(args->type) ? db_element_type(args->type) : args->type;
         if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
@@ -1709,7 +1729,7 @@ bad_boolean:
         return DB_OK;
     }
     if (op == OP_CAST && ins->value.type == DB_TEXT) {
-        char buf[DB_NUMBER_BUFFER], *copy;
+        char buf[DB_VALUE_TEXT], *copy;
         size_t len;
         out->type = DB_TEXT;
         if (args->type == DB_BINARY) {
@@ -1741,7 +1761,7 @@ bad_boolean:
             out->u.basic.text.data = copy;
             out->u.basic.text.size = len;
         } else {
-            len = db_is_interval(args->type) ? db_format_interval(args,buf) :
+            len = db_is_any_interval(args->type) ? db_format_interval(args,buf) :
                   db_is_temporal(args->type) ? db_format_reading(db,args,buf) :
                   args->type == DB_DOUBLE ? db_format_double(args->u.real,buf) : db_format_number(args,buf);
             copy = (char *)db_text_alloc(stmt,len+1);
@@ -1752,6 +1772,67 @@ bad_boolean:
         }
         out->u.basic.integer = 0;
         return ins->value.u.cast.char_limit > 0 ? cast_characters(stmt, ins, out) : DB_OK;
+    }
+    if (op == OP_CAST && ins->value.type == DB_INTERVAL) {
+        int qualifier;
+        db_status_t status;
+        qualifier = ins->value.u.cast.precision;
+        if (args->type == DB_TEXT)
+            return db_pgi_parse(db, args->u.basic.text.data, args->u.basic.text.size, qualifier,
+                                ins->value.u.cast.scale, ins->offset, out);
+        if (db_is_numeric(args->type)) {
+            /* CAST(5 AS INTERVAL DAY): the class's, then PostgreSQL's. */
+            db_value_t single;
+            status = db_interval_from_number(db, qualifier, args, ins->offset, &single);
+            if (status != DB_OK) return status;
+            args = &single;
+            status = db_pgi_from(db, args, ins->offset, out);
+        } else status = db_pgi_from(db, args, ins->offset, out);
+        if (status == DB_OK) db_pgi_qualify(out, qualifier, ins->value.u.cast.scale);
+        return status;
+    }
+    if (op == OP_CAST && args->type == DB_INTERVAL && ins->value.type == DB_TIME) {
+        /* Its time of day: the time modulo 24 hours. */
+        long months, days, micros, day;
+        db_pgi_of(args, &months, &days, &micros);
+        day = 86400L * 1000000L;
+        micros %= day;
+        if (micros < 0) micros += day;
+        db_value_clear(out);
+        out->type = DB_TIME;
+        out->u.temporal.second = micros / 1000000L;
+        out->u.temporal.microsecond = micros % 1000000L;
+        return db_temporal_precision(db, out, ins->value.u.cast.precision, ins->offset);
+    }
+    if (op == OP_CAST && db_is_interval(ins->value.type) && args->type == DB_INTERVAL) {
+        /* PostgreSQL's interval as a class: months, or days and time. */
+        long months, days, micros;
+        char text[80];
+        db_status_t status;
+        db_pgi_of(args, &months, &days, &micros);
+        if (ins->value.type == DB_INTERVAL_YM) sprintf(text, "%ld", months);
+        else {
+            long whole;
+            whole = days * 86400L + micros / 1000000L;
+            micros %= 1000000L;
+            if (whole < 0 && micros > 0) { whole++; micros -= 1000000L; }
+            else if (whole > 0 && micros < 0) { whole--; micros += 1000000L; }
+            sprintf(text, "%s%ld.%06ld", whole < 0 || micros < 0 ? "-" : "", whole < 0 ? -whole : whole,
+                    micros < 0 ? -micros : micros);
+        }
+        {
+            db_value_t number;
+            int field;
+            field = ins->value.type == DB_INTERVAL_YM ? DB_FIELD_MONTH : DB_FIELD_SECOND;
+            status = db_parse_number(db, text, strlen(text), 0, DB_DECIMAL, ins->offset, &number);
+            if (status == DB_OK)
+                status = db_interval_from_number(db, DB_QUALIFIER(field, field), &number, ins->offset, out);
+        }
+        if (status != DB_OK) return status;
+        return db_interval_assign(db, ins->value.u.cast.precision ? ins->value.u.cast.precision :
+                                  ins->value.type == DB_INTERVAL_YM ? DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_MONTH) :
+                                  DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND), ins->value.u.cast.scale, out,
+                                  ins->offset);
     }
     if (op == OP_CAST && db_is_interval(ins->value.type)) {
         int qualifier;

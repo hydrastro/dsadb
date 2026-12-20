@@ -161,6 +161,14 @@ void db_interval_fields(const db_value_t *v, long *field)
 int db_interval_minutes(const db_value_t *v, long *minutes)
 {
     span_t s;
+    if (v->type == DB_INTERVAL) {
+        /* PostgreSQL's: whole minutes of time alone, within two days. */
+        if (v->u.pgi.months || v->u.pgi.days || v->u.pgi.micros % 60000000L ||
+            v->u.pgi.micros > 172800000000L || v->u.pgi.micros < -172800000000L)
+            return 0;
+        *minutes = v->u.pgi.micros / 60000000L;
+        return 1;
+    }
     if (v->type != DB_INTERVAL_DT) return 0;
     get_span(v, &s);
     if (s.micros || s.seconds > 86400.0 * 2 || s.seconds != (double)(long)s.seconds || (long)s.seconds % 60) return 0;
@@ -192,6 +200,7 @@ static long signed_micros(const span_t *s)
 size_t db_format_interval(const db_value_t *v, char *out)
 {
     size_t n;
+    if (v->type == DB_INTERVAL) return db_pgi_text(v, out);
     if (v->type == DB_INTERVAL_YM) {
         double months;
         months = get_months(v);
@@ -507,8 +516,8 @@ db_status_t db_interval_extract(db_t *db, db_op_t op, const db_value_t *v, size_
 int db_interval_arithmetic_type(db_op_t op, int a, int b)
 {
     int ia, ib;
-    ia = db_is_interval(a);
-    ib = db_is_interval(b);
+    ia = db_is_any_interval(a);
+    ib = db_is_any_interval(b);
     if (op == OP_NEG || op == OP_POS) return ia ? a : -1;
     if (op == OP_SUB && !ia && !ib) {
         /* TIMESTAMP and TIME differences; DATE - DATE stays a day count.
@@ -523,7 +532,9 @@ int db_interval_arithmetic_type(db_op_t op, int a, int b)
         return -1;
     }
     if (op == OP_ADD || op == OP_SUB) {
-        if (ia && ib) return a == b ? a : -1;
+        /* PostgreSQL's interval beside any interval makes one; SQL's two
+         * classes do not mix. */
+        if (ia && ib) return a == b ? a : a == DB_INTERVAL || b == DB_INTERVAL ? DB_INTERVAL : -1;
         if (ia && (b == DB_NULL || b == DB_UNKNOWN)) return b == DB_UNKNOWN ? DB_UNKNOWN : a;
         if (ib && (a == DB_NULL || a == DB_UNKNOWN)) return a == DB_UNKNOWN ? DB_UNKNOWN : b;
         if (ib && op == OP_SUB) {
@@ -534,7 +545,7 @@ int db_interval_arithmetic_type(db_op_t op, int a, int b)
             ia = 0; ib = 1;
         } else if (!ib || !db_is_temporal(a)) return -1;
         /* datetime +/- interval; WITH TIME ZONE stays so. */
-        if (a == DB_TIME || a == DB_TIME_TZ) return b == DB_INTERVAL_DT ? a : -1;
+        if (a == DB_TIME || a == DB_TIME_TZ) return b == DB_INTERVAL_DT || b == DB_INTERVAL ? a : -1;
         if (a == DB_DATE) return b == DB_INTERVAL_YM ? DB_DATE : DB_TIMESTAMP;
         return a == DB_TIMESTAMP_TZ ? DB_TIMESTAMP_TZ : DB_TIMESTAMP;
     }
@@ -602,15 +613,74 @@ static db_status_t from_decimal(db_t *db, int type, const db_value_t *d, size_t 
 
 static db_status_t add_months_to(db_t *db, db_value_t *datetime, double months, size_t offset);
 
+/* With PostgreSQL's interval (or two classes, or datetime - datetime as
+ * PostgreSQL subtracts them): field by field, by numbers with fractions
+ * cascading, and datetimes moved by months and days on the calendar (in
+ * the session's zone for a timestamptz read as PostgreSQL's), then the
+ * time. A DATE so moved is a TIMESTAMP. */
+static db_status_t pg_arithmetic(db_t *db, db_op_t op, const db_value_t *a, const db_value_t *b, size_t offset,
+                                 db_value_t *out)
+{
+    int ia, ib;
+    ia = db_is_any_interval(a->type);
+    ib = db_is_any_interval(b->type);
+    if (op == OP_POS) return db_pgi_from(db, a, offset, out);
+    if (op == OP_NEG) return db_pgi_negate(db, a, offset, out);
+    if (!ia && !ib) return db_pgi_difference(db, a, b, offset, out);
+    if (op == OP_MUL || op == OP_DIV) {
+        const db_value_t *factor;
+        factor = ia ? b : a;
+        return db_pgi_scale(db, ia ? a : b, factor->type == DB_DOUBLE ? factor->u.real : db_to_double(factor),
+                            op == OP_DIV, offset, out);
+    }
+    if (ia && ib) return db_pgi_add(db, a, b, op == OP_SUB, offset, out);
+    {
+        const db_value_t *when, *amount;
+        long months, days, micros;
+        db_status_t status;
+        when = ia ? b : a;
+        amount = ia ? a : b;
+        db_pgi_of(amount, &months, &days, &micros);
+        if (op == OP_SUB) {
+            months = -months;
+            days = -days;
+            micros = -micros;
+        }
+        *out = *when;
+        if (out->type == DB_DATE) {
+            out->type = DB_TIMESTAMP;
+            out->u.temporal.second = out->u.temporal.microsecond = 0;
+        }
+        if (out->type == DB_TIMESTAMP_TZ && (months || days)) {
+            /* Months and days on the local datetime; the time on the instant. */
+            db_value_t shown, local;
+            int session;
+            session = db->settings[DB_SETTING_TIMESTAMPTZ_MODEL] != 0;
+            shown = db_zone_reading(db, out);
+            local = db_zone_local(&shown);
+            status = db_pgi_move(db, &local, months, days, 0, offset);
+            if (status != DB_OK) return status;
+            status = db_zone_from_local(db, &local, session ? db_session_minutes_for(db, &local) : shown.zone, offset,
+                                        out);
+            if (status != DB_OK) return status;
+            months = days = 0;
+        }
+        return db_pgi_move(db, out, months, days, micros, offset);
+    }
+}
+
 db_status_t db_interval_arithmetic(db_t *db, db_op_t op, const db_value_t *a, const db_value_t *b,
                                    size_t offset, db_value_t *out)
 {
     db_value_t x, y, r;
     db_status_t status;
     int ia, ib;
-    ia = db_is_interval(a->type);
-    ib = db_is_interval(b->type);
+    ia = db_is_any_interval(a->type);
+    ib = db_is_any_interval(b->type);
     db_value_clear(out);
+    if (a->type == DB_INTERVAL || b->type == DB_INTERVAL || (ia && ib && a->type != b->type) ||
+        (!ia && !ib && db->settings[DB_SETTING_INTERVAL_MODEL]))
+        return pg_arithmetic(db, op, a, b, offset, out);
     if (op == OP_NEG || op == OP_POS) {
         *out = *a;
         if (op == OP_NEG) {

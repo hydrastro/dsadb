@@ -32,6 +32,7 @@ typedef enum db_type {
     DB_BINARY = 12,                            /* BINARY, VARBINARY and BLOB: octet strings */
     DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14,     /* TIME and TIMESTAMP WITH TIME ZONE */
     DB_JSONB = 15,                             /* JSONB: a document in binary form */
+    DB_INTERVAL = 16,                          /* PostgreSQL's interval: months, days, microseconds */
     /* Collections: DB_ARRAY + t is an array of t, DB_MULTISET + t a
      * multiset of t (t is DB_NULL for an empty constructor's elements). */
     DB_ARRAY = 64, DB_MULTISET = 96
@@ -74,6 +75,9 @@ size_t db_jsonb_view_text(const db_text_t *view, char *out, size_t room);
  * ("1 year 2 mons", "1 day 02:00:00"): into out, its length. */
 #define DB_INTERVAL_TEXT 128
 size_t db_interval_pg_text(int type, const char *text, size_t n, char out[DB_INTERVAL_TEXT]);
+/* A DB_INTERVAL's text (PostgreSQL's, as a view holds it) as months, days
+ * and microseconds: 1 when it is one. */
+int db_pgi_read(const char *text, size_t size, long *months, long *days, long *micros);
 
 typedef struct db_batch {
     size_t row_count;
@@ -354,7 +358,7 @@ db_status_t db_close(db_t *db);
  * last. The element is given as a vector of type t would give it: *valid,
  * then *integer (INTEGER and BOOLEAN) or *text, which points into the
  * view (TEXT, BINARY) or into buffer (other types). */
-#define DB_ELEMENT_BUFFER 64
+#define DB_ELEMENT_BUFFER 80
 size_t db_collection_size(const db_text_t *view);
 int db_collection_next(const db_text_t *view, db_type_t element_type, size_t *offset, int *valid,
                        long *integer, db_text_t *text, char buffer[DB_ELEMENT_BUFFER]);
@@ -860,6 +864,9 @@ db_status_t db_bind_decimal(db_stmt_t *stmt, size_t parameter, const char *numbe
 db_status_t db_bind_date(db_stmt_t *stmt, size_t parameter, const char *date);
 db_status_t db_bind_time(db_stmt_t *stmt, size_t parameter, const char *time);
 db_status_t db_bind_timestamp(db_stmt_t *stmt, size_t parameter, const char *timestamp);
+/* PostgreSQL's interval (DB_INTERVAL), from its text ('1 mon 2 days 03:00',
+ * ISO 8601's P1M2DT3H, '5 hours ago'), whatever interval_model says. */
+db_status_t db_bind_interval(db_stmt_t *stmt, size_t parameter, const char *interval);
 db_status_t db_bind_boolean(db_stmt_t *stmt, size_t parameter, int value);
 /* DOUBLE PRECISION. NaN and infinities return DB_RANGE. */
 db_status_t db_bind_double(db_stmt_t *stmt, size_t parameter, double value);

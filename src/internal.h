@@ -211,7 +211,7 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 #define DB_JSON_FRAGMENT 29
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
-#define DB_LAST_TYPE DB_JSONB
+#define DB_LAST_TYPE DB_INTERVAL
 /* Interval fields and qualifiers: start * 16 + end. */
 #define DB_FIELD_YEAR 1
 #define DB_FIELD_MONTH 2
@@ -223,6 +223,11 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 #define DB_QUALIFIER_START(q) ((q) >> 4)
 #define DB_QUALIFIER_END(q) ((q) & 15)
 #define DB_NUMBER_BUFFER 42
+/* Room for any scalar's text but a string's (db_text_form's buffer): a
+ * number's, or PostgreSQL's longest interval (68 bytes). A result vector
+ * of PostgreSQL's interval keeps this much a row; of a number, DB_NUMBER_BUFFER. */
+#define DB_VALUE_TEXT 72
+#define DB_VECTOR_TEXT(type) ((type) == DB_INTERVAL ? DB_VALUE_TEXT : DB_NUMBER_BUFFER)
 
 /* Little-endian base-100 coefficient with separate sign and decimal scale. */
 typedef struct db_number {
@@ -272,6 +277,7 @@ typedef struct db_value {
         db_temporal_t temporal;
         double real;                      /* DOUBLE: always finite. */
         struct { double y, x; } pair;     /* DB_PAIR */
+        struct { long months, days, micros; } pgi; /* DB_INTERVAL: PostgreSQL's interval (pginterval.c). */
         struct db_window_key *order;      /* OP_AGG: an ordered aggregate's sort keys. */
         struct db_table *relation;        /* Sequence functions: the bound sequence. */
         /* bytea: the type spelled BYTEA, whose text input is PostgreSQL's
@@ -2026,6 +2032,7 @@ enum {
     DB_SETTING_NULL_ORDER,
     DB_SETTING_TIMESTAMPTZ_MODEL,
     DB_SETTING_BOOLEAN_TEXT,
+    DB_SETTING_INTERVAL_MODEL,
     DB_SETTING_COUNT
 };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
@@ -3944,6 +3951,41 @@ int db_unicode_category(unsigned long cp);
 /* Intervals (src/interval.c): u.num holds months or seconds with six places. */
 int db_is_interval(int type);
 #define db_is_interval(type) ((type) == DB_INTERVAL_YM || (type) == DB_INTERVAL_DT)
+/* SQL's interval classes or PostgreSQL's interval (DB_INTERVAL). */
+#define db_is_any_interval(type) (db_is_interval(type) || (type) == DB_INTERVAL)
+/* PostgreSQL's INTERVAL(p) without fields: every field kept, the seconds
+ * rounded to p places (YEAR TO SECOND is no SQL qualifier). */
+#define DB_PGI_FULL DB_QUALIFIER(DB_FIELD_YEAR, DB_FIELD_SECOND)
+
+/* PostgreSQL's interval (pginterval.c): months, days and microseconds; a
+ * year-month or day-time value reads as one (its months, or its days and
+ * time). Compared and keyed with a month as 30 days and a day as 24
+ * hours; text as PostgreSQL reads and writes it. */
+db_status_t db_pgi_set(db_t *db, long months, long days, long micros, size_t offset, db_value_t *out);
+void db_pgi_of(const db_value_t *v, long *months, long *days, long *micros);
+db_status_t db_pgi_from(db_t *db, const db_value_t *v, size_t offset, db_value_t *out);
+int db_pgi_compare(const db_value_t *a, const db_value_t *b);
+void db_pgi_key(const db_value_t *v, long *days, long *micros);
+unsigned long db_interval_hash(const db_value_t *v);
+size_t db_pgi_text(const db_value_t *v, char *out); /* At most 68 bytes and a NUL (DB_VALUE_TEXT). */
+void db_pgi_qualify(db_value_t *v, int qualifier, int precision);
+db_status_t db_pgi_parse(db_t *db, const char *text, size_t size, int qualifier, int precision, size_t offset,
+                         db_value_t *out);
+db_status_t db_pgi_add(db_t *db, const db_value_t *a, const db_value_t *b, int subtract, size_t offset,
+                       db_value_t *out);
+db_status_t db_pgi_negate(db_t *db, const db_value_t *a, size_t offset, db_value_t *out);
+db_status_t db_pgi_scale(db_t *db, const db_value_t *a, double factor, int divide, size_t offset,
+                         db_value_t *out);
+db_status_t db_pgi_justify_hours(db_t *db, const db_value_t *a, size_t offset, db_value_t *out);
+db_status_t db_pgi_justify_days(db_t *db, const db_value_t *a, size_t offset, db_value_t *out);
+db_status_t db_pgi_justify_interval(db_t *db, const db_value_t *a, size_t offset, db_value_t *out);
+db_status_t db_pgi_make(db_t *db, long years, long months, long weeks, long days, long hours, long mins,
+                        double secs, size_t offset, db_value_t *out);
+db_status_t db_pgi_move(db_t *db, db_value_t *when, long months, long days, long micros, size_t offset);
+db_status_t db_pgi_difference(db_t *db, const db_value_t *a, const db_value_t *b, size_t offset,
+                              db_value_t *out);
+db_status_t db_pgi_age(db_t *db, const db_value_t *a, const db_value_t *b, size_t offset, db_value_t *out);
+db_status_t db_pgi_extract(db_t *db, db_op_t op, const db_value_t *v, size_t offset, db_value_t *out);
 int db_interval_minutes(const db_value_t *v, long *minutes);
 int db_interval_class(int qualifier);
 size_t db_format_interval(const db_value_t *v, char *out);

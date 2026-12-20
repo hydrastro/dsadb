@@ -607,6 +607,8 @@ static db_status_t aggregate(db_stmt_t *s, const db_pattern_ref_t *ref, db_value
         out->u.basic.integer = (long)count;
         return DB_OK;
     }
+    if (ref->kind == AGG_AVG && state.value.type == DB_INTERVAL)
+        return db_pgi_scale(s->db, &state.value, (double)state.average.count, 1, 0, out);
     if (ref->kind == AGG_AVG) {
         db_aggregate_result(AGG_AVG, &state.average, out);
         if (ref->argument && db_is_interval(ref->argument->type))
