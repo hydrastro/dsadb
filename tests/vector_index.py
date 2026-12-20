@@ -5,7 +5,9 @@ rows are real ones in exact distance order, meet the WHERE, and number
 min(n, the rows that qualify); recall against the exact answer stays
 high through inserts, updates, deletes, rollbacks, VACUUM and TRUNCATE;
 NULL vectors, vectors the graph cannot hold and a row policy keep the
-full read's answer; the operator class survives dumps and snapshots."""
+full read's answer; the operator class survives dumps and snapshots, and
+snapshots and compactions keep the graph itself (hnsw_keep_graphs), rows
+written since its last search included, answering as before."""
 import importlib.util
 import math
 import os
@@ -308,6 +310,75 @@ def persistence():
                                            ([1.0] * D,))[0][0], True, 'L1 after a snapshot')
 
 
+GRAPH = ("SELECT graph_nodes, graph_live, graph_dead, graph_pending FROM dsadb_indexes "
+         "WHERE indexname = 'items_v'")
+
+
+def answers(db, queries):
+    return [query(db, 'l2', q, 10, nulls='NULLS LAST') for q in queries]
+
+
+def kept_graphs():
+    """A snapshot or a compaction keeps the graph: opened, it answers as
+    before without being made again, the rows noted since its last
+    search folded in (a changed row's old node dead), and with
+    hnsw_keep_graphs off it is made at the first search instead."""
+    rng = random.Random(17)
+    queries = [vec(rng) for _ in range(12)]
+    with tempfile.TemporaryDirectory() as folder:
+        snap = os.path.join(folder, 'items.snap')
+        model = Model()
+        with dsadb.connect() as db:
+            load(db, model, rng, 900, 'l2', nulls=5)
+            db.execute("DELETE FROM items WHERE id % 9 = 0")
+            for i in [i for i in model.rows if i % 9 == 0]:
+                del model.rows[i]
+            before = answers(db, queries)
+            nodes, live, dead, pending = db.execute(GRAPH)[0]
+            check((pending, live), (0, len([r for r in model.rows.values() if r['v'] is not None])), 'caught up')
+            # Rows written after the last search: a new one, a changed one.
+            db.execute("INSERT INTO items VALUES (2000, 1, 'new', ?)", (queries[0],))
+            db.execute("UPDATE items SET embedding = ? WHERE id = 10", (queries[1],))
+            check(db.execute(GRAPH)[0][3] >= 2, True, 'the rows noted')
+            db.save(snap)
+        with dsadb.connect(load=snap) as db:
+            got = db.execute(GRAPH)[0]
+            check(got[1], live + 1, ('the new row folded in at load', got))
+            check(got[2] >= dead + 1 and got[3] == 0, True, ('the changed row has a new node', got))
+            after = answers(db, queries)
+            check(after[0][0][0], 2000, 'the new row is found')
+            check(after[1][0][0], 10, 'the changed row is found where it went')
+            same = sum(1 for a, b in zip(before[2:], after[2:]) if a == b)
+            check(same >= len(queries) - 4, True, ('answers as before', same))
+        # A live store keeps it through a compaction, not through the log.
+        path = os.path.join(folder, 'live')
+        with dsadb.connect(live=path) as db:
+            load(db, Model(), random.Random(3), 600, 'l2')
+            live_before = answers(db, queries)
+            check(db.execute(GRAPH)[0][1], 600, 'graph made')
+        with dsadb.connect(live=path) as db:
+            check(db.execute(GRAPH), [(None,) * 4], 'replayed from the log: no graph until a search')
+            check(answers(db, queries), live_before, 'made again from the log')
+            db.execute("VACUUM")
+        with dsadb.connect(live=path) as db:
+            check(db.execute(GRAPH), [(600, 600, 0, 0)], 'a compaction kept it')
+            check(answers(db, queries), live_before, 'the kept graph answers as before')
+            db.execute("INSERT INTO items VALUES (5000, 0, 'late', ?)", (queries[3],))
+        with dsadb.connect(live=path) as db:
+            check(db.execute(GRAPH), [(600, 600, 0, 1)], 'a row from the log after it is noted')
+            check(answers(db, queries)[3][0][0], 5000, 'and found')
+        # Off: no graph written.
+        with dsadb.connect() as db:
+            load(db, Model(), random.Random(4), 300, 'l2')
+            answers(db, queries[:1])
+            db.execute("SET hnsw_keep_graphs = off")
+            db.save(snap)
+        with dsadb.connect(load=snap) as db:
+            check(db.execute(GRAPH), [(None,) * 4], 'off keeps none')
+            check(len(answers(db, queries[:1])[0]), 10, 'made at the first search')
+            check(db.execute(GRAPH)[0][1], 300, 'made')
+
+
 def budget():
     """A graph that does not fit memory_limit: the full read answers, and
     later queries do not make it again."""
@@ -349,6 +420,7 @@ def settings():
         check(db.execute("SHOW hnsw_m"), [('16',)], 'm default')
         check(db.execute("SHOW hnsw_ef_construction"), [('64',)], 'ef_construction default')
         check(db.execute("SHOW vector_index_scans"), [('on',)], 'scans default')
+        check(db.execute("SHOW hnsw_keep_graphs"), [('on',)], 'keep graphs default')
         for bad in ("SET hnsw_ef_search = 0", "SET hnsw_m = 1", "SET hnsw_ef_construction = 1001"):
             try:
                 db.execute(bad)
@@ -364,6 +436,7 @@ for metric, seed in (('l2', 1), ('cosine', 2), ('ip', 4), ('l1', 5)):
 nulls_and_odd_vectors()
 policy()
 persistence()
+kept_graphs()
 ivfflat()
 budget()
 settings()

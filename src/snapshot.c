@@ -57,6 +57,8 @@ typedef struct snapshot_stream {
     size_t total;                  /* Bytes written (pg_stat_wal). */
     int measure;
     int rebuilding;
+    /* Whole images (snapshot files, compactions) keep HNSW graphs. */
+    int graphs;
     db_isnap_t *index;
     unsigned long space, entries, secondary_spaces;
     /* The page's format: 2 when segments may start inside it, as a live
@@ -440,12 +442,27 @@ static int tuned_indexes(const db_table_t *t)
     return 0;
 }
 
-static void write_index_options(snapshot_stream_t *s, const db_index_options_t *o)
+static void write_index_options(snapshot_stream_t *s, const db_index_options_t *o, int graph)
 {
     write_u32(s, (size_t)o->map);
     write_u32(s, (size_t)o->order);
-    /* A vector index's operator class in the high half of the method's byte. */
-    write_byte(s, o->method | (o->metric << 4));
+    /* A vector index's operator class in the high half of the method's
+     * byte, and its top bit when the graph's image follows the options. */
+    write_byte(s, o->method | (o->metric << 4) | (graph ? 128 : 0));
+}
+
+/* A whole table image of a whole-database stream keeps the graph of an
+ * HNSW index that has one, unless hnsw_keep_graphs is off. */
+static int keeps_graph(snapshot_stream_t *s, const db_table_t *table, const db_index_t *ix, int full_image,
+                       const db_change_t *creation)
+{
+    return s->graphs && full_image && !creation && !table->disk && s->db->settings[DB_SETTING_HNSW_KEEP_GRAPHS] &&
+           db_hnsw_keepable(ix);
+}
+
+static void emit_bytes(void *context, const unsigned char *bytes, size_t size)
+{
+    write_bytes((snapshot_stream_t *)context, bytes, size);
 }
 
 /* Only integer keys fit the 32-bit key suffix. Other tables retain
@@ -776,11 +793,17 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             }
         }
         if (tuned_indexes(table)) {
-            /* Bit 31: each index's structures, in the order of bit 27's. */
+            /* Bit 31: each index's structures, in the order of bit 27's,
+             * then the graphs the options say follow. */
             db_index_t *ix;
             for (i = 0; i < ds_vec_size(&table->indexes); i++) {
                 ix = *(db_index_t **)ds_vec_at(&table->indexes, i);
-                write_index_options(s, &ix->options);
+                write_index_options(s, &ix->options, keeps_graph(s, table, ix, full_image, creation));
+            }
+            for (i = 0; i < ds_vec_size(&table->indexes) && s->status == DB_OK; i++) {
+                ix = *(db_index_t **)ds_vec_at(&table->indexes, i);
+                if (keeps_graph(s, table, ix, full_image, creation))
+                    s->status = db_hnsw_save(s->db, table, ix, slots, emit_bytes, s);
             }
         }
     }
@@ -849,6 +872,7 @@ db_status_t db_snapshot_layout(db_t *db, ds_page_store_t *store, db_isnap_t *ind
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDB";
     s.measure = pages != NULL;
     s.index = index;
+    s.graphs = 1;
     if (!s.measure) {
         rc = ds_pager_init(&s.pager, store, 2, NULL, &db->context);
         if (rc != DS_OK) return db_store_error(db, rc);
@@ -3618,18 +3642,67 @@ typedef struct stored_index {
     char name[64];
     size_t count, columns[DB_MAX_COLUMNS];
     db_index_options_t options;
+    int graph;                        /* Its HNSW graph's image follows the options. */
+    struct db_index_vector *image;    /* That image, read back. */
 } stored_index_t;
 
 /* An index's structures (bit 31; tag 13's tuned indexes): ones CREATE
- * INDEX could have made, or the store is corrupt. */
-static void read_index_options(snapshot_stream_t *s, db_index_options_t *o)
+ * INDEX could have made, or the store is corrupt; with graph, whether an
+ * HNSW graph's image follows (a table image's only). */
+static void read_index_options(snapshot_stream_t *s, db_index_options_t *o, int *graph)
 {
     o->map = (long)read_u32(s);
     o->order = (long)read_u32(s);
     o->method = read_byte(s);
-    o->metric = o->method >> 4;
+    if (s->status == DB_OK && (o->method & 128) && !graph) corrupt(s);
+    if (graph) *graph = (o->method & 128) != 0;
+    o->metric = (o->method >> 4) & 7;
     o->method &= 15;
     if (s->status == DB_OK && !db_index_options_valid(o)) corrupt(s);
+}
+
+static int take_bytes(void *context, unsigned char *bytes, size_t size)
+{
+    snapshot_stream_t *s;
+    s = (snapshot_stream_t *)context;
+    read_bytes(s, bytes, size);
+    return s->status == DB_OK;
+}
+
+/* A graph's image: read back to be put on its index once the rows are
+ * in (keep), or passed over. */
+static void read_graph(snapshot_stream_t *s, stored_index_t *index, int keep)
+{
+    unsigned long high, low;
+    size_t size;
+    high = read_u32(s);
+    low = read_u32(s);
+    if (s->status != DB_OK) return;
+    size = (size_t)low;
+    if (high) {
+        if (sizeof(size_t) <= 4) { corrupt(s); return; }
+        size += ((size_t)high << 16) << 16;
+    }
+    if (keep) {
+        s->status = db_hnsw_load(s->db, take_bytes, s, size, &index->image);
+        return;
+    }
+    while (size && s->status == DB_OK) {
+        unsigned char skipped[256];
+        size_t n;
+        n = size < sizeof(skipped) ? size : sizeof(skipped);
+        read_bytes(s, skipped, n);
+        size -= n;
+    }
+}
+
+static void drop_images(stored_index_t *indexes, size_t count)
+{
+    size_t k;
+    for (k = 0; k < count; k++) {
+        db_hnsw_discard(indexes[k].image);
+        indexes[k].image = NULL;
+    }
 }
 
 /* Bit 27 of the constraint word: secondary indexes, after the foreign keys. */
@@ -3639,6 +3712,10 @@ static size_t read_indexes(snapshot_stream_t *s, stored_index_t *indexes, int wi
     count = (size_t)read_byte(s);
     if (s->status != DB_OK) return 0;
     if (!count || count > DB_MAX_INDEXES) { corrupt(s); return 0; }
+    for (i = 0; i < count; i++) {
+        indexes[i].graph = 0;
+        indexes[i].image = NULL;
+    }
     for (i = 0; i < count && s->status == DB_OK; i++) {
         memset(&indexes[i].options, 0, sizeof(indexes[i].options));
         read_name(s, indexes[i].name);
@@ -4021,9 +4098,12 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             last = column;
         }
     }
-    /* Bit 31: the indexes' structures. */
+    /* Bit 31: the indexes' structures, then the graphs they say follow:
+     * kept when this read loads the rows, else passed over. */
     for (k = 0; (has_identity & 128) && s->status == DB_OK && k < index_count; k++)
-        read_index_options(s, &indexes[k].options);
+        read_index_options(s, &indexes[k].options, &indexes[k].graph);
+    for (k = 0; s->status == DB_OK && k < index_count; k++)
+        if (indexes[k].graph) read_graph(s, &indexes[k], !s->rebuilding && !s->db->read_store && !visitor);
     for (k = 0; s->status == DB_OK && k < unique_count; k++) {
         if (uniques[k].overlaps && !(has_identity & 32)) corrupt(s);
         if (!uniques[k].primary) continue;
@@ -4080,7 +4160,10 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     while (check_count) db_free(s->db, checks[--check_count].text);
     if (s->status == DB_CONSTRAINT)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "duplicate table in snapshot");
-    if (s->status != DB_OK) return;
+    if (s->status != DB_OK) {
+        drop_images(indexes, index_count);
+        return;
+    }
     table->last_id = ids.maximum;
     if (s->rebuilding) { rebuild_table(s, table, rows, ids); return; }
     if (s->db->read_store) {
@@ -4095,6 +4178,14 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         id = next_id(s, &ids);
         if (s->status == DB_OK) read_row(s, table, id);
         rows--;
+    }
+    /* The graphs go on their indexes, made in bit 27's order. */
+    for (k = 0; k < index_count; k++) {
+        if (!indexes[k].image) continue;
+        if (s->status == DB_OK && k < ds_vec_size(&table->indexes))
+            db_hnsw_attach(s->db, table, *(db_index_t **)ds_vec_at(&table->indexes, k), indexes[k].image);
+        else db_hnsw_discard(indexes[k].image);
+        indexes[k].image = NULL;
     }
 }
 
@@ -4478,7 +4569,7 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
         if (!add) return;
         write_byte(s, (int)ix->count);
         for (j = 0; j < ix->count; j++) write_byte(s, (int)ix->columns[j]);
-        if (db_index_options_tuned(&ix->options)) write_index_options(s, &ix->options);
+        if (db_index_options_tuned(&ix->options)) write_index_options(s, &ix->options, 0);
     } else {
         db_foreign_key_t *fk;
         fk = *(db_foreign_key_t **)ds_vec_at(&entry->items, 0);
@@ -4661,6 +4752,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     if (compact) {
         unsigned long next;
         s.index = index;
+        s.graphs = 1;
         cursor = 0;
         /* The image is the history's next segment: its serial (tag 16)
          * keeps the count of what came before. */
@@ -5050,7 +5142,7 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
             flags = read_actions(s, &deferral);
             flags |= deferral << 8;
         }
-        if (tuned) read_index_options(s, &options);
+        if (tuned) read_index_options(s, &options, NULL);
     }
     if (s->status == DB_OK)
         s->status = db_replay_constraint(s->db, *found, kind, name, text, parent, columns, parent_columns,

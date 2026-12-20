@@ -87,6 +87,11 @@
 #ifndef DSADB_DEFAULT_HNSW_EF_CONSTRUCTION
 #define DSADB_DEFAULT_HNSW_EF_CONSTRUCTION 64
 #endif
+/* Snapshots and compactions keep each HNSW graph beside its table, so an
+ * open finds it made. */
+#ifndef DSADB_DEFAULT_HNSW_KEEP_GRAPHS
+#define DSADB_DEFAULT_HNSW_KEEP_GRAPHS 1
+#endif
 #if DSADB_DEFAULT_HNSW_EF_SEARCH < 1 || DSADB_DEFAULT_HNSW_EF_SEARCH > 1000
 #error DSADB_DEFAULT_HNSW_EF_SEARCH must be between 1 and 1000
 #endif
@@ -397,7 +402,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "links per node on each layer of an HNSW graph made after (twice that on the bottom layer)", NULL },
     { "hnsw_ef_construction", SETTING_INT, 4, 1000, DSADB_DEFAULT_HNSW_EF_CONSTRUCTION,
       "candidates weighed for each node an HNSW graph made after takes: more makes a better graph, slower",
-      NULL }
+      NULL },
+    { "hnsw_keep_graphs", SETTING_BOOL, 0, 1, DSADB_DEFAULT_HNSW_KEEP_GRAPHS,
+      "on keeps each HNSW graph in snapshots and compactions, so opening them finds it made (its links, and "
+      "dead nodes' vectors); off writes none, and the first search after an open makes it again", NULL }
 };
 
 static int spec_kind(int kind)
@@ -502,7 +510,7 @@ const char *db_setting_type(int which)
 const char *db_setting_category(int which)
 {
     switch (which) {
-    case DB_SETTING_PAGED_WAL_PAGES:
+    case DB_SETTING_PAGED_WAL_PAGES: case DB_SETTING_HNSW_KEEP_GRAPHS:
     case DB_SETTING_SYNCHRONOUS_COMMIT: case DB_SETTING_CHECKPOINT_PAGES: case DB_SETTING_WAL_WRITER_DELAY:
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:

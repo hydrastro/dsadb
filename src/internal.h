@@ -1938,6 +1938,7 @@ enum {
     DB_SETTING_HNSW_EF_SEARCH,
     DB_SETTING_HNSW_M,
     DB_SETTING_HNSW_EF_CONSTRUCTION,
+    DB_SETTING_HNSW_KEEP_GRAPHS,
     DB_SETTING_COUNT
 };
 /* pg_stat_statements (stats.c): each statement text an application
@@ -3232,6 +3233,20 @@ void db_hnsw_repoint(db_index_t *ix, size_t from, size_t to);
 void db_hnsw_drop(db_index_t *ix);
 int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dead, size_t *pending,
                   int *levels);
+/* The graph in a snapshot (snapshot.c): whether ix has one to keep; its
+ * image for a snapshot writing the table's first `slots` slots, its size
+ * (two words) first; an image read back, *out NULL when it cannot be
+ * used (its bytes are read all the same); an image put on the index once
+ * the table's rows are in, or let go. */
+typedef void (*db_hnsw_emit_fn)(void *context, const unsigned char *bytes, size_t size);
+typedef int (*db_hnsw_take_fn)(void *context, unsigned char *bytes, size_t size);
+int db_hnsw_keepable(const db_index_t *ix);
+db_status_t db_hnsw_save(db_t *db, const db_table_t *t, const db_index_t *ix, size_t slots, db_hnsw_emit_fn emit,
+                         void *context);
+db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t size,
+                         struct db_index_vector **out);
+void db_hnsw_attach(db_t *db, db_table_t *t, db_index_t *ix, struct db_index_vector *image);
+void db_hnsw_discard(struct db_index_vector *image);
 /* A vector value's numbers (vector.c), copied into *values (made, or
  * NULL when it is NULL or has a NULL element) and their count. */
 db_status_t db_vector_numbers(db_t *db, const db_value_t *v, double **values, size_t *count);

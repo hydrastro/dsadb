@@ -3178,15 +3178,27 @@ is accepted and these settings decide. Writes are noted and folded in by
 the next search: a changed or deleted row leaves a dead node that
 searches pass through, `VACUUM`'s moves keep the graph, and past as many
 dead nodes as live ones it is made again. The graph lives in memory under
-`memory_limit`; a store reopened from its log or a snapshot keeps the
-index and its operator class and makes the graph at the first query. One
-that does not fit the budget is not tried again until the table grows or
-shrinks by an eighth, and the queries rank every row meanwhile.
+`memory_limit`. One that does not fit the budget is not tried again until
+the table grows or shrinks by an eighth, and the queries rank every row
+meanwhile.
+
+A snapshot and a live store's compaction (`VACUUM`, or the one a long log
+starts) keep the graph beside its table: each node's level and links,
+and a dead node's vector, while a live node's is read again from its row.
+Opening them finds the graph made, the rows written since its last search
+folded in (a changed row's old node kept dead), and the changes in the log
+after the compaction noted for the next search. A store reopened from its
+log alone keeps the index and its operator class and makes the graph at
+the first query, as does a snapshot written with `hnsw_keep_graphs` off.
+`dsadb_indexes` shows each graph: `graph_nodes`, `graph_live`,
+`graph_dead`, `graph_pending` (rows noted for the next search) and
+`graph_levels`.
 
 Over 100,000 vectors of 128 dimensions with the structure of real
 embeddings, `ORDER BY embedding <=> ? LIMIT 10` took 0.44 ms against 34
 ms for the exact ranking, finding 99.5% of the true ten (`hnsw_ef_search`
-40; 100% at 100, 0.73 ms); making the graph took 12 s. Vectors without
+40; 100% at 100, 0.73 ms); making the graph took 12 s, and a kept graph
+makes the first search after an open as fast as the others. Vectors without
 structure, such as uniformly random ones in many dimensions, need a much
 larger `hnsw_ef_search` for the same share, as with any HNSW
 implementation. `OMIT=vector` builds keep the index as an ordinary one.

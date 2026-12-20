@@ -61,7 +61,7 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 52, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 53, "SHOW ALL rows")
     check(show(db, "vector_index_scans"), "on", "HNSW indexes read by default")
     check(show(db, "hnsw_ef_search"), "40", "pgvector's ef_search")
     check(show(db, "language"), "sql", "statements are SQL by default")

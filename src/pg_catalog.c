@@ -845,12 +845,15 @@ static const db_info_field_t pg_stat_statements[] = {
     {"stddev_exec_time", D}, {"rows", L}
 };
 /* This engine's own: every index's structures and their state, and the
- * structures a setting or CREATE INDEX can choose. */
+ * structures a setting or CREATE INDEX can choose. An HNSW index's graph,
+ * while it has one: its nodes, those of rows, those left by rows that
+ * changed or went, the rows noted for the next search, its layers. */
 static const db_info_field_t dsadb_indexes[] = {
     {"schemaname", T}, {"tablename", T}, {"indexname", T}, {"kind", T}, {"method", T}, {"map", T},
     {"map_entries", L}, {"ordered_view", T}, {"view_built", B}, {"view_structure", T}, {"view_entries", L},
     {"view_pending", L}, {"view_height", L},
-    {"declared_method", T}, {"physical_index", T}, {"inverted_built", B}, {"rtree_built", B}
+    {"declared_method", T}, {"physical_index", T}, {"inverted_built", B}, {"rtree_built", B},
+    {"graph_nodes", L}, {"graph_live", L}, {"graph_dead", L}, {"graph_pending", L}, {"graph_levels", I}
 };
 /* The buffer pool (heap.c, evict.c): its frames, the heap file's pages
  * and evicted rows, and what moved in and out. */
@@ -2446,8 +2449,19 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         while (status == DB_OK && relation_next(db, &w, &r)) {
             char spec[96], order[96];
             if (r.kind != 'i') continue;
-            nulls(v, 17);
+            nulls(v, 22);
             v[16] = boolean(r.ix && r.ix->space);
+            if (r.ix) {
+                size_t nodes, live, dead, pending;
+                int levels;
+                if (db_hnsw_state(r.ix, &nodes, &live, &dead, &pending, &levels)) {
+                    v[17] = bigint((long)nodes);
+                    v[18] = bigint((long)live);
+                    v[19] = bigint((long)dead);
+                    v[20] = bigint((long)pending);
+                    v[21] = integer(levels);
+                }
+            }
             v[13] = text(r.ix ? db_index_method_name(r.ix->options.method) : method_name(&r));
             v[14] = text(r.ix ? "secondary chains" : r.u ? "unique map" : "primary key map");
             v[15] = boolean(r.ix && db_text_index_built(r.ix));

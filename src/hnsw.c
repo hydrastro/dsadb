@@ -56,6 +56,32 @@ int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dea
     *levels = 0;
     return 0;
 }
+int db_hnsw_keepable(const db_index_t *ix) { (void)ix; return 0; }
+db_status_t db_hnsw_save(db_t *db, const db_table_t *t, const db_index_t *ix, size_t slots, db_hnsw_emit_fn emit,
+                         void *context)
+{
+    (void)db; (void)t; (void)ix; (void)slots; (void)emit; (void)context;
+    return DB_OK;
+}
+/* Another build's graph: its bytes are passed over. */
+db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t size,
+                         struct db_index_vector **out)
+{
+    unsigned char bytes[256];
+    size_t n;
+    *out = NULL;
+    while (size) {
+        n = size < sizeof(bytes) ? size : sizeof(bytes);
+        if (!take(context, bytes, n)) return db->error.code != DB_OK ? db->error.code : DB_CORRUPT;
+        size -= n;
+    }
+    return DB_OK;
+}
+void db_hnsw_attach(db_t *db, db_table_t *t, db_index_t *ix, struct db_index_vector *image)
+{
+    (void)db; (void)t; (void)ix; (void)image;
+}
+void db_hnsw_discard(struct db_index_vector *image) { (void)image; }
 
 #else
 
@@ -826,6 +852,356 @@ db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t
         if (v->slots[v->chosen[i].node] != DB_NONE) (*slots)[found++] = v->slots[v->chosen[i].node];
     *count = found;
     return DB_OK;
+}
+
+/* ---- snapshots ------------------------------------------------------ *
+ *
+ * A snapshot keeps the graph beside its table, so opening it makes no
+ * graph again: per node its level and lists, and the row it belongs to
+ * as a position among the rows the snapshot writes, which a load puts
+ * back at those slots. A live node's vector is its row's, read again
+ * when the graph is put back; a dead node keeps its own, since searches
+ * still pass through it. A node whose row was noted since the graph last
+ * caught up goes as dead, and the rows no live node holds are folded in
+ * when the graph is put back. All words are 32 bits, little-endian:
+ *
+ *   version, metric, dimensions, m, m0, ef_construction, seed, nodes,
+ *   entry, top; then per node: level | 256 when dead, its row's position
+ *   unless dead, per layer a count and its neighbours, a dead node's
+ *   vector (single precision). */
+
+#define IMAGE_VERSION 1UL
+#define IMAGE_DEAD 256UL
+
+typedef struct image_out {
+    db_hnsw_emit_fn emit;
+    void *context;
+    size_t used;
+    unsigned char buffer[4096];
+} image_out_t;
+
+static int host_little(void)
+{
+    unsigned int one;
+    one = 1;
+    return *(unsigned char *)&one == 1;
+}
+
+static void out_flush(image_out_t *o)
+{
+    if (o->used) o->emit(o->context, o->buffer, o->used);
+    o->used = 0;
+}
+
+static void out_word(image_out_t *o, unsigned long w)
+{
+    if (o->used + 4 > sizeof(o->buffer)) out_flush(o);
+    o->buffer[o->used++] = (unsigned char)(w & 255);
+    o->buffer[o->used++] = (unsigned char)((w >> 8) & 255);
+    o->buffer[o->used++] = (unsigned char)((w >> 16) & 255);
+    o->buffer[o->used++] = (unsigned char)((w >> 24) & 255);
+}
+
+static unsigned long float_word(float f)
+{
+    unsigned char raw[4];
+    int little;
+    memcpy(raw, &f, 4);
+    little = host_little();
+    return (unsigned long)raw[little ? 0 : 3] | ((unsigned long)raw[little ? 1 : 2] << 8) |
+           ((unsigned long)raw[little ? 2 : 1] << 16) | ((unsigned long)raw[little ? 3 : 0] << 24);
+}
+
+static float word_float(unsigned long w)
+{
+    unsigned char raw[4];
+    float f;
+    int little;
+    little = host_little();
+    raw[little ? 0 : 3] = (unsigned char)(w & 255);
+    raw[little ? 1 : 2] = (unsigned char)((w >> 8) & 255);
+    raw[little ? 2 : 1] = (unsigned char)((w >> 16) & 255);
+    raw[little ? 3 : 0] = (unsigned char)((w >> 24) & 255);
+    memcpy(&f, raw, 4);
+    return f;
+}
+
+int db_hnsw_keepable(const db_index_t *ix)
+{
+    const struct db_index_vector *v;
+    v = ix->vector;
+    return v && v->entry != NO_NODE && v->dimensions && sizeof(float) == 4 && v->m >= 2;
+}
+
+/* The image's words; rank holds each written slot's position, NO_NODE
+ * for one that is not written or was noted. */
+static void put_image(const struct db_index_vector *v, const hnsw_id_t *rank, size_t slots, image_out_t *o)
+{
+    size_t node, k, n;
+    int layer;
+    out_word(o, IMAGE_VERSION);
+    out_word(o, (unsigned long)v->metric);
+    out_word(o, (unsigned long)v->dimensions);
+    out_word(o, (unsigned long)v->m);
+    out_word(o, (unsigned long)v->m0);
+    out_word(o, (unsigned long)v->ef_construction);
+    out_word(o, v->seed & 0xFFFFFFFFUL);
+    out_word(o, (unsigned long)v->count);
+    out_word(o, (unsigned long)v->entry);
+    out_word(o, (unsigned long)v->top);
+    for (node = 0; node < v->count; node++) {
+        size_t slot;
+        int dead;
+        slot = v->slots[node];
+        dead = slot == DB_NONE || slot >= slots || rank[slot] == NO_NODE;
+        out_word(o, (unsigned long)v->levels[node] | (dead ? IMAGE_DEAD : 0));
+        if (!dead) out_word(o, (unsigned long)rank[slot]);
+        for (layer = 0; layer <= v->levels[node]; layer++) {
+            const hnsw_id_t *list;
+            list = links_at(v, (hnsw_id_t)node, layer);
+            n = list[0];
+            out_word(o, (unsigned long)n);
+            for (k = 0; k < n; k++) out_word(o, (unsigned long)list[k + 1]);
+        }
+        if (dead)
+            for (k = 0; k < v->dimensions; k++) out_word(o, float_word(VECTOR_AT(v, node)[k]));
+    }
+}
+
+static void count_bytes(void *context, const unsigned char *bytes, size_t size)
+{
+    (void)bytes;
+    *(size_t *)context += size;
+}
+
+db_status_t db_hnsw_save(db_t *db, const db_table_t *t, const db_index_t *ix, size_t slots, db_hnsw_emit_fn emit,
+                         void *context)
+{
+    const struct db_index_vector *v;
+    image_out_t *o;
+    hnsw_id_t *rank;
+    size_t i, position, bytes;
+    v = ix->vector;
+    if (slots >= NODE_LIMIT) return db_fail(db, DB_LIMIT, 0, "too many rows for an HNSW graph's image");
+    rank = (hnsw_id_t *)db_alloc(db, (slots ? slots : 1) * sizeof(*rank));
+    o = (image_out_t *)db_alloc(db, sizeof(*o));
+    if (!rank || !o) {
+        db_free(db, rank);
+        db_free(db, o);
+        return db_alloc_error(db);
+    }
+    for (i = position = 0; i < slots; i++)
+        rank[i] = db_slot((db_table_t *)t, i)->stored ? (hnsw_id_t)position++ : NO_NODE;
+    for (i = 0; i < ds_vec_size(&v->pending); i++) {
+        size_t slot;
+        slot = *(const size_t *)ds_vec_at((ds_vec_t *)&v->pending, i);
+        if (slot < slots) rank[slot] = NO_NODE;
+    }
+    bytes = 0;
+    o->emit = count_bytes;
+    o->context = &bytes;
+    o->used = 0;
+    put_image(v, rank, slots, o);
+    out_flush(o);
+    o->emit = emit;
+    o->context = context;
+    out_word(o, (unsigned long)((bytes >> 16) >> 16));
+    out_word(o, (unsigned long)(bytes & 0xFFFFFFFFUL));
+    put_image(v, rank, slots, o);
+    out_flush(o);
+    db_free(db, rank);
+    db_free(db, o);
+    return DB_OK;
+}
+
+typedef struct image_in {
+    db_hnsw_take_fn take;
+    void *context;
+    size_t left;
+    int bad, failed;
+} image_in_t;
+
+static unsigned long in_word(image_in_t *in)
+{
+    unsigned char b[4];
+    if (in->bad || in->failed) return 0;
+    if (in->left < 4) {
+        in->bad = 1;
+        return 0;
+    }
+    if (!in->take(in->context, b, 4)) {
+        in->failed = 1;
+        return 0;
+    }
+    in->left -= 4;
+    return (unsigned long)b[0] | ((unsigned long)b[1] << 8) | ((unsigned long)b[2] << 16) |
+           ((unsigned long)b[3] << 24);
+}
+
+/* Room for `want` nodes at once. */
+static int reserve_nodes(struct db_index_vector *v, size_t want)
+{
+    db_t *db;
+    db = v->db;
+    if (want < 256) want = 256;
+    v->vectors = (float *)db_alloc(db, want * v->dimensions * sizeof(float));
+    v->slots = (size_t *)db_alloc(db, want * sizeof(size_t));
+    v->levels = (unsigned char *)db_alloc(db, want);
+    v->links = (hnsw_id_t **)db_alloc(db, want * sizeof(*v->links));
+    v->marks = (hnsw_id_t *)db_calloc(db, want, sizeof(*v->marks));
+    v->query = (float *)db_alloc(db, v->dimensions * sizeof(float));
+    v->scratch = (float *)db_alloc(db, v->dimensions * sizeof(float));
+    v->capacity = v->marks_size = want;
+    return v->vectors && v->slots && v->levels && v->links && v->marks && v->query && v->scratch;
+}
+
+db_status_t db_hnsw_load(db_t *db, db_hnsw_take_fn take, void *context, size_t size,
+                         struct db_index_vector **out)
+{
+    struct db_index_vector *v;
+    image_in_t in;
+    unsigned long word, nodes, entry, top;
+    size_t node, k, n;
+    int layer;
+    *out = NULL;
+    memset(&in, 0, sizeof(in));
+    in.take = take;
+    in.context = context;
+    in.left = size;
+    v = (struct db_index_vector *)db_calloc(db, 1, sizeof(*v));
+    if (!v) return db_alloc_error(db);
+    v->db = db;
+    v->far.farthest = 1;
+    v->entry = NO_NODE;
+    ds_vec_init(&v->pending, sizeof(size_t), &db->context);
+    if (in_word(&in) != IMAGE_VERSION) in.bad = 1;
+    v->metric = (int)in_word(&in);
+    v->dimensions = (size_t)in_word(&in);
+    v->m = (size_t)in_word(&in);
+    v->m0 = (size_t)in_word(&in);
+    v->ef_construction = (size_t)in_word(&in);
+    v->seed = in_word(&in);
+    nodes = in_word(&in);
+    entry = in_word(&in);
+    top = in_word(&in);
+    if (v->metric < DB_VECTOR_L2 || v->metric > DB_VECTOR_L1 || !v->dimensions || v->dimensions > 65535 ||
+        v->m < 2 || v->m > 1024 || v->m0 < v->m || v->m0 > 2048 || v->ef_construction < v->m || !nodes ||
+        (size_t)nodes >= NODE_LIMIT || entry >= nodes || top > TOP_LEVEL || !v->seed || sizeof(float) != 4)
+        in.bad = 1;
+    v->level_factor = 1.0 / log((double)(v->m >= 2 ? v->m : 2));
+    /* No room for it: the graph is made when first wanted, within
+     * memory_limit's checks then. */
+    if (!in.bad && !in.failed && !reserve_nodes(v, (size_t)nodes)) in.bad = 1;
+    for (node = 0; !in.bad && !in.failed && node < (size_t)nodes; node++) {
+        size_t words;
+        int level, dead;
+        word = in_word(&in);
+        level = (int)(word & 255);
+        dead = (word & IMAGE_DEAD) != 0;
+        if ((word & ~(255UL | IMAGE_DEAD)) || level > TOP_LEVEL) {
+            in.bad = 1;
+            break;
+        }
+        v->levels[node] = (unsigned char)level;
+        v->slots[node] = dead ? DB_NONE : (size_t)in_word(&in);
+        words = (1 + v->m0) + (size_t)level * (1 + v->m);
+        v->links[node] = (hnsw_id_t *)db_alloc(db, words * sizeof(hnsw_id_t));
+        if (!v->links[node]) {
+            in.bad = 1;
+            break;
+        }
+        v->count = node + 1;
+        for (layer = 0; layer <= level && !in.bad; layer++) {
+            hnsw_id_t *list;
+            list = links_at(v, (hnsw_id_t)node, layer);
+            n = (size_t)in_word(&in);
+            if (n > layer_room(v, layer)) {
+                in.bad = 1;
+                break;
+            }
+            list[0] = (hnsw_id_t)n;
+            for (k = 0; k < n; k++) {
+                word = in_word(&in);
+                if (word >= nodes) in.bad = 1;
+                list[k + 1] = (hnsw_id_t)word;
+            }
+        }
+        if (dead)
+            for (k = 0; k < v->dimensions; k++) VECTOR_AT(v, node)[k] = word_float(in_word(&in));
+    }
+    if (!in.bad && !in.failed && (in.left || v->levels[entry] != top)) in.bad = 1;
+    if (!in.failed && in.bad) {
+        /* Not this build's image, or not a sound one: its bytes are
+         * passed over and the graph is made when first wanted. */
+        unsigned char rest[256];
+        destroy(v);
+        while (in.left) {
+            n = in.left < sizeof(rest) ? in.left : sizeof(rest);
+            if (!take(context, rest, n)) return db->error.code != DB_OK ? db->error.code : DB_CORRUPT;
+            in.left -= n;
+        }
+        return DB_OK;
+    }
+    if (in.failed) {
+        destroy(v);
+        return db->error.code != DB_OK ? db->error.code : DB_CORRUPT;
+    }
+    v->entry = (hnsw_id_t)entry;
+    v->top = (int)top;
+    *out = v;
+    return DB_OK;
+}
+
+void db_hnsw_discard(struct db_index_vector *image)
+{
+    if (image) destroy(image);
+}
+
+/* After the rows: each live node's vector read from its row, then the
+ * rows no live node holds folded in. An image that does not fit the
+ * rows is let go, and the graph made when first wanted. */
+void db_hnsw_attach(db_t *db, db_table_t *t, db_index_t *ix, struct db_index_vector *v)
+{
+    size_t node, rows, slot, count, column;
+    double *values;
+    db_status_t status;
+    if (!v) return;
+    v->db = db;
+    db_hnsw_drop(ix);
+    if (ix->count != 1 || (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != v->metric) goto unused;
+    column = ix->columns[0];
+    rows = ds_vec_size(&t->rows);
+    for (node = 0; node < v->count; node++) {
+        const db_value_t *row;
+        db_row_holder_t held;
+        int fits;
+        slot = v->slots[node];
+        if (slot == DB_NONE) {
+            v->dead++;
+            continue;
+        }
+        if (slot >= rows || !db_slot(t, slot)->stored || node_at(v, slot) != NO_NODE) goto unused;
+        memset(&held, 0, sizeof(held));
+        row = db_row_peek(db, t, db_slot(t, slot), &held);
+        values = NULL;
+        count = 0;
+        status = row ? db_vector_numbers(db, &row[column], &values, &count) : DB_CORRUPT;
+        db_row_holder_release(db, &held);
+        fits = status == DB_OK && values && count == v->dimensions && convert(v, values, VECTOR_AT(v, node));
+        db_free(db, values);
+        if (!fits || !map_slot(v, (size_t)slot, (hnsw_id_t)node)) goto unused;
+        v->live++;
+    }
+    for (slot = 0; slot < rows; slot++) {
+        if (!db_slot(t, slot)->stored || node_at(v, slot) != NO_NODE) continue;
+        if (!fold_slot(v, t, column, slot)) goto unused;
+    }
+    ix->vector = v;
+    ix->vector_refused = 0;
+    return;
+unused:
+    db_clear_error(db);
+    destroy(v);
 }
 
 #endif /* DSADB_OMIT_VECTOR */
