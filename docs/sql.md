@@ -477,6 +477,7 @@ moving average and the best row per group.
 | `LOCF(x)` | The last non-NULL value at or before the row (last observation carried forward) |
 | `INTERPOLATE(x [, position])` | x, or for a NULL the value on the line between the nearest non-NULL rows before and after it, as DOUBLE; positions are numbers, datetimes or intervals, else the rows' places |
 | `COUNT`, `COUNT_IF`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`/`EVERY`, `BOOL_OR`, `BIT_AND`, `BIT_OR`, `BIT_XOR` | Aggregate over the window frame, with optional `FILTER (WHERE …)` |
+| `STRING_AGG(x, sep)`/`LISTAGG`, `ARRAY_AGG(x)`, `json_agg`/`jsonb_agg(x)`, `json_object_agg`/`jsonb_object_agg(k, v)` | The frame's values in window order, as PostgreSQL has them: STRING_AGG leaves NULLs out, the others keep them; an empty frame gives NULL; no `ORDER BY` or `DISTINCT` of their own (0A000) |
 
 `OVER` accepts `PARTITION BY`, `ORDER BY` with direction and NULL placement,
 and a frame: `ROWS`, `RANGE` or `GROUPS`, `BETWEEN` any of `UNBOUNDED
@@ -991,7 +992,9 @@ reaches the fraction, `MODE` returns the most frequent value (the first in
 sort order on a tie) and `MEDIAN(x)` is `PERCENTILE_CONT(0.5)`. Each group's
 inputs are sorted, spilling to disk under the sort memory limit. A
 percentile fraction must not read the group's rows. These functions take
-`FILTER` but are not window functions.
+`FILTER`; `LISTAGG` and `STRING_AGG` without an `ORDER BY` of their own
+are also window functions (see [Window functions](#window-functions)),
+the others are not.
 
 ## approx_count_distinct: HyperLogLog from DSA
 

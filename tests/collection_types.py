@@ -748,7 +748,11 @@ def rules(folder):
                 got = agg.execute(sql)
                 assert got == expected, (memory, sql, got, expected)
             checks += 1
-        expect_error(agg, "SELECT ARRAY_AGG(v) OVER () FROM g", "42601")
+        # ARRAY_AGG is a window function too (PostgreSQL's); COLLECT and the
+        # multiset aggregates are not.
+        whole = agg.execute("SELECT DISTINCT ARRAY_AGG(v) OVER () FROM g")
+        assert whole == agg.execute("SELECT ARRAY_AGG(v) FROM g"), (memory, whole)
+        expect_error(agg, "SELECT COLLECT(v) OVER () FROM g", "42601")
         agg.close()
 
     # Columns: store assignment checks the declared maximum and each

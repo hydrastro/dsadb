@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <dsa/algorithms/sort.h>
 #include <dsa/structures/monotonic_queue.h>
 #include <stddef.h>
@@ -478,6 +479,9 @@ db_status_t db_window_type(db_stmt_t *s, const db_instruction_t *ins, int *out)
         *out = DB_DOUBLE;
         return DB_OK;
     default:
+        if (w->aggregate == AGG_LISTAGG && w->arg_count > 1 && w->args[1]->type != DB_TEXT &&
+            w->args[1]->type != DB_NULL && w->args[1]->type != DB_UNKNOWN)
+            return db_fail(s->db, DB_TYPE, w->offset, "LISTAGG separator must be character");
         return db_aggregate_type(s->db, w->aggregate, value, w->offset, out);
     }
 }
@@ -1003,6 +1007,129 @@ static db_status_t extreme_partition(window_ctx_t *c, const db_window_t *w)
     return status;
 }
 
+/* LISTAGG (STRING_AGG), ARRAY_AGG, jsonb_agg and jsonb_object_agg over
+ * each row's frame, in window order, built again for each row and held
+ * with the buffered rows' text. A row a FILTER rejects never counts;
+ * LISTAGG leaves NULL values out, ARRAY_AGG and jsonb_agg keep them. An
+ * empty frame gives NULL. */
+typedef struct frame_text {
+    char *data;
+    size_t size, capacity;
+} frame_text_t;
+
+static db_status_t frame_text_add(db_t *db, frame_text_t *b, const db_text_t *t)
+{
+    char *grown;
+    size_t capacity;
+    if (!t->size) return DB_OK;
+    if (t->size > DB_NONE - b->size - 1) return db_fail(db, DB_LIMIT, 0, "LISTAGG result exceeds host range");
+    if (b->size + t->size > b->capacity) {
+        capacity = b->capacity ? b->capacity : 64;
+        while (capacity < b->size + t->size)
+            capacity = capacity > DB_NONE / 2 ? b->size + t->size : capacity * 2;
+        grown = (char *)db_alloc(db, capacity);
+        if (!grown) return db_alloc_error(db);
+        if (b->size) memcpy(grown, b->data, b->size);
+        db_free(db, b->data);
+        b->data = grown;
+        b->capacity = capacity;
+    }
+    memcpy(b->data + b->size, t->data, t->size);
+    b->size += t->size;
+    return DB_OK;
+}
+
+static db_status_t collect_frame(window_ctx_t *c, const db_window_t *w, const frame_t *f, int type,
+                                 frame_text_t *text, db_value_t *out)
+{
+    db_collector_t collector;
+    db_jsonb_builder_t builder;
+    const db_value_t *row;
+    size_t i, x, kept;
+    db_status_t status;
+    db_value_clear(out);
+    text->size = 0;
+    memset(&collector, 0, sizeof(collector));
+    if (w->aggregate == AGG_JSONB_AGG || w->aggregate == AGG_JSONB_OBJECT_AGG)
+        db_jsonb_builder_start(c->s->db, &builder, w->aggregate == AGG_JSONB_OBJECT_AGG);
+    kept = 0;
+    status = DB_OK;
+    for (i = 0; i < f->pieces && status == DB_OK; i++) {
+        for (x = f->lo[i]; x < f->hi[i] && status == DB_OK; x++) {
+            const db_value_t *value;
+            row = &c->rows[c->perm[x] * c->width];
+            if (w->filter_slot != DB_NONE &&
+                (row[w->filter_slot].type != DB_BOOLEAN || !row[w->filter_slot].u.basic.integer)) continue;
+            value = &row[w->arg_slot[0]];
+            if (w->aggregate == AGG_LISTAGG) {
+                const db_value_t *separator;
+                if (value->type == DB_NULL) continue;
+                separator = w->arg_count > 1 ? &row[w->arg_slot[1]] : NULL;
+                if (kept && separator && separator->type == DB_TEXT)
+                    status = frame_text_add(c->s->db, text, &separator->u.basic.text);
+                if (status == DB_OK) status = frame_text_add(c->s->db, text, &value->u.basic.text);
+            } else if (w->aggregate == AGG_ARRAY_AGG) {
+                status = db_collector_add(c->s, &collector, db_element_type(type), value);
+            } else db_jsonb_builder_add(&builder, value);
+            kept++;
+            if (DB_INTERRUPTED(c->s->db)) status = DB_CANCELLED;
+        }
+    }
+    if (w->aggregate == AGG_JSONB_AGG || w->aggregate == AGG_JSONB_OBJECT_AGG) {
+        if (status != DB_OK || !kept) {
+            db_jsonb_builder_drop(&builder);
+            return status;
+        }
+        return db_jsonb_builder_finish(&builder, out);
+    }
+    if (w->aggregate == AGG_ARRAY_AGG) {
+        if (status != DB_OK || !kept) {
+            db_free(c->s->db, collector.data);
+            return status;
+        }
+        return db_collector_finish(c->s->db, &collector, type, out);
+    }
+    if (status != DB_OK || !kept) return status;
+    out->type = DB_TEXT;
+    out->u.basic.text.data = text->size ? text->data : "";
+    out->u.basic.text.size = text->size;
+    return DB_OK;
+}
+
+static db_status_t collect_partition(window_ctx_t *c, const db_window_t *w)
+{
+    db_stmt_t *s;
+    frame_info_t info;
+    frame_t f;
+    frame_text_t text;
+    db_value_t result, held;
+    size_t j;
+    int type;
+    db_status_t status;
+    s = c->s;
+    type = DB_TEXT;
+    if (w->aggregate == AGG_ARRAY_AGG) {
+        status = db_aggregate_type(s->db, w->aggregate, w->args[0]->type, w->offset, &type);
+        if (status != DB_OK) return status;
+    }
+    status = prepare_frame(c, w, &info);
+    if (status != DB_OK) return status;
+    memset(&text, 0, sizeof(text));
+    for (j = 0; j < c->m && status == DB_OK; j++) {
+        status = frame_of(c, w, &info, j, &f);
+        if (status == DB_OK) status = collect_frame(c, w, &f, type, &text, &result);
+        if (status != DB_OK) break;
+        /* The row keeps a copy among the buffered text; the built value
+         * (but LISTAGG's reused buffer) is freed. */
+        held = result;
+        status = db_hold_text_bump(s->db, &held, 1, &s->window_text, &s->window_cursor, &s->window_room, NULL);
+        if (w->aggregate != AGG_LISTAGG) db_value_release(s->db, &result);
+        if (status == DB_OK) CELL(c, j, w->slot) = held;
+    }
+    db_free(s->db, text.data);
+    return status;
+}
+
 static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
 {
     db_aggregate_t agg;
@@ -1014,6 +1141,9 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
     int valid;
     db_status_t status;
     if (w->aggregate == AGG_COUNT || w->aggregate == AGG_COUNT_IF) return count_partition(c, w);
+    if (w->aggregate == AGG_LISTAGG || w->aggregate == AGG_ARRAY_AGG || w->aggregate == AGG_JSONB_AGG ||
+        w->aggregate == AGG_JSONB_OBJECT_AGG)
+        return collect_partition(c, w);
     if ((w->aggregate == AGG_MIN || w->aggregate == AGG_MAX) && w->exclude == EXCLUDE_NO_OTHERS)
         return extreme_partition(c, w);
     memset(&agg, 0, sizeof(agg));

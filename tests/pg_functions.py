@@ -63,8 +63,18 @@ CASES = [
      "format\tformat\t?column?", ["c a b\t äö|\tTRUE"]),
     ("SELECT quote_ident('select'), quote_literal('it''s'), quote_literal(NULL) IS NULL, quote_nullable(NULL)",
      "quote_ident\tquote_literal\t?column?\tquote_nullable", ["\"select\"\t'it''s'\tTRUE\tNULL"]),
+    # Aggregates of collected values as window functions, as PostgreSQL 16 gives them.
+    ("SELECT x, string_agg(s, ',') OVER (ORDER BY x) FROM fa ORDER BY x, s", "x\tstring_agg",
+     ["1\tp,p", "1\tp,p", "2\tp,p,q", "NULL\tp,p,q,r", "NULL\tp,p,q,r"]),
+    ("SELECT x, array_agg(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM fa ORDER BY x",
+     "x\tarray_agg", ["1\tARRAY[1]", "1\tARRAY[1, 1]", "2\tARRAY[1, 2]", "NULL\tARRAY[2, NULL]",
+                      "NULL\tARRAY[NULL, NULL]"]),
+    ("SELECT DISTINCT s, jsonb_agg(x) FILTER (WHERE x IS NOT NULL) OVER (PARTITION BY s) FROM fa ORDER BY s",
+     "s\tjsonb_agg", ["p\t[1, 1]", "q\t[2]", "r\tNULL", "NULL\tNULL"]),
 ]
 ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"), ("SELECT format('%')", "22023"),
+          ("SELECT string_agg(s, ',' ORDER BY s) OVER () FROM fa", "0A000"),
+          ("SELECT array_agg(DISTINCT x) OVER () FROM fa", "0A000"),
           ("SELECT format('%0$s', 1)", "22023"), ("SELECT format('%I', NULL)", "22004"),
           ("SELECT format('%*2$s|%s', 'ab', 5)", "22023")]
 checks = 0

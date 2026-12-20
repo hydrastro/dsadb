@@ -3468,7 +3468,10 @@ static void over_clause(parser_t *p, db_expr_t *expr)
 {
     db_window_def_t *def;
     if (expr->distinct) {
-        parse_fail(p, DB_SYNTAX, "DISTINCT is not supported for window functions"); return;
+        /* PostgreSQL's state and words. */
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, expr->offset,
+                                  "DISTINCT is not implemented for window functions");
+        return;
     }
     if (keyword(p, "ignore") || keyword(p, "respect")) {
         expr->distinct = keyword(p, "ignore");
@@ -3495,6 +3498,20 @@ static void over_clause(parser_t *p, db_expr_t *expr)
 
 static db_window_key_t *window_keys(parser_t *p, int allow_nulls);
 static int take_filter_clause(parser_t *p);
+
+/* STRING_AGG (LISTAGG), ARRAY_AGG, jsonb_agg and jsonb_object_agg as
+ * window functions: over the frame in window order, as PostgreSQL has
+ * them, without an ORDER BY of their own. */
+static void window_aggregate(parser_t *p, db_expr_t *expr, const db_window_key_t *keys)
+{
+    if (!expr->distinct && keys) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, expr->offset,
+                                  "aggregate ORDER BY is not implemented for window functions");
+        return;
+    }
+    expr->value.u.order = NULL;
+    over_clause(p, expr);
+}
 
 /* RANK, DENSE_RANK, PERCENT_RANK or CUME_DIST (args) WITHIN GROUP (ORDER BY
  * keys): where a row of the arguments would rank among the group's rows
@@ -4067,8 +4084,11 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
             expr->right = expression(p, 0);
             expect(p, TK_RPAREN);
         }
-        if (p->status == DB_OK && keyword(p, "over"))
-            parse_fail(p, DB_SYNTAX, "collection aggregates cannot be window functions");
+        if (p->status == DB_OK && keyword(p, "over")) {
+            if (expr->aggregate != AGG_ARRAY_AGG && expr->aggregate < AGG_JSONB_AGG)
+                parse_fail(p, DB_SYNTAX, "collection aggregates cannot be window functions");
+            else window_aggregate(p, expr, keys);
+        }
         return;
     }
     if (listagg) {
@@ -4141,8 +4161,10 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
         expr->right = expression(p, 0);
         expect(p, TK_RPAREN);
     }
-    if (p->status == DB_OK && keyword(p, "over"))
-        parse_fail(p, DB_SYNTAX, "ordered aggregates cannot be window functions");
+    if (p->status == DB_OK && keyword(p, "over")) {
+        if (!listagg) parse_fail(p, DB_SYNTAX, "ordered aggregates cannot be window functions");
+        else window_aggregate(p, expr, keys);
+    }
 }
 
 /* NEXT VALUE FOR (T176). Consumes the three keywords when they match. */

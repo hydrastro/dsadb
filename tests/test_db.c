@@ -8288,7 +8288,11 @@ static void test_ordered_aggregates(void)
         expect_error(db, "SELECT LISTAGG(x, ',') FROM p", DB_TYPE);
         expect_error(db, "SELECT LISTAGG(s, 1) FROM p", DB_TYPE);
         expect_error(db, "SELECT LISTAGG(DISTINCT s, ',') WITHIN GROUP (ORDER BY x) FROM p", DB_SYNTAX);
-        expect_error(db, "SELECT LISTAGG(s, ',') OVER () FROM p", DB_SYNTAX);
+        /* LISTAGG is a window function, as PostgreSQL's STRING_AGG; with an
+         * order of its own, or as a percentile, it is not. */
+        scalar(db, "SELECT COUNT(DISTINCT l) FROM (SELECT LISTAGG(s, ',') OVER () AS l FROM p) AS t", DB_INTEGER, 1);
+        expect_error(db, "SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY s) OVER () FROM p", DB_SYNTAX);
+        expect_error(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM p", DB_SYNTAX);
         expect_error(db, "SELECT STRING_AGG(s) FROM p", DB_SYNTAX);
         expect_error(db, "SELECT STRING_AGG(s, ',' ORDER BY s) WITHIN GROUP (ORDER BY s) FROM p", DB_SYNTAX);
         close_db(db);
