@@ -5177,6 +5177,12 @@ static void create_slot(server_t *s, client_t *c, const char *p)
             status = db_execute(again);
             db_finalize(again);
         }
+        /* A transaction's first query takes its snapshot: this one. */
+        if (status == DB_OK || status == DB_DONE) status = db_prepare(s->db, "SELECT 1", &again);
+        if (status == DB_OK) {
+            status = db_execute(again);
+            db_finalize(again);
+        }
         if (status != DB_OK && status != DB_DONE) {
             send_db_error(s, c, "CREATE_REPLICATION_SLOT");
             ready_idle(c);

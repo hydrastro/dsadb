@@ -1620,9 +1620,11 @@ db_status_t db_enforce_references(db_t *db, size_t mark)
     db_status_t status;
     /* The rows the statement wrote are locked before its constraints
      * are checked, as PostgreSQL's row locks come before its foreign key
-     * triggers: a row another transaction holds waits first. */
-    if (db->parked && db->transaction && db->execute_depth <= 1) {
-        status = db_txn_conflicts(db, mark);
+     * triggers: a row another transaction holds waits first, and under a
+     * snapshot one a later commit wrote fails with 40001 first. */
+    if (db->transaction && db->execute_depth <= 1) {
+        status = db->parked ? db_txn_conflicts(db, mark) : DB_OK;
+        if (status == DB_OK && db->hidden) status = db_snapshot_conflicts(db, mark);
         if (status != DB_OK) return status;
     }
     ds_vec_init(&refs, sizeof(fk_ref_t), &db->context);

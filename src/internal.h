@@ -2274,6 +2274,9 @@ struct db {
      * transaction, hidden_rows their rows. */
     unsigned long commit_serial, snapshot;
     int snapshot_on, history_ready, hidden_rows_ready;
+    /* The open transaction's snapshot is taken by its first query (the
+     * database as of then, not its BEGIN), as PostgreSQL's is. */
+    int snapshot_pending;
     ds_vec_t snapshots, history;
     size_t hidden, history_rows;
     db_map_t hidden_rows;
@@ -3517,6 +3520,7 @@ void db_release_change(db_t *db, db_change_t *change, int keep_after);
 db_status_t db_copy_cell(db_t *db, const db_column_t *column,
                          const db_value_t *source, db_value_t *target);
 db_status_t db_control(db_stmt_t *stmt);
+db_status_t db_transaction_snapshot(db_t *db);
 /* Two-phase commit (twophase.c). */
 /* Parallel scans (parallel.c) and the fast filters' thread-safe part. */
 int db_fast_pure(db_program_t *p);

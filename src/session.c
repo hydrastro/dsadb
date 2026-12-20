@@ -21,6 +21,7 @@ struct db_session {
     unsigned long temp_id;          /* Its temporary tables' namespace: pg_temp_<temp_id>. */
     long pid;                       /* Its pid in pg_stat_activity and pg_locks (the server's). */
     int snapshot_on;                /* Its transaction's snapshot (REPEATABLE READ). */
+    int snapshot_pending;           /* Its first query takes it. */
     unsigned long snapshot;
     int isolation, txn_queried;     /* Its transaction's level, and whether a statement ran in it. */
     db_ssi_xact_t *ssi;             /* Its transaction's watch (SERIALIZABLE, ssi.c). */
@@ -136,11 +137,13 @@ static void save_transaction(db_t *db, db_session_t *s)
     s->doomed = db->doomed;
     s->txn_stamp = db->txn_stamp;
     s->snapshot_on = db->snapshot_on;
+    s->snapshot_pending = db->snapshot_pending;
     s->snapshot = db->snapshot;
     s->isolation = db->isolation;
     s->txn_queried = db->txn_queried;
     s->ssi = db->ssi;
     db->snapshot_on = 0;
+    db->snapshot_pending = 0;
     db->snapshot = 0;
     db->isolation = db->txn_queried = 0;
     db->ssi = NULL;
@@ -178,6 +181,7 @@ static void load_transaction(db_t *db, db_session_t *s)
     db->doomed = s->doomed;
     db->txn_stamp = s->txn_stamp;
     db->snapshot_on = s->snapshot_on;
+    db->snapshot_pending = s->snapshot_pending;
     db->snapshot = s->snapshot;
     db->isolation = s->isolation;
     db->txn_queried = s->txn_queried;

@@ -235,21 +235,29 @@ db_status_t db_finish_transaction(db_t *db)
  * (concurrency.c); READ COMMITTED parks while others run. */
 static db_status_t begin_isolation(db_t *db, int level)
 {
-    db_status_t status;
     db->isolation = level;
+    db->snapshot_pending = 0;
     if (db->writer) return DB_OK; /* One paged writer. Readers pin their own generations. */
     db->pinned = level >= 3 && !db_ssi_wanted(db);
-    if (level == 2 || (level >= 3 && !db->pinned)) {
-        status = db_snapshot_take(db);
-        if (status == DB_OK && level >= 3) status = db_ssi_begin(db, 0);
-        if (status != DB_OK) {
-            db_snapshot_end(db);
-            db->isolation = 0;
-            db->pinned = 0;
-            return status;
-        }
-    }
+    /* Its first query takes the snapshot (db_transaction_snapshot). */
+    db->snapshot_pending = level == 2 || (level >= 3 && !db->pinned);
     return DB_OK;
+}
+
+/* A REPEATABLE READ or SERIALIZABLE transaction's first query: its
+ * snapshot, as of now, and under SERIALIZABLE its watch (ssi.c). */
+db_status_t db_transaction_snapshot(db_t *db)
+{
+    db_status_t status;
+    if (!db->snapshot_pending) return DB_OK;
+    db->snapshot_pending = 0;
+    status = db_snapshot_take(db);
+    if (status == DB_OK && db->isolation >= 3) status = db_ssi_begin(db, 0);
+    if (status != DB_OK) {
+        db_snapshot_end(db);
+        db->snapshot_pending = 1;
+    }
+    return status;
 }
 
 /* A transaction that names no level: the next one's (SET TRANSACTION

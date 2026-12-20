@@ -86,6 +86,17 @@ def fixed(engine):
     r.q(c, "COMMIT")
     r.q(a, "COMMIT")
     check(r.q(a, "SELECT sum(v), count(*) FROM acct"), [(164, 10)], "after its end, the commits")
+    # The snapshot is the database as of the first query, not BEGIN
+    # (PostgreSQL's): a commit between them is seen, later ones are not.
+    for level in ("REPEATABLE READ", "SERIALIZABLE"):
+        r.q(a, "BEGIN ISOLATION LEVEL " + level)
+        r.q(a, "SET CONSTRAINTS ALL IMMEDIATE")
+        r.q(b, "UPDATE acct SET v = v + 1000 WHERE id = 9")
+        check(r.q(a, "SELECT v FROM acct WHERE id = 9"), [(1009,)], (level, "a commit before the first query"))
+        r.q(b, "UPDATE acct SET v = v - 1000 WHERE id = 9")
+        check(r.q(a, "SELECT v FROM acct WHERE id = 9"), [(1009,)], (level, "not one after it"))
+        r.q(a, "COMMIT")
+    check(r.q(a, "SELECT v FROM acct WHERE id = 9"), [(9,)], "after both")
     # First updater wins.
     r.q(a, "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     r.q(a, "SELECT v FROM acct WHERE id = 3")

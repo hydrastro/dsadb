@@ -725,7 +725,9 @@ void db_settings_end(db_t *db, int committed)
     db_ssi_end(db, committed);
     ds_vec_clear(&db->marks);
     db_advisory_end_transaction(db);
+    db_constraint_modes_end(db);
     db->isolation = 0;
+    db->snapshot_pending = 0;
     db->txn_queried = 0;
     if (!db->settings_changed) return;
     for (i = 0; i < DB_SETTING_COUNT; i++)

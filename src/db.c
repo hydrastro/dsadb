@@ -9300,6 +9300,19 @@ static void count_reads(db_stmt_t *stmt)
     }
 }
 
+/* A statement that reads the database as a query does, and so fixes a
+ * REPEATABLE READ or SERIALIZABLE transaction's snapshot. */
+static int takes_snapshot(const db_stmt_t *stmt)
+{
+    switch (stmt->kind) {
+    case ST_SELECT: case ST_INSERT: case ST_UPDATE: case ST_DELETE: case ST_MERGE: case ST_CALL:
+    case ST_DECLARE_CURSOR: case ST_OPEN_CURSOR: case ST_COPY_OUT: case ST_MDX:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Statements whose rows other sessions' parked transactions may hold. */
 static int writes_rows(const db_stmt_t *stmt)
 {
@@ -9486,6 +9499,12 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (db->transaction && db->doomed && !db->execute_depth) {
         status = doomed_statement(stmt);
         if (status != DB_DONE) return status;
+    }
+    /* REPEATABLE READ and SERIALIZABLE: the first query takes the
+     * transaction's snapshot; BEGIN, SET and the like do not. */
+    if (db->snapshot_pending && db->transaction && takes_snapshot(stmt)) {
+        status = db_transaction_snapshot(db);
+        if (status != DB_OK) return status;
     }
     if (db->parked && !db_txn_concurrent(stmt)) {
         db->lock_holder = db_txn_any_parked(db);

@@ -221,18 +221,23 @@ COMMIT;
 
 A REPEATABLE READ transaction runs beside the other sessions under
 snapshot isolation, PostgreSQL's REPEATABLE READ, so a long report or a
-consistent copy holds no writer. Its snapshot is the number of
-commits when it began; while snapshots are open, each commit's journal
-stays in a history with its undo, and when a transaction with a snapshot
-runs, the commits after its snapshot leave the tables (newest first, as a
-parked transaction's changes leave them) before its own changes return:
-it reads the database as of its snapshot, no row changed, none added or
-gone. When it yields they come back, in commit order. Its writes follow
+consistent copy holds no writer. Its snapshot is the number of commits
+when its first query ran (a SELECT, INSERT, UPDATE, DELETE, MERGE, CALL
+or cursor, not BEGIN, SET or SET CONSTRAINTS), as PostgreSQL's is: what
+committed between BEGIN and that query is in it. While snapshots are
+open, each commit's journal stays in a history with its undo, and when a
+transaction with a snapshot runs, the commits after its snapshot leave
+the tables (newest first, as a parked transaction's changes leave them)
+before its own changes return: it reads the database as of its snapshot,
+no row changed, none added or gone. When it yields they come back, in
+commit order. Its writes follow
 the first updater: updating or deleting a row a later commit wrote fails
 with 40001 (after waiting for its lock, too, when the holder commits);
 its COMMIT puts its changes onto the latest rows, each row still the
 version it replaced and each key still free, or fails with 40001 and
-rolls back. Foreign-key checks first find a parent in the transaction's
+rolls back. A statement's own writes meet later commits before its
+foreign keys are checked, so a row a later commit changed fails with
+40001 first, as PostgreSQL's row lock does. Foreign-key checks first find a parent in the transaction's
 view. A parent first inserted after the snapshot remains invisible. If a
 newer commit changed the visible parent, the check also compares its
 latest committed key. A deletion, replacement in another slot or key
