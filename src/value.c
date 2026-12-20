@@ -338,8 +338,9 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
 }
 
 /* A variadic operator's operands, on the stack from first: IN, BETWEEN,
- * COALESCE, NULLIF, GREATEST and LEAST read untyped strings as the type
- * of their first typed operand (the tested value, for IN and BETWEEN). */
+ * COALESCE, NULLIF, GREATEST, LEAST and the ARRAY and MULTISET
+ * constructors read untyped strings as the type of their first typed
+ * operand (the tested value, for IN and BETWEEN). */
 static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const db_instruction_t *ins,
                                    size_t first)
 {
@@ -400,7 +401,7 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     }
     if (ins->op != OP_IN && ins->op != OP_BETWEEN && ins->op != OP_BETWEEN_SYMMETRIC && ins->op != OP_COALESCE &&
         ins->op != OP_NULLIF && ins->op != OP_GREATEST && ins->op != OP_LEAST && ins->op != OP_ANY_VALUES &&
-        ins->op != OP_ALL_VALUES)
+        ins->op != OP_ALL_VALUES && ins->op != OP_ARRAY && ins->op != OP_MULTISET)
         return DB_OK;
     n = ins->index;
     anchor = DB_NULL;

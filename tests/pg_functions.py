@@ -9,7 +9,7 @@ jsonb's, so an object's keys are sorted and unique and its text is
 jsonb's, not json's); ARRAY_AGG
 (DISTINCT v); num_nulls and num_nonnulls; isfinite; scale, min_scale and
 trim_scale; pg_typeof's names; format() and its errors; quote_ident,
-quote_literal and quote_nullable.
+quote_literal and quote_nullable; ARRAY[1, '2'].
 
 Usage: pg_functions.py DSADB_CLI
 """
@@ -24,6 +24,9 @@ CASES = [
     ("SELECT array_agg(DISTINCT x) FROM fa", "array_agg", ["ARRAY[1, 2, NULL]"]),
     ("SELECT array_agg(DISTINCT s) FROM fa", "array_agg", ["ARRAY['p', 'q', 'r', NULL]"]),
     ("SELECT array_agg(DISTINCT x ORDER BY x DESC) FROM fa", "array_agg", ["ARRAY[NULL, 2, 1]"]),
+    # A quoted string beside typed elements takes their type, as PostgreSQL reads ARRAY[1, '2'].
+    ("SELECT ARRAY[1, '2', NULL], ARRAY[DATE '2024-01-01', '2024-02-01']", "array\tarray",
+     ["ARRAY[1, 2, NULL]\tARRAY[DATE '2024-01-01', DATE '2024-02-01']"]),
     ("SELECT x, array_agg(DISTINCT s) FROM fa GROUP BY x ORDER BY x", "x\tarray_agg",
      ["1\tARRAY['p']", "2\tARRAY['q']", "NULL\tARRAY['r', NULL]"]),
     ("SELECT num_nulls(x, s, 1), num_nonnulls(x, s) FROM fa ORDER BY 1, 2", "num_nulls\tnum_nonnulls",

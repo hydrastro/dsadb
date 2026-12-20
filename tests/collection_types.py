@@ -655,7 +655,10 @@ def rules(folder):
          [(["2024-01-02", None], [True, False], [b"\n"])])
     same("SELECT TYPEOF(ARRAY[1]), TYPEOF(MULTISET['a']), TYPEOF(ARRAY[])", [("array", "multiset", "array")])
     fails("SELECT ARRAY[ARRAY[1]]", "42804", "elements cannot be collections")
-    fails("SELECT ARRAY[1, 'a']", "42804", "different types")
+    fails("SELECT ARRAY[1, DATE '2024-01-02']", "42804", "different types")
+    # A quoted string beside typed elements reads as their type, as in PostgreSQL.
+    same("SELECT ARRAY[1, '2'], ARRAY['a', 'b']", [([1, 2], ["a", "b"])])
+    fails("SELECT ARRAY[1, 'a']", "22P02", "invalid input syntax")
     fails("SELECT ARRAY[1] < ARRAY[2]", "42804", "only for equality")
     fails("SELECT MULTISET[1] MULTISET UNION ARRAY[1]", "42804")
     fails("SELECT ARRAY[1] || MULTISET[1]", "42804")
