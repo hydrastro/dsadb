@@ -89,8 +89,8 @@ the kernel's reads and writes, one of each a transaction). With pgbench on
 two threads, select-only ran at 92,013 / 167,689 with 4 / 16 clients
 against PostgreSQL's 53,723 / 77,180, and simple update at 7,719 / 11,156
 against 9,694 / 8,628. pg_stat_statements costs nothing measurable.
-Serving connections on more than one core is on the
-[roadmap](roadmap.md).
+The sockets' reads and writes can go to [I/O threads](#io-threads);
+statements on more than one core are on the [roadmap](roadmap.md).
 
 Idle connections cost nothing per query. On Linux the server waits on one
 epoll set, and a round visits only the connections with something to do:
@@ -109,6 +109,42 @@ formats and the columns' types are those it was made for. A Bind with
 16 parameters or fewer allocates nothing for them, nor for the unnamed
 portal's name. Together these bring a prepared point query's server cost
 from 11,400 instructions to about 7,700.
+
+### I/O threads
+
+`--io-threads N` (or `auto`: one per core but one) starts N threads that
+share a round's socket reads and writes with the engine's thread. Once
+epoll names the ready connections, their reads are cut into slices, one
+for each thread and one for the engine's, and the engine waits for every
+slice before it runs the messages; after the round, the connections with
+replies are written the same way. Statements still run on the engine's
+thread alone, so transactions, locks and their order are as without I/O
+threads, and a connection is in one thread's hands at a time. A round
+shares its work only when `--io-min-ready` connections or more are ready
+(two per thread by default), so a lone client's latency stays as it was.
+A thread done with its slice looks for the next batch `--io-spin` times
+(10,000) before it sleeps, and the engine's thread looks as long for the
+slices' end; `--io-spin 0` puts them to sleep at once. A connection in a
+TLS handshake, or not yet recognized as CQL, is read by the engine's
+thread. `SHOW io_threads`, `SHOW io_min_ready` and `SHOW io_spin` give
+the values in use, and `DSADB_DEFAULT_IO_THREADS`,
+`DSADB_DEFAULT_IO_MIN_READY` and `DSADB_DEFAULT_IO_SPIN` set the defaults
+at build time.
+
+The threads pay where the kernel's socket work is what holds the
+engine's thread back and cores are free beside it: many connections
+active at once on a machine with cores to spare. Here, on two cores of
+which pgbench needs one, they cost throughput (select-only with 32
+clients ran at about 0.65 times the rate without them), so the default
+is none. `make bench-io-threads` runs pgbench against each setting and
+prints each one's rate beside the rate without I/O threads:
+
+    make bench-io-threads BENCH_ARGS="--threads 0,1,3,auto --clients 1,16,64,256 --seconds 20"
+
+`tests/io_threads.py` runs many connections at once, large results,
+NOTIFY and connections that leave mid-result with two I/O threads that
+take every round's work, and checks that the answers are those of a
+server without them.
 
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 

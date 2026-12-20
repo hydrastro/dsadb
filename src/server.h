@@ -75,6 +75,15 @@ typedef struct db_server_options {
     /* A member started with no primary known: a replica that waits for
      * one, or for an election. */
     int failover_standby;
+    /* I/O threads: the sockets' reads and writes of a round's ready
+     * connections shared among this many threads and the engine's own
+     * when io_min_ready connections or more are ready (0: default, two
+     * per thread). io_threads: 0 none, -1 one per core but one. A
+     * thread done with its slice looks for the next batch io_spin times
+     * before it sleeps, and the engine's thread for the slices' end. */
+    int io_threads;
+    int io_min_ready;
+    long io_spin;
 } db_server_options_t;
 /* db_serve's answer when another member took over: the server stopped,
  * and started again it follows the new primary (rewound if need be). */

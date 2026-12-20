@@ -33,6 +33,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #if defined(__linux__) && !defined(DSADB_NO_EPOLL)
 /* Linux: connections wait in one epoll set, so a round costs what the
@@ -63,6 +64,34 @@
 #define BUILD_ROWS 4096
 #define BUILD_ROWS_MIN 256
 #define BUILD_ROWS_MAX 262144
+/* The I/O threads' settings and how they look at what they share (the
+ * I/O threads section below). */
+#define IO_READ 1
+#define IO_WRITE 2
+#define IO_MAX_THREADS 64
+/* The defaults of --io-threads (-1: auto) and --io-min-ready (0: two per
+ * thread), at build time. */
+#ifndef DSADB_DEFAULT_IO_THREADS
+#define DSADB_DEFAULT_IO_THREADS 0
+#endif
+#ifndef DSADB_DEFAULT_IO_MIN_READY
+#define DSADB_DEFAULT_IO_MIN_READY 0
+#endif
+#ifndef DSADB_DEFAULT_IO_SPIN
+#define DSADB_DEFAULT_IO_SPIN 10000
+#endif
+/* With GCC's atomics (GCC, Clang), the threads look for a batch, and the
+ * engine's thread for their end, by spinning a while before they sleep;
+ * elsewhere, or with DSADB_NO_IO_SPIN, every look is under the lock. */
+#if defined(__GNUC__) && !defined(DSADB_NO_IO_SPIN)
+#define IO_ATOMICS 1
+#define IO_LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#define IO_STORE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+#else
+#define IO_ATOMICS 0
+#define IO_LOAD(x) (x)
+#define IO_STORE(x, v) ((x) = (v))
+#endif
 
 /* ---- buffers ---------------------------------------------------------- */
 
@@ -501,6 +530,7 @@ typedef struct client {
     int fd;
     int watched;                    /* What the epoll set waits for on it: 1 reading, 2 writing. */
     int listed;                     /* On the visit list. */
+    int io_ok;                      /* An I/O thread's read or write of it went well. */
     buffer_t in;
     size_t consumed;
     buffer_t out;
@@ -701,6 +731,17 @@ typedef struct server {
     client_t **visit_tail;
     int waiting;
     long swept_at;
+    /* I/O threads (io_threads): a round's reads, and its writes, shared
+     * among io_count threads and this one when io_min or more
+     * connections are ready; the batch they work on (io_serial), its
+     * jobs and the threads not done with it. */
+    struct io_thread *io;
+    int io_count, io_min, io_op, io_left, io_stop, io_ready, io_sleepers, io_waiting;
+    unsigned long io_serial;
+    pthread_mutex_t io_lock;
+    pthread_cond_t io_go, io_done;
+    client_t **io_jobs;
+    size_t io_capacity;
 } server_t;
 
 /* The rounds visit the connection: input or a reply came for it, a signal,
@@ -4688,6 +4729,14 @@ static const char *server_report(void *user, const char *name, size_t size)
     /* PostgreSQL's tools ask it first (pg_recvlogical, pg_basebackup):
      * the store's directory is made owner-only. */
     if (size == 19 && !strncmp(name, "data_directory_mode", 19)) return "0700";
+    if ((size == 10 && !strncmp(name, "io_threads", 10)) || (size == 12 && !strncmp(name, "io_min_ready", 12))) {
+        sprintf(s->report_text, "%d", size == 10 ? s->io_count : s->io_count ? s->io_min : 0);
+        return s->report_text;
+    }
+    if (size == 7 && !strncmp(name, "io_spin", 7)) {
+        sprintf(s->report_text, "%ld", IO_ATOMICS ? s->options.io_spin : 0L);
+        return s->report_text;
+    }
     which = server_setting_named(name, size);
     if (which < 0) return NULL;
     if (which == PRIMARY_CONNINFO) {
@@ -7247,6 +7296,189 @@ static int read_client(client_t *c)
     }
 }
 
+/* ---- I/O threads ------------------------------------------------------ */
+
+/* With io_threads, a round's reads (the connections epoll found ready)
+ * and its writes (the connections with replies) are shared among the I/O
+ * threads and this one, each a slice, when there are io_min or more;
+ * the engine waits for every slice before it goes on, so that a
+ * connection is in one thread's hands at a time and the engine's state
+ * in this one's only. A thread touches only its connections' buffers and
+ * sockets (and their TLS sessions); a connection in a TLS handshake or
+ * speaking CQL is read here. */
+
+typedef struct io_thread {
+    pthread_t thread;
+    server_t *server;
+    client_t **jobs;
+    size_t count;
+} io_thread_t;
+
+static void io_job(client_t *c, int op)
+{
+    c->io_ok = op == IO_READ ? read_client(c) : flush_client(c);
+}
+
+static void *io_main(void *argument)
+{
+    io_thread_t *t;
+    server_t *s;
+    unsigned long seen;
+    t = (io_thread_t *)argument;
+    s = t->server;
+    seen = 0;
+    for (;;) {
+        client_t **jobs;
+        size_t count, i;
+        int op, last;
+#if IO_ATOMICS
+        long spin;
+        for (spin = s->options.io_spin; spin > 0 && IO_LOAD(s->io_serial) == seen && !IO_LOAD(s->io_stop); spin--)
+            continue;
+#endif
+        pthread_mutex_lock(&s->io_lock);
+        while (IO_LOAD(s->io_serial) == seen && !IO_LOAD(s->io_stop)) {
+            s->io_sleepers++;
+            pthread_cond_wait(&s->io_go, &s->io_lock);
+            s->io_sleepers--;
+        }
+        if (IO_LOAD(s->io_stop)) {
+            pthread_mutex_unlock(&s->io_lock);
+            return NULL;
+        }
+        seen = IO_LOAD(s->io_serial);
+        op = s->io_op;
+        jobs = t->jobs;
+        count = t->count;
+        pthread_mutex_unlock(&s->io_lock);
+        for (i = 0; i < count; i++) io_job(jobs[i], op);
+        /* The last one done wakes the engine's thread if it sleeps. */
+#if IO_ATOMICS
+        last = __atomic_sub_fetch(&s->io_left, 1, __ATOMIC_ACQ_REL) == 0;
+        if (last) {
+            pthread_mutex_lock(&s->io_lock);
+            if (s->io_waiting) pthread_cond_signal(&s->io_done);
+            pthread_mutex_unlock(&s->io_lock);
+        }
+#else
+        pthread_mutex_lock(&s->io_lock);
+        last = --s->io_left == 0;
+        if (last && s->io_waiting) pthread_cond_signal(&s->io_done);
+        pthread_mutex_unlock(&s->io_lock);
+#endif
+    }
+}
+
+/* The jobs, read or written: below io_min here alone; else this thread
+ * takes the first slice and the I/O threads the others, and it returns
+ * once all are done. */
+static void io_run(server_t *s, client_t **jobs, size_t count, int op)
+{
+    size_t share, at, i;
+    if (!s->io_count || count < (size_t)s->io_min) {
+        for (i = 0; i < count; i++) io_job(jobs[i], op);
+        return;
+    }
+    share = (count + (size_t)s->io_count) / ((size_t)s->io_count + 1);
+    pthread_mutex_lock(&s->io_lock);
+    for (i = 0, at = share; i < (size_t)s->io_count; i++) {
+        s->io[i].jobs = jobs + at;
+        s->io[i].count = count - at < share ? count - at : share;
+        at += s->io[i].count;
+    }
+    s->io_op = op;
+    IO_STORE(s->io_left, s->io_count);
+    IO_STORE(s->io_serial, s->io_serial + 1);
+    if (s->io_sleepers) pthread_cond_broadcast(&s->io_go);
+    pthread_mutex_unlock(&s->io_lock);
+    for (i = 0; i < share && i < count; i++) io_job(jobs[i], op);
+#if IO_ATOMICS
+    {
+        long spin;
+        for (spin = s->options.io_spin; spin > 0 && IO_LOAD(s->io_left); spin--) continue;
+    }
+    if (!IO_LOAD(s->io_left)) return;
+#endif
+    pthread_mutex_lock(&s->io_lock);
+    s->io_waiting = 1;
+    while (IO_LOAD(s->io_left)) pthread_cond_wait(&s->io_done, &s->io_lock);
+    s->io_waiting = 0;
+    pthread_mutex_unlock(&s->io_lock);
+}
+
+/* Room for n jobs; 0 without the memory (the caller works alone). */
+static int io_room(server_t *s, size_t n)
+{
+    client_t **grown;
+    if (n <= s->io_capacity) return 1;
+    grown = (client_t **)realloc(s->io_jobs, n * 2 * sizeof(*grown));
+    if (!grown) return 0;
+    s->io_jobs = grown;
+    s->io_capacity = n * 2;
+    return 1;
+}
+
+/* A connection an I/O thread may read or write: no TLS handshake on the
+ * way, no CQL protocol still to recognize. */
+static int io_shared(const server_t *s, const client_t *c)
+{
+    return s->io_count && !c->tls_start && !c->tls_handshake && !(c->cql && !c->cql_sniffed);
+}
+
+/* The threads, as many as io_threads asks (one per core but one for -1)
+ * and can be started; they block the signals, which this thread takes. */
+static void io_start(server_t *s)
+{
+    long want;
+    int i;
+    sigset_t all, before;
+    want = s->options.io_threads;
+#ifdef _SC_NPROCESSORS_ONLN
+    if (want < 0) want = sysconf(_SC_NPROCESSORS_ONLN) - 1;
+#endif
+    if (want > IO_MAX_THREADS) want = IO_MAX_THREADS;
+    if (want <= 0) return;
+    s->io = (io_thread_t *)calloc((size_t)want, sizeof(*s->io));
+    if (!s->io) return;
+    if (pthread_mutex_init(&s->io_lock, NULL) != 0) {
+        free(s->io);
+        s->io = NULL;
+        return;
+    }
+    (void)pthread_cond_init(&s->io_go, NULL);
+    (void)pthread_cond_init(&s->io_done, NULL);
+    s->io_ready = 1;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, &before);
+    for (i = 0; i < want; i++) {
+        s->io[i].server = s;
+        if (pthread_create(&s->io[i].thread, NULL, io_main, &s->io[i]) != 0) break;
+        s->io_count++;
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &before, NULL);
+    s->io_min = s->options.io_min_ready > 0 ? s->options.io_min_ready : 2 * (s->io_count + 1);
+    if (s->io_count < want)
+        fprintf(stderr, "dsadb: %d I/O threads of %ld started\n", s->io_count, want);
+}
+
+static void io_end(server_t *s)
+{
+    int i;
+    if (!s->io_ready) return;
+    pthread_mutex_lock(&s->io_lock);
+    IO_STORE(s->io_stop, 1);
+    pthread_cond_broadcast(&s->io_go);
+    pthread_mutex_unlock(&s->io_lock);
+    for (i = 0; i < s->io_count; i++) (void)pthread_join(s->io[i].thread, NULL);
+    pthread_cond_destroy(&s->io_go);
+    pthread_cond_destroy(&s->io_done);
+    pthread_mutex_destroy(&s->io_lock);
+    free(s->io);
+    s->io = NULL;
+    s->io_count = 0;
+    s->io_ready = 0;
+}
+
 void db_server_options_init(db_server_options_t *options)
 {
     memset(options, 0, sizeof(*options));
@@ -7263,6 +7495,9 @@ void db_server_options_init(db_server_options_t *options)
     options->sender_timeout_ms = 60000;
     options->receiver_timeout_ms = 60000;
     options->failover_timeout_ms = 3000;
+    options->io_threads = DSADB_DEFAULT_IO_THREADS;
+    options->io_min_ready = DSADB_DEFAULT_IO_MIN_READY;
+    options->io_spin = DSADB_DEFAULT_IO_SPIN;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -7519,6 +7754,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
     }
 #endif
+    io_start(&server);
     while (!stopping) {
         client_t *c, **at;
         size_t n;
@@ -7646,16 +7882,27 @@ int db_serve(db_t *db, const db_server_options_t *options)
          * that keep something to do go on the next one. */
         closing = 0;
         {
-            client_t *next;
-            next = server.visit;
+            client_t *list;
+            size_t writes;
+            list = server.visit;
             server.visit = NULL;
             server.visit_tail = &server.visit;
-            while ((c = next) != NULL) {
-                next = c->visit_next;
-                c->listed = 0;
+            /* Released, then written: by the I/O threads too when there
+             * are enough. */
+            writes = 0;
+            for (c = list; c; c = c->visit_next) {
                 if (!sync_holds(&server, c)) release_held(c);
                 if (c->out.failed || c->in.failed) c->closing = 2;
-                if (c->out.used && !flush_client(c)) c->closing = 2;
+                c->io_ok = 1;
+                if (!c->out.used) continue;
+                if (io_shared(&server, c) && io_room(&server, writes + 1)) server.io_jobs[writes++] = c;
+                else c->io_ok = flush_client(c);
+            }
+            io_run(&server, server.io_jobs, writes, IO_WRITE);
+            while ((c = list) != NULL) {
+                list = c->visit_next;
+                c->listed = 0;
+                if (!c->io_ok) c->closing = 2;
                 closing |= c->closing;
 #ifdef SERVER_EPOLL
                 if (server.epfd >= 0 && c->closing != 2) {
@@ -7835,7 +8082,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
              * set. A ready listener accepts; a ready connection reads or
              * writes, and the next round visits it. */
             struct epoll_event events[256];
-            int got, e;
+            int got, e, reads;
             if (n) {
                 fds[n].fd = server.epfd;
                 fds[n].events = POLLIN;
@@ -7846,6 +8093,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 got = epoll_wait(server.epfd, events, 256, pending ? 0 : wait_ms);
                 if (got < 0 && errno != EINTR) break;
             }
+            reads = 0;
             for (e = 0; e < got; e++) {
                 for (k = 0; k < server.listener_count && events[e].data.ptr != (void *)&server.listeners[k]; k++)
                     continue;
@@ -7854,12 +8102,19 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     continue;
                 }
                 c = (client_t *)events[e].data.ptr;
+                if ((events[e].events & EPOLLOUT) && !flush_client(c)) c->closing = 2;
                 if (events[e].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
                     if (c->cql && !c->cql_sniffed) cql_sniff(&server, c);
-                    if (!read_client(c)) c->closing = c->out.used ? 1 : 2;
+                    if (io_shared(&server, c) && io_room(&server, (size_t)reads + 1)) server.io_jobs[reads++] = c;
+                    else if (!read_client(c)) c->closing = c->out.used ? 1 : 2;
                 }
-                if ((events[e].events & EPOLLOUT) && !flush_client(c)) c->closing = 2;
                 visit_client(&server, c);
+            }
+            /* The ready connections read, by the I/O threads too. */
+            io_run(&server, server.io_jobs, (size_t)reads, IO_READ);
+            for (e = 0; e < reads; e++) {
+                c = server.io_jobs[e];
+                if (!c->io_ok) c->closing = c->out.used ? 1 : 2;
             }
             continue;
         }
@@ -7876,12 +8131,14 @@ int db_serve(db_t *db, const db_server_options_t *options)
         for (k = 0; k < server.listener_count; k++)
             if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k], server.listener_local[k]);
     }
+    io_end(&server);
     while (server.clients) {
         client_t *c;
         c = server.clients;
         server.clients = c->next;
         free_client(&server, c);
     }
+    free(server.io_jobs);
     while (server.subscribers) {
         subscriber_t *w;
         w = server.subscribers;

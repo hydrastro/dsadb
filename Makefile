@@ -284,6 +284,11 @@ bench-window-skew: $(PYTHON_MODULE)
 bench-window-clients: $(BUILD_DIR)/dsadb
 	$(PYTHON) -B bench/window_clients.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+# The server's I/O threads against none, with pgbench (bench/io_threads.py).
+.PHONY: bench-io-threads
+bench-io-threads: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/io_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
 test-hybrid-indexes: $(PYTHON_MODULE)
 	$(PYTHON) -B bench/window_skew.py --module $(abspath $(PYTHON_MODULE)) --rows 2048 --check
 
@@ -428,6 +433,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/two_hop_random.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/settings.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/io_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/standby_log.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/online_index.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))

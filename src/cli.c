@@ -738,6 +738,10 @@ static void usage(FILE *out)
         "  --auth METHOD --auth-local METHOD    trust, password, md5, scram-sha-256\n",
         "  --tls-cert FILE --tls-key FILE [--require-tls]\n",
         "  --idle-transaction-timeout MS  --max-prepared-transactions N  --no-shapes  --verbose\n",
+        "  --io-threads N|auto  sockets read and written on N threads beside the engine's\n",
+        "                    (auto: one per core but one; 0, the default: none)\n",
+        "  --io-min-ready N  ready connections a round shares with them at the least (2 per thread)\n",
+        "  --io-spin N       times a thread looks for work before it sleeps (10000; 0: sleeps at once)\n",
         "\nReplication and recovery:\n",
         "  --serve --archive DIR [--wal-keep-size BYTES] [--wal-sender-timeout MS]\n",
         "          [--synchronous-standby-names NAMES]\n",
@@ -962,6 +966,20 @@ int main(int argc, char **argv)
             size_t count;
             if (!parse_bytes(argv[++i], &count) || count == 0 || count > 100000) goto usage;
             serve.max_connections = (int)count;
+        } else if (!strcmp(argv[i], "--io-threads")) {
+            size_t count;
+            if (!strcmp(argv[i + 1], "auto")) serve.io_threads = -1;
+            else if (!parse_bytes(argv[i + 1], &count) || count > 64) goto usage;
+            else serve.io_threads = (int)count;
+            i++;
+        } else if (!strcmp(argv[i], "--io-min-ready")) {
+            size_t count;
+            if (!parse_bytes(argv[++i], &count) || count > 100000) goto usage;
+            serve.io_min_ready = (int)count;
+        } else if (!strcmp(argv[i], "--io-spin")) {
+            size_t count;
+            if (!parse_bytes(argv[++i], &count) || count > 1000000000UL) goto usage;
+            serve.io_spin = (long)count;
         } else if (!strcmp(argv[i], "--idle-transaction-timeout")) {
             size_t ms;
             if (!parse_bytes(argv[++i], &ms)) goto usage;
