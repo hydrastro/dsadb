@@ -2995,6 +2995,8 @@ static void sql_json_serialize(parser_t *p, db_expr_t *expr)
     expect(p, TK_RPAREN);
 }
 
+static int named_argument(const parser_t *p);
+
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
     static const struct { const char *name; db_op_t op; size_t lo, hi; } funcs[] = {
@@ -3019,6 +3021,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
         { "date_bin", OP_DATE_BIN, 3, 3 }, { "time_bucket", OP_TIME_BUCKET, 2, 3 },
+        { "justify_hours", OP_JUSTIFY_HOURS, 1, 1 }, { "justify_days", OP_JUSTIFY_DAYS, 1, 1 },
+        { "justify_interval", OP_JUSTIFY_INTERVAL, 1, 1 },
         { "year", OP_YEAR, 1, 1 }, { "month", OP_MONTH, 1, 1 }, { "day", OP_DAY, 1, 1 },
         { "quarter", OP_QUARTER, 1, 1 }, { "dayofyear", OP_DOY, 1, 1 },
         { "hour", OP_HOUR, 1, 1 }, { "minute", OP_MINUTE, 1, 1 }, { "second", OP_SECOND, 1, 1 },
@@ -3149,6 +3153,78 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     }
     if (compat_call(p, expr)) return 1;
     if (foreign_call(p, expr)) return 1;
+    if (!strcmp(expr->name, "make_interval")) {
+        /* PostgreSQL's make_interval(years, months, weeks, days, hours,
+         * mins, secs), by position or by name (name => value); zero for
+         * those left out. */
+        static const char *const names[] = {"years", "months", "weeks", "days", "hours", "mins", "secs"};
+        db_expr_t *given[7];
+        size_t at, k;
+        int named;
+        memset(given, 0, sizeof(given));
+        named = 0;
+        advance(p);
+        for (k = 0; p->status == DB_OK && p->token != TK_RPAREN; k++) {
+            if (named_argument(p)) {
+                char *name;
+                name = identifier(p);
+                if (!name) return 1;
+                for (at = 0; at < 7 && strcmp(names[at], name); at++) {}
+                if (at == 7) { parse_fail(p, DB_NOT_FOUND, "make_interval has no argument of that name"); return 1; }
+                expect(p, TK_EQ);
+                expect(p, TK_GT);
+                named = 1;
+            } else if (named) {
+                parse_fail(p, DB_SYNTAX, "a positional argument follows a named one"); return 1;
+            } else at = k;
+            if (at >= 7) { parse_fail(p, DB_SYNTAX, "make_interval takes at most seven arguments"); return 1; }
+            if (given[at]) { parse_fail(p, DB_SYNTAX, "an argument is given twice"); return 1; }
+            given[at] = expression(p, 0);
+            if (!given[at]) return 1;
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+        expect(p, TK_RPAREN);
+        expr->op = OP_MAKE_INTERVAL;
+        tail = NULL;
+        for (k = 0; k < 7 && p->status == DB_OK; k++) {
+            if (!given[k]) {
+                given[k] = node(p, OP_LITERAL, expr->offset);
+                if (!given[k]) return 1;
+                db_value_clear(&given[k]->value);
+                given[k]->value.type = DB_INTEGER;
+            }
+            add_arg(expr, &tail, given[k]);
+        }
+        return 1;
+    }
+    if (!strcmp(expr->name, "age")) {
+        /* PostgreSQL's age(a, b), and age(x): from the current date's midnight. */
+        db_expr_t *first, *second;
+        advance(p);
+        first = expression(p, 0);
+        if (!first) return 1;
+        second = NULL;
+        if (p->token == TK_COMMA) {
+            advance(p);
+            second = expression(p, 0);
+            if (!second) return 1;
+        }
+        expect(p, TK_RPAREN);
+        if (!second) {
+            second = first;
+            first = node(p, OP_CLOCK, expr->offset);
+            if (!first) return 1;
+            db_value_clear(&first->value);
+            first->value.type = DB_DATE;
+            p->stmt->uses_clock = 1;
+        }
+        expr->op = OP_AGE;
+        tail = NULL;
+        add_arg(expr, &tail, first);
+        add_arg(expr, &tail, second);
+        return 1;
+    }
     if (!strcmp(expr->name,"timestampadd") || !strcmp(expr->name,"timestampdiff")) {
         db_time_unit_t unit;
         expr->op = !strcmp(expr->name,"timestampadd") ? OP_TIMESTAMPADD : OP_TIMESTAMPDIFF;

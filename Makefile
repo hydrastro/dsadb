@@ -442,6 +442,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/result_names.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/bitwise.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pg_functions.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/pg_intervals.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pg_regex.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/shell.py $(abspath $(BUILD_DIR)/dsadb)
 

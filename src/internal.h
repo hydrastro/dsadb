@@ -865,6 +865,11 @@ typedef enum db_op {
     /* PostgreSQL's DATE_BIN (stride, source, origin) and TimescaleDB's
      * TIME_BUCKET (width, source[, origin or offset]). */
     OP_DATE_BIN, OP_TIME_BUCKET,
+    /* PostgreSQL's interval functions: justify_hours, justify_days,
+     * justify_interval, age (two datetimes; the parser gives age(x) the
+     * current date first) and make_interval (years, months, weeks, days,
+     * hours, mins, secs; the parser fills in zeros). */
+    OP_JUSTIFY_HOURS, OP_JUSTIFY_DAYS, OP_JUSTIFY_INTERVAL, OP_AGE, OP_MAKE_INTERVAL,
     OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or

@@ -398,6 +398,26 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
                                 db_spatial_argument(ins->op, k));
         return DB_OK;
     }
+    if (ins->op == OP_JUSTIFY_HOURS || ins->op == OP_JUSTIFY_DAYS || ins->op == OP_JUSTIFY_INTERVAL ||
+        ins->op == OP_AGE) {
+        /* PostgreSQL's interval functions: an untyped string is an
+         * interval, or (age's) a timestamptz; a parameter wants one. */
+        for (k = 0; k < ins->index; k++) {
+            size_t root;
+            int wanted;
+            wanted = ins->op == OP_AGE ? DB_TIMESTAMP_TZ : DB_INTERVAL;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            root = stmt->stack[first + k].u.basic.text.size;
+            if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, wanted);
+            else if (type == DB_TEXT && untyped_at(program, root)) {
+                int slot;
+                status = coerce_at(stmt, program, root, wanted, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
+        return DB_OK;
+    }
     if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
         /* CASE's results: an untyped string beside an array result reads
          * as PostgreSQL's array text ('{}'), as the result's type. */

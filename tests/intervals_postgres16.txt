@@ -1,0 +1,805 @@
+# PostgreSQL 16's answers for tests/pg_intervals.py: a query of one row, a tab, then ok and each
+# column's text (\N for NULL) tab-separated, or the SQLSTATE it fails with. Session: TimeZone
+# Europe/Rome. Hand-written cases, then seeded random ones (datetimes past year 9999 left out).
+SELECT interval '1 month 15 days'::text	ok	1 mon 15 days
+SELECT interval '-3 04:05:06'::text	ok	-3 days +04:05:06
+SELECT interval '1 year 2 months 3 days 4 hours 5 minutes 6.5 seconds'::text	ok	1 year 2 mons 3 days 04:05:06.5
+SELECT interval 'P1Y2M3DT4H5M6S'::text	ok	1 year 2 mons 3 days 04:05:06
+SELECT interval '1.5 years'::text	ok	1 year 6 mons
+SELECT interval '2 weeks ago'::text	ok	-14 days
+SELECT (interval '24' hour)::text	ok	24:00:00
+SELECT (interval '1-2' year to month)::text	ok	1 year 2 mons
+SELECT (interval '1 month' = interval '30 days')::text	ok	true
+SELECT (interval '1 day' < interval '25 hours')::text	ok	true
+SELECT ('1 day'::interval + '2 hours'::interval)::text	ok	1 day 02:00:00
+SELECT (timestamp '2024-01-31' + interval '1 month 1 day')::text	ok	2024-03-01 00:00:00
+SELECT (date '2024-01-31' + interval '1 month')::text	ok	2024-02-29 00:00:00
+SELECT (interval '1 month' / 2)::text	ok	15 days
+SELECT extract(epoch from interval '1 month 15 days 02:00')::text	ok	3895200.000000
+SELECT (timestamp '2024-03-01 10:00' - timestamp '2024-01-01 09:30')::text	ok	60 days 00:30:00
+SELECT (interval '1 day 02:03:04.5' * 2.5)::text	ok	2 days 17:07:41.25
+SELECT (- interval '1 year 2 mons 3 days 04:05:06')::text	ok	-1 years -2 mons -3 days -04:05:06
+SELECT (interval '1 mon' * 0.3)::text	ok	9 days
+SELECT extract(year from interval '13 months')::text, extract(month from interval '13 months')::text, extract(day from interval '40 days')::text	ok	1	1	40
+SELECT extract(hour from interval '27 hours')::text, extract(minute from interval '61 minutes')::text, extract(second from interval '61.25 seconds')::text	ok	27	1	1.250000
+SELECT pg_typeof(interval '1 day')::text	ok	interval
+SELECT (interval '1 day' - interval '25 hours')::text	ok	1 day -25:00:00
+SELECT (time '10:00' + interval '3 hours')::text	ok	13:00:00
+SELECT (interval '@ 1 day 2 hours ago')::text	ok	-1 days -02:00:00
+SELECT (interval '1:2:3')::text, (interval '1:2')::text, (interval '1.5')::text	ok	01:02:03	01:02:00	00:00:01.5
+SELECT (interval '-1 day +2 hours')::text	ok	-1 days +02:00:00
+SELECT (interval '1 week 2 days')::text	ok	9 days
+SELECT (interval '100 years')::text, (interval '1 century')::text, (interval '1 millennium 2 decades')::text	ok	100 years	100 years	1020 years
+SELECT (interval 'P0.5Y')::text, (interval 'PT1.5S')::text, (interval 'P1W')::text	ok	6 mons	00:00:01.5	7 days
+SELECT (interval '5 minutes 30 seconds' / 3)::text	ok	00:01:50
+SELECT (interval '1 day 1 day')::text	22007
+SELECT (interval '1 2')::text	22007
+SELECT (interval '02:00 3 hours')::text	22007
+SELECT (interval '1.5 seconds 500 milliseconds')::text	22007
+SELECT (interval '1 second 500 milliseconds')::text	ok	00:00:01.5
+SELECT (interval 'day')::text	22007
+SELECT (interval '')::text	22007
+SELECT (interval 'ago')::text	22007
+SELECT (interval '1 ago day')::text	22007
+SELECT (interval '3000000000 seconds')::text	ok	833333:20:00
+SELECT (interval '2147483648 days')::text	22015
+SELECT (interval '178956971 years')::text	22008
+SELECT (interval '2562047788 hours')::text	ok	2562047788:00:00
+SELECT (interval '-1-2')::text	ok	-1 years -2 mons
+SELECT (interval '1-13')::text	22015
+SELECT (interval '1 -2:03:04')::text	ok	1 day -02:03:04
+SELECT (interval '12:60')::text	22015
+SELECT (interval '12:59:60')::text	ok	13:00:00
+SELECT (interval '0.0000005 seconds')::text, (interval '0.0000015 seconds')::text	ok	00:00:00	00:00:00.000001
+SELECT (interval 'P0001-02-03T04:05:06')::text, (interval 'P00010203T040506')::text	ok	1 year 2 mons 3 days 04:05:06	1 year 2 mons 3 days 04:05:06
+SELECT (interval 'PT')::text	ok	00:00:00
+SELECT (interval '1d 2h 3m 4s')::text	ok	1 day 02:03:04
+SELECT (interval '5 mins 3 secs 2 msecs 1 usec')::text	ok	00:05:03.002001
+SELECT (interval '62:03.5')::text	22015
+SELECT (interval '1e3 seconds')::text, (interval 'PT1e3S')::text	22007
+SELECT (interval '01:00 1.5 days')::text, (interval '1.5 days 01:00')::text	ok	1 day 01:00:00	1 day 13:00:00
+SELECT (interval '1 day' / 0)::text	22012
+SELECT (interval '1 hour' * 1e10)::text	22008
+SELECT (timestamp '2024-02-29' + interval '1 year')::text	ok	2025-02-28 00:00:00
+SELECT (timestamp '2024-03-31' - interval '1 month')::text	ok	2024-02-29 00:00:00
+SELECT (date '2024-01-01' + interval '36 hours')::text	ok	2024-01-02 12:00:00
+SELECT (time '01:00' - interval '2 hours')::text	ok	23:00:00
+SELECT (timestamp '2024-01-01 00:00:00.5' - timestamp '2024-01-01 00:00:01')::text	ok	-00:00:00.5
+SELECT (interval '1 mon' > interval '29 days')::text, (interval '1 mon' >= interval '720 hours')::text	ok	true	true
+SELECT justify_hours(interval '27 hours')::text, justify_days(interval '35 days')::text	ok	1 day 03:00:00	1 mon 5 days
+SELECT justify_interval(interval '1 mon -1 hour')::text, justify_interval(interval '-1 mon 1 hour')::text	ok	29 days 23:00:00	-29 days -23:00:00
+SELECT justify_hours('27 hours')::text	ok	1 day 03:00:00
+SELECT make_interval(1,2,0,3,4,5,6.5)::text	ok	1 year 2 mons 3 days 04:05:06.5
+SELECT make_interval(days => 10)::text, make_interval(secs => 1.5)::text, make_interval()::text	ok	10 days	00:00:01.5	00:00:00
+SELECT age(timestamp '2001-04-10', timestamp '1957-06-13')::text	ok	43 years 9 mons 27 days
+SELECT age(timestamp '1957-06-13', timestamp '2001-04-10')::text	ok	-43 years -9 mons -27 days
+SELECT age(timestamp '2024-03-01', timestamp '2024-01-31 12:00')::text	ok	1 mon 12:00:00
+SELECT age(date '2024-03-01', date '2023-12-31')::text	ok	2 mons 1 day
+SELECT age('2001-04-10', '1957-06-13')::text	ok	43 years 9 mons 27 days
+SELECT age(timestamptz '2024-03-31 10:00+00', timestamptz '2024-01-15 12:00+00')::text	ok	2 mons 15 days 23:00:00
+SELECT (timestamp '2024-01-02' - '2024-01-01')::text	ok	1 day
+SELECT (time '10:00' + '1 hour')::text, (interval '1 day' + '1 hour')::text, (interval '1 day' * '2')::text	ok	11:00:00	1 day 01:00:00	2 days
+SELECT ('1 day' + timestamp '2024-01-01')::text	ok	2024-01-02 00:00:00
+SELECT (interval(3) '1.23456 seconds')::text, ('1.23456 seconds'::interval(2))::text	ok	00:00:01.235	00:00:01.23
+SELECT ('1 year 2 months 3 days 04:05:06'::interval year)::text, ('1 year 2 months 3 days 04:05:06'::interval month)::text	ok	1 year	1 year 2 mons
+SELECT ('1 year 2 months 3 days 04:05:06'::interval day)::text, ('1 year 2 months 3 days 04:05:06'::interval hour)::text	ok	1 year 2 mons 3 days	1 year 2 mons 3 days 04:00:00
+SELECT ('1 year 2 months 3 days 04:05:06.789'::interval minute)::text, ('1 year 2 months 3 days 04:05:06.789'::interval second(1))::text	ok	1 year 2 mons 3 days 04:05:00	1 year 2 mons 3 days 04:05:06.8
+SELECT ('1 year 2 months 3 days 04:05:06.789'::interval day to second(0))::text	ok	1 year 2 mons 3 days 04:05:07
+SELECT ('5'::interval hour)::text, ('5'::interval minute)::text, ('5'::interval year)::text, ('5'::interval day)::text	ok	05:00:00	00:05:00	5 years	5 days
+SELECT ('1:30'::interval minute to second)::text, (interval '1.5' hour)::text	ok	00:01:30	01:00:00
+SELECT (timestamptz '2024-03-30 12:00+00' + interval '1 day')::text, (timestamptz '2024-03-30 12:00+00' + interval '24 hours')::text	ok	2024-03-31 13:00:00+02	2024-03-31 14:00:00+02
+SELECT (timestamptz '2024-10-26 12:00+00' + interval '1 day')::text, (timestamptz '2024-10-26 12:00+00' + interval '1 mon')::text	ok	2024-10-27 14:00:00+01	2024-11-26 14:00:00+01
+SELECT (timestamptz '2024-03-31 01:30+00' - interval '1 day')::text	ok	2024-03-30 03:30:00+01
+SELECT (timestamptz '2024-03-31 12:00+02' - timestamptz '2024-03-30 12:00+01')::text	ok	23:00:00
+SELECT ARRAY[interval '1 day', interval '2 hours']::text	ok	{"1 day",02:00:00}
+SELECT (ARRAY[interval '1 day', interval '2 hours'])[2]::text	ok	02:00:00
+SELECT to_json(interval '1 day 02:00')::text, to_jsonb(interval '3 mons')::text	ok	"1 day 02:00:00"	"3 mons"
+SELECT format('%s', interval '1 day'), concat(interval '1 day', 'x'), interval '1 day' || 'x'	ok	1 day	1 dayx	1 dayx
+SELECT (interval '1 day')::time::text, (interval '27:30')::time::text	ok	00:00:00	03:30:00
+SELECT (interval '1 hour' * 1.5 = interval '90 minutes')::text	ok	true
+SELECT (SELECT max(x) FROM (VALUES (interval '1 mon'), (interval '30 days'), (interval '29 days')) v(x))::text	ok	30 days
+SELECT (SELECT string_agg(x::text, ',' ORDER BY x) FROM (VALUES (interval '1 mon'), (interval '29 days'), (interval '1 day'), (interval '-1 year')) v(x))	ok	-1 years,1 day,29 days,1 mon
+SELECT (SELECT count(*) FROM (SELECT DISTINCT x FROM (VALUES (interval '1 mon'), (interval '30 days'), (interval '720 hours')) v(x)) d)::text	ok	1
+SELECT (SELECT sum(x)::text || ' / ' || avg(x)::text FROM (VALUES (interval '1 mon 2 days'), (interval '-3 days 04:00'), (interval '1 year 00:00:00.5')) v(x))	ok	1 year 1 mon -1 days +04:00:00.5 / 4 mons 10 days -06:39:59.833333
+SELECT (SELECT avg(x)::text FROM (VALUES (interval '1 mon'), (interval '1 day'), (interval '1 second')) v(x))	ok	10 days 08:00:00.333333
+SELECT (interval '-178956970 years -8 mons -2147483648 days -2562047788:00:54.775807')::text	ok	-178956970 years -8 mons -2147483648 days -2562047788:00:54.775807
+SELECT (interval '-178956970 years -8 mons -2147483648 days -2562047788:00:54.775808')::text	22007
+SELECT (interval '178956970 years 7 mons 2147483647 days 2562047788:00:54.775807' + interval '1 microsecond')::text	22008
+SELECT (interval '178956970 years 7 mons' + interval '1 mon')::text	22008
+SELECT (interval '24203 min 23:09:51 12 century 29 mon' * -3)::text	22007
+SELECT (interval '100:41:35 29 ms 3 week -24 year' / 1e3)::text	22007
+SELECT (interval '0 seconds 01:00:51 7 min')::text	22007
+SELECT (interval '12 years -7.09546 week +12:00:23')::text	ok	12 years -49 days -04:01:51.208
+SELECT (interval '24.6791 minutes -634:16:45.9748 2.0146 m ago' - interval '100:21:44 60 years ago')::text	22007
+SELECT (interval '01:28:47.255171 0 years 2 month' / 1e3)::text	ok	01:26:29.327255
+SELECT age(timestamp '2024-08-15 17:05:33', timestamp '1999-05-20 02:30:01')::text	ok	25 years 2 mons 26 days 14:35:32
+SELECT (interval '-0 s 59 hour -30 ms 61.322750 min')::text	ok	60:01:19.335
+SELECT (interval '50141 millennium -2 d 60 secs ago')::text	ok	-50141000 years +2 days -00:01:00
+SELECT (interval 'P4MT17H' * -3)::text	ok	-1 years -51:00:00
+SELECT (interval '1.58889 m 01:26')::text	22007
+SELECT (timestamp '2025-10-21 16:50:52' - interval '3.1485405 mins 5604:26 1.272887 month 29 months')::text	22007
+SELECT (interval '-24 decade 1000.80 secs -720:58:51')::text	22007
+SELECT (interval '7 m -59.9042003 m 24:46:39 24 sec ago' / -0.25)::text	22007
+SELECT (timestamp '3347-11-18 20:13:33' + interval '59 us -24 min')::text	ok	3347-11-18 19:49:33.000059
+SELECT (interval 'P25M40DT6H45M' + interval 'P10Y21MT24H65M')::text	ok	13 years 10 mons 40 days 31:50:00
+SELECT (interval 'P5Y3DT12M100S')::text	ok	5 years 3 days 00:13:40
+SELECT (interval '24:47:58.18 -61 months')::text	ok	-5 years -1 mons +24:47:58.18
+SELECT (interval '7 hour' < interval '-59 hours 30 mons 12 century 3 mins ago')::text, (interval '-24 mons 44675 secs -365 week' = interval 'P15MT13H61S')::text	ok	false	false
+SELECT (timestamp '2043-12-24 09:01:00' - interval '61.609513 millennium')::text	22008
+SELECT (interval '+01:03:29.0582157 100 sec 7.84 day 30 us')::text	22007
+SELECT (interval '4078:41 -30.9 mons')::text	ok	-2 years -6 mons -27 days +4078:41:00
+SELECT (timestamptz '2025-11-12 15:30:22+00' + interval '3 day 100 mins +24:18:47')::text	22007
+SELECT (interval '365.1 s 31 months 60 days 365 ms' + interval '59.1550 seconds 60 decade 2 hours 28998.940 years')::text	22007
+SELECT (interval '-3 secs' / 1e3)::text	ok	-00:00:00.003
+SELECT (interval '59 century 7996:51 60 millennium')::text	ok	65900 years 7996:51:00
+SELECT (timestamp '2025-06-23 00:51:07' - timestamp '2000-04-24 05:40:24')::text	ok	9190 days 19:10:43
+SELECT (date '2024-07-17' + interval 'P3Y4M3D')::text	ok	2027-11-20 00:00:00
+SELECT (interval '24:13:38 61.88747 hours -2 millisecond ago' / 1e3)::text	22007
+SELECT (timestamp '4499-01-22 07:57:00' - timestamp '2024-04-23 13:38:55')::text	ok	903883 days 18:18:05
+SELECT (interval '0-2 02:40')::text	ok	2 mons 02:40:00
+SELECT (interval 'P5Y26M8DT22H61M' / 12)::text	ok	7 mons 5 days 17:55:05
+SELECT (interval '2 millennium ago' / 0.000001)::text	22008
+SELECT (interval '31 century 02:06:43 61 d')::text	ok	3100 years 61 days 02:06:43
+SELECT (interval '61 days 2.6154 century' < interval '01:08:45.60 29.66 months 7 y 59 decade')::text, (interval '59.71863 years 12.83598 week' = interval '-24 years 59 millennium')::text	ok	true	false
+SELECT (interval '-30.921045 month 2 hour')::text	ok	-2 years -6 mons -27 days -13:09:08.64
+SELECT (timestamp '5041-11-28 23:58:24' - timestamp '2057-01-06 06:26:29')::text	ok	1090209 days 17:31:55
+SELECT (interval '44071.9500 hours')::text	ok	44071:57:00
+SELECT (interval 'P19Y18DT' / 1e3)::text	ok	6 days 20:35:31.2
+SELECT (interval 'P16MT23H59S')::text	ok	1 year 4 mons 23:00:59
+SELECT (interval '8-3')::text	ok	8 years 3 mons
+SELECT (interval 'P7M' - interval '12.9111821 millennium 31.05217 h -60 century')::text	ok	-6910 years -7 mons -31:03:07.812
+SELECT (interval '24.3 m 12 m' + interval '-59 seconds')::text	22007
+SELECT (interval '31.4238 hour 86770 microsecond 29.71 seconds 31 mon' - interval '0.097 secs 1.570848 year')::text	22007
+SELECT (timestamptz '2025-03-04 19:27:15+00' + interval '1000 minutes 24 sec 7 hours')::text	ok	2025-03-05 20:07:39+01
+SELECT (timestamptz '2023-10-21 17:37:50+00' + interval '00:44:39 -11596.32797 s')::text	22007
+SELECT (interval '@ 02:09')::text	ok	02:09:00
+SELECT (interval '100 seconds' * 12)::text	ok	00:20:00
+SELECT (interval '60 months 12 mins ago')::text	ok	-5 years -00:12:00
+SELECT (date '2024-07-30' + interval '12 minutes 365 seconds')::text	ok	2024-07-30 00:18:05
+SELECT (interval '0 microsecond' / -3)::text	ok	00:00:00
+SELECT (interval '@ 29 microsecond 25:28:56.804' + interval '18-2 25:27:44.845762')::text	22007
+SELECT justify_hours(interval '-60.55932 decade 00:51 60 month -30.1670765 minutes')::text, justify_days(interval '@ 29 hour 30 days')::text, justify_interval(interval '@ 1 century -2 ms 31.769 microsecond')::text	22007
+SELECT (date '1955-01-20' + interval '100:24 1000 secs 29.3808 min ago')::text	22007
+SELECT justify_hours(interval '60.5 millisecond')::text, justify_days(interval '-8-2 23:23:23')::text, justify_interval(interval '7 hours 365 seconds ago')::text	ok	00:00:00.0605	-8 years -2 mons +23:23:23	-07:06:05
+SELECT (interval '30 century 02:36 7.32079 secs' * 0.3333333)::text	22007
+SELECT (date '2007-11-13' + interval '00:12:46')::text	ok	2007-11-13 00:12:46
+SELECT justify_hours(interval '31.2963842 seconds 100.049924 sec')::text, justify_days(interval '-2.10257 mons 1 millennium 30.37902 mons')::text, justify_interval(interval '8250 seconds 00:49:51.764817 0.356 sec')::text	22007
+SELECT (timestamp '2023-05-09 02:57:41' - timestamp '1999-05-11 06:47:11')::text	ok	8763 days 20:10:30
+SELECT (interval '3.526006 hours -24 ms 01:37')::text	22007
+SELECT (interval '61 month 5852:00:40 ago' * 7)::text	ok	-35 years -7 mons -40964:04:40
+SELECT extract(millisecond from interval '25:42:53.69 ago')::text	ok	-53690.000
+SELECT (interval '7 mons 1000 ms 1000.211 day' / 2)::text	ok	3 mons 515 days 02:31:55.7
+SELECT (timestamptz '2024-04-18 00:55:27+00' + interval '-3-10 1757:28')::text	ok	2020-08-30 08:23:27+02
+SELECT (interval '-60.053416 month')::text	ok	-5 years -1 days -14:27:34.272
+SELECT (timestamp '1999-11-07 17:40:20' + interval '0 y -24 secs')::text	ok	1999-11-07 17:39:56
+SELECT (interval '-13-4' * 12)::text	ok	-160 years
+SELECT (timestamp '1999-02-23 06:47:45' - interval '2 min 365.15 millennium -3.17376 s')::text	22008
+SELECT (timestamp '2023-05-19 14:42:17' - interval '100 minutes')::text	ok	2023-05-19 13:02:17
+SELECT (interval 'P5W13DT11H75M' + interval '2 days')::text	ok	50 days 12:15:00
+SELECT (timestamp '0344-07-14 07:41:34' + interval '25:50:13')::text	ok	0344-07-15 09:31:47
+SELECT (interval 'P30M' / 0.000001)::text	ok	2500000 years
+SELECT (interval 'P0Y11MT17H14M' < interval '02:42:32.339 ago')::text, (interval '7.699 week' = interval '25:10:39.7 100.4816 mon')::text	ok	false	false
+SELECT extract(day from interval '30.67 seconds')::text	ok	0
+SELECT (interval '6261:20:14 ago')::text	ok	-6261:20:14
+SELECT (timestamp '2024-12-01 11:26:37' - timestamp '1926-10-12 07:23:38')::text	ok	35845 days 04:02:59
+SELECT (date '2025-10-02' + interval 'P27M2W27DT2H87M29S')::text	ok	2028-02-12 03:27:29
+SELECT justify_hours(interval '00:25:35.093 59 m 2 month')::text, justify_days(interval '60 month')::text, justify_interval(interval '-100 mins')::text	22007
+SELECT (interval '1000 min 12 m 24:24:33 7 h' + interval '-1.46 millennium 12 month 29.48 s ago')::text	22007
+SELECT (timestamp '2023-08-05 14:48:22' + interval '24 days')::text	ok	2023-08-29 14:48:22
+SELECT (interval '3-11')::text	ok	3 years 11 mons
+SELECT (interval '-29 sec -30 second -23:50:32.2829')::text	22007
+SELECT age(timestamp '2023-01-14 11:41:50', timestamp '2024-08-22 11:22:46')::text	ok	-1 years -7 mons -7 days -23:40:56
+SELECT (interval '2 us +23:57:59 2.9288168 days ago')::text	22007
+SELECT (timestamp '2024-03-16 06:05:44' + interval '23:21:17')::text	ok	2024-03-17 05:27:01
+SELECT extract(microsecond from interval 'P18YT24H4M31S')::text	ok	31000000
+SELECT justify_hours(interval '12:25')::text, justify_days(interval 'P18MT20H53M24.35239498S')::text, justify_interval(interval 'P2Y10M2D')::text	ok	12:25:00	1 year 6 mons 20:53:24.352395	2 years 10 mons 2 days
+SELECT (interval '7 mon 100 decade')::text	ok	1000 years 7 mons
+SELECT (interval '-1000.62 year' - interval '-59 day -100:23:07 -1 us')::text	22007
+SELECT (interval '-2 sec -59 hours -1000 h -61 years ago' + interval '100:39:29.024')::text	22007
+SELECT (timestamp '2023-10-24 10:10:22' + interval '17-9')::text	ok	2041-07-24 10:10:22
+SELECT (interval '12 s 59.2541057 hour 0 decade' * 12)::text	ok	711:05:21.36624
+SELECT (interval 'P15Y4M28DT1H51M' * -0.25)::text	ok	-3 years -10 mons -7 days -00:27:45
+SELECT (interval '7.337423 s')::text	ok	00:00:07.337423
+SELECT (interval '10-4' < interval 'P39DT30H12.64429S')::text, (interval '100 mons 1000.002733 sec' = interval '30 hours 31 mons -59.8710 h')::text	22007
+SELECT (timestamptz '2025-10-12 07:27:20+00' + interval '23:33 29 mins 1000 y')::text	22007
+SELECT age(timestamp '2025-07-01 16:05:12', timestamp '2025-03-06 17:17:50')::text	ok	3 mons 25 days 22:47:22
+SELECT (timestamptz '2025-11-02 22:03:29+00' + interval 'P2WT8H78M100S')::text	ok	2025-11-17 08:23:09+01
+SELECT justify_hours(interval '02:15:30 3.7951 h -61 millennium 30 months')::text, justify_days(interval '2 seconds')::text, justify_interval(interval '@ 29.63439189 month 100 century 12:55:12 61.597448 mons')::text	22007
+SELECT (timestamptz '2025-05-25 18:21:33+00' + interval '100:18 1 week -60 years ago')::text	ok	2085-05-14 16:03:33+02
+SELECT (interval '60 secs -61.93320 century ago')::text	ok	6193 years 4 mons -00:01:00
+SELECT (timestamptz '2024-12-19 00:42:52+00' + interval '59 microsecond -59.98538 m 59 days')::text	ok	2025-02-16 00:42:52.877259+01
+SELECT (timestamp '2024-06-20 22:22:13' + interval '60.01890150 minute 61.60 s 7 secs')::text	22007
+SELECT (timestamp '2023-01-08 09:19:16' + interval 'P13Y8M1WT9H79M')::text	ok	2036-09-15 19:38:16
+SELECT (timestamptz '2023-09-09 14:28:33+00' + interval '61.9 second 365 microsecond')::text	22007
+SELECT (timestamp '1999-02-08 17:21:34' + interval '-4741:22 3 days 12.7378 mons')::text	ok	1999-08-20 03:59:34
+SELECT (timestamp '1903-11-30 06:38:04' + interval '@ 12.2050 week 0 min 12 ms')::text	ok	1904-02-23 17:04:28.012
+SELECT (date '2024-11-09' + interval '11-10')::text	ok	2036-09-09 00:00:00
+SELECT (interval '12 month 61 weeks ago')::text	ok	-1 years -427 days
+SELECT (timestamp '2023-01-04 00:23:38' + interval '-26730.7370 hours -24 mon 12 decade ago')::text	ok	1908-01-22 19:07:51.2
+SELECT (interval '-18-0 +02:05')::text	ok	-18 years +02:05:00
+SELECT (timestamp '1999-04-10 05:12:28' + interval 'P20Y2M4WT23H49M-1S')::text	ok	2019-07-09 05:01:27
+SELECT age(timestamp '9628-07-10 17:18:42', timestamp '2024-12-29 11:59:45')::text	ok	7603 years 6 mons 12 days 05:18:57
+SELECT (interval '3 second 24:48:35 30 microsecond')::text	22007
+SELECT (interval '+25:40:13.63470')::text	ok	25:40:13.6347
+SELECT (interval '0.5 millisecond -100 years -100.3578923 h 100 mon' / 7)::text	ok	-13 years -1 mons -4 days -21:11:38.319854
+SELECT (timestamp '1999-01-05 14:43:52' - timestamp '2025-08-28 11:07:03')::text	ok	-9731 days -20:23:11
+SELECT (timestamp '2000-02-01 18:10:54' - interval 'P4Y22M7DT54M29S')::text	ok	1994-03-25 17:16:25
+SELECT (interval '1000 year 30.595 hour 365 second -1000 m' + interval '29 y -24 microsecond')::text	ok	1029 years 14:01:46.999976
+SELECT (interval 'P21DT6M100S')::text	ok	21 days 00:07:40
+SELECT (timestamp '6581-04-27 01:58:38' - interval '11-4')::text	ok	6569-12-27 01:58:38
+SELECT (interval '12 hour' * 2)::text	ok	24:00:00
+SELECT justify_hours(interval '30 ms -29 millennium 12:52:54')::text, justify_days(interval '8283:39 29 y')::text, justify_interval(interval '7 secs 59 sec 25:40:09')::text	22007
+SELECT (interval '1000 us' < interval '-59 years 0.97550867 months 3.28 microsecond')::text, (interval '2 second -3 ms -365.024 millennium' = interval '-25:00:24.15 -365.7 mins -1000.6277 min')::text	22007
+SELECT age(timestamp '2023-03-14 07:58:57', timestamp '2024-03-30 11:05:15')::text	ok	-1 years -16 days -03:06:18
+SELECT (interval '365 h -7 ms 2 us' + interval '-31 microsecond')::text	ok	364:59:59.992971
+SELECT (interval '1-0' - interval '24 months 00:28:05')::text	ok	-1 years -00:28:05
+SELECT age(timestamp '2025-02-06 10:12:59', timestamp '2024-05-29 14:04:53')::text	ok	8 mons 7 days 20:08:06
+SELECT (timestamp '1999-07-28 16:02:03' + interval '-100.6957 century 23:26:18.84507 -2.0 s')::text	22007
+SELECT (interval '0 years ago')::text	ok	00:00:00
+SELECT (interval '23:32:53 60500 seconds -1000.9 mons 1000.60536 days' < interval 'P5W2DT5H48M')::text, (interval '59 weeks 31 day 29.95440213 minute' = interval '-3 months')::text	22007
+SELECT (interval '@ -7 ms -29 mins 24:36:56')::text	22007
+SELECT (interval '100:54:42.5016 7 h 0 week 100 day')::text	22007
+SELECT (date '2000-12-10' + interval 'P1M3DT')::text	ok	2001-01-13 00:00:00
+SELECT (timestamp '2025-10-20 20:10:55' - timestamp '2023-01-01 20:53:20')::text	ok	1022 days 23:17:35
+SELECT (date '8003-09-20' + interval '7 second 12:47:53 -365 week -365 secs')::text	22007
+SELECT (interval '@ 30 mins 3 month 1 year -0 d')::text	ok	1 year 3 mons 00:30:00
+SELECT (interval '7 millennium 31 second 3 min' * 2)::text	ok	14000 years 00:07:02
+SELECT (interval '29.2 second 25:26:56.3861705 7.3428 mons' * -0.25)::text	22007
+SELECT (interval '00:00 24 us' / -3)::text	22007
+SELECT (interval '+23:28')::text	ok	23:28:00
+SELECT (interval '@ 1000.1743 days 25:55:07.763217' / 1.5)::text	ok	666 days 36:04:04.855478
+SELECT (interval '-31.92947 year 12 years -24 hours -365 h' * 0.3333333)::text	22007
+SELECT (timestamptz '2024-11-29 18:32:39+00' + interval '16-8 01:48:52.6')::text	ok	2041-07-29 21:21:31.6+02
+SELECT (interval 'P13M' * -0.25)::text	ok	-3 mons -7 days -12:00:00
+SELECT (interval '01:55:43.999 -100.914 min')::text	22007
+SELECT justify_hours(interval '0.2059532 years -31.4385 secs -1 years 12:04:49')::text, justify_days(interval '29 hours')::text, justify_interval(interval '-29 century -2226:18:38')::text	22007
+SELECT (interval '8-4')::text	ok	8 years 4 mons
+SELECT age(timestamp '2025-07-17 14:30:11', timestamp '2056-04-22 08:52:12')::text	ok	-30 years -9 mons -4 days -18:22:01
+SELECT (interval '-1000 hours 3 mins')::text	ok	-999:57:00
+SELECT (interval '-12 s -12 millisecond 12:50' < interval '1 secs -51333 hour -02:51')::text, (interval '2 min' = interval '0 m')::text	22007
+SELECT (timestamp '2025-09-28 18:02:58' + interval '365.36594797 s 59 hours 30 s -61 d')::text	22007
+SELECT (interval '-8-1')::text	ok	-8 years -1 mons
+SELECT (interval '-3 hours 00:25:31 3 minutes')::text	22007
+SELECT (interval 'P6M3W37DT42M3.05377S' * 0.3333333)::text	ok	1 mon 49 days 08:14:00.332399
+SELECT (interval '-1 weeks')::text	ok	-7 days
+SELECT (interval '15-9 12:44' * -0.25)::text	ok	-3 years -11 mons -7 days -15:11:00
+SELECT (interval '-29.40567 months ago')::text	ok	2 years 5 mons 12 days 04:04:56.64
+SELECT (interval '8973 ms 0 minute -30 h' + interval '3 microsecond 1000.291632 y 23:23 365.0837 hour')::text	22007
+SELECT (interval '-16-12 100:29:40' / 1e3)::text	22015
+SELECT (interval '-90441.14 months -60 y 59 year ago' * 2)::text	22007
+SELECT (interval '31 d 30.78211 y 7.58928 years -59 minute' < interval '61 millennium')::text, (interval '1000.733829 microsecond' = interval '30.0876295 millennium -29 us -2 century')::text	22007
+SELECT (interval '-23:50 1000 mins' - interval '@ 24:25:00')::text	22007
+SELECT (timestamptz '2023-11-11 07:43:39+00' + interval '16-11')::text	ok	2040-10-11 08:43:39+02
+SELECT (interval '2 minutes 1 months 3 millennium' + interval '100:10:50 1 second 7 y 7 sec')::text	22007
+SELECT (timestamp '1999-01-10 18:07:50' - interval '41348 minutes 1 microsecond 3 mons 59 week')::text	ok	1997-07-26 00:59:49.999999
+SELECT (interval '59 hour 61 decade')::text	ok	610 years 59:00:00
+SELECT extract(millisecond from interval '1 h')::text	ok	0.000
+SELECT (interval '-8-12' * 2)::text	22015
+SELECT justify_hours(interval '3.732 hours -1 hour 7 y 31 seconds')::text, justify_days(interval '01:23 3 decade')::text, justify_interval(interval '1000.502 mins 12.41 d 100:32:00 -365 millisecond')::text	22007
+SELECT (interval 'P33D' - interval '31 secs 01:41:29.3057 365 month 1000.94396453 days')::text	22007
+SELECT (timestamp '4911-06-12 00:17:22' - interval '61 week -60 s')::text	ok	4910-04-11 00:18:22
+SELECT (interval 'P24M0W3DT29H2S' + interval '20-12')::text	22015
+SELECT (interval '12 m')::text	ok	00:12:00
+SELECT (timestamptz '2025-02-04 02:06:30+00' + interval '-7 mins -1000 microsecond')::text	ok	2025-02-04 02:59:29.999+01
+SELECT age(timestamp '2000-07-15 04:00:46', timestamp '1999-06-05 12:32:44')::text	ok	1 year 1 mon 9 days 15:28:02
+SELECT (interval '365.4016361 mons -100:11 24.8 year' / -3)::text	ok	-18 years -5 mons -4 days +33:00:06.4096
+SELECT (interval '-29 minute -7 h -61 year' < interval '29 m')::text, (interval '7 us 25:07:01.0981 1000 year' = interval '31.705329 mons 3 m 12 d')::text	22007
+SELECT (interval '1.9723 month -1.7 months 22784.48441 days -7 ms' * -3)::text	22007
+SELECT (interval '-59.8 months -24 days -1 second')::text	ok	-4 years -11 mons -48 days -00:00:01
+SELECT extract(year from interval '2.92 hour -7 min -29.069214 months 3 weeks ago')::text	ok	2
+SELECT (interval '-60 century 0.7793739 mon 30.34140503 d 30 mins')::text	ok	-6000 years +53 days 17:50:34.543392
+SELECT (interval 'P18Y26M0W1D')::text	ok	20 years 2 mons 1 day
+SELECT (interval '12:26:11 -29 ms' + interval '-1 minute')::text	22007
+SELECT (timestamp '1999-01-20 02:02:57' - interval '31 years 0 months 24:46:25')::text	ok	1968-01-19 01:16:32
+SELECT (interval '7 millennium 30 millennium 12 sec')::text	22007
+SELECT (timestamp '8152-08-24 18:36:24' - interval '-7 minute 23:45 100 months')::text	22007
+SELECT extract(hour from interval '-17-4')::text	ok	0
+SELECT (date '2000-06-24' + interval '-60.08 week')::text	ok	1999-04-30 10:33:36
+SELECT (interval '+100:11:26.03755 1 week -94712 us 365 decade')::text	22007
+SELECT justify_hours(interval '365 week 61.9551513 secs')::text, justify_days(interval '01:10:58')::text, justify_interval(interval '-2-3')::text	ok	2555 days 00:01:01.955151	01:10:58	-2 years -3 mons
+SELECT (timestamp '1999-12-12 01:33:24' + interval '30.35171 microsecond')::text	ok	1999-12-12 01:33:24.00003
+SELECT (timestamp '2000-09-02 00:51:33' + interval '-1000.01 mon')::text	ok	1917-05-01 17:39:33
+SELECT (timestamptz '2025-01-24 04:28:41+00' + interval '24:57:46 -365 y 1000 second')::text	22007
+SELECT extract(year from interval '3 week')::text	ok	0
+SELECT (interval '100 century' < interval '0 millisecond')::text, (interval '24:39 0.1763159 s 31 mons' = interval '@ 59.130 m ago')::text	22007
+SELECT (interval '60 minutes' - interval '59 h 365.36977 decade 65788 decade 24 hours')::text	22007
+SELECT (interval '-12 second 61.65812528 months -30 millennium 7 sec' - interval '12:45:37.8 365 years')::text	22007
+SELECT (interval '@ 29 secs' * 12)::text	ok	00:05:48
+SELECT justify_hours(interval '59 month 100 ms 1000 hours')::text, justify_days(interval '365 sec 69757 week 23:51:17 12 mon')::text, justify_interval(interval '-84843.975 month ago')::text	22007
+SELECT (interval '92527 decade 01:28:05.48778' + interval '02:52 -31.08 minutes 0 d')::text	22007
+SELECT (interval '13-6 100:56:11.9' - interval '-13-7 25:19')::text	ok	27 years 1 mon 75:37:11.9
+SELECT (interval '7.2897 mons 0 weeks 61.3074262 s')::text	ok	7 mons 8 days 16:36:03.707426
+SELECT extract(year from interval '1000 mon 3 y')::text	ok	86
+SELECT (interval '3 secs 51131 second 365 m')::text	22007
+SELECT (interval 'P2Y28M36D')::text	ok	4 years 4 mons 36 days
+SELECT (timestamp '2042-12-19 21:13:30' - interval '30 secs')::text	ok	2042-12-19 21:13:00
+SELECT (interval '12:35:46 -44384 h')::text	22007
+SELECT (date '2024-01-20' + interval '100 mins 1 y 30 h 0 sec')::text	ok	2025-01-21 07:40:00
+SELECT extract(millennium from interval '-1000 mon 12:16 36024 weeks')::text	ok	0
+SELECT (timestamp '3705-02-16 19:55:59' + interval '@ 8789:39 -0 month 59.62 week 3922.870609 y')::text	ok	7630-02-07 01:34:59
+SELECT age(timestamp '1967-02-25 04:35:07', timestamp '2083-12-27 03:51:24')::text	ok	-116 years -10 mons -1 days -23:16:17
+SELECT extract(second from interval '24 us 365 m')::text	ok	0.000024
+SELECT (interval '-7 day' - interval '61 decade -100 y ago')::text	ok	510 years -7 days
+SELECT (interval '100:06:03.29 89011 day 44914 decade 100.48856362 sec ago')::text	22007
+SELECT (timestamptz '2025-12-29 01:50:42+00' + interval '7-6')::text	ok	2033-06-29 02:50:42+02
+SELECT (interval '3.9271059 m' / 12)::text	ok	00:00:19.63553
+SELECT (timestamp '2024-01-23 22:07:43' - interval '8-2 00:51:25')::text	ok	2015-11-23 21:16:18
+SELECT (timestamp '1999-08-21 17:44:29' - timestamp '2023-01-01 11:28:53')::text	ok	-8533 days -17:44:24
+SELECT justify_hours(interval '12:25 ago')::text, justify_days(interval '02:55 -30.0044040 sec')::text, justify_interval(interval '7 year 12 weeks')::text	22007
+SELECT (timestamp '2097-09-17 22:46:21' - interval '59 decade')::text	ok	1507-09-17 22:46:21
+SELECT extract(day from interval '-2.456106 century -7.367557 millisecond')::text	ok	0
+SELECT (interval '2 year +00:09')::text	ok	2 years 00:09:00
+SELECT (interval '1.212 minute 60.22 min')::text	22007
+SELECT extract(century from interval '24 s -12.68 min 30 day ago')::text	ok	0
+SELECT (timestamp '2023-09-12 21:30:45' + interval '29 hour -12 weeks')::text	ok	2023-06-22 02:30:45
+SELECT (timestamp '2024-02-15 19:46:09' + interval 'P9Y20D')::text	ok	2033-03-07 19:46:09
+SELECT (timestamp '1747-02-01 21:59:53' - timestamp '1999-02-13 16:54:16')::text	ok	-92052 days -18:54:23
+SELECT (interval '+24:18:13 41911 mins' + interval '365.92547804 microsecond -1 h 2985:00:54 30 decade')::text	22007
+SELECT (interval '00:44 -2 secs')::text	22007
+SELECT (interval '-1 sec -24 years')::text	ok	-24 years -00:00:01
+SELECT age(timestamp '2024-04-18 01:32:36', timestamp '2023-04-11 23:06:28')::text	ok	1 year 6 days 02:26:08
+SELECT (timestamp '2000-05-14 05:28:20' - timestamp '2023-07-08 01:14:50')::text	ok	-8454 days -19:46:30
+SELECT (interval '0.85723 minutes 30 hours +25:13:01 ago' / 7)::text	22007
+SELECT (timestamp '2041-11-21 01:39:45' + interval '8-10 02:45')::text	ok	2050-09-21 04:24:45
+SELECT (interval 'P15DT5H32M24S' * 2)::text	ok	30 days 11:04:48
+SELECT (interval '-3.5256 h -60 month 365 y' / 2)::text	ok	180 years -01:45:46.08
+SELECT (date '1999-08-29' + interval '@ -30.5563 minute 30 year -61 decade 12:02:52.5612336')::text	22007
+SELECT (interval '30 hour 29 days -23:33:04 0 day')::text	22007
+SELECT (interval 'P9Y2W30DT7M100S' - interval '30 s -2 m 69111 seconds 100:23:58')::text	22007
+SELECT justify_hours(interval '-3 mons 3 months')::text, justify_days(interval '01:23:15 0 m 29574 millisecond 24 min')::text, justify_interval(interval '-0.46480601 mon -60.8598287 months -24:19:37')::text	22007
+SELECT (timestamp '2000-07-27 01:57:05' + interval '-18-3 12:30:08')::text	ok	1982-04-27 14:27:13
+SELECT age(timestamp '2000-12-29 00:44:07', timestamp '2025-03-11 04:00:14')::text	ok	-24 years -2 mons -13 days -03:16:07
+SELECT (interval '-3 millennium' - interval '@ 60 d 12 mons')::text	ok	-3001 years -60 days
+SELECT (interval '-25:35:20 100 years 2 millennium')::text	ok	2100 years -25:35:20
+SELECT (timestamp '7041-08-28 00:49:28' + interval '31.5683820 mon 2 month')::text	22007
+SELECT (interval '0 d 40749 y +12:44:07 ago' * -3)::text	ok	122247 years 38:12:21
+SELECT (interval '-100.24 s 30.6 seconds 3 hour' * 0.3333333)::text	22007
+SELECT (timestamp '1999-07-29 20:21:30' - interval '-12-10')::text	ok	2012-05-29 20:21:30
+SELECT (interval '-11-11' * -3)::text	ok	35 years 9 mons
+SELECT extract(millennium from interval '-59.9487837 hour 24 weeks ago')::text	ok	0
+SELECT (timestamp '2025-11-09 02:17:18' - interval '365 mon')::text	ok	1995-06-09 02:17:18
+SELECT extract(year from interval 'P20Y5M1W0DT21H90M30S')::text	ok	20
+SELECT (date '2025-09-26' + interval 'P15Y15M')::text	ok	2041-12-26 00:00:00
+SELECT (timestamp '2000-12-02 17:50:35' - timestamp '2024-05-15 08:01:43')::text	ok	-8564 days -14:11:08
+SELECT (interval '31.4 microsecond 61 hour')::text	ok	61:00:00.000031
+SELECT (interval '-2 min')::text	ok	-00:02:00
+SELECT (interval '100 century')::text	ok	10000 years
+SELECT (interval '73787 minute 12.9811090 m' * 7)::text	22007
+SELECT (interval '@ 3 minute 12.292 h' + interval '@ 1000.48897976 months')::text	ok	83 years 4 mons 14 days 28:24:26.73792
+SELECT (interval '-13-8')::text	ok	-13 years -8 mons
+SELECT (interval '02:29:38.65 1000 microsecond' < interval 'P3Y26M37DT59M30S')::text, (interval '2 ms 1000 microsecond 100:03:50 1.800398 y' = interval '60.335 days')::text	22007
+SELECT (interval '-24 minutes 2 min 61.1381274 weeks -30 day ago' * 0.5)::text	22007
+SELECT (interval '59 minute 24 sec -59 second' / -3)::text	22007
+SELECT (interval '14-7')::text	ok	14 years 7 mons
+SELECT (date '2025-09-05' + interval '365.9 min')::text	ok	2025-09-05 06:05:54
+SELECT (timestamp '1976-04-30 08:54:55' - interval '7 ms 59 y 01:57 1 hours ago')::text	22007
+SELECT (interval '@ -30 hours' / 1e3)::text	ok	-00:01:48
+SELECT (interval 'P4M29D' * 0.5)::text	ok	2 mons 14 days 12:00:00
+SELECT (timestamp '2024-08-24 21:57:54' - interval '19391.38645466 mins -1 h 59 mon')::text	ok	2019-09-11 11:46:30.81272
+SELECT (interval '01:40:37 7 min -100 sec')::text	22007
+SELECT (interval '-0 s 60 seconds 78230.705 weeks 0.8 century')::text	22007
+SELECT (interval '-30.9356504 second 100.10298 s -365.9 second 24 mins')::text	22007
+SELECT (interval '-60 day 1000 minute 23:54:50.8259584 30.13780 century' < interval '01:40:49.36 -12.96432485 y 24 months')::text, (interval '60 mins 7.66414291 mon 31 millisecond 02:03:49' = interval '4-10 -24:08:53')::text	22007
+SELECT (interval 'P21M1W37D')::text	ok	1 year 9 mons 44 days
+SELECT (interval '-2-9 -00:51:44' + interval '-61.023 seconds')::text	ok	-2 years -9 mons -00:52:45.023
+SELECT (timestamp '7737-07-18 13:26:05' - interval '365.4336999 seconds -59 ms 1000 mins')::text	22007
+SELECT justify_hours(interval '-24 mins 00:22:48.275 60 millisecond')::text, justify_days(interval '@ 1000 microsecond 31 years 31 secs')::text, justify_interval(interval '+24:09:22.0 7 y ago')::text	22007
+SELECT (interval '6-12 02:45:09')::text	22015
+SELECT (interval '59 hours -24.064 day 7 ms 7.33598007 decade' * 7)::text	ok	513 years 4 mons -168 days +402:14:52.849
+SELECT (interval '10-2')::text	ok	10 years 2 mons
+SELECT (interval '@ -60.063 hours')::text	ok	-60:03:46.8
+SELECT (timestamptz '2023-03-27 21:27:33+00' + interval '2 hour')::text	ok	2023-03-28 01:27:33+02
+SELECT age(timestamp '5764-11-30 15:47:45', timestamp '2023-12-14 07:32:58')::text	ok	3740 years 11 mons 16 days 08:14:47
+SELECT (interval '7 week 1 minute 30 decade 12 hours' * -3)::text	ok	-900 years -147 days -36:03:00
+SELECT (interval '-100 ms 100:07 29 secs' < interval 'P18M33D')::text, (interval '-3936:34:15 0 minute' = interval '-1000 year 57924 hour ago')::text	22007
+SELECT (interval '-1000 microsecond -365 decade -60 hour 5013 day' * -0.25)::text	ok	912 years 6 mons -1253 days +09:00:00.00025
+SELECT (interval '30 secs 30 millisecond 2 weeks 23:56:31.1' + interval '100 month 0 secs')::text	22007
+SELECT (interval '8316:51:58.6 12 decade 60.0 d 1000 minutes' / 1.5)::text	22007
+SELECT (interval '12 h')::text	ok	12:00:00
+SELECT (interval '-01:16:13' - interval '7 weeks 31 hour 1000 ms')::text	ok	-49 days -32:16:14
+SELECT (timestamp '2024-02-01 15:01:27' + interval '-59 min -12.41783 weeks 59 week 61.712335 month')::text	22007
+SELECT (interval '59 microsecond 61.56403792 mins 0 microsecond 100:08:40' - interval '-11-6')::text	22007
+SELECT (date '2025-11-03' + interval '2 microsecond 24:29:04')::text	22007
+SELECT (interval '61 m')::text	ok	01:01:00
+SELECT (timestamp '1988-04-18 16:26:17' + interval '12:09')::text	ok	1988-04-19 04:35:17
+SELECT (interval '20-8 +01:30' / 2)::text	ok	10 years 4 mons 00:45:00
+SELECT justify_hours(interval '2.32174592 h')::text, justify_days(interval '12.659155 months 2 m 100 days')::text, justify_interval(interval '-30 millennium 59.6437 weeks -7.1919 secs 1000.1612 min ago')::text	ok	02:19:18.285312	1 year 3 mons 29 days 18:37:29.76	29998 years 10 mons 1 day 19:11:27.7599
+SELECT (interval '-59.3987663 d -29 minute')::text	ok	-59 days -10:03:13.40832
+SELECT (interval '12:17 60 m -1 decade' + interval 'P2Y26M8D')::text	22007
+SELECT (interval '-59 ms')::text	ok	-00:00:00.059
+SELECT (interval '365.61783121 y')::text	ok	365 years 7 mons
+SELECT (timestamp '3359-02-08 03:59:52' + interval '61.1 min')::text	ok	3359-02-08 05:00:58
+SELECT (interval '-42836.33587 days -61 mins 29 s' / 2)::text	ok	-21418 days -04:32:05.084
+SELECT age(timestamp '2025-02-28 05:14:25', timestamp '2024-07-28 00:33:39')::text	ok	7 mons 04:40:46
+SELECT (timestamptz '2024-09-17 14:14:40+00' + interval '23:01:46.64862 -59 days ago')::text	ok	2024-11-14 17:12:53.35138+01
+SELECT (date '2023-10-24' + interval '23:15:49.7092919')::text	ok	2023-10-24 23:15:49.709292
+SELECT (timestamptz '2023-08-03 13:47:39+00' + interval '0.1 mins ago')::text	ok	2023-08-03 15:47:33+02
+SELECT (interval '-30 s -1000 us' / 1.5)::text	ok	-00:00:20.000667
+SELECT (interval '0.1278 week 12 minute -0 months' + interval '-7.81683130 min 100 months ago')::text	ok	-8 years -4 mons +21:48:02.449878
+SELECT (interval '25:40:05.39897 -61 secs')::text	22007
+SELECT (interval '3.672432 sec -100 century' * 0.5)::text	ok	-5000 years +00:00:01.836216
+SELECT (interval '24 hour -12 weeks' + interval '-19-3 +8137:21')::text	ok	-19 years -3 mons -84 days +8161:21:00
+SELECT (date '1999-07-10' + interval '24.85940092 day ago')::text	ok	1999-06-15 03:22:27.760512
+SELECT (interval '+12:14 29 decade 1 microsecond')::text	22007
+SELECT (interval '60.780 microsecond 61 century')::text	ok	6100 years 00:00:00.000061
+SELECT (date '2089-01-21' + interval 'P3W7D')::text	ok	2089-02-18 00:00:00
+SELECT (interval '+100:58:19.1900892 1000 years')::text	ok	1000 years 100:58:19.190089
+SELECT justify_hours(interval '60 microsecond -59.7 minutes 55395.8 s 0 day')::text, justify_days(interval '1-9 12:46')::text, justify_interval(interval '60 second')::text	22007
+SELECT (interval '-16-1' / 2)::text	ok	-8 years -15 days
+SELECT (timestamptz '2023-08-30 03:06:47+00' + interval '-2 week 12:24')::text	ok	2023-08-16 17:30:47+02
+SELECT extract(second from interval '7-4 24:22:50.9')::text	ok	50.900000
+SELECT (interval 'P4M4WT4H54M1S' * 1e3)::text	ok	333 years 4 mons 28000 days 4900:16:40
+SELECT (timestamp '2024-03-17 15:14:10' - timestamp '2023-08-03 17:59:56')::text	ok	226 days 21:14:14
+SELECT (interval 'P11Y9M' + interval 'P25M')::text	ok	13 years 10 mons
+SELECT (interval '365 minutes')::text	ok	06:05:00
+SELECT age(timestamp '1999-05-10 19:51:16', timestamp '2337-01-03 14:08:04')::text	ok	-337 years -7 mons -23 days -18:16:48
+SELECT (interval '1 decade 0 m' < interval '61426 mon 29 ms 100:29:56.72456 31 mon')::text, (interval '00:51:21' = interval '365 d 365.06267 week 100 mons')::text	22007
+SELECT (interval '59.40373 month 00:55 -60 us -3.31561 y' * 2)::text	22007
+SELECT (timestamp '2000-11-22 10:10:44' - interval '29 h 24:51:50.74')::text	22007
+SELECT (interval '30 hour' / -3)::text	ok	-10:00:00
+SELECT (interval '59.787170 seconds ago' / 0.3333333)::text	ok	-00:02:59.361528
+SELECT justify_hours(interval '-18-0 4236:34:53.047396')::text, justify_days(interval '31 month 61 second')::text, justify_interval(interval '5047 months -1 y -30 h')::text	ok	-18 years +176 days 12:34:53.047396	2 years 7 mons 00:01:01	419 years 6 mons 28 days 18:00:00
+SELECT (interval '01:09 -3.33639621 mons' < interval '-1000.5829505 second 100.54098175 minute 100:51:18 0 months')::text, (interval '-100 decade 61 s -61 ms' = interval '100 months +24:02 12661.6 mons')::text	22007
+SELECT (timestamp '2024-11-07 00:27:45' - interval 'P9Y0WT5H58M1000.787218S')::text	ok	2015-11-06 18:13:04.212782
+SELECT justify_hours(interval '-2 years 2 ms 23:15:24')::text, justify_days(interval '21678 millennium 12 month')::text, justify_interval(interval '-1000 h -30.2387 s 2 month')::text	22007
+SELECT (interval '-3.83828 decade ago')::text	ok	38 years 5 mons
+SELECT (interval '59 min -21703.378048 sec' * 2)::text	ok	-10:05:26.756096
+SELECT (interval '-59 us' - interval '365 months')::text	ok	-30 years -5 mons -00:00:00.000059
+SELECT (interval '-17-5')::text	ok	-17 years -5 mons
+SELECT extract(hour from interval 'P1Y10M5DT8H5M365S')::text	ok	8
+SELECT (interval 'P22M4WT15M3S')::text	ok	1 year 10 mons 28 days 00:15:03
+SELECT (interval '-3 mons -23:55:16 7 years 30.609147 mins' + interval '-29.5798714 microsecond 30 week 5838:06:43.51849')::text	22007
+SELECT (interval '59 hour -0 us 12:21:28')::text	22007
+SELECT (interval '23:53')::text	ok	23:53:00
+SELECT (interval '@ -100 decade 2490:44:37 -365 ms' * 0.000001)::text	22007
+SELECT (timestamp '2073-02-08 22:56:29' + interval '12:01:18 24.41132296 week -31 day ago')::text	ok	2072-09-22 10:55:11
+SELECT (interval 'P3M28DT9H' + interval '1000 y +1635:57:02.7 0 millisecond')::text	22007
+SELECT (timestamp '2025-01-09 14:37:09' + interval '7465:13 59 mon 7 us')::text	22007
+SELECT (interval '24 decade')::text	ok	240 years
+SELECT (interval '24 seconds' + interval '2 day 1 seconds 29 months 40888.8229868 millisecond')::text	ok	2 years 5 mons 2 days 00:01:05.888823
+SELECT (interval '-2 minutes -363:14:03.54910')::text	22007
+SELECT (date '1991-05-19' + interval '-0 m 29 secs 12 h ago')::text	ok	1991-05-18 11:59:31
+SELECT (interval '365.090 hours -16646 day')::text	ok	-16646 days +365:05:24
+SELECT (interval '24 century ago')::text	ok	-2400 years
+SELECT (interval '8-2 01:30:00' * 1.5)::text	ok	12 years 3 mons 02:15:00
+SELECT (interval '100.26 hours 100.82434 millisecond 59 day ago')::text	ok	-59 days -100:15:36.100824
+SELECT (interval '12 s -365 m' * 12)::text	ok	-72:57:36
+SELECT age(timestamp '2023-12-22 19:51:54', timestamp '2023-03-04 04:19:25')::text	ok	9 mons 18 days 15:32:29
+SELECT (interval 'P16Y3W17DT31.2S' * 0.000001)::text	ok	00:08:20.947231
+SELECT (interval '0 mins 100 year 23:04')::text	22007
+SELECT age(timestamp '2025-02-05 22:19:53', timestamp '2023-09-25 12:21:38')::text	ok	1 year 4 mons 10 days 09:58:15
+SELECT (interval '-00:27:17')::text	ok	-00:27:17
+SELECT (interval 'P12M5W31DT30H365S' - interval '2 m 1 y')::text	ok	66 days 30:04:05
+SELECT (interval '@ -24:58:11 0 m 31.4 y 365 week ago' + interval '60 weeks 2 hour 30 mons')::text	22007
+SELECT (interval '-25:06:44.0121172 0 secs')::text	22007
+SELECT (interval '2.1635562 min' - interval '-7 days 7.6 mins 1000.71 century')::text	ok	-100071 years +7 days -00:05:26.186628
+SELECT (timestamp '1830-05-08 13:38:16' - timestamp '1999-04-14 02:55:26')::text	ok	-61701 days -13:17:10
+SELECT (date '1958-08-11' + interval '@ 3 ms 02:23:03')::text	22007
+SELECT (interval '-0 month')::text	ok	00:00:00
+SELECT (interval '24 minutes 7.8 years -23:44:26 365 seconds')::text	22007
+SELECT (interval '61 seconds 100:26 61 millisecond' * 1e3)::text	22007
+SELECT (timestamp '1999-01-03 15:08:52' + interval '01:41:01 -10494 us -29 day')::text	22007
+SELECT (timestamp '2024-04-10 09:46:59' + interval '-2.243462 month')::text	ok	2024-02-03 02:29:25.496
+SELECT (interval '24 hour' / -3)::text	ok	-08:00:00
+SELECT (interval 'P10YT24H59S')::text	ok	10 years 24:00:59
+SELECT (interval '-34264 minute')::text	ok	-571:04:00
+SELECT (interval '-31 s -0.9821 minute 31 h')::text	ok	30:58:30.074
+SELECT (interval '7 us -61.30100235 mins' < interval 'P13Y3M38DT23H12.2S')::text, (interval '-12-6 12:26:30' = interval '-12 days 30 weeks 59 mons')::text	ok	true	false
+SELECT (timestamp '2000-06-22 07:46:41' - timestamp '2025-02-02 02:57:08')::text	ok	-8990 days -19:10:27
+SELECT (interval '15-6 +100:36:08')::text	ok	15 years 6 mons 100:36:08
+SELECT (interval '@ 29 h 2 days 60.3703 mon' + interval '7.50 y 00:46:19 -7.65725098 min ago')::text	22007
+SELECT age(timestamp '2023-05-10 02:30:43', timestamp '2025-12-01 09:42:02')::text	ok	-2 years -6 mons -22 days -07:11:19
+SELECT (interval '12 days 2 seconds 1000 second 30.4861926 min')::text	22007
+SELECT (interval '-1 mons -7.6742223 h -100 y -12 mins' * 12)::text	ok	-1201 years -94:29:26.40336
+SELECT (interval '-24 year' / 2)::text	ok	-12 years
+SELECT justify_hours(interval '+01:30 61.5962 year')::text, justify_days(interval '@ -61.01 secs 3 d 1 decade')::text, justify_interval(interval '-100:15:53 29 second 59 hours')::text	22007
+SELECT (interval '-3-1' + interval '-24 h 31 years 100 weeks')::text	ok	27 years 11 mons 700 days -24:00:00
+SELECT (interval '31 years -25:46:31.9795 1000.21229248 mon 0 decade')::text	ok	114 years 4 mons 6 days -25:46:31.9795
+SELECT (interval '-100 us ago')::text	ok	00:00:00.0001
+SELECT (interval '86624.819507 mons')::text	ok	7218 years 8 mons 24 days 14:02:42.144
+SELECT (interval '-3-1 +23:47' < interval '24:11:36.3837 59.1424275 months 3 ms 7.8 century')::text, (interval '59.514063 second 6797:15:07 1 day 2 secs' = interval '-100 years')::text	22007
+SELECT (interval '-1.667754 weeks')::text	ok	-11 days -16:10:57.6192
+SELECT age(timestamp '9858-07-17 06:15:51', timestamp '2023-08-23 10:32:48')::text	ok	7834 years 10 mons 24 days 19:43:03
+SELECT (timestamp '1999-05-01 00:13:32' + interval 'P11YT18H61M7.523S')::text	ok	2010-05-01 19:14:39.523
+SELECT (interval '365.98 s 59 microsecond ago')::text	22007
+SELECT (interval '-12 millennium 82446 mons 0.030 days 365 year')::text	ok	-4764 years -6 mons +00:43:12
+SELECT (interval '7 hours 3 century -12:30 100 day' + interval '+12:34:22.5797 29.630 day 7 minute')::text	22007
+SELECT (interval '2 mons 29 d 3 secs' + interval '00:56:27 -0 years')::text	ok	2 mons 29 days 00:56:30
+SELECT (interval '24 decade -8670:16:32.88189' * 1.5)::text	ok	360 years -13005:24:49.322835
+SELECT (interval '20-4' * 2)::text	ok	40 years 8 mons
+SELECT age(timestamp '2607-12-04 09:04:15', timestamp '2023-08-07 21:10:25')::text	ok	584 years 3 mons 27 days 11:53:50
+SELECT (interval '29 mon')::text	ok	2 years 5 mons
+SELECT (interval '28307 week 31 second 0 millennium 60 century')::text	ok	6000 years 198149 days 00:00:31
+SELECT (interval '0 us 1000.8881 week' / -0.25)::text	ok	-28024 days -20:48:11.52
+SELECT age(timestamp '6746-06-25 10:21:57', timestamp '2260-11-23 19:40:07')::text	ok	4485 years 7 mons 1 day 14:41:50
+SELECT justify_hours(interval 'P6Y29M25DT365S')::text, justify_days(interval '61.9603650 decade 7 mins')::text, justify_interval(interval '-61 century -2.3 m')::text	ok	8 years 5 mons 25 days 00:06:05	619 years 7 mons 00:07:00	-6100 years -00:02:18
+SELECT (interval '23:01:25 -59597.818631 century 0 m 30 secs' * 0.5)::text	22007
+SELECT (timestamp '2025-09-21 18:02:04' - interval 'P7Y16M26DT13H82M59S')::text	ok	2017-04-25 03:39:05
+SELECT (interval '-5-7' - interval '25:50')::text	ok	-5 years -7 mons -25:50:00
+SELECT (interval '01:01:50.890')::text	ok	01:01:50.89
+SELECT (timestamp '2023-04-08 20:28:47' + interval '7 secs 31 sec 1 seconds')::text	22007
+SELECT (timestamptz '2023-05-20 19:06:31+00' + interval '29 month 31 mins +01:41:28.7884')::text	22007
+SELECT (timestamp '2000-11-30 11:54:48' - interval '-7 second -31.8977223 d')::text	ok	2001-01-01 09:27:38.20672
+SELECT (interval '100 minutes 4530:43:38 24 millennium')::text	22007
+SELECT (timestamp '9180-11-21 17:49:59' - timestamp '2024-11-29 12:23:17')::text	ok	2613667 days 05:26:42
+SELECT (interval '-2 seconds -60 mon -30 days' * 7)::text	ok	-35 years -210 days -00:00:14
+SELECT justify_hours(interval 'P27M11DT22H0S')::text, justify_days(interval 'P1MT21H36M365S')::text, justify_interval(interval '12.8 years -59 mons 59 ms 12:47:19')::text	22007
+SELECT (interval '-100.8929858 seconds -12 ms 3 century' / 0.3333333)::text	22007
+SELECT (interval 'P13Y26M0WT18H' + interval '25:39:19 365.96182 mins -1000 mon')::text	22007
+SELECT (timestamp '2024-06-18 05:22:52' - interval '-3 microsecond 0 us')::text	22007
+SELECT (timestamptz '2023-04-21 02:28:49+00' + interval '30 minutes 23:17')::text	22007
+SELECT (interval '-1 years -31.643722 d' - interval '0 mons -84489.2532843 minute -60 min')::text	22007
+SELECT justify_hours(interval '59 m 12 hours 0 h -31.676271 week')::text, justify_days(interval '24 month 100 ms 12.6 mons')::text, justify_interval(interval '30 day -1 mins -84890.3766 s -1000 microsecond ago')::text	22007
+SELECT (timestamp '2029-12-21 14:51:16' + interval '60.5034 minute -61 sec -60 millisecond')::text	ok	2029-12-21 15:50:45.144
+SELECT (interval '13-7' + interval '1000 weeks 29 s 54879.68960 hour')::text	ok	13 years 7 mons 7000 days 54879:41:51.56
+SELECT extract(century from interval '100 days')::text	ok	0
+SELECT (interval '3 microsecond 3.0692792 week 0 days 7 h ago' - interval '52157 days 01:08:48.212931 24 sec')::text	22007
+SELECT (timestamptz '2024-09-12 14:55:42+00' + interval '12 s 59 sec 4243:11:39.3626647 ago')::text	22007
+SELECT (timestamptz '2025-03-19 20:06:28+00' + interval '7 days -29 minutes 3 min 59.1453 m')::text	22007
+SELECT (interval '86943 day 23:29:49.096999 100 day' + interval '24 second')::text	22007
+SELECT extract(millisecond from interval '1 hours 12:39 2 mons 12 second')::text	22007
+SELECT (timestamp '2024-08-14 00:42:39' - timestamp '2023-08-09 01:47:09')::text	ok	370 days 22:55:30
+SELECT (timestamp '2000-04-19 07:02:06' - interval '30 day')::text	ok	2000-03-20 07:02:06
+SELECT extract(hour from interval '9-5')::text	ok	0
+SELECT (timestamptz '2023-08-06 09:10:48+00' + interval '2 century')::text	ok	2223-08-06 11:10:48+02
+SELECT (interval '24.36808 year' - interval '-1635.03908157 weeks 1 mons -31 hour')::text	ok	24 years 3 mons 11445 days 37:33:56.533536
+SELECT (interval 'P30M9D')::text	ok	2 years 6 mons 9 days
+SELECT (timestamp '6596-08-23 01:45:41' - timestamp '2023-12-22 00:15:57')::text	ok	1670134 days 01:29:44
+SELECT extract(minute from interval '100 mins -2 m -7 microsecond')::text	22007
+SELECT (interval 'P17Y16M25DT25M3S' < interval '24:11:39.3639 1.4 secs 59 mons 1 second')::text, (interval '30.188715 y 30 months ago' = interval '61 us 29 d -3 ms')::text	22007
+SELECT (timestamp '2000-07-13 00:23:43' + interval '-100:04:15 -30.95 mons -61.3209 days ago')::text	ok	2003-04-16 04:27:58
+SELECT justify_hours(interval '@ -30 hours -100 millisecond 1000 month 12:05 ago')::text, justify_days(interval '7.55716207 second')::text, justify_interval(interval '24:16:13 1 year')::text	22007
+SELECT (date '2024-11-20' + interval '3 seconds -31.916686 mon')::text	ok	2022-03-23 11:59:12.888
+SELECT (interval '12:35 3 minute' - interval '1 sec 02:05 2.052397 s')::text	22007
+SELECT (interval '2.1841 d 0 week' < interval '-100 hours 100 day -60.5522 minutes 3 days')::text, (interval '100 seconds 60 microsecond' = interval '0 hours')::text	22007
+SELECT (timestamp '2040-06-08 07:12:44' - timestamp '2023-04-22 21:51:36')::text	ok	6256 days 09:21:08
+SELECT (interval '24:52' + interval 'P3YT33M24S')::text	ok	3 years 25:25:24
+SELECT (interval '31 day 61 microsecond 2 millennium -1 millisecond' * 2)::text	ok	4000 years 62 days -00:00:00.001878
+SELECT age(timestamp '2024-09-20 05:30:13', timestamp '2025-08-08 18:13:22')::text	ok	-10 mons -18 days -12:43:09
+SELECT (interval '0.3970988 year -7 millennium 0 us 365 s')::text	ok	-6999 years -7 mons +00:06:05
+SELECT (interval '-7-6')::text	ok	-7 years -6 mons
+SELECT age(timestamp '1999-10-01 11:09:39', timestamp '2024-02-06 11:36:59')::text	ok	-24 years -4 mons -5 days -00:27:20
+SELECT (interval '60 y' / 0.5)::text	ok	120 years
+SELECT extract(quarter from interval '100.39 week 0 minute ago')::text	ok	1
+SELECT (interval '30 mons 31.5 mon -365.33501002 second' - interval '30576 years -24 hours')::text	22007
+SELECT (interval '-12-6' * 1.5)::text	ok	-18 years -9 mons
+SELECT (interval '0.8 decade 1000 seconds 30 year 02:49:59' - interval '12 h')::text	22007
+SELECT extract(hour from interval '31.1327769 min 01:17:50 12 microsecond')::text	22007
+SELECT (date '2024-04-12' + interval '1 week 2 years 24 microsecond')::text	ok	2026-04-19 00:00:00.000024
+SELECT (timestamptz '2024-06-07 02:05:06+00' + interval 'P14Y1W5DT7H23M29S')::text	ok	2038-06-19 11:28:35+02
+SELECT (interval '1000 second 0 century -12:04:17 61.205 m' + interval '5139:24:22.43 -0 millennium 2 month 31.592052 mins')::text	22007
+SELECT (interval '12:10:16 61 years' < interval '12 h -02:02:49 -100 mons')::text, (interval '3 months 12:42:11 -77664.3 min 29 s' = interval 'P22M3W37DT18H')::text	22007
+SELECT (timestamp '0066-04-13 22:39:38' - timestamp '2022-05-20 10:54:09')::text	ok	-714450 days -12:14:31
+SELECT (timestamptz '2023-07-09 22:59:38+00' + interval '-60.791 min 1000 hour')::text	ok	2023-08-20 15:58:50.54+02
+SELECT (timestamptz '2025-08-27 06:26:04+00' + interval 'P3Y')::text	ok	2028-08-27 08:26:04+02
+SELECT (timestamp '1987-09-14 16:35:36' + interval '1.22 mon')::text	ok	1987-10-21 06:59:36
+SELECT (timestamp '2000-10-26 23:50:38' - timestamp '2030-05-12 05:24:07')::text	ok	-10789 days -05:33:29
+SELECT (interval '24.8 minutes')::text	ok	00:24:48
+SELECT (timestamp '2000-01-20 04:05:33' + interval '29 microsecond')::text	ok	2000-01-20 04:05:33.000029
+SELECT (date '2023-10-02' + interval '232 minute 29 second 01:16:47.3679331 1000.101667 mon')::text	22007
+SELECT (interval '1000 sec 31 months 30 second 59 millisecond' * 12)::text	22007
+SELECT (timestamp '2025-11-26 10:00:47' - timestamp '2024-09-12 16:55:36')::text	ok	439 days 17:05:11
+SELECT (interval '-3-4')::text	ok	-3 years -4 mons
+SELECT (timestamp '1999-11-29 16:10:47' - timestamp '1999-04-02 10:00:52')::text	ok	241 days 06:09:55
+SELECT (interval '00:54:53.42096 -60 week' / 2)::text	ok	-210 days +00:27:26.71048
+SELECT (timestamptz '2025-06-14 07:29:48+00' + interval '59 y 1000.734 y 12 ms -29 mons')::text	22007
+SELECT (interval '+24:53:41.080 13865 min -7 ms ago' - interval '30 s -1 hours')::text	22007
+SELECT (interval '31.61056 minute 61.2034 weeks 30 second -59 us' + interval '5002:57:36.051742 -100 hour')::text	22007
+SELECT (interval '30 hour 7 sec')::text	ok	30:00:07
+SELECT (interval '-2 weeks 0 months -365 hours' - interval 'P17Y21M24DT4H75M31S')::text	ok	-18 years -9 mons -38 days -370:15:31
+SELECT (timestamptz '2023-02-13 07:21:45+00' + interval '2 s 38252 sec -0 ms -00:50:54')::text	22007
+SELECT (interval 'P20Y29M10DT28H86M-3.157S' / -3)::text	ok	-7 years -5 mons -23 days -17:48:38.947667
+SELECT (interval '29 week 02:09:15 61 mon' < interval '1 days 01:22')::text, (interval '24.6289323 min' = interval '81837.7586 sec')::text	ok	false	false
+SELECT (date '8496-03-23' + interval '-29.2 mon 60 s -30.5 sec 24 s')::text	22007
+SELECT (interval '6295:47:11 30.300139 m' < interval '-59 secs')::text, (interval '12:30:31 3 days 7 mons -3.471 secs' = interval '62252 s 30.1 hours -100.3 day')::text	22007
+SELECT (interval '29 decade' < interval '0 ms 00:14:57 -1 mins')::text, (interval 'P22M26DT16M' = interval '7 millennium 100:43:08 ago')::text	22007
+SELECT (interval '365.0 months' - interval '-24:43:25.8 -60.0 min')::text	22007
+SELECT (interval '-365.8 century 23:13:01.2074588 100.678548 microsecond')::text	22007
+SELECT (interval '@ 23:40:00 0.89929 mon 61 mons 100 y' - interval '00:41:26.6321 100.6671070 millisecond')::text	22007
+SELECT (interval '365 days' * 0.3333333)::text	ok	121 days 15:59:58.9488
+SELECT (interval '+24:54 59 ms -35483 hour -1 us' - interval '100:29:29 100 millennium')::text	22007
+SELECT (interval 'P13MT')::text	ok	1 year 1 mon
+SELECT (interval '100 years 1000 secs 1 us 59 months' / -3)::text	ok	-34 years -11 mons -20 days -00:05:33.333334
+SELECT extract(year from interval '02:24:29 31.6 min 29 secs 365 seconds')::text	22007
+SELECT (interval '24:40:50' + interval 'P19DT7S')::text	ok	19 days 24:40:57
+SELECT (interval '-74163.16810 minute')::text	ok	-1236:03:10.086
+SELECT (interval '@ -22784.0 millennium 59 minute' - interval '24.52299 weeks 12 mon 100 y')::text	ok	-22784101 years -171 days -14:52:44.352
+SELECT (interval '-3 month ago')::text	ok	3 mons
+SELECT (interval '31 seconds 30 microsecond' * 12)::text	ok	00:06:12.00036
+SELECT (interval '24 month 100 mon 61.3668355 month 1.3176 seconds' < interval '1000 millennium 1.013761 m 61 century')::text, (interval '-01:03:12 -29 months' = interval 'P15Y11MT13H')::text	22007
+SELECT age(timestamp '2000-07-12 15:47:16', timestamp '2000-02-26 11:30:02')::text	ok	4 mons 15 days 04:17:14
+SELECT (interval '-1 ms' < interval '100:38 1 years 3 millennium')::text, (interval '@ 61 d 365 minute 31 hour ago' = interval '30 millennium 24:25:24 0 m 0 week')::text	22007
+SELECT (date '1999-04-07' + interval '-2.89661 mon 100 m')::text	ok	1999-01-11 04:06:26.88
+SELECT (interval '1 mons 60829 minute 2 minutes 0 us' + interval '-6-12 01:59:39.28')::text	22007
+SELECT justify_hours(interval '60.7 months -100 week')::text, justify_days(interval '1000 sec')::text, justify_interval(interval '29 hours 1.489 day 59.193273 millisecond')::text	ok	5 years -679 days	00:16:40	2 days 16:44:09.659193
+SELECT (interval '12 weeks')::text	ok	84 days
+SELECT (interval '-59 millisecond -1000 ms +9159:48' - interval '-14-4')::text	22007
+SELECT (interval '-31 millennium 7 min 23:10' - interval 'P9Y2M')::text	22007
+SELECT (interval '16-1 100:34:55' / -3)::text	ok	-5 years -4 mons -10 days -33:31:38.333333
+SELECT (interval '+02:37:43.566 2 hour -1 year')::text	22007
+SELECT (interval '365 century 12.88125 microsecond 70171.0581749 months')::text	ok	42347 years 7 mons 1 day 17:53:09.340813
+SELECT extract(quarter from interval '-12-11')::text	ok	-2
+SELECT (interval '31 hour 100:45:54 30 millisecond')::text	22007
+SELECT (interval '+01:07:13.88271 ago')::text	ok	-01:07:13.88271
+SELECT (interval 'P0Y7M5W38DT20H1S' - interval '-12 mons -60 days 6113:52:10.243338 -3 mins')::text	22007
+SELECT (interval '61.21170447 hour 30 minutes 29 mon -61 seconds' * -0.25)::text	ok	-7 mons -7 days -27:25:25.284023
+SELECT (interval '1 year 100 hour 59.463435 week' + interval '7 us')::text	ok	1 year 416 days 105:51:25.488007
+SELECT (interval '0-9' * 0.000001)::text	ok	00:00:23.328
+SELECT (interval '7 month -2.055423 mins 12.517 minute ago')::text	22007
+SELECT (interval '59 mons 24:37:36 7.364 years 24.27429282 d')::text	ok	12 years 3 mons 24 days 24:37:36
+SELECT (interval '@ -365 d -7.026318 week')::text	ok	-414 days -04:25:17.1264
+SELECT (timestamp '6027-07-06 05:21:05' + interval '365 day -2 sec')::text	ok	6028-07-05 05:21:03
+SELECT (interval '29 weeks 02:57 1000.47460 y -59.095028 millisecond' / -3)::text	22007
+SELECT (timestamp '1999-07-04 01:51:28' - timestamp '1999-04-18 21:22:50')::text	ok	76 days 04:28:38
+SELECT (interval '25:17 29 month 59 sec 30 microsecond')::text	22007
+SELECT age(timestamp '2023-07-21 04:45:36', timestamp '2023-12-22 11:48:05')::text	ok	-5 mons -1 days -07:02:29
+SELECT (interval 'P23M' + interval '77686 second 2 months 02:00:37.6')::text	22007
+SELECT (timestamptz '2023-06-14 05:05:31+00' + interval '00:32 -60.93626 secs -365 us -29 y')::text	22007
+SELECT (timestamp '2023-06-20 16:00:14' + interval '12:44:42')::text	ok	2023-06-21 04:44:56
+SELECT (timestamp '2000-11-20 17:50:38' - interval 'P1Y4M2DT55M59S')::text	ok	1999-07-18 16:54:39
+SELECT age(timestamp '1999-10-10 14:50:57', timestamp '2023-07-15 23:47:10')::text	ok	-23 years -9 mons -5 days -08:56:13
+SELECT (interval '0.6 secs')::text	ok	00:00:00.6
+SELECT (interval 'P15Y22M0WT60S' * 7)::text	ok	117 years 10 mons 00:07:00
+SELECT (timestamp '1972-12-10 08:52:25' - timestamp '5709-03-29 12:55:03')::text	ok	-1364655 days -04:02:38
+SELECT (interval 'P4Y9DT8H')::text	ok	4 years 9 days 08:00:00
+SELECT (interval '12 us 12 month')::text	ok	1 year 00:00:00.000012
+SELECT (timestamptz '2023-12-05 08:51:15+00' + interval '-12 seconds')::text	ok	2023-12-05 09:51:03+01
+SELECT (interval '1000 millisecond 31.70107 week')::text	ok	221 days 21:46:48.136
+SELECT (interval '-24.8 second -24.35 sec 100:43:54.70082 -2 millisecond')::text	22007
+SELECT extract(month from interval '-29 month 0 h')::text	ok	-5
+SELECT (interval '365 decade 7.728414 decade 2 days -61 secs')::text	22007
+SELECT (interval '0 microsecond')::text	ok	00:00:00
+SELECT (date '3878-07-14' + interval '1000 weeks')::text	ok	3897-09-12 00:00:00
+SELECT (interval '+12:24 2.62025 week' - interval '-365 decade')::text	ok	3650 years 18 days 12:24:00
+SELECT (interval 'P9Y7M3WT20H8M7S' * 0.000001)::text	ok	00:04:59.966887
+SELECT (interval '100 d 100:34:48 ago' * -0.25)::text	ok	25 days 25:08:42
+SELECT (interval '3 hours' < interval '1000 seconds')::text, (interval '@ 24 day' = interval '-1971:31:50 0 d 12.088850 millennium ago')::text	ok	false	false
+SELECT (timestamp '1999-11-09 15:08:28' - timestamp '2024-04-17 11:31:21')::text	ok	-8925 days -20:22:53
+SELECT (date '2025-11-28' + interval '1.22928764 second 29 mons -29 y 0 ms')::text	22007
+SELECT (interval '-15-4 24:48:25' + interval '24 s -24:09 31 microsecond')::text	22007
+SELECT (interval '12.960287 d 1 microsecond 7 second' / -0.25)::text	ok	-48 days -92:11:43.187204
+SELECT (timestamp '2025-07-18 18:17:05' - timestamp '2023-09-02 05:10:17')::text	ok	685 days 13:06:48
+SELECT (interval '0 m 3 millennium 01:35:01')::text	22007
+SELECT (timestamp '2025-01-20 00:59:58' - interval '59 day 100:23:07 -7 d 365.0806 second')::text	22007
+SELECT (interval '+00:00:39 30 d -24 days ago' * 12)::text	22007
+SELECT extract(second from interval '-100 second 100 day -29 century')::text	ok	-40.000000
+SELECT (interval '+23:02:05.52563 -29.29135 secs' + interval '13636 min')::text	22007
+SELECT (interval '24:15:38 31 min -61 mins')::text	22007
+SELECT (interval 'P3WT15H65M2S')::text	ok	21 days 16:05:02
+SELECT (interval 'P10DT16M' + interval 'P16Y11D')::text	ok	16 years 21 days 00:16:00
+SELECT (interval '100 sec 02:52:22 -100 m 61 min' - interval '-365 mon')::text	22007
+SELECT (timestamp '1944-12-06 04:59:37' - timestamp '1087-07-01 17:10:22')::text	ok	313170 days 11:49:15
+SELECT (interval '-17-2')::text	ok	-17 years -2 mons
+SELECT (interval '6-3' < interval '-2232:44:09 -7.7390362 day')::text, (interval 'P17Y20M0W11DT14H' = interval '100 months -44781 microsecond 00:51:19')::text	22007
+SELECT (interval '@ -365 day -3 minute 30.28 min 100:11' < interval '@ 1 hours 12.7424876 week')::text, (interval '-31 century 25:52 3 mon' = interval '12.2 sec -24:54:27 30.340 millisecond')::text	22007
+SELECT (timestamp '2025-09-27 09:35:54' + interval 'P5M28DT8M1000S')::text	ok	2026-03-27 10:00:34
+SELECT (interval '7.001961 seconds 365.27685556 day 7.122 minute' * 12)::text	ok	4380 days 81:10:55.70814
+SELECT (timestamp '2024-04-28 14:10:40' + interval '5-3')::text	ok	2029-07-28 14:10:40
+SELECT (interval '2 m 100 seconds 100.30133243 minute 23:40' / 0.3333333)::text	22007
+SELECT (interval '-0 day 2.42 days 23:03:22')::text	22007
+SELECT age(timestamp '2024-07-10 05:20:51', timestamp '2024-06-04 10:56:50')::text	ok	1 mon 5 days 18:24:01
+SELECT (interval 'P20Y20M1W')::text	ok	21 years 8 mons 7 days
+SELECT (interval '0 month')::text	ok	00:00:00
+SELECT (interval '60.63893263 s 24 second')::text	22007
+SELECT (timestamptz '2024-12-21 16:51:11+00' + interval 'P23M3D')::text	ok	2026-11-24 17:51:11+01
+SELECT (interval '-59 millisecond' * 0.5)::text	ok	-00:00:00.0295
+SELECT extract(epoch from interval '31 hour 0.75666 day 100 year 29 secs')::text	ok	3155937004.424000
+SELECT (timestamptz '2024-10-01 11:05:19+00' + interval '-12.041601 second ago')::text	ok	2024-10-01 13:05:31.041601+02
+SELECT (interval '1 year' - interval '-1-4')::text	ok	2 years 4 mons
+SELECT age(timestamp '1905-12-31 19:38:55', timestamp '2025-06-17 10:35:22')::text	ok	-119 years -5 mons -16 days -14:56:27
+SELECT (interval '31 min 61.8865111 minute' - interval '59 millisecond 30 ms')::text	22007
+SELECT (interval '-12 ms ago' / -3)::text	ok	-00:00:00.004
+SELECT (interval '-1 microsecond')::text	ok	-00:00:00.000001
+SELECT (interval '-18-11' / 2)::text	ok	-9 years -5 mons -15 days
+SELECT (interval '100.15450 weeks 0 seconds -3.4789 mons -3 days')::text	ok	-3 mons +684 days -06:51:07.2
+SELECT (interval '1 hour 30 century' - interval '-100:21:34 -29 us ago')::text	22007
+SELECT (interval '-12 mins 1.992 months 100 min')::text	22007
+SELECT (timestamp '1970-01-02 22:23:26' - timestamp '2024-06-21 04:52:34')::text	ok	-19893 days -06:29:08
+SELECT age(timestamp '2025-07-17 07:45:43', timestamp '1961-10-03 04:08:48')::text	ok	63 years 9 mons 14 days 03:36:55
+SELECT (interval '-1 mins 12 hours 7 millisecond 59 y' * 7)::text	ok	413 years 83:53:00.049
+SELECT (interval '7 months 60 century 61 seconds' + interval '1000 mons 1 minute')::text	ok	6083 years 11 mons 00:02:01
+SELECT (interval '+12:30:13 ago')::text	ok	-12:30:13
+SELECT (timestamptz '2023-09-16 12:05:55+00' + interval 'P9Y13M1W5DT19H75M100S')::text	ok	2033-10-29 10:22:35+02
+SELECT (timestamptz '2023-05-13 07:26:20+00' + interval '31 century +12:45 -60.072 mins')::text	22007
+SELECT (interval '-61 seconds -60 d 59.976242 minute 25:39' * 7)::text	22007
+SELECT (timestamptz '2025-02-09 20:52:46+00' + interval '-1000 sec +00:41')::text	22007
+SELECT age(timestamp '2000-01-23 19:40:53', timestamp '0936-03-14 09:54:14')::text	ok	1063 years 10 mons 9 days 09:46:39
+SELECT extract(century from interval '7 millisecond -12537 y 60 millennium')::text	ok	474
+SELECT (interval '2 d 7 week' * 1.5)::text	ok	76 days 12:00:00
+SELECT (interval 'P4YT89M1000.07532S' + interval '7-11')::text	ok	11 years 11 mons 01:45:40.07532
+SELECT (interval '29 hour 7 secs' / 12)::text	ok	02:25:00.583333
+SELECT (interval '-00:25:42 -29 ms 7 us 29 mins' + interval '-24 weeks 23:44 -2.54 weeks -365.347 sec')::text	22007
+SELECT (interval '59 millisecond 23:09:10 31 millisecond 30 weeks' * 2)::text	22007
+SELECT (interval '24 ms 61.84 millennium 3 days 60.37 months')::text	ok	61845 years 14 days 02:24:00.024
+SELECT (interval '30 s 24 mon')::text	ok	2 years 00:00:30
+SELECT (interval '60.96381 minute -100.4 century' * 7)::text	ok	-70280 years +07:06:44.8002
+SELECT (interval '1000 month -29.1 m')::text	ok	83 years 4 mons -00:29:06
+SELECT (timestamp '2025-05-03 16:17:23' - interval '30.044831 week 0 minute')::text	ok	2024-10-05 08:45:29.2112
+SELECT (timestamptz '2023-06-10 18:48:32+00' + interval '0 ms 61 minute')::text	ok	2023-06-10 21:49:32+02
+SELECT (interval '31 year')::text	ok	31 years
+SELECT (interval '0 hour -24:32:34 ago' + interval '-1765:20 2.2555059 millisecond ago')::text	22007
+SELECT age(timestamp '2061-08-25 11:10:45', timestamp '1227-12-07 14:50:24')::text	ok	833 years 8 mons 17 days 20:20:21
+SELECT extract(millisecond from interval '@ 25:51 13951 months')::text	ok	0.000
+SELECT (interval '12 hours -100 ms -2.49958507 day -30 months')::text	ok	-2 years -6 mons -2 days +00:00:35.749952
+SELECT (interval '0.3 mons 12.4 seconds 29.745 second')::text	22007
+SELECT (interval '59.0 d +25:50:17.9728')::text	ok	59 days 25:50:17.9728
+SELECT (date '1974-01-14' + interval '-29.89598227 hour 59.62293673 hours')::text	22007
+SELECT (interval 'P2WT7H73M3S' * 0.000001)::text	ok	00:00:01.239183
+SELECT (timestamp '2000-04-18 16:40:51' + interval '2 sec -29 days ago')::text	ok	2000-05-17 16:40:49
+SELECT (interval '5-11')::text	ok	5 years 11 mons
+SELECT (timestamp '1999-04-06 18:46:56' + interval '-1 seconds -12 ms -1 ms')::text	22007
+SELECT age(timestamp '1956-10-26 20:21:41', timestamp '7040-04-05 18:33:53')::text	ok	-5083 years -5 mons -9 days -22:12:12
+SELECT (interval '365 years -30 minutes 365 second +12:40:51.37' * 2)::text	22007
+SELECT (interval '97919.5 h')::text	ok	97919:30:00
+SELECT (timestamptz '2023-01-02 01:25:05+00' + interval '31.96936327 min 02:20:50 12 d')::text	22007
+SELECT (interval '365 years')::text	ok	365 years
+SELECT (interval '31 day 2.7238 days 24.6918951 millisecond')::text	22007
+SELECT justify_hours(interval '365.48 weeks ago')::text, justify_days(interval 'P18Y')::text, justify_interval(interval '-7 month')::text	ok	-2558 days -08:38:24	18 years	-7 mons
+SELECT (interval '1.7933258 decade 1000 d' - interval '3 century 31 sec 100.13254426 months -60 microsecond')::text	ok	-290 years -5 mons +997 days -23:26:25.72186
+SELECT (timestamptz '2023-10-15 03:17:25+00' + interval '-31 hours 12.0101472 day 44769 week')::text	ok	2881-10-29 22:32:01.71808+01
+SELECT (interval '17-0 8955:18:58')::text	ok	17 years 8955:18:58
+SELECT (interval '1 day')::text	ok	1 day
+SELECT (interval '-100 weeks' * 1.5)::text	ok	-1050 days
+SELECT (timestamp '3898-05-15 08:35:14' - interval '-12 min 61 mon')::text	ok	3893-04-15 08:47:14
+SELECT (interval '31 millennium' * 7)::text	ok	217000 years
+SELECT (interval '3 century 60 second 11055.48083069 second 8001:40:26.8875867' * -0.25)::text	22007
+SELECT (timestamp '2097-07-26 23:15:10' + interval 'P')::text	22007
+SELECT (timestamp '2000-03-17 18:43:13' - timestamp '1999-11-25 19:45:19')::text	ok	112 days 22:57:54
+SELECT (timestamp '2000-08-19 19:43:13' + interval '@ 25:53:42.938')::text	ok	2000-08-20 21:36:55.938
+SELECT (interval '2.62504 weeks 30 minutes 60.07888 century -59.474 d ago' * 2)::text	ok	-12015 years -10 mons +82 days 03:44:18.816
+SELECT (timestamp '2024-05-14 21:28:01' - timestamp '7307-06-29 18:30:01')::text	ok	-1929620 days -21:02:00
+SELECT (timestamptz '2024-01-07 01:20:18+00' + interval '@ 25:09:02 -12.22 days 1000 minutes')::text	22007
+SELECT (interval 'P1M25D' - interval '-1 month 12 month 100:43:20.394')::text	22007
+SELECT (interval 'P13MT' * 1.5)::text	ok	1 year 7 mons 15 days
+SELECT (interval 'P5Y7M3W34DT')::text	ok	5 years 7 mons 55 days
+SELECT (timestamp '2025-05-03 03:23:31' + interval '19-7 12:13:40.8')::text	ok	2044-12-03 15:37:11.8
+SELECT (interval '100:01 60 secs')::text	22007
+SELECT (interval '01:55:19 -3 mon -31 mins -31 hour' - interval 'P11Y2M')::text	22007
+SELECT (interval '24:07:44.889 1.7547167 secs ago')::text	22007
+SELECT (interval '61 seconds 30 ms -0.927458 decade 1000 seconds' < interval '-9995:21 ago')::text, (interval '@ -59 seconds 12 mins -0 weeks' = interval '59 minute 59 us 61 us -60 us')::text	22007
+SELECT (interval '00:11:40.55' - interval 'P18M25D')::text	ok	-1 years -6 mons -25 days +00:11:40.55
+SELECT (interval '3 years 0 mon -7 h -31 millisecond ago' / 12)::text	ok	-3 mons +00:35:00.002583
+SELECT (interval '-1 y 30.97419 minute')::text	ok	-1 years +00:30:58.4514
+SELECT (interval 'P4M19DT5H15M0.1S' < interval '24:18:28 -31 year -61 hours -30 day')::text, (interval '@ -3 months 0 secs ago' = interval '-3 days 29 hour 365 millennium')::text	22007
+SELECT (timestamp '1999-08-20 12:59:01' + interval '1 y +100:02:23.2952357')::text	ok	2000-08-24 17:01:24.295236
+SELECT justify_hours(interval 'P5MT9H-61S')::text, justify_days(interval '@ 100.94 millennium -61.40 y')::text, justify_interval(interval '24 mon')::text	ok	5 mons 08:58:59	100878 years 7 mons	2 years
+SELECT (interval '24 millennium 0 d 30 secs 60.1 y')::text	ok	24060 years 1 mon 00:00:30
+SELECT (interval '1000.2888 mons -1.998 d' / 0.5)::text	ok	166 years 8 mons 14 days -16:01:55.2
+SELECT (interval '13-10')::text	ok	13 years 10 mons
+SELECT (interval '31.2 minute 60.9447 years -24:30 61 month')::text	22007
+SELECT age(timestamp '2025-02-13 02:10:11', timestamp '1989-10-29 10:54:07')::text	ok	35 years 3 mons 14 days 15:16:04
+SELECT (interval 'P12DT46M53985S' + interval '-61 months 29 month -2 secs 61 weeks')::text	22007
+SELECT age(timestamp '2081-09-16 14:36:59', timestamp '1999-10-08 10:30:55')::text	ok	81 years 11 mons 8 days 04:06:04
+SELECT (timestamptz '2024-05-06 04:20:34+00' + interval '60 second 31.1332911 s -12.415195 weeks -29.07 millisecond ago')::text	22007
+SELECT (interval '15-12')::text	22015
+SELECT (interval '-24.23515 year' / 2)::text	ok	-12 years -1 mons -15 days
+SELECT (timestamp '7075-06-07 21:53:02' + interval '21119 d 24 us -31 second 29.7316555 year')::text	ok	7163-01-01 21:52:31.000024
+SELECT (timestamp '2025-02-21 02:00:44' + interval '365.289 day 924:24:44')::text	ok	2026-03-31 21:21:37.6
+SELECT (interval '-100 millisecond -61 weeks 02:25:01')::text	22007
+SELECT (timestamp '2000-11-04 04:14:54' - timestamp '2023-01-31 15:44:55')::text	ok	-8123 days -11:30:01
+SELECT justify_hours(interval '-11-8')::text, justify_days(interval '100.126 minute 24:07:16 -61 min')::text, justify_interval(interval '@ -30.1048 second 61.0062 mins 1 ms')::text	22007
+SELECT (interval '@ 61.004 min 365 secs -61 millisecond')::text	ok	01:07:05.179
+SELECT (interval 'P19Y8M39D')::text	ok	19 years 8 mons 39 days
+SELECT age(timestamp '2024-03-26 20:16:25', timestamp '2025-07-15 07:56:27')::text	ok	-1 years -3 mons -19 days -11:40:02
+SELECT (interval 'P5M')::text	ok	5 mons
+SELECT (interval '@ 30 mins 60.09 decade 3.19069 hour')::text	ok	600 years 11 mons 03:41:26.484
+SELECT (interval 'P0M13D')::text	ok	13 days
+SELECT (interval '3.664357 months -100 day +342:55' / -3)::text	ok	-1 mons +27 days -121:45:04.448
+SELECT (timestamptz '2025-12-09 14:25:08+00' + interval '02:12')::text	ok	2025-12-09 17:37:08+01
+SELECT (timestamp '2000-01-24 15:01:14' - interval '00:28:34.34 100 microsecond -0 hours')::text	22007
+SELECT (timestamp '2000-12-08 05:53:25' - timestamp '2025-01-20 10:31:47')::text	ok	-8809 days -04:38:22
+SELECT (timestamptz '2023-09-14 22:28:12+00' + interval '5471:40:44.224 31 minutes')::text	22007
+SELECT (interval '12 mins 1000.5393686 week 12.19979569 week -61 months' + interval '3 century 365 years 3 week')::text	22007
+SELECT (interval '84318 m 0 months 1000.86 h 0 min' + interval '1000.39638 millisecond 3 week 60 minute')::text	22007
+SELECT (timestamp '2000-06-26 03:32:37' - interval '0 months -31.7 y -30 minute 24 ms')::text	ok	2032-02-26 04:02:36.976
+SELECT age(timestamp '2024-08-25 11:28:56', timestamp '1999-09-29 15:15:12')::text	ok	24 years 10 mons 25 days 20:13:44
+SELECT (timestamp '1986-07-16 08:48:49' + interval '29 hour -23:00:59.890253 -60.30766308 second 30 d ago')::text	22007
+SELECT (interval '60 year' * 0.5)::text	ok	30 years
+SELECT (interval '2.231 days -1000 sec -23:17:35 100 years' + interval '-90258 days 60 microsecond 24 us 0 ms')::text	22007
+SELECT extract(month from interval '31 millisecond 00:18:04.9254460')::text	22007
+SELECT (timestamptz '2023-09-16 00:26:22+00' + interval '60 day 24:50:22.24414 24 microsecond')::text	22007
+SELECT (interval '8441:55:33 -12.777 mins' < interval '-365.0775494 sec')::text, (interval '-0.12989657 week 65816 ms 59 h ago' = interval '59 minutes 1.719 seconds')::text	22007
+SELECT age(timestamp '1940-07-09 20:34:22', timestamp '2024-06-30 22:40:15')::text	ok	-83 years -11 mons -21 days -02:05:53
+SELECT (interval 'P2Y17M3W28DT7H6M61S')::text	ok	3 years 5 mons 49 days 07:07:01
+SELECT (interval '-60.06144840 millisecond -12.094828 year 31 mins 66221 mins' + interval 'P11Y14M')::text	22007
+SELECT (interval 'P10Y23M')::text	ok	11 years 11 mons

@@ -344,8 +344,9 @@ and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
 every object: objects belong to their schema's owner here, and `ALTER
 SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
 `ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
-(`jsonb` loads as [JSONB](sql-json.md#jsonb), `json` as text) and
-intervals mixing months with days.
+(`jsonb` loads as [JSONB](sql-json.md#jsonb), `json` as text).
+Intervals load as PostgreSQL's when the restore runs under
+`interval_model = postgresql` (a server's).
 
 ## Dumping with PostgreSQL's pg_dump
 
@@ -432,6 +433,15 @@ keeps, its own features included.
   (`boolean_text = postgresql`): `true` and `false` from a cast or `||`,
   `t` and `f` from `concat` and `format`; the library writes SQL's `TRUE`
   and `FALSE`.
+- Over the server, `INTERVAL` is PostgreSQL's interval
+  (`interval_model = postgresql`): months, days and microseconds, read,
+  printed, compared (a month as 30 days), computed and sent on the wire,
+  text and binary, as PostgreSQL 16 does, with `justify_*`,
+  `make_interval` and `age` ([PostgreSQL's interval](sql.md#postgresqls-interval)).
+  An interval's time can reach 2562047788 hours as there; a datetime
+  stays within the years 1 to 9999. `abs(interval)` and a unary `+` work
+  here where PostgreSQL has neither. The library keeps SQL's two interval
+  classes unless the setting says otherwise.
 - Prepared statements as PostgreSQL keeps them. The protocol's prepared
   statements (a driver's Parse) share PREPARE's names: `DEALLOCATE name`
   drops one (psycopg does when its cache of prepared statements is full)

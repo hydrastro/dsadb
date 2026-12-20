@@ -1404,6 +1404,55 @@ and EPOCH, each with the interval's sign, and RANGE window frames over
 datetime keys take interval offsets. Months stay below 10^9 and seconds
 below 10^14.
 
+### PostgreSQL's interval
+
+```sql
+SET interval_model = postgresql;                 -- a server's default
+SELECT INTERVAL '1 month 15 days 02:00';          -- 1 mon 15 days 02:00:00
+SELECT INTERVAL '1 month' = INTERVAL '30 days';   -- true
+SELECT TIMESTAMP '2024-01-31' + INTERVAL '1 month 1 day';   -- 2024-03-01 00:00:00
+SELECT INTERVAL '1 mon 2 days 03:04:05' * 1.7, now() - created FROM orders;
+SELECT justify_interval(INTERVAL '1 mon -1 hour'), age(TIMESTAMP '2001-04-10', TIMESTAMP '1957-06-13'),
+       make_interval(days => 10, hours => 2), EXTRACT(EPOCH FROM INTERVAL '1 month');
+CREATE TABLE shifts (id INT, took INTERVAL, cut INTERVAL HOUR TO MINUTE, fine INTERVAL(2));
+```
+
+Under `interval_model = postgresql` every `INTERVAL` (a type, a CAST, a
+literal) is PostgreSQL's interval: months, days and microseconds kept
+apart, each with its own sign, as PostgreSQL keeps them. Its text is
+PostgreSQL's in both directions: quantities with units in any order
+(`'1 year 2 mons'`, `'1.5 years'`, `'3 days 04:05:06'`, `'@ 2 hours
+ago'`), SQL's `Y-M` and `D H:M:S` with a sign per field, ISO 8601's
+`P1Y2M3DT4H5M6S` and its alternative forms, a field at most once; it
+prints as `1 year 2 mons 3 days 04:05:06.5`. A qualifier keeps its fields
+(`'1 year 2 months 3 days'::interval month` is `1 year 2 mons`) and gives
+a bare number its unit (`INTERVAL '24' HOUR` is `24:00:00`); `INTERVAL(p)`
+and `SECOND(p)` round the seconds to p places.
+
+Comparisons, grouping, DISTINCT, joins, indexes and sorting take a month
+as 30 days and a day as 24 hours, so `'1 mon'`, `'30 days'` and `'720
+hours'` are one value (MIN and MAX return the last of equal ones, as
+PostgreSQL's). Arithmetic is PostgreSQL's: intervals add field by field;
+numbers multiply and divide them with fractions cascading down (a month
+to 30 days, a day to 24 hours); a datetime moves by months (the day kept
+within the month), then days on the calendar, then the time, a
+timestamptz in the session's zone across daylight saving; DATE plus an
+interval is a TIMESTAMP; a timestamp minus a timestamp is days and a time
+below 24 hours. An untyped string beside a datetime or an interval takes
+PostgreSQL's reading (`time '10:00' + '1 hour'`, `timestamp '2024-01-02'
+- '2024-01-01'`). EXTRACT reads every field (an epoch takes a year as
+365.25 days), SUM and AVG add field by field, and `justify_hours`,
+`justify_days`, `justify_interval`, `make_interval` (by position or by
+name) and `age` (with one datetime: from today's midnight) are
+PostgreSQL's. The binary wire form is PostgreSQL's too. Months and days
+stay within 32 bits and microseconds within 64, as in PostgreSQL.
+
+A column keeps its type whatever the model says later. `pg_catalog.interval`
+names PostgreSQL's interval under either model, and `SHOW CREATE TABLE`
+and dumps write it so outside the model, so a dump restores under either.
+A statement prepared under one model is prepared again after `SET
+interval_model`.
+
 ## SQL-invoked functions
 
 ```sql

@@ -1237,6 +1237,38 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
         }
         return DB_OK;
     }
+    if (ins->op == OP_JUSTIFY_HOURS) return db_pgi_justify_hours(db, args, ins->offset, out);
+    if (ins->op == OP_JUSTIFY_DAYS) return db_pgi_justify_days(db, args, ins->offset, out);
+    if (ins->op == OP_JUSTIFY_INTERVAL) return db_pgi_justify_interval(db, args, ins->offset, out);
+    if (ins->op == OP_AGE) {
+        /* A timestamptz as its local datetime in the session's zone. */
+        db_value_t local[2];
+        int k;
+        for (k = 0; k < 2; k++) {
+            local[k] = args[k];
+            if (db_has_zone(args[k].type)) {
+                local[k] = db_zone_reading(db, &args[k]);
+                local[k] = db_zone_local(&local[k]);
+            }
+        }
+        return db_pgi_age(db, &local[0], &local[1], ins->offset, out);
+    }
+    if (ins->op == OP_MAKE_INTERVAL) {
+        long part[6];
+        int k;
+        for (k = 0; k < 6; k++) {
+            if (args[k].type == DB_INTEGER) part[k] = args[k].u.basic.integer;
+            else {
+                double d;
+                d = db_to_double(&args[k]);
+                if (d > 2147483647.0 || d < -2147483648.0)
+                    return db_fail_state(db, "22003", DB_RANGE, ins->offset, "integer out of range");
+                part[k] = (long)d;
+            }
+        }
+        return db_pgi_make(db, part[0], part[1], part[2], part[3], part[4], part[5], db_to_double(&args[6]),
+                           ins->offset, out);
+    }
     if (ins->op == OP_TIMESTAMPADD) return timestamp_add(db,ins,args,out);
     if (ins->op == OP_DATE_BIN || ins->op == OP_TIME_BUCKET) return bin_datetime(db, ins, args, out);
     if (ins->op == OP_ADD_MONTHS) return add_months(db, ins, args, out);

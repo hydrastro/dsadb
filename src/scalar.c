@@ -275,6 +275,31 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out=DB_BOOLEAN;
         return DB_OK;
     }
+    if (op == OP_JUSTIFY_HOURS || op == OP_JUSTIFY_DAYS || op == OP_JUSTIFY_INTERVAL) {
+        actual = (int)args->u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_any_interval(actual)) goto mismatch;
+        *out = DB_INTERVAL;
+        return DB_OK;
+    }
+    if (op == OP_AGE) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_DATE && db_zoneless(actual) != DB_TIMESTAMP)
+                goto mismatch;
+        }
+        *out = DB_INTERVAL;
+        return DB_OK;
+    }
+    if (op == OP_MAKE_INTERVAL) {
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_INTEGER && actual != DB_BIGINT &&
+                (i < 6 || !db_is_numeric(actual)))
+                goto mismatch;
+        }
+        *out = DB_INTERVAL;
+        return DB_OK;
+    }
     if (op == OP_LAST_DAY || op == OP_DAYS_IN_MONTH || op == OP_LEAP_YEAR) {
         actual = db_zoneless((int)args->u.basic.integer);
         if (actual != DB_DATE && actual != DB_TIMESTAMP && actual != DB_NULL && actual != DB_UNKNOWN)
