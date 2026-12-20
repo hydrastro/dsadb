@@ -1013,6 +1013,16 @@ static db_status_t put_value(copy_writer_t *w, const db_vector_t *v, size_t row,
         db_free(w->db, text);
         return status;
     }
+    if (v->type == DB_JSONB) {
+        /* A document as its JSON text, a string. */
+        size = db_jsonb_view_text(&v->texts[row], NULL, 0);
+        text = (char *)db_alloc(w->db, size + 1);
+        if (!text) return db_alloc_error(w->db);
+        (void)db_jsonb_view_text(&v->texts[row], text, size);
+        status = put_field(w, text, size, force_quote, DB_TEXT);
+        db_free(w->db, text);
+        return status;
+    }
     return put_field(w, v->texts[row].data, v->texts[row].size, force_quote, v->type);
 }
 

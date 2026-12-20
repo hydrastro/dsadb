@@ -158,6 +158,21 @@ def types_and_parameters(psycopg, server):
     a, b, ym, dt = cur.fetchone()
     check((a, b), ([1, 2, None], ["a b", 'c"d']), "arrays")
     check(dt, datetime.timedelta(days=3, hours=4, minutes=5, seconds=6.5), "interval")
+    # JSONB: documents as Python values, by text and binary, either way.
+    from psycopg.types.json import Jsonb
+    cur.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, d JSONB)")
+    doc = {"b": [1, 2.5, None, True], "a": {"x": "y\u00e9"}, "n": 1e2}
+    cur.execute("INSERT INTO docs VALUES (1, %s), (2, %s)", (Jsonb(doc), '[1, "two"]'))
+    for binary in (False, True):
+        c = conn.cursor(binary=binary)
+        c.execute("SELECT d FROM docs ORDER BY id")
+        check(c.fetchall(), [(doc,), ([1, "two"],)], ("jsonb", binary))
+        same = {"n": 100, "a": {"x": "y\u00e9"}, "b": [1, 2.5, None, True]}
+        c.execute("SELECT id FROM docs WHERE d = %s", (Jsonb(same),))
+        check(c.fetchall(), [(1,)], ("jsonb parameter", binary))
+        c.execute("SELECT d::text FROM docs WHERE id = 1")
+        check(c.fetchone(), ('{"a": {"x": "y\u00e9"}, "b": [1, 2.5, null, true], "n": 100.0}',),
+              ("jsonb text", binary))
     conn.commit()
     conn.close()
 

@@ -225,9 +225,37 @@ static int bind_list(db_stmt_t *stmt, size_t i, PyObject *list, db_t *db, int ba
     return status == DB_OK ? 0 : -1;
 }
 
+/* A parameter that wants a JSONB document: a str is its JSON text, any
+ * other value (dict, list, number, bool) what json.dumps makes of it. */
+static int bind_document(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
+{
+    PyObject *text;
+    const char *data;
+    Py_ssize_t size;
+    db_status_t status;
+    if (PyUnicode_Check(v)) {
+        text = v;
+        Py_INCREF(text);
+    } else {
+        text = PyObject_CallFunctionObjArgs(json_dumps, v, NULL);
+        if (!text) return -1;
+    }
+    data = PyUnicode_AsUTF8AndSize(text, &size);
+    status = data ? db_bind_untyped(stmt, i, data, (size_t)size) : DB_ERROR;
+    Py_DECREF(text);
+    if (!data) return -1;
+    if (status != DB_OK) {
+        raise_status(db, status);
+        return -1;
+    }
+    return 0;
+}
+
 static int bind_one(db_stmt_t *stmt, size_t i, PyObject *v, db_t *db)
 {
     db_status_t status;
+    if (v != Py_None && db_parameter_type(stmt, i) == DB_JSONB && !PyBytes_Check(v) && !PyByteArray_Check(v))
+        return bind_document(stmt, i, v, db);
     /* Scalars first: the collection checks below cost more. */
     if (v == Py_None) status = db_bind_null(stmt, i);
     else if (PyBool_Check(v)) status = db_bind_boolean(stmt, i, v == Py_True);
@@ -387,6 +415,19 @@ static PyObject *cell(const db_vector_t *v, size_t r)
     case DB_BINARY:
         t = &v->texts[r];
         return PyBytes_FromStringAndSize(t->data, (Py_ssize_t)t->size);
+    case DB_JSONB: {
+        /* A document as its JSON text, as PostgreSQL prints jsonb. */
+        PyObject *text;
+        char *json;
+        size_t n;
+        n = db_jsonb_view_text(&v->texts[r], NULL, 0);
+        json = (char *)PyMem_Malloc(n + 1);
+        if (!json) return PyErr_NoMemory();
+        (void)db_jsonb_view_text(&v->texts[r], json, n);
+        text = PyUnicode_DecodeUTF8(json, (Py_ssize_t)n, "strict");
+        PyMem_Free(json);
+        return text;
+    }
     case DB_BIGINT:
         return PyLong_FromString(v->texts[r].data, NULL, 10);
     case DB_DECIMAL:

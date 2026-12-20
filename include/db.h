@@ -31,6 +31,7 @@ typedef enum db_type {
     DB_INTERVAL_YM = 10, DB_INTERVAL_DT = 11,  /* INTERVAL YEAR TO MONTH, INTERVAL DAY TO SECOND */
     DB_BINARY = 12,                            /* BINARY, VARBINARY and BLOB: octet strings */
     DB_TIME_TZ = 13, DB_TIMESTAMP_TZ = 14,     /* TIME and TIMESTAMP WITH TIME ZONE */
+    DB_JSONB = 15,                             /* JSONB: a document in binary form */
     /* Collections: DB_ARRAY + t is an array of t, DB_MULTISET + t a
      * multiset of t (t is DB_NULL for an empty constructor's elements). */
     DB_ARRAY = 64, DB_MULTISET = 96
@@ -51,7 +52,9 @@ typedef struct db_text {
  * views are the shortest base-ten strings that strtod converts back to the
  * same IEEE 754 binary64 value. Interval views are [-]Y-M for year-month and
  * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. A collection's view is
- * an encoding read with db_collection_next. The unused pointer is NULL.
+ * an encoding read with db_collection_next. A JSONB view is the document
+ * in its binary form, which db_jsonb_view_text writes as JSON text. The
+ * unused pointer is NULL.
  * A statement set to db_raw_doubles reads DOUBLE columns as reals, the
  * binary64 values themselves, with texts NULL; otherwise reals is NULL. */
 typedef struct db_vector {
@@ -61,6 +64,11 @@ typedef struct db_vector {
     const db_text_t *texts;
     const double *reals;
 } db_vector_t;
+
+/* A JSONB view as JSON text, as PostgreSQL prints jsonb: at most room
+ * bytes of it written to out (which may be NULL); its whole length, or 0
+ * for bytes that are no document. */
+size_t db_jsonb_view_text(const db_text_t *view, char *out, size_t room);
 
 typedef struct db_batch {
     size_t row_count;

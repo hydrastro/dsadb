@@ -1524,6 +1524,12 @@ static int display_width(parser_t *p, int pair)
 static int scalar_target_type(parser_t *p, db_column_t *column)
 {
     db_type_t temporal;
+    if (keyword(p, "jsonb") && !p->quoted) {
+        /* PostgreSQL's jsonb: a document in binary form (jsonb.c). */
+        advance(p);
+        column->type = DB_JSONB;
+        return 1;
+    }
     if (keyword(p, "vector") && !p->quoted) {
         /* pgvector's VECTOR [(dimensions)]: DOUBLE PRECISION ARRAY[n]. */
         advance(p);
@@ -5208,10 +5214,18 @@ static int literal_default(parser_t *p, db_column_t *column)
          * MySQL write them: the string cast to the column's type. */
         if (p->status == DB_OK && value->type == DB_TEXT && !column->domain && !continues_expression(p) &&
             (db_is_numeric(column->type) || column->type == DB_BOOLEAN || db_is_temporal(column->type) ||
-             db_is_interval(column->type))) {
+             db_is_interval(column->type) || column->type == DB_JSONB)) {
             db_value_t typed, stored;
             db_value_clear(&stored);
             p->status = db_untyped_value(p->stmt->db, value, column->type, &typed, offset);
+            if (p->status == DB_OK && typed.type == DB_JSONB) {
+                /* DEFAULT '{}': the document, in the statement's arena. */
+                char *kept;
+                kept = db_arena_copy(p->stmt, typed.u.basic.text.data, typed.u.basic.text.size);
+                db_free(p->stmt->db, (void *)typed.u.basic.text.data);
+                typed.u.basic.text.data = kept;
+                if (!kept) p->status = db_alloc_error(p->stmt->db);
+            }
             if (p->status == DB_OK) p->status = db_copy_cell(p->stmt->db, column, &typed, &stored);
             if (p->status != DB_OK) {
                 p->stmt->db->error.offset = offset;
@@ -6123,6 +6137,7 @@ static void type_sql(const db_column_t *c, char *out)
         else if (c->char_limit > 0) sprintf(out, "VARBINARY(%ld)", c->char_limit);
         else strcpy(out, "BLOB");
         break;
+    case DB_JSONB: strcpy(out, "JSONB"); break;
     default:
         if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
         else if (c->char_limit > 0) sprintf(out, "VARCHAR(%ld)", c->char_limit);
@@ -7711,6 +7726,9 @@ static void collection_suffix(parser_t *p, db_column_t *column)
     if (db_is_collection(column->type)) {
         parse_fail(p, DB_TYPE, "a collection's elements cannot be collections"); return;
     }
+    if (column->type == DB_JSONB) {
+        parse_fail(p, DB_TYPE, "a collection's elements cannot be JSONB documents"); return;
+    }
     multiset = keyword(p, "multiset");
     if (p->token != TK_LBRACKET) advance(p);
     column->cardinality = 0;
@@ -7755,8 +7773,9 @@ static void base_column_type(parser_t *p, db_column_t *column)
     }
     else if (take_keyword(p, "text") || take_keyword(p, "tsvector") || take_keyword(p, "tsquery") ||
              take_keyword(p, "regconfig") || take_keyword(p, "tinytext") || take_keyword(p, "mediumtext") ||
-             take_keyword(p, "longtext") || take_keyword(p, "json") || take_keyword(p, "jsonb")) {
-        /* MySQL's TINYTEXT ... LONGTEXT; JSON documents kept as text. */
+             take_keyword(p, "longtext") || take_keyword(p, "json")) {
+        /* MySQL's TINYTEXT ... LONGTEXT; JSON documents kept as text (and
+         * JSONB's in binary form, above). */
         column->type = DB_TEXT;
         if (p->token == TK_LPAREN) display_width(p, 0);
     }

@@ -671,6 +671,23 @@ static void put_scalar(dump_t *d, db_type_t type, int valid, long integer, const
         put(d, "'");
         return;
     }
+    case DB_JSONB: {
+        /* A document as CAST('its text' AS JSONB). */
+        char *json;
+        size_t n;
+        n = db_jsonb_view_text(text, NULL, 0);
+        json = (char *)db_alloc(d->db, n + 1);
+        if (!json) {
+            if (d->status == DB_OK) d->status = db_alloc_error(d->db);
+            return;
+        }
+        (void)db_jsonb_view_text(text, json, n);
+        put(d, "CAST(");
+        put_text_literal(d, json, n);
+        put(d, " AS JSONB)");
+        db_free(d->db, json);
+        return;
+    }
     case DB_DATE: put(d, "DATE "); break;
     case DB_TIME: put(d, "TIME "); break;
     case DB_TIME_TZ: put(d, "TIME WITH TIME ZONE "); break;

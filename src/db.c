@@ -1504,7 +1504,8 @@ db_status_t db_bind_untyped(db_stmt_t *stmt, size_t parameter, const char *text,
     value.u.basic.text.size = bytes;
     p = public_parameter(stmt, parameter);
     type = p ? p->wanted : DB_NULL;
-    if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type)))
+    if (!(db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
+          type == DB_JSONB))
         return bind_value(stmt, parameter, &value);
     db_clear_error(stmt->db);
     status = db_untyped_value(stmt->db, &value, type, &typed, 0);
@@ -3420,7 +3421,7 @@ static size_t key_bytes(const db_value_t *v, unsigned char *out)
     b[0] = 1;
     n = 1;
     switch (v->type) {
-    case DB_TEXT: case DB_BINARY:
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
         for (i = 0; i < v->u.basic.text.size; i++) {
             if (out) out[n] = (unsigned char)v->u.basic.text.data[i];
             n++;

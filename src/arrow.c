@@ -464,6 +464,20 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
         break;
     }
     case K_UTF8: case K_BINARY:
+        if (b->type == DB_JSONB) {
+            /* A document as its JSON text. */
+            size_t n;
+            char *json;
+            int put;
+            n = db_jsonb_view_text(text, NULL, 0);
+            json = (char *)malloc(n + 1);
+            if (!json) return failure(x, "no memory");
+            (void)db_jsonb_view_text(text, json, n);
+            put = put_bytes(b, json, n);
+            free(json);
+            if (!put) return failure(x, "a chunk's text passed 2 GiB, or no memory");
+            break;
+        }
         if (!put_bytes(b, text->data, text->size)) return failure(x, "a chunk's text passed 2 GiB, or no memory");
         break;
     case K_LIST: {
@@ -503,7 +517,7 @@ static int kind_of(int type)
     case DB_TIMESTAMP_TZ: return K_TIMESTAMP_UTC;
     case DB_INTERVAL_DT: return K_DURATION;
     case DB_INTERVAL_YM: return K_MONTHS;
-    case DB_TEXT: case DB_TIME_TZ: return K_UTF8;
+    case DB_TEXT: case DB_TIME_TZ: case DB_JSONB: return K_UTF8;
     case DB_BINARY: return K_BINARY;
     default: return K_NULL;
     }

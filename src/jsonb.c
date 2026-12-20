@@ -1187,3 +1187,40 @@ unsigned long db_jsonb_hash(const db_jsonb_t *v)
 {
     return hash_value(2166136261UL, v);
 }
+
+/* ---- values ---------------------------------------------------------------- */
+
+db_status_t db_jsonb_value(db_t *db, const char *text, size_t n, size_t offset, db_value_t *out)
+{
+    unsigned char *doc;
+    size_t size;
+    db_status_t status;
+    db_value_clear(out);
+    status = db_jsonb_encode(db, text, n, &doc, &size, NULL);
+    if (status == DB_FORMAT) return db_fail_state(db, "22P02", DB_TYPE, offset, "invalid input syntax for type json");
+    if (status != DB_OK) return status;
+    out->type = DB_JSONB;
+    out->u.basic.text.data = (const char *)doc;
+    out->u.basic.text.size = size;
+    return DB_OK;
+}
+
+void db_jsonb_of(const db_value_t *v, db_jsonb_t *out)
+{
+    db_jsonb_root((const unsigned char *)v->u.basic.text.data, v->u.basic.text.size, out);
+}
+
+size_t db_jsonb_value_text(const db_value_t *v, int form, char *out, size_t room)
+{
+    db_jsonb_t root;
+    db_jsonb_of(v, &root);
+    return db_jsonb_text(&root, form, out, room);
+}
+
+size_t db_jsonb_view_text(const db_text_t *view, char *out, size_t room)
+{
+    db_jsonb_t root;
+    if (!view || !db_jsonb_check((const unsigned char *)view->data, view->size)) return 0;
+    db_jsonb_root((const unsigned char *)view->data, view->size, &root);
+    return db_jsonb_text(&root, DB_JSONB_TEXT_SQL, out, room);
+}

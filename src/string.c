@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <dsa/algorithms/hash.h>
 
 /* A sizing pass precedes allocation for variable-size byte operations. */
@@ -10,12 +11,32 @@ static int append(char *dst, size_t *used, db_text_t part)
     return 1;
 }
 
+/* A value's text as append adds it: a document's JSON text written in
+ * place (dst sized by a first pass), any other value's db_text_form. */
+static int append_form(char *dst, size_t *used, const db_value_t *x, char *buffer)
+{
+    size_t n;
+    if (x->type != DB_JSONB) return append(dst, used, db_text_form(x, buffer));
+    n = db_jsonb_value_text(x, DB_JSONB_TEXT_SQL, NULL, 0);
+    if (n >= DB_NONE - *used) return 0;
+    if (dst) (void)db_jsonb_value_text(x, DB_JSONB_TEXT_SQL, dst + *used, n);
+    *used += n;
+    return 1;
+}
+
 /* CONCAT's and CONCAT_WS's text of any value, as CAST (x AS TEXT) writes
- * it: buffer holds what does not point into the value. */
+ * it: buffer holds what does not point into the value. A document's is
+ * the compact text that fits (append_form writes it whole). */
 db_text_t db_text_form(const db_value_t *x, char *buffer)
 {
     db_text_t t;
     if (x->type == DB_TEXT || x->type == DB_BINARY) return x->u.basic.text;
+    if (x->type == DB_JSONB) {
+        t.data = buffer;
+        t.size = db_jsonb_value_text(x, DB_JSONB_TEXT_DOCUMENT, buffer, DB_NUMBER_BUFFER);
+        if (t.size > DB_NUMBER_BUFFER) t.size = DB_NUMBER_BUFFER;
+        return t;
+    }
     t.data = buffer;
     if (x->type == DB_BOOLEAN) t.data = x->u.basic.integer ? "TRUE" : "FALSE";
     t.size = x->type == DB_BOOLEAN ? (x->u.basic.integer ? 4 : 5) :
@@ -490,7 +511,7 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
             for (i=op==OP_CONCAT_WS?1:0;i<ins->index;i++) {
                 if (args[i].type==DB_NULL) continue;
                 if (joined && op==OP_CONCAT_WS && !append(dst,&used,between)) goto too_large;
-                if (!append(dst,&used,db_text_form(&args[i], buffer))) goto too_large;
+                if (!append_form(dst,&used,&args[i], buffer)) goto too_large;
                 joined=1;
             }
         } else if (op==OP_REPLACE) {

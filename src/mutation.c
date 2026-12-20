@@ -105,6 +105,19 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         target->u.basic.text.size = bytes + padding;
         return DB_OK;
     }
+    if (source->type == DB_JSONB) {
+        /* A document: its bytes, the row's own. */
+        bytes = source->u.basic.text.size;
+        data = (char *)db_alloc(db, bytes + 1);
+        if (!data) return db_alloc_error(db);
+        memcpy(data, source->u.basic.text.data, bytes);
+        data[bytes] = '\0';
+        db_value_clear(target);
+        target->type = DB_JSONB;
+        target->u.basic.text.data = data;
+        target->u.basic.text.size = bytes;
+        return DB_OK;
+    }
     if (source->type != DB_TEXT) { *target = *source; return DB_OK; }
     bytes = source->u.basic.text.size;
     padding = 0;

@@ -338,6 +338,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/simulation.py $(abspath $(BUILD_DIR)/libdsadb.so) 8
 	$(PYTHON) tests/encryption.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/compression.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/jsonb.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/buffer.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)

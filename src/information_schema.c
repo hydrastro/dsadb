@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <stdio.h>
 
 /* A private table per bound source lets ordinary joins and sorters borrow
@@ -435,6 +436,7 @@ static const char *data_type(const db_column_t *col)
     case DB_TIMESTAMP_TZ: return "timestamp with time zone";
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: return "interval";
     case DB_BINARY: return col->fixed_char ? "binary" : col->char_limit > 0 ? "binary varying" : "binary large object";
+    case DB_JSONB: return "jsonb";
     default: return "unknown";
     }
 }
@@ -481,6 +483,35 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
         return DB_OK;
     }
     value = &col->default_value;
+    if (value->type == DB_JSONB) {
+        /* '...'::jsonb, as PostgreSQL shows it. */
+        char *json;
+        size_t n;
+        n = db_jsonb_value_text(value, DB_JSONB_TEXT_SQL, NULL, 0);
+        json = (char *)db_alloc(db, n + 1);
+        *owned = (char *)db_alloc(db, 2 * n + 10);
+        if (!json || !*owned) {
+            db_free(db, json);
+            db_free(db, *owned);
+            *owned = NULL;
+            return db_alloc_error(db);
+        }
+        (void)db_jsonb_value_text(value, DB_JSONB_TEXT_SQL, json, n);
+        next = *owned;
+        *next++ = 39;
+        for (i = 0; i < n; i++) {
+            *next++ = json[i];
+            if (json[i] == 39) *next++ = 39;
+        }
+        db_free(db, json);
+        *next++ = 39;
+        memcpy(next, "::jsonb", 8);
+        next += 7;
+        out->type = DB_TEXT;
+        out->u.basic.text.data = *owned;
+        out->u.basic.text.size = (size_t)(next - *owned);
+        return DB_OK;
+    }
     if (value->type == DB_BINARY) {
         static const char digits[] = "0123456789ABCDEF";
         text = &value->u.basic.text;

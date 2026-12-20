@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <stdio.h>
 #include <dsa/algorithms/hash.h>
 
@@ -1504,6 +1505,12 @@ static unsigned long tuple_hash(const void *key, void *user)
     for (i = 0; i < width; i++) {
         if (cells[i].type == DB_INTEGER) value = DB_LONG_HASH(cells[i].u.basic.integer);
         else if (db_is_collection(cells[i].type)) value = db_collection_hash(&cells[i]);
+        else if (cells[i].type == DB_JSONB) {
+            /* Equal documents (1.0 and 1, members in any order) alike. */
+            db_jsonb_t root;
+            db_jsonb_of(&cells[i], &root);
+            value = db_jsonb_hash(&root);
+        }
         else if (db_is_string(cells[i].type))
             value = db_collation_tag(&cells[i]) ? db_collate_hash(db_collation_tag(&cells[i]), &cells[i]) :
                     ds_hash_fnv1a32(cells[i].u.basic.text.data, db_text_key_size(&cells[i]));

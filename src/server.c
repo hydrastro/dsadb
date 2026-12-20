@@ -411,7 +411,7 @@ static const pg_type_t pg_types[] = {
     { DB_BIGINT, 20, 1016, 8 }, { DB_DECIMAL, 1700, 1231, -1 }, { DB_DATE, 1082, 1182, 4 },
     { DB_TIME, 1083, 1183, 8 }, { DB_TIMESTAMP, 1114, 1115, 8 }, { DB_DOUBLE, 701, 1022, 8 },
     { DB_INTERVAL_YM, 1186, 1187, 16 }, { DB_INTERVAL_DT, 1186, 1187, 16 }, { DB_BINARY, 17, 1001, -1 },
-    { DB_TIME_TZ, 1266, 1270, 12 }, { DB_TIMESTAMP_TZ, 1184, 1185, 8 }
+    { DB_TIME_TZ, 1266, 1270, 12 }, { DB_TIMESTAMP_TZ, 1184, 1185, 8 }, { DB_JSONB, 3802, 3807, -1 }
 };
 
 static unsigned long type_oid(int type, int *size)
@@ -1359,6 +1359,20 @@ static int value_binary(buffer_t *b, int type, long integer, const db_text_t *vi
         put_int32(b, (long)n);
         put_bytes(b, s, n);
         return 1;
+    case DB_JSONB: {
+        /* PostgreSQL's binary jsonb: its version (1), then the text. */
+        char *text;
+        size_t length;
+        length = db_jsonb_view_text(view, NULL, 0);
+        text = (char *)malloc(length + 1);
+        if (!text) return 0;
+        (void)db_jsonb_view_text(view, text, length);
+        put_int32(b, (long)length + 1);
+        put_byte(b, 1);
+        put_bytes(b, text, length);
+        free(text);
+        return 1;
+    }
     case DB_BIGINT:
         if (!be64_parse(x, s, n)) return 0;
         put_int32(b, 8);
@@ -1612,6 +1626,10 @@ static db_status_t bind_one(db_stmt_t *stmt, size_t index, unsigned long oid, in
         }
         case 25: case 1043: case 1042: case 19: case 705: case 114: case 0:
             return db_bind_text(stmt, index, s, n);
+        case 3802:
+            /* Binary jsonb: its version (1), then its text. */
+            if (!length || data[0] != 1) return DB_TYPE;
+            return db_bind_untyped(stmt, index, s + 1, n - 1);
         case 2950:
             if (length != 16) return DB_TYPE;
             sprintf(text, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", data[0], data[1],

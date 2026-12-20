@@ -100,6 +100,7 @@ long db_pg_type_oid(const db_column_t *c, long *typmod)
     case DB_TIMESTAMP_TZ: oid = 1184; break;
     case DB_INTERVAL_YM: case DB_INTERVAL_DT: oid = 1186; break;
     case DB_BINARY: oid = 17; break;
+    case DB_JSONB: oid = 3802; break;
     default: oid = 25; break;
     }
     if (c->domain && !db_is_collection(c->type)) return db_pg_name_oid(c->domain);

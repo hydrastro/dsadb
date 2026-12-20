@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "snapshot.h"
+#include "jsonb.h"
 #include "cipher.h"
 #include "postings.h"
 #include <dsa/algorithms/hash.h>
@@ -301,7 +302,7 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
         break;
     }
     case DB_BOOLEAN: write_byte(s, cell->u.basic.integer != 0); break;
-    case DB_TEXT: case DB_BINARY:
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
         write_u32(s, cell->u.basic.text.size);
         write_bytes(s, cell->u.basic.text.data, cell->u.basic.text.size); break;
     case DB_NULL: case DB_ARRAY: case DB_MULTISET: break;
@@ -1140,6 +1141,13 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
              (col->fixed_char && cell->u.basic.text.size != (unsigned long)col->char_limit)))
             corrupt(s);
         break;
+    case DB_JSONB:
+        /* A document is checked before anything navigates it. */
+        read_text(s, &cell->u.basic.text);
+        if (s->status == DB_OK &&
+            !db_jsonb_check((const unsigned char *)cell->u.basic.text.data, cell->u.basic.text.size))
+            corrupt(s);
+        break;
     case DB_NULL: case DB_ARRAY: case DB_MULTISET: corrupt(s); break;
     }
 }
@@ -1155,7 +1163,7 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     if (!present) return;
     if (present != 1) { corrupt(s); return; }
     switch (db_is_collection(col->type) ? DB_TEXT : col->type) {
-    case DB_TEXT: case DB_BINARY:
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
         bytes = read_u32(s);
         if (bytes > (size_t)-1) { corrupt(s); return; }
         size = (size_t)bytes;

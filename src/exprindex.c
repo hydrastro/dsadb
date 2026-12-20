@@ -78,6 +78,7 @@ static const char *column_type(int type)
     case DB_TIMESTAMP: return "TIMESTAMP(6)";
     case DB_DOUBLE: return "DOUBLE PRECISION";
     case DB_BINARY: return "BLOB";
+    case DB_JSONB: return "JSONB";
     default: return NULL;
     }
 }

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 
 /* Validate the entire document, even after the requested value is found.
  * A lookup uses a bounded C stack and retains only a slice of the selected
@@ -936,6 +937,24 @@ static db_status_t json_remove_at(db_stmt_t *s, const db_text_t *doc, json_walk_
     return json_splice(s, doc, from, to, NULL, 0, out);
 }
 
+/* A JSONB document's text (as written: members in their order, numbers
+ * as spelled), in the statement's text, for the text functions. */
+static db_status_t document_text(db_stmt_t *s, const db_value_t *doc, db_value_t *out)
+{
+    size_t n;
+    char *text;
+    n = db_jsonb_value_text(doc, DB_JSONB_TEXT_DOCUMENT, NULL, 0);
+    text = (char *)db_text_alloc(s, n + 1);
+    if (!text) return db_alloc_error(s->db);
+    (void)db_jsonb_value_text(doc, DB_JSONB_TEXT_DOCUMENT, text, n);
+    text[n] = '\0';
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = text;
+    out->u.basic.text.size = n;
+    return DB_OK;
+}
+
 db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
                             const db_value_t *args, db_value_t *out)
 {
@@ -943,6 +962,14 @@ db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
     json_input_t in;
     json_result_t found;
     size_t ignored;
+    db_value_t read[4];
+    if (args[0].type == DB_JSONB && ins->index <= 4) {
+        db_status_t status;
+        memcpy(read, args, ins->index * sizeof(*args));
+        status = document_text(s, &args[0], &read[0]);
+        if (status != DB_OK) return status;
+        args = read;
+    }
     if (ins->op == OP_JSON_FORMAT || ins->op == OP_JSON_SERIALIZE)
         return json_format_or_serialize(s, ins, args, out);
     if (ins->op == OP_JSON_ARRAY || ins->op == OP_JSON_OBJECT) return json_construct(s, ins, args, out);

@@ -1,8 +1,9 @@
 # Querying JSON text
 
-DSADB can query JSON stored as UTF-8 character data. JSON and JSONB column
-declarations remain compatibility aliases for TEXT and do not validate
-on assignment. No database or snapshot format change is needed.
+DSADB can query JSON stored as UTF-8 character data. A JSON column is
+text, kept as written (as PostgreSQL's json keeps it) and not validated
+on assignment; a [JSONB](#jsonb) column keeps documents parsed, in a
+binary form.
 
 ```sql
 CREATE TABLE events (id INTEGER PRIMARY KEY, body TEXT);
@@ -250,3 +251,54 @@ array slot, or passing through a value that is no object, leaves the
 document unchanged. These are dsadb's functions, used by the
 [Document API](documents.md).
 
+## JSONB
+
+```sql
+CREATE TABLE events (id INTEGER PRIMARY KEY, body JSONB);
+INSERT INTO events VALUES (1, '{"user": "ada", "tags": ["a", "b"], "score": 1.50, "n": 1e2}');
+SELECT body FROM events;      -- {"n": 100, "tags": ["a", "b"], "user": "ada", "score": 1.50}
+SELECT id FROM events WHERE body = '{"score": 1.5, "n": 100, "user": "ada", "tags": ["a", "b"]}';  -- 1
+SELECT JSON_VALUE(body, '$.score') FROM events;     -- 1.50, as written
+```
+
+A JSONB value is a document parsed once (`src/jsonb.c`): a version byte,
+then tagged values, each container with its size and its items'
+offsets, and each object with its keys' order besides the order they
+were written in, so a member is found by a binary search and any value's
+extent from its first bytes. The form is canonical, and checked whenever
+it is read back from disk, a backup or the log before anything reads
+inside it.
+
+- **In**: JSON text (RFC 8259) in a quoted string where a JSONB value
+  goes (a column, the other side of a comparison, a parameter), or
+  `CAST(text AS JSONB)` and `text::jsonb`; text that is no JSON fails
+  with 22P02. Whitespace goes, of members of one key the last is kept,
+  and nesting stops at 128 levels. Unlike PostgreSQL, `\u0000` is taken.
+- **Out**: as PostgreSQL prints jsonb, members in key order (shorter keys
+  first, then bytewise) with `, ` and `: ` between, numbers as its numeric
+  prints them (`1e2` as 100, `1.50` as 1.50, `-0` as 0); a number whose
+  expansion would pass a thousand digits keeps its spelling.
+  `CAST(j AS TEXT)` is that text.
+- **Equal and ordered** as PostgreSQL's jsonb: null, then strings, numbers
+  (by value), Booleans, arrays and objects (the larger first by size,
+  else item by item, objects key by key in key order), so `1.0` equals
+  `1` and the order members were written in does not matter. Comparisons,
+  `ORDER BY`, `GROUP BY`, `DISTINCT`, indexes and keys all go by it.
+- **SQL/JSON** functions (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`,
+  `IS JSON`, `json_type`, `json_set`, `json_remove`) take a JSONB
+  document and read it as written: members in their order, numbers as
+  spelled.
+- **Clients**: the C API's view of a JSONB value is its binary form, which
+  `db_jsonb_view_text` writes as text. Python returns the text as `str`,
+  and takes a `str` as JSON text, or a dict, list or number through
+  `json.dumps`. PostgreSQL's protocol carries it as jsonb (OID 3802), as
+  text or in binary (its version byte, then the text), so psycopg gives
+  Python values. COPY, dumps (`CAST('...' AS JSONB)`), the shell and Arrow
+  use the text.
+- **Not yet**: arrays of JSONB, casts to types other than text, and
+  PostgreSQL's operators (`->`, `->>`, `@>`, `?`) and `jsonb_*` functions.
+- `tests/test_jsonb.c` checks the codec against a model (both printed
+  forms, every lookup, order and hash) and fuzzes texts and encodings;
+  `tests/jsonb.py` checks the type against a model of PostgreSQL's jsonb,
+  through the store, a paged reader, the archive, a dump and COPY, and
+  takes text changed at random exactly as a strict JSON reader does.

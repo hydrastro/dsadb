@@ -132,6 +132,19 @@ static void print_batch(const db_batch_t *batch)
             vector = &batch->columns[col];
             if (!vector->valid[row]) fputs("NULL", stdout);
             else if (vector->type >= DB_ARRAY) print_collection(vector->type, &vector->texts[row]);
+            else if (vector->type == DB_JSONB) {
+                /* A document as JSON text. */
+                db_text_t text;
+                char *bytes;
+                text.size = db_jsonb_view_text(&vector->texts[row], NULL, 0);
+                bytes = (char *)malloc(text.size + 1);
+                if (bytes) {
+                    text.size = db_jsonb_view_text(&vector->texts[row], bytes, text.size + 1);
+                    text.data = bytes;
+                    print_text(&text);
+                    free(bytes);
+                }
+            }
             else if (vector->type == DB_BINARY) {
                 /* Binary strings print as their literals, X'...'. */
                 size_t i;

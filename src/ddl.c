@@ -4,6 +4,7 @@
  * its period and system versioning, then CREATE INDEX for its indexes.
  * The text is this engine's SQL and reads back as the same table. */
 #include "internal.h"
+#include "jsonb.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -57,6 +58,7 @@ static void put_scalar_type(db_sql_text_t *b, const db_column_t *c, int type)
         else if (c->char_limit > 0) sprintf(out, "VARBINARY(%ld)", c->char_limit);
         else strcpy(out, "BLOB");
         break;
+    case DB_JSONB: strcpy(out, "JSONB"); break;
     default:
         if (c->fixed_char && c->char_limit > 0) sprintf(out, "CHAR(%ld)", c->char_limit);
         else if (c->char_limit > 0) sprintf(out, "VARCHAR(%ld)", c->char_limit);
@@ -120,6 +122,20 @@ static db_status_t put_literal(db_t *db, db_sql_text_t *b, const db_column_t *c,
             db_sql_add(b, pair, 2);
         }
         db_sql_put(b, "'");
+        return DB_OK;
+    }
+    if (v->type == DB_JSONB) {
+        /* CAST('the document' AS JSONB). */
+        char *json;
+        size_t n;
+        n = db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, NULL, 0);
+        json = (char *)db_alloc(db, n + 1);
+        if (!json) return db_alloc_error(db);
+        (void)db_jsonb_value_text(v, DB_JSONB_TEXT_SQL, json, n);
+        db_sql_put(b, "CAST(");
+        db_sql_text_literal(b, json, n);
+        db_sql_put(b, " AS JSONB)");
+        db_free(db, json);
         return DB_OK;
     }
     if (db_is_collection(v->type)) {

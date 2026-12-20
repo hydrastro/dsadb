@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <dsa/algorithms/str_algo.h>
 
 /* Count Unicode scalar values. Reject overlong encodings, surrogates,
@@ -131,6 +132,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     if (DB_JSON_OP(op)) {
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
+            /* The document may be a JSONB one, read as its text. */
+            if (i == 0 && actual == DB_JSONB) continue;
             if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN)
                 return db_fail(s->db, DB_TYPE, ins->offset, op == OP_IS_JSON ?
                                "IS JSON requires a character string" :
@@ -598,6 +601,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             return DB_OK;
         }
         if (ins->value.type == DB_TEXT) { *out = DB_TEXT; return DB_OK; }
+        if (ins->value.type == DB_JSONB || actual == DB_JSONB) {
+            /* Documents from text (parsed) and from documents; to text above. */
+            if (ins->value.type != DB_JSONB ||
+                (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != DB_JSONB))
+                goto mismatch;
+            *out = DB_JSONB;
+            return DB_OK;
+        }
         if (ins->value.type == DB_BINARY || actual == DB_BINARY) {
             /* Binary strings cast to binary strings and, as UTF-8, to and from text. */
             if (actual != DB_NULL && actual != DB_UNKNOWN && actual != DB_TEXT && actual != DB_BINARY)
@@ -1442,6 +1453,28 @@ numeric_range:
         return DB_OK;
     }
     if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
+    if (op == OP_CAST && ins->value.type == DB_JSONB) {
+        /* Text parsed into a document, in the statement's text. */
+        db_value_t parsed;
+        db_status_t status;
+        size_t size;
+        char *copy;
+        if (args->type == DB_JSONB) {
+            *out = *args;
+            return DB_OK;
+        }
+        status = db_jsonb_value(db, args->u.basic.text.data, args->u.basic.text.size, ins->offset, &parsed);
+        if (status != DB_OK) return status;
+        size = parsed.u.basic.text.size;
+        copy = (char *)db_text_alloc(stmt, size + 1);
+        if (copy) memcpy(copy, parsed.u.basic.text.data, size);
+        db_value_release(db, &parsed);
+        if (!copy) return db_alloc_error(db);
+        out->type = DB_JSONB;
+        out->u.basic.text.data = copy;
+        out->u.basic.text.size = size;
+        return DB_OK;
+    }
     if (op == OP_CAST && args->type == DB_TEXT && ins->value.type != DB_TEXT && ins->value.type != DB_BINARY) {
         /* A character string loses its leading and trailing spaces before
          * it is read as a number, datetime, interval or boolean (6.13). */
@@ -1513,7 +1546,16 @@ bad_boolean:
                 return db_fail(db, DB_TYPE, ins->offset, "binary string is not valid UTF-8");
             out->u.basic.text = args->u.basic.text;
         } else if (args->type == DB_TEXT) out->u.basic.text = args->u.basic.text;
-        else if (args->type == DB_BOOLEAN) {
+        else if (args->type == DB_JSONB) {
+            /* A document as PostgreSQL prints jsonb. */
+            len = db_jsonb_value_text(args, DB_JSONB_TEXT_SQL, NULL, 0);
+            copy = (char *)db_text_alloc(stmt, len + 1);
+            if (!copy) return db_alloc_error(db);
+            (void)db_jsonb_value_text(args, DB_JSONB_TEXT_SQL, copy, len + 1);
+            copy[len] = '\0';
+            out->u.basic.text.data = copy;
+            out->u.basic.text.size = len;
+        } else if (args->type == DB_BOOLEAN) {
             out->u.basic.text.data = args->u.basic.integer ? "TRUE" : "FALSE";
             out->u.basic.text.size = args->u.basic.integer ? 4 : 5;
         } else {

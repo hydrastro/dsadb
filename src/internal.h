@@ -211,7 +211,7 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 #define DB_JSON_FRAGMENT 29
 #define DB_LAST_DAY 3652058L
 #define DB_PRECISION 38
-#define DB_LAST_TYPE DB_TIMESTAMP_TZ
+#define DB_LAST_TYPE DB_JSONB
 /* Interval fields and qualifiers: start * 16 + end. */
 #define DB_FIELD_YEAR 1
 #define DB_FIELD_MONTH 2
@@ -244,9 +244,11 @@ typedef struct db_key { unsigned char bytes[8]; } db_key_t;
  * same precision, scale and lengths. */
 #define db_base_type(type) (db_is_collection(type) ? db_element_type(type) : (type))
 #define db_valid_column_type(type) (db_base_type(type) >= DB_INTEGER && db_base_type(type) <= DB_LAST_TYPE)
-/* Values whose payload is u.basic.text: character and binary strings, and
- * collections, whose payload is their encoding (collection.c). */
-#define db_is_string(type) ((type) == DB_TEXT || (type) == DB_BINARY || db_is_collection(type))
+/* Values whose payload is u.basic.text: character and binary strings,
+ * collections, whose payload is their encoding (collection.c), and JSONB
+ * documents, whose payload is their binary form (jsonb.c). */
+#define db_is_string(type) \
+    ((type) == DB_TEXT || (type) == DB_BINARY || (type) == DB_JSONB || db_is_collection(type))
 /* Datetimes WITH TIME ZONE, and the type without the zone. */
 #define db_has_zone(type) ((type) == DB_TIME_TZ || (type) == DB_TIMESTAMP_TZ)
 #define db_zoneless(type) ((type) == DB_TIME_TZ ? DB_TIME : (type) == DB_TIMESTAMP_TZ ? DB_TIMESTAMP : (type))

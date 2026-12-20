@@ -67,4 +67,13 @@ int db_jsonb_compare(const db_jsonb_t *a, const db_jsonb_t *b);
 /* A hash that values equal under db_jsonb_compare share. */
 unsigned long db_jsonb_hash(const db_jsonb_t *v);
 
+/* JSONB values (db_value_t of DB_JSONB, the document in u.basic.text). */
+/* Text as a new JSONB value (db_alloc'd: db_value_release frees it):
+ * PostgreSQL's 22P02 for text that is no JSON, at offset. */
+db_status_t db_jsonb_value(db_t *db, const char *text, size_t n, size_t offset, db_value_t *out);
+/* A JSONB value's document. */
+void db_jsonb_of(const db_value_t *v, db_jsonb_t *out);
+/* A JSONB value as text in a form (db_jsonb_text). */
+size_t db_jsonb_value_text(const db_value_t *v, int form, char *out, size_t room);
+
 #endif

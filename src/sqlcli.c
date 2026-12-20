@@ -89,6 +89,8 @@ typedef struct stmt {
     SQLUSMALLINT piece_column;     /* SQLGetData's column and offset in it. */
     size_t piece_offset;
     int piece_done;
+    char *json;                    /* A JSONB cell's text, the last one read. */
+    size_t json_room;
 } stmt_t;
 
 /* ------------------------------------------------------------ diagnostics */
@@ -303,6 +305,7 @@ static void drop_statement(stmt_t *s)
         if (*link == s) { *link = s->next; break; }
     free(s->params);
     free(s->bindings);
+    free(s->json);
     s->h.magic = 0;
     free(s);
 }
@@ -944,6 +947,7 @@ static SQLSMALLINT sql_type_of(db_type_t type)
     case DB_INTERVAL_YM: return SQL_INTERVAL_YEAR_TO_MONTH;
     case DB_INTERVAL_DT: return SQL_INTERVAL_DAY_TO_SECOND;
     case DB_BINARY: return SQL_VARBINARY;
+    case DB_JSONB: return SQL_VARCHAR;
     default: return (SQLSMALLINT)((int)type >= DB_MULTISET ? SQL_MULTISET : SQL_UNKNOWN_TYPE);
     }
 }
@@ -1094,12 +1098,30 @@ static size_t format_long(char *out, long v)
 
 /* The value of column (one-based) in the current row as text: a view
  * into the batch, or the integer or boolean spelled into buffer. */
-static int cell_text(const stmt_t *s, SQLUSMALLINT column, char *buffer, const char **text, size_t *n)
+static int cell_text(stmt_t *s, SQLUSMALLINT column, char *buffer, const char **text, size_t *n)
 {
     const db_vector_t *v;
     v = &s->batch->columns[column - 1];
     if (!v->valid[s->row]) return 0;
-    if (v->type == DB_INTEGER) {
+    if (v->type == DB_JSONB) {
+        /* A document as its JSON text. */
+        size_t length;
+        length = db_jsonb_view_text(&v->texts[s->row], NULL, 0);
+        if (length + 1 > s->json_room) {
+            char *grown;
+            grown = (char *)realloc(s->json, length + 1);
+            if (!grown) {
+                *text = "";
+                *n = 0;
+                return 1;
+            }
+            s->json = grown;
+            s->json_room = length + 1;
+        }
+        *n = db_jsonb_view_text(&v->texts[s->row], s->json, length + 1);
+        s->json[*n] = '\0';
+        *text = s->json;
+    } else if (v->type == DB_INTEGER) {
         *n = format_long(buffer, v->integers[s->row]);
         *text = buffer;
     } else if (v->type == DB_BOOLEAN) {

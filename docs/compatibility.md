@@ -321,7 +321,8 @@ and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
 every object: objects belong to their schema's owner here, and `ALTER
 SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
 `ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
-(`jsonb` is kept as text) and intervals mixing months with days.
+(`jsonb` loads as [JSONB](sql-json.md#jsonb), `json` as text) and
+intervals mixing months with days.
 
 ## Dumping with PostgreSQL's pg_dump
 

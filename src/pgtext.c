@@ -136,6 +136,16 @@ static void scalar_text(pgtext_t *b, int type, long integer, const char *text, s
     case DB_INTERVAL_YM: case DB_INTERVAL_DT:
         interval_text(b, type, text, size);
         break;
+    case DB_JSONB: {
+        /* A document, as PostgreSQL prints jsonb. */
+        db_text_t view;
+        size_t n;
+        view.data = text;
+        view.size = size;
+        n = db_jsonb_view_text(&view, NULL, 0);
+        if (pgtext_reserve(b, n)) b->used += db_jsonb_view_text(&view, (char *)b->data + b->used, n);
+        break;
+    }
     case DB_TIMESTAMP_TZ: case DB_TIME_TZ:
         /* +HH:00 as PostgreSQL writes it, +HH. */
         if (size >= 6 && (text[size - 6] == '+' || text[size - 6] == '-') && text[size - 3] == ':' &&

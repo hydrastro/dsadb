@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <math.h>
 #include <stddef.h>
 
@@ -91,6 +92,8 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
     memset(out, 0, sizeof(*out));
     at = text->u.basic.text.data;
     end = at + text->u.basic.text.size;
+    /* A document, db_alloc'd as db_value_release frees it. */
+    if (type == DB_JSONB) return db_jsonb_value(db, at, text->u.basic.text.size, offset, out);
     if (db_is_numeric(type)) {
         int negative, dot, exponent, digits;
         while (at < end && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r')) at++;
@@ -180,7 +183,7 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
 static int coercible(int type)
 {
     return db_is_numeric(type) || type == DB_BOOLEAN || db_is_temporal(type) || db_is_interval(type) ||
-           db_is_array(type);
+           db_is_array(type) || type == DB_JSONB;
 }
 
 /* Whether the code at root is a quoted string with no type. */
@@ -228,7 +231,17 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
             if (!kept) return db_alloc_error(stmt->db);
             typed.u.basic.text.data = kept;
         }
-    } else status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
+    } else {
+        status = db_untyped_value(stmt->db, &ins->value, type, &typed, ins->offset);
+        if (status == DB_OK && typed.type == DB_JSONB) {
+            /* The document, a constant of the plan, in its arena. */
+            char *kept;
+            kept = db_arena_copy(stmt, typed.u.basic.text.data, typed.u.basic.text.size);
+            db_free(stmt->db, (void *)typed.u.basic.text.data);
+            if (!kept) return db_alloc_error(stmt->db);
+            typed.u.basic.text.data = kept;
+        }
+    }
     if (status != DB_OK) return status;
     ins->value = typed;
     ins->index = 0;
@@ -622,6 +635,12 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b)
     }
     if (db_is_wide(a->type) || db_is_wide(b->type) || db_is_interval(a->type)) return db_numeric_compare(a,b);
     if (db_is_collection(a->type)) return db_collection_compare(a, b);
+    if (a->type == DB_JSONB && b->type == DB_JSONB) {
+        db_jsonb_t x, y;
+        db_jsonb_of(a, &x);
+        db_jsonb_of(b, &y);
+        return db_jsonb_compare(&x, &y);
+    }
     if (db_is_temporal(a->type)) {
         if (a->u.temporal.day != b->u.temporal.day)
             return a->u.temporal.day < b->u.temporal.day ? -1 : 1;

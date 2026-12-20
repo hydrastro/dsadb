@@ -24,6 +24,7 @@
  * and the subscriber's tables must exist; an error stops the stream (the
  * server tries again), and the subscriber stays writable. */
 #include "internal.h"
+#include "jsonb.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,6 +150,23 @@ static void put_row(buf_t *b, const db_table_t *t, const db_value_t *row)
     for (i = 0; i < n; i++) {
         if (!row || row[i].type == DB_NULL) {
             put8(b, 0);
+            continue;
+        }
+        if (row[i].type == DB_JSONB) {
+            /* A document as its JSON text, which a subscriber reads back. */
+            char *json;
+            size_t n;
+            n = db_jsonb_value_text(&row[i], DB_JSONB_TEXT_DOCUMENT, NULL, 0);
+            json = (char *)malloc(n + 1);
+            if (!json) {
+                b->failed = 1;
+                continue;
+            }
+            (void)db_jsonb_value_text(&row[i], DB_JSONB_TEXT_DOCUMENT, json, n);
+            put8(b, 1);
+            put32(b, (unsigned long)n);
+            put(b, json, n);
+            free(json);
             continue;
         }
         text = db_text_form(&row[i], number);
