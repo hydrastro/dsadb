@@ -16107,6 +16107,22 @@ static void pivot_source(parser_t *p)
     }
     out->parameters = 0;
     if (out->query->uses_clock) s->uses_clock = 1;
+    {
+        /* A PIVOT's value names its column: each once (a derived table
+         * may repeat names, a PIVOT's columns may not). */
+        size_t i, j, n;
+        const db_projection_t *a, *b;
+        n = ds_vec_size(&out->query->projections);
+        for (i = 0; i < n && p->status == DB_OK; i++)
+            for (j = 0; j < i; j++) {
+                a = (const db_projection_t *)ds_vec_at(&out->query->projections, i);
+                b = (const db_projection_t *)ds_vec_at(&out->query->projections, j);
+                if (a->name && b->name && !strcmp(a->name, b->name)) {
+                    p->status = db_fail_state(s->db, "42710", DB_CONSTRAINT, start, "duplicate PIVOT column name");
+                    return;
+                }
+            }
+    }
     p->status = db_derived_schema(out, alias, NULL, 0);
     if (p->status != DB_OK) return;
     s->left_derived = out;
