@@ -235,6 +235,11 @@ expressions use UTC. On NixOS, run the event-duration report with
   `floor((x - offset) / width) * width + offset`.
 - `BETWEEN SYMMETRIC` accepts its inclusive bounds in either order.
   `BETWEEN ASYMMETRIC` spells out the usual ordered-bounds behavior.
+- Other engines' date functions answer as those engines do: SQLite's
+  `date`, `time`, `datetime`, `julianday`, `unixepoch` and `strftime`
+  with its modifiers, MySQL's `INTERVAL n unit`, `WEEK` and `YEARWEEK`,
+  Oracle's `TRUNC` of a datetime, and SQL Server's `DATEPART` and
+  `DATENAME` ([details](compatibility.md#other-engines-date-and-time-functions)).
 - C callers bind ISO strings with `db_bind_date`, `db_bind_time` and
   `db_bind_timestamp`. Results carry their temporal type tag and expose
   NUL-terminated ISO strings in the vector's counted `texts` array.

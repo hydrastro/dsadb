@@ -275,6 +275,24 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out=DB_BOOLEAN;
         return DB_OK;
     }
+    if (op >= OP_SQLITE_DATE && op <= OP_SQLITE_STRFTIME) {
+        /* SQLite's: any time value and modifiers. date(x) and time(x) of
+         * a datetime are MySQL's DATE() and TIME(): its date or time. */
+        actual = ins->index ? (int)args[0].u.basic.integer : DB_NULL;
+        if (ins->index == 1 && (op == OP_SQLITE_DATE || op == OP_SQLITE_TIME) &&
+            (actual == DB_DATE || db_zoneless(actual) == DB_TIMESTAMP ||
+             (op == OP_SQLITE_TIME && db_zoneless(actual) == DB_TIME))) {
+            *out = op == OP_SQLITE_DATE ? DB_DATE : DB_TIME;
+            return DB_OK;
+        }
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (db_is_collection(actual) || actual == DB_PAIR) goto mismatch;
+        }
+        *out = op == OP_SQLITE_JULIANDAY ? DB_DOUBLE :
+               op == OP_SQLITE_UNIXEPOCH ? (ins->value.u.basic.integer ? DB_DOUBLE : DB_BIGINT) : DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_JUSTIFY_HOURS || op == OP_JUSTIFY_DAYS || op == OP_JUSTIFY_INTERVAL) {
         actual = (int)args->u.basic.integer;
         if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_any_interval(actual)) goto mismatch;
@@ -521,6 +539,35 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         }
         *out = op == OP_DATE_TRUNC ? (int)args[1].u.basic.integer :
                op == OP_MAKE_DATE ? DB_DATE : op == OP_MAKE_TIME ? DB_TIME : DB_TIMESTAMP;
+        return DB_OK;
+    }
+    if (op == OP_TRUNC && db_is_temporal((int)args[0].u.basic.integer)) {
+        /* Oracle's TRUNC (datetime[, format]). */
+        if (ins->index == 2) {
+            actual = (int)args[1].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
+        }
+        *out = (int)args[0].u.basic.integer;
+        return DB_OK;
+    }
+    if (op == OP_MYSQL_DATE_ADD) {
+        /* MySQL's DATE_ADD with days or longer: a DATE stays a DATE. */
+        int result;
+        result = db_interval_arithmetic_type(ins->value.u.basic.integer ? OP_SUB : OP_ADD,
+                                             (int)args[0].u.basic.integer, (int)args[1].u.basic.integer);
+        if (result < 0) goto mismatch;
+        *out = (int)args[0].u.basic.integer == DB_DATE && result == DB_TIMESTAMP ? DB_DATE : result;
+        return DB_OK;
+    }
+    if (op == OP_MYSQL_WEEK || op == OP_MYSQL_YEARWEEK || op == OP_DATEPART || op == OP_DATENAME) {
+        /* MySQL's WEEK and YEARWEEK (date[, mode]); SQL Server's DATEPART and DATENAME. */
+        actual = (int)args[0].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_temporal(actual)) goto mismatch;
+        if (ins->index == 2) {
+            actual = (int)args[1].u.basic.integer;
+            if (actual != DB_INTEGER && actual != DB_UNKNOWN && actual != DB_NULL) goto mismatch;
+        }
+        *out = op == OP_DATENAME ? DB_TEXT : DB_INTEGER;
         return DB_OK;
     }
     if (op == OP_ROUND || op == OP_TRUNC || op == OP_FLOOR || op == OP_CEIL) {
@@ -1656,6 +1703,36 @@ numeric_range:
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         db_bitwise(op, args, &args[ins->index-1], out);
         return DB_OK;
+    }
+    if (op >= OP_MYSQL_WEEK && op <= OP_DATENAME) return db_dialect_date_function(stmt, ins, args, out);
+    if (op == OP_MYSQL_DATE_ADD) {
+        db_status_t rc;
+        rc = db_apply(db, ins->value.u.basic.integer ? OP_SUB : OP_ADD, &args[0], &args[1], ins->offset, out);
+        if (rc == DB_OK && ins->result_type == DB_DATE && out->type == DB_TIMESTAMP) {
+            out->type = DB_DATE;
+            out->u.temporal.second = out->u.temporal.microsecond = 0;
+        }
+        return rc;
+    }
+    if (op == OP_TRUNC && db_is_temporal(args[0].type)) {
+        db_instruction_t trunc;
+        trunc = *ins;
+        trunc.op = OP_ORACLE_TRUNC;
+        return db_dialect_date_function(stmt, &trunc, args, out);
+    }
+    if (op >= OP_SQLITE_DATE && op <= OP_SQLITE_STRFTIME) {
+        if (ins->result_type == DB_DATE || ins->result_type == DB_TIME) {
+            /* MySQL's DATE(datetime) and TIME(datetime). */
+            db_instruction_t cast;
+            memset(&cast, 0, sizeof(cast));
+            cast.op = OP_CAST;
+            cast.index = 1;
+            cast.offset = ins->offset;
+            cast.value.type = (db_type_t)ins->result_type;
+            cast.value.u.cast.precision = 6;
+            return db_scalar(stmt, &cast, args, out);
+        }
+        return db_sqlite_date_function(stmt, ins, args, out);
     }
     if (op >= OP_YEAR) return db_temporal_function(db,ins,args,out);
     if (op == OP_CAST && ins->value.type == DB_JSONB) {

@@ -134,8 +134,9 @@ DATEDIFF count boundaries crossed (weeks start on Sunday), MySQL's
 DATEDIFF(a, b) counts days, Oracle's ADD_MONTHS keeps a month's last day
 the last day, and MONTHS_BETWEEN gives whole months when both days are
 the same or both are last days, else a fraction over 31 days. DATE_ADD
-and ADDDATE add an interval as `+` does (a DATE and a day interval give
-a TIMESTAMP, as in PostgreSQL), DATE_SUB and SUBDATE subtract one;
+and ADDDATE add an interval as MySQL does: a DATE stays a DATE when the
+interval has no time fields (with `+` a DATE and a day interval give a
+TIMESTAMP, as in PostgreSQL); DATE_SUB and SUBDATE subtract one;
 DAYOFWEEK (Sunday 1), WEEKDAY (Monday 0), DAYOFMONTH, WEEKOFYEAR,
 DAYNAME and MONTHNAME are MySQL's. CONCAT
 and CONCAT_WS take values of any type as text, as does `||` with one
@@ -185,6 +186,42 @@ DUAL is Oracle's and MySQL's one-row table when no table has the name.
 SEARCH DEPTH FIRST BY columns of recursive queries also take ASC or DESC
 and NULLS FIRST or LAST. tests/hierarchical.py compares 300 random
 forests, some with loops, with a Python model of Oracle's rules.
+
+## Other engines' date and time functions
+
+```sql
+SELECT date('2024-01-31', '+1 month', 'floor'), strftime('%j %W', d), julianday(d), unixepoch(d, 'subsec');
+SELECT DATE_ADD(d, INTERVAL 2 WEEK), d - INTERVAL '1-2' YEAR_MONTH, WEEK(d, 3), YEARWEEK(d), DATE(ts);
+SELECT TRUNC(d, 'MM'), TRUNC(ts, 'HH'), TRUNC(d, 'IW');                       -- Oracle
+SELECT DATEPART(iso_week, d), DATENAME(weekday, d), DATEPART(tzoffset, tz);   -- SQL Server
+```
+
+SQLite's `date`, `time`, `datetime`, `julianday`, `unixepoch` and
+`strftime` are SQLite's own: its time values (text, a Julian day number,
+a Unix time with `'unixepoch'` or `'auto'`) and modifiers (`'+1 month'`,
+`'-02:30'`, `'+0001-02-03'`, `'start of month'`, `'weekday 0'`,
+`'floor'`, `'ceiling'`, `'subsec'`, and `'localtime'` and `'utc'` in the
+session's time zone), with SQLite's text, REAL and INTEGER answers and
+NULL for what SQLite cannot read. tests/dialect_dates.py runs 1,264
+queries with SQLite 3.53's answers, under three time zones, and with a
+Python whose SQLite is that new compares 1,500 random queries more.
+With one datetime, `DATE(x)` and `TIME(x)` are MySQL's: its date, its
+time.
+
+MySQL's `INTERVAL n unit` takes MICROSECOND to YEAR, WEEK and QUARTER,
+and the compound units with their text (`INTERVAL '1 2' DAY_HOUR`,
+`INTERVAL '1-2' YEAR_MONTH`); a fraction of a whole unit is rounded, as
+MySQL rounds it (`INTERVAL 1.5 HOUR` is two hours), and a column named
+interval is still a column. WEEK(d[, mode]) and YEARWEEK(d[, mode]) are
+MySQL's in all eight modes. Oracle's TRUNC(datetime[, format]) truncates
+by CC and SCC, the year forms (SYYYY, YYYY, YEAR, SYEAR, YYY, YY, Y),
+the ISO year (IYYY, IYY, IY, I), Q, MONTH, MON, MM and RM, WW (the weekday of January 1), IW, W
+(the weekday of the month's first), DDD, DD and J, DAY, DY and D (from
+Sunday), HH, HH12, HH24 and MI; a zoned value in the session's local
+time; another format is 22007. SQL Server's DATEPART and DATENAME take
+every datepart and its abbreviations (weeks start on Sunday, as with
+DATEFIRST 7; ISO_WEEK; TZOFFSET of a zoned value), a time's date parts
+being January 1, 1900's.
 
 ## Other engines' functions and syntax
 

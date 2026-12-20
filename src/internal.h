@@ -870,6 +870,19 @@ typedef enum db_op {
      * current date first) and make_interval (years, months, weeks, days,
      * hours, mins, secs; the parser fills in zeros). */
     OP_JUSTIFY_HOURS, OP_JUSTIFY_DAYS, OP_JUSTIFY_INTERVAL, OP_AGE, OP_MAKE_INTERVAL,
+    /* SQLite's date, time, datetime, julianday, unixepoch and strftime
+     * (sqlite_dates.c): a time value and modifiers (strftime's format
+     * first); value.u.basic.integer set when 'subsec' is among them. */
+    OP_SQLITE_DATE, OP_SQLITE_TIME, OP_SQLITE_DATETIME, OP_SQLITE_JULIANDAY, OP_SQLITE_UNIXEPOCH,
+    OP_SQLITE_STRFTIME,
+    /* MySQL's WEEK and YEARWEEK (date[, mode]), Oracle's TRUNC (datetime[,
+     * format]), SQL Server's DATEPART and DATENAME (part in
+     * value.u.basic.integer, a DB_DATEPART_*): dialect_dates.c. */
+    OP_MYSQL_WEEK, OP_MYSQL_YEARWEEK, OP_ORACLE_TRUNC, OP_DATEPART, OP_DATENAME,
+    /* MySQL's DATE_ADD and DATE_SUB (datetime, interval) with an interval
+     * of days or longer: a DATE stays a DATE; value.u.basic.integer is 1
+     * to subtract. */
+    OP_MYSQL_DATE_ADD,
     OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or
@@ -3993,6 +4006,19 @@ db_status_t db_pgi_age(db_t *db, const db_value_t *a, const db_value_t *b, size_
 db_status_t db_pgi_extract(db_t *db, db_op_t op, const db_value_t *v, size_t offset, db_value_t *out);
 db_status_t db_pgi_trunc(db_t *db, const char *unit_text, size_t size, const db_value_t *v, size_t offset,
                          db_value_t *out);
+/* SQL Server's dateparts (DATEPART, DATENAME). */
+enum {
+    DB_DATEPART_YEAR, DB_DATEPART_QUARTER, DB_DATEPART_MONTH, DB_DATEPART_DAYOFYEAR, DB_DATEPART_DAY,
+    DB_DATEPART_WEEK, DB_DATEPART_WEEKDAY, DB_DATEPART_HOUR, DB_DATEPART_MINUTE, DB_DATEPART_SECOND,
+    DB_DATEPART_MILLISECOND, DB_DATEPART_MICROSECOND, DB_DATEPART_NANOSECOND, DB_DATEPART_TZOFFSET,
+    DB_DATEPART_ISO_WEEK
+};
+db_status_t db_dialect_date_function(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
+                                     db_value_t *out);
+/* SQLite's date and time functions (sqlite_dates.c): NULL where SQLite
+ * gives NULL. */
+db_status_t db_sqlite_date_function(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,
+                                    db_value_t *out);
 int db_interval_minutes(const db_value_t *v, long *minutes);
 int db_interval_class(int qualifier);
 size_t db_format_interval(const db_value_t *v, char *out);

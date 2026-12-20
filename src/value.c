@@ -399,13 +399,18 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         return DB_OK;
     }
     if (ins->op == OP_JUSTIFY_HOURS || ins->op == OP_JUSTIFY_DAYS || ins->op == OP_JUSTIFY_INTERVAL ||
-        ins->op == OP_AGE) {
+        ins->op == OP_AGE || ins->op == OP_MYSQL_WEEK || ins->op == OP_MYSQL_YEARWEEK || ins->op == OP_DATEPART ||
+        ins->op == OP_DATENAME || ins->op == OP_MYSQL_DATE_ADD) {
         /* PostgreSQL's interval functions: an untyped string is an
-         * interval, or (age's) a timestamptz; a parameter wants one. */
+         * interval, or (age's) a timestamptz; a parameter wants one.
+         * MySQL's WEEK, DATE_ADD and SQL Server's DATEPART read one as a
+         * timestamp. */
         for (k = 0; k < ins->index; k++) {
             size_t root;
             int wanted;
-            wanted = ins->op == OP_AGE ? DB_TIMESTAMP_TZ : DB_INTERVAL;
+            wanted = ins->op == OP_AGE ? DB_TIMESTAMP_TZ :
+                     ins->op == OP_MYSQL_DATE_ADD ? (k ? DB_INTERVAL : DB_TIMESTAMP) :
+                     ins->op >= OP_MYSQL_WEEK ? (k ? DB_INTEGER : DB_TIMESTAMP) : DB_INTERVAL;
             type = (int)stmt->stack[first + k].u.basic.integer;
             root = stmt->stack[first + k].u.basic.text.size;
             if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, wanted);

@@ -1,0 +1,1265 @@
+# SQLite 3.53.1's date and time functions: zone, query and SQLite's answer.
+UTC	SELECT date('2024-01-31', '+1 month')	'2024-03-02'
+UTC	SELECT date('2024-03-31', '-1 month')	'2024-03-02'
+UTC	SELECT date('2024-01-31', '+1 month', 'floor')	'2024-02-29'
+UTC	SELECT date('2024-01-31', '+1 month', 'ceiling')	'2024-03-02'
+UTC	SELECT julianday('2000-01-01 12:00:00')	2451545.0
+UTC	SELECT unixepoch('2004-01-01 02:34:56')	1072924496
+UTC	SELECT datetime(1092941466, 'unixepoch')	'2004-08-19 18:51:06'
+UTC	SELECT datetime(1092941466, 'unixepoch', 'localtime')	'2004-08-19 18:51:06'
+UTC	SELECT strftime('%Y-%m-%d %H:%M:%f', '2024-02-29 23:59:59.999')	'2024-02-29 23:59:59.999'
+UTC	SELECT date('2024-02-29', '+1 year')	'2025-03-01'
+UTC	SELECT date('2024-05-17', 'weekday 0')	'2024-05-19'
+UTC	SELECT date('2024-05-17', 'start of month', '+1 month', '-1 day')	'2024-05-31'
+UTC	SELECT time('12:34:56.789', 'subsec')	'12:34:56.789'
+UTC	SELECT unixepoch('2024-05-17 10:20:30.25', 'subsec')	1715941230.25
+UTC	SELECT datetime('2024-05-17T10:20:30Z')	'2024-05-17 10:20:30'
+UTC	SELECT datetime('2024-05-17 10:20:30+02:00')	'2024-05-17 08:20:30'
+UTC	SELECT strftime('%j %W %U %V %G %g %u %w %a %A %b %B %e %k %l %p %P %I %J %s %%', '2024-12-30 15:04:05')	None
+UTC	SELECT date(2460340.5)	'2024-01-31'
+UTC	SELECT datetime(1706695200, 'auto')	'2024-01-31 10:00:00'
+UTC	SELECT datetime(2460340.5, 'auto')	'2024-01-31 00:00:00'
+UTC	SELECT date('-0044-03-15')	'-0044-03-15'
+UTC	SELECT julianday('-4713-11-24 12:00:00')	0.0
+UTC	SELECT date('2023-02-31')	'2023-03-03'
+UTC	SELECT time('24:00')	'24:00:00'
+UTC	SELECT date('abc')	None
+UTC	SELECT strftime('%q', '2024-01-01')	None
+UTC	SELECT datetime('2024-03-31 01:30:00', 'utc')	'2024-03-31 01:30:00'
+UTC	SELECT datetime('2024-10-27 02:30:00', 'localtime')	'2024-10-27 02:30:00'
+UTC	SELECT date('2024-05-17', '+0003-02-01')	'2027-07-18'
+UTC	SELECT datetime('2024-05-17 10:00', '-01:30')	'2024-05-17 08:30:00'
+UTC	SELECT datetime('2024-05-17 10:00', '+1.5 hours')	'2024-05-17 11:30:00'
+UTC	SELECT date('2000-02-29', '-100 years')	'1900-03-01'
+UTC	SELECT time('9999-04-26 15:51+02:00', '+1 day', 'weekday 1')	'13:51:00'
+UTC	SELECT time('2025-10-15')	'00:00:00'
+UTC	SELECT datetime('0001-03-24 02:07Z')	'0001-03-24 02:07:00'
+UTC	SELECT unixepoch(2460340.5, 'unixepoch')	2460340
+UTC	SELECT time('1970-09-16', '-0004-08-13 09:23', 'START OF MONTH')	'00:00:00'
+UTC	SELECT julianday('9999-01-16')	5373134.5
+UTC	SELECT unixepoch('17:39:42')	946748382
+UTC	SELECT strftime('%J%m%k%F%M', '-2840-05-08  03:10:52.5208', 'localtime')	'683898.632552326405 3-2840-05-0810'
+UTC	SELECT strftime('%V%H %q%S ', '2023-11-10 01:26:25.227')	None
+UTC	SELECT unixepoch('22:01:20', '+365 second', 'start of year', '-0.25 days')	946663200
+UTC	SELECT time('1970-02-21', '+1.75 minutes')	'00:01:45'
+UTC	SELECT time('23:35', '+12:29:04.407', '12 minute')	'12:16:04'
+UTC	SELECT unixepoch('2025-03-10  23:57 +01:00', 'start of month', 'start of day')	1740787200
+UTC	SELECT unixepoch('2000-02-20T10:12:20')	951041540
+UTC	SELECT strftime('%m%P%u%P', '-4138-01-22', '-28:25', 'floor', '365 second')	None
+UTC	SELECT time('9999-11-21  19:42-05:30', '+100 seconds', 'weekday 5', '+1 fortnight')	None
+UTC	SELECT datetime('1970-09-06')	'1970-09-06 00:00:00'
+UTC	SELECT unixepoch('1970-03-23  13:13:23', '1 minutes')	7046063
+UTC	SELECT time(595735691, '-0.25 seconds')	None
+UTC	SELECT julianday('2025-10-09 03:12', '+0002-08-18 01:25')	2461949.6923611113
+UTC	SELECT strftime('%mx%q', '1999-02-10  06:29:00.96 +01:00')	None
+UTC	SELECT julianday(1788245135, '1 seconds', 'weekday 3', 'start of day')	None
+UTC	SELECT time('2023-11-21')	'00:00:00'
+UTC	SELECT date(1706695200, '+1 hour')	None
+UTC	SELECT julianday('0001-02-08', 'start of year')	1721425.5
+UTC	SELECT strftime('%V%s', '1970-06-27')	'2615292800'
+UTC	SELECT strftime('%H%u%q', '05:55')	None
+UTC	SELECT date('9999-12-26', '0.5 hour')	'9999-12-26'
+UTC	SELECT unixepoch('1999-09-17', '+1.75 month')	942062400
+UTC	SELECT julianday(0, 'start of year')	None
+UTC	SELECT date('2000-12-04')	'2000-12-04'
+UTC	SELECT unixepoch('1970-03-08 21:27:29-05:30')	5799449
+UTC	SELECT datetime('9999-08-09')	'9999-08-09 00:00:00'
+UTC	SELECT unixepoch(86400, '+12 hour', '1 year', '+100 hours')	-203369860800
+UTC	SELECT strftime('%I%J%V%Y%H%j', '04:31:22', 'weekday 4')	'042451549.68844907401200004006'
+UTC	SELECT date(5373484.4, '+12 hour', '+21:57:58.664', '+12 hour')	None
+UTC	SELECT datetime(2460340.5, '100 seconds', '+', 'ceiling')	None
+UTC	SELECT time('7270-10-08T14:50:54 +01:00')	'13:50:54'
+UTC	SELECT unixepoch('9999-03-06')	253376294400
+UTC	SELECT datetime('2000-01-15 05:12:39.38', 'ceiling', '2 hours')	'2000-01-15 07:12:39'
+UTC	SELECT time('2000-10-19  03:15:36-05:30', '-0010-10-11 13:02', '-0.25 months', 'start of month')	'00:00:00'
+UTC	SELECT datetime('abc', 'START OF MONTH', 'subsec', '+365 days')	None
+UTC	SELECT time('abc', 'floor', '-0.25 month', 'ceiling')	None
+UTC	SELECT time('09:38:11')	'09:38:11'
+UTC	SELECT julianday('2000-04-06T10:00:14', '-0.25 hours', '365 hour', 'start of day')	2451655.5
+UTC	SELECT strftime('%S%I%T%k', '2000-12-10', 'weekday 5')	'001200:00:00 0'
+UTC	SELECT date(1506643580, '-1 year', 'localtime')	'1999-01-01'
+UTC	SELECT datetime('2023-02-31')	'2023-03-03 00:00:00'
+UTC	SELECT time('1970-11-11  03:11:18', '+08:22:00')	'11:33:18'
+UTC	SELECT julianday('11:41', '-1 days')	2451543.9868055554
+UTC	SELECT datetime('-0044-03-15', 'floor')	'-0044-03-15 00:00:00'
+UTC	SELECT date(1, 'floor')	'-4713-11-25'
+UTC	SELECT date('2023-06-07', '31 years', '+31 minutes', '+0019-07-14')	'2074-01-21'
+UTC	SELECT time(2440587.5)	'00:00:00'
+UTC	SELECT unixepoch('2023-09-05', 'floor', 'unixepoch', 'weekday 4')	None
+UTC	SELECT julianday('24:00')	2451545.5
+UTC	SELECT datetime('2025-11-11', '0.5 second', '+1.75 month')	'2026-01-02 12:00:00'
+UTC	SELECT date('16:53:35', '12 year')	'2012-01-01'
+UTC	SELECT datetime('08:13', 'start of month', 'weekday 7')	None
+UTC	SELECT julianday('2000-09-09 02:55:51 +01:00', 'weekday 1')	2451798.580451389
+UTC	SELECT unixepoch('0184-09-26', '-0.25 years', 'START OF MONTH', '-1 second')	-56347574401
+UTC	SELECT time('2025-04-29', 'ceiling', 'start of year', '+0.5 minute')	'00:00:30'
+UTC	SELECT datetime('2023-11-06 07:55:21', '365 month', 'floor')	'2054-04-06 07:55:21'
+UTC	SELECT date(1706695200, 'start of year')	None
+UTC	SELECT time('9999-03-13', '-13 year')	'00:00:00'
+UTC	SELECT time('03:24', 'start of day')	'00:00:00'
+UTC	SELECT date(86400, 'start of month', 'START OF MONTH')	'-4476-06-01'
+UTC	SELECT julianday('2023-02-31', '+15:16:36.814', 'START OF MONTH', 'utc')	2460004.5
+UTC	SELECT datetime(0, '2 seconds')	'-4713-11-24 12:00:02'
+UTC	SELECT julianday('2025-04-17 08:04', '+11:40:33.561', '2 month')	2460844.3226106595
+UTC	SELECT time('2000-07-26')	'00:00:00'
+UTC	SELECT time('1999-11-24')	'00:00:00'
+UTC	SELECT date('-1620-02-30  12:18')	'-1620-03-01'
+UTC	SELECT strftime('%G', '2023-02-31', 'weekday 7')	None
+UTC	SELECT date('2024-12-15', '-26:40:03.268', '-1 years', '365 hour')	None
+UTC	SELECT datetime('-3184-09-08 00:05:44 +01:00', '100 seconds', '100 year')	'-3084-09-07 23:07:24'
+UTC	SELECT datetime('0001-03-26', '-30:37')	None
+UTC	SELECT julianday('1999-05-27')	2451325.5
+UTC	SELECT time('06:12', '-1 hour')	'05:12:00'
+UTC	SELECT strftime('%u%%', '2023-06-13  11:13', 'julianday')	None
+UTC	SELECT julianday('2024-03-18')	2460387.5
+UTC	SELECT strftime('%w%G%R%j%s', '21:27:33')	'6199921:27001946762053'
+UTC	SELECT unixepoch('1970-05-29 00:16:30', '-13 minutes')	12787410
+UTC	SELECT julianday('9999-04-26', 'start of year', '+12:10', '-0017-07-12')	5366685.006944444
+UTC	SELECT julianday('0001-06-12 09:43:20', '-14:07', 'floor', '-13 second')	1721587.3167476852
+UTC	SELECT date('-1301-04-03', '+2 year')	'-1299-04-03'
+UTC	SELECT unixepoch('-3527-04-05', 'auto', '+24:12:49.638', '+09:11:26')	-173460321345
+UTC	SELECT date(5373484.4, '+12 day', 'localtime', 'start of day')	'0000-01-01'
+UTC	SELECT strftime('%G%M%V', 2451545, 'unixepoch', 'start of month')	'19700001'
+UTC	SELECT strftime('%G%G%u', 2451545)	'199919996'
+UTC	SELECT unixepoch(1)	-210866673600
+UTC	SELECT date('2025-02-10', 'floor')	'2025-02-10'
+UTC	SELECT datetime('2024-03-16', '+31 hour')	'2024-03-17 07:00:00'
+UTC	SELECT time('2023-09-09T06:24:34.31Z', '-19:07:13.198')	'11:17:21'
+UTC	SELECT strftime('%s%q%fx', -1)	None
+UTC	SELECT julianday('2025-01-27')	2460702.5
+UTC	SELECT unixepoch('9999-03-09 06:58')	253376578680
+UTC	SELECT datetime('2025-09-16T00:48:54.17152Z')	'2025-09-16 00:48:54'
+UTC	SELECT unixepoch('01:37:40')	946690660
+UTC	SELECT unixepoch(86400, 'weekday 5')	-203401368000
+UTC	SELECT time(2460340)	'12:00:00'
+UTC	SELECT datetime('2024-02-20', '+0.5 minutes', 'start of day')	'2024-02-20 00:00:00'
+UTC	SELECT julianday('0001-01-05')	1721429.5
+UTC	SELECT date('2025-07-13 13:42', '12 month', 'unixepoch')	None
+UTC	SELECT julianday('0001-12-03T13:14')	1721762.0513888889
+UTC	SELECT datetime('1999-09-03T14:27:14.11Z')	'1999-09-03 14:27:14'
+UTC	SELECT date('05:49')	'2000-01-01'
+UTC	SELECT unixepoch(2440587.5)	0
+UTC	SELECT time('2023-08-29', 'weekday 4', '-13 months', 'weekday 7')	None
+UTC	SELECT strftime('%FT%Y%F%q', 2460340, 'unixepoch')	None
+UTC	SELECT time('18:01:11', '-0.25 hour')	'17:46:11'
+UTC	SELECT date('-2817-07-27', '+0014-00-25 03:16', '-0.25 hours')	'-2803-08-21'
+UTC	SELECT datetime('0001-03-02')	'0001-03-02 00:00:00'
+UTC	SELECT time('1970-05-29T08:44')	'08:44:00'
+UTC	SELECT julianday(0, '-1 seconds')	None
+UTC	SELECT strftime('%%', '1999-09-04', '1 seconds')	'%'
+UTC	SELECT time('2000-06-18', '+0001-01-16 00:03')	'00:03:00'
+UTC	SELECT datetime('-3486-03-01T14:11 +01:00')	'-3486-03-01 13:11:00'
+UTC	SELECT datetime('1970-03-22 19:29:26')	'1970-03-22 19:29:26'
+UTC	SELECT time('0001-11-18', '-0.25 days', '+1 fortnight', '0.5 hour')	None
+UTC	SELECT strftime(' %p%J%m', '1999-11-19 11:03', '-0020-01-30 13:28', '+31 months', '+05:11')	' AM2445078.61527777804'
+UTC	SELECT unixepoch(2460340, 'weekday 1')	1707134400
+UTC	SELECT time('1970-06-08 02:50:30-05:30')	'08:20:30'
+UTC	SELECT time('1970-01-31 06:55', '-0.25 hours', 'unixepoch', 'auto')	None
+UTC	SELECT strftime('%s%F', '2023-05-19', '-1 months', 'start of day')	'16818624002023-04-19'
+UTC	SELECT strftime('%%%T', 86400, '-30:54:17.124', '-22:33:47.589', 'bogus')	None
+UTC	SELECT datetime('9999-01-19')	'9999-01-19 00:00:00'
+UTC	SELECT date('7430-01-14')	'7430-01-14'
+UTC	SELECT datetime('0880-09-06  04:11Z', '-0018-08-10', '+12 minutes', '+31 minutes')	'0861-12-27 04:54:00'
+UTC	SELECT strftime('%e%q%P', '2023-02-18T20:33+02:00', 'julianday', 'weekday 2', 'ceiling')	None
+UTC	SELECT unixepoch('2330-12-10  15:07+02:00')	11390159220
+UTC	SELECT time('9999-12-25 09:39:40.8384 +01:00', '+2 month', '-13:55:15.176')	None
+UTC	SELECT unixepoch('2000-12-14', 'start of day', 'start of month')	975628800
+UTC	SELECT unixepoch('12:42:03', '365 hour', '-0007-02-20 14:17', '+0.5 hour')	720158103
+UTC	SELECT date('1970-07-22 06:49:29-05:30')	'1970-07-22'
+UTC	SELECT datetime('11:22', '+1 day', '+2 days')	'2000-01-04 11:22:00'
+UTC	SELECT time('8905-11-02', '+0007-06-27 23:51', '1 hours')	'00:51:00'
+UTC	SELECT datetime(2460340, '31 years')	'2055-01-30 12:00:00'
+UTC	SELECT time('2025-01-31T14:46:04.6916+02:00', '+100 month')	'12:46:04'
+UTC	SELECT time('24:00')	'24:00:00'
+UTC	SELECT date('1970-04-21', 'weekday 7', '+0.5 second', '+365 day')	None
+UTC	SELECT unixepoch('2025-02-19 03:34:30-05:30', '1 second')	1739955871
+UTC	SELECT julianday('05:43')	2451544.738194444
+UTC	SELECT date('9999-10-05', '+100 day')	None
+UTC	SELECT julianday(0)	0.0
+UTC	SELECT date('0001-12-20T13:18', '+24:50:38')	'0001-12-20'
+UTC	SELECT julianday('24:00:58', 'weekday 2', 'weekday 3')	2451548.5006712964
+UTC	SELECT strftime('%F-%q%R%e', '1970-09-29  18:59:24.0318', 'weekday 5')	None
+UTC	SELECT unixepoch('19:35:52')	946755352
+UTC	SELECT julianday('2000-02-10')	2451584.5
+UTC	SELECT strftime('%P', 86400, '-06:40')	'am'
+UTC	SELECT time('1999-07-09T20:12:15-05:30', '+0011-00-06 07:42')	'09:24:15'
+UTC	SELECT strftime('x%p%p', 86400, '1.75 year', 'START OF MONTH', '31 day')	'xAMAM'
+UTC	SELECT datetime('2024-1-1', 'weekday 0')	None
+UTC	SELECT unixepoch('9999-06-17 10:53:19+02:00', '12 year')	None
+UTC	SELECT strftime('%q%l%P%wT', 1e3, '-24:18:31.90', '+0011-03-02 10:52')	None
+UTC	SELECT date('2000-02-29', 'bogus', 'START OF MONTH')	None
+UTC	SELECT strftime('%w%q%U%H%f', '1999-03-23')	None
+UTC	SELECT time('2000-03-05', '-13 months', '+1 fortnight', 'start of day')	None
+UTC	SELECT datetime('6139-05-09', 'ceiling', '-0.25 day')	'6139-05-08 18:00:00'
+UTC	SELECT strftime('%W%q%U', '2023-01-16  23:42:14', 'start of year', '+0015-01-16')	None
+UTC	SELECT strftime('%s%M%S-', '-3271-03-30')	'-1653823872000000-'
+UTC	SELECT unixepoch(86400)	-203401800000
+UTC	SELECT date('2025-03-10')	'2025-03-10'
+UTC	SELECT strftime('%p%G%F%J', '-0044-03-15', 'floor', '-0019-10-04')	'AM-064-064-05-111697814.5'
+UTC	SELECT strftime('%W%W%T%e', '9690-11-20', 'weekday 5', '-13 hours')	'474711:00:0023'
+UTC	SELECT date(2460340.5)	'2024-01-31'
+UTC	SELECT date('02:44', '-13 month')	'1998-12-01'
+UTC	SELECT strftime('x', '00:22', 'weekday 4')	'x'
+UTC	SELECT unixepoch('2023-04-11T15:17:10.03', 'ceiling')	1681226230
+UTC	SELECT strftime('%R%I', '24:00')	'24:0012'
+UTC	SELECT julianday('1970-10-31', 'weekday 4')	2440895.5
+UTC	SELECT julianday('', '+', '-0016-00-21 12:51', '-13 minute')	None
+UTC	SELECT datetime('', 'weekday 6')	None
+UTC	SELECT date('01:13', '365 hour', '-0.25 months')	'2000-01-08'
+UTC	SELECT strftime('%s%m', '-4523-11-08', '+26:09:05', '+0001-04-25', 'unixepoch')	None
+UTC	SELECT date('9999-08-07 08:46', 'floor', '+31 years')	None
+UTC	SELECT unixepoch('2025-03-11T15:48:20.12358', '-1 seconds', 'START OF MONTH', '1 second')	1740787201
+UTC	SELECT unixepoch('-0911-10-11T15:12:01.55665 +01:00', '+365 year', 'start of month')	-79373692800
+UTC	SELECT date('10:30:26', '+1 hours', '+100 minutes', 'weekday 4')	'2000-01-06'
+UTC	SELECT julianday('-0044-03-15')	1705062.5
+UTC	SELECT julianday('-0044-03-15')	1705062.5
+UTC	SELECT date(-1)	None
+UTC	SELECT time('-1656-12-29', '1 day', '-10:40')	'13:20:00'
+UTC	SELECT time('13:21:49', '+100 minutes')	'15:01:49'
+UTC	SELECT unixepoch(0)	-210866760000
+UTC	SELECT datetime('2000-07-14  08:13:35.539', '+12:49:40.828', 'localtime')	'2000-07-14 21:03:16'
+UTC	SELECT strftime('%m%F%d%w%F', '2025-07-22  05:01:13Z')	'072025-07-222222025-07-22'
+UTC	SELECT julianday('13:18:00', '+12 minute')	2451545.0625
+UTC	SELECT time('2000-09-28  20:40+02:00', '-13 minutes')	'18:27:00'
+UTC	SELECT julianday('1970-08-08', '+12 hours')	2440807.0
+UTC	SELECT strftime('%P%U', '-2079-04-02', 'start of year', 'weekday 4')	'am01'
+UTC	SELECT julianday('0001-03-21 08:13:25-05:30')	1721505.0718171296
+UTC	SELECT date(1e3, 'weekday 6')	'-4710-08-26'
+UTC	SELECT date(2460340.5, 'weekday 3', '-0.25 day')	'2024-01-30'
+UTC	SELECT unixepoch('0001-03-15')	-62129289600
+UTC	SELECT unixepoch('-1777-09-21 09:20:04.2', 'weekday 5', '-11:12')	-118220781116
+UTC	SELECT date('19:30', 'weekday 6')	'2000-01-01'
+UTC	SELECT datetime('2023-12-27  14:59:00.723347', 'weekday 1', '+0007-10-13 23:42')	'2031-11-15 14:41:00'
+UTC	SELECT unixepoch('-0044-03-15', 'start of week')	None
+UTC	SELECT unixepoch('-0905-06-06')	-90712742400
+UTC	SELECT time('-1821-07-02', 'start of day')	'00:00:00'
+UTC	SELECT julianday('9999-12-18T03:51:12.17')	5373470.660557523
+UTC	SELECT strftime('%Y%l%P%d', '2025-03-14', '-13 hour', '31 second', 'START OF MONTH')	'202512am01'
+UTC	SELECT time('2000-05-19', '+0017-00-16')	'00:00:00'
+UTC	SELECT datetime('2024-13-01', 'ceiling', '+365 years', '+02:02')	None
+UTC	SELECT datetime('2023-03-28  22:50:07.4', '0.5 minutes', '-1 minutes', '1.75 days')	'2023-03-30 16:49:37'
+UTC	SELECT datetime('2024-09-24', 'START OF MONTH')	'2024-09-01 00:00:00'
+UTC	SELECT date('2025-08-30')	'2025-08-30'
+UTC	SELECT unixepoch('2025-03-05  17:46:06')	1741196766
+UTC	SELECT strftime('%U%R%q%H%GT', '-3961-01-28  18:09:13.41', '+03:39:14.405', '+2 months')	None
+UTC	SELECT date('2023-09-13', '-0001-04-30 07:22', 'utc')	'2022-04-12'
+UTC	SELECT strftime('%J%I%k%p%q', '2024-08-16', 'auto')	None
+UTC	SELECT julianday('2024-13-01', 'utc', '-0.25 day', '-0.25 month')	None
+UTC	SELECT unixepoch('0001-07-07 03:07:41.0+02:00')	-62119435939
+UTC	SELECT date(1706695200)	None
+UTC	SELECT time('1970-02-29', 'start of day')	'00:00:00'
+UTC	SELECT date('0001-09-24')	'0001-09-24'
+UTC	SELECT date(2451545)	'2000-01-01'
+UTC	SELECT datetime('2025-02-26 22:15:13-05:30', '1.75 months')	'2025-04-18 15:45:13'
+UTC	SELECT strftime('%H%G%F/%M%w', '1970-09-30', '1 year')	'0019711971-09-30/004'
+UTC	SELECT date('2025-03-13')	'2025-03-13'
+UTC	SELECT strftime('%u%V%q%%%j%W', '2000-04-02')	None
+UTC	SELECT unixepoch(5373484.4, '+365 months')	None
+UTC	SELECT datetime('2024-07-09  17:02')	'2024-07-09 17:02:00'
+UTC	SELECT julianday('2000-07-28', 'START OF MONTH')	2451726.5
+UTC	SELECT unixepoch('0001-09-11T10:05:12Z')	-62113701288
+UTC	SELECT unixepoch(1, '+01:13:46.581', '12 year', '-0004-06-25 02:41')	-210632275634
+UTC	SELECT julianday('2000-11-17', 'ceiling')	2451865.5
+UTC	SELECT time(2451545, '+0.5 minute', '-0003-09-09 06:11', '100 second')	'05:51:10'
+UTC	SELECT time('9999-07-04  09:24:31', 'julianday', 'floor', 'floor')	None
+UTC	SELECT julianday('23:08')	2451545.4638888887
+UTC	SELECT datetime('2025-05-21', 'unixepoch')	None
+UTC	SELECT unixepoch('2025-01-19 01:33:47')	1737250427
+UTC	SELECT date('2000-02-31')	'2000-03-02'
+UTC	SELECT time('-3078-08-19T17:08:24Z')	'17:08:24'
+UTC	SELECT time('2025-07-29', '-0009-02-04')	'00:00:00'
+UTC	SELECT unixepoch('6697-03-01')	149174870400
+UTC	SELECT julianday('9999-11-12  08:48:31.88273+02:00')	5373434.783702349
+UTC	SELECT unixepoch('1970-01-28', 'START OF MONTH', 'start of month', '+0.5 minutes')	30
+UTC	SELECT julianday(1706695200, 'START OF MONTH')	None
+UTC	SELECT datetime('19:58', 'START OF MONTH')	'2000-01-01 00:00:00'
+UTC	SELECT unixepoch('9999-12-10T08:19:41.88+02:00', '+12 hours')	253400465981
+UTC	SELECT date('0001-11-03', '+01:28:42.615', 'start of month')	'0001-11-01'
+UTC	SELECT datetime('9122-05-22', '+11:42:33.779', '+1 fortnight')	None
+UTC	SELECT datetime('9999-03-04', '+1 minutes', '+12 month')	None
+UTC	SELECT datetime('06:47:59', '+365 year', '31 months', 'floor')	'2367-08-01 06:47:59'
+UTC	SELECT date('9534-09-13', 'utc')	'9534-09-13'
+UTC	SELECT time('0001-01-24T22:16:02.2898Z', '+100 minutes')	'23:56:02'
+UTC	SELECT strftime('%%%F%R', '03:17', 'weekday 7')	None
+UTC	SELECT strftime('%dT%p', '13:03:06', 'weekday 7')	None
+UTC	SELECT unixepoch('-2260-07-17', '-0.25 second', '-1 second', 'julianday')	None
+UTC	SELECT time('0001-12-24  19:17:46.04+02:00')	'17:17:46'
+UTC	SELECT time(1e3)	'12:00:00'
+UTC	SELECT date('2000-06-24T03:34:54.94537', '-13 hour')	'2000-06-23'
+UTC	SELECT time(2451545, '+100 minute', 'floor', '-1 years')	'13:40:00'
+UTC	SELECT time('1999-12-21')	'00:00:00'
+UTC	SELECT date('-0055-11-25')	'-0055-11-25'
+UTC	SELECT time('0001-07-09', '-22:08:41.272')	'01:51:18'
+UTC	SELECT julianday('2023-11-24 06:45:58+02:00', '+12 days')	2460284.698587963
+UTC	SELECT julianday('-0946-11-04', 'ceiling', '0.5 month')	1375862.5
+UTC	SELECT strftime('T%m%S/', '-3349-01-21', 'start of day', 'start of day')	'T0100/'
+UTC	SELECT unixepoch('2024-1-1', '12 month', 'weekday 3', 'auto')	None
+UTC	SELECT unixepoch('1970-12-08  08:33:34 +01:00', '+31 days')	32168014
+UTC	SELECT date('2023-01-21', '+', '-0019-06-24')	None
+UTC	SELECT datetime('9999-02-09', '+')	None
+UTC	SELECT time('9999-11-10T15:40+02:00')	'13:40:00'
+UTC	SELECT time(1706695200)	None
+UTC	SELECT strftime('%P%S', '2025-11-09', '+12 hours')	'pm00'
+UTC	SELECT julianday('9999-03-09')	5373186.5
+UTC	SELECT strftime('%I%p%F', '1999-01-12')	'12AM1999-01-12'
+UTC	SELECT julianday('0001-08-08', '1.75 minutes')	1721644.5012152777
+UTC	SELECT datetime(86400, '31 hour', 'weekday 7')	None
+UTC	SELECT date('2024-01-13 05:25:38')	'2024-01-13'
+UTC	SELECT date('2024-12-30T20:06:26+02:00', 'bogus')	None
+UTC	SELECT date('2000-07-25  03:44 +01:00', '+0.5 seconds')	'2000-07-25'
+UTC	SELECT date('07:32')	'2000-01-01'
+UTC	SELECT date('03:45:10', '+0008-01-24', '-13 month')	'2007-01-25'
+UTC	SELECT strftime('%k%U', 86400)	'1224'
+UTC	SELECT time('0001-07-18  07:06-05:30', '2 year')	'12:36:00'
+UTC	SELECT datetime(0, '-20:33:01')	None
+UTC	SELECT date('9999-10-07')	'9999-10-07'
+UTC	SELECT time('6122-04-31', '+2 months')	'00:00:00'
+UTC	SELECT julianday('1970-10-03 18:28:09.05 +01:00')	2440863.227882523
+UTC	SELECT time('-1676-10-23', '12 hour', 'weekday 2')	'12:00:00'
+UTC	SELECT julianday('abc', '+0.5 hour', 'weekday 6')	None
+UTC	SELECT strftime('%YT', '2023-02-26 16:23+02:00', '31 day')	'2023T'
+UTC	SELECT date('0001-02-08', '+1 hours')	'0001-02-08'
+UTC	SELECT strftime('%J', '9999-08-01')	'5373331.5'
+UTC	SELECT unixepoch(1e3, 'weekday 5')	-210779928000
+UTC	SELECT strftime('%j%s%R%d%m', '-0919-08-13')	'225-9114863040000:001308'
+UTC	SELECT time(86400, 'bogus', 'start of year', '+1 day')	None
+UTC	SELECT date('2025-01-27', '+12 years', '1.75 days', 'ceiling')	'2037-01-28'
+UTC	SELECT unixepoch('9999-09-09')	253392451200
+UTC	SELECT unixepoch('1430-01-14T03:04:54.62946', '1 years')	-17008088106
+UTC	SELECT unixepoch('-1125-11-12')	-97641504000
+UTC	SELECT unixepoch('0001-04-06', '1.75 minute')	-62127388695
+UTC	SELECT time('2025-10-11')	'00:00:00'
+UTC	SELECT date(86400, '12 months', 'utc', 'floor')	'-4475-06-15'
+UTC	SELECT date(86400)	'-4476-06-15'
+UTC	SELECT datetime('0001-04-24', '-13 minutes')	'0001-04-23 23:47:00'
+UTC	SELECT strftime('%Y%l', '2024-07-23T10:59:55-05:30', '-08:04:43', 'start of month', '+0.5 hour')	'202412'
+UTC	SELECT unixepoch('1970-10-17T12:52 +01:00')	25012320
+UTC	SELECT unixepoch('9999-12-08', '+0002-00-26', '31 day', 'utc')	949363200
+UTC	SELECT strftime('%G/x%R%s%g', '-0524-01-19  03:24:03 +01:00', '-1 second')	'-524/x02:24-78701492158-24'
+UTC	SELECT datetime('-0830-12-13', '-13 days')	'-0830-11-30 00:00:00'
+UTC	SELECT strftime('%m%F', '2000-12-12', '0.5 minutes')	'122000-12-12'
+UTC	SELECT julianday('9999-02-26  00:58:42', '-1 minutes')	5373175.540069444
+UTC	SELECT unixepoch(1706695200, 'ceiling')	None
+UTC	SELECT unixepoch('03:13')	946696380
+UTC	SELECT datetime('-2679-07-07 20:28:54+02:00', '+05:20:20')	'-2679-07-07 23:49:14'
+UTC	SELECT unixepoch('2000-01-07')	947203200
+UTC	SELECT date('0001-11-20', '-1 second', 'ceiling', 'julianday')	None
+UTC	SELECT datetime('0001-03-30 05:45:55.3715', '31 seconds')	'0001-03-30 05:46:26'
+UTC	SELECT strftime('%j-%W%f%I', '4349-01-11  16:11-05:30', '+30:42:14.470')	None
+UTC	SELECT date('0001-12-13T05:17:27', '+05:37:04.751', '+365 years')	'0366-12-13'
+UTC	SELECT date('23:46:44')	'2000-01-01'
+UTC	SELECT unixepoch('2023-08-03T06:42:41.9+02:00', 'START OF MONTH', '-13 month')	1656633600
+UTC	SELECT julianday('23:58:05', '+1.75 years', 'start of month')	2452183.5
+UTC	SELECT date('2000-07-21', '+100 day', 'weekday 6', 'floor')	'2000-11-04'
+UTC	SELECT time(1706695200, 'bogus', '+2 seconds', '1 months')	None
+UTC	SELECT datetime('1970-07-11T11:16:38.30904')	'1970-07-11 11:16:38'
+UTC	SELECT date('2023-05-10')	'2023-05-10'
+UTC	SELECT unixepoch('-0044-03-15')	-63549360000
+UTC	SELECT strftime('%d%u', '1970-11-30 05:53', '-13 hours', '+03:54:17.199', '-03:45:08')	'297'
+UTC	SELECT unixepoch('8086-11-15')	193029868800
+UTC	SELECT julianday('9147-11-25')	5062260.5
+UTC	SELECT date('9999-04-29', 'start of day', 'START OF MONTH', '2 days')	'9999-04-03'
+UTC	SELECT time('2000-11-21  04:14-05:30', '+1 months', 'weekday 0', 'julianday')	None
+UTC	SELECT time('2024-02-25T13:22:35', '-13 minute', '2 hour')	'15:09:35'
+UTC	SELECT date(86400, '+1 fortnight')	None
+UTC	SELECT julianday('2025-07-20  18:35:54.079 +01:00')	2460877.2332648034
+UTC	SELECT date('1999-08-01  15:48:08')	'1999-08-01'
+UTC	SELECT time('2000-03-28', 'utc')	'00:00:00'
+UTC	SELECT time('10:44:29')	'10:44:29'
+UTC	SELECT time('1970-10-28T09:06:38', '2 year')	'09:06:38'
+UTC	SELECT strftime('%U%m%U', '9999-04-28  07:22+02:00', '+100 minute', '1 year', '+365 day')	None
+UTC	SELECT strftime('%d%j%k%f', '1999-11-30')	'30334 000.000'
+UTC	SELECT julianday('1999-02-05', 'weekday 4')	2451220.5
+UTC	SELECT unixepoch('-3867-09-22')	-184175078400
+UTC	SELECT julianday('1970-09-17', '-16:57:40.518', 'floor')	2440845.7932810416
+UTC	SELECT unixepoch('19:03', 'start of day')	946684800
+UTC	SELECT datetime('2024-05-13 10:50:22 +01:00', 'START OF MONTH', '31 minutes', '+14:34:31')	'2024-05-01 15:05:31'
+UTC	SELECT date('21:14', '1 day')	'2000-01-02'
+UTC	SELECT time('2024-07-02  05:10 +01:00')	'04:10:00'
+UTC	SELECT datetime(86400, 'subsec', 'weekday 4', '-06:28:29')	'-4476-06-19 05:31:31.000'
+UTC	SELECT datetime('-4196-12-17', '-13 day', 'START OF MONTH')	'-4196-12-01 00:00:00'
+UTC	SELECT unixepoch('11:50:03', '-0.25 day', '+31 day', 'bogus')	None
+UTC	SELECT unixepoch(1706695200)	None
+UTC	SELECT datetime('0001-02-16')	'0001-02-16 00:00:00'
+UTC	SELECT unixepoch(86400, '31 month')	-203320238400
+UTC	SELECT date(2460340.5, '-1 months')	'2023-12-31'
+UTC	SELECT datetime(0)	'-4713-11-24 12:00:00'
+UTC	SELECT julianday('17:44:29')	2451545.239224537
+UTC	SELECT unixepoch('11:06:28', '-20:39')	946650448
+UTC	SELECT julianday('0001-10-31')	1721728.5
+UTC	SELECT strftime('%I%W%q', '1999-06-18  00:22:40.2862', '+13:58:23.414')	None
+UTC	SELECT julianday('-0441-02-14 20:02Z', '-13 hour', 'start of week')	None
+UTC	SELECT time('9999-01-14', '0.5 seconds')	'00:00:00'
+UTC	SELECT datetime('-1563-08-05 09:17Z', 'start of year', 'start of day')	'-1563-01-01 00:00:00'
+UTC	SELECT julianday(2460340, 'start of day', '+0.5 hours', '+2 month')	2460399.5208333335
+UTC	SELECT unixepoch('2023-01-09', 'start of day')	1673222400
+UTC	SELECT strftime('%l%m%Y%Y', 0, '0.5 minutes', 'subsec')	'1211-4713-4713'
+UTC	SELECT time('2024-13-01')	None
+UTC	SELECT strftime('%H %S%P', '2024-07-31')	'00 00am'
+UTC	SELECT date('', 'START OF MONTH')	None
+UTC	SELECT unixepoch('1970-09-19', 'START OF MONTH')	20995200
+UTC	SELECT datetime('1999-08-28', '+0008-11-21 12:02', 'julianday', '365 months')	None
+UTC	SELECT time('-4627-08-04  05:50:04.2067', '-1 day', '+1 hours')	'06:50:04'
+UTC	SELECT datetime('5180-05-29', '1 minutes', '-15:32:10', '+2 year')	'5182-05-28 08:28:50'
+UTC	SELECT time('2023-02-31T10:34:01.8002', 'ceiling')	'10:34:01'
+UTC	SELECT date('2023-02-27 18:32:59.1520Z', '-0005-06-18')	'2017-08-09'
+UTC	SELECT strftime('%e%l%gT%l%q', '10:57:51', 'auto')	None
+UTC	SELECT julianday('9999-10-03', 'start of year')	5373119.5
+UTC	SELECT time('2024-03-30T23:46Z', '-1 hour')	'22:46:00'
+UTC	SELECT time(1, '-18:33:02', '+12 seconds')	'17:27:10'
+UTC	SELECT strftime('-', '-0044-03-15')	'-'
+UTC	SELECT time(2460340)	'12:00:00'
+UTC	SELECT datetime('2025-05-06T23:41')	'2025-05-06 23:41:00'
+UTC	SELECT unixepoch('-4319-10-02')	-198437904000
+UTC	SELECT date(1, '+0012-07-30')	'-4700-07-25'
+UTC	SELECT time('2024-10-22', '-0005-04-14 15:39')	'08:21:00'
+UTC	SELECT strftime('%u%q%V / ', '0001-04-21T02:48:43Z', '1 hours', '+365 seconds')	None
+UTC	SELECT date('7128-05-10')	'7128-05-10'
+UTC	SELECT julianday(1706695200, 'bogus', 'localtime', '-1 minutes')	None
+UTC	SELECT date('0001-06-16T08:22')	'0001-06-16'
+UTC	SELECT unixepoch(1714628477, 'ceiling')	None
+UTC	SELECT datetime('abc')	None
+UTC	SELECT unixepoch(1706695200)	None
+UTC	SELECT julianday('9999-07-18T05:04:40', 'floor')	5373317.711574074
+UTC	SELECT unixepoch('5023-10-04')	96367190400
+UTC	SELECT unixepoch('-0044-03-15', 'start of month', 'julianday')	None
+UTC	SELECT unixepoch('2024-03-06', '-20:35', 'start of year', '-1 minute')	1704067140
+UTC	SELECT time('-1822-03-22', 'bogus')	None
+UTC	SELECT strftime('%H%dT%W%p%I', -1)	None
+UTC	SELECT julianday(2460340.5, 'start of year')	2460310.5
+UTC	SELECT julianday('-0044-03-15', 'ceiling', '100 second')	1705062.5011574074
+UTC	SELECT julianday('1970-03-04', '+0008-09-27', 'start of week')	None
+UTC	SELECT unixepoch('12:07:20')	946728440
+UTC	SELECT julianday('2023-07-29T22:57:59.1Z', 'floor')	2460155.456934028
+UTC	SELECT date('-1565-03-10', '-15:03:55', 'subsec', 'start of month')	'-1565-03-01'
+UTC	SELECT time(345358372, '-13 years', 'floor')	None
+UTC	SELECT datetime('2000-07-30', 'weekday 7')	None
+UTC	SELECT datetime('', '-1 month', '1 minutes', 'START OF MONTH')	None
+UTC	SELECT julianday('9999-10-18', '-27:59:35')	None
+UTC	SELECT julianday('1970-06-24  09:31-05:30')	2440762.1256944444
+UTC	SELECT unixepoch('9999-06-17T12:06-05:30', 'localtime', 'unixepoch')	None
+UTC	SELECT julianday(147855393)	None
+UTC	SELECT date(0, 'weekday 2', '-0.25 hours')	'-4713-11-25'
+UTC	SELECT date('2000-02-25', '2 day', '-0.25 months')	'2000-02-19'
+UTC	SELECT time('14:30:08', '+2 day', '+31 day', '+0.5 months')	'14:30:08'
+UTC	SELECT time('2023-08-08', 'START OF MONTH', '-1 hours', 'weekday 7')	None
+UTC	SELECT strftime('/ /%l%F', '0001-02-06', '-0.25 day')	'/ / 60001-02-05'
+UTC	SELECT strftime('%g', '08:42', '+')	None
+UTC	SELECT time('1970-05-09', '100 second')	'00:01:40'
+UTC	SELECT unixepoch('0001-08-21', '-05:55:52.636', '+28:16:26.802')	None
+UTC	SELECT datetime('2023-12-20  12:27:43.2', 'START OF MONTH')	'2023-12-01 00:00:00'
+UTC	SELECT date('2024-05-04 07:44+02:00')	'2024-05-04'
+UTC	SELECT julianday('11:33:15', 'weekday 3', 'START OF MONTH', '+0.5 minute')	2451544.500347222
+UTC	SELECT date(-1)	None
+UTC	SELECT datetime('19:00:47')	'2000-01-01 19:00:47'
+UTC	SELECT julianday('1999-06-15', 'julianday', 'weekday 5')	None
+UTC	SELECT date(0)	'-4713-11-24'
+UTC	SELECT unixepoch('8477-04-11T17:25:52.589175')	205349880352
+UTC	SELECT date('2023-07-01')	'2023-07-01'
+UTC	SELECT date('2000-05-25')	'2000-05-25'
+UTC	SELECT date(2460340, 'start of week')	None
+UTC	SELECT time('1970-07-03', 'ceiling')	'00:00:00'
+UTC	SELECT strftime('%%', -1, '100 hours', '1 second', '365 month')	None
+UTC	SELECT date('2000-06-30')	'2000-06-30'
+UTC	SELECT julianday('-3371-05-20', '-0011-10-09', 'subsec')	485635.5
+UTC	SELECT strftime('/x%gT%d%q', '00:06:15', '-0.25 year')	None
+UTC	SELECT julianday('2024-1-1', '+0019-08-04')	None
+UTC	SELECT time('2024-10-10', 'weekday 2')	'00:00:00'
+UTC	SELECT time('9999-01-28 06:48:10.2+02:00', '365 years')	None
+UTC	SELECT julianday(5373484.4, '-1 months', 'START OF MONTH', '+100 years')	None
+UTC	SELECT datetime('2025-01-25T11:57:34')	'2025-01-25 11:57:34'
+UTC	SELECT time('0001-08-12')	'00:00:00'
+UTC	SELECT unixepoch('2024-09-28 01:29:15')	1727486955
+UTC	SELECT date('-1048-07-07', 'ceiling', '+1.75 minutes')	'-1048-07-07'
+UTC	SELECT time('2024-02-20')	'00:00:00'
+UTC	SELECT unixepoch('2023-11-19', 'start of day')	1700352000
+UTC	SELECT time('09:05:23', '+1 fortnight', 'weekday 4')	None
+UTC	SELECT julianday('2024-11-25')	2460639.5
+UTC	SELECT date('2023-01-18', 'ceiling')	'2023-01-18'
+UTC	SELECT datetime('1999-07-08', '+30:09:38', 'START OF MONTH', 'start of month')	None
+UTC	SELECT datetime('1970-11-24', '1 month', 'start of month')	'1970-12-01 00:00:00'
+UTC	SELECT date('23:00')	'2000-01-01'
+UTC	SELECT strftime('%q', '8604-09-05')	None
+UTC	SELECT date('2000-05-20 05:35:45Z')	'2000-05-20'
+Europe/Rome	SELECT date('2024-01-31', '+1 month')	'2024-03-02'
+Europe/Rome	SELECT date('2024-03-31', '-1 month')	'2024-03-02'
+Europe/Rome	SELECT date('2024-01-31', '+1 month', 'floor')	'2024-02-29'
+Europe/Rome	SELECT date('2024-01-31', '+1 month', 'ceiling')	'2024-03-02'
+Europe/Rome	SELECT julianday('2000-01-01 12:00:00')	2451545.0
+Europe/Rome	SELECT unixepoch('2004-01-01 02:34:56')	1072924496
+Europe/Rome	SELECT datetime(1092941466, 'unixepoch')	'2004-08-19 18:51:06'
+Europe/Rome	SELECT datetime(1092941466, 'unixepoch', 'localtime')	'2004-08-19 20:51:06'
+Europe/Rome	SELECT strftime('%Y-%m-%d %H:%M:%f', '2024-02-29 23:59:59.999')	'2024-02-29 23:59:59.999'
+Europe/Rome	SELECT date('2024-02-29', '+1 year')	'2025-03-01'
+Europe/Rome	SELECT date('2024-05-17', 'weekday 0')	'2024-05-19'
+Europe/Rome	SELECT date('2024-05-17', 'start of month', '+1 month', '-1 day')	'2024-05-31'
+Europe/Rome	SELECT time('12:34:56.789', 'subsec')	'12:34:56.789'
+Europe/Rome	SELECT unixepoch('2024-05-17 10:20:30.25', 'subsec')	1715941230.25
+Europe/Rome	SELECT datetime('2024-05-17T10:20:30Z')	'2024-05-17 10:20:30'
+Europe/Rome	SELECT datetime('2024-05-17 10:20:30+02:00')	'2024-05-17 08:20:30'
+Europe/Rome	SELECT strftime('%j %W %U %V %G %g %u %w %a %A %b %B %e %k %l %p %P %I %J %s %%', '2024-12-30 15:04:05')	None
+Europe/Rome	SELECT date(2460340.5)	'2024-01-31'
+Europe/Rome	SELECT datetime(1706695200, 'auto')	'2024-01-31 10:00:00'
+Europe/Rome	SELECT datetime(2460340.5, 'auto')	'2024-01-31 00:00:00'
+Europe/Rome	SELECT date('-0044-03-15')	'-0044-03-15'
+Europe/Rome	SELECT julianday('-4713-11-24 12:00:00')	0.0
+Europe/Rome	SELECT date('2023-02-31')	'2023-03-03'
+Europe/Rome	SELECT time('24:00')	'24:00:00'
+Europe/Rome	SELECT date('abc')	None
+Europe/Rome	SELECT strftime('%q', '2024-01-01')	None
+Europe/Rome	SELECT datetime('2024-03-31 01:30:00', 'utc')	'2024-03-31 00:30:00'
+Europe/Rome	SELECT datetime('2024-10-27 02:30:00', 'localtime')	'2024-10-27 03:30:00'
+Europe/Rome	SELECT date('2024-05-17', '+0003-02-01')	'2027-07-18'
+Europe/Rome	SELECT datetime('2024-05-17 10:00', '-01:30')	'2024-05-17 08:30:00'
+Europe/Rome	SELECT datetime('2024-05-17 10:00', '+1.5 hours')	'2024-05-17 11:30:00'
+Europe/Rome	SELECT date('2000-02-29', '-100 years')	'1900-03-01'
+Europe/Rome	SELECT time('1970-12-21', '+0008-00-10 19:11')	'19:11:00'
+Europe/Rome	SELECT strftime('%V', 1)	'48'
+Europe/Rome	SELECT unixepoch('2023-03-31', '-13 month')	1646265600
+Europe/Rome	SELECT time('2025-01-11', 'utc', 'START OF MONTH')	'00:00:00'
+Europe/Rome	SELECT julianday(2460340.5, 'weekday 4')	2460341.5
+Europe/Rome	SELECT unixepoch('1970-02-15T11:06:25.83')	3927985
+Europe/Rome	SELECT julianday(86400, 'floor')	86400.0
+Europe/Rome	SELECT date('0001-04-14  03:52:37.7+02:00')	'0001-04-14'
+Europe/Rome	SELECT unixepoch('1970-11-23', 'start of week')	None
+Europe/Rome	SELECT datetime('0299-06-21')	'0299-06-21 00:00:00'
+Europe/Rome	SELECT datetime('2023-03-02')	'2023-03-02 00:00:00'
+Europe/Rome	SELECT time('1935-05-16 02:11:48.9365-05:30', '+0012-09-01 06:13', 'ceiling')	'13:54:48'
+Europe/Rome	SELECT julianday('2023-02-30', 'weekday 5', '+1 seconds', '+100 years')	2496530.500011574
+Europe/Rome	SELECT date('9999-09-14')	'9999-09-14'
+Europe/Rome	SELECT datetime('-3112-11-04  05:54+02:00', '+1.75 minute', '-1 minutes', '-0015-02-17 06:31')	'-3127-08-17 21:23:45'
+Europe/Rome	SELECT datetime(0)	'-4713-11-24 12:00:00'
+Europe/Rome	SELECT julianday('0890-03-07  17:23', '1 days', 'floor')	2046193.2243055555
+Europe/Rome	SELECT date('10:58', 'ceiling', '-13 years')	'1987-01-01'
+Europe/Rome	SELECT date('2023-01-08')	'2023-01-08'
+Europe/Rome	SELECT date('0001-06-04')	'0001-06-04'
+Europe/Rome	SELECT julianday(86400)	86400.0
+Europe/Rome	SELECT julianday('-1863-06-29  01:29+02:00')	1040792.4784722222
+Europe/Rome	SELECT date('3916-03-15')	'3916-03-15'
+Europe/Rome	SELECT datetime('2503-08-11')	'2503-08-11 00:00:00'
+Europe/Rome	SELECT unixepoch('2025-03-30T21:37-05:30', '-13 seconds', '-0011-03-09')	1387681607
+Europe/Rome	SELECT date('2000-10-16', '-1 day', '-17:15:37', '+24:25:58.462')	'2000-10-14'
+Europe/Rome	SELECT julianday('2000-11-17', 'floor')	2451865.5
+Europe/Rome	SELECT unixepoch('2024-08-26', 'start of week')	None
+Europe/Rome	SELECT strftime('%l%f%w%k%f', '1999-12-05')	'1200.0000 000.000'
+Europe/Rome	SELECT datetime('0001-03-15 10:10:10-05:30')	'0001-03-15 15:40:10'
+Europe/Rome	SELECT datetime('1999-12-03 22:32:43.5953-05:30', '+2 minutes', '-0020-05-30', '-0.25 minute')	'1979-06-04 04:04:28'
+Europe/Rome	SELECT date('10:59:06')	'2000-01-01'
+Europe/Rome	SELECT strftime('%s%g%q', '9999-01-15T21:24:23Z')	None
+Europe/Rome	SELECT date('2025-03-15')	'2025-03-15'
+Europe/Rome	SELECT time('2023-07-25', '-0009-09-21 11:46', '+2 month', '+12 second')	'12:14:12'
+Europe/Rome	SELECT date(2460340, '12 hour')	'2024-01-31'
+Europe/Rome	SELECT date(239543441)	None
+Europe/Rome	SELECT datetime('2023-11-30')	'2023-11-30 00:00:00'
+Europe/Rome	SELECT unixepoch('2024-03-09 04:07-05:30', '+31 months', '-0.25 month', 'localtime')	1790897820
+Europe/Rome	SELECT time('1999-02-30', '+1 months', 'weekday 0', 'start of month')	'00:00:00'
+Europe/Rome	SELECT strftime('%j%e%p', '04:48:15')	'001 1AM'
+Europe/Rome	SELECT time(2460340, 'floor')	'12:00:00'
+Europe/Rome	SELECT unixepoch(2451545, 'start of month')	946684800
+Europe/Rome	SELECT datetime('2025-04-08', '-01:38:46', '31 minutes')	'2025-04-07 22:52:14'
+Europe/Rome	SELECT datetime('1970-05-24T11:20+02:00', '+2 seconds', '-1 hours', '+26:23:29')	None
+Europe/Rome	SELECT julianday('2024-08-04  15:19:59.97847 +01:00', '+', '+100 minutes')	None
+Europe/Rome	SELECT date(2460340.5, 'ceiling', 'ceiling', '+12 second')	'2024-01-31'
+Europe/Rome	SELECT time('2024-04-02', '+0.5 days', '+18:50')	'06:50:00'
+Europe/Rome	SELECT unixepoch('0001-07-11 06:05-05:30')	-62119052700
+Europe/Rome	SELECT unixepoch('2000-02-19T05:18:17.8', '+0.5 months')	952233497
+Europe/Rome	SELECT datetime('2023-05-22')	'2023-05-22 00:00:00'
+Europe/Rome	SELECT strftime('%T%S%F%m%I', '2025-06-17', '+19:30:41.980', 'start of day', '+1.75 years')	'18:00:00002027-03-170306'
+Europe/Rome	SELECT julianday('9999-05-18', '+0008-10-01 12:19', '365 month')	None
+Europe/Rome	SELECT julianday(0, 'floor', '+29:30:57', '-0.25 months')	None
+Europe/Rome	SELECT strftime('%q%P%U%m%P%Y', '2811-02-08T15:59+02:00', '31 month')	None
+Europe/Rome	SELECT unixepoch('-3387-09-04')	-169029331200
+Europe/Rome	SELECT date('12:09', 'start of year', 'unixepoch')	None
+Europe/Rome	SELECT datetime(0, '+07:24:41.561', '+2 second', 'auto')	None
+Europe/Rome	SELECT julianday('0001-07-28  16:45', '+1.75 month', '-1 year')	1721322.6979166667
+Europe/Rome	SELECT strftime('%q', 86400, '1.75 seconds')	None
+Europe/Rome	SELECT time('11:01:07', 'ceiling', '+365 years', '+31 days')	'11:01:07'
+Europe/Rome	SELECT date(1e3, '-13 year', 'auto')	None
+Europe/Rome	SELECT time(2451545, 'weekday 5', '+31 hour')	'19:00:00'
+Europe/Rome	SELECT datetime(86400, 'auto')	'-4476-06-15 12:00:00'
+Europe/Rome	SELECT unixepoch('0001-07-23', 'weekday 1')	-62118057600
+Europe/Rome	SELECT julianday('11:10', 'localtime')	2451545.0069444445
+Europe/Rome	SELECT unixepoch('2000-04-06 12:59:20.20', 'start of month')	954547200
+Europe/Rome	SELECT date('1999-11-23T08:00', '2 day')	'1999-11-25'
+Europe/Rome	SELECT date('2000-03-24  02:46', '31 minutes', '365 month')	'2030-08-24'
+Europe/Rome	SELECT unixepoch(-1, 'localtime', 'floor')	946688400
+Europe/Rome	SELECT time('9999-03-25', '100 hours', '+0015-05-22')	None
+Europe/Rome	SELECT date('0001-04-23', '+100 minutes', 'START OF MONTH')	'0001-04-01'
+Europe/Rome	SELECT date('0001-09-21 07:33:28.196468', 'floor')	'0001-09-21'
+Europe/Rome	SELECT date('-0044-03-15', '-0.25 month', 'START OF MONTH', 'weekday 7')	None
+Europe/Rome	SELECT strftime('%G', '2025-11-02', '12 seconds', 'bogus')	None
+Europe/Rome	SELECT unixepoch('21:14', 'start of year', '-0009-11-21 00:33', 'start of day')	631929600
+Europe/Rome	SELECT date('3163-04-14 00:35:27-05:30', 'auto', '+31 minutes')	'3163-04-14'
+Europe/Rome	SELECT date('2000-08-30', '12 days', '-0005-05-08', 'weekday 0')	'1995-04-09'
+Europe/Rome	SELECT strftime('%m%q%q%u', '-0032-04-19', 'start of year', '-1 hour')	None
+Europe/Rome	SELECT date('2023-08-20 20:07:08.64', 'START OF MONTH')	'2023-08-01'
+Europe/Rome	SELECT unixepoch('2023-11-11  06:04:58Z', '1.75 seconds')	1699682699
+Europe/Rome	SELECT datetime(844118198, 'weekday 2', '+100 years')	None
+Europe/Rome	SELECT strftime('%e', 0, '-13 years', '+1 year')	None
+Europe/Rome	SELECT datetime('2025-12-27')	'2025-12-27 00:00:00'
+Europe/Rome	SELECT unixepoch('21:43:26', '+00:56', 'start of year', 'ceiling')	946684800
+Europe/Rome	SELECT strftime('%m%m', '22:21')	'0101'
+Europe/Rome	SELECT date('00:35:23', 'start of week')	None
+Europe/Rome	SELECT time(-1)	None
+Europe/Rome	SELECT julianday('1999-07-12')	2451371.5
+Europe/Rome	SELECT strftime('%u%WT%T', '2024-02-19', '+00:03:34.491')	'108T00:03:34'
+Europe/Rome	SELECT strftime('%%%Y%p%F%j', 1706695200)	None
+Europe/Rome	SELECT unixepoch('1999-07-18', 'start of month')	930787200
+Europe/Rome	SELECT date('2024-12-18  04:53:55Z')	'2024-12-18'
+Europe/Rome	SELECT strftime('x%M%s%q', '14:36')	None
+Europe/Rome	SELECT unixepoch('0001-08-13 08:18:30Z', 'floor')	-62116213290
+Europe/Rome	SELECT date('1970-12-02')	'1970-12-02'
+Europe/Rome	SELECT date('2023-10-15T11:29+02:00', '-13 minute')	'2023-10-15'
+Europe/Rome	SELECT date('0001-07-14', '+1 fortnight')	None
+Europe/Rome	SELECT julianday('2025-03-31', '+1.75 second')	2460765.5000202544
+Europe/Rome	SELECT julianday(86400, 'ceiling', '+100 hours', '-1 days')	86403.16666666667
+Europe/Rome	SELECT date('2023-05-20')	'2023-05-20'
+Europe/Rome	SELECT date('09:34', 'weekday 3')	'2000-01-05'
+Europe/Rome	SELECT strftime('%S%k', '0001-12-22  01:02:45.024023', '+1 minutes', 'start of month', '+100 seconds')	'40 0'
+Europe/Rome	SELECT unixepoch('08:49:12', 'floor', 'ceiling', 'weekday 7')	None
+Europe/Rome	SELECT unixepoch('1970-11-19')	27820800
+Europe/Rome	SELECT julianday('14:08')	2451545.0888888887
+Europe/Rome	SELECT time('1999-11-25T04:53:52-05:30', '+365 months', '-13 days')	'10:23:52'
+Europe/Rome	SELECT unixepoch('2023-10-13', 'weekday 1', 'weekday 3')	1697587200
+Europe/Rome	SELECT unixepoch('17:07:39', 'weekday 3', '+0007-11-08')	1197565659
+Europe/Rome	SELECT datetime(1, 'utc')	'-4713-11-25 11:00:00'
+Europe/Rome	SELECT datetime('2000-08-24')	'2000-08-24 00:00:00'
+Europe/Rome	SELECT strftime('%J%j%q%F%U', '24:00')	None
+Europe/Rome	SELECT strftime('%H%R%GT', 2451545, '12 months', '-1 day')	'1212:002000T'
+Europe/Rome	SELECT datetime('1970-01-29', '+0005-11-15 03:14')	'1976-01-13 03:14:00'
+Europe/Rome	SELECT unixepoch('6964-03-27', 'start of day')	157602844800
+Europe/Rome	SELECT unixepoch('9999-01-17', 'weekday 5')	253372579200
+Europe/Rome	SELECT date(86400, 'start of month')	'-4476-06-01'
+Europe/Rome	SELECT julianday('2024-02-25', 'start of year', '+0018-03-06 16:46', '+31 months')	2467927.198611111
+Europe/Rome	SELECT julianday('abc')	None
+Europe/Rome	SELECT julianday(-1)	None
+Europe/Rome	SELECT unixepoch('2023-03-02 02:08:47+02:00', '2 years')	1740874127
+Europe/Rome	SELECT strftime('%M%p%I%e%F%H', '2000-06-08', '+1 fortnight', 'localtime')	None
+Europe/Rome	SELECT strftime('%s%S%G%f%Y%u', '2025-01-22  15:37')	'173756022000202500.00020253'
+Europe/Rome	SELECT unixepoch('2000-08-17', 'weekday 7', 'start of week', 'START OF MONTH')	None
+Europe/Rome	SELECT strftime('%u%q%m%q%W%f', '-0363-08-26')	None
+Europe/Rome	SELECT datetime('2023-10-27')	'2023-10-27 00:00:00'
+Europe/Rome	SELECT strftime('%%%%%s', '0001-02-19T01:33:18', 'utc', '365 year')	'%%-50613118002'
+Europe/Rome	SELECT date(1763346252, '-0005-04-03', 'start of day')	None
+Europe/Rome	SELECT strftime('%F%s%g', '2024-1-1')	None
+Europe/Rome	SELECT unixepoch('2000-08-06', '31 years')	1943740800
+Europe/Rome	SELECT julianday(1)	1.0
+Europe/Rome	SELECT time('9999-04-17', 'unixepoch')	None
+Europe/Rome	SELECT date('0001-01-26')	'0001-01-26'
+Europe/Rome	SELECT strftime('%u%W', '0001-10-15  00:13')	'142'
+Europe/Rome	SELECT julianday('08:46:28', '+365 day', '+12 seconds', '-1 month')	2451879.8657407407
+Europe/Rome	SELECT strftime('%W%Y%u', 1e3, 'weekday 7', '+27:35:56.804')	None
+Europe/Rome	SELECT datetime('-0044-03-15')	'-0044-03-15 00:00:00'
+Europe/Rome	SELECT julianday('2025-03-27')	2460761.5
+Europe/Rome	SELECT datetime('0001-07-28', '+12 minute', '-0016-06-15')	'-0015-01-13 00:12:00'
+Europe/Rome	SELECT unixepoch(86400, '+', 'localtime')	None
+Europe/Rome	SELECT julianday('2025-05-28', '-13 seconds', '365 days')	2461188.499849537
+Europe/Rome	SELECT strftime('%j%V', 1284772114, 'start of year', '-0.25 hours')	None
+Europe/Rome	SELECT unixepoch('1970-05-19T05:54:44Z')	11944484
+Europe/Rome	SELECT unixepoch(2451545)	946728000
+Europe/Rome	SELECT julianday('2000-01-28')	2451571.5
+Europe/Rome	SELECT julianday(2440587.5, 'start of month')	2440587.5
+Europe/Rome	SELECT time('9999-03-12  11:31:41.463965 +01:00', '+1 minute')	'10:32:41'
+Europe/Rome	SELECT time('2000-08-20', 'floor')	'00:00:00'
+Europe/Rome	SELECT julianday('0001-03-12', '-05:00:35.295', '-22:35:38.561', 'utc')	1721494.3081729629
+Europe/Rome	SELECT strftime('x%j%P%F', '4183-08-18 08:12:39+02:00', '0.5 minutes')	'x230am4183-08-18'
+Europe/Rome	SELECT julianday(-1, '-0.25 days', '-08:38', '+01:23:27.927')	None
+Europe/Rome	SELECT datetime('0001-01-02')	'0001-01-02 00:00:00'
+Europe/Rome	SELECT datetime('2025-09-11', 'weekday 2')	'2025-09-16 00:00:00'
+Europe/Rome	SELECT time('1122-08-28T12:43:43.972Z', '12 months')	'12:43:43'
+Europe/Rome	SELECT julianday('2023-05-10T04:32:13.96 +01:00', '+')	None
+Europe/Rome	SELECT time('0001-10-07', 'julianday')	None
+Europe/Rome	SELECT date(2460340, '+1.75 minute', '-0.25 second', 'floor')	'2024-01-30'
+Europe/Rome	SELECT strftime('%q%G %k%P', '9999-03-29')	None
+Europe/Rome	SELECT strftime('%m', 1)	'11'
+Europe/Rome	SELECT date('2025-06-11', '-0.25 hour')	'2025-06-10'
+Europe/Rome	SELECT strftime('%u%j', '2024-13-01')	None
+Europe/Rome	SELECT datetime('1970-02-16')	'1970-02-16 00:00:00'
+Europe/Rome	SELECT strftime('%s%H%R%d', '0001-10-02T01:28')	'-621119179200101:2802'
+Europe/Rome	SELECT date('-0342-12-19T22:27:14.481636Z', 'start of month', 'start of year', 'weekday 1')	'-0342-01-07'
+Europe/Rome	SELECT date('9999-10-22')	'9999-10-22'
+Europe/Rome	SELECT date('9999-04-11', '1 second')	'9999-04-11'
+Europe/Rome	SELECT strftime('%G%s%R%S%%', '05:07:01', '+1 second', 'weekday 0', 'auto')	None
+Europe/Rome	SELECT time('-0865-06-21', '-08:54', '-0.25 month')	'03:06:00'
+Europe/Rome	SELECT time('2321-01-04', 'start of year', '+')	None
+Europe/Rome	SELECT date(2460340.5, 'weekday 7')	None
+Europe/Rome	SELECT unixepoch('2024-07-12')	1720742400
+Europe/Rome	SELECT strftime('%q%F', '2024-02-11')	None
+Europe/Rome	SELECT time('2023-10-31', 'subsec')	'00:00:00.000'
+Europe/Rome	SELECT datetime('1970-08-23 21:31:27Z', 'utc')	'1970-08-23 21:31:27'
+Europe/Rome	SELECT time(1706695200)	None
+Europe/Rome	SELECT datetime('-1000-09-05', 'ceiling', 'julianday')	None
+Europe/Rome	SELECT date('7855-06-14', '-0.25 hour')	'7855-06-13'
+Europe/Rome	SELECT unixepoch('9999-09-28 18:17Z')	253394158620
+Europe/Rome	SELECT datetime('6600-12-09 23:22Z')	'6600-12-09 23:22:00'
+Europe/Rome	SELECT time('9543-04-17', 'START OF MONTH')	'00:00:00'
+Europe/Rome	SELECT julianday('9999-11-18', '-0.25 seconds')	5373440.499997106
+Europe/Rome	SELECT date('1970-08-19  08:20+02:00', 'start of day')	'1970-08-19'
+Europe/Rome	SELECT date('9999-08-18T01:29:13.8Z', 'weekday 1', 'weekday 7', '-1 month')	None
+Europe/Rome	SELECT date(2460340, 'floor', 'julianday')	None
+Europe/Rome	SELECT unixepoch('-4422-07-30')	-201693888000
+Europe/Rome	SELECT datetime('-0046-07-26')	'-0046-07-26 00:00:00'
+Europe/Rome	SELECT time('2024-07-05', '0.5 day')	'12:00:00'
+Europe/Rome	SELECT unixepoch(1706695200)	None
+Europe/Rome	SELECT strftime('%U%%%p%k', '9999-06-16')	'24%AM 0'
+Europe/Rome	SELECT datetime(2451545, '100 minutes')	'2000-01-01 13:40:00'
+Europe/Rome	SELECT unixepoch('2023-12-22 06:55:23+02:00')	1703220923
+Europe/Rome	SELECT datetime(1, '+31 days')	'-4713-12-26 12:00:00'
+Europe/Rome	SELECT date('0001-11-02 00:28:51', '+1 fortnight')	None
+Europe/Rome	SELECT datetime('2023-10-24T13:59:52Z', '+22:57')	'2023-10-25 12:56:52'
+Europe/Rome	SELECT unixepoch('', 'weekday 2', '0.5 days')	None
+Europe/Rome	SELECT time('14:55')	'14:55:00'
+Europe/Rome	SELECT unixepoch('24:00', 'ceiling', '+23:54', '+01:06:42.621')	946861242
+Europe/Rome	SELECT strftime('%m%I', '1970-10-27')	'1012'
+Europe/Rome	SELECT unixepoch('2023-05-08', '+2 hours', 'START OF MONTH', '+1 day')	1682985600
+Europe/Rome	SELECT julianday('2023-06-13  20:30:29-05:30', '+00:36:19.305', '-0013-00-22 16:06')	2455338.9380590855
+Europe/Rome	SELECT time('6682-11-23', '+365 day', 'weekday 7', 'weekday 5')	None
+Europe/Rome	SELECT unixepoch('-0349-05-19', 'ceiling')	-73168617600
+Europe/Rome	SELECT unixepoch('2024-1-1', '-13 years')	None
+Europe/Rome	SELECT datetime('3574-09-14', 'start of day')	'3574-09-14 00:00:00'
+Europe/Rome	SELECT date('9999-07-11', 'bogus')	None
+Europe/Rome	SELECT time('7748-01-03  23:01 +01:00', 'START OF MONTH')	'00:00:00'
+Europe/Rome	SELECT strftime('%F', '2000-11-06', 'ceiling')	'2000-11-06'
+Europe/Rome	SELECT julianday('2024-08-15', '+01:42:29.969', 'bogus')	None
+Europe/Rome	SELECT date('1999-06-17', 'start of week')	None
+Europe/Rome	SELECT strftime('%j%l%U%q%J%J', '15:38')	None
+Europe/Rome	SELECT strftime('%p', 0, '+0011-10-25', 'start of day')	'AM'
+Europe/Rome	SELECT strftime('%m%w%P-', -1, '1.75 year')	None
+Europe/Rome	SELECT unixepoch('05:45:24')	946705524
+Europe/Rome	SELECT time('1999-06-26')	'00:00:00'
+Europe/Rome	SELECT julianday('1970-03-14')	2440659.5
+Europe/Rome	SELECT datetime('2024-10-23  18:51Z')	'2024-10-23 18:51:00'
+Europe/Rome	SELECT date(2460340, '+0018-10-22 02:57')	'2042-12-22'
+Europe/Rome	SELECT unixepoch('1999-05-19', '+365 hours')	928386000
+Europe/Rome	SELECT unixepoch('7722-06-25  04:27:22Z')	181530736042
+Europe/Rome	SELECT time('21:30:29', '+', '+12 month', 'start of year')	None
+Europe/Rome	SELECT unixepoch('1970-12-13T22:11:41.0014 +01:00')	29970701
+Europe/Rome	SELECT date('2025-11-09', 'start of month', '-1 seconds')	'2025-10-31'
+Europe/Rome	SELECT date('2024-11-04', 'bogus')	None
+Europe/Rome	SELECT strftime('%Y', '1970-03-10', '+25:04:45.683')	None
+Europe/Rome	SELECT datetime(1e3, '+0.5 hour', 'start of month', '-0012-03-01')	None
+Europe/Rome	SELECT julianday(2440587.5, '+')	None
+Europe/Rome	SELECT julianday('9999-08-24', '31 hours')	5373355.791666667
+Europe/Rome	SELECT datetime('-1169-07-14', 'ceiling')	'-1169-07-14 00:00:00'
+Europe/Rome	SELECT unixepoch('23:06:46', '+17:14:35', 'start of year')	946684800
+Europe/Rome	SELECT strftime('%R%W', '1999-01-28', 'weekday 5', '+1 hours', 'utc')	'00:0004'
+Europe/Rome	SELECT time('1999-08-03', 'START OF MONTH', '100 month', 'start of day')	'00:00:00'
+Europe/Rome	SELECT julianday(1807688046)	None
+Europe/Rome	SELECT time('09:38:07')	'09:38:07'
+Europe/Rome	SELECT date('2025-05-22')	'2025-05-22'
+Europe/Rome	SELECT time('7454-12-21', 'start of day', '+0017-09-10')	'00:00:00'
+Europe/Rome	SELECT date('2023-06-28 17:10+02:00', '+')	None
+Europe/Rome	SELECT strftime('%V%q%w', '2024-1-1', '+19:05', '365 second', '1.75 minute')	None
+Europe/Rome	SELECT unixepoch('1970-09-01 22:38:18.07')	21076698
+Europe/Rome	SELECT time('2000-05-03T09:49', '-0020-05-29 21:42', '-27:02')	None
+Europe/Rome	SELECT datetime(1e3)	'-4710-08-20 12:00:00'
+Europe/Rome	SELECT date('7265-06-12  23:39 +01:00')	'7265-06-12'
+Europe/Rome	SELECT julianday('-4672-09-16 06:45:31-05:30', '1.75 days', 'weekday 7', '+26:27:17')	None
+Europe/Rome	SELECT date('2024-03-28  07:46 +01:00', '-0.25 year', 'auto', 'weekday 6')	None
+Europe/Rome	SELECT date('0313-04-26 19:25:43', '+365 day', '+31 month')	'0316-11-26'
+Europe/Rome	SELECT datetime('-4452-09-15', '100 days', 'weekday 7', '0.5 minutes')	None
+Europe/Rome	SELECT unixepoch('9999-02-11', 'weekday 7')	None
+Europe/Rome	SELECT date('2023-06-27')	'2023-06-27'
+Europe/Rome	SELECT datetime('9999-01-04')	'9999-01-04 00:00:00'
+Europe/Rome	SELECT julianday(1, 'start of month', '-13 hours')	None
+Europe/Rome	SELECT strftime('%P%g%J', '0001-10-08T20:34')	'pm011721706.356944444'
+Europe/Rome	SELECT strftime('%P%f%R%%%g', '1970-08-03', 'floor')	'am00.00000:00%70'
+Europe/Rome	SELECT julianday('2025-04-21', 'start of day', 'weekday 7')	None
+Europe/Rome	SELECT unixepoch('9999-09-30  04:03-05:30', '+23:12', '+0.5 seconds', '-18:46')	253394315940
+Europe/Rome	SELECT time('2023-02-22', 'weekday 2', 'ceiling')	'00:00:00'
+Europe/Rome	SELECT julianday('2025-11-22 21:57:31 +01:00', '-27:49:06')	None
+Europe/Rome	SELECT datetime('1999-01-06', '12 months')	'2000-01-06 00:00:00'
+Europe/Rome	SELECT julianday('-1868-11-02T13:29:41')	1039093.0622800926
+Europe/Rome	SELECT julianday(1, '1 hour', 'start of day')	0.5
+Europe/Rome	SELECT date('1432-01-30T03:35:05', 'start of day')	'1432-01-30'
+Europe/Rome	SELECT strftime('%%%j%J%p%g%F', '2025-04-24', '+12 second', '+0013-02-29 00:28')	'%2042465627.519583333AM382038-07-23'
+Europe/Rome	SELECT time('2023-10-19')	'00:00:00'
+Europe/Rome	SELECT unixepoch('1970-09-21', 'START OF MONTH', '+26:37:25.81')	None
+Europe/Rome	SELECT julianday('2025-01-14', '12 years', 'weekday 6', 'weekday 5')	2465081.5
+Europe/Rome	SELECT strftime('x%q', '05:47', 'bogus', 'floor')	None
+Europe/Rome	SELECT date('0001-09-18 00:39', 'localtime')	'0001-09-18'
+Europe/Rome	SELECT date(1, '-0019-02-00', '-1 months')	None
+Europe/Rome	SELECT time('2000-06-07', '-13 days')	'00:00:00'
+Europe/Rome	SELECT date('9999-12-25', '-13 hour', '+16:38:44')	'9999-12-25'
+Europe/Rome	SELECT time('16:25')	'16:25:00'
+Europe/Rome	SELECT strftime('/x', '9999-09-14  16:35')	'/x'
+Europe/Rome	SELECT time('09:40:43')	'09:40:43'
+Europe/Rome	SELECT datetime('8055-09-26', 'ceiling', '365 month')	'8086-02-26 00:00:00'
+Europe/Rome	SELECT unixepoch('-4129-06-07T14:10:55.65419')	-192452233745
+Europe/Rome	SELECT julianday('1999-09-12', 'utc', 'weekday 0')	2451434.4166666665
+Europe/Rome	SELECT time('1999-04-14', 'start of year')	'00:00:00'
+Europe/Rome	SELECT datetime('2025-03-22', 'utc', '+100 year', 'start of month')	'2125-03-01 00:00:00'
+Europe/Rome	SELECT unixepoch(0)	-210866760000
+Europe/Rome	SELECT julianday('2024-13-01', 'start of year', 'weekday 5', 'floor')	None
+Europe/Rome	SELECT strftime('%k', 1706695200)	None
+Europe/Rome	SELECT strftime('%R%q', 1706695200, 'unixepoch', 'weekday 5')	None
+Europe/Rome	SELECT strftime('%jx', '-0044-03-15')	'075x'
+Europe/Rome	SELECT strftime('%p%k%q%e', '2023-12-05')	None
+Europe/Rome	SELECT strftime('%u', '1374-06-08')	'3'
+Europe/Rome	SELECT julianday('1999-04-09')	2451277.5
+Europe/Rome	SELECT datetime('2000-09-11 23:14:39.10', '+16:00:36')	'2000-09-12 15:15:15'
+Europe/Rome	SELECT unixepoch(1, 'weekday 3', '1 minute')	-210866587140
+Europe/Rome	SELECT date('0949-12-23  09:35:56.8331', '-1 months')	'0949-11-23'
+Europe/Rome	SELECT unixepoch('-3858-11-23')	-183885724800
+Europe/Rome	SELECT date('2000-03-09', 'start of month')	'2000-03-01'
+Europe/Rome	SELECT date('9999-04-07T11:06', '+')	None
+Europe/Rome	SELECT unixepoch('1970-07-31', '1.75 minutes', '1 hour')	18234105
+Europe/Rome	SELECT unixepoch(2460340.5, '+15:13:57', 'start of year', '+04:52')	1704084720
+Europe/Rome	SELECT strftime('-/%e%R%d', '2023-10-20', '-11:54', '-13 year', '+31 minutes')	'-/1912:3719'
+Europe/Rome	SELECT date(0)	'-4713-11-24'
+Europe/Rome	SELECT strftime('x%q%%%q%W', '06:33:05', '+31 years', 'ceiling')	None
+Europe/Rome	SELECT time('2023-04-05', 'start of year', 'start of week', '31 month')	None
+Europe/Rome	SELECT date('00:50:44')	'2000-01-01'
+Europe/Rome	SELECT unixepoch('2000-02-08', '+15:04:59.194')	950022299
+Europe/Rome	SELECT time('0001-03-09', '0.5 day', 'subsec')	'12:00:00.000'
+Europe/Rome	SELECT strftime('%P%T%J/', 1706695200, '+', '365 days', '31 hours')	None
+Europe/Rome	SELECT time('10:45:04')	'10:45:04'
+Europe/Rome	SELECT strftime('%G%Y%W%I%g', '17:54:48', 'floor')	'19992000000599'
+Europe/Rome	SELECT strftime('%u%dx%s', 2460340, 'ceiling', '100 days')	'409x1715256000'
+Europe/Rome	SELECT time('1970-04-09 02:30+02:00', '2 hours')	'02:30:00'
+Europe/Rome	SELECT datetime(1706695200)	None
+Europe/Rome	SELECT datetime('2025-08-07', '-13 years', '-0.25 minutes')	'2012-08-06 23:59:45'
+Europe/Rome	SELECT julianday('2023-08-02 23:41:13.6414+02:00', '1.75 minute')	2460159.404845382
+Europe/Rome	SELECT date('04:13')	'2000-01-01'
+Europe/Rome	SELECT julianday('2000-01-12', '12 hour', 'floor')	2451556.0
+Europe/Rome	SELECT datetime('1970-11-25')	'1970-11-25 00:00:00'
+Europe/Rome	SELECT date('1970-05-20T07:19:28 +01:00', '-1 year', '-0014-09-18 01:53', '-01:48:59.580')	'1954-08-02'
+Europe/Rome	SELECT date('18:28', 'start of month', '-1 days')	'1999-12-31'
+Europe/Rome	SELECT julianday(2451545, '+1 fortnight')	None
+Europe/Rome	SELECT julianday('1970-08-18')	2440816.5
+Europe/Rome	SELECT datetime('2023-08-01', '100 minute', '-0000-05-29 12:04')	'2023-01-30 13:36:00'
+Europe/Rome	SELECT time('1288-10-31', 'start of week', '+0.5 years')	None
+Europe/Rome	SELECT date(2440587.5, '-0.25 day', '100 day')	'1970-04-10'
+Europe/Rome	SELECT julianday('-2081-08-20')	961220.5
+Europe/Rome	SELECT unixepoch('9999-10-08')	253394956800
+Europe/Rome	SELECT julianday('2000-11-07', 'start of year')	2451544.5
+Europe/Rome	SELECT time('9999-11-04T06:03:07 +01:00', 'utc', '-1 day')	'05:03:07'
+Europe/Rome	SELECT julianday('1999-12-22', '+29:28')	None
+Europe/Rome	SELECT datetime('24:00', '-28:12:10.889')	None
+Europe/Rome	SELECT datetime(2451545, 'start of week')	None
+Europe/Rome	SELECT time('24:00')	'24:00:00'
+Europe/Rome	SELECT julianday('0001-08-17', '-0002-03-24 10:06', 'floor')	1720806.0791666666
+Europe/Rome	SELECT date('-3315-01-10 18:55:53-05:30', 'bogus', '-13 minute', '+31 month')	None
+Europe/Rome	SELECT strftime('%F%T%q', '2025-02-11', '-0.25 day')	None
+Europe/Rome	SELECT time('2025-08-13', 'weekday 6')	'00:00:00'
+Europe/Rome	SELECT strftime('%e%W', '2000-09-11', '+23:27', '-13 minute', '+0019-03-12 07:47')	'2451'
+Europe/Rome	SELECT strftime('%F%F%s', '-2267-07-15', 'subsec', 'start of year', '+1 fortnight')	None
+Europe/Rome	SELECT time('2025-04-09T23:44:17.4', 'floor', '-13 hour', '+24:34:44.131')	'11:19:01'
+Europe/Rome	SELECT unixepoch('abc', 'floor')	None
+Europe/Rome	SELECT time('1999-06-25  17:14')	'17:14:00'
+Europe/Rome	SELECT time(2451545, 'weekday 7')	None
+Europe/Rome	SELECT julianday('2024-01-13  12:02:11.763100Z', '+100 second')	2460323.0026824423
+Europe/Rome	SELECT datetime(-1)	None
+Europe/Rome	SELECT time('1970-06-06')	'00:00:00'
+Europe/Rome	SELECT julianday(25292739)	None
+Europe/Rome	SELECT unixepoch('2023-03-28', '-13 months', 'START OF MONTH', 'START OF MONTH')	1643673600
+Europe/Rome	SELECT strftime('%p', '-0044-03-15')	'AM'
+Europe/Rome	SELECT date('9999-07-08T03:16', '-0013-05-04')	'9986-02-04'
+Europe/Rome	SELECT date('2024-04-07')	'2024-04-07'
+Europe/Rome	SELECT julianday('23:58:37', 'julianday', '+00:40', '100 month')	None
+Europe/Rome	SELECT julianday('9999-01-23 11:52:50 +01:00', '+365 hour')	5373157.161689815
+Europe/Rome	SELECT datetime('0001-10-22', 'floor', '+00:28:18.741')	'0001-10-22 00:28:18'
+Europe/Rome	SELECT time('-0044-03-15', 'weekday 4', '+0002-07-00 14:59')	'14:59:00'
+Europe/Rome	SELECT date(1706695200)	None
+Europe/Rome	SELECT datetime(1e3)	'-4710-08-20 12:00:00'
+Europe/Rome	SELECT julianday('0001-07-27  22:36:55', '-0010-00-01', '+24:01:08.222')	1717979.4430928472
+Europe/Rome	SELECT date('2025-02-30', '-0.25 second')	'2025-03-01'
+Europe/Rome	SELECT unixepoch('1999-06-07', 'subsec')	928713600.0
+Europe/Rome	SELECT julianday('2025-09-18', 'start of month')	2460919.5
+Europe/Rome	SELECT date('1970-12-13T01:59:28', '-15:50:38', 'weekday 1')	'1970-12-14'
+Europe/Rome	SELECT julianday('1970-03-24')	2440669.5
+Europe/Rome	SELECT strftime('%J%m', '2024-05-07', '-0000-07-01')	'2460223.510'
+Europe/Rome	SELECT julianday('4736-01-24 08:37:42.46-05:30', '+0.5 year', '1 seconds')	3451053.5886974535
+Europe/Rome	SELECT julianday('2023-01-25  08:42:23+02:00', '+0003-06-18 06:54', 'floor', '-0.25 year')	2461173.8169328705
+Europe/Rome	SELECT unixepoch('0001-02-09', 'auto')	-62132227200
+Europe/Rome	SELECT strftime('%I%q', '8841-12-23 20:19:46+02:00', 'weekday 3')	None
+Europe/Rome	SELECT time('9999-11-02')	'00:00:00'
+Europe/Rome	SELECT unixepoch('24:20:01', '+1 fortnight', 'START OF MONTH')	None
+Europe/Rome	SELECT datetime('2023-04-27', '2 second')	'2023-04-27 00:00:02'
+Europe/Rome	SELECT unixepoch('23:17', '100 day', '+31 month', '365 minute')	1036992120
+Europe/Rome	SELECT date('3969-05-12  00:04')	'3969-05-12'
+Europe/Rome	SELECT julianday('12:11:37', '-0.25 day', 'weekday 2', '+0.5 months')	2451562.7580671296
+Europe/Rome	SELECT datetime(0, '100 month', 'start of month', '-0.25 months')	'-4704-02-22 12:00:00'
+Europe/Rome	SELECT strftime('%R%k%%x', '2000-05-13', 'start of month')	'00:00 0%x'
+Europe/Rome	SELECT unixepoch('1999-08-16', '0.5 hours', '+31 hours')	934875000
+Europe/Rome	SELECT unixepoch(2460340)	1706616000
+Europe/Rome	SELECT unixepoch(-1)	None
+Europe/Rome	SELECT date('0001-04-10', '+1 seconds', '+17:44:13.863', '-28:36')	None
+Europe/Rome	SELECT date('0001-04-25', '+0007-06-11')	'0008-11-05'
+Europe/Rome	SELECT datetime('07:09:30')	'2000-01-01 07:09:30'
+Europe/Rome	SELECT julianday('9999-11-06  12:00:14')	5373429.000162037
+Europe/Rome	SELECT unixepoch('2000-01-09  18:55:58.2 +01:00')	947440558
+Europe/Rome	SELECT unixepoch(2460340, 'unixepoch')	2460340
+Europe/Rome	SELECT date('1970-05-20', 'start of day', 'julianday')	None
+Europe/Rome	SELECT julianday('2000-05-17 01:45:58.58', 'START OF MONTH')	2451665.5
+Europe/Rome	SELECT strftime('%S%p%e%P%d%l', '2024-12-10', 'weekday 6')	'00AM14am1412'
+Europe/Rome	SELECT time('2000-03-22', '+31 minutes', '-13 month', 'ceiling')	'00:31:00'
+Europe/Rome	SELECT julianday(1706695200)	None
+Europe/Rome	SELECT datetime('9999-07-03', '+365 years')	None
+Europe/Rome	SELECT date('4121-09-22')	'4121-09-22'
+Europe/Rome	SELECT date('7710-11-01', '2 second')	'7710-11-01'
+Europe/Rome	SELECT julianday('0166-12-12')	1782035.5
+Europe/Rome	SELECT unixepoch('1970-01-08  00:51', 'start of month', 'start of month', '+100 month')	262828800
+Europe/Rome	SELECT date('2025-03-30')	'2025-03-30'
+Europe/Rome	SELECT date('9999-04-21', '1 minutes', '-09:48:37.531')	'9999-04-20'
+Europe/Rome	SELECT date('2024-08-22', 'start of week', 'START OF MONTH')	None
+Europe/Rome	SELECT time('9999-01-01', 'localtime', '+100 year', 'start of month')	None
+Europe/Rome	SELECT time('-3755-11-18  14:55:48.852Z', '+31 second', 'julianday', '+0003-09-09 17:49')	None
+Europe/Rome	SELECT datetime('4949-05-26  07:40:09')	'4949-05-26 07:40:09'
+Europe/Rome	SELECT julianday('2024-1-1')	None
+Europe/Rome	SELECT strftime('%q', '2000-11-04T21:29Z', '+0002-01-02 04:13', '-0.25 seconds')	None
+Europe/Rome	SELECT date('-0824-05-04')	'-0824-05-04'
+Europe/Rome	SELECT unixepoch(2460340)	1706616000
+Europe/Rome	SELECT time('2025-05-01T21:49', 'weekday 7')	None
+Europe/Rome	SELECT julianday('9999-11-18')	5373440.5
+Europe/Rome	SELECT datetime('3983-09-27', '+1 fortnight', '12 months')	None
+Europe/Rome	SELECT date(2460340, 'start of day')	'2024-01-30'
+Europe/Rome	SELECT date('6552-09-22  03:12-05:30', 'localtime', 'START OF MONTH')	'6552-09-01'
+Europe/Rome	SELECT strftime('%s%e%g%J%J/', '2025-12-13')	'176558400013252461022.52461022.5/'
+Europe/Rome	SELECT datetime('14:50', '+0010-07-16')	'2010-08-17 14:50:00'
+Europe/Rome	SELECT julianday('9999-07-30 00:09 +01:00', '12 hour')	5373329.964583334
+Europe/Rome	SELECT date('1970-01-24 03:44:36-05:30', '1 second', 'start of year', '2 hours')	'1970-01-01'
+Europe/Rome	SELECT date(0, '+31 minute')	'-4713-11-24'
+Europe/Rome	SELECT date('2024-06-28', '+16:27')	'2024-06-28'
+Europe/Rome	SELECT time('9999-08-14 22:50:04.377', 'start of week')	None
+Europe/Rome	SELECT julianday('2024-05-20', '+12 minute', '+1.75 second', '-0.25 seconds')	2460450.5083506946
+Europe/Rome	SELECT julianday(2440587.5)	2440587.5
+Europe/Rome	SELECT time('1999-05-31T10:31:21.4', '+0013-10-13')	'10:31:21'
+Europe/Rome	SELECT julianday('0001-12-16', '+0008-03-17 05:17')	1724803.7201388888
+Europe/Rome	SELECT date('0001-05-09', '31 hours')	'0001-05-10'
+Europe/Rome	SELECT unixepoch('2000-09-08T07:45:30.1962Z', 'bogus')	None
+Europe/Rome	SELECT date('3229-02-19', 'start of month')	'3229-02-01'
+Europe/Rome	SELECT strftime('x%%%%', '9999-06-19T00:38:58')	'x%%'
+Europe/Rome	SELECT unixepoch('1970-11-27')	28512000
+Europe/Rome	SELECT time('0001-12-08 23:45', 'weekday 7')	None
+Europe/Rome	SELECT julianday('2024-12-21', 'weekday 4')	2460670.5
+Europe/Rome	SELECT strftime('%Fx%g%m%U', '1970-10-01', '+12 year')	'1982-10-01x821039'
+Europe/Rome	SELECT datetime('1970-04-08T21:27:40Z')	'1970-04-08 21:27:40'
+Europe/Rome	SELECT julianday('6712-08-02', 'subsec')	4172780.5
+Europe/Rome	SELECT datetime(2440587.5, '-0.25 day', 'start of month')	'1969-12-01 00:00:00'
+Europe/Rome	SELECT julianday('-1986-02-09', '+0011-00-21')	999766.5
+Europe/Rome	SELECT strftime('%f%F', '2023-07-09T21:55:13', '-0020-07-22 04:35')	'13.0002002-11-17'
+Europe/Rome	SELECT date('21:56:39')	'2000-01-01'
+Europe/Rome	SELECT time('23:30', 'ceiling', '+06:19:24', '+12 hours')	'17:49:24'
+Europe/Rome	SELECT strftime(' %P%u%q%W', '20:03')	None
+Europe/Rome	SELECT time(2451545, '+0.5 seconds', 'weekday 3', '2 minute')	'12:02:00'
+Europe/Rome	SELECT time('2025-03-28', '+365 hours')	'05:00:00'
+Europe/Rome	SELECT julianday('6793-03-24', '-13 month', 'weekday 2')	4201841.5
+Europe/Rome	SELECT date('2025-08-16T02:24 +01:00', '+1 fortnight', 'start of month', '+2 days')	None
+Europe/Rome	SELECT datetime('1970-04-05')	'1970-04-05 00:00:00'
+Europe/Rome	SELECT julianday('2025-03-20')	2460754.5
+Europe/Rome	SELECT unixepoch('19:00:42')	946753242
+Europe/Rome	SELECT unixepoch('0001-05-09 17:55-05:30')	-62124453300
+Europe/Rome	SELECT unixepoch(1, 'START OF MONTH', '+31 year', '+26:31')	None
+Europe/Rome	SELECT strftime('%u%l%M', '-3411-09-23T03:55:40-05:30', 'unixepoch', 'weekday 0')	None
+Europe/Rome	SELECT unixepoch('-3092-03-19 11:43:47')	-159734549773
+Europe/Rome	SELECT strftime('-%e%s', '2023-04-29', '+12 month', '+0007-06-22 01:18', '-1 second')	'-201952903879'
+Europe/Rome	SELECT unixepoch('1999-12-03', '100 hour')	944539200
+Europe/Rome	SELECT unixepoch('2025-03-26', 'start of month', '+12 hour', 'weekday 4')	1741262400
+Europe/Rome	SELECT julianday(2451545, 'weekday 6', '+1.75 minutes')	2451545.0012152777
+Europe/Rome	SELECT strftime('%P%H', '2024-04-16', '12 days', '+100 day')	'am00'
+Europe/Rome	SELECT time('2024-10-04', '-0.25 hour', 'subsec')	'23:45:00.000'
+Europe/Rome	SELECT unixepoch('1970-12-01 21:15:54')	28934154
+Europe/Rome	SELECT unixepoch(86400, '100 minute')	-203401794000
+Europe/Rome	SELECT julianday('16:40')	2451545.1944444445
+Europe/Rome	SELECT strftime('%Y%p%q%T%q', '2024-10-01')	None
+America/New_York	SELECT datetime(2460340, '+12 minute')	'2024-01-30 12:12:00'
+America/New_York	SELECT time('13:01:46', '1 hours')	'14:01:46'
+America/New_York	SELECT unixepoch('2024-10-25T11:36:20', 'start of year', '-1 month', '1.75 hours')	1701395100
+America/New_York	SELECT date('2023-10-09', '0.5 minute', 'localtime')	'2023-10-08'
+America/New_York	SELECT time('9999-04-11', '365 days', '1 day')	None
+America/New_York	SELECT julianday('2000-12-31')	2451909.5
+America/New_York	SELECT unixepoch('2024-01-26', 'start of month')	1704067200
+America/New_York	SELECT datetime('2023-04-03  03:35:10 +01:00')	'2023-04-03 02:35:10'
+America/New_York	SELECT datetime('9999-06-22', '-0002-11-30')	'9996-06-22 00:00:00'
+America/New_York	SELECT unixepoch('6712-10-18')	149668128000
+America/New_York	SELECT datetime('2281-12-27', '-13 days')	'2281-12-14 00:00:00'
+America/New_York	SELECT datetime('15:51:45', '-0.25 day')	'2000-01-01 09:51:45'
+America/New_York	SELECT time(2440587.5, 'START OF MONTH', 'floor', 'start of day')	'00:00:00'
+America/New_York	SELECT date('2025-01-22', 'weekday 5')	'2025-01-24'
+America/New_York	SELECT datetime('2024-03-13  01:26Z', 'utc', 'floor')	'2024-03-13 01:26:00'
+America/New_York	SELECT datetime('2024-02-20', 'start of week')	None
+America/New_York	SELECT julianday('1970-04-25', 'ceiling', '+0011-09-04')	2444998.5
+America/New_York	SELECT time(0)	'12:00:00'
+America/New_York	SELECT date('1999-10-22')	'1999-10-22'
+America/New_York	SELECT strftime('%k%M%s', '0001-01-20', '+1 hour', '12 hours')	'1300-62133908400'
+America/New_York	SELECT strftime('%V', '9999-11-31', '-0.25 minute', '-0012-05-23', '-0.25 second')	'23'
+America/New_York	SELECT julianday('2024-04-31T10:02:28 +01:00', 'weekday 4')	2460432.876712963
+America/New_York	SELECT unixepoch('24:27', 'auto')	946772820
+America/New_York	SELECT julianday('2025-06-31', 'ceiling', '+24:37:32.475', '-15:43:09')	2460856.871105035
+America/New_York	SELECT date('11:50', '-29:34:50')	None
+America/New_York	SELECT strftime('%q%I%%%%%Y%P', '1999-02-23')	None
+America/New_York	SELECT strftime('%S', '4331-10-14', 'floor', 'floor', '+0004-04-29 00:38')	'00'
+America/New_York	SELECT julianday('24:00', '+', '+100 days')	None
+America/New_York	SELECT datetime(2451545)	'2000-01-01 12:00:00'
+America/New_York	SELECT time('-0909-07-25', '-1 month', 'floor')	'00:00:00'
+America/New_York	SELECT date('-0811-12-26')	'-0811-12-26'
+America/New_York	SELECT date('2000-11-17 12:21-05:30')	'2000-11-17'
+America/New_York	SELECT time('2000-03-18 17:50:02 +01:00')	'16:50:02'
+America/New_York	SELECT strftime('%M%q%s', 0, '-0011-11-06 14:45')	None
+America/New_York	SELECT strftime('%u%j%q/%I%T', '-1428-11-31  02:01:59')	None
+America/New_York	SELECT strftime('%q', 2460340, 'start of year')	None
+America/New_York	SELECT unixepoch('2024-12-30')	1735516800
+America/New_York	SELECT julianday(1706695200, 'start of month')	None
+America/New_York	SELECT strftime('%f ', '2000-04-22 05:34Z', '-0.25 minutes', '+12 months', '-18:50')	'45.000 '
+America/New_York	SELECT datetime('2023-10-28', '+0018-06-28 19:47', '+1 fortnight', '-17:25')	None
+America/New_York	SELECT julianday('2000-09-29')	2451816.5
+America/New_York	SELECT strftime('%R%T ', 5373484.4, 'weekday 6')	None
+America/New_York	SELECT date(5373484.4)	'9999-12-31'
+America/New_York	SELECT datetime(86400, '+2 hour', '1 month')	'-4476-07-15 14:00:00'
+America/New_York	SELECT date(2460340.5, 'START OF MONTH', 'unixepoch')	None
+America/New_York	SELECT datetime('1970-01-07')	'1970-01-07 00:00:00'
+America/New_York	SELECT date('9999-09-09', 'start of month')	'9999-09-01'
+America/New_York	SELECT unixepoch(2460340.5, 'start of month', '1.75 month')	1708689600
+America/New_York	SELECT unixepoch(86400, '-0009-03-13', '0.5 second', '-0.25 hours')	-203694956100
+America/New_York	SELECT unixepoch('2000-04-14', '2 seconds', '+31 days', '+12 day')	959385602
+America/New_York	SELECT time('6293-05-31 05:13:55.25726')	'05:13:55'
+America/New_York	SELECT unixepoch('2024-03-15  00:37-05:30', '1.75 seconds')	1710482821
+America/New_York	SELECT julianday('7512-07-11')	4464952.5
+America/New_York	SELECT time(2460340, 'start of year', '-1 months', '+1 minutes')	'00:01:00'
+America/New_York	SELECT date('07:20')	'2000-01-01'
+America/New_York	SELECT time('2000-08-05 22:19', 'start of year', 'weekday 4', 'weekday 1')	'00:00:00'
+America/New_York	SELECT unixepoch(1, '2 months')	-210861403200
+America/New_York	SELECT date('00:55:30', '31 year', '-0008-11-11 06:44', '-0.25 minutes')	'2022-01-20'
+America/New_York	SELECT julianday('1999-12-12')	2451524.5
+America/New_York	SELECT julianday(2440587.5, '+365 day')	2440952.5
+America/New_York	SELECT unixepoch('08:54:15', 'start of year')	946684800
+America/New_York	SELECT strftime('%kx%l', '1970-04-14T22:56:04.1-05:30', 'floor', 'start of week', '100 months')	None
+America/New_York	SELECT julianday('1999-01-21')	2451199.5
+America/New_York	SELECT unixepoch(1706695200, 'floor')	None
+America/New_York	SELECT datetime('0877-06-04', 'start of year')	'0877-01-01 00:00:00'
+America/New_York	SELECT time('2023-09-09', 'start of month')	'00:00:00'
+America/New_York	SELECT date(1305397969)	None
+America/New_York	SELECT datetime(1933381273)	None
+America/New_York	SELECT date('0001-02-18', 'start of year', '+00:01')	'0001-01-01'
+America/New_York	SELECT julianday('9999-01-10T18:14')	5373129.259722223
+America/New_York	SELECT strftime('%f', '-1941-04-22', 'julianday', 'floor')	None
+America/New_York	SELECT time('2000-02-11 10:57 +01:00')	'09:57:00'
+America/New_York	SELECT julianday('05:51:08', '+31 hours')	2451546.0355092594
+America/New_York	SELECT datetime(-1)	None
+America/New_York	SELECT datetime('4513-04-16')	'4513-04-16 00:00:00'
+America/New_York	SELECT date(1)	'-4713-11-25'
+America/New_York	SELECT time('2024-09-21', 'START OF MONTH', 'start of day')	'00:00:00'
+America/New_York	SELECT datetime('08:23')	'2000-01-01 08:23:00'
+America/New_York	SELECT strftime('%u%V%s%q%g', '9999-10-24  08:20:19', '-0.25 hour', '31 seconds', '365 minutes')	None
+America/New_York	SELECT date('2023-08-30')	'2023-08-30'
+America/New_York	SELECT time('7207-07-21 05:43:10.5Z')	'05:43:10'
+America/New_York	SELECT strftime('-', '-1277-12-25', 'weekday 7')	None
+America/New_York	SELECT strftime('%J%w%J%V%G', 2460340)	'246034022460340052024'
+America/New_York	SELECT datetime('10:54:30', 'localtime', '-13 minute', '+0.5 minutes')	'2000-01-01 05:42:00'
+America/New_York	SELECT time('2000-06-03', '+12 days')	'00:00:00'
+America/New_York	SELECT unixepoch('02:07', '+31 year', '+1 second', 'floor')	1924999621
+America/New_York	SELECT strftime('%J%F', '1999-07-26  21:39:15.1Z', '-0.25 seconds')	'2451386.4022552081999-07-26'
+America/New_York	SELECT unixepoch('-0044-03-15')	-63549360000
+America/New_York	SELECT unixepoch('10:56:21', 'floor', '+1.75 days')	946875381
+America/New_York	SELECT date('-4474-08-20')	'-4474-08-20'
+America/New_York	SELECT time(2451545)	'12:00:00'
+America/New_York	SELECT date('3289-01-02')	'3289-01-02'
+America/New_York	SELECT date('1999-10-21T20:50')	'1999-10-21'
+America/New_York	SELECT date('2023-08-18', 'start of year')	'2023-01-01'
+America/New_York	SELECT unixepoch(86400)	-203401800000
+America/New_York	SELECT julianday(86400)	86400.0
+America/New_York	SELECT strftime('%%%e%d%V', 5373484.4)	'%313152'
+America/New_York	SELECT date('9999-06-18T03:44')	'9999-06-18'
+America/New_York	SELECT unixepoch('1970-04-04T00:15:01Z')	8036101
+America/New_York	SELECT unixepoch('5191-05-06 12:36:35 +01:00')	101655776195
+America/New_York	SELECT date('', '-15:52')	None
+America/New_York	SELECT datetime('9999-09-22')	'9999-09-22 00:00:00'
+America/New_York	SELECT time('2000-11-05', '1.75 seconds')	'00:00:01'
+America/New_York	SELECT julianday(2440587.5, '+31 second', '+1 fortnight', '-0.25 day')	None
+America/New_York	SELECT strftime('%J%m%R%U%p', '2025-12-21  13:59+02:00')	'2461030.9993055561211:5951AM'
+America/New_York	SELECT datetime('10:18:04', '+2 hour')	'2000-01-01 12:18:04'
+America/New_York	SELECT time('-3937-03-03T18:00:40.822895+02:00')	'16:00:40'
+America/New_York	SELECT strftime('%J%s', 86400, 'julianday', '1.75 seconds')	'86400.00002025464-203401799999'
+America/New_York	SELECT date('0001-09-09')	'0001-09-09'
+America/New_York	SELECT datetime('2000-02-14', 'start of day')	'2000-02-14 00:00:00'
+America/New_York	SELECT date('2024-13-01', '0.5 day', '+100 months', '1 day')	None
+America/New_York	SELECT unixepoch(5373484.4, 'weekday 4')	None
+America/New_York	SELECT date(5373484.4)	'9999-12-31'
+America/New_York	SELECT strftime('%q%T%J%l%g', '2000-08-09', '+')	None
+America/New_York	SELECT unixepoch(5373484.4, '+21:01:15.516')	None
+America/New_York	SELECT datetime('1999-06-10T18:23:37')	'1999-06-10 18:23:37'
+America/New_York	SELECT date('1970-10-07')	'1970-10-07'
+America/New_York	SELECT julianday('1970-08-31', 'subsec')	2440829.5
+America/New_York	SELECT unixepoch(1706695200)	None
+America/New_York	SELECT unixepoch(86400)	-203401800000
+America/New_York	SELECT time('3761-07-25T10:49:37+02:00', '100 hours', '+')	None
+America/New_York	SELECT time('0001-09-12T11:47:07.618Z')	'11:47:07'
+America/New_York	SELECT strftime('%T%T%d', 0, '-0018-05-09', '-1 year', '+0.5 days')	None
+America/New_York	SELECT time('0001-09-19', '+0019-08-11 16:08')	'16:08:00'
+America/New_York	SELECT datetime('1999-12-22', '1 seconds')	'1999-12-22 00:00:01'
+America/New_York	SELECT datetime('9999-06-01  10:52:09.646', '+1.75 months', 'start of month')	'9999-07-01 00:00:00'
+America/New_York	SELECT strftime('%H%S%q%j%gT', '2025-09-25', '+0.5 hours', 'ceiling')	None
+America/New_York	SELECT time('9999-06-02T19:06:43Z', 'weekday 3', '-0.25 months')	'07:06:43'
+America/New_York	SELECT time('2024-03-28 06:50:45')	'06:50:45'
+America/New_York	SELECT datetime(0, 'start of year', 'unixepoch')	None
+America/New_York	SELECT datetime('9999-07-14  19:46:30.76000+02:00', 'start of day')	'9999-07-14 00:00:00'
+America/New_York	SELECT time('24:00', 'start of month')	'00:00:00'
+America/New_York	SELECT time('24:00', '-28:44', 'weekday 7', '-02:41')	None
+America/New_York	SELECT julianday('2000-02-16 20:05:36 +01:00', '+2 months', '-0.25 second')	2451651.295552662
+America/New_York	SELECT strftime('%e%m%j', 5373484.4, 'weekday 0')	None
+America/New_York	SELECT date('9999-01-26', 'weekday 0')	'9999-01-31'
+America/New_York	SELECT julianday(1, 'start of year')	None
+America/New_York	SELECT time('19:52', 'weekday 2')	'19:52:00'
+America/New_York	SELECT unixepoch('6411-04-30T17:46:27.944Z', 'start of year', 'start of week', '-0.25 day')	None
+America/New_York	SELECT strftime('%s/%j', '1999-03-23', '-13 minute', '0.5 minutes', '+365 months')	'1882136850/234'
+America/New_York	SELECT julianday('23:07', '-16:50', '+0.5 hours', '-0.25 day')	2451544.532638889
+America/New_York	SELECT strftime('%w%l%U', '19:41:10', '+27:09:25')	None
+America/New_York	SELECT datetime('06:57:04', '-1 hour', '-0.25 hour')	'2000-01-01 05:42:04'
+America/New_York	SELECT strftime('%U%W', 86400, 'floor')	'2423'
+America/New_York	SELECT strftime('%k%e%d%s%w', '2000-02-21  21:45:38.8706', 'localtime')	'1621219511515381'
+America/New_York	SELECT unixepoch('2025-01-14  00:13:52', '+13:41:43', '-0001-00-20 20:25', '+20:14:50')	1703511925
+America/New_York	SELECT datetime('24:29')	'2000-01-02 24:29:00'
+America/New_York	SELECT date('9999-09-05')	'9999-09-05'
+America/New_York	SELECT unixepoch('2024-02-30  09:17', 'START OF MONTH')	1706745600
+America/New_York	SELECT datetime('2023-12-11T02:29Z')	'2023-12-11 02:29:00'
+America/New_York	SELECT time('2025-01-21  12:55:42.7234Z', '+2 days', '-0.25 hour', '-1 hours')	'11:40:42'
+America/New_York	SELECT date('03:13', 'weekday 1', '+1 seconds', '-0.25 months')	'1999-12-26'
+America/New_York	SELECT unixepoch('1999-12-23  09:08:24.7')	945940104
+America/New_York	SELECT strftime('%J-x%e%V%e', '01:55', '-0.25 days')	'2451544.329861111-x315231'
+America/New_York	SELECT strftime('%R%u%R%e', '19:36:53')	'19:36619:36 1'
+America/New_York	SELECT date('', 'weekday 0')	None
+America/New_York	SELECT time('24:00')	'24:00:00'
+America/New_York	SELECT time(1, '-25:09:31')	None
+America/New_York	SELECT strftime('%m%%-%e%m%S', '18:15:38', '+365 hours', 'weekday 2', 'subsec')	'01%-180138'
+America/New_York	SELECT date('24:00', '+', 'julianday')	None
+America/New_York	SELECT date('1999-12-14', '-13 hours', 'utc', '-1 minutes')	'1999-12-13'
+America/New_York	SELECT time('2000-11-22')	'00:00:00'
+America/New_York	SELECT date('2000-04-05', 'bogus', '-13 day', '2 months')	None
+America/New_York	SELECT time('22:25', 'weekday 7', '0.5 months')	None
+America/New_York	SELECT strftime('%e%M%e', '1970-05-15', '+100 day')	'230023'
+America/New_York	SELECT date('2000-05-09')	'2000-05-09'
+America/New_York	SELECT date('2000-01-26', '1.75 months')	'2000-03-19'
+America/New_York	SELECT time(2460340, 'start of year')	'00:00:00'
+America/New_York	SELECT datetime(-1, 'start of year', '-12:26:59', 'start of month')	None
+America/New_York	SELECT julianday(0, '2 day', 'unixepoch', '-10:24')	None
+America/New_York	SELECT julianday('11:05:09', '+1 fortnight', '+24:30', '-30:57')	None
+America/New_York	SELECT strftime('%q%P%m%u', '-0044-03-15', '2 hours')	None
+America/New_York	SELECT datetime('1999-01-14  22:29-05:30')	'1999-01-15 03:59:00'
+America/New_York	SELECT datetime('-0796-10-27', '+31 years')	'-0765-10-27 00:00:00'
+America/New_York	SELECT time('2000-10-07', 'bogus')	None
+America/New_York	SELECT time('abc', '+05:09:32.247')	None
+America/New_York	SELECT date('2024-07-10')	'2024-07-10'
+America/New_York	SELECT datetime('9999-04-01')	'9999-04-01 00:00:00'
+America/New_York	SELECT unixepoch('2000-09-16')	969062400
+America/New_York	SELECT strftime('%R%q/%u%P', 0, '1.75 months', '-1 year')	None
+America/New_York	SELECT unixepoch(1706695200, 'ceiling', 'weekday 2', '-0.25 minute')	None
+America/New_York	SELECT datetime('15:40:55', '+0011-08-18', 'weekday 1', 'weekday 4')	'2011-09-22 15:40:55'
+America/New_York	SELECT julianday('9999-06-23', 'julianday')	None
+America/New_York	SELECT julianday('9999-04-22')	5373230.5
+America/New_York	SELECT time('1970-02-08')	'00:00:00'
+America/New_York	SELECT time('0001-04-20', '12 minute')	'00:12:00'
+America/New_York	SELECT julianday('7068-03-24', '-1 seconds')	4302676.4999884255
+America/New_York	SELECT date(86400)	'-4476-06-15'
+America/New_York	SELECT strftime('%M', '0001-04-07 21:01')	'01'
+America/New_York	SELECT unixepoch('', 'start of year', '+0010-09-30', 'start of week')	None
+America/New_York	SELECT unixepoch('2023-01-13T16:30:06.35055-05:30')	1673647206
+America/New_York	SELECT date('2023-02-24', '+100 second')	'2023-02-24'
+America/New_York	SELECT julianday('1999-11-12', '2 second', '1.75 seconds', 'weekday 4')	2451500.500043403
+America/New_York	SELECT unixepoch('-4142-11-14')	-192848688000
+America/New_York	SELECT date('2025-07-09', 'ceiling', '0.5 minutes')	'2025-07-09'
+America/New_York	SELECT julianday('0001-01-07')	1721431.5
+America/New_York	SELECT strftime('%W%k%G%j', '0001-10-10  16:05Z', 'weekday 0', '2 month', '+09:10:13.877')	'50 10001349'
+America/New_York	SELECT strftime('%P%T', '2000-03-27', 'weekday 2')	'am00:00:00'
+America/New_York	SELECT time('2025-10-17', '-0009-01-12', 'utc', '1.75 days')	'22:00:00'
+America/New_York	SELECT strftime('%%%F%I%M', '1999-10-12', 'start of year', 'weekday 2')	'%1999-01-051200'
+America/New_York	SELECT strftime('%m', '1970-11-11T06:50')	'11'
+America/New_York	SELECT time('9999-08-09', 'start of week', 'weekday 4', 'START OF MONTH')	None
+America/New_York	SELECT unixepoch('2025-07-30', 'ceiling', 'bogus', 'bogus')	None
+America/New_York	SELECT date('-2539-01-21', '1.75 day')	'-2539-01-22'
+America/New_York	SELECT date(1)	'-4713-11-25'
+America/New_York	SELECT julianday('8338-01-08', 'ceiling', '-25:50', '-01:09:06.828')	None
+America/New_York	SELECT julianday('1970-07-28')	2440795.5
+America/New_York	SELECT unixepoch('19:21')	946754460
+America/New_York	SELECT date('2023-02-16', '+12 month', '-13 months', '1.75 seconds')	'2023-01-16'
+America/New_York	SELECT strftime('%j%R%T%U%l', '-4543-11-01')	'30500:0000:00:004412'
+America/New_York	SELECT julianday('2024-08-21', '1.75 hour')	2460543.5729166665
+America/New_York	SELECT datetime(2460340.5, 'ceiling', '-0.25 minute', 'weekday 0')	'2024-02-04 23:59:45'
+America/New_York	SELECT datetime('0001-08-16', '1 month', 'start of day')	'0001-09-16 00:00:00'
+America/New_York	SELECT date('2024-07-11', '-13 days', 'ceiling')	'2024-06-28'
+America/New_York	SELECT date('2025-01-15T08:06:26.4157+02:00', '+16:27:12')	'2025-01-15'
+America/New_York	SELECT date('-3871-05-07 23:11:04+02:00', '31 days')	'-3871-06-07'
+America/New_York	SELECT time(-1, 'weekday 1', '-13 days', '+1.75 day')	None
+America/New_York	SELECT strftime('x%p%e%P', '1999-03-13', '-0007-00-11', 'START OF MONTH')	'xAM 1am'
+America/New_York	SELECT time('2000-04-28  13:48:11+02:00', 'start of day')	'00:00:00'
+America/New_York	SELECT julianday('2000-12-18', '-13 days')	2451883.5
+America/New_York	SELECT julianday('-3084-03-07', '+1.75 day')	594719.25
+America/New_York	SELECT julianday('2023-10-02 09:55:04', 'utc', '1.75 months', '+')	None
+America/New_York	SELECT strftime('%g%k%M%m', '1087-09-03  16:20:28.74094Z')	'87162009'
+America/New_York	SELECT unixepoch(0, '31 month', '1 hour')	-210785281200
+America/New_York	SELECT unixepoch('2023-05-23')	1684800000
+America/New_York	SELECT time('2025-09-12')	'00:00:00'
+America/New_York	SELECT date(1706695200, '+11:10:23.173', '1 second', '+12 days')	None
+America/New_York	SELECT date('2023-01-24', '+1 fortnight')	None
+America/New_York	SELECT strftime('%H%g%d%Hx', '1664-08-25', '+1 fortnight')	None
+America/New_York	SELECT julianday('3006-05-23')	2819120.5
+America/New_York	SELECT strftime('%R%U%q', 1)	None
+America/New_York	SELECT datetime('7826-02-18', 'start of day', '+15:50:59.721', '+1.75 seconds')	'7826-02-18 15:51:01'
+America/New_York	SELECT julianday('2024-03-22', 'floor')	2460391.5
+America/New_York	SELECT strftime('%IT%Fx%U', '1970-07-07 03:25', '100 hours')	'07T1970-07-11x27'
+America/New_York	SELECT date('2000-09-23', 'weekday 0', '-0.25 minutes')	'2000-09-23'
+America/New_York	SELECT time('0001-10-28')	'00:00:00'
+America/New_York	SELECT strftime('%G%g%S%e', 1e3)	'-4710-100020'
+America/New_York	SELECT julianday('0001-11-14 12:02:28-05:30')	1721743.2308796297
+America/New_York	SELECT datetime(1e3)	'-4710-08-20 12:00:00'
+America/New_York	SELECT julianday('2024-01-06', '-09:37:57.640', 'start of year', '+')	None
+America/New_York	SELECT julianday('1970-06-27T20:59', '+1.75 year')	2441404.1243055556
+America/New_York	SELECT date('2024-02-04')	'2024-02-04'
+America/New_York	SELECT unixepoch('18:44')	946752240
+America/New_York	SELECT strftime('-%g', '-2683-05-22T02:40')	'--83'
+America/New_York	SELECT datetime('9999-12-01  15:04:20+02:00')	'9999-12-01 13:04:20'
+America/New_York	SELECT julianday(754365809, '12 year')	None
+America/New_York	SELECT strftime('%F', '1999-02-20')	'1999-02-20'
+America/New_York	SELECT unixepoch(1e3, 'ceiling')	-210780360000
+America/New_York	SELECT julianday('-2765-12-05 05:56:01.01', 'floor', 'start of month', '365 year')	844812.5
+America/New_York	SELECT datetime('9999-10-17  16:54 +01:00', 'weekday 1', 'weekday 0', 'start of month')	'9999-10-01 00:00:00'
+America/New_York	SELECT date('2000-08-24')	'2000-08-24'
+America/New_York	SELECT julianday('-3944-11-11', '+2 minute', 'start of year', '1.75 months')	280597.0
+America/New_York	SELECT strftime('%I', '07:47:39', 'floor')	'07'
+America/New_York	SELECT unixepoch(0, '+11:35:27', '-0016-07-27 06:46')	None
+America/New_York	SELECT date('2000-03-26', 'start of week')	None
+America/New_York	SELECT datetime('0001-10-04  22:16:05+02:00', 'utc')	'0001-10-04 20:16:05'
+America/New_York	SELECT julianday('16:16:44', 'bogus')	None
+America/New_York	SELECT time('2023-06-09', '1.75 days', 'start of year', '-25:49:10.254')	None
+America/New_York	SELECT strftime('%I%f-%q%m%u', '9999-08-26 14:41+02:00', 'floor')	None
+America/New_York	SELECT unixepoch('05:26:47')	946704407
+America/New_York	SELECT julianday('9999-11-03', 'weekday 4', '365 months', '-15:52:02')	None
+America/New_York	SELECT datetime('2025-01-15 22:33:30.4498+02:00')	'2025-01-15 20:33:30'
+America/New_York	SELECT date(5373484.4, '+1.75 days')	None
+America/New_York	SELECT datetime('8337-10-18 03:54:29-05:30', '2 hours')	'8337-10-18 11:24:29'
+America/New_York	SELECT julianday(1e3)	1000.0
+America/New_York	SELECT time('2023-09-14  15:50:09', '+1.75 seconds')	'15:50:10'
+America/New_York	SELECT unixepoch(2460340.5, '0.5 month', 'start of month')	1706745600
+America/New_York	SELECT strftime('/%G%R%e%Y', '1928-06-04  08:02:28.8', 'unixepoch', '+100 seconds', '+100 hour')	None
+America/New_York	SELECT date('2024-05-18T11:21:51.418')	'2024-05-18'
+America/New_York	SELECT time('13:43', 'start of year', 'start of week', 'START OF MONTH')	None
+America/New_York	SELECT date('-3445-07-26', '+15:59:35', '-28:42:06')	None
+America/New_York	SELECT date('1999-10-20')	'1999-10-20'
+America/New_York	SELECT datetime('2024-07-07T21:49:12.2218', '12 days')	'2024-07-19 21:49:12'
+America/New_York	SELECT date('2024-05-14')	'2024-05-14'
+America/New_York	SELECT datetime('0001-10-12', '+18:45:06.785')	'0001-10-12 18:45:06'
+America/New_York	SELECT strftime('%%%q', '1999-03-25 05:13:14.433029 +01:00', '-13 second', 'START OF MONTH', '+1 fortnight')	None
+America/New_York	SELECT unixepoch('2000-04-13 23:48:36.44609')	955669716
+America/New_York	SELECT datetime(2460340.5, 'auto')	'2024-01-31 00:00:00'
+America/New_York	SELECT date('1999-08-25')	'1999-08-25'
+America/New_York	SELECT julianday(2460340, 'start of week')	None
+America/New_York	SELECT time(668088804)	None
+America/New_York	SELECT unixepoch('0001-10-06')	-62111577600
+America/New_York	SELECT time('1999-06-14T02:24:26Z')	'02:24:26'
+America/New_York	SELECT datetime('1970-11-08  12:12:32Z')	'1970-11-08 12:12:32'
+America/New_York	SELECT date(2440587.5, '2 hour', '+0.5 months', '12 month')	'1971-01-16'
+America/New_York	SELECT time('2024-13-01')	None
+America/New_York	SELECT time('2024-04-22', '+16:50:57.938')	'16:50:57'
+America/New_York	SELECT datetime('2024-06-22T05:32+02:00', '1 minutes', '+31 second')	'2024-06-22 03:33:31'
+America/New_York	SELECT julianday(1706695200)	None
+America/New_York	SELECT time('2025-11-30T05:40:53')	'05:40:53'
+America/New_York	SELECT date('9999-03-03')	'9999-03-03'
+America/New_York	SELECT date('-4455-10-04', 'weekday 7')	None
+America/New_York	SELECT julianday(1706695200)	None
+America/New_York	SELECT julianday('0001-09-13T14:12:27-05:30', 'localtime')	1721681.1544791667
+America/New_York	SELECT julianday('-0198-06-13 11:05:39-05:30')	1648905.191423611
+America/New_York	SELECT time('1999-05-02', '-0013-10-22')	'00:00:00'
+America/New_York	SELECT datetime('2000-12-16', 'ceiling')	'2000-12-16 00:00:00'
+America/New_York	SELECT julianday('2025-07-02', '100 minutes', '1.75 second')	2460858.569464699
+America/New_York	SELECT datetime('2025-11-01T20:05:44.488Z', 'weekday 7', 'start of year', '-0005-08-26 04:42')	None
+America/New_York	SELECT julianday(0, '+1.75 days')	1.75

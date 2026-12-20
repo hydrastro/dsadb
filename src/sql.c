@@ -120,6 +120,11 @@ typedef struct parser {
     int qualified_call;            /* The function's name came with its schema. */
     int unnesting;                 /* UNNEST's reading: c[[n]] is NULL past the end. */
     int pg_interval;               /* The type was named pg_catalog.interval: PostgreSQL's, whatever the model. */
+    /* The last INTERVAL read whose smallest field is the day or longer
+     * (MySQL's DATE_ADD keeps a DATE a DATE with it), and the last
+     * interval literal qualifier's end field (0 for none). */
+    const struct db_expr *day_interval;
+    int interval_end;
     int closed;                    /* A view's query: no routine variables. */
     int top;                       /* SELECT TOP: 1, or 2 with PERCENT or WITH TIES. */
     hierarchy_t *hier;             /* The query's CONNECT BY, while its clauses parse. */
@@ -700,6 +705,16 @@ static void advance(parser_t *p)
 }
 
 static int followed_by(const parser_t *p, enum token_kind token, const char *word);
+
+/* Whether n bytes of text are a lower-case word, case ignored. */
+static int text_is_word(const char *text, size_t n, const char *word)
+{
+    size_t i;
+    if (strlen(word) != n) return 0;
+    for (i = 0; i < n; i++)
+        if (lower_ascii((unsigned char)text[i]) != word[i]) return 0;
+    return 1;
+}
 
 static int keyword(const parser_t *p, const char *word)
 {
@@ -1475,15 +1490,18 @@ static int interval_literal(parser_t *p, db_value_t *out)
     offset = p->start;
     text = string_literal(p, &size);
     if (!text) return 1;
+    p->interval_end = 0;
     if (p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
         /* PostgreSQL's interval; a qualifier gives a bare number its unit
          * and keeps its fields. */
         if (qualifier != DB_PGI_FULL && interval_qualifier(p, &qualifier, &fraction) && p->status != DB_OK)
             return 1;
+        if (qualifier && qualifier != DB_PGI_FULL) p->interval_end = DB_QUALIFIER_END(qualifier);
         p->status = db_pgi_parse(p->stmt->db, text, size, qualifier, fraction, offset, out);
         return 1;
     }
     if (interval_qualifier(p, &qualifier, &fraction)) {
+        p->interval_end = DB_QUALIFIER_END(qualifier);
         if (p->status != DB_OK) return 1;
         p->status = db_parse_interval(p->stmt->db, text, size, qualifier, offset, out);
         if (p->status == DB_OK) p->status = db_interval_assign(p->stmt->db, qualifier, fraction, out, offset);
@@ -1491,7 +1509,135 @@ static int interval_literal(parser_t *p, db_value_t *out)
     return 1;
 }
 
+/* MySQL's interval units: a single one (an amount of it: start == end;
+ * WEEK seven days, QUARTER three months, MICROSECOND a millionth of a
+ * second), or a compound one read as its SQL qualifier. */
+static const struct { const char *name; int start, end; const char *one; int mysql_only; } mysql_units[] = {
+    {"microsecond", DB_FIELD_SECOND, DB_FIELD_SECOND, "0.000001", 1},
+    {"second", DB_FIELD_SECOND, DB_FIELD_SECOND, "1", 0},
+    {"minute", DB_FIELD_MINUTE, DB_FIELD_MINUTE, "1", 0}, {"hour", DB_FIELD_HOUR, DB_FIELD_HOUR, "1", 0},
+    {"day", DB_FIELD_DAY, DB_FIELD_DAY, "1", 0}, {"week", DB_FIELD_DAY, DB_FIELD_DAY, "7", 1},
+    {"month", DB_FIELD_MONTH, DB_FIELD_MONTH, "1", 0}, {"quarter", DB_FIELD_MONTH, DB_FIELD_MONTH, "3", 1},
+    {"year", DB_FIELD_YEAR, DB_FIELD_YEAR, "1", 0},
+    {"second_microsecond", DB_FIELD_SECOND, DB_FIELD_SECOND, NULL, 1},
+    {"minute_microsecond", DB_FIELD_MINUTE, DB_FIELD_SECOND, NULL, 1},
+    {"minute_second", DB_FIELD_MINUTE, DB_FIELD_SECOND, NULL, 1},
+    {"hour_microsecond", DB_FIELD_HOUR, DB_FIELD_SECOND, NULL, 1},
+    {"hour_second", DB_FIELD_HOUR, DB_FIELD_SECOND, NULL, 1},
+    {"hour_minute", DB_FIELD_HOUR, DB_FIELD_MINUTE, NULL, 1},
+    {"day_microsecond", DB_FIELD_DAY, DB_FIELD_SECOND, NULL, 1},
+    {"day_second", DB_FIELD_DAY, DB_FIELD_SECOND, NULL, 1}, {"day_minute", DB_FIELD_DAY, DB_FIELD_MINUTE, NULL, 1},
+    {"day_hour", DB_FIELD_DAY, DB_FIELD_HOUR, NULL, 1}, {"year_month", DB_FIELD_YEAR, DB_FIELD_MONTH, NULL, 1}
+};
+
+/* The MySQL unit the token names, or -1. */
+static int mysql_unit(const parser_t *p)
+{
+    size_t k;
+    for (k = 0; k < sizeof(mysql_units) / sizeof(mysql_units[0]); k++)
+        if (keyword(p, mysql_units[k].name)) return (int)k;
+    return -1;
+}
+
+/* An interval constant from text and a qualifier, as INTERVAL 'text'
+ * qualifier reads it under the session's interval_model. */
+static void interval_constant(parser_t *p, const char *text, size_t size, int qualifier, size_t offset,
+                              db_value_t *out)
+{
+    interval_model_read(p);
+    if (p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
+        p->status = db_pgi_parse(p->stmt->db, text, size, qualifier, 6, offset, out);
+        return;
+    }
+    p->status = db_parse_interval(p->stmt->db, text, size, qualifier, offset, out);
+    if (p->status == DB_OK) p->status = db_interval_assign(p->stmt->db, qualifier, 6, out, offset);
+}
+
 static void cast_target(parser_t *p, db_expr_t *expr, int close);
+static db_expr_t *unary_call(parser_t *p, db_op_t op, db_expr_t *operand, size_t offset);
+
+/* MySQL's INTERVAL expr unit (DATE_ADD (d, INTERVAL 1 MONTH), d +
+ * INTERVAL n DAY): expr times one unit; a compound unit (DAY_HOUR,
+ * YEAR_MONTH, ...) reads its text as INTERVAL 'text' DAY TO HOUR does.
+ * 0 when INTERVAL starts a standard literal or names a column. */
+static int mysql_interval(parser_t *p, db_expr_t *expr)
+{
+    parser_t look, after;
+    db_expr_t *amount, *one;
+    int k, qualifier;
+    size_t offset;
+    if (!keyword(p, "interval")) return 0;
+    look = *p;
+    advance(&look);
+    if (look.status != DB_OK) return 0;
+    after = look;
+    advance(&after);
+    if (look.token == TK_STRING) {
+        /* A standard literal unless a MySQL-only unit follows its text. */
+        if (after.status != DB_OK || mysql_unit(&after) < 0 || !mysql_units[mysql_unit(&after)].mysql_only) return 0;
+    } else if (look.token == TK_NAME && !look.quoted) {
+        /* INTERVAL n DAY, INTERVAL t.n DAY, INTERVAL abs(n) DAY; else a column named interval. */
+        if (after.status != DB_OK || (mysql_unit(&after) < 0 && after.token != TK_DOT && after.token != TK_LPAREN))
+            return 0;
+    } else if (look.token == TK_LPAREN && p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL]) {
+        /* PostgreSQL's INTERVAL (p) 'text' is a literal. */
+        parser_t q;
+        q = after;
+        if (q.token == TK_NUMBER) {
+            advance(&q);
+            if (q.token == TK_RPAREN) {
+                advance(&q);
+                if (q.token == TK_STRING) return 0;
+            }
+        }
+    } else if (look.token == TK_MINUS || look.token == TK_PLUS) {
+        /* INTERVAL -1 DAY; interval + 1 adds to a column named interval. */
+        if (after.status != DB_OK || (after.token != TK_NUMBER && after.token != TK_FLOAT && after.token != TK_WIDE &&
+                                      after.token != TK_DECIMAL && after.token != TK_PARAMETER))
+            return 0;
+        advance(&after);
+        if (after.status != DB_OK || mysql_unit(&after) < 0) return 0;
+    } else if (look.token != TK_NUMBER && look.token != TK_FLOAT && look.token != TK_WIDE &&
+               look.token != TK_DECIMAL && look.token != TK_LPAREN && look.token != TK_PARAMETER) return 0;
+    offset = p->start;
+    advance(p);
+    amount = expression(p, 0);
+    if (!amount) return 1;
+    k = mysql_unit(p);
+    if (k < 0) { parse_fail(p, DB_SYNTAX, "expected an interval unit"); return 1; }
+    advance(p);
+    qualifier = DB_QUALIFIER(mysql_units[k].start, mysql_units[k].end);
+    if (mysql_units[k].end <= DB_FIELD_DAY) p->day_interval = expr;
+    if (!mysql_units[k].one) {
+        /* A compound unit: its text read with the qualifier. */
+        if (amount->op == OP_LITERAL && amount->value.type == DB_TEXT) {
+            expr->op = OP_LITERAL;
+            interval_constant(p, amount->value.u.basic.text.data, amount->value.u.basic.text.size, qualifier,
+                              amount->offset, &expr->value);
+            return 1;
+        }
+        expr->op = OP_CAST;
+        expr->index = 1;
+        expr->left = amount;
+        interval_model_read(p);
+        expr->value.type = p->stmt->db->settings[DB_SETTING_INTERVAL_MODEL] ? (db_type_t)DB_INTERVAL :
+                           (db_type_t)db_interval_class(qualifier);
+        expr->value.u.cast.precision = (unsigned char)qualifier;
+        expr->value.u.cast.scale = 6;
+        return 1;
+    }
+    one = node(p, OP_LITERAL, offset);
+    if (!one) return 1;
+    db_value_clear(&one->value);
+    interval_constant(p, mysql_units[k].one, strlen(mysql_units[k].one), qualifier, offset, &one->value);
+    if (mysql_units[k].end != DB_FIELD_SECOND && amount->op == OP_LITERAL &&
+        (amount->value.type == DB_DECIMAL || amount->value.type == DB_DOUBLE))
+        amount = unary_call(p, OP_ROUND, amount, offset);   /* INTERVAL 1.5 DAY: two days, as MySQL rounds. */
+    expr->op = OP_MUL;
+    expr->left = amount;
+    expr->right = one;
+    return 1;
+}
 
 /* PostgreSQL's type 'text' for other types than datetimes and intervals
  * (text, numeric, integer, boolean, jsonb, uuid, bytea and their kin):
@@ -2316,8 +2462,6 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "eomonth", 1, "LAST_DAY(\"$1\")" }, { "eomonth", 2, "LAST_DAY(ADD_MONTHS(\"$1\", \"$2\"))" },
         { "unix_timestamp", 0, "CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT)" },
         { "unix_timestamp", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
-        { "unixepoch", 0, "CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT)" },
-        { "unixepoch", 1, "CAST(EXTRACT(EPOCH FROM \"$1\") AS BIGINT)" },
         { "from_unixtime", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
         { "to_timestamp", 1, "(TIMESTAMP '1970-01-01 00:00:00' + \"$1\" * INTERVAL '1' SECOND)" },
         { "sha2", 2, "CASE WHEN \"$2\" IN (0, 256) THEN ENCODE(SHA256(\"$1\"), 'hex') END" },
@@ -2529,6 +2673,37 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         add_arg(expr, &tail, node(p, OP_LITERAL, expr->offset));
         return 1;
     }
+    if (!strcmp(expr->name, "datepart") || !strcmp(expr->name, "datename")) {
+        /* SQL Server's DATEPART (part, d) and DATENAME (part, d). */
+        static const struct { const char *name; int part; } parts[] = {
+            {"year", DB_DATEPART_YEAR}, {"yy", DB_DATEPART_YEAR}, {"yyyy", DB_DATEPART_YEAR},
+            {"quarter", DB_DATEPART_QUARTER}, {"qq", DB_DATEPART_QUARTER}, {"q", DB_DATEPART_QUARTER},
+            {"month", DB_DATEPART_MONTH}, {"mm", DB_DATEPART_MONTH}, {"m", DB_DATEPART_MONTH},
+            {"dayofyear", DB_DATEPART_DAYOFYEAR}, {"dy", DB_DATEPART_DAYOFYEAR}, {"y", DB_DATEPART_DAYOFYEAR},
+            {"day", DB_DATEPART_DAY}, {"dd", DB_DATEPART_DAY}, {"d", DB_DATEPART_DAY},
+            {"week", DB_DATEPART_WEEK}, {"wk", DB_DATEPART_WEEK}, {"ww", DB_DATEPART_WEEK},
+            {"weekday", DB_DATEPART_WEEKDAY}, {"dw", DB_DATEPART_WEEKDAY}, {"w", DB_DATEPART_WEEKDAY},
+            {"hour", DB_DATEPART_HOUR}, {"hh", DB_DATEPART_HOUR}, {"minute", DB_DATEPART_MINUTE},
+            {"mi", DB_DATEPART_MINUTE}, {"n", DB_DATEPART_MINUTE}, {"second", DB_DATEPART_SECOND},
+            {"ss", DB_DATEPART_SECOND}, {"s", DB_DATEPART_SECOND}, {"millisecond", DB_DATEPART_MILLISECOND},
+            {"ms", DB_DATEPART_MILLISECOND}, {"microsecond", DB_DATEPART_MICROSECOND},
+            {"mcs", DB_DATEPART_MICROSECOND}, {"nanosecond", DB_DATEPART_NANOSECOND}, {"ns", DB_DATEPART_NANOSECOND},
+            {"tzoffset", DB_DATEPART_TZOFFSET}, {"tz", DB_DATEPART_TZOFFSET}, {"iso_week", DB_DATEPART_ISO_WEEK},
+            {"isowk", DB_DATEPART_ISO_WEEK}, {"isoww", DB_DATEPART_ISO_WEEK}
+        };
+        size_t k;
+        advance(p);
+        for (k = 0; k < sizeof(parts) / sizeof(parts[0]) && !keyword(p, parts[k].name); k++) {}
+        if (k == sizeof(parts) / sizeof(parts[0])) { parse_fail(p, DB_SYNTAX, "expected a datepart"); return 1; }
+        expr->op = !strcmp(expr->name, "datepart") ? OP_DATEPART : OP_DATENAME;
+        expr->value.u.basic.integer = parts[k].part;
+        advance(p);
+        expect(p, TK_COMMA);
+        tail = NULL;
+        add_arg(expr, &tail, expression(p, 0));
+        expect(p, TK_RPAREN);
+        return 1;
+    }
     if (!strcmp(expr->name, "dateadd") || !strcmp(expr->name, "datediff")) {
         advance(p);
         unit = datepart_unit(p);
@@ -2569,13 +2744,31 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
     }
     if (!strcmp(expr->name, "date_add") || !strcmp(expr->name, "date_sub") || !strcmp(expr->name, "adddate") ||
         !strcmp(expr->name, "subdate")) {
-        /* DATE_ADD (d, INTERVAL ...) is d + INTERVAL ...; a number is days. */
-        expr->op = expr->name[0] == 'a' || expr->name[5] == 'a' ? OP_ADD : OP_SUB;
+        /* DATE_ADD (d, INTERVAL ...) is d + INTERVAL ...; a number is days.
+         * With an interval of days or longer a DATE stays a DATE. */
+        db_expr_t *when;
+        int add;
+        add = expr->name[0] == 'a' || expr->name[5] == 'a';
+        expr->op = add ? OP_ADD : OP_SUB;
         advance(p);
-        expr->left = expression(p, 0);
+        when = expression(p, 0);
         expect(p, TK_COMMA);
+        p->day_interval = NULL;
         expr->right = expression(p, 0);
         expect(p, TK_RPAREN);
+        if (p->status == DB_OK && expr->right && p->day_interval == expr->right) {
+            tail = NULL;
+            expr->op = OP_MYSQL_DATE_ADD;
+            expr->index = 0;
+            db_value_clear(&expr->value);
+            expr->value.u.basic.integer = !add;
+            when->next = NULL;
+            add_arg(expr, &tail, when);
+            add_arg(expr, &tail, expr->right);
+            expr->right = NULL;
+            return 1;
+        }
+        expr->left = when;
         return 1;
     }
     if (!strcmp(expr->name, "dayofweek") || !strcmp(expr->name, "weekday")) {
@@ -3022,6 +3215,10 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
         { "date_bin", OP_DATE_BIN, 3, 3 }, { "time_bucket", OP_TIME_BUCKET, 2, 3 },
         { "justify_hours", OP_JUSTIFY_HOURS, 1, 1 }, { "justify_days", OP_JUSTIFY_DAYS, 1, 1 },
+        { "date", OP_SQLITE_DATE, 0, DB_NONE }, { "time", OP_SQLITE_TIME, 0, DB_NONE },
+        { "datetime", OP_SQLITE_DATETIME, 0, DB_NONE }, { "julianday", OP_SQLITE_JULIANDAY, 0, DB_NONE },
+        { "unixepoch", OP_SQLITE_UNIXEPOCH, 0, DB_NONE }, { "strftime", OP_SQLITE_STRFTIME, 1, DB_NONE },
+        { "week", OP_MYSQL_WEEK, 1, 2 }, { "yearweek", OP_MYSQL_YEARWEEK, 1, 2 },
         { "justify_interval", OP_JUSTIFY_INTERVAL, 1, 1 },
         { "year", OP_YEAR, 1, 1 }, { "month", OP_MONTH, 1, 1 }, { "day", OP_DAY, 1, 1 },
         { "quarter", OP_QUARTER, 1, 1 }, { "dayofyear", OP_DOY, 1, 1 },
@@ -3519,6 +3716,16 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         arg_list(p, expr, &tail);
         if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
             parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
+        if (expr->op >= OP_SQLITE_DATE && expr->op <= OP_SQLITE_STRFTIME) {
+            /* SQLite's 'now' reads the clock; 'subsec' makes unixepoch a fraction. */
+            db_expr_t *arg;
+            p->stmt->uses_clock = 1;
+            for (arg = expr->left; arg; arg = arg->next)
+                if (arg->op == OP_LITERAL && arg->value.type == DB_TEXT &&
+                    (text_is_word(arg->value.u.basic.text.data, arg->value.u.basic.text.size, "subsec") ||
+                     text_is_word(arg->value.u.basic.text.data, arg->value.u.basic.text.size, "subsecond")))
+                    expr->value.u.basic.integer = 1;
+        }
         /* The function forms of the trims take a set of characters. */
         if (expr->op == OP_TRIM || expr->op == OP_LTRIM || expr->op == OP_RTRIM) expr->value.u.basic.integer = 1;
         return 1;
@@ -4586,7 +4793,12 @@ static db_expr_t *prefix(parser_t *p)
         expr->value.type = DB_TEXT;
         expr->untyped = 1;
         expr->value.u.basic.text.data = string_literal(p, &expr->value.u.basic.text.size);
+    } else if (mysql_interval(p, expr)) {
+        return p->status == DB_OK ? expr : NULL;
     } else if (temporal_literal(p,&expr->value)) {
+        if (expr->value.type == DB_INTERVAL_YM ||
+            (db_is_any_interval(expr->value.type) && p->interval_end && p->interval_end <= DB_FIELD_DAY))
+            p->day_interval = expr;
         return expr;
     } else if (typed_literal(p, expr)) {
         return p->status == DB_OK ? expr : NULL;
