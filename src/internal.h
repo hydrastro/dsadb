@@ -901,7 +901,12 @@ typedef enum db_op {
     OP_JSONB_EXISTS, OP_JSONB_EXISTS_ANY, OP_JSONB_EXISTS_ALL, OP_JSONB_DELETE_PATH, OP_JSONB_CONCAT,
     OP_JSONB_DELETE, OP_JSONB_TYPEOF, OP_JSONB_ARRAY_LENGTH, OP_JSONB_EXTRACT_PATH, OP_JSONB_EXTRACT_PATH_TEXT,
     OP_JSONB_SET, OP_JSONB_INSERT, OP_JSONB_STRIP_NULLS, OP_JSONB_PRETTY, OP_JSONB_BUILD_OBJECT,
-    OP_JSONB_BUILD_ARRAY, OP_TO_JSONB,
+    OP_JSONB_BUILD_ARRAY,
+    /* Inside the queries JSONB's set-returning functions are read as, and
+     * jsonb_object_agg's argument: items(j, kind), the n-th member's key,
+     * value or text (key order) or element, and the (key, value) pair. */
+    OP_JSONB_ITEMS, OP_JSONB_ITEM_KEY, OP_JSONB_ITEM_VALUE, OP_JSONB_ITEM_TEXT, OP_JSONB_PAIR,
+    OP_TO_JSONB,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
     OP_SUBQUERY,
@@ -925,6 +930,9 @@ typedef enum db_op {
 #define DB_JSON_OBJECT_EMPTY 512
 #define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_REMOVE)
 #define DB_JSONB_OP(op) ((op) >= OP_JSONB_GET && (op) <= OP_TO_JSONB)
+/* JSONB's reads that never fail: NULL, not an error, when nothing is there. */
+#define DB_JSONB_READ(op) (((op) >= OP_JSONB_GET && (op) <= OP_JSONB_EXISTS_ALL) || (op) == OP_JSONB_TYPEOF || \
+                           (op) == OP_JSONB_EXTRACT_PATH || (op) == OP_JSONB_EXTRACT_PATH_TEXT)
 /* Constructor options in value.zone. */
 #define DB_JSON_KEEP_NULLS 1
 #define DB_JSON_UNIQUE_NAMES 2
@@ -954,6 +962,9 @@ typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY
     /* Collection aggregates (10.9): ARRAY_AGG (NULLs kept, ORDER BY in its
      * parentheses), COLLECT, FUSION and INTERSECTION of multisets. */
     AGG_ARRAY_AGG, AGG_COLLECT, AGG_FUSION, AGG_INTERSECTION,
+    /* PostgreSQL's jsonb_agg (NULLs kept, as null) and jsonb_object_agg
+     * (its key and value as one pair document), ORDER BY as ARRAY_AGG's. */
+    AGG_JSONB_AGG, AGG_JSONB_OBJECT_AGG,
     /* Hypothetical set functions (T612): the rank of a row of the direct
      * arguments among the group's rows, which sort with it. */
     AGG_HYPOTHETICAL_RANK, AGG_HYPOTHETICAL_DENSE_RANK, AGG_HYPOTHETICAL_PERCENT_RANK,

@@ -301,10 +301,9 @@ inside it.
   form in place: a member is found by a binary search of its keys, an
   element by its offset, and no document is parsed again. A new document
   (`||`, `-`, `jsonb_set`, ...) is written once from the parts it keeps.
-- **Not yet**: arrays of JSONB, casts to types other than text, the
-  functions returning sets (`jsonb_each`, `jsonb_array_elements`,
-  `jsonb_object_keys`), `jsonb_agg` and `jsonb_object_agg`, the jsonpath
-  operators `@?` and `@@`, and an index that answers `@>` and `?`.
+- **Not yet**: arrays of JSONB, casts to types other than text,
+  `jsonb_each` in a select list (a record), the jsonpath operators `@?`
+  and `@@`, and an index that answers `@>` and `?`.
 
 ### Operators and functions
 
@@ -332,6 +331,24 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 | `jsonb_pretty(j)` | Indented text, four spaces a level |
 | `jsonb_typeof(j)`, `jsonb_array_length(j)` | `object`, `array`, `string`, `number`, `boolean` or `null`; an array's length |
 | `jsonb_build_object(k, v, ...)`, `jsonb_build_array(v, ...)`, `to_jsonb(v)` | SQL values as JSON: numbers, Booleans, text as strings, datetimes in ISO 8601, arrays as arrays, documents as they are |
+| `jsonb_array_elements(j)`, `jsonb_array_elements_text(j)` | A row for each element of an array (`value`), in FROM, laterally after other items, or in a select list |
+| `jsonb_each(j)`, `jsonb_each_text(j)` | A row for each member of an object (`key`, `value`), in key order |
+| `jsonb_object_keys(j)` | A row for each key of an object, in key order |
+| `jsonb_agg(v [ORDER BY ...])`, `jsonb_agg(DISTINCT v)` | The group's values as an array, NULLs as null; NULL for no rows |
+| `jsonb_object_agg(k, v [ORDER BY ...])` | The group's pairs as an object, a later key replacing an earlier one |
+
+```sql
+SELECT e.id, t.value FROM events e, jsonb_array_elements_text(e.body -> 'tags') AS t;   -- 1 | a, 1 | b
+SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;               -- a | [2], b | 1
+SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
+```
+
+The set-returning functions are read as a derived table over the
+document's positions, the document evaluated once; a function's NULL
+gives no rows, and a scalar where an array or object goes is refused as
+in PostgreSQL. A `WHERE` term made of JSONB's reads (`->`, `->>`, `#>`,
+`@>`, `?`, `jsonb_typeof`), which never fail, filters the rows before a
+later `LATERAL` item reads them, as other comparisons do.
 
 All of them are PostgreSQL's to the error: a path step that is no
 integer where an array is (22P02), a NULL step on the way (22004), a key

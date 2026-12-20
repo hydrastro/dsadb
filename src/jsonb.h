@@ -77,6 +77,20 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
 /* What argument k of op takes: DB_JSONB, DB_ARRAY + DB_TEXT (a path), or
  * DB_NULL (anything else, left as it is). */
 int db_jsonb_argument(int op, size_t k);
+/* jsonb_agg's array or jsonb_object_agg's object, built from its inputs
+ * in order: SQL values as to_jsonb writes them, or pair documents whose
+ * members are added (a later key replaces an earlier one). The finished
+ * document is db_alloc'd. */
+typedef struct db_jsonb_builder {
+    db_t *db;
+    char *data;
+    size_t size, room;
+    int failed, first, object;
+} db_jsonb_builder_t;
+void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int object);
+void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v);
+void db_jsonb_builder_drop(db_jsonb_builder_t *b);
+db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out);
 
 /* JSONB values (db_value_t of DB_JSONB, the document in u.basic.text). */
 /* Text as a new JSONB value (db_alloc'd: db_value_release frees it):

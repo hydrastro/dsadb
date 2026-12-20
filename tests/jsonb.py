@@ -1045,6 +1045,87 @@ def operators(dsadb, rng):
     print('jsonb: 3000 operators and functions as PostgreSQL\'s (%d refused alike), and over a table' % errors)
 
 
+def sets_and_aggregates(dsadb, rng):
+    """jsonb_array_elements[_text], jsonb_each[_text] and jsonb_object_keys
+    in FROM, laterally over a table and in the select list; jsonb_agg and
+    jsonb_object_agg over groups, ordered and DISTINCT."""
+    db = dsadb.connect()
+    db.execute('CREATE TABLE s(id INTEGER PRIMARY KEY, g INTEGER, j JSONB)')
+    docs = {}
+    for i in range(1, 81):
+        docs[i] = document(rng)
+        db.execute('INSERT INTO s VALUES (?, ?, ?)', (i, i % 4, model_text(docs[i])))
+    db.execute('INSERT INTO s VALUES (0, 0, NULL)')
+    arrays = sorted(i for i in docs if isinstance(docs[i], list))
+    objects = sorted(i for i in docs if is_object(docs[i]))
+    kind = "jsonb_typeof(s.j) = '%s'"
+    # Laterally, in order: an array's elements, an object's members by key.
+    got = rows(db, 'SELECT s.id, e.ordinality, e.value FROM s, jsonb_array_elements(s.j) WITH ORDINALITY AS e '
+                   'WHERE %s ORDER BY s.id, e.ordinality' % (kind % 'array'))
+    want = [(i, n + 1, pg_text(x)) for i in arrays for n, x in enumerate(docs[i])]
+    check(got == want, 'jsonb_array_elements')
+    got = rows(db, 'SELECT s.id, e.value FROM s CROSS JOIN LATERAL jsonb_array_elements_text(s.j) AS e '
+                   'WHERE %s' % (kind % 'array'))
+    check(sorted(got, key=repr) == sorted([(i, expected(('text', as_text(x)))) for i in arrays for x in docs[i]],
+                                          key=repr), 'jsonb_array_elements_text')
+    got = rows(db, 'SELECT s.id, e.key, e.value FROM s, jsonb_each(s.j) WITH ORDINALITY AS e '
+                   'WHERE %s ORDER BY s.id, e.ordinality' % (kind % 'object'))
+    want = [(i, k, pg_text(x)) for i in objects for k, x in members(docs[i])]
+    check(got == want, 'jsonb_each, in key order')
+    got = rows(db, 'SELECT s.id, e.key, e.value FROM s, jsonb_each_text(s.j) WITH ORDINALITY AS e '
+                   'WHERE %s ORDER BY s.id, e.ordinality' % (kind % 'object'))
+    check(got == [(i, k, expected(('text', as_text(x)))) for i in objects for k, x in members(docs[i])],
+          'jsonb_each_text')
+    got = rows(db, 'SELECT s.id, k FROM s, jsonb_object_keys(s.j) WITH ORDINALITY AS o(k, n) '
+                   'WHERE %s ORDER BY s.id, o.n' % (kind % 'object'))
+    check(got == [(i, k) for i in objects for k, _ in members(docs[i])], 'jsonb_object_keys')
+    # In the select list, a row for each.
+    for i in rng.sample(arrays, min(5, len(arrays))):
+        got = rows(db, 'SELECT jsonb_array_elements(j) FROM s WHERE id = %d' % i)
+        check(sorted(got, key=repr) == sorted([(pg_text(x),) for x in docs[i]], key=repr), ('select list', i))
+    for i in rng.sample(objects, min(5, len(objects))):
+        got = rows(db, 'SELECT jsonb_object_keys(j) FROM s WHERE id = %d' % i)
+        check(sorted(got) == sorted((k,) for k, _ in members(docs[i])), ('select list keys', i))
+    # Refused as PostgreSQL refuses them; NULL gives no rows.
+    for sql, state in (("SELECT * FROM jsonb_array_elements('5')", '22023'),
+                       ("SELECT * FROM jsonb_array_elements('{}')", '22023'),
+                       ("SELECT * FROM jsonb_each('[]')", '22023'),
+                       ("SELECT * FROM jsonb_object_keys('\"s\"')", '22023')):
+        try:
+            db.execute(sql)
+            check(False, sql)
+        except dsadb.Error as e:
+            check(e.sqlstate == state, (sql, e.sqlstate))
+    check(rows(db, 'SELECT * FROM jsonb_array_elements(NULL)') == [], 'NULL: no rows')
+    # Aggregates: grouped, ordered, filtered, DISTINCT, and over no rows.
+    got = rows(db, 'SELECT g, jsonb_agg(j ORDER BY id DESC), jsonb_object_agg(CAST(id AS TEXT), j ORDER BY id) '
+                   'FROM s GROUP BY g ORDER BY g')
+    check([r[0] for r in got] == [0, 1, 2, 3], 'four groups')
+    for g, a, o in got:
+        ids = sorted((i for i in docs if i % 4 == g), reverse=True)
+        check(a == pg_text([docs[i] for i in ids] + ([None] if g == 0 else [])), ('jsonb_agg', g))
+        check(o == pg_text(obj([(str(i), docs[i]) for i in ids] + ([('0', None)] if g == 0 else []))),
+              ('jsonb_object_agg', g))
+    check(rows(db, 'SELECT jsonb_agg(j) FROM s WHERE id < 0') == [(None,)], 'no rows: NULL')
+    got = rows(db, 'SELECT jsonb_agg(g ORDER BY g) FILTER (WHERE id > 40), jsonb_agg(DISTINCT g) FROM s')
+    check(got == [(pg_text([Num(str(i % 4)) for i in sorted(i % 4 for i in docs if i > 40)]),
+                   pg_text([Num(str(g)) for g in range(4)]))], 'FILTER and DISTINCT')
+    got = rows(db, "SELECT jsonb_object_agg(k, v) FROM (VALUES ('a', 1), ('b', NULL), ('a', 3)) AS t(k, v)")
+    check(got == [('{"a": 3, "b": null}',)], 'a later key replaces an earlier one')
+    try:
+        db.execute('SELECT jsonb_object_agg(CAST(NULL AS TEXT), 1)')
+        check(False, 'a NULL key')
+    except dsadb.Error as e:
+        check(e.sqlstate == '22023', ('a NULL key', e.sqlstate))
+    # The round trip: a document's members back into it.
+    for i in rng.sample(objects, min(10, len(objects))):
+        got = rows(db, 'SELECT jsonb_object_agg(e.key, e.value) FROM s, jsonb_each(s.j) AS e WHERE s.id = %d' % i)
+        check(got == [(pg_text(docs[i]) if members(docs[i]) else None,)], ('each and back', i))
+    db.close()
+    print('jsonb: %d arrays and %d objects through the set-returning functions, and the aggregates' %
+          (len(arrays), len(objects)))
+
+
 def main():
     module, binary = sys.argv[1:3]
     spec = importlib.util.spec_from_file_location('dsadb', module)
@@ -1057,6 +1138,7 @@ def main():
         stores(dsadb, binary, root, path, model, want)
         fuzz(dsadb, rng)
         operators(dsadb, rng)
+        sets_and_aggregates(dsadb, rng)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print('jsonb: %d checks passed' % CHECKS[0])

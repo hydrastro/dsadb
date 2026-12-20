@@ -2822,6 +2822,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "jsonb_build_object", OP_JSONB_BUILD_OBJECT, 0, 64 }, { "jsonb_build_array", OP_JSONB_BUILD_ARRAY, 0, 64 },
         { "to_jsonb", OP_TO_JSONB, 1, 1 }, { "jsonb_exists", OP_JSONB_EXISTS, 2, 2 },
         { "jsonb_exists_any", OP_JSONB_EXISTS_ANY, 2, 2 }, { "jsonb_exists_all", OP_JSONB_EXISTS_ALL, 2, 2 },
+        { "dsadb_jsonb_items", OP_JSONB_ITEMS, 2, 2 }, { "dsadb_jsonb_key", OP_JSONB_ITEM_KEY, 2, 2 },
+        { "dsadb_jsonb_value", OP_JSONB_ITEM_VALUE, 2, 2 }, { "dsadb_jsonb_text", OP_JSONB_ITEM_TEXT, 2, 2 },
         { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
         { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
         { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
@@ -3850,19 +3852,47 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
     keys = NULL;
     listagg = expr->aggregate == AGG_LISTAGG;
     median = !strcmp(expr->name, "median");
-    if (expr->aggregate >= AGG_ARRAY_AGG && expr->aggregate <= AGG_INTERSECTION) {
+    if (expr->aggregate >= AGG_ARRAY_AGG && expr->aggregate <= AGG_JSONB_OBJECT_AGG) {
         /* ARRAY_AGG (value [ORDER BY keys]), COLLECT (value), FUSION and
-         * INTERSECTION (multiset): the order is the keys', else the rows'. */
+         * INTERSECTION (multiset): the order is the keys', else the rows'.
+         * jsonb_agg (value [ORDER BY keys]) as ARRAY_AGG, and
+         * jsonb_object_agg (key, value [ORDER BY keys]) of pairs. */
+        int ordered;
+        ordered = expr->aggregate == AGG_ARRAY_AGG || expr->aggregate >= AGG_JSONB_AGG;
+        if (expr->aggregate == AGG_JSONB_AGG) {
+            expr->distinct = take_keyword(p, "distinct");
+            if (!expr->distinct) take_keyword(p, "all");
+        }
         value = expression(p, 0);
-        if (expr->aggregate == AGG_ARRAY_AGG && take_keyword(p, "order")) {
+        if (expr->aggregate == AGG_JSONB_OBJECT_AGG && value) {
+            db_expr_t *pair, *tail;
+            pair = node(p, OP_JSONB_PAIR, expr->offset);
+            if (!pair) return;
+            tail = NULL;
+            add_arg(pair, &tail, value);
+            expect(p, TK_COMMA);
+            add_arg(pair, &tail, expression(p, 0));
+            value = pair;
+        }
+        if (ordered && take_keyword(p, "order")) {
             expect_keyword(p, "by");
             keys = window_keys(p, 1);
+        }
+        if (expr->distinct && value) {
+            /* Duplicates are found next to each other in value order. */
+            if (keys && (keys->next || !same_tree(keys->expr, value, 0))) {
+                p->status = db_fail_state(p->stmt->db, "42P10", DB_SYNTAX, expr->offset,
+                                          "in an aggregate with DISTINCT, ORDER BY expressions must appear in "
+                                          "argument list");
+                return;
+            }
+            if (!keys) keys = sort_key(p, value);
         }
         expect(p, TK_RPAREN);
         extra = node(p, OP_LITERAL, expr->offset);
         if (p->status != DB_OK || !value || !extra) return;
         extra->value.type = DB_NULL;
-        if (expr->aggregate == AGG_ARRAY_AGG) {
+        if (expr->aggregate == AGG_ARRAY_AGG || expr->aggregate == AGG_JSONB_AGG) {
             extra->value.type = DB_INTEGER;
             extra->value.u.basic.integer = 1;
         }
@@ -4414,6 +4444,8 @@ static db_expr_t *prefix(parser_t *p)
             else if (!strcmp(expr->name, "percentile_disc")) expr->aggregate = AGG_PERCENTILE_DISC;
             else if (!strcmp(expr->name, "mode")) expr->aggregate = AGG_MODE;
             else if (!strcmp(expr->name, "array_agg")) expr->aggregate = AGG_ARRAY_AGG;
+            else if (!strcmp(expr->name, "jsonb_agg")) expr->aggregate = AGG_JSONB_AGG;
+            else if (!strcmp(expr->name, "jsonb_object_agg")) expr->aggregate = AGG_JSONB_OBJECT_AGG;
             else if (!strcmp(expr->name, "collect")) expr->aggregate = AGG_COLLECT;
             else if (!strcmp(expr->name, "fusion")) expr->aggregate = AGG_FUSION;
             else if (!strcmp(expr->name, "intersection")) expr->aggregate = AGG_INTERSECTION;
@@ -12200,11 +12232,21 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
     return p->status == DB_OK ? d : NULL;
 }
 
-/* UNNEST ( collection, ... ) next. */
+/* PostgreSQL's set-returning functions of JSONB: 1 jsonb_array_elements,
+ * 2 jsonb_array_elements_text, 3 jsonb_each, 4 jsonb_each_text and 5
+ * jsonb_object_keys; else 0. */
+static int jsonb_set_function(const parser_t *p)
+{
+    if (p->token != TK_NAME || p->quoted) return 0;
+    return keyword(p, "jsonb_array_elements") ? 1 : keyword(p, "jsonb_array_elements_text") ? 2 :
+           keyword(p, "jsonb_each") ? 3 : keyword(p, "jsonb_each_text") ? 4 : keyword(p, "jsonb_object_keys") ? 5 : 0;
+}
+
+/* UNNEST ( collection, ... ) next, or a set-returning function of JSONB. */
 static int unnest_follows(const parser_t *p)
 {
     parser_t look;
-    if (!keyword(p, "unnest")) return 0;
+    if (!keyword(p, "unnest") && !jsonb_set_function(p)) return 0;
     look = *p;
     advance(&look);
     return look.token == TK_LPAREN;
@@ -12326,6 +12368,124 @@ static db_derived_t *options_source(parser_t *p, char **alias_out)
     return p->status == DB_OK ? d : NULL;
 }
 
+/* jsonb_array_elements[_text] (j), jsonb_each[_text] (j) and
+ * jsonb_object_keys (j) [WITH ORDINALITY] [[AS] alias [(names)]]: the
+ * document is evaluated once, and its positions read laterally, as
+ *   (SELECT dsadb_jsonb_value("jsonb value", "jsonb position") AS value
+ *    FROM (SELECT (j) AS "jsonb value") AS "jsonb values", LATERAL
+ *    (SELECT "jsonb position" FROM generate_series(1, COALESCE(
+ *     dsadb_jsonb_items("jsonb value", kind), 0)) AS ...) AS ...)
+ * with a key, a value or its text as the function gives them. */
+static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
+{
+    static const char *const columns[] = {
+        "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_text(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\"), "
+        "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\"), "
+        "dsadb_jsonb_text(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\")"};
+    static const char *const kinds[] = {"0", "0", "1", "2", "3"};
+    static const char *const fixed[][2] = {{"value", NULL}, {"value", NULL}, {"key", "value"}, {"key", "value"},
+                                           {"jsonb_object_keys", NULL}};
+    size_t begin, end, depth, start, size, i, width, n;
+    char *names[DB_MAX_COLUMNS], *text, *at;
+    unnest_map_t map;
+    parser_t q;
+    db_derived_t *d;
+    int kind, ordinality;
+    kind = jsonb_set_function(p) - 1;
+    start = p->start;
+    advance(p);
+    expect(p, TK_LPAREN);
+    begin = p->start;
+    depth = 0;
+    while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_RPAREN && !depth)) {
+        if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
+        else if (p->token == TK_RPAREN || p->token == TK_RBRACKET) depth--;
+        else if (!depth && p->token == TK_COMMA) {
+            parse_fail(p, DB_SYNTAX, "a set-returning function of JSONB takes one document");
+            return NULL;
+        }
+        advance(p);
+    }
+    end = p->start;
+    if (p->status == DB_OK && end == begin) parse_fail(p, DB_SYNTAX, "expected a document");
+    expect(p, TK_RPAREN);
+    ordinality = 0;
+    if (keyword(p, "with")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "ordinality")) { *p = look; advance(p); ordinality = 1; }
+    }
+    if (p->status != DB_OK) return NULL;
+    *alias = table_alias(p);
+    n = fixed[kind][1] ? 2 : 1;
+    width = n + (size_t)ordinality;
+    if (p->status == DB_OK && p->token == TK_LPAREN) {
+        if (derived_names(p, names) != width) {
+            if (p->status == DB_OK) parse_fail(p, DB_SYNTAX, "names differ in number from the function's columns");
+            return NULL;
+        }
+    } else {
+        for (i = 0; i < width; i++) names[i] = (char *)(i == n ? "ordinality" : fixed[kind][i]);
+        /* jsonb_object_keys returns a set of text: an alias names its column too. */
+        if (kind == 4 && *alias) names[0] = *alias;
+    }
+    if (!*alias) *alias = (char *)(kind < 2 ? (kind ? "jsonb_array_elements_text" : "jsonb_array_elements") :
+                                   kind < 4 ? (kind == 2 ? "jsonb_each" : "jsonb_each_text") : "jsonb_object_keys");
+    if (p->status != DB_OK) return NULL;
+    size = 600 + 2 * strlen(*alias) + (end - begin);
+    for (i = 0; i < width; i++) size += 2 * strlen(names[i]) + 4;
+    text = (char *)db_arena_alloc(p->stmt, size);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    at = append_word(text, "(SELECT ");
+    at = append_word(at, columns[kind]);
+    if (ordinality) at = append_word(at, ", CAST(\"jsonb position\" AS BIGINT)");
+    at = append_word(at, " FROM (SELECT CAST((");
+    map.count = 1;
+    map.start = start;
+    map.at[0] = (size_t)(at - text);
+    map.begin[0] = begin;
+    map.size[0] = end - begin;
+    at = append_text(at, p->sql + begin, end - begin, 0);
+    at = append_word(at, ") AS JSONB) AS \"jsonb value\") AS \"jsonb values\", LATERAL (SELECT \"jsonb position\" FROM "
+                         "generate_series(1, COALESCE(dsadb_jsonb_items(\"jsonb value\", ");
+    at = append_word(at, kinds[kind]);
+    at = append_word(at, "), 0)) AS \"jsonb series\"(\"jsonb position\")) AS \"jsonb positions\") AS ");
+    at = append_text(at, *alias, strlen(*alias), 1);
+    at = append_word(at, " (");
+    for (i = 0; i < width; i++) {
+        if (i) at = append_word(at, ", ");
+        at = append_text(at, names[i], strlen(names[i]), 1);
+    }
+    append_word(at, ")");
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    q.correlate = p->correlate;
+    q.unnesting = 1;
+    advance(&q);
+    d = derived_source(&q, alias, 0, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid set-returning function");
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        p->stmt->db->error.offset = unnest_offset(&map, p->stmt->db->error.offset);
+        p->status = q.status;
+        return NULL;
+    }
+    unnest_offsets(d->query, &map);
+    return d;
+}
+
 static db_derived_t *unnest_source(parser_t *p, char **alias)
 {
     size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], n, depth, start, size, i, width;
@@ -12334,6 +12494,7 @@ static db_derived_t *unnest_source(parser_t *p, char **alias)
     parser_t q;
     db_derived_t *d;
     int ordinality;
+    if (jsonb_set_function(p)) return jsonb_set_source(p, alias);
     start = p->start;
     advance(p);
     expect(p, TK_LPAREN);
@@ -16752,13 +16913,16 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
  * reads, so each row of the other items repeats for each of its rows. */
 typedef struct srf_item {
     size_t start, end;             /* The call's text. */
-    int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE. */
+    int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's. */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
 
 static int srf_name(const parser_t *p)
 {
+    int k;
     if (p->token != TK_NAME || p->quoted) return 0;
+    k = jsonb_set_function(p);
+    if (k == 1 || k == 2 || k == 5) return k == 5 ? 6 : k + 3;
     return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 : 0;
 }
 
@@ -16811,7 +16975,9 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
     if (take_keyword(p, "as") || bare_alias(p)) {
         projection->name = identifier(p);
         projection->named = 1;
-    } else projection->name = kind == 1 ? "unnest" : kind == 2 ? "generate_series" : "string_to_table";
+    } else projection->name = kind == 1 ? "unnest" : kind == 2 ? "generate_series" : kind == 3 ? "string_to_table" :
+                              kind == 4 ? "jsonb_array_elements" : kind == 5 ? "jsonb_array_elements_text" :
+                              "jsonb_object_keys";
     return p->status == DB_OK ? 1 : -1;
 }
 

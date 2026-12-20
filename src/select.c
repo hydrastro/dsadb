@@ -1896,7 +1896,7 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
         status = aggregate_input(s, agg, row, &value, &included);
         if (status == DB_OK && agg->ordered) {
             db_value_t inputs[DB_MAX_COLUMNS + 1];
-            if (value.type != DB_NULL || (included && agg->kind == AGG_ARRAY_AGG)) {
+            if (value.type != DB_NULL || (included && (agg->kind == AGG_ARRAY_AGG || agg->kind == AGG_JSONB_AGG))) {
                 status = db_ordered_inputs(s, agg, row, inputs);
                 if (status == DB_OK) status = db_ordered_add(s, agg, &value, inputs);
             }
@@ -3054,7 +3054,7 @@ static db_status_t group_record(db_stmt_t *s, const db_value_t *row, const db_va
         status = aggregate_input(s, agg, row, &cells[n+i], &included);
         if (status != DB_OK || !agg->ordered) continue;
         /* Ordered aggregates also record their sort keys and extra input. */
-        if (cells[n+i].type != DB_NULL || (included && agg->kind == AGG_ARRAY_AGG))
+        if (cells[n+i].type != DB_NULL || (included && (agg->kind == AGG_ARRAY_AGG || agg->kind == AGG_JSONB_AGG)))
             status = db_ordered_inputs(s, agg, row, &cells[n + a + agg->ordered->extra_offset]);
         else {
             size_t k;

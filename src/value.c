@@ -26,6 +26,11 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = DB_INTEGER;
         return DB_OK;
     }
+    if (kind == AGG_JSONB_AGG || kind == AGG_JSONB_OBJECT_AGG) {
+        if (result == DB_PAIR) return db_fail(db, DB_TYPE, offset, "invalid aggregate input");
+        *out = DB_JSONB;
+        return DB_OK;
+    }
     if (kind == AGG_ARRAY_AGG || kind == AGG_COLLECT) {
         if (db_is_collection(result) || result == DB_PAIR)
             return db_fail(db, DB_TYPE, offset, "a collection's elements cannot be collections");

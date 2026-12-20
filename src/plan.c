@@ -1777,7 +1777,7 @@ static size_t filter_stage(db_stmt_t *s, const db_expr_t *expr)
     }
     if (!(op >= OP_NOT && op <= OP_IS_NOT_UNKNOWN) &&
         !(op >= OP_EQ && op <= OP_OR) &&
-        !(op >= OP_ROW_COMPARE && op <= OP_BETWEEN_SYMMETRIC)) return DB_NONE;
+        !(op >= OP_ROW_COMPARE && op <= OP_BETWEEN_SYMMETRIC) && !DB_JSONB_READ(op)) return DB_NONE;
     stage = expr->right ? filter_stage(s, expr->right) : 0;
     for (arg = expr->left; arg && stage != DB_NONE; arg = arg->next) {
         child = filter_stage(s, arg);

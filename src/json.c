@@ -257,9 +257,11 @@ static int json_digit(int c)
     return c >= '0' && c <= '9';
 }
 
+/* A member name's first character: a letter, _, or any character past
+ * ASCII (the path is UTF-8, checked before), as names are in PostgreSQL. */
 static int json_name_start(int c)
 {
-    return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80;
 }
 
 static int json_path(const db_text_t *path, json_walk_t *walk, int allow_expansion)

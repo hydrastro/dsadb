@@ -21,7 +21,7 @@
 int db_jsonb_argument(int op, size_t k)
 {
     switch (op) {
-    case OP_JSONB_BUILD_OBJECT: case OP_JSONB_BUILD_ARRAY: case OP_TO_JSONB:
+    case OP_JSONB_BUILD_OBJECT: case OP_JSONB_BUILD_ARRAY: case OP_TO_JSONB: case OP_JSONB_PAIR:
         return DB_NULL;
     case OP_JSONB_CONTAINS: case OP_JSONB_CONTAINED: case OP_JSONB_CONCAT:
         return DB_JSONB;
@@ -50,6 +50,8 @@ static int other_argument(int op, int actual)
         return loose(actual, DB_TEXT) || actual == DB_INTEGER || actual == DB_BIGINT;
     case OP_JSONB_DELETE:
         return loose(actual, DB_TEXT) || actual == DB_INTEGER || actual == DB_BIGINT || actual == DB_ARRAY + DB_TEXT;
+    case OP_JSONB_ITEMS: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_VALUE: case OP_JSONB_ITEM_TEXT:
+        return loose(actual, DB_INTEGER) || actual == DB_BIGINT;
     default:
         return loose(actual, DB_TEXT);
     }
@@ -65,7 +67,7 @@ db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_va
     for (i = 0; i < ins->index; i++) {
         actual = (int)args[i].u.basic.integer;
         wanted = db_jsonb_argument(op, i);
-        if (op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY || op == OP_TO_JSONB) {
+        if (op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY || op == OP_TO_JSONB || op == OP_JSONB_PAIR) {
             if (actual == DB_PAIR) goto mismatch;
             continue;
         }
@@ -73,14 +75,14 @@ db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_va
     }
     switch (op) {
     case OP_JSONB_GET_TEXT: case OP_JSONB_PATH_TEXT: case OP_JSONB_EXTRACT_PATH_TEXT: case OP_JSONB_TYPEOF:
-    case OP_JSONB_PRETTY:
+    case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT:
         *out = DB_TEXT;
         break;
     case OP_JSONB_CONTAINS: case OP_JSONB_CONTAINED: case OP_JSONB_EXISTS: case OP_JSONB_EXISTS_ANY:
     case OP_JSONB_EXISTS_ALL:
         *out = DB_BOOLEAN;
         break;
-    case OP_JSONB_ARRAY_LENGTH:
+    case OP_JSONB_ARRAY_LENGTH: case OP_JSONB_ITEMS:
         *out = DB_INTEGER;
         break;
     default:
@@ -94,12 +96,7 @@ mismatch:
 
 /* ---- building documents -------------------------------------------------------- */
 
-typedef struct jbuild {
-    db_t *db;
-    char *data;
-    size_t size, room;
-    int failed;
-} jbuild_t;
+typedef db_jsonb_builder_t jbuild_t;
 
 static int reserve(jbuild_t *b, size_t n)
 {
@@ -1015,6 +1012,118 @@ static db_status_t edit(db_stmt_t *s, const db_instruction_t *ins, const db_json
     return status;
 }
 
+/* The positions a set-returning function reads: an array's elements, an
+ * object's members; others refused as PostgreSQL's are. */
+static db_status_t items(db_stmt_t *s, const db_instruction_t *ins, const db_jsonb_t *root, long kind,
+                         db_value_t *out)
+{
+    static const char *const wants[] = {"cannot extract elements from a scalar",
+                                        "cannot extract elements from an object",
+                                        "cannot call jsonb_each on a non-object",
+                                        "cannot call jsonb_each_text on a non-object",
+                                        "cannot call jsonb_object_keys on a scalar",
+                                        "cannot call jsonb_object_keys on an array"};
+    int k;
+    k = db_jsonb_kind(root);
+    if (kind == 0 && k != DB_JSONB_ARRAY) return refuse(s, ins, wants[k == DB_JSONB_OBJECT]);
+    if ((kind == 1 || kind == 2) && k != DB_JSONB_OBJECT) return refuse(s, ins, wants[kind + 1]);
+    if (kind == 3 && k != DB_JSONB_OBJECT) return refuse(s, ins, wants[k == DB_JSONB_ARRAY ? 5 : 4]);
+    out->type = DB_INTEGER;
+    out->u.basic.integer = (long)db_jsonb_count(root);
+    return DB_OK;
+}
+
+/* The n-th (from 1) member in key order, or element. */
+static db_status_t item(db_stmt_t *s, const db_instruction_t *ins, const db_jsonb_t *root, const db_value_t *n,
+                        db_value_t *out)
+{
+    db_jsonb_t x;
+    db_text_t key;
+    long at;
+    int found;
+    at = n->type == DB_INTEGER ? n->u.basic.integer : 0;
+    if (at < 1) return DB_OK;
+    if (db_jsonb_kind(root) == DB_JSONB_OBJECT) found = db_jsonb_member_sorted(root, (size_t)at - 1, &key, &x);
+    else {
+        found = db_jsonb_element(root, (size_t)at - 1, &x);
+        if (ins->op == OP_JSONB_ITEM_KEY) found = 0;
+    }
+    if (!found) return DB_OK;
+    if (ins->op == OP_JSONB_ITEM_KEY) return text_result(s, key.data, key.size, out);
+    return ins->op == OP_JSONB_ITEM_VALUE ? part(s, &x, out) : part_text(s, &x, out);
+}
+
+/* jsonb_object_agg's (key, value): one member. */
+static db_status_t pair(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    jbuild_t b;
+    const char *refusal;
+    if (args[0].type == DB_NULL) return refuse(s, ins, "field name must not be null");
+    builder(s, &b);
+    put(&b, "{", 1);
+    refusal = sql_key(&b, &args[0]);
+    if (refusal) {
+        drop(&b);
+        return refuse(s, ins, refusal);
+    }
+    put(&b, ":", 1);
+    sql_value(&b, &args[1]);
+    put(&b, "}", 1);
+    return finish(s, &b, ins->offset, out);
+}
+
+/* ---- jsonb_agg and jsonb_object_agg ---------------------------------------------- */
+
+void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int object)
+{
+    memset(b, 0, sizeof(*b));
+    b->db = db;
+    b->object = object;
+    b->first = 1;
+    put(b, object ? "{" : "[", 1);
+}
+
+void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v)
+{
+    db_jsonb_t root, x;
+    db_text_t key;
+    size_t i, n;
+    if (!b->object) {
+        comma(b, &b->first);
+        sql_value(b, v);
+        return;
+    }
+    /* A pair document's members (the one), later keys over earlier. */
+    if (v->type != DB_JSONB) return;
+    db_jsonb_of(v, &root);
+    n = db_jsonb_count(&root);
+    for (i = 0; i < n; i++) {
+        (void)db_jsonb_member_at(&root, i, &key, &x);
+        comma(b, &b->first);
+        put_string(b, key.data, key.size);
+        put(b, ":", 1);
+        put_value(b, &x);
+    }
+}
+
+void db_jsonb_builder_drop(db_jsonb_builder_t *b)
+{
+    drop(b);
+}
+
+db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out)
+{
+    db_status_t status;
+    put(b, b->object ? "}" : "]", 1);
+    if (b->failed) {
+        drop(b);
+        return db_alloc_error(b->db);
+    }
+    status = db_jsonb_value(b->db, b->data, b->size, 0, out);
+    drop(b);
+    return status;
+}
+
 db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     db_jsonb_t root, y;
@@ -1026,6 +1135,7 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     op = ins->op;
     db_value_clear(out);
     if (op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY) return build(s, ins, args, out);
+    if (op == OP_JSONB_PAIR) return pair(s, ins, args, out);
     /* NULL in, NULL out. */
     for (i = 0; i < ins->index; i++)
         if (args[i].type == DB_NULL) return DB_OK;
@@ -1124,6 +1234,10 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)db_jsonb_count(&root);
         return DB_OK;
+    case OP_JSONB_ITEMS:
+        return items(s, ins, &root, args[1].type == DB_INTEGER ? args[1].u.basic.integer : 0, out);
+    case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_VALUE: case OP_JSONB_ITEM_TEXT:
+        return item(s, ins, &root, &args[1], out);
     case OP_JSONB_STRIP_NULLS:
         builder(s, &b);
         strip_nulls(&b, &root);

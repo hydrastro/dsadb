@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <math.h>
 
 /* LISTAGG, PERCENTILE_CONT, PERCENTILE_DISC and MODE see a group's inputs
@@ -89,7 +90,9 @@ db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *
     db_ordered_run_t *run;
     db_status_t status;
     o = agg->ordered;
-    if (value->type == DB_NULL && (agg->kind != AGG_ARRAY_AGG || inputs[o->count].type == DB_NULL)) return DB_OK;
+    if (value->type == DB_NULL && ((agg->kind != AGG_ARRAY_AGG && agg->kind != AGG_JSONB_AGG) ||
+                                   inputs[o->count].type == DB_NULL))
+        return DB_OK;
     if (!o->run) {
         status = open_run(s, o);
         if (status != DB_OK) return status;
@@ -222,6 +225,49 @@ static db_status_t finish_collection(db_stmt_t *s, db_aggregate_t *agg, db_value
     }
     if (agg->kind == AGG_INTERSECTION) { *out = common; return DB_OK; }
     return db_collector_finish(s->db, &c, type, out);
+}
+
+/* jsonb_agg's array of the group's values, or jsonb_object_agg's object
+ * of its pairs, in their order. */
+static db_status_t finish_jsonb(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out)
+{
+    db_ordered_t *o;
+    db_jsonb_builder_t b;
+    const db_value_t *row;
+    db_status_t status;
+    db_value_t previous;
+    int first;
+    o = agg->ordered;
+    db_value_clear(&previous);
+    first = 1;
+    db_jsonb_builder_start(s->db, &b, agg->kind == AGG_JSONB_OBJECT_AGG);
+    while ((status = db_sort_next_record(&o->run->sort, &row)) == DB_ROW) {
+        const db_value_t *value;
+        value = &row[o->count + 1];
+        /* DISTINCT inputs are sorted by value, so duplicates are adjacent. */
+        if (o->distinct && !first && !db_compare_values(&previous, value)) continue;
+        db_jsonb_builder_add(&b, value);
+        first = 0;
+        if (o->distinct) {
+            /* Keep a copy: a spilled record is replaced by the next read. */
+            db_value_release(s->db, &previous);
+            previous = *value;
+            if (db_is_string(value->type)) {
+                previous.u.basic.text.data = db_copy(s->db, value->u.basic.text.data, value->u.basic.text.size);
+                if (!previous.u.basic.text.data) {
+                    db_value_clear(&previous);
+                    status = db_alloc_error(s->db);
+                    break;
+                }
+            }
+        }
+    }
+    db_value_release(s->db, &previous);
+    if (status != DB_DONE) {
+        db_jsonb_builder_drop(&b);
+        return status;
+    }
+    return db_jsonb_builder_finish(&b, out);
 }
 
 /* The fraction is a direct argument: the same for every row of a group. */
@@ -443,6 +489,7 @@ static db_status_t finish_one(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out
     if (status == DB_OK) {
         if (agg->kind == AGG_LISTAGG) status = finish_listagg(s, o, out);
         else if (agg->kind >= AGG_ARRAY_AGG && agg->kind <= AGG_INTERSECTION) status = finish_collection(s, agg, out);
+        else if (agg->kind == AGG_JSONB_AGG || agg->kind == AGG_JSONB_OBJECT_AGG) status = finish_jsonb(s, agg, out);
         else if (agg->kind == AGG_MODE) status = finish_mode(s, o, out);
         else if (DB_HYPOTHETICAL(agg->kind)) status = finish_hypothetical(s, agg, out);
         else status = finish_percentile(s, agg, out);
