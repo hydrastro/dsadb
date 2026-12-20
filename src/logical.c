@@ -169,6 +169,21 @@ static void put_row(buf_t *b, const db_table_t *t, const db_value_t *row)
             free(json);
             continue;
         }
+        if (db_is_collection(row[i].type)) {
+            /* An array as PostgreSQL's array text, {...}. */
+            char *array;
+            size_t n;
+            if (db_collection_text(b->db, row[i].type, &row[i].u.basic.text, &array, &n) != DB_OK) {
+                db_clear_error(b->db);
+                b->failed = 1;
+                continue;
+            }
+            put8(b, 1);
+            put32(b, (unsigned long)n);
+            put(b, array, n);
+            db_free(b->db, array);
+            continue;
+        }
         text = db_text_form(&row[i], number);
         put8(b, 1);
         put32(b, (unsigned long)text.size);

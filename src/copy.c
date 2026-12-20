@@ -916,62 +916,6 @@ static db_status_t put_null(copy_writer_t *w)
     return put(w, c->null_text, c->null_size);
 }
 
-/* An element of an array literal {...}: numbers as they are, anything
- * else in double quotes with " and \ escaped; NULL unquoted. */
-static db_status_t array_text(db_t *db, const db_vector_t *v, size_t row, char **out, size_t *size)
-{
-    db_text_t view, text;
-    db_type_t element;
-    size_t offset, n, capacity, i;
-    char buffer[DB_ELEMENT_BUFFER], number[32], *buf, *bigger;
-    long integer;
-    int valid, first, quote;
-    view = v->texts[row];
-    element = (db_type_t)db_element_type(v->type);
-    capacity = 64;
-    buf = (char *)db_alloc(db, capacity);
-    if (!buf) return db_alloc_error(db);
-    n = 0;
-    buf[n++] = '{';
-    offset = 0;
-    first = 1;
-    while (db_collection_next(&view, element, &offset, &valid, &integer, &text, buffer)) {
-        const char *piece;
-        size_t length;
-        if (!valid) { piece = "NULL"; length = 4; quote = 0; }
-        else if (element == DB_INTEGER || element == DB_BOOLEAN) {
-            if (element == DB_BOOLEAN) { piece = integer ? "t" : "f"; length = 1; }
-            else { sprintf(number, "%ld", integer); piece = number; length = strlen(number); }
-            quote = 0;
-        } else {
-            piece = text.data;
-            length = text.size;
-            quote = element == DB_TEXT || element == DB_BINARY || is_text_type(element) ||
-                    db_is_interval(element);
-        }
-        if (n + 2 * length + 8 > capacity) {
-            while (n + 2 * length + 8 > capacity) capacity *= 2;
-            bigger = (char *)db_alloc(db, capacity);
-            if (!bigger) { db_free(db, buf); return db_alloc_error(db); }
-            memcpy(bigger, buf, n);
-            db_free(db, buf);
-            buf = bigger;
-        }
-        if (!first) buf[n++] = ',';
-        first = 0;
-        if (quote) buf[n++] = '"';
-        for (i = 0; i < length; i++) {
-            if (quote && (piece[i] == '"' || piece[i] == '\\')) buf[n++] = '\\';
-            buf[n++] = piece[i];
-        }
-        if (quote) buf[n++] = '"';
-    }
-    buf[n++] = '}';
-    *out = buf;
-    *size = n;
-    return DB_OK;
-}
-
 static db_status_t put_value(copy_writer_t *w, const db_vector_t *v, size_t row, int force_quote)
 {
     char number[48], *text;
@@ -1006,8 +950,15 @@ static db_status_t put_value(copy_writer_t *w, const db_vector_t *v, size_t row,
         db_free(w->db, text);
         return status;
     }
+    if ((v->type == DB_INTERVAL_YM || v->type == DB_INTERVAL_DT) && w->c->format != DB_COPY_MYSQL) {
+        /* PostgreSQL's interval text, as its interval input reads it: its
+         * own reading of '-4 22:00:00' is -4 days +22 hours. */
+        char span[DB_INTERVAL_TEXT];
+        size = db_interval_pg_text(v->type, v->texts[row].data, v->texts[row].size, span);
+        return put_field(w, span, size, force_quote, v->type);
+    }
     if (db_is_collection(v->type)) {
-        status = array_text(w->db, v, row, &text, &size);
+        status = db_collection_text(w->db, v->type, &v->texts[row], &text, &size);
         if (status != DB_OK) return status;
         status = put_field(w, text, size, force_quote, v->type);
         db_free(w->db, text);

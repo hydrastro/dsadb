@@ -69,6 +69,11 @@ typedef struct db_vector {
  * bytes of it written to out (which may be NULL); its whole length, or 0
  * for bytes that are no document. */
 size_t db_jsonb_view_text(const db_text_t *view, char *out, size_t room);
+/* An interval's text (DB_INTERVAL_YM's 1-2, DB_INTERVAL_DT's 1 02:00:00,
+ * as a view holds it) as PostgreSQL prints it, its "postgres" style
+ * ("1 year 2 mons", "1 day 02:00:00"): into out, its length. */
+#define DB_INTERVAL_TEXT 128
+size_t db_interval_pg_text(int type, const char *text, size_t n, char out[DB_INTERVAL_TEXT]);
 
 typedef struct db_batch {
     size_t row_count;

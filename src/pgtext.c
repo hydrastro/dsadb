@@ -45,15 +45,6 @@ static void put_byte(pgtext_t *b, int c)
     pgtext_put(b, &ch, 1);
 }
 
-static long digits_at(const char *s, size_t n, size_t *i, int count)
-{
-    long v;
-    int k;
-    v = 0;
-    for (k = 0; k < count && *i < n && s[*i] >= '0' && s[*i] <= '9'; k++) v = v * 10 + (s[(*i)++] - '0');
-    return v;
-}
-
 static int needs_array_quotes(const char *s, size_t n)
 {
     size_t i;
@@ -70,45 +61,8 @@ static int needs_array_quotes(const char *s, size_t n)
 /* An interval view as PostgreSQL prints it ("postgres" style). */
 static void interval_text(pgtext_t *b, int type, const char *s, size_t n)
 {
-    char out[96];
-    size_t i;
-    int negative;
-    i = 0;
-    negative = n && s[0] == '-';
-    if (negative) i++;
-    out[0] = '\0';
-    if (type == DB_INTERVAL_YM) {
-        long y, m;
-        y = digits_at(s, n, &i, 12);
-        if (i < n && s[i] == '-') i++;
-        m = digits_at(s, n, &i, 4);
-        if (y) sprintf(out, "%s%ld year%s", negative ? "-" : "", y, y == 1 ? "" : "s");
-        if (m) sprintf(out + strlen(out), "%s%s%ld mon%s", y ? " " : "", negative ? "-" : "", m, m == 1 ? "" : "s");
-        if (!y && !m) strcpy(out, "00:00:00");
-        pgtext_put(b, out, strlen(out));
-        return;
-    }
-    {
-        long days;
-        size_t mark, clock;
-        mark = i;
-        days = digits_at(s, n, &i, 12);
-        if (i < n && s[i] == ' ') {
-            i++;
-            clock = i;
-        } else {
-            days = 0;
-            clock = mark;
-        }
-        if (days) sprintf(out, "%s%ld day%s", negative ? "-" : "", days, days == 1 ? "" : "s");
-        pgtext_put(b, out, strlen(out));
-        /* The clock part unless it is zero beside days. */
-        if (!days || strspn(s + clock, "0:.") != n - clock) {
-            if (days) put_byte(b, ' ');
-            if (negative) put_byte(b, '-');
-            pgtext_put(b, s + clock, n - clock);
-        }
-    }
+    char out[DB_INTERVAL_TEXT];
+    pgtext_put(b, out, db_interval_pg_text(type, s, n, out));
 }
 
 static void scalar_text(pgtext_t *b, int type, long integer, const char *text, size_t size)

@@ -1303,6 +1303,63 @@ db_status_t db_collection_assign(db_t *db, const db_column_t *column, const db_v
 
 /* ---- the public view ----------------------------------------------- */
 
+/* A collection as PostgreSQL's array text {...} (db_alloc'd): numbers
+ * and Booleans (t, f) as they are, anything else in double quotes with "
+ * and \ escaped; NULL unquoted. */
+db_status_t db_collection_text(db_t *db, int type, const db_text_t *view, char **out, size_t *size)
+{
+    db_text_t text;
+    db_type_t element;
+    size_t offset, n, capacity, i;
+    char buffer[DB_ELEMENT_BUFFER], number[32], *buf, *bigger;
+    long integer;
+    int valid, first, quote;
+    element = (db_type_t)db_element_type(type);
+    capacity = 64;
+    buf = (char *)db_alloc(db, capacity);
+    if (!buf) return db_alloc_error(db);
+    n = 0;
+    buf[n++] = '{';
+    offset = 0;
+    first = 1;
+    while (db_collection_next(view, element, &offset, &valid, &integer, &text, buffer)) {
+        const char *piece;
+        size_t length;
+        if (!valid) { piece = "NULL"; length = 4; quote = 0; }
+        else if (element == DB_INTEGER || element == DB_BOOLEAN) {
+            if (element == DB_BOOLEAN) { piece = integer ? "t" : "f"; length = 1; }
+            else { sprintf(number, "%ld", integer); piece = number; length = strlen(number); }
+            quote = 0;
+        } else {
+            piece = text.data;
+            length = text.size;
+            quote = element == DB_TEXT || element == DB_BINARY || element == DB_DATE || element == DB_TIME ||
+                    element == DB_TIMESTAMP || element == DB_TIME_TZ || element == DB_TIMESTAMP_TZ ||
+                    db_is_interval(element);
+        }
+        if (n + 2 * length + 8 > capacity) {
+            while (n + 2 * length + 8 > capacity) capacity *= 2;
+            bigger = (char *)db_alloc(db, capacity);
+            if (!bigger) { db_free(db, buf); return db_alloc_error(db); }
+            memcpy(bigger, buf, n);
+            db_free(db, buf);
+            buf = bigger;
+        }
+        if (!first) buf[n++] = ',';
+        first = 0;
+        if (quote) buf[n++] = '"';
+        for (i = 0; i < length; i++) {
+            if (quote && (piece[i] == '"' || piece[i] == '\\')) buf[n++] = '\\';
+            buf[n++] = piece[i];
+        }
+        if (quote) buf[n++] = '"';
+    }
+    buf[n++] = '}';
+    *out = buf;
+    *size = n;
+    return DB_OK;
+}
+
 size_t db_collection_size(const db_text_t *view)
 {
     if (!view || view->size < 4) return 0;

@@ -689,3 +689,57 @@ db_status_t db_interval_average(db_t *db, int type, db_value_t *v)
     if (v->type != DB_DECIMAL) return DB_OK;
     return from_decimal(db, type, v, 0, v);
 }
+
+static long digits_at(const char *s, size_t n, size_t *i, int count)
+{
+    long v;
+    int k;
+    v = 0;
+    for (k = 0; k < count && *i < n && s[*i] >= '0' && s[*i] <= '9'; k++) v = v * 10 + (s[(*i)++] - '0');
+    return v;
+}
+
+size_t db_interval_pg_text(int type, const char *s, size_t n, char out[DB_INTERVAL_TEXT])
+{
+    size_t i, k;
+    int negative;
+    i = 0;
+    negative = n && s[0] == '-';
+    if (negative) i++;
+    out[0] = '\0';
+    if (type == DB_INTERVAL_YM) {
+        long y, m;
+        y = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == '-') i++;
+        m = digits_at(s, n, &i, 4);
+        if (y) sprintf(out, "%s%ld year%s", negative ? "-" : "", y, y == 1 ? "" : "s");
+        if (m) sprintf(out + strlen(out), "%s%s%ld mon%s", y ? " " : "", negative ? "-" : "", m, m == 1 ? "" : "s");
+        if (!y && !m) strcpy(out, "00:00:00");
+        return strlen(out);
+    }
+    {
+        long days;
+        size_t mark, clock;
+        mark = i;
+        days = digits_at(s, n, &i, 12);
+        if (i < n && s[i] == ' ') {
+            i++;
+            clock = i;
+        } else {
+            days = 0;
+            clock = mark;
+        }
+        if (days) sprintf(out, "%s%ld day%s", negative ? "-" : "", days, days == 1 ? "" : "s");
+        k = strlen(out);
+        /* The clock part unless it is zero beside days. */
+        if (!days || strspn(s + clock, "0:.") != n - clock) {
+            if (days) out[k++] = ' ';
+            if (negative) out[k++] = '-';
+            if (n - clock > DB_INTERVAL_TEXT - k - 1) n = clock + DB_INTERVAL_TEXT - k - 1;
+            memcpy(out + k, s + clock, n - clock);
+            k += n - clock;
+        }
+        out[k] = '\0';
+        return k;
+    }
+}

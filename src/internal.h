@@ -3067,6 +3067,8 @@ db_status_t db_ivm_flush(db_t *db);
 db_status_t db_matview_record(db_t *db, const char *key, const char *query);
 /* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the
  * collection column col's type, packed in arena's text memory. */
+/* A collection as PostgreSQL's array text {...}, db_alloc'd (collection.c). */
+db_status_t db_collection_text(db_t *db, int type, const db_text_t *view, char **out, size_t *size);
 db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, const char *text, size_t size,
                                   db_value_t *out);
 /* The columns of tables whose default takes the sequence's next value:
