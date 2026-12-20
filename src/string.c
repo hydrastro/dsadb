@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 #include "jsonb.h"
 #include <dsa/algorithms/hash.h>
 
@@ -462,6 +463,281 @@ db_status_t db_code_function(db_stmt_t *s, const db_instruction_t *ins, const db
     }
 }
 
+/* ---- PostgreSQL's format() and quoting ---------------------------------- */
+
+/* PostgreSQL's keywords other than its unreserved ones: quote_ident and
+ * format's %I quote them (pg_get_keywords(), catcode other than U). */
+static const char *const pg_keywords[] = {
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast", "char", "character",
+    "check", "coalesce", "collate", "collation", "column", "concurrently", "constraint", "create",
+    "cross", "current_catalog", "current_date", "current_role", "current_schema", "current_time",
+    "current_timestamp", "current_user", "dec", "decimal", "default", "deferrable", "desc",
+    "distinct", "do", "else", "end", "except", "exists", "extract", "false", "fetch", "float",
+    "for", "foreign", "freeze", "from", "full", "grant", "greatest", "group", "grouping", "having",
+    "ilike", "in", "initially", "inner", "inout", "int", "integer", "intersect", "interval", "into",
+    "is", "isnull", "join", "json_array", "json_arrayagg", "json_object", "json_objectagg",
+    "lateral", "leading", "least", "left", "like", "limit", "localtime", "localtimestamp",
+    "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null", "nullif",
+    "numeric", "offset", "on", "only", "or", "order", "out", "outer", "overlaps", "overlay",
+    "placing", "position", "precision", "primary", "real", "references", "returning", "right",
+    "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
+    "symmetric", "system_user", "table", "tablesample", "then", "time", "timestamp", "to",
+    "trailing", "treat", "trim", "true", "union", "unique", "user", "using", "values", "varchar",
+    "variadic", "verbose", "when", "where", "window", "with", "xmlattributes", "xmlconcat",
+    "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot",
+    "xmlserialize", "xmltable"
+};
+
+static int pg_keyword(const char *s, size_t n)
+{
+    size_t lo, hi, mid;
+    int cmp;
+    lo = 0;
+    hi = sizeof(pg_keywords) / sizeof(pg_keywords[0]);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        cmp = strncmp(pg_keywords[mid], s, n);
+        if (!cmp) cmp = pg_keywords[mid][n] ? 1 : 0;
+        if (!cmp) return 1;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+/* An identifier as PostgreSQL's quote_ident writes it: as it is when it
+ * is lower case letters, digits and underscores, starts with a letter or
+ * an underscore and is no keyword; otherwise in double quotes, each one
+ * inside doubled. The size; out may be NULL to measure. */
+size_t db_quote_ident(const char *s, size_t n, char *out)
+{
+    size_t i, used;
+    int safe;
+    safe = n && ((s[0] >= 'a' && s[0] <= 'z') || s[0] == '_');
+    for (i = 0; safe && i < n; i++)
+        safe = (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_';
+    if (safe && !pg_keyword(s, n)) {
+        if (out) memcpy(out, s, n);
+        return n;
+    }
+    used = 0;
+    if (out) out[used] = '"';
+    used++;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '"') {
+            if (out) out[used] = '"';
+            used++;
+        }
+        if (out) out[used] = s[i];
+        used++;
+    }
+    if (out) out[used] = '"';
+    return used + 1;
+}
+
+/* A string as PostgreSQL's quote_literal writes it: in single quotes, each
+ * one inside doubled, and with backslashes doubled behind an E when there
+ * are any. */
+size_t db_quote_literal(const char *s, size_t n, char *out)
+{
+    size_t i, used;
+    used = 0;
+    if (memchr(s, '\\', n)) {
+        if (out) out[used] = 'E';
+        used++;
+    }
+    if (out) out[used] = '\'';
+    used++;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '\'' || s[i] == '\\') {
+            if (out) out[used] = s[i];
+            used++;
+        }
+        if (out) out[used] = s[i];
+        used++;
+    }
+    if (out) out[used] = '\'';
+    return used + 1;
+}
+
+static db_status_t format_error(db_stmt_t *s, const db_instruction_t *ins, const char *message)
+{
+    return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, message);
+}
+
+/* Digits at *p (before end): the number, or -1 without one; too many
+ * digits are an error. */
+static long format_number(const char **p, const char *end, int *overflow)
+{
+    long n;
+    if (*p >= end || **p < '0' || **p > '9') return -1;
+    n = 0;
+    while (*p < end && **p >= '0' && **p <= '9') {
+        if (n > 100000000L) *overflow = 1;
+        else n = n * 10 + (**p - '0');
+        (*p)++;
+    }
+    return n;
+}
+
+/* A value's text as format writes it: PostgreSQL's output (t and f for
+ * booleans, +HH for a whole-hour displacement). */
+static db_text_t format_form(const db_value_t *v, char *buffer)
+{
+    db_text_t t;
+    if (v->type == DB_BOOLEAN) {
+        t.data = v->u.basic.integer ? "t" : "f";
+        t.size = 1;
+        return t;
+    }
+    t = db_text_form(v, buffer);
+    if ((v->type == DB_TIMESTAMP_TZ || v->type == DB_TIME_TZ) && t.size >= 6 && t.data[t.size - 3] == ':' &&
+        t.data[t.size - 2] == '0' && t.data[t.size - 1] == '0')
+        t.size -= 3;
+    return t;
+}
+
+/* The characters of UTF-8 text (continuation bytes do not count). */
+static size_t format_chars(db_text_t t)
+{
+    size_t i, n;
+    for (i = n = 0; i < t.size; i++) if (((unsigned char)t.data[i] & 0xC0) != 0x80) n++;
+    return n;
+}
+
+/* PostgreSQL's format(text, ...): %s (the value's text, NULL as nothing),
+ * %I (quote_ident; NULL an error) and %L (quote_literal; NULL unquoted),
+ * each with an optional argument position n$, a - flag and a width (n,
+ * * or *n$, from an argument), and %% for a percent sign. */
+static db_status_t format_text(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    char buffer[DB_NUMBER_BUFFER];
+    const char *p, *end, *start;
+    char *dst;
+    size_t used, count, next, pad, chars, size;
+    int pass, overflow, left, type;
+    long position, width, width_at;
+    db_text_t text, piece;
+    if (args[0].type == DB_NULL) return DB_OK;
+    count = ins->index;
+    dst = NULL;
+    used = 0;
+    for (pass = 0; pass < 2; pass++) {
+        used = 0;
+        next = 1;
+        p = args[0].u.basic.text.data;
+        end = p + args[0].u.basic.text.size;
+        while (p < end) {
+            const db_value_t *value;
+            if (*p != '%') {
+                start = p;
+                while (p < end && *p != '%') p++;
+                piece.data = start;
+                piece.size = (size_t)(p - start);
+                if (!append(dst, &used, piece)) goto too_large;
+                continue;
+            }
+            if (++p >= end) return format_error(s, ins, "unterminated format() type specifier");
+            if (*p == '%') {
+                piece.data = "%";
+                piece.size = 1;
+                if (!append(dst, &used, piece)) goto too_large;
+                p++;
+                continue;
+            }
+            overflow = 0;
+            left = 0;
+            width = -1;
+            width_at = -1;
+            start = p;
+            position = format_number(&p, end, &overflow);
+            if (position >= 0 && p < end && *p == '$') {
+                if (overflow) return format_error(s, ins, "number is out of range");
+                if (!position) return format_error(s, ins, "format specifies argument 0, but arguments are "
+                                                           "numbered from 1");
+                p++;
+            } else {
+                p = start;
+                position = -1;
+            }
+            while (p < end && *p == '-') { left = 1; p++; }
+            if (p < end && *p == '*') {
+                p++;
+                start = p;
+                width_at = format_number(&p, end, &overflow);
+                if (width_at >= 0 && p < end && *p == '$') {
+                    if (!width_at) return format_error(s, ins, "format specifies argument 0, but arguments are "
+                                                               "numbered from 1");
+                    p++;
+                } else {
+                    p = start;
+                    width_at = 0;          /* the next argument */
+                }
+            } else width = format_number(&p, end, &overflow);
+            if (overflow) return format_error(s, ins, "number is out of range");
+            if (p >= end) return format_error(s, ins, "unterminated format() type specifier");
+            type = *p++;
+            if (type != 's' && type != 'I' && type != 'L') {
+                char message[64];
+                sprintf(message, "unrecognized format() type specifier \"%c\"", type);
+                return format_error(s, ins, message);
+            }
+            if (width_at >= 0) {
+                const db_value_t *w;
+                if (width_at) next = (size_t)width_at;
+                if (next >= count) return format_error(s, ins, "too few arguments for format()");
+                w = &args[next++];
+                width = 0;
+                if (w->type == DB_INTEGER || w->type == DB_BIGINT) width = w->u.basic.integer;
+                else if (w->type != DB_NULL) return db_fail(s->db, DB_TYPE, ins->offset,
+                                                             "a format() width is an integer");
+                if (width < 0) { left = 1; width = width == DB_INTEGER_MIN ? DB_INTEGER_MAX : -width; }
+            }
+            if (position > 0) next = (size_t)position;
+            if (next >= count) return format_error(s, ins, "too few arguments for format()");
+            value = &args[next++];
+            if (value->type == DB_NULL) {
+                if (type == 'I')
+                    return db_fail_state(s->db, "22004", DB_RANGE, ins->offset,
+                                         "null values cannot be formatted as an SQL identifier");
+                text.data = type == 'L' ? "NULL" : "";
+                text.size = type == 'L' ? 4 : 0;
+                size = text.size;
+            } else {
+                text = format_form(value, buffer);
+                size = type == 's' ? text.size : type == 'I' ? db_quote_ident(text.data, text.size, NULL) :
+                       db_quote_literal(text.data, text.size, NULL);
+            }
+            chars = type == 's' || value->type == DB_NULL ? format_chars(text) : size - text.size +
+                                                                                 format_chars(text);
+            pad = width > 0 && (size_t)width > chars ? (size_t)width - chars : 0;
+            if (pad > (size_t)DB_INTEGER_MAX || size >= DB_NONE - used - pad) goto too_large;
+            if (dst && !left) memset(dst + used, ' ', pad);
+            if (!left) used += pad;
+            if (dst) {
+                if (value->type == DB_NULL || type == 's') memcpy(dst + used, text.data, size);
+                else if (type == 'I') (void)db_quote_ident(text.data, text.size, dst + used);
+                else (void)db_quote_literal(text.data, text.size, dst + used);
+            }
+            used += size;
+            if (dst && left) memset(dst + used, ' ', pad);
+            if (left) used += pad;
+        }
+        if (pass == 0) {
+            if (!used) break;
+            dst = (char *)db_text_alloc(s, used + 1);
+            if (!dst) return db_alloc_error(s->db);
+        }
+    }
+    out->type = DB_TEXT;
+    out->u.basic.text.data = dst ? dst : "";
+    out->u.basic.text.size = used;
+    return DB_OK;
+too_large:
+    return db_fail(s->db, DB_LIMIT, ins->offset, "string result exceeds host size");
+}
+
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
                                const db_value_t *args, db_value_t *out)
 {
@@ -473,6 +749,7 @@ db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins,
     int pass, joined, a,b;
     long copies;
     op=ins->op;
+    if (op==OP_FORMAT) return format_text(s,ins,args,out);
     if (op==OP_CONCAT_WS && args->type==DB_NULL) return DB_OK;
     if (op!=OP_CONCAT && op!=OP_CONCAT_WS)
         for (i=0;i<ins->index;i++) if (args[i].type==DB_NULL) return DB_OK;

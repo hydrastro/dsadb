@@ -95,8 +95,9 @@ def check_round(db, seed):
     needle = text[rng.randint(0, len(text)):][:rng.randint(0, 3)] if text else "q"
     want = text.find(needle) + 1 if needle else 1
     same(db, "SELECT LOCATE(?, ?), CHARINDEX(?, ?)", [(want, want)], (needle, text, needle, text))
-    same(db, "SELECT QUOTE_LITERAL(?), QUOTE_NULLABLE(?)", [("'" + text.replace("'", "''") + "'",) * 2],
-         (text, text))
+    # PostgreSQL's quoting: quotes doubled, and backslashes behind an E.
+    quoted = ("E" if "\\" in text else "") + "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+    same(db, "SELECT QUOTE_LITERAL(?), QUOTE_NULLABLE(?)", [(quoted,) * 2], (text, text))
     a, b = rng.randint(-1000, 1000), rng.choice([-7, -3, -1, 1, 2, 5, 9])
     same(db, "SELECT DIV(?, ?), ISNULL(?, ?), SPACE(?)",
          [(int(a / b), a, " " * (abs(b) % 6))], (a, b, a, b, abs(b) % 6))

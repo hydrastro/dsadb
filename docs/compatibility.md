@@ -186,7 +186,11 @@ DATE_FORMAT and STR_TO_DATE (their % formats become format models); SQL
 Server's LEN, CHARINDEX, GETDATE, SYSDATETIME, NEWID, ISNULL(x, y) and
 EOMONTH; PostgreSQL's LOG2, DIV, PG_TYPEOF (with PostgreSQL's names:
 `integer`, `numeric`, `double precision`, `timestamp without time zone`,
-`integer[]`), QUOTE_LITERAL, QUOTE_NULLABLE, TO_TIMESTAMP(seconds),
+`integer[]`), FORMAT (`%s`, `%I` and `%L` with argument positions `n$`,
+the `-` flag and widths `n`, `*` and `*n$`, and `%%`, as PostgreSQL
+writes them), QUOTE_IDENT (keywords quoted as PostgreSQL quotes them),
+QUOTE_LITERAL and QUOTE_NULLABLE (`E'...'` around backslashes),
+TO_TIMESTAMP(seconds),
 STATEMENT_TIMESTAMP, TRANSACTION_TIMESTAMP, NUM_NULLS, NUM_NONNULLS,
 ISFINITE, SCALE, MIN_SCALE, TRIM_SCALE and `ARRAY_AGG(DISTINCT v)`, and
 its json functions (`json_agg`, `json_object_agg`, `json_build_object`,

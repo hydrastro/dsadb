@@ -833,6 +833,7 @@ typedef enum db_op {
     OP_GCD, OP_LCM, OP_POWER, OP_FACTORIAL, OP_CONCAT, OP_PIPE, OP_CONCAT_WS, OP_UPPER, OP_LOWER, OP_REPEAT, OP_REVERSE, OP_REPLACE, OP_SPLIT_PART, OP_HEX, OP_UNHEX, OP_INITCAP, OP_TRANSLATE, OP_LPAD, OP_RPAD, OP_OVERLAY, OP_TYPEOF,
     OP_PG_TYPEOF,                  /* pg_typeof's name of a value's type, as PostgreSQL's. */
     OP_SCALE, OP_MIN_SCALE, OP_TRIM_SCALE, /* PostgreSQL's numeric scale functions (numeric.c). */
+    OP_FORMAT,                     /* PostgreSQL's format(text, ...) (string.c). */
     OP_TRY_CAST,
     /* expr COLLATE name: one operand; value.u.basic.integer the tag. */
     OP_COLLATE,
@@ -3199,6 +3200,8 @@ int db_zone_text(const char *text, size_t size, int *zone);
 db_status_t db_zone_from_local(db_t *db, const db_value_t *local, int zone, size_t offset, db_value_t *out);
 db_status_t db_widen_zoned(db_t *db, db_value_t *v, int type, size_t offset);
 db_status_t db_zone_as(db_t *db, const db_value_t *v, int type, size_t offset, db_value_t *out);
+size_t db_quote_ident(const char *s, size_t n, char *out);
+size_t db_quote_literal(const char *s, size_t n, char *out);
 db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out);
 int db_can_assign_type(int source, int target);
 int db_comparable_types(int a, int b);

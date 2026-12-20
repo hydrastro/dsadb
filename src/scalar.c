@@ -600,6 +600,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             return DB_OK;
         }
     }
+    if (op == OP_FORMAT) {
+        /* format(text, ...): a format string, then values of any type. */
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (!i && actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+            if (db_is_collection(actual) || actual == DB_PAIR) goto mismatch;
+        }
+        *out = DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_CONCAT || op == OP_CONCAT_WS) {
         /* CONCAT and CONCAT_WS take any values, as CAST (x AS TEXT) writes
          * them; NULLs are left out. */
@@ -1336,7 +1346,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         out->u.basic.text.size=strlen(name);
         return DB_OK;
     }
-    if (op >= OP_CONCAT && op <= OP_OVERLAY) return db_string_function(stmt,ins,args,out);
+    if ((op >= OP_CONCAT && op <= OP_OVERLAY) || op == OP_FORMAT) return db_string_function(stmt,ins,args,out);
     if (op == OP_ASCII || op == OP_CHR || op == OP_WIDTH_BUCKET) return db_code_function(stmt, ins, args, out);
     if (op == OP_ENCODE || op == OP_DECODE) return db_codec_function(stmt, ins, args, out);
     if (op == OP_TRY_CAST) {

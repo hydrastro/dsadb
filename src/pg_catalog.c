@@ -3420,16 +3420,18 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         db_query_stats_reset(db);
         return DB_OK;
     case PGF_QUOTE_IDENT: {
-        char name[400];
+        /* As PostgreSQL quotes: keywords too (string.c). */
+        char *quoted;
         size_t n;
         if (args[0].type != DB_TEXT) return DB_OK;
-        n = args[0].u.basic.text.size;
-        if (n > 190) n = 190;
-        memcpy(name, args[0].u.basic.text.data, n);
-        name[n] = '\0';
-        buffer[0] = '\0';
-        put_ident(buffer, name);
-        return text_result(s, buffer, out);
+        n = db_quote_ident(args[0].u.basic.text.data, args[0].u.basic.text.size, NULL);
+        quoted = (char *)db_text_alloc(s, n + 1);
+        if (!quoted) return db_alloc_error(db);
+        (void)db_quote_ident(args[0].u.basic.text.data, args[0].u.basic.text.size, quoted);
+        out->type = DB_TEXT;
+        out->u.basic.text.data = quoted;
+        out->u.basic.text.size = n;
+        return DB_OK;
     }
     case PGF_REGNAMESPACE: {
         size_t cursor;

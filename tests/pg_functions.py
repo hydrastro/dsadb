@@ -8,7 +8,8 @@ set functions (as their jsonb twins, named as called: their values are
 jsonb's, so an object's keys are sorted and unique and its text is
 jsonb's, not json's); ARRAY_AGG
 (DISTINCT v); num_nulls and num_nonnulls; isfinite; scale, min_scale and
-trim_scale; pg_typeof's names.
+trim_scale; pg_typeof's names; format() and its errors; quote_ident,
+quote_literal and quote_nullable.
 
 Usage: pg_functions.py DSADB_CLI
 """
@@ -44,12 +45,37 @@ CASES = [
      "pg_typeof\tpg_typeof\tpg_typeof\tpg_typeof", ["integer\tbigint\tnumeric\tdouble precision"]),
     ("SELECT pg_typeof(TIMESTAMP '2020-01-01'), pg_typeof(INTERVAL '1 day'), pg_typeof(ARRAY[1,2])",
      "pg_typeof\tpg_typeof\tpg_typeof", ["timestamp without time zone\tinterval\tinteger[]"]),
+    ("SELECT pg_typeof(now()), pg_typeof(CURRENT_TIME), pg_typeof(LOCALTIMESTAMP)",
+     "pg_typeof\tpg_typeof\tpg_typeof",
+     ["timestamp with time zone\ttime with time zone\ttimestamp without time zone"]),
+    # format(): %s, %I, %L, %%, positions, flags and widths, as PostgreSQL 16 gives them.
+    ("SELECT format('Hello %s, %I and %L', 'world', 'My Table', 'it''s')", "format",
+     ["Hello world, \"My Table\" and 'it''s'"]),
+    ("SELECT format('%1$s-%1$s %2$s', 'a', 'b'), format('[%10s][%-5s]', 'x', 'y'), format('%%')",
+     "format\tformat\tformat", ["a-a b\t[         x][y    ]\t%"]),
+    ("SELECT format('%s %s %s', 1, 2.50, true), format('%s|%s', NULL, 'x'), format('%L|%L', NULL, 42)",
+     "format\tformat\tformat", ["1 2.50 t\t|x\tNULL|'42'"]),
+    ("SELECT format('%I.%I', 'public', 'select'), format('%I', 'Abc'), format('%I', 'a\"b'), format('%I', 'name')",
+     "format\tformat\tformat\tformat", ["public.\"select\"\t\"Abc\"\t\"a\"\"b\"\tname"]),
+    ("SELECT format('%L', 'a\\b'), format('%*s|', 6, 'ab'), format('%-*s|', 6, 'ab'), format('%1$*2$s|', 'ab', 5)",
+     "format\tformat\tformat\tformat", ["E'a\\\\\\\\b'\t    ab|\tab    |\t   ab|"]),  # the CLI doubles a \
+    ("SELECT format('%3$s %1$s %s', 'a', 'b', 'c'), format('%3s|', 'äö'), format(NULL) IS NULL",
+     "format\tformat\t?column?", ["c a b\t äö|\tTRUE"]),
+    ("SELECT quote_ident('select'), quote_literal('it''s'), quote_literal(NULL) IS NULL, quote_nullable(NULL)",
+     "quote_ident\tquote_literal\t?column?\tquote_nullable", ["\"select\"\t'it''s'\tTRUE\tNULL"]),
 ]
+ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"), ("SELECT format('%')", "22023"),
+          ("SELECT format('%0$s', 1)", "22023"), ("SELECT format('%I', NULL)", "22004"),
+          ("SELECT format('%*2$s|%s', 'ab', 5)", "22023")]
 checks = 0
 for sql, header, rows in CASES:
     run = subprocess.run([CLI], input=SETUP + sql + ";\n", capture_output=True, text=True)
     assert run.returncode == 0, (sql, run.stderr)
     got = run.stdout.splitlines()[3:]
     assert got == [header] + rows, (sql, got, [header] + rows)
+    checks += 1
+for sql, state in ERRORS:
+    run = subprocess.run([CLI], input=SETUP + sql + ";\n", capture_output=True, text=True)
+    assert (" %s " % state) in run.stdout + run.stderr, (sql, run.stdout, run.stderr)
     checks += 1
 print("PostgreSQL functions: %d checks passed" % checks)
