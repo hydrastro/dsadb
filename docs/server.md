@@ -27,7 +27,14 @@ row counts, PostgreSQL's errors with their SQLSTATE, and its transaction
 rules: an error in a transaction block fails the block until ROLLBACK
 (COMMIT of a failed block rolls it back), and several statements in one
 simple query run as one transaction. `COPY ... FROM STDIN` and `TO
-STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work.
+STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work,
+with values as PostgreSQL writes them (intervals, arrays, bytea). A
+statement prepared on the server is prepared again at its next Bind when
+DDL in any session changed what it reads, as PostgreSQL plans a cached
+statement again. Drivers that prepare (psycopg after five runs, JDBC,
+asyncpg) see no error. Only a statement whose result columns changed
+fails, each time, with PostgreSQL's 0A000 "cached plan must not change
+result type".
 
 One thread serves every connection. Each connection has a session of its
 own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,

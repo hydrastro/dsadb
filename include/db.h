@@ -731,6 +731,11 @@ const char *db_column_name(const db_stmt_t *stmt, size_t column);
 /* The type db_next's vector for the column will have; DB_NULL when no
  * value fixes it yet (SELECT ?, before the parameter is bound). */
 db_type_t db_column_type(const db_stmt_t *stmt, size_t column);
+/* 1 when the statement must be prepared again before it runs: the
+ * catalog, a table's columns, the default schema or the session's
+ * language changed since it was prepared (a server prepares it again
+ * then, as PostgreSQL plans a cached statement again). */
+int db_stale(const db_stmt_t *stmt);
 const char *db_explain(const db_stmt_t *stmt);
 /* PostgreSQL's command tag for the statement's kind ("SELECT", "INSERT",
  * "UPDATE", "DELETE", "MERGE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",

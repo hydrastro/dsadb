@@ -2963,6 +2963,61 @@ static db_status_t authorize(db_stmt_t *stmt)
 
 static db_status_t check_binding_types(db_stmt_t *stmt);
 
+/* Why the statement must be prepared again before it runs (the catalog,
+ * a table's columns, the default schema or the session's language
+ * changed since), or NULL. */
+static const char *stale_reason(db_stmt_t *stmt)
+{
+    size_t i;
+    if (stmt->table && stmt->table->detached)
+        return "table is no longer in the catalog; prepare again";
+    /* Text read in another language than the session's now. */
+    if (stmt->language && stmt->language != stmt->db->settings[DB_SETTING_LANGUAGE] + 1)
+        return "the session's language changed; prepare again";
+    /* Names without a schema may find other objects now. */
+    if (stmt->resolves && stmt->resolution_serial != stmt->db->resolution_serial)
+        return "the default schema or its objects changed; prepare again";
+    if (stmt->catalog_text && stmt->ddl_serial != stmt->db->ddl_serial)
+        return "the catalog changed; prepare again";
+    /* EXECUTE name ran the statements the names had then, nested ones
+     * included: any PREPARE or DEALLOCATE since means preparing again. */
+    if (stmt->dynamic_name && stmt->dynamic_serial != stmt->db->prepared_serial)
+        return "the prepared statement changed; prepare again";
+    for (i = 0; i < ds_vec_size(&stmt->sequences); i++)
+        if ((*(db_table_t **)ds_vec_at(&stmt->sequences, i))->detached)
+            return "sequence is no longer in the catalog; prepare again";
+    /* The statement compiled a view's query or a function's body. */
+    for (i = 0; i < ds_vec_size(&stmt->definitions); i++)
+        if ((*(db_table_t **)ds_vec_at(&stmt->definitions, i))->detached)
+            return "a view or function was replaced or dropped; prepare again";
+    if (stmt->table && stmt->table->version != stmt->table_version)
+        return "table columns changed; prepare again";
+    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
+        db_join_t *join;
+        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
+        if (join->table->detached)
+            return "table is no longer in the catalog; prepare again";
+        if (join->table->version != join->table_version)
+            return "table columns changed; prepare again";
+    }
+    return NULL;
+}
+
+static int stale_tree(db_stmt_t *stmt)
+{
+    db_derived_t *d;
+    if (stale_reason(stmt)) return 1;
+    for (d = stmt->sources; d && !stmt->explain_only; d = d->next)
+        if (d->query && stale_tree(d->query)) return 1;
+    return 0;
+}
+
+int db_stale(const db_stmt_t *stmt)
+{
+    /* Only read: ds_vec_at takes no const vector. */
+    return stmt != NULL && stale_tree((db_stmt_t *)stmt);
+}
+
 static db_status_t check_execution(db_stmt_t *stmt)
 {
     size_t i;
@@ -3001,36 +3056,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
             }
         }
     }
-    if (stmt->table && stmt->table->detached)
-        return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
-    /* Text read in another language than the session's now. */
-    if (stmt->language && stmt->language != stmt->db->settings[DB_SETTING_LANGUAGE] + 1)
-        return db_fail(stmt->db, DB_STATE, 0, "the session's language changed; prepare again");
-    /* Names without a schema may find other objects now. */
-    if (stmt->resolves && stmt->resolution_serial != stmt->db->resolution_serial)
-        return db_fail(stmt->db, DB_STATE, 0, "the default schema or its objects changed; prepare again");
-    if (stmt->catalog_text && stmt->ddl_serial != stmt->db->ddl_serial)
-        return db_fail(stmt->db, DB_STATE, 0, "the catalog changed; prepare again");
-    /* EXECUTE name ran the statements the names had then, nested ones
-     * included: any PREPARE or DEALLOCATE since means preparing again. */
-    if (stmt->dynamic_name && stmt->dynamic_serial != stmt->db->prepared_serial)
-        return db_fail(stmt->db, DB_STATE, 0, "the prepared statement changed; prepare again");
-    for (i = 0; i < ds_vec_size(&stmt->sequences); i++)
-        if ((*(db_table_t **)ds_vec_at(&stmt->sequences, i))->detached)
-            return db_fail(stmt->db, DB_STATE, 0, "sequence is no longer in the catalog; prepare again");
-    /* The statement compiled a view's query or a function's body. */
-    for (i = 0; i < ds_vec_size(&stmt->definitions); i++)
-        if ((*(db_table_t **)ds_vec_at(&stmt->definitions, i))->detached)
-            return db_fail(stmt->db, DB_STATE, 0, "a view or function was replaced or dropped; prepare again");
-    if (stmt->table && stmt->table->version != stmt->table_version)
-        return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
-    for (i = 0; i < ds_vec_size(&stmt->joins); i++) {
-        db_join_t *join;
-        join = (db_join_t *)ds_vec_at(&stmt->joins, i);
-        if (join->table->detached)
-            return db_fail(stmt->db, DB_STATE, 0, "table is no longer in the catalog; prepare again");
-        if (join->table->version != join->table_version)
-            return db_fail(stmt->db, DB_STATE, 0, "table columns changed; prepare again");
+    {
+        const char *reason;
+        reason = stale_reason(stmt);
+        if (reason) return db_fail(stmt->db, DB_STATE, 0, reason);
     }
     /* Inside an SQL/PSM function, whatever runs it, nothing changes data. */
     if (stmt->db->function_depth && (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||

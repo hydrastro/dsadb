@@ -3116,6 +3116,32 @@ static char *literal_statement(const statement_t *st, const unsigned char **data
     return (char *)b.data;
 }
 
+/* A statement the catalog changed under, prepared again before it is
+ * bound, as PostgreSQL plans a cached statement again: an error only when
+ * its result's columns are no longer those it had. */
+static int again(server_t *s, client_t *c, statement_t *st)
+{
+    db_stmt_t *fresh;
+    size_t i, n;
+    if (db_prepare(s->db, st->sql, &fresh) != DB_OK) {
+        send_db_error(s, c, st->sql);
+        c->skipping = 1;
+        return 0;
+    }
+    n = db_column_count(st->stmt);
+    for (i = 0; n == db_column_count(fresh) && i < n; i++)
+        if (db_column_type(st->stmt, i) != db_column_type(fresh, i)) break;
+    if (n != db_column_count(fresh) || i < n) {
+        db_finalize(fresh);
+        send_error_fields(c, "ERROR", "0A000", "cached plan must not change result type", 0);
+        c->skipping = 1;
+        return 0;
+    }
+    db_finalize(st->stmt);
+    st->stmt = fresh;
+    return 1;
+}
+
 static void bind_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
     const char *portal_name, *statement_name;
@@ -3163,6 +3189,7 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
                 return;
             }
     }
+    if (st->stmt && !st->busy && db_stale(st->stmt) && !again(s, c, st)) return;
     p = (portal_t *)calloc(1, sizeof(*p));
     if (!p) goto memory;
     p->name = copy_text(portal_name, strlen(portal_name));

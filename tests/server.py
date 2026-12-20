@@ -105,6 +105,37 @@ def like_escapes(psycopg, server):
     conn.close()
 
 
+def prepared_again(psycopg, server):
+    """A statement prepared on the server (psycopg prepares one after a few
+    runs; here at once) goes on after DDL elsewhere, prepared again as
+    PostgreSQL plans a cached statement again; only a change of its
+    result's columns fails it (0A000), each time, as PostgreSQL does."""
+    a = psycopg.connect(server.dsn(), autocommit=True, prepare_threshold=0)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE again_t (id INTEGER PRIMARY KEY, v TEXT)")
+    a.execute("INSERT INTO again_t VALUES (%s, %s), (%s, %s)", (1, "one", 2, "two"))
+    q = lambda: a.execute("SELECT v FROM again_t WHERE id = %s", (1,)).fetchall()
+    check(q(), [("one",)], "prepared")
+    for ddl in ("CREATE TABLE again_other (x INTEGER)", "CREATE INDEX again_v ON again_t (v)",
+                "CREATE SCHEMA again_s", "ALTER TABLE again_t ADD COLUMN w INTEGER", "DROP TABLE again_other"):
+        b.execute(ddl)
+        check(q(), [("one",)], ("after DDL elsewhere", ddl))
+        a.execute("UPDATE again_t SET v = v WHERE id = %s", (2,))
+    star = lambda: a.execute("SELECT * FROM again_t WHERE id = %s", (1,)).fetchall()
+    check(star(), [(1, "one", None)], "a star")
+    b.execute("ALTER TABLE again_t ADD COLUMN z INTEGER")
+    for _ in range(2):
+        try:
+            star()
+            check("ran", "an error", "a result that changed")
+        except psycopg.Error as e:
+            check((e.sqlstate, str(e).strip()), ("0A000", "cached plan must not change result type"), "changed")
+    a.execute("DROP TABLE again_t")
+    b.execute("DROP SCHEMA again_s")
+    a.close()
+    b.close()
+
+
 def types_and_parameters(psycopg, server):
     conn = psycopg.connect(server.dsn())
     cur = conn.cursor()
@@ -2660,6 +2691,7 @@ def main():
         try:
             if psycopg:
                 types_and_parameters(psycopg, server)
+                prepared_again(psycopg, server)
                 like_escapes(psycopg, server)
                 errors_and_blocks(psycopg, server)
                 copy(psycopg, server)
