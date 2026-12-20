@@ -316,9 +316,26 @@ everything here is built on those records:
   for any standby, matched against `application_name`. A commit's reply
   then waits for the standbys at the session's `synchronous_commit` level:
   - `remote_write`: they received it.
-  - `on` and `remote_apply`: they applied and synced it, so a read on a
-    synchronous standby right after the commit returns sees it.
+  - `on`: they hold it in their own log, synced, as PostgreSQL's
+    walreceiver writes WAL before its replay. A transaction open on a
+    standby holds back the applying, but not the commit.
+  - `remote_apply`: they applied it, so a read on a synchronous standby
+    right after the commit returns sees it.
   - `local` and `off`: no wait.
+- **A standby's own log.** A replica keeps what it receives in
+  `dsadb.received/`, beside its pages, as an archive's files. It writes
+  them as they arrive and syncs them once per round, before it confirms
+  them as flushed: `flush_lsn` in the primary's `pg_stat_replication`
+  runs ahead of `replay_lsn` while the applying waits.
+  - A replica that stops with records received and not applied applies
+    them from its log when it starts again. A promotion applies them
+    all, as does a replica's store started as a primary, which says so in
+    its log.
+  - The primary sends again from what was applied. What the replica holds
+    already is passed over, and a record that differs (another history)
+    replaces what was received from it on.
+  - Applied files go, 16 MiB at a time, and the log goes with the
+    promotion.
   Other sessions see a commit before the standbys confirm it, as in
   PostgreSQL. A cancel ends the wait with PostgreSQL's warning (the
   commit stands). Changing the list releases the waits that no longer
@@ -375,9 +392,7 @@ first) ran within noise of a build without it, at ratios 0.99 and 1.01. The prot
 PostgreSQL's (`IDENTIFY_SYSTEM`, `BASE_BACKUP`, `START_REPLICATION SERIAL
 n` or `X/Y`, CopyBoth, standby status updates), but the records are this
 engine's. So `pg_basebackup` and PostgreSQL standbys cannot follow a dsadb
-primary, and the replicas must be dsadb servers. A replica's `on` waits for
-the applying, as it keeps no log of its own; for commits that must not wait
-on a standby's long transactions, use `remote_write`.
+primary, and the replicas must be dsadb servers.
 
 ## Monitoring, rewinding an old primary, and incremental base backups
 

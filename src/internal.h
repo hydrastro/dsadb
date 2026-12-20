@@ -4474,6 +4474,7 @@ int db_live_directory(db_t *db);
 /* A resident live store's path, and its slots' history (NULL otherwise). */
 const char *db_live_path(db_t *db);
 struct db_archive **db_live_retained(db_t *db);
+struct db_archive **db_live_received(db_t *db);
 /* The slots' history (stream.c): kept while a replication slot exists. */
 int db_retaining(db_t *db);
 db_status_t db_retention_open(db_t *db, int create);

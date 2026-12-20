@@ -542,6 +542,26 @@ db_status_t db_slot_history_read(db_t *db, unsigned long from,
                                  unsigned long *next);
 /* 1 with the first serial kept, 0 when nothing is. */
 int db_slot_history_first(db_t *db, unsigned long *first);
+/* A standby's own log (dsadb.received, beside a resident live store): the
+ * records it receives, appended, then synced once per round, so it may
+ * confirm them as flushed before it applies them. db_received_open opens
+ * it (create: made if missing; the records after the store's serial kept,
+ * else it begins again); db_received_restart begins it again after a
+ * serial;
+ * db_received_last is the last one appended (0: none); db_received_read
+ * hands out those from serial from on; db_received_prune lets go of the
+ * files applied; db_received_close closes it (remove: and removes it). */
+db_status_t db_received_open(db_t *db, int create);
+int db_receiving(db_t *db);
+db_status_t db_received_restart(db_t *db, unsigned long after);
+db_status_t db_received_append(db_t *db, const db_stream_record_t *record);
+db_status_t db_received_sync(db_t *db);
+unsigned long db_received_last(db_t *db);
+db_status_t db_received_read(db_t *db, unsigned long from,
+                             int (*fn)(void *user, const db_stream_record_t *record), void *user,
+                             unsigned long *next);
+void db_received_prune(db_t *db, unsigned long applied);
+void db_received_close(db_t *db, int remove);
 /* A base backup into a new directory: the store as of now, its identity,
  * and backup_label (identity, serial, pages, time). An encrypted store's
  * backup is sealed with the same key (dsadb.keys copied): it opens with

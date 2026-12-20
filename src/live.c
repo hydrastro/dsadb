@@ -38,6 +38,7 @@ struct db_live {
     db_keyring_t *keys;             /* An encrypted store's (cipher.c). */
     char *path;                     /* As opened. */
     struct db_archive *retained;    /* Its replication slots' history (stream.c). */
+    struct db_archive *received;    /* A standby's log of what it received (stream.c). */
 };
 
 /* The key a live directory opens or is made with. */
@@ -101,6 +102,7 @@ int db_live_close(db_t *db)
     if (live == NULL) return 0;
     failed = log_flush(db) != DS_OK;
     db_retention_close(db, 0);
+    db_received_close(db, 0);
     db_paged_close(db);
     db_live_index_close(db);
     ds_page_store_close(&live->wal);
@@ -123,6 +125,11 @@ const char *db_live_path(db_t *db)
 struct db_archive **db_live_retained(db_t *db)
 {
     return db && db->live && db->live->mode == LIVE_RESIDENT && db->live->path ? &db->live->retained : NULL;
+}
+
+struct db_archive **db_live_received(db_t *db)
+{
+    return db && db->live && db->live->mode == LIVE_RESIDENT && db->live->path ? &db->live->received : NULL;
 }
 
 static db_status_t wal_open(db_t *db)

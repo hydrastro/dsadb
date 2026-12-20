@@ -228,8 +228,8 @@ static const char *const maintenance_names[] = { "statement", "commit", NULL };
 static const char *const quantization_names[] = { "none", "int8", NULL };
 /* synchronous_commit: every value but off syncs the log before a commit
  * returns; a server's synchronous standbys (synchronous_standby_names)
- * confirm it too for remote_write (received), on (applied and synced)
- * and remote_apply. */
+ * confirm it too for remote_write (received), on (synced in the
+ * standby's own log) and remote_apply (applied). */
 static const char *const synchronous_commit_names[] = {
     "off", "on", "local", "remote_write", "remote_apply", NULL
 };
@@ -256,7 +256,7 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "on (or local): a commit returns once its log is synced; off: it returns at once, the log synced at the "
       "next checkpoint, synchronous commit or close (a system crash can lose those commits, not consistency); "
       "with a server's synchronous standbys, remote_write waits until they received it, on until they "
-      "applied and synced it, remote_apply as on", NULL },
+      "synced it in their own log, remote_apply until they applied it", NULL },
     { "checkpoint_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_CHECKPOINT_PAGES,
       "a live database checkpoints after a commit once its log holds this many 4096-byte pages; 0 only on "
       "CHECKPOINT", NULL },

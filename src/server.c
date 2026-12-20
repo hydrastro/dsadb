@@ -620,6 +620,10 @@ typedef struct server {
     double upstream_since;
     struct ring_record *queue;
     size_t queue_count, queue_capacity, queue_bytes;
+    /* The standby's own log (stream.c): records appended since its last
+     * sync, and the last one synced, which it confirms as flushed. */
+    int received_dirty;
+    unsigned long received_synced;
     double apply_blocked_since;
     int replica, apply_broken, promoting;
     char upstream_error[256];
@@ -5523,6 +5527,8 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
 }
 
 /* pg_stat_replication's rows (walsenders) and pg_stat_wal_receiver's (a replica's). */
+static unsigned long replica_flushed(server_t *s);
+
 static int replication_rows(void *user, size_t index, db_replication_t *out)
 {
     server_t *s;
@@ -5561,7 +5567,9 @@ static int replication_rows(void *user, size_t index, db_replication_t *out)
         out->receiver = 1;
         out->state = s->upstream ? (upstream_streaming(s->upstream) ? "streaming" : "starting") : "waiting";
         out->sent = s->upstream ? upstream_received(s->upstream) : db_stream_serial(s->db);
-        out->written = out->flushed = out->replayed = db_stream_serial(s->db);
+        out->flushed = replica_flushed(s);
+        out->written = out->sent > out->flushed ? out->sent : out->flushed;
+        out->replayed = db_stream_serial(s->db);
         out->backend_start = s->upstream_since;
         out->reply_time = s->upstream ? upstream_last_receipt(s->upstream) : 0;
         out->sender_host = s->primary.host;
@@ -5575,11 +5583,9 @@ static int replication_rows(void *user, size_t index, db_replication_t *out)
 
 /* A replica's records from its primary, kept until applied; past 64 MiB
  * the reading waits for the applying. */
-static int enqueue_record(void *user, const db_stream_record_t *r)
+static int queue_record(server_t *s, const db_stream_record_t *r)
 {
-    server_t *s;
     ring_record_t *slot;
-    s = (server_t *)user;
     if (s->queue_count == s->queue_capacity) {
         size_t want;
         ring_record_t *grown;
@@ -5614,6 +5620,70 @@ static void clear_queue(server_t *s)
     s->queue_bytes = 0;
 }
 
+/* Received again from the log at start, waiting to be applied. */
+static int requeue_record(void *user, const db_stream_record_t *r)
+{
+    server_t *s;
+    s = (server_t *)user;
+    if (r->serial > db_stream_serial(s->db)) (void)queue_record(s, r);
+    return 0;
+}
+
+static int same_record(const ring_record_t *a, const db_stream_record_t *r)
+{
+    return a->serial == r->serial && a->kind == r->kind && a->size == r->size &&
+           (!r->size || !memcmp(a->bytes, r->bytes, r->size));
+}
+
+/* A record from the primary: queued, and written to the standby's own
+ * log. One received already (the primary sends again from what was
+ * applied) is passed over; one that differs from it begins another
+ * history from there, which replaces what was received from it on. */
+static int enqueue_record(void *user, const db_stream_record_t *r)
+{
+    server_t *s;
+    s = (server_t *)user;
+    if (r->serial <= db_stream_serial(s->db)) return 0;
+    if (s->queue_count && r->serial <= s->queue[s->queue_count - 1].serial) {
+        size_t at, i;
+        at = r->serial >= s->queue[0].serial ? (size_t)(r->serial - s->queue[0].serial) : s->queue_count;
+        if (at < s->queue_count && same_record(&s->queue[at], r)) return 0;
+        for (i = at < s->queue_count ? at : 0; i < s->queue_count; i++) {
+            s->queue_bytes -= s->queue[i].size;
+            free_ring_record(&s->queue[i]);
+        }
+        s->queue_count = at < s->queue_count ? at : 0;
+        if (db_receiving(s->db)) {
+            db_stream_record_t kept;
+            (void)db_received_restart(s->db, db_stream_serial(s->db));
+            for (i = 0; i < s->queue_count; i++) {
+                kept.kind = s->queue[i].kind;
+                kept.serial = s->queue[i].serial;
+                kept.seconds = s->queue[i].seconds;
+                kept.micros = s->queue[i].micros;
+                kept.bytes = s->queue[i].bytes;
+                kept.size = s->queue[i].size;
+                (void)db_received_append(s->db, &kept);
+            }
+            s->received_synced = db_stream_serial(s->db);
+        }
+    }
+    if (db_receiving(s->db)) {
+        if (db_received_append(s->db, r) != DB_OK) return 1;
+        s->received_dirty = 1;
+    }
+    return queue_record(s, r);
+}
+
+/* The flush position a replica confirms: its log's synced records, else
+ * what it applied. */
+static unsigned long replica_flushed(server_t *s)
+{
+    unsigned long applied;
+    applied = db_stream_serial(s->db);
+    return db_receiving(s->db) && s->received_synced > applied ? s->received_synced : applied;
+}
+
 static void replica_disconnect(server_t *s, const char *why)
 {
     if (why && strcmp(why, s->upstream_error)) {
@@ -5622,7 +5692,8 @@ static void replica_disconnect(server_t *s, const char *why)
     }
     upstream_close(s->upstream);
     s->upstream = NULL;
-    clear_queue(s);
+    /* The records received stay queued (and in the standby's log): the
+     * primary sends again from what was applied, past what it had. */
     s->upstream_retry = time(NULL) + 2;
 }
 
@@ -5727,6 +5798,7 @@ static void replica_apply(server_t *s)
         }
     }
     dequeue(s, i);
+    if (i) db_received_prune(s->db, db_stream_serial(s->db));
 }
 
 /* Every walsender ends: its replica connects again, and follows this
@@ -5952,6 +6024,7 @@ static void promote(server_t *s)
         if (!s->apply_broken) replica_apply(s);
         if (s->queue_count && !s->apply_broken) return;
         clear_queue(s);
+        db_received_close(s->db, 1);
         s->promoting = 0;
         s->replica = 0;
     }
@@ -6587,8 +6660,46 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
         server.replica = 1;
         db_set_standby(db, 1);
+        /* Its own log of what it receives: what it had received and not
+         * applied waits again, and the primary sends on from there. */
+        if (db_received_open(db, 1) != DB_OK)
+            fprintf(stderr, "dsadb: the standby's log: %s\n", db_last_error(db)->message);
+        else if (db_receiving(db)) {
+            unsigned long next;
+            if (db_received_read(db, db_stream_serial(db) + 1, requeue_record, &server, &next) != DB_OK) {
+                clear_queue(&server);
+                (void)db_received_restart(db, db_stream_serial(db));
+            }
+            server.received_synced = server.queue_count ? server.queue[server.queue_count - 1].serial : 0;
+        }
         fprintf(stderr, "dsadb: a replica of %s:%d, from serial %lu\n", server.primary.host, server.primary.port,
                 db_stream_serial(db) + 1);
+    } else if (db_received_open(db, 0) == DB_OK && db_receiving(db)) {
+        /* A replica's store served as a primary: what it received and had
+         * not applied is applied first, as PostgreSQL's recovery replays
+         * the WAL its standby received; then the log goes. */
+        unsigned long next, before;
+        size_t i;
+        before = db_stream_serial(db);
+        (void)db_received_read(db, before + 1, requeue_record, &server, &next);
+        (void)db_session_use(db, NULL);
+        for (i = 0; i < server.queue_count; i++) {
+            db_stream_record_t r;
+            r.kind = server.queue[i].kind;
+            r.serial = server.queue[i].serial;
+            r.seconds = server.queue[i].seconds;
+            r.micros = server.queue[i].micros;
+            r.bytes = server.queue[i].bytes;
+            r.size = server.queue[i].size;
+            if (db_stream_apply(db, &r) != DB_OK) {
+                fprintf(stderr, "dsadb: applying what the standby received: %s\n", db_last_error(db)->message);
+                break;
+            }
+        }
+        clear_queue(&server);
+        db_received_close(db, 1);
+        if (db_stream_serial(db) != before)
+            fprintf(stderr, "dsadb: applied what the standby had received, to serial %lu\n", db_stream_serial(db));
     }
     {
         int tcp;
@@ -6634,9 +6745,18 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 if (!upstream_alive(server.upstream, server.options.receiver_timeout_ms, error, sizeof(error)) ||
                     !upstream_step(server.upstream, enqueue_record, &server, error, sizeof(error)))
                     replica_disconnect(&server, error);
-                else {
+                else if (server.received_dirty && db_received_sync(db) != DB_OK) {
+                    /* What was received is not held: the primary sends it again. */
+                    sprintf(error, "the standby's log: %.200s", db_last_error(db)->message);
+                    replica_disconnect(&server, error);
+                } else {
                     char identity[17];
                     const char *history;
+                    if (server.received_dirty) {
+                        /* Synced once for the round's records: confirmed as flushed. */
+                        server.received_dirty = 0;
+                        server.received_synced = db_received_last(db);
+                    }
                     if (upstream_switched(server.upstream, identity, &history))
                         follow_history(&server, identity, history);
                 }
@@ -6657,8 +6777,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
         }
         if (server.upstream && upstream_streaming(server.upstream) && !db_sync_owed(db))
-            upstream_feedback(server.upstream, upstream_received(server.upstream) > db_stream_serial(db) ?
-                              upstream_received(server.upstream) : db_stream_serial(db), db_stream_serial(db),
+            upstream_feedback(server.upstream, upstream_received(server.upstream) > replica_flushed(&server) ?
+                              upstream_received(server.upstream) : replica_flushed(&server), replica_flushed(&server),
                               db_stream_serial(db));
         pump_walsenders(&server);
         /* Synchronous replication: the replies the standbys' confirmations free. */

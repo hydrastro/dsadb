@@ -238,8 +238,6 @@ privileges and policies and ranks exactly.
 
 ### Server and replication
 
-- **A standby's own log (S13)**, so a synchronous standby can acknowledge a
-  commit once it holds the record rather than once it has applied it.
 - **The server on more than one core (S12).** One thread serves every
   connection today; it is fast for a single core, but it is one core.
 - **Finer LSNs.** An LSN is a commit's serial, so the changes of one

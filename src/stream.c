@@ -1325,12 +1325,13 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
 #define RETAINED_NAME "dsadb.slots"
 #define NO_SERIAL ((unsigned long)-1)
 
-static int retained_dir(db_t *db, char out[1100])
+/* A directory of archive files the store keeps beside its pages. */
+static int kept_dir(db_t *db, const char *name, char out[1100])
 {
     const char *store;
     store = db_live_path(db);
-    if (!store || strlen(store) + sizeof(RETAINED_NAME) + 1 > 1000) return 0;
-    sprintf(out, "%s/%s", store, RETAINED_NAME);
+    if (!store || strlen(store) + strlen(name) + 2 > 1000) return 0;
+    sprintf(out, "%.900s/%.90s", store, name);
     return 1;
 }
 
@@ -1364,14 +1365,14 @@ static void remove_retained_files(const char *path)
     (void)sync_directory(path);
 }
 
-/* A history that begins at the store's serial: its first file, empty,
- * names the next one. */
-static db_status_t begin_retained(db_t *db, struct db_archive *a)
+/* A history that begins after serial last: its first file, empty, names
+ * the next one. */
+static db_status_t begin_kept(db_t *db, struct db_archive *a, unsigned long last)
 {
     if (a->fd >= 0) (void)close(a->fd);
     a->fd = -1;
     remove_retained_files(a->path);
-    a->last = db->stream_serial;
+    a->last = last;
     if (!archive_start_file(db, a, a->last + 1)) return db_fail(db, DB_IO, 0, "cannot write the slots' history");
     archive_sync_file(a);
     return a->fd >= 0 ? DB_OK : db_fail(db, DB_IO, 0, "cannot sync the slots' history");
@@ -1387,30 +1388,39 @@ static void retained_free(db_t *db, struct db_archive *a)
     db_free(db, a);
 }
 
-/* The slots' history opened: made (create) to begin at the store's next
- * serial, or found beside the store and gone on with after its last whole
- * record (a torn one cut off). Files of another history, or that do not
- * read, begin again once the store is open (db_retention_settled). */
-db_status_t db_retention_open(db_t *db, int create)
+/* Archive files kept beside the store (name), opened: made (create) to
+ * begin after serial begin, or found and gone on with after their last
+ * whole record (a torn one cut off). Files of another history, or that do
+ * not read, leave *slot's last NO_SERIAL. what names them in errors. */
+static db_status_t kept_open(db_t *db, struct db_archive **slot, const char *name, const char *what, int create,
+                             unsigned long begin)
 {
-    struct db_archive **slot, *a;
+    struct db_archive *a;
     archive_files_t files;
-    char path[1100], identity[17];
+    char path[1100], identity[17], message[160];
     struct stat st;
     int lock;
-    slot = db_live_retained(db);
-    if (!slot) return create ? db_fail_state(db, "55000", DB_STATE, 0, "replication slots need a live database that "
-                                             "one process holds (--database)") : DB_OK;
     if (*slot) return DB_OK;
-    if (!retained_dir(db, path)) return db_fail(db, DB_RANGE, 0, "the store's path is too long for its slots' history");
+    if (!kept_dir(db, name, path)) {
+        sprintf(message, "the store's path is too long for its %s", what);
+        return db_fail(db, DB_RANGE, 0, message);
+    }
     if (stat(path, &st) != 0) {
         if (!create) return DB_OK;
-        if (mkdir(path, 0700) != 0 && errno != EEXIST)
-            return db_fail(db, DB_IO, 0, "cannot make the slots' history directory");
+        if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+            sprintf(message, "cannot make the %s directory", what);
+            return db_fail(db, DB_IO, 0, message);
+        }
         (void)sync_directory(db_live_path(db));
-    } else if (!S_ISDIR(st.st_mode)) return db_fail(db, DB_FORMAT, 0, "dsadb.slots is not a directory");
+    } else if (!S_ISDIR(st.st_mode)) {
+        sprintf(message, "%.60s is not a directory", name);
+        return db_fail(db, DB_FORMAT, 0, message);
+    }
     lock = lock_history(path);
-    if (lock < 0) return db_fail(db, lock == -2 ? DB_BUSY : DB_IO, 0, "cannot lock the slots' history");
+    if (lock < 0) {
+        sprintf(message, "cannot lock the %s", what);
+        return db_fail(db, lock == -2 ? DB_BUSY : DB_IO, 0, message);
+    }
     a = (struct db_archive *)db_alloc(db, sizeof(*a));
     if (!a) {
         (void)close(lock);
@@ -1426,7 +1436,8 @@ db_status_t db_retention_open(db_t *db, int create)
     a->keys = db_store_keys(db);
     if (list_archive(path, &files) != 0) {
         retained_free(db, a);
-        return db_fail(db, DB_IO, 0, "cannot read the slots' history");
+        sprintf(message, "cannot read the %s", what);
+        return db_fail(db, DB_IO, 0, message);
     }
     if (files.count) {
         unsigned long last, first;
@@ -1437,9 +1448,9 @@ db_status_t db_retention_open(db_t *db, int create)
         if (read_archive_file(path, first, identity, &last, &end, NULL, NULL, &stopped, a->keys, &format,
                               sealed_by) == 0 && !strcmp(identity, db_identity(db)) &&
             format == (a->keys ? ARCHIVE_OURS : ARCHIVE_PLAIN)) {
-            char name[40], full[1100];
-            archive_file_name(first, name);
-            sprintf(full, "%.1000s/%s", path, name);
+            char file[40], full[1100];
+            archive_file_name(first, file);
+            sprintf(full, "%.1000s/%s", path, file);
             a->fd = open(full, O_WRONLY | O_APPEND);
             if (a->fd >= 0 && ftruncate(a->fd, (off_t)end) != 0) {
                 (void)close(a->fd);
@@ -1454,9 +1465,25 @@ db_status_t db_retention_open(db_t *db, int create)
     }
     free(files.firsts);
     *slot = a;
-    db->stream_capture = 1;
-    if (create && a->last == NO_SERIAL) return begin_retained(db, a);
+    if (create && a->last == NO_SERIAL) return begin_kept(db, a, begin);
     return DB_OK;
+}
+
+/* The slots' history opened: made (create) to begin at the store's next
+ * serial, or found beside the store and gone on with after its last whole
+ * record (a torn one cut off). Files of another history, or that do not
+ * read, begin again once the store is open (db_retention_settled). */
+db_status_t db_retention_open(db_t *db, int create)
+{
+    struct db_archive **slot;
+    db_status_t status;
+    slot = db_live_retained(db);
+    if (!slot) return create ? db_fail_state(db, "55000", DB_STATE, 0, "replication slots need a live database that "
+                                             "one process holds (--database)") : DB_OK;
+    if (*slot) return DB_OK;
+    status = kept_open(db, slot, RETAINED_NAME, "slots' history", create, db->stream_serial);
+    if (*slot) db->stream_capture = 1;
+    return status;
 }
 
 /* Opening the store: the segments its replay reads that the history
@@ -1491,7 +1518,7 @@ db_status_t db_retention_settled(db_t *db)
     struct db_archive *a;
     a = retained_of(db);
     if (!a) return DB_OK;
-    if (a->last == NO_SERIAL || a->last > db->stream_serial) return begin_retained(db, a);
+    if (a->last == NO_SERIAL || a->last > db->stream_serial) return begin_kept(db, a, db->stream_serial);
     archive_sync_file(a);
     return DB_OK;
 }
@@ -1577,6 +1604,149 @@ int db_slot_history_first(db_t *db, unsigned long *first)
     *first = files.firsts[0];
     free(files.firsts);
     return 1;
+}
+
+/* ---- a standby's own log ---------------------------------------------------- */
+
+/* A replica's records from its primary are kept in dsadb.received as they
+ * arrive, and synced once per round (db_received_sync). The standby then
+ * confirms a record as flushed once it holds it, before it applies it,
+ * as PostgreSQL's walreceiver writes WAL before its replay: a synchronous
+ * primary's commits need not wait for the standby's queries to let the
+ * changes in. Opening the store again finds what was received and not yet
+ * applied (db_received_read); applied files go (db_received_prune); a
+ * promotion removes the log once all of it is applied. */
+
+#define RECEIVED_NAME "dsadb.received"
+
+static struct db_archive *received_of(db_t *db)
+{
+    struct db_archive **slot;
+    slot = db_live_received(db);
+    return slot ? *slot : NULL;
+}
+
+db_status_t db_received_open(db_t *db, int create)
+{
+    struct db_archive **slot, *a;
+    archive_files_t files;
+    db_status_t status;
+    if (!db) return DB_ERROR;
+    slot = db_live_received(db);
+    if (!slot) return DB_OK;
+    if (*slot) return DB_OK;
+    status = kept_open(db, slot, RECEIVED_NAME, "standby's log", create, db->stream_serial);
+    if (status != DB_OK || !*slot) return status;
+    a = *slot;
+    /* Its records must follow the store's on: a log of another history,
+     * behind the store, or with a gap after it begins again. */
+    if (a->last == NO_SERIAL || a->last < db->stream_serial) return begin_kept(db, a, db->stream_serial);
+    if (list_archive(a->path, &files) != 0) return db_fail(db, DB_IO, 0, "cannot read the standby's log");
+    if (!files.count || files.firsts[0] > db->stream_serial + 1) {
+        free(files.firsts);
+        return begin_kept(db, a, db->stream_serial);
+    }
+    free(files.firsts);
+    return DB_OK;
+}
+
+db_status_t db_received_append(db_t *db, const db_stream_record_t *record)
+{
+    struct db_archive *a;
+    pending_t p;
+    unsigned long failed;
+    a = received_of(db);
+    if (!a) return DB_OK;
+    memset(&p, 0, sizeof(p));
+    p.kind = record->kind;
+    p.serial = record->serial;
+    p.seconds = record->seconds;
+    p.micros = record->micros;
+    p.bytes = (unsigned char *)record->bytes;
+    p.size = record->bytes ? record->size : 0;
+    failed = a->failed;
+    archive_append(db, a, &p);
+    return a->failed == failed ? DB_OK : db_fail(db, DB_IO, 0, "cannot write the standby's log");
+}
+
+db_status_t db_received_sync(db_t *db)
+{
+    struct db_archive *a;
+    unsigned long failed;
+    a = received_of(db);
+    if (!a || a->fd < 0) return DB_OK;
+    failed = a->failed;
+    archive_sync_file(a);
+    return a->failed == failed ? DB_OK : db_fail(db, DB_IO, 0, "cannot sync the standby's log");
+}
+
+/* The log begun again after serial after (what follows it went to
+ * another history): the caller appends what it keeps again. */
+db_status_t db_received_restart(db_t *db, unsigned long after)
+{
+    struct db_archive *a;
+    a = received_of(db);
+    return a ? begin_kept(db, a, after) : DB_OK;
+}
+
+unsigned long db_received_last(db_t *db)
+{
+    struct db_archive *a;
+    a = received_of(db);
+    return a && a->last != NO_SERIAL ? a->last : 0;
+}
+
+int db_receiving(db_t *db)
+{
+    return received_of(db) != NULL;
+}
+
+db_status_t db_received_read(db_t *db, unsigned long from, int (*fn)(void *user, const db_stream_record_t *record),
+                             void *user, unsigned long *next)
+{
+    struct db_archive *a;
+    int stopped;
+    if (!db || !next) return DB_ERROR;
+    *next = from;
+    a = received_of(db);
+    if (!a) return DB_OK;
+    return read_history_dir(db, a->path, NULL, from, NO_SERIAL, fn, user, next, &stopped, NULL, 0);
+}
+
+void db_received_prune(db_t *db, unsigned long applied)
+{
+    struct db_archive *a;
+    archive_files_t files;
+    size_t i;
+    char name[40], full[1100];
+    a = received_of(db);
+    if (!a || list_archive(a->path, &files) != 0) return;
+    for (i = 0; i + 1 < files.count; i++) {
+        if (files.firsts[i + 1] > applied + 1 || files.firsts[i] == a->first) break;
+        archive_file_name(files.firsts[i], name);
+        sprintf(full, "%.1000s/%s", a->path, name);
+        (void)unlink(full);
+    }
+    free(files.firsts);
+}
+
+void db_received_close(db_t *db, int remove)
+{
+    struct db_archive **slot;
+    char path[1100];
+    slot = db ? db_live_received(db) : NULL;
+    if (!slot || !*slot) return;
+    strcpy(path, (*slot)->path);
+    retained_free(db, *slot);
+    *slot = NULL;
+    if (remove) {
+        char lock[1100];
+        remove_retained_files(path);
+        sprintf(lock, "%.1000s/.lock", path);
+        (void)unlink(lock);
+        (void)rmdir(path);
+        (void)sync_directory(db_live_path(db));
+    }
 }
 
 /* ---- base backups ------------------------------------------------------------ */

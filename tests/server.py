@@ -1543,8 +1543,8 @@ def replication_extras(psycopg, program, root):
         r1 = psycopg.connect(owner_dsn(s1), autocommit=True)
         wait_for(lambda: a.execute("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'").fetchone()[0],
                  "s1 streaming")
-        # on: the standby applied it when the commit returns.
-        a.execute("SET synchronous_commit = on")
+        # remote_apply: the standby applied it when the commit returns.
+        a.execute("SET synchronous_commit = remote_apply")
         for i in range(2, 22):
             a.execute("INSERT INTO t VALUES (%d, 'sync')" % i)
             check(r1.execute("SELECT count(*) FROM t WHERE id = %d" % i).fetchone(), (1,), ("read your write", i))
@@ -1565,20 +1565,24 @@ def replication_extras(psycopg, program, root):
         a.execute("INSERT INTO t VALUES (30, 'both')")
         check((r1.execute("SELECT count(*) FROM t WHERE id = 30").fetchone(),
                r2.execute("SELECT count(*) FROM t WHERE id = 30").fetchone()), ((1,), (1,)), "both applied it")
-        # remote_write: received is enough; on waits for the applying.
+        # remote_write: received is enough; on: held in the standby's own
+        # log, which its transaction does not hold back; remote_apply
+        # waits for the applying.
         a.execute("ALTER SYSTEM SET synchronous_standby_names = 's1'")
         r1.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         r1.execute("SELECT count(*) FROM t")
         a.execute("SET synchronous_commit = remote_write")
         a.execute("INSERT INTO t VALUES (31, 'received')")
-        b.execute("SET synchronous_commit = on")
+        a.execute("SET synchronous_commit = on")
+        a.execute("INSERT INTO t VALUES (34, 'flushed')")
+        b.execute("SET synchronous_commit = remote_apply")
         thread, done = in_background(b, "INSERT INTO t VALUES (32, 'applied')")
         time.sleep(0.4)
-        check(done, [], "on waits while the standby's transaction holds its applying")
+        check(done, [], "remote_apply waits while the standby's transaction holds its applying")
         r1.execute("COMMIT")
         thread.join(20)
-        check(done, ["ok"], "on: released once applied")
-        check(r1.execute("SELECT count(*) FROM t WHERE id IN (31, 32)").fetchone(), (2,), "both applied")
+        check(done, ["ok"], "remote_apply: released once applied")
+        check(r1.execute("SELECT count(*) FROM t WHERE id IN (31, 32, 34)").fetchone(), (3,), "all applied")
         # A synchronous standby that stops answering holds commits until the list changes.
         s2.process.send_signal(signal.SIGSTOP)
         frozen.append(s2)
