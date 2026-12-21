@@ -36,8 +36,9 @@ def main(folder):
         COMMIT;""")
     run(*copies, sql="CREATE TABLE failed AS SELECT 1/(id-2) AS x FROM amounts", error="RANGE")
     for mode in [(), ("--paged",)]:
+        # VALUES' column is an unconstrained NUMERIC: each value keeps its scale.
         assert run(*copies, *mode, sql="TABLE amounts ORDER BY id").stdout.splitlines() == [
-            "id\tcost", "1\t1.200", "2\t3.345"]
+            "id\tcost", "1\t1.2", "2\t3.345"]
         assert run(*copies, *mode, sql="TABLE template").stdout == "id\tcost\n"
         run(*copies, *mode, sql="TABLE failed", error="NOT_FOUND")
     run(*copies, sql="CHECKPOINT")
