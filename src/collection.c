@@ -535,6 +535,11 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         if (!integral(b)) return db_fail(s->db, DB_TYPE, ins->offset, "TRIM_ARRAY removes an integer number of elements");
         *out = a;
         return DB_OK;
+    case OP_VECTOR_ARRAY:
+        if (known(a) && a != DB_TEXT && !db_is_array(a))
+            return db_fail(s->db, DB_TYPE, ins->offset, "an array or a catalog vector is required");
+        *out = known(a) && a != DB_TEXT ? a : DB_ARRAY + DB_INTEGER;
+        return DB_OK;
     case OP_STRING_TO_ARRAY:
         for (i = 0; i < ins->index; i++)
             if (known((int)args[i].u.basic.integer) && (int)args[i].u.basic.integer != DB_TEXT)
@@ -903,6 +908,50 @@ static db_status_t string_to_array(db_stmt_t *s, const db_instruction_t *ins, co
     return status;
 }
 
+/* A catalog vector's text ("2 1", int2vector's and oidvector's form) as an
+ * INTEGER ARRAY; an array as it is. */
+static db_status_t vector_array(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                db_value_t *out)
+{
+    const char *t;
+    size_t size, i, count, digits;
+    unsigned long v;
+    db_value_t *parts;
+    db_status_t status;
+    int negative;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (args[0].type != DB_TEXT) {
+        /* Borrowed, as an element is: the statement keeps its bytes. */
+        *out = args[0];
+        return DB_OK;
+    }
+    t = args[0].u.basic.text.data;
+    size = args[0].u.basic.text.size;
+    parts = (db_value_t *)db_alloc(s->db, (size / 2 + 2) * sizeof(*parts));
+    if (!parts) return db_alloc_error(s->db);
+    count = 0;
+    for (i = 0; i < size;) {
+        while (i < size && t[i] == ' ') i++;
+        if (i == size) break;
+        negative = t[i] == '-';
+        if (negative) i++;
+        for (v = 0, digits = 0; i < size && t[i] >= '0' && t[i] <= '9' && v <= 214748364UL; i++, digits++)
+            v = v * 10 + (unsigned long)(t[i] - '0');
+        if (!digits || v > 2147483647UL || (i < size && t[i] != ' ')) {
+            db_free(s->db, parts);
+            return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for a catalog vector");
+        }
+        db_value_clear(&parts[count]);
+        parts[count].type = DB_INTEGER;
+        parts[count].u.basic.integer = negative ? -(long)v : (long)v;
+        count++;
+    }
+    status = db_collection_pack(s->db, s, DB_ARRAY + DB_INTEGER, parts, count, out);
+    db_free(s->db, parts);
+    if (status != DB_OK) s->db->error.offset = ins->offset;
+    return status;
+}
+
 /* ARRAY_TO_STRING (array, separator [, null text]): the elements as text
  * between separators; NULL elements are left out, or the null text. */
 static db_status_t array_to_string(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
@@ -1018,6 +1067,7 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     db_value_clear(out);
     type = ins->result_type;
     if (ins->op == OP_STRING_TO_ARRAY) return string_to_array(s, ins, args, out);
+    if (ins->op == OP_VECTOR_ARRAY) return vector_array(s, ins, args, out);
     if (ins->op == OP_ARRAY_TO_STRING) return array_to_string(s, ins, args, out);
     if (ins->op == OP_ARRAY_POSITION) return array_position(s, ins, args, out);
     if (ins->op == OP_ARRAY_REMOVE || ins->op == OP_ARRAY_REPLACE) return array_remove(s, ins, args, out);

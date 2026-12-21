@@ -294,6 +294,16 @@ list repeat each row of the FROM items once for each of their values, as
 a LATERAL FROM item does. One per select list, as a whole item, outside
 grouped and windowed queries.
 
+PostgreSQL's `information_schema._pg_expandarray(a)`, which the JDBC
+driver's `getPrimaryKeys`, `getIndexInfo` and `getBestRowIdentifier` use,
+gives each element of an array and its place: `(f(a)).x` and `(f(a)).n`
+read them, and `f(a) AS k` is the record that a query around it reads as
+`(q.k).x` and `(q.k).n` (an array `ARRAY[x, n]` here, so for an array of
+numbers, as the catalog's are). Its calls in one select list name the same
+array and run in step, as in PostgreSQL. The catalog's `int2vector` and
+`oidvector` columns (`indkey`, `indoption`, `proargtypes`, ...) are text
+as PostgreSQL prints them, `2 1`, and expand as the integers they list.
+
 ## UPDATE ... FROM and DELETE ... USING
 
 ```sql

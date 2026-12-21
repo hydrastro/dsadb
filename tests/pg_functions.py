@@ -9,7 +9,10 @@ jsonb's, so an object's keys are sorted and unique and its text is
 jsonb's, not json's); ARRAY_AGG
 (DISTINCT v); num_nulls and num_nonnulls; isfinite; scale, min_scale and
 trim_scale; pg_typeof's names; format() and its errors; quote_ident,
-quote_literal and quote_nullable; ARRAY[1, '2'].
+quote_literal and quote_nullable; ARRAY[1, '2']. Then
+information_schema._pg_expandarray: its forms, its errors and the
+metadata queries the JDBC driver sends (getPrimaryKeys, getIndexInfo's
+columns and getBestRowIdentifier) over a table's keys and indexes.
 
 Usage: pg_functions.py DSADB_CLI
 """
@@ -108,7 +111,64 @@ ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"),
           ("SELECT array_agg(DISTINCT x) OVER () FROM fa", "0A000"),
           ("SELECT format('%0$s', 1)", "22023"), ("SELECT format('%I', NULL)", "22004"),
           ("SELECT format('%*2$s|%s', 'ab', 5)", "22023")]
+EXPAND_SETUP = SETUP + ("CREATE TABLE ea (b INT, a INT, c TEXT, PRIMARY KEY (a, b));\n"
+                        "CREATE INDEX ea_c ON ea (c, b);\n")
+JDBC_FROM = ("FROM pg_catalog.pg_class ct   JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid)   "
+             "JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid)   ")
+EXPAND_CASES = [
+    ("SELECT (information_schema._pg_expandarray(ARRAY[10, 20])).x, "
+     "(information_schema._pg_expandarray(ARRAY[10, 20])).n", "x\tn", ["10\t1", "20\t2"]),
+    ("SELECT _pg_expandarray(ARRAY[10, 20]) AS k", "k", ["ARRAY[10, 1]", "ARRAY[20, 2]"]),
+    ("SELECT (q.k).x, (q.k).n FROM (SELECT information_schema._pg_expandarray(ARRAY[5, 6]) AS k) q",
+     "x\tn", ["5\t1", "6\t2"]),
+    # The expansion's columns stand apart from the query's own x.
+    ("SELECT s, (information_schema._pg_expandarray(ARRAY['a', 'b'])).x FROM fa WHERE x = 2",
+     "s\tx", ["q\ta", "q\tb"]),
+    ("SELECT dsadb_vector_array('2 1'), dsadb_vector_array(''), dsadb_vector_array(NULL)",
+     "dsadb_vector_array\tdsadb_vector_array\tdsadb_vector_array", ["ARRAY[2, 1]\tARRAY[]\tNULL"]),
+    # Text that names the function is text.
+    ("SELECT 'information_schema._pg_expandarray(i.indkey) AS k' AS s", "s",
+     ["information_schema._pg_expandarray(i.indkey) AS k"]),
+    # getPrimaryKeys.
+    ("SELECT result.TABLE_CAT, result.TABLE_SCHEM, result.TABLE_NAME, result.COLUMN_NAME, result.KEY_SEQ, "
+     "result.PK_NAME FROM (SELECT NULL AS TABLE_CAT, n.nspname AS TABLE_SCHEM,   ct.relname AS TABLE_NAME, "
+     "a.attname AS COLUMN_NAME,   (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, "
+     "ci.relname AS PK_NAME,   information_schema._pg_expandarray(i.indkey) AS KEYS, a.attnum AS A_ATTNUM " +
+     JDBC_FROM + "JOIN pg_catalog.pg_index i ON ( a.attrelid = i.indrelid)   "
+     "JOIN pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) WHERE true  AND ct.relname = E'ea' AND "
+     "i.indisprimary  ) result where  result.A_ATTNUM = (result.KEYS).x  ORDER BY result.table_name, "
+     "result.pk_name, result.key_seq",
+     "table_cat\ttable_schem\ttable_name\tcolumn_name\tkey_seq\tpk_name",
+     ["NULL\tpublic\tea\ta\t1\tpk_ea", "NULL\tpublic\tea\tb\t2\tpk_ea"]),
+    # getIndexInfo's columns.
+    ("SELECT tmp.INDEX_NAME, tmp.ORDINAL_POSITION, trim(both '\"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, "
+     "tmp.ORDINAL_POSITION, false)) AS COLUMN_NAME FROM (SELECT NOT i.indisunique AS NON_UNIQUE, "
+     "ci.relname AS INDEX_NAME, (information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION, "
+     "ci.oid AS CI_OID FROM pg_catalog.pg_class ct   JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid)"
+     "   JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid)   JOIN pg_catalog.pg_class ci ON "
+     "(ci.oid = i.indexrelid) WHERE true  AND ct.relname = E'ea') AS tmp ORDER BY NON_UNIQUE, INDEX_NAME, "
+     "ORDINAL_POSITION", "index_name\tordinal_position\tcolumn_name",
+     ["pk_ea\t1\ta", "pk_ea\t2\tb", "ea_c\t1\tc", "ea_c\t2\tb"]),
+    # getBestRowIdentifier.
+    ("SELECT a.attname " + JDBC_FROM + "JOIN (SELECT i.indexrelid, i.indrelid, i.indisprimary,              "
+     "information_schema._pg_expandarray(i.indkey) AS keys         FROM pg_catalog.pg_index i) i     "
+     "ON (a.attnum = (i.keys).x AND a.attrelid = i.indrelid) WHERE true  AND ct.relname = E'ea' AND "
+     "i.indisprimary  ORDER BY a.attnum", "attname", ["b", "a"]),
+]
+EXPAND_ERRORS = [("SELECT _pg_expandarray(ARRAY[1]), _pg_expandarray(ARRAY[2])", "0A000"),
+                 ("SELECT dsadb_vector_array('2 x')", "22P02"), ("SELECT dsadb_vector_array(1)", "42804"),
+                 ("SELECT 1, (_pg_expandarray(ARRAY[1])).n + 1", "0A000")]
 checks = 0
+for sql, header, rows in EXPAND_CASES:
+    run = subprocess.run([CLI], input=EXPAND_SETUP + sql + ";\n", capture_output=True, text=True)
+    assert run.returncode == 0, (sql, run.stderr)
+    got = run.stdout.splitlines()[5:]
+    assert got == [header] + rows, (sql, got, [header] + rows)
+    checks += 1
+for sql, state in EXPAND_ERRORS:
+    run = subprocess.run([CLI], input=SETUP + sql + ";\n", capture_output=True, text=True)
+    assert (" %s " % state) in run.stdout + run.stderr, (sql, run.stdout, run.stderr)
+    checks += 1
 for sql, header, rows in CASES:
     run = subprocess.run([CLI], input=SETUP + sql + ";\n", capture_output=True, text=True)
     assert run.returncode == 0, (sql, run.stderr)

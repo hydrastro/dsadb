@@ -3541,6 +3541,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "sinh", OP_SINH, 1, 1 }, { "cosh", OP_COSH, 1, 1 }, { "tanh", OP_TANH, 1, 1 },
         { "degrees", OP_DEGREES, 1, 1 }, { "radians", OP_RADIANS, 1, 1 },
         { "cardinality", OP_CARDINALITY, 1, 1 }, { "trim_array", OP_TRIM_ARRAY, 2, 2 },
+        { "dsadb_vector_array", OP_VECTOR_ARRAY, 1, 1 },
         { "array_max_cardinality", OP_MAX_CARDINALITY, 1, 1 }, { "max_cardinality", OP_MAX_CARDINALITY, 1, 1 },
         { "set", OP_MULTISET_SET, 1, 1 }, { "element", OP_MULTISET_ELEMENT, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
@@ -5461,6 +5462,23 @@ static db_expr_t *period_predicate(parser_t *p, db_expr_t *left)
 
 static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum);
 
+/* At the "." of (record).x or (record).n: after a ")", the field's name,
+ * then neither "(" nor "." (expand_projection's record). */
+static int record_field(const parser_t *p)
+{
+    parser_t look;
+    size_t i;
+    for (i = p->start; i > 0 && (p->sql[i - 1] == ' ' || p->sql[i - 1] == '\t' || p->sql[i - 1] == '\n' ||
+                                 p->sql[i - 1] == '\r'); i--) {}
+    if (!i || p->sql[i - 1] != ')') return 0;
+    look = *p;
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_NAME || look.quoted || !(keyword(&look, "x") || keyword(&look, "n")))
+        return 0;
+    advance(&look);
+    return look.status == DB_OK && look.token != TK_LPAREN && look.token != TK_DOT;
+}
+
 static db_expr_t *expression(parser_t *p, int minimum)
 {
     return expression_with(p, NULL, minimum);
@@ -5503,6 +5521,24 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         }
         if (minimum <= 40 && !negative && period_predicate_follows(p, left)) {
             left = period_predicate(p, left);
+            continue;
+        }
+        if (!negative && p->token == TK_DOT && record_field(p)) {
+            /* (record).x and (record).n: the fields of the record
+             * _pg_expandarray returns, ARRAY[x, n] here (expand_projection). */
+            db_expr_t *at;
+            offset = p->start;
+            advance(p);
+            parent = node(p, OP_ELEMENT_AT, offset);
+            at = node(p, OP_LITERAL, offset);
+            if (!parent || !at) break;
+            at->value.type = DB_INTEGER;
+            at->value.u.basic.integer = keyword(p, "x") ? 1 : 2;
+            advance(p);
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            add_arg(parent, &tail, at);
+            left = parent;
             continue;
         }
         if (!negative && p->token == TK_LBRACKET) {
@@ -18131,9 +18167,9 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
  * becomes a LATERAL FROM item ("dsadb srf", one column v) that the item
  * reads, so each row of the other items repeats for each of its rows. */
 typedef struct srf_item {
-    size_t start, end;             /* The call's text. */
+    size_t start, end;             /* The call's text (9: its argument's). */
     int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's,
-                                    * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES. */
+                                    * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES, 9 _pg_expandarray. */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
 
@@ -18147,6 +18183,117 @@ static int srf_name(const parser_t *p)
            keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 : 0;
 }
 
+/* Whether look, after a set-returning call, ends its select item: an
+ * alias, the next item or the end of the list follows. */
+static int srf_alone(const parser_t *look)
+{
+    return look->token == TK_COMMA || look->token == TK_END || look->token == TK_SEMI || look->token == TK_RPAREN ||
+           keyword(look, "as") || keyword(look, "from") || keyword(look, "where") || keyword(look, "order") ||
+           keyword(look, "limit") || keyword(look, "union") || keyword(look, "intersect") ||
+           keyword(look, "except") || keyword(look, "fetch") || keyword(look, "offset") ||
+           (look->token == TK_NAME && bare_alias(look));
+}
+
+/* [information_schema.]_pg_expandarray at p: 1 with call at its "(". */
+static int expandarray_at(const parser_t *p, parser_t *call)
+{
+    parser_t look;
+    if (p->token != TK_NAME || p->quoted) return 0;
+    look = *p;
+    if (keyword(&look, "information_schema")) {
+        advance(&look);
+        if (look.status != DB_OK || look.token != TK_DOT) return 0;
+        advance(&look);
+    }
+    if (look.status != DB_OK || look.token != TK_NAME || look.quoted || !keyword(&look, "_pg_expandarray")) return 0;
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_LPAREN) return 0;
+    *call = look;
+    return 1;
+}
+
+/* PostgreSQL's information_schema._pg_expandarray(a): the set of (x, n),
+ * each element of the array a and its place, which pgjdbc's metadata
+ * queries read in a select list as (f(a)).n or (f(a)).x and as f(a)
+ * [AS k], whose record is ARRAY[x, n] here, read back as (k).x and (k).n
+ * (record_field). Its calls in one list name one array and share one
+ * expansion, as PostgreSQL runs them in step: UNNEST(a) WITH ORDINALITY
+ * joined to the FROM (srf_from). An int2vector or oidvector of the
+ * catalog, text here, expands as the integers it lists. 1 when the item
+ * at p is one, 0 when it is not, -1 on an error. */
+static int expand_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
+{
+    parser_t look, call;
+    size_t start, open, close, depth;
+    int field, parameters;
+    db_expr_t *x, *n, *tail;
+    start = p->start;
+    field = p->token == TK_LPAREN;
+    look = *p;
+    if (field) advance(&look);
+    if (look.status != DB_OK || !expandarray_at(&look, &call)) return 0;
+    look = call;
+    open = close = call.end;
+    depth = 0;
+    parameters = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && !--depth) close = look.start;
+        else if (look.token == TK_PARAMETER) parameters = 1;
+        else if (look.token == TK_END) return 0;
+        advance(&look);
+    } while (look.status == DB_OK && depth);
+    if (look.status != DB_OK) return 0;
+    if (field) {
+        if (look.token != TK_RPAREN) return 0;
+        advance(&look);
+        if (look.status != DB_OK || look.token != TK_DOT) return 0;
+        advance(&look);
+        if (look.status != DB_OK || look.token != TK_NAME || look.quoted ||
+            !(keyword(&look, "x") || keyword(&look, "n")))
+            return 0;
+        field = keyword(&look, "x") ? 'x' : 'n';
+        advance(&look);
+        if (look.status != DB_OK) return 0;
+    }
+    if (!srf_alone(&look)) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
+                                  "a set-returning function is a whole item of the select list");
+        return -1;
+    }
+    if (srf->kind && (srf->kind != 9 || srf->end - srf->start != close - open ||
+                      memcmp(p->sql + srf->start, p->sql + open, close - open))) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
+                                  "one set-returning function per select list");
+        return -1;
+    }
+    srf->start = open;
+    srf->end = close;
+    srf->kind = 9;
+    srf->parameters = srf->parameters || parameters;
+    *p = look;
+    x = node(p, OP_COLUMN, start);
+    n = node(p, OP_COLUMN, start);
+    if (!x || !n) return -1;
+    /* Named apart from the query's columns, which keep theirs. */
+    x->qualifier = n->qualifier = "dsadb srf";
+    x->name = "dsadb x";
+    n->name = "dsadb n";
+    if (field) projection->expr = field == 'x' ? x : n;
+    else {
+        projection->expr = node(p, OP_ARRAY, start);
+        if (!projection->expr) return -1;
+        tail = NULL;
+        add_arg(projection->expr, &tail, x);
+        add_arg(projection->expr, &tail, n);
+    }
+    if (take_keyword(p, "as") || bare_alias(p)) {
+        projection->name = identifier(p);
+        projection->named = 1;
+    } else projection->name = field == 'x' ? "x" : field == 'n' ? "n" : "_pg_expandarray";
+    return p->status == DB_OK ? 1 : -1;
+}
+
 /* The item at p, when it is a set-returning call alone: 1 with its
  * projection reading the lateral item, 0 when it is not, -1 on an error. */
 static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
@@ -18154,6 +18301,8 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
     parser_t look;
     size_t depth, start, name_end, i;
     int kind, parameters;
+    kind = expand_projection(p, srf, projection);
+    if (kind) return kind;
     kind = srf_name(p);
     if (!kind || !followed_by(p, TK_LPAREN, NULL)) return 0;
     look = *p;
@@ -18170,12 +18319,7 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
         advance(&look);
     } while (look.status == DB_OK && depth);
     if (look.status != DB_OK) return 0;
-    /* Alone: an alias, the next item or the end of the list follows. */
-    if (!(look.token == TK_COMMA || look.token == TK_END || look.token == TK_SEMI || look.token == TK_RPAREN ||
-          keyword(&look, "as") || keyword(&look, "from") || keyword(&look, "where") || keyword(&look, "order") ||
-          keyword(&look, "limit") || keyword(&look, "union") || keyword(&look, "intersect") ||
-          keyword(&look, "except") || keyword(&look, "fetch") || keyword(&look, "offset") ||
-          (look.token == TK_NAME && bare_alias(&look)))) {
+    if (!srf_alone(&look)) {
         p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
                                   "a set-returning function is a whole item of the select list");
         return -1;
@@ -18279,8 +18423,12 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
         text_put(&b, " FROM GENERATE_SERIES(1, DSADB_REGEXP_MATCHES");
         text_add(&b, p->sql + open, srf->end - open);
         text_put(&b, ") AS \"dsadb m\"(n))");
+    } else if (srf->kind == 9) {
+        text_put(&b, "UNNEST(DSADB_VECTOR_ARRAY(");
+        text_add(&b, p->sql + srf->start, srf->end - srf->start);
+        text_put(&b, ")) WITH ORDINALITY");
     } else text_add(&b, p->sql + srf->start, srf->end - srf->start);
-    text_put(&b, " AS \"dsadb srf\"(v)");
+    text_put(&b, srf->kind == 9 ? " AS \"dsadb srf\"(\"dsadb x\", \"dsadb n\")" : " AS \"dsadb srf\"(v)");
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
     q = *p;
     q.sql = db_arena_copy(p->stmt, b.data, b.size);
@@ -18429,6 +18577,12 @@ static int name_figure(const parser_t *p, const name_token_t *t, int lo, int hi,
             return name_figure(p, t, from, i, out, room);
         }
         return name_figure(p, t, lo + 1, hi - 1, out, room);
+    }
+    /* (record).field: as the field. */
+    if (t[lo].kind == TK_LPAREN && hi - lo >= 4 && t[hi - 1].kind == TK_NAME && t[hi - 2].kind == TK_DOT &&
+        name_group_end(t, lo, hi) == hi - 2) {
+        name_copy(p, &t[hi - 1], out, room);
+        return 2;
     }
     /* An operator at the top: no name; the last :: casts the rest. */
     for (i = lo, depth = 0, cast = -1; i < hi; i++) {
