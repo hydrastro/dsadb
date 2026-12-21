@@ -101,9 +101,13 @@ one of the table's own conditions on its first column (an equality, an
 that condition keeps. A joined table weighs a scan for each row before
 it, a probe of each key or index on a join key, and a hash table built
 once; these compare by their totals over the rows the tables before it
-are estimated to give. The reasons are `costs more`; `cheaper by this
-estimate, not chosen by the planner's rules` (the access paths are still
-chosen by rules, so this names where the two disagree); `a hash index
+are estimated to give. With the table's statistics (ANALYZE, or the
+planner's own), the prices decide between a scan and an index for an
+equality on the index's columns: past `cost_probe + kept * cost_row` over
+`rows * cost_row`, the table is scanned. The reasons are `costs more`;
+`cheaper by this estimate, not chosen by the planner's rules` (the other
+access paths are still chosen by rules, so this names where the two
+disagree); `a hash index
 answers only equality` or `a unique key answers only equality` for a
 range; and `no condition on its first column` (or `no join key`) for an
 index beside other conditions.

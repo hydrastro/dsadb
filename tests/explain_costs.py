@@ -159,6 +159,23 @@ def main():
     alt = {(e, n): (c, r) for e, n, c, u, r in rejected(m[1])}
     check(m[1].group(2) == "primary key" and ("hash join", None) in alt and ("row scan", None) in alt,
           ("a join's paths", m[1].group(0)))
+    # With statistics the prices decide between a scan and an index: an
+    # equality on an indexed column probes it, until cost_probe prices the
+    # probe above reading every row. (A statement prepared before keeps its
+    # plan, as PostgreSQL's cached plans do: each text here is new.)
+    db.execute("CREATE TABLE c (id INTEGER PRIMARY KEY, category INTEGER, v INTEGER)")
+    db.execute("INSERT INTO c SELECT value, value % 100, value FROM generate_series(1, 6000)")
+    db.execute("CREATE INDEX c_cat ON c (category)")
+    db.execute("ANALYZE c")
+    for n, (probe, want) in enumerate((("6400", "INDEX c_cat"), ("10000000", "SCAN TABLE"),
+                                      ("6400", "INDEX c_cat"))):
+        db.execute("SET cost_probe = " + probe)
+        for q in ("SELECT count(*) FROM c WHERE category = 1", "SELECT * FROM c WHERE category = 2"):
+            plan = db.execute("EXPLAIN %s -- %d" % (q, n))[0][0]
+            check(want in plan, ("cost_probe %s decides" % probe, q, plan))
+        check(db.execute("SELECT count(*) FROM c WHERE category = 1 -- %d" % n) == [(60,)],
+              ("the rows either way", probe))
+    db.execute("RESET cost_probe")
     db.close()
     print("explain costs: %d checks passed" % CHECKS[0])
 

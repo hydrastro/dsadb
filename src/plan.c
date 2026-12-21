@@ -3511,8 +3511,33 @@ static int covered(db_expr_t **values, const size_t *columns, size_t count)
     return 1;
 }
 
+/* Whether, by the table's statistics, reading every row costs less than
+ * probing the index for the rows its equalities keep: cost_probe and
+ * cost_row (engine.c) price them, as EXPLAIN's COSTS does, the rows kept
+ * those of each column's share of its distinct values. Without
+ * statistics, the index. */
+static int scan_cheaper(const db_stmt_t *s, const db_index_t *ix, size_t columns)
+{
+    const db_table_stats_t *stats;
+    const db_column_stats_t *c;
+    double rows, kept;
+    size_t j;
+    stats = s->table->stats;
+    if (!stats || !stats->columns) return 0;
+    rows = (double)ds_vec_size((ds_vec_t *)&s->table->rows) - (double)s->table->holes;
+    if (rows <= 0) return 0;
+    kept = rows;
+    for (j = 0; j < columns && j < ix->count; j++) {
+        c = &stats->columns[ix->columns[j]];
+        if (c->distinct <= 0) return 0;
+        kept *= (1.0 - c->null_frac) / (c->distinct < 1.0 ? 1.0 : c->distinct);
+    }
+    return db_cost_probe(s->db) + kept * db_cost_row(s->db) > rows * db_cost_row(s->db);
+}
+
 /* Without a primary-key path, equalities that cover a UNIQUE key or a
- * secondary index read candidates from it. The whole WHERE still runs. */
+ * secondary index read candidates from it, unless the statistics price a
+ * scan below it (scan_cheaper). The whole WHERE still runs. */
 static db_status_t plan_index(db_stmt_t *s)
 {
     db_expr_t *values[DB_MAX_COLUMNS];
@@ -3541,6 +3566,8 @@ static db_status_t plan_index(db_stmt_t *s)
             (!s->index_probe || ix->count > s->index_probe->count))
             s->index_probe = ix;
     }
+    if (!s->unique_probe && s->index_probe && scan_cheaper(s, s->index_probe, s->index_probe->count))
+        s->index_probe = NULL;
     if (!s->unique_probe && !s->index_probe) return DB_OK;
     columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
     count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
@@ -4651,6 +4678,9 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
         lower_open = upper_open = 0;
         column_bounds(s, s->where, ix->columns[0], key, &lower, &lower_open, &upper, &upper_open);
         if (!lower && !upper) continue;
+        /* A point (an equality on the first column) the statistics price
+         * above a scan (scan_cheaper): a scan. */
+        if (lower && lower == upper && scan_cheaper(s, ix, 1)) continue;
         if (s->range_index && (!lower || !upper || (s->range_lower && s->range_upper))) continue;
         s->range_index = ix;
         s->range_lower = lower;
