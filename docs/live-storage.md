@@ -211,7 +211,14 @@ child reads it). A server compacts in the background except while a base
 backup copies its pages ([the
 server](server.md#replication-hot-standbys-and-point-in-time-recovery)).
 The child shares the database's memory with the writer: what the writer
-changes while the child runs, the kernel copies.
+changes while the child runs, the kernel copies. In a server with I/O or
+engine threads the fork takes them along: the child uses the database's
+memory and files only, never the server's queues, and the server holds
+its own locks across the fork (`pthread_atfork`), so none is held in the
+child. What it needs whole of what the threads share is the C library's
+allocator, which glibc, musl and the BSDs keep usable in the child of a
+threaded process; on a C library that does not, set
+`compaction_background = off`.
 
 On 1.5 million rows (a third deleted) with random single-row updates,
 `bench/background_compaction.py` here: an automatic compaction kept one

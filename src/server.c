@@ -7183,7 +7183,43 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
 
+static void fork_guard(server_t *s);
+
 #include "engines.inc"
+
+/* ---- forks ------------------------------------------------------------------
+ *
+ * A background compaction forks this process (background.c), its I/O and
+ * engine threads running. The child uses the database's memory and files,
+ * never the server's queues; what it needs whole of what the threads share
+ * is the C library's allocator, which glibc, musl and the BSDs keep usable
+ * in the child of a threaded process (compaction_background = off on one
+ * that does not). The server holds its own locks across the fork as well
+ * (pthread_atfork), so that no thread of it is inside a queue at that
+ * instant and the child's copies of the locks are free. Only the loop's
+ * thread forks, and it holds none of them then. */
+static server_t *forking;
+
+static void fork_hold(void)
+{
+    if (!forking) return;
+    if (forking->engines) pthread_mutex_lock(&forking->engines->lock);
+    if (forking->io_ready) pthread_mutex_lock(&forking->io_lock);
+}
+
+static void fork_release(void)
+{
+    if (!forking) return;
+    if (forking->io_ready) pthread_mutex_unlock(&forking->io_lock);
+    if (forking->engines) pthread_mutex_unlock(&forking->engines->lock);
+}
+
+static void fork_guard(server_t *s)
+{
+    static int registered;
+    forking = s;
+    if (!registered && pthread_atfork(fork_hold, fork_release, fork_release) == 0) registered = 1;
+}
 
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
@@ -7849,6 +7885,7 @@ static void io_start(server_t *s)
         s->io_count++;
     }
     (void)pthread_sigmask(SIG_SETMASK, &before, NULL);
+    fork_guard(s);
     s->io_min = s->options.io_min_ready > 0 ? s->options.io_min_ready : 2 * (s->io_count + 1);
     if (s->io_count < want)
         fprintf(stderr, "dsadb: %d I/O threads of %ld started\n", s->io_count, want);
@@ -7865,6 +7902,7 @@ static void io_end(server_t *s)
     for (i = 0; i < s->io_count; i++) (void)pthread_join(s->io[i].thread, NULL);
     pthread_cond_destroy(&s->io_go);
     pthread_cond_destroy(&s->io_done);
+    s->io_ready = 0;
     pthread_mutex_destroy(&s->io_lock);
     free(s->io);
     s->io = NULL;
