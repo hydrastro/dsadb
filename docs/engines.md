@@ -149,9 +149,13 @@ random statements.
 This registry is the first layer of an operator IR: plans as trees of
 operators, each answered by an engine that reports its cost in these
 units, so one planner weighs a column copy against an index, an R-tree
-against a text index, a graph search against a join. Column copies and
-keyed joins are chosen by these costs, and `EXPLAIN (COSTS)` shows each
-table's engine and estimate. The next layers move the remaining fixed
-rules (which hybrid candidate list to read first, when the native graph
-search replaces the recursive query) onto these costs, once each engine's
-per-step cost is measured rather than assumed.
+against a text index, a graph search against a join. These costs now
+choose column copies and keyed joins, an index probe or range against a
+scan (from the statistics' distinct counts and NULL shares), a hybrid
+search's candidate list (range, text postings, their intersection and
+the point step, cold trees included), and a filtered vector top-k among
+the HNSW graph, a scan and the filter's own index; `EXPLAIN (COSTS)`
+shows each table's engine and estimate. Still on fixed rules: when the
+native graph search replaces the recursive query, and the vector
+decision for a filter whose share the statistics cannot give (a range,
+a function), which keeps the graph.

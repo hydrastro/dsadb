@@ -114,6 +114,13 @@ journal and DSA allocations share the configured memory budget.
 
 ### Compact a live directory
 
+Two kinds of work compact a store. Explicit work (`VACUUM`, `CHECKPOINT`,
+`--rebuild-live-index`) is synchronous: the statement returns once the
+rewrite is done, and the writer waits for it. The automatic compaction
+that `compact_ratio` starts after a commit runs in the
+[background](#compact-in-the-background) instead, unless
+`compaction_background = off`, which makes it wait as VACUUM does.
+
 ```sh
 nix run . -- --database /path/to/demo.db -e 'VACUUM;'
 ```

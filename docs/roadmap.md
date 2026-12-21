@@ -34,7 +34,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. The write-optimized runs (W03) are a paged writer's; the CQL server writes resident tables. |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables, or from a cube's aggregates, kept as incremental views. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates (with HAVING), DISTINCT and joined rows from each statement's changes, over self-joins and outer joins too. | Writeback and XMLA. |
 | Vector | Exact SQL metrics; [HNSW indexes](sql.md#hnsw-indexes) by any of pgvector's four distances, whose graph proposes the rows of `ORDER BY` a distance `LIMIT n` and the statement ranks them exactly under its snapshot, `WHERE` and row policies, kept as rows change and in snapshots and compactions, its nodes in floats or eight bits; opt-in native C/Python cosine candidate search. | |
-| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Statements run on one thread; the sockets' reads and writes may go to I/O threads (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
+| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Writes run on one thread; the sockets' reads and writes may go to I/O threads, and reads to engine threads on copies of the database (S12, checked at one to eight). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
 ## Local search and transactions
 
@@ -282,12 +282,20 @@ privileges and policies and ranks exactly.
   sockets' reads and writes can go to [I/O threads](server.md#io-threads)
   (`--io-threads`), and reads to [engine threads](server.md#engine-threads)
   (`--engine-threads`), each with a copy of the database kept current by
-  the primary's change records; both are off by default. Writes still
-  run on one thread. Left: measurements at 4 and 8 threads on a larger
-  machine, and Parse handed over with the rest of an unnamed statement.
-- **Finer LSNs.** An LSN is a commit's serial, so the changes of one
-  commit share it. Positions within a commit would let tools that resume
-  or stop at a change's LSN do so exactly.
+  the primary's change records; both are off by default. An unnamed
+  statement's Parse goes to the engine thread with its Bind, and the
+  tests run one to eight engine threads. Writes still run on one thread.
+  Left: mixed writes, memory, replay lag and failover measured on a
+  larger machine of its own.
+- **Unique positions in very large commits.** Each replication message
+  has its own LSN within its commit's span of 65,536
+  ([the contract](server.md#two-phase-commit-parallel-scans-and-logical-replication)): a commit of more than
+  65,534 messages gives the rest the last one, so a sink that keys rows
+  by LSN alone would merge them; a consumer confirms commit ends, and
+  `START_REPLICATION` from inside a commit sends it again.
+  `tests/debezium.py` follows a publication through Debezium's
+  connector. Wider spans would change the LSNs consumers have stored, so
+  this waits for a workload that needs it.
 
 ### Query engine and analytics
 
@@ -356,7 +364,9 @@ privileges and policies and ranks exactly.
 These come from a wider task list and are left out on purpose:
 
 - **Sharding, range moves and distributed joins (C03 to C07).** Years
-  of work; reconsider once automatic failover exists.
+  of work. Automatic failover exists, on one host so far; take this up
+  for a named operational need and workload, once failover has evidence
+  across hosts (partitions, sustained lag, quorum, recovery time).
 - **Array tiles, sparse tensors and numerical kernels (N01, N02).** SQL
   arrays and vectors cover the database side, and Arrow export hands
   data to numerical libraries.

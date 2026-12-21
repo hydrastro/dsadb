@@ -37,7 +37,10 @@ asyncpg) see no error. Only a statement whose result columns changed
 fails, each time, with PostgreSQL's 0A000 "cached plan must not change
 result type".
 
-One thread serves every connection. Each connection has a session of its
+By default one thread serves every connection; [I/O
+threads](#io-threads) can take the sockets' reads and writes, and
+[engine threads](#engine-threads) the reads, each on a copy of the
+database, while writes stay on the primary engine. Each connection has a session of its
 own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,
 user and role, PREPAREd statements, cursors and open transaction.
 Transaction blocks run side by side, READ COMMITTED as PostgreSQL's
