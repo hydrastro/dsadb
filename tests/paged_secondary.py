@@ -414,10 +414,19 @@ def writer(folder):
     with module.connect(live=str(store), paged_write=True, write_memory=40) as db:
         expect(db, "DELETE FROM t", "STATE")
         db.execute("SET paged_secondary=on")
-        for sql in ("DELETE FROM h", "INSERT INTO m VALUES(1,2)",
-                    "INSERT INTO t VALUES(1,2,3,4) ON CONFLICT DO NOTHING",
+        for sql in ("INSERT INTO t VALUES(1,2,3,4) ON CONFLICT DO NOTHING",
                     "INSERT INTO t VALUES(1,2,3,4) ON CONFLICT(k) DO UPDATE SET b=4"):
             expect(db, sql, "STATE")
+        # An empty table's index has postings of no rows: the writer
+        # fills it, and its probes and UNIQUE checks read the tail's codes.
+        db.execute("INSERT INTO h VALUES(1,'one'),(2,'two'),(3,'two')")
+        assert db.execute("SELECT k FROM h WHERE n='two' ORDER BY k") == [(2,), (3,)]
+        assert "SECONDARY" in "".join(str(r[0]) for r in db.execute("EXPLAIN SELECT k FROM h WHERE n='two'"))
+        db.execute("DELETE FROM h")
+        assert db.execute("SELECT count(*) FROM h WHERE n='two'") == [(0,)]
+        db.execute("INSERT INTO m VALUES(1,2),(1,3)")
+        expect(db, "INSERT INTO m VALUES(1,2)", "CONSTRAINT")
+        db.execute("DELETE FROM m")
         with module.connect(live=str(store), reader=True) as pinned:
             pinned.execute("SELECT set_config('paged_secondary','on',false)")
             original = pinned.execute(select)

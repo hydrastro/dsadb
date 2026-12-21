@@ -808,7 +808,10 @@ static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long r
     s->space += base + s->secondary_spaces;
     s->secondary_spaces = 0;
     if (s->space > U32_MAX_VALUE - (base - 1) || !db_isnap_reserve(s->index, s->space + base)) return 0;
-    if (!db_isnap_secondary(s->index) || !rows) return 1;
+    /* An empty table's columns have postings too, of no rows (no spaces):
+     * the rows a paged writer adds then keep their keys in the tail's
+     * codes, which secondary probes and UNIQUE checks read. */
+    if (!db_isnap_secondary(s->index)) return 1;
     /* selected: a single-column key's column; leading: the first of a
      * composite one's (typed postings only). */
     memset(selected, 0, sizeof(selected));

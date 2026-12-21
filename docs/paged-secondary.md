@@ -182,10 +182,13 @@ rows for each new one (300,000 rows with a UNIQUE column, batched, took
 A NULL key of a NULLS NOT DISTINCT constraint has no posting, and a
 cursor needs memory for a stripe's postings and the tail's codes or few
 enough changed slots (as for reads above): the remaining sets share one
-pass over the visible rows, the only check with the setting off. A base
-built from an empty table has no postings, so its first rows are
-checked that way. On memory pressure the writer retries in smaller
-groups before staging. At worst it checks one constraint at a time.
+pass over the visible rows, the only check with the setting off. A
+table that was empty when its base was built has postings of no rows,
+so a paged writer can fill it: its rows' keys come from the tail's
+codes (300,000 rows with a UNIQUE column into an empty base took 1.1 s,
+where every batch read the earlier ones in 2.0 s). On memory pressure
+the writer retries in smaller groups before staging. At worst it checks
+one constraint at a time.
 
 `python3 bench/paged_unique.py --rows 100000` checks row counts and
 measures unrelated updates, swaps, fresh keys and inserts with the
