@@ -32,6 +32,11 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
     (void)s; (void)ix; (void)query; (void)count; (void)exact; (void)limit; (void)range;
     return 0;
 }
+size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query)
+{
+    (void)s; (void)ix; (void)query;
+    return DB_NONE;
+}
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix) { (void)db; (void)t; (void)ix; return DB_OK; }
 void db_text_drop(db_index_t *ix) { (void)ix; }
 int db_text_index_built(const db_index_t *ix) { (void)ix; return 0; }
@@ -4186,6 +4191,41 @@ static int text_stream(db_stmt_t *s, struct db_index_text *x, const fts_node_t *
     }
     *count = n;
     return 1;
+}
+
+size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query)
+{
+    struct db_index_text *x;
+    fts_mem_t m;
+    fts_node_t *q;
+    const fts_node_t *chain[TEXT_LEAVES];
+    size_t i, chained, df, least;
+    /* The index as the candidates would read it, built or brought up to
+     * date first, so that the choice does not depend on which query came
+     * first. */
+    if (s->table->disk || query->type != DB_TEXT) return DB_NONE;
+    if (text_ready(s->db, s->table, ix) != DB_OK) {
+        db_clear_error(s->db);
+        return DB_NONE;
+    }
+    x = ix->text;
+    if (!x || x->broken) return DB_NONE;
+    m.db = s->db;
+    m.blocks = NULL;
+    m.failed = 0;
+    q = NULL;
+    least = DB_NONE;
+    if (query_operand(&m, s, FTS_ENGLISH, query, &q) != DB_OK) db_clear_error(s->db);
+    else if (q) {
+        chained = 0;
+        if (text_conjuncts(q, chain, &chained, 0))
+            for (i = 0; i < chained; i++) {
+                df = ds_invidx_document_frequency(&x->inv, chain[i]->text, chain[i]->size);
+                if (df < least) least = df;
+            }
+    }
+    fts_release(&m);
+    return least;
 }
 
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,

@@ -270,12 +270,16 @@ privileges and policies and ranks exactly.
   (revenue by region over a million facts: 9 ms instead of 110). Levels
   that are expressions over the fact's own columns still group through
   the rows.
-- **Hybrid planning (H05).** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
-  to calibrate the point trial under skewed text frequencies, mixed reads
-  and writes and concurrent clients. Extend the SQLite
-  window comparisons to native text and geometry operators in other engines.
-  Measure the crossover between retaining changed points and rebuilding
-  the tree before considering any change to the default.
+- **Hybrid planning (H05).** The candidate list is now
+  [chosen by cost](hybrid-search.md#choosing-a-candidate-list), the text
+  posting's length read from the index's term counts, and
+  [calibrated](hybrid-search.md#calibrating-the-choice) against each list
+  forced under skewed and correlated terms and concurrent processes (the
+  worst regret went from 45x to about 2.5x). Left: choosing well right
+  after writes (a point tree not yet refreshed, a range counting changed
+  rows: up to 17x), the crossover between retaining changed points and
+  rebuilding the tree, and the SQLite window comparisons extended to
+  native text and geometry operators in other engines.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.

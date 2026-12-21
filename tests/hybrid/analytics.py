@@ -139,8 +139,11 @@ def probes(db, ref):
                   (cap,edge))
             stats = db.search_stats
             assert stats['spatial_used'] and stats['spatial_candidates']==edge, stats
-            # 8192 live rows allow at most 32 trial hits here.
-            assert stats['text_used']==stats['range_used']==(edge>min(cap,32)), (edge,cap,stats)
+            # 8192 live rows allow at most 32 trial hits here. Past them the
+            # range (2,200 entries, then the point step) costs less than
+            # intersecting it with the hot posting.
+            trial = edge <= min(cap,32)
+            assert (stats['text_used'],stats['range_used'])==(False,not trial), (edge,cap,stats)
         db.execute('ROLLBACK')
         assert db.execute('SHOW hybrid_probe_limit')==[('16',)]
     # A small price range makes materializing thousands of hot postings pointless.

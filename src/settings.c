@@ -135,6 +135,12 @@
 #ifndef DSADB_DEFAULT_HYBRID_PROBE_LIMIT
 #define DSADB_DEFAULT_HYBRID_PROBE_LIMIT 16
 #endif
+#ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
+#define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
+#endif
+#if DSADB_DEFAULT_HYBRID_RECHECK_COST < 1 || DSADB_DEFAULT_HYBRID_RECHECK_COST > 1048576
+#error DSADB_DEFAULT_HYBRID_RECHECK_COST must be between 1 and 1048576
+#endif
 #if DSADB_DEFAULT_HYBRID_PROBE_LIMIT < 0 || DSADB_DEFAULT_HYBRID_PROBE_LIMIT > DB_HYBRID_PROBE_MAX
 #error DSADB_DEFAULT_HYBRID_PROBE_LIMIT must be between 0 and 128
 #endif
@@ -254,6 +260,7 @@ static const char *const mdx_column_names[] = { "caption", "unique", NULL };
 static const char *const maintenance_names[] = { "statement", "commit", NULL };
 static const char *const quantization_names[] = { "none", "int8", NULL };
 static const char *const adjacency_names[] = { "auto", "index", "build", NULL };
+static const char *const hybrid_candidate_names[] = { "auto", "range", "text", "intersect", "scan", NULL };
 static const char *const null_order_names[] = {
     "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
 };
@@ -282,6 +289,7 @@ static const char *const *choices(int which)
     case DB_SETTING_HNSW_QUANTIZATION: return quantization_names;
     case DB_SETTING_GRAPH_ADJACENCY: return adjacency_names;
     case DB_SETTING_NULL_ORDER: return null_order_names;
+    case DB_SETTING_HYBRID_CANDIDATES: return hybrid_candidate_names;
     default: return serializable_names;
     }
 }
@@ -484,7 +492,15 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "what INTERVAL means, as a type and in INTERVAL 'text', in statements prepared from then on: standard "
       "(SQL's year-month or day-time interval, by its fields or its text; a library's default) or postgresql "
       "(PostgreSQL's interval of months, days and time, read and written as PostgreSQL does; a server's)",
-      NULL }
+      NULL },
+    { "hybrid_candidates", SETTING_CHOICE, 0, 4, 0,
+      "with hybrid_search, the candidates a window query with a range and a text search reads: auto chooses "
+      "by their sizes; range, text and intersect (both lists together) force that list, without the point "
+      "trial before it; scan reads every row. To measure each, or overrule a choice", NULL },
+    { "hybrid_recheck_cost", SETTING_INT, 1, 1048576, DSADB_DEFAULT_HYBRID_RECHECK_COST,
+      "with hybrid_search, what rechecking one candidate row against a window query's whole WHERE costs, in "
+      "index entries read: the query reads the range, the text posting or both, whichever leaves the least "
+      "to read and recheck", NULL }
 };
 
 static int spec_kind(int kind)
@@ -669,7 +685,8 @@ const char *db_setting_category(int which)
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP: case DB_SETTING_VECTOR_INDEX_SCANS: case DB_SETTING_HNSW_EF_SEARCH:
-    case DB_SETTING_HNSW_QUANTIZATION: case DB_SETTING_GRAPH_ADJACENCY:
+    case DB_SETTING_HNSW_QUANTIZATION: case DB_SETTING_GRAPH_ADJACENCY: case DB_SETTING_HYBRID_CANDIDATES:
+    case DB_SETTING_HYBRID_RECHECK_COST:
         return "Query Tuning / Planner Method Configuration";
     case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
         return "Query Tuning / Other Planner Options";

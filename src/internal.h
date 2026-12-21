@@ -2059,8 +2059,12 @@ enum {
     DB_SETTING_TIMESTAMPTZ_MODEL,
     DB_SETTING_BOOLEAN_TEXT,
     DB_SETTING_INTERVAL_MODEL,
+    DB_SETTING_HYBRID_CANDIDATES,
+    DB_SETTING_HYBRID_RECHECK_COST,
     DB_SETTING_COUNT
 };
+/* hybrid_candidates: the candidate list a hybrid window query reads. */
+enum { HYBRID_AUTO, HYBRID_RANGE, HYBRID_TEXT, HYBRID_INTERSECT, HYBRID_SCAN };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
  * FIRST or LAST puts NULLs. */
 #define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */
@@ -3391,6 +3395,10 @@ int db_json_candidates(db_stmt_t *s, db_index_t *ix, int op, const db_value_t *q
 db_status_t db_json_check(db_t *db, db_table_t *t, db_index_t *ix);
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,
                        size_t limit, size_t range);
+/* At most how many rows a tsquery of terms ANDed matches: its rarest
+ * term's documents, read from the index without its posting. DB_NONE
+ * for another query, or an index not ready. */
+size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query);
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
 db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
@@ -4393,6 +4401,9 @@ typedef struct db_spatial_result {
 } db_spatial_result_t;
 int db_spatial_warm(const db_stmt_t *s);
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window);
+/* On a warm view: the share of the points' extent the window's box
+ * covers, a guess at the share of the points in it (1 when unknown). */
+double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window);
 void db_spatial_release(db_stmt_t *s);
 int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out);
 int db_spatial_expand(db_spatial_window_t *window, const db_value_t *radius);

@@ -289,6 +289,11 @@ bench-window-clients: $(BUILD_DIR)/dsadb
 bench-engine-threads: $(BUILD_DIR)/dsadb
 	$(PYTHON) -B bench/engine_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+# The hybrid planner's candidate choice against each list forced (bench/hybrid_calibrate.py).
+.PHONY: bench-hybrid-calibrate
+bench-hybrid-calibrate: $(PYTHON_MODULE)
+	$(PYTHON) -B bench/hybrid_calibrate.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
+
 # Pipelined clients against one statement a round trip, here and on a
 # PostgreSQL server given as BENCH_ARGS='--pg "host=... port=..."' (bench/pipeline.py).
 .PHONY: bench-pipeline

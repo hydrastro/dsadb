@@ -41,6 +41,7 @@ int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_sp
     return 0;
 }
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return 0; }
+double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return 1.0; }
 int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out)
 {
     (void)s; (void)window; (void)out;
@@ -1369,6 +1370,23 @@ int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window)
            ds_rtree_size(&x->tree) == ds_vec_size(&s->table->rows) - s->table->holes &&
            box[0] <= x->extent[0] && box[1] <= x->extent[1] &&
            box[2] >= x->extent[2] && box[3] >= x->extent[3];
+}
+
+double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window)
+{
+    const struct db_index_space *x;
+    const double *box;
+    double width, height, w, h;
+    x = s->spatial_index->space;
+    box = window->box;
+    if (!x || x->srid != window->srid || !ds_rtree_size(&x->tree)) return 1.0;
+    width = x->extent[2] - x->extent[0];
+    height = x->extent[3] - x->extent[1];
+    if (!(width > 0.0) || !(height > 0.0)) return 1.0;
+    w = (box[2] < x->extent[2] ? box[2] : x->extent[2]) - (box[0] > x->extent[0] ? box[0] : x->extent[0]);
+    h = (box[3] < x->extent[3] ? box[3] : x->extent[3]) - (box[1] > x->extent[1] ? box[1] : x->extent[1]);
+    if (!(w > 0.0) || !(h > 0.0)) return 0.0;
+    return (w / width) * (h / height);
 }
 
 /* Keep at most one small search shape per execution. The VM buffer

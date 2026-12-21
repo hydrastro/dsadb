@@ -282,7 +282,37 @@ several budgets, before and after writes and inside a transaction.
 ## Choosing a candidate list
 
 For eligible windows combining a point index with a range or text search,
-the executor chooses again on every bind. On tables with at least 1,024
+the executor chooses again on every bind. When the text search is terms
+joined by `&`, the index's term counts give its posting's length without
+reading it, and the range's length comes from the ordered index. The
+executor then reads the list that costs least, counted in index entries:
+
+- the range alone, the posting alone, or both intersected, each read
+  entry costing one;
+- then every candidate left rechecked against the whole WHERE, at
+  `hybrid_recheck_cost` entries a row (default 32, build option
+  `DSADB_DEFAULT_HYBRID_RECHECK_COST`). The two lists' overlap is taken
+  between independent lists and one inside the other (their geometric
+  mean), since terms and prices often go together;
+- a list past the size a point step follows it at (16 rows for a window
+  query over 1,024 rows or more) also pays that step: the window's share
+  of the points' extent stands for the share of the points it reads and
+  of the rows it leaves (an eighth at least, since points cluster), or
+  every point when nothing tells, unless the window holds them all.
+
+A rare term with a narrow range reads both lists (a handful of entries
+each) instead of rechecking the range's rows; a common term with the same
+range reads the range alone. `make bench-hybrid-calibrate` checks the
+choice against each list forced (below). A table under 1,024 rows, or a
+posting whose length is not known (an OR, a phrase, a prefix), keeps the
+rules that follow.
+
+`SET hybrid_candidates = range` (or `text`, `intersect`, `scan`) forces
+one list, as PostgreSQL's `enable_*` settings force a plan: to measure
+each, or to overrule a choice. A forced list skips the point trial
+below; `scan` reads every row. The default is `auto`.
+
+Without the posting's length, on tables with at least 1,024
 live rows, a complete list of at most `min(16, floor(live_rows / 256))`
 slots can go straight to exact rechecks. This can leave a cold R-tree
 unbuilt or defer refreshing its changed points.
@@ -458,6 +488,44 @@ unbuilt. The `spatial` flag records whether the point view contributed.
 `box_rows` counts all points in the box independently, even if the
 engine skipped the spatial probe. Compare the 16- and 17-point boxes
 at price 7500 to see when the bounded trial gives way to intersection.
+
+### Calibrating the choice
+
+```sh
+make -s bench-hybrid-calibrate
+make -s bench-hybrid-calibrate BENCH_ARGS="--background 2 --repeat 9"
+```
+
+The query of [Regional totals](#regional-totals-before-a-limit) runs over
+30,000 rows whose terms are skewed: one in every row, then in half, a
+tenth, a hundredth and a thousandth of them, and one in a tenth packed
+among the cheapest prices (so it is not independent of the range). For
+each term, eight price ceilings and two radii (one holding about 5% of
+the points, one holding all), it runs with the default and with each
+list forced, checks that all give the same rows, and prints the times
+and the default's regret: its time over the fastest forced one, and the
+forced time of the list it chose over the fastest (the same plan timed
+twice differs by noise, which other clients make larger). `--background
+N` runs N other processes with the same queries meanwhile, and `--set
+hybrid_recheck_cost=64` tries another cost.
+
+Here, on two cores, the choice's regret over the 96 cases (seven runs,
+the median kept):
+
+| Load | Median | Mean | Worst | Over 1.25x |
+| --- | ---: | ---: | ---: | ---: |
+| none | 1.00x | 1.05x | 2.47x | 6 |
+| two processes querying | 1.00x | 1.10x | 2.82x | 11 |
+| 64 rows changed before each case | 1.00x | 1.66x | 17.06x | 16 |
+
+Before the posting's length was known, a rare term with a narrow range
+rechecked the range's rows: up to 45 times slower than intersecting the
+two lists. Right after writes the choice is still often wrong: a point
+tree its changes have not refreshed yet tells nothing of the window's
+share, and a range's count can include entries of changed rows (the
+17x case is a rare term whose posting alone was fastest). With
+`hybrid_recheck_cost` at 16 the default's worst regret was 4.11x; at 64
+it did about as well as at 32.
 
 ### Radius, skew and concurrent clients
 

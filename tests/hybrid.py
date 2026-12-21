@@ -235,6 +235,36 @@ def intersection():
     db.close()
 
 
+def forced_lists():
+    """Over 1,024 rows the lists are chosen by cost, the posting's length
+    read from the index: a rare term with a narrow range reads both, a
+    common term the range, a rare term with a wide range its posting.
+    Each list forced (hybrid_candidates) gives the same rows."""
+    db = connect()
+    db.execute(SCHEMA)
+    rows = {i: (1, i, 'van' + (' rare' if i % 512 == 1 else '') + (' half' if i % 2 == 0 else ''),
+                (12, 42) if i % 3 else (55, 20), [float(i % 97), 0., 0.]) for i in range(1, 4097)}
+    insert(db, rows)
+    for sql in [PRICE, TEXT, SPACE]:
+        db.execute(sql)
+    cases = [(100, 'rare', 'intersect'), (100, 'van', 'range'), (4096, 'rare', 'text'), (2048, 'half', None)]
+    lists = {'range': (True, False), 'text': (False, True), 'intersect': (True, True), 'scan': (False, False)}
+    for ceiling, word, chosen in cases:
+        for mode in ['auto', 'range', 'text', 'intersect', 'scan']:
+            db.execute("SET hybrid_candidates = " + mode)
+            compare(db, rows, ([0., 0., 0.], 1, ceiling, word, 5, 0))
+            stats = db.search_stats
+            used = (stats['range_used'], stats['text_used'])
+            want = lists[chosen] if mode == 'auto' and chosen else lists.get(mode)
+            if want:
+                assert used == want, (ceiling, word, mode, stats)
+            if mode == 'scan':
+                assert not stats['spatial_used'] and not stats['candidates'], stats
+    db.execute("SET hybrid_candidates = auto")
+    db.integrity_check()
+    db.close()
+
+
 def narrow_spatial_probe():
     db = connect()
     db.execute(SCHEMA)
@@ -360,6 +390,7 @@ def churn():
 churn()
 indexes()
 intersection()
+forced_lists()
 narrow_spatial_probe()
 fixed()
 randomized()

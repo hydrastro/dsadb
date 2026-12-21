@@ -3,6 +3,7 @@
 #include "graph_match.h"
 #include <dsa/algorithms/sort.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -8732,28 +8733,110 @@ static int over_budget(db_stmt_t *s, int source, size_t rows)
     return 1;
 }
 
+/* A small complete set can be cheaper to recheck than the next index
+ * is to probe. Never derive this bound from the page size or OFFSET. */
+#define MAX_DIRECT_RECHECK 16
+
+typedef struct spatial_probe {
+    db_spatial_window_t window;
+    enum { POINT_UNREAD, POINT_DECODED, POINT_UNAVAILABLE, POINT_ALL, POINT_USED } state;
+    size_t small;
+} spatial_probe_t;
+
+/* The rows a window query's text search can match at most, from the
+ * index's term counts: DB_NONE when they cannot tell. */
+static size_t hybrid_text_rows(db_stmt_t *s)
+{
+    db_value_t query;
+    if (!s->filter_text || s->filter_text->op != OP_TS_MATCH || !s->filter_text_index) return DB_NONE;
+    if (!run_operand(s, s->filter_text->left->next, s->text_query_program, &query)) {
+        if (s->db->error.code != DB_CANCELLED) db_clear_error(s->db);
+        return DB_NONE;
+    }
+    if (query.type == DB_NULL) return 0;
+    return db_text_frequency(s, s->filter_text_index, &query);
+}
+
+/* What rechecking rows candidates costs, in index entries: each row's
+ * WHERE (hybrid_recheck_cost entries), after the point step a list past
+ * small rows meets when there is one (stepped): its hits read, then the
+ * share of the rows it leaves. */
+static double hybrid_recheck(double rows, double row_cost, int stepped, double hits, double share, size_t small)
+{
+    if (!stepped || rows <= (double)small) return rows * row_cost;
+    return hits + share * rows * row_cost;
+}
+
+/* The candidate list a ranged window query reads, by what each costs in
+ * index entries read: the range's entries, the text posting's (its
+ * length from the index's term counts) or both, then the rows they
+ * leave to recheck (the two lists' overlap between independent and
+ * nested). A list
+ * past the point trial's size meets a point step, unless the window
+ * holds every point: when a warm tree tells, the window's share of the
+ * points' extent is the share of the points it reads and of the rows it
+ * leaves (an eighth at least: points cluster, so a small box may still
+ * hold many); otherwise it may read every point and leave every row.
+ * HYBRID_AUTO when the posting's length is not known: the usual rules
+ * choose. */
+static int hybrid_by_cost(db_stmt_t *s, spatial_probe_t *probe, size_t range, size_t live)
+{
+    size_t df;
+    double row_cost, share, hits, overlap, cost_range, cost_text, cost_both;
+    int stepped;
+    df = hybrid_text_rows(s);
+    if (df == DB_NONE) return HYBRID_AUTO;
+    row_cost = (double)s->db->settings[DB_SETTING_HYBRID_RECHECK_COST];
+    stepped = s->spatial_index && probe->state != POINT_ALL && probe->state != POINT_UNAVAILABLE;
+    share = 1.0;
+    if (stepped && probe->state == POINT_DECODED) {
+        share = db_spatial_share(s, &probe->window);
+        if (share < 0.125) share = 0.125;
+    }
+    hits = share * (double)live;
+    /* Between independent lists and one inside the other: the
+     * geometric mean of the two, since terms and prices correlate. */
+    overlap = live ? sqrt((double)df * (double)range / (double)live * (double)(df < range ? df : range)) : 0.0;
+    cost_range = (double)range + hybrid_recheck((double)range, row_cost, stepped, hits, share, probe->small);
+    cost_text = (double)df + hybrid_recheck((double)df, row_cost, stepped, hits, share, probe->small);
+    cost_both = (double)df + (double)range +
+                hybrid_recheck(overlap, row_cost, stepped, hits, share, probe->small);
+    if (cost_both < cost_text && cost_both < cost_range) return HYBRID_INTERSECT;
+    return cost_text <= cost_range ? HYBRID_TEXT : HYBRID_RANGE;
+}
+
+/* hybrid_candidates where a window query's range and text search decide
+ * its candidates (auto elsewhere). */
+static int hybrid_forced(const db_stmt_t *s)
+{
+    if (!s->filter_text || !s->db->settings[DB_SETTING_HYBRID_SEARCH] || s->key_order_plan || s->order_index)
+        return HYBRID_AUTO;
+    return (int)s->db->settings[DB_SETTING_HYBRID_CANDIDATES];
+}
+
 /* Probe selective ranges alone. For broader ranges the text index can
  * serve alone, or in conjunction with a reasonably sized ordered range.
- * A failed attempt to grow leaves the complete text prefix intact. */
-static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size_t live)
+ * A failed attempt to grow leaves the complete text prefix intact.
+ * forced: HYBRID_TEXT or HYBRID_INTERSECT, or HYBRID_AUTO to choose. */
+static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t end, size_t live, int forced)
 {
     size_t n, range, total;
-    int exact;
+    int exact, both;
     db_status_t status;
     db_search_stats_t *stats;
     stats = &s->search_stats;
     range = ranged ? end - first : live;
     if (ranged) stats->range_candidates = range;
-    if (ranged && range <= 16) return DB_DONE;
+    if (ranged && range <= 16 && !forced) return DB_DONE;
     if (!index_text_slots(s, s->filter_text_index, s->filter_text,
-                          ranged && range <= live / 3 + 16 ? range : DB_NONE, &n, &exact))
+                          ranged && range <= live / 3 + 16 && !forced ? range : DB_NONE, &n, &exact))
         return s->db->error.code == DB_CANCELLED ? DB_CANCELLED : DB_DONE;
     stats->text_candidates = n;
     if (over_budget(s, DB_SOURCE_TEXT, n)) return DB_DONE;
     /* A much smaller range is cheaper than carrying a broad posting. */
-    if (ranged && range < n / 4 && range <= live / 3 + 16) return DB_DONE;
-    if (ranged && n && range <= live / 3 + 16 && range / 4 <= n &&
-        range <= DB_NONE / sizeof(size_t) - n) {
+    if (ranged && range < n / 4 && range <= live / 3 + 16 && !forced) return DB_DONE;
+    both = forced ? forced == HYBRID_INTERSECT : range <= live / 3 + 16 && range / 4 <= n;
+    if (ranged && n && both && range <= DB_NONE / sizeof(size_t) - n) {
         total = n;
         status = mark_range(s, first, end, &n);
         if (status == DB_CANCELLED) return status;
@@ -8774,21 +8857,29 @@ static db_status_t hybrid_slots(db_stmt_t *s, int ranged, size_t first, size_t e
     return DB_OK;
 }
 
-/* A small complete set can be cheaper to recheck than the next index
- * is to probe. Never derive this bound from the page size or OFFSET. */
-#define MAX_DIRECT_RECHECK 16
-
-typedef struct spatial_probe {
-    db_spatial_window_t window;
-    enum { POINT_UNREAD, POINT_DECODED, POINT_UNAVAILABLE, POINT_ALL, POINT_USED } state;
-    size_t small;
-} spatial_probe_t;
+/* The query's point window, and whether a warm tree's extent shows it
+ * holds every point (checked when covers). */
+static db_status_t spatial_window(db_stmt_t *s, spatial_probe_t *probe, int covers)
+{
+    db_value_t value;
+    if (!run_operand(s, s->spatial_window, s->spatial_program, &value) ||
+        !db_spatial_decode(s, &value, &probe->window) ||
+        (s->spatial_radius &&
+         (!run_operand(s, s->spatial_radius, s->spatial_radius_program, &value) ||
+          !db_spatial_expand(&probe->window, &value)))) {
+        if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
+        db_clear_error(s->db);
+        probe->state = POINT_UNAVAILABLE;
+        return DB_OK;
+    }
+    probe->state = covers && db_spatial_covers_all(s, &probe->window) ? POINT_ALL : POINT_DECODED;
+    return DB_OK;
+}
 
 /* A bounded probe starts with no other candidates. On overflow discard
  * the entire prefix and let the usual plan intersect complete lists. */
 static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *probe, size_t limit)
 {
-    db_value_t value;
     size_t direct[DB_HYBRID_PROBE_MAX];
     db_spatial_result_t hits;
     size_t *slots, n, kept, budget;
@@ -8806,21 +8897,8 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
         }
     }
     if (probe->state == POINT_UNREAD) {
-        if (!run_operand(s, s->spatial_window, s->spatial_program, &value) ||
-            !db_spatial_decode(s, &value, &probe->window) ||
-            (s->spatial_radius &&
-             (!run_operand(s, s->spatial_radius, s->spatial_radius_program, &value) ||
-              !db_spatial_expand(&probe->window, &value)))) {
-            if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
-            db_clear_error(s->db);
-            probe->state = POINT_UNAVAILABLE;
-            return DB_OK;
-        }
-        if (limit && db_spatial_covers_all(s, &probe->window)) {
-            probe->state = POINT_ALL;
-            return DB_OK;
-        }
-        probe->state = POINT_DECODED;
+        status = spatial_window(s, probe, limit != 0);
+        if (status != DB_OK || probe->state != POINT_DECODED) return status;
     }
     if (limit) {
         size_t cap;
@@ -8897,13 +8975,16 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
 static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t *probe)
 {
     size_t first, end, live, k, n, order_first, order_end, limit;
-    int ranged, ordered, exact, order_exact;
+    int ranged, ordered, exact, order_exact, forced, chosen;
     db_status_t status;
     *taken = 0;
+    chosen = HYBRID_AUTO;
     s->index_cursor = 0;
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
     if (s->table->disk) return DB_OK;
+    forced = hybrid_forced(s);
+    if (forced == HYBRID_SCAN) return DB_OK;
     live = ds_vec_size(&s->table->rows) - s->table->holes;
     first = end = 0;
     exact = order_exact = 0;
@@ -8925,7 +9006,12 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         k = ranged ? end - first : live;
         /* The ordered view gives a cheap upper bound before fetching
          * slots. Avoid a point trial against an already narrow range. */
-        if (probe->small && k > probe->small && db_spatial_warm(s)) {
+        /* A forced list still learns that the box holds every point. */
+        if (forced && probe->small && db_spatial_warm(s)) {
+            status = spatial_window(s, probe, 1);
+            if (status != DB_OK) return status;
+        }
+        if (probe->small && k > probe->small && !forced && db_spatial_warm(s)) {
             limit = k / 32;
             if (!limit) limit = 1;
             if (limit > live / 256) limit = live / 256;
@@ -8944,10 +9030,27 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
     }
     /* When the entire table is in the box, a very selective ordered
      * range can go straight to recheck without fetching a posting. */
-    if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] &&
-        !(probe->state == POINT_ALL && k <= 128 && k <= live / 128) &&
+    if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] && forced != HYBRID_RANGE &&
         !s->key_order_plan && !s->order_index) {
-        status = hybrid_slots(s, ranged, first, end, live);
+        chosen = forced;
+        /* On a small table the lists cost little whichever is read: the
+         * rules below choose, as the point trial waits for 1,024 rows. */
+        if (!chosen && ranged && !s->range_in && !s->range_text && live >= 1024) {
+            /* The point window's share of the points, when a warm tree
+             * tells (the trial above may have read it), where the trial
+             * would run: a window query over 1,024 rows or more. */
+            if (probe->state == POINT_UNREAD && probe->small && s->spatial_index) {
+                status = spatial_window(s, probe, db_spatial_warm(s));
+                if (status != DB_OK) return status;
+            }
+            chosen = hybrid_by_cost(s, probe, k, live);
+            if (s->db->error.code == DB_CANCELLED) return DB_CANCELLED;
+        }
+    }
+    if (s->filter_text && s->db->settings[DB_SETTING_HYBRID_SEARCH] && forced != HYBRID_RANGE &&
+        chosen != HYBRID_RANGE && (chosen || !(probe->state == POINT_ALL && k <= 128 && k <= live / 128)) &&
+        !s->key_order_plan && !s->order_index) {
+        status = hybrid_slots(s, ranged, first, end, live, chosen);
         if (status != DB_DONE) {
             *taken = status == DB_OK;
             return status;
@@ -8988,7 +9091,7 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         !(s->range_text && exact)) return DB_OK;
     /* A scan reads much of a table faster in slot order; a text search's
      * candidates are each judged as a scan would, so fewer is cheaper. */
-    if (k > live / 3 + 16 && !s->range_text) return DB_OK;
+    if (k > live / 3 + 16 && !s->range_text && forced != HYBRID_RANGE) return DB_OK;
     n = k;
     if (!s->range_in && !s->range_text) {
         n = 0;
@@ -9029,6 +9132,7 @@ static db_status_t start_search_access(db_stmt_t *s, int *taken)
         status = start_index_access(s, taken, &probe);
         if (status != DB_OK) return status;
     }
+    if (hybrid_forced(s) == HYBRID_SCAN) return DB_OK;
     if (!s->spatial_index || !s->db->settings[DB_SETTING_HYBRID_SEARCH] ||
         probe.state == POINT_UNAVAILABLE || probe.state == POINT_USED) return DB_OK;
     if (*taken && (!s->range_active || s->probe_count <= probe.small)) return DB_OK;

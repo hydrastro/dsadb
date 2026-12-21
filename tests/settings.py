@@ -61,7 +61,7 @@ def scoping(dsadb):
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200ms", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 61, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 63, "SHOW ALL rows")
     check(show(db, "vector_index_scans"), "on", "HNSW indexes read by default")
     check(show(db, "hnsw_ef_search"), "40", "pgvector's ef_search")
     check(show(db, "language"), "sql", "statements are SQL by default")
@@ -69,6 +69,16 @@ def scoping(dsadb):
     check(show(db, "mdx_crossjoin_pruning"), "1024", "MDX prunes NON EMPTY crossjoins from 1024 tuples")
     check(show(db, "mdx_key_grouping"), "10000", "MDX groups by keys from 10,000 facts")
     check(show(db, "hybrid_probe_limit"), "16", "default point trial")
+    check((show(db, "hybrid_candidates"), show(db, "hybrid_recheck_cost")), ("auto", "32"), "hybrid choice")
+    for mode in ("range", "text", "intersect", "scan", "auto"):
+        db.execute("SET hybrid_candidates = " + mode)
+        check(show(db, "hybrid_candidates"), mode, "a forced candidate list")
+    for bad in ("SET hybrid_candidates = both", "SET hybrid_recheck_cost = 0"):
+        try:
+            db.execute(bad)
+            raise AssertionError(bad)
+        except dsadb.Error:
+            pass
     for limit in (0, 1, 16, 64, 128):
         db.execute(f"SET hybrid_probe_limit = {limit}")
         check(show(db, "hybrid_probe_limit"), str(limit), "point trial")
