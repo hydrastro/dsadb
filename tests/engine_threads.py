@@ -268,6 +268,14 @@ def stays_primary(psycopg, server):
             check(c.execute("SELECT pg_try_advisory_lock(7)").fetchone(), (False,), "held by the other")
             check(d.execute("SELECT pg_advisory_unlock(7)").fetchone(), (True,), "let go")
             check(d.execute("SELECT pg_is_in_recovery()").fetchone(), (False,), "pg_is_in_recovery")
+            # A SELECT of a data change delta table changes the primary.
+            check(d.execute("SELECT n FROM FINAL TABLE (UPDATE shadowed SET n = n + 10)").fetchall(), [(11,)],
+                  "a delta table's change")
+            check(primary_answer(d, "SELECT n FROM shadowed"), ("rows", [(11,)]), "made on the primary")
+            check(d.execute("WITH k AS (SELECT 11 AS n) SELECT count(*) FROM OLD TABLE "
+                            "(UPDATE shadowed SET n = n - 10 WHERE n IN (SELECT n FROM k))").fetchone(), (1,),
+                  "a delta table after WITH")
+            check(primary_answer(d, "SELECT n FROM shadowed"), ("rows", [(1,)]), "both made on the primary")
             check(d.execute("SELECT txid_current() > 0").fetchone(), (True,), "txid_current")
             after = counts(d)
             check(after[1] > before[1], True, ("sent back to the server's engine", before, after))

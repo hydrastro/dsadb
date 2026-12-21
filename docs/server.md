@@ -177,7 +177,8 @@ must have applied first, so the statement sees every commit acknowledged
 before it arrived, from any connection, including its own. Until the job
 is done the connection reads no further messages, so replies go out in
 order. A copy refuses what only the primary can answer: statements other
-than plain `SELECT`s, locking reads, sequence functions, `set_config`,
+than plain `SELECT`s (a `SELECT` of a data change delta table, `FINAL
+TABLE (UPDATE ...)`, changes data), locking reads, sequence functions, `set_config`,
 advisory locks, `txid_current`, the server's own views (activity, locks,
 statistics, replication, prepared statements and transactions, settings)
 and functions about the server's own state (sizes, log positions,

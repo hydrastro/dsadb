@@ -9715,7 +9715,9 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* pg_stat_database: a statement outside a block is a transaction. */
     outside = !db->transaction && !db->execute_depth;
     ended = db->stat_commits + db->stat_rollbacks;
-    if (db->reader_copy && !db->applying && (stmt->kind != ST_SELECT || stmt->lock_mode) && !stmt->explain_only)
+    /* A SELECT of a data change delta table changes data too. */
+    if (db->reader_copy && !db->applying && (stmt->kind != ST_SELECT || stmt->lock_mode || stmt->has_delta) &&
+        !stmt->explain_only)
         return db_reader_refuses(db, "a statement that is not a plain SELECT");
     if (db->standby || db->fenced) {
         const char *what;
