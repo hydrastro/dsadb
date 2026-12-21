@@ -36,8 +36,11 @@
  *     MIN or MAX, or has another aggregate, runs the query for that group
  *     alone. A group whose count reaches zero goes.
  *
- * TRUNCATE of a table, or more than three tables of a grouped view changed
- * by one statement, runs the whole query. The views are rows of the hidden
+ * A table the query reads twice is two tables here, each FROM item bound
+ * to its shadow alone (by the item's name). An outer join is linear in
+ * the tables it keeps every row of; a change to its NULL side runs the
+ * whole query, as do TRUNCATE of a table and more than three tables of a
+ * grouped view changed by one statement. The views are rows of the hidden
  * table ".incremental"; WITH NO DATA leaves a view unkept until REFRESH. */
 #include "internal.h"
 
@@ -58,9 +61,13 @@ enum { KIND_GROUPS = 1, KIND_DISTINCT, KIND_ROWS };
 enum { ITEM_PLAIN, ITEM_COUNT_ALL, ITEM_COUNT, ITEM_SUM, ITEM_AVG, ITEM_MIN, ITEM_MAX, ITEM_OTHER };
 enum { MARK_REDO = 1, MARK_AVERAGE = 2 };
 
+/* While a view's statement is prepared: each table bound to its changed
+ * rows, by the name its FROM item has when the view reads a table twice
+ * (NULL: any). */
 struct db_ivm_shadows {
     size_t count;
     db_table_t *from[MAX_BASES], *to[MAX_BASES];
+    const char *name[MAX_BASES];
 };
 
 /* A row a statement touched: its first image in the journal (NULL when
@@ -75,6 +82,7 @@ typedef struct base {
     char *key;                     /* The table's catalog key. */
     char *name;                    /* Its name in the query, for ROW_ID(name). */
     db_table_t *table, *shadow;
+    int nullable;                  /* An outer join's side that NULLs make up for: not kept row by row. */
     ds_vec_t changes;              /* change_t, by position, one per row. */
     size_t befores, afters;
     int whole;                     /* TRUNCATE or a rewrite of every row. */
@@ -96,6 +104,7 @@ typedef struct view {
     char *key, *query;
     unsigned long id;
     int kind, populated, global, redo, averages, broken;
+    int self_join;                 /* A table read twice: its FROM items change one at a time. */
     int keeping;                   /* Its own writes reach views over it, not it. */
     char *list, *from, *where, *group;
     char *having;                  /* Its groups are those that meet it: each changed one is made again. */
@@ -353,12 +362,6 @@ static db_status_t read_shape(db_t *db, const char *s, shape_t *sh)
         if (word_is(s, &t, "over")) return refuse(db, "window functions");
         if (word_is(s, &t, "lateral")) return refuse(db, "LATERAL");
         if (word_is(s, &t, "tablesample")) return refuse(db, "TABLESAMPLE");
-        if (word_is(s, &t, "outer")) return refuse(db, "outer joins");
-        if (word_is(s, &t, "left") || word_is(s, &t, "right") || word_is(s, &t, "full")) {
-            peek = at;
-            u = next_token(s, n, &peek);
-            if (word_is(s, &u, "join") || word_is(s, &u, "outer")) return refuse(db, "outer joins");
-        }
         if (word_is(s, &t, "next")) {
             peek = at;
             u = next_token(s, n, &peek);
@@ -558,7 +561,7 @@ static db_status_t add_base(db_t *db, view_t *v, db_table_t *t, const char *alia
     if (db_is_partitioned(db, t->name)) return refuse(db, "partitioned tables");
     if (security_on(db, t->name)) return refuse(db, "tables with row-level security");
     for (i = 0; i < v->base_count; i++)
-        if (v->bases[i].table == t) return refuse(db, "a table read twice (a self-join)");
+        if (v->bases[i].table == t) v->self_join = 1;
     if (v->base_count == MAX_BASES) return refuse(db, "more than eight tables");
     b = &v->bases[v->base_count++];
     b->table = t;
@@ -649,12 +652,23 @@ static db_status_t read_plan(db_t *db, view_t *v, const shape_t *sh, db_stmt_t *
     if (s->uses_sample) return refuse(db, "TABLESAMPLE");
     status = add_base(db, v, s->table, s->alias);
     for (i = 0; status == DB_OK && i < ds_vec_size(&s->joins); i++) {
+        size_t k;
         j = (const db_join_t *)ds_vec_at(&s->joins, i);
         if (j->derived || j->info || !j->table)
             status = refuse(db, "derived tables, table functions or information schema views");
-        else if (j->kind != JOIN_INNER && j->kind != JOIN_CROSS && j->kind != JOIN_NONE)
-            status = refuse(db, "outer joins");
+        else if (j->kind != JOIN_INNER && j->kind != JOIN_CROSS && j->kind != JOIN_NONE && j->kind != JOIN_LEFT &&
+                 j->kind != JOIN_RIGHT && j->kind != JOIN_FULL)
+            status = refuse(db, "this join");
         else status = add_base(db, v, j->table, j->alias);
+        /* A join is linear in the tables it keeps every row of: a change
+         * there adjusts the view; one to the side NULLs fill in for can
+         * add or take away a row of NULLs elsewhere, so it runs the query
+         * again (the tables before a RIGHT or FULL JOIN, the one after a
+         * LEFT or FULL JOIN). */
+        if (status == DB_OK && (j->kind == JOIN_RIGHT || j->kind == JOIN_FULL))
+            for (k = 0; k + 1 < v->base_count; k++) v->bases[k].nullable = 1;
+        if (status == DB_OK && (j->kind == JOIN_LEFT || j->kind == JOIN_FULL))
+            v->bases[v->base_count - 1].nullable = 1;
     }
     if (status != DB_OK) return status;
     count = ds_vec_size(&s->projections);
@@ -889,19 +903,21 @@ static db_status_t fill(db_t *db, base_t *b, int after)
     return DB_OK;
 }
 
-db_table_t *db_ivm_shadow(db_t *db, db_table_t *t)
+db_table_t *db_ivm_shadow(db_t *db, db_table_t *t, const char *name)
 {
     const struct db_ivm_shadows *s;
     size_t i;
     s = db->ivm_shadows;
     for (i = 0; s && i < s->count; i++)
-        if (s->from[i] == t) return s->to[i];
+        if (s->from[i] == t && (!s->name[i] || (name && !strcmp(s->name[i], name)))) return s->to[i];
     return t;
 }
 
 /* Prepare as the engine in the view's schema, the tables in mask bound
- * to their shadows. */
-static db_status_t prepare(db_t *db, view_t *v, unsigned mask, db_sql_text_t *b, db_stmt_t **out)
+ * to their shadows: in the view's query (query) by their FROM items'
+ * names when it reads a table twice, so each item changes alone. */
+static db_status_t prepare_bound(db_t *db, view_t *v, unsigned mask, int query, db_sql_text_t *b,
+                                 db_stmt_t **out)
 {
     struct db_ivm_shadows shadows, *outer;
     db_scope_t scope;
@@ -917,6 +933,7 @@ static db_status_t prepare(db_t *db, view_t *v, unsigned mask, db_sql_text_t *b,
     for (i = 0; i < v->base_count; i++) {
         if (!(mask & (1u << i))) continue;
         shadows.from[shadows.count] = v->bases[i].table;
+        shadows.name[shadows.count] = query && v->self_join ? v->bases[i].name : NULL;
         shadows.to[shadows.count++] = v->bases[i].shadow;
     }
     outer = db->ivm_shadows;
@@ -932,6 +949,11 @@ static db_status_t prepare(db_t *db, view_t *v, unsigned mask, db_sql_text_t *b,
     b->data = NULL;
     b->size = b->capacity = 0;
     return status;
+}
+
+static db_status_t prepare(db_t *db, view_t *v, unsigned mask, db_sql_text_t *b, db_stmt_t **out)
+{
+    return prepare_bound(db, v, mask, 1, b, out);
 }
 
 static void rows_free(db_t *db, rows_t *r)
@@ -1348,7 +1370,7 @@ static db_status_t keep_rows(db_t *db, view_t *v, const size_t *changed, size_t 
             db_sql_put(&b, " IN (SELECT ROW_ID() FROM ");
             db_sql_qualified(&b, base->key);
             db_sql_put(&b, ")");
-            status = prepare(db, v, 1u << i, &b, &v->forget_all[i]);
+            status = prepare_bound(db, v, 1u << i, 0, &b, &v->forget_all[i]);
         }
         if (status == DB_OK) status = fill(db, base, 0);
         if (status == DB_OK) status = run(db, v->forget_all[i], NULL, 0, NULL, 1);
@@ -1836,6 +1858,7 @@ static db_status_t keep(db_t *db, view_t *v)
     for (i = count = 0, whole = 0; i < v->base_count; i++) {
         if (v->bases[i].whole) whole = 1;
         if (v->bases[i].whole || ds_vec_size(&v->bases[i].changes)) changed[count++] = i;
+        if (v->bases[i].nullable && ds_vec_size(&v->bases[i].changes)) whole = 1;
     }
     if (!count) return DB_OK;
     if (whole || (v->kind != KIND_ROWS && count > MAX_CHANGED)) return refresh_whole(db, v, 1);

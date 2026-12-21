@@ -3116,9 +3116,10 @@ materialized view as above: read and indexed like a table, refreshed,
 dropped, and listed in information_schema. Time buckets make it a
 continuous aggregate, as `hourly` is.
 
-The query is one SELECT over tables or other materialized views, inner
-joined (`JOIN ... ON`, `USING`, `NATURAL`, or commas), each table once,
-with a WHERE and one of:
+The query is one SELECT over tables or other materialized views, joined
+(`JOIN ... ON`, `USING`, `NATURAL`, commas, and `LEFT`, `RIGHT` and `FULL`
+outer joins), a table as often as it needs (a self-join), with a WHERE
+and one of:
 
 - GROUP BY and aggregates, or aggregates of all its rows. `COUNT`,
   `SUM` and `AVG` adjust to each change, and `MIN` and `MAX` to rows
@@ -3133,10 +3134,20 @@ with a WHERE and one of:
 - SELECT DISTINCT.
 - Rows, each kept with the ROW_IDs of the rows it was made from.
 
-It cannot have outer joins, self-joins, subqueries, set operations,
-WITH, HAVING without GROUP BY, window functions, ORDER BY, LIMIT, DISTINCT ON, grouping
-sets, parameters, or functions whose value changes from one run to the
-next (`RANDOM()`, `CURRENT_TIMESTAMP`, sequences, the current user). It
+A table read twice changes one FROM item at a time: each item is a
+table of its own to the product rule, the others read as they are, so a
+statement that changes it changes two of the view's tables. An outer join
+keeps every row of one side (the tables before a `LEFT JOIN`, the one
+after a `RIGHT JOIN`): a change there adjusts the view as an inner join's
+does. A change to the side whose missing rows NULLs fill in for (after a
+`LEFT JOIN`, before a `RIGHT JOIN`, both sides of a `FULL JOIN`) can add or
+take away a row of NULLs elsewhere, so that statement runs the view's
+query again; put the table that changes most on the side kept whole.
+
+It cannot have subqueries, set operations, WITH, HAVING without GROUP
+BY, window functions, ORDER BY, LIMIT, DISTINCT ON, grouping sets,
+parameters, or functions whose value changes from one run to the next
+(`RANDOM()`, `CURRENT_TIMESTAMP`, sequences, the current user). It
 cannot read views or temporary, foreign or partitioned tables, tables
 with row-level security, or a paged database (0A000).
 
@@ -3162,8 +3173,8 @@ With a grouped view over 100,000 rows, a one-row insert takes about
 10 µs more than without one. A REFRESH takes about 4 ms.
 tests/incremental.py runs random inserts, updates, deletes, cascades,
 MERGE, upserts, triggers, savepoints and rollbacks against views of
-every kind, views over views among them. After every statement it
-compares each view with its query.
+every kind, views over views, self-joins and outer joins among them.
+After every statement it compares each view with its query.
 
 ## UUIDs
 

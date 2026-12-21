@@ -1250,7 +1250,8 @@ static db_status_t bind_targets(db_stmt_t *stmt)
     return DB_OK;
 }
 
-static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_table_t **out, size_t *width)
+static db_status_t bind_table(db_stmt_t *s, char *name, const char *alias, db_info_kind_t info, db_table_t **out,
+                              size_t *width)
 {
     db_table_t **found;
     db_status_t status;
@@ -1284,7 +1285,8 @@ static db_status_t bind_table(db_stmt_t *s, char *name, db_info_kind_t info, db_
             return db_fail(s->db, DB_TYPE, 0, "a view, trigger or assertion cannot read a temporary table");
         *out = *found;
         /* An incremental view's query reads a table's changed rows. */
-        if (s->db->ivm_shadows && s->kind == ST_SELECT) *out = db_ivm_shadow(s->db, *out);
+        if (s->db->ivm_shadows && s->kind == ST_SELECT)
+            *out = db_ivm_shadow(s->db, *out, alias ? alias : db_bare_name(name));
     }
     (*out)->plan_refs++;
     *width = ds_vec_size(&(*out)->columns);
@@ -2394,7 +2396,7 @@ static db_status_t bind_join_table(db_stmt_t *s, size_t i)
         join->table = join->derived->table;
         join->width = ds_vec_size(&join->table->columns);
     } else {
-        status = bind_table(s, join->name, join->info, &join->table, &join->width);
+        status = bind_table(s, join->name, join->alias, join->info, &join->table, &join->width);
         if (status != DB_OK) return status;
     }
     join->start = s->input_width;
@@ -5668,12 +5670,12 @@ static db_status_t compile_index(db_stmt_t *s)
             if (s->if_exists) return DB_OK;
             return db_fail(s->db, DB_NOT_FOUND, 0, "unknown index");
         }
-        status = bind_table(s, owner->name, INFO_NONE, &s->table, &s->left_width);
+        status = bind_table(s, owner->name, NULL, INFO_NONE, &s->table, &s->left_width);
         if (status == DB_OK) s->table_version = s->table->version;
         return status;
     }
     s->plan = "CREATE INDEX";
-    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    status = bind_table(s, s->table_name, NULL, INFO_NONE, &s->table, &s->left_width);
     if (status != DB_OK) return status;
     t = s->table;
     s->table_version = t->version;
@@ -5709,7 +5711,7 @@ static db_status_t compile_constraint(db_stmt_t *s)
     db_status_t status;
     if (s->kind == ST_CREATE_INDEX || s->kind == ST_DROP_INDEX) return compile_index(s);
     s->plan = "ALTER TABLE";
-    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    status = bind_table(s, s->table_name, NULL, INFO_NONE, &s->table, &s->left_width);
     if (status != DB_OK) return status;
     t = s->table;
     s->table_version = t->version;
@@ -5979,7 +5981,7 @@ static db_status_t compile_merge(db_stmt_t *s)
     db_status_t status;
     s->plan = s->delta == DELTA_OLD ? "MERGE | OLD TABLE" : s->delta == DELTA_NEW ? "MERGE | NEW TABLE" :
               s->delta == DELTA_FINAL ? "MERGE | FINAL TABLE" : "MERGE";
-    status = bind_table(s, s->table_name, INFO_NONE, &s->table, &s->left_width);
+    status = bind_table(s, s->table_name, NULL, INFO_NONE, &s->table, &s->left_width);
     if (status != DB_OK) return status;
     width = ds_vec_size(&s->table->columns);
     for (i = 0; i < ds_vec_size(&s->merge_clauses); i++) {
@@ -6173,7 +6175,7 @@ db_status_t db_compile(db_stmt_t *s)
             s->table->plan_refs++;
             s->left_width = ds_vec_size(&s->table->columns);
         } else {
-            status = bind_table(s, s->table_name, s->info, &s->table, &s->left_width);
+            status = bind_table(s, s->table_name, s->alias, s->info, &s->table, &s->left_width);
             if (status != DB_OK) return status;
         }
     }

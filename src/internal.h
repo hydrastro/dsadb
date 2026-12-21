@@ -3177,7 +3177,7 @@ db_status_t db_ivm_forget(db_t *db, const char *key, int schema);
 db_status_t db_ivm_maintain(db_t *db, size_t mark);
 int db_ivm_reads(db_t *db, db_table_t *t);
 db_status_t db_ivm_guard(db_stmt_t *s);
-db_table_t *db_ivm_shadow(db_t *db, db_table_t *t);
+db_table_t *db_ivm_shadow(db_t *db, db_table_t *t, const char *name);
 void db_ivm_free(db_t *db);
 /* A statement's changes for the incremental views: kept now, or with
  * incremental_maintenance = commit noted for the transaction's end; the

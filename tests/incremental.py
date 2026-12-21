@@ -6,7 +6,8 @@ Each seed fills two tables, a dimension and a fact table whose rows cascade
 from it, creates incremental views of every kind over them (groups with
 COUNT, SUM, AVG, MIN, MAX and other aggregates, a whole-table aggregate,
 DISTINCT, rows of a join, GROUP BY expressions, ordinals and output names,
-HAVING over aggregates listed or not),
+HAVING over aggregates listed or not, self-joins, left, right and full
+outer joins),
 then runs random statements: inserts, updates, deletes, cascades through the
 foreign key, MERGE, upserts, a trigger that changes the other table, rolled
 back transactions and savepoints, TRUNCATE and REFRESH. After every
@@ -69,6 +70,19 @@ VIEWS = [
     ("rich", "SELECT d.g, SUM(f.v) AS s, MAX(f.x) AS mx FROM fact f JOIN dim d ON f.d = d.id GROUP BY d.g "
              "HAVING SUM(f.v) > 10 AND MIN(f.k) < 5"),
     ("few", "SELECT t, AVG(x) AS ax FROM fact GROUP BY t HAVING COUNT(*) BETWEEN 2 AND 6"),
+    # A table read twice: each of its FROM items changes alone.
+    ("peers", "SELECT a.k, COUNT(*) AS n, SUM(b.v) AS s FROM fact a JOIN fact b ON a.k = b.k AND a.id < b.id "
+              "GROUP BY a.k"),
+    ("twins", "SELECT a.id AS first, b.id AS second, a.t FROM fact a JOIN fact b ON a.t = b.t AND a.id < b.id "
+              "WHERE a.k > 3"),
+    ("kin", "SELECT DISTINCT d.g, a.k FROM fact a JOIN fact b ON a.d = b.d AND a.id <> b.id JOIN dim d ON d.id = a.d"),
+    # Outer joins: the side kept whole adjusts, the other runs the query.
+    ("lefty", "SELECT d.g, COUNT(f.id) AS n, SUM(f.v) AS s, MAX(f.k) AS mk FROM dim d LEFT JOIN fact f "
+              "ON f.d = d.id AND f.k > 3 GROUP BY d.g"),
+    ("orphans", "SELECT f.id, f.k, d.g FROM fact f LEFT JOIN dim d ON f.d = d.id AND d.w > 20"),
+    ("everyone", "SELECT COUNT(*) AS n, COUNT(d.id) AS nd, COUNT(f.id) AS nf, SUM(f.v) AS s FROM dim d "
+                 "FULL JOIN fact f ON f.d = d.id AND f.k > 4"),
+    ("righty", "SELECT DISTINCT d.g, f.k FROM fact f RIGHT JOIN dim d ON f.d = d.id"),
     # Views over views: kept by the writes that keep the ones they read.
     ("totals", "SELECT SUM(n) AS rows, MAX(s) AS top, COUNT(*) AS groups FROM counts"),
     ("labels", "SELECT r.g, COUNT(*) AS n FROM rows r GROUP BY r.g"),
@@ -81,8 +95,6 @@ REFUSED = [
     "SELECT k FROM fact LIMIT 3",
     "SELECT k FROM fact WHERE k IN (SELECT id FROM dim)",
     "SELECT k, ROW_NUMBER() OVER (ORDER BY k) FROM fact",
-    "SELECT f.k FROM fact f LEFT JOIN dim d ON f.d = d.id",
-    "SELECT a.k FROM fact a JOIN fact b ON a.id = b.id",
     "SELECT k, RANDOM() FROM fact",
     "SELECT k, CURRENT_TIMESTAMP FROM fact",
     "SELECT k FROM fact UNION SELECT id FROM dim",
@@ -157,6 +169,7 @@ class Run:
         self.rng = rng
         self.checks = checks
         self.deferred = deferred
+        self.committing = False    # incremental_maintenance = commit set (after the views are made)
         self.db = db or dsadb.connect(memory_limit=256 << 20)
         self.views = []
         self.next_fact = 1
@@ -196,6 +209,7 @@ class Run:
         self.compare("created")
         if self.deferred:
             db.execute("SET incremental_maintenance = commit")
+            self.committing = True
 
     def add_dim(self):
         ident = self.next_dim
@@ -297,7 +311,7 @@ class Run:
         rng = self.rng
         dims = list(self.dims)
         db.execute("BEGIN")
-        self.before = self.held() if self.deferred else None
+        self.before = self.held() if self.committing else None
         self.statement_in()
         if rng.random() < 0.5:
             db.execute("SAVEPOINT s")
@@ -318,7 +332,7 @@ class Run:
         else:
             db.execute("COMMIT")
             self.compare("COMMIT")
-        if self.deferred:
+        if self.committing:
             db.execute("SET incremental_maintenance = commit")
             self.before = None
 
