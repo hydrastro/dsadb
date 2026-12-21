@@ -70,9 +70,9 @@ keys](paged-secondary.md#typed-keys) extend them to BIGINT, DATE,
 TIMESTAMP, DOUBLE (ranges too), TEXT and BYTEA (equality) columns, so a
 paged map's sweep reads its deadline index. Live readers merge
 sparse edits in slot order.
-The paged writer supports single-column keys with set-wise UNIQUE
-checks through the postings (a shared validation scan without them),
-atomic key swaps and rollback.
+The paged writer supports single-column and composite keys with set-wise
+UNIQUE checks through the postings (a shared validation scan without
+them), atomic key swaps and rollback.
 Offline rebuild and compaction can output either format. The setting
 defaults to off.
 

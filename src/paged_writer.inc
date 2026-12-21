@@ -478,11 +478,14 @@ int db_paged_allowed(const db_stmt_t *s)
            s->kind == ST_SET_TRANSACTION || s->kind == ST_SET_ZONE || s->kind == ST_SET_SCHEMA;
 }
 
-/* An INTEGER column, or one the base has typed postings for. */
-static int paged_posting_column(db_table_t *t, size_t i)
+/* A key's first column: an INTEGER, or one the base has typed postings
+ * for; a composite key's must have postings (typed postings give them
+ * to the columns that lead composite keys). */
+static int paged_posting_column(db_table_t *t, size_t i, size_t count)
 {
-    return i < ds_vec_size(&t->columns) &&
-           (((db_column_t *)ds_vec_at(&t->columns, i))->type == DB_INTEGER || db_disk_secondary_column(t, i));
+    if (!count || i >= ds_vec_size(&t->columns)) return 0;
+    if (db_disk_secondary_column(t, i)) return 1;
+    return count == 1 && ((db_column_t *)ds_vec_at(&t->columns, i))->type == DB_INTEGER;
 }
 
 /* The v2 base remains immutable. Reads merge the latest slot versions
@@ -496,13 +499,13 @@ static int paged_secondary_write(db_stmt_t *s, db_table_t *t)
     if (!s->db->settings[DB_SETTING_PAGED_SECONDARY] || !db_isnap_secondary(t->disk->index)) return 0;
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
-        if (ix->count != 1 || !paged_posting_column(t, ix->columns[0]) ||
+        if (!paged_posting_column(t, ix->columns[0], ix->count) ||
             (ix->options.method != DB_METHOD_BTREE && ix->options.method != DB_METHOD_HASH)) return 0;
     }
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (s->upsert || s->skip_conflict || u->primary || u->overlaps || u->collated ||
-            u->count != 1 || !paged_posting_column(t, u->columns[0])) return 0;
+            !paged_posting_column(t, u->columns[0], u->count)) return 0;
     }
     return 1;
 }
@@ -861,43 +864,56 @@ typedef struct paged_unique_set {
     db_map_t values;
 } paged_unique_set_t;
 
-static int paged_key_changed(db_edit_t *edits, size_t n, size_t col)
+/* A UNIQUE key's values in a row, gathered into key: 0 when the row is
+ * exempt (one of them NULL, NULLs distinct). */
+static int paged_unique_key(const db_unique_t *u, const db_value_t *row, db_value_t *key)
 {
     size_t i;
-    const db_value_t *a, *b;
-    for (i = 0; i < n; i++) {
-        a = edits[i].before + col;
-        b = edits[i].after + col;
-        if (a->type != b->type || (a->type != DB_NULL && db_compare_values(a, b))) return 1;
+    int null;
+    null = 0;
+    for (i = 0; i < u->count; i++) {
+        key[i] = row[u->columns[i]];
+        if (key[i].type == DB_NULL) null = 1;
     }
+    return !null || u->nulls_not_distinct;
+}
+
+static int paged_key_changed(const db_unique_t *u, db_edit_t *edits, size_t n)
+{
+    size_t i, k;
+    const db_value_t *a, *b;
+    for (i = 0; i < n; i++)
+        for (k = 0; k < u->count; k++) {
+            a = edits[i].before + u->columns[k];
+            b = edits[i].after + u->columns[k];
+            if (a->type != b->type || (a->type != DB_NULL && db_compare_values(a, b))) return 1;
+        }
     return 0;
 }
 
 static db_status_t paged_new_values(db_stmt_t *s, paged_unique_set_t *set, ds_vec_t *items,
                                     db_edit_t *edits)
 {
-    const db_value_t *row, *value;
+    const db_value_t *row;
+    db_value_t key[DB_MAX_COLUMNS];
     db_unique_t *u;
-    size_t i, n, col;
+    size_t i, n;
     ds_status_t rc;
     u = set->key;
-    col = u->columns[0];
     n = ds_vec_size(items);
     for (i = 0; i < n; i++) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
         row = edits ? edits[i].after : *(db_value_t **)ds_vec_at(items, i);
-        value = row + col;
-        if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
-        rc = db_map_insert(&set->values, value, NULL);
+        if (!paged_unique_key(u, row, key)) continue;
+        rc = db_map_insert(&set->values, key, NULL);
         if (rc == DS_EXISTS) return db_unique_violation(s->db, u);
         if (rc != DS_OK) return db_store_error(s->db, rc);
     }
     if (edits) for (i = 0; i < n; i++) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        value = edits[i].before + col;
-        if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
-        if (!db_map_contains(&set->values, value)) continue;
-        rc = db_map_remove(&set->values, value, NULL);
+        if (!paged_unique_key(u, edits[i].before, key)) continue;
+        if (!db_map_contains(&set->values, key)) continue;
+        rc = db_map_remove(&set->values, key, NULL);
         if (rc != DS_OK) return db_store_error(s->db, rc);
     }
     return DB_OK;
@@ -925,18 +941,19 @@ static int paged_edited(const db_edit_t *edits, size_t n, unsigned long slot)
     return low < n && (unsigned long)edits[low].position == slot;
 }
 
-/* One set through its column's postings (paged_unique_probes), when the
- * base has them and a cursor fits the budget: the latest versions of the
- * rows whose posting codes are the values' (the base's postings merged
- * with the changed slots, pending writes among them), each compared
- * exactly. *probed 0: the caller scans instead. A NULL value (NULLS NOT
- * DISTINCT) has no posting: scan. */
+/* One set through its first column's postings (paged_unique_probes),
+ * when the base has them and a cursor fits the budget: the latest
+ * versions of the rows whose posting codes are the first values' (the
+ * base's postings merged with the changed slots, pending writes among
+ * them), each key compared exactly. *probed 0: the caller scans instead.
+ * A NULL first value (NULLS NOT DISTINCT) has no posting: scan. */
 static db_status_t paged_unique_probe(db_stmt_t *s, paged_unique_set_t *set, db_edit_t *edits, size_t n,
                                       int *probed)
 {
     db_stmt_t reader;
     db_unique_t *u;
     const db_value_t *row, *value;
+    db_value_t tuple[DB_MAX_COLUMNS];
     const void *key;
     void *payload;
     unsigned long *pairs;
@@ -974,7 +991,7 @@ static db_status_t paged_unique_probe(db_stmt_t *s, paged_unique_set_t *set, db_
         }
     table_scan(&reader, s->db, s->table);
     reader.page_own = 1;
-    reader.page_columns[column] = 1;
+    for (k = 0; k < u->count; k++) reader.page_columns[u->columns[k]] = 1;
     reader.page_secondary_column = column;
     status = db_disk_seek_secondary_intervals(&reader, pairs, count);
     db_free(s->db, pairs);
@@ -985,8 +1002,7 @@ static db_status_t paged_unique_probe(db_stmt_t *s, paged_unique_set_t *set, db_
     *probed = 1;
     while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
         if (edits && paged_edited(edits, n, reader.disk_scan->slot - 1)) continue;
-        value = row + column;
-        if (value->type != DB_NULL && db_map_contains(&set->values, value)) {
+        if (paged_unique_key(u, row, tuple) && db_map_contains(&set->values, tuple)) {
             status = db_unique_violation(s->db, u);
             break;
         }
@@ -1004,20 +1020,21 @@ static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t **sets, si
 {
     db_stmt_t reader;
     db_unique_t *u;
-    const db_value_t *row, *value;
+    const db_value_t *row;
+    db_value_t key[DB_MAX_COLUMNS];
     db_status_t status;
-    size_t i, j;
+    size_t i, j, k;
     table_scan(&reader, s->db, s->table);
     reader.page_own = 1;
-    for (j = 0; j < count; j++) reader.page_columns[sets[j]->key->columns[0]] = 1;
+    for (j = 0; j < count; j++)
+        for (k = 0; k < sets[j]->key->count; k++) reader.page_columns[sets[j]->key->columns[k]] = 1;
     i = 0;
     while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
         if (edits && i < n && edits[i].position == reader.disk_scan->slot - 1) { i++; continue; }
         for (j = 0; j < count; j++) {
             u = sets[j]->key;
-            value = row + u->columns[0];
-            if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
-            if (db_map_contains(&sets[j]->values, value)) {
+            if (!paged_unique_key(u, row, key)) continue;
+            if (db_map_contains(&sets[j]->values, key)) {
                 status = db_unique_violation(s->db, u);
                 break;
             }
@@ -1045,7 +1062,7 @@ static db_status_t paged_unique_group(db_stmt_t *s, ds_vec_t *items, size_t firs
     for (i = first; i < end; i++) {
         if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
         u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
-        if (edits && !paged_key_changed(edits, n, u->columns[0])) continue;
+        if (edits && !paged_key_changed(u, edits, n)) continue;
         status = db_tuple_map_db(s->db, &sets[count].values, &u->count, 0, DB_MAP_ROLE_OTHER);
         if (status != DB_OK) break;
         sets[count].key = u;

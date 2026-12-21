@@ -75,7 +75,8 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
 - With [paged_secondary](paged-secondary.md) enabled on a v2 base,
   ordinary single-column integer secondary and UNIQUE keys are supported,
   and on a base with [typed keys](paged-secondary.md#typed-keys) those on
-  BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BYTEA columns too. New UNIQUE
+  BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BYTEA columns too, and
+  composite ones whose first column has postings. New UNIQUE
   values are looked up through the postings, or share a validation scan
   ([how](paged-secondary.md#live-edits)). Unchanged keys and complete swaps
   need neither. ON CONFLICT on tables with these unique keys still needs

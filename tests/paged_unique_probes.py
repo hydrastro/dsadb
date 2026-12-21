@@ -11,6 +11,9 @@ DOUBLEs within 2^-20), so violations are frequent and codes collide.
 Inserts of several rows, moves, swaps and cycles of values between rows,
 deletes followed by reinserting the value, savepoints and rollback must
 give the same outcome (done, or 23505) and the same rows everywhere.
+Composite keys get postings on their first column: a composite index
+and two composite UNIQUE keys (one NULLS NOT DISTINCT) take the same
+random statements, and reads on the first column use the postings.
 """
 from pathlib import Path
 import importlib.util
@@ -194,7 +197,129 @@ def history(root):
     return outcomes
 
 
+M_SCHEMA = ("CREATE TABLE m(k INT PRIMARY KEY, a INT, b TEXT, c TIMESTAMP, d BIGINT, w INT, "
+            "UNIQUE (b, d), UNIQUE NULLS NOT DISTINCT (c, a))",
+            "CREATE INDEX m_ab ON m(a, b)")
+M_VALUES = {"a": list(range(-3, 4)), "b": ["p", "q", "pq", ""], "c": TIMES[:4], "d": BIG[:4]}
+M_COLUMNS = ("a", "b", "c", "d")
+
+
+def m_literal(column, value):
+    return literal({"a": "e", "b": "b", "c": "c", "d": "a"}[column], value)
+
+
+def m_pick(rng, column):
+    return None if rng.random() < 0.1 else rng.choice(M_VALUES[column])
+
+
+def m_statement(rng, keys, shadow):
+    r = rng.random()
+    column = rng.choice(M_COLUMNS)
+    if r < 0.35:
+        rows = []
+        for _ in range(rng.choice((1, 2))):
+            keys[0] += 1
+            rows.append("(%d, %s, %d)" % (keys[0], ", ".join(m_literal(c, m_pick(rng, c)) for c in M_COLUMNS),
+                                          rng.randint(0, 9)))
+        return "INSERT INTO m VALUES %s" % ", ".join(rows)
+    if r < 0.7:
+        return "UPDATE m SET %s = %s WHERE k = %d" % (column, m_literal(column, m_pick(rng, column)),
+                                                      rng.randint(1, keys[0]))
+    if r < 0.85:
+        ks = [rng.randint(1, keys[0]) for _ in range(rng.choice((2, 3)))]
+        rows = [shadow.execute("SELECT %s FROM m WHERE k = %d" % (column, k)) for k in ks]
+        values = [row[0][0] if row else None for row in rows]
+        if column == "c":
+            values = [None if v is None else v.replace("T", " ") for v in values]
+        cases = " ".join("WHEN k = %d THEN %s" % (k, m_literal(column, values[(i + 1) % len(ks)]))
+                         for i, k in enumerate(ks))
+        return "UPDATE m SET %s = CASE %s END WHERE k IN (%s)" % (column, cases, ", ".join(map(str, ks)))
+    return "DELETE FROM m WHERE k = %d" % rng.randint(1, keys[0])
+
+
+def composite(root):
+    rng = random.Random(1357)
+    paths = [root / name for name in ("m_probed", "m_scanned", "m_shadow")]
+    for i, path in enumerate(paths):
+        with dsadb.connect(live=str(path)) as db:
+            if i < 2:
+                db.execute("SET paged_secondary = on")
+            for sql in M_SCHEMA:
+                db.execute(sql)
+            db.execute("INSERT INTO m SELECT value, value %% 50, 'r' || CAST(value AS TEXT), "
+                       "TIMESTAMP '2001-01-01 00:00:00' + value * INTERVAL '1' MINUTE, value, value %% 10 "
+                       "FROM generate_series(1, %d)" % ROWS)
+            db.vacuum_indexed()
+    reads = {}
+    for path, probes in ((paths[0], "on"), (paths[1], "off")):
+        with dsadb.connect(live=str(path), paged_write=True) as db:
+            db.execute("SET paged_secondary = on")
+            db.execute("SET paged_unique_probes = %s" % probes)
+            before = db.indexed_stats["data_reads"]
+            db.execute("BEGIN")
+            db.execute("INSERT INTO m VALUES(99999, 7, 'zz', TIMESTAMP '2050-01-01', 5, 1)")
+            db.execute("ROLLBACK")
+            reads[probes] = db.indexed_stats["data_reads"] - before
+    assert reads["on"] <= 2 < 10 < reads["off"], reads
+    keys = [ROWS]
+    outcomes = {}
+    reads = ("SELECT k FROM m WHERE a = 2", "SELECT k FROM m WHERE a BETWEEN -1 AND 1",
+             "SELECT k FROM m WHERE a IN (0, 3) AND b = 'p'", "SELECT k FROM m WHERE b = 'q'",
+             "SELECT k FROM m WHERE c = TIMESTAMP '%s' AND a = 1" % TIMES[0])
+    for epoch in range(4):
+        with dsadb.connect(live=str(paths[0]), paged_write=True) as p, \
+                dsadb.connect(live=str(paths[1]), paged_write=True) as q, \
+                dsadb.connect(live=str(paths[2])) as r:
+            copies = (p, q, r)
+            p.execute("SET paged_secondary = on")
+            q.execute("SET paged_secondary = on")
+            q.execute("SET paged_unique_probes = off")
+            if epoch == 0:
+                for sql in reads:
+                    check(" ".join(row[0] for row in p.execute("EXPLAIN " + sql)).count("SECONDARY KEY") > 0,
+                          True, ("composite first column", sql))
+            if epoch % 2:
+                for c in copies:
+                    c.execute("BEGIN")
+            for j in range(120):
+                if epoch % 2 and j == 60:
+                    for c in copies:
+                        c.execute("SAVEPOINT s")
+                if epoch % 2 and j == 100:
+                    for c in copies:
+                        c.execute("ROLLBACK TO s")
+                sql = m_statement(rng, keys, r)
+                got = []
+                for c in copies:
+                    try:
+                        c.execute(sql)
+                        got.append("done")
+                    except dsadb.Error as e:
+                        got.append(e.sqlstate if e.status == "CONSTRAINT" else e.status)
+                check(got[0], got[2], sql)
+                check(got[1], got[2], sql)
+                outcomes[got[2]] = outcomes.get(got[2], 0) + 1
+                if j % 30 == 29:
+                    for sql in reads + ("SELECT * FROM m ORDER BY k",):
+                        want = sorted(r.execute(sql))
+                        check(sorted(p.execute(sql)), want, (epoch, j, sql))
+                        check(sorted(q.execute(sql)), want, (epoch, j, sql))
+            if epoch % 2:
+                for c in copies:
+                    c.execute("COMMIT")
+            p.integrity_check()
+    assert outcomes.get("23505", 0) > 40 and outcomes.get("done", 0) > 150, outcomes
+    with dsadb.connect(live=str(paths[0]), reader=True) as p, dsadb.connect(live=str(paths[2])) as r:
+        p.execute("SELECT set_config('paged_secondary', 'on', false)")
+        for sql in reads + ("SELECT * FROM m ORDER BY k",):
+            check(sorted(p.execute(sql)), sorted(r.execute(sql)), ("reopened", sql))
+    return outcomes
+
+
 with tempfile.TemporaryDirectory() as work:
     seen = history(Path(work))
+    more = composite(Path(work))
+    for outcome, count in more.items():
+        seen[outcome] = seen.get(outcome, 0) + count
 print("paged UNIQUE probes: %d checks passed (%d done, %d violations)" %
       (CHECKS[0], seen.get("done", 0), seen.get("23505", 0)))

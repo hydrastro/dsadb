@@ -59,8 +59,9 @@ than a sequential scan.
   over a quarter of the table. These are initial cost limits.
 - A writer with the setting enabled on a v2 base accepts ordinary
   single-column integer B-tree and hash indexes, and those on the typed
-  columns the base has postings for. A single-column UNIQUE constraint or
-  unique index on such a column also works, including NULLS NOT DISTINCT.
+  columns the base has postings for, and composite ones whose first column
+  has postings. A UNIQUE constraint or unique index on such columns also
+  works, single-column or composite, including NULLS NOT DISTINCT.
   The other [paged writer restrictions](paged-writer.md) still apply.
   ON CONFLICT on tables with a secondary UNIQUE key needs a resident writer.
 - Rebuild a live base with --set paged_secondary=on --vacuum-indexed.
@@ -156,18 +157,19 @@ nondeleted slot, even on a miss. Large deltas can make this expensive.
 Before staging an INSERT or UPDATE, the writer skips unchanged UNIQUE
 columns. For each changed column it checks for duplicates among the
 proposed rows, then removes keys already owned by those same slots.
-A swap or cycle that introduces no new key needs no validation.
-The new keys of a column the base has postings for are looked up through
-them (`paged_unique_probes`, on by default; build option
-`DSADB_DEFAULT_PAGED_UNIQUE_PROBES`): the cursor reads the latest version
-of each row whose posting code is a new key's, the changed slots and
-earlier pending changes among them, and compares it exactly, so a check
-reads a few rows rather than the table. A NULL key of a NULLS NOT
-DISTINCT constraint has no posting, and a cursor needs memory for a
-stripe's postings and few enough changed slots (as for reads above): the
-remaining sets share one pass over the visible rows, the only check with
-the setting off. On memory pressure the writer retries in smaller groups
-before staging. At worst it checks one constraint at a time.
+A swap or cycle that introduces no new key needs no validation. The new
+keys of a column the base has postings for (a composite key's: its first
+column's) are looked up through them (`paged_unique_probes`, on by
+default; build option `DSADB_DEFAULT_PAGED_UNIQUE_PROBES`): the cursor
+reads the latest version of each row whose posting code is a new key's,
+the changed slots and earlier pending changes among them, and compares
+it exactly, so a check reads a few rows rather than the table. A NULL
+key of a NULLS NOT DISTINCT constraint has no posting, and a cursor
+needs memory for a stripe's postings and few enough changed slots (as
+for reads above): the remaining sets share one pass over the visible
+rows, the only check with the setting off. On memory pressure the writer
+retries in smaller groups before staging. At worst it checks one
+constraint at a time.
 
 `python3 bench/paged_unique.py --rows 100000` checks row counts and
 measures unrelated updates, swaps, fresh keys and inserts with the
@@ -216,10 +218,12 @@ as well. The size-aware C entry points still accept older configurations.
 
 ## Format and recovery
 
-The setting selects DSIX/DSLI version 2 for new indexed output (4 when the
-index holds a table keyed by BIGINT: [the wide layout](paged-writer.md#bigint-keys),
-3 without the setting). Version 1 remains the default. DSDB rows, DSDL records and WAL bytes are unchanged.
-Both versions open with either setting in the new reader. Old binaries
+The setting selects DSIX/DSLI version 2 for new indexed output: 4 when
+the index holds a table keyed by BIGINT ([the wide
+layout](paged-writer.md#bigint-keys), 3 without the setting), 6 and 8
+with [typed keys](#typed-keys). Version 1 remains the default. DSDB
+rows, DSDL records and WAL bytes are unchanged. All versions open with
+either setting in the new reader. Old binaries
 reject a v2 snapshot and ignore a v2 live sidecar. Keep the old image until
 validation succeeds. To export for an old binary, use the new reader to
 load the snapshot in resident mode and save a new one with the setting off.
@@ -275,5 +279,6 @@ rebuild, compaction, and paged commits with and without a private spill.
 On reopen it checks both the superseded and newly visible keys. These
 process-exit tests keep kernel buffers intact. Full power loss with torn
 writes to the v2 sidecar is a separate failure model.
-Persistent delta trees, online rebuild, composite keys, ranges on TEXT,
-and keys on NUMERIC, TIME and collated TEXT columns remain open.
+Persistent delta trees, online rebuild, postings on a composite key's
+other columns, ranges on TEXT, and keys on NUMERIC, TIME and collated
+TEXT columns remain open.
