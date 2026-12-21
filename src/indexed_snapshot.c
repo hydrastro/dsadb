@@ -663,7 +663,9 @@ void db_live_index_open(db_t *db)
     fd = db_live_index_descriptor(db);
     if (fd < 0) return;
     page = db_store_keys(db) ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+    /* No link (0) is a generation an online compaction has just replaced:
+     * opened with its pages, it is still theirs. */
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink > 1 ||
         info.st_size < 3 * (off_t)page || info.st_size % (off_t)page) {
         (void)close(fd);
         return;

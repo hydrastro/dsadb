@@ -1048,6 +1048,11 @@ static db_status_t open_member(db_t *db, const char *name, int creating,
     if (file < 0) return !creating && errno == ENOENT ? DB_CORRUPT : DB_IO;
     *fd = file;
     if (fstat(file, info) != 0) return DB_IO;
+    /* No link left: an online compaction removed it as it was opened. */
+    if (S_ISREG(info->st_mode) && !info->st_nlink && !creating) {
+        db->live->vanished = 1;
+        return DB_CORRUPT;
+    }
     if (!S_ISREG(info->st_mode) || info->st_nlink != 1) return DB_FORMAT;
     return DB_OK;
 }
