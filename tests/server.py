@@ -1019,21 +1019,6 @@ def authentication(psycopg, program, root):
         server.stop()
 
 
-def store_size(directory):
-    """The size of the store's data file in the generation it is in (a
-    background compaction makes the next: dsadb.pages.N)."""
-    try:
-        with open(os.path.join(directory, "dsadb.generation")) as f:
-            name = "dsadb.pages.%d" % int(f.read())
-    except FileNotFoundError:
-        name = "dsadb.pages"
-    try:
-        return os.path.getsize(os.path.join(directory, name))
-    except FileNotFoundError:
-        # Between the rename and a read of the generation: the next one.
-        return store_size(directory)
-
-
 def rewrites(psycopg, program, root):
     """--set values are every connection's; a store due for a rewrite is
     rewritten while connections keep transactions open (the server waits
@@ -1047,7 +1032,10 @@ def rewrites(psycopg, program, root):
         check(setup.execute("SHOW synchronous_commit").fetchone(), ("off",), "--set reaches connections, too")
         setup.execute("CREATE TABLE rw (id INTEGER PRIMARY KEY, v INTEGER)")
         setup.execute("INSERT INTO rw SELECT g, 0 FROM generate_series(0, 999) AS t(g)")
-        sizes = []
+        # The store's own counters say whether it was rewritten: each
+        # rewrite starts a generation, each background one is counted.
+        counters = "SELECT generation, background_finished FROM dsadb_store"
+        before = setup.execute(counters).fetchone()
         failures = []
 
         def writer(seed):
@@ -1067,14 +1055,15 @@ def rewrites(psycopg, program, root):
         threads = [threading.Thread(target=writer, args=(k,)) for k in range(2)]
         for t in threads:
             t.start()
-        while any(t.is_alive() for t in threads):
-            sizes.append(store_size(directory))
-            time.sleep(0.05)
         for t in threads:
             t.join()
-        sizes.append(store_size(directory))
         check(failures, [], "the writers")
-        check(any(b < a for a, b in zip(sizes, sizes[1:])), True, ("rewritten under load", sizes))
+        deadline = time.monotonic() + 30
+        after = setup.execute(counters).fetchone()
+        while after[0] == before[0] and time.monotonic() < deadline:
+            time.sleep(0.05)
+            after = setup.execute(counters).fetchone()
+        check(after[0] > before[0], True, ("rewritten under load", before, after))
         total = setup.execute("SELECT sum(v) FROM rw").fetchone()
         check(total, (90000,), "every update")
         setup.close()
