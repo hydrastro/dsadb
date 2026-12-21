@@ -1598,20 +1598,29 @@ static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
     read_bytes(s, NULL, size);
 }
 
-static db_value_t *read_columns(snapshot_stream_t *s, db_table_t *table, const unsigned char *used)
+/* A row's cells into row, whose cells are clear: those used decoded,
+ * the others passed over. */
+static int fill_columns(snapshot_stream_t *s, db_table_t *table, const unsigned char *used, db_value_t *row)
 {
     size_t i, width;
-    db_value_t *row;
     width = ds_vec_size(&table->columns);
-    row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
-    if (!row) { s->status = db_alloc_error(s->db); return NULL; }
     for (i = 0; i < width && s->status == DB_OK; i++) {
         db_column_t *col;
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (!used || used[i]) read_cell(s, col, &row[i]);
         else skip_cell(s, col);
     }
-    if (s->status != DB_OK) { db_row_destroy(s->db, row, width); return NULL; }
+    return s->status == DB_OK;
+}
+
+static db_value_t *read_columns(snapshot_stream_t *s, db_table_t *table, const unsigned char *used)
+{
+    size_t width;
+    db_value_t *row;
+    width = ds_vec_size(&table->columns);
+    row = (db_value_t *)db_calloc(s->db, width, sizeof(*row));
+    if (!row) { s->status = db_alloc_error(s->db); return NULL; }
+    if (!fill_columns(s, table, used, row)) { db_row_destroy(s->db, row, width); return NULL; }
     return row;
 }
 
@@ -1932,6 +1941,9 @@ typedef struct db_disk_scan {
     /* Replacement rows, read beside the base pages (side_stream). */
     snapshot_stream_t *side;
     int side_refused;
+    /* The last row's buffer, its cells clear, for the next row when the
+     * consumer leaves rows to the cursor (page_own off). */
+    db_value_t *spare;
 } db_disk_scan_t;
 
 static disk_location_t bookmark(snapshot_stream_t *stream)
@@ -2638,6 +2650,7 @@ void db_disk_close(db_stmt_t *s)
     block_unpin(s->db, scan);
     db_row_destroy(s->db, scan->row, ds_vec_size(&s->table->columns));
     s->page_stats.page_reads += scan->stream.pager.misses;
+    db_free(s->db, scan->spare);
     if (scan->side) {
         s->page_stats.page_reads += scan->side->pager.misses;
         ds_pager_discard(&scan->side->pager);
@@ -3687,6 +3700,32 @@ static snapshot_stream_t *side_stream(db_stmt_t *s, db_disk_scan_t *scan)
     return side;
 }
 
+/* The cursor's last row: kept as the next row's buffer unless the
+ * consumer owns its rows. */
+static void recycle_row(db_stmt_t *s, db_disk_scan_t *scan, size_t width)
+{
+    size_t i;
+    if (!scan->row) return;
+    if (s->page_own || scan->spare) db_row_destroy(s->db, scan->row, width);
+    else {
+        for (i = 0; i < width; i++) db_value_release(s->db, &scan->row[i]);
+        memset(scan->row, 0, width * sizeof(*scan->row));
+        scan->spare = scan->row;
+    }
+    scan->row = NULL;
+}
+
+static db_value_t *decode_row(db_stmt_t *s, db_disk_scan_t *scan, snapshot_stream_t *stream)
+{
+    db_value_t *row;
+    row = scan->spare;
+    scan->spare = NULL;
+    if (!row) return read_columns(stream, s->table, s->page_columns);
+    if (fill_columns(stream, s->table, s->page_columns, row)) return row;
+    db_row_destroy(s->db, row, ds_vec_size(&s->table->columns));
+    return NULL;
+}
+
 /* Whether the cursor visits probed slots or keys rather than ranges.
  * scan_fallback: a DOUBLE key several integer keys round to reads every
  * block, the WHERE deciding. */
@@ -3739,8 +3778,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     if (disk->index && use_slots) return next_indexed_id(s, scan, out);
     for (;;) {
         if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
-        db_row_destroy(s->db, scan->row, width);
-        scan->row = NULL;
+        recycle_row(s, scan, width);
         if (scan->block) {
             if (scan->at < scan->stop) {
                 size_t at;
@@ -3828,7 +3866,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
             }
             seek_location(side, edit ? *edit : record->values);
             if (side->status != DB_OK) return side->status;
-            scan->row = read_columns(side, s->table, s->page_columns);
+            scan->row = decode_row(s, scan, side);
             if (!scan->row) return side->status;
             s->page_stats.base_rows++;
             break;
@@ -3846,7 +3884,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         edit = edit_or_none(disk, physical, &edit_buffer, &status);
         if (status != DB_OK) return status;
         if (!edit && (!scan->wanted || scan->wanted[scan->wanted_at] == physical)) {
-            scan->row = read_columns(stream, s->table, s->page_columns);
+            scan->row = decode_row(s, scan, stream);
             if (!scan->row) return stream->status;
         } else skip_values(stream, s->table);
         if (stream->status != DB_OK) return stream->status;
@@ -3860,13 +3898,13 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         side = side_stream(s, scan);
         if (side) {
             seek_location(side, *edit);
-            scan->row = read_columns(side, s->table, s->page_columns);
+            scan->row = decode_row(s, scan, side);
             if (!scan->row) return side->status;
             break;
         }
         resume = bookmark(stream);
         seek_location(stream, *edit);
-        scan->row = read_columns(stream, s->table, s->page_columns);
+        scan->row = decode_row(s, scan, stream);
         if (!scan->row) return stream->status;
         seek_location(stream, resume);
         if (stream->status != DB_OK) return stream->status;
