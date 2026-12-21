@@ -17,6 +17,10 @@
 #define INDEX_VALUE_BYTES 24
 #define INDEX_VERSION 1
 #define POSTING_VERSION 2
+/* 3 and 4: 1 and 2 with tables keyed by BIGINT indexed too, when every
+ * key fits the 32-bit key suffix (snapshot.c indexed_table). */
+#define WIDE_VERSION 3
+#define WIDE_POSTING_VERSION 4
 
 struct db_isnap {
     db_t *db;
@@ -24,7 +28,7 @@ struct db_isnap {
     ds_pager_t pager;
     ds_pbtree_t tree;
     unsigned long pages, capacity, index_pages;
-    int writing, ready, secondary;
+    int writing, ready, secondary, wide;
     db_indexed_stats_t stats;
     db_live_index_stats_t live;
     unsigned long last_used;
@@ -35,17 +39,44 @@ int db_isnap_secondary(const db_isnap_t *x)
     return x->secondary;
 }
 
+int db_isnap_wide(const db_isnap_t *x)
+{
+    return x->wide;
+}
+
+/* A table keyed by BIGINT is written: a writer's index takes the wide
+ * layout (versions 3 and 4) when paged_bigint_keys allows it. */
+void db_isnap_need_wide(db_isnap_t *x)
+{
+    if (x->writing && x->db->settings[DB_SETTING_PAGED_BIGINT_KEYS]) x->wide = 1;
+}
+
 static unsigned long get_word(const unsigned char *src)
 {
     return (unsigned long)src[0] | ((unsigned long)src[1] << 8) |
            ((unsigned long)src[2] << 16) | ((unsigned long)src[3] << 24);
 }
 
+/* The header's version: postings (secondary) and wide keys, each a bit. */
+static unsigned long version_of(const db_isnap_t *x)
+{
+    return x->wide ? (x->secondary ? WIDE_POSTING_VERSION : WIDE_VERSION) :
+                     (x->secondary ? POSTING_VERSION : INDEX_VERSION);
+}
+
+static void read_version(db_isnap_t *x, const unsigned char *header)
+{
+    unsigned long version;
+    version = get_word(header + 4);
+    x->secondary = version == POSTING_VERSION || version == WIDE_POSTING_VERSION;
+    x->wide = version == WIDE_VERSION || version == WIDE_POSTING_VERSION;
+}
+
 static int supported_version(const unsigned char *header)
 {
     unsigned long version;
     version = get_word(header + 4);
-    return version == INDEX_VERSION || version == POSTING_VERSION;
+    return version >= INDEX_VERSION && version <= WIDE_POSTING_VERSION;
 }
 
 static void set_word(unsigned char *dst, unsigned long value)
@@ -362,7 +393,7 @@ db_status_t db_isnap_wrap(db_t *db, ds_page_store_t *store, int paged)
     x = (db_isnap_t *)db_alloc(db, sizeof(*x));
     if (!x) return db_alloc_error(db);
     init_views(x, db, store);
-    x->secondary = get_word(header + 4) == POSTING_VERSION;
+    read_version(x, header);
     x->pages = x->capacity = data;
     x->index_pages = index;
     status = paged ? open_tree(x) : DB_OK;
@@ -410,7 +441,7 @@ db_status_t db_isnap_encode(db_t *db, ds_page_store_t *file)
     if (status != DB_OK) return status;
     memset(header, 0, sizeof(header));
     memcpy(header, "DSIX", 4);
-    set_word(header + 4, x.secondary ? POSTING_VERSION : INDEX_VERSION);
+    set_word(header + 4, version_of(&x));
     set_word(header + 8, DB_PAGE_BYTES);
     set_word(header + 12, x.pages);
     set_word(header + 16, x.index_pages);
@@ -537,7 +568,7 @@ void db_live_index_open(db_t *db)
         !checked(header) || !supported_version(header) ||
         get_word(header + 8) != DB_PAGE_BYTES || !*db_store_instance(db) ||
         memcmp(header + 44, db->instance, 16)) goto ignore;
-    x->secondary = get_word(header + 4) == POSTING_VERSION;
+    read_version(x, header);
     pages = get_word(header + 12);
     count = ds_page_store_count(db->read_store);
     x->index_pages = get_word(header + 16);
@@ -579,7 +610,7 @@ static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long seria
     if (rc != DS_OK) return db_store_error(db, rc);
     memset(header, 0, sizeof(header));
     memcpy(header, "DSLI", 4);
-    set_word(header + 4, x->secondary ? POSTING_VERSION : INDEX_VERSION);
+    set_word(header + 4, version_of(x));
     set_word(header + 8, DB_PAGE_BYTES);
     set_word(header + 12, pages);
     set_word(header + 16, x->index_pages);

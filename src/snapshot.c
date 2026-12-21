@@ -490,18 +490,86 @@ static void emit_bytes(void *context, const unsigned char *bytes, size_t size)
     write_bytes((snapshot_stream_t *)context, bytes, size);
 }
 
-/* Only integer keys fit the 32-bit key suffix. Other tables retain
- * their ordinary DSDB range directory. The read and write orders agree. */
-static int indexed_table(db_table_t *table)
+/* Only keys of 32 bits fit the key suffix: an INTEGER's, or, in a wide
+ * index (paged_bigint_keys), a BIGINT's when every key of its table
+ * fits. A wide table whose keys do not has a descriptor marked UNINDEXED
+ * and nothing else in its spaces; like the other tables, it retains its
+ * ordinary DSDB range directory. The read and write orders agree. */
+#define UNINDEXED U32_MAX_VALUE
+
+static int indexed_bound(const db_value_t *value, int primary, unsigned long *out);
+static int disk_wide_fits(const db_table_t *table);
+
+static int wide_table(const db_table_t *table)
 {
-    return table->primary == DB_NONE ||
-           ((db_column_t *)ds_vec_at(&table->columns, table->primary))->type == DB_INTEGER;
+    return table->primary != DB_NONE &&
+           ((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, table->primary))->type == DB_BIGINT;
+}
+
+static int indexed_table(snapshot_stream_t *s, db_table_t *table)
+{
+    if (table->primary == DB_NONE ||
+        ((db_column_t *)ds_vec_at(&table->columns, table->primary))->type == DB_INTEGER) return 1;
+    if (!wide_table(table) || !s->index) return 0;
+    /* A writer's index turns wide at the first table that needs it: the
+     * tables before have the same layout either way, and an image with
+     * no such table stays readable by readers that predate the layout. */
+    db_isnap_need_wide(s->index);
+    return db_isnap_wide(s->index);
+}
+
+/* Whether a row's key fits the 32-bit suffix. */
+static int key_fits(const db_table_t *table, const db_value_t *row)
+{
+    unsigned long key;
+    if (table->primary == DB_NONE || row[table->primary].type == DB_INTEGER) return 1;
+    return indexed_bound(row + table->primary, 1, &key);
 }
 
 static unsigned long indexed_key(db_table_t *table, const db_value_t *row)
 {
+    unsigned long key;
     if (table->primary == DB_NONE) return 0;
-    return ((unsigned long)row[table->primary].u.basic.integer & U32_MAX_VALUE) ^ KEY_SIGN;
+    if (row[table->primary].type == DB_INTEGER)
+        return ((unsigned long)row[table->primary].u.basic.integer & U32_MAX_VALUE) ^ KEY_SIGN;
+    /* A wide table's keys fit (key_fits): the writers make sure. */
+    return indexed_bound(row + table->primary, 1, &key) ? key : 0;
+}
+
+/* A stored key as a value of the key column's type. */
+static void key_value(const db_table_t *table, unsigned long stored, db_value_t *out)
+{
+    db_key_t key;
+    long k;
+    k = (long)stored - 2147483647L - 1;
+    db_value_clear(out);
+    if (wide_table(table)) {
+        db_long_key(k, &key);
+        db_decode_bigint(&key, out);
+        return;
+    }
+    out->type = DB_INTEGER;
+    out->u.basic.integer = k;
+}
+
+/* Whether every key of a wide table fits, before its index is written:
+ * a resident table's rows, an indexed one's by construction, another's
+ * range directory. */
+static int wide_keys_fit(snapshot_stream_t *s, db_table_t *table, size_t slots)
+{
+    const db_value_t *row;
+    size_t i;
+    int fits;
+    if (!wide_table(table)) return 1;
+    if (table->disk) return disk_wide_fits(table);
+    fits = 1;
+    for (i = 0; i < slots && fits && s->status == DB_OK; i++) {
+        row = db_row_peek(s->db, table, db_slot(table, i), &s->held);
+        if (s->db->row_fault != DB_OK) s->status = db_row_fault_check(s->db);
+        else if (row && !key_fits(table, row)) fits = 0;
+    }
+    db_row_holder_release(s->db, &s->held);
+    return fits;
 }
 
 static void index_position(unsigned long *words, size_t position)
@@ -672,7 +740,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     db_unique_t *u;
     db_foreign_key_t *fk;
     db_check_t *check;
-    int explicit_ids, packed, extras;
+    int explicit_ids, packed, unindexed, extras;
     unsigned long descriptor[6], at;
     index_builder_t builder;
     size_t start;
@@ -834,14 +902,15 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     }
     write_u32(s, live);
     if (explicit_ids) write_u32(s, table->last_id);
-    packed = s->index && indexed_table(table);
+    packed = s->index && indexed_table(s, table);
+    unindexed = packed && !wide_keys_fit(s, table, slots);
     at = 0;
     if (packed) {
         index_position(descriptor, s->total);
         start_index(s, table, (unsigned long)live, explicit_ids && s->append_store, &builder);
     }
     if (table->disk) {
-        at = write_paged_rows(s, table, live, explicit_ids, packed ? &builder : NULL);
+        at = write_paged_rows(s, table, live, explicit_ids, packed && !unindexed ? &builder : NULL);
         slots = 0;
     }
     for (i = 0; i < slots && s->status == DB_OK; i++) {
@@ -852,14 +921,19 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             start = s->total;
             if (explicit_ids) write_u32(s, db_slot(table, i)->id);
             write_row(s, table, row);
-            if (packed && s->status == DB_OK) {
+            if (packed && !unindexed && s->status == DB_OK) {
                 write_index_entry(s, table, &builder, db_slot(table, i)->id, row, at, start, at + 1 == live);
                 at++;
             }
         }
     }
     db_row_holder_release(s->db, &s->held);
-    if (packed && s->status == DB_OK) {
+    if (packed && unindexed && s->status == DB_OK) {
+        descriptor[0] = descriptor[1] = descriptor[2] = descriptor[3] = UNINDEXED;
+        descriptor[4] = live;
+        descriptor[5] = table->last_id;
+        s->status = db_isnap_put(s->index, s->space, 0, descriptor);
+    } else if (packed && s->status == DB_OK) {
         index_position(descriptor + 2, s->total);
         descriptor[4] = at;
         descriptor[5] = table->last_id;
@@ -1546,6 +1620,23 @@ static size_t disk_ranges(db_disk_table_t *disk)
     return base_ranges(disk) + ds_vec_size(&disk->ranges);
 }
 
+/* Whether every key of a paged wide table fits 32 bits: an indexed
+ * one's do (its writers make sure), another's range directory says. */
+static int disk_wide_fits(const db_table_t *table)
+{
+    const disk_range_t *range;
+    unsigned long key;
+    size_t i;
+    if (table->disk->index) return 1;
+    for (i = 0; i < ds_vec_size(&table->disk->ranges); i++) {
+        range = (const disk_range_t *)ds_vec_at(&table->disk->ranges, i);
+        if (range->count && (range->key_min.type == DB_NULL || range->key_max.type == DB_NULL ||
+                             !indexed_bound(&range->key_min, 1, &key) || !indexed_bound(&range->key_max, 1, &key)))
+            return 0;
+    }
+    return 1;
+}
+
 static size_t logical_position(const unsigned long *v)
 {
     return (size_t)v[0] * PAYLOAD_BYTES + v[1];
@@ -1556,6 +1647,8 @@ static int valid_record(db_disk_table_t *disk, const unsigned long *v)
     return v[1] < PAYLOAD_BYTES && logical_position(v) >= disk->start &&
            logical_position(v) < disk->end;
 }
+
+static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long rows, snapshot_ids_t ids);
 
 static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
                                unsigned long rows, snapshot_ids_t ids)
@@ -1569,6 +1662,17 @@ static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
     }
     s->status = db_isnap_get(s->index, s->space, 0, v);
     if (s->status != DB_OK) return;
+    if (wide_table(table) && v[0] == UNINDEXED && v[1] == UNINDEXED && v[2] == UNINDEXED && v[3] == UNINDEXED) {
+        /* Its keys did not all fit: the ordinary range directory. */
+        if (v[4] != rows || v[5] != ids.maximum) {
+            corrupt(s);
+            return;
+        }
+        table->disk->secondary.count = 0;
+        s->entries++;
+        index_range(s, table, rows, ids);
+        return;
+    }
     disk = table->disk;
     disk->start = logical_position(v);
     disk->end = logical_position(v + 2);
@@ -1646,9 +1750,8 @@ static db_status_t indexed_range(db_t *db, db_table_t *table, size_t index,
     range->ids.maximum = disk->base_last;
     range->ids.previous = v[2] - 1;
     if (table->primary != DB_NONE) {
-        range->key_min.type = range->key_max.type = DB_INTEGER;
-        range->key_min.u.basic.integer = (long)v[4] - 2147483647L - 1;
-        range->key_max.u.basic.integer = (long)v[5] - 2147483647L - 1;
+        key_value(table, v[4], &range->key_min);
+        key_value(table, v[5], &range->key_max);
     }
     return DB_OK;
 }
@@ -3279,16 +3382,12 @@ db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out)
         status = find_indexed_row(s->db, s->table, last ? -1 : 1, last ? U32_MAX_VALUE : 0, 0, v);
         if (status == DB_DONE) return db_fail(s->db, DB_CORRUPT, 0, "missing live key extremum");
         if (status != DB_OK) return status;
-        out->type = DB_INTEGER;
-        out->u.basic.integer = (long)v[4] - 2147483647L - 1;
+        key_value(s->table, v[4], out);
         return DB_OK;
     }
     if (db_disk_indexed(s->table)) {
         db_value_clear(out);
-        if (s->table->disk->slots) {
-            out->type = DB_INTEGER;
-            out->u.basic.integer = (long)s->table->disk->meta[last ? 4 : 3] - 2147483647L - 1;
-        }
+        if (s->table->disk->slots) key_value(s->table, s->table->disk->meta[last ? 4 : 3], out);
         return DB_OK;
     }
     ranges = (disk_range_t *)ds_vec_data(&s->table->disk->ranges);
@@ -4102,8 +4201,26 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
     unsigned long at, id, descriptor[6];
     size_t start;
     db_value_t *row;
-    int packed;
-    packed = indexed_table(table);
+    int packed, unindexed;
+    packed = indexed_table(s, table);
+    unindexed = 0;
+    if (packed && wide_table(table)) {
+        /* A first pass over the rows: do all the keys fit? */
+        disk_location_t first;
+        snapshot_ids_t again;
+        first = bookmark(s);
+        again = ids;
+        for (at = 0; at < rows && s->status == DB_OK && !unindexed; at++) {
+            (void)next_id(s, &again);
+            if (s->status != DB_OK) return;
+            row = read_values(s, table);
+            if (!row) return;
+            unindexed = !key_fits(table, row);
+            db_row_destroy(s->db, row, ds_vec_size(&table->columns));
+        }
+        if (s->status != DB_OK) return;
+        seek_location(s, first);
+    }
     s->total = s->number * PAYLOAD_BYTES + s->position;
     if (packed) {
         index_position(descriptor, s->total);
@@ -4116,11 +4233,16 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
         row = read_values(s, table);
         if (!row) return;
         s->total = s->number * PAYLOAD_BYTES + s->position;
-        if (packed && s->status == DB_OK)
+        if (packed && !unindexed && s->status == DB_OK)
             write_index_entry(s, table, &builder, id, row, at, start, at + 1 == rows);
         db_row_destroy(s->db, row, ds_vec_size(&table->columns));
     }
-    if (packed && s->status == DB_OK) {
+    if (packed && unindexed && s->status == DB_OK) {
+        descriptor[0] = descriptor[1] = descriptor[2] = descriptor[3] = UNINDEXED;
+        descriptor[4] = rows;
+        descriptor[5] = ids.maximum;
+        s->status = db_isnap_put(s->index, s->space, 0, descriptor);
+    } else if (packed && s->status == DB_OK) {
         index_position(descriptor + 2, s->total);
         descriptor[4] = rows;
         descriptor[5] = ids.maximum;
@@ -4362,7 +4484,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     if (s->rebuilding) { rebuild_table(s, table, rows, ids); return; }
     if (s->db->read_store) {
         s->status = new_disk_table(s->db, table);
-        if (s->status == DB_OK && s->index && indexed_table(table))
+        if (s->status == DB_OK && s->index && indexed_table(s, table))
             open_indexed_table(s, table, rows, ids);
         else if (s->status == DB_OK) index_range(s, table, rows, ids);
         return;

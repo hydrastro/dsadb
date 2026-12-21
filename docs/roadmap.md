@@ -56,6 +56,9 @@ restore the tree without advancing history. The [paged writer](paged-writer.md)
 implements a first part of S03 using an immutable base, private changes,
 savepoints and one WAL segment per commit. Offline streaming compaction
 can build the first index or replace a base with its current visible rows.
+A table keyed by BIGINT is paged-written too when its keys fit in 32 bits
+([BIGINT keys](paged-writer.md#bigint-keys), W04's first part); keys past
+32 bits still need a wider key format.
 [Live views](live-views.md) implement the storage part of S11. Multiple
 paged readers pin committed snapshots across paged-writer commits.
 The optional `paged_wal_pages` setting bounds new WAL growth during

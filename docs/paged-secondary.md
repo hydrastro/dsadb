@@ -130,8 +130,9 @@ as well. The size-aware C entry points still accept older configurations.
 
 ## Format and recovery
 
-The setting selects DSIX/DSLI version 2 for new indexed output. Version 1
-remains the default. DSDB rows, DSDL records and WAL bytes are unchanged.
+The setting selects DSIX/DSLI version 2 for new indexed output (4 when the
+index holds a table keyed by BIGINT: [the wide layout](paged-writer.md#bigint-keys),
+3 without the setting). Version 1 remains the default. DSDB rows, DSDL records and WAL bytes are unchanged.
 Both versions open with either setting in the new reader. Old binaries
 reject a v2 snapshot and ignore a v2 live sidecar. Keep the old image until
 validation succeeds. To export for an old binary, use the new reader to

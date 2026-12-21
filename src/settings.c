@@ -135,6 +135,9 @@
 #ifndef DSADB_DEFAULT_HYBRID_PROBE_LIMIT
 #define DSADB_DEFAULT_HYBRID_PROBE_LIMIT 16
 #endif
+#ifndef DSADB_DEFAULT_PAGED_BIGINT_KEYS
+#define DSADB_DEFAULT_PAGED_BIGINT_KEYS 1
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -500,7 +503,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "hybrid_recheck_cost", SETTING_INT, 1, 1048576, DSADB_DEFAULT_HYBRID_RECHECK_COST,
       "with hybrid_search, what rechecking one candidate row against a window query's whole WHERE costs, in "
       "index entries read: the query reads the range, the text posting or both, whichever leaves the least "
-      "to read and recheck", NULL }
+      "to read and recheck", NULL },
+    { "paged_bigint_keys", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_BIGINT_KEYS,
+      "build indexed images (v3, or v4 with paged_secondary) in which a table keyed by BIGINT is indexed "
+      "when every key fits in 32 bits, so the paged writer can write it; off builds images older readers "
+      "open", NULL }
 };
 
 static int spec_kind(int kind)
@@ -680,7 +687,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_CONCURRENCY_CONTROL: case DB_SETTING_DEADLOCK_POLICY: case DB_SETTING_LOCK_TIMEOUT:
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
-    case DB_SETTING_PAGED_SECONDARY:
+    case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

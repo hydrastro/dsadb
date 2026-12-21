@@ -512,10 +512,13 @@ db_status_t db_paged_validate(db_stmt_t *s)
     if (!db_paged_allowed(s)) return db_fail(s->db, DB_STATE, 0, "statement requires a resident writer");
     if (s->kind != ST_INSERT && s->kind != ST_UPDATE && s->kind != ST_DELETE) return DB_OK;
     t = s->table;
-    if (t && t->primary != DB_NONE && ((db_column_t *)ds_vec_at(&t->columns, t->primary))->type != DB_INTEGER)
-        /* The indexed store keeps 32-bit keys (snapshot.c indexed_table). */
+    /* The indexed store keeps 32-bit keys (snapshot.c indexed_table): an
+     * INTEGER's, or a BIGINT's in a table a wide index holds. */
+    if (t && t->primary != DB_NONE && ((db_column_t *)ds_vec_at(&t->columns, t->primary))->type != DB_INTEGER &&
+        !(wide_table(t) && db_disk_indexed(t)))
         return db_fail(s->db, DB_STATE, 0,
-                       "paged writes need an INTEGER primary key or none; write this table with a resident writer");
+                       "paged writes need an INTEGER primary key, a BIGINT one in an index built with "
+                       "paged_bigint_keys, or none; write this table with a resident writer");
     if (!db_disk_indexed(t) || t->identity || t->sequence || t->view_text || t->period_name ||
         db_versioned(t, NULL, NULL) || !paged_secondary_write(s, t) ||
         ds_vec_size(&t->foreign_keys) || s->triggers || s->portion_name ||
@@ -760,6 +763,14 @@ static void coalesce_undo(db_t *db)
     ds_vec_pop(&w->undo, NULL);
 }
 
+/* A BIGINT key written paged must fit the store's 32 bits. */
+static db_status_t paged_key(db_t *db, const db_table_t *table, const db_value_t *row)
+{
+    if (key_fits(table, row)) return DB_OK;
+    return db_fail_state(db, "22003", DB_RANGE, 0,
+                         "a BIGINT key outside the paged store's 32-bit keys: write it with a resident writer");
+}
+
 static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, int complete)
 {
     db_t *db;
@@ -775,6 +786,11 @@ static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, 
     table = stmt->table;
     count = ds_vec_size(items);
     if (!count) return DB_OK;
+    for (i = 0; i < count && kind != ST_DELETE; i++) {
+        status = paged_key(db, table, kind == ST_INSERT ? *(db_value_t **)ds_vec_at(items, i) :
+                                                          ((db_edit_t *)ds_vec_at(items, i))->after);
+        if (status != DB_OK) return status;
+    }
     n = db_paged_pending(db);
     if (n >= U32_MAX_VALUE) return db_fail(db, DB_LIMIT, 0, "too many transaction records");
     if (!n) {
@@ -982,6 +998,9 @@ db_status_t db_paged_conflict(db_stmt_t *s, const db_value_t *row, int *found)
 {
     db_status_t status;
     unsigned long v[6];
+    *found = 0;
+    status = paged_key(s->db, s->table, row);
+    if (status != DB_OK) return status;
     db_isnap_probe(s->table->disk->index, 1);
     status = find_indexed_row(s->db, s->table, 1, indexed_key(s->table, row), 1, v);
     *found = status == DB_OK;
@@ -1003,6 +1022,8 @@ static db_status_t check_new_keys(db_stmt_t *s, db_change_t *change)
     status = overlay_map(s->db, &keys, sizeof(unsigned long));
     if (status != DB_OK) return status;
     for (i = 0; i < n; i++) {
+        status = paged_key(s->db, s->table, edits[i].after);
+        if (status != DB_OK) break;
         code = indexed_key(s->table, edits[i].after);
         rc = ds_rh_map_insert(&keys, &code, &code);
         if (rc != DS_OK) {
@@ -1111,6 +1132,8 @@ static db_status_t paged_conflict_row(db_stmt_t *s, db_value_t *incoming,
     unsigned long target[6];
     int found;
     t = s->table;
+    status = paged_key(s->db, t, incoming);
+    if (status != DB_OK) return status;
     db_isnap_probe(t->disk->index, 1);
     status = find_indexed_row(s->db, t, 1, indexed_key(t, incoming), 1, target);
     if (status == DB_DONE) {

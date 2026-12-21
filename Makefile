@@ -785,6 +785,7 @@ bench-live-index: $(BUILD_DIR)/dsadb
 .PHONY: test-paged-writer bench-paged-writer
 test-paged-writer: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/paged_writer.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/paged_bigint.py $(abspath $(PYTHON_MODULE))
 
 bench-paged-writer: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/paged_writer.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)

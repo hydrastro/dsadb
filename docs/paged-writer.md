@@ -61,10 +61,10 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
 
 ## Scope
 
-- Ordinary indexed base tables with one explicit INTEGER primary key or no
-  primary key. Reads can also access other recovered tables. The indexed
-  store keeps 32-bit keys, so a BIGINT (or other) primary key is written by
-  a resident writer; the paged writer says so (55000).
+- Ordinary indexed base tables with one explicit INTEGER primary key, a
+  BIGINT one ([below](#bigint-keys)) or no primary key. Reads can also
+  access other recovered tables. Another primary key is written by a
+  resident writer; the paged writer says so (55000).
 - Single-target INSERT, UPDATE and DELETE, including prepared parameters,
   multi-row VALUES, RETURNING, CHECK, NOT NULL, ordinary defaults and
   ON CONFLICT DO NOTHING or [DO UPDATE](#conditional-upserts).
@@ -82,6 +82,34 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
   multi-session work. A store with foreign keys, hidden
   service tables, triggers, assertions or prepared transaction state needs
   a resident writable connection. Unsupported operations return an error.
+
+## BIGINT keys
+
+The indexed store keeps 32-bit keys. A table keyed by BIGINT (a
+`bigserial`, say) is indexed like an INTEGER-keyed one when every one of
+its keys fits in 32 bits, from -2,147,483,648 to 2,147,483,647, and the
+paged writer writes it:
+
+- An index that holds such a table has the wide layout, versions 3 and 4
+  (4 with [paged secondary keys](paged-secondary.md)). An index without
+  one keeps versions 1 and 2, which readers that predate the layout open.
+  `SET paged_bigint_keys = off` (on by default, build option
+  `DSADB_DEFAULT_PAGED_BIGINT_KEYS`) builds the old layout always.
+- A paged write of a key outside those 32 bits fails with 22003 and
+  changes nothing: insert it with a resident writer.
+- A table with such a key keeps the ordinary layout until a compaction
+  (`VACUUM (INDEXED)`, `--compact-paged` or `--rebuild-live-index`) finds
+  that its keys fit again. It is read as before, and written by a resident
+  writer (55000 from the paged one).
+- Keys past 32 bits for paged writes need a wider key format: that is
+  still to come.
+
+`tests/paged_bigint.py` runs random paged inserts, key moves, updates,
+deletes and upserts on BIGINT keys from one end of the range to the
+other, with and without a paged secondary index, and checks every result
+against a resident copy across savepoints, rollback, checkpoints and
+reopening; and the keys past 32 bits, the layout's versions, offline
+compaction and index rebuilds.
 
 ## Conditional upserts
 
