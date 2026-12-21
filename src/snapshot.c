@@ -93,6 +93,10 @@ typedef struct snapshot_stream {
     size_t bytes_size, bytes_at;
     db_row_holder_t held;          /* An evicted row being written (evict.c). */
     unsigned long rows_read;       /* Rows replayed: every 1024 a safe point. */
+    /* After an online compaction: the image's records name the tables a
+     * paged writer has (it cannot change its catalog); they are read for
+     * where the rows are, not made again (db_paged_rebase). */
+    int rebasing;
 } snapshot_stream_t;
 
 /* A transaction is one DSDL segment. Its uncommitted bytes occupy
@@ -4853,7 +4857,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
         db_sequence_def_t def;
         db_sequence_t state;
         read_sequence_state(s, &state);
-        if (s->status != DB_OK) return;
+        if (s->status != DB_OK || s->rebasing) return;
         memset(&def, 0, sizeof(def));
         def.has_type = 1;
         def.type = DB_BIGINT;
@@ -4879,6 +4883,7 @@ static void read_view(snapshot_stream_t *s, const char *name)
     read_bytes(s, text, size);
     text[size] = '\0';
     if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
+    if (s->rebasing) { db_free(s->db, text); return; }
     if (s->status == DB_OK) s->status = db_create_table(s->db, name, cols, (size_t)width, NULL, 0, &view);
     if (s->status == DB_OK) {
         view->view_text = text;
@@ -4961,6 +4966,29 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
         if (s->status == DB_OK) s->status = db_isnap_put(s->index, s->space, 1, builder.meta);
         if (s->status == DB_OK && builder.key64) finish_groups(s, &builder);
     }
+}
+
+/* The table a writer has, its rows now the image's: found through the new
+ * index, with no tail and no edits (db_paged_rebase). */
+static void rebase_table(snapshot_stream_t *s, const char *name, int width, unsigned long rows,
+                         snapshot_ids_t ids)
+{
+    db_table_t **found, *table;
+    const char *key;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || (*found)->temporary || !(*found)->disk || (*found)->view_text || (*found)->sequence ||
+        (int)ds_vec_size(&(*found)->columns) != width || ids.maximum != (*found)->last_id) {
+        corrupt(s);
+        return;
+    }
+    table = *found;
+    db_disk_drop(s->db, table);
+    table->holes = 0;
+    table->write_serial++;
+    s->status = new_disk_table(s->db, table);
+    if (s->status == DB_OK && s->index && indexed_table(s, table)) open_indexed_table(s, table, rows, ids);
+    else if (s->status == DB_OK) index_range(s, table, rows, ids);
 }
 
 static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
@@ -5143,6 +5171,14 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     ids.previous = 0;
     ids.maximum = ids.explicit_ids ? read_u32(s) : rows;
     if (rows > ids.maximum) corrupt(s);
+    if (s->rebasing) {
+        for (k = 0; k < generated_loaded; k++) db_free(s->db, generated[k].text);
+        for (i = 0; i < width; i++) db_value_release(s->db, &cols[i].default_value);
+        while (check_count) db_free(s->db, checks[--check_count].text);
+        drop_images(indexes, index_count);
+        if (s->status == DB_OK) rebase_table(s, name, width, rows, ids);
+        return;
+    }
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, checks, check_count, &table);
     for (i = 0; s->status == DB_OK && i < (int)unique_count; i++)
@@ -5769,6 +5805,10 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     const void *key;
     void *value;
     ds_status_t rc;
+    int staged;
+    /* 2: an online compaction's image, in another generation's pages;
+     * the live log's last page and the stream are told nothing yet. */
+    staged = compact == 2;
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
     s.pages_seen = compact ? 0 : ds_page_store_count(wal);
@@ -5801,11 +5841,11 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
         rc = ds_page_store_truncate(wal, s.pages_seen);
         if (rc != DS_OK) return db_store_error(db, rc);
     }
-    if (s.status == DB_OK && s.pages_seen) {
+    if (s.status == DB_OK && s.pages_seen && !staged) {
         db->delta_tail_valid = 1;
         db->delta_tail_number = s.number;
     }
-    if (s.status == DB_OK) s.status = db_stream_written(db, compact ? 'P' : 'S');
+    if (s.status == DB_OK && !staged) s.status = db_stream_written(db, compact ? 'P' : 'S');
     if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
     return s.status;
 }
@@ -5902,6 +5942,45 @@ db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
 db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index)
 {
     return write_segment(db, wal, 1, index);
+}
+
+db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index)
+{
+    return write_segment(db, store, 2, index);
+}
+
+/* After an online compaction published the writer's committed state as a
+ * new generation (indexed_snapshot.c): every table's rows are its base's,
+ * found through its index (db->live_index), and the change tails go. The
+ * image is read as an opening reads its first segment. */
+db_status_t db_paged_rebase(db_t *db)
+{
+    snapshot_stream_t s;
+    unsigned long records;
+    ds_status_t rc;
+    int tag;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.index = db->live_index; s.rebasing = 1;
+    rc = ds_pager_init(&s.pager, db->read_store, 2, NULL, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    records = read_u32(&s);
+    if (!records) corrupt(&s);
+    while (records != 0 && s.status == DB_OK) {
+        tag = read_byte(&s);
+        if (tag == 16) {
+            unsigned long high, low;
+            high = read_u32(&s);
+            low = read_u32(&s);
+            s.serial_set = 1;
+            s.serial_value = ((high << 16) << 16) | low;
+        } else if (tag == 1) read_table(&s, NULL);
+        else corrupt(&s);
+        records--;
+    }
+    if (s.status == DB_OK && (!s.serial_set || s.serial_value != db->stream_serial)) corrupt(&s);
+    if (s.status == DB_OK) s.status = db_live_index_base(db, s.serial_value, s.entries, s.pages_seen, s.position);
+    ds_pager_discard(&s.pager);
+    return s.status;
 }
 
 static void read_insert(snapshot_stream_t *s)

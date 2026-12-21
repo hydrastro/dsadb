@@ -4,6 +4,7 @@
 #include "pack.h"
 #include <dsa/structures/posix_store.h>
 #include <dsa/structures/wal_store.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -18,6 +19,11 @@
 #define BOOT_NAME "dsadb.initializing"
 #define READY_NAME "dsadb.ready"
 #define RESTORING_NAME "dsadb.restoring"
+/* The generation whose files are the store's, when an online compaction
+ * has made one after the first (text: its number and a newline). */
+#define GENERATION_NAME "dsadb.generation"
+#define GENERATION_TEMP "dsadb.generation.new"
+#define GENERATION_MAX 999999999UL
 /* A base backup's pages are written through the WAL in runs of this many,
  * each synced and checkpointed, so the log never holds the whole store. */
 #define RESTORE_RUN 1024UL
@@ -39,6 +45,10 @@ struct db_live {
     char *path;                     /* As opened. */
     struct db_archive *retained;    /* Its replication slots' history (stream.c). */
     struct db_archive *received;    /* A standby's log of what it received (stream.c). */
+    unsigned long generation;       /* Of the files open: 0 the first (their own names). */
+    int packed;                     /* The data file holds compressed pages. */
+    int index_fd;                   /* The same generation's index, until adopted. */
+    int vanished;                   /* A member was missing while opening. */
 };
 
 /* The key a live directory opens or is made with. */
@@ -71,6 +81,135 @@ static db_status_t try_lock(int fd, int how)
     return errno == EWOULDBLOCK || errno == EAGAIN ? DB_BUSY : DB_IO;
 }
 
+void db_live_generation_name(const char *base, unsigned long generation, char out[DB_LIVE_NAME_BYTES])
+{
+    if (!generation) sprintf(out, "%.40s", base);
+    else sprintf(out, "%.40s.%lu", base, generation);
+}
+
+void db_live_name(const db_t *db, const char *base, char out[DB_LIVE_NAME_BYTES])
+{
+    db_live_generation_name(base, db_live_generation(db), out);
+}
+
+unsigned long db_live_generation(const db_t *db)
+{
+    return db && db->live ? db->live->generation : 0;
+}
+
+int db_live_paged_writer(const db_t *db)
+{
+    return db && db->live && db->live->mode == LIVE_WRITER;
+}
+
+/* dsadb.generation's number: 1 with *out, 0 with *out zero when there is
+ * none (the first generation), -1 when it cannot be read or is not one. */
+static int read_generation(int dir, unsigned long *out)
+{
+    char text[16];
+    ssize_t n;
+    int fd, i;
+    unsigned long g;
+    *out = 0;
+    do { fd = openat(dir, GENERATION_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    do { n = read(fd, text, sizeof(text)); } while (n < 0 && errno == EINTR);
+    (void)close(fd);
+    if (n < 2 || n > 10 || text[n - 1] != '\n' || text[0] == '0') return -1;
+    for (g = 0, i = 0; i < n - 1; i++) {
+        if (text[i] < '0' || text[i] > '9') return -1;
+        g = g * 10 + (unsigned long)(text[i] - '0');
+    }
+    *out = g;
+    return 1;
+}
+
+/* The commit point of an online compaction: the new number in a file of
+ * its own, synced, then renamed over dsadb.generation and the directory
+ * synced. 0 when the rename did not happen, -1 when it is uncertain. */
+static int write_generation(int dir, unsigned long generation)
+{
+    char text[16];
+    size_t at, size;
+    ssize_t n;
+    int fd, ok;
+    sprintf(text, "%lu\n", generation);
+    size = strlen(text);
+    do { fd = openat(dir, GENERATION_TEMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 0;
+    for (at = 0, ok = 1; ok && at < size; at += (size_t)n) {
+        do { n = write(fd, text + at, size - at); } while (n < 0 && errno == EINTR);
+        ok = n > 0;
+    }
+    ok = ok && sync_fd(fd) == 0;
+    (void)close(fd);
+    if (!ok || renameat(dir, GENERATION_TEMP, dir, GENERATION_NAME) != 0) return 0;
+    return sync_fd(dir) == 0 ? 1 : -1;
+}
+
+/* The generation of a member's name (base, or base.N): 1 with *out, 0
+ * for any other name. */
+static int member_generation(const char *name, unsigned long *out)
+{
+    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, NULL };
+    const char *p;
+    unsigned long g;
+    size_t i, n, digits;
+    for (i = 0; bases[i]; i++) {
+        n = strlen(bases[i]);
+        if (strncmp(name, bases[i], n)) continue;
+        p = name + n;
+        if (!*p) { *out = 0; return 1; }
+        if (*p++ != '.' || *p < '1' || *p > '9') return 0;
+        for (g = 0, digits = 0; *p >= '0' && *p <= '9'; p++) {
+            if (++digits > 9) return 0;
+            g = g * 10 + (unsigned long)(*p - '0');
+        }
+        if (*p) return 0;
+        *out = g;
+        return 1;
+    }
+    return 0;
+}
+
+/* A generation's files, removed (an online compaction's that did not
+ * publish, or the one it replaced: readers that have them keep them). */
+static void remove_generation(int dir, unsigned long generation)
+{
+    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, NULL };
+    char name[DB_LIVE_NAME_BYTES];
+    size_t i;
+    int removed;
+    for (i = 0, removed = 0; bases[i]; i++) {
+        db_live_generation_name(bases[i], generation, name);
+        if (unlinkat(dir, name, 0) == 0) removed = 1;
+    }
+    if (removed) (void)sync_fd(dir);
+}
+
+/* Every other generation's files: what an online compaction left when it
+ * stopped short (newer) or after it published (older). Only a writer or
+ * an exclusive open sweeps; no one else makes or removes generations. */
+static void sweep_generations(struct db_live *live)
+{
+    struct dirent *e;
+    unsigned long g;
+    DIR *d;
+    int fd, removed;
+    fd = dup(live->directory);
+    if (fd < 0) return;
+    d = fdopendir(fd);
+    if (!d) { (void)close(fd); return; }
+    removed = 0;
+    while ((e = readdir(d)) != NULL)
+        if (member_generation(e->d_name, &g) && g != live->generation &&
+            unlinkat(live->directory, e->d_name, 0) == 0) removed = 1;
+    (void)closedir(d);
+    if (removed) (void)sync_fd(live->directory);
+}
+
 int db_live_view_stats(const db_t *db, db_live_view_stats_t *out)
 {
     const struct db_live *live;
@@ -83,6 +222,9 @@ int db_live_view_stats(const db_t *db, db_live_view_stats_t *out)
         out->serial = db->stream_serial;
         out->deferred = live->deferred;
         out->checkpoints = live->checkpoints;
+        out->generation = live->generation;
+        out->compactions = db->online_compactions;
+        out->compaction_ms = db->online_compaction_ms;
         if (ds_wal_store_stats(&live->wal, &wal) == DS_OK) {
             out->epoch = wal.epoch;
             out->wal_pages = wal.log_pages;
@@ -105,6 +247,7 @@ int db_live_close(db_t *db)
     db_received_close(db, 0);
     db_paged_close(db);
     db_live_index_close(db);
+    if (live->index_fd >= 0) (void)close(live->index_fd);
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
@@ -622,9 +765,10 @@ int db_compaction_due(db_t *db)
     size_t cursor;
     const void *key;
     void *value;
-    /* A replica compacts when its primary does (stream.c), never alone. */
-    if (!db || !db->live || db->read_store || db->uncertain || db->standby ||
-        db->logged_changes < db->compact_check) return 0;
+    /* A replica compacts when its primary does (stream.c), never alone;
+     * a paged writer online (readers keep the files they have). */
+    if (!db || !db->live || (db->read_store && !(db->writer && db_live_paged_writer(db))) || db->uncertain ||
+        db->standby || db->logged_changes < db->compact_check) return 0;
     ratio = db_setting_global(db, DB_SETTING_COMPACT_RATIO);
     live = 0;
     cursor = 0;
@@ -699,6 +843,8 @@ db_status_t db_vacuum(db_t *db)
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    /* A paged writer compacts online: readers keep the files they have. */
+    if (db->writer && db_live_paged_writer(db)) return db_live_compact_online(db);
     if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before vacuum");
     if (db->transaction) return db_fail(db, DB_STATE, 0, "vacuum requires a committed database");
@@ -766,6 +912,7 @@ static db_status_t open_member(db_t *db, const char *name, int creating,
     if (creating) flags |= O_CREAT;
     do { file = openat(db->live->directory, name, flags, 0600); }
     while (file < 0 && errno == EINTR);
+    if (file < 0 && !creating && errno == ENOENT) db->live->vanished = 1;
     if (file < 0) return !creating && errno == ENOENT ? DB_CORRUPT : DB_IO;
     *fd = file;
     if (fstat(file, info) != 0) return DB_IO;
@@ -1106,6 +1253,45 @@ static db_status_t attach_log(db_t *db, ds_page_store_t *store, int *fd)
     return DB_OK;
 }
 
+/* The index of the generation whose files were just opened, taken now:
+ * a later online compaction may remove it (opening its successor's then
+ * would mismatch the pages). Missing, it may have been just that. */
+static void open_index_member(db_t *db)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    unsigned long now;
+    int fd;
+    db_live_generation_name(DB_LIVE_INDEX_NAME, db->live->generation, name);
+    do { fd = openat(db->live->directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    if (fd >= 0) db->live->index_fd = fd;
+    else if (errno == ENOENT && read_generation(db->live->directory, &now) >= 0 && now != db->live->generation)
+        db->live->vanished = 1;
+}
+
+int db_live_index_descriptor(db_t *db)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    int fd;
+    if (!db || !db->live) return -1;
+    fd = db->live->index_fd;
+    db->live->index_fd = -1;
+    if (fd >= 0) return fd;
+    db_live_generation_name(DB_LIVE_INDEX_NAME, db->live->generation, name);
+    do { fd = openat(db->live->directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static void close_stores(struct db_live *live)
+{
+    ds_page_store_close(&live->wal);
+    ds_page_store_close(&live->log);
+    ds_page_store_close(&live->data);
+    if (live->index_fd >= 0) (void)close(live->index_fd);
+    live->index_fd = live->data_fd = live->log_fd = -1;
+}
+
 static db_status_t open_stores(db_t *db, int creating, int compress)
 {
     struct db_live *live;
@@ -1113,11 +1299,14 @@ static db_status_t open_stores(db_t *db, int creating, int compress)
     int data_fd, log_fd;
     db_status_t status;
     off_t page;
+    char data_name[DB_LIVE_NAME_BYTES], log_name[DB_LIVE_NAME_BYTES];
     live = db->live;
     data_fd = log_fd = -1;
     page = (off_t)physical_page(db);
-    status = open_member(db, DATA_NAME, creating, &data_fd, &data_info);
-    if (status == DB_OK) status = open_member(db, LOG_NAME, creating, &log_fd, &log_info);
+    db_live_generation_name(DATA_NAME, live->generation, data_name);
+    db_live_generation_name(LOG_NAME, live->generation, log_name);
+    status = open_member(db, data_name, creating, &data_fd, &data_info);
+    if (status == DB_OK) status = open_member(db, log_name, creating, &log_fd, &log_info);
     if (status != DB_OK) goto done;
     if (creating) {
         /* An initializing directory has never admitted a transaction
@@ -1147,6 +1336,7 @@ static db_status_t open_stores(db_t *db, int creating, int compress)
     {
         int packed;
         packed = creating ? compress : packed_file(db, data_fd);
+        live->packed = packed > 0;
         if (packed < 0) status = packed == -2 ? db_alloc_error(db) : DB_IO;
         else if (!packed) status = attach(db, &live->data, &data_fd, DB_MEMBER_DATA);
         else {
@@ -1166,6 +1356,8 @@ static db_status_t open_stores(db_t *db, int creating, int compress)
     live->opening = 0;
     if (status == DB_OK && live->mode == LIVE_READER)
         status = try_lock(live->log_fd, LOCK_UN);
+    if (status == DB_OK) open_index_member(db);
+    if (status == DB_OK && live->vanished) status = DB_CORRUPT;
 done:
     if (data_fd >= 0) (void)close(data_fd);
     if (log_fd >= 0) (void)close(log_fd);
@@ -1244,7 +1436,7 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     int dir, parent, ready, boot, rc;
     live = (struct db_live *)db_calloc(db, 1, sizeof(*live));
     if (live == NULL) return db_alloc_error(db);
-    live->directory = live->writer_fd = live->data_fd = live->log_fd = -1;
+    live->directory = live->writer_fd = live->data_fd = live->log_fd = live->index_fd = -1;
     live->mode = mode;
     db->live = live;
     live->path = db_copy(db, path, strlen(path));
@@ -1291,9 +1483,24 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
         status = try_lock(live->writer_fd, LOCK_EX);
         if (status != DB_OK) return status;
     }
+    if (read_generation(dir, &live->generation) < 0)
+        return db_fail(db, DB_CORRUPT, 0, "dsadb.generation does not name a generation");
+    /* Only a writer or an exclusive open makes generations: it removes
+     * the files of any other. */
+    if (mode != LIVE_READER) sweep_generations(live);
     status = open_keys(db, dir, !ready, key);
     if (status != DB_OK) return status;
-    status = open_stores(db, !ready, key ? key->compress : 0);
+    for (rc = 0;; rc++) {
+        unsigned long now;
+        live->vanished = 0;
+        status = open_stores(db, !ready, key ? key->compress : 0);
+        if (status == DB_OK || !live->vanished || mode != LIVE_READER) break;
+        /* A member was gone: an online compaction published the next
+         * generation and removed this one while the reader opened it. */
+        close_stores(live);
+        if (read_generation(dir, &now) < 0 || now == live->generation || rc == 16) break;
+        live->generation = now;
+    }
     if (status != DB_OK) return status;
     if (!ready) {
         /* Persist both member names before publishing the ready marker. */
@@ -1302,10 +1509,140 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
     return sync_fd(dir) == 0 ? DB_OK : DB_IO;
 }
 
+/* ---- Online compaction: the store's next generation of files ---- */
+
+/* Tests stop the process at a step of an online compaction: 1 its image
+ * and index written, 2 the generation complete, 3 just published, 4 the
+ * old files removed (DSADB_TEST_COMPACTION_KILL). */
+void db_live_crash_point(db_t *db, int point)
+{
+    const char *at;
+    (void)db;
+    at = getenv("DSADB_TEST_COMPACTION_KILL");
+    if (at && atoi(at) == point) _exit(86);
+}
+
+db_status_t db_live_next_begin(db_t *db, db_live_next_t *next)
+{
+    struct db_live *live;
+    char name[DB_LIVE_NAME_BYTES];
+    db_status_t status;
+    int fd;
+    memset(next, 0, sizeof(*next));
+    next->data_fd = -1;
+    live = db->live;
+    if (!live || live->mode != LIVE_WRITER)
+        return db_fail(db, DB_STATE, 0, "an online compaction needs a paged writer");
+    if (live->generation >= GENERATION_MAX) return db_fail(db, DB_LIMIT, 0, "the store's generations are exhausted");
+    /* What lazy commits left unsynced goes into the new base: durable
+     * here first, as before any compaction. */
+    if (log_flush(db) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    next->generation = live->generation + 1;
+    remove_generation(live->directory, next->generation);
+    db_live_generation_name(DATA_NAME, next->generation, name);
+    do { fd = openat(live->directory, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create the next generation's pages");
+    next->data_fd = fd;
+    /* Sealed and compressed as the store's pages are. */
+    if (!live->packed) status = attach(db, &next->data, &fd, DB_MEMBER_DATA);
+    else {
+        ds_page_store_t inner;
+        status = attach_blocks(db, &inner, &fd, DB_MEMBER_DATA, DB_PACK_BLOCK);
+        if (status == DB_OK) {
+            status = db_pack_open(db, &next->data, &inner, 1, 0);
+            if (status != DB_OK) ds_page_store_close(&inner);
+        }
+    }
+    if (fd >= 0) (void)close(fd);
+    if (status != DB_OK) {
+        remove_generation(live->directory, next->generation);
+        next->generation = 0;
+        return status;
+    }
+    next->open = 1;
+    return DB_OK;
+}
+
+void db_live_next_discard(db_t *db, db_live_next_t *next)
+{
+    if (next->open) ds_page_store_close(&next->data);
+    next->open = 0;
+    if (next->generation && db->live) remove_generation(db->live->directory, next->generation);
+    next->generation = 0;
+}
+
+/* The next generation's pages and index are complete: its log made and
+ * formatted, everything durable, then dsadb.generation names it. The
+ * writer then goes on with its files; the old ones are removed (readers
+ * that opened them keep them until they close). */
+db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *instance)
+{
+    struct db_live *live;
+    ds_page_store_t log, wal;
+    ds_wal_store_config_t config;
+    char name[DB_LIVE_NAME_BYTES];
+    unsigned long old;
+    ds_status_t rc;
+    db_status_t status;
+    int fd, log_fd, committed;
+    live = db->live;
+    memset(&log, 0, sizeof(log));
+    rc = ds_page_store_sync(&next->data);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    db_live_generation_name(LOG_NAME, next->generation, name);
+    do { fd = openat(live->directory, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create the next generation's log");
+    log_fd = fd;
+    status = attach_log(db, &log, &fd);
+    if (fd >= 0) (void)close(fd);
+    if (status != DB_OK) return status;
+    /* An empty log formatted over the pages: they are its committed state. */
+    ds_wal_store_config_init(&config);
+    config.checkpoint_pages = 0;
+    rc = ds_page_store_wal(&wal, &next->data, &log, &config, &db->context);
+    if (rc == DS_OK) ds_page_store_close(&wal);
+    if (rc != DS_OK || sync_fd(live->directory) != 0) {
+        ds_page_store_close(&log);
+        return rc != DS_OK ? db_store_error(db, rc) : db_fail(db, DB_IO, 0, "cannot sync the store's directory");
+    }
+    db_live_crash_point(db, 2);
+    committed = write_generation(live->directory, next->generation);
+    if (!committed) {
+        ds_page_store_close(&log);
+        return db_fail(db, DB_IO, 0, "cannot publish the store's next generation");
+    }
+    db_live_crash_point(db, 3);
+    old = live->generation;
+    ds_page_store_close(&live->wal);
+    ds_page_store_close(&live->log);
+    ds_page_store_close(&live->data);
+    live->data = next->data;
+    live->data_fd = next->data_fd;
+    live->log = log;
+    live->log_fd = log_fd;
+    live->generation = next->generation;
+    next->open = 0;
+    next->generation = 0;
+    memcpy(db->instance, instance, 16);
+    db->instance[16] = '\0';
+    if (committed < 0 || wal_open(db) != DB_OK) {
+        db->uncertain = 1;
+        return db_fail(db, DB_IO_UNCERTAIN, 0, "the store's next generation may be published: reopen the database");
+    }
+    remove_generation(live->directory, old);
+    db_live_crash_point(db, 4);
+    return DB_OK;
+}
+
 int db_live_member_name(const char *name)
 {
-    return strcmp(name, DATA_NAME) == 0 || strcmp(name, LOG_NAME) == 0 ||
-           strcmp(name, DB_LIVE_INDEX_NAME) == 0;
+    unsigned long g;
+    return member_generation(name, &g) && strncmp(name, DB_INSTANCE_NAME, strlen(DB_INSTANCE_NAME)) != 0;
 }
 
 int db_directory_has_live_store(int fd)

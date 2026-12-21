@@ -26,7 +26,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Track | Current implementation and evidence | Gate before expanding |
 | --- | --- | --- |
 | SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
-| Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, with their temporary files and their archive of changes sealed too, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
+| Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers that compact online while readers keep the files they opened. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, with their temporary files and their archive of changes sealed too, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
 | Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction and quantified paths (`{m,n}`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency, laid out from an index on the edges that writes keep when there is one, reading only the edges a search reaches, else built per query. Aggregates in COLUMNS read a quantified edge's group per path, in path order (`ARRAY_AGG(e.id)`: the edges each path took). Projections use the caller's grants and row policies. A RETURN after changes reads the graph as they left it. | A change after GQL's `NEXT`; `SET` of labels. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. JSONB keeps documents in binary form, with PostgreSQL's operators, functions, set-returning functions and aggregates over it, and an index answering `@>` and `?`. | The jsonpath operators `@?` and `@@` (D02). |
@@ -230,9 +230,13 @@ privileges and policies and ranks exactly.
 
 - **Incremental index maintenance (S03, S04).** Changed slot and primary
   key metadata [move to pages](paged-writer.md#the-change-tail-on-pages)
-  as the tail grows, so replay memory stays bounded. Publish new trees
-  alongside pinned generations and reclaim old trees safely, so that
-  compaction can run online and replay stops growing with the tail.
+  as the tail grows, so replay memory stays bounded, and VACUUM on a
+  paged writer [compacts online](paged-writer.md#online-compaction): the
+  new base and its tree go into the store's next generation of files,
+  published by one rename, while readers keep the generation they
+  opened and its files go when they close; `compact_ratio` runs it by
+  itself, and a kill at any step leaves one generation. Left: the
+  writer's own commits wait while the new base is built.
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads, a large statement stages its rows
   [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)

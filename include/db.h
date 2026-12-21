@@ -315,10 +315,15 @@ typedef struct db_paged_write_stats {
 } db_paged_write_stats_t;
 int db_paged_write_stats(const db_t *db, db_paged_write_stats_t *out);
 /* Current handle's committed view and WAL counters. A reader keeps its
- * serial and epoch until closed. Checkpoint needs all readers closed. */
+ * serial and epoch until closed. Checkpoint needs all readers closed.
+ * generation: of the store's files the handle has (an online compaction
+ * makes the next); compactions: the online ones this writer ran, and
+ * compaction_ms their milliseconds in all. */
 typedef struct db_live_view_stats {
     int reader;
     unsigned long serial, epoch, wal_pages, mapped_pages, checkpoints, deferred;
+    unsigned long generation, compactions;
+    double compaction_ms;
 } db_live_view_stats_t;
 int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
 /* Buffered private payload before spilling. 0 forces a temporary file,

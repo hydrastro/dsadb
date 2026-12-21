@@ -2418,10 +2418,11 @@ static PyObject *Connection_get_live_view_stats(Connection *c, void *closure)
     (void)closure;
     if (check_open(c) < 0) return NULL;
     if (!db_live_view_stats(c->db, &v)) Py_RETURN_NONE;
-    return Py_BuildValue("{s:O,s:k,s:k,s:k,s:k,s:k,s:k}",
+    return Py_BuildValue("{s:O,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:d}",
         "reader", v.reader ? Py_True : Py_False, "serial", v.serial,
         "epoch", v.epoch, "wal_pages", v.wal_pages, "mapped_pages", v.mapped_pages,
-        "checkpoints", v.checkpoints, "deferred", v.deferred);
+        "checkpoints", v.checkpoints, "deferred", v.deferred, "generation", v.generation,
+        "compactions", v.compactions, "compaction_ms", v.compaction_ms);
 }
 
 static PyObject *Connection_get_paged_spill_stats(Connection *c, void *closure)

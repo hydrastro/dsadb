@@ -1510,8 +1510,9 @@ int main(int argc, char **argv)
         db_live_view_stats_t view;
         if (db_live_view_stats(db, &view))
             fprintf(stderr, "view_reader=%d view_serial=%lu wal_epoch=%lu wal_pages=%lu mapped_pages=%lu "
-                    "view_checkpoints=%lu deferred_checkpoints=%lu\n", view.reader, view.serial,
-                    view.epoch, view.wal_pages, view.mapped_pages, view.checkpoints, view.deferred);
+                    "view_checkpoints=%lu deferred_checkpoints=%lu store_generation=%lu online_compactions=%lu\n",
+                    view.reader, view.serial, view.epoch, view.wal_pages, view.mapped_pages, view.checkpoints,
+                    view.deferred, view.generation, view.compactions);
         if (db_paged_write_stats(db, &writes))
             fprintf(stderr, "paged_commits=%lu write_records=%lu inserted=%lu updated=%lu deleted=%lu "
                     "pending_records=%lu pending_bytes=%lu\n", writes.commits, writes.records,

@@ -130,7 +130,9 @@ deferred checkpoints and the time to drain the WAL after readers close.
 
 On a closed live directory, [`--compact-paged`](docs/paged-writer.md#offline-migration-and-compaction)
 builds the first index or merges committed changes into a fresh base.
-Then use `--database DIR --paged-write` for small writes under a memory limit.
+Then use `--database DIR --paged-write` for small writes under a memory limit;
+`VACUUM` on that writer [compacts online](docs/paged-writer.md#online-compaction)
+while readers keep the files they opened.
 
 ## What is in it
 

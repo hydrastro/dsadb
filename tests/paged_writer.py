@@ -89,9 +89,15 @@ def run(root):
     db.execute("BEGIN READ ONLY")
     expect_error(db, "DELETE FROM notes")
     db.execute("ROLLBACK")
-    for sql in ["VACUUM", "VACUUM (INDEXED)", "TRUNCATE a", "ALTER TABLE a ADD COLUMN x INT",
+    for sql in ["TRUNCATE a", "ALTER TABLE a ADD COLUMN x INT",
                 "DROP TABLE a", "CREATE TABLE c(x INT)", "DELETE FROM b WHERE k=1 RETURNING 1/0"]:
         expect_error(db, sql)
+    # VACUUM compacts online (tests/online_compaction.py), but not inside
+    # a transaction.
+    db.execute("BEGIN")
+    for sql in ["VACUUM", "VACUUM (INDEXED)"]:
+        expect_error(db, sql)
+    db.execute("ROLLBACK")
     db.execute("CHECKPOINT")
     db.execute("BEGIN")
     db.execute("DELETE FROM b")

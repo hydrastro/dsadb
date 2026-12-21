@@ -60,8 +60,12 @@ nix run . -- --database "$dir" --paged-write --scan-stats \
 ## Four locks and their lifetimes
 
 The protocol uses nonblocking advisory `flock` on existing file descriptors.
-It preserves the directory format and works with older binaries that take
-the exclusive directory lock.
+It works with older binaries that take the exclusive directory lock. The
+data file and the WAL are those of the store's current generation of
+files: `dsadb.pages` and `dsadb.wal` until an
+[online compaction](paged-writer.md#online-compaction) makes the next
+(`dsadb.pages.1` and `dsadb.wal.1`, named by `dsadb.generation`), which a
+binary from before online compactions does not open.
 
 | Object | Paged reader | Paged writer |
 | --- | --- | --- |
@@ -80,7 +84,9 @@ reusing the log. On failure the writer rebuilds its WAL map under that
 lock or stops serving queries if recovery fails.
 
 Even a reader opened at an empty WAL prevents checkpoint. Close idle
-readers promptly. Keep the directory and all members in place. Readers
+readers promptly, or compact: a reader of an earlier generation holds only
+its own files, which no checkpoint touches, and keeps their space until it
+closes. Keep the directory and all members in place. Readers
 need permission to open the existing store files read/write for recovery.
 Use fresh handles in child processes. Inherited descriptors can keep
 locks alive until closed or replaced by exec.
@@ -98,8 +104,8 @@ A small commit needs at least two more pages. Allow enough space for
 the largest transaction. The limit also caps new preallocation. Lowering
 it leaves existing reservations in place until an explicit checkpoint.
 It does not cap the data file, transaction scratch space, or replay
-metadata. Use [offline compaction](paged-writer.md#offline-migration-and-compaction)
-to shorten the committed change history.
+metadata. Use [online compaction](paged-writer.md#online-compaction) (VACUUM
+on the writer) to shorten the committed change history.
 
 When an append would exceed the limit, the writer discards the incomplete
 group, tries to checkpoint the previously committed prefix if present,

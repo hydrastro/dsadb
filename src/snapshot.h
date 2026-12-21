@@ -7,6 +7,23 @@
 
 #define DB_PAGE_BYTES 4096
 #define DB_LIVE_INDEX_NAME "dsadb.idx"
+#define DB_INSTANCE_NAME "dsadb.instance"
+/* The next generation an online compaction builds: its pages, written
+ * before it is published, and then its index beside them. */
+typedef struct db_live_next {
+    unsigned long generation;
+    ds_page_store_t data;
+    int data_fd, open;
+} db_live_next_t;
+db_status_t db_live_next_begin(db_t *db, db_live_next_t *next);
+db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *instance);
+void db_live_next_discard(db_t *db, db_live_next_t *next);
+int db_live_paged_writer(const db_t *db);
+void db_live_crash_point(db_t *db, int point);
+int db_store_instance_new(int dir, const char *name, char out[17]);
+/* The descriptor of the index of the generation a reader opened, taken
+ * with its files; -1 when it has none. */
+int db_live_index_descriptor(db_t *db);
 void db_live_index_open(db_t *db);
 void db_live_index_close(db_t *db);
 void db_live_index_read(db_t *db);
@@ -17,6 +34,9 @@ void db_live_index_segment(db_t *db);
 typedef struct db_isnap db_isnap_t;
 db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int streaming);
 db_status_t db_write_paged_base(db_t *db, db_isnap_t *index);
+db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index);
+db_status_t db_paged_rebase(db_t *db);
+db_status_t db_live_compact_online(db_t *db);
 db_status_t db_scan_compacted(db_t *db, ds_page_store_t *wal, db_isnap_t *index,
                               unsigned long *serial, unsigned long *pages, unsigned long *used);
 db_status_t db_snapshot_layout(db_t *db, ds_page_store_t *store, db_isnap_t *index, unsigned long *pages);

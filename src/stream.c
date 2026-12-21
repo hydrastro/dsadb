@@ -71,7 +71,7 @@
 #define HISTORY_NAME "dsadb.history"
 #define HISTORY_BYTES 4096
 #define LABEL_NAME "backup_label"
-#define INSTANCE_NAME "dsadb.instance"
+#define INSTANCE_NAME DB_INSTANCE_NAME
 
 typedef struct pending {
     int kind;
@@ -355,29 +355,42 @@ static int write_identity(int dir, const char *identity)
  * the pages from the label's last on while neither changed. */
 const char *db_store_instance(db_t *db)
 {
+    char name[DB_LIVE_NAME_BYTES];
     int dir;
     if (!db) return "";
     if (db->instance[0]) return db->instance;
     dir = db_live_directory(db);
     if (dir < 0) return "";
-    if (read_hex_name(dir, INSTANCE_NAME, db->instance)) return db->instance;
+    /* A later generation's files have their own (dsadb.instance.N). */
+    db_live_name(db, INSTANCE_NAME, name);
+    if (read_hex_name(dir, name, db->instance)) return db->instance;
     if (db->read_store && !db->writer) return "";
     random_hex(db->instance);
-    if (!write_hex_name(dir, INSTANCE_NAME, db->instance)) db->instance[0] = '\0';
+    if (!write_hex_name(dir, name, db->instance)) db->instance[0] = '\0';
     return db->instance;
+}
+
+/* The instance of a generation an online compaction makes (live.c), in
+ * its file before the generation is published. */
+int db_store_instance_new(int dir, const char *name, char out[17])
+{
+    random_hex(out);
+    return write_hex_name(dir, name, out);
 }
 
 db_status_t db_store_instance_renew(db_t *db)
 {
+    char name[DB_LIVE_NAME_BYTES];
     int dir;
     if (!db) return DB_ERROR;
     dir = db_live_directory(db);
     if (dir < 0) return DB_OK;
     /* A store that never had one: no base backup names it (a backup
      * reads it first, making it), so there is nothing to renew. */
-    if (!db->instance[0] && !read_hex_name(dir, INSTANCE_NAME, db->instance)) return DB_OK;
+    db_live_name(db, INSTANCE_NAME, name);
+    if (!db->instance[0] && !read_hex_name(dir, name, db->instance)) return DB_OK;
     random_hex(db->instance);
-    if (!write_hex_name(dir, INSTANCE_NAME, db->instance)) {
+    if (!write_hex_name(dir, name, db->instance)) {
         db->instance[0] = '\0';
         return db_fail(db, DB_IO, 0, "cannot write the store's instance");
     }

@@ -2297,6 +2297,10 @@ struct db {
     /* txid_current: the last number given, and the open transaction's. */
     unsigned long xid_last, xid_current;
     int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
+    /* A paged writer's online compactions (indexed_snapshot.c): how many,
+     * their milliseconds, and their last one's. */
+    unsigned long online_compactions;
+    double online_compaction_ms, online_compaction_last_ms;
     /* Two-phase commit (twophase.c): prepared transactions (db_prepared_t *),
      * the limit (max_prepared_transactions), and the commit markers a
      * store's replay met, to know which prepared files were committed. */
@@ -4746,6 +4750,12 @@ void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
 int db_live_directory(db_t *db);
+/* A member's name in a generation of the store's files (live.c): its own
+ * in the first, ".N" after it in the Nth an online compaction made. */
+#define DB_LIVE_NAME_BYTES 64
+void db_live_generation_name(const char *base, unsigned long generation, char out[DB_LIVE_NAME_BYTES]);
+void db_live_name(const db_t *db, const char *base, char out[DB_LIVE_NAME_BYTES]);
+unsigned long db_live_generation(const db_t *db);
 /* A resident live store's path, and its slots' history (NULL otherwise). */
 const char *db_live_path(db_t *db);
 struct db_archive **db_live_retained(db_t *db);

@@ -70,8 +70,9 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
   ON CONFLICT DO NOTHING or [DO UPDATE](#conditional-upserts).
   Changes of primary key validate the complete set
   of new owners, so two rows can exchange keys in one UPDATE.
-- BEGIN, COMMIT, ROLLBACK, nested savepoints, read-only transactions and
-  CHECKPOINT outside transactions. Autocommit uses the same commit path.
+- BEGIN, COMMIT, ROLLBACK, nested savepoints, read-only transactions, and
+  CHECKPOINT and [VACUUM](#online-compaction) outside transactions.
+  Autocommit uses the same commit path.
 - With [paged_secondary](paged-secondary.md) enabled on a v2 base,
   ordinary single-column integer secondary and UNIQUE keys are supported,
   and on a base with [typed keys](paged-secondary.md#typed-keys) those on
@@ -175,8 +176,9 @@ There is no second durable copy of the changes in the index.
 The base and private transaction payload can be much larger than the
 memory limit. Individual statements, the sparse change map, undo metadata
 and WAL metadata still need memory. CHECKPOINT flushes committed WAL pages. It does not shorten
-the change history. Periodically compact the store to fold its history
-into a new base. Close all paged readers before an explicit checkpoint.
+the change history. [VACUUM](#online-compaction) folds the history into a
+new base, and `compact_ratio` runs it by itself. Close all paged readers of
+the current files before an explicit checkpoint.
 See [checkpoint pressure and retries](live-views.md#checkpoint-pressure-and-retries)
 for the optional WAL limit and retry behavior.
 
@@ -206,7 +208,8 @@ reader under a 16 MiB budget opens the store and sums the table in
 12.3 µs, ordered reads of ten keys up and down 34 and 37 µs. Updating
 half the rows under 64 MiB takes 1.8 s with a peak of 57 MB; with the
 tail in memory it needed 200 MiB. Replay still reads the whole tail,
-and lookups grow slower as it grows: compact the table now and then.
+and lookups grow slower as it grows: an [online compaction](#online-compaction)
+folds it into a new base (`compact_ratio` does so by itself).
 An undo that cannot restore a tail (an I/O error on its pages, say)
 leaves the table refusing reads until the database is reopened, rather
 than answering from changes that are not the log's.
@@ -223,6 +226,56 @@ pages, the secondary keys kept and the tables that gave theirs up.
 `tests/paged_tail.py` runs random histories with the least
 `paged_tail_rows`, key moves and swaps, savepoints and rollbacks
 included, against a resident copy, and readers that replay under 4 MiB.
+
+## Online compaction
+
+`VACUUM` (or `VACUUM (INDEXED)`, Python `vacuum_indexed()`) on a paged
+writer, outside a transaction, folds the change history into a new base
+while readers go on. The writer writes its committed rows in physical
+order as the base of the store's next generation of files, beside the
+current one: `dsadb.pages.1`, its index `dsadb.idx.1` and its own instance,
+then an empty log `dsadb.wal.1`, each synced. Renaming a file that names
+the generation (`dsadb.generation`) publishes them in one step; the writer
+then goes on with the new files, its tables rebased onto the new index
+with no change tail, and removes the old ones. ROW_ID values and the
+history are kept, and the stream serial advances by one, as with any
+compaction.
+
+Readers that opened the old files keep them, open and unchanged, until
+they close: their view does not move and their queries do not wait. The
+space of the old files comes back when the last of those readers closes.
+A reader that opens after the rename reads the new base, with nothing
+to replay. A reader that opens while the old files are being removed
+opens the new ones instead. Readers of an older generation never hold
+back the writer's checkpoints, which lock only the current data file.
+
+With `compact_ratio` (2 by default) the writer compacts by itself after
+a commit once the changes since the base outnumber its rows that many
+times (plus 65,536), as a resident store does; 0 leaves it to VACUUM.
+`live_view_stats` (C `db_live_view_stats`, CLI `--scan-stats`) reports the
+generation of the files a handle has, and the writer's compactions and
+their milliseconds.
+
+A crash at any step leaves one complete generation: before the rename the
+store opens with the old files, after it with the new ones, and the next
+writer or exclusive open removes the files of any other generation. A
+failure before the rename (no space, an I/O error) removes what it made
+and leaves the writer with its files. `tests/online_compaction.py` kills
+the writer at each step (`DSADB_TEST_COMPACTION_KILL=1` to 4), opens
+readers in a loop while the writer commits and compacts, keeps readers
+pinned across several generations, compacts a tail on pages under 32 MiB,
+blocks each file the next generation needs, and recovers a base backup
+from an archive kept across a compaction.
+
+On a million rows with half of them updated and a tenth deleted (a tail
+of 600,000 slots on pages, 296 MB), the compaction took 5.0 s under 64 MiB
+with a peak of 34 MB, and the store went to 214 MB. A reader then opened
+in 13 ms holding 0.7 MB (1.9 s and 34 MB with the tail), and summed the
+table in 0.16 s instead of 0.53 s.
+
+The writer's own statements wait while it builds the new base; readers
+do not. A writer that went on committing during the build would need its
+commits carried over to the new slots, which is not done.
 
 ## Offline migration and compaction
 

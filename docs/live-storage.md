@@ -48,7 +48,12 @@ regular files with a single link, opened relative to the locked directory.
 During initial creation, `dsadb.initializing` identifies an unpublished
 store. The engine syncs the files and directory, renames the marker directory
 to `dsadb.ready`, and syncs that directory entry before accepting writes.
-A missing member in an established store is an error. For a portable copy,
+A missing member in an established store is an error. After a paged
+writer's [online compaction](paged-writer.md#online-compaction) the members
+are a later generation's, `dsadb.pages.N`, `dsadb.wal.N`, `dsadb.idx.N` and
+`dsadb.instance.N`, and `dsadb.generation` holds N (as text, with a
+newline); a writer or an exclusive open removes the members of any other
+generation. For a portable copy,
 export a snapshot with `--database directory --save backup.snap </dev/null`.
 An [encrypted store](storage.md#encrypted-stores) has a third member,
 `dsadb.keys`, written and synced before `dsadb.ready` is published, and

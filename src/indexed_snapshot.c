@@ -659,7 +659,8 @@ void db_live_index_open(db_t *db)
     size_t page;
     int fd;
     if (sizeof(unsigned long) < 8) return;
-    fd = openat(db_live_directory(db), DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    /* The generation's own, opened with its pages (live.c). */
+    fd = db_live_index_descriptor(db);
     if (fd < 0) return;
     page = db_store_keys(db) ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
@@ -699,15 +700,20 @@ ignore:
     db->allocation_error = allocation;
 }
 
-static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long serial,
-                                    unsigned long pages, unsigned long used)
+/* The index's header, for the store's pages (from: another generation's,
+ * NULL: its own) and their instance (NULL: the store's). */
+static db_status_t finish_tree_at(db_t *db, db_isnap_t *x, ds_page_store_t *from, const char *instance,
+                                  unsigned long serial, unsigned long pages, unsigned long used)
 {
     unsigned char header[DB_PAGE_BYTES], last[DB_PAGE_BYTES];
     ds_status_t rc;
     db_status_t status;
     if (!pages || pages > MAX_U32 || x->tree.count > MAX_U32)
         return db_fail(db, DB_LIMIT, 0, "live index exceeds format limits");
-    status = db_store_read(db, pages - 1, last);
+    if (from) {
+        rc = ds_page_store_read(from, pages - 1, last);
+        status = rc == DS_OK ? DB_OK : db_store_error(db, rc);
+    } else status = db_store_read(db, pages - 1, last);
     if (status != DB_OK) return status;
     if (!checked(last) || memcmp(last, "DSDL", 4) || get_word(last + 8) != pages - 1)
         return db_fail(db, DB_CORRUPT, 0, "invalid compacted store tail");
@@ -729,11 +735,17 @@ static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long seria
     set_word(header + 32, used ? used : get_word(last + 12));
     set_word(header + 36, serial);
     set_word(header + 40, (serial >> 16) >> 16);
-    memcpy(header + 44, db->instance, 16);
+    memcpy(header + 44, instance ? instance : db->instance, 16);
     seal(header);
     rc = ds_page_store_write(&x->file, 0, header);
     if (rc == DS_OK) rc = ds_page_store_sync(&x->file);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
+static db_status_t finish_live_tree(db_t *db, db_isnap_t *x, unsigned long serial,
+                                    unsigned long pages, unsigned long used)
+{
+    return finish_tree_at(db, x, NULL, NULL, serial, pages, used);
 }
 
 /* Avoid replacing an unrelated file in a pre-existing store directory
@@ -742,8 +754,10 @@ static int replaceable_index(db_t *db, int dir)
 {
     struct stat st;
     unsigned char magic[DB_PAGE_BYTES];
+    char name[DB_LIVE_NAME_BYTES];
     int fd, ok;
-    fd = openat(dir, DB_LIVE_INDEX_NAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    db_live_name(db, DB_LIVE_INDEX_NAME, name);
+    fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT;
     ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
          (db_store_keys(db) ? db_cipher_first_page(db_store_keys(db), fd, DB_MEMBER_INDEX, magic)
@@ -758,8 +772,10 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
     unsigned long pages, serial, used;
     db_status_t status;
     db_isnap_t *x;
-    char temp[80];
+    char temp[80], name[DB_LIVE_NAME_BYTES];
     if (!db) return DB_ERROR;
+    /* VACUUM (INDEXED) on a paged writer: online. */
+    if (!existing && !streaming && db->writer && db_live_paged_writer(db)) return db_live_compact_online(db);
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
     dir = db_live_directory(db);
@@ -808,7 +824,8 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
     }
     if (status == DB_OK) status = finish_live_tree(db, x, serial, pages, used);
     if (x) close_view(x);
-    if (status == DB_OK && renameat(dir, temp, dir, DB_LIVE_INDEX_NAME))
+    db_live_name(db, DB_LIVE_INDEX_NAME, name);
+    if (status == DB_OK && renameat(dir, temp, dir, name))
         status = db_fail(db, DB_IO, 0, existing ? "live index publication failed" :
                          "vacuum committed but live index publication failed");
     if (status != DB_OK) { (void)unlinkat(dir, temp, 0); return status; }
@@ -820,4 +837,88 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
 db_status_t db_vacuum_indexed(db_t *db)
 {
     return db_live_index_publish(db, NULL, 0);
+}
+
+/* An online compaction (VACUUM on a paged writer): the writer's committed
+ * state written as the base of the store's next generation of files, its
+ * pages (live.c) and its index, then published by one rename; readers
+ * that have the old files keep reading them. The writer goes on with the
+ * new ones, its tables rebased onto the new index (snapshot.c). */
+db_status_t db_live_compact_online(db_t *db)
+{
+    db_live_next_t next;
+    db_isnap_t *x, *old;
+    char name[DB_LIVE_NAME_BYTES], instance[17];
+    unsigned long serial, pages;
+    db_status_t status;
+    int dir, fd;
+    double began;
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (!db->writer || !db->live_index || !db_live_paged_writer(db))
+        return db_fail(db, DB_STATE, 0, "an online compaction needs a paged writer with a live index");
+    if (db->transaction || db->readers || db->parked || db_prepared_count(db))
+        return db_fail(db, DB_BUSY, 0, "finish transactions and cursors before an online compaction");
+    if (sizeof(unsigned long) < 8) return db_fail(db, DB_LIMIT, 0, "live indexes require 64-bit unsigned long");
+    began = db_wall_seconds();
+    dir = db_live_directory(db);
+    status = db_live_next_begin(db, &next);
+    if (status != DB_OK) return status;
+    x = NULL;
+    db_live_generation_name(DB_INSTANCE_NAME, next.generation, name);
+    if (!db_store_instance_new(dir, name, instance))
+        status = db_fail(db, DB_IO, 0, "cannot write the next generation's instance");
+    if (status == DB_OK) {
+        db_live_generation_name(DB_LIVE_INDEX_NAME, next.generation, name);
+        do { fd = openat(dir, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600); }
+        while (fd < 0 && errno == EINTR);
+        if (fd < 0) status = db_fail(db, DB_IO, 0, "cannot create the next generation's index");
+        else status = live_file(db, fd, 1, &x);
+    }
+    if (status == DB_OK) {
+        /* Postings and 64-bit keys stay as the base has them. */
+        x->secondary |= db->live_index->secondary;
+        x->key64 |= db->live_index->key64;
+        status = open_tree(x);
+    }
+    serial = db->stream_serial + 1;
+    if (status == DB_OK) status = db_delta_compact_staged(db, &next.data, x);
+    if (status == DB_OK) {
+        pages = ds_page_store_count(&next.data);
+        status = finish_tree_at(db, x, &next.data, instance, serial, pages, 0);
+    }
+    if (x) close_view(x);
+    if (status == DB_OK) db_live_crash_point(db, 1);
+    if (status == DB_OK) status = db_live_next_publish(db, &next, instance);
+    if (status != DB_OK) {
+        if (!db->uncertain) db_live_next_discard(db, &next);
+        return status;
+    }
+    /* Published: the stream counts the image (a marker for archives, as
+     * any compaction), then the tables take the new base. */
+    status = db_stream_written(db, 'P');
+    old = db->live_index;
+    db->live_index = NULL;
+    if (status == DB_OK) {
+        db_live_index_open(db);
+        if (!db->live_index) status = db_fail(db, DB_CORRUPT, 0, "the new generation's index did not open");
+    }
+    if (status == DB_OK) status = db_paged_rebase(db);
+    if (status != DB_OK && !db->live_index) db->live_index = old;
+    else close_view(old);
+    if (status != DB_OK) {
+        db->uncertain = 1;
+        return db_fail(db, DB_IO_UNCERTAIN, 0, "an online compaction published its generation but the writer "
+                       "could not take it: reopen the database");
+    }
+    db_stream_synced(db);
+    db->logged_changes = 0;
+    db->compact_check = 65536UL;
+    db->ddl_serial++;
+    db_stat_vacuumed(db, db->compacting);
+    db->online_compactions++;
+    db->online_compaction_last_ms = (db_wall_seconds() - began) * 1000.0;
+    db->online_compaction_ms += db->online_compaction_last_ms;
+    return DB_OK;
 }

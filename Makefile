@@ -794,6 +794,7 @@ test-paged-writer: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/paged_bigint.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_batches.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_tail.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/online_compaction.py $(abspath $(PYTHON_MODULE))
 
 bench-paged-writer: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/paged_writer.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)

@@ -10,6 +10,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -221,14 +222,19 @@ db_status_t db_wal_files(db_t *db, db_status_t (*row)(void *user, const char *na
                          void *user)
 {
     static const char *const names[] = { "dsadb.wal", "dsadb.log" };
+    char name[DB_LIVE_NAME_BYTES];
     struct stat st;
     size_t i;
     int dir;
     db_status_t status;
     dir = db->live ? db_live_directory(db) : -1;
     status = DB_OK;
-    for (i = 0; dir >= 0 && status == DB_OK && i < sizeof(names) / sizeof(names[0]); i++)
-        if (fstatat(dir, names[i], &st, 0) == 0 && S_ISREG(st.st_mode))
-            status = row(user, names[i], (double)st.st_size, (double)st.st_mtime);
+    for (i = 0; dir >= 0 && status == DB_OK && i < sizeof(names) / sizeof(names[0]); i++) {
+        /* The log of the generation the files are in (live.c). */
+        if (!i) db_live_name(db, names[i], name);
+        else sprintf(name, "%s", names[i]);
+        if (fstatat(dir, name, &st, 0) == 0 && S_ISREG(st.st_mode))
+            status = row(user, name, (double)st.st_size, (double)st.st_mtime);
+    }
     return status;
 }

@@ -488,7 +488,7 @@ int db_paged_allowed(const db_stmt_t *s)
     if (s->has_delta || s->lock_mode) return 0;
     if (s->kind == ST_MAINTENANCE && (s->set_count || s->reset_settings)) return 1;
     return s->kind == ST_SELECT || s->kind == ST_INSERT || s->kind == ST_UPDATE ||
-           s->kind == ST_DELETE || (s->kind >= ST_BEGIN && s->kind <= ST_CHECKPOINT) ||
+           s->kind == ST_DELETE || (s->kind >= ST_BEGIN && s->kind <= ST_CHECKPOINT) || s->kind == ST_VACUUM ||
            s->kind == ST_SET_TRANSACTION || s->kind == ST_SET_ZONE || s->kind == ST_SET_SCHEMA;
 }
 
