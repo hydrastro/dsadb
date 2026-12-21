@@ -1262,7 +1262,12 @@ static db_status_t paged_reread(db_stmt_t *s, const unsigned long *slots, size_t
     reader.scan_end = last + 1;
     k = 0;
     status = DB_OK;
-    while (k < count && (status = db_disk_next(&reader, &row)) == DB_ROW) {
+    if (!disk_scan_start(&reader)) status = db_alloc_error(s->db);
+    else {
+        reader.disk_scan->wanted = slots;
+        reader.disk_scan->wanted_count = count;
+    }
+    while (status == DB_OK && k < count && (status = db_disk_next(&reader, &row)) == DB_ROW) {
         slot = reader.disk_scan->slot - 1;
         if (slots[k] < slot) break;
         if (slots[k] != slot) continue;
@@ -1287,14 +1292,29 @@ static db_status_t paged_reread(db_stmt_t *s, const unsigned long *slots, size_t
     return status;
 }
 
+/* A DELETE stages slots, not rows. */
+static db_status_t paged_slot_edits(db_stmt_t *s, const unsigned long *slots, size_t count, db_change_t *change)
+{
+    db_edit_t *edit;
+    size_t k;
+    if (ds_vec_reserve(&change->items, count) != DS_OK) return db_alloc_error(s->db);
+    for (k = 0; k < count; k++) {
+        edit = (db_edit_t *)ds_vec_emplace(&change->items);
+        edit->position = slots[k];
+        edit->before = edit->after = NULL;
+    }
+    return DB_OK;
+}
+
 /* Past paged_statement_rows rows, a batchable UPDATE or DELETE keeps only
  * their slots: it stages the rows it holds, then reads the others again
- * a batch at a time, staging each, so the statement's rows need not fit
- * in memory at once. Its batches are undone together if one fails. */
+ * a batch at a time (a DELETE needs only the slots), staging each, so the
+ * statement's rows need not fit in memory at once. Its batches are
+ * undone together if one fails. */
 static db_status_t paged_mutate_batched(db_stmt_t *s, db_change_t *change, ds_vec_t *slots, size_t mark)
 {
     db_status_t status;
-    size_t at, n, batch, staged;
+    size_t at, n, batch, staged, count;
     unsigned long *list;
     batch = (size_t)s->db->settings[DB_SETTING_PAGED_STATEMENT_ROWS];
     staged = ds_vec_size(&change->items);
@@ -1306,7 +1326,9 @@ static db_status_t paged_mutate_batched(db_stmt_t *s, db_change_t *change, ds_ve
     if (status == DB_OK && n > 1) qsort(list, n, sizeof(*list), compare_slot_values);
     for (at = 0; status == DB_OK && at < n; at += batch) {
         if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
-        status = paged_reread(s, list + at, n - at < batch ? n - at : batch, change);
+        count = n - at < batch ? n - at : batch;
+        status = s->kind == ST_DELETE ? paged_slot_edits(s, list + at, count, change) :
+                 paged_reread(s, list + at, count, change);
         if (status == DB_OK && s->kind == ST_UPDATE) status = db_paged_check_uniques(s, &change->items);
         if (status == DB_OK) {
             staged += ds_vec_size(&change->items);
@@ -1332,7 +1354,8 @@ db_status_t db_paged_mutate(db_stmt_t *s)
     size_t width, i, c, batch, mark;
     db_table_t *t;
     ds_vec_t slots;
-    int batchable, slots_only;
+    unsigned char wanted[DB_MAX_COLUMNS];
+    int batchable, slots_only, images;
     t = s->table;
     width = ds_vec_size(&t->columns);
     memset(&change, 0, sizeof(change));
@@ -1347,7 +1370,11 @@ db_status_t db_paged_mutate(db_stmt_t *s)
     batch = (size_t)s->db->settings[DB_SETTING_PAGED_STATEMENT_ROWS];
     slots_only = 0;
     mark = db_paged_pending(s->db);
-    memset(s->page_columns, 1, width);
+    /* An UPDATE writes whole rows. A DELETE logs slots: without RETURNING
+     * it decodes only the columns its WHERE reads and keeps no rows. */
+    images = s->kind != ST_DELETE || s->returning;
+    memcpy(wanted, s->page_columns, width);
+    if (images) memset(s->page_columns, 1, width);
     s->page_own = 1;
     while ((status = db_disk_next(s, &row)) == DB_ROW) {
         if (s->predicate) {
@@ -1364,9 +1391,9 @@ db_status_t db_paged_mutate(db_stmt_t *s)
         edit = (db_edit_t *)ds_vec_emplace(&change.items);
         if (!edit) { status = db_alloc_error(s->db); break; }
         edit->position = s->disk_scan->slot - 1;
-        edit->before = s->disk_scan->row;
+        edit->before = images ? s->disk_scan->row : NULL;
         edit->after = NULL;
-        s->disk_scan->row = NULL;
+        if (images) s->disk_scan->row = NULL;
         /* An exact cursor is exhausted once it handed over its only row. */
         if (s->kind == ST_UPDATE) {
             status = db_updated_row(s, edit, change.assigned);
@@ -1377,7 +1404,13 @@ db_status_t db_paged_mutate(db_stmt_t *s)
             if (status != DB_OK) break;
         }
         if (s->disk_scan->direct) { status = DB_DONE; break; }
-        if (batchable && ds_vec_size(&change.items) >= batch) slots_only = 1;
+        if (batchable && ds_vec_size(&change.items) >= batch &&
+            (s->db->settings[DB_SETTING_PAGED_STATEMENT_BATCHES] == STATEMENT_BATCHES_ALWAYS ||
+             s->db->used >= s->db->config.memory_limit / 4)) {
+            /* Past the rows it holds, the scan needs the WHERE's columns. */
+            slots_only = 1;
+            memcpy(s->page_columns, wanted, width);
+        }
     }
     db_disk_close(s);
     if (status == DB_DONE) status = DB_OK;

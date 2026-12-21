@@ -2071,6 +2071,7 @@ enum {
     DB_SETTING_PAGED_UNIQUE_PROBES,
     DB_SETTING_HYBRID_POINT_STEP,
     DB_SETTING_PAGED_STATEMENT_ROWS,
+    DB_SETTING_PAGED_STATEMENT_BATCHES,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -2079,6 +2080,10 @@ enum { HYBRID_AUTO, HYBRID_RANGE, HYBRID_TEXT, HYBRID_INTERSECT, HYBRID_SCAN };
  * when that costs less than rechecking it (cost), or whenever it is
  * longer than the point trial's size (always). */
 enum { POINT_STEP_COST, POINT_STEP_ALWAYS };
+/* paged_statement_batches: a paged UPDATE or DELETE past
+ * paged_statement_rows rows goes on a batch at a time once a quarter of
+ * the memory budget is in use (memory), or at once (always). */
+enum { STATEMENT_BATCHES_MEMORY, STATEMENT_BATCHES_ALWAYS };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
  * FIRST or LAST puts NULLs. */
 #define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */

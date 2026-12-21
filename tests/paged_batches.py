@@ -1,5 +1,5 @@
 """Paged UPDATE and DELETE statements staged a batch at a time
-(paged_statement_rows), against a resident copy.
+(paged_statement_rows, paged_statement_batches), against a resident copy.
 
 With a batch of a few hundred rows, random UPDATEs of non-key columns
 and DELETEs over thousands of rows of a paged table with a secondary
@@ -9,7 +9,9 @@ checkpoints and reopening. A statement whose CHECK fails in a late batch
 leaves nothing of its earlier batches. A statement that changes a key or
 a UNIQUE column, or returns rows, keeps all its rows at once, as before.
 Under a memory limit a large UPDATE that fails holding all its rows
-succeeds a batch at a time.
+succeeds a batch at a time, by default once a quarter of the limit is in
+use: with room to spare it holds them all, as it does with batching off.
+A DELETE keeps no rows, only slots.
 """
 from pathlib import Path
 import importlib.util
@@ -86,6 +88,7 @@ def history(root):
         with dsadb.connect(live=str(paged), paged_write=True) as p, dsadb.connect(live=str(shadow)) as r:
             p.execute("SET paged_secondary = on")
             p.execute("SET paged_statement_rows = 300")
+            p.execute("SET paged_statement_batches = always")
             explicit = epoch % 2 == 1
             if explicit:
                 for c in (p, r):
@@ -124,6 +127,7 @@ def batches_counted(root):
     with dsadb.connect(live=str(path), paged_write=True) as db:
         db.execute("SET paged_secondary = on")
         db.execute("SET paged_statement_rows = 100")
+        db.execute("SET paged_statement_batches = always")
         before = db.execute(ALL)
         cur = db.execute("UPDATE t SET a = a + 1 WHERE k <= 1000")
         check(db.execute("SELECT COUNT(*) FROM t WHERE a = k % 97 + 1 AND k <= 1000"), [(1000,)],
@@ -164,6 +168,22 @@ def memory(root):
         check(outcome(db, "UPDATE t SET a = a + 1 WHERE k % 2 = 0"), "done", "a batch at a time")
         check(db.execute("SELECT COUNT(*) FROM t WHERE a = k % 97 + 1"), [(100000,)], "every even row")
         db.integrity_check()
+    peaks = {}
+    for mode in ("memory", "always"):
+        with dsadb.connect(live=str(path), paged_write=True, memory_limit=1 << 30) as db:
+            db.execute("SET paged_secondary = on")
+            db.execute("SET paged_statement_batches = %s" % mode)
+            db.execute("BEGIN")
+            check(outcome(db, "UPDATE t SET a = a + 1 WHERE k % 2 = 1"), "done", ("roomy", mode))
+            check(db.execute("SELECT COUNT(*) FROM t WHERE a = k % 97 + 1"), [(200000,)], ("every row", mode))
+            peaks[mode] = db.memory_stats["peak"]
+            db.execute("ROLLBACK")
+            db.execute("BEGIN")
+            check(outcome(db, "DELETE FROM t WHERE k % 3 = 0"), "done", ("delete", mode))
+            check(db.execute("SELECT COUNT(*) FROM t"), [(133334,)], ("deleted a third", mode))
+            db.execute("ROLLBACK")
+    assert peaks["memory"] > peaks["always"] * 1.5, peaks
+    CHECKS[0] += 1
 
 
 with tempfile.TemporaryDirectory() as work:

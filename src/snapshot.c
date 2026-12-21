@@ -1836,6 +1836,10 @@ typedef struct db_disk_scan {
     unsigned long target[6], stop_key;
     db_index_walk_t walk;
     disk_location_t current;
+    /* When set, a forward streaming scan passes over the rows of other
+     * slots without decoding them (the paged writer's rereads). */
+    const unsigned long *wanted;
+    size_t wanted_count, wanted_at;
     /* Replacement rows, read beside the base pages (side_stream). */
     snapshot_stream_t *side;
     int side_refused;
@@ -3532,6 +3536,35 @@ static snapshot_stream_t *side_stream(db_stmt_t *s, db_disk_scan_t *scan)
     return side;
 }
 
+/* Whether the cursor visits probed slots or keys rather than ranges.
+ * scan_fallback: a DOUBLE key several integer keys round to reads every
+ * block, the WHERE deciding. */
+static int disk_use_slots(const db_stmt_t *s)
+{
+    const db_disk_table_t *disk;
+    disk = s->table->disk;
+    if (s->scan_fallback) return 0;
+    if (disk->index) return s->range_active && (s->probe_list || s->probe_query);
+    return s->probe_list || s->range_active;
+}
+
+/* The statement's cursor, made on first use. */
+static db_disk_scan_t *disk_scan_start(db_stmt_t *s)
+{
+    db_disk_scan_t *scan;
+    int use_slots;
+    if (s->disk_scan) return s->disk_scan;
+    use_slots = disk_use_slots(s);
+    scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
+    if (!scan) return NULL;
+    if (s->id_order < 0) scan->range = use_slots ? s->probe_count : s->scan_end;
+    else scan->range = use_slots ? 0 : s->scan_first;
+    scan->stream.db = s->db;
+    scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
+    s->disk_scan = scan;
+    return scan;
+}
+
 db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
 {
     db_disk_table_t *disk;
@@ -3545,20 +3578,9 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     size_t width;
     int use_slots;
     disk = s->table->disk;
-    /* scan_fallback: a DOUBLE key several integer keys round to reads every
-     * block, the WHERE deciding. */
-    use_slots = s->scan_fallback ? 0 : disk->index ? s->range_active && (s->probe_list || s->probe_query) :
-                s->probe_list || s->range_active;
-    scan = s->disk_scan;
-    if (!scan) {
-        scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
-        if (!scan) return db_alloc_error(s->db);
-        if (s->id_order < 0) scan->range = use_slots ? s->probe_count : s->scan_end;
-        else scan->range = use_slots ? 0 : s->scan_first;
-        scan->stream.db = s->db;
-        scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
-        s->disk_scan = scan;
-    }
+    use_slots = disk_use_slots(s);
+    scan = disk_scan_start(s);
+    if (!scan) return db_alloc_error(s->db);
     stream = &scan->stream;
     width = ds_vec_size(&s->table->columns);
     if (scan->secondary) return next_secondary(s, scan, out);
@@ -3662,9 +3684,15 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         scan->current = bookmark(stream);
         s->left_id = next_id(stream, &scan->ids);
         if (stream->status != DB_OK) return stream->status;
+        physical = scan->slot;
+        if (scan->wanted) {
+            while (scan->wanted_at < scan->wanted_count && scan->wanted[scan->wanted_at] < physical)
+                scan->wanted_at++;
+            if (scan->wanted_at == scan->wanted_count) return DB_DONE;
+        }
         /* A replaced or deleted base row is passed over, not decoded. */
-        edit = disk_edit(disk, scan->slot, &edit_buffer);
-        if (!edit) {
+        edit = disk_edit(disk, physical, &edit_buffer);
+        if (!edit && (!scan->wanted || scan->wanted[scan->wanted_at] == physical)) {
             scan->row = read_columns(stream, s->table, s->page_columns);
             if (!scan->row) return stream->status;
         } else skip_values(stream, s->table);
@@ -3672,6 +3700,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         scan->remaining--;
         s->page_stats.base_rows++;
         scan->slot++;
+        if (scan->wanted && scan->wanted[scan->wanted_at] != physical) continue;
         if (!edit) break;
         if (edit->page == U32_MAX_VALUE) continue;
         s->page_stats.replacements++;

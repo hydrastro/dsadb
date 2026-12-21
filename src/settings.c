@@ -150,6 +150,9 @@
 #ifndef DSADB_DEFAULT_PAGED_STATEMENT_ROWS
 #define DSADB_DEFAULT_PAGED_STATEMENT_ROWS 16384
 #endif
+#ifndef DSADB_DEFAULT_PAGED_STATEMENT_BATCHES
+#define DSADB_DEFAULT_PAGED_STATEMENT_BATCHES 0
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -277,6 +280,7 @@ static const char *const quantization_names[] = { "none", "int8", NULL };
 static const char *const adjacency_names[] = { "auto", "index", "build", NULL };
 static const char *const hybrid_candidate_names[] = { "auto", "range", "text", "intersect", "scan", NULL };
 static const char *const point_step_names[] = { "cost", "always", NULL };
+static const char *const statement_batch_names[] = { "memory", "always", NULL };
 static const char *const null_order_names[] = {
     "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
 };
@@ -307,6 +311,7 @@ static const char *const *choices(int which)
     case DB_SETTING_NULL_ORDER: return null_order_names;
     case DB_SETTING_HYBRID_CANDIDATES: return hybrid_candidate_names;
     case DB_SETTING_HYBRID_POINT_STEP: return point_step_names;
+    case DB_SETTING_PAGED_STATEMENT_BATCHES: return statement_batch_names;
     default: return serializable_names;
     }
 }
@@ -537,7 +542,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_statement_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_PAGED_STATEMENT_ROWS,
       "rows a paged UPDATE or DELETE holds in memory before it stages them and keeps only the slots of the "
       "rest, read again a batch at a time (when it changes no key or UNIQUE column, without RETURNING); "
-      "zero holds them all", NULL }
+      "zero holds them all", NULL },
+    { "paged_statement_batches", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_PAGED_STATEMENT_BATCHES,
+      "when a paged UPDATE or DELETE past paged_statement_rows rows goes on a batch at a time: memory, once a "
+      "quarter of the memory budget is in use (reading the rows again costs a second pass); always, at once",
+      NULL }
 };
 
 static int spec_kind(int kind)
@@ -719,6 +728,7 @@ const char *db_setting_category(int which)
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
+    case DB_SETTING_PAGED_STATEMENT_BATCHES:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

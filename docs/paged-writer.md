@@ -271,19 +271,29 @@ Runs of inserts on one table share an undo record. Repeated updates to
 one slot share its previous version. The writer preserves every SQL
 record in the durable segment and splits undo groups at savepoints.
 
-An UPDATE or DELETE holds at most `paged_statement_rows` rows (16,384
-by default, build option `DSADB_DEFAULT_PAGED_STATEMENT_ROWS`; zero holds
-them all) in memory: past them it stages the rows it holds, keeps only
-the physical slots of the others, and when its scan is done reads them
-again a batch at a time, staging each. The batches are one statement:
-a later batch's failure (a CHECK, say) undoes the earlier ones, and
-savepoints and rollback see the statement whole. This needs an UPDATE
-that assigns no primary key, no UNIQUE column and no column a generated
-one depends on (each batch's checks are then the statement's) and no
-RETURNING (whose rows keep the scan's order); other statements hold all
-their rows. Reading the rows again costs a second pass over their
-blocks: on a million-row table an UPDATE of half the rows took 2.1 s
-instead of 1.4 s here, its peak memory 207 MB instead of 348 MB.
+A DELETE without RETURNING keeps no rows, only the slots it deletes
+(its log record names slots), and decodes only the columns its WHERE
+reads. An UPDATE holds the old and new images of its rows. Past
+`paged_statement_rows` rows (16,384 by default, build option
+`DSADB_DEFAULT_PAGED_STATEMENT_ROWS`; zero holds them all) it stages the
+rows it holds, keeps only the physical slots of the others, and when its
+scan is done reads them again a batch at a time, staging each; a DELETE
+stages its slots that way. `paged_statement_batches` says when:
+`memory` (the default, build option
+`DSADB_DEFAULT_PAGED_STATEMENT_BATCHES`) once a quarter of the memory
+budget is in use, `always` as soon as the statement holds that many
+rows. The batches are one statement: a later batch's failure (a CHECK,
+say) undoes the earlier ones, and savepoints and rollback see the
+statement whole. This needs an UPDATE that assigns no primary key, no
+UNIQUE column and no column a generated one depends on (each batch's
+checks are then the statement's) and no RETURNING (whose rows keep the
+scan's order); other statements hold all their rows. Past the rows it
+holds, the scan decodes only the columns the WHERE reads, and the second
+pass decodes only the rows it stages, passing over the others. On a
+million-row table here, updating a third of the rows took 0.8 s holding
+them all (158 MB at the peak) and about 10% more a batch at a time
+(60 MB); deleting a third took 0.35 s with 59 MB at the peak (47 MB in
+batches), where holding the deleted rows had taken 0.43 s and 112 MB.
 
 Each distinct changed slot keeps a compact version in memory until the
 next compaction: 64 bytes of hash entries (a 24-byte version under a
