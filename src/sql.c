@@ -47,6 +47,7 @@ typedef struct search_cycle_parse {
     size_t by_count, count;
     char *seq, *mark, *path;
     db_value_t to, otherwise;
+    size_t search_at, cycle_at;        /* Where each clause begins, for errors. */
 } search_cycle_parse_t;
 
 /* A WITH RECURSIVE definition being parsed. Its working table is created
@@ -12383,6 +12384,7 @@ static void mark_value(parser_t *p, db_value_t *value)
 static void search_cycle(parser_t *p, search_cycle_parse_t *sc)
 {
     memset(sc, 0, sizeof(*sc));
+    sc->search_at = p->start;
     if (take_keyword(p, "search")) {
         if (take_keyword(p, "depth")) sc->search = 1;
         else { expect_keyword(p, "breadth"); sc->search = 2; }
@@ -12408,6 +12410,7 @@ static void search_cycle(parser_t *p, search_cycle_parse_t *sc)
         expect_keyword(p, "set");
         sc->seq = identifier(p);
     }
+    sc->cycle_at = p->start;
     if (p->status == DB_OK && take_keyword(p, "cycle")) {
         sc->cycle = 1;
         name_sequence(p, sc->cols, &sc->count);
@@ -12430,7 +12433,9 @@ static void search_cycle(parser_t *p, search_cycle_parse_t *sc)
     }
 }
 
-static db_expr_t *search_column(parser_t *p, const char *name, int type)
+/* The parent's sequence, mark or path: read by its place in the working
+ * table, as its name may also be one of the query's. */
+static db_expr_t *search_column(parser_t *p, const char *name, int type, size_t place)
 {
     db_expr_t *x, *null;
     if (!p->recursion.alias) {
@@ -12449,6 +12454,7 @@ static db_expr_t *search_column(parser_t *p, const char *name, int type)
     x->qualifier = p->recursion.alias;
     x->name = db_arena_copy(p->stmt, name, strlen(name));
     if (!x->name) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    x->star_column = (int)place + 1;
     return x;
 }
 
@@ -12460,7 +12466,7 @@ static void search_projections(parser_t *p)
     db_projection_t projection;
     const char *names[3];
     int types[3];
-    size_t i, n;
+    size_t i, n, base;
     sc = p->recursion.sc;
     if (p->stmt->values_query || !ds_vec_size(&p->stmt->projections)) {
         parse_fail(p, DB_SYNTAX, "SEARCH and CYCLE need SELECT arms"); return;
@@ -12474,14 +12480,82 @@ static void search_projections(parser_t *p)
         names[n] = sc->mark; types[n++] = sc->to.type;
         names[n] = sc->path; types[n++] = DB_TEXT;
     }
+    /* An arm reading the working table finds the parent's columns after
+     * the query's own (its projections may still hold a star). */
+    base = 0;
+    if (p->recursion.alias && p->recursion.cte && p->recursion.cte->table)
+        base = ds_vec_size(&p->recursion.cte->table->columns) - n;
     for (i = 0; i < n && p->status == DB_OK; i++) {
         memset(&projection, 0, sizeof(projection));
-        projection.expr = search_column(p, names[i], types[i]);
+        projection.expr = search_column(p, names[i], types[i], base + i);
         projection.name = (char *)names[i];
         projection.named = 1;
         if (projection.expr && ds_vec_push(&p->stmt->projections, &projection) != DS_OK)
             p->status = db_alloc_error(p->stmt->db);
     }
+}
+
+static void search_cycle_fail(parser_t *p, const char *state, db_status_t code, size_t at, const char *format,
+                              const char *name)
+{
+    char message[160];
+    sprintf(message, format, name ? name : "");
+    if (p->status == DB_OK) p->status = db_fail_state(p->stmt->db, state, code, at, message);
+}
+
+/* The names SEARCH and CYCLE read and add, checked in PostgreSQL's order
+ * once the body is bound: a column each reads is one of the query's, once;
+ * a column each adds is not, and the added ones differ. */
+static void check_search_cycle(parser_t *p, db_derived_t *d, search_cycle_parse_t *sc)
+{
+    size_t width, i, j, k, count, at;
+    char **names;
+    const char *what;
+    width = ds_vec_size(&d->table->columns) - (sc->search ? 1 : 0) - (sc->cycle ? 2 : 0);
+    for (k = 0; k < 2; k++) {
+        if (!(k ? sc->cycle : sc->search)) continue;
+        names = k ? sc->cols : sc->by;
+        count = k ? sc->count : sc->by_count;
+        at = k ? sc->cycle_at : sc->search_at;
+        what = k ? "cycle" : "search";
+        for (i = 0; i < count; i++) {
+            for (j = 0; j < width; j++)
+                if (!strcmp(((db_column_t *)ds_vec_at(&d->table->columns, j))->name, names[i])) break;
+            if (j == width) {
+                search_cycle_fail(p, "42601", DB_NOT_FOUND, at, k ? "cycle column \"%.60s\" not in WITH query "
+                                  "column list" : "search column \"%.60s\" not in WITH query column list", names[i]);
+                return;
+            }
+            for (j = 0; j < i; j++)
+                if (!strcmp(names[j], names[i])) {
+                    search_cycle_fail(p, "42701", DB_CONSTRAINT, at, k ? "cycle column \"%.60s\" specified more "
+                                      "than once" : "search column \"%.60s\" specified more than once", names[i]);
+                    return;
+                }
+        }
+        for (i = 0; i < 2 && (k || !i); i++) {
+            const char *added;
+            added = !k ? sc->seq : i ? sc->path : sc->mark;
+            for (j = 0; j < width; j++)
+                if (!strcmp(((db_column_t *)ds_vec_at(&d->table->columns, j))->name, added)) break;
+            if (j < width) {
+                char format[96];
+                sprintf(format, "%s %s column name \"%%.60s\" already used in WITH query column list", what,
+                        !k ? "sequence" : i ? "path" : "mark");
+                search_cycle_fail(p, "42601", DB_SYNTAX, at, format, added);
+                return;
+            }
+        }
+        if (k && !strcmp(sc->mark, sc->path)) {
+            search_cycle_fail(p, "42601", DB_SYNTAX, at, "cycle mark column name and cycle path column name are the "
+                              "same%s", NULL);
+            return;
+        }
+    }
+    if (sc->search && sc->cycle && (!strcmp(sc->seq, sc->mark) || !strcmp(sc->seq, sc->path)))
+        search_cycle_fail(p, "42601", DB_SYNTAX, sc->search_at, !strcmp(sc->seq, sc->mark) ?
+                          "search sequence column name and cycle mark column name are the same%s" :
+                          "search sequence column name and cycle path column name are the same%s", NULL);
 }
 
 /* Positions of the SEARCH BY and CYCLE columns in the query's columns. */
@@ -12578,7 +12652,8 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     if (sc && d && p->status == DB_OK) {
         search_cycle_parse_t skipped;
         if (!d->recursive) parse_fail(p, DB_SYNTAX, "SEARCH and CYCLE need a recursive query");
-        else bind_search_cycle(p, d, sc);
+        else check_search_cycle(p, d, sc);
+        if (p->status == DB_OK) bind_search_cycle(p, d, sc);
         if (p->status == DB_OK) search_cycle(p, &skipped);
     }
     p->recursion = saved;

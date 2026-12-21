@@ -163,8 +163,26 @@ def main(path):
         ("WITH RECURSIVE w(n) AS (SELECT 1) SEARCH DEPTH FIRST BY n SET o SELECT * FROM w", -4),
         ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM w WHERE n < 3) "
          "SEARCH DEPTH FIRST BY x SET o SELECT * FROM w", -7),
+        # As in PostgreSQL: the arm's n is ambiguous before the names are
+        # checked, and a name SEARCH or CYCLE adds may not be the query's.
         ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM w WHERE n < 3) "
-         "SEARCH DEPTH FIRST BY n SET n SELECT * FROM w", -8),
+         "SEARCH DEPTH FIRST BY n SET n SELECT * FROM w", -5),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "SEARCH DEPTH FIRST BY n SET n SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "CYCLE n SET n USING p SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "CYCLE n SET c USING n SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "CYCLE n SET c USING c SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "SEARCH DEPTH FIRST BY n SET s CYCLE n SET s USING p SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT 2 FROM w WHERE false) "
+         "SEARCH DEPTH FIRST BY n SET s CYCLE n SET c USING s SELECT * FROM w", -4),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM w WHERE n < 3) "
+         "SEARCH DEPTH FIRST BY n, n SET s SELECT * FROM w", -8),
+        ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM w WHERE n < 3) "
+         "CYCLE n, n SET c USING p SELECT * FROM w", -8),
         ("WITH RECURSIVE w(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM w WHERE n < 3) "
          "CYCLE n SET c USING p SELECT * FROM w", -4),
         ("WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT a.n + 1 FROM w a, w b WHERE a.n < 3) "
