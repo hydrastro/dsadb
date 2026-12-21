@@ -2310,8 +2310,13 @@ failures use the implementation-defined subclasses PostgreSQL made
 familiar: 23502 NOT NULL, 23503 foreign key, 23505 unique, 23514 check,
 23P01 overlapping periods, 42601 syntax, 42P01 unknown table, 42703 unknown
 column, 42803 grouping, 2BP01 dependent objects. A trigger's `SIGNAL
-SQLSTATE 'xxxxx'` reports its own code. The module's own failures report
-07001 (parameter count) and 08003 (closed connection).
+SQLSTATE 'xxxxx'` reports its own code, and so does DB2's
+`RAISE_ERROR('xxxxx', message)` where it is evaluated: it has no value of
+its own, so it belongs in a CASE branch (`CASE WHEN v < 0 THEN
+RAISE_ERROR('70001', 'negative') ELSE v END`); the code must be five
+digits or capital letters, not of class 00 (428B3 otherwise). The
+module's own failures report 07001 (parameter count) and 08003 (closed
+connection).
 
 GROUP BY does not sort every input row under the sort memory target.
 Groups enter a hash map while it fits the target; once it is full, rows

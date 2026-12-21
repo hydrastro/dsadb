@@ -94,6 +94,14 @@ CASES = [
     ("SELECT 'a' SIMILAR TO '(a'", None, "2201B"),
     ("SELECT CURRVAL('sq')", "STATE", "55000"),
     ("SELECT 'a' LIKE_REGEX '('", "SYNTAX", "2201B"),
+    # DB2's RAISE_ERROR: its own code where it is evaluated, none elsewhere.
+    ("SELECT RAISE_ERROR('70001', 'custom')", "CONSTRAINT", "70001"),
+    ("SELECT id, CASE WHEN v > 1 THEN RAISE_ERROR('7Z00A', 'big v') ELSE v END FROM p", "CONSTRAINT", "7Z00A"),
+    ("UPDATE p SET v = CASE WHEN id = 2 THEN RAISE_ERROR('G1001', 'two') ELSE v END", "CONSTRAINT", "G1001"),
+    ("SELECT RAISE_ERROR('00000', 'success class')", "RANGE", "428B3"),
+    ("SELECT RAISE_ERROR('7000a', 'lower case')", "RANGE", "428B3"),
+    ("SELECT RAISE_ERROR(NULL, 'no code')", "RANGE", "428B3"),
+    ("SELECT RAISE_ERROR(1, 'x')", "TYPE", None),
 ]
 
 
@@ -129,6 +137,8 @@ def triggers(dsadb):
         raise AssertionError("SIGNAL did not fail")
     # Success leaves no state behind.
     assert db.execute("SELECT COUNT(*) FROM t") == [(1,)]
+    assert db.execute("SELECT id, CASE WHEN id > 5 THEN RAISE_ERROR('70001', 'x') ELSE TRUE END FROM t") == \
+        [(1, True)]
     db.execute("BEGIN")
     for sql, state in (("ROLLBACK TO SAVEPOINT nope", "3B001"), ("BEGIN", "25001")):
         try:

@@ -3510,6 +3510,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "array_max_cardinality", OP_MAX_CARDINALITY, 1, 1 }, { "max_cardinality", OP_MAX_CARDINALITY, 1, 1 },
         { "set", OP_MULTISET_SET, 1, 1 }, { "element", OP_MULTISET_ELEMENT, 1, 1 },
         { "nullif", OP_NULLIF, 2, 2 }, { "coalesce", OP_COALESCE, 2, DB_NONE },
+        { "raise_error", OP_RAISE_ERROR, 2, 2 },
         { "greatest", OP_GREATEST, 2, DB_NONE }, { "least", OP_LEAST, 2, DB_NONE }
     };
     db_expr_t *tail;
@@ -5876,7 +5877,7 @@ static int fixed_tree(const db_expr_t *e, size_t depth)
     if (e->op == OP_LITERAL) return 1;
     if (e->op < OP_NEG || e->op == OP_SUBQUERY || e->op == OP_NEXTVAL || e->op == OP_CURRVAL ||
         e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE ||
-        e->op == OP_ADVISORY)
+        e->op == OP_ADVISORY || e->op == OP_RAISE_ERROR)
         return 0;
     for (arg = e->left; arg; arg = arg->next)
         if (!fixed_tree(arg, depth + 1)) return 0;

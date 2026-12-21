@@ -550,6 +550,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = (int)args[0].u.basic.integer;
         return DB_OK;
     }
+    if (op == OP_RAISE_ERROR) {
+        /* No value of its own: NULL, which a CASE takes the type of the
+         * other branches for. */
+        for (i = 0; i < 2; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = DB_NULL;
+        return DB_OK;
+    }
     if (op == OP_MYSQL_DATE_ADD) {
         /* MySQL's DATE_ADD with days or longer: a DATE stays a DATE. */
         int result;
@@ -1638,6 +1648,31 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_PG_CATALOG && ins->index && args[0].type != DB_NULL)
         return db_pg_function_call(stmt, ins, args, out);   /* format_type(oid, NULL) has a value. */
     if (op == OP_CQL) return db_cql_function_call(stmt, ins, args, out);   /* NULLs mean empty collections. */
+    if (op == OP_RAISE_ERROR) {
+        /* An application's SQLSTATE: five digits or capitals, not of
+         * class 00 (success), NULL none; the message as given (none for
+         * NULL). It fails for NULLs too, before they would make it NULL. */
+        char state[6], message[256];
+        size_t n;
+        if (args[0].type != DB_TEXT || args[0].u.basic.text.size != 5 ||
+            !memcmp(args[0].u.basic.text.data, "00", 2))
+            return db_fail_state(db, "428B3", DB_RANGE, ins->offset, "RAISE_ERROR needs an SQLSTATE of five digits "
+                                 "or capital letters, not of class 00");
+        for (n = 0; n < 5; n++) {
+            state[n] = args[0].u.basic.text.data[n];
+            if (!((state[n] >= '0' && state[n] <= '9') || (state[n] >= 'A' && state[n] <= 'Z')))
+                return db_fail_state(db, "428B3", DB_RANGE, ins->offset, "RAISE_ERROR needs an SQLSTATE of five "
+                                     "digits or capital letters, not of class 00");
+        }
+        state[5] = '\0';
+        n = 0;
+        if (args[1].type == DB_TEXT) {
+            n = args[1].u.basic.text.size < sizeof(message) - 1 ? args[1].u.basic.text.size : sizeof(message) - 1;
+            memcpy(message, args[1].u.basic.text.data, n);
+        }
+        message[n] = '\0';
+        return db_fail_state(db, state, DB_CONSTRAINT, ins->offset, message);
+    }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     if (op >= OP_LIKE_REGEX && op <= OP_TRANSLATE_REGEX) return db_regex_function(stmt, ins, args, out);
     if (op >= OP_REGEXP_MATCH && op <= OP_REGEXP_NTH) {

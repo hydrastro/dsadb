@@ -887,6 +887,9 @@ typedef enum db_op {
      * of days or longer: a DATE stays a DATE; value.u.basic.integer is 1
      * to subtract. */
     OP_MYSQL_DATE_ADD,
+    /* DB2's RAISE_ERROR (sqlstate, message): fails the statement with
+     * that SQLSTATE and message where it is evaluated (in a CASE). */
+    OP_RAISE_ERROR,
     OP_AT_ZONE,                    /* datetime AT TIME ZONE zone (two operands) or AT LOCAL (one). */
     /* XQuery regular expressions (F841-F847), contiguous. Operands: subject,
      * pattern, flags, then per function start, occurrence, group, AFTER or

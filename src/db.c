@@ -4638,6 +4638,7 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
             if (code[j].op == OP_RANDOM || code[j].op == OP_UUID || code[j].op == OP_NEXTVAL ||
                 code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL ||
                 code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING || code[j].op == OP_ADVISORY ||
+                code[j].op == OP_RAISE_ERROR ||
                 (code[j].op == OP_CQL && db_cql_volatile((int)code[j].value.u.basic.integer))) return 0;
             if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
         }
