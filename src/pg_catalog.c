@@ -60,6 +60,31 @@ static const pg_type_t types[] = {
 };
 #define TYPE_COUNT (sizeof(types) / sizeof(types[0]))
 
+/* A type's input and output functions, by PostgreSQL's names: array_in
+ * for arrays, name_in for the types whose functions have an underscore,
+ * namein for the rest (int4in, textin). */
+static void type_io(const pg_type_t *t, char in[80], char out[80])
+{
+    static const char *const underscored[] = {
+        "json", "date", "time", "timestamp", "timestamptz", "interval", "timetz", "numeric", "record", "void",
+        "trigger", "uuid", "jsonb"
+    };
+    size_t i;
+    if (t->name[0] == '_') {
+        strcpy(in, "array_in");
+        strcpy(out, "array_out");
+        return;
+    }
+    for (i = 0; i < sizeof(underscored) / sizeof(underscored[0]); i++)
+        if (!strcmp(t->name, underscored[i])) {
+            sprintf(in, "%.60s_in", t->name);
+            sprintf(out, "%.60s_out", t->name);
+            return;
+        }
+    sprintf(in, "%.60sin", t->name);
+    sprintf(out, "%.60sout", t->name);
+}
+
 static const pg_type_t *type_of(long oid)
 {
     size_t i;
@@ -1359,8 +1384,7 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[14] = integer(t->array);
         /* Their input and output functions by name, as regproc reads them
          * (drivers tell arrays by typinput = 'array_in'::regproc). */
-        sprintf(input, "%.60sin", t->category == 'A' ? "array_" : t->name);
-        sprintf(output, "%.60sout", t->category == 'A' ? "array_" : t->name);
+        type_io(t, input, output);
         v[15] = text(input);
         v[16] = text(output);
         v[22] = text(t->length == 8 ? "d" : t->length == 2 ? "s" : t->length == 1 ? "c" : "i");
@@ -1395,9 +1419,19 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[23] = text("x");
         v[24] = boolean(0);
         v[25] = integer(0);
+        /* An enum's functions, or a domain's: domain_in, its base type's
+         * output. */
+        v[15] = text(db_enum_labels(db, d->name) ? "enum_in" : "domain_in");
+        v[16] = text("enum_out");
         if (ds_vec_size(&d->columns)) {
             long typmod;
+            const pg_type_t *base;
             v[25] = integer(db_pg_type_oid((db_column_t *)ds_vec_at(&d->columns, 0), &typmod));
+            base = type_of((long)v[25].u.basic.integer);
+            if (!db_enum_labels(db, d->name) && base) {
+                type_io(base, input, output);
+                v[16] = text(output);
+            }
             if (db_enum_labels(db, d->name)) v[25] = integer(0);
             v[26] = integer(typmod);
         } else v[26] = integer(-1);
@@ -3055,6 +3089,35 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_get_function_sqlbody", PGF_FUNCTION_SQLBODY, 1, 1, DB_TEXT}
 };
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
+
+/* Whether regproc names a function: a type's input or output, one of
+ * these catalogs' functions, or a routine of the database's. */
+int db_pg_regproc_known(db_t *db, const char *name)
+{
+    static const char *const more[] = { "array_in", "array_out", "record_in", "record_out", "enum_in",
+                                         "enum_out", "domain_in", "range_in", "range_out" };
+    char in[80], out[80];
+    size_t i, cursor;
+    const void *key;
+    void *entry;
+    for (i = 0; i < TYPE_COUNT; i++) {
+        type_io(&types[i], in, out);
+        if (!strcmp(in, name) || !strcmp(out, name)) return 1;
+    }
+    for (i = 0; i < sizeof(more) / sizeof(more[0]); i++)
+        if (!strcmp(more[i], name)) return 1;
+    for (i = 0; i < FUNCTION_COUNT; i++)
+        if (!strcmp(functions[i].name, name)) return 1;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *f;
+        f = *(db_table_t **)entry;
+        if (db_is_function(f) && strlen(name) == db_routine_name_length(db_bare_name(f->name)) &&
+            !strncmp(db_bare_name(f->name), name, strlen(name)))
+            return 1;
+    }
+    return 0;
+}
 
 int db_pg_function(const char *name, size_t args)
 {

@@ -622,6 +622,8 @@ db_status_t db_pg_function_call(struct db_stmt *s, const struct db_instruction *
                                 db_value_t *out);
 /* 'name'::regclass (kind PGF_REGCLASS, PGF_REGTYPE, ...): its oid. */
 db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out);
+/* Whether regproc names a function this database has (pg_catalog.c). */
+int db_pg_regproc_known(db_t *db, const char *name);
 long db_pg_name_oid(const char *name);
 long db_pg_table_oid(db_t *db, const struct db_table *t);
 long db_pg_role_oid(const char *name);

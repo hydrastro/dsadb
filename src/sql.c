@@ -2246,6 +2246,18 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
             data = operand->value.u.basic.text.data;
             n = operand->value.u.basic.text.size;
             for (dot = n; dot > 0 && data[dot - 1] != '.'; dot--) continue;
+            {
+                char name[200], message[260];
+                size_t length;
+                length = n - dot < sizeof(name) - 1 ? n - dot : sizeof(name) - 1;
+                memcpy(name, data + dot, length);
+                name[length] = '\0';
+                if (!db_pg_regproc_known(p->stmt->db, name)) {
+                    sprintf(message, "function \"%.200s\" does not exist", name);
+                    p->status = db_fail_state(p->stmt->db, "42883", DB_NOT_FOUND, 0, message);
+                    return;
+                }
+            }
             *expr = *operand;
             expr->untyped = 0;
             if (dot) {
