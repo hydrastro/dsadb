@@ -2679,13 +2679,16 @@ def operations(psycopg, program):
 
         t = threading.Thread(target=waiter)
         t.start()
+        # Seen waiting: the state between its retries can be another for a
+        # moment (a busy machine sees it), so the one the loop saw counts.
         deadline = time.time() + 10
-        while time.time() < deadline and not a.execute(
-                "SELECT 1 FROM pg_stat_activity WHERE pid = %s AND wait_event_type = 'Lock' AND state = 'active'",
-                (pid["c"],)).fetchone():
-            time.sleep(0.02)
-        check(a.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (pid["c"],)).fetchone(),
-              ("Lock",), ("pg_stat_activity shows the wait", failures,
+        seen = None
+        while time.time() < deadline and seen != ("Lock",):
+            seen = a.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s AND state = 'active'",
+                             (pid["c"],)).fetchone()
+            if seen != ("Lock",):
+                time.sleep(0.02)
+        check(seen, ("Lock",), ("pg_stat_activity shows the wait", failures,
                           a.execute("SELECT state, wait_event_type, wait_event, query FROM pg_stat_activity "
                                     "WHERE pid = %s", (pid["c"],)).fetchone()))
         check(a.execute("SELECT pg_cancel_backend(%s), pg_cancel_backend(999999)", (pid["c"],)).fetchone(),
