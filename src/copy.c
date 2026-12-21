@@ -140,12 +140,37 @@ void db_copy_close(db_t *db, db_copy_t *c)
     c->reader = NULL;
 }
 
-static db_status_t put_byte(copy_reader_t *r, char ch)
+static db_status_t put_byte_grown(copy_reader_t *r, char ch)
 {
     char *bigger;
-    if (r->used == r->capacity) {
+    size_t capacity;
+    capacity = r->capacity ? 2 * r->capacity : 256;
+    bigger = (char *)db_alloc(r->db, capacity);
+    if (!bigger) return db_alloc_error(r->db);
+    if (r->used) memcpy(bigger, r->buf, r->used);
+    db_free(r->db, r->buf);
+    r->buf = bigger;
+    r->capacity = capacity;
+    r->buf[r->used++] = ch;
+    return DB_OK;
+}
+
+/* A decoded byte: small enough to inline, the buffer's growth aside. */
+static db_status_t put_byte(copy_reader_t *r, char ch)
+{
+    if (r->used == r->capacity) return put_byte_grown(r, ch);
+    r->buf[r->used++] = ch;
+    return DB_OK;
+}
+
+/* A run of bytes that decode as themselves, at once. */
+static db_status_t put_bytes(copy_reader_t *r, const char *p, size_t n)
+{
+    if (r->capacity - r->used < n) {
+        char *bigger;
         size_t capacity;
         capacity = r->capacity ? 2 * r->capacity : 256;
+        if (capacity < r->used + n) capacity = r->used + n;
         bigger = (char *)db_alloc(r->db, capacity);
         if (!bigger) return db_alloc_error(r->db);
         if (r->used) memcpy(bigger, r->buf, r->used);
@@ -153,8 +178,20 @@ static db_status_t put_byte(copy_reader_t *r, char ch)
         r->buf = bigger;
         r->capacity = capacity;
     }
-    r->buf[r->used++] = ch;
+    memcpy(r->buf + r->used, p, n);
+    r->used += n;
     return DB_OK;
+}
+
+/* The end of the run of bytes from at that are none of a, b, c and e. */
+static size_t plain_run(const char *d, size_t at, size_t size, int a, int b, int c, int e)
+{
+    int ch;
+    for (; at < size; at++) {
+        ch = (unsigned char)d[at];
+        if (ch == a || ch == b || ch == c || ch == e) break;
+    }
+    return at;
 }
 
 static db_status_t format_error(copy_reader_t *r, const char *what)
@@ -217,7 +254,15 @@ static int text_record(copy_reader_t *r, db_status_t *status)
     begin_field(r);
     raw = r->at;
     for (;;) {
+        size_t end;
         if (r->at >= r->size) break;
+        end = plain_run(d, r->at, r->size, '\n', '\r', delim, '\\');
+        if (end > r->at) {
+            *status = put_bytes(r, d + r->at, end - r->at);
+            if (*status != DB_OK) return -1;
+            r->at = end;
+            continue;
+        }
         ch = (unsigned char)d[r->at++];
         if (ch == '\n' || ch == '\r') {
             if (ch == '\r' && r->at < r->size && d[r->at] == '\n') r->at++;
@@ -308,9 +353,17 @@ static int csv_record(copy_reader_t *r, db_status_t *status)
                 quoted = 1;
                 r->at++;
                 for (;;) {
+                    size_t end;
                     if (r->at >= r->size) {
                         *status = format_error(r, "unterminated CSV quoted field");
                         return -1;
+                    }
+                    end = plain_run(d, r->at, r->size, quote, escape, '\n', quote);
+                    if (end > r->at) {
+                        *status = put_bytes(r, d + r->at, end - r->at);
+                        if (*status != DB_OK) return -1;
+                        r->at = end;
+                        continue;
                     }
                     ch = (unsigned char)d[r->at++];
                     if (ch == escape && escape != quote && r->at < r->size &&
@@ -326,9 +379,13 @@ static int csv_record(copy_reader_t *r, db_status_t *status)
                 continue;
             }
             if (ch == delim || ch == '\n' || ch == '\r') break;
-            *status = put_byte(r, (char)ch);
-            if (*status != DB_OK) return -1;
-            r->at++;
+            {
+                size_t end;
+                end = plain_run(d, r->at + 1, r->size, quote, delim, '\n', '\r');
+                *status = put_bytes(r, d + r->at, end - r->at);
+                if (*status != DB_OK) return -1;
+                r->at = end;
+            }
         }
         if (r->count <= DB_MAX_COLUMNS + 1) {
             r->fields[r->count - 1].quoted = quoted;
@@ -673,12 +730,52 @@ db_status_t db_collection_literal(db_stmt_t *arena, const db_column_t *col, cons
 /* A field as its column's type: text as it is, a bytea's \x hex as its
  * octets, PostgreSQL's boolean words, an array's {...}, and the rest as
  * CAST reads a character string. */
+/* A field of plain decimal digits (a sign before them) into an INTEGER,
+ * SMALLINT or BIGINT column, as the cast would read it: 0 for any other
+ * text, or one out of range, which the cast reads (and reports). */
+static int integer_field(const db_column_t *col, const char *text, size_t size, db_value_t *v)
+{
+    size_t i, start, k;
+    unsigned long n, limit, d;
+    int negative, nonzero;
+    negative = size && text[0] == '-';
+    start = size && (text[0] == '-' || text[0] == '+') ? 1 : 0;
+    if (start == size || size - start > (col->type == DB_BIGINT ? 18 : 10)) return 0;
+    for (i = start; i < size; i++)
+        if (text[i] < '0' || text[i] > '9') return 0;
+    db_value_clear(v);
+    if (col->type == DB_BIGINT) {
+        /* Its digits as base-100 pairs, the lowest first (numeric.c). */
+        nonzero = 0;
+        for (k = 0, i = size; i > start; k++) {
+            d = (unsigned long)(text[--i] - '0');
+            nonzero |= d != 0;
+            v->u.num.pair[k / 2] = (unsigned char)(v->u.num.pair[k / 2] + d * (k % 2 ? 10 : 1));
+        }
+        v->type = DB_BIGINT;
+        v->u.num.negative = (unsigned char)(negative && nonzero);
+        return 1;
+    }
+    limit = (col->smallint ? 32767UL : 2147483647UL) + (negative ? 1UL : 0UL);
+    n = 0;
+    for (i = start; i < size; i++) {
+        d = (unsigned long)(text[i] - '0');
+        if (n > (limit - d) / 10UL) return 0;
+        n = n * 10UL + d;
+    }
+    v->type = DB_INTEGER;
+    v->u.basic.integer = negative && n ? -(long)(n - 1) - 1 : (long)n;
+    return 1;
+}
+
 static db_status_t convert_field(db_stmt_t *scratch, const db_column_t *col, char *text, size_t size,
                                  db_value_t *out)
 {
     db_value_t v;
     db_text_t view;
     size_t n;
+    if ((col->type == DB_INTEGER || col->type == DB_BIGINT) && integer_field(col, text, size, &v))
+        return db_copy_cell(scratch->db, col, &v, out);
     db_value_clear(&v);
     v.type = DB_TEXT;
     v.u.basic.text.data = text;

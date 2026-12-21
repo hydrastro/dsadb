@@ -14,7 +14,8 @@ file: a record cut at each of its bytes by the window's first end (an
 escape, a quoted line break, a delimiter or line end of several bytes,
 the text format's end marker, a record longer than the window, a last
 line without its end) reads as it does whole, a piece of copy_rows rows
-or one row at a time."""
+or one row at a time. Integer fields read as the cast reads the same
+text, errors included."""
 import csv
 import datetime
 import decimal
@@ -632,6 +633,33 @@ def copied(db, sql):
     return ("rows", db.execute("SELECT * FROM w ORDER BY id, a"))
 
 
+INTEGER_TEXTS = ["0", "+5", "-0", "007", "-007", "2147483647", "-2147483648", "2147483648", "-2147483649",
+                 "32767", "-32768", "32768", "-32769", "123456789012345678", "-123456789012345678",
+                 "999999999999999999", "9223372036854775807", "-9223372036854775808", "9223372036854775808",
+                 " 42", "42 ", "4 2", "", "-", "+", "1e3", "12.5", "12.0", "0x10", "--1", "+-1", "١٢"]
+
+
+def integer_fields(db):
+    """Integer fields read as the cast reads the same text."""
+    global checks
+    for kind in ("INTEGER", "SMALLINT", "BIGINT"):
+        db.execute("CREATE TABLE n (v %s)" % kind)
+        for text in INTEGER_TEXTS:
+            try:
+                want = ("value", db.execute("SELECT CAST(? AS %s)" % kind, (text,))[0][0])
+            except dsadb.Error as error:
+                want = ("error", error.sqlstate)
+            db.execute("DELETE FROM n")
+            try:
+                db.execute("COPY n FROM %s" % write("n.txt", text + "\n"))
+                got = ("value", db.execute("SELECT v FROM n")[0][0])
+            except dsadb.Error as error:
+                got = ("error", error.sqlstate)
+            assert got == want, (kind, text, got, want)
+            checks += 1
+        db.execute("DROP TABLE n")
+
+
 def window_edges(db):
     global checks
     db.execute("CREATE TABLE w (id INTEGER, a TEXT, b TEXT)")
@@ -662,6 +690,7 @@ def main():
     rng = random.Random(int(os.environ.get("DSADB_SEED", "20261212")))
     db = dsadb.connect()
     rules(db)
+    integer_fields(db)
     window_edges(db)
     rounds(db, rng)
     print("COPY: %d rows round-tripped through files, %d checks" % (rows_compared, checks))
