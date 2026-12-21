@@ -24,6 +24,12 @@
 #define GENERATION_NAME "dsadb.generation"
 #define GENERATION_TEMP "dsadb.generation.new"
 #define GENERATION_MAX 999999999UL
+/* A paged writer's durable runs (runs.c): the manifest names them, one
+ * per line under its head and the store's instance. */
+#define RUNS_NAME "dsadb.runs"
+#define RUNS_HEAD "dsadb runs 1"
+#define RUN_PREFIX "dsadb.run-"
+#define RUNS_MAX 4096
 /* A base backup's pages are written through the WAL in runs of this many,
  * each synced and checkpointed, so the log never holds the whole store. */
 #define RESTORE_RUN 1024UL
@@ -49,6 +55,13 @@ struct db_live {
     int packed;                     /* The data file holds compressed pages. */
     int index_fd;                   /* The same generation's index, until adopted. */
     int vanished;                   /* A member was missing while opening. */
+    /* The manifest's runs, opened with the files (before a reader's log
+     * capture), until taken (db_live_take_runs); a writer's next run. */
+    int *run_fds;
+    unsigned long *run_ids;
+    size_t run_count;
+    int runs_vanished;
+    unsigned long next_run;
 };
 
 /* The key a live directory opens or is made with. */
@@ -62,6 +75,7 @@ typedef struct live_key {
 } live_key_t;
 
 static db_status_t checkpoint_committed(db_t *db);
+static void close_runs(db_t *db);
 static ds_status_t log_flush(db_t *db);
 static int sync_fd(int fd);
 static db_status_t open_live_keyed(const db_config_t *config, const live_key_t *key, const char *path,
@@ -153,7 +167,8 @@ static int write_generation(int dir, unsigned long generation)
  * for any other name. */
 static int member_generation(const char *name, unsigned long *out)
 {
-    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, NULL };
+    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, RUNS_NAME,
+                                         NULL };
     const char *p;
     unsigned long g;
     size_t i, n, digits;
@@ -174,39 +189,154 @@ static int member_generation(const char *name, unsigned long *out)
     return 0;
 }
 
+/* A run file's name: dsadb.run-K, with the generation after a dot in a
+ * later one. 1 with the run and generation a name gives, else 0. */
+static void run_name(unsigned long generation, unsigned long id, char out[DB_LIVE_NAME_BYTES])
+{
+    char base[32];
+    sprintf(base, RUN_PREFIX "%lu", id);
+    db_live_generation_name(base, generation, out);
+}
+
+static int parse_number(const char **p, unsigned long *out)
+{
+    unsigned long v;
+    size_t digits;
+    if (**p < '1' || **p > '9') return 0;
+    for (v = 0, digits = 0; **p >= '0' && **p <= '9'; (*p)++) {
+        if (++digits > 9) return 0;
+        v = v * 10 + (unsigned long)(**p - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+static int run_member(const char *name, unsigned long *id, unsigned long *generation)
+{
+    const char *p;
+    if (strncmp(name, RUN_PREFIX, strlen(RUN_PREFIX))) return 0;
+    p = name + strlen(RUN_PREFIX);
+    if (!parse_number(&p, id)) return 0;
+    *generation = 0;
+    if (!*p) return 1;
+    if (*p++ != '.' || !parse_number(&p, generation)) return 0;
+    return !*p;
+}
+
+/* The manifest of a generation: its runs, oldest first, when it names the
+ * instance; 1 with them (*count may be 0), 0 when there is none or it is
+ * another instance's, -1 when it cannot be read or is damaged. */
+static int read_runs(int dir, unsigned long generation, const char *instance, unsigned long *ids, size_t *count)
+{
+    char name[DB_LIVE_NAME_BYTES], *text, *line, *end;
+    struct stat info;
+    ssize_t n;
+    int fd, ok;
+    *count = 0;
+    db_live_generation_name(RUNS_NAME, generation, name);
+    do { fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size > RUNS_MAX * 12 + 64) {
+        (void)close(fd);
+        return -1;
+    }
+    text = (char *)malloc((size_t)info.st_size + 1);
+    if (!text) { (void)close(fd); return -1; }
+    do { n = read(fd, text, (size_t)info.st_size); } while (n < 0 && errno == EINTR);
+    (void)close(fd);
+    ok = n == (ssize_t)info.st_size;
+    if (ok) text[n] = '\0';
+    line = text;
+    end = ok ? strchr(line, '\n') : NULL;
+    ok = end && (size_t)(end - line) == strlen(RUNS_HEAD) && !strncmp(line, RUNS_HEAD, strlen(RUNS_HEAD));
+    if (ok) {
+        line = end + 1;
+        end = strchr(line, '\n');
+        ok = end && end - line == 16;
+        /* Another instance's: the store was rewritten since (its runs go). */
+        if (ok && (!instance || strncmp(line, instance, 16))) { free(text); return 0; }
+    }
+    while (ok && (line = end + 1, *line)) {
+        const char *p;
+        unsigned long id;
+        p = line;
+        end = strchr(line, '\n');
+        ok = end && *count < RUNS_MAX && parse_number(&p, &id) && p == end && (!*count || id > ids[*count - 1]);
+        if (ok) ids[(*count)++] = id;
+    }
+    free(text);
+    return ok ? 1 : -1;
+}
+
 /* A generation's files, removed (an online compaction's that did not
- * publish, or the one it replaced: readers that have them keep them). */
+ * publish, or the one it replaced: readers that have them keep them),
+ * its runs and their manifest too. */
 static void remove_generation(int dir, unsigned long generation)
 {
-    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, NULL };
+    static const char *const bases[] = { DATA_NAME, LOG_NAME, DB_LIVE_INDEX_NAME, DB_INSTANCE_NAME, RUNS_NAME,
+                                         NULL };
     char name[DB_LIVE_NAME_BYTES];
+    struct dirent *e;
+    unsigned long id, g;
+    DIR *d;
     size_t i;
-    int removed;
+    int removed, fd;
     for (i = 0, removed = 0; bases[i]; i++) {
         db_live_generation_name(bases[i], generation, name);
         if (unlinkat(dir, name, 0) == 0) removed = 1;
     }
+    fd = dup(dir);
+    d = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!d && fd >= 0) (void)close(fd);
+    /* The duplicate shares the directory's position: from the start. */
+    if (d) rewinddir(d);
+    while (d && (e = readdir(d)) != NULL)
+        if (run_member(e->d_name, &id, &g) && g == generation && unlinkat(dir, e->d_name, 0) == 0) removed = 1;
+    if (d) (void)closedir(d);
     if (removed) (void)sync_fd(dir);
 }
 
 /* Every other generation's files: what an online compaction left when it
  * stopped short (newer) or after it published (older). Only a writer or
  * an exclusive open sweeps; no one else makes or removes generations. */
-static void sweep_generations(struct db_live *live)
+static void sweep_generations(db_t *db)
 {
+    struct db_live *live;
     struct dirent *e;
-    unsigned long g;
+    unsigned long g, id, *ids;
+    size_t count, k;
     DIR *d;
-    int fd, removed;
+    int fd, removed, listed, found;
+    live = db->live;
+    /* The runs the manifest names stay; any other run of this generation
+     * is a flush or a merge that did not publish (or the runs a merge
+     * replaced), or the manifest is another instance's. */
+    ids = (unsigned long *)malloc(RUNS_MAX * sizeof(unsigned long));
+    listed = ids ? read_runs(live->directory, live->generation, db_store_instance_peek(db), ids, &count) : -1;
+    if (listed < 0) count = 0;
     fd = dup(live->directory);
-    if (fd < 0) return;
+    if (fd < 0) { free(ids); return; }
     d = fdopendir(fd);
-    if (!d) { (void)close(fd); return; }
+    if (!d) { (void)close(fd); free(ids); return; }
+    rewinddir(d);
     removed = 0;
-    while ((e = readdir(d)) != NULL)
+    while ((e = readdir(d)) != NULL) {
+        if (run_member(e->d_name, &id, &g)) {
+            if (listed < 0 && g == live->generation) continue;
+            for (k = 0, found = 0; g == live->generation && !found && k < count; k++) found = ids[k] == id;
+            if (!found && unlinkat(live->directory, e->d_name, 0) == 0) removed = 1;
+            continue;
+        }
         if (member_generation(e->d_name, &g) && g != live->generation &&
             unlinkat(live->directory, e->d_name, 0) == 0) removed = 1;
+    }
     (void)closedir(d);
+    free(ids);
+    if (!listed) {
+        char name[DB_LIVE_NAME_BYTES];
+        db_live_generation_name(RUNS_NAME, live->generation, name);
+        if (unlinkat(live->directory, name, 0) == 0) removed = 1;
+    }
     if (removed) (void)sync_fd(live->directory);
 }
 
@@ -223,8 +353,8 @@ int db_live_view_stats(const db_t *db, db_live_view_stats_t *out)
         out->deferred = live->deferred;
         out->checkpoints = live->checkpoints;
         out->generation = live->generation;
-        out->compactions = db->online_compactions;
-        out->compaction_ms = db->online_compaction_ms;
+        out->compactions = db->paged ? db->paged->online_compactions : 0;
+        out->compaction_ms = db->paged ? db->paged->online_compaction_ms : 0;
         if (ds_wal_store_stats(&live->wal, &wal) == DS_OK) {
             out->epoch = wal.epoch;
             out->wal_pages = wal.log_pages;
@@ -246,8 +376,10 @@ int db_live_close(db_t *db)
     db_retention_close(db, 0);
     db_received_close(db, 0);
     db_paged_close(db);
+    db_paged_state_free(db);
     db_live_index_close(db);
     if (live->index_fd >= 0) (void)close(live->index_fd);
+    close_runs(db);
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
@@ -1283,13 +1415,165 @@ int db_live_index_descriptor(db_t *db)
     return fd;
 }
 
-static void close_stores(struct db_live *live)
+static void close_runs(db_t *db)
 {
+    struct db_live *live;
+    size_t k;
+    live = db->live;
+    for (k = 0; k < live->run_count; k++) (void)close(live->run_fds[k]);
+    db_free(db, live->run_fds);
+    db_free(db, live->run_ids);
+    live->run_fds = NULL;
+    live->run_ids = NULL;
+    live->run_count = 0;
+}
+
+/* The manifest's runs, opened before a reader captures the log: the
+ * segments a run covers are in any later capture. One missing, a merge
+ * replaced it: the open starts again. A damaged manifest is passed over:
+ * the segments it would have spared are replayed. */
+static void open_runs(db_t *db)
+{
+    struct db_live *live;
+    char name[DB_LIVE_NAME_BYTES];
+    unsigned long *ids;
+    size_t count, k;
+    int fd;
+    live = db->live;
+    live->next_run = 1;
+    ids = (unsigned long *)malloc(RUNS_MAX * sizeof(unsigned long));
+    if (!ids) return;
+    if (read_runs(live->directory, live->generation, db_store_instance_peek(db), ids, &count) <= 0 || !count) {
+        free(ids);
+        return;
+    }
+    live->run_fds = (int *)db_alloc(db, count * sizeof(int));
+    live->run_ids = (unsigned long *)db_alloc(db, count * sizeof(unsigned long));
+    for (k = 0; live->run_fds && live->run_ids && k < count; k++) {
+        run_name(live->generation, ids[k], name);
+        do { fd = openat(live->directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+        while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            if (errno == ENOENT) live->runs_vanished = 1;
+            break;
+        }
+        live->run_fds[k] = fd;
+        live->run_ids[k] = ids[k];
+        live->run_count++;
+    }
+    if (live->run_count != count) close_runs(db);
+    else live->next_run = ids[count - 1] + 1;
+    free(ids);
+}
+
+size_t db_live_take_runs(db_t *db, int **fds, unsigned long **ids)
+{
+    struct db_live *live;
+    size_t n;
+    live = db->live;
+    *fds = NULL;
+    *ids = NULL;
+    if (!live || !live->run_count) return 0;
+    *fds = live->run_fds;
+    *ids = live->run_ids;
+    n = live->run_count;
+    live->run_fds = NULL;
+    live->run_ids = NULL;
+    live->run_count = 0;
+    return n;
+}
+
+/* A new run's file (a writer's), its descriptor or -1; its number then
+ * goes to the next. */
+int db_live_run_create(db_t *db, unsigned long *id)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    int fd;
+    *id = db->live->next_run;
+    run_name(db->live->generation, *id, name);
+    (void)unlinkat(db->live->directory, name, 0);
+    do { fd = openat(db->live->directory, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd >= 0) db->live->next_run++;
+    return fd;
+}
+
+int db_live_run_open(db_t *db, unsigned long id)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    int fd;
+    run_name(db->live->generation, id, name);
+    do { fd = openat(db->live->directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+void db_live_run_remove(db_t *db, unsigned long id)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    run_name(db->live->generation, id, name);
+    (void)unlinkat(db->live->directory, name, 0);
+}
+
+/* The manifest naming ids (oldest first), synced and renamed into place:
+ * from then on opening reads them. */
+db_status_t db_live_runs_publish(db_t *db, const unsigned long *ids, size_t count)
+{
+    char name[DB_LIVE_NAME_BYTES], temp[DB_LIVE_NAME_BYTES + 8], line[32];
+    const char *instance;
+    size_t k, at, size;
+    ssize_t n;
+    int fd, dir, ok;
+    dir = db->live->directory;
+    instance = db_store_instance(db);
+    if (strlen(instance) != 16) return db_fail(db, DB_STATE, 0, "the store has no instance for its runs");
+    db_live_generation_name(RUNS_NAME, db->live->generation, name);
+    sprintf(temp, "%s.new", name);
+    do { fd = openat(dir, temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot write the runs' manifest");
+    ok = 1;
+    for (k = 0; ok && k < count + 2; k++) {
+        if (!k) sprintf(line, "%s\n", RUNS_HEAD);
+        else if (k == 1) sprintf(line, "%.16s\n", instance);
+        else sprintf(line, "%lu\n", ids[k - 2]);
+        size = strlen(line);
+        for (at = 0; ok && at < size; at += (size_t)n) {
+            do { n = write(fd, line + at, size - at); } while (n < 0 && errno == EINTR);
+            ok = n > 0;
+        }
+    }
+    ok = ok && sync_fd(fd) == 0;
+    (void)close(fd);
+    if (!ok || renameat(dir, temp, dir, name) != 0) {
+        (void)unlinkat(dir, temp, 0);
+        return db_fail(db, DB_IO, 0, "cannot publish the runs' manifest");
+    }
+    return sync_fd(dir) == 0 ? DB_OK : db_fail(db, DB_IO_UNCERTAIN, 0, "cannot sync the store's directory");
+}
+
+/* The store's pages were rewritten in place (a compaction, a rewind, a
+ * refresh): the runs of its generation name segments no longer there. */
+void db_live_runs_forget(db_t *db)
+{
+    if (db && db->live && db->live->directory >= 0 && db->live->mode != LIVE_READER) {
+        char name[DB_LIVE_NAME_BYTES];
+        db_live_generation_name(RUNS_NAME, db->live->generation, name);
+        (void)unlinkat(db->live->directory, name, 0);
+        (void)sync_fd(db->live->directory);
+    }
+}
+
+static void close_stores(db_t *db)
+{
+    struct db_live *live;
+    live = db->live;
     ds_page_store_close(&live->wal);
     ds_page_store_close(&live->log);
     ds_page_store_close(&live->data);
     if (live->index_fd >= 0) (void)close(live->index_fd);
     live->index_fd = live->data_fd = live->log_fd = -1;
+    close_runs(db);
 }
 
 static db_status_t open_stores(db_t *db, int creating, int compress)
@@ -1324,6 +1608,9 @@ static db_status_t open_stores(db_t *db, int creating, int compress)
     }
     live->data_fd = data_fd;
     live->log_fd = log_fd;
+    /* The runs before the log: what they cover, the capture holds. */
+    if (!creating && live->mode != LIVE_RESIDENT) open_runs(db);
+    if (live->runs_vanished) { status = DB_CORRUPT; goto done; }
     if (live->mode == LIVE_READER) {
         /* Once DSA has recovered its own frame map, it reads only old
          * frames and the data file. New append groups cannot change it. */
@@ -1487,19 +1774,23 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
         return db_fail(db, DB_CORRUPT, 0, "dsadb.generation does not name a generation");
     /* Only a writer or an exclusive open makes generations: it removes
      * the files of any other. */
-    if (mode != LIVE_READER) sweep_generations(live);
+    if (mode != LIVE_READER) sweep_generations(db);
     status = open_keys(db, dir, !ready, key);
     if (status != DB_OK) return status;
     for (rc = 0;; rc++) {
         unsigned long now;
-        live->vanished = 0;
+        int runs;
+        live->vanished = live->runs_vanished = 0;
         status = open_stores(db, !ready, key ? key->compress : 0);
-        if (status == DB_OK || !live->vanished || mode != LIVE_READER) break;
+        runs = live->runs_vanished;
+        if (status == DB_OK || !(live->vanished || runs) || mode != LIVE_READER) break;
         /* A member was gone: an online compaction published the next
-         * generation and removed this one while the reader opened it. */
-        close_stores(live);
-        if (read_generation(dir, &now) < 0 || now == live->generation || rc == 16) break;
+         * generation and removed this one, or a merge replaced a run,
+         * while the reader opened it. */
+        close_stores(db);
+        if (read_generation(dir, &now) < 0 || (now == live->generation && !runs) || rc == 16) break;
         live->generation = now;
+        db->instance[0] = '\0';
     }
     if (status != DB_OK) return status;
     if (!ready) {
@@ -1510,6 +1801,17 @@ static db_status_t open_directory(db_t *db, const char *path, int existing, int 
 }
 
 /* ---- Online compaction: the store's next generation of files ---- */
+
+/* Tests stop the process at a step of a flush or a merge of durable runs:
+ * 1 a flush's run written, 2 its manifest published, 3 a merge's run
+ * written, 4 its manifest published (DSADB_TEST_RUN_KILL). */
+void db_live_run_crash_point(db_t *db, int point)
+{
+    const char *at;
+    (void)db;
+    at = getenv("DSADB_TEST_RUN_KILL");
+    if (at && atoi(at) == point) _exit(86);
+}
 
 /* Tests stop the process at a step of an online compaction: 1 its image
  * and index written, 2 the generation complete, 3 just published, 4 the

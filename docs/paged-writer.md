@@ -207,9 +207,10 @@ reader under a 16 MiB budget opens the store and sums the table in
 1 GiB); a primary-key lookup from Python took 14.6 µs instead of
 12.3 µs, ordered reads of ten keys up and down 34 and 37 µs. Updating
 half the rows under 64 MiB takes 1.8 s with a peak of 57 MB; with the
-tail in memory it needed 200 MiB. Replay still reads the whole tail,
-and lookups grow slower as it grows: an [online compaction](#online-compaction)
-folds it into a new base (`compact_ratio` does so by itself).
+tail in memory it needed 200 MiB. [Durable runs](#durable-runs) keep
+what opening replays to the segments after the newest run, and an
+[online compaction](#online-compaction) folds the tail into a new base
+(`compact_ratio` does so by itself).
 An undo that cannot restore a tail (an I/O error on its pages, say)
 leaves the table refusing reads until the database is reopened, rather
 than answering from changes that are not the log's.
@@ -226,6 +227,66 @@ pages, the secondary keys kept and the tables that gave theirs up.
 `tests/paged_tail.py` runs random histories with the least
 `paged_tail_rows`, key moves and swaps, savepoints and rollbacks
 included, against a resident copy, and readers that replay under 4 MiB.
+
+## Durable runs
+
+With `paged_runs` on (the default), a paged writer writes its tables'
+changed slots as an immutable run after a commit once they pass
+`paged_run_rows` (zero, the default: as many as the tail keeps in memory;
+at least 4096): for each table that changed, its newest versions in slot
+order, the keys they own in key order and the keys of its posting
+columns, each in pages of fixed-size entries with the first key of every
+page in a directory, a bitmap of its slots, a Bloom filter of its keys
+(16 bits a key), and the table's state at that commit (its appended
+blocks and its changed base blocks). The file, `dsadb.run-K` (in a later
+generation `dsadb.run-K.N`), is sealed as the store's pages are; once it
+is synced, a manifest (`dsadb.runs`, renamed into place) names it after
+the runs before it, and the tail lets those changes go.
+
+Opening a reader or a writer reads the manifest and the runs before it
+captures the log, takes each table's state from the newest run that has
+the table, and replays only the segments after the newest run. A lookup
+reads the tail in memory, then the runs from the newest to the oldest
+(their bitmaps and filters skip most), then the base. A run's key can be
+stale (a newer change moved the key without a mark in that run): a
+lookup keeps a key only if the slot's newest version still holds it.
+
+Four newest runs of like size (the largest at most four times the
+smallest) merge into one, again while they can, so runs grow by fours
+and an entry is written again once a size; past `paged_run_limit` runs
+(16) all of them merge. A merge takes the newest version and owner of
+each slot and key, all the codes, and each table's newest state; the
+manifest then names the merged run, and the files it replaced are
+removed (readers that opened them keep them until they close). An online
+compaction folds the runs into the new base, and a compaction, rewind or
+refresh in place removes them, since they name segments no longer there.
+
+A crash leaves the manifest of the last completed flush or merge: a run
+it does not name is removed by the next writer or exclusive open, and
+the segments after the named ones replay. A reader whose budget the
+runs' bitmaps and filters would pass an eighth of replays the segments
+instead. `tests/paged_runs.py` runs random histories through flushes and
+both kinds of merge against a resident copy with readers kept open
+across merges, kills the writer at each step of a flush and of a merge
+(`DSADB_TEST_RUN_KILL=1` to 4), and opens readers in a loop while the
+writer flushes and merges. `live_tail_stats` reports the runs, their
+slots, and the flushes and merges a handle wrote.
+
+On a million rows under 64 MiB, a million random updates in commits of a
+thousand (with a primary key, a secondary and a unique key):
+
+| | Updates per second | Written | Store | Reader opens in | Holding |
+| --- | --- | --- | --- | --- | --- |
+| `paged_runs` on (8 flushes, 2 merges) | 49,800 | 370 MB | 295 MB | 121 ms | 7.0 MB |
+| `paged_runs` off | 42,200 | 268 MB | 258 MB | 7,001 ms | 33 MB |
+| resident live store, 1 GiB | 98,900 | 195 MB | 258 MB | 2,866 ms | 367 MB |
+
+Written is what the process sent to the disk (the log, checkpoints, the
+private tail's pages and the runs). The runs add a little under 40% to
+it and open the store 58 times faster with a fifth of the memory; the
+store is 4% larger than compacted, the resident one 36%. Reproduce it
+with `python3 bench/paged_runs.py --module build/python/dsadb*.so
+--rows 1000000 --rounds 1000 --batch 1000`.
 
 ## Online compaction
 

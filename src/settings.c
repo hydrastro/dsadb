@@ -153,6 +153,15 @@
 #ifndef DSADB_DEFAULT_PAGED_STATEMENT_BATCHES
 #define DSADB_DEFAULT_PAGED_STATEMENT_BATCHES 0
 #endif
+#ifndef DSADB_DEFAULT_PAGED_RUNS
+#define DSADB_DEFAULT_PAGED_RUNS 1
+#endif
+#ifndef DSADB_DEFAULT_PAGED_RUN_ROWS
+#define DSADB_DEFAULT_PAGED_RUN_ROWS 0
+#endif
+#ifndef DSADB_DEFAULT_PAGED_RUN_LIMIT
+#define DSADB_DEFAULT_PAGED_RUN_LIMIT 16
+#endif
 #ifndef DSADB_DEFAULT_PAGED_TAIL_ROWS
 #define DSADB_DEFAULT_PAGED_TAIL_ROWS 0
 #endif
@@ -561,7 +570,17 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "budget holds", NULL },
     { "copy_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_COPY_ROWS,
       "rows COPY ... FROM and LOAD DATA read from their file before the INSERT takes them and the next ones "
-      "are read, through a window that moves along the file; zero reads the whole file first", NULL }
+      "are read, through a window that moves along the file; zero reads the whole file first", NULL },
+    { "paged_runs", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_RUNS,
+      "on: a paged writer writes its tables' changed slots as durable sorted runs after a commit once they "
+      "pass paged_run_rows, so opening replays only the segments after the last run; off: opening replays "
+      "every segment since the base", NULL },
+    { "paged_run_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_PAGED_RUN_ROWS,
+      "changed slots a paged writer keeps in its tail before a commit writes them as a run (at least 4096); "
+      "zero: as many as its tail keeps in memory (paged_tail_rows)", NULL },
+    { "paged_run_limit", SETTING_INT, 2, 1024, DSADB_DEFAULT_PAGED_RUN_LIMIT,
+      "durable runs a paged store keeps before a writer merges them all into one (four runs of like size "
+      "merge before)", NULL }
 };
 
 static int spec_kind(int kind)
@@ -743,7 +762,8 @@ const char *db_setting_category(int which)
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
-    case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS:
+    case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS: case DB_SETTING_PAGED_RUNS:
+    case DB_SETTING_PAGED_RUN_ROWS: case DB_SETTING_PAGED_RUN_LIMIT:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

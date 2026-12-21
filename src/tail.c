@@ -17,6 +17,7 @@
  * whatever reached the trees), so lookups stay right and a later move
  * tries again. */
 #include "tail.h"
+#include "runs.h"
 #include "cipher.h"
 
 #include <dsa/structures/ab_tree.h>
@@ -71,6 +72,9 @@ struct db_tail {
     live_tree_t *codes1;
     unsigned long code0_count, codes_moved;
     int codes_dropped;
+    /* Durable runs (runs.h), oldest first, and the table's place in each. */
+    db_run_t **runs;
+    size_t *run_tables, run_count, run_capacity;
 };
 
 typedef struct owner_entry {
@@ -165,7 +169,11 @@ static void codes_close(db_tail_t *t)
 
 void db_tail_close(db_tail_t *t)
 {
+    size_t i;
     if (!t) return;
+    for (i = 0; i < t->run_count; i++) db_run_release(t->runs[i]);
+    db_free(t->db, t->runs);
+    db_free(t->db, t->run_tables);
     codes_close(t);
     ds_rh_map_destroy(&t->versions);
     ds_rh_map_destroy(&t->owners);
@@ -332,6 +340,26 @@ static db_status_t refused(db_tail_t *t)
     return db_fail(t->db, t->failed, 0, "the table's change tail was not restored; reopen the database");
 }
 
+/* The newest run's version of slot. */
+static db_status_t run_version(db_tail_t *t, unsigned long slot, live_version_t *out)
+{
+    db_status_t status;
+    size_t i;
+    for (i = t->run_count; i-- > 0;) {
+        status = db_run_get_version(t->runs[i], t->run_tables[i], slot, out);
+        if (status != DB_DONE) return status;
+    }
+    return DB_DONE;
+}
+
+/* Whether level 0 or level 1 has a version of slot (a removal mark too). */
+static int private_version(const db_tail_t *t, unsigned long slot)
+{
+    live_u32_t key;
+    key = (live_u32_t)slot;
+    return ds_rh_map_contains(&t->versions, &key) || present(t->level1, slot);
+}
+
 db_status_t db_tail_find(db_tail_t *t, unsigned long slot, live_version_t *out)
 {
     const live_version_t *x;
@@ -345,11 +373,13 @@ db_status_t db_tail_find(db_tail_t *t, unsigned long slot, live_version_t *out)
         *out = *x;
         return DB_ROW;
     }
-    if (!present(t->level1, slot)) return DB_DONE;
-    rc = ds_pbtree_get(&t->level1->trees[TREE_VERSIONS].tree, slot, out);
-    if (rc == DS_OK) return DB_ROW;
-    if (rc == DS_NOT_FOUND) return db_fail(t->db, DB_CORRUPT, 0, "missing private tail version");
-    return tree_error(t->db, rc);
+    if (present(t->level1, slot)) {
+        rc = ds_pbtree_get(&t->level1->trees[TREE_VERSIONS].tree, slot, out);
+        if (rc == DS_OK) return DB_ROW;
+        if (rc == DS_NOT_FOUND) return db_fail(t->db, DB_CORRUPT, 0, "missing private tail version");
+        return tree_error(t->db, rc);
+    }
+    return run_version(t, slot, out);
 }
 
 db_status_t db_tail_set(db_tail_t *t, unsigned long slot, const live_version_t *x, const live_version_t *prior)
@@ -359,6 +389,9 @@ db_status_t db_tail_set(db_tail_t *t, unsigned long slot, const live_version_t *
     if (t->failed) return refused(t);
     if (slot >= LIVE_MAX || !x->id) return db_fail(t->db, DB_CORRUPT, 0, "live version out of range");
     key = (live_u32_t)slot;
+    /* edited counts the private levels' versions: a prior from a run is
+     * not one of them. */
+    if (prior && prior->edited && !private_version(t, slot)) prior = NULL;
     rc = ds_rh_map_put(&t->versions, &key, x);
     if (rc != DS_OK && rc != DS_EXISTS) return db_store_error(t->db, rc);
     if (prior && prior->edited) t->edited--;
@@ -398,6 +431,8 @@ static db_status_t level1_owner(db_tail_t *t, unsigned long key, unsigned long *
 db_status_t db_tail_owner(db_tail_t *t, unsigned long key, unsigned long *slot)
 {
     const live_u32_t *value;
+    db_status_t status;
+    size_t i;
     if (t->failed) return refused(t);
     value = (const live_u32_t *)ds_rh_map_get(&t->owners, &key);
     if (value) {
@@ -405,7 +440,20 @@ db_status_t db_tail_owner(db_tail_t *t, unsigned long key, unsigned long *slot)
         *slot = (unsigned long)*value;
         return DB_ROW;
     }
-    return level1_owner(t, key, slot);
+    status = level1_owner(t, key, slot);
+    /* A run's owner may be stale: callers check the slot's version. */
+    for (i = t->run_count; status == DB_DONE && i-- > 0;)
+        status = db_run_get_owner(t->runs[i], t->run_tables[i], key, slot);
+    return status;
+}
+
+/* Whether a run may map key. */
+static int runs_may_own(const db_tail_t *t, unsigned long key)
+{
+    size_t i;
+    for (i = 0; i < t->run_count; i++)
+        if (db_run_may_owner(t->runs[i], t->run_tables[i], key)) return 1;
+    return 0;
 }
 
 static void forget_order(db_tail_t *t)
@@ -437,9 +485,9 @@ db_status_t db_tail_disown(db_tail_t *t, unsigned long key, unsigned long slot)
     if (status != DB_ROW) return status == DB_DONE ? DB_OK : status;
     if (owner != slot) return DB_OK;
     forget_order(t);
-    /* Level 1 may map the key (the filter cannot tell): a removal mark,
-     * harmless if it does not, spares reading its pages. */
-    if (!bloom_may(t->level1, key)) {
+    /* Level 1 or a run may map the key (the filters cannot tell): a
+     * removal mark, harmless if they do not, spares reading their pages. */
+    if (!bloom_may(t->level1, key) && !runs_may_own(t, key)) {
         (void)ds_rh_map_remove(&t->owners, &key, NULL);
         return DB_OK;
     }
@@ -506,14 +554,57 @@ static db_status_t level1_nearest(db_tail_t *t, unsigned long key, int reverse, 
     return status;
 }
 
+static db_status_t private_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
+                                   unsigned long *slot);
+
+/* With runs: the nearest key any level maps, its owner the newest
+ * level's, kept only if that slot's newest version holds the key (an
+ * older run's owner can be stale); else the search goes past it. */
 db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
                             unsigned long *slot)
+{
+    live_version_t x;
+    db_status_t status;
+    unsigned long best, k, s;
+    size_t i;
+    int have;
+    if (t->failed) return refused(t);
+    if (!t->run_count) return private_nearest(t, key, reverse, found, slot);
+    for (;;) {
+        have = 0;
+        best = 0;
+        status = private_nearest(t, key, reverse, &k, &s);
+        if (status == DB_ROW) { best = k; have = 1; }
+        else if (status != DB_DONE) return status;
+        for (i = 0; i < t->run_count; i++) {
+            status = db_run_near_owner(t->runs[i], t->run_tables[i], key, reverse, &k, &s);
+            if (status == DB_ROW && (!have || (reverse ? k > best : k < best))) { best = k; have = 1; }
+            else if (status != DB_ROW && status != DB_DONE) return status;
+        }
+        if (!have) return DB_DONE;
+        status = db_tail_owner(t, best, &s);
+        if (status == DB_ROW) {
+            status = db_tail_find(t, s, &x);
+            if (status == DB_ROW && x.page != (live_u32_t)LIVE_MAX && x.key == best) {
+                *found = best;
+                *slot = s;
+                return DB_ROW;
+            }
+            if (status != DB_ROW && status != DB_DONE) return status;
+        } else if (status != DB_DONE) return status;
+        if (reverse ? !best : best == (unsigned long)-1) return DB_DONE;
+        key = reverse ? best - 1 : best + 1;
+        if (DB_INTERRUPTED(t->db)) return DB_CANCELLED;
+    }
+}
+
+static db_status_t private_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
+                                   unsigned long *slot)
 {
     db_status_t status, deep;
     unsigned long deep_key, deep_slot;
     size_t lo, hi, mid;
     int near;
-    if (t->failed) return refused(t);
     deep_key = deep_slot = 0;
     status = level0_order(t);
     if (status != DB_OK) return status;
@@ -529,9 +620,11 @@ db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsign
         if (lo) { lo--; near = 1; }
     } else near = lo < t->ordered_count;
     if (near) {
+        const live_u32_t *value;
         *found = t->ordered[lo];
-        status = db_tail_owner(t, *found, slot);
-        if (status != DB_ROW) return status == DB_DONE ? db_fail(t->db, DB_CORRUPT, 0, "missing live key") : status;
+        value = (const live_u32_t *)ds_rh_map_get(&t->owners, found);
+        if (!value || (unsigned long)*value == LIVE_MAX) return db_fail(t->db, DB_CORRUPT, 0, "missing live key");
+        *slot = (unsigned long)*value;
     }
     deep = level1_nearest(t, key, reverse, &deep_key, &deep_slot);
     if (deep != DB_ROW && deep != DB_DONE) return deep;
@@ -543,7 +636,7 @@ db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsign
     return near ? DB_ROW : DB_DONE;
 }
 
-unsigned long db_tail_count(const db_tail_t *t)
+unsigned long db_tail_private_count(const db_tail_t *t)
 {
     unsigned long n;
     n = (unsigned long)ds_rh_map_size(&t->versions);
@@ -551,15 +644,29 @@ unsigned long db_tail_count(const db_tail_t *t)
     return n;
 }
 
+/* A slot in several levels counts in each: at least the slots. */
+unsigned long db_tail_count(const db_tail_t *t)
+{
+    unsigned long n;
+    size_t i;
+    n = db_tail_private_count(t);
+    for (i = 0; i < t->run_count; i++) n += db_run_versions(t->runs[i], t->run_tables[i]);
+    return n;
+}
+
 unsigned long db_tail_edited(const db_tail_t *t)
 {
-    return t->edited;
+    unsigned long n;
+    size_t i;
+    n = t->edited;
+    for (i = 0; i < t->run_count; i++) n += db_run_edited(t->runs[i], t->run_tables[i]);
+    return n;
 }
 
 int db_tail_spilled(const db_tail_t *t)
 {
-    return t->level1 != NULL && (ds_pbtree_size(&t->level1->trees[TREE_VERSIONS].tree) ||
-                                 ds_pbtree_size(&t->level1->trees[TREE_OWNERS].tree));
+    return t->run_count || (t->level1 != NULL && (ds_pbtree_size(&t->level1->trees[TREE_VERSIONS].tree) ||
+                                                  ds_pbtree_size(&t->level1->trees[TREE_OWNERS].tree)));
 }
 
 size_t db_tail_slots(const db_tail_t *t, unsigned long *slots)
@@ -807,6 +914,11 @@ db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsig
             if (rc != DS_OK) return tree_error(t->db, rc);
         }
     }
+    for (level = 0; (size_t)level < t->run_count; level++) {
+        db_status_t status;
+        status = db_run_code_slots(t->runs[level], t->run_tables[level], set, lo, hi, slots, count, capacity);
+        if (status != DB_OK) return status;
+    }
     return DB_OK;
 }
 
@@ -887,8 +999,129 @@ void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out)
             out->pages += ds_page_store_count(&t->codes1[i].store);
         }
     } else if (t->codes_dropped) out->codes_dropped++;
+    for (i = 0; i < t->run_count; i++) out->run_slots += db_run_versions(t->runs[i], t->run_tables[i]);
     if (!t->level1) return;
     out->page_slots += ds_pbtree_size(&t->level1->trees[TREE_VERSIONS].tree);
     out->page_keys += ds_pbtree_size(&t->level1->trees[TREE_OWNERS].tree);
     for (j = 0; j < TREES; j++) out->pages += ds_page_store_count(&t->level1->trees[j].store);
+}
+
+/* ---- durable runs ------------------------------------------------------ */
+
+db_status_t db_tail_add_run(db_tail_t *t, struct db_run *run, size_t table)
+{
+    size_t sets;
+    if (t->run_count == t->run_capacity) {
+        size_t n;
+        db_run_t **runs;
+        size_t *tables;
+        n = t->run_capacity ? t->run_capacity * 2 : 8;
+        runs = (db_run_t **)db_alloc(t->db, n * sizeof(*runs));
+        tables = (size_t *)db_alloc(t->db, n * sizeof(*tables));
+        if (!runs || !tables) {
+            db_free(t->db, runs);
+            db_free(t->db, tables);
+            return db_alloc_error(t->db);
+        }
+        if (t->run_count) {
+            memcpy(runs, t->runs, t->run_count * sizeof(*runs));
+            memcpy(tables, t->run_tables, t->run_count * sizeof(*tables));
+        }
+        db_free(t->db, t->runs);
+        db_free(t->db, t->run_tables);
+        t->runs = runs;
+        t->run_tables = tables;
+        t->run_capacity = n;
+    }
+    db_run_hold(run);
+    t->runs[t->run_count] = run;
+    t->run_tables[t->run_count] = table;
+    t->run_count++;
+    /* The codes stay whole only if the run has the table's. */
+    sets = db_run_code_sets(run, table);
+    if (!db_run_coded(run, table)) codes_drop(t);
+    else if (sets) {
+        (void)db_tail_codes(t, sets);
+        if (t->code_sets != sets) codes_drop(t);
+    }
+    return DB_OK;
+}
+
+void db_tail_drop_runs(db_tail_t *t)
+{
+    size_t i;
+    for (i = 0; i < t->run_count; i++) db_run_release(t->runs[i]);
+    t->run_count = 0;
+}
+
+size_t db_tail_run_count(const db_tail_t *t)
+{
+    return t->run_count;
+}
+
+size_t db_tail_code_set_count(const db_tail_t *t)
+{
+    return t->code_sets;
+}
+
+db_status_t db_tail_export(db_tail_t *t, struct db_run_writer *w)
+{
+    ds_pbtree_iter_t it;
+    live_version_t x;
+    live_u32_t value;
+    ds_status_t rc;
+    db_status_t status;
+    size_t i;
+    if (t->failed) return refused(t);
+    /* Everything onto the pages: level 0's removals take effect there,
+     * and the trees give each kind in order. */
+    status = level1_open(t);
+    if (status == DB_OK) status = move_versions(t);
+    if (status == DB_OK) status = move_owners(t);
+    if (status != DB_OK) return status;
+    if (db_tail_coded(t) && t->code0_count) move_codes(t);
+    db_run_owners_hint(w, ds_pbtree_size(&t->level1->trees[TREE_OWNERS].tree));
+    rc = ds_pbtree_iter_init(&it, &t->level1->trees[TREE_VERSIONS].tree, 0);
+    while (rc == DS_OK && status == DB_OK && ds_pbtree_iter_valid(&it)) {
+        memcpy(&x, it.value, sizeof(x));
+        status = db_run_version(w, it.key, &x);
+        if (status == DB_OK) rc = ds_pbtree_iter_next(&it);
+    }
+    ds_pbtree_iter_destroy(&it);
+    if (rc != DS_OK) return tree_error(t->db, rc);
+    if (status != DB_OK) return status;
+    rc = ds_pbtree_iter_init(&it, &t->level1->trees[TREE_OWNERS].tree, 0);
+    while (rc == DS_OK && status == DB_OK && ds_pbtree_iter_valid(&it)) {
+        memcpy(&value, it.value, sizeof(value));
+        status = db_run_owner(w, it.key, (unsigned long)value);
+        if (status == DB_OK) rc = ds_pbtree_iter_next(&it);
+    }
+    ds_pbtree_iter_destroy(&it);
+    if (rc != DS_OK) return tree_error(t->db, rc);
+    for (i = 0; status == DB_OK && db_tail_coded(t) && t->codes1 && i < t->code_sets; i++) {
+        rc = ds_pbtree_iter_init(&it, &t->codes1[i].tree, 0);
+        while (rc == DS_OK && status == DB_OK && ds_pbtree_iter_valid(&it)) {
+            status = db_run_code(w, i, it.key);
+            if (status == DB_OK) rc = ds_pbtree_iter_next(&it);
+        }
+        ds_pbtree_iter_destroy(&it);
+        if (rc != DS_OK) return tree_error(t->db, rc);
+    }
+    return status;
+}
+
+void db_tail_clear_private(db_tail_t *t)
+{
+    size_t i;
+    level1_close(t->db, t->level1);
+    t->level1 = NULL;
+    ds_rh_map_clear(&t->versions);
+    ds_rh_map_clear(&t->owners);
+    forget_order(t);
+    t->edited = 0;
+    for (i = 0; t->codes1 && i < t->code_sets; i++) tree_close(t->db, &t->codes1[i]);
+    db_free(t->db, t->codes1);
+    t->codes1 = NULL;
+    for (i = 0; t->codes0 && i < t->code_sets; i++) ds_ab_clear(&t->codes0[i]);
+    t->code0_count = 0;
 }

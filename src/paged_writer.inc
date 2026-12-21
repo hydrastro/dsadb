@@ -812,6 +812,14 @@ db_status_t db_paged_commit(db_t *db)
     w->records = 0;
     w->undo_pages = 0;
     pending_rewind(db, 0, 0);
+    /* The tails' changes into a durable run once they pass paged_run_rows
+     * (paged_runs); failing, they stay in the tails: the commit stands. */
+    if (db->settings[DB_SETTING_PAGED_RUNS]) {
+        db_error_t saved;
+        saved = db->error;
+        if (db_paged_runs_flush(db, 0) != DB_OK && db->paged) db->paged->run_failures++;
+        db->error = saved;
+    }
     return DB_OK;
 }
 

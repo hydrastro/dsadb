@@ -31,7 +31,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
 | Documents | MongoDB's collection calls (inserts, filters, the update operators, `createIndex`) compiled into SQL over JSON text in ordinary tables; a call's index is an expression index the planner picks like any other. JSONB keeps documents in binary form, with PostgreSQL's operators, functions, set-returning functions and aggregates over it, and an index answering `@>` and `?`. | The jsonpath operators `@?` and `@@` (D02). |
 | KV | Ordered integer-keyed maps of INTEGER, BIGINT, DOUBLE, BOOLEAN, TEXT, BYTEA and JSONB values, expiry and atomic multi-map writes sharing a UTC cutoff; same data and constraints as SQL. | Deadline indexes on paged tables (W05's timestamp keys). |
-| Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. Write-optimized storage is its own task (W03). |
+| Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. The write-optimized runs (W03) are a paged writer's; the CQL server writes resident tables. |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables, or from a cube's aggregates, kept as incremental views. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates (with HAVING), DISTINCT and joined rows from each statement's changes, over self-joins and outer joins too. | Writeback and XMLA. |
 | Vector | Exact SQL metrics; [HNSW indexes](sql.md#hnsw-indexes) by any of pgvector's four distances, whose graph proposes the rows of `ORDER BY` a distance `LIMIT n` and the statement ranks them exactly under its snapshot, `WHERE` and row policies, kept as rows change and in snapshots and compactions, its nodes in floats or eight bits; opt-in native C/Python cosine candidate search. | |
 | Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Statements run on one thread; the sockets' reads and writes may go to I/O threads (S12). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
@@ -248,10 +248,14 @@ privileges and policies and ranks exactly.
   or after its commit. Left: a transaction of many small statements
   keeps a small record for each, and prepared state and resident
   sessions are bounded by memory.
-- **Write-optimized tables (W03).** An LSM table option beside the B+
-  tree: recent writes in memory, sorted runs with Bloom filters, and
-  compaction, under the same log, snapshots and constraints. CQL's
-  workloads are its first users.
+- **Write-optimized tables (W03).** A paged writer's tail is the LSM
+  tree's: recent changes in memory, then [durable runs](paged-writer.md#durable-runs)
+  (sorted, with slot bitmaps and Bloom filters, merged four of a size at
+  a time), then the base, which an online compaction rewrites; opening
+  replays only the segments after the newest run (a million rows with a
+  million updates: 121 ms instead of 7 s). Left: runs flushed by a
+  background thread rather than at the commit, and resident tables
+  larger than memory taking them too.
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,
@@ -368,7 +372,7 @@ These come from a wider task list and are left out on purpose:
 | Checkpoint frequency | SQLite / PostgreSQL | `SET checkpoint_pages`, `compact_ratio` | 1,024 pages |
 | Plain or compressed pages | most / InnoDB, ClickHouse | `--page-compression lz4`, `page_compression` when a live store is made ([compressed pages](storage.md#compressed-pages)) | plain |
 | Plain or encrypted files | most / SQLCipher, TDE | a key when a live store is made ([encrypted stores](storage.md#encrypted-stores): `--key-file`, `encryption_key`, `key=`) | plain |
-| B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | planned (W03) | B+ tree |
+| B+ tree or LSM tables | InnoDB, PostgreSQL / RocksDB, Cassandra, MyRocks | `paged_runs`, `paged_run_rows`, `paged_run_limit` ([durable runs](paged-writer.md#durable-runs)) | runs on, a base B+ tree |
 | Exact or approximate vectors | exact scans / HNSW, IVFFlat | [HNSW indexes](sql.md#hnsw-indexes) (`vector_index_scans`, `hnsw_ef_search`, `hnsw_m`, `hnsw_ef_construction`), opt-in [native cosine candidates](vector-ann.md); `USING ivfflat` gets the same graph | approximate with an HNSW index, exact without |
 | Plain or tamper-evident tables | most / SQL Server's ledger tables | `WITH (ledger = on)`: [ledger tables](sql.md#ledger-tables), append-only | plain |
 

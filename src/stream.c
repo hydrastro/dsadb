@@ -370,6 +370,19 @@ const char *db_store_instance(db_t *db)
     return db->instance;
 }
 
+/* The instance as its file has it, never made: "" without one. */
+const char *db_store_instance_peek(db_t *db)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    int dir;
+    if (!db) return "";
+    if (db->instance[0]) return db->instance;
+    dir = db_live_directory(db);
+    if (dir < 0) return "";
+    db_live_name(db, INSTANCE_NAME, name);
+    return read_hex_name(dir, name, db->instance) ? db->instance : "";
+}
+
 /* The instance of a generation an online compaction makes (live.c), in
  * its file before the generation is published. */
 int db_store_instance_new(int dir, const char *name, char out[17])
@@ -389,6 +402,8 @@ db_status_t db_store_instance_renew(db_t *db)
      * reads it first, making it), so there is nothing to renew. */
     db_live_name(db, INSTANCE_NAME, name);
     if (!db->instance[0] && !read_hex_name(dir, name, db->instance)) return DB_OK;
+    /* The pages are rewritten: the runs naming segments go first. */
+    db_live_runs_forget(db);
     random_hex(db->instance);
     if (!write_hex_name(dir, name, db->instance)) {
         db->instance[0] = '\0';

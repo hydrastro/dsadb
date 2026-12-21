@@ -905,6 +905,10 @@ db_status_t db_live_compact_online(db_t *db)
         if (!db->live_index) status = db_fail(db, DB_CORRUPT, 0, "the new generation's index did not open");
     }
     if (status == DB_OK) status = db_paged_rebase(db);
+    /* The old generation's runs went with its files; the tails let theirs
+     * go. The new base stands for every segment before it. */
+    db_paged_runs_close(db);
+    if (db->paged) db->paged->runs_blocked = 0;
     if (status != DB_OK && !db->live_index) db->live_index = old;
     else close_view(old);
     if (status != DB_OK) {
@@ -917,8 +921,10 @@ db_status_t db_live_compact_online(db_t *db)
     db->compact_check = 65536UL;
     db->ddl_serial++;
     db_stat_vacuumed(db, db->compacting);
-    db->online_compactions++;
-    db->online_compaction_last_ms = (db_wall_seconds() - began) * 1000.0;
-    db->online_compaction_ms += db->online_compaction_last_ms;
+    if (db_paged_state_of(db)) {
+        db->paged->online_compactions++;
+        db->paged->online_compaction_last_ms = (db_wall_seconds() - began) * 1000.0;
+        db->paged->online_compaction_ms += db->paged->online_compaction_last_ms;
+    }
     return DB_OK;
 }

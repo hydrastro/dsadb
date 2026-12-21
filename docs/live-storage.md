@@ -53,7 +53,10 @@ writer's [online compaction](paged-writer.md#online-compaction) the members
 are a later generation's, `dsadb.pages.N`, `dsadb.wal.N`, `dsadb.idx.N` and
 `dsadb.instance.N`, and `dsadb.generation` holds N (as text, with a
 newline); a writer or an exclusive open removes the members of any other
-generation. For a portable copy,
+generation. A paged writer's [durable runs](paged-writer.md#durable-runs)
+are `dsadb.run-K` (`dsadb.run-K.N`), named by the manifest `dsadb.runs`
+(`dsadb.runs.N`): its head line, the store's instance and the runs'
+numbers, oldest first, one a line. For a portable copy,
 export a snapshot with `--database directory --save backup.snap </dev/null`.
 An [encrypted store](storage.md#encrypted-stores) has a third member,
 `dsadb.keys`, written and synced before `dsadb.ready` is published, and

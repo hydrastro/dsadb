@@ -2085,6 +2085,9 @@ enum {
     DB_SETTING_PAGED_STATEMENT_BATCHES,
     DB_SETTING_PAGED_TAIL_ROWS,
     DB_SETTING_COPY_ROWS,
+    DB_SETTING_PAGED_RUNS,
+    DB_SETTING_PAGED_RUN_ROWS,
+    DB_SETTING_PAGED_RUN_LIMIT,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -2297,10 +2300,9 @@ struct db {
     /* txid_current: the last number given, and the open transaction's. */
     unsigned long xid_last, xid_current;
     int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
-    /* A paged writer's online compactions (indexed_snapshot.c): how many,
-     * their milliseconds, and their last one's. */
-    unsigned long online_compactions;
-    double online_compaction_ms, online_compaction_last_ms;
+    /* A paged handle's durable runs and online compactions, made with
+     * the first (db_paged_state_of); NULL until then. */
+    struct db_paged_state *paged;
     /* Two-phase commit (twophase.c): prepared transactions (db_prepared_t *),
      * the limit (max_prepared_transactions), and the commit markers a
      * store's replay met, to know which prepared files were committed. */
@@ -4750,6 +4752,24 @@ void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
 int db_live_directory(db_t *db);
+/* A paged handle's durable runs, oldest first, with their numbers (runs.c),
+ * the flushes and merges this handle wrote and those that failed, and a
+ * paged writer's online compactions: how many, their milliseconds, and
+ * their last one's. */
+typedef struct db_paged_state {
+    struct db_run **runs;
+    unsigned long *run_ids;
+    size_t run_count;
+    unsigned long run_flushes, run_merges, run_failures;
+    unsigned long online_compactions;
+    double online_compaction_ms, online_compaction_last_ms;
+    /* A segment since the base that a run cannot stand for (a schema
+     * change, a sequence, a write to a table without a live index): no
+     * run is written until the next compaction. */
+    int runs_blocked;
+} db_paged_state_t;
+/* db->paged, made if missing: NULL without memory. */
+db_paged_state_t *db_paged_state_of(db_t *db);
 /* A member's name in a generation of the store's files (live.c): its own
  * in the first, ".N" after it in the Nth an online compaction made. */
 #define DB_LIVE_NAME_BYTES 64

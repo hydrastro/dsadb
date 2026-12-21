@@ -2473,9 +2473,10 @@ static PyObject *Connection_get_live_tail_stats(Connection *c, void *closure)
     (void)closure;
     if (check_open(c) < 0) return NULL;
     if (!db_live_tail_stats(c->db, &stats)) Py_RETURN_NONE;
-    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k}", "memory_slots", stats.memory_slots,
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k,s:k}", "memory_slots", stats.memory_slots,
         "page_slots", stats.page_slots, "page_keys", stats.page_keys, "moves", stats.moves,
-        "pages", stats.pages, "codes", stats.codes, "codes_dropped", stats.codes_dropped);
+        "pages", stats.pages, "codes", stats.codes, "codes_dropped", stats.codes_dropped,
+        "runs", stats.runs, "run_slots", stats.run_slots, "flushes", stats.flushes, "merges", stats.merges);
 }
 
 static PyObject *Connection_get_changes(Connection *c, void *closure)

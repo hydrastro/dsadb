@@ -23,7 +23,7 @@
 
 /* The members a page's tag names. */
 enum { DB_MEMBER_DATA = 1, DB_MEMBER_LOG = 2, DB_MEMBER_INDEX = 3, DB_MEMBER_HEAP = 4, DB_MEMBER_TAIL = 5,
-       DB_MEMBER_UNDO = 6 };
+       DB_MEMBER_UNDO = 6, DB_MEMBER_RUN = 7 };
 
 void db_chacha20(const unsigned char key[32], const unsigned char nonce[12], unsigned long counter,
                  const unsigned char *in, unsigned char *out, size_t n);

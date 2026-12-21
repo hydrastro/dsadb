@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "snapshot.h"
+#include "runs.h"
 #include "jsonb.h"
 #include "cipher.h"
 #include "postings.h"
@@ -97,6 +98,8 @@ typedef struct snapshot_stream {
      * paged writer has (it cannot change its catalog); they are read for
      * where the rows are, not made again (db_paged_rebase). */
     int rebasing;
+    /* Replaying after the base: a record a durable run cannot stand for. */
+    int unrunnable;
 } snapshot_stream_t;
 
 /* A transaction is one DSDL segment. Its uncommitted bytes occupy
@@ -2236,7 +2239,11 @@ int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out)
         db_tail_stats(table->disk->tail->rows, out);
         any = 1;
     }
-    return any;
+    if (!db->paged) return any;
+    out->runs = (unsigned long)db->paged->run_count;
+    out->flushes = db->paged->run_flushes;
+    out->merges = db->paged->run_merges;
+    return any || db->paged->run_count || db->paged->run_flushes;
 }
 
 static void release_overlay(db_t *db, db_disk_table_t *disk)
@@ -6000,6 +6007,7 @@ static void read_insert(snapshot_stream_t *s)
     s->db->logged_changes += count;
     (*found)->write_serial++;
     if (name[0] == '.') s->hidden_seen = 1;
+    if (!(*found)->disk || !(*found)->disk->index) s->unrunnable = 1;
     if (!(*found)->disk && first != ds_vec_size(&(*found)->rows)) {
         /* Transactions that overlapped (concurrency.c): the slots of one
          * still open when another committed were holes in between, their
@@ -6106,6 +6114,7 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
     s->db->logged_changes += count;
     (*found)->write_serial++;
     if (name[0] == '.') s->hidden_seen = 1;
+    if (!(*found)->disk || !(*found)->disk->index) s->unrunnable = 1;
     if ((*found)->disk) { index_edits(s, *found, kind, count); return; }
     if (count > ds_vec_size(&(*found)->rows)) { corrupt(s); return; }
     change.kind = kind; change.table = *found;
@@ -6261,6 +6270,622 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
 
 /* counting: the store's own history, whose segments the change stream
  * numbers; otherwise a segment shipped from another store. */
+
+/* ---- Durable runs (runs.c): a table's state, adoption, flush, merge ---- */
+
+#define STATE_VERSION 1UL
+#define RUN_ROWS_MIN 4096UL
+
+static db_status_t state_word(ds_vec_t *v, unsigned long w, db_t *db)
+{
+    unsigned char b[8];
+    size_t at;
+    put32(b, (size_t)(w & 0xFFFFFFFFUL));
+    put32(b + 4, (size_t)((w >> 16) >> 16));
+    at = ds_vec_size(v);
+    if (ds_vec_resize(v, at + 8, NULL) != DS_OK) return db_alloc_error(db);
+    memcpy((unsigned char *)ds_vec_data(v) + at, b, 8);
+    return DB_OK;
+}
+
+/* A stored key, or 0 with no flag, for a range's bound. */
+static db_status_t state_key(ds_vec_t *v, db_table_t *table, const db_value_t *key, db_t *db)
+{
+    unsigned long stored;
+    db_status_t status;
+    if (key->type == DB_NULL) return state_word(v, 0, db);
+    if (key64_table(table)) stored = key64_of(key);
+    else if (key->type == DB_INTEGER) stored = ((unsigned long)key->u.basic.integer & U32_MAX_VALUE) ^ KEY_SIGN;
+    else if (!indexed_bound(key, 1, &stored)) return db_fail(db, DB_STATE, 0, "a range bound does not fit its key");
+    status = state_word(v, 1, db);
+    return status == DB_OK ? state_word(v, stored, db) : status;
+}
+
+static db_status_t state_range(ds_vec_t *v, db_table_t *table, const disk_range_t *r, db_t *db)
+{
+    db_status_t status;
+    status = state_word(v, r->start.page, db);
+    if (status == DB_OK) status = state_word(v, (unsigned long)r->start.offset, db);
+    if (status == DB_OK) status = state_word(v, r->ids.previous, db);
+    if (status == DB_OK) status = state_word(v, r->ids.maximum, db);
+    if (status == DB_OK) status = state_word(v, (unsigned long)r->ids.explicit_ids, db);
+    if (status == DB_OK) status = state_word(v, r->live_count, db);
+    if (status == DB_OK) status = state_word(v, r->count, db);
+    if (status == DB_OK) status = state_word(v, r->first_slot, db);
+    if (status == DB_OK) status = state_word(v, r->first_id, db);
+    if (status == DB_OK) status = state_word(v, r->last_id, db);
+    if (status == DB_OK) status = state_word(v, (unsigned long)r->estimate, db);
+    if (status == DB_OK) status = state_key(v, table, &r->key_min, db);
+    if (status == DB_OK) status = state_key(v, table, &r->key_max, db);
+    return status;
+}
+
+/* What the segments since the base made of a table besides its tail: its
+ * slots and IDs, its appended ranges and its changed base blocks. */
+static db_status_t table_state(db_t *db, db_table_t *table, ds_vec_t *out)
+{
+    db_disk_table_t *disk;
+    const void *key;
+    void *value;
+    size_t i, cursor;
+    db_status_t status;
+    disk = table->disk;
+    status = state_word(out, STATE_VERSION, db);
+    if (status == DB_OK) status = state_word(out, disk->slots, db);
+    if (status == DB_OK) status = state_word(out, table->last_id, db);
+    if (status == DB_OK) status = state_word(out, (unsigned long)table->holes, db);
+    if (status == DB_OK) status = state_word(out, (unsigned long)disk->estimate, db);
+    if (status == DB_OK) status = state_word(out, (unsigned long)disk->ordered_keys, db);
+    if (status == DB_OK) status = state_word(out, (unsigned long)ds_vec_size(&disk->ranges), db);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&disk->ranges); i++)
+        status = state_range(out, table, (const disk_range_t *)ds_vec_at(&disk->ranges, i), db);
+    if (status == DB_OK)
+        status = state_word(out, disk->tail ? (unsigned long)ds_rh_map_size(&disk->tail->blocks) : 0, db);
+    cursor = 0;
+    while (status == DB_OK && disk->tail && ds_rh_map_next(&disk->tail->blocks, &cursor, &key, &value)) {
+        status = state_word(out, *(const unsigned long *)key, db);
+        if (status == DB_OK) status = state_range(out, table, (const disk_range_t *)value, db);
+    }
+    return status;
+}
+
+typedef struct state_reader {
+    const unsigned char *at, *end;
+    int ok;
+} state_reader_t;
+
+static unsigned long read_state_word(state_reader_t *r)
+{
+    unsigned long v;
+    if (!r->ok || r->end - r->at < 8) { r->ok = 0; return 0; }
+    v = get32(r->at) | ((get32(r->at + 4) << 16) << 16);
+    r->at += 8;
+    return v;
+}
+
+static void read_state_key(state_reader_t *r, db_table_t *table, db_value_t *key)
+{
+    db_value_clear(key);
+    if (!read_state_word(r)) return;
+    key_value(table, read_state_word(r), key);
+}
+
+static void read_state_range(state_reader_t *r, db_table_t *table, disk_range_t *range)
+{
+    memset(range, 0, sizeof(*range));
+    range->start.page = read_state_word(r);
+    range->start.offset = (size_t)read_state_word(r);
+    range->ids.previous = read_state_word(r);
+    range->ids.maximum = read_state_word(r);
+    range->ids.explicit_ids = read_state_word(r) != 0;
+    range->live_count = read_state_word(r);
+    range->count = read_state_word(r);
+    range->first_slot = read_state_word(r);
+    range->first_id = read_state_word(r);
+    range->last_id = read_state_word(r);
+    range->estimate = (size_t)read_state_word(r);
+    read_state_key(r, table, &range->key_min);
+    read_state_key(r, table, &range->key_max);
+    if (range->count > DISK_RANGE_ROWS || range->live_count > range->count) r->ok = 0;
+}
+
+static db_status_t load_table_state(db_t *db, db_table_t *table, const unsigned char *bytes, size_t size)
+{
+    db_disk_table_t *disk;
+    state_reader_t r;
+    disk_range_t range;
+    unsigned long n, i, block;
+    db_status_t status;
+    disk = table->disk;
+    r.at = bytes;
+    r.end = bytes + size;
+    r.ok = 1;
+    if (read_state_word(&r) != STATE_VERSION) return db_fail(db, DB_CORRUPT, 0, "invalid run table state");
+    disk->slots = read_state_word(&r);
+    table->last_id = read_state_word(&r);
+    table->holes = (size_t)read_state_word(&r);
+    disk->estimate = (size_t)read_state_word(&r);
+    disk->ordered_keys = read_state_word(&r) != 0;
+    n = read_state_word(&r);
+    if (!r.ok || disk->slots < disk->base_slots || table->last_id < disk->base_last ||
+        n > (disk->slots - disk->base_slots) / 1 + 1) return db_fail(db, DB_CORRUPT, 0, "invalid run table state");
+    status = start_overlay(db, disk);
+    ds_vec_clear(&disk->ranges);
+    for (i = 0; status == DB_OK && r.ok && i < n; i++) {
+        read_state_range(&r, table, &range);
+        if (r.ok && ds_vec_push(&disk->ranges, &range) != DS_OK) status = db_alloc_error(db);
+    }
+    n = read_state_word(&r);
+    for (i = 0; status == DB_OK && r.ok && i < n; i++) {
+        block = read_state_word(&r);
+        read_state_range(&r, table, &range);
+        if (r.ok && (block >= base_ranges(disk) || ds_rh_map_put(&disk->tail->blocks, &block, &range) != DS_OK))
+            status = block >= base_ranges(disk) ? db_fail(db, DB_CORRUPT, 0, "invalid run block") : db_alloc_error(db);
+    }
+    if (status == DB_OK && (!r.ok || r.at != r.end)) status = db_fail(db, DB_CORRUPT, 0, "invalid run table state");
+    table->write_serial++;
+    return status;
+}
+
+db_paged_state_t *db_paged_state_of(db_t *db)
+{
+    if (!db->paged) db->paged = (db_paged_state_t *)db_calloc(db, 1, sizeof(db_paged_state_t));
+    return db->paged;
+}
+
+static void release_runs(db_t *db)
+{
+    size_t k;
+    if (!db->paged) return;
+    for (k = 0; k < db->paged->run_count; k++) db_run_release(db->paged->runs[k]);
+    db_free(db, db->paged->runs);
+    db_free(db, db->paged->run_ids);
+    db->paged->runs = NULL;
+    db->paged->run_ids = NULL;
+    db->paged->run_count = 0;
+}
+
+void db_paged_runs_close(db_t *db)
+{
+    release_runs(db);
+}
+
+void db_paged_state_free(db_t *db)
+{
+    release_runs(db);
+    db_free(db, db->paged);
+    db->paged = NULL;
+}
+
+static int run_table(db_table_t *table)
+{
+    return !table->temporary && table->disk && table->disk->index;
+}
+
+/* After the base: the manifest's runs (live.c opened them with the files).
+ * A table takes its state from the newest run that has it, reads every run
+ * that has it, and the replay goes on after the newest run. Runs that do
+ * not open or do not fit the store are passed over, all of them: the
+ * segments they would have spared are replayed. */
+static db_status_t adopt_runs(db_t *db, snapshot_stream_t *s)
+{
+    db_run_t **runs;
+    const db_run_head_t *head, *newest;
+    db_live_index_stats_t stats;
+    db_error_t saved;
+    unsigned long *ids;
+    int *fds;
+    size_t n, k, cursor;
+    const void *key;
+    void *value;
+    db_status_t status;
+    long at;
+    disk_location_t end;
+    n = db_live_take_runs(db, &fds, &ids);
+    if (!n) return DB_OK;
+    (void)db_live_index_stats(db, &stats);
+    runs = (db_run_t **)db_calloc(db, n, sizeof(*runs));
+    saved = db->error;
+    status = runs ? DB_OK : DB_NOMEM;
+    for (k = 0; k < n; k++) {
+        if (status == DB_OK) {
+            status = db_run_open(db, fds[k], &runs[k]);
+            fds[k] = -1;
+        } else (void)close(fds[k]);
+        if (status != DB_OK) continue;
+        head = db_run_head(runs[k]);
+        if (head->generation != db_live_generation(db) || strncmp(head->instance, db->instance, 16) ||
+            head->id != ids[k] || head->serial <= db->stream_serial ||
+            (k && head->serial <= db_run_head(runs[k - 1])->serial) ||
+            head->end_page >= ds_pager_page_count(&s->pager) || head->end_offset > PAYLOAD_BYTES ||
+            head->stats[0] != stats.base_serial || head->stats[5] != stats.base_pages)
+            status = DB_CORRUPT;
+    }
+    db_free(db, fds);
+    /* Their bitmaps and filters past an eighth of the memory budget: the
+     * segments replay instead, as a tail moving to pages takes less. */
+    if (status == DB_OK) {
+        size_t bytes;
+        for (k = 0, bytes = 0; k < n; k++) bytes += db_run_bytes(runs[k]);
+        if (bytes > db->config.memory_limit / 8) status = DB_LIMIT;
+    }
+    if (status != DB_OK) {
+        for (k = 0; runs && k < n; k++) db_run_release(runs[k]);
+        db_free(db, runs);
+        db_free(db, ids);
+        db->error = saved;
+        return DB_OK;
+    }
+    newest = db_run_head(runs[n - 1]);
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        unsigned char *bytes;
+        size_t size, j;
+        table = *(db_table_t **)value;
+        if (!run_table(table)) continue;
+        for (j = n; j-- > 0;)
+            if (db_run_find(runs[j], table->name) >= 0) break;
+        if (j == (size_t)-1) continue;
+        status = db_run_read_state(runs[j], (size_t)db_run_find(runs[j], table->name), &bytes, &size);
+        if (status == DB_OK) status = load_table_state(db, table, bytes, size);
+        db_free(db, bytes);
+        for (j = 0; status == DB_OK && j < n; j++) {
+            at = db_run_find(runs[j], table->name);
+            if (at >= 0) status = db_tail_add_run(table->disk->tail->rows, runs[j], (size_t)at);
+        }
+    }
+    if (status != DB_OK) {
+        for (k = 0; k < n; k++) db_run_release(runs[k]);
+        db_free(db, runs);
+        db_free(db, ids);
+        return status;
+    }
+    if (!db_paged_state_of(db)) {
+        for (k = 0; k < n; k++) db_run_release(runs[k]);
+        db_free(db, runs);
+        db_free(db, ids);
+        return db_alloc_error(db);
+    }
+    db->paged->runs = runs;
+    db->paged->run_ids = ids;
+    db->paged->run_count = n;
+    db->stream_serial = newest->serial;
+    db->logged_changes = newest->logged;
+    memset(&stats, 0, sizeof(stats));
+    stats.base_serial = newest->stats[0];
+    stats.tail_segments = newest->stats[1];
+    stats.inserts = newest->stats[2];
+    stats.updates = newest->stats[3];
+    stats.deletes = newest->stats[4];
+    stats.base_pages = newest->stats[5];
+    stats.changed_slots = newest->stats[6];
+    stats.changed_blocks = newest->stats[7];
+    db_live_index_restore(db, &stats);
+    end.page = newest->end_page;
+    end.offset = (size_t)newest->end_offset;
+    seek_location(s, end);
+    return s->status;
+}
+
+/* The committed stream's end: the last page and the bytes it uses. */
+static db_status_t stream_end(db_t *db, unsigned long *page, unsigned long *offset)
+{
+    unsigned char b[DB_PAGE_BYTES];
+    unsigned long count;
+    ds_status_t rc;
+    count = ds_page_store_count(db->writer->wal);
+    if (!count) return db_fail(db, DB_CORRUPT, 0, "missing indexed store");
+    rc = ds_page_store_read(db->writer->wal, count - 1, b);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    if (memcmp(b, "DSDL", 4) || get32(b + 8) != count - 1 || get32(b + 12) > PAYLOAD_BYTES)
+        return db_fail(db, DB_CORRUPT, 0, "invalid last live page");
+    *page = count - 1;
+    *offset = get32(b + 12);
+    return DB_OK;
+}
+
+static void run_head(db_t *db, unsigned long id, db_run_head_t *head)
+{
+    db_live_index_stats_t stats;
+    memset(head, 0, sizeof(*head));
+    head->id = id;
+    head->generation = db_live_generation(db);
+    head->serial = db->stream_serial;
+    head->logged = db->logged_changes;
+    (void)db_live_index_stats(db, &stats);
+    head->stats[0] = stats.base_serial;
+    head->stats[1] = stats.tail_segments;
+    head->stats[2] = stats.inserts;
+    head->stats[3] = stats.updates;
+    head->stats[4] = stats.deletes;
+    head->stats[5] = stats.base_pages;
+    head->stats[6] = stats.changed_slots;
+    head->stats[7] = stats.changed_blocks;
+    memcpy(head->instance, db_store_instance(db), 16);
+    head->instance[16] = '\0';
+}
+
+/* A run just written: opened again for reading, then named by the
+ * manifest after the store's first keep runs, in place of the others. */
+static db_status_t publish_run(db_t *db, unsigned long id, size_t keep, db_run_t **out)
+{
+    unsigned long *ids;
+    db_run_t **runs;
+    db_status_t status;
+    size_t n;
+    int fd;
+    *out = NULL;
+    fd = db_live_run_open(db, id);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot open a run just written");
+    status = db_run_open(db, fd, out);
+    if (status != DB_OK) return status;
+    n = keep + 1;
+    ids = (unsigned long *)db_alloc(db, n * sizeof(unsigned long));
+    runs = (db_run_t **)db_alloc(db, n * sizeof(db_run_t *));
+    if (!ids || !runs) status = db_alloc_error(db);
+    if (status == DB_OK) {
+        if (keep) {
+            memcpy(ids, db->paged->run_ids, keep * sizeof(unsigned long));
+            memcpy(runs, db->paged->runs, keep * sizeof(db_run_t *));
+        }
+        ids[n - 1] = id;
+        runs[n - 1] = *out;
+        status = db_live_runs_publish(db, ids, n);
+        if (status == DB_OK) db_live_run_crash_point(db, keep == db->paged->run_count ? 2 : 4);
+    }
+    if (status != DB_OK) {
+        db_free(db, ids);
+        db_free(db, runs);
+        db_run_release(*out);
+        *out = NULL;
+        return status;
+    }
+    {
+        size_t k;
+        for (k = keep; k < db->paged->run_count; k++) {
+            db_live_run_remove(db, db->paged->run_ids[k]);
+            db_run_release(db->paged->runs[k]);
+        }
+    }
+    db_free(db, db->paged->run_ids);
+    db_free(db, db->paged->runs);
+    db->paged->run_ids = ids;
+    db->paged->runs = runs;
+    db->paged->run_count = n;
+    return DB_OK;
+}
+
+/* The runs from the from-th on, merged into one: versions and owners the
+ * newest run's, codes all of them, each table's state its newest; the
+ * manifest then names it after the older runs, and the merged files go
+ * (readers that have them keep them). Runs of a contiguous age only, so
+ * that newer still shadows older. */
+static db_status_t merge_runs(db_t *db, size_t from)
+{
+    db_run_writer_t *w;
+    db_run_cursor_t *cursors;
+    db_run_head_t head;
+    db_run_t *merged;
+    const void *key;
+    void *value;
+    size_t cursor, n, j, set, sets;
+    unsigned long id, owners;
+    db_status_t status;
+    int fd, coded, kind;
+    long at;
+    n = db->paged->run_count;
+    fd = db_live_run_create(db, &id);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
+    status = db_run_create(db, fd, &w);
+    if (status != DB_OK) { db_live_run_remove(db, id); return status; }
+    cursors = (db_run_cursor_t *)db_calloc(db, n, sizeof(*cursors));
+    if (!cursors) status = db_alloc_error(db);
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        unsigned char *bytes;
+        size_t size;
+        table = *(db_table_t **)value;
+        if (!run_table(table)) continue;
+        coded = 1;
+        sets = 0;
+        owners = 0;
+        for (j = from, at = -1; j < n; j++) {
+            long here;
+            here = db_run_find(db->paged->runs[j], table->name);
+            if (here < 0) continue;
+            at = here;
+            coded = coded && db_run_coded(db->paged->runs[j], (size_t)here);
+            if (db_run_code_sets(db->paged->runs[j], (size_t)here) > sets)
+                sets = db_run_code_sets(db->paged->runs[j], (size_t)here);
+            owners += db_run_owners(db->paged->runs[j], (size_t)here);
+        }
+        if (at < 0) continue;
+        status = db_run_table(w, table->name, sets, coded);
+        if (status == DB_OK) db_run_owners_hint(w, owners);
+        for (kind = DB_RUN_VERSIONS; status == DB_OK && kind <= DB_RUN_CODES; kind++)
+            for (set = 0; status == DB_OK && set < (kind == DB_RUN_CODES ? (coded ? sets : 0) : 1); set++) {
+                for (j = 0; status == DB_OK && j < n; j++) {
+                    long here;
+                    memset(&cursors[j], 0, sizeof(cursors[j]));
+                    here = j < from ? -1 : db_run_find(db->paged->runs[j], table->name);
+                    if (here >= 0)
+                        status = db_run_cursor_start(&cursors[j], db->paged->runs[j], (size_t)here, kind, set);
+                }
+                /* The smallest key; at a tie, the newest run's entry. */
+                while (status == DB_OK) {
+                    size_t best;
+                    unsigned long least;
+                    live_version_t x;
+                    best = n;
+                    least = 0;
+                    for (j = 0; j < n; j++)
+                        if (cursors[j].valid && (best == n || cursors[j].key <= least)) {
+                            if (best == n || cursors[j].key < least || j > best) best = j;
+                            least = cursors[j].key;
+                        }
+                    if (best == n) break;
+                    if (kind == DB_RUN_VERSIONS) {
+                        db_run_cursor_version(&cursors[best], &x);
+                        status = db_run_version(w, least, &x);
+                    } else if (kind == DB_RUN_OWNERS) status = db_run_owner(w, least, cursors[best].words[0]);
+                    else status = db_run_code(w, set, least);
+                    for (j = 0; status == DB_OK && j < n; j++)
+                        if (cursors[j].valid && cursors[j].key == least) status = db_run_cursor_next(&cursors[j]);
+                }
+            }
+        /* The newest state. */
+        for (j = n; status == DB_OK && j-- > from;) {
+            at = db_run_find(db->paged->runs[j], table->name);
+            if (at < 0) continue;
+            status = db_run_read_state(db->paged->runs[j], (size_t)at, &bytes, &size);
+            if (status == DB_OK) status = db_run_state(w, bytes, size);
+            db_free(db, bytes);
+            break;
+        }
+    }
+    db_free(db, cursors);
+    if (status == DB_OK) {
+        const db_run_head_t *newest;
+        newest = db_run_head(db->paged->runs[n - 1]);
+        head = *newest;
+        head.id = id;
+        status = db_run_finish(w, &head);
+        if (status == DB_OK) db_live_run_crash_point(db, 3);
+    }
+    db_run_close_writer(w);
+    if (status == DB_OK) status = publish_run(db, id, from, &merged);
+    if (status != DB_OK) {
+        db_live_run_remove(db, id);
+        return status;
+    }
+    /* The tails read the older runs, then the merged one. */
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        db_tail_t *tail;
+        table = *(db_table_t **)value;
+        if (!run_table(table) || !table->disk->tail) continue;
+        tail = table->disk->tail->rows;
+        db_tail_drop_runs(tail);
+        for (j = 0; status == DB_OK && j < db->paged->run_count; j++) {
+            at = db_run_find(db->paged->runs[j], table->name);
+            if (at >= 0 && db_tail_add_run(tail, db->paged->runs[j], (size_t)at) != DB_OK) {
+                db_tail_fail(tail, DB_NOMEM);
+                status = db->error.code;
+            }
+        }
+    }
+    db->paged->run_merges++;
+    return status;
+}
+
+/* Merges after a flush: four newest runs of like size (the largest at most
+ * four times the smallest) merge into one, again while they can, so runs
+ * grow by fours and an entry is written again once a size; past
+ * paged_run_limit runs, all merge. */
+static db_status_t settle_runs(db_t *db)
+{
+    db_status_t status;
+    unsigned long least, most, size;
+    size_t k, n;
+    status = DB_OK;
+    while (status == DB_OK) {
+        n = db->paged->run_count;
+        if (n > (size_t)db->settings[DB_SETTING_PAGED_RUN_LIMIT]) { status = merge_runs(db, 0); continue; }
+        if (n < 4) break;
+        least = most = db_run_size(db->paged->runs[n - 1]);
+        for (k = n - 4; k < n - 1; k++) {
+            size = db_run_size(db->paged->runs[k]);
+            if (size < least) least = size;
+            if (size > most) most = size;
+        }
+        if (most > 4 * (least ? least : 1)) break;
+        status = merge_runs(db, n - 4);
+    }
+    return status;
+}
+
+/* After a commit (paged_writer.inc): once the tails' changed slots pass
+ * paged_run_rows, they go to a new run; past paged_run_limit runs, the
+ * runs merge. A failure keeps the changes in the tails (the commit stands). */
+db_status_t db_paged_runs_flush(db_t *db, int force)
+{
+    db_run_writer_t *w;
+    db_run_head_t head;
+    db_run_t *run;
+    ds_vec_t state;
+    const void *key;
+    void *value;
+    size_t cursor;
+    unsigned long total, limit, id;
+    db_status_t status;
+    int fd;
+    long at;
+    if (!db->writer || !db->live_index || (!force && !db->settings[DB_SETTING_PAGED_RUNS])) return DB_OK;
+    if (!db_paged_state_of(db)) return db_alloc_error(db);
+    if (db->paged->runs_blocked) return DB_OK;
+    total = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        if (run_table(table) && table->disk->tail) total += db_tail_private_count(table->disk->tail->rows);
+    }
+    limit = (unsigned long)db->settings[DB_SETTING_PAGED_RUN_ROWS];
+    if (!limit) limit = (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS];
+    if (!limit) limit = (unsigned long)(db->config.memory_limit / 4 / 146);
+    if (limit < RUN_ROWS_MIN) limit = RUN_ROWS_MIN;
+    if (!total || (!force && total < limit)) return DB_OK;
+    fd = db_live_run_create(db, &id);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
+    status = db_run_create(db, fd, &w);
+    if (status != DB_OK) { db_live_run_remove(db, id); return status; }
+    ds_vec_init(&state, 1, &db->context);
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        db_tail_t *tail;
+        table = *(db_table_t **)value;
+        if (!run_table(table) || !table->disk->tail) continue;
+        tail = table->disk->tail->rows;
+        if (!db_tail_private_count(tail)) continue;
+        status = db_run_table(w, table->name, db_tail_code_set_count(tail), db_tail_coded(tail));
+        if (status == DB_OK) status = db_tail_export(tail, w);
+        ds_vec_clear(&state);
+        if (status == DB_OK) status = table_state(db, table, &state);
+        if (status == DB_OK) status = db_run_state(w, (const unsigned char *)ds_vec_data(&state), ds_vec_size(&state));
+    }
+    ds_vec_destroy(&state);
+    if (status == DB_OK) {
+        run_head(db, id, &head);
+        status = stream_end(db, &head.end_page, &head.end_offset);
+    }
+    if (status == DB_OK) status = db_run_finish(w, &head);
+    if (status == DB_OK) db_live_run_crash_point(db, 1);
+    db_run_close_writer(w);
+    if (status == DB_OK) status = publish_run(db, id, db->paged->run_count, &run);
+    if (status != DB_OK) {
+        db_live_run_remove(db, id);
+        return status;
+    }
+    /* The tails read the run and let their changes go. */
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        db_tail_t *tail;
+        table = *(db_table_t **)value;
+        if (!run_table(table) || !table->disk->tail) continue;
+        tail = table->disk->tail->rows;
+        at = db_run_find(run, table->name);
+        if (at < 0 || !db_tail_private_count(tail)) continue;
+        if (db_tail_add_run(tail, run, (size_t)at) == DB_OK) db_tail_clear_private(tail);
+    }
+    db->paged->run_flushes++;
+    return settle_runs(db);
+}
+
 static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
 {
     snapshot_stream_t s;
@@ -6292,6 +6917,7 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
             }
             if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18)
                 s.schema_seen = 1;
+            if (!s.index && tag != 2 && tag != 3 && tag != 4) s.unrunnable = 1;
             if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
@@ -6322,6 +6948,8 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
             records--;
         }
         if (s.status == DB_OK && counting) {
+            int based;
+            based = s.index != NULL;
             if (s.index) {
                 if (!s.serial_set) { corrupt(&s); break; }
                 s.status = db_live_index_base(db, s.serial_value, s.entries, s.pages_seen, s.position);
@@ -6329,6 +6957,11 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
                 s.index = NULL;
             } else if (db->live_index) db_live_index_segment(db);
             db->stream_serial = s.serial_set ? s.serial_value : db->stream_serial + 1;
+            /* The runs spare the segments they cover (paged_runs). */
+            if (based && db->read_store) {
+                s.status = adopt_runs(db, &s);
+                if (s.status != DB_OK) break;
+            }
             s.serial_set = 0;
             if ((s.read_tee || image) && db_retention_wants(db, db->stream_serial))
                 db_retention_heal(db, image ? 'P' : 'S', db->stream_serial, image ? NULL : ds_vec_data(&heal),
@@ -6365,6 +6998,9 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
     }
     ds_pager_discard(&s.pager);
     ds_vec_destroy(&heal);
+    /* A run would stand for segments it cannot (paged_runs). */
+    if (s.unrunnable && db->live_index && db_live_paged_writer(db) && db_paged_state_of(db))
+        db->paged->runs_blocked = 1;
     if (!counting && (s.schema_seen || s.hidden_seen)) {
         /* Statements prepared on a replica before the change prepare
          * again; roles and grants are read anew. */

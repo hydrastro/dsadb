@@ -84,4 +84,22 @@ db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsig
 /* Adds the tail's counts to out. */
 void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out);
 
+/* Durable runs below level 1 (runs.c), added oldest first: lookups go
+ * from the newest to the oldest. The tail holds each it is given. A run
+ * without the table's codes gives them up. */
+struct db_run;
+struct db_run_writer;
+db_status_t db_tail_add_run(db_tail_t *t, struct db_run *run, size_t table);
+/* The tail lets go of its runs (a merge replaced them). */
+void db_tail_drop_runs(db_tail_t *t);
+size_t db_tail_run_count(const db_tail_t *t);
+/* Versions in level 0 and level 1: what a flush would write. */
+unsigned long db_tail_private_count(const db_tail_t *t);
+size_t db_tail_code_set_count(const db_tail_t *t);
+/* Levels 0 and 1, moved together onto the pages, written in order into
+ * the run's current table: versions, owners, codes. Then, once the run is
+ * published and added, db_tail_clear_private empties them. */
+db_status_t db_tail_export(db_tail_t *t, struct db_run_writer *w);
+void db_tail_clear_private(db_tail_t *t);
+
 #endif

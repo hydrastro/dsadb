@@ -1525,8 +1525,10 @@ int main(int argc, char **argv)
                     live.changed_slots, live.changed_blocks);
         if (db_live_tail_stats(db, &tail))
             fprintf(stderr, "tail_memory_slots=%lu tail_page_slots=%lu tail_page_keys=%lu tail_moves=%lu "
-                    "tail_pages=%lu tail_codes=%lu tail_codes_dropped=%lu\n", tail.memory_slots, tail.page_slots,
-                    tail.page_keys, tail.moves, tail.pages, tail.codes, tail.codes_dropped);
+                    "tail_pages=%lu tail_codes=%lu tail_codes_dropped=%lu tail_runs=%lu tail_run_slots=%lu "
+                    "run_flushes=%lu run_merges=%lu\n", tail.memory_slots, tail.page_slots,
+                    tail.page_keys, tail.moves, tail.pages, tail.codes, tail.codes_dropped, tail.runs,
+                    tail.run_slots, tail.flushes, tail.merges);
         db_indexed_stats(db, &ix);
         if (ix.index_pages)
             fprintf(stderr, "indexed_data_pages=%lu index_pages=%lu index_height=%lu index_entries=%lu "

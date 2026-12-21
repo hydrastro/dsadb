@@ -319,6 +319,7 @@ def bounded(root):
     with writer(paged, memory_limit=32 << 20) as w, dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
         w.execute("SET paged_tail_rows = 4096")
         w.execute("SET compact_ratio = 0")
+        w.execute("SET paged_runs = off")
         for c in (w, r):
             c.execute("UPDATE t SET a = a + 1 WHERE k % 2 = 0")
             c.execute("DELETE FROM t WHERE k % 9 = 0")

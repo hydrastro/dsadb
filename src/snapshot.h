@@ -20,7 +20,16 @@ db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *ins
 void db_live_next_discard(db_t *db, db_live_next_t *next);
 int db_live_paged_writer(const db_t *db);
 void db_live_crash_point(db_t *db, int point);
+void db_live_run_crash_point(db_t *db, int point);
 int db_store_instance_new(int dir, const char *name, char out[17]);
+const char *db_store_instance_peek(db_t *db);
+/* A paged writer's durable runs (live.c, runs.c). */
+size_t db_live_take_runs(db_t *db, int **fds, unsigned long **ids);
+int db_live_run_create(db_t *db, unsigned long *id);
+int db_live_run_open(db_t *db, unsigned long id);
+void db_live_run_remove(db_t *db, unsigned long id);
+db_status_t db_live_runs_publish(db_t *db, const unsigned long *ids, size_t count);
+void db_live_runs_forget(db_t *db);
 /* The descriptor of the index of the generation a reader opened, taken
  * with its files; -1 when it has none. */
 int db_live_index_descriptor(db_t *db);
@@ -36,6 +45,11 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
 db_status_t db_write_paged_base(db_t *db, db_isnap_t *index);
 db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index);
 db_status_t db_paged_rebase(db_t *db);
+/* After a commit: the tails' changes into a durable run once they pass
+ * paged_run_rows (force: whatever they are, even with paged_runs off). */
+db_status_t db_paged_runs_flush(db_t *db, int force);
+void db_paged_runs_close(db_t *db);
+void db_paged_state_free(db_t *db);
 db_status_t db_live_compact_online(db_t *db);
 db_status_t db_scan_compacted(db_t *db, ds_page_store_t *wal, db_isnap_t *index,
                               unsigned long *serial, unsigned long *pages, unsigned long *used);

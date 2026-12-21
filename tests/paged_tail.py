@@ -111,8 +111,10 @@ def history(root):
                 dsadb.connect(live=str(shadow), memory_limit=256 << 20) as r:
             p.execute("SET paged_secondary = on")
             p.execute("SET paged_tail_rows = 4096")
-            # The tail grows across the epochs: no online compaction.
+            # The tail grows across the epochs, in memory and on private
+            # pages: no online compaction and no durable runs.
             p.execute("SET compact_ratio = 0")
+            p.execute("SET paged_runs = off")
             explicit = epoch % 2 == 1
             if explicit:
                 for c in (p, r):
