@@ -1339,6 +1339,53 @@ typedef struct db_kv_multi_op {
 } db_kv_multi_op_t;
 db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count,
                               db_kv_result_fn result, void *user, size_t *failed);
+/* Maps of other values. The value column may also be a BIGINT, DOUBLE
+ * PRECISION, BOOLEAN, TEXT (or VARCHAR), BYTEA or JSONB column, which
+ * db_kv_value_type names. The calls above that carry values (get, put,
+ * compare-exchange, scan and the two batch calls) need an INTEGER value
+ * column and fail with DB_TYPE on another; the calls below work on every
+ * map, and the key-only calls above on both. found and valid are as in
+ * db_integer_hit_t. INTEGER, BIGINT and BOOLEAN values use integer,
+ * DOUBLE PRECISION uses real, and TEXT, BYTEA and JSONB use data and
+ * size: UTF-8 text, the octets, or the document's JSON text (written to
+ * a map as JSON text). Data a call returns lives until the next call on
+ * the map. */
+typedef struct db_kv_value {
+    int found, valid;
+    long integer;
+    double real;
+    const char *data;
+    size_t size;
+} db_kv_value_t;
+db_type_t db_kv_value_type(const db_kv_t *map);
+db_status_t db_kv_get_values(db_kv_t *map, const long *keys, size_t count, db_kv_value_t *out);
+/* Stores value (SQL NULL when not valid). Positive seconds also set a
+ * deadline on an expiring map; 0 clears it, as db_kv_put does. */
+db_status_t db_kv_put_value(db_kv_t *map, long key, const db_kv_value_t *value, long seconds);
+/* As db_kv_compare_exchange: values compare as SQL's = does for the
+ * column's type and collation. */
+db_status_t db_kv_compare_exchange_value(db_kv_t *map, long key, const db_kv_value_t *expected,
+                                         const db_kv_value_t *desired, int *exchanged);
+typedef struct db_kv_entry {
+    long key;
+    db_kv_value_t value;
+} db_kv_entry_t;
+/* As db_kv_scan. */
+db_status_t db_kv_scan_values(db_kv_t *map, long low, long high, int reverse,
+                              db_kv_entry_t *out, size_t capacity, size_t *count);
+/* As db_kv_apply_multi, each operation naming its map: seconds for
+ * PUT_TTL and EXPIRE, expected for CHECK and COMPARE_EXCHANGE, desired
+ * for PUT, PUT_TTL and COMPARE_EXCHANGE. The callback's value lives
+ * until the callback returns. */
+typedef struct db_kv_value_op {
+    db_kv_t *map;
+    db_kv_action_t action;
+    long key, seconds;
+    db_kv_value_t expected, desired;
+} db_kv_value_op_t;
+typedef db_status_t (*db_kv_value_fn)(void *user, size_t index, const db_kv_value_t *value, int changed);
+db_status_t db_kv_apply_values(db_t *db, const db_kv_value_op_t *ops, size_t count,
+                               db_kv_value_fn result, void *user, size_t *failed);
 size_t db_changes(const db_stmt_t *stmt);
 /* reset also releases a read cursor and clears cancellation, keeping binds. */
 void db_reset(db_stmt_t *stmt);

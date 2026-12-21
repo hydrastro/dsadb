@@ -217,6 +217,158 @@ static void multi_batch(db_t *db)
     db_kv_close(b);
 }
 
+static db_kv_value_t text_value(const char *text)
+{
+    db_kv_value_t v;
+    memset(&v, 0, sizeof(v));
+    v.found = v.valid = 1;
+    v.data = text;
+    v.size = strlen(text);
+    return v;
+}
+
+static int text_is(const db_kv_value_t *v, const char *text)
+{
+    return v->found && v->valid && v->size == strlen(text) && !memcmp(v->data, text, v->size) &&
+           v->data[v->size] == '\0';
+}
+
+typedef struct seen {
+    size_t calls;
+    char last[32];
+} seen_t;
+
+static db_status_t seen_value(void *user, size_t i, const db_kv_value_t *value, int changed)
+{
+    seen_t *seen;
+    seen = (seen_t *)user;
+    seen->calls++;
+    if (i == 1) {
+        CHECK(text_is(value, "two") && !changed);
+        strcpy(seen->last, value->data);
+    }
+    if (i == 2) CHECK(changed);
+    return DB_OK;
+}
+
+/* Maps of TEXT, BYTEA, DOUBLE PRECISION, BIGINT and JSONB values. */
+static void typed(db_t *db)
+{
+    db_kv_t *text, *bytes, *real, *big, *json, *integer;
+    db_kv_value_t got[4], v, want, none;
+    db_kv_entry_t entries[4];
+    db_kv_value_op_t ops[4];
+    db_integer_hit_t hit;
+    seen_t seen;
+    long keys[4] = {1, 2, 1, 3};
+    size_t n, failed;
+    int changed;
+    exec_sql(db, "CREATE TABLE tt(k INT PRIMARY KEY, v VARCHAR(8))");
+    exec_sql(db, "CREATE TABLE tb(k INT PRIMARY KEY, v BYTEA)");
+    exec_sql(db, "CREATE TABLE td(k INT PRIMARY KEY, v DOUBLE PRECISION)");
+    exec_sql(db, "CREATE TABLE tg(k INT PRIMARY KEY, v BIGINT)");
+    exec_sql(db, "CREATE TABLE tj(k INT PRIMARY KEY, v JSONB, e TIMESTAMP(6))");
+    exec_sql(db, "CREATE TABLE ti(k INT PRIMARY KEY, v INT)");
+    exec_sql(db, "CREATE TABLE tx(k INT PRIMARY KEY, v DATE)");
+    CHECK(db_kv_open(db, "tx", "k", "v", &text) == DB_TYPE && !text);
+    CHECK(db_kv_open(db, "tt", "k", "v", &text) == DB_OK && db_kv_value_type(text) == DB_TEXT);
+    CHECK(db_kv_open(db, "tb", "k", "v", &bytes) == DB_OK && db_kv_value_type(bytes) == DB_BINARY);
+    CHECK(db_kv_open(db, "td", "k", "v", &real) == DB_OK && db_kv_value_type(real) == DB_DOUBLE);
+    CHECK(db_kv_open(db, "tg", "k", "v", &big) == DB_OK && db_kv_value_type(big) == DB_BIGINT);
+    CHECK(db_kv_open_expiring(db, "tj", "k", "v", "e", &json) == DB_OK && db_kv_value_type(json) == DB_JSONB);
+    CHECK(db_kv_open(db, "ti", "k", "v", &integer) == DB_OK && db_kv_value_type(integer) == DB_INTEGER);
+    CHECK(db_kv_value_type(NULL) == DB_NULL);
+    /* The INTEGER calls refuse other values; the key-only ones work. */
+    CHECK(db_kv_get(text, 1, &hit) == DB_TYPE);
+    CHECK(db_kv_put(text, 1, NULL) == DB_TYPE);
+    CHECK(db_kv_scan(text, 0, 9, 0, NULL, 0, &n) == DB_TYPE);
+    /* TEXT: copies that outlive the probe, repeated keys, NULL. */
+    v = text_value("one");
+    CHECK(db_kv_put_value(text, 1, &v, 0) == DB_OK);
+    v = text_value("two");
+    CHECK(db_kv_put_value(text, 2, &v, 0) == DB_OK);
+    v = text_value("too long!");
+    CHECK(db_kv_put_value(text, 2, &v, 0) == DB_CONSTRAINT);
+    v = text_value("x");
+    CHECK(db_kv_put_value(text, 2, &v, 5) == DB_STATE);
+    v.found = 0;
+    CHECK(db_kv_put_value(text, 2, &v, 0) == DB_RANGE);
+    CHECK(db_kv_get_values(text, keys, 4, got) == DB_OK);
+    CHECK(text_is(&got[0], "one") && text_is(&got[1], "two") && text_is(&got[2], "one") && !got[3].found);
+    CHECK(db_kv_scan_values(text, 0, 9, 1, entries, 4, &n) == DB_OK && n == 2);
+    CHECK(entries[0].key == 2 && text_is(&entries[0].value, "two") && text_is(&entries[1].value, "one"));
+    memset(&none, 0, sizeof(none));
+    want = text_value("one");
+    v = text_value("uno");
+    CHECK(db_kv_compare_exchange_value(text, 1, &want, &v, &changed) == DB_OK && changed);
+    CHECK(db_kv_compare_exchange_value(text, 1, &want, &v, &changed) == DB_OK && !changed);
+    CHECK(db_kv_compare_exchange_value(text, 1, &none, &none, &changed) == DB_RANGE && !changed);
+    want = text_value("uno");
+    v.valid = 0;
+    CHECK(db_kv_compare_exchange_value(text, 1, &want, &v, &changed) == DB_OK && changed);
+    CHECK(db_kv_get_values(text, keys, 1, got) == DB_OK && got[0].found && !got[0].valid);
+    /* Batches name their maps and may mix INTEGER and other values. */
+    memset(ops, 0, sizeof(ops));
+    ops[0].map = integer; ops[0].action = DB_KV_PUT; ops[0].key = 5;
+    ops[0].desired.found = ops[0].desired.valid = 1; ops[0].desired.integer = 50;
+    ops[1].map = text; ops[1].action = DB_KV_GET; ops[1].key = 2;
+    ops[2].map = text; ops[2].action = DB_KV_COMPARE_EXCHANGE; ops[2].key = 3;
+    ops[2].desired = text_value("three");
+    ops[3].map = text; ops[3].action = DB_KV_CHECK; ops[3].key = 2; ops[3].expected = text_value("two");
+    memset(&seen, 0, sizeof(seen));
+    CHECK(db_kv_apply_values(db, ops, 4, seen_value, &seen, &failed) == DB_OK && failed == 4);
+    CHECK(seen.calls == 4 && !strcmp(seen.last, "two"));
+    CHECK(db_kv_get(integer, 5, &hit) == DB_OK && hit.found && hit.value == 50);
+    ops[3].expected = text_value("deux");
+    ops[0].desired.integer = 51;
+    CHECK(db_kv_apply_values(db, ops, 4, NULL, NULL, &failed) == DB_CONSTRAINT && failed == 3);
+    CHECK(db_kv_get(integer, 5, &hit) == DB_OK && hit.value == 50);
+    CHECK(db_kv_get_values(text, keys + 3, 1, got) == DB_OK && text_is(&got[0], "three"));
+    /* BYTEA keeps NUL bytes; DOUBLE PRECISION and BIGINT are exact. */
+    memset(&v, 0, sizeof(v));
+    v.found = v.valid = 1;
+    v.data = "a\0b";
+    v.size = 3;
+    CHECK(db_kv_put_value(bytes, 1, &v, 0) == DB_OK);
+    CHECK(db_kv_get_values(bytes, keys, 1, got) == DB_OK && got[0].size == 3 && !memcmp(got[0].data, "a\0b", 3));
+    v.data = NULL;
+    CHECK(db_kv_put_value(bytes, 1, &v, 0) == DB_RANGE);
+    memset(&v, 0, sizeof(v));
+    v.found = v.valid = 1;
+    v.real = 0.1;
+    CHECK(db_kv_put_value(real, 1, &v, 0) == DB_OK);
+    CHECK(db_kv_scan_values(real, 1, 1, 0, entries, 1, &n) == DB_OK && n == 1 && entries[0].value.real == 0.1);
+    CHECK(db_kv_get_values(real, keys, 1, got) == DB_OK && got[0].real == 0.1);
+    v.real = 0.0;
+    want = got[0];
+    CHECK(db_kv_compare_exchange_value(real, 1, &want, &v, &changed) == DB_OK && changed);
+    v.integer = LONG_MIN;
+    CHECK(db_kv_put_value(big, 1, &v, 0) == DB_OK);
+    v.integer = LONG_MAX;
+    CHECK(db_kv_put_value(big, 2, &v, 0) == DB_OK);
+    CHECK(db_kv_get_values(big, keys, 2, got) == DB_OK && got[0].integer == LONG_MIN && got[1].integer == LONG_MAX);
+    CHECK(db_kv_scan_values(big, 0, 9, 0, entries, 4, &n) == DB_OK && n == 2 && entries[1].value.integer == LONG_MAX);
+    /* JSONB: JSON text in, the document's text out, with a deadline. */
+    CHECK(db_set_clock(db, "2040-01-01 00:00:00") == DB_OK);
+    v = text_value("{\"b\": [1, 2], \"a\": null}");
+    CHECK(db_kv_put_value(json, 1, &v, 10) == DB_OK);
+    CHECK(db_kv_ttl(json, 1, &hit) == DB_OK && hit.found && hit.valid && hit.value == 10);
+    CHECK(db_kv_get_values(json, keys, 1, got) == DB_OK && text_is(&got[0], "{\"a\": null, \"b\": [1, 2]}"));
+    want = text_value("{\"a\":null,\"b\":[1,2]}");
+    v = text_value("[true]");
+    CHECK(db_kv_compare_exchange_value(json, 1, &want, &v, &changed) == DB_OK && changed);
+    CHECK(db_kv_ttl(json, 1, &hit) == DB_OK && hit.found && !hit.valid);
+    v = text_value("{bad");
+    CHECK(db_kv_put_value(json, 2, &v, 0) == DB_TYPE);
+    CHECK(db_kv_delete(json, 1, &changed) == DB_OK && changed);
+    db_kv_close(text);
+    db_kv_close(bytes);
+    db_kv_close(real);
+    db_kv_close(big);
+    db_kv_close(json);
+    db_kv_close(integer);
+}
+
 int main(void)
 {
     db_t *db;
@@ -230,6 +382,7 @@ int main(void)
     CHECK(db_open(NULL, &db) == DB_OK);
     expiry(db);
     multi_batch(db);
+    typed(db);
     exec_sql(db, "CREATE TABLE t(v INT CHECK(v>=0),k INT PRIMARY KEY)");
     CHECK(db_kv_open(db, "t", "v", "k", &map) == DB_TYPE && map == NULL);
     CHECK(db_kv_open(db, "t", "k", "v", &map) == DB_OK);

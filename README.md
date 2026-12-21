@@ -182,7 +182,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [Compatibility](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
 | [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
 | [Paged writes](docs/paged-writer.md) | small transactional writes to large indexed stores, savepoints and recovery |
-| [Integer maps](docs/integer-maps.md) | C and Python key-value access, ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) over SQL tables |
+| [Integer maps](docs/integer-maps.md) | C and Python key-value access to integer, text, binary, JSON and numeric values: ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) over SQL tables |
 | [Live views](docs/live-views.md) | concurrent paged readers, a single paged writer, checkpoint pressure and WAL limits |
 | [Live indexes](docs/live-index.md) | indexed vacuum, offline rebuild, WAL replay and bulk lookups |
 | [Paged secondary keys](docs/paged-secondary.md) | experimental integer equality, ranges and IN lists, sparse edits, paged UNIQUE checks and benchmark |

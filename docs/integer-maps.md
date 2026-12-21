@@ -1,7 +1,9 @@
 # Integer key-value access
 
 An integer map uses an ordinary SQL table with two columns or three for expiry. The key is its
-INTEGER primary key. The value is an INTEGER and can be nullable.
+INTEGER primary key. The value is nullable, and can be an INTEGER or one of the
+[other value types](#other-value-types): BIGINT, DOUBLE PRECISION, BOOLEAN,
+TEXT or VARCHAR, BYTEA and JSONB.
 SQL and map calls see each other's changes, share transactions and
 savepoints, and recover from the same WAL. There is no separate map file.
 
@@ -75,6 +77,55 @@ both flags clear. Use disjoint input and output arrays for bulk reads.
 to store an integer. `db_kv_delete(map, key, &deleted)` and
 `db_kv_compare_exchange` report the match separately from the status.
 
+## Other value types
+
+A map's value column can also be BIGINT, DOUBLE PRECISION, BOOLEAN, TEXT
+(or VARCHAR), BYTEA or JSONB. Every call works the same way on it, and
+Python takes and returns the values as `execute` does: int, float, bool,
+str, bytes, and a JSONB document as its JSON text. A JSONB map takes JSON
+text or any value `json.dumps` writes. A Python str is read as JSON text,
+so the string `"x"` is written `'"x"'`.
+
+```python
+with dsadb.connect() as db:
+    db.execute("CREATE TABLE sessions(id INT PRIMARY KEY, doc JSONB, until TIMESTAMP(6))")
+    sessions = db.kv("sessions", "id", "doc", "until")
+    sessions.put(7, {"user": "ada", "roles": ["admin"]}, ttl=3600)
+    assert sessions.get(7) == '{"user": "ada", "roles": ["admin"]}'
+    assert sessions.compare_exchange(7, '{"roles": ["admin"], "user": "ada"}', {"user": "ada"})
+    db.execute("CREATE TABLE names(id INT PRIMARY KEY, name VARCHAR(20))")
+    names = db.kv("names", "id", "name")
+    names.apply([("put", 1, "Ada"), ("check", 1, "Ada"), ("put", 2, None)])
+    assert names.scan() == [(1, "Ada"), (2, None)]
+```
+
+- Compare-exchange and a batch's `check` compare as SQL's `=` does for
+  the column: JSONB documents as documents (key order and spacing aside),
+  TEXT under the column's collation, -0.0 and 0.0 as equal.
+- Values get the column's own checks: a VARCHAR's length, a CHECK
+  constraint, JSON syntax.
+- A value of the wrong Python type raises TypeError before anything runs.
+
+In C, `db_kv_value_type(map)` names the column's type, and these calls
+work on every map, INTEGER ones included:
+
+| Call | Does |
+| --- | --- |
+| `db_kv_get_values(map, keys, count, out)` | `db_kv_value_t` per key: `found`, `valid`, then `integer`, `real` or `data` and `size` |
+| `db_kv_put_value(map, key, &value, seconds)` | Positive seconds also set a deadline, 0 clears it |
+| `db_kv_compare_exchange_value(map, key, &expected, &desired, &exchanged)` | As `db_kv_compare_exchange` |
+| `db_kv_scan_values(map, low, high, reverse, entries, capacity, &count)` | `db_kv_entry_t` pairs of key and value |
+| `db_kv_apply_values(db, ops, count, callback, user, &failed)` | Atomic batches whose operations each name their map |
+
+INTEGER, BIGINT and BOOLEAN values use `integer`, DOUBLE PRECISION uses
+`real`, and TEXT, BYTEA and JSONB use `data` and `size`. Text a call
+returns is NUL-terminated and stays valid until the next call on the
+same map. The calls that carry a `long` value (`db_kv_get`, `db_kv_put`,
+`db_kv_compare_exchange`, `db_kv_scan`, `db_kv_apply` and
+`db_kv_apply_multi`) need an INTEGER column and return `DB_TYPE` on
+another. The key-only calls (delete, expiry, sweeps and range deletes)
+work on all of them.
+
 ## Key expiry
 
 Use a nullable `TIMESTAMP(6)` column for the absolute UTC deadline. A NULL
@@ -119,15 +170,19 @@ with dsadb.connect() as db:
   order, breaking ties by key. It returns the number removed. The sweep
   uses the normal SQL planner to find candidates and a guarded delete
   per key in one transaction or nested savepoint. Limit bounds the number
-  of deletes. Finding them can scan the whole table. Schedule this from
-  a writer to reclaim rows. There is no background thread.
+  of deletes. Schedule this from a writer to reclaim rows. There is no
+  background thread.
+- An index on the deadline column (`CREATE INDEX ON cache(expires)`)
+  makes a sweep walk the expired rows in deadline order and stop after
+  `limit` of them; EXPLAIN shows `RANGE IN ORDER USING INDEX`. Without
+  one, a sweep scans and sorts the matching rows. The paged writer does
+  not keep a TIMESTAMP index yet, so this is for resident tables.
 - `sweep_range(low, high, limit=100)` does the same work in an inclusive
   signed 32-bit key band. For example, `cache.sweep_range(1, 1000, limit=64)`
   lets a maintenance job reclaim keys from one band at a time. Deadline
   order and key tie-breaking apply within that band, not across bands.
   Reversed bounds or a zero limit remove nothing. The planner can restrict
-  candidate reads by a primary-key access path; there is still no deadline
-  index, and a sweep can scan and sort the matching interval. The engine
+  candidate reads by a primary-key access path. The engine
   keeps only a key per selected candidate before applying guarded deletes.
   Transaction journals and sorter memory still depend on the workload.
   The selection and every delete share one sampled cutoff.
@@ -377,8 +432,8 @@ the input while the batch is running.
 - Use the embedded owner session and unqualified, exact ASCII identifiers
   of up to 63 bytes. Each name starts with a letter or underscore and
   may also contain digits after its first character.
-- Use ordinary tables with two INTEGER columns and an optional deadline,
-  no additional UNIQUE
+- Use ordinary tables with an INTEGER key, a value column of one of the
+  types above and an optional deadline, no additional UNIQUE
   constraints, identities, generated columns, triggers or row security.
   Key and value columns can appear in either order. The map rejects
   databases with row security metadata. Reopen after schema changes.

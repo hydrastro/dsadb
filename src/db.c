@@ -11030,18 +11030,11 @@ db_status_t db_lookup_integers(db_stmt_t *s, const long *keys, size_t count,
     return db_lookup_visible(s, keys, count, out, NULL);
 }
 
-db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
-                              db_integer_hit_t *out, const db_kv_visibility_t *visibility)
+/* Checks and binds the keys of a batch of point probes. */
+static db_status_t point_start(db_stmt_t *s, const long *keys, size_t count)
 {
-    size_t i, slot;
-    db_value_t key;
-    const db_value_t *cell;
+    size_t i;
     db_status_t status;
-    if (!s || (count && (!keys || !out))) return DB_ERROR;
-    db_clear_error(s->db);
-    if (!s->integer_point_api)
-        return db_fail(s->db, DB_TYPE, 0, "expected a parameterized single-column INTEGER key lookup");
-    if (count == 0) return DB_OK;
     if (s->state == ST_RUNNING)
         return db_fail(s->db, DB_BUSY, 0, "reset the cursor before binding");
     status = db_check_usable(s->db);
@@ -11065,45 +11058,107 @@ db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
         db_disk_close(s);
         memset(&s->page_stats, 0, sizeof(s->page_stats));
     }
-    db_value_clear(&key);
-    key.type = DB_INTEGER;
-    for (i = 0; i < count; i++) {
-        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
-        if (i && keys[i] == keys[i-1]) { out[i] = out[i-1]; continue; }
-        out[i].found = out[i].valid = 0;
-        out[i].value = 0;
-        if ((s->offset_parameter ? (size_t)keys[i] : s->offset) ||
-            !(s->limit_parameter ? (size_t)keys[i] : s->limit)) continue;
-        if (s->table->disk) {
-            status = db_disk_integer_hit(s, keys[i], out + i, visibility, count);
-            if (status != DB_OK) break;
-            continue;
-        }
-        key.u.basic.integer = keys[i];
-        slot = resident_point_slot(s, &key);
-        if (s->db->ssi) {
-            if (s->lookup_row_id) db_ssi_read_table(s->db, s->table);
-            else db_ssi_read_primary(s->db, s->table, &key);
-        }
-        if (slot == DB_NONE) continue;
-        cell = db_row_get(s->db, s->table, db_slot(s->table, slot));
-        if (s->db->row_fault != DB_OK) { status = db_row_fault_check(s->db); break; }
-        if (!cell) continue;
-        db_row_mark(s->table, slot);
-        if (visibility && !db_kv_visible_row(cell, visibility)) continue;
-        cell += s->point_columns[0];
-        out[i].found = 1;
-        if (cell->type != DB_NULL) {
-            out[i].valid = 1;
-            out[i].value = cell->u.basic.integer;
-        }
-    }
+    return DB_OK;
+}
+
+static db_status_t point_end(db_stmt_t *s, db_status_t status)
+{
     if (s->table->disk) db_disk_close(s);
     if (status != DB_OK) { s->state = ST_FAILED; return status; }
     s->batch.row_count = 0;
     s->cancelled = 0;
     s->state = ST_DONE;
     return DB_OK;
+}
+
+/* One probe: the projected cell of the key's visible row, or NULL. A
+ * paged cell lives until the next probe. */
+static db_status_t point_cell(db_stmt_t *s, long key, const db_kv_visibility_t *visibility,
+                              size_t count, const db_value_t **out)
+{
+    size_t slot;
+    db_value_t value;
+    const db_value_t *cell;
+    *out = NULL;
+    if ((s->offset_parameter ? (size_t)key : s->offset) ||
+        !(s->limit_parameter ? (size_t)key : s->limit)) return DB_OK;
+    if (s->table->disk) return db_disk_point_cell(s, key, visibility, count, out);
+    db_value_clear(&value);
+    value.type = DB_INTEGER;
+    value.u.basic.integer = key;
+    slot = resident_point_slot(s, &value);
+    if (s->db->ssi) {
+        if (s->lookup_row_id) db_ssi_read_table(s->db, s->table);
+        else db_ssi_read_primary(s->db, s->table, &value);
+    }
+    if (slot == DB_NONE) return DB_OK;
+    cell = db_row_get(s->db, s->table, db_slot(s->table, slot));
+    if (s->db->row_fault != DB_OK) return db_row_fault_check(s->db);
+    if (!cell) return DB_OK;
+    db_row_mark(s->table, slot);
+    if (visibility && !db_kv_visible_row(cell, visibility)) return DB_OK;
+    *out = cell + s->point_columns[0];
+    return DB_OK;
+}
+
+db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
+                              db_integer_hit_t *out, const db_kv_visibility_t *visibility)
+{
+    size_t i;
+    const db_value_t *cell;
+    db_status_t status;
+    if (!s || (count && (!keys || !out))) return DB_ERROR;
+    db_clear_error(s->db);
+    if (s->integer_point_api != 1)
+        return db_fail(s->db, DB_TYPE, 0, "expected a parameterized single-column INTEGER key lookup");
+    if (count == 0) return DB_OK;
+    status = point_start(s, keys, count);
+    if (status != DB_OK) return status;
+    for (i = 0; i < count; i++) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        if (i && keys[i] == keys[i-1]) { out[i] = out[i-1]; continue; }
+        out[i].found = out[i].valid = 0;
+        out[i].value = 0;
+        status = point_cell(s, keys[i], visibility, count, &cell);
+        if (status != DB_OK) break;
+        if (!cell) continue;
+        out[i].found = 1;
+        if (cell->type != DB_NULL) {
+            out[i].valid = 1;
+            out[i].value = cell->u.basic.integer;
+        }
+    }
+    return point_end(s, status);
+}
+
+/* The same probes for a value column of any type: sink sees each key's
+ * cell (NULL when absent) before the next probe, or repeat for a key
+ * equal to the one before it. */
+db_status_t db_lookup_cells(db_stmt_t *s, const long *keys, size_t count,
+                            const db_kv_visibility_t *visibility, db_point_sink_t sink, void *arg)
+{
+    size_t i;
+    const db_value_t *cell;
+    db_status_t status;
+    if (!s || !sink || (count && !keys)) return DB_ERROR;
+    db_clear_error(s->db);
+    if (!s->integer_point_api)
+        return db_fail(s->db, DB_TYPE, 0, "expected a parameterized single-column INTEGER key lookup");
+    if (count == 0) return DB_OK;
+    status = point_start(s, keys, count);
+    if (status != DB_OK) return status;
+    for (i = 0; i < count; i++) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        if (i && keys[i] == keys[i-1]) {
+            status = sink(arg, i, NULL, 1);
+            if (status != DB_OK) break;
+            continue;
+        }
+        status = point_cell(s, keys[i], visibility, count, &cell);
+        if (status == DB_OK) status = sink(arg, i, cell, 0);
+        if (status != DB_OK) break;
+    }
+    return point_end(s, status);
 }
 
 db_status_t db_lookup_integer(db_stmt_t *s, long key, long *value, int *valid)

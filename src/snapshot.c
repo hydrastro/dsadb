@@ -3003,14 +3003,15 @@ static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_v
 
 /* One pager for the caller's entire array. A miss does not decode a row
  * or allocate a cursor. The caller closes the cursor on every exit. */
-db_status_t db_disk_integer_hit(db_stmt_t *s, long key, db_integer_hit_t *out,
-                                const db_kv_visibility_t *visibility, size_t count)
+db_status_t db_disk_point_cell(db_stmt_t *s, long key, const db_kv_visibility_t *visibility,
+                               size_t count, const db_value_t **out)
 {
     db_disk_scan_t *scan;
     db_status_t status;
-    const db_value_t *row, *cell;
+    const db_value_t *row;
     unsigned long encoded, v[6];
     int primary;
+    *out = NULL;
     primary = !s->lookup_row_id;
     if (!primary && (key <= 0 || (unsigned long)key > s->table->last_id)) return DB_OK;
     encoded = primary ? ((unsigned long)key & U32_MAX_VALUE) ^ KEY_SIGN : (unsigned long)key;
@@ -3036,12 +3037,7 @@ db_status_t db_disk_integer_hit(db_stmt_t *s, long key, db_integer_hit_t *out,
     status = read_indexed_point(s, scan, &row);
     if (status != DB_ROW) return status;
     if (visibility && !db_kv_visible_row(row, visibility)) return DB_OK;
-    cell = row + ((db_projection_t *)ds_vec_at(&s->projections, 0))->expr->index;
-    out->found = 1;
-    if (cell->type != DB_NULL) {
-        out->valid = 1;
-        out->value = cell->u.basic.integer;
-    }
+    *out = row + ((db_projection_t *)ds_vec_at(&s->projections, 0))->expr->index;
     return DB_OK;
 }
 

@@ -3,6 +3,7 @@
  * constraint checks, transaction undo and durable commit. */
 #include "internal.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 
@@ -54,6 +55,20 @@ db_status_t db_kv_sweep_page(db_kv_t *map, long low, long high, const long *afte
 db_status_t db_kv_sweep_range(db_kv_t *map, long low, long high, size_t limit, size_t *deleted)
 { (void)map; (void)low; (void)high; (void)limit; (void)deleted; return DB_UNSUPPORTED; }
 db_status_t db_kv_ttl(db_kv_t *map, long key, db_integer_hit_t *out) { (void)map; (void)key; (void)out; return DB_UNSUPPORTED; }
+db_type_t db_kv_value_type(const db_kv_t *map) { (void)map; return DB_NULL; }
+db_status_t db_kv_get_values(db_kv_t *map, const long *keys, size_t count, db_kv_value_t *out)
+{ (void)map; (void)keys; (void)count; (void)out; return DB_UNSUPPORTED; }
+db_status_t db_kv_put_value(db_kv_t *map, long key, const db_kv_value_t *value, long seconds)
+{ (void)map; (void)key; (void)value; (void)seconds; return DB_UNSUPPORTED; }
+db_status_t db_kv_compare_exchange_value(db_kv_t *map, long key, const db_kv_value_t *expected,
+                                         const db_kv_value_t *desired, int *exchanged)
+{ (void)map; (void)key; (void)expected; (void)desired; (void)exchanged; return DB_UNSUPPORTED; }
+db_status_t db_kv_scan_values(db_kv_t *map, long low, long high, int reverse, db_kv_entry_t *out,
+                              size_t capacity, size_t *count)
+{ (void)map; (void)low; (void)high; (void)reverse; (void)out; (void)capacity; (void)count; return DB_UNSUPPORTED; }
+db_status_t db_kv_apply_values(db_t *db, const db_kv_value_op_t *ops, size_t count, db_kv_value_fn result,
+                               void *user, size_t *failed)
+{ (void)ops; (void)count; (void)result; (void)user; (void)failed; return omitted(db); }
 int db_kv_visible_row(const db_value_t *row, const db_kv_visibility_t *visibility) { (void)row; (void)visibility; return 1; }
 
 #else
@@ -62,7 +77,7 @@ enum kv_plan {
     KV_READ, KV_PUT, KV_ADD, KV_UPDATE, KV_UPDATE_NULL, KV_DELETE,
     KV_REMOVE, KV_REMOVE_NULL, KV_BEGIN, KV_COMMIT, KV_ROLLBACK,
     KV_SAVEPOINT, KV_RELEASE, KV_REWIND, KV_FORWARD, KV_REVERSE, KV_ERASE,
-    KV_SETEX, KV_EXPIRE, KV_PERSIST, KV_DUE, KV_DUE_RANGE, KV_DUE_PAGE, KV_PURGE, KV_COUNT
+    KV_SETEX, KV_EXPIRE, KV_PERSIST, KV_DUE, KV_DUE_RANGE, KV_DUE_PAGE, KV_PURGE, KV_MATCH, KV_COUNT
 };
 
 struct db_kv {
@@ -74,6 +89,9 @@ struct db_kv {
     size_t expiry_column;
     db_temporal_t utc;
     int frozen;
+    db_type_t type;     /* the value column's */
+    char *bytes;        /* the text and octets the last call returned */
+    size_t used, room;
 };
 
 static int identifier(const char *p)
@@ -160,7 +178,143 @@ void db_kv_close(db_kv_t *m)
     int i;
     if (!m) return;
     for (i = 0; i < KV_COUNT; i++) if (m->plans[i]) db_finalize(m->plans[i]);
+    db_free(m->db, m->bytes);
     db_free(m->db, m);
+}
+
+/* A map's values: an INTEGER column, or one of the types below. */
+static int kv_value_column(db_type_t type)
+{
+    return type == DB_INTEGER || type == DB_BIGINT || type == DB_DOUBLE || type == DB_BOOLEAN ||
+           type == DB_TEXT || type == DB_BINARY || type == DB_JSONB;
+}
+
+db_type_t db_kv_value_type(const db_kv_t *m)
+{
+    return m ? m->type : DB_NULL;
+}
+
+/* The calls that carry long values need INTEGER values. */
+static db_status_t kv_integer_values(db_kv_t *m)
+{
+    if (!m) return DB_ERROR;
+    if (m->type == DB_INTEGER) return DB_OK;
+    db_clear_error(m->db);
+    return db_fail(m->db, DB_TYPE, 0, "the map's values are not INTEGERs: use the value calls");
+}
+
+/* Room for n more bytes in what the call returns: their offset. The
+ * buffer moves as it grows, so values keep offsets until kv_place. */
+static db_status_t kv_reserve(db_kv_t *m, size_t n, size_t *at)
+{
+    char *grown;
+    size_t room;
+    if (n > m->room - m->used) {
+        room = m->room ? m->room : 256;
+        while (room - m->used < n) {
+            if (room > ((size_t)-1) / 4) return db_alloc_error(m->db);
+            room *= 2;
+        }
+        grown = (char *)db_calloc(m->db, 1, room);
+        if (!grown) return db_alloc_error(m->db);
+        if (m->used) memcpy(grown, m->bytes, m->used);
+        db_free(m->db, m->bytes);
+        m->bytes = grown;
+        m->room = room;
+    }
+    *at = m->used;
+    m->used += n;
+    return DB_OK;
+}
+
+static int kv_bytes(db_type_t type)
+{
+    return type == DB_TEXT || type == DB_BINARY || type == DB_JSONB;
+}
+
+/* A copy of data in the buffer, NUL-terminated; its offset in integer. */
+static db_status_t kv_copy(db_kv_t *m, const char *data, size_t size, db_kv_value_t *out)
+{
+    size_t at;
+    db_status_t status;
+    status = kv_reserve(m, size + 1, &at);
+    if (status != DB_OK) return status;
+    if (size) memcpy(m->bytes + at, data, size);
+    m->bytes[at + size] = '\0';
+    out->integer = (long)at;
+    out->size = size;
+    return DB_OK;
+}
+
+/* A JSONB document as its JSON text. */
+static db_status_t kv_json(db_kv_t *m, const db_text_t *document, db_kv_value_t *out)
+{
+    size_t at, size;
+    db_status_t status;
+    size = db_jsonb_view_text(document, NULL, 0);
+    status = kv_reserve(m, size + 1, &at);
+    if (status != DB_OK) return status;
+    (void)db_jsonb_view_text(document, m->bytes + at, size);
+    m->bytes[at + size] = '\0';
+    out->integer = (long)at;
+    out->size = size;
+    return DB_OK;
+}
+
+/* Turns the offsets of returned bytes into pointers. */
+static void kv_place(db_kv_t *m, db_kv_value_t *v)
+{
+    if (!v->found || !v->valid || !kv_bytes(m->type)) return;
+    v->data = m->bytes + v->integer;
+    v->integer = 0;
+}
+
+/* A stored cell as a value; text is copied (a paged cell dies with the
+ * next probe). */
+static db_status_t kv_cell_value(db_kv_t *m, const db_value_t *cell, db_kv_value_t *out)
+{
+    char digits[64];
+    memset(out, 0, sizeof(*out));
+    out->found = 1;
+    if (cell->type == DB_NULL) return DB_OK;
+    out->valid = 1;
+    switch (cell->type) {
+    case DB_INTEGER: case DB_BOOLEAN:
+        out->integer = cell->u.basic.integer;
+        return DB_OK;
+    case DB_BIGINT:
+        digits[db_format_number(cell, digits)] = '\0';
+        out->integer = strtol(digits, NULL, 10);
+        return DB_OK;
+    case DB_DOUBLE:
+        out->real = cell->u.real;
+        return DB_OK;
+    case DB_JSONB:
+        return kv_json(m, &cell->u.basic.text, out);
+    default:
+        return kv_copy(m, cell->u.basic.text.data, cell->u.basic.text.size, out);
+    }
+}
+
+/* Binds a value to parameter i: SQL NULL when it is not valid. */
+static db_status_t kv_bind_value(db_kv_t *m, db_stmt_t *s, size_t i, const db_kv_value_t *v)
+{
+    char digits[32];
+    const char *data;
+    if (!v || !v->valid) return db_bind_null(s, i);
+    data = v->data ? v->data : "";
+    if (!v->data && v->size) return db_fail(m->db, DB_RANGE, 0, "a value's data is missing");
+    switch (m->type) {
+    case DB_INTEGER: return db_bind_integer(s, i, v->integer);
+    case DB_BIGINT:
+        sprintf(digits, "%ld", v->integer);
+        return db_bind_bigint(s, i, digits);
+    case DB_BOOLEAN: return db_bind_boolean(s, i, v->integer != 0);
+    case DB_DOUBLE: return db_bind_double(s, i, v->real);
+    case DB_BINARY: return db_bind_blob(s, i, data, v->size);
+    case DB_JSONB: return db_bind_untyped(s, i, data, v->size);
+    default: return db_bind_text(s, i, data, v->size);
+    }
 }
 
 static db_status_t kv_open(db_t *db, const char *table, const char *key,
@@ -199,7 +353,7 @@ static db_status_t kv_open(db_t *db, const char *table, const char *key,
     for (i = 0; i < width; i++) {
         if (i == t->primary) continue;
         if (!strcmp(cols[i].name, value)) {
-            if (cols[i].type != DB_INTEGER) goto wrong_table;
+            if (!kv_value_column(cols[i].type)) goto wrong_table;
         } else if (!expiry || strcmp(cols[i].name, expiry) || cols[i].type != DB_TIMESTAMP ||
                    cols[i].not_null || cols[i].precision != 6) goto wrong_table;
     }
@@ -208,6 +362,7 @@ static db_status_t kv_open(db_t *db, const char *table, const char *key,
     m->db = db;
     m->policies = db->rls_serial;
     m->plans[KV_READ] = read;
+    for (i = 0; i < width; i++) if (!strcmp(cols[i].name, value)) m->type = cols[i].type;
     strcpy(m->table, table);
     strcpy(m->key, key);
     strcpy(m->value, value);
@@ -220,8 +375,8 @@ static db_status_t kv_open(db_t *db, const char *table, const char *key,
 wrong_table:
     db_finalize(read);
     return db_fail(db, DB_TYPE, 0, expiry ?
-        "expected INTEGER key and value plus nullable TIMESTAMP(6) expiry" :
-        "expected a two-column INTEGER table with an indexed primary key");
+        "expected an INTEGER key, a value and a nullable TIMESTAMP(6) expiry" :
+        "expected a two-column table with an INTEGER primary key");
 }
 
 db_status_t db_kv_open(db_t *db, const char *table, const char *key,
@@ -248,19 +403,92 @@ int db_kv_visible_row(const db_value_t *row, const db_kv_visibility_t *visibilit
     return 1;
 }
 
+/* Presence alone, for a map of other values. */
+static db_status_t kv_present(void *arg, size_t i, const db_value_t *cell, int repeat)
+{
+    db_integer_hit_t *out;
+    out = (db_integer_hit_t *)arg;
+    if (repeat) out[i] = out[i-1];
+    else {
+        out[i].found = cell != NULL;
+        out[i].valid = 0;
+        out[i].value = 0;
+    }
+    return DB_OK;
+}
+
+static void kv_filter(db_kv_t *m, db_kv_visibility_t *filter, db_value_t *deadline)
+{
+    filter->now = db_temporal_part(DB_TIMESTAMP, m->utc);
+    filter->column = m->expiry_column;
+    filter->deadline = deadline;
+}
+
+/* The keys' INTEGER values; on a map of other values, whether each key
+ * is present. */
 static db_status_t kv_lookup(db_kv_t *m, const long *keys, size_t count,
                               db_integer_hit_t *out, db_value_t *deadline)
 {
     db_kv_visibility_t filter;
     db_status_t status;
-    if (m->expiry[0]) {
-        filter.now = db_temporal_part(DB_TIMESTAMP, m->utc);
-        filter.column = m->expiry_column;
-        filter.deadline = deadline;
-    }
-    status = db_lookup_visible(m->plans[KV_READ], keys, count, out, m->expiry[0] ? &filter : NULL);
+    if (m->expiry[0]) kv_filter(m, &filter, deadline);
+    if (m->type == DB_INTEGER)
+        status = db_lookup_visible(m->plans[KV_READ], keys, count, out, m->expiry[0] ? &filter : NULL);
+    else
+        status = db_lookup_cells(m->plans[KV_READ], keys, count, m->expiry[0] ? &filter : NULL,
+                                 kv_present, out);
     if (status != DB_OK) db_reset(m->plans[KV_READ]);
     return status;
+}
+
+typedef struct kv_fetch {
+    db_kv_t *map;
+    db_kv_value_t *out;
+} kv_fetch_t;
+
+static db_status_t kv_fetched(void *arg, size_t i, const db_value_t *cell, int repeat)
+{
+    kv_fetch_t *f;
+    f = (kv_fetch_t *)arg;
+    if (repeat) {
+        f->out[i] = f->out[i-1];
+        return DB_OK;
+    }
+    if (!cell) {
+        memset(f->out + i, 0, sizeof(*f->out));
+        return DB_OK;
+    }
+    return kv_cell_value(f->map, cell, f->out + i);
+}
+
+/* The values of the keys, after kv_check. */
+static db_status_t kv_fetch(db_kv_t *m, const long *keys, size_t count, db_kv_value_t *out)
+{
+    db_kv_visibility_t filter;
+    kv_fetch_t fetch;
+    db_status_t status;
+    size_t i;
+    if (count && (!keys || !out)) return DB_ERROR;
+    m->used = 0;
+    if (m->expiry[0]) kv_filter(m, &filter, NULL);
+    fetch.map = m;
+    fetch.out = out;
+    status = db_lookup_cells(m->plans[KV_READ], keys, count, m->expiry[0] ? &filter : NULL,
+                             kv_fetched, &fetch);
+    if (status != DB_OK) {
+        db_reset(m->plans[KV_READ]);
+        return status;
+    }
+    for (i = 0; i < count; i++) kv_place(m, out + i);
+    return DB_OK;
+}
+
+db_status_t db_kv_get_values(db_kv_t *m, const long *keys, size_t count, db_kv_value_t *out)
+{
+    db_status_t status;
+    status = kv_check(m);
+    if (status != DB_OK) return status;
+    return kv_fetch(m, keys, count, out);
 }
 
 db_status_t db_kv_deadline(db_kv_t *m, long key, char out[32], int *found)
@@ -315,7 +543,8 @@ db_status_t db_kv_ttl(db_kv_t *m, long key, db_integer_hit_t *out)
 db_status_t db_kv_get_many(db_kv_t *m, const long *keys, size_t count, db_integer_hit_t *out)
 {
     db_status_t status;
-    status = kv_check(m);
+    status = kv_integer_values(m);
+    if (status == DB_OK) status = kv_check(m);
     if (status != DB_OK) return status;
     return kv_lookup(m, keys, count, out, NULL);
 }
@@ -336,7 +565,11 @@ static db_status_t kv_prepare(db_kv_t *m, enum kv_plan op)
     test = op == KV_UPDATE_NULL || op == KV_REMOVE_NULL ? "IS NULL" : "=?";
     /* Each identifier has at most 63 bytes. The longest template
      * has ten identifiers and fewer than 200 bytes of SQL syntax. */
-    if (*e) {
+    if (op == KV_MATCH) {
+        /* A batch's CHECK of a TEXT or JSONB value: SQL's = for the
+         * column's type and collation. The key is known to be present. */
+        sprintf(sql, "SELECT \"%s\"=? FROM \"%s\" WHERE \"%s\"=?", v,t,k);
+    } else if (*e) {
         sprintf(visible, " AND (\"%s\" IS NULL OR \"%s\">?)", e,e);
         switch (op) {
         case KV_PUT: case KV_SETEX:
@@ -428,8 +661,33 @@ static db_status_t kv_prepare(db_kv_t *m, enum kv_plan op)
  * cutoff with the same plan as scan, without storing a list of keys.
  * The embedded handle is serialized and a paged writer owns the only
  * writer slot, so no change can interleave the read and the DELETE. */
+/* A scanned value; text is copied as kv_cell_value does. */
+static db_status_t kv_vector_value(db_kv_t *m, const db_vector_t *v, size_t i, db_kv_value_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->found = 1;
+    if (!v->valid[i]) return DB_OK;
+    out->valid = 1;
+    switch (m->type) {
+    case DB_INTEGER: case DB_BOOLEAN:
+        out->integer = v->integers[i];
+        return DB_OK;
+    case DB_BIGINT:
+        out->integer = strtol(v->texts[i].data, NULL, 10);
+        return DB_OK;
+    case DB_DOUBLE:
+        out->real = v->reals ? v->reals[i] : strtod(v->texts[i].data, NULL);
+        return DB_OK;
+    case DB_JSONB:
+        return kv_json(m, &v->texts[i], out);
+    default:
+        return kv_copy(m, v->texts[i].data, v->texts[i].size, out);
+    }
+}
+
 static db_status_t kv_window(db_kv_t *m, long low, long high, int reverse,
-                             db_kv_pair_t *out, size_t limit, size_t *count, long *last)
+                             db_kv_pair_t *out, db_kv_entry_t *entries, size_t limit,
+                             size_t *count, long *last)
 {
     enum kv_plan op;
     db_stmt_t *s;
@@ -457,8 +715,10 @@ static db_status_t kv_window(db_kv_t *m, long low, long high, int reverse,
         }
         status = kv_prepare(m, op);
         if (status != DB_OK) return status;
+        if (m->type == DB_DOUBLE) db_raw_doubles(m->plans[op], 1);
     }
     s = m->plans[op];
+    m->used = 0;
     status = db_bind_integer(s, 1, low);
     if (status == DB_OK) status = db_bind_integer(s, 2, high);
     if (status == DB_OK && m->expiry[0]) status = db_bind_timestamp(s, 3, kv_now(m));
@@ -475,7 +735,8 @@ static db_status_t kv_window(db_kv_t *m, long low, long high, int reverse,
         }
         keys = &batch->columns[0];
         values = &batch->columns[1];
-        for (i = 0; i < batch->row_count; i++) {
+        status = DB_OK;
+        for (i = 0; i < batch->row_count && status == DB_OK; i++) {
             *last = keys->integers[i];
             if (out) {
                 pair = out + n;
@@ -483,23 +744,41 @@ static db_status_t kv_window(db_kv_t *m, long low, long high, int reverse,
                 pair->valid = values->valid[i] != 0;
                 pair->value = pair->valid ? values->integers[i] : 0;
             }
+            if (entries) {
+                entries[n].key = *last;
+                status = kv_vector_value(m, values, i, &entries[n].value);
+            }
             n++;
         }
-        status = DB_OK;
     }
     db_reset(s);
-    if (status == DB_OK) *count = n;
-    return status;
+    if (status != DB_OK) return status;
+    for (i = 0; entries && i < n; i++) kv_place(m, &entries[i].value);
+    *count = n;
+    return DB_OK;
 }
 
 db_status_t db_kv_scan(db_kv_t *m, long low, long high, int reverse,
                        db_kv_pair_t *out, size_t capacity, size_t *count)
 {
     long last;
+    db_status_t status;
     if (!count) return DB_ERROR;
     *count = 0;
     if (capacity && !out) return DB_ERROR;
-    return kv_window(m, low, high, reverse, out, capacity, count, &last);
+    status = kv_integer_values(m);
+    if (status != DB_OK) return status;
+    return kv_window(m, low, high, reverse, out, NULL, capacity, count, &last);
+}
+
+db_status_t db_kv_scan_values(db_kv_t *m, long low, long high, int reverse,
+                              db_kv_entry_t *out, size_t capacity, size_t *count)
+{
+    long last;
+    if (!count) return DB_ERROR;
+    *count = 0;
+    if (capacity && !out) return DB_ERROR;
+    return kv_window(m, low, high, reverse, NULL, out, capacity, count, &last);
 }
 
 db_status_t db_kv_delete_range(db_kv_t *m, long low, long high, int reverse,
@@ -519,7 +798,7 @@ db_status_t db_kv_delete_range(db_kv_t *m, long low, long high, int reverse,
         last = 0;
         /* Use the same cutoff for the ordered prefix and guarded DELETE. */
         m->frozen++;
-        status = kv_window(m, low, high, reverse, NULL, limit, &n, &last);
+        status = kv_window(m, low, high, reverse, NULL, NULL, limit, &n, &last);
         m->frozen--;
         if (status != DB_OK || !n) return status;
         if (reverse) low = last;
@@ -541,8 +820,8 @@ db_status_t db_kv_delete_range(db_kv_t *m, long low, long high, int reverse,
     return status;
 }
 
-static db_status_t kv_write(db_kv_t *m, enum kv_plan op, long key,
-                             const long *value, long expected, int *changed)
+static db_status_t kv_write(db_kv_t *m, enum kv_plan op, long key, const db_kv_value_t *value,
+                             const db_kv_value_t *expected, long seconds, int *changed)
 {
     db_stmt_t *s;
     db_status_t status;
@@ -556,7 +835,7 @@ static db_status_t kv_write(db_kv_t *m, enum kv_plan op, long key,
     if (op >= KV_SETEX && !m->expiry[0])
         return db_fail(m->db, DB_STATE, 0, "map has no expiry column");
     if (op == KV_SETEX || op == KV_EXPIRE) {
-        status = kv_due_time(m, expected, deadline);
+        status = kv_due_time(m, seconds, deadline);
         if (status != DB_OK) return status;
     }
     if (!m->plans[op]) {
@@ -567,9 +846,9 @@ static db_status_t kv_write(db_kv_t *m, enum kv_plan op, long key,
     update = op == KV_UPDATE || op == KV_UPDATE_NULL;
     status = db_bind_integer(s, update || op == KV_EXPIRE ? 2 : 1, key);
     if (status == DB_OK && (update || op == KV_PUT || op == KV_ADD || op == KV_SETEX))
-        status = value ? db_bind_integer(s, update ? 1 : 2, *value) : db_bind_null(s, update ? 1 : 2);
+        status = kv_bind_value(m, s, update ? 1 : 2, value);
     if (status == DB_OK && (op == KV_UPDATE || op == KV_REMOVE))
-        status = db_bind_integer(s, update ? 3 : 2, expected);
+        status = kv_bind_value(m, s, update ? 3 : 2, expected);
     if (status == DB_OK && m->expiry[0]) {
         if (op == KV_SETEX) status = db_bind_timestamp(s, 3, deadline);
         else if (op == KV_PUT) status = db_bind_null(s, 3);
@@ -586,47 +865,109 @@ static db_status_t kv_write(db_kv_t *m, enum kv_plan op, long key,
     return status;
 }
 
+/* A long as a value: SQL NULL for a NULL pointer. */
+static db_kv_value_t kv_long(const long *value)
+{
+    db_kv_value_t v;
+    memset(&v, 0, sizeof(v));
+    v.found = 1;
+    v.valid = value != NULL;
+    v.integer = value ? *value : 0;
+    return v;
+}
+
+static db_kv_value_t kv_hit_value(db_integer_hit_t hit)
+{
+    db_kv_value_t v;
+    memset(&v, 0, sizeof(v));
+    v.found = hit.found;
+    v.valid = hit.valid;
+    v.integer = hit.value;
+    return v;
+}
+
 db_status_t db_kv_put(db_kv_t *m, long key, const long *value)
 {
     int changed;
-    return kv_write(m, KV_PUT, key, value, 0, &changed);
+    db_kv_value_t v;
+    db_status_t status;
+    status = kv_integer_values(m);
+    if (status != DB_OK) return status;
+    v = kv_long(value);
+    return kv_write(m, KV_PUT, key, &v, NULL, 0, &changed);
 }
 
 db_status_t db_kv_put_ttl(db_kv_t *m, long key, const long *value, long seconds)
 {
     int changed;
-    return kv_write(m, KV_SETEX, key, value, seconds, &changed);
+    db_kv_value_t v;
+    db_status_t status;
+    status = kv_integer_values(m);
+    if (status != DB_OK) return status;
+    v = kv_long(value);
+    return kv_write(m, KV_SETEX, key, &v, NULL, seconds, &changed);
+}
+
+db_status_t db_kv_put_value(db_kv_t *m, long key, const db_kv_value_t *value, long seconds)
+{
+    int changed;
+    if (!m || !value) return DB_ERROR;
+    if (!value->found) {
+        db_clear_error(m->db);
+        return db_fail(m->db, DB_RANGE, 0, "put needs a present value");
+    }
+    return kv_write(m, seconds ? KV_SETEX : KV_PUT, key, value, NULL, seconds, &changed);
 }
 
 db_status_t db_kv_expire(db_kv_t *m, long key, long seconds, int *changed)
 {
-    return kv_write(m, KV_EXPIRE, key, NULL, seconds, changed);
+    return kv_write(m, KV_EXPIRE, key, NULL, NULL, seconds, changed);
 }
 
 db_status_t db_kv_persist(db_kv_t *m, long key, int *changed)
 {
-    return kv_write(m, KV_PERSIST, key, NULL, 0, changed);
+    return kv_write(m, KV_PERSIST, key, NULL, NULL, 0, changed);
 }
 
 db_status_t db_kv_delete(db_kv_t *m, long key, int *deleted)
 {
-    return kv_write(m, KV_DELETE, key, NULL, 0, deleted);
+    return kv_write(m, KV_DELETE, key, NULL, NULL, 0, deleted);
+}
+
+static db_status_t kv_exchange(db_kv_t *m, long key, const db_kv_value_t *expected,
+                               const db_kv_value_t *desired, int *exchanged)
+{
+    enum kv_plan op;
+    if ((!expected->found && !desired->found) || (!expected->found && expected->valid) ||
+        (!desired->found && desired->valid))
+        return db_fail(m->db, DB_RANGE, 0, "invalid compare-exchange states");
+    if (!expected->found) op = KV_ADD;
+    else if (!desired->found) op = expected->valid ? KV_REMOVE : KV_REMOVE_NULL;
+    else op = expected->valid ? KV_UPDATE : KV_UPDATE_NULL;
+    return kv_write(m, op, key, desired, expected, 0, exchanged);
 }
 
 db_status_t db_kv_compare_exchange(db_kv_t *m, long key, db_integer_hit_t expected,
                                    db_integer_hit_t desired, int *exchanged)
 {
-    enum kv_plan op;
+    db_kv_value_t want, put;
+    db_status_t status;
     if (!m || !exchanged) return DB_ERROR;
     *exchanged = 0;
-    if ((!expected.found && !desired.found) || (!expected.found && expected.valid) ||
-        (!desired.found && desired.valid))
-        return db_fail(m->db, DB_RANGE, 0, "invalid compare-exchange states");
-    if (!expected.found) op = KV_ADD;
-    else if (!desired.found) op = expected.valid ? KV_REMOVE : KV_REMOVE_NULL;
-    else op = expected.valid ? KV_UPDATE : KV_UPDATE_NULL;
-    return kv_write(m, op, key, desired.valid ? &desired.value : NULL,
-                    expected.valid ? expected.value : 0, exchanged);
+    status = kv_integer_values(m);
+    if (status != DB_OK) return status;
+    want = kv_hit_value(expected);
+    put = kv_hit_value(desired);
+    return kv_exchange(m, key, &want, &put, exchanged);
+}
+
+db_status_t db_kv_compare_exchange_value(db_kv_t *m, long key, const db_kv_value_t *expected,
+                                         const db_kv_value_t *desired, int *exchanged)
+{
+    if (!m || !exchanged || !expected || !desired) return DB_ERROR;
+    *exchanged = 0;
+    db_clear_error(m->db);
+    return kv_exchange(m, key, expected, desired, exchanged);
 }
 
 /* Prepare all three control statements before touching the transaction.
@@ -695,111 +1036,154 @@ static db_status_t kv_atomic_end(db_kv_t *m, const kv_atomic_t *a, db_status_t s
     return status;
 }
 
-static db_status_t kv_operation(db_kv_t *m, const db_kv_op_t *op, db_integer_hit_t *hit, int *changed)
+/* A batch's CHECK of a present, non-NULL value. */
+static db_status_t kv_same(db_kv_t *m, long key, const db_kv_value_t *have,
+                           const db_kv_value_t *want, int *same)
+{
+    db_stmt_t *s;
+    const db_batch_t *batch;
+    db_status_t status;
+    switch (m->type) {
+    case DB_INTEGER: case DB_BIGINT:
+        *same = have->integer == want->integer;
+        return DB_OK;
+    case DB_BOOLEAN:
+        *same = !have->integer == !want->integer;
+        return DB_OK;
+    case DB_DOUBLE:
+        *same = have->real == want->real;
+        return DB_OK;
+    case DB_BINARY:
+        *same = have->size == want->size && (!want->size || !memcmp(have->data, want->data, want->size));
+        return DB_OK;
+    default:
+        break;
+    }
+    if (!m->plans[KV_MATCH]) {
+        status = kv_prepare(m, KV_MATCH);
+        if (status != DB_OK) return status;
+    }
+    s = m->plans[KV_MATCH];
+    status = kv_bind_value(m, s, 1, want);
+    if (status == DB_OK) status = db_bind_integer(s, 2, key);
+    if (status == DB_OK) status = db_execute(s);
+    *same = 0;
+    if (status == DB_OK) {
+        status = db_next(s, &batch);
+        if (status == DB_ROW) {
+            *same = batch->row_count && batch->columns[0].valid[0] && batch->columns[0].integers[0];
+            status = DB_OK;
+        } else if (status == DB_DONE) status = DB_OK;
+    }
+    db_reset(s);
+    return status;
+}
+
+static db_status_t kv_operation(db_kv_t *m, const db_kv_value_op_t *op, db_kv_value_t *value, int *changed)
 {
     db_status_t status;
+    int same;
     *changed = 0;
-    memset(hit, 0, sizeof(*hit));
+    memset(value, 0, sizeof(*value));
     switch (op->action) {
     case DB_KV_GET:
-        return db_kv_get(m, op->key, hit);
+        return kv_fetch(m, &op->key, 1, value);
     case DB_KV_CHECK:
         if ((!op->expected.found && op->expected.valid) ||
-            (op->expected.valid && (op->expected.value < DB_INTEGER_MIN || op->expected.value > DB_INTEGER_MAX)))
+            (m->type == DB_INTEGER && op->expected.valid &&
+             (op->expected.integer < DB_INTEGER_MIN || op->expected.integer > DB_INTEGER_MAX)))
             return db_fail(m->db, DB_RANGE, 0, "invalid key check state");
-        status = db_kv_get(m, op->key, hit);
+        status = kv_fetch(m, &op->key, 1, value);
         if (status != DB_OK) return status;
-        if (hit->found != !!op->expected.found || hit->valid != !!op->expected.valid ||
-            (hit->valid && hit->value != op->expected.value))
-            return db_fail(m->db, DB_CONSTRAINT, 0, "key check failed");
+        same = value->found == !!op->expected.found && value->valid == !!op->expected.valid;
+        if (same && value->valid) {
+            status = kv_same(m, op->key, value, &op->expected, &same);
+            if (status != DB_OK) return status;
+        }
+        if (!same) return db_fail(m->db, DB_CONSTRAINT, 0, "key check failed");
         return DB_OK;
-    case DB_KV_PUT:
+    case DB_KV_PUT: case DB_KV_PUT_TTL:
         if (!op->desired.found)
             return db_fail(m->db, DB_RANGE, 0, "put needs a present value");
-        status = db_kv_put(m, op->key, op->desired.valid ? &op->desired.value : NULL);
-        *changed = status == DB_OK;
-        return status;
-    case DB_KV_PUT_TTL:
-        if (!op->desired.found)
-            return db_fail(m->db, DB_RANGE, 0, "put needs a present value");
-        status = db_kv_put_ttl(m, op->key, op->desired.valid ? &op->desired.value : NULL, op->expected.value);
+        status = kv_write(m, op->action == DB_KV_PUT ? KV_PUT : KV_SETEX, op->key, &op->desired, NULL,
+                          op->seconds, &same);
         *changed = status == DB_OK;
         return status;
     case DB_KV_EXPIRE:
-        return db_kv_expire(m, op->key, op->expected.value, changed);
+        return kv_write(m, KV_EXPIRE, op->key, NULL, NULL, op->seconds, changed);
     case DB_KV_PERSIST:
-        return db_kv_persist(m, op->key, changed);
+        return kv_write(m, KV_PERSIST, op->key, NULL, NULL, 0, changed);
     case DB_KV_DELETE_EXPIRED:
-        return kv_write(m, KV_PURGE, op->key, NULL, 0, changed);
+        return kv_write(m, KV_PURGE, op->key, NULL, NULL, 0, changed);
     case DB_KV_DELETE:
-        return db_kv_delete(m, op->key, changed);
+        return kv_write(m, KV_DELETE, op->key, NULL, NULL, 0, changed);
     case DB_KV_COMPARE_EXCHANGE:
-        return db_kv_compare_exchange(m, op->key, op->expected, op->desired, changed);
+        return kv_exchange(m, op->key, &op->expected, &op->desired, changed);
     default:
         return db_fail(m->db, DB_RANGE, 0, "unknown key operation");
     }
 }
 
-static int kv_is_write(const db_kv_op_t *op)
+static int kv_is_write(db_kv_action_t action)
 {
-    return op->action != DB_KV_GET && op->action != DB_KV_CHECK;
+    return action != DB_KV_GET && action != DB_KV_CHECK;
 }
 
-static db_status_t kv_report(db_kv_t *m, const db_kv_op_t *op, size_t i,
-                              db_kv_result_fn result, void *user)
+/* A batch of either kind: INTEGER operations (one map's, or each
+ * naming its map) reported as hits, or value operations. */
+typedef struct kv_batch {
+    db_kv_t *map;
+    const db_kv_op_t *ops;
+    const db_kv_multi_op_t *multi;
+    const db_kv_value_op_t *values;
+    db_kv_result_fn result;
+    db_kv_value_fn value_result;
+    void *user;
+} kv_batch_t;
+
+static void kv_batch_op(const kv_batch_t *b, size_t i, db_kv_value_op_t *op)
 {
+    const db_kv_op_t *o;
+    if (b->values) {
+        *op = b->values[i];
+        return;
+    }
+    o = b->multi ? &b->multi[i].op : b->ops + i;
+    memset(op, 0, sizeof(*op));
+    op->map = b->multi ? b->multi[i].map : b->map;
+    op->action = o->action;
+    op->key = o->key;
+    op->seconds = o->expected.value;
+    op->expected = kv_hit_value(o->expected);
+    op->desired = kv_hit_value(o->desired);
+}
+
+static db_status_t kv_report(const kv_batch_t *b, const db_kv_value_op_t *op, size_t i)
+{
+    db_kv_value_t value;
     db_integer_hit_t hit;
     int changed;
     db_status_t status;
-    status = kv_operation(m, op, &hit, &changed);
-    if (status == DB_OK && result) {
-        status = result(user, i, hit, changed);
-        if (status != DB_OK)
-            status = db_fail(m->db, status < 0 ? status : DB_ERROR, 0, "key batch callback failed");
+    status = kv_operation(op->map, op, &value, &changed);
+    if (status != DB_OK) return status;
+    if (b->value_result) status = b->value_result(b->user, i, &value, changed);
+    else if (b->result) {
+        hit.found = value.found;
+        hit.valid = value.valid;
+        hit.value = value.integer;
+        status = b->result(b->user, i, hit, changed);
     }
+    if (status != DB_OK)
+        status = db_fail(op->map->db, status < 0 ? status : DB_ERROR, 0, "key batch callback failed");
     return status;
 }
 
-db_status_t db_kv_apply(db_kv_t *m, const db_kv_op_t *ops, size_t count,
-                        db_kv_result_fn result, void *user, size_t *failed)
-{
-    db_status_t status;
-    kv_atomic_t atomic;
-    size_t i;
-    int write;
-    if (failed) *failed = count;
-    if (!m || (count && !ops)) return DB_ERROR;
-    status = kv_check(m);
-    if (status != DB_OK || !count) return status;
-    write = 0;
-    for (i = 0; i < count; i++) {
-        if (kv_is_write(ops+i)) {
-            write = 1;
-            break;
-        }
-    }
-    /* A read-only batch runs against one serialized handle, which may
-     * itself be a pinned paged reader that cannot run control SQL. */
-    if (write) {
-        status = kv_atomic_begin(m, &atomic);
-        if (status != DB_OK) return status;
-    }
-    m->frozen++;
-    for (i = 0; i < count; i++) {
-        status = kv_report(m, ops+i, i, result, user);
-        if (status != DB_OK) {
-            if (failed) *failed = i;
-            break;
-        }
-    }
-    m->frozen--;
-    return write ? kv_atomic_end(m, &atomic, status) : status;
-}
-
-db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count,
-                              db_kv_result_fn result, void *user, size_t *failed)
+/* Every operation of a batch in order, in one transaction or nested
+ * savepoint when any writes, with one UTC cutoff. */
+static db_status_t kv_run(db_t *db, const kv_batch_t *b, size_t count, size_t *failed)
 {
     db_kv_t *m;
+    db_kv_value_op_t op;
     db_status_t status;
     kv_atomic_t atomic;
     db_temporal_t utc;
@@ -808,23 +1192,30 @@ db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t coun
     size_t i;
     int write, timed;
     if (failed) *failed = count;
-    if (!db || (count && !ops)) return DB_ERROR;
     db_clear_error(db);
     status = kv_owner(db);
     if (status != DB_OK || !count) return status;
     write = timed = 0;
+    m = NULL;
     for (i = 0; i < count; i++) {
-        m = ops[i].map;
+        kv_batch_op(b, i, &op);
+        if (i && op.map == m) {
+            if (kv_is_write(op.action)) write = 1;
+            continue;
+        }
+        m = op.map;
         if (!m || m->db != db)
             status = db_fail(db, DB_STATE, 0, "all key views must belong to this database handle");
         else
             status = kv_validate(m);
+        if (status == DB_OK && !b->values && m->type != DB_INTEGER)
+            status = db_fail(db, DB_TYPE, 0, "the map's values are not INTEGERs: use the value calls");
         if (status != DB_OK) {
             if (failed) *failed = i;
             return status;
         }
         if (m->expiry[0]) timed = 1;
-        if (kv_is_write(&ops[i].op)) write = 1;
+        if (kv_is_write(op.action)) write = 1;
     }
     if (timed) {
         status = db_read_clock(db, &utc);
@@ -833,25 +1224,69 @@ db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t coun
         clock_value = db_temporal_part(DB_TIMESTAMP, utc);
         db_format_temporal(&clock_value, now);
     }
+    /* A read-only batch runs against one serialized handle, which may
+     * itself be a pinned paged reader that cannot run control SQL. */
+    kv_batch_op(b, 0, &op);
     if (write) {
-        status = kv_atomic_begin(ops[0].map, &atomic);
+        status = kv_atomic_begin(op.map, &atomic);
         if (status != DB_OK) return status;
     }
+    m = op.map;
     for (i = 0; i < count; i++) {
-        m = ops[i].map;
-        if (timed && m->expiry[0]) {
-            m->utc = utc;
-            memcpy(m->now, now, sizeof(now));
+        kv_batch_op(b, i, &op);
+        if (timed && op.map->expiry[0]) {
+            op.map->utc = utc;
+            memcpy(op.map->now, now, sizeof(now));
         }
-        m->frozen++;
-        status = kv_report(m, &ops[i].op, i, result, user);
-        m->frozen--;
+        op.map->frozen++;
+        status = kv_report(b, &op, i);
+        op.map->frozen--;
         if (status != DB_OK) {
             if (failed) *failed = i;
             break;
         }
     }
-    return write ? kv_atomic_end(ops[0].map, &atomic, status) : status;
+    return write ? kv_atomic_end(m, &atomic, status) : status;
+}
+
+db_status_t db_kv_apply(db_kv_t *m, const db_kv_op_t *ops, size_t count,
+                        db_kv_result_fn result, void *user, size_t *failed)
+{
+    kv_batch_t b;
+    if (failed) *failed = count;
+    if (!m || (count && !ops)) return DB_ERROR;
+    memset(&b, 0, sizeof(b));
+    b.map = m;
+    b.ops = ops;
+    b.result = result;
+    b.user = user;
+    return kv_run(m->db, &b, count, failed);
+}
+
+db_status_t db_kv_apply_multi(db_t *db, const db_kv_multi_op_t *ops, size_t count,
+                              db_kv_result_fn result, void *user, size_t *failed)
+{
+    kv_batch_t b;
+    if (failed) *failed = count;
+    if (!db || (count && !ops)) return DB_ERROR;
+    memset(&b, 0, sizeof(b));
+    b.multi = ops;
+    b.result = result;
+    b.user = user;
+    return kv_run(db, &b, count, failed);
+}
+
+db_status_t db_kv_apply_values(db_t *db, const db_kv_value_op_t *ops, size_t count,
+                               db_kv_value_fn result, void *user, size_t *failed)
+{
+    kv_batch_t b;
+    if (failed) *failed = count;
+    if (!db || (count && !ops)) return DB_ERROR;
+    memset(&b, 0, sizeof(b));
+    b.values = ops;
+    b.value_result = result;
+    b.user = user;
+    return kv_run(db, &b, count, failed);
 }
 
 static int kv_integer_key(long key)
@@ -946,7 +1381,7 @@ static db_status_t kv_sweep_write(db_kv_t *m, ds_vec_t *keys, size_t *deleted)
     m->frozen++;
     removed = 0;
     for (i = 0; i < ds_vec_size(keys); i++) {
-        status = kv_write(m, KV_PURGE, candidate[i], NULL, 0, &changed);
+        status = kv_write(m, KV_PURGE, candidate[i], NULL, NULL, 0, &changed);
         if (status != DB_OK) break;
         if (changed) removed++;
     }

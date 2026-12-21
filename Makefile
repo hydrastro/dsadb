@@ -788,6 +788,7 @@ bench-paged-spill: $(PYTHON_MODULE)
 .PHONY: test-kv bench-kv
 test-kv: $(PYTHON_MODULE)
 	$(PYTHON) tests/kv.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/kv_values.py $(abspath $(PYTHON_MODULE))
 
 bench-kv: $(PYTHON_MODULE)
 	$(PYTHON) bench/kv.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)

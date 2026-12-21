@@ -2704,6 +2704,8 @@ struct db_stmt {
     unsigned long parallel_serial, parallel_launched, parallel_statement;
     size_t point_row;
     int scan_fallback;             /* This execution's key probe reads every row: a DOUBLE key near 2^53 and beyond. */
+    /* A one-key, one-column point lookup: 1 when the column is an
+     * INTEGER, 2 for another type (db_lookup_cells). */
     int integer_point_api;
     size_t *point_columns; /* output slots for a single exact primary-key probe */
     /* SERIALIZABLE (ssi.c): the key the table's probe read, when one did. */
@@ -4514,8 +4516,11 @@ typedef struct db_kv_visibility {
 int db_kv_visible_row(const db_value_t *row, const db_kv_visibility_t *visibility);
 db_status_t db_lookup_visible(db_stmt_t *s, const long *keys, size_t count,
                               db_integer_hit_t *out, const db_kv_visibility_t *visibility);
-db_status_t db_disk_integer_hit(db_stmt_t *s, long key, db_integer_hit_t *out,
-                                const db_kv_visibility_t *visibility, size_t count);
+db_status_t db_disk_point_cell(db_stmt_t *s, long key, const db_kv_visibility_t *visibility,
+                               size_t count, const db_value_t **out);
+typedef db_status_t (*db_point_sink_t)(void *arg, size_t i, const db_value_t *cell, int repeat);
+db_status_t db_lookup_cells(db_stmt_t *s, const long *keys, size_t count,
+                            const db_kv_visibility_t *visibility, db_point_sink_t sink, void *arg);
 int db_paged_allowed(const db_stmt_t *s);
 db_status_t db_paged_enable(db_t *db);
 void db_paged_close(db_t *db);

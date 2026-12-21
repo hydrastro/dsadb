@@ -1357,15 +1357,126 @@ static PyObject *view_value(const db_integer_hit_t *hit)
     return PyLong_FromLong(hit->value);
 }
 
+/* A map of other values: INTEGER and BIGINT as int, BOOLEAN as bool,
+ * DOUBLE PRECISION as float, TEXT as str, BYTEA as bytes and JSONB as
+ * its JSON text, as execute returns them. */
+static int typed_map(KeyView *m)
+{
+    return m->map && db_kv_value_type(m->map) != DB_INTEGER;
+}
+
+static PyObject *map_value(db_type_t type, const db_kv_value_t *v)
+{
+    if (!v->found) { Py_INCREF(Missing); return Missing; }
+    if (!v->valid) Py_RETURN_NONE;
+    switch (type) {
+    case DB_BOOLEAN: return PyBool_FromLong(v->integer != 0);
+    case DB_DOUBLE: return PyFloat_FromDouble(v->real);
+    case DB_TEXT: return PyUnicode_DecodeUTF8(v->data, (Py_ssize_t)v->size, "surrogateescape");
+    case DB_BINARY: return PyBytes_FromStringAndSize(v->data, (Py_ssize_t)v->size);
+    case DB_JSONB: return PyUnicode_DecodeUTF8(v->data, (Py_ssize_t)v->size, "strict");
+    default: return PyLong_FromLong(v->integer);
+    }
+}
+
+static int map_type_error(const char *what)
+{
+    PyErr_Format(PyExc_TypeError, "expected %s", what);
+    return 0;
+}
+
+/* A Python value (dsadb.MISSING, None or one of the column's type) as a
+ * map value. Its bytes are borrowed from v, or from *keep: a new
+ * reference the caller holds until the call returns. */
+static int map_arg(db_type_t type, PyObject *v, db_kv_value_t *out, PyObject **keep)
+{
+    const char *data;
+    Py_ssize_t size;
+    memset(out, 0, sizeof(*out));
+    *keep = NULL;
+    out->found = v != Missing;
+    out->valid = out->found && v != Py_None;
+    if (!out->valid) return 1;
+    switch (type) {
+    case DB_BOOLEAN:
+        if (!PyBool_Check(v)) return map_type_error("a bool");
+        out->integer = v == Py_True;
+        return 1;
+    case DB_DOUBLE:
+        if (!PyFloat_Check(v) && !PyLong_Check(v)) return map_type_error("a float");
+        out->real = PyFloat_AsDouble(v);
+        return !PyErr_Occurred();
+    case DB_TEXT:
+        if (!PyUnicode_Check(v)) return map_type_error("a str");
+        data = PyUnicode_AsUTF8AndSize(v, &size);
+        break;
+    case DB_BINARY:
+        if (PyBytes_Check(v)) {
+            data = PyBytes_AS_STRING(v);
+            size = PyBytes_GET_SIZE(v);
+        } else if (PyByteArray_Check(v) || PyMemoryView_Check(v)) {
+            *keep = PyBytes_FromObject(v);
+            if (!*keep) return 0;
+            data = PyBytes_AS_STRING(*keep);
+            size = PyBytes_GET_SIZE(*keep);
+        } else return map_type_error("bytes");
+        break;
+    case DB_JSONB:
+        /* JSON text, or any value json.dumps writes. */
+        if (!PyUnicode_Check(v)) {
+            *keep = PyObject_CallFunctionObjArgs(json_dumps, v, NULL);
+            if (!*keep) return 0;
+            v = *keep;
+        }
+        data = PyUnicode_AsUTF8AndSize(v, &size);
+        break;
+    default:
+        return integer_arg(v, &out->integer);
+    }
+    if (!data) return 0;
+    out->data = data;
+    out->size = (size_t)size;
+    return 1;
+}
+
 static PyObject *KeyView_get(KeyView *m, PyObject *arg)
 {
     long key;
     db_integer_hit_t hit;
+    db_kv_value_t value;
     db_status_t status;
     if (!integer_arg(arg, &key) || !view_ready(m)) return NULL;
+    if (typed_map(m)) {
+        status = db_kv_get_values(m->map, &key, 1, &value);
+        if (status != DB_OK) return raise_failure(m->connection, status);
+        return map_value(db_kv_value_type(m->map), &value);
+    }
     status = db_kv_get(m->map, key, &hit);
     if (status != DB_OK) return raise_failure(m->connection, status);
     return view_value(&hit);
+}
+
+static PyObject *typed_many(KeyView *m, const long *keys, Py_ssize_t n)
+{
+    PyObject *result, *item;
+    db_kv_value_t *values;
+    db_status_t status;
+    Py_ssize_t i;
+    values = (db_kv_value_t *)PyMem_Calloc((size_t)n + 1, sizeof(*values));
+    if (!values) return PyErr_NoMemory();
+    status = db_kv_get_values(m->map, keys, (size_t)n, values);
+    if (status != DB_OK) {
+        PyMem_Free(values);
+        return raise_failure(m->connection, status);
+    }
+    result = PyList_New(n);
+    if (result) for (i = 0; i < n; i++) {
+        item = map_value(db_kv_value_type(m->map), values + i);
+        if (!item) { Py_CLEAR(result); break; }
+        PyList_SET_ITEM(result, i, item);
+    }
+    PyMem_Free(values);
+    return result;
 }
 
 static PyObject *KeyView_many(KeyView *m, PyObject *source)
@@ -1386,6 +1497,10 @@ static PyObject *KeyView_many(KeyView *m, PyObject *source)
     for (i = 0; i < n; i++)
         if (!integer_arg(PyTuple_GET_ITEM(seq, i), keys+i)) goto done;
     if (!view_ready(m)) goto done;
+    if (typed_map(m)) {
+        result = typed_many(m, keys, n);
+        goto done;
+    }
     status = db_kv_get_many(m->map, keys, (size_t)n, hits);
     if (status != DB_OK) { raise_failure(m->connection, status); goto done; }
     result = PyList_New(n);
@@ -1398,6 +1513,30 @@ done:
     PyMem_Free(keys);
     PyMem_Free(hits);
     Py_DECREF(seq);
+    return result;
+}
+
+static PyObject *typed_scan(KeyView *m, long low, long high, int reverse, size_t limit)
+{
+    PyObject *result, *item, *value;
+    db_kv_entry_t *entries;
+    db_status_t status;
+    size_t i, n;
+    entries = (db_kv_entry_t *)PyMem_Calloc(limit + 1, sizeof(*entries));
+    if (!entries) return PyErr_NoMemory();
+    status = db_kv_scan_values(m->map, low, high, reverse, entries, limit, &n);
+    if (status != DB_OK) {
+        PyMem_Free(entries);
+        return raise_failure(m->connection, status);
+    }
+    result = PyList_New((Py_ssize_t)n);
+    if (result) for (i = 0; i < n; i++) {
+        value = map_value(db_kv_value_type(m->map), &entries[i].value);
+        item = value ? Py_BuildValue("(lN)", entries[i].key, value) : NULL;
+        if (!item) { Py_CLEAR(result); break; }
+        PyList_SET_ITEM(result, (Py_ssize_t)i, item);
+    }
+    PyMem_Free(entries);
     return result;
 }
 
@@ -1438,6 +1577,7 @@ static PyObject *KeyView_scan(KeyView *m, PyObject *args, PyObject *kw)
     else if (limit && (unsigned long)high - (unsigned long)low < (unsigned long)limit)
         limit = (Py_ssize_t)((unsigned long)high - (unsigned long)low) + 1;
     if (!view_ready(m)) return NULL;
+    if (typed_map(m)) return typed_scan(m, low, high, reverse, (size_t)limit);
     pairs = limit ? (db_kv_pair_t *)PyMem_Calloc((size_t)limit, sizeof(*pairs)) : NULL;
     if (limit && !pairs) return PyErr_NoMemory();
     status = db_kv_scan(m->map, low, high, reverse, pairs, (size_t)limit, &n);
@@ -1488,7 +1628,27 @@ static PyObject *KeyView_put(KeyView *m, PyObject *args, PyObject *kw)
     PyObject *k, *v, *ttl = Py_None;
     db_status_t status;
     if (!PyArg_ParseTupleAndKeywords(args, kw, "OO|O:put", names, &k, &v, &ttl) ||
-        !integer_arg(k, &key) || (v != Py_None && !integer_arg(v, &value)) ||
+        !integer_arg(k, &key)) return NULL;
+    if (typed_map(m)) {
+        db_kv_value_t typed;
+        PyObject *keep;
+        if (v == Missing) {
+            map_type_error("a value or None");
+            return NULL;
+        }
+        if (!map_arg(db_kv_value_type(m->map), v, &typed, &keep)) return NULL;
+        if ((ttl != Py_None && !integer_arg(ttl, &seconds)) || !view_ready(m)) {
+            Py_XDECREF(keep);
+            return NULL;
+        }
+        if (ttl != Py_None && !seconds) seconds = -1;
+        status = db_kv_put_value(m->map, key, &typed, seconds);
+        Py_XDECREF(keep);
+        if (status != DB_OK) return raise_failure(m->connection, status);
+        m->connection->changes = 1;
+        Py_RETURN_NONE;
+    }
+    if ((v != Py_None && !integer_arg(v, &value)) ||
         (ttl != Py_None && !integer_arg(ttl, &seconds)) || !view_ready(m)) return NULL;
     status = ttl == Py_None ? db_kv_put(m->map, key, v == Py_None ? NULL : &value) :
                              db_kv_put_ttl(m->map, key, v == Py_None ? NULL : &value, seconds);
@@ -1630,9 +1790,27 @@ static PyObject *KeyView_compare_exchange(KeyView *m, PyObject *args)
     PyObject *k, *a, *b;
     db_integer_hit_t expected, desired;
     db_status_t status;
-    if (!PyArg_ParseTuple(args, "OOO:compare_exchange", &k, &a, &b) ||
-        !integer_arg(k, &key) || !view_state(a, &expected) ||
-        !view_state(b, &desired) || !view_ready(m)) return NULL;
+    if (!PyArg_ParseTuple(args, "OOO:compare_exchange", &k, &a, &b) || !integer_arg(k, &key)) return NULL;
+    if (typed_map(m)) {
+        db_kv_value_t want, put;
+        PyObject *held_a, *held_b;
+        db_type_t type;
+        held_b = NULL;
+        type = db_kv_value_type(m->map);
+        if (!map_arg(type, a, &want, &held_a)) return NULL;
+        if (!map_arg(type, b, &put, &held_b) || !view_ready(m)) {
+            Py_XDECREF(held_a);
+            Py_XDECREF(held_b);
+            return NULL;
+        }
+        status = db_kv_compare_exchange_value(m->map, key, &want, &put, &changed);
+        Py_XDECREF(held_a);
+        Py_XDECREF(held_b);
+        if (status != DB_OK) return raise_failure(m->connection, status);
+        m->connection->changes = changed;
+        return PyBool_FromLong(changed);
+    }
+    if (!view_state(a, &expected) || !view_state(b, &desired) || !view_ready(m)) return NULL;
     status = db_kv_compare_exchange(m->map, key, expected, desired, &changed);
     if (status != DB_OK) return raise_failure(m->connection, status);
     m->connection->changes = changed;
@@ -1645,14 +1823,24 @@ static PyObject *KeyView_compare_exchange(KeyView *m, PyObject *args)
 typedef struct {
     db_kv_op_t *ops;
     db_kv_multi_op_t *multi;
-    PyObject *results;
+    db_kv_value_op_t *values;
+    PyObject *results, *keep;
     size_t changes;
 } KeyBatch;
 
-static int batch_op(PyObject *tuple, db_kv_op_t *op, Py_ssize_t index)
+/* An operation tuple: its action, key and seconds, and its values as
+ * the Python objects themselves (borrowed). */
+typedef struct {
+    db_kv_action_t action;
+    long key, seconds;
+    PyObject *expected, *desired;
+} MapOp;
+
+static int parse_op(PyObject *tuple, MapOp *op, Py_ssize_t index)
 {
     PyObject *name;
     Py_ssize_t n;
+    memset(op, 0, sizeof(*op));
     if (!PyTuple_Check(tuple) || (n = PyTuple_GET_SIZE(tuple)) < 2) goto invalid;
     name = PyTuple_GET_ITEM(tuple, 0);
     if (!PyUnicode_Check(name)) goto invalid;
@@ -1664,24 +1852,24 @@ static int batch_op(PyObject *tuple, db_kv_op_t *op, Py_ssize_t index)
         op->action = DB_KV_DELETE_EXPIRED;
     else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "expire") == 0) {
         op->action = DB_KV_EXPIRE;
-        return integer_arg(PyTuple_GET_ITEM(tuple, 2), &op->expected.value);
+        return integer_arg(PyTuple_GET_ITEM(tuple, 2), &op->seconds);
     } else if (n == 4 && PyUnicode_CompareWithASCIIString(name, "put") == 0) {
         op->action = DB_KV_PUT_TTL;
         if (PyTuple_GET_ITEM(tuple, 2) == Missing) goto invalid;
-        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->desired) &&
-               integer_arg(PyTuple_GET_ITEM(tuple, 3), &op->expected.value);
+        op->desired = PyTuple_GET_ITEM(tuple, 2);
+        return integer_arg(PyTuple_GET_ITEM(tuple, 3), &op->seconds);
     }
     else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "put") == 0) {
         op->action = DB_KV_PUT;
         if (PyTuple_GET_ITEM(tuple, 2) == Missing) goto invalid;
-        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->desired);
+        op->desired = PyTuple_GET_ITEM(tuple, 2);
     } else if (n == 3 && PyUnicode_CompareWithASCIIString(name, "check") == 0) {
         op->action = DB_KV_CHECK;
-        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->expected);
+        op->expected = PyTuple_GET_ITEM(tuple, 2);
     } else if (n == 4 && PyUnicode_CompareWithASCIIString(name, "compare_exchange") == 0) {
         op->action = DB_KV_COMPARE_EXCHANGE;
-        return view_state(PyTuple_GET_ITEM(tuple, 2), &op->expected) &&
-               view_state(PyTuple_GET_ITEM(tuple, 3), &op->desired);
+        op->expected = PyTuple_GET_ITEM(tuple, 2);
+        op->desired = PyTuple_GET_ITEM(tuple, 3);
     } else goto invalid;
     return 1;
 invalid:
@@ -1689,16 +1877,74 @@ invalid:
     return 0;
 }
 
+static int batch_op(PyObject *tuple, db_kv_op_t *op, Py_ssize_t index)
+{
+    MapOp p;
+    if (!parse_op(tuple, &p, index)) return 0;
+    op->action = p.action;
+    op->key = p.key;
+    if (p.action == DB_KV_EXPIRE || p.action == DB_KV_PUT_TTL) op->expected.value = p.seconds;
+    if (p.desired && !view_state(p.desired, &op->desired)) return 0;
+    return !p.expected || view_state(p.expected, &op->expected);
+}
+
+/* The same tuple for a map of any values: what it borrows that it had to
+ * make is kept in b->keep until the batch ends. */
+static int value_op(KeyBatch *b, PyObject *tuple, db_kv_t *map, db_kv_value_op_t *op, Py_ssize_t index)
+{
+    MapOp p;
+    PyObject *held;
+    int ok;
+    if (!parse_op(tuple, &p, index)) return 0;
+    op->map = map;
+    op->action = p.action;
+    op->key = p.key;
+    op->seconds = p.seconds;
+    ok = 1;
+    if (p.desired) {
+        ok = map_arg(db_kv_value_type(map), p.desired, &op->desired, &held);
+        if (held && PyList_Append(b->keep, held) < 0) ok = 0;
+        Py_XDECREF(held);
+    }
+    if (ok && p.expected) {
+        ok = map_arg(db_kv_value_type(map), p.expected, &op->expected, &held);
+        if (held && PyList_Append(b->keep, held) < 0) ok = 0;
+        Py_XDECREF(held);
+    }
+    return ok;
+}
+
+static PyObject *batch_item(db_kv_action_t action, PyObject *value, int changed)
+{
+    switch (action) {
+    case DB_KV_GET: return value;
+    case DB_KV_EXPIRE: case DB_KV_PERSIST: case DB_KV_DELETE_EXPIRED:
+    case DB_KV_DELETE: case DB_KV_COMPARE_EXCHANGE: return PyBool_FromLong(changed);
+    default: Py_RETURN_NONE;
+    }
+}
+
 static db_status_t batch_result(void *user, size_t i, db_integer_hit_t hit, int changed)
 {
     KeyBatch *b = (KeyBatch *)user;
     PyObject *item;
-    switch (b->multi ? b->multi[i].op.action : b->ops[i].action) {
-    case DB_KV_GET: item = view_value(&hit); break;
-    case DB_KV_EXPIRE: case DB_KV_PERSIST: case DB_KV_DELETE_EXPIRED:
-    case DB_KV_DELETE: case DB_KV_COMPARE_EXCHANGE: item = PyBool_FromLong(changed); break;
-    default: item = Py_None; Py_INCREF(item); break;
-    }
+    db_kv_action_t action;
+    action = b->multi ? b->multi[i].op.action : b->ops[i].action;
+    item = batch_item(action, action == DB_KV_GET ? view_value(&hit) : NULL, changed);
+    if (!item) return DB_NOMEM;
+    PyList_SET_ITEM(b->results, (Py_ssize_t)i, item);
+    b->changes += changed;
+    return DB_OK;
+}
+
+static db_status_t value_result(void *user, size_t i, const db_kv_value_t *value, int changed)
+{
+    KeyBatch *b = (KeyBatch *)user;
+    PyObject *item;
+    db_kv_action_t action;
+    action = b->values[i].action;
+    item = batch_item(action, action == DB_KV_GET ?
+                      map_value(db_kv_value_type(b->values[i].map), value) : NULL, changed);
     if (!item) return DB_NOMEM;
     PyList_SET_ITEM(b->results, (Py_ssize_t)i, item);
     b->changes += changed;
@@ -1716,15 +1962,26 @@ static PyObject *KeyView_apply(KeyView *m, PyObject *source)
     if (!seq) return NULL;
     n = PyTuple_GET_SIZE(seq);
     result = NULL;
-    b.changes = 0;
-    b.multi = NULL;
+    memset(&b, 0, sizeof(b));
     b.results = PyList_New(n);
-    b.ops = (db_kv_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.ops));
-    if (!b.results || !b.ops) { PyErr_NoMemory(); goto done; }
-    for (i = 0; i < n; i++)
-        if (!batch_op(PyTuple_GET_ITEM(seq, i), b.ops+i, i)) goto done;
+    b.keep = PyList_New(0);
+    if (!b.results || !b.keep) goto done;
+    if (typed_map(m)) {
+        b.values = (db_kv_value_op_t *)PyMem_Calloc((size_t)n + 1, sizeof(*b.values));
+        if (!b.values) { PyErr_NoMemory(); goto done; }
+        for (i = 0; i < n; i++)
+            if (!value_op(&b, PyTuple_GET_ITEM(seq, i), m->map, b.values+i, i)) goto done;
+    } else {
+        b.ops = (db_kv_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.ops));
+        if (!b.ops) { PyErr_NoMemory(); goto done; }
+        for (i = 0; i < n; i++)
+            if (!batch_op(PyTuple_GET_ITEM(seq, i), b.ops+i, i)) goto done;
+    }
     if (!view_ready(m)) goto done;
-    status = db_kv_apply(m->map, b.ops, (size_t)n, batch_result, &b, &failed);
+    /* The iterable may have closed the view: the values point at it. */
+    for (i = 0; b.values && i < n; i++) b.values[i].map = m->map;
+    status = b.values ? db_kv_apply_values(m->connection->db, b.values, (size_t)n, value_result, &b, &failed) :
+                        db_kv_apply(m->map, b.ops, (size_t)n, batch_result, &b, &failed);
     if (status != DB_OK) {
         if (!PyErr_Occurred()) {
             if (failed == (size_t)n || m->connection->timed_out) raise_failure(m->connection, status);
@@ -1737,7 +1994,9 @@ static PyObject *KeyView_apply(KeyView *m, PyObject *source)
     b.results = NULL;
 done:
     Py_XDECREF(b.results);
+    Py_XDECREF(b.keep);
     PyMem_Free(b.ops);
+    PyMem_Free(b.values);
     Py_DECREF(seq);
     return result;
 }
@@ -1749,19 +2008,23 @@ static PyObject *Connection_kv_apply(Connection *c, PyObject *source)
     db_status_t status;
     Py_ssize_t i, n;
     size_t failed;
+    int typed;
     seq = PySequence_Tuple(source);
     if (!seq) return NULL;
     n = PyTuple_GET_SIZE(seq);
     result = NULL;
     memset(&b, 0, sizeof(b));
     b.results = PyList_New(n);
+    b.keep = PyList_New(0);
     b.multi = (db_kv_multi_op_t *)PyMem_Calloc((size_t)n, sizeof(*b.multi));
-    if (!b.results || !b.multi) { PyErr_NoMemory(); goto done; }
+    b.values = (db_kv_value_op_t *)PyMem_Calloc((size_t)n + 1, sizeof(*b.values));
+    if (!b.results || !b.keep || !b.multi || !b.values) { PyErr_NoMemory(); goto done; }
     /* The iterable may have executed arbitrary Python before this
      * point. Validate that all maps still belong to this connection. */
     if (check_open(c) < 0) goto done;
     c->changes = 0;
     c->search_valid = 0;
+    typed = 0;
     for (i = 0; i < n; i++) {
         entry = PyTuple_GET_ITEM(seq, i);
         if (!PyTuple_Check(entry) || PyTuple_GET_SIZE(entry) != 2) {
@@ -1769,17 +2032,38 @@ static PyObject *Connection_kv_apply(Connection *c, PyObject *source)
             goto done;
         }
         view = PyTuple_GET_ITEM(entry, 0);
-        op = PyTuple_GET_ITEM(entry, 1);
         if (!PyObject_TypeCheck(view, &KeyViewType) || !((KeyView *)view)->map ||
             ((KeyView *)view)->connection != c) {
             PyErr_Format(PyExc_ValueError, "expected an open integer map of this connection at index %zd", i);
             goto done;
         }
-        if (!batch_op(op, &b.multi[i].op, i)) goto done;
-        b.multi[i].map = ((KeyView *)view)->map;
+        if (typed_map((KeyView *)view)) typed = 1;
+    }
+    /* With one map of other values, every operation is a value one. */
+    for (i = 0; i < n; i++) {
+        entry = PyTuple_GET_ITEM(seq, i);
+        view = PyTuple_GET_ITEM(entry, 0);
+        op = PyTuple_GET_ITEM(entry, 1);
+        if (typed ? !value_op(&b, op, ((KeyView *)view)->map, b.values + i, i) :
+                    !batch_op(op, &b.multi[i].op, i)) goto done;
+    }
+    /* json.dumps may have run Python that closed a view. */
+    for (i = 0; i < n; i++) {
+        view = PyTuple_GET_ITEM(PyTuple_GET_ITEM(seq, i), 0);
+        if (!((KeyView *)view)->map) {
+            PyErr_Format(PyExc_ValueError, "expected an open integer map of this connection at index %zd", i);
+            goto done;
+        }
+        b.multi[i].map = b.values[i].map = ((KeyView *)view)->map;
+    }
+    if (check_open(c) < 0) goto done;
+    if (!typed) {
+        PyMem_Free(b.values);
+        b.values = NULL;
     }
     arm_timeout(c);
-    status = db_kv_apply_multi(c->db, b.multi, (size_t)n, batch_result, &b, &failed);
+    status = typed ? db_kv_apply_values(c->db, b.values, (size_t)n, value_result, &b, &failed) :
+                     db_kv_apply_multi(c->db, b.multi, (size_t)n, batch_result, &b, &failed);
     if (status != DB_OK) {
         if (!PyErr_Occurred()) {
             if (failed == (size_t)n || c->timed_out) raise_failure(c, status);
@@ -1792,7 +2076,9 @@ static PyObject *Connection_kv_apply(Connection *c, PyObject *source)
     b.results = NULL;
 done:
     Py_XDECREF(b.results);
+    Py_XDECREF(b.keep);
     PyMem_Free(b.multi);
+    PyMem_Free(b.values);
     Py_DECREF(seq);
     return result;
 }

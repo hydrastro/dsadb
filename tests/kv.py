@@ -136,7 +136,7 @@ def history(folder, paged):
 def guards(folder):
     with dsadb.connect() as db:
         db.execute("CREATE TABLE t(k INT PRIMARY KEY,v INT CHECK(v>=0))")
-        db.execute("CREATE TABLE wrong(k INT PRIMARY KEY,v TEXT)")
+        db.execute("CREATE TABLE wrong(k INT PRIMARY KEY,v DATE)")
         db.execute("CREATE TABLE wide(k INT PRIMARY KEY,v INT,x INT)")
         for name in ('t"; DROP TABLE t; --', "q.t", "t"*64, "wrong", "wide", ""):
             error(dsadb.Error,db.kv,name,"k","v")

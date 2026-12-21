@@ -5158,7 +5158,7 @@ static db_status_t plan_point_projection(db_stmt_t *s)
         expr = ((db_projection_t *)ds_vec_at(&s->projections, 0))->expr;
         if (expr->op != OP_COLUMN || expr->index >= ds_vec_size(&s->table->columns)) return DB_OK;
         column = (db_column_t *)ds_vec_at(&s->table->columns, expr->index);
-        s->integer_point_api = column->type == DB_INTEGER;
+        s->integer_point_api = column->type == DB_INTEGER ? 1 : 2;
         return DB_OK;
     }
     if (s->kind != ST_SELECT || !s->lookup || s->lookup_program || s->table->disk || s->info || s->series ||
@@ -5176,8 +5176,8 @@ static db_status_t plan_point_projection(db_stmt_t *s)
     if (n == 1 && s->point_columns[0] != DB_NONE && s->lookup->op == OP_PARAM && db_parameter_count(s) == 1) {
         db_column_t *col;
         col = (db_column_t *)ds_vec_at(&s->table->columns, s->point_columns[0]);
-        s->integer_point_api = !s->profile && !s->windowed && !s->qualify && !s->compound &&
-                               !s->percent && !s->with_ties && col->type == DB_INTEGER;
+        if (!s->profile && !s->windowed && !s->qualify && !s->compound && !s->percent && !s->with_ties)
+            s->integer_point_api = col->type == DB_INTEGER ? 1 : 2;
     }
     return DB_OK;
 }
