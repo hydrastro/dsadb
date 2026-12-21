@@ -285,6 +285,14 @@ updates:
 
     make bench-engine-threads BENCH_ARGS="--threads 0,1,2,4,8 --clients 1,8,32 --seconds 20"
 
+Run so here (10 s each, the range and mixed workloads, two cores shared
+with pgbench), two engine threads ran the range reads at 1.8 times the
+server alone with 8 and 32 clients, and the mix at 1.7 to 1.8 times.
+Four and eight threads, more than the cores, ran them at 1.5 to 1.8
+times. One client gained nothing: its reads run one at a time.
+`DSADB_TEST_ENGINE_THREADS=N` runs `tests/engine_threads.py` with N engine
+threads; its checks pass with 1, 2, 4 and 8.
+
 `--protocol extended` sends a Parse before each Bind, as `PQexecParams`
 does. With every read sent to the engine threads (`--min-us 0`) and 16
 clients, two engine threads ran those point reads at about 58,000 to

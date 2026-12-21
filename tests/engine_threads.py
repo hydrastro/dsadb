@@ -32,6 +32,8 @@ import tempfile
 import threading
 import time
 
+# How many engine threads the servers run (DSADB_TEST_ENGINE_THREADS, 2 by default).
+THREADS = os.environ.get("DSADB_TEST_ENGINE_THREADS", "2")
 CHECKS = [0]
 
 
@@ -495,14 +497,14 @@ def routing(psycopg, program, directory):
     """Quick reads stay with the server's engine; slow ones go. (The
     threshold is the default's 40 times, so that a slow build's point
     reads are still quick beside it.)"""
-    server = Server(program, directory, ["--engine-threads", "2"])
+    server = Server(program, directory, ["--engine-threads", THREADS])
     try:
         with psycopg.connect(server.dsn(), autocommit=True) as c:
             check(c.execute("SHOW engine_min_us").fetchone(), ("50",), "the default")
     finally:
         code, err = server.stop()
     check(code, 0, ("a clean stop", err[-400:]))
-    server = Server(program, directory, ["--engine-threads", "2", "--engine-min-us", "2000"])
+    server = Server(program, directory, ["--engine-threads", THREADS, "--engine-min-us", "2000"])
     try:
         with psycopg.connect(server.dsn(), autocommit=True) as c:
             check(c.execute("SHOW engine_min_us").fetchone(), ("2000",), "the threshold given")
@@ -558,10 +560,10 @@ def main():
         return
     with tempfile.TemporaryDirectory() as root:
         directory = os.path.join(root, "db")
-        server = Server(program, directory, ["--engine-threads", "2", "--engine-min-us", "0"])
+        server = Server(program, directory, ["--engine-threads", THREADS, "--engine-min-us", "0"])
         try:
             with psycopg.connect(server.dsn(), autocommit=True) as c:
-                check(c.execute("SHOW engine_threads").fetchone(), ("2",), "two engine threads")
+                check(c.execute("SHOW engine_threads").fetchone(), (THREADS,), "the engine threads asked for")
                 for statement in SETUP:
                     c.execute(statement)
             same_answers(psycopg, server)
@@ -576,7 +578,7 @@ def main():
             code, err = server.stop()
         check(code, 0, ("a clean stop", err[-400:]))
         # Started again: the copies start from what the database is now.
-        server = Server(program, directory, ["--engine-threads", "2", "--engine-min-us", "0"])
+        server = Server(program, directory, ["--engine-threads", THREADS, "--engine-min-us", "0"])
         try:
             with psycopg.connect(server.dsn(), autocommit=True) as c:
                 check(c.execute("SELECT count(*), sum(id) FROM big").fetchone(), (3000, 4501500), "after a restart")
