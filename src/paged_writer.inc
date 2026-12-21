@@ -903,10 +903,103 @@ static db_status_t paged_new_values(db_stmt_t *s, paged_unique_set_t *set, ds_ve
     return DB_OK;
 }
 
-/* Probe all proposed sets in a single forward pass. Check the latest
- * versions, including pending writes. Never infer absence from a missing
- * derived posting. UPDATE edits follow physical order. */
-static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t *sets, size_t count,
+static int compare_posting_pairs(const void *lhs, const void *rhs)
+{
+    unsigned long a, b;
+    a = ((const unsigned long *)lhs)[0];
+    b = ((const unsigned long *)rhs)[0];
+    return (a > b) - (a < b);
+}
+
+/* Whether an UPDATE edits the slot: its edits follow physical order. */
+static int paged_edited(const db_edit_t *edits, size_t n, unsigned long slot)
+{
+    size_t low, high, mid;
+    low = 0;
+    high = n;
+    while (low < high) {
+        mid = low + (high - low) / 2;
+        if ((unsigned long)edits[mid].position < slot) low = mid + 1;
+        else high = mid;
+    }
+    return low < n && (unsigned long)edits[low].position == slot;
+}
+
+/* One set through its column's postings (paged_unique_probes), when the
+ * base has them and a cursor fits the budget: the latest versions of the
+ * rows whose posting codes are the values' (the base's postings merged
+ * with the changed slots, pending writes among them), each compared
+ * exactly. *probed 0: the caller scans instead. A NULL value (NULLS NOT
+ * DISTINCT) has no posting: scan. */
+static db_status_t paged_unique_probe(db_stmt_t *s, paged_unique_set_t *set, db_edit_t *edits, size_t n,
+                                      int *probed)
+{
+    db_stmt_t reader;
+    db_unique_t *u;
+    const db_value_t *row, *value;
+    const void *key;
+    void *payload;
+    unsigned long *pairs;
+    size_t cursor, count, k, column;
+    db_status_t status, saved;
+    long code;
+    int exact, kind;
+    *probed = 0;
+    u = set->key;
+    column = u->columns[0];
+    kind = secondary_kind(s->table, column);
+    count = db_map_size(&set->values);
+    if (kind == POSTING_NONE || !count || !s->db->settings[DB_SETTING_PAGED_UNIQUE_PROBES]) return DB_OK;
+    saved = s->db->allocation_error;
+    pairs = (unsigned long *)db_alloc(s->db, count * 2 * sizeof(unsigned long));
+    if (!pairs) {
+        s->db->allocation_error = saved;
+        return DB_OK;
+    }
+    cursor = k = 0;
+    while (db_map_next(&set->values, &cursor, &key, &payload)) {
+        value = (const db_value_t *)key;
+        if (value->type == DB_NULL || posting_code(kind, value, 0, &code, &exact) != 1) {
+            db_free(s->db, pairs);
+            return DB_OK;
+        }
+        pairs[2 * k] = pairs[2 * k + 1] = code_key(code);
+        k++;
+    }
+    qsort(pairs, k, 2 * sizeof(unsigned long), compare_posting_pairs);
+    for (cursor = 0, count = 0; cursor < k; cursor++)
+        if (!count || pairs[2 * cursor] != pairs[2 * count - 2]) {
+            pairs[2 * count] = pairs[2 * count + 1] = pairs[2 * cursor];
+            count++;
+        }
+    table_scan(&reader, s->db, s->table);
+    reader.page_own = 1;
+    reader.page_columns[column] = 1;
+    reader.page_secondary_column = column;
+    status = db_disk_seek_secondary_intervals(&reader, pairs, count);
+    db_free(s->db, pairs);
+    if (status != DB_OK || !reader.disk_scan) {
+        db_disk_close(&reader);
+        return status;
+    }
+    *probed = 1;
+    while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
+        if (edits && paged_edited(edits, n, reader.disk_scan->slot - 1)) continue;
+        value = row + column;
+        if (value->type != DB_NULL && db_map_contains(&set->values, value)) {
+            status = db_unique_violation(s->db, u);
+            break;
+        }
+    }
+    db_disk_close(&reader);
+    db_add_page_stats(&s->page_stats, &reader.page_stats);
+    return status == DB_DONE ? DB_OK : status;
+}
+
+/* Probe the other proposed sets in a single forward pass. Check the
+ * latest versions, including pending writes. UPDATE edits follow
+ * physical order. */
+static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t **sets, size_t count,
                                      db_edit_t *edits, size_t n)
 {
     db_stmt_t reader;
@@ -916,15 +1009,15 @@ static db_status_t paged_unique_scan(db_stmt_t *s, paged_unique_set_t *sets, siz
     size_t i, j;
     table_scan(&reader, s->db, s->table);
     reader.page_own = 1;
-    for (j = 0; j < count; j++) reader.page_columns[sets[j].key->columns[0]] = 1;
+    for (j = 0; j < count; j++) reader.page_columns[sets[j]->key->columns[0]] = 1;
     i = 0;
     while ((status = db_disk_next(&reader, &row)) == DB_ROW) {
         if (edits && i < n && edits[i].position == reader.disk_scan->slot - 1) { i++; continue; }
         for (j = 0; j < count; j++) {
-            u = sets[j].key;
+            u = sets[j]->key;
             value = row + u->columns[0];
             if (value->type == DB_NULL && !u->nulls_not_distinct) continue;
-            if (db_map_contains(&sets[j].values, value)) {
+            if (db_map_contains(&sets[j]->values, value)) {
                 status = db_unique_violation(s->db, u);
                 break;
             }
@@ -961,7 +1054,19 @@ static db_status_t paged_unique_group(db_stmt_t *s, ds_vec_t *items, size_t firs
         else db_map_destroy(&sets[count].values);
         if (status != DB_OK) break;
     }
-    if (status == DB_OK && count) status = paged_unique_scan(s, sets, count, edits, n);
+    if (status == DB_OK && count) {
+        /* Sets with postings read only the rows with their codes; the
+         * others share one scan. */
+        paged_unique_set_t *scanned[DB_MAX_UNIQUES];
+        size_t left;
+        int probed;
+        left = 0;
+        for (i = 0; i < count && status == DB_OK; i++) {
+            status = paged_unique_probe(s, sets + i, edits, n, &probed);
+            if (!probed) scanned[left++] = sets + i;
+        }
+        if (status == DB_OK && left) status = paged_unique_scan(s, scanned, left, edits, n);
+    }
     while (count) db_map_destroy(&sets[--count].values);
     return status;
 }

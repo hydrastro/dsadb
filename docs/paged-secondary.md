@@ -156,13 +156,27 @@ nondeleted slot, even on a miss. Large deltas can make this expensive.
 Before staging an INSERT or UPDATE, the writer skips unchanged UNIQUE
 columns. For each changed column it checks for duplicates among the
 proposed rows, then removes keys already owned by those same slots.
-A swap or cycle that introduces no new key needs no validation scan.
-All remaining sets share one pass over the visible rows, including earlier
-pending changes. On memory pressure the writer retries in smaller groups
-before staging. At worst it checks one constraint at a time. A missing
-entry in a derived index never authorizes a write. Use
-`python3 bench/paged_unique.py --rows 100000` to check row counts and
-measure unrelated updates, swaps, fresh keys and inserts.
+A swap or cycle that introduces no new key needs no validation.
+The new keys of a column the base has postings for are looked up through
+them (`paged_unique_probes`, on by default; build option
+`DSADB_DEFAULT_PAGED_UNIQUE_PROBES`): the cursor reads the latest version
+of each row whose posting code is a new key's, the changed slots and
+earlier pending changes among them, and compares it exactly, so a check
+reads a few rows rather than the table. A NULL key of a NULLS NOT
+DISTINCT constraint has no posting, and a cursor needs memory for a
+stripe's postings and few enough changed slots (as for reads above): the
+remaining sets share one pass over the visible rows, the only check with
+the setting off. On memory pressure the writer retries in smaller groups
+before staging. At worst it checks one constraint at a time.
+
+`python3 bench/paged_unique.py --rows 100000` checks row counts and
+measures unrelated updates, swaps, fresh keys and inserts with the
+lookups and with the scan: on 200,000 rows here a fresh key took 2.6 ms
+looked up and 29 ms scanned, each including a process start.
+`tests/paged_unique_probes.py` runs random inserts, moves, swaps, cycles
+and deletes with frequent violations and colliding codes on BIGINT,
+TEXT, TIMESTAMP, DOUBLE and INTEGER keys, with lookups, with the scan
+and on a resident copy, which must agree on every outcome and row.
 
 Pinned readers keep the previous generation. Rollback restores the
 existing slot map, and reopen rebuilds it from the log.

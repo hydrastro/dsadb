@@ -753,6 +753,7 @@ bench-hybrid: $(PYTHON_MODULE)
 test-paged-secondary: test-postings $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/paged_secondary.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_typed.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/paged_unique_probes.py $(abspath $(PYTHON_MODULE))
 
 bench-paged-secondary: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/paged_secondary.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)

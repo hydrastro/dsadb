@@ -141,6 +141,9 @@
 #ifndef DSADB_DEFAULT_PAGED_SECONDARY_TYPES
 #define DSADB_DEFAULT_PAGED_SECONDARY_TYPES 1
 #endif
+#ifndef DSADB_DEFAULT_PAGED_UNIQUE_PROBES
+#define DSADB_DEFAULT_PAGED_UNIQUE_PROBES 1
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -514,7 +517,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_secondary_types", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_SECONDARY_TYPES,
       "with paged_secondary, build indexed images (v6, or v8 with wide keys) whose secondary postings "
       "also cover BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BINARY columns; off builds images older "
-      "readers open", NULL }
+      "readers open", NULL },
+    { "paged_unique_probes", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_UNIQUE_PROBES,
+      "the paged writer checks a UNIQUE key's new values through its column's postings, reading only the "
+      "rows with their codes; off reads every row of the table, as it does for keys without postings", NULL }
 };
 
 static int spec_kind(int kind)
@@ -695,6 +701,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
+    case DB_SETTING_PAGED_UNIQUE_PROBES:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

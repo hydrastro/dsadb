@@ -329,24 +329,37 @@ def grouped_uniques(folder):
         CREATE INDEX ix ON t(b);
         INSERT INTO t SELECT value,value%10,value,-value,value+2 FROM generate_series(1,1000);
         UPDATE t SET v=NULL WHERE k=3;""")
+    # New values are checked through the column's postings by default
+    # (paged_unique_probes), else by one scan of every row; a NULL among
+    # NULLS NOT DISTINCT values has no posting and scans.
+    scan = ("--set", "paged_unique_probes=off")
     writer = (*base, "--paged-write", "--scan-stats")
-    for sql, rows in [
-        ("UPDATE t SET b=99 WHERE k=1", 1),
-        ("UPDATE t SET u=u,v=v,z=z WHERE k=1", 1),
-        ("UPDATE t SET u=3-u,v=-3-v,z=7-z WHERE k IN (1,2)", 2),
-        ("UPDATE t SET v=CASE WHEN k=3 THEN -1 ELSE NULL END WHERE k IN (1,3)", 2),
-        ("UPDATE t SET u=2000,v=2000,z=2000 WHERE k=1", 1001),
-        ("INSERT INTO t VALUES(2000,1,2000,2000,2000)", 1000),
-        ("INSERT INTO t VALUES(2000,1,NULL,2000,NULL)", 1000),
+    for sql, rows, probed in [
+        ("UPDATE t SET b=99 WHERE k=1", 1, 1),
+        ("UPDATE t SET u=u,v=v,z=z WHERE k=1", 1, 1),
+        ("UPDATE t SET u=3-u,v=-3-v,z=7-z WHERE k IN (1,2)", 2, 2),
+        ("UPDATE t SET v=CASE WHEN k=3 THEN -1 ELSE NULL END WHERE k IN (1,3)", 2, 2),
+        ("UPDATE t SET u=2000,v=2000,z=2000 WHERE k=1", 1001, 1),
+        ("INSERT INTO t VALUES(2000,1,2000,2000,2000)", 1000, 0),
+        ("INSERT INTO t VALUES(2000,1,NULL,2000,NULL)", 1000, 0),
+        ("INSERT INTO t VALUES(2000,1,2000,2000,2000),(2001,1,2001,2001,2001)", 1000, 0),
     ]:
-        result = run(*writer, sql=f"BEGIN; {sql}; ROLLBACK")
+        result = run(*writer, *scan, sql=f"BEGIN; {sql}; ROLLBACK")
         assert counter(result, "base_rows") == rows, (sql, result.stderr)
+        result = run(*writer, sql=f"BEGIN; {sql}; ROLLBACK")
+        assert counter(result, "base_rows") == probed, (sql, result.stderr)
     for sql in ("UPDATE t SET u=1 WHERE k IN (1,2)",
                 "UPDATE t SET z=CASE WHEN k=1 THEN 3 ELSE 5 END WHERE k IN (1,2)",
                 "UPDATE t SET v=NULL WHERE k IN (1,3)",
-                "INSERT INTO t VALUES(2000,1,2000,2000,5)"):
-        result = run(*writer, sql=sql, fails=True)
-        assert "23505" in result.stderr, result.stderr
+                "UPDATE t SET v=NULL WHERE k=1",
+                "INSERT INTO t VALUES(2000,1,2000,2000,5)",
+                "INSERT INTO t VALUES(2000,1,2000,-999,2000)",
+                "INSERT INTO t VALUES(2000,1,1000,2000,2000)",
+                "INSERT INTO t VALUES(2000,1,2000,2000,2000),(2001,1,2001,-7,2001)",
+                "UPDATE t SET u=2000,v=NULL,z=2000 WHERE k=1"):
+        for options in ((), scan):
+            result = run(*writer, *options, sql=sql, fails=True)
+            assert "23505" in result.stderr, (sql, options, result.stderr)
     # The last constraint must still be checked when memory pressure
     # splits the validation into groups. Derive a limit from this build.
     columns = ",".join(f"a{i} INT UNIQUE" for i in range(10))
@@ -354,7 +367,7 @@ def grouped_uniques(folder):
     run(*base, "--vacuum-indexed", sql=f"CREATE TABLE s(k INT PRIMARY KEY,{columns});"
         + fill + " FROM generate_series(1,1000)")
     insert = fill + " FROM generate_series(1001,1250)"
-    args = (*writer, "--memory-stats", "--write-memory", "0")
+    args = (*writer, *scan, "--memory-stats", "--write-memory", "0")
     # Keep both the calibration and test below the optional 4 MiB pool threshold.
     result = run(*args, "--memory-limit", str(2 << 20), sql=f"BEGIN; {insert}; ROLLBACK")
     assert counter(result, "base_rows") == 1000

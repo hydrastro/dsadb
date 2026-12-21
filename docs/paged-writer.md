@@ -73,10 +73,13 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
 - BEGIN, COMMIT, ROLLBACK, nested savepoints, read-only transactions and
   CHECKPOINT outside transactions. Autocommit uses the same commit path.
 - With [paged_secondary](paged-secondary.md) enabled on a v2 base,
-  ordinary single-column integer secondary and UNIQUE keys are supported.
-  New UNIQUE values share a validation scan where the memory budget
-  permits. Unchanged keys and complete swaps skip that scan. ON CONFLICT
-  on tables with these unique keys still needs a resident writer.
+  ordinary single-column integer secondary and UNIQUE keys are supported,
+  and on a base with [typed keys](paged-secondary.md#typed-keys) those on
+  BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BYTEA columns too. New UNIQUE
+  values are looked up through the postings, or share a validation scan
+  ([how](paged-secondary.md#live-edits)). Unchanged keys and complete swaps
+  need neither. ON CONFLICT on tables with these unique keys still needs
+  a resident writer.
 - Use the resident writer for schema changes, other secondary and UNIQUE keys,
   identities, automatic keys, versioned tables, joined updates and
   multi-session work. A store with foreign keys, hidden

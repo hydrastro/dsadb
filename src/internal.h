@@ -2063,6 +2063,7 @@ enum {
     DB_SETTING_HYBRID_RECHECK_COST,
     DB_SETTING_PAGED_BIGINT_KEYS,
     DB_SETTING_PAGED_SECONDARY_TYPES,
+    DB_SETTING_PAGED_UNIQUE_PROBES,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
