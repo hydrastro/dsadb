@@ -2430,13 +2430,15 @@ static PyObject *Connection_get_paged_spill_stats(Connection *c, void *closure)
     (void)closure;
     if (check_open(c) < 0) return NULL;
     if (!db_paged_spill_stats(c->db, &stats)) Py_RETURN_NONE;
-    return Py_BuildValue("{s:k,s:K,s:K,s:K,s:K,s:K,s:K}", "files", stats.files,
+    return Py_BuildValue("{s:k,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:k,s:k}", "files", stats.files,
         "file_limit", (unsigned long long)stats.file_limit,
         "memory_threshold", (unsigned long long)stats.memory_threshold,
         "active_bytes", (unsigned long long)stats.active_bytes,
         "peak_bytes", (unsigned long long)stats.peak_bytes,
         "bytes_read", (unsigned long long)stats.bytes_read,
-        "bytes_written", (unsigned long long)stats.bytes_written);
+        "bytes_written", (unsigned long long)stats.bytes_written,
+        "undo_memory", (unsigned long long)stats.undo_memory,
+        "undo_pages", stats.undo_pages, "undo_peak_pages", stats.undo_peak_pages);
 }
 
 static PyObject *Connection_get_paged_write_stats(Connection *c, void *closure)

@@ -1496,9 +1496,11 @@ int main(int argc, char **argv)
         db_paged_spill_stats_t spill;
         if (db_paged_spill_stats(db, &spill))
             fprintf(stderr, "write_memory=%lu spill_limit=%lu spill_files=%lu spill_active=%lu spill_peak=%lu "
-                    "spill_read=%lu spill_written=%lu\n", (unsigned long)spill.memory_threshold,
-                    (unsigned long)spill.file_limit, spill.files, (unsigned long)spill.active_bytes, (unsigned long)spill.peak_bytes,
-                    (unsigned long)spill.bytes_read, (unsigned long)spill.bytes_written);
+                    "spill_read=%lu spill_written=%lu undo_memory=%lu undo_pages=%lu undo_peak_pages=%lu\n",
+                    (unsigned long)spill.memory_threshold, (unsigned long)spill.file_limit, spill.files,
+                    (unsigned long)spill.active_bytes, (unsigned long)spill.peak_bytes,
+                    (unsigned long)spill.bytes_read, (unsigned long)spill.bytes_written,
+                    (unsigned long)spill.undo_memory, spill.undo_pages, spill.undo_peak_pages);
     }
     if (show_stats & 4) {
         db_indexed_stats_t ix;

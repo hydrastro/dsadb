@@ -376,16 +376,29 @@ memory, 64 bytes of hash entries (a 24-byte version under a 32-bit
 slot, a 32-bit owner under its encoded key; the edits of indexed tables
 live in the version), 73 to 146 bytes as the tables fill; half a million
 updated rows retain 69 MB here, 140 MB before. Past `paged_tail_rows`
-they move to pages. Undo metadata,
-savepoints, checksums and WAL frame locations can still exhaust memory,
-and so can the rows of the statements that hold them all and RETURNING
-batches. Optional change-stream capture
-can additionally buffer a whole commit. `tests/paged_batches.py` compares
-batched statements with a resident copy, failing batches included.
+they move to pages, in runs of 8,192 so that a move needs a bounded
+amount of memory however far level 0 has grown.
+
+A statement's undo before-images (40 bytes a changed slot) stay in
+memory up to a sixteenth of the memory budget; a larger statement's go
+to the pages of a private file, sealed like the store, which a rollback
+reads back a page at a time, moving the restored tail to pages as it
+grows. Under 64 MiB, one transaction inserted 2.5 million rows and
+updated a third of them (a 722 MB store, peak 62 MB) and committed in
+29 s; reopening replayed it in 16 s (peak 40 MB), and deleting half the
+rows and rolling back took 18 s (peak 64 MB). Killed right after the
+commit, the store reopened under 64 MiB with every row (peak 51 MB);
+killed before it, with none of them. Many statements in one
+transaction still keep a small record each, and savepoints, checksums
+and WAL frame locations, the rows of the statements that hold them all,
+RETURNING batches and optional change-stream capture can still exhaust
+memory. `tests/paged_batches.py` compares batched statements with a
+resident copy, failing batches and rollbacks from undo pages included.
 
 `db_paged_spill_stats` and Python `db.paged_spill_stats` report the
 threshold, current and maximum logical file bytes, file count and cumulative
-I/O. Python `db.memory_stats` exposes used, peak and limit in bytes.
+I/O, and the undo before-images in memory and on pages (now and at the
+most). Python `db.memory_stats` exposes used, peak and limit in bytes.
 The CLI prints spill counters with either `--memory-stats` or `--scan-stats`.
 
 ```sh

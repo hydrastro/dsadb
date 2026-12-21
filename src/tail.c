@@ -589,6 +589,10 @@ static int compare_owners(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* Level 0 moves in runs of this many entries, each sorted: a move needs
+ * that much memory, however large level 0 has grown. */
+#define MOVE_RUN 8192
+
 static db_status_t move_versions(db_tail_t *t)
 {
     live_level1_t *l;
@@ -598,32 +602,44 @@ static db_status_t move_versions(db_tail_t *t)
     size_t i, n;
     ds_status_t rc;
     db_status_t status;
+    live_u32_t key;
     l = t->level1;
-    n = ds_rh_map_size(&t->versions);
-    if (!n) return DB_OK;
-    list = (version_entry_t *)db_alloc(t->db, n * sizeof(*list));
+    if (!ds_rh_map_size(&t->versions)) return DB_OK;
+    list = (version_entry_t *)db_alloc(t->db, MOVE_RUN * sizeof(*list));
     if (!list) return db_alloc_error(t->db);
-    i = n = 0;
-    while (ds_rh_map_next(&t->versions, &i, &k, &v)) {
-        list[n].slot = (unsigned long)*(const live_u32_t *)k;
-        list[n].version = *(const live_version_t *)v;
-        n++;
-    }
-    qsort(list, n, sizeof(*list), compare_versions);
-    status = present_grow(t, list[n - 1].slot);
-    for (i = 0; i < n && status == DB_OK; i++) {
-        if (!list[i].version.id) {
-            if (!present(l, list[i].slot)) continue;
-            rc = ds_pbtree_remove(&l->trees[TREE_VERSIONS].tree, list[i].slot);
-            if (rc == DS_OK || rc == DS_NOT_FOUND) mark_present(l, list[i].slot, 0);
-        } else {
-            rc = ds_pbtree_put(&l->trees[TREE_VERSIONS].tree, list[i].slot, &list[i].version);
-            if (rc == DS_OK || rc == DS_EXISTS) mark_present(l, list[i].slot, 1);
+    status = DB_OK;
+    while (status == DB_OK && ds_rh_map_size(&t->versions)) {
+        /* A run of entries, sorted; on the pages, they leave level 0. */
+        i = n = 0;
+        while (n < MOVE_RUN && ds_rh_map_next(&t->versions, &i, &k, &v)) {
+            list[n].slot = (unsigned long)*(const live_u32_t *)k;
+            list[n].version = *(const live_version_t *)v;
+            n++;
         }
-        if (rc != DS_OK && rc != DS_EXISTS && rc != DS_NOT_FOUND) status = tree_error(t->db, rc);
+        qsort(list, n, sizeof(*list), compare_versions);
+        status = present_grow(t, list[n - 1].slot);
+        for (i = 0; i < n && status == DB_OK; i++) {
+            rc = DS_OK;
+            if (!list[i].version.id) {
+                if (present(l, list[i].slot)) {
+                    rc = ds_pbtree_remove(&l->trees[TREE_VERSIONS].tree, list[i].slot);
+                    if (rc == DS_OK || rc == DS_NOT_FOUND) mark_present(l, list[i].slot, 0);
+                }
+            } else {
+                rc = ds_pbtree_put(&l->trees[TREE_VERSIONS].tree, list[i].slot, &list[i].version);
+                if (rc == DS_OK || rc == DS_EXISTS) mark_present(l, list[i].slot, 1);
+            }
+            if (rc != DS_OK && rc != DS_EXISTS && rc != DS_NOT_FOUND) status = tree_error(t->db, rc);
+        }
+        /* Those that reached the pages leave level 0: a failure keeps the
+         * rest there, still shadowing whatever got through. */
+        for (n = i, i = 0; i < n; i++) {
+            if (status != DB_OK && i == n - 1) break;
+            key = (live_u32_t)list[i].slot;
+            (void)ds_rh_map_remove(&t->versions, &key, NULL);
+        }
     }
     db_free(t->db, list);
-    if (status == DB_OK) ds_rh_map_clear(&t->versions);
     return status;
 }
 
@@ -642,40 +658,43 @@ static db_status_t move_owners(db_tail_t *t)
     if (!n) return DB_OK;
     status = bloom_grow(t, (unsigned long)n);
     if (status != DB_OK) return status;
-    list = (owner_entry_t *)db_alloc(t->db, n * sizeof(*list));
+    list = (owner_entry_t *)db_alloc(t->db, MOVE_RUN * sizeof(*list));
     if (!list) return db_alloc_error(t->db);
-    i = n = 0;
-    while (ds_rh_map_next(&t->owners, &i, &k, &v)) {
-        list[n].key = *(const unsigned long *)k;
-        list[n].slot = *(const live_u32_t *)v;
-        n++;
-    }
-    qsort(list, n, sizeof(*list), compare_owners);
-    status = DB_OK;
-    for (i = 0; i < n && status == DB_OK; i++) {
-        if ((unsigned long)list[i].slot == LIVE_MAX) {
-            status = level1_owner(t, list[i].key, &slot);
-            if (status != DB_ROW) {
-                if (status == DB_DONE) status = DB_OK;
-                continue;
-            }
-            status = DB_OK;
-            rc = ds_pbtree_remove(&l->trees[TREE_OWNERS].tree, list[i].key);
-            if (rc == DS_OK || rc == DS_NOT_FOUND) rc = ds_pbtree_remove(&l->trees[TREE_MIRROR].tree, ~list[i].key);
-        } else {
-            rc = ds_pbtree_put(&l->trees[TREE_OWNERS].tree, list[i].key, &list[i].slot);
-            if (rc == DS_OK || rc == DS_EXISTS) {
-                bloom_add(l, list[i].key);
-                rc = ds_pbtree_put(&l->trees[TREE_MIRROR].tree, ~list[i].key, &list[i].slot);
-            }
+    while (status == DB_OK && ds_rh_map_size(&t->owners)) {
+        i = n = 0;
+        while (n < MOVE_RUN && ds_rh_map_next(&t->owners, &i, &k, &v)) {
+            list[n].key = *(const unsigned long *)k;
+            list[n].slot = *(const live_u32_t *)v;
+            n++;
         }
-        if (rc != DS_OK && rc != DS_EXISTS && rc != DS_NOT_FOUND) status = tree_error(t->db, rc);
-    }
-    db_free(t->db, list);
-    if (status == DB_OK) {
-        ds_rh_map_clear(&t->owners);
+        qsort(list, n, sizeof(*list), compare_owners);
+        for (i = 0; i < n && status == DB_OK; i++) {
+            if ((unsigned long)list[i].slot == LIVE_MAX) {
+                status = level1_owner(t, list[i].key, &slot);
+                if (status != DB_ROW) {
+                    if (status == DB_DONE) status = DB_OK;
+                    continue;
+                }
+                status = DB_OK;
+                rc = ds_pbtree_remove(&l->trees[TREE_OWNERS].tree, list[i].key);
+                if (rc == DS_OK || rc == DS_NOT_FOUND)
+                    rc = ds_pbtree_remove(&l->trees[TREE_MIRROR].tree, ~list[i].key);
+            } else {
+                rc = ds_pbtree_put(&l->trees[TREE_OWNERS].tree, list[i].key, &list[i].slot);
+                if (rc == DS_OK || rc == DS_EXISTS) {
+                    bloom_add(l, list[i].key);
+                    rc = ds_pbtree_put(&l->trees[TREE_MIRROR].tree, ~list[i].key, &list[i].slot);
+                }
+            }
+            if (rc != DS_OK && rc != DS_EXISTS && rc != DS_NOT_FOUND) status = tree_error(t->db, rc);
+        }
+        for (n = i, i = 0; i < n; i++) {
+            if (status != DB_OK && i == n - 1) break;
+            (void)ds_rh_map_remove(&t->owners, &list[i].key, NULL);
+        }
         forget_order(t);
     }
+    db_free(t->db, list);
     return status;
 }
 

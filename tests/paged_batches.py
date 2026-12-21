@@ -18,10 +18,12 @@ behave as with all rows at once. COPY ... FROM reads its file copy_rows
 rows at a time into the same batches: a duplicate key, a UNIQUE value, a
 CHECK or a value that does not convert in a late piece leaves nothing,
 as do the same files read whole, and under 48 MiB a file that fails
-read whole goes in a piece at a time.
+read whole goes in a piece at a time. Under 48 MiB a large statement's
+undo before-images go to pages, and rollbacks restore from them.
 """
 from pathlib import Path
 import importlib.util
+import os
 import random
 import sys
 import tempfile
@@ -338,6 +340,75 @@ def copies(root):
         db.integrity_check()
 
 
+def undo_pages(root):
+    """Under 48 MiB a large statement's undo before-images go to the
+    writer's private pages; ROLLBACK TO a savepoint and ROLLBACK restore
+    the tail from them as from memory, against a resident copy."""
+    paged, shadow = root / "undo_paged", root / "undo_shadow"
+    for path, settings in ((paged, ("SET paged_secondary = on",)), (shadow, ())):
+        with dsadb.connect(live=str(path), memory_limit=1 << 30) as db:
+            for sql in settings + SCHEMA:
+                db.execute(sql)
+            db.execute("INSERT INTO t SELECT value, value % 97, 'row ' || CAST(value AS TEXT), value, value "
+                       "FROM generate_series(1, 200000)")
+            db.vacuum_indexed()
+    with dsadb.connect(live=str(paged), paged_write=True, memory_limit=48 << 20) as p, \
+            dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        p.execute("SET paged_secondary = on")
+        for c in (p, r):
+            c.execute("BEGIN")
+            c.execute("UPDATE t SET a = a + 1 WHERE k % 2 = 0")
+        stats = p.paged_spill_stats
+        check(stats["undo_pages"] > 0, True, ("before-images on pages", stats))
+        for c in (p, r):
+            c.execute("SAVEPOINT s")
+            c.execute("DELETE FROM t WHERE k % 3 = 0")
+            c.execute("UPDATE t SET b = 'changed' WHERE k % 5 = 0")
+        check(p.execute("SELECT COUNT(*), SUM(a) FROM t WHERE b = 'changed'"),
+              r.execute("SELECT COUNT(*), SUM(a) FROM t WHERE b = 'changed'"), "inside the savepoint")
+        for c in (p, r):
+            c.execute("ROLLBACK TO s")
+        check(p.execute(ALL), r.execute(ALL), "rolled back to the savepoint from pages")
+        check(p.execute("SELECT k FROM t WHERE a = 5 ORDER BY k"), r.execute("SELECT k FROM t WHERE a = 5 ORDER BY k"),
+              "secondary probe after the rollback")
+        for c in (p, r):
+            c.execute("ROLLBACK")
+        check(p.execute(ALL), r.execute(ALL), "rolled back from pages")
+        check(p.paged_spill_stats["undo_pages"], 0, "the undo pages let go")
+        for c in (p, r):
+            c.execute("UPDATE t SET c = c + 1 WHERE k % 4 = 1")
+        check(p.execute(ALL), r.execute(ALL), "committed after")
+        p.integrity_check()
+    with dsadb.connect(live=str(paged), reader=True) as p, \
+            dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        check(p.execute(ALL), r.execute(ALL), "undo pages reopened")
+    # Killed with its undo on pages: before the commit nothing of it
+    # survives, after it everything does.
+    for commit in (False, True):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                p = dsadb.connect(live=str(paged), paged_write=True, memory_limit=48 << 20)
+                p.execute("SET paged_secondary = on")
+                p.execute("BEGIN")
+                p.execute("UPDATE t SET c = c + 7 WHERE k % 2 = 1")
+                code = 0 if p.paged_spill_stats["undo_pages"] > 0 else 3
+                if commit:
+                    p.execute("COMMIT")
+            except BaseException:
+                code = 4
+            os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        check(os.WEXITSTATUS(status), 0, ("killed with undo pages", commit))
+        with dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+            if commit:
+                r.execute("UPDATE t SET c = c + 7 WHERE k % 2 = 1")
+            expected = r.execute(ALL)
+        with dsadb.connect(live=str(paged), paged_write=True, memory_limit=48 << 20) as p:
+            check(p.execute(ALL), expected, ("reopened after the kill", commit))
+            p.integrity_check()
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     counts = history(root)
@@ -345,5 +416,6 @@ with tempfile.TemporaryDirectory() as work:
     memory(root)
     inserts(root)
     copies(root)
+    undo_pages(root)
 print("paged statement batches: %d checks passed (%d done, %d refused)" %
       (CHECKS[0], counts.get("done", 0), counts.get("CONSTRAINT", 0)))

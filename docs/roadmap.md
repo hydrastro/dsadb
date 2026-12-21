@@ -234,12 +234,16 @@ privileges and policies and ranks exactly.
   alongside pinned generations and reclaim old trees safely, so that
   compaction can run online and replay stops growing with the tail.
 - **Transactions larger than memory (S05).** The paged writer spills its
-  private payloads and groups undo metadata, a large UPDATE or DELETE
-  stages its rows [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)
-  under memory pressure, an INSERT too, a DELETE keeps only slots,
-  changed slots keep compact versions and move to pages (S03), and COPY
-  reads its file a piece at a time. Extend the bound to prepared state
-  and resident sessions.
+  private payloads, a large statement stages its rows
+  [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)
+  under memory pressure, a DELETE keeps only slots, changed slots keep
+  compact versions and move to pages (S03), a large statement's undo
+  goes to pages, and COPY reads its file a piece at a time: under
+  64 MiB, a transaction of 2.5 million inserts and 833,000 updates (a
+  722 MB store) commits, rolls back, and recovers after a kill before
+  or after its commit. Left: a transaction of many small statements
+  keeps a small record for each, and prepared state and resident
+  sessions are bounded by memory.
 - **Write-optimized tables (W03).** An LSM table option beside the B+
   tree: recent writes in memory, sorted runs with Bloom filters, and
   compaction, under the same log, snapshots and constraints. CQL's

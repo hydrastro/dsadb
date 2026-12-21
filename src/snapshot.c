@@ -112,6 +112,14 @@ typedef struct db_paged_writer {
     size_t prefix;
     unsigned char head[DB_PAGE_BYTES];
     db_paged_write_stats_t stats;
+    /* Undo before-images past a sixteenth of the memory budget go to
+     * the pages of a private file, sealed like the store (paged_writer.inc):
+     * undo_pages of them in use, undo_memory bytes still in memory. */
+    ds_page_store_t undo_store;
+    db_keyring_t *undo_keys;
+    int undo_open;
+    unsigned long undo_pages, undo_peak_pages;
+    size_t undo_memory;
 } db_paged_writer_t;
 
 static db_status_t pending_append(db_t *db, const unsigned char *p, size_t size);

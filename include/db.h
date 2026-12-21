@@ -327,9 +327,14 @@ db_status_t db_set_paged_write_memory(db_t *db, size_t limit);
 /* Maximum length of a private transaction file. Zero prohibits disk
  * spill. The default is (size_t)-1. In-memory changes are unaffected. */
 db_status_t db_set_paged_spill_limit(db_t *db, size_t limit);
+/* Also the transaction's undo before-images: bytes in memory, and pages
+ * of them on the writer's private undo file now and at the most, once a
+ * sixteenth of the memory budget would be passed. */
 typedef struct db_paged_spill_stats {
     size_t memory_threshold, file_limit, active_bytes, peak_bytes, bytes_read, bytes_written;
     unsigned long files;
+    size_t undo_memory;
+    unsigned long undo_pages, undo_peak_pages;
 } db_paged_spill_stats_t;
 int db_paged_spill_stats(const db_t *db, db_paged_spill_stats_t *out);
 
