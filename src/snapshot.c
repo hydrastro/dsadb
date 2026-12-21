@@ -1318,11 +1318,21 @@ static void read_page(snapshot_stream_t *s)
         if (s->page[i] != 0) { corrupt(s); return; }
 }
 
+/* Bytes of the current page a read may take at once: none for an
+ * in-memory image, a stream that copies what it reads, or a failed one. */
+#define PAGE_ROOM(s) ((s)->page && !(s)->bytes_in && !(s)->read_tee && (s)->status == DB_OK ? \
+                      (s)->used - (s)->position : 0)
+
 static void read_bytes(snapshot_stream_t *s, void *target, size_t size)
 {
     unsigned char *p;
     size_t n;
     p = (unsigned char *)target;
+    if (size <= PAGE_ROOM(s)) {
+        if (p) memcpy(p, s->page + HEADER_BYTES + s->position, size);
+        s->position += size;
+        return;
+    }
     if (s->bytes_in) {
         if (s->status != DB_OK) return;
         if (size > s->bytes_size - s->bytes_at) { corrupt(s); return; }
@@ -1351,6 +1361,10 @@ static void read_bytes(snapshot_stream_t *s, void *target, size_t size)
 static unsigned long read_u32(snapshot_stream_t *s)
 {
     unsigned char b[4];
+    if (PAGE_ROOM(s) >= 4) {
+        s->position += 4;
+        return get32(s->page + HEADER_BYTES + s->position - 4);
+    }
     read_bytes(s, b, sizeof(b));
     return s->status == DB_OK ? get32(b) : 0;
 }
@@ -1358,6 +1372,7 @@ static unsigned long read_u32(snapshot_stream_t *s)
 static int read_byte(snapshot_stream_t *s)
 {
     unsigned char b;
+    if (PAGE_ROOM(s)) return s->page[HEADER_BYTES + s->position++];
     b = 0;
     read_bytes(s, &b, 1);
     return b;
