@@ -162,6 +162,9 @@
 #ifndef DSADB_DEFAULT_PAGED_RUN_LIMIT
 #define DSADB_DEFAULT_PAGED_RUN_LIMIT 16
 #endif
+#ifndef DSADB_DEFAULT_PAGED_MERGE_PACE
+#define DSADB_DEFAULT_PAGED_MERGE_PACE 8
+#endif
 #ifndef DSADB_DEFAULT_PAGED_TAIL_ROWS
 #define DSADB_DEFAULT_PAGED_TAIL_ROWS 0
 #endif
@@ -580,7 +583,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "zero: as many as its tail keeps in memory (paged_tail_rows)", NULL },
     { "paged_run_limit", SETTING_INT, 2, 1024, DSADB_DEFAULT_PAGED_RUN_LIMIT,
       "durable runs a paged store keeps before a writer merges them all into one (four runs of like size "
-      "merge before)", NULL }
+      "merge before)", NULL },
+    { "paged_merge_pace", SETTING_INT, 0, 1024, DSADB_DEFAULT_PAGED_MERGE_PACE,
+      "entries of a merge of runs in progress a paged writer writes after a commit per slot it changed (at "
+      "least 4096 a commit), so a merge spreads over commits; zero merges at once", NULL }
 };
 
 static int spec_kind(int kind)
@@ -763,7 +769,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
     case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS: case DB_SETTING_PAGED_RUNS:
-    case DB_SETTING_PAGED_RUN_ROWS: case DB_SETTING_PAGED_RUN_LIMIT:
+    case DB_SETTING_PAGED_RUN_ROWS: case DB_SETTING_PAGED_RUN_LIMIT: case DB_SETTING_PAGED_MERGE_PACE:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

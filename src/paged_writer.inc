@@ -785,6 +785,7 @@ db_status_t db_paged_commit(db_t *db)
     paged_undo_t *entry;
     db_status_t status;
     size_t i, n;
+    unsigned long changed;
     w = db->writer;
     n = db_paged_pending(db);
     if (!n) return DB_OK;
@@ -794,8 +795,10 @@ db_status_t db_paged_commit(db_t *db)
     w->stats.commits++;
     w->stats.records += n;
     db_live_index_segment(db);
+    changed = 0;
     for (i = 0; i < ds_vec_size(&w->undo); i++) {
         entry = (paged_undo_t *)ds_vec_at(&w->undo, i);
+        changed += entry->count;
         if (entry->kind == ST_INSERT) {
             w->stats.inserts += entry->count;
             entry->table->stat_inserted += entry->count;
@@ -817,7 +820,7 @@ db_status_t db_paged_commit(db_t *db)
     if (db->settings[DB_SETTING_PAGED_RUNS]) {
         db_error_t saved;
         saved = db->error;
-        if (db_paged_runs_flush(db, 0) != DB_OK && db->paged) db->paged->run_failures++;
+        if (db_paged_runs_flush(db, 0, changed) != DB_OK && db->paged) db->paged->run_failures++;
         db->error = saved;
     }
     return DB_OK;

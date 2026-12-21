@@ -255,12 +255,13 @@ int db_live_index_stats(db_t *db, db_live_index_stats_t *out);
  * the tables that gave them up past a sixteenth of the memory budget
  * (codes_dropped: their secondary probes read every changed slot).
  * Nonzero if some table has a tail. */
-/* runs: the durable runs the tails read (paged_runs), counted once per
- * table; run_slots their versions; flushes and merges this handle wrote. */
+/* runs: the store's durable runs the tails read (paged_runs); run_slots
+ * their versions; flushes and merges this handle wrote, and merging 1
+ * while a merge is spread over commits (paged_merge_pace). */
 typedef struct db_live_tail_stats {
     unsigned long memory_slots, page_slots, page_keys, moves, pages;
     unsigned long codes, codes_dropped;
-    unsigned long runs, run_slots, flushes, merges;
+    unsigned long runs, run_slots, flushes, merges, merging;
 } db_live_tail_stats_t;
 int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out);
 /* Validate the current catalog, row IDs, live counts and primary keys.

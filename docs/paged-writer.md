@@ -256,8 +256,13 @@ smallest) merge into one, again while they can, so runs grow by fours
 and an entry is written again once a size; past `paged_run_limit` runs
 (16) all of them merge. A merge takes the newest version and owner of
 each slot and key, all the codes, and each table's newest state; the
-manifest then names the merged run, and the files it replaced are
-removed (readers that opened them keep them until they close). An online
+manifest then names the merged run in the place of its inputs, and the
+files it replaced are removed (readers that opened them keep them until
+they close). A merge is spread over the commits after it begins: each
+writes `paged_merge_pace` of its entries per slot it changed (8; at
+least 4096 a commit), so no one commit pays for it all, unless the runs
+pile up past `paged_run_limit` and it finishes at once; zero merges at
+once. An online
 compaction folds the runs into the new base, and a compaction, rewind or
 refresh in place removes them, since they name segments no longer there.
 

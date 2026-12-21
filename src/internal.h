@@ -2088,6 +2088,7 @@ enum {
     DB_SETTING_PAGED_RUNS,
     DB_SETTING_PAGED_RUN_ROWS,
     DB_SETTING_PAGED_RUN_LIMIT,
+    DB_SETTING_PAGED_MERGE_PACE,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -4767,6 +4768,7 @@ typedef struct db_paged_state {
      * change, a sequence, a write to a table without a live index): no
      * run is written until the next compaction. */
     int runs_blocked;
+    void *merge;                    /* A merge in progress (snapshot.c). */
 } db_paged_state_t;
 /* db->paged, made if missing: NULL without memory. */
 db_paged_state_t *db_paged_state_of(db_t *db);

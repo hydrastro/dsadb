@@ -15,7 +15,9 @@ and replays only the segments after the newest.
   and under a budget too small for the runs' bitmaps and filters;
 - secondary probes and ordered reads through the runs' codes and keys;
 - readers opening in a loop while the writer flushes and merges;
-- no runs over a schema change or a sequence's step until a compaction.
+- no runs over a schema change or a sequence's step until a compaction;
+- a run's file or the manifest blocked: the changes stay in the tail;
+- a merge spread over commits, readers during it, a writer closed in it.
 
 Usage: python3 tests/paged_runs.py MODULE
 """
@@ -335,8 +337,73 @@ def blocked(root):
         check(db.execute("SELECT nextval('s')"), [(2,)], "the sequence's state")
 
 
+def failures(root):
+    """A run's file, or the manifest's, blocked by a directory of its name:
+    the flush fails, its changes stay in the tail, the commits stand and
+    readers see them; unblocked, the next commit's flush writes them."""
+    for blocker in ("dsadb.run-1", "dsadb.runs.new"):
+        path, shadow = root / ("fail-" + blocker), root / ("fail-shadow-" + blocker)
+        seed(path)
+        seed(shadow, secondary=False)
+        h = History(33)
+        with writer(path) as w, dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+            (path / blocker).mkdir()
+            for _ in range(10):
+                apply((w, r), h.statements())
+            check(w.live_tail_stats["flushes"], 0, ("no run past", blocker))
+            check(sorted(n for n in os.listdir(path) if n.startswith("dsadb.run") and n != blocker), [],
+                  ("nothing of the failed runs left", blocker))
+            compare(w, r, ("the writer with its changes in the tail", blocker))
+            with dsadb.connect(live=str(path), reader=True) as c:
+                compare(c, r, ("a reader replaying them", blocker))
+            (path / blocker).rmdir()
+            apply((w, r), h.statements())
+            check(w.live_tail_stats["flushes"], 1, ("then a run", blocker))
+            compare(w, r, ("after the run", blocker))
+        with dsadb.connect(live=str(path), reader=True) as c, \
+                dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+            compare(c, r, ("a reader of the run", blocker))
+
+
+def paced(root):
+    """A merge spread over commits (paged_merge_pace): readers opened while
+    it runs see every commit, its unfinished file is no manifest's, a writer
+    closed in the middle removes it, and the next one merges again."""
+    path, shadow = root / "paced", root / "paced_shadow"
+    seed(path)
+    seed(shadow, secondary=False)
+    h = History(44)
+    with dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        w = writer(path)
+        w.execute("SET paged_merge_pace = 1")
+        for _ in range(200):
+            apply((w, r), h.statements())
+            if w.live_tail_stats["merging"]:
+                break
+        check(w.live_tail_stats["merging"], 1, "a merge over commits")
+        with dsadb.connect(live=str(path), reader=True) as c:
+            compare(c, r, "a reader during the merge")
+        listed = set((path / "dsadb.runs").read_text().split("\n")[2:]) - {""}
+        files = set(n[len("dsadb.run-"):] for n in os.listdir(path) if n.startswith("dsadb.run-"))
+        check(len(files - listed), 1, ("the merge's unfinished run, no manifest's", files, listed))
+        w.close()
+        files = set(n[len("dsadb.run-"):] for n in os.listdir(path) if n.startswith("dsadb.run-"))
+        check(files, listed, "closed in the middle, the writer removes it")
+        w = writer(path)
+        w.execute("SET paged_merge_pace = 1")
+        for _ in range(60):
+            apply((w, r), h.statements())
+        check(w.live_tail_stats["merges"] > 0, True, ("merged by the next writer", w.live_tail_stats))
+        compare(w, r, "after the merges")
+        w.close()
+        with dsadb.connect(live=str(path), reader=True) as c:
+            compare(c, r, "a reader after the merges")
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
+    paced(root)
+    failures(root)
     blocked(root)
     race(root)
     histories(root)

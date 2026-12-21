@@ -47,7 +47,7 @@ db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t
 db_status_t db_paged_rebase(db_t *db);
 /* After a commit: the tails' changes into a durable run once they pass
  * paged_run_rows (force: whatever they are, even with paged_runs off). */
-db_status_t db_paged_runs_flush(db_t *db, int force);
+db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed);
 void db_paged_runs_close(db_t *db);
 void db_paged_state_free(db_t *db);
 db_status_t db_live_compact_online(db_t *db);

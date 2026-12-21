@@ -2243,6 +2243,7 @@ int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out)
     out->runs = (unsigned long)db->paged->run_count;
     out->flushes = db->paged->run_flushes;
     out->merges = db->paged->run_merges;
+    out->merging = db->paged->merge != NULL;
     return any || db->paged->run_count || db->paged->run_flushes;
 }
 
@@ -6433,10 +6434,13 @@ db_paged_state_t *db_paged_state_of(db_t *db)
     return db->paged;
 }
 
+static void merge_abandon(db_t *db);
+
 static void release_runs(db_t *db)
 {
     size_t k;
     if (!db->paged) return;
+    merge_abandon(db);
     for (k = 0; k < db->paged->run_count; k++) db_run_release(db->paged->runs[k]);
     db_free(db, db->paged->runs);
     db_free(db, db->paged->run_ids);
@@ -6607,8 +6611,9 @@ static void run_head(db_t *db, unsigned long id, db_run_head_t *head)
 }
 
 /* A run just written: opened again for reading, then named by the
- * manifest after the store's first keep runs, in place of the others. */
-static db_status_t publish_run(db_t *db, unsigned long id, size_t keep, db_run_t **out)
+ * manifest in place of the store's runs from the from-th, count of them
+ * (none: after them all). */
+static db_status_t publish_run(db_t *db, unsigned long id, size_t from, size_t count, db_run_t **out)
 {
     unsigned long *ids;
     db_run_t **runs;
@@ -6620,19 +6625,21 @@ static db_status_t publish_run(db_t *db, unsigned long id, size_t keep, db_run_t
     if (fd < 0) return db_fail(db, DB_IO, 0, "cannot open a run just written");
     status = db_run_open(db, fd, out);
     if (status != DB_OK) return status;
-    n = keep + 1;
+    n = db->paged->run_count - count + 1;
     ids = (unsigned long *)db_alloc(db, n * sizeof(unsigned long));
     runs = (db_run_t **)db_alloc(db, n * sizeof(db_run_t *));
     if (!ids || !runs) status = db_alloc_error(db);
     if (status == DB_OK) {
-        if (keep) {
-            memcpy(ids, db->paged->run_ids, keep * sizeof(unsigned long));
-            memcpy(runs, db->paged->runs, keep * sizeof(db_run_t *));
+        size_t k, at;
+        for (k = 0, at = 0; k < db->paged->run_count; k++) {
+            if (k == from) { ids[at] = id; runs[at++] = *out; }
+            if (k >= from && k < from + count) continue;
+            ids[at] = db->paged->run_ids[k];
+            runs[at++] = db->paged->runs[k];
         }
-        ids[n - 1] = id;
-        runs[n - 1] = *out;
+        if (from == db->paged->run_count) { ids[at] = id; runs[at++] = *out; }
         status = db_live_runs_publish(db, ids, n);
-        if (status == DB_OK) db_live_run_crash_point(db, keep == db->paged->run_count ? 2 : 4);
+        if (status == DB_OK) db_live_run_crash_point(db, count ? 4 : 2);
     }
     if (status != DB_OK) {
         db_free(db, ids);
@@ -6643,7 +6650,7 @@ static db_status_t publish_run(db_t *db, unsigned long id, size_t keep, db_run_t
     }
     {
         size_t k;
-        for (k = keep; k < db->paged->run_count; k++) {
+        for (k = from; k < from + count; k++) {
             db_live_run_remove(db, db->paged->run_ids[k]);
             db_run_release(db->paged->runs[k]);
         }
@@ -6656,111 +6663,172 @@ static db_status_t publish_run(db_t *db, unsigned long id, size_t keep, db_run_t
     return DB_OK;
 }
 
-/* The runs from the from-th on, merged into one: versions and owners the
- * newest run's, codes all of them, each table's state its newest; the
- * manifest then names it after the older runs, and the merged files go
- * (readers that have them keep them). Runs of a contiguous age only, so
- * that newer still shadows older. */
-static db_status_t merge_runs(db_t *db, size_t from)
-{
+/* A merge of runs (runs.c), done a step at a time after commits: runs
+ * from-th to from + count - 1 of the store's list (contiguous in age, so
+ * that newer still shadows older) into one new run, a table at a time,
+ * each table's versions, owners and code sets in order, then its newest
+ * state. Its inputs are immutable and held; flushes meanwhile add runs
+ * after them, and the merged run takes their place. */
+typedef struct run_merge {
+    size_t from, count, tables, table, set, sets;
+    unsigned long id;
     db_run_writer_t *w;
+    db_run_t **inputs;
+    char (*names)[64];
     db_run_cursor_t *cursors;
-    db_run_head_t head;
-    db_run_t *merged;
+    int kind, coded, started;
+} run_merge_t;
+
+static void merge_free(db_t *db, run_merge_t *m)
+{
+    size_t j;
+    if (!m) return;
+    for (j = 0; m->inputs && j < m->count; j++) db_run_release(m->inputs[j]);
+    db_free(db, m->inputs);
+    db_free(db, m->names);
+    db_free(db, m->cursors);
+    db_free(db, m);
+}
+
+/* A merge stopped short: its file goes (a compaction or a close). */
+static void merge_abandon(db_t *db)
+{
+    run_merge_t *m;
+    if (!db->paged || !db->paged->merge) return;
+    m = (run_merge_t *)db->paged->merge;
+    db->paged->merge = NULL;
+    db_run_close_writer(m->w);
+    if (db->live) db_live_run_remove(db, m->id);
+    merge_free(db, m);
+}
+
+static db_status_t merge_begin(db_t *db, size_t from, size_t count)
+{
+    run_merge_t *m;
     const void *key;
     void *value;
-    size_t cursor, n, j, set, sets;
-    unsigned long id, owners;
+    size_t cursor, j;
     db_status_t status;
-    int fd, coded, kind;
-    long at;
-    n = db->paged->run_count;
-    fd = db_live_run_create(db, &id);
-    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
-    status = db_run_create(db, fd, &w);
-    if (status != DB_OK) { db_live_run_remove(db, id); return status; }
-    cursors = (db_run_cursor_t *)db_calloc(db, n, sizeof(*cursors));
-    if (!cursors) status = db_alloc_error(db);
+    int fd;
+    m = (run_merge_t *)db_calloc(db, 1, sizeof(*m));
+    if (!m) return db_alloc_error(db);
+    m->from = from;
+    m->count = count;
+    m->inputs = (db_run_t **)db_calloc(db, count, sizeof(db_run_t *));
+    m->cursors = (db_run_cursor_t *)db_calloc(db, count, sizeof(db_run_cursor_t));
+    m->names = (char (*)[64])db_calloc(db, ds_rh_map_size(&db->catalog) + 1, 64);
+    if (!m->inputs || !m->cursors || !m->names) { merge_free(db, m); return db_alloc_error(db); }
+    for (j = 0; j < count; j++) {
+        m->inputs[j] = db->paged->runs[from + j];
+        db_run_hold(m->inputs[j]);
+    }
+    /* The tables any input has, in catalog order. */
     cursor = 0;
-    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
-        unsigned char *bytes;
-        size_t size;
         table = *(db_table_t **)value;
         if (!run_table(table)) continue;
-        coded = 1;
-        sets = 0;
-        owners = 0;
-        for (j = from, at = -1; j < n; j++) {
-            long here;
-            here = db_run_find(db->paged->runs[j], table->name);
-            if (here < 0) continue;
-            at = here;
-            coded = coded && db_run_coded(db->paged->runs[j], (size_t)here);
-            if (db_run_code_sets(db->paged->runs[j], (size_t)here) > sets)
-                sets = db_run_code_sets(db->paged->runs[j], (size_t)here);
-            owners += db_run_owners(db->paged->runs[j], (size_t)here);
-        }
-        if (at < 0) continue;
-        status = db_run_table(w, table->name, sets, coded);
-        if (status == DB_OK) db_run_owners_hint(w, owners);
-        for (kind = DB_RUN_VERSIONS; status == DB_OK && kind <= DB_RUN_CODES; kind++)
-            for (set = 0; status == DB_OK && set < (kind == DB_RUN_CODES ? (coded ? sets : 0) : 1); set++) {
-                for (j = 0; status == DB_OK && j < n; j++) {
-                    long here;
-                    memset(&cursors[j], 0, sizeof(cursors[j]));
-                    here = j < from ? -1 : db_run_find(db->paged->runs[j], table->name);
-                    if (here >= 0)
-                        status = db_run_cursor_start(&cursors[j], db->paged->runs[j], (size_t)here, kind, set);
-                }
-                /* The smallest key; at a tie, the newest run's entry. */
-                while (status == DB_OK) {
-                    size_t best;
-                    unsigned long least;
-                    live_version_t x;
-                    best = n;
-                    least = 0;
-                    for (j = 0; j < n; j++)
-                        if (cursors[j].valid && (best == n || cursors[j].key <= least)) {
-                            if (best == n || cursors[j].key < least || j > best) best = j;
-                            least = cursors[j].key;
-                        }
-                    if (best == n) break;
-                    if (kind == DB_RUN_VERSIONS) {
-                        db_run_cursor_version(&cursors[best], &x);
-                        status = db_run_version(w, least, &x);
-                    } else if (kind == DB_RUN_OWNERS) status = db_run_owner(w, least, cursors[best].words[0]);
-                    else status = db_run_code(w, set, least);
-                    for (j = 0; status == DB_OK && j < n; j++)
-                        if (cursors[j].valid && cursors[j].key == least) status = db_run_cursor_next(&cursors[j]);
-                }
-            }
-        /* The newest state. */
-        for (j = n; status == DB_OK && j-- > from;) {
-            at = db_run_find(db->paged->runs[j], table->name);
-            if (at < 0) continue;
-            status = db_run_read_state(db->paged->runs[j], (size_t)at, &bytes, &size);
-            if (status == DB_OK) status = db_run_state(w, bytes, size);
-            db_free(db, bytes);
-            break;
-        }
+        for (j = 0; j < count; j++)
+            if (db_run_find(m->inputs[j], table->name) >= 0) break;
+        if (j < count) strcpy(m->names[m->tables++], table->name);
     }
-    db_free(db, cursors);
-    if (status == DB_OK) {
-        const db_run_head_t *newest;
-        newest = db_run_head(db->paged->runs[n - 1]);
-        head = *newest;
-        head.id = id;
-        status = db_run_finish(w, &head);
-        if (status == DB_OK) db_live_run_crash_point(db, 3);
+    fd = db_live_run_create(db, &m->id);
+    if (fd < 0) { merge_free(db, m); return db_fail(db, DB_IO, 0, "cannot create a run file"); }
+    status = db_run_create(db, fd, &m->w);
+    if (status != DB_OK) { db_live_run_remove(db, m->id); merge_free(db, m); return status; }
+    db->paged->merge = m;
+    return DB_OK;
+}
+
+/* The current table's cursors on the current kind (and code set). */
+static db_status_t merge_cursors(run_merge_t *m)
+{
+    db_status_t status;
+    size_t j;
+    long here;
+    status = DB_OK;
+    for (j = 0; status == DB_OK && j < m->count; j++) {
+        memset(&m->cursors[j], 0, sizeof(m->cursors[j]));
+        here = db_run_find(m->inputs[j], m->names[m->table]);
+        if (here >= 0) status = db_run_cursor_start(&m->cursors[j], m->inputs[j], (size_t)here, m->kind, m->set);
     }
-    db_run_close_writer(w);
-    if (status == DB_OK) status = publish_run(db, id, from, &merged);
-    if (status != DB_OK) {
-        db_live_run_remove(db, id);
+    return status;
+}
+
+static db_status_t merge_table_start(db_t *db, run_merge_t *m)
+{
+    unsigned long owners;
+    db_status_t status;
+    size_t j;
+    long here;
+    (void)db;
+    m->coded = 1;
+    m->sets = 0;
+    owners = 0;
+    for (j = 0; j < m->count; j++) {
+        here = db_run_find(m->inputs[j], m->names[m->table]);
+        if (here < 0) continue;
+        m->coded = m->coded && db_run_coded(m->inputs[j], (size_t)here);
+        if (db_run_code_sets(m->inputs[j], (size_t)here) > m->sets) m->sets = db_run_code_sets(m->inputs[j], (size_t)here);
+        owners += db_run_owners(m->inputs[j], (size_t)here);
+    }
+    status = db_run_table(m->w, m->names[m->table], m->sets, m->coded);
+    if (status != DB_OK) return status;
+    db_run_owners_hint(m->w, owners);
+    m->kind = DB_RUN_VERSIONS;
+    m->set = 0;
+    m->started = 1;
+    return merge_cursors(m);
+}
+
+/* After the current kind: the next with entries to merge, or the state. */
+static db_status_t merge_next_kind(run_merge_t *m)
+{
+    if (m->kind == DB_RUN_CODES && m->set + 1 < m->sets) m->set++;
+    else if (m->kind == DB_RUN_VERSIONS) m->kind = DB_RUN_OWNERS;
+    else if (m->kind == DB_RUN_OWNERS && m->coded && m->sets) { m->kind = DB_RUN_CODES; m->set = 0; }
+    else { m->kind = DB_RUN_CODES + 1; return DB_OK; }
+    return merge_cursors(m);
+}
+
+/* The newest state of the current table among the inputs. */
+static db_status_t merge_state(db_t *db, run_merge_t *m)
+{
+    unsigned char *bytes;
+    db_status_t status;
+    size_t j, size;
+    long here;
+    for (j = m->count; j-- > 0;) {
+        here = db_run_find(m->inputs[j], m->names[m->table]);
+        if (here < 0) continue;
+        status = db_run_read_state(m->inputs[j], (size_t)here, &bytes, &size);
+        if (status == DB_OK) status = db_run_state(m->w, bytes, size);
+        db_free(db, bytes);
         return status;
     }
-    /* The tails read the older runs, then the merged one. */
+    return db_fail(db, DB_STATE, 0, "a merged table without a state");
+}
+
+/* The merged run published in its inputs' place; the tails read it. */
+static db_status_t merge_finish(db_t *db, run_merge_t *m)
+{
+    const void *key;
+    void *value;
+    db_run_head_t head;
+    db_run_t *merged;
+    db_status_t status;
+    size_t cursor, j;
+    long at;
+    for (j = 0; j < m->count; j++)
+        if (db->paged->runs[m->from + j] != m->inputs[j]) return db_fail(db, DB_STATE, 0, "a merge lost its runs");
+    head = *db_run_head(m->inputs[m->count - 1]);
+    head.id = m->id;
+    status = db_run_finish(m->w, &head);
+    if (status == DB_OK) db_live_run_crash_point(db, 3);
+    db_run_close_writer(m->w);
+    m->w = NULL;
+    if (status == DB_OK) status = publish_run(db, m->id, m->from, m->count, &merged);
+    if (status != DB_OK) return status;
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
@@ -6781,28 +6849,97 @@ static db_status_t merge_runs(db_t *db, size_t from)
     return status;
 }
 
-/* Merges after a flush: four newest runs of like size (the largest at most
- * four times the smallest) merge into one, again while they can, so runs
- * grow by fours and an entry is written again once a size; past
- * paged_run_limit runs, all merge. */
-static db_status_t settle_runs(db_t *db)
+/* Up to budget entries of the merge in progress; finished, it is published. */
+static db_status_t merge_step(db_t *db, unsigned long budget)
+{
+    run_merge_t *m;
+    db_status_t status;
+    live_version_t x;
+    size_t j, best;
+    unsigned long least;
+    m = (run_merge_t *)db->paged->merge;
+    status = DB_OK;
+    while (status == DB_OK && m->table < m->tables) {
+        if (!m->started) {
+            status = merge_table_start(db, m);
+            continue;
+        }
+        if (m->kind > DB_RUN_CODES) {
+            status = merge_state(db, m);
+            m->table++;
+            m->started = 0;
+            continue;
+        }
+        if (!budget) return DB_OK;
+        /* The smallest key; at a tie, the newest run's entry. */
+        best = m->count;
+        least = 0;
+        for (j = 0; j < m->count; j++)
+            if (m->cursors[j].valid && (best == m->count || m->cursors[j].key <= least)) {
+                if (best == m->count || m->cursors[j].key < least || j > best) best = j;
+                least = m->cursors[j].key;
+            }
+        if (best == m->count) {
+            status = merge_next_kind(m);
+            continue;
+        }
+        if (m->kind == DB_RUN_VERSIONS) {
+            db_run_cursor_version(&m->cursors[best], &x);
+            status = db_run_version(m->w, least, &x);
+        } else if (m->kind == DB_RUN_OWNERS) status = db_run_owner(m->w, least, m->cursors[best].words[0]);
+        else status = db_run_code(m->w, m->set, least);
+        for (j = 0; status == DB_OK && j < m->count; j++)
+            if (m->cursors[j].valid && m->cursors[j].key == least) status = db_run_cursor_next(&m->cursors[j]);
+        budget--;
+    }
+    if (status == DB_OK) {
+        db->paged->merge = NULL;
+        status = merge_finish(db, m);
+        if (status != DB_OK) db_live_run_remove(db, m->id);
+        merge_free(db, m);
+        return status;
+    }
+    merge_abandon(db);
+    return status;
+}
+
+/* After a commit: the merge in progress takes budget entries (all of them
+ * once runs pile up past paged_run_limit); then, when four newest runs are
+ * of like size (the largest at most four times the smallest), they begin
+ * to merge, so runs grow by fours and an entry is written again once a
+ * size; past paged_run_limit runs, all of them do. */
+static db_status_t settle_runs(db_t *db, unsigned long budget)
 {
     db_status_t status;
-    unsigned long least, most, size;
+    unsigned long least, most, size, limit;
     size_t k, n;
+    limit = (unsigned long)db->settings[DB_SETTING_PAGED_RUN_LIMIT];
     status = DB_OK;
     while (status == DB_OK) {
         n = db->paged->run_count;
-        if (n > (size_t)db->settings[DB_SETTING_PAGED_RUN_LIMIT]) { status = merge_runs(db, 0); continue; }
-        if (n < 4) break;
-        least = most = db_run_size(db->paged->runs[n - 1]);
-        for (k = n - 4; k < n - 1; k++) {
-            size = db_run_size(db->paged->runs[k]);
-            if (size < least) least = size;
-            if (size > most) most = size;
+        if (db->paged->merge) {
+            if (n > limit) budget = (unsigned long)-1;
+            status = merge_step(db, budget);
+            if (status != DB_OK || db->paged->merge) return status;
+            budget = 0;
+            continue;
         }
-        if (most > 4 * (least ? least : 1)) break;
-        status = merge_runs(db, n - 4);
+        if (n > limit) status = merge_begin(db, 0, n);
+        else {
+            if (n < 4) break;
+            least = most = db_run_size(db->paged->runs[n - 1]);
+            for (k = n - 4; k < n - 1; k++) {
+                size = db_run_size(db->paged->runs[k]);
+                if (size < least) least = size;
+                if (size > most) most = size;
+            }
+            if (most > 4 * (least ? least : 1)) break;
+            status = merge_begin(db, n - 4, 4);
+        }
+        if (status != DB_OK) break;
+        status = merge_step(db, n > limit ? (unsigned long)-1 : budget);
+        if (status != DB_OK || db->paged->merge) return status;
+        budget = 0;
     }
     return status;
 }
@@ -6810,7 +6947,7 @@ static db_status_t settle_runs(db_t *db)
 /* After a commit (paged_writer.inc): once the tails' changed slots pass
  * paged_run_rows, they go to a new run; past paged_run_limit runs, the
  * runs merge. A failure keeps the changes in the tails (the commit stands). */
-db_status_t db_paged_runs_flush(db_t *db, int force)
+db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
 {
     db_run_writer_t *w;
     db_run_head_t head;
@@ -6819,7 +6956,7 @@ db_status_t db_paged_runs_flush(db_t *db, int force)
     const void *key;
     void *value;
     size_t cursor;
-    unsigned long total, limit, id;
+    unsigned long total, limit, id, pace, budget;
     db_status_t status;
     int fd;
     long at;
@@ -6837,7 +6974,12 @@ db_status_t db_paged_runs_flush(db_t *db, int force)
     if (!limit) limit = (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS];
     if (!limit) limit = (unsigned long)(db->config.memory_limit / 4 / 146);
     if (limit < RUN_ROWS_MIN) limit = RUN_ROWS_MIN;
-    if (!total || (!force && total < limit)) return DB_OK;
+    /* A merge in progress goes on at paged_merge_pace entries a changed
+     * slot (at least 4096 a commit); zero merges at once. */
+    pace = (unsigned long)db->settings[DB_SETTING_PAGED_MERGE_PACE];
+    budget = pace ? (changed > ((unsigned long)-1 - RUN_ROWS_MIN) / pace ? (unsigned long)-1 :
+                     pace * changed + RUN_ROWS_MIN) : (unsigned long)-1;
+    if (!total || (!force && total < limit)) return db->paged->merge ? settle_runs(db, budget) : DB_OK;
     fd = db_live_run_create(db, &id);
     if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
     status = db_run_create(db, fd, &w);
@@ -6865,7 +7007,7 @@ db_status_t db_paged_runs_flush(db_t *db, int force)
     if (status == DB_OK) status = db_run_finish(w, &head);
     if (status == DB_OK) db_live_run_crash_point(db, 1);
     db_run_close_writer(w);
-    if (status == DB_OK) status = publish_run(db, id, db->paged->run_count, &run);
+    if (status == DB_OK) status = publish_run(db, id, db->paged->run_count, 0, &run);
     if (status != DB_OK) {
         db_live_run_remove(db, id);
         return status;
@@ -6883,7 +7025,7 @@ db_status_t db_paged_runs_flush(db_t *db, int force)
         if (db_tail_add_run(tail, run, (size_t)at) == DB_OK) db_tail_clear_private(tail);
     }
     db->paged->run_flushes++;
-    return settle_runs(db);
+    return settle_runs(db, budget);
 }
 
 static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
