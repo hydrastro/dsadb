@@ -517,8 +517,9 @@ db_status_t db_paged_validate(db_stmt_t *s)
     if (!db_paged_allowed(s)) return db_fail(s->db, DB_STATE, 0, "statement requires a resident writer");
     if (s->kind != ST_INSERT && s->kind != ST_UPDATE && s->kind != ST_DELETE) return DB_OK;
     t = s->table;
-    /* The indexed store keeps 32-bit keys (snapshot.c indexed_table): an
-     * INTEGER's, or a BIGINT's in a table a wide index holds. */
+    /* The indexed store keeps an INTEGER's keys, and a BIGINT's in an
+     * index with 64-bit keys or in a table a wide index holds
+     * (snapshot.c indexed_table). */
     if (t && t->primary != DB_NONE && ((db_column_t *)ds_vec_at(&t->columns, t->primary))->type != DB_INTEGER &&
         !(wide_table(t) && db_disk_indexed(t)))
         return db_fail(s->db, DB_STATE, 0,

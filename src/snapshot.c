@@ -36,6 +36,8 @@ static int valid_qualifier(int type, int qualifier, int fraction)
 #define PAYLOAD_BYTES (CRC_OFFSET - HEADER_BYTES)
 #define DISK_RANGE_ROWS 256
 #define KEY_SIGN 2147483648UL
+/* A 64-bit key: a BIGINT with its sign bit flipped (64-bit hosts). */
+#define KEY64_SIGN ((KEY_SIGN << 16) << 16)
 
 enum column_flags {
     COLUMN_VARCHAR = 4,
@@ -491,11 +493,13 @@ static void emit_bytes(void *context, const unsigned char *bytes, size_t size)
     write_bytes((snapshot_stream_t *)context, bytes, size);
 }
 
-/* Only keys of 32 bits fit the key suffix: an INTEGER's, or, in a wide
- * index (paged_bigint_keys), a BIGINT's when every key of its table
- * fits. A wide table whose keys do not has a descriptor marked UNINDEXED
- * and nothing else in its spaces; like the other tables, it retains its
- * ordinary DSDB range directory. The read and write orders agree. */
+/* A key suffix has 32 bits: an INTEGER's key, or in a wide index
+ * (paged_bigint_keys fit) a BIGINT's when every key of its table fits.
+ * A wide table whose keys do not has a descriptor marked UNINDEXED and
+ * nothing else in its spaces; like the other tables, it retains its
+ * ordinary DSDB range directory. An index with 64-bit keys (on) keeps
+ * every BIGINT table's in groups (key64_run). The read and write orders
+ * agree. */
 #define UNINDEXED U32_MAX_VALUE
 
 static int indexed_bound(const db_value_t *value, int primary, unsigned long *out);
@@ -507,11 +511,38 @@ static int wide_table(const db_table_t *table)
            ((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, table->primary))->type == DB_BIGINT;
 }
 
+/* A table whose index keeps 64-bit keys (read from such an index). */
+static int key64_table(const db_table_t *table);
+
+static int key64_output(snapshot_stream_t *s, const db_table_t *table)
+{
+    return s->index && db_isnap_key64(s->index) && wide_table(table);
+}
+
+/* A BIGINT (or another integer) as a 64-bit key, order kept. */
+static unsigned long key64_of(const db_value_t *value)
+{
+    db_key_t key;
+    if (!db_primary_key(value, &key)) return 0;
+    return (get32(key.bytes) | ((get32(key.bytes + 4) << 16) << 16)) ^ KEY64_SIGN;
+}
+
+/* The largest key of a table's key space. */
+static unsigned long key_ceiling(const db_table_t *table)
+{
+    return key64_table(table) ? (unsigned long)-1 : U32_MAX_VALUE;
+}
+
 static int indexed_table(snapshot_stream_t *s, db_table_t *table)
 {
     if (table->primary == DB_NONE ||
         ((db_column_t *)ds_vec_at(&table->columns, table->primary))->type == DB_INTEGER) return 1;
     if (!wide_table(table) || !s->index) return 0;
+    if (db_isnap_key64(s->index)) return 1;
+    if (s->rebuilding && db_isnap_need_key64(s->index)) {
+        s->status = db_fail(s->db, DB_STATE, 0, "the index needs 64-bit keys");
+        return 0;
+    }
     /* A writer's index turns wide at the first table that needs it: the
      * tables before have the same layout either way, and an image with
      * no such table stays readable by readers that predate the layout. */
@@ -519,15 +550,16 @@ static int indexed_table(snapshot_stream_t *s, db_table_t *table)
     return db_isnap_wide(s->index);
 }
 
-/* Whether a row's key fits the 32-bit suffix. */
+/* Whether a row's key fits the table's key suffix: every key does with
+ * 64-bit keys. */
 static int key_fits(const db_table_t *table, const db_value_t *row)
 {
     unsigned long key;
-    if (table->primary == DB_NONE || row[table->primary].type == DB_INTEGER) return 1;
+    if (table->primary == DB_NONE || row[table->primary].type == DB_INTEGER || key64_table(table)) return 1;
     return indexed_bound(row + table->primary, 1, &key);
 }
 
-static unsigned long indexed_key(db_table_t *table, const db_value_t *row)
+static unsigned long key32_of(const db_table_t *table, const db_value_t *row)
 {
     unsigned long key;
     if (table->primary == DB_NONE) return 0;
@@ -537,12 +569,25 @@ static unsigned long indexed_key(db_table_t *table, const db_value_t *row)
     return indexed_bound(row + table->primary, 1, &key) ? key : 0;
 }
 
+static unsigned long indexed_key(db_table_t *table, const db_value_t *row)
+{
+    if (table->primary != DB_NONE && key64_table(table)) return key64_of(row + table->primary);
+    return key32_of(table, row);
+}
+
+/* The key the index being written gives a row. */
+static unsigned long build_key(snapshot_stream_t *s, db_table_t *table, const db_value_t *row)
+{
+    if (key64_output(s, table)) return key64_of(row + table->primary);
+    return key32_of(table, row);
+}
+
 /* A stored key as a value of the key column's type. */
 static void key_value(const db_table_t *table, unsigned long stored, db_value_t *out)
 {
     db_key_t key;
     long k;
-    k = (long)stored - 2147483647L - 1;
+    k = key64_table(table) ? (long)(stored ^ KEY64_SIGN) : (long)stored - 2147483647L - 1;
     db_value_clear(out);
     if (wide_table(table)) {
         db_long_key(k, &key);
@@ -561,7 +606,7 @@ static int wide_keys_fit(snapshot_stream_t *s, db_table_t *table, size_t slots)
     const db_value_t *row;
     size_t i;
     int fits;
-    if (!wide_table(table)) return 1;
+    if (!wide_table(table) || key64_output(s, table)) return 1;
     if (table->disk) return disk_wide_fits(table);
     fits = 1;
     for (i = 0; i < slots && fits && s->status == DB_OK; i++) {
@@ -762,7 +807,7 @@ static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long r
     base = live ? 5 : 4;
     s->space += base + s->secondary_spaces;
     s->secondary_spaces = 0;
-    if (s->space > U32_MAX_VALUE - (base - 1)) return 0;
+    if (s->space > U32_MAX_VALUE - (base - 1) || !db_isnap_reserve(s->index, s->space + base)) return 0;
     if (!db_isnap_secondary(s->index) || !rows) return 1;
     /* selected: a single-column key's column; leading: the first of a
      * composite one's (typed postings only). */
@@ -797,7 +842,7 @@ static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long r
     }
     if (!db_postings_layout(&map->layout, s->space + base, rows, map->count)) return 0;
     s->secondary_spaces = map->count * map->layout.stride;
-    return 1;
+    return db_isnap_reserve(s->index, s->space + base + s->secondary_spaces);
 }
 
 /* Rows of equal encoded size with consecutive IDs and (if present)
@@ -808,6 +853,11 @@ typedef struct index_builder {
     unsigned long block[6], run[6], meta[6], last_key;
     int sparse;
     secondary_map_t secondary;
+    /* 64-bit keys: runs keep to one high half, a group whose namespaces
+     * (forward and reverse) the directory names; the last one used. */
+    int key64;
+    unsigned long groups, group_hi, group[2];
+    int group_known;
 } index_builder_t;
 
 static void start_index(snapshot_stream_t *s, db_table_t *table, unsigned long rows,
@@ -815,6 +865,7 @@ static void start_index(snapshot_stream_t *s, db_table_t *table, unsigned long r
 {
     memset(b, 0, sizeof(*b));
     b->sparse = sparse;
+    b->key64 = key64_output(s, table);
     if (s->status != DB_OK) return;
     if (!index_spaces(s, table, rows, s->append_store != NULL || s->rebuilding, &b->secondary))
         s->status = db_fail(s->db, DB_LIMIT, 0, "indexed namespace limit exceeded");
@@ -841,9 +892,63 @@ static void write_postings(snapshot_stream_t *s, index_builder_t *b, const db_va
     }
 }
 
+/* A 64-bit key's group: the directory, keyed by the key's high half in
+ * the table's key namespaces (3 forward, 4 reverse, complemented), names
+ * a namespace for each direction where the group's runs sit under the
+ * low half. Groups take namespaces from the top down as rows meet them. */
+static void key64_group(snapshot_stream_t *s, index_builder_t *b, unsigned long hi)
+{
+    unsigned long w[6], found;
+    db_status_t status;
+    if (b->group_known && b->group_hi == hi) return;
+    status = db_isnap_advance(s->index, s->space + 3, hi, &found, w, NULL);
+    if (status == DB_OK && found == hi) {
+        b->group[0] = w[0];
+        b->group[1] = w[1];
+    } else if (status == DB_OK || status == DB_DONE) {
+        status = db_isnap_subspace(s->index, &b->group[0]);
+        if (status == DB_OK) status = db_isnap_subspace(s->index, &b->group[1]);
+        memset(w, 0, sizeof(w));
+        w[0] = b->group[0];
+        w[1] = b->group[1];
+        w[2] = hi;
+        if (status == DB_OK) status = db_isnap_put(s->index, s->space + 3, hi, w);
+        if (status == DB_OK && (s->append_store || s->rebuilding))
+            status = db_isnap_put(s->index, s->space + 4, U32_MAX_VALUE - hi, w);
+        if (status == DB_OK) b->groups++;
+    }
+    s->status = status;
+    b->group_known = status == DB_OK;
+    b->group_hi = hi;
+}
+
+/* The number of 64-bit key groups, past the block summaries. */
+static void finish_groups(snapshot_stream_t *s, index_builder_t *b)
+{
+    unsigned long w[6];
+    memset(w, 0, sizeof(w));
+    w[0] = b->groups;
+    s->status = db_isnap_put(s->index, s->space + 1, U32_MAX_VALUE, w);
+}
+
 static void finish_run(snapshot_stream_t *s, db_table_t *table, index_builder_t *b)
 {
     s->status = db_isnap_put(s->index, s->space + 2, b->meta[2], b->run);
+    if (s->status == DB_OK && b->key64) {
+        unsigned long reverse[6];
+        key64_group(s, b, (b->last_key >> 16) >> 16);
+        if (s->status == DB_OK)
+            s->status = db_isnap_put(s->index, b->group[0], b->last_key & U32_MAX_VALUE, b->run);
+        if (s->status == DB_OK && (s->append_store || s->rebuilding)) {
+            memcpy(reverse, b->run, sizeof(reverse));
+            reverse[4] = b->last_key;
+            s->status = db_isnap_put(s->index, b->group[1], U32_MAX_VALUE - (b->run[4] & U32_MAX_VALUE), reverse);
+        }
+        if (s->status == DB_OK && b->sparse)
+            s->status = db_isnap_put(s->index, s->space, 2 + b->run[3] + (b->meta[2] - b->run[2]), b->run);
+        b->meta[0]++;
+        return;
+    }
     if (s->status == DB_OK && table->primary != DB_NONE)
         s->status = db_isnap_put(s->index, s->space + 3, b->last_key, b->run);
     /* DSA exposes lower_bound. Complementing the first key gives a
@@ -866,7 +971,7 @@ static void write_index_entry(snapshot_stream_t *s, db_table_t *table,
                               unsigned long at, size_t start, int last)
 {
     unsigned long key, stride;
-    key = indexed_key(table, row);
+    key = build_key(s, table, row);
     if (b->secondary.count) {
         write_postings(s, b, row, id, at, key, start);
         if (s->status != DB_OK) return;
@@ -882,7 +987,8 @@ static void write_index_entry(snapshot_stream_t *s, db_table_t *table,
         b->block[4] = b->block[5] = key;
     }
     if (at % DISK_RANGE_ROWS == 0 || !stride || stride != b->run[5] ||
-        b->meta[2] + 1 != id || (table->primary != DB_NONE && b->last_key + 1 != key)) {
+        b->meta[2] + 1 != id || (table->primary != DB_NONE && b->last_key + 1 != key) ||
+        (b->key64 && ((b->last_key ^ key) >> 16) >> 16)) {
         if (at % DISK_RANGE_ROWS != 0) finish_run(s, table, b);
         if (s->status != DB_OK) return;
         index_position(b->run, start);
@@ -1114,6 +1220,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         descriptor[5] = table->last_id;
         s->status = db_isnap_put(s->index, s->space, 0, descriptor);
         if (s->status == DB_OK) s->status = db_isnap_put(s->index, s->space, 1, builder.meta);
+        if (s->status == DB_OK && builder.key64) finish_groups(s, &builder);
     }
 }
 
@@ -1679,6 +1786,8 @@ typedef struct db_disk_table {
     unsigned long space, meta[6];
     secondary_map_t secondary;
     unsigned long base_slots, base_last;
+    int key64;                     /* BIGINT keys of 64 bits in groups (key64_run). */
+    unsigned long key_groups;
     live_overlay_t *tail;
     int explicit_ids;
     size_t start, end;            /* Logical byte interval of indexed rows. */
@@ -1700,6 +1809,11 @@ static void live_words(const live_version_t *x, unsigned long slot, unsigned lon
     v[3] = slot;
     v[4] = x->key;
     v[5] = U32_MAX_VALUE;
+}
+
+static int key64_table(const db_table_t *table)
+{
+    return table->disk && table->disk->key64;
 }
 
 /* The replacement of a slot's original row (page MAX: deleted): DB_ROW
@@ -1869,7 +1983,8 @@ static int disk_wide_fits(const db_table_t *table)
     const disk_range_t *range;
     unsigned long key;
     size_t i;
-    if (table->disk->index) return 1;
+    /* A 32-bit index's keys fit by construction; a 64-bit one's need not. */
+    if (table->disk->index) return !table->disk->key64;
     for (i = 0; i < ds_vec_size(&table->disk->ranges); i++) {
         range = (const disk_range_t *)ds_vec_at(&table->disk->ranges, i);
         if (range->count && (range->key_min.type == DB_NULL || range->key_max.type == DB_NULL ||
@@ -1931,8 +2046,19 @@ static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
     disk->base_last = ids.maximum;
     disk->ordered_keys = 0;
     disk->explicit_ids = ids.explicit_ids;
+    disk->key64 = db_isnap_key64(s->index) && wide_table(table);
     s->status = db_isnap_get(s->index, s->space, 1, disk->meta);
     if (s->status != DB_OK) return;
+    if (disk->key64) {
+        unsigned long groups[6];
+        s->status = db_isnap_get(s->index, s->space + 1, U32_MAX_VALUE, groups);
+        if (s->status != DB_OK) return;
+        disk->key_groups = groups[0];
+        if (disk->key_groups > rows) { corrupt(s); return; }
+        /* Each group's directory entry (and its reverse one in a live
+         * tree), and the count itself. */
+        s->entries += 1 + disk->key_groups * (s->db->live_index ? 2UL : 1UL);
+    }
     if (disk->meta[0] < disk_ranges(disk) || disk->meta[0] > rows ||
         disk->meta[5] > rows * disk->secondary.count ||
         disk->meta[1] > disk->meta[2] || disk->meta[2] > ids.maximum ||
@@ -2809,6 +2935,42 @@ static void block_window(const db_stmt_t *s, db_disk_scan_t *scan)
     if (s->page_key_upper) scan->stop = block_bound(b, &s->page_hi_value, !s->page_hi_open);
 }
 
+/* A table with 64-bit keys: the run covering key. Forward (forward > 0),
+ * the first run whose last key is at least key, with *bound its last key
+ * and v[4] its first; reverse, the last run whose first key is at most
+ * key, with *bound its first key and v[4] its last. Each step reads the
+ * directory, then the group's namespace; a group with no run beyond key
+ * sends the search to the next group. */
+static db_status_t key64_run(db_t *db, db_disk_table_t *disk, int forward, unsigned long key,
+                             unsigned long *bound, unsigned long *v)
+{
+    unsigned long hi, lo, group, low, w[6];
+    db_status_t status;
+    hi = (key >> 16) >> 16;
+    lo = key & U32_MAX_VALUE;
+    for (;;) {
+        if (DB_INTERRUPTED(db)) return DB_CANCELLED;
+        status = db_isnap_advance(disk->index, disk->space + (forward ? 3 : 4), forward ? hi : U32_MAX_VALUE - hi,
+                                  &group, w, NULL);
+        if (status != DB_OK) return status;
+        group = forward ? group : U32_MAX_VALUE - group;
+        if (w[2] != group || (forward ? group < hi : group > hi))
+            return db_fail(db, DB_CORRUPT, 0, "invalid key group directory");
+        status = db_isnap_advance(disk->index, w[forward ? 0 : 1],
+                                  group != hi ? 0 : forward ? lo : U32_MAX_VALUE - lo, &low, v, NULL);
+        if (status == DB_OK) {
+            low = forward ? low : U32_MAX_VALUE - low;
+            *bound = ((group << 16) << 16) | low;
+            return DB_OK;
+        }
+        if (status != DB_DONE) return status;
+        if (group != hi) return db_fail(db, DB_CORRUPT, 0, "empty key group");
+        if (forward ? hi == U32_MAX_VALUE : !hi) return DB_DONE;
+        hi = forward ? hi + 1 : hi - 1;
+        lo = forward ? 0 : U32_MAX_VALUE;
+    }
+}
+
 /* Word 5 counts the remaining records in the direction of a scan.
  * Exact lookup and integrity checks use the canonical forward count
  * even when verifying the reverse directory. */
@@ -2821,7 +2983,16 @@ static db_status_t find_base_row(db_t *db, db_table_t *table, int primary,
     db_status_t status;
     size_t position;
     disk = table->disk;
-    if (primary < 0) {
+    if (primary && disk->key64) {
+        status = key64_run(db, disk, primary > 0, key, primary > 0 ? &last : &first, v);
+        if (status != DB_OK) return status;
+        if (primary < 0) {
+            last = v[4];
+            v[4] = first;
+            if (key > last && exact) return DB_DONE;
+            if (key > last) key = last;
+        } else first = v[4];
+    } else if (primary < 0) {
         status = db_isnap_advance(disk->index, disk->space + 4, U32_MAX_VALUE - key, &first, v, walk);
         if (status != DB_OK) return status;
         first = U32_MAX_VALUE - first;
@@ -2839,7 +3010,7 @@ static db_status_t find_base_row(db_t *db, db_table_t *table, int primary,
     length = last - first + 1;
     if (!v[2] || v[2] + length - 1 > disk->base_last || v[3] + length > disk->base_slots ||
         v[3] % DISK_RANGE_ROWS + length > DISK_RANGE_ROWS || (!v[5] && length != 1) ||
-        (table->primary != DB_NONE && v[4] + length - 1 > U32_MAX_VALUE) ||
+        (table->primary != DB_NONE && v[4] > key_ceiling(table) - (length - 1)) ||
         (table->primary == DB_NONE && v[4]) ||
         (!disk->explicit_ids && v[2] != v[3] + 1) ||
         logical_position(v) + length * v[5] > disk->end)
@@ -2915,7 +3086,7 @@ static db_status_t find_indexed_run(db_t *db, db_table_t *table, int primary,
             if (version.page == (live_u32_t)U32_MAX_VALUE) return DB_DONE;
             break;
         }
-        if (exact || v[4] == (primary < 0 ? 0 : U32_MAX_VALUE)) return DB_DONE;
+        if (exact || v[4] == (primary < 0 ? 0 : key_ceiling(table))) return DB_DONE;
         if (DB_INTERRUPTED(db)) return DB_CANCELLED;
         key = primary < 0 ? v[4] - 1 : v[4] + 1;
     }
@@ -2940,6 +3111,17 @@ static int indexed_bound(const db_value_t *value, int primary, unsigned long *ou
     return 1;
 }
 
+/* A key or ID bound in the table's stored form: 0 when it has none (not
+ * an integer, or a key past the table's 32-bit key suffix). */
+static int table_bound(const db_table_t *table, const db_value_t *value, int primary, unsigned long *out)
+{
+    db_key_t key;
+    if (!primary || !key64_table(table)) return indexed_bound(value, primary, out);
+    if (!db_primary_key(value, &key)) return 0;
+    *out = (get32(key.bytes) | ((get32(key.bytes + 4) << 16) << 16)) ^ KEY64_SIGN;
+    return 1;
+}
+
 /* Convert a multi-probe key to an ID. Sorting IDs preserves physical
  * order and removes duplicates before fetching any rows. DB_OK asks
  * the caller to use the normal scan for an unrepresentable bound. */
@@ -2948,7 +3130,7 @@ db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id)
     unsigned long key, v[6];
     db_status_t status;
     if (value->type == DB_NULL) return DB_DONE;
-    if (!indexed_bound(value, !s->probe_row_id, &key)) return DB_OK;
+    if (!table_bound(s->table, value, !s->probe_row_id, &key)) return DB_OK;
     if (s->probe_row_id) {
         if (!key || key > s->table->last_id) return DB_DONE;
         *id = key;
@@ -2976,7 +3158,7 @@ db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id)
     primary = id == NULL;
     ordered = primary && (!s->page_key_lower || s->page_key_upper != s->page_key_lower);
     low = 0;
-    high = U32_MAX_VALUE;
+    high = key_ceiling(s->table);
     if (ordered) {
         /* Traversing a key directory does not allocate a top-N heap.
          * Large limits and unbounded scans can stream in key order even
@@ -2984,17 +3166,17 @@ db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id)
         if (!s->key_order_plan || !s->limit || s->percent || s->with_ties) return DB_OK;
         if (s->key_order_plan < 0) primary = ordered = -1;
         if (s->page_key_lower) {
-            if (!indexed_bound(&s->page_lo_value, 1, &low)) return DB_OK;
-            if (s->page_lo_open && low == U32_MAX_VALUE) { s->scan_end = 0; return DB_OK; }
+            if (!table_bound(s->table, &s->page_lo_value, 1, &low)) return DB_OK;
+            if (s->page_lo_open && low == key_ceiling(s->table)) { s->scan_end = 0; return DB_OK; }
             if (s->page_lo_open) low++;
         }
         if (s->page_key_upper) {
-            if (!indexed_bound(&s->page_hi_value, 1, &high)) return DB_OK;
+            if (!table_bound(s->table, &s->page_hi_value, 1, &high)) return DB_OK;
             if (s->page_hi_open && !high) { s->scan_end = 0; return DB_OK; }
             if (s->page_hi_open) high--;
         }
         if (low > high) { s->scan_end = 0; return DB_OK; }
-    } else if (!indexed_bound(primary ? &s->page_lo_value : id, primary, &low)) return DB_OK;
+    } else if (!table_bound(s->table, primary ? &s->page_lo_value : id, primary, &low)) return DB_OK;
     disk = s->table->disk;
     db_isnap_probe(disk->index, primary);
     memset(&walk, 0, sizeof(walk));
@@ -3409,7 +3591,8 @@ db_status_t db_disk_point_cell(db_stmt_t *s, long key, const db_kv_visibility_t 
     *out = NULL;
     primary = !s->lookup_row_id;
     if (!primary && (key <= 0 || (unsigned long)key > s->table->last_id)) return DB_OK;
-    encoded = primary ? ((unsigned long)key & U32_MAX_VALUE) ^ KEY_SIGN : (unsigned long)key;
+    encoded = !primary ? (unsigned long)key : key64_table(s->table) ? (unsigned long)key ^ KEY64_SIGN :
+              ((unsigned long)key & U32_MAX_VALUE) ^ KEY_SIGN;
     db_isnap_probe(s->table->disk->index, primary);
     scan = s->disk_scan;
     status = find_indexed_run(s->db, s->table, primary, encoded, 1, v,
@@ -3747,7 +3930,7 @@ db_status_t db_disk_key_extreme(db_stmt_t *s, int last, db_value_t *out)
         db_value_clear(out);
         if (!db_disk_count(s->table)) return DB_OK;
         db_isnap_probe(s->table->disk->index, 1);
-        status = find_indexed_row(s->db, s->table, last ? -1 : 1, last ? U32_MAX_VALUE : 0, 0, v);
+        status = find_indexed_row(s->db, s->table, last ? -1 : 1, last ? key_ceiling(s->table) : 0, 0, v);
         if (status == DB_DONE) return db_fail(s->db, DB_CORRUPT, 0, "missing live key extremum");
         if (status != DB_OK) return status;
         key_value(s->table, v[4], out);
@@ -3899,7 +4082,7 @@ db_status_t db_disk_probe(db_stmt_t *s, db_join_t *join, size_t block, const db_
     }
     if (db_disk_indexed(join->table)) {
         unsigned long code;
-        if (!indexed_bound(key, 1, &code)) return DB_OK;
+        if (!table_bound(join->table, key, 1, &code)) return DB_OK;
         db_isnap_probe(join->table->disk->index, 1);
         status = find_indexed_row(s->db, join->table, 1, code, 1, scan->target);
         if (status != DB_OK) return status;
@@ -4575,7 +4758,7 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
     int packed, unindexed;
     packed = indexed_table(s, table);
     unindexed = 0;
-    if (packed && wide_table(table)) {
+    if (packed && wide_table(table) && !key64_output(s, table)) {
         /* A first pass over the rows: do all the keys fit? */
         disk_location_t first;
         snapshot_ids_t again;
@@ -4619,6 +4802,7 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
         descriptor[5] = ids.maximum;
         s->status = db_isnap_put(s->index, s->space, 0, descriptor);
         if (s->status == DB_OK) s->status = db_isnap_put(s->index, s->space, 1, builder.meta);
+        if (s->status == DB_OK && builder.key64) finish_groups(s, &builder);
     }
 }
 

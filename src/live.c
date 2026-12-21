@@ -1489,13 +1489,23 @@ db_status_t db_rebuild_live_index_sized(const db_config_t *config, size_t size, 
     db_t *db;
     db_status_t status, closed;
     live_key_t key;
+    int attempt, key64;
     if (!path || !*path) return DB_ERROR;
-    status = db_open(db_config_complete(config, size, &full), &db);
-    if (status != DB_OK) return status;
-    key_of(db_config_complete(config, size, &full), &key);
-    status = open_directory(db, path, 1, 0, LIVE_RESIDENT, &key);
-    if (status == DB_OK) status = db_live_index_publish(db, &db->live->wal, 0);
-    closed = db_close(db);
+    key64 = 0;
+    status = closed = DB_OK;
+    /* A table keyed by BIGINT met with paged_bigint_keys on: again, in a
+     * fresh database, with 64-bit keys from the start. */
+    for (attempt = 0; attempt < 2; attempt++) {
+        status = db_open(db_config_complete(config, size, &full), &db);
+        if (status != DB_OK) return status;
+        db->rebuild_key64 = key64;
+        key_of(db_config_complete(config, size, &full), &key);
+        status = open_directory(db, path, 1, 0, LIVE_RESIDENT, &key);
+        if (status == DB_OK) status = db_live_index_publish(db, &db->live->wal, 0);
+        key64 = status != DB_OK && !key64 && db->rebuild_key64;
+        closed = db_close(db);
+        if (!key64) break;
+    }
     return status == DB_OK ? closed : status;
 }
 

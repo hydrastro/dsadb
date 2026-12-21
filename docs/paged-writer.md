@@ -89,33 +89,44 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
 
 ## BIGINT keys
 
-The indexed store keeps 32-bit keys. A table keyed by BIGINT (a
-`bigserial`, say) is indexed like an INTEGER-keyed one when every one of
-its keys fits in 32 bits, from -2,147,483,648 to 2,147,483,647, and the
-paged writer writes it:
+A table keyed by BIGINT is indexed with 64-bit keys, whatever they are,
+and the paged writer writes it: keys from -2^63 to 2^63 - 1, a
+`bigserial` past 2^31, snowflake IDs, timestamps in microseconds.
 
-- An index that holds such a table has the wide layout, versions 3 and 4
-  (4 with [paged secondary keys](paged-secondary.md)). An index without
-  one keeps versions 1 and 2, which readers that predate the layout open.
-  `SET paged_bigint_keys = off` (on by default, build option
-  `DSADB_DEFAULT_PAGED_BIGINT_KEYS`) builds the old layout always.
-- A paged write of a key outside those 32 bits fails with 22003 and
-  changes nothing: insert it with a resident writer.
+- An index that holds such a table has 64-bit keys, versions 9 to 16
+  (the bit 8 over the others; [layout](indexed-snapshots.md#64-bit-keys)):
+  its entries' words that can hold a key are 64 bits wide, and the table's
+  key runs are grouped by the high half of the key under a directory.
+  An index without such a table keeps the older versions, which readers
+  that predate 64-bit keys open.
+- `paged_bigint_keys` (build option `DSADB_DEFAULT_PAGED_BIGINT_KEYS`)
+  chooses: `on`, the default, 64-bit keys; `fit`, the wide layout of
+  versions 3 and 4 (4 with [paged secondary keys](paged-secondary.md)),
+  which indexes such a table only when every key fits in 32 bits, from
+  -2,147,483,648 to 2,147,483,647, refuses a paged write of a key outside
+  them with 22003 and changes nothing, and keeps a table with one on the
+  ordinary layout, read as before and written by a resident writer (55000
+  from the paged one); `off`, such tables not indexed at all, as readers
+  older than both expect. Indexes in these layouts stay readable and
+  writable as they were; a compaction (`VACUUM (INDEXED)`,
+  `--compact-paged`) or an index rebuild (`--rebuild-live-index`, which
+  meets the catalog as it scans and so takes 64-bit keys whenever the
+  setting is `on`) brings them to the chosen one.
 - Secondary postings of BIGINT columns (and other typed ones) need no
   32-bit values: see [typed keys](paged-secondary.md#typed-keys).
-- A table with such a key keeps the ordinary layout until a compaction
-  (`VACUUM (INDEXED)`, `--compact-paged` or `--rebuild-live-index`) finds
-  that its keys fit again. It is read as before, and written by a resident
-  writer (55000 from the paged one).
-- Keys past 32 bits for paged writes need a wider key format: that is
-  still to come.
+
+A lookup reads the directory, then the group: one more step than a
+32-bit key. Runs of consecutive keys stay whole within a group of 2^32
+keys, so a table of consecutive keys has one directory entry per 2^32
+of them, and one of scattered keys up to one per key.
 
 `tests/paged_bigint.py` runs random paged inserts, key moves, updates,
-deletes and upserts on BIGINT keys from one end of the range to the
-other, with and without a paged secondary index, and checks every result
-against a resident copy across savepoints, rollback, checkpoints and
-reopening; and the keys past 32 bits, the layout's versions, offline
-compaction and index rebuilds.
+deletes, upserts and ordered reads both ways on BIGINT keys from one end
+of the 64-bit range to the other, with runs of consecutive keys past 2^32
+and 2^40, with and without a paged secondary index, and checks every
+result against a resident copy across savepoints, rollback, checkpoints
+and reopening; and the older layouts, offline compaction and index
+rebuilds.
 
 ## Conditional upserts
 

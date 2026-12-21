@@ -14,18 +14,24 @@
 
 #define MAX_U32 4294967295UL
 #define TREE_BYTES (DB_PAGE_BYTES - 16)
-#define INDEX_VALUE_BYTES 24
+/* An entry's six words: 32 bits each, or with 64-bit keys three of 32
+ * bits and three of 64 (the words that can hold a key: 3 to 5). */
+#define VALUE32_BYTES 24
+#define VALUE64_BYTES 36
 /* A header's version less one is a set of bits: postings (2), wide keys
  * (3 and 4: tables keyed by BIGINT indexed too, when every key fits the
- * 32-bit key suffix, snapshot.c indexed_table) and typed postings (6 and
+ * 32-bit key suffix, snapshot.c indexed_table), typed postings (6 and
  * 8: postings on BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BINARY
  * columns, snapshot.c posting_kind, and on the first column of a
- * composite key), which need postings. */
+ * composite key), which need postings, and 64-bit keys (9 to 16: every
+ * BIGINT-keyed table indexed, whatever its keys, snapshot.c key64_run;
+ * entries of 64-bit words). */
 #define INDEX_VERSION 1
 #define POSTING_BIT 1UL
 #define WIDE_BIT 2UL
 #define TYPED_BIT 4UL
-#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT))
+#define KEY64_BIT 8UL
+#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT | KEY64_BIT))
 
 struct db_isnap {
     db_t *db;
@@ -33,7 +39,10 @@ struct db_isnap {
     ds_pager_t pager;
     ds_pbtree_t tree;
     unsigned long pages, capacity, index_pages;
-    int writing, ready, secondary, wide, typed;
+    int writing, ready, secondary, wide, typed, key64, retry_key64;
+    /* While writing: namespaces in use from 0 up, and the next one handed
+     * out from the top for a 64-bit key's group (db_isnap_subspace). */
+    unsigned long space_top, next_sub;
     db_indexed_stats_t stats;
     db_live_index_stats_t live;
     unsigned long last_used;
@@ -49,11 +58,63 @@ int db_isnap_wide(const db_isnap_t *x)
     return x->wide;
 }
 
-/* A table keyed by BIGINT is written: a writer's index takes the wide
- * layout (versions 3 and 4) when paged_bigint_keys allows it. */
+/* A table keyed by BIGINT is written: a writer's index without 64-bit
+ * keys takes the wide layout (versions 3 and 4) when paged_bigint_keys
+ * is fit. */
 void db_isnap_need_wide(db_isnap_t *x)
 {
-    if (x->writing && x->db->settings[DB_SETTING_PAGED_BIGINT_KEYS]) x->wide = 1;
+    if (x->writing && !x->key64 && x->db->settings[DB_SETTING_PAGED_BIGINT_KEYS] == BIGINT_KEYS_FIT) x->wide = 1;
+}
+
+int db_isnap_key64(const db_isnap_t *x)
+{
+    return x && x->key64;
+}
+
+/* A rebuild met a table keyed by BIGINT in an index built without 64-bit
+ * keys: with paged_bigint_keys on it starts over with them. */
+int db_isnap_need_key64(db_isnap_t *x)
+{
+    if (!x->writing || x->key64 || x->db->settings[DB_SETTING_PAGED_BIGINT_KEYS] != BIGINT_KEYS_ON) return 0;
+    x->retry_key64 = 1;
+    return 1;
+}
+
+/* With paged_bigint_keys on, a writer's index has 64-bit keys when the
+ * catalog has a table keyed by BIGINT: decided before the tree opens,
+ * since its entries' width follows. An index without one stays readable
+ * by readers that predate 64-bit keys. */
+static int wants_key64(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *value;
+    db_table_t *t;
+    if (db->settings[DB_SETTING_PAGED_BIGINT_KEYS] != BIGINT_KEYS_ON) return 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        t = *(db_table_t **)value;
+        if (!t->temporary && t->primary != DB_NONE &&
+            ((db_column_t *)ds_vec_at(&t->columns, t->primary))->type == DB_BIGINT) return 1;
+    }
+    return 0;
+}
+
+/* Namespaces below top are a table's; a 64-bit key group's come from the
+ * top down. 0 when they would meet. */
+int db_isnap_reserve(db_isnap_t *x, unsigned long top)
+{
+    if (x->next_sub && top >= x->next_sub) return 0;
+    if (top > x->space_top) x->space_top = top;
+    return 1;
+}
+
+db_status_t db_isnap_subspace(db_isnap_t *x, unsigned long *space)
+{
+    if (!x->next_sub) x->next_sub = MAX_U32 - 1;
+    if (x->next_sub <= x->space_top) return db_fail(x->db, DB_LIMIT, 0, "indexed namespace limit exceeded");
+    *space = x->next_sub--;
+    return DB_OK;
 }
 
 int db_isnap_typed(const db_isnap_t *x)
@@ -78,7 +139,7 @@ static unsigned long get_word(const unsigned char *src)
 static unsigned long version_of(const db_isnap_t *x)
 {
     return INDEX_VERSION + (x->secondary ? POSTING_BIT : 0) + (x->wide ? WIDE_BIT : 0) +
-           (x->secondary && x->typed ? TYPED_BIT : 0);
+           (x->secondary && x->typed ? TYPED_BIT : 0) + (x->key64 ? KEY64_BIT : 0);
 }
 
 static void read_version(db_isnap_t *x, const unsigned char *header)
@@ -88,6 +149,7 @@ static void read_version(db_isnap_t *x, const unsigned char *header)
     x->secondary = (bits & POSTING_BIT) != 0;
     x->wide = (bits & WIDE_BIT) != 0;
     x->typed = (bits & TYPED_BIT) != 0;
+    x->key64 = (bits & KEY64_BIT) != 0;
 }
 
 static int supported_version(const unsigned char *header)
@@ -102,6 +164,36 @@ static void set_word(unsigned char *dst, unsigned long value)
 {
     int i;
     for (i = 0; i < 4; i++) { dst[i] = (unsigned char)value; value >>= 8; }
+}
+
+static size_t value_bytes(const db_isnap_t *x)
+{
+    return x->key64 ? VALUE64_BYTES : VALUE32_BYTES;
+}
+
+/* An entry's words as stored; 0 when one does not fit its width. */
+static int put_words(const db_isnap_t *x, unsigned char *value, const unsigned long *words)
+{
+    size_t i;
+    for (i = 0; i < 6; i++) {
+        if (x->key64 && i >= 3) {
+            set_word(value + 12 + (i - 3) * 8, words[i] & MAX_U32);
+            set_word(value + 16 + (i - 3) * 8, (words[i] >> 16) >> 16);
+        } else {
+            if (words[i] > MAX_U32) return 0;
+            set_word(value + i * 4, words[i]);
+        }
+    }
+    return 1;
+}
+
+static void get_words(const db_isnap_t *x, const unsigned char *value, unsigned long *words)
+{
+    size_t i;
+    for (i = 0; i < 6; i++)
+        words[i] = x->key64 && i >= 3 ? get_word(value + 12 + (i - 3) * 8) |
+                                        ((get_word(value + 16 + (i - 3) * 8) << 16) << 16)
+                                      : get_word(value + i * 4);
 }
 
 static int checked(const unsigned char *page)
@@ -247,14 +339,10 @@ static unsigned long tree_key(unsigned long space, unsigned long key)
 db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key,
                          const unsigned long *words)
 {
-    unsigned char value[INDEX_VALUE_BYTES];
+    unsigned char value[VALUE64_BYTES];
     ds_status_t rc;
-    size_t i;
     if (space > MAX_U32 || key > MAX_U32) return db_fail(x->db, DB_LIMIT, 0, "indexed key too large");
-    for (i = 0; i < 6; i++) {
-        if (words[i] > MAX_U32) return db_fail(x->db, DB_LIMIT, 0, "indexed location too large");
-        set_word(value + i * 4, words[i]);
-    }
+    if (!put_words(x, value, words)) return db_fail(x->db, DB_LIMIT, 0, "indexed location too large");
     rc = ds_pbtree_put(&x->tree, tree_key(space, key), value);
     if (rc == DS_EXISTS) return db_fail(x->db, DB_CORRUPT, 0, "duplicate snapshot index key");
     return rc == DS_OK ? DB_OK : db_store_error(x->db, rc);
@@ -263,13 +351,12 @@ db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key,
 db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key,
                          unsigned long *words)
 {
-    unsigned char value[INDEX_VALUE_BYTES];
+    unsigned char value[VALUE64_BYTES];
     ds_status_t rc;
-    size_t i;
     rc = ds_pbtree_get(&x->tree, tree_key(space, key), value);
     if (rc == DS_NOT_FOUND) return db_fail(x->db, DB_CORRUPT, 0, "missing snapshot index entry");
     if (rc != DS_OK) return db_store_error(x->db, rc);
-    for (i = 0; i < 6; i++) words[i] = get_word(value + i * 4);
+    get_words(x, value, words);
     return DB_OK;
 }
 
@@ -322,7 +409,6 @@ static db_status_t walk_lower(db_isnap_t *x, unsigned long space, unsigned long 
     ds_pbtree_iter_t *it;
     ds_status_t rc;
     unsigned long target;
-    size_t i;
     it = &walk->iter;
     target = tree_key(space, key);
     if (!it->tree) {
@@ -343,7 +429,7 @@ static db_status_t walk_lower(db_isnap_t *x, unsigned long space, unsigned long 
     }
     if (!ds_pbtree_iter_valid(it) || it->key > tree_key(space, MAX_U32)) return DB_DONE;
     *last = it->key & MAX_U32;
-    for (i = 0; i < 6; i++) words[i] = get_word(it->value + i * 4);
+    get_words(x, it->value, words);
     return DB_OK;
 }
 
@@ -385,7 +471,7 @@ static db_status_t open_tree(db_isnap_t *x)
     rc = ds_pager_init(&x->pager, &x->index, x->writing ? 20 : 4, NULL, &x->db->context);
     if (rc != DS_OK) return db_store_error(x->db, rc);
     x->ready = 1;
-    rc = ds_pbtree_open(&x->tree, &x->pager, INDEX_VALUE_BYTES);
+    rc = ds_pbtree_open(&x->tree, &x->pager, value_bytes(x));
     return rc == DS_OK ? DB_OK : db_store_error(x->db, rc);
 }
 
@@ -442,6 +528,7 @@ db_status_t db_isnap_encode(db_t *db, ds_page_store_t *file)
     init_views(&x, db, file);
     x.writing = 1;
     x.secondary = db->settings[DB_SETTING_PAGED_SECONDARY] != 0;
+    x.key64 = wants_key64(db);
     status = db_snapshot_layout(db, NULL, NULL, &x.capacity);
     if (status != DB_OK) return status;
     if (!x.capacity || x.capacity > MAX_U32 - 3)
@@ -553,6 +640,7 @@ static db_status_t live_file(db_t *db, int fd, int writing, db_isnap_t **out)
     init_views(x, db, &file);
     x->writing = writing;
     x->secondary = writing && db->settings[DB_SETTING_PAGED_SECONDARY];
+    x->key64 = writing && (db->rebuild_key64 || wants_key64(db));
     *out = x;
     return DB_OK;
 }
@@ -701,6 +789,9 @@ db_status_t db_live_index_publish(db_t *db, ds_page_store_t *existing, int strea
     if (status == DB_OK) status = open_tree(x);
     if (status == DB_OK && existing) {
         status = db_scan_compacted(db, existing, x, &serial, &pages, &used);
+        /* A rebuild meets the catalog as it scans: past a table keyed by
+         * BIGINT, db_rebuild_live_index starts over with 64-bit keys. */
+        if (status != DB_OK && x->retry_key64) db->rebuild_key64 = 1;
         if (status == DB_OK && !*db_store_instance(db))
             status = db_fail(db, DB_IO, 0, "cannot establish physical store identity");
     } else if (status == DB_OK) {

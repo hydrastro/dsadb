@@ -136,7 +136,7 @@
 #define DSADB_DEFAULT_HYBRID_PROBE_LIMIT 16
 #endif
 #ifndef DSADB_DEFAULT_PAGED_BIGINT_KEYS
-#define DSADB_DEFAULT_PAGED_BIGINT_KEYS 1
+#define DSADB_DEFAULT_PAGED_BIGINT_KEYS 2
 #endif
 #ifndef DSADB_DEFAULT_PAGED_SECONDARY_TYPES
 #define DSADB_DEFAULT_PAGED_SECONDARY_TYPES 1
@@ -284,6 +284,7 @@ static const char *const adjacency_names[] = { "auto", "index", "build", NULL };
 static const char *const hybrid_candidate_names[] = { "auto", "range", "text", "intersect", "scan", NULL };
 static const char *const point_step_names[] = { "cost", "always", NULL };
 static const char *const statement_batch_names[] = { "memory", "always", NULL };
+static const char *const bigint_key_names[] = { "off", "fit", "on", NULL };
 static const char *const null_order_names[] = {
     "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
 };
@@ -315,6 +316,7 @@ static const char *const *choices(int which)
     case DB_SETTING_HYBRID_CANDIDATES: return hybrid_candidate_names;
     case DB_SETTING_HYBRID_POINT_STEP: return point_step_names;
     case DB_SETTING_PAGED_STATEMENT_BATCHES: return statement_batch_names;
+    case DB_SETTING_PAGED_BIGINT_KEYS: return bigint_key_names;
     default: return serializable_names;
     }
 }
@@ -526,10 +528,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "with hybrid_search, what rechecking one candidate row against a window query's whole WHERE costs, in "
       "index entries read: the query reads the range, the text posting or both, whichever leaves the least "
       "to read and recheck", NULL },
-    { "paged_bigint_keys", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_BIGINT_KEYS,
-      "build indexed images (v3, or v4 with paged_secondary) in which a table keyed by BIGINT is indexed "
-      "when every key fits in 32 bits, so the paged writer can write it; off builds images older readers "
-      "open", NULL },
+    { "paged_bigint_keys", SETTING_CHOICE, 0, 2, DSADB_DEFAULT_PAGED_BIGINT_KEYS,
+      "how indexed images keep a table keyed by BIGINT, which the paged writer then writes: on, with 64-bit "
+      "keys whatever its keys (versions 9 to 16); fit, when every key fits in 32 bits (v3, or v4 with "
+      "paged_secondary); off, not indexed, as older readers expect", NULL },
     { "paged_secondary_types", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_SECONDARY_TYPES,
       "with paged_secondary, build indexed images (v6, or v8 with wide keys) whose secondary postings "
       "also cover BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BINARY columns; off builds images older "

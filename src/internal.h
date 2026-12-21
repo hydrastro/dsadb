@@ -2085,6 +2085,9 @@ enum { POINT_STEP_COST, POINT_STEP_ALWAYS };
  * paged_statement_rows rows goes on a batch at a time once a quarter of
  * the memory budget is in use (memory), or at once (always). */
 enum { STATEMENT_BATCHES_MEMORY, STATEMENT_BATCHES_ALWAYS };
+/* paged_bigint_keys: BIGINT-keyed tables in a paged index: not at all,
+ * when every key fits 32 bits (the wide layout), or with 64-bit keys. */
+enum { BIGINT_KEYS_OFF, BIGINT_KEYS_FIT, BIGINT_KEYS_ON };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
  * FIRST or LAST puts NULLs. */
 #define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */
@@ -2210,6 +2213,7 @@ struct db {
     struct ds_page_store *read_store;
     struct db_paged_writer *writer;
     struct db_isnap *live_index;     /* Derived tree during compaction or paged replay. */
+    int rebuild_key64;               /* An index rebuild met a BIGINT key: 64-bit keys. */
     int paged_layout_changed;       /* Replayed an empty table's physical layout; read only. */
     int paged_layout_rules;         /* Preparing (not running) an empty table's UPDATE rules. */
     /* Decoded blocks of page-backed tables, newest first, charged to the

@@ -365,20 +365,22 @@ def formats(root):
         db.vacuum_indexed()
     check_version(plain, 2, "no typed column: version 2")
 
-    wide = root / "wide"
-    with dsadb.connect(live=str(wide)) as db:
-        db.execute("SET paged_secondary = on")
-        db.execute("CREATE TABLE w(k BIGINT PRIMARY KEY, s TEXT)")
-        db.execute("CREATE INDEX w_s ON w(s)")
-        db.executemany("INSERT INTO w VALUES(?,?)", [(k * 1000, "s%d" % (k % 5)) for k in range(200)])
-        db.vacuum_indexed()
-    check_version(wide, 8, "wide keys and typed postings")
-    with dsadb.connect(live=str(wide), paged_write=True) as db:
-        db.execute("SET paged_secondary = on")
-        db.execute("UPDATE w SET s = 's9' WHERE k = 3000")
-        check(db.execute("SELECT k FROM w WHERE s = 's9'"), [(3000,)], "a wide table's typed postings")
-        check(SECONDARY in plan(db, "SELECT k FROM w WHERE s = 's9'"), True, "wide typed plan")
-        db.integrity_check()
+    for keys, version in (("on", 14), ("fit", 8)):
+        wide = root / ("wide_" + keys)
+        with dsadb.connect(live=str(wide)) as db:
+            db.execute("SET paged_secondary = on")
+            db.execute("SET paged_bigint_keys = " + keys)
+            db.execute("CREATE TABLE w(k BIGINT PRIMARY KEY, s TEXT)")
+            db.execute("CREATE INDEX w_s ON w(s)")
+            db.executemany("INSERT INTO w VALUES(?,?)", [(k * 1000, "s%d" % (k % 5)) for k in range(200)])
+            db.vacuum_indexed()
+        check_version(wide, version, (keys, "BIGINT keys and typed postings"))
+        with dsadb.connect(live=str(wide), paged_write=True) as db:
+            db.execute("SET paged_secondary = on")
+            db.execute("UPDATE w SET s = 's9' WHERE k = 3000")
+            check(db.execute("SELECT k FROM w WHERE s = 's9'"), [(3000,)], (keys, "a wide table's typed postings"))
+            check(SECONDARY in plan(db, "SELECT k FROM w WHERE s = 's9'"), True, (keys, "wide typed plan"))
+            db.integrity_check()
 
     zones = root / "zones"
     with dsadb.connect(live=str(zones)) as db:

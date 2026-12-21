@@ -148,6 +148,23 @@ key. A start above the target means a gap for equality. Otherwise the
 distance from the start times the stride gives the byte displacement.
 A zero stride represents a singleton too large for a 32-bit byte length.
 
+## 64-bit keys
+
+Versions 9 to 16 (the bit 8 of the version less one) index tables keyed
+by BIGINT with their 64-bit keys: the signed key with its top bit
+flipped. Every leaf value then has three 32-bit words followed by three
+64-bit ones (36 bytes), so that the words that can hold a key (minimum and
+maximum, a run's first key, a posting's row key) hold one whole. Such a
+table's runs keep to one value of the key's high half, a group. Its key
+namespace (base + 3) maps each group's high half to a directory entry of
+two namespaces, handed out from the top of the namespace range down: the
+group's runs under the low half of their final key, and in a live tree
+its reverse runs under the complement of the low half of their first key;
+a live tree's base + 4 maps the complement of each group's high half to
+the same entry. Base + 1 keeps the table's group count under the low
+word 2^32 - 1. A lookup reads the directory, then the group, going on to
+the next group when the first has no run past the key.
+
 ## Reproduce
 
 ```sh
