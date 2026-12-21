@@ -5010,9 +5010,35 @@ typedef struct secondary_terms {
     size_t ranges;
 } secondary_terms_t;
 
-static int secondary_bound(const db_expr_t *bound)
+/* The bound a paged secondary cursor reads: a parameter, or a literal
+ * with a posting code in the column (exactly one, for an equality); NULL
+ * for none. A quoted string with no type beside a number or a datetime
+ * column becomes a copy of the column's type, read now, as the WHERE's
+ * comparison was compiled to read it (in this plan's time zone and date
+ * style), which keeps its own. */
+static db_expr_t *secondary_bound(db_stmt_t *s, size_t column, db_expr_t *bound, int equal)
 {
-    return bound->op == OP_PARAM || (bound->op == OP_LITERAL && bound->value.type == DB_INTEGER);
+    db_expr_t *typed;
+    db_column_t *c;
+    long code;
+    int exact, found;
+    if (bound->op == OP_PARAM) return bound;
+    if (bound->op != OP_LITERAL) return NULL;
+    typed = bound;
+    c = (db_column_t *)ds_vec_at(&s->table->columns, column);
+    if (bound->untyped && bound->value.type == DB_TEXT && (db_is_numeric(c->type) || db_is_temporal(c->type))) {
+        typed = (db_expr_t *)db_arena_alloc(s, sizeof(*typed));
+        if (!typed) return NULL;
+        *typed = *bound;
+        typed->next = NULL;
+        typed->untyped = 0;
+        if (db_untyped_value(s->db, &bound->value, c->type, &typed->value, bound->offset) != DB_OK) {
+            db_clear_error(s->db);
+            return NULL;
+        }
+    }
+    found = db_disk_secondary_code(s->table, column, &typed->value, &code, &exact);
+    return (equal ? found == 1 : found != 0) ? typed : NULL;
 }
 
 static void secondary_end(secondary_terms_t *t, size_t column, db_expr_t *bound, int upper, int open)
@@ -5044,27 +5070,40 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
         return;
     }
     if (expr->op == OP_IN && !t->list) {
-        /* col IN (bound, ...): its items follow the column. */
+        /* col IN (bound, ...): its items follow the column. The cursor
+         * reads a list of its own: typed copies, linked anew. */
         size_t count;
-        db_expr_t *item;
+        db_expr_t *item, *read, *copy, *head, *tail;
         column = expr->left;
         if (!column || column->op != OP_COLUMN || !db_disk_secondary(s->table, column->index)) return;
-        for (count = 0, item = column->next; item; item = item->next, count++)
-            if (!secondary_bound(item)) return;
+        head = tail = NULL;
+        for (count = 0, item = column->next; item; item = item->next, count++) {
+            read = secondary_bound(s, column->index, item, 0);
+            copy = read ? (db_expr_t *)db_arena_alloc(s, sizeof(*copy)) : NULL;
+            if (!copy) return;
+            *copy = *read;
+            copy->next = NULL;
+            if (tail) tail->next = copy;
+            else head = copy;
+            tail = copy;
+        }
         if (!count || count + 1 != expr->index) return;
-        t->list = column->next;
+        t->list = head;
         t->list_count = count;
         t->list_column = column->index;
         return;
     }
     if (expr->op == OP_BETWEEN) {
+        db_expr_t *low, *high;
         column = expr->left;
         if (!column || column->op != OP_COLUMN || !column->next || !column->next->next ||
-            !secondary_bound(column->next) || !secondary_bound(column->next->next) ||
-            !db_disk_secondary(s->table, column->index))
+            !db_disk_secondary(s->table, column->index) || !db_disk_secondary_ordered(s->table, column->index))
             return;
-        secondary_end(t, column->index, column->next, 0, 0);
-        secondary_end(t, column->index, column->next->next, 1, 0);
+        low = secondary_bound(s, column->index, column->next, 0);
+        high = low ? secondary_bound(s, column->index, column->next->next, 0) : NULL;
+        if (!high) return;
+        secondary_end(t, column->index, low, 0, 0);
+        secondary_end(t, column->index, high, 1, 0);
         return;
     }
     if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return;
@@ -5077,7 +5116,9 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
         bound = expr->left;
         op = op == OP_LT ? OP_GT : op == OP_LE ? OP_GE : op == OP_GT ? OP_LT : op == OP_GE ? OP_LE : op;
     }
-    if (column->op != OP_COLUMN || !secondary_bound(bound) || !db_disk_secondary(s->table, column->index)) return;
+    if (column->op != OP_COLUMN || !db_disk_secondary(s->table, column->index)) return;
+    bound = secondary_bound(s, column->index, bound, op == OP_EQ);
+    if (!bound) return;
     if (op == OP_EQ) {
         if (!t->eq) {
             t->eq = bound;
@@ -5085,6 +5126,7 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
         }
         return;
     }
+    if (!db_disk_secondary_ordered(s->table, column->index)) return;
     secondary_end(t, column->index, bound, op == OP_LT || op == OP_LE, op == OP_LT || op == OP_GT);
 }
 

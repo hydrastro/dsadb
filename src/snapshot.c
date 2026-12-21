@@ -580,49 +580,223 @@ static void index_position(unsigned long *words, size_t position)
 
 /* DSIX/DSLI v2. Columns are numbered in schema order, independently
  * of catalog iteration order. Two indexes on one column share postings.
- * Retain the base mapping even if later DDL changes the live catalog. */
+ * Retain the base mapping even if later DDL changes the live catalog.
+ * kinds: each column's posting kind (below). */
 typedef struct secondary_map {
     db_postings_t layout;
     size_t count;
     unsigned char columns[DB_MAX_COLUMNS];
+    unsigned char kinds[DB_MAX_COLUMNS];
 } secondary_map_t;
+
+/* How a column's values become a posting key's 32-bit code. INTEGER
+ * columns have postings in every version with postings; the others need
+ * typed postings (versions 6 and 8). A code is a signed 32-bit number
+ * (stored with KEY_SIGN flipped, as an INTEGER is): codes never decrease
+ * as values increase, and equal values share one, so an equality or a
+ * range of values is a code or a range of codes. TEXT and BINARY codes
+ * are hashes: equal values share one, but their order is no value's, so
+ * they serve equality and IN lists alone. Several values can share a
+ * code: the cursor and the executor check every row read, so sharing
+ * costs reads, never wrong rows.
+ *
+ * INTEGER and DATE codes are exact. BIGINT codes are exact within
+ * CODE_EXACT, beyond it per power of two the leading CODE_BAND_BITS bits
+ * below the first one. A timestamp's code is its second, counted from
+ * 2000-01-01 (UTC for TIMESTAMP WITH TIME ZONE), the same way: exact
+ * from 1940 to 2059. A DOUBLE's is its sign, exponent and 20 bits of
+ * fraction. The codes are part of the format: never change them. */
+enum {
+    POSTING_NONE, POSTING_INTEGER, POSTING_BIGINT, POSTING_DATE, POSTING_TIMESTAMP,
+    POSTING_TIMESTAMP_TZ, POSTING_DOUBLE, POSTING_TEXT, POSTING_BINARY
+};
+
+#define CODE_EXACT 1879048192L          /* 2^31 - 2^28 */
+#define CODE_BAND_BITS 22
+#define CODE_MIN (-2147483647L - 1)
+#define CODE_MAX 2147483647L
+#define CODE_EPOCH_DAY 730119L          /* 2000-01-01 counted from 0001-01-01 */
+#define CODE_DAYS 100000000L            /* Days past this share the end codes. */
+
+static int posting_kind(const db_column_t *column, int typed)
+{
+    if (column->type == DB_INTEGER) return POSTING_INTEGER;
+    if (!typed) return POSTING_NONE;
+    switch (column->type) {
+    case DB_BIGINT: return POSTING_BIGINT;
+    case DB_DATE: return POSTING_DATE;
+    case DB_TIMESTAMP: return POSTING_TIMESTAMP;
+    case DB_TIMESTAMP_TZ: return POSTING_TIMESTAMP_TZ;
+    case DB_DOUBLE: return POSTING_DOUBLE;
+    /* Bytes equal exactly when the values are: no collation, and no
+     * domain (an enumerated type's labels compare by position). */
+    case DB_TEXT: return column->collation || column->domain ? POSTING_NONE : POSTING_TEXT;
+    case DB_BINARY: return POSTING_BINARY;
+    default: return POSTING_NONE;
+    }
+}
+
+/* A 64-bit integer's code: itself within CODE_EXACT; past it, for each
+ * power of two from 2^30 to 2^62, 2^CODE_BAND_BITS codes; below zero
+ * the mirror image. */
+static long wide_code(long v)
+{
+    unsigned long u;
+    int e;
+    if (v < 0) return -1 - wide_code(-1 - v);
+    if (v < CODE_EXACT) return v;
+    u = (unsigned long)v;
+    for (e = 30; e < 62 && (u >> (e + 1)); e++) continue;
+    return CODE_EXACT + (long)(e - 30) * (1L << CODE_BAND_BITS) +
+           (long)((u >> (e - CODE_BAND_BITS)) & ((1UL << CODE_BAND_BITS) - 1));
+}
+
+/* FNV-1a over the bytes, then murmur3's finalizer, in 32 bits. */
+static long hash_code(const char *data, size_t size)
+{
+    const unsigned char *p;
+    unsigned long h;
+    size_t i;
+    p = (const unsigned char *)data;
+    h = 2166136261UL;
+    for (i = 0; i < size; i++) h = ((h ^ p[i]) * 16777619UL) & U32_MAX_VALUE;
+    h ^= h >> 16;
+    h = (h * 0x85EBCA6BUL) & U32_MAX_VALUE;
+    h ^= h >> 13;
+    h = (h * 0xC2B2AE35UL) & U32_MAX_VALUE;
+    h ^= h >> 16;
+    return (long)h - (long)KEY_SIGN;
+}
+
+/* A value's code in a column of the kind: 1 and *code; 2 and *code when
+ * the comparison reads the value as a DOUBLE the code may differ from by
+ * one (a BIGINT or DECIMAL beside a DOUBLE: widen); 0 when the value has
+ * no code there (a query's bound of another type: scan). A stored value
+ * always has one. bound: the value is a query's, whose TEXT must not
+ * carry a collation. *exact: the code is the value, so x > b is
+ * x >= b + 1. An INTEGER's code is itself even past 32 bits: the caller
+ * clips. A DATE beside a TIMESTAMP is its midnight, as compared. */
+static int posting_code(int kind, const db_value_t *v, int bound, long *code, int *exact)
+{
+    db_key_t key;
+    long day, n;
+    int result;
+    *exact = kind == POSTING_INTEGER || kind == POSTING_DATE;
+    switch (kind) {
+    case POSTING_INTEGER:
+        if (v->type != DB_INTEGER) return 0;
+        *code = v->u.basic.integer;
+        return 1;
+    case POSTING_BIGINT:
+        if (v->type != DB_INTEGER && !db_is_wide(v->type)) return 0;
+        if (!db_primary_key(v, &key)) return 0;
+        n = (long)(get32(key.bytes) | ((get32(key.bytes + 4) << 16) << 16));
+        *code = wide_code(n);
+        return 1;
+    case POSTING_DATE: case POSTING_TIMESTAMP: case POSTING_TIMESTAMP_TZ:
+        if (v->type != (kind == POSTING_DATE ? DB_DATE : kind == POSTING_TIMESTAMP ? DB_TIMESTAMP : DB_TIMESTAMP_TZ) &&
+            !(kind == POSTING_TIMESTAMP && v->type == DB_DATE))
+            return 0;
+        day = v->u.temporal.day - CODE_EPOCH_DAY;
+        if (day > CODE_DAYS) day = CODE_DAYS;
+        if (day < -CODE_DAYS) day = -CODE_DAYS;
+        *code = wide_code(kind == POSTING_DATE ? day : day * 86400L + (v->type == DB_DATE ? 0 : v->u.temporal.second));
+        return 1;
+    case POSTING_DOUBLE: {
+        double x;
+        unsigned long bits;
+        result = 1;
+        if (v->type == DB_DOUBLE) x = v->u.real;
+        else if (v->type == DB_INTEGER) x = (double)v->u.basic.integer;
+        else if (bound && db_is_wide(v->type)) {
+            x = db_to_double(v);
+            result = 2;
+        } else return 0;
+        /* -0.0 equals 0.0: one code. The image's unsigned order is the
+         * doubles' order (they are finite); its high half is the code. */
+        if (x == 0.0) x = 0.0;
+        memcpy(&bits, &x, sizeof(bits));
+        bits = bits & ~(~0UL >> 1) ? ~bits : bits | ~(~0UL >> 1);
+        *code = (long)(((bits >> 16) >> 16) & U32_MAX_VALUE) - (long)KEY_SIGN;
+        return result;
+    }
+    case POSTING_TEXT:
+        if (v->type != DB_TEXT || (bound && v->zone)) return 0;
+        *code = hash_code(v->u.basic.text.data, db_text_key_size(v));
+        return 1;
+    case POSTING_BINARY:
+        if (v->type != DB_BINARY) return 0;
+        *code = hash_code(v->u.basic.text.data, v->u.basic.text.size);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* A code's 32-bit key word: unsigned order is the codes' order. */
+static unsigned long code_key(long code)
+{
+    return ((unsigned long)code & U32_MAX_VALUE) ^ KEY_SIGN;
+}
+
+/* A stored value's key word. */
+static unsigned long stored_key(int kind, const db_value_t *cell)
+{
+    long code;
+    int exact;
+    if (!posting_code(kind, cell, 0, &code, &exact)) code = CODE_MIN;
+    return code_key(code);
+}
 
 static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long rows,
                         int live, secondary_map_t *map)
 {
     size_t i;
     unsigned long base;
-    unsigned char selected[DB_MAX_COLUMNS];
+    unsigned char selected[DB_MAX_COLUMNS], leading[DB_MAX_COLUMNS];
     db_index_t *ix;
     db_unique_t *u;
+    int kind;
     map->count = 0;
     base = live ? 5 : 4;
     s->space += base + s->secondary_spaces;
     s->secondary_spaces = 0;
     if (s->space > U32_MAX_VALUE - (base - 1)) return 0;
     if (!db_isnap_secondary(s->index) || !rows) return 1;
+    /* selected: a single-column key's column; leading: the first of a
+     * composite one's (typed postings only). */
     memset(selected, 0, sizeof(selected));
+    memset(leading, 0, sizeof(leading));
     for (i = 0; i < ds_vec_size(&table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&table->indexes, i);
         if (ix->count == 1 && ix->columns[0] < DB_MAX_COLUMNS) selected[ix->columns[0]] = 1;
+        else if (ix->count > 1 && ix->columns[0] < DB_MAX_COLUMNS) leading[ix->columns[0]] = 1;
     }
     for (i = 0; i < ds_vec_size(&table->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
         if (u->count == 1 && !u->primary && !u->overlaps && u->columns[0] < DB_MAX_COLUMNS)
             selected[u->columns[0]] = 1;
+        else if (u->count > 1 && !u->overlaps && u->columns[0] < DB_MAX_COLUMNS) leading[u->columns[0]] = 1;
     }
-    for (i = 0; i < ds_vec_size(&table->columns); i++)
-        if (selected[i] && i != table->primary &&
-            ((db_column_t *)ds_vec_at(&table->columns, i))->type == DB_INTEGER)
-            map->columns[map->count++] = (unsigned char)i;
+    for (i = 0; i < ds_vec_size(&table->columns); i++) {
+        if ((!selected[i] && !leading[i]) || i == table->primary) continue;
+        kind = posting_kind((db_column_t *)ds_vec_at(&table->columns, i), 1);
+        if (kind != POSTING_NONE && (kind != POSTING_INTEGER || !selected[i])) {
+            /* A writer's index takes typed postings at the first table
+             * that has such a column (or an INTEGER leading a composite
+             * key): the tables before have the same columns either way,
+             * and an image without one stays readable by readers that
+             * predate typed postings. */
+            db_isnap_need_typed(s->index);
+            if (!db_isnap_typed(s->index)) kind = POSTING_NONE;
+        }
+        if (kind == POSTING_NONE) continue;
+        map->kinds[map->count] = (unsigned char)kind;
+        map->columns[map->count++] = (unsigned char)i;
+    }
     if (!db_postings_layout(&map->layout, s->space + base, rows, map->count)) return 0;
     s->secondary_spaces = map->count * map->layout.stride;
     return 1;
-}
-
-static unsigned long secondary_key(const db_value_t *cell)
-{
-    return ((unsigned long)cell->u.basic.integer & U32_MAX_VALUE) ^ KEY_SIGN;
 }
 
 /* Rows of equal encoded size with consecutive IDs and (if present)
@@ -659,7 +833,7 @@ static void write_postings(snapshot_stream_t *s, index_builder_t *b, const db_va
     for (i = 0; i < b->secondary.count; i++) {
         cell = row + b->secondary.columns[i];
         if (cell->type == DB_NULL) continue;
-        db_posting_key(&b->secondary.layout, i, secondary_key(cell), at, &space, &key);
+        db_posting_key(&b->secondary.layout, i, stored_key(b->secondary.kinds[i], cell), at, &space, &key);
         s->status = db_isnap_put(s->index, space, key, v);
         if (s->status != DB_OK) return;
         b->meta[5]++;
@@ -2841,9 +3015,37 @@ static db_status_t read_indexed_point(db_stmt_t *s, db_disk_scan_t *scan, const 
     return DB_ROW;
 }
 
-unsigned long db_disk_secondary_encode(const db_value_t *integer)
+/* The column's posting kind in the table's base, POSTING_NONE without. */
+static int secondary_kind(const db_table_t *table, size_t column)
 {
-    return secondary_key(integer);
+    size_t i;
+    if (!db_disk_indexed(table)) return POSTING_NONE;
+    for (i = 0; i < table->disk->secondary.count; i++)
+        if (table->disk->secondary.columns[i] == column) return table->disk->secondary.kinds[i];
+    return POSTING_NONE;
+}
+
+int db_disk_secondary_code(const db_table_t *table, size_t column, const db_value_t *value,
+                           long *code, int *exact)
+{
+    return posting_code(secondary_kind(table, column), value, 1, code, exact);
+}
+
+unsigned long db_disk_secondary_key(long code)
+{
+    return code_key(code);
+}
+
+int db_disk_secondary_ordered(const db_table_t *table, size_t column)
+{
+    int kind;
+    kind = secondary_kind(table, column);
+    return kind != POSTING_NONE && kind != POSTING_TEXT && kind != POSTING_BINARY;
+}
+
+int db_disk_secondary_column(const db_table_t *table, size_t column)
+{
+    return secondary_kind(table, column) != POSTING_NONE;
 }
 
 /* A cursor over the secondary postings of the statement's column, merged
@@ -2898,10 +3100,12 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
 {
     db_disk_scan_t *scan;
     db_status_t status;
-    if (value->type != DB_INTEGER) return DB_OK;
+    long code;
+    int exact;
+    if (db_disk_secondary_code(s->table, s->page_secondary_column, value, &code, &exact) != 1) return DB_OK;
     status = secondary_open(s, &scan);
     if (status != DB_OK || !scan) return status;
-    scan->posting_key = secondary_key(value);
+    scan->posting_key = code_key(code);
     s->disk_scan = scan;
     return DB_OK;
 }
@@ -3098,7 +3302,9 @@ static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_v
         status = read_indexed_point(s, scan, out);
         if (status != DB_ROW) return status;
         cell = *out + s->page_secondary_column;
-        if (cell->type == DB_INTEGER && secondary_match(scan, secondary_key(cell))) return DB_ROW;
+        if (cell->type != DB_NULL &&
+            secondary_match(scan, stored_key(s->table->disk->secondary.kinds[scan->posting_ordinal], cell)))
+            return DB_ROW;
         if (scan->target[5] != U32_MAX_VALUE)
             return db_fail(s->db, DB_CORRUPT, 0, "secondary posting does not match stored row");
     }
@@ -3660,7 +3866,8 @@ static db_status_t check_indexed_row(db_stmt_t *s, const db_value_t *row, size_t
         for (i = 0; i < disk->secondary.count; i++) {
             cell = row + disk->secondary.columns[i];
             if (cell->type == DB_NULL) continue;
-            db_posting_key(&disk->secondary.layout, i, secondary_key(cell), count, &space, &suffix);
+            db_posting_key(&disk->secondary.layout, i, stored_key(disk->secondary.kinds[i], cell), count,
+                           &space, &suffix);
             status = db_isnap_get(disk->index, space, suffix, posting);
             if (status != DB_OK) return status;
             if (memcmp(v, posting, 5 * sizeof(*v)) || posting[5])

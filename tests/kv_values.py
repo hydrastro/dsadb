@@ -425,9 +425,41 @@ def deadline_index(folder):
     print("Sweeps read the deadline index in deadline and key order")
 
 
+def paged_deadline_index(folder):
+    """A paged map's sweep reads the deadline column's typed postings
+    (paged_secondary): only the expired rows, then in deadline order."""
+    path = str(folder / "deadlines")
+    ttl = {k: (1 + k % 3 if k % 10 == 0 else 3600) for k in range(1, 2001)}
+    with dsadb.connect(live=path) as db:
+        db.execute("SET paged_secondary = on")
+        db.execute("CREATE TABLE t(k INT PRIMARY KEY, v TEXT, e TIMESTAMP(6))")
+        db.execute("CREATE INDEX t_e ON t(e)")
+        db.set_clock("2040-01-01 00:00:00")
+        m = db.kv("t", "k", "v", "e")
+        for k in range(2000, 0, -1):
+            m.put(k, "v%d" % k, ttl=ttl[k])
+        db.vacuum_indexed()
+    due = sorted((t, k) for k, t in ttl.items() if t <= 2)
+    with dsadb.connect(live=path, paged_write=True) as db:
+        db.execute("SET paged_secondary = on")
+        db.set_clock("2040-01-01 00:00:02.5")
+        m = db.kv("t", "k", "v", "e")
+        plan = " ".join(r[0] for r in db.execute("EXPLAIN SELECT k FROM t WHERE e <= TIMESTAMP "
+                                                 "'2040-01-01 00:00:02' ORDER BY e, k LIMIT 5"))
+        assert "PAGED B+ TREE SECONDARY KEY RANGE" in plan, plan
+        assert m.sweep(limit=5) == 5
+        gone = sorted(set(ttl) - {k for (k,) in db.execute("SELECT k FROM t")})
+        assert gone == sorted(k for _, k in due[:5]), gone
+        assert m.sweep(limit=1000) == len(due) - 5 and m.sweep() == 0
+        assert db.execute("SELECT COUNT(*) FROM t") == [(2000 - len(due),)]
+        db.integrity_check()
+    print("Paged sweeps read the deadline column's postings")
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     deadline_index(root)
+    paged_deadline_index(root)
     total = 0
     for paged in (False, True):
         for i, kind in enumerate(KINDS):

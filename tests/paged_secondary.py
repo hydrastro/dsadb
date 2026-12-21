@@ -67,7 +67,8 @@ def snapshots(folder):
     old, new = folder / "old.dsix", folder / "new.dsix"
     run("--save-indexed", old, sql=SETUP)
     run("--load", old, "--save-indexed", new, *ON, sql="SELECT 1")
-    assert version(old) == (b"DSIX", 1) and version(new) == (b"DSIX", 2)
+    # note TEXT has an index: typed postings (paged_secondary_types), v6.
+    assert version(old) == (b"DSIX", 1) and version(new) == (b"DSIX", 6)
     query = ("--load", new, "--paged")
     run(*query, "--integrity-check")
     run("--load", old, "--paged", *ON, "--integrity-check")
@@ -95,7 +96,8 @@ def snapshots(folder):
         hit = run(*query, *ON, "--scan-stats", sql=sql)
         assert counter(hit, "base_rows") == rows, (sql, hit.stderr)
     assert counter(run(*query, "--scan-stats", sql=POINT), "base_rows") > 1000
-    assert PLAN not in run(*query, *ON, sql="EXPLAIN SELECT b FROM duo WHERE a=1").stdout
+    # Typed postings give a composite index's first column postings too.
+    assert PLAN in run(*query, *ON, sql="EXPLAIN SELECT b FROM duo WHERE a=1").stdout
 
     reader = module.connect(snapshot=str(new))
     reader.execute("SELECT set_config('paged_secondary','on',false)")
@@ -204,7 +206,7 @@ def live(folder):
     base = ("--database", store)
     read = (*base, "--paged", *ON)
     run(*base, *ON, "--vacuum-indexed", sql=SETUP)
-    assert version(store / "dsadb.idx") == (b"DSLI", 2)
+    assert version(store / "dsadb.idx") == (b"DSLI", 6)
     run(*base, sql="BEGIN; UPDATE t SET bucket=990 WHERE k=41; ROLLBACK")
     assert PLAN in run(*read, sql="EXPLAIN " + POINT).stdout
     run(*base, sql="""BEGIN;

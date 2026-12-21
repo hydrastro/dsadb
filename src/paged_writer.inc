@@ -478,10 +478,11 @@ int db_paged_allowed(const db_stmt_t *s)
            s->kind == ST_SET_TRANSACTION || s->kind == ST_SET_ZONE || s->kind == ST_SET_SCHEMA;
 }
 
-static int paged_integer_column(db_table_t *t, size_t i)
+/* An INTEGER column, or one the base has typed postings for. */
+static int paged_posting_column(db_table_t *t, size_t i)
 {
     return i < ds_vec_size(&t->columns) &&
-           ((db_column_t *)ds_vec_at(&t->columns, i))->type == DB_INTEGER;
+           (((db_column_t *)ds_vec_at(&t->columns, i))->type == DB_INTEGER || db_disk_secondary_column(t, i));
 }
 
 /* The v2 base remains immutable. Reads merge the latest slot versions
@@ -495,13 +496,13 @@ static int paged_secondary_write(db_stmt_t *s, db_table_t *t)
     if (!s->db->settings[DB_SETTING_PAGED_SECONDARY] || !db_isnap_secondary(t->disk->index)) return 0;
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&t->indexes, i);
-        if (ix->count != 1 || !paged_integer_column(t, ix->columns[0]) ||
+        if (ix->count != 1 || !paged_posting_column(t, ix->columns[0]) ||
             (ix->options.method != DB_METHOD_BTREE && ix->options.method != DB_METHOD_HASH)) return 0;
     }
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (s->upsert || s->skip_conflict || u->primary || u->overlaps || u->collated ||
-            u->count != 1 || !paged_integer_column(t, u->columns[0])) return 0;
+            u->count != 1 || !paged_posting_column(t, u->columns[0])) return 0;
     }
     return 1;
 }

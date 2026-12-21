@@ -752,9 +752,14 @@ bench-hybrid: $(PYTHON_MODULE)
 .PHONY: test-paged-secondary bench-paged-secondary
 test-paged-secondary: test-postings $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/paged_secondary.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/paged_typed.py $(abspath $(PYTHON_MODULE))
 
 bench-paged-secondary: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/paged_secondary.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
+.PHONY: bench-paged-typed
+bench-paged-typed: $(PYTHON_MODULE)
+	$(PYTHON) bench/paged_typed.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
 .PHONY: test-indexed bench-indexed
 test-indexed: test-paged-secondary $(BUILD_DIR)/dsadb $(PYTHON_MODULE)

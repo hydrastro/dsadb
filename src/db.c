@@ -7321,68 +7321,77 @@ static int compare_intervals(const void *lhs, const void *rhs)
     return (a > b) - (a < b);
 }
 
-/* A paged secondary range or IN list's encoded intervals of INTEGER keys
- * (plan.c's secondary_choose), each execution: a bound other than an
- * INTEGER (NULL among them) leaves the scan to the WHERE. Open ends and
- * values past 32 bits are clipped; an empty range reads nothing. */
+/* A paged secondary range or IN list's intervals of posting codes
+ * (plan.c's secondary_choose), each execution: a bound without a code in
+ * the column (NULL, or another type) leaves the scan to the WHERE. Open
+ * ends and INTEGERs past 32 bits are clipped; an empty range reads
+ * nothing. A strict bound moves past its code only where codes are the
+ * values; elsewhere its code's rows are read and checked. A code that
+ * may be one off (a DECIMAL beside a DOUBLE) widens by one. Overlapping
+ * intervals merge. */
 static db_status_t secondary_intervals(db_stmt_t *s)
 {
     const db_expr_t *term, *item;
-    unsigned long *pairs, low, high;
-    size_t count, k, n;
+    unsigned long *pairs;
+    size_t count, k, n, column;
     db_value_t v;
     db_status_t status;
-    long lo, hi;
+    long lo, hi, code, first, last;
+    int exact, found;
     term = s->page_secondary;
+    column = s->page_secondary_column;
     count = term->op == OP_IN ? term->index : 1;
     pairs = (unsigned long *)db_alloc(s->db, (count ? count : 1) * 2 * sizeof(unsigned long));
     if (!pairs) return db_alloc_error(s->db);
     n = 0;
     if (term->op == OP_BETWEEN) {
+        if (!db_disk_secondary_ordered(s->table, column)) goto scan;
         lo = -2147483647L - 1;
         hi = 2147483647L;
         if (term->left) {
-            long bound;
             v = bound_value(s, term->left);
-            if (v.type != DB_INTEGER) goto scan;
-            bound = v.u.basic.integer;
+            found = db_disk_secondary_code(s->table, column, &v, &code, &exact);
+            if (!found) goto scan;
             /* x > bound is x >= bound + 1. */
-            if ((term->value.u.basic.integer & 1) && bound < LONG_MAX) bound++;
-            else if (term->value.u.basic.integer & 1) bound = lo, hi = lo - 1;
-            if (bound > lo) lo = bound;
+            if (found == 2) code--;
+            else if (exact && (term->value.u.basic.integer & 1) && code < LONG_MAX) code++;
+            else if (exact && (term->value.u.basic.integer & 1)) code = lo, hi = lo - 1;
+            if (code > lo) lo = code;
         }
         if (term->right) {
-            long bound;
             v = bound_value(s, term->right);
-            if (v.type != DB_INTEGER) goto scan;
-            bound = v.u.basic.integer;
-            if ((term->value.u.basic.integer & 2) && bound > LONG_MIN) bound--;
-            else if (term->value.u.basic.integer & 2) bound = lo - 1;
-            if (bound < hi) hi = bound;
+            found = db_disk_secondary_code(s->table, column, &v, &code, &exact);
+            if (!found) goto scan;
+            if (found == 2) code++;
+            else if (exact && (term->value.u.basic.integer & 2) && code > LONG_MIN) code--;
+            else if (exact && (term->value.u.basic.integer & 2)) code = lo - 1;
+            if (code < hi) hi = code;
         }
         if (lo <= hi && lo <= 2147483647L && hi >= -2147483647L - 1) {
-            v.type = DB_INTEGER;
-            v.u.basic.integer = lo;
-            low = db_disk_secondary_encode(&v);
-            v.u.basic.integer = hi;
-            high = db_disk_secondary_encode(&v);
-            pairs[0] = low;
-            pairs[1] = high;
+            pairs[0] = db_disk_secondary_key(lo);
+            pairs[1] = db_disk_secondary_key(hi);
             n = 1;
         }
     } else {
         for (item = term->left, k = 0; item && k < count; item = item->next, k++) {
             v = bound_value(s, item);
             if (v.type == DB_NULL) continue;
-            if (v.type != DB_INTEGER) goto scan;
-            if (v.u.basic.integer < -2147483647L - 1 || v.u.basic.integer > 2147483647L) continue;
-            low = db_disk_secondary_encode(&v);
-            pairs[2 * n] = pairs[2 * n + 1] = low;
+            found = db_disk_secondary_code(s->table, column, &v, &code, &exact);
+            if (!found) goto scan;
+            first = found == 2 ? code - 1 : code;
+            last = found == 2 ? code + 1 : code;
+            if (first < -2147483647L - 1) first = -2147483647L - 1;
+            if (last > 2147483647L) last = 2147483647L;
+            if (first > last) continue;
+            pairs[2 * n] = db_disk_secondary_key(first);
+            pairs[2 * n + 1] = db_disk_secondary_key(last);
             n++;
         }
         qsort(pairs, n, 2 * sizeof(unsigned long), compare_intervals);
         for (k = 0, count = 0; k < n; k++)
-            if (!count || pairs[2 * k] != pairs[2 * (count - 1)]) {
+            if (count && pairs[2 * k] <= pairs[2 * count - 1]) {
+                if (pairs[2 * k + 1] > pairs[2 * count - 1]) pairs[2 * count - 1] = pairs[2 * k + 1];
+            } else {
                 pairs[2 * count] = pairs[2 * k];
                 pairs[2 * count + 1] = pairs[2 * k + 1];
                 count++;

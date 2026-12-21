@@ -65,7 +65,10 @@ The optional `paged_wal_pages` setting bounds new WAL growth during
 long reads. A reader still delays recycling for the entire log.
 
 The first part of S04 adds opt-in [secondary keys](paged-secondary.md)
-to integer indexes: equality, ranges and IN lists. Live readers merge
+to integer indexes: equality, ranges and IN lists. [Typed
+keys](paged-secondary.md#typed-keys) extend them to BIGINT, DATE,
+TIMESTAMP, DOUBLE (ranges too), TEXT and BYTEA (equality) columns, so a
+paged map's sweep reads its deadline index. Live readers merge
 sparse edits in slot order.
 The paged writer supports single-column integer keys with set-wise
 UNIQUE checks, shared validation scans, atomic key swaps and rollback.

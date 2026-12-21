@@ -26,6 +26,8 @@ db_isnap_t *db_isnap_reader(db_t *db);
 int db_isnap_secondary(const db_isnap_t *x);
 int db_isnap_wide(const db_isnap_t *x);
 void db_isnap_need_wide(db_isnap_t *x);
+int db_isnap_typed(const db_isnap_t *x);
+void db_isnap_need_typed(db_isnap_t *x);
 db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key, const unsigned long *words);
 db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key, unsigned long *words);
 typedef struct db_bulk_index db_bulk_index_t;

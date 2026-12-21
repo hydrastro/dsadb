@@ -97,6 +97,8 @@ paged writer writes it:
   `DSADB_DEFAULT_PAGED_BIGINT_KEYS`) builds the old layout always.
 - A paged write of a key outside those 32 bits fails with 22003 and
   changes nothing: insert it with a resident writer.
+- Secondary postings of BIGINT columns (and other typed ones) need no
+  32-bit values: see [typed keys](paged-secondary.md#typed-keys).
 - A table with such a key keeps the ordinary layout until a compaction
   (`VACUUM (INDEXED)`, `--compact-paged` or `--rebuild-live-index`) finds
   that its keys fit again. It is read as before, and written by a resident

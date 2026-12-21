@@ -175,8 +175,10 @@ with dsadb.connect() as db:
 - An index on the deadline column (`CREATE INDEX ON cache(expires)`)
   makes a sweep walk the expired rows in deadline order and stop after
   `limit` of them; EXPLAIN shows `RANGE IN ORDER USING INDEX`. Without
-  one, a sweep scans and sorts the matching rows. The paged writer does
-  not keep a TIMESTAMP index yet, so this is for resident tables.
+  one, a sweep scans and sorts the matching rows. On a paged table built
+  with `paged_secondary`, the index's [typed postings](paged-secondary.md#typed-keys)
+  find the expired rows (EXPLAIN shows `PAGED B+ TREE SECONDARY KEY RANGE`),
+  which the sweep then sorts.
 - `sweep_range(low, high, limit=100)` does the same work in an inclusive
   signed 32-bit key band. For example, `cache.sweep_range(1, 1000, limit=64)`
   lets a maintenance job reclaim keys from one band at a time. Deadline

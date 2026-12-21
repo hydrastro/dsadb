@@ -1,9 +1,11 @@
-# Paged integer secondary keys
+# Paged secondary keys
 
 This is an experimental first part of S04. An equality, a range or an IN
-list on a single indexed INTEGER or SMALLINT column can find the matching
-base rows directly through the DSA paged B+ tree. The setting defaults to
-off. Enable it on both the producer and the querying connection, before
+list on a single indexed column can find the matching base rows directly
+through the DSA paged B+ tree: an INTEGER or SMALLINT column, and a
+BIGINT, DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE, DOUBLE PRECISION, TEXT
+or BYTEA one ([typed keys](#typed-keys)). The setting defaults to off.
+Enable it on both the producer and the querying connection, before
 preparing statements.
 
 ## Try it on a disposable snapshot
@@ -32,8 +34,10 @@ than a sequential scan.
 ## Semantics
 
 - Eligible tables already have an indexed base, with no primary key or a
-  single integer primary key. A single-column secondary index or UNIQUE
-  constraint on another integer column qualifies. Duplicate declarations
+  single integer primary key (or a BIGINT one, [in a wide
+  index](paged-writer.md#bigint-keys)). A single-column secondary index or
+  UNIQUE constraint on another integer column qualifies, and on a column of
+  one of the [typed keys](#typed-keys)' types. Duplicate declarations
   share one posting per non-NULL base row. SQL equality never matches NULL.
 - The planner selects one literal or parameter equality, including reversed
   operands and terms of an AND. Without one it takes an IN list of
@@ -41,7 +45,7 @@ than a sequential scan.
   and `>=` on one column, its two ends combined when an AND gives both.
   EXPLAIN shows "SECONDARY KEY MULTI-PROBE" and "SECONDARY KEY RANGE" for
   them. Open ends and values past 32 bits are clipped; a bound that is
-  NULL or not an INTEGER at run time scans instead, and an empty range
+  NULL or of another type at run time scans instead, and an empty range
   reads nothing. The executor checks the full predicate.
   Scans handle other types, NULL parameters, OR without a necessary
   equality, joins, active row security and conflicting access paths.
@@ -54,14 +58,82 @@ than a sequential scan.
   remaining memory budget, or if more than 32 slots changed and they cover
   over a quarter of the table. These are initial cost limits.
 - A writer with the setting enabled on a v2 base accepts ordinary
-  single-column integer B-tree and hash indexes. A single-column integer
-  UNIQUE constraint or unique index also works, including NULLS NOT DISTINCT.
+  single-column integer B-tree and hash indexes, and those on the typed
+  columns the base has postings for. A single-column UNIQUE constraint or
+  unique index on such a column also works, including NULLS NOT DISTINCT.
   The other [paged writer restrictions](paged-writer.md) still apply.
   ON CONFLICT on tables with a secondary UNIQUE key needs a resident writer.
 - Rebuild a live base with --set paged_secondary=on --vacuum-indexed.
   This is a real vacuum with the history and replication effects described
   in [live storage](live-storage.md). Test on a disposable directory.
   For a closed store, use one of the offline operations below.
+
+## Typed keys
+
+With `paged_secondary` on, the setting `paged_secondary_types` (on by
+default; build option `DSADB_DEFAULT_PAGED_SECONDARY_TYPES`) gives these
+columns postings too:
+
+| Column | Equality and IN | Ranges | A posting's key |
+|---|---|---|---|
+| BIGINT | yes | yes | the value, exact within +-1,879,048,192; beyond, its 23 leading bits |
+| DATE | yes | yes | the day, exact |
+| TIMESTAMP, TIMESTAMP WITH TIME ZONE | yes | yes | the second since 2000 (UTC for WITH TIME ZONE), exact from 1940 to 2059; beyond, its 23 leading bits |
+| DOUBLE PRECISION | yes | yes | its sign, exponent and 20 bits of fraction |
+| TEXT, VARCHAR, CHAR | yes | no | a hash of its bytes (CHAR without its padding) |
+| BYTEA | yes | no | a hash of its bytes |
+
+The first column of a composite index or UNIQUE constraint gets
+postings as well (of its type's kind): a predicate on it alone, or with
+the other columns, reads the rows with its value, and the executor checks
+the rest.
+
+A key orders as the values do (a hash only tells equal values), but
+several values can share one: the rows of a timestamp's second, of
+neighbouring large BIGINTs, of nearby DOUBLEs, or two strings whose hashes
+collide. The cursor reads them all and the executor checks each row
+against the whole predicate, so a shared key costs reads, never answers.
+An epoch-milliseconds BIGINT around 2024 shares a key with the values of
+about four minutes; a timestamp after 2059 with those of four minutes
+(eight after 2068, and so on).
+
+A bound may be a literal, a parameter or a quoted string the comparison
+reads as the column's type (`ts >= '2024-01-01'`): an INTEGER, BIGINT or
+integral DECIMAL beside a BIGINT, a DATE beside a TIMESTAMP (its
+midnight), an INTEGER, DOUBLE, BIGINT or DECIMAL beside a DOUBLE (the last
+two read one key wider, and scan for an equality). A TEXT bound with a
+collation of its own (`s = 'x' COLLATE "nocase"`), a TIMESTAMP beside a
+TIMESTAMP WITH TIME ZONE (read in the session's zone), and other types
+scan. TEXT columns with a collation or of a domain (enumerated types
+among them) get no postings: their equality is not their bytes'.
+
+An index with typed postings has DSIX/DSLI version 6 (8 with
+[wide keys](paged-writer.md#bigint-keys)); the writer takes it at the
+first table with such a column or a composite key, so an image without
+one keeps versions 2 and 4. Readers that predate version 6 reject it: build with the setting
+off (`--set paged_secondary_types=off`) for them. Offline compaction and
+index rebuilds follow the setting like `paged_secondary`.
+
+[Paged maps](integer-maps.md) index their deadline column this way: with
+`CREATE INDEX ON cache(expires)` and `paged_secondary`, a sweep on a
+paged table reads the expired rows' postings rather than every row.
+
+`make bench-paged-typed` builds a paged table of a million events with
+four typed indexes and answers four queries with the postings and by a
+scan of the same table (best of five, here):
+
+| query (1,000,000 rows) | scan ms | postings ms | speedup |
+|---|---:|---:|---:|
+| one hour of a TIMESTAMP (3,600 rows) | 217.6 | 1.69 | 129x |
+| one user (TEXT =, 200 rows) | 141.2 | 0.56 | 252x |
+| a DOUBLE range (270 rows) | 197.3 | 0.22 | 891x |
+| a BIGINT IN list (3 rows) | 402.8 | 0.10 | 4241x |
+
+`tests/paged_typed.py` compares random equalities, IN lists and ranges on
+every type, with keys crowded at the edges above, typed and untyped
+literals and parameters, with a resident copy, through the postings and
+after random paged writes, rollback, checkpoints, reopening and
+compaction, and checks the versions and the columns without postings.
 
 ## Live edits
 
@@ -189,6 +261,5 @@ rebuild, compaction, and paged commits with and without a private spill.
 On reopen it checks both the superseded and newly visible keys. These
 process-exit tests keep kernel buffers intact. Full power loss with torn
 writes to the v2 sidecar is a separate failure model.
-Persistent delta trees, online rebuild, composite keys, text keys (and
-other types past 32 bits, such as timestamps) remain open: they need a
-new posting format.
+Persistent delta trees, online rebuild, composite keys, ranges on TEXT,
+and keys on NUMERIC, TIME and collated TEXT columns remain open.

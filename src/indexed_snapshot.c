@@ -15,12 +15,17 @@
 #define MAX_U32 4294967295UL
 #define TREE_BYTES (DB_PAGE_BYTES - 16)
 #define INDEX_VALUE_BYTES 24
+/* A header's version less one is a set of bits: postings (2), wide keys
+ * (3 and 4: tables keyed by BIGINT indexed too, when every key fits the
+ * 32-bit key suffix, snapshot.c indexed_table) and typed postings (6 and
+ * 8: postings on BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BINARY
+ * columns, snapshot.c posting_kind, and on the first column of a
+ * composite key), which need postings. */
 #define INDEX_VERSION 1
-#define POSTING_VERSION 2
-/* 3 and 4: 1 and 2 with tables keyed by BIGINT indexed too, when every
- * key fits the 32-bit key suffix (snapshot.c indexed_table). */
-#define WIDE_VERSION 3
-#define WIDE_POSTING_VERSION 4
+#define POSTING_BIT 1UL
+#define WIDE_BIT 2UL
+#define TYPED_BIT 4UL
+#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT))
 
 struct db_isnap {
     db_t *db;
@@ -28,7 +33,7 @@ struct db_isnap {
     ds_pager_t pager;
     ds_pbtree_t tree;
     unsigned long pages, capacity, index_pages;
-    int writing, ready, secondary, wide;
+    int writing, ready, secondary, wide, typed;
     db_indexed_stats_t stats;
     db_live_index_stats_t live;
     unsigned long last_used;
@@ -51,32 +56,46 @@ void db_isnap_need_wide(db_isnap_t *x)
     if (x->writing && x->db->settings[DB_SETTING_PAGED_BIGINT_KEYS]) x->wide = 1;
 }
 
+int db_isnap_typed(const db_isnap_t *x)
+{
+    return x->typed;
+}
+
+/* A table with a typed posting column is written: a writer's index with
+ * postings takes typed postings (versions 6 and 8) when
+ * paged_secondary_types allows it. */
+void db_isnap_need_typed(db_isnap_t *x)
+{
+    if (x->writing && x->secondary && x->db->settings[DB_SETTING_PAGED_SECONDARY_TYPES]) x->typed = 1;
+}
+
 static unsigned long get_word(const unsigned char *src)
 {
     return (unsigned long)src[0] | ((unsigned long)src[1] << 8) |
            ((unsigned long)src[2] << 16) | ((unsigned long)src[3] << 24);
 }
 
-/* The header's version: postings (secondary) and wide keys, each a bit. */
 static unsigned long version_of(const db_isnap_t *x)
 {
-    return x->wide ? (x->secondary ? WIDE_POSTING_VERSION : WIDE_VERSION) :
-                     (x->secondary ? POSTING_VERSION : INDEX_VERSION);
+    return INDEX_VERSION + (x->secondary ? POSTING_BIT : 0) + (x->wide ? WIDE_BIT : 0) +
+           (x->secondary && x->typed ? TYPED_BIT : 0);
 }
 
 static void read_version(db_isnap_t *x, const unsigned char *header)
 {
-    unsigned long version;
-    version = get_word(header + 4);
-    x->secondary = version == POSTING_VERSION || version == WIDE_POSTING_VERSION;
-    x->wide = version == WIDE_VERSION || version == WIDE_POSTING_VERSION;
+    unsigned long bits;
+    bits = get_word(header + 4) - INDEX_VERSION;
+    x->secondary = (bits & POSTING_BIT) != 0;
+    x->wide = (bits & WIDE_BIT) != 0;
+    x->typed = (bits & TYPED_BIT) != 0;
 }
 
 static int supported_version(const unsigned char *header)
 {
     unsigned long version;
     version = get_word(header + 4);
-    return version >= INDEX_VERSION && version <= WIDE_POSTING_VERSION;
+    return version >= INDEX_VERSION && version <= LAST_VERSION &&
+           (!((version - INDEX_VERSION) & TYPED_BIT) || ((version - INDEX_VERSION) & POSTING_BIT));
 }
 
 static void set_word(unsigned char *dst, unsigned long value)

@@ -2062,6 +2062,7 @@ enum {
     DB_SETTING_HYBRID_CANDIDATES,
     DB_SETTING_HYBRID_RECHECK_COST,
     DB_SETTING_PAGED_BIGINT_KEYS,
+    DB_SETTING_PAGED_SECONDARY_TYPES,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -4516,7 +4517,17 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value);
 /* A paged secondary range or IN list: count intervals of encoded keys
  * (pairs, ascending, apart), the rows of each stripe in physical order. */
 db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *pairs, size_t count);
-unsigned long db_disk_secondary_encode(const db_value_t *integer);
+/* A paged secondary column's posting code of a query's value (snapshot.c
+ * posting_code): 1 and *code; 2 and *code when it may differ by one
+ * (widen); 0 when the value has none there (scan). *exact: the code is
+ * the value. Its 32-bit key word, whose unsigned order is the codes'.
+ * Whether the column's codes keep its values' order (all but hashes);
+ * whether the table's base has postings for it. */
+int db_disk_secondary_code(const db_table_t *table, size_t column, const db_value_t *value,
+                           long *code, int *exact);
+unsigned long db_disk_secondary_key(long code);
+int db_disk_secondary_ordered(const db_table_t *table, size_t column);
+int db_disk_secondary_column(const db_table_t *table, size_t column);
 db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id);
 /* Optional visibility filter for a verified TIMESTAMP(6) column.
  * A caller may copy a single key's deadline while the row is pinned. */
