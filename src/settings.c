@@ -147,6 +147,9 @@
 #ifndef DSADB_DEFAULT_HYBRID_POINT_STEP
 #define DSADB_DEFAULT_HYBRID_POINT_STEP 0
 #endif
+#ifndef DSADB_DEFAULT_PAGED_STATEMENT_ROWS
+#define DSADB_DEFAULT_PAGED_STATEMENT_ROWS 16384
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -530,7 +533,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "with hybrid_search, when a window query's complete candidate list meets its point window: cost, when the "
       "point tree is built, or when building it, reading the window's points and rechecking the rows left "
       "costs less than rechecking every candidate; always, whenever the list is longer than the point "
-      "trial's size", NULL }
+      "trial's size", NULL },
+    { "paged_statement_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_PAGED_STATEMENT_ROWS,
+      "rows a paged UPDATE or DELETE holds in memory before it stages them and keeps only the slots of the "
+      "rest, read again a batch at a time (when it changes no key or UNIQUE column, without RETURNING); "
+      "zero holds them all", NULL }
 };
 
 static int spec_kind(int kind)
@@ -711,7 +718,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
-    case DB_SETTING_PAGED_UNIQUE_PROBES:
+    case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

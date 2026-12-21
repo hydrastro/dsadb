@@ -264,10 +264,27 @@ releases it. Temporary bytes never serve as a recovery log.
 Runs of inserts on one table share an undo record. Repeated updates to
 one slot share its previous version. The writer preserves every SQL
 record in the durable segment and splits undo groups at savepoints.
-Distinct changed slots, savepoints, checksums and WAL frame locations
-can still exhaust memory. Large single statements and RETURNING batches
-must fit. Prefer a sequence of parameterized statements inside BEGIN.
-Optional change-stream capture can additionally buffer a whole commit.
+
+An UPDATE or DELETE holds at most `paged_statement_rows` rows (16,384
+by default, build option `DSADB_DEFAULT_PAGED_STATEMENT_ROWS`; zero holds
+them all) in memory: past them it stages the rows it holds, keeps only
+the physical slots of the others, and when its scan is done reads them
+again a batch at a time, staging each. The batches are one statement:
+a later batch's failure (a CHECK, say) undoes the earlier ones, and
+savepoints and rollback see the statement whole. This needs an UPDATE
+that assigns no primary key, no UNIQUE column and no column a generated
+one depends on (each batch's checks are then the statement's) and no
+RETURNING (whose rows keep the scan's order); other statements hold all
+their rows. Reading the rows again costs a second pass over their
+blocks: on a million-row table an UPDATE of half the rows took 2.1 s
+instead of 1.4 s here, its peak memory 207 MB instead of 348 MB.
+
+Distinct changed slots (about 280 bytes each), their undo metadata,
+savepoints, checksums and WAL frame locations can still exhaust memory,
+and so can an INSERT's rows and RETURNING batches. Prefer a sequence of
+statements inside BEGIN for bulk inserts. Optional change-stream capture
+can additionally buffer a whole commit. `tests/paged_batches.py` compares
+batched statements with a resident copy, failing batches included.
 
 `db_paged_spill_stats` and Python `db.paged_spill_stats` report the
 threshold, current and maximum logical file bytes, file count and cumulative

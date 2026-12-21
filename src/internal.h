@@ -2070,6 +2070,7 @@ enum {
     DB_SETTING_PAGED_SECONDARY_TYPES,
     DB_SETTING_PAGED_UNIQUE_PROBES,
     DB_SETTING_HYBRID_POINT_STEP,
+    DB_SETTING_PAGED_STATEMENT_ROWS,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
