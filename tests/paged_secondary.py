@@ -1,4 +1,5 @@
-"""Opt-in DSIX/DSLI v2 equality, v1 fallback, row agreement and live replay."""
+"""Opt-in DSIX/DSLI v2 equality, ranges and IN lists, v1 fallback, row
+agreement and live replay."""
 import importlib.util
 import os
 import re
@@ -119,6 +120,85 @@ def snapshots(folder):
     run("--load", damaged, "--paged", *ON, sql="SELECT k FROM t WHERE bucket=-2147483648", fails=True)
 
 
+RANGE = "PAGED B+ TREE SECONDARY KEY RANGE"
+LIST = "PAGED B+ TREE SECONDARY KEY MULTI-PROBE"
+
+
+def ranges(folder):
+    """Ranges and IN lists read their keys' postings, a stripe at a time
+    in slot order, and answer as the scan does."""
+    snap = folder / "ranges.dsix"
+    run("--save-indexed", snap, *ON, sql=SETUP)
+    query = ("--load", snap, "--paged")
+    for sql, plan in [("SELECT k FROM t WHERE bucket BETWEEN 40 AND 42", RANGE),
+                      ("SELECT k FROM t WHERE bucket > 190", RANGE), ("SELECT k FROM t WHERE 5 >= bucket", RANGE),
+                      ("SELECT k FROM t WHERE bucket IN (3, 41)", LIST),
+                      ("SELECT k FROM t WHERE bucket = 3 AND ticket > 0", PLAN)]:
+        assert plan in run(*query, *ON, sql="EXPLAIN " + sql).stdout, sql
+    for sql in [
+        "SELECT k, bucket FROM t WHERE bucket BETWEEN 40 AND 42 ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE bucket > 190 ORDER BY ROW_ID()", "SELECT k FROM t WHERE bucket >= 190 ORDER BY k",
+        "SELECT k FROM t WHERE bucket < 3 ORDER BY ROW_ID()", "SELECT k FROM t WHERE 3 > bucket ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE bucket <= 0 AND bucket >= -2147483648 ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE bucket > 40 AND bucket < 43 AND ticket <> -559 ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE bucket BETWEEN 42 AND 40", "SELECT k FROM t WHERE bucket > 2147483647",
+        "SELECT k FROM t WHERE bucket < -2147483648", "SELECT k FROM t WHERE bucket >= 2147483647",
+        "SELECT k FROM t WHERE bucket <= -2147483648", "SELECT COUNT(*) FROM t WHERE bucket > -1",
+        "SELECT k FROM t WHERE bucket BETWEEN 40 AND 42 ORDER BY ROW_ID() LIMIT 4 OFFSET 3",
+        "SELECT k FROM t WHERE bucket BETWEEN 40 AND 42 ORDER BY ROW_ID() DESC",
+        "SELECT k FROM t WHERE bucket IN (41, 3, 41, 198, 5000, NULL) ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE bucket IN (2147483647, -2147483648) ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE ticket BETWEEN -10 AND 10 ORDER BY ROW_ID()",
+        "SELECT k FROM t WHERE ticket IN (0, 1, 2) ORDER BY k",
+        "SELECT b FROM other WHERE v BETWEEN -5 AND 3 ORDER BY ROW_ID()", "SELECT * FROM empty WHERE v > 0",
+        "SELECT k FROM t WHERE bucket BETWEEN 1.5 AND 3 ORDER BY k", "SELECT k FROM t WHERE bucket > NULL",
+    ]:
+        answer = run("--load", snap, sql=sql).stdout
+        assert run(*query, *ON, sql=sql).stdout == answer, sql
+        assert run(*query, sql=sql).stdout == answer, sql
+    for sql, rows in [("SELECT k FROM t WHERE bucket BETWEEN 40 AND 42", 24),
+                      ("SELECT k FROM t WHERE bucket IN (41, 3)", 16),
+                      ("SELECT k FROM t WHERE bucket > 2147483646", 1)]:
+        hit = run(*query, *ON, "--scan-stats", sql=sql)
+        assert counter(hit, "base_rows") == rows, (sql, hit.stderr)
+    reader = module.connect(snapshot=str(snap))
+    reader.execute("SELECT set_config('paged_secondary','on',false)")
+    resident = module.connect(snapshot=str(snap))
+    rng = random.Random(4405)
+    for _ in range(120):
+        lo = rng.choice([None, rng.randint(-10, 210), -2147483648, 2147483647])
+        hi = rng.choice([None, rng.randint(-10, 210), 2147483647])
+        sql = "SELECT k, bucket FROM t WHERE bucket BETWEEN ? AND ? ORDER BY ROW_ID()"
+        assert reader.execute(sql, (lo, hi)) == resident.execute(sql, (lo, hi)), (lo, hi)
+        values = tuple(rng.choice([None, rng.randint(-5, 205)]) for _ in range(3))
+        sql = "SELECT k FROM t WHERE bucket IN (?, ?, ?) ORDER BY ROW_ID()"
+        assert reader.execute(sql, values) == resident.execute(sql, values), values
+        sql = "SELECT k FROM t WHERE bucket > ? AND bucket <= ? ORDER BY ROW_ID() LIMIT 7"
+        assert reader.execute(sql, (lo, hi)) == resident.execute(sql, (lo, hi)), (lo, hi)
+    reader.close()
+    resident.close()
+
+
+def stripes(folder):
+    """A table of three stripes (65,536 slots each) whose keys span several
+    of the postings' upper words: ranges cross both."""
+    snap = folder / "stripes.dsix"
+    big = ("--memory-limit", "1G")
+    run(*big, "--save-indexed", snap, *ON, sql="""CREATE TABLE item(id INT PRIMARY KEY, vendor INT);
+        CREATE INDEX by_vendor ON item(vendor);
+        INSERT INTO item SELECT value, value % 100000 - 50000 FROM generate_series(1, 140000);""")
+    query = ("--load", snap, "--paged", *big)
+    for sql in ["SELECT count(*) FROM item WHERE vendor BETWEEN -40000 AND 40000",
+                "SELECT id FROM item WHERE vendor BETWEEN 39990 AND 40005 ORDER BY ROW_ID()",
+                "SELECT id FROM item WHERE vendor > 30000 AND vendor < 30010 ORDER BY ROW_ID() LIMIT 5 OFFSET 4",
+                "SELECT id FROM item WHERE vendor IN (-50000, 0, 1, 49999, 77, -12345) ORDER BY ROW_ID()",
+                "SELECT count(*) FROM item WHERE vendor < -49990", "SELECT count(*) FROM item WHERE vendor >= 49990"]:
+        answer = run(*query, sql=sql).stdout
+        assert run(*query, *ON, sql=sql).stdout == answer, sql
+    hit = run(*query, *ON, "--scan-stats", sql="SELECT id FROM item WHERE vendor IN (-50000, 0, 1, 49999, 77)")
+    assert counter(hit, "base_rows") == 5 and counter(hit, "index_reads") < 100, hit.stderr
+
+
 def live(folder):
     store = folder / "live"
     base = ("--database", store)
@@ -135,6 +215,12 @@ def live(folder):
     assert PLAN in run(*read, sql="EXPLAIN " + POINT).stdout
     hit = run(*read, "--scan-stats", sql=POINT)
     assert counter(hit, "base_rows") == 6 and counter(hit, "replacements") == 2, hit.stderr
+    spans = ("SELECT k, bucket FROM t WHERE bucket BETWEEN 40 AND 42 ORDER BY ROW_ID()",
+             "SELECT k FROM t WHERE bucket IN (41, 990, 3) ORDER BY ROW_ID()",
+             "SELECT k FROM t WHERE bucket >= 989 ORDER BY ROW_ID()")
+    assert RANGE in run(*read, sql="EXPLAIN " + spans[0]).stdout
+    for sql in spans:
+        assert run(*read, sql=sql).stdout == run(*base, sql=sql).stdout, sql
     for phase in ("replay", "vacuum", "rebuild"):
         if phase == "vacuum":
             run(*base, *ON, "--vacuum-indexed")
@@ -144,7 +230,7 @@ def live(folder):
             assert version(store / "dsadb.idx") == (b"DSLI", 1)
             assert PLAN not in run(*read, sql="EXPLAIN " + POINT).stdout
         run(*read, "--integrity-check")
-        for sql in (POINT, "SELECT k FROM t WHERE bucket=990", "SELECT k FROM t WHERE ticket=3000"):
+        for sql in (POINT, "SELECT k FROM t WHERE bucket=990", "SELECT k FROM t WHERE ticket=3000") + spans:
             assert run(*read, sql=sql).stdout == run(*base, sql=sql).stdout, (phase, sql)
 
 
@@ -406,6 +492,10 @@ def randomized(folder):
                     both("UPDATE r SET b=?,u=? WHERE k=? RETURNING k", (b, -new, k))
                 both(probe, (b,))
                 both(probe + " LIMIT 5 OFFSET 1", (rng.randrange(11),))
+                lo = rng.randrange(-8, 12)
+                both("SELECT k,b,ROW_ID() FROM r WHERE b BETWEEN ? AND ? ORDER BY ROW_ID()",
+                     (lo, lo + rng.randrange(4)))
+                both("SELECT k FROM r WHERE b IN (?, ?) ORDER BY ROW_ID()", (rng.randrange(11), b))
                 both("SELECT k FROM r WHERE u=?", (-new,))
             both("ROLLBACK" if cycle % 3 == 2 else "COMMIT")
             both(all_rows)
@@ -420,9 +510,11 @@ def randomized(folder):
 
 with tempfile.TemporaryDirectory() as work:
     snapshots(Path(work))
+    ranges(Path(work))
+    stripes(Path(work))
     live(Path(work))
     maintenance(Path(work))
     writer(Path(work))
     grouped_uniques(Path(work))
     randomized(Path(work))
-print("paged secondary equality OK")
+print("paged secondary equality, ranges and IN lists OK")

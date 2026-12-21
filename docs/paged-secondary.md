@@ -1,9 +1,10 @@
-# Paged integer secondary equality
+# Paged integer secondary keys
 
-This is an experimental first part of S04. An equality on a single indexed
-INTEGER or SMALLINT column can find the matching base rows directly through
-the DSA paged B+ tree. The setting defaults to off. Enable it on both the
-producer and the querying connection, before preparing statements.
+This is an experimental first part of S04. An equality, a range or an IN
+list on a single indexed INTEGER or SMALLINT column can find the matching
+base rows directly through the DSA paged B+ tree. The setting defaults to
+off. Enable it on both the producer and the querying connection, before
+preparing statements.
 
 ## Try it on a disposable snapshot
 
@@ -35,7 +36,13 @@ than a sequential scan.
   constraint on another integer column qualifies. Duplicate declarations
   share one posting per non-NULL base row. SQL equality never matches NULL.
 - The planner selects one literal or parameter equality, including reversed
-  operands and terms of an AND. The executor checks the full predicate.
+  operands and terms of an AND. Without one it takes an IN list of
+  literals and parameters, and else a range: `BETWEEN`, `<`, `<=`, `>`
+  and `>=` on one column, its two ends combined when an AND gives both.
+  EXPLAIN shows "SECONDARY KEY MULTI-PROBE" and "SECONDARY KEY RANGE" for
+  them. Open ends and values past 32 bits are clipped; a bound that is
+  NULL or not an INTEGER at run time scans instead, and an empty range
+  reads nothing. The executor checks the full predicate.
   Scans handle other types, NULL parameters, OR without a necessary
   equality, joins, active row security and conflicting access paths.
   Primary-key order and descending ROW_ID can use their existing paths.
@@ -143,7 +150,14 @@ physical slot, encoded primary key and a reserved zero. Namespace exhaustion
 or too many entries fails the build with DB_LIMIT.
 
 The iterator seeks once per stripe and streams duplicate slots in physical
-order. Cursor memory is independent of the match count. A probe validates
+order. Cursor memory is independent of the match count. A range or an IN
+list reads each stripe's postings within its intervals (seeking from the
+root for each interval, then stepping on) and sorts them by slot, so the
+rows still come in physical order and merge with a live tail's changes.
+That buffer holds at most a stripe's width of postings (48 bytes each);
+when the memory budget cannot spare four times that, the statement scans.
+A range that matches most of the table reads more pages through the index
+than a scan would. A probe validates
 the target bookmark and the actual row. The integrity check recomputes
 every expected posting and compares the total to the manifest. Missing
 postings can cause false misses before a full check, as with other derived
@@ -174,5 +188,6 @@ rebuild, compaction, and paged commits with and without a private spill.
 On reopen it checks both the superseded and newly visible keys. These
 process-exit tests keep kernel buffers intact. Full power loss with torn
 writes to the v2 sidecar is a separate failure model.
-Persistent delta trees, online rebuild, secondary ranges, composite keys
-and text collation remain open.
+Persistent delta trees, online rebuild, composite keys, text keys (and
+other types past 32 bits, such as timestamps) remain open: they need a
+new posting format.

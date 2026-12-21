@@ -1478,6 +1478,12 @@ typedef struct db_disk_scan {
     size_t posting_ordinal;
     posting_changes_t *changes;
     unsigned long posting_key, posting_next, posting_space;
+    /* A range or IN list (db_disk_seek_secondary_intervals): its encoded
+     * intervals, and the postings of the stripe being read in slot order
+     * (six words each); posting_next is then the next stripe's first slot. */
+    unsigned long *intervals, *batch;
+    size_t interval_count, batch_count, batch_at;
+    int ranged;
     size_t bulk_count;
     unsigned long target[6], stop_key;
     db_index_walk_t walk;
@@ -2125,6 +2131,8 @@ void db_disk_close(db_stmt_t *s)
     if (scan->pager_ready) ds_pager_discard(&scan->stream.pager);
     db_free(s->db, scan->changes);
     db_free(s->db, scan->reverse);
+    db_free(s->db, scan->intervals);
+    db_free(s->db, scan->batch);
     db_free(s->db, scan);
     s->disk_scan = NULL;
 }
@@ -2730,9 +2738,16 @@ static db_status_t read_indexed_point(db_stmt_t *s, db_disk_scan_t *scan, const 
     return DB_ROW;
 }
 
-/* Recheck eligibility on each execution of a prepared statement. On
+unsigned long db_disk_secondary_encode(const db_value_t *integer)
+{
+    return secondary_key(integer);
+}
+
+/* A cursor over the secondary postings of the statement's column, merged
+ * with the live tail's changed slots; NULL (DB_OK) to scan instead.
+ * Recheck eligibility on each execution of a prepared statement. On
  * fallback the original WHERE and the regular scan are still intact. */
-db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
+static db_status_t secondary_open(db_stmt_t *s, db_disk_scan_t **out)
 {
     size_t ordinal, n, bytes, cursor;
     const void *key;
@@ -2741,8 +2756,9 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
     posting_changes_t *changes;
     live_overlay_t *tail;
     db_disk_scan_t *scan;
+    *out = NULL;
     if (s->disk_scan || s->id_order < 0 || !s->db->settings[DB_SETTING_PAGED_SECONDARY] ||
-        value->type != DB_INTEGER || db_rls_present(s->db) || s->scan_first >= s->scan_end) return DB_OK;
+        db_rls_present(s->db) || s->scan_first >= s->scan_end) return DB_OK;
     ordinal = posting_ordinal(s->table, s->page_secondary_column);
     if (ordinal == DB_NONE) return DB_OK;
     scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*scan));
@@ -2771,7 +2787,51 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
     scan->stream.private_reader = 1;
     scan->secondary = 1;
     scan->posting_ordinal = ordinal;
+    *out = scan;
+    return DB_OK;
+}
+
+db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
+{
+    db_disk_scan_t *scan;
+    db_status_t status;
+    if (value->type != DB_INTEGER) return DB_OK;
+    status = secondary_open(s, &scan);
+    if (status != DB_OK || !scan) return status;
     scan->posting_key = secondary_key(value);
+    s->disk_scan = scan;
+    return DB_OK;
+}
+
+/* A range or an IN list: each stripe's postings within the intervals,
+ * gathered (at most a stripe's width of them) and read in slot order. A
+ * budget too small for a stripe's postings scans instead. */
+db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *pairs, size_t count)
+{
+    db_disk_scan_t *scan;
+    db_status_t status, saved;
+    size_t bytes;
+    unsigned long width;
+    width = s->table->disk->secondary.layout.width;
+    bytes = (size_t)(width ? width : 1) * 6 * sizeof(unsigned long);
+    if (bytes > db_memory_room(s->db) / 4) return DB_OK;
+    status = secondary_open(s, &scan);
+    if (status != DB_OK || !scan) return status;
+    saved = s->db->allocation_error;
+    scan->batch = (unsigned long *)db_alloc(s->db, bytes);
+    scan->intervals = (unsigned long *)db_alloc(s->db, (count ? count : 1) * 2 * sizeof(unsigned long));
+    if (!scan->batch || !scan->intervals) {
+        /* No room after all: the scan reads every row instead. */
+        db_free(s->db, scan->batch);
+        db_free(s->db, scan->intervals);
+        db_free(s->db, scan->changes);
+        db_free(s->db, scan);
+        s->db->allocation_error = saved;
+        return DB_OK;
+    }
+    if (count) memcpy(scan->intervals, pairs, count * 2 * sizeof(unsigned long));
+    scan->interval_count = count;
+    scan->ranged = 1;
     s->disk_scan = scan;
     return DB_OK;
 }
@@ -2794,13 +2854,78 @@ static db_status_t posting_lower(void *arg, unsigned long space, unsigned long k
     return db_isnap_advance(s->table->disk->index, space, key, found, words, &scan->walk);
 }
 
+static int compare_posting_slots(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = ((const unsigned long *)a)[3];
+    y = ((const unsigned long *)b)[3];
+    return (x > y) - (x < y);
+}
+
+/* The next stripe's postings within the intervals, in slot order. */
+static db_status_t stripe_postings(db_stmt_t *s, db_disk_scan_t *scan)
+{
+    const db_postings_t *p;
+    unsigned long base, last, mask, space, key, end_space, end_key, found, words[6], slot;
+    size_t k;
+    db_status_t status;
+    p = &s->table->disk->secondary.layout;
+    mask = p->width - 1;
+    base = scan->posting_next & ~mask;
+    last = base + mask;
+    scan->posting_next = base + p->width;
+    scan->batch_count = scan->batch_at = 0;
+    for (k = 0; k < scan->interval_count; k++) {
+        db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k], base, &space, &key);
+        db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k + 1], last, &end_space, &end_key);
+        /* The next interval can be far ahead: seek from the root, as for
+         * the next stripe; within one, the iterator steps on. */
+        ds_pbtree_iter_destroy(&scan->walk.iter);
+        memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+        scan->posting_space = space;
+        for (;;) {
+            status = posting_lower(s, space, key, &found, words);
+            if (status == DB_DONE) {
+                if (space >= end_space) break;
+                space++;
+                key = 0;
+                continue;
+            }
+            if (status != DB_OK) return status;
+            if (found < key) return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+            if (space == end_space && found > end_key) break;
+            slot = base + (found & mask);
+            if (slot >= p->rows || words[3] != slot || scan->batch_count >= p->width)
+                return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+            memcpy(scan->batch + 6 * scan->batch_count++, words, sizeof(words));
+            if (found == U32_MAX_VALUE) {
+                if (space >= end_space) break;
+                space++;
+                key = 0;
+            } else key = found + 1;
+        }
+    }
+    if (scan->batch_count > 1)
+        qsort(scan->batch, scan->batch_count, 6 * sizeof(unsigned long), compare_posting_slots);
+    return DB_OK;
+}
+
 static db_status_t base_posting(db_stmt_t *s, db_disk_scan_t *scan, unsigned long *v)
 {
     db_disk_table_t *disk;
     db_status_t status;
     disk = s->table->disk;
-    status = db_posting_next(&disk->secondary.layout, scan->posting_ordinal, scan->posting_key,
-                             &scan->posting_next, posting_lower, s, v);
+    if (scan->ranged) {
+        while (scan->batch_at >= scan->batch_count) {
+            if (scan->posting_next >= disk->secondary.layout.rows) return DB_DONE;
+            status = stripe_postings(s, scan);
+            if (status != DB_OK) return status;
+        }
+        memcpy(v, scan->batch + 6 * scan->batch_at++, 6 * sizeof(unsigned long));
+        status = DB_ROW;
+    } else
+        status = db_posting_next(&disk->secondary.layout, scan->posting_ordinal, scan->posting_key,
+                                 &scan->posting_next, posting_lower, s, v);
     if (status == DB_CORRUPT)
         return db_fail(s->db, status, 0, "invalid snapshot secondary posting");
     if (status != DB_ROW) return status;
@@ -2843,6 +2968,21 @@ static db_status_t merged_posting(db_stmt_t *s, db_disk_scan_t *scan)
     }
 }
 
+/* The row's key is the cursor's: its value, or within an interval. */
+static int secondary_match(const db_disk_scan_t *scan, unsigned long key)
+{
+    size_t low, high, mid;
+    if (!scan->ranged) return key == scan->posting_key;
+    low = 0;
+    high = scan->interval_count;
+    while (low < high) {
+        mid = low + (high - low) / 2;
+        if (scan->intervals[2 * mid + 1] < key) low = mid + 1;
+        else high = mid;
+    }
+    return low < scan->interval_count && scan->intervals[2 * low] <= key;
+}
+
 static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_value_t **out)
 {
     db_status_t status;
@@ -2855,7 +2995,7 @@ static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_v
         status = read_indexed_point(s, scan, out);
         if (status != DB_ROW) return status;
         cell = *out + s->page_secondary_column;
-        if (cell->type == DB_INTEGER && secondary_key(cell) == scan->posting_key) return DB_ROW;
+        if (cell->type == DB_INTEGER && secondary_match(scan, secondary_key(cell))) return DB_ROW;
         if (scan->target[5] != U32_MAX_VALUE)
             return db_fail(s->db, DB_CORRUPT, 0, "secondary posting does not match stored row");
     }

@@ -61,8 +61,9 @@ paged readers pin committed snapshots across paged-writer commits.
 The optional `paged_wal_pages` setting bounds new WAL growth during
 long reads. A reader still delays recycling for the entire log.
 
-The first part of S04 adds opt-in [secondary equality](paged-secondary.md)
-to integer indexes. Live readers merge sparse edits in slot order.
+The first part of S04 adds opt-in [secondary keys](paged-secondary.md)
+to integer indexes: equality, ranges and IN lists. Live readers merge
+sparse edits in slot order.
 The paged writer supports single-column integer keys with set-wise
 UNIQUE checks, shared validation scans, atomic key swaps and rollback.
 Offline rebuild and compaction can output either format. The setting

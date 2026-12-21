@@ -2649,7 +2649,9 @@ struct db_stmt {
     db_expr_t *lookup, *lower_id, *upper_id;
     int lower_open, upper_open, symmetric_range;
     db_expr_t *page_key_lower, *page_key_upper;
-    db_expr_t *page_secondary;     /* An equality bound, re-read each execution. */
+    /* An equality's bound, or a range or IN list of bounds (plan.c's
+     * secondary_choose), re-read each execution. */
+    db_expr_t *page_secondary;
     size_t page_secondary_column;
     db_value_t page_lo_value, page_hi_value;
     unsigned char page_columns[DB_MAX_COLUMNS];
@@ -4492,6 +4494,10 @@ void db_disk_key_window(db_stmt_t *s);
 int db_disk_indexed(const db_table_t *table);
 int db_disk_secondary(const db_table_t *table, size_t column);
 db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value);
+/* A paged secondary range or IN list: count intervals of encoded keys
+ * (pairs, ascending, apart), the rows of each stripe in physical order. */
+db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *pairs, size_t count);
+unsigned long db_disk_secondary_encode(const db_value_t *integer);
 db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id);
 /* Optional visibility filter for a verified TIMESTAMP(6) column.
  * A caller may copy a single key's deadline while the row is pinned. */

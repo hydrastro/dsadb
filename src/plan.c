@@ -2981,7 +2981,10 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (s->probe_list) access = s->probe_row_id ? "PAGED B+ TREE ROW ID MULTI-PROBE" :
                                                       "PAGED B+ TREE PRIMARY KEY MULTI-PROBE";
         else if (s->lookup && s->lookup_row_id) access = "PAGED B+ TREE USING ROW ID";
-        else if (s->page_secondary) access = "PAGED B+ TREE USING SECONDARY KEY";
+        else if (s->page_secondary)
+            access = s->page_secondary->op == OP_IN ? "PAGED B+ TREE SECONDARY KEY MULTI-PROBE" :
+                     s->page_secondary->op == OP_BETWEEN ? "PAGED B+ TREE SECONDARY KEY RANGE" :
+                     "PAGED B+ TREE USING SECONDARY KEY";
         else if (s->page_key_lower && s->page_key_lower == s->page_key_upper)
             access = "PAGED B+ TREE USING PRIMARY KEY";
         else if (s->key_order_plan > 0 && !s->percent) access = "PAGED B+ TREE IN PRIMARY KEY ORDER";
@@ -4984,25 +4987,135 @@ static int plan_block_counts(db_stmt_t *s)
     return 1;
 }
 
-/* One indexed integer equality in a conjunction. Keep the whole filter
- * for mixed types, residual terms and executions that use the scan. */
-static void secondary_term(db_stmt_t *s, db_expr_t *expr)
+/* An indexed integer column's terms in a conjunction, for its paged
+ * secondary index: an equality (the bound itself), else an IN list, else
+ * a range (both ends before one). Ranges and lists are a node of their
+ * own (secondary_node): OP_BETWEEN with its ends in left and right (NULL:
+ * open) and their exclusions in value.u.basic.integer (1 the lower, 2
+ * the upper), or OP_IN with its items from left and their count in index.
+ * The whole filter stays: mixed types, residual terms and executions that
+ * scan instead. */
+#define SECONDARY_RANGES 8
+typedef struct secondary_terms {
+    db_expr_t *eq, *list;
+    size_t eq_column, list_column, list_count;
+    struct {
+        size_t column;
+        db_expr_t *lo, *hi;
+        int lo_open, hi_open;
+    } range[SECONDARY_RANGES];
+    size_t ranges;
+} secondary_terms_t;
+
+static int secondary_bound(const db_expr_t *bound)
+{
+    return bound->op == OP_PARAM || (bound->op == OP_LITERAL && bound->value.type == DB_INTEGER);
+}
+
+static void secondary_end(secondary_terms_t *t, size_t column, db_expr_t *bound, int upper, int open)
+{
+    size_t k;
+    for (k = 0; k < t->ranges && t->range[k].column != column; k++) continue;
+    if (k == t->ranges) {
+        if (k == SECONDARY_RANGES) return;
+        memset(&t->range[k], 0, sizeof(t->range[k]));
+        t->range[k].column = column;
+        t->ranges++;
+    }
+    if (upper && !t->range[k].hi) {
+        t->range[k].hi = bound;
+        t->range[k].hi_open = open;
+    } else if (!upper && !t->range[k].lo) {
+        t->range[k].lo = bound;
+        t->range[k].lo_open = open;
+    }
+}
+
+static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
 {
     db_expr_t *column, *bound;
+    int op;
     if (expr->op == OP_AND) {
-        secondary_term(s, expr->left);
-        if (!s->page_secondary) secondary_term(s, expr->right);
+        secondary_term(s, expr->left, t);
+        secondary_term(s, expr->right, t);
         return;
     }
-    if (expr->op != OP_EQ) return;
+    if (expr->op == OP_IN && !t->list) {
+        /* col IN (bound, ...): its items follow the column. */
+        size_t count;
+        db_expr_t *item;
+        column = expr->left;
+        if (!column || column->op != OP_COLUMN || !db_disk_secondary(s->table, column->index)) return;
+        for (count = 0, item = column->next; item; item = item->next, count++)
+            if (!secondary_bound(item)) return;
+        if (!count || count + 1 != expr->index) return;
+        t->list = column->next;
+        t->list_count = count;
+        t->list_column = column->index;
+        return;
+    }
+    if (expr->op == OP_BETWEEN) {
+        column = expr->left;
+        if (!column || column->op != OP_COLUMN || !column->next || !column->next->next ||
+            !secondary_bound(column->next) || !secondary_bound(column->next->next) ||
+            !db_disk_secondary(s->table, column->index))
+            return;
+        secondary_end(t, column->index, column->next, 0, 0);
+        secondary_end(t, column->index, column->next->next, 1, 0);
+        return;
+    }
+    if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return;
+    op = expr->op;
     column = expr->left;
     bound = expr->right;
-    if (column->op != OP_COLUMN) { column = expr->right; bound = expr->left; }
-    if (column->op != OP_COLUMN || (bound->op != OP_LITERAL && bound->op != OP_PARAM) ||
-        (bound->op == OP_LITERAL && bound->value.type != DB_INTEGER) ||
-        !db_disk_secondary(s->table, column->index)) return;
-    s->page_secondary = bound;
-    s->page_secondary_column = column->index;
+    if (column->op != OP_COLUMN) {
+        /* bound < column is column > bound. */
+        column = expr->right;
+        bound = expr->left;
+        op = op == OP_LT ? OP_GT : op == OP_LE ? OP_GE : op == OP_GT ? OP_LT : op == OP_GE ? OP_LE : op;
+    }
+    if (column->op != OP_COLUMN || !secondary_bound(bound) || !db_disk_secondary(s->table, column->index)) return;
+    if (op == OP_EQ) {
+        if (!t->eq) {
+            t->eq = bound;
+            t->eq_column = column->index;
+        }
+        return;
+    }
+    secondary_end(t, column->index, bound, op == OP_LT || op == OP_LE, op == OP_LT || op == OP_GT);
+}
+
+static void secondary_choose(db_stmt_t *s, secondary_terms_t *t)
+{
+    db_expr_t *chosen;
+    size_t k, best;
+    if (t->eq) {
+        s->page_secondary = t->eq;
+        s->page_secondary_column = t->eq_column;
+        return;
+    }
+    chosen = (db_expr_t *)db_arena_alloc(s, sizeof(*chosen));
+    if (!chosen) return;
+    memset(chosen, 0, sizeof(*chosen));
+    if (t->list) {
+        chosen->op = OP_IN;
+        chosen->left = t->list;
+        chosen->index = t->list_count;
+        s->page_secondary = chosen;
+        s->page_secondary_column = t->list_column;
+        return;
+    }
+    best = t->ranges;
+    for (k = 0; k < t->ranges; k++)
+        if (best == t->ranges || (t->range[k].lo && t->range[k].hi && !(t->range[best].lo && t->range[best].hi)))
+            best = k;
+    if (best == t->ranges) return;
+    chosen->op = OP_BETWEEN;
+    chosen->left = t->range[best].lo;
+    chosen->right = t->range[best].hi;
+    chosen->value.u.basic.integer = (t->range[best].lo_open ? 1 : 0) | (t->range[best].hi_open ? 2 : 0);
+    s->page_secondary = chosen;
+    s->page_secondary_column = t->range[best].column;
 }
 
 static void plan_paged_secondary(db_stmt_t *s)
@@ -5013,7 +5126,12 @@ static void plan_paged_secondary(db_stmt_t *s)
         s->key_order_plan || s->id_order < 0 || s->lookup || s->lower_id || s->upper_id ||
         s->probe_list || s->probe_query || s->page_key_lower || s->page_key_upper ||
         s->count_blocks || db_rls_present(s->db)) return;
-    secondary_term(s, s->where);
+    {
+        secondary_terms_t terms;
+        memset(&terms, 0, sizeof(terms));
+        secondary_term(s, s->where, &terms);
+        secondary_choose(s, &terms);
+    }
 }
 
 static db_status_t plan_point_projection(db_stmt_t *s)

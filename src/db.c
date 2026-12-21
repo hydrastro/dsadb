@@ -2,6 +2,7 @@
 #include "internal.h"
 #include "graph_match.h"
 #include <dsa/algorithms/sort.h>
+#include <limits.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -7310,6 +7311,90 @@ static db_value_t bound_value(db_stmt_t *s, const db_expr_t *expr)
     return expr->value;
 }
 
+static int compare_intervals(const void *lhs, const void *rhs)
+{
+    unsigned long a, b;
+    a = ((const unsigned long *)lhs)[0];
+    b = ((const unsigned long *)rhs)[0];
+    return (a > b) - (a < b);
+}
+
+/* A paged secondary range or IN list's encoded intervals of INTEGER keys
+ * (plan.c's secondary_choose), each execution: a bound other than an
+ * INTEGER (NULL among them) leaves the scan to the WHERE. Open ends and
+ * values past 32 bits are clipped; an empty range reads nothing. */
+static db_status_t secondary_intervals(db_stmt_t *s)
+{
+    const db_expr_t *term, *item;
+    unsigned long *pairs, low, high;
+    size_t count, k, n;
+    db_value_t v;
+    db_status_t status;
+    long lo, hi;
+    term = s->page_secondary;
+    count = term->op == OP_IN ? term->index : 1;
+    pairs = (unsigned long *)db_alloc(s->db, (count ? count : 1) * 2 * sizeof(unsigned long));
+    if (!pairs) return db_alloc_error(s->db);
+    n = 0;
+    if (term->op == OP_BETWEEN) {
+        lo = -2147483647L - 1;
+        hi = 2147483647L;
+        if (term->left) {
+            long bound;
+            v = bound_value(s, term->left);
+            if (v.type != DB_INTEGER) goto scan;
+            bound = v.u.basic.integer;
+            /* x > bound is x >= bound + 1. */
+            if ((term->value.u.basic.integer & 1) && bound < LONG_MAX) bound++;
+            else if (term->value.u.basic.integer & 1) bound = lo, hi = lo - 1;
+            if (bound > lo) lo = bound;
+        }
+        if (term->right) {
+            long bound;
+            v = bound_value(s, term->right);
+            if (v.type != DB_INTEGER) goto scan;
+            bound = v.u.basic.integer;
+            if ((term->value.u.basic.integer & 2) && bound > LONG_MIN) bound--;
+            else if (term->value.u.basic.integer & 2) bound = lo - 1;
+            if (bound < hi) hi = bound;
+        }
+        if (lo <= hi && lo <= 2147483647L && hi >= -2147483647L - 1) {
+            v.type = DB_INTEGER;
+            v.u.basic.integer = lo;
+            low = db_disk_secondary_encode(&v);
+            v.u.basic.integer = hi;
+            high = db_disk_secondary_encode(&v);
+            pairs[0] = low;
+            pairs[1] = high;
+            n = 1;
+        }
+    } else {
+        for (item = term->left, k = 0; item && k < count; item = item->next, k++) {
+            v = bound_value(s, item);
+            if (v.type == DB_NULL) continue;
+            if (v.type != DB_INTEGER) goto scan;
+            if (v.u.basic.integer < -2147483647L - 1 || v.u.basic.integer > 2147483647L) continue;
+            low = db_disk_secondary_encode(&v);
+            pairs[2 * n] = pairs[2 * n + 1] = low;
+            n++;
+        }
+        qsort(pairs, n, 2 * sizeof(unsigned long), compare_intervals);
+        for (k = 0, count = 0; k < n; k++)
+            if (!count || pairs[2 * k] != pairs[2 * (count - 1)]) {
+                pairs[2 * count] = pairs[2 * k];
+                pairs[2 * count + 1] = pairs[2 * k + 1];
+                count++;
+            }
+        n = count;
+    }
+    status = db_disk_seek_secondary_intervals(s, pairs, n);
+    db_free(s->db, pairs);
+    return status;
+scan:
+    db_free(s->db, pairs);
+    return DB_OK;
+}
+
 static int compare_slots(const void *lhs,const void *rhs)
 {
     size_t a=*(const size_t *)lhs, b=*(const size_t *)rhs;
@@ -10299,8 +10384,12 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (stmt->lookup) value = bound_value(stmt, stmt->lookup);
             status = db_disk_seek_point(stmt, stmt->lookup ? &value : NULL);
             if (status == DB_OK && stmt->page_secondary) {
-                value = bound_value(stmt, stmt->page_secondary);
-                status = db_disk_seek_secondary(stmt, &value);
+                if (stmt->page_secondary->op == OP_IN || stmt->page_secondary->op == OP_BETWEEN)
+                    status = secondary_intervals(stmt);
+                else {
+                    value = bound_value(stmt, stmt->page_secondary);
+                    status = db_disk_seek_secondary(stmt, &value);
+                }
             }
             if (status != DB_OK) goto failed;
         }

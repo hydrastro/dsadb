@@ -185,7 +185,7 @@ are in [docs/performance.md](docs/performance.md#benchmark-results).
 | [Integer maps](docs/integer-maps.md) | C and Python key-value access, ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) over SQL tables |
 | [Live views](docs/live-views.md) | concurrent paged readers, a single paged writer, checkpoint pressure and WAL limits |
 | [Live indexes](docs/live-index.md) | indexed vacuum, offline rebuild, WAL replay and bulk lookups |
-| [Paged secondary keys](docs/paged-secondary.md) | experimental integer equality, sparse edits, paged UNIQUE checks and benchmark |
+| [Paged secondary keys](docs/paged-secondary.md) | experimental integer equality, ranges and IN lists, sparse edits, paged UNIQUE checks and benchmark |
 | [Indexed snapshots](docs/indexed-snapshots.md) | lazy paged open, B+ tree probes, recovery and benchmark |
 | [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
 | [Server](docs/server.md) | the server, replication, backups, monitoring |
