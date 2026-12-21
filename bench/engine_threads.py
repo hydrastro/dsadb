@@ -2,7 +2,8 @@
 
 For each setting given (0: none, a number, or auto), a server starts on
 a fresh database, pgbench builds its tables, and each client count runs
-each workload for the same time: tps, the mean latency pgbench reports,
+each workload for the same time: tps, the mean latency pgbench reports
+and the p99 of its per-transaction log (-l),
 and the server's CPU per transaction (all its threads together). The
 tables that end the run give each setting's tps beside the first one's.
 
@@ -22,6 +23,7 @@ of the unnamed statement before each Bind, as libpq's PQexecParams
 sends) or simple.
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -89,6 +91,25 @@ def pgbench(path, port, extra, seconds=None):
     return run.stdout
 
 
+def percentile(sorted_values, p):
+    return sorted_values[min(len(sorted_values) - 1, int(len(sorted_values) * p))] if sorted_values else 0
+
+
+def latencies(prefix):
+    """The transactions' latencies (microseconds) pgbench -l wrote, sorted;
+    its files go."""
+    values = []
+    for name in glob.glob(prefix + ".*"):
+        with open(name) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3:
+                    values.append(int(parts[2]))
+        os.remove(name)
+    values.sort()
+    return values
+
+
 def restart(program, root, threads, min_us, proc):
     """The server started again on the database pgbench built: its engine
     threads start from that."""
@@ -138,18 +159,21 @@ def main():
                     for clients in counts:
                         jobs = max(1, min(clients, cores))
                         before = cpu_seconds(proc.pid)
-                        text = pgbench(args.pgbench, port, mode + ["-c", str(clients), "-j", str(jobs)],
-                                       args.seconds)
+                        prefix = os.path.join(root, "latencies")
+                        text = pgbench(args.pgbench, port, mode + ["-c", str(clients), "-j", str(jobs), "-l",
+                                                                   "--log-prefix", prefix], args.seconds)
                         used = cpu_seconds(proc.pid) - before
                         tps = float(re.search(r"tps = ([\d.]+)", text).group(1))
                         latency = re.search(r"latency average = ([\d.]+) ms", text)
+                        each = latencies(prefix)
                         row = {"engine_threads": threads, "workload": workload, "clients": clients, "tps": tps,
                                "latency_ms": float(latency.group(1)) if latency else None,
+                               "p50_ms": percentile(each, 0.5) / 1e3, "p99_ms": percentile(each, 0.99) / 1e3,
                                "server_cpu_us": used * 1e6 / max(1.0, tps * args.seconds)}
                         results[(threads, workload, clients)] = row
-                        print("engine_threads %-5s %-6s clients %4d  tps %10.1f  latency %8.3f ms  "
+                        print("engine_threads %-5s %-6s clients %4d  tps %10.1f  latency %8.3f ms  p99 %8.3f ms  "
                               "server CPU %8.1f us/txn" % (threads, workload, clients, tps, row["latency_ms"] or 0,
-                                                           row["server_cpu_us"]))
+                                                           row["p99_ms"], row["server_cpu_us"]))
                         if out:
                             out.write(json.dumps(row) + "\n")
             finally:
@@ -167,6 +191,10 @@ def main():
                 tps = results[(t, workload, clients)]["tps"]
                 cells.append("%10.1f %5.2fx" % (tps, tps / base if base else 0))
             print("%7d " % clients + "".join("%18s" % c for c in cells))
+        print("%s: p99 latency (ms) by client count:" % workload)
+        print("clients " + "".join("%18s" % ("engines " + t) for t in settings))
+        for clients in counts:
+            print("%7d " % clients + "".join("%18.2f" % results[(t, workload, clients)]["p99_ms"] for t in settings))
 
 
 if __name__ == "__main__":
