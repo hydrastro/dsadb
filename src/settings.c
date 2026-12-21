@@ -156,6 +156,9 @@
 #ifndef DSADB_DEFAULT_PAGED_TAIL_ROWS
 #define DSADB_DEFAULT_PAGED_TAIL_ROWS 0
 #endif
+#ifndef DSADB_DEFAULT_COPY_ROWS
+#define DSADB_DEFAULT_COPY_ROWS 16384
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -555,7 +558,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_tail_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_PAGED_TAIL_ROWS,
       "changed slots of an indexed live table kept in memory before they move to B+ trees on a private "
       "temporary file, sealed like the store (at least 4096); zero keeps as many as a quarter of the memory "
-      "budget holds", NULL }
+      "budget holds", NULL },
+    { "copy_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_COPY_ROWS,
+      "rows COPY ... FROM and LOAD DATA read from their file before the INSERT takes them and the next ones "
+      "are read, through a window that moves along the file; zero reads the whole file first", NULL }
 };
 
 static int spec_kind(int kind)
@@ -754,6 +760,7 @@ const char *db_setting_category(int which)
         return "Version and Platform Compatibility / Other Platforms and Clients";
     case DB_SETTING_PARALLEL_WORKERS: case DB_SETTING_PARALLEL_MIN_ROWS: return "Resource Usage / Asynchronous Behavior";
     case DB_SETTING_BUFFER_REPLACEMENT: case DB_SETTING_EVICTION_THRESHOLD: case DB_SETTING_EVICTION_TARGET:
+    case DB_SETTING_COPY_ROWS:
         return "Resource Usage / Memory";
     }
     return "Resource Usage / Structures";

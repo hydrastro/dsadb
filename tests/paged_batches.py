@@ -14,7 +14,11 @@ use: with room to spare it holds them all, as it does with batching off.
 A DELETE keeps no rows, only slots. An INSERT stages its rows a batch at
 a time too, unless its source reads the table: a duplicate key or a
 UNIQUE value in a late batch, or ON CONFLICT DO NOTHING across batches,
-behave as with all rows at once.
+behave as with all rows at once. COPY ... FROM reads its file copy_rows
+rows at a time into the same batches: a duplicate key, a UNIQUE value, a
+CHECK or a value that does not convert in a late piece leaves nothing,
+as do the same files read whole, and under 48 MiB a file that fails
+read whole goes in a piece at a time.
 """
 from pathlib import Path
 import importlib.util
@@ -265,11 +269,81 @@ def inserts(root):
         db.integrity_check()
 
 
+def copies(root):
+    """COPY ... FROM in pieces against the same files read whole, into a
+    resident copy."""
+    paged, shadow = root / "copy_paged", root / "copy_shadow"
+    seed(paged, ("SET paged_secondary = on",))
+    seed(shadow)
+
+    def write(name, lines):
+        path = root / name
+        path.write_text("".join(lines))
+        return str(path)
+
+    rows = ["%d,%d,\"piece, %d\nline\",%d,1\n" % (k + 10000, k % 97, k, k + 10000) for k in range(1, 2501)]
+    files = [
+        ("clean", write("clean.csv", rows), ""),
+        ("a duplicate key late", write("dup.csv", rows + ["10007,1,dup,99999,1\n"]), ""),
+        ("a UNIQUE value late", write("uniq.csv", rows[:2300] + ["99995,1,uniq,5,1\n"] + rows[2300:]), ""),
+        ("a CHECK late", write("chk.csv", rows[:2400] + ["99998,1,chk,99998,1000000\n"]), ""),
+        ("a value late that does not convert", write("bad.csv", rows + ["99997,x,bad,99997,1\n"]), ""),
+        ("skipped", write("skip.csv", rows[:1000] + ["99996,x,bad,99996,1\n"] + rows[1000:]),
+         ", ON_ERROR ignore"),
+        ("a header", write("head.csv", ["k,a,b,u,c\n"] + rows), ", HEADER MATCH"),
+    ]
+    done = {}
+    with dsadb.connect(live=str(paged), paged_write=True) as p, dsadb.connect(live=str(shadow)) as r:
+        p.execute("SET paged_secondary = on")
+        p.execute("SET paged_statement_rows = 300")
+        p.execute("SET paged_statement_batches = always")
+        for pieces in (0, 7, 250, 4096):
+            for c in (p, r):
+                c.execute("SET copy_rows = %d" % pieces)
+            for name, path, options in files:
+                for where in ("", " WHERE k % 3 <> 0"):
+                    sql = "COPY t FROM '%s' (FORMAT csv%s)%s" % (path, options, where)
+                    for c in (p, r):
+                        c.execute("BEGIN")
+                    got = outcome(p, sql)
+                    check(got, outcome(r, sql), (pieces, name, where))
+                    done[got] = done.get(got, 0) + 1
+                    check(p.execute(ALL), r.execute(ALL), ("after", pieces, name, where))
+                    for c in (p, r):
+                        c.execute("ROLLBACK")
+        check(p.execute(ALL), r.execute(ALL), "rolled back")
+        for c in (p, r):
+            c.execute("SET copy_rows = 7")
+            c.execute("COPY t FROM '%s' (FORMAT csv) WHERE k %% 2 = 0" % files[0][1])
+        check(p.execute(ALL), r.execute(ALL), "committed")
+        p.integrity_check()
+    assert done == {"done": 24, "CONSTRAINT": 24, "TYPE": 8}, done
+    with dsadb.connect(live=str(paged), reader=True) as p, dsadb.connect(live=str(shadow)) as r:
+        check(p.execute(ALL), r.execute(ALL), "copies reopened")
+    # Under 48 MiB: the file read whole fails, in pieces it goes in.
+    path = root / "copy_memory"
+    seed(path, ("SET paged_secondary = on",))
+    big = write("big.csv", ["%d,%d,a longer row of text %d,%d,1\n" % (k + 10000, k % 97, k, k + 10000)
+                            for k in range(1, 300001)])
+    limit = 48 << 20
+    with dsadb.connect(live=str(path), paged_write=True, memory_limit=limit) as db:
+        db.execute("SET paged_secondary = on")
+        db.execute("SET copy_rows = 0")
+        check(outcome(db, "COPY t FROM '%s' (FORMAT csv)" % big), "LIMIT", "the file read whole")
+    with dsadb.connect(live=str(path), paged_write=True, memory_limit=limit) as db:
+        db.execute("SET paged_secondary = on")
+        check(outcome(db, "COPY t FROM '%s' (FORMAT csv)" % big), "done", "the file in pieces")
+        check(db.execute("SELECT COUNT(*), SUM(CAST(u AS BIGINT)) FROM t"),
+              [(ROWS + 300000, ROWS * (ROWS + 1) // 2 + 300000 * 10000 + 300000 * 300001 // 2)], "every copied row")
+        db.integrity_check()
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     counts = history(root)
     batches_counted(root)
     memory(root)
     inserts(root)
+    copies(root)
 print("paged statement batches: %d checks passed (%d done, %d refused)" %
       (CHECKS[0], counts.get("done", 0), counts.get("CONSTRAINT", 0)))

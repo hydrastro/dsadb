@@ -9,8 +9,12 @@
  * db_copy_read fills it from the file, each field converted to its
  * column's type, so the INSERT's checks, defaults, triggers and keys
  * apply as to any insert, and the statement inserts the whole file or
- * nothing. COPY ... TO and INTO OUTFILE run their query and write each
- * row (db_copy_write).
+ * nothing. The file is read through a window that moves along it, and a
+ * COPY's INSERT takes copy_rows rows at a time (piece_rows): the derived
+ * table holds those, and the INSERT runs its source again for the next
+ * ones, the reader keeping its place (db_copy_close lets it go). COPY ...
+ * TO and INTO OUTFILE run their query and write each row
+ * (db_copy_write).
  *
  * Formats: PostgreSQL's text (tab-separated, \N for NULL, backslash
  * escapes) and CSV (quoted fields, unquoted empty fields for NULL), and
@@ -46,11 +50,20 @@ typedef struct copy_field {
     int null, quoted;
 } copy_field_t;
 
+#define COPY_WINDOW_FIRST 65536      /* The window's first size, in bytes. */
+#define COPY_WINDOW_SIZE (1UL << 20) /* It grows to this as it moves, and further for a longer record. */
+
 typedef struct copy_reader {
     db_t *db;
     const db_copy_t *c;
-    const char *data;
+    const char *data;              /* The window: the file's bytes from offset on. */
     size_t size, at;
+    FILE *file;
+    char *window;
+    size_t window_capacity;
+    int eof;                       /* The window holds the file's end. */
+    int ended;                     /* The text format's \. ended the data. */
+    size_t skip;                   /* Lines yet to pass over: the header, IGNORE n LINES. */
     char *buf;
     size_t used, capacity;
     copy_field_t fields[DB_MAX_COLUMNS + 1];
@@ -59,45 +72,72 @@ typedef struct copy_reader {
     size_t lines;                  /* Lines read so far. */
 } copy_reader_t;
 
-static db_status_t read_file(db_t *db, const char *path, char **data, size_t *size)
+/* The window moved to the record that starts at keep, and filled from
+ * the file after it: it doubles while it is under COPY_WINDOW_SIZE, and
+ * whenever that record fills it. */
+static db_status_t refill(copy_reader_t *r, size_t keep)
 {
-    FILE *f;
-    char *buf, *bigger;
-    size_t capacity, n, got;
-    f = fopen(path, "rb");
-    if (!f) return file_error(db, path, "open", errno == ENOENT);
-    capacity = 65536;
-    n = 0;
-    buf = (char *)db_alloc(db, capacity + 1);
-    if (!buf) { fclose(f); return db_alloc_error(db); }
-    for (;;) {
-        got = fread(buf + n, 1, capacity - n, f);
-        n += got;
-        if (n < capacity) {
-            if (ferror(f)) {
-                db_free(db, buf);
-                fclose(f);
-                return file_error(db, path, "read", 0);
-            }
-            break;
-        }
-        if (capacity > DB_NONE / 4) {
-            db_free(db, buf);
-            fclose(f);
-            return db_fail(db, DB_LIMIT, 0, "COPY file is too large");
-        }
-        bigger = (char *)db_alloc(db, 2 * capacity + 1);
-        if (!bigger) { db_free(db, buf); fclose(f); return db_alloc_error(db); }
-        memcpy(bigger, buf, n);
-        db_free(db, buf);
-        buf = bigger;
-        capacity *= 2;
+    size_t rest, want, got;
+    rest = r->size - keep;
+    if (keep && rest) memmove(r->window, r->window + keep, rest);
+    r->size = rest;
+    r->at = 0;
+    if (rest == r->window_capacity || r->window_capacity < COPY_WINDOW_SIZE) {
+        char *bigger;
+        if (r->window_capacity > DB_NONE / 4) return db_fail(r->db, DB_LIMIT, 0, "COPY record is too large");
+        bigger = (char *)db_alloc(r->db, 2 * r->window_capacity + 1);
+        if (!bigger) return db_alloc_error(r->db);
+        if (rest) memcpy(bigger, r->window, rest);
+        db_free(r->db, r->window);
+        r->window = bigger;
+        r->window_capacity *= 2;
     }
-    fclose(f);
-    buf[n] = '\0';
-    *data = buf;
-    *size = n;
+    want = r->window_capacity - r->size;
+    got = fread(r->window + r->size, 1, want, r->file);
+    r->size += got;
+    if (got < want) {
+        if (ferror(r->file)) return file_error(r->db, r->c->path, "read", 0);
+        r->eof = 1;
+    }
+    r->window[r->size] = '\0';
+    r->data = r->window;
     return DB_OK;
+}
+
+static db_status_t reader_open(db_t *db, db_copy_t *c)
+{
+    copy_reader_t *r;
+    db_status_t status;
+    r = (copy_reader_t *)db_calloc(db, 1, sizeof(*r));
+    if (!r) return db_alloc_error(db);
+    r->db = db;
+    r->c = c;
+    r->file = fopen(c->path, "rb");
+    if (!r->file) {
+        status = file_error(db, c->path, "open", errno == ENOENT);
+        db_free(db, r);
+        return status;
+    }
+    r->window_capacity = COPY_WINDOW_FIRST / 2;
+    r->window = (char *)db_alloc(db, r->window_capacity + 1);
+    r->skip = c->skip_lines + (c->header ? 1 : 0);
+    c->reader = r;
+    status = r->window ? refill(r, 0) : db_alloc_error(db);
+    if (status != DB_OK) db_copy_close(db, c);
+    return status;
+}
+
+void db_copy_close(db_t *db, db_copy_t *c)
+{
+    copy_reader_t *r;
+    r = (copy_reader_t *)c->reader;
+    c->more = 0;
+    if (!r) return;
+    if (r->file) fclose(r->file);
+    db_free(db, r->window);
+    db_free(db, r->buf);
+    db_free(db, r);
+    c->reader = NULL;
 }
 
 static db_status_t put_byte(copy_reader_t *r, char ch)
@@ -169,6 +209,8 @@ static int text_record(copy_reader_t *r, db_status_t *status)
     r->line = ++r->lines;
     if (r->size - r->at >= 2 && d[r->at] == '\\' && d[r->at + 1] == '.' &&
         (r->size - r->at == 2 || d[r->at + 2] == '\n' || d[r->at + 2] == '\r')) {
+        /* At the window's end it may yet go on: read again with more. */
+        if (r->size - r->at > 2 || r->eof) r->ended = 1;
         r->at = r->size;
         return 0;
     }
@@ -435,11 +477,34 @@ static int mysql_record(copy_reader_t *r, db_status_t *status)
     return 1;
 }
 
-static int next_record(copy_reader_t *r, db_status_t *status)
+static int parse_record(copy_reader_t *r, db_status_t *status)
 {
     if (r->c->format == DB_COPY_CSV) return csv_record(r, status);
     if (r->c->format == DB_COPY_MYSQL) return mysql_record(r, status);
     return text_record(r, status);
+}
+
+/* The next record: one that reached the window's end while the file goes
+ * on may go on too (its field, its line's end, a delimiter of several
+ * bytes), so it is read again once the window moved to it and filled. 1
+ * a record, 0 the end, -1 an error. */
+static int next_record(copy_reader_t *r, db_status_t *status)
+{
+    size_t start, lines;
+    int more;
+    for (;;) {
+        start = r->at;
+        lines = r->lines;
+        more = parse_record(r, status);
+        if (r->eof || r->ended || r->at < r->size) return more;
+        if (*status != DB_OK) {
+            db_clear_error(r->db);
+            *status = DB_OK;
+        }
+        r->lines = lines;
+        *status = refill(r, start);
+        if (*status != DB_OK) return -1;
+    }
 }
 
 static int named(char **names, size_t count, int all, const char *name)
@@ -682,58 +747,62 @@ static db_status_t check_header(copy_reader_t *r, const db_table_t *t)
 }
 
 /* Fill the derived table d from its file: each record one row of d's
- * columns. */
+ * columns, piece_rows of them when that is set (more, then, while the
+ * file goes on: the reader keeps its place until it ends or fails). */
 db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
 {
     db_t *db;
     db_copy_t *c;
     db_table_t *t;
-    copy_reader_t r;
+    copy_reader_t *r;
     db_stmt_t *scratch;
     db_row_slot_t slot;
     const db_column_t *col;
-    char *data;
-    size_t size, width, i, skip;
+    size_t width, i, rows;
     db_status_t status;
-    int more;
+    int more, full;
     db = s->db;
     c = d->file;
     t = d->table;
-    data = NULL;
-    size = 0;
     t->rows_in_blocks = 0;
-    if (!c->foreign && !db_is_owner_user(db_current_user(db)))
-        return db_fail_state(db, "42501", DB_DENIED, 0, "COPY from a file needs the database owner");
-    status = read_file(db, c->path, &data, &size);
-    if (status != DB_OK) return status;
+    if (!c->reader) {
+        if (!c->foreign && !db_is_owner_user(db_current_user(db)))
+            return db_fail_state(db, "42501", DB_DENIED, 0, "COPY from a file needs the database owner");
+        c->skipped = 0;
+        status = reader_open(db, c);
+        if (status != DB_OK) return status;
+    }
+    r = (copy_reader_t *)c->reader;
     status = db_statement_new(db, &scratch);
-    if (status != DB_OK) { db_free(db, data); return status; }
-    memset(&r, 0, sizeof(r));
-    r.db = db;
-    r.c = c;
-    r.data = data;
-    r.size = size;
+    if (status != DB_OK) {
+        db_copy_close(db, c);
+        return status;
+    }
     width = ds_vec_size(&t->columns);
-    c->skipped = 0;
-    skip = c->skip_lines + (c->header ? 1 : 0);
-    status = DB_OK;
+    rows = 0;
+    full = 0;
     slot.stored = NULL;
     while (status == DB_OK) {
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
-        more = next_record(&r, &status);
+        if (c->piece_rows && rows == c->piece_rows) {
+            /* As many as the INSERT takes at a time: the rest later. */
+            full = 1;
+            break;
+        }
+        more = next_record(r, &status);
         if (more <= 0) break;
-        if (skip) {
-            if (c->header == 2 && r.line == 1) status = check_header(&r, t);
-            skip--;
+        if (r->skip) {
+            if (c->header == 2 && r->line == 1) status = check_header(r, t);
+            r->skip--;
             continue;
         }
-        if (r.count > width) { status = format_error(&r, "extra data after last expected column"); break; }
-        if (r.count < width) {
+        if (r->count > width) { status = format_error(r, "extra data after last expected column"); break; }
+        if (r->count < width) {
             /* An empty line where one column is expected is an empty field. */
             char message[120];
-            col = (const db_column_t *)ds_vec_at(&t->columns, r.count);
+            col = (const db_column_t *)ds_vec_at(&t->columns, r->count);
             sprintf(message, "missing data for column \"%.60s\"", col->name);
-            status = format_error(&r, message);
+            status = format_error(r, message);
             break;
         }
         if (t->last_id == DB_ROW_ID_MAX) { status = db_fail(db, DB_LIMIT, 0, "too many rows to copy"); break; }
@@ -742,7 +811,7 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
         for (i = 0; i < width && status == DB_OK; i++) {
             copy_field_t *f;
             int null;
-            f = &r.fields[i];
+            f = &r->fields[i];
             col = (const db_column_t *)ds_vec_at(&t->columns, i);
             null = f->null;
             if (c->format == DB_COPY_CSV) {
@@ -750,15 +819,15 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
                     null = 0;
                 else if (!null && f->quoted &&
                          named(c->force_null, c->force_null_count, c->force_null_all, col->name) &&
-                         same_bytes(r.buf + f->start, f->end - f->start, c->null_text, c->null_size))
+                         same_bytes(r->buf + f->start, f->end - f->start, c->null_text, c->null_size))
                     null = 1;
             }
             if (null) {
                 db_value_clear(&slot.stored[i]);
                 continue;
             }
-            status = convert_field(scratch, col, r.buf + f->start, f->end - f->start, &slot.stored[i]);
-            if (status != DB_OK) status = locate(db, status, r.line, col->name);
+            status = convert_field(scratch, col, r->buf + f->start, f->end - f->start, &slot.stored[i]);
+            if (status != DB_OK) status = locate(db, status, r->line, col->name);
         }
         if (status != DB_OK && c->on_error_ignore && status != DB_NOMEM && status != DB_CANCELLED &&
             status != DB_FORMAT) {
@@ -774,11 +843,12 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
         slot.id = ++t->last_id;
         if (ds_vec_push(&t->rows, &slot) != DS_OK) { status = db_alloc_error(db); break; }
         slot.stored = NULL;
+        rows++;
     }
     if (slot.stored) db_row_destroy(db, slot.stored, width);
     db_finalize(scratch);
-    db_free(db, r.buf);
-    db_free(db, data);
+    if (status != DB_OK || !full) db_copy_close(db, c);
+    else c->more = 1;
     if (status != DB_OK) return status;
     d->ready = 1;
     return DB_OK;

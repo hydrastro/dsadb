@@ -236,9 +236,10 @@ privileges and policies and ranks exactly.
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads and groups undo metadata, a large UPDATE or DELETE
   stages its rows [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)
-  under memory pressure, an INSERT too, a DELETE keeps only slots, and
-  changed slots keep compact versions and move to pages (S03). Extend
-  the bound to COPY's file, prepared state and resident sessions.
+  under memory pressure, an INSERT too, a DELETE keeps only slots,
+  changed slots keep compact versions and move to pages (S03), and COPY
+  reads its file a piece at a time. Extend the bound to prepared state
+  and resident sessions.
 - **Write-optimized tables (W03).** An LSM table option beside the B+
   tree: recent writes in memory, sorted runs with Bloom filters, and
   compaction, under the same log, snapshots and constraints. CQL's

@@ -2117,6 +2117,8 @@ void db_finalize(db_stmt_t *stmt)
         stmt->cql_info[i] = NULL;
     }
     if (stmt->mdx) db_mdx_free(stmt);
+    if (stmt->insert_source && stmt->insert_source->left_derived && stmt->insert_source->left_derived->file)
+        db_copy_close(stmt->db, stmt->insert_source->left_derived->file);
     db_finalize(stmt->insert_source);
     db_finalize(stmt->copy_query);
     for (i = 0; i < ds_vec_size(&stmt->programs); i++) {
@@ -2407,6 +2409,8 @@ static int statement_reads_table(const db_stmt_t *s, const db_table_t *table, in
 
 static int derived_reads_table(const db_derived_t *d, const db_table_t *table, int depth)
 {
+    /* A file's rows (COPY): its query only declares the columns. */
+    if (d->file) return 0;
     if (d->view_key || d->match || d->reach || d->recursive || d->table == table) return 1;
     return d->query ? statement_reads_table(d->query, table, depth) : 0;
 }
@@ -2420,6 +2424,38 @@ static int insert_batches(db_stmt_t *stmt, db_table_t *table)
     return stmt->kind == ST_INSERT && stmt->db->writer && table->disk && !stmt->upsert && !stmt->returning &&
            stmt->db->settings[DB_SETTING_PAGED_STATEMENT_ROWS] &&
            (!stmt->insert_source || !statement_reads_table(stmt->insert_source, table, 0));
+}
+
+/* COPY ... FROM's file, when the INSERT's source is the derived table
+ * that reads it (a foreign table's is read whole). */
+static db_copy_t *copy_file(db_stmt_t *source)
+{
+    db_derived_t *d;
+    d = source->left_derived;
+    return d && d->file && !d->file->foreign ? d->file : NULL;
+}
+
+/* The INSERT's source run, a COPY's file read copy_rows rows at a time. */
+static db_status_t source_start(db_stmt_t *stmt, db_copy_t **copy)
+{
+    *copy = copy_file(stmt->insert_source);
+    if (*copy) (*copy)->piece_rows = (size_t)stmt->db->settings[DB_SETTING_COPY_ROWS];
+    return db_execute_at(stmt->insert_source, &stmt->clock_value);
+}
+
+/* The source's next batch: past its last, while a COPY's file goes on,
+ * the source runs again for the next rows, the last ones let go. */
+static db_status_t source_next(db_stmt_t *stmt, db_copy_t *copy, const db_batch_t **batch)
+{
+    db_status_t status;
+    status = db_next(stmt->insert_source, batch);
+    while (status == DB_DONE && copy && copy->more) {
+        clear_source(stmt->db, stmt->insert_source->left_derived);
+        db_reset_keep(stmt->insert_source);
+        status = db_execute_at(stmt->insert_source, &stmt->clock_value);
+        if (status == DB_OK) status = db_next(stmt->insert_source, batch);
+    }
+    return status;
 }
 
 static int insert_batch_due(db_stmt_t *stmt, size_t held)
@@ -2480,8 +2516,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     db_key_t key, next_key;
     size_t staged, mark;
     int single, batches;
+    db_copy_t *copy;
     db = stmt->db;
     staged = mark = 0;
+    copy = NULL;
     batches = insert_batches(stmt, table);
     if (table->has_key_high) next_key = table->key_high;
     else memset(&next_key, 0, sizeof(next_key));
@@ -2507,7 +2545,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (ds_rh_map_init(&keys, &config, 0) != DS_OK) { status = db_alloc_error(db); goto done; }
     }
     if (stmt->insert_source && stmt->kind == ST_INSERT) {
-        status = db_execute_at(stmt->insert_source,&stmt->clock_value);
+        status = source_start(stmt, &copy);
         if (status != DB_OK) goto done;
         for (j = 0; j < stmt->insert_width; j++) {
             slot = targets ? targets[j].column : j;
@@ -2523,7 +2561,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; goto done; }
         if (stmt->insert_source) {
             if (!batch || source_row == batch->row_count) {
-                status = db_next(stmt->insert_source, &batch);
+                status = source_next(stmt, copy, &batch);
                 if (status == DB_DONE) { status = DB_OK; break; }
                 if (status != DB_ROW) goto done;
                 source_row = 0;
@@ -2706,6 +2744,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     } else ds_vec_clear(&pending);
 done:
     if (stmt->insert_source) db_reset(stmt->insert_source);
+    if (copy) db_copy_close(db, copy);
     /* A failed batch, or the source failing past one, takes back them all. */
     if (status != DB_OK && staged) db_paged_undo(db, mark);
     if (status != DB_OK && published != 0) {
@@ -7003,8 +7042,10 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
     instead_row_t item;
     size_t i, j, width, count, source_row, slot;
     db_status_t status;
+    db_copy_t *copy;
     db = stmt->db;
     t = stmt->table;
+    copy = NULL;
     width = ds_vec_size(&t->columns);
     count = stmt->kind != ST_INSERT ? ds_vec_size(&t->rows) :
             stmt->default_values ? 1 : ds_vec_size(&stmt->write_exprs) / stmt->insert_width;
@@ -7012,7 +7053,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
     source_row = 0;
     status = DB_OK;
     if (stmt->insert_source) {
-        status = db_execute_at(stmt->insert_source, &stmt->clock_value);
+        status = source_start(stmt, &copy);
         for (j = 0; status == DB_OK && j < stmt->insert_width; j++) {
             target = ds_vec_size(&stmt->targets) ? (db_target_t *)ds_vec_at(&stmt->targets, j) : NULL;
             column = (db_column_t *)ds_vec_at(&t->columns, target ? target->column : j);
@@ -7025,7 +7066,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
         if (DB_INTERRUPTED(db)) { status = DB_CANCELLED; break; }
         if (stmt->insert_source) {
             if (!batch || source_row == batch->row_count) {
-                status = db_next(stmt->insert_source, &batch);
+                status = source_next(stmt, copy, &batch);
                 if (status == DB_DONE) { status = DB_OK; break; }
                 if (status != DB_ROW) break;
                 status = DB_OK;
@@ -7071,6 +7112,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
         }
     }
     if (stmt->insert_source) db_reset(stmt->insert_source);
+    if (copy) db_copy_close(db, copy);
     return status;
 }
 

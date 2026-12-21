@@ -386,7 +386,13 @@ and IGNORE. COPY ... FROM is an INSERT: columns not listed take their
 defaults, generated columns compute, identity columns take the file's
 values, and checks, keys and triggers apply; a row that does not
 convert fails the whole file, naming its line and column, unless
-ON_ERROR ignore skips it. Values are written as PostgreSQL writes them
+ON_ERROR ignore skips it. The file is read through a window that moves
+along it, `copy_rows` rows at a time (16,384 by default; 0 reads it
+whole first). The INSERT takes each piece before the next is read, so a
+file larger than the memory budget goes into a paged table batch by
+batch (see [transactions larger than the memory
+limit](paged-writer.md#transactions-larger-than-the-memory-limit)).
+Values are written as PostgreSQL writes them
 (booleans t and f, binary strings as \x and hex digits, arrays as
 {1,2,NULL}) and read in those forms and PostgreSQL's boolean words. Only
 the database owner reads and writes files; STDIN, STDOUT, PROGRAM and

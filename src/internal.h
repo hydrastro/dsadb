@@ -1569,8 +1569,15 @@ typedef struct db_copy {
     int force_quote_all, force_not_null_all, force_null_all;
     size_t skipped;                /* Rows ON_ERROR ignore skipped. */
     int foreign;                   /* A foreign table's file: read by whoever may read the table. */
+    /* COPY ... FROM's INSERT: the rows db_copy_read reads at a time (0: all
+     * of them), and whether the file goes on past those it read, its
+     * reader (copy.c) keeping its place until db_copy_close. */
+    size_t piece_rows;
+    int more;
+    void *reader;
 } db_copy_t;
 db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d);
+void db_copy_close(db_t *db, db_copy_t *c);
 db_status_t db_copy_write(db_stmt_t *s);
 /* The session's text conventions (db->text_mode): backslash escapes in
  * strings, "..." as strings, and MySQL's other forms (src/mysql.c). */
@@ -2073,6 +2080,7 @@ enum {
     DB_SETTING_PAGED_STATEMENT_ROWS,
     DB_SETTING_PAGED_STATEMENT_BATCHES,
     DB_SETTING_PAGED_TAIL_ROWS,
+    DB_SETTING_COPY_ROWS,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */

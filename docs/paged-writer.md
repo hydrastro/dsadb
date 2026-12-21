@@ -353,7 +353,15 @@ SELECT ... FROM t`, through a join or a subquery too) holds its rows,
 since a later batch's source would see an earlier batch, and so do
 RETURNING and ON CONFLICT ... DO UPDATE. Half a million rows went in
 under 64 MiB in 1.6 s with a peak of 31 MB; all at once they needed
-258 MB. `COPY ... FROM` reads its whole file before the INSERT starts.
+258 MB.
+
+`COPY ... FROM` and `LOAD DATA` read their file `copy_rows` rows at a
+time (16,384 by default; 0 reads the whole file first), through a
+window that moves along the file. The INSERT runs its source again for
+each piece, so its batches are the same as any INSERT's. 300,000 rows
+from an 18 MB file went in under 48 MiB in 2.7 s with a peak of 25 MB.
+Read whole, the same file failed at the limit; the same rows from
+`INSERT ... SELECT` took 2.4 s.
 
 Each distinct changed slot keeps a compact version until the next
 compaction (see [the change tail](#the-change-tail-on-pages)): in
@@ -363,8 +371,8 @@ live in the version), 73 to 146 bytes as the tables fill; half a million
 updated rows retain 69 MB here, 140 MB before. Past `paged_tail_rows`
 they move to pages. Undo metadata,
 savepoints, checksums and WAL frame locations can still exhaust memory,
-and so can the rows of the statements that hold them all, RETURNING
-batches and COPY's file. Optional change-stream capture
+and so can the rows of the statements that hold them all and RETURNING
+batches. Optional change-stream capture
 can additionally buffer a whole commit. `tests/paged_batches.py` compares
 batched statements with a resident copy, failing batches included.
 

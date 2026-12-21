@@ -9,7 +9,12 @@ MySQL's escapes, and files that Python writes load back. Then the rules:
 errors and their SQLSTATEs, ON_ERROR ignore, WHERE, FORCE_QUOTE,
 FORCE_NOT_NULL, FORCE_NULL, HEADER MATCH, column lists, defaults,
 identity columns, triggers, atomicity, REPLACE and IGNORE, and the
-privilege that file access needs."""
+privilege that file access needs. The reader moves a window along the
+file: a record cut at each of its bytes by the window's first end (an
+escape, a quoted line break, a delimiter or line end of several bytes,
+the text format's end marker, a record longer than the window, a last
+line without its end) reads as it does whole, a piece of copy_rows rows
+or one row at a time."""
 import csv
 import datetime
 import decimal
@@ -584,10 +589,80 @@ def rules(db):
     same(db, "SELECT COUNT(*) FROM z WHERE id >= 50", [(0,)])
 
 
+WINDOW = 65536  # The reader's first window (COPY_WINDOW_FIRST in src/copy.c).
+
+EDGE_FORMATS = [
+    # The statement, a filler line (number, padding), the records cut, the line after them.
+    ("COPY w FROM %s", lambda i, pad: "%d\t%s\tf\n" % (i, "x" * pad),
+     ["777\tA\\x41\\101\\n\\\\\\tZ\t\\N\n", "778\t\\r\\n\\b\\f\\v\tq\r\n",
+      "776\tbefore\tit\n\\.\n779\tafter\tthe end\n", "780\t\\.x\ty\n", "781\t" + "y" * 150000 + "\tlong\n"],
+     "999\tlast\tline\n"),
+    ("COPY w FROM %s (FORMAT csv)", lambda i, pad: "%d,%s,f\n" % (i, "x" * pad),
+     ['777,"a ""quoted"" field, with\na line break",""\n', '778,"\r\n",x\r\n', '779,,"\n"\n',
+      '780,"' + "y" * 150000 + '",long\n'],
+     "999,last,line\n"),
+    ("LOAD DATA INFILE %s INTO TABLE w FIELDS TERMINATED BY '||' ENCLOSED BY '\"' "
+     "LINES STARTING BY 'xx' TERMINATED BY '\r\n'", lambda i, pad: "xx%d||%s||f\r\n" % (i, "x" * pad),
+     ['xx777||"quoted || with\r\na line end"||\\N\r\n', "noise xx778||a||b\r\n",
+      "xx779||a\\||b||c\r\n", "xx780||" + "y" * 150000 + "||long\r\n"],
+     "xx999||last||line\r\n"),
+]
+
+
+def filler(line, total):
+    """Lines of exactly total bytes, numbered from 1."""
+    out, size, i = [], 0, 1
+    while total - size > 4100:
+        out.append(line(i, 2000))
+        size += len(out[-1])
+        i += 1
+    pad = total - size - len(line(i, 0))
+    out.append(line(i, pad))
+    assert pad > 0 and len("".join(out)) == total
+    return "".join(out), i
+
+
+def copied(db, sql):
+    """The rows a COPY leaves in w, or its SQLSTATE."""
+    db.execute("DELETE FROM w")
+    try:
+        db.execute(sql)
+    except dsadb.Error as error:
+        return ("error", error.sqlstate)
+    return ("rows", db.execute("SELECT * FROM w ORDER BY id, a"))
+
+
+def window_edges(db):
+    global checks
+    db.execute("CREATE TABLE w (id INTEGER, a TEXT, b TEXT)")
+    for statement, line, records, after in EDGE_FORMATS:
+        for n, record in enumerate(records):
+            tails = (after, "") if n == 0 else (after,)
+            for tail in tails:
+                end = record if tail else record.rstrip("\r\n")
+                whole = copied(db, statement % write("whole.dat", end + tail))
+                assert whole[0] == "rows" and whole[1], (statement, record, whole)
+                cuts = range(len(end) + 1) if len(end) < 1000 else (0, 1, 2, 999, 30000, 60000)
+                for k in cuts:
+                    lead, count = filler(line, WINDOW - k)
+                    db.execute("SET copy_rows = %d" % (1 if k % 2 else 16384))
+                    got = copied(db, statement % write("cut.dat", lead + end + tail))
+                    assert got[0] == "rows", (statement, record, k, got)
+                    rows = got[1]
+                    assert len(rows) == count + len(whole[1]), (statement, record, k, len(rows))
+                    assert [r for r in rows if r[0] >= 700] == [r for r in whole[1] if r[0] >= 700], \
+                        (statement, record, k, [r for r in rows if r[0] >= 700][:3], whole[1][:3])
+                    assert all(r[2] == "f" for r in rows if r[0] < 700), (statement, record, k)
+                    checks += 1
+    db.execute("SET copy_rows = 16384")
+    db.execute("DROP TABLE w")
+
+
 def main():
     rng = random.Random(int(os.environ.get("DSADB_SEED", "20261212")))
     db = dsadb.connect()
     rules(db)
+    window_edges(db)
     rounds(db, rng)
     print("COPY: %d rows round-tripped through files, %d checks" % (rows_compared, checks))
     for name in os.listdir(WORK):
