@@ -83,7 +83,8 @@ work. Only one paged writer can hold the slot, even during a read-only transacti
   need neither. ON CONFLICT on tables with these unique keys still needs
   a resident writer.
 - Use the resident writer for schema changes, other secondary and UNIQUE keys,
-  identities, automatic keys, versioned tables, joined updates and
+  identities, automatic keys, sequences (`nextval` and `setval`: the paged
+  writer says so, 55000), versioned tables, joined updates and
   multi-session work. A store with foreign keys, hidden
   service tables, triggers, assertions or prepared transaction state needs
   a resident writable connection. Unsupported operations return an error.

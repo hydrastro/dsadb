@@ -312,6 +312,24 @@ def guards(root):
         db.execute("UPDATE n SET v = 2 WHERE k = 3")
         assert db.execute("SELECT v FROM n") == [(2,)]
         db.close()
+    # A sequence advances under a resident writer: the paged writer says so.
+    seq = root / "sequence"
+    db = dsadb.connect(live=str(seq))
+    db.execute("CREATE TABLE q(k INT PRIMARY KEY, n BIGINT)")
+    db.execute("CREATE SEQUENCE s")
+    db.execute("INSERT INTO q VALUES (1, nextval('s'))")
+    db.vacuum_indexed()
+    db.close()
+    db = dsadb.connect(live=str(seq), paged_write=True)
+    for sql in ("INSERT INTO q VALUES (2, nextval('s'))", "SELECT nextval('s')", "SELECT setval('s', 9)"):
+        try:
+            db.execute(sql)
+            raise AssertionError(("a paged writer advanced a sequence", sql))
+        except dsadb.Error as e:
+            assert e.sqlstate == "55000" and "sequences" in str(e), (sql, e.sqlstate, str(e))
+    db.execute("INSERT INTO q VALUES (2, 2)")
+    assert sorted(db.execute("SELECT k, n FROM q")) == [(1, 1), (2, 2)]
+    db.close()
 
 
 with tempfile.TemporaryDirectory() as work:

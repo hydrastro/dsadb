@@ -137,12 +137,23 @@ static db_status_t reserve(db_t *db, db_table_t *owner, db_sequence_t *seq)
     return DB_OK;
 }
 
+/* A paged store's sequences: a reader's do not move, and a paged writer's
+ * commits carry no sequence's state (its log is the transactions' own
+ * segments, a resident store logs a sequence's apart), so a resident
+ * writer advances them. */
+static db_status_t paged_sequence(db_t *db)
+{
+    if (!db->writer) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    return db_fail_state(db, "55000", DB_STATE, 0, "a paged writer does not advance sequences: give the values, or "
+                         "write with a resident writer");
+}
+
 db_status_t db_sequence_next(db_t *db, db_table_t *owner, db_sequence_t *seq, db_value_t *out)
 {
     db_value_t value;
     db_status_t status;
     int ascending, beyond;
-    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    if (db->read_store) return paged_sequence(db);
     ascending = sign(&seq->increment) > 0;
     if (!seq->called) value = seq->current;
     else {
@@ -174,7 +185,7 @@ db_status_t db_sequence_set(db_t *db, db_table_t *owner, db_sequence_t *seq, con
 {
     db_value_t number_value;
     db_status_t status;
-    if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    if (db->read_store) return paged_sequence(db);
     status = db_sequence_bigint(db, value, &number_value);
     if (status != DB_OK) return status;
     if (db_compare_values(&number_value, &seq->minimum) < 0 ||
