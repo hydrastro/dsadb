@@ -267,7 +267,7 @@ privileges and policies and ranks exactly.
   replication slots keep, and engine threads' copies follow. A paged
   writer compacts so too: its tails go to a run before the fork, and at
   the switch it replays the copied commits onto the new base (on 1.5
-  million rows, 1.89 s of waiting became 108 ms at the start and 187 ms
+  million rows, 1.93 s of waiting became 125 ms at the start and 80 ms
   at the switch). Left: a paged switch that does not replay the commits
   made meanwhile.
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)

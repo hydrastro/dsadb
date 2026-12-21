@@ -15,9 +15,13 @@ typedef struct db_live_next {
     ds_page_store_t data;
     int data_fd, open;
     /* The old generation's files go by another thread: freeing a large
-     * file's blocks can take longer than the switch should. */
+     * file's blocks can take longer than the switch should. 2: once the
+     * caller closed its last file of theirs (db_live_retire, retired the
+     * generation's number): the last close of a removed file frees it. */
     int remove_later;
+    unsigned long retired;
 } db_live_next_t;
+void db_live_retire(db_t *db, unsigned long generation);
 db_status_t db_live_next_begin(db_t *db, db_live_next_t *next);
 db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *instance);
 void db_live_next_discard(db_t *db, db_live_next_t *next);

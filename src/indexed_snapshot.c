@@ -463,12 +463,24 @@ db_status_t db_isnap_verify(db_t *db)
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
 
+/* The tree's cached pages: 20 while it is written; a paged writer's, whose
+ * every update looks up its slot's row id here, a 64th of its memory
+ * budget (4 to 4096); 4 for a reader, which may be small. */
+static size_t index_frames(const db_isnap_t *x)
+{
+    size_t frames;
+    if (x->writing) return 20;
+    if (!db_live_paged_writer(x->db)) return 4;
+    frames = x->db->config.memory_limit / 64 / DB_PAGE_BYTES;
+    return frames < 4 ? 4 : frames > 4096 ? 4096 : frames;
+}
+
 static db_status_t open_tree(db_isnap_t *x)
 {
     ds_status_t rc;
     if (sizeof(unsigned long) < 8)
         return db_fail(x->db, DB_FORMAT, 0, "indexed snapshots require 64-bit unsigned long");
-    rc = ds_pager_init(&x->pager, &x->index, x->writing ? 20 : 4, NULL, &x->db->context);
+    rc = ds_pager_init(&x->pager, &x->index, index_frames(x), NULL, &x->db->context);
     if (rc != DS_OK) return db_store_error(x->db, rc);
     x->ready = 1;
     rc = ds_pbtree_open(&x->tree, &x->pager, value_bytes(x));
@@ -905,6 +917,8 @@ db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, cons
     if (status == DB_OK) status = db_paged_rebase_replay(db);
     if (status != DB_OK && !db->live_index) db->live_index = old;
     else close_view(old);
+    /* Closed: the old generation's files go now, by a thread of their own. */
+    if (status == DB_OK && next->remove_later == 2) db_live_retire(db, next->retired);
     if (status != DB_OK) {
         db->uncertain = 1;
         return db_fail(db, DB_IO_UNCERTAIN, 0, "a background compaction published its generation but the writer "

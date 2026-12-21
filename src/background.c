@@ -745,7 +745,9 @@ static void finish(db_t *db, background_t *b)
     began = db_wall_seconds();
     status = db_translation_mark(b->translation, db->stream_serial + 1);
     if (status == DB_OK) crash_point(4);
-    b->next.remove_later = 1;
+    /* A paged writer still has the old generation's index open: its files
+     * go once the switch closed it (db_live_retire). */
+    b->next.remove_later = db_live_paged_writer(db) ? 2 : 1;
     if (status == DB_OK && db_live_paged_writer(db)) {
         /* The tables rebased on the image, the commits since replayed: the
          * serial comes back as the marker's. */

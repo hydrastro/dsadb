@@ -211,9 +211,9 @@ update waiting 435 ms with `compaction_background` off. On, the writer took
 8 ms to fork and 1 ms to switch; the slowest update while it ran took 19 ms,
 and the copy carried 2,216 segments committed meanwhile. A paged writer of
 as many rows (`--paged`, the compaction started after 10 s): `VACUUM` kept
-an update waiting 1.89 s; `VACUUM (BACKGROUND)` took 108 ms to start, most
-of it moving the tails' changes to a run, and 187 ms to switch, replaying
-the 12,281 commits made meanwhile (about 15 µs each).
+an update waiting 1.93 s; `VACUUM (BACKGROUND)` took 125 ms to start, most
+of it moving the tails' changes to a run, and 80 ms to switch, replaying
+the 12,332 commits made meanwhile (about 6 µs each).
 
 
 ## Stable identities

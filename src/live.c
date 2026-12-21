@@ -113,6 +113,13 @@ unsigned long db_live_generation(const db_t *db)
     return db && db->live ? db->live->generation : 0;
 }
 
+static void remove_generation_later(int dir, unsigned long generation);
+
+void db_live_retire(db_t *db, unsigned long generation)
+{
+    if (db && db->live) remove_generation_later(db->live->directory, generation);
+}
+
 int db_live_paged_writer(const db_t *db)
 {
     return db && db->live && db->live->mode == LIVE_WRITER;
@@ -2138,7 +2145,8 @@ db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *ins
         db->uncertain = 1;
         return db_fail(db, DB_IO_UNCERTAIN, 0, "the store's next generation may be published: reopen the database");
     }
-    if (next->remove_later) remove_generation_later(live->directory, old);
+    if (next->remove_later == 2) next->retired = old;
+    else if (next->remove_later) remove_generation_later(live->directory, old);
     else remove_generation(live->directory, old);
     db_live_crash_point(db, 4);
     return DB_OK;
