@@ -16,9 +16,9 @@ memory, a map between; a paged writer replays the copied commits).
 - a child that dies or fails, a schema change while it runs, an explicit
   VACUUM: the compaction is given up and the store stays as committed;
 - a close while the child works: the close finishes the compaction;
-- an archive following the store: its renumberings archived with it,
-  base backups taken before recovered across them and to a serial
-  between; a paged writer's archive: the ordinary compaction;
+- an archive following the store, resident or paged: its renumberings
+  archived with it, base backups taken before recovered across them and
+  to a serial between;
 - paged writers too: histories, compact_ratio and kills, readers opened
   before, during and after, a checkpoint while the child reads.
 
@@ -528,15 +528,32 @@ def followed(root):
     with dsadb.connect(live=str(bases[1])) as db:
         db.recover(str(root / "archive"), serial=middle[0], inclusive=True)
         check(state(db), middle[1], "recovered to a serial between them")
+    # A paged writer's archive too; its base recovers resident.
     path = root / "paged_archived"
     model = Model()
-    seed(path, model, rows=2000, paged=True)
+    seed(path, model, rows=4000, paged=True)
+    bases = [root / "paged_base1", root / "paged_base2"]
+    with dsadb.connect(live=str(path)) as db:
+        for base in bases:
+            db.backup(str(base))
+    work = Workload(78, keys=8000, paged=True)
     with writer(path, True) as db:
         db.archive(str(root / "paged_archive"))
-        db.execute("VACUUM (BACKGROUND)")
+        background(db, delay=100)
+        check(db.compaction_stats["running"] in (1, 2), True, "a paged writer with an archive: in the background")
+        run_until_done(db, work, model)
+        middle = (serial_of(db), model.state())
+        background(db, delay=100)
+        run_until_done(db, work, model)
         stats = db.compaction_stats
-        check((stats["started"], stats["running"]), (0, 0), "a paged writer with an archive: the ordinary compaction")
-        check(state(db), model.state(), "the rows after it")
+        check((stats["finished"], stats["abandoned"]), (2, 0), ("a paged writer's two, archived", stats))
+        check(state(db), model.state(), "the paged rows after them")
+    with dsadb.connect(live=str(bases[0])) as db:
+        db.recover(str(root / "paged_archive"))
+        check(state(db), model.state(), "a paged base backup recovered across them")
+    with dsadb.connect(live=str(bases[1])) as db:
+        db.recover(str(root / "paged_archive"), serial=middle[0], inclusive=True)
+        check(state(db), middle[1], "a paged base recovered to a serial between them")
     path = root / "off"
     model = Model()
     seed(path, model, rows=2000)

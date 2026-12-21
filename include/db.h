@@ -334,8 +334,7 @@ int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
  * (BACKGROUND)): a forked child writes the store's image while the
  * writer goes on committing, then the writer copies the commits since,
  * a slice after each commit, and switches to the new files. Without a
- * live store's writer (resident or paged), or with a paged writer's
- * changes followed, it is the ordinary compaction. */
+ * live store's writer (resident or paged) it is the ordinary one. */
 db_status_t db_vacuum_background(db_t *db);
 /* Whether the change stream's consumer (db_set_change_stream) follows a
  * background compaction: past it the records number the slots anew, and

@@ -269,7 +269,7 @@ privileges and policies and ranks exactly.
   the switch it replays the copied commits onto the new base (on 1.5
   million rows, 1.89 s of waiting became 108 ms at the start and 187 ms
   at the switch). Left: a paged switch that does not replay the commits
-  made meanwhile, and a paged writer's followers.
+  made meanwhile.
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,

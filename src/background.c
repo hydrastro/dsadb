@@ -69,7 +69,8 @@ typedef struct background {
     double started, sliced;
     report_t report;
     ds_vec_t sent;                  /* What the child sent: its word, then the maps. */
-    size_t renumbered;              /* Where in it the renumbering for those that follow begins. */
+    size_t renumbered;              /* Where in it the renumbering for those that follow begins, */
+    unsigned long renumbered_count; /* and the tables it holds. */
     int sent_ready, reported;
     db_live_next_t next;
     db_translation_t *translation;
@@ -421,6 +422,7 @@ static db_status_t take_maps(db_t *db, background_t *b)
     }
     /* The rest is the renumbering for those that follow (as sent). */
     b->renumbered = (size_t)(p - (const unsigned char *)ds_vec_data(&b->sent));
+    b->renumbered_count = count;
     for (k = 0; k < count; k++) {
         size_t bytes;
         if (end - p < 68) return db_fail(db, DB_CORRUPT, 0, "a background compaction's renumbering ended early");
@@ -568,11 +570,8 @@ int db_background_allowed(db_t *db)
     /* Those that follow the store's changes get its renumbering with them
      * (a record 'R'): an archive, the history kept for replication slots,
      * and a change stream whose consumer follows it (replicas and engine
-     * copies do: db_set_stream_renumbering). A paged writer's switch has no
-     * such record: for its followers, the compaction the writer waits for. */
-    if (db->stream_capture &&
-        (db_live_paged_writer(db) || (db->stream_fn && !(db->paged && db->paged->stream_renumbering))))
-        return 0;
+     * copies do: db_set_stream_renumbering). */
+    if (db->stream_capture && db->stream_fn && !(db->paged && db->paged->stream_renumbering)) return 0;
     if (db->standby || db->applying || db->uncertain) return 0;
     if (db->transaction || db->parked || db->readers || db_prepared_count(db)) return 0;
     /* Evicted rows are in a file the writer goes on changing. */
@@ -722,6 +721,20 @@ void db_background_abandon(db_t *db, const char *why)
 }
 
 /* The switch: the marker, the generation published, the store's map. */
+/* The record 'R' for those that follow the store's changes: the number
+ * of tables, then the child's renumbering of each (send_renumbered). */
+static void tee_renumbering(db_t *db, background_t *b)
+{
+    ds_vec_t *tee;
+    unsigned char count[4];
+    if (!db->stream_capture || !(tee = db_stream_tee(db))) return;
+    put_u32(count, (unsigned long)b->renumbered_count);
+    if (ds_vec_append(tee, count, 4) != DS_OK ||
+        ds_vec_append(tee, (const unsigned char *)ds_vec_data(&b->sent) + b->renumbered,
+                      ds_vec_size(&b->sent) - b->renumbered) != DS_OK)
+        ds_vec_clear(tee);
+}
+
 static void finish(db_t *db, background_t *b)
 {
     db_paged_state_t *p;
@@ -738,7 +751,12 @@ static void finish(db_t *db, background_t *b)
          * serial comes back as the marker's. */
         status = db_live_background_paged_switch(db, &b->next, b->report.instance);
         if (status == DB_OK) {
-            db->store_generation++;
+            /* The replay brought the serial to the marker's: the record
+             * 'R' is that serial's for those that follow. */
+            tee_renumbering(db, b);
+            db->stream_serial--;
+            (void)db_stream_written(db, 'R');
+            db_stream_synced(db);
             db->compact_check = 65536UL;
             db_stat_vacuumed(db, 1);
             p->background_finished++;
@@ -781,16 +799,7 @@ static void finish(db_t *db, background_t *b)
     }
     /* The compaction's place in the history. Those that follow the store's
      * changes get its renumbering with it (a record 'R'). */
-    if (db->stream_capture) {
-        ds_vec_t *tee;
-        unsigned char count[4];
-        tee = db_stream_tee(db);
-        put_u32(count, (unsigned long)p->store_map_count);
-        if (tee && (ds_vec_append(tee, count, 4) != DS_OK ||
-                    ds_vec_append(tee, (const unsigned char *)ds_vec_data(&b->sent) + b->renumbered,
-                                  ds_vec_size(&b->sent) - b->renumbered) != DS_OK))
-            ds_vec_clear(tee);
-    }
+    tee_renumbering(db, b);
     (void)db_stream_written(db, 'R');
     db_stream_synced(db);
     db->sync_owed = 0;
