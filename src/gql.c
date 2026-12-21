@@ -211,11 +211,18 @@ typedef struct gql {
     size_t input_params[64], ninput_param; /* Its ? tokens, noted again where it is written. */
     import_t imports[GQL_IMPORTS], exports[GQL_IMPORTS];
     size_t nimport, nexport;
-    /* A RETURN after a change: the one element the change wrote, read
-     * from the change's delta table "gql d" while the RETURN is written
-     * (delta_on); its label, key and table. */
-    char delta_var[64], delta_label[64], delta_key[64], delta_table[130];
-    int delta_on, delta_edge;
+    /* A RETURN after changes. bound_mode, after a MATCH: 1 while the
+     * binding's values are written (from "gql src", the MATCH's rows), 2
+     * while the RETURN and the changes are (from "gql binding", the
+     * changes as its delta tables); bound_read: elements read again by key
+     * once changed ("gql rN"); bound_key: elements the binding keeps the
+     * key of ("gql kN"); bound_snapshot: within a LET, read as the MATCH
+     * found them. bound_mode 3, INSERTs alone: the RETURN reads each new
+     * element from its INSERT's delta table "gql dN", N its delta_of. */
+    int bound_mode, bound_snapshot;
+    unsigned char bound_read[GQL_ELEMENTS], bound_key[GQL_ELEMENTS];
+    size_t ndelta;
+    int delta_of[GQL_FRESH];
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -489,7 +496,9 @@ static int column_here(gql_t *g, size_t c)
 static void column_name(gql_t *g, out_t *o, size_t c)
 {
     char text[48];
-    sprintf(text, "gql_p%lu.gql_c%lu", (unsigned long)g->columns[c].path, (unsigned long)c);
+    if (g->bound_mode == 1) sprintf(text, "gql_c%lu", (unsigned long)c);
+    else if (g->bound_mode == 2) sprintf(text, "\"gql binding\".gql_c%lu", (unsigned long)c);
+    else sprintf(text, "gql_p%lu.gql_c%lu", (unsigned long)g->columns[c].path, (unsigned long)c);
     put(o, text);
 }
 
@@ -515,6 +524,11 @@ static const let_t *find_let(const gql_t *g, const char *name)
 static const path_t *find_path_var(const gql_t *g, const char *name);
 static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which);
 static int quantified_path(const gql_t *g, const path_t *p);
+static db_status_t put_changed(gql_t *g, out_t *o, const char *var, const char *prop, size_t c, int *done);
+static int fresh_named(const gql_t *g, const char *var);
+static int first_fresh(const gql_t *g, const char *var);
+static const db_graph_vertex_def_t *vertex_def(const gql_t *g, const char *label);
+static const db_graph_edge_def_t *edge_def(const gql_t *g, const char *label);
 
 static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
 {
@@ -526,33 +540,45 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
     for (t = from; t < to; t++) {
         if (t > from) put_n(o, g->sql + g->toks[t - 1].at + g->toks[t - 1].len,
                             g->toks[t].at - g->toks[t - 1].at - g->toks[t - 1].len);
-        if (g->delta_on && (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
-            !strcmp(var, g->delta_var) && !(t > from && is_punct(g, t - 1, ".")) &&
+        if (g->bound_mode == 3 && (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) &&
+            name_of(g, t, var, NULL) && first_fresh(g, var) >= 0 && !(t > from && is_punct(g, t - 1, ".")) &&
             !(t + 1 < to && is_punct(g, t + 1, "("))) {
-            /* The changed element, as the change left it. */
-            char column[64];
+            /* A new element, as its INSERT's delta table has it. */
+            const fresh_t *f;
+            const char *key;
+            char column[64], text[32];
+            int j;
+            j = first_fresh(g, var);
+            f = &g->fresh[j];
+            key = f->edge ? edge_def(g, f->label)->id : vertex_def(g, f->label)->id;
             if (t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)) {
-                status = db_graph_property_column(g->db, g->graph_name, g->delta_edge, g->delta_label, prop,
-                                                  g->delta_key, column);
+                status = db_graph_property_column(g->db, g->graph_name, f->edge, f->label, prop, key, column);
                 if (status != DB_OK) return status;
                 t += 2;
-            } else strcpy(column, g->delta_key);
-            /* 1: the delta table's row; 2: the row the change writes. */
-            if (g->delta_on == 2) put_quoted(o, g->delta_table);
-            else put(o, "\"gql d\"");
-            put(o, ".");
+            } else strcpy(column, key);
+            sprintf(text, "\"gql d%d\".", g->delta_of[j]);
+            put(o, text);
             put_quoted(o, column);
             continue;
         }
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
             !find_var(g, var) && (l = find_let(g, var)) != NULL && !(t > from && is_punct(g, t - 1, ".")) &&
             !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) {
+            /* After changes, a LET's value is as the MATCH found it. */
             put(o, "(");
+            g->bound_snapshot++;
             status = put_expr(g, o, l->at, l->end);
+            g->bound_snapshot--;
             if (status != DB_OK) return status;
             put(o, ")");
             continue;
         }
+        if (g->bound_mode == 2 && (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) &&
+            name_of(g, t, var, NULL) && !find_var(g, var) && fresh_named(g, var) &&
+            !(t > from && is_punct(g, t - 1, ".")) && !(t + 1 < to && is_punct(g, t + 1, "(")))
+            return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[t].at,
+                                 "a RETURN after a MATCH's changes reads the MATCH's variables, not what the "
+                                 "INSERT makes");
         if (g->toks[t].kind == T_IDENT && t + 3 < to && is_punct(g, t + 1, "(") && is_punct(g, t + 3, ")") &&
             name_of(g, t + 2, var, NULL) && find_path_var(g, var) &&
             (is_kw(g, t, "path_length") || is_kw(g, t, "length") || is_kw(g, t, "nodes") ||
@@ -596,9 +622,15 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
             (e = find_var(g, var)) != NULL && !(t > from && is_punct(g, t - 1, "."))) {
             if (t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL)) {
+                int done;
                 status = column_for(g, var, prop, 0, &c);
                 if (status != DB_OK) return status;
-                column_name(g, o, c);
+                done = 0;
+                if (g->bound_mode == 2 && !g->bound_snapshot) {
+                    status = put_changed(g, o, var, prop, c, &done);
+                    if (status != DB_OK) return status;
+                }
+                if (!done) column_name(g, o, c);
                 t += 2;
                 continue;
             }
@@ -1540,12 +1572,18 @@ static int is_var_at(gql_t *g, size_t t, size_t from, size_t to)
            !(t + 1 < to && is_punct(g, t + 1, "(") && !is_punct(g, t + 1, "."));
 }
 
-/* Whether the value's tokens read a variable of the MATCH. */
+/* Whether the value's tokens read a variable of the MATCH, or a LET's
+ * value (which reads them). */
 static int reads_vars(gql_t *g, size_t from, size_t to)
 {
     size_t t;
-    for (t = from; t < to; t++)
+    char var[64];
+    for (t = from; t < to; t++) {
         if (is_var_at(g, t, from, to)) return 1;
+        if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
+            find_let(g, var) && !(t > from && is_punct(g, t - 1, ".")) &&
+            !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) return 1;
+    }
     return 0;
 }
 
@@ -1883,6 +1921,113 @@ static db_status_t fresh_labels(gql_t *g, int match)
     return DB_OK;
 }
 
+/* Whether a change of the statement writes rows of the table: a SET or
+ * REMOVE of a property, a DELETE, the edges a DETACH DELETE deletes. */
+static int table_touched(gql_t *g, const char *table)
+{
+    size_t k, i, j, index;
+    const char *t, *key;
+    int edge;
+    for (k = 0; k < g->nclause; k++) {
+        const clause_t *cl;
+        cl = &g->clauses[k];
+        if (cl->verb == 'I') continue;
+        for (i = cl->from; i < cl->to; i++) {
+            if (var_member(g, g->changes[i].var, &t, &key, &edge, &index) != DB_OK) {
+                db_clear_error(g->db);
+                continue;
+            }
+            if (!strcmp(t, table)) return 1;
+            if (cl->verb != 'D' || !cl->detach || edge) continue;
+            for (j = 0; j < g->spec->edges; j++)
+                if (!strcmp(g->spec->edge[j].table, table) &&
+                    (!strcmp(g->spec->edge[j].src_table, t) || !strcmp(g->spec->edge[j].dst_table, t))) return 1;
+        }
+    }
+    return 0;
+}
+
+/* After a MATCH's changes, var.prop of an element whose table they
+ * write: its row as they left it, read again by key, or as the MATCH
+ * found it when they deleted it. */
+static db_status_t put_changed(gql_t *g, out_t *o, const char *var, const char *prop, size_t c, int *done)
+{
+    const char *table, *key;
+    char column[64], text[32];
+    int edge;
+    size_t index;
+    db_status_t status;
+    *done = 0;
+    status = var_member(g, var, &table, &key, &edge, &index);
+    if (status != DB_OK) return status;
+    if (!table_touched(g, table)) return DB_OK;
+    if (db_graph_property_column(g->db, g->graph_name, edge, g->elems[index].label, prop, key, column) != DB_OK) {
+        /* No column of its own: as the MATCH found it. */
+        db_clear_error(g->db);
+        return DB_OK;
+    }
+    g->bound_read[index] = g->bound_key[index] = 1;
+    sprintf(text, "\"gql r%lu\".", (unsigned long)index);
+    put(o, "CASE WHEN ");
+    put(o, text);
+    put_quoted(o, key);
+    put(o, " IS NULL THEN ");
+    column_name(g, o, c);
+    put(o, " ELSE ");
+    put(o, text);
+    put_quoted(o, column);
+    put(o, " END");
+    *done = 1;
+    return DB_OK;
+}
+
+/* A variable only an INSERT of the statement names. */
+static int fresh_named(const gql_t *g, const char *var)
+{
+    size_t i;
+    for (i = 0; i < g->nfresh; i++)
+        if (!g->fresh[i].bound && g->fresh[i].var[0] && !strcmp(g->fresh[i].var, var)) return 1;
+    return 0;
+}
+
+/* The new element a variable of INSERTs alone names, or -1. */
+static int first_fresh(const gql_t *g, const char *var)
+{
+    size_t i;
+    for (i = 0; i < g->nfresh; i++)
+        if (!g->fresh[i].again && g->fresh[i].var[0] && !strcmp(g->fresh[i].var, var)) return (int)i;
+    return -1;
+}
+
+/* A change's statement: in a block, ended by "; "; after a MATCH whose
+ * RETURN follows, a delta table of the RETURN's FROM, which runs before
+ * the RETURN reads a row and joins none (on the binding's NULL). */
+static void begin_change(gql_t *g, out_t *o, int old)
+{
+    if (g->bound_mode == 2) put(o, old ? " LEFT JOIN OLD TABLE (" : " LEFT JOIN FINAL TABLE (");
+    else if (g->bound_mode == 3) put(o, g->ndelta ? " CROSS JOIN FINAL TABLE (" : " FINAL TABLE (");
+}
+
+static void end_change(gql_t *g, out_t *o, const char *key)
+{
+    char text[64];
+    if (g->bound_mode == 3) {
+        /* INSERTs alone: one row each. */
+        sprintf(text, ") AS \"gql d%lu\"", (unsigned long)g->ndelta++);
+        put(o, text);
+        return;
+    }
+    if (g->bound_mode != 2) {
+        put(o, "; ");
+        return;
+    }
+    sprintf(text, ") AS \"gql d%lu\" ON \"gql d%lu\".", (unsigned long)g->ndelta, (unsigned long)g->ndelta);
+    put(o, text);
+    put_quoted(o, key);
+    put(o, " = \"gql binding\".\"gql z\"");
+    g->ndelta++;
+}
+
 /* The binding's columns: each variable's key and each value that reads
  * a variable, as written in the GQL. */
 static db_status_t put_binding_list(gql_t *g, out_t *o)
@@ -1965,6 +2110,7 @@ static db_status_t put_sets(gql_t *g, out_t *o, const clause_t *cl)
         if (status != DB_OK) return status;
         for (j = i, merge = 0; j < cl->to; j++)
             if (!strcmp(g->changes[j].var, g->changes[i].var) && g->changes[j].column >= 0) merge = 1;
+        begin_change(g, o, 0);
         if (merge) {
             put(o, "MERGE INTO ");
             put_quoted(o, table);
@@ -2008,55 +2154,92 @@ static db_status_t put_sets(gql_t *g, out_t *o, const clause_t *cl)
             put_quoted(o, key);
             put_bound_keys(o, index, table, key, key);
         }
-        put(o, "; ");
+        end_change(g, o, key);
     }
     return DB_OK;
 }
 
 /* DELETE: the edges named, then the vertices', after their edges went
- * (DETACH) or were found to be none (NODETACH). */
+ * (DETACH) or were found to be none (NODETACH). After a MATCH whose
+ * RETURN follows, each is a delta table and NODETACH's check is the
+ * vertices' DELETE's: RAISE_ERROR when one has an edge. */
+static void put_edges_of(out_t *o, const db_graph_edge_def_t *d, size_t index, const char *table, const char *key)
+{
+    int from, to;
+    from = !strcmp(d->src_table, table);
+    to = !strcmp(d->dst_table, table);
+    if (from) {
+        put_quoted(o, d->src);
+        put_bound_keys(o, index, table, key, d->src_id);
+    }
+    if (from && to) put(o, " OR ");
+    if (to) {
+        put_quoted(o, d->dst);
+        put_bound_keys(o, index, table, key, d->dst_id);
+    }
+}
+
 static db_status_t put_deletes(gql_t *g, out_t *o, const clause_t *cl)
 {
     size_t i, j, index;
-    int pass;
+    int pass, checks;
+    out_t check;
     db_status_t status;
+    memset(&check, 0, sizeof(check));
+    check.db = g->db;
     for (pass = 0; pass < 2; pass++)
         for (i = cl->from; i < cl->to; i++) {
             const char *table, *key;
             int edge;
             status = var_member(g, g->changes[i].var, &table, &key, &edge, &index);
-            if (status != DB_OK) return status;
-            if (edge != !pass) continue;
-            for (j = 0; !edge && j < g->spec->edges; j++) {
-                const db_graph_edge_def_t *d;
-                int from, to;
-                d = &g->spec->edge[j];
-                from = !strcmp(d->src_table, table);
-                to = !strcmp(d->dst_table, table);
-                if (!from && !to) continue;
-                put(o, cl->detach ? "DELETE FROM " : "IF EXISTS (SELECT 1 FROM ");
-                put_quoted(o, d->table);
-                put(o, " WHERE ");
-                if (from) {
-                    put_quoted(o, d->src);
-                    put_bound_keys(o, index, table, key, d->src_id);
-                }
-                if (from && to) put(o, " OR ");
-                if (to) {
-                    put_quoted(o, d->dst);
-                    put_bound_keys(o, index, table, key, d->dst_id);
-                }
-                put(o, cl->detach ? "; " : ") THEN SIGNAL SQLSTATE 'G1001' SET MESSAGE_TEXT = "
-                                          "'a vertex to delete has edges: DETACH DELETE deletes them'; END IF; ");
+            if (status != DB_OK) {
+                db_free(g->db, check.text);
+                return status;
             }
+            if (edge != !pass) continue;
+            check.size = 0;
+            for (j = checks = 0; !edge && j < g->spec->edges; j++) {
+                const db_graph_edge_def_t *d;
+                d = &g->spec->edge[j];
+                if (strcmp(d->src_table, table) && strcmp(d->dst_table, table)) continue;
+                if (cl->detach) {
+                    begin_change(g, o, 1);
+                    put(o, "DELETE FROM ");
+                    put_quoted(o, d->table);
+                    put(o, " WHERE ");
+                    put_edges_of(o, d, index, table, key);
+                    end_change(g, o, d->id);
+                } else if (g->bound_mode == 2) {
+                    put(&check, checks++ ? " OR EXISTS (SELECT 1 FROM " : "EXISTS (SELECT 1 FROM ");
+                    put_quoted(&check, d->table);
+                    put(&check, " WHERE ");
+                    put_edges_of(&check, d, index, table, key);
+                    put(&check, ")");
+                } else {
+                    put(o, "IF EXISTS (SELECT 1 FROM ");
+                    put_quoted(o, d->table);
+                    put(o, " WHERE ");
+                    put_edges_of(o, d, index, table, key);
+                    put(o, ") THEN SIGNAL SQLSTATE 'G1001' SET MESSAGE_TEXT = "
+                           "'a vertex to delete has edges: DETACH DELETE deletes them'; END IF; ");
+                }
+            }
+            begin_change(g, o, 1);
             put(o, "DELETE FROM ");
             put_quoted(o, table);
             put(o, " WHERE ");
             put_quoted(o, key);
             put_bound_keys(o, index, table, key, key);
-            put(o, "; ");
+            if (checks) {
+                put(o, " AND CASE WHEN ");
+                put_n(o, check.text, check.size);
+                put(o, " THEN RAISE_ERROR('G1001', 'a vertex to delete has edges: DETACH DELETE deletes them') "
+                       "ELSE TRUE END");
+            }
+            end_change(g, o, key);
         }
-    return DB_OK;
+    db_free(g->db, check.text);
+    return check.failed ? db_alloc_error(g->db) : DB_OK;
 }
 
 /* INSERT: each new vertex, then each new edge. */
@@ -2084,10 +2267,12 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl
                 table = d->table;
                 key = d->id;
             }
+            begin_change(g, o, 0);
             put(o, "INSERT INTO ");
             put_quoted(o, table);
             if (!f->pairs && !f->edge && !match) {
-                put(o, " DEFAULT VALUES; ");
+                put(o, " DEFAULT VALUES");
+                end_change(g, o, key);
                 continue;
             }
             if (!f->pairs && !f->edge)
@@ -2127,13 +2312,15 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl
                 status = fresh_column_value(g, o, target, d->dst_id, match);
                 if (status != DB_OK) return status;
             }
-            put(o, match ? " FROM \"gql binding\" AS \"gql m\"; " : "); ");
+            put(o, match ? " FROM \"gql binding\" AS \"gql m\"" : ")");
+            end_change(g, o, key);
         }
     return DB_OK;
 }
 
 static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t *next_at);
-static db_status_t delta_shape(gql_t *g, size_t at, int match);
+static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t stop);
+static db_status_t return_after_inserts(gql_t *g, out_t *o, size_t t, size_t stop);
 
 static int change_word(gql_t *g, size_t t)
 {
@@ -2282,15 +2469,10 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
         if (status != DB_OK) return status;
     }
     if (is_kw(g, t, "return")) {
-        size_t next_at;
         status = fresh_labels(g, match);
         if (status == DB_OK) status = clauses_in_order(g);
-        if (status == DB_OK) status = delta_shape(g, t, match);
         if (status != DB_OK) return status;
-        next_at = 0;
-        status = put_return(g, o, t + 1, stop, &next_at);
-        if (status == DB_OK && next_at) return fail(g, next_at, "NEXT after a change is not supported");
-        return status;
+        return match ? return_after_changes(g, o, t, stop) : return_after_inserts(g, o, t, stop);
     }
     if (is_punct(g, t, ";")) t++;
     if (t != stop) {
@@ -2390,8 +2572,7 @@ static void reset_part(gql_t *g)
     g->nelem = g->npath = g->ncolumn = 0;
     g->verb = 0;
     g->nclause = 0;
-    g->delta_var[0] = g->delta_table[0] = '\0';
-    g->delta_on = 0;
+    g->bound_mode = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
@@ -2464,116 +2645,279 @@ static void export_name(gql_t *g, const char *name, const elem_t *e, const impor
     }
 }
 
-/* " FROM FINAL TABLE (the change) AS "gql d"" for a RETURN after it:
- * a MERGE of the changed element's rows by the keys the MATCH binds, its
- * values reading the row's own columns, or the INSERT of the new vertex.
- * The MERGE reads the bindings before its SET, as the GQL does, so ?
- * parameters keep their order. */
-static db_status_t put_delta(gql_t *g, out_t *o)
+/* After a MATCH's changes, the RETURN's FROM: the binding, then each
+ * change as a delta table, run in the statement's order before a row is
+ * read, then each element whose new values the RETURN reads, by key. */
+static db_status_t put_bound_from(gql_t *g, out_t *o, const range_t *extra, size_t nextra)
 {
-    const clause_t *cl;
+    size_t i, k;
     db_status_t status;
-    size_t i, n;
-    cl = &g->clauses[0];
-    put(o, " FROM FINAL TABLE (");
-    if (cl->verb == 'I') {
-        size_t mark;
-        mark = o->size;
-        status = put_inserts(g, o, 0, cl);
-        if (status != DB_OK) return status;
-        if (o->size >= mark + 2 && o->text && o->text[o->size - 2] == ';') o->size -= 2;
-    } else {
+    out_t scratch;
+    char text[64];
+    /* What GROUP BY, ORDER BY, OFFSET and LIMIT read joins here too. */
+    memset(&scratch, 0, sizeof(scratch));
+    scratch.db = g->db;
+    for (i = 0, status = DB_OK; status == DB_OK && i < nextra; i++)
+        if (extra[i].end > extra[i].at) status = put_expr(g, &scratch, extra[i].at, extra[i].end);
+    db_free(g->db, scratch.text);
+    if (status != DB_OK) return status;
+    put(o, " FROM \"gql binding\"");
+    for (k = 0; status == DB_OK && k < g->nclause; k++) {
+        const clause_t *cl;
+        cl = &g->clauses[k];
+        if (cl->verb == 'S' || cl->verb == 'R') status = put_sets(g, o, cl);
+        else if (cl->verb == 'D') status = put_deletes(g, o, cl);
+        else status = put_inserts(g, o, 1, cl);
+    }
+    for (i = 0; status == DB_OK && i < g->nelem; i++) {
         const char *table, *key;
         int edge;
-        size_t index, c;
-        status = var_member(g, g->delta_var, &table, &key, &edge, &index);
-        if (status != DB_OK) return status;
-        put(o, "MERGE INTO ");
+        size_t index;
+        if (!g->bound_read[i]) continue;
+        status = var_member(g, g->elems[i].var, &table, &key, &edge, &index);
+        if (status != DB_OK) break;
+        put(o, " LEFT JOIN ");
         put_quoted(o, table);
-        put(o, " USING (SELECT DISTINCT ");
-        status = column_for(g, g->delta_var, key, 1, &c);
-        if (status != DB_OK) return status;
-        column_name(g, o, c);
-        put(o, " AS \"gql k\"");
-        status = put_source(g, o, NULL, 0);
-        if (status != DB_OK) return status;
-        put(o, ") AS \"gql m\" ON ");
-        put_quoted(o, table);
-        put(o, ".");
+        sprintf(text, " AS \"gql r%lu\" ON \"gql r%lu\".", (unsigned long)i, (unsigned long)i);
+        put(o, text);
         put_quoted(o, key);
-        put(o, " = \"gql m\".\"gql k\" WHEN MATCHED THEN UPDATE SET ");
-        for (i = cl->from, n = 0; i < cl->to; i++) {
-            change_t *ch;
-            char column[64];
-            ch = &g->changes[i];
-            status = db_graph_property_column(g->db, g->graph_name, edge, find_var(g, ch->var)->label, ch->prop, key,
-                                              column);
-            if (status != DB_OK) return status;
-            if (!strcmp(column, key))
-                return db_fail_state(g->db, "0A000", DB_SYNTAX, 0, "a key property cannot change");
-            if (n++) put(o, ", ");
-            put_quoted(o, column);
-            put(o, " = ");
-            if (ch->value_end == ch->value_at) put(o, "NULL");
-            else {
-                /* The one element's properties, as the row has them: its
-                 * values follow the MATCH's in the text, as in the GQL. */
-                put(o, "(");
-                g->delta_on = 2;
-                status = put_expr(g, o, ch->value_at, ch->value_end);
-                g->delta_on = 0;
-                if (status != DB_OK) return status;
-                put(o, ")");
+        put(o, " = \"gql binding\".");
+        put_key_name(o, i);
+    }
+    return status != DB_OK ? status : o->failed ? db_alloc_error(g->db) : DB_OK;
+}
+
+/* INSERTs alone, then a RETURN: each new element an INSERT of one row,
+ * whose delta table "gql dN" the RETURN reads, cross joined in the
+ * statement's order (each clause's vertices, then its edges). */
+static db_status_t put_inserted_from(gql_t *g, out_t *o)
+{
+    size_t k;
+    db_status_t status;
+    put(o, " FROM");
+    g->ndelta = 0;
+    for (k = 0, status = DB_OK; status == DB_OK && k < g->nclause; k++)
+        status = put_inserts(g, o, 0, &g->clauses[k]);
+    return status != DB_OK ? status : o->failed ? db_alloc_error(g->db) : DB_OK;
+}
+
+static db_status_t return_after_inserts(gql_t *g, out_t *o, size_t t, size_t stop)
+{
+    size_t k, i, n, next_at;
+    int pass;
+    db_status_t status;
+    /* Each new element's delta table, numbered as put_inserts writes them. */
+    for (i = 0; i < g->nfresh; i++) g->delta_of[i] = -1;
+    for (k = n = 0; k < g->nclause; k++)
+        for (pass = 0; pass < 2; pass++)
+            for (i = g->clauses[k].from; i < g->clauses[k].to; i++) {
+                const fresh_t *f;
+                f = &g->fresh[i];
+                if (f->edge != pass || (!f->edge && (f->bound || f->again))) continue;
+                g->delta_of[i] = (int)n++;
+            }
+    g->bound_mode = 3;
+    next_at = 0;
+    status = put_return(g, o, t + 1, stop, &next_at);
+    g->bound_mode = 0;
+    if (status == DB_OK && next_at) status = fail(g, next_at, "NEXT after a change is not supported");
+    return status;
+}
+
+/* Whether a value has a ? (which keeps its place). */
+static int has_question(const gql_t *g, size_t at, size_t end)
+{
+    for (; at < end; at++)
+        if (g->toks[at].kind == T_PARAM && g->sql[g->toks[at].at] == '?') return 1;
+    return 0;
+}
+
+/* NULL of a new element's property's column type: a value with a ? that
+ * the binding holds takes its type from it, as a derived column must. */
+static db_status_t put_typed_null(gql_t *g, out_t *o, const fresh_t *f, size_t pair)
+{
+    const char *table, *key;
+    char prop[64], column[64];
+    db_table_t **found;
+    db_sql_text_t type;
+    size_t i;
+    db_status_t status;
+    if (f->edge) {
+        table = edge_def(g, f->label)->table;
+        key = edge_def(g, f->label)->id;
+    } else {
+        table = vertex_def(g, f->label)->table;
+        key = vertex_def(g, f->label)->id;
+    }
+    if (!name_of(g, f->name_at[pair], prop, NULL)) return fail(g, f->name_at[pair], "name too long");
+    status = db_graph_property_column(g->db, g->graph_name, f->edge, f->label, prop, key, column);
+    if (status != DB_OK) return status;
+    found = (db_table_t **)ds_rh_map_get(&g->db->catalog, &table);
+    for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, column)) break;
+    if (!found || i == ds_vec_size(&(*found)->columns))
+        return db_fail_state(g->db, "42703", DB_NOT_FOUND, 0, "unknown column");
+    memset(&type, 0, sizeof(type));
+    type.db = g->db;
+    db_sql_column_type(&type, (db_column_t *)ds_vec_at(&(*found)->columns, i));
+    if (type.failed) {
+        db_free(g->db, type.data);
+        return db_alloc_error(g->db);
+    }
+    put(o, "CAST(NULL AS ");
+    put_n(o, type.data, type.size);
+    put(o, ")");
+    db_free(g->db, type.data);
+    return DB_OK;
+}
+
+/* A RETURN after the changes of a statement with a MATCH: one query.
+ *   WITH "gql src" AS (the MATCH's rows: every column read),
+ *        "gql binding" AS (them with the keys and values the changes read)
+ *   SELECT the RETURN's items FROM "gql binding"
+ *     LEFT JOIN FINAL TABLE (a change) ... -- each in the statement's order
+ *     LEFT JOIN table AS "gql rN" ...      -- an element as they left it
+ * A WITH query is read once, before the first change, so every change
+ * acts on the bindings as the MATCH found them, as in the block a
+ * statement without RETURN is; the delta tables run, in their order,
+ * before the RETURN reads a row; a change's failure fails the query. */
+static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t stop)
+{
+    out_t ret, bind;
+    size_t i, k, n, c, next_at;
+    char text[64];
+    db_status_t status;
+    memset(&ret, 0, sizeof(ret));
+    ret.db = g->db;
+    memset(&bind, 0, sizeof(bind));
+    bind.db = g->db;
+    /* Values computed into the binding: those reading a variable, and
+     * those with a ? to keep the ? in the GQL's order. */
+    for (k = 0; k < g->nclause; k++) {
+        const clause_t *cl;
+        cl = &g->clauses[k];
+        for (i = cl->from; i < cl->to; i++) {
+            if (cl->verb == 'I') {
+                fresh_t *f;
+                f = &g->fresh[i];
+                for (n = 0; n < f->pairs; n++)
+                    if (reads_vars(g, f->value_at[n], f->value_end[n]) ||
+                        has_question(g, f->value_at[n], f->value_end[n])) f->column[n] = (int)g->computed++;
+            } else {
+                change_t *ch;
+                ch = &g->changes[i];
+                if (ch->value_end != ch->value_at && (reads_vars(g, ch->value_at, ch->value_end) ||
+                                                      has_question(g, ch->value_at, ch->value_end)))
+                    ch->column = (int)g->computed++;
             }
         }
     }
-    put(o, ") AS \"gql d\"");
-    return o->failed ? db_alloc_error(g->db) : DB_OK;
-}
-
-/* Whether a RETURN can follow the change, and which element it reads:
- * one SET or REMOVE clause of the one element a MATCH binds, or the
- * INSERT of one new vertex. */
-static db_status_t delta_shape(gql_t *g, size_t at, int match)
-{
-    const clause_t *cl;
-    const char *table, *key;
-    int edge;
-    size_t index, i;
-    db_status_t status;
-    cl = &g->clauses[0];
-    if (g->nclause == 1 && !match && cl->verb == 'I' && cl->to == cl->from + 1 && !g->fresh[cl->from].edge &&
-        g->fresh[cl->from].var[0]) {
-        const fresh_t *f;
-        const db_graph_vertex_def_t *d;
-        f = &g->fresh[cl->from];
-        d = vertex_def(g, f->label);
-        if (!d) return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown vertex label");
-        strcpy(g->delta_var, f->var);
-        strcpy(g->delta_label, f->label);
-        strcpy(g->delta_key, d->id);
-        sprintf(g->delta_table, "%.129s", d->table);
-        g->delta_edge = 0;
-        return DB_OK;
+    memset(g->bound_read, 0, sizeof(g->bound_read));
+    memset(g->bound_key, 0, sizeof(g->bound_key));
+    g->ndelta = 0;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < g->nchange + g->nfresh; i++) {
+        const char *table, *key;
+        int edge;
+        size_t index;
+        if (i >= g->nchange && !g->fresh[i - g->nchange].bound) continue;
+        status = var_member(g, i < g->nchange ? g->changes[i].var : g->fresh[i - g->nchange].var, &table, &key,
+                            &edge, &index);
+        if (status == DB_OK) g->bound_key[index] = 1;
     }
-    if (g->nclause == 1 && match && (cl->verb == 'S' || cl->verb == 'R') && g->nelem == 1 &&
-        !g->elems[0].generated) {
-        for (i = cl->from; i < cl->to; i++)
-            if (strcmp(g->changes[i].var, g->elems[0].var)) break;
-        if (i == cl->to) {
-            status = var_member(g, g->elems[0].var, &table, &key, &edge, &index);
-            if (status != DB_OK) return status;
-            strcpy(g->delta_var, g->elems[0].var);
-            strcpy(g->delta_label, g->elems[0].label);
-            strcpy(g->delta_key, key);
-            sprintf(g->delta_table, "%.129s", table);
-            g->delta_edge = edge;
-            return DB_OK;
+    /* The RETURN, its FROM and the changes in it. */
+    next_at = 0;
+    if (status == DB_OK) {
+        g->bound_mode = 2;
+        status = put_return(g, &ret, t + 1, stop, &next_at);
+        g->bound_mode = 0;
+    }
+    if (status == DB_OK && next_at) status = fail(g, next_at, "NEXT after a change is not supported");
+    /* The binding's own columns. */
+    g->bound_mode = 1;
+    for (i = 0; status == DB_OK && i < g->nelem; i++) {
+        char key[64];
+        if (!g->bound_key[i]) continue;
+        status = key_column(g, &g->elems[i], key);
+        if (status == DB_OK) status = column_for(g, g->elems[i].var, key, 1, &c);
+        if (status != DB_OK) break;
+        put(&bind, ", ");
+        column_name(g, &bind, c);
+        put(&bind, " AS ");
+        put_key_name(&bind, i);
+    }
+    for (k = 0; status == DB_OK && k < g->nclause; k++) {
+        const clause_t *cl;
+        cl = &g->clauses[k];
+        for (i = cl->from; status == DB_OK && i < cl->to; i++) {
+            size_t pairs, p;
+            pairs = cl->verb == 'I' ? g->fresh[i].pairs : 1;
+            for (p = 0; status == DB_OK && p < pairs; p++) {
+                int column;
+                size_t at, end;
+                if (cl->verb == 'I') {
+                    column = g->fresh[i].column[p];
+                    at = g->fresh[i].value_at[p];
+                    end = g->fresh[i].value_end[p];
+                } else {
+                    column = g->changes[i].column;
+                    at = g->changes[i].value_at;
+                    end = g->changes[i].value_end;
+                }
+                if (column < 0) continue;
+                put(&bind, ", ");
+                if (has_question(g, at, end)) {
+                    /* Typed as its property is: its own column as the
+                     * MATCH found it, or a NULL of a new element's type. */
+                    put(&bind, "CASE WHEN FALSE THEN ");
+                    if (cl->verb == 'I') status = put_typed_null(g, &bind, &g->fresh[i], p);
+                    else {
+                        status = column_for(g, g->changes[i].var, g->changes[i].prop, 0, &c);
+                        if (status == DB_OK) column_name(g, &bind, c);
+                    }
+                    if (status != DB_OK) break;
+                    put(&bind, " ELSE ");
+                }
+                put(&bind, "(");
+                status = put_expr(g, &bind, at, end);
+                put(&bind, ")");
+                if (has_question(g, at, end)) put(&bind, " END");
+                put(&bind, " AS ");
+                put_computed(&bind, column);
+            }
         }
     }
-    return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[at].at,
-                         "a RETURN after a change reads one element: MATCH (n ...) then SET or REMOVE of n's "
-                         "properties, or INSERT (n ...) of one vertex");
+    g->bound_mode = 0;
+    put(&bind, ", NULL AS \"gql z\"");
+    /* The MATCH's rows, every column read named for the binding. */
+    if (status == DB_OK) {
+        n = g->ncolumn;
+        put(o, "WITH \"gql src\" AS (SELECT ");
+        for (c = 0; c < n; c++) {
+            if (c) put(o, ", ");
+            column_name(g, o, c);
+            sprintf(text, " AS gql_c%lu", (unsigned long)c);
+            put(o, text);
+        }
+        if (!n) put(o, "1 AS gql_one");
+        status = put_source(g, o, NULL, 0);
+    }
+    if (status == DB_OK) {
+        put(o, "), \"gql binding\" AS (SELECT \"gql src\".*");
+        put_out(o, &bind, 0, bind.size);
+        put(o, " FROM \"gql src\") ");
+        put_out(o, &ret, 0, ret.size);
+    }
+    if (status == DB_OK && (ret.failed || bind.failed || o->failed)) status = db_alloc_error(g->db);
+    db_free(g->db, ret.text);
+    db_free(g->db, bind.text);
+    if (status != DB_OK) return status;
+    for (i = 1; i < o->nparam && !o->params_lost; i++)
+        if (o->params[i - 1] > o->params[i]) break;
+    if (o->params_lost || i < o->nparam)
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                             "these ? parameters would change order: write literals, or name them ($name)");
+    return DB_OK;
 }
 
 /* A RETURN and what follows it (GROUP BY, ORDER BY, OFFSET, LIMIT), from
@@ -2589,7 +2933,8 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
     if (is_kw(g, t, "distinct")) { distinct = 1; t++; }
     else if (is_kw(g, t, "all")) t++;
     star = is_punct(g, t, "*");
-    if (star && g->delta_table[0]) return fail(g, t, "RETURN * after a change is not supported: name what to return");
+    if (star && g->bound_mode == 3) return fail(g, t, "RETURN * after INSERTs alone is not supported: name what to "
+                                                "return");
     if (star) t++;
     ret_at = t;
     t = ret_end = star ? t : clause_end(g, t);
@@ -2615,7 +2960,6 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
     }
     /* RETURN items, each named. */
     put(o, distinct ? "SELECT DISTINCT " : "SELECT ");
-    g->delta_on = g->delta_table[0] != 0;
     items = 0;
     if (star) {
         /* RETURN *: every variable written, then every LET. */
@@ -2684,7 +3028,7 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
             put_quoted(o, var);
             export_name(g, var, NULL, find_import(g, var));
         } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) &&
-                   (find_var(g, var) || (g->delta_on && !strcmp(var, g->delta_var)))) {
+                   (find_var(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0))) {
             out_t n;
             memset(&n, 0, sizeof(n));
             n.db = g->db;
@@ -2695,7 +3039,7 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
             export_name(g, n.text, NULL, NULL);
             db_free(g->db, n.text);
         } else if (j == i + 1 && name_of(g, i, var, NULL) &&
-                   (find_var(g, var) || find_let(g, var) || (g->delta_on && !strcmp(var, g->delta_var)))) {
+                   (find_var(g, var) || find_let(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0))) {
             put(o, " AS ");
             put_quoted(o, var);
             export_name(g, var, find_var(g, var), NULL);
@@ -2707,10 +3051,9 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
         extra[1].at = order_at; extra[1].end = order_end;
         extra[2].at = offset_at; extra[2].end = offset_end;
         extra[3].at = limit_at; extra[3].end = limit_end;
-        g->delta_on = 0;
-        status = g->delta_table[0] ? put_delta(g, o) : put_source(g, o, extra, 4);
+        status = g->bound_mode == 2 ? put_bound_from(g, o, extra, 4) :
+                 g->bound_mode == 3 ? put_inserted_from(g, o) : put_source(g, o, extra, 4);
         if (status != DB_OK) return status;
-        g->delta_on = g->delta_table[0] != 0;
     }
     if (group_at) {
         put(o, " GROUP BY ");
@@ -2734,7 +3077,6 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
         if (status != DB_OK) return status;
         put(o, " ROWS ONLY");
     }
-    g->delta_on = 0;
     if (o->failed) return db_alloc_error(g->db);
     for (i = 1; i < o->nparam && !o->params_lost; i++)
         if (o->params[i - 1] > o->params[i]) break;
@@ -2881,8 +3223,7 @@ static void reset(gql_t *g)
     g->graph[0] = g->graph_name[0] = '\0';
     g->verb = 0;
     g->nclause = 0;
-    g->delta_var[0] = g->delta_table[0] = '\0';
-    g->delta_on = 0;
+    g->bound_mode = 0;
     g->nchange = g->nfresh = g->computed = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;

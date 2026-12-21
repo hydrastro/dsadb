@@ -119,7 +119,11 @@ MATCH (p:person {name: 'ann'}) DELETE p;            -- G1001 while it has edges
 MATCH (a:person {name: 'ann'})-[e:knows]->(b) SET a.age = 31 REMOVE b.age DELETE e;
 INSERT (x:person {id: 4, name: 'dee'}) INSERT (x)-[:knows {id: 11}]->(:person {id: 5, name: 'eve'});
 MATCH (p:person {id: ?}) SET p.age = p.age + 1 RETURN p.name, p.age;
+MATCH (a:person)-[e:knows]->(b) SET a.age = 1 REMOVE b.age RETURN a.age, b.age, e.since;
+MATCH (a)-[e:knows]->(b) WHERE e.since < ? DELETE e RETURN count(*) AS gone, min(e.since);
+MATCH (p:person {name: ?}) DETACH DELETE p RETURN p, p.name;
 INSERT (n:person {id: 6, name: 'fay'}) RETURN n, n.name;
+INSERT (a:person {id: 7})-[e:knows {id: 12}]->(b:person {id: 8}) RETURN a, e, b;
 ```
 
 GQL's data-changing statements (`INSERT`, `SET`, `REMOVE`, `DELETE`)
@@ -158,20 +162,30 @@ clause that uses a variable an earlier DELETE deleted, are refused with
 0A000 rather than given what the MATCH saw. No NEXT follows the changes
 yet.
 
-A RETURN may follow one SET or REMOVE clause of the one element a MATCH
-binds, or the INSERT of one vertex: the change runs as a data change delta
-table (`FINAL TABLE`) of a MERGE by the keys the MATCH binds, or of the
-INSERT, and the RETURN reads the changed rows as the change left them,
-with DISTINCT, aggregates, GROUP BY, ORDER BY, OFFSET and LIMIT. The
-values read the element's own columns, so `?` parameters keep their order.
-Other shapes (a path, DELETE, several clauses, `RETURN *`) are refused
-with 0A000.
+A RETURN may follow the changes, one row per binding the MATCH found:
+what it reads of an element the changes wrote is as they left it, and an
+element they deleted reads as the MATCH found it. The statement is then
+one query: the MATCH's bindings are a WITH query, read once before the
+first change; each change is a data change delta table of the RETURN's
+FROM (an UPDATE or MERGE by the keys bound, a DELETE, an INSERT), and
+they run in the statement's order before the RETURN reads a row; each
+element whose values the RETURN reads, once the changes may have written
+its table, is read again by its key. A failure anywhere fails the whole
+statement, as in the block. NODETACH DELETE's check is part of the
+vertices' DELETE (`RAISE_ERROR('G1001', ...)` when one has an edge).
+DISTINCT, aggregates, window functions, GROUP BY, ORDER BY, OFFSET,
+LIMIT and `RETURN *` work as after a MATCH; a LET reads as the MATCH found
+it. A value with a `?` goes into the bindings, typed as its property is,
+so every `?` keeps its place. INSERTs without a MATCH make one row per
+new element, and the RETURN reads each of them, vertices and edges, from
+its INSERT's delta table. A RETURN after a MATCH cannot read what its
+INSERTs make (0A000): their rows are not tied to bindings.
 
 ## Not yet
 
-Several paths in one `OPTIONAL MATCH`, a RETURN after changes to a path
-or after several clauses, a change after `NEXT`,
-`SET` of labels or of whole property maps, and graph types. The two-language design keeps the
+Several paths in one `OPTIONAL MATCH`, a change after `NEXT`, a NEXT
+after a RETURN that follows changes, the new elements of a MATCH's INSERT
+in its RETURN, `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
 semantic layer shared: these come as extensions of the same
 compilation.
 
@@ -179,4 +193,6 @@ tests/gql.py checks every form above against a Python model of random
 graphs with two vertex and two edge labels, the result column names, a row
 policy, and the errors for what is not supported; tests/gql_changes.py
 runs random data-changing statements against a model of the graph's
-tables, their errors, privileges and row policies included.
+tables, their errors, privileges and row policies included, and the rows
+of RETURNs after them (paths, several clauses, DELETE, DETACH and NODETACH
+DELETE, INSERT after a MATCH, LET, `?` parameters) against the model's.

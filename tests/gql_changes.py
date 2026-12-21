@@ -14,8 +14,12 @@ a statement that fails (a duplicate key, a vertex NODETACH would leave
 with edges, two bindings setting one property two ways, a value reading
 what an earlier clause changed) changes nothing. After every
 statement each table must equal the model's, and the errors their
-SQLSTATEs. Then a role without UPDATE meets 42501 and a row policy hides
-rows from MATCH ... SET as it hides them from SQL.
+SQLSTATEs. Statements ending in a RETURN after their changes (paths,
+several clauses, DELETE, DETACH DELETE, INSERT after MATCH, LET, ?
+parameters) return the rows the model gives: values as the changes left
+them, a deleted element's as the MATCH found it. Then a role without
+UPDATE meets 42501 and a row policy hides rows from MATCH ... SET as it
+hides them from SQL.
 
     python3 tests/gql_changes.py MODULE [SEEDS] [FIRST]
 """
@@ -363,26 +367,145 @@ class Run:
             raise Fail("0A000")
         return text, (), apply
 
+    def returning(self):
+        """A RETURN after the changes: what it reads is as the changes left
+        it, a deleted element as the MATCH found it."""
+        rng = self.rng
+        name, age, year = rng.choice(NAMES), rng.randint(1, 90), rng.randint(1990, 2025)
+        kind = rng.randrange(8)
+
+        def edges_from(m, who):
+            return [(k, v[0], v[1]) for k, v in sorted(m.knows.items())
+                    if v[0] in m.person and v[1] in m.person and (who is None or m.person[v[0]][0] == who)]
+
+        if kind == 0:
+            text = ("MATCH (a:person {name: %s})-[e:knows]->(b:person) SET a.age = %d "
+                    "RETURN e, a.age, b.age ORDER BY e" % (lit(name), age))
+
+            def apply(m):
+                rows = edges_from(m, name)
+                for _, a, _ in rows:
+                    m.person[a][1] = age
+                return [(k, m.person[a][1], m.person[b][1]) for k, a, b in rows]
+            return text, (), apply
+        if kind == 1:
+            text = ("MATCH (a:person {name: %s})-[e:knows]->(b:person) SET a.age = %d REMOVE b.age "
+                    "SET e.since = %d RETURN e, a.age, b.age, e.since ORDER BY e" % (lit(name), age, year))
+
+            def apply(m):
+                rows = edges_from(m, name)
+                for _, a, _ in rows:
+                    m.person[a][1] = age
+                for _, _, b in rows:
+                    m.person[b][1] = None
+                for k, _, _ in rows:
+                    m.knows[k][2] = year
+                return [(k, m.person[a][1], m.person[b][1], m.knows[k][2]) for k, a, b in rows]
+            return text, (), apply
+        if kind == 2:
+            text = "MATCH (p:person {name: ?}) DETACH DELETE p RETURN p, p.name, p.age ORDER BY p"
+
+            def apply(m):
+                gone = sorted(p for p, v in m.person.items() if v[0] == name)
+                rows = [(p, m.person[p][0], m.person[p][1]) for p in gone]
+                for k in [k for k, v in m.knows.items() if v[0] in gone or v[1] in gone]:
+                    del m.knows[k]
+                for k in [k for k, v in m.lives.items() if v[0] in gone]:
+                    del m.lives[k]
+                for p in gone:
+                    del m.person[p]
+                return rows
+            return text, (name,), apply
+        if kind == 3:
+            text = ("MATCH (a)-[e:knows]->(b) WHERE e.since < %d DELETE e "
+                    "RETURN count(*) AS n, min(e.since) AS first" % year)
+
+            def apply(m):
+                rows = [k for k, v in m.knows.items()
+                        if v[0] in m.person and v[1] in m.person and v[2] is not None and v[2] < year]
+                first = min(m.knows[k][2] for k in rows) if rows else None
+                for k in rows:
+                    del m.knows[k]
+                return [(len(rows), first)]
+            return text, (), apply
+        if kind == 4:
+            text = "MATCH (p:person {name: ?}) NODETACH DELETE p RETURN p.name, p.age ORDER BY p"
+
+            def apply(m):
+                gone = sorted(p for p, v in m.person.items() if v[0] == name)
+                if any(v[0] in gone or v[1] in gone for v in m.knows.values()) or \
+                        any(v[0] in gone for v in m.lives.values()):
+                    raise Fail("G1001")
+                rows = [(m.person[p][0], m.person[p][1]) for p in gone]
+                for p in gone:
+                    del m.person[p]
+                return rows
+            return text, (name,), apply
+        if kind == 5:
+            low, delta, extra = rng.randint(0, 80), rng.randint(-5, 5), rng.randint(0, 9)
+            text = "MATCH (p:person) WHERE p.age > ? SET p.age = p.age + ? RETURN p, p.age + ? AS bumped ORDER BY p"
+
+            def apply(m):
+                rows = []
+                for p in sorted(m.person):
+                    if m.person[p][1] is not None and m.person[p][1] > low:
+                        m.person[p][1] += delta
+                        rows.append((p, m.person[p][1] + extra))
+                return rows
+            return text, (low, delta, extra), apply
+        if kind == 6:
+            city = rng.choice(["rome", "oslo", "lima", "kyiv"])
+            base = self.fresh()
+            self.next_id += 1000
+            text = ("MATCH (p:person {name: %s}), (c:city {name: %s}) "
+                    "INSERT (p)-[:lives {id: p.id * 7 + c.id * 13 + %d}]->(c) RETURN p, c, p.age ORDER BY p, c"
+                    % (lit(name), lit(city), base))
+
+            def apply(m):
+                rows = [(p, c) for p in sorted(m.person) for c in sorted(m.city)
+                        if m.person[p][0] == name and m.city[c][0] == city]
+                for p, c in rows:
+                    lid = p * 7 + c * 13 + base
+                    if lid in m.lives:
+                        raise Fail("23505")
+                    m.lives[lid] = [p, c]
+                return [(p, c, m.person[p][1]) for p, c in rows]
+            return text, (), apply
+        text = "MATCH (p:person {name: %s}) LET old = p.age SET p.age = %d RETURN p, old, p.age ORDER BY p" % (
+            lit(name), age)
+
+        def apply(m):
+            rows = []
+            for p in sorted(m.person):
+                if m.person[p][0] == name:
+                    rows.append((p, m.person[p][1], age))
+                    m.person[p][1] = age
+            return rows
+        return text, (), apply
+
     def step(self):
         rng = self.rng
         maker = rng.choice([self.insert_person, self.insert_person, self.insert_pair, self.insert_city,
                             self.match_insert, self.lives_in, self.set_age, self.set_name, self.set_from_friend,
                             self.remove_age, self.set_since, self.delete_edges, self.several, self.several,
-                            lambda: self.delete_people(True), lambda: self.delete_people(False)])
+                            lambda: self.delete_people(True), lambda: self.delete_people(False),
+                            self.returning, self.returning, self.returning])
         text, params, apply = maker()
         trial = self.m.copy()
         try:
-            apply(trial)
+            rows = apply(trial)
             want = None
         except Fail as f:
-            want = f.state
+            want, rows = f.state, None
             trial = self.m
         try:
-            self.db.execute(text, params) if params else self.db.execute(text)
+            result = self.db.execute(text, params) if params else self.db.execute(text)
             got = None
         except Exception as exc:
-            got = getattr(exc, "sqlstate", str(exc))
+            got, result = getattr(exc, "sqlstate", str(exc)), None
         self.checks.eq(got, want, text)
+        if rows is not None:
+            self.checks.eq(result, rows, "rows of " + text)
         self.m = trial
         self.compare(text)
 
@@ -415,7 +538,7 @@ def rules(dsadb, checks):
                        ("INSERT (a:person {id: 7})-[:knows {id: 1}]-(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {id: 7})-[:lives {id: 1}]->(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {name: 'x'})-[:knows {id: 1}]->(b:person {id: 8})", "42601"),
-                       ("MATCH (p:person) DELETE p RETURN p", "0A000"),
+                       ("MATCH (p:person) DELETE p RETURN p NEXT MATCH (q:person) RETURN q", "42601"),
                        ("MATCH (p:person) DELETE p SET p.age = 1", "0A000"),
                        ("MATCH (p:person) SET p.age = 1 SET p.name = p.age", "0A000"),
                        ("MATCH (p:person) SET p.age = 1 NEXT MATCH (q:person) RETURN q", "42601"),
@@ -447,9 +570,9 @@ def rules(dsadb, checks):
 
 
 def returned(dsadb, checks):
-    """A RETURN after a change reads the element it changed: SET and REMOVE
-    of the one element a MATCH binds (the rows of a MERGE's delta table),
-    or the INSERT of one vertex; other shapes are refused."""
+    """A RETURN after changes: of what a MATCH binds, it reads the changes'
+    result (a deleted element as the MATCH found it); after INSERTs alone,
+    the new elements. What it cannot read is refused."""
     db = dsadb.connect()
     for sql in ("CREATE TABLE person (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)",
                 "CREATE TABLE city (id INTEGER PRIMARY KEY, name TEXT)",
@@ -469,16 +592,43 @@ def returned(dsadb, checks):
     checks.eq(db.execute("SELECT id, age FROM person ORDER BY id"), [(1, 0), (2, 0), (3, 0), (7, 0)], "changed")
     checks.eq(failure(db, "MATCH (p:person {id: 1}) SET p.age = (SELECT 1 / 0) RETURN p.age"), "22012",
               "a failing change")
-    for sql, state in (("MATCH (a:person)-[:knows]->(b) SET a.age = 1 RETURN a.name", "0A000"),
-                       ("MATCH (p:person {id: 1}) DELETE p RETURN p.name", "0A000"),
-                       ("MATCH (p:person {id: 1}) SET p.age = 1 SET p.name = 'x' RETURN p.name", "0A000"),
-                       ("MATCH (p:person {id: 1}) SET p.age = 1 RETURN *", "42601"),
-                       ("MATCH (p:person {id: 1}) SET p.age = 1 RETURN p.age NEXT MATCH (q) RETURN q", "42601"),
-                       ("INSERT (a:person {id: 8})-[:knows {id: 11}]->(b:person {id: 9}) RETURN a", "0A000"),
+    for sql, state in (("MATCH (p:person {id: 1}) SET p.age = 1 RETURN p.age NEXT MATCH (q) RETURN q", "42601"),
+                       ("INSERT (a:person {id: 8}) RETURN *", "42601"),
+                       ("MATCH (a:person {id: 1}), (b:person {id: 2}) INSERT (a)-[e:knows {id: 12}]->(b) "
+                        "RETURN e", "0A000"),
+                       ("MATCH (p:person {id: 1}) SET p.age = 1 SET p.name = p.age RETURN p", "0A000"),
+                       ("MATCH (p:person {id: 1}) DELETE p RETURN p.name", "G1001"),
                        ("MATCH (p:person {id: 1}) SET p.id = 5 RETURN p", "0A000")):
         checks.eq(failure(db, sql), state, sql)
     checks.eq(db.execute("SELECT id, name, age FROM person ORDER BY id"),
               [(1, "ann", 0), (2, "bob", 0), (3, "cy", 0), (7, "dee", 0)], "nothing changed by the refused")
+    # A path, both ends of one table: each reads the other's change.
+    checks.eq(db.execute("MATCH (a:person)-[e:knows]->(b:person) SET a.age = 5, b.age = 6 "
+                         "RETURN a.name, a.age, b.name, b.age, e.since"), [("ann", 5, "bob", 6, 2000)], "a path")
+    checks.eq(db.execute("MATCH (a:person {id: 1})-[e:knows]->(b) SET a.age = 7 REMOVE b.age SET e.since = 1999 "
+                         "RETURN *"), [(1, 10, 2)], "RETURN * after several clauses")
+    checks.eq(db.execute("MATCH (a:person)-[e:knows]->(b) RETURN a.age, b.age, e.since"), [(7, None, 1999)],
+              "as they left them")
+    checks.eq(db.execute("MATCH (p:person) WHERE p.age IS NOT NULL LET was = p.age SET p.age = was * 2 "
+                         "RETURN p.name, was, p.age ORDER BY p.age DESC LIMIT ?", (2,)),
+              [("ann", 7, 14), ("cy", 0, 0)], "LET as the MATCH found it, ORDER BY and LIMIT after")
+    checks.eq(db.execute("MATCH (p:person) WHERE p.age = 0 SET p.name = p.name || ? RETURN p.name ORDER BY p",
+                         ("!",)), [("cy!",), ("dee!",)], "a value with a ?")
+    checks.eq(db.execute("MATCH (a)-[e:knows]->(b) DELETE e RETURN e, e.since, count(*) OVER () AS n"),
+              [(10, 1999, 1)], "a deleted edge as the MATCH found it")
+    checks.eq(db.execute("MATCH (p:person {id: 1}) NODETACH DELETE p RETURN p.name, p.age"), [("ann", 14)],
+              "NODETACH once its edges went")
+    checks.eq(db.execute("MATCH (p:person {id: 2}), (c:person {id: 3}) INSERT (p)-[:knows {id: 13, since: ?}]->(c) "
+                         "RETURN p.name, c.name", (2024,)), [("bob", "cy!")], "INSERT after a MATCH")
+    checks.eq(db.execute("SELECT id, a, b, since FROM knows ORDER BY id"), [(13, 2, 3, 2024)], "the edge made")
+    checks.eq(db.execute("MATCH (p:person {id: 2}) DETACH DELETE p RETURN p, p.name"), [(2, "bob")],
+              "DETACH DELETE then RETURN")
+    checks.eq(db.execute("SELECT count(*) FROM knows"), [(0,)], "its edges went")
+    checks.eq(db.execute("INSERT (a:person {id: 8, name: ?})-[e:knows {id: 11, since: 2001}]->(b:person {id: 9}) "
+                         "INSERT (c:city {id: 5, name: 'rome'}), (a)-[:lives {id: 4}]->(c) "
+                         "RETURN a, a.name, e, e.since, b, c.name", ("eve",)),
+              [(8, "eve", 11, 2001, 9, "rome")], "INSERTs alone, every new element")
+    checks.eq(db.execute("SELECT id, who, place FROM lives"), [(4, 8, 5)], "the last edge made")
     db.execute("CREATE USER viewer")
     db.execute("GRANT SELECT ON person TO viewer")
     db.execute("SET SESSION AUTHORIZATION viewer")
