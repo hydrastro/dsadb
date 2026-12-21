@@ -289,6 +289,12 @@ bench-window-clients: $(BUILD_DIR)/dsadb
 bench-engine-threads: $(BUILD_DIR)/dsadb
 	$(PYTHON) -B bench/engine_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+# Pipelined clients against one statement a round trip, here and on a
+# PostgreSQL server given as BENCH_ARGS='--pg "host=... port=..."' (bench/pipeline.py).
+.PHONY: bench-pipeline
+bench-pipeline: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/pipeline.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
 # The server's I/O threads against none, with pgbench (bench/io_threads.py).
 .PHONY: bench-io-threads
 bench-io-threads: $(BUILD_DIR)/dsadb

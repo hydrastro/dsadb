@@ -131,6 +131,31 @@ PostgreSQL runs them:
 - The answers wait for the Sync, or a Flush, and then go out together;
   an error goes out at once, with the answers before it.
 
+`make bench-pipeline` runs pgbench at several pipeline depths on random
+keys of a 100,000-row table: a point read, an upsert, and a mix (a read
+four times in five, else an upsert), against dsadb and, given its
+connection, a PostgreSQL server:
+
+    make bench-pipeline BENCH_ARGS='--pg "host=/tmp port=5432 user=postgres dbname=postgres" --depths 1,4,16,64'
+
+Statements a second here, on two cores with PostgreSQL 16 (durable
+commits on both, five seconds a run):
+
+| Workload | Clients | Depth 1: dsadb | PostgreSQL | Depth 16: dsadb | PostgreSQL | Depth 64: dsadb | PostgreSQL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| read | 1 | 22,341 | 20,704 | 170,697 | 95,045 | 290,154 | 118,779 |
+| read | 8 | 91,786 | 100,550 | 341,639 | 359,125 | 412,441 | 340,506 |
+| upsert | 1 | 8,616 | 9,412 | 75,272 | 44,229 | 126,455 | 54,604 |
+| upsert | 8 | 19,756 | 19,040 | 110,508 | 84,355 | 210,485 | 62,878 |
+| mix | 1 | 16,700 | 16,634 | 91,510 | 66,835 | 148,366 | 101,359 |
+| mix | 8 | 47,503 | 51,827 | 156,503 | 119,806 | 227,526 | 169,881 |
+
+At depth 64 one client runs 13 times as many reads and 15 times as many
+upserts as at one statement a round trip; PostgreSQL runs about 6 times
+as many. With eight clients on two cores, reads at depths 1 to 16 are
+where PostgreSQL's processes still lead (0.8 to 0.95 times its rate):
+one engine thread runs the statements.
+
 ### I/O threads
 
 `--io-threads N` (or `auto`: one per core but one) starts N threads that
