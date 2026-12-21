@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <stdio.h>
 
 int db_in_transaction(const db_t *db)
 {
@@ -244,6 +245,31 @@ static db_status_t begin_isolation(db_t *db, int level)
     return DB_OK;
 }
 
+/* SET TRANSACTION SNAPSHOT 'id': the transaction's first query takes
+ * the exported snapshot's serial (concurrency.c), as PostgreSQL's rules
+ * say: before any query, at REPEATABLE READ or SERIALIZABLE. */
+static db_status_t import_snapshot(db_t *db, const char *name)
+{
+    unsigned long serial;
+    char message[120];
+    int found;
+    if (db->isolation < 2)
+        return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "a snapshot-importing transaction must have isolation "
+                             "level SERIALIZABLE or REPEATABLE READ");
+    /* Its snapshot taken (pending no more): a query came first. */
+    if (db->txn_queried || !db->snapshot_pending)
+        return db_fail_state(db, "25001", DB_STATE, 0, "SET TRANSACTION SNAPSHOT must be called before any query");
+    found = db_snapshot_exported(db, name, &serial);
+    if (found <= 0) {
+        sprintf(message, found < 0 ? "invalid snapshot identifier: \"%.60s\"" : "snapshot \"%.60s\" does not exist",
+                name);
+        return db_fail_state(db, "22023", DB_NOT_FOUND, 0, message);
+    }
+    if (!db_paged_state_of(db)) return db_alloc_error(db);
+    db->paged->snapshot_import = serial + 1;
+    return DB_OK;
+}
+
 /* A REPEATABLE READ or SERIALIZABLE transaction's first query: its
  * snapshot, as of now, and under SERIALIZABLE its watch (ssi.c). */
 db_status_t db_transaction_snapshot(db_t *db)
@@ -334,6 +360,9 @@ db_status_t db_control(db_stmt_t *stmt)
         if (stmt->access_mode) db->session_read_only = stmt->access_mode == 1;
         return stmt->isolation ? db_setting_assign(db, DB_SETTING_DEFAULT_ISOLATION, stmt->isolation, 0) : DB_OK;
     }
+    if (stmt->kind == ST_SET_TRANSACTION && stmt->cursor_name && !db->transaction)
+        return db_fail_state(db, "25P01", DB_STATE, 0,
+                             "SET TRANSACTION SNAPSHOT can only be used in transaction blocks");
     if (stmt->kind == ST_SET_TRANSACTION && !db->transaction) {
         /* Outside a transaction: the next transaction's modes (17.2). */
         db->next_access_mode = stmt->access_mode;
@@ -430,10 +459,13 @@ db_status_t db_control(db_stmt_t *stmt)
             return db_fail_state(db, "25001", DB_STATE, 0, "SET TRANSACTION ISOLATION LEVEL must be called before any query");
         if (stmt->access_mode) db->read_only = stmt->access_mode == 1;
         if (stmt->isolation && stmt->isolation != db->isolation) {
+            db_status_t status;
             db_ssi_end(db, 0);
             db_snapshot_end(db);
-            return begin_isolation(db, stmt->isolation);
+            status = begin_isolation(db, stmt->isolation);
+            if (status != DB_OK || !stmt->cursor_name) return status;
         }
+        if (stmt->cursor_name) return import_snapshot(db, stmt->cursor_name);
         return DB_OK;
     }
     if (!db->transaction && stmt->chain && (stmt->kind == ST_COMMIT || stmt->kind == ST_ROLLBACK))

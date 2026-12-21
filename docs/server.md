@@ -986,14 +986,16 @@ deletes as they stream (with a delete's key, or the whole old rows under
 `REPLICA IDENTITY FULL`), and a restart that resumes from its stored
 offset with what was written meanwhile, once. Give it the server's
 database name, `database.dbname=dsadb`, and a publication of its own
-(`publication.autocreate.mode=disabled`). The snapshot reads the tables
-as they are when it begins (`SET TRANSACTION SNAPSHOT` imports none), so
-a change committed between the slot's creation and the snapshot's first
-read can come twice. `tests/debezium.py` runs it through its embedded
+(`publication.autocreate.mode=disabled`). Its snapshot reads the tables
+as of the slot's creation (the slot exports that moment and `SET
+TRANSACTION SNAPSHOT` imports it), so each change comes once: in the
+snapshot or in the stream. `tests/debezium.py` runs it through its embedded
 engine (`pip install pydbzengine`, which bundles its jars, and Java).
 
 - Its replication commands: `CREATE_REPLICATION_SLOT name [TEMPORARY]
-  LOGICAL pgoutput [USE_SNAPSHOT]` (or PostgreSQL 15's option list),
+  LOGICAL pgoutput [EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT]`
+  (or PostgreSQL 15's option list; the export, the default, is held
+  until the connection's next command),
   `DROP_REPLICATION_SLOT name` and `START_REPLICATION SLOT name LOGICAL
   X/Y (proto_version '1'..'4', publication_names '...')`.
 - A slot keeps the serial its consumer has confirmed, which is the flush

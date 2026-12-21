@@ -19792,11 +19792,15 @@ static void transaction_modes(parser_t *p)
             else { expect_keyword(p, "write"); p->stmt->access_mode = 2; }
         } else if (take_keyword(p, "not")) expect_keyword(p, "deferrable");
         else if (take_keyword(p, "snapshot")) {
-            /* PostgreSQL's SET TRANSACTION SNAPSHOT 'id' (a slot's exported
-             * snapshot, as Debezium imports it): no snapshot is exported,
-             * so the transaction reads from its own first query on. */
+            /* PostgreSQL's SET TRANSACTION SNAPSHOT 'id': an exported
+             * snapshot the transaction reads as of (a slot's, which
+             * Debezium imports). Its id rides in cursor_name. */
             if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a snapshot id"); return; }
-            advance(p);
+            {
+                size_t length;
+                p->stmt->cursor_name = string_literal(p, &length);
+                if (!p->stmt->cursor_name) return;
+            }
         } else if (!take_keyword(p, "deferrable")) { parse_fail(p, DB_SYNTAX, "expected a transaction mode"); return; }
         /* Commas between modes, or PostgreSQL's spaces. */
         if (p->token == TK_COMMA) advance(p);

@@ -344,6 +344,12 @@ db_status_t db_vacuum_background(db_t *db);
  * that runs (the server: as a base backup begins). An archive and the
  * history kept for replication slots always follow. */
 void db_set_stream_renumbering(db_t *db, int on);
+/* An exported snapshot of now, named as PostgreSQL's look: until it is
+ * released, a REPEATABLE READ or SERIALIZABLE transaction that has read
+ * nothing reads as of it after SET TRANSACTION SNAPSHOT 'name' (the
+ * server exports a logical slot's, as CREATE_REPLICATION_SLOT does). */
+db_status_t db_snapshot_export(db_t *db, char name[48]);
+void db_snapshot_unexport(db_t *db, const char *name);
 /* Whether no table keeps slots for deleted rows: a snapshot of the
  * database then numbers its rows as its store does (VACUUM packs them). */
 int db_slots_packed(db_t *db);

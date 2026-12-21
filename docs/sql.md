@@ -1219,7 +1219,9 @@ specifies for casts; CAST to VARCHAR without a length is unbounded.
 do, see [transactions.md](transactions.md)), `READ ONLY` (writes and DDL are refused
 until COMMIT or ROLLBACK), `READ WRITE` and `[NOT] DEFERRABLE`, apart by
 commas or spaces; SET TRANSACTION must come before the transaction's
-first change, and its isolation level before its first query.
+first change, and its isolation level before its first query, as must
+`SET TRANSACTION SNAPSHOT 'name'`, which reads as of an exported snapshot
+([transactions.md](transactions.md)).
 
 ## Deferred constraints
 

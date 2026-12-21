@@ -24,7 +24,9 @@ versioning read, or with NULL returns to the system's.
 settings (`synchronous_commit`, ...); `db_sync()` makes every commit
 durable and `db_set_group_commit()` leaves the syncs owed to it. One
 handle serves several connections in turn with `db_session_new()`,
-`db_session_use()` and `db_session_free()`. A program that receives text
+`db_session_use()` and `db_session_free()`; `db_snapshot_export()` names
+a snapshot of now that their transactions import with `SET TRANSACTION
+SNAPSHOT 'name'` until `db_snapshot_unexport()`. A program that receives text
 with no type of its own binds it with `db_bind_untyped()`, read as the
 type `db_parameter_type()` reports for the parameter's use;
 `db_describe()` types the results under the values bound.

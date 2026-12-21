@@ -651,6 +651,9 @@ typedef struct client {
      * gone with it, and its serial. */
     int pgoutput;
     char slot[64], temporary_slot[64];
+    /* The snapshot its last CREATE_REPLICATION_SLOT exported: held until
+     * its next command, as PostgreSQL holds one (db_snapshot_export). */
+    char exported[48];
     unsigned long slot_confirmed, slot_kept, temporary_serial;
     double slot_kept_at;
     unsigned char *backup_tail;
@@ -5812,14 +5815,17 @@ static client_t *slot_user(server_t *s, const char *name)
 /* CREATE_REPLICATION_SLOT name [TEMPORARY] LOGICAL pgoutput [options]:
  * a slot at this serial. USE_SNAPSHOT (or SNAPSHOT 'use') in a
  * transaction that has read nothing takes its snapshot again, now, so
- * that what it reads is what the slot's stream follows. */
+ * that what it reads is what the slot's stream follows. Otherwise, unless
+ * NOEXPORT_SNAPSHOT (SNAPSHOT 'nothing'), as PostgreSQL does, the slot's
+ * moment is exported: another session's SET TRANSACTION SNAPSHOT reads
+ * as of it, until this connection's next command. */
 static void create_slot(server_t *s, client_t *c, const char *p)
 {
     static const char *const names[4] = { "slot_name", "consistent_point", "snapshot_name", "output_plugin" };
     const char *values[4];
     char name[64], word[64], plugin[64], lsn[40], message[200];
     unsigned long serial;
-    int temporary, use;
+    int temporary, use, export;
     p = command_word(p, name, sizeof(name));
     p = command_word(p, word, sizeof(word));
     temporary = !strcmp(word, "temporary");
@@ -5838,6 +5844,7 @@ static void create_slot(server_t *s, client_t *c, const char *p)
         return;
     }
     use = strstr(p, "USE_SNAPSHOT") || strstr(p, "use_snapshot") || strstr(p, "'use'");
+    export = !use && !strstr(p, "NOEXPORT_SNAPSHOT") && !strstr(p, "noexport_snapshot") && !strstr(p, "'nothing'");
     if (!db_store_pages(s->db)) {
         send_error_fields(c, "ERROR", "55000", "logical replication needs a live database (--database)", 0);
         ready_idle(c);
@@ -5892,10 +5899,12 @@ static void create_slot(server_t *s, client_t *c, const char *p)
         }
     }
     if (use && c->in_transaction) (void)db_session_use(s->db, c->session);
+    c->exported[0] = '\0';
+    if (export && db_snapshot_export(s->db, c->exported) != DB_OK) c->exported[0] = '\0';
     sprintf(lsn, "%lX/%lX", (DB_LSN_END(serial) >> 16) >> 16, DB_LSN_END(serial) & 0xFFFFFFFFUL);
     values[0] = name;
     values[1] = lsn;
-    values[2] = NULL;
+    values[2] = c->exported[0] ? c->exported : NULL;
     values[3] = plugin;
     text_columns(c, names, 4);
     text_row(c, values, 4);
@@ -6039,6 +6048,10 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
     for (k = 0; k < sizeof(word) - 1 && (isalpha((unsigned char)*p) || *p == '_'); p++)
         word[k++] = (char)toupper((unsigned char)*p);
     word[k] = '\0';
+    if (c->exported[0]) {
+        db_snapshot_unexport(s->db, c->exported);
+        c->exported[0] = '\0';
+    }
     if (!strncmp(word, "FAILOVER_", 9)) return failover_command(s, c, word, p);
     if (!strcmp(word, "IDENTIFY_SYSTEM")) {
         /* PostgreSQL's columns, and the history's ancestors (its
@@ -7459,6 +7472,7 @@ static void free_client(server_t *s, client_t *c)
     portal_t *p;
     engines_forget(c);
     shapes_free(c);
+    if (c->exported[0]) db_snapshot_unexport(s->db, c->exported);
     if (c->building) {
         db_index_build_cancel(s->db, c->build_table, c->build_index);
         c->building = 0;

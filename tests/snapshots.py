@@ -12,7 +12,9 @@ ages each see their own; a session freed with its snapshot open; a
 schema change waits for the snapshot's transaction; SERIALIZABLE runs
 beside the others, or keeps the database under serializable_isolation =
 exclusive; a reference to a parent removed since the
-snapshot fails with 40001. See snapshot_fk.py for unrelated writes.
+snapshot fails with 40001; an exported snapshot is imported by SET
+TRANSACTION SNAPSHOT, with PostgreSQL's errors, until it is released.
+See snapshot_fk.py for unrelated writes.
 
 Then random rounds: sessions under REPEATABLE READ or READ COMMITTED
 move amounts between accounts and count their commits. A REPEATABLE READ
@@ -24,6 +26,7 @@ back the same rows.
 
 Usage: snapshots.py LIBDSADB.so [rounds] [seed]
 """
+import ctypes
 import os
 import random
 import sys
@@ -195,6 +198,37 @@ def fixed(engine):
     r.fails(a, "INSERT INTO child VALUES (1, 2)", "40001")
     r.q(a, "ROLLBACK")
     check(r.q(b, "SELECT count(*) FROM child"), [(0,)], "no orphan")
+    # An exported snapshot: another session's transaction reads as of it
+    # after SET TRANSACTION SNAPSHOT, until it is released.
+    lib = engine.lib
+    db.use(None)
+    name = ctypes.create_string_buffer(48)
+    check(lib.db_snapshot_export(db.handle, name), 0, "db_snapshot_export")
+    exported = name.value.decode()
+    r.q(b, "INSERT INTO parent VALUES (3)")
+    r.q(a, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    r.q(a, "SET TRANSACTION SNAPSHOT '%s'" % exported)
+    check(r.q(a, "SELECT id FROM parent ORDER BY id"), [(1,)], "the rows as of the export")
+    check(r.q(c, "SELECT id FROM parent ORDER BY id"), [(1,), (3,)], "beside it, now")
+    r.q(a, "COMMIT")
+    r.q(a, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+    r.q(a, "SET TRANSACTION SNAPSHOT '%s'" % exported)
+    check(r.q(a, "SELECT count(*) FROM parent"), [(1,)], "SERIALIZABLE imports it too")
+    r.q(a, "ROLLBACK")
+    r.fails(a, "SET TRANSACTION SNAPSHOT '%s'" % exported, "25P01")
+    r.q(a, "BEGIN")
+    r.fails(a, "SET TRANSACTION SNAPSHOT '%s'" % exported, "0A000")
+    r.q(a, "ROLLBACK")
+    r.q(a, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    r.q(a, "SELECT 1")
+    r.fails(a, "SET TRANSACTION SNAPSHOT '%s'" % exported, "25001")
+    r.q(a, "ROLLBACK")
+    db.use(None)
+    lib.db_snapshot_unexport(db.handle, exported.encode())
+    for gone in (exported, "00000000-00000001-999", "not one"):
+        r.q(a, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        r.fails(a, "SET TRANSACTION SNAPSHOT '%s'" % gone, "22023")
+        r.q(a, "ROLLBACK")
     db.check()
     db.use(None)
     for s in (a, b, c):

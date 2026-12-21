@@ -4742,6 +4742,10 @@ db_status_t db_snapshot_take(db_t *db);
 void db_snapshot_leave(db_t *db);
 void db_snapshot_enter(db_t *db);
 void db_snapshot_end(db_t *db);
+/* Whether a name is an exported snapshot's (-1: no snapshot's form), and
+ * its serial (concurrency.c; db_snapshot_export). */
+int db_snapshot_exported(db_t *db, const char *name, unsigned long *serial);
+int db_snapshot_held(db_t *db);
 void db_snapshot_forget(db_t *db, db_session_t *owner);
 void db_snapshot_close(db_t *db);
 int db_snapshot_keep(db_t *db, unsigned long serial);
@@ -4793,6 +4797,9 @@ typedef struct db_paged_state {
      * counts and times db_compaction_stats reports. */
     void *background;
     int stream_renumbering;         /* db_set_stream_renumbering. */
+    /* SET TRANSACTION SNAPSHOT: one more than the serial the transaction's
+     * first query takes its snapshot at, 0 for none (concurrency.c). */
+    unsigned long snapshot_import;
     /* The live store's numbering of the tables' slots since the last
      * background compaction (each table's store_slots points into it). */
     struct db_slot_map *store_maps;

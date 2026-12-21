@@ -10106,7 +10106,8 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
     /* A write beside parked transactions runs in a transaction of its
      * own, so a conflict can undo it. */
-    implicit = (db->parked || db_prepared_count(db)) && !db->execute_depth && writes_rows(stmt) && begin_implicit(db);
+    implicit = (db->parked || db_prepared_count(db) || db_snapshot_held(db)) && !db->execute_depth &&
+               writes_rows(stmt) && begin_implicit(db);
     marks = ds_vec_size(&db->marks);
     advisory = db_advisory_serial(db);
     /* A serializable statement outside a transaction beside serializable

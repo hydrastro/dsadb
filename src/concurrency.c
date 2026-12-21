@@ -1153,7 +1153,13 @@ typedef struct history {
 typedef struct snapshot {
     db_session_t *owner;
     unsigned long serial;
+    unsigned long exported;         /* An exported snapshot's number, else 0. */
 } snapshot_t;
+
+/* The owner of exported snapshots (db_snapshot_export): no session. */
+static char exports_owner;
+#define EXPORTS ((db_session_t *)(void *)&exports_owner)
+static unsigned long export_count;
 
 static history_t *history_at(db_t *db, size_t i)
 {
@@ -1169,6 +1175,8 @@ static db_status_t history_ready(db_t *db)
     return DB_OK;
 }
 
+static void hide_history(db_t *db);
+
 db_status_t db_snapshot_take(db_t *db)
 {
     snapshot_t s;
@@ -1176,10 +1184,19 @@ db_status_t db_snapshot_take(db_t *db)
     (void)history_ready(db);
     s.owner = db->current_session;
     s.serial = db->commit_serial;
+    s.exported = 0;
+    /* SET TRANSACTION SNAPSHOT: an exported snapshot's serial instead. */
+    if (db->paged && db->paged->snapshot_import) {
+        s.serial = db->paged->snapshot_import - 1;
+        db->paged->snapshot_import = 0;
+    }
     if (ds_vec_push(&db->snapshots, &s) != DS_OK) return db_alloc_error(db);
     db->snapshot_on = 1;
     db->snapshot = s.serial;
     db->hidden = 0;
+    /* An imported snapshot is older than now: the commits since leave the
+     * tables before the first query reads them. */
+    if (s.serial < db->commit_serial && db->transaction && !db->doomed) hide_history(db);
     return DB_OK;
 }
 
@@ -1238,7 +1255,7 @@ static void doom_snapshots(db_t *db)
         snapshot_t *s;
         db_session_t *session;
         s = (snapshot_t *)ds_vec_at(&db->snapshots, i);
-        if (s->owner == db->current_session) continue;
+        if (s->owner == db->current_session || s->owner == EXPORTS) continue;
         session = s->owner ? s->owner : db->home_session;
         if (session) db_session_doom(db, session, DB_DOOM_SNAPSHOT);
     }
@@ -1348,6 +1365,88 @@ void db_snapshot_end(db_t *db)
     if (db->snapshot_on) snapshot_remove(db, db->current_session);
     db->snapshot_on = 0;
     db->snapshot = 0;
+    prune(db);
+}
+
+/* ---- exported snapshots (PostgreSQL's pg_export_snapshot, a slot's) ----
+ *
+ * A snapshot of now that no session holds: its history stays until it is
+ * released, and a REPEATABLE READ or SERIALIZABLE transaction that has
+ * read nothing takes it (SET TRANSACTION SNAPSHOT), reading as of then.
+ * Its name, as PostgreSQL's look: the serial's halves and its number. */
+db_status_t db_snapshot_export(db_t *db, char name[48])
+{
+    snapshot_t s;
+    if (history_ready(db) != DB_OK) return db_alloc_error(db);
+    s.owner = EXPORTS;
+    s.serial = db->commit_serial;
+    s.exported = ++export_count;
+    if (ds_vec_push(&db->snapshots, &s) != DS_OK) return db_alloc_error(db);
+    sprintf(name, "%08lX-%08lX-%lu", (s.serial >> 16) >> 16, s.serial & 0xFFFFFFFFUL, s.exported);
+    return DB_OK;
+}
+
+/* Whether a snapshot is exported: a write then commits as a transaction,
+ * its history kept, as beside a parked one (db.c). */
+int db_snapshot_held(db_t *db)
+{
+    size_t i;
+    if (!db->history_ready) return 0;
+    for (i = 0; i < ds_vec_size(&db->snapshots); i++)
+        if (((const snapshot_t *)ds_vec_at(&db->snapshots, i))->owner == EXPORTS) return 1;
+    return 0;
+}
+
+/* Its serial and number from a name; 0 when it is not one. */
+static int export_named(const char *name, unsigned long *serial, unsigned long *number)
+{
+    unsigned long high, low;
+    char *end;
+    size_t n;
+    n = name ? strlen(name) : 0;
+    if (n < 19 || name[8] != '-' || name[17] != '-' || strspn(name + 18, "0123456789") != n - 18 ||
+        strspn(name, "0123456789ABCDEFabcdef") != 8 || strspn(name + 9, "0123456789ABCDEFabcdef") != 8)
+        return 0;
+    high = strtoul(name, &end, 16);
+    if (end != name + 8) return 0;
+    low = strtoul(name + 9, &end, 16);
+    if (end != name + 17) return 0;
+    *number = strtoul(name + 18, &end, 10);
+    if (*end || !*number) return 0;
+    *serial = ((high << 16) << 16) | low;
+    return 1;
+}
+
+int db_snapshot_exported(db_t *db, const char *name, unsigned long *serial)
+{
+    unsigned long number, at;
+    size_t i;
+    if (!export_named(name, &at, &number)) return -1;
+    if (!db->history_ready) return 0;
+    for (i = 0; i < ds_vec_size(&db->snapshots); i++) {
+        const snapshot_t *s;
+        s = (const snapshot_t *)ds_vec_at(&db->snapshots, i);
+        if (s->owner == EXPORTS && s->exported == number && s->serial == at) {
+            *serial = at;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void db_snapshot_unexport(db_t *db, const char *name)
+{
+    unsigned long number, at;
+    size_t i, keep;
+    if (!db->history_ready || !export_named(name, &at, &number)) return;
+    for (i = keep = 0; i < ds_vec_size(&db->snapshots); i++) {
+        snapshot_t *s;
+        s = (snapshot_t *)ds_vec_at(&db->snapshots, i);
+        if (s->owner == EXPORTS && s->exported == number) continue;
+        if (keep != i) *(snapshot_t *)ds_vec_at(&db->snapshots, keep) = *s;
+        keep++;
+    }
+    ds_vec_resize(&db->snapshots, keep, NULL);
     prune(db);
 }
 

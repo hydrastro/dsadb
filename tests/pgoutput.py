@@ -828,8 +828,56 @@ def protocol(program, seed):
         check(len(history_files(store)) < many, True, ("confirmed files pruned", many, history_files(store)))
         compare(writer, replica, "after the big rows")
 
+        # CREATE_REPLICATION_SLOT exports its moment (unless told not to):
+        # another session reads as of it after SET TRANSACTION SNAPSHOT,
+        # until the replication connection's next command.
         conn = Connection(server.port)
-        for name in ("s1", "s2"):
+        rows, _, _ = conn.query("CREATE_REPLICATION_SLOT s3 LOGICAL pgoutput")
+        exported = rows[0][2]
+        check(exported is not None and len(exported) >= 19, True, ("a snapshot exported", exported))
+        before = writer.rows("a")
+        writer.run("INSERT INTO a (id, v) VALUES (7000001, 'after the export')")
+        reader = Connection(server.port, replication=False)
+        for sql, state in (("SET TRANSACTION SNAPSHOT '%s'" % exported, "25P01"),):
+            try:
+                reader.query(sql)
+                check("no error", state, sql)
+            except Failed as e:
+                check(e.sqlstate, state, sql)
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        reader.query("SET TRANSACTION SNAPSHOT '%s'" % exported)
+        rows, _, _ = reader.query("SELECT * FROM a")
+        check(sorted(rows), sorted(before), "the rows as of the slot's moment")
+        reader.query("COMMIT")
+        for setup, sql, state in (("BEGIN", "SET TRANSACTION SNAPSHOT '%s'" % exported, "0A000"),
+                                  ("BEGIN ISOLATION LEVEL REPEATABLE READ", "SET TRANSACTION SNAPSHOT 'x'", "22023")):
+            reader.query(setup)
+            try:
+                reader.query(sql)
+                check("no error", state, sql)
+            except Failed as e:
+                check(e.sqlstate, state, sql)
+            reader.query("ROLLBACK")
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        reader.query("SELECT 1")
+        try:
+            reader.query("SET TRANSACTION SNAPSHOT '%s'" % exported)
+            check("no error", "25001", "after a query")
+        except Failed as e:
+            check(e.sqlstate, "25001", "SET TRANSACTION SNAPSHOT after a query")
+        reader.query("ROLLBACK")
+        conn.query("IDENTIFY_SYSTEM")
+        reader.query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        try:
+            reader.query("SET TRANSACTION SNAPSHOT '%s'" % exported)
+            check("no error", "22023", "released at the next command")
+        except Failed as e:
+            check(e.sqlstate, "22023", "an export released at the slot connection's next command")
+        reader.query("ROLLBACK")
+        rows, _, _ = conn.query("CREATE_REPLICATION_SLOT s4 LOGICAL pgoutput NOEXPORT_SNAPSHOT")
+        check(rows[0][2], None, "NOEXPORT_SNAPSHOT: none")
+        reader.close()
+        for name in ("s1", "s2", "s3", "s4"):
             _, _, tag = conn.query("DROP_REPLICATION_SLOT %s" % name)
             check(tag, "DROP_REPLICATION_SLOT", name)
         conn.close()

@@ -256,6 +256,17 @@ next statement); history no snapshot needs is released in commit order,
 as the commits would have released it. VACUUM and CHECKPOINT refuse to
 run inside a snapshot that hides commits.
 
+A snapshot can be shared, as PostgreSQL exports one:
+`db_snapshot_export` names a snapshot of now, and a REPEATABLE READ or
+SERIALIZABLE transaction that has read nothing reads as of it after
+`SET TRANSACTION SNAPSHOT 'name'`, until `db_snapshot_unexport` releases
+it. The server exports a logical slot's moment at
+`CREATE_REPLICATION_SLOT` and releases it at that connection's next
+command, so a consumer's initial copy and its stream meet exactly. The
+import fails outside a transaction (25P01), under READ COMMITTED
+(0A000), after the transaction's first query (25001) and for a name no
+held snapshot has (22023), as PostgreSQL's does.
+
 `tests/snapshots.py` runs fixed cases (repeatable rows and sums, no
 phantoms, the first updater, a key taken at COMMIT, ROLLBACK, snapshots
 of different ages, a freed session, a schema change waiting, SERIALIZABLE
