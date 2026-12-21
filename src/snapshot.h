@@ -119,6 +119,8 @@ void db_paged_runs_close(db_t *db);
 /* Whether no paged table's tail holds a change a run does not (after a
  * flush: the private pages hold nothing). */
 int db_paged_tails_empty(db_t *db);
+/* Whether every paged table's tail is in memory (db_tail_on_pages). */
+int db_paged_tails_in_memory(db_t *db);
 void db_paged_state_free(db_t *db);
 db_status_t db_live_compact_online(db_t *db);
 db_status_t db_scan_compacted(db_t *db, ds_page_store_t *wal, db_isnap_t *index,

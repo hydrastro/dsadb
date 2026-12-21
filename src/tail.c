@@ -982,6 +982,15 @@ db_status_t db_tail_settle(db_tail_t *t, unsigned long limit)
     return status;
 }
 
+int db_tail_on_pages(const db_tail_t *t)
+{
+    size_t i;
+    if (t->level1) return 1;
+    for (i = 0; t->codes1 && i < t->code_sets; i++)
+        if (ds_page_store_count(&t->codes1[i].store)) return 1;
+    return 0;
+}
+
 void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out)
 {
     const void *k;

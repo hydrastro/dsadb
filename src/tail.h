@@ -83,6 +83,10 @@ db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsig
                                size_t *count, size_t *capacity);
 /* Adds the tail's counts to out. */
 void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out);
+/* Whether any of the tail is on its private pages (past paged_tail_rows,
+ * or its secondary keys past their share): a forked child, holding the
+ * tail's memory as the fork left it, cannot read those. */
+int db_tail_on_pages(const db_tail_t *t);
 
 /* Durable runs below level 1 (runs.c), added oldest first: lookups go
  * from the newest to the oldest. The tail holds each it is given. A run

@@ -19,8 +19,9 @@ memory, a map between; a paged writer replays the copied commits).
 - an archive following the store, resident or paged: its renumberings
   archived with it, base backups taken before recovered across them and
   to a serial between;
-- paged writers too: histories, compact_ratio and kills, readers opened
-  before, during and after, a checkpoint while the child reads.
+- paged writers too: histories (tails in memory, and on their pages,
+  which the start moves to a run), compact_ratio and kills, readers
+  opened before, during and after, a checkpoint while the child reads.
 
 Usage: python3 tests/background_compaction.py MODULE
 """
@@ -251,6 +252,11 @@ def background(db, delay=None, child=None):
         os.environ.pop("DSADB_TEST_BACKGROUND_CHILD", None)
 
 
+def flushes(db):
+    """The paged tails' flushes to runs so far."""
+    return (db.live_tail_stats or {}).get("flushes", 0)
+
+
 def histories(root, paged=False):
     for case in range(3):
         path = root / ("%shistory%d" % ("paged_" if paged else "", case))
@@ -259,9 +265,24 @@ def histories(root, paged=False):
         work = Workload(100 + case, paged=paged)
         with writer(path, paged) as db:
             for round_ in range(2):
+                if paged and case == 2 and round_ == 0:
+                    # Past paged_tail_rows (with no runs to take it) the tail
+                    # moves to its private pages, which the start moves to a
+                    # run first.
+                    db.execute("SET paged_runs = off")
+                    db.execute("SET paged_tail_rows = 4096")
+                    db.execute("UPDATE t SET a = a + 1 WHERE k < 15000")
+                    for k in model.t:
+                        if k < 15000:
+                            a, b, u = model.t[k]
+                            model.t[k] = (a + 1, b, u)
                 before = db.compaction_stats["finished"]
+                flushed = flushes(db)
                 background(db, delay=150 + 100 * case)
                 check(db.compaction_stats["running"] in (1, 2), True, "a compaction runs")
+                if paged:
+                    # Tails in memory are the child's as the fork left them.
+                    check(flushes(db) - flushed, 1 if case == 2 and round_ == 0 else 0, "the start's flush")
                 units = run_until_done(db, work, model)
                 stats = db.compaction_stats
                 check(stats["finished"], before + 1, "the compaction finished")

@@ -598,9 +598,10 @@ db_status_t db_background_start(db_t *db)
     status = db_write_times_purge(db);
     db->compacting = 0;
     if (status == DB_OK) status = db_sync(db);
-    /* A paged writer's changes go to a run first: the child reads runs,
-     * which do not change, and not the private pages, which do. */
-    if (status == DB_OK && db_live_paged_writer(db)) {
+    /* A paged writer's tails, in memory, are the child's as the fork left
+     * them; tails on their private pages, which the writer goes on
+     * changing, go to a run first (runs do not change). */
+    if (status == DB_OK && db_live_paged_writer(db) && !db_paged_tails_in_memory(db)) {
         status = db_paged_runs_flush(db, 1, 0);
         if (status == DB_OK && !db_paged_tails_empty(db))
             status = db_fail(db, DB_STATE, 0, "a paged writer's changes could not go to a run");

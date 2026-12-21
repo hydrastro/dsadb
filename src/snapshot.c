@@ -6576,6 +6576,20 @@ int db_paged_tails_empty(db_t *db)
     return 1;
 }
 
+int db_paged_tails_in_memory(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *value;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        if (table->disk && table->disk->tail && db_tail_on_pages(table->disk->tail->rows)) return 0;
+    }
+    return 1;
+}
+
 void db_paged_state_free(db_t *db)
 {
     release_runs(db);

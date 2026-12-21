@@ -177,10 +177,11 @@ compaction and the switch.
 
 A [paged writer](paged-writer.md#online-compaction) compacts so too once
 each table it writes has a live index and its runs are not held back (a
-schema change since the base holds them). Before the fork it moves its
-tails' changes to a [run](paged-writer.md#durable-runs): the child reads
-the data file and the runs, which do not change, and never the private
-pages the writer goes on changing. The child writes the next base and its
+schema change since the base holds them). Its tails in memory are the
+child's as the fork left them; tails that moved to their private pages,
+which the writer goes on changing, go to a
+[run](paged-writer.md#durable-runs) before the fork (runs do not change).
+The child writes the next base and its
 index (`dsadb.idx.N`) as an online compaction does, the slots numbered as
 above, and the writer holds its checkpoints back while it reads (a
 `CHECKPOINT` gives the compaction up). At the switch the writer opens the
@@ -211,9 +212,9 @@ update waiting 435 ms with `compaction_background` off. On, the writer took
 8 ms to fork and 1 ms to switch; the slowest update while it ran took 19 ms,
 and the copy carried 2,216 segments committed meanwhile. A paged writer of
 as many rows (`--paged`, the compaction started after 10 s): `VACUUM` kept
-an update waiting 1.93 s; `VACUUM (BACKGROUND)` took 125 ms to start, most
-of it moving the tails' changes to a run, and 80 ms to switch, replaying
-the 12,332 commits made meanwhile (about 6 µs each).
+an update waiting 1.93 s; `VACUUM (BACKGROUND)` took 8 ms to start and 81
+ms to switch, replaying the 13,631 commits made meanwhile (about 6 µs
+each).
 
 
 ## Stable identities
