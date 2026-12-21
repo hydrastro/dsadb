@@ -184,10 +184,17 @@ which the writer goes on changing, go to a
 The child writes the next base and its
 index (`dsadb.idx.N`) as an online compaction does, the slots numbered as
 above, and the writer holds its checkpoints back while it reads (a
-`CHECKPOINT` gives the compaction up). At the switch the writer opens the
-new index and replays the copied commits onto the new base, as an opening
-does: its tables take the image's numbering. Readers move to the new files
-as they do after an online compaction.
+`CHECKPOINT` gives the compaction up). Once the child is done, the writer
+opens the new index too and rebases copies of its tables on the image, as
+an opening would: their shadow. Each commit it copies, it also replays onto
+the copies, from the bytes it has just written, their bookmarks the new
+files' pages. At the switch the copies' pages and changes, and the new
+index, become the tables' own: the tables take the image's numbering
+without a replay. A copied segment the shadow cannot replay (none of the
+records a copy carries is one) gives the shadow up, and the switch replays
+the copied commits itself, as an opening does. `compaction_stats` reports
+what it replayed (`replayed`, 0 when the shadow had). Readers move to the
+new files as they do after an online compaction.
 
 Those that follow a store's changes follow its background compactions too.
 Past one, the change stream numbers the slots anew, and a record `R` at
@@ -212,9 +219,10 @@ update waiting 435 ms with `compaction_background` off. On, the writer took
 8 ms to fork and 1 ms to switch; the slowest update while it ran took 19 ms,
 and the copy carried 2,216 segments committed meanwhile. A paged writer of
 as many rows (`--paged`, the compaction started after 10 s): `VACUUM` kept
-an update waiting 1.93 s; `VACUUM (BACKGROUND)` took 8 ms to start and 81
-ms to switch, replaying the 13,631 commits made meanwhile (about 6 µs
-each).
+an update waiting 1.39 s; `VACUUM (BACKGROUND)` took 9 ms to start and 1.9
+ms to switch, after 15,950 commits made meanwhile, which the shadow had
+replayed as they were copied (the switch that replayed them itself took 81
+ms for 13,631). The slowest update while it ran took 45 ms, p99 0.36 ms.
 
 
 ## Stable identities

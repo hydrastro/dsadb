@@ -2431,9 +2431,9 @@ static PyObject *Connection_get_compaction_stats(Connection *c, void *closure)
     (void)closure;
     if (check_open(c) < 0) return NULL;
     if (!db_compaction_stats(c->db, &v)) Py_RETURN_NONE;
-    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:i,s:d,s:d,s:d,s:s}", "started", v.started, "finished", v.finished,
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:i,s:d,s:d,s:d,s:s,s:k}", "started", v.started, "finished", v.finished,
         "abandoned", v.abandoned, "segments", v.segments, "running", v.running, "start_ms", v.start_ms,
-        "last_ms", v.last_ms, "stall_ms", v.stall_ms, "abandoned_why", v.abandoned_why);
+        "last_ms", v.last_ms, "stall_ms", v.stall_ms, "abandoned_why", v.abandoned_why, "replayed", v.replayed);
 }
 
 static PyObject *Connection_get_paged_spill_stats(Connection *c, void *closure)

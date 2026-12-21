@@ -107,6 +107,9 @@ typedef struct snapshot_stream {
     /* Opening the store: the segment renumbered the slots (tag 19). */
     int renumbered;
 } snapshot_stream_t;
+/* A scan holds a stream (db_disk_scan_t): a reader's memory budget counts
+ * its size. A background compaction's shadow replays with the stream as it
+ * is, the shadow named by db->paged->replaying (shadow_of). */
 
 /* A replica's segment that renumbers the slots: one record, tag 19, its
  * length, then the record 'R' it applied (stream.c). */
@@ -1978,9 +1981,26 @@ typedef struct db_disk_scan {
     db_value_t *spare;
 } db_disk_scan_t;
 
+static struct db_paged_shadow *shadow_of(const db_t *db);
+
 static disk_location_t bookmark(snapshot_stream_t *stream)
 {
     disk_location_t loc;
+    if (stream->bytes_in && shadow_of(stream->db)) {
+        /* A copied segment the shadow replays from its bytes, its first one
+         * at page number, offset position (db_paged_shadow_segment): where
+         * write_bytes put this byte, each page's payload in turn. A reader
+         * that has just filled a page is still at its end. */
+        size_t at;
+        at = stream->position + stream->bytes_at;
+        loc.page = stream->number + (unsigned long)(at / PAYLOAD_BYTES);
+        loc.offset = at % PAYLOAD_BYTES;
+        if (!loc.offset && stream->bytes_at) {
+            loc.page--;
+            loc.offset = PAYLOAD_BYTES;
+        }
+        return loc;
+    }
     loc.page = stream->number;
     loc.offset = stream->position;
     return loc;
@@ -5001,18 +5021,20 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
     }
 }
 
+static db_table_t **stream_table(snapshot_stream_t *s, const char *name);
+
 /* The table a writer has, its rows now the image's: found through the new
  * index, with no tail and no edits (db_paged_rebase). */
 static void rebase_table(snapshot_stream_t *s, const char *name, int width, unsigned long rows,
                          snapshot_ids_t ids)
 {
     db_table_t **found, *table;
-    const char *key;
-    key = name;
-    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    found = stream_table(s, name);
     /* 2: a background compaction's image, of the table as it was; the
-     * commits since follow it, their IDs after its last one. */
-    if (!found || (*found)->temporary || !(*found)->disk || (*found)->view_text || (*found)->sequence ||
+     * commits since follow it, their IDs after its last one. A shadow's
+     * copy has no pages yet. */
+    if (!found || (*found)->temporary || (!(*found)->disk && !shadow_of(s->db)) || (*found)->view_text ||
+        (*found)->sequence ||
         (int)ds_vec_size(&(*found)->columns) != width ||
         (s->rebasing == 2 ? ids.maximum > (*found)->last_id : ids.maximum != (*found)->last_id)) {
         corrupt(s);
@@ -6102,14 +6124,12 @@ db_status_t db_paged_rebase(db_t *db)
 static void read_insert(snapshot_stream_t *s)
 {
     char name[64];
-    const char *key;
     db_table_t **found;
     unsigned long first, count;
     read_name(s, name);
     first = read_u32(s); count = read_u32(s);
     if (s->status != DB_OK) return;
-    key = name;
-    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    found = stream_table(s, name);
     if (found == NULL || !count || ((*found)->disk && first != (*found)->disk->slots)) {
         corrupt(s); return;
     }
@@ -6213,12 +6233,10 @@ static void read_edits(snapshot_stream_t *s, db_kind_t kind)
     unsigned long count, pos;
     db_table_t **found;
     char name[64];
-    const char *key;
     memset(&change, 0, sizeof(change));
     read_name(s, name); count = read_u32(s);
     if (s->status != DB_OK) return;
-    key = name;
-    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    found = stream_table(s, name);
     if (!count || !found) { corrupt(s); return; }
     s->db->logged_changes += count;
     (*found)->write_serial++;
@@ -7453,6 +7471,7 @@ struct db_translation {
     ds_vec_t bytes, slots;              /* A segment as read; its slots. */
     unsigned long segments, changes;
     int stuck;                          /* A record that cannot be renumbered. */
+    struct db_paged_shadow *shadow;     /* Replays each segment written (or NULL). */
 };
 
 static void segment_slot(snapshot_stream_t *in, ds_vec_t *slots, db_table_t *table, int first, int *stuck)
@@ -7641,9 +7660,9 @@ static db_status_t translation_written(db_translation_t *t, snapshot_stream_t *w
  * written as it was. A slot keeps its four bytes, so nothing moves. */
 static void translate_segment(db_translation_t *t, snapshot_stream_t *in, snapshot_stream_t *w)
 {
-    unsigned long slot, renumbered;
+    unsigned long slot, renumbered, page;
     const db_slot_map_t *to;
-    size_t i;
+    size_t i, offset;
     ds_vec_clear(&t->bytes);
     ds_vec_clear(&t->slots);
     in->read_tee = &t->bytes;
@@ -7663,7 +7682,12 @@ static void translate_segment(db_translation_t *t, snapshot_stream_t *in, snapsh
         }
         put32(p, renumbered);
     }
+    page = w->page ? w->number : w->pages_seen;
+    offset = w->page ? w->position : 0;
     write_bytes(w, ds_vec_data(&t->bytes), ds_vec_size(&t->bytes));
+    if (w->status == DB_OK && t->shadow)
+        db_paged_shadow_segment(t->shadow, (const unsigned char *)ds_vec_data(&t->bytes), ds_vec_size(&t->bytes),
+                                page, offset);
     /* The next segment may begin inside this page. */
     if (w->page) w->version = 2;
     t->segments++;
@@ -7726,14 +7750,481 @@ db_status_t db_translation_step(db_translation_t *t, double deadline, int *done)
 db_status_t db_translation_mark(db_translation_t *t, unsigned long serial)
 {
     snapshot_stream_t w;
+    unsigned char marker[13];
+    unsigned long page;
+    size_t offset;
     if (t->stuck) return db_fail(t->db, DB_STATE, 0, "a background compaction's copy failed");
     translation_writer(t, &w);
-    write_u32(&w, 1);
-    write_byte(&w, 16);
-    write_u32(&w, (size_t)((serial >> 16) >> 16));
-    write_u32(&w, (size_t)(serial & 0xFFFFFFFFUL));
+    put32(marker, 1);
+    marker[4] = 16;
+    put32(marker + 5, (serial >> 16) >> 16);
+    put32(marker + 9, serial & 0xFFFFFFFFUL);
+    page = w.page ? w.number : w.pages_seen;
+    offset = w.page ? w.position : 0;
+    write_bytes(&w, marker, sizeof(marker));
+    if (w.status == DB_OK && t->shadow) db_paged_shadow_segment(t->shadow, marker, sizeof(marker), page, offset);
     if (w.page) w.version = 2;
     return translation_written(t, &w);
+}
+
+/* ---- a paged writer's background compaction, replayed as it is copied ----
+ *
+ * The switch replays every commit copied after the image onto the image
+ * (db_paged_rebase_replay) while the writer waits: a cold index page and a
+ * tail entry for each changed slot. The shadow replays each copied segment
+ * as the copy writes it, from its bytes, onto copies of the writer's
+ * tables: rebased on the image as the switch would rebase them, reading the
+ * next generation's index, their bookmarks the next generation's pages.
+ * The copies share all but their pages with the tables (the copy ends at a
+ * schema change), and only the replay's own fields are theirs: pages, last
+ * ID, holes. At the switch they change hands with the index. A segment the
+ * shadow cannot replay as the switch would gives it up, and the switch
+ * replays as before. */
+
+typedef struct shadow_table {
+    db_table_t *table, *copy;
+    unsigned long serial;               /* The table's write_serial at the copy. */
+} shadow_table_t;
+
+struct db_paged_shadow {
+    db_t *db;
+    db_isnap_t *index;                  /* The next generation's. */
+    ds_vec_t tables;                    /* shadow_table_t */
+    ds_rh_map_t names;                  /* A copy's name -> the copy. */
+    ds_vec_t markers;                   /* Prepared commits' markers: high, low. */
+    unsigned long logged, serial, segments;
+    int names_ready, serial_set, unrunnable, failed, installed;
+};
+
+static struct db_paged_shadow *shadow_of(const db_t *db)
+{
+    return db->paged ? db->paged->replaying : NULL;
+}
+
+/* A record's table: the shadow's copy while it replays. */
+static db_table_t **stream_table(snapshot_stream_t *s, const char *name)
+{
+    db_paged_shadow_t *x;
+    const char *key;
+    key = name;
+    x = shadow_of(s->db);
+    if (x) return (db_table_t **)ds_rh_map_get(&x->names, &key);
+    return (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+}
+
+int db_paged_shadow_checking(void)
+{
+    const char *on;
+    on = getenv("DSADB_TEST_SHADOW_CHECK");
+    return on && *on && strcmp(on, "0");
+}
+
+void db_paged_shadow_free(db_paged_shadow_t *x)
+{
+    size_t k;
+    if (!x) return;
+    for (k = 0; k < ds_vec_size(&x->tables); k++) {
+        shadow_table_t *t;
+        t = (shadow_table_t *)ds_vec_at(&x->tables, k);
+        db_disk_drop(x->db, t->copy);
+        db_free(x->db, t->copy);
+    }
+    ds_vec_destroy(&x->tables);
+    ds_vec_destroy(&x->markers);
+    if (x->names_ready) ds_rh_map_destroy(&x->names);
+    db_live_index_view_close(x->index);
+    db_free(x->db, x);
+}
+
+/* The image (the next generation's first segment), read as the switch's
+ * replay reads it, onto the copies; with live_index the shadow's, as the
+ * switch's replay has the new one. */
+static db_status_t shadow_image(db_paged_shadow_t *x, ds_page_store_t *data)
+{
+    snapshot_stream_t s;
+    db_t *db;
+    db_isnap_t *index;
+    unsigned long records;
+    size_t k;
+    ds_status_t rc;
+    int tag;
+    db = x->db;
+    if (!db_paged_state_of(db)) return db_alloc_error(db);
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.index = x->index; s.rebasing = 2;
+    rc = ds_pager_init(&s.pager, data, 2, NULL, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    index = db->live_index;
+    db->live_index = x->index;
+    db->paged->replaying = x;
+    records = read_u32(&s);
+    if (!records) corrupt(&s);
+    while (records != 0 && s.status == DB_OK) {
+        tag = read_byte(&s);
+        if (tag == 16) {
+            unsigned long high, low;
+            high = read_u32(&s);
+            low = read_u32(&s);
+            s.serial_set = 1;
+            s.serial_value = ((high << 16) << 16) | low;
+        } else if (tag == 1) read_table(&s, NULL);
+        else corrupt(&s);
+        records--;
+    }
+    if (s.status == DB_OK && !s.serial_set) corrupt(&s);
+    if (s.status == DB_OK) s.status = db_live_index_base(db, s.serial_value, s.entries, s.pages_seen, s.position);
+    finish_page(&s, 0);
+    ds_pager_discard(&s.pager);
+    db->paged->replaying = NULL;
+    db->live_index = index;
+    for (k = 0; s.status == DB_OK && k < ds_vec_size(&x->tables); k++)
+        if (!((shadow_table_t *)ds_vec_at(&x->tables, k))->copy->disk) corrupt(&s);
+    return s.status;
+}
+
+db_status_t db_paged_shadow_begin(db_t *db, db_live_next_t *next, const char *instance, db_paged_shadow_t **out)
+{
+    db_paged_shadow_t *x;
+    ds_rh_map_config_t map;
+    size_t cursor;
+    const void *key;
+    void *value;
+    db_status_t status;
+    *out = NULL;
+    /* Its copies of the tails take memory beside the writer's own. */
+    if (db_memory_room(db) < db->config.memory_limit / 2)
+        return db_fail(db, DB_LIMIT, 0, "no memory for the background compaction's shadow");
+    x = (db_paged_shadow_t *)db_calloc(db, 1, sizeof(*x));
+    if (!x) return db_alloc_error(db);
+    x->db = db;
+    ds_vec_init(&x->tables, sizeof(shadow_table_t), &db->context);
+    ds_vec_init(&x->markers, 2 * sizeof(unsigned long), &db->context);
+    ds_rh_map_config_init(&map);
+    map.key_size = sizeof(char *); map.value_size = sizeof(db_table_t *);
+    map.hash = ds_rh_map_hash_cstr; map.equal = ds_rh_map_equal_cstr;
+    map.context = &db->context;
+    status = ds_rh_map_init(&x->names, &map, 16) == DS_OK ? DB_OK : db_alloc_error(db);
+    x->names_ready = status == DB_OK;
+    if (status == DB_OK) {
+        status = db_live_index_view(db, next->generation, &next->data, instance, &x->index);
+        if (status == DB_DONE) status = db_fail(db, DB_STATE, 0, "the next generation's index did not open");
+    }
+    /* A copy of each table the image has (background.c's mapped tables),
+     * without its pages. */
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        shadow_table_t t;
+        t.table = *(db_table_t **)value;
+        if (t.table->temporary || t.table->view_text || t.table->sequence) continue;
+        if (!t.table->disk) {
+            status = db_fail(db, DB_STATE, 0, "a paged writer's table without pages");
+            break;
+        }
+        t.copy = (db_table_t *)db_alloc(db, sizeof(*t.copy));
+        if (!t.copy) { status = db_alloc_error(db); break; }
+        *t.copy = *t.table;
+        t.copy->disk = NULL;
+        t.serial = t.table->write_serial;
+        if (ds_vec_push(&x->tables, &t) != DS_OK) {
+            db_free(db, t.copy);
+            status = db_alloc_error(db);
+            break;
+        }
+        if (ds_rh_map_put(&x->names, &t.copy->name, &t.copy) != DS_OK) status = db_alloc_error(db);
+    }
+    if (status == DB_OK) status = shadow_image(x, &next->data);
+    if (status != DB_OK) {
+        db_paged_shadow_free(x);
+        return status;
+    }
+    *out = x;
+    return DB_OK;
+}
+
+/* A sequence's state (tag 12): the writer has it already. */
+static void skip_sequence_record(snapshot_stream_t *s)
+{
+    char name[64];
+    db_column_t big;
+    int i;
+    read_name(s, name);
+    (void)read_byte(s);
+    (void)read_byte(s);
+    (void)read_byte(s);
+    memset(&big, 0, sizeof(big));
+    big.type = DB_BIGINT;
+    big.not_null = 1;
+    for (i = 0; i < 5 && s->status == DB_OK; i++) skip_cell(s, &big);
+}
+
+/* Given up: its pages and its index go now; the switch replays. */
+static void shadow_release(db_paged_shadow_t *x)
+{
+    size_t k;
+    x->failed = 1;
+    for (k = 0; k < ds_vec_size(&x->tables); k++)
+        db_disk_drop(x->db, ((shadow_table_t *)ds_vec_at(&x->tables, k))->copy);
+    db_live_index_view_close(x->index);
+    x->index = NULL;
+}
+
+void db_paged_shadow_segment(db_paged_shadow_t *x, const unsigned char *bytes, size_t size, unsigned long page,
+                             size_t offset)
+{
+    snapshot_stream_t s;
+    db_t *db;
+    db_isnap_t *index;
+    db_error_t saved;
+    db_status_t allocation;
+    unsigned long records, logged, pair[2];
+    int tag;
+    if (!x || x->failed) return;
+    db = x->db;
+    /* The writer's own memory first: past three quarters of the budget
+     * in use, the shadow goes (the switch's replay drops the old tails
+     * before it makes the new). */
+    if (!db->paged || db_memory_room(db) < db->config.memory_limit / 4) {
+        shadow_release(x);
+        return;
+    }
+    /* From its bytes, which begin at this page and offset (bookmark). */
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.bytes_in = bytes; s.bytes_size = size;
+    s.number = page; s.position = offset;
+    saved = db->error;
+    allocation = db->allocation_error;
+    /* As the switch's replay has them: the new index, the changes counted
+     * afresh (db_paged_rebase_replay). */
+    index = db->live_index;
+    logged = db->logged_changes;
+    db->live_index = x->index;
+    db->logged_changes = 0;
+    db->paged->replaying = x;
+    records = read_u32(&s);
+    if (!records) corrupt(&s);
+    while (records != 0 && s.status == DB_OK) {
+        tag = read_byte(&s);
+        if (s.status != DB_OK) break;
+        if (tag != 2 && tag != 3 && tag != 4 && tag != 16) s.unrunnable = 1;
+        if (tag == 2) read_insert(&s);
+        else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
+        else if (tag == 12) skip_sequence_record(&s);
+        else if (tag == 16 || tag == 17) {
+            pair[0] = read_u32(&s);
+            pair[1] = read_u32(&s);
+            if (s.status != DB_OK) break;
+            if (tag == 16) {
+                x->serial = ((pair[0] << 16) << 16) | pair[1];
+                x->serial_set = 1;
+            } else if (ds_vec_push(&x->markers, pair) != DS_OK) s.status = db_alloc_error(db);
+        } else if (tag == 18) {
+            unsigned long length;
+            length = read_u32(&s);
+            read_bytes(&s, NULL, length);
+        } else corrupt(&s);
+        records--;
+    }
+    if (s.status == DB_OK && s.bytes_at != size) corrupt(&s);
+    if (s.status == DB_OK) db_live_index_segment(db);
+    db->paged->replaying = NULL;
+    x->logged += db->logged_changes;
+    db->logged_changes = logged;
+    db->live_index = index;
+    if (s.unrunnable) x->unrunnable = 1;
+    if (s.status == DB_OK) x->segments++;
+    else {
+        /* Given up: the switch replays. The copy goes on as it was. */
+        shadow_release(x);
+        db->error = saved;
+        db->allocation_error = allocation;
+    }
+}
+
+db_status_t db_paged_shadow_install(db_paged_shadow_t *x)
+{
+    db_t *db;
+    size_t k;
+    shadow_table_t *t;
+    unsigned long *pair;
+    if (!x || x->failed || !x->serial_set || !x->index) return DB_DONE;
+    db = x->db;
+    /* A commit the shadow did not see would leave a last ID behind. */
+    for (k = 0; k < ds_vec_size(&x->tables); k++) {
+        t = (shadow_table_t *)ds_vec_at(&x->tables, k);
+        if (!t->copy->disk || t->copy->last_id != t->table->last_id) return DB_DONE;
+    }
+    for (k = 0; k < ds_vec_size(&x->tables); k++) {
+        t = (shadow_table_t *)ds_vec_at(&x->tables, k);
+        db_disk_drop(db, t->table);
+        t->table->disk = t->copy->disk;
+        t->copy->disk = NULL;
+        t->table->holes = t->copy->holes;
+        t->table->write_serial += t->copy->write_serial - t->serial;
+    }
+    db->live_index = x->index;
+    x->index = NULL;
+    db->logged_changes = x->logged;
+    db->stream_serial = x->serial;
+    if (x->unrunnable && db_paged_state_of(db)) db->paged->runs_blocked = 1;
+    for (k = 0; k < ds_vec_size(&x->markers); k++) {
+        pair = (unsigned long *)ds_vec_at(&x->markers, k);
+        (void)db_prepared_marker(db, pair[0], pair[1]);
+    }
+    /* The marker's place in the slots' history, as the replay heals it:
+     * a compaction's image, its count and tag read before the tag ended
+     * the copy of its bytes. */
+    if (db_retention_wants(db, x->serial)) db_retention_heal(db, 'P', x->serial, NULL, 5);
+    x->installed = 1;
+    return DB_OK;
+}
+
+int db_paged_shadow_installed(const db_paged_shadow_t *x)
+{
+    return x && x->installed;
+}
+
+void db_translation_shadow(db_translation_t *t, db_paged_shadow_t *x)
+{
+    if (t) t->shadow = x;
+}
+
+/* ---- the shadow against the replay (DSADB_TEST_SHADOW_CHECK) ---- */
+
+static void shadow_differs(const char *table, const char *what, unsigned long slot)
+{
+    fprintf(stderr, "dsadb: the background compaction's shadow differs from the replay: table %s, %s (%lu)\n",
+            table, what, slot);
+    abort();
+}
+
+static int value_differs(const db_value_t *a, const db_value_t *b)
+{
+    if (a->type != b->type) return 1;
+    if (a->type == DB_NULL) return 0;
+    return db_compare_values(a, b) != 0;
+}
+
+static int range_differs(const disk_range_t *a, const disk_range_t *b)
+{
+    return a->start.page != b->start.page || a->start.offset != b->start.offset ||
+           a->ids.previous != b->ids.previous || a->ids.maximum != b->ids.maximum ||
+           a->ids.explicit_ids != b->ids.explicit_ids || a->live_count != b->live_count ||
+           a->count != b->count || a->first_slot != b->first_slot || a->first_id != b->first_id ||
+           a->last_id != b->last_id || a->estimate != b->estimate || value_differs(&a->key_min, &b->key_min) ||
+           value_differs(&a->key_max, &b->key_max);
+}
+
+static int compare_words(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = *(const unsigned long *)a;
+    y = *(const unsigned long *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The slots of a set's codes, every key (a superset may repeat one):
+ * sorted, each once. */
+static size_t code_set(db_tail_t *t, size_t set, unsigned long **slots, size_t *capacity)
+{
+    size_t count, i, n;
+    count = 0;
+    if (db_tail_code_slots(t, set, 0, ~0UL, slots, &count, capacity) != DB_OK) return (size_t)-1;
+    if (!count) return 0;
+    qsort(*slots, count, sizeof(**slots), compare_words);
+    for (i = n = 1; i < count; i++)
+        if ((*slots)[i] != (*slots)[n - 1]) (*slots)[n++] = (*slots)[i];
+    return n;
+}
+
+static void compare_tails(db_t *db, const db_table_t *table, db_disk_table_t *a, db_disk_table_t *b)
+{
+    live_version_t x, y;
+    unsigned long slot, owner_a, owner_b, *sa, *sb;
+    size_t i, na, nb, ca, cb;
+    db_status_t fa, fb;
+    if (!a->tail != !b->tail) shadow_differs(table->name, "a tail", 0);
+    if (!a->tail) return;
+    if (db_tail_count(a->tail->rows) != db_tail_count(b->tail->rows))
+        shadow_differs(table->name, "the tail's slots", db_tail_count(a->tail->rows));
+    if (db_tail_edited(a->tail->rows) != db_tail_edited(b->tail->rows))
+        shadow_differs(table->name, "the tail's edits", db_tail_edited(a->tail->rows));
+    if (ds_rh_map_size(&a->tail->blocks) != ds_rh_map_size(&b->tail->blocks))
+        shadow_differs(table->name, "the changed blocks", (unsigned long)ds_rh_map_size(&a->tail->blocks));
+    for (slot = 0; slot < a->slots; slot++) {
+        const disk_range_t *ra, *rb;
+        unsigned long block;
+        fa = db_tail_find(a->tail->rows, slot, &x);
+        fb = db_tail_find(b->tail->rows, slot, &y);
+        if (fa != fb) shadow_differs(table->name, "a slot's version", slot);
+        if (fa == DB_ROW && (x.page != y.page || x.offset != y.offset || x.id != y.id || x.key != y.key ||
+                             x.edited != y.edited))
+            shadow_differs(table->name, "a slot's version", slot);
+        if (fa == DB_ROW && table->primary != DB_NONE && x.page != (live_u32_t)U32_MAX_VALUE) {
+            fa = db_tail_owner(a->tail->rows, x.key, &owner_a);
+            fb = db_tail_owner(b->tail->rows, y.key, &owner_b);
+            if (fa != fb || (fa == DB_ROW && owner_a != owner_b)) shadow_differs(table->name, "a key's owner", slot);
+        }
+        block = slot / DISK_RANGE_ROWS;
+        if (slot % DISK_RANGE_ROWS || slot >= a->base_slots) continue;
+        ra = (const disk_range_t *)ds_rh_map_get(&a->tail->blocks, &block);
+        rb = (const disk_range_t *)ds_rh_map_get(&b->tail->blocks, &block);
+        if (!ra != !rb || (ra && range_differs(ra, rb))) shadow_differs(table->name, "a changed block", block);
+    }
+    if (db_tail_coded(a->tail->rows) != db_tail_coded(b->tail->rows) ||
+        db_tail_code_set_count(a->tail->rows) != db_tail_code_set_count(b->tail->rows))
+        shadow_differs(table->name, "the codes", 0);
+    sa = sb = NULL;
+    ca = cb = 0;
+    for (i = 0; db_tail_coded(a->tail->rows) && i < db_tail_code_set_count(a->tail->rows); i++) {
+        na = code_set(a->tail->rows, i, &sa, &ca);
+        nb = code_set(b->tail->rows, i, &sb, &cb);
+        if (na != nb || (na && na != (size_t)-1 && memcmp(sa, sb, na * sizeof(*sa))))
+            shadow_differs(table->name, "a set's codes", (unsigned long)i);
+    }
+    db_free(db, sa);
+    db_free(db, sb);
+}
+
+void db_paged_shadow_compare(db_paged_shadow_t *x)
+{
+    db_t *db;
+    size_t k, i;
+    db_live_index_stats_t replayed, shadowed;
+    db_isnap_t *index;
+    if (!x || x->failed || !x->serial_set) return;
+    db = x->db;
+    for (k = 0; k < ds_vec_size(&x->tables); k++) {
+        shadow_table_t *t;
+        db_disk_table_t *a, *b;
+        t = (shadow_table_t *)ds_vec_at(&x->tables, k);
+        a = t->table->disk;
+        b = t->copy->disk;
+        if (!a || !b) shadow_differs(t->table->name, "pages", 0);
+        if (t->table->last_id != t->copy->last_id) shadow_differs(t->table->name, "the last ID", t->copy->last_id);
+        if (t->table->holes != t->copy->holes) shadow_differs(t->table->name, "the holes", t->copy->holes);
+        if (a->slots != b->slots || a->base_slots != b->base_slots || a->base_last != b->base_last ||
+            a->explicit_ids != b->explicit_ids || a->start != b->start || a->end != b->end || a->space != b->space ||
+            a->key64 != b->key64 || a->key_groups != b->key_groups || a->ordered_keys != b->ordered_keys ||
+            a->estimate != b->estimate || memcmp(a->meta, b->meta, sizeof(a->meta)) ||
+            a->secondary.count != b->secondary.count)
+            shadow_differs(t->table->name, "the pages' directory", b->slots);
+        if (ds_vec_size(&a->ranges) != ds_vec_size(&b->ranges))
+            shadow_differs(t->table->name, "the ranges", (unsigned long)ds_vec_size(&b->ranges));
+        for (i = 0; i < ds_vec_size(&a->ranges); i++)
+            if (range_differs((const disk_range_t *)ds_vec_at(&a->ranges, i),
+                              (const disk_range_t *)ds_vec_at(&b->ranges, i)))
+                shadow_differs(t->table->name, "a range", (unsigned long)i);
+        compare_tails(db, t->table, a, b);
+    }
+    if (db->logged_changes != x->logged) shadow_differs("-", "the changes logged", x->logged);
+    if (db->stream_serial != x->serial) shadow_differs("-", "the serial", x->serial);
+    if (x->unrunnable != (db->paged && db->paged->runs_blocked)) shadow_differs("-", "runs blocked", 0);
+    (void)db_live_index_stats(db, &replayed);
+    index = db->live_index;
+    db->live_index = x->index;
+    (void)db_live_index_stats(db, &shadowed);
+    db->live_index = index;
+    if (memcmp(&replayed, &shadowed, sizeof(replayed))) shadow_differs("-", "the index's counts", 0);
 }
 
 #include "paged_writer.inc"

@@ -3,7 +3,8 @@ image of the store as the fork left it into the next generation of files
 while the writer goes on committing; then the writer copies the commits
 made since, their slots renumbered, a slice after each commit, and
 publishes the generation (a resident store's rows keep their slots in
-memory, a map between; a paged writer replays the copied commits).
+memory, a map between; a paged writer's shadow replays the copied commits
+as they are copied, onto copies of its tables, so the switch does not).
 
 - random histories of inserts, updates (keys too), deletes, multi-row
   statements, rows longer than a page, identity columns, a table without
@@ -21,7 +22,10 @@ memory, a map between; a paged writer replays the copied commits).
   to a serial between;
 - paged writers too: histories (tails in memory, and on their pages,
   which the start moves to a run), compact_ratio and kills, readers
-  opened before, during and after, a checkpoint while the child reads.
+  opened before, during and after, a checkpoint while the child reads;
+  their switches replay nothing (the shadow did), and in one history
+  (DSADB_TEST_SHADOW_CHECK) the switch replays too and the shadow must
+  equal what it made, pages, tails, keys and codes (a difference aborts).
 
 Usage: python3 tests/background_compaction.py MODULE
 """
@@ -278,16 +282,25 @@ def histories(root, paged=False):
                             model.t[k] = (a + 1, b, u)
                 before = db.compaction_stats["finished"]
                 flushed = flushes(db)
+                checking = paged and case == 1
+                if checking:
+                    os.environ["DSADB_TEST_SHADOW_CHECK"] = "1"
                 background(db, delay=150 + 100 * case)
                 check(db.compaction_stats["running"] in (1, 2), True, "a compaction runs")
                 if paged:
                     # Tails in memory are the child's as the fork left them.
                     check(flushes(db) - flushed, 1 if case == 2 and round_ == 0 else 0, "the start's flush")
-                units = run_until_done(db, work, model)
+                try:
+                    units = run_until_done(db, work, model)
+                finally:
+                    os.environ.pop("DSADB_TEST_SHADOW_CHECK", None)
                 stats = db.compaction_stats
                 check(stats["finished"], before + 1, "the compaction finished")
                 check(stats["abandoned"], 0, "nothing given up")
                 check(stats["segments"] > 0, True, "commits copied after the image")
+                if paged:
+                    check(stats["replayed"], stats["segments"] + 1 if checking else 0,
+                          "the switch replayed only what the shadow did not")
                 check(units > 0, True, "the writer went on")
                 check(state(db), model.state(), "the rows after the switch")
                 check(generation(path), round_ + 1, "the next generation published")

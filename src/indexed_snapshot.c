@@ -660,7 +660,9 @@ static db_status_t live_file(db_t *db, int fd, int writing, db_isnap_t **out)
 /* The index is optional. Reject a stale instance, a short copy or a
  * damaged manifest before reading any schema through it. Once adopted,
  * an error reading an individual tree page is an ordinary query error. */
-void db_live_index_open(db_t *db)
+/* The index in fd as a view, for its pages in data (their instance):
+ * NULL when it is not theirs, or not one at all. fd is taken. */
+static db_isnap_t *index_view(db_t *db, int fd, ds_page_store_t *data, const char *instance)
 {
     unsigned char header[DB_PAGE_BYTES];
     struct stat info;
@@ -669,18 +671,13 @@ void db_live_index_open(db_t *db)
     db_status_t allocation;
     unsigned long pages, count;
     size_t page;
-    int fd;
-    if (sizeof(unsigned long) < 8) return;
-    /* The generation's own, opened with its pages (live.c). */
-    fd = db_live_index_descriptor(db);
-    if (fd < 0) return;
     page = db_store_keys(db) ? DB_CIPHER_PAGE : DB_PAGE_BYTES;
     /* No link (0) is a generation an online compaction has just replaced:
      * opened with its pages, it is still theirs. */
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink > 1 ||
         info.st_size < 3 * (off_t)page || info.st_size % (off_t)page) {
         (void)close(fd);
-        return;
+        return NULL;
     }
     x = NULL;
     saved = db->error;
@@ -688,11 +685,10 @@ void db_live_index_open(db_t *db)
     if (live_file(db, fd, 0, &x) != DB_OK) goto ignore;
     if (ds_page_store_read(&x->file, 0, header) != DS_OK || memcmp(header, "DSLI", 4) ||
         !checked(header) || !supported_version(header) ||
-        get_word(header + 8) != DB_PAGE_BYTES || !*db_store_instance(db) ||
-        memcmp(header + 44, db->instance, 16)) goto ignore;
+        get_word(header + 8) != DB_PAGE_BYTES || !*instance || memcmp(header + 44, instance, 16)) goto ignore;
     read_version(x, header);
     pages = get_word(header + 12);
-    count = ds_page_store_count(db->read_store);
+    count = ds_page_store_count(data);
     x->index_pages = get_word(header + 16);
     x->last_used = get_word(header + 32);
     if (!pages || pages > count || !x->last_used || x->last_used > DB_PAGE_BYTES - 20 ||
@@ -706,12 +702,43 @@ void db_live_index_open(db_t *db)
     x->stats.height = x->tree.height;
     x->live.base_pages = pages;
     x->live.base_serial = (get_word(header + 40) * 65536UL * 65536UL) + get_word(header + 36);
-    db->live_index = x;
-    return;
+    return x;
 ignore:
     if (x) close_view(x);
     db->error = saved;
     db->allocation_error = allocation;
+    return NULL;
+}
+
+void db_live_index_open(db_t *db)
+{
+    int fd;
+    if (sizeof(unsigned long) < 8) return;
+    /* The generation's own, opened with its pages (live.c). */
+    fd = db_live_index_descriptor(db);
+    if (fd < 0) return;
+    if (!*db_store_instance(db)) {
+        (void)close(fd);
+        return;
+    }
+    db->live_index = index_view(db, fd, db->read_store, db->instance);
+}
+
+db_status_t db_live_index_view(db_t *db, unsigned long generation, ds_page_store_t *data, const char *instance,
+                               db_isnap_t **out)
+{
+    int fd;
+    *out = NULL;
+    if (sizeof(unsigned long) < 8) return DB_DONE;
+    fd = db_live_generation_index(db, generation);
+    if (fd < 0) return DB_DONE;
+    *out = index_view(db, fd, data, instance);
+    return *out ? DB_OK : DB_DONE;
+}
+
+void db_live_index_view_close(db_isnap_t *x)
+{
+    if (x) close_view(x);
 }
 
 /* The index's header, for the store's pages (from: another generation's,
@@ -899,22 +926,34 @@ db_status_t db_live_background_paged_image(db_t *db, db_live_next_t *next, char 
 }
 
 /* The switch of a paged writer's background compaction: the generation
- * published, its index opened, the tables rebased on its image and the
- * commits copied after it replayed. Past the publication a failure
- * leaves the handle to be reopened. */
-db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance)
+ * published, then the tables its shadow replayed the copied commits onto
+ * handed over with its index; without one (or one that cannot be), its
+ * index opened, the tables rebased on its image and the commits copied
+ * after it replayed now. Past the publication a failure leaves the handle
+ * to be reopened. */
+db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance,
+                                            db_paged_shadow_t *shadow)
 {
     db_isnap_t *old;
     db_status_t status;
+    int checking;
     status = db_live_next_publish(db, next, instance);
     if (status != DB_OK) return status;
     db_paged_runs_close(db);
     if (db->paged) db->paged->runs_blocked = 0;
     old = db->live_index;
-    db->live_index = NULL;
-    db_live_index_open(db);
-    if (!db->live_index) status = db_fail(db, DB_CORRUPT, 0, "the new generation's index did not open");
-    if (status == DB_OK) status = db_paged_rebase_replay(db);
+    checking = shadow && db_paged_shadow_checking();
+    status = shadow && !checking ? db_paged_shadow_install(shadow) : DB_DONE;
+    /* Opened before the copy appended its pages. */
+    if (status == DB_OK) db->live_index->stats.data_pages = ds_page_store_count(db->read_store);
+    if (status == DB_DONE) {
+        status = DB_OK;
+        db->live_index = NULL;
+        db_live_index_open(db);
+        if (!db->live_index) status = db_fail(db, DB_CORRUPT, 0, "the new generation's index did not open");
+        if (status == DB_OK) status = db_paged_rebase_replay(db);
+        if (status == DB_OK && checking) db_paged_shadow_compare(shadow);
+    }
     if (status != DB_OK && !db->live_index) db->live_index = old;
     else close_view(old);
     /* Closed: the old generation's files go now, by a thread of their own. */

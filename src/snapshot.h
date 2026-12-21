@@ -67,7 +67,30 @@ db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store, struct
 db_status_t db_paged_rebase_replay(db_t *db);
 db_status_t db_live_background_paged_image(db_t *db, db_live_next_t *next, char instance[17], db_slot_map_t *maps,
                                            size_t count);
-db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance);
+/* The shadow of a paged writer's background compaction (snapshot.c):
+ * copies of its tables rebased on the image and the next generation's
+ * index, onto which each copied segment replays as it is copied, so the
+ * switch only hands them over (install, DB_DONE when it cannot: the
+ * commits replay then). A segment it cannot replay gives it up for good;
+ * the copy and the switch go on without it. */
+typedef struct db_paged_shadow db_paged_shadow_t;
+db_status_t db_paged_shadow_begin(db_t *db, db_live_next_t *next, const char *instance, db_paged_shadow_t **out);
+void db_paged_shadow_segment(db_paged_shadow_t *x, const unsigned char *bytes, size_t size, unsigned long page,
+                             size_t offset);
+db_status_t db_paged_shadow_install(db_paged_shadow_t *x);
+int db_paged_shadow_installed(const db_paged_shadow_t *x);
+/* Tests (DSADB_TEST_SHADOW_CHECK): the switch replays as before, then
+ * the shadow must equal what the replay made; a difference aborts. */
+int db_paged_shadow_checking(void);
+void db_paged_shadow_compare(db_paged_shadow_t *x);
+void db_paged_shadow_free(db_paged_shadow_t *x);
+db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance,
+                                            db_paged_shadow_t *shadow);
+/* A generation's index (instance: its pages'; data: their store) as a view
+ * of its own; DB_DONE when it has none that matches (indexed_snapshot.c). */
+db_status_t db_live_index_view(db_t *db, unsigned long generation, ds_page_store_t *data, const char *instance,
+                               struct db_isnap **out);
+void db_live_index_view_close(struct db_isnap *x);
 /* The store's segments from a position on, their slots renumbered,
  * appended to the next generation's pages after its image. */
 typedef struct db_translation db_translation_t;
@@ -85,6 +108,8 @@ db_status_t db_translation_mark(db_translation_t *t, unsigned long serial);
 unsigned long db_translation_changes(const db_translation_t *t);
 unsigned long db_translation_segments(const db_translation_t *t);
 void db_translation_end(db_translation_t *t);
+/* Each segment copied from now on, and the marker, go to the shadow too. */
+void db_translation_shadow(db_translation_t *t, db_paged_shadow_t *x);
 int db_live_paged_writer(const db_t *db);
 void db_live_crash_point(db_t *db, int point);
 void db_live_run_crash_point(db_t *db, int point);
@@ -100,6 +125,8 @@ void db_live_runs_forget(db_t *db);
 /* The descriptor of the index of the generation a reader opened, taken
  * with its files; -1 when it has none. */
 int db_live_index_descriptor(db_t *db);
+/* A generation's index file, opened to read (live.c); -1 if none. */
+int db_live_generation_index(db_t *db, unsigned long generation);
 void db_live_index_open(db_t *db);
 void db_live_index_close(db_t *db);
 void db_live_index_read(db_t *db);

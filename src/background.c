@@ -74,6 +74,7 @@ typedef struct background {
     int sent_ready, reported;
     db_live_next_t next;
     db_translation_t *translation;
+    db_paged_shadow_t *shadow;      /* A paged writer's: the copied commits replayed as copied. */
     db_slot_map_t *maps;
     size_t map_count;
 } background_t;
@@ -693,6 +694,8 @@ static void drop(db_t *db, background_t *b)
     reap(b);
     db_translation_end(b->translation);
     b->translation = NULL;
+    db_paged_shadow_free(b->shadow);
+    b->shadow = NULL;
     free_maps(db, b);
     if (b->sent_ready) ds_vec_destroy(&b->sent);
     db->paged->background = NULL;
@@ -750,11 +753,12 @@ static void finish(db_t *db, background_t *b)
      * go once the switch closed it (db_live_retire). */
     b->next.remove_later = db_live_paged_writer(db) ? 2 : 1;
     if (status == DB_OK && db_live_paged_writer(db)) {
-        /* The tables rebased on the image, the commits since replayed: the
-         * serial comes back as the marker's. */
-        status = db_live_background_paged_switch(db, &b->next, b->report.instance);
+        /* The shadow's tables handed over (else the tables rebased on the
+         * image and the commits since replayed): the serial comes back as
+         * the marker's. */
+        status = db_live_background_paged_switch(db, &b->next, b->report.instance, b->shadow);
         if (status == DB_OK) {
-            /* The replay brought the serial to the marker's: the record
+            /* The switch brought the serial to the marker's: the record
              * 'R' is that serial's for those that follow. */
             tee_renumbering(db, b);
             db->stream_serial--;
@@ -764,6 +768,8 @@ static void finish(db_t *db, background_t *b)
             db_stat_vacuumed(db, 1);
             p->background_finished++;
             p->background_segments = db_translation_segments(b->translation);
+            /* The copied segments and the marker, unless the shadow took them. */
+            p->background_replayed = db_paged_shadow_installed(b->shadow) ? 0 : p->background_segments + 1;
             p->background_last_ms = (db_wall_seconds() - b->started) * 1000.0;
             p->background_stall_ms = (db_wall_seconds() - began) * 1000.0;
             /* The writer's compactions (live_view_stats), its own time in
@@ -857,6 +863,20 @@ void db_background_poll(db_t *db, int closing)
         if (status != DB_OK) {
             db_background_abandon(db, db_last_error(db)->message);
             return;
+        }
+        if (db_live_paged_writer(db)) {
+            /* The copied commits replayed as they are copied, so that the
+             * switch need not; without the shadow, it replays them. */
+            db_error_t saved;
+            db_status_t allocation;
+            saved = db->error;
+            allocation = db->allocation_error;
+            if (db_paged_shadow_begin(db, &b->next, b->report.instance, &b->shadow) == DB_OK)
+                db_translation_shadow(b->translation, b->shadow);
+            else {
+                db->error = saved;
+                db->allocation_error = allocation;
+            }
         }
     }
     now = db_wall_seconds();
@@ -1022,6 +1042,7 @@ int db_compaction_stats(const db_t *db, db_compaction_stats_t *out)
     out->start_ms = db->paged->background_start_ms;
     out->last_ms = db->paged->background_last_ms;
     out->stall_ms = db->paged->background_stall_ms;
+    out->replayed = db->paged->background_replayed;
     memcpy(out->abandoned_why, db->paged->background_why, sizeof(out->abandoned_why));
     b = state_of(db);
     if (b) out->running = b->translation ? 2 : 1;

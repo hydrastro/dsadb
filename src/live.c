@@ -1548,13 +1548,20 @@ static void open_index_member(db_t *db)
 
 int db_live_index_descriptor(db_t *db)
 {
-    char name[DB_LIVE_NAME_BYTES];
     int fd;
     if (!db || !db->live) return -1;
     fd = db->live->index_fd;
     db->live->index_fd = -1;
     if (fd >= 0) return fd;
-    db_live_generation_name(DB_LIVE_INDEX_NAME, db->live->generation, name);
+    return db_live_generation_index(db, db->live->generation);
+}
+
+int db_live_generation_index(db_t *db, unsigned long generation)
+{
+    char name[DB_LIVE_NAME_BYTES];
+    int fd;
+    if (!db || !db->live) return -1;
+    db_live_generation_name(DB_LIVE_INDEX_NAME, generation, name);
     do { fd = openat(db->live->directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); }
     while (fd < 0 && errno == EINTR);
     return fd;

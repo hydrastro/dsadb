@@ -357,12 +357,15 @@ int db_slots_packed(db_t *db);
  * writes its image, 2 while the writer copies; the milliseconds the
  * writer took to start the last one (the fork); the last finished one's
  * from the fork to the switch, those the writer waited at the switch, and
- * the segments it copied; why the last one was given up. */
+ * the segments it copied; why the last one was given up. replayed: the
+ * segments a paged writer's last switch replayed itself, 0 when the
+ * shadow had replayed them as they were copied. */
 typedef struct db_compaction_stats {
     unsigned long started, finished, abandoned, segments;
     int running;
     double start_ms, last_ms, stall_ms;
     char abandoned_why[128];
+    unsigned long replayed;
 } db_compaction_stats_t;
 int db_compaction_stats(const db_t *db, db_compaction_stats_t *out);
 /* Buffered private payload before spilling. 0 forces a temporary file,

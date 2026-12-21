@@ -4808,6 +4808,9 @@ typedef struct db_paged_state {
     struct db_slot_map *store_maps;
     size_t store_map_count;
     unsigned long background_started, background_finished, background_abandoned, background_segments;
+    unsigned long background_replayed;
+    /* The shadow (snapshot.c) whose copies a replay reads, while it does. */
+    struct db_paged_shadow *replaying;
     double background_start_ms, background_last_ms, background_stall_ms;
     char background_why[128];
 } db_paged_state_t;

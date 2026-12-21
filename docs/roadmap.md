@@ -265,11 +265,11 @@ privileges and policies and ranks exactly.
   too: the change stream carries the renumbering (a record of its own),
   which replicas apply and keep in their stores, archives and
   replication slots keep, and engine threads' copies follow. A paged
-  writer compacts so too: its tails on pages go to a run before the
-  fork, and at the switch it replays the copied commits onto the new
-  base (on 1.5 million rows, 1.93 s of waiting became 8 ms at the start
-  and 81 ms at the switch). Left: a paged switch that does not replay the commits
-  made meanwhile.
+  writer compacts so too: its tails in memory stay the child's, and the
+  commits copied after the image replay as they are copied onto copies of
+  its tables, which the switch hands over with the new index (on 1.5
+  million rows, 1.39 s of waiting became 9 ms at the start and 1.9 ms at
+  the switch, after 15,950 commits).
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,
