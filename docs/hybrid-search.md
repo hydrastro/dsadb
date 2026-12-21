@@ -294,11 +294,18 @@ executor then reads the list that costs least, counted in index entries:
   `DSADB_DEFAULT_HYBRID_RECHECK_COST`). The two lists' overlap is taken
   between independent lists and one inside the other (their geometric
   mean), since terms and prices often go together;
-- a list past the size a point step follows it at (16 rows for a window
-  query over 1,024 rows or more) also pays that step: the window's share
-  of the points' extent stands for the share of the points it reads and
-  of the rows it leaves (an eighth at least, since points cluster), or
-  every point when nothing tells, unless the window holds them all.
+- a list past the size a point step may follow it at (16 rows for a
+  window query over 1,024 rows or more) meets the point window only when
+  that costs less than rechecking all of it (`hybrid_point_step`, `cost`
+  by default, build option `DSADB_DEFAULT_HYBRID_POINT_STEP`): the step
+  reads the window's share of the points (an eighth at least, since
+  points cluster) and leaves that share of the rows, after reading every
+  point once when the tree must be built first. The share comes from the
+  point tree's extent, or from the extent it had when changes dropped
+  it, or is taken as an eighth when no tree was ever built; a window that
+  holds every point never steps. The planner prices each list the same
+  way. `SET hybrid_point_step = always` steps whenever a list is past
+  that size, pricing an unknown share as every point, as before.
 
 A rare term with a narrow range reads both lists (a handful of entries
 each) instead of rechecking the range's rows; a common term with the same
@@ -514,18 +521,21 @@ the median kept):
 
 | Load | Median | Mean | Worst | Over 1.25x |
 | --- | ---: | ---: | ---: | ---: |
-| none | 1.00x | 1.05x | 2.47x | 6 |
-| two processes querying | 1.00x | 1.10x | 2.82x | 11 |
-| 64 rows changed before each case | 1.00x | 1.66x | 17.06x | 16 |
+| none | 1.00x | 1.08x | 2.45x | 8 |
+| two processes querying | 1.00x | 1.09x | 2.40x | 9 |
+| 64 rows changed before each case | 1.00x | 1.11x | 6.61x | 7 |
 
 Before the posting's length was known, a rare term with a narrow range
 rechecked the range's rows: up to 45 times slower than intersecting the
-two lists. Right after writes the choice is still often wrong: a point
-tree its changes have not refreshed yet tells nothing of the window's
-share, and a range's count can include entries of changed rows (the
-17x case is a rare term whose posting alone was fastest). With
-`hybrid_recheck_cost` at 16 the default's worst regret was 4.11x; at 64
-it did about as well as at 32.
+two lists. Before the point step was priced, 64 changes before each
+case gave a mean of 1.66x and a worst of 17.06x: the changes drop the
+point tree, the planner then priced a step as reading every point, chose
+the lists that leave the fewest rows to avoid it, and the tree was never
+built again (`hybrid_point_step = always` still does: 1.28x and 11.84x
+in the same run as 1.08x and 4.20x by cost). The worst cases left are
+ranges read right after changes, which cost more than their entries
+count. With `hybrid_recheck_cost` at 16 the default's worst regret was
+4.11x; at 64 it did about as well as at 32.
 
 ### Radius, skew and concurrent clients
 

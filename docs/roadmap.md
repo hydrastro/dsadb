@@ -282,11 +282,14 @@ privileges and policies and ranks exactly.
   posting's length read from the index's term counts, and
   [calibrated](hybrid-search.md#calibrating-the-choice) against each list
   forced under skewed and correlated terms and concurrent processes (the
-  worst regret went from 45x to about 2.5x). Left: choosing well right
-  after writes (a point tree not yet refreshed, a range counting changed
-  rows: up to 17x), the crossover between retaining changed points and
-  rebuilding the tree, and the SQLite window comparisons extended to
-  native text and geometry operators in other engines.
+  worst regret went from 45x to about 2.5x). Right after writes the
+  point step is priced too, a dropped tree's extent telling the window's
+  share and a cold tree's build counted, so a choice no longer avoids the
+  tree forever (worst 17x before, about 4-7x now). Left: ranges read
+  right after changes, which cost more than their entries count, the
+  crossover between retaining changed points and rebuilding the tree,
+  and the SQLite window comparisons extended to native text and geometry
+  operators in other engines.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.

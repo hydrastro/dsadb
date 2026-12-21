@@ -41,7 +41,7 @@ int db_spatial_candidates(db_stmt_t *s, const db_spatial_window_t *window, db_sp
     return 0;
 }
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return 0; }
-double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return 1.0; }
+double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window) { (void)s; (void)window; return -1.0; }
 int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out)
 {
     (void)s; (void)window; (void)out;
@@ -63,6 +63,7 @@ db_status_t db_spatial_type(db_stmt_t *s, const db_instruction_t *ins, const db_
 }
 int db_spatial_valid(const db_index_t *ix) { (void)ix; return 1; }
 int db_spatial_warm(const db_stmt_t *s) { (void)s; return 0; }
+int db_spatial_built(const db_stmt_t *s) { (void)s; return 0; }
 
 #else
 
@@ -1161,6 +1162,11 @@ void db_spatial_drop(db_index_t *ix)
     x = ix->space;
     if (!x) return;
     ix->space = NULL;
+    if (ds_rtree_size(&x->tree) && x->extent[0] <= x->extent[2] && x->extent[1] <= x->extent[3]) {
+        memcpy(ix->space_extent, x->extent, sizeof(ix->space_extent));
+        ix->space_srid = x->srid;
+        ix->space_known = 1;
+    }
     ds_rtree_destroy(&x->tree);
     db_free(x->db, x->changed);
     db_free(x->db, x);
@@ -1358,6 +1364,15 @@ int db_spatial_warm(const db_stmt_t *s)
            x->capacity == (size_t)s->db->settings[DB_SETTING_SPATIAL_DELTA_LIMIT];
 }
 
+/* db_spatial_candidates' test for a tree it keeps. */
+int db_spatial_built(const db_stmt_t *s)
+{
+    const struct db_index_space *x;
+    x = s->spatial_index->space;
+    return x && x->count <= (size_t)s->db->settings[DB_SETTING_SPATIAL_DELTA_LIMIT] &&
+           (x->pending || x->serial == s->table->write_serial);
+}
+
 /* Called only on a warm view. A single NULL or replacement invalidates
  * the proof. Coverage of the closed box never decides the SQL predicate. */
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window)
@@ -1375,16 +1390,27 @@ int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window)
 double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window)
 {
     const struct db_index_space *x;
-    const double *box;
+    const db_index_t *ix;
+    const double *box, *extent;
     double width, height, w, h;
-    x = s->spatial_index->space;
+    long srid;
+    ix = s->spatial_index;
+    x = ix->space;
     box = window->box;
-    if (!x || x->srid != window->srid || !ds_rtree_size(&x->tree)) return 1.0;
-    width = x->extent[2] - x->extent[0];
-    height = x->extent[3] - x->extent[1];
-    if (!(width > 0.0) || !(height > 0.0)) return 1.0;
-    w = (box[2] < x->extent[2] ? box[2] : x->extent[2]) - (box[0] > x->extent[0] ? box[0] : x->extent[0]);
-    h = (box[3] < x->extent[3] ? box[3] : x->extent[3]) - (box[1] > x->extent[1] ? box[1] : x->extent[1]);
+    if (x && ds_rtree_size(&x->tree)) {
+        extent = x->extent;
+        srid = x->srid;
+    } else if (ix->space_known) {
+        /* Dropped after many changes: its extent then is a fair guess. */
+        extent = ix->space_extent;
+        srid = ix->space_srid;
+    } else return -1.0;
+    if (srid != window->srid) return -1.0;
+    width = extent[2] - extent[0];
+    height = extent[3] - extent[1];
+    if (!(width > 0.0) || !(height > 0.0)) return -1.0;
+    w = (box[2] < extent[2] ? box[2] : extent[2]) - (box[0] > extent[0] ? box[0] : extent[0]);
+    h = (box[3] < extent[3] ? box[3] : extent[3]) - (box[1] > extent[1] ? box[1] : extent[1]);
     if (!(w > 0.0) || !(h > 0.0)) return 0.0;
     return (w / width) * (h / height);
 }

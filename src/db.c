@@ -8768,12 +8768,41 @@ static size_t hybrid_text_rows(db_stmt_t *s)
 
 /* What rechecking rows candidates costs, in index entries: each row's
  * WHERE (hybrid_recheck_cost entries), after the point step a list past
- * small rows meets when there is one (stepped): its hits read, then the
- * share of the rows it leaves. */
-static double hybrid_recheck(double rows, double row_cost, int stepped, double hits, double share, size_t small)
+ * small rows meets when there is one (stepped): its hits read (a cold
+ * tree's build among them), then the share of the rows it leaves; with
+ * hybrid_point_step cost (by_cost: the tree is cold) only when that is
+ * the cheaper. */
+static double hybrid_recheck(double rows, double row_cost, int stepped, double hits, double share, size_t small,
+                             int by_cost)
 {
-    if (!stepped || rows <= (double)small) return rows * row_cost;
-    return hits + share * rows * row_cost;
+    double direct, step;
+    direct = rows * row_cost;
+    if (!stepped || rows <= (double)small) return direct;
+    step = hits + share * rows * row_cost;
+    return by_cost && direct < step ? direct : step;
+}
+
+/* The point window's share of the points, from the tree's extent or the
+ * one it had (an eighth at least: points cluster, so a small box may
+ * still hold many). When no extent tells: an eighth too by cost, so that
+ * a list long enough builds the tree a step can then read; every point
+ * otherwise (hybrid_point_step always, as before). 1 when the window was
+ * not read. */
+static double point_share(db_stmt_t *s, const spatial_probe_t *probe, int by_cost)
+{
+    double share;
+    if (probe->state != POINT_DECODED) return 1.0;
+    share = db_spatial_share(s, &probe->window);
+    if (share < 0.0 && !by_cost) return 1.0;
+    return share < 0.125 ? 0.125 : share;
+}
+
+/* What a point step reads before its list's rows are rechecked, in index
+ * entries: the window's share of the points, after building the tree
+ * when it is cold (every point read). */
+static double point_hits(db_stmt_t *s, double share, double live)
+{
+    return share * live + (db_spatial_built(s) ? 0.0 : live);
 }
 
 /* The candidate list a ranged window query reads, by what each costs in
@@ -8792,24 +8821,21 @@ static int hybrid_by_cost(db_stmt_t *s, spatial_probe_t *probe, size_t range, si
 {
     size_t df;
     double row_cost, share, hits, overlap, cost_range, cost_text, cost_both;
-    int stepped;
+    int stepped, by_cost;
     df = hybrid_text_rows(s);
     if (df == DB_NONE) return HYBRID_AUTO;
     row_cost = (double)s->db->settings[DB_SETTING_HYBRID_RECHECK_COST];
     stepped = s->spatial_index && probe->state != POINT_ALL && probe->state != POINT_UNAVAILABLE;
-    share = 1.0;
-    if (stepped && probe->state == POINT_DECODED) {
-        share = db_spatial_share(s, &probe->window);
-        if (share < 0.125) share = 0.125;
-    }
-    hits = share * (double)live;
+    by_cost = stepped && s->db->settings[DB_SETTING_HYBRID_POINT_STEP] == POINT_STEP_COST;
+    share = stepped ? point_share(s, probe, by_cost) : 1.0;
+    hits = by_cost ? point_hits(s, share, (double)live) : share * (double)live;
     /* Between independent lists and one inside the other: the
      * geometric mean of the two, since terms and prices correlate. */
     overlap = live ? sqrt((double)df * (double)range / (double)live * (double)(df < range ? df : range)) : 0.0;
-    cost_range = (double)range + hybrid_recheck((double)range, row_cost, stepped, hits, share, probe->small);
-    cost_text = (double)df + hybrid_recheck((double)df, row_cost, stepped, hits, share, probe->small);
+    cost_range = (double)range + hybrid_recheck((double)range, row_cost, stepped, hits, share, probe->small, by_cost);
+    cost_text = (double)df + hybrid_recheck((double)df, row_cost, stepped, hits, share, probe->small, by_cost);
     cost_both = (double)df + (double)range +
-                hybrid_recheck(overlap, row_cost, stepped, hits, share, probe->small);
+                hybrid_recheck(overlap, row_cost, stepped, hits, share, probe->small, by_cost);
     if (cost_both < cost_text && cost_both < cost_range) return HYBRID_INTERSECT;
     return cost_text <= cost_range ? HYBRID_TEXT : HYBRID_RANGE;
 }
@@ -8908,6 +8934,21 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
     if (probe->state == POINT_UNREAD) {
         status = spatial_window(s, probe, limit != 0);
         if (status != DB_OK || probe->state != POINT_DECODED) return status;
+    }
+    if (*taken && !limit && s->db->settings[DB_SETTING_HYBRID_POINT_STEP] == POINT_STEP_COST) {
+        /* A complete list meets a cold tree's window only when building
+         * the tree, reading the window and the rows the step leaves cost
+         * less than rechecking every row (never on an unknown share). A
+         * built tree's step is cheap: always taken. */
+        double live, rows, share, row_cost;
+        live = (double)(ds_vec_size(&s->table->rows) - s->table->holes);
+        rows = (double)s->probe_count;
+        row_cost = (double)s->db->settings[DB_SETTING_HYBRID_RECHECK_COST];
+        share = point_share(s, probe, 1);
+        if (point_hits(s, share, live) + share * rows * row_cost >= rows * row_cost) {
+            s->probe_exact = 0;
+            return DB_OK;
+        }
     }
     if (limit) {
         size_t cap;

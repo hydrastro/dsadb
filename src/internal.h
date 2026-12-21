@@ -417,6 +417,11 @@ typedef struct db_index {
     db_index_options_t options;    /* Its structures: map, order and method. */
     struct db_index_order *order;  /* The first column's values in order, once a range wanted them. */
     struct db_index_space *space; /* Optional dsa R-tree, discarded on mutation. */
+    /* The points' extent when the R-tree was last dropped (spatial.c), a
+     * guess for a cold index's shares: space_known when there is one. */
+    double space_extent[4];
+    long space_srid;
+    int space_known;
     struct db_index_period *period; /* Optional dsa interval tree on (start, end) (period.c). */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
     struct db_index_json *json;    /* Its documents inverted, once @> or ? wanted them (jsonb_index.c). */
@@ -2064,10 +2069,15 @@ enum {
     DB_SETTING_PAGED_BIGINT_KEYS,
     DB_SETTING_PAGED_SECONDARY_TYPES,
     DB_SETTING_PAGED_UNIQUE_PROBES,
+    DB_SETTING_HYBRID_POINT_STEP,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
 enum { HYBRID_AUTO, HYBRID_RANGE, HYBRID_TEXT, HYBRID_INTERSECT, HYBRID_SCAN };
+/* hybrid_point_step: a complete candidate list meets the point window
+ * when that costs less than rechecking it (cost), or whenever it is
+ * longer than the point trial's size (always). */
+enum { POINT_STEP_COST, POINT_STEP_ALWAYS };
 /* default_null_order (DuckDB's names): where a sort key without NULLS
  * FIRST or LAST puts NULLs. */
 #define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */
@@ -4403,9 +4413,14 @@ typedef struct db_spatial_result {
     size_t *bounded, limit;
 } db_spatial_result_t;
 int db_spatial_warm(const db_stmt_t *s);
+/* Whether a point step reads the R-tree without building it anew (a
+ * stale tree with few changes is only refreshed). */
+int db_spatial_built(const db_stmt_t *s);
 int db_spatial_covers_all(const db_stmt_t *s, const db_spatial_window_t *window);
-/* On a warm view: the share of the points' extent the window's box
- * covers, a guess at the share of the points in it (1 when unknown). */
+/* The share of the points' extent the window's box covers, a guess at
+ * the share of the points in it: the tree's extent, or when it was
+ * dropped the extent it had (-1 when unknown: never built, or another
+ * SRID). */
 double db_spatial_share(const db_stmt_t *s, const db_spatial_window_t *window);
 void db_spatial_release(db_stmt_t *s);
 int db_spatial_decode(db_stmt_t *s, const db_value_t *window, db_spatial_window_t *out);

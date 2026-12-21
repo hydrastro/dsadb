@@ -261,6 +261,9 @@ def run(db, ref):
           "11 plan fallbacks and two text-only combinations matched")
 
 
+# These cases check the point step's work wherever a list may take it
+# (hybrid_point_step always); tests/hybrid.py checks the default's choice.
 with closing(dsadb.connect(memory_limit=64 << 20)) as connection:
+    connection.execute("SET hybrid_point_step = always")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as sqlite:
         run(connection, sqlite)

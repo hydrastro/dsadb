@@ -144,6 +144,9 @@
 #ifndef DSADB_DEFAULT_PAGED_UNIQUE_PROBES
 #define DSADB_DEFAULT_PAGED_UNIQUE_PROBES 1
 #endif
+#ifndef DSADB_DEFAULT_HYBRID_POINT_STEP
+#define DSADB_DEFAULT_HYBRID_POINT_STEP 0
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -270,6 +273,7 @@ static const char *const maintenance_names[] = { "statement", "commit", NULL };
 static const char *const quantization_names[] = { "none", "int8", NULL };
 static const char *const adjacency_names[] = { "auto", "index", "build", NULL };
 static const char *const hybrid_candidate_names[] = { "auto", "range", "text", "intersect", "scan", NULL };
+static const char *const point_step_names[] = { "cost", "always", NULL };
 static const char *const null_order_names[] = {
     "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
 };
@@ -299,6 +303,7 @@ static const char *const *choices(int which)
     case DB_SETTING_GRAPH_ADJACENCY: return adjacency_names;
     case DB_SETTING_NULL_ORDER: return null_order_names;
     case DB_SETTING_HYBRID_CANDIDATES: return hybrid_candidate_names;
+    case DB_SETTING_HYBRID_POINT_STEP: return point_step_names;
     default: return serializable_names;
     }
 }
@@ -520,7 +525,12 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "readers open", NULL },
     { "paged_unique_probes", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_UNIQUE_PROBES,
       "the paged writer checks a UNIQUE key's new values through its column's postings, reading only the "
-      "rows with their codes; off reads every row of the table, as it does for keys without postings", NULL }
+      "rows with their codes; off reads every row of the table, as it does for keys without postings", NULL },
+    { "hybrid_point_step", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_HYBRID_POINT_STEP,
+      "with hybrid_search, when a window query's complete candidate list meets its point window: cost, when the "
+      "point tree is built, or when building it, reading the window's points and rechecking the rows left "
+      "costs less than rechecking every candidate; always, whenever the list is longer than the point "
+      "trial's size", NULL }
 };
 
 static int spec_kind(int kind)
@@ -707,7 +717,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:
     case DB_SETTING_DISTINCT_MAP: case DB_SETTING_VECTOR_INDEX_SCANS: case DB_SETTING_HNSW_EF_SEARCH:
     case DB_SETTING_HNSW_QUANTIZATION: case DB_SETTING_GRAPH_ADJACENCY: case DB_SETTING_HYBRID_CANDIDATES:
-    case DB_SETTING_HYBRID_RECHECK_COST:
+    case DB_SETTING_HYBRID_RECHECK_COST: case DB_SETTING_HYBRID_POINT_STEP:
         return "Query Tuning / Planner Method Configuration";
     case DB_SETTING_JOIN_COLLAPSE_LIMIT: case DB_SETTING_STATISTICS_TARGET:
         return "Query Tuning / Other Planner Options";

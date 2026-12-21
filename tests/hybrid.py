@@ -26,8 +26,11 @@ SEARCH = """SELECT id, embedding <-> ? AS dist FROM products
 
 
 def connect(**kwargs):
+    """These cases check the point step's work wherever a list may take
+    it (hybrid_point_step always); point_step_costs checks the default."""
     db = dsadb.connect(**kwargs)
     db.execute("SET hybrid_search=on")
+    db.execute("SET hybrid_point_step=always")
     return db
 
 
@@ -387,10 +390,63 @@ def churn():
     db.close()
 
 
+def point_step_costs():
+    """hybrid_point_step cost: a complete candidate list meets the point
+    window only when that costs less than rechecking its rows, a cold
+    tree's build counted (and the extent a dropped tree had telling the
+    window's share); always steps past the trial's size."""
+    db = connect(memory_limit=256 << 20)
+    db.execute(SCHEMA)
+    rng = random.Random(77)
+    rows = {i: (1, i, 'bike' if i % 2 else 'car', (rng.randint(0, 100), rng.randint(0, 100)),
+                [float(i % 5), 0., 0.]) for i in range(1, 20001)}
+    insert(db, rows)
+    for sql in [PRICE, TEXT, SPACE]:
+        db.execute(sql)
+    db.execute('RESET hybrid_point_step')
+    assert db.execute('SHOW hybrid_point_step') == [('cost',)]
+    short, long = ([0., 0., 0.], 1, 40, 'bike', 4, 0), ([0., 0., 0.], 1, 12000, 'bike', 4, 0)
+
+    def run(args):
+        # The first run's counters: compare() runs the query twice.
+        assert db.execute(SEARCH, args) == expected(rows, *args), args
+        stats = db.search_stats
+        compare(db, rows, args)
+        return stats
+    # No tree yet: a short list rechecks its 40 rows rather than build
+    # one; a long one builds it.
+    s = run(short)
+    assert s['range_used'] and not s['spatial_used'] and not s['spatial_builds'], s
+    s = run(long)
+    assert s['spatial_used'] and s['spatial_builds'] == 1, s
+    # Built: the short list still rechecks rather than read an eighth of
+    # the points; the long one steps without building.
+    s = run(short)
+    assert not s['spatial_used'], s
+    s = run(long)
+    assert s['spatial_used'] and not s['spatial_builds'], s
+    # Changes past spatial_delta_limit drop the tree: the extent it had
+    # still prices the step.
+    limit = int(db.execute('SHOW spatial_delta_limit')[0][0])
+    for i in range(1, limit + 3):
+        xy = (rng.randint(0, 100), rng.randint(0, 100))
+        db.execute("UPDATE products SET site = ? WHERE id = ?", ('POINT(%d %d)' % xy, i))
+        rows[i] = rows[i][:3] + (xy,) + rows[i][4:]
+    s = run(short)
+    assert not s['spatial_used'] and not s['spatial_builds'], s
+    s = run(long)
+    assert s['spatial_used'] and s['spatial_builds'] == 1, s
+    db.execute('SET hybrid_point_step = always')
+    s = run(short)
+    assert s['spatial_used'], s
+    db.close()
+
+
 churn()
 indexes()
 intersection()
 forced_lists()
+point_step_costs()
 narrow_spatial_probe()
 fixed()
 randomized()
