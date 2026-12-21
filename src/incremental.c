@@ -2143,6 +2143,28 @@ db_status_t db_ivm_flush(db_t *db)
     return status;
 }
 
+/* Whether the incremental view keyed key holds its query's rows now: made
+ * or refreshed WITH DATA, not broken, and no change waiting for COMMIT
+ * (incremental_maintenance = commit) to reach it. A reader may then read
+ * it in its query's place. */
+int db_ivm_current(db_t *db, const char *key)
+{
+    db_status_t status;
+    db_error_t saved;
+    const view_t *v;
+    size_t i;
+    if (!key || !hidden(db)) return 0;
+    saved = db->error;
+    status = ensure_cache(db);
+    db->error = saved;
+    if (status != DB_OK) return 0;
+    v = view_of(db, key);
+    if (!v || !v->populated || v->broken) return 0;
+    for (i = 0; i < ds_vec_size(&db->journal); i++)
+        if (((db_change_t *)ds_vec_at(&db->journal, i))->ivm_deferred) return 0;
+    return 1;
+}
+
 /* ---- statements ---------------------------------------------------------- */
 
 int db_is_incremental(db_t *db, const char *key)

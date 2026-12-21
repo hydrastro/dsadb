@@ -169,6 +169,11 @@ typedef struct mx_engine {
     size_t passes, queries, loaded;
     db_sql_text_t log;
     size_t log_lines;
+    /* The cube's aggregates: -1 one this query cannot read (not kept
+     * current, or not the session's to read); the one being read. */
+    int *agg_state;
+    const mdx_agg_def_t *agg;
+    char agg_view[MDX_MAX_NAME * 2 + 2];
 } mx_engine_t;
 
 static db_status_t eval(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out);
@@ -767,6 +772,11 @@ static db_status_t setup(mx_engine_t *e)
     }
     e->hier_count = k;
     e->dim_count = c->dim_count + 1;
+    if (c->agg_count) {
+        e->agg_state = (int *)mdx_alloc(&e->pool, c->agg_count * sizeof(*e->agg_state));
+        if (!e->agg_state) return memory(e);
+        memset(e->agg_state, 0, c->agg_count * sizeof(*e->agg_state));
+    }
     return DB_OK;
 }
 
@@ -1854,8 +1864,11 @@ static int shape_order(void *user, size_t a, size_t b)
 static void level_column(mx_engine_t *e, db_sql_text_t *b, const mx_hier_t *h, size_t level)
 {
     char name[48];
-    (void)e;
-    if (h->dim->def->table) {
+    if (e->agg) {
+        /* An aggregate's view holds each level it keeps. */
+        sprintf(name, "\"mdx$a\".\"mdx$h%lul%lu\"", (unsigned long)h->index, (unsigned long)level);
+        db_sql_put(b, name);
+    } else if (h->dim->def->table) {
         sprintf(name, "\"mdx$d%lu\".\"mdx$h%lul%lu\"", (unsigned long)h->dim->index, (unsigned long)h->index,
                 (unsigned long)level);
         db_sql_put(b, name);
@@ -2152,12 +2165,41 @@ static db_status_t cell_row(mx_engine_t *e, const db_batch_t *b, size_t row, voi
  * (grouped[h]) are left to the caller. *filters counts the tests. Left
  * joins the dimensions left[d] names that no test reads; captions adds
  * the levels' captions to the joined columns. */
+/* WHERE: each fixed coordinate's member or aggregate, then every
+ * subselect's space (the facts inside it alone). */
+static db_status_t put_where(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_member_t *const *coords,
+                             const int *grouped, size_t *filters)
+{
+    size_t h;
+    const mx_space_t *sp;
+    db_status_t status;
+    *filters = 0;
+    for (h = 1; h < e->hier_count; h++) {
+        mx_member_t *m;
+        m = coords[h];
+        if (m->kind == MK_ALL || grouped[h]) continue;
+        db_sql_put(b, (*filters)++ ? " AND " : " WHERE ");
+        if (m->kind == MK_AGG) status = aggregate_condition(e, b, p, m, 0);
+        else {
+            db_sql_put(b, "(");
+            status = path_condition(e, b, p, m);
+            db_sql_put(b, ")");
+        }
+        if (status != DB_OK) return status;
+    }
+    for (sp = e->spaces; sp; sp = sp->next) {
+        db_sql_put(b, (*filters)++ ? " AND " : " WHERE ");
+        status = space_condition(e, b, p, sp, 0);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 static db_status_t put_joins(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_member_t *const *coords,
                              const int *grouped, const int *left, int captions, size_t *filters)
 {
     int dims[MDX_MAX_HIERARCHIES];
     size_t h, d, l;
-    db_status_t status;
     char text[64];
     memset(dims, 0, sizeof(dims));
     for (h = 1; h < e->hier_count; h++) {
@@ -2216,30 +2258,7 @@ static db_status_t put_joins(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_m
             db_sql_put(b, text);
         }
     }
-    *filters = 0;
-    for (h = 1; h < e->hier_count; h++) {
-        mx_member_t *m;
-        m = coords[h];
-        if (m->kind == MK_ALL || grouped[h]) continue;
-        db_sql_put(b, (*filters)++ ? " AND " : " WHERE ");
-        if (m->kind == MK_AGG) status = aggregate_condition(e, b, p, m, 0);
-        else {
-            db_sql_put(b, "(");
-            status = path_condition(e, b, p, m);
-            db_sql_put(b, ")");
-        }
-        if (status != DB_OK) return status;
-    }
-    {
-        /* Every subselect's space: the facts inside it alone. */
-        const mx_space_t *sp;
-        for (sp = e->spaces; sp; sp = sp->next) {
-            db_sql_put(b, (*filters)++ ? " AND " : " WHERE ");
-            status = space_condition(e, b, p, sp, 0);
-            if (status != DB_OK) return status;
-        }
-    }
-    return DB_OK;
+    return put_where(e, b, p, coords, grouped, filters);
 }
 
 static db_status_t put_source(mx_engine_t *e, db_sql_text_t *b, params_t *p, mx_member_t *const *coords,
@@ -2314,24 +2333,15 @@ static db_status_t tops_of(mx_engine_t *e, mx_member_t *const *members, size_t c
     return DB_OK;
 }
 
-static db_status_t read_group(mx_engine_t *e, group_t *g)
+/* The measures of the shape and of those rolled up from it. */
+static db_status_t group_measures(mx_engine_t *e, group_t *g)
 {
-    db_sql_text_t b;
-    params_t p;
-    mx_cell_t *first;
-    size_t h, i, l, k, filters, measures;
-    db_status_t status;
-    reading_t r;
-    char text[64];
+    size_t i, k;
     int *wanted;
-    first = g->cells[0];
-    memset(&b, 0, sizeof(b));
-    b.db = e->db;
-    memset(&p, 0, sizeof(p));
-    /* The measures of the shape and of those rolled up from it. */
     wanted = (int *)mdx_alloc(&e->pass, (e->cube->measure_count + 1) * sizeof(int));
     g->column_of = (size_t *)mdx_alloc(&e->pass, (e->cube->measure_count + 1) * sizeof(size_t));
     if (!wanted || !g->column_of) return memory(e);
+    memset(wanted, 0, (e->cube->measure_count + 1) * sizeof(int));
     for (i = 0; i < g->measure_list_count; i++) wanted[g->measure_list[i]] = 1;
     for (k = 0; k < g->absorbed_count; k++) {
         g->absorbed[k]->column_of = g->column_of;
@@ -2343,6 +2353,122 @@ static db_status_t read_group(mx_engine_t *e, group_t *g)
             g->column_of[i] = g->measure_list_count;
             g->measure_list[g->measure_list_count++] = i;
         }
+    return DB_OK;
+}
+
+/* The levels a coordinate's condition reads, and the dimensions it joins;
+ * *other for a kind no SQL condition is written for. */
+static void member_needs(const mx_member_t *m, size_t *need, int *dims, int *other, unsigned depth)
+{
+    size_t i, j;
+    if (m->kind == MK_ALL) return;
+    if (m->kind == MK_REAL) {
+        if (m->depth > need[m->hier->index]) need[m->hier->index] = m->depth;
+        if (m->hier->dim->def->table) dims[m->hier->dim->index] = 1;
+        return;
+    }
+    if (m->kind == MK_AGG && depth <= 8) {
+        for (i = 0; i < m->agg->count; i++)
+            for (j = 0; j < m->agg->arity; j++) member_needs(TUPLE(m->agg, i)[j], need, dims, other, depth + 1);
+        return;
+    }
+    *other = 1;
+}
+
+/* An aggregate that holds the group's cells: every level its grouping,
+ * conditions and subselects read, the very dimensions they join (a
+ * dimension the facts are not joined to keeps the facts it has no row
+ * for, which the aggregate's inner join drops), measures that roll up,
+ * and a view kept current. The one of fewest levels; e->agg, or NULL. */
+static size_t choose_aggregate(mx_engine_t *e, group_t *g)
+{
+    size_t need[MDX_MAX_HIERARCHIES], h, i, k, best, best_levels, levels;
+    int dims[MDX_MAX_HIERARCHIES], adims[MDX_MAX_HIERARCHIES], other, fits;
+    const mx_space_t *sp;
+    const mdx_cube_def_t *c;
+    c = e->cube;
+    e->agg = NULL;
+    if (!c->agg_count) return 0;
+    for (i = 0; i < g->measure_list_count; i++)
+        if (c->measures[g->measure_list[i]].rollup == MDX_ROLLUP_NONE) return 0;
+    memset(need, 0, sizeof(need));
+    memset(dims, 0, sizeof(dims));
+    other = 0;
+    for (h = 1; h < e->hier_count; h++) {
+        if (g->grouped[h]) {
+            if (g->depths[h] > need[h]) need[h] = g->depths[h];
+            if (e->hiers[h].dim->def->table) dims[e->hiers[h].dim->index] = 1;
+        } else member_needs(g->cells[0]->m[h], need, dims, &other, 0);
+    }
+    for (sp = e->spaces; sp; sp = sp->next) {
+        for (i = 0; i < sp->count; i++)
+            if (sp->depths[i] > need[sp->hier]) need[sp->hier] = sp->depths[i];
+        if (e->hiers[sp->hier].dim->def->table) dims[e->hiers[sp->hier].dim->index] = 1;
+    }
+    if (other) return 0;
+    for (;;) {
+        best = c->agg_count;
+        best_levels = 0;
+        for (k = 0; k < c->agg_count; k++) {
+            const mdx_agg_def_t *a;
+            if (e->agg_state[k] < 0) continue;
+            a = &c->aggs[k];
+            memset(adims, 0, sizeof(adims));
+            for (h = 1, fits = 1, levels = 0; h < e->hier_count && fits; h++) {
+                if (need[h] > a->depth[h]) fits = 0;
+                levels += a->depth[h];
+                if (a->depth[h] && e->hiers[h].dim->def->table) adims[e->hiers[h].dim->index] = 1;
+            }
+            if (!fits || memcmp(adims, dims, sizeof(dims))) continue;
+            if (best == c->agg_count || levels < best_levels) {
+                best = k;
+                best_levels = levels;
+            }
+        }
+        if (best == c->agg_count) return 0;
+        mdx_aggregate_view(c, &c->aggs[best], e->agg_view, sizeof(e->agg_view));
+        if (!e->agg_state[best]) e->agg_state[best] = db_ivm_current(e->db, e->agg_view) ? 1 : -1;
+        if (e->agg_state[best] > 0) break;
+    }
+    e->agg = &c->aggs[best];
+    return best;
+}
+
+static db_status_t read_group_sql(mx_engine_t *e, group_t *g);
+
+/* A group's cells: from an aggregate when one holds them, else (or when
+ * the session may not read it) from the facts. */
+static db_status_t read_group(mx_engine_t *e, group_t *g)
+{
+    size_t index;
+    db_status_t status;
+    status = group_measures(e, g);
+    if (status != DB_OK) return status;
+    index = choose_aggregate(e, g);
+    status = read_group_sql(e, g);
+    if (e->agg && (status == DB_DENIED || status == DB_NOT_FOUND)) {
+        e->agg_state[index] = -1;
+        e->agg = NULL;
+        db_clear_error(e->db);
+        status = read_group_sql(e, g);
+    }
+    e->agg = NULL;
+    return status;
+}
+
+static db_status_t read_group_sql(mx_engine_t *e, group_t *g)
+{
+    db_sql_text_t b;
+    params_t p;
+    mx_cell_t *first;
+    size_t h, i, l, k, filters, measures;
+    db_status_t status;
+    reading_t r;
+    char text[64];
+    first = g->cells[0];
+    memset(&b, 0, sizeof(b));
+    b.db = e->db;
+    memset(&p, 0, sizeof(p));
     db_sql_put(&b, "SELECT ");
     for (i = 0; i < g->grouped_count; i++) {
         mx_hier_t *hh;
@@ -2353,12 +2479,26 @@ static db_status_t read_group(mx_engine_t *e, group_t *g)
         }
     }
     for (measures = 0; measures < g->measure_list_count; measures++) {
+        size_t m;
+        m = g->measure_list[measures];
         if (measures || g->grouped_count) db_sql_put(&b, ", ");
-        put_expr(&b, e->cube->measures[g->measure_list[measures]].expr);
+        if (e->agg) {
+            /* The aggregate's partial values, combined. */
+            int rollup;
+            rollup = e->cube->measures[m].rollup;
+            sprintf(text, "%s(\"mdx$a\".\"mdx$m%lu\")", rollup == MDX_ROLLUP_MIN ? "MIN" :
+                    rollup == MDX_ROLLUP_MAX ? "MAX" : "SUM", (unsigned long)m);
+            db_sql_put(&b, text);
+        } else put_expr(&b, e->cube->measures[m].expr);
     }
     for (h = 1; h < e->hier_count; h++)
         if (!g->grouped[h] && first->m[h]->kind == MK_REAL) g->fixed[h] = first->m[h];
-    status = put_source(e, &b, &p, first->m, g->grouped, &filters);
+    if (e->agg) {
+        db_sql_put(&b, " FROM \"public\".");
+        db_sql_quoted(&b, e->agg_view, '"');
+        db_sql_put(&b, " AS \"mdx$a\"");
+        status = put_where(e, &b, &p, first->m, g->grouped, &filters);
+    } else status = put_source(e, &b, &p, first->m, g->grouped, &filters);
     for (i = 0; status == DB_OK && i < g->grouped_count; i++) {
         mx_member_t **tops, **column;
         size_t count, total, x;

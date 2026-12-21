@@ -467,6 +467,43 @@ static int check_names(ddl_t *d, mdx_cube_def_t *c)
         for (j = 0; j < i; j++)
             if (duplicate(c->calcs[i].name, c->calcs[j].name)) return syntax(d, "two measures have the same name");
     }
+    for (i = 0; i < c->agg_count; i++) {
+        mdx_agg_def_t *a;
+        a = &c->aggs[i];
+        for (j = 0; j < i; j++)
+            if (duplicate(a->name, c->aggs[j].name)) return syntax(d, "two aggregates have the same name");
+        if (strlen(c->name) + strlen(a->name) + 1 > 63) return syntax(d, "a cube's and its aggregate's names are "
+                                                                         "too long together (63 bytes)");
+        for (j = 0; j < a->count; j++) {
+            const mdx_dim_def_t *dim;
+            const mdx_hier_def_t *h;
+            size_t number, x;
+            dim = NULL;
+            for (k = 0, number = 1; k < c->dim_count; number += c->dims[k++].hier_count)
+                if (duplicate(c->dims[k].name, a->dims[j])) {
+                    dim = &c->dims[k];
+                    break;
+                }
+            if (!dim) return syntax(d, "an aggregate names a dimension the cube lacks");
+            h = NULL;
+            for (x = 0; x < dim->hier_count; x++)
+                if (a->hiers[j] ? duplicate(dim->hiers[x].name, a->hiers[j])
+                                : dim->hier_count == 1 || duplicate(dim->hiers[x].name, dim->name)) {
+                    h = &dim->hiers[x];
+                    break;
+                }
+            if (!h) return syntax(d, a->hiers[j] ? "an aggregate names a hierarchy the dimension lacks"
+                                                 : "name the hierarchy: dimension.hierarchy.level");
+            number += x;
+            for (m = 0; m < h->level_count && !duplicate(h->levels[m].name, a->levels[j]); m++) {}
+            if (m == h->level_count) return syntax(d, "an aggregate names a level the hierarchy lacks");
+            if (a->depth[number]) return syntax(d, "an aggregate names a hierarchy twice");
+            a->depth[number] = (unsigned char)(m + 1);
+            a->dims[j] = dim->name;
+            a->hiers[j] = h->name;
+            a->levels[j] = h->levels[m].name;
+        }
+    }
     return 1;
 }
 
@@ -546,7 +583,99 @@ static void canonical(db_sql_text_t *b, const mdx_cube_def_t *c)
             db_sql_put(b, number);
         }
     }
+    for (i = 0; i < c->agg_count; i++) {
+        const mdx_agg_def_t *a;
+        a = &c->aggs[i];
+        db_sql_put(b, ", AGGREGATE ");
+        mdx_put_name(b, a->name);
+        db_sql_put(b, " (");
+        for (j = 0; j < a->count; j++) {
+            if (j) db_sql_put(b, ", ");
+            mdx_put_name(b, a->dims[j]);
+            db_sql_put(b, ".");
+            mdx_put_name(b, a->hiers[j]);
+            db_sql_put(b, ".");
+            mdx_put_name(b, a->levels[j]);
+        }
+        db_sql_put(b, ")");
+    }
     db_sql_put(b, ")");
+}
+
+void mdx_aggregate_view(const mdx_cube_def_t *c, const mdx_agg_def_t *a, char *out, size_t size)
+{
+    size_t n, m;
+    n = strlen(c->name);
+    m = strlen(a->name);
+    if (n + m + 2 > size) {
+        out[0] = '\0';
+        return;
+    }
+    memcpy(out, c->name, n);
+    out[n] = '$';
+    memcpy(out + n + 1, a->name, m + 1);
+}
+
+/* The aggregate's dimension tables are joined directly, as an incremental
+ * view needs (no derived tables): "mdx$f" the facts, "mdx$d<N>" the N-th
+ * dimension; levels and measures read their columns unqualified. */
+void mdx_aggregate_query(const mdx_cube_def_t *c, const mdx_agg_def_t *a, db_sql_text_t *b)
+{
+    size_t i, j, k, l, number, levels;
+    char text[64];
+    db_sql_put(b, "SELECT ");
+    levels = 0;
+    for (i = 0, number = 1; i < c->dim_count; i++)
+        for (j = 0; j < c->dims[i].hier_count; j++, number++)
+            for (l = 1; l <= a->depth[number]; l++) {
+                if (levels++) db_sql_put(b, ", ");
+                db_sql_put(b, "(");
+                db_sql_put(b, c->dims[i].hiers[j].levels[l - 1].key);
+                sprintf(text, ") AS \"mdx$h%lul%lu\"", (unsigned long)number, (unsigned long)l);
+                db_sql_put(b, text);
+            }
+    db_sql_put(b, levels ? ", COUNT(*) AS \"mdx$n\"" : "COUNT(*) AS \"mdx$n\"");
+    for (i = 0; i < c->measure_count; i++) {
+        if (c->measures[i].rollup == MDX_ROLLUP_NONE) continue;
+        db_sql_put(b, ", ");
+        db_sql_put(b, c->measures[i].expr);
+        sprintf(text, " AS \"mdx$m%lu\"", (unsigned long)i);
+        db_sql_put(b, text);
+    }
+    db_sql_put(b, " FROM ");
+    db_sql_put(b, c->fact);
+    db_sql_put(b, " AS \"mdx$f\"");
+    for (i = 0, number = 1; i < c->dim_count; i++) {
+        const mdx_dim_def_t *dim;
+        int kept;
+        dim = &c->dims[i];
+        for (j = 0, kept = 0; j < dim->hier_count; j++) kept |= a->depth[number + j] != 0;
+        number += dim->hier_count;
+        if (!kept || !dim->table) continue;
+        db_sql_put(b, " JOIN ");
+        db_sql_put(b, dim->table);
+        sprintf(text, " AS \"mdx$d%lu\" ON ", (unsigned long)i + 1);
+        db_sql_put(b, text);
+        for (k = 0; k < dim->key_count; k++) {
+            if (k) db_sql_put(b, " AND ");
+            db_sql_put(b, "\"mdx$f\".");
+            db_sql_put(b, dim->fact_keys[k]);
+            sprintf(text, " = \"mdx$d%lu\".", (unsigned long)i + 1);
+            db_sql_put(b, text);
+            db_sql_put(b, dim->dim_keys[k]);
+        }
+    }
+    if (!levels) return;
+    db_sql_put(b, " GROUP BY ");
+    levels = 0;
+    for (i = 0, number = 1; i < c->dim_count; i++)
+        for (j = 0; j < c->dims[i].hier_count; j++, number++)
+            for (l = 1; l <= a->depth[number]; l++) {
+                if (levels++) db_sql_put(b, ", ");
+                db_sql_put(b, "(");
+                db_sql_put(b, c->dims[i].hiers[j].levels[l - 1].key);
+                db_sql_put(b, ")");
+            }
 }
 
 void mdx_put_name(db_sql_text_t *b, const char *name)
@@ -562,7 +691,8 @@ db_status_t mdx_cube_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t 
     mdx_dim_def_t dims[MDX_MAX_HIERARCHIES];
     mdx_measure_def_t *measures, *grown;
     mdx_calc_def_t *calcs, *more;
-    size_t cap, calc_cap;
+    mdx_agg_def_t *aggs;
+    size_t cap, calc_cap, agg_cap;
     db_sql_text_t b;
     *out = NULL;
     if (if_not_exists) *if_not_exists = 0;
@@ -585,7 +715,8 @@ db_status_t mdx_cube_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t 
     memset(dims, 0, sizeof(dims));
     measures = NULL;
     calcs = NULL;
-    cap = calc_cap = 0;
+    aggs = NULL;
+    cap = calc_cap = agg_cap = 0;
     do {
         if (mdx_take(&d.lex, "dimension")) {
             if (c->dim_count == MDX_MAX_HIERARCHIES - 1) return mdx_syntax(&d.lex, "too many dimensions");
@@ -651,7 +782,42 @@ db_status_t mdx_cube_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t 
                 mdx_next(&d.lex);
             }
             c->calc_count++;
-        } else return mdx_syntax(&d.lex, "expected DIMENSION, MEASURE or CALCULATED MEASURE");
+        } else if (mdx_take(&d.lex, "aggregate")) {
+            /* AGGREGATE name (dimension[.hierarchy].level, ...). */
+            mdx_agg_def_t *a, *bigger;
+            if (!c->measure_count) return mdx_syntax(&d.lex, "aggregates come after the measures");
+            if (c->agg_count == agg_cap) {
+                agg_cap = agg_cap ? agg_cap * 2 : 4;
+                bigger = (mdx_agg_def_t *)mdx_alloc(pool, agg_cap * sizeof(*bigger));
+                if (!bigger) return db->error.code;
+                if (c->agg_count) memcpy(bigger, aggs, c->agg_count * sizeof(*aggs));
+                aggs = bigger;
+            }
+            a = &aggs[c->agg_count];
+            memset(a, 0, sizeof(*a));
+            a->name = name(&d, "an aggregate's name");
+            if (!a->name || !punct(&d, MT_LPAREN, "expected (")) return d.lex.status;
+            do {
+                char *parts[3];
+                size_t n;
+                if (a->count == MDX_MAX_HIERARCHIES) return mdx_syntax(&d.lex, "too many levels in an aggregate");
+                for (n = 0;;) {
+                    parts[n] = name(&d, "dimension.level or dimension.hierarchy.level");
+                    if (!parts[n++]) return d.lex.status;
+                    if (d.lex.token != MT_DOT || n == 3) break;
+                    mdx_next(&d.lex);
+                }
+                if (n < 2) return mdx_syntax(&d.lex, "expected dimension.level or dimension.hierarchy.level");
+                a->dims[a->count] = parts[0];
+                a->hiers[a->count] = n == 3 ? parts[1] : NULL;
+                a->levels[a->count] = parts[n - 1];
+                a->count++;
+                if (d.lex.token != MT_COMMA) break;
+                mdx_next(&d.lex);
+            } while (!failed(&d));
+            if (!punct(&d, MT_RPAREN, "expected , or )")) return d.lex.status;
+            c->agg_count++;
+        } else return mdx_syntax(&d.lex, "expected DIMENSION, MEASURE, CALCULATED MEASURE or AGGREGATE");
         if (d.lex.token != MT_COMMA) break;
         mdx_next(&d.lex);
     } while (!failed(&d));
@@ -661,6 +827,7 @@ db_status_t mdx_cube_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t 
     if (!c->measure_count) return mdx_syntax(&d.lex, "a cube needs a measure");
     c->measures = measures;
     c->calcs = calcs;
+    c->aggs = aggs;
     if (c->dim_count) {
         c->dims = (mdx_dim_def_t *)mdx_alloc(pool, c->dim_count * sizeof(*c->dims));
         if (!c->dims) return db->error.code;
@@ -843,6 +1010,54 @@ static db_status_t validate(db_t *db, const mdx_cube_def_t *c)
     return status;
 }
 
+/* An aggregate's view, by the session (which owns what it makes): DROP
+ * MATERIALIZED VIEW IF EXISTS, or CREATE INCREMENTAL MATERIALIZED VIEW. */
+static db_status_t aggregate_statement(db_t *db, const mdx_cube_def_t *c, const mdx_agg_def_t *a, int make)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    char view[MDX_MAX_NAME * 2 + 2];
+    mdx_aggregate_view(c, a, view, sizeof(view));
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, make ? "CREATE INCREMENTAL MATERIALIZED VIEW \"public\"." : "DROP MATERIALIZED VIEW IF EXISTS "
+                                                                               "\"public\".");
+    db_sql_quoted(&b, view, '"');
+    if (make) {
+        db_sql_put(&b, " AS ");
+        mdx_aggregate_query(c, a, &b);
+    }
+    status = db_sql_run_text(db, &b, 0, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+
+/* The views of the aggregates of the cube text defines go. */
+static db_status_t drop_aggregates(db_t *db, mdx_pool_t *pool, const char *text)
+{
+    mdx_cube_def_t *old;
+    db_status_t status;
+    size_t i;
+    if (strncmp(text, "CREATE CUBE ", 12)) return db_fail(db, DB_CORRUPT, 0, "invalid cube definition");
+    status = mdx_cube_parse(db, pool, text + 12, strlen(text + 12), 0, &old, NULL);
+    for (i = 0; status == DB_OK && i < old->agg_count; i++) status = aggregate_statement(db, old, &old->aggs[i], 0);
+    return status;
+}
+
+/* A cube's aggregates: the views of the cube it replaces go, and each is
+ * made again from the facts (a view of the name from a dump too). */
+static db_status_t make_aggregates(db_t *db, mdx_pool_t *pool, const mdx_cube_def_t *c, const char *old)
+{
+    db_status_t status;
+    size_t i;
+    status = old ? drop_aggregates(db, pool, old) : DB_OK;
+    for (i = 0; status == DB_OK && i < c->agg_count; i++) {
+        status = aggregate_statement(db, c, &c->aggs[i], 0);
+        if (status == DB_OK) status = aggregate_statement(db, c, &c->aggs[i], 1);
+    }
+    return status;
+}
+
 static db_status_t refuse_change(db_t *db)
 {
     if (db->read_only)
@@ -889,6 +1104,8 @@ static db_status_t create(db_stmt_t *s)
         if (status == DB_OK)
             status = catalog_sql(db, "INSERT INTO " CUBE_CATALOG " VALUES (?, ?, ?, ?)", values, 4, NULL, NULL);
     }
+    if (status == DB_OK && (c->agg_count || (old.definition && strstr(old.definition, ", AGGREGATE "))))
+        status = make_aggregates(db, &pool, c, old.definition);
     mdx_pool_free(&pool);
     return status;
 }
@@ -941,6 +1158,8 @@ static db_status_t drop(db_stmt_t *s)
                 break;
             }
             status = refuse_change(db);
+            if (status == DB_OK && strstr(old.definition, ", AGGREGATE "))
+                status = drop_aggregates(db, &pool, old.definition);
             if (status != DB_OK) break;
             lower_key(key, key, strlen(key));
             values[0] = key;

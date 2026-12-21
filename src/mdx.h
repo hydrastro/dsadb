@@ -111,15 +111,35 @@ typedef struct mdx_calc_def {
     long solve_order;
 } mdx_calc_def_t;
 
+/* AGGREGATE name (dimension[.hierarchy].level, ...): the facts grouped by
+ * those levels (and the coarser ones of their hierarchies), the measures
+ * that roll up beside them, kept as the incremental materialized view
+ * "cube$name" that MDX reads in the fact table's place when it can. */
+typedef struct mdx_agg_def {
+    char *name;
+    size_t count;
+    char *dims[MDX_MAX_HIERARCHIES], *hiers[MDX_MAX_HIERARCHIES], *levels[MDX_MAX_HIERARCHIES];
+    /* By a query's hierarchy number (1 the first dimension's first): the
+     * levels kept, 0 none. */
+    unsigned char depth[MDX_MAX_HIERARCHIES];
+} mdx_agg_def_t;
+
 typedef struct mdx_cube_def {
     char *name;
     char *fact;                    /* The fact relation as SQL. */
-    size_t dim_count, measure_count, calc_count;
+    size_t dim_count, measure_count, calc_count, agg_count;
     mdx_dim_def_t *dims;
     mdx_measure_def_t *measures;
     mdx_calc_def_t *calcs;         /* Calculated measures every query of the cube has. */
+    mdx_agg_def_t *aggs;
     char *text;                    /* CREATE CUBE as it is kept. */
 } mdx_cube_def_t;
+
+/* The name of an aggregate's view: cube$aggregate, in public. */
+void mdx_aggregate_view(const mdx_cube_def_t *c, const mdx_agg_def_t *a, char *out, size_t size);
+/* Its query: "mdx$h<N>l<L>" for each level kept, "mdx$n" the facts,
+ * "mdx$m<i>" each measure that rolls up, grouped by the levels. */
+void mdx_aggregate_query(const mdx_cube_def_t *c, const mdx_agg_def_t *a, db_sql_text_t *b);
 
 /* CREATE CUBE's text from after CUBE: into def (pool). if_not_exists set. */
 db_status_t mdx_cube_parse(db_t *db, mdx_pool_t *pool, const char *text, size_t size, size_t base,

@@ -73,6 +73,7 @@ CREATE [OR REPLACE] CUBE [IF NOT EXISTS] name ON fact_table (
     , MEASURE name AS aggregate
     , ...
     [, CALCULATED MEASURE name AS 'mdx expression' [SOLVE_ORDER n]]...
+    [, AGGREGATE name (dimension[.hierarchy].level, ...)]...
 )
 level := expression [AS name] [CAPTION expression] [ORDER BY expression] [TYPE type]
 type  := YEARS | HALF_YEARS | QUARTERS | MONTHS | WEEKS | DAYS | HOURS | MINUTES | SECONDS
@@ -123,6 +124,10 @@ DROP CUBE [IF EXISTS] name [, name]...
   store           |  415.50 |   83.1 | 0.4827185593958757
   web             |  445.25 | 44.525 | 0.5172814406041243
   ```
+- **Aggregates** are the cube's facts grouped by some of its levels,
+  kept by every change as an [incremental materialized
+  view](sql.md#incremental-materialized-views). See
+  [Aggregates](#aggregates).
 - **Checks.** `CREATE CUBE` runs a query that reads every column the cube
   names, with no rows, so a misspelt column, a measure that is not an
   aggregate or a table the session cannot read fails then.
@@ -139,6 +144,48 @@ DROP CUBE [IF EXISTS] name [, name]...
   view would, and reads whatever tables have those names when it runs.
 - **Privileges.** Every query of a cube runs with the session's own
   privileges: reading a cube is reading its tables.
+
+## Aggregates
+
+```sql
+CREATE CUBE shop ON sales (
+    DIMENSION place FROM shops KEY shop REFERENCES id LEVELS (region, city),
+    DIMENSION time LEVELS (EXTRACT(YEAR FROM day) AS year, EXTRACT(MONTH FROM day) AS month),
+    MEASURE revenue AS SUM(amount), MEASURE orders AS COUNT(*), MEASURE top AS MAX(amount),
+    AGGREGATE by_region (place.region, time.year),
+    AGGREGATE by_month (time.month)
+);
+```
+
+An aggregate groups the facts by the levels it names, and by the
+coarser levels of their hierarchies (`time.month` keeps the year too),
+with every measure that rolls up (`SUM`, `COUNT`, `MIN` and `MAX` of the
+facts). It is the incremental materialized view `cube$aggregate` in the
+public schema (`"shop$by_region"`), made by `CREATE CUBE` and dropped by
+`DROP CUBE`, so every statement that changes the facts or a dimension's
+table keeps it, from the rows it changed.
+
+A query's cells are read from an aggregate when one holds them: it keeps
+every level their axes, slicer, subselects and aggregate members read;
+it joins the same dimension tables (rolling up over a dimension the
+facts are not joined to keeps the facts it has no row for, which an
+aggregate that joins it has dropped); every measure the cells want rolls
+up; and it is current. The one with the fewest levels is read, and its
+groups combine (`SUM` of sums and counts, `MIN` of minimums, `MAX` of
+maximums) where the facts' query would have aggregated the facts.
+Otherwise, and for a session that may not read the aggregate's view,
+the cells come from the facts as before: the answers are the same
+either way, and `EXPLAIN` shows which one each query read.
+
+- Levels are named `dimension.level`, or `dimension.hierarchy.level`
+  when the dimension has several hierarchies; one level a hierarchy.
+- The view joins the dimension tables directly (as an incremental view
+  must), so its levels and measures read their columns unqualified: a
+  column name both a fact and a dimension table have makes `CREATE
+  CUBE` fail as ambiguous.
+- With `incremental_maintenance = commit`, a transaction that changed
+  data reads the facts until it commits.
+- A dump makes the views with the cube; restoring the rows keeps them.
 
 ## Session members and sets
 
@@ -384,7 +431,7 @@ cells (pass 1): SELECT "mdx$d1"."mdx$h1l1", (SUM(amount)) FROM "sales" AS "mdx$f
    the axes and every cell from what is known; a base cell not yet read
    is noted and counts as empty. Between passes the noted cells are read,
    grouped by shape (each hierarchy's depth, or its aggregate), one SQL
-   query a shape: a hierarchy whose cells share one member becomes an
+   query a shape, of an [aggregate](#aggregates) when one holds it: a hierarchy whose cells share one member becomes an
    equality in `WHERE`, the others are grouped by (narrowed to the first
    level's keys they name, when few), and an aggregate's members become
    an `IN` list of their keys (or an `OR` of their key paths). A coarser

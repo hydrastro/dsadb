@@ -22,7 +22,12 @@ Checks:
   - random star schemas (dangling and NULL keys, NULL measures, captions
     and orderings, a degenerate dimension), random queries and random
     drillthroughs, answered by a model in Python that reads the rows
-    itself.
+    itself; half the cubes have aggregates (incremental views the cells
+    are read from when one holds them), and new facts come between
+    queries;
+  - aggregates: which cells read them (EXPLAIN), DROP and OR REPLACE,
+    dumps, a session that may not read one, incremental_maintenance =
+    commit.
 
 Usage: mdx.py DSADB_MODULE.so DSADB_CLI [SEED] [QUERIES]
 """
@@ -614,6 +619,8 @@ class Model:
         for h in self.hiers:
             h.build(self.dims[h.dim][2].values() if h.table else self.fact)
         self.measures = ["rev", "q", "n", "lo", "hi", "avgq", "dc", "cq"]
+        # Aggregates the cells may be read from (the same answers).
+        self.aggregates = [a for a in AGGREGATES if rng.random() < 0.5] if rng.random() < 0.6 else []
 
     def sql(self):
         out = ["CREATE TABLE geo (id int PRIMARY KEY, region text, country text, city text)",
@@ -638,8 +645,25 @@ class Model:
                    "MEASURE rev AS SUM(amt), "
                    "MEASURE q AS SUM(qty), MEASURE n AS COUNT(*), MEASURE lo AS MIN(amt), MEASURE hi AS MAX(qty), "
                    "MEASURE avgq AS AVG(qty), MEASURE dc AS COUNT(DISTINCT chan), "
-                   "CALCULATED MEASURE cq AS '[Measures].[q] * 2 + [Measures].[n]')")
+                   "CALCULATED MEASURE cq AS '[Measures].[q] * 2 + [Measures].[n]'%s)" %
+                   "".join(", AGGREGATE " + a for a in self.aggregates))
         return out
+
+    def more_facts(self, db):
+        """New facts on members that exist: the aggregates keep them."""
+        rows = []
+        for _ in range(self.rng.randint(1, 6)):
+            f = dict(self.rng.choice(self.fact))
+            f["amt"] = None if self.rng.random() < 0.1 else D(self.rng.randint(-500, 5000)) / 100
+            f["qty"] = self.rng.randint(0, 9)
+            rows.append(f)
+
+        def lit(v):
+            return "NULL" if v is None else "'%s'" % v if isinstance(v, str) else str(v)
+
+        db.execute("INSERT INTO fact VALUES " + ", ".join(
+            "(%s)" % ", ".join(lit(f[c]) for c in ["gid", "pid", "did", "chan", "amt", "qty"]) for f in rows))
+        self.fact.extend(rows)
 
     # A hierarchy's row of a fact: the fact itself, its dimension's row or None.
     def row_of(self, h, f):
@@ -697,6 +721,11 @@ class Model:
         if measure == "cq":
             return 2 * sum(f["qty"] for f in rows) + len(rows)
         raise ValueError(measure)
+
+
+AGGREGATES = ["by_country (geo.country, day.year)", "by_cat (prod.main.cat, chan.chan)",
+              "fine (geo.city, prod.main.sub, prod.brand.brand, day.month, chan.chan)", "by_month (day.month)",
+              "by_brand (prod.brand.brand)", "chans (chan.chan)", "places (geo.city)"]
 
 
 def member_text(h, p):
@@ -1030,7 +1059,9 @@ def random_runs(dsadb, seed, count):
             db.execute(statement)
         # NON EMPTY crossjoins read their facts first, from any size, or never.
         db.execute("SET mdx_crossjoin_pruning = %d" % rng.choice([0, 1, 1024]))
-        for _ in range(12):
+        for i in range(12):
+            if i == 6 and model.fact:
+                model.more_facts(db)
             mdx, want = random_query(model, rng)
             try:
                 got = db.execute(mdx)
@@ -1075,6 +1106,117 @@ def random_runs(dsadb, seed, count):
                     check(hit, (mdx, row, "not a row of the cell"))
                     pool.remove(hit[0])
         db.close()
+
+
+def aggregates(dsadb):
+    """AGGREGATE: incremental views the cells are read from when one holds
+    them, with the facts' answers."""
+    db = dsadb.connect()
+    q = db.execute
+    for statement in ("CREATE TABLE shops (id INTEGER PRIMARY KEY, region TEXT, city TEXT)",
+                      "CREATE TABLE sales (id INTEGER PRIMARY KEY, shop INTEGER, day DATE, amount DECIMAL(10,2), "
+                      "qty INTEGER)",
+                      "INSERT INTO shops VALUES (1, 'north', 'oslo'), (2, 'north', 'bergen'), (3, 'south', 'rome')",
+                      "INSERT INTO sales VALUES (1, 1, DATE '2024-01-05', 10.00, 1), (2, 2, DATE '2024-02-07', 20.00, "
+                      "2), (3, 3, DATE '2025-03-01', 30.00, 3), (4, 3, DATE '2025-03-02', 5.50, 1), "
+                      "(5, 9, DATE '2025-04-01', 100.00, 7)"):
+        q(statement)
+    body = ("DIMENSION place FROM shops KEY shop REFERENCES id LEVELS (region, city), "
+            "DIMENSION time LEVELS (EXTRACT(YEAR FROM day) AS year, EXTRACT(MONTH FROM day) AS month), "
+            "MEASURE revenue AS SUM(amount), MEASURE units AS SUM(qty), MEASURE orders AS COUNT(*), "
+            "MEASURE top AS MAX(amount), MEASURE low AS MIN(qty), MEASURE mean AS AVG(amount)")
+    q("CREATE CUBE plain ON sales (%s)" % body)
+    q("CREATE CUBE shop ON sales (%s, AGGREGATE by_region (place.region, time.year), "
+      "AGGREGATE by_city (place.place.city), AGGREGATE by_month (time.month))" % body)
+    check(q("SELECT count(*) FROM \"shop$by_region\"") == [(2,)], "the aggregate's rows")
+    queries = [
+        ("{[Measures].[revenue], [Measures].[orders], [Measures].[top]} ON 0, [place].[region].Members ON 1",
+         "by_region"),
+        ("{[Measures].[revenue], [Measures].[units], [Measures].[low]} ON 0, [time].[year].Members ON 1", "by_month"),
+        ("{[Measures].[revenue]} ON 0, [place].[city].Members ON 1", "by_city"),
+        ("{[Measures].[revenue]} ON 0, [place].[region].Members ON 1 WHERE [time].[2025]", "by_region"),
+        ("{[Measures].[orders]} ON 0, [time].[month].Members ON 1", "by_month"),
+        ("{[Measures].[orders]} ON 0 WHERE [place].[north]", "by_region"),
+        # The facts without a shop: by_month joins no table, by_region would drop them.
+        ("{[Measures].[orders]} ON 0", "by_month"),
+        # Not held: AVG, levels below every aggregate's.
+        ("{[Measures].[mean]} ON 0, [place].[region].Members ON 1", None),
+        ("{[Measures].[revenue]} ON 0, [place].[city].Members ON 1 WHERE [time].[2025]", None),
+        ("{[Measures].[orders]} ON 0, [time].[month].Members ON 1 WHERE [place].[north].[oslo]", None),
+    ]
+
+    def mdx(axes, cube):
+        text = axes.split(" WHERE ")
+        return "SELECT %s FROM %s%s" % (text[0], cube, " WHERE " + text[1] if len(text) > 1 else "")
+
+    def compare(what, read=None):
+        for axes, aggregate in queries:
+            same_rows((read or q)(mdx(axes, "shop")), q(mdx(axes, "plain")), "%s: %s" % (what, axes))
+
+    def reads(axes):
+        plan = "\n".join(r[0] for r in q("EXPLAIN " + mdx(axes, "shop")))
+        for name in ("by_region", "by_city", "by_month"):
+            if '"shop$%s"' % name in plan:
+                return name
+        return None
+
+    for axes, aggregate in queries:
+        check(reads(axes) == aggregate, (axes, reads(axes), aggregate))
+    compare("made")
+    # Kept by each change, of the facts and of the dimension.
+    q("INSERT INTO sales VALUES (6, 1, DATE '2025-01-01', 1.00, 4), (7, 2, DATE '2024-02-09', NULL, 0)")
+    q("UPDATE sales SET amount = amount * 2 WHERE id IN (1, 3)")
+    q("DELETE FROM sales WHERE id = 4")
+    q("UPDATE shops SET region = 'east' WHERE id = 2")
+    compare("after changes")
+    # Kept at COMMIT: until then the cells read the facts.
+    q("SET incremental_maintenance = commit")
+    q("BEGIN")
+    q("INSERT INTO sales VALUES (8, 3, DATE '2025-05-05', 50.00, 5)")
+    check(reads(queries[0][0]) is None, "a change waits for COMMIT: the facts")
+    compare("inside a transaction")
+    q("COMMIT")
+    q("SET incremental_maintenance = statement")
+    check(reads(queries[0][0]) == "by_region", "read again after COMMIT")
+    compare("after COMMIT")
+    # A session that may read the tables but not the aggregates: the facts.
+    q("CREATE ROLE viewer")
+    q("GRANT SELECT ON sales TO viewer")
+    q("GRANT SELECT ON shops TO viewer")
+    q("SET SESSION AUTHORIZATION viewer")
+    compare("without the aggregates' privileges")
+    q("SET SESSION AUTHORIZATION DEFAULT")
+    # The errors of an AGGREGATE clause.
+    for clause, fragment in (("AGGREGATE a (nowhere.year)", "dimension"),
+                             ("AGGREGATE a (time.century)", "level"),
+                             ("AGGREGATE a (place.other.city)", "hierarchy"),
+                             ("AGGREGATE a (time.year, time.month)", "twice"),
+                             ("AGGREGATE a (time.year), AGGREGATE A (time.month)", "same name"),
+                             ("AGGREGATE a time.year", "expected (")):
+        raises(lambda: q("CREATE CUBE bad ON sales (%s, %s)" % (body, clause)), fragment)
+    raises(lambda: q("CREATE CUBE bad ON sales (DIMENSION d LEVELS (qty), AGGREGATE a (d.qty), MEASURE m AS "
+                     "COUNT(*))"), "after the measures")
+    # A dump makes the cube and its aggregates again.
+    text = db.dump()
+    db2 = dsadb.connect()
+    for statement in text.split(";\n"):
+        statement = "\n".join(line for line in statement.split("\n") if not line.startswith("--"))
+        if statement.strip():
+            db2.execute(statement)
+    compare("restored", db2.execute)
+    check(db2.execute("EXPLAIN SELECT {[Measures].[orders]} ON 0, [time].[month].Members ON 1 FROM shop")[-1][0]
+          .find('"shop$by_month"') >= 0, "restored aggregates are read")
+    db2.close()
+    # OR REPLACE makes them again (or none); DROP CUBE drops them.
+    q("CREATE OR REPLACE CUBE shop ON sales (%s, AGGREGATE by_year (time.year))" % body)
+    raises(lambda: q("SELECT * FROM \"shop$by_region\""), ("unknown", "table"))
+    check(q("SELECT count(*) FROM \"shop$by_year\"") == [(2,)], "the new aggregate")
+    q("CREATE OR REPLACE CUBE shop ON sales (%s)" % body)
+    raises(lambda: q("SELECT * FROM \"shop$by_year\""), ("unknown", "table"))
+    q("CREATE OR REPLACE CUBE shop ON sales (%s, AGGREGATE by_year (time.year))" % body)
+    q("DROP CUBE shop")
+    raises(lambda: q("SELECT * FROM \"shop$by_year\""), ("unknown", "table"))
+    db.close()
 
 
 def wire(program):
@@ -1190,6 +1332,7 @@ def main():
     count = int(sys.argv[4]) if len(sys.argv) > 4 else 600
     fixed(dsadb)
     ddl(dsadb)
+    aggregates(dsadb)
     if program:
         wire(program)
     random_runs(dsadb, seed, count)
