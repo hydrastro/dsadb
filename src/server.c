@@ -5499,12 +5499,19 @@ static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long seria
                         db_last_error(s->db)->message);
         return 0;
     }
-    for (i = 0, place = 0; i + 4 <= n; i += 4 + length, place++) {
+    for (i = 0, place = 0; i + 4 <= n; i += 4 + length) {
         size_t at;
         unsigned long at_place;
+        int describes;
         length = (size_t)get_int32(messages + i);
         if (length > n - i - 4) break;
-        at_place = place + 1 < DB_LSN_PLACES ? place + 1 : DB_LSN_PLACES;
+        /* A Relation or Type message rides on the change it describes:
+         * PostgreSQL gives it that change's position, so a consumer that
+         * reads a commit again (Debezium's restart) sees the same ones. */
+        describes = length && (messages[i + 4] == 'R' || messages[i + 4] == 'Y');
+        if (!describes) place++;
+        at_place = describes ? place + 1 : place;
+        if (at_place > DB_LSN_PLACES) at_place = DB_LSN_PLACES;
         at = begin(&c->held, 'd');
         put_byte(&c->held, 'w');
         put_int64(&c->held, i + 4 + length >= n ? DB_LSN_END(serial) : (serial << DB_LSN_SHIFT) | at_place);

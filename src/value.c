@@ -423,6 +423,21 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         }
         return DB_OK;
     }
+    if (ins->op == OP_SIMPLE_CASE) {
+        /* An untyped string a simple CASE compares its operand with reads
+         * as the operand's type (CASE flag WHEN 't', as PostgreSQL). */
+        type = (int)stmt->stack[first].u.basic.integer;
+        if (coercible(type) && !untyped_at(program, stmt->stack[first].u.basic.text.size))
+            for (k = 1; k + 1 < ins->index; k += 2) {
+                if ((int)stmt->stack[first + k].u.basic.integer == DB_TEXT &&
+                    untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
+                    int slot;
+                    status = coerce_at(stmt, program, stmt->stack[first + k].u.basic.text.size, type, &slot);
+                    if (status != DB_OK) return status;
+                    stmt->stack[first + k].u.basic.integer = slot;
+                }
+            }
+    }
     if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
         /* CASE's results: an untyped string beside an array result reads
          * as PostgreSQL's array text ('{}'), as the result's type. */

@@ -1329,6 +1329,7 @@ static db_status_t attribute_rows(db_t *db, db_table_t *view)
 
 static db_status_t type_rows(db_t *db, db_table_t *view)
 {
+    char input[80], output[80];
     db_value_t v[32];
     db_status_t status;
     size_t i, cursor;
@@ -1356,6 +1357,12 @@ static db_status_t type_rows(db_t *db, db_table_t *view)
         v[12] = text(t->category == 'A' ? "array_subscript_handler" : "-");
         v[13] = integer(t->category == 'A' ? t->element : 0);
         v[14] = integer(t->array);
+        /* Their input and output functions by name, as regproc reads them
+         * (drivers tell arrays by typinput = 'array_in'::regproc). */
+        sprintf(input, "%.60sin", t->category == 'A' ? "array_" : t->name);
+        sprintf(output, "%.60sout", t->category == 'A' ? "array_" : t->name);
+        v[15] = text(input);
+        v[16] = text(output);
         v[22] = text(t->length == 8 ? "d" : t->length == 2 ? "s" : t->length == 1 ? "c" : "i");
         v[23] = text(t->length > 0 ? "p" : "x");
         v[24] = boolean(0);

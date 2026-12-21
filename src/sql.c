@@ -2238,6 +2238,25 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         advance(p);
         if (close) expect(p, TK_RPAREN);
         if (p->status != DB_OK) return;
+        if (operand->op == OP_LITERAL && operand->value.type == DB_TEXT && reg == PGF_REGPROC) {
+            /* A function's name: regproc reads and shows it so, as the
+             * catalogs' typinput and typoutput hold names. */
+            const char *data;
+            size_t n, dot;
+            data = operand->value.u.basic.text.data;
+            n = operand->value.u.basic.text.size;
+            for (dot = n; dot > 0 && data[dot - 1] != '.'; dot--) continue;
+            *expr = *operand;
+            expr->untyped = 0;
+            if (dot) {
+                char *bare;
+                bare = db_arena_copy(p->stmt, data + dot, n - dot);
+                if (!bare) { p->status = db_alloc_error(p->stmt->db); return; }
+                expr->value.u.basic.text.data = bare;
+                expr->value.u.basic.text.size = n - dot;
+            }
+            return;
+        }
         if (operand->op == OP_LITERAL && operand->value.type == DB_TEXT) {
             char name[200];
             size_t n, i, w;
@@ -2271,6 +2290,12 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
     if (keyword(p, "oid") || keyword(p, "xid") || keyword(p, "cid") || keyword(p, "regoper")) {
         advance(p);
         target.type = DB_INTEGER;
+        goto made;
+    }
+    if (keyword(p, "xid8")) {
+        /* PostgreSQL 13's 64-bit transaction ids (pg_current_xact_id). */
+        advance(p);
+        target.type = DB_BIGINT;
         goto made;
     }
     if (keyword(p, "name") || (p->token == TK_NAME && p->quoted && p->end - p->start == 6 &&
@@ -2630,6 +2655,11 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "has_table_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
         { "has_schema_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
         { "has_database_privilege", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
+        { "has_table_privilege", 3, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL AND \"$3\" IS NOT NULL)" },
+        { "has_schema_privilege", 3, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL AND \"$3\" IS NOT NULL)" },
+        { "has_database_privilege", 3, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL AND \"$3\" IS NOT NULL)" },
+        { "pg_has_role", 2, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL)" },
+        { "pg_has_role", 3, "(\"$1\" IS NOT NULL AND \"$2\" IS NOT NULL AND \"$3\" IS NOT NULL)" },
         { "inet_server_addr", 0, "CAST(NULL AS VARCHAR)" }, { "inet_server_port", 0, "CAST(NULL AS INTEGER)" },
         { "curdate", 0, "CURRENT_DATE" },
         { "curtime", 0, "LOCALTIME" },
@@ -19757,7 +19787,13 @@ static void transaction_modes(parser_t *p)
             if (take_keyword(p, "only")) p->stmt->access_mode = 1;
             else { expect_keyword(p, "write"); p->stmt->access_mode = 2; }
         } else if (take_keyword(p, "not")) expect_keyword(p, "deferrable");
-        else if (!take_keyword(p, "deferrable")) { parse_fail(p, DB_SYNTAX, "expected a transaction mode"); return; }
+        else if (take_keyword(p, "snapshot")) {
+            /* PostgreSQL's SET TRANSACTION SNAPSHOT 'id' (a slot's exported
+             * snapshot, as Debezium imports it): no snapshot is exported,
+             * so the transaction reads from its own first query on. */
+            if (p->token != TK_STRING) { parse_fail(p, DB_SYNTAX, "expected a snapshot id"); return; }
+            advance(p);
+        } else if (!take_keyword(p, "deferrable")) { parse_fail(p, DB_SYNTAX, "expected a transaction mode"); return; }
         /* Commas between modes, or PostgreSQL's spaces. */
         if (p->token == TK_COMMA) advance(p);
         else if (!keyword(p, "isolation") && !keyword(p, "read") && !keyword(p, "not") && !keyword(p, "deferrable"))

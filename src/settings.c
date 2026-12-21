@@ -993,7 +993,8 @@ static const char *const reports[][2] = {
     { "client_encoding", "UTF8" }, { "datestyle", "ISO, MDY" }, { "intervalstyle", "postgres" },
     { "timezone", "UTC" }, { "integer_datetimes", "on" }, { "max_identifier_length", "63" }, { "lc_collate", "C" },
     { "lc_ctype", "C" }, { "is_superuser", "on" }, { "application_name", "" }, { "search_path", "public" },
-    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" }
+    { "extra_float_digits", "1" }, { "block_size", "4096" }, { "max_connections", "1000" },
+    { "wal_level", "logical" }, { "max_wal_senders", "10" }, { "max_replication_slots", "10" }
 };
 
 /* A report's text, or NULL; buffer (32 bytes) holds one computed.

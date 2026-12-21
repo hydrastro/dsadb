@@ -452,8 +452,13 @@ class Stream:
                     self.first = m[1]
             else:
                 check(self.pending is not None, True, "a message outside a transaction")
-                # Each message at its own place, the Commit at its end.
-                check(start > self.place, True, ("its own LSN", start, m[0]))
+                # Each change at its own place, a Relation or Type message
+                # at the place of the change it describes (as PostgreSQL),
+                # the Commit at its end.
+                if self.pending[-1][0] in ("R", "Y"):
+                    check(start, self.place, ("the described change's LSN", start, m[0]))
+                else:
+                    check(start > self.place, True, ("its own LSN", start, m[0]))
                 if m[0] == "C":
                     check(start, m[3], "the Commit's XLogData at the commit's end")
                     check(m[2] > self.place, True, "the commit's LSN after its messages'")
