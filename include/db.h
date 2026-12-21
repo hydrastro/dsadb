@@ -248,6 +248,14 @@ typedef struct db_live_index_stats {
 } db_live_index_stats_t;
 /* Nonzero if this paged live reader opened an indexed generation. */
 int db_live_index_stats(db_t *db, db_live_index_stats_t *out);
+/* The change tails of this connection's paged tables, summed: changed
+ * slots in memory and on the private pages of paged_tail_rows, primary
+ * keys on those pages, moves to them so far, and the pages they take.
+ * Nonzero if some table has a tail. */
+typedef struct db_live_tail_stats {
+    unsigned long memory_slots, page_slots, page_keys, moves, pages;
+} db_live_tail_stats_t;
+int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out);
 /* Validate the current catalog, row IDs, live counts and primary keys.
  * On paged readers this scans the logical rows and uses a temporary key set
  * per block for ordered, disjoint ranges, or per table otherwise. */

@@ -564,9 +564,9 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
     db_edit_t *edit;
     paged_slot_t *slot;
     paged_block_t *b;
-    const live_version_t *x;
     unsigned long part;
     disk_range_t *range;
+    db_status_t status;
     size_t i;
     int base;
     d = old->table->disk;
@@ -583,8 +583,11 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
         slot->pos = (unsigned long)edit->position;
         if (i && slot->pos <= old->changes[i-1].pos)
             return db_fail(db, DB_STATE, 0, "paged edits must follow physical order");
-        x = d->tail ? live_get(d->tail, slot->pos) : NULL;
-        if (x) { slot->version = *x; slot->present = 1; }
+        if (d->tail) {
+            status = db_tail_find(d->tail->rows, slot->pos, &slot->version);
+            if (status != DB_ROW && status != DB_DONE) return status;
+            slot->present = status == DB_ROW;
+        }
         base = slot->pos < d->base_slots;
         part = base ? slot->pos / DISK_RANGE_ROWS : range_for_slot(d, slot->pos);
         if (part == DB_NONE) return db_fail(db, DB_CORRUPT, 0, "missing edited block");
@@ -613,40 +616,41 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
 {
     db_disk_table_t *d;
     live_overlay_t *tail;
-    live_version_t *x;
-    live_u32_t key;
+    live_version_t x;
+    db_status_t status;
     unsigned long pos;
     size_t i;
     paged_slot_t *slot;
     paged_block_t *b;
     d = old->table->disk;
     tail = d->tail;
-    if (tail) { db_free(db, tail->ordered); tail->ordered = NULL; }
     if (!old->had_tail) {
         release_overlay(db, d);
         tail = NULL;
     }
+    /* Undo cannot fail halfway quietly: a tail it could not restore
+     * refuses every later use (db_tail_fail). */
     for (i = 0; tail && i < old->count; i++) {
         slot = old->changes ? old->changes + i : NULL;
         pos = slot ? slot->pos : old->slots + i;
-        x = live_get(tail, pos);
-        if (!x) continue;
-        if (old->table->primary != DB_NONE && x->page != (live_u32_t)U32_MAX_VALUE)
-            live_disown(tail, x->key, pos);
-        if (x->edited) tail->edited--;
-        if (slot && slot->present) {
-            *x = slot->version;
-            if (x->edited) tail->edited++;
-        } else {
-            key = (live_u32_t)pos;
-            (void)ds_rh_map_remove(&tail->versions, &key, NULL);
+        status = db_tail_find(tail->rows, pos, &x);
+        if (status == DB_DONE) continue;
+        if (status == DB_ROW) {
+            status = DB_OK;
+            if (old->table->primary != DB_NONE && x.page != (live_u32_t)U32_MAX_VALUE)
+                status = db_tail_disown(tail->rows, x.key, pos);
+            if (status == DB_OK)
+                status = slot && slot->present ? db_tail_set(tail->rows, pos, &slot->version, &x) :
+                                                 db_tail_remove(tail->rows, pos, &x);
         }
+        if (status != DB_OK) db_tail_fail(tail->rows, status);
     }
     if (tail && old->changes && old->table->primary != DB_NONE)
         for (i = 0; i < old->count; i++) {
             slot = old->changes + i;
-            if (slot->present && slot->version.page != (live_u32_t)U32_MAX_VALUE)
-                (void)live_own(tail, slot->version.key, slot->pos);
+            if (!slot->present || slot->version.page == (live_u32_t)U32_MAX_VALUE) continue;
+            status = db_tail_own(tail->rows, slot->version.key, slot->pos);
+            if (status != DB_OK) db_tail_fail(tail->rows, status);
         }
     for (i = 0; i < ds_vec_size(&old->blocks); i++) {
         b = (paged_block_t *)ds_vec_at(&old->blocks, i);
@@ -840,10 +844,6 @@ static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, 
         pending_rewind(db, old.bytes, old.crc);
         free_metadata(db, &old);
         return status;
-    }
-    if (table->disk->tail) {
-        db_free(db, table->disk->tail->ordered);
-        table->disk->tail->ordered = NULL;
     }
     w->records++;
     status = replay_pending(db, kind, offset);

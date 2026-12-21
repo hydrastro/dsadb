@@ -1,0 +1,71 @@
+#ifndef DSADB_TAIL_H
+#define DSADB_TAIL_H
+
+/* tail.c: the slots an indexed live table changed since its last
+ * compaction, with their newest rows, and the primary keys those rows
+ * own. Each reader and writer builds its own from the log.
+ *
+ * Recent changes are hash maps in memory (level 0). Past
+ * paged_tail_rows changed slots (by default as many as a quarter of
+ * the memory budget holds) they move to level 1: B+ trees on the pages
+ * of a private temporary file, sealed like the store, read through a
+ * pager of their own, so a growing tail costs pages, not memory. */
+
+#include "internal.h"
+#include <limits.h>
+
+#if UINT_MAX >= 0xFFFFFFFFUL
+typedef unsigned int live_u32_t;
+#else
+typedef unsigned long live_u32_t;
+#endif
+
+/* The newest row of a changed slot: its bookmark (page MAX: deleted),
+ * row ID and encoded key. edited marks a slot whose original row an
+ * UPDATE or DELETE replaced; a row inserted since compaction is not.
+ * Slots, pages, offsets and IDs fit 32 bits, and IDs start at 1. */
+typedef struct live_version {
+    unsigned long key;
+    live_u32_t page, offset, id, edited;
+} live_version_t;
+
+typedef struct db_tail db_tail_t;
+
+db_status_t db_tail_open(db_t *db, db_tail_t **out);
+void db_tail_close(db_tail_t *t);
+/* DB_ROW with *out, DB_DONE when the slot has no version, else an error. */
+db_status_t db_tail_find(db_tail_t *t, unsigned long slot, live_version_t *out);
+/* A slot's version becomes x (id nonzero); prior is its version before,
+ * as db_tail_find gave it, or NULL. */
+db_status_t db_tail_set(db_tail_t *t, unsigned long slot, const live_version_t *x, const live_version_t *prior);
+/* The slot loses its version, prior. */
+db_status_t db_tail_remove(db_tail_t *t, unsigned long slot, const live_version_t *prior);
+/* DB_ROW with the slot owning an encoded key, DB_DONE, else an error. */
+db_status_t db_tail_owner(db_tail_t *t, unsigned long key, unsigned long *slot);
+db_status_t db_tail_own(db_tail_t *t, unsigned long key, unsigned long slot);
+/* The key's mapping goes if the slot still owns it (a key swap in one
+ * statement can have given it to another slot already). */
+db_status_t db_tail_disown(db_tail_t *t, unsigned long key, unsigned long slot);
+/* The owned key nearest to key: the smallest at or above it, or with
+ * reverse the largest at or below it. DB_ROW, DB_DONE or an error. */
+db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
+                            unsigned long *slot);
+/* Slots with a version, at least (a removed one can still count). */
+unsigned long db_tail_count(const db_tail_t *t);
+/* Versions with edited set. */
+unsigned long db_tail_edited(const db_tail_t *t);
+/* Whether level 1 holds anything. */
+int db_tail_spilled(const db_tail_t *t);
+/* The slots with a version in level 0, unordered, into slots (room for
+ * db_tail_count); their number. Meant for a tail that has not spilled. */
+size_t db_tail_slots(const db_tail_t *t, unsigned long *slots);
+/* Level 0 moves to level 1 once it holds more than limit slots (zero:
+ * as many as a quarter of the memory budget holds). */
+db_status_t db_tail_settle(db_tail_t *t, unsigned long limit);
+/* An undo that could not restore the tail: every later use fails with
+ * status, rather than answer from a tail that is not the log's. */
+void db_tail_fail(db_tail_t *t, db_status_t status);
+/* Adds the tail's counts to out. */
+void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out);
+
+#endif

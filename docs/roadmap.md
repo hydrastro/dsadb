@@ -229,10 +229,11 @@ privileges and policies and ranks exactly.
 
 ### Storage and transactions
 
-- **Incremental index maintenance (S03, S04).** Move changed slot and primary key metadata
-  onto pages. Publish new trees alongside pinned generations, reclaim
-  old trees safely and bound replay memory when the tail grows. Persist
-  secondary changes, reduce UNIQUE validation cost and add ranges and composite keys.
+- **Incremental index maintenance (S03, S04).** Changed slot and primary
+  key metadata [move to pages](paged-writer.md#the-change-tail-on-pages)
+  as the tail grows, so replay memory stays bounded. Publish new trees
+  alongside pinned generations and reclaim old trees safely, so that
+  compaction can run online and replay stops growing with the tail.
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads and groups undo metadata, a large UPDATE or DELETE
   stages its rows [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)

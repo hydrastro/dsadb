@@ -22,7 +22,7 @@
 #define DB_CIPHER_ITERATIONS 256000UL
 
 /* The members a page's tag names. */
-enum { DB_MEMBER_DATA = 1, DB_MEMBER_LOG = 2, DB_MEMBER_INDEX = 3, DB_MEMBER_HEAP = 4 };
+enum { DB_MEMBER_DATA = 1, DB_MEMBER_LOG = 2, DB_MEMBER_INDEX = 3, DB_MEMBER_HEAP = 4, DB_MEMBER_TAIL = 5 };
 
 void db_chacha20(const unsigned char key[32], const unsigned char nonce[12], unsigned long counter,
                  const unsigned char *in, unsigned char *out, size_t n);
@@ -95,6 +95,11 @@ void db_keyring_free(db_t *db, db_keyring_t *k);
  * (a trailer of zeros) reads as zeros. */
 db_status_t db_cipher_store(db_t *db, ds_page_store_t *store, ds_page_store_t *inner, db_keyring_t *keys,
                             unsigned member);
+/* A store of page_size pages on a private temporary file (heap.c),
+ * unlinked once open and sealed under a key of its own (*keys, else
+ * NULL) when the database is encrypted: close it, then free the key. */
+db_status_t db_private_store(db_t *db, size_t page_size, unsigned member, ds_page_store_t *store,
+                             db_keyring_t **keys);
 /* A page of store read into buf, which has DB_CIPHER_TRAILER bytes more
  * than the page: a sealed store's is opened in place, without the keys'
  * shared page; any other store's is read as it is. */

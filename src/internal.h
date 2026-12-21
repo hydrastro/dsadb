@@ -2072,6 +2072,7 @@ enum {
     DB_SETTING_HYBRID_POINT_STEP,
     DB_SETTING_PAGED_STATEMENT_ROWS,
     DB_SETTING_PAGED_STATEMENT_BATCHES,
+    DB_SETTING_PAGED_TAIL_ROWS,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */

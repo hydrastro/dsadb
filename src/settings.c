@@ -153,6 +153,9 @@
 #ifndef DSADB_DEFAULT_PAGED_STATEMENT_BATCHES
 #define DSADB_DEFAULT_PAGED_STATEMENT_BATCHES 0
 #endif
+#ifndef DSADB_DEFAULT_PAGED_TAIL_ROWS
+#define DSADB_DEFAULT_PAGED_TAIL_ROWS 0
+#endif
 #ifndef DSADB_DEFAULT_HYBRID_RECHECK_COST
 #define DSADB_DEFAULT_HYBRID_RECHECK_COST 32
 #endif
@@ -546,7 +549,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_statement_batches", SETTING_CHOICE, 0, 1, DSADB_DEFAULT_PAGED_STATEMENT_BATCHES,
       "when a paged UPDATE or DELETE past paged_statement_rows rows goes on a batch at a time: memory, once a "
       "quarter of the memory budget is in use (reading the rows again costs a second pass); always, at once",
-      NULL }
+      NULL },
+    { "paged_tail_rows", SETTING_INT, 0, 2147483647, DSADB_DEFAULT_PAGED_TAIL_ROWS,
+      "changed slots of an indexed live table kept in memory before they move to B+ trees on a private "
+      "temporary file, sealed like the store (at least 4096); zero keeps as many as a quarter of the memory "
+      "budget holds", NULL }
 };
 
 static int spec_kind(int kind)
@@ -728,7 +735,7 @@ const char *db_setting_category(int which)
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
-    case DB_SETTING_PAGED_STATEMENT_BATCHES:
+    case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

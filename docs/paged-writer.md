@@ -169,6 +169,43 @@ into a new base. Close all paged readers before an explicit checkpoint.
 See [checkpoint pressure and retries](live-views.md#checkpoint-pressure-and-retries)
 for the optional WAL limit and retry behavior.
 
+## The change tail on pages
+
+Each reader and writer keeps, for every indexed table, the slots that
+changed since the last compaction: their newest rows' bookmarks, row
+IDs and keys, and which slot owns each changed primary key (`tail.c`).
+Recent changes are hash maps in memory. Past `paged_tail_rows` changed
+slots (zero, the default, as many as a quarter of the memory budget
+holds at 146 bytes a slot; at least 4096) they move to three B+ trees,
+DSA's paged B+ tree on the pages of private temporary files in the
+temporary directory, unlinked once open and sealed under a key of their
+own when the store is encrypted: the versions by slot, the owners by
+key, and the owners again under their keys' complements, so that the
+largest key at or below one is a forward walk too. A later change goes
+to memory again and shadows the pages until the next move. A bitmap
+over slots and a Bloom filter over the keys on pages (16 bits a key)
+spare lookups of unchanged rows a trip to the pages, which their own
+pagers cache (a sixteenth of the memory budget between them). Readers
+of the tail see one table either way.
+
+On a million-row table with half its rows updated since compaction, a
+reader under a 16 MiB budget opens the store and sums the table in
+1.3 s holding 7.9 MB here (1.2 s and 69 MB with the tail in memory under
+1 GiB); a primary-key lookup from Python took 14.6 µs instead of
+12.3 µs, ordered reads of ten keys up and down 34 and 37 µs. Updating
+half the rows under 64 MiB takes 1.8 s with a peak of 57 MB; with the
+tail in memory it needed 200 MiB. Replay still reads the whole tail,
+and lookups grow slower as it grows: compact the table now and then.
+An undo that cannot restore a tail (an I/O error on its pages, say)
+leaves the table refusing reads until the database is reopened, rather
+than answering from changes that are not the log's.
+
+`db_live_tail_stats` (Python `live_tail_stats`, CLI `--scan-stats`)
+sums the tails: slots in memory and on pages, keys on pages, moves and
+pages. `tests/paged_tail.py` runs random histories with the least
+`paged_tail_rows`, key moves and swaps, savepoints and rollbacks
+included, against a resident copy, and readers that replay under 4 MiB.
+
 ## Offline migration and compaction
 
 Close all connections first. Back up the directory before maintenance.
@@ -295,12 +332,13 @@ them all (158 MB at the peak) and about 10% more a batch at a time
 (60 MB); deleting a third took 0.35 s with 59 MB at the peak (47 MB in
 batches), where holding the deleted rows had taken 0.43 s and 112 MB.
 
-Each distinct changed slot keeps a compact version in memory until the
-next compaction: 64 bytes of hash entries (a 24-byte version under a
-32-bit slot, a 32-bit owner under its encoded key; the edits of indexed
-tables live in the version), 73 to 146 bytes as the tables fill; half
-a million updated rows retain 69 MB here, 140 MB before. These slots,
-their undo metadata,
+Each distinct changed slot keeps a compact version until the next
+compaction (see [the change tail](#the-change-tail-on-pages)): in
+memory, 64 bytes of hash entries (a 24-byte version under a 32-bit
+slot, a 32-bit owner under its encoded key; the edits of indexed tables
+live in the version), 73 to 146 bytes as the tables fill; half a million
+updated rows retain 69 MB here, 140 MB before. Past `paged_tail_rows`
+they move to pages. Undo metadata,
 savepoints, checksums and WAL frame locations can still exhaust memory,
 and so can an INSERT's rows and RETURNING batches. Prefer a sequence of
 statements inside BEGIN for bulk inserts. Optional change-stream capture

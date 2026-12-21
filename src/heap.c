@@ -141,6 +141,42 @@ static int temp_file(const char *directory)
     return -1;
 }
 
+/* A page store on a private temporary file, unlinked once open, sealed
+ * under a key of its own (*keys, else NULL) when the database is
+ * encrypted. Close the store, then free the key. */
+db_status_t db_private_store(db_t *db, size_t page_size, unsigned member, ds_page_store_t *store,
+                             db_keyring_t **keys)
+{
+    ds_page_store_t inner;
+    ds_status_t rc;
+    db_status_t status;
+    int fd;
+    *keys = NULL;
+    fd = temp_file(db->temp_directory);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a private temporary file");
+    if (!db_store_keys(db)) {
+        rc = ds_page_store_posix_fd(store, fd, page_size, &db->context);
+        if (rc == DS_OK) return DB_OK;
+        close(fd);
+        return rc == DS_ERR_ALLOC ? db_alloc_error(db) : db_fail(db, DB_IO, 0, "private temporary file I/O failed");
+    }
+    *keys = db_keyring_ephemeral(db);
+    if (!*keys) { close(fd); return db->error.code; }
+    rc = ds_page_store_posix_fd(&inner, fd, page_size + DB_CIPHER_TRAILER, &db->context);
+    if (rc != DS_OK) {
+        close(fd);
+        status = rc == DS_ERR_ALLOC ? db_alloc_error(db) : db_fail(db, DB_IO, 0, "private temporary file I/O failed");
+    } else {
+        status = db_cipher_store(db, store, &inner, *keys, member);
+        if (status != DB_OK) ds_page_store_close(&inner);
+    }
+    if (status != DB_OK) {
+        db_keyring_free(db, *keys);
+        *keys = NULL;
+    }
+    return status;
+}
+
 static db_status_t pager_start(db_t *db, db_heap_t *h)
 {
     ds_status_t rc;

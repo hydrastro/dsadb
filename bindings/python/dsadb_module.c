@@ -2464,6 +2464,17 @@ static PyObject *Connection_get_live_index_stats(Connection *c, void *closure)
         "changed_slots", stats.changed_slots, "changed_blocks", stats.changed_blocks);
 }
 
+static PyObject *Connection_get_live_tail_stats(Connection *c, void *closure)
+{
+    db_live_tail_stats_t stats;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_live_tail_stats(c->db, &stats)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k}", "memory_slots", stats.memory_slots,
+        "page_slots", stats.page_slots, "page_keys", stats.page_keys, "moves", stats.moves,
+        "pages", stats.pages);
+}
+
 static PyObject *Connection_get_changes(Connection *c, void *closure)
 {
     (void)closure;
@@ -2653,6 +2664,8 @@ static PyGetSetDef Connection_getset[] = {
     {"paged_spill_stats", (getter)Connection_get_paged_spill_stats, NULL, "Private transaction I/O or None.", NULL},
     {"paged_write_stats", (getter)Connection_get_paged_write_stats, NULL, "Paged write counters or None.", NULL},
     {"live_index_stats", (getter)Connection_get_live_index_stats, NULL, "Live index replay counters or None.", NULL},
+    {"live_tail_stats", (getter)Connection_get_live_tail_stats, NULL,
+     "Changed slots of paged tables in memory and on pages, or None.", NULL},
     {"indexed_stats", (getter)Connection_get_indexed_stats, NULL, "Indexed page I/O since open.", NULL},
     {"search_stats", (getter)Connection_get_search_stats, NULL, "Search work in the last execute.", NULL},
     {"changes", (getter)Connection_get_changes, NULL, "Rows changed by the last execute(many).", NULL},
