@@ -19,6 +19,7 @@
 #include "tail.h"
 #include "cipher.h"
 
+#include <dsa/structures/ab_tree.h>
 #include <dsa/structures/paged_btree.h>
 #include <dsa/structures/pager.h>
 #include <dsa/structures/rh_map.h>
@@ -33,6 +34,7 @@
 #define BLOOM_BITS_PER_KEY 16UL
 #define BLOOM_MAX_BITS (1UL << 30)
 #define BLOOM_PROBES 7
+#define CODE_BYTES_AT_WORST 16UL     /* A level-0 code, its tree's nodes included. */
 
 enum { TREE_VERSIONS, TREE_OWNERS, TREE_MIRROR, TREES };
 
@@ -62,6 +64,13 @@ struct db_tail {
     live_level1_t *level1;
     unsigned long moves;
     db_status_t failed;
+    /* Codes (tail.h): a level-0 tree and, once they moved, a level-1 one
+     * for each of code_sets posting columns. */
+    size_t code_sets;
+    ds_ab_tree_t *codes0;
+    live_tree_t *codes1;
+    unsigned long code0_count, codes_moved;
+    int codes_dropped;
 };
 
 typedef struct owner_entry {
@@ -142,9 +151,22 @@ static void level1_close(db_t *db, live_level1_t *l)
     db_free(db, l);
 }
 
+static void codes_close(db_tail_t *t)
+{
+    size_t i;
+    for (i = 0; t->codes0 && i < t->code_sets; i++) ds_ab_destroy(&t->codes0[i]);
+    for (i = 0; t->codes1 && i < t->code_sets; i++) tree_close(t->db, &t->codes1[i]);
+    db_free(t->db, t->codes0);
+    db_free(t->db, t->codes1);
+    t->codes0 = NULL;
+    t->codes1 = NULL;
+    t->code0_count = 0;
+}
+
 void db_tail_close(db_tail_t *t)
 {
     if (!t) return;
+    codes_close(t);
     ds_rh_map_destroy(&t->versions);
     ds_rh_map_destroy(&t->owners);
     db_free(t->db, t->ordered);
@@ -657,10 +679,168 @@ static db_status_t move_owners(db_tail_t *t)
     return status;
 }
 
+/* ---- codes ------------------------------------------------------------ */
+
+static int compare_words(const void *a, const void *b, void *user)
+{
+    unsigned long x, y;
+    (void)user;
+    x = *(const unsigned long *)a;
+    y = *(const unsigned long *)b;
+    return (x > y) - (x < y);
+}
+
+static void codes_drop(db_tail_t *t)
+{
+    codes_close(t);
+    t->codes_dropped = 1;
+}
+
+db_status_t db_tail_codes(db_tail_t *t, size_t sets)
+{
+    db_status_t saved;
+    size_t i;
+    if (t->code_sets || t->codes_dropped || !sets) return DB_OK;
+    saved = t->db->allocation_error;
+    t->code_sets = sets;
+    t->codes0 = (ds_ab_tree_t *)db_calloc(t->db, sets, sizeof(*t->codes0));
+    for (i = 0; t->codes0 && i < sets; i++)
+        if (ds_ab_init(&t->codes0[i], 16, 64, sizeof(unsigned long), compare_words, NULL, &t->db->context) !=
+            DS_OK) {
+            while (i) ds_ab_destroy(&t->codes0[--i]);
+            db_free(t->db, t->codes0);
+            t->codes0 = NULL;
+        }
+    if (!t->codes0) {
+        codes_drop(t);
+        t->db->allocation_error = saved;
+    }
+    return DB_OK;
+}
+
+int db_tail_coded(const db_tail_t *t)
+{
+    return t && t->codes0 && !t->codes_dropped && !t->failed;
+}
+
+int db_tail_codes_dropped(const db_tail_t *t)
+{
+    return t && t->codes_dropped;
+}
+
+void db_tail_code(db_tail_t *t, size_t set, unsigned long word)
+{
+    db_status_t saved;
+    ds_status_t rc;
+    if (!db_tail_coded(t) || set >= t->code_sets) return;
+    saved = t->db->allocation_error;
+    rc = ds_ab_insert(&t->codes0[set], &word);
+    if (rc == DS_OK) t->code0_count++;
+    else if (rc != DS_EXISTS) {
+        codes_drop(t);
+        t->db->allocation_error = saved;
+    }
+}
+
+db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsigned long hi, unsigned long **slots,
+                               size_t *count, size_t *capacity)
+{
+    ds_ab_cursor_t cursor;
+    ds_pbtree_iter_t it;
+    const unsigned long *item;
+    unsigned long word, *bigger;
+    ds_status_t rc;
+    int level;
+    if (!db_tail_coded(t) || set >= t->code_sets) return DB_OK;
+    for (level = 0; level < 2; level++) {
+        if (level == 1 && (!t->codes1 || !ds_pbtree_size(&t->codes1[set].tree))) break;
+        rc = DS_OK;
+        if (level == 0) ds_ab_cursor_seek(&t->codes0[set], &lo, &cursor);
+        else rc = ds_pbtree_iter_init(&it, &t->codes1[set].tree, lo);
+        for (;;) {
+            if (level == 0) {
+                item = (const unsigned long *)ds_ab_cursor_item(&cursor);
+                if (!item || *item > hi) break;
+                word = *item;
+            } else {
+                if (rc != DS_OK || !ds_pbtree_iter_valid(&it) || it.key > hi) break;
+                word = it.key;
+            }
+            if (*count == *capacity) {
+                size_t room;
+                room = *capacity ? 2 * *capacity : 64;
+                bigger = (unsigned long *)db_alloc(t->db, room * sizeof(unsigned long));
+                if (!bigger) {
+                    if (level == 1) ds_pbtree_iter_destroy(&it);
+                    return db_alloc_error(t->db);
+                }
+                if (*count) memcpy(bigger, *slots, *count * sizeof(unsigned long));
+                db_free(t->db, *slots);
+                *slots = bigger;
+                *capacity = room;
+            }
+            (*slots)[(*count)++] = word & LIVE_MAX;
+            if (level == 0) ds_ab_cursor_next(&cursor);
+            else rc = ds_pbtree_iter_next(&it);
+        }
+        if (level == 1) {
+            ds_pbtree_iter_destroy(&it);
+            if (rc != DS_OK) return tree_error(t->db, rc);
+        }
+    }
+    return DB_OK;
+}
+
+/* Level 0's codes onto the pages: in order, each tree emptied once its
+ * words are there. Failing, the codes are given up, not the change. */
+static void move_codes(db_tail_t *t)
+{
+    ds_ab_cursor_t cursor;
+    const unsigned long *item;
+    unsigned char none;
+    db_status_t saved;
+    size_t i, frames;
+    ds_status_t rc;
+    saved = t->db->allocation_error;
+    if (!t->codes1) {
+        t->codes1 = (live_tree_t *)db_calloc(t->db, t->code_sets, sizeof(*t->codes1));
+        frames = t->db->config.memory_limit / 32 / t->code_sets / TREE_PAGE;
+        if (frames < 16) frames = 16;
+        if (frames > 1024) frames = 1024;
+        for (i = 0; t->codes1 && i < t->code_sets; i++)
+            if (tree_open(t->db, &t->codes1[i], frames, 1) != DB_OK) break;
+        if (!t->codes1 || i < t->code_sets) {
+            db_clear_error(t->db);
+            t->db->allocation_error = saved;
+            codes_drop(t);
+            return;
+        }
+    }
+    none = 0;
+    for (i = 0; i < t->code_sets; i++) {
+        ds_ab_cursor_first(&t->codes0[i], &cursor);
+        while ((item = (const unsigned long *)ds_ab_cursor_item(&cursor)) != NULL) {
+            rc = ds_pbtree_put(&t->codes1[i].tree, *item, &none);
+            if (rc != DS_OK && rc != DS_EXISTS) {
+                t->db->allocation_error = saved;
+                codes_drop(t);
+                return;
+            }
+            ds_ab_cursor_next(&cursor);
+        }
+        ds_ab_clear(&t->codes0[i]);
+    }
+    t->code0_count = 0;
+    t->codes_moved++;
+}
+
 db_status_t db_tail_settle(db_tail_t *t, unsigned long limit)
 {
     db_status_t status;
     if (t->failed) return refused(t);
+    if (db_tail_coded(t) && t->code0_count > LEVEL0_MIN &&
+        t->code0_count > t->db->config.memory_limit / 16 / CODE_BYTES_AT_WORST)
+        move_codes(t);
     if (!limit) limit = (unsigned long)(t->db->config.memory_limit / 4 / SLOT_BYTES_AT_WORST);
     if (limit < LEVEL0_MIN) limit = LEVEL0_MIN;
     if (ds_rh_map_size(&t->versions) <= limit && ds_rh_map_size(&t->owners) <= limit) return DB_OK;
@@ -681,6 +861,13 @@ void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out)
     while (ds_rh_map_next(&t->versions, &i, &k, &v))
         out->memory_slots += ((const live_version_t *)v)->id != 0;
     out->moves += t->moves;
+    if (db_tail_coded(t)) {
+        out->codes += t->code0_count;
+        for (i = 0; t->codes1 && i < t->code_sets; i++) {
+            out->codes += ds_pbtree_size(&t->codes1[i].tree);
+            out->pages += ds_page_store_count(&t->codes1[i].store);
+        }
+    } else if (t->codes_dropped) out->codes_dropped++;
     if (!t->level1) return;
     out->page_slots += ds_pbtree_size(&t->level1->trees[TREE_VERSIONS].tree);
     out->page_keys += ds_pbtree_size(&t->level1->trees[TREE_OWNERS].tree);

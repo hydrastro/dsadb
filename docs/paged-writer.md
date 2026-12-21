@@ -212,10 +212,10 @@ leaves the table refusing reads until the database is reopened, rather
 than answering from changes that are not the log's.
 
 For each column with postings the tail also keeps the keys of the
-versions it records, a word each in an ordered tree in memory, so that
-a secondary probe reads only the changed slots that held its keys
+versions it records, a word each in an ordered tree, so that a
+secondary probe reads only the changed slots that held its keys
 ([how](paged-secondary.md)); past a sixteenth of the memory budget they
-are given up and probes read every changed slot.
+move to B+ trees on private pages too.
 
 `db_live_tail_stats` (Python `live_tail_stats`, CLI `--scan-stats`)
 sums the tails: slots in memory and on pages, keys on pages, moves and

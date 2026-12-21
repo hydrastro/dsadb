@@ -60,12 +60,15 @@ than a sequential scan.
   version, and passes over the base postings of other changed slots. On
   a 200,000-row table with half its rows updated, an equality probe took
   77 ms reading every row and now takes under 1 ms, as on a clean
-  table. Past a sixteenth of the memory budget the codes are given up
-  (`tail_codes_dropped` in `--scan-stats`, `codes_dropped` in Python's
-  `live_tail_stats`); the cursor then reads every changed slot, sorting
-  at most 4,096 of them, and scans instead if the list needs more than a
-  quarter of the remaining memory budget, or if more than 32 slots
-  changed and they cover over a quarter of the table.
+  table. Past a sixteenth of the memory budget the codes move to B+
+  trees on the tail's private pages, as its versions do, so they cost
+  pages, not memory. Should memory or a page refuse one, the table's
+  codes are given up (`tail_codes_dropped` in `--scan-stats`,
+  `codes_dropped` in Python's `live_tail_stats`); the cursor then reads
+  every changed slot, sorting at most 4,096 of them, and scans instead
+  if the list needs more than a quarter of the remaining memory budget,
+  or if more than 32 slots changed and they cover over a quarter of the
+  table.
 - A writer with the setting enabled on a v2 base accepts ordinary
   single-column integer B-tree and hash indexes, and those on the typed
   columns the base has postings for, and composite ones whose first column
@@ -175,15 +178,14 @@ the changed slots and earlier pending changes among them, and compares
 it exactly, so a check reads a few rows rather than the table: an
 INSERT staged a batch at a time no longer reads every earlier batch's
 rows for each new one (300,000 rows with a UNIQUE column, batched, took
-0.9 s, where they took 2.0 s). A NULL
-key of a NULLS NOT DISTINCT constraint has no posting, and a cursor
-needs memory for a stripe's postings and the tail's codes or few enough
-changed slots (as for reads above): the remaining sets share one pass
-over the visible rows, the only check with the setting off. A base
+0.9 s, where they took 2.0 s; under 48 MiB, 1.5 s instead of 2.2 s).
+A NULL key of a NULLS NOT DISTINCT constraint has no posting, and a
+cursor needs memory for a stripe's postings and the tail's codes or few
+enough changed slots (as for reads above): the remaining sets share one
+pass over the visible rows, the only check with the setting off. A base
 built from an empty table has no postings, so its first rows are
-checked that way. On memory pressure the writer
-retries in smaller groups before staging. At worst it checks one
-constraint at a time.
+checked that way. On memory pressure the writer retries in smaller
+groups before staging. At worst it checks one constraint at a time.
 
 `python3 bench/paged_unique.py --rows 100000` checks row counts and
 measures unrelated updates, swaps, fresh keys and inserts with the

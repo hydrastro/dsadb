@@ -65,6 +65,22 @@ db_status_t db_tail_settle(db_tail_t *t, unsigned long limit);
 /* An undo that could not restore the tail: every later use fails with
  * status, rather than answer from a tail that is not the log's. */
 void db_tail_fail(db_tail_t *t, db_status_t status);
+/* Codes: for each of a table's posting columns, the words key << 32 |
+ * slot of the versions recorded (keys and slots fit 32 bits), every one
+ * kept, so a superset of the current ones. Level 0 is an ordered tree
+ * per column in memory; past a sixteenth of the memory budget they move
+ * to B+ trees on private pages, as versions do. db_tail_codes sets the
+ * columns' number once; a refusal (memory, I/O) gives the codes up
+ * (db_tail_coded is then 0 for good: they would miss one). */
+db_status_t db_tail_codes(db_tail_t *t, size_t sets);
+int db_tail_coded(const db_tail_t *t);
+/* Whether codes were set and given up. */
+int db_tail_codes_dropped(const db_tail_t *t);
+void db_tail_code(db_tail_t *t, size_t set, unsigned long word);
+/* The slots of set's words in [lo, hi], from both levels, appended to
+ * *slots (*count used of *capacity, grown): unordered, maybe repeated. */
+db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsigned long hi, unsigned long **slots,
+                               size_t *count, size_t *capacity);
 /* Adds the tail's counts to out. */
 void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out);
 

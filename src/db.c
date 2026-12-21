@@ -1283,8 +1283,12 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
     if (status == DB_OK) status = db_ivm_guard(stmt);
     if (status == DB_OK && db->writer && !db_paged_allowed(stmt))
         status = db_fail(db, DB_STATE, 0, "statement requires a resident writer");
+    /* A reader takes SELECTs and the session's own statements: cursors,
+     * prepared names, time zone, schema, authorization, and SET, RESET
+     * and the other no-ops marked as sessions' (cursor_flags 3). */
     if (status == DB_OK && db->read_store && !db->writer && (stmt->kind != ST_SELECT || stmt->has_delta) &&
         !(db->paged_layout_rules && stmt->kind == ST_UPDATE) &&
+        !(stmt->kind == ST_MAINTENANCE && stmt->cursor_flags == 3) &&
         stmt->kind != ST_PREPARE && stmt->kind != ST_DEALLOCATE && stmt->kind != ST_DISCARD &&
         stmt->kind != ST_SET_ZONE &&
         stmt->kind != ST_DECLARE_CURSOR && stmt->kind != ST_CLOSE_CURSOR && stmt->kind != ST_MOVE_CURSOR &&

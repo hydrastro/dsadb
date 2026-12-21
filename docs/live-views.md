@@ -5,6 +5,9 @@ can share an indexed live directory on a local Linux filesystem. Each reader
 sees exactly the commits visible at open, including when it first reads a
 page much later. Close and reopen for a newer view. A reader can survive
 the writer closing, crashing or being replaced by another paged writer.
+A reader runs queries and the session's own statements: cursors,
+prepared statements, `SET` and `RESET` of settings (`SET
+paged_secondary = on`, say), time zones and search paths.
 
 This is the storage part of S11. It supports overlapping handles in one
 process and across processes. Calls on any one handle still require external

@@ -9,8 +9,7 @@ savepoints and rollbacks, the paged table answers as the resident copy
 does: whole tables, point lookups, ranges, ascending and descending
 ordered reads with LIMIT, MIN and MAX, secondary equalities, ranges and
 IN lists (which the tail's codes keep on the index however long the
-tail, until they outgrow their share of the budget), and integrity
-checks. Readers
+tail), and integrity checks. Readers
 that replay the same log under a 4 MiB budget, which moves the tail to
 pages as it replays, answer the same; the whole tail in memory would
 not fit that budget.
@@ -139,10 +138,10 @@ def history(root):
             moves[0] = max(moves[0], stats["moves"])
             assert stats["memory_slots"] <= 4096 + 9000 + 400, stats
             # The tail's codes keep the secondary probe however long the
-            # tail, until they outgrow their share of the budget.
+            # tail.
             plan = "\n".join(str(row[0]) for row in p.execute("EXPLAIN SELECT k FROM t WHERE a = 5"))
-            assert ("SECONDARY KEY" in plan) == (stats["codes_dropped"] == 0), (stats, plan)
-            codes[stats["codes_dropped"] == 0] = codes.get(stats["codes_dropped"] == 0, 0) + 1
+            assert "SECONDARY KEY" in plan and not stats["codes_dropped"], (stats, plan)
+            codes[True] = codes.get(True, 0) + 1
             CHECKS[0] += 1
     assert seen.get("done", 0) > 120, seen
     assert moves[0] > 3, moves
@@ -156,6 +155,7 @@ def readers(paged, shadow):
     rng = random.Random(5)
     with dsadb.connect(live=str(paged), reader=True, memory_limit=4 << 20) as p, \
             dsadb.connect(live=str(shadow), reader=True, memory_limit=256 << 20) as r:
+        p.execute("SET paged_secondary = on")    # A reader takes SET.
         for _ in range(6):
             compare(p, r, rng, "small reader")
         check(p.execute("SELECT COUNT(*), SUM(a), MIN(k), MAX(k) FROM t"),
@@ -164,7 +164,11 @@ def readers(paged, shadow):
         assert used < 4 << 20, used
         stats = p.live_tail_stats
         assert stats["moves"] > 0 and stats["page_slots"] > 20000 and stats["page_keys"] > 5000, stats
-        CHECKS[0] += 2
+        # The secondary keys moved to pages too, and still keep the probe.
+        assert stats["codes"] > 10000 and not stats["codes_dropped"], stats
+        plan = "\n".join(str(row[0]) for row in p.execute("EXPLAIN SELECT k FROM t WHERE a = 5"))
+        assert "SECONDARY KEY" in plan, plan
+        CHECKS[0] += 3
     with dsadb.connect(live=str(paged), reader=True, memory_limit=256 << 20) as big:
         check(big.execute(ALL), r_all(shadow), "roomy reader")
         roomy = big.memory_stats["used"]
