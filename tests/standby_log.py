@@ -11,6 +11,8 @@ waits. A standby killed with records received and not applied applies
 them from its log once it starts again; a standby's store started as a
 primary applies them first; and the log goes once all is applied.
 
+Without psycopg the test is skipped.
+
 Usage: standby_log.py DSADB_CLI
 """
 import os
@@ -22,6 +24,13 @@ import sys
 import tempfile
 import threading
 import time
+import importlib.util
+
+# Optional, as the other tests that need a PostgreSQL client: without
+# psycopg (a plain Python, as the flake's check has) the test is skipped.
+if importlib.util.find_spec("psycopg") is None:
+    print("standby log: skipped (no psycopg)")
+    sys.exit(0)
 
 import psycopg
 

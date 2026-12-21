@@ -89,7 +89,8 @@ if missing:
     print("debezium: skipped (no %s)" % ", ".join(missing))
     sys.exit(0)
 import psycopg
-if subprocess.run(["java", "-version"], capture_output=True).returncode != 0:
+import shutil
+if not shutil.which("java") or subprocess.run(["java", "-version"], capture_output=True).returncode != 0:
     print("debezium: skipped (no java)")
     sys.exit(0)
 
