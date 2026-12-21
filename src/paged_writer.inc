@@ -2,10 +2,11 @@
  * byte encoder, indexed cursor and sparse replay maps with crash recovery.
  * A statement publishes new bookmarks only after checking its entire set
  * of proposed rows. The WAL receives one segment per transaction. */
+/* A changed slot's live version before the statement, if it had one. */
 typedef struct paged_slot {
-    unsigned long pos, version[6];
-    disk_location_t location;
-    int edited;
+    unsigned long pos;
+    live_version_t version;
+    int present;
 } paged_slot_t;
 
 typedef struct paged_block {
@@ -563,9 +564,9 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
     db_edit_t *edit;
     paged_slot_t *slot;
     paged_block_t *b;
-    unsigned long *v, part;
+    const live_version_t *x;
+    unsigned long part;
     disk_range_t *range;
-    disk_location_t *loc;
     size_t i;
     int base;
     d = old->table->disk;
@@ -582,10 +583,8 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
         slot->pos = (unsigned long)edit->position;
         if (i && slot->pos <= old->changes[i-1].pos)
             return db_fail(db, DB_STATE, 0, "paged edits must follow physical order");
-        loc = (disk_location_t *)ds_rh_map_get(&d->edits, &slot->pos);
-        if (loc) { slot->location = *loc; slot->edited = 1; }
-        v = d->tail ? (unsigned long *)ds_rh_map_get(&d->tail->versions, &slot->pos) : NULL;
-        if (v) memcpy(slot->version, v, sizeof(slot->version));
+        x = d->tail ? live_get(d->tail, slot->pos) : NULL;
+        if (x) { slot->version = *x; slot->present = 1; }
         base = slot->pos < d->base_slots;
         part = base ? slot->pos / DISK_RANGE_ROWS : range_for_slot(d, slot->pos);
         if (part == DB_NONE) return db_fail(db, DB_CORRUPT, 0, "missing edited block");
@@ -614,7 +613,9 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
 {
     db_disk_table_t *d;
     live_overlay_t *tail;
-    unsigned long pos, *v, *owner;
+    live_version_t *x;
+    live_u32_t key;
+    unsigned long pos;
     size_t i;
     paged_slot_t *slot;
     paged_block_t *b;
@@ -625,27 +626,27 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
         release_overlay(db, d);
         tail = NULL;
     }
-    for (i = 0; i < old->count; i++) {
+    for (i = 0; tail && i < old->count; i++) {
         slot = old->changes ? old->changes + i : NULL;
         pos = slot ? slot->pos : old->slots + i;
-        if (slot && slot->edited)
-            (void)ds_rh_map_put(&d->edits, &pos, &slot->location);
-        else if (slot) (void)ds_rh_map_remove(&d->edits, &pos, NULL);
-        if (!tail) continue;
-        v = (unsigned long *)ds_rh_map_get(&tail->versions, &pos);
-        if (!v) continue;
-        if (old->table->primary != DB_NONE && v[0] != U32_MAX_VALUE) {
-            owner = (unsigned long *)ds_rh_map_get(&tail->owners, v + 4);
-            if (owner && *owner == pos) (void)ds_rh_map_remove(&tail->owners, v + 4, NULL);
+        x = live_get(tail, pos);
+        if (!x) continue;
+        if (old->table->primary != DB_NONE && x->page != (live_u32_t)U32_MAX_VALUE)
+            live_disown(tail, x->key, pos);
+        if (x->edited) tail->edited--;
+        if (slot && slot->present) {
+            *x = slot->version;
+            if (x->edited) tail->edited++;
+        } else {
+            key = (live_u32_t)pos;
+            (void)ds_rh_map_remove(&tail->versions, &key, NULL);
         }
-        if (slot && slot->version[2]) memcpy(v, slot->version, sizeof(slot->version));
-        else (void)ds_rh_map_remove(&tail->versions, &pos, NULL);
     }
     if (tail && old->changes && old->table->primary != DB_NONE)
         for (i = 0; i < old->count; i++) {
             slot = old->changes + i;
-            if (slot->version[2])
-                (void)ds_rh_map_put(&tail->owners, slot->version + 4, &slot->pos);
+            if (slot->present && slot->version.page != (live_u32_t)U32_MAX_VALUE)
+                (void)live_own(tail, slot->version.key, slot->pos);
         }
     for (i = 0; i < ds_vec_size(&old->blocks); i++) {
         b = (paged_block_t *)ds_vec_at(&old->blocks, i);

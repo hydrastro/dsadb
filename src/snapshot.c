@@ -7,6 +7,7 @@
 #include "cipher.h"
 #include "postings.h"
 #include <dsa/algorithms/hash.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1654,14 +1655,32 @@ typedef struct disk_range {
     size_t estimate;               /* Upper bound of the decoded block's bytes. */
 } disk_range_t;
 
+#if UINT_MAX >= 0xFFFFFFFFUL
+typedef unsigned int live_u32_t;
+#else
+typedef unsigned long live_u32_t;
+#endif
+
+/* The newest row of a changed slot: its bookmark (page MAX: deleted),
+ * row ID and encoded key. edited marks a slot whose original row an
+ * UPDATE or DELETE replaced; a row inserted since compaction is not.
+ * Slots, pages, offsets and IDs fit 32 bits. Each changed slot costs
+ * its entries in versions and owners, so they stay this small. */
+typedef struct live_version {
+    unsigned long key;
+    live_u32_t page, offset, id, edited;
+} live_version_t;
+
 /* Only the post-compaction changes need in-memory entries. The old
- * runs remain immutable. A version is a bookmark like a point entry,
- * with word 5 set to MAX for a WAL row whose ID is implicit. */
+ * runs remain immutable. Readers see a version as a bookmark like a
+ * point entry, with word 5 set to MAX for a WAL row whose ID is
+ * implicit. Indexed tables keep their edits here, not in disk->edits. */
 typedef struct live_overlay {
     unsigned long *ordered;        /* sorted live tail keys, built on first ordered probe */
-    ds_rh_map_t versions;           /* physical slot -> latest bookmark or deletion */
-    ds_rh_map_t owners;             /* encoded primary key -> physical slot */
+    ds_rh_map_t versions;           /* 32-bit physical slot -> live_version_t */
+    ds_rh_map_t owners;             /* encoded primary key -> 32-bit physical slot */
     ds_rh_map_t blocks;             /* changed base block -> widened bounds and live count */
+    unsigned long edited;           /* versions with edited set */
 } live_overlay_t;
 
 typedef struct db_disk_table {
@@ -1680,6 +1699,78 @@ typedef struct db_disk_table {
     unsigned char *touched;        /* Ranges a whole-table scan has decoded. */
     size_t estimate;               /* Sum of the ranges' estimates. */
 } db_disk_table_t;
+
+static unsigned long live_slot_hash(const void *key, void *user)
+{
+    (void)user;
+    return (unsigned long)*(const live_u32_t *)key;
+}
+
+static bool live_slot_equal(const void *a, const void *b, void *user)
+{
+    (void)user;
+    return *(const live_u32_t *)a == *(const live_u32_t *)b;
+}
+
+static live_version_t *live_get(const live_overlay_t *tail, unsigned long slot)
+{
+    live_u32_t key;
+    key = (live_u32_t)slot;
+    return (live_version_t *)ds_rh_map_get(&tail->versions, &key);
+}
+
+/* The slot that owns an encoded primary key in the tail, if any. */
+static int live_owner(const live_overlay_t *tail, unsigned long key, unsigned long *slot)
+{
+    const live_u32_t *owner;
+    owner = (const live_u32_t *)ds_rh_map_get(&tail->owners, &key);
+    if (!owner) return 0;
+    *slot = (unsigned long)*owner;
+    return 1;
+}
+
+static void live_disown(live_overlay_t *tail, unsigned long key, unsigned long slot)
+{
+    unsigned long owner;
+    if (live_owner(tail, key, &owner) && owner == slot) (void)ds_rh_map_remove(&tail->owners, &key, NULL);
+}
+
+static ds_status_t live_own(live_overlay_t *tail, unsigned long key, unsigned long slot)
+{
+    live_u32_t value;
+    value = (live_u32_t)slot;
+    return ds_rh_map_put(&tail->owners, &key, &value);
+}
+
+/* The words a reader sees: page, offset, row ID, slot, key and MAX. */
+static void live_words(const live_version_t *x, unsigned long slot, unsigned long *v)
+{
+    v[0] = (unsigned long)x->page;
+    v[1] = (unsigned long)x->offset;
+    v[2] = (unsigned long)x->id;
+    v[3] = slot;
+    v[4] = x->key;
+    v[5] = U32_MAX_VALUE;
+}
+
+/* The replacement of a slot's original row (page MAX: deleted), or NULL. */
+static const disk_location_t *disk_edit(const db_disk_table_t *disk, unsigned long slot,
+                                        disk_location_t *buffer)
+{
+    const live_version_t *x;
+    if (!disk->index) return (const disk_location_t *)ds_rh_map_get(&disk->edits, &slot);
+    x = disk->tail ? live_get(disk->tail, slot) : NULL;
+    if (!x || !x->edited) return NULL;
+    buffer->page = (unsigned long)x->page;
+    buffer->offset = (size_t)x->offset;
+    return buffer;
+}
+
+static unsigned long disk_edit_count(const db_disk_table_t *disk)
+{
+    if (!disk->index) return (unsigned long)ds_rh_map_size(&disk->edits);
+    return disk->tail ? disk->tail->edited : 0;
+}
 
 /* A decoded block: the live rows of one range with their IDs and physical
  * slots, after edits. Key lookups that select at most two blocks read the
@@ -1772,7 +1863,7 @@ static size_t posting_ordinal(const db_table_t *table, size_t column)
     disk = table->disk;
     n = disk->tail ? ds_rh_map_size(&disk->tail->versions) : 0;
     if (disk->slots < disk->base_slots || disk->slots - disk->base_slots > n ||
-        table->holes > n || ds_rh_map_size(&disk->edits) > n ||
+        table->holes > n || disk_edit_count(disk) > n ||
         n > 4096 || (n > 32 && n > disk->slots / 4)) return DB_NONE;
     for (i = 0; i < disk->secondary.count; i++)
         if (disk->secondary.columns[i] == column) return i;
@@ -2064,14 +2155,21 @@ static db_status_t overlay_map(db_t *db, ds_rh_map_t *map, size_t width)
 
 static db_status_t start_overlay(db_t *db, db_disk_table_t *disk)
 {
+    ds_rh_map_config_t config;
     db_status_t status;
     live_overlay_t *tail;
     if (disk->tail) return DB_OK;
     tail = (live_overlay_t *)db_calloc(db, 1, sizeof(*tail));
     if (!tail) return db_alloc_error(db);
     disk->tail = tail;
-    status = overlay_map(db, &tail->versions, 6 * sizeof(unsigned long));
-    if (status == DB_OK) status = overlay_map(db, &tail->owners, sizeof(unsigned long));
+    ds_rh_map_config_init(&config);
+    config.context = &db->context;
+    config.hash = live_slot_hash;
+    config.equal = live_slot_equal;
+    config.key_size = sizeof(live_u32_t);
+    config.value_size = sizeof(live_version_t);
+    status = ds_rh_map_init(&tail->versions, &config, 0) == DS_OK ? DB_OK : db_alloc_error(db);
+    if (status == DB_OK) status = overlay_map(db, &tail->owners, sizeof(live_u32_t));
     if (status == DB_OK) status = overlay_map(db, &tail->blocks, sizeof(disk_range_t));
     return status;
 }
@@ -2099,35 +2197,44 @@ static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slo
 {
     db_disk_table_t *disk;
     live_overlay_t *tail;
-    unsigned long *prior, *owner, v[6];
+    live_version_t *prior, x;
+    live_u32_t key;
+    unsigned long id;
     db_status_t status;
     ds_status_t rc;
-    int fresh;
+    int fresh, edited;
     disk = table->disk;
     tail = disk->tail;
-    prior = (unsigned long *)ds_rh_map_get(&tail->versions, &slot);
+    if (slot > U32_MAX_VALUE || loc.page > U32_MAX_VALUE || loc.offset > U32_MAX_VALUE)
+        return db_fail(db, DB_CORRUPT, 0, "live row bookmark out of range");
+    prior = live_get(tail, slot);
     fresh = !prior;
+    memset(&x, 0, sizeof(x));
     if (prior) {
-        if (prior[0] == U32_MAX_VALUE)
+        if (prior->page == (live_u32_t)U32_MAX_VALUE)
             return db_fail(db, DB_CORRUPT, 0, "change after live deletion");
-        if (table->primary != DB_NONE) {
-            owner = (unsigned long *)ds_rh_map_get(&tail->owners, prior + 4);
-            if (owner && *owner == slot) ds_rh_map_remove(&tail->owners, prior + 4, NULL);
-        }
-        v[2] = prior[2];
-    } else if (slot < disk->base_slots) {
-        status = base_slot_id(db, disk, slot, v + 2);
-        if (status != DB_OK) return status;
-    } else v[2] = disk->base_last + (slot - disk->base_slots) + 1;
-    v[0] = loc.page;
-    v[1] = loc.offset;
-    v[3] = slot;
-    v[4] = row ? indexed_key(table, row) : 0;
-    v[5] = U32_MAX_VALUE;
-    rc = ds_rh_map_put(&tail->versions, &slot, v);
+        if (table->primary != DB_NONE) live_disown(tail, prior->key, slot);
+        x.id = prior->id;
+        x.edited = prior->edited;
+    } else {
+        if (slot < disk->base_slots) {
+            status = base_slot_id(db, disk, slot, &id);
+            if (status != DB_OK) return status;
+        } else id = disk->base_last + (slot - disk->base_slots) + 1;
+        if (id > U32_MAX_VALUE) return db_fail(db, DB_CORRUPT, 0, "live row ID out of range");
+        x.id = (live_u32_t)id;
+    }
+    x.page = (live_u32_t)loc.page;
+    x.offset = (live_u32_t)loc.offset;
+    x.key = row ? indexed_key(table, row) : 0;
+    edited = kind != ST_INSERT && !x.edited;
+    if (edited) x.edited = 1;
+    key = (live_u32_t)slot;
+    rc = ds_rh_map_put(&tail->versions, &key, &x);
     if (rc != DS_OK && rc != DS_EXISTS) return db_store_error(db, rc);
+    if (edited) tail->edited++;
     if (row && table->primary != DB_NONE) {
-        rc = ds_rh_map_put(&tail->owners, v + 4, &slot);
+        rc = live_own(tail, x.key, slot);
         if (rc != DS_OK && rc != DS_EXISTS) return db_store_error(db, rc);
     }
     db_live_index_change(db, kind, fresh, new_block);
@@ -2339,10 +2446,10 @@ int db_disk_edge_id(db_table_t *table, int last, unsigned long *id)
          * mark, even when the last original row was already deleted. */
         slot = last ? disk->slots - 1 : 0;
         for (;;) {
-            unsigned long *v;
-            v = (unsigned long *)ds_rh_map_get(&disk->tail->versions, &slot);
-            if (!v) break;
-            if (v[0] != U32_MAX_VALUE) { *id = v[2]; return 1; }
+            const live_version_t *x;
+            x = live_get(disk->tail, slot);
+            if (!x) break;
+            if (x->page != (live_u32_t)U32_MAX_VALUE) { *id = (unsigned long)x->id; return 1; }
             if (last ? !slot : slot + 1 >= disk->slots) return 0;
             if (last) slot--; else slot++;
         }
@@ -2546,7 +2653,8 @@ static db_status_t block_load(db_stmt_t *s, db_disk_scan_t *scan, size_t index,
     disk_range_t *range;
     db_disk_block_t *b;
     snapshot_stream_t *stream;
-    disk_location_t *edit, resume;
+    const disk_location_t *edit;
+    disk_location_t resume, edit_buffer;
     db_error_t saved_error;
     db_status_t saved_kind, status;
     db_value_t *row;
@@ -2612,7 +2720,7 @@ static db_status_t block_load(db_stmt_t *s, db_disk_scan_t *scan, size_t index,
         row = read_values(stream, s->table);
         if (!row) break;
         s->page_stats.base_rows++;
-        edit = (disk_location_t *)ds_rh_map_get(&disk->edits, &slot);
+        edit = disk_edit(disk, slot, &edit_buffer);
         if (edit) {
             db_row_destroy(db, row, width);
             row = NULL;
@@ -2760,13 +2868,13 @@ static int compare_live_key(const void *a, const void *b)
 }
 
 static db_status_t ordered_owner(db_t *db, live_overlay_t *tail, unsigned long key,
-                                 int reverse, unsigned long **slot)
+                                 int reverse, unsigned long *slot, int *found)
 {
     const void *k;
     void *value;
     size_t i, n, lo, hi, mid;
     n = ds_rh_map_size(&tail->owners);
-    *slot = NULL;
+    *found = 0;
     if (!n) return DB_OK;
     if (!tail->ordered) {
         if (n > DB_NONE / sizeof(unsigned long)) return db_fail(db, DB_LIMIT, 0, "too many live keys");
@@ -2788,7 +2896,7 @@ static db_status_t ordered_owner(db_t *db, live_overlay_t *tail, unsigned long k
         if (!lo) return DB_OK;
         lo--;
     }
-    if (lo < n) *slot = (unsigned long *)ds_rh_map_get(&tail->owners, tail->ordered + lo);
+    if (lo < n) *found = live_owner(tail, tail->ordered[lo], slot);
     return DB_OK;
 }
 
@@ -2801,43 +2909,47 @@ static db_status_t find_indexed_run(db_t *db, db_table_t *table, int primary,
 {
     db_disk_table_t *disk;
     live_overlay_t *tail;
-    unsigned long *owner, *version, slot;
+    const live_version_t *version;
+    unsigned long slot;
     db_status_t status;
+    int owned;
     disk = table->disk;
     tail = disk->tail;
     if (!tail) return find_base_row(db, table, primary, key, exact, v, walk);
-    owner = NULL;
+    owned = 0;
+    slot = 0;
     if (primary) {
-        if (exact) owner = (unsigned long *)ds_rh_map_get(&tail->owners, &key);
+        if (exact) owned = live_owner(tail, key, &slot);
         else {
-            status = ordered_owner(db, tail, key, primary < 0, &owner);
+            status = ordered_owner(db, tail, key, primary < 0, &slot, &owned);
             if (status != DB_OK) return status;
         }
     } else if (key > disk->base_last) {
         if (key > table->last_id) return DB_DONE;
         slot = disk->base_slots + (key - disk->base_last) - 1;
-        owner = &slot;
+        owned = 1;
     }
-    version = owner ? (unsigned long *)ds_rh_map_get(&tail->versions, owner) : NULL;
-    if (owner && !version) return db_fail(db, DB_CORRUPT, 0, "missing live row version");
-    if (version && version[0] == U32_MAX_VALUE) return DB_DONE;
+    version = owned ? live_get(tail, slot) : NULL;
+    if (owned && !version) return db_fail(db, DB_CORRUPT, 0, "missing live row version");
+    if (version && version->page == (live_u32_t)U32_MAX_VALUE) return DB_DONE;
     for (;;) {
-        if (version && (exact || version[4] == key)) break;
+        if (version && (exact || version->key == key)) break;
         status = find_base_row(db, table, primary, key, exact, v, walk);
         if (status == DB_DONE && version) break;
         if (status != DB_OK) return status;
-        if (version && (primary < 0 ? version[4] >= v[4] : version[4] <= v[4])) break;
-        if (!ds_rh_map_contains(&tail->versions, v + 3)) return DB_OK;
+        if (version && (primary < 0 ? version->key >= v[4] : version->key <= v[4])) break;
+        if (!live_get(tail, v[3])) return DB_OK;
         if (!primary) {
-            version = (unsigned long *)ds_rh_map_get(&tail->versions, v + 3);
-            if (version[0] == U32_MAX_VALUE) return DB_DONE;
+            slot = v[3];
+            version = live_get(tail, slot);
+            if (version->page == (live_u32_t)U32_MAX_VALUE) return DB_DONE;
             break;
         }
         if (exact || v[4] == (primary < 0 ? 0 : U32_MAX_VALUE)) return DB_DONE;
         if (DB_INTERRUPTED(db)) return DB_CANCELLED;
         key = primary < 0 ? v[4] - 1 : v[4] + 1;
     }
-    memcpy(v, version, 6 * sizeof(*v));
+    live_words(version, slot, v);
     return DB_OK;
 }
 
@@ -2961,7 +3073,7 @@ static db_status_t next_indexed_key(db_stmt_t *s, db_disk_scan_t *scan)
      * width. If the adjacent slot is untouched, no other live key can
      * sort between these two rows. A tail record has no such promise. */
     slot = reverse ? v[3] - 1 : v[3] + 1;
-    if (v[5] && v[5] != U32_MAX_VALUE && (!tail || !ds_rh_map_contains(&tail->versions, &slot))) {
+    if (v[5] && v[5] != U32_MAX_VALUE && (!tail || !live_get(tail, slot))) {
         size_t position;
         position = logical_position(v);
         index_position(v, reverse ? position - scan->walk.stride : position + scan->walk.stride);
@@ -3083,7 +3195,7 @@ static db_status_t secondary_open(db_stmt_t *s, db_disk_scan_t **out)
         changes->slots = (unsigned long *)(changes + 1);
         cursor = 0;
         while (ds_rh_map_next(&tail->versions, &cursor, &key, &record))
-            changes->slots[changes->count++] = *(const unsigned long *)key;
+            changes->slots[changes->count++] = (unsigned long)*(const live_u32_t *)key;
         qsort(changes->slots, n, sizeof(unsigned long), compare_live_key);
         scan->changes = changes;
     }
@@ -3249,7 +3361,8 @@ static db_status_t merged_posting(db_stmt_t *s, db_disk_scan_t *scan)
 {
     db_disk_table_t *disk;
     posting_changes_t *c;
-    unsigned long slot, *v;
+    const live_version_t *x;
+    unsigned long slot;
     c = scan->changes;
     if (!c) return base_posting(s, scan, scan->target);
     disk = s->table->disk;
@@ -3265,12 +3378,11 @@ static db_status_t merged_posting(db_stmt_t *s, db_disk_scan_t *scan)
         if (c->at == c->count) return DB_DONE;
         slot = c->slots[c->at++];
         if (c->state == DB_ROW && slot == c->base[3]) c->state = DB_OK;
-        v = (unsigned long *)ds_rh_map_get(&disk->tail->versions, &slot);
-        if (!v || slot >= disk->slots || v[3] != slot || !v[2] ||
-            v[2] > s->table->last_id || v[5] != U32_MAX_VALUE)
+        x = live_get(disk->tail, slot);
+        if (!x || slot >= disk->slots || !x->id || (unsigned long)x->id > s->table->last_id)
             return db_fail(s->db, DB_CORRUPT, 0, "invalid secondary row version");
-        if (v[0] == U32_MAX_VALUE) continue;
-        memcpy(scan->target, v, sizeof(scan->target));
+        if (x->page == (live_u32_t)U32_MAX_VALUE) continue;
+        live_words(x, slot, scan->target);
         return DB_ROW;
     }
 }
@@ -3374,7 +3486,8 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
     db_disk_table_t *disk;
     db_disk_scan_t *scan;
     disk_range_t *range, lazy;
-    disk_location_t *edit, resume;
+    const disk_location_t *edit;
+    disk_location_t resume, edit_buffer;
     snapshot_stream_t *stream;
     db_status_t status;
     unsigned long physical;
@@ -3436,7 +3549,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
             /* Blocks in key order: once the top-N set is complete below
              * this block's keys, the scan is over. */
             if (!use_slots && s->id_order >= 0 && disk->ordered_keys && range->live_count &&
-                !ds_rh_map_size(&disk->edits) && db_top_n_settled(s, &range->key_min)) return DB_DONE;
+                !disk_edit_count(disk) && db_top_n_settled(s, &range->key_min)) return DB_DONE;
             if (index < s->scan_first || index >= s->scan_end || !range->live_count ||
                 key_side(s, range)) continue;
             if (s->count_blocks) {
@@ -3481,7 +3594,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
             physical = scan->slot + scan->remaining;
             record = &scan->reverse[scan->remaining];
             s->left_id = record->id;
-            edit = (disk_location_t *)ds_rh_map_get(&disk->edits, &physical);
+            edit = disk_edit(disk, physical, &edit_buffer);
             if (edit && edit->page == U32_MAX_VALUE) continue;
             if (edit) s->page_stats.replacements++;
             seek_location(stream, edit ? *edit : record->values);
@@ -3498,7 +3611,7 @@ db_status_t db_disk_next(db_stmt_t *s, const db_value_t **out)
         if (!scan->row) return stream->status;
         scan->remaining--;
         s->page_stats.base_rows++;
-        edit = (disk_location_t *)ds_rh_map_get(&disk->edits, &scan->slot);
+        edit = disk_edit(disk, scan->slot, &edit_buffer);
         scan->slot++;
         if (!edit) break;
         if (edit->page == U32_MAX_VALUE) continue;
@@ -3923,11 +4036,12 @@ static db_status_t check_live_base(db_t *db, db_table_t *table)
 static db_status_t check_live_row(db_stmt_t *s, const db_value_t *row)
 {
     unsigned long v[6], pk[6], key, pos;
-    disk_location_t *edit, current;
+    const disk_location_t *edit;
+    disk_location_t current, edit_buffer;
     db_status_t status;
     key = indexed_key(s->table, row);
     pos = s->disk_scan->slot - 1;
-    edit = (disk_location_t *)ds_rh_map_get(&s->table->disk->edits, &pos);
+    edit = disk_edit(s->table->disk, pos, &edit_buffer);
     current = edit ? *edit : s->disk_scan->current;
     status = find_indexed_row(s->db, s->table, 0, s->left_id, 1, v);
     if (status == DB_DONE) return db_fail(s->db, DB_CORRUPT, 0, "missing live row ID");
@@ -5460,18 +5574,20 @@ static void read_insert(snapshot_stream_t *s)
 
 static void index_edits(snapshot_stream_t *s, db_table_t *table, db_kind_t kind, unsigned long count)
 {
-    disk_location_t loc, *prior;
+    disk_location_t loc, buffer;
+    const disk_location_t *prior;
     unsigned long pos, previous;
     db_value_t *row;
     size_t index;
     disk_range_t *range;
+    ds_status_t rc;
     int fresh;
     previous = U32_MAX_VALUE;
     if (table->disk->index) s->status = start_overlay(s->db, table->disk);
     while (count-- && s->status == DB_OK) {
         pos = read_u32(s);
         if (s->status != DB_OK) break;
-        prior = (disk_location_t *)ds_rh_map_get(&table->disk->edits, &pos);
+        prior = disk_edit(table->disk, pos, &buffer);
         if (pos >= table->disk->slots || (previous != U32_MAX_VALUE && pos <= previous) ||
             (prior && prior->page == U32_MAX_VALUE)) { corrupt(s); return; }
         range = edit_range(s, table, pos, &index, &fresh);
@@ -5496,10 +5612,9 @@ static void index_edits(snapshot_stream_t *s, db_table_t *table, db_kind_t kind,
             if (table->disk->index)
                 s->status = record_version(s->db, table, pos, loc, NULL, kind, fresh);
         }
-        if (s->status != DB_OK) return;
-        if (prior) *prior = loc;
-        else if (ds_rh_map_insert(&table->disk->edits, &pos, &loc) != DS_OK)
-            s->status = db_alloc_error(s->db);
+        if (s->status != DB_OK || table->disk->index) continue;
+        rc = ds_rh_map_put(&table->disk->edits, &pos, &loc);
+        if (rc != DS_OK && rc != DS_EXISTS) s->status = db_alloc_error(s->db);
     }
 }
 

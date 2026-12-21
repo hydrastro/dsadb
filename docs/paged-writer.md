@@ -279,7 +279,12 @@ their rows. Reading the rows again costs a second pass over their
 blocks: on a million-row table an UPDATE of half the rows took 2.1 s
 instead of 1.4 s here, its peak memory 207 MB instead of 348 MB.
 
-Distinct changed slots (about 280 bytes each), their undo metadata,
+Each distinct changed slot keeps a compact version in memory until the
+next compaction: 64 bytes of hash entries (a 24-byte version under a
+32-bit slot, a 32-bit owner under its encoded key; the edits of indexed
+tables live in the version), 73 to 146 bytes as the tables fill; half
+a million updated rows retain 69 MB here, 140 MB before. These slots,
+their undo metadata,
 savepoints, checksums and WAL frame locations can still exhaust memory,
 and so can an INSERT's rows and RETURNING batches. Prefer a sequence of
 statements inside BEGIN for bulk inserts. Optional change-stream capture
