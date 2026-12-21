@@ -27,7 +27,11 @@ Checks:
     queries;
   - aggregates: which cells read them (EXPLAIN), DROP and OR REPLACE,
     dumps, a session that may not read one, incremental_maintenance =
-    commit.
+    commit;
+  - cells read from the facts grouped by their dimensions' keys
+    (mdx_key_grouping): the answers of the joins, with filters, aggregate
+    members, subselects, dangling and NULL keys, and the dimensions it
+    leaves to the joins (keys of text, or repeated).
 
 Usage: mdx.py DSADB_MODULE.so DSADB_CLI [SEED] [QUERIES]
 """
@@ -1059,6 +1063,8 @@ def random_runs(dsadb, seed, count):
             db.execute(statement)
         # NON EMPTY crossjoins read their facts first, from any size, or never.
         db.execute("SET mdx_crossjoin_pruning = %d" % rng.choice([0, 1, 1024]))
+        # Cells grouped by the dimensions' keys, from any size, or never.
+        db.execute("SET mdx_key_grouping = %d" % rng.choice([0, 1, 1, 10000]))
         for i in range(12):
             if i == 6 and model.fact:
                 model.more_facts(db)
@@ -1219,6 +1225,75 @@ def aggregates(dsadb):
     db.close()
 
 
+def key_grouping(dsadb):
+    """mdx_key_grouping: cells from the facts grouped by the dimensions'
+    keys, mapped to members in memory, as the joins would answer them."""
+    rng = random.Random(11)
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE shops (id INTEGER PRIMARY KEY, region TEXT, city TEXT)")
+    q("CREATE TABLE days (id INTEGER, y INTEGER, m INTEGER)")
+    q("CREATE TABLE products (code TEXT PRIMARY KEY, cat TEXT)")
+    q("INSERT INTO shops VALUES " + ", ".join("(%d, 'r%d', 'c%d')" % (i, i % 3, i) for i in range(1, 13)))
+    q("INSERT INTO days VALUES " + ", ".join("(%d, %d, %d)" % (i, 2023 + i % 3, 1 + i % 12) for i in range(1, 31)))
+    q("INSERT INTO products VALUES ('a', 'x'), ('b', 'x'), ('c', 'y')")
+    q("CREATE TABLE sales (id INTEGER PRIMARY KEY, shop INTEGER, day INTEGER, product TEXT, amount DECIMAL(10,2), "
+      "qty INTEGER)")
+    rows = []
+    for i in range(1, 401):
+        shop = rng.choice(list(range(1, 13)) + [99, None])
+        day = rng.choice(list(range(1, 31)) + [77, None])
+        rows.append("(%d, %s, %s, '%s', %s, %d)" % (i, "NULL" if shop is None else shop, "NULL" if day is None else day,
+                                                     rng.choice("abc"), "NULL" if rng.random() < 0.1 else
+                                                     "%d.%02d" % (rng.randint(0, 99), rng.randint(0, 99)),
+                                                     rng.randint(0, 9)))
+    for at in range(0, len(rows), 100):
+        q("INSERT INTO sales VALUES " + ", ".join(rows[at:at + 100]))
+    q("CREATE CUBE k ON sales (DIMENSION place FROM shops KEY shop REFERENCES id LEVELS (region, city), "
+      "DIMENSION time FROM days KEY day REFERENCES id LEVELS (y AS year, m AS month), "
+      "DIMENSION product FROM products KEY product REFERENCES code LEVELS (cat, code), "
+      "MEASURE revenue AS SUM(amount), MEASURE units AS SUM(qty), MEASURE orders AS COUNT(*), "
+      "MEASURE top AS MAX(amount), MEASURE low AS MIN(qty), MEASURE mean AS AVG(amount))")
+    cases = [
+        ("SELECT {[Measures].[revenue], [Measures].[orders], [Measures].[top]} ON 0, [place].[region].Members ON 1 "
+         "FROM k", True),
+        ("SELECT {[Measures].[units], [Measures].[low]} ON 0, [place].[city].Members * [time].[year].Members ON 1 "
+         "FROM k", True),
+        ("SELECT [Measures].[revenue] ON 0, [place].[city].Members ON 1 FROM k WHERE [time].[2024]", True),
+        ("SELECT [Measures].[orders] ON 0, [time].[month].Members ON 1 FROM k WHERE [place].[r1]", True),
+        ("WITH MEMBER [place].[mix] AS Aggregate({[place].[r0].[c3], [place].[r2]}) SELECT [Measures].[revenue] ON 0, "
+         "{[place].[mix], [place].[r1]} ON 1 FROM k", True),
+        ("SELECT [Measures].[revenue] ON 0, [time].[year].Members ON 1 FROM (SELECT {[place].[r0], [place].[r2].[c5]} "
+         "ON 0 FROM k)", True),
+        ("SELECT NON EMPTY [place].[city].Members * [time].[month].Members ON 0 FROM k", True),
+        ("SELECT [Measures].[orders] ON 0 FROM k", False),
+        ("SELECT [Measures].[mean] ON 0, [place].[region].Members ON 1 FROM k", False),
+        ("SELECT [Measures].[revenue] ON 0, [product].[cat].Members ON 1 FROM k", False),
+    ]
+    for text, keyed in cases:
+        q("SET mdx_key_grouping = 0")
+        want = q(text)
+        q("SET mdx_key_grouping = 1")
+        same_rows(q(text), want, text)
+        plan = "\n".join(r[0] for r in q("EXPLAIN " + text))
+        check(("cells by keys" in plan) == keyed, (text, plan))
+    # Keys a dimension repeats: the join counts its facts twice, so it reads them.
+    q("INSERT INTO days VALUES (5, 2030, 1)")
+    text = "SELECT [Measures].[orders] ON 0, [time].[year].Members ON 1 FROM k"
+    q("SET mdx_key_grouping = 0")
+    want = q(text)
+    q("SET mdx_key_grouping = 1")
+    same_rows(q(text), want, "a repeated key")
+    check("cells by keys" not in "\n".join(r[0] for r in q("EXPLAIN " + text)), "a repeated key: the join")
+    # From mdx_key_grouping facts, and with column mirrors on.
+    q("SET mdx_key_grouping = 1000")
+    check("cells by keys" not in "\n".join(r[0] for r in q("EXPLAIN " + cases[0][0])), "fewer facts: the join")
+    q("SET mdx_key_grouping = 1")
+    q("SET columnar_scans = off")
+    check("cells by keys" not in "\n".join(r[0] for r in q("EXPLAIN " + cases[0][0])), "no mirrors: the join")
+    db.close()
+
+
 def wire(program):
     """MDX through the server's PostgreSQL protocol."""
     try:
@@ -1333,6 +1408,7 @@ def main():
     fixed(dsadb)
     ddl(dsadb)
     aggregates(dsadb)
+    key_grouping(dsadb)
     if program:
         wire(program)
     random_runs(dsadb, seed, count)

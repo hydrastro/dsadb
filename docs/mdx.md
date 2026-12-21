@@ -443,7 +443,20 @@ cells (pass 1): SELECT "mdx$d1"."mdx$h1l1", (SUM(amount)) FROM "sales" AS "mdx$f
    its own.) A pass that meets no unread cell is the answer. Sets that
    depend on values (`TopCount`, `Filter`, `Order`) take a pass more;
    most queries take two.
-4. The last pass's axes and cells become the rows.
+4. A shape no aggregate holds, over a fact table of at least
+   `mdx_key_grouping` rows (10,000) with [column
+   mirrors](performance.md#column-mirrors-aggregates-a-column-at-a-time)
+   on, is read from the facts grouped by their dimensions' keys alone:
+   one table, which the mirrors answer a column at a time. Each
+   dimension's rows are read once a query, key to members, and each
+   group of keys maps to its members, passes the shape's conditions,
+   subselects and aggregate members in memory, and rolls up to its
+   cells. It needs every hierarchy the shape reads to be a dimension
+   table's with a single integer key no two of its rows share, measures
+   that roll up, and at most 65,536 key combinations; otherwise the
+   joins run. On a million facts and a thousand shops, revenue and
+   orders by region took 9 ms this way and 110 ms through the join.
+5. The last pass's axes and cells become the rows.
 
 The SQL these passes run is the work: a query by year costs what the
 equivalent `GROUP BY` over the join costs, and the MDX around it is a
@@ -456,6 +469,7 @@ few percent.
 | `language` | `sql`, `cql`, `mdx` | `mdx` reads every `SELECT` and `WITH` as MDX |
 | `mdx_column_names` | `caption`, `unique` | how cell columns are named |
 | `mdx_crossjoin_pruning` | 0 and up (1024) | the crossjoin size from which a last NON EMPTY axis reads its tuples with facts first; 0 never |
+| `mdx_key_grouping` | 0 and up (10000) | the fact rows from which cells are read grouped by the dimensions' keys; 0 never |
 
 ## Not supported
 

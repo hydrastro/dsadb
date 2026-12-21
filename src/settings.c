@@ -159,6 +159,9 @@
 #ifndef DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING
 #define DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING 1024
 #endif
+#ifndef DSADB_DEFAULT_MDX_KEY_GROUPING
+#define DSADB_DEFAULT_MDX_KEY_GROUPING 10000
+#endif
 #ifndef DSADB_DEFAULT_MDX_COLUMN_NAMES
 #define DSADB_DEFAULT_MDX_COLUMN_NAMES 0
 #endif
@@ -433,6 +436,9 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "mdx_crossjoin_pruning", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_MDX_CROSSJOIN_PRUNING,
       "the size from which a NON EMPTY axis's crossjoin first reads, in one SQL query, which of its tuples have "
       "facts, and keeps only those; 0 never does", NULL },
+    { "mdx_key_grouping", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_MDX_KEY_GROUPING,
+      "the fact rows from which MDX reads cells by grouping the facts by their dimensions' keys alone (one "
+      "table, which column mirrors answer) and mapping the keys to members; 0 never does", NULL },
     { "index_advice", SETTING_BOOL, 0, 1, DSADB_DEFAULT_INDEX_ADVICE,
       "on notes each scan of a table whose condition on a column an index could have read, for "
       "dsadb_index_advice; nothing is created", NULL },
@@ -651,7 +657,7 @@ const char *db_setting_category(int which)
         return "Write-Ahead Log";
     case DB_SETTING_STATEMENT_TIMEOUT: case DB_SETTING_DEFAULT_ISOLATION: case DB_SETTING_LANGUAGE:
     case DB_SETTING_INCREMENTAL_MAINTENANCE:
-    case DB_SETTING_MDX_COLUMN_NAMES: case DB_SETTING_MDX_CROSSJOIN_PRUNING:
+    case DB_SETTING_MDX_COLUMN_NAMES: case DB_SETTING_MDX_CROSSJOIN_PRUNING: case DB_SETTING_MDX_KEY_GROUPING:
         return "Client Connection Defaults / Statement Behavior";
     case DB_SETTING_TRACK_STATEMENTS: case DB_SETTING_INDEX_ADVICE:
         return "Statistics / Cumulative Query and Index Statistics";

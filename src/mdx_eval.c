@@ -174,6 +174,7 @@ typedef struct mx_engine {
     int *agg_state;
     const mdx_agg_def_t *agg;
     char agg_view[MDX_MAX_NAME * 2 + 2];
+    struct keymap *keymaps[MDX_MAX_HIERARCHIES];   /* By dimension: its rows by key, once read. */
 } mx_engine_t;
 
 static db_status_t eval(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out);
@@ -2436,15 +2437,366 @@ static size_t choose_aggregate(mx_engine_t *e, group_t *g)
 
 static db_status_t read_group_sql(mx_engine_t *e, group_t *g);
 
+/* ---- Cells from the facts grouped by their keys ------------------------ */
+
+/* A dimension's rows by an integer key: each of its hierarchies' leaf
+ * members. A cell query whose hierarchies are such dimensions' groups the
+ * facts by the keys alone, one table (which column mirrors answer), and
+ * the rows map to members here and roll up to the cells. */
+typedef struct keymap {
+    int state;                     /* 1 read; -1 not to use (keys not integers, or repeated). */
+    ds_rh_map_t rows;              /* long key to its row. */
+    int made;
+    mx_member_t **leaves;          /* row * hiers + j: the dimension's j-th hierarchy. */
+    size_t count, cap, hiers;
+} keymap_t;
+
+#define KEYS_MAX_GROUPS 65536      /* Key combinations a query may group by. */
+
+/* The rows of the cube's fact table when it is one of the catalog's in
+ * memory (its relation as cube.c writes it: "name" or "schema"."name"),
+ * else 0. */
+static size_t fact_rows(mx_engine_t *e)
+{
+    char parts[2][MDX_MAX_NAME + 1], key[2 * MDX_MAX_NAME + 2];
+    const char *p, *k;
+    db_table_t **found;
+    size_t n, count;
+    p = e->cube->fact;
+    for (count = 0; count < 2 && *p == '"'; count++) {
+        for (p++, n = 0; *p && !(p[0] == '"' && p[1] != '"'); p++) {
+            if (p[0] == '"') p++;
+            if (n == MDX_MAX_NAME) return 0;
+            parts[count][n++] = *p;
+        }
+        parts[count][n] = '\0';
+        if (*p++ != '"') return 0;
+        if (*p != '.') {
+            count++;
+            break;
+        }
+        p++;
+    }
+    if (*p || !count) return 0;
+    if (count == 2 && strcmp(parts[0], "public")) sprintf(key, "%s.%s", parts[0], parts[1]);
+    else strcpy(key, parts[count - 1]);
+    k = key;
+    found = (db_table_t **)ds_rh_map_get(&e->db->catalog, &k);
+    if (!found || (*found)->disk || (*found)->view_text) return 0;
+    return ds_vec_size(&(*found)->rows);
+}
+
+static unsigned long long_hash(const void *key, void *user)
+{
+    (void)user;
+    return hash_bytes(2166136261UL, key, sizeof(long));
+}
+
+static bool long_equal(const void *a, const void *b, void *user)
+{
+    (void)user;
+    return *(const long *)a == *(const long *)b;
+}
+
+static void keymaps_free(mx_engine_t *e)
+{
+    size_t d;
+    for (d = 0; d < MDX_MAX_HIERARCHIES; d++)
+        if (e->keymaps[d] && e->keymaps[d]->made) {
+            ds_rh_map_destroy(&e->keymaps[d]->rows);
+            e->keymaps[d]->made = 0;
+        }
+}
+
+static db_status_t keymap_row(mx_engine_t *e, const db_batch_t *b, size_t row, void *user)
+{
+    keymap_t *k;
+    db_value_t key;
+    mx_dim_t *dim;
+    size_t col, j, at;
+    bool inserted;
+    long value;
+    db_status_t status;
+    dim = (mx_dim_t *)user;
+    k = e->keymaps[dim->index];
+    if (k->state < 0) return DB_OK;
+    status = db_vector_cell(e->db, &b->columns[0], row, &key);
+    if (status != DB_OK) return status;
+    if (key.type == DB_NULL) return DB_OK;
+    if (key.type != DB_INTEGER && key.type != DB_BIGINT) {
+        k->state = -1;
+        return DB_OK;
+    }
+    value = key.u.basic.integer;
+    if (k->count == k->cap) {
+        mx_member_t **grown;
+        size_t cap;
+        cap = k->cap ? k->cap * 2 : 256;
+        grown = (mx_member_t **)mdx_alloc(&e->pool, cap * k->hiers * sizeof(*grown));
+        if (!grown) return memory(e);
+        if (k->count) memcpy(grown, k->leaves, k->count * k->hiers * sizeof(*grown));
+        k->leaves = grown;
+        k->cap = cap;
+    }
+    at = k->count;
+    if (!ds_rh_map_emplace(&k->rows, &value, &inserted)) return map_error(e);
+    if (!inserted) {
+        /* A key two rows have: the join would count the facts twice. */
+        k->state = -1;
+        return DB_OK;
+    }
+    *(size_t *)ds_rh_map_get(&k->rows, &value) = at;
+    col = 1;
+    for (j = 0; j < dim->hier_count; j++) {
+        mx_hier_t *h;
+        h = dim->hiers[j];
+        k->leaves[at * k->hiers + j] = member_from_row(e, h, b, row, &col, h->level_count, &status);
+        if (status != DB_OK) return status;
+    }
+    k->count++;
+    return DB_OK;
+}
+
+/* The dimension's rows by key, read once a query: its key, then every
+ * level of each hierarchy, as the members were read. */
+static keymap_t *keymap_of(mx_engine_t *e, mx_dim_t *dim, db_status_t *status)
+{
+    keymap_t *k;
+    db_sql_text_t b;
+    size_t j, l;
+    *status = DB_OK;
+    k = e->keymaps[dim->index];
+    if (k) return k->state > 0 ? k : NULL;
+    k = (keymap_t *)mdx_alloc(&e->pool, sizeof(*k));
+    if (!k) {
+        *status = memory(e);
+        return NULL;
+    }
+    memset(k, 0, sizeof(*k));
+    e->keymaps[dim->index] = k;
+    k->state = -1;
+    if (!dim->def->table || dim->def->key_count != 1) return NULL;
+    *status = map_init(e, &k->rows, sizeof(long), sizeof(size_t), long_hash, long_equal, NULL);
+    if (*status != DB_OK) return NULL;
+    k->made = 1;
+    k->hiers = dim->hier_count;
+    k->state = 1;
+    /* Every hierarchy's members, so each row finds its leaves. */
+    for (j = 0; j < dim->hier_count; j++)
+        if (!dim->hiers[j]->loaded) {
+            *status = load_hierarchy(e, dim->hiers[j]);
+            if (*status != DB_OK) return NULL;
+        }
+    memset(&b, 0, sizeof(b));
+    b.db = e->db;
+    db_sql_put(&b, "SELECT ");
+    db_sql_put(&b, dim->def->dim_keys[0]);
+    for (j = 0; j < dim->hier_count; j++)
+        for (l = 0; l < dim->hiers[j]->level_count; l++) {
+            db_sql_put(&b, ", ");
+            put_expr(&b, dim->hiers[j]->def->levels[l].key);
+        }
+    db_sql_put(&b, " FROM ");
+    db_sql_put(&b, dim->def->table);
+    *status = run_sql(e, &b, NULL, 0, keymap_row, dim, "keys of a dimension: ");
+    db_free(e->db, b.data);
+    if (*status != DB_OK || k->state < 0) return NULL;
+    return k;
+}
+
+typedef struct keyed {
+    group_t *g;
+    keymap_t *maps[MDX_MAX_HIERARCHIES];
+    mx_dim_t *dims[MDX_MAX_HIERARCHIES];
+    size_t dim_count;
+    mx_member_t **members;         /* A row's leaf members, by hierarchy. */
+    mx_member_t **probe;
+} keyed_t;
+
+static int same_key(const db_value_t *a, const db_value_t *b)
+{
+    if (a->type == DB_NULL || b->type == DB_NULL) return a->type == b->type;
+    return !db_compare_values(a, b);
+}
+
+/* Whether the row's members are inside an aggregate member's tuples. */
+static int inside_aggregate(const mx_member_t *agg, mx_member_t *const *members, unsigned depth)
+{
+    size_t i, j;
+    if (depth > 8) return 0;
+    for (i = 0; i < agg->agg->count; i++) {
+        for (j = 0; j < agg->agg->arity; j++) {
+            const mx_member_t *m;
+            m = TUPLE(agg->agg, i)[j];
+            if (m->kind == MK_ALL) continue;
+            if (m->kind == MK_AGG) {
+                if (!inside_aggregate(m, members, depth + 1)) break;
+            } else if (!members[m->hier->index] || ancestor_at(members[m->hier->index], m->depth) != m) break;
+        }
+        if (j == agg->agg->arity) return 1;
+    }
+    return 0;
+}
+
+static int inside_space(const mx_space_t *sp, mx_member_t *leaf)
+{
+    size_t i, l;
+    if (!leaf) return 0;
+    for (i = 0; i < sp->count; i++) {
+        for (l = 1; l <= sp->depths[i]; l++) {
+            const mx_member_t *a;
+            a = ancestor_at(leaf, l);
+            if (!a || !same_key(&a->key, &sp->keys[i * MDX_MAX_LEVELS + l - 1])) break;
+        }
+        if (l > sp->depths[i]) return 1;
+    }
+    return 0;
+}
+
+static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, void *user)
+{
+    keyed_t *x;
+    group_t *g;
+    size_t i, j, h;
+    db_status_t status;
+    const mx_space_t *sp;
+    x = (keyed_t *)user;
+    g = x->g;
+    for (i = 0; i < x->dim_count; i++) {
+        db_value_t key;
+        const size_t *at;
+        long value;
+        status = db_vector_cell(e->db, &b->columns[i], row, &key);
+        if (status != DB_OK) return status;
+        /* A fact without a key or with one no row has: the join drops it. */
+        if (key.type != DB_INTEGER && key.type != DB_BIGINT) return DB_OK;
+        value = key.u.basic.integer;
+        at = (const size_t *)ds_rh_map_get(&x->maps[i]->rows, &value);
+        if (!at) return DB_OK;
+        for (j = 0; j < x->dims[i]->hier_count; j++)
+            x->members[x->dims[i]->hiers[j]->index] = x->maps[i]->leaves[*at * x->maps[i]->hiers + j];
+    }
+    for (h = 1; h < e->hier_count; h++) {
+        mx_member_t *m;
+        m = g->cells[0]->m[h];
+        if (g->grouped[h] || m->kind == MK_ALL) continue;
+        if (!x->members[h]) return DB_OK;
+        if (m->kind == MK_AGG ? !inside_aggregate(m, x->members, 0) : ancestor_at(x->members[h], m->depth) != m)
+            return DB_OK;
+    }
+    for (sp = e->spaces; sp; sp = sp->next)
+        if (!inside_space(sp, x->members[sp->hier])) return DB_OK;
+    for (h = 1; h < e->hier_count; h++)
+        if (g->grouped[h] && !x->members[h]) return DB_OK;
+    memcpy(x->probe, g->cells[0]->m, e->hier_count * sizeof(*x->probe));
+    status = roll_up(e, g, x->members, b, row, x->dim_count, x->probe);
+    for (i = 0; status == DB_OK && i < g->absorbed_count; i++) {
+        memcpy(x->probe, g->absorbed[i]->cells[0]->m, e->hier_count * sizeof(*x->probe));
+        status = roll_up(e, g->absorbed[i], x->members, b, row, x->dim_count, x->probe);
+    }
+    if (status == DB_OK && DB_INTERRUPTED(e->db)) status = DB_CANCELLED;
+    return status;
+}
+
+/* The group's cells from the facts grouped by the keys of the dimensions
+ * it reads: when every hierarchy it reads is a dimension table's with an
+ * integer key of its own (the rows' leaf members known by key), every
+ * measure rolls up, and the key combinations are few. *done 0: read it as
+ * before. */
+static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
+{
+    size_t need[MDX_MAX_HIERARCHIES], h, i, d, groups;
+    int dims[MDX_MAX_HIERARCHIES], other;
+    const mx_space_t *sp;
+    keyed_t x;
+    db_sql_text_t b;
+    db_status_t status;
+    char text[64];
+    *done = 0;
+    /* Fewer facts (mdx_key_grouping), or no column mirrors: the join costs
+     * no more. */
+    if (!e->db->settings[DB_SETTING_MDX_KEY_GROUPING] || !e->db->settings[DB_SETTING_COLUMNAR_SCANS] ||
+        fact_rows(e) < (size_t)e->db->settings[DB_SETTING_MDX_KEY_GROUPING]) return DB_OK;
+    for (i = 0; i < g->measure_list_count; i++)
+        if (e->cube->measures[g->measure_list[i]].rollup == MDX_ROLLUP_NONE) return DB_OK;
+    memset(need, 0, sizeof(need));
+    memset(dims, 0, sizeof(dims));
+    other = 0;
+    for (h = 1; h < e->hier_count; h++) {
+        if (g->grouped[h]) {
+            need[h] = g->depths[h];
+            dims[e->hiers[h].dim->index] = 1;
+        } else member_needs(g->cells[0]->m[h], need, dims, &other, 0);
+        /* Every hierarchy read is a dimension table's. */
+        if (need[h] && !e->hiers[h].dim->def->table) return DB_OK;
+    }
+    for (sp = e->spaces; sp; sp = sp->next) {
+        if (!e->hiers[sp->hier].dim->def->table) return DB_OK;
+        dims[e->hiers[sp->hier].dim->index] = 1;
+    }
+    if (other) return DB_OK;
+    memset(&x, 0, sizeof(x));
+    x.g = g;
+    groups = 1;
+    for (d = 1; d < e->dim_count; d++) {
+        if (!dims[d]) continue;
+        if (x.dim_count == MDX_MAX_KEYS) return DB_OK;
+        x.maps[x.dim_count] = keymap_of(e, &e->dims[d], &status);
+        if (status != DB_OK) return status;
+        if (!x.maps[x.dim_count]) return DB_OK;
+        groups *= x.maps[x.dim_count]->count ? x.maps[x.dim_count]->count : 1;
+        if (groups > KEYS_MAX_GROUPS) return DB_OK;
+        x.dims[x.dim_count++] = &e->dims[d];
+    }
+    if (!x.dim_count) return DB_OK;
+    x.members = (mx_member_t **)mdx_alloc(&e->pass, e->hier_count * sizeof(*x.members));
+    x.probe = (mx_member_t **)mdx_alloc(&e->pass, e->hier_count * sizeof(*x.probe));
+    if (!x.members || !x.probe) return memory(e);
+    memset(x.members, 0, e->hier_count * sizeof(*x.members));
+    memset(&b, 0, sizeof(b));
+    b.db = e->db;
+    db_sql_put(&b, "SELECT ");
+    for (i = 0; i < x.dim_count; i++) {
+        if (i) db_sql_put(&b, ", ");
+        db_sql_put(&b, "\"mdx$f\".");
+        db_sql_put(&b, x.dims[i]->def->fact_keys[0]);
+    }
+    for (i = 0; i < g->measure_list_count; i++) {
+        db_sql_put(&b, ", ");
+        put_expr(&b, e->cube->measures[g->measure_list[i]].expr);
+    }
+    db_sql_put(&b, " FROM ");
+    db_sql_put(&b, e->cube->fact);
+    db_sql_put(&b, " AS \"mdx$f\" GROUP BY ");
+    for (i = 0; i < x.dim_count; i++) {
+        if (i) db_sql_put(&b, ", ");
+        db_sql_put(&b, "\"mdx$f\".");
+        db_sql_put(&b, x.dims[i]->def->fact_keys[0]);
+    }
+    for (h = 1; h < e->hier_count; h++)
+        if (!g->grouped[h] && g->cells[0]->m[h]->kind == MK_REAL) g->fixed[h] = g->cells[0]->m[h];
+    sprintf(text, "cells by keys (pass %lu): ", (unsigned long)e->passes);
+    status = run_sql(e, &b, NULL, 0, keyed_row, &x, text);
+    db_free(e->db, b.data);
+    *done = 1;
+    return status;
+}
+
 /* A group's cells: from an aggregate when one holds them, else (or when
- * the session may not read it) from the facts. */
+ * the session may not read it) from the facts, grouped by their keys
+ * when that can answer them. */
 static db_status_t read_group(mx_engine_t *e, group_t *g)
 {
     size_t index;
     db_status_t status;
+    int done;
     status = group_measures(e, g);
     if (status != DB_OK) return status;
     index = choose_aggregate(e, g);
+    if (!e->agg) {
+        status = read_group_keys(e, g, &done);
+        if (status != DB_OK || done) return status;
+    }
     status = read_group_sql(e, g);
     if (e->agg && (status == DB_DENIED || status == DB_NOT_FOUND)) {
         e->agg_state[index] = -1;
@@ -5806,8 +6158,11 @@ static db_status_t drill(mx_engine_t *e, pass_result_t *r)
     return status;
 }
 
+static void keymaps_free(mx_engine_t *e);
+
 static void finish(mx_engine_t *e)
 {
+    keymaps_free(e);
     if (e->maps & MAP_CHILDREN) ds_rh_map_destroy(&e->children);
     if (e->maps & MAP_BYNAME) ds_rh_map_destroy(&e->byname);
     if (e->maps & MAP_CELLS) ds_rh_map_destroy(&e->cells);

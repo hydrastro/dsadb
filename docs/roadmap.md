@@ -258,9 +258,13 @@ privileges and policies and ranks exactly.
   an outer join's NULL side runs the query again), and a cube's
   [aggregates](mdx.md#aggregates) are such views, which MDX reads in
   the facts' place when one holds a query's cells.
-- **Faster cubes.** MDX's cells are read by SQL's joins and groupings:
-  column mirrors that hold decimals and join a fact to its dimensions
-  would answer them at the speed of the mirrors' single-table aggregates.
+- **Faster cubes (QE14).** A cube's [aggregates](mdx.md#aggregates)
+  answer the cells they hold; other cells over a large fact table are
+  read from the facts grouped by their dimensions' keys, which column
+  mirrors answer a column at a time, and mapped to members in memory
+  (revenue by region over a million facts: 9 ms instead of 110). Levels
+  that are expressions over the fact's own columns still group through
+  the rows.
 - **Hybrid planning (H05).** Use the [selectivity benchmark](hybrid-search.md#measuring-selectivity)
   to calibrate the point trial under skewed text frequencies, mixed reads
   and writes and concurrent clients. Extend the SQLite
