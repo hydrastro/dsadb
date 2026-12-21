@@ -513,6 +513,16 @@ typedef void (*db_stream_fn)(void *user, const db_stream_record_t *record);
 db_status_t db_set_change_stream(db_t *db, db_stream_fn fn, void *user);
 /* Segments in the store's history: the serial of the last one. */
 unsigned long db_stream_serial(db_t *db);
+/* Positions shown as PostgreSQL's LSNs: serial S's commit spans
+ * (S << 16, (S + 1) << 16], its pgoutput messages at S << 16 plus their
+ * place in it from 1 (0xFFFF at most), the Commit's at the end;
+ * DB_LSN_END(S), the position after it, is where everything up to S
+ * ends (what pg_current_wal_lsn shows, and what a consumer confirms for
+ * S). DB_LSN_SERIAL(lsn): the last serial wholly before lsn. */
+#define DB_LSN_SHIFT 16
+#define DB_LSN_END(serial) (((unsigned long)(serial) + 1UL) << DB_LSN_SHIFT)
+#define DB_LSN_SERIAL(lsn) (((unsigned long)(lsn) >> DB_LSN_SHIFT) ? ((unsigned long)(lsn) >> DB_LSN_SHIFT) - 1UL : 0UL)
+#define DB_LSN_PLACES 0xFFFFUL
 /* A replica's (or a recovery's) next record: applied to the tables and
  * appended to the store; one already applied does nothing. */
 db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record);

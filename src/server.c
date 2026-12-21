@@ -5453,12 +5453,14 @@ static void put_pg_now(buffer_t *b)
 }
 
 /* A commit for a pgoutput consumer: each of its messages in an XLogData
- * frame, at the commit's serial as an LSN. */
+ * frame, at its own LSN: the commit's serial and its place in it from 1;
+ * the Commit, the last, at the commit's end, as PostgreSQL writes it. */
 static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long serial, unsigned long seconds,
                          unsigned long micros, const unsigned char *bytes, size_t size)
 {
     unsigned char *messages;
     size_t n, i, length;
+    unsigned long place;
     messages = NULL;
     n = 0;
     if (kind == 'S' &&
@@ -5467,14 +5469,16 @@ static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long seria
                         db_last_error(s->db)->message);
         return 0;
     }
-    for (i = 0; i + 4 <= n; i += 4 + length) {
+    for (i = 0, place = 0; i + 4 <= n; i += 4 + length, place++) {
         size_t at;
+        unsigned long at_place;
         length = (size_t)get_int32(messages + i);
         if (length > n - i - 4) break;
+        at_place = place + 1 < DB_LSN_PLACES ? place + 1 : DB_LSN_PLACES;
         at = begin(&c->held, 'd');
         put_byte(&c->held, 'w');
-        put_int64(&c->held, serial);
-        put_int64(&c->held, db_stream_serial(s->db));
+        put_int64(&c->held, i + 4 + length >= n ? DB_LSN_END(serial) : (serial << DB_LSN_SHIFT) | at_place);
+        put_int64(&c->held, DB_LSN_END(db_stream_serial(s->db)));
         put_pg_now(&c->held);
         put_bytes(&c->held, messages + i + 4, length);
         finish(&c->held, at);
@@ -5647,7 +5651,7 @@ static void pump_walsender(server_t *s, client_t *c)
             size_t at;
             at = begin(&c->held, 'd');
             put_byte(&c->held, 'k');
-            put_int64(&c->held, db_stream_serial(s->db));
+            put_int64(&c->held, c->pgoutput ? DB_LSN_END(db_stream_serial(s->db)) : db_stream_serial(s->db));
             if (c->pgoutput) put_pg_now(&c->held);
             else put_int64(&c->held, (unsigned long)time(NULL));
             put_byte(&c->held, ask);
@@ -5695,6 +5699,9 @@ static void replica_status(server_t *s, client_t *c, const unsigned char *p, siz
     values[0] = get_int64(p + 1);
     values[1] = get_int64(p + 9);
     values[2] = get_int64(p + 17);
+    /* A pgoutput consumer's are LSNs: the serials they end. */
+    if (c->pgoutput)
+        for (i = 0; i < 3; i++) values[i] = DB_LSN_SERIAL(values[i]);
     mine[0] = &c->written;
     mine[1] = &c->flushed;
     mine[2] = &c->replayed;
@@ -5846,7 +5853,7 @@ static void create_slot(server_t *s, client_t *c, const char *p)
         }
     }
     if (use && c->in_transaction) (void)db_session_use(s->db, c->session);
-    sprintf(lsn, "%lX/%lX", (serial >> 16) >> 16, serial & 0xFFFFFFFFUL);
+    sprintf(lsn, "%lX/%lX", (DB_LSN_END(serial) >> 16) >> 16, DB_LSN_END(serial) & 0xFFFFFFFFUL);
     values[0] = name;
     values[1] = lsn;
     values[2] = NULL;
@@ -5889,10 +5896,12 @@ static void start_pgoutput(server_t *s, client_t *c, const char *name, const cha
     p = command_word(p, lsn, sizeof(lsn));
     from = 0;
     if (strchr(lsn, '/')) {
+        /* From the commits that end past X/Y: a place within a commit
+         * sends that commit again, as PostgreSQL does. */
         unsigned long high, low;
         high = strtoul(lsn, NULL, 16);
         low = strtoul(strchr(lsn, '/') + 1, NULL, 16);
-        from = ((high << 16) << 16) | low;
+        from = DB_LSN_SERIAL(((high << 16) << 16) | low);
     }
     if (!slot_serial(s, c, name, &kept)) {
         sprintf(message, "replication slot \"%.63s\" does not exist", name);
@@ -5999,7 +6008,7 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         const char *values[5], *h;
         char timeline[24];
         unsigned long serial, count;
-        serial = db_stream_serial(s->db);
+        serial = DB_LSN_END(db_stream_serial(s->db));
         sprintf(lsn, "%lX/%lX", (serial >> 16) >> 16, serial & 0xFFFFFFFFUL);
         values[0] = db_identity(s->db);
         for (count = 1, h = db_identity_history(s->db); *h; h++) count += *h == ':';
@@ -6195,10 +6204,11 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
             return 1;
         }
         if (strchr(last, '/')) {
+            /* An LSN: the first serial past what ends before it. */
             unsigned long high, low;
             high = strtoul(last, NULL, 16);
             low = strtoul(strchr(last, '/') + 1, NULL, 16);
-            from = ((high << 16) << 16) | low;
+            from = (((high << 16) << 16) | low) >> DB_LSN_SHIFT;
         } else from = strtoul(last, NULL, 10);
         if (from == 0) from = 1;
         if (from > db_stream_serial(s->db) + 1) {

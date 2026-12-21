@@ -515,7 +515,8 @@ static int on_message(upstream_t *u, int type, const unsigned char *body, size_t
                 row_column(body, n, 2, lsn, sizeof(lsn));
                 slash = strchr(lsn, '/');
                 if (slash)
-                    u->primary_serial = ((strtoul(lsn, NULL, 16) << 16) << 16) | strtoul(slash + 1, NULL, 16);
+                    u->primary_serial =
+                        DB_LSN_SERIAL(((strtoul(lsn, NULL, 16) << 16) << 16) | strtoul(slash + 1, NULL, 16));
             }
         } else if (u->state == UP_BACKUP) {
             char identity[32], serial[32], pages[32], first[32];

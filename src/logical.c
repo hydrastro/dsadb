@@ -40,6 +40,7 @@ typedef struct buf {
     unsigned char *data;
     size_t used, room;
     int failed;
+    unsigned long messages;         /* message_start's count. */
 } buf_t;
 
 static void put(buf_t *b, const void *bytes, size_t n)
@@ -1695,11 +1696,13 @@ static void net_time(buf_t *b, unsigned long seconds, unsigned long micros)
     net32(b, (unsigned long)(t - high * 4294967296.0));
 }
 
-/* Where each message starts and ends: one message, its length first. */
+/* Where each message starts and ends: one message, its length first;
+ * counted, as each takes the next place (LSN) in its commit. */
 static size_t message_start(buf_t *b)
 {
     size_t at;
     at = b->used;
+    b->messages++;
     net32(b, 0);
     return at;
 }
@@ -1904,7 +1907,7 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
                                 unsigned char **out, size_t *out_size)
 {
     const unsigned char *record;
-    size_t length, count, i, j, k, at, kept;
+    size_t length, count, i, j, k, at, kept, begin_lsn;
     reader_t r;
     buf_t b;
     db_status_t status;
@@ -1918,10 +1921,12 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
     memset(&b, 0, sizeof(b));
     b.db = db;
     status = DB_OK;
-    /* Begin: the commit's LSN (its serial), time and transaction. */
+    /* Begin: the commit's LSN (filled in once the messages are counted),
+     * time and transaction. */
     at = message_start(&b);
     put8(&b, 'B');
-    net64(&b, serial);
+    begin_lsn = b.used;
+    net64(&b, 0);
     net_time(&b, seconds, micros);
     net32(&b, (serial & 0x7FFFFFFFUL) + 3);
     message_end(&b, at);
@@ -1996,14 +2001,25 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
     }
     db_free(db, relation);
     if (status == DB_OK && !r.bad && kept) {
-        /* Commit: its LSN, the end of it, and its time. */
+        /* Commit: its LSN (its place: one past the messages before it),
+         * the end of it (the next serial's start), and its time. Begin's
+         * LSN is the commit's. */
+        unsigned long commit_lsn;
+        commit_lsn = (serial << DB_LSN_SHIFT) | (b.messages + 1 < DB_LSN_PLACES ? b.messages + 1 : DB_LSN_PLACES);
         at = message_start(&b);
         put8(&b, 'C');
         put8(&b, 0);
-        net64(&b, serial);
-        net64(&b, serial);
+        net64(&b, commit_lsn);
+        net64(&b, DB_LSN_END(serial));
         net_time(&b, seconds, micros);
         message_end(&b, at);
+        if (!b.failed) {
+            size_t used;
+            used = b.used;
+            b.used = begin_lsn;
+            net64(&b, commit_lsn);
+            b.used = used;
+        }
     }
     if (status != DB_OK || r.bad || b.failed || !kept) {
         db_free(db, b.data);

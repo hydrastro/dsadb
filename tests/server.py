@@ -2005,7 +2005,8 @@ def failover(psycopg, program, root):
         p.execute("INSERT INTO t SELECT x, 'second' FROM generate_series(21, 50) AS g(x)")
         p.execute("UPDATE t SET v = 'changed' WHERE id <= 5")
         wait_for(lambda: count(ra) == 50 and count(rc) == 50, "a and c at 50")
-        fork = int(ra.execute("SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')").fetchone()[0])
+        # The position after serial S is (S + 1) * 65536.
+        fork = int(ra.execute("SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')").fetchone()[0]) // 65536 - 1
         p.close()
         servers.pop("p").stop()
         # a is promoted: its history names the old one and the fork.

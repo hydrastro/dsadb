@@ -336,7 +336,8 @@ class Replica:
 
     def __init__(self):
         self.relations, self.tables = {}, {}
-        self.commits, self.last_commit, self.markers = 0, 0, set()
+        # last_end: the last commit's end, what a consumer confirms.
+        self.commits, self.last_commit, self.last_end, self.markers = 0, 0, 0, set()
 
     def rows(self, name):
         table = self.tables.get(name)
@@ -352,9 +353,13 @@ class Replica:
         """One transaction's messages, Begin to Commit."""
         begin, commit = transaction[0], transaction[-1]
         check((begin[0], commit[0]), ("B", "C"), "a transaction's ends")
-        check(begin[1] == commit[2] == commit[3], True, "Begin's and Commit's LSN")
-        check(commit[2] > self.last_commit, True, ("commits in order, once", commit[2], self.last_commit))
-        self.last_commit = commit[2]
+        # A commit's messages take its serial's span of LSNs (the serial
+        # times 65536, then their places), its end the next serial's start.
+        check(begin[1] == commit[2], True, "Begin's and Commit's LSN")
+        check(commit[3], ((commit[2] >> 16) + 1) << 16, "the commit's end: the next serial's start")
+        check(commit[2] > self.last_commit and commit[2] >= self.last_end, True,
+              ("commits in order, once", commit[2], self.last_commit, self.last_end))
+        self.last_commit, self.last_end = commit[2], commit[3]
         self.commits += 1
         described = set()
         for m in transaction[1:-1]:
@@ -417,7 +422,7 @@ class Stream:
         self.conn = Connection(port)
         self.replica, self.slot = replica, slot
         self.conn.start(slot, at, publications)
-        self.pending, self.first = None, None
+        self.pending, self.first, self.place = None, None, None
 
     def until(self, marker, seconds=60):
         deadline = time.time() + seconds
@@ -427,24 +432,33 @@ class Stream:
             try:
                 kind, body = self.conn.message(timeout=1)
             except socket.timeout:
-                self.conn.status(self.replica.last_commit, reply=True)
+                self.conn.status(self.replica.last_end, reply=True)
                 continue
             check(kind, b"d", "CopyData while streaming")
             if body[:1] == b"k":
                 if body[17]:
-                    self.conn.status(self.replica.last_commit)
+                    self.conn.status(self.replica.last_end)
                 continue
             check(body[:1], b"w", "XLogData")
             start, end, _ = struct.unpack("!QQq", body[1:25])
             m = decode(body[25:])
             if m[0] == "B":
                 check(self.pending, None, "Begin inside a transaction")
-                check(start, m[1], "XLogData's start is the commit's")
+                check(start, (m[1] >> 16 << 16) | 1, "XLogData's start: the first of the commit's span")
+                self.place = start
                 self.pending = [m]
                 if self.first is None:
                     self.first = m[1]
             else:
                 check(self.pending is not None, True, "a message outside a transaction")
+                # Each message at its own place, the Commit at its end.
+                check(start > self.place, True, ("its own LSN", start, m[0]))
+                if m[0] == "C":
+                    check(start, m[3], "the Commit's XLogData at the commit's end")
+                    check(m[2] > self.place, True, "the commit's LSN after its messages'")
+                else:
+                    check(start >> 16, self.place >> 16, "a message within its commit's span")
+                self.place = start
                 self.pending.append(m)
                 if m[0] == "C":
                     self.replica.apply(self.pending)
@@ -452,7 +466,7 @@ class Stream:
 
     def finish(self, confirm=True):
         if confirm:
-            self.conn.status(self.replica.last_commit)
+            self.conn.status(self.replica.last_end)
         seen = self.conn.done()
         check([k for k, _ in seen], [b"c", b"C", b"C", b"Z"], "the stream's end")
         check([b[:-1].decode() for k, b in seen if k == b"C"], ["COPY 0", "START_REPLICATION"],
@@ -644,7 +658,7 @@ def protocol(program, seed):
         replica = Replica()
         replica.tables["a"] = dict((r[:1], r) for r in before[0])
         replica.tables["b"] = list(before[1])
-        replica.last_commit = start
+        replica.last_commit = replica.last_end = start
         writer.transactions(60)
         writer.run("TRUNCATE b")
         writer.transactions(20)
@@ -656,7 +670,7 @@ def protocol(program, seed):
         row = slot_row(writer, "s1")
         check((row["plugin"], row["slot_type"], row["active"], row["wal_status"]),
               ("pgoutput", "logical", "f", "reserved"), "pg_replication_slots")
-        check(lsn(row["confirmed_flush_lsn"]), replica.last_commit, "the slot keeps what was confirmed")
+        check(lsn(row["confirmed_flush_lsn"]), replica.last_end, "the slot keeps what was confirmed")
 
         # Back again: on from the confirmed position.
         writer.transactions(30)
@@ -741,7 +755,7 @@ def protocol(program, seed):
         for line in copied:
             values = copy_values(line)
             second.tables["a"][values[:1]] = values
-        second.last_commit = point
+        second.last_commit = second.last_end = point
         a_only = Stream(server.port, second, "s2", publications="pa")
         a_only.until(writer.mark())
         check(second.rows("a"), writer.rows("a"), "USE_SNAPSHOT's copy, then its stream")
@@ -982,11 +996,67 @@ def with_postgres(program, seed):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def recvlogical_bin():
+    found = shutil.which("pg_recvlogical")
+    if found:
+        return found
+    for candidate in sorted(glob.glob("/usr/lib/postgresql/*/bin/pg_recvlogical"), reverse=True):
+        return candidate
+    return None
+
+
+def endpos(program):
+    """PostgreSQL's pg_recvlogical stops at the LSN pg_current_wal_lsn
+    gave after a commit (--endpos), with that commit and nothing of the
+    next; started again, it reads on from what it confirmed."""
+    tool = recvlogical_bin()
+    if not tool:
+        print("pgoutput: no pg_recvlogical: --endpos skipped")
+        return
+    root = tempfile.mkdtemp(prefix="dsadb-endpos-")
+    server = Server(program, os.path.join(root, "db"))
+    try:
+        w = Connection(server.port, replication=False)
+        w.query("CREATE TABLE e (id INTEGER PRIMARY KEY, v TEXT)")
+        w.query("CREATE PUBLICATION pe FOR TABLE e")
+        conn = Connection(server.port)
+        conn.query("CREATE_REPLICATION_SLOT se LOGICAL pgoutput")
+        conn.close()
+        ends = []
+        for i in range(1, 7):
+            w.query("INSERT INTO e VALUES (%d, 'mark-%d'), (%d, 'more-%d')" % (i, i, 100 + i, i))
+            ends.append(w.query("SELECT pg_current_wal_lsn()")[0][0][0])
+        check(sorted(ends, key=lsn), ends, "pg_current_wal_lsn grows with each commit")
+
+        def receive(stop, name):
+            out = os.path.join(root, name)
+            run = subprocess.run([tool, "-d", server.dsn(), "-S", "se", "--start", "--endpos", stop,
+                                  "-o", "proto_version=1", "-o", "publication_names=pe", "-f", out,
+                                  "--no-loop"], capture_output=True, timeout=60)
+            check(run.returncode, 0, run.stderr)
+            with open(out, "rb") as f:
+                data = f.read()
+            return [i for i in range(1, 7) if ("mark-%d" % i).encode() in data]
+        check(receive(ends[2], "first"), [1, 2, 3], "--endpos after the third commit")
+        check(lsn(slot_row(Writer(server.port, random.Random(0)), "se")["confirmed_flush_lsn"]), lsn(ends[2]),
+              "the slot confirmed up to the end it stopped at")
+        check(receive(ends[5], "second"), [4, 5, 6], "on from what it confirmed, nothing twice")
+        w.close()
+        server.stop()
+    except BaseException:
+        if server.process.poll() is None:
+            server.kill()
+        raise
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     protocol(program, seed)
     replica_identities(program)
+    endpos(program)
     with_postgres(program, seed)
     print("pgoutput: %d checks passed" % CHECKS[0])
 

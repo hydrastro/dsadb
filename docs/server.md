@@ -530,8 +530,9 @@ everything here is built on those records:
   up from the primary's memory (`--wal-keep-size`, 64 MiB) or from its
   archive; past both it must be made again. VACUUM on the primary
   compacts the replica at the same point. `pg_stat_replication` and
-  `pg_stat_wal_receiver` have PostgreSQL's columns; positions are serials
-  shown as LSNs (`0/2A`).
+  `pg_stat_wal_receiver` have PostgreSQL's columns; a position is the end
+  of the last serial it covers, as an LSN ((serial + 1) × 65536: serial 42
+  shows as `0/2B0000`, see [logical replication](#two-phase-commit-parallel-scans-and-logical-replication)).
 - **Synchronous replication.** `--synchronous-standby-names` (or
   `ALTER SYSTEM SET synchronous_standby_names`) takes PostgreSQL's forms:
   `FIRST n (a, b, ...)`, `ANY n (a, b, ...)`, `a, b` (FIRST 1), and `*`
@@ -945,13 +946,23 @@ SELECT slot_name, active, confirmed_flush_lsn, wal_status FROM pg_replication_sl
 - `pg_replication_slots` lists the slots. A slot being streamed shows as
   active, with its walsender's pid.
 - The messages are pgoutput's, in text: Begin, a Relation for each table
-  a commit changes, Insert, Update, Delete, Truncate and Commit. An LSN
-  is a serial: a commit's begin, commit and end LSNs are all its serial.
-  Commits that change none of the publication's tables are not sent.
-- Every message of a commit carries the commit's serial as its LSN, where
-  PostgreSQL gives each change its own. A tool that stops at an LSN, such
-  as `pg_recvlogical --endpos`, stops at the first message of the commit
-  it names: give it the next serial.
+  a commit changes, Insert, Update, Delete, Truncate and Commit. Commits
+  that change none of the publication's tables are not sent.
+- Positions are LSNs as PostgreSQL's are: each message has its own. The
+  commit of serial S spans the LSNs past S × 65536 up to (S + 1) × 65536:
+  its messages take S × 65536 + 1, + 2 and so on in order (a commit of
+  more than 65,534 messages shares the last), its Commit message carries
+  the place after them as the commit's LSN and (S + 1) × 65536 as its
+  end, and is sent at that end, as PostgreSQL sends it. Begin carries the
+  commit's LSN. `pg_current_wal_lsn()`, a slot's `confirmed_flush_lsn`
+  and `restart_lsn`, `IDENTIFY_SYSTEM`'s position and
+  `pg_stat_replication`'s show the end of the last commit they cover.
+- A consumer confirms a commit with its end (as PostgreSQL's subscriber
+  does); a flush position inside a commit's span confirms the commits
+  before it, and `START_REPLICATION` from inside one sends that commit
+  again. A tool that stops at an LSN, such as `pg_recvlogical --endpos`
+  with what `pg_current_wal_lsn()` gave after a commit, stops after that
+  commit.
 - `ALTER TABLE t REPLICA IDENTITY {DEFAULT | FULL | NOTHING | USING INDEX
   name}` decides what an update or delete sends of the old row, as in
   PostgreSQL:

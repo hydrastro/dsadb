@@ -1691,7 +1691,8 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
             serials[2] = r.flushed;
             serials[3] = r.replayed;
             for (j = 0; j < 4; j++)
-                sprintf(lsn[j], "%lX/%lX", (serials[j] >> 16) >> 16, serials[j] & 0xFFFFFFFFUL);
+                sprintf(lsn[j], "%lX/%lX", (DB_LSN_END(serials[j]) >> 16) >> 16,
+                        DB_LSN_END(serials[j]) & 0xFFFFFFFFUL);
             for (j = 0; j < 24; j++) db_value_clear(&v[j]);
             if (!receiver) {
                 double lags[3];

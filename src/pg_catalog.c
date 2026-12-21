@@ -2068,7 +2068,7 @@ static void slot_seen(void *user, const char *name, const char *plugin, unsigned
     if (w->status != DB_OK) return;
     nulls(v, 16);
     pid = slot_streamer(w->db, name, &confirmed);
-    sprintf(lsn, "%lX/%lX", (confirmed >> 16) >> 16, confirmed & 0xFFFFFFFFUL);
+    sprintf(lsn, "%lX/%lX", (DB_LSN_END(confirmed) >> 16) >> 16, DB_LSN_END(confirmed) & 0xFFFFFFFFUL);
     v[0] = text(name);
     v[1] = text(plugin);
     v[2] = text("logical");
@@ -3377,14 +3377,16 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         if (db->standby)
             return db_fail_state(db, "55000", DB_STATE, 0, "recovery is in progress");
         if (code == PGF_SWITCH_WAL) (void)db_archive_switch(db);
-        sprintf(text, "%lX/%lX", (db->stream_serial >> 16) >> 16, db->stream_serial & 0xFFFFFFFFUL);
+        sprintf(text, "%lX/%lX", (DB_LSN_END(db->stream_serial) >> 16) >> 16,
+                DB_LSN_END(db->stream_serial) & 0xFFFFFFFFUL);
         return text_result(s, text, out);
     }
     case PGF_LAST_WAL_REPLAY_LSN: {
         char text[40];
         db_value_clear(out);
         if (!db->standby) return DB_OK;
-        sprintf(text, "%lX/%lX", (db->stream_serial >> 16) >> 16, db->stream_serial & 0xFFFFFFFFUL);
+        sprintf(text, "%lX/%lX", (DB_LSN_END(db->stream_serial) >> 16) >> 16,
+                DB_LSN_END(db->stream_serial) & 0xFFFFFFFFUL);
         return text_result(s, text, out);
     }
     case PGF_LAST_XACT_REPLAY_TIMESTAMP:
