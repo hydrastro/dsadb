@@ -13,6 +13,10 @@ noise, which load makes larger). --background N runs N other processes
 with the same queries meanwhile, as other clients would on the same
 cores; --writes N changes N rows' terms, prices and points before each
 case, so the indexes read their writes as they would among writers.
+Before any list is timed each runs once, so that what one builds (a
+point tree a long list steps on, say) is there for every list, auto
+included: a cold tree's build is priced less the steps it kept from
+being taken, so a query met often enough builds it too.
 
     python3 bench/hybrid_calibrate.py --module build/python/dsadb*.so
     python3 bench/hybrid_calibrate.py --module ... --rows 30000 --repeat 9 --background 2
@@ -145,6 +149,9 @@ def main():
                     a = (ceiling, term, radius)
                     results = {}
                     answer = None
+                    for mode in MODES[:-1]:
+                        db.execute("SET hybrid_candidates = " + mode)
+                        db.execute(QUERY, a)
                     for mode in MODES:
                         db.execute("SET hybrid_candidates = " + mode)
                         db.execute(QUERY, a)

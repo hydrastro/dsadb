@@ -422,6 +422,10 @@ typedef struct db_index {
     double space_extent[4];
     long space_srid;
     int space_known;
+    /* What steps a cold R-tree's build kept from saving, summed, in index
+     * entries (db.c): its build is priced that much less, so a query met
+     * often enough builds it. Built, it starts again from zero. */
+    double space_missed;
     struct db_index_period *period; /* Optional dsa interval tree on (start, end) (period.c). */
     struct db_index_text *text;    /* Its tsvectors inverted, once a text search wanted them (fts.c). */
     struct db_index_json *json;    /* Its documents inverted, once @> or ? wanted them (jsonb_index.c). */

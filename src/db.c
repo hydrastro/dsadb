@@ -8927,10 +8927,15 @@ static double point_share(db_stmt_t *s, const spatial_probe_t *probe, int by_cos
 
 /* What a point step reads before its list's rows are rechecked, in index
  * entries: the window's share of the points, after building the tree
- * when it is cold (every point read). */
+ * when it is cold (every point read, less what earlier steps the build
+ * kept from saving: rent until the rent paid reaches the price, then
+ * buy, which costs at most twice what knowing the future would). */
 static double point_hits(db_stmt_t *s, double share, double live)
 {
-    return share * live + (db_spatial_built(s) ? 0.0 : live);
+    double build;
+    if (db_spatial_built(s)) return share * live;
+    build = live - s->spatial_index->space_missed;
+    return share * live + (build > 0.0 ? build : 0.0);
 }
 
 /* The candidate list a ranged window query reads, by what each costs in
@@ -9073,10 +9078,17 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
         rows = (double)s->probe_count;
         row_cost = (double)s->db->settings[DB_SETTING_HYBRID_RECHECK_COST];
         share = point_share(s, probe, 1);
+        if (db_spatial_built(s)) s->spatial_index->space_missed = 0.0;
         if (point_hits(s, share, live) + share * rows * row_cost >= rows * row_cost) {
+            /* What a built tree's step would have saved counts toward
+             * building it. */
+            double saved;
+            saved = rows * row_cost - share * (live + rows * row_cost);
+            if (!db_spatial_built(s) && saved > 0.0) s->spatial_index->space_missed += saved;
             s->probe_exact = 0;
             return DB_OK;
         }
+        s->spatial_index->space_missed = 0.0;
     }
     if (limit) {
         size_t cap;

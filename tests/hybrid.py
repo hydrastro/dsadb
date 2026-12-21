@@ -394,7 +394,8 @@ def point_step_costs():
     """hybrid_point_step cost: a complete candidate list meets the point
     window only when that costs less than rechecking its rows, a cold
     tree's build counted (and the extent a dropped tree had telling the
-    window's share); always steps past the trial's size."""
+    window's share), less what the steps it kept from being taken would
+    have saved; always steps past the trial's size."""
     db = connect(memory_limit=256 << 20)
     db.execute(SCHEMA)
     rng = random.Random(77)
@@ -436,6 +437,21 @@ def point_step_costs():
     assert not s['spatial_used'] and not s['spatial_builds'], s
     s = run(long)
     assert s['spatial_used'] and s['spatial_builds'] == 1, s
+    # A list whose step pays only on a built tree: rechecked, and what a
+    # built tree's step would have saved counts toward building it, so
+    # the same query met again builds it once that passes the build's
+    # price (here at its second run), and steps on it after.
+    for i in range(1, limit + 3):
+        xy = (rng.randint(0, 100), rng.randint(0, 100))
+        db.execute("UPDATE products SET site = ? WHERE id = ?", ('POINT(%d %d)' % xy, i))
+        rows[i] = rows[i][:3] + (xy,) + rows[i][4:]
+    medium = ([0., 0., 0.], 1, 600, 'bike', 4, 0)
+    for builds in (0, 1):
+        assert db.execute(SEARCH, medium) == expected(rows, *medium)
+        s = db.search_stats
+        assert s['range_used'] and s['spatial_used'] == bool(builds) and s['spatial_builds'] == builds, (builds, s)
+    s = run(medium)
+    assert s['spatial_used'] and not s['spatial_builds'], s
     db.execute('SET hybrid_point_step = always')
     s = run(short)
     assert s['spatial_used'], s

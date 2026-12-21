@@ -300,7 +300,11 @@ executor then reads the list that costs least, counted in index entries:
   by default, build option `DSADB_DEFAULT_HYBRID_POINT_STEP`): the step
   reads the window's share of the points (an eighth at least, since
   points cluster) and leaves that share of the rows, after reading every
-  point once when the tree must be built first. The share comes from the
+  point once when the tree must be built first. That build is priced
+  less what the steps it kept from being taken would have saved since
+  the tree was last there: a query met often enough builds it, as one
+  rents until the rent paid reaches the price and then buys, which
+  costs at most twice what knowing the future would. The share comes from the
   point tree's extent, or from the extent it had when changes dropped
   it, or is taken as an eighth when no tree was ever built; a window that
   holds every point never steps. The planner prices each list the same
@@ -508,8 +512,10 @@ The query of [Regional totals](#regional-totals-before-a-limit) runs over
 tenth, a hundredth and a thousandth of them, and one in a tenth packed
 among the cheapest prices (so it is not independent of the range). For
 each term, eight price ceilings and two radii (one holding about 5% of
-the points, one holding all), it runs with the default and with each
-list forced, checks that all give the same rows, and prints the times
+the points, one holding all), it runs each list once, so that what one
+builds (a point tree a long list steps on) is there for all, then runs
+with the default and with each list forced, checks that all give the
+same rows, and prints the times
 and the default's regret: its time over the fastest forced one, and the
 forced time of the list it chose over the fastest (the same plan timed
 twice differs by noise, which other clients make larger). `--background
@@ -521,9 +527,9 @@ the median kept):
 
 | Load | Median | Mean | Worst | Over 1.25x |
 | --- | ---: | ---: | ---: | ---: |
-| none | 1.00x | 1.08x | 2.45x | 8 |
-| two processes querying | 1.00x | 1.09x | 2.40x | 9 |
-| 64 rows changed before each case | 1.00x | 1.11x | 6.61x | 7 |
+| none | 1.00x | 1.07x | 2.37x | 8 |
+| two processes querying | 1.00x | 1.09x | 2.33x | 10 |
+| 64 rows changed before each case | 1.00x | 1.04x | 1.87x | 6 |
 
 Before the posting's length was known, a rare term with a narrow range
 rechecked the range's rows: up to 45 times slower than intersecting the
@@ -532,10 +538,14 @@ case gave a mean of 1.66x and a worst of 17.06x: the changes drop the
 point tree, the planner then priced a step as reading every point, chose
 the lists that leave the fewest rows to avoid it, and the tree was never
 built again (`hybrid_point_step = always` still does: 1.28x and 11.84x
-in the same run as 1.08x and 4.20x by cost). The worst cases left are
-ranges read right after changes, which cost more than their entries
-count. With `hybrid_recheck_cost` at 16 the default's worst regret was
-4.11x; at 64 it did about as well as at 32.
+in the same run as 1.08x and 4.20x by cost). The worst cases with
+changes after that (6.61x) came from the order the lists ran in: a
+forced long list built the point tree the default had declined to build
+for its short one, and the lists timed after it stepped on that tree.
+With every list run once first, and a cold tree's build priced less the
+steps it kept from being taken, the worst is 1.87x. With
+`hybrid_recheck_cost` at 16 the default's worst regret was 4.11x; at 64
+it did better without changes (1.52x) and worse with them (3.31x).
 
 ### Radius, skew and concurrent clients
 

@@ -288,12 +288,11 @@ privileges and policies and ranks exactly.
   forced under skewed and correlated terms and concurrent processes (the
   worst regret went from 45x to about 2.5x). Right after writes the
   point step is priced too, a dropped tree's extent telling the window's
-  share and a cold tree's build counted, so a choice no longer avoids the
-  tree forever (worst 17x before, about 4-7x now). Left: ranges read
-  right after changes, which cost more than their entries count, the
-  crossover between retaining changed points and rebuilding the tree,
-  and the SQLite window comparisons extended to native text and geometry
-  operators in other engines.
+  share and a cold tree's build counted less the steps it kept from
+  being taken, so a query met often enough builds it (worst 17x before,
+  1.87x now). Left: the crossover between retaining changed points and
+  rebuilding the tree, and the SQLite window comparisons extended to
+  native text and geometry operators in other engines.
 - **SIMD loops (X01).** Behind a compile flag, for column aggregates and
   vector distances, with the portable loop as the reference that
   differential tests compare against. No GPU.
