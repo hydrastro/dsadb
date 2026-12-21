@@ -69,6 +69,7 @@ typedef struct background {
     double started, sliced;
     report_t report;
     ds_vec_t sent;                  /* What the child sent: its word, then the maps. */
+    size_t renumbered;              /* Where in it the renumbering for those that follow begins. */
     int sent_ready, reported;
     db_live_next_t next;
     db_translation_t *translation;
@@ -316,9 +317,12 @@ static unsigned long get_u32(const unsigned char *p)
            ((unsigned long)p[3] << 24);
 }
 
+static void send_renumbered(db_t *db, int fd, const background_t *b);
+
 /* The maps after the child's word: their number, then each one's name (64
- * bytes), slots, live slots and bits. */
-static void send_maps(int fd, const background_t *b)
+ * bytes), slots, live slots and bits. Then what those following the
+ * store's changes need (renumbered, below). */
+static void send_maps(db_t *db, int fd, const background_t *b)
 {
     unsigned char head[72];
     size_t k;
@@ -334,6 +338,7 @@ static void send_maps(int fd, const background_t *b)
         write_all(fd, head, sizeof(head));
         write_all(fd, m->bits, (size_t)(m->slots / 8 + 1));
     }
+    send_renumbered(db, fd, b);
 }
 
 /* The maps as the child sent them, their ranks counted again. */
@@ -374,8 +379,54 @@ static db_status_t take_maps(db_t *db, background_t *b)
         if (!(m->slots & 511)) m->ranks[m->slots >> 9] = live;
         if (live != m->live) return db_fail(db, DB_CORRUPT, 0, "a background compaction's map does not add up");
     }
+    /* The rest is the renumbering for those that follow (as sent). */
+    b->renumbered = (size_t)(p - (const unsigned char *)ds_vec_data(&b->sent));
+    for (k = 0; k < count; k++) {
+        size_t bytes;
+        if (end - p < 68) return db_fail(db, DB_CORRUPT, 0, "a background compaction's renumbering ended early");
+        bytes = (size_t)(get_u32(p + 64) / 8 + 1);
+        p += 68;
+        if ((size_t)(end - p) < bytes)
+            return db_fail(db, DB_CORRUPT, 0, "a background compaction's renumbering ended early");
+        p += bytes;
+    }
     if (p != end) return db_fail(db, DB_CORRUPT, 0, "a background compaction's child sent more than its maps");
     return DB_OK;
+}
+
+/* Those that follow the store's changes (a server's engine copies) number
+ * the slots as the store does: for each table, its slots in the store at
+ * the fork, and which of them the image keeps (the live ones). The slots
+ * the store made since are kept, after them. The switch sends them on
+ * (a record 'R', db_stream_renumber). */
+static void send_renumbered(db_t *db, int fd, const background_t *b)
+{
+    unsigned char head[68], *keep;
+    unsigned long n, q, o;
+    size_t k;
+    for (k = 0; k < b->map_count; k++) {
+        const db_slot_map_t *m, *store;
+        const char *name;
+        db_table_t **found;
+        m = b->maps + k;
+        name = m->name;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
+        store = found ? (*found)->store_slots : NULL;
+        n = store ? store->live + (m->slots - store->slots) : m->slots;
+        keep = (unsigned char *)db_calloc(db, n / 8 + 1, 1);
+        if (!keep) _exit(1);
+        for (o = q = 0; o < m->slots; o++) {
+            if (store && o < store->slots && !(store->bits[o >> 3] & (1U << (o & 7)))) continue;
+            if (m->bits[o >> 3] & (1U << (o & 7))) keep[q >> 3] |= (unsigned char)(1U << (q & 7));
+            q++;
+        }
+        memset(head, 0, sizeof(head));
+        memcpy(head, m->name, sizeof(m->name));
+        put_u32(head + 64, n);
+        write_all(fd, head, sizeof(head));
+        write_all(fd, keep, (size_t)(n / 8 + 1));
+        db_free(db, keep);
+    }
 }
 
 static void sleep_ms(long ms)
@@ -431,7 +482,7 @@ static void child(db_t *db, int fd, pid_t parent)
         r.message[sizeof(r.message) - 1] = '\0';
     }
     write_all(fd, &r, sizeof(r));
-    if (status == DB_OK) send_maps(fd, &maps);
+    if (status == DB_OK) send_maps(db, fd, &maps);
     _exit(status == DB_OK ? 0 : 1);
 }
 
@@ -458,8 +509,12 @@ int db_background_allowed(db_t *db)
     if (!db || !db_live_resident(db) || db->read_store || !db->settings[DB_SETTING_COMPACTION_BACKGROUND])
         return 0;
     /* Replicas, archives and slots follow the store's segments as they
-     * are numbered: for them, the compaction the writer waits for. */
-    if (db->stream_capture || db->standby || db->applying || db->uncertain) return 0;
+     * are numbered: for them, the compaction the writer waits for. A
+     * server's stream breaks at the renumbering when no replica or base
+     * backup reads it (db_set_stream_breakable): its engine copies follow. */
+    if (db->stream_capture && !(db->paged && db->paged->stream_breakable && !db->archive && !db_retaining(db)))
+        return 0;
+    if (db->standby || db->applying || db->uncertain) return 0;
     if (db->transaction || db->parked || db->readers || db_prepared_count(db)) return 0;
     /* Evicted rows are in a file the writer goes on changing. */
     if (db->heap) return 0;
@@ -521,7 +576,7 @@ db_status_t db_background_start(db_t *db)
     (void)fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
     b->pid = pid;
     b->fd = fds[0];
-    b->started = db_wall_seconds();
+    b->started = b->sliced = db_wall_seconds();
     db->paged->background = b;
     db->paged->background_started++;
     db->paged->background_start_ms = (b->started - began) * 1000.0;
@@ -638,7 +693,19 @@ static void finish(db_t *db, background_t *b)
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
         if (found) (*found)->store_slots = &p->store_maps[k];
     }
-    (void)db_stream_written(db, 'P');
+    /* The compaction's place in the history. Those that follow the store's
+     * changes get its renumbering with it (a record 'R'). */
+    if (db->stream_capture) {
+        ds_vec_t *tee;
+        unsigned char count[4];
+        tee = db_stream_tee(db);
+        put_u32(count, (unsigned long)p->store_map_count);
+        if (tee && (ds_vec_append(tee, count, 4) != DS_OK ||
+                    ds_vec_append(tee, (const unsigned char *)ds_vec_data(&b->sent) + b->renumbered,
+                                  ds_vec_size(&b->sent) - b->renumbered) != DS_OK))
+            ds_vec_clear(tee);
+    }
+    (void)db_stream_written(db, 'R');
     db_stream_synced(db);
     db->sync_owed = 0;
     db->logged_changes = db_translation_changes(b->translation);
@@ -693,7 +760,6 @@ void db_background_poll(db_t *db, int closing)
             db_background_abandon(db, db_last_error(db)->message);
             return;
         }
-        b->sliced = db_wall_seconds();
     }
     now = db_wall_seconds();
     deadline = 0;
@@ -713,8 +779,10 @@ void db_background_poll(db_t *db, int closing)
         return;
     }
     crash_point(3);
-    /* The switch waits for a moment between transactions. */
-    if (!done || (!closing && (db->transaction || db->parked || db->readers || db_prepared_count(db)))) return;
+    /* The rows in memory do not move: open transactions, parked ones and
+     * cursors go on as they are. A kept prepared segment numbers its
+     * slots as the store does now: the switch waits for it. */
+    if (!done || (!closing && db_prepared_count(db))) return;
     finish(db, b);
 }
 
@@ -738,6 +806,63 @@ db_status_t db_vacuum_background(db_t *db)
     if (db_background_running(db)) return DB_OK;
     if (!db->live || !db_background_allowed(db)) return db_vacuum(db);
     return db_background_start(db);
+}
+
+int db_slots_packed(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *value;
+    if (!db) return 0;
+    if (db->paged && db->paged->store_maps) return 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        t = *(db_table_t **)value;
+        if (mapped_table(t) && t->holes) return 0;
+    }
+    return 1;
+}
+
+void db_set_stream_breakable(db_t *db, int on)
+{
+    if (!db || (!db->paged && !on) || !db_paged_state_of(db)) return;
+    db->paged->stream_breakable = on != 0;
+    /* A replica or a backup begins: the one running would break it. */
+    if (!on && db_background_running(db)) db_background_abandon(db, "a replica or a base backup began");
+}
+
+db_status_t db_stream_renumber(db_t *db, const unsigned char *bytes, size_t size)
+{
+    const unsigned char *p, *end;
+    unsigned long count, k, n;
+    char name[64];
+    const char *key;
+    db_table_t **found;
+    size_t bits;
+    p = bytes;
+    end = bytes + size;
+    if (size < 4) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+    count = get_u32(p);
+    p += 4;
+    for (k = 0; k < count; k++) {
+        if (end - p < 68) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+        memcpy(name, p, sizeof(name));
+        name[sizeof(name) - 1] = '\0';
+        n = get_u32(p + 64);
+        p += 68;
+        bits = (size_t)(n / 8 + 1);
+        if ((size_t)(end - p) < bits) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+        key = name;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!found || ds_vec_size(&(*found)->rows) < n)
+            return db_fail(db, DB_CORRUPT, 0, "a renumbering names a table this database does not have so");
+        if (!db_table_keep_slots(db, *found, p, n))
+            return db_fail(db, DB_CORRUPT, 0, "a renumbering drops a slot this database holds a row in");
+        p += bits;
+    }
+    if (p != end) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+    return DB_OK;
 }
 
 int db_compaction_stats(const db_t *db, db_compaction_stats_t *out)

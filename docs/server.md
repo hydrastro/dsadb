@@ -198,11 +198,13 @@ server without them.
 its I/O threads') starts N engine threads, each with its own copy of the
 database, that answer reads beside the server's engine. The server must
 be a primary with a live database (`--database`). When it starts it
-saves a snapshot that each thread opens as an in-memory database; from
-then on every change record the primary syncs (the same records a hot
-standby receives) goes to the copies, which apply them in order. No
-engine state is shared between threads: records, statements and reply
-bytes are what move between them.
+saves a snapshot that each thread opens as an in-memory database (a
+VACUUM first when its tables keep slots for deleted rows: the copies
+number rows as the store does); from then on every change record the
+primary syncs (the same records a hot standby receives) goes to the
+copies, which apply them in order, a background compaction's
+renumbering too (below). No engine state is shared between threads:
+records, statements and reply bytes are what move between them.
 
 A statement goes to an engine thread when that thread can answer it as
 the server's engine would:
@@ -554,7 +556,16 @@ everything here is built on those records:
   -1 waits forever) ends with 40001. A replica that falls behind catches
   up from the primary's memory (`--wal-keep-size`, 64 MiB) or from its
   archive; past both it must be made again. VACUUM on the primary
-  compacts the replica at the same point. `pg_stat_replication` and
+  compacts the replica at the same point. While no replica streams and
+  no base backup is taken, and with no `--archive` or replication slot,
+  the primary's own compactions run
+  [in the background](live-storage.md#compact-in-the-background): its
+  connections go on committing while a forked child writes the image,
+  and the change stream then carries the compaction's renumbering of
+  the slots (a record `R`), which the engine threads' copies follow and
+  a replica cannot. A replica that connects or a base backup that
+  begins gives one that runs up; a replica made from a base backup taken
+  before one is refused past it (55000: make the replica anew). `pg_stat_replication` and
   `pg_stat_wal_receiver` have PostgreSQL's columns; a position is the end
   of the last serial it covers, as an LSN ((serial + 1) × 65536: serial 42
   shows as `0/2B0000`, see [logical replication](#two-phase-commit-parallel-scans-and-logical-replication)).

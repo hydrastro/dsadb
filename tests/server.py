@@ -1019,10 +1019,26 @@ def authentication(psycopg, program, root):
         server.stop()
 
 
+def store_size(directory):
+    """The size of the store's data file in the generation it is in (a
+    background compaction makes the next: dsadb.pages.N)."""
+    try:
+        with open(os.path.join(directory, "dsadb.generation")) as f:
+            name = "dsadb.pages.%d" % int(f.read())
+    except FileNotFoundError:
+        name = "dsadb.pages"
+    try:
+        return os.path.getsize(os.path.join(directory, name))
+    except FileNotFoundError:
+        # Between the rename and a read of the generation: the next one.
+        return store_size(directory)
+
+
 def rewrites(psycopg, program, root):
     """--set values are every connection's; a store due for a rewrite is
     rewritten while connections keep transactions open (the server waits
-    for a moment with none), and its rows survive a restart."""
+    for a moment with none, then compacts in the background), and its rows
+    survive a restart."""
     directory = os.path.join(root, "rewrites")
     server = Server(program, directory, extra=["--set", "compact_ratio=1", "--set", "synchronous_commit=off"])
     try:
@@ -1031,7 +1047,6 @@ def rewrites(psycopg, program, root):
         check(setup.execute("SHOW synchronous_commit").fetchone(), ("off",), "--set reaches connections, too")
         setup.execute("CREATE TABLE rw (id INTEGER PRIMARY KEY, v INTEGER)")
         setup.execute("INSERT INTO rw SELECT g, 0 FROM generate_series(0, 999) AS t(g)")
-        path = os.path.join(directory, "dsadb.pages")
         sizes = []
         failures = []
 
@@ -1053,11 +1068,11 @@ def rewrites(psycopg, program, root):
         for t in threads:
             t.start()
         while any(t.is_alive() for t in threads):
-            sizes.append(os.path.getsize(path))
+            sizes.append(store_size(directory))
             time.sleep(0.05)
         for t in threads:
             t.join()
-        sizes.append(os.path.getsize(path))
+        sizes.append(store_size(directory))
         check(failures, [], "the writers")
         check(any(b < a for a, b in zip(sizes, sizes[1:])), True, ("rewritten under load", sizes))
         total = setup.execute("SELECT sum(v) FROM rw").fetchone()

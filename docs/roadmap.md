@@ -261,9 +261,10 @@ privileges and policies and ranks exactly.
   while the writer goes on committing; the writer then copies the commits
   made meanwhile, renumbered as the image numbers slots, and switches to
   the new files: on 1.5 million rows the update it kept waiting 435 ms now
-  waits 8 ms at the fork and 1 ms at the switch. Left: the server, whose
-  replicas, archives and engine copies would follow the renumbering
-  through records of their own, and paged writers.
+  waits 8 ms at the fork and 1 ms at the switch. The server compacts so
+  while no replica streams, its engine threads following the
+  renumbering (a change record of its own). Left: replicas, archives and
+  slots following it too, and paged writers.
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,

@@ -211,13 +211,15 @@ db_status_t db_stream_written(db_t *db, int kind)
 {
     pending_t p;
     db->stream_serial++;
-    if (kind == 'P') db->store_generation++;
+    /* A compaction ('P'), or a background one's renumbering ('R', its
+     * bytes the tee's, background.c): the store's pages are new. */
+    if (kind == 'P' || kind == 'R') db->store_generation++;
     if (!db->stream_capture) return DB_OK;
     memset(&p, 0, sizeof(p));
     p.kind = kind;
     p.serial = db->stream_serial;
     now_parts(&p.seconds, &p.micros);
-    if (kind == 'S') {
+    if (kind == 'S' || kind == 'R') {
         p.size = db->stream_tee_ready ? ds_vec_size(&db->stream_tee) : 0;
         p.bytes = (unsigned char *)db_alloc(db, p.size ? p.size : 1);
         if (!p.bytes) {
@@ -1329,6 +1331,13 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
         }
         if (db->live) status = db_live_append(db, record->bytes, record->size);
         else db->stream_serial = record->serial;
+    } else if (record->kind == 'R') {
+        /* A background compaction's renumbering: a copy in memory follows
+         * it; a replica's store cannot (background.c). */
+        if (db->live) status = db_fail_state(db, "55000", DB_STATE, 0, "the primary compacted in the background "
+                                             "(its slots renumbered): make the replica anew");
+        else status = db_stream_renumber(db, record->bytes, record->size);
+        if (status == DB_OK) db->stream_serial = record->serial;
     } else status = db_fail(db, DB_CORRUPT, 0, "unknown change record");
     db->applying = 0;
     if (status == DB_OK) {

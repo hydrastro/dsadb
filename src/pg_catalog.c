@@ -897,10 +897,14 @@ static const db_info_field_t dsadb_buffer_pool_fields[] = {
     {"memory_used", L}, {"memory_limit", L}, {"eviction_threshold", I}, {"eviction_target", I}
 };
 /* The live store: encryption (cipher.c), compression (pack.c) and what
- * the compressed data file holds. */
+ * the compressed data file holds; the generation of its files and its
+ * background compactions (background.c, db_compaction_stats). */
 static const db_info_field_t dsadb_store_fields[] = {
     {"live", B}, {"encryption", T}, {"compression", T}, {"pages", L}, {"stored_pages", L},
-    {"plain_pages", L}, {"blocks", L}, {"free_blocks", L}, {"record_bytes", L}, {"checksum_failures", L}
+    {"plain_pages", L}, {"blocks", L}, {"free_blocks", L}, {"record_bytes", L}, {"checksum_failures", L},
+    {"generation", L}, {"background_started", L}, {"background_finished", L}, {"background_abandoned", L},
+    {"background_running", I}, {"background_start_ms", D}, {"background_ms", D}, {"background_switch_ms", D},
+    {"background_abandoned_why", T}
 };
 /* Each table's storage: its policy and its column mirror (columnar.c). */
 static const db_info_field_t dsadb_storage_fields[] = {
@@ -2507,9 +2511,10 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return db_ledger_rows(db, view);
     case INFO_DSADB_STORE: {
         db_pack_stats_t pack;
+        db_compaction_stats_t bg;
         int packed;
         packed = db_store_pack_stats(db, &pack);
-        nulls(v, 10);
+        nulls(v, 19);
         v[0] = boolean(db_live_directory(db) >= 0);
         v[1] = text(db_encrypted(db) ? "chacha20-poly1305" : "off");
         v[2] = text(packed ? "lz4" : "off");
@@ -2522,6 +2527,17 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
             v[8] = counter(pack.bytes);
         }
         v[9] = counter((double)db_store_seal_failures(db));
+        if (db_compaction_stats(db, &bg)) {
+            v[10] = counter((double)db_live_generation(db));
+            v[11] = counter((double)bg.started);
+            v[12] = counter((double)bg.finished);
+            v[13] = counter((double)bg.abandoned);
+            v[14] = integer(bg.running);
+            v[15] = real(bg.start_ms);
+            v[16] = real(bg.last_ms);
+            v[17] = real(bg.stall_ms);
+            v[18] = text(bg.abandoned_why);
+        }
         return db_info_append(db, view, v);
     }
     case INFO_DSADB_BUFFER_POOL: {

@@ -903,6 +903,46 @@ int db_sync_owed(const db_t *db)
     return db && db->sync_owed;
 }
 
+/* A table's slots packed to those keep names (its first n slots, a bit
+ * each) and every one past them, in order (db_stream_renumber); 0 when a
+ * slot it drops holds a row (nothing changes then). */
+int db_table_keep_slots(db_t *db, db_table_t *table, const unsigned char *keep, unsigned long n)
+{
+    size_t read, write, size, holes;
+    db_key_t key;
+    db_row_slot_t *rows;
+    db_row_holder_t held;
+    const db_value_t *row;
+    rows = (db_row_slot_t *)ds_vec_data(&table->rows);
+    size = ds_vec_size(&table->rows);
+    for (read = 0; read < n && read < size; read++)
+        if (!(keep[read >> 3] & (1U << (read & 7))) && rows[read].stored) return 0;
+    table->write_serial++;
+    memset(&held, 0, sizeof(held));
+    write = holes = 0;
+    for (read = 0; read < size; read++) {
+        if (read < n && !(keep[read >> 3] & (1U << (read & 7)))) continue;
+        if (rows[read].stored == NULL) {
+            holes++;
+            if (write != read) rows[write] = rows[read];
+        } else if (write != read) {
+            row = db_row_peek(db, table, &rows[read], &held);
+            rows[write] = rows[read];
+            if (table->primary != DB_NONE) {
+                db_primary_key(&row[table->primary], &key);
+                *db_keymap_get(&table->index, &key) = write;
+            }
+            db_unique_repoint(table, row, read, write);
+        }
+        write++;
+    }
+    db_row_holder_release(db, &held);
+    ds_vec_resize(&table->rows, write, NULL);
+    table->holes = holes;
+    db_cache_reset(db, table);
+    return 1;
+}
+
 static void pack_slots(db_t *db, db_table_t *table)
 {
     size_t read, write;

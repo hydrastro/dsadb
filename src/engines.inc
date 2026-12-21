@@ -564,10 +564,14 @@ static int engines_start(server_t *s)
     pool->config = s->options.engine_config;
     pool->count = count;
     pool->min_us = s->options.engine_min_us;
-    /* The snapshot the copies open, and the handle's own session's state. */
+    /* The snapshot the copies open, and the handle's own session's state.
+     * A snapshot numbers the rows from 0: the change records the copies
+     * apply number them as the store does, so its deleted rows' slots go
+     * first (VACUUM). */
     sprintf(pool->snapshot, "%.1000s/dsadb.engines", s->options.directory);
     (void)db_session_use(s->db, NULL);
-    if (db_session_state_save(s->db, pool->home, sizeof(pool->home), &pool->home_size) != DB_OK ||
+    if ((!db_slots_packed(s->db) && db_vacuum(s->db) != DB_OK) ||
+        db_session_state_save(s->db, pool->home, sizeof(pool->home), &pool->home_size) != DB_OK ||
         db_save_snapshot(s->db, pool->snapshot) != DB_OK) {
         fprintf(stderr, "dsadb: --engine-threads: cannot save the copies' snapshot: %s\n",
                 db_last_error(s->db)->message);

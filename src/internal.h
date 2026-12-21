@@ -4778,6 +4778,7 @@ typedef struct db_paged_state {
     /* A background compaction in progress (background.c), and the
      * counts and times db_compaction_stats reports. */
     void *background;
+    int stream_breakable;           /* db_set_stream_breakable. */
     /* The live store's numbering of the tables' slots since the last
      * background compaction (each table's store_slots points into it). */
     struct db_slot_map *store_maps;
@@ -4807,6 +4808,11 @@ void db_store_maps_free(db_t *db);
 /* A segment the store holds, its slots made the tables' own again, in
  * place (two-phase commit replays one; background.c). */
 db_status_t db_segment_to_memory(db_t *db, unsigned char *bytes, size_t size);
+/* A background compaction's renumbering (a record 'R'), applied to the
+ * tables of a database that follows the store's changes in memory. */
+db_status_t db_stream_renumber(db_t *db, const unsigned char *bytes, size_t size);
+int db_table_keep_slots(db_t *db, db_table_t *table, const unsigned char *keep, unsigned long n);
+
 /* A member's name in a generation of the store's files (live.c): its own
  * in the first, ".N" after it in the Nth an online compaction made. */
 #define DB_LIVE_NAME_BYTES 64

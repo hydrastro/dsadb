@@ -7559,7 +7559,7 @@ db_status_t db_translation_step(db_translation_t *t, double deadline, int *done)
             finish_page(&in, 0);
             in.position = in.used = 0;
         }
-        if (deadline > 0 && t->segments != first && db_wall_seconds() >= deadline) break;
+        if (deadline > 0 && t->segments - first >= 2 && db_wall_seconds() >= deadline) break;
         translate_segment(t, &in, &w);
         if (in.status != DB_OK || t->stuck) break;
         t->page = in.number;

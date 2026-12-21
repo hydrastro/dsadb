@@ -337,6 +337,15 @@ int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
  * resident live store's writer (or with replicas, an archive or slots
  * following its changes) it is the ordinary compaction. */
 db_status_t db_vacuum_background(db_t *db);
+/* With a change stream (db_set_change_stream) a store compacts in the
+ * background only while on: its records then go on past the compaction
+ * renumbered (a record 'R' says how), which copies in memory follow and a
+ * replica or a base backup cannot (the server: while none reads it). Off
+ * gives up one that runs. */
+void db_set_stream_breakable(db_t *db, int on);
+/* Whether no table keeps slots for deleted rows: a snapshot of the
+ * database then numbers its rows as its store does (VACUUM packs them). */
+int db_slots_packed(db_t *db);
 /* Those started, finished and given up; running: 1 while the child
  * writes its image, 2 while the writer copies; the milliseconds the
  * writer took to start the last one (the fork); the last finished one's

@@ -177,9 +177,13 @@ compaction and the switch.
 Only a resident store's writer compacts this way, and not while its changes
 are followed by replicas, an archive or replication slots (they read the
 segments as the store numbers them), nor with evicted rows (a buffer pool's
-file changes while the child reads it). Those compact as above. The child
-shares the database's memory with the writer: what the writer changes while
-the child runs, the kernel copies.
+file changes while the child reads it). Those compact as above. A server
+compacts so while no replica streams and no base backup is taken
+(`db_set_stream_breakable`): its change stream then carries the
+renumbering (a record `R`, db_stream_renumber), which its engine threads'
+copies follow ([the server](server.md#replication-hot-standbys-and-point-in-time-recovery)).
+The child shares the database's memory with the writer: what the writer
+changes while the child runs, the kernel copies.
 
 On 1.5 million rows (a third deleted) with random single-row updates,
 `bench/background_compaction.py` here: an automatic compaction kept one
