@@ -1399,8 +1399,7 @@ static db_value_t yes_no(int yes)
 static db_status_t conformance_view(db_t *db, db_table_t *view)
 {
     db_value_t v[7];
-    char version[24];
-    unsigned a, b, c;
+    char version[64];
     size_t i;
     db_status_t status;
     status = DB_OK;
@@ -1452,9 +1451,8 @@ static db_status_t conformance_view(db_t *db, db_table_t *view)
         };
         long isolation;
         isolation = db_setting_default(DB_SETTING_DEFAULT_ISOLATION);
-        a = b = c = 0;
-        sscanf(DB_VERSION, "%u.%u.%u", &a, &b, &c);
-        sprintf(version, "%02u.%02u.%04u", a % 100, b % 100, c % 10000);
+        /* ODBC's ##.##.#### form, then the product's own: its commit. */
+        sprintf(version, "00.00.0000 %.40s", db_version());
         for (i = 0; status == DB_OK && i < sizeof(info) / sizeof(*info); i++) {
             v[0] = text_value(info[i].id);
             v[1] = text_value(info[i].name);

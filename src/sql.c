@@ -2658,7 +2658,7 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "space", 1, "REPEAT(' ', \"$1\")" },
         { "char", 1, "CHR(\"$1\")" },
         { "database", 0, "CURRENT_SCHEMA" }, { "schema", 0, "CURRENT_SCHEMA" },
-        { "version", 0, "'DSA DB " DB_VERSION "'" },
+        { "version", 0, "" },
         { "current_database", 0, "'dsadb'" }, { "current_catalog", 0, "'dsadb'" },
         { "current_schemas", 1, "CASE WHEN \"$1\" THEN ARRAY['pg_catalog', CURRENT_SCHEMA] "
           "ELSE ARRAY[CURRENT_SCHEMA] END" },
@@ -2823,6 +2823,13 @@ static int compat_call(parser_t *p, db_expr_t *expr)
     }
     expect(p, TK_RPAREN);
     if (p->status != DB_OK) return 1;
+    if (body && !*body) {
+        /* version(): the commit the library was built from. */
+        made = (char *)db_arena_alloc(p->stmt, strlen(db_version()) + 16);
+        if (!made) { p->status = db_alloc_error(p->stmt->db); return 1; }
+        sprintf(made, "'DSA DB %s'", db_version());
+        body = made;
+    }
     if (!body) {
         body = made;
         n = 1;
@@ -24801,7 +24808,10 @@ static void show_statement(parser_t *p)
     } else if (take_keyword(p, "search_path") || take_keyword(p, "schema")) {
         text_put(&b, "SELECT CURRENT_SCHEMA AS search_path");
     } else if (take_keyword(p, "server_version")) {
-        text_put(&b, "SELECT '" DB_VERSION "' AS server_version");
+        /* As the wire protocol's server_version: PostgreSQL's, then the commit. */
+        text_put(&b, "SELECT '16.0 (DSA DB ");
+        text_put(&b, db_version());
+        text_put(&b, ")' AS server_version");
     } else if (take_keyword(p, "all")) {
         /* The engine settings, as PostgreSQL's SHOW ALL lists its own. */
         int i;

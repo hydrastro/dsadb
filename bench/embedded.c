@@ -58,7 +58,7 @@ static void run(statement *s, result_t *result)
 typedef db_stmt_t statement;
 static db_t *db;
 #define ENGINE "dsadb"
-#define VERSION DB_VERSION
+#define VERSION db_version()
 
 static void ok(int rc)
 {

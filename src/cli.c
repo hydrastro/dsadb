@@ -836,7 +836,7 @@ int main(int argc, char **argv)
     indexed = vacuum_indexed = rebuild_index = 0;
     argument = load_path = save_path = directory = dump_path = NULL;
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-        puts("dsadb " DB_VERSION " (C89; snapshot format 1)"); return EXIT_SUCCESS;
+        printf("dsadb %s (C89; snapshot format 1)\n", db_version()); return EXIT_SUCCESS;
     }
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-?"))) {
         usage(stdout);

@@ -2978,6 +2978,6 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     if (!Missing) { Py_DECREF(m); return NULL; }
     Py_INCREF(Missing);
     if (PyModule_AddObject(m, "MISSING", Missing) < 0) { Py_DECREF(m); return NULL; }
-    if (PyModule_AddStringConstant(m, "version", DB_VERSION) < 0) { Py_DECREF(m); return NULL; }
+    if (PyModule_AddStringConstant(m, "version", db_version()) < 0) { Py_DECREF(m); return NULL; }
     return m;
 }

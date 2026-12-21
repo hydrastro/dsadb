@@ -1810,9 +1810,9 @@ int db_backup_label_write(const char *directory, const db_backup_label_t *label)
     now_parts(&seconds, &micros);
     sprintf(path, "%.1000s/" LABEL_NAME, directory);
     sprintf(temporary, "%.1000s/" LABEL_NAME ".new", directory);
-    sprintf(text, "identity %.16s\nserial %lu\npages %lu\ntime %lu.%06lu\nversion " DB_VERSION "\n"
+    sprintf(text, "identity %.16s\nserial %lu\npages %lu\ntime %lu.%06lu\nversion %.40s\n"
             "source %.16s\nstore %.16s\nfirst %lu\n", label->identity, label->serial, label->pages, seconds, micros,
-            label->source, label->store, label->first);
+            db_version(), label->source, label->store, label->first);
     fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return 0;
     ok = write_all(fd, text, strlen(text)) == 0 && sync_fd(fd) == 0;

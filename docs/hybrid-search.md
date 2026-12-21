@@ -52,7 +52,7 @@ or set it to 0 for the engine default. Python's input data is separate.
 | recheck (request explicitly) | Same indexes and settings as all, with a nonzero spatial recheck threshold |
 
 The runner enables hybrid search on builds supporting the switch, except
-for the control profile. The original 1.17.0 engine lacks the switch and
+for the control profile. An engine from before the switch lacks it and its
 counters. Its existing planner runs in every profile.
 
 Each repetition creates the same seeded data for each profile and shuffles

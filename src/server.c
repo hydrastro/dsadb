@@ -4420,8 +4420,11 @@ static void finish_startup(server_t *s, client_t *c)
     if (!c->replication) db_note_event(s->db, DB_EVENT_SESSION);
     /* A replication connection hears 14: a subscriber then asks for no
      * column lists or row filters, which publications here do not keep. */
-    parameter_status(c, "server_version", c->replication ? "14.0 (DSA DB " DB_VERSION ")" :
-                     "16.0 (DSA DB " DB_VERSION ")");
+    {
+        char version[64];
+        sprintf(version, "%s (DSA DB %.40s)", c->replication ? "14.0" : "16.0", db_version());
+        parameter_status(c, "server_version", version);
+    }
     parameter_status(c, "server_encoding", "UTF8");
     parameter_status(c, "client_encoding", "UTF8");
     parameter_status(c, "DateStyle", "ISO, MDY");

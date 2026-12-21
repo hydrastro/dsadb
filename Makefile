@@ -35,6 +35,7 @@ STRICT_CFLAGS = -std=c89 -pedantic-errors -Wall -Wextra -Werror \
   -Wdeclaration-after-statement -Wstrict-prototypes -Wmissing-prototypes
 INCLUDES = -Iinclude -Isrc $(DSA_CFLAGS)
 SOURCES = src/catalog.c src/information_schema.c src/string.c src/json.c src/temporal.c src/numeric.c src/memory.c src/sql.c src/plan.c src/join_columns.c src/select.c src/window.c src/set.c src/spill.c src/distinct.c src/ordered.c src/sequence.c src/similar.c src/regex.c src/unicode_data.c src/interval.c src/pginterval.c src/sqlite_dates.c src/dialect_dates.c src/sqlserver_format.c src/reader.c src/value.c src/scalar.c src/db.c src/snapshot.c src/snapshot_file.c src/indexed_snapshot.c src/postings.c src/tail.c src/runs.c src/transaction.c src/live.c src/background.c src/mutation.c src/unique.c src/reference.c src/constraint.c src/index.c src/trigger.c src/match.c src/domain.c src/assertion.c src/unicode_norm.c src/versioning.c src/sqlstate.c src/keyorder.c src/schema.c src/collection.c src/authorization.c src/routine.c src/matview.c src/incremental.c src/comment.c src/keymap.c src/kv.c src/graph.c src/graph_projection.c src/graph_partition.c src/graph_catalog.c src/graph_named.c src/graph_topology.c src/graph_routes.c src/digest.c src/format.c src/collate.c src/vector.c src/hnsw.c src/copy.c src/fts.c src/tsparser.c src/settings.c src/crc.c src/session.c src/columnar.c src/concurrency.c src/mysql.c src/ddl.c src/policy.c src/partition.c src/foreign.c src/dump.c src/spatial.c src/period.c src/gql.c src/graph_reach.c src/storage_policy.c src/key_layout.c src/write_times.c src/cql_functions.c src/cql.c src/cql_system.c src/cube.c src/mdx.c src/mdx_eval.c src/document.c src/engine.c src/owned.c src/exprindex.c src/login.c src/pg_catalog.c src/stats.c src/map.c src/analyze.c src/ssi.c src/advisory.c src/zones.c src/stream.c src/monitor.c src/twophase.c src/parallel.c src/logical.c src/heap.c src/evict.c src/compress.c src/ledger.c src/arrow.c src/simd.c src/cipher.c src/pack.c src/jsonb.c src/jsonb_sql.c src/jsonb_index.c
+SOURCES += src/version.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 # The optional Python module follows CPython's C dialect, not C89.
 PYTHON_INCLUDE ?= $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_paths()["include"])' 2>/dev/null)
@@ -46,6 +47,24 @@ all: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb $(BUILD
 
 $(BUILD_DIR):
 	mkdir -p $@
+
+# No version numbers: the library names the commit it was built from
+# (make DSADB_COMMIT=... where there is no git checkout, as Nix's build).
+ifeq ($(origin DSADB_COMMIT),undefined)
+DSADB_COMMIT := $(shell c=$$(git rev-parse --short HEAD 2>/dev/null) && \
+  { git diff --quiet HEAD -- 2>/dev/null && echo $$c || echo $$c-dirty; })
+endif
+
+$(BUILD_DIR)/commit.h: FORCE | $(BUILD_DIR)
+	@c=$$(printf '%s' '$(DSADB_COMMIT)' | tr -cd 'A-Za-z0-9._+-'); \
+	printf '#define DSADB_COMMIT "%s"\n' "$${c:-unknown}" > $@.new; \
+	if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
+
+$(BUILD_DIR)/version.o: src/version.c $(BUILD_DIR)/commit.h include/db.h Makefile | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -fPIC -Iinclude -I$(BUILD_DIR) -c $< -o $@
+
+FORCE:
+.PHONY: FORCE
 
 $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@

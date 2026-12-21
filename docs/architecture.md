@@ -65,6 +65,7 @@ least desirable retained row. All operator buffers use the database allocator.
 | `src/select.c` | Join iteration, hash aggregation, duplicate elimination, ordering and read batches |
 | `src/window.c` | Window function binding, row buffering, partition sorts, frames and QUALIFY |
 | `src/db.c` | Catalog, rows/index, schema and INSERT publication, statement/cursor lifecycle |
+| `src/version.c` | The commit the library was built from, `db_version()` (the build writes `build/commit.h`) |
 | `src/snapshot.c` | Versioned page, catalog and row codecs using the DSA pager and CRC |
 | `src/jsonb.c` | Binary documents: JSON parsed once into a versioned, canonical form navigated in place, checked before it is trusted; printed as written or as PostgreSQL's jsonb, with jsonb's order and a matching hash |
 | `src/snapshot_file.c` | POSIX file adapter, atomic snapshot publication and reopen |

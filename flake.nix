@@ -14,6 +14,8 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: import nixpkgs { inherit system; };
+      # No version numbers: the library names the commit it was built from.
+      commit = self.shortRev or (self.dirtyShortRev or "unknown");
     in {
       packages = forAllSystems (system:
         let
@@ -76,7 +78,7 @@
 
           dsadb = pkgs.stdenv.mkDerivation {
             pname = "dsadb";
-            version = "1.17.0";
+            version = "0-${commit}";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
@@ -88,7 +90,7 @@
             # The server's TLS (make TLS=1): OpenSSL, found by pkg-config.
             buildInputs = [ pkgs.openssl ];
             # Named time zones read tzdata's files where the system has none.
-            makeFlags = [ "TLS=1" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" ];
+            makeFlags = [ "TLS=1" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" "DSADB_COMMIT=${commit}" ];
             nativeCheckInputs = [ pkgs.python3 ];
             DSA_CFLAGS = "-I${dsa}/include";
             DSA_LIBS = "${dsa}/lib/libdsa.a -lm";
@@ -118,7 +120,7 @@
             nativeBuildInputs = [ pkgs.gnumake ];
             DSA_CFLAGS = "-I${dsa}/include";
             DSA_LIBS = "${dsa}/lib/libdsa.a -lm";
-            makeFlags = [ "TLS=0" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" ];
+            makeFlags = [ "TLS=0" "DSADB_TZDIR=${pkgs.tzdata}/share/zoneinfo" "DSADB_COMMIT=${commit}" ];
             buildFlags = [ "embedded" ];
             enableParallelBuilding = true;
             doCheck = true;

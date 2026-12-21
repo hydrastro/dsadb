@@ -73,9 +73,11 @@ own, unless its `abi.h` came first) whose struct arrays of `chunk_rows`
 rows each (65,536 by default) are malloc'd and outlive the statement,
 which must stay open until the stream is released (see [Arrow](#arrow)
 for the types).
-`db_version()` returns the library's version; a program compares it with
-the `DB_VERSION` of the header it was built with, since a structure such
-as `db_vector_t` can change between versions.
+`db_version()` returns the commit the library was built from (git's
+short hash, `-dirty` with uncommitted changes, `unknown` outside a
+checkout unless `make DSADB_COMMIT=...` names it): the project has no
+version numbers. Build a program against the header of that same commit,
+since a structure such as `db_vector_t` can change between commits.
 
 Calls on one database require external serialization. Multiple read cursors
 may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed

@@ -8596,8 +8596,8 @@ static void test_config_layout(void)
 
 int main(void)
 {
-    /* The library is the header's. */
-    CHECK(strcmp(db_version(), DB_VERSION) == 0);
+    /* The library names its commit. */
+    CHECK(db_version()[0] != '\0' && !strchr(db_version(), '\''));
     test_config_layout();
     test_graph_allocations(0);
     test_graph_allocations(1);

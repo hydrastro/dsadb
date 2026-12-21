@@ -557,13 +557,14 @@ SQLRETURN SQLGetInfo(SQLHDBC dbc, SQLUSMALLINT type, SQLPOINTER value, SQLSMALLI
 {
     dbc_t *c;
     const char *text;
+    char version[64];
     c = as_dbc(dbc);
     if (!c) return SQL_INVALID_HANDLE;
     clear_diags(&c->h);
     text = NULL;
     switch (type) {
     case SQL_DBMS_NAME: text = "DSA DB"; break;
-    case SQL_DBMS_VER: text = DB_VERSION; break;
+    case SQL_DBMS_VER: sprintf(version, "00.00.0000 %.40s", db_version()); text = version; break;
     case SQL_DATA_SOURCE_NAME: case SQL_SERVER_NAME: text = c->server; break;
     case SQL_IDENTIFIER_QUOTE_CHAR: text = "\""; break;
     case SQL_MAX_COLUMN_NAME_LEN: case SQL_TXN_CAPABLE:

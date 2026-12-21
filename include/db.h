@@ -7,7 +7,6 @@
 extern "C" {
 #endif
 
-#define DB_VERSION "1.17.0"
 /* Supported hosts must have a long covering the complete range below. */
 #define DB_INTEGER_MIN (-2147483647L - 1L)
 #define DB_INTEGER_MAX 2147483647L
@@ -444,8 +443,9 @@ void db_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 void db_group_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
 /* Aggregate argument sort totals, including SUM replay passes. */
 void db_distinct_sort_stats(const db_stmt_t *stmt, db_sort_stats_t *out);
-/* The library's version: DB_VERSION as the library was built. A program
- * built against another header can tell by comparing the two. */
+/* The commit the library was built from (git's short hash, "-dirty" with
+ * changes, "unknown" outside a checkout): the project has no version
+ * numbers. A program is built against the header of that same commit. */
 const char *db_version(void);
 /* Engine settings, as SET and SHOW name them (synchronous_commit,
  * checkpoint_pages): DB_NOT_FOUND for an unknown name, DB_RANGE for a

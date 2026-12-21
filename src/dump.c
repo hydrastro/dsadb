@@ -1216,7 +1216,9 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     d.user = user;
     d.b.db = db;
     d.status = DB_OK;
-    put(&d, "-- dsadb " DB_VERSION " dump\n");
+    put(&d, "-- dsadb ");
+    put(&d, db_version());
+    put(&d, " dump\n");
     flush(&d);
     collect(&d);
     if (d.status == DB_OK) roles(&d);

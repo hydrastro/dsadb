@@ -153,9 +153,8 @@ def run_audit(dsadb, report):
         same(sorted(parts), [1, 2, 3, 4, 9, 10, 11, 13, 14, 15, 16])
         same(all(row["is_supported"] in ("YES", "NO") for row in views["sql_parts"]), True)
         same(all(limits[key] > 0 for key in ("MAXIMUM STATEMENT OCTETS", "MAXIMUM COLUMNS IN TABLE")), True)
-        # Compare the version of the actual module (including build overrides), not the checkout header.
-        a, b, c = map(int, dsadb.version.split("."))
-        same(info["DBMS VERSION"]["character_value"], f"{a % 100:02d}.{b % 100:02d}.{c % 10000:04d}")
+        # ODBC's form, then the commit the module was built from.
+        same(info["DBMS VERSION"]["character_value"], "00.00.0000 " + dsadb.version)
         [(isolation,)] = db.execute("SHOW default_transaction_isolation")
         default = info["DEFAULT TRANSACTION ISOLATION"]
         names = ("read uncommitted", "read committed", "repeatable read", "serializable")
