@@ -2382,6 +2382,76 @@ db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t
     return DB_OK;
 }
 
+static int derived_reads_table(const db_derived_t *d, const db_table_t *table, int depth);
+
+/* Whether a statement may read table: itself, its joins, its derived
+ * tables and subqueries, recursively; a set operation, a view, a
+ * recursive query or a pattern match counts as reading it. */
+static int statement_reads_table(const db_stmt_t *s, const db_table_t *table, int depth)
+{
+    const db_derived_t *d;
+    const db_join_t *join;
+    size_t i;
+    if (!s) return 0;
+    if (depth > 64 || s->compound || s->table == table) return 1;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, i);
+        if (join->table == table || (join->derived && derived_reads_table(join->derived, table, depth + 1)))
+            return 1;
+    }
+    if (s->left_derived && derived_reads_table(s->left_derived, table, depth + 1)) return 1;
+    for (d = s->sources; d; d = d->next)
+        if (derived_reads_table(d, table, depth + 1)) return 1;
+    return 0;
+}
+
+static int derived_reads_table(const db_derived_t *d, const db_table_t *table, int depth)
+{
+    if (d->view_key || d->match || d->reach || d->recursive || d->table == table) return 1;
+    return d->query ? statement_reads_table(d->query, table, depth) : 0;
+}
+
+/* A paged INSERT past paged_statement_rows rows under memory pressure
+ * (paged_statement_batches) stages the rows it holds and goes on: its
+ * keys are then the index's to find. Its source must not read the table,
+ * which would see the staged rows. */
+static int insert_batches(db_stmt_t *stmt, db_table_t *table)
+{
+    return stmt->kind == ST_INSERT && stmt->db->writer && table->disk && !stmt->upsert && !stmt->returning &&
+           stmt->db->settings[DB_SETTING_PAGED_STATEMENT_ROWS] &&
+           (!stmt->insert_source || !statement_reads_table(stmt->insert_source, table, 0));
+}
+
+static int insert_batch_due(db_stmt_t *stmt, size_t held)
+{
+    db_t *db;
+    db = stmt->db;
+    return held >= (size_t)db->settings[DB_SETTING_PAGED_STATEMENT_ROWS] &&
+           (db->settings[DB_SETTING_PAGED_STATEMENT_BATCHES] == STATEMENT_BATCHES_ALWAYS ||
+            db->used >= db->config.memory_limit / 4);
+}
+
+static db_status_t stage_insert_batch(db_stmt_t *stmt, db_table_t *table, ds_vec_t *pending, size_t *staged)
+{
+    db_t *db;
+    db_status_t status;
+    size_t count, width, i;
+    db = stmt->db;
+    count = ds_vec_size(pending);
+    if (ds_vec_size(&table->uniques)) {
+        status = db_paged_check_uniques(stmt, pending);
+        if (status != DB_OK) return status;
+    }
+    if (count > DB_ROW_ID_MAX - table->last_id) return db_fail(db, DB_LIMIT, 0, "row count overflow");
+    status = db_paged_insert_part(stmt, pending);
+    if (status != DB_OK) return status;
+    *staged += count;
+    width = ds_vec_size(&table->columns);
+    for (i = 0; i < count; i++) db_row_destroy(db, *(db_value_t **)ds_vec_at(pending, i), width);
+    ds_vec_clear(pending);
+    return DB_OK;
+}
+
 static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *record)
 {
     db_t *db;
@@ -2408,8 +2478,11 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     size_t defaults[DB_MAX_COLUMNS];
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key, next_key;
-    int single;
+    size_t staged, mark;
+    int single, batches;
     db = stmt->db;
+    staged = mark = 0;
+    batches = insert_batches(stmt, table);
     if (table->has_key_high) next_key = table->key_high;
     else memset(&next_key, 0, sizeof(next_key));
     width = ds_vec_size(&table->columns);
@@ -2556,6 +2629,12 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             }
             if (!single && ds_rh_map_insert(&keys, &key, &i) != DS_OK) { status = db_alloc_error(db); goto done; }
         }
+        if (batches && insert_batch_due(stmt, ds_vec_size(&pending))) {
+            if (!staged) mark = db_paged_pending(db);
+            status = stage_insert_batch(stmt, table, &pending, &staged);
+            if (status != DB_OK) goto done;
+            if (!single) ds_rh_map_clear(&keys);
+        }
     }
     if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
     if (ds_vec_size(&table->uniques)) {
@@ -2564,7 +2643,11 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         if (status != DB_OK) goto done;
     }
     count = ds_vec_size(&pending);
-    if (!count) goto done;
+    if (!count) {
+        if (staged && !db->transaction) status = db_finish_transaction(db);
+        if (status == DB_OK && staged) stmt->changes = staged;
+        goto done;
+    }
     if (count > DB_ROW_ID_MAX - table->last_id || count > DB_NONE - ds_vec_size(&table->rows)) {
         status = db_fail(db, DB_LIMIT, 0, "row count overflow"); goto done;
     }
@@ -2577,6 +2660,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     }
     if (db->writer && table->disk) {
         status = db_paged_insert(stmt, &pending);
+        if (status == DB_OK) stmt->changes += staged;
         goto done;
     }
     position = ds_vec_size(&table->rows);
@@ -2622,6 +2706,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     } else ds_vec_clear(&pending);
 done:
     if (stmt->insert_source) db_reset(stmt->insert_source);
+    /* A failed batch, or the source failing past one, takes back them all. */
+    if (status != DB_OK && staged) db_paged_undo(db, mark);
     if (status != DB_OK && published != 0) {
         for (i = 0; i < published; i++) {
             row = *(db_value_t **)ds_vec_at(&pending, i);

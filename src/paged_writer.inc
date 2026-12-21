@@ -1118,6 +1118,11 @@ db_status_t db_paged_insert(db_stmt_t *s, ds_vec_t *pending)
     return stage_rows(s, pending, ST_INSERT, 1);
 }
 
+db_status_t db_paged_insert_part(db_stmt_t *s, ds_vec_t *pending)
+{
+    return stage_rows(s, pending, ST_INSERT, 0);
+}
+
 db_status_t db_paged_conflict(db_stmt_t *s, const db_value_t *row, int *found)
 {
     db_status_t status;
