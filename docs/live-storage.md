@@ -137,8 +137,9 @@ See [indexed recovery](live-index.md) for fallback and publication rules.
 
 ### Compact in the background
 
-The automatic compaction (`compact_ratio`) of a resident store does not
-stop the writer (`compaction_background`, on by default). The writer
+The automatic compaction (`compact_ratio`) of a resident store or a
+paged writer does not stop the writer (`compaction_background`, on by
+default). The writer
 forks; the child holds a copy-on-write snapshot of the database as the
 fork left it and writes its image into the store's next generation of
 files (`dsadb.pages.N`, then `dsadb.wal.N` and `dsadb.instance.N`, as an
@@ -174,10 +175,23 @@ generation or the new one; the next open removes the other's files.
 started, finished and given up, and times the start (the fork), the whole
 compaction and the switch.
 
-Only a resident store's writer compacts this way, and not while its changes
-are followed by replicas, an archive or replication slots (they read the
-segments as the store numbers them), nor with evicted rows (a buffer pool's
-file changes while the child reads it). Those compact as above. A server
+A [paged writer](paged-writer.md#online-compaction) compacts so too once
+each table it writes has a live index and its runs are not held back (a
+schema change since the base holds them). Before the fork it moves its
+tails' changes to a [run](paged-writer.md#durable-runs): the child reads
+the data file and the runs, which do not change, and never the private
+pages the writer goes on changing. The child writes the next base and its
+index (`dsadb.idx.N`) as an online compaction does, the slots numbered as
+above, and the writer holds its checkpoints back while it reads (a
+`CHECKPOINT` gives the compaction up). At the switch the writer opens the
+new index and replays the copied commits onto the new base, as an opening
+does: its tables take the image's numbering. Readers move to the new files
+as they do after an online compaction.
+
+No writer compacts so while its changes are followed by replicas, an
+archive or replication slots (they read the segments as the store numbers
+them), nor with evicted rows (a buffer pool's file changes while the child
+reads it). Those compact as above. A server
 compacts so while no replica streams and no base backup is taken
 (`db_set_stream_breakable`): its change stream then carries the
 renumbering (a record `R`, db_stream_renumber), which its engine threads'
@@ -189,7 +203,11 @@ On 1.5 million rows (a third deleted) with random single-row updates,
 `bench/background_compaction.py` here: an automatic compaction kept one
 update waiting 435 ms with `compaction_background` off. On, the writer took
 8 ms to fork and 1 ms to switch; the slowest update while it ran took 19 ms,
-and the copy carried 2,216 segments committed meanwhile.
+and the copy carried 2,216 segments committed meanwhile. A paged writer of
+as many rows (`--paged`, the compaction started after 10 s): `VACUUM` kept
+an update waiting 1.89 s; `VACUUM (BACKGROUND)` took 108 ms to start, most
+of it moving the tails' changes to a run, and 187 ms to switch, replaying
+the 12,281 commits made meanwhile (about 15 µs each).
 
 
 ## Stable identities

@@ -846,6 +846,74 @@ db_status_t db_vacuum_indexed(db_t *db)
  * pages (live.c) and its index, then published by one rename; readers
  * that have the old files keep reading them. The writer goes on with the
  * new ones, its tables rebased onto the new index (snapshot.c). */
+/* A background compaction's child (background.c): a paged writer's image
+ * of its tables as the fork left them, and its index, in the next
+ * generation's files, each table's live slots noted in maps. The image's
+ * serial is its last segment's: the commits since follow it. */
+db_status_t db_live_background_paged_image(db_t *db, db_live_next_t *next, char instance[17], db_slot_map_t *maps,
+                                           size_t count)
+{
+    db_isnap_t *x;
+    char name[DB_LIVE_NAME_BYTES];
+    unsigned long pages;
+    db_status_t status;
+    int dir, fd;
+    x = NULL;
+    dir = db_live_directory(db);
+    status = db_live_next_create(db, next);
+    if (status != DB_OK) return status;
+    db_live_generation_name(DB_INSTANCE_NAME, next->generation, name);
+    if (!db_store_instance_new(dir, name, instance))
+        return db_fail(db, DB_IO, 0, "cannot write the next generation's instance");
+    db_live_generation_name(DB_LIVE_INDEX_NAME, next->generation, name);
+    do { fd = openat(dir, name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create the next generation's index");
+    status = live_file(db, fd, 1, &x);
+    if (status == DB_OK) {
+        x->secondary |= db->live_index->secondary;
+        x->key64 |= db->live_index->key64;
+        status = open_tree(x);
+    }
+    if (status == DB_OK) status = db_delta_compact_background(db, &next->data, x, maps, count);
+    if (status == DB_OK) {
+        pages = ds_page_store_count(&next->data);
+        status = finish_tree_at(db, x, &next->data, instance, db->stream_serial, pages, 0);
+    }
+    if (x) close_view(x);
+    if (status == DB_OK && ds_page_store_sync(&next->data) != DS_OK)
+        status = db_fail(db, DB_IO, 0, "cannot sync the next generation's pages");
+    return status;
+}
+
+/* The switch of a paged writer's background compaction: the generation
+ * published, its index opened, the tables rebased on its image and the
+ * commits copied after it replayed. Past the publication a failure
+ * leaves the handle to be reopened. */
+db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance)
+{
+    db_isnap_t *old;
+    db_status_t status;
+    status = db_live_next_publish(db, next, instance);
+    if (status != DB_OK) return status;
+    db_paged_runs_close(db);
+    if (db->paged) db->paged->runs_blocked = 0;
+    old = db->live_index;
+    db->live_index = NULL;
+    db_live_index_open(db);
+    if (!db->live_index) status = db_fail(db, DB_CORRUPT, 0, "the new generation's index did not open");
+    if (status == DB_OK) status = db_paged_rebase_replay(db);
+    if (status != DB_OK && !db->live_index) db->live_index = old;
+    else close_view(old);
+    if (status != DB_OK) {
+        db->uncertain = 1;
+        return db_fail(db, DB_IO_UNCERTAIN, 0, "a background compaction published its generation but the writer "
+                       "could not take it: reopen the database");
+    }
+    db->ddl_serial++;
+    return DB_OK;
+}
+
 db_status_t db_live_compact_online(db_t *db)
 {
     db_live_next_t next;

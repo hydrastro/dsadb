@@ -4799,6 +4799,9 @@ db_status_t db_background_start(db_t *db);
 void db_background_poll(db_t *db, int closing);
 void db_background_abandon(db_t *db, const char *why);
 void db_background_close(db_t *db);
+/* Whether a paged writer's background compaction's child still reads the
+ * store's log as the fork left it: no checkpoint may reuse it. */
+int db_background_holds_log(const db_t *db);
 /* Whether the handle is a resident live store's writer (live.c). */
 int db_live_resident(const db_t *db);
 /* The slots become the store's again (a VACUUM packed them): the map goes;

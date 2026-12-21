@@ -339,9 +339,11 @@ with a peak of 34 MB, and the store went to 214 MB. A reader then opened
 in 13 ms holding 0.7 MB (1.9 s and 34 MB with the tail), and summed the
 table in 0.16 s instead of 0.53 s.
 
-The writer's own statements wait while it builds the new base; readers
-do not. A writer that went on committing during the build would need its
-commits carried over to the new slots, which is not done.
+`VACUUM` keeps the writer's own statements waiting while it builds the
+new base; readers do not wait. The automatic compaction and `VACUUM
+(BACKGROUND)` build it in a forked child instead, while the writer goes
+on committing, and then carry its commits over to the new slots
+([background compaction](live-storage.md#compact-in-the-background)).
 
 ## Offline migration and compaction
 

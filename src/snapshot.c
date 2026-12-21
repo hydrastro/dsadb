@@ -100,6 +100,10 @@ typedef struct snapshot_stream {
     int rebasing;
     /* Replaying after the base: a record a durable run cannot stand for. */
     int unrunnable;
+    /* A background compaction's image of a paged writer: each table's
+     * live slots, as its rows are written (background.c). */
+    db_slot_map_t *slot_maps;
+    size_t slot_map_count;
 } snapshot_stream_t;
 
 /* A transaction is one DSDL segment. Its uncommitted bytes occupy
@@ -4049,6 +4053,10 @@ static unsigned long write_paged_rows(snapshot_stream_t *s, db_table_t *table, s
     unsigned long at, previous;
     size_t start;
     db_status_t status;
+    db_slot_map_t *map;
+    unsigned long slot, last_slot;
+    map = s->slot_maps ? (db_slot_map_t *)db_slot_map_find(s->slot_maps, s->slot_map_count, table->name) : NULL;
+    last_slot = 0;
     table_scan(&scan, s->db, table);
     memset(scan.page_columns, 1, ds_vec_size(&table->columns));
     scan.page_own = 1;
@@ -4061,6 +4069,17 @@ static unsigned long write_paged_rows(snapshot_stream_t *s, db_table_t *table, s
             (!explicit_ids && scan.left_id != at + 1)) {
             s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid row order during compaction");
             break;
+        }
+        if (map) {
+            /* The scan has passed the row's slot. */
+            slot = scan.disk_scan ? scan.disk_scan->slot - 1 : 0;
+            if (!scan.disk_scan || !scan.disk_scan->slot || slot >= map->slots || (at && slot <= last_slot)) {
+                s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid slot order during compaction");
+                break;
+            }
+            map->bits[slot >> 3] |= (unsigned char)(1U << (slot & 7));
+            map->live++;
+            last_slot = slot;
         }
         previous = scan.left_id;
         start = s->total;
@@ -4985,8 +5004,11 @@ static void rebase_table(snapshot_stream_t *s, const char *name, int width, unsi
     const char *key;
     key = name;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    /* 2: a background compaction's image, of the table as it was; the
+     * commits since follow it, their IDs after its last one. */
     if (!found || (*found)->temporary || !(*found)->disk || (*found)->view_text || (*found)->sequence ||
-        (int)ds_vec_size(&(*found)->columns) != width || ids.maximum != (*found)->last_id) {
+        (int)ds_vec_size(&(*found)->columns) != width ||
+        (s->rebasing == 2 ? ids.maximum > (*found)->last_id : ids.maximum != (*found)->last_id)) {
         corrupt(s);
         return;
     }
@@ -4994,6 +5016,7 @@ static void rebase_table(snapshot_stream_t *s, const char *name, int width, unsi
     db_disk_drop(s->db, table);
     table->holes = 0;
     table->write_serial++;
+    table->last_id = ids.maximum;
     s->status = new_disk_table(s->db, table);
     if (s->status == DB_OK && s->index && indexed_table(s, table)) open_indexed_table(s, table, rows, ids);
     else if (s->status == DB_OK) index_range(s, table, rows, ids);
@@ -5818,7 +5841,8 @@ static void resume_tail(snapshot_stream_t *s)
     s->version = 2;
 }
 
-static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index)
+static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
+                                 db_slot_map_t *maps, size_t map_count)
 {
     snapshot_stream_t s;
     db_table_t *table;
@@ -5833,6 +5857,8 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     staged = compact >= 2;
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.slot_maps = maps;
+    s.slot_map_count = map_count;
     s.pages_seen = compact ? 0 : ds_page_store_count(wal);
     s.write_buffer = tail_buffer(db);
     if (s.write_buffer == NULL) return db_alloc_error(db);
@@ -5960,22 +5986,23 @@ static void read_sequence_change(snapshot_stream_t *s)
 
 db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
 {
-    return write_segment(db, wal, 0, NULL);
+    return write_segment(db, wal, 0, NULL, NULL, 0);
 }
 
 db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index)
 {
-    return write_segment(db, wal, 1, index);
+    return write_segment(db, wal, 1, index, NULL, 0);
 }
 
 db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index)
 {
-    return write_segment(db, store, 2, index);
+    return write_segment(db, store, 2, index, NULL, 0);
 }
 
-db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store)
+db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store, struct db_isnap *index,
+                                        db_slot_map_t *maps, size_t count)
 {
-    return write_segment(db, store, 3, NULL);
+    return write_segment(db, store, 3, index, maps, count);
 }
 
 /* After an online compaction published the writer's committed state as a
@@ -6473,6 +6500,20 @@ static void release_runs(db_t *db)
 void db_paged_runs_close(db_t *db)
 {
     release_runs(db);
+}
+
+int db_paged_tails_empty(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *value;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        if (table->disk && table->disk->tail && db_tail_private_count(table->disk->tail->rows)) return 0;
+    }
+    return 1;
 }
 
 void db_paged_state_free(db_t *db)
@@ -7060,7 +7101,23 @@ db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
     return settle_runs(db, budget);
 }
 
+static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int counting, int rebasing);
+
 static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
+{
+    return replay_store_from(db, wal, counting, 0);
+}
+
+/* A paged writer after a background compaction published its generation:
+ * the image's tables rebased (their rows are its base), then the commits
+ * copied after it replayed onto them, as an opening does (background.c). */
+db_status_t db_paged_rebase_replay(db_t *db)
+{
+    db->logged_changes = 0;
+    return replay_store_from(db, db->read_store, 1, 2);
+}
+
+static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int counting, int rebasing)
 {
     snapshot_stream_t s;
     unsigned long records;
@@ -7068,6 +7125,7 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
     int tag, image;
     ds_vec_t heal;
     memset(&s, 0, sizeof(s)); s.db = db; s.magic = "DSDL";
+    s.rebasing = rebasing;
     rc = ds_pager_init(&s.pager, wal, 2, NULL, &db->context);
     if (rc != DS_OK) return db_store_error(db, rc);
     if (counting && db->read_store) s.index = db->live_index;
@@ -7091,7 +7149,9 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
             }
             if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18)
                 s.schema_seen = 1;
-            if (!s.index && tag != 2 && tag != 3 && tag != 4) s.unrunnable = 1;
+            /* A background compaction's marker (tag 16 after its copied
+             * commits) holds a serial, which a run's head restores. */
+            if (!s.index && tag != 2 && tag != 3 && tag != 4 && tag != 16) s.unrunnable = 1;
             if (tag == 1) read_table(&s, NULL);
             else if (tag == 2) read_insert(&s);
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
@@ -7130,6 +7190,8 @@ static db_status_t replay_store(db_t *db, ds_page_store_t *wal, int counting)
                 if (s.status != DB_OK) break;
                 s.index = NULL;
             } else if (db->live_index) db_live_index_segment(db);
+            /* Only the first segment is the image a rebase reads. */
+            s.rebasing = 0;
             db->stream_serial = s.serial_set ? s.serial_value : db->stream_serial + 1;
             /* The runs spare the segments they cover (paged_runs). */
             if (based && db->read_store) {

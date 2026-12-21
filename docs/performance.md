@@ -34,7 +34,7 @@ and `pg_settings` its milliseconds with the unit `ms`.
 | `columnar_scans` | on | off: aggregate queries read rows, never the [column mirrors](#column-mirrors-aggregates-a-column-at-a-time) |
 | `track_statements` | off (a server: on) | on: pg_stat_statements counts each statement an application prepares |
 | `compact_ratio` | 2 | a live database rewrites its store after a commit once its log holds more than this many changes per live row, plus 65,536 (the server: at a moment with no transaction open); 0: only on VACUUM |
-| `compaction_background` | on | a resident store's automatic compaction runs in a forked child while the writer goes on ([background compaction](live-storage.md#compact-in-the-background)); off: the writer waits for it |
+| `compaction_background` | on | a live store's automatic compaction (a resident store's or a paged writer's) runs in a forked child while the writer goes on ([background compaction](live-storage.md#compact-in-the-background)); off: the writer waits for it |
 | `index_order` | auto | the ordered view of an index made without `WITH (order = ...)` ([structures](#choose-your-structures-dsas-hash-maps-and-ordered-views)) |
 | `index_map` | swiss | the map of an index made without `WITH (map = ...)`: swiss, robin_hood or open |
 | `unique_map` | swiss | the map of a UNIQUE key or primary key made from now on: swiss, robin_hood or open |
@@ -596,9 +596,11 @@ more than `compact_ratio` changes per live row (2, plus 65,536 in all):
 its file and the log an open replays stay in proportion to its rows,
 not to its history. Embedded, the rewrite follows the commit that
 crosses the line, in a forked child while the writer goes on
-([background compaction](live-storage.md#compact-in-the-background));
-the server waits for a moment with no transaction open (holding new ones
-back for at most two seconds, then trying again later). VACUUM rewrote a store of 340,000 rows and 75 MB of history in
+([background compaction](live-storage.md#compact-in-the-background)).
+A server starts it at a moment with no transaction open (holding new
+ones back for at most two seconds, then trying again later); while a
+replica, an archive or a replication slot follows its changes, the whole
+rewrite runs in that moment. VACUUM rewrote a store of 340,000 rows and 75 MB of history in
 0.55 s, to 18.6 MB, and its open went from 0.83 s to 0.15 s. A server's
 `--set` values reach every connection.
 

@@ -87,6 +87,13 @@ int db_background_running(const db_t *db)
     return state_of(db) != NULL;
 }
 
+int db_background_holds_log(const db_t *db)
+{
+    const background_t *b;
+    b = state_of(db);
+    return b && !b->translation && db_live_paged_writer(db);
+}
+
 /* Tests stop the writer at a step (DSADB_TEST_BACKGROUND_KILL): 1 just
  * forked, 2 the child's image read, 3 a slice copied, 4 the marker
  * written (the publication's own steps: DSADB_TEST_COMPACTION_KILL). */
@@ -289,6 +296,39 @@ static db_status_t build_maps(db_t *db, background_t *b)
     return DB_OK;
 }
 
+/* A paged writer's tables, their slots now, with bits the image's scan
+ * sets for the live ones (snapshot.c's write_paged_rows). */
+static db_status_t paged_maps(db_t *db, background_t *b)
+{
+    size_t cursor, n, k;
+    const void *key;
+    void *value;
+    db_slot_map_t *m;
+    n = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) n += mapped_table(*(db_table_t **)value);
+    b->maps = (db_slot_map_t *)db_calloc(db, n ? n : 1, sizeof(db_slot_map_t));
+    if (!b->maps) return db_alloc_error(db);
+    k = 0;
+    cursor = 0;
+    while (k < n && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        unsigned long slots;
+        t = *(db_table_t **)value;
+        if (!mapped_table(t)) continue;
+        if (!t->disk) return db_fail(db, DB_STATE, 0, "a paged writer's table without pages");
+        m = b->maps + k++;
+        b->map_count = k;
+        if (strlen(t->name) >= sizeof(m->name)) return db_fail(db, DB_LIMIT, 0, "a table name too long to map");
+        strcpy(m->name, t->name);
+        slots = db_disk_slots(t);
+        m->slots = slots;
+        m->bits = (unsigned char *)db_calloc(db, slots / 8 + 1, 1);
+        if (!m->bits) return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
 static void write_all(int fd, const void *bytes, size_t size)
 {
     const char *p;
@@ -464,18 +504,25 @@ static void child(db_t *db, int fd, pid_t parent)
     if (test && !strncmp(test, "delay:", 6)) sleep_ms(atol(test + 6));
     status = DB_OK;
     if (test && !strcmp(test, "fail")) status = db_fail(db, DB_IO, 0, "the test's child failed");
-    if (status == DB_OK) status = db_live_next_create(db, &next);
-    if (status == DB_OK) {
-        db_live_generation_name(DB_INSTANCE_NAME, next.generation, name);
-        if (!db_store_instance_new(db_live_directory(db), name, r.instance))
-            status = db_fail(db, DB_IO, 0, "cannot write the next generation's instance");
-    }
-    if (status == DB_OK) status = db_delta_compact_background(db, &next.data);
-    if (status == DB_OK && ds_page_store_sync(&next.data) != DS_OK)
-        status = db_fail(db, DB_IO, 0, "cannot sync the next generation's pages");
-    /* Each table's slots as the image numbers them, for the writer's copy. */
     memset(&maps, 0, sizeof(maps));
-    if (status == DB_OK) status = build_maps(db, &maps);
+    if (db_live_paged_writer(db)) {
+        /* A paged writer's image and index; its scan notes the live slots. */
+        if (status == DB_OK) status = paged_maps(db, &maps);
+        if (status == DB_OK)
+            status = db_live_background_paged_image(db, &next, r.instance, maps.maps, maps.map_count);
+    } else {
+        if (status == DB_OK) status = db_live_next_create(db, &next);
+        if (status == DB_OK) {
+            db_live_generation_name(DB_INSTANCE_NAME, next.generation, name);
+            if (!db_store_instance_new(db_live_directory(db), name, r.instance))
+                status = db_fail(db, DB_IO, 0, "cannot write the next generation's instance");
+        }
+        if (status == DB_OK) status = db_delta_compact_background(db, &next.data, NULL, NULL, 0);
+        if (status == DB_OK && ds_page_store_sync(&next.data) != DS_OK)
+            status = db_fail(db, DB_IO, 0, "cannot sync the next generation's pages");
+        /* Each table's slots as the image numbers them, for the writer's copy. */
+        if (status == DB_OK) status = build_maps(db, &maps);
+    }
     r.status = (int)status;
     if (status != DB_OK) {
         strncpy(r.message, db_last_error(db)->message, sizeof(r.message) - 1);
@@ -504,10 +551,20 @@ static int too_many_holes(db_t *db)
     return holes > live + 65536UL;
 }
 
+/* A paged writer's tables, each with its live index (the image needs
+ * one) and a tail it can flush to a run (the child must not read the
+ * private pages the writer goes on changing). */
+static int paged_ready(db_t *db)
+{
+    if (!db->writer || !db->live_index || !db_live_paged_writer(db)) return 0;
+    if (db->paged && db->paged->runs_blocked) return 0;
+    return 1;
+}
+
 int db_background_allowed(db_t *db)
 {
-    if (!db || !db_live_resident(db) || db->read_store || !db->settings[DB_SETTING_COMPACTION_BACKGROUND])
-        return 0;
+    if (!db || !db->settings[DB_SETTING_COMPACTION_BACKGROUND]) return 0;
+    if (db_live_resident(db) ? db->read_store != NULL : !paged_ready(db)) return 0;
     /* Replicas, archives and slots follow the store's segments as they
      * are numbered: for them, the compaction the writer waits for. A
      * server's stream breaks at the renumbering when no replica or base
@@ -540,6 +597,13 @@ db_status_t db_background_start(db_t *db)
     status = db_write_times_purge(db);
     db->compacting = 0;
     if (status == DB_OK) status = db_sync(db);
+    /* A paged writer's changes go to a run first: the child reads runs,
+     * which do not change, and not the private pages, which do. */
+    if (status == DB_OK && db_live_paged_writer(db)) {
+        status = db_paged_runs_flush(db, 1, 0);
+        if (status == DB_OK && !db_paged_tails_empty(db))
+            status = db_fail(db, DB_STATE, 0, "a paged writer's changes could not go to a run");
+    }
     if (status != DB_OK) return status;
     if (db_background_running(db) || !db_background_allowed(db)) return db_fail(db, DB_STATE, 0, "busy");
     b = (background_t *)db_calloc(db, 1, sizeof(*b));
@@ -667,7 +731,27 @@ static void finish(db_t *db, background_t *b)
     status = db_translation_mark(b->translation, db->stream_serial + 1);
     if (status == DB_OK) crash_point(4);
     b->next.remove_later = 1;
-    if (status == DB_OK) status = db_live_next_publish(db, &b->next, b->report.instance);
+    if (status == DB_OK && db_live_paged_writer(db)) {
+        /* The tables rebased on the image, the commits since replayed: the
+         * serial comes back as the marker's. */
+        status = db_live_background_paged_switch(db, &b->next, b->report.instance);
+        if (status == DB_OK) {
+            db->store_generation++;
+            db->compact_check = 65536UL;
+            db_stat_vacuumed(db, 1);
+            p->background_finished++;
+            p->background_segments = db_translation_segments(b->translation);
+            p->background_last_ms = (db_wall_seconds() - b->started) * 1000.0;
+            p->background_stall_ms = (db_wall_seconds() - began) * 1000.0;
+            /* The writer's compactions (live_view_stats), its own time in
+             * this one: the start and the switch. */
+            p->online_compactions++;
+            p->online_compaction_last_ms = p->background_start_ms + p->background_stall_ms;
+            p->online_compaction_ms += p->online_compaction_last_ms;
+            drop(db, b);
+            return;
+        }
+    } else if (status == DB_OK) status = db_live_next_publish(db, &b->next, b->report.instance);
     if (status != DB_OK) {
         if (db->uncertain) {
             /* It may be published: its files stay; the handle is done. */

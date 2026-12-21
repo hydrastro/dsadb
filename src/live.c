@@ -327,7 +327,11 @@ static void remove_generation_later(int dir, unsigned long generation)
     removal_t *r;
     int started;
     r = (removal_t *)malloc(sizeof(*r));
-    if (r) r->dir = dup(dir);
+    /* A descriptor of its own, not a duplicate: one would hold the
+     * directory's lock until the thread is done. */
+    if (r) {
+        do { r->dir = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (r->dir < 0 && errno == EINTR);
+    }
     if (!r || r->dir < 0) {
         free(r);
         remove_generation(dir, generation);
@@ -855,6 +859,9 @@ static db_status_t checkpoint_committed(db_t *db)
 {
     ds_status_t rc;
     db_status_t status;
+    /* A background compaction's child reads a paged store's log as the
+     * fork left it: a checkpoint would reuse it, so the child goes first. */
+    if (db_background_holds_log(db)) db_background_abandon(db, "a checkpoint was needed");
     status = wal_open(db);
     if (status != DB_OK) return status;
     /* Write-ahead: the log is durable before any page goes home. */
@@ -1462,7 +1469,8 @@ static void auto_checkpoint(db_t *db)
     ds_wal_store_stats_t stats;
     long limit;
     limit = db->settings[DB_SETTING_CHECKPOINT_PAGES];
-    if (limit <= 0 || db->live->wal.ops == NULL) return;
+    /* Not while a background compaction's child reads the log as it was. */
+    if (limit <= 0 || db->live->wal.ops == NULL || db_background_holds_log(db)) return;
     if (ds_wal_store_stats(&db->live->wal, &stats) != DS_OK || stats.log_pages < (unsigned long)limit) return;
     if (log_flush(db) != DS_OK) {
         db->uncertain = 1;

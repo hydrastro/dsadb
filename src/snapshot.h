@@ -55,7 +55,15 @@ typedef struct db_segment_slot {
 db_status_t db_segment_slots(db_t *db, const unsigned char *bytes, size_t size, ds_vec_t *slots);
 /* The image of a resident store as it is, its serial its last segment's:
  * the commits after it follow it in the same files (snapshot.c). */
-db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store);
+db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store, struct db_isnap *index,
+                                        db_slot_map_t *maps, size_t count);
+/* A paged writer's tables rebased on the published generation's image and
+ * the commits after it replayed (snapshot.c), and the switch around it:
+ * publication, the new index, the old one closed (indexed_snapshot.c). */
+db_status_t db_paged_rebase_replay(db_t *db);
+db_status_t db_live_background_paged_image(db_t *db, db_live_next_t *next, char instance[17], db_slot_map_t *maps,
+                                           size_t count);
+db_status_t db_live_background_paged_switch(db_t *db, db_live_next_t *next, const char *instance);
 /* The store's segments from a position on, their slots renumbered,
  * appended to the next generation's pages after its image. */
 typedef struct db_translation db_translation_t;
@@ -104,6 +112,9 @@ db_status_t db_paged_rebase(db_t *db);
  * paged_run_rows (force: whatever they are, even with paged_runs off). */
 db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed);
 void db_paged_runs_close(db_t *db);
+/* Whether no paged table's tail holds a change a run does not (after a
+ * flush: the private pages hold nothing). */
+int db_paged_tails_empty(db_t *db);
 void db_paged_state_free(db_t *db);
 db_status_t db_live_compact_online(db_t *db);
 db_status_t db_scan_compacted(db_t *db, ds_page_store_t *wal, db_isnap_t *index,
