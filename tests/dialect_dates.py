@@ -66,18 +66,40 @@ def sqlite_corpus(dsadb):
             assert same(want, got), (z, query, want, got)
 
 
-def sqlite_random(dsadb):
-    """Seeded random queries against Python's own SQLite, when it is as
-    new as the corpus's (3.53: ceiling, floor, subsec and its day count
-    for years before 1)."""
+ORACLE = ["none"]
+
+
+def sqlite_oracle():
+    """SQLite 3.55's date and time functions, which ours follow (the
+    corpus's version): apsw's own SQLite when it is that one, else
+    Python's when it is. Another version answers some edge cases
+    differently (3.53: a second floor, 24:00, years before 1), so with
+    neither the random queries are skipped, not compared."""
+    try:
+        import apsw
+        if apsw.sqlite_lib_version().startswith("3.55."):
+            connection = apsw.Connection(":memory:")
+            return ("apsw's SQLite " + apsw.sqlite_lib_version(),
+                    lambda query: connection.execute(query).fetchall()[0][0], apsw.Error)
+    except ImportError:
+        pass
     try:
         import sqlite3
     except ImportError:
+        return None
+    if not sqlite3.sqlite_version.startswith("3.55."):
+        return None
+    connection = sqlite3.connect(":memory:")
+    return ("SQLite " + sqlite3.sqlite_version, lambda query: connection.execute(query).fetchone()[0], sqlite3.Error)
+
+
+def sqlite_random(dsadb):
+    """Seeded random queries against SQLite 3.55 (sqlite_oracle)."""
+    oracle = sqlite_oracle()
+    if not oracle:
         return 0
-    if sqlite3.sqlite_version_info < (3, 53, 0):
-        return 0
+    ORACLE[0], ask, failure = oracle
     rng = random.Random(53)
-    lite = sqlite3.connect(":memory:")
     db = dsadb.connect()
     db.execute("SET TIME ZONE 'UTC'")
     count = 0
@@ -102,8 +124,8 @@ def sqlite_random(dsadb):
             args = ["'%Y %j %W %u %w %s %J %H:%M:%f'"] + args
         query = "SELECT %s(%s)" % (f, ", ".join(args))
         try:
-            want = lite.execute(query).fetchone()[0]
-        except sqlite3.Error:
+            want = ask(query)
+        except failure:
             continue
         try:
             got = db.execute(query)[0][0]
@@ -117,6 +139,14 @@ def sqlite_random(dsadb):
 
 # Each case: an expression and its value's text, or ERR and the SQLSTATE.
 CASES = [
+    # SQLite 3.55's: a second floor takes nothing more back, a year before
+    # 1 keeps four digits, 24:00 is the next day's midnight.
+    ("date('2024-01-31', '+1 month', 'floor', 'floor')", "2024-02-29"),
+    ("date('2023-01-29', '+1 month', 'start of month', 'floor')", "2023-03-01"),
+    ("strftime('%Y %G %g', '-0163-07-26')", "-0163 -0163 63"), ("time('24:00')", "00:00:00"),
+    ("datetime('2024-12-31 24:00:00')", "2025-01-01 00:00:00"),
+    ("datetime('2024-01-01', '+24:00')", "2024-01-02 00:00:00"),
+    ("time('24:00:01')", None),
     # MySQL's WEEK and YEARWEEK (the manual's examples, then the modes).
     ("WEEK(DATE '2008-02-20')", "7"), ("WEEK(DATE '2008-02-20', 0)", "7"), ("WEEK(DATE '2008-02-20', 1)", "8"),
     ("WEEK(DATE '2008-12-31', 1)", "53"), ("WEEK(DATE '2000-01-01', 0)", "0"), ("WEEK(DATE '2000-01-01', 2)", "52"),
@@ -321,7 +351,7 @@ def main():
     compared = sqlite_random(dsadb)
     cases(dsadb)
     reopened(dsadb)
-    print("dialect dates: %d checks passed (%d against this Python's SQLite)" % (CHECKS[0], compared))
+    print("dialect dates: %d checks passed (%d random against %s)" % (CHECKS[0], compared, ORACLE[0]))
 
 
 if __name__ == "__main__":

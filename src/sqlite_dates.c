@@ -273,6 +273,9 @@ static int parse_hh_mm_ss(const char *z, sdt_t *p)
             if (ms > 0.999) ms = 0.999;
         }
     } else s = 0;
+    /* 24:00, 24:00:00: the end of the day, as SQLite 3.55 reads it; any
+     * later hour 24 is not a time. */
+    if (h == 24 && (m || s || ms > 0.0)) return 1;
     p->validJD = 0;
     p->rawS = 0;
     p->validHMS = 1;
@@ -328,11 +331,22 @@ static void set_now(db_stmt_t *stmt, sdt_t *p)
     clear_ymd_hms_tz(p);
 }
 
+/* A time of 24:00 is the next day's midnight: shown as such. */
+static int end_of_day(sdt_t *p)
+{
+    if (p->validHMS && p->h == 24) {
+        compute_jd(p);
+        p->validYMD = 0;
+        p->validHMS = 0;
+    }
+    return 0;
+}
+
 static int parse_date_or_time(db_stmt_t *stmt, const char *z, sdt_t *p)
 {
     double r;
-    if (parse_yyyy_mm_dd(z, p) == 0) return 0;
-    if (parse_hh_mm_ss(z, p) == 0) return 0;
+    if (parse_yyyy_mm_dd(z, p) == 0) return end_of_day(p);
+    if (parse_hh_mm_ss(z, p) == 0) return end_of_day(p);
     if (same_word(z, "now")) {
         set_now(stmt, p);
         return 0;
@@ -409,9 +423,14 @@ static int parse_modifier(db_stmt_t *stmt, const char *z, sdt_t *p, int idx)
         {6, "second", 4.6427e+14, 1.0}, {6, "minute", 7.7379e+12, 60.0}, {4, "hour", 1.2897e+11, 3600.0},
         {3, "day", 5373485.0, 86400.0}, {5, "month", 176546.0, 2592000.0}, {4, "year", 14713.0, 31536000.0}
     };
-    int rc, n, c;
+    int rc, n, c, floor_days;
     double r;
     rc = 1;
+    /* The days "floor" takes back are the last change's alone (the date or
+     * a month or year step), as SQLite 3.55 has it: any modifier after it
+     * ends them, "floor" itself too, so a second one changes nothing. */
+    floor_days = p->nFloor;
+    p->nFloor = 0;
     c = tolower((unsigned char)z[0]);
     switch (c) {
     case 'a':
@@ -442,7 +461,7 @@ static int parse_modifier(db_stmt_t *stmt, const char *z, sdt_t *p, int idx)
     case 'f':
         if (same_word(z, "floor")) {
             compute_jd(p);
-            p->iJD -= p->nFloor * MS_PER_DAY;
+            p->iJD -= floor_days * MS_PER_DAY;
             clear_ymd_hms_tz(p);
             rc = 0;
         }
@@ -458,7 +477,10 @@ static int parse_modifier(db_stmt_t *stmt, const char *z, sdt_t *p, int idx)
         break;
     case 'l':
         if (same_word(z, "localtime")) {
-            /* UTC to the session's zone. */
+            /* UTC to the session's zone; a moment out of range has none
+             * (SQLite 3.55). */
+            compute_jd(p);
+            if (!valid_jd(p->iJD)) return 1;
             if (!p->isLocal) to_localtime(stmt, p);
             p->isUtc = 0;
             p->isLocal = 1;
@@ -478,6 +500,8 @@ static int parse_modifier(db_stmt_t *stmt, const char *z, sdt_t *p, int idx)
             }
         } else if (same_word(z, "utc")) {
             /* The session's zone to UTC: the guess whose local time it is. */
+            compute_jd(p);
+            if (!valid_jd(p->iJD)) return 1;
             if (!p->isUtc) {
                 long original, guess, err;
                 int k;
@@ -611,6 +635,8 @@ static int parse_modifier(db_stmt_t *stmt, const char *z, sdt_t *p, int idx)
             tx.iJD -= 43200000L;
             day = tx.iJD / 86400000L;
             tx.iJD -= day * 86400000L;
+            /* +24:00 is a whole day (SQLite 3.55). */
+            if (tx.h == 24) tx.iJD = 86400000L;
             if (z0 == '-') tx.iJD = -tx.iJD;
             compute_jd(p);
             clear_ymd_hms_tz(p);
@@ -706,7 +732,10 @@ static int is_date(db_stmt_t *stmt, const db_value_t *args, size_t count, sdt_t 
     for (i = 1; i < count; i++) {
         if (args[i].type != DB_TEXT) return 1;
         z = text_of(stmt, &args[i], buffer, sizeof(buffer));
-        if (!z || parse_modifier(stmt, z, p, (int)i)) return 1;
+        /* A modifier that found no date (a number past the last julian
+         * day, a year out of range) ends it: no later one makes one up
+         * (SQLite 3.55). */
+        if (!z || parse_modifier(stmt, z, p, (int)i) || p->isError) return 1;
     }
     compute_jd(p);
     if (p->isError || !valid_jd(p->iJD)) return 1;
@@ -811,7 +840,9 @@ static int strftime_text(grow_t *g, const char *f, size_t n, sdt_t *x)
             break;
         }
         case 'F':
-            sprintf(piece, "%04d-%02d-%02d", x->Y, x->M, x->D);
+            /* A year before 1 keeps four digits after its sign (SQLite 3.55). */
+            if (x->Y < 0) sprintf(piece, "-%04d-%02d-%02d", -x->Y, x->M, x->D);
+            else sprintf(piece, "%04d-%02d-%02d", x->Y, x->M, x->D);
             grow_put(g, piece, strlen(piece));
             break;
         case 'G': case 'g': {
@@ -820,7 +851,9 @@ static int strftime_text(grow_t *g, const char *f, size_t n, sdt_t *x)
             y.iJD += (3 - days_after_monday(x)) * MS_PER_DAY;
             y.validYMD = 0;
             compute_ymd(&y);
-            if (cf == 'g') grow_printf2(g, "%02ld", (long)(y.Y % 100));
+            /* Before 1: %g the year's last two digits, %G its sign and four. */
+            if (cf == 'g') grow_printf2(g, "%02ld", (long)((y.Y < 0 ? -y.Y : y.Y) % 100));
+            else if (y.Y < 0) grow_printf2(g, "-%04ld", -(long)y.Y);
             else grow_printf2(g, "%04ld", (long)y.Y);
             break;
         }
@@ -877,7 +910,11 @@ static int strftime_text(grow_t *g, const char *f, size_t n, sdt_t *x)
             break;
         }
         case 'W': grow_printf2(g, "%02ld", (long)((days_after_jan01(x) - days_after_monday(x) + 7) / 7)); break;
-        case 'Y': grow_printf2(g, "%04ld", (long)x->Y); break;
+        case 'Y':
+            /* A year before 1 keeps four digits after its sign (SQLite 3.55). */
+            if (x->Y < 0) grow_printf2(g, "-%04ld", -(long)x->Y);
+            else grow_printf2(g, "%04ld", (long)x->Y);
+            break;
         case '%': grow_put(g, "%", 1); break;
         default: return 0;
         }
