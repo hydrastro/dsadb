@@ -1340,6 +1340,25 @@ static int spatial_type(parser_t *p)
     return 0;
 }
 
+/* Whether the name here is a domain's: SQL Server's type names (MONEY,
+ * DATETIME2, ...) give way to a domain made with one of them. */
+static int domain_named(const parser_t *p)
+{
+    parser_t look;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    if (p->status != DB_OK || p->token != TK_NAME || p->quoted || p->no_domain) return 0;
+    look = *p;
+    name = identifier(&look);
+    if (look.status != DB_OK || !name) return 0;
+    name = resolve_name(&look, name);
+    if (look.status != DB_OK || !name) return 0;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    return found && db_is_domain(*found);
+}
+
 static db_type_t temporal_keyword(const parser_t *p)
 {
     if (keyword(p,"date")) return DB_DATE;
@@ -1347,14 +1366,15 @@ static db_type_t temporal_keyword(const parser_t *p)
     if (keyword(p,"timestamp")) return DB_TIMESTAMP;
     /* MySQL's DATETIME: a TIMESTAMP without a time zone; SQL Server's
      * DATETIME2 and SMALLDATETIME too. */
-    if (keyword(p,"datetime") || keyword(p, "datetime2") || keyword(p, "smalldatetime")) return DB_TIMESTAMP;
+    if (keyword(p,"datetime")) return DB_TIMESTAMP;
+    if ((keyword(p, "datetime2") || keyword(p, "smalldatetime")) && !domain_named(p)) return DB_TIMESTAMP;
     return DB_NULL;
 }
 
 /* TIMESTAMPTZ and TIMETZ, as PostgreSQL abbreviates WITH TIME ZONE. */
 static db_type_t zoned_keyword(const parser_t *p)
 {
-    if (keyword(p,"timestamptz") || keyword(p, "datetimeoffset")) return DB_TIMESTAMP_TZ;
+    if (keyword(p,"timestamptz") || (keyword(p, "datetimeoffset") && !domain_named(p))) return DB_TIMESTAMP_TZ;
     if (keyword(p,"timetz")) return DB_TIME_TZ;
     return DB_NULL;
 }
@@ -1967,7 +1987,7 @@ static int scalar_target_type(parser_t *p, db_column_t *column)
         column->type = DB_BIGINT;
         if (p->token == TK_LPAREN) display_width(p, 0);
     }
-    else if (keyword(p, "money") || keyword(p, "smallmoney")) {
+    else if ((keyword(p, "money") || keyword(p, "smallmoney")) && !domain_named(p)) {
         /* SQL Server's MONEY and SMALLMONEY: four places. */
         column->type = DB_DECIMAL;
         column->precision = keyword(p, "money") ? 19 : 10;
@@ -2279,7 +2299,7 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
     else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
     else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
-             keyword(p, "uuid") || keyword(p, "uniqueidentifier") || keyword(p, "bit"))
+             keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p)) || keyword(p, "bit"))
         column_type(p, &target);
     else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
         parse_fail(p,DB_SYNTAX,"expected CAST target type");
@@ -8721,7 +8741,8 @@ static void base_column_type(parser_t *p, db_column_t *column)
         expect(p, TK_RPAREN);
         column->type = DB_TEXT;
     }
-    else if (take_keyword(p, "uuid") || take_keyword(p, "uniqueidentifier")) {
+    else if (take_keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p) &&
+                                         take_keyword(p, "uniqueidentifier"))) {
         /* PostgreSQL's UUID (SQL Server's UNIQUEIDENTIFIER): its 36
          * characters, as VARCHAR(36). */
         column->type = DB_TEXT;
