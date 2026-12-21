@@ -53,10 +53,19 @@ than a sequential scan.
 - On a live store the cursor merges base postings and changed slots in
   physical order. The latest version wins even when it moved to another
   key, became NULL or was deleted. A newly inserted row can match a key
-  that never existed in the base. Each cursor sorts at most 4,096 changed
-  slots. It scans instead if the list needs more than a quarter of the
-  remaining memory budget, or if more than 32 slots changed and they cover
-  over a quarter of the table. These are initial cost limits.
+  that never existed in the base. The change tail keeps, for each column
+  with postings, the keys of every version it recorded (its codes, a
+  word each in an ordered tree), so a cursor reads only the changed slots
+  whose versions held the keys it seeks, checking each row's latest
+  version, and passes over the base postings of other changed slots. On
+  a 200,000-row table with half its rows updated, an equality probe took
+  77 ms reading every row and now takes under 1 ms, as on a clean
+  table. Past a sixteenth of the memory budget the codes are given up
+  (`tail_codes_dropped` in `--scan-stats`, `codes_dropped` in Python's
+  `live_tail_stats`); the cursor then reads every changed slot, sorting
+  at most 4,096 of them, and scans instead if the list needs more than a
+  quarter of the remaining memory budget, or if more than 32 slots
+  changed and they cover over a quarter of the table.
 - A writer with the setting enabled on a v2 base accepts ordinary
   single-column integer B-tree and hash indexes, and those on the typed
   columns the base has postings for, and composite ones whose first column
@@ -163,11 +172,16 @@ column's) are looked up through them (`paged_unique_probes`, on by
 default; build option `DSADB_DEFAULT_PAGED_UNIQUE_PROBES`): the cursor
 reads the latest version of each row whose posting code is a new key's,
 the changed slots and earlier pending changes among them, and compares
-it exactly, so a check reads a few rows rather than the table. A NULL
+it exactly, so a check reads a few rows rather than the table: an
+INSERT staged a batch at a time no longer reads every earlier batch's
+rows for each new one (300,000 rows with a UNIQUE column, batched, took
+0.9 s, where they took 2.0 s). A NULL
 key of a NULLS NOT DISTINCT constraint has no posting, and a cursor
-needs memory for a stripe's postings and few enough changed slots (as
-for reads above): the remaining sets share one pass over the visible
-rows, the only check with the setting off. On memory pressure the writer
+needs memory for a stripe's postings and the tail's codes or few enough
+changed slots (as for reads above): the remaining sets share one pass
+over the visible rows, the only check with the setting off. A base
+built from an empty table has no postings, so its first rows are
+checked that way. On memory pressure the writer
 retries in smaller groups before staging. At worst it checks one
 constraint at a time.
 

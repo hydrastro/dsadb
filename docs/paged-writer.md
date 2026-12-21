@@ -211,9 +211,16 @@ An undo that cannot restore a tail (an I/O error on its pages, say)
 leaves the table refusing reads until the database is reopened, rather
 than answering from changes that are not the log's.
 
+For each column with postings the tail also keeps the keys of the
+versions it records, a word each in an ordered tree in memory, so that
+a secondary probe reads only the changed slots that held its keys
+([how](paged-secondary.md)); past a sixteenth of the memory budget they
+are given up and probes read every changed slot.
+
 `db_live_tail_stats` (Python `live_tail_stats`, CLI `--scan-stats`)
 sums the tails: slots in memory and on pages, keys on pages, moves and
-pages. `tests/paged_tail.py` runs random histories with the least
+pages, the secondary keys kept and the tables that gave theirs up.
+`tests/paged_tail.py` runs random histories with the least
 `paged_tail_rows`, key moves and swaps, savepoints and rollbacks
 included, against a resident copy, and readers that replay under 4 MiB.
 

@@ -216,7 +216,9 @@ def live(folder):
         COMMIT;""")
     assert PLAN in run(*read, sql="EXPLAIN " + POINT).stdout
     hit = run(*read, "--scan-stats", sql=POINT)
-    assert counter(hit, "base_rows") == 6 and counter(hit, "replacements") == 2, hit.stderr
+    # The tail's codes name only the slot whose version holds the value
+    # (the inserted row): the updated row's old posting is passed over.
+    assert counter(hit, "base_rows") == 6 and counter(hit, "replacements") == 1, hit.stderr
     spans = ("SELECT k, bucket FROM t WHERE bucket BETWEEN 40 AND 42 ORDER BY ROW_ID()",
              "SELECT k FROM t WHERE bucket IN (41, 990, 3) ORDER BY ROW_ID()",
              "SELECT k FROM t WHERE bucket >= 989 ORDER BY ROW_ID()")
@@ -519,8 +521,11 @@ def randomized(folder):
         both(all_rows)
     args = ("--database", store, "--paged", *ON)
     run(*args, "--integrity-check")
-    assert PLAN not in run(*args, sql="EXPLAIN SELECT k FROM r WHERE b=3").stdout
-    assert counter(run(*args, "--scan-stats", sql="SELECT k FROM r WHERE b=3"), "base_rows") >= 490
+    # Most rows changed: the tail's codes still name the changed slots
+    # with the value, so the probe stays and reads no other rows.
+    assert PLAN in run(*args, sql="EXPLAIN SELECT k FROM r WHERE b=3").stdout
+    hit = run(*args, "--scan-stats", sql="SELECT k FROM r WHERE b=3")
+    assert counter(hit, "base_rows") < 100 and counter(hit, "tail_codes_dropped") == 0, hit.stderr
 
 
 with tempfile.TemporaryDirectory() as work:

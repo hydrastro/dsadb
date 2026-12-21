@@ -7,7 +7,10 @@ table with a secondary index keep moving the tail's changed slots and
 keys to the private B+ trees. Inside and outside transactions, across
 savepoints and rollbacks, the paged table answers as the resident copy
 does: whole tables, point lookups, ranges, ascending and descending
-ordered reads with LIMIT, MIN and MAX, and integrity checks. Readers
+ordered reads with LIMIT, MIN and MAX, secondary equalities, ranges and
+IN lists (which the tail's codes keep on the index however long the
+tail, until they outgrow their share of the budget), and integrity
+checks. Readers
 that replay the same log under a 4 MiB budget, which moves the tail to
 pages as it replays, answer the same; the whole tail in memory would
 not fit that budget.
@@ -85,7 +88,9 @@ def probes(rng):
             "SELECT k, a FROM t WHERE k <= %d ORDER BY k DESC LIMIT 7" % k,
             "SELECT COUNT(*), SUM(a) FROM t WHERE k BETWEEN %d AND %d" % (k, k + 777),
             "SELECT MIN(k), MAX(k), COUNT(*) FROM t",
-            "SELECT k FROM t WHERE a = %d ORDER BY k" % rng.randint(0, 100)]
+            "SELECT k FROM t WHERE a = %d ORDER BY k" % rng.randint(0, 100),
+            "SELECT k, a FROM t WHERE a BETWEEN %d AND %d ORDER BY k" % (k % 97, k % 97 + rng.randint(0, 3)),
+            "SELECT COUNT(*), SUM(k) FROM t WHERE a IN (%d, %d, %d)" % (k % 7, k % 31, k % 101)]
 
 
 def compare(p, r, rng, context):
@@ -101,6 +106,7 @@ def history(root):
     fresh = [ROWS * 2 + 10]
     seen = {}
     moves = [0]
+    codes = {}
     for epoch in range(5):
         with dsadb.connect(live=str(paged), paged_write=True, memory_limit=64 << 20) as p, \
                 dsadb.connect(live=str(shadow), memory_limit=256 << 20) as r:
@@ -132,9 +138,15 @@ def history(root):
             stats = p.live_tail_stats
             moves[0] = max(moves[0], stats["moves"])
             assert stats["memory_slots"] <= 4096 + 9000 + 400, stats
+            # The tail's codes keep the secondary probe however long the
+            # tail, until they outgrow their share of the budget.
+            plan = "\n".join(str(row[0]) for row in p.execute("EXPLAIN SELECT k FROM t WHERE a = 5"))
+            assert ("SECONDARY KEY" in plan) == (stats["codes_dropped"] == 0), (stats, plan)
+            codes[stats["codes_dropped"] == 0] = codes.get(stats["codes_dropped"] == 0, 0) + 1
             CHECKS[0] += 1
     assert seen.get("done", 0) > 120, seen
     assert moves[0] > 3, moves
+    assert codes.get(True), codes
     CHECKS[0] += 1
     return paged, shadow, seen
 

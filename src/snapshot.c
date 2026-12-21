@@ -8,6 +8,7 @@
 #include "postings.h"
 #include "tail.h"
 #include <dsa/algorithms/hash.h>
+#include <dsa/structures/ab_tree.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1803,7 +1804,21 @@ typedef struct disk_range {
 typedef struct live_overlay {
     db_tail_t *rows;                /* changed slots, their versions and owned keys */
     ds_rh_map_t blocks;             /* changed base block -> widened bounds and live count */
+    /* Each posting column's keys in the versions of changed slots, as
+     * key << 32 | slot (both fit 32 bits), ordered: every version since
+     * the tail began (a rollback leaves them), so a superset of the
+     * current ones, which a probe reads and checks. A secondary probe
+     * then reads only the changed slots with its keys, however long the
+     * tail. NULL until a version with a row comes, and for good once
+     * they outgrow a sixteenth of the memory budget or memory refused
+     * one (codes_off): probes then read every changed slot, as sparse
+     * tails allow. */
+    ds_ab_tree_t *codes;
+    unsigned long code_count;
+    int codes_off;
 } live_overlay_t;
+
+#define CODE_BYTES 16UL             /* A code in the trees, nodes included, at worst. */
 
 typedef struct db_disk_table {
     db_isnap_t *index;
@@ -1908,6 +1923,10 @@ typedef struct posting_changes {
     unsigned long base[6];
     size_t at, count;
     unsigned long *slots;
+    /* The slots the tail's codes give for the keys sought, not every
+     * changed slot: a base posting of another changed slot is passed
+     * over, and a slot whose change was rolled back keeps its posting. */
+    int coded;
 } posting_changes_t;
 
 typedef struct db_disk_scan {
@@ -1970,8 +1989,15 @@ int db_disk_indexed(const db_table_t *table)
     return table && table->disk && table->disk->index;
 }
 
+/* Whether the tail's codes hold every changed slot's keys. */
+static int tail_coded(const db_disk_table_t *disk)
+{
+    return disk->tail && disk->tail->codes && !disk->tail->codes_off;
+}
+
 /* Reading the latest row of every changed slot is economical only for
- * sparse tails. Use the normal scan for large deltas or missing coverage. */
+ * sparse tails, unless the tail's codes name the slots with the keys
+ * sought. Use the normal scan for large deltas or missing coverage. */
 static size_t posting_ordinal(const db_table_t *table, size_t column)
 {
     size_t i, n;
@@ -1979,10 +2005,10 @@ static size_t posting_ordinal(const db_table_t *table, size_t column)
     if (!db_disk_indexed(table)) return DB_NONE;
     disk = table->disk;
     n = disk->tail ? db_tail_count(disk->tail->rows) : 0;
-    if ((disk->tail && db_tail_spilled(disk->tail->rows)) ||
-        disk->slots < disk->base_slots || disk->slots - disk->base_slots > n ||
-        table->holes > n || disk_edit_count(disk) > n ||
-        n > 4096 || (n > 32 && n > disk->slots / 4)) return DB_NONE;
+    if (disk->slots < disk->base_slots || disk->slots - disk->base_slots > n ||
+        table->holes > n || disk_edit_count(disk) > n) return DB_NONE;
+    if (n && !tail_coded(disk) &&
+        (db_tail_spilled(disk->tail->rows) || n > 4096 || (n > 32 && n > disk->slots / 4))) return DB_NONE;
     for (i = 0; i < disk->secondary.count; i++)
         if (disk->secondary.columns[i] == column) return i;
     return DB_NONE;
@@ -2208,14 +2234,26 @@ int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out)
         table = *(db_table_t **)value;
         if (!table->disk || !table->disk->tail || !table->disk->tail->rows) continue;
         db_tail_stats(table->disk->tail->rows, out);
+        if (table->disk->tail->codes_off) out->codes_dropped++;
+        else if (table->disk->tail->codes) out->codes += table->disk->tail->code_count;
         any = 1;
     }
     return any;
 }
 
+static void release_codes(db_t *db, db_disk_table_t *disk)
+{
+    size_t i;
+    if (!disk->tail->codes) return;
+    for (i = 0; i < disk->secondary.count; i++) ds_ab_destroy(&disk->tail->codes[i]);
+    db_free(db, disk->tail->codes);
+    disk->tail->codes = NULL;
+}
+
 static void release_overlay(db_t *db, db_disk_table_t *disk)
 {
     if (disk->tail) {
+        release_codes(db, disk);
         db_tail_close(disk->tail->rows);
         ds_rh_map_destroy(&disk->tail->blocks);
         db_free(db, disk->tail);
@@ -2329,6 +2367,58 @@ static db_status_t base_slot_id(db_t *db, db_disk_table_t *disk, unsigned long s
     return DB_OK;
 }
 
+static int compare_tail_codes(const void *a, const void *b, void *user)
+{
+    unsigned long x, y;
+    (void)user;
+    x = *(const unsigned long *)a;
+    y = *(const unsigned long *)b;
+    return (x > y) - (x < y);
+}
+
+/* The posting columns' keys of a version's row, into the tail's codes.
+ * A refusal (memory) gives the codes up: they would miss this one. */
+static void note_codes(db_t *db, db_disk_table_t *disk, unsigned long slot, const db_value_t *row)
+{
+    live_overlay_t *tail;
+    const db_value_t *cell;
+    unsigned long code;
+    db_status_t saved;
+    size_t i;
+    ds_status_t rc;
+    tail = disk->tail;
+    if (tail->codes_off || !disk->secondary.count) return;
+    saved = db->allocation_error;
+    if (!tail->codes) {
+        tail->codes = (ds_ab_tree_t *)db_calloc(db, disk->secondary.count, sizeof(*tail->codes));
+        for (i = 0; tail->codes && i < disk->secondary.count; i++)
+            if (ds_ab_init(&tail->codes[i], 16, 64, sizeof(unsigned long), compare_tail_codes, NULL,
+                           &db->context) != DS_OK) {
+                while (i) ds_ab_destroy(&tail->codes[--i]);
+                db_free(db, tail->codes);
+                tail->codes = NULL;
+            }
+        if (!tail->codes) {
+            tail->codes_off = 1;
+            db->allocation_error = saved;
+            return;
+        }
+    }
+    for (i = 0; i < disk->secondary.count; i++) {
+        cell = &row[disk->secondary.columns[i]];
+        if (cell->type == DB_NULL) continue;
+        code = (stored_key(disk->secondary.kinds[i], cell) << 16 << 16) | slot;
+        rc = ds_ab_insert(&tail->codes[i], &code);
+        if (rc == DS_OK) tail->code_count++;
+        if ((rc != DS_OK && rc != DS_EXISTS) || tail->code_count > db->config.memory_limit / 16 / CODE_BYTES) {
+            release_codes(db, disk);
+            tail->codes_off = 1;
+            db->allocation_error = saved;
+            return;
+        }
+    }
+}
+
 /* Remember the newest row image. A simultaneous key swap can already
  * have reassigned the old key, so remove only a mapping we still own. */
 static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slot,
@@ -2371,6 +2461,7 @@ static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slo
     x.key = row ? indexed_key(table, row) : 0;
     if (kind != ST_INSERT) x.edited = 1;
     status = db_tail_set(rows, slot, &x, fresh ? NULL : &prior);
+    if (status == DB_OK && row) note_codes(db, disk, slot, row);
     if (status == DB_OK && row && table->primary != DB_NONE) status = db_tail_own(rows, x.key, slot);
     if (status == DB_OK)
         status = db_tail_settle(rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS]);
@@ -3366,6 +3457,9 @@ static db_status_t secondary_open(db_stmt_t *s, db_disk_scan_t **out)
     if (!scan) return db_alloc_error(s->db);
     tail = s->table->disk->tail;
     n = tail ? db_tail_count(tail->rows) : 0;
+    /* The tail's codes give the changed slots once the keys are known
+     * (coded_changes). */
+    if (n && tail_coded(s->table->disk)) n = 0;
     if (n) {
         bytes = sizeof(*changes) + n * sizeof(unsigned long);
         saved = s->db->allocation_error;
@@ -3390,6 +3484,62 @@ static db_status_t secondary_open(db_stmt_t *s, db_disk_scan_t **out)
     return DB_OK;
 }
 
+/* The changed slots whose versions had a key the scan seeks, from the
+ * tail's codes, in slot order: 0 when memory refused them (the scan
+ * goes, and the caller reads every row instead). */
+static int coded_changes(db_stmt_t *s, db_disk_scan_t *scan)
+{
+    ds_ab_tree_t *tree;
+    ds_ab_cursor_t cursor;
+    const unsigned long *item;
+    unsigned long from;
+    posting_changes_t *changes;
+    unsigned long lo, hi, *slots, *bigger;
+    size_t k, count, capacity, n, intervals;
+    db_status_t saved;
+    if (!s->table->disk->tail || !tail_coded(s->table->disk)) return 1;
+    tree = &s->table->disk->tail->codes[scan->posting_ordinal];
+    saved = s->db->allocation_error;
+    count = 0;
+    capacity = 16;
+    slots = (unsigned long *)db_alloc(s->db, capacity * sizeof(unsigned long));
+    intervals = scan->ranged ? scan->interval_count : 1;
+    for (k = 0; slots && k < intervals; k++) {
+        lo = scan->ranged ? scan->intervals[2 * k] : scan->posting_key;
+        hi = scan->ranged ? scan->intervals[2 * k + 1] : scan->posting_key;
+        from = lo << 16 << 16;
+        ds_ab_cursor_seek(tree, &from, &cursor);
+        while ((item = (const unsigned long *)ds_ab_cursor_item(&cursor)) != NULL && (*item >> 16 >> 16) <= hi) {
+            if (count == capacity) {
+                bigger = (unsigned long *)db_alloc(s->db, 2 * capacity * sizeof(unsigned long));
+                if (bigger) memcpy(bigger, slots, count * sizeof(unsigned long));
+                db_free(s->db, slots);
+                slots = bigger;
+                capacity *= 2;
+                if (!slots) break;
+            }
+            slots[count++] = *item & U32_MAX_VALUE;
+            ds_ab_cursor_next(&cursor);
+        }
+    }
+    changes = slots ? (posting_changes_t *)db_calloc(s->db, 1, sizeof(*changes) + (count ? count : 1) *
+                                                     sizeof(unsigned long)) : NULL;
+    if (!changes) {
+        db_free(s->db, slots);
+        s->db->allocation_error = saved;
+        return 0;
+    }
+    changes->slots = (unsigned long *)(changes + 1);
+    if (count > 1) qsort(slots, count, sizeof(unsigned long), compare_slot_numbers);
+    for (k = n = 0; k < count; k++)
+        if (!n || slots[k] != changes->slots[n - 1]) changes->slots[n++] = slots[k];
+    db_free(s->db, slots);
+    changes->count = n;
+    changes->coded = 1;
+    scan->changes = changes;
+    return 1;
+}
+
 db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
 {
     db_disk_scan_t *scan;
@@ -3400,6 +3550,10 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
     status = secondary_open(s, &scan);
     if (status != DB_OK || !scan) return status;
     scan->posting_key = code_key(code);
+    if (!coded_changes(s, scan)) {
+        db_free(s->db, scan);
+        return DB_OK;
+    }
     s->disk_scan = scan;
     return DB_OK;
 }
@@ -3433,6 +3587,12 @@ db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *
     if (count) memcpy(scan->intervals, pairs, count * 2 * sizeof(unsigned long));
     scan->interval_count = count;
     scan->ranged = 1;
+    if (!coded_changes(s, scan)) {
+        db_free(s->db, scan->batch);
+        db_free(s->db, scan->intervals);
+        db_free(s->db, scan);
+        return DB_OK;
+    }
     s->disk_scan = scan;
     return DB_OK;
 }
@@ -3554,15 +3714,28 @@ static db_status_t merged_posting(db_stmt_t *s, db_disk_scan_t *scan)
         if (c->state == DB_OK) c->state = base_posting(s, scan, c->base);
         if (c->state != DB_ROW && c->state != DB_DONE) return c->state;
         if (c->state == DB_ROW && (c->at == c->count || c->base[3] < c->slots[c->at])) {
+            /* Another changed slot's posting is stale: its version is
+             * listed when its key is sought. */
+            if (c->coded && disk->tail) {
+                status = db_tail_find(disk->tail->rows, c->base[3], &x);
+                if (status != DB_ROW && status != DB_DONE) return status;
+                if (status == DB_ROW) {
+                    c->state = DB_OK;
+                    continue;
+                }
+            }
             memcpy(scan->target, c->base, sizeof(c->base));
             c->state = DB_OK;
             return DB_ROW;
         }
         if (c->at == c->count) return DB_DONE;
         slot = c->slots[c->at++];
-        if (c->state == DB_ROW && slot == c->base[3]) c->state = DB_OK;
         status = db_tail_find(disk->tail->rows, slot, &x);
         if (status != DB_ROW && status != DB_DONE) return status;
+        /* Listed by an earlier version: rolled back since, so its base
+         * posting, if any, stands. */
+        if (c->coded && status == DB_DONE) continue;
+        if (c->state == DB_ROW && slot == c->base[3]) c->state = DB_OK;
         if (status == DB_DONE || slot >= disk->slots || !x.id || (unsigned long)x.id > s->table->last_id)
             return db_fail(s->db, DB_CORRUPT, 0, "invalid secondary row version");
         if (x.page == (live_u32_t)U32_MAX_VALUE) continue;

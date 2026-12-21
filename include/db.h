@@ -250,10 +250,14 @@ typedef struct db_live_index_stats {
 int db_live_index_stats(db_t *db, db_live_index_stats_t *out);
 /* The change tails of this connection's paged tables, summed: changed
  * slots in memory and on the private pages of paged_tail_rows, primary
- * keys on those pages, moves to them so far, and the pages they take.
+ * keys on those pages, moves to them so far, and the pages they take;
+ * the secondary keys kept for the changed slots' versions (codes), and
+ * the tables that gave them up past a sixteenth of the memory budget
+ * (codes_dropped: their secondary probes read every changed slot).
  * Nonzero if some table has a tail. */
 typedef struct db_live_tail_stats {
     unsigned long memory_slots, page_slots, page_keys, moves, pages;
+    unsigned long codes, codes_dropped;
 } db_live_tail_stats_t;
 int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out);
 /* Validate the current catalog, row IDs, live counts and primary keys.
