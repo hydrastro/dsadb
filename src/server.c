@@ -574,6 +574,12 @@ typedef struct client {
     struct client *waits_for;
     long wait_deadline;             /* lock_timeout: when the waiting statement fails (now_ms); 0 never. */
     int in_transaction, busy, implicit_open;
+    /* The extended protocol's implicit transaction: the statements of a
+     * pipeline before its Sync, committed or rolled back there. */
+    int implicit_block;
+    /* Replies of the extended protocol wait for its Sync or Flush (or an
+     * error), as PostgreSQL's do: a pipeline's answers go out together. */
+    int unsynced;
     size_t resume;                  /* A simple query's statement offset + 1. */
     /* Simple queries prepared by shape: their integer and string literals
      * in a comparison, an expression, VALUES, an IN list, BETWEEN, LIMIT or
@@ -766,6 +772,7 @@ static int engines_alive(server_t *s);
 static unsigned long engines_count(server_t *s, int fallbacks);
 static void engines_cancel(client_t *c);
 static void engines_forget(client_t *c);
+static int engines_peek(client_t *c, size_t at, int *type, const unsigned char **body, size_t *size);
 
 /* The rounds visit the connection: input or a reply came for it, a signal,
  * a close. Once on the list; the flush pass takes it off. */
@@ -778,13 +785,22 @@ static void visit_client(server_t *s, client_t *c)
     s->visit_tail = &c->visit_next;
 }
 
+/* Replies kept until the pipeline's Sync or Flush: up to 64 KiB, as
+ * PostgreSQL keeps them until its buffer fills. */
+#define PIPELINE_HOLD 65536
+
+static int holds_pipeline(const client_t *c)
+{
+    return c->unsynced && !c->copy && c->held.used < PIPELINE_HOLD;
+}
+
 /* A connection the next round visits again though nothing comes for it:
  * input not handled yet, a login, a build, a wait, a stream to pump, a
  * transfer, the start of a connection, replies held, a close. */
 static int keeps_visit(const client_t *c)
 {
     return c->consumed < c->in.used || c->login_pending || c->building || c->closing || c->startup || c->auth ||
-           c->waits_for || c->walsender || c->copy || c->held.used || c->sync_wait;
+           c->waits_for || c->walsender || c->copy || (c->held.used && !holds_pipeline(c)) || c->sync_wait;
 }
 
 #define WAL_BACKUP 1
@@ -3983,6 +3999,69 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
     return 1;
 }
 
+/* Ends the extended protocol's implicit transaction at Sync: a commit,
+ * or a rollback when a statement of it failed. */
+static void implicit_block_end(server_t *s, client_t *c)
+{
+    db_stmt_t *end_stmt;
+    int ok;
+    ok = !c->failed;
+    c->implicit_block = 0;
+    if (!db_in_transaction(s->db)) return;
+    if (db_prepare(s->db, ok ? "COMMIT" : "ROLLBACK", &end_stmt) == DB_OK) {
+        if (db_execute(end_stmt) != DB_OK && ok) {
+            send_db_error(s, c, "COMMIT");
+            ok = 0;
+        }
+        db_finalize(end_stmt);
+    }
+    c->failed = 0;
+    c->rolled_back = !ok;
+}
+
+/* As PostgreSQL runs a pipeline: the statements before a Sync are one
+ * implicit transaction, so an error rolls back the ones before it too.
+ * A statement whose Sync follows it at once runs alone, as before (a
+ * Sync not read yet counts as more to come). Transaction control runs
+ * as it is: BEGIN makes the transaction a block, COMMIT and ROLLBACK end
+ * it, and CHECKPOINT commits it first. 1: the Execute is answered. */
+static int implicit_block(server_t *s, client_t *c, char words[3][32])
+{
+    const unsigned char *next;
+    size_t next_size;
+    int type;
+    if (c->implicit_block && !db_in_transaction(s->db)) c->implicit_block = 0;
+    if (c->implicit_block) {
+        if (!strcmp(words[0], "begin") || (!strcmp(words[0], "start") && !strcmp(words[1], "transaction"))) {
+            c->implicit_block = 0;
+            command_complete(c, "BEGIN");
+            return 1;
+        }
+        if (!strcmp(words[0], "savepoint") || !strcmp(words[0], "release") ||
+            (!strcmp(words[0], "rollback") && !strcmp(words[1], "to"))) {
+            send_error_fields(c, "ERROR", "25P01", !strcmp(words[0], "savepoint") ?
+                              "SAVEPOINT can only be used in transaction blocks" : !strcmp(words[0], "release") ?
+                              "RELEASE SAVEPOINT can only be used in transaction blocks" :
+                              "ROLLBACK TO SAVEPOINT can only be used in transaction blocks", 0);
+            statement_failed(s, c);
+            c->skipping = 1;
+            return 1;
+        }
+        if (!strcmp(words[0], "checkpoint")) implicit_block_end(s, c);
+        return 0;
+    }
+    if (db_in_transaction(s->db) || c->failed || controls_transaction(words) || !strcmp(words[0], "discard"))
+        return 0;
+    if (engines_peek(c, c->consumed, &type, &next, &next_size) && type == 'S') return 0;
+    {
+        db_stmt_t *begin_stmt;
+        if (db_prepare(s->db, "BEGIN", &begin_stmt) != DB_OK) return 0;
+        if (db_execute(begin_stmt) == DB_OK) c->implicit_block = 1;
+        db_finalize(begin_stmt);
+    }
+    return 0;
+}
+
 static void execute_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
     const char *name;
@@ -4048,6 +4127,11 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
         return;
     }
     if (!p->started && !strcmp(words[0], "deallocate") && deallocate_protocol(s, c, sql, p->source)) {
+        p->done = 1;
+        settle_owner(s, c);
+        return;
+    }
+    if (!p->started && implicit_block(s, c, words)) {
         p->done = 1;
         settle_owner(s, c);
         return;
@@ -7126,6 +7210,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             continue;
         }
         if (type == 'X') return 0;
+        c->unsynced = !c->skipping && (type == 'P' || type == 'B' || type == 'D' || type == 'E' || type == 'C');
         if (c->skipping && type != 'S') continue;
         switch (type) {
         case 'Q': {
@@ -7162,6 +7247,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         case 'H': break;
         case 'S':
             c->skipping = 0;
+            if (c->implicit_block) implicit_block_end(s, c);
             if (!db_in_transaction(s->db)) close_open_portals(c);
             settle_owner(s, c);
             ready(s, c);
@@ -7182,15 +7268,17 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             c->busy = 0;
             c->consumed = start;
             c->rerun = 1;
-            if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+            if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
             return 1;
         }
         activity_end(s, c, type);
         c->wait_deadline = 0;
+        /* An error goes out at once, with the answers before it. */
+        if (c->skipping) c->unsynced = 0;
         /* It wrote: with synchronous standbys, its replies wait for them. */
         if (db_stream_serial(s->db) != serial) sync_note(s, c);
         /* With no sync owed, a reply needs no wait. */
-        if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+        if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
     }
     return 1;
 }
@@ -8140,7 +8228,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
              * are enough. */
             writes = 0;
             for (c = list; c; c = c->visit_next) {
-                if (!sync_holds(&server, c)) release_held(c);
+                if (!sync_holds(&server, c) && !holds_pipeline(c)) release_held(c);
                 if (c->out.failed || c->in.failed) c->closing = 2;
                 c->io_ok = 1;
                 if (!c->out.used) continue;

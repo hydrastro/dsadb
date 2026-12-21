@@ -15,10 +15,12 @@ Usage: server.py DSADB_CLI
 """
 import datetime
 import decimal
+import logging
 import os
 import random
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2924,6 +2926,125 @@ def pg_dump_round_trip(program, root):
         second.stop()
 
 
+# What PostgreSQL 16 gives for each pipeline (statements before one Sync):
+# the transaction status after it, and the table after a ROLLBACK.
+PIPELINES = [
+    (["INSERT INTO pipe VALUES (1)", "INSERT INTO pipe VALUES (2)", "INSERT INTO pipe VALUES (1)",
+      "INSERT INTO pipe VALUES (3)"], "23505", "IDLE", []),
+    (["INSERT INTO pipe VALUES (1)", "BEGIN", "INSERT INTO pipe VALUES (2)"], None, "INTRANS", []),
+    (["INSERT INTO pipe VALUES (1)", "BEGIN", "INSERT INTO pipe VALUES (2)", "COMMIT", "INSERT INTO pipe VALUES (3)"],
+     None, "IDLE", [1, 2, 3]),
+    (["INSERT INTO pipe VALUES (1)", "COMMIT", "INSERT INTO pipe VALUES (2)", "INSERT INTO pipe VALUES (2)"],
+     "23505", "IDLE", [1]),
+    (["INSERT INTO pipe VALUES (1)", "SAVEPOINT s", "INSERT INTO pipe VALUES (2)"], "25P01", "IDLE", []),
+    (["SELECT 1", "INSERT INTO pipe VALUES (1)", "SELECT 1/0"], "22012", "IDLE", []),
+    (["INSERT INTO pipe VALUES (1)", "ROLLBACK", "INSERT INTO pipe VALUES (2)"], None, "IDLE", [2]),
+    (["BEGIN", "INSERT INTO pipe VALUES (1)"], None, "INTRANS", []),
+    (["INSERT INTO pipe VALUES (1)", "CHECKPOINT", "INSERT INTO pipe VALUES (2)"], None, "IDLE", [1, 2]),
+    (["INSERT INTO pipe VALUES (1)", "INSERT INTO pipe VALUES (2)"], None, "IDLE", [1, 2]),
+]
+
+
+def pipelines(psycopg, server):
+    """A pipeline's statements are one implicit transaction, as in
+    PostgreSQL: an error rolls back the ones before it too."""
+    with psycopg.connect(server.dsn(), autocommit=True) as conn:
+        # psycopg's own prepared statements would be lost with a failed
+        # pipeline's Parse, on PostgreSQL too (26000 later). An error can
+        # reach psycopg before the block ends; it logs the pipeline as
+        # aborted then, as with PostgreSQL.
+        conn.prepare_threshold = None
+        logging.getLogger("psycopg").setLevel(logging.ERROR)
+        conn.execute("CREATE TABLE pipe (k INT PRIMARY KEY)")
+        for statements, state, status, rows in PIPELINES:
+            got = None
+            try:
+                with conn.pipeline():
+                    for sql in statements:
+                        conn.execute(sql)
+            except psycopg.Error as e:
+                got = e.sqlstate
+            check(got, state, ("pipeline error", statements))
+            check(conn.info.transaction_status.name, status, ("pipeline status", statements))
+            if status == "INTRANS":
+                conn.execute("ROLLBACK")
+            check([r[0] for r in conn.execute("SELECT k FROM pipe ORDER BY k").fetchall()], rows,
+                  ("pipeline rows", statements))
+            conn.execute("DELETE FROM pipe")
+        # A pipeline of reads and writes in one transaction: each read sees
+        # the writes before it, and many statements share one commit.
+        with conn.pipeline():
+            for k in range(200):
+                conn.execute("INSERT INTO pipe VALUES (%s)", (k,))
+            seen = conn.execute("SELECT count(*) FROM pipe")
+        check(seen.fetchone(), (200,), "a read in a pipeline sees its writes")
+        conn.execute("DROP TABLE pipe")
+
+
+def message(kind, body):
+    return kind + struct.pack("!i", len(body) + 4) + body
+
+
+def read_messages(sock, until=None, wait=5.0):
+    """Messages as (type, body) until one of type until, or what came
+    within wait seconds."""
+    data, out = b"", []
+    sock.settimeout(wait)
+    while True:
+        while len(data) >= 5:
+            size = struct.unpack("!i", data[1:5])[0]
+            if len(data) < size + 1:
+                break
+            out.append((data[:1], data[5:size + 1]))
+            data = data[size + 1:]
+            if until and out[-1][0] == until:
+                return out
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            return out
+        if not chunk:
+            return out
+        data += chunk
+
+
+def pipeline_replies(server):
+    """Raw protocol: the answers of Parse, Bind and Execute wait for their
+    Sync or a Flush, and an error goes out at once with the answers before
+    it, as PostgreSQL's do."""
+    sock = socket.create_connection(("127.0.0.1", server.port))
+    params = b"user\0tester\0database\0db\0\0"
+    sock.sendall(struct.pack("!ii", len(params) + 8, 196608) + params)
+    check(read_messages(sock, b"Z")[-1][0], b"Z", "raw startup")
+    def statement(sql):
+        return (message(b"P", b"\0" + sql + b"\0\0\0") + message(b"B", b"\0\0\0\0\0\0\0\0") +
+                message(b"E", b"\0\0\0\0\0"))
+    sock.sendall(message(b"Q", b"CREATE TABLE raw_pipe (k INT PRIMARY KEY)\0"))
+    read_messages(sock, b"Z")
+    sock.sendall(statement(b"INSERT INTO raw_pipe VALUES (1)") + statement(b"INSERT INTO raw_pipe VALUES (2)"))
+    check(read_messages(sock, wait=0.3), [], "nothing before the Sync")
+    sock.sendall(message(b"H", b""))
+    got = read_messages(sock, wait=0.5)
+    check([kind for kind, _ in got], [b"1", b"2", b"C"] * 2, "a Flush sends what is ready")
+    sock.sendall(statement(b"INSERT INTO raw_pipe VALUES (3)"))
+    check(read_messages(sock, wait=0.3), [], "nothing before the Sync again")
+    sock.sendall(statement(b"INSERT INTO raw_pipe VALUES (1)"))
+    got = read_messages(sock, wait=0.5)
+    check([kind for kind, _ in got], [b"1", b"2", b"C", b"1", b"2", b"E"], "an error goes out at once")
+    sock.sendall(message(b"H", b""))
+    check(read_messages(sock, wait=0.3), [], "the rest waits for the Sync")
+    sock.sendall(message(b"S", b""))
+    got = read_messages(sock, b"Z")
+    check([kind for kind, _ in got], [b"Z"], "the Sync ends the pipeline")
+    check(got[-1][1], b"I", "rolled back: idle")
+    sock.sendall(message(b"Q", b"SELECT count(*) FROM raw_pipe\0"))
+    got = read_messages(sock, b"Z")
+    check([body for kind, body in got if kind == b"D"], [b"\0\x01\0\0\0\x010"], "the pipeline rolled back")
+    sock.sendall(message(b"Q", b"DROP TABLE raw_pipe\0") + message(b"X", b""))
+    read_messages(sock, b"Z")
+    sock.close()
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     try:
@@ -2954,6 +3075,8 @@ def main():
                 serializable(psycopg, server)
                 row_locks(psycopg, server)
                 advisory(psycopg, server)
+                pipelines(psycopg, server)
+            pipeline_replies(server)
             psql_and_pgbench(server)
         finally:
             server.stop()

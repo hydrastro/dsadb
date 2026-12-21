@@ -26,7 +26,8 @@ timestamps, intervals, bytea, arrays in text), command tags with their
 row counts, PostgreSQL's errors with their SQLSTATE, and its transaction
 rules: an error in a transaction block fails the block until ROLLBACK
 (COMMIT of a failed block rolls it back), and several statements in one
-simple query run as one transaction. `COPY ... FROM STDIN` and `TO
+simple query run as one transaction, as do the statements of a
+[pipeline](#pipelines) before its Sync. `COPY ... FROM STDIN` and `TO
 STDOUT` (psql's `\copy`, pgbench's loading, psycopg's `copy()`) work,
 with values as PostgreSQL writes them (intervals, arrays, bytea). A
 statement prepared on the server is prepared again at its next Bind when
@@ -110,6 +111,25 @@ formats and the columns' types are those it was made for. A Bind with
 16 parameters or fewer allocates nothing for them, nor for the unnamed
 portal's name. Together these bring a prepared point query's server cost
 from 11,400 instructions to about 7,700.
+
+### Pipelines
+
+A client in pipeline mode (libpq's `PQenterPipelineMode`, psycopg's
+`conn.pipeline()`, pgbench's `\startpipeline`, JDBC's batches) sends
+many statements and one Sync, and reads the answers after. They run as
+PostgreSQL runs them:
+
+- The statements before a Sync are one implicit transaction, committed
+  at the Sync: a pipeline of writes costs one commit. An error rolls
+  back the statements before it in the pipeline too, and the server
+  skips the rest until the Sync.
+- `BEGIN` in a pipeline makes its transaction a block that goes on after
+  the Sync; `COMMIT` and `ROLLBACK` end it, and the statements after them
+  start another. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` fail there
+  (25P01), as in PostgreSQL. `CHECKPOINT` commits what came before it.
+- A statement whose Sync follows it at once runs alone, as before.
+- The answers wait for the Sync, or a Flush, and then go out together;
+  an error goes out at once, with the answers before it.
 
 ### I/O threads
 
