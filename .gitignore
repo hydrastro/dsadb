@@ -40,3 +40,5 @@ vgcore.*
 
 # Patch series unpacked into a checkout to apply them
 dsadb-patches/
+# Logs a test's tools write where they run.
+logs/

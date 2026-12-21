@@ -81,13 +81,14 @@ def child(port, offsets, out, marker):
 if len(sys.argv) > 1 and sys.argv[1] == "child":
     child(int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]))
 
-try:
-    import psycopg
-    import pydbzengine  # noqa: F401
-    import jpype  # noqa: F401
-except ImportError as e:
-    print("debezium: skipped (%s)" % e)
+# Found, not imported: pydbzengine writes its log to logs/ where it is
+# imported (the connector's process runs in the test's own folder).
+import importlib.util
+missing = [m for m in ("psycopg", "pydbzengine", "jpype") if importlib.util.find_spec(m) is None]
+if missing:
+    print("debezium: skipped (no %s)" % ", ".join(missing))
     sys.exit(0)
+import psycopg
 if subprocess.run(["java", "-version"], capture_output=True).returncode != 0:
     print("debezium: skipped (no java)")
     sys.exit(0)
@@ -153,8 +154,8 @@ try:
         out = os.path.join(work, "events%d.json" % marker)
         child_log = os.path.join(work, "connector%d.log" % marker)
         with open(child_log, "w") as f:
-            p = subprocess.Popen([sys.executable, "-B", __file__, "child", str(port), offsets, out, str(marker)],
-                                 stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            p = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "child", str(port), offsets, out,
+                                  str(marker)], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, cwd=work)
         deadline = time.time() + 90
         while True:
             row = c.execute("SELECT active FROM pg_replication_slots WHERE slot_name = 'debezium'").fetchone()
