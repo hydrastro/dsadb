@@ -11,7 +11,11 @@ date and interval styles); every write is seen by the next read, from
 any connection; temporary tables, sequences, set_config, advisory locks,
 the server's own views and errors stay with the server's engine; schema
 changes, VACUUM and a restart reach the copies; a statement running on
-one is cancelled. Under a threshold (--engine-min-us, 50 by default)
+one is cancelled. An unnamed statement's Parse goes with its Bind,
+Describe and Execute when its Sync came with them, and the statement
+stays on the server for what the connection does with it next (raw
+protocol: binary values, types the statement infers, errors, two in one
+write, a transaction block). Under a threshold (--engine-min-us, 50 by default)
 quick reads stay with the server's engine and slow ones go. pgbench, when installed, runs its
 read-only script in each protocol mode without a failure.
 
@@ -21,6 +25,7 @@ Usage: engine_threads.py DSADB_BINARY
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -70,6 +75,10 @@ class Server:
 def counts(c):
     return (int(c.execute("SHOW engine_statements").fetchone()[0]),
             int(c.execute("SHOW engine_fallbacks").fetchone()[0]))
+
+
+def parses(c):
+    return int(c.execute("SHOW engine_parses").fetchone()[0])
 
 
 SETUP = [
@@ -168,6 +177,169 @@ def same_answers(psycopg, server):
     with psycopg.connect(server.dsn(), autocommit=True, cursor_factory=psycopg.ClientCursor) as c:
         for query in QUERIES:
             check(answers(c, query), primary_answer(c, query), ("simple protocol", query))
+
+
+def message(kind, body):
+    return kind + struct.pack("!i", len(body) + 4) + body
+
+
+def parse(sql, types=()):
+    return message(b"P", b"\0" + sql.encode() + b"\0" + struct.pack("!h", len(types)) +
+                   b"".join(struct.pack("!i", t) for t in types))
+
+
+def bind(values=(), formats=(), results=()):
+    body = b"\0\0" + struct.pack("!h", len(formats)) + b"".join(struct.pack("!h", f) for f in formats)
+    body += struct.pack("!h", len(values))
+    for v in values:
+        body += struct.pack("!i", -1) if v is None else struct.pack("!i", len(v)) + v
+    return message(b"B", body + struct.pack("!h", len(results)) + b"".join(struct.pack("!h", f) for f in results))
+
+
+DESCRIBE = message(b"D", b"P\0")
+EXECUTE = message(b"E", b"\0\0\0\0\0")
+SYNC = message(b"S", b"")
+
+
+class Raw:
+    """A connection that speaks the protocol's messages."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port))
+        self.sock.settimeout(60)
+        self.data = b""
+        params = b"user\0dsadb\0database\0db\0\0"
+        self.sock.sendall(struct.pack("!ii", len(params) + 8, 196608) + params)
+        check(self.ready()[-1][0], b"Z", "raw startup")
+
+    def ready(self):
+        """The messages up to the next ReadyForQuery."""
+        out = []
+        while True:
+            while len(self.data) >= 5:
+                size = struct.unpack("!i", self.data[1:5])[0]
+                if len(self.data) < size + 1:
+                    break
+                out.append((self.data[:1], self.data[5:size + 1]))
+                self.data = self.data[size + 1:]
+                if out[-1][0] == b"Z":
+                    return out
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                return out
+            self.data += chunk
+
+    def run(self, *messages, syncs=1):
+        self.sock.sendall(b"".join(messages))
+        out = [self.ready() for _ in range(syncs)]
+        return out if syncs > 1 else out[0]
+
+    def primary(self, *messages):
+        """The same in a transaction block: the server's own engine."""
+        self.run(message(b"Q", b"BEGIN\0"))
+        got = self.run(*messages)
+        self.run(message(b"Q", b"ROLLBACK\0"))
+        return got
+
+    def close(self):
+        self.sock.sendall(message(b"X", b""))
+        self.sock.close()
+
+
+def kinds(replies):
+    return [kind for kind, _ in replies]
+
+
+def rows(replies):
+    out = []
+    for kind, body in replies:
+        if kind != b"D":
+            continue
+        at, row = 2, []
+        for _ in range(struct.unpack("!h", body[:2])[0]):
+            size = struct.unpack("!i", body[at:at + 4])[0]
+            at += 4
+            row.append(None if size < 0 else body[at:at + size])
+            at += max(size, 0)
+        out.append(tuple(row))
+    return out
+
+
+def code(replies):
+    for kind, body in replies:
+        if kind == b"E":
+            for part in body.split(b"\0"):
+                if part[:1] == b"C":
+                    return part[1:].decode()
+    return None
+
+
+def parse_handover(psycopg, server):
+    with psycopg.connect(server.dsn(), autocommit=True) as c:
+        raw = Raw(server.port)
+        before, parsed = counts(c), parses(c)
+        query = "SELECT id, name FROM items WHERE id = $1"
+        for value in (b"5", b"6"):
+            got = raw.run(parse(query), bind([value]), DESCRIBE, EXECUTE, SYNC)
+            check(kinds(got), [b"1", b"2", b"T", b"D", b"C", b"Z"], ("a Parse with its Bind", value))
+            check(rows(got), [(value, b"item " + value)], ("its row", value))
+            check(got[2][1], raw.primary(parse(query), bind([value]), DESCRIBE, EXECUTE, SYNC)[2][1],
+                  ("its RowDescription", value))
+        middle = counts(c)
+        check((middle[0] - before[0], middle[1] - before[1]), (2, 0), ("the engines answered", before, middle))
+        check(parses(c) - parsed, 2, "with their Parses")
+        # Binary values: of a declared type, and of one the statement infers.
+        for messages in ((parse("SELECT id, id * 2, price, name FROM items WHERE id = $1", [23]),
+                          bind([struct.pack("!i", 7)], [1], [1]), EXECUTE, SYNC),
+                         (parse("SELECT name, id FROM items WHERE id = $1"), bind([struct.pack("!i", 9)], [1]),
+                          EXECUTE, SYNC),
+                         (parse("SELECT name FROM items WHERE id = $1 OR name = $2"),
+                          bind([struct.pack("!i", 12), b"item 13"], [1, 0]), DESCRIBE, EXECUTE, SYNC)):
+            got = raw.run(*messages)
+            want = raw.primary(*messages)
+            check((kinds(got)[:-1], rows(got)), (kinds(want)[:-1], rows(want)), ("binary", messages[0]))
+            check(len(rows(got)) >= 1, True, ("binary rows", messages[0]))
+        check(rows(raw.run(parse("SELECT name FROM items WHERE id = $1"), bind([struct.pack("!i", 9)], [1]),
+                           EXECUTE, SYNC)), [(b"item 9",)], "a binary value of an inferred type")
+        # The statement used again: a Bind alone, then a Describe of it.
+        mark, parsed = counts(c), parses(c)
+        got = raw.run(bind([struct.pack("!i", 11)], [1]), EXECUTE, SYNC)
+        check((kinds(got), rows(got)), ([b"2", b"D", b"C", b"Z"], [(b"item 11",)]), "bound again")
+        check((counts(c)[0] - mark[0], parses(c) - parsed), (1, 0), "bound again on an engine")
+        got = raw.run(message(b"D", b"S\0"), SYNC)
+        check(kinds(got), [b"t", b"T", b"Z"], "described")
+        check(got[0][1], struct.pack("!hi", 1, 23), "its parameter's type")
+        got = raw.run(bind([b"14"]), DESCRIBE, EXECUTE, SYNC)
+        check((kinds(got), rows(got)), ([b"2", b"T", b"D", b"C", b"Z"], [(b"item 14",)]), "prepared here now")
+        # Errors are the server's, as if the Parse had stayed.
+        for sql, state in (("SELECT nope FROM items WHERE id = $1", "42703"), ("SELECT * FROM missing", "42P01"),
+                           ("SELECT 1; SELECT 2", "42601")):
+            mark = counts(c)
+            got = raw.run(parse(sql), bind([b"1"] if "$1" in sql else []), DESCRIBE, EXECUTE, SYNC)
+            check((kinds(got), code(got)), ([b"E", b"Z"], state), ("an error", sql))
+            check(counts(c)[0], mark[0], ("no engine's answer", sql))
+            got = raw.run(bind(), EXECUTE, SYNC)
+            check(code(got), "26000", ("no statement after a failed Parse", sql))
+        got = raw.run(parse(query), bind([b"1", b"2"]), EXECUTE, SYNC)
+        check(code(got), "08P01", "a Bind with too many values")
+        messages = (parse("SELECT id FROM items WHERE id = $1"), bind([b"x"]), EXECUTE, SYNC)
+        got = raw.run(*messages)
+        check((kinds(got), code(got)), ([b"1", b"E", b"Z"], code(raw.primary(*messages))), "a value that does not read")
+        # Two in one write: their answers in order.
+        first, second = raw.run(parse(query), bind([b"20"]), EXECUTE, SYNC,
+                                parse("SELECT count(*) FROM items WHERE id < $1"), bind([b"30"]), EXECUTE, SYNC,
+                                syncs=2)
+        check((rows(first), rows(second)), ([(b"20", b"item 20")], [(b"29",)]), "two in one write")
+        # Without its Sync, or in a transaction block, the server's engine.
+        mark, parsed = counts(c), parses(c)
+        got = raw.run(parse(query), bind([b"21"]), EXECUTE, message(b"H", b""), SYNC)
+        check(rows(got), [(b"21", b"item 21")], "a Flush between")
+        raw.run(message(b"Q", b"BEGIN\0"))
+        got = raw.run(parse(query), bind([b"22"]), EXECUTE, SYNC)
+        check(rows(got), [(b"22", b"item 22")], "in a block")
+        raw.run(message(b"Q", b"ROLLBACK\0"))
+        check((counts(c)[0], parses(c)), (mark[0], parsed), ("stayed with the server's engine", mark))
+        raw.close()
 
 
 def session_state(psycopg, server):
@@ -339,6 +511,18 @@ def routing(psycopg, program, directory):
                 c.execute("SELECT name FROM items WHERE id = %s", (i % 400 + 1,)).fetchone()
             middle = counts(c)
             check(middle[0] - before[0] <= 1 + 300 // 64 + 1, True, ("quick reads stay", before, middle))
+            # Each with its Parse: the first goes with it, and each run kept
+            # here counts once toward the next measure.
+            raw = Raw(server.port)
+            mark, parsed = counts(c), parses(c)
+            for i in range(300):
+                got = raw.run(parse("SELECT name, id FROM items WHERE id = $1"), bind([b"%d" % (i % 400 + 1)]),
+                              EXECUTE, SYNC)
+                check(rows(got), [(b"item %d" % (i % 400 + 1), b"%d" % (i % 400 + 1))], ("a quick read", i))
+            raw.close()
+            middle = counts(c)
+            check(middle[0] - mark[0] <= 1 + 300 // 64 + 1, True, ("quick reads with a Parse stay", mark, middle))
+            check(1 <= parses(c) - parsed <= 2, True, ("the first Parse went", parsed, parses(c)))
             for i in range(12):
                 c.execute("SELECT count(*) FROM big a, big b WHERE a.id < b.id AND a.id + b.id = %s",
                           (100 + i,)).fetchone()
@@ -381,6 +565,7 @@ def main():
                 for statement in SETUP:
                     c.execute(statement)
             same_answers(psycopg, server)
+            parse_handover(psycopg, server)
             session_state(psycopg, server)
             read_your_writes(psycopg, server)
             stays_primary(psycopg, server)

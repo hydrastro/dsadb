@@ -492,7 +492,9 @@ typedef struct statement {
     char *name;
     char *sql;                      /* As prepared: $n rewritten to ?. */
     char *text;                     /* As Parse gave it, for pg_stat_activity and the log. */
-    db_stmt_t *stmt;                /* NULL for an empty query. */
+    db_stmt_t *stmt;                /* NULL for an empty query, or a deferred one. */
+    int deferred;                   /* Its Parse went to an engine thread: prepared here when used. */
+    unsigned long key;              /* With engine threads, its costs' key: its Parse text's hash. */
     int params;                     /* The largest $n. */
     int *occurrence;                /* Of each ? (engine parameter), its n. */
     int occurrences;
@@ -769,7 +771,8 @@ typedef struct server {
 /* Engine threads (engines.inc, below). */
 static void engines_feed(server_t *s, const db_stream_record_t *r);
 static int engines_alive(server_t *s);
-static unsigned long engines_count(server_t *s, int fallbacks);
+enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES };
+static unsigned long engines_count(server_t *s, int which);
 static void engines_cancel(client_t *c);
 static void engines_forget(client_t *c);
 static int engines_peek(client_t *c, size_t at, int *type, const unsigned char **body, size_t *size);
@@ -1729,17 +1732,23 @@ static int text_oid(unsigned long oid)
            oid == 3802 || oid == 2950;
 }
 
-static unsigned long wanted_oid(statement_t *st, int number)
+/* The type of $n that Parse did not declare: that of its first ?, as the
+ * statement reads it; text when nothing tells. */
+static unsigned long parameter_oid(db_stmt_t *stmt, const int *occurrence, int occurrences, int number)
 {
-    int k, size;
-    if (st->oids && number <= st->params && st->oids[number - 1]) return st->oids[number - 1];
-    for (k = 0; k < st->occurrences; k++)
-        if (st->occurrence[k] == number) {
-            int type;
-            type = (int)db_parameter_type(st->stmt, (size_t)k + 1);
+    int k, size, type;
+    for (k = 0; k < occurrences; k++)
+        if (occurrence[k] == number) {
+            type = (int)db_parameter_type(stmt, (size_t)k + 1);
             return type == DB_NULL ? 25 : type_oid(type, &size);
         }
     return 25;
+}
+
+static unsigned long wanted_oid(statement_t *st, int number)
+{
+    if (st->oids && number <= st->params && st->oids[number - 1]) return st->oids[number - 1];
+    return parameter_oid(st->stmt, st->occurrence, st->occurrences, number);
 }
 
 /* A bytea parameter's text: \x hex, or escapes. */
@@ -3493,6 +3502,20 @@ static int prepare_statement(server_t *s, client_t *c, statement_t *st)
     return 1;
 }
 
+/* A deferred statement prepared (its Parse went to an engine thread with
+ * its first run): 0 when it does not prepare now, reported, and it stays
+ * deferred, to be prepared again at its next use. */
+static int statement_ready(server_t *s, client_t *c, statement_t *st)
+{
+    if (!st->deferred) return 1;
+    if (!prepare_statement(s, c, st)) {
+        c->skipping = 1;
+        return 0;
+    }
+    st->deferred = 0;
+    return 1;
+}
+
 static void parse_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
     const char *name, *query;
@@ -3543,6 +3566,10 @@ static void parse_message(server_t *s, client_t *c, const unsigned char *body, s
     else st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
     st->text = copy_text(query, end);
     if (!st->name || !st->sql || !st->text) { free_statement(s, st); goto memory; }
+    if (s->engines) {
+        st->key = shape_hash(query, n);
+        if (!st->key) st->key = 1;
+    }
     if (count > st->params) st->params = count;
     if (st->params) {
         st->oids = (unsigned long *)calloc((size_t)st->params, sizeof(unsigned long));
@@ -3716,6 +3743,7 @@ static void bind_message(server_t *s, client_t *c, const unsigned char *body, si
         c->skipping = 1;
         return;
     }
+    if (!statement_ready(s, c, st)) return;
     formats = get_int16(body + i);
     i += 2;
     if (formats < 0 || i + 2 * (size_t)formats + 2 > size) goto malformed;
@@ -3871,7 +3899,6 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql);
 static void describe_message(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
     const char *name;
-    (void)s;
     if (size < 2) {
         send_error_fields(c, "ERROR", "08P01", "malformed Describe message", 0);
         c->skipping = 1;
@@ -3888,6 +3915,7 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
             c->skipping = 1;
             return;
         }
+        if (!statement_ready(s, c, st)) return;
         at = begin(&c->held, 't');
         put_int16(&c->held, st->params);
         for (k = 1; k <= st->params; k++) put_int32(&c->held, (long)wanted_oid(st, k));
@@ -5031,11 +5059,13 @@ static const char *server_report(void *user, const char *name, size_t size)
         sprintf(s->report_text, "%ld", s->options.engine_min_us);
         return s->report_text;
     }
-    if ((size == 17 && !strncmp(name, "engine_statements", 17)) ||
-        (size == 16 && !strncmp(name, "engine_fallbacks", 16))) {
-        /* Statements the engine threads answered, and those they sent
-         * back to the server's own engine. */
-        sprintf(s->report_text, "%lu", engines_count(s, size == 16));
+    which = size == 17 && !strncmp(name, "engine_statements", 17) ? ENGINE_ANSWERED :
+            size == 16 && !strncmp(name, "engine_fallbacks", 16) ? ENGINE_SENT_BACK :
+            size == 13 && !strncmp(name, "engine_parses", 13) ? ENGINE_PARSES : -1;
+    if (which >= 0) {
+        /* Statements the engine threads answered, those they sent back to
+         * the server's own engine, and the Parses they took with theirs. */
+        sprintf(s->report_text, "%lu", engines_count(s, which));
         return s->report_text;
     }
     if ((size == 10 && !strncmp(name, "io_threads", 10)) || (size == 12 && !strncmp(name, "io_min_ready", 12))) {
@@ -7246,7 +7276,10 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             free(sql);
             break;
         }
-        case 'P': parse_message(s, c, p, length); break;
+        case 'P':
+            if (engines_take_parse(s, c, p, length)) return 1;
+            parse_message(s, c, p, length);
+            break;
         case 'B':
             if (engines_take_bind(s, c, p, length)) return 1;
             bind_message(s, c, p, length);

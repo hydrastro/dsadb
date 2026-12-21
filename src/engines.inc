@@ -10,9 +10,11 @@
  *
  * A statement goes to an engine thread when it can answer as the primary
  * would: a single SELECT (or WITH, VALUES, TABLE) from a simple query, or
- * an unnamed portal's Bind [Describe] Execute before a Sync, outside a
- * transaction block, from a session without temporary objects, when every
- * commit the primary made has been handed to the copies. The job carries
+ * an unnamed portal's Bind [Describe] Execute before a Sync, with the
+ * Parse of the unnamed statement before them when it came in the same
+ * read, outside a transaction block, from a session without temporary
+ * objects, when every commit the primary made has been handed to the
+ * copies. The job carries
  * the session's state (reader.c) and the serial the copy must have
  * applied before it runs: every commit acknowledged before the statement
  * came. Its connection reads nothing more until the job is done; then its
@@ -43,10 +45,11 @@ typedef struct engine_job {
     char *sql;                      /* The statement to prepare (a Parse's with ? for $n). */
     unsigned char *state;           /* The session's state (db_session_state_save). */
     size_t state_size;
-    /* JOB_BIND: the Bind, Describe (none: NULL) and Execute messages, and
-     * the statement's $n of each ?, and the types Parse declared. */
-    unsigned char *bind, *describe, *execute;
-    size_t bind_size, describe_size, execute_size;
+    /* JOB_BIND: the Parse before them (none: NULL), the Bind, Describe
+     * (none: NULL) and Execute messages, and the statement's $n of each ?,
+     * and the types Parse declared (0: the statement's own). */
+    unsigned char *parse, *bind, *describe, *execute;
+    size_t parse_size, bind_size, describe_size, execute_size;
     int *occurrence;
     int occurrences, params;
     unsigned long *oids;
@@ -105,6 +108,7 @@ typedef struct engines {
     unsigned char home[DB_SESSION_STATE_MAX];
     size_t home_size;
     unsigned long jobs, primaries;  /* Jobs done there, and run on the primary instead. */
+    unsigned long parses;           /* Of the jobs done there, those that took their Parse. */
     long min_us;                    /* engine_min_us. */
     engine_cost_t costs[ENGINE_COSTS];
 } engines_t;
@@ -114,6 +118,7 @@ static void engine_free_job(engine_job_t *job)
     if (!job) return;
     free(job->sql);
     free(job->state);
+    free(job->parse);
     free(job->bind);
     free(job->describe);
     free(job->execute);
@@ -275,14 +280,16 @@ static int engine_bind(engine_job_t *job, db_stmt_t *stmt, short **formats, int 
     }
     for (k = 0; ok && k < job->occurrences; k++) {
         int number, format;
+        unsigned long oid;
         number = job->occurrence[k];
         if (number < 1 || number > values) {
             ok = 0;
             break;
         }
         format = count == 0 ? 0 : count == 1 ? get_int16(format_at) : get_int16(format_at + 2 * (number - 1));
-        ok = bind_one(stmt, (size_t)k + 1, job->oids[number - 1], format, data[number - 1], lengths[number - 1]) ==
-             DB_OK;
+        oid = job->oids[number - 1];
+        if (!oid) oid = parameter_oid(stmt, job->occurrence, job->occurrences, number);
+        ok = bind_one(stmt, (size_t)k + 1, oid, format, data[number - 1], lengths[number - 1]) == DB_OK;
     }
     if (data != data_few) {
         free((void *)data);
@@ -354,6 +361,7 @@ static void engine_run(engine_t *e, engine_job_t *job)
             free(formats);
             return;
         }
+        if (job->parse) simple_message(&reply, '1');
         simple_message(&reply, '2');
     }
     status = db_execute(stmt);
@@ -667,7 +675,7 @@ static unsigned long engines_key(const char *sql, size_t n)
 
 /* The statement of key goes to an engine: it takes long enough there, or
  * has not been measured, or is measured again. */
-static int engines_route(engines_t *pool, unsigned long key)
+static int engines_route(engines_t *pool, unsigned long key, int counted)
 {
     size_t probe;
     if (pool->min_us <= 0) return 1;
@@ -677,7 +685,9 @@ static int engines_route(engines_t *pool, unsigned long key)
         if (!c->key) return 1;
         if (c->key == key) {
             if (c->us >= (double)pool->min_us) return 1;
-            if (++c->local >= ENGINE_REMEASURE) {
+            /* A run kept here counts toward the next measure (a Parse's
+             * does not: its Bind's will). */
+            if (counted && ++c->local >= ENGINE_REMEASURE) {
                 c->local = 0;
                 return 1;
             }
@@ -771,7 +781,7 @@ static int engines_take_query(server_t *s, client_t *c, const char *sql)
     pgtext_first_words(sql, n, words);
     if (!engines_eligible(s, c, words)) return 0;
     key = engines_key(sql, n);
-    if (!engines_route(s->engines, key)) return 0;
+    if (!engines_route(s->engines, key, 1)) return 0;
     job = engines_job(s, c, JOB_QUERY, sql);
     if (!job) return 0;
     job->key = key;
@@ -793,74 +803,181 @@ static int engines_peek(client_t *c, size_t at, int *type, const unsigned char *
     return 1;
 }
 
+/* After a Bind (at at): [a Describe of the unnamed portal] and its
+ * Execute (all rows), then Sync, all read. 1 with the two found and at
+ * past them, at the Sync (left for the loop). */
+static int engines_rest(client_t *c, size_t *at, const unsigned char **describe, size_t *describe_size,
+                        const unsigned char **execute, size_t *execute_size)
+{
+    const unsigned char *next;
+    size_t next_size, k;
+    int type;
+    k = *at;
+    *describe = NULL;
+    *describe_size = 0;
+    if (!engines_peek(c, k, &type, &next, &next_size)) return 0;
+    if (type == 'D') {
+        if (next_size != 2 || next[0] != 'P' || next[1] != '\0') return 0;
+        *describe = next;
+        *describe_size = next_size;
+        k += 1 + 4 + next_size;
+        if (!engines_peek(c, k, &type, &next, &next_size)) return 0;
+    }
+    if (type != 'E' || next_size != 5 || next[0] != '\0' || get_int32_signed(next + 1) != 0) return 0;
+    *execute = next;
+    *execute_size = next_size;
+    k += 1 + 4 + next_size;
+    if (!engines_peek(c, k, &type, &next, &next_size) || type != 'S') return 0;
+    *at = k;
+    return 1;
+}
+
+/* A copy of a message's n bytes: 0 when memory ran out. */
+static int engines_copy(unsigned char **to, size_t *size, const unsigned char *p, size_t n)
+{
+    *to = (unsigned char *)malloc(n ? n : 1);
+    if (!*to) return 0;
+    memcpy(*to, p, n);
+    *size = n;
+    return 1;
+}
+
+/* The key of a statement's costs: its whole text as Parse gave it. */
+static unsigned long engines_text_key(const char *text, size_t n)
+{
+    unsigned long key;
+    key = shape_hash(text, n);
+    return key ? key : 1;
+}
+
+/* The job of a Bind of st (its costs' key), with the Parse before it (or
+ * NULL) and the Describe (or NULL) and Execute after it: NULL when memory
+ * ran out. */
+static engine_job_t *engines_bind_job(server_t *s, client_t *c, statement_t *st, unsigned long key,
+                                      const unsigned char *parse, size_t parse_size, const unsigned char *bind,
+                                      size_t bind_size, const unsigned char *describe, size_t describe_size,
+                                      const unsigned char *execute, size_t execute_size)
+{
+    engine_job_t *job;
+    int k, ok;
+    job = engines_job(s, c, JOB_BIND, st->sql);
+    if (!job) return NULL;
+    job->key = key;
+    ok = engines_copy(&job->bind, &job->bind_size, bind, bind_size) &&
+         engines_copy(&job->execute, &job->execute_size, execute, execute_size) &&
+         (!parse || engines_copy(&job->parse, &job->parse_size, parse, parse_size)) &&
+         (!describe || engines_copy(&job->describe, &job->describe_size, describe, describe_size));
+    job->occurrence = (int *)malloc(((size_t)st->occurrences + 1) * sizeof(int));
+    job->oids = (unsigned long *)malloc(((size_t)st->params + 1) * sizeof(unsigned long));
+    if (!ok || !job->occurrence || !job->oids) {
+        engine_free_job(job);
+        return NULL;
+    }
+    for (k = 0; k < st->occurrences; k++) job->occurrence[k] = st->occurrence[k];
+    job->occurrences = st->occurrences;
+    job->params = st->params;
+    /* The types Parse left out, the engine's statement tells. */
+    for (k = 0; k < st->params; k++) job->oids[k] = st->oids ? st->oids[k] : 0;
+    return job;
+}
+
 /* A Bind of the unnamed portal followed by [Describe of it] and its
  * Execute (all rows), then Sync, all read: the three to an engine, the
  * Sync left for the loop. 1 when they went (consumed). */
 static int engines_take_bind(server_t *s, client_t *c, const unsigned char *body, size_t size)
 {
-    const unsigned char *describe, *execute, *next;
-    size_t describe_size, execute_size, next_size, at, i;
-    const char *statement_name;
+    const unsigned char *describe, *execute;
+    size_t describe_size, execute_size, at;
     statement_t *st;
     engine_job_t *job;
-    int type, k;
+    unsigned long key;
     if (!s->engines || body[0] != '\0' || size < 2) return 0;
-    statement_name = (const char *)body + 1;
-    st = find_statement(c, statement_name);
-    if (!st || !st->stmt || st->busy || st->notify) return 0;
-    describe = NULL;
-    describe_size = 0;
+    st = find_statement(c, (const char *)body + 1);
+    if (!st || (!st->stmt && !st->deferred) || st->busy || st->notify) return 0;
+    key = st->key ? st->key : engines_text_key(st->text, strlen(st->text));
+    if (!engines_route(s->engines, key, 1)) return 0;
     at = c->consumed;
-    if (!engines_peek(c, at, &type, &next, &next_size)) return 0;
-    if (type == 'D') {
-        if (next_size != 2 || next[0] != 'P' || next[1] != '\0') return 0;
-        describe = next;
-        describe_size = next_size;
-        at += 1 + 4 + next_size;
-        if (!engines_peek(c, at, &type, &next, &next_size)) return 0;
-    }
-    if (type != 'E' || next_size != 5 || next[0] != '\0' || get_int32_signed(next + 1) != 0) return 0;
-    execute = next;
-    execute_size = next_size;
-    at += 1 + 4 + next_size;
-    if (!engines_peek(c, at, &type, &next, &next_size) || type != 'S') return 0;
+    if (!engines_rest(c, &at, &describe, &describe_size, &execute, &execute_size)) return 0;
     if (!engines_eligible(s, c, st->words)) return 0;
-    {
-        unsigned long key;
-        key = shape_hash(st->sql, strlen(st->sql));
-        if (!key) key = 1;
-        if (!engines_route(s->engines, key)) return 0;
-        job = engines_job(s, c, JOB_BIND, st->sql);
-        if (!job) return 0;
-        job->key = key;
-    }
-    job->bind = (unsigned char *)malloc(size);
-    job->execute = (unsigned char *)malloc(execute_size);
-    job->describe = describe ? (unsigned char *)malloc(describe_size) : NULL;
-    job->occurrence = (int *)malloc(((size_t)st->occurrences + 1) * sizeof(int));
-    job->oids = (unsigned long *)malloc(((size_t)st->params + 1) * sizeof(unsigned long));
-    if (!job->bind || !job->execute || (describe && !job->describe) || !job->occurrence || !job->oids) {
-        engine_free_job(job);
-        return 0;
-    }
-    memcpy(job->bind, body, size);
-    job->bind_size = size;
-    memcpy(job->execute, execute, execute_size);
-    job->execute_size = execute_size;
-    if (describe) {
-        memcpy(job->describe, describe, describe_size);
-        job->describe_size = describe_size;
-    }
-    for (i = 0; i < (size_t)st->occurrences; i++) job->occurrence[i] = st->occurrence[i];
-    job->occurrences = st->occurrences;
-    job->params = st->params;
-    for (k = 1; k <= st->params; k++) job->oids[k - 1] = wanted_oid(st, k);
+    job = engines_bind_job(s, c, st, key, NULL, 0, body, size, describe, describe_size, execute, execute_size);
+    if (!job) return 0;
     /* The unnamed portal is this Bind's, as on the primary; the Describe
      * and Execute are read. */
     drop_portal(c, "");
     c->consumed = at;
     st->executions++;
     if (st->text) activity_start(s, c, 'E', st->text, strlen(st->text));
+    engines_submit(s, c, job);
+    return 1;
+}
+
+/* A Parse of the unnamed statement, then its Bind to the unnamed portal,
+ * [Describe] and Execute as above, then Sync, all read: the four to an
+ * engine, which prepares the statement on its copy (from those it keeps
+ * when the text came before). The server's engine does not: here the
+ * statement is kept as Parse gave it, deferred, and prepared when the
+ * connection uses it again (statement_ready). 1 when they went. */
+static int engines_take_parse(server_t *s, client_t *c, const unsigned char *body, size_t size)
+{
+    const unsigned char *bind, *describe, *execute;
+    size_t bind_size, describe_size, execute_size, at, i, n, end, next;
+    const char *query;
+    char words[3][32];
+    statement_t *st;
+    engine_job_t *job;
+    unsigned long key;
+    int type, count, k;
+    if (!s->engines || size < 4 || body[0] != '\0') return 0;
+    query = (const char *)body + 1;
+    n = strlen(query);
+    i = n + 2;
+    if (i + 2 > size) return 0;
+    count = get_int16(body + i);
+    i += 2;
+    if (count < 0 || i + 4 * (size_t)count > size) return 0;
+    /* A quick statement stays, first of all: its Bind counts the run. */
+    key = engines_text_key(query, n);
+    if (!engines_route(s->engines, key, 0)) return 0;
+    at = c->consumed;
+    if (!engines_peek(c, at, &type, &bind, &bind_size) || type != 'B' || bind_size < 2 || bind[0] != '\0' ||
+        bind[1] != '\0')
+        return 0;
+    at += 1 + 4 + bind_size;
+    if (!engines_rest(c, &at, &describe, &describe_size, &execute, &execute_size)) return 0;
+    pgtext_first_words(query, n, words);
+    if (!engines_eligible(s, c, words)) return 0;
+    next = statement_end(query, n, 0, &end);
+    if (next < n && pgtext_skip_space(query, n, next) != n) return 0;
+    st = (statement_t *)calloc(1, sizeof(*st));
+    if (!st) return 0;
+    st->name = copy_text("", 0);
+    st->sql = rewrite_parameters(query, end, &st->occurrence, &st->occurrences, &st->params);
+    st->text = copy_text(query, end);
+    if (count > st->params) st->params = count;
+    if (st->params) {
+        st->oids = (unsigned long *)calloc((size_t)st->params, sizeof(unsigned long));
+        for (k = 0; st->oids && k < count; k++) st->oids[k] = get_int32(body + i + 4 * (size_t)k);
+    }
+    job = NULL;
+    if (st->name && st->sql && st->text && (!st->params || st->oids))
+        job = engines_bind_job(s, c, st, key, body, size, bind, bind_size, describe, describe_size, execute,
+                               execute_size);
+    if (!job) {
+        free_statement(s, st);
+        return 0;
+    }
+    pgtext_first_words(st->sql, strlen(st->sql), st->words);
+    st->end_kind = plain_end(st->sql);
+    st->prepared_at = now_seconds();
+    st->key = key;
+    st->deferred = 1;
+    drop_statement(s, c, "");
+    st->next = c->statements;
+    c->statements = st;
+    drop_portal(c, "");
+    c->consumed = at;
+    st->executions++;
+    activity_start(s, c, 'E', st->text, strlen(st->text));
     engines_submit(s, c, job);
     return 1;
 }
@@ -925,7 +1042,8 @@ static void engines_collect(server_t *s)
             if (job->kind == JOB_QUERY) {
                 if (!run_sql_text_from(s, c, job->sql, 0)) ready(s, c);
             } else {
-                bind_message(s, c, job->bind, job->bind_size);
+                if (job->parse) parse_message(s, c, job->parse, job->parse_size);
+                if (!c->skipping) bind_message(s, c, job->bind, job->bind_size);
                 if (!c->skipping && job->describe) describe_message(s, c, job->describe, job->describe_size);
                 if (!c->skipping) execute_message(s, c, job->execute, job->execute_size);
             }
@@ -938,6 +1056,7 @@ static void engines_collect(server_t *s)
             c->cancel_pending = 0;
             if (job->outcome == JOB_DONE) {
                 pool->jobs++;
+                if (job->parse) pool->parses++;
                 engines_note(pool, job->key, job->took);
                 put_bytes(&c->held, job->out.data, job->out.used);
             } else send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
@@ -963,10 +1082,13 @@ static int engines_alive(server_t *s)
     return alive;
 }
 
-static unsigned long engines_count(server_t *s, int fallbacks)
+/* The statements the engines answered (ENGINE_ANSWERED), those they sent
+ * back (ENGINE_SENT_BACK), or their Parses (ENGINE_PARSES). */
+static unsigned long engines_count(server_t *s, int which)
 {
     if (!s->engines) return 0;
-    return fallbacks ? s->engines->primaries : s->engines->jobs;
+    return which == ENGINE_PARSES ? s->engines->parses : which == ENGINE_SENT_BACK ? s->engines->primaries :
+           s->engines->jobs;
 }
 
 /* pg_cancel_backend or a CancelRequest for a connection whose job runs. */

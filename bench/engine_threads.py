@@ -17,6 +17,9 @@ Workloads:
          reads: what the engine threads are for)
   mixed  9 range reads to 1 update of a random account, prepared
 pgbench comes from PATH, or --pgbench. --min-us sets --engine-min-us.
+--protocol sets pgbench's -M: prepared (the default), extended (a Parse
+of the unnamed statement before each Bind, as libpq's PQexecParams
+sends) or simple.
 """
 import argparse
 import json
@@ -103,6 +106,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=10, help="each run's length")
     parser.add_argument("--scale", type=int, default=2, help="pgbench -i -s")
     parser.add_argument("--workloads", default="point,range,mixed", help="point, range, mixed")
+    parser.add_argument("--protocol", default="prepared", choices=("prepared", "extended", "simple"),
+                        help="pgbench -M")
     parser.add_argument("--pgbench", default=shutil.which("pgbench"), help="the pgbench binary")
     parser.add_argument("--json", help="the results as JSON lines here too")
     args = parser.parse_args()
@@ -115,7 +120,7 @@ def main():
     cores = os.cpu_count() or 1
     results = {}
     out = open(args.json, "a") if args.json else None
-    print("cores here: %d; scale %d, %d s a run" % (cores, args.scale, args.seconds))
+    print("cores here: %d; scale %d, %d s a run, %s protocol" % (cores, args.scale, args.seconds, args.protocol))
     for threads in settings:
         with tempfile.TemporaryDirectory() as root:
             proc, port = start(program, root, threads, args.min_us)
@@ -124,12 +129,12 @@ def main():
                 proc, port = restart(program, root, threads, args.min_us, proc)
                 for workload in workloads:
                     if workload == "point":
-                        mode = ["-S", "-M", "prepared"]
+                        mode = ["-S", "-M", args.protocol]
                     else:
                         script = os.path.join(root, workload + ".sql")
                         with open(script, "w") as f:
                             f.write(SCRIPTS[workload])
-                        mode = ["-f", script, "-M", "prepared", "-D", "scale=%d" % args.scale]
+                        mode = ["-f", script, "-M", args.protocol, "-D", "scale=%d" % args.scale]
                     for clients in counts:
                         jobs = max(1, min(clients, cores))
                         before = cpu_seconds(proc.pid)

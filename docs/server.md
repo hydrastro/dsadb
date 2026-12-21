@@ -209,7 +209,8 @@ the server's engine would:
 
 - a single `SELECT`, `WITH`, `VALUES` or `TABLE` statement, from a
   simple query or from an extended-protocol Bind of the unnamed portal
-  followed by its Describe and Execute (all rows) and a Sync;
+  followed by its Describe and Execute (all rows) and a Sync, with the
+  Parse of the unnamed statement before them when it came with them;
 - outside a transaction block, from a session that has made no temporary
   objects and whose transactions are not SERIALIZABLE;
 - when every commit has already been handed to the copies (with
@@ -233,6 +234,20 @@ left, so errors and their positions are always its own. A cancel (a
 CancelRequest, or `pg_cancel_backend`) stops a statement running on an
 engine thread.
 
+A Parse of the unnamed statement that arrives with its Bind, Describe,
+Execute and Sync goes to the engine thread with them. That is what
+libpq's `PQexecParams`, psycopg (before a statement is prepared) and
+JDBC (below its prepare threshold) send for each query with parameters.
+The engine thread prepares the statement on its copy, or takes it from
+the statements it keeps when the same text came before, so the server's
+engine does not prepare it at all. Parameter types that Parse leaves out
+are those the engine thread's statement infers, as on the server. The
+server keeps the statement as Parse gave it, and prepares it only when
+the connection binds or describes it again in another round. If the
+engine thread refuses the job, the server's engine runs the Parse and
+the rest as if they had never left, so a Parse error is reported as
+usual and leaves no statement behind.
+
 Handing a read over costs more than a quick read itself. The server
 therefore times each statement (each shape, for simple queries) on the
 engine threads. One that took less than `--engine-min-us` microseconds
@@ -253,7 +268,8 @@ The costs:
 
 `SHOW engine_threads` gives the threads that answer, and `SHOW
 engine_statements` and `SHOW engine_fallbacks` count the statements
-they answered and those they sent back. `SHOW engine_min_us` gives the
+they answered and those they sent back. `SHOW engine_parses` counts the
+Parses they took with their statements. `SHOW engine_min_us` gives the
 threshold in use. `DSADB_DEFAULT_ENGINE_THREADS` and
 `DSADB_DEFAULT_ENGINE_MIN_US` set the defaults at build time.
 
@@ -266,6 +282,15 @@ compares settings on point reads, range reads and a mix of reads and
 updates:
 
     make bench-engine-threads BENCH_ARGS="--threads 0,1,2,4,8 --clients 1,8,32 --seconds 20"
+
+`--protocol extended` sends a Parse before each Bind, as `PQexecParams`
+does. With every read sent to the engine threads (`--min-us 0`) and 16
+clients, two engine threads ran those point reads at about 58,000 to
+67,000 per second here, where they ran at 30,000 when the server's
+engine prepared each statement first; the server's CPU per read went
+from 39 to 17-20 microseconds. With quick reads kept on the server's
+engine (the default threshold) nothing changes: the server's engine
+spends the same instructions on each read as before.
 
 `tests/engine_threads.py` checks that a corpus of queries gives the same
 answers on the engine threads as on the server's engine, over both
