@@ -330,6 +330,25 @@ typedef struct db_live_view_stats {
     double compaction_ms;
 } db_live_view_stats_t;
 int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
+/* A compaction in the background (compaction_background; VACUUM
+ * (BACKGROUND)): a forked child writes the store's image while the
+ * writer goes on committing, then the writer copies the commits since,
+ * a slice after each commit, and switches to the new files. Without a
+ * resident live store's writer (or with replicas, an archive or slots
+ * following its changes) it is the ordinary compaction. */
+db_status_t db_vacuum_background(db_t *db);
+/* Those started, finished and given up; running: 1 while the child
+ * writes its image, 2 while the writer copies; the milliseconds the
+ * writer took to start the last one (the fork); the last finished one's
+ * from the fork to the switch, those the writer waited at the switch, and
+ * the segments it copied; why the last one was given up. */
+typedef struct db_compaction_stats {
+    unsigned long started, finished, abandoned, segments;
+    int running;
+    double start_ms, last_ms, stall_ms;
+    char abandoned_why[128];
+} db_compaction_stats_t;
+int db_compaction_stats(const db_t *db, db_compaction_stats_t *out);
 /* Buffered private payload before spilling. 0 forces a temporary file,
  * (size_t)-1 disables spill. Configure before any pending changes. */
 db_status_t db_set_paged_write_memory(db_t *db, size_t limit);

@@ -296,7 +296,9 @@ db_status_t db_control(db_stmt_t *stmt)
     if ((stmt->kind == ST_VACUUM || stmt->kind == ST_CHECKPOINT) && db->hidden)
         return db_fail_state(db, "25001", DB_STATE, 0,
                              "VACUUM and CHECKPOINT cannot run in a REPEATABLE READ transaction that hides later commits");
-    if (stmt->kind == ST_VACUUM) return stmt->vacuum_indexed ? db_vacuum_indexed(db) : db_vacuum(db);
+    if (stmt->kind == ST_VACUUM)
+        return stmt->vacuum_indexed == 2 ? db_vacuum_background(db) :
+               stmt->vacuum_indexed ? db_vacuum_indexed(db) : db_vacuum(db);
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
     if (stmt->kind == ST_DISCARD) return db_discard_statement(stmt);

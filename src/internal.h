@@ -800,6 +800,10 @@ typedef struct db_table {
     void *row_blocks;
     char *row_cursor;
     size_t row_room, row_block_bytes;
+    /* After a background compaction (background.c): its slots as the live
+     * store numbers them, which drops the holes the compaction's image
+     * dropped; NULL when they are the store's (db_slot_map_t). */
+    const struct db_slot_map *store_slots;
 } db_table_t;
 
 /* The INTEGER primary keys of a resident table in ascending order, built
@@ -1952,6 +1956,7 @@ typedef struct db_table_contents {
     db_map_t *unique_maps;    /* TRUNCATE: the UNIQUE maps of these rows. */
     db_index_chains_t *index_chains; /* TRUNCATE: the index chains of these rows. */
     size_t unique_count, index_count; /* How many there were at TRUNCATE. */
+    const struct db_slot_map *store_slots; /* TRUNCATE: the store's numbering of these rows. */
 } db_table_contents_t;
 
 /* ADD/DROP COLUMN rebuild every row; the change keeps the other version of
@@ -2089,6 +2094,7 @@ enum {
     DB_SETTING_PAGED_RUN_ROWS,
     DB_SETTING_PAGED_RUN_LIMIT,
     DB_SETTING_PAGED_MERGE_PACE,
+    DB_SETTING_COMPACTION_BACKGROUND,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -2589,7 +2595,7 @@ struct db_stmt {
     db_t *db;
     db_kind_t kind;
     db_state_t state;
-    int vacuum_indexed;
+    int vacuum_indexed;             /* VACUUM (INDEXED): 1; VACUUM (BACKGROUND): 2. */
     int uses_clock;
     int uses_sample;               /* Draw a TABLESAMPLE seed per execution. */
     int binding_types_valid, values_query, existence_only;
@@ -4769,9 +4775,38 @@ typedef struct db_paged_state {
      * run is written until the next compaction. */
     int runs_blocked;
     void *merge;                    /* A merge in progress (snapshot.c). */
+    /* A background compaction in progress (background.c), and the
+     * counts and times db_compaction_stats reports. */
+    void *background;
+    /* The live store's numbering of the tables' slots since the last
+     * background compaction (each table's store_slots points into it). */
+    struct db_slot_map *store_maps;
+    size_t store_map_count;
+    unsigned long background_started, background_finished, background_abandoned, background_segments;
+    double background_start_ms, background_last_ms, background_stall_ms;
+    char background_why[128];
 } db_paged_state_t;
 /* db->paged, made if missing: NULL without memory. */
 db_paged_state_t *db_paged_state_of(db_t *db);
+/* Background compactions (background.c): whether one runs; whether one
+ * may start now; its start (a fork); after a commit, a slice of its copy
+ * of the commits since (all of it, and the switch, when closing); giving
+ * it up (its files go); at a close, finishing it. */
+int db_background_running(const db_t *db);
+int db_background_allowed(db_t *db);
+db_status_t db_background_start(db_t *db);
+void db_background_poll(db_t *db, int closing);
+void db_background_abandon(db_t *db, const char *why);
+void db_background_close(db_t *db);
+/* Whether the handle is a resident live store's writer (live.c). */
+int db_live_resident(const db_t *db);
+/* The slots become the store's again (a VACUUM packed them): the map goes;
+ * free: only its memory, the tables gone. */
+void db_store_maps_drop(db_t *db);
+void db_store_maps_free(db_t *db);
+/* A segment the store holds, its slots made the tables' own again, in
+ * place (two-phase commit replays one; background.c). */
+db_status_t db_segment_to_memory(db_t *db, unsigned char *bytes, size_t size);
 /* A member's name in a generation of the store's files (live.c): its own
  * in the first, ".N" after it in the Nth an online compaction made. */
 #define DB_LIVE_NAME_BYTES 64

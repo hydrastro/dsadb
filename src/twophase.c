@@ -534,20 +534,25 @@ db_status_t db_prepare_transaction(db_stmt_t *stmt)
 
 static db_status_t apply(db_t *db, db_prepared_xact_t *p)
 {
-    unsigned char *segment;
+    unsigned char *segment, *own;
     size_t size;
     db_status_t status;
     if (p->size < 4) return DB_OK;
     /* The records with the marker first: one more record. */
     size = p->size + 9;
-    segment = (unsigned char *)db_alloc(db, size);
+    segment = (unsigned char *)db_alloc(db, 2 * size);
     if (!segment) return db_alloc_error(db);
     put32(segment, get32(p->bytes) + 1);
     segment[4] = 17;
     put32(segment + 5, p->high);
     put32(segment + 9, p->low);
     memcpy(segment + 13, p->bytes + 4, p->size - 4);
-    status = db_delta_replay_bytes(db, segment, size);
+    /* The segment numbers slots as the store does; the tables, after a
+     * background compaction, may number them otherwise (background.c). */
+    own = segment + size;
+    memcpy(own, segment, size);
+    status = db_segment_to_memory(db, own, size);
+    if (status == DB_OK) status = db_delta_replay_bytes(db, own, size);
     if (status == DB_OK && db->live) status = db_live_append(db, segment, size);
     else if (status == DB_OK) db->stream_serial++;
     db_free(db, segment);

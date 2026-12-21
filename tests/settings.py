@@ -70,10 +70,11 @@ def scoping(dsadb):
     check(show(db, "paged_run_rows"), "0", "a run once the tail would move to pages")
     check(show(db, "paged_run_limit"), "16", "runs a store keeps before they all merge")
     check(show(db, "paged_merge_pace"), "8", "a merge spread over commits")
+    check(show(db, "compaction_background"), "on", "automatic compactions in the background")
     check(show(db, "paged_wal_pages"), "0", "unlimited paged WAL by default")
     check(show(db, "wal_writer_delay"), "200ms", "default")
     check(db.execute("SHOW ALL")[0][:2], ("at_time_zone", "standard"), "SHOW ALL")
-    check(len(db.execute("SHOW ALL")), 75, "SHOW ALL rows")
+    check(len(db.execute("SHOW ALL")), 76, "SHOW ALL rows")
     check(show(db, "vector_index_scans"), "on", "HNSW indexes read by default")
     check(show(db, "hnsw_ef_search"), "40", "pgvector's ef_search")
     check(show(db, "language"), "sql", "statements are SQL by default")
@@ -458,9 +459,20 @@ def older_format(dsadb, root, old_module):
     db.close()
 
 
+def store_size(directory):
+    """The size of the store's data file, of the generation it is in (a
+    background compaction makes the next: dsadb.pages.N)."""
+    try:
+        with open(os.path.join(directory, "dsadb.generation")) as f:
+            name = "dsadb.pages.%d" % int(f.read())
+    except FileNotFoundError:
+        name = "dsadb.pages"
+    return os.path.getsize(os.path.join(directory, name))
+
+
 def compaction(dsadb, root):
     """compact_ratio: a live store whose log outgrows its rows is rewritten
-    after a commit, and opens with the same rows."""
+    after a commit (in the background), and opens with the same rows."""
     directory = os.path.join(root, "compact")
     db = dsadb.connect(live=directory)
     check(db.execute("SHOW compact_ratio"), [("2",)], "compact_ratio default")
@@ -472,7 +484,7 @@ def compaction(dsadb, root):
         db.execute("BEGIN")
         db.executemany("UPDATE c SET v = v + 1 WHERE id = ?", [(i,) for i in range(1000)])
         db.execute("COMMIT")
-        sizes.append(os.path.getsize(os.path.join(directory, "dsadb.pages")))
+        sizes.append(store_size(directory))
     check(any(b < a for a, b in zip(sizes, sizes[1:])), True, "the store was rewritten")
     check(sizes[-1] < max(sizes), True, ("the store stays small", sizes[-1], max(sizes)))
     db.close()
@@ -481,12 +493,12 @@ def compaction(dsadb, root):
     db.integrity_check()
     # 0: only VACUUM rewrites it.
     db.execute("SET compact_ratio = 0")
-    sizes = [os.path.getsize(os.path.join(directory, "dsadb.pages"))]
+    sizes = [store_size(directory)]
     for _ in range(80):
         db.execute("BEGIN")
         db.executemany("UPDATE c SET v = v - 1 WHERE id = ?", [(i,) for i in range(1000)])
         db.execute("COMMIT")
-        sizes.append(os.path.getsize(os.path.join(directory, "dsadb.pages")))
+        sizes.append(store_size(directory))
     check(all(b >= a for a, b in zip(sizes, sizes[1:])), True, "no rewrite at 0")
     db.close()
 

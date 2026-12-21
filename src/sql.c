@@ -20090,7 +20090,8 @@ static void transaction_statement(parser_t *p)
         } else parse_fail(p, DB_SYNTAX, "expected a parameter name or ALL after RESET");
     } else if (take_keyword(p, "vacuum")) {
         /* VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [(options)] [table [(columns)], ...]:
-         * the database's own compaction; the options and tables change nothing. */
+         * the database's own compaction; the options and tables change nothing
+         * but INDEXED (a live index for paged readers) and BACKGROUND. */
         s->kind = ST_VACUUM;
         if (p->token == TK_LPAREN) {
             size_t depth;
@@ -20102,6 +20103,15 @@ static void transaction_statement(parser_t *p)
                     else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
                              p->token != TK_COMMA && p->token != TK_RPAREN)
                         parse_fail(p, DB_SYNTAX, "expected a boolean for INDEXED");
+                    continue;
+                }
+                /* BACKGROUND: the writer goes on while it runs (2). */
+                if (depth == 1 && take_keyword(p, "background")) {
+                    s->vacuum_indexed = 2;
+                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed = 0;
+                    else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
+                             p->token != TK_COMMA && p->token != TK_RPAREN)
+                        parse_fail(p, DB_SYNTAX, "expected a boolean for BACKGROUND");
                     continue;
                 }
                 if (p->token == TK_LPAREN) depth++;

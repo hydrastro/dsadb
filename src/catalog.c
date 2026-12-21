@@ -117,6 +117,9 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
     ds_vec_init(&t->rows, sizeof(db_row_slot_t), &db->context);
     t->index = index;
     t->holes = 0;
+    /* The new rows are numbered from 0, as the store numbers them. */
+    old->store_slots = t->store_slots;
+    t->store_slots = NULL;
     if (change->restart_identity) t->last_id = 0;
     if (change->restart_identity && t->identity) {
         t->identity->current = t->identity->start;
@@ -160,6 +163,7 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         t->index = old->index;
         t->last_id = old->last_id;
         t->holes = old->holes;
+        t->store_slots = old->store_slots;
         if (change->saved && t->identity) *t->identity = *change->saved;
     }
     db_free(db, old);

@@ -135,6 +135,58 @@ compact image. To reuse an existing compacted image without another
 rewrite, close all handles and run `dsadb --database DIR --rebuild-live-index`.
 See [indexed recovery](live-index.md) for fallback and publication rules.
 
+### Compact in the background
+
+The automatic compaction (`compact_ratio`) of a resident store does not
+stop the writer (`compaction_background`, on by default). The writer
+forks; the child holds a copy-on-write snapshot of the database as the
+fork left it and writes its image into the store's next generation of
+files (`dsadb.pages.N`, then `dsadb.wal.N` and `dsadb.instance.N`, as an
+[online compaction](paged-writer.md#online-compaction) makes them), syncs
+them, tells the writer through a pipe and exits. The writer goes on
+committing to the store it has.
+
+The image numbers each table's slots afresh: the rows live at the fork
+from 0, in slot order, then the slots made since, in order. Once the child
+is done, after each commit the writer copies a slice of the segments it
+committed since the fork into the new generation, after the image, their
+slots renumbered so: at most half the time since its last slice and
+5 ms, at least two segments. Caught up, at a moment between transactions,
+it adds a segment for the compaction's own serial, publishes the
+generation with one rename of `dsadb.generation`, and goes on in the new
+files; a thread of its own removes the old ones.
+
+The rows in memory keep their slots. Each table keeps the image's
+numbering instead: commits write their slots as the store numbers them, a
+two-phase commit's kept segment is mapped back before it is replayed, and
+the next background compaction maps the store's slots to the table's
+before its own. A `VACUUM` packs the slots and they are the store's again;
+once the tables hold more holes than live rows, the next compaction is
+such a `VACUUM`.
+
+`VACUUM (BACKGROUND)` starts one at once and returns. `VACUUM` gives a
+background compaction up and compacts as above, as do a schema change or a
+truncation while one runs, and a child that fails or dies: its files go and
+the store stays as committed. Closing the database waits for the child and
+finishes. A kill at any step leaves the store as committed, in the old
+generation or the new one; the next open removes the other's files.
+`compaction_stats` (Python; `db_compaction_stats` in C) counts those
+started, finished and given up, and times the start (the fork), the whole
+compaction and the switch.
+
+Only a resident store's writer compacts this way, and not while its changes
+are followed by replicas, an archive or replication slots (they read the
+segments as the store numbers them), nor with evicted rows (a buffer pool's
+file changes while the child reads it). Those compact as above. The child
+shares the database's memory with the writer: what the writer changes while
+the child runs, the kernel copies.
+
+On 1.5 million rows (a third deleted) with random single-row updates,
+`bench/background_compaction.py` here: an automatic compaction kept one
+update waiting 435 ms with `compaction_background` off. On, the writer took
+8 ms to fork and 1 ms to switch; the slowest update while it ran took 19 ms,
+and the copy carried 2,216 segments committed meanwhile.
+
 
 ## Stable identities
 

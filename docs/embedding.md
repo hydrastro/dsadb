@@ -262,7 +262,9 @@ temporary I/O failure returns DB_IO and releases the cursor's read guard.
 `db_execute` can restart the same prepared query after the cause is resolved.
 
 A live database with a long write history rewrites itself (see
-`compact_ratio` in [Settings](performance.md#settings-set-show-and-reset-of-what-the-engine-trades-off));
+`compact_ratio` in [Settings](performance.md#settings-set-show-and-reset-of-what-the-engine-trades-off)),
+in a forked child while the writer goes on
+([background compaction](live-storage.md#compact-in-the-background));
 `VACUUM` between transactions does it at once. It writes one compact
 catalog image through the DSA WAL, packs deleted slots and checkpoints
 the new image. See

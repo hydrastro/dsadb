@@ -162,6 +162,9 @@
 #ifndef DSADB_DEFAULT_PAGED_RUN_LIMIT
 #define DSADB_DEFAULT_PAGED_RUN_LIMIT 16
 #endif
+#ifndef DSADB_DEFAULT_COMPACTION_BACKGROUND
+#define DSADB_DEFAULT_COMPACTION_BACKGROUND 1
+#endif
 #ifndef DSADB_DEFAULT_PAGED_MERGE_PACE
 #define DSADB_DEFAULT_PAGED_MERGE_PACE 8
 #endif
@@ -586,7 +589,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "merge before)", NULL },
     { "paged_merge_pace", SETTING_INT, 0, 1024, DSADB_DEFAULT_PAGED_MERGE_PACE,
       "entries of a merge of runs in progress a paged writer writes after a commit per slot it changed (at "
-      "least 4096 a commit), so a merge spreads over commits; zero merges at once", NULL }
+      "least 4096 a commit), so a merge spreads over commits; zero merges at once", NULL },
+    { "compaction_background", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COMPACTION_BACKGROUND,
+      "an automatic compaction of a resident live store runs in a forked child while the writer goes on "
+      "committing; off: the writer waits for it, as VACUUM does", NULL }
 };
 
 static int spec_kind(int kind)

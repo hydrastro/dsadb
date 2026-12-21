@@ -14,10 +14,65 @@ typedef struct db_live_next {
     unsigned long generation;
     ds_page_store_t data;
     int data_fd, open;
+    /* The old generation's files go by another thread: freeing a large
+     * file's blocks can take longer than the switch should. */
+    int remove_later;
 } db_live_next_t;
 db_status_t db_live_next_begin(db_t *db, db_live_next_t *next);
 db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *instance);
 void db_live_next_discard(db_t *db, db_live_next_t *next);
+/* A background compaction's (background.c): the child makes the next
+ * generation's pages, without syncing the log it shares; the writer
+ * opens them as the child left them, to append the commits since. */
+db_status_t db_live_next_create(db_t *db, db_live_next_t *next);
+db_status_t db_live_next_attach(db_t *db, db_live_next_t *next, unsigned long generation);
+/* The live store's pages (its log over its data file), and their end:
+ * the last page and the bytes it uses. */
+ds_page_store_t *db_live_wal(db_t *db);
+db_status_t db_live_stream_end(db_t *db, unsigned long *page, unsigned long *offset);
+/* The slots of a table as a background compaction's image numbers them:
+ * the rows live at the fork from 0, in slot order, then the slots made
+ * since, in order. */
+typedef struct db_slot_map {
+    char name[64];
+    unsigned long slots, live;      /* At the fork: its slots, and the live ones. */
+    unsigned char *bits;            /* Bit i % 8 of byte i / 8: slot i was live. */
+    unsigned long *ranks;           /* Live slots before each stripe of 512. */
+} db_slot_map_t;
+/* The image's slot for a slot of the table; 0 for one that was a hole at
+ * the fork (the image has no row for it). select: the other way. */
+int db_slot_map_renumber(const db_slot_map_t *map, unsigned long slot, unsigned long *out);
+int db_slot_map_select(const db_slot_map_t *map, unsigned long slot, unsigned long *out);
+const db_slot_map_t *db_slot_map_find(const db_slot_map_t *maps, size_t count, const char *name);
+/* Where a segment's slots are, read from a stream or from bytes: their
+ * offsets in the segment, their tables, whether each is an insert's first
+ * (snapshot.c). */
+typedef struct db_segment_slot {
+    size_t offset;
+    db_table_t *table;
+    int first;
+} db_segment_slot_t;
+db_status_t db_segment_slots(db_t *db, const unsigned char *bytes, size_t size, ds_vec_t *slots);
+/* The image of a resident store as it is, its serial its last segment's:
+ * the commits after it follow it in the same files (snapshot.c). */
+db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store);
+/* The store's segments from a position on, their slots renumbered,
+ * appended to the next generation's pages after its image. */
+typedef struct db_translation db_translation_t;
+db_status_t db_translation_begin(db_t *db, ds_page_store_t *out, unsigned long page, unsigned long offset,
+                                 const db_slot_map_t *maps, size_t count, db_translation_t **result);
+/* A table's slot in the store now (its store_slots) to the image's. */
+int db_translation_slot(const db_slot_map_t *to, const db_table_t *table, unsigned long slot, int first,
+                        unsigned long *out);
+/* Segments until the store's end (*done) or a deadline (db_wall_seconds;
+ * zero for none), at least one. DB_DONE: a segment that cannot be
+ * renumbered, a schema change or a truncation. */
+db_status_t db_translation_step(db_translation_t *t, double deadline, int *done);
+/* The compaction's place in the history: a segment of the serial alone. */
+db_status_t db_translation_mark(db_translation_t *t, unsigned long serial);
+unsigned long db_translation_changes(const db_translation_t *t);
+unsigned long db_translation_segments(const db_translation_t *t);
+void db_translation_end(db_translation_t *t);
 int db_live_paged_writer(const db_t *db);
 void db_live_crash_point(db_t *db, int point);
 void db_live_run_crash_point(db_t *db, int point);

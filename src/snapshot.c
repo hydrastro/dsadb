@@ -5697,6 +5697,19 @@ static int folded(db_t *db, size_t at)
     return 0;
 }
 
+/* A slot as the live store numbers it: the table's own, or after a
+ * background compaction as its image numbered them (background.c). */
+static unsigned long store_slot(snapshot_stream_t *s, const db_table_t *table, unsigned long slot)
+{
+    unsigned long out;
+    if (!table->store_slots) return slot;
+    if (!db_slot_map_renumber(table->store_slots, slot, &out)) {
+        corrupt(s);
+        return slot;
+    }
+    return out;
+}
+
 static void write_changes(snapshot_stream_t *s)
 {
     db_t *db;
@@ -5737,7 +5750,7 @@ static void write_changes(snapshot_stream_t *s)
         } else if (entry->kind == ST_INSERT) {
             write_byte(s, 2);
             write_name(s, entry->name);
-            write_u32(s, entry->first);
+            write_u32(s, store_slot(s, table, entry->first));
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++)
                 write_row(s, table, *(db_value_t **)ds_vec_at(&entry->items, j));
@@ -5766,7 +5779,7 @@ static void write_changes(snapshot_stream_t *s)
             write_u32(s, entry->count);
             for (j = 0; j < entry->count && s->status == DB_OK; j++) {
                 edit = (db_edit_t *)ds_vec_at(&entry->items, j);
-                write_u32(s, edit->position);
+                write_u32(s, store_slot(s, table, edit->position));
                 if (entry->kind == ST_UPDATE) write_row(s, table, edit->after);
             }
         }
@@ -5815,8 +5828,9 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     ds_status_t rc;
     int staged;
     /* 2: an online compaction's image, in another generation's pages;
-     * the live log's last page and the stream are told nothing yet. */
-    staged = compact == 2;
+     * the live log's last page and the stream are told nothing yet. 3: a
+     * background compaction's, of the store as of its last segment. */
+    staged = compact >= 2;
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
     s.pages_seen = compact ? 0 : ds_page_store_count(wal);
@@ -5831,8 +5845,10 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
         s.graphs = 1;
         cursor = 0;
         /* The image is the history's next segment: its serial (tag 16)
-         * keeps the count of what came before. */
-        next = db->stream_serial + 1;
+         * keeps the count of what came before. A background compaction's
+         * stands for the segments it has: the commits since follow it,
+         * then the compaction's own marker (background.c). */
+        next = db->stream_serial + (compact == 3 ? 0UL : 1UL);
         write_u32(&s, persistent_tables(db) + 1);
         write_byte(&s, 16);
         write_u32(&s, (size_t)((next >> 16) >> 16));
@@ -5955,6 +5971,11 @@ db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index)
 db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index)
 {
     return write_segment(db, store, 2, index);
+}
+
+db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store)
+{
+    return write_segment(db, store, 3, NULL);
 }
 
 /* After an online compaction published the writer's committed state as a
@@ -6457,6 +6478,7 @@ void db_paged_runs_close(db_t *db)
 void db_paged_state_free(db_t *db)
 {
     release_runs(db);
+    if (db->paged) db_store_maps_free(db);
     db_free(db, db->paged);
     db->paged = NULL;
 }
@@ -6572,21 +6594,31 @@ static db_status_t adopt_runs(db_t *db, snapshot_stream_t *s)
     return s->status;
 }
 
-/* The committed stream's end: the last page and the bytes it uses. */
-static db_status_t stream_end(db_t *db, unsigned long *page, unsigned long *offset)
+/* A committed stream's end: the last page and the bytes it uses. */
+static db_status_t store_end(db_t *db, ds_page_store_t *store, unsigned long *page, unsigned long *offset)
 {
     unsigned char b[DB_PAGE_BYTES];
     unsigned long count;
     ds_status_t rc;
-    count = ds_page_store_count(db->writer->wal);
+    count = store ? ds_page_store_count(store) : 0;
     if (!count) return db_fail(db, DB_CORRUPT, 0, "missing indexed store");
-    rc = ds_page_store_read(db->writer->wal, count - 1, b);
+    rc = ds_page_store_read(store, count - 1, b);
     if (rc != DS_OK) return db_store_error(db, rc);
     if (memcmp(b, "DSDL", 4) || get32(b + 8) != count - 1 || get32(b + 12) > PAYLOAD_BYTES)
         return db_fail(db, DB_CORRUPT, 0, "invalid last live page");
     *page = count - 1;
     *offset = get32(b + 12);
     return DB_OK;
+}
+
+static db_status_t stream_end(db_t *db, unsigned long *page, unsigned long *offset)
+{
+    return store_end(db, db->writer->wal, page, offset);
+}
+
+db_status_t db_live_stream_end(db_t *db, unsigned long *page, unsigned long *offset)
+{
+    return store_end(db, db_live_wal(db), page, offset);
 }
 
 static void run_head(db_t *db, unsigned long id, db_run_head_t *head)
@@ -7258,6 +7290,306 @@ db_status_t db_delta_replay_bytes(db_t *db, const unsigned char *bytes, size_t s
     db_free(db, page);
     ds_page_store_close(&mem);
     return status;
+}
+
+/* ---- A background compaction's copy of the commits since its image ---- */
+
+struct db_translation {
+    db_t *db;
+    ds_page_store_t *out;
+    unsigned long page, offset;         /* The store's next segment. */
+    const db_slot_map_t *maps;
+    size_t count;
+    /* The next generation's last page while it has room for the next
+     * segment (as resume_tail goes on with the store's). */
+    unsigned char *buffer;
+    unsigned long pages, last;
+    size_t used;
+    int resumable;
+    ds_vec_t bytes, slots;              /* A segment as read; its slots. */
+    unsigned long segments, changes;
+    int stuck;                          /* A record that cannot be renumbered. */
+};
+
+static void segment_slot(snapshot_stream_t *in, ds_vec_t *slots, db_table_t *table, int first, int *stuck)
+{
+    db_segment_slot_t x;
+    x.offset = in->bytes_in ? in->bytes_at : ds_vec_size(in->read_tee);
+    x.table = table;
+    x.first = first;
+    if (ds_vec_push(slots, &x) != DS_OK) *stuck = -1;
+}
+
+/* One segment's records, read (from pages with read_tee keeping its bytes,
+ * or from bytes), with where its slots are: inserts' first slots, updates'
+ * and deletes' slots. *stuck for a record other than those, a sequence's
+ * state, a prepared commit's marker or logical replication's copy. */
+static unsigned long segment_records(snapshot_stream_t *in, ds_vec_t *slots, int *stuck)
+{
+    db_t *db;
+    unsigned long records, count, i, changes;
+    char name[64];
+    const char *key;
+    db_table_t **found;
+    db_column_t big;
+    int tag;
+    db = in->db;
+    changes = 0;
+    records = read_u32(in);
+    if (!records) corrupt(in);
+    while (records-- && in->status == DB_OK && !*stuck) {
+        tag = read_byte(in);
+        if (in->status != DB_OK) break;
+        if (tag == 2 || tag == 3 || tag == 4) {
+            read_name(in, name);
+            if (in->status != DB_OK) break;
+            key = name;
+            found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+            if (!found) { *stuck = 1; break; }
+            if (tag == 2) {
+                segment_slot(in, slots, *found, 1, stuck);
+                (void)read_u32(in);
+                count = read_u32(in);
+                for (i = 0; i < count && in->status == DB_OK; i++) skip_values(in, *found);
+            } else {
+                count = read_u32(in);
+                for (i = 0; i < count && in->status == DB_OK && !*stuck; i++) {
+                    segment_slot(in, slots, *found, 0, stuck);
+                    (void)read_u32(in);
+                    if (tag == 3) skip_values(in, *found);
+                }
+            }
+            changes += count;
+        } else if (tag == 12) {
+            /* A sequence's state: as it is. */
+            read_name(in, name);
+            (void)read_byte(in);
+            (void)read_byte(in);
+            (void)read_byte(in);
+            memset(&big, 0, sizeof(big));
+            big.type = DB_BIGINT;
+            big.not_null = 1;
+            for (i = 0; i < 5 && in->status == DB_OK; i++) skip_cell(in, &big);
+        } else if (tag == 17) {
+            (void)read_u32(in);
+            (void)read_u32(in);
+        } else if (tag == 18) {
+            count = read_u32(in);
+            if (in->status == DB_OK) read_bytes(in, NULL, (size_t)count);
+        } else *stuck = 1;
+    }
+    return changes;
+}
+
+db_status_t db_segment_slots(db_t *db, const unsigned char *bytes, size_t size, ds_vec_t *slots)
+{
+    snapshot_stream_t in;
+    int stuck;
+    memset(&in, 0, sizeof(in));
+    in.db = db; in.magic = "DSDL";
+    in.bytes_in = bytes;
+    in.bytes_size = size;
+    stuck = 0;
+    (void)segment_records(&in, slots, &stuck);
+    if (in.status == DB_OK && stuck < 0) return db_alloc_error(db);
+    if (in.status == DB_OK && (stuck || in.bytes_at != size)) corrupt(&in);
+    return in.status;
+}
+
+db_status_t db_translation_begin(db_t *db, ds_page_store_t *out, unsigned long page, unsigned long offset,
+                                 const db_slot_map_t *maps, size_t count, db_translation_t **result)
+{
+    db_translation_t *t;
+    unsigned long n, used, version;
+    ds_status_t rc;
+    *result = NULL;
+    t = (db_translation_t *)db_calloc(db, 1, sizeof(*t));
+    if (!t) return db_alloc_error(db);
+    t->buffer = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!t->buffer) {
+        db_free(db, t);
+        return db_alloc_error(db);
+    }
+    t->db = db; t->out = out; t->page = page; t->offset = offset; t->maps = maps; t->count = count;
+    ds_vec_init(&t->bytes, 1, &db->context);
+    ds_vec_init(&t->slots, sizeof(db_segment_slot_t), &db->context);
+    n = ds_page_store_count(out);
+    t->pages = n;
+    if (n) {
+        rc = ds_page_store_read(out, n - 1, t->buffer);
+        if (rc != DS_OK) {
+            db_translation_end(t);
+            return db_store_error(db, rc);
+        }
+        version = get32(t->buffer + 4);
+        used = get32(t->buffer + 12);
+        if (memcmp(t->buffer, "DSDL", 4) || get32(t->buffer + CRC_OFFSET) != db_crc32(0, t->buffer, CRC_OFFSET) ||
+            (version != 1 && version != 2) || get32(t->buffer + 8) != n - 1 || !used || used > PAYLOAD_BYTES) {
+            db_translation_end(t);
+            return db_fail(db, DB_CORRUPT, 0, "invalid last page of a background compaction's image");
+        }
+        if (used + 64 <= PAYLOAD_BYTES) {
+            t->resumable = 1;
+            t->last = n - 1;
+            t->used = (size_t)used;
+        }
+    }
+    *result = t;
+    return DB_OK;
+}
+
+void db_translation_end(db_translation_t *t)
+{
+    if (!t) return;
+    ds_vec_destroy(&t->bytes);
+    ds_vec_destroy(&t->slots);
+    db_free(t->db, t->buffer);
+    db_free(t->db, t);
+}
+
+unsigned long db_translation_changes(const db_translation_t *t)
+{
+    return t ? t->changes : 0;
+}
+
+unsigned long db_translation_segments(const db_translation_t *t)
+{
+    return t ? t->segments : 0;
+}
+
+/* Appending to the next generation: its last page again while it has
+ * room, as a live store's commits share theirs (format 2). */
+static void translation_writer(db_translation_t *t, snapshot_stream_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->db = t->db; w->magic = "DSDL"; w->append_store = t->out;
+    w->write_buffer = t->buffer;
+    w->pages_seen = t->pages;
+    if (t->resumable) {
+        w->page = t->buffer;
+        w->number = t->last;
+        w->position = t->used;
+        w->version = 2;
+    }
+}
+
+static db_status_t translation_written(db_translation_t *t, snapshot_stream_t *w)
+{
+    int partial;
+    unsigned long last;
+    size_t used;
+    partial = w->page != NULL;
+    last = w->number;
+    used = w->position;
+    if (w->status == DB_OK) finish_page(w, 1);
+    if (w->status != DB_OK) {
+        t->resumable = 0;
+        return w->status;
+    }
+    t->pages = w->pages_seen;
+    t->resumable = partial && used + 64 <= PAYLOAD_BYTES;
+    t->last = last;
+    t->used = used;
+    return DB_OK;
+}
+
+/* One segment: read with its bytes kept, its slots renumbered, then
+ * written as it was. A slot keeps its four bytes, so nothing moves. */
+static void translate_segment(db_translation_t *t, snapshot_stream_t *in, snapshot_stream_t *w)
+{
+    unsigned long slot, renumbered;
+    const db_slot_map_t *to;
+    size_t i;
+    ds_vec_clear(&t->bytes);
+    ds_vec_clear(&t->slots);
+    in->read_tee = &t->bytes;
+    t->changes += segment_records(in, &t->slots, &t->stuck);
+    in->read_tee = NULL;
+    if (in->status != DB_OK || t->stuck) return;
+    for (i = 0; i < ds_vec_size(&t->slots); i++) {
+        db_segment_slot_t *x;
+        unsigned char *p;
+        x = (db_segment_slot_t *)ds_vec_at(&t->slots, i);
+        p = (unsigned char *)ds_vec_data(&t->bytes) + x->offset;
+        slot = get32(p);
+        to = db_slot_map_find(t->maps, t->count, x->table->name);
+        if (!to || !db_translation_slot(to, x->table, slot, x->first, &renumbered)) {
+            t->stuck = 1;
+            return;
+        }
+        put32(p, renumbered);
+    }
+    write_bytes(w, ds_vec_data(&t->bytes), ds_vec_size(&t->bytes));
+    /* The next segment may begin inside this page. */
+    if (w->page) w->version = 2;
+    t->segments++;
+}
+
+db_status_t db_translation_step(db_translation_t *t, double deadline, int *done)
+{
+    snapshot_stream_t in, w;
+    ds_page_store_t *store;
+    unsigned long first;
+    ds_status_t rc;
+    db_status_t status;
+    db_t *db;
+    db = t->db;
+    *done = 0;
+    store = db_live_wal(db);
+    if (!store || t->page >= ds_page_store_count(store))
+        return db_fail(db, DB_CORRUPT, 0, "a background compaction lost its place in the store");
+    memset(&in, 0, sizeof(in));
+    in.db = db; in.magic = "DSDL";
+    rc = ds_pager_init(&in.pager, store, 2, NULL, &db->context);
+    if (rc != DS_OK) return db_store_error(db, rc);
+    in.pages_seen = t->page;
+    read_page(&in);
+    if (in.status == DB_OK && t->offset > in.used) corrupt(&in);
+    if (in.status == DB_OK) in.position = (size_t)t->offset;
+    translation_writer(t, &w);
+    first = t->segments;
+    while (in.status == DB_OK && w.status == DB_OK && !t->stuck) {
+        if (in.position == in.used) {
+            /* This page is done: the next segment begins on the next one,
+             * or later on this one when a commit goes on with it. */
+            if (in.pages_seen >= ds_pager_page_count(&in.pager)) {
+                *done = 1;
+                break;
+            }
+            finish_page(&in, 0);
+            in.position = in.used = 0;
+        }
+        if (deadline > 0 && t->segments != first && db_wall_seconds() >= deadline) break;
+        translate_segment(t, &in, &w);
+        if (in.status != DB_OK || t->stuck) break;
+        t->page = in.number;
+        t->offset = (unsigned long)in.position;
+    }
+    status = in.status != DB_OK ? in.status : w.status;
+    finish_page(&in, 0);
+    ds_pager_discard(&in.pager);
+    if (status == DB_OK) status = translation_written(t, &w);
+    if (status == DB_OK && t->stuck < 0) status = db_alloc_error(db);
+    if (status == DB_OK && t->stuck) status = DB_DONE;
+    /* A failed step leaves the last page as it was on disk: no more. */
+    if (status != DB_OK) {
+        t->resumable = 0;
+        if (!t->stuck) t->stuck = 1;
+    }
+    return status;
+}
+
+db_status_t db_translation_mark(db_translation_t *t, unsigned long serial)
+{
+    snapshot_stream_t w;
+    if (t->stuck) return db_fail(t->db, DB_STATE, 0, "a background compaction's copy failed");
+    translation_writer(t, &w);
+    write_u32(&w, 1);
+    write_byte(&w, 16);
+    write_u32(&w, (size_t)((serial >> 16) >> 16));
+    write_u32(&w, (size_t)(serial & 0xFFFFFFFFUL));
+    if (w.page) w.version = 2;
+    return translation_written(t, &w);
 }
 
 #include "paged_writer.inc"

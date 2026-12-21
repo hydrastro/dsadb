@@ -2425,6 +2425,17 @@ static PyObject *Connection_get_live_view_stats(Connection *c, void *closure)
         "compactions", v.compactions, "compaction_ms", v.compaction_ms);
 }
 
+static PyObject *Connection_get_compaction_stats(Connection *c, void *closure)
+{
+    db_compaction_stats_t v;
+    (void)closure;
+    if (check_open(c) < 0) return NULL;
+    if (!db_compaction_stats(c->db, &v)) Py_RETURN_NONE;
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:i,s:d,s:d,s:d,s:s}", "started", v.started, "finished", v.finished,
+        "abandoned", v.abandoned, "segments", v.segments, "running", v.running, "start_ms", v.start_ms,
+        "last_ms", v.last_ms, "stall_ms", v.stall_ms, "abandoned_why", v.abandoned_why);
+}
+
 static PyObject *Connection_get_paged_spill_stats(Connection *c, void *closure)
 {
     db_paged_spill_stats_t stats;
@@ -2662,6 +2673,8 @@ static PyObject *Connection_get_search_stats(Connection *c, void *closure)
 
 static PyGetSetDef Connection_getset[] = {
     {"live_view_stats", (getter)Connection_get_live_view_stats, NULL, "Paged view serial and WAL counters or None.", NULL},
+    {"compaction_stats", (getter)Connection_get_compaction_stats, NULL,
+     "Background compactions started, finished and given up, or None without a live store.", NULL},
     {"memory_stats", (getter)Connection_get_memory_stats, NULL, "Tracked memory used, peak and limit.", NULL},
     {"encrypted", (getter)Connection_get_encrypted, NULL, "Whether the live store is encrypted.", NULL},
     {"identity", (getter)Connection_get_identity, NULL, "The history the database's changes belong to.", NULL},

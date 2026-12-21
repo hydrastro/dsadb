@@ -11,6 +11,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -114,6 +116,11 @@ unsigned long db_live_generation(const db_t *db)
 int db_live_paged_writer(const db_t *db)
 {
     return db && db->live && db->live->mode == LIVE_WRITER;
+}
+
+int db_live_resident(const db_t *db)
+{
+    return db && db->live && db->live->mode == LIVE_RESIDENT;
 }
 
 /* dsadb.generation's number: 1 with *out, 0 with *out zero when there is
@@ -296,6 +303,46 @@ static void remove_generation(int dir, unsigned long generation)
     if (removed) (void)sync_fd(dir);
 }
 
+/* A generation's files removed by a thread of their own, with a directory
+ * descriptor of its own: the writer goes on. Without a thread, here. */
+typedef struct removal {
+    int dir;
+    unsigned long generation;
+} removal_t;
+
+static void *remove_detached(void *arg)
+{
+    removal_t *r;
+    r = (removal_t *)arg;
+    remove_generation(r->dir, r->generation);
+    (void)close(r->dir);
+    free(r);
+    return NULL;
+}
+
+static void remove_generation_later(int dir, unsigned long generation)
+{
+    pthread_attr_t attr;
+    pthread_t thread;
+    removal_t *r;
+    int started;
+    r = (removal_t *)malloc(sizeof(*r));
+    if (r) r->dir = dup(dir);
+    if (!r || r->dir < 0) {
+        free(r);
+        remove_generation(dir, generation);
+        return;
+    }
+    r->generation = generation;
+    started = 0;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0)
+            started = pthread_create(&thread, &attr, remove_detached, r) == 0;
+        (void)pthread_attr_destroy(&attr);
+    }
+    if (!started) (void)remove_detached(r);
+}
+
 /* Every other generation's files: what an online compaction left when it
  * stopped short (newer) or after it published (older). Only a writer or
  * an exclusive open sweeps; no one else makes or removes generations. */
@@ -373,6 +420,9 @@ int db_live_close(db_t *db)
     live = db->live;
     if (live == NULL) return 0;
     failed = log_flush(db) != DS_OK;
+    /* A background compaction not finished by now goes (db_close finished
+     * the one it could). */
+    db_background_abandon(db, "the database closed");
     db_retention_close(db, 0);
     db_received_close(db, 0);
     db_paged_close(db);
@@ -900,7 +950,7 @@ int db_compaction_due(db_t *db)
     /* A replica compacts when its primary does (stream.c), never alone;
      * a paged writer online (readers keep the files they have). */
     if (!db || !db->live || (db->read_store && !(db->writer && db_live_paged_writer(db))) || db->uncertain ||
-        db->standby || db->logged_changes < db->compact_check) return 0;
+        db->standby || db->logged_changes < db->compact_check || db_background_running(db)) return 0;
     ratio = db_setting_global(db, DB_SETTING_COMPACT_RATIO);
     live = 0;
     cursor = 0;
@@ -925,6 +975,10 @@ db_status_t db_compact(db_t *db)
     if (!db) return DB_ERROR;
     if (db->parked) return db_fail(db, DB_BUSY, 0, "transactions of other sessions are open");
     if (db_prepared_count(db)) return db_fail(db, DB_BUSY, 0, "prepared transactions are open");
+    /* In the background when it can: the writer goes on (background.c). */
+    if (db_background_running(db)) return DB_OK;
+    if (db_background_allowed(db) && db_background_start(db) == DB_OK) return DB_OK;
+    db_clear_error(db);
     db->compacting = 1;
     status = db_vacuum(db);
     db->compacting = 0;
@@ -936,9 +990,16 @@ db_status_t db_compact(db_t *db)
 void db_maybe_compact(db_t *db)
 {
     db_error_t saved;
-    if (!db->live || db->transaction || db->parked || db->readers || db_prepared_count(db) ||
-        !db_compaction_due(db))
+    /* Not within a compaction's own statements (expired rows' DELETEs). */
+    if (!db->live || db->transaction || db->compacting) return;
+    /* A background compaction goes on a slice after each commit. */
+    if (db_background_running(db)) {
+        saved = db->error;
+        db_background_poll(db, 0);
+        db->error = saved;
         return;
+    }
+    if (db->parked || db->readers || db_prepared_count(db) || !db_compaction_due(db)) return;
     saved = db->error;
     (void)db_compact(db);
     db->error = saved;
@@ -975,6 +1036,8 @@ db_status_t db_vacuum(db_t *db)
     if (db == NULL) return DB_ERROR;
     db_clear_error(db);
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    /* An explicit compaction is the whole one: a background one gives way. */
+    if (db_background_running(db) && !db->compacting) db_background_abandon(db, "VACUUM ran");
     /* A paged writer compacts online: readers keep the files they have. */
     if (db->writer && db_live_paged_writer(db)) return db_live_compact_online(db);
     if (db->read_store) return db_fail(db, DB_STATE, 0, "paged database is read-only");
@@ -999,6 +1062,8 @@ db_status_t db_vacuum(db_t *db)
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
         pack_slots(db, *(db_table_t **)value);
+    /* Packed, the slots are the store's own again. */
+    db_store_maps_drop(db);
     db->logged_changes = 0;
     db_stat_vacuumed(db, db->compacting || db->applying);
     if (db->live == NULL) return DB_OK;
@@ -1829,12 +1894,11 @@ void db_live_crash_point(db_t *db, int point)
     if (at && atoi(at) == point) _exit(86);
 }
 
+static db_status_t next_files(db_t *db, db_live_next_t *next);
+
 db_status_t db_live_next_begin(db_t *db, db_live_next_t *next)
 {
     struct db_live *live;
-    char name[DB_LIVE_NAME_BYTES];
-    db_status_t status;
-    int fd;
     memset(next, 0, sizeof(*next));
     next->data_fd = -1;
     live = db->live;
@@ -1847,6 +1911,71 @@ db_status_t db_live_next_begin(db_t *db, db_live_next_t *next)
         db->uncertain = 1;
         return db_check_usable(db);
     }
+    return next_files(db, next);
+}
+
+/* In a background compaction's child: the writer synced its log before
+ * the fork, and only the writer writes it. */
+db_status_t db_live_next_create(db_t *db, db_live_next_t *next)
+{
+    struct db_live *live;
+    memset(next, 0, sizeof(*next));
+    next->data_fd = -1;
+    live = db->live;
+    if (!live || (live->mode != LIVE_WRITER && live->mode != LIVE_RESIDENT))
+        return db_fail(db, DB_STATE, 0, "a background compaction needs a live store's writer");
+    if (live->generation >= GENERATION_MAX) return db_fail(db, DB_LIMIT, 0, "the store's generations are exhausted");
+    return next_files(db, next);
+}
+
+/* The data file of a generation not yet published, as the child that made
+ * it left it: synced, to append to. */
+db_status_t db_live_next_attach(db_t *db, db_live_next_t *next, unsigned long generation)
+{
+    struct db_live *live;
+    char name[DB_LIVE_NAME_BYTES];
+    db_status_t status;
+    int fd;
+    memset(next, 0, sizeof(*next));
+    next->data_fd = -1;
+    live = db->live;
+    if (!live || !generation) return db_fail(db, DB_STATE, 0, "no next generation to open");
+    db_live_generation_name(DATA_NAME, generation, name);
+    do { fd = openat(live->directory, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot open the next generation's pages");
+    next->data_fd = fd;
+    if (!live->packed) status = attach(db, &next->data, &fd, DB_MEMBER_DATA);
+    else {
+        ds_page_store_t inner;
+        status = attach_blocks(db, &inner, &fd, DB_MEMBER_DATA, DB_PACK_BLOCK);
+        if (status == DB_OK) {
+            status = db_pack_open(db, &next->data, &inner, 0, 0);
+            if (status != DB_OK) ds_page_store_close(&inner);
+        }
+    }
+    if (fd >= 0) (void)close(fd);
+    if (status != DB_OK) {
+        next->data_fd = -1;
+        return status;
+    }
+    next->generation = generation;
+    next->open = 1;
+    return DB_OK;
+}
+
+ds_page_store_t *db_live_wal(db_t *db)
+{
+    return db && db->live && db->live->wal.ops ? &db->live->wal : NULL;
+}
+
+static db_status_t next_files(db_t *db, db_live_next_t *next)
+{
+    struct db_live *live;
+    char name[DB_LIVE_NAME_BYTES];
+    db_status_t status;
+    int fd;
+    live = db->live;
     next->generation = live->generation + 1;
     remove_generation(live->directory, next->generation);
     db_live_generation_name(DATA_NAME, next->generation, name);
@@ -1941,7 +2070,8 @@ db_status_t db_live_next_publish(db_t *db, db_live_next_t *next, const char *ins
         db->uncertain = 1;
         return db_fail(db, DB_IO_UNCERTAIN, 0, "the store's next generation may be published: reopen the database");
     }
-    remove_generation(live->directory, old);
+    if (next->remove_later) remove_generation_later(live->directory, old);
+    else remove_generation(live->directory, old);
     db_live_crash_point(db, 4);
     return DB_OK;
 }

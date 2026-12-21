@@ -294,6 +294,9 @@ db_status_t db_close(db_t *db)
     db_ivm_free(db);
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     if (db->vector_indexes) return db_fail(db, DB_BUSY, 0, "free vector projections before closing");
+    /* A background compaction finishes first: its copy of the commits
+     * reads them with the tables' columns (background.c). */
+    db_background_close(db);
     if (db->writer) db_paged_undo(db, 0);
     db_undo_to(db, 0);
     db_prepared_release(db);

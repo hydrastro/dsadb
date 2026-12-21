@@ -256,6 +256,14 @@ privileges and policies and ranks exactly.
   million updates: 121 ms instead of 7 s). Left: runs flushed by a
   background thread rather than at the commit, and resident tables
   larger than memory taking them too.
+- **Background compaction (W06).** A resident store's automatic
+  compaction [runs in a forked child](live-storage.md#compact-in-the-background)
+  while the writer goes on committing; the writer then copies the commits
+  made meanwhile, renumbered as the image numbers slots, and switches to
+  the new files: on 1.5 million rows the update it kept waiting 435 ms now
+  waits 8 ms at the fork and 1 ms at the switch. Left: the server, whose
+  replicas, archives and engine copies would follow the renumbering
+  through records of their own, and paged writers.
 - **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
   take inserts only. Let them take updates and deletes too, the versions
   they replace kept as history and every change hashed in commit order,
