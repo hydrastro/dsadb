@@ -9,7 +9,10 @@ full read's answer; the operator class survives dumps and snapshots, and
 snapshots and compactions keep the graph itself (hnsw_keep_graphs), rows
 written since its last search included, answering as before; and graphs
 whose nodes keep their vectors in eight bits (hnsw_quantization = int8)
-answer the same way, through changes and a snapshot."""
+answer the same way, through changes and a snapshot. Under a filter the
+statistics price the graph against reading the rows: a filter that keeps
+1% reads them (exactly), one that keeps 95% takes the graph over an
+index on its column, and the answers are the model's."""
 import importlib.util
 import math
 import os
@@ -478,4 +481,35 @@ quantized()
 ivfflat()
 budget()
 settings()
+
+
+def filtered():
+    """The graph under a filter, by the statistics' share of the rows."""
+    rng = random.Random(11)
+    db = dsadb.connect(memory_limit=1 << 28)
+    db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, c100 INTEGER, c20 INTEGER, v VECTOR(%d))" % D)
+    rows = [(i, i % 100, i % 20, vec(rng)) for i in range(4000)]
+    db.executemany("INSERT INTO f VALUES (?, ?, ?, ?)", rows)
+    db.execute("CREATE INDEX f_v ON f USING hnsw (v vector_l2_ops)")
+    db.execute("ANALYZE f")
+    q = vec(rng)
+    wide = ",".join(str(i) for i in range(19))
+    for where, graph, keep in (("", True, lambda r: True), ("WHERE c100 = 7", False, lambda r: r[1] == 7),
+                               ("WHERE c20 IN (%s)" % wide, True, lambda r: r[2] < 19)):
+        sql = "SELECT id FROM f %s ORDER BY v <-> ? LIMIT 10" % where
+        shown = db.execute("EXPLAIN " + sql, (q,))[0][0]
+        check("HNSW CANDIDATES" in shown, graph, ("the graph under", where, shown))
+        if not graph:
+            want = [i for _, i in sorted((l2(r[3], q), r[0]) for r in rows if keep(r))[:10]]
+            check([r[0] for r in db.execute(sql, (q,))], want, ("the rows read exactly", where))
+    db.execute("CREATE INDEX f_c20 ON f (c20)")
+    db.execute("CREATE INDEX f_c100 ON f (c100)")
+    db.execute("ANALYZE f")
+    for where, graph in (("WHERE c100 = 7", False), ("WHERE c20 IN (%s)" % wide, True)):
+        shown = db.execute("EXPLAIN SELECT id FROM f %s ORDER BY v <-> ? LIMIT 10 -- indexed" % where, (q,))[0][0]
+        check("HNSW CANDIDATES" in shown, graph, ("the graph over the filter's index", where, shown))
+    db.close()
+
+
+filtered()
 print("HNSW indexes: %d checks passed" % checks)

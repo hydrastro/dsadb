@@ -3327,7 +3327,14 @@ ranked by its exact distance, so the rows returned are real ones, in
 their true order. With a `WHERE`, the search widens, doubling, until
 enough proposed rows meet it; when that would weigh a quarter of the
 graph, the statement ranks every row instead, so a filtered query never
-returns fewer rows than it should. It ranks every row, too, when rows the
+returns fewer rows than it should. With the table's statistics (ANALYZE)
+a filter's share of the rows decides first: the graph examines some 16
+neighbours of each of `max(hnsw_ef_search, LIMIT / share)` candidates,
+a scan reads every row and weighs the share, an index on the filter's
+columns (an equality or an `IN` list) reads and weighs the share alone,
+priced with `cost_row` and `cost_probe` (a distance as 16 rows), and the
+cheapest runs. A filter that keeps 1% of the rows is then read exactly,
+one that keeps 95% takes the graph even over its own index. It ranks every row, too, when rows the
 graph does not hold could come first: NULL vectors under `NULLS FIRST`
 (the ascending default here; write `NULLS LAST` to let the graph answer),
 or vectors it cannot hold (another dimension, a zero vector under the

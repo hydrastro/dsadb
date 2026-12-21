@@ -2868,25 +2868,94 @@ static int distance_order(const db_stmt_t *s)
     return db_leaf_distance(p);
 }
 
+/* The share of the rows a WHERE keeps, by the table's statistics: its
+ * conjuncts' product, each an equality or an IN list of values on a
+ * column (its share of the distinct values, NULLs left out); -1 when a
+ * conjunct is of another form or a column has no statistics. */
+static double where_share(const db_stmt_t *s, const db_expr_t *e)
+{
+    const db_table_stats_t *stats;
+    const db_column_stats_t *c;
+    const db_expr_t *column, *value, *item;
+    double a, b, n;
+    if (!e) return 1.0;
+    if (e->op == OP_AND) {
+        a = where_share(s, e->left);
+        b = a < 0 ? -1 : where_share(s, e->right);
+        return a < 0 || b < 0 ? -1 : a * b;
+    }
+    stats = s->table->stats;
+    if (!stats || !stats->columns || (e->op != OP_EQ && e->op != OP_IN)) return -1;
+    column = e->left;
+    value = e->right;
+    if (e->op == OP_EQ && column && column->op != OP_COLUMN) { column = e->right; value = e->left; }
+    if (!column || column->op != OP_COLUMN || column->index >= s->left_width ||
+        column->index >= ds_vec_size((ds_vec_t *)&s->table->columns) || !value)
+        return -1;
+    if (e->op == OP_EQ) {
+        if (!is_bound_value(value)) return -1;
+        n = 1;
+    } else {
+        for (n = 0, item = value; item; item = item->next) n++;
+    }
+    c = &stats->columns[column->index];
+    if (c->distinct <= 0) return -1;
+    a = n * (1.0 - c->null_frac) / (c->distinct < 1.0 ? 1.0 : c->distinct);
+    return a > 1.0 ? 1.0 : a;
+}
+
+/* A top-k by vector distance under a filter, by the prices (cost_row and
+ * cost_probe; a distance as 16 rows, a vector of a few dozen values): the
+ * graph examines some 16 neighbours of each of max(ef, k / share)
+ * candidates to find k the filter keeps; a scan reads every row and
+ * weighs the share it keeps; an index on the filter's columns probes them
+ * and weighs those. 1: the graph; 0: not it. With no share from the
+ * statistics, the graph, as without a filter. */
+static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *probe)
+{
+    double share, rows, k, ef, distance, graph, other;
+    if (!s->where) return 1;
+    share = where_share(s, s->where);
+    if (share < 0) return 1;
+    rows = (double)ds_vec_size((ds_vec_t *)&s->table->rows) - (double)s->table->holes;
+    if (rows <= 0) return 0;
+    if (share <= 0) share = 1.0 / rows;
+    k = s->limit_parameter || s->limit == DB_NONE || !s->limit ? 10.0 : (double)s->limit;
+    ef = (double)s->db->settings[DB_SETTING_HNSW_EF_SEARCH];
+    distance = 16.0 * db_cost_row(s->db);
+    graph = (ef > k / share ? ef : k / share) * 16.0 * distance;
+    if (probe) other = db_cost_probe(s->db) + share * rows * (db_cost_row(s->db) + distance);
+    else other = rows * db_cost_row(s->db) + share * rows * distance;
+    return graph < other;
+}
+
 /* ORDER BY a vector distance between a column and a fixed vector, with a
  * LIMIT, over a table read whole by a statement that reads one table: an
  * HNSW index on the column by the same distance proposes the rows the
  * top-N weighs (db.c's vector_access), when vector_index_scans is on as
- * the statement runs. 1 + the index's place, or 0. */
-static int plan_vector_index(const db_stmt_t *s)
+ * the statement runs, and when a filter's share of the rows, by the
+ * statistics, prices the graph below a scan or the filter's index
+ * (vector_graph_cheaper), which it then takes over from. 1 + the index's
+ * place, or 0. */
+static int plan_vector_index(db_stmt_t *s)
 {
     const db_order_t *key;
     const db_expr_t *e, *a, *b, *column, *other;
-    const db_index_t *ix;
+    const db_index_t *ix, *filter;
     size_t i;
-    int metric;
+    int metric, points;
+    /* An index read for the filter's values (an equality or an IN list),
+     * which the graph can take over from. */
+    points = s->range_index && !s->range_like && !s->range_text &&
+             (s->range_in || (s->range_lower && s->range_lower == s->range_upper));
     if (!s->distance_order || s->kind != ST_SELECT || !s->table || s->table->disk || s->info ||
         ds_vec_size(&s->joins) || s->left_derived || s->compound || s->grouped || s->windowed || s->distinct ||
         (s->limit == DB_NONE && !s->limit_parameter) || s->percent || s->with_ties || s->series ||
         s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id ||
-        s->upper_id || s->auto_value || s->unique_probe || s->index_probe || s->spatial_index ||
-        s->period_index || s->range_index || s->order_index || s->filter_text || s->bitmap_count ||
+        s->upper_id || s->auto_value || s->unique_probe || s->spatial_index ||
+        s->period_index || (s->range_index && !points) || s->order_index || s->filter_text || s->bitmap_count ||
         s->uses_sample || s->sample_filter || ds_vec_size(&s->outer_refs)) return 0;
+    filter = s->index_probe ? s->index_probe : points ? s->range_index : NULL;
     key = (const db_order_t *)DB_VDATA(&s->order);
     if (key->descending) return 0;
     e = key->expr;
@@ -2914,6 +2983,13 @@ static int plan_vector_index(const db_stmt_t *s)
         if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1 ||
             ix->columns[0] != column->index ||
             (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
+        if (!vector_graph_cheaper(s, filter)) return 0;
+        /* The graph proposes the rows; the filter's index is not read. */
+        s->index_probe = NULL;
+        s->index_keys = NULL;
+        s->range_index = NULL;
+        s->range_in = s->range_lower = s->range_upper = NULL;
+        s->range_index_decides = 0;
         return (int)i + 1;
     }
     return 0;
@@ -2941,6 +3017,10 @@ static db_status_t describe_plan(db_stmt_t *s)
     db_join_t *join;
     size_t i, n;
     int adaptive_top_n, keyed;
+    /* First: the graph may take over from the filter's index, which the
+     * access then does not name. */
+    s->distance_order = distance_order(s);
+    s->vector_index = plan_vector_index(s);
     access = s->compound ? "SET QUERY" : s->values_query ? "VALUES" : s->insert_source ? "INSERT SELECT" : s->kind == ST_INSERT ? "INSERT VALUES" :
              s->info ? "SCAN INFORMATION_SCHEMA" : s->table && s->table->disk ? "PAGE SCAN" : s->series ? "GENERATE SERIES" : s->lookup_row_id ? "SEARCH USING ROW ID" :
              s->probe_list ? "PRIMARY KEY MULTI-PROBE" : s->lookup ? "SEARCH USING INTEGER PRIMARY KEY" :
@@ -3071,8 +3151,6 @@ static db_status_t describe_plan(db_stmt_t *s)
            (adaptive_top_n ? (s->key_order_plan ? " | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)" :
                               s->index_order_plan ? " | SORT (ADAPTIVE TOP-N IN INDEX ORDER)" :
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
-    s->distance_order = distance_order(s);
-    s->vector_index = plan_vector_index(s);
     vector_name = s->vector_index ?
         (*(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1))->name : NULL;
     n = (s->spatial_radius ? strlen(" (RADIUS)") : 0) +
