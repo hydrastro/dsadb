@@ -372,6 +372,101 @@ int db_session_holds(db_t *db, const char *name)
     return has_id(&ids, name);
 }
 
+static const char *owner_of(db_t *db, const char *key);
+static int holds(db_t *db, const struct db_auth_cache *c, const ids_t *ids, const char *object,
+                 const char *column, int privilege, int grantable);
+
+/* One privilege of a list (PostgreSQL's has_*_privilege, pg_has_role):
+ * its name upper-cased into word, WITH GRANT (or ADMIN) OPTION noted; the
+ * text after it. NULL at the end. */
+static const char *privilege_word(const char *p, char word[24], int *option)
+{
+    size_t n;
+    while (*p == ' ' || *p == ',') p++;
+    if (!*p) return NULL;
+    for (n = 0; *p && *p != ' ' && *p != ','; p++)
+        if (n + 1 < 24) word[n++] = (char)(*p >= 'a' && *p <= 'z' ? *p - 32 : *p);
+    word[n] = '\0';
+    *option = 0;
+    while (*p == ' ') p++;
+    if ((p[0] | 32) == 'w' && (p[1] | 32) == 'i' && (p[2] | 32) == 't' && (p[3] | 32) == 'h' && p[4] == ' ') {
+        *option = 1;
+        for (p += 5; *p && *p != ','; p++) continue;
+    }
+    return p;
+}
+
+int db_auth_user_holds(db_t *db, const char *user, const char *object, int schema, const char *privileges)
+{
+    static const struct { const char *name; int privilege; } names[] = {
+        {"SELECT", PRIV_SELECT}, {"INSERT", PRIV_INSERT}, {"UPDATE", PRIV_UPDATE}, {"DELETE", PRIV_DELETE},
+        {"REFERENCES", PRIV_REFERENCES}, {"TRIGGER", PRIV_TRIGGER}, {"USAGE", PRIV_USAGE},
+        {"EXECUTE", PRIV_EXECUTE}, {"TRUNCATE", 0}, {"MAINTAIN", 0}, {"CREATE", 0}
+    };
+    struct db_auth_cache *c;
+    const char *p;
+    char word[24];
+    ids_t ids;
+    size_t i;
+    int option, any;
+    if (load(db, &c) != DB_OK) return -1;
+    applicable_ids(c, user ? user : db_current_user(db), &ids);
+    any = 0;
+    for (p = privilege_word(privileges, word, &option); p; p = privilege_word(p, word, &option)) {
+        for (i = 0; i < sizeof(names) / sizeof(names[0]) && strcmp(names[i].name, word); i++) continue;
+        if (i == sizeof(names) / sizeof(names[0])) return -1;
+        /* The owner's alone: TRUNCATE, MAINTAIN, a schema's CREATE. A
+         * schema's USAGE: its owner's, a grant's, and public's for all. */
+        if (!names[i].privilege) any |= has_id(&ids, OWNER) || has_id(&ids, owner_of(db, object));
+        else if (schema && !strcmp(object, "public.") && !option) any |= names[i].privilege == PRIV_USAGE;
+        /* A table's own privilege: a column's grant is not one (PostgreSQL's
+         * has_table_privilege; has_column_privilege asks for those). */
+        else any |= holds(db, c, &ids, object, schema ? NULL : "", names[i].privilege, option);
+    }
+    return any;
+}
+
+int db_auth_user_role(db_t *db, const char *user, const char *role, const char *privileges)
+{
+    struct db_auth_cache *c;
+    const char *p, *who;
+    char word[24];
+    ids_t ids;
+    size_t j;
+    int option, any;
+    if (load(db, &c) != DB_OK) return -1;
+    who = user ? user : db_current_user(db);
+    applicable_ids(c, who, &ids);
+    any = 0;
+    for (p = privilege_word(privileges, word, &option); p; p = privilege_word(p, word, &option)) {
+        if (strcmp(word, "MEMBER") && strcmp(word, "USAGE") && strcmp(word, "SET")) return -1;
+        /* The database's owner is a member of every role, as a superuser. */
+        if (has_id(&ids, OWNER)) { any = 1; continue; }
+        if (!option) { any |= has_id(&ids, role); continue; }
+        for (j = 0; j < ds_vec_size(&c->members); j++) {
+            const auth_member_t *m;
+            m = (const auth_member_t *)ds_vec_at(&c->members, j);
+            if (m->admin && !strcmp(m->role, role) && has_id(&ids, m->grantee)) any = 1;
+        }
+    }
+    return any;
+}
+
+/* A role's name by its oid (db_pg_role_oid), or NULL. */
+const char *db_auth_role_by_oid(db_t *db, long oid)
+{
+    struct db_auth_cache *c;
+    size_t i;
+    if (oid == db_pg_role_oid(OWNER)) return OWNER;
+    if (load(db, &c) != DB_OK) return NULL;
+    for (i = 0; i < ds_vec_size(&c->roles); i++) {
+        const auth_role_t *r;
+        r = (const auth_role_t *)ds_vec_at(&c->roles, i);
+        if (db_pg_role_oid(r->name) == oid) return r->name;
+    }
+    return NULL;
+}
+
 /* The owner of the schema of key: the database owner for public and for
  * MODULE's temporary tables. */
 static const char *owner_of(db_t *db, const char *key)

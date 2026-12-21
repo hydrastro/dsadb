@@ -482,6 +482,23 @@ def workload(rng, rounds, folder):
         run = Run(rng, db)
         for _ in range(rng.randrange(80, 240)):
             run.step()
+        # PostgreSQL's has_table_privilege, as the model holds them: a
+        # table's own privileges (not its columns'), with grant option too.
+        for user in USERS:
+            ids = run.model.applicable(user)
+            for obj in ("t1", "t2", "v1", "s.x"):
+                for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                    for grantable in (False, True):
+                        wanted = run.model.holds(ids, obj, "", privilege, grantable)
+                        text = privilege + (" WITH GRANT OPTION" if grantable else "")
+                        got = db.execute("SELECT has_table_privilege(?, ?, ?)", (user, obj, text))[0][0]
+                        assert got == wanted, (user, obj, text, got, wanted)
+                        run.probes += 1
+            for role in ROLES:
+                if role in run.model.roles:
+                    got = db.execute("SELECT pg_has_role(?, ?, 'MEMBER')", (user, role))[0][0]
+                    assert got == (role in ids), (user, role, got)
+                    run.probes += 1
         totals[0] += run.statements
         totals[1] += run.probes
         totals[2] += run.denied

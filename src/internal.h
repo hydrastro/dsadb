@@ -611,7 +611,8 @@ enum {
     PGF_SWITCH_WAL, PGF_PROMOTE, PGF_WAL_LSN_DIFF, PGF_REPLAY_PAUSE, PGF_REPLAY_RESUME, PGF_REPLAY_PAUSED,
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
-    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX
+    PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
+    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -1640,6 +1641,13 @@ db_status_t db_policy_follow(db_t *db, const char *key, const char *new_key);
 db_status_t db_rls_conditions(db_t *db, const char *key, int command, char **visible, char **accepted);
 int db_rls_present(db_t *db);
 int db_session_holds(db_t *db, const char *name);
+/* PostgreSQL's has_*_privilege and pg_has_role for user (NULL: the
+ * session's): whether it holds any privilege of the list on object (a
+ * relation's key, or with schema a schema's) or role; -1 for a privilege
+ * these do not know (authorization.c). */
+int db_auth_user_holds(db_t *db, const char *user, const char *object, int schema, const char *privileges);
+int db_auth_user_role(db_t *db, const char *user, const char *role, const char *privileges);
+const char *db_auth_role_by_oid(db_t *db, long oid);
 #define DB_RLS_SELECT 1
 #define DB_RLS_INSERT 2
 #define DB_RLS_UPDATE 3

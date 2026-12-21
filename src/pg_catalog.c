@@ -3052,6 +3052,11 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"quote_ident", PGF_QUOTE_IDENT, 1, 1, DB_TEXT},
     {"pg_stat_statements_reset", PGF_STAT_STATEMENTS_RESET, 0, 3, DB_TEXT},
     {"pg_backend_pid", PGF_BACKEND_PID, 0, 0, DB_INTEGER},
+    {"has_table_privilege", PGF_HAS_TABLE, 2, 3, DB_BOOLEAN},
+    {"has_sequence_privilege", PGF_HAS_TABLE, 2, 3, DB_BOOLEAN},
+    {"has_schema_privilege", PGF_HAS_SCHEMA, 2, 3, DB_BOOLEAN},
+    {"has_database_privilege", PGF_HAS_DATABASE, 2, 3, DB_BOOLEAN},
+    {"pg_has_role", PGF_HAS_ROLE, 2, 3, DB_BOOLEAN},
     {"pg_cancel_backend", PGF_CANCEL_BACKEND, 1, 1, DB_BOOLEAN},
     {"hashtext", PGF_HASHTEXT, 1, 1, DB_INTEGER},
     {"pg_is_in_recovery", PGF_IS_IN_RECOVERY, 0, 0, DB_BOOLEAN},
@@ -3202,6 +3207,126 @@ static void size_pretty(long n, char *out)
         unit++;
     }
     sprintf(out, "%ld %s", n, units[unit]);
+}
+
+/* A text argument as a C string (cut at size - 1 bytes). */
+static void text_copy(const db_value_t *v, char *out, size_t size)
+{
+    size_t n;
+    n = v->u.basic.text.size < size - 1 ? v->u.basic.text.size : size - 1;
+    memcpy(out, v->u.basic.text.data, n);
+    out[n] = '\0';
+}
+
+/* 1 when each privilege of list (comma-separated, maybe WITH GRANT
+ * OPTION) is one of allowed's; -1 otherwise. */
+static int privileges_known(const char *list, const char *allowed)
+{
+    char word[24];
+    const char *p, *a;
+    size_t n, m;
+    for (p = list; *p;) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        for (n = 0; p[n] && p[n] != ' ' && p[n] != ','; n++)
+            if (n < 23) word[n] = (char)(p[n] >= 'a' && p[n] <= 'z' ? p[n] - 32 : p[n]);
+        word[n < 23 ? n : 23] = '\0';
+        for (a = allowed; *a; a += m + (a[m] == ',')) {
+            for (m = 0; a[m] && a[m] != ','; m++) continue;
+            if (m == strlen(word) && !strncmp(a, word, m)) break;
+        }
+        if (!*a) return -1;
+        p += n;
+        while (*p == ' ') p++;
+        if ((p[0] | 32) == 'w') while (*p && *p != ',') p++;
+    }
+    return 1;
+}
+
+/* Whether list names privilege (any case, any place in it). */
+static int any_word(const char *list, const char *privilege)
+{
+    const char *p;
+    size_t n, i;
+    n = strlen(privilege);
+    for (p = list; *p; p++) {
+        if (p != list && p[-1] != ' ' && p[-1] != ',') continue;
+        for (i = 0; i < n && p[i] && (p[i] | 32) == (privilege[i] | 32); i++) continue;
+        if (i == n && (!p[n] || p[n] == ' ' || p[n] == ',')) return 1;
+    }
+    return 0;
+}
+
+static long catalog_oid(const char *name);
+
+/* A table, view or sequence of the catalog, whatever the session may see
+ * of it (a privilege function asks about any). */
+static int relation_entry(const db_table_t *t)
+{
+    return !(db_history_name(t->name) || t->name[0] == '.' || db_is_schema(t) || db_is_function(t) ||
+             db_is_trigger(t) || db_is_assertion(t) || db_is_domain(t) || db_is_module(t) || t->info);
+}
+
+/* The key of the relation with oid. */
+static int relation_key_of(db_t *db, long oid, char *out, size_t size)
+{
+    size_t cursor;
+    const void *key;
+    void *entry;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        const db_table_t *t;
+        t = *(db_table_t **)entry;
+        if (!relation_entry(t) || db_pg_name_oid(t->name) != oid || strlen(t->name) >= size) continue;
+        strcpy(out, t->name);
+        return 1;
+    }
+    return 0;
+}
+
+/* The key of the relation a name names ([schema.]name, quoted or not). */
+static int relation_key_named(db_t *db, const char *name, char *out, size_t size)
+{
+    char plain[200];
+    const char *k;
+    db_table_t **found;
+    size_t i, n;
+    int pass;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = n = 0; name[i] && n + 1 < sizeof(plain); i++)
+            if (name[i] != '"') plain[n++] = (char)(pass && name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+        plain[n] = '\0';
+        k = !strncmp(plain, "public.", 7) ? plain + 7 : plain;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (found && relation_entry(*found) && strlen((*found)->name) < size) {
+            strcpy(out, (*found)->name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A schema's name by its oid (namespace_oid). */
+static int schema_name_of(db_t *db, long oid, char *out, size_t size)
+{
+    size_t cursor;
+    const void *key;
+    void *entry;
+    if (oid == 2200) { strcpy(out, "public"); return 1; }
+    if (oid == 11) { strcpy(out, "pg_catalog"); return 1; }
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *t;
+        size_t n;
+        t = *(db_table_t **)entry;
+        if (!db_is_schema(t) || db_pg_name_oid(t->name) != oid) continue;
+        n = strlen(t->name);
+        if (!n || n > size) return 0;
+        memcpy(out, t->name, n - 1);
+        out[n - 1] = '\0';
+        return 1;
+    }
+    return 0;
 }
 
 db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
@@ -3597,6 +3722,87 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     case PGF_STAT_STATEMENTS_RESET:
         db_query_stats_reset(db);
         return DB_OK;
+    case PGF_HAS_TABLE: case PGF_HAS_SCHEMA: case PGF_HAS_DATABASE: case PGF_HAS_ROLE: {
+        /* PostgreSQL's has_*_privilege and pg_has_role, by the grants and
+         * the roles (authorization.c): [user,] object, privileges. */
+        const db_value_t *user, *object, *privileges;
+        char who[80], name[200], list[200];
+        const char *u, *target;
+        int held;
+        user = ins->index == 3 ? &args[0] : NULL;
+        object = &args[ins->index == 3 ? 1 : 0];
+        privileges = &args[ins->index == 3 ? 2 : 1];
+        if ((user && user->type == DB_NULL) || object->type == DB_NULL || privileges->type != DB_TEXT) return DB_OK;
+        u = NULL;
+        if (user && user->type == DB_TEXT) {
+            /* A user needs no CREATE ROLE here (SET SESSION AUTHORIZATION
+             * names any): any name is one. */
+            text_copy(user, who, sizeof(who));
+            u = !strcmp(who, "public") ? "PUBLIC" : who;
+        } else if (user) {
+            u = db_auth_role_by_oid(db, oid_argument(user));
+            if (!u) return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "role does not exist");
+        }
+        text_copy(privileges, list, sizeof(list));
+        target = NULL;
+        if (code == PGF_HAS_ROLE) {
+            if (object->type == DB_TEXT) {
+                text_copy(object, name, sizeof(name));
+                if (strcmp(name, "dsadb") && !db_role_exists(db, name))
+                    return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "role does not exist");
+                target = name;
+            } else target = db_auth_role_by_oid(db, oid_argument(object));
+            if (!target) return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "role does not exist");
+            held = db_auth_user_role(db, u, target, list);
+        } else if (code == PGF_HAS_DATABASE) {
+            /* One database: CONNECT and TEMPORARY for every role, CREATE
+             * for its owner. */
+            held = privileges_known(list, "CONNECT,TEMPORARY,TEMP,CREATE");
+            if (held > 0)
+                held = any_word(list, "CONNECT") || any_word(list, "TEMPORARY") || any_word(list, "TEMP") ||
+                       db_is_owner_user(u ? u : db_current_user(db));
+        } else if (code == PGF_HAS_SCHEMA) {
+            if (object->type == DB_TEXT) text_copy(object, name, sizeof(name));
+            else if (!schema_name_of(db, oid_argument(object), name, sizeof(name)))
+                return db_fail_state(db, "3F000", DB_NOT_FOUND, 0, "schema does not exist");
+            if (strcmp(name, "public") && strcmp(name, "pg_catalog") && strcmp(name, "information_schema") &&
+                !db_schema_exists(db, name, strlen(name)))
+                return db_fail_state(db, "3F000", DB_NOT_FOUND, 0, "schema does not exist");
+            strcat(name, ".");
+            if (!strcmp(name, "pg_catalog.") || !strcmp(name, "information_schema.")) {
+                held = privileges_known(list, "USAGE,CREATE");
+                if (held > 0) held = any_word(list, "USAGE") || db_is_owner_user(u ? u : db_current_user(db));
+            } else held = db_auth_user_holds(db, u, name, 1, list);
+        } else {
+            char key[200];
+            int known;
+            if (object->type == DB_TEXT) {
+                text_copy(object, name, sizeof(name));
+                known = relation_key_named(db, name, key, sizeof(key));
+                oid = known ? 0 : !strncmp(name, "pg_catalog.", 11) || catalog_oid(name) ? 1 : 16384;
+            } else {
+                oid = oid_argument(object);
+                known = relation_key_of(db, oid, key, sizeof(key));
+            }
+            if (!known) {
+                /* PostgreSQL's own catalogs: readable by all. */
+                if (oid < 16384) {
+                    held = privileges_known(list, "SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,"
+                                            "MAINTAIN,USAGE");
+                    if (held > 0) held = any_word(list, "SELECT") || db_is_owner_user(u ? u : db_current_user(db));
+                } else {
+                    char message[260];
+                    sprintf(message, "relation \"%.200s\" does not exist", object->type == DB_TEXT ? name : "?");
+                    return db_fail_state(db, "42P01", DB_NOT_FOUND, 0, message);
+                }
+            } else held = db_auth_user_holds(db, u, key, 0, list);
+        }
+        if (held < 0) return db_fail_state(db, "22023", DB_ERROR, 0, "unrecognized privilege type");
+        db_value_clear(out);
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = held != 0;
+        return DB_OK;
+    }
     case PGF_QUOTE_IDENT: {
         /* As PostgreSQL quotes: keywords too (string.c). */
         char *quoted;
