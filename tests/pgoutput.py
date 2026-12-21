@@ -10,7 +10,8 @@ the old key or row, Delete, Truncate and Commit. Applied to a replica of
 the tables, they must give what dsadb holds, as its own text values.
 A slot's consumer that comes back reads on from what it confirmed,
 nothing twice and nothing lost: across restarts, writes made while the
-server was down, a kill -9 in the middle of writes and a compaction.
+server was down, a kill -9 in the middle of writes, a compaction and
+one in the background.
 The history kept for the slots is pruned as they confirm and goes with
 the last of them. With PostgreSQL's binaries (initdb on PATH or under
 /usr/lib/postgresql, not as root), a cluster of its own subscribes with
@@ -737,6 +738,26 @@ def protocol(program, seed):
         stream = Stream(server.port, replica, "s1")
         stream.until(writer.mark())
         compare(writer, replica, "after a compaction")
+        stream.finish()
+
+        # A compaction in the background while the slot is behind: the kept
+        # history holds its renumbering of the slots (a record 'R'), which a
+        # logical slot passes over; the commits on either side stream.
+        writer.transactions(40)
+        writer.run("VACUUM (BACKGROUND)")
+        deadline = time.time() + 60
+        while True:
+            rows, _, _ = writer.run("SELECT background_finished, background_running FROM dsadb_store")
+            if str(rows[0][1]) == "0":
+                break
+            if time.time() > deadline:
+                raise AssertionError(("the background compaction did not finish", rows))
+            writer.transactions(2)
+        check(str(rows[0][0]), "1", "a background compaction with a slot behind")
+        writer.transactions(10)
+        stream = Stream(server.port, replica, "s1")
+        stream.until(writer.mark())
+        compare(writer, replica, "after a background compaction")
         stream.finish()
 
         # A slot made in a REPEATABLE READ transaction (USE_SNAPSHOT): the

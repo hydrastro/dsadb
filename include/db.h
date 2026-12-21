@@ -334,15 +334,17 @@ int db_live_view_stats(const db_t *db, db_live_view_stats_t *out);
  * (BACKGROUND)): a forked child writes the store's image while the
  * writer goes on committing, then the writer copies the commits since,
  * a slice after each commit, and switches to the new files. Without a
- * resident live store's writer (or with replicas, an archive or slots
- * following its changes) it is the ordinary compaction. */
+ * live store's writer (resident or paged), or with a paged writer's
+ * changes followed, it is the ordinary compaction. */
 db_status_t db_vacuum_background(db_t *db);
-/* With a change stream (db_set_change_stream) a store compacts in the
- * background only while on: its records then go on past the compaction
- * renumbered (a record 'R' says how), which copies in memory follow and a
- * replica or a base backup cannot (the server: while none reads it). Off
- * gives up one that runs. */
-void db_set_stream_breakable(db_t *db, int on);
+/* Whether the change stream's consumer (db_set_change_stream) follows a
+ * background compaction: past it the records number the slots anew, and
+ * a record 'R' at its serial says how (db_stream_apply applies it, as
+ * replicas and copies in memory do). Off by default: a store with such a
+ * stream then compacts the ordinary way, and turning it off gives up one
+ * that runs (the server: as a base backup begins). An archive and the
+ * history kept for replication slots always follow. */
+void db_set_stream_renumbering(db_t *db, int on);
 /* Whether no table keeps slots for deleted rows: a snapshot of the
  * database then numbers its rows as its store does (VACUUM packs them). */
 int db_slots_packed(db_t *db);
@@ -555,7 +557,9 @@ int db_log_statement(db_t *db);
 
 /* The change stream: every write of a live store, numbered, handed out
  * once the log is synced (kind 'S': a segment, its records in bytes; 'P':
- * a compaction, which a replica runs too). For replicas and archives. */
+ * a compaction, which a replica runs too; 'R': a background compaction's
+ * renumbering of the slots, with db_set_stream_renumbering on). For
+ * replicas and archives. */
 typedef struct db_stream_record {
     int kind;
     unsigned long serial;

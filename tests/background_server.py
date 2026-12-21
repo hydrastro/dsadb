@@ -8,10 +8,11 @@ memory keep their slots).
   reopened;
 - engine threads (--engine-threads) answering reads through the switch:
   the change stream's renumbering record ('R') renumbers their copies;
-- a streaming replica: the compaction is the one the writer waits for,
-  and the replica follows it;
+- a streaming replica: the primary compacts in the background all the
+  same, and the replica follows (the renumbering comes with the stream;
+  its store keeps it and opens with it), restarted and streaming on;
 - a base backup while one runs: given up, the backup whole; a replica
-  made from a backup taken before one: refused past it (make it anew).
+  made from a backup taken before one follows it once it streams.
 
 Needs psycopg; without it the test is skipped.
 
@@ -248,34 +249,47 @@ def engines(root):
     check("stops" in out, False, out[-400:])
 
 
+def caught_up(c, r, what):
+    deadline = time.time() + 30
+    want = c.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+    while r.execute("SELECT pg_last_wal_replay_lsn()").fetchone()[0] != want:
+        if time.time() > deadline:
+            raise AssertionError(("the replica did not catch up", what))
+        time.sleep(0.05)
+
+
 def with_replica(root):
     path = os.path.join(root, "primary")
     seeded = seed(path, rows=8000)
     primary = Server(path, ["--set", "compact_ratio=1"])
     replica = None
+    replica_path = os.path.join(root, "replica")
     try:
         conninfo = "host=127.0.0.1 port=%d user=dsadb application_name=r1" % primary.port
-        replica = Server(os.path.join(root, "replica"), ["--replica-of", conninfo])
+        replica = Server(replica_path, ["--replica-of", conninfo])
         r = replica.connect()
-        model, c = run_writers(primary, seeded, 2, rows_compacted, limit=90)
-        check(store(c)["background_started"], 0, "with a replica: the compaction the writer waits for")
-        deadline = time.time() + 30
-        want = c.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
-        while r.execute("SELECT pg_last_wal_replay_lsn()").fetchone()[0] != want:
-            if time.time() > deadline:
-                raise AssertionError("the replica did not catch up")
-            time.sleep(0.05)
-        check(rows_of(r), model, "the replica's rows")
+        model, c = run_writers(primary, seeded, 2, lambda c: store(c)["background_finished"] >= 2, limit=90)
+        s = store(c)
+        check(s["background_abandoned"], 0, ("with a replica streaming: nothing given up", s))
+        caught_up(c, r, "two background compactions")
+        check(rows_of(r), model, "the replica's rows past two background compactions")
+        r.close()
+        out = replica.stop()
+        check("applying serial" in out, False, out[-400:])
+        # Its store keeps the renumberings: it opens with the rows so, and
+        # streams on through the next one.
+        replica = Server(replica_path, ["--replica-of", conninfo])
+        r = replica.connect()
+        caught_up(c, r, "reopened")
+        check(rows_of(r), model, "the replica reopened")
+        finished = s["background_finished"]
+        model, c = run_writers(primary, model, 2, lambda c: store(c)["background_finished"] > finished, limit=90)
+        caught_up(c, r, "a third background compaction")
+        check(rows_of(r), model, "the replica's rows past a third")
     finally:
         if replica:
             replica.stop()
         primary.stop()
-
-
-def rows_compacted(c):
-    """An automatic compaction ran (pg_stat_user_tables counts it)."""
-    n = c.execute("SELECT coalesce(sum(autovacuum_count), 0) FROM pg_stat_user_tables").fetchone()[0]
-    return n >= 1
 
 
 def backups(root):
@@ -301,7 +315,7 @@ def backups(root):
     with dsadb.connect(live=backup) as db:
         got = {r[0]: (r[1], r[2]) for r in db.execute("SELECT k, v, s FROM t")}
     check(got, want, "the backup whole")
-    # A replica from a backup taken before a background compaction: refused.
+    # A replica from a backup taken before a background compaction follows it.
     server = Server(path)
     try:
         c = server.connect()
@@ -319,10 +333,9 @@ def backups(root):
             time.sleep(0.02)
         replica = Server(backup, ["--replica-of", conninfo])
         try:
-            deadline = time.time() + 20
-            while "make the replica anew" not in replica.output() and time.time() < deadline:
-                time.sleep(0.1)
-            check("compacted in the background" in replica.output(), True, replica.output()[-600:])
+            r = replica.connect()
+            caught_up(c, r, "from a backup taken before a background compaction")
+            check(rows_of(r), rows_of(c), "the replica made from it, past the compaction")
         finally:
             replica.stop()
     finally:

@@ -513,14 +513,14 @@ db_status_t db_live_commit(db_t *db)
 
 /* A replica's or a recovery's segment: another store's bytes appended and
  * committed as this store's next segment (stream.c). */
-static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t size)
+static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t size, int renumbering)
 {
     db_status_t status;
     ds_page_store_t *wal;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
-    status = db_delta_write_raw(db, wal, bytes, size);
+    status = renumbering ? db_delta_write_renumbering(db, wal, bytes, size) : db_delta_write_raw(db, wal, bytes, size);
     if (status != DB_OK) {
         ds_page_store_close(wal);
         /* A paged handle needs its committed page source even for the
@@ -539,15 +539,15 @@ static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t si
     return DB_OK;
 }
 
-db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
+static db_status_t append_segment(db_t *db, const unsigned char *bytes, size_t size, int renumbering)
 {
     db_status_t status;
-    if (db->live->mode != LIVE_WRITER) return append_locked(db, bytes, size);
+    if (db->live->mode != LIVE_WRITER) return append_locked(db, bytes, size, renumbering);
     status = try_lock(db->live->log_fd, LOCK_EX);
     if (status != DB_OK)
         return db_fail(db, status, 0, "cannot append while a reader captures the WAL");
     db->live->limit_hit = 0;
-    status = append_locked(db, bytes, size);
+    status = append_locked(db, bytes, size, renumbering);
     if (status == DB_LIMIT && db->live->limit_hit) {
         ds_wal_store_stats_t info;
         /* The rejected append has no commit marker. DSA has reconstructed
@@ -558,7 +558,7 @@ db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
             status = checkpoint_committed(db);
             if (status == DB_OK) {
                 db->live->limit_hit = 0;
-                status = append_locked(db, bytes, size);
+                status = append_locked(db, bytes, size, renumbering);
             }
         }
         if (status == DB_LIMIT && db->live->limit_hit)
@@ -571,6 +571,16 @@ db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
         return db_check_usable(db);
     }
     return status;
+}
+
+db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
+{
+    return append_segment(db, bytes, size, 0);
+}
+
+db_status_t db_live_append_renumbering(db_t *db, const unsigned char *bytes, size_t size)
+{
+    return append_segment(db, bytes, size, 1);
 }
 
 int db_live_directory(db_t *db)
@@ -913,6 +923,17 @@ int db_sync_owed(const db_t *db)
 /* A table's slots packed to those keep names (its first n slots, a bit
  * each) and every one past them, in order (db_stream_renumber); 0 when a
  * slot it drops holds a row (nothing changes then). */
+int db_table_drops_rows(db_table_t *table, const unsigned char *keep, unsigned long n)
+{
+    const db_row_slot_t *rows;
+    size_t read, size;
+    rows = (const db_row_slot_t *)ds_vec_data(&table->rows);
+    size = ds_vec_size(&table->rows);
+    for (read = 0; read < n && read < size; read++)
+        if (!(keep[read >> 3] & (1U << (read & 7))) && rows[read].stored) return 1;
+    return 0;
+}
+
 int db_table_keep_slots(db_t *db, db_table_t *table, const unsigned char *keep, unsigned long n)
 {
     size_t read, write, size, holes;
@@ -920,10 +941,9 @@ int db_table_keep_slots(db_t *db, db_table_t *table, const unsigned char *keep, 
     db_row_slot_t *rows;
     db_row_holder_t held;
     const db_value_t *row;
+    if (db_table_drops_rows(table, keep, n)) return 0;
     rows = (db_row_slot_t *)ds_vec_data(&table->rows);
     size = ds_vec_size(&table->rows);
-    for (read = 0; read < n && read < size; read++)
-        if (!(keep[read >> 3] & (1U << (read & 7))) && rows[read].stored) return 0;
     table->write_serial++;
     memset(&held, 0, sizeof(held));
     write = holes = 0;

@@ -5531,15 +5531,8 @@ static int send_record(server_t *s, client_t *c, int kind, unsigned long serial,
     size_t n;
     if (c->pgoutput) return send_pgoutput(s, c, kind, serial, seconds, micros, bytes, size);
     if (!c->logical) {
-        if (kind == 'R') {
-            /* A background compaction renumbered the store's slots there: a
-             * replica numbering them as before cannot go on past it. */
-            char message[200];
-            sprintf(message, "the primary compacted in the background at serial %lu (its slots renumbered): make "
-                    "the replica anew", serial);
-            walsender_fails(s, c, "55000", message);
-            return 0;
-        }
+        /* A background compaction's renumbering ('R') too: the replica
+         * applies it (db_stream_apply). */
         record_frame(c, kind, serial, seconds, micros, bytes, size);
         return 1;
     }
@@ -6015,7 +6008,6 @@ static void start_pgoutput(server_t *s, client_t *c, const char *name, const cha
     put_int16(&c->held, 0);
     finish(&c->held, at_byte);
     c->walsender = WAL_STREAMING;
-    db_set_stream_breakable(s->db, 0);
     c->send_next = from + 1;
     c->written = c->flushed = c->replayed = from;
     c->write_lag = c->flush_lag = c->replay_lag = -1;
@@ -6151,7 +6143,8 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         put_int16(&c->held, 0);
         finish(&c->held, at);
         c->walsender = WAL_BACKUP;
-        db_set_stream_breakable(s->db, 0);
+        /* The pages it copies: no background compaction while it runs. */
+        db_set_stream_renumbering(s->db, 0);
         c->backup_page = first;
         if (s->options.verbose)
             fprintf(stderr, "dsadb: connection %ld: base backup of %lu pages at serial %lu (from page %lu)\n", c->pid,
@@ -6216,7 +6209,6 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
             c->logical = 1;
             sprintf(c->publication, "%.255s", name);
             c->walsender = WAL_STREAMING;
-            db_set_stream_breakable(s->db, 0);
             c->send_next = from ? from : db_stream_serial(s->db) + 1;
             c->written = c->flushed = c->replayed = c->send_next - 1;
             c->write_lag = c->flush_lag = c->replay_lag = -1;
@@ -6266,7 +6258,6 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
         put_int16(&c->held, 0);
         finish(&c->held, at);
         c->walsender = WAL_STREAMING;
-        db_set_stream_breakable(s->db, 0);
         c->send_next = from;
         c->written = c->flushed = c->replayed = from - 1;
         c->write_lag = c->flush_lag = c->replay_lag = -1;
@@ -8405,12 +8396,13 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 if (w->head && !server.owner) pending = 1;
             }
         }
-        /* A background compaction may break the change stream at its switch
-         * (background.c) while no replica or base backup reads it. */
+        /* A background compaction's renumbering goes to the replicas and the
+         * engine threads' copies with the change stream (background.c); a
+         * base backup, which copies the store's pages, holds it off. */
         {
-            int reading;
-            for (c = server.clients, reading = 0; c && !reading; c = c->next) reading = c->walsender != 0;
-            if (!reading) db_set_stream_breakable(db, 1);
+            int copying;
+            for (c = server.clients, copying = 0; c && !copying; c = c->next) copying = c->walsender == WAL_BACKUP;
+            if (!copying) db_set_stream_renumbering(db, 1);
         }
         /* A rewrite of the store at a moment with no transaction open. */
         if (!server.draining && time(NULL) >= server.drain_retry && db_compaction_due(db)) {

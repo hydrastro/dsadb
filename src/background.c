@@ -565,11 +565,13 @@ int db_background_allowed(db_t *db)
 {
     if (!db || !db->settings[DB_SETTING_COMPACTION_BACKGROUND]) return 0;
     if (db_live_resident(db) ? db->read_store != NULL : !paged_ready(db)) return 0;
-    /* Replicas, archives and slots follow the store's segments as they
-     * are numbered: for them, the compaction the writer waits for. A
-     * server's stream breaks at the renumbering when no replica or base
-     * backup reads it (db_set_stream_breakable): its engine copies follow. */
-    if (db->stream_capture && !(db->paged && db->paged->stream_breakable && !db->archive && !db_retaining(db)))
+    /* Those that follow the store's changes get its renumbering with them
+     * (a record 'R'): an archive, the history kept for replication slots,
+     * and a change stream whose consumer follows it (replicas and engine
+     * copies do: db_set_stream_renumbering). A paged writer's switch has no
+     * such record: for its followers, the compaction the writer waits for. */
+    if (db->stream_capture &&
+        (db_live_paged_writer(db) || (db->stream_fn && !(db->paged && db->paged->stream_renumbering))))
         return 0;
     if (db->standby || db->applying || db->uncertain) return 0;
     if (db->transaction || db->parked || db->readers || db_prepared_count(db)) return 0;
@@ -908,44 +910,89 @@ int db_slots_packed(db_t *db)
     return 1;
 }
 
-void db_set_stream_breakable(db_t *db, int on)
+void db_set_stream_renumbering(db_t *db, int on)
 {
     if (!db || (!db->paged && !on) || !db_paged_state_of(db)) return;
-    db->paged->stream_breakable = on != 0;
-    /* A replica or a backup begins: the one running would break it. */
-    if (!on && db_background_running(db)) db_background_abandon(db, "a replica or a base backup began");
+    db->paged->stream_renumbering = on != 0;
+    /* The stream's consumer cannot follow the one running (the server: a
+     * base backup began). */
+    if (!on && db_background_running(db) && db->stream_fn)
+        db_background_abandon(db, "a base backup began, or the change stream stopped following renumberings");
 }
 
-db_status_t db_stream_renumber(db_t *db, const unsigned char *bytes, size_t size)
+/* Each table a renumbering names, its slots, and the bits of those kept:
+ * checked in a first pass, packed in a second (apply). A table named twice
+ * is refused, as one on pages: a resident store's VACUUM packs those. */
+db_status_t db_renumber_rows(db_t *db, const unsigned char *bytes, size_t size, int apply)
 {
-    const unsigned char *p, *end;
-    unsigned long count, k, n;
+    const unsigned char *p, *end, *other;
+    unsigned long count, k, j, n;
     char name[64];
     const char *key;
     db_table_t **found;
     size_t bits;
-    p = bytes;
-    end = bytes + size;
-    if (size < 4) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
-    count = get_u32(p);
-    p += 4;
-    for (k = 0; k < count; k++) {
-        if (end - p < 68) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
-        memcpy(name, p, sizeof(name));
-        name[sizeof(name) - 1] = '\0';
-        n = get_u32(p + 64);
-        p += 68;
-        bits = (size_t)(n / 8 + 1);
-        if ((size_t)(end - p) < bits) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
-        key = name;
-        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
-        if (!found || ds_vec_size(&(*found)->rows) < n)
-            return db_fail(db, DB_CORRUPT, 0, "a renumbering names a table this database does not have so");
-        if (!db_table_keep_slots(db, *found, p, n))
-            return db_fail(db, DB_CORRUPT, 0, "a renumbering drops a slot this database holds a row in");
-        p += bits;
+    int pass;
+    for (pass = 0; pass < (apply ? 2 : 1); pass++) {
+        p = bytes;
+        end = bytes + size;
+        if (!bytes || size < 4) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+        count = get_u32(p);
+        p += 4;
+        for (k = 0; k < count; k++) {
+            if (end - p < 68) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+            memcpy(name, p, sizeof(name));
+            name[sizeof(name) - 1] = '\0';
+            n = get_u32(p + 64);
+            p += 68;
+            bits = (size_t)(n / 8 + 1);
+            if ((size_t)(end - p) < bits) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+            key = name;
+            found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+            if (!found || ds_vec_size(&(*found)->rows) < n)
+                return db_fail(db, DB_CORRUPT, 0, "a renumbering names a table this database does not have so");
+            if ((*found)->disk)
+                return db_fail(db, DB_STATE, 0, "a renumbering of a table on pages: open the store resident first");
+            if (pass == 0) {
+                if (db_table_drops_rows(*found, p, n))
+                    return db_fail(db, DB_CORRUPT, 0, "a renumbering drops a slot this database holds a row in");
+                for (other = bytes + 4, j = 0; j < k; j++) {
+                    if (!strncmp((const char *)other, name, sizeof(name) - 1))
+                        return db_fail(db, DB_CORRUPT, 0, "a renumbering names a table twice");
+                    other += 68 + get_u32(other + 64) / 8 + 1;
+                }
+            } else (void)db_table_keep_slots(db, *found, p, n);
+            p += bits;
+        }
+        if (p != end) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
     }
-    if (p != end) return db_fail(db, DB_CORRUPT, 0, "invalid renumbering record");
+    return DB_OK;
+}
+
+db_status_t db_stream_renumber(db_t *db, const unsigned char *bytes, size_t size)
+{
+    return db_renumber_rows(db, bytes, size, 1);
+}
+
+db_status_t db_store_maps_settle(db_t *db)
+{
+    size_t k;
+    if (!db->paged || !db->paged->store_maps) return DB_OK;
+    for (k = 0; k < db->paged->store_map_count; k++) {
+        db_slot_map_t *m;
+        db_table_t **found;
+        const char *name;
+        m = &db->paged->store_maps[k];
+        name = m->name;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
+        /* A table truncated or made again since numbers its slots as its
+         * store does. */
+        if (!found || (*found)->store_slots != m) continue;
+        if (!db_table_keep_slots(db, *found, m->bits, m->slots)) {
+            db->uncertain = 1;
+            return db_fail(db, DB_CORRUPT, 0, "a table's rows are not where its store's map has them");
+        }
+    }
+    db_store_maps_drop(db);
     return DB_OK;
 }
 

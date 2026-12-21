@@ -720,7 +720,8 @@ static int read_archive_file(const char *path, unsigned long first, char identit
         if (read_all(fd, rec, sizeof(rec)) != 0) break;
         size = get32(rec);
         serial = join_halves(get32(rec + 8), get32(rec + 12));
-        if (size > RECORD_LIMIT || serial != *last + 1 || (rec[28] != 'S' && rec[28] != 'P')) break;
+        if (size > RECORD_LIMIT || serial != *last + 1 || (rec[28] != 'S' && rec[28] != 'P' && rec[28] != 'R'))
+            break;
         if (size > capacity) {
             unsigned char *grown;
             grown = (unsigned char *)realloc(bytes, size);
@@ -1318,6 +1319,10 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
         return db_fail_state(db, "55000", DB_STATE, 0, message);
     }
     if (db->transaction || db->parked) return db_fail(db, DB_STATE, 0, "a transaction is open");
+    /* A store that compacted in the background numbers its rows its own
+     * way in memory: they take its store's slots, as the records do. */
+    status = db_store_maps_settle(db);
+    if (status != DB_OK) return status;
     db->applying = 1;
     if (record->kind == 'P') {
         status = db_vacuum(db);
@@ -1332,12 +1337,20 @@ db_status_t db_stream_apply(db_t *db, const db_stream_record_t *record)
         if (db->live) status = db_live_append(db, record->bytes, record->size);
         else db->stream_serial = record->serial;
     } else if (record->kind == 'R') {
-        /* A background compaction's renumbering: a copy in memory follows
-         * it; a replica's store cannot (background.c). */
-        if (db->live) status = db_fail_state(db, "55000", DB_STATE, 0, "the primary compacted in the background "
-                                             "(its slots renumbered): make the replica anew");
-        else status = db_stream_renumber(db, record->bytes, record->size);
-        if (status == DB_OK) db->stream_serial = record->serial;
+        /* A background compaction's renumbering: the rows take the slots
+         * the primary's store gives them. A replica's store records it
+         * first, a segment of its own, and opens with them so. */
+        status = db_renumber_rows(db, record->bytes, record->size, 0);
+        if (status == DB_OK && db->live) status = db_live_append_renumbering(db, record->bytes, record->size);
+        if (status == DB_OK) {
+            status = db_renumber_rows(db, record->bytes, record->size, 1);
+            if (status != DB_OK && db->live) {
+                db->applying = 0;
+                db->uncertain = 1;
+                return status;
+            }
+        }
+        if (status == DB_OK && !db->live) db->stream_serial = record->serial;
     } else status = db_fail(db, DB_CORRUPT, 0, "unknown change record");
     db->applying = 0;
     if (status == DB_OK) {

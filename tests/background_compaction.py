@@ -1,8 +1,9 @@
-"""Background compaction: a resident store's writer forks; the child writes
-the image of the store as the fork left it into the next generation of
-files while the writer goes on committing; then the writer copies the
-commits made since, their slots renumbered, a slice after each commit,
-publishes the generation and renumbers its rows.
+"""Background compaction: a store's writer forks; the child writes the
+image of the store as the fork left it into the next generation of files
+while the writer goes on committing; then the writer copies the commits
+made since, their slots renumbered, a slice after each commit, and
+publishes the generation (a resident store's rows keep their slots in
+memory, a map between; a paged writer replays the copied commits).
 
 - random histories of inserts, updates (keys too), deletes, multi-row
   statements, rows longer than a page, identity columns, a table without
@@ -15,7 +16,9 @@ publishes the generation and renumbers its rows.
 - a child that dies or fails, a schema change while it runs, an explicit
   VACUUM: the compaction is given up and the store stays as committed;
 - a close while the child works: the close finishes the compaction;
-- an archive following the store: the ordinary compaction instead;
+- an archive following the store: its renumberings archived with it,
+  base backups taken before recovered across them and to a serial
+  between; a paged writer's archive: the ordinary compaction;
 - paged writers too: histories, compact_ratio and kills, readers opened
   before, during and after, a checkpoint while the child reads.
 
@@ -102,7 +105,9 @@ class Workload:
             while k in m.t:
                 k = rng.randrange(self.keys)
             b = text(rng)
-            u = None if rng.random() < 0.3 else k * 7 + 1
+            # Unique among the rows: a key that moved keeps its u.
+            self.serial += 1
+            u = None if rng.random() < 0.3 else 1000000 + self.serial
             m.t[k] = (k % 97, b, u)
             return ("INSERT INTO t VALUES (?, ?, ?, ?)", (k, k % 97, b, u))
         if op < 0.45:
@@ -489,17 +494,49 @@ def closing(root):
         check(state(db), model.state(), "the rows after the close's switch")
 
 
+def serial_of(db):
+    """The store's last serial, from its position ((serial + 1) x 65536)."""
+    high, low = db.execute("SELECT pg_current_wal_lsn()")[0][0].split("/")
+    return ((int(high, 16) << 32) | int(low, 16)) // 65536 - 1
+
+
 def followed(root):
     path = root / "archived"
     model = Model()
-    seed(path, model, rows=2000)
+    seed(path, model, rows=4000)
+    bases = [root / "archived_base1", root / "archived_base2"]
     with dsadb.connect(live=str(path)) as db:
+        for base in bases:
+            db.backup(str(base))
+    work = Workload(77, keys=8000)
+    with writer(path, False) as db:
         db.archive(str(root / "archive"))
+        background(db, delay=100)
+        check(db.compaction_stats["running"] in (1, 2), True, "with an archive: in the background")
+        run_until_done(db, work, model)
+        middle = (serial_of(db), model.state())
+        background(db, delay=100)
+        run_until_done(db, work, model)
+        stats = db.compaction_stats
+        check((stats["finished"], stats["abandoned"]), (2, 0), ("two background compactions archived", stats))
+        check(state(db), model.state(), "the rows after them")
+    with dsadb.connect(live=str(bases[0])) as db:
+        db.recover(str(root / "archive"))
+        check(state(db), model.state(), "a base backup recovered across them")
+    with dsadb.connect(live=str(bases[0])) as db:
+        check(state(db), model.state(), "the recovered store reopened")
+    with dsadb.connect(live=str(bases[1])) as db:
+        db.recover(str(root / "archive"), serial=middle[0], inclusive=True)
+        check(state(db), middle[1], "recovered to a serial between them")
+    path = root / "paged_archived"
+    model = Model()
+    seed(path, model, rows=2000, paged=True)
+    with writer(path, True) as db:
+        db.archive(str(root / "paged_archive"))
         db.execute("VACUUM (BACKGROUND)")
         stats = db.compaction_stats
-        check((stats["started"], stats["running"]), (0, 0), "with an archive: the ordinary compaction")
+        check((stats["started"], stats["running"]), (0, 0), "a paged writer with an archive: the ordinary compaction")
         check(state(db), model.state(), "the rows after it")
-        db.execute("SET compaction_background = off")
     path = root / "off"
     model = Model()
     seed(path, model, rows=2000)

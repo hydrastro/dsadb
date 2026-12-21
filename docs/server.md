@@ -556,16 +556,15 @@ everything here is built on those records:
   -1 waits forever) ends with 40001. A replica that falls behind catches
   up from the primary's memory (`--wal-keep-size`, 64 MiB) or from its
   archive; past both it must be made again. VACUUM on the primary
-  compacts the replica at the same point. While no replica streams and
-  no base backup is taken, and with no `--archive` or replication slot,
-  the primary's own compactions run
-  [in the background](live-storage.md#compact-in-the-background): its
-  connections go on committing while a forked child writes the image,
-  and the change stream then carries the compaction's renumbering of
-  the slots (a record `R`), which the engine threads' copies follow and
-  a replica cannot. A replica that connects or a base backup that
-  begins gives one that runs up; a replica made from a base backup taken
-  before one is refused past it (55000: make the replica anew). `pg_stat_replication` and
+  compacts the replica at the same point. The primary's own compactions
+  run [in the background](live-storage.md#compact-in-the-background),
+  except while a base backup is taken: its connections go on committing
+  while a forked child writes the image, and the change stream then
+  carries the compaction's renumbering of the slots (a record `R`).
+  Replicas apply it, keeping it in their own stores; `--archive` and the
+  replication slots keep it with the other records; the engine threads'
+  copies renumber their rows. A base backup that begins gives one that
+  runs up. `pg_stat_replication` and
   `pg_stat_wal_receiver` have PostgreSQL's columns; a position is the end
   of the last serial it covers, as an LSN ((serial + 1) × 65536: serial 42
   shows as `0/2B0000`, see [logical replication](#two-phase-commit-parallel-scans-and-logical-replication)).

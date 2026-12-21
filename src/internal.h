@@ -4758,6 +4758,10 @@ db_status_t db_stream_written(db_t *db, int kind);
 void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
+/* A replica's record of its primary's renumbering (a record 'R'): a
+ * segment of its own in the store, the stream's record the renumbering's
+ * bytes (live.c, snapshot.c's tag 19). */
+db_status_t db_live_append_renumbering(db_t *db, const unsigned char *bytes, size_t size);
 int db_live_directory(db_t *db);
 /* A paged handle's durable runs, oldest first, with their numbers (runs.c),
  * the flushes and merges this handle wrote and those that failed, and a
@@ -4778,7 +4782,7 @@ typedef struct db_paged_state {
     /* A background compaction in progress (background.c), and the
      * counts and times db_compaction_stats reports. */
     void *background;
-    int stream_breakable;           /* db_set_stream_breakable. */
+    int stream_renumbering;         /* db_set_stream_renumbering. */
     /* The live store's numbering of the tables' slots since the last
      * background compaction (each table's store_slots points into it). */
     struct db_slot_map *store_maps;
@@ -4814,7 +4818,17 @@ db_status_t db_segment_to_memory(db_t *db, unsigned char *bytes, size_t size);
 /* A background compaction's renumbering (a record 'R'), applied to the
  * tables of a database that follows the store's changes in memory. */
 db_status_t db_stream_renumber(db_t *db, const unsigned char *bytes, size_t size);
+/* A renumbering checked against the rows (no table it names lacks one, no
+ * slot it drops holds a row), then with apply each table's kept slots
+ * packed: none changes unless all pass (background.c). */
+db_status_t db_renumber_rows(db_t *db, const unsigned char *bytes, size_t size, int apply);
+/* The tables' slots made the store's, as a background compaction's maps
+ * number them, and the maps gone (a store that follows another's records
+ * numbers its rows as they do). */
+db_status_t db_store_maps_settle(db_t *db);
 int db_table_keep_slots(db_t *db, db_table_t *table, const unsigned char *keep, unsigned long n);
+/* Whether a slot keep does not keep holds a row (live.c). */
+int db_table_drops_rows(db_table_t *table, const unsigned char *keep, unsigned long n);
 
 /* A member's name in a generation of the store's files (live.c): its own
  * in the first, ".N" after it in the Nth an online compaction made. */

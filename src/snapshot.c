@@ -104,7 +104,13 @@ typedef struct snapshot_stream {
      * live slots, as its rows are written (background.c). */
     db_slot_map_t *slot_maps;
     size_t slot_map_count;
+    /* Opening the store: the segment renumbered the slots (tag 19). */
+    int renumbered;
 } snapshot_stream_t;
+
+/* A replica's segment that renumbers the slots: one record, tag 19, its
+ * length, then the record 'R' it applied (stream.c). */
+#define RENUMBERING_HEAD 9
 
 /* A transaction is one DSDL segment. Its uncommitted bytes occupy
  * precisely the same page coordinates as the future WAL append. */
@@ -5929,7 +5935,7 @@ db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *ow
 
 /* A replica's (or a recovery's) segment: the bytes another store wrote,
  * appended as this store's next segment. */
-db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size)
+static db_status_t write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size, int kind)
 {
     snapshot_stream_t s;
     memset(&s, 0, sizeof(s));
@@ -5959,9 +5965,63 @@ db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned ch
         db->delta_tail_valid = 1;
         db->delta_tail_number = s.number;
     }
-    if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
+    if (s.status == DB_OK && kind == 'R' && s.tee && ds_vec_size(s.tee) >= RENUMBERING_HEAD) {
+        /* The stream's record is the renumbering, not the segment around it. */
+        unsigned char *data;
+        size_t n;
+        data = (unsigned char *)ds_vec_data(s.tee);
+        n = ds_vec_size(s.tee) - RENUMBERING_HEAD;
+        memmove(data, data + RENUMBERING_HEAD, n);
+        (void)ds_vec_resize(s.tee, n, NULL);
+    }
+    if (s.status == DB_OK) s.status = db_stream_written(db, kind);
     if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
     return s.status;
+}
+
+db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size)
+{
+    return write_raw(db, wal, bytes, size, 'S');
+}
+
+db_status_t db_delta_write_renumbering(db_t *db, ds_page_store_t *wal, const unsigned char *record, size_t size)
+{
+    unsigned char *segment;
+    db_status_t status;
+    if (db->writer) return db_fail(db, DB_STATE, 0, "a paged writer cannot record a renumbering");
+    if (size > U32_MAX_VALUE - RENUMBERING_HEAD) return db_fail(db, DB_LIMIT, 0, "a renumbering too large");
+    segment = (unsigned char *)db_alloc(db, size + RENUMBERING_HEAD);
+    if (!segment) return db_alloc_error(db);
+    put32(segment, 1);
+    segment[4] = 19;
+    put32(segment + 5, (unsigned long)size);
+    if (size) memcpy(segment + RENUMBERING_HEAD, record, size);
+    status = write_raw(db, wal, segment, size + RENUMBERING_HEAD, 'R');
+    db_free(db, segment);
+    return status;
+}
+
+/* A replica's record of its primary's background compaction (tag 19): the
+ * rows take the slots the primary's store gives them (db_renumber_rows). */
+static void read_renumbering(snapshot_stream_t *s)
+{
+    unsigned long size;
+    unsigned char *bytes;
+    size = read_u32(s);
+    if (s->status != DB_OK) return;
+    if (size < 4) {
+        corrupt(s);
+        return;
+    }
+    bytes = (unsigned char *)db_alloc(s->db, (size_t)size);
+    if (!bytes) {
+        s->status = db_alloc_error(s->db);
+        return;
+    }
+    read_bytes(s, bytes, (size_t)size);
+    if (s->status == DB_OK) s->status = db_renumber_rows(s->db, bytes, (size_t)size, 1);
+    db_free(s->db, bytes);
+    s->renumbered = 1;
 }
 
 static void read_sequence_change(snapshot_stream_t *s)
@@ -7133,6 +7193,7 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
     while (s.status == DB_OK && (s.pages_seen < ds_pager_page_count(&s.pager) || s.position != s.used)) {
         /* The slots' history lacks this segment: its bytes as read. */
         image = 0;
+        s.renumbered = 0;
         s.read_tee = NULL;
         if (counting && db_retention_wants(db, db->stream_serial + 1)) {
             ds_vec_clear(&heal);
@@ -7178,6 +7239,8 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
                 high = read_u32(&s);
                 low = read_u32(&s);
                 if (s.status == DB_OK && counting) s.status = db_prepared_marker(db, high, low);
+            } else if (tag == 19) {
+                read_renumbering(&s);
             } else corrupt(&s);
             records--;
         }
@@ -7199,7 +7262,12 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
                 if (s.status != DB_OK) break;
             }
             s.serial_set = 0;
-            if ((s.read_tee || image) && db_retention_wants(db, db->stream_serial))
+            if (s.renumbered && s.read_tee && ds_vec_size(&heal) >= RENUMBERING_HEAD &&
+                db_retention_wants(db, db->stream_serial))
+                /* A replica's renumbering: the record it applied. */
+                db_retention_heal(db, 'R', db->stream_serial, (const unsigned char *)ds_vec_data(&heal) +
+                                  RENUMBERING_HEAD, ds_vec_size(&heal) - RENUMBERING_HEAD);
+            else if ((s.read_tee || image) && db_retention_wants(db, db->stream_serial))
                 db_retention_heal(db, image ? 'P' : 'S', db->stream_serial, image ? NULL : ds_vec_data(&heal),
                                   ds_vec_size(&heal));
             s.read_tee = NULL;

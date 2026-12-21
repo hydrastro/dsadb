@@ -188,14 +188,21 @@ new index and replays the copied commits onto the new base, as an opening
 does: its tables take the image's numbering. Readers move to the new files
 as they do after an online compaction.
 
-No writer compacts so while its changes are followed by replicas, an
-archive or replication slots (they read the segments as the store numbers
-them), nor with evicted rows (a buffer pool's file changes while the child
-reads it). Those compact as above. A server
-compacts so while no replica streams and no base backup is taken
-(`db_set_stream_breakable`): its change stream then carries the
-renumbering (a record `R`, db_stream_renumber), which its engine threads'
-copies follow ([the server](server.md#replication-hot-standbys-and-point-in-time-recovery)).
+Those that follow a resident store's changes follow its background
+compactions too. Past one, the change stream numbers the slots anew, and
+a record `R` at the compaction's serial says how: each table's slots then,
+and the bits of those kept. An archive and the history kept for
+replication slots hold it with the other records. A replica
+(`db_stream_apply`) or a recovery from an archive applies it, and its own
+store keeps it as a segment of its own, so that it opens with the rows
+numbered so; copies in memory (a server's engine threads) renumber their
+rows. A change stream's consumer of your own (`db_set_change_stream`)
+says that it follows them with `db_set_stream_renumbering`; until it
+does, the store compacts as above. So does a paged writer whose changes
+are followed, and a store with evicted rows (a buffer pool's file changes
+while the child reads it). A server compacts in the background except
+while a base backup copies its pages
+([the server](server.md#replication-hot-standbys-and-point-in-time-recovery)).
 The child shares the database's memory with the writer: what the writer
 changes while the child runs, the kernel copies.
 
