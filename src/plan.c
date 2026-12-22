@@ -2904,16 +2904,20 @@ static double where_share(const db_stmt_t *s, const db_expr_t *e)
     return a > 1.0 ? 1.0 : a;
 }
 
-/* A top-k by vector distance under a filter, by the prices (cost_row and
- * cost_probe; a distance as 16 rows, a vector of a few dozen values): the
- * graph examines some 16 neighbours of each of max(ef, k / share)
- * candidates to find k the filter keeps; a scan reads every row and
- * weighs the share it keeps; an index on the filter's columns probes them
- * and weighs those. 1: the graph; 0: not it. With no share from the
- * statistics, the graph, as without a filter. */
-static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *probe)
+/* A top-k by vector distance under a filter, by the prices (engine.c): a
+ * distance of the column's values (cost_distance and cost_distance_value),
+ * a row a scan reads (cost_row), a probe and a row an index or the graph
+ * hands over (cost_probe, cost_index_row). The graph weighs some 16
+ * neighbours (bench/cost_calibration.py measures 8 to 22) of each of
+ * max(ef, k / share) candidates to find k the filter keeps and reads each
+ * candidate's row; a scan reads every row and weighs the share it keeps;
+ * an index on the filter's columns probes them and weighs those. 1: the
+ * graph; 0: not it. With no share from the statistics, the graph, as
+ * without a filter. */
+static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph_index, const db_index_t *probe)
 {
-    double share, rows, k, ef, distance, graph, other;
+    double share, rows, k, ef, distance, candidates, graph, other;
+    size_t values;
     if (!s->where) return 1;
     share = where_share(s, s->where);
     if (share < 0) return 1;
@@ -2922,9 +2926,18 @@ static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *probe)
     if (share <= 0) share = 1.0 / rows;
     k = s->limit_parameter || s->limit == DB_NONE || !s->limit ? 10.0 : (double)s->limit;
     ef = (double)s->db->settings[DB_SETTING_HNSW_EF_SEARCH];
-    distance = 16.0 * db_cost_row(s->db);
-    graph = (ef > k / share ? ef : k / share) * 16.0 * distance;
-    if (probe) other = db_cost_probe(s->db) + share * rows * (db_cost_row(s->db) + distance);
+    /* The vectors' values: the graph's, else the column's declared
+     * dimension, else (VECTOR with none) a few dozen. */
+    values = db_hnsw_dimensions(graph_index);
+    if (!values) {
+        const db_column_t *c;
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, graph_index->columns[0]);
+        values = c->cardinality > 0 && c->cardinality < 16000 ? (size_t)c->cardinality : 64;
+    }
+    distance = db_cost_distance(s->db, values);
+    candidates = ef > k / share ? ef : k / share;
+    graph = candidates * (16.0 * distance + db_cost_index_row(s->db));
+    if (probe) other = db_cost_probe(s->db) + share * rows * (db_cost_index_row(s->db) + distance);
     else other = rows * db_cost_row(s->db) + share * rows * distance;
     return graph < other;
 }
@@ -2983,7 +2996,7 @@ static int plan_vector_index(db_stmt_t *s)
         if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1 ||
             ix->columns[0] != column->index ||
             (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
-        if (!vector_graph_cheaper(s, filter)) return 0;
+        if (!vector_graph_cheaper(s, ix, filter)) return 0;
         /* The graph proposes the rows; the filter's index is not read. */
         s->index_probe = NULL;
         s->index_keys = NULL;
@@ -3590,10 +3603,11 @@ static int covered(db_expr_t **values, const size_t *columns, size_t count)
 }
 
 /* Whether, by the table's statistics, reading every row costs less than
- * probing the index for the rows its equalities keep: cost_probe and
- * cost_row (engine.c) price them, as EXPLAIN's COSTS does, the rows kept
- * those of each column's share of its distinct values. Without
- * statistics, the index. */
+ * probing the index for the rows its equalities keep: cost_row prices a
+ * row a scan reads, cost_probe and cost_index_row a probe and each row it
+ * hands over (engine.c), as EXPLAIN's COSTS does, the rows kept those of
+ * each column's share of its distinct values. By the measured defaults an
+ * index pays below some 28% of the rows. Without statistics, the index. */
 static int scan_cheaper(const db_stmt_t *s, const db_index_t *ix, size_t columns)
 {
     const db_table_stats_t *stats;
@@ -3610,7 +3624,7 @@ static int scan_cheaper(const db_stmt_t *s, const db_index_t *ix, size_t columns
         if (c->distinct <= 0) return 0;
         kept *= (1.0 - c->null_frac) / (c->distinct < 1.0 ? 1.0 : c->distinct);
     }
-    return db_cost_probe(s->db) + kept * db_cost_row(s->db) > rows * db_cost_row(s->db);
+    return db_cost_probe(s->db) + kept * db_cost_index_row(s->db) > rows * db_cost_row(s->db);
 }
 
 /* Without a primary-key path, equalities that cover a UNIQUE key or a

@@ -1494,9 +1494,10 @@ static int drives(reorder_t *r, size_t item, const db_expr_t *e, size_t *column,
 
 /* The ways each of the table's keys and indexes could read it, beside a
  * row scan: by its own conditions for the first table, by a join key for
- * a joined one (costs a row before, totals over the rows before). */
+ * a joined one (costs a row before, totals over the rows before). A row a
+ * key or an index hands over costs fetched (cost_index_row). */
 static size_t alternatives(reorder_t *r, size_t i, int joined, double before, double row, double probe,
-                           path_t *paths)
+                           double fetched, path_t *paths)
 {
     const db_table_t *t;
     const item_t *it;
@@ -1562,7 +1563,7 @@ static size_t alternatives(reorder_t *r, size_t i, int joined, double before, do
                                                 "a hash index answers only equality";
                     continue;
                 }
-                cost = (double)count * probe + it->rows * clamp(local_selectivity(r, i, c->expr, 0)) * row;
+                cost = (double)count * probe + it->rows * clamp(local_selectivity(r, i, c->expr, 0)) * fetched;
                 total = cost;
             } else {
                 /* A key of this table equal to a column of a table before it. */
@@ -1570,7 +1571,7 @@ static size_t alternatives(reorder_t *r, size_t i, int joined, double before, do
                 if (!(c->left_item == i && c->left_column == first) &&
                     !(c->right_item == i && c->right_column == first))
                     continue;
-                cost = probe + it->rows / distinct_of(it, first) * row;
+                cost = probe + it->rows / distinct_of(it, first) * fetched;
                 total = before * cost;
             }
             if (!found || total < best.total) {
@@ -1749,7 +1750,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
     db_join_t *joins;
     char *text, number[3][48], entry[320];
     size_t room, used;
-    double row, probe;
+    double row, probe, fetched;
     if (!s->plan) return DB_OK;
     if (!s->plan_base) s->plan_base = s->plan;
     r = (reorder_t *)db_calloc(s->db, 1, sizeof(*r));
@@ -1787,6 +1788,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
     weigh(r);
     row = db_cost_row(s->db);
     probe = db_cost_probe(s->db);
+    fetched = db_cost_index_row(s->db);
     room = strlen(s->plan_base) + 16 + r->n * (200 + MAX_PATHS * 256);
     for (i = 0; i < r->n; i++) room += strlen(r->items[i].alias);
     text = (char *)db_alloc(s->db, room);
@@ -1825,7 +1827,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
                 engine = "primary key";
             else engine = "row scan";
             chosen = s->unique_probe ? (const void *)s->unique_probe : (const void *)ix;
-            cost = !strcmp(engine, "row scan") ? rows * row : probe + kept * row;
+            cost = !strcmp(engine, "row scan") ? rows * row : probe + kept * fetched;
             total = cost;
         } else {
             const db_join_t *j;
@@ -1837,7 +1839,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
                 unit = " to build, a lookup a row before";
             } else if (j->probe != DB_NONE) {
                 engine = "primary key";
-                cost = probe + row;
+                cost = probe + fetched;
                 total = before * cost;
                 unit = " a row before";
             } else {
@@ -1856,7 +1858,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
         memcpy(text + used, entry, k + 1);
         used += k;
         /* The paths not taken, priced the same way, and why each lost. */
-        npaths = alternatives(r, i, source[i] != 0, before, row, probe, paths);
+        npaths = alternatives(r, i, source[i] != 0, before, row, probe, fetched, paths);
         for (p = 0, k = 0; p < npaths; p++) {
             const path_t *alt;
             const char *reason;

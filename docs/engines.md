@@ -33,6 +33,9 @@ Costs are in one currency, set per session or per build:
 | --- | --- | --- |
 | `cost_row` | 100 | reading one row in a scan |
 | `cost_probe` | 6400 | one index probe (here, as 64 rows read) |
+| `cost_index_row` | 360 | one row an index read hands over (measured: 3.6 rows a scan reads) |
+| `cost_distance` | 500 | one vector distance, fixed part |
+| `cost_distance_value` | 10 | one vector distance, each of its values (768 values: about 82 rows) |
 | `cost_column_row` | 10 | one row read from a column copy's arrays |
 | `cost_column_build` | 120 | building one row into a column copy |
 
@@ -41,7 +44,14 @@ SET cost_probe = 3200;          -- probes are cheaper on this machine
 RESET cost_probe;
 ```
 
-Builds take `-DDSADB_DEFAULT_COST_ROW=` and `-DDSADB_DEFAULT_COST_PROBE=`.
+Builds take `-DDSADB_DEFAULT_COST_ROW=`, `-DDSADB_DEFAULT_COST_PROBE=` and
+the like for each. `bench/cost_calibration.py MODULE` measures them on
+the machine at hand: an index read against a scan of the same equality
+at shares of 50% to 0.1% (a row through an index costs 2.5 to 5 rows a
+scan reads over runs here, so an index pays below some 20% to 40% of
+the rows), and exact vector top-10s of 8 to 768 values against a scan
+(a distance: 3 to 6 rows and 0.07 to 0.11 of a row a value), printing
+each beside its setting.
 
 The planner's cost-based choices read these. A column copy is built
 when the queries a build is expected to answer (a halving average of
@@ -151,10 +161,12 @@ operators, each answered by an engine that reports its cost in these
 units, so one planner weighs a column copy against an index, an R-tree
 against a text index, a graph search against a join. These costs now
 choose column copies and keyed joins, an index probe or range against a
-scan (from the statistics' distinct counts and NULL shares), a hybrid
+scan (from the statistics' distinct counts and NULL shares, each row the
+index hands over at `cost_index_row`), a hybrid
 search's candidate list (range, text postings, their intersection and
 the point step, cold trees included), and a filtered vector top-k among
-the HNSW graph, a scan and the filter's own index; `EXPLAIN (COSTS)`
+the HNSW graph, a scan and the filter's own index (a distance priced by
+the vector's values); `EXPLAIN (COSTS)`
 shows each table's engine and estimate. Still on fixed rules: when the
 native graph search replaces the recursive query, and the vector
 decision for a filter whose share the statistics cannot give (a range,

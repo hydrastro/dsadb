@@ -189,6 +189,18 @@
 #ifndef DSADB_DEFAULT_COST_PROBE
 #define DSADB_DEFAULT_COST_PROBE 6400
 #endif
+/* Measured by bench/cost_calibration.py (several runs: a row an index
+ * hands over cost 2.5 to 5 rows a scan reads, a vector distance 4 to 6
+ * rows and 0.09 to 0.11 of a row for each of its values). */
+#ifndef DSADB_DEFAULT_COST_INDEX_ROW
+#define DSADB_DEFAULT_COST_INDEX_ROW 360
+#endif
+#ifndef DSADB_DEFAULT_COST_DISTANCE
+#define DSADB_DEFAULT_COST_DISTANCE 500
+#endif
+#ifndef DSADB_DEFAULT_COST_DISTANCE_VALUE
+#define DSADB_DEFAULT_COST_DISTANCE_VALUE 10
+#endif
 #ifndef DSADB_DEFAULT_COST_COLUMN_ROW
 #define DSADB_DEFAULT_COST_COLUMN_ROW 10
 #endif
@@ -592,7 +604,15 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "least 4096 a commit), so a merge spreads over commits; zero merges at once", NULL },
     { "compaction_background", SETTING_BOOL, 0, 1, DSADB_DEFAULT_COMPACTION_BACKGROUND,
       "an automatic compaction of a resident live store runs in a forked child while the writer goes on "
-      "committing; off: the writer waits for it, as VACUUM does", NULL }
+      "committing; off: the writer waits for it, as VACUUM does", NULL },
+    { "cost_index_row", SETTING_INT, 1, 1L << 20, DSADB_DEFAULT_COST_INDEX_ROW,
+      "the cost of one row an index read hands over, in cost_row's units: 360 against 100, as 3.6 rows a scan "
+      "reads (bench/cost_calibration.py measures it)", NULL },
+    { "cost_distance", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_COST_DISTANCE,
+      "the fixed cost of one vector distance, in cost_row's units (bench/cost_calibration.py)", NULL },
+    { "cost_distance_value", SETTING_INT, 0, 1L << 20, DSADB_DEFAULT_COST_DISTANCE_VALUE,
+      "the cost of each value of a vector distance, in cost_row's units: 768 values cost 500 + 768 x 10, "
+      "as 82 rows read", NULL }
 };
 
 static int spec_kind(int kind)

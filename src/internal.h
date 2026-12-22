@@ -2108,6 +2108,9 @@ enum {
     DB_SETTING_PAGED_RUN_LIMIT,
     DB_SETTING_PAGED_MERGE_PACE,
     DB_SETTING_COMPACTION_BACKGROUND,
+    DB_SETTING_COST_INDEX_ROW,
+    DB_SETTING_COST_DISTANCE,
+    DB_SETTING_COST_DISTANCE_VALUE,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -3481,6 +3484,8 @@ db_status_t db_hnsw_ready(db_t *db, db_table_t *t, db_index_t *ix);
 db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t dimensions, size_t ef,
                            size_t **slots, size_t *capacity, size_t *count, int *usable);
 size_t db_hnsw_live(const db_index_t *ix);
+/* The values of the vectors the graph holds (0 before its first). */
+size_t db_hnsw_dimensions(const db_index_t *ix);
 void db_hnsw_excluded(const db_index_t *ix, size_t *nulls, size_t *odd);
 void db_hnsw_note(db_index_t *ix, size_t slot);
 void db_hnsw_repoint(db_index_t *ix, size_t from, size_t to);
@@ -3907,6 +3912,10 @@ typedef struct db_engine {
 const db_engine_t *db_engines(size_t *count);
 double db_cost_row(const db_t *db);
 double db_cost_probe(const db_t *db);
+/* A row an index read hands over (cost_index_row), and one vector distance
+ * of values values (cost_distance + values x cost_distance_value). */
+double db_cost_index_row(const db_t *db);
+double db_cost_distance(const db_t *db, size_t values);
 int db_cost_keyed_join(const db_t *db, double rows_before, double arms, double rows_whole);
 int db_cost_column_build(const db_t *db, unsigned reuse);
 

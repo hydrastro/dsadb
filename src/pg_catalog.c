@@ -2215,7 +2215,7 @@ static db_status_t advice_rows(db_t *db, db_table_t *view)
         v[5] = counter(a->read);
         v[6] = counter(a->kept);
         v[7] = counter(a->read * (double)db_cost_row(db) -
-                       (a->probes * (double)db_cost_probe(db) + a->kept * (double)db_cost_row(db)));
+                       (a->probes * (double)db_cost_probe(db) + a->kept * db_cost_index_row(db)));
         v[8] = stamp(a->last);
         n = 2 * (v[0].u.basic.text.size + strlen(bare) + strlen(a->column)) + 48;
         suggestion = (char *)db_alloc(db, n);

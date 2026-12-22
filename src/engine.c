@@ -103,6 +103,17 @@ double db_cost_probe(const db_t *db)
     return (double)db->settings[DB_SETTING_COST_PROBE];
 }
 
+double db_cost_index_row(const db_t *db)
+{
+    return (double)db->settings[DB_SETTING_COST_INDEX_ROW];
+}
+
+double db_cost_distance(const db_t *db, size_t values)
+{
+    return (double)db->settings[DB_SETTING_COST_DISTANCE] +
+           (double)values * (double)db->settings[DB_SETTING_COST_DISTANCE_VALUE];
+}
+
 /* A column copy's build against the queries it is expected to answer
  * (reuse, in sixteenths): each saves a row read per row, the build costs
  * cost_column_build per row. */

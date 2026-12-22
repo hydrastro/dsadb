@@ -42,6 +42,7 @@ db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t
     return DB_OK;
 }
 size_t db_hnsw_live(const db_index_t *ix) { (void)ix; return 0; }
+size_t db_hnsw_dimensions(const db_index_t *ix) { (void)ix; return 0; }
 void db_hnsw_note(db_index_t *ix, size_t slot) { (void)ix; (void)slot; }
 void db_hnsw_repoint(db_index_t *ix, size_t from, size_t to) { (void)ix; (void)from; (void)to; }
 void db_hnsw_drop(db_index_t *ix) { (void)ix; }
@@ -716,6 +717,11 @@ void db_hnsw_excluded(const db_index_t *ix, size_t *nulls, size_t *odd)
 size_t db_hnsw_live(const db_index_t *ix)
 {
     return ix->vector ? ix->vector->live : 0;
+}
+
+size_t db_hnsw_dimensions(const db_index_t *ix)
+{
+    return ix->vector ? ix->vector->dimensions : 0;
 }
 
 int db_hnsw_state(const db_index_t *ix, size_t *nodes, size_t *live, size_t *dead, size_t *pending, int *levels)

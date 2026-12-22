@@ -90,9 +90,11 @@ def main():
         row = got[key]
         check(row[4] == scans and row[5] == scans * rows, ("scans and rows read", key, row, scans))
         check(0 <= row[6] <= row[5], ("rows kept", key, row))
-        check(row[7] == row[5] * 100 - (row[6] * 100 + scans * 6400 * (3 if key[1] == "in list" else 1)) or
-              abs(row[7] - (row[5] * 100 - (row[6] * 100 + scans * 6400 * (3 if key[1] == "in list" else 1)))) <= 200,
-              ("the saving in the engines' units", key, row))
+        # A row read costs cost_row (100), a probe cost_probe (6400) and a
+        # row an index hands over cost_index_row (360); an index that would
+        # cost more than the scans it replaces saves nothing (0).
+        saving = max(0, row[5] * 100 - (row[6] * 360 + scans * 6400 * (3 if key[1] == "in list" else 1)))
+        check(abs(row[7] - saving) <= 720, ("the saving in the engines' units", key, row, saving))
         column = '"Odd"' if key[0] == "Odd" else key[0]
         check(row[9] == "CREATE INDEX ON public.big (%s)" % column and row[8] is not None, ("a suggestion", row))
     if ("g", "equality") in model:

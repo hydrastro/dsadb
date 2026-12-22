@@ -134,10 +134,14 @@ def main():
     check(float(scan.group(5)) == 10000 * 200, ("cost_row moves it", scan.group(0)))
     db.execute("SET cost_probe = 1000")
     key = entries(db.execute("EXPLAIN (COSTS) SELECT * FROM t WHERE id = 7")[0][0])[0]
-    check(key.group(2) == "primary key" and float(key.group(5)) == 1000 + 1 * 200, ("a probe's cost", key.group(0)))
+    check(key.group(2) == "primary key" and float(key.group(5)) == 1000 + 1 * 360, ("a probe's cost", key.group(0)))
+    db.execute("SET cost_index_row = 250")
+    key = entries(db.execute("EXPLAIN (COSTS) SELECT * FROM t WHERE id = 8")[0][0])[0]
+    check(float(key.group(5)) == 1000 + 1 * 250, ("cost_index_row prices the row it hands over", key.group(0)))
     # The paths not taken.
     db.execute("RESET cost_row")
     db.execute("RESET cost_probe")
+    db.execute("RESET cost_index_row")
     db.execute("CREATE INDEX tvh ON t USING HASH (v)")
 
     def paths(q):
@@ -176,6 +180,19 @@ def main():
         check(db.execute("SELECT count(*) FROM c WHERE category = 1 -- %d" % n) == [(60,)],
               ("the rows either way", probe))
     db.execute("RESET cost_probe")
+    # The measured crossover: a row through an index costs 3.6 a scan
+    # reads, so an index keeping half the rows loses to the scan and one
+    # keeping a tenth wins.
+    db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, half INTEGER, tenth INTEGER)")
+    db.execute("INSERT INTO h SELECT value, value % 2, value % 10 FROM generate_series(1, 6000)")
+    db.execute("CREATE INDEX h_half ON h (half)")
+    db.execute("CREATE INDEX h_tenth ON h (tenth)")
+    db.execute("ANALYZE h")
+    for column, want in (("half", "SCAN TABLE"), ("tenth", "INDEX h_tenth")):
+        plan = db.execute("EXPLAIN SELECT count(*) FROM h WHERE %s = 1" % column)[0][0]
+        check(want in plan, ("the measured crossover", column, plan))
+        check(db.execute("SELECT count(*) FROM h WHERE %s = 1" % column) == [(3000 if column == "half" else 600,)],
+              ("the rows either way", column))
     db.close()
     print("explain costs: %d checks passed" % CHECKS[0])
 
