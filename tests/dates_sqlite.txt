@@ -1263,3 +1263,1505 @@ America/New_York	SELECT datetime('2000-12-16', 'ceiling')	'2000-12-16 00:00:00'
 America/New_York	SELECT julianday('2025-07-02', '100 minutes', '1.75 second')	2460858.569464699
 America/New_York	SELECT datetime('2025-11-01T20:05:44.488Z', 'weekday 7', 'start of year', '-0005-08-26 04:42')	None
 America/New_York	SELECT julianday(0, '+1.75 days')	1.75
+# The random queries of seed 53 (dialect_dates.py's generator), as SQLite 3.55.0
+# answered them: they run where no SQLite 3.55 is at hand.
+UTC	SELECT datetime('9999-12-16', '-19 years', '-48 days')	'9980-10-29 00:00:00'
+UTC	SELECT datetime('1970-08-07 04:22:32', '+5 years', 'start of month')	'1975-08-01 00:00:00'
+UTC	SELECT unixepoch('0849-08-08', '-253 days')	-35378208000
+UTC	SELECT unixepoch('2000-05-08 13:09:52', 'start of month')	957139200
+UTC	SELECT datetime('2024-06-06 19:19:06', 'floor', 'start of year', 'start of month')	'2024-01-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-03-25 14:20:47', '+30 months', 'start of year', 'weekday 4')	'2002 003 00 4 4 1010016000 2452277.5 00:00:00.000'
+UTC	SELECT date('-1488-09-30')	'-1488-09-30'
+UTC	SELECT date('2024-01-25', 'start of month', 'floor', 'weekday 4')	'2024-01-04'
+UTC	SELECT date('0001-07-23')	'0001-07-23'
+UTC	SELECT unixepoch('2024-09-25')	1727222400
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-09-04 13:42:51')	'2000 248 36 1 1 968074971 2451792.071423611 13:42:51.000'
+UTC	SELECT unixepoch('9999-07-07')	253386921600
+UTC	SELECT julianday('1970-03-25', 'floor', 'floor')	2440670.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2941-12-24 13:08:37', 'weekday 1')	'-2941 360 52 1 1 -154945133483 647241.0476504629 13:08:37.000'
+UTC	SELECT julianday('1970-03-21 02:21:10')	2440666.5980324075
+UTC	SELECT date('0001-11-04')	'0001-11-04'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-14 18:08:48', 'floor')	'0001 165 24 4 4 -62121361872 1721590.256111111 18:08:48.000'
+UTC	SELECT julianday('2000-10-30 05:59:00', 'start of year')	2451544.5
+UTC	SELECT datetime('0001-03-09 04:25:30', 'floor', '-46.43 hours', 'weekday 3')	'0001-03-07 05:59:42'
+UTC	SELECT datetime('2000-12-28', 'ceiling', '+43 days', '+4 years')	'2005-02-09 00:00:00'
+UTC	SELECT julianday('2000-02-05 10:59:45', '-276 days', 'ceiling')	2451303.9581597224
+UTC	SELECT datetime('1970-06-25', 'ceiling', 'weekday 1')	'1970-06-29 00:00:00'
+UTC	SELECT unixepoch('9999-09-28', 'floor')	253394092800
+UTC	SELECT unixepoch('2024-02-27 03:52:57', '+58 days', '+4 years', '+14 years')	2282010777
+UTC	SELECT unixepoch('2024-11-13 13:21:25')	1731504085
+UTC	SELECT unixepoch('9999-06-28')	253386144000
+UTC	SELECT julianday('2000-11-05', '-289 days')	2451564.5
+UTC	SELECT datetime('9999-10-04 05:33:44', 'ceiling')	'9999-10-04 05:33:44'
+UTC	SELECT datetime('-2120-02-22', '+20 years', '-24 months')	'-2102-02-22 00:00:00'
+UTC	SELECT datetime('1970-06-25')	'1970-06-25 00:00:00'
+UTC	SELECT unixepoch('2024-01-04')	1704326400
+UTC	SELECT date('2024-02-06 20:21:34', 'ceiling', 'ceiling', 'weekday 0')	'2024-02-11'
+UTC	SELECT julianday('1970-12-12')	2440932.5
+UTC	SELECT unixepoch('-4619-05-31', 'floor', 'start of year', 'ceiling')	-207928684800
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-31', '-307 days')	'9999 058 08 6 6 253375689600 5373176.5 00:00:00.000'
+UTC	SELECT datetime('5519-04-16 06:25:12', '-368 days')	'5518-04-13 06:25:12'
+UTC	SELECT date('-3736-04-17', 'start of month')	'-3736-04-01'
+UTC	SELECT date('2024-01-31')	'2024-01-31'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-06-12 11:35:06')	'2024 164 24 3 3 1718192106 2460473.982708334 11:35:06.000'
+UTC	SELECT unixepoch('2024-07-01', 'start of month', '-6 months')	1704067200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-11-04', '-7 years', '-12.71 hours', '-16 months')	'1962 184 27 2 2 -236608956 2437848.970416666 11:17:24.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4456-09-03 06:04:09')	'-4456 247 35 7 0 -202763757351 93784.75288194444 06:04:09.000'
+UTC	SELECT datetime('0001-08-19 22:02:01', 'start of year')	'0001-01-01 00:00:00'
+UTC	SELECT date('1970-02-14', '+7.40 hours')	'1970-02-14'
+UTC	SELECT julianday('0001-09-19', '-3 years', 'weekday 0')	1720591.5
+UTC	SELECT date('1970-11-03', '+21 months', 'start of month')	'1972-08-01'
+UTC	SELECT date('2024-06-26', 'ceiling')	'2024-06-26'
+UTC	SELECT date('2000-03-29', '+10.55 hours', '-355 days', 'floor')	'1999-04-09'
+UTC	SELECT unixepoch('2024-09-17 16:55:43', '+9 months', 'start of year')	1735689600
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-02-26', 'start of month', '+79 days', 'start of month')	'1970 091 13 3 3 7776000 2440677.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-17 15:31:15', 'weekday 0', '+2 months', 'ceiling')	'9999 295 42 5 5 253396222275 5373414.146701389 15:31:15.000'
+UTC	SELECT date('1970-10-28', 'ceiling', 'weekday 3', 'start of month')	'1970-10-01'
+UTC	SELECT date('1970-04-22', 'floor', 'start of year')	'1970-01-01'
+UTC	SELECT unixepoch('0001-03-26')	-62128339200
+UTC	SELECT datetime('9999-01-21', '+35.00 hours', '+13 years')	None
+UTC	SELECT datetime('3552-10-13 03:25:36', '+24 months', '+290 days')	'3555-07-30 03:25:36'
+UTC	SELECT julianday('2024-10-30 09:38:37', 'start of year')	2460310.5
+UTC	SELECT unixepoch('2024-09-16', '-16 years', 'start of month')	1220227200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-11-29', '+30 months', '+43.17 hours', 'start of year')	'2003 001 00 3 3 1041379200 2452640.5 00:00:00.000'
+UTC	SELECT date('2024-07-24 05:50:18', 'start of year', '+13 months')	'2025-02-01'
+UTC	SELECT date('-1585-10-16', '+30 months', 'ceiling')	'-1582-04-16'
+UTC	SELECT julianday('1970-07-06', 'floor', '+14 months', '+28.15 hours')	2441201.6729166666
+UTC	SELECT date('9999-02-12', '+11 months')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-29', '-27 months', 'ceiling', 'start of year')	'9996 001 01 1 1 253276070400 5372023.5 00:00:00.000'
+UTC	SELECT datetime('2000-07-25 14:53:25')	'2000-07-25 14:53:25'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-10-19 09:49:05', '+0 years', 'start of month', '+10.32 hours')	'1970 274 39 4 4 23624352 2440860.93 10:19:12.000'
+UTC	SELECT date('0517-01-24 19:17:14', 'ceiling', '-328 days', 'floor')	'0516-03-02'
+UTC	SELECT datetime('5306-04-01')	'5306-04-01 00:00:00'
+UTC	SELECT julianday('6856-05-15', '+16.06 hours', '-110 days')	4225188.169166666
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4508-01-15 23:15:28', 'ceiling', 'start of year', 'start of year')	'-4508 001 00 5 5 -204425942400 74546.5 00:00:00.000'
+UTC	SELECT date('2024-01-21', 'weekday 1')	'2024-01-22'
+UTC	SELECT datetime('-3886-10-21', 'ceiling')	'-3886-10-21 00:00:00'
+UTC	SELECT julianday('2000-11-11', '-13 years', 'ceiling', '+1 months')	2447140.5
+UTC	SELECT julianday('0001-02-25', 'weekday 3')	1721483.5
+UTC	SELECT unixepoch('1970-07-14 12:47:30', 'start of year')	0
+UTC	SELECT date('0001-02-31 14:28:22', 'floor', 'floor', '+14 months')	'0002-04-28'
+UTC	SELECT datetime('9999-07-26 23:06:37', '-365 days', '-7 years', 'start of year')	'9991-01-01 00:00:00'
+UTC	SELECT unixepoch('-4677-09-22 13:43:29')	-209736209791
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-24', 'start of year', 'weekday 4', 'weekday 3')	'9999 013 02 3 3 253371801600 5373131.5 00:00:00.000'
+UTC	SELECT julianday('9999-03-11', '+18 months', 'floor', '-1 years')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-10-22', '+33.03 hours', 'weekday 6', 'start of year')	'2000 001 00 6 6 946684800 2451544.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4824-12-19', 'start of month', 'weekday 5', 'ceiling')	'4824 341 49 5 5 90092908800 3483329.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-11-16 02:40:55')	1731724855
+UTC	SELECT unixepoch('0001-05-09', '+100 days', 'ceiling')	-62115897600
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-10-11', 'start of month', 'start of month', '+347 days')	'0002 256 36 5 5 -62082028800 1722045.5 00:00:00.000'
+UTC	SELECT date('0001-04-23 21:59:31', 'floor')	'0001-04-23'
+UTC	SELECT julianday('5948-06-24')	3893696.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4129-09-16', '-30.31 hours', '+8 years')	'-4121 257 36 7 0 -192191206716 216152.2370833333 17:41:24.000'
+UTC	SELECT datetime('2024-03-06', '-20 months', 'floor', 'ceiling')	'2022-07-06 00:00:00'
+UTC	SELECT unixepoch('1970-10-30', 'ceiling', '-139 days', 'start of month')	13046400
+UTC	SELECT julianday('2024-02-14 06:17:53', '-69 days')	2460285.7624189816
+UTC	SELECT julianday('9800-10-06', 'weekday 1', 'ceiling', '-18 years')	5294140.5
+UTC	SELECT julianday('2024-07-13')	2460504.5
+UTC	SELECT datetime('9999-09-15')	'9999-09-15 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1671-07-02')	'-1671 183 26 2 2 -114883142400 1110921.5 00:00:00.000'
+UTC	SELECT julianday('9999-04-08')	5373216.5
+UTC	SELECT unixepoch('1827-02-23', 'weekday 4', 'ceiling', '-21 months')	-4562697600
+UTC	SELECT julianday('-3009-12-27 11:53:54', 'start of year')	622045.5
+UTC	SELECT unixepoch('1970-06-04 01:20:15', '-214 days')	-5179185
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '7205-10-23 18:55:11', 'start of year', 'ceiling', 'start of month')	'7205 001 00 6 6 165200688000 4352632.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0163-07-26')	'-0163 207 30 3 3 -67293158400 1661731.5 00:00:00.000'
+UTC	SELECT date('6630-01-25 05:37:34', '+12 months', 'start of month', '+34.73 hours')	'6631-01-02'
+UTC	SELECT unixepoch('2000-09-26', '+0.77 hours', 'ceiling', 'ceiling')	969929172
+UTC	SELECT date('2024-05-30', '-12 years', 'ceiling', '-68 days')	'2012-03-23'
+UTC	SELECT datetime('9003-08-23 13:50:48', 'start of year', 'floor', '+48.13 hours')	'9003-01-03 00:07:48'
+UTC	SELECT julianday('2000-05-29 19:53:55', 'start of year')	2451544.5
+UTC	SELECT date('8729-08-12', 'start of year', '-28 months', '+2 months')	'8726-11-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-13', 'start of year', '+21 months', '-266 days')	None
+UTC	SELECT julianday('9999-10-25', 'ceiling', 'ceiling', 'weekday 2')	5373417.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2971-03-16 22:49:20', 'floor')	'-2971 075 11 1 1 -155916407440 635999.450925926 22:49:20.000'
+UTC	SELECT julianday('9999-06-08 04:17:57', 'floor', '-3.62 hours')	5373277.528298611
+UTC	SELECT julianday('9604-07-23 15:23:23', 'ceiling', '+48.13 hours', '+22 months')	5229724.146655093
+UTC	SELECT datetime('1970-10-02 19:56:41', 'weekday 4')	'1970-10-08 19:56:41'
+UTC	SELECT unixepoch('2024-04-28 17:52:03', 'ceiling', '+28.00 hours', 'floor')	1714427523
+UTC	SELECT julianday('0001-08-15 13:43:46')	1721652.0720601853
+UTC	SELECT datetime('0001-03-01', '-22 days', 'start of month', 'weekday 5')	'0001-02-02 00:00:00'
+UTC	SELECT datetime('6779-02-15 00:19:07')	'6779-02-15 00:19:07'
+UTC	SELECT datetime('9999-08-14 02:19:39')	'9999-08-14 02:19:39'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-05-30 01:11:00', 'start of year', '+353 days')	'9999 354 51 1 1 253401264000 5373472.5 00:00:00.000'
+UTC	SELECT datetime('-1831-05-16 09:34:47')	'-1831-05-16 09:34:47'
+UTC	SELECT unixepoch('9999-07-14 19:32:57')	253387596777
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4010-07-25', '-12 months', 'start of month')	'4009 182 26 3 3 64360310400 3185498.5 00:00:00.000'
+UTC	SELECT julianday('-0948-05-15 05:01:13', 'start of year', '-151 days', 'floor')	1374658.5
+UTC	SELECT julianday('0001-12-19 01:42:26')	1721777.5711342592
+UTC	SELECT julianday('9999-12-28', '-1 years', '+4.91 hours', '+47.97 hours')	5373117.703333333
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-09-03', 'weekday 4', '+13.80 hours', 'weekday 1')	'9999 256 37 1 1 253392846480 5373375.075 13:48:00.000'
+UTC	SELECT datetime('2024-02-07 19:23:10', 'floor', 'start of month', 'floor')	'2024-02-01 00:00:00'
+UTC	SELECT datetime('0001-09-08', 'start of month')	'0001-09-01 00:00:00'
+UTC	SELECT date('-4444-03-11')	'-4444-03-11'
+UTC	SELECT julianday('3959-01-19 13:16:32')	3167073.053148148
+UTC	SELECT unixepoch('-0565-01-25')	-79994822400
+UTC	SELECT julianday('2000-06-15 07:24:10', '-16 years', 'start of year', '+6.45 hours')	2445700.76875
+UTC	SELECT datetime('0001-01-09', 'start of month', '-17 months')	'-0001-08-01 00:00:00'
+UTC	SELECT date('2024-05-11', 'start of month', 'floor')	'2024-05-01'
+UTC	SELECT julianday('2000-09-06', '+4.35 hours')	2451793.68125
+UTC	SELECT unixepoch('2024-07-03 07:04:12', 'weekday 4', 'start of month')	1719792000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-14', 'floor', 'floor', '-119 days')	'1999 351 50 5 5 945388800 2451529.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-10-21', 'floor')	972086400
+UTC	SELECT date('-0523-01-28', '-43.65 hours', 'start of month', '+33.82 hours')	'-0523-01-02'
+UTC	SELECT julianday('9999-03-15 17:38:10', 'weekday 6', '-6.31 hours', '-49.96 hours')	5373195.89025463
+UTC	SELECT unixepoch('0854-01-13 11:27:19', 'ceiling')	-35216425961
+UTC	SELECT unixepoch('6210-09-10 19:12:23', '-33.48 hours', 'start of year', 'start of month')	133801459200
+UTC	SELECT datetime('7857-03-13 02:44:17', 'ceiling')	'7857-03-13 02:44:17'
+UTC	SELECT unixepoch('0001-07-12', 'floor', 'start of month', 'weekday 3')	-62119699200
+UTC	SELECT unixepoch('0001-06-24', '-26.28 hours', 'start of year', 'start of year')	-62135596800
+UTC	SELECT date('0001-12-20 05:20:03', '-4 months', 'start of year', 'start of year')	'0001-01-01'
+UTC	SELECT datetime('2024-08-09', 'ceiling', 'floor')	'2024-08-09 00:00:00'
+UTC	SELECT datetime('9999-04-11', 'floor', '-350 days', 'start of year')	'9998-01-01 00:00:00'
+UTC	SELECT datetime('1970-05-02', '+15 months')	'1971-08-02 00:00:00'
+UTC	SELECT julianday('1978-09-29 01:00:27', 'weekday 5', 'ceiling', 'floor')	2443780.5419791667
+UTC	SELECT unixepoch('9999-02-28 11:30:48', '-19 months', 'weekday 3')	253325878248
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3513-07-03', '-27.15 hours', '+46.76 hours', 'floor')	'3513 184 26 4 4 48708243396 3004340.317083333 19:36:36.000'
+UTC	SELECT unixepoch('0001-09-22', 'weekday 6', '-11 years')	-62459942400
+UTC	SELECT unixepoch('2000-07-28', '+23 months', '-13.56 hours')	1025173584
+UTC	SELECT unixepoch('0001-02-18', 'start of year')	-62135596800
+UTC	SELECT date('-1901-09-17', '-26 months', '+45.09 hours', 'floor')	'-1903-07-18'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-02', '+17.68 hours')	'0001 153 22 6 6 -62122400352 1721578.236666667 17:40:48.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2200-12-31')	'2200 365 52 3 3 7289568000 2524957.5 00:00:00.000'
+UTC	SELECT date('1387-02-19', '+6 years', 'floor', 'ceiling')	'1393-02-19'
+UTC	SELECT date('2000-09-29 09:04:47', 'weekday 0', '-14.94 hours', '+191 days')	'2001-04-09'
+UTC	SELECT julianday('1970-06-10 00:27:09')	2440747.518854167
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-12-05')	'2024 340 49 4 4 1733356800 2460649.5 00:00:00.000'
+UTC	SELECT datetime('9999-05-12 08:14:21', 'start of year', '-18 years')	'9981-01-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '6904-08-13', 'floor', '-7 years')	'6897 225 32 2 2 155500560000 4240362.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-08-15', '+11 years', 'weekday 1', 'ceiling')	'2035 232 34 1 1 2071180800 2464559.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-01-27 00:10:47', 'start of month', 'floor', 'weekday 2')	946944000
+UTC	SELECT date('9999-01-29 20:45:11', 'start of year', '-354 days', 'weekday 5')	'9998-01-16'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-07-31', '+19 years')	'2043 212 30 5 5 2321913600 2467461.5 00:00:00.000'
+UTC	SELECT date('0001-05-08')	'0001-05-08'
+UTC	SELECT unixepoch('3105-07-18 15:01:00')	35834281260
+UTC	SELECT datetime('9999-08-04', 'start of month', '-19.03 hours')	'9999-07-31 04:58:12'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0600-10-11 11:12:06')	'0600 284 40 6 6 -43208513274 1940488.966736111 11:12:06.000'
+UTC	SELECT unixepoch('9999-01-15 07:02:52')	253371999772
+UTC	SELECT unixepoch('9999-09-23 00:14:51', '-18 years')	252825668091
+UTC	SELECT datetime('2024-08-08 07:35:14')	'2024-08-08 07:35:14'
+UTC	SELECT datetime('0001-07-29 02:32:47', 'weekday 3')	'0001-08-01 02:32:47'
+UTC	SELECT datetime('0001-06-22', 'floor', '-44.77 hours')	'0001-06-20 03:13:48'
+UTC	SELECT julianday('9999-05-06 05:07:39', '-32.60 hours', 'start of month', '-59 days')	5373180.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2789-08-13', 'weekday 5', '-18.48 hours', 'start of month')	'-2789 213 31 1 1 -150161212800 702610.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '5799-09-11 09:41:53', 'floor')	'5799 254 36 3 3 120853503713 3839354.904085648 09:41:53.000'
+UTC	SELECT date('0001-10-11 20:39:45')	'0001-10-11'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2313-09-31', 'weekday 3', 'weekday 2', 'floor')	'2313 280 40 2 2 10848124800 2566144.5 00:00:00.000'
+UTC	SELECT julianday('7157-08-21 10:37:49', 'ceiling', 'ceiling', 'ceiling')	4335332.942928241
+UTC	SELECT datetime('9999-12-07', 'ceiling')	'9999-12-07 00:00:00'
+UTC	SELECT julianday('-4203-04-21 22:17:37', 'weekday 4')	186063.42890046295
+UTC	SELECT date('0001-10-16', 'ceiling', 'floor')	'0001-10-16'
+UTC	SELECT unixepoch('-0247-04-09 07:15:41', '-130 days', '+6 months', '+2 years')	-69885737059
+UTC	SELECT datetime('2024-07-30', 'start of year')	'2024-01-01 00:00:00'
+UTC	SELECT datetime('-1951-01-10 21:15:38', '+40 days', '-11 years', 'start of year')	'-1962-01-01 00:00:00'
+UTC	SELECT date('-0699-05-04 14:58:30', 'floor', '+3 years')	'-0696-05-04'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-08-14 05:44:29', 'floor')	'2024 227 33 3 3 1723614269 2460536.739224537 05:44:29.000'
+UTC	SELECT datetime('1970-01-13 03:18:22')	'1970-01-13 03:18:22'
+UTC	SELECT datetime('9999-12-13 14:10:31')	'9999-12-13 14:10:31'
+UTC	SELECT unixepoch('-1335-01-14 19:47:29')	-104294491951
+UTC	SELECT date('2000-08-13 05:38:48', '-29.85 hours')	'2000-08-11'
+UTC	SELECT unixepoch('-2314-05-16 23:39:38', '-34.97 hours', 'start of year', '-18 months')	-135237340800
+UTC	SELECT date('1970-09-22 21:37:34', '-44.62 hours', 'start of month')	'1970-09-01'
+UTC	SELECT julianday('2000-02-17 10:25:39', 'weekday 0', '-45.83 hours')	2451593.0248958333
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2380-10-02', 'start of year', 'ceiling')	'-2380 001 00 3 3 -137272752000 851782.5 00:00:00.000'
+UTC	SELECT datetime('1970-01-15')	'1970-01-15 00:00:00'
+UTC	SELECT datetime('0001-03-22', '+84 days', '+5 months', '-9 years')	'-0008-11-14 00:00:00'
+UTC	SELECT julianday('0001-06-24')	1721599.5
+UTC	SELECT unixepoch('2000-12-23 01:18:58', 'weekday 4', '+176 days', '+10 years')	1308705538
+UTC	SELECT datetime('1970-11-08', 'floor')	'1970-11-08 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-04 21:31:45')	'9999 004 01 1 1 253371101505 5373123.397048611 21:31:45.000'
+UTC	SELECT date('0001-09-21', 'start of year', 'ceiling', '+392 days')	'0002-01-28'
+UTC	SELECT unixepoch('1970-10-09 13:50:56')	24328256
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-04-21', 'floor')	'1970 111 16 2 2 9504000 2440697.5 00:00:00.000'
+UTC	SELECT datetime('2000-05-09', '-9.79 hours', '-255 days', 'start of year')	'1999-01-01 00:00:00'
+UTC	SELECT julianday('2919-08-05', 'ceiling', 'start of month')	2787414.5
+UTC	SELECT julianday('-1448-09-03 03:21:46')	1192434.6401157407
+UTC	SELECT date('0001-06-01', 'start of year')	'0001-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-12-23', 'ceiling', 'weekday 3', 'ceiling')	'1970 357 51 3 3 30758400 2440943.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-07-19', '-24 months', '-18 years', 'ceiling')	332812800
+UTC	SELECT datetime('0001-10-20', '+30.79 hours')	'0001-10-21 06:47:24'
+UTC	SELECT date('4758-12-25 11:12:46', 'floor', '+51 days')	'4759-02-14'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-12-31 16:37:28', '+27.83 hours', '+5 months')	'2001 152 22 5 5 991427236 2452062.352268518 20:27:16.000'
+UTC	SELECT datetime('-0379-05-29', '-24 months', 'floor')	'-0381-05-29 00:00:00'
+UTC	SELECT julianday('-1570-07-18', 'weekday 4', 'ceiling', 'weekday 0')	1147830.5
+UTC	SELECT date('2024-11-04', 'ceiling', '-294 days', 'weekday 0')	'2024-01-21'
+UTC	SELECT date('2024-11-05', '-6 years', 'ceiling')	'2018-11-05'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-10-08', '+35 days', '+2.63 hours')	'2024 317 46 2 2 1731379068 2460626.609583333 02:37:48.000'
+UTC	SELECT unixepoch('1970-07-08 19:17:26', '-15 months', 'floor')	-23085754
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-11', 'start of month', 'floor')	'2000 092 13 6 6 954547200 2451635.5 00:00:00.000'
+UTC	SELECT datetime('0001-12-03', '+4 years')	'0005-12-03 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-03-23', 'weekday 1')	'0001 085 13 1 1 -62128339200 1721509.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-04-26 13:29:11')	1714138151
+UTC	SELECT datetime('-1889-07-10', 'weekday 6', 'weekday 5')	'-1889-07-17 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0882-08-01')	'-0882 213 30 4 4 -89982144000 1399127.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-09-03', 'weekday 1')	1725840000
+UTC	SELECT datetime('1970-04-25', '-14.47 hours', 'floor', 'floor')	'1970-04-24 09:31:48'
+UTC	SELECT datetime('9999-12-26', '+2 months', 'ceiling', '-17 years')	None
+UTC	SELECT date('-0607-07-26 05:59:43', 'start of month')	'-0607-07-01'
+UTC	SELECT date('-0645-07-19', 'floor')	'-0645-07-19'
+UTC	SELECT unixepoch('1970-08-01 19:19:56', '+8 years', 'start of year', 'ceiling')	252460800
+UTC	SELECT datetime('0074-05-17 19:12:05', 'start of month', '+19 years', '-8 months')	'0092-09-01 00:00:00'
+UTC	SELECT datetime('2000-02-08 22:56:06', '-349 days', 'ceiling')	'1999-02-24 22:56:06'
+UTC	SELECT datetime('9999-11-19', 'ceiling', '-35.85 hours', 'ceiling')	'9999-11-17 12:09:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-04-02 17:22:55', 'floor', 'start of year')	'0001 001 01 1 1 -62135596800 1721425.5 00:00:00.000'
+UTC	SELECT unixepoch('-3631-04-04 00:06:06')	-176742431634
+UTC	SELECT date('2000-04-17 16:10:45', '-156 days')	'1999-11-13'
+UTC	SELECT date('2266-11-20 05:57:12', 'weekday 6', '+228 days', '-30.98 hours')	'2267-07-08'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3083-02-12')	'-3083 043 06 5 5 -159453619200 595059.5 00:00:00.000'
+UTC	SELECT date('-1132-12-08 04:12:13', 'start of month', '+7 days')	'-1132-12-08'
+UTC	SELECT julianday('1970-08-25', 'start of year')	2440587.5
+UTC	SELECT unixepoch('0001-04-28 17:46:46')	-62125423994
+UTC	SELECT unixepoch('3981-03-30', 'ceiling', 'floor', '-10 months')	63442396800
+UTC	SELECT datetime('-0567-11-20 03:06:41', '-11.56 hours')	'-0567-11-19 15:33:05'
+UTC	SELECT julianday('0001-11-26 05:30:04', '+16.38 hours', 'weekday 1')	1721755.411712963
+UTC	SELECT datetime('0001-12-23', '+17 years', 'start of year', '-19.94 hours')	'0017-12-31 04:03:36'
+UTC	SELECT datetime('0001-05-30')	'0001-05-30 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-01-03 11:39:20', 'floor', '+30 months', 'weekday 1')	'1972 185 27 1 1 79011560 2441501.985648148 11:39:20.000'
+UTC	SELECT unixepoch('-0150-12-06', 'start of month', '+20 years')	-66240720000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-18')	'9999 108 15 7 0 253380009600 5373226.5 00:00:00.000'
+UTC	SELECT julianday('1970-11-19 03:13:47')	2440909.634571759
+UTC	SELECT unixepoch('-1622-03-20 07:55:33', '-314 days')	-113372928267
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-25 20:16:52', 'ceiling')	'0001 206 30 3 3 -62117811788 1721631.345046296 20:16:52.000'
+UTC	SELECT datetime('-1187-04-11', '-27.71 hours', '-23 months', '-4 months')	'-1189-01-09 20:17:24'
+UTC	SELECT unixepoch('3789-03-11')	57408134400
+UTC	SELECT datetime('1970-07-16')	'1970-07-16 00:00:00'
+UTC	SELECT date('2000-04-23 10:14:46')	'2000-04-23'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-02-14', 'weekday 3', 'weekday 1')	'2024 050 08 1 1 1708300800 2460359.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4319-11-17', 'ceiling')	'4319 321 46 1 1 74154873600 3298861.5 00:00:00.000'
+UTC	SELECT date('0001-07-28', '+6.42 hours', 'weekday 1')	'0001-07-30'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-01-29', '+26 months', 'weekday 1', '+23 months')	'0005 062 09 4 4 -62004096000 1722947.5 00:00:00.000'
+UTC	SELECT unixepoch('9999-11-15')	253398240000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3867-11-25', 'ceiling')	'3867 329 47 1 1 59891875200 3133780.5 00:00:00.000'
+UTC	SELECT julianday('0001-01-24', '-46.33 hours')	1721446.5695833333
+UTC	SELECT datetime('9999-03-12', 'floor')	'9999-03-12 00:00:00'
+UTC	SELECT unixepoch('9999-10-09')	253395043200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-10-28 23:42:03', 'weekday 2', 'start of month', 'start of month')	'2000 275 39 7 0 970358400 2451818.5 00:00:00.000'
+UTC	SELECT julianday('0001-12-04 18:43:25')	1721763.2801504629
+UTC	SELECT unixepoch('0001-02-22', '+4.77 hours')	-62131086828
+UTC	SELECT julianday('1970-01-04')	2440590.5
+UTC	SELECT datetime('2024-05-24 07:40:48')	'2024-05-24 07:40:48'
+UTC	SELECT date('-0500-06-05', '-165 days')	'-0501-12-22'
+UTC	SELECT unixepoch('2393-07-10', 'weekday 2', '-13 years')	12955075200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-03-25', 'ceiling')	'0001 084 12 7 0 -62128425600 1721508.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-09-12 02:12:35', 'start of year', '+41.43 hours')	1704216348
+UTC	SELECT unixepoch('9999-07-03 17:37:54')	253386639474
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-08-21', '+4 years', 'start of month', 'weekday 5')	'2028 217 31 5 5 1848960000 2461987.5 00:00:00.000'
+UTC	SELECT julianday('2024-07-21')	2460512.5
+UTC	SELECT date('2000-12-24 06:00:57', 'weekday 2', '+17 years', 'weekday 3')	'2017-12-27'
+UTC	SELECT unixepoch('2000-02-05 12:39:07', 'floor', '-249 days', '+19 years')	1527856747
+UTC	SELECT date('9999-08-26', 'ceiling', '+13 years')	None
+UTC	SELECT julianday('2000-07-06 06:56:54', '+5 years')	2453557.789513889
+UTC	SELECT unixepoch('9999-09-18', 'ceiling')	253393228800
+UTC	SELECT julianday('0001-04-08', '-269 days')	1721253.5
+UTC	SELECT unixepoch('1970-10-14')	24710400
+UTC	SELECT julianday('0840-01-13 11:04:10')	2027875.961226852
+UTC	SELECT datetime('2000-09-24 14:17:45', 'floor', 'ceiling', 'start of month')	'2000-09-01 00:00:00'
+UTC	SELECT date('2000-07-02', 'start of month', 'floor', 'floor')	'2000-07-01'
+UTC	SELECT unixepoch('9999-07-25 01:40:41', '+4 years', 'weekday 6', '+0 years')	None
+UTC	SELECT unixepoch('9999-11-28 22:34:17', 'floor', 'start of year')	253370764800
+UTC	SELECT datetime('4917-01-04 06:39:25', 'start of month', '-48.57 hours')	'4916-12-29 23:25:48'
+UTC	SELECT unixepoch('2000-08-21 21:46:12', '+15 years')	1440193572
+UTC	SELECT unixepoch('9999-10-22 05:42:19', '+2 years', 'floor', '+369 days')	None
+UTC	SELECT julianday('0001-08-18', '-36.68 hours')	1721652.9716666667
+UTC	SELECT julianday('2000-05-27 20:59:31', 'floor', 'floor')	2451692.374664352
+UTC	SELECT datetime('9999-12-16', 'weekday 4')	'9999-12-16 00:00:00'
+UTC	SELECT date('1970-01-02', '+127 days', '+2 months', '+2 years')	'1972-07-09'
+UTC	SELECT unixepoch('1970-02-20 09:13:02', 'ceiling')	4353182
+UTC	SELECT julianday('1970-10-20', '+24.35 hours', 'start of year', '+200 days')	2440787.5
+UTC	SELECT date('2000-09-05', '-272 days')	'1999-12-08'
+UTC	SELECT julianday('9999-05-15', '-30.77 hours', 'ceiling')	5373252.2179166665
+UTC	SELECT datetime('8967-04-27', 'floor', 'ceiling', 'floor')	'8967-04-27 00:00:00'
+UTC	SELECT datetime('1970-09-02')	'1970-09-02 00:00:00'
+UTC	SELECT date('0001-07-07', '-27.74 hours', 'weekday 1', '-4 years')	'-0003-07-09'
+UTC	SELECT unixepoch('2000-11-01 14:32:49', 'floor')	973089169
+UTC	SELECT date('0001-05-19 01:44:18', '+7 years', 'start of month')	'0008-05-01'
+UTC	SELECT date('0001-06-19')	'0001-06-19'
+UTC	SELECT date('-4520-01-05 00:57:38', '+31.90 hours', 'start of month', 'weekday 3')	'-4520-01-07'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-01-13')	'1970 013 02 2 2 1036800 2440599.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-04 11:59:42', 'floor')	'0001 155 23 1 1 -62122248018 1721579.999791667 11:59:42.000'
+UTC	SELECT datetime('5651-10-17', '+26 months')	'5653-12-17 00:00:00'
+UTC	SELECT unixepoch('0001-09-05', 'floor')	-62114256000
+UTC	SELECT datetime('9999-12-05 18:59:10', '+14 years')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-24 20:09:21', '+116 days', 'weekday 1', 'ceiling')	'0001 295 43 1 1 -62110122639 1721720.339826389 20:09:21.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-06-15', 'floor', 'start of month', 'ceiling')	'9999 152 22 2 2 253383811200 5373270.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9344-12-04 09:51:06', 'floor', 'start of year', 'floor')	'9344 001 00 3 3 232700947200 5133885.5 00:00:00.000'
+UTC	SELECT date('-1682-10-28', 'ceiling', '+14.83 hours', '+9 months')	'-1681-07-28'
+UTC	SELECT date('0757-10-27', '-17 years', 'weekday 2')	'0740-10-29'
+UTC	SELECT unixepoch('5912-03-13', 'weekday 4', 'start of month', 'floor')	124402608000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-02-05 21:57:42')	'1970 036 05 4 4 3103062 2440623.415069445 21:57:42.000'
+UTC	SELECT julianday('0001-05-18 16:04:36', 'ceiling', 'floor', '-12 years')	1717180.169861111
+UTC	SELECT julianday('1970-10-30')	2440889.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-09-01 03:38:00')	'2024 245 35 7 0 1725161880 2460554.651388889 03:38:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-17', '+20 months')	'0003 076 11 1 1 -62066044800 1722230.5 00:00:00.000'
+UTC	SELECT julianday('2000-04-10', '+28 months', 'start of month')	2452487.5
+UTC	SELECT julianday('1970-02-02', '-1.21 hours', '+20 months')	2441226.4495833335
+UTC	SELECT datetime('3557-02-17 00:23:04')	'3557-02-17 00:23:04'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-05-30 19:31:07', 'ceiling', '+8 months', '+6 years')	'2031 030 04 4 4 1927567867 2462897.313275463 19:31:07.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-12-05 05:25:14')	'0001 339 49 3 3 -62106374086 1721763.725856482 05:25:14.000'
+UTC	SELECT unixepoch('3108-10-16 13:40:39', '-47.19 hours')	35936576955
+UTC	SELECT unixepoch('5041-02-12 07:24:56', 'weekday 4')	96915597896
+UTC	SELECT julianday('2024-03-21', '+11 months')	2460727.5
+UTC	SELECT date('2024-07-27 14:46:33')	'2024-07-27'
+UTC	SELECT datetime('2000-01-19', '-8 years', '-5 years', '-7 months')	'1986-06-19 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-05 09:01:43', '-3.15 hours', 'start of month', '+344 days')	'0002 161 23 1 1 -62090236800 1721950.5 00:00:00.000'
+UTC	SELECT datetime('2024-11-24', 'start of year', '-1 years')	'2023-01-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-11')	'0001 162 24 1 1 -62121686400 1721586.5 00:00:00.000'
+UTC	SELECT julianday('-0687-07-18', '+9 years', 'start of year')	1473425.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-02-15', 'start of year', 'start of year', 'ceiling')	'1970 001 00 4 4 0 2440587.5 00:00:00.000'
+UTC	SELECT date('9999-11-30 07:43:55', '-193 days', '-152 days')	'9998-12-20'
+UTC	SELECT julianday('2000-03-06 13:40:02', '-18 months', 'start of year', '+18 months')	2451360.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-07-10 19:17:18', 'start of month')	'2000 183 26 6 6 962409600 2451726.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9729-01-08 23:23:00', 'start of year', '-266 days')	'9728 101 14 6 6 244827446400 5274238.5 00:00:00.000'
+UTC	SELECT date('1970-10-03 18:55:08', 'floor')	'1970-10-03'
+UTC	SELECT datetime('2024-10-10')	'2024-10-10 00:00:00'
+UTC	SELECT datetime('-2063-09-01 06:36:55', '+15 years', '+11 years', 'floor')	'-2037-09-01 06:36:55'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-02-19', 'ceiling')	'2000 050 07 6 6 950918400 2451593.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-12-04 05:32:07', 'start of month')	975628800
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-04-20 23:27:14')	'1970 110 16 1 1 9502034 2440697.47724537 23:27:14.000'
+UTC	SELECT datetime('3261-11-10', 'floor')	'3261-11-10 00:00:00'
+UTC	SELECT date('0001-12-29', '-26 months')	'-0001-10-29'
+UTC	SELECT unixepoch('-3392-01-03 14:07:41', '+9 years')	-168924131539
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4335-12-18 00:36:32')	'4335 352 50 3 3 74662475792 3304736.525370371 00:36:32.000'
+UTC	SELECT unixepoch('-0549-09-01 06:12:42')	-79470956838
+UTC	SELECT julianday('2361-01-26')	2583422.5
+UTC	SELECT unixepoch('2000-02-14 20:42:10')	950560930
+UTC	SELECT datetime('1970-12-26', '-25 days')	'1970-12-01 00:00:00'
+UTC	SELECT date('-3963-06-26', 'weekday 2', 'floor')	'-3963-06-30'
+UTC	SELECT julianday('9066-11-28 15:02:22', '-28.11 hours')	5032678.955393518
+UTC	SELECT date('1163-09-17 23:45:03')	'1163-09-17'
+UTC	SELECT datetime('5258-09-25', '+14.54 hours', '+27.06 hours')	'5258-09-26 17:36:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4247-05-21 01:35:39', 'ceiling', 'start of year')	'-4247 001 01 1 1 -196189516800 169875.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-06-19 07:33:33', '-10 years', 'start of year', 'ceiling')	'1960 001 00 5 5 -315619200 2436934.5 00:00:00.000'
+UTC	SELECT julianday('2024-01-25', 'weekday 3', 'weekday 2', '-230 days')	2460116.5
+UTC	SELECT date('2000-10-03')	'2000-10-03'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-08-06 23:56:32', '+124 days')	'1970 342 49 2 2 29548592 2440929.497592593 23:56:32.000'
+UTC	SELECT datetime('9999-07-19')	'9999-07-19 00:00:00'
+UTC	SELECT julianday('0001-01-12 08:57:48', 'start of year', '+114 days')	1721539.5
+UTC	SELECT julianday('2000-06-04', '-19 months', 'start of month', 'start of month')	2451118.5
+UTC	SELECT unixepoch('2000-06-02 02:28:15', 'ceiling', 'ceiling', '+176 days')	975119295
+UTC	SELECT julianday('7627-08-19', 'ceiling')	4506994.5
+UTC	SELECT julianday('8488-09-18', 'floor', 'weekday 1')	4821501.5
+UTC	SELECT date('1970-01-08', 'start of month')	'1970-01-01'
+UTC	SELECT datetime('3476-01-21 01:59:08', 'floor', '-143 days', 'floor')	'3475-08-31 01:59:08'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9271-08-22 23:06:50', '+17 years')	'9288 235 33 7 0 230954108810 5113667.463078704 23:06:50.000'
+UTC	SELECT julianday('7180-08-21')	4343733.5
+UTC	SELECT datetime('-1107-07-16', '-357 days')	'-1108-07-24 00:00:00'
+UTC	SELECT unixepoch('0001-01-22')	-62133782400
+UTC	SELECT julianday('9999-11-05', 'weekday 3', 'ceiling', 'floor')	5373432.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4737-11-19 14:39:43')	'4737 323 46 5 5 87345959983 3451536.110914352 14:39:43.000'
+UTC	SELECT julianday('1970-02-17', '+16 years')	2446478.5
+UTC	SELECT date('7613-05-28 00:40:28', '+6 years', '-23 months')	'7617-06-28'
+UTC	SELECT julianday('-3071-05-11')	599530.5
+UTC	SELECT julianday('-2496-01-19', 'start of month')	809413.5
+UTC	SELECT unixepoch('2024-12-31 11:21:35', '-10 years', 'start of month')	1417392000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2724-04-25', 'floor', '-257 days', 'floor')	'2723 224 32 7 0 23781600000 2715837.5 00:00:00.000'
+UTC	SELECT datetime('-2331-10-30')	'-2331-10-30 00:00:00'
+UTC	SELECT julianday('2000-02-12', '-27 months')	2450764.5
+UTC	SELECT datetime('9999-01-07', 'floor', '-25 months', '+16 years')	None
+UTC	SELECT julianday('2024-07-13 18:34:03', 'ceiling')	2460505.273645833
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-01 00:21:30', 'start of year', '+45 days')	'9999 046 07 1 1 253374652800 5373164.5 00:00:00.000'
+UTC	SELECT unixepoch('0001-04-03 04:26:15', 'floor', '-9 months')	-62151305625
+UTC	SELECT datetime('9999-02-14 12:39:27', '+6 years')	None
+UTC	SELECT date('0001-10-09')	'0001-10-09'
+UTC	SELECT unixepoch('1970-12-22 13:34:31', '+0.91 hours', 'start of year', '+6 months')	15638400
+UTC	SELECT unixepoch('4512-02-17')	80221795200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0507-11-26', 'floor', '+18 months')	'0509 146 20 7 0 -46092153600 1907113.5 00:00:00.000'
+UTC	SELECT julianday('1970-05-31', 'start of year')	2440587.5
+UTC	SELECT datetime('9999-12-01', 'weekday 1')	'9999-12-06 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-10-12 12:06:39', 'start of year')	'1970 001 00 4 4 0 2440587.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0214-04-13 07:56:15', '+37.83 hours', 'start of year')	'0214 001 00 6 6 -55414022400 1799221.5 00:00:00.000'
+UTC	SELECT julianday('0001-06-02')	1721577.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-05-14 17:56:49', 'start of month')	'1970 121 17 5 5 10368000 2440707.5 00:00:00.000'
+UTC	SELECT julianday('9999-05-01 09:24:03', 'ceiling', '+6 months', '-39.57 hours')	5373422.2429513885
+UTC	SELECT datetime('2024-10-18 15:01:27', 'floor', '+2 years', 'weekday 5')	'2026-10-23 15:01:27'
+UTC	SELECT julianday('-2387-12-15 10:51:28', 'floor')	849574.9524074075
+UTC	SELECT datetime('0089-08-11 01:41:23', '+14.01 hours')	'0089-08-11 15:41:59'
+UTC	SELECT date('2000-09-11 23:29:35', 'floor', 'floor')	'2000-09-11'
+UTC	SELECT datetime('-4053-11-05 12:47:18', '+0 years', 'floor')	'-4053-11-05 12:47:18'
+UTC	SELECT julianday('8752-12-12 23:53:15', '-39.98 hours', '-16 years')	4912162.829479166
+UTC	SELECT julianday('2000-03-30')	2451633.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-28 03:26:56', 'start of year', '+32.63 hours', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT date('2000-02-16', 'weekday 1', '-31.14 hours')	'2000-02-19'
+UTC	SELECT julianday('-4213-12-06', '-2.88 hours', '+2.40 hours')	182632.48
+UTC	SELECT datetime('-2555-10-12 21:22:28', 'weekday 0')	'-2555-10-12 21:22:28'
+UTC	SELECT date('0001-10-13 04:04:23', '+24 months')	'0003-10-13'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9830-09-01', 'start of year')	'9830 001 00 5 5 248037638400 5311393.5 00:00:00.000'
+UTC	SELECT date('2000-11-04', '-257 days')	'2000-02-21'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2546-08-26')	'-2546 238 34 6 6 -142490707200 791389.5 00:00:00.000'
+UTC	SELECT date('-0512-01-29', 'start of month', '+16.07 hours', '-58 days')	'-0513-11-04'
+UTC	SELECT datetime('2024-07-03', '-374 days', 'weekday 5')	'2023-06-30 00:00:00'
+UTC	SELECT unixepoch('9999-04-02')	253378627200
+UTC	SELECT date('-0935-11-01')	'-0935-11-01'
+UTC	SELECT datetime('1970-06-11', '-7.09 hours', 'floor', '+3 years')	'1973-06-10 16:54:36'
+UTC	SELECT unixepoch('1970-07-24', '-234 days')	-2592000
+UTC	SELECT datetime('2024-04-19', 'start of year', 'start of month')	'2024-01-01 00:00:00'
+UTC	SELECT datetime('1526-05-07 14:46:55', 'weekday 6', 'ceiling')	'1526-05-08 14:46:55'
+UTC	SELECT julianday('-2288-12-08')	885726.5
+UTC	SELECT unixepoch('9999-02-03 16:00:30', 'start of month', 'start of year', 'start of year')	253370764800
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-12-15', '-393 days', 'weekday 0')	'1969 327 46 7 0 -3369600 2440548.5 00:00:00.000'
+UTC	SELECT date('4680-05-08', '+6 years', '-22 months')	'4684-07-08'
+UTC	SELECT julianday('9999-10-25 01:30:47', 'floor', '+275 days', '+286 days')	None
+UTC	SELECT date('0001-06-28', '+62 days', 'ceiling', '+11 years')	'0012-08-29'
+UTC	SELECT unixepoch('2024-02-14 22:58:44')	1707951524
+UTC	SELECT unixepoch('2000-07-13 03:39:46', '+27 months', 'weekday 4', 'floor')	1034825986
+UTC	SELECT unixepoch('4299-11-06', '-289 days')	73497888000
+UTC	SELECT julianday('5282-03-07 17:15:36', 'floor')	3650337.2191666667
+UTC	SELECT date('0001-11-30', 'start of year', '-28.00 hours', 'start of year')	'0000-01-01'
+UTC	SELECT unixepoch('7321-09-02')	168882364800
+UTC	SELECT datetime('2000-02-25', '-29 months', 'weekday 6')	'1997-09-27 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-06-11', 'ceiling')	'2000 163 23 7 0 960681600 2451706.5 00:00:00.000'
+UTC	SELECT date('4286-04-22')	'4286-04-22'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-11-05 21:47:42', '-9 months')	'1970 036 05 4 4 3102462 2440623.408125 21:47:42.000'
+UTC	SELECT date('9312-11-17 12:51:21', '-197 days', '+25 months', 'start of year')	'9314-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-05-26 21:18:37')	'2000 147 21 5 5 959375917 2451691.387928241 21:18:37.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-26 08:29:47', 'start of year', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT datetime('2000-11-03 22:16:41')	'2000-11-03 22:16:41'
+UTC	SELECT date('6937-06-13')	'6937-06-13'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4171-06-13 06:31:32', 'start of month', '-6 months', 'floor')	'4170 335 48 6 6 69454195200 3244455.5 00:00:00.000'
+UTC	SELECT unixepoch('9999-04-11 22:26:45', '+28.94 hours')	253379589789
+UTC	SELECT date('2504-07-31')	'2504-07-31'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '8674-09-28 18:00:06')	'8674 271 39 1 1 211581223206 4889444.250069444 18:00:06.000'
+UTC	SELECT date('-3602-03-05')	'-3602-03-05'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3337-12-04', 'start of year')	'3337 001 00 2 2 43138396800 2939874.5 00:00:00.000'
+UTC	SELECT datetime('1142-04-13 14:49:56', '-166 days', '-16 months', 'start of year')	'1140-01-01 00:00:00'
+UTC	SELECT date('2024-04-15')	'2024-04-15'
+UTC	SELECT julianday('1970-09-09 18:29:18', 'start of month', 'ceiling', 'ceiling')	2440830.5
+UTC	SELECT julianday('3710-08-28')	3076348.5
+UTC	SELECT julianday('2000-03-11', 'ceiling', '+8 months')	2451859.5
+UTC	SELECT date('0001-02-28 17:26:42')	'0001-02-28'
+UTC	SELECT datetime('1970-07-25', '+18 years', 'ceiling')	'1988-07-25 00:00:00'
+UTC	SELECT unixepoch('9999-11-07 23:52:35', '+42.44 hours', 'start of month', '-31.27 hours')	253396917828
+UTC	SELECT unixepoch('1970-02-13 01:32:47', '-378 days', 'floor')	-28938433
+UTC	SELECT julianday('0001-05-07')	1721551.5
+UTC	SELECT unixepoch('-2983-12-13', 'start of year', '-8.71 hours', '+37.79 hours')	-156301469712
+UTC	SELECT julianday('2000-09-27 20:56:17', 'weekday 6', 'weekday 0')	2451819.3724189815
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3498-10-29', 'ceiling')	'3498 302 43 6 6 48245068800 2998979.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-09-09', '+24.29 hours', '-7 months', '-12 years')	'1958 041 06 1 1 -375234156 2436244.512083333 00:17:24.000'
+UTC	SELECT date('6200-12-04', '+29.10 hours')	'6200-12-05'
+UTC	SELECT julianday('2024-08-05 21:15:44', 'ceiling', '-8 years')	2457606.385925926
+UTC	SELECT datetime('0001-10-08 13:10:33', '-12.93 hours')	'0001-10-08 00:14:45'
+UTC	SELECT datetime('7633-03-06 07:20:19', 'floor', '+15 months')	'7634-06-06 07:20:19'
+UTC	SELECT datetime('5031-08-13', 'ceiling', 'start of month')	'5031-08-01 00:00:00'
+UTC	SELECT unixepoch('0001-01-27', '-7 months', '+12 months')	-62120304000
+UTC	SELECT unixepoch('9999-06-20', 'ceiling', 'floor', 'start of year')	253370764800
+UTC	SELECT date('0001-02-25', 'ceiling', 'ceiling')	'0001-02-25'
+UTC	SELECT datetime('2024-10-21 22:57:18')	'2024-10-21 22:57:18'
+UTC	SELECT datetime('7192-09-20', 'start of month')	'7192-09-01 00:00:00'
+UTC	SELECT datetime('8088-01-08 17:56:32', 'ceiling')	'8088-01-08 17:56:32'
+UTC	SELECT date('2000-11-03 10:53:39', 'weekday 2', 'start of month', '+19 years')	'2019-11-01'
+UTC	SELECT datetime('0001-02-02')	'0001-02-02 00:00:00'
+UTC	SELECT date('9999-05-26', 'start of year')	'9999-01-01'
+UTC	SELECT date('2024-04-20', 'weekday 0', '+15 years')	'2039-04-21'
+UTC	SELECT julianday('9999-02-13', '+6 months', '-236 days')	5373107.5
+UTC	SELECT datetime('9999-07-28 13:38:55', '+19.51 hours')	'9999-07-29 09:09:31'
+UTC	SELECT julianday('9999-02-03 22:00:55', 'ceiling', 'weekday 4')	5373154.417303241
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-11-23 03:12:59', '+41 days', '-16 years')	'-0014 003 00 5 5 -62608798021 1715948.634016204 03:12:59.000'
+UTC	SELECT date('2000-05-02', 'floor', 'ceiling')	'2000-05-02'
+UTC	SELECT unixepoch('0233-06-13 12:09:15', 'start of year', '-18 years', '+18.22 hours')	-55382420808
+UTC	SELECT date('4770-12-22 11:57:27', 'weekday 4')	'4770-12-24'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-12 13:13:03', 'ceiling')	'0001 193 28 4 4 -62118960417 1721618.050729167 13:13:03.000'
+UTC	SELECT julianday('3453-12-21 21:37:30', '+16 years')	2988441.4010416665
+UTC	SELECT unixepoch('2024-03-30')	1711756800
+UTC	SELECT unixepoch('9999-07-31 23:20:06', 'weekday 1')	253389252006
+UTC	SELECT unixepoch('0838-01-10 01:00:03', '+6.87 hours')	-35721619665
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-11-16', 'weekday 3', 'start of year', 'start of month')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT unixepoch('0001-12-21 14:24:56', 'floor', '-67 days', 'weekday 5')	-62110402504
+UTC	SELECT date('0001-08-01', '-71 days', '+0 months', 'weekday 2')	'0001-05-22'
+UTC	SELECT date('1970-01-03 05:50:02', '-14.47 hours', 'floor', '-0.12 hours')	'1970-01-02'
+UTC	SELECT unixepoch('2000-08-20 20:24:28', '-9 years')	682719868
+UTC	SELECT julianday('1970-03-06', '+341 days', 'floor', '-170 days')	2440822.5
+UTC	SELECT datetime('9999-03-10 22:24:06', '-1 years', 'start of month', '-11 years')	'9987-03-01 00:00:00'
+UTC	SELECT unixepoch('3509-12-29 13:12:11', '-43 days', 'start of year', '-23 months')	48505651200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0442-03-30 13:35:10')	'-0442 089 12 7 0 -76107723890 1559711.066087963 13:35:10.000'
+UTC	SELECT julianday('-3014-03-31 13:23:32', 'floor', 'ceiling')	620309.0580092593
+UTC	SELECT date('1970-09-15')	'1970-09-15'
+UTC	SELECT date('1970-04-09', 'start of month', '+5.03 hours')	'1970-04-01'
+UTC	SELECT unixepoch('1129-07-23 10:29:40')	-26521824620
+UTC	SELECT date('-1106-07-19', 'ceiling', 'start of month')	'-1106-07-01'
+UTC	SELECT date('-3589-01-26 20:37:07', 'weekday 0', 'start of year')	'-3589-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-15', '+9 months')	'9999 288 41 5 5 253395561600 5373406.5 00:00:00.000'
+UTC	SELECT unixepoch('-1955-02-03', 'start of month', 'start of month', '+242 days')	-123837379200
+UTC	SELECT date('0001-08-11')	'0001-08-11'
+UTC	SELECT datetime('9999-08-12', '+22 months')	None
+UTC	SELECT date('-2308-01-03', '+7 years')	'-2301-01-03'
+UTC	SELECT date('1970-04-09', 'floor', '+6 years')	'1976-04-09'
+UTC	SELECT unixepoch('0001-08-12 13:48:09', 'floor', 'start of year', '-36.17 hours')	-62135727012
+UTC	SELECT date('2024-04-14 13:46:05', 'start of month')	'2024-04-01'
+UTC	SELECT unixepoch('2000-12-07 19:25:35', 'start of month')	975628800
+UTC	SELECT unixepoch('0001-02-21 12:20:27')	-62131145973
+UTC	SELECT unixepoch('0001-03-02')	-62130412800
+UTC	SELECT unixepoch('1970-04-29 05:23:05')	10214585
+UTC	SELECT datetime('2000-04-25', 'ceiling', 'start of month', 'weekday 0')	'2000-04-02 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-03', 'weekday 1', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT unixepoch('0001-01-08 03:25:04', 'floor')	-62134979696
+UTC	SELECT date('2024-09-18 08:40:54', '+20 years', 'start of month', '+26 months')	'2046-11-01'
+UTC	SELECT unixepoch('1970-02-22 22:28:18')	4573698
+UTC	SELECT datetime('9999-09-30')	'9999-09-30 00:00:00'
+UTC	SELECT unixepoch('9999-07-03')	253386576000
+UTC	SELECT julianday('-1469-01-30 10:23:07', 'floor')	1184547.9327199075
+UTC	SELECT julianday('1970-07-26 16:58:44', 'start of year', 'start of month')	2440587.5
+UTC	SELECT datetime('2000-07-21 01:16:09', '+15 months')	'2001-10-21 01:16:09'
+UTC	SELECT date('-4306-06-03', 'weekday 5', 'start of month', '+6.92 hours')	'-4306-06-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-03-24', '-5 months')	'0000 298 43 2 2 -62141558400 1721356.5 00:00:00.000'
+UTC	SELECT date('2024-01-17 23:35:41', '-262 days', 'floor')	'2023-04-30'
+UTC	SELECT julianday('7960-05-15', 'start of month')	4628510.5
+UTC	SELECT unixepoch('2024-01-11 00:36:08', 'weekday 1', '+23 months')	1765758968
+UTC	SELECT julianday('-0854-05-10', '-21 months', '-18 years', 'weekday 6')	1402062.5
+UTC	SELECT date('1970-01-31 13:40:22', '-18 months', '+24.43 hours')	'1968-08-01'
+UTC	SELECT datetime('1970-05-04', 'start of year', '+54 days', 'floor')	'1970-02-24 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-05-24 14:31:18', 'ceiling', '+30 months', '-43.20 hours')	'0003 326 46 6 6 -62044375242 1722481.305069444 19:19:18.000'
+UTC	SELECT julianday('-1504-07-09', '-7 months')	1171712.5
+UTC	SELECT julianday('0001-02-12', '+34.32 hours', 'ceiling', '+5 years')	1723294.93
+UTC	SELECT julianday('9999-09-12 01:35:28', 'weekday 3')	5373376.566296296
+UTC	SELECT unixepoch('2024-11-31', 'start of year', 'weekday 4')	1704326400
+UTC	SELECT julianday('1970-04-20', '+53 days')	2440749.5
+UTC	SELECT julianday('1970-08-26 08:06:33', '+11.83 hours')	2440825.330798611
+UTC	SELECT julianday('-1751-10-20 00:24:51', '+111 days', '-311 days', 'floor')	1081612.5172569444
+UTC	SELECT date('0001-11-20', 'start of month')	'0001-11-01'
+UTC	SELECT unixepoch('2000-07-10', '-30.68 hours', 'start of year', 'start of month')	946684800
+UTC	SELECT unixepoch('2024-09-25 18:42:28', 'start of year', 'ceiling')	1704067200
+UTC	SELECT datetime('9999-03-02 03:20:50', 'floor', 'floor', 'start of month')	'9999-03-01 00:00:00'
+UTC	SELECT julianday('0001-06-08', '+236 days')	1721819.5
+UTC	SELECT datetime('-3109-08-07', 'start of year', 'start of year')	'-3109-01-01 00:00:00'
+UTC	SELECT julianday('9999-07-18 19:59:06', 'start of month', '-45.70 hours', 'floor')	5373298.595833333
+UTC	SELECT unixepoch('1970-11-16')	27561600
+UTC	SELECT datetime('9999-04-19 20:15:56', 'start of year', 'start of month', 'ceiling')	'9999-01-01 00:00:00'
+UTC	SELECT date('0001-12-10 20:06:18', 'weekday 5', '-391 days', '+9 years')	'0009-11-18'
+UTC	SELECT unixepoch('1970-04-15 15:14:36')	9040476
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-09-09', 'ceiling', 'ceiling', 'ceiling')	'0001 252 36 7 0 -62113910400 1721676.5 00:00:00.000'
+UTC	SELECT datetime('2000-04-13 20:39:24', 'floor', '+10 months')	'2001-02-13 20:39:24'
+UTC	SELECT julianday('9999-06-05', 'ceiling')	5373274.5
+UTC	SELECT unixepoch('0001-05-02 22:09:46', '+79 days')	-62118237014
+UTC	SELECT unixepoch('2000-04-13', '+294 days', '+10 months', 'start of year')	978307200
+UTC	SELECT unixepoch('4012-03-03')	64444636800
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-11-08')	'2024 313 45 5 5 1731024000 2460622.5 00:00:00.000'
+UTC	SELECT datetime('0001-02-17 00:03:13', 'start of year', '-30.20 hours', 'ceiling')	'0000-12-30 17:48:00'
+UTC	SELECT unixepoch('2024-02-23', 'ceiling', '+250 days', 'start of month')	1727740800
+UTC	SELECT datetime('2024-08-02 20:57:00', '-16.47 hours', 'ceiling')	'2024-08-02 04:28:48'
+UTC	SELECT date('-1136-09-26')	'-1136-09-26'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-01-16 21:01:05', 'start of year', '-367 days')	'1968 365 53 1 1 -31708800 2440220.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-12-18')	'2000 353 51 1 1 977097600 2451896.5 00:00:00.000'
+UTC	SELECT unixepoch('9999-01-23 10:56:56', 'weekday 5')	253373223416
+UTC	SELECT unixepoch('3001-10-26 17:48:47', '+5 months', 'ceiling', 'weekday 1')	32574332927
+UTC	SELECT datetime('2000-04-05 01:51:18')	'2000-04-05 01:51:18'
+UTC	SELECT date('4265-01-23')	'4265-01-23'
+UTC	SELECT julianday('9999-08-05 23:19:19', '+91 days', '-34.24 hours', 'floor')	5373426.0450810185
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-03-13 20:24:07')	'9999 072 10 6 6 253376972647 5373191.350081018 20:24:07.000'
+UTC	SELECT date('-0030-11-18 15:15:32', 'weekday 5')	'-0030-11-20'
+UTC	SELECT unixepoch('2024-03-25', 'start of month', '+6.25 hours')	1709273700
+UTC	SELECT unixepoch('2024-04-29', 'start of year', '-24 months')	1640995200
+UTC	SELECT date('2000-08-21 05:14:12')	'2000-08-21'
+UTC	SELECT unixepoch('5621-10-09', '+5 months')	115251811200
+UTC	SELECT julianday('9999-03-30', 'floor', '-49.45 hours', '+3 years')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3698-03-12 10:34:59')	'-3698 071 10 3 3 -178858761901 370462.9409606481 10:34:59.000'
+UTC	SELECT julianday('8886-08-27', 'floor')	4966843.5
+UTC	SELECT julianday('0001-01-03', 'floor', '+81 days', 'start of year')	1721425.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-09 06:35:10')	'9999 343 49 4 4 253400337310 5373461.774421296 06:35:10.000'
+UTC	SELECT julianday('9075-02-28', '+4.44 hours', '-19.06 hours')	5035692.890833333
+UTC	SELECT datetime('5572-05-14 08:41:13', 'floor', 'start of month', '+44.73 hours')	'5572-05-02 20:43:48'
+UTC	SELECT unixepoch('1690-09-07', 'start of year', 'start of month')	-8835868800
+UTC	SELECT unixepoch('-0175-04-03 13:52:52', '+0 years')	-67681649228
+UTC	SELECT unixepoch('9999-12-24')	253401609600
+UTC	SELECT unixepoch('1970-08-24 22:28:06', 'weekday 5', 'ceiling', 'weekday 1')	20989686
+UTC	SELECT unixepoch('1970-09-31 15:36:07', '+4.81 hours', 'ceiling')	23660683
+UTC	SELECT unixepoch('0583-09-22 17:24:22', '+5 months', 'weekday 6', 'weekday 0')	-43732766138
+UTC	SELECT datetime('2024-08-21 07:33:10', 'weekday 3', 'start of month', 'start of month')	'2024-08-01 00:00:00'
+UTC	SELECT date('2024-08-20', '-28 months', '+22 months', 'weekday 5')	'2024-02-23'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-01-02 19:04:36', 'start of month', '+100 days')	'2024 101 15 3 3 1712707200 2460410.5 00:00:00.000'
+UTC	SELECT datetime('1599-02-14 06:19:11')	'1599-02-14 06:19:11'
+UTC	SELECT datetime('2024-04-20 04:15:12', 'weekday 5')	'2024-04-26 04:15:12'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3732-05-25')	'-3732 146 21 1 1 -179925235200 358119.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3503-12-10 01:08:01', 'start of month')	'3503 335 48 2 2 48405600000 3000837.5 00:00:00.000'
+UTC	SELECT unixepoch('-3294-02-04')	-166112899200
+UTC	SELECT datetime('1970-04-17', 'start of year')	'1970-01-01 00:00:00'
+UTC	SELECT date('1970-11-23', '-16 years', '+0 months', '+102 days')	'1955-03-05'
+UTC	SELECT datetime('0163-10-25')	'0163-10-25 00:00:00'
+UTC	SELECT julianday('1970-03-27 22:18:21', '+22.78 hours', 'start of month', '-1.18 hours')	2440646.450833333
+UTC	SELECT date('1970-05-30 11:22:04', 'weekday 1', 'ceiling')	'1970-06-01'
+UTC	SELECT julianday('2000-12-27 12:52:09')	2451906.036215278
+UTC	SELECT unixepoch('2024-05-31 13:30:33', 'start of month')	1714521600
+UTC	SELECT date('0001-05-12 15:42:51')	'0001-05-12'
+UTC	SELECT unixepoch('0001-11-22 15:50:24', 'start of year')	-62135596800
+UTC	SELECT date('1970-07-06', '-363 days')	'1969-07-08'
+UTC	SELECT julianday('0001-11-20 15:53:09')	1721749.1619097223
+UTC	SELECT julianday('3810-12-21')	3112987.5
+UTC	SELECT datetime('0001-05-23', '-16 months', '-18 years', 'floor')	'-0018-01-23 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2598-02-25 04:53:28', 'start of month', 'start of month', '-6 months')	'2597 213 31 2 2 19804608000 2669807.5 00:00:00.000'
+UTC	SELECT julianday('2024-01-28 19:40:45', 'start of month', '+16 years', '-187 days')	2465967.5
+UTC	SELECT datetime('2000-09-23')	'2000-09-23 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-12-06 03:52:01', 'start of year')	'2024 001 01 1 1 1704067200 2460310.5 00:00:00.000'
+UTC	SELECT julianday('2024-04-10 06:40:01', '+389 days', 'weekday 2', 'floor')	2460801.777789352
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-02-08')	'9999 039 06 1 1 253374048000 5373157.5 00:00:00.000'
+UTC	SELECT datetime('2024-09-27 10:25:17', '-14.37 hours')	'2024-09-26 20:03:05'
+UTC	SELECT datetime('-0210-08-20', 'start of month', 'start of year', 'weekday 4')	'-0210-01-07 00:00:00'
+UTC	SELECT datetime('0001-08-06 02:29:40', 'ceiling')	'0001-08-06 02:29:40'
+UTC	SELECT julianday('2024-11-25')	2460639.5
+UTC	SELECT julianday('-0586-12-04', 'start of month', 'weekday 4')	1507361.5
+UTC	SELECT unixepoch('2024-10-09 15:51:11', 'start of year')	1704067200
+UTC	SELECT date('1735-07-04 21:56:21', 'floor')	'1735-07-04'
+UTC	SELECT unixepoch('9999-10-17', '+2 months')	253401004800
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-02-19')	'9999 050 07 5 5 253374998400 5373168.5 00:00:00.000'
+UTC	SELECT date('2000-10-21 07:20:17', 'ceiling')	'2000-10-21'
+UTC	SELECT unixepoch('0001-02-22', '-44.84 hours', 'ceiling')	-62131265424
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-20', 'floor', '-44.61 hours', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT date('-4578-04-25 03:48:42')	'-4578-04-25'
+UTC	SELECT julianday('1970-09-01 00:26:41')	2440830.5185300927
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-10-27')	'9999 300 43 3 3 253396598400 5373418.5 00:00:00.000'
+UTC	SELECT date('0001-03-24 17:11:09', 'start of year', '+350 days', 'weekday 5')	'0001-12-21'
+UTC	SELECT date('9999-07-24 16:30:19', 'floor', 'start of year')	'9999-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-09-20', 'floor', 'ceiling', '+359 days')	'2001 257 37 5 5 1000425600 2452166.5 00:00:00.000'
+UTC	SELECT julianday('9999-02-18 07:18:51', 'start of month', '-47.11 hours')	5373148.537083333
+UTC	SELECT datetime('2024-04-07', '+18 years')	'2042-04-07 00:00:00'
+UTC	SELECT datetime('-2219-06-01', 'start of year', '+194 days')	'-2219-07-14 00:00:00'
+UTC	SELECT unixepoch('2024-08-26 21:34:19', '+15 months')	1764192859
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-09 06:52:19', '+1.45 hours', '+38.43 hours', 'ceiling')	'0001 191 28 2 2 -62119098893 1721616.447997685 22:45:07.000'
+UTC	SELECT datetime('0001-04-16 22:09:08', 'start of month', '+18 years')	'0019-04-01 00:00:00'
+UTC	SELECT date('2560-01-02', '+27 months', 'start of year', 'start of year')	'2562-01-01'
+UTC	SELECT datetime('-2032-12-27 07:43:01', '+27 months', 'ceiling', 'floor')	'-2029-03-27 07:43:01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-06 03:33:22', 'weekday 4', '-17 months')	'0000 043 06 6 6 -62163577598 1721101.648171296 03:33:22.000'
+UTC	SELECT datetime('-1997-03-10', '-3 years', 'start of month')	'-2000-03-01 00:00:00'
+UTC	SELECT date('1970-12-20')	'1970-12-20'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-16')	'9999 197 28 5 5 253387699200 5373315.5 00:00:00.000'
+UTC	SELECT date('-1516-11-25')	'-1516-11-25'
+UTC	SELECT julianday('1970-09-29 06:40:17', '-311 days', '+15 years')	2446026.777974537
+UTC	SELECT datetime('9799-07-09 06:02:27', 'floor', 'floor')	'9799-07-09 06:02:27'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0015-02-27', 'weekday 2', '-21 months', 'start of year')	'-0017 001 00 6 6 -62703676800 1714850.5 00:00:00.000'
+UTC	SELECT date('4848-04-27 09:15:07', 'start of year')	'4848-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-17')	'9999 107 15 6 6 253379923200 5373225.5 00:00:00.000'
+UTC	SELECT julianday('9999-01-22 14:55:41', '+34.42 hours')	5373142.556168982
+UTC	SELECT julianday('2000-02-21', 'weekday 1')	2451595.5
+UTC	SELECT date('0001-09-19 04:31:09')	'0001-09-19'
+UTC	SELECT julianday('2000-01-22', '+293 days')	2451858.5
+UTC	SELECT unixepoch('3093-02-28 14:43:03', 'floor')	35443579383
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-03-19 19:17:18', '-14 months')	'1969 019 02 7 0 -29911362 2440241.303680555 19:17:18.000'
+UTC	SELECT unixepoch('2024-11-28 16:17:41', 'floor', '-133 days')	1721319461
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3406-04-13')	'-3406 103 14 7 0 -169641302400 477146.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-10-01', 'weekday 0', '-13 years')	'1987 274 39 4 4 560044800 2447069.5 00:00:00.000'
+UTC	SELECT date('5163-11-13', '-14 months')	'5162-09-13'
+UTC	SELECT datetime('2024-10-29')	'2024-10-29 00:00:00'
+UTC	SELECT unixepoch('1113-08-12', '-27.71 hours', 'weekday 1', 'ceiling')	-27025069356
+UTC	SELECT date('2024-01-13 15:39:32', 'floor', '-12.48 hours')	'2024-01-13'
+UTC	SELECT datetime('3600-07-26', '+363 days')	'3601-07-24 00:00:00'
+UTC	SELECT date('9999-06-09 13:23:16', '+24 months', 'start of month', 'floor')	None
+UTC	SELECT date('2024-02-16 17:00:40')	'2024-02-16'
+UTC	SELECT julianday('2000-07-14 05:33:26', 'weekday 4', 'floor')	2451745.731550926
+UTC	SELECT datetime('2000-09-11 02:22:25', '+20 years')	'2020-09-11 02:22:25'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-06-25')	'2000 177 25 7 0 961891200 2451720.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-21 11:29:38', 'start of year', '-27 months', '+14 days')	'-0002 288 41 4 4 -62205494400 1720616.5 00:00:00.000'
+UTC	SELECT date('2024-02-19')	'2024-02-19'
+UTC	SELECT date('-3209-03-21 04:08:05', 'weekday 0', '+26 months')	'-3207-05-24'
+UTC	SELECT datetime('2000-02-13', 'start of year', '-5 years', 'start of month')	'1995-01-01 00:00:00'
+UTC	SELECT date('2024-10-06', 'floor')	'2024-10-06'
+UTC	SELECT unixepoch('9999-06-04 06:51:20', 'weekday 4')	253384613480
+UTC	SELECT julianday('-2787-11-29 05:59:54', '-15 years')	697982.7499305556
+UTC	SELECT unixepoch('2024-02-19 16:10:40')	1708359040
+UTC	SELECT julianday('2000-06-13 14:54:50', 'weekday 1', 'weekday 6', 'weekday 4')	2451725.121412037
+UTC	SELECT unixepoch('9999-10-28 04:56:58', 'start of year')	253370764800
+UTC	SELECT datetime('2024-11-17', 'ceiling', '+27 months')	'2027-02-17 00:00:00'
+UTC	SELECT julianday('2024-01-28', '+8.04 hours')	2460337.835
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-04-24 07:06:51', 'start of month')	'1970 091 13 3 3 7776000 2440677.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-03-04', 'start of year', 'ceiling', '-201 days')	929318400
+UTC	SELECT date('0001-10-07 06:08:02')	'0001-10-07'
+UTC	SELECT julianday('2024-08-09 13:23:36', '+48.42 hours', '+21.39 hours', 'weekday 1')	2460534.9668055554
+UTC	SELECT datetime('4564-02-08 04:07:00', 'floor')	'4564-02-08 04:07:00'
+UTC	SELECT datetime('9999-04-29')	'9999-04-29 00:00:00'
+UTC	SELECT date('-0018-01-29')	'-0018-01-29'
+UTC	SELECT julianday('2024-06-18 07:00:26', 'start of month', '+400 days', 'ceiling')	2460862.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-08-16', 'start of year')	'0001 001 01 1 1 -62135596800 1721425.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1221-04-01', '+18.79 hours')	'-1221 091 13 7 0 -100690405956 1275189.282916667 18:47:24.000'
+UTC	SELECT datetime('2024-07-03 11:11:14', '-39.42 hours')	'2024-07-01 19:46:02'
+UTC	SELECT unixepoch('2870-08-18 20:24:10')	28421180650
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2129-09-05 14:45:33', 'start of month', 'ceiling')	'2129 244 35 4 4 5038588800 2498904.5 00:00:00.000'
+UTC	SELECT date('1970-04-10')	'1970-04-10'
+UTC	SELECT date('0001-03-06', '-0.26 hours', '+5 years')	'0006-03-05'
+UTC	SELECT unixepoch('0001-08-31')	-62114688000
+UTC	SELECT datetime('-2855-10-07')	'-2855-10-07 00:00:00'
+UTC	SELECT datetime('-3555-01-28 10:03:57', '-36.71 hours')	'-3555-01-26 21:21:21'
+UTC	SELECT datetime('2024-06-04', 'ceiling', '+9 years')	'2033-06-04 00:00:00'
+UTC	SELECT unixepoch('2000-06-14 20:53:16')	961015996
+UTC	SELECT date('2000-08-15 08:36:27', '+13.36 hours', 'start of year')	'2000-01-01'
+UTC	SELECT date('-4654-10-07', '+17 years')	'-4637-10-07'
+UTC	SELECT julianday('-3006-04-13 17:59:54', 'floor', '+47.50 hours', '-8 years')	620324.2290972222
+UTC	SELECT date('-4709-09-31', '-233 days', 'weekday 4')	'-4709-02-15'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-16', 'start of year', 'floor')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-01-11 03:41:53', '-307 days')	1678419713
+UTC	SELECT datetime('1970-08-11', 'weekday 4', 'start of year', 'start of year')	'1970-01-01 00:00:00'
+UTC	SELECT date('-2972-08-18', 'floor')	'-2972-08-18'
+UTC	SELECT julianday('2000-04-26 01:58:25', 'ceiling', '+37.81 hours', '-19 months')	2451084.157650463
+UTC	SELECT unixepoch('9999-03-27 04:18:20')	253378124300
+UTC	SELECT date('0001-12-29 23:04:58', 'start of year', 'floor', 'weekday 6')	'0001-01-06'
+UTC	SELECT datetime('2024-08-11', 'floor')	'2024-08-11 00:00:00'
+UTC	SELECT unixepoch('0001-09-07', 'floor', 'floor', 'weekday 4')	-62113564800
+UTC	SELECT julianday('0001-03-03', 'start of year', '-2 months')	1721364.5
+UTC	SELECT unixepoch('-3146-10-31 05:56:24', 'floor')	-161419111416
+UTC	SELECT julianday('1970-10-02 16:12:31', '-28 months', 'ceiling', '+23.89 hours')	2440011.170775463
+UTC	SELECT datetime('2000-10-26 11:57:00', 'ceiling', 'start of month', 'floor')	'2000-10-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-12-20 16:31:42', 'ceiling')	'1970 354 50 7 0 30558702 2440941.188680556 16:31:42.000'
+UTC	SELECT julianday('2000-10-14', '+349 days', 'ceiling')	2452180.5
+UTC	SELECT datetime('9999-04-09', 'start of year', 'floor')	'9999-01-01 00:00:00'
+UTC	SELECT julianday('-3383-09-22', 'start of year', 'weekday 5')	485446.5
+UTC	SELECT datetime('2024-09-19', '+23 months', '+13 months')	'2027-09-19 00:00:00'
+UTC	SELECT julianday('1970-06-07 15:25:55', 'ceiling')	2440745.1429976854
+UTC	SELECT unixepoch('-3232-10-11 12:50:11', 'weekday 4', '+24 months')	-164071134589
+UTC	SELECT date('2024-07-02', 'start of month')	'2024-07-01'
+UTC	SELECT julianday('9999-04-13', 'weekday 5', '+1 years')	None
+UTC	SELECT date('-4475-07-20 07:13:34', '+0 years')	'-4475-07-20'
+UTC	SELECT unixepoch('9321-08-14', 'weekday 4', '-4 years', 'weekday 1')	231868569600
+UTC	SELECT julianday('9370-04-19 13:08:10', 'start of month', '-25.08 hours', 'floor')	5143471.455
+UTC	SELECT datetime('9999-06-09', 'ceiling', 'weekday 3', 'floor')	'9999-06-09 00:00:00'
+UTC	SELECT unixepoch('1809-09-22 23:23:23')	-5057771797
+UTC	SELECT datetime('1970-08-01', 'weekday 5', 'start of year', 'start of month')	'1970-01-01 00:00:00'
+UTC	SELECT datetime('-0786-03-29', 'start of month')	'-0786-03-01 00:00:00'
+UTC	SELECT unixepoch('5470-07-28 20:17:45', 'floor', '-14 years')	110025634665
+UTC	SELECT unixepoch('1970-06-23', '-20 years')	-616204800
+UTC	SELECT date('-1519-01-03', 'weekday 5', '-250 days', '-20 months')	'-1522-08-28'
+UTC	SELECT julianday('-4297-01-20')	151631.5
+UTC	SELECT datetime('-2246-07-11', '+2 years', 'start of month')	'-2244-07-01 00:00:00'
+UTC	SELECT julianday('-3386-09-02 05:13:09', 'floor', 'ceiling')	484592.71746527776
+UTC	SELECT datetime('7965-01-26 14:46:35', 'start of year', '-13.07 hours')	'7964-12-31 10:55:48'
+UTC	SELECT julianday('2024-04-28 08:30:48')	2460428.8547222223
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-19', '+121 days', 'weekday 6', 'ceiling')	'9999 352 50 6 6 253401091200 5373470.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-03-31 01:47:34', '+287 days', 'weekday 3')	'0002 016 02 3 3 -62102758346 1721805.574699074 01:47:34.000'
+UTC	SELECT unixepoch('-3847-02-02', 'weekday 1', '+224 days', 'start of month')	-183545740800
+UTC	SELECT unixepoch('2024-08-25 16:28:10', '-245 days')	1703435290
+UTC	SELECT julianday('1970-11-18')	2440908.5
+UTC	SELECT julianday('-3870-07-28')	307779.5
+UTC	SELECT julianday('0001-07-14 15:28:13', 'start of year', 'start of month', 'floor')	1721425.5
+UTC	SELECT datetime('2024-09-10')	'2024-09-10 00:00:00'
+UTC	SELECT julianday('1970-05-31', '-24 months', 'floor')	2440007.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-12-17')	'0001 351 51 1 1 -62105356800 1721775.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0220-08-20', '+1 months', 'start of month')	'-0220 245 35 5 5 -69088636800 1640950.5 00:00:00.000'
+UTC	SELECT date('-3033-03-02')	'-3033-03-02'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-11-24', 'weekday 5', 'weekday 3', '-20 years')	'1950 336 48 6 6 -602208000 2433617.5 00:00:00.000'
+UTC	SELECT julianday('9999-10-20', 'floor', '+10 years')	None
+UTC	SELECT date('9999-04-12', 'weekday 3', 'ceiling')	'9999-04-14'
+UTC	SELECT julianday('9999-01-07', '-9 years')	5369838.5
+UTC	SELECT date('0001-07-21', 'floor', '-202 days', '-17 months')	'-0001-07-31'
+UTC	SELECT date('9999-12-30 08:21:55', '-1.60 hours')	'9999-12-30'
+UTC	SELECT julianday('9999-03-12 23:56:02', 'start of month', '-47 days')	5373131.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-10-09 04:59:05', 'floor', '+63 days')	'9999 345 49 6 6 253400504345 5373463.707696759 04:59:05.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-11 09:41:06', 'ceiling', '-18 years', '+101 days')	'1982 202 29 3 3 396092466 2445171.903541666 09:41:06.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-10-19')	'9999 292 42 2 2 253395907200 5373410.5 00:00:00.000'
+UTC	SELECT datetime('0001-10-12', 'weekday 0')	'0001-10-14 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2111-02-17')	'-2111 048 06 7 0 -128779804800 950080.5 00:00:00.000'
+UTC	SELECT unixepoch('1970-02-18', '+272 days')	27648000
+UTC	SELECT unixepoch('-0180-02-22 03:30:03', '+393 days', 'weekday 1', 'floor')	-67808608197
+UTC	SELECT julianday('-1852-08-06 08:04:36')	1044848.8365277778
+UTC	SELECT unixepoch('2000-10-18 08:22:22', '-40.13 hours')	971712874
+UTC	SELECT date('4790-08-10 09:44:47')	'4790-08-10'
+UTC	SELECT date('-3906-06-05 20:50:19')	'-3906-06-05'
+UTC	SELECT unixepoch('2000-04-18', 'floor', 'ceiling')	956016000
+UTC	SELECT unixepoch('1970-05-01 22:24:22', 'start of year')	0
+UTC	SELECT datetime('-2848-05-11', '-21 months')	'-2850-08-11 00:00:00'
+UTC	SELECT datetime('2024-06-16 02:37:32')	'2024-06-16 02:37:32'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-01-20 09:56:56', '+47.16 hours', '-13 years', '+28 months')	'1959 142 20 5 5 -334940008 2436710.879537037 09:06:32.000'
+UTC	SELECT datetime('0119-01-03')	'0119-01-03 00:00:00'
+UTC	SELECT datetime('-3843-09-30 03:46:23', '-36.82 hours', '-138 days')	'-3843-05-13 14:57:11'
+UTC	SELECT julianday('1970-04-12 12:17:36', 'ceiling', 'ceiling')	2440689.012222222
+UTC	SELECT unixepoch('0001-12-20 05:58:33')	-62105076087
+UTC	SELECT julianday('9999-03-10 01:22:15', 'start of month')	5373178.5
+UTC	SELECT datetime('2000-06-18 12:26:52', 'ceiling', 'floor', 'floor')	'2000-06-18 12:26:52'
+UTC	SELECT julianday('-1746-05-10 00:18:31', 'start of year')	1083346.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-07-31 08:17:55', 'start of year', '+23 months')	'1971 335 48 3 3 60393600 2441286.5 00:00:00.000'
+UTC	SELECT julianday('9999-06-04')	5373273.5
+UTC	SELECT datetime('9999-01-01 06:56:09', '-391 days', '-10.71 hours')	'9997-12-05 20:13:33'
+UTC	SELECT datetime('2000-10-04 10:10:01', '+10.86 hours')	'2000-10-04 21:01:37'
+UTC	SELECT julianday('1970-06-22 09:53:15')	2440759.911979167
+UTC	SELECT unixepoch('2000-11-25 01:18:39', '-14 years', '-13 years', 'start of month')	120960000
+UTC	SELECT date('1970-01-26', '+34.88 hours', 'start of year', 'start of year')	'1970-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-11-17', 'ceiling')	'2024 322 46 7 0 1731801600 2460631.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-06-05')	960163200
+UTC	SELECT datetime('9999-08-07 07:40:12', 'start of year')	'9999-01-01 00:00:00'
+UTC	SELECT datetime('-2649-12-28', 'floor')	'-2649-12-28 00:00:00'
+UTC	SELECT julianday('0001-08-31 13:33:17', '+1 years')	1722033.0647800926
+UTC	SELECT unixepoch('9999-05-04', 'start of year', 'weekday 2')	253371110400
+UTC	SELECT julianday('2024-08-11', 'ceiling', 'ceiling')	2460533.5
+UTC	SELECT unixepoch('2024-06-03 08:39:22', 'floor', 'start of year', '-3 years')	1609459200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-23', 'floor', 'start of month')	'9999 335 48 3 3 253399622400 5373453.5 00:00:00.000'
+UTC	SELECT unixepoch('2000-07-19 00:21:05', 'floor')	963966065
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-06', 'ceiling')	'9999 006 01 3 3 253371196800 5373124.5 00:00:00.000'
+UTC	SELECT date('2000-07-08 16:46:02')	'2000-07-08'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-02-28 07:54:52', 'start of year', 'start of year', '-207 days')	'9998 159 23 1 1 253352880000 5372912.5 00:00:00.000'
+UTC	SELECT julianday('2024-05-06 13:26:40', '+14.97 hours', 'floor', 'ceiling')	2460437.683935185
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-01', 'floor', 'start of year', '-12 months')	'9998 001 00 4 4 253339228800 5372754.5 00:00:00.000'
+UTC	SELECT julianday('-3771-09-10', 'ceiling', 'weekday 4', 'ceiling')	343982.5
+UTC	SELECT date('9999-09-23', '+39.42 hours', 'weekday 6')	'9999-09-25'
+UTC	SELECT unixepoch('2024-06-20', '-20 months', '-7 months', 'floor')	1647734400
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4679-02-03 23:58:14', '+1 years', '+15 years')	'-4663 034 04 7 0 -209314281706 17968.49877314815 23:58:14.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4459-05-24', '+7 months')	'-4459 358 51 3 3 -202848796800 92800.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-11', 'ceiling')	'9999 192 27 7 0 253387267200 5373310.5 00:00:00.000'
+UTC	SELECT date('8570-05-12', '-16 months', 'start of year', 'floor')	'8569-01-01'
+UTC	SELECT date('-3005-12-03 21:02:47')	'-3005-12-03'
+UTC	SELECT date('2024-11-28 23:49:58')	'2024-11-28'
+UTC	SELECT julianday('-1064-09-14 11:22:51', '-14.87 hours', 'weekday 0')	1332701.3546180555
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-06-05 09:15:25')	'9999 156 22 6 6 253384190125 5373274.885706019 09:15:25.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-04-21', '+321 days', 'floor')	'0002 067 09 5 5 -62098358400 1721856.5 00:00:00.000'
+UTC	SELECT datetime('2024-07-23 08:36:53', '-351 days', '-10 months', 'weekday 0')	'2022-10-09 08:36:53'
+UTC	SELECT julianday('2024-08-18 10:59:48', '+0 months', '+2.67 hours')	2460541.0694444445
+UTC	SELECT unixepoch('-1153-07-29', '+125 days')	-98523475200
+UTC	SELECT datetime('1970-01-12 11:34:38', 'ceiling')	'1970-01-12 11:34:38'
+UTC	SELECT datetime('2000-05-09 22:48:47', '-9 years', 'floor', 'start of year')	'1991-01-01 00:00:00'
+UTC	SELECT julianday('2000-06-15', 'ceiling')	2451710.5
+UTC	SELECT date('0001-07-07 20:39:52', 'start of month', 'weekday 5', '+40.63 hours')	'0001-07-07'
+UTC	SELECT date('1970-02-26 11:13:32', '+376 days')	'1971-03-09'
+UTC	SELECT unixepoch('2000-06-05')	960163200
+UTC	SELECT date('8924-06-29 11:12:27', '+354 days')	'8925-06-18'
+UTC	SELECT julianday('2024-03-08')	2460377.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-08-21 02:31:51', 'ceiling', '-23 months', '-28 months')	'1996 142 21 2 2 832645911 2450224.605451389 02:31:51.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-22', 'ceiling', '-7 months')	'0000 357 51 5 5 -62136460800 1721415.5 00:00:00.000'
+UTC	SELECT julianday('1970-03-11', 'start of year')	2440587.5
+UTC	SELECT julianday('2024-11-18 02:56:14', 'weekday 6', 'ceiling', '+21 months')	2461275.6223842595
+UTC	SELECT unixepoch('-3367-12-06', '-188 days', 'floor')	-168406387200
+UTC	SELECT unixepoch('-4568-03-05', 'weekday 3', '-46 days')	-206317670400
+UTC	SELECT unixepoch('2024-02-07 07:33:44', 'start of year', '-47.19 hours')	1703897316
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9277-05-07 18:30:12', 'start of year', 'start of year', 'ceiling')	'9277 001 00 5 5 230586739200 5109415.5 00:00:00.000'
+UTC	SELECT date('9999-09-01', '+7 years', '-15 months', '+29.37 hours')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '7677-09-29', '+154 days', '-10 years')	'7668 062 09 5 5 179816803200 4521800.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-09-29', 'start of year', '+379 days', '+4.92 hours')	'1971 015 02 5 5 32763312 2440966.705 04:55:12.000'
+UTC	SELECT unixepoch('9703-04-28', 'start of year', 'start of month')	244029888000
+UTC	SELECT julianday('0524-01-12 07:51:05', '-19 years', 'start of year', '-20 years')	1898203.5
+UTC	SELECT unixepoch('-3120-05-14', '-12 months')	-160644902400
+UTC	SELECT julianday('8344-04-21 03:49:43', '+27 months', '+197 days')	4769771.659525463
+UTC	SELECT julianday('0001-10-04', '-16 months', 'floor', 'ceiling')	1721214.5
+UTC	SELECT julianday('0001-02-24', '+37.26 hours', '+11.35 hours')	1721481.5254166666
+UTC	SELECT unixepoch('0001-01-31 10:53:17', '-7.84 hours', '+1 years', 'ceiling')	-62101457827
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-06-22', 'start of month', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT date('2000-06-09 21:28:42', 'ceiling', 'ceiling')	'2000-06-09'
+UTC	SELECT julianday('1561-01-17 22:17:20')	2291220.428703704
+UTC	SELECT date('4415-09-13 08:35:44', 'ceiling', '-28.03 hours', '-28.88 hours')	'4415-09-10'
+UTC	SELECT date('9999-09-12', 'ceiling', '-195 days', 'ceiling')	'9999-03-01'
+UTC	SELECT datetime('0001-07-15 05:09:11', 'start of month')	'0001-07-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4550-06-14', 'start of month')	'-4550 152 21 6 6 -205738272000 59357.5 00:00:00.000'
+UTC	SELECT datetime('9674-12-17', 'weekday 3')	'9674-12-19 00:00:00'
+UTC	SELECT unixepoch('2024-05-07', 'floor')	1715040000
+UTC	SELECT date('9999-12-10 18:02:57', '+8.05 hours', '+386 days')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-08-18')	'2000 231 33 5 5 966556800 2451774.5 00:00:00.000'
+UTC	SELECT julianday('9999-04-20', '+9 years', 'weekday 3', '-28 months')	None
+UTC	SELECT datetime('1970-04-18 09:40:23', 'weekday 0', '+12.22 hours')	'1970-04-19 21:53:35'
+UTC	SELECT datetime('-0728-05-25', '+340 days', '-28.34 hours')	'-0727-04-28 19:39:36'
+UTC	SELECT datetime('5398-02-13')	'5398-02-13 00:00:00'
+UTC	SELECT date('6924-02-24 08:58:58')	'6924-02-24'
+UTC	SELECT unixepoch('2000-07-30 15:35:18')	964971318
+UTC	SELECT unixepoch('2000-05-26', 'start of month', 'start of year', '+400 days')	981244800
+UTC	SELECT datetime('-0220-10-17')	'-0220-10-17 00:00:00'
+UTC	SELECT date('6763-07-15', 'start of month', 'ceiling')	'6763-07-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-02-27', '-14 months')	'1998 361 51 7 0 914716800 2451174.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3036-06-15', 'start of year')	'-3036 001 00 7 0 -157974105600 612183.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '7013-06-17 21:17:33', 'start of year')	'7013 001 00 5 5 159141715200 4282505.5 00:00:00.000'
+UTC	SELECT date('3505-10-02 05:06:07', 'start of month', 'ceiling')	'3505-10-01'
+UTC	SELECT date('1951-04-28 12:25:25', 'floor')	'1951-04-28'
+UTC	SELECT datetime('2000-11-02 09:54:04', '-6 years', 'start of month', '+30 months')	'1997-05-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-11-05 03:24:26', 'weekday 4')	'2024 312 45 4 4 1730949866 2460621.641967593 03:24:26.000'
+UTC	SELECT datetime('2024-12-04')	'2024-12-04 00:00:00'
+UTC	SELECT date('0001-03-28 04:40:36', '+11 years', '-1 years')	'0011-03-28'
+UTC	SELECT date('2024-06-09 04:39:25')	'2024-06-09'
+UTC	SELECT datetime('2024-12-01', 'floor', '+3 years', '-129 days')	'2027-07-25 00:00:00'
+UTC	SELECT julianday('2000-10-24')	2451841.5
+UTC	SELECT unixepoch('9999-07-11', '-285 days')	253362643200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4468-12-12 10:05:37', 'start of year', '+270 days')	'4468 271 39 4 4 78852614400 3353233.5 00:00:00.000'
+UTC	SELECT date('5417-10-30', 'start of month')	'5417-10-01'
+UTC	SELECT julianday('9999-07-31 20:07:36', '+20 years', '+396 days', '-92 days')	None
+UTC	SELECT date('2024-01-23 14:47:58')	'2024-01-23'
+UTC	SELECT julianday('-0130-07-04')	1673762.5
+UTC	SELECT julianday('9999-11-16 09:10:42')	5373438.882430555
+UTC	SELECT datetime('1827-04-14', '-11 years', '-5 years')	'1811-04-14 00:00:00'
+UTC	SELECT unixepoch('9999-09-02 23:40:44', 'start of month')	253391760000
+UTC	SELECT datetime('1970-02-11', 'floor', 'ceiling', '-332 days')	'1969-03-16 00:00:00'
+UTC	SELECT date('1970-06-06')	'1970-06-06'
+UTC	SELECT datetime('1970-09-19 19:41:42', 'start of month', 'weekday 3')	'1970-09-02 00:00:00'
+UTC	SELECT julianday('-3281-08-15')	522924.5
+UTC	SELECT unixepoch('9999-11-27 20:50:31', '+108 days')	None
+UTC	SELECT unixepoch('2000-09-09', 'start of month')	967766400
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-21 13:02:27')	'2000 112 16 5 5 956322147 2451656.043368055 13:02:27.000'
+UTC	SELECT julianday('-4590-06-18', 'weekday 2')	44765.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1955-05-01 15:50:19', 'ceiling')	'-1955 121 18 1 1 -123850541381 1007132.15994213 15:50:19.000'
+UTC	SELECT unixepoch('9999-02-24 09:51:58', 'weekday 1')	253375897918
+UTC	SELECT julianday('9999-06-17 14:32:37', 'start of month', 'floor', 'weekday 0')	5373275.5
+UTC	SELECT unixepoch('9999-10-31', 'weekday 6', 'start of year', 'start of year')	253370764800
+UTC	SELECT datetime('0480-08-18 14:32:39')	'0480-08-18 14:32:39'
+UTC	SELECT julianday('2000-07-29 23:16:46', '-32.76 hours', 'start of month')	2451726.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-04-03')	'1970 093 13 5 5 7948800 2440679.5 00:00:00.000'
+UTC	SELECT datetime('0001-04-09', 'ceiling', '-2 years')	'-0001-04-09 00:00:00'
+UTC	SELECT unixepoch('2024-04-11 06:45:29')	1712817929
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-06-16 12:19:35')	'2000 168 24 5 5 961157975 2451712.013599537 12:19:35.000'
+UTC	SELECT date('0001-04-31')	'0001-05-01'
+UTC	SELECT date('7962-03-28 18:18:37')	'7962-03-28'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-10-04 12:29:48')	'0001 277 40 4 4 -62111705412 1721702.020694444 12:29:48.000'
+UTC	SELECT date('9713-11-22 23:03:30', 'floor', '-12.62 hours', '-124 days')	'9713-07-21'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-07-03')	'2024 185 27 3 3 1719964800 2460494.5 00:00:00.000'
+UTC	SELECT datetime('9999-09-18', '-4.68 hours', '+28.17 hours', 'floor')	'9999-09-18 23:29:24'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-03-04', 'floor')	'2024 064 10 1 1 1709510400 2460373.5 00:00:00.000'
+UTC	SELECT date('1970-10-08', '-14 years', '-14 years')	'1942-10-08'
+UTC	SELECT unixepoch('9999-03-01 08:22:40')	253375892560
+UTC	SELECT date('0001-06-02', 'start of month', 'start of year')	'0001-01-01'
+UTC	SELECT datetime('1970-04-04')	'1970-04-04 00:00:00'
+UTC	SELECT date('7138-03-20', 'start of year')	'7138-01-01'
+UTC	SELECT date('2024-03-03 05:15:27')	'2024-03-03'
+UTC	SELECT julianday('0001-10-27', 'start of year')	1721425.5
+UTC	SELECT date('9999-10-27 08:52:08')	'9999-10-27'
+UTC	SELECT date('1970-05-09 07:24:34')	'1970-05-09'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9394-08-14', 'weekday 5', '-4 years')	'9390 227 32 7 0 234172166400 5150913.5 00:00:00.000'
+UTC	SELECT datetime('9697-08-21 10:47:34', 'start of month', 'ceiling')	'9697-08-01 00:00:00'
+UTC	SELECT date('9999-05-21 23:03:06')	'9999-05-21'
+UTC	SELECT julianday('1970-09-12 18:11:18')	2440842.257847222
+UTC	SELECT unixepoch('1970-06-04')	13305600
+UTC	SELECT date('2024-01-15', '-153 days', '+26 months')	'2025-10-15'
+UTC	SELECT julianday('0001-04-04', 'weekday 0', '-11.35 hours', 'start of month')	1721515.5
+UTC	SELECT date('0001-04-11', 'start of year')	'0001-01-01'
+UTC	SELECT date('0001-09-17')	'0001-09-17'
+UTC	SELECT julianday('9999-08-20 03:19:15')	5373350.638368055
+UTC	SELECT julianday('-4362-07-15', '+20 months', '+4.81 hours', 'weekday 6')	128678.70041666667
+UTC	SELECT datetime('-1009-01-25', 'start of year')	'-1009-01-01 00:00:00'
+UTC	SELECT julianday('1970-08-07 04:56:06', 'start of month', '-397 days')	2440402.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-08-30', 'ceiling', '+8 years', '+26.02 hours')	'0009 243 35 1 1 -61862219928 1724589.584166667 02:01:12.000'
+UTC	SELECT unixepoch('-4318-04-22 01:45:14')	-198420444886
+UTC	SELECT datetime('9999-05-24 11:46:57', 'start of month', 'floor')	'9999-05-01 00:00:00'
+UTC	SELECT datetime('-4647-10-18')	'-4647-10-18 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-06-14', 'floor', '+146 days')	'9999 311 44 7 0 253397548800 5373429.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-11-30', 'ceiling', 'floor', 'floor')	'2000 335 48 4 4 975542400 2451878.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '4266-12-16 15:57:49', 'weekday 6', 'ceiling', 'floor')	'4266 356 51 6 6 72485510269 3279540.165150463 15:57:49.000'
+UTC	SELECT unixepoch('9999-04-15', 'start of month', '-18 years')	252810547200
+UTC	SELECT date('0001-10-11', 'ceiling', 'start of year')	'0001-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2043-08-25 09:31:02', '-10 years')	'2033 237 34 4 4 2008575062 2463834.896550926 09:31:02.000'
+UTC	SELECT date('1970-07-13 07:24:52', 'weekday 0', '+362 days', 'floor')	'1971-07-16'
+UTC	SELECT datetime('1970-05-22 09:17:38', '-12 years', 'weekday 4')	'1958-05-22 09:17:38'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1938-09-28', '-8 months')	'-1938 028 04 6 6 -123322176000 1013247.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2021-08-02 04:54:55', 'weekday 0')	'-2021 217 31 7 0 -125925131105 983120.7048032407 04:54:55.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-06', 'start of year')	'9999 001 00 5 5 253370764800 5373119.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-11-22')	'1970 326 46 7 0 28080000 2440912.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-05-16', 'weekday 1')	'2000 143 21 1 1 958953600 2451686.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-01-06 03:13:16', '+10 years', 'start of month', 'ceiling')	'2010 001 00 5 5 1262304000 2455197.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-04-19', 'start of month', '-18 years', 'start of month')	'2006 091 13 6 6 1143849600 2453826.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-17')	'9999 229 33 2 2 253390464000 5373347.5 00:00:00.000'
+UTC	SELECT julianday('-2321-03-01')	873391.5
+UTC	SELECT unixepoch('0001-03-02 22:56:18')	-62130330222
+UTC	SELECT julianday('9999-08-28 05:38:56', '-43.92 hours')	5373356.9053703705
+UTC	SELECT unixepoch('-0107-06-20', '-9 years', 'start of month', 'ceiling')	-65814681600
+UTC	SELECT julianday('9999-09-16 21:07:47', '-11 years', 'floor')	5369361.380405093
+UTC	SELECT datetime('0001-01-16', 'ceiling', '-46 days', 'ceiling')	'0000-12-01 00:00:00'
+UTC	SELECT date('-1894-11-22 16:18:28', 'start of month', 'ceiling')	'-1894-11-01'
+UTC	SELECT datetime('3051-09-15 00:00:25', 'start of month', '+317 days')	'3052-07-14 00:00:00'
+UTC	SELECT date('9928-05-01')	'9928-05-01'
+UTC	SELECT date('-1297-08-04 22:06:25', 'ceiling', '-368 days')	'-1298-08-01'
+UTC	SELECT datetime('1970-10-12', 'floor', 'weekday 5', '-39 days')	'1970-09-07 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1904-01-24 04:57:48', 'weekday 6')	'1904 030 04 6 6 -2080321332 2416509.706805556 04:57:48.000'
+UTC	SELECT datetime('0001-02-15', 'start of month')	'0001-02-01 00:00:00'
+UTC	SELECT julianday('1970-06-07 02:06:18')	2440744.5877083335
+UTC	SELECT unixepoch('1970-04-28 03:40:48', 'weekday 1', 'start of month')	10368000
+UTC	SELECT unixepoch('9999-02-15 20:14:33', 'floor', 'weekday 1', 'ceiling')	253374725673
+UTC	SELECT datetime('6877-01-26', 'weekday 4')	'6877-01-28 00:00:00'
+UTC	SELECT datetime('9999-09-12', 'start of month')	'9999-09-01 00:00:00'
+UTC	SELECT datetime('9999-11-11')	'9999-11-11 00:00:00'
+UTC	SELECT date('0001-06-12 10:51:05', '-15.24 hours')	'0001-06-11'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-05-11 21:24:54', 'start of year', 'weekday 0', 'start of month')	'1970 001 00 4 4 0 2440587.5 00:00:00.000'
+UTC	SELECT julianday('2000-09-08 18:31:58', 'ceiling', '+19 years')	2458735.2721990743
+UTC	SELECT date('-1698-03-11', 'ceiling')	'-1698-03-11'
+UTC	SELECT datetime('2024-04-20 06:52:40', '-7 months')	'2023-09-20 06:52:40'
+UTC	SELECT date('2000-04-12 05:48:20')	'2000-04-12'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-03 11:06:41')	'9999 215 31 2 2 253389294401 5373333.962974537 11:06:41.000'
+UTC	SELECT julianday('9999-04-01')	5373209.5
+UTC	SELECT julianday('0001-11-05 13:48:52', '+115 days', '-12.26 hours')	1721848.5647685186
+UTC	SELECT date('9999-01-31', 'floor', '-6 years')	'9993-01-31'
+UTC	SELECT julianday('2000-02-17 20:06:57', '+28 months')	2452443.3381597223
+UTC	SELECT datetime('1478-01-26 11:19:34', 'weekday 5')	'1478-02-01 11:19:34'
+UTC	SELECT datetime('3691-11-23', 'ceiling')	'3691-11-23 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-09-07 12:53:24', 'floor', '-38.41 hours')	'2000 249 36 2 2 968192928 2451793.436666667 22:28:48.000'
+UTC	SELECT julianday('1970-06-08 16:21:01', '-47.08 hours', '-4 years', 'start of year')	2439126.5
+UTC	SELECT date('1970-05-18', '-2 months')	'1970-03-18'
+UTC	SELECT unixepoch('8777-04-06 09:02:03', 'start of year', 'start of month', 'start of year')	214808198400
+UTC	SELECT datetime('9999-09-18', 'ceiling', '+17 months')	None
+UTC	SELECT date('-3037-05-23 08:46:36', '-143 days', 'start of year', 'start of month')	'-3038-01-01'
+UTC	SELECT unixepoch('7041-12-12', '+26 months', '+2 years')	160186723200
+UTC	SELECT date('-3205-01-08', 'weekday 1', '-15 years', '+10 years')	'-3210-01-09'
+UTC	SELECT unixepoch('9999-07-25', 'floor')	253388476800
+UTC	SELECT datetime('2024-07-05', 'ceiling', '-39.91 hours', 'floor')	'2024-07-03 08:05:24'
+UTC	SELECT unixepoch('3625-09-26', 'floor')	52249968000
+UTC	SELECT date('9999-05-16')	'9999-05-16'
+UTC	SELECT julianday('9006-09-19 08:15:16')	5010694.843935185
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0480-02-21')	'0480 052 08 3 3 -47015424000 1896427.5 00:00:00.000'
+UTC	SELECT julianday('-1777-03-23')	1072104.5
+UTC	SELECT datetime('1970-12-08 06:39:50')	'1970-12-08 06:39:50'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9128-01-16 12:25:28')	'9128 016 03 1 1 225885932728 5055008.017685185 12:25:28.000'
+UTC	SELECT datetime('2024-04-01', '+10 days', 'start of year')	'2024-01-01 00:00:00'
+UTC	SELECT unixepoch('2024-08-02', '-16 days', 'floor')	1721174400
+UTC	SELECT julianday('2024-02-16 20:16:50', '+6 years', 'start of year', '+41.51 hours')	2462504.2295833332
+UTC	SELECT unixepoch('1970-01-02', 'start of year', 'weekday 3')	518400
+UTC	SELECT unixepoch('2024-02-01', '-321 days', 'start of month', 'floor')	1677628800
+UTC	SELECT unixepoch('1970-04-12 06:28:22', '+15 months', '+26.84 hours')	48244726
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-01-01 13:13:37', 'start of year', 'weekday 6', 'start of month')	'2024 001 01 1 1 1704067200 2460310.5 00:00:00.000'
+UTC	SELECT datetime('9999-12-17', 'weekday 2')	'9999-12-21 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '8437-10-06 04:37:31', 'floor', '-11.57 hours', 'ceiling')	'8437 278 40 1 1 204102867799 4802889.210636574 17:03:19.000'
+UTC	SELECT unixepoch('-3555-09-31 23:37:22', '+8.81 hours')	-174328385642
+UTC	SELECT datetime('1970-12-25 23:39:59', 'start of month', 'floor')	'1970-12-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-01-28', 'floor', '+59 days', '-19 years')	'1981 086 12 5 5 354499200 2444690.5 00:00:00.000'
+UTC	SELECT unixepoch('2024-12-06 09:15:18', 'start of month', '+23.52 hours', 'start of month')	1733011200
+UTC	SELECT unixepoch('0001-04-16 05:04:38', '-23 months')	-62187072922
+UTC	SELECT julianday('2024-08-11 20:06:36')	2460534.3379166666
+UTC	SELECT date('-0435-09-07', 'weekday 1', 'start of year', '+7.86 hours')	'-0435-01-01'
+UTC	SELECT date('0001-12-09 15:19:01', '-8 years', '-28 months', '-24 months')	'-0011-08-09'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-22 03:46:25', 'start of year', '-20 years', '-7 months')	'-0020 153 21 7 0 -62785238400 1713906.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-01-06', '+31.43 hours', 'ceiling', '-11 years')	'9988 007 01 4 4 253024154748 5369107.809583333 07:25:48.000'
+UTC	SELECT datetime('0001-10-08 09:24:07')	'0001-10-08 09:24:07'
+UTC	SELECT unixepoch('2024-05-06', 'start of year', 'floor')	1704067200
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3693-09-21 10:24:17')	'-3693 264 37 6 6 -178684320943 372481.9335300926 10:24:17.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0520-07-31 03:54:43')	'-0520 213 30 6 6 -78558494717 1531345.662997685 03:54:43.000'
+UTC	SELECT unixepoch('0001-12-30 16:17:06')	-62104174974
+UTC	SELECT unixepoch('2024-04-24', '-12 months')	1682294400
+UTC	SELECT julianday('2024-12-24', '+20 years', 'ceiling', 'start of month')	2467950.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '8326-12-12', 'ceiling')	'8326 346 49 7 0 200605766400 4762413.5 00:00:00.000'
+UTC	SELECT datetime('-1199-01-13', 'ceiling')	'-1199-01-13 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-08-14', '+21 months', 'floor', '+0 years')	'2026 134 19 4 4 1778716800 2461174.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-09-24 10:05:45', 'start of year', 'start of year', '+0 years')	'2000 001 00 6 6 946684800 2451544.5 00:00:00.000'
+UTC	SELECT julianday('2000-11-22 06:53:02', 'start of month')	2451849.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '7794-05-09 11:31:50')	'7794 129 18 5 5 183798847910 4567888.980439815 11:31:50.000'
+UTC	SELECT unixepoch('1970-08-26 03:28:15', 'start of year', '+148 days')	12787200
+UTC	SELECT julianday('1970-07-19', 'start of month', '+1 years', 'start of year')	2440952.5
+UTC	SELECT datetime('2024-04-01', '+15 years', '+39.95 hours', '-35.89 hours')	'2039-04-01 04:03:36'
+UTC	SELECT unixepoch('0001-03-02', 'ceiling', '-11 years', 'floor')	-62477568000
+UTC	SELECT date('3301-12-21 03:07:00', 'floor', '-22 months')	'3300-02-21'
+UTC	SELECT unixepoch('0001-11-30 05:00:07', '+210 days', '-108 days')	-62097994793
+UTC	SELECT unixepoch('2000-12-18', '-6 years')	787708800
+UTC	SELECT datetime('9999-08-22', '-13 years', '-163 days')	'9986-03-12 00:00:00'
+UTC	SELECT julianday('2024-12-09 16:45:41', '+12 months', 'weekday 4', '-15 years')	2455542.198391204
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-05-25', '+35 days', '+108 days')	'0001 288 42 1 1 -62110800000 1721712.5 00:00:00.000'
+UTC	SELECT julianday('1970-10-24 17:58:55', 'weekday 2')	2440887.249247685
+UTC	SELECT date('9999-02-18')	'9999-02-18'
+UTC	SELECT unixepoch('9999-11-22')	253398844800
+UTC	SELECT date('7491-03-20 18:51:24', 'ceiling', '-145 days', 'weekday 2')	'7490-10-28'
+UTC	SELECT date('0001-03-24 04:01:20', 'ceiling')	'0001-03-24'
+UTC	SELECT datetime('9999-06-19', '+6 years')	None
+UTC	SELECT julianday('5893-01-21 19:44:40', 'start of year', 'floor')	3873434.5
+UTC	SELECT datetime('9999-09-28 14:37:07', 'start of month', 'start of year')	'9999-01-01 00:00:00'
+UTC	SELECT date('2024-05-01 10:58:35', '+8 months', '-7 years', '+317 days')	'2018-11-14'
+UTC	SELECT unixepoch('2024-07-11', '-24 months')	1657497600
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-17', 'start of month')	'9999 091 13 4 4 253378540800 5373209.5 00:00:00.000'
+UTC	SELECT unixepoch('1970-09-18', 'start of month')	20995200
+UTC	SELECT datetime('4629-06-28', 'weekday 1', '+27 months', '-29 months')	'4629-04-29 00:00:00'
+UTC	SELECT datetime('2000-02-17')	'2000-02-17 00:00:00'
+UTC	SELECT julianday('2024-01-11', '+397 days', 'weekday 3', 'start of year')	2460676.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9644-11-02 15:06:15', 'start of year')	'9644 001 00 5 5 242168054400 5243458.5 00:00:00.000'
+UTC	SELECT date('-3778-11-04 08:13:19')	'-3778-11-04'
+UTC	SELECT datetime('-1519-07-17')	'-1519-07-17 00:00:00'
+UTC	SELECT unixepoch('9999-07-11 04:02:55', '+12 months', 'start of month')	None
+UTC	SELECT julianday('1970-04-06 10:20:00')	2440682.9305555555
+UTC	SELECT datetime('2024-04-08 13:48:58')	'2024-04-08 13:48:58'
+UTC	SELECT unixepoch('3341-06-07')	43278192000
+UTC	SELECT julianday('-4542-07-01', '+20 years', '+250 days', '+319 days')	70183.5
+UTC	SELECT unixepoch('1970-01-17', 'start of year')	0
+UTC	SELECT datetime('2000-04-06 06:50:10', 'start of month', 'start of year', '+4 months')	'2000-05-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-06-29', 'ceiling', '-358 days')	'2023 188 27 5 5 1688688000 2460132.5 00:00:00.000'
+UTC	SELECT date('1970-05-04', 'weekday 4', '-209 days')	'1969-10-10'
+UTC	SELECT date('4009-06-15', 'weekday 3', '+26 days')	'4009-07-13'
+UTC	SELECT date('0001-06-25', 'start of year', '-17 months', 'floor')	'-0001-08-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-3440-07-19 15:12:08', '+3 years', '+383 days')	'-3436 218 31 7 0 -170578082872 466304.1334259259 15:12:08.000'
+UTC	SELECT date('2024-06-22 16:44:02', 'start of month', 'ceiling')	'2024-06-01'
+UTC	SELECT datetime('2000-02-28', 'start of month')	'2000-02-01 00:00:00'
+UTC	SELECT date('2000-01-15', '-16 months', 'weekday 5', 'start of year')	'1998-01-01'
+UTC	SELECT unixepoch('-2794-06-13', 'ceiling', '-9.04 hours')	-150323245344
+UTC	SELECT unixepoch('-1000-12-23', '-7 years', '+15 years', '-44.77 hours')	-93441069972
+UTC	SELECT unixepoch('2024-11-11 07:28:08', '-161 days', '-298 days')	1691652488
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-03 11:13:38', 'ceiling', '+10 months')	'2001 034 05 6 6 981198818 2451943.967800926 11:13:38.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2790-05-17 05:47:51', '+156 days', 'weekday 3', 'start of month')	'-2790 274 39 5 5 -150187478400 702306.5 00:00:00.000'
+UTC	SELECT julianday('3636-09-07 18:33:41', '+8.89 hours')	3049332.6438078703
+UTC	SELECT unixepoch('0001-07-08 23:33:08', '+326 days')	-62091102412
+UTC	SELECT date('0001-03-21')	'0001-03-21'
+UTC	SELECT date('2000-03-14 06:17:00', '+15 years', 'start of year')	'2015-01-01'
+UTC	SELECT datetime('-3209-03-22', '+9 years', 'start of year')	'-3200-01-01 00:00:00'
+UTC	SELECT unixepoch('1970-04-07 08:41:14')	8325674
+UTC	SELECT date('2024-01-24 17:26:51', 'start of year', 'floor')	'2024-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-07-06', 'start of month', 'start of month', '+8.09 hours')	'0001 182 26 7 0 -62119929276 1721606.837083333 08:05:24.000'
+UTC	SELECT unixepoch('0001-01-14', 'start of year', 'weekday 3', 'floor')	-62135424000
+UTC	SELECT datetime('4999-08-31 09:25:35', '+29 months', '-6 days')	'5002-01-25 09:25:35'
+UTC	SELECT unixepoch('4722-05-14 03:23:44', 'start of year')	86844700800
+UTC	SELECT julianday('0001-08-22 08:28:56')	1721658.8534259258
+UTC	SELECT julianday('9999-11-02')	5373424.5
+UTC	SELECT date('4041-03-06')	'4041-03-06'
+UTC	SELECT unixepoch('2024-10-15 22:18:37', '-8 years')	1476569917
+UTC	SELECT date('2024-01-02', '+17 years', '+14 years')	'2055-01-02'
+UTC	SELECT julianday('2000-10-18 14:13:12', '-31.35 hours', 'start of year', 'floor')	2451544.5
+UTC	SELECT julianday('1970-02-02', 'start of year')	2440587.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2243-06-01 02:48:23', '-15 months')	'-2244 061 09 1 1 -132975810697 901515.6169328704 02:48:23.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-10-02', '+1 years')	'0002 275 39 3 3 -62080387200 1722064.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-05-29')	'9999 149 21 6 6 253383552000 5373267.5 00:00:00.000'
+UTC	SELECT datetime('0001-08-09 10:37:10', 'floor', '-165 days', 'start of year')	'0001-01-01 00:00:00'
+UTC	SELECT julianday('-0633-01-28')	1489888.5
+UTC	SELECT datetime('0001-01-25 13:25:48', '+45.26 hours', '-11 months', 'floor')	'0000-02-27 10:41:24'
+UTC	SELECT date('2024-06-27', 'weekday 0')	'2024-06-30'
+UTC	SELECT julianday('0001-09-17')	1721684.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-10-06 20:21:43', '+40.87 hours', 'floor')	'9999 281 40 5 5 253395004435 5373400.051331018 13:13:55.000'
+UTC	SELECT date('2024-01-01', 'start of month', 'start of year')	'2024-01-01'
+UTC	SELECT date('1970-01-15', 'ceiling', 'weekday 3')	'1970-01-21'
+UTC	SELECT unixepoch('2000-10-19')	971913600
+UTC	SELECT date('1970-10-07')	'1970-10-07'
+UTC	SELECT unixepoch('0001-02-21 00:45:41', 'start of year', '-11.26 hours')	-62135637336
+UTC	SELECT date('-1541-07-03 13:21:27', '+30 months', 'start of month', '+7 years')	'-1531-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-04-05', 'start of month', '+43.34 hours')	'2024 093 14 2 2 1712085624 2460403.305833333 19:20:24.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1857-05-14')	'-1857 134 19 2 2 -120756960000 1042937.5 00:00:00.000'
+UTC	SELECT julianday('-2488-09-07 06:03:08', 'floor', 'weekday 1', '-2 years')	811856.7521759259
+UTC	SELECT unixepoch('3968-04-17', '+10 months', 'ceiling')	63086428800
+UTC	SELECT date('2024-07-09', 'ceiling', 'ceiling', '-295 days')	'2023-09-18'
+UTC	SELECT unixepoch('1970-11-30', '+15.57 hours')	28827252
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-03-23 11:11:51', '+3 years')	None
+UTC	SELECT julianday('9999-07-22', 'start of year', 'start of month')	5373119.5
+UTC	SELECT unixepoch('0001-01-25 14:32:02')	-62133470878
+UTC	SELECT datetime('1970-02-16 21:06:27', 'ceiling', 'ceiling')	'1970-02-16 21:06:27'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-05-22')	'9999 142 20 6 6 253382947200 5373260.5 00:00:00.000'
+UTC	SELECT datetime('1970-02-05', '+2 years', 'start of year')	'1972-01-01 00:00:00'
+UTC	SELECT datetime('1970-12-23 08:09:03')	'1970-12-23 08:09:03'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-29')	'0001 180 26 5 5 -62120131200 1721604.5 00:00:00.000'
+UTC	SELECT unixepoch('1970-09-02', '-11 years')	-326073600
+UTC	SELECT julianday('0001-04-20', 'weekday 5', 'ceiling', '+17.11 hours')	1721535.2129166666
+UTC	SELECT datetime('9999-07-10', '-9 years')	'9990-07-10 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '5975-05-27 01:27:10')	'5975 147 21 2 2 126398194030 3903529.560532407 01:27:10.000'
+UTC	SELECT date('2000-02-07', 'ceiling', '+20 years')	'2020-02-07'
+UTC	SELECT datetime('-2120-12-22 05:57:51')	'-2120-12-22 05:57:51'
+UTC	SELECT date('-2384-06-02', '+19.68 hours', 'weekday 2', 'ceiling')	'-2384-06-07'
+UTC	SELECT unixepoch('-2223-02-31 14:01:52', 'ceiling')	-132312909488
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-02-06', 'floor')	'1970 037 05 5 5 3110400 2440623.5 00:00:00.000'
+UTC	SELECT date('9999-03-06 13:55:30')	'9999-03-06'
+UTC	SELECT datetime('4982-04-14 12:36:02')	'4982-04-14 12:36:02'
+UTC	SELECT julianday('1970-09-13', 'ceiling', '-9.99 hours')	2440842.08375
+UTC	SELECT julianday('2024-12-05', '-12 months', '-20 years')	2452978.5
+UTC	SELECT unixepoch('2024-02-10', '+1.28 hours')	1707527808
+UTC	SELECT julianday('2000-01-21')	2451564.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1346-11-04 12:52:30', '+9 years', '-6 days')	'-1337 302 43 4 4 -104332792050 1233032.036458333 12:52:30.000'
+UTC	SELECT date('2000-01-16', 'ceiling', 'start of month')	'2000-01-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2914-01-07 12:54:45')	'-2914 007 01 4 4 -154123556715 656750.0380208333 12:54:45.000'
+UTC	SELECT datetime('1970-05-27', '+28.31 hours')	'1970-05-28 04:18:36'
+UTC	SELECT julianday('0001-09-23', 'start of month', '+4 months', 'start of year')	1721790.5
+UTC	SELECT date('2024-04-04')	'2024-04-04'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-4089-07-22', 'start of year')	'-4089 001 00 7 0 -191203632000 227582.5 00:00:00.000'
+UTC	SELECT unixepoch('0001-01-25 04:26:30', '-8 years', 'start of month')	-62388057600
+UTC	SELECT julianday('1970-08-29', 'start of year')	2440587.5
+UTC	SELECT unixepoch('-3970-05-22 09:35:24')	-187436039076
+UTC	SELECT julianday('1970-03-09 10:55:07')	2440654.9549421296
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0095-10-16', 'floor', 'start of year', '-14 years')	'-0109 001 00 4 4 -65606889600 1681248.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0454-07-31', '-16 years')	'-0470 212 30 4 4 -76980758400 1549606.5 00:00:00.000'
+UTC	SELECT julianday('9999-02-13', 'weekday 1')	5373164.5
+UTC	SELECT julianday('8030-03-04 05:51:22', '+4 months', 'floor', 'ceiling')	4654141.74400463
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-08-08 10:51:57', '+34.09 hours', 'start of month')	'2000 214 31 2 2 965088000 2451757.5 00:00:00.000'
+UTC	SELECT datetime('2000-10-20', 'start of year', '-361 days', '-299 days')	'1998-03-12 00:00:00'
+UTC	SELECT datetime('-4063-07-03', 'weekday 5')	'-4063-07-09 00:00:00'
+UTC	SELECT datetime('0001-06-24', '+8 months')	'0002-02-24 00:00:00'
+UTC	SELECT date('-3686-09-26', 'start of month')	'-3686-09-01'
+UTC	SELECT datetime('1970-10-04', 'start of year')	'1970-01-01 00:00:00'
+UTC	SELECT julianday('9999-07-12 03:23:36', 'weekday 3', 'weekday 1')	5373318.6413888885
+UTC	SELECT julianday('0001-03-03')	1721486.5
+UTC	SELECT date('1970-03-05 06:04:00', '-9 months', 'weekday 4')	'1969-06-05'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-03-27 21:46:10')	'1970 086 12 5 5 7422370 2440673.407060185 21:46:10.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0859-06-19', 'start of month')	'0859 152 21 7 0 -35046691200 2034954.5 00:00:00.000'
+UTC	SELECT unixepoch('1769-01-20', 'ceiling', 'start of year', '-10 years')	-6658502400
+UTC	SELECT date('-1987-01-16 20:48:38', 'start of month', 'start of month', 'ceiling')	'-1987-01-01'
+UTC	SELECT datetime('2024-10-31', 'ceiling', 'weekday 5', 'start of month')	'2024-11-01 00:00:00'
+UTC	SELECT julianday('9999-07-20', '+78 days')	5373397.5
+UTC	SELECT datetime('9999-08-15 08:03:27', 'start of year', '+281 days')	'9999-10-09 00:00:00'
+UTC	SELECT unixepoch('-2617-07-03', '+0.52 hours', 'start of year', '-137 days')	-144763545600
+UTC	SELECT unixepoch('9093-10-16 02:05:24', '+337 days', '-85 days')	224826890724
+UTC	SELECT julianday('2024-05-01', 'start of year')	2460310.5
+UTC	SELECT unixepoch('0001-10-16')	-62110713600
+UTC	SELECT date('9999-01-03 22:30:59', '-14 years', '-30.65 hours')	'9985-01-02'
+UTC	SELECT unixepoch('0001-10-02 13:46:00')	-62111873640
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-08-31', 'weekday 0', 'start of month', 'floor')	'9999 244 35 3 3 253391760000 5373362.5 00:00:00.000'
+UTC	SELECT date('2024-08-30', 'ceiling')	'2024-08-30'
+UTC	SELECT julianday('-3961-07-28 20:39:45', '+7 years', 'ceiling', '+9 months')	277374.3609375
+UTC	SELECT date('0001-08-22', 'start of month')	'0001-08-01'
+UTC	SELECT unixepoch('8555-01-26', '-1 years', 'floor', '+20 days')	207774892800
+UTC	SELECT julianday('-2943-01-05')	646155.5
+UTC	SELECT unixepoch('0001-11-28', 'floor')	-62106998400
+UTC	SELECT date('-2725-07-19', 'weekday 2', 'start of month')	'-2725-07-01'
+UTC	SELECT julianday('2024-02-24', 'ceiling', 'weekday 3')	2460368.5
+UTC	SELECT datetime('9999-02-08', 'weekday 6')	'9999-02-13 00:00:00'
+UTC	SELECT datetime('2024-06-19', '+21 months')	'2026-03-19 00:00:00'
+UTC	SELECT julianday('9999-10-18', '+6 years', 'start of month')	None
+UTC	SELECT date('9999-07-12', '-12 years')	'9987-07-12'
+UTC	SELECT date('2024-04-21')	'2024-04-21'
+UTC	SELECT date('-3292-01-17', 'floor')	'-3292-01-17'
+UTC	SELECT unixepoch('-1034-06-01 08:21:19', 'floor', '-2.67 hours', 'weekday 4')	-94783630733
+UTC	SELECT datetime('2000-11-21', '+239 days', '+10 months')	'2002-05-18 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-09-29', '+10 years', '+19 years', 'start of month')	'2053 244 35 1 1 2640297600 2471146.5 00:00:00.000'
+UTC	SELECT date('1970-04-28 04:53:12', 'start of year', '-15 days')	'1969-12-17'
+UTC	SELECT date('-2393-12-01', '+39 days', 'start of year')	'-2392-01-01'
+UTC	SELECT julianday('9999-10-15', 'floor', '+25 days')	5373431.5
+UTC	SELECT julianday('-3040-06-20', '+31.80 hours', '+43.15 hours', 'ceiling')	610896.6229166667
+UTC	SELECT datetime('9936-12-28', '-27.47 hours')	'9936-12-26 20:31:48'
+UTC	SELECT datetime('1970-04-27', '+20 months')	'1971-12-27 00:00:00'
+UTC	SELECT date('0001-07-19', '+39 days')	'0001-08-27'
+UTC	SELECT julianday('-1463-04-21', 'floor', '-346 days', '-7 months')	1186261.5
+UTC	SELECT datetime('2000-08-13 17:01:22', 'weekday 2', 'weekday 1', 'ceiling')	'2000-08-21 17:01:22'
+UTC	SELECT datetime('-4537-05-07 08:39:55', '-28 months')	'-4539-01-07 08:39:55'
+UTC	SELECT datetime('1970-04-14')	'1970-04-14 00:00:00'
+UTC	SELECT julianday('9999-08-15', '+20 years', '+35.32 hours')	None
+UTC	SELECT datetime('1125-01-31 07:05:39', '-20 years', 'start of year')	'1105-01-01 00:00:00'
+UTC	SELECT unixepoch('0001-03-02', 'ceiling', 'weekday 6', 'floor')	-62130326400
+UTC	SELECT julianday('9999-03-16', '-27 months', 'start of month')	5372358.5
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-01-20 08:14:24', 'ceiling')	'2024 020 03 6 6 1705738464 2460329.843333333 08:14:24.000'
+UTC	SELECT date('1970-04-01 06:30:43', '-28 months', 'floor', 'weekday 3')	'1967-12-06'
+UTC	SELECT datetime('-1240-03-12 11:42:27', '-24.73 hours', 'start of year', 'ceiling')	'-1240-01-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2031-07-20 06:46:21', '+208 days', 'weekday 0', 'ceiling')	'-2030 046 06 7 0 -126223895619 979662.7821875 06:46:21.000'
+UTC	SELECT julianday('2000-08-06 06:30:24', 'start of month', 'ceiling')	2451757.5
+UTC	SELECT unixepoch('9999-02-25 19:31:56', 'weekday 4')	253375587116
+UTC	SELECT date('2024-02-12 12:33:54')	'2024-02-12'
+UTC	SELECT unixepoch('-2560-05-10 10:16:46', '-128 days', 'start of year', 'start of year')	-142953033600
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-05-20 02:48:08')	'2000 141 20 6 6 958790888 2451684.616759259 02:48:08.000'
+UTC	SELECT date('2024-03-27')	'2024-03-27'
+UTC	SELECT date('9501-05-24', 'ceiling', 'ceiling', '+8 months')	'9502-01-24'
+UTC	SELECT date('9999-07-08 16:34:20', 'weekday 3', '+6.11 hours')	'9999-07-14'
+UTC	SELECT unixepoch('5560-10-16 14:01:34', '+20.54 hours', 'start of month', 'start of year')	113289408000
+UTC	SELECT julianday('5356-07-22 13:44:31')	3677502.0725810183
+UTC	SELECT julianday('9599-07-10 12:44:46', 'floor', '+8 years')	5230135.031087963
+UTC	SELECT date('2000-03-24')	'2000-03-24'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-12-08 14:39:54')	'2024 343 49 7 0 1733668794 2460653.111041666 14:39:54.000'
+UTC	SELECT julianday('9999-01-25 19:22:24', 'start of month', 'ceiling', '+4 years')	None
+UTC	SELECT date('0001-04-27', 'floor')	'0001-04-27'
+UTC	SELECT julianday('4118-01-16', '+28 months', 'weekday 1', '+172 days')	3226170.5
+UTC	SELECT datetime('0001-10-09', '+20 months', '-48.50 hours')	'0003-06-06 23:30:00'
+UTC	SELECT datetime('1970-10-07 03:16:11', 'ceiling', 'floor')	'1970-10-07 03:16:11'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-28', '+10 years')	'0011 179 26 2 2 -61804684800 1725255.5 00:00:00.000'
+UTC	SELECT unixepoch('9999-02-05 17:39:30', 'start of month', '-73 days')	253367136000
+UTC	SELECT unixepoch('1970-03-12 14:51:51', 'floor', 'weekday 4')	6101511
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-01-02 08:27:25', 'start of year', '-10 months')	'1969 060 08 6 6 -26438400 2440281.5 00:00:00.000'
+UTC	SELECT date('2000-10-12 03:16:57', '+46.69 hours', '-19.93 hours')	'2000-10-13'
+UTC	SELECT unixepoch('2000-01-04', '+38.74 hours', '-23.44 hours', '-302 days')	920906280
+UTC	SELECT date('-3358-12-20 12:18:45')	'-3358-12-20'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-05-01 15:29:38', '+2 years', 'floor')	'2002 121 17 3 3 1020266978 2452396.145578704 15:29:38.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-12-09 18:24:20', 'floor')	'9999 343 49 4 4 253400379860 5373462.266898148 18:24:20.000'
+UTC	SELECT unixepoch('9999-08-03 12:54:18', 'weekday 4')	253389473658
+UTC	SELECT date('2024-03-14 23:56:32')	'2024-03-14'
+UTC	SELECT julianday('2024-12-21', '+26 months')	2461457.5
+UTC	SELECT unixepoch('2000-12-17', 'start of year')	946684800
+UTC	SELECT unixepoch('0001-10-31')	-62109417600
+UTC	SELECT unixepoch('2024-07-02', '+20 years', 'weekday 5', 'floor')	2351548800
+UTC	SELECT date('9999-05-20 16:40:14', '+7 years')	None
+UTC	SELECT julianday('2000-07-06 13:05:49')	2451732.0457060183
+UTC	SELECT datetime('2000-02-12', 'start of month', '+12 years')	'2012-02-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '7941-07-14', 'ceiling', 'start of month')	'7941 182 26 2 2 188442201600 4621631.5 00:00:00.000'
+UTC	SELECT datetime('-3181-02-01 23:31:48', '-26.54 hours', 'start of month')	'-3181-01-01 00:00:00'
+UTC	SELECT unixepoch('2024-06-24', '-21 months', 'ceiling', 'start of month')	1661990400
+UTC	SELECT datetime('-1460-05-30 09:35:18', '+45.61 hours')	'-1460-06-01 07:11:54'
+UTC	SELECT datetime('2000-09-01 13:36:16', 'ceiling')	'2000-09-01 13:36:16'
+UTC	SELECT date('0001-11-02', 'ceiling')	'0001-11-02'
+UTC	SELECT unixepoch('-4032-08-30', 'start of year', 'floor', 'start of year')	-189404870400
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-02-21')	'1970 052 07 6 6 4406400 2440638.5 00:00:00.000'
+UTC	SELECT julianday('-4182-06-20', 'ceiling', '+2.23 hours', '+5 years')	195611.59291666668
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-07-02')	'2024 184 27 2 2 1719878400 2460493.5 00:00:00.000'
+UTC	SELECT julianday('0001-06-20 03:53:29', '+162 days', '-21 months')	1721118.6621412036
+UTC	SELECT unixepoch('0001-11-03', 'start of month', '+373 days', 'weekday 3')	-62076758400
+UTC	SELECT date('8248-12-15', 'floor', 'start of month', 'start of year')	'8248-01-01'
+UTC	SELECT unixepoch('2000-01-30')	949190400
+UTC	SELECT date('1970-03-02 01:46:51', 'floor', '-4 years', 'start of year')	'1966-01-01'
+UTC	SELECT date('9999-10-18 19:53:48', 'weekday 0')	'9999-10-24'
+UTC	SELECT datetime('2024-01-20 19:17:42', 'floor')	'2024-01-20 19:17:42'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0118-03-27 04:21:27', '-59 days', '+34.07 hours')	'-0118 028 04 6 6 -65888501661 1677989.101145833 14:25:39.000'
+UTC	SELECT datetime('-2809-06-06', '-5 days')	'-2809-06-01 00:00:00'
+UTC	SELECT date('1970-04-12 01:34:08')	'1970-04-12'
+UTC	SELECT date('2000-10-25', '-7 months', 'weekday 1')	'2000-03-27'
+UTC	SELECT julianday('9237-11-01 17:25:15', '-18 years')	5088535.225868056
+UTC	SELECT datetime('2024-05-28', 'floor', 'ceiling', '-23 months')	'2022-06-28 00:00:00'
+UTC	SELECT date('1970-07-01 01:58:08')	'1970-07-01'
+UTC	SELECT unixepoch('2024-07-18 11:29:26')	1721302166
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-11-16 09:22:11', '-23 days', 'floor')	'0001 297 43 3 3 -62109988669 1721721.890405093 09:22:11.000'
+UTC	SELECT julianday('9999-05-28 06:46:52', 'weekday 4', '-8.72 hours')	5373272.4192129625
+UTC	SELECT date('1970-11-22', '-28 months')	'1968-07-22'
+UTC	SELECT julianday('-4313-02-30', '+5 years')	147655.5
+UTC	SELECT date('-1475-10-20', '+20 years', '+6.07 hours')	'-1455-10-20'
+UTC	SELECT datetime('-0133-12-29 18:00:04')	'-0133-12-29 18:00:04'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-11-11', '+18 years')	'0019 315 45 1 1 -61540473600 1728313.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1134-11-04 09:07:21', '-349 days')	'-1135 324 46 5 5 -97956312759 1306833.880104167 09:07:21.000'
+UTC	SELECT datetime('0001-09-08', 'ceiling', '-28 months')	'-0001-05-08 00:00:00'
+UTC	SELECT datetime('2024-05-16 22:50:24', 'ceiling', 'ceiling')	'2024-05-16 22:50:24'
+UTC	SELECT unixepoch('2024-12-21')	1734739200
+UTC	SELECT datetime('4372-04-07 08:54:35', '-11 years', '+377 days', 'floor')	'4362-04-19 08:54:35'
+UTC	SELECT julianday('5166-01-02 04:52:25', '+46.27 hours')	3607905.6309837964
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-04-09', '+351 days')	'2001 085 13 1 1 985564800 2451994.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-05-03 01:46:28', 'floor', 'ceiling')	'9999 123 18 1 1 253381311988 5373241.573935186 01:46:28.000'
+UTC	SELECT date('9999-04-02 01:00:38', 'floor', '-3.16 hours')	'9999-04-01'
+UTC	SELECT datetime('1970-08-18 08:20:42', '+373 days')	'1971-08-26 08:20:42'
+UTC	SELECT datetime('0077-09-18 04:06:53')	'0077-09-18 04:06:53'
+UTC	SELECT unixepoch('-1109-11-18 05:52:54')	-97136042826
+UTC	SELECT unixepoch('2000-12-10 11:18:56', 'start of year', '+16 years', '+12 years')	1830297600
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-06 10:27:38', '+16 years', '+27 months')	None
+UTC	SELECT date('2384-05-27')	'2384-05-27'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2880-06-15', 'start of month', 'start of month', 'weekday 2')	'-2880 153 22 2 2 -153038160000 669312.5 00:00:00.000'
+UTC	SELECT date('-2489-08-02 11:42:59', '-4 years')	'-2493-08-02'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-1837-04-08 09:56:11', '+0 months', '-4 years', '-348 days')	'-1842 115 17 2 2 -120285180229 1048397.914016204 09:56:11.000'
+UTC	SELECT julianday('0001-09-03', 'weekday 0', 'ceiling', '+10 years')	1725328.5
+UTC	SELECT unixepoch('0001-08-19 20:48:02', '+19 months', '+26 months')	-61997368318
+UTC	SELECT date('-1622-04-21 09:31:28', '+8 months', '+42.41 hours')	'-1622-12-23'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-06-12 23:17:58', '+4 years')	'2004 164 23 6 6 1087082278 2453169.470810185 23:17:58.000'
+UTC	SELECT unixepoch('1970-09-26 14:38:36', 'ceiling')	23207916
+UTC	SELECT datetime('9999-05-29 20:19:21', '+24.39 hours', 'floor')	'9999-05-30 20:42:45'
+UTC	SELECT julianday('0455-02-25', '-333 days', 'floor', 'ceiling')	1886967.5
+UTC	SELECT julianday('1970-03-07 02:19:39')	2440652.596979167
+UTC	SELECT julianday('-4537-12-01 09:17:54', 'weekday 3')	64289.88743055556
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-09-22', 'start of month', '+11 months', 'floor')	None
+UTC	SELECT datetime('-1890-12-03 08:18:50', 'ceiling')	'-1890-12-03 08:18:50'
+UTC	SELECT unixepoch('0001-05-20 00:27:54', 'weekday 1', '-91 days', 'ceiling')	-62131361526
+UTC	SELECT unixepoch('0001-04-19', '-24 months', 'weekday 3', '-7 years')	-62410089600
+UTC	SELECT unixepoch('1970-06-14', '-187 days', '-359 days', '+15.28 hours')	-32949792
+UTC	SELECT julianday('0001-04-24 10:56:37', '+38.37 hours', '-213 days')	1721327.5547337963
+UTC	SELECT julianday('1970-08-21 10:06:37', '-4 years')	2439358.921261574
+UTC	SELECT datetime('0001-03-13', '+25.82 hours')	'0001-03-14 01:49:12'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-10-25')	'2024 299 43 5 5 1729814400 2460608.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-12-20 18:08:18', '+8 years', '-9 months', 'floor')	'0009 079 11 5 5 -61876331502 1724426.255763889 18:08:18.000'
+UTC	SELECT date('-3310-09-11 22:06:59', 'start of month', 'floor')	'-3310-09-01'
+UTC	SELECT unixepoch('-2851-06-02 17:49:48', 'start of month')	-152123011200
+UTC	SELECT unixepoch('7111-01-08', '+0 years', '-157 days', 'floor')	162221270400
+UTC	SELECT unixepoch('0001-04-27', 'weekday 2', 'start of month')	-62125228800
+UTC	SELECT datetime('0001-12-14 07:49:51', '-17 months')	'0000-07-14 07:49:51'
+UTC	SELECT date('0001-07-28', '+345 days', 'ceiling', 'weekday 2')	'0002-07-09'
+UTC	SELECT datetime('2677-07-23', 'start of year', 'ceiling', 'start of year')	'2677-01-01 00:00:00'
+UTC	SELECT unixepoch('9999-07-27')	253388649600
+UTC	SELECT unixepoch('2024-07-22', '+15.11 hours', 'floor', 'start of year')	1704067200
+UTC	SELECT date('8110-01-14 05:52:14', '-2 years', '-349 days', '-8 years')	'8099-01-30'
+UTC	SELECT date('9999-12-24 05:34:40', 'floor', '+4 months', 'ceiling')	None
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '5067-03-14 15:54:03', '+8 years', 'start of year')	'5075 001 00 5 5 97984339200 3574665.5 00:00:00.000'
+UTC	SELECT julianday('-0552-04-02', '+43.31 hours')	1519539.3045833334
+UTC	SELECT datetime('2024-01-22 16:27:34')	'2024-01-22 16:27:34'
+UTC	SELECT julianday('2000-05-30', '-10 years', '+6 years')	2450233.5
+UTC	SELECT julianday('1970-06-07 06:35:37')	2440744.7747337963
+UTC	SELECT date('0001-11-12 21:48:38', 'start of month')	'0001-11-01'
+UTC	SELECT datetime('9999-06-03', 'weekday 3', 'weekday 5', 'floor')	'9999-06-11 00:00:00'
+UTC	SELECT datetime('2000-01-31', '+226 days', '-9.75 hours')	'2000-09-12 14:15:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3684-11-08', 'start of month')	'3684 306 44 3 3 54114998400 3066918.5 00:00:00.000'
+UTC	SELECT date('0001-05-13 21:20:46', 'weekday 1', 'floor', 'start of month')	'0001-05-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-01-02 04:57:37')	'2000 002 00 7 0 946789057 2451545.706678241 04:57:37.000'
+UTC	SELECT datetime('-3470-10-06 07:59:16')	'-3470-10-06 07:59:16'
+UTC	SELECT date('1970-01-20', '-104 days')	'1969-10-08'
+UTC	SELECT unixepoch('2000-05-02 03:58:11')	957239891
+UTC	SELECT date('1970-07-24', 'start of month', 'ceiling')	'1970-07-01'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '8435-08-09', 'start of month')	'8435 213 31 3 3 204034032000 4802092.5 00:00:00.000'
+UTC	SELECT datetime('0001-02-09', '+12 years')	'0013-02-09 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-11-21 12:36:59', '+7 years', 'ceiling', '-339 days')	None
+UTC	SELECT date('-0036-11-14 08:47:32', 'weekday 5', '-27 months', 'weekday 1')	'-0038-08-20'
+UTC	SELECT date('2024-05-12 07:34:44', 'floor', '-241 days', 'weekday 1')	'2023-09-18'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-04-26 14:30:31', '+18 years', '+329 days', '+27.56 hours')	'2043 081 11 7 0 2310660247 2467331.252858796 18:04:07.000'
+UTC	SELECT julianday('-4510-08-23 11:17:33')	74050.97052083333
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0800-04-04 13:12:55', '-10 years')	'-0810 094 14 3 3 -87720230825 1425307.050636574 13:12:55.000'
+UTC	SELECT date('1970-09-16')	'1970-09-16'
+UTC	SELECT datetime('1970-05-01 03:03:15')	'1970-05-01 03:03:15'
+UTC	SELECT datetime('-4025-02-18 17:05:18', 'start of month', 'floor', 'start of year')	'-4025-01-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-06-29', '+158 days', '+17.62 hours')	'0001 338 49 2 2 -62106416568 1721763.234166667 17:37:12.000'
+UTC	SELECT datetime('2000-08-30 10:03:54')	'2000-08-30 10:03:54'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '3034-10-12', 'start of month')	'3034 274 39 3 3 33600182400 2829478.5 00:00:00.000'
+UTC	SELECT julianday('0001-04-18')	1721532.5
+UTC	SELECT unixepoch('9085-09-04 21:04:39', 'weekday 6', 'start of year')	224527766400
+UTC	SELECT julianday('0001-12-08', '-26.52 hours', 'floor')	1721765.395
+UTC	SELECT datetime('9999-06-23 18:52:44', 'weekday 0', 'start of month', 'weekday 2')	'9999-06-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-12-14 17:59:32', '-13 years', 'weekday 5', '-21 months')	'2010 075 11 2 2 1268762372 2455272.249675926 17:59:32.000'
+UTC	SELECT julianday('0001-04-30', '-24 months', 'start of month')	1720784.5
+UTC	SELECT date('4160-10-01')	'4160-10-01'
+UTC	SELECT datetime('0001-01-30')	'0001-01-30 00:00:00'
+UTC	SELECT unixepoch('-3975-03-01 08:29:04')	-187600894256
+UTC	SELECT julianday('1970-11-26 20:53:30')	2440917.370486111
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-06-16', 'start of year', 'start of year')	'2024 001 01 1 1 1704067200 2460310.5 00:00:00.000'
+UTC	SELECT date('1970-02-26')	'1970-02-26'
+UTC	SELECT julianday('0001-01-29', 'ceiling')	1721453.5
+UTC	SELECT unixepoch('0001-01-15', '-47.43 hours', 'start of month')	-62135596800
+UTC	SELECT julianday('2000-01-15 20:16:36', '+36.85 hours')	2451560.8802777776
+UTC	SELECT datetime('1486-03-23 20:43:48', '-325 days')	'1485-05-02 20:43:48'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9711-06-21 07:30:36', 'weekday 0')	'9711 172 24 7 0 244297150236 5268100.812916666 07:30:36.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2000-05-05 10:53:48', 'weekday 5', 'start of year')	'2000 001 00 6 6 946684800 2451544.5 00:00:00.000'
+UTC	SELECT datetime('9999-01-23', '+37.45 hours')	'9999-01-24 13:27:00'
+UTC	SELECT julianday('-0260-07-18 08:43:45', 'ceiling')	1626295.8637152778
+UTC	SELECT datetime('9471-06-23', '-5 years')	'9466-06-23 00:00:00'
+UTC	SELECT datetime('8499-07-03', 'start of month')	'8499-07-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2324-06-20 18:36:35', '-29 months')	'2322 020 03 5 5 11109724595 2569172.275405093 18:36:35.000'
+UTC	SELECT unixepoch('9999-04-29', 'floor')	253380960000
+UTC	SELECT datetime('9999-07-20 23:36:10', '-5 years', 'start of year')	'9994-01-01 00:00:00'
+UTC	SELECT unixepoch('1970-02-07', 'start of year', 'floor')	0
+UTC	SELECT julianday('2000-09-20', 'start of month', 'start of year', 'start of year')	2451544.5
+UTC	SELECT unixepoch('1970-05-13 21:17:36', 'weekday 6', 'floor', 'floor')	11740656
+UTC	SELECT datetime('2000-09-30 06:16:25', 'start of month')	'2000-09-01 00:00:00'
+UTC	SELECT datetime('0001-10-31 19:00:24', 'start of month', 'start of month')	'0001-10-01 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-04-18 23:22:20')	'9999 108 15 7 0 253380093740 5373227.473842593 23:22:20.000'
+UTC	SELECT date('-3098-02-11', 'ceiling')	'-3098-02-11'
+UTC	SELECT date('1970-09-06 13:12:14', '+0 months', '+40.80 hours', 'start of year')	'1970-01-01'
+UTC	SELECT unixepoch('2000-07-01 01:33:03', '+0.40 hours', '+4.33 hours', 'weekday 3')	962777811
+UTC	SELECT date('2024-09-12', '+38.03 hours')	'2024-09-13'
+UTC	SELECT julianday('3761-05-17', 'start of month', 'start of year', 'start of month')	3094737.5
+UTC	SELECT julianday('-2404-09-28', '-41.60 hours')	843285.7666666667
+UTC	SELECT unixepoch('-4553-07-07')	-205829856000
+UTC	SELECT julianday('9999-03-13 01:03:52', 'ceiling')	5373190.544351852
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-05-09 19:09:41', 'weekday 3', '-7 years')	'2017 135 20 1 1 1494875381 2457889.298391204 19:09:41.000'
+UTC	SELECT julianday('-2262-08-03 12:10:29', 'weekday 5', 'floor')	895101.0072800926
+UTC	SELECT julianday('9999-06-30 17:15:30', '+18 years', 'weekday 1', '-15 years')	None
+UTC	SELECT julianday('0001-08-10', 'floor')	1721646.5
+UTC	SELECT date('9999-07-03', '-14.37 hours', '-7 years', 'weekday 2')	'9992-07-07'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-17', '-25 months', '+303 days')	'9998 106 15 4 4 253348300800 5372859.5 00:00:00.000'
+UTC	SELECT julianday('2000-07-09 01:00:04', 'start of month')	2451726.5
+UTC	SELECT julianday('9999-02-05', '-11 years', 'weekday 1', '-25.75 hours')	5369138.427083333
+UTC	SELECT julianday('0001-03-11 19:22:20', '+207 days', '+13 months', 'weekday 6')	1722103.307175926
+UTC	SELECT julianday('0001-12-04', '-1 years')	1721397.5
+UTC	SELECT unixepoch('6658-03-06 08:18:31', 'weekday 6')	147944564311
+UTC	SELECT unixepoch('1970-12-10 01:52:00', 'start of month', '+11 years', '-21.31 hours')	375936084
+UTC	SELECT datetime('2000-08-01 09:40:15', '+5.94 hours')	'2000-08-01 15:36:39'
+UTC	SELECT date('1970-02-23 16:12:59', 'ceiling', 'weekday 2', 'ceiling')	'1970-02-24'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2452-07-13')	'-2452 195 28 2 2 -139528137600 825678.5 00:00:00.000'
+UTC	SELECT datetime('-1662-11-15')	'-1662-11-15 00:00:00'
+UTC	SELECT julianday('2024-02-06 10:22:01')	2460346.9319560183
+UTC	SELECT datetime('-0424-03-15 18:27:15', 'start of month', '-235 days')	'-0425-07-10 00:00:00'
+UTC	SELECT date('0001-07-26 05:37:26', 'weekday 6')	'0001-07-28'
+UTC	SELECT unixepoch('1970-11-17')	27648000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-12-29', 'start of year', 'start of year', 'weekday 3')	'1970 007 01 3 3 518400 2440593.5 00:00:00.000'
+UTC	SELECT date('-3693-07-25 09:27:51', 'start of year', 'start of year')	'-3693-01-01'
+UTC	SELECT unixepoch('5904-08-13', '+22 months', 'ceiling', '-7 years')	124001366400
+UTC	SELECT unixepoch('2000-12-08 17:25:53', '+316 days')	1003598753
+UTC	SELECT julianday('1970-04-11 13:29:43', 'ceiling', '-19 years')	2433748.062303241
+UTC	SELECT date('2000-05-02', '-41.79 hours')	'2000-04-30'
+UTC	SELECT datetime('2000-01-18', 'ceiling')	'2000-01-18 00:00:00'
+UTC	SELECT unixepoch('-4390-12-29')	-200670912000
+UTC	SELECT julianday('5345-05-30 19:29:07', '+156 days', 'start of year')	3673281.5
+UTC	SELECT julianday('-3225-01-25')	543176.5
+UTC	SELECT datetime('1970-10-22 09:27:17', 'ceiling')	'1970-10-22 09:27:17'
+UTC	SELECT unixepoch('9999-01-13 07:42:31')	253371829351
+UTC	SELECT date('2024-02-16 20:10:51', '+134 days', 'floor', '+21 months')	'2026-03-29'
+UTC	SELECT datetime('0001-05-11 09:01:51', '+325 days', '+1 months', '+321 days')	'0003-03-18 09:01:51'
+UTC	SELECT datetime('2024-11-09 16:48:22', 'floor', 'start of month')	'2024-11-01 00:00:00'
+UTC	SELECT julianday('5998-12-29')	3912146.5
+UTC	SELECT julianday('9999-01-25')	5373143.5
+UTC	SELECT date('0001-05-17 04:42:37', 'floor', 'start of year')	'0001-01-01'
+UTC	SELECT date('1970-11-09')	'1970-11-09'
+UTC	SELECT unixepoch('9999-07-09', '+25 months', 'start of month', '-24 months')	None
+UTC	SELECT date('-2076-09-07', '+14 months')	'-2075-11-07'
+UTC	SELECT julianday('-3775-12-25 07:07:54', 'ceiling')	342627.7971527778
+UTC	SELECT datetime('0001-01-29', 'start of month', 'start of year', 'weekday 3')	'0001-01-03 00:00:00'
+UTC	SELECT datetime('2000-10-25 03:23:44', 'floor', '+150 days', 'ceiling')	'2001-03-24 03:23:44'
+UTC	SELECT julianday('-3185-12-29 01:38:08')	558124.5681481481
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-11-03 16:19:23', 'floor', '-43.27 hours', 'start of month')	'9999 305 44 1 1 253397030400 5373423.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-06 22:36:44', '-2 years', 'weekday 2')	'9997 189 27 2 2 253324017404 5372578.442175926 22:36:44.000'
+UTC	SELECT unixepoch('1970-04-31 09:48:08', '+0 months', '-34.99 hours')	10277324
+UTC	SELECT date('-1115-03-15', 'ceiling', '+15 months')	'-1114-06-15'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0579-10-11 16:58:15', '+82 days', 'floor')	'-0578 001 00 2 2 -80407062105 1509950.207118056 16:58:15.000'
+UTC	SELECT date('6640-03-26 09:20:43')	'6640-03-26'
+UTC	SELECT date('0001-07-17')	'0001-07-17'
+UTC	SELECT julianday('2024-09-11', '-15 years', '-20.06 hours')	2455084.6641666666
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '9999-07-05 20:42:51', 'start of year', '-3 months')	'9998 274 39 4 4 253362816000 5373027.5 00:00:00.000'
+UTC	SELECT date('2000-09-06', 'start of month', 'ceiling')	'2000-09-01'
+UTC	SELECT datetime('2000-01-18')	'2000-01-18 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '2024-04-17', 'weekday 6', 'floor')	'2024 111 16 6 6 1713571200 2460420.5 00:00:00.000'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '0001-12-10')	'0001 344 50 1 1 -62105961600 1721768.5 00:00:00.000'
+UTC	SELECT datetime('2024-01-27', '-34.38 hours', '-10 months', '-225 days')	'2022-08-12 13:37:12'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-2476-06-26 23:39:25', '+133 days')	'-2476 311 44 4 4 -140275412435 817029.4857060185 23:39:25.000'
+UTC	SELECT julianday('-1028-03-13')	1345662.5
+UTC	SELECT date('7106-10-07', 'floor', '+1 months', 'floor')	'7106-11-07'
+UTC	SELECT julianday('9999-05-09 06:57:58', '+15 years')	None
+UTC	SELECT julianday('2000-06-17 16:29:45')	2451713.187326389
+UTC	SELECT date('0001-06-21 04:31:07')	'0001-06-21'
+UTC	SELECT datetime('1970-05-10 12:53:16', 'start of year')	'1970-01-01 00:00:00'
+UTC	SELECT datetime('-2687-02-05 17:05:05', 'ceiling', '-7 months')	'-2688-07-05 17:05:05'
+UTC	SELECT unixepoch('2024-11-09')	1731110400
+UTC	SELECT date('9999-01-08', 'ceiling', 'weekday 3', 'ceiling')	'9999-01-13'
+UTC	SELECT unixepoch('9999-03-16 03:13:07', '-44.62 hours', '-30.37 hours', 'weekday 5')	253377418423
+UTC	SELECT date('6422-02-12', '+120 days')	'6422-06-12'
+UTC	SELECT unixepoch('4365-08-08', '-1 months', 'ceiling', 'weekday 5')	75595248000
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '-0912-12-05')	'-0912 340 49 3 3 -90917856000 1388297.5 00:00:00.000'
+UTC	SELECT julianday('0001-07-18 20:59:57')	1721624.3749652777
+UTC	SELECT date('-4116-08-17 04:57:02', 'floor')	'-4116-08-17'
+UTC	SELECT datetime('1970-01-04 11:55:32', 'ceiling', 'start of year')	'1970-01-01 00:00:00'
+UTC	SELECT datetime('0340-01-21', 'ceiling')	'0340-01-21 00:00:00'
+UTC	SELECT strftime('%Y %j %W %u %w %s %J %H:%M:%f', '1970-03-22', 'weekday 0', 'floor', 'floor')	'1970 081 11 7 0 6912000 2440667.5 00:00:00.000'
+UTC	SELECT date('-0782-08-31 12:15:03', 'floor', '-379 days')	'-0783-08-17'
+UTC	SELECT datetime('9999-09-02', 'start of month', 'ceiling')	'9999-09-01 00:00:00'
+UTC	SELECT unixepoch('8424-07-13', 'start of year', '-369 days')	203636678400
+UTC	SELECT date('-2280-07-16 14:57:22')	'-2280-07-16'
+UTC	SELECT date('0001-08-08 03:58:31', 'floor')	'0001-08-08'

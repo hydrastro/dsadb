@@ -2,10 +2,11 @@
 """Other databases' date and time functions.
 
 SQLite: date, time, datetime, julianday, unixepoch and strftime with their
-modifiers, every query of tests/dates_sqlite.txt (hand-written cases, then
-seeded random ones, under three time zones) giving SQLite's answer; with
-a Python whose SQLite is as new as the corpus's, seeded random queries
-are compared with it as well. MySQL: WEEK and YEARWEEK in their eight
+modifiers, every query of tests/dates_sqlite.txt (hand-written cases,
+seeded random ones under three time zones, then the generator's below
+with seed 53) giving SQLite 3.55's answer, everywhere; with a SQLite 3.55
+at hand (apsw's or Python's), 1500 more of the generator's queries, of
+another seed, are compared with it as well. MySQL: WEEK and YEARWEEK in their eight
 modes, INTERVAL n unit (and the compound units), DATE and TIME of a
 datetime. Oracle: TRUNC of datetimes by its formats, SYSDATE and
 SYSTIMESTAMP. SQL Server: DATEPART and DATENAME, CONVERT with its date
@@ -93,13 +94,15 @@ def sqlite_oracle():
     return ("SQLite " + sqlite3.sqlite_version, lambda query: connection.execute(query).fetchone()[0], sqlite3.Error)
 
 
-def sqlite_random(dsadb):
-    """Seeded random queries against SQLite 3.55 (sqlite_oracle)."""
+def sqlite_random(dsadb, seed=54):
+    """Seeded random queries against SQLite 3.55 (sqlite_oracle). Seed
+    53's are in the corpus with 3.55's answers, so a live SQLite asks
+    another seed's."""
     oracle = sqlite_oracle()
     if not oracle:
         return 0
     ORACLE[0], ask, failure = oracle
-    rng = random.Random(53)
+    rng = random.Random(seed)
     db = dsadb.connect()
     db.execute("SET TIME ZONE 'UTC'")
     count = 0
