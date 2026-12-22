@@ -13,9 +13,12 @@ memory keep their slots).
   its store keeps it and opens with it), restarted and streaming on;
 - a base backup while one runs: given up, the backup whole; a replica
   made from a backup taken before one follows it once it streams;
-- I/O and engine threads on, the server killed while a background
-  compaction runs and just after its switch: every acknowledged commit
-  is there when it starts again.
+- I/O and engine threads on, the server stopped at each step of a
+  background compaction (DSADB_TEST_BACKGROUND_KILL 1 to 4, the
+  publication's DSADB_TEST_COMPACTION_KILL 2 to 4) and killed while its
+  child works: started again, it holds every acknowledged commit, the
+  one in flight or not, and the generation is published only past the
+  publication.
 
 Needs psycopg; without it the test is skipped.
 
@@ -252,33 +255,118 @@ def engines(root):
     check("stops" in out, False, out[-400:])
 
 
-def kills(root):
-    path = os.path.join(root, "kills")
+class Tolerant(Writer):
+    """A writer whose server may stop under it: the statement or COMMIT
+    in flight then may or may not have committed."""
+
+    def __init__(self, *args, **kwargs):
+        Writer.__init__(self, *args, **kwargs)
+        self.pending = None
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                self.pending = None
+                if self.rng.random() < 0.15:
+                    scratch = dict(self.model)
+                    self.c.execute("BEGIN")
+                    for _ in range(self.rng.randrange(2, 5)):
+                        sql, args, apply_ = self.statement(scratch)
+                        self.c.execute(sql, args)
+                        apply_()
+                    self.pending = ("commit", scratch)
+                    self.c.execute("COMMIT")
+                    self.model = scratch
+                else:
+                    sql, args, apply_ = self.statement(self.model)
+                    self.pending = ("one", apply_)
+                    self.c.execute(sql, args)
+                    apply_()
+                self.pending = None
+                self.units += 1
+                if self.reads and self.units % 5 == 0:
+                    k = self.base + self.rng.randrange(self.span)
+                    got = self.c.execute("SELECT v, s FROM t WHERE k = %s", (k,)).fetchall()
+                    want = [self.model[k]] if k in self.model else []
+                    if got != want:
+                        raise AssertionError(("read after a commit", k, got, want))
+        except psycopg.OperationalError:
+            pass
+        except BaseException as e:
+            self.error = e
+
+    def candidates(self):
+        """The states the store may hold of this writer's keys."""
+        if not self.pending:
+            return [self.model]
+        kind, x = self.pending
+        if kind == "commit":
+            return [self.model, x]
+        without = dict(self.model)
+        x()
+        return [without, self.model]
+
+
+def kill_points(root):
+    path = os.path.join(root, "points")
     model = seed(path)
     extra = ["--set", "compact_ratio=1", "--io-threads", "2", "--engine-threads", "2", "--engine-min-us", "0"]
-    for moment in ("running", "switched"):
-        server = Server(path, extra)
+    # Where the server stops: a step of the background compaction (the
+    # writer's, then the publication's), or a SIGKILL while its child
+    # sleeps; and whether the generation it started may be published.
+    steps = [("DSADB_TEST_BACKGROUND_KILL", p, False) for p in (1, 2, 3)]
+    steps += [("DSADB_TEST_BACKGROUND_KILL", 4, None), ("DSADB_TEST_COMPACTION_KILL", 2, False)]
+    steps += [("DSADB_TEST_COMPACTION_KILL", p, True) for p in (3, 4)]
+    steps += [("DSADB_TEST_BACKGROUND_CHILD", "delay:4000", False)]
+    for name, value, published in steps:
+        server = Server(path, extra, env={name: str(value)})
+        writers = []
         try:
-            before = store(server.connect())
-
-            def until(c, moment=moment, before=before):
-                s = store(c)
-                if moment == "running":
-                    return s["background_running"] and s["background_started"] > before["background_started"]
-                return s["background_finished"] > before["background_finished"]
-            model, c = run_writers(server, model, 2, until, reads=True)
-            c.close()
+            c = server.connect()
+            before = store(c)["generation"]
+            writers = [Tolerant(server, i * 100000, 100000 if i else 30000, model, i + 1, True) for i in range(2)]
+            for w in writers:
+                w.start()
+            deadline = time.time() + 120
+            while server.proc.poll() is None:
+                if time.time() > deadline:
+                    raise AssertionError(("the server did not stop at", name, value, store(c)))
+                if any(w.error for w in writers):
+                    break
+                if name == "DSADB_TEST_BACKGROUND_CHILD" and store(c)["background_running"]:
+                    server.proc.kill()
+                time.sleep(0.02)
         finally:
-            server.proc.kill()
+            for w in writers:
+                w.stop.set()
+            for w in writers:
+                w.join()
+            if server.proc.poll() is None:
+                server.proc.kill()
             server.proc.wait(timeout=60)
+        for w in writers:
+            if w.error:
+                raise w.error
+        want = 86 if name != "DSADB_TEST_BACKGROUND_CHILD" else -9
+        check(server.proc.returncode, want, ("the server stopped at", name, value, server.output()[-300:]))
         server = Server(path, extra)
         try:
             c = server.connect()
-            check(rows_of(c), model, ("every acknowledged commit after a kill", moment))
+            rows = rows_of(c)
+            after = store(c)["generation"]
             c.close()
         finally:
             out = server.stop()
         check("stops" in out or "engine thread" in out, False, out[-400:])
+        if published is not None:
+            check(after > before, published, ("the generation published", name, value, before, after))
+        model = {}
+        for w in writers:
+            mine = {k: v for k, v in rows.items() if w.base <= k < w.base + w.span}
+            options = w.candidates()
+            check(mine in options, True, ("every acknowledged commit, and the one in flight or not", name, value))
+            model.update(mine)
+        check(len(rows), len(model), ("no rows of no writer", name, value))
     with dsadb.connect(live=path) as db:
         got = {r[0]: (r[1], r[2]) for r in db.execute("SELECT k, v, s FROM t")}
     check(got, model, "the rows reopened after the kills")
@@ -382,5 +470,5 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as work:
     engines(work)
     with_replica(work)
     backups(work)
-    kills(work)
+    kill_points(work)
 print("background compaction in the server: %d checks passed" % CHECKS[0])
