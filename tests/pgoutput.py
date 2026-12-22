@@ -1125,12 +1125,105 @@ def endpos(program):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def large_commit(program):
+    """A commit of more messages than its span has places (65,534): the
+    first take LSNs of their own, the rest share the last, and the Commit
+    still ends the span. A consumer that confirmed the commit before gets
+    the large one whole again, across a restart; confirming a place
+    inside its span confirms only the commits before it; confirming its
+    end, only what follows comes."""
+    root = tempfile.mkdtemp(prefix="dsadb-large-")
+    server = Server(program, os.path.join(root, "db"))
+    rows = 70000
+    try:
+        w = Connection(server.port, replication=False)
+        w.query("CREATE TABLE big (id INTEGER PRIMARY KEY)")
+        w.query("CREATE PUBLICATION pb FOR TABLE big")
+        conn = Connection(server.port)
+        conn.query("CREATE_REPLICATION_SLOT sb LOGICAL pgoutput")
+        conn.close()
+        w.query("INSERT INTO big VALUES (0)")
+        w.query("INSERT INTO big SELECT g FROM generate_series(1, %d) AS t(g)" % rows)
+        w.query("INSERT INTO big VALUES (%d)" % (rows + 1))
+        w.close()
+
+        def stream(count, confirm=None, at="0/0"):
+            """count commits from at, each (Begin's start, the places of its
+            changes, its ids, the Commit); nothing more follows. confirm:
+            the flush position reported before the stream ends."""
+            c = Connection(server.port)
+            c.start("sb", at, "pb")
+            got, pending = [], None
+            while True:
+                try:
+                    kind, body = c.message(timeout=60 if len(got) < count else 1)
+                except socket.timeout:
+                    if len(got) < count:
+                        raise AssertionError(("commits missing", len(got), count))
+                    break
+                check(kind, b"d", "CopyData while streaming")
+                if body[:1] == b"k":
+                    if body[17]:
+                        c.status(confirm or 0)
+                    continue
+                start = struct.unpack("!Q", body[1:9])[0]
+                m = decode(body[25:])
+                if m[0] == "B":
+                    pending = (start, [], [])
+                elif m[0] == "I":
+                    pending[1].append(start)
+                    pending[2].append(int(m[2][0][1][0]))
+                elif m[0] == "C":
+                    got.append(pending + (m, start))
+                    pending = None
+            check(len(got), count, "the commits streamed and no more")
+            if confirm is not None:
+                c.status(confirm)
+            c.done()
+            c.close()
+            return got
+
+        first = stream(3)
+        check([g[2] for g in first], [[0], list(range(1, rows + 1)), [rows + 1]], "every row, in order")
+        begin, places, _, commit, sent = first[1]
+        span = begin >> 16
+        check(begin, (span << 16) | 1, "Begin at the first place of the commit's span")
+        check(places, sorted(places), "places in order")
+        check(all(p >> 16 == span for p in places), True, "every change within the commit's span")
+        check(len(set(places)), 65534, "as many places of their own as the span has")
+        check(places[-1], places[65533], "the changes past them share the last")
+        check(commit[3], (span + 1) << 16, "the Commit's end: the span's end")
+        check(sent, commit[3], "the Commit sent at that end")
+        check(commit[2], places[-1], "the commit's LSN: that last place too")
+        stream(3, confirm=first[0][3][3])
+        server.stop()
+        server.start()
+        again = stream(2, confirm=places[30000])
+        check([g[2] for g in again], [list(range(1, rows + 1)), [rows + 1]],
+              "from the confirmed commit, across a restart")
+        confirmed = lsn(slot_row(Writer(server.port, random.Random(0)), "sb")["confirmed_flush_lsn"])
+        check(confirmed < begin, True, ("a place inside the span confirms only what came before", lsn_text(confirmed)))
+        whole = stream(2, confirm=commit[3])
+        check([g[2] for g in whole], [list(range(1, rows + 1)), [rows + 1]], "the large commit again, whole")
+        check(whole[0][1], places, "at the same places")
+        rest = stream(1)
+        check([g[2] for g in rest], [[rows + 1]], "past its end, only what follows")
+        server.stop()
+    except BaseException:
+        if server.process.poll() is None:
+            server.kill()
+        raise
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     protocol(program, seed)
     replica_identities(program)
     endpos(program)
+    large_commit(program)
     with_postgres(program, seed)
     print("pgoutput: %d checks passed" % CHECKS[0])
 

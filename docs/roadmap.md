@@ -294,7 +294,8 @@ privileges and policies and ranks exactly.
   by LSN alone would merge them; a consumer confirms commit ends, and
   `START_REPLICATION` from inside a commit sends it again.
   `tests/debezium.py` follows a publication through Debezium's
-  connector. Wider spans would change the LSNs consumers have stored, so
+  connector, and `tests/pgoutput.py` streams a commit of 70,000 changes
+  past the cap, resuming inside it and after it. Wider spans would change the LSNs consumers have stored, so
   this waits for a workload that needs it.
 
 ### Query engine and analytics

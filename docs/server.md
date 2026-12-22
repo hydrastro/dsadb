@@ -1013,10 +1013,13 @@ engine (`pip install pydbzengine`, which bundles its jars, and Java).
   that change none of the publication's tables are not sent.
 - Positions are LSNs as PostgreSQL's are: each message has its own. The
   commit of serial S spans the LSNs past S × 65536 up to (S + 1) × 65536:
-  its messages take S × 65536 + 1, + 2 and so on in order (a commit of
-  more than 65,534 messages shares the last), its Commit message carries
-  the place after them as the commit's LSN and (S + 1) × 65536 as its
-  end, and is sent at that end, as PostgreSQL sends it. Begin carries the
+  its messages take S × 65536 + 1, + 2 and so on in order, its Commit
+  message carries the place after them as the commit's LSN and (S + 1) ×
+  65536 as its end, and is sent at that end, as PostgreSQL sends it. A
+  commit of more messages than that gives the ones past S × 65536 +
+  65535 that last place, and its commit's LSN too (`tests/pgoutput.py`
+  streams one of 70,000 changes, confirms inside it and at its end, and
+  restarts). Begin carries the
   commit's LSN. `pg_current_wal_lsn()`, a slot's `confirmed_flush_lsn`
   and `restart_lsn`, `IDENTIFY_SYSTEM`'s position and
   `pg_stat_replication`'s show the end of the last commit they cover.
