@@ -321,11 +321,10 @@ typedef struct db_column {
     char *sequence;
     /* Its collation (SQL:2023 F690): DB_COLLATE_* below, 0 the default. */
     int collation;
-    /* PostgreSQL's int2vector or oidvector (pg_index.indkey and the like):
-     * TEXT of numbers with spaces between, c[i] its i-th from 0. A derived
-     * table's column takes it from the column it reads. (Beside collation,
-     * it takes no room: the struct's size counts in tight budgets.) */
-    int vector_text;
+    /* PostgreSQL catalog subscripts: an int2vector or oidvector reads
+     * numbers in TEXT from 0, an array reads elements from 1. Both give
+     * NULL out of range. A derived column inherits this property. */
+    int pg_subscript;
     /* An enumerated type's labels, in order, each ending in NUL, then an
      * empty one (a derived table's column; a table's comes from its
      * domain, db_enum_labels). Not owned. */
@@ -3306,6 +3305,7 @@ db_status_t db_index_expression_follow(db_stmt_t *s);
 /* The parts and condition an expression index was made with, owned, or
  * NULL for another index. */
 db_status_t db_index_expression_text(db_t *db, const char *name, char **out);
+int db_index_hidden_part(const db_table_t *t, size_t column, db_text_t *expr, db_text_t *predicate);
 /* Collations by name (src/collate.c): -1 for an unknown name. */
 const char *db_collation_name(int collation);
 int db_collation_builtin(const char *name);
@@ -3936,6 +3936,7 @@ int db_history_index_need(db_stmt_t *s);
 db_status_t db_history_index_follow(db_stmt_t *s);
 void db_mirror_free(db_t *db, db_table_t *t);
 db_status_t db_prepare_profile(db_stmt_t *s);
+void db_profile_column_mirror(db_stmt_t *s);
 /* Window functions (window.c). */
 int db_window_function(const char *name, db_window_fn_t *fn, size_t *lo, size_t *hi);
 int db_has_window(const db_expr_t *expr);
@@ -3980,6 +3981,7 @@ void db_add_page_stats(db_page_scan_stats_t *to, const db_page_scan_stats_t *fro
 db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
 db_status_t db_parse_expression(db_stmt_t *stmt, const char *owner, const char *text, db_expr_t **out);
+size_t db_sql_group_end(const char *text, size_t size);
 int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name);
 db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
@@ -4016,6 +4018,7 @@ void db_release_blocks(db_t *db, size_t bytes);
 void db_sort_records(db_t *db, ds_vec_t *vec, ds_vec_compare_func_t compare, void *user);
 db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
                       const db_value_t *b, size_t offset, db_value_t *out);
+int db_integer_offset(db_op_t op, const db_value_t *a, const db_value_t *b, db_value_t *out);
 size_t db_text_key_size(const db_value_t *cell);
 /* A value's text as CAST (x AS TEXT) writes it; buffer (DB_NUMBER_BUFFER
  * bytes) holds what does not point into the value. */
@@ -4955,6 +4958,7 @@ db_status_t db_stats_rows(db_t *db, db_table_t *view);
 db_status_t db_reorder_joins(db_stmt_t *s);
 /* EXPLAIN (COSTS): each base table's engine, rows and cost after the plan. */
 db_status_t db_plan_costs(db_stmt_t *s);
+double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value);
 unsigned long db_sketch_hash(const db_value_t *value);
 /* A value's 64-bit sort key (spill.c): type DB_DOUBLE keys DOUBLEs, any
  * other INTEGER, BIGINT and DECIMAL of scale 0 in one space; 0 when the

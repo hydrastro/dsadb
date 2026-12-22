@@ -2040,6 +2040,7 @@ static db_status_t global_group(db_stmt_t *s)
     status = db_columnar_aggregate(s, state);
     s->db->mirror_pins--;
     if (status != DB_DONE) {
+        if (status == DB_OK && s->profile) db_profile_column_mirror(s);
         if (status == DB_OK) status = finish_group(s, s->null_keys, state);
         db_free(s->db, state);
         return status;

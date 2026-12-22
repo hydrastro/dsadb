@@ -290,6 +290,19 @@ def decimal_rounds(dsadb, count):
 
 def fixed(dsadb):
     db = dsadb.connect()
+    db.execute("CREATE TABLE added (id INT NOT NULL, v INT)")
+    db.execute("INSERT INTO added SELECT value, value % 10 FROM generate_series(1,2000)")
+    db.execute("ALTER TABLE added ADD PRIMARY KEY(id)")
+    query = "SELECT count(*),sum(v) FROM added WHERE id BETWEEN ?-1 AND ?+10"
+    db.execute("SET columnar_scans = on")
+    profile = db.execute("EXPLAIN ANALYZE " + query, (2, 10))[0]
+    assert "USED COLUMN MIRROR" in profile[0], profile
+    db.execute("SET columnar_scans = off")
+    assert "USED COLUMN MIRROR" not in db.execute("EXPLAIN ANALYZE " + query, (2, 10))[0][0]
+    for lo, hi in ((2, 10), (100, 210), (20, 1), (12, None), (25, 55.5), (1, 2147483647), (-2147483648, 1)):
+        both(db, query, (lo, hi))
+    both(db, "SELECT count(*),sum(v) FROM added WHERE id BETWEEN 1+5 AND 40+20-3")
+    both(db, "SELECT v, count(*) FROM added WHERE 20-5 <= id AND id < ?+10 GROUP BY v ORDER BY v", (140,))
     db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER, d DOUBLE PRECISION)")
     db.execute("INSERT INTO f SELECT x, x % 50, CASE WHEN x % 7 = 0 THEN NULL ELSE x END, x / 3.0 "
                "FROM generate_series(1, 2000) AS g(x)")

@@ -25,6 +25,7 @@ typedef struct db_profile {
     char numbers[PROFILE_COLUMNS][32];
     double setup_us;
     const char *access;
+    const char *actual;
     size_t candidates;
     unsigned char valid;
 } db_profile_t;
@@ -33,6 +34,11 @@ db_status_t db_prepare_profile(db_stmt_t *s)
 {
     s->profile = (db_profile_t *)db_arena_alloc(s, sizeof(*s->profile));
     return s->profile ? DB_OK : db_alloc_error(s->db);
+}
+
+void db_profile_column_mirror(db_stmt_t *s)
+{
+    s->profile->actual = " | USED COLUMN MIRROR";
 }
 
 
@@ -3445,7 +3451,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     if (in) {
         out->char_limit = in->char_limit;
         out->fixed_char = in->fixed_char;
-        out->vector_text = in->vector_text;
+        out->pg_subscript = in->pg_subscript;
         out->smallint = in->smallint;
         out->precision = in->precision;
         out->scale = in->scale;
@@ -8323,19 +8329,34 @@ static int reserve_key_slots(db_stmt_t *s, size_t n)
     return 1;
 }
 
+/* The operands admitted by key_range_operand. Never cache a parameter's
+ * value across executions. */
+static int key_operand(db_stmt_t *s, const db_expr_t *expr, db_value_t *out)
+{
+    db_value_t a, b;
+    if (expr->op == OP_ADD || expr->op == OP_SUB) {
+        a = bound_value(s, expr->left);
+        b = bound_value(s, expr->right);
+        return db_integer_offset(expr->op, &a, &b, out);
+    }
+    *out = bound_value(s, expr);
+    return 1;
+}
+
 /* The bounds of the statement's primary-key range for this run: 0 when it
  * cannot use the ordered key view, -1 when the range is empty. */
 static int key_bounds(db_stmt_t *s, db_value_t *lo, db_value_t *hi)
 {
     db_value_t swap;
     lo->type = hi->type = DB_NULL;
+    /* Check both before declaring a range empty on a NULL endpoint. */
+    if (s->page_key_lower && !key_operand(s, s->page_key_lower, lo)) return 0;
+    if (s->page_key_upper && !key_operand(s, s->page_key_upper, hi)) return 0;
     if (s->page_key_lower) {
-        *lo = bound_value(s, s->page_key_lower);
         if (lo->type == DB_NULL) return -1;
         if (!db_is_numeric(lo->type)) return 0;
     }
     if (s->page_key_upper) {
-        *hi = bound_value(s, s->page_key_upper);
         if (hi->type == DB_NULL) return -1;
         if (!db_is_numeric(hi->type)) return 0;
     }
@@ -10198,6 +10219,7 @@ static db_status_t execute_profiled(db_stmt_t *stmt)
     db_status_t status;
     if (!stmt->profile) return execute_statement(stmt);
     stmt->profile->access = stmt->probe_query ? "skipped" : "none";
+    stmt->profile->actual = NULL;
     stmt->profile->candidates = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
         return db_fail(stmt->db, DB_ERROR, 0, "cannot read profiling clock");
@@ -10638,7 +10660,10 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     else if (stmt->key_order_plan && stmt->keep && !stmt->explain_only && start_key_cursor(stmt))
         stmt->order_done = !stmt->distinct && !stmt->sorted_distinct && !stmt->windowed && !stmt->grouped &&
                            !stmt->percent && !stmt->with_ties;
-    else if (stmt->key_range && !stmt->explain_only) probe_key_range(stmt);
+    else if (stmt->key_range && !stmt->explain_only) {
+        probe_key_range(stmt);
+        if (stmt->profile && stmt->range_active) stmt->profile->actual = " | USED KEY RANGE";
+    }
     if (stmt->auto_value && !pushed && !stmt->explain_only) {
         status = probe_auto_index(stmt);
         if (status != DB_OK) goto failed;
@@ -11321,6 +11346,19 @@ static db_status_t next_profiled(db_stmt_t *s, const db_batch_t **out)
         p->vectors[i].valid = &p->valid;
         p->vectors[i].texts = &p->texts[i];
         p->vectors[i].reals = NULL;
+    }
+    /* A prepared plan can choose a different input on the next bind.
+     * Annotate this execution's result only. */
+    if (p->actual) {
+        char *plan;
+        size_t size;
+        size = p->texts[0].size + strlen(p->actual);
+        plan = (char *)db_text_alloc(s, size + 1);
+        if (!plan) { s->state = ST_FAILED; return db_alloc_error(s->db); }
+        strcpy(plan, s->plan);
+        strcat(plan, p->actual);
+        p->texts[0].data = plan;
+        p->texts[0].size = size;
     }
     p->batch.column_count = PROFILE_COLUMNS;
     p->batch.row_count = 1;

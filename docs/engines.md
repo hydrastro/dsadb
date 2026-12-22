@@ -169,5 +169,7 @@ the HNSW graph, a scan and the filter's own index (a distance priced by
 the vector's values); `EXPLAIN (COSTS)`
 shows each table's engine and estimate. Still on fixed rules: when the
 native graph search replaces the recursive query, and the vector
-decision for a filter whose share the statistics cannot give (a range,
-a function), which keeps the graph.
+decision for a filter whose share the statistics cannot give, such
+as a function or a range bound by an unknown parameter. For literal
+comparisons, IN lists and BETWEEN, vector planning uses the same
+frequencies and histogram bounds as `EXPLAIN (COSTS)`.

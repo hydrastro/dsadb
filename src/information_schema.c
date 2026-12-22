@@ -337,7 +337,8 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     for (i = 0; i < n; i++) {
         defs[i].name = (char *)fields[i].name;
         defs[i].type = fields[i].type;
-        defs[i].vector_text = fields[i].type == DB_TEXT && db_pg_catalog_vector(info, fields[i].name);
+        defs[i].pg_subscript = db_is_array(fields[i].type) ||
+                              (fields[i].type == DB_TEXT && db_pg_catalog_vector(info, fields[i].name));
     }
     status = db_make_table(db, name, defs, n, out);
     if (status == DB_OK) (*out)->info = info;
@@ -599,21 +600,14 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
 static int index_part(const db_table_t *t, size_t column, db_value_t *out)
 {
     const db_column_t *col;
-    const db_generated_t *g;
-    size_t i, n;
+    db_text_t expr, predicate;
     col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, column);
     db_value_clear(out);
     if (!db_hidden_column(col)) {
         *out = text_value(col->name);
         return 1;
     }
-    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->generated); i++) {
-        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i);
-        if (g->column != column) continue;
-        n = strlen(g->text);
-        if (!strncmp(g->text, "CASE WHEN (", 11) && n > 15 && !strcmp(g->text + n - 15, ") THEN TRUE END")) return 0;
-    }
-    return 1;
+    return db_index_hidden_part(t, column, &expr, &predicate);
 }
 
 /* A column's position among the columns statements see. */
@@ -1828,6 +1822,21 @@ static db_status_t pg_catalog_view(db_t *db, db_table_t *view)
         return status;
     }
     if (view->info == INFO_PG_SETTINGS) {
+        /* pgJDBC bounds its expansion of foreign key column pairs by
+         * this build-time limit. It is not a session setting. */
+        static const char name[] = "max_index_keys";
+        char limit[32];
+        v[0] = text_value(name);
+        v[1] = v[10] = v[11] = text_value(db_setting_report(db, name, sizeof(name) - 1, limit));
+        db_value_clear(&v[2]);
+        v[3] = text_value("Preset Options");
+        v[4] = text_value("Maximum number of columns in an index.");
+        v[5] = text_value("internal");
+        v[6] = text_value("integer");
+        v[7] = text_value("default");
+        db_value_clear(&v[8]);
+        db_value_clear(&v[9]);
+        status = append(db, view, v);
         for (i = 0; i < DB_SETTING_COUNT && status == DB_OK; i++) {
             char text[64], boot[64];
             long saved;

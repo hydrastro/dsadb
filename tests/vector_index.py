@@ -487,14 +487,21 @@ def filtered():
     """The graph under a filter, by the statistics' share of the rows."""
     rng = random.Random(11)
     db = dsadb.connect(memory_limit=1 << 28)
-    db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, c100 INTEGER, c20 INTEGER, v VECTOR(%d))" % D)
-    rows = [(i, i % 100, i % 20, vec(rng)) for i in range(4000)]
-    db.executemany("INSERT INTO f VALUES (?, ?, ?, ?)", rows)
+    db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, c100 INTEGER, c20 INTEGER, v VECTOR(%d), rare INTEGER)" % D)
+    rows = [(i, i % 100, i % 20, vec(rng), int(i % 100 == 7)) for i in range(4000)]
+    db.executemany("INSERT INTO f VALUES (?, ?, ?, ?, ?)", rows)
     db.execute("CREATE INDEX f_v ON f USING hnsw (v vector_l2_ops)")
     db.execute("ANALYZE f")
     q = vec(rng)
     wide = ",".join(str(i) for i in range(19))
     for where, graph, keep in (("", True, lambda r: True), ("WHERE c100 = 7", False, lambda r: r[1] == 7),
+                               ("WHERE c100 < 1", False, lambda r: r[1] == 0),
+                               ("WHERE 99 <= c100", False, lambda r: r[1] == 99),
+                               ("WHERE c100 BETWEEN 7 AND 7", False, lambda r: r[1] == 7),
+                               ("WHERE c100 IN (7, NULL)", False, lambda r: r[1] == 7),
+                               ("WHERE rare = 1", False, lambda r: r[4] == 1),
+                               ("WHERE rare = 0", True, lambda r: r[4] == 0),
+                               ("WHERE c100 < 95", True, lambda r: r[1] < 95),
                                ("WHERE c20 IN (%s)" % wide, True, lambda r: r[2] < 19)):
         sql = "SELECT id FROM f %s ORDER BY v <-> ? LIMIT 10" % where
         shown = db.execute("EXPLAIN " + sql, (q,))[0][0]
@@ -505,7 +512,8 @@ def filtered():
     db.execute("CREATE INDEX f_c20 ON f (c20)")
     db.execute("CREATE INDEX f_c100 ON f (c100)")
     db.execute("ANALYZE f")
-    for where, graph in (("WHERE c100 = 7", False), ("WHERE c20 IN (%s)" % wide, True)):
+    for where, graph in (("WHERE c100 = 7", False), ("WHERE c100 IN (7, NULL)", False),
+                         ("WHERE c100 < 1", False), ("WHERE rare = 1", False), ("WHERE c20 IN (%s)" % wide, True)):
         shown = db.execute("EXPLAIN SELECT id FROM f %s ORDER BY v <-> ? LIMIT 10 -- indexed" % where, (q,))[0][0]
         check("HNSW CANDIDATES" in shown, graph, ("the graph over the filter's index", where, shown))
     db.close()

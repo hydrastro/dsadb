@@ -398,6 +398,12 @@ DELETE through them against a twin table.
 
 ## Column mirrors: aggregates a column at a time
 
+For an ungrouped aggregate, `EXPLAIN ANALYZE` appends `USED COLUMN MIRROR`
+to the plan when the mirror answered it. `USED KEY RANGE` identifies a
+resident primary-key range probe that supplied the candidate rows.
+These markers describe the current execution. Plain `EXPLAIN` still
+shows the plan before binding.
+
 An aggregate query over one table can run over arrays of the table's
 INTEGER, DECIMAL, DOUBLE PRECISION, DATE, TIME, TIMESTAMP and VARCHAR
 or TEXT columns instead of its rows, as a column store reads them. The
@@ -802,6 +808,12 @@ sorting them takes 1,040 ms (SQLite 1,201 ms); `SELECT DISTINCT` of them
 ms).
 
 ## Primary key order, faster expressions, computed join keys
+
+In SELECT, a resident primary-key range and a column mirror can use
+integer bounds such as `id BETWEEN ? AND ? + 10000`. They check addition
+and subtraction of INTEGER literals and parameters on each execution.
+When the operation overflows or needs conversion, the row predicate
+handles it. An empty table therefore raises no arithmetic error.
 
 ```sql
 SELECT id, name FROM items WHERE id > ? ORDER BY id LIMIT 20;   -- reads 20 rows

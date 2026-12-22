@@ -502,6 +502,36 @@ def drivers(dsadb):
           [(4, 4, 1, 3, True, True)], "pg_stat_user_tables")
 
 
+def jdbc_keys(dsadb):
+    """pgJDBC expands foreign key pairs through the configured maximum."""
+    db = dsadb.connect()
+    case(db, "SELECT setting, context, vartype FROM pg_settings WHERE name='max_index_keys'",
+         [("64", "internal", "integer")])
+    case(db, "SHOW max_index_keys", [("64",)])
+    case(db, "SELECT current_setting('max_index_keys')", [("64",)])
+    for pattern, expected in [("p!_a", True), ("p!_b", False), ("p%", True)]:
+        check(db.execute("SELECT 'p_a' OPERATOR(pg_catalog.~~) (?) ESCAPE '!'", (pattern,)),
+              [(expected,)], "bound catalog pattern")
+    db.execute("CREATE TABLE pp (x INT, y INT, z INT, CONSTRAINT pk_pp PRIMARY KEY (y,x), "
+               "CONSTRAINT uq_pp UNIQUE(z))")
+    db.execute("CREATE TABLE cc (a INT, b INT, c INT, CONSTRAINT fk_ab FOREIGN KEY (a,b) "
+               "REFERENCES pp(x,y) ON UPDATE CASCADE ON DELETE RESTRICT, "
+               "CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES pp(z))")
+    db.execute("CREATE TABLE single_key (id INT PRIMARY KEY)")
+    db.execute("CREATE TABLE child (v INT, CONSTRAINT fk_v FOREIGN KEY (v) REFERENCES single_key(id))")
+    case(db, "SELECT con.conname, pk.relname, p.attname, f.attname, pos.n, con.confupdtype, con.confdeltype "
+         "FROM pg_constraint con, pg_class pk, pg_attribute p, pg_attribute f, generate_series(1,64) pos(n) "
+         "WHERE pk.oid=con.conindid AND pk.relkind='i' AND con.contype='f' "
+         "AND p.attrelid=con.confrelid AND p.attnum=con.confkey[pos.n] "
+         "AND f.attrelid=con.conrelid AND f.attnum=con.conkey[pos.n] ORDER BY con.conname, pos.n",
+         [("fk_ab", "pk_pp", "x", "a", 1, "c", "r"), ("fk_ab", "pk_pp", "y", "b", 2, "c", "r"),
+          ("fk_c", "uq_pp", "z", "c", 1, "a", "a"), ("fk_v", "pk_single_key", "id", "v", 1, "a", "a")])
+    case(db, "SELECT q.a[0], q.a[1], q.a[3] FROM (SELECT confkey AS a FROM pg_constraint WHERE conname='fk_ab') q",
+         [(None, 1, None)])
+    case(db, "SELECT (ARRAY[1])[2]", "position out of range")
+    db.close()
+
+
 def bytea_text(dsadb):
     """A quoted string as PostgreSQL's bytea reads it, as pg_dump --inserts
     writes bytea: \\x and hexadecimal pairs (spaces between them), or the
@@ -610,6 +640,7 @@ def main():
     try:
         sequence_defaults(dsadb)
         drivers(dsadb)
+        jdbc_keys(dsadb)
         persistence(dsadb, work)
         expression_defaults(dsadb)
         bytea_text(dsadb)

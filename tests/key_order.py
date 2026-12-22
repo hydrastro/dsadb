@@ -294,6 +294,9 @@ def explain(dsadb):
         "SELECT id FROM e ORDER BY id DESC LIMIT 5": "SCAN TABLE | TOP-N IN PRIMARY KEY ORDER",
         "SELECT id FROM e ORDER BY id LIMIT ?": "SCAN TABLE | SORT (ADAPTIVE TOP-N IN PRIMARY KEY ORDER)",
         "SELECT COUNT(*) FROM e WHERE id < ?": "ADAPTIVE PRIMARY KEY RANGE | AGGREGATE",
+        "SELECT COUNT(*) FROM e WHERE id BETWEEN 20 AND ?+30": "ADAPTIVE PRIMARY KEY RANGE | AGGREGATE",
+        "SELECT COUNT(*) FROM e WHERE ?-1 < id AND id < 10+2": "ADAPTIVE PRIMARY KEY RANGE | AGGREGATE",
+        "SELECT COUNT(*) FROM e WHERE id BETWEEN 20 AND v+30": "SCAN TABLE | AGGREGATE",
         "SELECT id FROM e ORDER BY v LIMIT 5": "SCAN TABLE | TOP-N",
     }
     for sql, plan in plans.items():
@@ -304,8 +307,34 @@ def explain(dsadb):
     return len(plans)
 
 
+def bounds(dsadb):
+    with dsadb.connect() as db:
+        db.execute("CREATE TABLE k (id INT PRIMARY KEY, v INT)")
+        # A speculative evaluation cannot raise an error on an empty input.
+        sql = "SELECT COUNT(*) FROM k WHERE id BETWEEN ? AND ?+1"
+        assert db.execute(sql, (None, 2147483647)) == [(0,)]
+        db.execute("INSERT INTO k SELECT value, value%17 FROM generate_series(1,2000)")
+        assert "USED KEY RANGE" in db.execute("EXPLAIN ANALYZE " + sql, (10, 20))[0][0]
+        assert "USED KEY RANGE" not in db.execute("EXPLAIN ANALYZE " + sql, (1, 1999))[0][0]
+        for lo, hi in [(30, 50), (1000, 1100), (50, 30), (13, None), (None, 30), (1, 1999),
+                       (1990, 2147483646), (50, 52.75), (50, decimal.Decimal("58.50"))]:
+            expected = sum(lo is not None and hi is not None and lo <= k <= hi+1 for k in range(1, 2001))
+            assert db.execute(sql, (lo, hi)) == [(expected,)], (lo, hi)
+        assert db.execute("SELECT id FROM k WHERE 10-1 < id AND id < 10+4 ORDER BY id DESC LIMIT 2") == [(13,), (12,)]
+        assert db.execute("SELECT count(*) FROM k WHERE id BETWEEN SYMMETRIC 11+1 AND 10-1") == [(4,)]
+        assert db.execute("SELECT count(*) FROM k WHERE id BETWEEN 1+1 AND 12-1 AND v%2=0") == [(5,)]
+        for lo in (1, None):
+            try:
+                db.execute(sql, (lo, 2147483647))
+            except dsadb.Error as e:
+                assert "INTEGER overflow" in str(e), e
+            else:
+                raise AssertionError("a failed bound must leave the overflow to the row predicate")
+
+
 def main():
     dsadb = load_module(sys.argv[1])
+    bounds(dsadb)
     queries = statements = 0
     for i in range(ROUNDS):
         key_type = "BIGINT" if i % 3 == 2 else "INTEGER"

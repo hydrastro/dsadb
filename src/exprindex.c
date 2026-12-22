@@ -24,6 +24,41 @@
 
 #define HIDDEN_INDEXES "\".indexes\""
 
+/* Invert the generated column templates below. The catalog borrows the
+ * original expression and predicate from the column, including after
+ * replay. Return 0 for the extra TRUE key of a partial column index. */
+int db_index_hidden_part(const db_table_t *t, size_t column, db_text_t *expr, db_text_t *predicate)
+{
+    const db_generated_t *g;
+    const char *s;
+    size_t i, n, end;
+    expr->data = predicate->data = NULL;
+    expr->size = predicate->size = 0;
+    for (i = 0; i < ds_vec_size(&t->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, i);
+        if (g->column != column) continue;
+        s = g->text;
+        n = strlen(s);
+        if (!strncmp(s, "CASE WHEN (", 11)) {
+            end = db_sql_group_end(s + 10, n - 10);
+            if (!end) return 0;
+            predicate->data = s + 11;
+            predicate->size = end - 2;
+            s += 10 + end;
+            n -= 10 + end;
+            if (!strcmp(s, " THEN TRUE END")) return 0;
+            if (n < 12 || strncmp(s, " THEN (", 7) || strcmp(s + n - 4, " END")) return 0;
+            s += 6;
+            n -= 10;
+        }
+        if (n < 2 || s[0] != '(' || s[n - 1] != ')') return 0;
+        expr->data = s + 1;
+        expr->size = n - 2;
+        return 1;
+    }
+    return 0;
+}
+
 static int present(db_t *db)
 {
     const char *key;

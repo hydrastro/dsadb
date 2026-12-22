@@ -310,6 +310,14 @@ reads it (its ASC_OR_DESC: `A`, as an index here keeps its keys
 ascending whatever ASC or DESC said; NULL for a hash index). A `name`'s
 subscript stays its character from 0 (pg_dump's `typname[0] = '_'`).
 
+For indexes with one stored expression, `pg_index.indkey` has a zero
+in the expression's place. `pg_get_indexdef(oid, position, false)`
+returns the expression text there. The corresponding index attribute
+is called `expr`. A partial UNIQUE index reports its condition in
+`indpred`, separate from the key columns. `pg_get_expr` reads the
+stored SQL text for both `indexprs` and `indpred`. An ordinary
+non-unique index with WHERE still indexes the whole table.
+
 ## UPDATE ... FROM and DELETE ... USING
 
 ```sql
@@ -451,6 +459,18 @@ keeps, its own features included.
 
 ## What PostgreSQL's drivers and tools ask for
 
+With Java and JPype installed, `make test-jdbc JDBC_JAR=/path/to/postgresql.jar`
+runs a schema migration twice and checks the metadata over loopback
+in simple and extended query modes. It starts a disposable server.
+
+- `~~` and `~~*` are LIKE and ILIKE. Their negations are `!~~` and
+  `!~~*`. The same operators work inside `OPERATOR(pg_catalog.~~)`
+  and its variants, as used for JDBC metadata patterns.
+- `pg_settings`, `SHOW` and `current_setting` report `max_index_keys`
+  as the build's column limit.
+  For a foreign key, `pg_constraint.conindid` identifies the referenced
+  unique or primary index. The entries in `conkey` and `confkey` pair
+  up in the order of the REFERENCES clause.
 - `text ~ pattern`, `~*` (any case), `!~` and `!~*`: PostgreSQL's
   regular expression matches (`LIKE_REGEX`'s engine).
 - `pg_catalog.pg_settings`, `pg_cursors`, `pg_database`, `pg_namespace`,

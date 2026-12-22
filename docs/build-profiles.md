@@ -20,6 +20,11 @@ make test-profile                              # the smallest profile and its sm
 
 An unknown name stops the build with the list of valid ones.
 
+Successive builds can reuse the same `BUILD_DIR`. Changing `OMIT`
+recompiles the library. Reordering the same list leaves it up to date.
+The SIMD loops, time zone directory and server TLS options are tracked
+separately. Use separate directories for concurrent builds.
+
 ## What a left-out subsystem does
 
 The engine does not change shape. Each left-out file compiles into stubs:
@@ -70,3 +75,7 @@ not.
 `build/profile-min` and runs `tests/build_profile.sh` on its shell: the
 core engine answers, and every left-out feature fails with `0A000`.
 The same script fails on a full build, which is how it checks itself.
+
+`make test-profile-switch` builds the full, smallest and full profiles
+in sequence in `build/profile-switch`. It checks the catalog and runs
+queries after each change.

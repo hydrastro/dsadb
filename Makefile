@@ -23,7 +23,7 @@ endif
 # Each becomes stubs that fail with SQLSTATE 0A000 (see docs/build-profiles.md).
 OMIT ?=
 OMITTABLE = gql native_graph period spatial fts vector kv
-OMIT_CFLAGS = $(foreach f,$(OMIT),$(if $(filter $(f),$(OMITTABLE)),-DDSADB_OMIT_$(shell echo $(f) | tr a-z A-Z),$(error unknown OMIT item $(f); choose from $(OMITTABLE))))
+OMIT_CFLAGS := $(foreach f,$(sort $(OMIT)),$(if $(filter $(f),$(OMITTABLE)),-DDSADB_OMIT_$(shell echo $(f) | tr a-z A-Z),$(error unknown OMIT item $(f); choose from $(OMITTABLE))))
 DSADB_TZDIR ?=
 ZONE_CFLAGS = $(if $(DSADB_TZDIR),-DDSADB_TZDIR='"$(DSADB_TZDIR)"')
 # SIMD loops (simd.c): make SIMD=1 adds and multiplies four lanes at once
@@ -66,6 +66,19 @@ $(BUILD_DIR)/version.o: src/version.c $(BUILD_DIR)/commit.h include/db.h Makefil
 FORCE:
 .PHONY: FORCE
 
+# A build directory may be reused with different options. Keep the
+# timestamp when the effective flags agree, as for commit.h. Quote
+# embedded apostrophes too (ZONE_CFLAGS contains them).
+$(BUILD_DIR)/compile.flags: build_flags = $(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(OMIT_CFLAGS)
+$(BUILD_DIR)/simd.flags: build_flags = $(SIMD_CFLAGS)
+$(BUILD_DIR)/zones.flags: build_flags = $(ZONE_CFLAGS)
+$(BUILD_DIR)/link.flags: build_flags = $(LDFLAGS) $(DSA_LIBS) $(THREAD_LIBS)
+$(BUILD_DIR)/tls.flags: build_flags = $(TLS_CFLAGS) $(TLS_LIBS)
+$(BUILD_DIR)/python.flags: build_flags = $(PYTHON_INCLUDE)
+$(addprefix $(BUILD_DIR)/,compile.flags simd.flags zones.flags link.flags tls.flags python.flags): FORCE | $(BUILD_DIR)
+	@set -e; printf '%s\n' '$(subst ','"'"',$(build_flags))' > $@.new; \
+	if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
+
 $(BUILD_DIR)/%.o: src/%.c include/db.h src/internal.h Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(OMIT_CFLAGS) -fPIC $(INCLUDES) -c $< -o $@
 
@@ -90,8 +103,8 @@ $(BUILD_DIR)/snapshot.o $(BUILD_DIR)/postings.o: src/postings.h
 $(BUILD_DIR)/libdsadb.a: $(OBJECTS)
 	$(AR) rcs $@ $^
 
-$(BUILD_DIR)/libdsadb.so: $(OBJECTS)
-	$(CC) $(LDFLAGS) -shared -o $@ $^ $(DSA_LIBS) $(THREAD_LIBS)
+$(BUILD_DIR)/libdsadb.so: $(OBJECTS) $(BUILD_DIR)/link.flags
+	$(CC) $(LDFLAGS) -shared -o $@ $(OBJECTS) $(DSA_LIBS) $(THREAD_LIBS)
 
 # SQL/CLI (ISO/IEC 9075-3) routines: a library of their own, as their
 # names are the standard's (SQLConnect, SQLFetch, ...).
@@ -114,7 +127,8 @@ PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/f
   src/cqlwire.inc src/engines.inc src/compress.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
-$(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h
+$(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h \
+  $(BUILD_DIR)/link.flags $(BUILD_DIR)/tls.flags
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $(PROGRAM_SOURCES) $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
 
@@ -123,11 +137,25 @@ $(BUILD_DIR)/test-dump-file: tests/dump_file.c src/dump_file.c src/dump_file.h $
 	  -Wl,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat \
 	  -o $@ tests/dump_file.c src/dump_file.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
-.PHONY: test-profile
+.PHONY: test-jdbc
+# Run once per driver jar. This explicit target requires Java and JPype.
+test-jdbc: $(BUILD_DIR)/dsadb
+	@test -f "$(JDBC_JAR)" || { echo "Set JDBC_JAR to the PostgreSQL JDBC driver jar" >&2; exit 1; }
+	$(PYTHON) tests/jdbc_metadata.py $(abspath $(BUILD_DIR)/dsadb) "$(JDBC_JAR)"
+
+.PHONY: test-profile test-profile-switch
 # The smallest build profile, in its own build directory, then its smoke test.
 test-profile:
 	$(MAKE) BUILD_DIR=$(BUILD_DIR)/profile-min OMIT="$(OMITTABLE)" $(BUILD_DIR)/profile-min/dsadb
 	sh tests/build_profile.sh $(BUILD_DIR)/profile-min/dsadb
+
+test-profile-switch:
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/profile-switch OMIT= $(BUILD_DIR)/profile-switch/dsadb
+	sh tests/build_profile.sh $(BUILD_DIR)/profile-switch/dsadb full
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/profile-switch OMIT="$(OMITTABLE)" $(BUILD_DIR)/profile-switch/dsadb
+	sh tests/build_profile.sh $(BUILD_DIR)/profile-switch/dsadb
+	$(MAKE) BUILD_DIR=$(BUILD_DIR)/profile-switch OMIT= $(BUILD_DIR)/profile-switch/dsadb
+	sh tests/build_profile.sh $(BUILD_DIR)/profile-switch/dsadb full
 
 .PHONY: test-dump-to
 test-dump-to: $(BUILD_DIR)/dsadb $(BUILD_DIR)/test-dump-file
@@ -341,7 +369,12 @@ python: $(PYTHON_MODULE)
 bench-complete: all $(PYTHON_MODULE)
 	$(PYTHON) bench/complete.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
-$(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.inc bindings/python/vector_methods.inc $(BUILD_DIR)/libdsadb.a include/db.h
+$(OBJECTS) $(BUILD_DIR)/sqlcli.o: $(BUILD_DIR)/compile.flags
+$(BUILD_DIR)/simd.o $(BUILD_DIR)/hnsw.o: $(BUILD_DIR)/simd.flags
+$(BUILD_DIR)/zones.o: $(BUILD_DIR)/zones.flags
+
+$(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.inc bindings/python/vector_methods.inc \
+  $(BUILD_DIR)/libdsadb.a include/db.h $(BUILD_DIR)/link.flags $(BUILD_DIR)/python.flags
 	mkdir -p $(BUILD_DIR)/python
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-missing-field-initializers -Werror -fPIC -shared \
 	  -Iinclude -I$(PYTHON_INCLUDE) $(LDFLAGS) -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)

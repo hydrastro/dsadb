@@ -9,6 +9,7 @@ enum token_kind {
     TK_STAR, TK_SLASH, TK_PERCENT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT, TK_GE, TK_LBRACKET, TK_RBRACKET,
     TK_COLON, TK_AT, TK_ATAT,
     TK_TILDE, TK_TILDE_STAR, TK_NOT_TILDE, TK_NOT_TILDE_STAR,   /* ~ ~* !~ !~* */
+    TK_LIKE, TK_ILIKE, TK_NOT_LIKE, TK_NOT_ILIKE,              /* ~~ ~~* !~~ !~~* */
     TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1,  /* <-> <=> <#> <+> */
     TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
     /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
@@ -384,7 +385,7 @@ static size_t separator_end(const char *sql, size_t size, size_t look, int *newl
 static void parse_fail(parser_t *p, db_status_t code, const char *message)
 {
     if (p->status == DB_OK)
-        p->status = db_fail(p->stmt->db, code, p->start, message);
+        p->status = p->stmt ? db_fail(p->stmt->db, code, p->start, message) : code;
 }
 
 /* A U&"..." name takes an optional UESCAPE 'c' into its token. */
@@ -688,21 +689,56 @@ static void advance(parser_t *p)
         case '!':
             if (p->position < p->size && p->sql[p->position] == '=') {
                 p->token = TK_NE; p->position++;
-            } else if (p->position < p->size && p->sql[p->position] == '~') {
-                p->position++;
-                p->token = TK_NOT_TILDE;
-                if (p->position < p->size && p->sql[p->position] == '*') { p->token = TK_NOT_TILDE_STAR; p->position++; }
-            } else parse_fail(p, DB_SYNTAX, "expected !=");
-            break;
+                break;
+            }
+            if (p->position >= p->size || p->sql[p->position] != '~') {
+                parse_fail(p, DB_SYNTAX, "expected !="); break;
+            }
+            p->position++;
+            /* fall through */
         case '~':
-            p->token = TK_TILDE;
-            if (p->position < p->size && p->sql[p->position] == '*') { p->token = TK_TILDE_STAR; p->position++; }
+            /* PostgreSQL names LIKE and ILIKE with a doubled tilde.
+             * A single tilde still denotes a regular expression. */
+            if (p->position < p->size && p->sql[p->position] == '~') {
+                p->position++;
+                p->token = ch == '!' ? TK_NOT_LIKE : TK_LIKE;
+                if (p->position < p->size && p->sql[p->position] == '*') {
+                    p->position++;
+                    p->token = ch == '!' ? TK_NOT_ILIKE : TK_ILIKE;
+                }
+            } else {
+                p->token = ch == '!' ? TK_NOT_TILDE : TK_TILDE;
+                if (p->position < p->size && p->sql[p->position] == '*') {
+                    p->position++;
+                    p->token = ch == '!' ? TK_NOT_TILDE_STAR : TK_TILDE_STAR;
+                }
+            }
             break;
         default: parse_fail(p, DB_SYNTAX, "unsupported SQL character"); break;
         }
     }
     p->end = p->position;
     if (p->unicode && p->token == TK_NAME) unicode_name(p);
+}
+
+/* End of the initial parenthesized group, or 0. Tokenize without a
+ * statement so inspecting stored SQL neither executes it nor changes
+ * the caller's error. Quotes and comments can contain parentheses. */
+size_t db_sql_group_end(const char *text, size_t size)
+{
+    parser_t p;
+    size_t depth;
+    if (!size || text[0] != '(') return 0;
+    memset(&p, 0, sizeof(p));
+    p.sql = text;
+    p.size = size;
+    depth = 0;
+    for (;;) {
+        advance(&p);
+        if (p.status != DB_OK || p.token == TK_END) return 0;
+        if (p.token == TK_LPAREN) depth++;
+        if (p.token == TK_RPAREN && !--depth) return p.end;
+    }
 }
 
 static int followed_by(const parser_t *p, enum token_kind token, const char *word);
@@ -4954,10 +4990,12 @@ static db_expr_t *prefix(parser_t *p)
         if (expr != NULL) expr->left = child;
         return expr;
     }
-    if (p->token == TK_TILDE) {
+    if (p->token == TK_TILDE || p->token == TK_LIKE) {
         /* ~ x: PostgreSQL's bitwise NOT, with its operators' precedence
          * (~ 1 + 1 is ~ 2). */
         db_expr_t *tail;
+        /* In prefix position ~~x remains two bitwise complements. */
+        if (p->token == TK_LIKE) p->position--;
         advance(p);
         child = expression(p, 46);
         expr = node(p, OP_BITNOT, offset);
@@ -5387,6 +5425,8 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_LE: *op = OP_LE; return 40;
     case TK_GT: *op = OP_GT; return 40;
     case TK_GE: *op = OP_GE; return 40;
+    case TK_LIKE: case TK_NOT_LIKE: *op = OP_LIKE; return 40;
+    case TK_ILIKE: case TK_NOT_ILIKE: *op = OP_ILIKE; return 40;
     default: break;
     }
     if (keyword(p, "between")) { *op = OP_BETWEEN; return 40; }
@@ -5733,6 +5773,7 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         }
         precedence = infix(p, &op);
         if (precedence < minimum) break;
+        if (p->token == TK_NOT_LIKE || p->token == TK_NOT_ILIKE) negative = 1;
         offset = p->start;
         advance(p);
         right = NULL;
@@ -14435,7 +14476,7 @@ static db_derived_t *graph_path_source(parser_t *p, char **alias, db_graph_match
     db_sql_text_t b;
     db_derived_t *d;
     db_status_t fwd, rev;
-    char prev[32], here[32], next[32], number[32];
+    char prev[64], here[64], next[64], number[64];
     const char *prev_key;
     K = pat->count;
     prev_key = NULL;
@@ -15587,7 +15628,7 @@ static db_derived_t *system_time_source(parser_t *p, const char *name, char **al
 {
     parser_t q;
     db_derived_t *d, **tail;
-    db_table_t **found;
+    db_table_t **found, *base;
     const char *key, *c;
     char *text, *at;
     size_t start, end, round;
@@ -15599,6 +15640,7 @@ static db_derived_t *system_time_source(parser_t *p, const char *name, char **al
     if (!found || !db_versioned(*found, &start, &end)) {
         parse_fail(p, DB_TYPE, "FOR SYSTEM_TIME needs a system-versioned table"); return NULL;
     }
+    base = *found;
     d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
     text = (char *)db_arena_alloc(p->stmt, 4 * strlen(name) + 64);
     if (!d || !text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
@@ -15661,6 +15703,16 @@ static db_derived_t *system_time_source(parser_t *p, const char *name, char **al
     d->parameters = 0;
     if (d->query->uses_clock) p->stmt->uses_clock = 1;
     p->status = db_derived_schema(d, *alias, NULL, 0);
+    /* FOR SYSTEM_TIME still names the base table. Both arms project its
+     * columns in order. Preserve the application period on this source
+     * so qualified references and ambiguity checks see the same names
+     * as a current read. The derived table owns its copy. */
+    if (p->status == DB_OK && base->period_name) {
+        d->table->period_name = db_copy(p->stmt->db, base->period_name, strlen(base->period_name));
+        if (!d->table->period_name) p->status = db_alloc_error(p->stmt->db);
+        d->table->period_start = base->period_start;
+        d->table->period_end = base->period_end;
+    }
     return p->status == DB_OK ? d : NULL;
 }
 

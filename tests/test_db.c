@@ -3165,6 +3165,19 @@ static void test_adaptive_key_range(void)
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && !b->columns[0].integers[0]);
     CHECK(!b->columns[1].valid[0]);
     db_finalize(s);
+    /* Rebind both endpoints of one prepared range. The hole at 56
+     * must be skipped on every execution. */
+    s = prepare(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN ? - 1 AND ? + 1");
+    CHECK(strstr(db_explain(s), "ADAPTIVE PRIMARY KEY RANGE") != NULL);
+    CHECK(db_bind_integer(s, 1, 56) == DB_OK && db_bind_integer(s, 2, 56) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_integer(s, 1, 3) == DB_OK && db_bind_integer(s, 2, 6) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 6);
+    CHECK(db_next(s, &b) == DB_DONE);
+    CHECK(db_bind_null(s, 2) == DB_OK);
+    CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 0);
+    db_finalize(s);
     scalar(db, "SELECT v FROM r WHERE k BETWEEN 55 AND 57 ORDER BY ROW_ID() DESC LIMIT 1", DB_INTEGER, 46);
     scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN SYMMETRIC 57 AND 55", DB_INTEGER, 2);
     scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55.5 AND 57.1", DB_INTEGER, 1);

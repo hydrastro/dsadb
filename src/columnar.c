@@ -828,6 +828,7 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
                    size_t *ops_count)
 {
     node_t stack[MAX_TERMS * 3];
+    db_value_t offsets[MAX_TERMS * 3];
     size_t top, i, n, used, emitted;
     const db_instruction_t *code;
     code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code);
@@ -852,6 +853,15 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             if (!stack[top].constant) return 0;
             stack[top].kind = 1;
             top++;
+            break;
+        case OP_ADD: case OP_SUB:
+            /* Keep computed integers local to this run. The term stores
+             * their encoded value, never a pointer into this stack. */
+            if (top < 2 || stack[top - 2].kind != 1 || stack[top - 1].kind != 1 ||
+                !db_integer_offset(ins->op, stack[top - 2].constant, stack[top - 1].constant, &offsets[top - 2]))
+                return 0;
+            stack[top - 2].constant = &offsets[top - 2];
+            top--;
             break;
         case OP_REM:
             if (top < 2 || stack[top - 2].kind != 0 || stack[top - 2].type != DB_INTEGER ||

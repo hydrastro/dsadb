@@ -350,6 +350,24 @@ def fixed(library):
           (1, 75, stamp(10), END)])
     case("SELECT id, balance FROM account FOR SYSTEM_TIME AS OF %s ORDER BY id" % lit(10), [(1, 75), (2, 50), (3, 1)])
     case("SELECT id, balance FROM account FOR SYSTEM_TIME AS OF %s ORDER BY id" % lit(9), [(1, 100), (2, 50), (3, 1)])
+    # A historical source has the same named application period as a current one.
+    # The other table deliberately excludes the day being queried.
+    case("CREATE TABLE season (id INT, a DATE, b DATE, PERIOD FOR validity (a, b))", [])
+    case("INSERT INTO season VALUES (1, DATE '2024-01-01', DATE '2024-02-01')", [])
+    for spec, expected in [("", [(75,)]), (" AS OF " + lit(9), [(100,)]),
+                           (" FROM %s TO %s" % (lit(9), lit(11)), [(75,), (100,)]),
+                           (" BETWEEN %s AND %s" % (lit(9), lit(10)), [(75,), (100,)]),
+                           (" ALL", [(75,), (100,)])]:
+        source = "account" + (" FOR SYSTEM_TIME" + spec if spec else "") + " AS r"
+        day = " CONTAINS DATE '2024-02-29' ORDER BY balance"
+        case("SELECT balance FROM " + source + " WHERE id = 1 AND validity" + day, expected)
+        for pair in (source + " JOIN season AS t", "season AS t JOIN " + source):
+            stmt = "SELECT balance FROM " + pair + " ON r.id = t.id WHERE "
+            case(stmt + "r.validity" + day, expected)
+            case(stmt + "PERIOD(r.vf, r.vt)" + day, expected)
+            case(stmt + "t.validity" + day, [])
+            case(stmt + "validity" + day, "ambiguous period")
+    case("DROP TABLE season", [])
     case("SELECT id, balance FROM account FOR SYSTEM_TIME AS OF DATE '2024-01-01' ORDER BY id",
          [(1, 100), (2, 50), (3, 1)])
     case("SELECT id, balance FROM account FOR SYSTEM_TIME AS OF DATE '2023-12-31' ORDER BY id", [])

@@ -1034,6 +1034,10 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
         sprintf(buffer, "%ld", db->max_prepared);
         return buffer;
     }
+    if (same_name(name, "max_index_keys", size)) {
+        sprintf(buffer, "%lu", (unsigned long)DB_MAX_COLUMNS);
+        return buffer;
+    }
     /* The pool's frames; 0 (no pool) keeps every row in memory. */
     if (same_name(name, "buffer_pool_size", size) || same_name(name, "shared_buffers", size)) {
         unsigned long bytes;

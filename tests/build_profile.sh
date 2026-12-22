@@ -10,6 +10,13 @@ expect() {
     *) echo "FAIL: $2"; echo "  wanted: $1"; echo "  got: $out"; fail=1 ;;
     esac
 }
+if [ "$2" = full ]; then
+    expect 'TRUE' "SELECT in_build FROM dsadb_engines WHERE engine = 'exact vector scan';"
+    expect 'TRUE' "SELECT in_build FROM dsadb_engines WHERE engine = 'graph csr';"
+    expect '5' "SELECT '[0,0]'::vector <-> '[3,4]'::vector;"
+    [ $fail = 0 ] && echo "full build profile: ok"
+    exit $fail
+fi
 expect '3' 'CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES (1, '\''a'\''), (2, '\''b'\''), (3, '\''c'\'');
 SELECT max(id) AS m FROM t;'

@@ -293,21 +293,35 @@ def automatic(root):
     since the base outnumber its rows that many times (and 65536)."""
     path = root / "automatic"
     seed(path, 2000)
+    expected = [(k, k % 97 + 40) for k in range(1, 2001)]
     with writer(path) as w:
         w.execute("SET compact_ratio = 1")
         for i in range(40):
             w.execute("UPDATE t SET a = a + 1")
+        # A writer publishes a completed background compaction on a later
+        # commit. Keep that path moving without changing the expected rows.
+        deadline = time.monotonic() + 15
+        while w.compaction_stats["running"]:
+            if time.monotonic() >= deadline:
+                raise AssertionError(("automatic compaction timed out", w.compaction_stats, w.live_view_stats))
+            time.sleep(0.015)
+            w.execute("UPDATE t SET a = a WHERE k = 1")
+        background = w.compaction_stats
+        check(background["abandoned"], 0, ("abandoned compactions", background))
+        check(background["finished"], background["started"], ("unfinished compactions", background))
         stats = w.live_view_stats
         check(stats["compactions"] >= 1 and stats["generation"] == stats["compactions"], True,
               ("compacted by itself", stats))
-        check(w.execute("SELECT SUM(a) FROM t"), [(sum(k % 97 for k in range(1, 2001)) + 40 * 2000,)],
-              "the rows after")
+        check(w.execute("SELECT SUM(a) FROM t"), [(sum(a for k, a in expected),)], "the rows after")
+    with dsadb.connect(live=str(path)) as r:
+        check(r.execute("SELECT k, a FROM t ORDER BY k"), expected, "automatically compacted rows reopened")
     seed(root / "manual", 2000)
     with writer(root / "manual") as w:
         w.execute("SET compact_ratio = 0")
         for i in range(40):
             w.execute("UPDATE t SET a = a + 1")
         check(w.live_view_stats["compactions"], 0, "compact_ratio 0: only VACUUM")
+        check(w.compaction_stats["started"], 0, "compact_ratio 0 started no background work")
 
 
 def bounded(root):

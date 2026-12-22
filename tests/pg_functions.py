@@ -27,6 +27,11 @@ SETUP = ("SET default_null_order = nulls_last_on_asc_first_on_desc;\n"
          "CREATE TABLE fa (x INT, s TEXT);\n"
          "INSERT INTO fa VALUES (1,'p'),(2,'q'),(1,'p'),(NULL,NULL),(NULL,'r');\n")
 CASES = [
+    ("SELECT 'public' OPERATOR(pg_catalog.~~) ('p_b%'), 'ABC' ~~* 'ab%', "
+     "'a' !~~ 'A', 'a' OPERATOR(pg_catalog.!~~*) 'A', 'a_b' ~~ 'a!_b' ESCAPE '!', NULL::text ~~ '%'",
+     "\t".join(["?column?"] * 6), ["TRUE\tTRUE\tTRUE\tFALSE\tTRUE\tNULL"]),
+    ("SELECT 'abc' ~ '^a', 'ABC' ~* '^a', 'abc' !~ '^a', 'ABC' !~* '^a', ~~12",
+     "\t".join(["?column?"] * 5), ["TRUE\tTRUE\tFALSE\tFALSE\t12"]),
     ("SELECT array_agg(DISTINCT x) FROM fa", "array_agg", ["ARRAY[1, 2, NULL]"]),
     ("SELECT array_agg(DISTINCT s) FROM fa", "array_agg", ["ARRAY['p', 'q', 'r', NULL]"]),
     ("SELECT array_agg(DISTINCT x ORDER BY x DESC) FROM fa", "array_agg", ["ARRAY[NULL, 2, 1]"]),

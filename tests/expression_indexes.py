@@ -266,6 +266,42 @@ def random_rounds(dsadb, rounds, rng):
         db.close()
 
 
+def catalog(db):
+    """The logical keys and predicates survive each form of reopen."""
+    case(db, "SELECT c.relname, c.relnatts, i.indnatts, i.indnkeyatts, i.indkey, i.indoption, "
+         "pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid), "
+         "pg_get_indexdef(c.oid, 1, FALSE), pg_get_indexdef(c.oid, 2, FALSE) "
+         "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
+         "WHERE c.relname IN ('t_email','t_live') ORDER BY 1",
+         [("t_email", 1, 1, 1, "0", "0", "lower(email)", None, "lower(email)", None),
+          ("t_live", 1, 1, 1, "2", "0", None, "NOT gone", "email", None)])
+    case(db, "SELECT c.relname, a.attnum, a.attname, a.attgenerated FROM pg_class c JOIN pg_attribute a "
+         "ON c.oid=a.attrelid WHERE c.relname IN ('t_email','t_live') ORDER BY 1,2",
+         [("t_email", 1, "expr", ""), ("t_live", 1, "email", "")])
+
+
+def catalog_parts(dsadb):
+    db = dsadb.connect()
+    db.execute("CREATE TABLE t (a INT, b TEXT, c INT)")
+    # Neither a comma nor a delimiter inside SQL text ends a key or condition.
+    key = "lower(coalesce(b, '), WHERE ('))"
+    pred = "(a > 0 OR c > 2) AND b <> ') THEN (fake)'"
+    db.execute("CREATE UNIQUE INDEX mixed ON t (c, %s, a) WHERE %s" % (key, pred))
+    case(db, "SELECT i.indkey, i.indoption, i.indnkeyatts, i.indexprs, i.indpred, "
+         "pg_get_indexdef(c.oid, 1, FALSE), pg_get_indexdef(c.oid, 2, FALSE), pg_get_indexdef(c.oid, 3, FALSE) "
+         "FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='mixed'",
+         [("3 0 1", "0 0 0", 3, key, pred, "c", key, "a")])
+    case(db, "SELECT column_name FROM information_schema.indexes WHERE index_name='mixed' ORDER BY ordinal_position",
+         [("c",), (None,), ("a",)])
+    key = "lower(coalesce(b, '%s'))" % ("x" * 2500)
+    db.execute("CREATE INDEX long_key ON t (%s)" % key)
+    ddl = "CREATE INDEX long_key ON t USING btree (%s)" % key
+    case(db, "SELECT pg_get_indexdef(oid), pg_get_indexdef(oid, 1, FALSE) FROM pg_class WHERE relname='long_key'",
+         [(ddl, key)])
+    case(db, "SELECT indexdef FROM pg_indexes WHERE indexname='long_key'", [(ddl,)])
+    db.close()
+
+
 def persistence(dsadb, cli, work):
     live = os.path.join(work, "live")
     db = dsadb.connect(live=live)
@@ -279,6 +315,7 @@ def persistence(dsadb, cli, work):
     db.close()
     for reopen in range(3):
         db = dsadb.connect(live=live)
+        catalog(db)
         case(db, "INSERT INTO t (id, email, gone) VALUES (9, 'A@X', TRUE)", "duplicate key")
         case(db, "INSERT INTO t (id, email, gone) VALUES (%d, 'n%d@x', FALSE)" % (10 + reopen, reopen), [])
         check(plan(db, "SELECT * FROM t WHERE lower(email) = 'c@x'"), "SEARCH USING UNIQUE KEY t_email", "replayed")
@@ -304,6 +341,7 @@ def persistence(dsadb, cli, work):
             assert done.returncode == 0, done.stderr.decode(errors="replace")
             db = dsadb.connect(load=again)
             check(db.dump(), text, "the dump of the loaded dump")
+        catalog(db)
         case(db, "INSERT INTO t (id, email, gone) VALUES (20, 'B@X', TRUE)", "duplicate key")
         case(db, "INSERT INTO t (id, email, gone) VALUES (20, 'q@x', TRUE), (21, 'Q@x', TRUE)", "duplicate key")
         case(db, "INSERT INTO t (id, email, gone) VALUES (20, 'q@x', TRUE)", [])
@@ -322,6 +360,7 @@ def main():
         generated_columns(dsadb)
         expression_index(dsadb)
         partial_unique(dsadb)
+        catalog_parts(dsadb)
         random_rounds(dsadb, rounds, rng)
         persistence(dsadb, cli, work)
     finally:

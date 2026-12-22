@@ -783,7 +783,7 @@ static int constant(const db_expr_t *e, db_value_t *out)
 }
 
 /* The constant as the column's values compare with it; 0 when they do not. */
-static int comparable(reorder_t *r, const db_column_stats_t *cs, const db_value_t *in, db_value_t *out)
+static int comparable(db_t *db, const db_column_stats_t *cs, const db_value_t *in, db_value_t *out)
 {
     int type;
     type = cs->type;
@@ -796,8 +796,8 @@ static int comparable(reorder_t *r, const db_column_stats_t *cs, const db_value_
     }
     if ((int)in->type == type && !db_is_collection(type)) return 1;
     if (in->type == DB_TEXT && (db_is_temporal(type) || db_is_numeric(type) || type == DB_BOOLEAN)) {
-        if (db_untyped_value(r->db, in, type, out, 0) == DB_OK && !db_is_string(out->type)) return 1;
-        db_clear_error(r->db);
+        if (db_untyped_value(db, in, type, out, 0) == DB_OK && !db_is_string(out->type)) return 1;
+        db_clear_error(db);
     }
     return 0;
 }
@@ -888,13 +888,47 @@ static double clamp(double s)
 
 static double local_selectivity(reorder_t *r, size_t item, const db_expr_t *e, int depth);
 
+/* A column's measured share, for both the cost report and vector access.
+ * The caller chooses the fallback when the statistics cannot say (-1).
+ * An equality on an unbound parameter uses the average frequency. */
+double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value)
+{
+    db_value_t literal, v, hi;
+    double nonnull, share;
+    if (!cs || cs->distinct < 0 || !value) return -1;
+    if (!constant(value, &literal)) {
+        if (op == OP_EQ && (value->op == OP_PARAM || value->op == OP_OUTER || value->op == OP_VARIABLE))
+            return eq_selectivity(cs, NULL);
+        return -1;
+    }
+    if (literal.type == DB_NULL) return 0;
+    if (!comparable(db, cs, &literal, &v)) return -1;
+    nonnull = 1.0 - cs->null_frac;
+    switch (op) {
+    case OP_EQ: return eq_selectivity(cs, &v);
+    case OP_NE: return nonnull - eq_selectivity(cs, &v);
+    case OP_LT: return below(cs, &v, 0);
+    case OP_LE: return below(cs, &v, 1);
+    case OP_GT: share = nonnull - below(cs, &v, 1); break;
+    case OP_GE: share = nonnull - below(cs, &v, 0); break;
+    case OP_BETWEEN:
+        if (!constant(value->next, &literal)) return -1;
+        if (literal.type == DB_NULL) return 0;
+        if (!comparable(db, cs, &literal, &hi)) return -1;
+        share = below(cs, &hi, 1) - below(cs, &v, 0);
+        break;
+    default: return -1;
+    }
+    return share > 0 ? share : 0;
+}
+
 /* column op constant, as the column's statistics say. */
 static double comparison(reorder_t *r, size_t item, db_op_t op, const db_expr_t *a, const db_expr_t *b)
 {
     const db_column_stats_t *cs;
-    db_value_t literal, v;
+    db_value_t literal;
     size_t it, column;
-    double eq, nonnull;
+    double eq, share;
     if (!column_of(r, a, &it, &column)) {
         const db_expr_t *t;
         t = a;
@@ -906,6 +940,8 @@ static double comparison(reorder_t *r, size_t item, db_op_t op, const db_expr_t 
     }
     (void)item;
     cs = stats_of(&r->items[it], column);
+    share = db_column_share(r->db, cs, op, b);
+    if (share >= 0) return share;
     if (!constant(b, &literal)) {
         /* A parameter, or another column of the table. */
         if (b && b->op == OP_COLUMN) return op == OP_EQ ? DEFAULT_EQ : op == OP_NE ? 1 - DEFAULT_EQ : DEFAULT_INEQ;
@@ -913,24 +949,13 @@ static double comparison(reorder_t *r, size_t item, db_op_t op, const db_expr_t 
         return op == OP_EQ ? eq : op == OP_NE ? 1 - eq : DEFAULT_INEQ;
     }
     if (literal.type == DB_NULL) return 1e-9;
-    if (!cs || cs->distinct < 0 || !comparable(r, cs, &literal, &v))
-        return op == OP_EQ ? DEFAULT_EQ : op == OP_NE ? 1 - DEFAULT_EQ : DEFAULT_INEQ;
-    nonnull = 1.0 - cs->null_frac;
-    switch (op) {
-    case OP_EQ: return eq_selectivity(cs, &v);
-    case OP_NE: return nonnull - eq_selectivity(cs, &v);
-    case OP_LT: return below(cs, &v, 0);
-    case OP_LE: return below(cs, &v, 1);
-    case OP_GT: return nonnull - below(cs, &v, 1);
-    case OP_GE: return nonnull - below(cs, &v, 0);
-    default: return DEFAULT_OTHER;
-    }
+    return op == OP_EQ ? DEFAULT_EQ : op == OP_NE ? 1 - DEFAULT_EQ : DEFAULT_INEQ;
 }
 
 static double local_selectivity(reorder_t *r, size_t item, const db_expr_t *e, int depth)
 {
     const db_column_stats_t *cs;
-    db_value_t low, high, lv, hv;
+    db_value_t low;
     size_t it, column;
     double a, b;
     if (!e || depth > 32) return DEFAULT_OTHER;
@@ -954,11 +979,8 @@ static double local_selectivity(reorder_t *r, size_t item, const db_expr_t *e, i
         if (!e->left || !e->left->next || !e->left->next->next || !column_of(r, e->left, &it, &column))
             return DEFAULT_INEQ * DEFAULT_INEQ;
         cs = stats_of(&r->items[it], column);
-        if (!cs || cs->distinct < 0 || !constant(e->left->next, &low) || !constant(e->left->next->next, &high) ||
-            !comparable(r, cs, &low, &lv) || !comparable(r, cs, &high, &hv))
-            return 0.005;
-        a = below(cs, &hv, 1) - below(cs, &lv, 0);
-        return a > 0 ? a : 0;
+        a = db_column_share(r->db, cs, OP_BETWEEN, e->left->next);
+        return a < 0 ? 0.005 : a;
     case OP_IN: {
         const db_expr_t *arg;
         double sum;
@@ -966,11 +988,10 @@ static double local_selectivity(reorder_t *r, size_t item, const db_expr_t *e, i
         cs = stats_of(&r->items[it], column);
         sum = 0;
         for (arg = e->left->next; arg; arg = arg->next) {
-            if (constant(arg, &low)) {
-                if (low.type != DB_NULL)
-                    sum += cs && cs->distinct >= 0 && comparable(r, cs, &low, &lv) ? eq_selectivity(cs, &lv) :
-                                                                                     DEFAULT_EQ;
-            } else sum += eq_selectivity(cs, NULL);
+            a = db_column_share(r->db, cs, OP_EQ, arg);
+            if (a >= 0) sum += a;
+            else if (!constant(arg, &low)) sum += eq_selectivity(cs, NULL);
+            else if (low.type != DB_NULL) sum += DEFAULT_EQ;
         }
         return sum;
     }

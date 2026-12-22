@@ -245,6 +245,8 @@ typedef struct relation {
     size_t count;
     const size_t *columns;
     size_t single;                  /* An INTEGER primary key's column. */
+    db_text_t expression, predicate;
+    size_t expression_at;          /* The one expression key, if present. */
     int nulls_not_distinct;
     long table_oid;
     const db_index_t *ix;           /* A secondary index's own: its method and structures. */
@@ -287,7 +289,9 @@ static size_t index_count(const db_table_t *t)
 /* The k-th index of t into r. */
 static void index_at(db_table_t *t, size_t k, relation_t *r)
 {
+    size_t i;
     memset(r, 0, sizeof(*r));
+    r->expression_at = DB_NONE;
     r->table = t;
     r->kind = 'i';
     r->table_oid = db_pg_name_oid(t->name);
@@ -322,6 +326,14 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
         r->columns = ix->columns;
         r->count = ix->count;
         r->ix = ix;
+    }
+    /* A hidden expression occupies its logical key position. A hidden
+     * predicate alone is an extra, trailing physical key. */
+    for (i = 0; i < r->count && ds_vec_size(&t->generated); i++) {
+        if (!db_hidden_column((db_column_t *)ds_vec_at(&t->columns, r->columns[i]))) continue;
+        if (db_index_hidden_part(t, r->columns[i], &r->expression, &r->predicate)) r->expression_at = i;
+        else r->count--;
+        break;
     }
     r->oid = tagged_oid(t->name, 1, r->index_name);
 }
@@ -472,45 +484,66 @@ static long method_oid(const relation_t *r)
     return oids[r->ix ? r->ix->options.method : DB_METHOD_BTREE];
 }
 
-/* An index's definition; an expression index's parts as written (its
- * hidden column's expression, exprindex.c), within the 2400 bytes out
- * holds. */
-static void index_definition(db_t *db, const relation_t *r, char *out)
+/* Preserve the parts as written even for long expressions. */
+static db_status_t index_definition(db_t *db, const relation_t *r, char **out)
 {
     size_t i;
-    char *parts;
-    strcpy(out, r->unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ");
-    put_ident(out, r->index_name);
-    strcat(out, " ON ");
-    qualified(r->table->name, out + strlen(out));
-    strcat(out, " USING ");
-    strcat(out, method_name(r));
-    strcat(out, " ");
-    for (i = 0; i < r->count; i++)
-        if (db_hidden_column((const db_column_t *)ds_vec_at(&r->table->columns, r->columns[i]))) break;
+    char *parts, name[320];
+    db_sql_text_t b;
+    db_status_t status;
+    *out = NULL;
     parts = NULL;
-    if (i < r->count && db_index_expression_text(db, r->index_name, &parts) != DB_OK) db_clear_error(db);
-    if (parts && strlen(parts) < 1800) strcat(out, parts);
+    if (r->expression.data || r->predicate.data) {
+        status = db_index_expression_text(db, r->index_name, &parts);
+        if (status != DB_OK) { db_free(db, parts); return status; }
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, r->unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ");
+    name[0] = '\0';
+    put_ident(name, r->index_name);
+    db_sql_put(&b, name);
+    db_sql_put(&b, " ON ");
+    qualified(r->table->name, name);
+    db_sql_put(&b, name);
+    db_sql_put(&b, " USING ");
+    db_sql_put(&b, method_name(r));
+    db_sql_put(&b, " ");
+    if (parts) db_sql_put(&b, parts);
     else {
-        column_list(r->table, r->columns, r->count, out);
+        db_sql_put(&b, "(");
+        for (i = 0; i < r->count; i++) {
+            if (i) db_sql_put(&b, ", ");
+            if (i == r->expression_at) db_sql_add(&b, r->expression.data, r->expression.size);
+            else {
+                name[0] = '\0';
+                put_ident(name, column_name(r->table, r->columns[i]));
+                db_sql_put(&b, name);
+            }
+        }
         if (r->ix && r->count == 1 && db_vector_metric_name(r->ix->options.metric)) {
-            /* A vector index's operator class after its column. */
-            out[strlen(out) - 1] = '\0';
-            strcat(out, " ");
-            strcat(out, db_vector_metric_name(r->ix->options.metric));
-            strcat(out, ")");
+            db_sql_put(&b, " ");
+            db_sql_put(&b, db_vector_metric_name(r->ix->options.metric));
+        }
+        db_sql_put(&b, ")");
+        if (r->predicate.data) {
+            db_sql_put(&b, " WHERE ");
+            db_sql_add(&b, r->predicate.data, r->predicate.size);
         }
     }
     db_free(db, parts);
-    if (r->nulls_not_distinct) strcat(out, " NULLS NOT DISTINCT");
+    if (r->nulls_not_distinct) db_sql_put(&b, " NULLS NOT DISTINCT");
     if (r->ix) {
         char with[200];
         db_index_with_text(&r->ix->options, with, sizeof(with));
         if (with[0]) {
-            strcat(out, " ");
-            strcat(out, with);
+            db_sql_put(&b, " ");
+            db_sql_put(&b, with);
         }
     }
+    if (b.failed) { db_free(db, b.data); return db_alloc_error(db); }
+    *out = b.data;
+    return DB_OK;
 }
 
 /* ---- constraints ----------------------------------------------------------- */
@@ -1310,7 +1343,7 @@ static db_status_t attribute_row(db_t *db, db_table_t *view, long relid, const d
     type = type_of(oid);
     nulls(v, 26);
     v[0] = integer(relid);
-    v[1] = text(c->name);
+    v[1] = text(db_hidden_column(c) ? "expr" : c->name);
     v[2] = integer(oid);
     v[3] = integer(-1);
     v[4] = integer(type ? type->length : -1);
@@ -1327,7 +1360,7 @@ static db_status_t attribute_row(db_t *db, db_table_t *view, long relid, const d
     v[15] = boolean(0);
     v[16] = text(t->identity && t->identity_column == i ? (t->identity_always ? "a" : "d") : "");
     v[17] = text("");
-    for (g = 0; g < ds_vec_size((ds_vec_t *)&t->generated); g++) {
+    for (g = 0; with_default && g < ds_vec_size((ds_vec_t *)&t->generated); g++) {
         const db_generated_t *gen;
         gen = (const db_generated_t *)ds_vec_at((ds_vec_t *)&t->generated, g);
         if (gen->column == i && strcmp(gen->text, "ROW START") && strcmp(gen->text, "ROW END")) {
@@ -1481,7 +1514,8 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         v[11] = boolean(0);
         v[14] = boolean(identity_index(db, &r));
         key[0] = '\0';
-        for (i = 0; i < r.count; i++) sprintf(key + strlen(key), i ? " %ld" : "%ld", attnum(r.table, r.columns[i]));
+        for (i = 0; i < r.count; i++)
+            sprintf(key + strlen(key), i ? " %ld" : "%ld", i == r.expression_at ? 0L : attnum(r.table, r.columns[i]));
         v[15] = text(key);
         /* indcollation, indclass and indoption: a 0 for each key column
          * (no collation or operator class of PostgreSQL's; ascending, as
@@ -1489,6 +1523,8 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         zeros[0] = '\0';
         for (i = 0; i < r.count; i++) strcat(zeros, i ? " 0" : "0");
         v[16] = v[17] = v[18] = text(zeros);
+        if (r.expression.data) { v[19].type = DB_TEXT; v[19].u.basic.text = r.expression; }
+        if (r.predicate.data) { v[20].type = DB_TEXT; v[20].u.basic.text = r.predicate; }
         status = db_info_append(db, view, v);
     }
     return status;
@@ -1508,6 +1544,7 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
         if (r.kind != 'r' && r.kind != 'f' && r.kind != 'm') continue;
         for (k = 0; status == DB_OK && constraint_at(r.table, k, &c); k++) {
             db_value_t keys, parent_keys;
+            char codes[3][2] = {{0}};
             nulls(v, 26);
             db_value_clear(&keys);
             db_value_clear(&parent_keys);
@@ -1527,7 +1564,18 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
             v[13] = text(" ");
             v[14] = text(" ");
             if (c.fk) {
-                static char codes[3][2];
+                /* conindid names the referenced index. Use the same key
+                 * as enforcement, including a permuted composite key. */
+                if (c.fk->parent) {
+                    char primary[72];
+                    const char *target;
+                    target = db_foreign_key_target(c.fk);
+                    if (!target) {
+                        db_primary_name(c.fk->parent, primary);
+                        target = primary;
+                    }
+                    v[9] = integer(tagged_oid(c.fk->parent->name, 1, target));
+                }
                 codes[0][0] = rule_code(c.fk->on_update);
                 codes[1][0] = rule_code(c.fk->on_delete);
                 codes[2][0] = c.fk->match_full ? 'f' : 's';
@@ -2937,9 +2985,8 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         while (status == DB_OK && relation_next(db, &w, &r)) {
             char *definition;
             if (r.kind != 'i') continue;
-            definition = (char *)db_alloc(db, 2400);
-            if (!definition) return db_alloc_error(db);
-            index_definition(db, &r, definition);
+            status = index_definition(db, &r, &definition);
+            if (status != DB_OK) return status;
             nulls(v, 5);
             v[0] = schema_text(r.table->name, schema);
             v[1] = text(db_bare_name(r.table->name));
@@ -3159,20 +3206,24 @@ int db_pg_function_type(int code)
     return DB_TEXT;
 }
 
-static db_status_t text_result(db_stmt_t *s, const char *t, db_value_t *out)
+static db_status_t text_result_n(db_stmt_t *s, const char *t, size_t size, db_value_t *out)
 {
-    size_t size;
     char *copy;
     db_value_clear(out);
     if (!t) return DB_OK;
-    size = strlen(t);
     copy = (char *)db_text_alloc(s, size + 1);
     if (!copy) return db_alloc_error(s->db);
-    memcpy(copy, t, size + 1);
+    memcpy(copy, t, size);
+    copy[size] = '\0';
     out->type = DB_TEXT;
     out->u.basic.text.data = copy;
     out->u.basic.text.size = size;
     return DB_OK;
+}
+
+static db_status_t text_result(db_stmt_t *s, const char *t, db_value_t *out)
+{
+    return text_result_n(s, t, t ? strlen(t) : 0, out);
 }
 
 /* A view's query as pg_get_viewdef gives it: ending in ';'. */
@@ -3382,18 +3433,25 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         if (args[0].type != DB_TEXT) return DB_OK;
         *out = args[0];
         return DB_OK;
-    case PGF_GET_INDEXDEF:
+    case PGF_GET_INDEXDEF: {
+        char *definition;
+        db_status_t status;
         if (!relation_by_oid(db, oid, &r) || r.kind != 'i') return DB_OK;
         if (ins->index >= 2 && oid_argument(&args[1]) > 0) {
             long k;
             k = oid_argument(&args[1]);
             if (k > (long)r.count) return DB_OK;
+            if ((size_t)k - 1 == r.expression_at)
+                return text_result_n(s, r.expression.data, r.expression.size, out);
             buffer[0] = '\0';
             put_ident(buffer, column_name(r.table, r.columns[k - 1]));
             return text_result(s, buffer, out);
         }
-        index_definition(db, &r, buffer);
-        return text_result(s, buffer, out);
+        status = index_definition(db, &r, &definition);
+        if (status == DB_OK) status = text_result(s, definition, out);
+        db_free(db, definition);
+        return status;
+    }
     case PGF_REPLICA_IDENTITY_INDEX: {
         /* What identifies a replicated row: the index REPLICA IDENTITY
          * USING INDEX names, or with DEFAULT the primary key's. */

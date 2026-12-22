@@ -2080,7 +2080,9 @@ transaction's time, unless it began in the same transaction. The
 transaction's time is the clock at its first change of a versioned row
 (each statement outside a transaction is a transaction); a row that began
 after it cannot be replaced ("invalid row version"). A table may also have
-an application-time period, and FOR PORTION OF works on it.
+an application-time period, and FOR PORTION OF works on it. The named
+period remains visible on a FOR SYSTEM_TIME source. Qualify it with the
+table alias when more than one source has a period of that name.
 
 Queries read current rows unless a table in FROM says `FOR SYSTEM_TIME`:
 `AS OF t` (start <= t < end), `FROM t1 TO t2` (versions overlapping
@@ -3335,8 +3337,14 @@ columns (an equality or an `IN` list) reads and weighs the share alone,
 priced in the [cost units](engines.md#cost-units) (`cost_row`,
 `cost_probe`, `cost_index_row`, and a distance of the vector's values
 `cost_distance + values x cost_distance_value`), and the cheapest runs.
-A filter that keeps 1% of the rows is then read exactly, one that keeps
-95% takes the graph even over its own index. It ranks every row, too, when rows the
+For literal comparisons, IN lists and BETWEEN the estimate uses
+common-value frequencies and histogram bounds. An equality on an
+unbound parameter uses the average frequency. A filter keeping very
+few rows can then favor exact ranking even on a skewed column. A
+wide IN list can favor the graph. A range already using an ordered
+index keeps that path and ranks the matches exactly. Use
+`SET vector_index_scans = off` when every query needs exact results.
+It ranks every row, too, when rows the
 graph does not hold could come first: NULL vectors under `NULLS FIRST`
 (the ascending default here; write `NULLS LAST` to let the graph answer),
 or vectors it cannot hold (another dimension, a zero vector under the

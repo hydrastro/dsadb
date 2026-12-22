@@ -682,6 +682,34 @@ static long signed_magnitude(unsigned long value, int negative)
     return -(long)value;
 }
 
+static int checked_offset(db_op_t op, long a, long b, long *out)
+{
+    if (op == OP_ADD) {
+        if ((b > 0 && a > DB_INTEGER_MAX - b) ||
+            (b < 0 && a < DB_INTEGER_MIN - b)) return 0;
+        *out = a + b;
+    } else if (op == OP_SUB) {
+        if ((b < 0 && a > DB_INTEGER_MAX + b) ||
+            (b > 0 && a < DB_INTEGER_MIN + b)) return 0;
+        *out = a - b;
+    } else return 0;
+    return 1;
+}
+
+/* Access paths can try a bound once per execution. If its type needs
+ * conversion or it overflows, the ordinary predicate must evaluate it
+ * at its usual time (possibly never, as on an empty table). */
+int db_integer_offset(db_op_t op, const db_value_t *a, const db_value_t *b, db_value_t *out)
+{
+    long value;
+    if (a->type != DB_INTEGER || b->type != DB_INTEGER ||
+        !checked_offset(op, a->u.basic.integer, b->u.basic.integer, &value)) return 0;
+    db_value_clear(out);
+    out->type = DB_INTEGER;
+    out->u.basic.integer = value;
+    return 1;
+}
+
 static db_status_t arithmetic(db_t *db, db_op_t op, long a, long b,
                                size_t offset, long *out)
 {
@@ -689,14 +717,8 @@ static db_status_t arithmetic(db_t *db, db_op_t op, long a, long b,
     unsigned long y;
     unsigned long limit;
     int negative;
-    if (op == OP_ADD) {
-        if ((b > 0 && a > DB_INTEGER_MAX - b) ||
-            (b < 0 && a < DB_INTEGER_MIN - b)) goto overflow;
-        *out = a + b;
-    } else if (op == OP_SUB) {
-        if ((b < 0 && a > DB_INTEGER_MAX + b) ||
-            (b > 0 && a < DB_INTEGER_MIN + b)) goto overflow;
-        *out = a - b;
+    if (op == OP_ADD || op == OP_SUB) {
+        if (!checked_offset(op, a, b, out)) goto overflow;
     } else {
         x = magnitude(a); y = magnitude(b);
         negative = (a < 0) != (b < 0);

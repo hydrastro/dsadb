@@ -861,10 +861,9 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
     return status;
 }
 
-/* Whether the column at a bound slot of the statement's row is an
- * int2vector (db_column_t's vector_text): its table's, a join's, or a
- * derived table's, which takes it from the column it reads. */
-static int vector_column(const db_stmt_t *s, size_t slot)
+/* A column with PostgreSQL catalog subscripts, including through a
+ * join or a derived table. Ordinary SQL arrays keep their bounds check. */
+static const db_column_t *pg_subscript_column(const db_stmt_t *s, size_t slot)
 {
     const db_column_t *c;
     const db_join_t *join;
@@ -877,7 +876,7 @@ static int vector_column(const db_stmt_t *s, size_t slot)
         if (slot >= join->start && slot - join->start < join->width)
             c = (const db_column_t *)ds_vec_at((ds_vec_t *)&join->table->columns, slot - join->start);
     }
-    return c && c->type == DB_TEXT && c->vector_text;
+    return c && c->pg_subscript ? c : NULL;
 }
 
 static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
@@ -1019,11 +1018,14 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     ins.index = expr->op == OP_LITERAL && expr->untyped && expr->value.type == DB_TEXT ? DB_UNTYPED_LITERAL :
                 expr->index;
     ins.offset = expr->offset;
-    if (expr->op == OP_ELEMENT_AT && expr->left && expr->left->op == OP_COLUMN && vector_column(s, expr->left->index)) {
-        /* An int2vector's i-th number, from 0 (collection.c). */
-        memset(&ins.value, 0, sizeof(ins.value));
-        ins.value.type = DB_INTEGER;
-        ins.value.u.basic.integer = DB_VECTOR_TEXT_AT;
+    if (expr->op == OP_ELEMENT_AT && expr->left && expr->left->op == OP_COLUMN) {
+        const db_column_t *c;
+        c = pg_subscript_column(s, expr->left->index);
+        if (c && c->type == DB_TEXT) {
+            memset(&ins.value, 0, sizeof(ins.value));
+            ins.value.type = DB_INTEGER;
+            ins.value.u.basic.integer = DB_VECTOR_TEXT_AT;
+        } else if (c && db_is_array(c->type)) ins.op = OP_ELEMENT_OR_NULL;
     }
     if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
     if (expr->op == OP_COLUMN && expr->collation) {
@@ -1994,6 +1996,16 @@ static void plan_id_range(db_stmt_t *s, db_expr_t *expr)
     else { s->upper_id = bound; s->upper_open = open; }
 }
 
+/* The resident key range can also try a sum or difference of two bound
+ * integers. Keep point probes and paged cursors on their own operands. */
+static int key_range_operand(const db_stmt_t *s, const db_expr_t *expr)
+{
+    if (is_bound_value(expr)) return 1;
+    return s->kind == ST_SELECT && !s->table->disk && (expr->op == OP_ADD || expr->op == OP_SUB) &&
+           expr->left && expr->right && (expr->left->op == OP_LITERAL || expr->left->op == OP_PARAM) &&
+           (expr->right->op == OP_LITERAL || expr->right->op == OP_PARAM);
+}
+
 /* Record one primary-key interval. AND terms can tighten it independently
  * through the residual predicate, even if they target a different column. */
 static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
@@ -2008,7 +2020,7 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
     if (op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) {
         if (column->op != OP_COLUMN || column->index != s->table->primary) return;
         bound = column->next;
-        if (!is_bound_value(bound) || !is_bound_value(bound->next)) return;
+        if (!key_range_operand(s, bound) || !key_range_operand(s, bound->next)) return;
         s->page_key_lower = bound;
         s->page_key_upper = bound->next;
         s->page_lo_open = s->page_hi_open = 0;
@@ -2016,15 +2028,16 @@ static void plan_page_key(db_stmt_t *s, db_expr_t *expr)
         return;
     }
     if (op != OP_EQ && op != OP_NOT_DISTINCT && (op < OP_LT || op > OP_GE)) return;
-    reversed = is_bound_value(column);
+    reversed = column->op != OP_COLUMN;
     bound = reversed ? column : expr->right;
     if (reversed) column = expr->right;
-    if (column->op != OP_COLUMN || column->index != s->table->primary ||
-        !is_bound_value(bound)) return;
+    if (column->op != OP_COLUMN || column->index != s->table->primary) return;
     if (op == OP_EQ || op == OP_NOT_DISTINCT) {
+        if (!is_bound_value(bound)) return;
         s->page_key_lower = s->page_key_upper = bound;
         s->page_lo_open = s->page_hi_open = 0;
     } else {
+        if (!key_range_operand(s, bound)) return;
         less = op == OP_LT || op == OP_LE;
         if (less != reversed) {
             s->page_key_upper = bound;
@@ -2055,7 +2068,7 @@ static int key_terms(const db_stmt_t *s, const db_expr_t *expr, int *lower, int 
         return 1;
     }
     if (expr->op != OP_EQ && expr->op != OP_NOT_DISTINCT && (expr->op < OP_LT || expr->op > OP_GE)) return 0;
-    reversed = is_bound_value(column);
+    reversed = column->op != OP_COLUMN;
     bound = reversed ? column : expr->right;
     if (reversed) column = expr->right;
     if (!column || column->op != OP_COLUMN || column->index != s->table->primary) return 0;
@@ -2893,16 +2906,15 @@ static int distance_order(const db_stmt_t *s)
     return db_leaf_distance(p);
 }
 
-/* The share of the rows a WHERE keeps, by the table's statistics: its
- * conjuncts' product, each an equality or an IN list of values on a
- * column (its share of the distinct values, NULLs left out); -1 when a
- * conjunct is of another form or a column has no statistics. */
+/* Use the same frequencies and histogram as EXPLAIN (COSTS). Keep -1
+ * for an unknown share rather than pricing the graph on a default. */
 static double where_share(const db_stmt_t *s, const db_expr_t *e)
 {
     const db_table_stats_t *stats;
     const db_column_stats_t *c;
-    const db_expr_t *column, *value, *item;
-    double a, b, n;
+    const db_expr_t *column, *value;
+    db_op_t op;
+    double a, b;
     if (!e) return 1.0;
     if (e->op == OP_AND) {
         a = where_share(s, e->left);
@@ -2910,22 +2922,29 @@ static double where_share(const db_stmt_t *s, const db_expr_t *e)
         return a < 0 || b < 0 ? -1 : a * b;
     }
     stats = s->table->stats;
-    if (!stats || !stats->columns || (e->op != OP_EQ && e->op != OP_IN)) return -1;
+    if (!stats || !stats->columns || !e->left) return -1;
+    op = e->op;
     column = e->left;
-    value = e->right;
-    if (e->op == OP_EQ && column && column->op != OP_COLUMN) { column = e->right; value = e->left; }
+    if (op == OP_IN || op == OP_BETWEEN) value = column->next;
+    else if (op >= OP_EQ && op <= OP_GE) {
+        value = e->right;
+        if (column->op != OP_COLUMN) {
+            column = e->right;
+            value = e->left;
+            op = op == OP_LT ? OP_GT : op == OP_GT ? OP_LT : op == OP_LE ? OP_GE : op == OP_GE ? OP_LE : op;
+        }
+    } else return -1;
     if (!column || column->op != OP_COLUMN || column->index >= s->left_width ||
-        column->index >= ds_vec_size((ds_vec_t *)&s->table->columns) || !value)
+        column->index >= stats->width || !value)
         return -1;
-    if (e->op == OP_EQ) {
-        if (!is_bound_value(value)) return -1;
-        n = 1;
-    } else {
-        for (n = 0, item = value; item; item = item->next) n++;
-    }
     c = &stats->columns[column->index];
-    if (c->distinct <= 0) return -1;
-    a = n * (1.0 - c->null_frac) / (c->distinct < 1.0 ? 1.0 : c->distinct);
+    if (op != OP_IN) return db_column_share(s->db, c, op, value);
+    a = 0;
+    for (; value; value = value->next) {
+        b = db_column_share(s->db, c, OP_EQ, value);
+        if (b < 0) return -1;
+        a += b;
+    }
     return a > 1.0 ? 1.0 : a;
 }
 
