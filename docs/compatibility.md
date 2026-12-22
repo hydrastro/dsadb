@@ -301,8 +301,14 @@ read them, and `f(a) AS k` is the record that a query around it reads as
 `(q.k).x` and `(q.k).n` (an array `ARRAY[x, n]` here, so for an array of
 numbers, as the catalog's are). Its calls in one select list name the same
 array and run in step, as in PostgreSQL. The catalog's `int2vector` and
-`oidvector` columns (`indkey`, `indoption`, `proargtypes`, ...) are text
-as PostgreSQL prints them, `2 1`, and expand as the integers they list.
+`oidvector` columns (`indkey`, `indoption`, `indclass`, `indcollation`,
+`tgattr`, `proargtypes`, `stxkeys`) are text as PostgreSQL prints them,
+`2 1`, and expand as the integers they list; `indkey[i]` is the i-th
+from 0 as an integer, NULL past the end, through derived tables and
+views too, as getIndexInfo's `I_INDOPTION[ORDINAL_POSITION - 1] & 1`
+reads it (its ASC_OR_DESC: `A`, as an index here keeps its keys
+ascending whatever ASC or DESC said; NULL for a hash index). A `name`'s
+subscript stays its character from 0 (pg_dump's `typname[0] = '_'`).
 
 ## UPDATE ... FROM and DELETE ... USING
 

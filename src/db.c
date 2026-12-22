@@ -3445,6 +3445,7 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     if (in) {
         out->char_limit = in->char_limit;
         out->fixed_char = in->fixed_char;
+        out->vector_text = in->vector_text;
         out->smallint = in->smallint;
         out->precision = in->precision;
         out->scale = in->scale;

@@ -325,6 +325,10 @@ typedef struct db_column {
      * empty one (a derived table's column; a table's comes from its
      * domain, db_enum_labels). Not owned. */
     const char *labels;
+    /* PostgreSQL's int2vector or oidvector (pg_index.indkey and the like):
+     * TEXT of numbers with spaces between, c[i] its i-th from 0. A derived
+     * table's column takes it from the column it reads. */
+    int vector_text;
 } db_column_t;
 
 /* Enumerated types (CREATE TYPE ... AS ENUM): a label read from a column of
@@ -598,6 +602,8 @@ typedef struct db_info_field {
 /* pg_catalog.c: the relations' kinds, fields and rows, and the functions. */
 db_info_kind_t db_pg_catalog_kind(const char *name);
 int db_pg_catalog_fields(db_info_kind_t kind, const db_info_field_t **fields, size_t *count);
+/* 1 if a catalog's column is an int2vector or oidvector in PostgreSQL. */
+int db_pg_catalog_vector(db_info_kind_t kind, const char *field);
 struct db_table;
 db_status_t db_pg_catalog_rows(db_t *db, struct db_table *view);
 enum {
@@ -1088,6 +1094,7 @@ typedef struct db_expr {
     int from_last;                 /* NTH_VALUE ... FROM LAST. */
     int collation;                 /* OP_COLUMN bound to a column with a collation. */
     const char *labels;            /* OP_COLUMN bound to a column of an enumerated type. */
+    int vector_text;               /* OP_COLUMN bound to an int2vector column (db_column_t). */
     /* OP_LITERAL: a quoted string with no type of its own (PostgreSQL's
      * unknown literal), which a comparison with a number, BOOLEAN,
      * datetime or interval, or an assignment to such a column, reads as
@@ -1098,6 +1105,8 @@ typedef struct db_expr {
     int star_column;
 } db_expr_t;
 #define DB_UNTYPED_LITERAL ((size_t)-2)
+/* OP_ELEMENT_AT's value (an INTEGER) over an int2vector column's text. */
+#define DB_VECTOR_TEXT_AT 22
 /* A quoted string's value as a type t: numbers keep their own exactness. */
 db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset);
 /* PostgreSQL's bytea input: \x and hexadecimal pairs (spaces between them

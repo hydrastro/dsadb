@@ -1116,6 +1116,19 @@ db_info_kind_t db_pg_catalog_kind(const char *name)
     return INFO_NONE;
 }
 
+int db_pg_catalog_vector(db_info_kind_t kind, const char *field)
+{
+    static const struct { db_info_kind_t kind; const char *name; } vectors[] = {
+        {INFO_PG_INDEX, "indkey"}, {INFO_PG_INDEX, "indcollation"}, {INFO_PG_INDEX, "indclass"},
+        {INFO_PG_INDEX, "indoption"}, {INFO_PG_TRIGGER, "tgattr"}, {INFO_PG_PROC, "proargtypes"},
+        {INFO_PG_STATISTIC_EXT, "stxkeys"}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(vectors) / sizeof(*vectors); i++)
+        if (vectors[i].kind == kind && !strcmp(vectors[i].name, field)) return 1;
+    return 0;
+}
+
 int db_pg_catalog_fields(db_info_kind_t kind, const db_info_field_t **fields, size_t *count)
 {
     size_t i;
@@ -1448,7 +1461,7 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
     walk_t w;
     relation_t r;
     db_status_t status;
-    char key[DB_MAX_COLUMNS * 6 + 2];
+    char key[DB_MAX_COLUMNS * 6 + 2], zeros[DB_MAX_COLUMNS * 2 + 2];
     size_t i;
     memset(&w, 0, sizeof(w));
     status = DB_OK;
@@ -1470,7 +1483,12 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         key[0] = '\0';
         for (i = 0; i < r.count; i++) sprintf(key + strlen(key), i ? " %ld" : "%ld", attnum(r.table, r.columns[i]));
         v[15] = text(key);
-        v[16] = v[17] = v[18] = text("0");
+        /* indcollation, indclass and indoption: a 0 for each key column
+         * (no collation or operator class of PostgreSQL's; ascending, as
+         * an index here keeps its keys whatever ASC or DESC said). */
+        zeros[0] = '\0';
+        for (i = 0; i < r.count; i++) strcat(zeros, i ? " 0" : "0");
+        v[16] = v[17] = v[18] = text(zeros);
         status = db_info_append(db, view, v);
     }
     return status;

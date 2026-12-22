@@ -337,6 +337,7 @@ db_status_t db_info_table(db_t *db, db_info_kind_t info, const char *name, db_ta
     for (i = 0; i < n; i++) {
         defs[i].name = (char *)fields[i].name;
         defs[i].type = fields[i].type;
+        defs[i].vector_text = fields[i].type == DB_TEXT && db_pg_catalog_vector(info, fields[i].name);
     }
     status = db_make_table(db, name, defs, n, out);
     if (status == DB_OK) (*out)->info = info;

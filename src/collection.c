@@ -487,6 +487,13 @@ static int integral(int type)
     return type == DB_INTEGER || type == DB_BIGINT || !known(type);
 }
 
+
+/* OP_ELEMENT_AT over an int2vector column's text (plan.c's emit_node). */
+static int vector_text_at(const db_instruction_t *ins)
+{
+    return ins->op == OP_ELEMENT_AT && ins->value.type == DB_INTEGER && ins->value.u.basic.integer == DB_VECTOR_TEXT_AT;
+}
+
 db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
 {
     db_op_t op;
@@ -511,9 +518,10 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         return DB_OK;
     case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
         if (a == DB_TEXT && op == OP_ELEMENT_AT) {
-            /* PostgreSQL's name[i]: its character at i, from 0. */
+            /* PostgreSQL's name[i]: its character at i, from 0; an
+             * int2vector's (pg_index.indkey): its i-th number, from 0. */
             if (!integral(b)) return db_fail(s->db, DB_TYPE, ins->offset, "a position is an integer");
-            *out = DB_TEXT;
+            *out = vector_text_at(ins) ? DB_INTEGER : DB_TEXT;
             return DB_OK;
         }
         if (known(a) && !db_is_collection(a)) goto not_collection;
@@ -1112,6 +1120,33 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     if (ins->op == OP_CARDINALITY) {
         out->type = DB_INTEGER;
         out->u.basic.integer = (long)db_collection_count(&args[0]);
+        return DB_OK;
+    }
+    if (ins->op == OP_ELEMENT_AT && args[0].type == DB_TEXT && vector_text_at(ins)) {
+        /* An int2vector's number at a position from 0; past its end, NULL. */
+        long at, v;
+        const char *t;
+        size_t size, i;
+        int negative, digits;
+        at = integer_of(&args[1], &ok);
+        db_value_clear(out);
+        t = args[0].u.basic.text.data;
+        size = args[0].u.basic.text.size;
+        for (i = 0; ok && at >= 0 && i < size; at--) {
+            while (i < size && t[i] == ' ') i++;
+            if (i == size) break;
+            negative = t[i] == '-';
+            if (negative) i++;
+            for (v = 0, digits = 0; i < size && t[i] >= '0' && t[i] <= '9' && digits < 10; i++, digits++)
+                v = v * 10 + (t[i] - '0');
+            if (!digits || (i < size && t[i] != ' '))
+                return db_fail_state(db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type int2vector");
+            if (!at) {
+                out->type = DB_INTEGER;
+                out->u.basic.integer = negative ? -v : v;
+                break;
+            }
+        }
         return DB_OK;
     }
     if (ins->op == OP_ELEMENT_AT && args[0].type == DB_TEXT) {

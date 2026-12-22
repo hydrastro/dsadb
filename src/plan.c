@@ -84,6 +84,7 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                 expr->collation = column->type == DB_TEXT ? column->collation : 0;
                 expr->labels = column->type != DB_TEXT ? NULL : column->labels ? column->labels :
                                column->domain ? db_enum_labels(s->db, column->domain) : NULL;
+                expr->vector_text = column->type == DB_TEXT && column->vector_text;
                 if (expr->labels && !column->labels) {
                     /* ALTER TYPE replaces the domain: prepare again. */
                     db_table_t **domain;
@@ -1000,6 +1001,12 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     ins.index = expr->op == OP_LITERAL && expr->untyped && expr->value.type == DB_TEXT ? DB_UNTYPED_LITERAL :
                 expr->index;
     ins.offset = expr->offset;
+    if (expr->op == OP_ELEMENT_AT && expr->left && expr->left->op == OP_COLUMN && expr->left->vector_text) {
+        /* An int2vector's i-th number, from 0 (collection.c). */
+        memset(&ins.value, 0, sizeof(ins.value));
+        ins.value.type = DB_INTEGER;
+        ins.value.u.basic.integer = DB_VECTOR_TEXT_AT;
+    }
     if (ds_vec_push(&program->code, &ins) != DS_OK) return db_alloc_error(s->db);
     if (expr->op == OP_COLUMN && expr->collation) {
         /* A column with a collation: its values compare under it (an

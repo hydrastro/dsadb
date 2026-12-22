@@ -81,6 +81,7 @@ db_status_t db_visible_lookup(db_stmt_t *s, db_expr_t *expr)
         expr->index = v->slot;
         expr->value.type = v->column->type;
         expr->collation = v->column->type == DB_TEXT ? v->column->collation : 0;
+        expr->vector_text = v->column->type == DB_TEXT && v->column->vector_text;
     }
     return status;
 }

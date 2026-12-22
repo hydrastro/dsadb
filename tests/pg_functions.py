@@ -11,8 +11,11 @@ jsonb's, not json's); ARRAY_AGG
 trim_scale; pg_typeof's names; format() and its errors; quote_ident,
 quote_literal and quote_nullable; ARRAY[1, '2']. Then
 information_schema._pg_expandarray: its forms, its errors and the
-metadata queries the JDBC driver sends (getPrimaryKeys, getIndexInfo's
-columns and getBestRowIdentifier) over a table's keys and indexes.
+metadata queries the JDBC driver sends (getPrimaryKeys, getIndexInfo
+whole, with its ASC_OR_DESC, and getBestRowIdentifier) over a table's
+keys and indexes; and pg_index's int2vector columns (indkey, indoption)
+subscripted from 0, through a derived table too, while a name's
+subscript stays its character.
 
 Usage: pg_functions.py DSADB_CLI
 """
@@ -112,7 +115,24 @@ ERRORS = [("SELECT format('%s')", "22023"), ("SELECT format('%x', 1)", "22023"),
           ("SELECT format('%0$s', 1)", "22023"), ("SELECT format('%I', NULL)", "22004"),
           ("SELECT format('%*2$s|%s', 'ab', 5)", "22023")]
 EXPAND_SETUP = SETUP + ("CREATE TABLE ea (b INT, a INT, c TEXT, PRIMARY KEY (a, b));\n"
-                        "CREATE INDEX ea_c ON ea (c, b);\n")
+                        "CREATE INDEX ea_c ON ea (c, b);\n"
+                        "CREATE INDEX ea_h ON ea USING HASH (c);\n")
+# pgjdbc's DatabaseMetaData.getIndexInfo, as the driver sends it.
+GET_INDEX_INFO = (
+    "SELECT tmp.TABLE_CAT, tmp.TABLE_SCHEM, tmp.TABLE_NAME, tmp.NON_UNIQUE, tmp.INDEX_QUALIFIER, tmp.INDEX_NAME, "
+    "tmp.TYPE, tmp.ORDINAL_POSITION, trim(both '\"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, tmp.ORDINAL_POSITION, "
+    "false)) AS COLUMN_NAME, CASE tmp.AM_NAME   WHEN 'btree' THEN CASE tmp.I_INDOPTION[tmp.ORDINAL_POSITION - 1] & "
+    "1::smallint     WHEN 1 THEN 'D'     ELSE 'A'   END   ELSE NULL END AS ASC_OR_DESC, tmp.CARDINALITY, tmp.PAGES, "
+    "tmp.FILTER_CONDITION FROM (SELECT NULL AS TABLE_CAT, n.nspname AS TABLE_SCHEM,   ct.relname AS TABLE_NAME, "
+    "NOT i.indisunique AS NON_UNIQUE,   NULL AS INDEX_QUALIFIER, ci.relname AS INDEX_NAME,   CASE i.indisclustered "
+    "    WHEN true THEN 1    ELSE CASE am.amname       WHEN 'hash' THEN 2      ELSE 3    END   END AS TYPE,   "
+    "(information_schema._pg_expandarray(i.indkey)).n AS ORDINAL_POSITION,   ci.reltuples AS CARDINALITY,   "
+    "ci.relpages AS PAGES,   pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS FILTER_CONDITION,   ci.oid AS CI_OID,"
+    "   i.indoption AS I_INDOPTION,   am.amname AS AM_NAME FROM pg_catalog.pg_class ct   JOIN pg_catalog.pg_namespace "
+    "n ON (ct.relnamespace = n.oid)   JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid)   JOIN pg_catalog.pg_class "
+    "ci ON (ci.oid = i.indexrelid)   JOIN pg_catalog.pg_am am ON (ci.relam = am.oid) WHERE true  AND n.nspname = "
+    "E'public' AND ct.relname = E'ea') AS tmp ORDER BY NON_UNIQUE, TYPE, INDEX_NAME, ORDINAL_POSITION")
+INDEX_OF = "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ea_c'"
 JDBC_FROM = ("FROM pg_catalog.pg_class ct   JOIN pg_catalog.pg_attribute a ON (ct.oid = a.attrelid)   "
              "JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid)   ")
 EXPAND_CASES = [
@@ -148,7 +168,24 @@ EXPAND_CASES = [
      "   JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid)   JOIN pg_catalog.pg_class ci ON "
      "(ci.oid = i.indexrelid) WHERE true  AND ct.relname = E'ea') AS tmp ORDER BY NON_UNIQUE, INDEX_NAME, "
      "ORDINAL_POSITION", "index_name\tordinal_position\tcolumn_name",
-     ["pk_ea\t1\ta", "pk_ea\t2\tb", "ea_c\t1\tc", "ea_c\t2\tb"]),
+     ["pk_ea\t1\ta", "pk_ea\t2\tb", "ea_c\t1\tc", "ea_c\t2\tb", "ea_h\t1\tc"]),
+    # getIndexInfo whole: a btree's columns ascending, a hash index's none.
+    (GET_INDEX_INFO, "table_cat\ttable_schem\ttable_name\tnon_unique\tindex_qualifier\tindex_name\ttype\t"
+     "ordinal_position\tcolumn_name\tasc_or_desc\tcardinality\tpages\tfilter_condition",
+     ["NULL\tpublic\tea\tFALSE\tNULL\tpk_ea\t3\t1\ta\tA\t0\t1\tNULL",
+      "NULL\tpublic\tea\tFALSE\tNULL\tpk_ea\t3\t2\tb\tA\t0\t1\tNULL",
+      "NULL\tpublic\tea\tTRUE\tNULL\tea_h\t2\t1\tc\tNULL\t0\t1\tNULL",
+      "NULL\tpublic\tea\tTRUE\tNULL\tea_c\t3\t1\tc\tA\t0\t1\tNULL",
+      "NULL\tpublic\tea\tTRUE\tNULL\tea_c\t3\t2\tb\tA\t0\t1\tNULL"]),
+    # int2vector columns: their text, their numbers from 0, NULL past
+    # the end, arithmetic, a join on one, and through a derived table.
+    ("SELECT i.indkey, i.indoption, i.indkey[0], i.indkey[1], i.indkey[2], i.indoption[1] & 1, i.indkey[0] + 1 "
+     + INDEX_OF, "indkey\tindoption\tindkey\tindkey\tindkey\t?column?\t?column?", ["3 1\t0 0\t3\t1\tNULL\t0\t4"]),
+    ("SELECT a.attname FROM pg_attribute a JOIN pg_index i ON a.attrelid = i.indrelid AND a.attnum = i.indkey[1] "
+     "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ea_c'", "attname", ["b"]),
+    ("SELECT v.k[0], v.k[1] FROM (SELECT i.indkey AS k " + INDEX_OF + ") v", "k\tk", ["3\t1"]),
+    # A name's subscript is still its character (pg_dump's typname[0]).
+    ("SELECT typname[0], typname[0] = '_' FROM pg_type WHERE typname = '_int4'", "typname\t?column?", ["_\tTRUE"]),
     # getBestRowIdentifier.
     ("SELECT a.attname " + JDBC_FROM + "JOIN (SELECT i.indexrelid, i.indrelid, i.indisprimary,              "
      "information_schema._pg_expandarray(i.indkey) AS keys         FROM pg_catalog.pg_index i) i     "
@@ -162,7 +199,7 @@ checks = 0
 for sql, header, rows in EXPAND_CASES:
     run = subprocess.run([CLI], input=EXPAND_SETUP + sql + ";\n", capture_output=True, text=True)
     assert run.returncode == 0, (sql, run.stderr)
-    got = run.stdout.splitlines()[5:]
+    got = run.stdout.splitlines()[6:]
     assert got == [header] + rows, (sql, got, [header] + rows)
     checks += 1
 for sql, state in EXPAND_ERRORS:
