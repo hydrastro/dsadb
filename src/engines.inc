@@ -605,7 +605,6 @@ static int engines_start(server_t *s)
         if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, pool->wake[0], &ev) != 0) pool->alive = 0;
     }
     s->engines = pool;
-    fork_guard(s);
     if (s->options.verbose || !pool->alive)
         fprintf(stderr, "dsadb: %d engine thread%s answer%s reads (from serial %lu)\n", pool->alive,
                 pool->alive == 1 ? "" : "s", pool->alive == 1 ? "s" : "", pool->start_serial);

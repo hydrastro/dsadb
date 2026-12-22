@@ -9309,7 +9309,10 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         !(s->range_text && exact)) return DB_OK;
     /* A scan reads much of a table faster in slot order; a text search's
      * candidates are each judged as a scan would, so fewer is cheaper. */
-    if (k > live / 3 + 16 && !s->range_text && forced != HYBRID_RANGE) return DB_OK;
+    /* A proven vector filter interval avoids interpreting a long IN
+     * list on every row. The candidate budget still takes precedence. */
+    if (k > live / 3 + 16 && !s->range_text && forced != HYBRID_RANGE &&
+        !(exact && s->distance_order && !s->range_in && s->where && s->where->op == OP_IN)) return DB_OK;
     n = k;
     if (!s->range_in && !s->range_text) {
         n = 0;
@@ -10030,6 +10033,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_t *db;
     if (!stmt) return execute_statement(stmt);
     db = stmt->db;
+    if (db->writer && db_paged_undo_check(db) != DB_OK) return db->error.code;
     /* A safe point (evict.c): no row of this statement read yet. */
     if (!db->execute_depth) {
         db->row_fault = DB_OK;

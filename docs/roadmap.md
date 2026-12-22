@@ -241,13 +241,14 @@ privileges and policies and ranks exactly.
   private payloads, a large statement stages its rows
   [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)
   under memory pressure, a DELETE keeps only slots, changed slots keep
-  compact versions and move to pages (S03), a large statement's undo
-  goes to pages, and COPY reads its file a piece at a time: under
+  compact versions and move to pages (S03), and the ordered undo
+  records of large and interleaved transactions move to private pages.
+  COPY reads its file a piece at a time. Under
   64 MiB, a transaction of 2.5 million inserts and 833,000 updates (a
   722 MB store) commits, rolls back, and recovers after a kill before
-  or after its commit. Left: a transaction of many small statements
-  keeps a small record for each, and prepared state and resident
-  sessions are bounded by memory.
+  or after its commit. A transaction alternating 20,000 updates over two
+  tables commits under 2 MiB. Savepoints, WAL frame locations, prepared
+  state and resident sessions still depend on available memory.
 - **Write-optimized tables (W03).** A paged writer's tail is the LSM
   tree's: recent changes in memory, then [durable runs](paged-writer.md#durable-runs)
   (sorted, with slot bitmaps and Bloom filters, merged four of a size at
@@ -295,7 +296,10 @@ privileges and policies and ranks exactly.
   `START_REPLICATION` from inside a commit sends it again.
   `tests/debezium.py` follows a publication through Debezium's
   connector, and `tests/pgoutput.py` streams a commit of 70,000 changes
-  past the cap, resuming inside it and after it. Wider spans would change the LSNs consumers have stored, so
+  past the cap, resuming inside it and after it. The optional
+  `make test-debezium-resume` checks repeated updates, deletes and
+  reinserts past the cap across consumer interruptions. Redelivery is
+  allowed. Wider spans would change the LSNs consumers have stored, so
   this waits for a workload that needs it.
 
 ### Query engine and analytics

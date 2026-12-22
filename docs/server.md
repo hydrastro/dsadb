@@ -190,6 +190,13 @@ prints each one's rate beside the rate without I/O threads:
 
     make bench-io-threads BENCH_ARGS="--threads 0,1,3,auto --clients 1,16,64,256 --seconds 20"
 
+When I/O or engine workers are requested the server installs its
+queue locks around fork before listening. If pthread_atfork fails,
+startup reports the error and stops. A server with both worker counts
+zero does not need these hooks. This protects the server queues only.
+Disable background compaction on a platform where the child cannot
+use the allocator after a threaded fork.
+
 `tests/io_threads.py` runs many connections at once, large results,
 NOTIFY and connections that leave mid-result with two I/O threads that
 take every round's work, and checks that the answers are those of a
@@ -987,13 +994,22 @@ Debezium's PostgreSQL connector (3.7, `plugin.name=pgoutput`) follows a
 dsadb publication: its initial snapshot, the inserts, updates and
 deletes as they stream (with a delete's key, or the whole old rows under
 `REPLICA IDENTITY FULL`), and a restart that resumes from its stored
-offset with what was written meanwhile, once. Give it the server's
+offset with what was written meanwhile. Give it the server's
 database name, `database.dbname=dsadb`, and a publication of its own
 (`publication.autocreate.mode=disabled`). Its snapshot reads the tables
 as of the slot's creation (the slot exports that moment and `SET
-TRANSACTION SNAPSHOT` imports it), so each change comes once: in the
-snapshot or in the stream. `tests/debezium.py` runs it through its embedded
+TRANSACTION SNAPSHOT` imports it). This separates the initial rows
+from later changes. A restart can redeliver a batch whose sink writes
+preceded the offset flush. `tests/debezium.py` runs it through its embedded
 engine (`pip install pydbzengine`, which bundles its jars, and Java).
+
+`make test-debezium-resume` interrupts the connector on each side of a
+sink write, resumes from its actual offset file and checks the full
+mutation history, unpublished table, and final rows against the server.
+It needs Java, JPype, pydbzengine and psycopg. The test numbers each
+revision of the same key. Consumers need an idempotent sink or their
+own durable event identity. The key alone cannot distinguish revisions,
+and positions repeat after change 65,534 in one transaction.
 
 - Its replication commands: `CREATE_REPLICATION_SLOT name [TEMPORARY]
   LOGICAL pgoutput [EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT]`
@@ -1003,8 +1019,8 @@ engine (`pip install pydbzengine`, which bundles its jars, and Java).
   X/Y (proto_version '1'..'4', publication_names '...')`.
 - A slot keeps the serial its consumer has confirmed, which is the flush
   position of its status updates. It is written at most every ten
-  seconds and when the stream ends. A consumer that comes back reads on
-  after it, with nothing twice. A temporary slot lasts as long as its
+  seconds and when the stream ends. A consumer resumes after the
+  confirmed commit. An interior position can replay that commit. A temporary slot lasts as long as its
   connection.
 - `pg_replication_slots` lists the slots. A slot being streamed shows as
   active, with its walsender's pid.

@@ -2986,6 +2986,48 @@ static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph_inde
     return graph < other;
 }
 
+/* A complete interval of INTEGER literals on the filter's ordered
+ * index is the same exact path as BETWEEN. Only the entire positive
+ * WHERE qualifies, so NULL list members cannot make a row pass.
+ * Prove coverage before replacing the list, even with repeated or
+ * shuffled values. Larger spans keep the ordinary list planner. */
+static int vector_integer_interval(db_stmt_t *s)
+{
+    db_expr_t *arg, *low, *high;
+    const db_column_t *column;
+    unsigned char seen[512];
+    unsigned long span, bit, distinct;
+    if (!s->range_in || !s->range_index_decides || s->range_in != s->where ||
+        s->range_in->left->op != OP_COLUMN) return 0;
+    column = (const db_column_t *)ds_vec_at(&s->table->columns, s->range_index->columns[0]);
+    if (column->type != DB_INTEGER) return 0;
+    low = high = NULL;
+    for (arg = s->range_in->left->next; arg; arg = arg->next) {
+        if (arg->op != OP_LITERAL) return 0;
+        if (arg->value.type == DB_NULL) continue;
+        if (arg->value.type != DB_INTEGER) return 0;
+        if (!low || arg->value.u.basic.integer < low->value.u.basic.integer) low = arg;
+        if (!high || arg->value.u.basic.integer > high->value.u.basic.integer) high = arg;
+    }
+    if (!low || low == high) return 0;
+    span = (unsigned long)high->value.u.basic.integer - (unsigned long)low->value.u.basic.integer;
+    if (span >= sizeof(seen) * 8) return 0;
+    memset(seen, 0, sizeof(seen));
+    distinct = 0;
+    for (arg = s->range_in->left->next; arg; arg = arg->next) {
+        if (arg->value.type == DB_NULL) continue;
+        bit = (unsigned long)arg->value.u.basic.integer - (unsigned long)low->value.u.basic.integer;
+        if (!(seen[bit / 8] & (1U << (bit % 8)))) distinct++;
+        seen[bit / 8] |= (unsigned char)(1U << (bit % 8));
+    }
+    if (distinct != span + 1) return 0;
+    s->range_lower = low;
+    s->range_upper = high;
+    s->range_lower_open = s->range_upper_open = 0;
+    s->range_in = NULL;
+    return 1;
+}
+
 /* ORDER BY a vector distance between a column and a fixed vector, with a
  * LIMIT, over a table read whole by a statement that reads one table: an
  * HNSW index on the column by the same distance proposes the rows the
@@ -3040,7 +3082,7 @@ static int plan_vector_index(db_stmt_t *s)
         if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1 ||
             ix->columns[0] != column->index ||
             (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
-        if (!vector_graph_cheaper(s, ix, filter)) return 0;
+        if (vector_integer_interval(s) || !vector_graph_cheaper(s, ix, filter)) return 0;
         /* The graph proposes the rows; the filter's index is not read. */
         s->index_probe = NULL;
         s->index_keys = NULL;

@@ -16,24 +16,31 @@ typedef struct paged_block {
 } paged_block_t;
 
 typedef struct paged_undo {
-    db_table_t *table;
     db_kind_t kind;
     unsigned long last_id, logged, slots, crc;
     size_t holes, bytes, ranges, estimate, count, records;
     size_t rows;                     /* the rows its statements changed (count, or more once merged) */
     int had_tail;
-    paged_slot_t *changes;
-    /* changes on the undo file's pages from spill_page on instead
-     * (spilled: changes is NULL). */
-    unsigned long spill_page;
-    int spilled;
-    ds_vec_t blocks;
     db_live_index_stats_t live;
+    size_t table_no, block_count, previous;
+    /* Only the prefix above this line goes to the private stack. */
+    db_table_t *table;
+    paged_slot_t *changes;
+    size_t capacity;
+    ds_vec_t blocks;
 } paged_undo_t;
 
+/* Commit cannot read a scratch file after publishing the WAL. Keep
+ * totals for the archived prefix per table, reversing them on undo. */
+typedef struct undo_table {
+    db_table_t *table;
+    unsigned long inserted, updated, deleted, changed;
+} undo_table_t;
+
 #define UNDO_PAGE 4096
+#define UNDO_PAYLOAD (UNDO_PAGE - 4)
+#define UNDO_HEADER offsetof(paged_undo_t, table)
 #define UNDO_PER_PAGE (UNDO_PAGE / sizeof(paged_slot_t))
-#define UNDO_SPILL_MIN 65536UL     /* Before-images this many bytes may go to pages. */
 
 /* Private data has no crash recovery obligations. Its file is unlinked
  * before writing any user bytes. Append only after the current valid
@@ -461,6 +468,7 @@ db_status_t db_paged_enable(db_t *db)
     ds_vec_init(&w->seals, sizeof(paged_seal_t), &db->context);
     w->keys = db_store_keys(db);
     ds_vec_init(&w->undo, sizeof(paged_undo_t), &db->context);
+    ds_vec_init(&w->undo_tables, sizeof(undo_table_t), &db->context);
     w->view.ops = &staged_ops;
     w->view.page_size = DB_PAGE_BYTES;
     w->view.impl = w;
@@ -470,15 +478,21 @@ db_status_t db_paged_enable(db_t *db)
     return DB_OK;
 }
 
+static void free_metadata(db_t *db, paged_undo_t *old);
+
 void db_paged_close(db_t *db)
 {
+    size_t i;
     if (!db->writer) return;
     discard_spill(db->writer);
     if (db->writer->undo_open) ds_page_store_close(&db->writer->undo_store);
     db_keyring_free(db, db->writer->undo_keys);
     ds_vec_destroy(&db->writer->checks);
     ds_vec_destroy(&db->writer->seals);
+    for (i = 0; i < ds_vec_size(&db->writer->undo); i++)
+        free_metadata(db, (paged_undo_t *)ds_vec_at(&db->writer->undo, i));
     ds_vec_destroy(&db->writer->undo);
+    ds_vec_destroy(&db->writer->undo_tables);
     ds_vec_destroy(&db->writer->bytes);
     db_free(db, db->writer);
     db->writer = NULL;
@@ -592,7 +606,7 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
     if (old->kind == ST_INSERT) return DB_OK;
     old->changes = (paged_slot_t *)db_calloc(db, old->count, sizeof(*slot));
     if (!old->changes) return db_alloc_error(db);
-    db->writer->undo_memory += old->count * sizeof(*slot);
+    old->capacity = old->count;
     for (i = 0; i < old->count; i++) {
         edit = (db_edit_t *)ds_vec_at(items, i);
         slot = old->changes + i;
@@ -618,74 +632,198 @@ static db_status_t save_metadata(db_t *db, paged_undo_t *old, ds_vec_t *items)
                        (disk_range_t *)ds_vec_at(&d->ranges, part);
         b->present = range != NULL;
         if (range) b->range = *range;
+        else memset(&b->range, 0, sizeof(b->range));
     }
     return DB_OK;
 }
 
 static void free_metadata(db_t *db, paged_undo_t *old)
 {
-    if (old->changes && db->writer) db->writer->undo_memory -= old->count * sizeof(paged_slot_t);
     db_free(db, old->changes);
     old->changes = NULL;
     ds_vec_destroy(&old->blocks);
 }
 
-/* A large record's before-images onto the undo file's pages, once the
- * undo in memory would pass a sixteenth of the memory budget. Failing,
- * they stay in memory. */
-static void undo_spill(db_t *db, paged_undo_t *old)
-{
-    db_paged_writer_t *w;
+/* The archive is a stack of [slots, blocks, header] records. The
+ * header's previous offset can point inside a page. A new batch always
+ * starts on a fresh page so a failed append cannot damage that prefix.
+ * Check each page on read, including for stores without encryption. */
+typedef struct undo_io {
     unsigned char page[UNDO_PAGE];
-    size_t bytes, p, pages, n;
-    db_status_t saved;
-    w = db->writer;
-    bytes = old->count * sizeof(paged_slot_t);
-    if (!old->changes || bytes < UNDO_SPILL_MIN || w->undo_memory + bytes <= db->config.memory_limit / 16) return;
-    saved = db->allocation_error;
-    if (!w->undo_open) {
-        if (db_private_store(db, UNDO_PAGE, DB_MEMBER_UNDO, &w->undo_store, &w->undo_keys) != DB_OK) {
-            db_clear_error(db);
-            db->allocation_error = saved;
-            return;
-        }
-        w->undo_open = 1;
-    }
-    pages = (old->count + UNDO_PER_PAGE - 1) / UNDO_PER_PAGE;
-    for (p = 0; p < pages; p++) {
-        n = old->count - p * UNDO_PER_PAGE;
-        if (n > UNDO_PER_PAGE) n = UNDO_PER_PAGE;
-        memset(page, 0, sizeof(page));
-        memcpy(page, old->changes + p * UNDO_PER_PAGE, n * sizeof(paged_slot_t));
-        if (ds_page_store_write(&w->undo_store, w->undo_pages + p, page) != DS_OK) {
-            db->allocation_error = saved;
-            return;
-        }
-    }
-    old->spill_page = w->undo_pages;
-    old->spilled = 1;
-    w->undo_pages += pages;
-    if (w->undo_pages > w->undo_peak_pages) w->undo_peak_pages = w->undo_pages;
-    w->undo_memory -= bytes;
-    db_free(db, old->changes);
-    old->changes = NULL;
+    size_t number, used;
+} undo_io_t;
+
+static size_t undo_size(const paged_undo_t *old)
+{
+    return sizeof(*old) + old->capacity * sizeof(paged_slot_t) +
+           ds_vec_capacity(&old->blocks) * sizeof(paged_block_t);
 }
 
-/* The before-images of a spilled record's page p into out. */
-static db_status_t undo_read(db_t *db, const paged_undo_t *old, size_t p, paged_slot_t *out)
+static db_status_t undo_flush(db_t *db, undo_io_t *io)
 {
-    unsigned char page[UNDO_PAGE];
-    size_t n;
     ds_status_t rc;
-    rc = ds_page_store_read(&db->writer->undo_store, old->spill_page + p, page);
+    memset(io->page + io->used, 0, UNDO_PAYLOAD - io->used);
+    put32(io->page + UNDO_PAYLOAD, db_crc32(0, io->page, UNDO_PAYLOAD));
+    rc = ds_page_store_write(&db->writer->undo_store, (unsigned long)io->number, io->page);
     if (rc != DS_OK) return db_store_error(db, rc);
-    n = old->count - p * UNDO_PER_PAGE;
-    if (n > UNDO_PER_PAGE) n = UNDO_PER_PAGE;
-    memcpy(out, page, n * sizeof(paged_slot_t));
+    io->number++;
+    io->used = 0;
     return DB_OK;
 }
 
-static void restore_metadata(db_t *db, paged_undo_t *old)
+static db_status_t undo_put(db_t *db, undo_io_t *io, const void *data, size_t bytes)
+{
+    size_t n;
+    db_status_t status;
+    const unsigned char *p;
+    p = (const unsigned char *)data;
+    while (bytes) {
+        if (io->number >= U32_MAX_VALUE || io->number >= DB_NONE / UNDO_PAYLOAD)
+            return db_fail(db, DB_LIMIT, 0, "private undo file too large");
+        n = UNDO_PAYLOAD - io->used;
+        if (bytes < n) n = bytes;
+        memcpy(io->page + io->used, p, n);
+        p += n;
+        bytes -= n;
+        io->used += n;
+        if (io->used == UNDO_PAYLOAD) {
+            status = undo_flush(db, io);
+            if (status != DB_OK) return status;
+        }
+    }
+    return DB_OK;
+}
+
+static db_status_t undo_get(db_t *db, undo_io_t *io, size_t offset, void *data, size_t bytes)
+{
+    ds_status_t rc;
+    size_t page, at, n;
+    unsigned char *p;
+    p = (unsigned char *)data;
+    while (bytes) {
+        page = offset / UNDO_PAYLOAD;
+        at = offset % UNDO_PAYLOAD;
+        if (page != io->number) {
+            rc = ds_page_store_read(&db->writer->undo_store, (unsigned long)page, io->page);
+            if (rc != DS_OK) return db_store_error(db, rc);
+            if (get32(io->page + UNDO_PAYLOAD) != db_crc32(0, io->page, UNDO_PAYLOAD))
+                return db_fail(db, DB_CORRUPT, 0, "damaged private undo page");
+            io->number = page;
+        }
+        n = UNDO_PAYLOAD - at;
+        if (bytes < n) n = bytes;
+        memcpy(p, io->page + at, n);
+        p += n;
+        offset += n;
+        bytes -= n;
+    }
+    return DB_OK;
+}
+
+static void undo_account(db_paged_writer_t *w, const paged_undo_t *old, int reverse)
+{
+    undo_table_t *t;
+    unsigned long rows;
+    t = (undo_table_t *)ds_vec_at(&w->undo_tables, old->table_no);
+    rows = (unsigned long)old->rows;
+    if (reverse) rows = 0UL - rows;
+    if (old->kind == ST_INSERT) t->inserted += rows;
+    else if (old->kind == ST_UPDATE) t->updated += rows;
+    else t->deleted += rows;
+    if (reverse) t->changed -= old->count;
+    else t->changed += old->count;
+}
+
+/* Archive the whole resident suffix, including one-row statements that
+ * cannot coalesce. Keep it intact until every write has succeeded. */
+static db_status_t undo_archive(db_t *db)
+{
+    db_paged_writer_t *w;
+    paged_undo_t *old;
+    undo_io_t io;
+    undo_table_t *t;
+    size_t i, k, end;
+    db_status_t status;
+    w = db->writer;
+    if (!w->undo_open) {
+        status = db_private_store(db, UNDO_PAGE, DB_MEMBER_UNDO, &w->undo_store, &w->undo_keys);
+        if (status != DB_OK) return status;
+        w->undo_open = 1;
+    }
+    io.number = w->undo_pages;
+    io.used = 0;
+    end = w->undo_end;
+    for (i = 0; i < ds_vec_size(&w->undo); i++) {
+        old = (paged_undo_t *)ds_vec_at(&w->undo, i);
+        for (k = 0; k < ds_vec_size(&w->undo_tables); k++) {
+            t = (undo_table_t *)ds_vec_at(&w->undo_tables, k);
+            if (t->table == old->table) break;
+        }
+        if (k == ds_vec_size(&w->undo_tables)) {
+            t = (undo_table_t *)ds_vec_emplace(&w->undo_tables);
+            if (!t) return db_alloc_error(db);
+            memset(t, 0, sizeof(*t));
+            t->table = old->table;
+        }
+        old->table_no = k;
+        old->previous = end;
+        old->block_count = ds_vec_size(&old->blocks);
+        if (old->changes) {
+            status = undo_put(db, &io, old->changes, old->count * sizeof(paged_slot_t));
+            if (status != DB_OK) return status;
+        }
+        status = undo_put(db, &io, ds_vec_data(&old->blocks), old->block_count * sizeof(paged_block_t));
+        if (status == DB_OK) status = undo_put(db, &io, old, UNDO_HEADER);
+        if (status != DB_OK) return status;
+        end = io.number * UNDO_PAYLOAD + io.used;
+    }
+    if (io.used) {
+        status = undo_flush(db, &io);
+        if (status != DB_OK) return status;
+    }
+    w->undo_end = end;
+    w->undo_pages = (unsigned long)io.number;
+    if (w->undo_pages > w->undo_peak_pages) w->undo_peak_pages = w->undo_pages;
+    for (i = 0; i < ds_vec_size(&w->undo); i++) {
+        old = (paged_undo_t *)ds_vec_at(&w->undo, i);
+        undo_account(w, old, 0);
+        free_metadata(db, old);
+    }
+    w->undo_memory = 0;
+    ds_vec_clear(&w->undo);
+    return DB_OK;
+}
+
+static db_status_t undo_header(db_t *db, undo_io_t *io, paged_undo_t *old, size_t *slots, size_t *blocks)
+{
+    db_paged_writer_t *w;
+    size_t at;
+    db_status_t status;
+    w = db->writer;
+    if (w->undo_end < UNDO_HEADER) goto invalid;
+    at = w->undo_end - UNDO_HEADER;
+    memset(old, 0, sizeof(*old));
+    status = undo_get(db, io, at, old, UNDO_HEADER);
+    if (status != DB_OK) return status;
+    if (old->table_no >= ds_vec_size(&w->undo_tables) || !old->count || !old->records ||
+        old->records > w->records || old->block_count > at / sizeof(paged_block_t)) goto invalid;
+    old->table = ((undo_table_t *)ds_vec_at(&w->undo_tables, old->table_no))->table;
+    at -= old->block_count * sizeof(paged_block_t);
+    *blocks = at;
+    if (old->kind != ST_INSERT) {
+        if (old->count > at / sizeof(paged_slot_t)) goto invalid;
+        at -= old->count * sizeof(paged_slot_t);
+    }
+    if (old->previous > at || at - old->previous >= UNDO_PAYLOAD) goto invalid;
+    *slots = at;
+    return DB_OK;
+invalid:
+    return db_fail(db, DB_CORRUPT, 0, "invalid private undo record");
+}
+
+
+static db_status_t restore_metadata(db_t *db, paged_undo_t *old, undo_io_t *io,
+                                    size_t slot_offset, size_t block_offset)
 {
     db_disk_table_t *d;
     live_overlay_t *tail;
@@ -694,7 +832,7 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
     unsigned long pos;
     size_t i, j, n, run;
     paged_slot_t *slot, *slots, buffer[UNDO_PER_PAGE];
-    paged_block_t *b;
+    paged_block_t *b, block;
     int pass, imaged;
     d = old->table->disk;
     tail = d->tail;
@@ -706,19 +844,16 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
      * refuses every later use (db_tail_fail). The versions first, then
      * the keys they owned; a spilled record a page of before-images at
      * a time, level 0 moving to pages as it grows. */
-    imaged = old->changes || old->spilled;
-    run = old->spilled ? UNDO_PER_PAGE : old->count;
+    imaged = old->kind != ST_INSERT;
+    run = io && imaged ? UNDO_PER_PAGE : old->count;
     for (pass = 0; pass < 2 && tail; pass++) {
         if (pass == 1 && (!imaged || old->table->primary == DB_NONE)) break;
         for (i = 0; i < old->count; i += run) {
             n = old->count - i < run ? old->count - i : run;
             slots = old->changes ? old->changes + i : NULL;
-            if (old->spilled) {
-                status = undo_read(db, old, i / UNDO_PER_PAGE, buffer);
-                if (status != DB_OK) {
-                    db_tail_fail(tail->rows, status);
-                    break;
-                }
+            if (io && imaged) {
+                status = undo_get(db, io, slot_offset + i * sizeof(*slots), buffer, n * sizeof(*slots));
+                if (status != DB_OK) return status;
                 slots = buffer;
             }
             for (j = 0; j < n; j++) {
@@ -727,7 +862,7 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
                 if (pass == 1) {
                     if (!slot->present || slot->version.page == (live_u32_t)U32_MAX_VALUE) continue;
                     status = db_tail_own(tail->rows, slot->version.key, slot->pos);
-                    if (status != DB_OK) db_tail_fail(tail->rows, status);
+                    if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
                     continue;
                 }
                 status = db_tail_find(tail->rows, pos, &x);
@@ -740,14 +875,19 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
                         status = slot && slot->present ? db_tail_set(tail->rows, pos, &slot->version, &x) :
                                                          db_tail_remove(tail->rows, pos, &x);
                 }
-                if (status != DB_OK) db_tail_fail(tail->rows, status);
+                if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
             }
             status = db_tail_settle(tail->rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS]);
-            if (status != DB_OK) db_tail_fail(tail->rows, status);
+            if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
         }
     }
-    for (i = 0; i < ds_vec_size(&old->blocks); i++) {
-        b = (paged_block_t *)ds_vec_at(&old->blocks, i);
+    n = io ? old->block_count : ds_vec_size(&old->blocks);
+    for (i = 0; i < n; i++) {
+        if (io) {
+            status = undo_get(db, io, block_offset + i * sizeof(block), &block, sizeof(block));
+            if (status != DB_OK) return status;
+            b = &block;
+        } else b = (paged_block_t *)ds_vec_at(&old->blocks, i);
         if (!b->base) *(disk_range_t *)ds_vec_at(&d->ranges, b->part) = b->range;
         else if (tail && b->present) (void)ds_rh_map_put(&tail->blocks, &b->part, &b->range);
         else if (tail) (void)ds_rh_map_remove(&tail->blocks, &b->part, NULL);
@@ -758,6 +898,7 @@ static void restore_metadata(db_t *db, paged_undo_t *old)
     old->table->last_id = old->last_id;
     old->table->holes = old->holes;
     old->table->write_serial++;
+    return DB_OK;
 }
 
 size_t db_paged_pending(const db_t *db)
@@ -765,29 +906,64 @@ size_t db_paged_pending(const db_t *db)
     return db->writer->records;
 }
 
-void db_paged_undo(db_t *db, size_t count)
+/* A failed read during rollback means the connection's view is no
+ * longer trustworthy. Fail even previously prepared statements until
+ * close. No private bytes may become a committed segment. */
+db_status_t db_paged_undo_check(db_t *db)
 {
+    if (db->writer->undo_error == DB_OK) return DB_OK;
+    return db_fail(db, db->writer->undo_error, 0, "private undo failed, reopen the database");
+}
+
+db_status_t db_paged_undo(db_t *db, size_t count)
+{
+    db_paged_writer_t *w;
     paged_undo_t old;
-    while (db_paged_pending(db) > count) {
-        ds_vec_pop(&db->writer->undo, &old);
-        db->writer->records -= old.records;
-        restore_metadata(db, &old);
-        if (old.spilled) db->writer->undo_pages = old.spill_page;
+    db_status_t status;
+    undo_io_t io;
+    size_t slots, blocks;
+    w = db->writer;
+    if (w->undo_error != DB_OK) return db_paged_undo_check(db);
+    io.number = DB_NONE;
+    slots = blocks = 0;
+    while (w->records > count) {
+        if (ds_vec_size(&w->undo)) {
+            ds_vec_pop(&w->undo, &old);
+            w->undo_memory -= undo_size(&old);
+            status = restore_metadata(db, &old, NULL, 0, 0);
+            free_metadata(db, &old);
+        } else {
+            status = undo_header(db, &io, &old, &slots, &blocks);
+            if (status == DB_OK) status = restore_metadata(db, &old, &io, slots, blocks);
+            if (status == DB_OK) {
+                undo_account(w, &old, 1);
+                w->undo_end = old.previous;
+                w->undo_pages = old.previous ? 1 + (old.previous - 1) / UNDO_PAYLOAD : 0;
+                if (!w->undo_end) ds_vec_clear(&w->undo_tables);
+            }
+        }
+        if (status != DB_OK) {
+            w->undo_error = status;
+            return db_paged_undo_check(db);
+        }
+        w->records -= old.records;
         db->logged_changes = old.logged;
         db_live_index_restore(db, &old.live);
         pending_rewind(db, old.bytes, old.crc);
-        free_metadata(db, &old);
     }
+    return DB_OK;
 }
 
 db_status_t db_paged_commit(db_t *db)
 {
     db_paged_writer_t *w;
     paged_undo_t *entry;
+    undo_table_t *t;
     db_status_t status;
     size_t i, n;
     unsigned long changed;
     w = db->writer;
+    if (w->undo_error != DB_OK) return db_paged_undo_check(db);
     n = db_paged_pending(db);
     if (!n) return DB_OK;
     status = db_live_append(db, NULL, 0); /* Stream the private segment in bounded blocks. */
@@ -797,6 +973,17 @@ db_status_t db_paged_commit(db_t *db)
     w->stats.records += n;
     db_live_index_segment(db);
     changed = 0;
+    for (i = 0; i < ds_vec_size(&w->undo_tables); i++) {
+        t = (undo_table_t *)ds_vec_at(&w->undo_tables, i);
+        changed += t->changed;
+        w->stats.inserts += t->inserted;
+        w->stats.updates += t->updated;
+        w->stats.deletes += t->deleted;
+        t->table->stat_inserted += t->inserted;
+        t->table->stat_updated += t->updated;
+        t->table->stat_deleted += t->deleted;
+    }
+    ds_vec_clear(&w->undo_tables);
     for (i = 0; i < ds_vec_size(&w->undo); i++) {
         entry = (paged_undo_t *)ds_vec_at(&w->undo, i);
         changed += entry->count;
@@ -814,6 +1001,7 @@ db_status_t db_paged_commit(db_t *db)
     }
     ds_vec_clear(&w->undo);
     w->records = 0;
+    w->undo_memory = w->undo_end = 0;
     w->undo_pages = 0;
     pending_rewind(db, 0, 0);
     /* The tails' changes into a durable run once they pass paged_run_rows
@@ -869,14 +1057,14 @@ static int compare_blocks(const void *a, const void *b)
 /* Two updates or deletes of one table as one record: each slot and block
  * keeps the earlier record's before-image, which is the state before
  * both, and the earlier record's counters and positions stand. 0 if it
- * cannot (spilled before-images, or no memory: they stay two). */
+ * cannot allocate the combined record, leaving them separate. */
 static int merge_undo(db_t *db, paged_undo_t *prior, paged_undo_t *last)
 {
     paged_slot_t *slots;
     paged_block_t *a, *b;
     ds_vec_t blocks;
     size_t i, j, n, na, nb;
-    if (prior->spilled || last->spilled || !prior->changes || !last->changes) return 0;
+    if (!prior->changes || !last->changes) return 0;
     slots = (paged_slot_t *)db_calloc(db, prior->count + last->count, sizeof(*slots));
     if (!slots) return 0;
     for (i = j = n = 0; i < prior->count || j < last->count; n++) {
@@ -906,8 +1094,7 @@ static int merge_undo(db_t *db, paged_undo_t *prior, paged_undo_t *last)
             j++;
         }
     }
-    db->writer->undo_memory -= prior->count * sizeof(*slots);
-    db->writer->undo_memory += n * sizeof(*slots);
+    prior->capacity = prior->count + last->count;
     db_free(db, prior->changes);
     prior->changes = slots;
     prior->count = n;
@@ -926,7 +1113,7 @@ static void coalesce_undo(db_t *db, size_t floor)
     db_paged_writer_t *w;
     db_savepoint_t *mark;
     paged_undo_t *prior, *last;
-    size_t n, k, boundary;
+    size_t n, k, boundary, bytes;
     w = db->writer;
     for (n = ds_vec_size(&w->undo); n >= 2; n--) {
         prior = (paged_undo_t *)ds_vec_at(&w->undo, n-2);
@@ -939,11 +1126,12 @@ static void coalesce_undo(db_t *db, size_t floor)
             if (mark->change_count == boundary) return;
         }
         if (prior->kind != last->kind || prior->table != last->table) return;
+        bytes = undo_size(prior) + undo_size(last);
         if (last->kind == ST_INSERT) prior->count += last->count;
         else if (last->kind == ST_UPDATE && last->count == 1 && prior->count == 1 && last->changes &&
                  prior->changes && last->changes->pos == prior->changes->pos) {}
         else if (prior->count > 4 * last->count + 64 || !merge_undo(db, prior, last)) return;
-        else undo_spill(db, prior);
+        w->undo_memory = w->undo_memory - bytes + undo_size(prior);
         prior->rows += last->rows;
         prior->records += last->records;
         free_metadata(db, last);
@@ -1019,10 +1207,21 @@ static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, 
     if (status == DB_OK && staged_count(w) > U32_MAX_VALUE)
         status = db_fail(db, DB_LIMIT, 0, "transaction exceeds page address space");
     if (status == DB_OK) status = save_metadata(db, &old, items);
-    if (status == DB_OK) undo_spill(db, &old);
     if (status == DB_OK && ds_vec_push(&w->undo, &old) != DS_OK) status = db_alloc_error(db);
+    if (status == DB_OK) {
+        w->undo_memory += undo_size(&old);
+        /* Allow for vector growth and a merge allocating its replacement
+         * before the previous two records can be freed. */
+        if ((db->transaction || !complete) && w->undo_memory > db->config.memory_limit / 32) {
+            status = undo_archive(db);
+            if (status != DB_OK) {
+                ds_vec_pop(&w->undo, NULL);
+                w->undo_memory -= undo_size(&old);
+                if (!w->undo_end) ds_vec_clear(&w->undo_tables);
+            }
+        }
+    }
     if (status != DB_OK) {
-        if (old.spilled) w->undo_pages = old.spill_page;
         pending_rewind(db, old.bytes, old.crc);
         free_metadata(db, &old);
         return status;

@@ -172,4 +172,7 @@ native graph search replaces the recursive query, and the vector
 decision for a filter whose share the statistics cannot give, such
 as a function or a range bound by an unknown parameter. For literal
 comparisons, IN lists and BETWEEN, vector planning uses the same
-frequencies and histogram bounds as `EXPLAIN (COSTS)`.
+frequencies and histogram bounds as `EXPLAIN (COSTS)`. A single indexed
+INTEGER list proven to cover one interval of 2 to 4,096 values uses
+the same exact vector ranking as the equivalent range. On a wide
+interval this can trade latency for recall.

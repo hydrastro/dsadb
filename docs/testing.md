@@ -16,6 +16,42 @@ where they are installed; the tests that need them say so and skip.
 | `make test-profile` | Builds the smallest [build profile](build-profiles.md) (`OMIT` with every item) into `build/profile-min` and runs `tests/build_profile.sh`: the core engine answers and every left-out feature fails with SQLSTATE `0A000`. |
 | `nix flake check` | Builds the package in the Nix sandbox, whose check phase runs `make test test-differential`. |
 
+## Release report
+
+Run this in a clean checkout after `make deps`, as a non-root account
+on a disposable runner. For an offline archive with the dependency
+already present, use `make -C deps/dsa`. Use a new output directory on
+each run.
+
+```sh
+python3 scripts/release_check.py --jobs 4 --output build/release-report \
+  --jdbc /path/to/postgresql-42.7.13.jar --jdbc /path/to/postgresql-42.7.15.jar
+```
+
+The runner asks Make to expand the standard Python recipes. Each
+script gets its own exit code and log, so a failed server test cannot
+hide a later failure. The runner also checks their prerequisite suites,
+the core and hybrid targets, a full → minimal → full build in one
+directory, worker startup after a simulated fork guard failure, each
+supplied JDBC driver, real Debezium recovery and the Nix flake.
+`report.json` includes the checks, explicit skip messages, build flags,
+and binary and JDBC jar digests. Any failure, missing JDBC or Nix
+check, or reported skip leaves the result incomplete and returns a
+nonzero exit code. This separate report preserves the default behavior
+of optional checks in `make test-differential`.
+
+For full coverage supply Java, JPype, pydbzengine, psycopg, PostgreSQL
+server and client tools, OpenSSL, Arrow and Polars, the Cassandra Python
+driver and cqlsh. Use a host with loopback, Unix sockets and access to
+the test processes' own file descriptors. Some fixtures use temporary
+servers with trust authentication. A check which has no explicit skip
+message can require additional verification. The report does not
+certify third-party frameworks or the full roadmap.
+
+For targeted runs use `make test-paged-undo`, `make test-fork-guard`,
+`make test-debezium-resume` and `make test-jdbc JDBC_JAR=/path/to/driver.jar`.
+The first two use the linker's --wrap option as the storage failure tests do.
+
 ## Core release gate
 
 `make test-release-core` runs the capability report, standalone C and

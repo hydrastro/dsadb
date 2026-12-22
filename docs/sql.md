@@ -3342,7 +3342,12 @@ common-value frequencies and histogram bounds. An equality on an
 unbound parameter uses the average frequency. A filter keeping very
 few rows can then favor exact ranking even on a skewed column. A
 wide IN list can favor the graph. A range already using an ordered
-index keeps that path and ranks the matches exactly. Use
+index ranks the matches exactly. The same applies to a single positive
+IN filter on an ordered INTEGER column when its literals cover a
+complete interval of 2 to 4,096 values. The planner checks for holes,
+ignores duplicates and NULL members, and keeps the normal list path
+for parameters and non-integer expressions. The exact ranking can be
+slower than graph search on broad intervals. Use
 `SET vector_index_scans = off` when every query needs exact results.
 It ranks every row, too, when rows the
 graph does not hold could come first: NULL vectors under `NULLS FIRST`

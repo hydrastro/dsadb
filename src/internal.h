@@ -4636,7 +4636,8 @@ void db_paged_close(db_t *db);
 db_status_t db_paged_validate(db_stmt_t *s);
 db_status_t db_paged_commit(db_t *db);
 size_t db_paged_pending(const db_t *db);
-void db_paged_undo(db_t *db, size_t count);
+db_status_t db_paged_undo(db_t *db, size_t count);
+db_status_t db_paged_undo_check(db_t *db);
 db_status_t db_paged_check_uniques(db_stmt_t *s, ds_vec_t *items);
 db_status_t db_paged_insert(db_stmt_t *s, ds_vec_t *pending);
 /* One batch of a larger INSERT: staged, the statement not finished. */

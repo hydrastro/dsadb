@@ -132,10 +132,25 @@ $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -o $@ $(PROGRAM_SOURCES) $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
 
+$(BUILD_DIR)/test-fork-guard: tests/fork_guard.c $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) \
+  $(BUILD_DIR)/libdsadb.a include/db.h $(BUILD_DIR)/link.flags $(BUILD_DIR)/tls.flags
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -Wl,--wrap=pthread_atfork -o $@ tests/fork_guard.c $(PROGRAM_SOURCES) \
+	  $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
+
+.PHONY: test-fork-guard
+test-fork-guard: $(BUILD_DIR)/test-fork-guard
+	$(PYTHON) tests/fork_guard.py $(abspath $(BUILD_DIR)/test-fork-guard)
+
 $(BUILD_DIR)/test-dump-file: tests/dump_file.c src/dump_file.c src/dump_file.h $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
 	  -Wl,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat \
 	  -o $@ tests/dump_file.c src/dump_file.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-debezium-resume
+# An explicit integration test. Missing Java or connector dependencies fail it.
+test-debezium-resume: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B tests/debezium_resume.py $(abspath $(BUILD_DIR)/dsadb)
 
 .PHONY: test-jdbc
 # Run once per driver jar. This explicit target requires Java and JPype.
@@ -843,8 +858,18 @@ test-live-index: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 bench-live-index: $(BUILD_DIR)/dsadb
 	$(PYTHON) bench/live_index.py --binary $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+$(BUILD_DIR)/test-paged-undo-io: tests/paged_undo_io.c $(BUILD_DIR)/libdsadb.a include/db.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -Wl,--wrap=ds_page_store_write,--wrap=ds_page_store_read \
+	  -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-paged-undo
+test-paged-undo: $(PYTHON_MODULE) $(BUILD_DIR)/test-paged-undo-io
+	$(PYTHON) tests/paged_undo.py $(abspath $(PYTHON_MODULE))
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; $(BUILD_DIR)/test-paged-undo-io "$$dir/db"
+
 .PHONY: test-paged-writer bench-paged-writer
-test-paged-writer: $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
+test-paged-writer: test-paged-undo $(BUILD_DIR)/dsadb $(PYTHON_MODULE)
 	$(PYTHON) tests/paged_writer.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_bigint.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_batches.py $(abspath $(PYTHON_MODULE))

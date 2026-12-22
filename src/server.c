@@ -7186,8 +7186,6 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
 
-static void fork_guard(server_t *s);
-
 #include "engines.inc"
 
 /* ---- forks ------------------------------------------------------------------
@@ -7217,11 +7215,21 @@ static void fork_release(void)
     if (forking->engines) pthread_mutex_unlock(&forking->engines->lock);
 }
 
-static void fork_guard(server_t *s)
+/* Install the process-wide hooks before opening listeners or starting
+ * workers. The server pointer belongs to the event loop's stack only
+ * while its queues are live. */
+static int fork_guard(void)
 {
     static int registered;
-    forking = s;
-    if (!registered && pthread_atfork(fork_hold, fork_release, fork_release) == 0) registered = 1;
+    int status;
+    if (registered) return 1;
+    status = pthread_atfork(fork_hold, fork_release, fork_release);
+    if (status != 0) {
+        fprintf(stderr, "dsadb: cannot start worker threads: pthread_atfork: %s\n", strerror(status));
+        return 0;
+    }
+    registered = 1;
+    return 1;
 }
 
 static int handle_messages(server_t *s, client_t *c, int *budget)
@@ -7888,7 +7896,6 @@ static void io_start(server_t *s)
         s->io_count++;
     }
     (void)pthread_sigmask(SIG_SETMASK, &before, NULL);
-    fork_guard(s);
     s->io_min = s->options.io_min_ready > 0 ? s->options.io_min_ready : 2 * (s->io_count + 1);
     if (s->io_count < want)
         fprintf(stderr, "dsadb: %d I/O threads of %ld started\n", s->io_count, want);
@@ -7965,6 +7972,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     server.visit_tail = &server.visit;
     server.db = db;
     server.options = *options;
+    if ((options->io_threads || options->engine_threads) && !fork_guard()) return 1;
     if (server.options.max_connections <= 0) server.options.max_connections = 1000;
     if (server.options.tls_cert || server.options.tls_key) {
 #ifdef DSADB_TLS
@@ -8192,8 +8200,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
     }
 #endif
+    if (options->io_threads || options->engine_threads) forking = &server;
     io_start(&server);
     if (!engines_start(&server)) {
+        forking = NULL;
         io_end(&server);
         server_stop_setup(&server);
         return 1;
@@ -8589,6 +8599,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         for (k = 0; k < server.listener_count; k++)
             if (fds[k].revents & POLLIN) accept_client(&server, server.listeners[k], server.listener_local[k]);
     }
+    forking = NULL;
     engines_stop(&server);
     io_end(&server);
     while (server.clients) {

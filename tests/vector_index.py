@@ -513,9 +513,39 @@ def filtered():
     db.execute("CREATE INDEX f_c100 ON f (c100)")
     db.execute("ANALYZE f")
     for where, graph in (("WHERE c100 = 7", False), ("WHERE c100 IN (7, NULL)", False),
-                         ("WHERE c100 < 1", False), ("WHERE rare = 1", False), ("WHERE c20 IN (%s)" % wide, True)):
+                         ("WHERE c100 < 1", False), ("WHERE rare = 1", False),
+                         ("WHERE c20 IN (%s)" % wide, False),
+                         ("WHERE c20 IN (%s,19)" % ",".join(str(i) for i in range(18)), True)):
         shown = db.execute("EXPLAIN SELECT id FROM f %s ORDER BY v <-> ? LIMIT 10 -- indexed" % where, (q,))[0][0]
         check("HNSW CANDIDATES" in shown, graph, ("the graph over the filter's index", where, shown))
+    # These forms of one indexed interval must give the same ordered
+    # neighbours, including with a shuffled list, a duplicate or NULL.
+    ordered = list(range(95))
+    shuffled = ordered + [0, 94, 24, None]
+    rng.shuffle(shuffled)
+    def sql(values):
+        args = ",".join("NULL" if v is None else str(v) for v in values)
+        return "SELECT id FROM f WHERE c100 IN (" + args + ") ORDER BY v <-> ? LIMIT 10"
+    exact = "SELECT id FROM f WHERE c100 BETWEEN 0 AND 94 ORDER BY v <-> ? LIMIT 10"
+    for ids in (ordered, ordered[::-1], shuffled):
+        shown = db.execute("EXPLAIN " + sql(ids), (q,))[0][0]
+        check("RANGE USING INDEX f_c100" in shown and "HNSW" not in shown, True, ("dense list", shown))
+        for _ in range(5):
+            q = vec(rng)
+            want = sorted((l2(r[3], q), r[0]) for r in rows if r[1] < 95)[:10]
+            goal = [(i,) for _, i in want]
+            check(db.execute(exact, (q,)), goal, "indexed range exact ids")
+            check(db.execute(sql(ids), (q,)), goal, "indexed list exact ids")
+            check(db.search_stats["range_used"], True, "interval served by the filter index")
+            check(db.search_stats["range_candidates"], 3800, "exact interval candidate count")
+    # Duplicates must not conceal a gap. Check rebound parameters too.
+    db.execute("SET vector_index_scans = off")
+    for args in ((1, 1, 3), (2, 4, 3), (None, 5, 6)):
+        want = sorted((l2(r[3], q), r[0]) for r in rows if r[1] in args)[:10]
+        goal = [(i,) for _, i in want]
+        check(db.execute(sql(args), (q,)), goal, ("literal list", args))
+        check(db.execute("SELECT id FROM f WHERE c100 IN (?,?,?) ORDER BY v <-> ? LIMIT 10",
+                         args + (q,)), goal, ("bound list", args))
     db.close()
 
 

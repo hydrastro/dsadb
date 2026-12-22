@@ -506,25 +506,35 @@ updated rows retain 69 MB here, 140 MB before. Past `paged_tail_rows`
 they move to pages, in runs of 8,192 so that a move needs a bounded
 amount of memory however far level 0 has grown.
 
-A statement's undo before-images (40 bytes a changed slot) stay in
-memory up to a sixteenth of the memory budget; a larger statement's go
-to the pages of a private file, sealed like the store, which a rollback
-reads back a page at a time, moving the restored tail to pages as it
-grows. Under 64 MiB, one transaction inserted 2.5 million rows and
+The writer keeps consecutive compatible changes together. Once the
+resident undo records, saved blocks and slot images exceed a
+thirty-second of the memory budget, the writer saves them in order on
+checksummed private pages. An encrypted store seals these pages too.
+The threshold leaves room for vector growth and for merging two
+records. One statement or batch can temporarily exceed the threshold.
+
+A rollback reads backwards to the saved record count. New records
+start on a fresh page after a rewind, preserving the retained prefix
+even if a write fails. A failed undo read or checksum invalidates the
+connection until reopen. Commit uses in-memory totals per touched table
+and requires no scratch reads after publishing the WAL.
+
+Under 64 MiB, one transaction inserted 2.5 million rows and
 updated a third of them (a 722 MB store, peak 62 MB) and committed in
 29 s; reopening replayed it in 16 s (peak 40 MB), and deleting half the
 rows and rolling back took 18 s (peak 64 MB). Killed right after the
 commit, the store reopened under 64 MiB with every row (peak 51 MB);
-killed before it, with none of them. Many statements in one
-transaction still keep a small record each, and savepoints, checksums
-and WAL frame locations, the rows of the statements that hold them all,
+killed before it, with none of them. The alternating-table test commits 20,000
+single-row updates under 2 MiB. Savepoints, payload checksums, WAL frame
+locations, per-table state, rows of statements that hold them all,
 RETURNING batches and optional change-stream capture can still exhaust
-memory. `tests/paged_batches.py` compares batched statements with a
+memory. `make test-paged-undo` checks interleaved writes, nested
+savepoints, process exit, encrypted undo and private page errors. `tests/paged_batches.py` compares batched statements with a
 resident copy, failing batches and rollbacks from undo pages included.
 
 `db_paged_spill_stats` and Python `db.paged_spill_stats` report the
 threshold, current and maximum logical file bytes, file count and cumulative
-I/O, and the undo before-images in memory and on pages (now and at the
+I/O, and the undo records in memory and on pages (now and at the
 most). Python `db.memory_stats` exposes used, peak and limit in bytes.
 The CLI prints spill counters with either `--memory-stats` or `--scan-stats`.
 

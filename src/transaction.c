@@ -503,7 +503,9 @@ db_status_t db_control(db_stmt_t *stmt)
         read_only = db->read_only;
         level = db->isolation;
         db_close_cursors(db, 0);
-        if (db->writer) db_paged_undo(db, 0);
+        if (db->writer) {
+            if (db_paged_undo(db, 0) != DB_OK) return db->error.code;
+        }
         else db_undo_to(db, 0);
         ds_vec_clear(&db->savepoints);
         db->transaction = 0;
@@ -527,7 +529,9 @@ db_status_t db_control(db_stmt_t *stmt)
         found = (db_savepoint_t *)ds_vec_at(&db->savepoints, n);
         if (strcmp(found->name, stmt->savepoint_name) == 0) {
             if (stmt->kind == ST_ROLLBACK_TO) {
-                if (db->writer) db_paged_undo(db, found->change_count);
+                if (db->writer) {
+                    if (db_paged_undo(db, found->change_count) != DB_OK) return db->error.code;
+                }
                 else db_undo_to(db, found->change_count);
                 db_marks_truncate(db, found->mark_count);
                 if (ds_vec_size(&db->constraint_modes) > found->mode_count)

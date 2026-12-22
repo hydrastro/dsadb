@@ -12,7 +12,7 @@ make -C "$dsa_source" -j"${JOBS:-2}" BUILD_DIR=build/asan \
 make -j"${JOBS:-2}" BUILD_DIR=build/asan DSA_DIR="$dsa_source" \
     DSA_LIBS="$dsa_source/build/asan/libdsa.a -lm" \
     CFLAGS="$sanitizer_flags" LDFLAGS='-fsanitize=address,undefined' \
-    all check-headers build/asan/test-window-hybrid build/asan/test-hybrid-intersections build/asan/test-postings build/asan/test-compress build/asan/test-sort-io build/asan/test-db build/asan/test-kv build/asan/test-graph-partition build/asan/test-graph-routes build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-wal-crash build/asan/embedded build/asan/test-sqlcli
+    all check-headers build/asan/test-window-hybrid build/asan/test-hybrid-intersections build/asan/test-postings build/asan/test-compress build/asan/test-sort-io build/asan/test-db build/asan/test-kv build/asan/test-graph-partition build/asan/test-graph-routes build/asan/test-snapshot-io build/asan/test-live-io build/asan/test-paged-undo-io build/asan/test-wal-crash build/asan/embedded build/asan/test-sqlcli
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 ./build/asan/test-db
@@ -28,6 +28,11 @@ DSADB_EVICT_TORTURE=1 ./build/asan/test-hybrid-intersections
 ./build/asan/test-sort-io
 ./build/asan/test-snapshot-io
 ./build/asan/test-live-io
+(
+    undo_dir=$(mktemp -d)
+    trap 'rm -rf "$undo_dir"' EXIT
+    ./build/asan/test-paged-undo-io "$undo_dir/db"
+)
 ./build/asan/test-wal-crash
 ./build/asan/test-sqlcli
 ./build/asan/dsadb < examples/demo.sql
@@ -69,6 +74,8 @@ LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-nam
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/key_order.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/evaluation.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/paged_probes.py "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/paged_undo.py "$module"
+LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/vector_index.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/temporary.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/ddl_extras.py "$module"
 LD_PRELOAD="$(${CC:-cc} -print-file-name=libasan.so) $(${CC:-cc} -print-file-name=libubsan.so)" ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "${PYTHON:-python3}" tests/binary.py "$module"
