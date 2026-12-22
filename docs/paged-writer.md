@@ -444,9 +444,14 @@ Disk space can stay at the high-water mark until transaction end. Commit,
 rollback and close release the file descriptor. A process exit also
 releases it. Temporary bytes never serve as a recovery log.
 
-Runs of inserts on one table share an undo record. Repeated updates to
-one slot share its previous version. The writer preserves every SQL
-record in the durable segment and splits undo groups at savepoints.
+Runs of inserts on one table share an undo record. Runs of updates, or
+of deletes, on one table share records too: a finished statement's
+record joins the one before it unless that is much larger, so a
+transaction of many one-row statements keeps a few records and each
+changed slot's earliest previous version (about 210 tracked bytes a
+changed row here, against 670 with a record each; one statement over
+the same rows takes about 190). The writer preserves every SQL record
+in the durable segment and splits undo groups at savepoints.
 
 A DELETE without RETURNING keeps no rows, only the slots it deletes
 (its log record names slots), and decodes only the columns its WHERE

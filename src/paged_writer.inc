@@ -20,6 +20,7 @@ typedef struct paged_undo {
     db_kind_t kind;
     unsigned long last_id, logged, slots, crc;
     size_t holes, bytes, ranges, estimate, count, records;
+    size_t rows;                     /* the rows its statements changed (count, or more once merged) */
     int had_tail;
     paged_slot_t *changes;
     /* changes on the undo file's pages from spill_page on instead
@@ -803,8 +804,8 @@ db_status_t db_paged_commit(db_t *db)
             w->stats.inserts += entry->count;
             entry->table->stat_inserted += entry->count;
         } else if (entry->kind == ST_UPDATE) {
-            w->stats.updates += entry->count * entry->records;
-            entry->table->stat_updated += entry->count * entry->records;
+            w->stats.updates += entry->rows;
+            entry->table->stat_updated += entry->rows;
         } else {
             w->stats.deletes += entry->count;
             entry->table->stat_deleted += entry->count;
@@ -856,26 +857,98 @@ static db_status_t replay_pending(db_t *db, db_kind_t kind, size_t offset)
  * table can be undone from a single high-water mark, and repeated
  * changes to one slot need just its first before-image. Never merge
  * across an active savepoint or before the new statement succeeds. */
-static void coalesce_undo(db_t *db)
+static int compare_blocks(const void *a, const void *b)
+{
+    const paged_block_t *x, *y;
+    x = (const paged_block_t *)a;
+    y = (const paged_block_t *)b;
+    if (x->base != y->base) return x->base < y->base ? -1 : 1;
+    return x->part < y->part ? -1 : x->part > y->part;
+}
+
+/* Two updates or deletes of one table as one record: each slot and block
+ * keeps the earlier record's before-image, which is the state before
+ * both, and the earlier record's counters and positions stand. 0 if it
+ * cannot (spilled before-images, or no memory: they stay two). */
+static int merge_undo(db_t *db, paged_undo_t *prior, paged_undo_t *last)
+{
+    paged_slot_t *slots;
+    paged_block_t *a, *b;
+    ds_vec_t blocks;
+    size_t i, j, n, na, nb;
+    if (prior->spilled || last->spilled || !prior->changes || !last->changes) return 0;
+    slots = (paged_slot_t *)db_calloc(db, prior->count + last->count, sizeof(*slots));
+    if (!slots) return 0;
+    for (i = j = n = 0; i < prior->count || j < last->count; n++) {
+        if (j == last->count || (i < prior->count && prior->changes[i].pos <= last->changes[j].pos)) {
+            if (j < last->count && prior->changes[i].pos == last->changes[j].pos) j++;
+            slots[n] = prior->changes[i++];
+        } else slots[n] = last->changes[j++];
+    }
+    na = ds_vec_size(&prior->blocks);
+    nb = ds_vec_size(&last->blocks);
+    ds_vec_init(&blocks, sizeof(paged_block_t), &db->context);
+    if (ds_vec_reserve(&blocks, na + nb) != DS_OK) {
+        db_free(db, slots);
+        return 0;
+    }
+    if (na > 1) qsort(ds_vec_data(&prior->blocks), na, sizeof(paged_block_t), compare_blocks);
+    if (nb > 1) qsort(ds_vec_data(&last->blocks), nb, sizeof(paged_block_t), compare_blocks);
+    for (i = j = 0; i < na || j < nb;) {
+        a = i < na ? (paged_block_t *)ds_vec_at(&prior->blocks, i) : NULL;
+        b = j < nb ? (paged_block_t *)ds_vec_at(&last->blocks, j) : NULL;
+        if (a && (!b || compare_blocks(a, b) <= 0)) {
+            if (b && !compare_blocks(a, b)) j++;
+            (void)ds_vec_push(&blocks, a);
+            i++;
+        } else {
+            (void)ds_vec_push(&blocks, b);
+            j++;
+        }
+    }
+    db->writer->undo_memory -= prior->count * sizeof(*slots);
+    db->writer->undo_memory += n * sizeof(*slots);
+    db_free(db, prior->changes);
+    prior->changes = slots;
+    prior->count = n;
+    ds_vec_destroy(&prior->blocks);
+    prior->blocks = blocks;
+    return 1;
+}
+
+/* Merge the last undo record into the one before it while they are of
+ * one table and kind, no savepoint and not floor (a statement still
+ * running, which must stay apart) falls between them, and the earlier is
+ * not much larger: many small statements then keep a few records, not
+ * one each, and each before-image is copied a few times at most. */
+static void coalesce_undo(db_t *db, size_t floor)
 {
     db_paged_writer_t *w;
     db_savepoint_t *mark;
     paged_undo_t *prior, *last;
-    size_t n;
+    size_t n, k, boundary;
     w = db->writer;
-    n = ds_vec_size(&w->undo);
-    if (n < 2) return;
-    mark = (db_savepoint_t *)ds_vec_back(&db->savepoints);
-    if (mark && mark->change_count == w->records - 1) return;
-    prior = (paged_undo_t *)ds_vec_at(&w->undo, n-2);
-    last = (paged_undo_t *)ds_vec_back(&w->undo);
-    if (prior->kind != last->kind || prior->table != last->table) return;
-    if (last->kind == ST_INSERT) prior->count += last->count;
-    else if (last->kind != ST_UPDATE || last->count != 1 || prior->count != 1 ||
-             last->changes->pos != prior->changes->pos) return;
-    prior->records++;
-    free_metadata(db, last);
-    ds_vec_pop(&w->undo, NULL);
+    for (n = ds_vec_size(&w->undo); n >= 2; n--) {
+        prior = (paged_undo_t *)ds_vec_at(&w->undo, n-2);
+        last = (paged_undo_t *)ds_vec_back(&w->undo);
+        boundary = w->records - last->records;
+        if (boundary == floor) return;
+        for (k = ds_vec_size(&db->savepoints); k > 0; k--) {
+            mark = (db_savepoint_t *)ds_vec_at(&db->savepoints, k-1);
+            if (mark->change_count < boundary) break;
+            if (mark->change_count == boundary) return;
+        }
+        if (prior->kind != last->kind || prior->table != last->table) return;
+        if (last->kind == ST_INSERT) prior->count += last->count;
+        else if (last->kind == ST_UPDATE && last->count == 1 && prior->count == 1 && last->changes &&
+                 prior->changes && last->changes->pos == prior->changes->pos) {}
+        else if (prior->count > 4 * last->count + 64 || !merge_undo(db, prior, last)) return;
+        else undo_spill(db, prior);
+        prior->rows += last->rows;
+        prior->records += last->records;
+        free_metadata(db, last);
+        ds_vec_pop(&w->undo, NULL);
+    }
 }
 
 /* A BIGINT key written paged must fit the store's 32 bits. */
@@ -916,6 +989,7 @@ static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, 
     old.table = table;
     old.kind = kind;
     old.count = count;
+    old.rows = count;
     old.records = 1;
     ds_vec_init(&old.blocks, sizeof(paged_block_t), &db->context);
     old.last_id = table->last_id;
@@ -958,7 +1032,7 @@ static db_status_t stage_rows(db_stmt_t *stmt, ds_vec_t *items, db_kind_t kind, 
     if (status == DB_OK && complete && !db->transaction) status = db_finish_transaction(db);
     if (status != DB_OK) { db_paged_undo(db, n); return status; }
     if (complete) {
-        if (db->transaction) coalesce_undo(db);
+        if (db->transaction) coalesce_undo(db, 0);
         stmt->changes = count;
     }
     return DB_OK;
@@ -1626,14 +1700,14 @@ db_status_t db_paged_upsert(db_stmt_t *s, ds_vec_t *pending)
         db_disk_close(s);
         if (status == DB_DONE) { status = DB_OK; continue; }
         if (status != DB_OK) break;
-        if (++changed > 1) coalesce_undo(s->db);
+        if (++changed > 1) coalesce_undo(s->db, mark);
     }
     ds_vec_destroy(&inserts);
     ds_vec_destroy(&change.items);
     if (status == DB_OK && changed && !s->db->transaction) status = db_finish_transaction(s->db);
     if (status != DB_OK) db_paged_undo(s->db, mark);
     else {
-        if (changed == 1 && s->db->transaction) coalesce_undo(s->db);
+        if (changed == 1 && s->db->transaction) coalesce_undo(s->db, 0);
         s->changes = changed;
     }
     return status;

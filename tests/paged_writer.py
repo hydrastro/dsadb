@@ -256,6 +256,66 @@ def random_histories(root):
     print("resident and paged SQL agreed on", comparisons, "statements", flush=True)
 
 
+def merged_histories(root):
+    """Runs of one-row statements on one table share undo records; the
+    savepoints between them, rollbacks to them and whole rollbacks undo
+    exactly what the resident writer does."""
+    dbs = [str(root / name) for name in ("merged_normal", "merged_paged")]
+    for path in dbs:
+        seed(path)
+    rng = random.Random(907)
+    comparisons = 0
+    for epoch in range(8):
+        pair = [dsadb.connect(live=path, paged_write=bool(i)) for i, path in enumerate(dbs)]
+
+        def compare(sql, args=()):
+            nonlocal comparisons
+            answers = []
+            for db in pair:
+                try:
+                    answers.append(("ok", db.execute(sql, args), db.changes))
+                except dsadb.Error as exc:
+                    answers.append(("error", exc.status))
+            assert answers[0] == answers[1], (epoch, sql, str(args)[:100], str(answers)[:400])
+            comparisons += 1
+        compare("BEGIN")
+        points = []
+        for j in range(400):
+            roll = rng.random()
+            if roll < 0.03:
+                name = "p%d" % j
+                compare("SAVEPOINT " + name)
+                points.append(name)
+            elif roll < 0.05 and points:
+                name = rng.choice(points)
+                compare("ROLLBACK TO " + name)
+                points = points[:points.index(name) + 1]
+            elif roll < 0.06 and points:
+                name = points.pop(rng.randrange(len(points)))
+                compare("RELEASE " + name)
+                points = [p for p in points if int(p[1:]) < int(name[1:])]
+            k = rng.randint(-300, 300)
+            sql, params = rng.choice([
+                ("UPDATE a SET v=v+1 WHERE k=?", (k,)),
+                ("UPDATE a SET v=v+1 WHERE k=?", (k,)),
+                ("UPDATE a SET label=? WHERE k=?", ("l%d" % j, k)),
+                ("UPDATE a SET k=? WHERE k=?", (k + 1000, k)),
+                ("DELETE FROM a WHERE k=?", (k,)),
+                ("UPDATE b SET v=? WHERE k=?", (j, k)),
+                ("INSERT INTO b VALUES(?,?) ON CONFLICT DO NOTHING", (k, j)),
+            ])
+            compare(sql, params)
+            if j % 50 == 0:
+                compare("SELECT COUNT(*),MIN(k),MAX(k),SUM(v) FROM a")
+        compare("ROLLBACK" if epoch in (1, 5) else "COMMIT")
+        compare("SELECT ROW_ID(),k,label,v FROM a ORDER BY ROW_ID()")
+        compare("SELECT ROW_ID(),k,v FROM b ORDER BY k")
+        for db in pair:
+            db.integrity_check()
+            db.close()
+    print("merged undo records agreed on", comparisons, "statements", flush=True)
+
+
 def large(root):
     path = root / "large"
     cli(path, "CREATE TABLE t(k INT PRIMARY KEY,v INT);"
@@ -337,6 +397,7 @@ with tempfile.TemporaryDirectory() as work:
     upserts(folder)
     run(folder)
     random_histories(folder)
+    merged_histories(folder)
     large(folder)
     guards(folder)
 print("paged writer passed")
