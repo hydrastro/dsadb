@@ -321,14 +321,15 @@ typedef struct db_column {
     char *sequence;
     /* Its collation (SQL:2023 F690): DB_COLLATE_* below, 0 the default. */
     int collation;
+    /* PostgreSQL's int2vector or oidvector (pg_index.indkey and the like):
+     * TEXT of numbers with spaces between, c[i] its i-th from 0. A derived
+     * table's column takes it from the column it reads. (Beside collation,
+     * it takes no room: the struct's size counts in tight budgets.) */
+    int vector_text;
     /* An enumerated type's labels, in order, each ending in NUL, then an
      * empty one (a derived table's column; a table's comes from its
      * domain, db_enum_labels). Not owned. */
     const char *labels;
-    /* PostgreSQL's int2vector or oidvector (pg_index.indkey and the like):
-     * TEXT of numbers with spaces between, c[i] its i-th from 0. A derived
-     * table's column takes it from the column it reads. */
-    int vector_text;
 } db_column_t;
 
 /* Enumerated types (CREATE TYPE ... AS ENUM): a label read from a column of
@@ -1094,7 +1095,6 @@ typedef struct db_expr {
     int from_last;                 /* NTH_VALUE ... FROM LAST. */
     int collation;                 /* OP_COLUMN bound to a column with a collation. */
     const char *labels;            /* OP_COLUMN bound to a column of an enumerated type. */
-    int vector_text;               /* OP_COLUMN bound to an int2vector column (db_column_t). */
     /* OP_LITERAL: a quoted string with no type of its own (PostgreSQL's
      * unknown literal), which a comparison with a number, BOOLEAN,
      * datetime or interval, or an assignment to such a column, reads as
@@ -2222,8 +2222,8 @@ struct db {
      * being written into this store; the history's identity. */
     unsigned long stream_serial, store_generation;
     int stream_capture;
-    ds_vec_t stream_tee;
     int stream_tee_ready;
+    ds_vec_t stream_tee;
     ds_vec_t stream_pending;
     int stream_pending_ready;
     db_stream_fn stream_fn;
@@ -2248,11 +2248,12 @@ struct db {
      * (a statement that waits, and ROLLBACK TO, take theirs back). */
     ds_vec_t advisory;
     int advisory_ready;
+    int advisory_log_ready;
     unsigned long advisory_releases;
     ds_vec_t advisory_log;
-    int advisory_log_ready;
     unsigned long advisory_serial;
     int row_marks_ready;
+    int row_locks_ready;
     db_map_t row_marks;
     ds_vec_t mark_pool;
     size_t mark_free;
@@ -2305,7 +2306,6 @@ struct db {
     unsigned long rows_evicted, rows_faulted, rows_peeked, evict_passes, evict_failures;
     db_map_t row_locks;
     ds_vec_t key_holds;
-    int row_locks_ready;
     const void *lock_holder;
     int pinned, doomed;             /* doomed: DB_DOOM_*, why. */
     /* The owners parked with rows they wrote unlocked (optimistic or
@@ -2315,6 +2315,7 @@ struct db {
     ds_vec_t loose_owners;
     ds_cms_t heat;
     int heat_ready;
+    int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
     unsigned long heat_commits;
     unsigned long txn_stamp;        /* The open transaction's transaction_serial: its age. */
     /* live.c: rows the log changed since its last rewrite (replay counts
@@ -2331,7 +2332,6 @@ struct db {
     double stat_reset_time, stat_shared_reset_time, open_time;
     /* txid_current: the last number given, and the open transaction's. */
     unsigned long xid_last, xid_current;
-    int compacting;                 /* db_compact's VACUUM: pg_stat's autovacuum. */
     /* A paged handle's durable runs and online compactions, made with
      * the first (db_paged_state_of); NULL until then. */
     struct db_paged_state *paged;
@@ -2344,6 +2344,7 @@ struct db {
     long max_prepared;
     unsigned long statement_serial; /* Top-level statements run: parallel marks hold within one. */
     int logical_publications;       /* A publication exists: commits write their changes in logical form. */
+    int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long subscriptions_serial; /* Bumped by subscription statements: the server looks again. */
     /* db_open_live_rewound: the serial the replay stops after, and where
      * that segment ends (a page and its bytes), found by the replay. */
@@ -2351,7 +2352,6 @@ struct db {
     size_t rewind_used;
     int rewind_cut;
     int transaction;
-    int read_only;                  /* The open transaction is READ ONLY. */
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
@@ -2403,6 +2403,9 @@ struct db {
     unsigned char *delta_tail;
     unsigned long delta_tail_number;
     int delta_tail_valid;
+    /* The running session made temporary objects (reader.c): kept with
+     * the session, never cleared. */
+    int session_temporaries;
     /* session.c: the session statements run in (NULL: the handle's own),
      * and the handle's own state while another is in use. */
     db_session_t *current_session, *home_session;
@@ -2410,9 +2413,6 @@ struct db {
      * the handle's own, whose temporary tables keep bare names), and the
      * last number a session took. */
     unsigned long temp_id, session_serial;
-    /* The running session made temporary objects (reader.c): kept with
-     * the session, never cleared. */
-    int session_temporaries;
     /* Snapshot isolation (concurrency.c): REPEATABLE READ beside other
      * sessions. Commits are counted; the open transaction's snapshot is
      * the count when it began (snapshot_on); snapshots lists the open
@@ -2459,11 +2459,11 @@ struct db {
     ds_vec_t pending_keys;
     unsigned long rls_serial;       /* Policies changed: statements reading them are prepared again. */
     int rls_depth;                  /* Policy queries being parsed inside one another. */
+    int function_depth;            /* Running SQL/PSM functions, which cannot change data. */
     /* SQL/PSM: the running routine's variables, which OP_VARIABLE reads,
      * and how deep CALLs nest. */
     struct db_frame *frame;
     size_t call_depth;
-    int function_depth;            /* Running SQL/PSM functions, which cannot change data. */
     /* Schemas (SQL:2023 4.20, 11.1): an object of schema s has the catalog
      * key "s.name", one of public the bare name; schema s itself is the
      * entry "s." (view_text "SCHEMA owner"). Unqualified names look in the
@@ -2480,10 +2480,10 @@ struct db {
     ds_vec_t mdx_objects;           /* db_mdx_object_t: CREATE SESSION MEMBER and SET (mdx.c). */
     unsigned long prepared_serial;
     int dynamic_depth;              /* EXECUTE preparing the statement it names. */
+    int execute_depth;              /* db_execute calls in progress. */
     ds_vec_t cursors;               /* db_cursor_t *: DECLARE CURSOR. */
     int has_assertions;             /* An assertion may exist. */
     int trigger_depth;              /* Statements executing within triggers. */
-    int execute_depth;              /* db_execute calls in progress. */
     /* System versioning: the transaction's time, read at its first use, and
      * a clock fixed by db_set_clock. */
     db_temporal_t version_time, fixed_clock;

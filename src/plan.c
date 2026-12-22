@@ -84,7 +84,6 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
                 expr->collation = column->type == DB_TEXT ? column->collation : 0;
                 expr->labels = column->type != DB_TEXT ? NULL : column->labels ? column->labels :
                                column->domain ? db_enum_labels(s->db, column->domain) : NULL;
-                expr->vector_text = column->type == DB_TEXT && column->vector_text;
                 if (expr->labels && !column->labels) {
                     /* ALTER TYPE replaces the domain: prepare again. */
                     db_table_t **domain;
@@ -862,6 +861,25 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
     return status;
 }
 
+/* Whether the column at a bound slot of the statement's row is an
+ * int2vector (db_column_t's vector_text): its table's, a join's, or a
+ * derived table's, which takes it from the column it reads. */
+static int vector_column(const db_stmt_t *s, size_t slot)
+{
+    const db_column_t *c;
+    const db_join_t *join;
+    size_t i;
+    c = NULL;
+    if (s->table && slot < ds_vec_size((ds_vec_t *)&s->table->columns))
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, slot);
+    for (i = 0; !c && i < ds_vec_size((ds_vec_t *)&s->joins); i++) {
+        join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, i);
+        if (slot >= join->start && slot - join->start < join->width)
+            c = (const db_column_t *)ds_vec_at((ds_vec_t *)&join->table->columns, slot - join->start);
+    }
+    return c && c->type == DB_TEXT && c->vector_text;
+}
+
 static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                              size_t depth, int allow_aggregates)
 {
@@ -1001,7 +1019,7 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     ins.index = expr->op == OP_LITERAL && expr->untyped && expr->value.type == DB_TEXT ? DB_UNTYPED_LITERAL :
                 expr->index;
     ins.offset = expr->offset;
-    if (expr->op == OP_ELEMENT_AT && expr->left && expr->left->op == OP_COLUMN && expr->left->vector_text) {
+    if (expr->op == OP_ELEMENT_AT && expr->left && expr->left->op == OP_COLUMN && vector_column(s, expr->left->index)) {
         /* An int2vector's i-th number, from 0 (collection.c). */
         memset(&ins.value, 0, sizeof(ins.value));
         ins.value.type = DB_INTEGER;
