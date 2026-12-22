@@ -63,6 +63,20 @@ def main(folder):
         CREATE TABLE dead(n INT); DROP TABLE dead; CHECKPOINT;""")
     run(*live, "--save", snap[1])
     assert snap[1].stat().st_size > 10 * 131072
+    # More transient text than one batch can hold at 128 KiB. Check
+    # every byte across short reads and a nonzero offset in both stores.
+    wide = ("--database", folder / "wide")
+    saved = ("--load", folder / "wide.snap")
+    run(*wide, "--save", saved[1], sql="""
+        CREATE TABLE wide (id INT PRIMARY KEY, label TEXT);
+        INSERT INTO wide SELECT value, repeat('x', 3500) || CAST(value AS TEXT)
+        FROM generate_series(1, 150);
+        CHECKPOINT;""")
+    for store in (wide, saved):
+        data = run(*store, "--paged", *budget, "--memory-stats",
+                   sql="SELECT id, label FROM wide LIMIT 117 OFFSET 13")
+        assert data.stdout.splitlines() == ["id\tlabel"] + [f"{i}\t{'x' * 3500}{i}" for i in range(14, 131)]
+        assert 0 < counter(data, "memory_peak") <= 131072
     sqlite = sqlite3.connect(":memory:")
     sqlite.execute(f"CREATE TABLE t({cols})")
     sqlite.executemany("INSERT INTO t VALUES(?,?,?)",

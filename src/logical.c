@@ -26,6 +26,7 @@
 #include "internal.h"
 #include "jsonb.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1094,6 +1095,30 @@ db_status_t db_publications(db_t *db, db_publication_fn fn, void *user)
 
 /* ---- what the server reads -------------------------------------------------- */
 
+/* CAST AS TEXT gives a byte span without a trailing NUL guarantee.
+ * Reading into the next allocation could advance a slot or the oldest
+ * retained serial. Fail closed on a malformed checkpoint. */
+static db_status_t catalog_number(db_t *db, const db_vector_t *v, size_t r, unsigned long *out)
+{
+    const db_text_t *t;
+    unsigned long n, d;
+    size_t i;
+    if (!v->valid[r]) goto invalid;
+    t = &v->texts[r];
+    if (!t->data || !t->size) goto invalid;
+    n = 0;
+    for (i = 0; i < t->size; i++) {
+        if (t->data[i] < '0' || t->data[i] > '9') goto invalid;
+        d = (unsigned long)(t->data[i] - '0');
+        if (n > (ULONG_MAX - d) / 10) goto invalid;
+        n = n * 10 + d;
+    }
+    *out = n;
+    return DB_OK;
+invalid:
+    return db_fail(db, DB_CORRUPT, 0, "invalid number in replication catalog");
+}
+
 typedef struct sub_walk {
     db_subscription_fn fn;
     void *user;
@@ -1104,7 +1129,9 @@ static db_status_t subscription_row(db_t *db, const db_batch_t *b, size_t r, voi
     sub_walk_t *w;
     db_subscription_t sub;
     char name[256], conninfo[1024], publication[256];
-    (void)db;
+    db_status_t status;
+    status = catalog_number(db, &b->columns[5], r, &sub.serial);
+    if (status != DB_OK) return status;
     w = (sub_walk_t *)user;
     sprintf(name, "%.*s", (int)(b->columns[0].texts[r].size < 255 ? b->columns[0].texts[r].size : 255),
             b->columns[0].texts[r].data);
@@ -1117,7 +1144,6 @@ static db_status_t subscription_row(db_t *db, const db_batch_t *b, size_t r, voi
     sub.publication = publication;
     sub.enabled = b->columns[3].valid[r] && b->columns[3].integers[r];
     sub.copy = b->columns[4].valid[r] && b->columns[4].integers[r];
-    sub.serial = b->columns[5].valid[r] ? strtoul(b->columns[5].texts[r].data, NULL, 10) : 0;
     w->fn(w->user, &sub);
     return DB_OK;
 }
@@ -1167,13 +1193,15 @@ static db_status_t slot_row(db_t *db, const db_batch_t *b, size_t r, void *user)
     slot_walk_t *w;
     char name[64], plugin[64];
     unsigned long confirmed;
-    (void)db;
+    db_status_t status;
+    status = catalog_number(db, &b->columns[2], r, &confirmed);
+    if (status != DB_OK) return status;
     w = (slot_walk_t *)user;
     sprintf(name, "%.*s", (int)(b->columns[0].texts[r].size < 63 ? b->columns[0].texts[r].size : 63),
             b->columns[0].texts[r].data);
     sprintf(plugin, "%.*s", (int)(b->columns[1].valid[r] && b->columns[1].texts[r].size < 63 ?
-                                  b->columns[1].texts[r].size : 0), b->columns[1].texts[r].data);
-    confirmed = b->columns[2].valid[r] ? strtoul(b->columns[2].texts[r].data, NULL, 10) : 0;
+                                  b->columns[1].texts[r].size : 0),
+            b->columns[1].valid[r] ? b->columns[1].texts[r].data : "");
     w->found = 1;
     strcpy(w->plugin, plugin);
     w->confirmed = confirmed;
@@ -1201,11 +1229,12 @@ typedef struct slot_floor {
 static db_status_t floor_row(db_t *db, const db_batch_t *b, size_t r, void *user)
 {
     slot_floor_t *f;
-    (void)db;
+    db_status_t status;
     f = (slot_floor_t *)user;
-    f->count = b->columns[0].valid[r] ? strtoul(b->columns[0].texts[r].data, NULL, 10) : 0;
-    f->oldest = b->columns[1].valid[r] ? strtoul(b->columns[1].texts[r].data, NULL, 10) : 0;
-    return DB_OK;
+    status = catalog_number(db, &b->columns[0], r, &f->count);
+    /* MIN is NULL on an empty table. */
+    if (status != DB_OK || !f->count) return status;
+    return catalog_number(db, &b->columns[1], r, &f->oldest);
 }
 
 static db_status_t slots_floor(db_t *db, slot_floor_t *f)
@@ -1258,12 +1287,15 @@ db_status_t db_slot_create(db_t *db, const char *name, const char *plugin, unsig
         sprintf(message, "replication slot \"%.63s\" already exists", name);
         return db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
     }
-    status = ensure_slots(db);
-    if (status != DB_OK) return status;
-    /* The store keeps its history from the next record on: the slot's
-     * own row's included, so its consumer reads on from serial. */
+    /* The consistent point predates even the first catalog CREATE.
+     * Retain that commit too so a cold restart can read from serial+1. */
     status = db_retention_open(db, 1);
     if (status != DB_OK) return status;
+    status = ensure_slots(db);
+    if (status != DB_OK) {
+        slots_changed(db);
+        return status;
+    }
     sprintf(number, "%lu", serial);
     args[0] = name;
     args[1] = plugin;

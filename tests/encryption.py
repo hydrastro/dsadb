@@ -501,7 +501,8 @@ def spill_files(dsadb_binary, root):
     """The temporary files themselves, read through /proc while they live:
     a plain store's sorts and paged transactions spill in the clear, an
     encrypted one's never."""
-    if not os.path.isdir('/proc/self/fd'):
+    instrumented = os.getenv('DSADB_SPILL_PROBE')
+    if not instrumented and not os.path.isdir('/proc/self/fd'):
         print('spill files: no /proc, not inspected')
         return
     key = os.path.join(root, 'spill.key')
@@ -519,10 +520,22 @@ def spill_files(dsadb_binary, root):
                    capture_output=True)
 
     def probe(args, sql):
+        if instrumented:
+            result = subprocess.run([instrumented] + args + big + ['-e', sql], capture_output=True,
+                                    text=True, timeout=180)
+            check(result.returncode == 0, result.stderr)
+            kind = 'descriptor' if '--paged-write' in args else 'stream'
+            observations = [int(line.split()[-1]) for line in result.stderr.splitlines()
+                            if line.startswith('spill-probe ' + kind + ' ')]
+            return len(observations), sum(observations)
         p = subprocess.Popen([dsadb_binary] + args + big + ['-e', sql], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         seen = clear = 0
         while p.poll() is None:
-            for fd in os.listdir('/proc/%d/fd' % p.pid) if os.path.isdir('/proc/%d/fd' % p.pid) else []:
+            try:
+                descriptors = os.listdir('/proc/%d/fd' % p.pid)
+            except FileNotFoundError:
+                break
+            for fd in descriptors:
                 path = '/proc/%d/fd/%s' % (p.pid, fd)
                 try:
                     if 'deleted' not in os.readlink(path):

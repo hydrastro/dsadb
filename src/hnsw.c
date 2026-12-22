@@ -438,7 +438,7 @@ static void new_epoch(struct db_index_vector *v)
 
 /* The ef nodes nearest q found at `layer` from the entry points in
  * v->far, left in v->far (the farthest on top). */
-static int search_layer(struct db_index_vector *v, const float *q, size_t ef, int layer)
+static int search_layer(struct db_index_vector *v, const float *q, size_t ef, int layer, int live_only)
 {
     hnsw_pair_t c;
     hnsw_id_t *list, e;
@@ -447,6 +447,9 @@ static int search_layer(struct db_index_vector *v, const float *q, size_t ef, in
     v->near.size = 0;
     for (i = 0; i < v->far.size; i++)
         if (!heap_push(v->db, &v->near, v->far.items[i].distance, v->far.items[i].node)) return 0;
+    /* Query descent seeds one entry. A tombstone remains a route
+     * through the graph but must not take up a result slot. */
+    if (live_only && v->far.size == 1 && v->slots[v->far.items[0].node] == DB_NONE) v->far.size = 0;
     while (v->near.size) {
         c = heap_pop(&v->near);
         if (v->far.size >= ef && c.distance > v->far.items[0].distance) break;
@@ -458,7 +461,9 @@ static int search_layer(struct db_index_vector *v, const float *q, size_t ef, in
             v->marks[e] = v->epoch;
             d = node_distance(v, q, e);
             if (v->far.size < ef || d < v->far.items[0].distance) {
-                if (!heap_push(v->db, &v->near, d, e) || !heap_push(v->db, &v->far, d, e)) return 0;
+                if (!heap_push(v->db, &v->near, d, e)) return 0;
+                if (live_only && v->slots[e] == DB_NONE) continue;
+                if (!heap_push(v->db, &v->far, d, e)) return 0;
                 if (v->far.size > ef) heap_pop(&v->far);
             }
         }
@@ -611,7 +616,7 @@ static int insert_node(struct db_index_vector *v, size_t slot, const float *vect
     }
     if (!descend(v, vector, level < v->top ? level : v->top)) goto failed;
     for (layer = level < v->top ? level : v->top; layer >= 0; layer--) {
-        if (!search_layer(v, vector, v->ef_construction, layer)) goto failed;
+        if (!search_layer(v, vector, v->ef_construction, layer, 0)) goto failed;
         n = drain(v);
         if (n == DB_NONE) goto failed;
         nearest = v->chosen[0];
@@ -884,7 +889,7 @@ db_status_t db_hnsw_search(db_t *db, db_index_t *ix, const double *query, size_t
     if (!convert(v, query, v->query)) return DB_OK;
     *usable = 1;
     if (ef < 1) ef = 1;
-    if (!descend(v, v->query, 0) || !search_layer(v, v->query, ef, 0)) return db_alloc_error(db);
+    if (!descend(v, v->query, 0) || !search_layer(v, v->query, ef, 0, 1)) return db_alloc_error(db);
     n = drain(v);
     if (n == DB_NONE) return db_alloc_error(db);
     if (*capacity < n) {

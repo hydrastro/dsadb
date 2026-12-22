@@ -3321,6 +3321,12 @@ operator class names the distance: `vector_l2_ops` (`<->`, the default),
 (`<+>`); a query by another distance ranks every row. `EXPLAIN` shows `IF
 vector_index_scans HNSW CANDIDATES USING INDEX name`.
 
+For a prepared query, `EXPLAIN` names eligible access paths. The
+executor compares costs again with the current filter values and the
+sum of `LIMIT` and `OFFSET`. `EXPLAIN ANALYZE` reports the path taken.
+A deleted graph node can still lead to live neighbors. It no longer
+uses a slot in the query's candidate limit.
+
 The answer is approximate as pgvector's is: the graph proposes the
 `hnsw_ef_search` rows (40 by default, at least `LIMIT` plus `OFFSET`) it
 finds nearest, and a near row it misses is left out. Each proposed row is
@@ -3331,7 +3337,7 @@ enough proposed rows meet it; when that would weigh a quarter of the
 graph, the statement ranks every row instead, so a filtered query never
 returns fewer rows than it should. With the table's statistics (ANALYZE)
 a filter's share of the rows decides first: the graph examines some 16
-neighbours of each of `max(hnsw_ef_search, LIMIT / share)` candidates,
+neighbours of each of `max(hnsw_ef_search, (LIMIT + OFFSET) / share)` candidates,
 a scan reads every row and weighs the share, an index on the filter's
 columns (an equality or an `IN` list) reads and weighs the share alone,
 priced in the [cost units](engines.md#cost-units) (`cost_row`,

@@ -69,8 +69,10 @@ nothing is formatted (the Python module reads them that way).
 [include/db_arrow.h](../include/db_arrow.h) gives the same rows as Arrow:
 `db_arrow_stream(stmt, chunk_rows, &stream)` after `db_execute` fills an
 `ArrowArrayStream` (Arrow's C stream interface; the structs are Arrow's
-own, unless its `abi.h` came first) whose struct arrays of `chunk_rows`
-rows each (65,536 by default) are malloc'd and outlive the statement,
+own, unless its `abi.h` came first) whose struct arrays hold at most
+`chunk_rows` rows each (65,536 by default). This limit also applies to
+the first array when schema discovery reads ahead. A larger SQL batch
+can supply several arrays. The arrays outlive the statement,
 which must stay open until the stream is released (see [Arrow](#arrow)
 for the types).
 `db_version()` returns the commit the library was built from (git's

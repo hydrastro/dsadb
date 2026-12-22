@@ -1,4 +1,4 @@
-"""Interrupt the real connector before and after a sink write in a large commit.
+"""Interrupt the real connector before, during and after a sink write in a large commit.
 
 The target stores full mutation identities from a fixture with numbered
 versions. A duplicate delivery is permitted, a missing version is not.
@@ -8,6 +8,7 @@ connections over loopback. JVM output stays in the test directory.
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,18 @@ CHANGED = 1200
 def consume(port, phase):
     from pydbzengine import BasePythonChangeHandler, DebeziumJsonEngine
     done = threading.Event()
+    with sqlite3.connect("target.db") as db:
+        db.execute("CREATE TABLE IF NOT EXISTS applied (mutation TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS pending (phase TEXT PRIMARY KEY)")
+    db.close()
+
+    def block(batch):
+        # The connector has not received a successful callback yet.
+        Path("blocked").write_text(json.dumps([batch[0], batch[-1]]))
+        time.sleep(180)
+        raise AssertionError("consumer was not interrupted")
+
 
     class Sink(BasePythonChangeHandler):
         def handle_batch(self, records):
@@ -38,19 +51,36 @@ def consume(port, phase):
                               after.get("rev"), source.get("lsn")])
             if not batch:
                 return
-            stop = (phase == "before" and any(op == "c" and k >= 32000 for _, op, k, *_ in batch)) or (
+            stop = (phase in ("before", "during") and any(op == "c" and k >= 32000 for _, op, k, *_ in batch)) or (
                 phase == "after" and any(op == "d" and k >= 600 for _, op, k, *_ in batch))
-            if not stop or phase == "after":
-                with open(phase + ".jsonl", "a") as sink:
-                    for row in batch:
-                        sink.write(json.dumps(row) + "\n")
-                    sink.flush()
-                    os.fsync(sink.fileno())
+            # A separate durable trace records even deliveries rolled back
+            # by the kill. The transaction below is the actual sink.
+            with open(phase + ".jsonl", "a") as sink:
+                for row in batch:
+                    sink.write(json.dumps(row) + "\n")
+                sink.flush()
+                os.fsync(sink.fileno())
+            if stop and phase == "before":
+                block(batch)
+            target = sqlite3.connect("target.db")
+            try:
+                with target:
+                    for i, (table, op, k, old, new, _) in enumerate(batch):
+                        # This fixture assigns a new revision to every update.
+                        # Several independent mutations have the same LSN.
+                        token = json.dumps([table, op, k, old, new])
+                        if target.execute("INSERT OR IGNORE INTO applied VALUES (?)", (token,)).rowcount:
+                            if op == "d":
+                                target.execute("DELETE FROM state WHERE id=?", (k,))
+                            else:
+                                target.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (k, new))
+                        if stop and phase == "during" and i == len(batch) // 2:
+                            target.execute("INSERT INTO pending VALUES (?)", (phase,))
+                            block(batch)
+            finally:
+                target.close()
             if stop:
-                # The handler has not returned, so this batch is still unacknowledged.
-                Path("blocked").write_text(json.dumps([batch[0], batch[-1]]))
-                time.sleep(180)
-                raise AssertionError("consumer was not interrupted")
+                block(batch)
             if any(k == -1 for _, _, k, *_ in batch):
                 done.set()
 
@@ -66,8 +96,13 @@ def consume(port, phase):
         "key.converter.schemas.enable": "false", "value.converter.schemas.enable": "false",
     }
     engine = DebeziumJsonEngine(properties=props, handler=Sink())
-    threading.Thread(target=engine.run, daemon=True).start()
-    os._exit(0 if done.wait(170) else 3)
+    worker = threading.Thread(target=engine.run, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 170
+    while not done.wait(0.1):
+        if not worker.is_alive() or time.monotonic() >= deadline:
+            os._exit(3)
+    os._exit(0)
 
 
 def wait_until(process, predicate, label, timeout=100):
@@ -119,6 +154,15 @@ def check_history(work, cut, expected):
         if k == 1:
             want.append(("u", 3, 4))
         assert history[k] == want, (k, history[k], want)
+    target = sqlite3.connect(work / "target.db")
+    try:
+        assert target.execute("SELECT COUNT(*) FROM pending").fetchone() == (0,), "unfinished batch committed"
+        actual = dict(target.execute("SELECT id,rev FROM state"))
+        assert actual == expected, ("durable sink state", len(actual), len(expected))
+        applied = {tuple(json.loads(s)) for s, in target.execute("SELECT mutation FROM applied")}
+        assert applied == {("t", *mutation) for mutation in unique}, "ledger missed a mutation"
+    finally:
+        target.close()
     assert len(positions) == 65534, len(positions)
     print(cut, "sink write, unique mutations", len(unique), "duplicates", duplicates,
           "initial insert positions", len(positions), "rows", len(expected), flush=True)
@@ -182,6 +226,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "child":
         consume(int(sys.argv[2]), sys.argv[3])
     else:
-        for point in ("before", "after"):
+        for point in ("before", "during", "after"):
             with tempfile.TemporaryDirectory() as directory:
                 trial(str(Path(sys.argv[1]).resolve()), point, Path(directory))

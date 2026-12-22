@@ -1309,7 +1309,8 @@ def wire(program):
     port = s.getsockname()[1]
     s.close()
     sockets = tempfile.mkdtemp(prefix="dsadb-mdx-sock-")
-    server = subprocess.Popen([program, "--serve", "--port", str(port), "--socket-dir", sockets],
+    from postgres_fixture import endpoint
+    server = subprocess.Popen([program, "--serve", "--port", str(port)] + endpoint(sockets),
                               stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.time() + 10

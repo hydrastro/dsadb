@@ -989,17 +989,14 @@ def with_postgres(program, seed):
     root = tempfile.mkdtemp(prefix="dsadb-pgsub-")
     data, store = os.path.join(root, "pg"), os.path.join(root, "db")
     pg_port = free_port()
-    subprocess.run([os.path.join(bindir, "initdb"), "-D", data, "-U", "postgres", "-A", "trust", "--no-sync"],
-                   check=True, capture_output=True)
-    with open(os.path.join(data, "postgresql.conf"), "a") as f:
-        f.write("port = %d\nunix_socket_directories = '%s'\nlisten_addresses = ''\n"
-                "wal_retrieve_retry_interval = '500ms'\n" % (pg_port, root))
+    from postgres_fixture import cluster
+    conninfo = cluster(os.path.join(bindir, "initdb"), root, pg_port, "wal_retrieve_retry_interval = '500ms'\n")
     subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", data, "-l", os.path.join(root, "log"), "-w", "start"],
                    check=True, capture_output=True)
     server = Server(program, store)
     try:
         mine = psycopg.connect(server.dsn(), autocommit=True)
-        pg = psycopg.connect("host=%s port=%d user=postgres dbname=postgres" % (root, pg_port), autocommit=True)
+        pg = psycopg.connect(conninfo, autocommit=True)
         columns = ("id INTEGER PRIMARY KEY, s SMALLINT, big BIGINT, r REAL, x DOUBLE PRECISION, n NUMERIC(14,4), "
                    "v VARCHAR(20), c CHAR(4), t TEXT, b BOOLEAN, d DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ, "
                    "span INTERVAL, raw BYTEA, u UUID, j JSONB, tags INTEGER[], words TEXT[]")
@@ -1125,6 +1122,74 @@ def endpos(program):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def slot_feedback(program, perturb=False):
+    """The very first slot survives restart before any flush. A sender
+    must reject impossible progress and keep the last valid feedback."""
+    with tempfile.TemporaryDirectory() as root:
+        # On glibc the fill byte for new allocations is then ASCII '2'.
+        # TEXT fields in a batch can end immediately before another digit.
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"MALLOC_PERTURB_": "205"} if perturb else {}):
+            server = Server(program, os.path.join(root, "db"))
+        try:
+            def checkpoint(expected):
+                c = Connection(server.port, False)
+                rows = c.query("SELECT confirmed_flush_lsn, wal_status FROM pg_replication_slots "
+                               "WHERE slot_name='first_slot'")[0]
+                c.close()
+                check(rows, [(lsn_text(expected), "reserved")], "slot position and retained history")
+
+            w = Connection(server.port, False)
+            w.query("CREATE TABLE t(id INT PRIMARY KEY)")
+            w.query("CREATE PUBLICATION p FOR TABLE t")
+            c = Connection(server.port)
+            start = lsn(c.query("CREATE_REPLICATION_SLOT first_slot LOGICAL pgoutput NOEXPORT_SNAPSHOT")[0][0][1])
+            c.close()
+            checkpoint(start)
+            w.query("INSERT INTO t VALUES (1)")
+            w.close()
+            server.stop()
+            server.start()
+            checkpoint(start)
+
+            def read_one(expected, feedback):
+                c = Connection(server.port)
+                c.start("first_slot")
+                found = []
+                while True:
+                    kind, body = c.message(timeout=10)
+                    check(kind, b"d", "streaming a fresh slot")
+                    if body[:1] == b"k":
+                        continue
+                    event = decode(body[25:])
+                    if event[0] == "I":
+                        found.append(int(event[2][0][1][0]))
+                    if event[0] == "C":
+                        end = event[3]
+                        break
+                check(found, [expected], "replayed exactly the expected insert")
+                for value in feedback(end):
+                    c.status(value)
+                c.done()
+                c.close()
+                return end
+
+            read_one(1, lambda pos: [pos + (1000 << 16)])
+            checkpoint(start)
+            end = read_one(1, lambda pos: [pos, start, 0, pos + (1000 << 16)])
+            checkpoint(end)
+            w = Connection(server.port, False)
+            w.query("INSERT INTO t VALUES (2)")
+            w.close()
+            server.stop()
+            server.start()
+            checkpoint(end)
+            checkpoint(read_one(2, lambda pos: [pos]))
+        finally:
+            if server.process.poll() is None:
+                server.stop()
+
+
 def large_commit(program):
     """A commit of more messages than its span has places (65,534): the
     first take LSNs of their own, the rest share the last, and the Commit
@@ -1220,6 +1285,8 @@ def large_commit(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    slot_feedback(program)
+    slot_feedback(program, perturb=True)
     protocol(program, seed)
     replica_identities(program)
     endpos(program)

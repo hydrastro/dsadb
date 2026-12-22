@@ -4024,6 +4024,13 @@ static db_status_t sink_group(db_stmt_t *s, const db_value_t *keys)
     return status;
 }
 
+/* A batch owns copies of transient text. Return completed rows early
+ * so db_next can release those copies before the next row. */
+static int text_batch_full(const db_stmt_t *s)
+{
+    return s->batch_text && db_memory_room(s->db) < s->db->config.memory_limit / 2;
+}
+
 static db_status_t fetch_hybrid_groups(db_stmt_t *s)
 {
     const db_value_t *keys;
@@ -4055,6 +4062,7 @@ static db_status_t fetch_hybrid_groups(db_stmt_t *s)
         }
         s->emitted++;
         s->batch.row_count++;
+        if (text_batch_full(s)) break;
     }
     return s->batch.row_count ? DB_ROW : DB_DONE;
 }
@@ -4090,6 +4098,7 @@ static db_status_t fetch_groups(db_stmt_t *s)
         }
         s->emitted++;
         s->batch.row_count++;
+        if (text_batch_full(s)) break;
     }
     return s->batch.row_count ? DB_ROW : DB_DONE;
 }
@@ -4262,6 +4271,7 @@ db_status_t db_fetch_select(db_stmt_t *s)
         }
         s->emitted++;
         s->batch.row_count++;
+        if (text_batch_full(s)) break;
     }
     return s->batch.row_count ? DB_ROW : DB_DONE;
 }

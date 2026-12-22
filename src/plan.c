@@ -2908,7 +2908,7 @@ static int distance_order(const db_stmt_t *s)
 
 /* Use the same frequencies and histogram as EXPLAIN (COSTS). Keep -1
  * for an unknown share rather than pricing the graph on a default. */
-static double where_share(const db_stmt_t *s, const db_expr_t *e)
+static double where_share(const db_stmt_t *s, const db_expr_t *e, const db_stmt_t *bound)
 {
     const db_table_stats_t *stats;
     const db_column_stats_t *c;
@@ -2917,8 +2917,8 @@ static double where_share(const db_stmt_t *s, const db_expr_t *e)
     double a, b;
     if (!e) return 1.0;
     if (e->op == OP_AND) {
-        a = where_share(s, e->left);
-        b = a < 0 ? -1 : where_share(s, e->right);
+        a = where_share(s, e->left, bound);
+        b = a < 0 ? -1 : where_share(s, e->right, bound);
         return a < 0 || b < 0 ? -1 : a * b;
     }
     stats = s->table->stats;
@@ -2938,10 +2938,10 @@ static double where_share(const db_stmt_t *s, const db_expr_t *e)
         column->index >= stats->width || !value)
         return -1;
     c = &stats->columns[column->index];
-    if (op != OP_IN) return db_column_share(s->db, c, op, value);
+    if (op != OP_IN) return db_filter_share(s->db, c, op, value, bound);
     a = 0;
     for (; value; value = value->next) {
-        b = db_column_share(s->db, c, OP_EQ, value);
+        b = db_filter_share(s->db, c, OP_EQ, value, bound);
         if (b < 0) return -1;
         a += b;
     }
@@ -2958,17 +2958,20 @@ static double where_share(const db_stmt_t *s, const db_expr_t *e)
  * an index on the filter's columns probes them and weighs those. 1: the
  * graph; 0: not it. With no share from the statistics, the graph, as
  * without a filter. */
-static int vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph_index, const db_index_t *probe)
+int db_vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph_index, const db_index_t *probe,
+                            size_t window)
 {
     double share, rows, k, ef, distance, candidates, graph, other;
     size_t values;
     if (!s->where) return 1;
-    share = where_share(s, s->where);
+    share = where_share(s, s->where, window ? s : NULL);
     if (share < 0) return 1;
     rows = (double)ds_vec_size((ds_vec_t *)&s->table->rows) - (double)s->table->holes;
     if (rows <= 0) return 0;
     if (share <= 0) share = 1.0 / rows;
-    k = s->limit_parameter || s->limit == DB_NONE || !s->limit ? 10.0 : (double)s->limit;
+    if (window) k = (double)window;
+    else if (s->limit_parameter || s->offset_parameter || s->limit == DB_NONE || !s->limit) k = 10.0;
+    else k = (double)s->limit + (double)s->offset;
     ef = (double)s->db->settings[DB_SETTING_HNSW_EF_SEARCH];
     /* The vectors' values: the graph's, else the column's declared
      * dimension, else (VECTOR with none) a few dozen. */
@@ -3034,8 +3037,8 @@ static int vector_integer_interval(db_stmt_t *s)
  * top-N weighs (db.c's vector_access), when vector_index_scans is on as
  * the statement runs, and when a filter's share of the rows, by the
  * statistics, prices the graph below a scan or the filter's index
- * (vector_graph_cheaper), which it then takes over from. 1 + the index's
- * place, or 0. */
+ * (db_vector_graph_cheaper), which remains available for an exact
+ * execution. 1 + the index's place, or 0. */
 static int plan_vector_index(db_stmt_t *s)
 {
     const db_order_t *key;
@@ -3082,13 +3085,18 @@ static int plan_vector_index(db_stmt_t *s)
         if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1 ||
             ix->columns[0] != column->index ||
             (ix->options.metric ? ix->options.metric : DB_VECTOR_L2) != metric) continue;
-        if (vector_integer_interval(s) || !vector_graph_cheaper(s, ix, filter)) return 0;
-        /* The graph proposes the rows; the filter's index is not read. */
-        s->index_probe = NULL;
-        s->index_keys = NULL;
-        s->range_index = NULL;
-        s->range_in = s->range_lower = s->range_upper = NULL;
-        s->range_index_decides = 0;
+        if (vector_integer_interval(s)) return 0;
+        /* Keep the exact path intact. A parameter in the predicate or
+         * window may reverse the price comparison on the next bind. */
+        if (!s->limit_parameter && !s->offset_parameter && !db_vector_graph_cheaper(s, ix, filter, 0)) {
+            const db_instruction_t *code;
+            size_t j;
+            if (!s->predicate) return 0;
+            code = (const db_instruction_t *)DB_VDATA(&s->predicate->code);
+            for (j = 0; j < ds_vec_size(&s->predicate->code); j++)
+                if (code[j].op == OP_PARAM) break;
+            if (j == ds_vec_size(&s->predicate->code)) return 0;
+        }
         return (int)i + 1;
     }
     return 0;

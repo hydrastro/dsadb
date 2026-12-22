@@ -5754,6 +5754,9 @@ static void replica_status(server_t *s, client_t *c, const unsigned char *p, siz
     lags[1] = &c->flush_lag;
     lags[2] = &c->replay_lag;
     for (i = 0; i < 3; i++) {
+        /* A delayed status must not undo progress. Never confirm or
+         * prune history beyond the last record this sender emitted. */
+        if (values[i] < *mine[i] || values[i] >= c->send_next) continue;
         if (values[i] > *mine[i]) {
             ring_record_t *r;
             r = ring_find(s, values[i]);
@@ -5764,8 +5767,8 @@ static void replica_status(server_t *s, client_t *c, const unsigned char *p, siz
     c->reply_time = now;
     c->pinged = 0;
     /* A pgoutput consumer's flush confirms its slot. */
-    if (c->pgoutput && values[1] > c->slot_confirmed) {
-        c->slot_confirmed = values[1];
+    if (c->pgoutput && c->flushed > c->slot_confirmed) {
+        c->slot_confirmed = c->flushed;
         if (now - c->slot_kept_at >= 10.0) keep_slot(s, c);
     }
     /* It asks for a reply: a keepalive at once. */

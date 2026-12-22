@@ -888,15 +888,34 @@ static double clamp(double s)
 
 static double local_selectivity(reorder_t *r, size_t item, const db_expr_t *e, int depth);
 
+/* Only the executor supplies a bound statement. Keep parameters out
+ * of the expression tree shared by successive executions. */
+static int filter_value(const db_stmt_t *bound, const db_expr_t *e, db_value_t *out)
+{
+    const db_parameter_t *p;
+    if (!bound || !e || e->op != OP_PARAM) return constant(e, out);
+    if (e->index >= ds_vec_size(&bound->parameters)) return 0;
+    p = (const db_parameter_t *)ds_vec_at((ds_vec_t *)&bound->parameters, e->index);
+    if (!p->bound) return 0;
+    *out = p->value;
+    return 1;
+}
+
 /* A column's measured share, for both the cost report and vector access.
  * The caller chooses the fallback when the statistics cannot say (-1).
  * An equality on an unbound parameter uses the average frequency. */
 double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value)
 {
+    return db_filter_share(db, cs, op, value, NULL);
+}
+
+double db_filter_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value,
+                       const db_stmt_t *bound)
+{
     db_value_t literal, v, hi;
     double nonnull, share;
     if (!cs || cs->distinct < 0 || !value) return -1;
-    if (!constant(value, &literal)) {
+    if (!filter_value(bound, value, &literal)) {
         if (op == OP_EQ && (value->op == OP_PARAM || value->op == OP_OUTER || value->op == OP_VARIABLE))
             return eq_selectivity(cs, NULL);
         return -1;
@@ -912,7 +931,7 @@ double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const 
     case OP_GT: share = nonnull - below(cs, &v, 1); break;
     case OP_GE: share = nonnull - below(cs, &v, 0); break;
     case OP_BETWEEN:
-        if (!constant(value->next, &literal)) return -1;
+        if (!filter_value(bound, value->next, &literal)) return -1;
         if (literal.type == DB_NULL) return 0;
         if (!comparable(db, cs, &literal, &hi)) return -1;
         share = below(cs, &hi, 1) - below(cs, &v, 0);

@@ -554,17 +554,15 @@ def own_postgres():
     root = tempfile.mkdtemp(prefix="dsadb-fkpg-")
     data = os.path.join(root, "pg")
     port = free_port()
-    subprocess.run([initdb, "-D", data, "-U", "postgres", "-A", "trust", "--no-sync"], check=True,
-                   capture_output=True)
-    with open(os.path.join(data, "postgresql.conf"), "a") as f:
-        f.write("port = %d\nunix_socket_directories = '%s'\nlisten_addresses = ''\n" % (port, root))
+    from postgres_fixture import cluster
+    conninfo = cluster(initdb, root, port)
     subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", data, "-l", os.path.join(root, "log"), "-w", "start"],
                    check=True, capture_output=True)
 
     def stop():
         subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", data, "-m", "immediate", "stop"], capture_output=True)
         shutil.rmtree(root, ignore_errors=True)
-    return "host=%s port=%d user=postgres dbname=postgres" % (root, port), stop
+    return conninfo, stop
 
 
 def through_server():

@@ -9592,6 +9592,44 @@ static db_status_t pushed_access(db_stmt_t *s, int *taken, size_t limit)
     return DB_OK;
 }
 
+/* Match the literal integer interval rule for indexed IN lists at
+ * execution too. An unsigned difference handles both INTEGER extremes.
+ * Larger spans keep the general cost comparison. This only chooses
+ * between access paths. The original predicate is always preserved. */
+static int bound_vector_interval(db_stmt_t *s)
+{
+    const db_expr_t *e;
+    const db_column_t *c;
+    db_value_t v;
+    long lo, hi;
+    unsigned long width, i;
+    unsigned char seen[512];
+    int found;
+    if (!s->range_index || !s->range_in || s->in_programs) return 0;
+    c = (const db_column_t *)ds_vec_at(&s->table->columns, s->range_index->columns[0]);
+    if (c->type != DB_INTEGER) return 0;
+    found = 0;
+    lo = hi = 0;
+    for (e = s->range_in->left->next; e; e = e->next) {
+        if (e->op != OP_PARAM && e->op != OP_LITERAL) return 0;
+        v = bound_value(s, e);
+        if (v.type == DB_NULL) continue;
+        if (v.type != DB_INTEGER) return 0;
+        if (!found || v.u.basic.integer < lo) lo = v.u.basic.integer;
+        if (!found || v.u.basic.integer > hi) hi = v.u.basic.integer;
+        found = 1;
+    }
+    width = (unsigned long)hi - (unsigned long)lo;
+    if (!found || width >= sizeof(seen)) return 0;
+    memset(seen, 0, sizeof(seen));
+    for (e = s->range_in->left->next; e; e = e->next) {
+        v = bound_value(s, e);
+        if (v.type != DB_NULL) seen[(unsigned long)v.u.basic.integer - (unsigned long)lo] = 1;
+    }
+    for (i = 0; i <= width; i++) if (!seen[i]) return 0;
+    return 1;
+}
+
 /* ORDER BY a vector distance LIMIT n through an HNSW index (plan.c's
  * vector_index): the rows the graph finds nearest the query vector are
  * the candidates the top-N weighs, each read and ranked by its exact
@@ -9623,6 +9661,9 @@ static db_status_t vector_access(db_stmt_t *s, int *taken)
         (size_t)s->vector_index > ds_vec_size(&s->table->indexes)) return DB_OK;
     ix = *(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1);
     if ((ix->options.method != DB_METHOD_HNSW && ix->options.method != DB_METHOD_IVFFLAT) || ix->count != 1)
+        return DB_OK;
+    if (bound_vector_interval(s) ||
+        !db_vector_graph_cheaper(s, ix, s->index_probe ? s->index_probe : s->range_index, window))
         return DB_OK;
     key = (const db_order_t *)DB_VDATA(&s->order);
     e = key->expr ? key->expr : ((const db_projection_t *)DB_VDATA(&s->projections))[key->slot].expr;
@@ -10632,7 +10673,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     /* Values pushed into an arm with its own index access: they come
      * first while they hold fewer rows than its index range (when its
      * ordered view is current), or a few; the arm's access otherwise. */
-    if ((stmt->pushed_count || stmt->pushed_range) && !stmt->explain_only &&
+    if (!indexed && (stmt->pushed_count || stmt->pushed_range) && !stmt->explain_only &&
         (stmt->range_index || stmt->period_index || stmt->index_probe || stmt->unique_probe || stmt->bitmap_count ||
          stmt->key_range || stmt->lower_id || stmt->upper_id)) {
         size_t limit, first, end;

@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from feature_probes import CASES
+
 
 def load_module(path):
     spec = importlib.util.spec_from_file_location("dsadb", path)
@@ -24,55 +26,6 @@ SETUP = [
     "INSERT INTO t VALUES (1, NULL, 'x'), (2, 5, 'y'), (3, 5, 'z')",
     "CREATE FUNCTION f41(x INTEGER) RETURNS INTEGER RETURN x",
 ]
-PROBES = {
-    "E061": "SELECT k FROM t WHERE a BETWEEN 1 AND 9 AND s LIKE 'y%' AND k IN (2, 3) AND a IS NOT NULL",
-    "E121": "DECLARE c1 CURSOR FOR SELECT k FROM t",
-    "F041": "SELECT x.k FROM t AS x LEFT JOIN t AS y ON x.a = y.k RIGHT JOIN t AS z ON z.k > x.k",
-    "F222": "INSERT INTO t DEFAULT VALUES",
-    "F292": "CREATE TABLE u1 (a INTEGER UNIQUE NULLS NOT DISTINCT)",
-    "F312": "MERGE INTO t USING (VALUES (9, 1)) AS v(k, a) ON t.k = v.k WHEN NOT MATCHED THEN INSERT VALUES (v.k, v.a, 'm')",
-    "F401": "SELECT * FROM t NATURAL JOIN t AS u FULL JOIN t AS w ON TRUE CROSS JOIN t AS q",
-    "F555": "SELECT CAST(TIME '01:02:03.5' AS TIME(3)), TIMESTAMP '2020-01-01 00:00:00.1234567', "
-            "CAST(TIMESTAMP '2020-01-01 00:00:00' AS TIMESTAMP(2))",
-    "F671": "CREATE TABLE u2 (a INTEGER CHECK (a IN (SELECT k FROM t)))",
-    "F867": "SELECT k FROM t ORDER BY a FETCH FIRST 1 ROW WITH TIES",
-    "S091": "SELECT ARRAY[1, 2][2], CARDINALITY(ARRAY[1, 2])",
-    "S301": "SELECT * FROM UNNEST(ARRAY[1, 2]) WITH ORDINALITY AS u(x, n) ORDER BY n",
-    "T121": "WITH w AS (SELECT k FROM t) SELECT * FROM w",
-    "T131": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
-    "P001": "CREATE MODULE m1 PROCEDURE m1p() BEGIN END; FUNCTION m1f() RETURNS INTEGER RETURN 1; END MODULE",
-    "T321": "CREATE PROCEDURE p1(OUT r INTEGER) BEGIN SELECT COUNT(*) INTO r FROM t; END",
-    "T326": "CREATE FUNCTION f26(n INTEGER) RETURNS TABLE (k INTEGER) RETURN TABLE (SELECT k FROM t WHERE k < n)",
-    "T341": "CREATE FUNCTION f41(x VARCHAR(5)) RETURNS INTEGER RETURN 1",
-    "T471": "CREATE PROCEDURE p71() DYNAMIC RESULT SETS 1 BEGIN "
-            "DECLARE c CURSOR WITH RETURN FOR SELECT k FROM t; OPEN c; END",
-    "T521": "CALL p1(r => NULL)",
-    "T651": "CREATE PROCEDURE p51() BEGIN CREATE TABLE t51 (x INTEGER); INSERT INTO t51 VALUES (1); END",
-    "T652": "CREATE PROCEDURE p52(IN q VARCHAR(80)) BEGIN EXECUTE IMMEDIATE q; END",
-    "T655": "CREATE FUNCTION f55(n INTEGER) RETURNS INTEGER BEGIN RETURN g55(n); END",
-    "T434": "SELECT a FROM t GROUP BY DISTINCT a",
-    "T495": "SELECT k FROM FINAL TABLE (INSERT INTO t VALUES (20, 1, 'f'))",
-    "T491": "SELECT * FROM t, LATERAL (SELECT t.k + 1 AS n) AS l",
-    "T613": "SELECT * FROM t TABLESAMPLE BERNOULLI (50) REPEATABLE (7)",
-    "T616": "SELECT LEAD(a) IGNORE NULLS OVER (ORDER BY k) FROM t WHERE k <= 3 ORDER BY k",
-    "T620": "SELECT SUM(k) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
-    "T625": "SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY s) FROM t WHERE k <= 3",
-    "T641": "UPDATE t SET (a, s) = (1, 'w') WHERE k = 1",
-    "T661": "SELECT 0xFF, 0o17, 0b101",
-    "T662": "SELECT 1_000_000",
-}
-# DDL acceptance-only probes still check that the declarations agree with
-# observed behavior. These representative queries also check exact values.
-RESULTS = {
-    "E061": [(2,)],
-    "S091": [(2, 2)],
-    "S301": [(1, 1), (2, 2)],
-    "T616": [(5,), (5,), (None,)],
-    "T625": [("x,y,z",)],
-    "T661": [(255, 15, 5)],
-    "T662": [(1000000,)],
-}
-
 VIEWS = {
     "sql_features": ("feature_id", "feature_name", "sub_feature_id", "sub_feature_name",
                      "is_supported", "is_verified_by", "comments"),
@@ -124,9 +77,29 @@ def declared_features(rows):
     return parents
 
 
-def expected_rows(probe, got):
-    if probe in RESULTS:
-        same(got, RESULTS[probe])
+def checked_sample(dsadb, steps):
+    checks = 0
+    with dsadb.connect() as db:
+        for sql in SETUP:
+            db.execute(sql)
+        for step in steps:
+            if isinstance(step, str):
+                db.execute(step)
+                continue
+            sql, want = step
+            if isinstance(want, str):
+                try:
+                    db.execute(sql)
+                except dsadb.Error as error:
+                    same(error.sqlstate, want)
+                else:
+                    raise AssertionError(f"expected SQLSTATE {want} for {sql}")
+            else:
+                same(db.execute(sql), want)
+            checks += 1
+    if not checks:
+        raise AssertionError("no checked result")
+    return checks
 
 
 def run_audit(dsadb, report):
@@ -138,10 +111,10 @@ def run_audit(dsadb, report):
         report["features"] = {"declared": len(features),
                               "declared_supported": sum(r["is_supported"] == "YES" for r in features.values()),
                               "subfeature_rows": len(views["sql_features"]) - len(features),
-                              "supported_probe_ids": sorted([*PROBES, "E171"]),
+                              "supported_probe_ids": sorted(CASES),
                               "supported_without_sample_probe": sorted(fid for fid, row in features.items()
                                                                        if row["is_supported"] == "YES"
-                                                                       and fid not in PROBES and fid != "E171")}
+                                                                       and fid not in CASES)}
         add(gates, "feature_metadata", "information_schema", "passed")
         info = {r["implementation_info_name"]: r for r in views["sql_implementation_info"]}
         limits = {r["sizing_name"]: r["supported_value"] for r in views["sql_sizing"]}
@@ -167,29 +140,22 @@ def run_audit(dsadb, report):
                         "WHERE implementation_info_name = 'DEFAULT TRANSACTION ISOLATION'"),
              [(default["integer_value"],)])
         add(gates, "implementation_info", "information_schema", "passed")
-        for sql in SETUP:
-            db.execute(sql)
-        for fid, sql in PROBES.items():
-            try:
-                same(features[fid]["is_supported"], "YES")
-                expected_rows(fid, db.execute(sql))
-            except (AssertionError, KeyError, dsadb.Error) as error:
-                add(gates, fid, "sql_sample", "failed", str(error))
-            else:
-                add(gates, fid, "sql_sample", "passed")
+    # Make newly declared support visible until there is an example,
+    # and keep stale samples from silently claiming unsupported features.
+    for fid in report["features"]["supported_without_sample_probe"]:
+        add(gates, fid, "sql_sample", "not_run", "missing sample")
+    total = 0
+    for fid, steps in sorted(CASES.items()):
         try:
-            same(features["E171"]["is_supported"], "YES")
-            for sql, state in (("SELECT 1 / 0", "22012"), ("SELECT 2147483647 + 1", "22003")):
-                try:
-                    db.execute(sql)
-                except dsadb.Error as error:
-                    same(error.sqlstate, state)
-                else:
-                    raise AssertionError(f"unexpected success: {sql}")
+            same(features[fid]["is_supported"], "YES")
+            checks = checked_sample(dsadb, steps)
         except (AssertionError, KeyError, dsadb.Error) as error:
-            add(gates, "E171", "sql_sample", "failed", str(error))
+            add(gates, fid, "sql_sample", "failed", str(error))
         else:
-            add(gates, "E171", "sql_sample", "passed")
+            total += checks
+            add(gates, fid, "sql_sample", "passed")
+            gates[-1]["assertions"] = checks
+    report["features"]["passed_assertions"] = total
 
 
 def add(gates, name, surface, status, detail=None):
@@ -270,7 +236,7 @@ def load_default():
 
 
 def report_for(args):
-    report = {"schema_version": 1, "sql_reference": "ISO/IEC 9075:2023",
+    report = {"schema_version": 2, "sql_reference": "ISO/IEC 9075:2023",
               "scope": "Engine declarations and selected regression samples; not ISO certification",
               "gates": [], "artifacts": {}, "features": {}, "metadata": {}}
     paths = {key: getattr(args, key) for key in ("module", "cli", "embedded", "sqlcli")}
@@ -295,7 +261,8 @@ def report_for(args):
     executable_gate(report, args.sqlcli, "sqlcli", check_sqlcli)
     report["summary"] = {status: sum(g["status"] == status for g in report["gates"])
                          for status in ("passed", "failed", "not_run")}
-    report["status"] = "failed" if report["summary"]["failed"] else "passed"
+    report["status"] = ("failed" if report["summary"]["failed"] else
+                        "incomplete" if report["summary"]["not_run"] else "passed")
     return report
 
 
@@ -306,6 +273,7 @@ def main():
     parser.add_argument("--cli", help="dsadb binary for shell, live reopen and paged snapshot checks")
     parser.add_argument("--embedded", help="compiled native embedded example")
     parser.add_argument("--sqlcli", help="compiled test-sqlcli binary (ISO Part 3 interface)")
+    parser.add_argument("--require-complete", action="store_true", help="also fail on any unrun gate")
     args = parser.parse_args()
     if args.module is None:
         try:
@@ -323,7 +291,7 @@ def main():
         for gate in report["gates"]:
             if gate["status"] == "failed":
                 print(f"{gate['id']}: {gate['detail']}", file=sys.stderr)
-    return int(report["status"] == "failed")
+    return int(report["status"] == "failed" or (args.require_complete and report["status"] != "passed"))
 
 
 if __name__ == "__main__":

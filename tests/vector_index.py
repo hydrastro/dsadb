@@ -453,6 +453,75 @@ def ivfflat():
         recall_round(db, model, rng, 'l2', 'ivfflat', rounds=15)
 
 
+def rebound_filters():
+    """EXPLAIN ANALYZE executes the same cached statement for each bind."""
+    rng = random.Random(135)
+    rows = [(i, i % 100, int(i % 100 == 1), vec(rng)) for i in range(4000)]
+    with dsadb.connect(memory_limit=1 << 28) as db:
+        db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, bucket INTEGER, rare INTEGER, v VECTOR(%d))" % D)
+        db.executemany("INSERT INTO b VALUES (?,?,?,?)", rows)
+        db.execute("CREATE INDEX b_graph ON b USING hnsw (v)")
+        db.execute("ANALYZE b")
+        q = vec(rng)
+        rank = sorted(rows, key=lambda row: l2(q, row[3]))
+
+        def run(where, args, accepts, want_graph, count=10, offset=0):
+            sql = "SELECT id FROM b WHERE " + where + " ORDER BY v <-> ? LIMIT ? OFFSET ?"
+            params = args + (q, count, offset)
+            stats = db.execute("EXPLAIN ANALYZE " + sql, params)[0]
+            check(stats[13] == "hnsw index", want_graph, ("bound filter", where, args, stats))
+            result = db.execute(sql, params)
+            expected = [(row[0],) for row in rank if accepts(row)]
+            if not want_graph:
+                check(result, expected[offset:offset+count], ("rebound exact", where, args))
+            else:
+                ids = {key for key, in result}
+                check(len(ids), count, "distinct neighbours")
+                check([item for item in expected if item[0] in ids], result, "eligible and ranked")
+
+        for indexed in (False, True):
+            if indexed:
+                db.execute("CREATE INDEX b_rare ON b(rare)")
+                db.execute("CREATE INDEX b_bucket ON b(bucket)")
+                db.execute("ANALYZE b")
+            for value in (1, 0, None, 1, 0):
+                run("rare = ?", (value,), lambda r: r[2] == value, value == 0)
+            for k, off, graph in ((10, 0, True), (10, 400, False), (400, 0, False), (10, 0, True)):
+                run("rare = ?", (0,), lambda r: r[2] == 0, graph, k, off)
+        # With an ordered index, switch between dense and gapped lists
+        # without retaining either decision or the previous query's keys.
+        where = "bucket IN (" + ",".join(["?"] * 96) + ")"
+        dense = list(range(95)) + [None]
+        holes = list(range(94)) + [97, 97]
+        for values, graph in ((dense, False), (holes, True), (dense[::-1], False), ([None] * 96, False)):
+            run(where, tuple(values), lambda r: r[1] in values, graph)
+        db.execute("SET vector_index_scans = off")
+        run("rare = ?", (0,), lambda r: r[2] == 0, False)
+
+
+def deleted_candidates():
+    """Deleted nodes may route searches but must not consume ef_search."""
+    for mode in ("none", "int8"):
+        rng = random.Random(810)
+        with dsadb.connect(memory_limit=1 << 28) as db:
+            db.execute("SET hnsw_quantization = " + mode)
+            db.execute("CREATE TABLE d (id INT PRIMARY KEY, v VECTOR(%d))" % D)
+            rows = [(i, vec(rng)) for i in range(1800)]
+            db.executemany("INSERT INTO d VALUES (?,?)", rows)
+            db.execute("CREATE INDEX dg ON d USING hnsw(v)")
+            sql = "SELECT id FROM d ORDER BY v <-> ? LIMIT 10"
+            db.execute(sql, (vec(rng),))
+            db.execute("DELETE FROM d WHERE id%3=0")
+            for _ in range(30):
+                q = vec(rng)
+                stats = db.execute("EXPLAIN ANALYZE " + sql, (q,))[0]
+                check(stats[13:15], ("hnsw index", 40), ("live candidates", mode, stats))
+                result = [key for key, in db.execute(sql, (q,))]
+                check(len(set(result)), 10, "full neighbourhood")
+                check(all(i % 3 for i in result), True, "only live ids")
+                check(sorted(result, key=lambda i: l2(rows[i][1], q)), result, "live ids ordered")
+
+
 def settings():
     with dsadb.connect() as db:
         check(db.execute("SHOW hnsw_ef_search"), [('40',)], 'ef_search default')
@@ -481,6 +550,8 @@ quantized()
 ivfflat()
 budget()
 settings()
+rebound_filters()
+deleted_candidates()
 
 
 def filtered():

@@ -147,6 +147,18 @@ $(BUILD_DIR)/test-dump-file: tests/dump_file.c src/dump_file.c src/dump_file.h $
 	  -Wl,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat \
 	  -o $@ tests/dump_file.c src/dump_file.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+# Only the probe executable inspects temporary file descriptors.
+$(BUILD_DIR)/test-spill-probe: tests/spill_probe.c $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) \
+  $(BUILD_DIR)/libdsadb.a include/db.h $(BUILD_DIR)/link.flags $(BUILD_DIR)/tls.flags
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(TLS_CFLAGS) -Iinclude $(LDFLAGS) \
+	  -Wl,--wrap=fclose,--wrap=close -o $@ tests/spill_probe.c $(PROGRAM_SOURCES) \
+	  $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS) $(TLS_LIBS)
+
+.PHONY: test-spill-sealing
+test-spill-sealing: $(BUILD_DIR)/test-spill-probe $(PYTHON_MODULE) $(BUILD_DIR)/dsadb $(BUILD_DIR)/libdsadb.so
+	DSADB_SPILL_PROBE=$(abspath $(BUILD_DIR)/test-spill-probe) \
+	  $(PYTHON) -B tests/encryption.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/libdsadb.so)
+
 .PHONY: test-debezium-resume
 # An explicit integration test. Missing Java or connector dependencies fail it.
 test-debezium-resume: $(BUILD_DIR)/dsadb
@@ -396,8 +408,17 @@ $(PYTHON_MODULE): bindings/python/dsadb_module.c bindings/python/graph_methods.i
 
 .PHONY: test-conformance
 test-conformance: $(BUILD_DIR)/dsadb $(BUILD_DIR)/embedded $(BUILD_DIR)/test-sqlcli $(PYTHON_MODULE)
-	$(PYTHON) tests/conformance.py $(abspath $(PYTHON_MODULE)) --cli $(abspath $(BUILD_DIR)/dsadb) \
+	$(PYTHON) tests/conformance.py $(abspath $(PYTHON_MODULE)) --require-complete --cli $(abspath $(BUILD_DIR)/dsadb) \
 	  --embedded $(abspath $(BUILD_DIR)/embedded) --sqlcli $(abspath $(BUILD_DIR)/test-sqlcli)
+	$(PYTHON) -B tests/conformance_checks.py $(abspath $(PYTHON_MODULE))
+
+$(BUILD_DIR)/test-arrow-stream: tests/arrow_stream.c include/db_arrow.h $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/link.flags
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) -o $@ $< \
+	  $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-arrow-stream
+test-arrow-stream: $(BUILD_DIR)/test-arrow-stream
+	./$(BUILD_DIR)/test-arrow-stream
 
 .PHONY: test-vector-ann-python
 test-vector-ann-python: $(PYTHON_MODULE)
@@ -953,7 +974,7 @@ test-release-core: test-conformance test-graph-catalog test-graph-named \
   test-graph-table test-graph-inspect test-graph-properties test-graph-dump \
   test-dump-to test-dump-expratomic test-dump-constraints test-paged-expr \
   test-paged-layout test-json-dump test-json-array test-json-object test-json-format \
-  test-json-serialize test-vector-ann test-vector-ann-python test-vector-roundtrip test-kv \
+  test-json-serialize test-arrow-stream test-vector-ann test-vector-ann-python test-vector-roundtrip test-kv \
   test-multimodel test-multimodel-dump test-atomic-indexed-restore \
   test-atomic-fk-restore test-server-tcp $(BUILD_DIR)/libdsadb.so
 	$(PYTHON) -B tests/sql_json.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)

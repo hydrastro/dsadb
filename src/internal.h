@@ -4960,6 +4960,9 @@ db_status_t db_reorder_joins(db_stmt_t *s);
 /* EXPLAIN (COSTS): each base table's engine, rows and cost after the plan. */
 db_status_t db_plan_costs(db_stmt_t *s);
 double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value);
+double db_filter_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value,
+                       const db_stmt_t *bound);
+int db_vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph, const db_index_t *probe, size_t window);
 unsigned long db_sketch_hash(const db_value_t *value);
 /* A value's 64-bit sort key (spill.c): type DB_DOUBLE keys DOUBLEs, any
  * other INTEGER, BIGINT and DECIMAL of scale 0 in one space; 0 when the

@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from postgres_fixture import TCP, endpoint
 import threading
 import time
 
@@ -85,7 +86,7 @@ class Server:
         args = [PROGRAM]
         if directory:
             args += ["--database", directory]
-        args += ["--serve", "--port", str(self.port), "--socket-dir", self.socket_dir] + list(extra)
+        args += ["--serve", "--port", str(self.port)] + endpoint(self.socket_dir) + list(extra)
         self.process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -519,8 +520,9 @@ def connected():
         contains(out, " n \n---\n 2\n", "a URL's query")
         rc, out, err = shell("host=127.0.0.1 port=%d user=tester dbname=db" % server.port, "-c", "SELECT 3 AS three")
         contains(out, "     3\n", "key=value pairs")
-        rc, out, err = shell("-h", server.socket_dir, "-p", str(server.port), "-U", "tester", "-c", "\\conninfo")
-        contains(out, "via socket in \"%s\"" % server.socket_dir, "a Unix socket")
+        if not TCP:
+            rc, out, err = shell("-h", server.socket_dir, "-p", str(server.port), "-U", "tester", "-c", "\\conninfo")
+            contains(out, "via socket in \"%s\"" % server.socket_dir, "a Unix socket")
         # Errors with the server's position; the session goes on.
         rc, out, err = shell(*server.args(), stdin="SELECT label FROM t WHERE nme = 1;\nSELECT 5 AS five;\n")
         contains(err, "ERROR:  42703: unknown column\nLINE 1: SELECT label FROM t WHERE nme = 1;\n" +
@@ -854,12 +856,17 @@ def real_postgresql():
                           capture_output=True, text=True)
     check(made.returncode, 0, "initdb: " + made.stderr[-500:])
     port = free_port()
-    tls = shutil.which("openssl") and subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout",
+    ssl = subprocess.run([os.path.join(bindir, "postgres"), "-D", data, "-C", "ssl_library"],
+                         capture_output=True, text=True)
+    has_ssl = ssl.returncode != 0 or bool(ssl.stdout.strip())
+    if not has_ssl:
+        print("PostgreSQL built without TLS, skipping its certificate check")
+    tls = has_ssl and shutil.which("openssl") and subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout",
                           os.path.join(data, "server.key"), "-out", os.path.join(data, "server.crt"), "-days", "2",
                           "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
                          capture_output=True).returncode == 0
     with open(os.path.join(data, "postgresql.conf"), "a") as f:
-        f.write("port = %d\nunix_socket_directories = '%s'\nlisten_addresses = '127.0.0.1'\n" % (port, WORK))
+        f.write("port = %d\nunix_socket_directories = '%s'\nlisten_addresses = '127.0.0.1'\n" % (port, "" if TCP else WORK))
         if tls:
             os.chmod(os.path.join(data, "server.key"), 0o600)
             f.write("ssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\n")
@@ -870,7 +877,7 @@ def real_postgresql():
     started = subprocess.run([os.path.join(bindir, "pg_ctl"), "-D", data, "-l", os.path.join(WORK, "pg.log"), "-w",
                               "start"], capture_output=True, text=True)
     check(started.returncode, 0, "pg_ctl start")
-    local = ["-h", WORK, "-p", str(port), "-U", "postgres"]
+    local = ["-h", "127.0.0.1" if TCP else WORK, "-p", str(port), "-U", "postgres"]
     try:
         rc, out, err = shell(*local, "-d", "postgres", "-q", stdin="""
 CREATE ROLE scram_user LOGIN PASSWORD 'scrampw';

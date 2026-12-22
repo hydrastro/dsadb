@@ -54,6 +54,8 @@ typedef struct builder {
 typedef struct stream_state {
     db_stmt_t *stmt;
     size_t width, chunk_rows;
+    const db_batch_t *batch;       /* Remains valid until the next db_next. */
+    size_t cursor;
     builder_t *columns;
     char **names;
     int typed;                     /* Kinds and decimal scales fixed. */
@@ -779,7 +781,7 @@ static int settle(stream_state_t *x)
             db_text_t t;
             int valid;
             valid = (b->valid[r / 8] & (1 << (r % 8))) != 0;
-            t.data = (const char *)b->data + b->offsets[r];
+            t.data = b->data ? (const char *)b->data + b->offsets[r] : "";
             t.size = (size_t)(b->offsets[r + 1] - b->offsets[r]);
             if (!append(x, &d, valid, 0, &t, NULL)) {
                 builder_free(&d);
@@ -797,29 +799,41 @@ static int build_chunk(stream_state_t *x, struct ArrowArray *out, int *empty)
 {
     const db_batch_t *batch;
     db_status_t status;
-    size_t rows, i, r, text;
+    size_t rows, i, r, text, take;
     array_holder_t *h;
     rows = text = 0;
     *empty = 0;
     while (!x->done && rows < x->chunk_rows && text < CHUNK_TEXT) {
-        status = db_next(x->stmt, &batch);
-        if (status == DB_DONE) {
-            x->done = 1;
-            break;
+        /* A caller can request a smaller chunk than the SQL batch.
+         * Drain that batch before fetching again, including after a
+         * schema request has prefetched the first chunk. */
+        if (!x->batch || x->cursor == x->batch->row_count) {
+            status = db_next(x->stmt, &batch);
+            if (status == DB_DONE) {
+                x->done = 1;
+                x->batch = NULL;
+                break;
+            }
+            if (status != DB_ROW) return fail_status(x);
+            if (batch->column_count != x->width) return failure(x, "a batch of another width"), EIO;
+            if (!x->typed && !types_from(x, batch)) return EIO;
+            x->batch = batch;
+            x->cursor = 0;
         }
-        if (status != DB_ROW) return fail_status(x);
-        if (!x->typed && !types_from(x, batch)) return EIO;
-        if (batch->column_count != x->width) return failure(x, "a batch of another width"), EIO;
+        batch = x->batch;
+        take = batch->row_count - x->cursor;
+        if (take > x->chunk_rows - rows) take = x->chunk_rows - rows;
         for (i = 0; i < x->width; i++) {
             const db_vector_t *v;
             v = &batch->columns[i];
-            for (r = 0; r < batch->row_count; r++) {
+            for (r = x->cursor; r < x->cursor + take; r++) {
                 if (!append(x, &x->columns[i], v->valid[r] != 0, v->integers ? v->integers[r] : 0,
                             v->texts ? &v->texts[r] : NULL, v->reals ? &v->reals[r] : NULL))
                     return EIO;
             }
         }
-        rows += batch->row_count;
+        rows += take;
+        x->cursor += take;
         for (i = 0, text = 0; i < x->width; i++)
             text += x->columns[i].size + (x->columns[i].child ? x->columns[i].child->size : 0);
     }
@@ -863,6 +877,8 @@ static int get_schema(struct ArrowArrayStream *s, struct ArrowSchema *out)
     stream_state_t *x;
     size_t i;
     x = (stream_state_t *)s->private_data;
+    memset(out, 0, sizeof(*out));
+    if (x->error[0]) return EIO;
     if (!x->typed && !x->pending && !x->done) {
         int empty, rc;
         rc = build_chunk(x, &x->chunk, &empty);
@@ -888,6 +904,8 @@ static int get_next(struct ArrowArrayStream *s, struct ArrowArray *out)
     stream_state_t *x;
     int empty, rc;
     x = (stream_state_t *)s->private_data;
+    memset(out, 0, sizeof(*out));
+    if (x->error[0]) return EIO;
     if (x->pending) {
         *out = x->chunk;
         memset(&x->chunk, 0, sizeof(x->chunk));
@@ -919,8 +937,8 @@ static void release(struct ArrowArrayStream *s)
     if (x) {
         if (x->pending && x->chunk.release) x->chunk.release(&x->chunk);
         for (i = 0; i < x->width; i++) {
-            builder_free(&x->columns[i]);
-            free(x->names[i]);
+            if (x->columns) builder_free(&x->columns[i]);
+            if (x->names) free(x->names[i]);
         }
         free(x->columns);
         free(x->names);

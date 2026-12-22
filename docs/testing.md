@@ -97,19 +97,45 @@ this report; run the corresponding broader suites for them.
 To save the same evidence in JSON (use the actual module filename):
 
 ```sh
-python3 tests/conformance.py build/python/dsadb*.so --json \
+python3 tests/conformance.py build/python/dsadb*.so --json --require-complete \
   --cli build/dsadb --embedded build/embedded --sqlcli build/test-sqlcli > capability.json
 ```
 
-With only the module, deployment gates say `not_run`, not passed.
-The report includes the engine version and artifact hashes, four raw
-`information_schema` views, sampled feature IDs and individual gate
-statuses. It exits nonzero when a requested gate fails. A YES in the
-metadata is the engine's declaration; a passing probe is evidence for
-that example, not certification for the entire feature. Inspect
-`supported_without_sample_probe` before using this as a readiness
-check for a particular feature. Compatibility syntax and operational
-features should be evaluated separately from ISO/IEC 9075 claims.
+The version 2 report records a separate example for each top-level
+feature declared supported. Examples run in fresh databases, check
+exact results or SQLSTATE values and report the assertion count.
+`supported_without_sample_probe` lists new declarations needing tests.
+Examples cover selected behavior within each feature. They cannot
+establish full standards compliance.
+
+With only the module, the four deployment gates show `not_run` and
+the report status is `incomplete`. Use `--require-complete` to exit
+nonzero on an incomplete run, as `make test-conformance` does. Failed
+assertions always cause a nonzero exit.
+
+## Reliability checks
+
+The server fixtures normally exercise TCP and Unix sockets. Set
+`DSADB_TEST_TCP=1` on hosts without Unix sockets. This explicitly
+omits local trust, local TLS exemption and socket connection checks.
+The private PostgreSQL subscription and foreign key clusters then
+require a generated password over loopback. Missing optional drivers
+can still skip parts of the broader suites.
+
+- `make test-arrow-stream` tests the C stream directly on LP64, including
+  split batches, array ownership and an error after partial delivery.
+- `make test-spill-sealing` uses GNU linker wrapping in a test executable
+  to inspect anonymous files before close. It checks the marker in a
+  plain run and its absence under encryption, without polling `/proc`.
+- `make test-debezium-resume` interrupts the connector before, during and
+  after a SQLite sink transaction. A raw delivery log, an applied-mutation
+  ledger and final rows are checked independently. The fixture uses
+  unique revisions to distinguish repeated mutations. Production sinks
+  need their own stable identities. LSNs alone can repeat within a large
+  commit. This integration requires Java, pydbzengine and psycopg.
+- `python3 tests/pgoutput.py build/dsadb` checks a first slot across
+  restart before any flush, out-of-range feedback and catalog text
+  boundaries. PostgreSQL subscription checks also need initdb and psycopg.
 
 ## The sanitizers
 

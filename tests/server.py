@@ -24,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from postgres_fixture import TCP, endpoint
 import threading
 import time
 
@@ -50,7 +51,7 @@ class Server:
         args = [program]
         if directory:
             args += ["--database", directory]
-        args += ["--serve", "--port", str(self.port), "--socket-dir", self.socket_dir] + list(extra)
+        args += ["--serve", "--port", str(self.port)] + endpoint(self.socket_dir) + list(extra)
         self.process = subprocess.Popen(args, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -942,6 +943,9 @@ def authentication(psycopg, program, root):
     the sessions that log in, SET SESSION AUTHORIZATION refused to them;
     then --auth password."""
     directory = os.path.join(root, "auth")
+    if TCP:
+        subprocess.run([program, "--database", directory, "-e", "ALTER ROLE dsadb PASSWORD 'setup'"],
+                       check=True, capture_output=True)
     server = Server(program, directory, extra=["--auth", "scram-sha-256", "--auth-local", "trust"])
 
     def tcp(user, password, **extra):
@@ -957,7 +961,8 @@ def authentication(psycopg, program, root):
         raise AssertionError(("logged in", user, password))
 
     try:
-        owner = psycopg.connect(host=server.socket_dir, port=server.port, user="dsadb", dbname="db", autocommit=True)
+        owner = psycopg.connect(host="127.0.0.1" if TCP else server.socket_dir, port=server.port,
+                                password="setup" if TCP else None, user="dsadb", dbname="db", autocommit=True)
         owner.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)")
         owner.execute("INSERT INTO ledger VALUES (1, 10), (2, 20)")
         owner.execute("CREATE USER alice PASSWORD 'wonder land'")
@@ -990,20 +995,21 @@ def authentication(psycopg, program, root):
         refused("old", "o", "password authentication failed")
         refused("nobody", "x", "password authentication failed")
         check(tcp("dsadb", "own").execute("SELECT count(*) FROM ledger").fetchone(), (2,), "the owner")
-        # Trust over the socket: a role's privileges; a name that is no role runs as the owner.
-        sock = psycopg.connect(host=server.socket_dir, port=server.port, user="alice", dbname="db", autocommit=True)
-        try:
-            sock.execute("DELETE FROM ledger")
-            raise AssertionError("alice deleted over the socket")
-        except psycopg.errors.InsufficientPrivilege:
-            pass
-        sock.close()
-        refused_sock = None
-        try:
-            psycopg.connect(host=server.socket_dir, port=server.port, user="carol", dbname="db").close()
-        except psycopg.OperationalError as e:
-            refused_sock = str(e)
-        check(refused_sock is not None and "not permitted to log in" in refused_sock, True, "NOLOGIN over trust")
+        if not TCP:
+            # Trust over the socket: a role's privileges; a name that is no role runs as the owner.
+            sock = psycopg.connect(host=server.socket_dir, port=server.port, user="alice", dbname="db", autocommit=True)
+            try:
+                sock.execute("DELETE FROM ledger")
+                raise AssertionError("alice deleted over the socket")
+            except psycopg.errors.InsufficientPrivilege:
+                pass
+            sock.close()
+            refused_sock = None
+            try:
+                psycopg.connect(host=server.socket_dir, port=server.port, user="carol", dbname="db").close()
+            except psycopg.OperationalError as e:
+                refused_sock = str(e)
+            check(refused_sock is not None and "not permitted to log in" in refused_sock, True, "NOLOGIN over trust")
         owner.execute("ALTER ROLE alice NOLOGIN")
         refused("alice", "new one", "not permitted to log in")
         owner.execute("DROP ROLE old")
@@ -1232,7 +1238,7 @@ def catalog(psycopg, program, root):
             "\\dn+": ["app", "public"],
         }
         for command, parts in expected.items():
-            run = subprocess.run([psql, "-h", server.socket_dir, "-p", str(server.port), "-U", "dsadb", "-X",
+            run = subprocess.run([psql, "-h", "127.0.0.1" if TCP else server.socket_dir, "-p", str(server.port), "-U", "dsadb", "-X",
                                   "-c", command], capture_output=True, text=True, timeout=30)
             check((run.returncode, run.stderr), (0, ""), command)
             for part in parts:
@@ -1513,12 +1519,16 @@ def replication(psycopg, program, root):
     primary of another history, and promoted (pg_promote); a base backup
     taken with --base-backup and brought to a time with --recover-from."""
     archive = os.path.join(root, "repl-archive")
+    if TCP:
+        subprocess.run([program, "--database", os.path.join(root, "repl-primary"), "-e", "ALTER ROLE dsadb PASSWORD 'setup'"],
+                       check=True, capture_output=True)
     primary = Server(program, os.path.join(root, "repl-primary"),
                      extra=["--archive", archive, "--auth", "scram-sha-256", "--auth-local", "trust",
                             "--wal-keep-size", "0"])
     replica = None
     try:
-        owner = psycopg.connect(host=primary.socket_dir, port=primary.port, user="dsadb", dbname="db", autocommit=True)
+        owner = psycopg.connect(host="127.0.0.1" if TCP else primary.socket_dir, port=primary.port,
+                                password="setup" if TCP else None, user="dsadb", dbname="db", autocommit=True)
         owner.execute("ALTER ROLE dsadb PASSWORD 'rep secret'")
         owner.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
         owner.execute("INSERT INTO t SELECT x, 'v' || x FROM generate_series(1, 2000) AS g(x)")
@@ -2841,9 +2851,10 @@ def tls(psycopg, program):
         except psycopg.OperationalError as e:
             got = "requires TLS" in str(e)
         check(got, True, "the clear refused over TCP")
-        with psycopg.connect("host=%s port=%d user=tester dbname=db" % (server.socket_dir, server.port),
-                             autocommit=True) as conn:
-            check(conn.execute("SELECT 2").fetchone(), (2,), "the Unix socket needs no TLS")
+        if not TCP:
+            with psycopg.connect("host=%s port=%d user=tester dbname=db" % (server.socket_dir, server.port),
+                                 autocommit=True) as conn:
+                check(conn.execute("SELECT 2").fetchone(), (2,), "the Unix socket needs no TLS")
     finally:
         server.stop()
     other = os.path.join(work, "other.pem")
@@ -2858,7 +2869,7 @@ def psql_and_pgbench(server):
     psql = shutil.which("psql") or "/usr/lib/postgresql/16/bin/psql"
     if not os.path.exists(psql):
         return
-    run = subprocess.run([psql, "-h", server.socket_dir, "-p", str(server.port), "-X", "-A", "-t", "-c",
+    run = subprocess.run([psql, "-h", "127.0.0.1" if TCP else server.socket_dir, "-p", str(server.port), "-X", "-A", "-t", "-c",
                           "SELECT 1 + 1; SELECT 'a' || 'b'"], capture_output=True, text=True, timeout=30)
     check((run.returncode, run.stdout.split()), (0, ["2", "ab"]), run.stderr)
     script = "CREATE TABLE q (id INTEGER PRIMARY KEY, v TEXT);\n\\copy q FROM stdin\n1\tone\n2\ttwo\n\\.\n" \
@@ -3054,6 +3065,8 @@ def pipeline_replies(server):
 
 
 def main():
+    if TCP:
+        print("server TCP mode skips local socket authentication and local TLS exemption")
     program = os.path.abspath(sys.argv[1])
     try:
         import psycopg
