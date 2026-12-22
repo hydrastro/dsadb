@@ -12,7 +12,10 @@ memory keep their slots).
   same, and the replica follows (the renumbering comes with the stream;
   its store keeps it and opens with it), restarted and streaming on;
 - a base backup while one runs: given up, the backup whole; a replica
-  made from a backup taken before one follows it once it streams.
+  made from a backup taken before one follows it once it streams;
+- I/O and engine threads on, the server killed while a background
+  compaction runs and just after its switch: every acknowledged commit
+  is there when it starts again.
 
 Needs psycopg; without it the test is skipped.
 
@@ -249,6 +252,38 @@ def engines(root):
     check("stops" in out, False, out[-400:])
 
 
+def kills(root):
+    path = os.path.join(root, "kills")
+    model = seed(path)
+    extra = ["--set", "compact_ratio=1", "--io-threads", "2", "--engine-threads", "2", "--engine-min-us", "0"]
+    for moment in ("running", "switched"):
+        server = Server(path, extra)
+        try:
+            before = store(server.connect())
+
+            def until(c, moment=moment, before=before):
+                s = store(c)
+                if moment == "running":
+                    return s["background_running"] and s["background_started"] > before["background_started"]
+                return s["background_finished"] > before["background_finished"]
+            model, c = run_writers(server, model, 2, until, reads=True)
+            c.close()
+        finally:
+            server.proc.kill()
+            server.proc.wait(timeout=60)
+        server = Server(path, extra)
+        try:
+            c = server.connect()
+            check(rows_of(c), model, ("every acknowledged commit after a kill", moment))
+            c.close()
+        finally:
+            out = server.stop()
+        check("stops" in out or "engine thread" in out, False, out[-400:])
+    with dsadb.connect(live=path) as db:
+        got = {r[0]: (r[1], r[2]) for r in db.execute("SELECT k, v, s FROM t")}
+    check(got, model, "the rows reopened after the kills")
+
+
 def caught_up(c, r, what):
     deadline = time.time() + 30
     want = c.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
@@ -347,4 +382,5 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as work:
     engines(work)
     with_replica(work)
     backups(work)
+    kills(work)
 print("background compaction in the server: %d checks passed" % CHECKS[0])
