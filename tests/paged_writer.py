@@ -303,6 +303,10 @@ def merged_histories(root):
                 ("DELETE FROM a WHERE k=?", (k,)),
                 ("UPDATE b SET v=? WHERE k=?", (j, k)),
                 ("INSERT INTO b VALUES(?,?) ON CONFLICT DO NOTHING", (k, j)),
+                # Two rows changed, then the third fails its CHECK: the
+                # statement's own records go, the earlier ones stay.
+                ("INSERT INTO a VALUES(?,'u',0),(?,'u',0),(?,'u',1000) ON CONFLICT(k) DO UPDATE "
+                 "SET v=v-excluded.v", (k, k + 1, k + 2)),
             ])
             compare(sql, params)
             if j % 50 == 0:
@@ -314,6 +318,43 @@ def merged_histories(root):
             db.integrity_check()
             db.close()
     print("merged undo records agreed on", comparisons, "statements", flush=True)
+
+
+def merged_overlaps(root):
+    """A slot that two merged records both changed keeps the earlier
+    before-image: rolled back, to a savepoint or whole, it reads as it
+    did before both, and committed, with every change."""
+    path = str(root / "overlaps")
+    seed(path)
+    keys = (1, 2, 3, 4, 1, 5, 2, 6, 1, 7, 3, 3, 8, 1)
+    for end in ("ROLLBACK", "ROLLBACK TO", "COMMIT"):
+        with dsadb.connect(live=path, paged_write=True) as db:
+            before = dict(db.execute("SELECT k, v FROM a"))
+            db.execute("BEGIN")
+            if end == "ROLLBACK TO":
+                db.execute("UPDATE a SET v = v + 100 WHERE k = 9")
+                db.execute("SAVEPOINT s")
+            for k in keys:
+                db.execute("UPDATE a SET v = v + 1 WHERE k = ?", (k,))
+            want = dict(before)
+            for k in keys:
+                want[k] += 1
+            if end == "ROLLBACK TO":
+                want[9] += 100
+            assert dict(db.execute("SELECT k, v FROM a")) == want, ("inside", end)
+            db.execute(end + (" s" if end == "ROLLBACK TO" else ""))
+            if end == "ROLLBACK":
+                want = before
+            elif end == "ROLLBACK TO":
+                want = dict(before)
+                want[9] += 100
+                db.execute("COMMIT")
+            got = dict(db.execute("SELECT k, v FROM a"))
+            assert got == want, (end, {k: (got.get(k), want.get(k)) for k in want if got.get(k) != want.get(k)})
+            db.integrity_check()
+        with dsadb.connect(live=path) as db:
+            assert dict(db.execute("SELECT k, v FROM a")) == want, ("reopened", end)
+    print("merged records that changed one slot twice passed", flush=True)
 
 
 def large(root):
@@ -398,6 +439,7 @@ with tempfile.TemporaryDirectory() as work:
     run(folder)
     random_histories(folder)
     merged_histories(folder)
+    merged_overlaps(folder)
     large(folder)
     guards(folder)
 print("paged writer passed")

@@ -409,6 +409,57 @@ def undo_pages(root):
             p.integrity_check()
 
 
+def merged_undo_pages(root):
+    """One-row statements merge their undo records; under 8 MiB a merged
+    record grows past 64 KiB and goes to the undo pages, which a single
+    one-row record never does. ROLLBACK TO a savepoint between merged
+    runs, the runs after it, ROLLBACK and COMMIT agree with a resident
+    copy, and so does the store reopened."""
+    paged, shadow = root / "merged_paged", root / "merged_shadow"
+    for path, settings in ((paged, ("SET paged_secondary = on",)), (shadow, ())):
+        with dsadb.connect(live=str(path), memory_limit=1 << 30) as db:
+            for sql in settings + SCHEMA:
+                db.execute(sql)
+            db.execute("INSERT INTO t SELECT value, value % 97, 'row ' || CAST(value AS TEXT), value, value "
+                       "FROM generate_series(1, 30000)")
+            db.vacuum_indexed()
+    for end in ("ROLLBACK", "COMMIT"):
+        with dsadb.connect(live=str(paged), paged_write=True, memory_limit=8 << 20) as p, \
+                dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+            pair = (p, r)
+            p.execute("SET paged_secondary = on")
+            for c in pair:
+                c.execute("BEGIN")
+            for k in range(1, 9001):
+                for c in pair:
+                    c.execute("UPDATE t SET a = a + 1 WHERE k = ?", (k,))
+            stats = p.paged_spill_stats
+            check(stats["undo_pages"] > 0, True, ("merged before-images on pages", stats))
+            for c in pair:
+                c.execute("SAVEPOINT s")
+            for k in range(9001, 12001):
+                for c in pair:
+                    c.execute("UPDATE t SET b = 'after' WHERE k = ?", (k,))
+                    if k % 7 == 0:
+                        c.execute("DELETE FROM t WHERE k = ?", (k - 9000,))
+            check(p.execute(ALL), r.execute(ALL), "inside the savepoint")
+            for c in pair:
+                c.execute("ROLLBACK TO s")
+            check(p.execute(ALL), r.execute(ALL), "rolled back to the savepoint past merged records")
+            for k in range(20001, 26001):
+                for c in pair:
+                    c.execute("UPDATE t SET c = c + 1 WHERE k = ?", (k,))
+            check(p.execute(ALL), r.execute(ALL), "runs after the rollback")
+            for c in pair:
+                c.execute(end)
+            check(p.execute(ALL), r.execute(ALL), ("after " + end, p.paged_spill_stats))
+            check(p.paged_spill_stats["undo_pages"], 0, "the undo pages let go")
+            p.integrity_check()
+    with dsadb.connect(live=str(paged), reader=True) as p, \
+            dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        check(p.execute(ALL), r.execute(ALL), "merged undo reopened")
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     counts = history(root)
@@ -417,5 +468,6 @@ with tempfile.TemporaryDirectory() as work:
     inserts(root)
     copies(root)
     undo_pages(root)
+    merged_undo_pages(root)
 print("paged statement batches: %d checks passed (%d done, %d refused)" %
       (CHECKS[0], counts.get("done", 0), counts.get("CONSTRAINT", 0)))
