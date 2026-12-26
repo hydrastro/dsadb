@@ -1205,12 +1205,16 @@ def large_commit(program):
         w.query("CREATE TABLE big (id INTEGER PRIMARY KEY)")
         w.query("CREATE PUBLICATION pb FOR TABLE big")
         conn = Connection(server.port)
-        conn.query("CREATE_REPLICATION_SLOT sb LOGICAL pgoutput")
+        made = conn.query("CREATE_REPLICATION_SLOT sb LOGICAL pgoutput")[0][0][1]
         conn.close()
         w.query("INSERT INTO big VALUES (0)")
         w.query("INSERT INTO big SELECT g FROM generate_series(1, %d) AS t(g)" % rows)
         w.query("INSERT INTO big VALUES (%d)" % (rows + 1))
         w.close()
+        # The slot's row read back as it was written, whatever lies next
+        # to its number in memory: once the store holds the rows.
+        check(slot_row(Writer(server.port, random.Random(0)), "sb")["confirmed_flush_lsn"], made,
+              "the slot where it was made")
 
         def stream(count, confirm=None, at="0/0"):
             """count commits from at, each (Begin's start, the places of its

@@ -2185,12 +2185,19 @@ static db_status_t ensure_hidden(db_t *db)
                       "populated BOOLEAN NOT NULL)", 1, NULL, NULL);
 }
 
-/* An INTEGER cell of a result, 0 for NULL or another type. */
+/* An INTEGER cell of a result, 0 for NULL or another type; a text's bytes
+ * alone (a view need not end where its text does). */
 static long cell_integer(const db_vector_t *v, size_t r)
 {
+    char digits[32];
+    size_t n;
     if (!v->valid[r]) return 0;
     if (v->integers) return v->integers[r];
-    return v->texts ? strtol(v->texts[r].data, NULL, 10) : 0;
+    if (!v->texts) return 0;
+    n = v->texts[r].size < sizeof(digits) - 1 ? v->texts[r].size : sizeof(digits) - 1;
+    memcpy(digits, v->texts[r].data, n);
+    digits[n] = '\0';
+    return strtol(digits, NULL, 10);
 }
 
 static db_status_t number_row(db_t *db, const db_batch_t *b, size_t r, void *user)
