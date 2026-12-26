@@ -143,6 +143,9 @@ class Dsadb(Engine):
     def save(self, path):
         self.db.save(os.fspath(path))
 
+    def save_indexed(self, path):
+        self.db.save_indexed(os.fspath(path))
+
     def close(self):
         self.db.close()
 
@@ -1014,12 +1017,18 @@ def run_concurrency(args, recorder, specs, n):
 
 # ---------------------------------------------------------------- open and native
 
-def run_open(args, recorder, module, snapshot, sqlite_file, n):
+def run_open(args, recorder, module, snapshot, sqlite_file, n, plain_snapshot=None):
     say("open")
     cases = []
     if snapshot and module is not None:
         cases.append(("dsadb-paged", lambda: Dsadb(module, "dsadb-paged", "paged", snapshot=os.fspath(snapshot),
                                                    memory_limit=args.dsadb_memory)))
+    if plain_snapshot and module is not None:
+        # A plain snapshot has no index of its rows: a reader reads them
+        # all as it opens (indexed-snapshots.md).
+        cases.append(("dsadb-paged-plain", lambda: Dsadb(module, "dsadb-paged-plain", "paged",
+                                                         snapshot=os.fspath(plain_snapshot),
+                                                         memory_limit=args.dsadb_memory)))
     if sqlite_file:
         cases.append(("sqlite-file", lambda: Sqlite(os.fspath(sqlite_file), "sqlite-file", "file", readonly=True)))
     for name, factory in cases:
@@ -1525,7 +1534,7 @@ def main():
     reference_name = next((e for e in ("dsadb", "sqlite", "postgres", "mariadb") if e in args.engines), None)
     say("engines: %s; rows: %s; output: %s" % (", ".join(args.engines), args.rows, output))
 
-    snapshot = sqlite_file = None
+    snapshot = plain_snapshot = sqlite_file = None
     largest = None
     for n in args.rows:
         say("data set: %s rows" % format(n, ","))
@@ -1539,8 +1548,13 @@ def main():
             recorder.add(section="load", case="all_tables", engine="dsadb", rows=n, seconds=sum(times.values()),
                          rows_per_second=sum(len(getattr(data, t[2])) for t in TABLES) / sum(times.values()))
             if "dsadb-paged" in args.engines:
-                snapshot = work / ("dsadb-%d.snap" % n)
-                dsadb.save(snapshot)
+                # The format made for paged readers (indexed-snapshots.md):
+                # it opens without reading the rows. The open section
+                # times a plain snapshot too.
+                snapshot = work / ("dsadb-%d.dsix" % n)
+                dsadb.save_indexed(snapshot)
+                plain_snapshot = work / ("dsadb-%d.snap" % n)
+                dsadb.save(plain_snapshot)
                 paged = Dsadb(module, "dsadb-paged", "paged", snapshot=os.fspath(snapshot),
                               memory_limit=args.dsadb_memory)
                 engines_meta["dsadb-paged"] = {"version": dsadb.version, "mode": "paged snapshot reader"}
@@ -1602,7 +1616,7 @@ def main():
                 specs.append(("mariadb", ("mariadb", args.mariadb_defaults, {})))
             run_concurrency(args, recorder, specs, n)
         if n == max(args.rows) and "open" in args.sections:
-            run_open(args, recorder, module, snapshot, sqlite_file, n)
+            run_open(args, recorder, module, snapshot, sqlite_file, n, plain_snapshot)
         for engine in engines:
             if engine.storage == "server":
                 drop_tables(engine, [t[0] for t in TABLES])

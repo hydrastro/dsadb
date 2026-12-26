@@ -22,8 +22,10 @@ and measures each workload on each, in one process, then writes under
 | `results.jsonl` | One record per case and engine: status, ops, p50/p95/p99, mean, rate, and the SQL |
 | `meta.json` | Host, CPU, versions and arguments |
 
-Engines: `dsadb` (in memory, Python module), `dsadb-paged` (a snapshot
-written by `Connection.save` and opened as a paged reader), `sqlite` (in
+Engines: `dsadb` (in memory, Python module), `dsadb-paged` (an indexed
+snapshot written by `Connection.save_indexed` and opened as a paged
+reader; the `open` section also times a plain one, `dsadb-paged-plain`,
+whose reader reads every row as it opens), `sqlite` (in
 memory), `sqlite-file` (the same data in a read-only file), `postgres` and
 `mariadb` (when `PG_DSN` and `MARIADB_DEFAULTS` name servers; the Nix app
 starts private ones with durable settings). Choose with `--engines`.

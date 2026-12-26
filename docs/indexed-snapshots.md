@@ -75,6 +75,15 @@ Per-statement scan statistics count data pager misses during execution.
 
 ## Costs and operating limits
 
+Opening reads the manifest, the schema and the table descriptors, not the
+rows, so it costs about the same whatever the file's size. Here the
+complete benchmark's tables at 100,000 rows (15.5 MB as DSIX) opened in
+0.07 ms and read their first key in 0.015 ms. The same database as an
+ordinary snapshot (10.2 MB) took 39 ms to open, because a reader of that
+format reads every row first, at some 260 MB/s here. Reuse an open
+reader where its snapshot is fresh enough, and use DSIX for readers that
+open often.
+
 The tree uses four pager frames per reader. A streaming cursor uses two
 data frames. Open costs also depend on schema size, number of tables, and
 any tables that need the ordinary path. Full integrity checks intentionally
