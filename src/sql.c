@@ -11974,13 +11974,18 @@ static char *table_alias(parser_t *p);
  * their qualifiers and drop them, and when the relation is itself a view
  * replace each by the expression that view shows. 0: not updatable. */
 static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
-                  const ds_vec_t *inner_columns, size_t depth)
+                  const ds_vec_t *inner_columns, int subqueries, size_t depth)
 {
     db_expr_t *arg, *next;
     size_t i;
     if (!e) return 1;
     if (depth > 4096) return 0;
-    if (e->op == OP_SUBQUERY || e->op == OP_AGG || e->op == OP_WINDOW || e->op == OP_STAR ||
+    /* A subquery in the WHERE of a view over a table (E153) reads that
+     * table's row as its outer row, as the change's WHERE does. Over
+     * another view, the columns it names are that view's, which the
+     * change does not read. */
+    if (e->op == OP_SUBQUERY) return subqueries && !inner;
+    if (e->op == OP_AGG || e->op == OP_WINDOW || e->op == OP_STAR ||
         e->op == OP_PARAM || e->op == OP_DEFAULT || e->op == OP_OUTER || e->op == OP_VARIABLE) return 0;
     if (e->op == OP_COLUMN || e->op == OP_ROW_ID) {
         if (e->qualifier && strcmp(e->qualifier, alias)) return 0;
@@ -11996,8 +12001,8 @@ static int rebase(db_expr_t *e, const char *alias, const view_shape_t *inner,
         return 1;
     }
     for (arg = e->left; arg; arg = arg->next)
-        if (!rebase(arg, alias, inner, inner_columns, depth + 1)) return 0;
-    return rebase(e->right, alias, inner, inner_columns, depth + 1);
+        if (!rebase(arg, alias, inner, inner_columns, subqueries, depth + 1)) return 0;
+    return rebase(e->right, alias, inner, inner_columns, subqueries, depth + 1);
 }
 
 static db_expr_t *both_hold(parser_t *p, db_expr_t *a, db_expr_t *b)
@@ -12014,7 +12019,8 @@ static db_expr_t *both_hold(parser_t *p, db_expr_t *a, db_expr_t *b)
 
 /* Parse a stored view as a simply updatable view (SQL:2023): SELECT
  * [ALL] of columns or expressions FROM one table or updatable view
- * [[AS] alias] [WHERE condition] [WITH [CASCADED | LOCAL] CHECK OPTION].
+ * [[AS] alias] [WHERE condition] [WITH [CASCADED | LOCAL] CHECK OPTION];
+ * the condition of a view over a table may hold subqueries (E153).
  * columns are the view's own; out receives each column's base-table
  * expression, every level's condition, and what WITH CHECK OPTION asks of
  * new rows: CASCADED all conditions below, LOCAL this one and the checks
@@ -12131,8 +12137,8 @@ static int view_shape(parser_t *p, const char *name, const char *text, const ds_
         }
     }
     for (i = 0; i < width; i++)
-        if (!rebase(out->columns[i].expr, alias, from->view_text ? &inner : NULL, &from->columns, 0)) return 0;
-    if (!rebase(where, alias, from->view_text ? &inner : NULL, &from->columns, 0)) return 0;
+        if (!rebase(out->columns[i].expr, alias, from->view_text ? &inner : NULL, &from->columns, 0, 0)) return 0;
+    if (!rebase(where, alias, from->view_text ? &inner : NULL, &from->columns, 1, 0)) return 0;
     out->where = both_hold(&q, where, inner.where);
     out->kind = kind;
     if (q.status != DB_OK) { p->status = q.status; return 0; }

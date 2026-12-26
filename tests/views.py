@@ -595,7 +595,24 @@ def fixed_cases(engine):
     error("CREATE VIEW wbad AS SELECT x.* FROM w", -7)
     # Subqueries, sequences and functions in a view.
     ok("CREATE VIEW wsub AS SELECT a FROM w WHERE a IN (SELECT a FROM w)")
-    error("INSERT INTO wsub VALUES (1)", -8, "view wsub is not updatable")
+    # A subquery in a view's WHERE leaves it updatable (E153): the change
+    # goes to its table, the subquery read as of the statement's start.
+    ok("INSERT INTO wsub VALUES (1)")
+    ok("SELECT COUNT(*) FROM w WHERE a = 1", [(3,)])
+    ok("DELETE FROM wsub WHERE a = 1 AND a NOT IN (SELECT a FROM w WHERE b IS NOT NULL)")
+    ok("DELETE FROM w WHERE b IS NULL")
+    ok("CREATE TABLE ww (a INTEGER, b INTEGER)")
+    ok("INSERT INTO ww VALUES (1, 1), (2, 5), (3, 9)")
+    ok("CREATE VIEW wsub3 AS SELECT a, b FROM ww WHERE b < (SELECT MAX(b) FROM ww) WITH CHECK OPTION")
+    ok("UPDATE wsub3 SET b = b + 1")
+    ok("SELECT a, b FROM ww ORDER BY a", [(1, 2), (2, 6), (3, 9)])
+    error("UPDATE wsub3 SET b = 50 WHERE a = 1", -8, "new row violates WITH CHECK OPTION of view wsub3")
+    ok("CREATE VIEW wsub5 AS SELECT a, b FROM ww WHERE EXISTS (SELECT 1 FROM w WHERE w.a = ww.a)")
+    ok("DELETE FROM wsub5")
+    ok("SELECT a, b FROM ww ORDER BY a", [(2, 6), (3, 9)])
+    # Over another view the subquery's columns are that view's: refused.
+    ok("CREATE VIEW wsub4 AS SELECT a FROM wsub3 WHERE a IN (SELECT a FROM w)")
+    error("DELETE FROM wsub4", -8, "view wsub4 is not updatable")
     ok("CREATE VIEW wsub2 AS SELECT a, (SELECT MAX(b) FROM w) AS m FROM w")
     error("DELETE FROM wsub2", -8, "view wsub2 is not updatable")
     ok("CREATE FUNCTION twice(x INTEGER) RETURNS INTEGER RETURN x * 2")

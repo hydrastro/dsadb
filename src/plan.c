@@ -976,9 +976,12 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         }
         if (expr->op == OP_MAX_CARDINALITY || expr->op == OP_ARRAY_ASSIGN) {
             /* A column's declared maximum (S403), which also bounds the
-             * positions SET a[i] may assign; an array value's is the
-             * implementation's. */
-            expr->value.u.basic.integer = expr->left && expr->left->op == OP_COLUMN &&
+             * positions SET a[i] may assign, or a CAST's to an array type
+             * with one; an array value's is the implementation's. */
+            expr->value.u.basic.integer = expr->left && (expr->left->op == OP_COLUMN ||
+                                                         (expr->op == OP_MAX_CARDINALITY &&
+                                                          (expr->left->op == OP_CAST ||
+                                                           expr->left->op == OP_TRY_CAST))) &&
                                           db_is_collection(expr->left->value.type) ?
                                           expr->left->value.u.cast.cardinality : 0;
         }

@@ -1113,6 +1113,14 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
             if (x <= 0 || y <= 0 || x == 1.0)
                 return db_fail(db, DB_RANGE, ins->offset, "invalid logarithm base or argument");
             r = log(y) / log(x);
+            {
+                /* An exact power's logarithm is its exponent, which the
+                 * quotient of two rounded logarithms can miss by an ulp:
+                 * LOG(10, 1000) is 3, not 2.9999999999999996. */
+                double n;
+                n = floor(r + 0.5);
+                if (n != r && fabs(r - n) < 1e-12 * (fabs(n) > 1.0 ? fabs(n) : 1.0) && pow(x, n) == y) r = n;
+            }
         }
         break;
     case OP_SIN: r = sin(x); break;

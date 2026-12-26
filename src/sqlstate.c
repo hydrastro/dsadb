@@ -152,6 +152,13 @@ static const sqlstate_rule_t rules[] = {
     { DB_CONSTRAINT, "dependent role authorizations exist", "2BP01" },
     { DB_CONSTRAINT, "invalid grant operation", "0LP01" },
     { DB_CONSTRAINT, "the role owns a schema", "2BP01" },
+    /* A view or trigger on what a RESTRICT drop names: PostgreSQL's
+     * dependent objects still exist. */
+    { DB_CONSTRAINT, "; use drop ... cascade", "2BP01" },
+    { DB_CONSTRAINT, "; use drop column ... cascade", "2BP01" },
+    /* A value for a GENERATED ALWAYS identity or a generated column:
+     * PostgreSQL's generated_always. */
+    { DB_CONSTRAINT, "takes only default", "428C9" },
     { DB_CONSTRAINT, "a role cannot have that name", "42939" },
     { DB_DENIED, "invalid role specification", "0P000" },
     { DB_DENIED, "invalid grantor", "0L000" },

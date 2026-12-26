@@ -1197,7 +1197,7 @@ def rules(folder):
     ok("SELECT * FROM heads ORDER BY d", [(10, 2), (40, 0)])
     ok("CREATE VIEW crew AS SELECT d.title, s.who FROM dept AS d, staff(d.id) AS s")
     ok("SELECT COUNT(*) FROM crew", [(4,)])
-    fails("DROP FUNCTION staff RESTRICT", "42000")
+    fails("DROP FUNCTION staff RESTRICT", "2BP01")
     # Result sets (T471): WITH RETURN cursors still open as the procedure
     # ends, in the order they opened, as many as DYNAMIC RESULT SETS.
     def results(sql, want, args=()):
@@ -1261,7 +1261,7 @@ def rules(folder):
     fails("CREATE OR REPLACE FUNCTION grade(p DECIMAL(10,2)) RETURNS VARCHAR(4) RETURN 'x'", "42000")
     fails("SELECT * FROM payroll", "42804")
     ok("CREATE VIEW totals AS SELECT payroll_total(10) AS t")
-    fails("DROP MODULE payroll RESTRICT", "42000")
+    fails("DROP MODULE payroll RESTRICT", "2BP01")
     ok("DROP VIEW totals")
     ok("DROP MODULE payroll RESTRICT")
     fails("SELECT grade(1)", "42883")
