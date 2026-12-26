@@ -454,7 +454,11 @@ cells (pass 1): SELECT "mdx$d1"."mdx$h1l1", (SUM(amount)) FROM "sales" AS "mdx$f
    cells. It needs every hierarchy the shape reads to be a dimension
    table's with a single integer key no two of its rows share, measures
    that roll up, and at most 65,536 key combinations; otherwise the
-   joins run. On a million facts and a thousand shops, revenue and
+   joins run. Keys meet by value, as the join's equality has them:
+   INTEGER, SMALLINT and BIGINT keys on either side, mixed widths and
+   signs included; a dimension or fact key of another type (DECIMAL,
+   DOUBLE PRECISION, text) sends the shape to the join before any cell
+   is counted. On a million facts and a thousand shops, revenue and
    orders by region took 9 ms this way and 110 ms through the join.
 5. The last pass's axes and cells become the rows.
 

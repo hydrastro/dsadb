@@ -2322,6 +2322,7 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
         return db_parse_temporal(db, v->texts[i].data, v->texts[i].size, v->type, 0, out);
     else if (db_is_wide(v->type))
         return db_parse_number(db, v->texts[i].data, v->texts[i].size, 0, v->type, 0, out);
+    else if (v->type == DB_DOUBLE && v->reals) out->u.real = v->reals[i];   /* db_raw_doubles */
     else if (v->type == DB_DOUBLE)
         return db_parse_double(db, v->texts[i].data, v->texts[i].size, 0, out);
     else if (v->type == DB_INTERVAL)

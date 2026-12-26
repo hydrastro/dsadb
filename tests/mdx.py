@@ -29,7 +29,9 @@ Checks:
     dumps, a session that may not read one, incremental_maintenance =
     commit;
   - cells read from the facts grouped by their dimensions' keys
-    (mdx_key_grouping): the answers of the joins, with filters, aggregate
+    (mdx_key_grouping): the answers of the joins, by key types too
+    (INTEGER, SMALLINT and BIGINT keys by value; DECIMAL and DOUBLE keys
+    read by the join), with filters, aggregate
     members, subselects, dangling and NULL keys, and the dimensions it
     leaves to the joins (keys of text, or repeated).
 
@@ -1294,6 +1296,85 @@ def key_grouping(dsadb):
     db.close()
 
 
+KEY_TYPES = ("INTEGER", "SMALLINT", "BIGINT", "DECIMAL(14,2)", "DOUBLE PRECISION")
+
+
+def key_literal(value, kind):
+    """A key as the column's type holds it: clamped to its range; a
+    fraction only where the type has one."""
+    limits = {"SMALLINT": 32767, "INTEGER": 2147483647, "BIGINT": 9223372036854775807, "DECIMAL(14,2)": 999999999999}
+    if value is None:
+        return "NULL"
+    if isinstance(value, float):
+        return repr(value) if kind in ("DECIMAL(14,2)", "DOUBLE PRECISION") else "NULL"
+    top = limits.get(kind)
+    if top is not None:
+        value = max(-top - (kind != "DECIMAL(14,2)"), min(top, value))
+    return str(value)
+
+
+def key_types(dsadb):
+    """Key grouping against the join, by key types: INTEGER, SMALLINT and
+    BIGINT keys meet by value (signs, values past 2^31 and past a long,
+    mixed widths); DECIMAL and DOUBLE keys, fractions among them, go to
+    the join; NULL, unmatched and repeated keys; at the default threshold
+    (10,000 facts, and one fewer) and with it at 1; rollups to a region,
+    the All member, and a cube with an aggregate. The review's doubled
+    total (BIGINT keys 1 and -1) is the first schema."""
+    rng = random.Random(29)
+    keys = [1, -1, 1000, -1000, 7, 2147483648, -2147483649, 9223372036854775807, -9223372036854775808]
+    schemas = [("BIGINT", "BIGINT", [1], [1, -1], 10000)]
+    for _ in range(18):
+        schemas.append((rng.choice(KEY_TYPES), rng.choice(KEY_TYPES), rng.sample(keys, rng.randint(2, 6)),
+                        rng.sample(keys, rng.randint(2, 6)) + [None, 5, 1.5], rng.choice([9999, 10000, 10001, 600])))
+    for n, (dim_type, fact_type, dim_keys, fact_keys, facts) in enumerate(schemas):
+        db = dsadb.connect()
+        q = db.execute
+        # A PRIMARY KEY on half the dimensions; the rest may repeat a key.
+        q("CREATE TABLE d (id %s%s, region TEXT, city TEXT)" % (dim_type, " PRIMARY KEY" if n % 2 == 0 else ""))
+        seen = set()
+        rows = []
+        for i, k in enumerate(dim_keys):
+            literal = key_literal(k, dim_type)
+            if literal in seen and n % 2 == 0:
+                continue
+            seen.add(literal)
+            rows.append("(%s, 'r%d', 'c%d')" % (literal, i % 2, i))
+        if n % 2 and n % 4 == 1:
+            rows.append(rows[0])
+        q("INSERT INTO d VALUES " + ", ".join(rows))
+        q("CREATE TABLE f (k %s, qty INTEGER, amount DOUBLE PRECISION)" % fact_type)
+        values = []
+        for i in range(facts):
+            literal = key_literal(rng.choice(fact_keys), fact_type)
+            values.append("(%s, %d, %r)" % (literal, rng.randint(-3, 9), rng.randint(0, 400) / 8.0))
+        for at in range(0, len(values), 100):
+            q("INSERT INTO f VALUES " + ", ".join(values[at:at + 100]))
+        body = ("DIMENSION place FROM d KEY k REFERENCES id LEVELS (region, city), MEASURE units AS SUM(qty), "
+                "MEASURE orders AS COUNT(*), MEASURE money AS SUM(amount), MEASURE top AS MAX(qty)")
+        q("CREATE CUBE c ON f (%s)" % body)
+        q("CREATE CUBE a ON f (%s, AGGREGATE by_region (place.region))" % body)
+        texts = ["SELECT {[Measures].[units], [Measures].[orders], [Measures].[money], [Measures].[top]} ON 0, "
+                 "[place].[city].Members ON 1 FROM %s",
+                 "SELECT {[Measures].[units], [Measures].[orders]} ON 0, [place].[region].Members ON 1 FROM %s",
+                 "SELECT {[Measures].[units], [Measures].[money]} ON 0, {[place].[All]} ON 1 FROM %s"]
+        for cube in ("c", "a"):
+            for text in texts:
+                text = text % cube
+                q("SET mdx_key_grouping = 0")
+                want = q(text)
+                for setting in (10000, 1):
+                    q("SET mdx_key_grouping = %d" % setting)
+                    same_rows(q(text), want, (dim_type, fact_type, facts, setting, text))
+        # Against SQL itself: the join's units by region.
+        q("SET mdx_key_grouping = 1")
+        got = {r[0]: r[1] for r in q("SELECT [Measures].[units] ON 0, [place].[region].Members ON 1 FROM c")}
+        sql = {r[0]: r[1] for r in q("SELECT region, SUM(qty) FROM f JOIN d ON f.k = d.id GROUP BY region")}
+        for region in got:
+            check(got[region] == sql.get(region), ("units by the join", dim_type, fact_type, region, got, sql))
+        db.close()
+
+
 def wire(program):
     """MDX through the server's PostgreSQL protocol."""
     try:
@@ -1410,6 +1491,7 @@ def main():
     ddl(dsadb)
     aggregates(dsadb)
     key_grouping(dsadb)
+    key_types(dsadb)
     if program:
         wire(program)
     random_runs(dsadb, seed, count)

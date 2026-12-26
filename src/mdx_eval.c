@@ -2523,11 +2523,14 @@ static db_status_t keymap_row(mx_engine_t *e, const db_batch_t *b, size_t row, v
     status = db_vector_cell(e->db, &b->columns[0], row, &key);
     if (status != DB_OK) return status;
     if (key.type == DB_NULL) return DB_OK;
-    if (key.type != DB_INTEGER && key.type != DB_BIGINT) {
+    /* Keys by value as a long: an INTEGER's, a BIGINT's (its digits, not
+     * the word they share), so that INTEGER and BIGINT keys meet as the
+     * join's equality has them. Any other key (a DECIMAL, a DOUBLE, a
+     * BIGINT past a long): the join reads them. */
+    if (!db_value_exact_long(&key, &value)) {
         k->state = -1;
         return DB_OK;
     }
-    value = key.u.basic.integer;
     if (k->count == k->cap) {
         mx_member_t **grown;
         size_t cap;
@@ -2611,6 +2614,7 @@ typedef struct keyed {
     size_t dim_count;
     mx_member_t **members;         /* A row's leaf members, by hierarchy. */
     mx_member_t **probe;
+    int fallback;                  /* A fact key not an integer's: the join reads them. */
 } keyed_t;
 
 static int same_key(const db_value_t *a, const db_value_t *b)
@@ -2668,9 +2672,16 @@ static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, vo
         long value;
         status = db_vector_cell(e->db, &b->columns[i], row, &key);
         if (status != DB_OK) return status;
-        /* A fact without a key or with one no row has: the join drops it. */
-        if (key.type != DB_INTEGER && key.type != DB_BIGINT) return DB_OK;
-        value = key.u.basic.integer;
+        /* A fact without a key: the join drops it. A key of another type
+         * (a column's values share theirs, so this is its first one, and
+         * nothing is counted yet): the join reads them all instead. */
+        if (key.type == DB_NULL) return DB_OK;
+        if (key.type != DB_INTEGER && key.type != DB_BIGINT) {
+            x->fallback = 1;
+            return DB_DONE;
+        }
+        /* A BIGINT past a long: no row's key, as they all fit. */
+        if (!db_value_exact_long(&key, &value)) return DB_OK;
         at = (const size_t *)ds_rh_map_get(&x->maps[i]->rows, &value);
         if (!at) return DB_OK;
         for (j = 0; j < x->dims[i]->hier_count; j++)
@@ -2705,6 +2716,7 @@ static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, vo
  * before. */
 static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
 {
+    mx_member_t *fixed[MDX_MAX_HIERARCHIES];
     size_t need[MDX_MAX_HIERARCHIES], h, i, d, groups;
     int dims[MDX_MAX_HIERARCHIES], other;
     const mx_space_t *sp;
@@ -2773,11 +2785,18 @@ static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
         db_sql_put(&b, "\"mdx$f\".");
         db_sql_put(&b, x.dims[i]->def->fact_keys[0]);
     }
-    for (h = 1; h < e->hier_count; h++)
+    for (h = 1; h < e->hier_count; h++) {
+        fixed[h] = g->fixed[h];
         if (!g->grouped[h] && g->cells[0]->m[h]->kind == MK_REAL) g->fixed[h] = g->cells[0]->m[h];
+    }
     sprintf(text, "cells by keys (pass %lu): ", (unsigned long)e->passes);
     status = run_sql(e, &b, NULL, 0, keyed_row, &x, text);
     db_free(e->db, b.data);
+    if (status == DB_OK && x.fallback) {
+        /* The first fact key told: nothing was counted. */
+        for (h = 1; h < e->hier_count; h++) g->fixed[h] = fixed[h];
+        return DB_OK;
+    }
     *done = 1;
     return status;
 }

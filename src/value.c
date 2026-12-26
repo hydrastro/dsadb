@@ -775,6 +775,11 @@ static int exact_long(const db_value_t *v, long *out)
     return 1;
 }
 
+int db_value_exact_long(const db_value_t *v, long *out)
+{
+    return exact_long(v, out);
+}
+
 /* Bound operands have a common type. NULL sorts below all non-NULL values.
  * INTEGERs and plain strings, the usual operands, compare here without a
  * stack frame; db_compare_mixed takes the rest. */

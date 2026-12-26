@@ -3651,6 +3651,9 @@ db_status_t db_join_add_key(db_stmt_t *s, db_join_t *join, size_t left, size_t r
                             int nulls_match, size_t merged, db_type_t merged_type, int collation);
 void db_close_groups(db_stmt_t *s);
 int db_compare_values(const db_value_t *a, const db_value_t *b);
+/* An INTEGER's or a BIGINT's value as a long, when it fits: 1; 0 for any
+ * other type, a BIGINT past a long, or a scale. */
+int db_value_exact_long(const db_value_t *v, long *out);
 /* db_compare_values for operands other than two INTEGERs or two plain
  * strings. */
 int db_compare_mixed(const db_value_t *a, const db_value_t *b);
