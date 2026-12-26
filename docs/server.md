@@ -1008,8 +1008,8 @@ sink write, resumes from its actual offset file and checks the full
 mutation history, unpublished table, and final rows against the server.
 It needs Java, JPype, pydbzengine and psycopg. The test numbers each
 revision of the same key. Consumers need an idempotent sink or their
-own durable event identity. The key alone cannot distinguish revisions,
-and positions repeat after change 65,534 in one transaction.
+own durable event identity. The key alone cannot distinguish revisions;
+a change's position can, as every change has one of its own.
 
 - Its replication commands: `CREATE_REPLICATION_SLOT name [TEMPORARY]
   LOGICAL pgoutput [EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT]`
@@ -1032,11 +1032,16 @@ and positions repeat after change 65,534 in one transaction.
   its messages take S × 65536 + 1, + 2 and so on in order, its Commit
   message carries the place after them as the commit's LSN and (S + 1) ×
   65536 as its end, and is sent at that end, as PostgreSQL sends it. A
-  commit of more messages than that gives the ones past S × 65536 +
-  65535 that last place, and its commit's LSN too (`tests/pgoutput.py`
-  streams one of 70,000 changes, confirms inside it and at its end, and
-  restarts). Begin carries the
-  commit's LSN. `pg_current_wal_lsn()`, a slot's `confirmed_flush_lsn`
+  commit of more messages than one span's 65,535 places takes as many
+  spans as it needs: the serials before its own are empty segments
+  written with it, and its messages count on from the first of their
+  spans, so each still has a place of its own and they keep their order
+  (`tests/pgoutput.py` streams a commit and a prepared transaction of
+  70,000 changes each, confirms inside both spans and at the end, and
+  restarts). A commit written by an earlier build keeps the positions it
+  had, its changes past place 65,535 sharing that last one; a store with
+  a commit of more spans than one needs this build or a later one to
+  open. Begin carries the commit's LSN. `pg_current_wal_lsn()`, a slot's `confirmed_flush_lsn`
   and `restart_lsn`, `IDENTIFY_SYSTEM`'s position and
   `pg_stat_replication`'s show the end of the last commit they cover.
 - A consumer confirms a commit with its end (as PostgreSQL's subscriber

@@ -553,7 +553,7 @@ static db_status_t apply(db_t *db, db_prepared_xact_t *p)
     memcpy(own, segment, size);
     status = db_segment_to_memory(db, own, size);
     if (status == DB_OK) status = db_delta_replay_bytes(db, own, size);
-    if (status == DB_OK && db->live) status = db_live_append(db, segment, size);
+    if (status == DB_OK && db->live) status = db_live_append_spanned(db, segment, size);
     else if (status == DB_OK) db->stream_serial++;
     db_free(db, segment);
     return status;

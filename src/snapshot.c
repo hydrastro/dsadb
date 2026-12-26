@@ -5763,7 +5763,24 @@ static unsigned long store_slot(snapshot_stream_t *s, const db_table_t *table, u
     return out;
 }
 
-static void write_changes(snapshot_stream_t *s)
+/* The commit's row changes in logical form, while a publication exists
+ * (logical.c), and the spans of places its messages take (1, or more:
+ * db_logical_record_spans). */
+static db_status_t logical_changes(db_t *db, unsigned char **changes, size_t *size, size_t *spans)
+{
+    db_status_t status;
+    *changes = NULL;
+    *size = 0;
+    *spans = 1;
+    if (!db_logical_wanted(db)) return DB_OK;
+    status = db_logical_encode(db, changes, size);
+    if (status == DB_OK && *changes) *spans = db_logical_record_spans(*changes, *size);
+    return status;
+}
+
+/* changes: the commit's logical record (logical_changes), written first
+ * and freed here; spans past one, a record of their count after it. */
+static void write_changes(snapshot_stream_t *s, unsigned char *changes, size_t size, size_t spans)
 {
     db_t *db;
     db_change_t *entry;
@@ -5771,23 +5788,17 @@ static void write_changes(snapshot_stream_t *s)
     size_t i, j, records;
     db = s->db;
     for (i = records = 0; i < ds_vec_size(&db->journal); i++) records += !folded(db, i);
-    /* Logical replication (logical.c): the commit's row changes in
-     * logical form first, while a publication exists. */
-    {
-        unsigned char *changes;
-        size_t size;
-        changes = NULL;
-        size = 0;
-        if (db_logical_wanted(db)) {
-            s->status = db_logical_encode(db, &changes, &size);
-            if (s->status != DB_OK) return;
-        }
-        write_u32(s, records + (changes != NULL));
-        if (changes) {
-            write_byte(s, 18);
-            write_u32(s, size);
-            write_bytes(s, changes, size);
-            db_free(db, changes);
+    write_u32(s, records + (changes != NULL) + (changes != NULL && spans > 1));
+    if (changes) {
+        write_byte(s, 18);
+        write_u32(s, size);
+        write_bytes(s, changes, size);
+        db_free(db, changes);
+        if (spans > 1) {
+            /* The spans the commit takes: the empty serials before it
+             * hold the rest of its messages' places (db_logical_spans). */
+            write_byte(s, 20);
+            write_u32(s, spans);
         }
     }
     for (i = 0; i < ds_vec_size(&db->journal) && s->status == DB_OK; i++) {
@@ -5871,8 +5882,74 @@ static void resume_tail(snapshot_stream_t *s)
     s->version = 2;
 }
 
+/* An empty segment that holds a span of places (tag 20, 0): one of those
+ * before a commit whose messages take more than one (db_logical_spans). */
+static db_status_t write_filler(db_t *db, ds_page_store_t *wal)
+{
+    snapshot_stream_t s;
+    memset(&s, 0, sizeof(s));
+    s.db = db; s.magic = "DSDL"; s.append_store = wal;
+    s.pages_seen = ds_page_store_count(wal);
+    s.write_buffer = tail_buffer(db);
+    if (s.write_buffer == NULL) return db_alloc_error(db);
+    resume_tail(&s);
+    db->delta_tail_valid = 0;
+    s.tee = db_stream_tee(db);
+    write_u32(&s, 1);
+    write_byte(&s, 20);
+    write_u32(&s, 0);
+    if (s.status == DB_OK) finish_page(&s, 1);
+    if (s.status == DB_OK) {
+        db->delta_tail_valid = 1;
+        db->delta_tail_number = s.number;
+    }
+    if (s.status == DB_OK) s.status = db_stream_written(db, 'S');
+    if (s.status == DB_OK) db_stat_wal_write(db, (double)s.total);
+    return s.status;
+}
+
+db_status_t db_delta_fillers(db_t *db, ds_page_store_t *wal, size_t count)
+{
+    db_status_t status;
+    status = DB_OK;
+    while (status == DB_OK && count--) status = write_filler(db, wal);
+    return status;
+}
+
+static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
+                                         db_slot_map_t *maps, size_t map_count, unsigned char *changes,
+                                         size_t changes_size, size_t spans);
+
 static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
                                  db_slot_map_t *maps, size_t map_count)
+{
+    unsigned char *changes;
+    size_t changes_size, spans;
+    unsigned long before;
+    db_status_t status;
+    changes = NULL;
+    changes_size = 0;
+    spans = 1;
+    if (compact) return write_image_or_commit(db, wal, compact, index, maps, map_count, NULL, 0, 1);
+    /* A commit whose messages need more places than one span's: the
+     * empty segments that hold the rest go first. A write that fails
+     * gives their serials back, as the log discards their frames. */
+    before = db->stream_serial;
+    status = logical_changes(db, &changes, &changes_size, &spans);
+    if (status == DB_OK && spans > 1) status = db_delta_fillers(db, wal, spans - 1);
+    if (status != DB_OK) {
+        db_free(db, changes);
+        db_stream_unwritten(db, before);
+        return status;
+    }
+    status = write_image_or_commit(db, wal, 0, index, maps, map_count, changes, changes_size, spans);
+    if (status != DB_OK) db_stream_unwritten(db, before);
+    return status;
+}
+
+static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
+                                         db_slot_map_t *maps, size_t map_count, unsigned char *changes,
+                                         size_t changes_size, size_t spans)
 {
     snapshot_stream_t s;
     db_table_t *table;
@@ -5891,7 +5968,10 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     s.slot_map_count = map_count;
     s.pages_seen = compact ? 0 : ds_page_store_count(wal);
     s.write_buffer = tail_buffer(db);
-    if (s.write_buffer == NULL) return db_alloc_error(db);
+    if (s.write_buffer == NULL) {
+        db_free(db, changes);
+        return db_alloc_error(db);
+    }
     if (!compact) resume_tail(&s);
     db->delta_tail_valid = 0;
     if (!compact) s.tee = db_stream_tee(db);
@@ -5915,7 +5995,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
             write_byte(&s, 1);
             write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
         }
-    } else write_changes(&s);
+    } else write_changes(&s, changes, changes_size, spans);
     if (s.status == DB_OK) finish_page(&s, 1);
     if (compact && s.status == DB_OK) {
         rc = ds_page_store_truncate(wal, s.pages_seen);
@@ -7242,7 +7322,7 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
                 s.read_tee = NULL;
                 image = 1;
             }
-            if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18)
+            if (tag != 2 && tag != 3 && tag != 4 && tag != 12 && tag != 16 && tag != 17 && tag != 18 && tag != 20)
                 s.schema_seen = 1;
             /* A background compaction's marker (tag 16 after its copied
              * commits) holds a serial, which a run's head restores. */
@@ -7275,6 +7355,10 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
                 if (s.status == DB_OK && counting) s.status = db_prepared_marker(db, high, low);
             } else if (tag == 19) {
                 read_renumbering(&s);
+            } else if (tag == 20) {
+                /* The spans of places a commit takes, or an empty segment
+                 * holding one of them (db_logical_spans): nothing to do. */
+                (void)read_u32(&s);
             } else corrupt(&s);
             records--;
         }
@@ -7374,7 +7458,12 @@ db_status_t db_delta_capture(db_t *db, unsigned char **out, size_t *size)
     logged = db->logged_changes;
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = &mem; s.write_buffer = page; s.tee = &tee;
-    write_changes(&s);
+    {
+        unsigned char *changes;
+        size_t changes_size, spans;
+        s.status = logical_changes(db, &changes, &changes_size, &spans);
+        if (s.status == DB_OK) write_changes(&s, changes, changes_size, spans);
+    }
     if (s.status == DB_OK) finish_page(&s, 1);
     db->logged_changes = logged;
     status = s.status;
@@ -7541,6 +7630,8 @@ static unsigned long segment_records(snapshot_stream_t *in, ds_vec_t *slots, int
         } else if (tag == 18) {
             count = read_u32(in);
             if (in->status == DB_OK) read_bytes(in, NULL, (size_t)count);
+        } else if (tag == 20) {
+            (void)read_u32(in);
         } else *stuck = 1;
     }
     return changes;
@@ -8023,6 +8114,8 @@ void db_paged_shadow_segment(db_paged_shadow_t *x, const unsigned char *bytes, s
             unsigned long length;
             length = read_u32(&s);
             read_bytes(&s, NULL, length);
+        } else if (tag == 20) {
+            (void)read_u32(&s);
         } else corrupt(&s);
         records--;
     }

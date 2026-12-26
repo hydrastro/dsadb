@@ -4797,9 +4797,14 @@ int db_temporal_from_seconds(double seconds, db_temporal_t *value);
 /* The change stream, archives, backups, recovery (stream.c, live.c). */
 ds_vec_t *db_stream_tee(db_t *db);
 db_status_t db_stream_written(db_t *db, int kind);
+/* A discarded write's serials past serial given back (db_delta_fillers). */
+void db_stream_unwritten(db_t *db, unsigned long serial);
 void db_stream_synced(db_t *db);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
+/* A commit's bytes this store made (a prepared transaction's), after the
+ * empty segments its places need past one span (db_logical_spans). */
+db_status_t db_live_append_spanned(db_t *db, const unsigned char *bytes, size_t size);
 /* A replica's record of its primary's renumbering (a record 'R'): a
  * segment of its own in the store, the stream's record the renumbering's
  * bytes (live.c, snapshot.c's tag 19). */

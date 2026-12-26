@@ -242,6 +242,21 @@ db_status_t db_stream_written(db_t *db, int kind)
 
 static void archive_append(db_t *db, struct db_archive *a, const pending_t *p);
 
+/* A write the log discarded: the serials past serial, and their records
+ * waiting for the sync, are given back. */
+void db_stream_unwritten(db_t *db, unsigned long serial)
+{
+    size_t n;
+    while (db->stream_pending_ready && (n = ds_vec_size(&db->stream_pending)) != 0) {
+        pending_t *p;
+        p = (pending_t *)ds_vec_at(&db->stream_pending, n - 1);
+        if (p->serial <= serial) break;
+        db_free(db, p->bytes);
+        ds_vec_pop(&db->stream_pending, NULL);
+    }
+    if (db->stream_serial > serial) db->stream_serial = serial;
+}
+
 /* The log is synced: what was written is durable, and goes out. */
 void db_stream_synced(db_t *db)
 {

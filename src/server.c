@@ -5495,10 +5495,15 @@ static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long seria
                          unsigned long micros, const unsigned char *bytes, size_t size)
 {
     unsigned char *messages;
-    size_t n, i, length;
-    unsigned long place;
+    size_t n, i, length, spans;
+    unsigned long place, base, last;
     messages = NULL;
     n = 0;
+    /* A commit of n spans counts its places from the first of the n - 1
+     * empty serials before it (db_logical_spans). */
+    spans = kind == 'S' ? db_logical_spans(bytes, size) : 1;
+    base = DB_LSN_END(serial - spans);
+    last = (unsigned long)spans * (DB_LSN_PLACES + 1UL) - 1UL;
     if (kind == 'S' &&
         db_logical_pgoutput(s->db, c->publication, bytes, size, serial, seconds, micros, &messages, &n) != DB_OK) {
         walsender_fails(s, c, db_last_error(s->db)->sqlstate[0] ? db_last_error(s->db)->sqlstate : "XX000",
@@ -5517,10 +5522,10 @@ static int send_pgoutput(server_t *s, client_t *c, int kind, unsigned long seria
         describes = length && (messages[i + 4] == 'R' || messages[i + 4] == 'Y');
         if (!describes) place++;
         at_place = describes ? place + 1 : place;
-        if (at_place > DB_LSN_PLACES) at_place = DB_LSN_PLACES;
+        if (at_place > last) at_place = last;
         at = begin(&c->held, 'd');
         put_byte(&c->held, 'w');
-        put_int64(&c->held, i + 4 + length >= n ? DB_LSN_END(serial) : (serial << DB_LSN_SHIFT) | at_place);
+        put_int64(&c->held, i + 4 + length >= n ? DB_LSN_END(serial) : base + at_place);
         put_int64(&c->held, DB_LSN_END(db_stream_serial(s->db)));
         put_pg_now(&c->held);
         put_bytes(&c->held, messages + i + 4, length);

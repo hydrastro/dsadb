@@ -163,7 +163,8 @@ def check_history(work, cut, expected):
         assert applied == {("t", *mutation) for mutation in unique}, "ledger missed a mutation"
     finally:
         target.close()
-    assert len(positions) == 65534, len(positions)
+    # Each initial insert has a position of its own, past one span too.
+    assert len(positions) == N, len(positions)
     print(cut, "sink write, unique mutations", len(unique), "duplicates", duplicates,
           "initial insert positions", len(positions), "rows", len(expected), flush=True)
 

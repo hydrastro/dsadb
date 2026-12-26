@@ -751,6 +751,57 @@ static const unsigned char *changes_record(const unsigned char *segment, size_t 
     return p + 5;
 }
 
+/* The places (LSNs) a commit's pgoutput messages may take, in spans of
+ * 65,536 (DB_LSN_SHIFT): its Begin, a Relation for each group of
+ * changes, each row change or truncate, then the commit's own place,
+ * whichever tables a publication sends. One span holds a commit of some
+ * 65,530 changes; a larger one takes as many as it needs: its segment
+ * says how many (tag 20, after its changes), and the serials before it,
+ * as many as it takes more, are empty segments that hold no records but
+ * the tag (snapshot.c), so every message has a place of its own and the
+ * positions keep their order. A change takes a byte at least, so a
+ * record shorter than a span is one span. */
+size_t db_logical_record_spans(const unsigned char *record, size_t length)
+{
+    reader_t r;
+    size_t count, i, j, columns, rows, width, places;
+    int kind;
+    if (length < 65536) return 1;
+    r.at = record;
+    r.end = record + length;
+    r.bad = 0;
+    count = (size_t)take(&r, 4);
+    places = 1;
+    for (i = 0; i < count && !r.bad; i++) {
+        kind = (int)take(&r, 1);
+        (void)take_bytes(&r, (size_t)take(&r, 2));
+        columns = (size_t)take(&r, 2);
+        for (j = 0; j < columns && !r.bad; j++) (void)take_bytes(&r, (size_t)take(&r, 2));
+        rows = (size_t)take(&r, 4);
+        places += 1 + (kind == 'T' ? 1 : rows);
+        width = kind == 'U' ? 2 : 1;
+        /* The rows' cells, as next_change skips them. */
+        for (j = 0; j < rows * width * columns && !r.bad; j++)
+            if (take(&r, 1)) (void)take_bytes(&r, (size_t)take(&r, 4));
+    }
+    /* Places 1 to places + 1 (the commit's) below the spans' end. */
+    return (places + 1) / 65536 + 1;
+}
+
+size_t db_logical_spans(const unsigned char *segment, size_t size)
+{
+    const unsigned char *record, *after;
+    size_t length;
+    unsigned long n;
+    record = changes_record(segment, size, &length);
+    if (!record) return 1;
+    after = record + length;
+    /* A segment written before spans were: one, whatever it holds. */
+    if ((size_t)(segment + size - after) < 5 || *after != 20) return 1;
+    n = get32(after + 1);
+    return n > 1 ? (size_t)n : 1;
+}
+
 /* One change of a record: its extent, kind and table. */
 static int next_change(reader_t *r, const unsigned char **start, int *kind, const char **table, size_t *n)
 {
@@ -1939,7 +1990,7 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
                                 unsigned char **out, size_t *out_size)
 {
     const unsigned char *record;
-    size_t length, count, i, j, k, at, kept, begin_lsn;
+    size_t length, count, i, j, k, at, kept, begin_lsn, spans;
     reader_t r;
     buf_t b;
     db_status_t status;
@@ -1948,6 +1999,7 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
     *out_size = 0;
     record = changes_record(segment, size, &length);
     if (!record || length < 4) return DB_OK;
+    spans = db_logical_spans(segment, size);
     relation = (sent_relation_t *)db_alloc(db, sizeof(*relation));
     if (!relation) return db_alloc_error(db);
     memset(&b, 0, sizeof(b));
@@ -2035,9 +2087,11 @@ db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsign
     if (status == DB_OK && !r.bad && kept) {
         /* Commit: its LSN (its place: one past the messages before it),
          * the end of it (the next serial's start), and its time. Begin's
-         * LSN is the commit's. */
-        unsigned long commit_lsn;
-        commit_lsn = (serial << DB_LSN_SHIFT) | (b.messages + 1 < DB_LSN_PLACES ? b.messages + 1 : DB_LSN_PLACES);
+         * LSN is the commit's. A commit of more spans than one starts at
+         * the first of the empty serials before it (db_logical_spans). */
+        unsigned long commit_lsn, last;
+        last = (unsigned long)spans * (DB_LSN_PLACES + 1UL) - 1UL;
+        commit_lsn = DB_LSN_END(serial - spans) + (b.messages + 1 < last ? b.messages + 1 : last);
         at = message_start(&b);
         put8(&b, 'C');
         put8(&b, 0);

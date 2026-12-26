@@ -61,15 +61,15 @@ def free_port():
 
 
 class Server:
-    def __init__(self, program, directory):
-        self.program, self.directory = program, directory
+    def __init__(self, program, directory, extra=()):
+        self.program, self.directory, self.extra = program, directory, list(extra)
         self.port = free_port()
         self.start()
 
     def start(self):
         self.process = subprocess.Popen([self.program, "--database", self.directory, "--serve", "--host",
-                                         "127.0.0.1", "--port", str(self.port), "--no-socket", "--auth", "trust"],
-                                        stderr=subprocess.PIPE, text=True)
+                                         "127.0.0.1", "--port", str(self.port), "--no-socket", "--auth", "trust"]
+                                        + self.extra, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 20
         while time.time() < deadline:
             try:
@@ -1043,6 +1043,11 @@ def with_postgres(program, seed):
         mine.execute("UPDATE plain SET note = 'TWO' WHERE k = 2")
         mine.execute("DELETE FROM plain WHERE k = 1")
         same("PostgreSQL applying the changes")
+        # A commit of more changes than a span has positions: applied
+        # whole, and what follows it too.
+        mine.execute("INSERT INTO plain SELECT g, 'many' FROM generate_series(10, 70009) AS t(g)")
+        mine.execute("UPDATE plain SET note = 'after many' WHERE k = 10")
+        same("PostgreSQL applying a commit of two spans", 180)
         server.stop()
         server.start()
         mine = psycopg.connect(server.dsn(), autocommit=True)
@@ -1191,14 +1196,16 @@ def slot_feedback(program, perturb=False):
 
 
 def large_commit(program):
-    """A commit of more messages than its span has places (65,534): the
-    first take LSNs of their own, the rest share the last, and the Commit
-    still ends the span. A consumer that confirmed the commit before gets
-    the large one whole again, across a restart; confirming a place
-    inside its span confirms only the commits before it; confirming its
-    end, only what follows comes."""
+    """A commit of more messages than a span has places (65,535) takes
+    two spans: the serial before it is an empty segment, its Begin follows
+    the commit before, each of its changes has a place of its own, in
+    order, its LSN follows them and the Commit ends the second span. A
+    consumer that confirmed the commit before gets the large one whole
+    again, across a restart; confirming a place inside either span
+    confirms only the commits before it; confirming its end, only what
+    follows comes. A prepared transaction as large commits the same way."""
     root = tempfile.mkdtemp(prefix="dsadb-large-")
-    server = Server(program, os.path.join(root, "db"))
+    server = Server(program, os.path.join(root, "db"), ["--max-prepared-transactions", "2"])
     rows = 70000
     try:
         w = Connection(server.port, replication=False)
@@ -1218,8 +1225,9 @@ def large_commit(program):
 
         def stream(count, confirm=None, at="0/0"):
             """count commits from at, each (Begin's start, the places of its
-            changes, its ids, the Commit); nothing more follows. confirm:
-            the flush position reported before the stream ends."""
+            changes, its ids, Begin's final LSN, the Commit, where the Commit
+            was sent); nothing more follows. confirm: the flush position
+            reported before the stream ends."""
             c = Connection(server.port)
             c.start("sb", at, "pb")
             got, pending = [], None
@@ -1238,7 +1246,7 @@ def large_commit(program):
                 start = struct.unpack("!Q", body[1:9])[0]
                 m = decode(body[25:])
                 if m[0] == "B":
-                    pending = (start, [], [])
+                    pending = (start, [], [], m[1])
                 elif m[0] == "I":
                     pending[1].append(start)
                     pending[2].append(int(m[2][0][1][0]))
@@ -1252,31 +1260,58 @@ def large_commit(program):
             c.close()
             return got
 
+        def spanned(commit, before, ids, context):
+            """A commit of two spans right after the commit before ends."""
+            begin, places, got, final, message, sent = commit
+            end = message[3]
+            check(got, ids, (context, "every row, in order"))
+            check(end - before, 2 << 16, (context, "two serials: the empty one and the commit's"))
+            check(begin, before + 1, (context, "Begin at the first place past the commit before"))
+            check(all(a < b for a, b in zip([begin] + places, places)), True,
+                  (context, "every change at a place of its own, in order"))
+            check(places[-1] > before + 65536, True, (context, "the changes in both spans"))
+            check(places[-1] < message[2] < end, True, (context, "the commit's LSN past its changes, before its end"))
+            check(final, message[2], (context, "Begin's final LSN: the commit's"))
+            check(sent, end, (context, "the Commit sent at its end"))
+            return begin, places, end
+
         first = stream(3)
         check([g[2] for g in first], [[0], list(range(1, rows + 1)), [rows + 1]], "every row, in order")
-        begin, places, _, commit, sent = first[1]
-        span = begin >> 16
-        check(begin, (span << 16) | 1, "Begin at the first place of the commit's span")
-        check(places, sorted(places), "places in order")
-        check(all(p >> 16 == span for p in places), True, "every change within the commit's span")
-        check(len(set(places)), 65534, "as many places of their own as the span has")
-        check(places[-1], places[65533], "the changes past them share the last")
-        check(commit[3], (span + 1) << 16, "the Commit's end: the span's end")
-        check(sent, commit[3], "the Commit sent at that end")
-        check(commit[2], places[-1], "the commit's LSN: that last place too")
-        stream(3, confirm=first[0][3][3])
+        before = first[0][4][3]
+        begin, places, end = spanned(first[1], before, list(range(1, rows + 1)), "the large commit")
+        check(first[2][0], end + 1, "the next commit's Begin right past the large one's end")
+        stream(3, confirm=before)
         server.stop()
         server.start()
-        again = stream(2, confirm=places[30000])
-        check([g[2] for g in again], [list(range(1, rows + 1)), [rows + 1]],
-              "from the confirmed commit, across a restart")
-        confirmed = lsn(slot_row(Writer(server.port, random.Random(0)), "sb")["confirmed_flush_lsn"])
-        check(confirmed < begin, True, ("a place inside the span confirms only what came before", lsn_text(confirmed)))
-        whole = stream(2, confirm=commit[3])
+        writer = Writer(server.port, random.Random(0))
+        for place, context in ((places[30000], "the first span"), (places[-1], "the second span")):
+            again = stream(2, confirm=place)
+            check([g[2] for g in again], [list(range(1, rows + 1)), [rows + 1]],
+                  ("a place inside", context, "confirms only the commit before, across a restart"))
+            check(again[0][1], places, ("at the same places", context))
+            confirmed = lsn(slot_row(writer, "sb")["confirmed_flush_lsn"])
+            check(before <= confirmed < begin + (65536 if place > before + 65536 else 0), True,
+                  ("confirmed: what ends before the place", context, lsn_text(confirmed)))
+        whole = stream(2, confirm=end)
         check([g[2] for g in whole], [list(range(1, rows + 1)), [rows + 1]], "the large commit again, whole")
-        check(whole[0][1], places, "at the same places")
-        rest = stream(1)
+        rest = stream(1, confirm=whole[1][4][3])
         check([g[2] for g in rest], [[rows + 1]], "past its end, only what follows")
+        # A prepared transaction of as many changes: its spans too, after
+        # what the store holds when it commits (confirms are commits too).
+        w = Connection(server.port, replication=False)
+        w.query("BEGIN")
+        w.query("INSERT INTO big SELECT g FROM generate_series(%d, %d) AS t(g)" % (rows + 2, 2 * rows + 1))
+        w.query("PREPARE TRANSACTION 'large'")
+        after = lsn(w.query("SELECT pg_current_wal_lsn()")[0][0][0])
+        w.query("COMMIT PREPARED 'large'")
+        w.query("INSERT INTO big VALUES (%d)" % (2 * rows + 2))
+        w.close()
+        prepared = stream(2)
+        _, _, end = spanned(prepared[0], after, list(range(rows + 2, 2 * rows + 2)), "the prepared commit")
+        check(prepared[1][0], end + 1, "and the commit after it")
+        server.stop()
+        server.start()
+        check([g[2] for g in stream(2)][1], [2 * rows + 2], "the same, after a restart")
         server.stop()
     except BaseException:
         if server.process.poll() is None:

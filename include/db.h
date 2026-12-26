@@ -504,6 +504,11 @@ db_status_t db_slots(db_t *db, db_slot_fn fn, void *user);
  * Update, Delete and Truncate, then Commit, its LSN the serial; each with
  * its length (4 bytes, big-endian) before it. None (*out NULL) when the
  * commit changes none of the publications' tables. */
+/* The spans of 65,536 places a commit segment's pgoutput messages take
+ * (1 for any other segment, or one written before spans were), and those
+ * of a commit's change record (tag 18's bytes) as a writer counts them. */
+size_t db_logical_spans(const unsigned char *segment, size_t size);
+size_t db_logical_record_spans(const unsigned char *record, size_t length);
 db_status_t db_logical_pgoutput(db_t *db, const char *publications, const unsigned char *segment, size_t size,
                                 unsigned long serial, unsigned long seconds, unsigned long micros,
                                 unsigned char **out, size_t *out_size);
@@ -581,10 +586,14 @@ db_status_t db_set_change_stream(db_t *db, db_stream_fn fn, void *user);
 unsigned long db_stream_serial(db_t *db);
 /* Positions shown as PostgreSQL's LSNs: serial S's commit spans
  * (S << 16, (S + 1) << 16], its pgoutput messages at S << 16 plus their
- * place in it from 1 (0xFFFF at most), the Commit's at the end;
- * DB_LSN_END(S), the position after it, is where everything up to S
- * ends (what pg_current_wal_lsn shows, and what a consumer confirms for
- * S). DB_LSN_SERIAL(lsn): the last serial wholly before lsn. */
+ * place in it from 1, the Commit's at the end; DB_LSN_END(S), the
+ * position after it, is where everything up to S ends (what
+ * pg_current_wal_lsn shows, and what a consumer confirms for S).
+ * DB_LSN_SERIAL(lsn): the last serial wholly before lsn. A commit whose
+ * messages need more places than a span's 65,535 takes n spans
+ * (db_logical_spans): the n - 1 serials before it are empty segments,
+ * and its messages count from DB_LSN_END(S - n), each at a place of its
+ * own; the formulas above hold as they are. */
 #define DB_LSN_SHIFT 16
 #define DB_LSN_END(serial) (((unsigned long)(serial) + 1UL) << DB_LSN_SHIFT)
 #define DB_LSN_SERIAL(lsn) (((unsigned long)(lsn) >> DB_LSN_SHIFT) ? ((unsigned long)(lsn) >> DB_LSN_SHIFT) - 1UL : 0UL)

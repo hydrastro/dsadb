@@ -519,15 +519,22 @@ db_status_t db_live_commit(db_t *db)
 }
 
 /* A replica's or a recovery's segment: another store's bytes appended and
- * committed as this store's next segment (stream.c). */
-static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t size, int renumbering)
+ * committed as this store's next segment (stream.c); a prepared
+ * transaction's commit, after the empty segments (fillers) that hold the
+ * rest of its places when it takes more than one span (twophase.c). */
+static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t size, int renumbering, size_t fillers)
 {
     db_status_t status;
     ds_page_store_t *wal;
+    unsigned long before;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
-    status = renumbering ? db_delta_write_renumbering(db, wal, bytes, size) : db_delta_write_raw(db, wal, bytes, size);
+    before = db->stream_serial;
+    if (fillers) status = db_delta_fillers(db, wal, fillers);
+    if (status == DB_OK && renumbering) status = db_delta_write_renumbering(db, wal, bytes, size);
+    else if (status == DB_OK) status = db_delta_write_raw(db, wal, bytes, size);
+    if (status != DB_OK) db_stream_unwritten(db, before);
     if (status != DB_OK) {
         ds_page_store_close(wal);
         /* A paged handle needs its committed page source even for the
@@ -546,15 +553,16 @@ static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t si
     return DB_OK;
 }
 
-static db_status_t append_segment(db_t *db, const unsigned char *bytes, size_t size, int renumbering)
+static db_status_t append_segment(db_t *db, const unsigned char *bytes, size_t size, int renumbering,
+                                  size_t fillers)
 {
     db_status_t status;
-    if (db->live->mode != LIVE_WRITER) return append_locked(db, bytes, size, renumbering);
+    if (db->live->mode != LIVE_WRITER) return append_locked(db, bytes, size, renumbering, fillers);
     status = try_lock(db->live->log_fd, LOCK_EX);
     if (status != DB_OK)
         return db_fail(db, status, 0, "cannot append while a reader captures the WAL");
     db->live->limit_hit = 0;
-    status = append_locked(db, bytes, size, renumbering);
+    status = append_locked(db, bytes, size, renumbering, fillers);
     if (status == DB_LIMIT && db->live->limit_hit) {
         ds_wal_store_stats_t info;
         /* The rejected append has no commit marker. DSA has reconstructed
@@ -565,7 +573,7 @@ static db_status_t append_segment(db_t *db, const unsigned char *bytes, size_t s
             status = checkpoint_committed(db);
             if (status == DB_OK) {
                 db->live->limit_hit = 0;
-                status = append_locked(db, bytes, size, renumbering);
+                status = append_locked(db, bytes, size, renumbering, fillers);
             }
         }
         if (status == DB_LIMIT && db->live->limit_hit)
@@ -582,12 +590,19 @@ static db_status_t append_segment(db_t *db, const unsigned char *bytes, size_t s
 
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size)
 {
-    return append_segment(db, bytes, size, 0);
+    return append_segment(db, bytes, size, 0, 0);
+}
+
+db_status_t db_live_append_spanned(db_t *db, const unsigned char *bytes, size_t size)
+{
+    size_t spans;
+    spans = db_logical_spans(bytes, size);
+    return append_segment(db, bytes, size, 0, spans - 1);
 }
 
 db_status_t db_live_append_renumbering(db_t *db, const unsigned char *bytes, size_t size)
 {
-    return append_segment(db, bytes, size, 1);
+    return append_segment(db, bytes, size, 1, 0);
 }
 
 int db_live_directory(db_t *db)

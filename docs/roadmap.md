@@ -34,7 +34,7 @@ parentheses, such as S05, name tasks in the project's planner.
 | Wide column | [CQL](cql.md) compiled into SQL over tables with a key layout, and Cassandra's native protocol (v4) with prepared statements, paging, batches, passwords, TLS, and lz4 or snappy frames. Cell write times and [TTLs](cql.md#write-times-and-ttls): `USING TTL` and `TIMESTAMP`, client timestamps, `WRITETIME`, `default_time_to_live`, expiry and `VACUUM`. DataStax's Python driver and cqlsh are checked against it. | Per-element times in collections, and tombstones that outlive their rows. The write-optimized runs (W03) are a paged writer's; the CQL server writes resident tables. |
 | OLAP | [MDX](mdx.md) over cubes declared on star schemas: calculated members and measures, named sets, slicers, subselects, session `CREATE MEMBER` and `CREATE SET`, level types for `Ytd`, `Qtd`, `Mtd` and `Wtd`, `NON EMPTY` and `DRILLTHROUGH`, answered by SQL over the tables, or from a cube's aggregates, kept as incremental views. A Python model checks random queries and drillthroughs. [Incremental materialized views](sql.md#incremental-materialized-views) keep grouped aggregates (with HAVING), DISTINCT and joined rows from each statement's changes, over self-joins and outer joins too. | Writeback and XMLA. |
 | Vector | Exact SQL metrics; [HNSW indexes](sql.md#hnsw-indexes) by any of pgvector's four distances, whose graph proposes the rows of `ORDER BY` a distance `LIMIT n` and the statement ranks them exactly under its snapshot, `WHERE` and row policies, kept as rows change and in snapshots and compactions, its nodes in floats or eight bits; opt-in native C/Python cosine candidate search. | |
-| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Writes run on one thread; the sockets' reads and writes may go to I/O threads, and reads to engine threads on copies of the database (S12, checked at one to eight). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
+| Server | PostgreSQL's protocol for psql, the drivers and the monitoring tools, and Cassandra's on `--cql-port`; streaming and logical replication, promotion and rewind. PostgreSQL's subscribers read publications through replication slots and `pgoutput`, the slots' history kept across restarts, crashes and compactions, each message at a position of its own however large its commit; a PostgreSQL 16 subscriber is checked against it. A same-host TCP regression covers concurrent commit prefixes, promotion and rewind, and a direct psycopg benchmark measures 1, 2 and 4 same-host clients. | Writes run on one thread; the sockets' reads and writes may go to I/O threads, and reads to engine threads on copies of the database (S12, checked at one to eight). Cross-host failure, TLS and client coverage, replay throughput and fencing are separate evidence. |
 
 ## Local search and transactions
 
@@ -288,19 +288,6 @@ privileges and policies and ranks exactly.
   tests run one to eight engine threads. Writes still run on one thread.
   Left: mixed writes, memory, replay lag and failover measured on a
   larger machine of its own.
-- **Unique positions in very large commits.** Each replication message
-  has its own LSN within its commit's span of 65,536
-  ([the contract](server.md#two-phase-commit-parallel-scans-and-logical-replication)): a commit of more than
-  65,534 messages gives the rest the last one, so a sink that keys rows
-  by LSN alone would merge them; a consumer confirms commit ends, and
-  `START_REPLICATION` from inside a commit sends it again.
-  `tests/debezium.py` follows a publication through Debezium's
-  connector, and `tests/pgoutput.py` streams a commit of 70,000 changes
-  past the cap, resuming inside it and after it. The optional
-  `make test-debezium-resume` checks repeated updates, deletes and
-  reinserts past the cap across consumer interruptions. Redelivery is
-  allowed. Wider spans would change the LSNs consumers have stored, so
-  this waits for a workload that needs it.
 
 ### Query engine and analytics
 
