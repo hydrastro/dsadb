@@ -35,6 +35,7 @@ typedef struct engine_record {
     struct engine_record *next;
     db_stream_record_t r;           /* Its bytes the record's own. */
     int pending;                    /* Engines yet to apply it. */
+    double handed_us;               /* When the copies got it (now_us). */
 } engine_record_t;
 
 typedef struct engine_job {
@@ -57,6 +58,9 @@ typedef struct engine_job {
     volatile int cancel;            /* Set by the server's thread. */
     unsigned long key;              /* Its statement's (its shape's) hash, for the costs. */
     double took;                    /* Microseconds the engine took to run it and write its reply. */
+    /* When it was handed over, when a copy first had its serial, when it
+     * was done (now_us; EPROF_WAIT and the others). */
+    double submitted_us, caught_up_us, done_us;
 } engine_job_t;
 
 /* What a statement takes on an engine, smoothed: one that takes less than
@@ -111,6 +115,11 @@ typedef struct engines {
     unsigned long parses;           /* Of the jobs done there, those that took their Parse. */
     long min_us;                    /* engine_min_us. */
     engine_cost_t costs[ENGINE_COSTS];
+    /* What they measure (EPROF_*, under the lock), and the newest serial a
+     * copy has applied; reads that would have gone but stayed because a
+     * commit waited for its sync (engine_unsynced, this thread's). */
+    wait_hist_t profile[EPROF_COUNT];
+    unsigned long applied_any, unsynced;
 } engines_t;
 
 static void engine_free_job(engine_job_t *job)
@@ -312,9 +321,7 @@ static int engine_bind(engine_job_t *job, db_stmt_t *stmt, short **formats, int 
 /* Microseconds of a clock that only goes forward. */
 static double engine_clock(void)
 {
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
-    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+    return now_us();
 }
 
 /* A job on its engine: its reply in job->out (JOB_DONE), or JOB_PRIMARY
@@ -455,6 +462,8 @@ static void *engine_main(void *argument)
         for (r = pool->records; r && r->r.serial <= e->applied; r = r->next) continue;
         if (r) {
             /* The primary's next change first. */
+            double began, now;
+            began = engine_clock();
             pthread_mutex_unlock(&pool->lock);
             status = db_stream_apply(e->db, &r->r);
             pthread_mutex_lock(&pool->lock);
@@ -463,6 +472,15 @@ static void *engine_main(void *argument)
                         db_last_error(e->db)->message);
                 break;
             }
+            now = engine_clock();
+            hist_add(&pool->profile[EPROF_COPY_LAG], now - r->handed_us);
+            hist_add(&pool->profile[EPROF_APPLY], now - began);
+            if (r->r.serial > pool->applied_any) {
+                /* Jobs waiting for this serial could run from now. */
+                pool->applied_any = r->r.serial;
+                for (job = pool->queue; job; job = job->next)
+                    if (!job->caught_up_us && job->serial <= pool->applied_any) job->caught_up_us = now;
+            }
             r->pending--;
             e->applied = r->r.serial;
             engine_records_prune(pool);
@@ -470,12 +488,19 @@ static void *engine_main(void *argument)
         }
         job = pool->queue;
         if (job && job->serial <= e->applied) {
+            double now;
             pool->queue = job->next;
             if (!pool->queue) pool->queue_tail = &pool->queue;
+            now = engine_clock();
+            if (!job->caught_up_us) job->caught_up_us = now;
+            hist_add(&pool->profile[EPROF_WAIT], now - job->submitted_us);
+            hist_add(&pool->profile[EPROF_CATCH_UP], job->caught_up_us - job->submitted_us);
             e->job = job;
             pthread_mutex_unlock(&pool->lock);
             engine_run(e, job);
             pthread_mutex_lock(&pool->lock);
+            job->done_us = engine_clock();
+            if (job->outcome == JOB_DONE) hist_add(&pool->profile[EPROF_RUN], job->took);
             e->job = NULL;
             job->next = NULL;
             *pool->done_tail = job;
@@ -581,7 +606,7 @@ static int engines_start(server_t *s)
         free(pool);
         return 0;
     }
-    pool->start_serial = pool->handed = db_stream_serial(s->db);
+    pool->start_serial = pool->handed = pool->applied_any = db_stream_serial(s->db);
     for (k = 0; k < count; k++) {
         engine_t *e;
         e = &pool->engines[k];
@@ -641,6 +666,7 @@ static void engines_feed(server_t *s, const db_stream_record_t *r)
     }
     if (copy) {
         copy->pending = pool->alive;
+        copy->handed_us = now_us();
         *pool->records_tail = copy;
         pool->records_tail = &copy->next;
         pthread_cond_broadcast(&pool->work);
@@ -731,10 +757,14 @@ static int engines_eligible(server_t *s, client_t *c, char words[3][32])
     if (strcmp(words[0], "select") && strcmp(words[0], "with") && strcmp(words[0], "values") &&
         strcmp(words[0], "table"))
         return 0;
-    /* A commit not yet handed to the copies (an unsynced one) would be
-     * missing there. */
-    if (db_stream_serial(s->db) != pool->handed) return 0;
     if (db_session_made_temporaries(s->db) || db_session_serializable(s->db)) return 0;
+    /* A commit not yet handed to the copies (an unsynced one) would be
+     * missing there: the read stays (counted: the callers have routed it
+     * by its cost first). */
+    if (db_stream_serial(s->db) != pool->handed) {
+        pool->unsynced++;
+        return 0;
+    }
     return 1;
 }
 
@@ -766,6 +796,8 @@ static void engines_submit(server_t *s, client_t *c, engine_job_t *job)
     pool = s->engines;
     c->engine_job = job;
     pthread_mutex_lock(&pool->lock);
+    job->submitted_us = now_us();
+    if (pool->applied_any >= job->serial) job->caught_up_us = job->submitted_us;
     *pool->queue_tail = job;
     pool->queue_tail = &job->next;
     pthread_cond_signal(&pool->work);
@@ -783,9 +815,9 @@ static int engines_take_query(server_t *s, client_t *c, const char *sql)
     n = strlen(sql);
     if (!one_statement(sql, n)) return 0;
     pgtext_first_words(sql, n, words);
-    if (!engines_eligible(s, c, words)) return 0;
     key = engines_key(sql, n);
     if (!engines_route(s->engines, key, 1)) return 0;
+    if (!engines_eligible(s, c, words)) return 0;
     job = engines_job(s, c, JOB_QUERY, sql);
     if (!job) return 0;
     job->key = key;
@@ -1043,6 +1075,7 @@ static void engines_collect(server_t *s)
             c->engine_job = NULL;
             s->running = c;
             c->rerun = 1;
+            c->started_us = now_us();
             if (job->kind == JOB_QUERY) {
                 if (!run_sql_text_from(s, c, job->sql, 0)) ready(s, c);
             } else {
@@ -1062,6 +1095,7 @@ static void engines_collect(server_t *s)
                 pool->jobs++;
                 if (job->parse) pool->parses++;
                 engines_note(pool, job->key, job->took);
+                if (s->profile) hist_add(&s->profile->hist[PROF_ENGINE_REPLY], now_us() - job->done_us);
                 put_bytes(&c->held, job->out.data, job->out.used);
             } else send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
             if (job->kind == JOB_QUERY) ready_idle(c);
@@ -1069,6 +1103,7 @@ static void engines_collect(server_t *s)
         }
         c->rerun = 0;
         activity_end(s, c, job->kind == JOB_QUERY ? 'Q' : 'E');
+        profile_end(s, c, 0, job->outcome != JOB_PRIMARY);
         if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
         visit_client(s, c);
         engine_free_job(job);
@@ -1092,7 +1127,26 @@ static unsigned long engines_count(server_t *s, int which)
 {
     if (!s->engines) return 0;
     return which == ENGINE_PARSES ? s->engines->parses : which == ENGINE_SENT_BACK ? s->engines->primaries :
-           s->engines->jobs;
+           which == ENGINE_UNSYNCED ? s->engines->unsynced : s->engines->jobs;
+}
+
+/* What the engine threads measured (EPROF_*): none without them. */
+static void engines_profile(server_t *s, int which, wait_hist_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!s->engines || which < 0 || which >= EPROF_COUNT) return;
+    pthread_mutex_lock(&s->engines->lock);
+    *out = s->engines->profile[which];
+    pthread_mutex_unlock(&s->engines->lock);
+}
+
+static void engines_profile_reset(server_t *s)
+{
+    if (!s->engines) return;
+    pthread_mutex_lock(&s->engines->lock);
+    memset(s->engines->profile, 0, sizeof(s->engines->profile));
+    s->engines->unsynced = 0;
+    pthread_mutex_unlock(&s->engines->lock);
 }
 
 /* pg_cancel_backend or a CancelRequest for a connection whose job runs. */

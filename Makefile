@@ -363,6 +363,11 @@ bench-window-clients: $(BUILD_DIR)/dsadb
 bench-engine-threads: $(BUILD_DIR)/dsadb
 	$(PYTHON) -B bench/engine_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
+# Where the server's time goes: its waits and lags by path (bench/server_profile.py).
+.PHONY: bench-server-profile
+bench-server-profile: $(BUILD_DIR)/dsadb
+	$(PYTHON) -B bench/server_profile.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
+
 # The hybrid planner's candidate choice against each list forced (bench/hybrid_calibrate.py).
 .PHONY: bench-hybrid-calibrate
 bench-hybrid-calibrate: $(PYTHON_MODULE)
@@ -541,6 +546,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/io_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/engine_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/prepared_waits.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/server_profile.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/background_server.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/debezium.py $(abspath $(BUILD_DIR)/dsadb)

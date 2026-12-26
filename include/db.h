@@ -567,6 +567,9 @@ void db_set_statement_source(db_t *db, db_statement_fn source, void *user);
 long db_log_min_duration(db_t *db);
 /* log_statement for the running session: 0 none, 1 ddl, 2 mod, 3 all. */
 int db_log_statement(db_t *db);
+/* When pg_stat_reset() last ran (seconds since 1970; the open's time
+ * before): a server resets its own counters with the engine's. */
+double db_stats_reset_time(const db_t *db);
 
 /* The change stream: every write of a live store, numbered, handed out
  * once the log is synced (kind 'S': a segment, its records in bytes; 'P':

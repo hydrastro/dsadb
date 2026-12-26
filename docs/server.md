@@ -327,6 +327,74 @@ reach the copies, and a long read must be cancellable. Finally, quick
 reads must stay and slow ones go, and pgbench's read-only run must
 succeed in each protocol mode.
 
+### Waits and lags
+
+The server measures where its statements' time goes, and how far the
+engine threads' copies run behind. Each of these SHOW names answers
+`count=N mean_us=... p50_us=... p99_us=... max_us=...`, in microseconds
+since the server started or since the last `pg_stat_reset()`; the
+quantiles come from a histogram of four buckets to each power of two, so
+they are within a quarter:
+
+| SHOW | What it counts |
+|---|---|
+| `server_read_queue`, `server_write_queue` | A statement's queue: from its bytes' arrival until it ran, less its waits for other transactions. For TCP the arrival is the kernel's time, so the time its bytes spent in the socket while a round ran counts too. Reads begin with SELECT, WITH, VALUES, TABLE, SHOW, EXPLAIN or FETCH and commit nothing; the rest (writes, transaction control, DDL) count as writes |
+| `server_read_run`, `server_write_run` | Its run on the server's engine |
+| `server_lock_wait` | A statement's waits for another transaction: a row lock, or the database a transaction holds |
+| `server_sync` | Each round's sync of the log |
+| `server_sync_wait` | A commit, from its end until the round's sync: its reply waits that long |
+| `engine_wait` | A read handed to the engine threads, until one ran it |
+| `engine_catch_up` | The part of that wait until a copy had applied every commit the read must see |
+| `engine_run` | Its run there, its reply written |
+| `engine_reply` | Its reply, from done until the server's thread took it |
+| `engine_copy_lag` | Each change record, from its sync until each copy applied it |
+| `engine_apply` | The apply itself |
+
+`SHOW engine_unsynced` counts the reads that would have gone to an
+engine thread but stayed because a commit was waiting for its sync (the
+copies did not have it yet). CQL's statements are not counted.
+
+`make bench-server-profile` (`bench/server_profile.py`) runs pgbench's
+TPC-B-like writes, range reads over 10,000 accounts, and both at once
+(half the clients each), resets the counts before each run, and prints
+each path with the share each part takes. Here (two cores shared with
+pgbench, scale 2, 10 s a run):
+
+| Run | Engine threads | tps | Where the time went |
+|---|---:|---|---|
+| Writes, 8 clients | 0 | 5,527 | A write statement: waits for others 54%, queue 36%, sync wait 7%, run 3% |
+| Writes, 32 clients | 0 | 4,354 | Waits for others 90% |
+| Reads, 8 clients | 0 | 1,637 | Queue 3.2 ms, run 0.59 ms |
+| Reads, 8 clients | 2 | 2,475 | A read on an engine: wait for an engine 68%, run 24% |
+| Reads, 32 clients | 2 | 2,065 | Wait for an engine 92% |
+| Both, 8 clients | 0 | 176 reads, 22 writes | A write: queue 79%, behind the reads on the one thread |
+| Both, 8 clients | 2 | 50 reads, 1,754 writes | A read: run 51% (44 ms), wait 35%; a copy's lag 25 ms, its apply 14 µs |
+
+What dominates:
+
+- Writes wait for each other. TPC-B updates one of `scale` branch rows
+  in each transaction, so a write statement's time goes to row locks
+  (54% of its mean at 8 clients, 90% at 32), then to its queue; the
+  sync (60 to 80 µs here) and the run (5 µs) are small.
+- Reads on the engine threads wait for a free one once the readers
+  outnumber the threads (68% of their time at 8 clients, 92% at 32).
+  More threads on more cores shorten that wait; the hand-over itself
+  (the queue here and the reply) costs 0.1 to 0.3 ms.
+- Under writes, the same range read takes 44 ms instead of 0.77 ms. Each
+  write ends the column mirror the read was answered from, and pgbench
+  adds its primary keys with `ALTER TABLE` after loading, which leaves
+  the table without the primary key's range path (a table created with
+  its key reads such a range in 0.3 ms, with writes or without). The
+  copies' records then wait for those reads: a lag of 25 ms, of which
+  the apply is 14 µs.
+- Without engine threads, those reads run on the server's one thread,
+  and the writes queue behind them (22 tps).
+
+`tests/server_profile.py` checks the counts over the protocol: one queue,
+run and sync wait for each write, a row lock's wait, the engine reads'
+waits and runs and each copy's applies, a read kept back by its commit's
+sync, and `pg_stat_reset()`.
+
 ## Passwords (SCRAM-SHA-256), psql's `\d`, and pg_stat_statements
 
 `dsadb --serve --auth scram-sha-256` asks every connection for its

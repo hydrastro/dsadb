@@ -286,8 +286,10 @@ privileges and policies and ranks exactly.
   the primary's change records; both are off by default. An unnamed
   statement's Parse goes to the engine thread with its Bind, and the
   tests run one to eight engine threads. Writes still run on one thread.
-  Left: mixed writes, memory, replay lag and failover measured on a
-  larger machine of its own.
+  The server [measures](server.md#waits-and-lags) its statements' queues,
+  their waits for each other and the syncs, and the copies' lag. Left:
+  mixed writes, memory, replay lag and failover measured on a larger
+  machine of its own.
 
 ### Query engine and analytics
 

@@ -41,12 +41,14 @@
 #include <sys/epoll.h>
 #define SERVER_EPOLL 1
 #endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -533,6 +535,35 @@ typedef struct portal {
     unsigned char *widths;          /* Binary INTEGER columns' bytes (integer_widths), or NULL. */
 } portal_t;
 
+/* What the server measures (SHOW server_read_queue and the others): a
+ * count, a sum, the largest and a histogram of microseconds, four buckets
+ * to each power of two, so that a bucket's values are within a quarter of
+ * each other. */
+#define HIST_BUCKETS 160
+
+typedef struct wait_hist {
+    unsigned long count, buckets[HIST_BUCKETS];
+    double total, max;
+} wait_hist_t;
+
+/* The server's own: its statements' queues and runs, reads and the
+ * others; waits for other transactions; the round's syncs, and what
+ * commits waited for them; the engine threads' replies, from done until
+ * this thread took them. */
+enum {
+    PROF_READ_QUEUE, PROF_WRITE_QUEUE, PROF_READ_RUN, PROF_WRITE_RUN, PROF_LOCK, PROF_SYNC, PROF_SYNC_WAIT,
+    PROF_ENGINE_REPLY, PROF_COUNT
+};
+
+/* Reset with pg_stat_reset() (when db_stats_reset_time moves); the
+ * round's commits' ends, whose replies wait for its sync. */
+typedef struct server_profile {
+    wait_hist_t hist[PROF_COUNT];
+    double reset_at;
+    double *commit_ends;
+    size_t commit_count, commit_capacity;
+} server_profile_t;
+
 /* ---- connections ------------------------------------------------------- */
 
 typedef struct client {
@@ -668,6 +699,13 @@ typedef struct client {
     /* Its statement runs on an engine thread (engines.inc): nothing more
      * is read until it is done. */
     struct engine_job *engine_job;
+    /* What its statement waited for (server_profile_t): when its bytes
+     * came (the kernel's time for TCP: stamped), when it began waiting
+     * for another transaction (0: it does not), its waits for others so
+     * far, its queue before it first ran, when its run began, and whether
+     * it reads (read_statement). */
+    double arrived_us, blocked_us, lock_us, queue_us, started_us;
+    int stamped, reads;
 } client_t;
 
 typedef struct server {
@@ -769,13 +807,21 @@ typedef struct server {
     size_t type_capacity;
     struct engines *engines;        /* Engine threads (engines.inc), or NULL. */
     int engines_woken;              /* Their wake pipe was ready: jobs came back. */
+    server_profile_t *profile;      /* What it measures (NULL: nothing). */
 } server_t;
 
 /* Engine threads (engines.inc, below). */
 static void engines_feed(server_t *s, const db_stream_record_t *r);
 static int engines_alive(server_t *s);
-enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES };
+enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES, ENGINE_UNSYNCED };
 static unsigned long engines_count(server_t *s, int which);
+/* What the engine threads measure: a record's lag from its sync until a
+ * copy applied it, the apply itself, a statement's wait from its hand-over
+ * until it ran and the part of it spent until a copy had applied its
+ * serial, and its run (engines.inc). */
+enum { EPROF_COPY_LAG, EPROF_APPLY, EPROF_WAIT, EPROF_CATCH_UP, EPROF_RUN, EPROF_COUNT };
+static void engines_profile(server_t *s, int which, wait_hist_t *out);
+static void engines_profile_reset(server_t *s);
 static void engines_cancel(client_t *c);
 static void engines_forget(client_t *c);
 static int engines_peek(client_t *c, size_t at, int *type, const unsigned char **body, size_t *size);
@@ -2156,6 +2202,166 @@ static double now_seconds(void)
     return (double)t.tv_sec + (double)t.tv_usec / 1e6;
 }
 
+/* ---- what the server measures (server_profile_t) ----------------------- */
+
+/* A monotonic clock in microseconds (any thread reads it). */
+static double now_us(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3;
+}
+
+/* A time's bucket: [0, 1), [1, 2), [2, 3) and [3, 4) microseconds, then
+ * four to each power of two: [4, 5) ... [8, 10), [10, 12) ... */
+static size_t hist_bucket(double us)
+{
+    int e;
+    size_t i;
+    if (us < 4) return us < 1 ? 0 : (size_t)us;
+    /* us = m 2^e with m in [0.5, 1): its power of two is 2^(e - 1), and
+     * us / 2^(e - 3) in [4, 8) tells the quarter. */
+    (void)frexp(us, &e);
+    i = 4 * (size_t)(e - 2) + (size_t)(ldexp(us, 3 - e) - 4);
+    return i < HIST_BUCKETS ? i : HIST_BUCKETS - 1;
+}
+
+/* The end of a bucket's values (not among them). */
+static double hist_upper(size_t i)
+{
+    if (i < 4) return (double)(i + 1);
+    return ldexp((double)(5 + i % 4), (int)(i / 4) - 1);
+}
+
+static void hist_add(wait_hist_t *h, double us)
+{
+    if (us < 0) us = 0;
+    h->count++;
+    h->total += us;
+    if (us > h->max) h->max = us;
+    h->buckets[hist_bucket(us)]++;
+}
+
+/* The q quantile: its bucket's end, or the largest time when that is less,
+ * in whole microseconds (never above the largest). */
+static double hist_quantile(const wait_hist_t *h, double q)
+{
+    unsigned long want, seen;
+    size_t i;
+    double end;
+    want = (unsigned long)ceil(q * (double)h->count);
+    if (want < 1) want = 1;
+    for (i = 0, seen = 0; i + 1 < HIST_BUCKETS; i++) {
+        seen += h->buckets[i];
+        if (seen >= want) break;
+    }
+    end = hist_upper(i);
+    return floor(end < h->max ? end : h->max);
+}
+
+/* SHOW's text of one: count=N mean_us=... p50_us=... p99_us=... max_us=... */
+static void hist_text(const wait_hist_t *h, char *out)
+{
+    if (!h->count) {
+        strcpy(out, "count=0");
+        return;
+    }
+    sprintf(out, "count=%lu mean_us=%.1f p50_us=%.0f p99_us=%.0f max_us=%.1f", h->count,
+            h->total / (double)h->count, hist_quantile(h, 0.5), hist_quantile(h, 0.99), h->max);
+}
+
+/* A statement that reads, by its first word: SELECT, WITH, VALUES, TABLE,
+ * SHOW, EXPLAIN or FETCH (one that writes after all counts with the
+ * others: profile_end). */
+static int read_statement(const char *sql, size_t n)
+{
+    static const char *const reads[] = {"select", "with", "values", "table", "show", "explain", "fetch"};
+    char words[3][32];
+    size_t i;
+    if (!sql) return 0;
+    pgtext_first_words(sql, n, words);
+    for (i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+        if (!strcmp(words[0], reads[i])) return 1;
+    return 0;
+}
+
+/* A statement's run begins (activity_start; a run again after a wait for
+ * another transaction too): the waits before it. Its queue is the time
+ * from its bytes' arrival less those waits. */
+static void profile_start(client_t *c, const char *sql, size_t n)
+{
+    double now;
+    now = now_us();
+    if (!c->rerun) c->lock_us = 0;
+    if (c->blocked_us) {
+        if (now > c->blocked_us) c->lock_us += now - c->blocked_us;
+        c->blocked_us = 0;
+    }
+    if (!c->rerun) {
+        c->queue_us = c->arrived_us && now - c->arrived_us > c->lock_us ? now - c->arrived_us - c->lock_us : 0;
+        c->reads = read_statement(sql, n);
+    }
+    c->started_us = now;
+}
+
+/* A statement ended (wrote: it committed a change, whose reply waits for
+ * the round's sync): its queue, its waits for others and its run (none
+ * here when an engine thread ran it: elsewhere). */
+static void profile_end(server_t *s, client_t *c, int wrote, int elsewhere)
+{
+    server_profile_t *p;
+    double now;
+    int other;
+    p = s->profile;
+    if (!c->started_us) return;
+    now = now_us();
+    other = wrote || !c->reads;
+    if (p) {
+        hist_add(&p->hist[other ? PROF_WRITE_QUEUE : PROF_READ_QUEUE], c->queue_us);
+        if (c->lock_us > 0) hist_add(&p->hist[PROF_LOCK], c->lock_us);
+        if (!elsewhere) hist_add(&p->hist[other ? PROF_WRITE_RUN : PROF_READ_RUN], now - c->started_us);
+        if (wrote && db_sync_owed(s->db)) {
+            if (p->commit_count == p->commit_capacity) {
+                size_t room;
+                double *grown;
+                room = p->commit_capacity ? 2 * p->commit_capacity : 64;
+                grown = (double *)realloc(p->commit_ends, room * sizeof(*grown));
+                if (grown) {
+                    p->commit_ends = grown;
+                    p->commit_capacity = room;
+                }
+            }
+            if (p->commit_count < p->commit_capacity) p->commit_ends[p->commit_count++] = now;
+        }
+    }
+    c->started_us = c->lock_us = c->queue_us = 0;
+}
+
+/* The round's sync, begun at from, is done: the commits that waited. */
+static void profile_synced(server_t *s, double from)
+{
+    server_profile_t *p;
+    double now;
+    size_t i;
+    p = s->profile;
+    if (!p) return;
+    now = now_us();
+    hist_add(&p->hist[PROF_SYNC], now - from);
+    for (i = 0; i < p->commit_count; i++) hist_add(&p->hist[PROF_SYNC_WAIT], now - p->commit_ends[i]);
+    p->commit_count = 0;
+}
+
+/* pg_stat_reset() ran: every count starts again, the engine threads' too. */
+static void profile_reset(server_t *s)
+{
+    server_profile_t *p;
+    p = s->profile;
+    p->reset_at = db_stats_reset_time(s->db);
+    memset(p->hist, 0, sizeof(p->hist));
+    p->commit_count = 0;
+    engines_profile_reset(s);
+}
+
 /* track_activity_query_size: a longer query is cut, at a character. */
 #define ACTIVITY_QUERY_SIZE 1024
 
@@ -2236,6 +2442,7 @@ static void log_statement(server_t *s, client_t *c, int type, const char *sql, s
  * both and is not logged again. */
 static void activity_start(server_t *s, client_t *c, int type, const char *sql, size_t n)
 {
+    profile_start(c, sql, n);
     if (c->rerun) return;
     log_statement(s, c, type, sql, n);
     if (!c->in_transaction) c->xact_start = 0;
@@ -5068,12 +5275,33 @@ static const char *server_report(void *user, const char *name, size_t size)
         sprintf(s->report_text, "%ld", s->options.engine_min_us);
         return s->report_text;
     }
+    {
+        /* What the server measures (server_profile_t), then the engine
+         * threads' (EPROF_*). */
+        static const char *const measured[PROF_COUNT + EPROF_COUNT] = {
+            "server_read_queue", "server_write_queue", "server_read_run", "server_write_run", "server_lock_wait",
+            "server_sync", "server_sync_wait", "engine_reply", "engine_copy_lag", "engine_apply", "engine_wait",
+            "engine_catch_up", "engine_run"
+        };
+        size_t k;
+        for (k = 0; k < PROF_COUNT + EPROF_COUNT; k++)
+            if (strlen(measured[k]) == size && !strncmp(name, measured[k], size)) {
+                wait_hist_t h;
+                memset(&h, 0, sizeof(h));
+                if (k >= PROF_COUNT) engines_profile(s, (int)(k - PROF_COUNT), &h);
+                else if (s->profile) h = s->profile->hist[k];
+                hist_text(&h, s->report_text);
+                return s->report_text;
+            }
+    }
     which = size == 17 && !strncmp(name, "engine_statements", 17) ? ENGINE_ANSWERED :
             size == 16 && !strncmp(name, "engine_fallbacks", 16) ? ENGINE_SENT_BACK :
-            size == 13 && !strncmp(name, "engine_parses", 13) ? ENGINE_PARSES : -1;
+            size == 13 && !strncmp(name, "engine_parses", 13) ? ENGINE_PARSES :
+            size == 15 && !strncmp(name, "engine_unsynced", 15) ? ENGINE_UNSYNCED : -1;
     if (which >= 0) {
         /* Statements the engine threads answered, those they sent back to
-         * the server's own engine, and the Parses they took with theirs. */
+         * the server's own engine, the Parses they took with theirs, and
+         * the reads that stayed because a commit waited for its sync. */
         sprintf(s->report_text, "%lu", engines_count(s, which));
         return s->report_text;
     }
@@ -7255,8 +7483,12 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
          * waits for is open, or the store is being rewritten and this one
          * would start a transaction: only startup goes on. */
         if (!c->startup && !c->walsender &&
-            ((s->owner && s->owner != c) || c->waits_for || c->building || (s->draining && !c->in_transaction)))
+            ((s->owner && s->owner != c) || c->waits_for || c->building || (s->draining && !c->in_transaction))) {
+            /* What came waits for another transaction (its own index's
+             * build is none): from now until it runs (profile_start). */
+            if (!c->building && !c->blocked_us && c->in.used > c->consumed) c->blocked_us = now_us();
             return 1;
+        }
         if (c->login_pending) {
             if (!use_session(s, c)) return 1;
             finish_startup(s, c);
@@ -7393,10 +7625,12 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             c->busy = 0;
             c->consumed = start;
             c->rerun = 1;
+            c->blocked_us = now_us();
             if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
             return 1;
         }
         activity_end(s, c, type);
+        if (type == 'Q' || type == 'E') profile_end(s, c, db_stream_serial(s->db) != serial, 0);
         c->wait_deadline = 0;
         /* An error goes out at once, with the answers before it. */
         if (c->skipping) c->unsynced = 0;
@@ -7485,6 +7719,10 @@ static void accept_client(server_t *s, int listener, int local)
         close(fd);
         return;
     }
+#ifdef SO_TIMESTAMPNS
+    /* TCP reads bring the kernel's time of arrival (read_socket). */
+    if (local != 1) c->stamped = setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) == 0;
+#endif
     c->fd = fd;
     c->startup = 1;
     c->local = local == 1;
@@ -7723,14 +7961,54 @@ static int flush_client(client_t *c)
     return 1;
 }
 
-/* Reads what is there; 0 when the peer closed or failed. */
-static int read_client(client_t *c)
+/* A read of a connection's socket. A TCP connection's (stamped) brings
+ * the kernel's time of its last segment, so that what waited in the
+ * socket while a round ran counts in its queue: *arrived, on the
+ * monotonic clock, when the read had one. */
+static ssize_t read_socket(client_t *c, void *into, size_t room, double *arrived)
 {
-#ifdef DSADB_TLS
-    if (c->ssl) return read_tls(c);
+#ifdef SO_TIMESTAMPNS
+    if (c->stamped) {
+        struct msghdr m;
+        struct iovec v;
+        union {
+            struct cmsghdr header;
+            char space[CMSG_SPACE(sizeof(struct timespec))];
+        } control;
+        struct cmsghdr *cm;
+        ssize_t n;
+        memset(&m, 0, sizeof(m));
+        v.iov_base = into;
+        v.iov_len = room;
+        m.msg_iov = &v;
+        m.msg_iovlen = 1;
+        m.msg_control = control.space;
+        m.msg_controllen = sizeof(control.space);
+        n = recvmsg(c->fd, &m, 0);
+        for (cm = n > 0 ? CMSG_FIRSTHDR(&m) : NULL; cm; cm = CMSG_NXTHDR(&m, cm))
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_TIMESTAMPNS) {
+                struct timespec at;
+                struct timeval wall;
+                double age;
+                memcpy(&at, CMSG_DATA(cm), sizeof(at));
+                if (gettimeofday(&wall, NULL) != 0) break;
+                age = ((double)wall.tv_sec - (double)at.tv_sec) * 1e6 + (double)wall.tv_usec -
+                      (double)at.tv_nsec / 1e3;
+                *arrived = now_us() - (age > 0 ? age : 0);
+            }
+        return n;
+    }
 #endif
+    (void)arrived;
+    return read(c->fd, into, room);
+}
+
+/* Reads what is there; 0 when the peer closed or failed. */
+static int read_bytes(client_t *c)
+{
     for (;;) {
         ssize_t n;
+        double arrived;
         if (c->consumed && c->consumed == c->in.used) c->in.used = c->consumed = 0;
         else if (c->consumed > 1048576) {
             memmove(c->in.data, c->in.data + c->consumed, c->in.used - c->consumed);
@@ -7738,13 +8016,33 @@ static int read_client(client_t *c)
             c->consumed = 0;
         }
         if (!reserve(&c->in, READ_CHUNK)) return 0;
-        n = read(c->fd, c->in.data + c->in.used, c->in.capacity - c->in.used);
+        arrived = 0;
+        n = read_socket(c, c->in.data + c->in.used, c->in.capacity - c->in.used, &arrived);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
         if (n <= 0) return 0;
+        /* The first bytes after the input was used up: they came then. */
+        if (c->in.used == c->consumed) c->arrived_us = arrived ? arrived : now_us();
         c->in.used += (size_t)n;
         if ((size_t)n < READ_CHUNK) return 1;
     }
+}
+
+/* Reads what is there, and when it came (arrived_us); 0 when the peer
+ * closed or failed. */
+static int read_client(client_t *c)
+{
+#ifdef DSADB_TLS
+    if (c->ssl) {
+        size_t waiting;
+        int ok;
+        waiting = c->in.used - c->consumed;
+        ok = read_tls(c);
+        if (!waiting && c->in.used > c->consumed) c->arrived_us = now_us();
+        return ok;
+    }
+#endif
+    return read_bytes(c);
 }
 
 /* ---- I/O threads ------------------------------------------------------ */
@@ -8219,11 +8517,15 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server_stop_setup(&server);
         return 1;
     }
+    server.profile = (server_profile_t *)calloc(1, sizeof(*server.profile));
+    if (server.profile) server.profile->reset_at = db_stats_reset_time(db);
     while (!stopping) {
         client_t *c, **at;
         size_t n;
         int pending, budget, wait_ms, sweep, closing;
         long round_at;
+        /* pg_stat_reset() ran: what the server measures starts again. */
+        if (server.profile && db_stats_reset_time(db) != server.profile->reset_at) profile_reset(&server);
         /* The engine threads' finished statements: their replies, or the
          * primary runs them. */
         engines_collect(&server);
@@ -8326,6 +8628,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
         if (db_sync_owed(db)) {
             /* One sync for the commits of the round; then their replies. */
+            double sync_from;
+            sync_from = now_us();
             if (db_sync(db) != DB_OK) {
                 for (c = server.clients; c; c = c->next)
                     if (c->held.used) {
@@ -8336,7 +8640,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     }
                 stopping = 1;
             }
+            profile_synced(&server, sync_from);
         }
+        if (server.profile) server.profile->commit_count = 0;
         if (server.upstream && upstream_streaming(server.upstream) && !db_sync_owed(db))
             upstream_feedback(server.upstream, upstream_received(server.upstream) > replica_flushed(&server) ?
                               upstream_received(server.upstream) : replica_flushed(&server), replica_flushed(&server),
@@ -8621,6 +8927,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
     }
     free(server.io_jobs);
     free(server.type_oids);
+    if (server.profile) free(server.profile->commit_ends);
+    free(server.profile);
     while (server.subscribers) {
         subscriber_t *w;
         w = server.subscribers;

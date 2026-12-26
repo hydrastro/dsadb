@@ -177,6 +177,11 @@ static void reset_table(db_table_t *t)
     t->stat_last_vacuum = t->stat_last_autovacuum = t->stat_last_analyze = t->stat_last_autoanalyze = 0;
 }
 
+double db_stats_reset_time(const db_t *db)
+{
+    return db ? db->stat_reset_time : 0;
+}
+
 void db_stat_reset(db_t *db, int shared, struct db_table *table)
 {
     size_t cursor;
