@@ -5956,6 +5956,18 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
     add = entry->kind == ST_ADD_CONSTRAINT;
     write_byte(s, add ? 13 : 14);
     write_name(s, entry->name);
+    if (entry->constraint == DB_CONSTRAINT_KEY) {
+        /* The table's own INTEGER key, as the primary UNIQUE that replay
+         * makes the key again (constraint.c): its name, then for ADD its
+         * flags, width and column. */
+        write_byte(s, DB_CONSTRAINT_UNIQUE);
+        write_name(s, add ? entry->new_name : entry->old_name);
+        if (!add) return;
+        write_byte(s, 4);
+        write_byte(s, 1);
+        write_byte(s, (int)entry->first);
+        return;
+    }
     /* An index added with structures other than the defaults says so
      * (DB_CONSTRAINT_TUNED), and gives them after its columns. */
     write_byte(s, entry->constraint | (add && entry->constraint == DB_CONSTRAINT_INDEX &&

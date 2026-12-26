@@ -2035,9 +2035,19 @@ static db_status_t global_group(db_stmt_t *s)
         }
         init_aggregates(s, state);
     }
-    /* Aggregates of INTEGER columns over one table: the column mirror. */
+    /* Aggregates of INTEGER columns over one table: the column mirror. A
+     * key range of more than a 32nd of the rows reads it too while it is
+     * current: a column at a time, every row costs less than a 32nd of a
+     * row read by key (bench/server_profile.py's ranges, a 20th of the
+     * table: 0.6 ms against 1.0). A stale one is not built again for it:
+     * under writes the range reads the rows it names. */
     s->db->mirror_pins++;
-    status = db_columnar_aggregate(s, state);
+    if (s->range_active && s->probe_count > ds_vec_size(&s->table->rows) / 32 && db_columnar_current(s->table)) {
+        s->range_active = 0;
+        status = db_columnar_aggregate(s, state);
+        s->range_active = 1;
+        if (status == DB_DONE) init_aggregates(s, state);
+    } else status = db_columnar_aggregate(s, state);
     s->db->mirror_pins--;
     if (status != DB_DONE) {
         if (status == DB_OK && s->profile) db_profile_column_mirror(s);

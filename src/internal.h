@@ -3585,8 +3585,10 @@ unsigned long db_tuple_hash(const db_value_t *cells, size_t width);
 db_status_t db_index_check(db_t *db, db_table_t *t);
 db_status_t db_unique_verify(db_t *db, db_table_t *t);
 /* ALTER TABLE ... ADD/DROP CONSTRAINT (src/constraint.c) */
+/* DB_CONSTRAINT_KEY: a PRIMARY KEY added or dropped as the table's own
+ * INTEGER key (the journal's only: the log writes it as a primary UNIQUE). */
 enum { DB_CONSTRAINT_CHECK, DB_CONSTRAINT_UNIQUE, DB_CONSTRAINT_FOREIGN, DB_CONSTRAINT_INDEX,
-       DB_CONSTRAINT_IDENTITY };
+       DB_CONSTRAINT_IDENTITY, DB_CONSTRAINT_KEY };
 /* The log's ADD CONSTRAINT record of an index with its own structures. */
 #define DB_CONSTRAINT_TUNED 16
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change);
@@ -3607,6 +3609,7 @@ db_status_t db_unique_fill(db_t *db, db_table_t *t, db_unique_t *u);
 void db_unique_free(db_t *db, db_unique_t *u);
 void db_foreign_key_free(db_t *db, db_foreign_key_t *fk);
 int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u);
+int db_primary_referenced(db_t *db, const db_table_t *t);
 /* Foreign keys (src/reference.c) */
 int db_references_involved(db_t *db, const db_table_t *t);
 db_status_t db_enforce_references(db_t *db, size_t mark);
@@ -3754,6 +3757,7 @@ void db_progress_reconfigure(db_t *db);
 void db_count_change(const db_change_t *entry);
 /* columnar.c */
 db_status_t db_columnar_aggregate(db_stmt_t *s, db_value_t *state);
+int db_columnar_current(const db_table_t *t);
 db_status_t db_average_total(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, long total, unsigned long count);
 db_status_t db_average_total_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, const db_value_t *total,
                                    unsigned long count);

@@ -193,6 +193,27 @@ int db_unique_referenced(db_t *db, const db_table_t *t, const db_unique_t *u)
     return 0;
 }
 
+/* Does a constraint reference the table's INTEGER key, with no UNIQUE on
+ * its column to take over? */
+int db_primary_referenced(db_t *db, const db_table_t *t)
+{
+    size_t cursor, i;
+    const void *key;
+    void *value;
+    db_table_t *child;
+    db_foreign_key_t *fk;
+    if (!db->foreign_keys || t->primary == DB_NONE) return 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        child = *(db_table_t **)value;
+        for (i = 0; i < ds_vec_size(&child->foreign_keys); i++) {
+            fk = fk_at(child, i);
+            if (fk->parent == t && is_primary(fk, t) && !referenced_unique(fk, t)) return 1;
+        }
+    }
+    return 0;
+}
+
 const char *db_foreign_key_target(const db_foreign_key_t *fk)
 {
     db_unique_t *u;

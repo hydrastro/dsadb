@@ -127,6 +127,77 @@ static int key_has_null(db_t *db, db_table_t *t, const size_t *columns, size_t c
     return 0;
 }
 
+/* ---- a PRIMARY KEY as the table's own key ---------------------------- */
+
+/* A PRIMARY KEY on one INTEGER or BIGINT column of a resident table that
+ * has none is the table's own key, as CREATE TABLE makes it: its map
+ * numbers the rows, and point lookups, ranges and key order read it. ADD
+ * PRIMARY KEY makes it so too (pgbench and pg_restore add theirs after
+ * loading the rows); the log keeps it as a primary UNIQUE, which replay
+ * makes the key again by the same rule. flags as db_unique_add's. */
+static int becomes_key(const db_table_t *t, const size_t *columns, size_t count, int flags)
+{
+    const db_column_t *col;
+    if (count != 1 || !(flags & 4) || (flags & 10) || t->primary != DB_NONE || t->disk || db_unique_primary(t))
+        return 0;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[0]);
+    return col->type == DB_INTEGER || col->type == DB_BIGINT;
+}
+
+/* The table's key, on column, from its rows: DB_OK, or the error (a
+ * duplicate key's) with the map left empty. */
+static db_status_t promote_key(db_t *db, db_table_t *t, size_t column, const char *name)
+{
+    db_row_holder_t held;
+    const db_value_t *row;
+    db_key_t key;
+    size_t pos;
+    char *copy, message[128];
+    db_status_t status;
+    copy = name ? db_copy(db, name, strlen(name)) : NULL;
+    if (name && !copy) return db_alloc_error(db);
+    memset(&held, 0, sizeof(held));
+    t->has_key_high = 0;
+    status = DB_OK;
+    for (pos = 0; status == DB_OK && pos < ds_vec_size(&t->rows); pos++) {
+        row = db_row_peek(db, t, db_slot(t, pos), &held);
+        if (!row) continue;
+        if (!db_primary_key(&row[column], &key)) status = db_fail(db, DB_CONSTRAINT, 0, "invalid primary key value");
+        else if (db_keymap_contains(&t->index, &key)) {
+            sprintf(message, "duplicate key violates PRIMARY KEY constraint %.63s", name ? name : t->name);
+            status = db_fail(db, DB_CONSTRAINT, 0, message);
+        } else if (db_keymap_insert(&t->index, &key, pos) != DS_OK) status = db_alloc_error(db);
+        else db_note_key(db, t, &key);
+    }
+    db_row_holder_release(db, &held);
+    if (status == DB_OK && db->row_fault != DB_OK) status = db_row_fault_check(db);
+    if (status != DB_OK) {
+        db_keymap_clear(&t->index);
+        t->has_key_high = 0;
+        db_free(db, copy);
+        return status;
+    }
+    ((db_column_t *)ds_vec_at(&t->columns, column))->primary = 1;
+    t->primary = column;
+    t->primary_name = copy;
+    t->version = ++db->layout_epoch;
+    return DB_OK;
+}
+
+/* The table's key no longer: its map emptied (its memory kept), its name
+ * freed (the caller took it when it keeps it). */
+static void demote_key(db_t *db, db_table_t *t)
+{
+    ((db_column_t *)ds_vec_at(&t->columns, t->primary))->primary = 0;
+    t->primary = DB_NONE;
+    db_free(db, t->primary_name);
+    t->primary_name = NULL;
+    db_keymap_clear(&t->index);
+    t->has_key_high = 0;
+    db_key_order_drop(db, t);
+    t->version = ++db->layout_epoch;
+}
+
 /* A PRIMARY KEY makes its columns NOT NULL. ADD notes the columns it
  * changed in the entry's `assigned`, so undo restores them. */
 static void primary_not_null(db_table_t *t, const db_unique_t *u, db_change_t *change)
@@ -158,6 +229,26 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
         sprintf(message, "primary key column %.63s contains NULL values",
                 ((db_column_t *)ds_vec_at(&t->columns, column))->name);
         return db_fail(db, DB_CONSTRAINT, 0, message);
+    }
+    if (becomes_key(t, def->index, def->count, def->nulls_not_distinct | (def->primary << 2) |
+                                                (def->overlaps ? 8 : 0))) {
+        db_column_t *col;
+        change->new_name = db_copy(db, def->name, strlen(def->name));
+        if (!change->new_name) return db_alloc_error(db);
+        status = promote_key(db, t, def->index[0], def->name);
+        if (status != DB_OK) {
+            db_free(db, change->new_name);
+            change->new_name = NULL;
+            return status;
+        }
+        change->constraint = DB_CONSTRAINT_KEY;
+        change->first = def->index[0];
+        col = (db_column_t *)ds_vec_at(&t->columns, def->index[0]);
+        if (!col->not_null) {
+            col->not_null = 1;
+            change->assigned[def->index[0] / 8] |= (unsigned char)(1 << (def->index[0] % 8));
+        }
+        return DB_OK;
     }
     ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
     if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
@@ -341,8 +432,42 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
         return DB_OK;
     }
     if (t->primary != DB_NONE) db_primary_name(t, pk);
-    if (t->primary != DB_NONE && !strcmp(pk, name))
-        return db_fail(db, DB_CONSTRAINT, 0, "an INTEGER primary key cannot be dropped");
+    if (t->primary != DB_NONE && !strcmp(pk, name)) {
+        /* The table's own key: its map goes to the entry, which COMMIT
+         * frees and an undo brings back whole. */
+        db_keymap_t *kept;
+        char *kept_name;
+        if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+        if (db_primary_referenced(db, t))
+            return db_fail(db, DB_CONSTRAINT, 0, "a foreign key references this PRIMARY KEY");
+        kept_name = t->primary_name ? t->primary_name : db_copy(db, pk, strlen(pk));
+        kept = kept_name ? (db_keymap_t *)db_alloc(db, sizeof(*kept)) : NULL;
+        if (kept) ds_vec_init(&change->items, sizeof(db_keymap_t *), &db->context);
+        if (!kept || ds_vec_reserve(&change->items, 1) != DS_OK) {
+            if (kept) ds_vec_destroy(&change->items);
+            db_free(db, kept);
+            if (kept_name != t->primary_name) db_free(db, kept_name);
+            return db_alloc_error(db);
+        }
+        *kept = t->index;
+        if (db_keymap_init(&t->index, db) != DS_OK) {
+            t->index = *kept;
+            db_free(db, kept);
+            ds_vec_destroy(&change->items);
+            if (kept_name != t->primary_name) db_free(db, kept_name);
+            return db_alloc_error(db);
+        }
+        ds_vec_push(&change->items, &kept);
+        change->constraint = DB_CONSTRAINT_KEY;
+        change->first = t->primary;
+        change->old_name = kept_name;
+        t->primary_name = NULL;
+        ((db_column_t *)ds_vec_at(&t->columns, t->primary))->primary = 0;
+        t->primary = DB_NONE;
+        db_key_order_drop(db, t);
+        t->version = ++db->layout_epoch;
+        return DB_OK;
+    }
     return db_fail(db, DB_NOT_FOUND, 0, "unknown constraint");
 }
 
@@ -532,6 +657,30 @@ void db_undo_constraint(db_t *db, db_change_t *change)
         t->identity = NULL;
         t->identity_column = 0;
         t->identity_always = 0;
+    } else if (change->constraint == DB_CONSTRAINT_KEY) {
+        size_t i;
+        if (change->kind == ST_ADD_CONSTRAINT) {
+            demote_key(db, t);
+            for (i = 0; i < ds_vec_size(&t->columns); i++)
+                if (change->assigned[i / 8] & (1 << (i % 8))) ((db_column_t *)ds_vec_at(&t->columns, i))->not_null = 0;
+            return;
+        }
+        /* The dropped key back whole: the changes after the drop were
+         * undone first, so its map is the rows' again. */
+        {
+            db_keymap_t *kept;
+            kept = *(db_keymap_t **)ds_vec_at(&change->items, 0);
+            db_keymap_destroy(&t->index);
+            t->index = *kept;
+            db_free(db, kept);
+        }
+        ((db_column_t *)ds_vec_at(&t->columns, change->first))->primary = 1;
+        t->primary = change->first;
+        t->primary_name = change->old_name;
+        change->old_name = NULL;
+        db_key_order_drop(db, t);
+        t->version = ++db->layout_epoch;
+        return;
     } else if (change->kind == ST_ADD_CONSTRAINT) {
         if (change->constraint == DB_CONSTRAINT_CHECK) {
             db_check_t check;
@@ -567,6 +716,22 @@ void db_undo_constraint(db_t *db, db_change_t *change)
 /* COMMIT frees what DROP removed; the table owns what ADD added. */
 void db_finish_constraint(db_t *db, db_change_t *change, int commit)
 {
+    if (change->kind == ST_ADD_CONSTRAINT && change->constraint == DB_CONSTRAINT_KEY) {
+        db_free(db, change->new_name);
+        change->new_name = NULL;
+        return;
+    }
+    if (change->kind == ST_DROP_CONSTRAINT && change->constraint == DB_CONSTRAINT_KEY) {
+        if (commit && change->items.data && ds_vec_size(&change->items)) {
+            db_keymap_t *kept;
+            kept = *(db_keymap_t **)ds_vec_at(&change->items, 0);
+            db_keymap_destroy(kept);
+            db_free(db, kept);
+            db_free(db, change->old_name);
+            change->old_name = NULL;
+        }
+        return;
+    }
     if (change->kind != ST_DROP_CONSTRAINT || !commit || !change->items.data || !ds_vec_size(&change->items))
         return;
     if (change->constraint == DB_CONSTRAINT_CHECK) {
@@ -625,6 +790,14 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         if ((flags & 4) && (db_has_primary(t) || key_has_null(db, t, columns, count, &column)))
             return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
         if ((flags & 8) && !t->period_name) return db_fail(db, DB_CORRUPT, 0, "invalid stored WITHOUT OVERLAPS");
+        if (becomes_key(t, columns, count, flags & 15)) {
+            /* The table's own key, as when it was added. */
+            status = promote_key(db, t, columns[0], name);
+            if (status == DB_CONSTRAINT) return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
+            if (status != DB_OK) return status;
+            ((db_column_t *)ds_vec_at(&t->columns, columns[0]))->not_null = 1;
+            return DB_OK;
+        }
         status = db_unique_add(db, t, name, columns, count, flags & 15);
         if (status != DB_OK) return status;
         u = unique_at(t, ds_vec_size(&t->uniques) - 1);
@@ -686,6 +859,15 @@ db_status_t db_replay_drop_constraint(db_t *db, db_table_t *t, int kind, const c
         ds_vec_erase(&t->foreign_keys, i, NULL);
         db_foreign_key_free(db, fk);
         return DB_OK;
+    }
+    if (kind == DB_CONSTRAINT_UNIQUE && t->primary != DB_NONE) {
+        /* The table's own key, dropped. */
+        char pk[72];
+        db_primary_name(t, pk);
+        if (!strcmp(pk, name)) {
+            demote_key(db, t);
+            return DB_OK;
+        }
     }
     return db_fail(db, DB_CORRUPT, 0, "invalid stored constraint change");
 }

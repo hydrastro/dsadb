@@ -465,6 +465,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/temporary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/ddl_extras.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/added_keys.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/binary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/dynamic.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/time_zones.py $(abspath $(PYTHON_MODULE))

@@ -245,7 +245,15 @@ def fixed(library):
     case("ALTER TABLE t ADD PRIMARY KEY (zz)", "unknown PRIMARY KEY column")
     case("ALTER TABLE t ADD PRIMARY KEY (a, a)", "duplicate PRIMARY KEY column")
     case("ALTER TABLE t ADD CONSTRAINT pk_t UNIQUE (c)", "duplicate constraint name")
-    case("ALTER TABLE n DROP CONSTRAINT n_key", "an INTEGER primary key cannot be dropped")
+    # The table's own INTEGER key drops as any key does (refs_n holds this
+    # one), and comes back with a rollback.
+    case("ALTER TABLE n DROP CONSTRAINT n_key", "a foreign key references this PRIMARY KEY")
+    case("CREATE TABLE free_n (id INTEGER CONSTRAINT free_key PRIMARY KEY)", [])
+    case("BEGIN", [])
+    case("ALTER TABLE free_n DROP CONSTRAINT free_key", [])
+    case(constraints % "free_n", [])
+    case("ROLLBACK", [])
+    case(constraints % "free_n", [("free_key", "PRIMARY KEY")])
     case("ALTER TABLE n ADD CONSTRAINT n_key CHECK (v > 0)", "duplicate constraint name")
     case("ALTER TABLE n ADD PRIMARY KEY (v)", "the table already has a primary key")
     case("ALTER TABLE t DROP COLUMN a", "column is used by a UNIQUE constraint")

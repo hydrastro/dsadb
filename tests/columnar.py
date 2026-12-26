@@ -292,7 +292,9 @@ def fixed(dsadb):
     db = dsadb.connect()
     db.execute("CREATE TABLE added (id INT NOT NULL, v INT)")
     db.execute("INSERT INTO added SELECT value, value % 10 FROM generate_series(1,2000)")
-    db.execute("ALTER TABLE added ADD PRIMARY KEY(id)")
+    # A UNIQUE key added later: a PRIMARY KEY on one INTEGER column becomes
+    # the table's own, whose ranges read the key (tests/added_keys.py).
+    db.execute("ALTER TABLE added ADD UNIQUE (id)")
     query = "SELECT count(*),sum(v) FROM added WHERE id BETWEEN ?-1 AND ?+10"
     db.execute("SET columnar_scans = on")
     profile = db.execute("EXPLAIN ANALYZE " + query, (2, 10))[0]

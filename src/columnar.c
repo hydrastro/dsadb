@@ -1219,6 +1219,12 @@ static int mirror_table(const db_stmt_t *s)
 
 /* A column db_columnar_mask prepared, with the range of its values
  * (*count of them). */
+/* The table's mirror is built and has seen every write since. */
+int db_columnar_current(const db_table_t *t)
+{
+    return t->mirror && t->mirror->ready && mirror_current(t, t->mirror);
+}
+
 int db_columnar_column(db_stmt_t *s, size_t column, const long **values, const unsigned char **valid)
 {
     const struct db_column_mirror *m;

@@ -1905,7 +1905,14 @@ columns are NOT NULL; `CONSTRAINT name` names either kind (default
 `pk_table`). `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY (columns)`
 checks that the table has no primary key and no NULLs in the columns, and
 makes them NOT NULL (undone with the change); DROP CONSTRAINT removes such
-a key and leaves the columns NOT NULL. An INTEGER key cannot be dropped.
+a key and leaves the columns NOT NULL. A key added on one INTEGER or
+BIGINT column becomes the table's integer key, as CREATE TABLE makes it:
+its map reads the rows by key, so point lookups, ranges (`ADAPTIVE
+PRIMARY KEY RANGE`) and key order serve the tables that pgbench and
+pg_restore load first and key afterwards. A duplicate among the rows
+refuses it; the log keeps it as the key it is, a rollback undoes it, and
+replicas follow. DROP CONSTRAINT drops an integer key too, unless a
+foreign key needs it, and a rollback brings it back whole.
 `REFERENCES table` without columns references the primary key, whatever
 its width, and the information schema reports `PRIMARY KEY` with the
 key's name.

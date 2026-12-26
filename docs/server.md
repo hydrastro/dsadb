@@ -362,33 +362,36 @@ pgbench, scale 2, 10 s a run):
 
 | Run | Engine threads | tps | Where the time went |
 |---|---:|---|---|
-| Writes, 8 clients | 0 | 5,527 | A write statement: waits for others 54%, queue 36%, sync wait 7%, run 3% |
-| Writes, 32 clients | 0 | 4,354 | Waits for others 90% |
-| Reads, 8 clients | 0 | 1,637 | Queue 3.2 ms, run 0.59 ms |
-| Reads, 8 clients | 2 | 2,475 | A read on an engine: wait for an engine 68%, run 24% |
-| Reads, 32 clients | 2 | 2,065 | Wait for an engine 92% |
-| Both, 8 clients | 0 | 176 reads, 22 writes | A write: queue 79%, behind the reads on the one thread |
-| Both, 8 clients | 2 | 50 reads, 1,754 writes | A read: run 51% (44 ms), wait 35%; a copy's lag 25 ms, its apply 14 µs |
+| Writes, 8 clients | 0 | 6,792 | A write statement: waits for others 55%, queue 34%, sync wait 7%, run 3% |
+| Writes, 32 clients | 0 | 5,512 | Waits for others 91% |
+| Reads, 8 clients | 0 | 1,701 | Queue 3.1 ms, run 0.57 ms |
+| Reads, 8 clients | 2 | 2,165 | A read on an engine: wait for an engine 72%, run 25% |
+| Reads, 32 clients | 2 | 1,836 | Wait for an engine 93% |
+| Both, 8 clients | 0 | 1,432 reads, 181 writes | A write: queue 82%, behind the reads on the one thread |
+| Both, 8 clients | 2 | 1,385 reads, 1,668 writes | A read: run 45% (1.2 ms), wait 25%; a copy's lag 1.2 ms, its apply 17 µs |
 
 What dominates:
 
 - Writes wait for each other. TPC-B updates one of `scale` branch rows
   in each transaction, so a write statement's time goes to row locks
-  (54% of its mean at 8 clients, 90% at 32), then to its queue; the
+  (55% of its mean at 8 clients, 91% at 32), then to its queue; the
   sync (60 to 80 µs here) and the run (5 µs) are small.
 - Reads on the engine threads wait for a free one once the readers
-  outnumber the threads (68% of their time at 8 clients, 92% at 32).
+  outnumber the threads (72% of their time at 8 clients, 93% at 32).
   More threads on more cores shorten that wait; the hand-over itself
   (the queue here and the reply) costs 0.1 to 0.3 ms.
-- Under writes, the same range read takes 44 ms instead of 0.77 ms. Each
-  write ends the column mirror the read was answered from, and pgbench
-  adds its primary keys with `ALTER TABLE` after loading, which leaves
-  the table without the primary key's range path (a table created with
-  its key reads such a range in 0.3 ms, with writes or without). The
-  copies' records then wait for those reads: a lag of 25 ms, of which
-  the apply is 14 µs.
-- Without engine threads, those reads run on the server's one thread,
-  and the writes queue behind them (22 tps).
+- Under writes, a range read took 44 ms where it took 0.77 ms alone, and
+  the mix read 50 times a second: each write ends the column mirror the
+  read was answered from, and pgbench adds its primary keys with `ALTER
+  TABLE` after loading, which then left the key a UNIQUE map without the
+  key's range path. Such a key is now the table's own
+  ([primary keys](sql.md#primary-keys-of-any-type-and-upserts-on-any-key)):
+  under writes the range reads the 10,001 keys it names (1.2 ms), and
+  alone the current mirror answers it (0.6 ms). The copies' records wait
+  for the reads that run: a lag of 1.2 ms (25 ms before), of which the
+  apply is 17 µs.
+- Without engine threads, the reads run on the server's one thread, and
+  the writes queue behind them (181 tps, 22 before).
 
 `tests/server_profile.py` checks the counts over the protocol: one queue,
 run and sync wait for each write, a row lock's wait, the engine reads'
