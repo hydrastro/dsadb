@@ -3974,6 +3974,9 @@ static void describe_message(server_t *s, client_t *c, const unsigned char *body
 static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
 {
     db_status_t status;
+    /* Again after a wait: with the names it began with (another
+     * connection's login, say, came meanwhile). */
+    if (c->rerun) db_keep_names(p->stmt);
     status = db_execute(p->stmt);
     if (status == DB_BUSY &&
         db_index_build_of(p->stmt, c->build_table, sizeof(c->build_table), c->build_index, sizeof(c->build_index))) {

@@ -3231,6 +3231,19 @@ int db_stale(const db_stmt_t *stmt)
     return stmt != NULL && stale_tree((db_stmt_t *)stmt);
 }
 
+static void keep_names(db_stmt_t *stmt)
+{
+    db_derived_t *d;
+    if (stmt->resolves) stmt->resolution_serial = stmt->db->resolution_serial;
+    for (d = stmt->sources; d && !stmt->explain_only; d = d->next)
+        if (d->query) keep_names(d->query);
+}
+
+void db_keep_names(db_stmt_t *stmt)
+{
+    if (stmt) keep_names(stmt);
+}
+
 static db_status_t check_execution(db_stmt_t *stmt)
 {
     size_t i;

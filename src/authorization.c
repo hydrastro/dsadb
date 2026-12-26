@@ -994,13 +994,17 @@ db_status_t db_session_login(db_t *db, const char *user)
         db_free(db, copy);
         return db_alloc_error(db);
     }
+    /* Names resolve again only when the user or role they resolve for
+     * changes: a login as the user the session already has (a server's
+     * connection as the owner, say) leaves every statement as it is. */
+    if (db->session_role || (db->session_user ? !copy || strcmp(db->session_user, copy) : copy != NULL))
+        db->resolution_serial++;
     db_free(db, db->login_user);
     db->login_user = login;
     db_free(db, db->session_user);
     db->session_user = copy;
     db_free(db, db->session_role);
     db->session_role = NULL;
-    db->resolution_serial++;
     db_auth_changed(db);
     return DB_OK;
 }

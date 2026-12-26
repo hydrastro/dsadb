@@ -945,6 +945,11 @@ unsigned long db_column_pg_type(db_stmt_t *stmt, size_t column, int *size, long 
  * language changed since it was prepared (a server prepares it again
  * then, as PostgreSQL plans a cached statement again). */
 int db_stale(const db_stmt_t *stmt);
+/* A statement that waited for another transaction and runs again keeps
+ * the names it resolved when it began: a change of the default schema or
+ * its objects since then does not make it stale (a change of its tables
+ * still does), as a statement under way in PostgreSQL keeps its plan. */
+void db_keep_names(db_stmt_t *stmt);
 const char *db_explain(const db_stmt_t *stmt);
 /* PostgreSQL's command tag for the statement's kind ("SELECT", "INSERT",
  * "UPDATE", "DELETE", "MERGE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",
