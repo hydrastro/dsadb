@@ -844,6 +844,11 @@ db_status_t db_tail_codes(db_tail_t *t, size_t sets)
     return DB_OK;
 }
 
+void db_tail_drop_codes(db_tail_t *t)
+{
+    if (t && t->code_sets && !t->codes_dropped) codes_drop(t);
+}
+
 int db_tail_coded(const db_tail_t *t)
 {
     return t && t->codes0 && !t->codes_dropped && !t->failed;

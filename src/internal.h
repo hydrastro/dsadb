@@ -2119,6 +2119,7 @@ enum {
     DB_SETTING_COST_INDEX_ROW,
     DB_SETTING_COST_DISTANCE,
     DB_SETTING_COST_DISTANCE_VALUE,
+    DB_SETTING_PAGED_TEXT_POSTINGS,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -2195,6 +2196,7 @@ struct db {
     /* CREATE INDEX CONCURRENTLY builds while others write (a server's,
      * which steps the build between rounds; index.c). */
     int concurrent_builds;
+    int signals_ready;              /* signals (below) is initialized. */
     ds_vec_t journal;               /* Undo in reverse, encode forward at commit. */
     ds_vec_t savepoints;
     /* Row locks (SELECT ... FOR UPDATE and the others, concurrency.c): the
@@ -2213,7 +2215,6 @@ struct db {
      * (db_set_statement_source). */
     db_statement_fn statement_source;
     void *statement_user;
-    int signals_ready;
     /* The change stream (stream.c): segments in the store's history, the
      * bytes of the one being written (tee), records written and not yet
      * synced, their consumer, the archive; compactions so far; a replica
@@ -3477,6 +3478,17 @@ int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, si
  * for another query, or an index not ready. */
 size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query);
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix);
+/* Paged text postings (snapshot.c). A stored tsvector's lexemes, each
+ * once: fn for each; 1, 0 when the text is no tsvector, -1 when memory
+ * refused. A cover of a tsquery value (as @@ reads it): lexemes one of
+ * which every row it matches holds, of the fewest rows count tells,
+ * emit for each; 1, 2 for a query of no lexemes (it matches no row), 0
+ * for none (a NOT, a prefix) or a query that cannot be read. */
+typedef void (*db_lexeme_fn)(void *user, const char *lexeme, size_t size);
+typedef unsigned long (*db_lexeme_count_fn)(void *user, const char *lexeme, size_t size);
+int db_tsvector_lexemes(db_t *db, const char *text, size_t size, db_lexeme_fn fn, void *user);
+int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn count, db_lexeme_fn emit,
+                     void *user, unsigned long *rows);
 size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
 db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
 /* An index's ordered view (index.c): current for a reader; the positions
@@ -4620,6 +4632,10 @@ int db_disk_secondary_code(const db_table_t *table, size_t column, const db_valu
 unsigned long db_disk_secondary_key(long code);
 int db_disk_secondary_ordered(const db_table_t *table, size_t column);
 int db_disk_secondary_column(const db_table_t *table, size_t column);
+/* Whether the column's postings are a text index's lexemes; a text
+ * search's cursor over them, a tsquery value given (snapshot.c). */
+int db_disk_secondary_lexemes(const db_table_t *table, size_t column);
+db_status_t db_disk_seek_text(db_stmt_t *s, const db_value_t *query);
 db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id);
 /* Optional visibility filter for a verified TIMESTAMP(6) column.
  * A caller may copy a single key's deadline while the row is pinned. */

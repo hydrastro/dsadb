@@ -10766,7 +10766,11 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (status == DB_OK && stmt->page_secondary) {
                 if (stmt->page_secondary->op == OP_IN || stmt->page_secondary->op == OP_BETWEEN)
                     status = secondary_intervals(stmt);
-                else {
+                else if (stmt->page_secondary->op == OP_TS_MATCH) {
+                    /* A query that cannot be read is the scan's to judge. */
+                    if (run_operand(stmt, stmt->page_secondary->left->next, stmt->text_query_program, &value))
+                        status = db_disk_seek_text(stmt, &value);
+                } else {
                     value = bound_value(stmt, stmt->page_secondary);
                     status = db_disk_seek_secondary(stmt, &value);
                 }

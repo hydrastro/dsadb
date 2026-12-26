@@ -38,6 +38,18 @@ size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query)
     return DB_NONE;
 }
 db_status_t db_text_check(db_t *db, db_table_t *t, db_index_t *ix) { (void)db; (void)t; (void)ix; return DB_OK; }
+int db_tsvector_lexemes(db_t *db, const char *text, size_t size, db_lexeme_fn fn, void *user)
+{
+    (void)db; (void)text; (void)size; (void)fn; (void)user;
+    return 0;
+}
+int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn count, db_lexeme_fn emit,
+                     void *user, unsigned long *rows)
+{
+    (void)s; (void)query; (void)count; (void)emit; (void)user;
+    *rows = 0;
+    return 0;
+}
 void db_text_drop(db_index_t *ix) { (void)ix; }
 int db_text_index_built(const db_index_t *ix) { (void)ix; return 0; }
 void db_text_note(db_index_t *ix, size_t slot) { (void)ix; (void)slot; }
@@ -4226,6 +4238,130 @@ size_t db_text_frequency(db_stmt_t *s, db_index_t *ix, const db_value_t *query)
     }
     fts_release(&m);
     return least;
+}
+
+int db_tsvector_lexemes(db_t *db, const char *text, size_t size, db_lexeme_fn fn, void *user)
+{
+    fts_mem_t m;
+    fts_vector_t v;
+    size_t i;
+    int ok;
+    m.db = db;
+    m.blocks = NULL;
+    m.failed = 0;
+    ok = parse_vector(&m, text, size, &v, 0);
+    if (m.failed) ok = -1;
+    for (i = 0; ok == 1 && i < v.count; i++) fn(user, v.entries[i].text, v.entries[i].size);
+    fts_release(&m);
+    return ok;
+}
+
+/* A cover of a query: lexemes one of which every row it matches holds,
+ * of the fewest rows as count tells: a lexeme's own (not a prefix's); the
+ * cheaper of either side's under AND and a phrase; both sides' under OR;
+ * none under NOT (COVER_NONE). At most COVER_WORDS lexemes. */
+#define COVER_WORDS 16
+#define COVER_NONE ((unsigned long)-1)
+typedef struct cover {
+    const fts_node_t *words[COVER_WORDS];
+    size_t count;
+    unsigned long rows;
+} cover_t;
+
+typedef struct cover_context {
+    db_lexeme_count_fn count;
+    void *user;
+    const fts_node_t *seen[COVER_WORDS * 4];
+    unsigned long seen_rows[COVER_WORDS * 4];
+    size_t seen_count;
+} cover_context_t;
+
+static unsigned long lexeme_rows(cover_context_t *c, const fts_node_t *w)
+{
+    size_t i;
+    unsigned long rows;
+    for (i = 0; i < c->seen_count; i++)
+        if (c->seen[i]->size == w->size && !memcmp(c->seen[i]->text, w->text, w->size)) return c->seen_rows[i];
+    rows = c->count(c->user, w->text, w->size);
+    if (c->seen_count < sizeof(c->seen) / sizeof(c->seen[0])) {
+        c->seen[c->seen_count] = w;
+        c->seen_rows[c->seen_count++] = rows;
+    }
+    return rows;
+}
+
+static void cover_of(cover_context_t *c, const fts_node_t *q, cover_t *out, size_t depth)
+{
+    cover_t a, b;
+    size_t i, k;
+    out->count = 0;
+    out->rows = COVER_NONE;
+    if (!q || depth > 64) return;
+    if (q->kind == Q_LEXEME) {
+        if (q->prefix) return;
+        out->words[out->count++] = q;
+        out->rows = lexeme_rows(c, q);
+        return;
+    }
+    if (q->kind != Q_AND && q->kind != Q_PHRASE && q->kind != Q_OR) return;
+    cover_of(c, q->left, &a, depth + 1);
+    cover_of(c, q->right, &b, depth + 1);
+    if (q->kind != Q_OR) {
+        *out = a.rows <= b.rows ? a : b;
+        return;
+    }
+    if (a.rows == COVER_NONE || b.rows == COVER_NONE) return;
+    *out = a;
+    for (i = 0; i < b.count; i++) {
+        for (k = 0; k < out->count; k++)
+            if (out->words[k]->size == b.words[i]->size &&
+                !memcmp(out->words[k]->text, b.words[i]->text, b.words[i]->size))
+                break;
+        if (k < out->count) continue;
+        if (out->count == COVER_WORDS) {
+            out->count = 0;
+            out->rows = COVER_NONE;
+            return;
+        }
+        out->words[out->count++] = b.words[i];
+    }
+    out->rows = a.rows + b.rows < a.rows ? COVER_NONE - 1 : a.rows + b.rows;
+}
+
+int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn count, db_lexeme_fn emit,
+                     void *user, unsigned long *rows)
+{
+    fts_mem_t m;
+    fts_node_t *q;
+    cover_context_t c;
+    cover_t cover;
+    size_t i;
+    *rows = 0;
+    if (query->type != DB_TEXT) return 0;
+    m.db = s->db;
+    m.blocks = NULL;
+    m.failed = 0;
+    q = NULL;
+    /* The query as @@ reads it (db_fts_function's OP_TS_MATCH), as the
+     * resident index reads it (db_text_candidates). */
+    if (query_operand(&m, s, FTS_ENGLISH, query, &q) != DB_OK) {
+        fts_release(&m);
+        db_clear_error(s->db);
+        return 0;
+    }
+    if (!q) {
+        fts_release(&m);
+        return 2;
+    }
+    memset(&c, 0, sizeof(c));
+    c.count = count;
+    c.user = user;
+    cover_of(&c, q, &cover, 0);
+    for (i = 0; cover.rows != COVER_NONE && i < cover.count; i++)
+        emit(user, cover.words[i]->text, cover.words[i]->size);
+    fts_release(&m);
+    *rows = cover.rows;
+    return cover.rows != COVER_NONE;
 }
 
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,

@@ -279,7 +279,10 @@ checks the rows, reading the stored tsvector instead of splitting each
 document again. A TSVECTOR column that holds a value that is no
 tsvector, which @@ splits as a document, makes the index give up and the
 search read the table, until the next write.
-`USING GIN`, `GIST` and the other methods are accepted alike.
+`USING GIN`, `GIST` and the other methods are accepted alike. On a paged
+table (a snapshot or a live store read paged) a `USING GIN` index's
+lexeme postings serve the same searches, reading few pages ([paged text
+search](paged-secondary.md#text-search)).
 
 MySQL's spellings are read too: `KEY name (columns)`, `INDEX`, `UNIQUE
 KEY`, `FULLTEXT KEY` and `SPATIAL KEY` inside CREATE TABLE, `ALTER TABLE

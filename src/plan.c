@@ -3190,6 +3190,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         else if (s->page_secondary)
             access = s->page_secondary->op == OP_IN ? "PAGED B+ TREE SECONDARY KEY MULTI-PROBE" :
                      s->page_secondary->op == OP_BETWEEN ? "PAGED B+ TREE SECONDARY KEY RANGE" :
+                     s->page_secondary->op == OP_TS_MATCH ? "PAGED B+ TREE USING TEXT POSTINGS" :
                      "PAGED B+ TREE USING SECONDARY KEY";
         else if (s->page_key_lower && s->page_key_lower == s->page_key_upper)
             access = "PAGED B+ TREE USING PRIMARY KEY";
@@ -5235,8 +5236,11 @@ static int plan_block_counts(db_stmt_t *s)
  * scan instead. */
 #define SECONDARY_RANGES 8
 typedef struct secondary_terms {
-    db_expr_t *eq, *list;
-    size_t eq_column, list_column, list_count;
+    db_expr_t *eq, *list, *text;
+    size_t eq_column, list_column, list_count, text_column;
+    /* The table's expression keys: a text search names its index's. */
+    const hidden_key_t *keys;
+    size_t key_count;
     struct {
         size_t column;
         db_expr_t *lo, *hi;
@@ -5302,6 +5306,21 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
     if (expr->op == OP_AND) {
         secondary_term(s, expr->left, t);
         secondary_term(s, expr->right, t);
+        return;
+    }
+    if (expr->op == OP_TS_MATCH) {
+        /* A text search on the tsvectors a text index keeps by lexeme,
+         * its query fixed for one run (db_disk_seek_text). */
+        size_t k;
+        if (t->text || !expr->left || !expr->left->next || expr->left->next->next ||
+            !range_operand(expr->left->next)) return;
+        for (k = 0; k < t->key_count; k++)
+            if (db_disk_secondary_lexemes(s->table, t->keys[k].column) &&
+                reads_column(s, expr->left, t->keys[k].column, t->keys[k].expr)) {
+                t->text = expr;
+                t->text_column = t->keys[k].column;
+                return;
+            }
         return;
     }
     if (expr->op == OP_IN && !t->list) {
@@ -5374,6 +5393,11 @@ static void secondary_choose(db_stmt_t *s, secondary_terms_t *t)
         s->page_secondary_column = t->eq_column;
         return;
     }
+    if (t->text) {
+        s->page_secondary = t->text;
+        s->page_secondary_column = t->text_column;
+        return;
+    }
     chosen = (db_expr_t *)db_arena_alloc(s, sizeof(*chosen));
     if (!chosen) return;
     memset(chosen, 0, sizeof(*chosen));
@@ -5408,7 +5432,11 @@ static void plan_paged_secondary(db_stmt_t *s)
         s->count_blocks || db_rls_present(s->db)) return;
     {
         secondary_terms_t terms;
+        hidden_key_t keys[DB_MAX_COLUMNS];
         memset(&terms, 0, sizeof(terms));
+        terms.keys = keys;
+        terms.key_count = ds_vec_size(&s->table->generated) && s->left_width <= DB_MAX_COLUMNS &&
+                          reads_text_search(s->where, 0) ? hidden_keys(s, keys) : 0;
         secondary_term(s, s->where, &terms);
         secondary_choose(s, &terms);
     }
@@ -6609,7 +6637,7 @@ db_status_t db_compile(db_stmt_t *s)
     if (status == DB_OK) status = plan_pushdown(s);
     /* Compiled, its operators compare with an index's expression: those
      * a stored column holds are read from it, and it is compiled again. */
-    if (status == DB_OK && s->predicate && s->table && !s->table->disk && !s->left_derived && !s->series &&
+    if (status == DB_OK && s->predicate && s->table && !s->left_derived && !s->series &&
         !s->info && ds_vec_size(&s->table->generated) && s->left_width <= DB_MAX_COLUMNS &&
         reads_text_search(s->where, 0)) {
         hidden_key_t keys[DB_MAX_COLUMNS];
@@ -6801,6 +6829,11 @@ db_status_t db_compile(db_stmt_t *s)
     plan_index_order(s);
     plan_index_extremes(s);
     plan_paged_secondary(s);
+    if (s->page_secondary && s->page_secondary->op == OP_TS_MATCH && !s->text_query_program &&
+        !is_bound_value(s->page_secondary->left->next)) {
+        status = program_new(s, s->page_secondary->left->next, &s->text_query_program, 0, 0);
+        if (status != DB_OK) return status;
+    }
     status=plan_point_projection(s);
     if (status!=DB_OK) return status;
     if (s->transient_rows && !s->sort_memory && !s->group_input && (s->grouped || s->distinct)) {

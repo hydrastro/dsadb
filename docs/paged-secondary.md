@@ -148,6 +148,55 @@ literals and parameters, with a resident copy, through the postings and
 after random paged writes, rollback, checkpoints, reopening and
 compaction, and checks the versions and the columns without postings.
 
+## Text search
+
+With typed keys, a text index (`CREATE INDEX ... USING GIN
+(to_tsvector(...))`, or of `setweight` or `strip` of one) is posted by
+lexeme: each row's tsvector once under each of its lexemes, a hash of the
+lexeme's bytes as a TEXT key's. A text search on the index's expression,
+its query fixed for one run (a literal, a parameter, `to_tsquery`,
+`plainto_tsquery` and the like of them), plans `PAGED B+ TREE USING TEXT
+POSTINGS`. Each run reads the query as `@@` does and takes a cover of it:
+lexemes one of which every row it matches holds, with the fewest
+postings, as the index counts them: a lexeme's own, the rarer side's
+under AND or a phrase, both sides' under OR. The cursor reads those
+lexemes' rows in physical order, each once, merged with a live tail's
+changed rows that held one of them, and the WHERE decides each, so a
+shared hash costs reads, never answers. A query with no cover (a NOT
+alone, a prefix `w:*`, an OR with a side of neither), or one whose cover
+holds a quarter of the table's rows, reads the pages instead; a query of
+no lexemes reads nothing. A row's check reads the tsvector the index
+keeps rather than making it again from the document, paged or not.
+
+Here, over a paged snapshot of 20,000 documents of 5 to 25 words drawn
+from 400 with Zipf's weights (best of seven):
+
+| search | scan ms | postings ms | speedup |
+|---|---:|---:|---:|
+| a rare lexeme (109 rows) | 31.7 | 0.77 | 41x |
+| it AND a common one (69 rows) | 36.4 | 1.09 | 34x |
+| two rare lexemes, OR (208 rows) | 38.5 | 1.20 | 32x |
+| a phrase of two (no row) | 37.5 | 0.58 | 64x |
+
+The scan itself takes 32 ms where it took 174 ms making each row's
+tsvector again.
+
+Each lexeme of each row is a posting, about 60 bytes as any posting is
+(an INTEGER column's take about 47): here the 242,698 lexemes of 20,000
+rows made a 21.0 MB image where a TEXT key for each row made 7.1 MB. The
+setting `paged_text_postings` (on by default; build option
+`DSADB_DEFAULT_PAGED_TEXT_POSTINGS`) chooses: off, or with
+`paged_secondary_types` off, the column keeps one TEXT key for each
+tsvector, as before, and text searches read the pages. An index with
+lexeme postings has DSIX/DSLI version 17 or later, which older readers
+reject. Offline compaction and index rebuilds follow the setting like
+`paged_secondary_types`. `tests/paged_text.py` compares random
+queries (lexemes, AND, OR, phrases, NOT, prefixes, empty and NULL ones)
+with a resident copy on a snapshot and a live store, through inserts,
+updates and deletes in the tail, reopening, compaction and the integrity
+check, and checks the plan and that a rare lexeme's search reads a tenth
+of the pages a scan does or fewer.
+
 ## Live edits
 
 ~~~sh
@@ -240,7 +289,8 @@ as well. The size-aware C entry points still accept older configurations.
 The setting selects DSIX/DSLI version 2 for new indexed output: 4 when
 the index holds a table keyed by BIGINT ([the wide
 layout](paged-writer.md#bigint-keys), 3 without the setting), 6 and 8
-with [typed keys](#typed-keys). Version 1 remains the default. DSDB
+with [typed keys](#typed-keys), 17 and later with [lexeme
+postings](#text-search). Version 1 remains the default. DSDB
 rows, DSDL records and WAL bytes are unchanged. All versions open with
 either setting in the new reader. Old binaries
 reject a v2 snapshot and ignore a v2 live sidecar. Keep the old image until
@@ -249,7 +299,9 @@ load the snapshot in resident mode and save a new one with the setting off.
 
 Each indexed table keeps its existing four namespaces (five for live data).
 The v2 reader derives the list of eligible columns in base schema order.
-The sixth table-summary word counts non-NULL postings across columns.
+The sixth table-summary word counts non-NULL postings across columns
+(a tsvector's, one for each lexeme, or one under key 0 for text that is
+no tsvector, which every text search reads).
 Each column adds a contiguous namespace range. Split the physical slots
 into stripes of width W, the next power of two covering the row count,
 capped at 65,536. In each stripe the 64-bit key consists of the namespace

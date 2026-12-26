@@ -681,10 +681,12 @@ typedef struct secondary_map {
  * below the first one. A timestamp's code is its second, counted from
  * 2000-01-01 (UTC for TIMESTAMP WITH TIME ZONE), the same way: exact
  * from 1940 to 2059. A DOUBLE's is its sign, exponent and 20 bits of
- * fraction. The codes are part of the format: never change them. */
+ * fraction. The codes are part of the format: never change them.
+ * POSTING_LEXEMES posts a text index's tsvector once for each of its
+ * lexemes, under the lexeme's code (lexeme_column). */
 enum {
     POSTING_NONE, POSTING_INTEGER, POSTING_BIGINT, POSTING_DATE, POSTING_TIMESTAMP,
-    POSTING_TIMESTAMP_TZ, POSTING_DOUBLE, POSTING_TEXT, POSTING_BINARY
+    POSTING_TIMESTAMP_TZ, POSTING_DOUBLE, POSTING_TEXT, POSTING_BINARY, POSTING_LEXEMES
 };
 
 #define CODE_EXACT 1879048192L          /* 2^31 - 2^28 */
@@ -824,6 +826,138 @@ static unsigned long stored_key(int kind, const db_value_t *cell)
     return code_key(code);
 }
 
+/* Lexeme postings. A text index's column whose values a tsvector
+ * expression makes (to_tsvector, setweight, strip: their text, which the
+ * index's expression keeps, begins with one of them) holds tsvectors in
+ * their text form: each is posted once under each lexeme's code, a hash
+ * of its bytes as a TEXT value's. Key 0 is a row whose text is no
+ * tsvector, which every search reads; a lexeme whose code would be it
+ * takes key 1. A search reads the rows of a cover of its query, lexemes
+ * one of which every match holds (db_tsquery_cover), and the WHERE
+ * decides (db_disk_seek_text). */
+#define LEXEME_NONE 0UL
+
+static int tsvector_text(const char *text)
+{
+    static const char *const makers[] = {"to_tsvector", "setweight", "strip"};
+    size_t i, k, n;
+    while (*text == ' ' || *text == '(') text++;
+    for (i = 0; i < sizeof(makers) / sizeof(makers[0]); i++) {
+        n = strlen(makers[i]);
+        for (k = 0; k < n && text[k] && (text[k] >= 'A' && text[k] <= 'Z' ? text[k] + 32 : text[k]) == makers[i][k];
+             k++) {}
+        if (k < n) continue;
+        for (; text[k] == ' '; k++) {}
+        if (text[k] == '(') return 1;
+    }
+    return 0;
+}
+
+static int lexeme_column(const db_table_t *table, size_t column)
+{
+    const db_column_t *col;
+    const db_index_t *ix;
+    const db_generated_t *g;
+    size_t i;
+    int text_index;
+    col = (const db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, column);
+    if (col->type != DB_TEXT || col->collation || col->domain) return 0;
+    text_index = 0;
+    for (i = 0; i < ds_vec_size(&table->indexes) && !text_index; i++) {
+        ix = *(db_index_t **)ds_vec_at((ds_vec_t *)&table->indexes, i);
+        text_index = ix->count == 1 && ix->columns[0] == column && ix->options.method == DB_METHOD_GIN;
+    }
+    if (!text_index) return 0;
+    for (i = 0; i < ds_vec_size(&table->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at((ds_vec_t *)&table->generated, i);
+        if (g->column == column) return g->text && tsvector_text(g->text);
+    }
+    return 0;
+}
+
+static unsigned long lexeme_key(const char *lexeme, size_t size)
+{
+    unsigned long key;
+    key = code_key(hash_code(lexeme, size));
+    return key == LEXEME_NONE ? 1UL : key;
+}
+
+/* A posting column's key words for a stored cell, ascending, each once:
+ * the value's one, or a tsvector's lexemes' (none for an empty one). */
+typedef struct cell_keys {
+    db_t *db;
+    unsigned long *keys, inline_keys[32];
+    size_t count, room;
+    int failed;
+} cell_keys_t;
+
+static void add_lexeme(void *user, const char *lexeme, size_t size)
+{
+    cell_keys_t *c;
+    c = (cell_keys_t *)user;
+    if (c->failed) return;
+    if (c->count == c->room) {
+        unsigned long *bigger;
+        bigger = (unsigned long *)db_alloc(c->db, 2 * c->room * sizeof(*bigger));
+        if (!bigger) {
+            c->failed = 1;
+            return;
+        }
+        memcpy(bigger, c->keys, c->count * sizeof(*bigger));
+        if (c->keys != c->inline_keys) db_free(c->db, c->keys);
+        c->keys = bigger;
+        c->room *= 2;
+    }
+    c->keys[c->count++] = lexeme_key(lexeme, size);
+}
+
+static int compare_key_words(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = *(const unsigned long *)a;
+    y = *(const unsigned long *)b;
+    return (x > y) - (x < y);
+}
+
+/* DB_OK, or the allocation's failure (*c released). */
+static db_status_t cell_keys(db_t *db, int kind, const db_value_t *cell, cell_keys_t *c)
+{
+    size_t i, n;
+    int parsed;
+    c->db = db;
+    c->keys = c->inline_keys;
+    c->room = sizeof(c->inline_keys) / sizeof(c->inline_keys[0]);
+    c->count = 0;
+    c->failed = 0;
+    if (kind != POSTING_LEXEMES) {
+        c->keys[c->count++] = stored_key(kind, cell);
+        return DB_OK;
+    }
+    parsed = cell->type == DB_TEXT ?
+             db_tsvector_lexemes(db, cell->u.basic.text.data, cell->u.basic.text.size, add_lexeme, c) : 0;
+    if (parsed < 0 || c->failed) {
+        if (c->keys != c->inline_keys) db_free(db, c->keys);
+        c->keys = c->inline_keys;
+        return db_alloc_error(db);
+    }
+    if (!parsed) {
+        c->count = 0;
+        c->keys[c->count++] = LEXEME_NONE;
+        return DB_OK;
+    }
+    qsort(c->keys, c->count, sizeof(*c->keys), compare_key_words);
+    for (i = n = 0; i < c->count; i++)
+        if (!n || c->keys[i] != c->keys[n - 1]) c->keys[n++] = c->keys[i];
+    c->count = n;
+    return DB_OK;
+}
+
+static void cell_keys_free(cell_keys_t *c)
+{
+    if (c->keys != c->inline_keys) db_free(c->db, c->keys);
+    c->keys = c->inline_keys;
+}
+
 static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long rows,
                         int live, secondary_map_t *map)
 {
@@ -868,6 +1002,11 @@ static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long r
              * predate typed postings. */
             db_isnap_need_typed(s->index);
             if (!db_isnap_typed(s->index)) kind = POSTING_NONE;
+        }
+        if (kind == POSTING_TEXT && lexeme_column(table, i)) {
+            /* The same for lexeme postings, at a text index's column. */
+            db_isnap_need_lexemes(s->index);
+            if (db_isnap_lexemes(s->index)) kind = POSTING_LEXEMES;
         }
         if (kind == POSTING_NONE) continue;
         map->kinds[map->count] = (unsigned char)kind;
@@ -916,12 +1055,18 @@ static void write_postings(snapshot_stream_t *s, index_builder_t *b, const db_va
     v[4] = primary;
     v[5] = 0;
     for (i = 0; i < b->secondary.count; i++) {
+        cell_keys_t keys;
+        size_t k;
         cell = row + b->secondary.columns[i];
         if (cell->type == DB_NULL) continue;
-        db_posting_key(&b->secondary.layout, i, stored_key(b->secondary.kinds[i], cell), at, &space, &key);
-        s->status = db_isnap_put(s->index, space, key, v);
+        s->status = cell_keys(s->db, b->secondary.kinds[i], cell, &keys);
+        for (k = 0; s->status == DB_OK && k < keys.count; k++) {
+            db_posting_key(&b->secondary.layout, i, keys.keys[k], at, &space, &key);
+            s->status = db_isnap_put(s->index, space, key, v);
+            b->meta[5]++;
+        }
+        cell_keys_free(&keys);
         if (s->status != DB_OK) return;
-        b->meta[5]++;
     }
 }
 
@@ -1967,6 +2112,9 @@ typedef struct db_disk_scan {
     unsigned long *intervals, *batch;
     size_t interval_count, batch_count, batch_at;
     int ranged;
+    /* A row the intervals hold more than once (a tsvector's lexemes):
+     * the stripe's rows read are marked, after the batch, once each. */
+    int unique_slots;
     size_t bulk_count;
     unsigned long target[6], stop_key;
     db_index_walk_t walk;
@@ -2095,6 +2243,15 @@ static int valid_record(db_disk_table_t *disk, const unsigned long *v)
 
 static void index_range(snapshot_stream_t *s, db_table_t *table, unsigned long rows, snapshot_ids_t ids);
 
+/* A map with a lexeme column: its rows' postings have no bound. */
+static int lexeme_postings(const secondary_map_t *map)
+{
+    size_t i;
+    for (i = 0; i < map->count; i++)
+        if (map->kinds[i] == POSTING_LEXEMES) return 1;
+    return 0;
+}
+
 static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
                                unsigned long rows, snapshot_ids_t ids)
 {
@@ -2148,7 +2305,7 @@ static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
         s->entries += 1 + disk->key_groups * (s->db->live_index ? 2UL : 1UL);
     }
     if (disk->meta[0] < disk_ranges(disk) || disk->meta[0] > rows ||
-        disk->meta[5] > rows * disk->secondary.count ||
+        (disk->meta[5] > rows * disk->secondary.count && !lexeme_postings(&disk->secondary)) ||
         disk->meta[1] > disk->meta[2] || disk->meta[2] > ids.maximum ||
         (rows && (!disk->meta[1] || disk->meta[1] + rows - 1 > disk->meta[2])) ||
         disk->meta[3] > disk->meta[4]) {
@@ -2397,16 +2554,29 @@ static db_status_t base_slot_id(db_t *db, db_disk_table_t *disk, unsigned long s
 
 /* The posting columns' keys of a version's row, into the tail's codes
  * (tail.h): key << 32 | slot. */
-static void note_codes(db_disk_table_t *disk, unsigned long slot, const db_value_t *row)
+static void note_codes(db_t *db, db_disk_table_t *disk, unsigned long slot, const db_value_t *row)
 {
     const db_value_t *cell;
     size_t i;
     if (!disk->secondary.count) return;
     (void)db_tail_codes(disk->tail->rows, disk->secondary.count);
     for (i = 0; db_tail_coded(disk->tail->rows) && i < disk->secondary.count; i++) {
+        cell_keys_t keys;
+        db_status_t saved;
+        size_t k;
         cell = &row[disk->secondary.columns[i]];
         if (cell->type == DB_NULL) continue;
-        db_tail_code(disk->tail->rows, i, (stored_key(disk->secondary.kinds[i], cell) << 16 << 16) | slot);
+        saved = db->allocation_error;
+        if (cell_keys(db, disk->secondary.kinds[i], cell, &keys) != DB_OK) {
+            /* No room for a tsvector's codes: the table's are given up,
+             * as when the tail refuses one (every changed slot is read). */
+            db_clear_error(db);
+            db->allocation_error = saved;
+            db_tail_drop_codes(disk->tail->rows);
+            return;
+        }
+        for (k = 0; k < keys.count; k++) db_tail_code(disk->tail->rows, i, (keys.keys[k] << 16 << 16) | slot);
+        cell_keys_free(&keys);
     }
 }
 
@@ -2452,7 +2622,7 @@ static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slo
     x.key = row ? indexed_key(table, row) : 0;
     if (kind != ST_INSERT) x.edited = 1;
     status = db_tail_set(rows, slot, &x, fresh ? NULL : &prior);
-    if (status == DB_OK && row) note_codes(disk, slot, row);
+    if (status == DB_OK && row) note_codes(db, disk, slot, row);
     if (status == DB_OK && row && table->primary != DB_NONE) status = db_tail_own(rows, x.key, slot);
     if (status == DB_OK)
         status = db_tail_settle(rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS]);
@@ -3420,7 +3590,12 @@ int db_disk_secondary_ordered(const db_table_t *table, size_t column)
 {
     int kind;
     kind = secondary_kind(table, column);
-    return kind != POSTING_NONE && kind != POSTING_TEXT && kind != POSTING_BINARY;
+    return kind != POSTING_NONE && kind != POSTING_TEXT && kind != POSTING_BINARY && kind != POSTING_LEXEMES;
+}
+
+int db_disk_secondary_lexemes(const db_table_t *table, size_t column)
+{
+    return secondary_kind(table, column) == POSTING_LEXEMES;
 }
 
 int db_disk_secondary_column(const db_table_t *table, size_t column)
@@ -3544,10 +3719,12 @@ db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *
     unsigned long width;
     width = s->table->disk->secondary.layout.width;
     bytes = (size_t)(width ? width : 1) * 6 * sizeof(unsigned long);
+    if (db_disk_secondary_lexemes(s->table, s->page_secondary_column)) bytes += ((size_t)width + 7) / 8;
     if (bytes > db_memory_room(s->db) / 4) return DB_OK;
     status = secondary_open(s, &scan);
     if (status != DB_OK || !scan) return status;
     saved = s->db->allocation_error;
+    scan->unique_slots = db_disk_secondary_lexemes(s->table, s->page_secondary_column);
     scan->batch = (unsigned long *)db_alloc(s->db, bytes);
     scan->intervals = (unsigned long *)db_alloc(s->db, (count ? count : 1) * 2 * sizeof(unsigned long));
     if (!scan->batch || !scan->intervals) {
@@ -3603,6 +3780,7 @@ static db_status_t stripe_postings(db_stmt_t *s, db_disk_scan_t *scan)
 {
     const db_postings_t *p;
     unsigned long base, last, mask, space, key, end_space, end_key, found, words[6], slot;
+    unsigned char *seen;
     size_t k;
     db_status_t status;
     p = &s->table->disk->secondary.layout;
@@ -3611,6 +3789,8 @@ static db_status_t stripe_postings(db_stmt_t *s, db_disk_scan_t *scan)
     last = base + mask;
     scan->posting_next = base + p->width;
     scan->batch_count = scan->batch_at = 0;
+    seen = scan->unique_slots ? (unsigned char *)(scan->batch + 6 * p->width) : NULL;
+    if (seen) memset(seen, 0, ((size_t)p->width + 7) / 8);
     for (k = 0; k < scan->interval_count; k++) {
         db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k], base, &space, &key);
         db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k + 1], last, &end_space, &end_key);
@@ -3631,9 +3811,15 @@ static db_status_t stripe_postings(db_stmt_t *s, db_disk_scan_t *scan)
             if (found < key) return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
             if (space == end_space && found > end_key) break;
             slot = base + (found & mask);
-            if (slot >= p->rows || words[3] != slot || scan->batch_count >= p->width)
+            if (slot >= p->rows || words[3] != slot)
                 return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
-            memcpy(scan->batch + 6 * scan->batch_count++, words, sizeof(words));
+            if (seen && (seen[(found & mask) / 8] & (1U << ((found & mask) % 8)))) {}
+            else if (scan->batch_count >= p->width)
+                return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+            else {
+                if (seen) seen[(found & mask) / 8] |= (unsigned char)(1U << ((found & mask) % 8));
+                memcpy(scan->batch + 6 * scan->batch_count++, words, sizeof(words));
+            }
             if (found == U32_MAX_VALUE) {
                 if (space >= end_space) break;
                 space++;
@@ -3738,6 +3924,10 @@ static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_v
 {
     db_status_t status;
     const db_value_t *cell;
+    cell_keys_t keys;
+    size_t k;
+    int kind, matched;
+    kind = s->table->disk->secondary.kinds[scan->posting_ordinal];
     for (;;) {
         status = merged_posting(s, scan);
         if (status != DB_ROW) return status;
@@ -3746,12 +3936,113 @@ static db_status_t next_secondary(db_stmt_t *s, db_disk_scan_t *scan, const db_v
         status = read_indexed_point(s, scan, out);
         if (status != DB_ROW) return status;
         cell = *out + s->page_secondary_column;
-        if (cell->type != DB_NULL &&
-            secondary_match(scan, stored_key(s->table->disk->secondary.kinds[scan->posting_ordinal], cell)))
-            return DB_ROW;
+        matched = 0;
+        if (cell->type != DB_NULL) {
+            /* A tsvector's row matches through any of its lexemes. */
+            status = cell_keys(s->db, kind, cell, &keys);
+            if (status != DB_OK) return status;
+            for (k = 0; !matched && k < keys.count; k++) matched = secondary_match(scan, keys.keys[k]);
+            cell_keys_free(&keys);
+        }
+        if (matched) return DB_ROW;
         if (scan->target[5] != U32_MAX_VALUE)
             return db_fail(s->db, DB_CORRUPT, 0, "secondary posting does not match stored row");
     }
+}
+
+/* At most limit of the key's base postings: their number (choosing the
+ * rarest lexeme a search needs). */
+static db_status_t count_postings(db_stmt_t *s, db_disk_scan_t *scan, unsigned long key, unsigned long limit,
+                                  unsigned long *count)
+{
+    unsigned long next, words[6];
+    db_status_t status;
+    *count = 0;
+    next = 0;
+    ds_pbtree_iter_destroy(&scan->walk.iter);
+    memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+    scan->posting_space = (unsigned long)-1;
+    while (*count < limit) {
+        status = db_posting_next(&s->table->disk->secondary.layout, scan->posting_ordinal, key, &next,
+                                 posting_lower, s, words);
+        if (status == DB_DONE) break;
+        if (status == DB_CORRUPT) return db_fail(s->db, status, 0, "invalid snapshot secondary posting");
+        if (status != DB_ROW) return status;
+        (*count)++;
+    }
+    return DB_OK;
+}
+
+/* A text search's cover (db_tsquery_cover): its lexemes' keys, and a
+ * cursor counting their postings (to choose the cover). */
+typedef struct text_cover {
+    db_stmt_t *s;
+    db_disk_scan_t *scan;
+    unsigned long keys[16], limit;
+    size_t count;
+    db_status_t status;
+} text_cover_t;
+
+static unsigned long lexeme_postings_count(void *user, const char *lexeme, size_t size)
+{
+    text_cover_t *c;
+    unsigned long n;
+    c = (text_cover_t *)user;
+    if (c->status != DB_OK) return c->limit;
+    c->status = count_postings(c->s, c->scan, lexeme_key(lexeme, size), c->limit, &n);
+    return c->status == DB_OK ? n : c->limit;
+}
+
+static void cover_lexeme(void *user, const char *lexeme, size_t size)
+{
+    text_cover_t *c;
+    unsigned long key;
+    size_t i;
+    c = (text_cover_t *)user;
+    key = lexeme_key(lexeme, size);
+    for (i = 0; i < c->count; i++)
+        if (c->keys[i] == key) return;
+    if (c->count < sizeof(c->keys) / sizeof(c->keys[0])) c->keys[c->count++] = key;
+}
+
+/* A text search on a column of lexeme postings: the rows of a cover of
+ * its query (lexemes one of which every match holds, of the fewest base
+ * postings), and those whose text is no tsvector, merged with the
+ * changed slots; the WHERE decides. Nothing for a query of no lexemes,
+ * which matches no row. A scan when the query has no cover (a NOT, a
+ * prefix), or when its cover's rows are a quarter of the table's. */
+db_status_t db_disk_seek_text(db_stmt_t *s, const db_value_t *query)
+{
+    text_cover_t c;
+    unsigned long pairs[2 * 17], rows;
+    size_t i, ordinal;
+    db_status_t status;
+    int found;
+    if (s->disk_scan || query->type == DB_NULL || !db_disk_secondary_lexemes(s->table, s->page_secondary_column))
+        return DB_OK;
+    ordinal = posting_ordinal(s->table, s->page_secondary_column);
+    if (ordinal == DB_NONE) return DB_OK;
+    memset(&c, 0, sizeof(c));
+    c.s = s;
+    c.limit = s->table->disk->secondary.layout.rows / 4 + 1;
+    c.scan = (db_disk_scan_t *)db_calloc(s->db, 1, sizeof(*c.scan));
+    if (!c.scan) return db_alloc_error(s->db);
+    c.scan->posting_ordinal = ordinal;
+    s->disk_scan = c.scan;
+    found = db_tsquery_cover(s, query, lexeme_postings_count, cover_lexeme, &c, &rows);
+    ds_pbtree_iter_destroy(&c.scan->walk.iter);
+    s->disk_scan = NULL;
+    db_free(s->db, c.scan);
+    status = c.status;
+    if (status != DB_OK) return status;
+    if (found == 2) return db_disk_seek_secondary_intervals(s, pairs, 0);
+    /* Too many rows: reading the pages costs less than reading them one
+     * by one. */
+    if (!found || !c.count || rows >= c.limit) return DB_OK;
+    qsort(c.keys, c.count, sizeof(c.keys[0]), compare_key_words);
+    pairs[0] = pairs[1] = LEXEME_NONE;
+    for (i = 0; i < c.count; i++) pairs[2 * i + 2] = pairs[2 * i + 3] = c.keys[i];
+    return db_disk_seek_secondary_intervals(s, pairs, c.count + 1);
 }
 
 /* One pager for the caller's entire array. A miss does not decode a row
@@ -4425,15 +4716,20 @@ static db_status_t check_indexed_row(db_stmt_t *s, const db_value_t *row, size_t
         const db_value_t *cell;
         unsigned long space, suffix, posting[6];
         for (i = 0; i < disk->secondary.count; i++) {
+            cell_keys_t keys;
+            size_t k;
             cell = row + disk->secondary.columns[i];
             if (cell->type == DB_NULL) continue;
-            db_posting_key(&disk->secondary.layout, i, stored_key(disk->secondary.kinds[i], cell), count,
-                           &space, &suffix);
-            status = db_isnap_get(disk->index, space, suffix, posting);
+            status = cell_keys(s->db, disk->secondary.kinds[i], cell, &keys);
+            for (k = 0; status == DB_OK && k < keys.count; k++) {
+                db_posting_key(&disk->secondary.layout, i, keys.keys[k], count, &space, &suffix);
+                status = db_isnap_get(disk->index, space, suffix, posting);
+                if (status == DB_OK && (memcmp(v, posting, 5 * sizeof(*v)) || posting[5]))
+                    status = db_fail(s->db, DB_CORRUPT, 0, "snapshot secondary posting mismatch");
+                meta[5]++;
+            }
+            cell_keys_free(&keys);
             if (status != DB_OK) return status;
-            if (memcmp(v, posting, 5 * sizeof(*v)) || posting[5])
-                return db_fail(s->db, DB_CORRUPT, 0, "snapshot secondary posting mismatch");
-            meta[5]++;
         }
     }
     if (!v[5]) meta[0]++;

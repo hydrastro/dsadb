@@ -198,6 +198,9 @@
 #ifndef DSADB_DEFAULT_COST_DISTANCE
 #define DSADB_DEFAULT_COST_DISTANCE 500
 #endif
+#ifndef DSADB_DEFAULT_PAGED_TEXT_POSTINGS
+#define DSADB_DEFAULT_PAGED_TEXT_POSTINGS 1
+#endif
 #ifndef DSADB_DEFAULT_COST_DISTANCE_VALUE
 #define DSADB_DEFAULT_COST_DISTANCE_VALUE 10
 #endif
@@ -612,7 +615,11 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
       "the fixed cost of one vector distance, in cost_row's units (bench/cost_calibration.py)", NULL },
     { "cost_distance_value", SETTING_INT, 0, 1L << 20, DSADB_DEFAULT_COST_DISTANCE_VALUE,
       "the cost of each value of a vector distance, in cost_row's units: 768 values cost 500 + 768 x 10, "
-      "as 82 rows read", NULL }
+      "as 82 rows read", NULL },
+    { "paged_text_postings", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_TEXT_POSTINGS,
+      "with paged_secondary_types, indexed images post a text index's tsvectors once for each lexeme "
+      "(v17 and later), which text searches read; off keeps one TEXT key for each, in smaller images "
+      "older readers open", NULL }
 };
 
 static int spec_kind(int kind)
@@ -793,6 +800,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_SERIALIZABLE_ISOLATION: case DB_SETTING_PRED_LOCKS: case DB_SETTING_PRED_LOCK_MAP:
         return "Lock Management";
     case DB_SETTING_PAGED_SECONDARY: case DB_SETTING_PAGED_BIGINT_KEYS: case DB_SETTING_PAGED_SECONDARY_TYPES:
+    case DB_SETTING_PAGED_TEXT_POSTINGS:
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
     case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS: case DB_SETTING_PAGED_RUNS:
     case DB_SETTING_PAGED_RUN_ROWS: case DB_SETTING_PAGED_RUN_LIMIT: case DB_SETTING_PAGED_MERGE_PACE:

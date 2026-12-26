@@ -23,15 +23,18 @@
  * 32-bit key suffix, snapshot.c indexed_table), typed postings (6 and
  * 8: postings on BIGINT, DATE, TIMESTAMP, DOUBLE, TEXT and BINARY
  * columns, snapshot.c posting_kind, and on the first column of a
- * composite key), which need postings, and 64-bit keys (9 to 16: every
+ * composite key), which need postings, 64-bit keys (9 to 16: every
  * BIGINT-keyed table indexed, whatever its keys, snapshot.c key64_run;
- * entries of 64-bit words). */
+ * entries of 64-bit words), and lexeme postings (17 to 32: a text index's
+ * tsvectors posted by lexeme, snapshot.c lexeme_column), which need
+ * typed postings. */
 #define INDEX_VERSION 1
 #define POSTING_BIT 1UL
 #define WIDE_BIT 2UL
 #define TYPED_BIT 4UL
 #define KEY64_BIT 8UL
-#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT | KEY64_BIT))
+#define LEXEME_BIT 16UL
+#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT | KEY64_BIT | LEXEME_BIT))
 
 struct db_isnap {
     db_t *db;
@@ -39,7 +42,7 @@ struct db_isnap {
     ds_pager_t pager;
     ds_pbtree_t tree;
     unsigned long pages, capacity, index_pages;
-    int writing, ready, secondary, wide, typed, key64, retry_key64;
+    int writing, ready, secondary, wide, typed, key64, retry_key64, lexemes;
     /* While writing: namespaces in use from 0 up, and the next one handed
      * out from the top for a 64-bit key's group (db_isnap_subspace). */
     unsigned long space_top, next_sub;
@@ -130,6 +133,19 @@ void db_isnap_need_typed(db_isnap_t *x)
     if (x->writing && x->secondary && x->db->settings[DB_SETTING_PAGED_SECONDARY_TYPES]) x->typed = 1;
 }
 
+int db_isnap_lexemes(const db_isnap_t *x)
+{
+    return x->lexemes;
+}
+
+/* A table with a text index's tsvectors is written: a writer's index with
+ * typed postings posts them by lexeme (versions 17 to 32) when
+ * paged_text_postings allows it. */
+void db_isnap_need_lexemes(db_isnap_t *x)
+{
+    if (x->writing && x->secondary && x->typed && x->db->settings[DB_SETTING_PAGED_TEXT_POSTINGS]) x->lexemes = 1;
+}
+
 static unsigned long get_word(const unsigned char *src)
 {
     return (unsigned long)src[0] | ((unsigned long)src[1] << 8) |
@@ -139,7 +155,8 @@ static unsigned long get_word(const unsigned char *src)
 static unsigned long version_of(const db_isnap_t *x)
 {
     return INDEX_VERSION + (x->secondary ? POSTING_BIT : 0) + (x->wide ? WIDE_BIT : 0) +
-           (x->secondary && x->typed ? TYPED_BIT : 0) + (x->key64 ? KEY64_BIT : 0);
+           (x->secondary && x->typed ? TYPED_BIT : 0) + (x->key64 ? KEY64_BIT : 0) +
+           (x->secondary && x->typed && x->lexemes ? LEXEME_BIT : 0);
 }
 
 static void read_version(db_isnap_t *x, const unsigned char *header)
@@ -150,6 +167,7 @@ static void read_version(db_isnap_t *x, const unsigned char *header)
     x->wide = (bits & WIDE_BIT) != 0;
     x->typed = (bits & TYPED_BIT) != 0;
     x->key64 = (bits & KEY64_BIT) != 0;
+    x->lexemes = (bits & LEXEME_BIT) != 0;
 }
 
 static int supported_version(const unsigned char *header)
@@ -157,7 +175,8 @@ static int supported_version(const unsigned char *header)
     unsigned long version;
     version = get_word(header + 4);
     return version >= INDEX_VERSION && version <= LAST_VERSION &&
-           (!((version - INDEX_VERSION) & TYPED_BIT) || ((version - INDEX_VERSION) & POSTING_BIT));
+           (!((version - INDEX_VERSION) & TYPED_BIT) || ((version - INDEX_VERSION) & POSTING_BIT)) &&
+           (!((version - INDEX_VERSION) & LEXEME_BIT) || ((version - INDEX_VERSION) & TYPED_BIT));
 }
 
 static void set_word(unsigned char *dst, unsigned long value)

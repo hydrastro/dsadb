@@ -165,6 +165,8 @@ int db_isnap_reserve(db_isnap_t *x, unsigned long top);
 db_status_t db_isnap_subspace(db_isnap_t *x, unsigned long *space);
 int db_isnap_typed(const db_isnap_t *x);
 void db_isnap_need_typed(db_isnap_t *x);
+int db_isnap_lexemes(const db_isnap_t *x);
+void db_isnap_need_lexemes(db_isnap_t *x);
 db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key, const unsigned long *words);
 db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key, unsigned long *words);
 typedef struct db_bulk_index db_bulk_index_t;

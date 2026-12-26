@@ -74,6 +74,8 @@ void db_tail_fail(db_tail_t *t, db_status_t status);
  * (db_tail_coded is then 0 for good: they would miss one). */
 db_status_t db_tail_codes(db_tail_t *t, size_t sets);
 int db_tail_coded(const db_tail_t *t);
+/* Gives the codes up, as a refusal would. */
+void db_tail_drop_codes(db_tail_t *t);
 /* Whether codes were set and given up. */
 int db_tail_codes_dropped(const db_tail_t *t);
 void db_tail_code(db_tail_t *t, size_t set, unsigned long word);

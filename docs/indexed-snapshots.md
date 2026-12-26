@@ -72,6 +72,10 @@ Per-statement scan statistics count data pager misses during execution.
   use the ordinary sort path.
 - Stable IDs survive deletion gaps. A record's physical ordinal in the
   exported snapshot counts live rows only. It never substitutes for the ID.
+- With `paged_secondary`, secondary indexes' columns get postings too
+  ([paged secondary keys](paged-secondary.md)), and a text index's
+  tsvectors postings by lexeme, which text searches read ([paged text
+  search](paged-secondary.md#text-search)).
 
 ## Costs and operating limits
 
