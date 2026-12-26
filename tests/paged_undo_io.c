@@ -11,6 +11,9 @@
 
 static ds_page_store_t *archive;
 static int writing, reads, corrupt;
+/* A store may write or read through another (a sealed store, under
+ * DSADB_TEST_KEY, through its file's): only the outermost call counts. */
+static int depth;
 
 ds_status_t __real_ds_page_store_write(ds_page_store_t *, unsigned long, const void *);
 ds_status_t __wrap_ds_page_store_write(ds_page_store_t *, unsigned long, const void *);
@@ -19,19 +22,27 @@ ds_status_t __wrap_ds_page_store_read(ds_page_store_t *, unsigned long, void *);
 
 ds_status_t __wrap_ds_page_store_write(ds_page_store_t *store, unsigned long page, const void *buf)
 {
-    if (writing) {
+    ds_status_t rc;
+    if (writing && !depth) {
         if (!archive) archive = store;
         CHECK(archive == store);
         if (writing > 0 && !--writing) return DS_ERR_IO;
     }
-    return __real_ds_page_store_write(store, page, buf);
+    depth++;
+    rc = __real_ds_page_store_write(store, page, buf);
+    depth--;
+    return rc;
 }
 
 ds_status_t __wrap_ds_page_store_read(ds_page_store_t *store, unsigned long page, void *buf)
 {
     ds_status_t rc;
+    int outer;
+    outer = !depth;
+    depth++;
     rc = __real_ds_page_store_read(store, page, buf);
-    if (store == archive && reads > 0 && !--reads) {
+    depth--;
+    if (outer && store == archive && reads > 0 && !--reads) {
         if (!corrupt) return DS_ERR_IO;
         ((unsigned char *)buf)[0] ^= 1;
     }
