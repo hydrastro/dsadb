@@ -1203,7 +1203,8 @@ def large_commit(program):
     consumer that confirmed the commit before gets the large one whole
     again, across a restart; confirming a place inside either span
     confirms only the commits before it; confirming its end, only what
-    follows comes. A prepared transaction as large commits the same way."""
+    follows comes. Twice as many changes, prepared or not, take three
+    spans the same way."""
     root = tempfile.mkdtemp(prefix="dsadb-large-")
     server = Server(program, os.path.join(root, "db"), ["--max-prepared-transactions", "2"])
     rows = 70000
@@ -1260,16 +1261,16 @@ def large_commit(program):
             c.close()
             return got
 
-        def spanned(commit, before, ids, context):
-            """A commit of two spans right after the commit before ends."""
+        def spanned(commit, before, ids, context, spans=2):
+            """A commit of spans spans right after the commit before ends."""
             begin, places, got, final, message, sent = commit
             end = message[3]
             check(got, ids, (context, "every row, in order"))
-            check(end - before, 2 << 16, (context, "two serials: the empty one and the commit's"))
+            check(end - before, spans << 16, (context, "its serials: the empty ones and the commit's"))
             check(begin, before + 1, (context, "Begin at the first place past the commit before"))
             check(all(a < b for a, b in zip([begin] + places, places)), True,
                   (context, "every change at a place of its own, in order"))
-            check(places[-1] > before + 65536, True, (context, "the changes in both spans"))
+            check(places[-1] > before + ((spans - 1) << 16), True, (context, "the changes in every span"))
             check(places[-1] < message[2] < end, True, (context, "the commit's LSN past its changes, before its end"))
             check(final, message[2], (context, "Begin's final LSN: the commit's"))
             check(sent, end, (context, "the Commit sent at its end"))
@@ -1296,22 +1297,27 @@ def large_commit(program):
         check([g[2] for g in whole], [list(range(1, rows + 1)), [rows + 1]], "the large commit again, whole")
         rest = stream(1, confirm=whole[1][4][3])
         check([g[2] for g in rest], [[rows + 1]], "past its end, only what follows")
-        # A prepared transaction of as many changes: its spans too, after
-        # what the store holds when it commits (confirms are commits too).
+        # Twice as many changes take three spans: a prepared transaction's,
+        # then a commit's, each after what the store holds when it commits
+        # (confirms are commits too).
         w = Connection(server.port, replication=False)
         w.query("BEGIN")
-        w.query("INSERT INTO big SELECT g FROM generate_series(%d, %d) AS t(g)" % (rows + 2, 2 * rows + 1))
+        w.query("INSERT INTO big SELECT g FROM generate_series(%d, %d) AS t(g)" % (rows + 2, 3 * rows + 1))
         w.query("PREPARE TRANSACTION 'large'")
         after = lsn(w.query("SELECT pg_current_wal_lsn()")[0][0][0])
         w.query("COMMIT PREPARED 'large'")
-        w.query("INSERT INTO big VALUES (%d)" % (2 * rows + 2))
+        w.query("INSERT INTO big SELECT g FROM generate_series(%d, %d) AS t(g)" % (3 * rows + 2, 5 * rows + 1))
+        w.query("INSERT INTO big VALUES (%d)" % (5 * rows + 2))
         w.close()
-        prepared = stream(2)
-        _, _, end = spanned(prepared[0], after, list(range(rows + 2, 2 * rows + 2)), "the prepared commit")
-        check(prepared[1][0], end + 1, "and the commit after it")
+        three = stream(3)
+        _, _, end = spanned(three[0], after, list(range(rows + 2, 3 * rows + 2)), "the prepared commit", 3)
+        _, _, end = spanned(three[1], end, list(range(3 * rows + 2, 5 * rows + 2)), "a commit of three spans", 3)
+        check(three[2][0], end + 1, "and the commit after them")
         server.stop()
         server.start()
-        check([g[2] for g in stream(2)][1], [2 * rows + 2], "the same, after a restart")
+        again = stream(3)
+        check([g[2] for g in again][2], [5 * rows + 2], "the same, after a restart")
+        check([g[1] for g in again[:2]], [g[1] for g in three[:2]], "at the same places")
         server.stop()
     except BaseException:
         if server.process.poll() is None:
