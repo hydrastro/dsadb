@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 /* pgvector's operator classes for vector indexes, by DB_VECTOR_*. */
@@ -276,6 +277,89 @@ static void release(db_t *db, vector_view_t *v)
     v->owned = 0;
 }
 
+/* The last vector a statement's distances read from text in each operand
+ * place, and its numbers: a query vector bound or written as text is the
+ * same text on every row, so it is read once. Matched by its bytes, so a
+ * vector that changes from row to row (a TEXT column) is read anew. The
+ * other operand's doubles, once there is a text, go to a buffer kept for
+ * it (scratch), not to one of their own on each row. */
+struct db_vector_texts {
+    struct {
+        char *text;
+        size_t size;
+        double *values;
+        size_t count;
+        double *scratch;
+        size_t room;
+    } at[2];
+};
+
+void db_vector_texts_free(db_stmt_t *s)
+{
+    size_t i;
+    if (!s->vector_texts) return;
+    for (i = 0; i < 2; i++) {
+        db_free(s->db, s->vector_texts->at[i].text);
+        db_free(s->db, s->vector_texts->at[i].values);
+        db_free(s->db, s->vector_texts->at[i].scratch);
+    }
+    db_free(s->db, s->vector_texts);
+    s->vector_texts = NULL;
+}
+
+/* view_vector for operand place of a distance, a text's numbers kept for
+ * the next row (db_vector_texts). */
+static db_status_t view_operand(db_stmt_t *s, size_t place, const db_value_t *v, vector_view_t *out)
+{
+    struct db_vector_texts *kept;
+    char *text;
+    size_t size, n, i;
+    db_status_t status;
+    kept = s->vector_texts;
+    if (kept && place <= 1 && plain_doubles(v, &n)) {
+        if (n > kept->at[place].room) {
+            double *room;
+            room = (double *)db_alloc(s->db, n * sizeof(double));
+            if (!room) return db_alloc_error(s->db);
+            db_free(s->db, kept->at[place].scratch);
+            kept->at[place].scratch = room;
+            kept->at[place].room = n;
+        }
+        for (i = 0; i < n; i++) kept->at[place].scratch[i] = double_at(v, i);
+        out->values = kept->at[place].scratch;
+        out->count = n;
+        out->owned = 0;
+        return DB_OK;
+    }
+    if (v->type != DB_TEXT || place > 1) return view_vector(s->db, v, out);
+    size = v->u.basic.text.size;
+    if (kept && kept->at[place].text && kept->at[place].size == size &&
+        !memcmp(kept->at[place].text, v->u.basic.text.data, size)) {
+        out->values = kept->at[place].values;
+        out->count = kept->at[place].count;
+        out->owned = 0;
+        return DB_OK;
+    }
+    status = view_vector(s->db, v, out);
+    if (status != DB_OK || !out->owned) return status;
+    if (!kept) {
+        kept = (struct db_vector_texts *)db_calloc(s->db, 1, sizeof(*kept));
+        if (!kept) return DB_OK;
+        s->vector_texts = kept;
+    }
+    text = (char *)db_alloc(s->db, size ? size : 1);
+    if (!text) return DB_OK;
+    memcpy(text, v->u.basic.text.data, size);
+    db_free(s->db, kept->at[place].text);
+    db_free(s->db, kept->at[place].values);
+    kept->at[place].text = text;
+    kept->at[place].size = size;
+    kept->at[place].values = out->values;
+    kept->at[place].count = out->count;
+    out->owned = 0;
+    return DB_OK;
+}
+
 /* Result type of a vector operation, from its operands' types. */
 db_status_t db_vector_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
 {
@@ -447,7 +531,7 @@ db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const 
         return DB_OK;
     }
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
-    status = view_vector(s->db, &args[0], &a);
+    status = view_operand(s, 0, &args[0], &a);
     if (status != DB_OK) return status;
     if (ins->op == OP_VECTOR_DIMS || ins->op == OP_VECTOR_NORM || ins->op == OP_L2_NORMALIZE) {
         scaled_squares_t acc;
@@ -489,7 +573,7 @@ db_status_t db_vector_function(db_stmt_t *s, const db_instruction_t *ins, const 
             return status;
         }
     }
-    status = view_vector(s->db, &args[1], &b);
+    status = view_operand(s, 1, &args[1], &b);
     if (status != DB_OK) { release(s->db, &a); return status; }
     if (a.count != b.count) {
         char message[96];

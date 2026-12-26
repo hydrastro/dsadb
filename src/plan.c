@@ -2906,6 +2906,18 @@ static int distance_order(const db_stmt_t *s)
     return db_leaf_distance(p);
 }
 
+/* Whether a condition reads a parameter or a variable: its share is
+ * weighed by the value bound as the statement runs. */
+static int reads_bound(const db_expr_t *e)
+{
+    size_t depth;
+    for (depth = 0; e && depth < 256; e = e->next, depth++) {
+        if (e->op == OP_PARAM || e->op == OP_VARIABLE) return 1;
+        if (reads_bound(e->left) || reads_bound(e->right)) return 1;
+    }
+    return 0;
+}
+
 /* Use the same frequencies and histogram as EXPLAIN (COSTS). Keep -1
  * for an unknown share rather than pricing the graph on a default. */
 static double where_share(const db_stmt_t *s, const db_expr_t *e, const db_stmt_t *bound)
@@ -3103,6 +3115,8 @@ static int plan_vector_index(db_stmt_t *s)
 }
 
 #define PUSHED_PLAN " | WHERE KEY PUSHED INTO DERIVED ROWS"
+#define VECTOR_PLAN " | IF vector_index_scans HNSW CANDIDATES USING INDEX "
+#define VECTOR_BOUND_PLAN " | IF vector_index_scans AND CHEAPER FOR THE BOUND VALUES HNSW CANDIDATES USING INDEX "
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
 #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
@@ -3123,7 +3137,7 @@ static db_status_t describe_plan(db_stmt_t *s)
     db_derived_t *source;
     db_join_t *join;
     size_t i, n;
-    int adaptive_top_n, keyed;
+    int adaptive_top_n, keyed, vector_bound;
     /* First: the graph may take over from the filter's index, which the
      * access then does not name. */
     s->distance_order = distance_order(s);
@@ -3260,8 +3274,10 @@ static db_status_t describe_plan(db_stmt_t *s)
                                                   " | SORT (ADAPTIVE TOP-N)") : " | SORT") : "";
     vector_name = s->vector_index ?
         (*(db_index_t **)ds_vec_at(&s->table->indexes, (size_t)s->vector_index - 1))->name : NULL;
+    /* Weighed again for each run's bound values (db.c's vector_access). */
+    vector_bound = vector_name && (reads_bound(s->where) || s->limit_parameter || s->offset_parameter);
     n = (s->spatial_radius ? strlen(" (RADIUS)") : 0) +
-        (vector_name ? strlen(" | IF vector_index_scans HNSW CANDIDATES USING INDEX ") + strlen(vector_name) : 0) +
+        (vector_name ? strlen(vector_bound ? VECTOR_BOUND_PLAN : VECTOR_PLAN) + strlen(vector_name) : 0) +
         (s->spatial_index ? strlen(" | IF hybrid_search RTREE CANDIDATES WITH RECHECK ") + strlen(s->spatial_index->name) : 0) +
         (s->distance_order ? strlen(" | EXACT VECTOR RANK") : 0) +
         (s->filter_text ? strlen(" | IF hybrid_search ADAPTIVE TEXT INTERSECTION USING INDEX ") +
@@ -3324,7 +3340,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         if (s->spatial_radius) strcat(s->plan, " (RADIUS)");
     }
     if (vector_name) {
-        strcat(s->plan, " | IF vector_index_scans HNSW CANDIDATES USING INDEX ");
+        strcat(s->plan, vector_bound ? VECTOR_BOUND_PLAN : VECTOR_PLAN);
         strcat(s->plan, vector_name);
     }
     if (s->distance_order) strcat(s->plan, " | EXACT VECTOR RANK");

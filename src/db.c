@@ -2183,6 +2183,7 @@ void db_finalize(db_stmt_t *stmt)
         db_value_release(db, &((db_outer_ref_t *)ds_vec_at(&stmt->outer_refs, i))->value);
     ds_vec_destroy(&stmt->outer_refs);
     db_drop_auto_index(stmt);
+    db_vector_texts_free(stmt);
     db_free(db, stmt->index_slots);
     db_free(db, stmt->like_bounds);
     db_free(db, stmt->bound_text[0]);

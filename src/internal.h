@@ -2616,6 +2616,7 @@ struct db_stmt {
     db_page_scan_stats_t page_stats;
     db_value_t *hash_view;         /* Stable text for memory-only page-source hash keys. */
     db_info_kind_t info;
+    int raw_doubles;               /* db_raw_doubles: DOUBLE results as reals. */
     db_t *db;
     db_kind_t kind;
     db_state_t state;
@@ -2627,7 +2628,9 @@ struct db_stmt {
      * subqueries); one that names it in FROM alone can stream. */
     size_t recursive_refs;
     size_t batch_capacity;
-    int raw_doubles;               /* db_raw_doubles: DOUBLE results as reals. */
+    /* A distance's vectors given as text, as their numbers (vector.c): a
+     * query vector is read once, not for every row. */
+    struct db_vector_texts *vector_texts;
     db_temporal_t clock_value;
     db_chunk_t *chunks, *text_chunks;
     ds_vec_t columns;              /* db_column_t, CREATE only */
@@ -4971,6 +4974,8 @@ double db_column_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const 
 double db_filter_share(db_t *db, const db_column_stats_t *cs, db_op_t op, const db_expr_t *value,
                        const db_stmt_t *bound);
 int db_vector_graph_cheaper(const db_stmt_t *s, const db_index_t *graph, const db_index_t *probe, size_t window);
+/* The statement's vectors read from text (vector.c), freed. */
+void db_vector_texts_free(db_stmt_t *s);
 unsigned long db_sketch_hash(const db_value_t *value);
 /* A value's 64-bit sort key (spill.c): type DB_DOUBLE keys DOUBLEs, any
  * other INTEGER, BIGINT and DECIMAL of scale 0 in one space; 0 when the

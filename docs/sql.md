@@ -3301,6 +3301,8 @@ VECTOR_NORM and L2_NORMALIZE so that large or tiny intermediate squares
 do not cause false overflow, zero or NULL results. If the final distance
 or norm is outside DOUBLE PRECISION range, it still raises `22003`.
 Between two operands that are not arrays, `<=>` is MySQL's NULL-safe equality.
+A vector given as text (`'[1,2,3]'`, written in the statement or bound as
+a string) is read into numbers once per statement, not once per row.
 
 ### HNSW indexes
 
@@ -3344,11 +3346,15 @@ priced in the [cost units](engines.md#cost-units) (`cost_row`,
 `cost_probe`, `cost_index_row`, and a distance of the vector's values
 `cost_distance + values x cost_distance_value`), and the cheapest runs.
 For literal comparisons, IN lists and BETWEEN the estimate uses
-common-value frequencies and histogram bounds. An equality on an
-unbound parameter uses the average frequency. A filter keeping very
-few rows can then favor exact ranking even on a skewed column. A
-wide IN list can favor the graph. A range already using an ordered
-index ranks the matches exactly. The same applies to a single positive
+common-value frequencies and histogram bounds. A filter on parameters
+is weighed again by the values bound to them each time the statement
+runs, so one prepared statement takes the graph for a value most rows
+pass and ranks exactly for a rare one; its plan shows `IF
+vector_index_scans AND CHEAPER FOR THE BOUND VALUES HNSW CANDIDATES
+USING INDEX name`, and keeps the filter's own index for the runs that
+rank exactly. A filter keeping very few rows can then favor exact
+ranking even on a skewed column. A wide IN list can favor the graph. A
+range already using an ordered index ranks the matches exactly. The same applies to a single positive
 IN filter on an ordered INTEGER column when its literals cover a
 complete interval of 2 to 4,096 values. The planner checks for holes,
 ignores duplicates and NULL members, and keeps the normal list path

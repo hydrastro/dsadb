@@ -621,4 +621,71 @@ def filtered():
 
 
 filtered()
+
+
+def bound_filters():
+    """A filter on parameters, weighed by its bound values on each run of
+    one prepared statement: the graph for a value most rows pass, the exact
+    rank for a rare one, the filter's index for an indexed column's. A
+    query vector bound as text gives the neighbours bound numbers give,
+    and a TEXT column's vectors, which change from row to row, rank as
+    Python ranks them."""
+    rng = random.Random(12)
+    db = dsadb.connect(memory_limit=1 << 28)
+    db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, c100 INTEGER, rare INTEGER, k INTEGER, v VECTOR(%d), "
+               "t TEXT)" % D)
+
+    def text(v):
+        return "[" + ",".join(repr(x) for x in v) + "]"
+
+    rows = [(i, i % 100, int(i % 100 == 7), i % 50, vec(rng)) for i in range(4000)]
+    db.executemany("INSERT INTO b VALUES (?, ?, ?, ?, ?, ?)", [r + (text(r[4]),) for r in rows])
+    db.execute("CREATE INDEX b_v ON b USING hnsw (v vector_l2_ops)")
+    db.execute("CREATE INDEX b_k ON b (k)")
+    db.execute("ANALYZE b")
+
+    def exact(keep, q, distance=lambda r, q: l2(r[4], q)):
+        return [i for _, i in sorted((distance(r, q), r[0]) for r in rows if keep(r))[:10]]
+
+    def ranked(ids, keep, q, context):
+        """Ten eligible rows, each once, nearest first."""
+        by_id = dict((r[0], r) for r in rows)
+        check(len(ids), 10, (context, "ten rows"))
+        check(len(set(ids)), 10, (context, "each once"))
+        check(all(keep(by_id[i]) for i in ids), True, (context, "every one passes the filter"))
+        d = [l2(by_id[i][4], q) for i in ids]
+        check(d, sorted(d), (context, "nearest first"))
+
+    cases = (("c100 < ?", lambda x: lambda r: r[1] < x, (1, 95, 10, 1, 95, 1), {1: False, 95: True}),
+             ("rare = ?", lambda x: lambda r: r[2] == x, (1, 0, 1, 0), {1: False, 0: True}),
+             ("k = ?", lambda x: lambda r: r[3] == x, (7, 21, 7), {7: False, 21: False}))
+    for where, keep_of, values, graph_for in cases:
+        sql = "SELECT id FROM b WHERE %s ORDER BY v <-> ? LIMIT 10" % where
+        shown = db.execute("EXPLAIN " + sql, (values[0], vec(rng)))[0][0]
+        check("IF vector_index_scans AND CHEAPER FOR THE BOUND VALUES HNSW CANDIDATES USING INDEX b_v" in shown,
+              True, ("chosen for the bound values", where, shown))
+        for x in values:
+            keep = keep_of(x)
+            for _ in range(3):
+                q = vec(rng)
+                got = [r[0] for r in db.execute(sql, (x, q))]
+                access = db.execute("EXPLAIN ANALYZE " + sql, (x, q))[0][13]
+                check(access == "hnsw index", graph_for.get(x, access == "hnsw index"), (where, x, access))
+                if access == "hnsw index":
+                    ranked(got, keep, q, (where, x))
+                else:
+                    check(got, exact(keep, q), ("the rows ranked exactly", where, x))
+                    check([r[0] for r in db.execute(sql, (x, text(q)))], got, ("a text query vector", where, x))
+    # A TEXT column's vectors, the query's bound as numbers and as text.
+    for q in (vec(rng), vec(rng)):
+        keep = lambda r: r[1] < 3
+        want = exact(keep, q)
+        for bound in (q, text(q)):
+            got = [r[0] for r in db.execute("SELECT id FROM b WHERE c100 < 3 ORDER BY l2_distance(t, ?), id "
+                                            "LIMIT 10", (bound,))]
+            check(got, want, ("a TEXT column's vectors", type(bound).__name__))
+    db.close()
+
+
+bound_filters()
 print("HNSW indexes: %d checks passed" % checks)
