@@ -14,7 +14,7 @@ enum token_kind {
     TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
     /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
     TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
-    TK_EXISTS_ANY, TK_EXISTS_ALL,
+    TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
     TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT  /* & | # << >>: PostgreSQL's bitwise operators */
 };
 
@@ -633,6 +633,10 @@ static void advance(parser_t *p)
             } else if (p->position < p->size && p->sql[p->position] == '>') {
                 /* JSONB's @> (contains). */
                 p->token = TK_CONTAINS;
+                p->position++;
+            } else if (p->position < p->size && p->sql[p->position] == '?') {
+                /* JSONB's @? (a jsonpath gives an item). */
+                p->token = TK_PATH_EXISTS;
                 p->position++;
             }
             break;
@@ -2354,6 +2358,15 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         target.char_limit = -1;
         goto made;
     }
+    if (keyword(p, "jsonpath") && !p->quoted && expr->op == OP_CAST) {
+        /* PostgreSQL's jsonpath: the text form, checked and written as
+         * PostgreSQL writes it (jsonpath.c). */
+        expr->op = OP_JSONPATH_IN;
+        expr->index = 1;
+        advance(p);
+        if (close) expect(p, TK_RPAREN);
+        return;
+    }
     if ((keyword(p, "tsvector") || keyword(p, "tsquery")) && !p->quoted && expr->op == OP_CAST) {
         /* PostgreSQL's text search types: the text form, checked and
          * written as PostgreSQL writes it. */
@@ -3501,6 +3514,14 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "dsadb_jsonb_value", OP_JSONB_ITEM_VALUE, 2, 2 }, { "dsadb_jsonb_text", OP_JSONB_ITEM_TEXT, 2, 2 },
         { "jsonb_contains", OP_JSONB_CONTAINS, 2, 2 }, { "jsonb_contained", OP_JSONB_CONTAINED, 2, 2 },
         { "jsonb_concat", OP_JSONB_CONCAT, 2, 2 },
+        { "jsonb_path_exists", OP_JSONB_PATH_EXISTS_FN, 2, 4 }, { "jsonb_path_match", OP_JSONB_PATH_MATCH_FN, 2, 4 },
+        { "jsonb_path_query_first", OP_JSONB_PATH_QUERY_FIRST, 2, 4 },
+        { "jsonb_path_query_array", OP_JSONB_PATH_QUERY_ARRAY, 2, 4 },
+        /* The _tz forms: the same here, where no datetime is read. */
+        { "jsonb_path_exists_tz", OP_JSONB_PATH_EXISTS_FN, 2, 4 },
+        { "jsonb_path_match_tz", OP_JSONB_PATH_MATCH_FN, 2, 4 },
+        { "jsonb_path_query_first_tz", OP_JSONB_PATH_QUERY_FIRST, 2, 4 },
+        { "jsonb_path_query_array_tz", OP_JSONB_PATH_QUERY_ARRAY, 2, 4 },
         { "regexp_match", OP_REGEXP_MATCH, 2, 3 }, { "regexp_split_to_array", OP_REGEXP_SPLIT, 2, 3 },
         { "dsadb_regexp_matches", OP_REGEXP_MATCHES, 2, 3 }, { "dsadb_regexp_nth", OP_REGEXP_NTH, 3, 4 },
         /* PostgreSQL's json functions, as their jsonb twins. */
@@ -5404,6 +5425,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_CONTAINED: *op = OP_JSONB_CONTAINED; return 45;
     case TK_EXISTS_ANY: *op = OP_JSONB_EXISTS_ANY; return 45;
     case TK_EXISTS_ALL: *op = OP_JSONB_EXISTS_ALL; return 45;
+    case TK_PATH_EXISTS: *op = OP_JSONB_PATH_EXISTS; return 45;
     case TK_PARAMETER:
         /* ? after an operand: JSONB's key exists. */
         if (p->end - p->start != 1) break;
@@ -13242,8 +13264,8 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
 }
 
 /* PostgreSQL's set-returning functions of JSONB: 1 jsonb_array_elements,
- * 2 jsonb_array_elements_text, 3 jsonb_each, 4 jsonb_each_text and 5
- * jsonb_object_keys; else 0. */
+ * 2 jsonb_array_elements_text, 3 jsonb_each, 4 jsonb_each_text, 5
+ * jsonb_object_keys and 6 jsonb_path_query; else 0. */
 static int jsonb_set_function(const parser_t *p)
 {
     if (p->token != TK_NAME || p->quoted) return 0;
@@ -13251,7 +13273,8 @@ static int jsonb_set_function(const parser_t *p)
            keyword(p, "jsonb_array_elements_text") || keyword(p, "json_array_elements_text") ? 2 :
            keyword(p, "jsonb_each") || keyword(p, "json_each") ? 3 :
            keyword(p, "jsonb_each_text") || keyword(p, "json_each_text") ? 4 :
-           keyword(p, "jsonb_object_keys") || keyword(p, "json_object_keys") ? 5 : 0;
+           keyword(p, "jsonb_object_keys") || keyword(p, "json_object_keys") ? 5 :
+           keyword(p, "jsonb_path_query") || keyword(p, "jsonb_path_query_tz") ? 6 : 0;
 }
 
 /* UNNEST ( collection, ... ) next, or a set-returning function of JSONB. */
@@ -13380,9 +13403,11 @@ static db_derived_t *options_source(parser_t *p, char **alias_out)
     return p->status == DB_OK ? d : NULL;
 }
 
-/* jsonb_array_elements[_text] (j), jsonb_each[_text] (j) and
- * jsonb_object_keys (j) [WITH ORDINALITY] [[AS] alias [(names)]]: the
- * document is evaluated once, and its positions read laterally, as
+/* jsonb_array_elements[_text] (j), jsonb_each[_text] (j),
+ * jsonb_object_keys (j) and jsonb_path_query (j, path [, vars [, silent]],
+ * read as jsonb_path_query_array's elements) [WITH ORDINALITY] [[AS]
+ * alias [(names)]]: the document is evaluated once, and its positions
+ * read laterally, as
  *   (SELECT dsadb_jsonb_value("jsonb value", "jsonb position") AS value
  *    FROM (SELECT (j) AS "jsonb value") AS "jsonb values", LATERAL
  *    (SELECT "jsonb position" FROM generate_series(1, COALESCE(
@@ -13397,10 +13422,11 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
         "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")",
         "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\"), "
         "dsadb_jsonb_text(\"jsonb value\", \"jsonb position\")",
-        "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\")"};
-    static const char *const kinds[] = {"0", "0", "1", "2", "3"};
+        "dsadb_jsonb_key(\"jsonb value\", \"jsonb position\")",
+        "dsadb_jsonb_value(\"jsonb value\", \"jsonb position\")"};
+    static const char *const kinds[] = {"0", "0", "1", "2", "3", "0"};
     static const char *const fixed[][2] = {{"value", NULL}, {"value", NULL}, {"key", "value"}, {"key", "value"},
-                                           {"jsonb_object_keys", NULL}};
+                                           {"jsonb_object_keys", NULL}, {"jsonb_path_query", NULL}};
     size_t begin, end, depth, start, size, i, width, n;
     char *names[DB_MAX_COLUMNS], *text, *at;
     unnest_map_t map;
@@ -13416,7 +13442,7 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
     while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_RPAREN && !depth)) {
         if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
         else if (p->token == TK_RPAREN || p->token == TK_RBRACKET) depth--;
-        else if (!depth && p->token == TK_COMMA) {
+        else if (!depth && p->token == TK_COMMA && kind != 5) {
             parse_fail(p, DB_SYNTAX, "a set-returning function of JSONB takes one document");
             return NULL;
         }
@@ -13443,13 +13469,15 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
         }
     } else {
         for (i = 0; i < width; i++) names[i] = (char *)(i == n ? "ordinality" : fixed[kind][i]);
-        /* jsonb_object_keys returns a set of text: an alias names its column too. */
-        if (kind == 4 && *alias) names[0] = *alias;
+        /* jsonb_object_keys and jsonb_path_query return a set of one
+         * column: an alias names it too. */
+        if (kind >= 4 && *alias) names[0] = *alias;
     }
     if (!*alias) *alias = (char *)(kind < 2 ? (kind ? "jsonb_array_elements_text" : "jsonb_array_elements") :
-                                   kind < 4 ? (kind == 2 ? "jsonb_each" : "jsonb_each_text") : "jsonb_object_keys");
+                                   kind < 4 ? (kind == 2 ? "jsonb_each" : "jsonb_each_text") :
+                                   kind == 4 ? "jsonb_object_keys" : "jsonb_path_query");
     if (p->status != DB_OK) return NULL;
-    size = 600 + 2 * strlen(*alias) + (end - begin);
+    size = 640 + 2 * strlen(*alias) + (end - begin);
     for (i = 0; i < width; i++) size += 2 * strlen(names[i]) + 4;
     text = (char *)db_arena_alloc(p->stmt, size);
     if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
@@ -13457,12 +13485,14 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
     at = append_word(at, columns[kind]);
     if (ordinality) at = append_word(at, ", CAST(\"jsonb position\" AS BIGINT)");
     at = append_word(at, " FROM (SELECT CAST((");
+    if (kind == 5) at = append_word(at, "jsonb_path_query_array(");
     map.count = 1;
     map.start = start;
     map.at[0] = (size_t)(at - text);
     map.begin[0] = begin;
     map.size[0] = end - begin;
     at = append_text(at, p->sql + begin, end - begin, 0);
+    if (kind == 5) at = append_word(at, ")");
     at = append_word(at, ") AS JSONB) AS \"jsonb value\") AS \"jsonb values\", LATERAL (SELECT \"jsonb position\" FROM "
                          "generate_series(1, COALESCE(dsadb_jsonb_items(\"jsonb value\", ");
     at = append_word(at, kinds[kind]);
@@ -18243,7 +18273,7 @@ static int srf_name(const parser_t *p)
     int k;
     if (p->token != TK_NAME || p->quoted) return 0;
     k = jsonb_set_function(p);
-    if (k == 1 || k == 2 || k == 5) return k == 5 ? 6 : k + 3;
+    if (k == 1 || k == 2 || k == 5 || k == 6) return k == 5 ? 6 : k == 6 ? 4 : k + 3;
     return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 :
            keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 : 0;
 }

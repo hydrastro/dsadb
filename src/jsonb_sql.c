@@ -30,6 +30,12 @@ int db_jsonb_argument(int op, size_t k)
         return k == 0 ? DB_JSONB : DB_ARRAY + DB_TEXT;
     case OP_JSONB_SET: case OP_JSONB_INSERT:
         return k == 1 ? DB_ARRAY + DB_TEXT : k == 3 ? DB_NULL : DB_JSONB;
+    case OP_JSONB_PATH_EXISTS: case OP_JSONB_PATH_MATCH: case OP_JSONB_PATH_EXISTS_FN: case OP_JSONB_PATH_MATCH_FN:
+    case OP_JSONB_PATH_QUERY_FIRST: case OP_JSONB_PATH_QUERY_ARRAY:
+        /* The target, the path (text), $variables, silent. */
+        return k == 0 || k == 2 ? DB_JSONB : DB_NULL;
+    case OP_JSONPATH_IN:
+        return DB_NULL;
     default:
         return k == 0 ? DB_JSONB : DB_NULL;
     }
@@ -41,9 +47,12 @@ static int loose(int actual, int wanted)
 }
 
 /* An argument of op at k that is no document or path. */
-static int other_argument(int op, int actual)
+static int other_argument(int op, size_t k, int actual)
 {
     switch (op) {
+    case OP_JSONB_PATH_EXISTS: case OP_JSONB_PATH_MATCH: case OP_JSONB_PATH_EXISTS_FN: case OP_JSONB_PATH_MATCH_FN:
+    case OP_JSONB_PATH_QUERY_FIRST: case OP_JSONB_PATH_QUERY_ARRAY: case OP_JSONPATH_IN:
+        return loose(actual, k == 3 ? DB_BOOLEAN : DB_TEXT);
     case OP_JSONB_SET: case OP_JSONB_INSERT:
         return loose(actual, DB_BOOLEAN);
     case OP_JSONB_GET: case OP_JSONB_GET_TEXT:
@@ -71,15 +80,16 @@ db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_va
             if (actual == DB_PAIR) goto mismatch;
             continue;
         }
-        if (wanted == DB_NULL ? !other_argument(op, actual) : !loose(actual, wanted)) goto mismatch;
+        if (wanted == DB_NULL ? !other_argument(op, i, actual) : !loose(actual, wanted)) goto mismatch;
     }
     switch (op) {
     case OP_JSONB_GET_TEXT: case OP_JSONB_PATH_TEXT: case OP_JSONB_EXTRACT_PATH_TEXT: case OP_JSONB_TYPEOF:
-    case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT:
+    case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT: case OP_JSONPATH_IN:
         *out = DB_TEXT;
         break;
     case OP_JSONB_CONTAINS: case OP_JSONB_CONTAINED: case OP_JSONB_EXISTS: case OP_JSONB_EXISTS_ANY:
-    case OP_JSONB_EXISTS_ALL:
+    case OP_JSONB_EXISTS_ALL: case OP_JSONB_PATH_EXISTS: case OP_JSONB_PATH_MATCH: case OP_JSONB_PATH_EXISTS_FN:
+    case OP_JSONB_PATH_MATCH_FN:
         *out = DB_BOOLEAN;
         break;
     case OP_JSONB_ARRAY_LENGTH: case OP_JSONB_ITEMS:
@@ -1140,6 +1150,7 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     for (i = 0; i < ins->index; i++)
         if (args[i].type == DB_NULL) return DB_OK;
     if (op == OP_TO_JSONB) return build(s, ins, args, out);
+    if (op >= OP_JSONB_PATH_EXISTS && op <= OP_JSONPATH_IN) return db_jsonpath_function(s, ins, args, out);
     db_jsonb_of(&args[0], &root);
     switch (op) {
     case OP_JSONB_GET: case OP_JSONB_GET_TEXT:

@@ -92,6 +92,30 @@ void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v);
 void db_jsonb_builder_drop(db_jsonb_builder_t *b);
 db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out);
 
+/* jsonpath.c: PostgreSQL's jsonpath, over documents in place. The ops
+ * OP_JSONB_PATH_*: target, path (TEXT), [vars (an object), [silent]];
+ * @? and @@ are silent. out: BOOLEAN or NULL, or JSONB for the queries. */
+db_status_t db_jsonpath_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                 db_value_t *out);
+/* What a row a path answers true for (@?, or @@ when match) holds in a
+ * JSONB index (jsonb_index.c): one of the clauses, each of whose terms is
+ * an object member's path ('p') or a scalar's path and value ('v'),
+ * hashed as the index hashes them. 0 when nothing narrows the rows. */
+#define DB_JSONPATH_CLAUSES 8
+#define DB_JSONPATH_TERMS 16
+typedef struct db_jsonpath_term {
+    int tag;
+    unsigned long path, value;
+} db_jsonpath_term_t;
+typedef struct db_jsonpath_clauses {
+    size_t count, terms[DB_JSONPATH_CLAUSES];
+    db_jsonpath_term_t term[DB_JSONPATH_CLAUSES][DB_JSONPATH_TERMS];
+} db_jsonpath_clauses_t;
+int db_jsonpath_index_terms(db_t *db, const db_value_t *path, int match, db_jsonpath_clauses_t *out);
+/* The index's path hashes (jsonb_index.c): the root's, and one key on. */
+#define DB_JSON_PATH_ROOT 2166136261UL
+unsigned long db_json_path_hash(unsigned long path, const db_text_t *key);
+
 /* JSONB values (db_value_t of DB_JSONB, the document in u.basic.text). */
 /* Text as a new JSONB value (db_alloc'd: db_value_release frees it):
  * PostgreSQL's 22P02 for text that is no JSON, at offset. */

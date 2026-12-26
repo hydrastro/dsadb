@@ -998,6 +998,12 @@ typedef enum db_op {
     OP_JSONB_DELETE, OP_JSONB_TYPEOF, OP_JSONB_ARRAY_LENGTH, OP_JSONB_EXTRACT_PATH, OP_JSONB_EXTRACT_PATH_TEXT,
     OP_JSONB_SET, OP_JSONB_INSERT, OP_JSONB_STRIP_NULLS, OP_JSONB_PRETTY, OP_JSONB_BUILD_OBJECT,
     OP_JSONB_BUILD_ARRAY,
+    /* jsonpath (jsonpath.c): jsonb @? path and jsonb @@ path, silent; and
+     * jsonb_path_exists, _match, _query_first and _query_array, with
+     * $variables and errors unless silent; CAST(text AS jsonpath), the
+     * path checked and written as PostgreSQL writes it. */
+    OP_JSONB_PATH_EXISTS, OP_JSONB_PATH_MATCH, OP_JSONB_PATH_EXISTS_FN, OP_JSONB_PATH_MATCH_FN,
+    OP_JSONB_PATH_QUERY_FIRST, OP_JSONB_PATH_QUERY_ARRAY, OP_JSONPATH_IN,
     /* Inside the queries JSONB's set-returning functions are read as, and
      * jsonb_object_agg's argument: items(j, kind), the n-th member's key,
      * value or text (key order) or element, and the (key, value) pair. */
@@ -2225,7 +2231,6 @@ struct db {
     int stream_tee_ready;
     ds_vec_t stream_tee;
     ds_vec_t stream_pending;
-    int stream_pending_ready;
     db_stream_fn stream_fn;
     void *stream_user;
     struct db_archive *archive;
@@ -2235,6 +2240,7 @@ struct db {
      * only, and nothing only the primary can answer. */
     int reader_copy;
     int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
+    int stream_pending_ready;       /* stream_pending is initialized. */
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
     char instance[17];              /* dsadb.instance (db_store_instance), or "" until read. */
@@ -2354,6 +2360,7 @@ struct db {
     int transaction;
     unsigned long transaction_serial; /* Counts BEGINs; scopes SET CONSTRAINTS. */
     struct db_regex *regex_cache;   /* Compiled patterns, most recent first. */
+    struct db_jsonpath *jsonpaths;  /* Parsed jsonpaths, most recent first (jsonpath.c). */
     unsigned long random;           /* State for unrepeatable TABLESAMPLE seeds. */
     /* cql_timeuuid(): the last time it gave, in 100 ns ticks since 1582,
      * and the clock sequence and node of this database's UUIDs. */
@@ -4597,6 +4604,9 @@ void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset
 db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 void db_function_error(db_t *db, const char *name, size_t offset);
 void db_regex_cache_clear(db_t *db);
+db_status_t db_regex_jsonpath(db_t *db, const db_text_t *pattern, const db_text_t *flags, const db_text_t *subject,
+                              int *matched);
+void db_jsonpath_cache_clear(db_t *db);
 db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
                            const db_value_t *args, int *out);
 db_status_t db_hold_text(db_t *db, db_value_t *cells, size_t width, db_text_block_t **owner);

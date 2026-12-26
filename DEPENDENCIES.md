@@ -28,7 +28,12 @@ list reader) follows `src/backend/tsearch/wparser_def.c`, `ts_parse.c`,
 `src/backend/utils/adt/tsvector_op.c` and
 `src/backend/commands/tsearchcmds.c`; websearch_to_tsquery follows
 `src/backend/utils/adt/tsquery.c` (gettoken_query_websearch,
-parse_or_operator, makepol). All are adapted to this engine's structures.
+parse_or_operator, makepol). `src/jsonpath.c` follows PostgreSQL 16's
+jsonpath: its grammar and scanner (`src/backend/utils/adt/jsonpath_gram.y`,
+`jsonpath_scan.l`), its evaluation (`jsonpath_exec.c`), its output
+(`jsonpath.c`), the scale of a numeric quotient (`numeric.c`,
+select_div_scale) and, for `.keyvalue()`'s ids, the layout of binary jsonb
+(`jsonb_util.c`). All are adapted to this engine's structures.
 Those files are distributed under the PostgreSQL License:
 
 > PostgreSQL Database Management System
@@ -57,6 +62,7 @@ Those files are distributed under the PostgreSQL License:
 
 PostgreSQL 16 also serves as a testing oracle (tests/fts_postgres16.txt,
 tests/fts_parser_postgres16.txt, tests/headline_postgres16.txt,
+tests/intervals_postgres16.txt, tests/jsonpath_postgres16.txt,
 tests/pg_dump_sample.sql).
 
 The letter and space ranges in `src/tsparser.c` were generated from glibc

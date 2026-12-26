@@ -709,6 +709,11 @@ static int class_group(rx_parser_t *P, rx_set_t *out)
     }
     if (!set_union(P->db, out, &lits)) { nomem(P); goto fail; }
     if (negate && !set_complement(P->db, out)) { nomem(P); goto fail; }
+    /* PostgreSQL's newline-sensitive [^...] never takes a newline. */
+    if (negate && (P->re->flags & F_PG) && !(P->re->flags & F_S) && !set_add(P->db, &sub, '\n', '\n')) {
+        nomem(P);
+        goto fail;
+    }
     if (sub.n && !set_subtract(P->db, out, &sub)) { nomem(P); goto fail; }
     set_free(P->db, &lits);
     set_free(P->db, &sub);
@@ -2265,5 +2270,36 @@ db_status_t db_regexp_array(db_stmt_t *s, const db_instruction_t *ins, const db_
 done:
     db_free(db, call.wide);
     if (temporary) regex_free(db, re);
+    return status;
+}
+
+/* jsonpath's like_regex (jsonpath.c): PostgreSQL's advanced regular
+ * expressions under jsonpath's flags, as PostgreSQL converts them: newline
+ * sensitive for . and [^...] unless s, its ^ and $ at lines under m, i
+ * ignoring case, q the pattern as plain text (x is refused before). */
+db_status_t db_regex_jsonpath(db_t *db, const db_text_t *pattern, const db_text_t *flags, const db_text_t *subject,
+                              int *matched)
+{
+    db_regex_t *re;
+    size_t caps[4], i;
+    int bits, temporary, found;
+    db_status_t status;
+    *matched = 0;
+    bits = F_PG;
+    for (i = 0; i < flags->size; i++)
+        bits |= flags->data[i] == 'i' ? F_I : flags->data[i] == 's' ? F_S : flags->data[i] == 'm' ? F_M :
+                flags->data[i] == 'q' ? F_Q : 0;
+    if (bits & F_Q) bits &= ~(F_S | F_M);
+    status = lookup(db, pattern, bits, 0, &re, &temporary);
+    if (status != DB_OK || !subject) {
+        if (status == DB_OK && temporary) regex_free(db, re);
+        return status;
+    }
+    found = 0;
+    status = prepare(db, re, 2, 0);
+    if (status == DB_OK)
+        status = search(db, re, (const unsigned char *)subject->data, subject->size, 0, RX_NONE, 1, 2, caps, &found, 0);
+    if (temporary) regex_free(db, re);
+    *matched = found;
     return status;
 }

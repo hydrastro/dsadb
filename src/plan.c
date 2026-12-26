@@ -3998,8 +3998,11 @@ static db_expr_t *jsonb_match(db_stmt_t *s, db_expr_t *expr, size_t column, cons
         return found ? found : jsonb_match(s, expr->right, column, key);
     }
     if ((expr->op != OP_JSONB_CONTAINS && expr->op != OP_JSONB_EXISTS && expr->op != OP_JSONB_EXISTS_ANY &&
-         expr->op != OP_JSONB_EXISTS_ALL) || !expr->left || !expr->left->next || expr->left->next->next ||
+         expr->op != OP_JSONB_EXISTS_ALL && expr->op != OP_JSONB_PATH_EXISTS && expr->op != OP_JSONB_PATH_MATCH &&
+         expr->op != OP_TS_MATCH) || !expr->left || !expr->left->next || expr->left->next->next ||
         !reads_column(s, expr->left, column, key) || !range_operand(expr->left->next)) return NULL;
+    /* @@ on a JSONB column is jsonpath's (the program reads it so too). */
+    if (expr->op == OP_TS_MATCH) expr->op = OP_JSONB_PATH_MATCH;
     return expr;
 }
 

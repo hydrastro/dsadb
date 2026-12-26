@@ -528,6 +528,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             program->links[i].first = child == DB_NONE ? i : program->links[child].first;
             program->links[i].plain = plain;
         }
+        if (ins->op == OP_TS_MATCH && top >= 2 && (int)stmt->stack[top - 2].u.basic.integer == DB_JSONB)
+            ins->op = OP_JSONB_PATH_MATCH;   /* jsonb @@ jsonpath, not a text search */
         if ((ins->op == OP_SUB || ins->op == OP_PIPE) && top >= 2) {
             /* PostgreSQL's jsonb - key and jsonb || jsonb (jsonb_sql.c). */
             int left, right;

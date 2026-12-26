@@ -365,6 +365,7 @@ db_status_t db_close(db_t *db)
     db_auth_destroy(db);
     ds_vec_destroy(&db->savepoints);
     db_regex_cache_clear(db);
+    db_jsonpath_cache_clear(db);
     db_reader_close(db);
     unsynced = db_live_close(db);
     db_stream_close(db);

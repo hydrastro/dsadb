@@ -303,10 +303,12 @@ inside it.
   (`||`, `-`, `jsonb_set`, ...) is written once from the parts it keeps.
 - **Indexes**: an index on a JSONB column (or a JSONB expression) keeps
   the documents in order for `=`, ranges and `ORDER BY`, and answers
-  `@>`, `?`, `?|` and `?&` from an inverted index of them (below).
+  `@>`, `?`, `?|`, `?&`, `@?` and `@@` from an inverted index of them
+  (below).
+- **jsonpath**: PostgreSQL 16's, [below](#jsonpath), with `@?`, `@@` and
+  the `jsonb_path_*` functions.
 - **Not yet**: arrays of JSONB, casts to types other than text,
-  `jsonb_each` in a select list (a record), and the jsonpath operators
-  `@?` and `@@`.
+  `jsonb_each` in a select list (a record), and jsonpath's `.datetime()`.
 
 ### Operators and functions
 
@@ -346,28 +348,106 @@ SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;        
 SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
 ```
 
-### An index for `@>` and `?`
+### jsonpath
+
+```sql
+SELECT id FROM events WHERE body @? '$.tags[*] ? (@ == "b")';           -- 1
+SELECT id FROM events WHERE body @@ '$.score > 1 && $.user starts with "a"';
+SELECT jsonb_path_query_array(body, '$.tags[*] ? (@ != $skip)', '{"skip": "a"}') FROM events;  -- ["b"]
+SELECT jsonb_path_match('{"a": [1, 2]}', 'strict $.a.size() == 2');      -- true
+SELECT '$.a ? (@ > 1)'::jsonpath;                                      -- $."a"?(@ > 1)
+SELECT e.id, t FROM events e, jsonb_path_query(e.body, '$.tags[*]') AS t;      -- 1 | "a", 1 | "b"
+```
+
+| Operator or function | Result |
+|---|---|
+| `j @? path` | Whether the path gives an item; NULL for an error inside |
+| `j @@ path` | The path's one boolean (a predicate's answer): NULL for null, for anything else, or for an error inside |
+| `jsonb_path_exists(j, path [, vars [, silent]])` | `@?` with `$variables` from the object `vars`, its errors reported unless `silent` |
+| `jsonb_path_match(j, path [, vars [, silent]])` | `@@` the same way: a result that is no single boolean is 22038 unless silent |
+| `jsonb_path_query_array(j, path [, vars [, silent]])` | Every item, as an array |
+| `jsonb_path_query_first(j, path [, vars [, silent]])` | The first item, or NULL |
+| `jsonb_path_query(j, path [, vars [, silent]])` | A row for each item (`jsonb_path_query`), in FROM, laterally after other items, or in a select list |
+| `CAST(text AS jsonpath)`, `text::jsonpath` | The path checked (42601 for a syntax error) and written as PostgreSQL writes it |
+
+The `_tz` forms (`jsonb_path_exists_tz`, ...) are the same functions here,
+since no datetime is read.
+
+The language is PostgreSQL 16's (`src/jsonpath.c`): `lax` (the default)
+or `strict`; `$`, `@` in filters, `$name` variables, literals (numbers
+with `1_000`, `0x1F`, `0o17` and `0b101`), `last` in subscripts; `.key`,
+`."key"`, `.*`, `[*]`, `[i, j to k]`, `.**` with `{levels}`, the methods
+`.size()`, `.type()`, `.double()`, `.abs()`, `.floor()`, `.ceiling()`
+and `.keyvalue()`; filters `? (predicate)`; `+ - * / %` and signs;
+`== != <> < <= > >=`, `&&`, `||`, `!`, `exists (...)`, `(...) is
+unknown`, `starts with` and `like_regex` with its flags (`i`, `s`, `m`,
+`q`; `x` is 0A000 as in PostgreSQL). Keywords may be written in any case
+but `true`, `false` and `null`. A path's text is parsed once per
+connection (the sixteen latest are kept).
+
+Evaluation follows PostgreSQL's step by step, so the answers agree to
+the item, the order and the error:
+
+- Depth first, an object's members in key order (shorter keys first).
+  In lax mode an array unwraps for a member accessor, a filter, a
+  comparison, arithmetic and the numeric methods; a non-array takes a
+  subscript as an array of one; and errors of structure (a missing key,
+  an index out of bounds, a member of a non-object) give nothing, as
+  they do in strict mode below `.**`.
+- `@?` and a lax `exists (...)` stop at the first item, so an error
+  later on does not count; strict mode reads every item first.
+- A predicate's operands never throw: an error there makes it unknown.
+  A comparison of items of different types is unknown, but with null
+  false (true for `!=`); strings compare by code point; numbers by value.
+- Silent (`@?`, `@@`, or `silent` true), `jsonb_path_match` and the
+  queries keep the items found before an error, as PostgreSQL does. A
+  `$variable` that is not in `vars` is always an error (42704), and the
+  operators, which have no `vars`, find none.
+- Arithmetic is exact at any size, as numeric: sums and differences at
+  the larger scale, products at the sum of scales, quotients with at
+  least sixteen significant digits rounded half away from zero, and
+  remainders with the dividend's sign. `.double()` keeps a number that a
+  double holds and reads a string as one (fifteen digits).
+- `.keyvalue()` gives `{"id", "key", "value"}` objects whose ids are
+  PostgreSQL's: the byte offset of the object in PostgreSQL's binary
+  jsonb, plus ten billion times the number of the document it is in.
+- `like_regex` is a PostgreSQL regular expression (newline-sensitive
+  unless `s`, its anchors at lines under `m`).
+
+`tests/jsonpath.py` checks 853 paths over 29 documents, 135,000 answers
+in all, against PostgreSQL 16's (`tests/jsonpath_postgres16.txt`), and
+each path's text.
+
+### An index for `@>`, `?`, `@?` and `@@`
 
 ```sql
 CREATE INDEX events_body ON events USING GIN (body);
 SELECT id FROM events WHERE body @> '{"user": "ada"}';   -- JSONB SEARCH USING INDEX events_body
 SELECT id FROM events WHERE body ?| ARRAY['score', 'n'];
+SELECT id FROM events WHERE body @@ '$.user == "ada" && $.score > 1';
 ```
 
-The first `@>`, `?`, `?|` or `?&` on an indexed JSONB column builds an
-inverted index of its documents (`src/jsonb_index.c`, over DSA's
-inverted index), as PostgreSQL's GIN over jsonb does; later writes are
-folded in at the next search, and a rebuild takes over past many. A
+The first `@>`, `?`, `?|`, `?&`, `@?` or `@@` on an indexed JSONB column
+builds an inverted index of its documents (`src/jsonb_index.c`, over
+DSA's inverted index), as PostgreSQL's GIN over jsonb does; later writes
+are folded in at the next search, and a rebuild takes over past many. A
 document's terms are its top-level keys (and a top-level array's
 strings), each object member's path of keys, and each scalar under its
 path, numbers by value. `?`, `?|` and `?&` find exactly their rows from
 the keys; `a @> b` intersects every path and scalar of `b`, and the
 `WHERE` judges those candidates, since array positions are not in the
-terms. A `b` with neither (`{}`, `[]`) reads the table. The other side
-may be a parameter or any value fixed for the statement; `EXPLAIN` shows
-`JSONB SEARCH USING INDEX name`, and `dsadb_indexes.inverted_built` says
-whether it has been built. The method named (`GIN`, `BTREE`, ...) does
-not matter.
+terms. A `b` with neither (`{}`, `[]`) reads the table. A jsonpath gives
+the terms its true answers need, as clauses of terms joined by `||`:
+each member on a path of keys (array positions and lax unwrapping left
+out), each scalar compared with `==`, and for `@@` of a path its `true`
+at the end; `&&` joins them, `||` takes either side. The candidates are
+the rows of all the terms of a clause; past `.*`, `.**`, a method or a
+variable a path names no more terms, and `!`, `is unknown` and a `@?` of
+a predicate (which always has its item) name none, so they read the
+table. The other side may be a parameter or any value fixed for the
+statement; `EXPLAIN` shows `JSONB SEARCH USING INDEX name`, and
+`dsadb_indexes.inverted_built` says whether it has been built. The
+method named (`GIN`, `BTREE`, ...) does not matter.
 
 The set-returning functions are read as a derived table over the
 document's positions, the document evaluated once; a function's NULL
