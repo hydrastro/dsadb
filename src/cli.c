@@ -745,8 +745,10 @@ static void usage(FILE *out)
         "  --engine-threads N|auto  reads answered by N copies of the database on their own threads\n",
         "                    (a live --database; each copy takes the memory the database does;\n",
         "                    auto: one per core but the server's and the I/O threads'; 0, the default: none)\n",
-        "  --engine-min-us N  reads quicker than N microseconds there run on the server's own engine\n",
-        "                    (measured as they run; 50 by default; 0: every read that can go goes)\n",
+        "  --engine-min-us N  statements quicker than N microseconds there run on the server's own engine\n",
+        "                    (measured as they run; 50 by default; 0: every statement that can go goes)\n",
+        "  --engine-writes on|off  writes too run on the copies, the server applying the rows they\n",
+        "                    changed (on by default)\n",
         "\nReplication and recovery:\n",
         "  --serve --archive DIR [--wal-keep-size BYTES] [--wal-sender-timeout MS]\n",
         "          [--synchronous-standby-names NAMES]\n",
@@ -983,6 +985,12 @@ int main(int argc, char **argv)
             if (!strcmp(argv[i + 1], "auto")) serve.engine_threads = -1;
             else if (!parse_bytes(argv[i + 1], &count) || count > 64) goto usage;
             else serve.engine_threads = (int)count;
+            i++;
+        } else if (!strcmp(argv[i], "--engine-writes")) {
+            if (i + 1 >= argc) goto usage;
+            if (!strcmp(argv[i + 1], "on")) serve.engine_writes = 1;
+            else if (!strcmp(argv[i + 1], "off")) serve.engine_writes = 0;
+            else goto usage;
             i++;
         } else if (!strcmp(argv[i], "--engine-min-us")) {
             size_t count;

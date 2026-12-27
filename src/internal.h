@@ -2244,7 +2244,9 @@ struct db {
     int standby, restoring, promote_requested, applying;
     int fenced;                     /* A primary without its quorum (failover): it refuses writes. */
     /* An engine thread's copy of a server's database (reader.c): reads
-     * only, and nothing only the primary can answer. */
+     * only, and nothing only the primary can answer (DB_COPY_READS); while
+     * it captures a write for the primary, that write too (DB_COPY_WRITES,
+     * writeset.c). */
     int reader_copy;
     int replay_paused;              /* pg_wal_replay_pause: a replica's server stops applying. */
     int stream_pending_ready;       /* stream_pending is initialized. */
@@ -4191,7 +4193,16 @@ enum {
 };
 /* An engine thread's copy refuses what only the primary can answer
  * (reader.c): DB_STATE naming it, DB_OK elsewhere. */
+#define DB_COPY_READS 1
+#define DB_COPY_WRITES 2
 db_status_t db_reader_refuses(db_t *db, const char *what);
+/* The open transaction's journal as a write set (writeset.c): *out is
+ * malloc's, NULL with *size 0 when nothing changed; DB_STATE when a
+ * change cannot travel (the primary then runs the statement). */
+db_status_t db_writeset_capture(db_t *db, unsigned char **out, size_t *size);
+/* insert_rows's reservations (db.c): 0 when memory ran out. */
+int db_reserve_rows(db_t *db, db_table_t *t, size_t needed);
+int db_reserve_keys(db_t *db, db_table_t *t, size_t needed);
 int db_reader_refuses_view(int info);
 int db_reader_refuses_function(int code);
 db_status_t db_convert_styled(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args,

@@ -765,6 +765,25 @@ void db_set_standby(db_t *db, int on);
  * statement on the primary instead. */
 db_status_t db_reader_copy_begin(db_t *db, unsigned long serial);
 int db_is_reader_copy(const db_t *db);
+/* Writes on the copies (the server's --engine-writes): a copy runs an
+ * INSERT, UPDATE, DELETE or MERGE in a transaction it never commits
+ * (db_reader_write_begin), hands what it changed to the primary as a
+ * write set (db_reader_write_capture: *out is malloc's, NULL and 0 when
+ * nothing changed; DB_STATE for a change that cannot travel), and undoes
+ * it (db_reader_write_end, after either). The primary applies the set in
+ * the session in use as an autocommit statement's commit
+ * (db_writeset_apply): *applied 0 when one of its rows or keys moved on
+ * meanwhile, or it cannot apply there; nothing changed then, and the
+ * statement runs on the primary. db_writes_offloadable: the database
+ * can apply write sets (a resident live or in-memory primary).
+ * db_schema_serial changes with every change of the schema: a set
+ * captured before one does not apply after it. */
+db_status_t db_reader_write_begin(db_t *db);
+db_status_t db_reader_write_capture(db_t *db, unsigned char **out, size_t *size);
+void db_reader_write_end(db_t *db);
+db_status_t db_writeset_apply(db_t *db, const unsigned char *bytes, size_t size, int *applied);
+int db_writes_offloadable(const db_t *db);
+unsigned long db_schema_serial(const db_t *db);
 /* The running session's state that a read depends on: its settings,
  * time zone, read-only default, text modes, user, role, schema and pid,
  * as bytes the same build reads back. *size: the bytes it took (at most

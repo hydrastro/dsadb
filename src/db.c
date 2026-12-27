@@ -2439,6 +2439,16 @@ static int reserve_rows(db_t *db, db_table_t *t, size_t needed)
     return ds_vec_reserve(&t->rows, needed) == DS_OK;
 }
 
+int db_reserve_rows(db_t *db, db_table_t *t, size_t needed)
+{
+    return reserve_rows(db, t, needed);
+}
+
+int db_reserve_keys(db_t *db, db_table_t *t, size_t needed)
+{
+    return reserve_keys(db, t, needed);
+}
+
 db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out)
 {
     if (db_sequence_default(col)) {
@@ -10159,9 +10169,12 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     /* pg_stat_database: a statement outside a block is a transaction. */
     outside = !db->transaction && !db->execute_depth;
     ended = db->stat_commits + db->stat_rollbacks;
-    /* A SELECT of a data change delta table changes data too. */
+    /* A SELECT of a data change delta table changes data too. A copy
+     * capturing a write (writeset.c) runs that statement, at the top. */
     if (db->reader_copy && !db->applying && (stmt->kind != ST_SELECT || stmt->lock_mode || stmt->has_delta) &&
-        !stmt->explain_only)
+        !stmt->explain_only &&
+        !((db->reader_copy & DB_COPY_WRITES) && !db->execute_depth && !stmt->has_delta && !stmt->current_of &&
+          (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE)))
         return db_reader_refuses(db, "a statement that is not a plain SELECT");
     if (db->standby || db->fenced) {
         const char *what;

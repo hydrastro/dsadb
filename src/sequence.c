@@ -154,6 +154,8 @@ db_status_t db_sequence_next(db_t *db, db_table_t *owner, db_sequence_t *seq, db
     db_status_t status;
     int ascending, beyond;
     if (db->read_store) return paged_sequence(db);
+    /* A copy's sequence lags the primary's (writeset.c): the primary draws. */
+    if (db->reader_copy && !db->applying) return db_reader_refuses(db, "a sequence");
     ascending = sign(&seq->increment) > 0;
     if (!seq->called) value = seq->current;
     else {

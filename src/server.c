@@ -76,6 +76,9 @@
 #ifndef DSADB_DEFAULT_ENGINE_THREADS
 #define DSADB_DEFAULT_ENGINE_THREADS 0
 #endif
+#ifndef DSADB_DEFAULT_ENGINE_WRITES
+#define DSADB_DEFAULT_ENGINE_WRITES 1
+#endif
 #ifndef DSADB_DEFAULT_ENGINE_MIN_US
 #define DSADB_DEFAULT_ENGINE_MIN_US 50
 #endif
@@ -704,8 +707,12 @@ typedef struct client {
     unsigned long sync_wait;
     int sync_level;
     /* Its statement runs on an engine thread (engines.inc): nothing more
-     * is read until it is done. */
+     * is read until it is done. A write's messages stay unread meanwhile
+     * (consumed stops before them): when the copy's rows no longer fit,
+     * they are read again and run here, engines_skip keeping them from
+     * the engines until the query or the Sync ends. */
     struct engine_job *engine_job;
+    int engines_skip;
     /* What its statement waited for (server_profile_t): when its bytes
      * came (the kernel's time for TCP: stamped), when it began waiting
      * for another transaction (0: it does not), its waits for others so
@@ -819,8 +826,11 @@ typedef struct server {
 
 /* Engine threads (engines.inc, below). */
 static void engines_feed(server_t *s, const db_stream_record_t *r);
+static void engines_apply(server_t *s);
+static int engines_writes(server_t *s);
 static int engines_alive(server_t *s);
-enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES, ENGINE_UNSYNCED };
+enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES, ENGINE_UNSYNCED, ENGINE_WRITES_APPLIED,
+       ENGINE_WRITES_RERUN };
 static unsigned long engines_count(server_t *s, int which);
 /* What the engine threads measure: a record's lag from its sync until a
  * copy applied it, the apply itself, a statement's wait from its hand-over
@@ -5327,6 +5337,7 @@ static const char *server_report(void *user, const char *name, size_t size)
         sprintf(s->report_text, "%ld", s->options.engine_min_us);
         return s->report_text;
     }
+    if (size == 13 && !strncmp(name, "engine_writes", 13)) return engines_writes(s) ? "on" : "off";
     {
         /* What the server measures (server_profile_t), then the engine
          * threads' (EPROF_*). */
@@ -5349,11 +5360,14 @@ static const char *server_report(void *user, const char *name, size_t size)
     which = size == 17 && !strncmp(name, "engine_statements", 17) ? ENGINE_ANSWERED :
             size == 16 && !strncmp(name, "engine_fallbacks", 16) ? ENGINE_SENT_BACK :
             size == 13 && !strncmp(name, "engine_parses", 13) ? ENGINE_PARSES :
-            size == 15 && !strncmp(name, "engine_unsynced", 15) ? ENGINE_UNSYNCED : -1;
+            size == 15 && !strncmp(name, "engine_unsynced", 15) ? ENGINE_UNSYNCED :
+            size == 21 && !strncmp(name, "engine_writes_applied", 21) ? ENGINE_WRITES_APPLIED :
+            size == 19 && !strncmp(name, "engine_writes_rerun", 19) ? ENGINE_WRITES_RERUN : -1;
     if (which >= 0) {
         /* Statements the engine threads answered, those they sent back to
-         * the server's own engine, the Parses they took with theirs, and
-         * the reads that stayed because a commit waited for its sync. */
+         * the server's own engine, the Parses they took with theirs, the
+         * reads that stayed because a commit waited for its sync, and the
+         * writes whose rows the server's engine applied, or ran again. */
         sprintf(s->report_text, "%lu", engines_count(s, which));
         return s->report_text;
     }
@@ -7477,6 +7491,7 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
 
+static int handle_messages(server_t *s, client_t *c, int *budget);
 #include "engines.inc"
 
 /* ---- forks ------------------------------------------------------------------
@@ -7635,7 +7650,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
                 free(sql);
                 break;
             }
-            if (engines_take_query(s, c, sql)) {
+            if (engines_take_query(s, c, sql, c->consumed - start)) {
                 /* An engine thread answers; the reply comes in a later round. */
                 free(sql);
                 return 1;
@@ -7683,6 +7698,8 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
             return 1;
         }
+        /* A write the copies could not apply ran here: the next goes again. */
+        if (type == 'Q' || type == 'S') c->engines_skip = 0;
         activity_end(s, c, type);
         if (type == 'Q' || type == 'E') profile_end(s, c, db_stream_serial(s->db) != serial, 0);
         c->wait_deadline = 0;
@@ -8304,6 +8321,7 @@ void db_server_options_init(db_server_options_t *options)
     options->io_spin = DSADB_DEFAULT_IO_SPIN;
     options->engine_threads = DSADB_DEFAULT_ENGINE_THREADS;
     options->engine_min_us = DSADB_DEFAULT_ENGINE_MIN_US;
+    options->engine_writes = DSADB_DEFAULT_ENGINE_WRITES;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -8703,6 +8721,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
             } else fo_primary(&server);
             if (server.superseded) stopping = 1;
         }
+        /* Writes the engine threads ran: their rows applied here, last,
+         * so that the round's statements went to the copies before them. */
+        engines_apply(&server);
         if (db_sync_owed(db)) {
             /* One sync for the commits of the round; then their replies. */
             double sync_from;

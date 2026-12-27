@@ -39,8 +39,9 @@ result type".
 
 By default one thread serves every connection; [I/O
 threads](#io-threads) can take the sockets' reads and writes, and
-[engine threads](#engine-threads) the reads, each on a copy of the
-database, while writes stay on the primary engine. Each connection has a session of its
+[engine threads](#engine-threads) the statements, each on a copy of the
+database: reads, and [writes](#writes-on-the-engine-threads), whose
+changed rows the server's engine checks and applies. Each connection has a session of its
 own (`db_session_new`/`db_session_use`): its SETs, time zone, schema,
 user and role, PREPAREd statements, cursors and open transaction.
 Transaction blocks run side by side, READ COMMITTED as PostgreSQL's
@@ -206,7 +207,8 @@ server without them.
 
 `--engine-threads N` (or `auto`: one per core but the server's own and
 its I/O threads') starts N engine threads, each with its own copy of the
-database, that answer reads beside the server's engine. The server must
+database, that answer reads beside the server's engine, and run
+[writes](#writes-on-the-engine-threads) for it to apply. The server must
 be a primary with a live database (`--database`). When it starts it
 saves a snapshot that each thread opens as an in-memory database (a
 VACUUM first when its tables keep slots for deleted rows: the copies
@@ -305,6 +307,9 @@ the same p99s. One client gained nothing: its reads run one at a time.
 The p99 comes from pgbench's per-transaction log (`-l`).
 `DSADB_TEST_ENGINE_THREADS=N` runs `tests/engine_threads.py` with N engine
 threads; its checks pass with 1, 2, 4 and 8.
+The `heavy` and `update` workloads measure [writes](#writes-on-the-engine-threads),
+and a setting ending in `:reads` keeps them on the server's engine
+(`--threads 0,2:reads,2`).
 
 `--protocol extended` sends a Parse before each Bind, as `PQexecParams`
 does. With every read sent to the engine threads (`--min-us 0`) and 16
@@ -326,6 +331,105 @@ with the server's engine. Schema changes, `VACUUM` and a restart must
 reach the copies, and a long read must be cancellable. Finally, quick
 reads must stay and slow ones go, and pgbench's read-only run must
 succeed in each protocol mode.
+
+### Writes on the engine threads
+
+With engine threads, writes go to them too (`--engine-writes on`, the
+default; `off` keeps them on the server's engine). An `INSERT`,
+`UPDATE`, `DELETE` or `MERGE` outside a transaction block runs on a copy,
+in a transaction the copy never commits. With its reply the copy hands
+back what the statement changed: each row it inserted, and for each row
+it updated or deleted the slot, the version it replaced and the new one.
+At the end of the round, before the round's sync, the server's engine
+applies those changes in the client's session, as the statement's own
+transaction, when all of this still holds:
+
+- each updated or deleted row is in its slot as the version the copy
+  replaced, and the keys of each new row are free;
+- no other session's open transaction holds one of those rows or keys
+  (a row it changed, a key it inserted, a locking read), and no prepared
+  transaction holds the table;
+- the schema, and the store's numbering of the rows, are as they were
+  when the statement went.
+
+The changes are then made as the statement made them on the copy, and
+committed: the log, the replicas, `pgoutput` and the copies see an
+ordinary commit, and the reply goes out after the round's sync, as any
+commit's does. When something moved on, nothing is applied. The
+statement's messages, which the connection left unread while the copy
+ran them, are read again and run on the server's engine as if they had
+never left: its waits for other transactions, its errors and its answer
+are the server engine's own. A statement whose changes miss twice in a
+row stays on the server's engine from then on, measured again one run in
+64, as a quick statement does.
+
+So a write answers as the server's engine would. The rows it changed are
+the ones it would have changed, changed the same way. Its other reads (a
+subquery, a join, a unique check) saw every commit acknowledged before
+the statement came, as the snapshot a READ COMMITTED statement takes at
+its start does.
+
+These stay on the server's engine:
+
+- statements in a transaction block, and those of a session that made
+  temporary objects or whose transactions are SERIALIZABLE;
+- statements that draw from a sequence (SERIAL, IDENTITY, `nextval`),
+  take a generated key, or name `ROW_ID()`;
+- writes to a table that a foreign key, an incremental view, a ledger,
+  system versioning or a `WITHOUT OVERLAPS` key involves, or to a
+  temporary, paged or system table, and every write of a database with
+  triggers or assertions;
+- writes whose changes take more than 256 MiB, or a quarter of the
+  memory limit;
+- quick writes, under `--engine-min-us` (50 by default), since handing a
+  write over costs more than running it;
+- writes that fail on the copy: the server's engine runs them again, so
+  the error is its own.
+
+`SHOW engine_writes` says whether writes go. `SHOW engine_writes_applied`
+counts the writes whose changes the server's engine applied, and `SHOW
+engine_writes_rerun` those it ran itself after their changes missed.
+Writes an engine thread ran are not counted in `pg_stat_statements`, as
+its reads are not.
+
+What this buys: a long write no longer holds up the others, and slow
+writes from several clients run on several cores. Here, while one client
+ran a 0.2-second `UPDATE` of 1,500 rows, each setting a correlated count
+over 6,000 rows, another inserted rows one at a time. Without engine
+threads its slowest insert waited 165 ms, for the whole `UPDATE`. With
+two engine threads the slowest took 2.6 ms. pgbench on two cores (8 s a
+run, scale 2), transactions per second:
+
+| Workload | Clients | No engine threads | 2, reads only | 2, reads and writes |
+| --- | ---: | ---: | ---: | ---: |
+| `heavy`: an account set from an aggregate over 2,000 accounts | 1 | 3,602 | 3,681 | 3,274 |
+| | 4 | 4,039 | 4,538 | 6,307 |
+| | 16 | 5,769 | 4,945 | 7,652 |
+| `update`: an account's balance by its key | 4 | 18,853 | 18,229 | 17,483 |
+| | 16 | 28,274 | 26,160 | 25,603 |
+
+Four clients' slow writes ran 1.56 times as fast as without engine
+threads, and 16 clients' 1.33 times, with lower p99 latencies (1.38
+against 1.78 ms, 3.84 against 4.06 ms). One client gains nothing: its
+writes run one at a time, each handed over and back. Quick writes stay
+on the server's engine under the default threshold. Each copy still
+applies every commit, which costs a little: 0.93 to 0.97 times the rate
+without engine threads. Sent to the copies anyway (`--engine-min-us
+0`), they ran at 0.72 to 0.74 times, which is why they stay.
+
+`tests/engine_writes.py` runs a corpus of writes and random workloads on
+a server with two engine threads and on one without, over both
+protocols: every reply (rows, command tags, errors) and every table
+afterwards must be the same. The corpus covers every column type, keys,
+unique and check constraints, generated columns, upserts, `MERGE`,
+`UPDATE ... FROM`, partitions, schemas, and long strings. It then checks
+that clients writing the same rows at once keep every invariant
+(counters, transfers, keys from several clients) with the copies
+answering as the primary, and that a write of a row another session's
+open transaction holds waits for it. A cancelled write must change
+nothing, short writes must not wait for a long one, a pipeline must read
+its own writes, and writes must go on across schema changes, a restart
+and `--engine-writes off`.
 
 ### Waits and lags
 
@@ -350,7 +454,7 @@ they are within a quarter:
 | `engine_copy_lag` | Each change record, from its sync until each copy applied it |
 | `engine_apply` | The apply itself |
 
-`SHOW engine_unsynced` counts the reads that would have gone to an
+`SHOW engine_unsynced` counts the statements that would have gone to an
 engine thread but stayed because a commit was waiting for its sync (the
 copies did not have it yet). CQL's statements are not counted.
 

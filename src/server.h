@@ -95,6 +95,11 @@ typedef struct db_server_options {
      * thread runs on the server's own (sooner than a hand-over), measured
      * again now and then; 0: every read that can go goes. */
     long engine_min_us;
+    /* Writes on the engine threads too (1, the default): an INSERT,
+     * UPDATE, DELETE or MERGE outside a block runs on a copy, which hands
+     * the rows it changed to the server's engine to apply (writeset.c);
+     * one whose rows moved on meanwhile runs on the server's engine. */
+    int engine_writes;
 } db_server_options_t;
 /* db_serve's answer when another member took over: the server stopped,
  * and started again it follows the new primary (rewound if need be). */

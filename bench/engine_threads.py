@@ -17,6 +17,13 @@ Workloads:
   range  a prepared aggregate over a range of 10,000 accounts (slow
          reads: what the engine threads are for)
   mixed  9 range reads to 1 update of a random account, prepared
+  heavy  a write that reads: an account set from an aggregate over a
+         range of 2,000 accounts (slow writes, which the copies run and
+         the server's engine applies)
+  update a quick write: an account's balance by its key (quick writes
+         stay with the server's engine unless --min-us 0)
+A setting may end in :reads to keep writes on the server's engine
+(--engine-writes off): --threads 0,2:reads,2 compares the three.
 pgbench comes from PATH, or --pgbench. --min-us sets --engine-min-us.
 --protocol sets pgbench's -M: prepared (the default), extended (a Parse
 of the unnamed statement before each Bind, as libpq's PQexecParams
@@ -46,6 +53,13 @@ SCRIPTS = {
              "\\else\n"
              "SELECT count(*), sum(abalance) FROM pgbench_accounts WHERE aid BETWEEN :lo AND :lo + 10000;\n"
              "\\endif\n",
+    "heavy": "\\set lo random(1, 98000 * :scale)\n"
+             "\\set aid random(1, 100000 * :scale)\n"
+             "UPDATE pgbench_accounts SET abalance = (SELECT count(*) + sum(abalance) % 7 FROM pgbench_accounts "
+             "WHERE aid BETWEEN :lo AND :lo + 2000) WHERE aid = :aid;\n",
+    "update": "\\set aid random(1, 100000 * :scale)\n"
+              "\\set delta random(-5000, 5000)\n"
+              "UPDATE pgbench_accounts SET abalance = abalance + :delta WHERE aid = :aid;\n",
 }
 
 
@@ -65,8 +79,11 @@ def cpu_seconds(pid):
 
 def start(program, root, threads, min_us):
     port = free_port()
+    count, _, reads = threads.partition(":")
     args = [program, "--database", os.path.join(root, "db"), "--serve", "--host", "127.0.0.1",
-            "--port", str(port), "--no-socket", "--engine-threads", threads]
+            "--port", str(port), "--no-socket", "--engine-threads", count]
+    if reads:
+        args += ["--engine-writes", "off"]
     if min_us is not None:
         args += ["--engine-min-us", str(min_us)]
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -126,7 +143,7 @@ def main():
     parser.add_argument("--clients", default="1,4,16", help="pgbench client counts")
     parser.add_argument("--seconds", type=int, default=10, help="each run's length")
     parser.add_argument("--scale", type=int, default=2, help="pgbench -i -s")
-    parser.add_argument("--workloads", default="point,range,mixed", help="point, range, mixed")
+    parser.add_argument("--workloads", default="point,range,mixed", help="point, range, mixed, heavy, update")
     parser.add_argument("--protocol", default="prepared", choices=("prepared", "extended", "simple"),
                         help="pgbench -M")
     parser.add_argument("--pgbench", default=shutil.which("pgbench"), help="the pgbench binary")

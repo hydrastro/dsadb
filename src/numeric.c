@@ -1190,6 +1190,8 @@ db_status_t db_next_key(db_t *db, db_table_t *t, db_key_t *next, db_value_t *out
     size_t i, n;
     unsigned remainder;
     db_column_t *column;
+    /* A copy's highest key lags the primary's (writeset.c). */
+    if (db->reader_copy && !db->applying) return db_reader_refuses(db, "a generated key");
     if (next->bytes[7] & 128) memset(next, 0, sizeof(*next));
     for (i = 0; i < 8; i++) if (++next->bytes[i]) break;
     if (next->bytes[7] & 128) return db_fail(db, DB_RANGE, 0, "primary key space exhausted");

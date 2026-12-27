@@ -14,7 +14,10 @@
  * statement on the primary instead: anything but a SELECT, a locking
  * read, sequences, set_config, advisory locks, and the views and
  * functions of the server's own state (activity, locks, statistics,
- * sizes, log positions, recovery). */
+ * sizes, log positions, recovery). A write it runs only to capture: in a
+ * transaction it never commits, what the write changed going to the
+ * primary as a write set (writeset.c), which applies it or runs the
+ * statement itself. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -28,13 +31,60 @@ db_status_t db_reader_copy_begin(db_t *db, unsigned long serial)
         return db_fail(db, DB_STATE, 0, "an engine thread's copy is an in-memory database");
     if (db->transaction || db->parked) return db_fail(db, DB_STATE, 0, "a transaction is open");
     db->stream_serial = serial;
-    db->reader_copy = 1;
+    db->reader_copy = DB_COPY_READS;
     return DB_OK;
 }
 
 int db_is_reader_copy(const db_t *db)
 {
     return db && db->reader_copy;
+}
+
+/* ---- writes on a copy ---------------------------------------------------- */
+
+/* A write statement on the copy (the engine threads' writes, writeset.c):
+ * it runs in a transaction the copy never commits, its changes captured as
+ * a write set for the primary, then undone. The transaction's access mode
+ * is the session's, as BEGIN's would be. */
+db_status_t db_reader_write_begin(db_t *db)
+{
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (!db->reader_copy) return db_fail(db, DB_STATE, 0, "only an engine thread's copy captures writes");
+    if (db->transaction || db->parked) return db_fail(db, DB_STATE, 0, "a transaction is open");
+    db->reader_copy |= DB_COPY_WRITES;
+    db->transaction = 1;
+    db->txn_stamp = ++db->transaction_serial;
+    db_constraint_modes_end(db);
+    db->pinned = db->doomed = 0;
+    db->read_only = db->next_access_mode ? db->next_access_mode == 1 : db->session_read_only;
+    return DB_OK;
+}
+
+db_status_t db_reader_write_capture(db_t *db, unsigned char **out, size_t *size)
+{
+    if (!db || !out || !size) return DB_ERROR;
+    *out = NULL;
+    *size = 0;
+    if (!(db->reader_copy & DB_COPY_WRITES)) return db_fail(db, DB_STATE, 0, "no write is being captured");
+    return db_writeset_capture(db, out, size);
+}
+
+void db_reader_write_end(db_t *db)
+{
+    if (!db || !(db->reader_copy & DB_COPY_WRITES)) return;
+    db_undo_to(db, 0);
+    ds_vec_clear(&db->savepoints);
+    db_marks_truncate(db, 0);
+    db->transaction = 0;
+    db->read_only = 0;
+    db_settings_end(db, 0);
+    db->reader_copy &= ~DB_COPY_WRITES;
+}
+
+unsigned long db_schema_serial(const db_t *db)
+{
+    return db ? db->ddl_serial : 0;
 }
 
 db_status_t db_reader_refuses(db_t *db, const char *what)
