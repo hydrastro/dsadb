@@ -943,10 +943,10 @@ static db_status_t count_partition(window_ctx_t *c, const db_window_t *w)
         if (status != DB_OK) return status;
         total = 0;
         for (i = 0; i < f.pieces; i++) total += prefix[f.hi[i]] - prefix[f.lo[i]];
-        if (total > (size_t)DB_INTEGER_MAX)
-            return db_fail(c->s->db, DB_RANGE, w->offset, "COUNT exceeds INTEGER range");
+        db_value_clear(&v);
         v.type = DB_INTEGER;
-        v.u.basic.integer = (long)total;
+        status = db_count_add(c->s->db, &v, (long)total);
+        if (status != DB_OK) return status;
         CELL(c, j, w->slot) = v;
     }
     return DB_OK;

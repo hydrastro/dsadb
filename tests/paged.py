@@ -249,7 +249,10 @@ def main(folder):
         assert counter(proc, "base_rows") <= 768
         sql = ("SELECT a.id,a.label,COUNT(b.id) FROM t a LEFT JOIN t b ON a.id=b.id "
                "GROUP BY a.id HAVING ROW_ID(a)=256")
-        proc = run(*location, "--paged", *budget, "--scan-stats", sql=sql)
+        # A BIGINT count's batch column (its digits) takes 5 KB more than an
+        # INTEGER's did: at 128 KB the join would stream b for want of room.
+        wider = ("--memory-limit", "163840", "--sort-memory", "2048")
+        proc = run(*location, "--paged", *wider, "--scan-stats", sql=sql)
         assert proc.stdout.splitlines()[1:] == ["256\tedited twice\t1"]
         assert counter(proc, "base_rows") <= 512, proc.stderr
         for mode in ("RIGHT", "FULL"):

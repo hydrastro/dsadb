@@ -1748,6 +1748,33 @@ static int decimal_add(db_value_t *state, const db_value_t *value)
     return 1;
 }
 
+/* Adds v to a count, or to a sum of INTEGERs: an INTEGER while it stays
+ * in range, then the BIGINT that COUNT and SUM of INTEGERs are (value.c).
+ * A NULL state starts at 0. */
+db_status_t db_count_add(db_t *db, db_value_t *state, long v)
+{
+    db_value_t x, sum;
+    db_status_t status;
+    if (state->type == DB_NULL) {
+        db_value_clear(state);
+        state->type = DB_INTEGER;
+    }
+    if (state->type == DB_INTEGER && v >= DB_INTEGER_MIN && v <= DB_INTEGER_MAX &&
+        !(v > 0 && state->u.basic.integer > DB_INTEGER_MAX - v) &&
+        !(v < 0 && state->u.basic.integer < DB_INTEGER_MIN - v)) {
+        state->u.basic.integer += v;
+        return DB_OK;
+    }
+    if (state->type == DB_INTEGER) db_widen(state, DB_BIGINT);
+    db_value_clear(&x);
+    x.type = DB_INTEGER;
+    x.u.basic.integer = v;
+    if (v < DB_INTEGER_MIN || v > DB_INTEGER_MAX) db_widen(&x, DB_BIGINT);
+    status = db_apply(db, OP_ADD, state, &x, 0, &sum);
+    if (status == DB_OK) *state = sum;
+    return status;
+}
+
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value)
 {
     db_value_t sum;
@@ -1790,9 +1817,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         return db_variance_add(s->db, average_state(agg, state), &value);
     if (agg->kind == AGG_COUNT || agg->kind == AGG_COUNT_IF) {
         if (agg->kind == AGG_COUNT_IF && !value.u.basic.integer) return DB_OK;
-        if (state->u.basic.integer == DB_INTEGER_MAX)
-            return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-        state->u.basic.integer++;
+        if (state->type == DB_INTEGER && state->u.basic.integer != DB_INTEGER_MAX) state->u.basic.integer++;
+        else return db_count_add(s->db, state, 1);
     } else if ((s->group_cursor || s->hashing_groups || (s->transient_rows && !s->hash_view)) &&
                db_is_string(value.type)) {
         char *copy;
@@ -1811,6 +1837,8 @@ db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, 
         db_bitwise(op, state, &value, state);
     } else if (agg->kind == AGG_SUM) {
         if (state->type == DB_DECIMAL && value.type == DB_DECIMAL && decimal_add(state, &value)) return DB_OK;
+        /* A sum of INTEGERs past their range goes on as the BIGINT it is. */
+        if (state->type == DB_INTEGER) db_widen(state, DB_BIGINT);
         status = db_apply(s->db, OP_ADD, state, &value, 0, &sum);
         if (status != DB_OK) return status;
         *state = sum;
@@ -1861,7 +1889,7 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
         agg = (db_aggregate_t *)DB_VDATA(&s->aggregates) + i;
         if (!agg->fast) aggregate_shape(agg);
         if (agg->fast == AGG_FAST_COUNT_ROWS) {
-            if (state[i].u.basic.integer != DB_INTEGER_MAX) {
+            if (state[i].type == DB_INTEGER && state[i].u.basic.integer != DB_INTEGER_MAX) {
                 state[i].u.basic.integer++;
                 continue;
             }
@@ -1904,7 +1932,7 @@ static db_status_t accumulate(db_stmt_t *s, db_value_t *state, const db_value_t 
             status = db_eval(s, agg->argument, row, &value);
             if (status != DB_OK) return status;
             if (value.type == DB_NULL) continue;
-            if (agg->kind == AGG_COUNT && state[i].u.basic.integer != DB_INTEGER_MAX) {
+            if (agg->kind == AGG_COUNT && state[i].type == DB_INTEGER && state[i].u.basic.integer != DB_INTEGER_MAX) {
                 state[i].u.basic.integer++;
                 continue;
             }
@@ -1989,8 +2017,10 @@ static db_status_t metadata_group(db_stmt_t *s, db_value_t *state)
                 column = (db_column_t *)ds_vec_at(&s->table->columns, ins->index);
                 if (!column->primary && (!column->not_null || agg->distinct)) return DB_DONE;
             } else if (ins && ins->op != OP_ROW_ID) return DB_DONE;
-            if (value > DB_INTEGER_MAX) return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-            state[i].u.basic.integer = (long)value;
+            db_value_clear(&state[i]);
+            state[i].type = DB_INTEGER;
+            status = db_count_add(s->db, &state[i], (long)value);
+            if (status != DB_OK) return status;
         } else if ((agg->kind == AGG_MIN || agg->kind == AGG_MAX) &&
                    ins && ins->op == OP_ROW_ID) {
             if (s->probe_exact)
@@ -2115,7 +2145,7 @@ static db_status_t global_group(db_stmt_t *s)
                 status = db_eval(s, agg->argument, row, &value);
                 if (status != DB_OK) break;
                 if (value.type == DB_NULL) continue;
-                if (agg->kind == AGG_COUNT && state->u.basic.integer != DB_INTEGER_MAX) {
+                if (agg->kind == AGG_COUNT && state->type == DB_INTEGER && state->u.basic.integer != DB_INTEGER_MAX) {
                     state->u.basic.integer++;
                     continue;
                 }
@@ -2141,6 +2171,7 @@ static db_status_t global_group(db_stmt_t *s)
             db_table_t *input;
             size_t i, first, total, pos;
             long sum, v;
+            db_value_t wide;
             int present, probed, paged, decided;
             const unsigned char *marks;
             /* An automatic index over a paged table addresses its copy. */
@@ -2158,6 +2189,7 @@ static db_status_t global_group(db_stmt_t *s)
                 total = s->scan_end - first;
             }
             sum = 0;
+            db_value_clear(&wide);
             present = agg->kind == AGG_COUNT;
             status = DB_OK;
             marks = NULL;
@@ -2274,14 +2306,20 @@ static db_status_t global_group(db_stmt_t *s)
                     if (agg->kind == AGG_COUNT) v = 1;
                     if ((v > 0 && sum > DB_INTEGER_MAX-v) ||
                         (v < 0 && sum < DB_INTEGER_MIN-v)) {
-                        status = db_fail(s->db,DB_RANGE,0,"integer aggregate overflow");
-                        break;
+                        /* Past INTEGER's range: the sum so far goes on in
+                         * wide, as the BIGINT it is. */
+                        status = db_count_add(s->db, &wide, sum);
+                        if (status != DB_OK) break;
+                        sum = 0;
                     }
                     sum += v;
                 } else if (!present || (agg->kind == AGG_MIN ? v < sum : v > sum)) sum = v;
                 present = 1;
             }
-            if (present) { state->type = DB_INTEGER; state->u.basic.integer = sum; }
+            if (present && wide.type != DB_NULL) {
+                if (status == DB_OK) status = db_count_add(s->db, &wide, sum);
+                *state = wide;
+            } else if (present) { state->type = DB_INTEGER; state->u.basic.integer = sum; }
             if (status == DB_OK) status = finish_group(s,s->null_keys,state);
             db_free(s->db,state);
             return status;
@@ -2367,13 +2405,8 @@ static db_status_t global_group(db_stmt_t *s)
         if (status == DB_OK) status = db_ordered_finish(s, state);
         if (status == DB_OK && s->covered_count) {
             size_t i;
-            for (i = 0; i < ds_vec_size(&s->aggregates); i++) {
-                if (s->covered_count > (unsigned long)(DB_INTEGER_MAX - state[i].u.basic.integer)) {
-                    status = db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-                    break;
-                }
-                state[i].u.basic.integer += (long)s->covered_count;
-            }
+            for (i = 0; i < ds_vec_size(&s->aggregates) && status == DB_OK; i++)
+                status = db_count_add(s->db, &state[i], (long)s->covered_count);
         }
         if (status == DB_OK) status = finish_group(s, s->null_keys, state);
     }
@@ -2524,7 +2557,11 @@ static db_status_t columnar_states(db_stmt_t *s, const unsigned int *row_group, 
         for (e = 1; e <= count && status == DB_OK; e++) {
             db_value_t *st;
             st = (db_value_t *)(entries + (e - 1) * stride + offset) + a;
-            if (agg->kind == AGG_COUNT) st->u.basic.integer = (long)tally[e];
+            if (agg->kind == AGG_COUNT) {
+                db_value_clear(st);
+                st->type = DB_INTEGER;
+                status = db_count_add(s->db, st, (long)tally[e]);
+            }
             else if (agg->kind == AGG_AVG) status = db_average_total(s, agg, st, acc[e], tally[e]);
             else if (has[e])
                 db_columnar_decode_column(s, ((const db_instruction_t *)ds_vec_data(&agg->argument->code))->index,
@@ -3963,6 +4000,12 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
         shown = db_zone_reading(db, value);
         value = &shown;
     }
+    if (vector->type == DB_BIGINT && value->type == DB_INTEGER) {
+        /* A count or sum folded as an INTEGER, in its BIGINT column. */
+        shown = *value;
+        db_widen(&shown, DB_BIGINT);
+        value = &shown;
+    }
     ((unsigned char *)vector->valid)[pos] = value->type != DB_NULL;
     if (vector->reals) {
         if (value->type != DB_NULL)
@@ -3983,10 +4026,24 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
             text->size = n;
             return;
         }
+        if (vector->type == DB_BIGINT && value->type != DB_BIGINT) {
+            /* Not expected: only as much as a BIGINT's slot holds. */
+            char room[DB_VALUE_TEXT];
+            size_t n;
+            n = db_is_temporal(value->type) ? db_format_temporal(value, room) :
+                value->type == DB_DOUBLE ? db_format_double(value->u.real, room) :
+                db_is_any_interval(value->type) ? db_format_interval(value, room) : db_format_number(value, room);
+            if (n > DB_BIGINT_TEXT - 1) n = DB_BIGINT_TEXT - 1;
+            memcpy((char *)text->data, room, n);
+            ((char *)text->data)[n] = '\0';
+            text->size = n;
+            return;
+        }
         text->size = db_is_any_interval(value->type) ? db_format_interval(value,(char *)text->data) :
                      db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
                      value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :
                                                    db_format_number(value,(char *)text->data);
+        if (value->type == DB_BIGINT && vector->integers) (void)db_value_long(value, (long *)vector->integers + pos);
     } else if (db_is_string(value->type)) ((db_text_t *)vector->texts)[pos] = value->u.basic.text;
     else if (value->type != DB_NULL) ((long *)vector->integers)[pos] = value->u.basic.integer;
 }

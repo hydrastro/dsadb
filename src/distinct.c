@@ -332,14 +332,11 @@ static db_status_t fold_keys(db_stmt_t *s, db_distinct_run_t *run, db_value_t *s
     s->distinct_sort_stats.duplicates_removed += n - distinct;
     ds_vec_clear(&run->wide);
     run->keying = 0;
-    if (state->type != DB_INTEGER) {
+    if (state->type != DB_INTEGER && state->type != DB_BIGINT) {
         db_value_clear(state);
         state->type = DB_INTEGER;
     }
-    if (distinct > (size_t)(DB_INTEGER_MAX - state->u.basic.integer))
-        return db_fail(s->db, DB_RANGE, 0, "COUNT exceeds INTEGER range");
-    state->u.basic.integer += (long)distinct;
-    return DB_OK;
+    return db_count_add(s->db, state, (long)distinct);
 }
 
 db_status_t db_distinct_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *value)

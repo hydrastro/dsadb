@@ -340,7 +340,7 @@ class Run:
         groups = {}
         for r in self.rows:
             groups.setdefault(r["k"], []).append(r)
-        agg = Gen(self.rng, {"min(x)": "int", "max(y)": "int", "count(*)": "int"})
+        agg = Gen(self.rng, {"min(x)": "int", "max(y)": "int", "count(*)": "big"})
         b = agg.boolean(self.rng.randint(1, 3))
         want, states = [], set()
         for k in sorted(groups):

@@ -129,7 +129,7 @@ vectors of 128 dimensions an exact `ORDER BY embedding <+> ? LIMIT 10`
 went from 71 to 24 ms and `<->` from 27 to 24 ms, and `SELECT SUM(x)`
 over a million rows from 5.5 to 0.7 ms. A sum that cannot leave the
 INTEGER range (the column's largest magnitude times its values) skips
-the check per value.
+the check per value; one that can goes on as the BIGINT it is past it.
 
 The ordered views (`index_order`, and an index's `WITH (order = ...)`),
 which ranges, `IN` lists, `LIKE 'prefix%'`, `ORDER BY ... LIMIT` and
@@ -458,8 +458,8 @@ scan does, copies string keys as the scan does, and leaves the query to
 the scan when the keys' text would pass the sort budget. Anything else (joins, other
 expressions, a DATE compared with a TIMESTAMP, an explicit COLLATE, DISTINCT or FILTER, tables of fewer than
 64 rows) runs on rows as before. The results are the same either
-way, the groups in the same order, and a SUM past the INTEGER range fails
-as it does on rows; a randomized test compares the two paths after
+way, the groups in the same order, and a SUM past the INTEGER range goes
+on as a BIGINT as it does on rows; a randomized test compares the two paths after
 inserts, updates, deletes, rollbacks, savepoints, cascades, VACUUM,
 ALTER TABLE and reopening, with each grouping strategy.
 

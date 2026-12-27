@@ -1445,11 +1445,14 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                                              "timestamp without time zone[]", "double precision[]", "interval[]",
                                              "interval[]", "bytea[]", "time with time zone[]",
                                              "timestamp with time zone[]", "jsonb[]", "interval[]"};
-        int base;
-        base = db_is_collection(args->type) ? db_element_type(args->type) : args->type;
+        int base, type;
+        /* The declared type when it is known, as PostgreSQL's. */
+        type = (int)ins->value.u.basic.integer;
+        if (type == DB_NULL || type == DB_UNKNOWN || type < 0) type = (int)args->type;
+        base = db_is_collection(type) ? db_element_type(type) : type;
         if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
         out->type = DB_TEXT;
-        out->u.basic.text.data = db_is_collection(args->type) ? arrays[base] : names[base];
+        out->u.basic.text.data = db_is_collection(type) ? arrays[base] : names[base];
         out->u.basic.text.size = strlen(out->u.basic.text.data);
         return DB_OK;
     }

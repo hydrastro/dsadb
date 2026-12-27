@@ -127,6 +127,12 @@ functions validate UTF-8 and propagate NULL.
   Numeric, text, boolean and NULL literals are supported. Defaults are
   converted to their column type at table creation and persisted in snapshots
   and WAL. An explicit NULL is subject to the column's nullability.
+- `COUNT` returns BIGINT, as do `SUM` of INTEGER (and SMALLINT) values and
+  `COUNT_IF`, as PostgreSQL's `count` and `sum` of `int4`: a sum past the
+  INTEGER range goes on, and a count past it too. `SUM` of BIGINT stays
+  BIGINT (PostgreSQL's is `numeric`), of DECIMAL DECIMAL and of DOUBLE
+  DOUBLE. Counts and sums are folded as INTEGERs while they fit, so the
+  usual aggregates cost what they did.
 - `AVG(expr)` returns DECIMAL and accepts `DISTINCT` and `FILTER (WHERE …)`.
   NULL inputs are skipped. Empty input yields NULL. Each group uses a widened
   exact sum. Division rounds halfway away from zero at the greater of six

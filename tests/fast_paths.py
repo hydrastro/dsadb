@@ -772,12 +772,11 @@ def latency_paths(dsadb, rng):
     db.execute("CREATE TABLE ov (id INTEGER PRIMARY KEY, x INTEGER)")
     db.execute("INSERT INTO ov VALUES (1, 5), (2, 2147483647), (3, -1)")
     assert db.execute("SELECT MIN(x), MAX(x), COUNT(*) FROM ov") == [(-1, 2147483647, 3)]
-    for sql in ("SELECT SUM(x), COUNT(*) FROM ov", "SELECT MIN(x), SUM(x) FROM ov WHERE id > 0"):
-        try:
-            db.execute(sql)
-            raise AssertionError("INTEGER overflow passed: " + sql)
-        except dsadb.Error:
-            checked += 1
+    # A sum of INTEGERs is a BIGINT: past 2^31 it goes on.
+    for sql, want in (("SELECT SUM(x), COUNT(*) FROM ov", [(2147483651, 3)]),
+                      ("SELECT MIN(x), SUM(x) FROM ov WHERE id > 0", [(-1, 2147483651)])):
+        assert db.execute(sql) == want, (sql, db.execute(sql))
+        checked += 1
     db.close()
     return checked
 

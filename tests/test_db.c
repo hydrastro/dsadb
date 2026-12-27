@@ -96,7 +96,10 @@ static void scalar(db_t *db, const char *sql, db_type_t type, long expected)
     CHECK(batch->column_count == 1 && batch->row_count == 1);
     CHECK((batch->columns[0].valid[0] != 0) == (type != DB_NULL));
     if (type != DB_NULL) {
+        if (batch->columns[0].type != type) fprintf(stderr, "scalar's type: %s\n", sql);
         CHECK(batch->columns[0].type == type);
+        if (batch->columns[0].integers[0] != expected)
+            fprintf(stderr, "scalar's value %ld: %s\n", batch->columns[0].integers[0], sql);
         CHECK(batch->columns[0].integers[0] == expected);
     }
     CHECK(db_next(stmt, &batch) == DB_DONE);
@@ -1535,8 +1538,8 @@ static void test_relational_cursors(void)
     CHECK(batch->columns[0].type == DB_INTEGER && batch->columns[0].integers[0] == 42);
     CHECK(batch->columns[1].integers[0] == 3);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(*) filter FROM t ORDER BY filter", DB_INTEGER, 3);
-    scalar(db, "SELECT COUNT(*) FILTER (WHERE n IS NOT NULL) FROM t", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) filter FROM t ORDER BY filter", DB_BIGINT, 3);
+    scalar(db, "SELECT COUNT(*) FILTER (WHERE n IS NOT NULL) FROM t", DB_BIGINT, 2);
     scalar(db, "SELECT SUM(1/0) FILTER (WHERE FALSE) FROM t", DB_NULL, 0);
     expect_error(db, "SELECT n, COUNT(*) FROM t GROUP BY n+1", DB_TYPE);
     CHECK(row_count(db, "SELECT n AS id, COUNT(*) FROM t GROUP BY id") == 3);
@@ -1559,20 +1562,21 @@ static void test_relational_cursors(void)
     CHECK(row_count(db, "SELECT * FROM t FULL JOIN t y ON TRUE") ==
           row_count(db, "SELECT * FROM t CROSS JOIN t y"));
     expect_error(db, "SELECT sum(s) FROM t", DB_TYPE);
-    expect_error(db, "SELECT sum(2147483647) FROM t", DB_RANGE);
+    /* A sum past INTEGER's range is the BIGINT it is declared. */
+    scalar(db, "SELECT sum(2147483647) - 2147483647 * count(*) FROM t", DB_BIGINT, 0);
     expect_error(db, "SELECT min(count(*)) FROM t", DB_TYPE);
     expect_error(db, "SELECT count(DISTINCT *) FROM t", DB_SYNTAX);
     expect_error(db, "SELECT sum(DISTINCT s) FROM t", DB_TYPE);
     expect_error(db, "SELECT n, count(*) FROM t", DB_TYPE);
     expect_error(db, "SELECT count(*) FROM t ORDER BY s", DB_TYPE);
-    scalar(db, "SELECT count(*) FROM t GROUP BY id HAVING s IS NULL", DB_INTEGER, 1);
+    scalar(db, "SELECT count(*) FROM t GROUP BY id HAVING s IS NULL", DB_BIGINT, 1);
     expect_error(db, "SELECT id FROM t WHERE count(*)>1", DB_TYPE);
     expect_error(db, "UPDATE t SET n=count(*)", DB_TYPE);
     expect_error(db, "SELECT DISTINCT s FROM t ORDER BY n", DB_TYPE);
     expect_error(db, "SELECT id AS x,n AS x FROM t ORDER BY x", DB_TYPE);
     expect_error(db, "SELECT s FROM t ORDER BY 2", DB_RANGE);
     expect_error(db, "SELECT s FROM t ORDER BY 0", DB_RANGE);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE id=99", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id=99", DB_BIGINT, 0);
     scalar(db, "SELECT SUM(n) FROM t WHERE id=99", DB_NULL, 0);
     CHECK(row_count(db, "EXPLAIN SELECT SUM(?) FROM t HAVING ? ORDER BY 1") == 1);
     s = prepare(db, "SELECT count(*) FROM t a JOIN t b ON ?");
@@ -2152,16 +2156,16 @@ static void test_named_joins(void)
     CHECK(strcmp(db_column_name(s, 0), "grp") == 0 && strcmp(db_column_name(s, 1), "k") == 0);
     db_finalize(s);
     scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) FULL JOIN c USING(k) WHERE k=7",
-           DB_INTEGER, 1);
+           DB_BIGINT, 1);
     scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) JOIN c USING(k) WHERE k=6",
-           DB_INTEGER, 1);
+           DB_BIGINT, 1);
     scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(k,grp) JOIN c ON c.k=b.k WHERE c.k=6",
-           DB_INTEGER, 1);
+           DB_BIGINT, 1);
     scalar(db, "SELECT COUNT(*) FROM a FULL JOIN b USING(grp,k) WHERE a.k IS NULL AND b.k=6",
-           DB_INTEGER, 1);
+           DB_BIGINT, 1);
     execute(db, "CREATE TABLE joined(k INT,grp INT,l TEXT,r TEXT)");
     CHECK(execute(db, "INSERT INTO joined SELECT * FROM a FULL JOIN b USING(k,grp)") == 8);
-    scalar(db, "SELECT COUNT(*) FROM joined WHERE k=6 AND r='br'", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM joined WHERE k=6 AND r='br'", DB_BIGINT, 1);
     expect_error(db, "SELECT * FROM a JOIN b USING(k,k)", DB_TYPE);
     expect_error(db, "SELECT * FROM a JOIN b USING(l)", DB_NOT_FOUND);
     expect_error(db, "SELECT * FROM a JOIN b USING(r)", DB_NOT_FOUND);
@@ -2332,12 +2336,13 @@ static void test_external_aggregates(void)
     db_set_sort_memory(db, 1);
     execute(db, "CREATE TABLE x(v INT)");
     execute(db, "INSERT INTO x VALUES(2147483647),(1),(-1),(1)");
-    expect_error(db, "SELECT SUM(DISTINCT v) FROM x", DB_RANGE);
+    /* Past INTEGER's range on the way (2147483647 + 1), back in it at the end. */
+    scalar(db, "SELECT SUM(DISTINCT v) FROM x", DB_BIGINT, 2147483647L);
     execute(db, "DELETE FROM x");
     execute(db, "INSERT INTO x VALUES(2147483647),(-1),(1),(-1),(NULL)");
-    scalar(db, "SELECT SUM(DISTINCT v) FROM x", DB_INTEGER, 2147483647L);
+    scalar(db, "SELECT SUM(DISTINCT v) FROM x", DB_BIGINT, 2147483647L);
     scalar(db, "SELECT SUM(DISTINCT v) FILTER (WHERE FALSE) FROM x", DB_NULL, 0);
-    scalar(db, "SELECT COUNT(DISTINCT v) FILTER (WHERE FALSE) FROM x", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(DISTINCT v) FILTER (WHERE FALSE) FROM x", DB_BIGINT, 0);
     close_db(db);
 }
 
@@ -2520,13 +2525,13 @@ static void test_binary_strings(void)
     CHECK(batch->columns[2].valid[0] && batch->columns[2].texts[0].size == 0);
     CHECK(batch->columns[3].integers[0] == 4 && batch->columns[3].integers[1] == 1);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(*) FROM b WHERE k > X'00' AND k < X'01'", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k > X'00' AND k < X'01'", DB_BIGINT, 1);
     scalar(db, "SELECT POSITION(X'FF' IN f) FROM b WHERE k = X'00'", DB_INTEGER, 2);
     expect_error(db, "INSERT INTO b(k) VALUES (X'010203040506070809')", DB_CONSTRAINT);
     /* A quoted string reads as bytea's text beside a binary string; a
      * text value does not compare with one. */
-    scalar(db, "SELECT COUNT(*) FROM b WHERE k = 'x' OR k = '\\x0001'", DB_INTEGER, 0);
-    scalar(db, "SELECT COUNT(*) FROM b WHERE k = '\\x00'", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k = 'x' OR k = '\\x0001'", DB_BIGINT, 0);
+    scalar(db, "SELECT COUNT(*) FROM b WHERE k = '\\x00'", DB_BIGINT, 1);
     expect_error(db, "SELECT k FROM b WHERE k = CAST('x' AS TEXT)", DB_TYPE);
     close_db(db);
     /* Allocation failures: the statement fails whole or succeeds whole. */
@@ -2585,11 +2590,11 @@ static void test_fixed_char(void)
     for (pass=0; pass<2; pass++) {
         db_set_sort_memory(db, (size_t)pass);
         CHECK(row_count(db, "SELECT a.id,b.id FROM t a JOIN t b ON a.c=b.v")==3);
-        scalar(db, "SELECT COUNT(DISTINCT c) FROM t", DB_INTEGER, 2);
+        scalar(db, "SELECT COUNT(DISTINCT c) FROM t", DB_BIGINT, 2);
         CHECK(row_count(db, "SELECT DISTINCT CASE WHEN id=1 THEN v ELSE c END AS k "
                             "FROM t ORDER BY k")==2);
         CHECK(row_count(db, "SELECT DISTINCT c FROM t ORDER BY c")==2);
-        scalar(db, "SELECT COUNT(*) FROM t GROUP BY c HAVING c='a'", DB_INTEGER, 2);
+        scalar(db, "SELECT COUNT(*) FROM t GROUP BY c HAVING c='a'", DB_BIGINT, 2);
     }
     s = prepare(db, "INSERT INTO t(id,c) VALUES(4,?)");
     CHECK(db_bind_text(s,1,"a\0",2)==DB_OK && db_execute(s)==DB_OK);
@@ -2665,16 +2670,16 @@ static void test_wide_numeric(void)
     execute(db,"INSERT INTO t VALUES(1,1.005),(9223372036854775807,1.010)");
     execute(db,"CREATE TABLE k(v INT)");
     execute(db,"INSERT INTO k VALUES(1),(2)");
-    scalar(db,"SELECT COUNT(*) FROM k JOIN t ON k.v=t.id",DB_INTEGER,1);
-    scalar(db,"SELECT COUNT(*) FROM t JOIN k ON t.id=k.v",DB_INTEGER,1);
+    scalar(db,"SELECT COUNT(*) FROM k JOIN t ON k.v=t.id",DB_BIGINT,1);
+    scalar(db,"SELECT COUNT(*) FROM t JOIN k ON t.id=k.v",DB_BIGINT,1);
     for (pass=0; pass<2; pass++) {
         db_set_sort_memory(db,(size_t)pass);
-        scalar(db,"SELECT COUNT(DISTINCT v) FROM t",DB_INTEGER,2);
-        scalar(db,"SELECT COUNT(*) FROM t GROUP BY v HAVING v=1.0100",DB_INTEGER,2);
+        scalar(db,"SELECT COUNT(DISTINCT v) FROM t",DB_BIGINT,2);
+        scalar(db,"SELECT COUNT(*) FROM t GROUP BY v HAVING v=1.0100",DB_BIGINT,2);
         CHECK(row_count(db,"SELECT DISTINCT v FROM t ORDER BY v")==2);
     }
     scalar(db,"SELECT v=1.01 FROM t WHERE id=1.000",DB_BOOLEAN,1);
-    scalar(db,"SELECT COUNT(*) FROM t WHERE id=1.1",DB_INTEGER,0);
+    scalar(db,"SELECT COUNT(*) FROM t WHERE id=1.1",DB_BIGINT,0);
     scalar(db,"SELECT ABS(CAST(-5 AS BIGINT))=5 AND SIGN(-0.2)=-1",DB_BOOLEAN,1);
     scalar(db,"SELECT (CASE WHEN TRUE THEN 1 ELSE 2.0 END)+2147483647=2147483648",DB_BOOLEAN,1);
     scalar(db,"SELECT CAST(NULL AS DECIMAL(8,2))",DB_NULL,0);
@@ -2690,7 +2695,7 @@ static void test_wide_numeric(void)
     expect_error(db,"CREATE TABLE bad(v DECIMAL(39,2))",DB_RANGE);
     expect_error(db,"CREATE TABLE bad(v DECIMAL(2,3))",DB_RANGE);
     expect_error(db,"INSERT INTO t VALUES(2,2),(1,3) ON CONFLICT DO UPDATE SET id=9223372036854775807",DB_CONSTRAINT);
-    scalar(db,"SELECT COUNT(*) FROM t WHERE id=2",DB_INTEGER,0);
+    scalar(db,"SELECT COUNT(*) FROM t WHERE id=2",DB_BIGINT,0);
     close_db(db);
 }
 
@@ -2704,7 +2709,7 @@ static void test_reporting_and_defaults(void)
     execute(db, "INSERT INTO t DEFAULT VALUES");
     execute(db, "INSERT INTO t(id) SELECT 8");
     execute(db, "INSERT INTO t VALUES(9,DEFAULT,4.24,DEFAULT)");
-    scalar(db, "SELECT COUNT(*) FROM t WHERE tag='x' AND k=1", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE tag='x' AND k=1", DB_BIGINT, 3);
     scalar(db, "SELECT v=1.24 FROM t WHERE id=7", DB_BOOLEAN, 1);
     expect_error(db, "UPDATE t SET v=NULL", DB_CONSTRAINT);
     execute(db, "BEGIN");
@@ -2719,7 +2724,7 @@ static void test_reporting_and_defaults(void)
         scalar(db, "SELECT AVG(v)=2.24 FROM t", DB_BOOLEAN, 1);
         scalar(db, "SELECT AVG(DISTINCT v)=2.74 FROM t GROUP BY k", DB_BOOLEAN, 1);
         scalar(db, "SELECT AVG(v) FILTER (WHERE FALSE) FROM t", DB_NULL, 0);
-        scalar(db, "SELECT COUNT(*) FROM t FULL JOIN r USING(k)", DB_INTEGER, 4);
+        scalar(db, "SELECT COUNT(*) FROM t FULL JOIN r USING(k)", DB_BIGINT, 4);
         scalar(db, "SELECT k=2 FROM t NATURAL RIGHT JOIN r WHERE id IS NULL", DB_BOOLEAN, 1);
     }
     execute(db, "CREATE TABLE huge(v DECIMAL(38,0))");
@@ -2774,13 +2779,13 @@ static void test_temporal(void)
     execute(db,"INSERT INTO t(k) VALUES(TIMESTAMP '2000-01-01 00:00:00.1')");
     execute(db,"CREATE TABLE audit(a TIMESTAMP DEFAULT CURRENT_TIMESTAMP,b TIMESTAMP)");
     execute(db,"INSERT INTO audit(b) SELECT CURRENT_TIMESTAMP FROM d");
-    scalar(db,"SELECT COUNT(*) FROM audit WHERE a=b",DB_INTEGER,2);
-    scalar(db,"SELECT COUNT(DISTINCT b) FROM audit",DB_INTEGER,1);
+    scalar(db,"SELECT COUNT(*) FROM audit WHERE a=b",DB_BIGINT,2);
+    scalar(db,"SELECT COUNT(DISTINCT b) FROM audit",DB_BIGINT,1);
     for (pass=0; pass<2; pass++) {
         db_set_sort_memory(db,(size_t)pass);
-        scalar(db,"SELECT COUNT(*) FROM d JOIN t USING(k)",DB_INTEGER,2);
+        scalar(db,"SELECT COUNT(*) FROM d JOIN t USING(k)",DB_BIGINT,2);
         CHECK(row_count(db,"SELECT k FROM d FULL JOIN t USING(k) GROUP BY k ORDER BY k")==3);
-        scalar(db,"SELECT COUNT(DISTINCT DATE_TRUNC('second', k)) FROM t",DB_INTEGER,2);
+        scalar(db,"SELECT COUNT(DISTINCT DATE_TRUNC('second', k)) FROM t",DB_BIGINT,2);
     }
     expect_error(db,"SELECT DATE '1900-02-29'",DB_RANGE);
     /* Fractions past microseconds round (F555). */
@@ -2955,7 +2960,7 @@ static void test_schema_allocation_failures(void)
             CHECK(fault.calls == 0);
             fault.fail_at = 0;
             db_finalize(rollback);
-            scalar(db, "SELECT COUNT(*) FROM t WHERE k IN(3,9)", DB_INTEGER, 2);
+            scalar(db, "SELECT COUNT(*) FROM t WHERE k IN(3,9)", DB_BIGINT, 2);
             close_db(db);
             CHECK(fault.blocks == 0 && fault.bytes == 0);
             if (rc == DB_OK) break;
@@ -3036,10 +3041,10 @@ static void test_join_input_filters(void)
     CHECK(strstr(db_explain(s), "ADAPTIVE PRIMARY KEY RANGE") != NULL);
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 2);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE a.bucket=7 OR b.id=1", DB_INTEGER, 1490);
-    scalar(db, "SELECT COUNT(*) FROM a RIGHT JOIN b ON a.id=b.id WHERE a.id IS NULL", DB_INTEGER, 0);
-    scalar(db, "SELECT COUNT(*) FROM b FULL JOIN a USING(id) WHERE b.id IS NULL", DB_INTEGER, 950);
-    scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN b USING(id) WHERE ROW_ID(a) IN (1,1,1000)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE a.bucket=7 OR b.id=1", DB_BIGINT, 1490);
+    scalar(db, "SELECT COUNT(*) FROM a RIGHT JOIN b ON a.id=b.id WHERE a.id IS NULL", DB_BIGINT, 0);
+    scalar(db, "SELECT COUNT(*) FROM b FULL JOIN a USING(id) WHERE b.id IS NULL", DB_BIGINT, 950);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN b USING(id) WHERE ROW_ID(a) IN (1,1,1000)", DB_BIGINT, 2);
     s = prepare(db, "EXPLAIN ANALYZE SELECT COUNT(*) FROM a CROSS JOIN b CROSS JOIN b c "
                     "WHERE a.bucket=7 AND b.id<5 AND c.id<=2");
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
@@ -3048,10 +3053,10 @@ static void test_join_input_filters(void)
     CHECK(!strcmp(b->columns[9].texts[0].data, "3370"));
     db_finalize(s);
     scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN b ON a.id=b.id CROSS JOIN b c "
-               "WHERE b.id IS NULL AND c.id=1", DB_INTEGER, 950);
-    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE (a.id,b.id) IN ((1,2),(2,3))", DB_INTEGER, 2);
+               "WHERE b.id IS NULL AND c.id=1", DB_BIGINT, 950);
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.id=b.id WHERE a.id IN (1,1,1000)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM a CROSS JOIN b WHERE (a.id,b.id) IN ((1,2),(2,3))", DB_BIGINT, 2);
     s = prepare(db, "SELECT DISTINCT a.id,ROW_ID(a) AS rid FROM a LEFT JOIN b ON a.id=b.id ORDER BY rid DESC LIMIT 2");
     CHECK(strstr(db_explain(s), "ROW ID DESC") && !strstr(db_explain(s), "DISTINCT"));
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 2);
@@ -3077,7 +3082,7 @@ static void test_join_input_filters(void)
     CHECK(!strstr(db_explain(s), "ROW ID ASC"));
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->row_count == 1);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(DISTINCT a.id) FROM a LEFT JOIN b ON a.id=b.id AND b.id<5", DB_INTEGER, 1000);
+    scalar(db, "SELECT COUNT(DISTINCT a.id) FROM a LEFT JOIN b ON a.id=b.id AND b.id<5", DB_BIGINT, 1000);
     close_db(db);
 }
 
@@ -3117,16 +3122,16 @@ static void test_streamed_groups(void)
         CHECK(db_next(s, &b) == DB_DONE);
         db_finalize(s);
         scalar(db, "SELECT COUNT(DISTINCT d.n) FROM a JOIN d ON a.k=d.k WHERE a.k=9 GROUP BY a.k",
-               DB_INTEGER, 2);
+               DB_BIGINT, 2);
         CHECK(row_count(db, "SELECT a.k, d.n FROM a LEFT JOIN d ON a.k=d.k GROUP BY a.k,d.n") == 4);
         CHECK(row_count(db, "SELECT a.k FROM a RIGHT JOIN d ON a.k=d.k GROUP BY a.k") == 2);
     }
     CHECK(row_count(db, "SELECT a.*,COUNT(d.n) FROM a LEFT JOIN d ON a.k=d.k GROUP BY a.k "
                         "HAVING a.name IS NOT NULL ORDER BY a.name") == 2);
     scalar(db, "SELECT a.k FROM a GROUP BY ROW_ID(a) HAVING a.name='second'", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM d JOIN a ON a.k=d.k GROUP BY a.k HAVING a.name='first'", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM d JOIN a ON a.k=d.k GROUP BY a.k HAVING a.name='first'", DB_BIGINT, 3);
     scalar(db, "SELECT COUNT(*) FROM a LEFT JOIN d ON a.k=d.k GROUP BY ROW_ID(d) "
-               "HAVING d.word IS NULL AND d.n IS NULL", DB_INTEGER, 1);
+               "HAVING d.word IS NULL AND d.n IS NULL", DB_BIGINT, 1);
     expect_error(db, "SELECT a.name,COUNT(*) FROM a GROUP BY a.k+0", DB_TYPE);
     expect_error(db, "SELECT d.word FROM a JOIN d ON a.k=d.k GROUP BY a.k", DB_TYPE);
     expect_error(db, "SELECT x.name FROM a x CROSS JOIN a y GROUP BY y.k", DB_TYPE);
@@ -3179,16 +3184,16 @@ static void test_adaptive_key_range(void)
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].integers[0] == 0);
     db_finalize(s);
     scalar(db, "SELECT v FROM r WHERE k BETWEEN 55 AND 57 ORDER BY ROW_ID() DESC LIMIT 1", DB_INTEGER, 46);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN SYMMETRIC 57 AND 55", DB_INTEGER, 2);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55.5 AND 57.1", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 57 AND 55", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN SYMMETRIC 57 AND 55", DB_BIGINT, 2);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55.5 AND 57.1", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 57 AND 55", DB_BIGINT, 0);
     execute(db, "BEGIN");
     execute(db, "UPDATE r SET k=56 WHERE k=1");
     CHECK(db_integrity_check(db) == DB_OK);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_BIGINT, 3);
     execute(db, "ROLLBACK");
     CHECK(db_integrity_check(db) == DB_OK);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE k BETWEEN 55 AND 57", DB_BIGINT, 2);
     close_db(db);
 }
 
@@ -3210,11 +3215,11 @@ static void test_profile_and_interrupt(void)
     execute(db, "INSERT INTO p SELECT value,value FROM generate_series(-100,100)");
     execute(db, "INSERT INTO p VALUES(9223372036854775807,1),(-9223372036854775808,2)");
     scalar(db, "SELECT COUNT(*) FROM p WHERE k>=9223372036854775806 AND k<=9223372036854775807",
-           DB_INTEGER, 1);
+           DB_BIGINT, 1);
     scalar(db, "SELECT COUNT(*) FROM p WHERE k BETWEEN -9223372036854775808 AND -9223372036854775807",
-           DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM p WHERE -5<k AND k<5 AND v>=0", DB_INTEGER, 5);
-    scalar(db, "SELECT COUNT(*) FROM p WHERE k>-1 AND k<0", DB_INTEGER, 0);
+           DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM p WHERE -5<k AND k<5 AND v>=0", DB_BIGINT, 5);
+    scalar(db, "SELECT COUNT(*) FROM p WHERE k>-1 AND k<0", DB_BIGINT, 0);
     execute(db, "BEGIN");
     CHECK(execute(db, "UPDATE p SET k=k+1000 WHERE -5<k AND k<5 AND v>=0") == 5);
     CHECK(execute(db, "DELETE FROM p WHERE k BETWEEN SYMMETRIC 1003 AND 1001") == 3);
@@ -3262,11 +3267,11 @@ static void test_existence_joins(void)
     execute(db, "CREATE TABLE b(k INTEGER, v INTEGER)");
     execute(db, "INSERT INTO a VALUES(1),(1),(2),(NULL)");
     execute(db, "INSERT INTO b VALUES(1,0),(1,1),(NULL,1)");
-    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k)", DB_INTEGER, 2);
-    scalar(db, "SELECT COUNT(*) FROM a NATURAL LEFT ANTI JOIN b", DB_INTEGER, 2);
-    scalar(db, "SELECT COUNT(*) FROM a LEFT SEMI JOIN b ON a.k=b.k AND b.v=1", DB_INTEGER, 2);
-    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.k IS NOT DISTINCT FROM b.k", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k) ANTI JOIN b ON a.k=b.v", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k)", DB_BIGINT, 2);
+    scalar(db, "SELECT COUNT(*) FROM a NATURAL LEFT ANTI JOIN b", DB_BIGINT, 2);
+    scalar(db, "SELECT COUNT(*) FROM a LEFT SEMI JOIN b ON a.k=b.k AND b.v=1", DB_BIGINT, 2);
+    scalar(db, "SELECT COUNT(*) FROM a ANTI JOIN b ON a.k IS NOT DISTINCT FROM b.k", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM a SEMI JOIN b USING(k) ANTI JOIN b ON a.k=b.v", DB_BIGINT, 0);
     close_db(db);
 }
 
@@ -3313,12 +3318,12 @@ static void test_indexed_tuple_predicates(void)
     CHECK(db_bind_integer(stmt,1,7)==DB_OK && db_execute(stmt)==DB_OK);
     CHECK(db_next(stmt,&batch)==DB_ROW && batch->columns[0].integers[0]==1);
     db_finalize(stmt);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE (tenant,id) IS NOT DISTINCT FROM (NULL,3)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE (id,tenant) BETWEEN SYMMETRIC (4,6) AND (2,9)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE (id=1 AND tenant=9) OR (id IN(2,4) AND tenant=7)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON (a.id,a.tenant)=(b.id,b.tenant)", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (tenant,id) IS NOT DISTINCT FROM (NULL,3)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (id,tenant) BETWEEN SYMMETRIC (4,6) AND (2,9)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE (id=1 AND tenant=9) OR (id IN(2,4) AND tenant=7)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON (a.id,a.tenant)=(b.id,b.tenant)", DB_BIGINT, 3);
     execute(db, "DELETE FROM t WHERE (tenant,id) IN ((7,1),(7,2))");
-    scalar(db, "SELECT COUNT(DISTINCT id) FROM t", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(DISTINCT id) FROM t", DB_BIGINT, 3);
     close_db(db);
 }
 
@@ -3335,7 +3340,7 @@ static void test_create_as(void)
     execute(db, "INSERT INTO t(k,n) VALUES (1,1.15),(2,2.25)");
     CHECK(execute(db, "CREATE TABLE copy AS TABLE t WITH DATA") == 2);
     execute(db, "INSERT INTO copy(k) VALUES(1),(NULL)");
-    scalar(db, "SELECT COUNT(*) FROM copy WHERE label IS NULL", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM copy WHERE label IS NULL", DB_BIGINT, 2);
     expect_error(db, "INSERT INTO copy(label) VALUES('long')", DB_CONSTRAINT);
     expect_error(db, "INSERT INTO copy(small) VALUES(32768)", DB_RANGE);
     expect_error(db, "INSERT INTO copy(n) VALUES(10000)", DB_RANGE);
@@ -3354,7 +3359,7 @@ static void test_create_as(void)
     CHECK(execute(db, "CREATE TABLE blank AS SELECT * FROM t WHERE FALSE") == 0);
     CHECK(execute(db, "CREATE TABLE v AS VALUES (NULL,1.2),(NULL,2.345)") == 2);
     execute(db, "INSERT INTO v VALUES('ok',NULL)");
-    scalar(db, "SELECT COUNT(*) FROM v WHERE column2 IN (1.2,2.345)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM v WHERE column2 IN (1.2,2.345)", DB_BIGINT, 2);
     expect_error(db, "CREATE TABLE bad AS SELECT k,k FROM t", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(a,a) AS TABLE v", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE bad(a) AS TABLE v", DB_TYPE);
@@ -3362,7 +3367,7 @@ static void test_create_as(void)
     /* Its column is unconstrained NUMERIC: each row keeps its scale. */
     CHECK(execute(db, "CREATE TABLE wide AS VALUES (1234567890123456789012345678901234567.0),(0.001)") == 2);
     scalar(db, "SELECT COUNT(*) FROM wide WHERE column1 IN (1234567890123456789012345678901234567,0.001)",
-           DB_INTEGER, 2);
+           DB_BIGINT, 2);
     expect_error(db, "TABLE bad", DB_NOT_FOUND);
 
     execute(db, "BEGIN");
@@ -3405,11 +3410,11 @@ static void test_derived_queries(void)
     execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(3))");
     execute(db, "INSERT INTO t VALUES(1,'a'),(2,'b'),(3,'a')");
     scalar(db, "SELECT SUM(n) FROM (SELECT label, COUNT(*) AS n FROM t GROUP BY label) AS g",
-           DB_INTEGER, 3);
+           DB_BIGINT, 3);
     scalar(db, "SELECT COUNT(*) FROM t LEFT JOIN (VALUES (1),(1),(2)) v(k) USING(k)",
-           DB_INTEGER, 4);
+           DB_BIGINT, 4);
     scalar(db, "WITH t(k) AS (VALUES(2)), x AS (SELECT * FROM t) "
-               "SELECT COUNT(*) FROM public.t stored JOIN x USING(k) JOIN t USING(k)", DB_INTEGER, 1);
+               "SELECT COUNT(*) FROM public.t stored JOIN x USING(k) JOIN t USING(k)", DB_BIGINT, 1);
     scalar(db, "WITH x(k) AS (VALUES(3)) SELECT a.k+b.k FROM x a CROSS JOIN "
                "(WITH x(k) AS (VALUES(10)) TABLE x) b", DB_INTEGER, 13);
     scalar(db, "WITH unused AS (SELECT 1/0) SELECT 42", DB_INTEGER, 42);
@@ -3419,11 +3424,11 @@ static void test_derived_queries(void)
     expect_error(db, "INSERT INTO picked(label) VALUES('long')", DB_CONSTRAINT);
     CHECK(execute(db, "INSERT INTO picked WITH remaining AS (SELECT * FROM t WHERE k<3) TABLE remaining") == 2);
     CHECK(execute(db, "CREATE TABLE prices AS SELECT * FROM (VALUES(1.2),(3.456)) p(n)") == 2);
-    scalar(db, "SELECT COUNT(*) FROM prices WHERE n IN (1.2,3.456)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM prices WHERE n IN (1.2,3.456)", DB_BIGINT, 2);
     CHECK(execute(db, "CREATE TABLE skeleton AS SELECT * FROM (SELECT 1/0 AS bad) d WITH NO DATA") == 0);
     expect_error(db, "SELECT * FROM (TABLE t)", DB_SYNTAX);
     /* A derived table may repeat a name; a reference to it is ambiguous. */
-    scalar(db, "SELECT COUNT(*) FROM (SELECT * FROM (SELECT 1,2) d(x,x)) e", DB_INTEGER, 1);
+    scalar(db, "SELECT COUNT(*) FROM (SELECT * FROM (SELECT 1,2) d(x,x)) e", DB_BIGINT, 1);
     expect_error(db, "SELECT x FROM (SELECT 1,2) d(x,x)", DB_TYPE);
     expect_error(db, "SELECT ROW_ID() FROM (TABLE t) d", DB_TYPE);
     expect_error(db, "SELECT * FROM t CROSS JOIN (SELECT t.k) d", DB_NOT_FOUND);
@@ -3467,13 +3472,13 @@ static void test_subqueries(void)
     db = open_db(NULL);
     execute(db, "CREATE TABLE seen AS SELECT (SELECT COUNT(*) FROM information_schema.tables "
                 "WHERE table_name='seen') AS n");
-    scalar(db, "TABLE seen", DB_INTEGER, 0);
+    scalar(db, "TABLE seen", DB_BIGINT, 0);
     execute(db, "CREATE TABLE t(k INT PRIMARY KEY, label VARCHAR(4))");
     execute(db, "INSERT INTO t VALUES(1,'one'),(2,'two'),(3,NULL)");
     scalar(db, "SELECT (SELECT MAX(k) FROM t)+1", DB_INTEGER, 4);
     scalar(db, "SELECT (SELECT k FROM t WHERE FALSE)", DB_NULL, 0);
     scalar(db, "SELECT (SELECT label FROM t WHERE k=2)='two'", DB_BOOLEAN, 1);
-    scalar(db, "SELECT CASE WHEN FALSE THEN (TABLE seen) ELSE (SELECT 10) END", DB_INTEGER, 10);
+    scalar(db, "SELECT CASE WHEN FALSE THEN (TABLE seen) ELSE (SELECT 10) END", DB_BIGINT, 10);
     scalar(db, "SELECT COALESCE(7,(SELECT k FROM t))", DB_INTEGER, 7);
     scalar(db, "SELECT EXISTS(SELECT 1/0,1/0 FROM t ORDER BY k)", DB_BOOLEAN, 1);
     scalar(db, "SELECT NOT EXISTS(TABLE t OFFSET 3)", DB_BOOLEAN, 1);
@@ -3491,14 +3496,14 @@ static void test_subqueries(void)
     scalar(db, "SELECT 3 < ANY (SELECT k FROM t)", DB_BOOLEAN, 0);
     scalar(db, "SELECT 'one' = ALL (SELECT label FROM t)", DB_BOOLEAN, 0);
     scalar(db, "SELECT 'one' <> ALL (SELECT label FROM t WHERE k>1)", DB_NULL, 0);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE k>(SELECT MIN(k) FROM t)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k>(SELECT MIN(k) FROM t)", DB_BIGINT, 2);
     scalar(db, "WITH q AS (TABLE t) SELECT COUNT(*) FROM q WHERE k IN "
-               "(SELECT k FROM q WHERE label IS NOT NULL)", DB_INTEGER, 2);
+               "(SELECT k FROM q WHERE label IS NOT NULL)", DB_BIGINT, 2);
     expect_error(db, "SELECT (TABLE t)", DB_TYPE);
     expect_error(db, "SELECT (SELECT k FROM t)", DB_CONSTRAINT);
     expect_error(db, "SELECT 'x' IN (SELECT k FROM t)", DB_TYPE);
     /* An outer reference is typed when the outer query binds it. */
-    scalar(db, "SELECT SUM((SELECT t.k * 10)) FROM t", DB_INTEGER, 60);
+    scalar(db, "SELECT SUM((SELECT t.k * 10)) FROM t", DB_BIGINT, 60);
     CHECK(row_count(db, "SELECT (SELECT CAST(t.k AS BIGINT)) FROM t") == row_count(db, "SELECT k FROM t"));
     CHECK(execute(db, "CREATE TABLE tags AS SELECT (SELECT label FROM t WHERE k=1) AS tag") == 1);
     expect_error(db, "INSERT INTO tags VALUES('abcde')", DB_CONSTRAINT);
@@ -3507,7 +3512,7 @@ static void test_subqueries(void)
                       "WHERE k IN (SELECT k FROM t WHERE k>2)") == 2);
     expect_error(db, "UPDATE t SET label=CASE WHEN k=1 THEN 'x' ELSE (SELECT label FROM t) END",
                  DB_CONSTRAINT);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE label='one'", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE label='one'", DB_BIGINT, 3);
     CHECK(execute(db, "DELETE FROM t WHERE k=(SELECT MAX(k) FROM t)") == 1);
     s = prepare(db, "SELECT (SELECT k FROM t WHERE k>?) WHERE EXISTS(SELECT 1 FROM t WHERE k=?)");
     CHECK(db_parameter_count(s) == 2);
@@ -3533,17 +3538,17 @@ static void test_query_probes(void)
     execute(db, "DELETE FROM t WHERE k=3");
     execute(db, "CREATE TABLE keys(x DECIMAL(5,1))");
     execute(db, "INSERT INTO keys VALUES(5),(2),(5),(NULL),(2.5)");
-    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys)", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys)", DB_BIGINT, 2);
     scalar(db, "SELECT k FROM t WHERE k IN (TABLE keys) ORDER BY ROW_ID() DESC LIMIT 1 OFFSET 1",
            DB_INTEGER, 5);
     scalar(db, "SELECT k FROM t WHERE k = ANY (TABLE keys) AND v=1", DB_INTEGER, 2);
     scalar(db, "SELECT k FROM t WHERE (SELECT MAX(x) FROM keys)=k", DB_INTEGER, 5);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE k=(SELECT x FROM keys WHERE FALSE)", DB_INTEGER, 0);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE ROW_ID() IN (TABLE keys)", DB_INTEGER, 1);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE k NOT IN (TABLE keys)", DB_INTEGER, 0);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys) OR k=1", DB_INTEGER, 3);
-    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON a.k=b.k WHERE a.k IN (TABLE keys)", DB_INTEGER, 2);
-    scalar(db, "SELECT COUNT(*) FROM t a CROSS JOIN t b WHERE ROW_ID(b) IN (TABLE keys)", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k=(SELECT x FROM keys WHERE FALSE)", DB_BIGINT, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE ROW_ID() IN (TABLE keys)", DB_BIGINT, 1);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k NOT IN (TABLE keys)", DB_BIGINT, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE k IN (TABLE keys) OR k=1", DB_BIGINT, 3);
+    scalar(db, "SELECT COUNT(*) FROM t a JOIN t b ON a.k=b.k WHERE a.k IN (TABLE keys)", DB_BIGINT, 2);
+    scalar(db, "SELECT COUNT(*) FROM t a CROSS JOIN t b WHERE ROW_ID(b) IN (TABLE keys)", DB_BIGINT, 3);
     CHECK(row_count(db, "SELECT k FROM t GROUP BY k HAVING k IN (TABLE keys)") == 2);
     CHECK(row_count(db, "SELECT k FROM t WHERE k=(TABLE keys) LIMIT 0") == 0);
     expect_error(db, "SELECT k FROM t WHERE k=(TABLE keys)", DB_CONSTRAINT);
@@ -3596,9 +3601,9 @@ static void test_set_queries(void)
     scalar(db, "SELECT 2 IN (VALUES(1) UNION SELECT 2)", DB_BOOLEAN, 1);
     scalar(db, "SELECT 3 > ALL (VALUES(1) UNION SELECT 2)", DB_BOOLEAN, 1);
     scalar(db, "WITH a(x) AS (SELECT 2 UNION ALL SELECT 3), b AS (TABLE a UNION TABLE a) "
-               "SELECT SUM(x) FROM b", DB_INTEGER, 5);
+               "SELECT SUM(x) FROM b", DB_BIGINT, 5);
     scalar(db, "SELECT SUM(x) FROM ((VALUES(4),(5) ORDER BY 1 DESC LIMIT 1) "
-               "UNION ALL (SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 1)) s(x)", DB_INTEGER, 6);
+               "UNION ALL (SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 1)) s(x)", DB_BIGINT, 6);
     execute(db, "CREATE TABLE t AS SELECT 1 AS k,'a' AS v UNION ALL SELECT 2,'b'");
     CHECK(execute(db, "INSERT INTO t VALUES (3,'c') UNION SELECT 4,'d'") == 2);
     CHECK(row_count(db, "SELECT * EXCEPT(v) FROM t EXCEPT SELECT 1") == 3);
@@ -3763,14 +3768,14 @@ static void test_window_functions(void)
 
     /* Nested statements, writes and CREATE TABLE AS can use windows. */
     scalar(db, "WITH r AS (SELECT k, ROW_NUMBER() OVER (PARTITION BY g ORDER BY k DESC) AS n FROM big) "
-               "SELECT SUM(k) FROM r WHERE n = 1", DB_INTEGER, 394 + 395 + 396 + 397 + 398 + 399 + 400);
+               "SELECT SUM(k) FROM r WHERE n = 1", DB_BIGINT, 394 + 395 + 396 + 397 + 398 + 399 + 400);
     execute(db, "CREATE TABLE ranks AS SELECT g, k, DENSE_RANK() OVER (ORDER BY g) AS r FROM big WHERE k < 20");
     s = prepare(db, "SELECT MAX(r) FROM ranks");
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW && b->columns[0].type == DB_BIGINT);
     check_text(&b->columns[0], 0, "7");
     db_finalize(s);
     CHECK(execute(db, "INSERT INTO ranks SELECT g, k, NTILE(2) OVER (ORDER BY k) FROM big WHERE k > 396") == 4);
-    scalar(db, "SELECT COUNT(*) FROM ranks", DB_INTEGER, 23);
+    scalar(db, "SELECT COUNT(*) FROM ranks", DB_BIGINT, 23);
     scalar(db, "SELECT k FROM big QUALIFY LEAD(k) OVER (ORDER BY k) IS NULL", DB_INTEGER, 400);
     scalar(db, "SELECT (SELECT MAX(r) FROM (SELECT RANK() OVER (ORDER BY g) AS r FROM big) x) > 300",
            DB_BOOLEAN, 1);
@@ -3860,11 +3865,11 @@ static void test_recursive_queries(void)
         }
         CHECK(nth < 400);
     }
-    scalar(db, sql[0], DB_INTEGER, 210);
+    scalar(db, sql[0], DB_BIGINT, 210);
     CHECK(row_count(db, sql[1]) == 4);
     CHECK(row_count(db, sql[3]) == 9);
     scalar(db, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 0) SELECT COUNT(*) FROM c",
-           DB_INTEGER, 0);
+           DB_BIGINT, 0);
 
     /* Parameters reach both terms; a reset discards the materialized rows. */
     expect_error(db, "WITH RECURSIVE r(n) AS (SELECT ? UNION ALL SELECT n FROM r) SELECT n FROM r", DB_TYPE);
@@ -3907,8 +3912,8 @@ static void test_recursive_queries(void)
                 "SELECT n FROM r");
     CHECK(execute(db, "INSERT INTO series WITH RECURSIVE r(n) AS (SELECT 31 UNION ALL SELECT n + 1 FROM r "
                       "WHERE n < 40) SELECT n FROM r") == 10);
-    scalar(db, "SELECT COUNT(*) FROM series", DB_INTEGER, 40);
-    scalar(db, "SELECT COUNT(*) FROM series a, series b WHERE a.n = b.n", DB_INTEGER, 40);
+    scalar(db, "SELECT COUNT(*) FROM series", DB_BIGINT, 40);
+    scalar(db, "SELECT COUNT(*) FROM series a, series b WHERE a.n = b.n", DB_BIGINT, 40);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
     printf("recursive query allocation failures checked: %lu\n", (unsigned long)failures);
@@ -4096,7 +4101,7 @@ static void test_returning_and_checks(void)
             db_finalize(s);
             execute(db, "ROLLBACK");
             CHECK(before == fault.bytes);
-            scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_INTEGER, 603);
+            scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_BIGINT, 603);
             if (status == DB_DONE && fault.calls < nth) break;
             failures++;
         }
@@ -4104,7 +4109,7 @@ static void test_returning_and_checks(void)
     }
     for (i = 0; i < sizeof(failing)/sizeof(failing[0]); i++) {
         expect_error(db, failing[i], i < 4 ? DB_CONSTRAINT : i == 4 ? DB_RANGE : DB_TYPE);
-        scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_INTEGER, 603);
+        scalar(db, "SELECT SUM(qty) * 100 + COUNT(*) FROM r", DB_BIGINT, 603);
     }
     /* Error text names the constraint; NOT NULL still precedes CHECK. */
     expect_error(db, "UPDATE r SET qty = 0", DB_CONSTRAINT);
@@ -4160,7 +4165,7 @@ static void test_returning_and_checks(void)
     execute(db, "BEGIN");
     CHECK(row_count(db, "DELETE FROM r WHERE id >= 30 RETURNING id") == 2);
     execute(db, "ROLLBACK");
-    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 30", DB_INTEGER, 2);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 30", DB_BIGINT, 2);
     s = prepare(db, "UPDATE r SET qty = qty + 1 RETURNING id");
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
     db_cancel(s);
@@ -4172,7 +4177,7 @@ static void test_returning_and_checks(void)
     CHECK(db_execute(s) == DB_CANCELLED);
     db_set_progress_handler(db, 0, NULL, NULL);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 1000", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM r WHERE id >= 1000", DB_BIGINT, 0);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
 
@@ -4323,9 +4328,9 @@ static void test_correlated_subqueries(void)
     db_finalize(s);
     CHECK(execute(db, "UPDATE t SET a = (SELECT SUM(x) FROM u WHERE u.t_id = t.id) "
                       "WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)") == 4);
-    scalar(db, "SELECT SUM(a) FROM t", DB_INTEGER, 11 + 4 + 10 + 100);
+    scalar(db, "SELECT SUM(a) FROM t", DB_BIGINT, 11 + 4 + 10 + 100);
     CHECK(row_count(db, "DELETE FROM u WHERE x < (SELECT a FROM t WHERE t.id = u.t_id) RETURNING k") == 4);
-    scalar(db, "SELECT COUNT(*) FROM u", DB_INTEGER, 4);
+    scalar(db, "SELECT COUNT(*) FROM u", DB_BIGINT, 4);
 
     /* Two levels: the middle query forwards the outer name. */
     s = prepare(db, "SELECT id, (SELECT COUNT(*) FROM u WHERE EXISTS "
@@ -4412,11 +4417,11 @@ static void test_generated_keys(void)
         db_finalize(s);
         if (status == DB_DONE) break;
         CHECK(before == fault.bytes);
-        scalar(db, "SELECT COUNT(*) FROM k", DB_INTEGER, 2);
+        scalar(db, "SELECT COUNT(*) FROM k", DB_BIGINT, 2);
         failures++;
     }
     CHECK(nth < 200);
-    scalar(db, "SELECT SUM(id) FROM k", DB_INTEGER, 1 + 2 + 3 + 4);
+    scalar(db, "SELECT SUM(id) FROM k", DB_BIGINT, 1 + 2 + 3 + 4);
     CHECK(execute(db, "DELETE FROM k WHERE id >= 3") == 2);
     execute(db, "BEGIN");
     CHECK(execute(db, "INSERT INTO k(name) VALUES ('rolled back')") == 1);
@@ -4458,7 +4463,7 @@ static void test_generated_keys(void)
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     CHECK(row_count(db, "INSERT INTO w(v) VALUES (9) RETURNING id") == 1);
-    scalar(db, "SELECT COUNT(*) FROM w WHERE id > 5000000000", DB_INTEGER, 3);
+    scalar(db, "SELECT COUNT(*) FROM w WHERE id > 5000000000", DB_BIGINT, 3);
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
@@ -4526,7 +4531,7 @@ static void test_grouping_sets(void)
     CHECK(db_bind_integer(s, 2, 25) == DB_OK && db_execute(s) == DB_OK);
     CHECK(db_next(s, &b) == DB_ROW && b->columns[1].integers[0] == 1030);
     db_finalize(s);
-    scalar(db, "SELECT COUNT(*) FROM (SELECT g FROM p GROUP BY CUBE(g, h, v)) AS c", DB_INTEGER, 26);
+    scalar(db, "SELECT COUNT(*) FROM (SELECT g FROM p GROUP BY CUBE(g, h, v)) AS c", DB_BIGINT, 26);
     CHECK(row_count(db, "SELECT g FROM p GROUP BY ROLLUP(g) HAVING GROUPING(g) = 1") == 1);
     expect_error(db, "SELECT SUM(GROUPING(g)) FROM p GROUP BY ROLLUP(g)", DB_TYPE);
     expect_error(db, "SELECT GROUPING(v) FROM p GROUP BY ROLLUP(g)", DB_TYPE);
@@ -4626,13 +4631,13 @@ static void test_views(void)
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
-    scalar(db, "SELECT n FROM odd_count", DB_INTEGER, 2);
+    scalar(db, "SELECT n FROM odd_count", DB_BIGINT, 2);
     execute(db, "CHECKPOINT");
     execute(db, "INSERT INTO t VALUES (5, 'e')");
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
-    scalar(db, "SELECT n FROM odd_count", DB_INTEGER, 3);
+    scalar(db, "SELECT n FROM odd_count", DB_BIGINT, 3);
     s = prepare(db, "SELECT big FROM odd WHERE k = 5");
     CHECK(db_execute(s) == DB_OK && db_next(s, &b) == DB_ROW);
     check_text(&b->columns[0], 0, "E");
@@ -4641,11 +4646,11 @@ static void test_views(void)
     CHECK(db_save_snapshot(db, path) == DB_OK);
     CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
     diagnostic_db = copy;
-    scalar(copy, "SELECT n FROM odd_count", DB_INTEGER, 3);
+    scalar(copy, "SELECT n FROM odd_count", DB_BIGINT, 3);
     CHECK(db_close(copy) == DB_OK);
     CHECK(db_open_snapshot_reader(&config, path, &copy) == DB_OK);
     diagnostic_db = copy;
-    scalar(copy, "SELECT COUNT(*) FROM odd WHERE big > 'A'", DB_INTEGER, 2);
+    scalar(copy, "SELECT COUNT(*) FROM odd WHERE big > 'A'", DB_BIGINT, 2);
     CHECK(row_count(copy, "SELECT * FROM information_schema.views") == 2);
     CHECK(db_close(copy) == DB_OK);
     CHECK(remove(path) == 0);
@@ -4707,7 +4712,7 @@ static void test_alter_columns(void)
             CHECK(status == DB_NOMEM || status == DB_OK);
             execute(db, "ROLLBACK");
             CHECK(before == fault.bytes);
-            scalar(db, "SELECT COUNT(*) FROM t WHERE name IS NOT NULL", DB_INTEGER, 3);
+            scalar(db, "SELECT COUNT(*) FROM t WHERE name IS NOT NULL", DB_BIGINT, 3);
             if (status == DB_OK) break;
             failures++;
         }
@@ -4738,7 +4743,7 @@ static void test_alter_columns(void)
     execute(db, "BEGIN");
     execute(db, "SAVEPOINT s1");
     execute(db, "ALTER TABLE t ADD COLUMN later INT DEFAULT 1");
-    scalar(db, "SELECT SUM(later) FROM t", DB_INTEGER, 5);
+    scalar(db, "SELECT SUM(later) FROM t", DB_BIGINT, 5);
     execute(db, "ROLLBACK TO s1");
     expect_error(db, "SELECT later FROM t", DB_NOT_FOUND);
     execute(db, "COMMIT");
@@ -4765,7 +4770,7 @@ static void test_alter_columns(void)
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     scalar(db, "SELECT COUNT(*) FROM w WHERE c = 2.5 AND b IN (10, 20, 99) AND d = 'tx' "
-               "AND stamp IS NOT NULL", DB_INTEGER, 3);
+               "AND stamp IS NOT NULL", DB_BIGINT, 3);
     expect_error(db, "INSERT INTO w(k, b) VALUES (9, NULL)", DB_CONSTRAINT);
     expect_error(db, "SELECT a FROM w", DB_NOT_FOUND);
     execute(db, "CHECKPOINT");
@@ -4778,7 +4783,7 @@ static void test_alter_columns(void)
     CHECK(db_save_snapshot(db, path) == DB_OK);
     CHECK(db_open_snapshot(&config, path, &copy) == DB_OK);
     diagnostic_db = copy;
-    scalar(copy, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'w'", DB_INTEGER, 5);
+    scalar(copy, "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'w'", DB_BIGINT, 5);
     CHECK(db_close(copy) == DB_OK);
     CHECK(remove(path) == 0);
     diagnostic_db = db;
@@ -5424,13 +5429,13 @@ static void test_generated_columns(void)
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     CHECK(execute(db, "INSERT INTO g (id, a) VALUES (2, 7)") == 1);
-    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_INTEGER, 236);
+    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_BIGINT, 236);
     execute(db, "CHECKPOINT");
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
     CHECK(execute(db, "UPDATE g SET a = 1") == 2);
-    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_INTEGER, 206);
+    scalar(db, "SELECT SUM(b) + SUM(d) FROM g", DB_BIGINT, 206);
     expect_error(db, "UPDATE g SET d = 1", DB_CONSTRAINT);
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
@@ -6453,7 +6458,7 @@ static void test_sql_extras(void)
            DB_INTEGER, 2);
     expect_error(db, "SELECT (1, 2) IN (SELECT x FROM u)", DB_TYPE);
     /* Column names for a table, view or WITH query in FROM. */
-    scalar(db, "SELECT SUM(c * d) FROM t AS x(c, d)", DB_INTEGER, 14);
+    scalar(db, "SELECT SUM(c * d) FROM t AS x(c, d)", DB_BIGINT, 14);
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t x(c) JOIN u AS v(p, q) ON x.c = v.p", DB_INTEGER, 2);
     expect_error(db, "SELECT * FROM t AS x(c, d, e)", DB_LIMIT);
     /* EXTRACT fields, CAST to VARCHAR(n) and CHAR(n). */
@@ -6639,7 +6644,7 @@ static void test_regex(void)
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE name LIKE_REGEX '^A'", DB_INTEGER, 2);
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE name LIKE_REGEX '^a' FLAG 'i'", DB_INTEGER, 2);
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM p WHERE mail NOT LIKE_REGEX 'example$'", DB_INTEGER, 1);
-    scalar(db, "SELECT SUM(OCCURRENCES_REGEX('[aeiou]' FLAG 'i' IN name)) FROM p", DB_INTEGER, 9);
+    scalar(db, "SELECT SUM(OCCURRENCES_REGEX('[aeiou]' FLAG 'i' IN name)) FROM p", DB_BIGINT, 9);
     scalar(db, "SELECT POSITION_REGEX(AFTER '@' IN mail) FROM p WHERE id = 2", DB_INTEGER, 6);
     scalar(db, "SELECT SUBSTRING_REGEX('@(.+)$' IN mail GROUP 1) = 'math' FROM p WHERE id = 2", DB_BOOLEAN, 1);
     scalar(db, "SELECT TRANSLATE_REGEX('(\\w+) (\\w+)' IN name WITH '$2, $1') = 'Lovelace, Ada' FROM p WHERE id = 1",
@@ -8034,7 +8039,7 @@ static void test_sequences(void)
     scalar(db, "SELECT CAST(setval('s', 20) AS INT) + CAST(nextval('s') AS INT)", DB_INTEGER, 41);
     scalar(db, "SELECT CAST(setval('s', 30, FALSE) AS INT) + CAST(nextval('s') AS INT)", DB_INTEGER, 60);
     execute(db, "CREATE SEQUENCE c AS SMALLINT START 3 INCREMENT -1 MINVALUE 2 MAXVALUE 3 CYCLE");
-    scalar(db, "SELECT SUM(NEXT VALUE FOR c) FROM generate_series(1, 5)", DB_INTEGER, 13);
+    scalar(db, "SELECT SUM(NEXT VALUE FOR c) FROM generate_series(1, 5)", DB_BIGINT, 13);
     execute(db, "CREATE SEQUENCE lim MAXVALUE 2");
     scalar(db, "SELECT CAST(nextval('lim') + nextval('lim') AS INT)", DB_INTEGER, 3);
     expect_error(db, "SELECT nextval('lim')", DB_RANGE);
@@ -8069,7 +8074,7 @@ static void test_sequences(void)
     expect_error(db, "UPDATE t SET id = 5", DB_CONSTRAINT);
     CHECK(execute(db, "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (100, 'd')") == 1);
     CHECK(execute(db, "INSERT INTO t OVERRIDING USER VALUE VALUES (200, 'e')") == 1);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 200", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 200", DB_BIGINT, 0);
     CHECK(execute(db, "UPDATE t SET id = DEFAULT WHERE v = 'e'") == 1);
     CHECK(execute(db, "ALTER TABLE t ALTER COLUMN id SET GENERATED BY DEFAULT RESTART WITH 1000") == 0);
     CHECK(execute(db, "INSERT INTO t VALUES (300, 'f')") == 1);
@@ -8195,9 +8200,9 @@ static void test_lateral(void)
         CHECK(nth < 2000);
     }
     scalar(db, "SELECT SUM(t.amount) FROM c, LATERAL (SELECT o.amount FROM o WHERE o.cid = c.id "
-               "ORDER BY o.amount DESC LIMIT 2) AS t", DB_INTEGER, 80);
+               "ORDER BY o.amount DESC LIMIT 2) AS t", DB_BIGINT, 80);
     scalar(db, "SELECT COUNT(*) FROM c LEFT JOIN LATERAL (SELECT o.id FROM o WHERE o.cid = c.id) AS t ON TRUE "
-               "WHERE t.id IS NULL", DB_INTEGER, 1);
+               "WHERE t.id IS NULL", DB_BIGINT, 1);
     /* Parameters, re-execution and an early stop restart every prefix. */
     s = prepare(db, "SELECT c.id, t.amount FROM c, LATERAL (SELECT o.amount FROM o WHERE o.cid = c.id "
                     "AND o.amount > ?) AS t ORDER BY c.id LIMIT ?");
@@ -8212,7 +8217,7 @@ static void test_lateral(void)
     CHECK(status == DB_DONE && rows == 3);
     db_finalize(s);
     scalar(db, "SELECT SUM((SELECT t.v FROM (SELECT 1 AS k) AS one, LATERAL (SELECT c.id * one.k AS v) AS t)) "
-               "FROM c", DB_INTEGER, 6);
+               "FROM c", DB_BIGINT, 6);
     expect_error(db, "SELECT * FROM c, LATERAL (SELECT * FROM o WHERE o.cid = later.id) AS t, c AS later",
                  DB_NOT_FOUND);
     expect_error(db, "SELECT * FROM c RIGHT JOIN LATERAL (SELECT 1 AS one) AS t ON TRUE", DB_SYNTAX);
@@ -8278,7 +8283,7 @@ static void test_ordered_aggregates(void)
         scalar(db, "SELECT STRING_AGG(s, '-' ORDER BY id DESC) = 'dd-e-e-a-c' FROM p", DB_BOOLEAN, 1);
         scalar(db, "SELECT LISTAGG(s, ',') FROM p WHERE g = 3", DB_NULL, 0);
         scalar(db, "SELECT COUNT(*) FROM (SELECT g, LISTAGG(s, ',') AS l FROM p GROUP BY g) AS t "
-                   "WHERE l IS NULL", DB_INTEGER, 1);
+                   "WHERE l IS NULL", DB_BIGINT, 1);
         scalar(db, "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY x DESC) = 4.75e0 FROM p", DB_BOOLEAN, 1);
         scalar(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) = 3.5e0 FROM p", DB_BOOLEAN, 1);
         scalar(db, "SELECT PERCENTILE_DISC(0) WITHIN GROUP (ORDER BY x) FROM p", DB_INTEGER, 1);
@@ -8303,7 +8308,7 @@ static void test_ordered_aggregates(void)
         expect_error(db, "SELECT LISTAGG(DISTINCT s, ',') WITHIN GROUP (ORDER BY x) FROM p", DB_SYNTAX);
         /* LISTAGG is a window function, as PostgreSQL's STRING_AGG; with an
          * order of its own, or as a percentile, it is not. */
-        scalar(db, "SELECT COUNT(DISTINCT l) FROM (SELECT LISTAGG(s, ',') OVER () AS l FROM p) AS t", DB_INTEGER, 1);
+        scalar(db, "SELECT COUNT(DISTINCT l) FROM (SELECT LISTAGG(s, ',') OVER () AS l FROM p) AS t", DB_BIGINT, 1);
         expect_error(db, "SELECT LISTAGG(s, ',') WITHIN GROUP (ORDER BY s) OVER () FROM p", DB_SYNTAX);
         expect_error(db, "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM p", DB_SYNTAX);
         expect_error(db, "SELECT STRING_AGG(s) FROM p", DB_SYNTAX);
@@ -8341,7 +8346,7 @@ static void test_binary_set_functions(void)
         scalar(db, "SELECT COVAR_POP(y, x) = 0e0 FROM p WHERE g = 3", DB_BOOLEAN, 1);
         CHECK(row_count(db, "SELECT g, CORR(y, x), REGR_COUNT(y, x) FILTER (WHERE g > 1) FROM p GROUP BY g") == 3);
         scalar(db, "SELECT COUNT(*) FROM (SELECT REGR_SLOPE(y, x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING "
-                   "AND CURRENT ROW) AS s FROM p) AS w WHERE s IS NOT NULL", DB_INTEGER, 3);
+                   "AND CURRENT ROW) AS s FROM p) AS w WHERE s IS NOT NULL", DB_BIGINT, 3);
         expect_error(db, "SELECT CORR(DISTINCT y, x) FROM p", DB_SYNTAX);
         expect_error(db, "SELECT CORR(y) FROM p", DB_SYNTAX);
         expect_error(db, "SELECT CORR(y, 'a') FROM p", DB_TYPE);
@@ -8381,7 +8386,7 @@ static void test_replace_view(void)
         fault.fail_at = 0;
         db_finalize(s);
         CHECK(status == DB_NOMEM || status == DB_OK);
-        if (status != DB_OK) scalar(db, "SELECT SUM(a) FROM v", DB_INTEGER, 3);
+        if (status != DB_OK) scalar(db, "SELECT SUM(a) FROM v", DB_BIGINT, 3);
         execute(db, "ROLLBACK");
         CHECK(before == fault.bytes);
         if (status == DB_OK) break;
@@ -8389,7 +8394,7 @@ static void test_replace_view(void)
     }
     CHECK(nth < 300);
     execute(db, sql);
-    scalar(db, "SELECT SUM(n) FROM v", DB_INTEGER, 20);
+    scalar(db, "SELECT SUM(n) FROM v", DB_BIGINT, 20);
     execute(db, "CREATE VIEW w AS SELECT n FROM v");
     expect_error(db, "CREATE OR REPLACE VIEW v AS SELECT * FROM v", DB_CONSTRAINT);
     expect_error(db, "CREATE OR REPLACE VIEW v AS SELECT n FROM w", DB_CONSTRAINT);
@@ -8397,7 +8402,7 @@ static void test_replace_view(void)
     expect_error(db, "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1", DB_SYNTAX);
     expect_error(db, "CREATE OR REPLACE TABLE v (a INT)", DB_SYNTAX);
     execute(db, "CREATE OR REPLACE VIEW v AS SELECT a + 100 AS n FROM t");
-    scalar(db, "SELECT SUM(n) FROM w", DB_INTEGER, 203);
+    scalar(db, "SELECT SUM(n) FROM w", DB_BIGINT, 203);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
 
@@ -8413,13 +8418,13 @@ static void test_replace_view(void)
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
-    scalar(db, "SELECT SUM(d) FROM v", DB_INTEGER, 6);
+    scalar(db, "SELECT SUM(d) FROM v", DB_BIGINT, 6);
     execute(db, "CHECKPOINT");
     execute(db, "CREATE OR REPLACE VIEW v AS SELECT a * 3 AS e FROM t");
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
-    scalar(db, "SELECT SUM(e) FROM v", DB_INTEGER, 9);
+    scalar(db, "SELECT SUM(e) FROM v", DB_BIGINT, 9);
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);
     sprintf(path, "%s/dsadb.wal", dir); CHECK(unlink(path) == 0);
@@ -8482,10 +8487,10 @@ static void test_merge(void)
     CHECK(execute(db, sql[0]) == 4);
     CHECK(row_count(db, "SELECT * FROM t") == 4);
     scalar(db, "SELECT n FROM t WHERE id = 2", DB_INTEGER, 25);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 3", DB_INTEGER, 0);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 3", DB_BIGINT, 0);
     scalar(db, "SELECT id FROM t WHERE tag = 'd'", DB_INTEGER, 15);
     scalar(db, "SELECT id FROM t WHERE tag = 'e'", DB_INTEGER, 16);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE added = CURRENT_DATE", DB_INTEGER, 4);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE added = CURRENT_DATE", DB_BIGINT, 4);
     /* Errors leave the table unchanged. */
     expect_error(db, "MERGE INTO t USING s ON t.n > 0 WHEN MATCHED THEN UPDATE SET n = 1", DB_CONSTRAINT);
     CHECK(strstr(db_last_error(db)->message, "twice") != NULL);
@@ -8495,13 +8500,13 @@ static void test_merge(void)
                      "VALUES (s.id, 'a')", DB_CONSTRAINT);
     expect_error(db, "MERGE INTO t USING s ON FALSE WHEN NOT MATCHED THEN INSERT (id) VALUES (1)",
                  DB_CONSTRAINT);
-    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 76);
+    scalar(db, "SELECT SUM(n) FROM t", DB_BIGINT, 76);
     /* A deleted key and tag can be inserted again by the same statement. */
     CHECK(execute(db, "MERGE INTO t USING (SELECT 1 AS id, 1 AS k UNION ALL SELECT 60, 1) AS k "
                       "ON t.id = k.id WHEN MATCHED THEN DELETE "
                       "WHEN NOT MATCHED THEN INSERT VALUES (k.k, 11, 'a', NULL)") == 2);
-    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 77);
-    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 1 AND added IS NULL", DB_INTEGER, 1);
+    scalar(db, "SELECT SUM(n) FROM t", DB_BIGINT, 77);
+    scalar(db, "SELECT COUNT(*) FROM t WHERE id = 1 AND added IS NULL", DB_BIGINT, 1);
     /* Parameters follow text order: USING, ON, then the WHEN clauses. */
     CHECK(db_prepare(db, "MERGE INTO t USING (SELECT CAST(? AS INT) AS id) AS k ON t.id = k.id + ? "
                          "WHEN MATCHED AND t.n > ? THEN UPDATE SET n = ? "
@@ -8549,7 +8554,7 @@ static void test_merge(void)
     close_db(db);
     CHECK(db_open_live(&config, dir, &db) == DB_OK);
     diagnostic_db = db;
-    scalar(db, "SELECT SUM(n) FROM t", DB_INTEGER, 42);
+    scalar(db, "SELECT SUM(n) FROM t", DB_BIGINT, 42);
     expect_error(db, "INSERT INTO t VALUES (4, 4, 'c')", DB_CONSTRAINT);
     close_db(db);
     sprintf(path, "%s/dsadb.pages", dir); CHECK(unlink(path) == 0);

@@ -71,7 +71,7 @@ def fixed(engine):
     check(r.outcome(b, "SELECT pg_advisory_lock(42)"), ("wait", a.value), "b waits for a")
     check(r.q(b, "SELECT pg_try_advisory_lock(42)"), [(0,)], "a try answers false")
     check(r.q(b, "SELECT pg_try_advisory_lock_shared(42)"), [(0,)], "shared beside exclusive: false")
-    check(r.locks(c), [("0", "42", 1, pa, "ExclusiveLock")], "pg_locks lists it once")
+    check(r.locks(c), [(0, 42, 1, pa, "ExclusiveLock")], "pg_locks lists it once")
     check(r.q(a, "SELECT pg_advisory_unlock(42)"), [(1,)], "first unlock")
     check(r.q(b, "SELECT pg_try_advisory_lock(42)"), [(0,)], "still held: it was taken twice")
     check(r.q(a, "SELECT pg_advisory_unlock(42)"), [(1,)], "second unlock")
@@ -94,7 +94,7 @@ def fixed(engine):
     r.q(a, "SELECT pg_advisory_lock(1, 2)")
     check(r.q(b, "SELECT pg_try_advisory_lock(4294967298)"), [(1,)], "the bigint space is another")
     check(r.q(b, "SELECT pg_try_advisory_lock(1, 2)"), [(0,)], "the same two integers conflict")
-    check(r.locks(c), [("1", "2", 1, pb, "ExclusiveLock"), ("1", "2", 2, pa, "ExclusiveLock")],
+    check(r.locks(c), [(1, 2, 1, pb, "ExclusiveLock"), (1, 2, 2, pa, "ExclusiveLock")],
           "pg_locks: a bigint's high and low halves, two integers as they are")
     r.q(a, "SELECT pg_advisory_unlock_all()")
     r.q(b, "SELECT pg_advisory_unlock_all()")
@@ -127,19 +127,19 @@ def fixed(engine):
     r.q(a, "SELECT pg_advisory_xact_lock(20)")
     r.q(a, "SELECT pg_advisory_lock(22)")
     r.q(a, "ROLLBACK TO SAVEPOINT s")
-    check([row[1] for row in r.locks(c)], ["20", "22"], "21 went, 20 and 22 stay")
+    check([row[1] for row in r.locks(c)], [20, 22], "21 went, 20 and 22 stay")
     r.q(a, "SELECT pg_advisory_xact_lock(21)")
     r.q(a, "RELEASE SAVEPOINT s")
-    check([row[1] for row in r.locks(c)], ["20", "21", "22"], "RELEASE keeps them")
+    check([row[1] for row in r.locks(c)], [20, 21, 22], "RELEASE keeps them")
     r.q(a, "COMMIT")
-    check([row[1] for row in r.locks(c)], ["22"], "COMMIT: the session's stays")
+    check([row[1] for row in r.locks(c)], [22], "COMMIT: the session's stays")
     r.q(a, "SELECT pg_advisory_unlock(22)")
     # A statement that waits takes back what it did before the wait.
     r.q(a, "CREATE TABLE jobs (id INTEGER PRIMARY KEY)")
     r.q(a, "INSERT INTO jobs VALUES (1), (2), (3)")
     r.q(b, "SELECT pg_advisory_lock(2)")
     check(r.outcome(a, "SELECT pg_advisory_lock(id) FROM jobs ORDER BY id"), ("wait", b.value), "waits at 2")
-    check([row[1] for row in r.locks(c)], ["2"], "1 was taken back")
+    check([row[1] for row in r.locks(c)], [2], "1 was taken back")
     r.q(b, "SELECT pg_advisory_unlock(2)")
     check(len(r.q(a, "SELECT pg_advisory_lock(id) FROM jobs ORDER BY id")), 3, "runs again")
     check(r.q(a, "SELECT pg_advisory_unlock(id) FROM jobs ORDER BY id"), [(1,), (1,), (1,)], "each once")
@@ -157,7 +157,7 @@ def fixed(engine):
     r.q(a, "SELECT pg_advisory_xact_lock(40)")
     r.q(b, "SELECT pg_advisory_lock(41)")
     check(r.outcome(a, "SELECT pg_advisory_xact_lock(42), pg_advisory_xact_lock(41)")[0], "wait", "waits")
-    check([row[1] for row in r.locks(c)], ["40", "41"], "42 taken back, 40 kept")
+    check([row[1] for row in r.locks(c)], [40, 41], "42 taken back, 40 kept")
     r.q(b, "SELECT pg_advisory_unlock(41)")
     r.q(a, "SELECT pg_advisory_xact_lock(42), pg_advisory_xact_lock(41)")
     r.q(a, "COMMIT")
@@ -232,7 +232,7 @@ def random_round(engine, rng):
             for (key, shared), c in s.counts.items():
                 if c[0] or c[1]:
                     space, k = key
-                    want.append(("0" if space == 1 else "3", str(k), space, pid,
+                    want.append((0 if space == 1 else 3, k, space, pid,
                                  "ShareLock" if shared else "ExclusiveLock"))
         check(r.locks(sessions[0].handle), sorted(want), "pg_locks against the model")
 

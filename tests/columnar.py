@@ -11,7 +11,7 @@ every kind of write the mirror must notice: inserts (one, many, INSERT
 deletes, upserts, MERGE, TRUNCATE, VACUUM, rollbacks, savepoints,
 foreign key cascades from a parent, a column added, an index created and
 a reopened live directory. Also the queries the mirror leaves to the rows
-(OR, expressions, AVG, joins) and the overflow error of SUM; and DECIMAL
+(OR, expressions, AVG, joins) and SUMs past INTEGER's range; and DECIMAL
 columns, whose keys are their digits at the column's scale: their SUM,
 MIN, MAX, AVG and COUNT, grouped or not, under comparisons with literals
 of any scale (one the column cannot hold exactly leaves the query to the
@@ -338,9 +338,10 @@ def fixed(dsadb):
     db.execute("CREATE TABLE gbig (g INTEGER, v INTEGER)")
     db.execute("INSERT INTO gbig SELECT x % 2, CASE WHEN x % 2 = 0 THEN 2000000000 ELSE 1 END "
                "FROM generate_series(1, 100) AS g(x)")
+    # A sum of INTEGERs is a BIGINT, past 2^31 too, in both scans.
     got = both(db, "SELECT g, SUM(v) FROM gbig GROUP BY g")
     CHECKS[0] += 1
-    assert got[0] == "error" and "overflow" in got[1], got
+    assert sorted(got) == [(0, 100000000000), (1, 50)], got
     both(db, "SELECT g, SUM(v) FROM gbig WHERE g = 1 GROUP BY g")
     for mode in ("on", "off"):
         db.execute("SET columnar_scans = " + mode)
@@ -415,7 +416,7 @@ def fixed(dsadb):
     db.execute("INSERT INTO big SELECT 2000000000 FROM generate_series(1, 100)")
     got = both(db, "SELECT SUM(v) FROM big")
     CHECKS[0] += 1
-    assert got[0] == "error" and "overflow" in got[1], got
+    assert got == [(200000000000,)], got
     db.execute("SET columnar_scans = on")
     CHECKS[0] += 1
     assert db.execute("SHOW columnar_scans") == [("on",)]

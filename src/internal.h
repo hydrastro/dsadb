@@ -227,7 +227,10 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
  * number's, or PostgreSQL's longest interval (68 bytes). A result vector
  * of PostgreSQL's interval keeps this much a row; of a number, DB_NUMBER_BUFFER. */
 #define DB_VALUE_TEXT 72
-#define DB_VECTOR_TEXT(type) ((type) == DB_INTERVAL ? DB_VALUE_TEXT : DB_NUMBER_BUFFER)
+/* A batch vector's text slot: a BIGINT's 20 digits and sign need 21. */
+#define DB_BIGINT_TEXT 24
+#define DB_VECTOR_TEXT(type) ((type) == DB_INTERVAL ? DB_VALUE_TEXT : (type) == DB_BIGINT ? DB_BIGINT_TEXT : \
+                              DB_NUMBER_BUFFER)
 
 /* Little-endian base-100 coefficient with separate sign and decimal scale. */
 typedef struct db_number {
@@ -3662,6 +3665,11 @@ db_status_t db_ordered_finish(db_stmt_t *s, db_value_t *state);
 void db_ordered_close(db_stmt_t *s, db_aggregate_t *agg);
 void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_value_t *value);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
+/* An INTEGER's, or a whole BIGINT's that fits a long, value (value.c). */
+int db_value_long(const db_value_t *v, long *out);
+/* v added to a count or a sum of INTEGERs: an INTEGER in range, else the
+ * BIGINT they are (select.c). */
+db_status_t db_count_add(db_t *db, db_value_t *state, long v);
 db_status_t db_visible_start(db_stmt_t *s);
 db_status_t db_visible_join(db_stmt_t *s, db_join_t *join);
 int db_using_lookup(db_stmt_t *s, db_expr_t *expr, db_status_t *status);

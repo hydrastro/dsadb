@@ -1130,14 +1130,16 @@ static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char 
 
 /* ---- aggregates ---------------------------------------------------------- */
 
-/* A SUM of INTEGERs in INTEGER range, as the row path keeps it: past
- * the range, the row path's error. */
+/* A SUM of INTEGERs, as the row path keeps it: an INTEGER in its range,
+ * past it the BIGINT the sum is (db_count_add). */
 static db_status_t sum_column(db_stmt_t *s, db_value_t *state, const mirror_column_t *c, const unsigned char *mask,
                               size_t n)
 {
     size_t i;
     long w;
     int any;
+    db_value_t wide;
+    db_status_t status;
     unsigned long bound;
     any = 0;
     w = 0;
@@ -1149,16 +1151,24 @@ static db_status_t sum_column(db_stmt_t *s, db_value_t *state, const mirror_colu
         w = db_simd_sum(c->values, c->valid, mask, n, &any);
         n = 0;
     }
+    db_value_clear(&wide);
     for (i = 0; i < n; i++) {
         long v;
         if (!(mask[i] & c->valid[i])) continue;
         v = c->values[i];
-        if ((v > 0 && w > DB_INTEGER_MAX - v) || (v < 0 && w < DB_INTEGER_MIN - v))
-            return db_fail(s->db, DB_RANGE, 0, "integer aggregate overflow");
+        if ((v > 0 && w > DB_INTEGER_MAX - v) || (v < 0 && w < DB_INTEGER_MIN - v)) {
+            status = db_count_add(s->db, &wide, w);
+            if (status != DB_OK) return status;
+            w = 0;
+        }
         w += v;
         any = 1;
     }
-    if (any) {
+    if (any && wide.type != DB_NULL) {
+        status = db_count_add(s->db, &wide, w);
+        if (status != DB_OK) return status;
+        *state = wide;
+    } else if (any) {
         db_value_clear(state);
         state->type = DB_INTEGER;
         state->u.basic.integer = w;

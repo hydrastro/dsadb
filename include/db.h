@@ -44,8 +44,9 @@ typedef struct db_text {
 
 /* A column vector. NULL entries have valid[i] == 0. INTEGER and BOOLEAN
  * use integers. TEXT, BINARY, BIGINT, DECIMAL, DOUBLE and temporal types
- * use texts; a BINARY view holds the octets themselves (size bytes, which
- * may include NUL bytes). WITH TIME ZONE views are the local time in the
+ * use texts; a BIGINT (as COUNT and SUM of INTEGERs are) also uses
+ * integers where a long holds 64 bits. A BINARY view holds the octets
+ * themselves (size bytes, which may include NUL bytes). WITH TIME ZONE views are the local time in the
  * value's own zone followed by its displacement, +HH:MM or -HH:MM.
  * Temporal views are NUL-terminated ISO dates and/or local times. Wide numeric views
  * are exact, NUL-terminated base-ten strings with the reported scale. DOUBLE
@@ -53,7 +54,7 @@ typedef struct db_text {
  * same IEEE 754 binary64 value. Interval views are [-]Y-M for year-month and
  * [-][D ]HH:MM:SS[.ffffff] for day-time intervals. A collection's view is
  * an encoding read with db_collection_next. A JSONB view is the document
- * in its binary form, which db_jsonb_view_text writes as JSON text. The
+ * in its binary form, which db_jsonb_view_text writes as JSON text. An
  * unused pointer is NULL.
  * A statement set to db_raw_doubles reads DOUBLE columns as reals, the
  * binary64 values themselves, with texts NULL; otherwise reals is NULL. */

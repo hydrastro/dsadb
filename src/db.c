@@ -7353,6 +7353,10 @@ static db_status_t batch_create(db_stmt_t *stmt)
                 for (j=0; j<capacity; j++) texts[j].data = bytes+j*DB_VECTOR_TEXT(vector->type);
                 vector->texts = texts;
             }
+            /* A BIGINT is also a long where a long holds 64 bits. */
+            if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers)
+                vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
+            if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers) return db_alloc_error(stmt->db);
         } else if (db_is_string(vector->type)) {
             if (vector->texts == NULL)
                 vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
@@ -7405,6 +7409,9 @@ static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
                 for (j = 0; j < capacity; j++) texts[j].data = bytes + j * DB_VECTOR_TEXT(vector->type);
                 vector->texts = texts;
             }
+            if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers)
+                vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
+            if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers) return db_alloc_error(stmt->db);
         } else if (db_is_string(vector->type)) {
             if (!vector->texts) vector->texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(db_text_t));
             if (!vector->texts) return db_alloc_error(stmt->db);

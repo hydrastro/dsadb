@@ -78,11 +78,14 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
     if (kind == AGG_COUNT_IF) {
         if (!accepts(result,DB_BOOLEAN))
             return db_fail(db,DB_TYPE,offset,"COUNT_IF requires BOOLEAN");
-        result = DB_INTEGER;
+        result = DB_BIGINT;
     }
     if (kind == AGG_AVG) result = result == DB_DOUBLE ? DB_DOUBLE : DB_DECIMAL;
+    /* COUNT, and SUM of INTEGERs, are BIGINT, as PostgreSQL's count and
+     * sum of int4. Their states fold as INTEGERs while in range and become
+     * BIGINT past it (db_count_add); an INTEGER state reads as BIGINT. */
     if (kind == AGG_COUNT || (kind == AGG_SUM && !db_is_wide(result) && result != DB_DOUBLE))
-        result = DB_INTEGER;
+        result = DB_BIGINT;
     *out = result;
     return DB_OK;
 }
@@ -550,6 +553,8 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             if (status != DB_OK) return status;
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
+            /* pg_typeof names its argument's declared type, a NULL's too. */
+            if (ins->op == OP_PG_TYPEOF) ins->value.u.basic.integer = stmt->stack[top].u.basic.integer;
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK || ins->op == OP_ROW_START) result = ins->value.type;
         else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
         else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
@@ -755,6 +760,23 @@ size_t db_text_key_size(const db_value_t *cell)
 }
 
 /* A BIGINT or an INTEGER as a long, when it fits: 0 otherwise. */
+/* A whole BIGINT (or an INTEGER) as a long, over all of a long's range. */
+int db_value_long(const db_value_t *v, long *out)
+{
+    unsigned long n, limit;
+    int i;
+    if (v->type == DB_INTEGER) { *out = v->u.basic.integer; return 1; }
+    if (v->type != DB_BIGINT || v->u.num.scale) return 0;
+    for (i = DB_PRECISION / 2 - 1; i >= 0 && !v->u.num.pair[i]; i--) {}
+    limit = v->u.num.negative ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+    for (n = 0; i >= 0; i--) {
+        if (n > (limit - v->u.num.pair[i]) / 100) return 0;
+        n = n * 100 + v->u.num.pair[i];
+    }
+    *out = !v->u.num.negative ? (long)n : n ? -(long)(n - 1) - 1 : 0;
+    return 1;
+}
+
 static int exact_long(const db_value_t *v, long *out)
 {
     unsigned long n;
@@ -1054,8 +1076,15 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
 
 static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *row)
 {
-    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP ||
-        ins->op == OP_WINDOW || ins->op == OP_SLOT || ins->op == OP_OUTPUT) return row[ins->index];
+    if (ins->op == OP_COLUMN || ins->op == OP_SET_FIELD || ins->op == OP_GROUP || ins->op == OP_SLOT ||
+        ins->op == OP_OUTPUT) return row[ins->index];
+    if (ins->op == OP_WINDOW) {
+        /* A window's count or sum folded as an INTEGER is its BIGINT. */
+        db_value_t v;
+        v = row[ins->index];
+        if (v.type == DB_INTEGER && ins->result_type == DB_BIGINT) db_widen(&v, DB_BIGINT);
+        return v;
+    }
     if (ins->op == OP_ROW_ID) {
         unsigned long id;
         id = ins->index ? ((db_join_t *)ds_vec_at(&stmt->joins, ins->index-1))->current_id :
@@ -1085,7 +1114,13 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
         return now;
     }
     if (ins->op == OP_ROW_START) return db_temporal_part(DB_TIMESTAMP, stmt->db->version_time);
-    if (ins->op == OP_AGG) return stmt->aggregate_values[ins->index];
+    if (ins->op == OP_AGG) {
+        /* A count or sum folded as an INTEGER is the BIGINT it declares. */
+        db_value_t v;
+        v = stmt->aggregate_values[ins->index];
+        if (v.type == DB_INTEGER && ins->result_type == DB_BIGINT) db_widen(&v, DB_BIGINT);
+        return v;
+    }
     if (ins->op == OP_PARAM)
         return ((db_parameter_t *)DB_VDATA(&stmt->parameters))[ins->index].value;
     if (ins->op == OP_OUTER)
