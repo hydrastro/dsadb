@@ -423,6 +423,26 @@ def statements(db, rng, people, cities, knows, lives):
         for b in out[p]:
             expected.extend([(name[p], name[b], cities[c]) for c in where[b]] or [(name[p], name[b], None)])
     check(q, want(expected), 'optional after optional')
+    # Several paths in one OPTIONAL MATCH: all of them, or a row of nulls.
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:lives]->(c) RETURN a.name, b.name, c.name")
+    expected = []
+    for p in people:
+        found = [(name[p], name[b], cities[c]) for b in out[p] for c in where[b]]
+        expected.extend(found or [(name[p], None, None)])
+    check(q, want(expected), 'several optional paths')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (a)-[:lives]->(c) WHERE c.name <> '%s' "
+             "RETURN a.name, b.name, c.name" % city)
+    expected = []
+    for p in people:
+        found = [(name[p], name[b], cities[c]) for b in out[p] for c in where[p] if cities[c] != city]
+        expected.extend(found or [(name[p], None, None)])
+    check(q, want(expected), 'several optional paths with WHERE')
+    q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:knows]->(d), (d)-[:lives]->(c) "
+             "RETURN a.name, count(c) AS n GROUP BY a.name")
+    count = collections.Counter()
+    for p in people:
+        count[name[p]] += sum(len(where[d]) for b in out[p] for d in out[b])
+    check(q, want([(n, k) for n, k in count.items()]), 'three optional paths, counted')
     q = rows("MATCH (a:person) OPTIONAL MATCH (a)-[:lives]->(c) MATCH (a)-[:knows]->(b) RETURN a.name, c.name, b.name")
     check(q, want([(name[p], cities[c] if c is not None else None, name[b]) for p in people
                    for c in (where[p] or [None]) for b in out[p]]), 'MATCH after OPTIONAL MATCH')
@@ -504,8 +524,8 @@ def basics():
               'dollar parameter')
         failure(db, "MATCH (a:person) RETURN a MATCH (b) RETURN b", "unexpected text", 'two statements')
         failure(db, "OPTIONAL MATCH (a:person) RETURN a", "follows a MATCH", 'optional first')
-        failure(db, "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), (b)-[:lives]->(c) RETURN a",
-                "one path per OPTIONAL MATCH", 'two optional paths')
+        failure(db, "MATCH (a:person) OPTIONAL MATCH (a)-[:knows]->(b), RETURN a",
+                "expected", 'an optional path missing')
         failure(db, "MATCH (a:person) NEXT MATCH (b:city) RETURN b", "NEXT follows a RETURN", 'next without RETURN')
         failure(db, "MATCH (a:person) RETURN a NEXT SET a.age = 1 NEXT RETURN a", "no NEXT after",
                 'NEXT after a change')

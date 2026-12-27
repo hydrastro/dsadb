@@ -825,8 +825,9 @@ def returned(dsadb, checks):
               "a failing change")
     for sql, state in (("MATCH (p:person {id: 1}) SET p.age = 1 RETURN p.age NEXT MATCH (q) RETURN q", "42601"),
                        ("INSERT (a:person {id: 8}) RETURN *", "42601"),
-                       ("MATCH (a:person {id: 1}), (b:person {id: 2}) INSERT (a)-[e:knows {id: 12}]->(b) "
+                       ("MATCH (a:person {id: 1}), (b:person {id: 2}) INSERT (a)-[e:knows]->(b) "
                         "RETURN e", "0A000"),
+                       ("MATCH (a:person {id: 1}) INSERT (n:person {name: 'x'}) RETURN n.name", "0A000"),
                        ("MATCH (p:person {id: 1}) SET p.age = 1 SET p.name = p.age RETURN p", "0A000"),
                        ("MATCH (p:person {id: 1}) DELETE p RETURN p.name", "G1001"),
                        ("MATCH (p:person {id: 1}) SET p.id = 5 RETURN p", "0A000")):
@@ -852,6 +853,17 @@ def returned(dsadb, checks):
     checks.eq(db.execute("MATCH (p:person {id: 2}), (c:person {id: 3}) INSERT (p)-[:knows {id: 13, since: ?}]->(c) "
                          "RETURN p.name, c.name", (2024,)), [("bob", "cy!")], "INSERT after a MATCH")
     checks.eq(db.execute("SELECT id, a, b, since FROM knows ORDER BY id"), [(13, 2, 3, 2024)], "the edge made")
+    # The new elements of a MATCH's INSERT, read by the keys their maps give.
+    checks.eq(db.execute("MATCH (p:person {id: 3}) INSERT (p)-[e:knows {id: 14, since: 1990 + p.id}]->"
+                         "(n:person {id: p.id + 20, name: 'new'}) RETURN p.name, e, e.since, n, n.name, n.age"),
+              [("cy!", 14, 1993, 23, "new", None)], "the new elements in a RETURN after a MATCH")
+    checks.eq(db.execute("MATCH (p:person) WHERE p.id > 2 AND p.id < 20 INSERT (p)-[:knows {id: p.id + 100}]->"
+                         "(n:person {id: p.id + 50, name: p.name || ?}) RETURN p.id, n, n.name ORDER BY p.id", ("+",)),
+              [(3, 53, "cy!+"), (7, 57, "dee!+")], "one new element for each binding")
+    checks.eq(db.execute("SELECT id, name FROM person WHERE id > 20 ORDER BY id"),
+              [(23, "new"), (53, "cy!+"), (57, "dee!+")], "made")
+    db.execute("DELETE FROM knows WHERE id <> 13")
+    db.execute("DELETE FROM person WHERE id > 20")
     checks.eq(db.execute("MATCH (p:person {id: 2}) DETACH DELETE p RETURN p, p.name"), [(2, "bob")],
               "DETACH DELETE then RETURN")
     checks.eq(db.execute("SELECT count(*) FROM knows"), [(0,)], "its edges went")

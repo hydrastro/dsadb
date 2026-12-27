@@ -6416,7 +6416,8 @@ db_status_t db_compile(db_stmt_t *s)
         return DB_OK;
     }
     if (s->kind == ST_CUBE) {
-        s->plan = (s->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
+        s->plan = (s->cube_flags & 8) ? ((s->cube_flags & 1) ? "CREATE GRAPH TYPE" : "DROP GRAPH TYPE") :
+                  (s->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
         return DB_OK;
     }
     if (s->kind == ST_MATVIEW || s->kind == ST_COMMENT || s->kind == ST_COLLATION || s->kind == ST_POLICY ||

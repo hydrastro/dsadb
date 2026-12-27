@@ -103,6 +103,10 @@ typedef struct path {
     int optional;                 /* OPTIONAL MATCH: left joined, its WHERE in the join's ON. */
     int imported;                 /* After NEXT: an element returned before, matched alone by its key. */
     size_t where_at, where_end;
+    /* The first path of its OPTIONAL MATCH (its own index otherwise): an
+     * OPTIONAL MATCH of several paths joins them in a derived table named
+     * as its first, left joined as one, so its rows are all or none. */
+    size_t group;
 } path_t;
 
 typedef struct range {
@@ -169,6 +173,12 @@ typedef struct fresh {
     int again;                    /* A new vertex named before in the INSERT. */
     size_t name_at[GQL_PAIRS], value_at[GQL_PAIRS], value_end[GQL_PAIRS], pairs;
     int column[GQL_PAIRS];        /* Values that read variables: their "gql xN", or -1. */
+    /* No key in its map, and its key column's sequence makes them: the key
+     * drawn from it once (draw: the NEXTVAL), so edges and a RETURN can
+     * name the element: after a MATCH a column of the binding
+     * (drawn_column), else a variable of the block, gql_kN. */
+    int drawn, drawn_column;
+    char draw[300];
 } fresh_t;
 
 /* A data-changing clause: INSERT, SET, REMOVE or DELETE, with its part
@@ -232,8 +242,10 @@ typedef struct gql {
      * element from its INSERT's delta table "gql dN", N its delta_of. */
     int bound_mode, bound_snapshot;
     unsigned char bound_read[GQL_ELEMENTS], bound_key[GQL_ELEMENTS];
+    unsigned char fresh_read[GQL_FRESH]; /* New elements a RETURN after a MATCH reads ("gql fN"). */
     size_t ndelta;
     int delta_of[GQL_FRESH];
+    size_t inside;                /* 1 + the group whose paths' own names are read (its join), else 0. */
 } gql_t;
 
 /* ---- tokens ---------------------------------------------------------- */
@@ -508,12 +520,20 @@ static int column_here(gql_t *g, size_t c)
     return 0;
 }
 
+/* The name path p's columns are read through: its OPTIONAL MATCH's
+ * derived table, but in the join of that table's own paths. */
+static unsigned long path_alias(const gql_t *g, size_t p)
+{
+    if (g->inside && g->paths[p].group == g->inside - 1) return (unsigned long)p;
+    return (unsigned long)g->paths[p].group;
+}
+
 static void column_name(gql_t *g, out_t *o, size_t c)
 {
     char text[48];
     if (g->bound_mode == 1) sprintf(text, "gql_c%lu", (unsigned long)c);
     else if (g->bound_mode == 2) sprintf(text, "\"gql binding\".gql_c%lu", (unsigned long)c);
-    else sprintf(text, "gql_p%lu.gql_c%lu", (unsigned long)g->columns[c].path, (unsigned long)c);
+    else sprintf(text, "gql_p%lu.gql_c%lu", path_alias(g, g->columns[c].path), (unsigned long)c);
     put(o, text);
 }
 
@@ -542,6 +562,7 @@ static int quantified_path(const gql_t *g, const path_t *p);
 static db_status_t put_changed(gql_t *g, out_t *o, const char *var, const char *prop, size_t c, int *done);
 static int fresh_named(const gql_t *g, const char *var);
 static int first_fresh(const gql_t *g, const char *var);
+static db_status_t put_fresh_read(gql_t *g, out_t *o, const char *var, const char *prop);
 static const db_graph_vertex_def_t *vertex_def(const gql_t *g, const char *label);
 static const db_graph_edge_def_t *edge_def(const gql_t *g, const char *label);
 
@@ -590,10 +611,15 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
         }
         if (g->bound_mode == 2 && (g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) &&
             name_of(g, t, var, NULL) && !find_var(g, var) && fresh_named(g, var) &&
-            !(t > from && is_punct(g, t - 1, ".")) && !(t + 1 < to && is_punct(g, t + 1, "(")))
-            return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[t].at,
-                                 "a RETURN after a MATCH's changes reads the MATCH's variables, not what the "
-                                 "INSERT makes");
+            !(t > from && is_punct(g, t - 1, ".")) && !(t + 1 < to && is_punct(g, t + 1, "("))) {
+            /* A new element of the MATCH's INSERT: by the key its map gives. */
+            int dotted;
+            dotted = t + 2 < to && is_punct(g, t + 1, ".") && name_of(g, t + 2, prop, NULL);
+            status = put_fresh_read(g, o, var, dotted ? prop : NULL);
+            if (status != DB_OK) return status;
+            if (dotted) t += 2;
+            continue;
+        }
         if (g->toks[t].kind == T_IDENT && t + 3 < to && is_punct(g, t + 1, "(") && is_punct(g, t + 3, ")") &&
             name_of(g, t + 2, var, NULL) && find_path_var(g, var) &&
             (is_kw(g, t, "path_length") || is_kw(g, t, "length") || is_kw(g, t, "nodes") ||
@@ -606,7 +632,7 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
             pv = find_path_var(g, var);
             if ((is_kw(g, t, "path_length") || is_kw(g, t, "length")) && quantified_path(g, pv)) {
                 i = (size_t)(pv - g->paths);
-                sprintf(text, "gql_p%lu.gql_pl%lu", (unsigned long)i, (unsigned long)i);
+                sprintf(text, "gql_p%lu.gql_pl%lu", path_alias(g, i), (unsigned long)i);
                 put(o, text);
             } else if (is_kw(g, t, "path_length") || is_kw(g, t, "length")) {
                 for (i = pv->first, edges = 0; i < pv->first + pv->count; i++) edges += g->elems[i].edge != 0;
@@ -768,6 +794,7 @@ static db_status_t path(gql_t *g, size_t *t)
     p = &g->paths[g->npath];
     memset(p, 0, sizeof(*p));
     p->first = g->nelem;
+    p->group = g->npath;
     /* p = ...: a path variable, the path's elements' keys in order. */
     if ((g->toks[*t].kind == T_IDENT || g->toks[*t].kind == T_QIDENT) && is_punct(g, *t + 1, "=")) {
         if (!name_of(g, *t, p->var, NULL)) return fail(g, *t, "name too long");
@@ -879,7 +906,7 @@ static db_status_t put_path_value(gql_t *g, out_t *o, const path_t *p, int which
     db_status_t status;
     if (quantified_path(g, p)) {
         i = (size_t)(p - g->paths);
-        sprintf(key, "gql_p%lu.gql_p%c%lu", (unsigned long)i, path_suffixes[which], (unsigned long)i);
+        sprintf(key, "gql_p%lu.gql_p%c%lu", path_alias(g, i), path_suffixes[which], (unsigned long)i);
         put(o, key);
         return DB_OK;
     }
@@ -1346,7 +1373,7 @@ static void put_label_of(gql_t *g, out_t *o, size_t p, size_t i)
         put_literal(o, g->elems[i].label);
         return;
     }
-    sprintf(text, "gql_p%lu.gql_t%lu", (unsigned long)p, (unsigned long)i);
+    sprintf(text, "gql_p%lu.gql_t%lu", path_alias(g, p), (unsigned long)i);
     put(o, text);
 }
 
@@ -1464,24 +1491,29 @@ static db_status_t conditions(gql_t *g, out_t *cond, out_t *on)
  * arms (put_path). */
 static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t nextra)
 {
-    size_t i;
+    size_t i, last, m;
     db_status_t status;
-    out_t from, cond, on[GQL_PATHS];
+    out_t from, inner, cond, on[GQL_PATHS];
     memset(&cond, 0, sizeof(cond));
     cond.db = g->db;
     memset(on, 0, sizeof(on));
     for (i = 0; i < GQL_PATHS; i++) on[i].db = g->db;
     /* Read before FROM is written so its columns exist. */
     status = conditions(g, &cond, on);
-    /* Each path after the first joins on the variables it shares. */
+    /* Each path after the first joins on the variables it shares: in its
+     * OPTIONAL MATCH's derived table (inner) those it shares with that
+     * MATCH's paths before it, in the ON of the table (from) the others. */
     memset(&from, 0, sizeof(from));
     from.db = g->db;
+    memset(&inner, 0, sizeof(inner));
+    inner.db = g->db;
     for (i = 1; status == DB_OK && i < g->npath; i++) {
-        size_t a, b, joined;
-        for (a = g->paths[i].first, joined = 0; a < g->paths[i].first + g->paths[i].count; a++) {
+        size_t a, b, joined, joined_in;
+        for (a = g->paths[i].first, joined = joined_in = 0; a < g->paths[i].first + g->paths[i].count; a++) {
             for (b = 0; b < g->paths[i].first; b++) {
                 char key[64];
                 size_t left, right;
+                out_t *to;
                 if (strcmp(g->elems[a].var, g->elems[b].var)) continue;
                 if (g->elems[a].edge != g->elems[b].edge) {
                     status = db_fail_state(g->db, "42601", DB_SYNTAX, 0, "a variable is a vertex or an edge");
@@ -1497,18 +1529,42 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
                 {
                     char text[64];
                     size_t pb;
-                    put(&from, joined++ ? " AND " : "");
-                    sprintf(text, "gql_p%lu.gql_c%lu = gql_p%lu.gql_c%lu", (unsigned long)g->columns[left].path,
-                            (unsigned long)left, (unsigned long)i, (unsigned long)right);
-                    put(&from, text);
+                    to = &from;
+                    if (g->paths[i].group != i && g->paths[g->columns[left].path].group == g->paths[i].group) {
+                        to = &inner;
+                        g->inside = g->paths[i].group + 1;
+                        put(to, joined_in++ ? " AND " : "");
+                    } else put(to, joined++ ? " AND " : "");
+                    sprintf(text, "gql_p%lu.gql_c%lu = gql_p%lu.gql_c%lu", path_alias(g, g->columns[left].path),
+                            (unsigned long)left, path_alias(g, i), (unsigned long)right);
+                    put(to, text);
                     /* The same element: the same label too. */
                     pb = g->elems[b].path;
                     if (!one_arm(g, pb) || !one_arm(g, i)) {
-                        put(&from, " AND ");
-                        put_label_of(g, &from, pb, b);
-                        put(&from, " = ");
-                        put_label_of(g, &from, i, a);
-                    } else if (strcmp(g->elems[a].label, g->elems[b].label)) put(&from, " AND FALSE");
+                        put(to, " AND ");
+                        put_label_of(g, to, pb, b);
+                        put(to, " = ");
+                        put_label_of(g, to, i, a);
+                    } else if (strcmp(g->elems[a].label, g->elems[b].label)) put(to, " AND FALSE");
+                    g->inside = 0;
+                }
+                /* Joined outside, the variable joins this OPTIONAL MATCH's
+                 * earlier paths that have it inside too, so the derived
+                 * table holds no product of them. */
+                if (to == &from && g->paths[i].group != i) {
+                    size_t b2, c1, c2;
+                    char text[64];
+                    for (b2 = g->paths[g->paths[i].group].first; b2 < g->paths[i].first; b2++)
+                        if (!strcmp(g->elems[b2].var, g->elems[a].var)) break;
+                    if (b2 < g->paths[i].first) {
+                        status = path_key(g, b2, g->elems[b2].path, &c1);
+                        if (status == DB_OK) status = path_key(g, a, i, &c2);
+                        if (status != DB_OK) break;
+                        sprintf(text, "%sgql_p%lu.gql_c%lu = gql_p%lu.gql_c%lu", joined_in++ ? " AND " : "",
+                                (unsigned long)g->elems[b2].path, (unsigned long)c1, (unsigned long)i,
+                                (unsigned long)c2);
+                        put(&inner, text);
+                    }
                 }
                 break;
             }
@@ -1516,6 +1572,8 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
         }
         if (!joined) put(&from, "TRUE");
         put(&from, "\001");
+        if (!joined_in) put(&inner, "TRUE");
+        put(&inner, "\001");
     }
     /* Columns read by the clauses after WHERE exist before FROM is written. */
     {
@@ -1553,7 +1611,7 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
         g->columns[c].path = i;
     }
     if (status == DB_OK) {
-        const char *at;
+        const char *at, *in_at;
         put(o, " FROM ");
         if (g->input) {
             size_t k;
@@ -1563,31 +1621,58 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
             for (k = 0; k < g->ninput_param; k++) note_param(o, g->input_params[k]);
         }
         at = from.text;
-        for (i = 0; i < g->npath && status == DB_OK; i++) {
+        in_at = inner.text;
+        for (i = 0; i < g->npath && status == DB_OK; i = last) {
+            char text[64];
+            /* An OPTIONAL MATCH of several paths: one derived table of
+             * their join, named as its first path, left joined as one. */
+            for (last = i + 1; last < g->npath && g->paths[last].group == i; last++) {}
             if (i || g->input) put(o, g->paths[i].optional ? " LEFT JOIN " : " JOIN ");
-            status = put_path(g, o, i);
+            if (last == i + 1) {
+                status = put_path(g, o, i);
+                if (i) in_at = strchr(in_at, '\001') + 1;
+            } else {
+                put(o, "(SELECT ");
+                for (m = i; m < last; m++) {
+                    sprintf(text, "%sgql_p%lu.*", m > i ? ", " : "", (unsigned long)m);
+                    put(o, text);
+                }
+                put(o, " FROM ");
+                for (m = i; m < last && status == DB_OK; m++) {
+                    if (m > i) put(o, " JOIN ");
+                    status = put_path(g, o, m);
+                    if (m > i) {
+                        const char *end;
+                        put(o, " ON ");
+                        end = strchr(in_at, '\001');
+                        put_n(o, in_at, (size_t)(end - in_at));
+                    }
+                    if (m) in_at = strchr(in_at, '\001') + 1;
+                }
+                sprintf(text, ") AS gql_p%lu", (unsigned long)i);
+                put(o, text);
+            }
             if (status != DB_OK) break;
-            if (i || g->input) {
+            for (m = i; m < last && (i || g->input); m++) {
                 size_t a, c;
-                put(o, " ON ");
-                if (i) {
+                put(o, m > i ? " AND " : " ON ");
+                if (m) {
                     const char *end;
                     end = strchr(at, '\001');
                     put_n(o, at, (size_t)(end - at));
                     at = end + 1;
                 } else put(o, "TRUE");
                 /* The elements the part before NEXT returned, by key. */
-                for (a = g->paths[i].first; a < g->paths[i].first + g->paths[i].count; a++) {
+                for (a = g->paths[m].first; a < g->paths[m].first + g->paths[m].count; a++) {
                     const import_t *im;
-                    char text[64];
                     im = find_import(g, g->elems[a].var);
-                    if (!im || !im->element || path_key(g, a, i, &c) != DB_OK) continue;
+                    if (!im || !im->element || path_key(g, a, m, &c) != DB_OK) continue;
                     put(o, " AND gql_n.");
                     put_quoted(o, im->name);
-                    sprintf(text, " = gql_p%lu.gql_c%lu", (unsigned long)i, (unsigned long)c);
+                    sprintf(text, " = gql_p%lu.gql_c%lu", path_alias(g, m), (unsigned long)c);
                     put(o, text);
                 }
-                if (on[i].size) put_out(o, &on[i], 0, on[i].size);
+                if (on[m].size) put_out(o, &on[m], 0, on[m].size);
             }
         }
         if (cond.size && status == DB_OK) {
@@ -1596,6 +1681,7 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
         }
     }
     db_free(g->db, from.text);
+    db_free(g->db, inner.text);
     db_free(g->db, cond.text);
     for (i = 0; i < GQL_PATHS; i++) db_free(g->db, on[i].text);
     return status;
@@ -1835,6 +1921,92 @@ static void put_computed(out_t *o, int column)
     put(o, text);
 }
 
+/* A drawn key: after a MATCH the binding's column (row.), else gql_kN. */
+static void put_drawn(gql_t *g, out_t *o, const fresh_t *f, const char *row)
+{
+    char text[32];
+    if (row) {
+        put(o, row);
+        put(o, ".");
+        put_computed(o, f->drawn_column);
+        return;
+    }
+    sprintf(text, "gql_k%lu", (unsigned long)(f - g->fresh));
+    put(o, text);
+}
+
+/* name in regclass text: "schema"."name", quotes doubled. */
+static void put_class_text(char *out, size_t room, const char *key)
+{
+    size_t i, n, schema;
+    schema = db_schema_length(key);
+    n = 0;
+    for (i = 0; key[i] && n + 6 < room; i++) {
+        if (i == 0 || (schema && i == schema + 1)) out[n++] = '"';
+        if (schema && i == schema) {
+            out[n++] = '"';
+            out[n++] = '.';
+            continue;
+        }
+        if (key[i] == '"') out[n++] = '"';
+        if (key[i] == '\'') out[n++] = '\'';
+        out[n++] = key[i];
+    }
+    out[n++] = '"';
+    out[n] = '\0';
+}
+
+/* Whether new element f's key is drawn: its map gives none, and its key
+ * column takes values from a sequence (an identity BY DEFAULT, or a
+ * sequence default). */
+static void draw_key(gql_t *g, fresh_t *f)
+{
+    const char *table, *key;
+    db_table_t **found;
+    const db_column_t *c;
+    char name[200], text[64];
+    size_t i, k;
+    f->drawn = 0;
+    if (f->bound || f->again) return;
+    if (f->edge) {
+        const db_graph_edge_def_t *d;
+        d = edge_def(g, f->label);
+        if (!d) return;
+        table = d->table;
+        key = d->id;
+    } else {
+        const db_graph_vertex_def_t *d;
+        d = vertex_def(g, f->label);
+        if (!d) return;
+        table = d->table;
+        key = d->id;
+    }
+    for (k = 0; k < f->pairs; k++) {
+        char column[64];
+        if (!name_of(g, f->name_at[k], text, NULL)) continue;
+        if (db_graph_property_column(g->db, g->graph_name, f->edge, f->label, text, key, column) != DB_OK) {
+            db_clear_error(g->db);
+            continue;
+        }
+        if (!strcmp(column, key)) return;
+    }
+    found = (db_table_t **)ds_rh_map_get(&g->db->catalog, &table);
+    if (!found) return;
+    for (i = 0; i < ds_vec_size(&(*found)->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, key)) break;
+    if (i == ds_vec_size(&(*found)->columns)) return;
+    c = (const db_column_t *)ds_vec_at(&(*found)->columns, i);
+    name[0] = '\0';
+    if ((*found)->identity && (*found)->identity_column == i && !(*found)->identity_always)
+        db_identity_sequence_name(g->db, *found, name, sizeof(name));
+    else if (c->clock_default == 2 && c->sequence && strlen(c->sequence) < sizeof(name)) strcpy(name, c->sequence);
+    if (!name[0]) return;
+    strcpy(f->draw, "NEXTVAL('");
+    put_class_text(f->draw + 9, sizeof(f->draw) - 12, name);
+    strcat(f->draw, "')");
+    f->drawn = 1;
+}
+
 /* `IN (SELECT key FROM "gql binding")`, or through the vertex's own
  * table when the edge refers to another of its columns. */
 static void put_bound_keys(out_t *o, size_t index, const char *table, const char *key, const char *referenced)
@@ -1926,6 +2098,10 @@ static db_status_t fresh_column_value(gql_t *g, out_t *o, fresh_t *v, const char
         if (status != DB_OK) return status;
         if (!strcmp(backing, column)) return put_value(g, o, v->value_at[k], v->value_end[k], v->column[k],
                                                        match ? "\"gql m\"" : NULL);
+    }
+    if (v->drawn && d && !strcmp(column, d->id)) {
+        put_drawn(g, o, v, match ? "\"gql m\"" : NULL);
+        return DB_OK;
     }
     return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "an edge to a new vertex needs the vertex's key property");
 }
@@ -2055,6 +2231,69 @@ static db_status_t put_changed(gql_t *g, out_t *o, const char *var, const char *
     put_quoted(o, column);
     put(o, " END");
     *done = 1;
+    return DB_OK;
+}
+
+/* The pair of new element f's property map that gives its key, or -1;
+ * its table and key column in *table and *key. */
+static int fresh_key_pair(gql_t *g, const fresh_t *f, const char **table, const char **key)
+{
+    size_t k;
+    char name[64], column[64];
+    if (f->edge) {
+        const db_graph_edge_def_t *d;
+        d = edge_def(g, f->label);
+        if (!d) return -1;
+        *table = d->table;
+        *key = d->id;
+    } else {
+        const db_graph_vertex_def_t *d;
+        d = vertex_def(g, f->label);
+        if (!d) return -1;
+        *table = d->table;
+        *key = d->id;
+    }
+    for (k = 0; k < f->pairs; k++) {
+        if (!name_of(g, f->name_at[k], name, NULL)) continue;
+        if (db_graph_property_column(g->db, g->graph_name, f->edge, f->label, name, *key, column) != DB_OK) {
+            db_clear_error(g->db);
+            continue;
+        }
+        if (!strcmp(column, *key)) return (int)k;
+    }
+    return -1;
+}
+
+/* After a MATCH's INSERT, a RETURN's new element var (its key) or
+ * var.prop (its row read again by that key, "gql fN"): the key is the
+ * one its property map gives, a value of the binding. */
+static db_status_t put_fresh_read(gql_t *g, out_t *o, const char *var, const char *prop)
+{
+    const char *table, *key;
+    char column[64], text[32];
+    size_t i;
+    int k;
+    db_status_t status;
+    for (i = 0; i < g->nfresh; i++)
+        if (!g->fresh[i].bound && !g->fresh[i].again && !strcmp(g->fresh[i].var, var)) break;
+    if (i == g->nfresh) return db_fail_state(g->db, "42703", DB_NOT_FOUND, 0, "unknown GQL variable");
+    k = fresh_key_pair(g, &g->fresh[i], &table, &key);
+    if (k < 0 && !g->fresh[i].drawn)
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, 0,
+                             "a RETURN after a MATCH reads a new element by its key: give the key in its "
+                             "property map");
+    if (!prop && k < 0) {
+        put_drawn(g, o, &g->fresh[i], "\"gql binding\"");
+        return DB_OK;
+    }
+    if (!prop) return put_value(g, o, g->fresh[i].value_at[k], g->fresh[i].value_end[k], g->fresh[i].column[k],
+                                "\"gql binding\"");
+    status = db_graph_property_column(g->db, g->graph_name, g->fresh[i].edge, g->fresh[i].label, prop, key, column);
+    if (status != DB_OK) return status;
+    g->fresh_read[i] = 1;
+    sprintf(text, "\"gql f%lu\".", (unsigned long)i);
+    put(o, text);
+    put_quoted(o, column);
     return DB_OK;
 }
 
@@ -2194,6 +2433,15 @@ static db_status_t put_binding_list(gql_t *g, out_t *o)
             if (status != DB_OK) return status;
             put(o, ") AS ");
             put_computed(o, f->column[k]);
+        }
+    /* Keys drawn for the new elements, one for each binding. */
+    for (i = 0; i < g->nfresh; i++)
+        if (g->fresh[i].drawn) {
+            g->fresh[i].drawn_column = (int)g->computed++;
+            if (n++) put(o, ", ");
+            put(o, g->fresh[i].draw);
+            put(o, " AS ");
+            put_computed(o, g->fresh[i].drawn_column);
         }
     status = put_relabels(g, o, &n);
     if (status != DB_OK) return status;
@@ -2378,15 +2626,20 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl
             begin_change(g, o, 0);
             put(o, "INSERT INTO ");
             put_quoted(o, table);
-            if (!f->pairs && !f->edge && !match) {
+            if (!f->pairs && !f->edge && !match && !f->drawn) {
                 put(o, " DEFAULT VALUES");
                 end_change(g, o, key);
                 continue;
             }
-            if (!f->pairs && !f->edge)
+            if (!f->pairs && !f->edge && !f->drawn)
                 return db_fail_state(g->db, "42601", DB_SYNTAX, 0, "give the new vertex a property");
             put(o, " (");
-            for (k = n = 0; k < f->pairs; k++) {
+            n = 0;
+            if (f->drawn) {
+                put_quoted(o, key);
+                n++;
+            }
+            for (k = 0; k < f->pairs; k++) {
                 if (!name_of(g, f->name_at[k], prop, NULL)) return fail(g, f->name_at[k], "name too long");
                 status = db_graph_property_column(g->db, g->graph_name, f->edge, f->label, prop, key, column);
                 if (status != DB_OK) return status;
@@ -2402,7 +2655,12 @@ static db_status_t put_inserts(gql_t *g, out_t *o, int match, const clause_t *cl
                 put_quoted(o, d->dst);
             }
             put(o, match ? ") SELECT " : ") VALUES (");
-            for (k = n = 0; k < f->pairs; k++) {
+            n = 0;
+            if (f->drawn) {
+                put_drawn(g, o, f, match ? "\"gql m\"" : NULL);
+                n++;
+            }
+            for (k = 0; k < f->pairs; k++) {
                 if (n++) put(o, ", ");
                 status = put_value(g, o, f->value_at[k], f->value_end[k], f->column[k], match ? "\"gql m\"" : NULL);
                 if (status != DB_OK) return status;
@@ -2677,6 +2935,9 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
         status = fresh_labels(g, match);
         if (status == DB_OK) status = clauses_in_order(g);
         if (status != DB_OK) return status;
+        /* After a MATCH, keys its maps leave out are drawn into the
+         * binding; INSERTs alone read their delta tables. */
+        for (i = 0; match && i < g->nfresh; i++) draw_key(g, &g->fresh[i]);
         return match ? return_after_changes(g, o, t, stop) : return_after_inserts(g, o, t, stop);
     }
     if (is_punct(g, t, ";")) t++;
@@ -2690,6 +2951,7 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
     status = fresh_labels(g, match);
     if (status == DB_OK) status = clauses_in_order(g);
     if (status != DB_OK) return status;
+    for (i = 0; i < g->nfresh; i++) draw_key(g, &g->fresh[i]);
     if (!match) {
         for (i = 0; i < g->nfresh; i++) {
             size_t k;
@@ -2698,6 +2960,21 @@ static db_status_t compile_change(gql_t *g, out_t *o, size_t t, size_t stop, int
                     return fail(g, g->fresh[i].value_at[k], "a value reads a variable no MATCH binds");
         }
         put(o, "BEGIN ATOMIC ");
+        /* Keys drawn once, for the element and the edges that name it. */
+        for (i = 0; i < g->nfresh; i++)
+            if (g->fresh[i].drawn) {
+                put(o, "DECLARE ");
+                put_drawn(g, o, &g->fresh[i], NULL);
+                put(o, " INTEGER; ");
+            }
+        for (i = 0; i < g->nfresh; i++)
+            if (g->fresh[i].drawn) {
+                put(o, "SET ");
+                put_drawn(g, o, &g->fresh[i], NULL);
+                put(o, " = ");
+                put(o, g->fresh[i].draw);
+                put(o, "; ");
+            }
         for (i = 0; i < g->nclause; i++) {
             status = put_inserts(g, o, 0, &g->clauses[i]);
             if (status != DB_OK) return status;
@@ -2812,6 +3089,7 @@ static db_status_t match_import(gql_t *g, const import_t *im, const char *var, s
     p = &g->paths[g->npath];
     memset(p, 0, sizeof(*p));
     p->first = g->nelem;
+    p->group = g->npath;
     p->count = n;
     p->optional = p->imported = 1;
     for (i = 0; i < n; i++) {
@@ -2941,6 +3219,23 @@ static db_status_t put_bound_from(gql_t *g, out_t *o, const range_t *extra, size
         put_quoted(o, key);
         put(o, " = \"gql binding\".");
         put_key_name(o, i);
+    }
+    /* New elements the RETURN reads, as the INSERTs made them. */
+    for (i = 0; status == DB_OK && i < g->nfresh; i++) {
+        const char *table, *key;
+        int k;
+        if (!g->fresh_read[i]) continue;
+        k = fresh_key_pair(g, &g->fresh[i], &table, &key);
+        if (k < 0 && !g->fresh[i].drawn) break;
+        put(o, " LEFT JOIN ");
+        put_quoted(o, table);
+        sprintf(text, " AS \"gql f%lu\" ON \"gql f%lu\".", (unsigned long)i, (unsigned long)i);
+        put(o, text);
+        put_quoted(o, key);
+        put(o, " = ");
+        if (k < 0) put_drawn(g, o, &g->fresh[i], "\"gql binding\"");
+        else status = put_value(g, o, g->fresh[i].value_at[k], g->fresh[i].value_end[k], g->fresh[i].column[k],
+                                "\"gql binding\"");
     }
     return status != DB_OK ? status : o->failed ? db_alloc_error(g->db) : DB_OK;
 }
@@ -3079,8 +3374,11 @@ static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t sto
             }
         }
     }
+    for (i = 0; i < g->nfresh; i++)
+        if (g->fresh[i].drawn) g->fresh[i].drawn_column = (int)g->computed++;
     memset(g->bound_read, 0, sizeof(g->bound_read));
     memset(g->bound_key, 0, sizeof(g->bound_key));
+    memset(g->fresh_read, 0, sizeof(g->fresh_read));
     g->ndelta = 0;
     status = DB_OK;
     for (i = 0; status == DB_OK && i < g->nchange + g->nfresh; i++) {
@@ -3154,6 +3452,13 @@ static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t sto
             }
         }
     }
+    for (i = 0; status == DB_OK && i < g->nfresh; i++)
+        if (g->fresh[i].drawn) {
+            put(&bind, ", ");
+            put(&bind, g->fresh[i].draw);
+            put(&bind, " AS ");
+            put_computed(&bind, g->fresh[i].drawn_column);
+        }
     if (status == DB_OK) {
         size_t one;
         one = 1;
@@ -3308,7 +3613,8 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
             put_quoted(o, var);
             export_name(g, var, NULL, find_import(g, var));
         } else if (j == i + 3 && is_punct(g, i + 1, ".") && name_of(g, i, var, NULL) &&
-                   (find_var(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0))) {
+                   (find_var(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0) ||
+                    (g->bound_mode == 2 && fresh_named(g, var)))) {
             out_t n;
             memset(&n, 0, sizeof(n));
             n.db = g->db;
@@ -3319,7 +3625,8 @@ static db_status_t put_return(gql_t *g, out_t *o, size_t t, size_t stop, size_t 
             export_name(g, n.text, NULL, NULL);
             db_free(g->db, n.text);
         } else if (j == i + 1 && name_of(g, i, var, NULL) &&
-                   (find_var(g, var) || find_let(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0))) {
+                   (find_var(g, var) || find_let(g, var) || (g->bound_mode == 3 && first_fresh(g, var) >= 0) ||
+                    (g->bound_mode == 2 && fresh_named(g, var)))) {
             put(o, " AS ");
             put_quoted(o, var);
             export_name(g, var, find_var(g, var), NULL);
@@ -3422,13 +3729,20 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
             }
         } else if (is_kw(g, t, "optional") && is_kw(g, t + 1, "match")) {
             path_t *p;
+            size_t first;
             t += 2;
-            status = path(g, &t);
-            if (status != DB_OK) return status;
-            p = &g->paths[g->npath - 1];
-            p->optional = 1;
-            if (is_punct(g, t, ",")) return fail(g, t, "one path per OPTIONAL MATCH here");
+            first = g->npath;
+            for (;;) {
+                status = path(g, &t);
+                if (status != DB_OK) return status;
+                p = &g->paths[g->npath - 1];
+                p->optional = 1;
+                p->group = first;
+                if (!is_punct(g, t, ",")) break;
+                t++;
+            }
             if (is_kw(g, t, "where")) {
+                p = &g->paths[first];
                 p->where_at = ++t;
                 t = p->where_end = clause_end(g, t);
                 if (p->where_end == p->where_at) return fail(g, t, "expected a condition");
@@ -3610,6 +3924,9 @@ db_status_t db_gql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     db_status_t status;
     int explain;
     *out = NULL;
+    /* CREATE GRAPH and DROP GRAPH (graph_types.c). */
+    status = db_graph_ddl_rewrite(db, sql, size, out);
+    if (status != DB_OK || *out) return status;
     at = 0;
     explain = starts_with_word(sql, size, &at, "explain");
     if (explain) starts_with_word(sql, size, &at, "analyze");

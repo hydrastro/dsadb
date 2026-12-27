@@ -367,8 +367,14 @@ privileges and policies and ranks exactly.
   left it, all in one query whose changes are its delta tables. Path
   modes (`TRAIL`, `ACYCLIC`, `SIMPLE`) and searches (`ANY k`, `ANY` and
   `ALL SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`) run in both GQL and
-  `GRAPH_TABLE`, each pair of end vertices keeping its paths. A change
-  after `NEXT`, and `SET` of labels or whole property maps, remain.
+  `GRAPH_TABLE`, each pair of end vertices keeping its paths. [Graph
+  types](gql.md#graphs-and-graph-types) (`CREATE GRAPH TYPE`, `LIKE` a
+  graph, `AS COPY OF`) are kept in the catalog and dumped, and `CREATE
+  GRAPH` makes a graph of one, its tables and property graph in one
+  block, which `DROP GRAPH` drops; an `OPTIONAL MATCH` takes several
+  paths, and a RETURN after a MATCH reads the elements its INSERTs make,
+  keys drawn from their sequences when the maps give none. A NEXT after a
+  RETURN that follows changes remains.
 - **Binary documents (D01).** [JSONB](sql-json.md#jsonb) columns keep
   documents in a versioned, canonical binary form (`src/jsonb.c`),
   printed, compared and ordered as PostgreSQL's jsonb, through every

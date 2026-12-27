@@ -3881,6 +3881,14 @@ db_status_t db_mdx_execute(db_stmt_t *s);
 void db_mdx_free(db_stmt_t *s);
 db_status_t db_cube_ddl(db_stmt_t *s);
 db_status_t db_cube_dump(db_t *db, db_dump_writer_t write, void *user);
+/* GQL graph types (graph_types.c): CREATE and DROP GRAPH TYPE run as
+ * ST_CUBE with cube_flags 8, read at prepare by db_graph_type_check;
+ * GQL's CREATE GRAPH and DROP GRAPH become one atomic block of SQL
+ * (*out, or NULL for any other statement). */
+db_status_t db_graph_type_ddl(db_stmt_t *s);
+db_status_t db_graph_type_check(db_stmt_t *s, size_t base);
+db_status_t db_graph_type_dump(db_t *db, db_dump_writer_t write, void *user);
+db_status_t db_graph_ddl_rewrite(db_t *db, const char *sql, size_t size, char **out);
 db_status_t db_cube_rows(db_t *db, struct db_table *view);
 db_status_t db_cube_check(db_stmt_t *s, size_t base);
 /* CREATE [SESSION] MEMBER and SET, DROP MEMBER and SET: a session's own

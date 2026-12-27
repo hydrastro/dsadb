@@ -81,4 +81,36 @@ db_status_t db_graph_spec_get(db_t *db, const char *name, db_graph_spec_t **out)
 db_status_t db_property_graph(db_stmt_t *s);
 db_status_t db_graph_dependency(db_stmt_t *s);
 db_status_t db_graph_dump(db_t *db, db_dump_writer_t write, void *user);
+
+/* GQL graph types (graph_types.c): node and edge types of one label
+ * each, with their properties' SQL types. */
+typedef struct db_graph_type_property {
+    char name[64];
+    char type[96];
+    int not_null;
+} db_graph_type_property_t;
+
+typedef struct db_graph_element_type {
+    int edge;
+    char label[64];
+    char source[64], destination[64]; /* An edge type's ends: their node types' labels. */
+    size_t properties;
+    db_graph_type_property_t property[DB_GRAPH_PROPERTY_LIMIT];
+} db_graph_element_type_t;
+
+typedef struct db_graph_type {
+    size_t count;
+    db_graph_element_type_t element[2 * DB_GRAPH_MAPPINGS];
+} db_graph_type_t;
+
+/* A graph type specification, {element type, ...}; errors at base. */
+db_status_t db_graph_type_parse(db_t *db, const char *text, size_t size, size_t base, db_graph_type_t *out);
+/* A named graph type (42704 when there is none). */
+db_status_t db_graph_type_get(db_t *db, const char *name, db_graph_type_t *out);
+/* The type of a property graph: its labels, properties and their types. */
+db_status_t db_graph_type_of(db_t *db, const char *graph, db_graph_type_t *out);
+/* The canonical text of a type, {...}. */
+void db_graph_type_text(const db_graph_type_t *t, db_sql_text_t *b);
+/* The SQL statements making graph `graph` of type t, each ending "; ". */
+db_status_t db_graph_type_make(db_t *db, const char *graph, const db_graph_type_t *t, db_sql_text_t *b);
 #endif

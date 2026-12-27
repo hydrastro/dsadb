@@ -51,7 +51,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Path searches | `ALL` (the default), `ANY`, `ANY k`, `ANY SHORTEST`, `ALL SHORTEST`, `SHORTEST k`, `SHORTEST k GROUP` or `GROUPS` (`MATCH SHORTEST 2 TRAIL GROUPS p = ...`): what each pair of end vertices keeps |
 | Paths | one or more, separated by commas, joined on the variables they share |
 | Filters | `WHERE` after the patterns, any SQL condition over `v.property` |
-| Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
+| Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [, path ...] [WHERE ...]` (its paths matched together; its rows kept with nulls when they find nothing), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
 | RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
 | Path variables | `p = (a)-[e]->(b)`, quantified edges included (`p = (a)-[e]->{1,3}(b)`, the vertices between steps included): `p` reads as a JSON array of its elements' keys in order; `PATH_LENGTH(p)` (or `LENGTH(p)`) its edges; `NODES(p)`, `EDGES(p)` and `ELEMENTS(p)` those keys |
 | `NEXT` | `RETURN ... NEXT` then another part (`MATCH`, `OPTIONAL MATCH`, `FILTER`, `LET`, then `RETURN` or changes): it reads what the part before returned, an element by its key and label, a value by its name |
@@ -155,10 +155,13 @@ change the tables a graph is defined over. `INSERT pattern, ...` makes
 every vertex and edge its patterns describe: a new vertex with its label
 (or the graph's only one) and properties, a new edge with a direction,
 its label (or the only one joining its ends' labels) and properties,
-between new vertices (whose properties give the key the edge refers to)
-or, after a `MATCH`, vertices the MATCH binds, once per binding; an edge
-or vertex whose key is left out takes a generated one when its key
-column makes them. After a `MATCH ... [WHERE ...]`, `SET var.property
+between new vertices or, after a `MATCH`, vertices the MATCH binds,
+once per binding. An edge or vertex whose key its map leaves out takes
+a generated one when its key column makes them: drawn from the key's
+sequence (an identity column's, or a sequence default) once for the
+statement, or for each binding after a MATCH, so the edges between new
+vertices and a RETURN name it; with neither, an edge to a new vertex
+needs the vertex's key in its map. After a `MATCH ... [WHERE ...]`, `SET var.property
 = value, ...` and `REMOVE var.property, ...` change properties of the
 vertices and edges bound, values reading any variable of the binding;
 `DELETE var, ...` deletes them, edges first, and a vertex that keeps an
@@ -216,19 +219,85 @@ LIMIT and `RETURN *` work as after a MATCH; a LET reads as the MATCH found
 it. A value with a `?` goes into the bindings, typed as its property is,
 so every `?` keeps its place. INSERTs without a MATCH make one row per
 new element, and the RETURN reads each of them, vertices and edges, from
-its INSERT's delta table. A RETURN after a MATCH cannot read what its
-INSERTs make (0A000): their rows are not tied to bindings.
+its INSERT's delta table (whose keys its edges then name in their maps).
+After a MATCH, the RETURN reads a new element by its key, its map's or
+the one drawn for the binding: `MATCH (a:person {id: 1}) INSERT
+(a)-[e:knows]->(b:person {name: 'zed'}) RETURN e, b, b.name` reads the
+new rows as the INSERTs left them.
+
+## Graphs and graph types
+
+```sql
+CREATE GRAPH TYPE social_type {
+  (p :Person {name STRING NOT NULL, age INT, born DATE}),
+  (c :City {name STRING, pop INT64}),
+  (p)-[:Knows {since INT}]->(p),
+  (p)-[:LivesIn]->(c)
+};
+CREATE GRAPH social :: social_type;              -- or TYPED social_type
+CREATE GRAPH roads { NODE Place {name STRING} AS pl,
+                     DIRECTED EDGE Road {km FLOAT NOT NULL} CONNECTING (pl TO pl) };
+CREATE GRAPH social2 LIKE social;
+CREATE GRAPH TYPE roads_type LIKE roads;
+CREATE OR REPLACE GRAPH roads { (:Place {name STRING}) };
+USE social INSERT (a:Person {name: 'ann'})-[:Knows {since: 2001}]->(:Person {name: 'bob'});
+DROP GRAPH social2;
+DROP GRAPH TYPE roads_type;
+```
+
+A graph type names node types and edge types: a node type is
+`(alias :label {property type, ...})`, or the phrase `NODE [TYPE]
+[name] [:label | IS label | LABEL label] [{...}] [AS alias]`; an edge
+type joins two of them, `(a)-[:label {...}]->(b)`, `(b)<-[:label]-(a)`
+or `[DIRECTED] EDGE [TYPE] [name] [:label] [{...}] CONNECTING (a TO b)`,
+its ends named by alias, label or name. A property type is `name [::]
+type [NOT NULL]`: GQL's types (`STRING`, `BOOL`, `INT` and `INT32`,
+`INT64`, `INT16`, `INT8`, the `UINT`s, `FLOAT` and `FLOAT64`, `FLOAT32`,
+`DATE`, `LOCAL` and `ZONED DATETIME` and `TIME`, `DURATION`, `BYTES`)
+are SQL's (TEXT, INTEGER, BIGINT, ..., TIMESTAMP WITH TIME ZONE,
+INTERVAL, BYTEA), and any SQL type is taken as written (`VARCHAR(10)`,
+`DECIMAL(8,2)`). Each type has one label (a table here is one label),
+at most eight properties, and a graph type at most eight node and eight
+edge types. Unquoted names fold to lower case, as everywhere.
+
+`CREATE [OR REPLACE] [PROPERTY] GRAPH TYPE [IF NOT EXISTS] name` takes a
+specification `{...}`, `LIKE graph` (the labels, properties and column
+types of a graph, made by GQL or defined in SQL) or `AS COPY OF type`;
+it is kept as its canonical text in the catalog (journaled, so logs,
+snapshots and dumps carry it, and a dump replays it), and `DROP GRAPH
+TYPE [IF EXISTS]` removes it. Graphs made of a type keep their tables
+when the type changes or goes.
+
+`CREATE [OR REPLACE] [PROPERTY] GRAPH [IF NOT EXISTS] name` takes `::
+type` or `TYPED type`, a specification `{...}` (with or without `::`),
+or `LIKE graph`, and makes, in one atomic block, a table for each node
+and edge type named `graph_label`: an `INTEGER` key `id` generated when
+an INSERT gives none (a property `id INT` is that key, given or not),
+the properties as columns, and for an edge `source` and `destination`
+referring to its ends' tables, each indexed; then the property graph
+over them, so SQL's `GRAPH_TABLE` reads it too. Each table carries a
+CHECK constraint named `gql graph <name>`, not enforced: `DROP GRAPH
+[IF EXISTS] name` drops the graph and the tables that mark them its
+own, edges first, and only the definition of a graph SQL defined over
+its own tables (as SQL's `DROP PROPERTY GRAPH` does). `OR REPLACE` drops
+the graph that way first; a rollback undoes the whole of either. A
+graph of an open type (`ANY`) and `AS COPY OF` a graph are refused
+(0A000).
 
 ## Not yet
 
-Several paths in one `OPTIONAL MATCH`, a NEXT after a RETURN that
-follows changes, the new elements of a MATCH's INSERT in its RETURN, and
-graph types. The two-language design keeps the semantic layer shared:
-these come as extensions of the same compilation.
+A NEXT after a RETURN that follows changes: the RETURN is one query
+whose changes are delta tables, which SQL keeps in the outermost query,
+so another part cannot read it. The two-language design keeps the
+semantic layer shared: such forms come as extensions of the same
+compilation.
 
 tests/gql.py checks every form above against a Python model of random
 graphs with two vertex and two edge labels, the result column names, a row
-policy, and the errors for what is not supported; tests/gql_changes.py
+policy, and the errors for what is not supported; tests/gql_graph_types.py
+each form of graph types and graphs, their errors, random rows written
+and read through GQL against a model, a rollback, prepared statements
+across the changes and a dump replayed; tests/gql_changes.py
 runs random data-changing statements against a model of the graph's
 tables, their errors, privileges and row policies included, and the rows
 of RETURNs after them (paths, several clauses, DELETE, DETACH and NODETACH

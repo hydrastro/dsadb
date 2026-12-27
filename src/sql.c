@@ -25441,11 +25441,43 @@ static void mdx_session_statement(parser_t *p, int creating)
     while (p->status == DB_OK && p->token != TK_END) advance(p);
 }
 
+/* CREATE [OR REPLACE] [PROPERTY] GRAPH TYPE and DROP [PROPERTY] GRAPH
+ * TYPE: GQL's graph types, read by graph_types.c from the text after
+ * TYPE, now for its errors and again as it runs. */
+static void graph_type_statement(parser_t *p, int creating, int replace)
+{
+    db_stmt_t *s;
+    size_t begin, end;
+    db_status_t status;
+    s = p->stmt;
+    s->kind = ST_CUBE;
+    s->cube_flags = 8 | (creating ? 1 : 0) | (replace ? 2 : 0);
+    begin = p->start;
+    end = p->size;
+    while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
+    s->cube_text = db_arena_copy(s, p->sql + begin, end - begin);
+    if (!s->cube_text) {
+        p->status = db_alloc_error(s->db);
+        return;
+    }
+    status = db_graph_type_check(s, begin);
+    if (status != DB_OK) {
+        p->status = status;
+        return;
+    }
+    while (p->status == DB_OK && p->token != TK_END) advance(p);
+}
+
 static void property_graph_statement(parser_t *p, int creating)
 {
     db_graph_spec_t *g;
     p->stmt->kind = ST_PROPERTY_GRAPH;
     expect_keyword(p, "graph");
+    if (p->status == DB_OK && keyword(p, "type") && !followed_by(p, TK_END, "vertex")) {
+        advance(p);
+        graph_type_statement(p, creating, p->stmt->or_replace);
+        return;
+    }
     p->stmt->table_name = graph_public_name(p, 0);
     if (p->status != DB_OK) return;
     if (!creating) {
@@ -25637,7 +25669,11 @@ static void parse_statement(parser_t *pp)
         logical_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "drop")) {
         if (take_keyword(&p, "property")) property_graph_statement(&p, 0);
-        else if (take_keyword(&p, "cube")) cube_statement(&p, 0, 0);
+        else if (keyword(&p, "graph") && followed_by(&p, TK_END, "type")) {
+            advance(&p);
+            advance(&p);
+            graph_type_statement(&p, 0, 0);
+        } else if (take_keyword(&p, "cube")) cube_statement(&p, 0, 0);
         else if (keyword(&p, "member") || keyword(&p, "set") || keyword(&p, "session")) mdx_session_statement(&p, 0);
         else if (take_keyword(&p, "policy")) policy_statement(&p, 3);
         else if (keyword(&p, "foreign") && followed_by(&p, TK_END, "data")) {
@@ -25959,6 +25995,12 @@ static void parse_statement(parser_t *pp)
                 if (p.status == DB_OK) create_procedure(&p);
             } else if (take_keyword(&p, "cube")) {
                 if (p.status == DB_OK) cube_statement(&p, 1, 1);
+            } else if (take_keyword(&p, "property")) {
+                if (p.status == DB_OK) property_graph_statement(&p, 1);
+            } else if (keyword(&p, "graph") && followed_by(&p, TK_END, "type")) {
+                advance(&p);
+                advance(&p);
+                graph_type_statement(&p, 1, 1);
             } else {
                 int recursive;
                 recursive = take_keyword(&p, "recursive");
@@ -25966,7 +26008,11 @@ static void parse_statement(parser_t *pp)
                 if (p.status == DB_OK) create_view(&p, recursive);
             }
         } else if (take_keyword(&p, "property")) property_graph_statement(&p, 1);
-        else if (take_keyword(&p, "cube")) cube_statement(&p, 1, 0);
+        else if (keyword(&p, "graph") && followed_by(&p, TK_END, "type")) {
+            advance(&p);
+            advance(&p);
+            graph_type_statement(&p, 1, 0);
+        } else if (take_keyword(&p, "cube")) cube_statement(&p, 1, 0);
         else if (keyword(&p, "member") || keyword(&p, "set") || keyword(&p, "session") || keyword(&p, "calculated"))
             mdx_session_statement(&p, 1);
         else if (take_keyword(&p, "view")) create_view(&p, 0);

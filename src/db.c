@@ -1558,6 +1558,7 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_COMMENT: return "COMMENT";
     case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
     case ST_CUBE: return (stmt->cube_flags & 4) ? db_mdx_session_tag(stmt) :
+                         (stmt->cube_flags & 8) ? ((stmt->cube_flags & 1) ? "CREATE GRAPH TYPE" : "DROP GRAPH TYPE") :
                          (stmt->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
     case ST_MDX: return "SELECT";
     case ST_ALTER_INDEX: return "ALTER INDEX";
@@ -3323,6 +3324,11 @@ static db_status_t check_execution(db_stmt_t *stmt)
     size_t i;
     db_status_t status;
     db_derived_t *d;
+    const char *reason;
+    /* A statement prepared before the catalog changed prepares again
+     * before anything it bound is checked. */
+    reason = stale_reason(stmt);
+    if (reason) return db_fail(stmt->db, DB_STATE, 0, reason);
     if (stmt->graph_matches) {
         status = db_graph_check_matches(stmt);
         if (status != DB_OK) return status;
@@ -3355,11 +3361,6 @@ static db_status_t check_execution(db_stmt_t *stmt)
                 return db_fail(stmt->db, DB_TYPE, 0, "derived column type changed; use CAST");
             }
         }
-    }
-    {
-        const char *reason;
-        reason = stale_reason(stmt);
-        if (reason) return db_fail(stmt->db, DB_STATE, 0, reason);
     }
     /* Inside an SQL/PSM function, whatever runs it, nothing changes data. */
     if (stmt->db->function_depth && (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
@@ -10953,6 +10954,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         mark = ds_vec_size(&stmt->db->journal);
         status = db_graph_dependency(stmt);
         if (status == DB_OK) status = stmt->kind == ST_PROPERTY_GRAPH ? db_property_graph(stmt) :
+                                      stmt->kind == ST_CUBE && (stmt->cube_flags & 8) ? db_graph_type_ddl(stmt) :
                                       stmt->kind == ST_CUBE ? db_cube_ddl(stmt) :
                  stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
@@ -11770,6 +11772,7 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     char *text;
     size_t size;
     db_status_t status;
+    int from_gql;
     size = 0;
     while (size <= db->config.max_sql_bytes && sql[size] != '\0') size++;
     if (size > db->config.max_sql_bytes) {
@@ -11811,6 +11814,7 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     }
     status = db_mysql_rewrite(db, sql, size, &text);
     if (status != DB_OK) return status;
+    from_gql = 0;
     {
         char *gql;
         status = db_gql_rewrite(db, text ? text : sql, text ? strlen(text) : size, &gql);
@@ -11821,6 +11825,7 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
         if (gql) {
             db_free(db, text);
             text = gql;
+            from_gql = 1;
         }
     }
     {
@@ -11838,5 +11843,13 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     status = db_prepare_sql(db, text ? text : sql, out);
     db_free(db, text);
     if (status == DB_OK && !session_text(sql)) (*out)->language = (int)db->settings[DB_SETTING_LANGUAGE] + 1;
+    if (status == DB_OK && from_gql) {
+        /* GQL read the graph's definition (and CREATE GRAPH whether it is
+         * there, and its type): a change to them prepares it again. */
+        (*out)->catalog_text = 1;
+        (*out)->ddl_serial = db->ddl_serial;
+        (*out)->resolves = 1;
+        (*out)->resolution_serial = db->resolution_serial;
+    }
     return status;
 }
