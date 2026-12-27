@@ -1268,7 +1268,7 @@ typedef struct db_program {
     /* A predicate that is one comparison, or an AND or OR of comparisons
      * only: its op (OP_AND for one) and the comparisons, in order. */
     int fast_chain;
-    int fast_eager;                /* Arithmetic may fail: every term runs, as the interpreter runs them. */
+    int fast_eager;                /* Arithmetic may fail: no row is dropped before the predicate runs. */
     int fast_simple;               /* One comparison of a column with a parameter or literal. */
     /* The leaves of a fast_simple shape (value.c), each a column (kind 0),
      * a parameter (1) or a literal's code position (2); the outcome when

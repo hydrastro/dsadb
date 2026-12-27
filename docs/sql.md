@@ -427,6 +427,26 @@ subquery returns NULL for zero rows and raises a constraint error for more
 than one. CASE and COALESCE can skip a subquery entirely. EXISTS can stop
 after its first qualifying row on a simple scan.
 
+### Evaluation order of AND and OR
+
+`AND` and `OR` read their left operand first and stop when it decides the
+result, as PostgreSQL does: `FALSE AND x` and `TRUE OR x` leave `x`
+unread, its errors included. A guard therefore protects what follows it:
+
+```sql
+SELECT * FROM t WHERE x <> 0 AND 10 / x > 1;          -- no division by zero
+SELECT * FROM t WHERE s ~ '^[0-9]+$' AND CAST(s AS INTEGER) > 5;
+CREATE TABLE c (x INTEGER CHECK (x = 0 OR 10 / x > 0));
+```
+
+The order is the written one: `10 / x > 1 AND x <> 0` divides first.
+Every other operator reads all its operands; `CASE` and `COALESCE` read
+only the branches they choose. A subquery is the exception: an `AND` or
+`OR` with one on one side only reads the other side first. The fast
+filters, the INTEGER programs (registers jump past the unread operand)
+and the general interpreter all follow this order, and a plan may still
+read fewer rows than a full scan would (an index, a pushed-down filter).
+
 Single-column IN, NOT IN and comparison ANY, SOME or ALL accept SELECT,
 TABLE and WITH queries. The engine sorts the inner values once and uses
 binary search for each comparison. NULLs and empty inputs follow SQL

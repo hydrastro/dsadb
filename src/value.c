@@ -515,7 +515,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             /* Operators without operands, such as pattern references, have no children. */
             int plain;
             plain = ins->op != OP_CASE && ins->op != OP_SIMPLE_CASE && ins->op != OP_EXTENDED_CASE &&
-                    ins->op != OP_COALESCE;
+                    ins->op != OP_COALESCE && !((ins->op == OP_AND || ins->op == OP_OR) && ins->index);
             child = DB_NONE;
             for (j = top; j > top - arity; j--) {
                 size_t root;
@@ -1209,7 +1209,7 @@ static size_t fast_parse(db_program_t *p, size_t end, size_t *node)
     const db_instruction_t *code, *ins;
     db_fast_term_t *term;
     size_t start, arity, i, left, right;
-    if (!end || p->links) return DB_NONE;
+    if (!end) return DB_NONE;
     code = (const db_instruction_t *)ds_vec_data(&p->code);
     ins = code + end - 1;
     if (ins->op == OP_AND || ins->op == OP_OR || ins->op == OP_NOT) {
@@ -1282,7 +1282,8 @@ static size_t fast_parse(db_program_t *p, size_t end, size_t *node)
             term->op = (int)ins->op;
             term->wild = 0;
             term->computed = 1;
-            /* Computations can fail: run every term, as the interpreter does. */
+            /* Computations can fail: a row is dropped before the predicate
+             * runs only by one that cannot (db_may_pass). */
             p->fast_eager = 1;
             for (i = pos; i < end - 1; i++)
                 if (code[i].op == OP_OUTER || code[i].op == OP_VARIABLE) term->wild = 1;
@@ -1643,29 +1644,29 @@ int db_fast_term_rest(db_stmt_t *s, const db_parameter_t *params, const db_instr
     }
 }
 
-/* Three-valued logic over the terms: comparisons cannot fail, so AND and
- * OR may stop at a deciding operand. Arithmetic can (a zero divisor, an
- * overflow), and the interpreter evaluates every operand: an eager
- * predicate runs every term, and any the fast path cannot finish hands
+/* Three-valued logic over the terms, AND and OR stopping at a deciding
+ * operand as the interpreter does: an operand after it is either one the
+ * interpreter leaves unread too (plan.c marks an AND or OR whose later
+ * operand could fail) or one that cannot fail. Arithmetic before it can
+ * (a zero divisor, an overflow): a term the fast path cannot finish hands
  * the whole predicate back, so errors are raised as the interpreter
  * raises them. */
 static int fast_node(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
-                     const db_fast_term_t *terms, size_t n, const db_value_t *row, int eager)
+                     const db_fast_term_t *terms, size_t n, const db_value_t *row)
 {
     const db_fast_term_t *t;
     int a, b, decide;
     t = &terms[n];
     if (t->op == OP_AND || t->op == OP_OR) {
         decide = t->op == OP_OR;
-        a = fast_node(s, params, code, terms, t->operand[0], row, eager);
-        if (a < 0 || (a == decide && !eager)) return a;
-        b = fast_node(s, params, code, terms, t->operand[1], row, eager);
+        a = fast_node(s, params, code, terms, t->operand[0], row);
+        if (a < 0 || a == decide) return a;
+        b = fast_node(s, params, code, terms, t->operand[1], row);
         if (b < 0 || b == decide) return b;
-        if (a == decide) return a;
         return a == 2 || b == 2 ? 2 : a;
     }
     if (t->op == OP_NOT) {
-        a = fast_node(s, params, code, terms, t->operand[0], row, eager);
+        a = fast_node(s, params, code, terms, t->operand[0], row);
         return a < 0 || a == 2 ? a : !a;
     }
     return fast_term(s, params, code, t, row);
@@ -1706,6 +1707,21 @@ static void simple_outcomes(db_program_t *p, int op)
     p->simple_pass[2] = op == OP_NE || op == OP_GT || op == OP_GE;
 }
 
+/* Whether a program's links are only those of an AND or OR that stops at
+ * a deciding operand, which the fast terms do too; CASE, COALESCE and
+ * subqueries keep it interpreted. */
+static int links_of_logic(const db_program_t *p)
+{
+    const db_instruction_t *code;
+    size_t i, n;
+    code = (const db_instruction_t *)DB_VDATA(&p->code);
+    n = DB_VSIZE(&p->code);
+    for (i = 0; i < n; i++)
+        if (code[i].op == OP_CASE || code[i].op == OP_SIMPLE_CASE || code[i].op == OP_EXTENDED_CASE ||
+            code[i].op == OP_COALESCE || code[i].op == OP_SUBQUERY) return 0;
+    return 1;
+}
+
 /* Recognize p's predicate once: the term tree, and the chain shape. */
 static void fast_examine(db_program_t *p)
 {
@@ -1715,7 +1731,8 @@ static void fast_examine(db_program_t *p)
     p->fast_eager = 0;
     p->fast_simple = 0;
     p->fast_leaf_count = 0;
-    p->fast_state = fast_parse(p, ds_vec_size(&p->code), &p->fast_root) == 0 ? 1 : 2;
+    p->fast_state = (p->links && !links_of_logic(p)) ||
+                    fast_parse(p, ds_vec_size(&p->code), &p->fast_root) != 0 ? 2 : 1;
     if (p->prefilter) {
         if (!p->prefilter->fast_state) fast_examine(p->prefilter);
         if (p->prefilter->fast_simple == 1) p->fast_simple = 6;
@@ -1781,10 +1798,8 @@ static int fast_chain(db_stmt_t *s, const db_parameter_t *params, const db_progr
     r = !decide;
     for (i = 0; i < p->fast_leaf_count; i++) {
         x = fast_term(s, params, code, &p->fast[p->fast_leaves[i]], row);
-        if (x == decide) {
-            if (!p->fast_eager) return x;
-            r = x;
-        } else if (x < 0) {
+        if (x == decide) return x;
+        else if (x < 0) {
             if (p->fast_eager) return -1;
             r = -1;
         } else if (x == 2 && r != decide && r >= 0) r = 2;
@@ -2065,8 +2080,7 @@ int db_fast_decide(db_stmt_t *s, db_program_t *p, const db_value_t *row)
     else if (p->fast_chain)
         pass = fast_chain(s, (const db_parameter_t *)DB_VDATA(&s->parameters), p, row);
     else
-        pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root, row,
-                         p->fast_eager);
+        pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root, row);
     return pass == 1 ? 1 : pass == 0 || pass == 2 ? 0 : -1;
 }
 
@@ -2144,7 +2158,7 @@ int db_test_leading(db_stmt_t *s, db_program_t *p, db_leading_t *out)
         if (c->type != DB_INTEGER) return 0;
         return lead_between(out, p->simple_leaf[0], b->u.basic.integer, c->u.basic.integer, 1);
     }
-    /* Under fast_eager every term runs, for the errors it may raise. */
+    /* Under fast_eager a term before the deciding one may raise an error. */
     if (p->fast_state != 1 || p->fast_chain != OP_AND || p->fast_eager) return 0;
     for (i = 0; i < p->fast_leaf_count; i++) {
         const db_fast_term_t *t;
@@ -2226,8 +2240,8 @@ db_status_t db_test_program(db_stmt_t *s, db_program_t *p, const db_value_t *row
             pass = fast_chain(s, (const db_parameter_t *)DB_VDATA(&s->parameters), p, row);
         else {
             code = (const db_instruction_t *)DB_VDATA(&p->code);
-            pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root, row,
-                             p->fast_eager);
+            pass = fast_node(s, (const db_parameter_t *)DB_VDATA(&s->parameters), code, p->fast, p->fast_root,
+                             row);
         }
         if (pass >= 0) return pass == 1 ? DB_ROW : DB_DONE;
     }
@@ -2654,6 +2668,13 @@ static int integer_node(db_stmt_t *s, const db_program_t *p, const db_value_t *r
         if (n == 2) return 0;
         if (!integer_node(s, p, row, child, &args[n], &types[n], status) || *status != DB_OK)
             return *status != DB_OK;
+        if (!n && (ins->op == OP_AND || ins->op == OP_OR) && ins->index && types[0] == DB_BOOLEAN &&
+            (args[0] != 0) == (ins->op == OP_OR)) {
+            /* FALSE AND x, TRUE OR x: x stays unread, as in eval_node. */
+            *v = args[0];
+            *t = DB_BOOLEAN;
+            return (int)DB_BOOLEAN == ins->result_type;
+        }
     }
     if (!integer_apply(s, ins, args, types, status)) return 0;
     *v = args[0];
@@ -2687,6 +2708,7 @@ enum {
      * other operands as RC_BINARY. */
     RC_ADD, RC_SUB, RC_MUL, RC_DIV, RC_REM, RC_EQ, RC_NE, RC_LT, RC_LE, RC_GT, RC_GE,
     RC_NULLIF,                     /* NULLIF of INTEGERs, as integer_apply computes it. */
+    RC_AND2, RC_OR2,               /* AND and OR of BOOLEANs (or NULL), as integer_apply computes them. */
     /* A comparison of two INTEGERs that jumps when it is not TRUE; other
      * operands as RC_CMP_JUMP. */
     RC_JEQ, RC_JNE, RC_JLT, RC_JLE, RC_JGT, RC_JGE,
@@ -2694,7 +2716,10 @@ enum {
      * the comparison of a and b is TRUE (RC_SCMP through integer_apply),
      * when a is TRUE, when a and b are equal (a simple CASE), or when
      * the register is NULL. */
-    RC_SEQ, RC_SNE, RC_SLT, RC_SLE, RC_SGT, RC_SGE, RC_SCMP, RC_STRUE, RC_SSAME, RC_IFNULL
+    RC_SEQ, RC_SNE, RC_SLT, RC_SLE, RC_SGT, RC_SGE, RC_SCMP, RC_STRUE, RC_SSAME, RC_IFNULL,
+    /* An AND or OR stopping at a deciding operand: a jump past the later
+     * operand when register a is FALSE (AND) or TRUE (OR). */
+    RC_AND_JUMP, RC_OR_JUMP
 };
 #define REG_LIMIT 64
 #define REG_SHARED 16
@@ -2848,7 +2873,8 @@ static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_
         case OP_NULLIF: if (ins->index == 2) code = RC_NULLIF; break;
         default: break;
         }
-    }
+    } else if (n == 2 && (ins->op == OP_AND || ins->op == OP_OR) && ins->result_type == DB_BOOLEAN)
+        code = ins->op == OP_AND ? RC_AND2 : RC_OR2;
     /* The same operator on the same leaves, computed on every path. */
     for (i = 0; n == 2 && i < b->shared_count; i++) {
         seen = &b->rp->ops[b->shared[i]];
@@ -2860,7 +2886,7 @@ static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_
     op = reg_emit(b, code, pc, 1);
     if (b->failed) return reg_register(0);
     /* The inline operators yield their declared type, as integer_apply does. */
-    if (code >= RC_ADD && code <= RC_NULLIF) b->rtype[b->rp->ops[op].dst] = (unsigned char)ins->result_type;
+    if (code >= RC_ADD && code <= RC_OR2) b->rtype[b->rp->ops[op].dst] = (unsigned char)ins->result_type;
     b->rp->ops[op].a = args[0];
     if (n == 2) b->rp->ops[op].b = args[1];
     if (n == 2 && !b->level && args[0].mode != RM_REG && args[1].mode != RM_REG &&
@@ -3066,6 +3092,48 @@ static db_reg_operand_t reg_node(db_reg_build_t *b, size_t pc, size_t depth)
         b->rtype[result] = (unsigned char)ins->result_type;
         return reg_register(result);
     }
+    if ((ins->op == OP_AND || ins->op == OP_OR) && ins->index) {
+        /* Stopping at a deciding operand: the first into the result, a
+         * jump past the second when it decides, then the two combined. */
+        if (b->registers == REG_LIMIT || child == DB_NONE || links[child].sibling == DB_NONE) {
+            b->failed = 1;
+            return reg_register(0);
+        }
+        /* The first operand's own register when its last operation made it
+         * for it alone, else a move into one. */
+        count = b->rp->count;
+        value = reg_node(b, child, depth + 1);
+        if (b->failed) return reg_register(0);
+        i = b->rp->count - 1;
+        if (value.mode == RM_REG && b->rp->count > count && b->rp->ops[i].dst == value.index && !reg_shared(b, i) &&
+            (b->rp->ops[i].code == RC_UNARY || b->rp->ops[i].code == RC_BINARY || b->rp->ops[i].code == RC_LEAF ||
+             (b->rp->ops[i].code >= RC_ADD && b->rp->ops[i].code <= RC_OR2)))
+            result = value.index;
+        else {
+            result = b->registers++;
+            b->rtype[result] = 0;
+            reg_move(b, result, value, child, RC_MOVE);
+        }
+        jump = reg_emit(b, ins->op == OP_AND ? RC_AND_JUMP : RC_OR_JUMP, pc, 0);
+        if (b->failed) return reg_register(0);
+        b->rp->ops[jump].a = reg_register(result);
+        b->level++;
+        args[0] = reg_register(result);
+        args[1] = reg_node(b, links[child].sibling, depth + 1);
+        if (!b->failed) {
+            /* The combination writes the result in place when it is a new
+             * operation of its own. */
+            count = b->rp->count;
+            value = reg_operator(b, pc, args, 2);
+            if (!b->failed && value.mode == RM_REG && b->rp->count == count + 1 && b->rp->ops[count].dst == value.index)
+                b->rp->ops[count].dst = result;
+            else reg_move(b, result, value, pc, RC_MOVE);
+        }
+        b->level--;
+        if (b->failed) return reg_register(0);
+        b->rp->ops[jump].target = b->rp->count;
+        return reg_register(result);
+    }
     for (n = 0; child != DB_NONE && !b->failed; n++, child = links[child].sibling) {
         if (n == 2) { b->failed = 1; break; }
         args[n] = reg_node(b, child, depth + 1);
@@ -3257,6 +3325,23 @@ db_status_t db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled
             continue;
         case RC_JUMP_NOT_NULL:
             if (regs[op->a.index].type != DB_NULL) REG_GO(op);
+            continue;
+        case RC_AND2: case RC_OR2:
+            x = REG_AT(&op->a);
+            y = REG_AT(&op->b);
+            if ((x->type != DB_BOOLEAN && x->type != DB_NULL) || (y->type != DB_BOOLEAN && y->type != DB_NULL) ||
+                !REG_CHECKED(&op->a, x) || !REG_CHECKED(&op->b, y)) break;
+            take = op->code == RC_OR2;
+            if ((x->type == DB_BOOLEAN && (x->u.basic.integer != 0) == take) ||
+                (y->type == DB_BOOLEAN && (y->u.basic.integer != 0) == take)) REG_PUT(op, take, DB_BOOLEAN);
+            else if (x->type == DB_BOOLEAN && y->type == DB_BOOLEAN) REG_PUT(op, !take, DB_BOOLEAN);
+            else REG_PUT(op, 0, DB_NULL);
+            continue;
+        case RC_AND_JUMP:
+            if (regs[op->a.index].type == DB_BOOLEAN && !regs[op->a.index].u.basic.integer) REG_GO(op);
+            continue;
+        case RC_OR_JUMP:
+            if (regs[op->a.index].type == DB_BOOLEAN && regs[op->a.index].u.basic.integer) REG_GO(op);
             continue;
         case RC_JUMP:
             REG_GO(op);

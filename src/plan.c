@@ -829,6 +829,32 @@ static int reads_subquery(const db_expr_t *expr, size_t depth)
     return expr->right && reads_subquery(expr->right, depth + 1);
 }
 
+/* A constant operand: a literal or a parameter. */
+static int constant_operand(const db_expr_t *e)
+{
+    return e && (e->op == OP_LITERAL || e->op == OP_PARAM);
+}
+
+/* Whether evaluating an expression could raise an error: anything but
+ * leaves, and comparisons, logic, BETWEEN, IN and LIKE (of a constant
+ * pattern) over them. */
+static int may_fail(const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    if (!e) return 0;
+    if (depth > 64) return 1;
+    if (e->op < OP_NEG) return 0;
+    if (e->op == OP_LIKE || e->op == OP_ILIKE) {
+        if (!e->left || !constant_operand(e->left->next) ||
+            (e->left->next->next && !constant_operand(e->left->next->next))) return 1;
+    } else if (!(e->op == OP_NOT || (e->op >= OP_IS_NULL && e->op <= OP_IS_NOT_UNKNOWN) ||
+                 (e->op >= OP_EQ && e->op <= OP_OR) || e->op == OP_BETWEEN || e->op == OP_BETWEEN_SYMMETRIC ||
+                 e->op == OP_IN)) return 1;
+    for (arg = e->left; arg; arg = arg->next)
+        if (may_fail(arg, depth + 1)) return 1;
+    return may_fail(e->right, depth + 1);
+}
+
 static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                              size_t depth, int allow_aggregates);
 
@@ -843,11 +869,14 @@ static db_status_t emit(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
         return emit_node(s, program, expr, depth, allow_aggregates);
     left = reads_subquery(expr->left, 0);
     right = reads_subquery(expr->right, 0);
-    if (!left && !right) return emit_node(s, program, expr, depth, allow_aggregates);
-    /* A subquery runs only when the other side leaves the result open:
-     * that side first, and the connective marked (index 1) to stop once
-     * it is decided (eval_node). Programs without subqueries evaluate
-     * every operand, as the INTEGER evaluator does. */
+    /* As PostgreSQL: the left operand first, and the right one only when
+     * the left leaves the result open, so x <> 0 AND 10 / x > 1 cannot
+     * divide by zero. The connective is marked (index 1) to stop once it
+     * is decided (eval_node, integer_node). A right operand that cannot
+     * fail is read either way, unmarked, as the fast paths read it. A
+     * subquery runs only when the other side leaves the result open: that
+     * side first. */
+    if (!left && !right && !may_fail(expr->right, 0)) return emit_node(s, program, expr, depth, allow_aggregates);
     program->lazy = 1;
     if (left && !right) {
         db_expr_t *swap;

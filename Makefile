@@ -463,6 +463,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/buffer.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/logins.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/evaluation.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/short_circuit.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/temporary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/ddl_extras.py $(abspath $(PYTHON_MODULE))
