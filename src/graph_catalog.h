@@ -63,6 +63,10 @@ db_status_t db_graph_edge_get(db_t *db, const char *graph, const char *source_la
  * (named as its column). */
 db_status_t db_graph_property_column(db_t *db, const char *graph, int edge, const char *label,
                                      const char *property, const char *key, char *column);
+/* The properties a member's label declares, by name (its key only when
+ * declared). */
+db_status_t db_graph_label_properties(db_t *db, const char *graph, int edge, const char *label,
+                                      db_graph_properties_t *out);
 db_status_t db_graph_bind_fields(db_t *db, const char *graph, const char *const *labels,
                                  const db_named_graph_edge_t *edge, db_graph_field_t *fields,
                                  size_t count, int recheck);

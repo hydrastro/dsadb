@@ -738,6 +738,38 @@ static db_status_t find_property_row(db_t *db, const db_batch_t *b, size_t i, vo
     return DB_OK;
 }
 
+typedef struct property_list {
+    char kind;
+    const char *label;
+    db_graph_properties_t *out;
+} property_list_t;
+
+static db_status_t list_property_row(db_t *db, const db_batch_t *b, size_t i, void *u)
+{
+    property_list_t *l;
+    db_graph_property_t p;
+    db_status_t status;
+    char kind, label[64];
+    l = (property_list_t *)u;
+    status = property_row(db, b, i, &kind, label, &p);
+    if (status != DB_OK || kind != l->kind || strcmp(label, l->label)) return status;
+    if (l->out->count == DB_GRAPH_PROPERTY_LIMIT)
+        return db_fail(db, DB_CORRUPT, 0, "too many graph properties for one label");
+    l->out->items[l->out->count++] = p;
+    return DB_OK;
+}
+
+db_status_t db_graph_label_properties(db_t *db, const char *graph, int edge, const char *label,
+                                      db_graph_properties_t *out)
+{
+    property_list_t l;
+    l.kind = edge ? 'E' : 'V';
+    l.label = label;
+    l.out = out;
+    out->count = 0;
+    return read_properties(db, graph, list_property_row, &l);
+}
+
 db_status_t db_graph_property_column(db_t *db, const char *graph, int edge, const char *label,
                                      const char *property, const char *key, char *column)
 {

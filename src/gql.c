@@ -101,6 +101,7 @@ typedef struct path {
     size_t first, count;          /* Elements first .. first + count. */
     size_t prefix_at, prefix_end; /* ANY [SHORTEST] tokens. */
     int optional;                 /* OPTIONAL MATCH: left joined, its WHERE in the join's ON. */
+    int imported;                 /* After NEXT: an element returned before, matched alone by its key. */
     size_t where_at, where_end;
 } path_t;
 
@@ -143,6 +144,14 @@ typedef struct import {
     char name[64], label[64];
     int element, edge;
 } import_t;
+
+/* SET var:label or REMOVE var:label that the element's label refuses:
+ * G2000 for each binding of it (a table is one label). */
+typedef struct relabel {
+    size_t elem;
+    int verb;                     /* 'S' or 'R'. */
+    char label[64];               /* As written. */
+} relabel_t;
 
 /* SET var.prop = value, REMOVE var.prop, DELETE var. */
 typedef struct change {
@@ -192,6 +201,8 @@ typedef struct gql {
     size_t nchange;
     fresh_t fresh[GQL_FRESH];
     size_t nfresh;
+    relabel_t relabels[GQL_CHANGES];
+    size_t nrelabel;
     size_t computed;              /* The binding's "gql xN" columns. */
     range_t wheres[GQL_WHERES];   /* MATCH's WHERE and FILTER conditions, all of them hold. */
     size_t nwhere;
@@ -424,13 +435,15 @@ static elem_t *find_var(gql_t *g, const char *var)
 }
 
 /* The path a variable's properties are read from: its first one not
- * an OPTIONAL MATCH's, else its first. */
+ * an OPTIONAL MATCH's (an element returned before NEXT has its own),
+ * else its first. */
 static size_t var_path(gql_t *g, const char *var)
 {
     size_t i;
     elem_t *e;
     for (i = 0; i < g->nelem; i++)
-        if (!strcmp(g->elems[i].var, var) && !g->paths[g->elems[i].path].optional) return g->elems[i].path;
+        if (!strcmp(g->elems[i].var, var) &&
+            (!g->paths[g->elems[i].path].optional || g->paths[g->elems[i].path].imported)) return g->elems[i].path;
     e = find_var(g, var);
     return e ? e->path : 0;
 }
@@ -614,7 +627,15 @@ static db_status_t put_expr(gql_t *g, out_t *o, size_t from, size_t to)
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
             !find_var(g, var) && !find_let(g, var) && find_import(g, var) && !(t > from && is_punct(g, t - 1, ".")) &&
             !(t + 1 < to && is_punct(g, t + 1, "("))) {
-            /* A name the part before NEXT returned. */
+            /* A name the part before NEXT returned: after changes, as the
+             * MATCH's rows carry it into the binding. */
+            char text[48];
+            if (g->bound_mode == 1 || g->bound_mode == 2) {
+                sprintf(text, "%s\"gql i%lu\"", g->bound_mode == 2 ? "\"gql binding\"." : "",
+                        (unsigned long)(find_import(g, var) - g->imports));
+                put(o, text);
+                continue;
+            }
             put(o, "gql_n.");
             put_quoted(o, var);
             continue;
@@ -1572,8 +1593,8 @@ static int is_var_at(gql_t *g, size_t t, size_t from, size_t to)
            !(t + 1 < to && is_punct(g, t + 1, "(") && !is_punct(g, t + 1, "."));
 }
 
-/* Whether the value's tokens read a variable of the MATCH, or a LET's
- * value (which reads them). */
+/* Whether the value's tokens read a variable of the MATCH, a LET's
+ * value (which reads them), or a name the part before NEXT returned. */
 static int reads_vars(gql_t *g, size_t from, size_t to)
 {
     size_t t;
@@ -1581,7 +1602,7 @@ static int reads_vars(gql_t *g, size_t from, size_t to)
     for (t = from; t < to; t++) {
         if (is_var_at(g, t, from, to)) return 1;
         if ((g->toks[t].kind == T_IDENT || g->toks[t].kind == T_QIDENT) && name_of(g, t, var, NULL) &&
-            find_let(g, var) && !(t > from && is_punct(g, t - 1, ".")) &&
+            (find_let(g, var) || find_import(g, var)) && !(t > from && is_punct(g, t - 1, ".")) &&
             !(t + 1 < to && (is_punct(g, t + 1, "(") || is_punct(g, t + 1, ".")))) return 1;
     }
     return 0;
@@ -1813,7 +1834,8 @@ static fresh_t *end_vertex(gql_t *g, size_t edge, int after)
     return v;
 }
 
-/* The value of a fresh vertex's column, for an edge to it. */
+/* The value of a fresh vertex's column, for an edge to it. A bound
+ * vertex that is null (an OPTIONAL MATCH's) is no end: 22004. */
 static db_status_t fresh_column_value(gql_t *g, out_t *o, fresh_t *v, const char *column, int match)
 {
     const db_graph_vertex_def_t *d;
@@ -1826,6 +1848,9 @@ static db_status_t fresh_column_value(gql_t *g, out_t *o, fresh_t *v, const char
         size_t index;
         status = var_member(g, v->var, &table, &key, &edge, &index);
         if (status != DB_OK) return status;
+        put(o, "CASE WHEN \"gql m\".");
+        put_key_name(o, index);
+        put(o, " IS NULL THEN RAISE_ERROR('22004', 'an end of an edge to insert is null') ELSE ");
         if (!strcmp(column, key)) {
             put(o, "\"gql m\".");
             put_key_name(o, index);
@@ -1840,6 +1865,7 @@ static db_status_t fresh_column_value(gql_t *g, out_t *o, fresh_t *v, const char
             put_key_name(o, index);
             put(o, ")");
         }
+        put(o, " END");
         return DB_OK;
     }
     d = vertex_def(g, v->label);
@@ -2028,6 +2054,35 @@ static void end_change(gql_t *g, out_t *o, const char *key)
     g->ndelta++;
 }
 
+/* The labels SET and REMOVE cannot change: a column of the binding for
+ * each, G2000 in each row that binds its element (not a null one). */
+static db_status_t put_relabels(gql_t *g, out_t *o, size_t *n)
+{
+    size_t i, c;
+    char key[64], text[200];
+    db_status_t status;
+    for (i = 0; i < g->nrelabel; i++) {
+        const relabel_t *r;
+        const elem_t *e;
+        r = &g->relabels[i];
+        e = &g->elems[r->elem];
+        status = key_column(g, e, key);
+        if (status == DB_OK) status = column_for(g, e->var, key, 1, &c);
+        if (status != DB_OK) return status;
+        if ((*n)++) put(o, ", ");
+        put(o, "CASE WHEN ");
+        column_name(g, o, c);
+        put(o, " IS NOT NULL THEN RAISE_ERROR('G2000', ");
+        sprintf(text, r->verb == 'S' ? "graph type violation: a %s %s cannot also be %s"
+                                     : "graph type violation: a %s %s cannot lose its label %s",
+                e->label, e->edge ? "edge" : "vertex", r->label);
+        put_literal(o, text);
+        sprintf(text, ") END AS \"gql g%lu\"", (unsigned long)i);
+        put(o, text);
+    }
+    return DB_OK;
+}
+
 /* The binding's columns: each variable's key and each value that reads
  * a variable, as written in the GQL. */
 static db_status_t put_binding_list(gql_t *g, out_t *o)
@@ -2089,6 +2144,8 @@ static db_status_t put_binding_list(gql_t *g, out_t *o)
             put(o, ") AS ");
             put_computed(o, f->column[k]);
         }
+    status = put_relabels(g, o, &n);
+    if (status != DB_OK) return status;
     if (!n) put(o, "1 AS \"gql one\"");
     return DB_OK;
 }
@@ -2328,6 +2385,93 @@ static int change_word(gql_t *g, size_t t)
            is_kw(g, t, "detach") || is_kw(g, t, "nodetach");
 }
 
+/* SET var:label, SET var IS label, and REMOVE of them, at *at (the
+ * variable): a table is one label, so a SET of the element's own and a
+ * REMOVE of another change nothing, and the others fail each binding of
+ * the element with G2000 (relabels). */
+static db_status_t label_item(gql_t *g, int verb, const char *var, size_t *at)
+{
+    elem_t *e;
+    char label[64];
+    int quoted, own;
+    size_t t;
+    t = *at + 2;
+    e = find_var(g, var);
+    if (!e) return fail(g, *at, "a variable the MATCH does not bind");
+    if (!name_of(g, t, label, &quoted)) return fail(g, t, "expected a label");
+    if (is_punct(g, t + 1, "&") || is_punct(g, t + 1, "|") || is_punct(g, t + 1, "!") || is_punct(g, t + 1, ":") ||
+        is_kw(g, t + 1, "is"))
+        return fail(g, t + 1, "SET and REMOVE take one label at a time: SET v:a, v:b");
+    own = stored_label(g, e->edge, label, quoted) && !strcmp(label, e->label);
+    if ((verb == 'S') != own) {
+        relabel_t *r;
+        if (g->nrelabel == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
+        r = &g->relabels[g->nrelabel++];
+        r->elem = (size_t)(e - g->elems);
+        r->verb = verb;
+        strcpy(r->label, label);
+    }
+    *at = t + 1;
+    return DB_OK;
+}
+
+/* SET var = {name: value, ...} at *at (the variable): the element's
+ * properties become the map's, each one its label declares that the map
+ * leaves out a NULL; a key cannot change (put_sets). */
+static db_status_t map_item(gql_t *g, const char *var, size_t *at)
+{
+    db_graph_properties_t props;
+    const char *table, *key;
+    change_t *c;
+    size_t t, first, end, i, j, index;
+    int edge;
+    char column[64];
+    db_status_t status;
+    if (!find_var(g, var)) return fail(g, *at, "a variable the MATCH does not bind");
+    status = var_member(g, var, &table, &key, &edge, &index);
+    if (status != DB_OK) return status;
+    t = *at + 2;
+    if (!is_punct(g, t, "{")) return fail(g, t, "expected a map: SET var = {name: value, ...}");
+    t++;
+    first = g->nchange;
+    while (!is_punct(g, t, "}")) {
+        if (g->nchange == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
+        c = &g->changes[g->nchange];
+        memset(c, 0, sizeof(*c));
+        c->column = -1;
+        strcpy(c->var, var);
+        if (!name_of(g, t, c->prop, NULL)) return fail(g, t, "expected a property");
+        for (j = first; j < g->nchange; j++)
+            if (!strcmp(g->changes[j].prop, c->prop)) return fail(g, t, "a property appears twice in the map");
+        if (!is_punct(g, t + 1, ":")) return fail(g, t + 1, "expected : in a property map");
+        c->value_at = t + 2;
+        t = c->value_end = value_end(g, t + 2);
+        if (c->value_end == c->value_at) return fail(g, t, "expected a value");
+        g->nchange++;
+        if (is_punct(g, t, ",")) t++;
+        else if (!is_punct(g, t, "}")) return fail(g, t, "expected , or } in a property map");
+    }
+    *at = t + 1;
+    status = db_graph_label_properties(g->db, g->graph_name, edge, g->elems[index].label, &props);
+    for (i = 0, end = g->nchange; status == DB_OK && i < props.count; i++) {
+        if (!strcmp(props.items[i].column, key)) continue;
+        for (j = first; status == DB_OK && j < end; j++) {
+            status = db_graph_property_column(g->db, g->graph_name, edge, g->elems[index].label, g->changes[j].prop,
+                                              key, column);
+            if (status == DB_OK && !strcmp(column, props.items[i].column)) break;
+        }
+        if (status != DB_OK || j < end) continue;
+        if (g->nchange == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
+        c = &g->changes[g->nchange++];
+        memset(c, 0, sizeof(*c));
+        c->column = -1;
+        strcpy(c->var, var);
+        strcpy(c->prop, props.items[i].name);
+        c->value_at = c->value_end = t;
+    }
+    return status;
+}
+
 /* One data-changing clause at *at: INSERT and its patterns, or SET,
  * REMOVE or [DETACH | NODETACH] DELETE and its list. */
 static db_status_t change_clause(gql_t *g, size_t *at)
@@ -2361,26 +2505,36 @@ static db_status_t change_clause(gql_t *g, size_t *at)
         t++;
         for (;;) {
             change_t *c;
-            if (g->nchange == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
-            c = &g->changes[g->nchange];
-            memset(c, 0, sizeof(*c));
-            c->column = -1;
-            if (!name_of(g, t, c->var, NULL)) return fail(g, t, "expected a variable");
-            t++;
-            if (cl->verb != 'D') {
-                if (!is_punct(g, t, ".") || !name_of(g, t + 1, c->prop, NULL))
-                    return fail(g, t, is_punct(g, t, ":") ? "labels are tables here: SET and REMOVE take var.property"
-                                                         : "expected var.property");
-                t += 2;
-                if (cl->verb == 'S') {
-                    if (!is_punct(g, t, "=")) return fail(g, t, "expected = in SET");
-                    c->value_at = ++t;
-                    t = c->value_end = value_end(g, t);
-                    if (c->value_end == c->value_at) return fail(g, t, "expected a value");
+            char var[64];
+            if (!name_of(g, t, var, NULL)) return fail(g, t, "expected a variable");
+            if (cl->verb != 'D' && (is_punct(g, t + 1, ":") || is_kw(g, t + 1, "is"))) {
+                status = label_item(g, cl->verb, var, &t);
+                if (status != DB_OK) return status;
+            } else if (cl->verb == 'S' && is_punct(g, t + 1, "=")) {
+                status = map_item(g, var, &t);
+                if (status != DB_OK) return status;
+            } else {
+                if (g->nchange == GQL_CHANGES) return fail(g, t, "too many changes in one statement");
+                c = &g->changes[g->nchange];
+                memset(c, 0, sizeof(*c));
+                c->column = -1;
+                strcpy(c->var, var);
+                t++;
+                if (cl->verb != 'D') {
+                    if (!is_punct(g, t, ".") || !name_of(g, t + 1, c->prop, NULL))
+                        return fail(g, t, cl->verb == 'S' ? "expected var.property = value, var = {...} or var:label"
+                                                         : "expected var.property or var:label");
+                    t += 2;
+                    if (cl->verb == 'S') {
+                        if (!is_punct(g, t, "=")) return fail(g, t, "expected = in SET");
+                        c->value_at = ++t;
+                        t = c->value_end = value_end(g, t);
+                        if (c->value_end == c->value_at) return fail(g, t, "expected a value");
+                    }
                 }
+                if (!find_var(g, c->var)) return fail(g, t - 1, "a variable the MATCH does not bind");
+                g->nchange++;
             }
-            if (!find_var(g, c->var)) return fail(g, t - 1, "a variable the MATCH does not bind");
-            g->nchange++;
             if (!is_punct(g, t, ",")) break;
             t++;
         }
@@ -2573,20 +2727,77 @@ static void reset_part(gql_t *g)
     g->verb = 0;
     g->nclause = 0;
     g->bound_mode = 0;
-    g->nchange = g->nfresh = g->computed = 0;
+    g->nchange = g->nfresh = g->computed = g->nrelabel = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
 }
 
+/* The label of a vertex table. */
+static const char *table_label(const gql_t *g, const char *table)
+{
+    size_t i;
+    for (i = 0; i < g->spec->vertices; i++)
+        if (!strcmp(g->spec->vertex[i].table, table)) return g->spec->vertex[i].label;
+    return NULL;
+}
+
+/* A path of its own for an element the part before NEXT returned: the
+ * vertex, or the edge between vertices of its ends' labels. It is left
+ * joined on the element's key, so a null returned before stays a row. */
+static db_status_t match_import(gql_t *g, const import_t *im, const char *var, size_t t)
+{
+    const db_graph_edge_def_t *d;
+    path_t *p;
+    elem_t *e;
+    size_t i, n;
+    n = im->edge ? 3 : 1;
+    if (g->npath == GQL_PATHS || g->nelem + n > GQL_ELEMENTS) return fail(g, t, "too many GQL paths");
+    d = NULL;
+    if (im->edge) {
+        d = edge_def(g, im->label);
+        if (!d || !table_label(g, d->src_table) || !table_label(g, d->dst_table))
+            return db_fail_state(g->db, "42704", DB_NOT_FOUND, 0, "unknown graph label");
+    }
+    p = &g->paths[g->npath];
+    memset(p, 0, sizeof(*p));
+    p->first = g->nelem;
+    p->count = n;
+    p->optional = p->imported = 1;
+    for (i = 0; i < n; i++) {
+        e = &g->elems[g->nelem + i];
+        memset(e, 0, sizeof(*e));
+        e->inline_pair = -1;
+        e->path = g->npath;
+        e->label_quoted = 1;
+        e->edge = n == 3 && i == 1;
+        if (n == 1 || i == 1) {
+            strcpy(e->var, var);
+            strcpy(e->label, im->label);
+            if (e->edge) e->direction = '>';
+        } else {
+            sprintf(e->var, "gql_v%lu", (unsigned long)(g->nelem + i));
+            e->generated = 1;
+            strcpy(e->label, table_label(g, i ? d->dst_table : d->src_table));
+        }
+    }
+    g->nelem += n;
+    g->npath++;
+    return DB_OK;
+}
+
 /* After NEXT: an element the part before returned takes its label, and
  * one this part reads a property of without matching it again is matched
- * alone, joined on its key. */
-static db_status_t bind_imports(gql_t *g, size_t from, size_t to)
+ * alone, joined on its key; in a part that changes the graph, so is one
+ * it names in any other way (a change's element, an INSERT's end), but
+ * not a map's key or a label. */
+static db_status_t bind_imports(gql_t *g, size_t from, size_t to, int changes)
 {
     const import_t *im;
     char var[64];
     elem_t *e;
     size_t i, t;
+    int depth, named;
+    db_status_t status;
     for (i = 0; i < g->nelem; i++) {
         e = &g->elems[i];
         im = find_import(g, e->var);
@@ -2598,7 +2809,9 @@ static db_status_t bind_imports(gql_t *g, size_t from, size_t to)
             e->label_quoted = 1;
         }
     }
-    for (t = from; t + 2 < to; t++) {
+    for (t = from, depth = 0; t < to; t++) {
+        if (is_punct(g, t, "{")) depth++;
+        else if (is_punct(g, t, "}") && depth) depth--;
         if ((g->toks[t].kind != T_IDENT && g->toks[t].kind != T_QIDENT) || (t > from && is_punct(g, t - 1, ".")) ||
             !name_of(g, t, var, NULL)) continue;
         im = find_import(g, var);
@@ -2606,22 +2819,16 @@ static db_status_t bind_imports(gql_t *g, size_t from, size_t to)
         /* Read through a path of its own unless a MATCH (not an OPTIONAL
          * one) has it: the input binds it in every row. */
         for (i = 0; i < g->nelem; i++)
-            if (!strcmp(g->elems[i].var, var) && !g->paths[g->elems[i].path].optional) break;
-        if (i < g->nelem || (!is_punct(g, t + 1, ".") && !find_var(g, var))) continue;
-        if (im->edge) return fail(g, t, "an edge returned before NEXT is read by matching it again");
-        if (g->npath == GQL_PATHS || g->nelem == GQL_ELEMENTS) return fail(g, t, "too many GQL paths");
-        e = &g->elems[g->nelem];
-        memset(e, 0, sizeof(*e));
-        strcpy(e->var, var);
-        strcpy(e->label, im->label);
-        e->label_quoted = 1;
-        e->inline_pair = -1;
-        e->path = g->npath;
-        memset(&g->paths[g->npath], 0, sizeof(g->paths[g->npath]));
-        g->paths[g->npath].first = g->nelem;
-        g->paths[g->npath].count = 1;
-        g->nelem++;
-        g->npath++;
+            if (!strcmp(g->elems[i].var, var) &&
+                (!g->paths[g->elems[i].path].optional || g->paths[g->elems[i].path].imported)) break;
+        if (i < g->nelem) continue;
+        named = changes && !is_punct(g, t + 1, "(") && !(depth && is_punct(g, t + 1, ":")) &&
+                !(t > from && !depth && (is_punct(g, t - 1, ":") || is_kw(g, t - 1, "is") ||
+                                         is_punct(g, t - 1, "|") || is_punct(g, t - 1, "&") ||
+                                         is_punct(g, t - 1, "!")));
+        if (!is_punct(g, t + 1, ".") && !find_var(g, var) && !named) continue;
+        status = match_import(g, im, var, t);
+        if (status != DB_OK) return status;
     }
     return DB_OK;
 }
@@ -2729,6 +2936,15 @@ static int has_question(const gql_t *g, size_t at, size_t end)
 {
     for (; at < end; at++)
         if (g->toks[at].kind == T_PARAM && g->sql[g->toks[at].at] == '?') return 1;
+    return 0;
+}
+
+/* Whether a value has a parameter, ? or $name (a binding's column then
+ * takes its property's type). */
+static int has_param(const gql_t *g, size_t at, size_t end)
+{
+    for (; at < end; at++)
+        if (g->toks[at].kind == T_PARAM) return 1;
     return 0;
 }
 
@@ -2866,7 +3082,7 @@ static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t sto
                 }
                 if (column < 0) continue;
                 put(&bind, ", ");
-                if (has_question(g, at, end)) {
+                if (has_param(g, at, end)) {
                     /* Typed as its property is: its own column as the
                      * MATCH found it, or a NULL of a new element's type. */
                     put(&bind, "CASE WHEN FALSE THEN ");
@@ -2881,11 +3097,16 @@ static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t sto
                 put(&bind, "(");
                 status = put_expr(g, &bind, at, end);
                 put(&bind, ")");
-                if (has_question(g, at, end)) put(&bind, " END");
+                if (has_param(g, at, end)) put(&bind, " END");
                 put(&bind, " AS ");
                 put_computed(&bind, column);
             }
         }
+    }
+    if (status == DB_OK) {
+        size_t one;
+        one = 1;
+        status = put_relabels(g, &bind, &one);
     }
     g->bound_mode = 0;
     put(&bind, ", NULL AS \"gql z\"");
@@ -2900,6 +3121,14 @@ static db_status_t return_after_changes(gql_t *g, out_t *o, size_t t, size_t sto
             put(o, text);
         }
         if (!n) put(o, "1 AS gql_one");
+        /* After NEXT, what the part before returned, for the values and
+         * the RETURN to read. */
+        for (c = 0; g->input && c < g->nimport; c++) {
+            put(o, ", gql_n.");
+            put_quoted(o, g->imports[c].name);
+            sprintf(text, " AS \"gql i%lu\"", (unsigned long)c);
+            put(o, text);
+        }
         status = put_source(g, o, NULL, 0);
     }
     if (status == DB_OK) {
@@ -3168,14 +3397,13 @@ static db_status_t compile(gql_t *g, out_t *o, size_t start, size_t stop)
         } else break;
     }
     if (g->input) {
-        status = bind_imports(g, start, stop);
+        status = bind_imports(g, start, stop, change_word(g, t));
         if (status != DB_OK) return status;
     }
     status = resolve_labels(g);
     if (status != DB_OK) return status;
     if (is_kw(g, t, "insert") || is_kw(g, t, "set") || is_kw(g, t, "remove") || is_kw(g, t, "delete") ||
         is_kw(g, t, "detach") || is_kw(g, t, "nodetach")) {
-        if (g->input) return fail(g, t, "a change after NEXT is not supported");
         for (i = 0; i < g->npath; i++)
             if (!one_arm(g, i))
                 return fail(g, t, "a data-changing statement's MATCH names one label for each element");
@@ -3224,7 +3452,7 @@ static void reset(gql_t *g)
     g->verb = 0;
     g->nclause = 0;
     g->bound_mode = 0;
-    g->nchange = g->nfresh = g->computed = 0;
+    g->nchange = g->nfresh = g->computed = g->nrelabel = 0;
     g->nwhere = g->nlet = 0;
     g->naming = 0;
     db_free(g->db, g->input);

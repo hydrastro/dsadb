@@ -49,7 +49,7 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
 | RETURN | `[DISTINCT]` items with `AS`, or `*` (every variable, then every `LET`), aggregates, `GROUP BY`, `ORDER BY`, `OFFSET` or `SKIP`, `LIMIT` |
 | Path variables | `p = (a)-[e]->(b)`, quantified edges included (`p = (a)-[e]->{1,3}(b)`, the vertices between steps included): `p` reads as a JSON array of its elements' keys in order; `PATH_LENGTH(p)` (or `LENGTH(p)`) its edges; `NODES(p)`, `EDGES(p)` and `ELEMENTS(p)` those keys |
-| `NEXT` | `RETURN ... NEXT` then another part (`MATCH`, `OPTIONAL MATCH`, `FILTER`, `LET`, `RETURN`): it reads what the part before returned, an element by its key and label, a value by its name |
+| `NEXT` | `RETURN ... NEXT` then another part (`MATCH`, `OPTIONAL MATCH`, `FILTER`, `LET`, then `RETURN` or changes): it reads what the part before returned, an element by its key and label, a value by its name |
 | Composite queries | queries joined by `UNION`, `EXCEPT` or `INTERSECT` (`DISTINCT` unless `ALL`) and `OTHERWISE` (the left side's rows, or the right side's when it has none), taken from the left |
 | Parameters | `?`, in the order they appear, and `$name` anywhere, one parameter however often named |
 | `EXPLAIN [ANALYZE]` | before the query |
@@ -84,7 +84,10 @@ paths join it on the keys of the elements it returned (`MATCH (a:person)
 RETURN a NEXT MATCH (a)-[:knows]->(b) RETURN b.name`), a value it
 returned is read by name (`RETURN count(*) AS n NEXT RETURN n * 2`), and
 an element it returned keeps its row through an `OPTIONAL MATCH` after
-it. Each part may end in `NEXT` again.
+it. An element read without matching it again (`RETURN a NEXT RETURN
+a.name`) is read by its key, an edge between vertices of its ends'
+labels; a null one, as an `OPTIONAL MATCH` returns, stays a row with
+null properties. Each part may end in `NEXT` again.
 
 A path whose elements may take more than one label is a `UNION ALL` of a
 `GRAPH_TABLE` per assignment of labels that fits (32 at most): each arm
@@ -124,6 +127,11 @@ MATCH (a)-[e:knows]->(b) WHERE e.since < ? DELETE e RETURN count(*) AS gone, min
 MATCH (p:person {name: ?}) DETACH DELETE p RETURN p, p.name;
 INSERT (n:person {id: 6, name: 'fay'}) RETURN n, n.name;
 INSERT (a:person {id: 7})-[e:knows {id: 12}]->(b:person {id: 8}) RETURN a, e, b;
+MATCH (p:person {id: ?}) SET p = {name: 'gil', age: p.age + 1};   -- every other property NULL
+MATCH (p:person) SET p:person REMOVE p:city;                     -- no change: its table is one label
+MATCH (p:person) WHERE p.age > ? RETURN p NEXT SET p.age = p.age + 1;
+MATCH (a:person)-[:knows]->(b) RETURN b, max(a.age) AS oldest NEXT SET b.age = oldest RETURN b, b.age;
+MATCH (a:person {id: 1}), (b:person {id: 3}) RETURN a, b NEXT INSERT (a)-[:knows {id: 13}]->(b);
 ```
 
 GQL's data-changing statements (`INSERT`, `SET`, `REMOVE`, `DELETE`)
@@ -142,6 +150,14 @@ edge fails the statement with G1001 unless it is `DETACH DELETE`, which
 deletes the vertex's edges first (`NODETACH DELETE` is the default
 spelled out). Property names map to the graph's backing columns; a key
 cannot change (0A000), and an unknown property fails with 42703.
+`SET var = {name: value, ...}` sets every property of the element: those
+the map names to its values, every other one its label declares to NULL
+(a map that names a property twice is 42601). A vertex or edge has the
+one label of its table, so `SET var:label` (or `var IS label`) of that
+label and `REMOVE var:label` of another change nothing; any other is a
+graph type violation (G2000) for each binding of the element, as it is
+read: none when the MATCH binds nothing. A new edge whose end the MATCH
+left null (an `OPTIONAL MATCH`) fails with 22004.
 
 A statement runs as one `BEGIN ATOMIC` block: the MATCH once, into a
 temporary table of its bindings (each variable's key, each value that
@@ -161,6 +177,12 @@ reads a property an earlier clause of the statement changed, and a
 clause that uses a variable an earlier DELETE deleted, are refused with
 0A000 rather than given what the MATCH saw. No NEXT follows the changes
 yet.
+
+After `NEXT` the changes take the part before's rows as their bindings:
+its elements (matched again by key, a null one changing nothing), its
+values (`SET b.age = oldest`), and this part's own MATCH, as after any
+MATCH. The block or the RETURN's query reads the part before as a
+derived table, once.
 
 A RETURN may follow the changes, one row per binding the MATCH found:
 what it reads of an element the changes wrote is as they left it, and an
@@ -183,11 +205,10 @@ INSERTs make (0A000): their rows are not tied to bindings.
 
 ## Not yet
 
-Several paths in one `OPTIONAL MATCH`, a change after `NEXT`, a NEXT
-after a RETURN that follows changes, the new elements of a MATCH's INSERT
-in its RETURN, `SET` of labels or of whole property maps, and graph types. The two-language design keeps the
-semantic layer shared: these come as extensions of the same
-compilation.
+Several paths in one `OPTIONAL MATCH`, a NEXT after a RETURN that
+follows changes, the new elements of a MATCH's INSERT in its RETURN, and
+graph types. The two-language design keeps the semantic layer shared:
+these come as extensions of the same compilation.
 
 tests/gql.py checks every form above against a Python model of random
 graphs with two vertex and two edge labels, the result column names, a row

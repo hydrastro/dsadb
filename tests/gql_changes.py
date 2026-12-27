@@ -483,13 +483,221 @@ class Run:
             return rows
         return text, (), apply
 
+    def after_next(self):
+        """Changes in the part after NEXT, of the elements and with the
+        values the part before returned: as the same changes after the
+        part before's MATCH."""
+        rng = self.rng
+        name, other, age, year = rng.choice(NAMES), rng.choice(NAMES), rng.randint(1, 90), rng.randint(1990, 2025)
+        kind = rng.randrange(8)
+        if kind == 0:
+            low, delta = rng.randint(0, 80), rng.randint(-5, 5)
+            text = "MATCH (p:person) WHERE p.age > ? RETURN p NEXT SET p.age = p.age + %d" % delta
+
+            def apply(m):
+                for p in m.person.values():
+                    if p[1] is not None and p[1] > low:
+                        p[1] += delta
+            return text, (low,), apply
+        if kind == 1:
+            # Each friend takes the age of whom knows it: two different
+            # ones make it ambiguous.
+            text = ("MATCH (a:person {name: %s})-[:knows]->(b:person) RETURN b, a.age AS y "
+                    "NEXT SET b.age = y" % lit(name))
+
+            def apply(m):
+                values = {}
+                for a, b, _ in m.knows.values():
+                    if a in m.person and b in m.person and m.person[a][0] == name:
+                        values.setdefault(b, set()).add(m.person[a][1])
+                if any(len(v) > 1 for v in values.values()):
+                    raise Fail("21000")
+                for b, v in values.items():
+                    m.person[b][1] = v.pop()
+            return text, (), apply
+        if kind == 2:
+            text = "MATCH (p:person {name: ?}) RETURN p NEXT DETACH DELETE p"
+
+            def apply(m):
+                gone = {p for p, v in m.person.items() if v[0] == name}
+                for k in [k for k, v in m.knows.items() if v[0] in gone or v[1] in gone]:
+                    del m.knows[k]
+                for k in [k for k, v in m.lives.items() if v[0] in gone]:
+                    del m.lives[k]
+                for p in gone:
+                    del m.person[p]
+            return text, (name,), apply
+        if kind == 3:
+            base = self.fresh()
+            self.next_id += 1000
+            text = ("MATCH (a:person {name: %s}), (b:person {name: %s}) RETURN a, b, a.age AS y "
+                    "NEXT INSERT (a)-[:knows {id: a.id * 7 + b.id * 13 + %d, since: y}]->(b)"
+                    % (lit(name), lit(other), base))
+
+            def apply(m):
+                for x in sorted(m.person):
+                    for y in sorted(m.person):
+                        if m.person[x][0] == name and m.person[y][0] == other:
+                            kid = x * 7 + y * 13 + base
+                            if kid in m.knows:
+                                raise Fail("23505")
+                            m.knows[kid] = [x, y, m.person[x][1]]
+            return text, (), apply
+        if kind == 4:
+            text = ("MATCH (p:person {name: %s}) RETURN p, p.age AS old NEXT SET p.age = %d "
+                    "RETURN p, old, p.age ORDER BY p" % (lit(name), age))
+
+            def apply(m):
+                rows = []
+                for p in sorted(m.person):
+                    if m.person[p][0] == name:
+                        rows.append((p, m.person[p][1], age))
+                        m.person[p][1] = age
+                return rows
+            return text, (), apply
+        if kind == 5:
+            text = ("MATCH (a)-[e:knows]->(b) WHERE e.since < %d RETURN e NEXT DELETE e "
+                    "RETURN count(*) AS n, min(e.since) AS first" % year)
+
+            def apply(m):
+                rows = [k for k, v in m.knows.items()
+                        if v[0] in m.person and v[1] in m.person and v[2] is not None and v[2] < year]
+                first = min(m.knows[k][2] for k in rows) if rows else None
+                for k in rows:
+                    del m.knows[k]
+                return [(len(rows), first)]
+            return text, (), apply
+        if kind == 6:
+            # Who lives nowhere returns a null city: no change for it.
+            city = rng.choice(["rome", "oslo", "lima", "kyiv"])
+            text = ("MATCH (p:person {name: %s}) OPTIONAL MATCH (p)-[:lives]->(c:city) RETURN p, c "
+                    "NEXT SET c.name = %s, p.age = %d RETURN p, c ORDER BY p, c" % (lit(name), lit(city), age))
+
+            def apply(m):
+                rows = []
+                for p in sorted(m.person):
+                    if m.person[p][0] != name:
+                        continue
+                    places = sorted(c for w, c in m.lives.values() if w == p and c in m.city)
+                    rows += [(p, c) for c in places] or [(p, None)]
+                for p, c in rows:
+                    m.person[p][1] = age
+                    if c is not None:
+                        m.city[c][0] = city
+                return rows
+            return text, (), apply
+        base = self.fresh()
+        self.next_id += 1000
+        text = "MATCH (p:person {name: %s}) RETURN count(*) AS n NEXT INSERT (:city {id: n + %d, name: 'c'})" % (
+            lit(name), base)
+
+        def apply(m):
+            cid = sum(1 for v in m.person.values() if v[0] == name) + base
+            if cid in m.city:
+                raise Fail("23505")
+            m.city[cid] = ["c"]
+        return text, (), apply
+
+    def whole_map(self):
+        """SET var = {map}: the map's properties, every other one the
+        label declares NULL; then a RETURN reads them as they are."""
+        rng = self.rng
+        name, new, age, year = rng.choice(NAMES), rng.choice(NAMES), rng.randint(1, 90), rng.randint(1990, 2025)
+        kind = rng.randrange(5)
+        if kind == 0:
+            text = "MATCH (p:person {name: %s}) SET p = {name: ?, age: ?}" % lit(name)
+
+            def apply(m):
+                for p in m.person.values():
+                    if p[0] == name:
+                        p[0], p[1] = new, age
+            return text, (new, age), apply
+        if kind == 1:
+            text = "MATCH (p:person {name: %s}) SET p = {age: p.age + 1}" % lit(name)
+
+            def apply(m):
+                for p in m.person.values():
+                    if p[0] == name:
+                        p[0], p[1] = None, None if p[1] is None else p[1] + 1
+            return text, (), apply
+        if kind == 2:
+            text = "MATCH (p:person {name: %s}) SET p = {} RETURN p, p.name, p.age ORDER BY p" % lit(name)
+
+            def apply(m):
+                rows = []
+                for p in sorted(m.person):
+                    if m.person[p][0] == name:
+                        m.person[p] = [None, None]
+                        rows.append((p, None, None))
+                return rows
+            return text, (), apply
+        if kind == 3:
+            text = "MATCH (a:person {name: %s})-[e:knows]->(b) SET e = {since: %d}, b = {name: a.name}" % (
+                lit(name), year)
+
+            def apply(m):
+                rows = [(k, v[1]) for k, v in sorted(m.knows.items())
+                        if v[0] in m.person and v[1] in m.person and m.person[v[0]][0] == name]
+                for k, b in rows:
+                    m.knows[k][2] = year
+                    m.person[b] = [name, None]
+            return text, (), apply
+        text = ("MATCH (p:person {name: %s}) RETURN p NEXT SET p = {name: %s} RETURN p, p.name, p.age ORDER BY p"
+                % (lit(name), lit(new)))
+
+        def apply(m):
+            rows = []
+            for p in sorted(m.person):
+                if m.person[p][0] == name:
+                    m.person[p] = [new, None]
+                    rows.append((p, new, None))
+            return rows
+        return text, (), apply
+
+    def relabel(self):
+        """SET and REMOVE of labels: a table is one label, so a SET of
+        its own and a REMOVE of another change nothing, and the others
+        fail with G2000 when the MATCH binds an element."""
+        rng = self.rng
+        name, age = rng.choice(NAMES), rng.randint(1, 90)
+        kind = rng.randrange(4)
+        exists = any(v[0] == name for v in self.m.person.values())
+        if kind == 0:
+            text = "MATCH (p:person {name: %s}) SET p:person, p IS person, p.age = %d" % (lit(name), age)
+
+            def apply(m):
+                for p in m.person.values():
+                    if p[0] == name:
+                        p[1] = age
+            return text, (), apply
+        if kind == 1:
+            text = "MATCH (p:person {name: %s}) REMOVE p:city, p.age RETURN count(*)" % lit(name)
+
+            def apply(m):
+                n = 0
+                for p in m.person.values():
+                    if p[0] == name:
+                        p[1] = None
+                        n += 1
+                return [(n,)]
+            return text, (), apply
+        text = ("MATCH (p:person {name: %s}) SET p.age = %d, p:city" % (lit(name), age) if kind == 2 else
+                "MATCH (p:person) WHERE p.name = %s REMOVE p:person RETURN p LIMIT 1" % lit(name))
+
+        def apply(m):
+            if exists:
+                raise Fail("G2000")
+            return None if kind == 2 else []
+        return text, (), apply
+
     def step(self):
         rng = self.rng
         maker = rng.choice([self.insert_person, self.insert_person, self.insert_pair, self.insert_city,
                             self.match_insert, self.lives_in, self.set_age, self.set_name, self.set_from_friend,
                             self.remove_age, self.set_since, self.delete_edges, self.several, self.several,
                             lambda: self.delete_people(True), lambda: self.delete_people(False),
-                            self.returning, self.returning, self.returning])
+                            self.returning, self.returning, self.returning, self.after_next, self.after_next,
+                            self.whole_map, self.relabel])
         text, params, apply = maker()
         trial = self.m.copy()
         try:
@@ -533,7 +741,21 @@ def rules(dsadb, checks):
     for sql, state in (("MATCH (p:person) SET p.id = 5", "0A000"),
                        ("MATCH (p:person) SET q.age = 5", "42601"),
                        ("MATCH (p:person) SET p.height = 5", "42703"),
-                       ("MATCH (p:person) SET p:city", "42601"),
+                       ("MATCH (p:person) SET p:city", "G2000"),
+                       ("MATCH (p:person) SET p:planet", "G2000"),
+                       ("MATCH (p:person) REMOVE p:PERSON", "G2000"),
+                       ("MATCH (p:person) SET p:city&person", "42601"),
+                       ("MATCH (p:person) SET p:city:person", "42601"),
+                       ("MATCH (p:person) SET p = {id: 3}", "0A000"),
+                       ("MATCH (p:person) SET p = {height: 3}", "42703"),
+                       ("MATCH (p:person) SET p = {name: 'a', name: 'b'}", "42601"),
+                       ("MATCH (p:person) SET p = 5", "42601"),
+                       ("MATCH (p:person) OPTIONAL MATCH (p)-[:knows]->(q) RETURN p, q NEXT INSERT (q)-[:knows]->(p)",
+                        "22004"),
+                       ("MATCH (p:person) OPTIONAL MATCH (p)-[:knows]->(q) INSERT (q)-[:knows]->(p)", "22004"),
+                       ("MATCH (p:person) RETURN p.age AS n NEXT SET n.age = 1", "42601"),
+                       ("MATCH (p:person) RETURN p NEXT SET p.age = 1 NEXT RETURN p", "42601"),
+                       ("MATCH (p:person) RETURN p NEXT SET p.age = 1 UNION MATCH (q:person) RETURN q", "42601"),
                        ("INSERT (:planet {id: 1})", "42704"),
                        ("INSERT (a:person {id: 7})-[:knows {id: 1}]-(b:person {id: 8})", "42601"),
                        ("INSERT (a:person {id: 7})-[:lives {id: 1}]->(b:person {id: 8})", "42601"),
@@ -548,6 +770,15 @@ def rules(dsadb, checks):
         got = failure(db, sql)
         checks.eq(got, state, sql)
     checks.eq(db.execute("SELECT * FROM person ORDER BY id"), [(1, "ann", 30), (2, "bob", 40)], "nothing changed")
+    # What a label refuses fails only when the MATCH binds an element,
+    # whichever row binds it first.
+    for sql in ("MATCH (p:person {name: 'nobody'}) SET p:city", "MATCH (p:person) REMOVE p:city, p:planet",
+                "MATCH (p:person) SET p:person, p IS PERSON, p:\"person\" RETURN count(*)"):
+        checks.eq(failure(db, sql), None, sql)
+    checks.eq(failure(db, "MATCH (p:person) WHERE p.name = 'bob' SET p:city RETURN p LIMIT 1"), "G2000",
+              "a refused label in a row the RETURN does not reach")
+    checks.eq(failure(db, "MATCH (p:person {id: 1}) RETURN p NEXT SET p:city RETURN p.age"), "G2000",
+              "a refused label after NEXT")
     # Edges without a key take generated ones, one per binding.
     checks.eq(db.execute("SELECT a, b FROM knows ORDER BY a, b"), [(1, 1), (1, 2), (2, 1), (2, 2)], "generated keys")
     # Privileges and row policies are SQL's.
@@ -629,6 +860,15 @@ def returned(dsadb, checks):
                          "RETURN a, a.name, e, e.since, b, c.name", ("eve",)),
               [(8, "eve", 11, 2001, 9, "rome")], "INSERTs alone, every new element")
     checks.eq(db.execute("SELECT id, who, place FROM lives"), [(4, 8, 5)], "the last edge made")
+    # $name parameters, in the block and in a RETURN after changes.
+    checks.eq(db.execute("MATCH (p:person {id: $who}) SET p.age = p.age + $d, p.name = $n",
+                         {"who": 8, "d": 1, "n": "x"}), [], "$name parameters in the block")
+    checks.eq(db.execute("MATCH (p:person {id: $who}) SET p.age = coalesce(p.age, 0) + $d RETURN p.name, p.age",
+                         {"who": 8, "d": 2}), [("x", 2)], "$name parameters in a RETURN after changes")
+    checks.eq(db.execute("MATCH (p:person {id: 8}) RETURN p, p.age AS was NEXT SET p = {name: $n, age: was * 10} "
+                         "RETURN p.name, p.age, was", {"n": "y"}), [("y", 20, 2)], "a whole map after NEXT")
+    checks.eq(db.execute("MATCH ()-[e:knows]->() RETURN e NEXT SET e = {} RETURN e, e.since"), [(11, None)],
+              "an edge's map after NEXT")
     db.execute("CREATE USER viewer")
     db.execute("GRANT SELECT ON person TO viewer")
     db.execute("SET SESSION AUTHORIZATION viewer")
