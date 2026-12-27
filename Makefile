@@ -517,6 +517,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/index_advice.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/ledger.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/arrow.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/internal_values.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/gql_changes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/incremental.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/unique_join.py $(abspath $(PYTHON_MODULE))

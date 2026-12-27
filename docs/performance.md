@@ -626,6 +626,29 @@ nix run . -- --memory-limit 65536 --memory-stats --scan-snapshot accounts.snap a
 nix run . -- --database demo.db --memory-stats -e 'SELECT count(*) FROM accounts;'
 ```
 
+## Rows between a statement's own queries
+
+A statement that reads another query's rows takes them as the values
+the query computed: INSERT ... SELECT and CREATE TABLE ... AS, COPY ...
+FROM (an INSERT of the file's rows), [Arrow imports](embedding.md#arrow),
+MERGE's source, the inputs of UNION, INTERSECT and EXCEPT, a recursive
+query's steps, derived tables, and the queries of routines and
+triggers. Their numbers, datetimes and intervals no longer pass through
+text between the two: the inner query's batch holds the values
+themselves. On 500,000 rows of BIGINT, DECIMAL(12,2), TIMESTAMP, TEXT
+and DOUBLE PRECISION here:
+
+| | before | now |
+| --- | --- | --- |
+| CREATE TABLE ... AS SELECT | 460 ms | 132 ms |
+| INSERT ... SELECT | 473 ms | 135 ms |
+| COPY ... FROM a CSV file | 717 ms | 430 ms |
+| UNION of two of the columns | 760 ms | 651 ms |
+| EXCEPT of the same | 684 ms | 602 ms |
+
+`tests/internal_values.py` sends random tables of every type, NULLs and
+unconstrained NUMERIC's own scales included, through each of them.
+
 ## Grouping wide and computed strings
 
 Group runs store counted TEXT bytes, including embedded NULs and the CHAR

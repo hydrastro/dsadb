@@ -67,6 +67,8 @@ static db_status_t input_next(db_stmt_t *s, db_set_t *node)
     }
     if (!node->opened) {
         status = db_correlate_arm(s, node->input);
+        /* Its rows come back as values, not text read again. */
+        if (status == DB_OK) status = db_raw_bits(node->input, DB_RAW_REALS | DB_RAW_VALUES);
         if (status == DB_OK) status = db_execute_at(node->input, &s->clock_value);
         if (status != DB_OK) return status;
         node->opened = 1;

@@ -199,9 +199,9 @@ YEAR TO MONTH; interval_day_time and month_day_nano PostgreSQL's
 INTERVAL; lists of any of these arrays; null TEXT; a dictionary its
 values. Nanoseconds are cut to microseconds. NaN and the infinities are
 refused, as structs, maps, unions and lists of lists are (0A000). A
-million rows of the five columns above import in 1.2 s here, a little
-slower than `INSERT ... SELECT` inside the database (0.9 s) and faster
-than `COPY` of the same rows as CSV (1.5 s). The same connection's own
+million rows of the five columns above import in 0.55 s here, against
+0.36 s for `INSERT ... SELECT` inside the database and 0.89 s for `COPY`
+of the same rows as CSV. The same connection's own
 `arrow()` stream cannot be imported while its cursor still reads
 (55006); `CREATE TABLE ... AS SELECT` copies inside one database.
 `tests/arrow.py` compares every type, NULLs included, with the tuples,

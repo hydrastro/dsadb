@@ -323,7 +323,8 @@ static db_status_t single_value(db_stmt_t *s, db_value_t *out)
     const db_batch_t *b;
     db_status_t status;
     db_value_clear(out);
-    status = db_execute(s);
+    status = db_raw_bits(s, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute(s);
     if (status != DB_OK) return status;
     status = db_next(s, &b);
     if (status == DB_ROW) return db_vector_cell(s->db, &b->columns[0], 0, out);

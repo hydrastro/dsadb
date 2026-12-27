@@ -518,7 +518,8 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
 static db_status_t first_row(db_stmt_t *s, const db_batch_t **batch)
 {
     db_status_t status;
-    status = db_execute(s);
+    status = db_raw_bits(s, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute(s);
     if (status != DB_OK) return status;
     do status = db_next(s, batch);
     while (status == DB_ROW && !(*batch)->row_count);
@@ -594,7 +595,8 @@ static db_status_t read_rows(run_t *x, db_stmt_t *s, rows_t *r)
     rows_clear(x->db, r);
     r->width = db_column_count(s);
     capacity = 0;
-    status = db_execute(s);
+    status = db_raw_bits(s, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute(s);
     while (status == DB_OK) {
         status = db_next(s, &batch);
         if (status == DB_DONE) { status = DB_OK; break; }
@@ -848,7 +850,8 @@ static db_status_t run_call(run_t *x, db_psm_t *n)
     db_status_t status;
     size_t i;
     s = n->stmt;
-    status = db_execute(s);
+    status = db_raw_bits(s, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute(s);
     /* The OUT arguments' row; result sets returned to a routine close. */
     if (status != DB_OK || !s->returning) { db_reset(s); return status; }
     do status = db_next(s, &batch);

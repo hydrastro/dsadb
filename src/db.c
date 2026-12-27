@@ -2362,7 +2362,10 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
     db_value_clear(out);
     if (!v->valid[i]) return DB_OK;
     if (!db_is_string(v->type) && v->texts && v->texts[i].size == DB_RAW_CELL) {
-        memcpy(out, v->texts[i].data, sizeof(*out));     /* DB_RAW_VALUES */
+        /* DB_RAW_VALUES: the value, of the column's type as its text
+         * would have been read. */
+        memcpy(out, v->texts[i].data, sizeof(*out));
+        if (out->type != v->type && out->type != DB_NULL) db_widen(out, v->type);
         return DB_OK;
     }
     out->type = v->type;
@@ -2496,9 +2499,12 @@ static db_copy_t *copy_file(db_stmt_t *source)
 /* The INSERT's source run, a COPY's file read copy_rows rows at a time. */
 static db_status_t source_start(db_stmt_t *stmt, db_copy_t **copy)
 {
+    db_status_t status;
     *copy = copy_file(stmt->insert_source);
     if (*copy) (*copy)->piece_rows = (size_t)stmt->db->settings[DB_SETTING_COPY_ROWS];
-    return db_execute_at(stmt->insert_source, &stmt->clock_value);
+    /* Its rows reach insert_rows as values, not text read back. */
+    status = db_raw_bits(stmt->insert_source, DB_RAW_REALS | DB_RAW_VALUES);
+    return status == DB_OK ? db_execute_at(stmt->insert_source, &stmt->clock_value) : status;
 }
 
 /* The source's next batch: past its last, while a COPY's file goes on,
@@ -3769,6 +3775,7 @@ static db_status_t run_arm(db_stmt_t *s, db_stmt_t *owner, db_stmt_t *arm, db_ta
     db_page_scan_stats_t pages;
     db_status_t status;
     status = db_correlate_arm(owner, arm);
+    if (status == DB_OK) status = db_raw_bits(arm, DB_RAW_REALS | DB_RAW_VALUES);
     if (status == DB_OK) status = db_execute_at(arm, &s->clock_value);
     if (status != DB_OK) return status;
     while ((status = db_next(arm, &batch)) == DB_ROW) {
@@ -4479,7 +4486,8 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         status = time_bound(s, d);
         if (status != DB_OK) return status;
     }
-    status = db_execute_at(d->query, &s->clock_value);
+    status = db_raw_bits(d->query, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute_at(d->query, &s->clock_value);
     if (status == DB_OK && d->query->delta == DELTA_FINAL) {
         status = db_check_final(d->query, offset);
         if (status != DB_OK) db_reset_keep(d->query);
@@ -5812,8 +5820,9 @@ static db_status_t create_from_query(db_stmt_t *s)
     }
     if (ds_rh_map_contains(&db->catalog, &s->table_name))
         return db_fail(db, DB_CONSTRAINT, 0, "table already exists");
-    if (s->no_data) status = check_execution(s->insert_source);
-    else status = db_execute_at(s->insert_source, &s->clock_value);
+    status = db_raw_bits(s->insert_source, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK && s->no_data) status = check_execution(s->insert_source);
+    else if (status == DB_OK) status = db_execute_at(s->insert_source, &s->clock_value);
     if (status != DB_OK) goto done;
     for (i = 0; i < s->insert_width; i++) {
         db_column_t *column;
@@ -6279,6 +6288,7 @@ static db_status_t execute_merge(db_stmt_t *s)
     touched = (unsigned char *)db_calloc(db, ds_vec_size(&t->rows) + 1, 1);
     if (!touched) return db_alloc_error(db);
     status = ds_vec_reserve(&db->journal, mark + 3) == DS_OK ? DB_OK : db_alloc_error(db);
+    if (status == DB_OK) status = db_raw_bits(q, DB_RAW_REALS | DB_RAW_VALUES);
     if (status == DB_OK) status = db_execute_at(q, &s->clock_value);
     while (status == DB_OK && (status = db_next(q, &b)) == DB_ROW) {
         status = DB_OK;
