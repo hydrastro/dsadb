@@ -23,6 +23,13 @@ db.users.deleteMany({});
 
 db.users.createIndex({name: 1});                      // strings and Booleans
 db.users.createIndex({age: 1}, {kind: "number"});     // numbers and their ranges
+
+db.users.aggregate([
+  {$match: {age: {$gte: 18}}},
+  {$group: {_id: "$address.city", people: {$sum: 1}, oldest: {$max: "$age"}, names: {$push: "$name"}}},
+  {$sort: {people: -1, _id: 1}},
+  {$limit: 5}
+]);
 db.users.drop();
 ```
 
@@ -80,6 +87,82 @@ SELECT json_set('{"a":1}', '$.b.c', '[true]');              -- {"a":1,"b":{"c":[
 SELECT json_remove('{"a":1,"b":2}', '$.a');                 -- {"b":2}
 ```
 
+## The aggregation pipeline
+
+`aggregate([stage, ...])` compiles a pipeline into one SQL query: each
+stage a query over the one before, the documents in the order the
+stages leave them (the table's at first). It returns one column,
+`doc`.
+
+| stage | |
+| --- | --- |
+| `$match` | a filter, as `find`'s, and `{$expr: expression}` for an expression's truth (`find` takes `$expr` too) |
+| `$sort`, `$skip`, `$limit`, `$sample` | as `find`'s; `$sample: {size: n}` in a random order |
+| `$project` | fields included (`1`, `true`, dotted names or nested objects of them, computed fields) or excluded (`0`); `_id` kept unless excluded |
+| `$addFields`, `$set` | computed fields, dotted ones through objects; a missing value removes the field |
+| `$unset` | a name or names |
+| `$replaceRoot`, `$replaceWith` | the document an expression makes (an error for anything else) |
+| `$group` | `_id` an expression (missing as null), accumulators `$sum` `$avg` `$min` `$max` `$first` `$last` `$push` `$addToSet` `$count` `$stdDevPop` `$stdDevSamp` |
+| `$sortByCount` | the groups of an expression, the largest first |
+| `$count` | one document of the count (none for no documents) |
+| `$unwind` | an array's elements, with `includeArrayIndex` and `preserveNullAndEmptyArrays` |
+| `$lookup` | `from`, `localField`, `foreignField`, `as`: an array on either side matches by its elements, null and missing match each other |
+| `$unionWith` | another collection's documents after these, through a pipeline of its own |
+| `$facet` | one document of each sub-pipeline's documents, every one over the same input |
+
+Expressions are field paths (`"$a.b"`, `"$$ROOT"`, `"$$REMOVE"`),
+literals (`$literal` for a value that would read as an operator or a
+flag), objects and arrays of expressions, and these operators:
+
+| | |
+| --- | --- |
+| arithmetic | `$add` `$subtract` `$multiply` `$divide` `$mod` `$pow` `$abs` `$ceil` `$floor` `$sqrt` `$exp` `$ln` `$trunc` `$round` (half to even) |
+| strings | `$concat` `$toUpper` `$toLower` `$strLenCP` `$substrCP` |
+| comparison | `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$cmp`, in MongoDB's order across types |
+| logic | `$and` `$or` `$not` `$cond` `$switch` `$ifNull` |
+| arrays | `$size` `$arrayElemAt` `$in` `$isArray` `$concatArrays` |
+| types | `$type` `$toString` `$toDouble` `$toInt` `$toLong` `$toBool` |
+
+They follow MongoDB's rules: arithmetic of null or a missing field is
+null and of a string an error, as is a division by zero; `$concat` of a
+number is an error, `$toUpper` of null is `""`; truth is false for
+`null`, `false`, `0` and missing values. Comparisons order missing
+before null, then numbers, strings, objects, arrays and Booleans, and
+compare objects field by field and arrays element by element, as
+MongoDB does; equality is the same comparison, so `1` equals `1.0` and
+missing equals only missing.
+
+Field paths follow objects, not arrays: `"$items.price"` of an array
+`items` is missing, as in this API's filters, where MongoDB would
+collect each element's price. A dotted `$addFields` or `$project` field
+under an array leaves the array as it is. `$out`, `$merge`,
+`$graphLookup`, `$bucket`, `$setWindowFields`, a `$lookup` with a
+pipeline, `$map`, `$filter`, `$reduce` and variables other than those
+above are not supported, and are errors.
+
+The values are read by SQL functions that take a document value's JSON
+text (NULL for a missing one) and give MongoDB's answer: usable in plain
+SQL too.
+
+```sql
+SELECT dsadb_doc_compare('{"a": 1}', '{"a": 1.0}');        -- 0
+SELECT dsadb_doc_compare('[2]', '[10]');                    -- -1
+SELECT dsadb_doc_type('{"$oid": "65a1b2c3d4e5f60718293a01"}');  -- objectId
+SELECT dsadb_doc_round(2.5, 0), dsadb_doc_round(3.5, 0);   -- 2, 4
+SELECT dsadb_doc_matches('[1, 2]', '[2, 3]');               -- true
+```
+
+| function | |
+| --- | --- |
+| `dsadb_doc_rank(j)` | 0 missing, 1 null, 2 numbers, 3 strings, 4 objects, 5 arrays, 6 Booleans |
+| `dsadb_doc_compare(a, b)` | -1, 0 or 1 in MongoDB's order |
+| `dsadb_doc_number(j, strict)`, `dsadb_doc_string(j, mode)` | a number's value, a string's text: NULL for another type, or an error when strict (`mode` 2 coerces null to `""` and a number to its text, 3 refuses null) |
+| `dsadb_doc_truth(j)`, `dsadb_doc_type(j)` | MongoDB's truth, and `$type`'s name |
+| `dsadb_doc_size(j)`, `dsadb_doc_element(a, i)`, `dsadb_doc_in(v, a)`, `dsadb_doc_concat(a, b)` | `$size`, `$arrayElemAt`, `$in`, `$concatArrays` |
+| `dsadb_doc_if_null(a, b)`, `dsadb_doc_to_string(j)`, `dsadb_doc_to_number(j, whole)` | `$ifNull`, `$toString`, `$toDouble` and `$toInt` |
+| `dsadb_doc_round(x, places)`, `dsadb_doc_check(x, code)` | rounding half to even; `x` if a whole number (1) or a whole number not below 0 (2) |
+| `dsadb_doc_matches(local, foreign)` | `$lookup`'s equality |
+
 ## Indexes
 
 `createIndex({field: 1})` indexes the field's text, which serves
@@ -126,9 +209,8 @@ the API's (made by its first insert, with a unique index on `_id`), and
 `insert`, `find` (filter, sort, projection, skip, limit, batches through
 `getMore`), `update` (operators or a replacement, `multi`, `upsert` with
 `$setOnInsert`), `delete`, `findAndModify`, `count`, `distinct`,
-`aggregate` of the stages a find has (`$match`, `$sort`, `$skip`,
-`$limit`, `$project`) and of a `$group` counting documents (drivers'
-`count_documents`), `create`, `drop`, `dropDatabase`, `listDatabases`,
+`aggregate` (the [pipeline](#the-aggregation-pipeline), its documents
+in batches), `create`, `drop`, `dropDatabase`, `listDatabases`,
 `listCollections`, `createIndexes`, `listIndexes` and `dropIndexes` run,
 with the handshake and session commands a driver sends.
 
@@ -147,16 +229,23 @@ write error, and an ordered command stops there as MongoDB's does. A
 command that waits for another transaction's row lock runs again, whole,
 once that one ends. `nModified` counts the documents matched. A
 transaction of MongoDB's (`startTransaction`) is refused as a standalone
-server refuses it; so are update pipelines, the other aggregation stages
-(the next part of this API), SCRAM logins and compressed messages.
+server refuses it; so are update pipelines, `$out` and `$merge` (the
+pipeline only reads), `explain`, SCRAM logins and compressed messages.
 
 ## Tests
+
+`tests/aggregate.py` runs random pipelines of every stage, with random
+expressions of every operator, over random collections (numbers,
+strings, nulls, missing fields, arrays, nested objects, `$lookup` keys
+of each kind), against a model of these rules: each pipeline's
+documents, in order where the pipeline defines one; and each error.
 
 `tests/mongowire.py` speaks the protocol with a codec of its own
 (handshakes, sequences of documents, batches and cursors, every command
 above, write errors, a message asking no reply, a malformed one) and,
 with pymongo, runs random documents of every BSON type through the
-driver's calls against a model of these rules, and an update waiting
+driver's calls against a model of these rules, aggregate.py's random
+pipelines through the driver against its model, and an update waiting
 for a PostgreSQL connection's row lock.
 `tests/document.py` runs random collections, filters of every operator
 nested under `$and`, `$or`, `$nor` and `$not`, sorts with skip and limit,

@@ -657,6 +657,11 @@ int db_bson_to_json(const unsigned char *doc, size_t n, db_bson_out_t *out)
     return document_json(doc, n, out, 0, 0);
 }
 
+int db_bson_array_to_json(const unsigned char *doc, size_t n, db_bson_out_t *out)
+{
+    return document_json(doc, n, out, 1, 0);
+}
+
 /* ---- JSON to BSON ------------------------------------------------------ */
 
 typedef struct jnode {

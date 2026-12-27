@@ -1674,122 +1674,68 @@ static void mg_count(server_t *s, client_t *c, mg_command_t *m)
     mg_ok(s, c, &r, top);
 }
 
-/* aggregate: the stages a find has ($match, $sort, $skip, $limit,
- * $project), and a count: $group of a constant _id with {$sum: 1}, as
- * drivers count documents. The full pipeline is the Document API's next
- * part. */
+/* aggregate: the pipeline, compiled by the Document API's aggregate
+ * (every stage and expression it has); a cursor of its documents. $out
+ * and $merge are refused, the pipeline only reading, and so is explain. */
 static void mg_aggregate(server_t *s, client_t *c, mg_command_t *m)
 {
-    mg_elem_t pipeline, stage, op;
-    const unsigned char *match, *sort, *project;
-    size_t mn, sn, pn, at, inner;
-    long skip, limit, batch;
-    int counting, missing;
-    char count_field[128];
-    mg_elem_t group_id;
-    char ns[200];
+    mg_elem_t pipeline, stage, op, cursor, size;
+    db_bson_out_t q;
+    db_status_t status;
     mg_rows_t rows;
-    db_bson_out_t r;
-    match = sort = project = mg_empty;
-    mn = sn = pn = 5;
-    skip = limit = 0;
-    counting = 0;
-    memset(&group_id, 0, sizeof(group_id));
-    if (!mg_find(m->body, m->body_size, "pipeline", &pipeline) || pipeline.type != 0x04) {
+    size_t at, inner;
+    long batch;
+    int missing;
+    char ns[200];
+    if (!mg_find(m->body, m->body_size, "pipeline", &pipeline) || pipeline.type != 0x04 ||
+        !mg_sound(pipeline.value, pipeline.size)) {
         mg_error(s, c, 9, "aggregate takes a pipeline");
+        return;
+    }
+    if (mg_find(m->body, m->body_size, "explain", &op) && mg_truthy(&op)) {
+        mg_error(s, c, 2, "explain is not supported here");
         return;
     }
     at = 4;
     while (mg_next(pipeline.value, pipeline.size, &at, &stage)) {
-        if (stage.type != 0x03 || counting) goto unsupported;
         inner = 4;
-        if (!mg_next(stage.value, stage.size, &inner, &op)) goto unsupported;
-        if (!strcmp(op.key, "$match") && op.type == 0x03 && mn == 5 && sn == 5 && !skip && !limit) {
-            match = op.value;
-            mn = op.size;
-        } else if (!strcmp(op.key, "$sort") && op.type == 0x03 && !skip && !limit) {
-            sort = op.value;
-            sn = op.size;
-        } else if (!strcmp(op.key, "$skip") && !limit) skip += mg_long(&op, 0);
-        else if (!strcmp(op.key, "$limit")) limit = limit ? (mg_long(&op, 0) < limit ? mg_long(&op, 0) : limit)
-                                                        : mg_long(&op, 0);
-        else if (!strcmp(op.key, "$project") && op.type == 0x03) {
-            project = op.value;
-            pn = op.size;
-        } else if (!strcmp(op.key, "$group") && op.type == 0x03) {
-            /* {_id: <constant>, n: {$sum: 1}} */
-            size_t g;
-            mg_elem_t f, sum;
-            int fields;
-            g = 4;
-            fields = 0;
-            while (mg_next(op.value, op.size, &g, &f)) {
-                if (!strcmp(f.key, "_id")) {
-                    if (f.type == 0x02 && mg_string(&f)[0] == '$') goto unsupported;
-                    if (f.type == 0x03) goto unsupported;
-                    group_id = f;
-                } else {
-                    size_t k;
-                    k = 4;
-                    if (f.type != 0x03 || !mg_next(f.value, f.size, &k, &sum) || strcmp(sum.key, "$sum") ||
-                        mg_long(&sum, 0) != 1 || strlen(f.key) >= sizeof(count_field))
-                        goto unsupported;
-                    strcpy(count_field, f.key);
-                    fields++;
-                }
-            }
-            if (fields != 1 || !group_id.key) goto unsupported;
-            counting = 1;
-        } else goto unsupported;
+        if (stage.type == 0x03 && mg_next(stage.value, stage.size, &inner, &op) &&
+            (!strcmp(op.key, "$out") || !strcmp(op.key, "$merge"))) {
+            mg_error(s, c, 2, "$out and $merge are not supported here: the pipeline only reads");
+            return;
+        }
     }
     if (!mg_use(s, c, m->db, 0, &missing)) return;
     mg_ns(ns, sizeof(ns), m->db, m->collection);
-    if (counting) {
-        long count;
-        size_t top, cursor, array;
-        count = 0;
-        if (!missing && !mg_count_of(s, c, m->collection, match, mn, &count)) return;
-        count -= skip;
-        if (count < 0) count = 0;
-        if (limit > 0 && count > limit) count = limit;
-        top = mg_begin_reply(&r);
-        cursor = mw_doc(&r, "cursor", 0);
-        array = mw_doc(&r, "firstBatch", 1);
-        if (count > 0) {
-            size_t one;
-            one = mw_doc(&r, "0", 0);
-            mw_elem(&r, "_id", &group_id);
-            mw_int32(&r, count_field, count);
-            mw_close(&r, one);
-        }
-        mw_close(&r, array);
-        mw_int64(&r, "id", 0);
-        mw_string(&r, "ns", ns);
-        mw_close(&r, cursor);
-        mg_ok(s, c, &r, top);
-        return;
-    }
     memset(&rows, 0, sizeof(rows));
-    rows.projection = pn > 5 ? project : NULL;
-    rows.projection_size = pn;
-    if (!missing && !mg_find_rows(s, c, m->collection, match, mn, sort, sn, skip, limit, &rows)) {
-        db_bson_free(&rows.docs);
-        return;
+    if (!missing) {
+        memset(&q, 0, sizeof(q));
+        mg_collection(&q, m->collection);
+        mg_puts(&q, ".aggregate(");
+        db_bson_array_to_json(pipeline.value, pipeline.size, &q);
+        mg_puts(&q, ")");
+        mg_text_end(&q);
+        status = q.failed ? DB_NOMEM : mg_run(s, (const char *)q.data, mg_doc_row, &rows, NULL);
+        db_bson_free(&q);
+        /* No such collection: no documents. */
+        if (status != DB_OK && strcmp(db_last_error(s->db)->sqlstate, "42P01")) {
+            db_bson_free(&rows.docs);
+            mg_failed(s, c, status);
+            return;
+        }
+        if (rows.bad) {
+            db_bson_free(&rows.docs);
+            mg_error(s, c, 1, "a document that does not read as BSON");
+            return;
+        }
     }
-    {
-        mg_elem_t cursor, size;
-        batch = MONGO_FIRST_BATCH;
-        if (mg_find(m->body, m->body_size, "cursor", &cursor) && cursor.type == 0x03 &&
-            mg_find(cursor.value, cursor.size, "batchSize", &size))
-            batch = mg_long(&size, MONGO_FIRST_BATCH);
-        at = 0;
-        mg_reply_batch(s, c, ns, rows.docs.data, rows.docs.used, &at, batch, 0, 1);
-    }
+    batch = MONGO_FIRST_BATCH;
+    if (mg_find(m->body, m->body_size, "cursor", &cursor) && cursor.type == 0x03 &&
+        mg_find(cursor.value, cursor.size, "batchSize", &size))
+        batch = mg_long(&size, MONGO_FIRST_BATCH);
+    at = 0;
+    mg_reply_batch(s, c, ns, rows.docs.data, rows.docs.used, &at, batch, 0, 1);
     db_bson_free(&rows.docs);
-    return;
-unsupported:
-    mg_error(s, c, 2, "this aggregation stage is not supported here yet: $match, $sort, $skip, $limit and "
-                      "$project run, and $group counting documents");
 }
 
 /* distinct: the values of a field across the documents a query finds,

@@ -30,6 +30,8 @@ void db_bson_free(db_bson_out_t *out);
 /* The JSON of the BSON document of n bytes at doc, appended to out (no
  * NUL); 0 when the BSON is malformed. */
 int db_bson_to_json(const unsigned char *doc, size_t n, db_bson_out_t *out);
+/* The same of a BSON array (a document keyed "0", "1", ...): [...]. */
+int db_bson_array_to_json(const unsigned char *doc, size_t n, db_bson_out_t *out);
 /* The BSON document of a JSON object (an array: keyed "0", "1", ...),
  * appended to out; 0 when the text is no such JSON. */
 int db_json_to_bson(const char *json, size_t n, db_bson_out_t *out);

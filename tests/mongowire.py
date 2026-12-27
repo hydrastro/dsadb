@@ -4,15 +4,16 @@
 A client of the protocol's own, message by message (a small BSON codec
 of this file): OP_QUERY's handshake, OP_MSG's hello, ping and buildInfo,
 insert with a document sequence, find in batches through getMore and
-killCursors, update, delete, count, an aggregate count, distinct, the
-errors (an unknown command, an operator the API has not, a duplicate
-_id among write errors, an ordered insert stopping there), a message
-asking for no reply, and a malformed one. With pymongo installed, the
-driver too: random documents of every BSON type the tables keep,
-random filters, sorts, updates, upserts, deletes and findAndModify
-against a model of the Document API's rules, projections, indexes,
-databases as schemas, and, with psycopg, an update waiting for a
-PostgreSQL connection's row lock.
+killCursors, update, delete, count, aggregate (a count, groups in
+batches, the stages refused), distinct, the errors (an unknown command,
+an operator the API has not, a duplicate _id among write errors, an
+ordered insert stopping there), a message asking for no reply, and a
+malformed one. With pymongo installed, the driver too: random documents
+of every BSON type the tables keep, random filters, sorts, updates,
+upserts, deletes and findAndModify against a model of the Document
+API's rules, projections, indexes, databases as schemas; random
+aggregation pipelines against aggregate.py's model; and, with psycopg,
+an update waiting for a PostgreSQL connection's row lock.
 
 Usage: mongowire.py DSADB_CLI [SEED]
 """
@@ -250,6 +251,17 @@ def raw(port):
                                                        {"$group": {"_id": 1, "n": {"$sum": 1}}}],
                    "cursor": {}, "$db": "raw"})
     check(r["cursor"]["firstBatch"], [{"_id": 1, "n": 40}], "an aggregate count")
+    r = w.command({"aggregate": "items", "pipeline": [
+        {"$match": {"a": {"$lt": 40}}},
+        {"$group": {"_id": {"$mod": ["$a", 3]}, "n": {"$sum": 1}, "top": {"$max": "$a"}}},
+        {"$sort": {"_id": 1}}], "cursor": {"batchSize": 2}, "$db": "raw"})
+    check(r["cursor"]["firstBatch"], [{"_id": 0, "n": 10, "top": 39}, {"_id": 1, "n": 10, "top": 37}],
+          "an aggregate's groups")
+    more = w.command({"getMore": r["cursor"]["id"], "collection": "items", "$db": "raw"})["cursor"]["nextBatch"]
+    check(more, [{"_id": 2, "n": 10, "top": 38}], "the rest of them by getMore")
+    for stage in ({"$out": "copy"}, {"$merge": {"into": "copy"}}, {"$bogus": 1}):
+        check(w.command({"aggregate": "items", "pipeline": [stage], "cursor": {}, "$db": "raw"})["code"], 2,
+              ("a stage refused", stage))
     check(w.command({"distinct": "items", "key": "s", "query": {"a": {"$lt": 13}}, "$db": "raw"})["values"],
           ["y10", "y11", "y12"], "distinct")
     # Errors.
@@ -528,6 +540,52 @@ def driver(port, rng):
     client.close()
 
 
+def pipelines(port):
+    """aggregate.py's random pipelines through the driver, each against
+    its model (the foreign collection's documents with ids of their own,
+    as the driver would give them ObjectIds)."""
+    import importlib.util
+    import pymongo
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location("aggregate_model", os.path.join(here, "aggregate.py"))
+    agg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agg)
+    client = pymongo.MongoClient("127.0.0.1", port, serverSelectionTimeoutMS=5000)
+    db = client.pipelines
+    for seed in range(3):
+        rng = random.Random(seed)
+        db.c.drop()
+        db.f.drop()
+        rows = [agg.document(rng, i) for i in range(1, rng.randint(20, 60))]
+        foreign = [dict(agg.foreign_document(rng), _id=1000 + i) for i in range(rng.randint(5, 15))]
+        agg.FOREIGN[0] = foreign
+        db.c.insert_many([dict(r) for r in rows])
+        db.f.insert_many([dict(f) for f in foreign])
+        for step in range(60):
+            gen = agg.Gen(rng, agg.FIELDS)
+            stages = []
+            model_rows, ordered = rows, True
+            for _ in range(rng.randint(1, 4)):
+                stage = agg.gen_stage(gen, ordered, model_rows)
+                stages.append(stage)
+                model_rows, ordered = agg.run(model_rows, [stage], foreign, ordered)
+                if "$facet" in stage:
+                    break
+            got = list(db.c.aggregate(stages))
+            env = gen.env
+            if "$facet" in stages[-1]:
+                env = {}
+                for name, sub in stages[-1]["$facet"].items():
+                    before, before_ordered = agg.run(rows, stages[:-1], foreign, True)
+                    env[name] = "list" if agg.run(before, sub, foreign, before_ordered)[1] else "facet"
+            sets = getattr(gen, "facet_sets", ())
+            CHECKS[0] += 1
+            if not agg.same(agg.normalized(got, env, ordered, sets), agg.normalized(model_rows, env, ordered, sets)):
+                raise AssertionError(("a pipeline through the driver", seed, step, stages, got, model_rows))
+    client.drop_database("pipelines")
+    client.close()
+
+
 def waits(server):
     """An update waits for a PostgreSQL connection's lock on its row."""
     try:
@@ -572,6 +630,7 @@ def main():
             if have:
                 for s in range(seed, seed + 4):
                     driver(server.mongo, random.Random(s))
+                pipelines(server.mongo)
                 waits(server)
         finally:
             server.stop()

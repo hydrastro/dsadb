@@ -1039,7 +1039,12 @@ typedef enum db_op {
     OP_JSON_OBJECT, OP_JSON_FORMAT, OP_JSON_SERIALIZE, /* Text JSON operations. */
     OP_JSON_TYPE,                  /* json_type(document, path): the item's JSON type, or NULL. */
     OP_JSON_SET,                   /* json_set(document, path, json): the item replaced or added. */
-    OP_JSON_REMOVE                 /* json_remove(document, path): the item taken out. */
+    OP_JSON_REMOVE,                /* json_remove(document, path): the item taken out. */
+    /* The aggregation pipeline's values (docvalue.c): a document value's
+     * JSON text (NULL: missing) in MongoDB's meaning. */
+    OP_DOC_RANK, OP_DOC_COMPARE, OP_DOC_NUMBER, OP_DOC_STRING, OP_DOC_TRUTH, OP_DOC_TYPE, OP_DOC_CHECK,
+    OP_DOC_ROUND, OP_DOC_SIZE, OP_DOC_ELEMENT, OP_DOC_IN, OP_DOC_CONCAT, OP_DOC_IF_NULL, OP_DOC_TO_STRING,
+    OP_DOC_TO_NUMBER, OP_DOC_MATCHES
 } db_op_t;
 
 #define DB_JSON_ERROR 1
@@ -1053,6 +1058,7 @@ typedef enum db_op {
 #define DB_JSON_ARRAY_EMPTY 256
 #define DB_JSON_OBJECT_EMPTY 512
 #define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_REMOVE)
+#define DB_DOC_OP(op) ((op) >= OP_DOC_RANK && (op) <= OP_DOC_MATCHES)
 #define DB_JSONB_OP(op) ((op) >= OP_JSONB_GET && (op) <= OP_TO_JSONB)
 /* JSONB's reads that never fail: NULL, not an error, when nothing is there. */
 #define DB_JSONB_READ(op) (((op) >= OP_JSONB_GET && (op) <= OP_JSONB_EXISTS_ALL) || (op) == OP_JSONB_TYPEOF || \
@@ -4794,6 +4800,8 @@ void db_close_best(db_stmt_t *s);
 void *db_text_alloc(db_stmt_t *s, size_t size);
 db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
                             const db_value_t *args, db_value_t *out);
+db_status_t db_doc_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+db_status_t db_doc_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out);
 db_status_t db_string_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 db_status_t db_scalar(db_stmt_t *s, const db_instruction_t *ins,

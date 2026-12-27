@@ -137,6 +137,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         return DB_OK;
     }
     if (DB_JSONB_OP(op)) return db_jsonb_type(s, ins, args, out);
+    if (DB_DOC_OP(op)) return db_doc_type(s, ins, args, out);
     if (DB_JSON_OP(op)) {
         for (i = 0; i < ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -1352,6 +1353,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         for (i = 0; i < ins->index; i++)
             if (db_has_zone(args[i].type)) return zoned_as_local(stmt, ins, args, out);
     if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
+    if (DB_DOC_OP(op)) return db_doc_function(stmt, ins, args, out);
     if (DB_JSONB_OP(op)) return db_jsonb_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
         /* expr COLLATE name: the value under the collation. */
