@@ -250,6 +250,25 @@ def sources(dsadb, cli):
         db.executemany("INSERT INTO r VALUES (?)", [(i % 17,) for i in range(300)])
         assert db.execute("SELECT v, COUNT(*) FROM r GROUP BY v ORDER BY v")[0] == (0, 18)
         db.close()
+        # A statement made stale by DDL, prepared again while other cached
+        # statements fill the budget, lets them go and runs.
+        limit = 1 << 22
+        db = dsadb.connect(memory_limit=limit)
+        db.execute("CREATE TABLE big (v INTEGER, t TEXT)")
+        db.executemany("INSERT INTO big VALUES (?, ?)", [(i, "x" * 150 + str(i)) for i in range(1500)])
+        heavy = "SELECT 0, string_agg(t, ',') FROM big"
+        used = db.memory_stats["used"]
+        want = len(db.execute(heavy)[0][1])
+        need = db.memory_stats["peak"] - used
+        listed = ",".join(str(i) for i in range(600))
+        fillers = 0
+        while db.memory_stats["used"] + need < limit and fillers < 250:
+            db.execute("SELECT v FROM big WHERE v IN (%s) AND v > %d" % (listed, fillers))
+            fillers += 1
+        assert fillers > 2, fillers
+        db.execute("CREATE INDEX big_v ON big (v)")
+        assert len(db.execute(heavy)[0][1]) == want
+        db.close()
     return 1
 
 

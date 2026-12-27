@@ -697,22 +697,26 @@ failed:
     return NULL;
 }
 
-/* Run a cached statement, preparing it again once if it went stale. */
+/* Run a cached statement, preparing it again if it went stale, and once
+ * more with the cache let go if the budget then ran out: a statement made
+ * stale by a change of role still finds the cache full. */
 static PyObject *run_cached(Connection *c, PyObject *sql, PyObject *params, int collect)
 {
     db_stmt_t *stmt;
     PyObject *result;
-    int retry;
+    int retry, attempt;
     c->search_valid = 0;
     stmt = statement(c, sql);
     if (!stmt) return NULL;
-    retry = 0;
-    result = run(c, stmt, params, collect, &retry);
-    if (!retry) return result;
-    if (retry == 2) clear_cache(c);
-    else if (PyDict_DelItem(c->cache, sql) < 0) return NULL;
-    stmt = statement(c, sql);
-    return stmt ? run(c, stmt, params, collect, NULL) : NULL;
+    for (attempt = 0;; attempt++) {
+        retry = 0;
+        result = run(c, stmt, params, collect, attempt < 2 ? &retry : NULL);
+        if (!retry) return result;
+        if (retry == 2) clear_cache(c);
+        else if (PyDict_DelItem(c->cache, sql) < 0) return NULL;
+        stmt = statement(c, sql);
+        if (!stmt) return NULL;
+    }
 }
 
 static PyObject *Connection_execute(Connection *c, PyObject *args)
