@@ -2048,7 +2048,50 @@ void db_reset_keep(db_stmt_t *stmt)
 
 void db_raw_doubles(db_stmt_t *stmt, int on)
 {
-    if (stmt) stmt->raw_doubles = on != 0;
+    if (stmt) stmt->raw_doubles = (stmt->raw_doubles & ~DB_RAW_REALS) | (on ? DB_RAW_REALS : 0);
+}
+
+static db_status_t batch_create(db_stmt_t *stmt);
+
+db_status_t db_raw_bits(db_stmt_t *stmt, int bits)
+{
+    if (!stmt || stmt->raw_doubles == bits) return DB_OK;
+    stmt->raw_doubles = bits;
+    /* A CALL's result sets make their vectors at each batch. */
+    return stmt->vectors && !stmt->result_sets ? batch_create(stmt) : DB_OK;
+}
+
+/* Types whose vectors keep a slot a row for their text (or value). */
+static int slotted(db_type_t type)
+{
+    return db_is_wide(type) || db_is_temporal(type) || type == DB_DOUBLE || db_is_any_interval(type);
+}
+
+/* Slots made for the other of DB_RAW_VALUES and text. */
+static int slots_differ(const db_stmt_t *stmt, const db_vector_t *v)
+{
+    return v->texts && slotted(v->type) &&
+           (v->texts[0].size == DB_RAW_CELL) != ((stmt->raw_doubles & DB_RAW_VALUES) != 0);
+}
+
+/* A vector's views, each with its slot: DB_VECTOR_TEXT bytes for text, a
+ * db_value_t's for DB_RAW_VALUES. */
+static db_text_t *slot_views(db_stmt_t *stmt, db_type_t type, size_t capacity)
+{
+    db_text_t *texts;
+    char *bytes;
+    size_t j, room;
+    int raw;
+    raw = (stmt->raw_doubles & DB_RAW_VALUES) != 0;
+    room = raw ? sizeof(db_value_t) : DB_VECTOR_TEXT(type);
+    texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(*texts) + room);
+    if (!texts) return NULL;
+    bytes = (char *)(texts + capacity);
+    for (j = 0; j < capacity; j++) {
+        texts[j].data = bytes + j * room;
+        if (raw) texts[j].size = DB_RAW_CELL;
+    }
+    return texts;
 }
 
 static void release_vectors(db_stmt_t *stmt)
@@ -2318,6 +2361,10 @@ db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t 
 {
     db_value_clear(out);
     if (!v->valid[i]) return DB_OK;
+    if (!db_is_string(v->type) && v->texts && v->texts[i].size == DB_RAW_CELL) {
+        memcpy(out, v->texts[i].data, sizeof(*out));     /* DB_RAW_VALUES */
+        return DB_OK;
+    }
     out->type = v->type;
     if (db_is_string(v->type)) out->u.basic.text = v->texts[i];
     else if (db_is_temporal(v->type))
@@ -3560,7 +3607,7 @@ int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale)
     varies = result_column(s, i, &c);
     *precision = c.precision ? c.precision : DB_PRECISION;
     *scale = c.scale;
-    return !varies && c.type == DB_DECIMAL;
+    return !varies && db_base_type(c.type) == DB_DECIMAL;
 }
 
 db_status_t db_derived_schema(db_derived_t *d, char *alias, char **names, size_t count)
@@ -7327,7 +7374,9 @@ static db_status_t batch_create(db_stmt_t *stmt)
         vector = &stmt->vectors[i];
         projection = (db_projection_t *)ds_vec_at(&stmt->projections, i);
         type = stmt->explain_only ? DB_TEXT : (db_type_t)(stmt->values_query ? projection->values_type : projection->program->type);
-        if (vector->type != type || (vector->reals != NULL) != (type == DB_DOUBLE && stmt->raw_doubles)) {
+        if (vector->type != type ||
+            (vector->reals != NULL) != (type == DB_DOUBLE && (stmt->raw_doubles & DB_RAW_REALS)) ||
+            slots_differ(stmt, vector)) {
             db_free(stmt->db, (void *)vector->integers);
             db_free(stmt->db, (void *)vector->texts);
             db_free(stmt->db, (void *)vector->reals);
@@ -7337,22 +7386,14 @@ static db_status_t batch_create(db_stmt_t *stmt)
         if (vector->valid == NULL)
             vector->valid = (unsigned char *)db_calloc(stmt->db, capacity, 1);
         if (vector->valid == NULL) return db_alloc_error(stmt->db);
-        if (type == DB_DOUBLE && stmt->raw_doubles) {
+        if (type == DB_DOUBLE && (stmt->raw_doubles & DB_RAW_REALS)) {
             if (vector->reals == NULL)
                 vector->reals = (double *)db_calloc(stmt->db, capacity, sizeof(double));
             if (vector->reals == NULL) return db_alloc_error(stmt->db);
         } else if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
             db_is_any_interval(vector->type)) {
-            if (!vector->texts) {
-                db_text_t *texts;
-                char *bytes;
-                size_t j;
-                texts = (db_text_t *)db_calloc(stmt->db,capacity,sizeof(*texts)+DB_VECTOR_TEXT(vector->type));
-                if (!texts) return db_alloc_error(stmt->db);
-                bytes = (char *)(texts+capacity);
-                for (j=0; j<capacity; j++) texts[j].data = bytes+j*DB_VECTOR_TEXT(vector->type);
-                vector->texts = texts;
-            }
+            if (!vector->texts) vector->texts = slot_views(stmt, vector->type, capacity);
+            if (!vector->texts) return db_alloc_error(stmt->db);
             /* A BIGINT is also a long where a long holds 64 bits. */
             if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers)
                 vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
@@ -7389,7 +7430,7 @@ static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
     }
     for (i = 0; i < rs->width; i++) {
         vector = &stmt->vectors[i];
-        if (vector->type != rs->types[i]) {
+        if (vector->type != rs->types[i] || slots_differ(stmt, vector)) {
             db_free(stmt->db, (void *)vector->integers);
             db_free(stmt->db, (void *)vector->texts);
             vector->integers = NULL;
@@ -7400,15 +7441,8 @@ static db_status_t result_batch(db_stmt_t *stmt, const db_batch_t **out)
         if (!vector->valid) return db_alloc_error(stmt->db);
         if (db_is_wide(vector->type) || db_is_temporal(vector->type) || vector->type == DB_DOUBLE ||
             db_is_any_interval(vector->type)) {
-            if (!vector->texts) {
-                db_text_t *texts;
-                char *bytes;
-                texts = (db_text_t *)db_calloc(stmt->db, capacity, sizeof(*texts) + DB_VECTOR_TEXT(vector->type));
-                if (!texts) return db_alloc_error(stmt->db);
-                bytes = (char *)(texts + capacity);
-                for (j = 0; j < capacity; j++) texts[j].data = bytes + j * DB_VECTOR_TEXT(vector->type);
-                vector->texts = texts;
-            }
+            if (!vector->texts) vector->texts = slot_views(stmt, vector->type, capacity);
+            if (!vector->texts) return db_alloc_error(stmt->db);
             if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers)
                 vector->integers = (long *)db_calloc(stmt->db, capacity, sizeof(long));
             if (vector->type == DB_BIGINT && sizeof(long) >= 8 && !vector->integers) return db_alloc_error(stmt->db);

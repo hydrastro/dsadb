@@ -8,13 +8,20 @@
  *   DATE date32, TIME time64[us], TIMESTAMP timestamp[us],
  *   TIMESTAMP WITH TIME ZONE timestamp[us, UTC], INTERVAL DAY TO SECOND
  *   duration[us], INTERVAL YEAR TO MONTH month_day_nano (months only),
- *   arrays and multisets list<element>, TIME WITH TIME ZONE utf8 (Arrow
- *   has no such type), a column of no known type null.
+ *   PostgreSQL's INTERVAL month_day_nano, arrays and multisets
+ *   list<element>, TIME WITH TIME ZONE utf8 (Arrow has no such type), a
+ *   column of no known type null.
+ *
+ * The statement's vectors hold its numbers, datetimes and intervals as
+ * the values themselves (DB_RAW_VALUES) and its DOUBLEs as reals while
+ * the stream reads it, so they go into the arrays without text between;
+ * a collection's elements come as their views.
  *
  * A chunk gathers the statement's batches until it holds chunk_rows rows
  * (65,536 by default) or its text passes 256 MiB. A decimal column whose
  * scale depends on its rows takes the largest scale of the first chunk;
- * a later value that would need more fails the stream. Arrow's buffers
+ * a later value that would need more fails the stream (an array's
+ * decimals too, at least at the scale its type declares). Arrow's buffers
  * are malloc'd and outlive the statement and the database; the stream
  * itself reads the statement, which must stay open until the stream is
  * released. */
@@ -35,7 +42,7 @@
 
 enum {
     K_NULL, K_BOOL, K_INT32, K_INT64, K_DOUBLE, K_DECIMAL, K_DATE, K_TIME, K_TIMESTAMP, K_TIMESTAMP_UTC,
-    K_DURATION, K_MONTHS, K_UTF8, K_BINARY, K_LIST
+    K_DURATION, K_MONTHS, K_MONTH_DAY_NANO, K_UTF8, K_BINARY, K_LIST
 };
 
 typedef struct builder {
@@ -61,6 +68,7 @@ typedef struct stream_state {
     int typed;                     /* Kinds and decimal scales fixed. */
     int done;
     int pending;                   /* A chunk built for get_schema, not yet handed out. */
+    int raw_before;                /* The statement's raw_doubles, given back at release. */
     struct ArrowArray chunk;
     char error[256];
 } stream_state_t;
@@ -121,7 +129,7 @@ static size_t width_of(int kind)
     switch (kind) {
     case K_INT32: case K_DATE: return 4;
     case K_INT64: case K_TIME: case K_TIMESTAMP: case K_TIMESTAMP_UTC: case K_DURATION: case K_DOUBLE: return 8;
-    case K_MONTHS: case K_DECIMAL: return 16;
+    case K_MONTHS: case K_MONTH_DAY_NANO: case K_DECIMAL: return 16;
     default: return 0;
     }
 }
@@ -353,6 +361,102 @@ static int view_scale(const char *s, size_t n)
     return dot ? (int)(n - (size_t)(dot - s) - 1) : 0;
 }
 
+/* ---- values -------------------------------------------------------------- */
+
+/* A number (an INTEGER, or digits in base 100 low first with a scale) as
+ * an integer of scale digits after the point, in four 32-bit words: 1,
+ * 0 when a place past scale is not zero, -1 for more than precision
+ * digits. */
+static int number_words(const db_value_t *v, int precision, int scale, unsigned long w[4])
+{
+    unsigned char d[DB_PRECISION + 20];
+    int n, k, own, count, negative;
+    memset(w, 0, 4 * sizeof(*w));
+    if (v->type != DB_INTEGER && v->u.num.scale <= scale) {
+        /* Most numbers fit a long: their pairs at once. */
+        static const unsigned long tens[19] = {
+            1UL, 10UL, 100UL, 1000UL, 10000UL, 100000UL, 1000000UL, 10000000UL, 100000000UL, 1000000000UL,
+            10000000000UL, 100000000000UL, 1000000000000UL, 10000000000000UL, 100000000000000UL,
+            1000000000000000UL, 10000000000000000UL, 100000000000000000UL, 1000000000000000000UL};
+        unsigned long m;
+        for (k = DB_PRECISION / 2 - 1; k >= 0 && !v->u.num.pair[k]; k--) {}
+        if (2 * (k + 1) + scale - v->u.num.scale <= 18) {
+            for (m = 0; k >= 0; k--) m = m * 100 + v->u.num.pair[k];
+            m *= tens[scale - v->u.num.scale];
+            if (precision < 19 && m >= tens[precision]) return -1;
+            w[0] = m & 0xFFFFFFFFUL;
+            w[1] = m >> 32;
+            if (v->u.num.negative) words_negate(w);
+            return 1;
+        }
+    }
+    if (v->type == DB_INTEGER) {
+        unsigned long m;
+        negative = v->u.basic.integer < 0;
+        m = negative ? 0UL - (unsigned long)v->u.basic.integer : (unsigned long)v->u.basic.integer;
+        for (n = 0; m; m /= 10) d[n++] = (unsigned char)(m % 10);
+        own = 0;
+    } else {
+        negative = v->u.num.negative;
+        own = v->u.num.scale;
+        for (n = 0; n < DB_PRECISION; n++)
+            d[n] = (unsigned char)(n % 2 ? v->u.num.pair[n / 2] / 10 : v->u.num.pair[n / 2] % 10);
+        while (n && !d[n - 1]) n--;
+    }
+    for (k = 0; k < own - scale && k < n; k++)
+        if (d[k]) return 0;
+    count = 0;
+    for (k = n; k-- > (own > scale ? own - scale : 0);) {
+        if (count || d[k]) count++;
+        words_add_digit(w, d[k]);
+    }
+    for (k = own; k < scale; k++) {
+        if (count) count++;
+        words_add_digit(w, 0);
+    }
+    if (count > precision) return -1;
+    if (negative) words_negate(w);
+    return 1;
+}
+
+/* Four words as Arrow's 16 bytes, in the machine's order. */
+static void words_out(const unsigned long w[4], unsigned char out[16])
+{
+    int k;
+    for (k = 0; k < 16; k++) out[k] = (unsigned char)((w[k / 4] >> (8 * (k % 4))) & 255);
+    if (!host_little())
+        for (k = 0; k < 8; k++) {
+            unsigned char t;
+            t = out[k];
+            out[k] = out[15 - k];
+            out[15 - k] = t;
+        }
+}
+
+/* A number of scale digits after the point as a long. */
+static int number_long(const db_value_t *v, int scale, long *out)
+{
+    unsigned long w[4];
+    int negative;
+    if (!scale && db_value_long(v, out)) return 1;
+    if (number_words(v, 19, scale, w) != 1) return 0;
+    negative = v->type == DB_INTEGER ? v->u.basic.integer < 0 : v->u.num.negative;
+    if (negative) words_negate(w);
+    if (w[2] || w[3] || w[1] > 0x7FFFFFFFUL) return 0;
+    *out = (long)(w[0] | (w[1] << 32));
+    if (negative) *out = -*out;
+    return 1;
+}
+
+/* A value of the vector's own slot (DB_RAW_VALUES) as text. */
+static size_t value_text(const db_value_t *v, char *out)
+{
+    if (db_is_temporal(v->type)) return db_format_temporal(v, out);
+    if (db_is_any_interval(v->type)) return db_format_interval(v, out);
+    if (v->type == DB_DOUBLE) return db_format_double(v->u.real, out);
+    return db_format_number(v, out);
+}
+
 /* ---- appending values --------------------------------------------------- */
 
 static int append(stream_state_t *x, builder_t *b, int valid, long integer, const db_text_t *text, const double *real);
@@ -381,12 +485,29 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
 {
     unsigned char *slot;
     long v;
+    db_value_t cell;
+    const db_value_t *raw;
+    char shown[DB_VALUE_TEXT];
+    db_text_t view;
     if (!next_slot(b, valid)) return failure(x, "out of memory");
     slot = width_of(b->kind) ? b->data + b->length * width_of(b->kind) : NULL;
     if (!valid) {
         if (b->offsets) b->offsets[b->length + 1] = b->kind == K_LIST ? b->offsets[b->length] : (int)b->size;
         b->length++;
         return 1;
+    }
+    raw = NULL;
+    if (text && text->size == DB_RAW_CELL) {
+        /* The value itself (DB_RAW_VALUES). */
+        memcpy(&cell, text->data, sizeof(cell));
+        raw = &cell;
+        if (b->kind == K_UTF8 || b->kind == K_BINARY) {
+            /* A TIME WITH TIME ZONE, or a decimal until its scale is known. */
+            view.size = value_text(raw, shown);
+            view.data = shown;
+            text = &view;
+            raw = NULL;
+        }
     }
     switch (b->kind) {
     case K_NULL:
@@ -405,6 +526,11 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
         char buffer[48];
         size_t n;
         char *end;
+        if (raw) {
+            if (!number_long(raw, 0, &v)) return failure(x, "a BIGINT that is not a 64-bit integer");
+            memcpy(slot, &v, 8);
+            break;
+        }
         n = text->size < sizeof(buffer) - 1 ? text->size : sizeof(buffer) - 1;
         memcpy(buffer, text->data, n);
         buffer[n] = '\0';
@@ -417,6 +543,7 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
     case K_DOUBLE: {
         double d;
         if (real) d = *real;
+        else if (raw) d = db_to_double(raw);
         else {
             char buffer[64];
             size_t n;
@@ -430,39 +557,76 @@ static int append(stream_state_t *x, builder_t *b, int valid, long integer, cons
     }
     case K_DECIMAL: {
         int r;
-        r = view_decimal(text->data, text->size, b->precision, b->scale, slot);
+        if (raw) {
+            unsigned long w[4];
+            r = number_words(raw, b->precision, b->scale, w);
+            if (r) words_out(w, slot);
+            else r = -1;
+        } else r = view_decimal(text->data, text->size, b->precision, b->scale, slot);
         if (r < 0) return failure(x, "a decimal with more digits than the first chunk's; CAST the column");
         if (!r) return failure(x, "an unreadable decimal");
         break;
     }
     case K_DATE: {
         int i;
-        if (!view_date(text->data, text->size, &v)) return failure(x, "an unreadable date");
+        if (raw) v = raw->u.temporal.day - EPOCH_DAY;
+        else if (!view_date(text->data, text->size, &v)) return failure(x, "an unreadable date");
         i = (int)v;
         memcpy(slot, &i, 4);
         break;
     }
     case K_TIME: {
         size_t used;
-        if (!view_time(text->data, text->size, &v, &used) || used != text->size)
+        if (raw) v = raw->u.temporal.second * 1000000L + raw->u.temporal.microsecond;
+        else if (!view_time(text->data, text->size, &v, &used) || used != text->size)
             return failure(x, "an unreadable time");
         memcpy(slot, &v, 8);
         break;
     }
     case K_TIMESTAMP: case K_TIMESTAMP_UTC:
-        if (!view_timestamp(text->data, text->size, b->kind == K_TIMESTAMP_UTC, &v))
+        /* A zoned value's own instant is in UTC. */
+        if (raw)
+            v = (raw->u.temporal.day - EPOCH_DAY) * MICROS_PER_DAY + raw->u.temporal.second * 1000000L +
+                raw->u.temporal.microsecond;
+        else if (!view_timestamp(text->data, text->size, b->kind == K_TIMESTAMP_UTC, &v))
             return failure(x, "an unreadable timestamp");
         memcpy(slot, &v, 8);
         break;
     case K_DURATION:
-        if (!view_duration(text->data, text->size, &v)) return failure(x, "an unreadable interval");
+        /* Seconds, as a number: microseconds. */
+        if (raw) {
+            if (!number_long(raw, 6, &v)) return failure(x, "an interval past Arrow's microseconds");
+        } else if (!view_duration(text->data, text->size, &v)) return failure(x, "an unreadable interval");
         memcpy(slot, &v, 8);
         break;
     case K_MONTHS: {
         int months;
-        if (!view_months(text->data, text->size, &v)) return failure(x, "an unreadable interval");
+        if (raw) {
+            if (!number_long(raw, 0, &v) || v > 0x7FFFFFFFL || v < -0x7FFFFFFFL)
+                return failure(x, "an interval past Arrow's months");
+        } else if (!view_months(text->data, text->size, &v)) return failure(x, "an unreadable interval");
         months = (int)v;
         memcpy(slot, &months, 4);    /* Then days and nanoseconds, zero. */
+        break;
+    }
+    case K_MONTH_DAY_NANO: {
+        int part;
+        if (!raw) {
+            /* An element's view. */
+            if (db_pgi_parse(x->stmt->db, text->data, text->size, 0, 6, 0, &cell) != DB_OK)
+                return failure(x, "an unreadable interval");
+            raw = &cell;
+        }
+        if (raw->u.pgi.months > 0x7FFFFFFFL || raw->u.pgi.months < -0x7FFFFFFFL ||
+            raw->u.pgi.days > 0x7FFFFFFFL || raw->u.pgi.days < -0x7FFFFFFFL ||
+            raw->u.pgi.micros > LONG_MAX / 1000 || raw->u.pgi.micros < -(LONG_MAX / 1000))
+            return failure(x, "an interval past Arrow's month_day_nano");
+        part = (int)raw->u.pgi.months;
+        memcpy(slot, &part, 4);
+        part = (int)raw->u.pgi.days;
+        memcpy(slot + 4, &part, 4);
+        v = raw->u.pgi.micros * 1000;
+        memcpy(slot + 8, &v, 8);
         break;
     }
     case K_UTF8: case K_BINARY:
@@ -519,6 +683,7 @@ static int kind_of(int type)
     case DB_TIMESTAMP_TZ: return K_TIMESTAMP_UTC;
     case DB_INTERVAL_DT: return K_DURATION;
     case DB_INTERVAL_YM: return K_MONTHS;
+    case DB_INTERVAL: return K_MONTH_DAY_NANO;
     case DB_TEXT: case DB_TIME_TZ: case DB_JSONB: return K_UTF8;
     case DB_BINARY: return K_BINARY;
     default: return K_NULL;
@@ -535,7 +700,9 @@ static int setup(builder_t *b, int type, int precision, int scale)
     if (b->kind == K_LIST) {
         b->child = (builder_t *)malloc(sizeof(builder_t));
         if (!b->child) return 0;
-        if (!setup(b->child, db_element_type(type), 38, 0)) return 0;
+        /* Decimals as text until the first chunk shows their scale. */
+        if (!setup(b->child, db_element_type(type), precision, scale)) return 0;
+        if (b->child->kind == K_DECIMAL) b->child->deferred = precision > 0 ? 2 : 1;
         if (b->child->kind == K_LIST || b->child->kind == K_DECIMAL) b->child->kind = K_UTF8;
     }
     return 1;
@@ -556,7 +723,7 @@ static const char *format_of(const builder_t *b, char *buffer)
     case K_TIMESTAMP: return "tsu:";
     case K_TIMESTAMP_UTC: return "tsu:UTC";
     case K_DURATION: return "tDu";
-    case K_MONTHS: return "tin";
+    case K_MONTHS: case K_MONTH_DAY_NANO: return "tin";
     case K_UTF8: return "u";
     case K_BINARY: return "z";
     case K_LIST: return "+l";
@@ -744,7 +911,9 @@ static int types_from(stream_state_t *x, const db_batch_t *batch)
         precision = 38;
         scale = 0;
         fixed = 0;
-        if (type == DB_DECIMAL) fixed = db_result_decimal(x->stmt, i, &precision, &scale);
+        if (db_base_type(type) == DB_DECIMAL) fixed = db_result_decimal(x->stmt, i, &precision, &scale);
+        /* An array's decimals of no one scale go as text. */
+        if (db_is_collection(type) && !fixed) precision = 0;
         if (!setup(&x->columns[i], type, precision, scale)) return failure(x, "out of memory");
         if (type == DB_DECIMAL && !fixed) {
             /* Text until the first chunk shows the largest scale. */
@@ -760,36 +929,58 @@ static int types_from(stream_state_t *x, const db_batch_t *batch)
 
 /* The first chunk's decimals kept as text, at the largest scale they
  * show, from now on. */
+static int settle_decimals(stream_state_t *x, builder_t *b)
+{
+    builder_t d;
+    size_t r;
+    int scale, precision, digits;
+    /* deferred 2: an array's, at least at the scale and precision its
+     * type gives (an array constructor's elements keep their own). */
+    scale = b->deferred == 2 ? b->scale : 0;
+    digits = 0;
+    for (r = 0; r < b->length; r++)
+        if (b->valid[r / 8] & (1 << (r % 8))) {
+            const char *s;
+            size_t n, i;
+            int k, d;
+            s = (const char *)b->data + b->offsets[r];
+            n = (size_t)(b->offsets[r + 1] - b->offsets[r]);
+            k = view_scale(s, n);
+            for (d = 0, i = 0; i < n; i++) d += s[i] >= '0' && s[i] <= '9';
+            if (k > scale) scale = k;
+            if (d - k > digits) digits = d - k;
+        }
+    if (scale > 38) return failure(x, "a decimal of more than 38 places");
+    precision = 38;
+    if (b->deferred == 2) {
+        precision = digits + scale > b->precision ? digits + scale : b->precision;
+        if (precision > 38) precision = 38;
+    }
+    if (!setup(&d, DB_DECIMAL, precision, scale)) return failure(x, "out of memory");
+    for (r = 0; r < b->length; r++) {
+        db_text_t t;
+        int valid;
+        valid = (b->valid[r / 8] & (1 << (r % 8))) != 0;
+        t.data = b->data ? (const char *)b->data + b->offsets[r] : "";
+        t.size = (size_t)(b->offsets[r + 1] - b->offsets[r]);
+        if (!append(x, &d, valid, 0, &t, NULL)) {
+            builder_free(&d);
+            return 0;
+        }
+    }
+    builder_free(b);
+    *b = d;
+    return 1;
+}
+
 static int settle(stream_state_t *x)
 {
-    size_t i, r;
+    size_t i;
     for (i = 0; i < x->width; i++) {
-        builder_t *b, d;
-        int scale;
+        builder_t *b;
         b = &x->columns[i];
-        if (!b->deferred) continue;
-        scale = 0;
-        for (r = 0; r < b->length; r++)
-            if (b->valid[r / 8] & (1 << (r % 8))) {
-                int k;
-                k = view_scale((const char *)b->data + b->offsets[r], (size_t)(b->offsets[r + 1] - b->offsets[r]));
-                if (k > scale) scale = k;
-            }
-        if (scale > 38) return failure(x, "a decimal of more than 38 places");
-        if (!setup(&d, DB_DECIMAL, 38, scale)) return failure(x, "out of memory");
-        for (r = 0; r < b->length; r++) {
-            db_text_t t;
-            int valid;
-            valid = (b->valid[r / 8] & (1 << (r % 8))) != 0;
-            t.data = b->data ? (const char *)b->data + b->offsets[r] : "";
-            t.size = (size_t)(b->offsets[r + 1] - b->offsets[r]);
-            if (!append(x, &d, valid, 0, &t, NULL)) {
-                builder_free(&d);
-                return 0;
-            }
-        }
-        builder_free(b);
-        *b = d;
+        if (b->deferred && !settle_decimals(x, b)) return 0;
+        if (b->kind == K_LIST && b->child && b->child->deferred && !settle_decimals(x, b->child)) return 0;
     }
     return 1;
 }
@@ -935,6 +1126,7 @@ static void release(struct ArrowArrayStream *s)
     if (!s->release) return;
     x = (stream_state_t *)s->private_data;
     if (x) {
+        (void)db_raw_bits(x->stmt, x->raw_before);
         if (x->pending && x->chunk.release) x->chunk.release(&x->chunk);
         for (i = 0; i < x->width; i++) {
             if (x->columns) builder_free(&x->columns[i]);
@@ -967,7 +1159,13 @@ db_status_t db_arrow_stream(db_stmt_t *stmt, size_t chunk_rows, struct ArrowArra
     out->get_next = get_next;
     out->get_last_error = get_last_error;
     out->release = release;
+    x->raw_before = stmt->raw_doubles;
     if (!x->columns || !x->names || i < x->width) {
+        release(out);
+        return db_alloc_error(stmt->db);
+    }
+    /* Values, not their text, until the stream is released. */
+    if (db_raw_bits(stmt, DB_RAW_REALS | DB_RAW_VALUES) != DB_OK) {
         release(out);
         return db_alloc_error(stmt->db);
     }

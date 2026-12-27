@@ -74,7 +74,15 @@ own, unless its `abi.h` came first) whose struct arrays hold at most
 the first array when schema discovery reads ahead. A larger SQL batch
 can supply several arrays. The arrays outlive the statement,
 which must stay open until the stream is released (see [Arrow](#arrow)
-for the types).
+for the types). Numbers, datetimes and intervals go into the arrays as
+the engine holds them, without text between.
+`db_arrow_import(db, table, &stream, flags, &rows)` goes the other way:
+the stream's rows go into `table` (an SQL name) as one INSERT whose
+source declares the fields' own types, so the table's checks, defaults,
+triggers and keys apply, and it inserts every row or none (a transaction
+of its own, or a savepoint inside the caller's). The fields name the
+columns they fill; `DB_ARROW_CREATE` makes the table of the fields first.
+It reads the stream to its end and releases it, whatever the outcome.
 `db_version()` returns the commit the library was built from (git's
 short hash, `-dirty` with uncommitted changes, `unknown` outside a
 checkout unless `make DSADB_COMMIT=...` names it): the project has no
@@ -150,6 +158,9 @@ import pyarrow, polars
 table = pyarrow.table(db.arrow("SELECT * FROM orders WHERE day >= ?", ("2026-01-01",)))
 frame = polars.DataFrame(db.arrow("SELECT * FROM orders", chunk_rows=100_000))
 frame = table.to_pandas()
+
+db.import_arrow("orders", table, create=True)    # a new table of the fields' types
+db.import_arrow("orders", frame_from_polars)     # appended, by the columns' names
 ```
 
 `arrow(sql, params=(), chunk_rows=0)` runs a statement of its own and
@@ -160,17 +171,44 @@ types: INTEGER int32, BIGINT int64, DOUBLE float64, DECIMAL(p, s)
 decimal128(p, s), TEXT string, BINARY binary, BOOLEAN bool, DATE
 date32, TIME time64[us], TIMESTAMP timestamp[us], WITH TIME ZONE
 timestamp[us, UTC], INTERVAL DAY TO SECOND duration[us], YEAR TO MONTH
-month_day_nano, arrays and multisets lists (of strings for decimals),
+and PostgreSQL's INTERVAL month_day_nano, arrays and multisets lists,
 TIME WITH TIME ZONE string, a column of no type null. A decimal whose
-scale depends on its rows (a VALUES list, a CASE) takes the largest
-scale of the first chunk; a later value needing more fails the stream,
-so CAST such a column to read past it. The stream is read once; it
+scale depends on its rows (a VALUES list, a CASE, an array constructor's
+elements) takes the largest scale of the first chunk; a later value
+needing more fails the stream, so CAST such a column to read past it. The stream is read once; it
 keeps its statement and the connection until it is released (closing
 the connection meanwhile fails with DB_BUSY), and it reads under the GIL,
-whatever thread the reader uses. A million rows of five columns arrive
-in pyarrow about twice as fast as tuples, and integer and double
-columns three times as fast. `tests/arrow.py` compares every type,
-NULLs included, with the tuples, through pyarrow, polars and pandas.
+whatever thread the reader uses. A million rows of BIGINT, DECIMAL,
+TIMESTAMP, TEXT and DOUBLE PRECISION columns arrive in pyarrow in 183 ms
+here, 3.8 times as fast as tuples (691 ms), and 1.5 times as fast as
+when the values passed through text (273 ms); a timestamp or decimal
+column alone, twice as fast.
+
+`import_arrow(table, data, create=False)` reads anything with
+`__arrow_c_stream__` (pyarrow's tables and readers, polars' frames, and
+`arrow()` of another connection) and returns the rows it inserted.
+Arrow's types become SQL's: bool BOOLEAN; int8, uint8 and int16
+SMALLINT; uint16 and int32 INTEGER; uint32 and int64 BIGINT; uint64
+DECIMAL(20, 0); floats DOUBLE PRECISION; strings, large strings and
+string views TEXT; the binaries BLOB; decimal32 to decimal256 DECIMAL
+(38 digits at most, a negative scale's places as zeros); date32 and
+date64 DATE; time32 and time64 TIME; timestamp TIMESTAMP, or WITH TIME
+ZONE when it names a zone (the zone's offset when it is one, UTC
+otherwise); duration INTERVAL DAY TO SECOND; interval_months INTERVAL
+YEAR TO MONTH; interval_day_time and month_day_nano PostgreSQL's
+INTERVAL; lists of any of these arrays; null TEXT; a dictionary its
+values. Nanoseconds are cut to microseconds. NaN and the infinities are
+refused, as structs, maps, unions and lists of lists are (0A000). A
+million rows of the five columns above import in 1.2 s here, a little
+slower than `INSERT ... SELECT` inside the database (0.9 s) and faster
+than `COPY` of the same rows as CSV (1.5 s). The same connection's own
+`arrow()` stream cannot be imported while its cursor still reads
+(55006); `CREATE TABLE ... AS SELECT` copies inside one database.
+`tests/arrow.py` compares every type, NULLs included, with the tuples,
+through pyarrow, polars and pandas, takes each random table into
+another connection and back, and imports every Arrow type above;
+`tests/arrow_stream.c` imports arrays made by hand, so builds without
+pyarrow check them too.
 
 ## SQL/CLI
 

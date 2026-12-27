@@ -1580,6 +1580,7 @@ db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d);
 #define DB_COPY_TEXT 0             /* PostgreSQL's text format. */
 #define DB_COPY_CSV 1
 #define DB_COPY_MYSQL 2            /* MySQL's FIELDS and LINES. */
+#define DB_COPY_ARROW 3            /* db_arrow_import's stream (arrow_import.c): reader is its state. */
 typedef struct db_copy {
     char *path;
     int format;
@@ -1609,6 +1610,8 @@ typedef struct db_copy {
 } db_copy_t;
 db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d);
 void db_copy_close(db_t *db, db_copy_t *c);
+db_status_t db_arrow_read(db_stmt_t *s, db_derived_t *d);
+void db_arrow_close(db_t *db, db_copy_t *c);
 db_status_t db_copy_write(db_stmt_t *s);
 /* The session's text conventions (db->text_mode): backslash escapes in
  * strings, "..." as strings, and MySQL's other forms (src/mysql.c). */
@@ -2627,7 +2630,7 @@ struct db_stmt {
     db_page_scan_stats_t page_stats;
     db_value_t *hash_view;         /* Stable text for memory-only page-source hash keys. */
     db_info_kind_t info;
-    int raw_doubles;               /* db_raw_doubles: DOUBLE results as reals. */
+    int raw_doubles;               /* DB_RAW_REALS and DB_RAW_VALUES (below). */
     db_t *db;
     db_kind_t kind;
     db_state_t state;
@@ -3664,6 +3667,17 @@ db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *
 db_status_t db_ordered_finish(db_stmt_t *s, db_value_t *state);
 void db_ordered_close(db_stmt_t *s, db_aggregate_t *agg);
 void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_value_t *value);
+/* How a statement's batch vectors hold results (db_stmt_t.raw_doubles):
+ * DB_RAW_REALS, DOUBLEs as reals (db_raw_doubles); DB_RAW_VALUES, the
+ * wide, temporal, interval and (without DB_RAW_REALS) DOUBLE values
+ * themselves rather than their text, for code in the library that reads
+ * them (arrow.c, db_vector_cell): each such view's data is the slot of
+ * a db_value_t and its size DB_RAW_CELL. db_raw_bits sets both, and
+ * makes the vectors again (rows read so far in the batch are let go). */
+#define DB_RAW_REALS 1
+#define DB_RAW_VALUES 2
+#define DB_RAW_CELL ((size_t)-2)
+db_status_t db_raw_bits(db_stmt_t *stmt, int bits);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 /* An INTEGER's, or a whole BIGINT's that fits a long, value (value.c). */
 int db_value_long(const db_value_t *v, long *out);
@@ -3934,7 +3948,7 @@ size_t db_block_markers(const char *text, size_t *offsets, size_t *lengths, size
  * DB_NONE when they are not those of names (when given). */
 size_t db_block_slots(const char *text, const size_t *at, const size_t *len, size_t n, size_t *slots,
                       const ds_vec_t *names);
-/* A DECIMAL result column's precision and scale, when fixed (arrow.c). */
+/* A DECIMAL result column's (or its elements') precision and scale, when fixed (arrow.c). */
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale);
 /* scale, min_scale and trim_scale of a number (numeric.c). */
 db_status_t db_scale_function(db_op_t op, const db_value_t *v, db_value_t *out);

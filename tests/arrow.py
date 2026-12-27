@@ -13,6 +13,14 @@ chunk, a decimal whose scale grows after the first chunk, a stream read
 twice, a statement released unread, a connection closed while a stream
 is open, parameters, and an empty result.
 
+Connection.import_arrow takes each random table's stream into another
+connection, whose stream must give the same values, and tables of every
+Arrow type it reads (dictionaries, views, every unit and width), polars'
+and pandas' frames, streams of many chunks, appends by name, and the
+refusals: an unknown column, a NaN, a struct, a bad name, a stream read
+twice, a duplicate key and the same connection's own stream, each
+leaving nothing behind (inside a transaction, the work before it).
+
     python3 tests/arrow.py MODULE [SEEDS] [FIRST]
 """
 import datetime
@@ -213,6 +221,193 @@ def edges(dsadb, pa, pl, checks):
     pandas = pa.table(db.arrow("SELECT * FROM p WHERE k <= 3 ORDER BY k")).to_pandas()
     checks.eq(list(pandas["v"]), [0.25, 0.5, 0.75], "pandas")
     db.close()
+    # PostgreSQL's interval is month_day_nano, in lists too.
+    db = dsadb.connect()
+    t = pa.table(db.arrow("SELECT CAST(x AS pg_catalog.interval) AS i, ARRAY[CAST(x AS pg_catalog.interval)] AS l "
+                          "FROM (VALUES ('1 year 2 mons 3 days 04:05:06.000007'), ('-1 mons -2 days -00:00:00.5'), "
+                          "(NULL)) AS v(x)"))
+    checks.eq([str(f.type) for f in t.schema], ["month_day_nano_interval", "list<item: month_day_nano_interval>"],
+              "PostgreSQL's interval's type")
+    checks.eq([None if v is None else (v.months, v.days, v.nanoseconds) for v in t.column(0).to_pylist()],
+              [(14, 3, 14706000007000), (-1, -2, -500000000), None], "PostgreSQL's intervals")
+    checks.eq([(v.months, v.days, v.nanoseconds) for v in t.column(1).to_pylist()[0]], [(14, 3, 14706000007000)],
+              "in a list")
+    # An array's decimals: at its type's scale, or the first chunk's.
+    db.execute("CREATE TABLE da (d DECIMAL(5,2) ARRAY)")
+    db.execute("INSERT INTO da VALUES (ARRAY[1.5, NULL, -0.25]), (NULL), (CAST(ARRAY[] AS DECIMAL(5,2) ARRAY))")
+    t = pa.table(db.arrow("SELECT d, ARRAY[1.5, 22.25] AS c FROM da"))
+    checks.eq([str(f.type) for f in t.schema], ["list<item: decimal128(5, 2)>", "list<item: decimal128(38, 2)>"],
+              "decimal lists' types")
+    checks.eq(t.column(0).to_pylist(), [[D("1.50"), None, D("-0.25")], None, []], "a decimal list")
+    checks.eq(t.column(1).to_pylist()[0], [D("1.50"), D("22.25")], "a constructor's decimals")
+    db.close()
+
+
+def imported(db, table):
+    return db.execute('SELECT * FROM "%s"' % table)
+
+
+def imports(dsadb, pa, pl, checks):
+    """Connection.import_arrow: every Arrow type it reads, frames, chunks,
+    appends and refusals."""
+    db = dsadb.connect(memory_limit=1 << 29)
+    utc = datetime.timezone.utc
+    mdn = pa.month_day_nano_interval()
+    table = pa.table({
+        "i8": pa.array([1, -128, None], pa.int8()), "u8": pa.array([255, 0, 1], pa.uint8()),
+        "i16": pa.array([-32768, 32767, 0], pa.int16()), "u16": pa.array([65535, 0, None], pa.uint16()),
+        "i32": pa.array([-2 ** 31, 2 ** 31 - 1, 5], pa.int32()), "u32": pa.array([2 ** 32 - 1, 0, 3], pa.uint32()),
+        "i64": pa.array([-2 ** 63, 2 ** 63 - 1, None], pa.int64()),
+        "u64": pa.array([2 ** 64 - 1, 0, 9], pa.uint64()),
+        "f16": pa.array([1.5, -0.0009765625, None], pa.float16()), "f32": pa.array([0.25, -3.5, 1e30], pa.float32()),
+        "f64": pa.array([1e-300, None, -2.5]), "b": pa.array([True, None, False]),
+        "s": pa.array(["a", "é€😀", None]), "ls": pa.array(["", "long " * 9, "x"], pa.large_string()),
+        "vs": pa.array(["short", "a string longer than twelve", None], pa.string_view()),
+        "bin": pa.array([b"\x00\xff", b"", None]), "lbin": pa.array([b"ab", None, b"c"], pa.large_binary()),
+        "vbin": pa.array([b"0123456789abcdef", b"x", None], pa.binary_view()),
+        "fbin": pa.array([b"abc", b"\x00\x00\x01", None], pa.binary(3)),
+        "d32": pa.array([D("12.34"), D("-0.05"), None], pa.decimal32(4, 2)),
+        "d64": pa.array([D("123456789.012"), None, D("0.000")], pa.decimal64(12, 3)),
+        "d128": pa.array([D("9" * 38), D("-" + "9" * 38), None], pa.decimal128(38, 0)),
+        "d256": pa.array([D("1.5"), D("-12345678901234567890.25"), None], pa.decimal256(40, 2)),
+        "dneg": pa.array([D("1.2E+3"), D("-5E+2"), None], pa.decimal128(5, -2)),
+        "d32d": pa.array([datetime.date(1, 1, 1), datetime.date(9999, 12, 31), None], pa.date32()),
+        "d64d": pa.array([datetime.date(1970, 1, 1), None, datetime.date(2024, 2, 29)], pa.date64()),
+        "ts": pa.array([0, None, 1], pa.time32("s")).cast(pa.time32("s")),
+        "tms": pa.array([datetime.time(1, 2, 3, 4000), None, datetime.time(0)], pa.time32("ms")),
+        "tus": pa.array([datetime.time(23, 59, 59, 999999), None, datetime.time(12)], pa.time64("us")),
+        "tns": pa.array([1234567891, None, 0], pa.time64("ns")),
+        "tss": pa.array([datetime.datetime(1, 1, 1), datetime.datetime(9999, 12, 31, 23, 59, 59), None],
+                        pa.timestamp("s")),
+        "tsm": pa.array([datetime.datetime(2020, 2, 29, 12, 30, 1, 500000), None, datetime.datetime(1969, 12, 31)],
+                        pa.timestamp("ms")),
+        "tsn": pa.array([-1, 1999, None], pa.timestamp("ns")),
+        "tsu": pa.array([datetime.datetime(2020, 1, 1, 0, 0, 0, 1, tzinfo=utc), None, None], pa.timestamp("us", "UTC")),
+        "tso": pa.array([datetime.datetime(2020, 6, 1, 12, tzinfo=utc), None, None], pa.timestamp("us", "+02:00")),
+        "tsz": pa.array([datetime.datetime(2020, 6, 1, 12, tzinfo=utc), None, None],
+                        pa.timestamp("ms", "Europe/Rome")),
+        "dus": pa.array([datetime.timedelta(days=-3, microseconds=5), None, datetime.timedelta(0)], pa.duration("us")),
+        "dss": pa.array([90061, -1, None], pa.duration("s")),
+        "dns": pa.array([-1500, 2 ** 62, None], pa.duration("ns")),
+        "mdn": pa.array([(1, 2, 3000), None, (-14, 0, -1000)], mdn),
+        "l": pa.array([[1, None, 3], [], None], pa.list_(pa.int32())),
+        "ll": pa.array([["a"], None, ["b", None]], pa.large_list(pa.string())),
+        "fl": pa.array([[D("1.10"), D("2.20")], None, [None, D("0.01")]], pa.list_(pa.decimal128(5, 2), 2)),
+        "dict": pa.array(["p", "q", "p"]).dictionary_encode(),
+        "dictn": pa.DictionaryArray.from_arrays(pa.array([1, None, 0], pa.int8()), pa.array(["x", "y"])),
+        "nul": pa.nulls(3),
+    })
+    checks.eq(db.import_arrow("all", table, create=True), 3, "rows of every type")
+    want_types = {
+        "i8": "smallint", "u8": "smallint", "i16": "smallint", "u16": "integer", "i32": "integer", "u32": "bigint",
+        "i64": "bigint", "u64": "decimal", "f16": "double precision", "s": "text", "vs": "text",
+        "bin": "binary large object",
+        "fbin": "binary large object", "d256": "decimal", "dneg": "decimal", "d64d": "date",
+        "tns": "time without time zone", "tsn": "timestamp without time zone", "tsz": "timestamp with time zone",
+        "dns": "interval", "mdn": "interval", "fl": "ARRAY", "dictn": "text", "nul": "text"}
+    got_types = dict(db.execute("SELECT column_name, data_type FROM information_schema.columns "
+                                "WHERE table_name = 'all'"))
+    for name, kind in want_types.items():
+        checks.eq(got_types.get(name), kind, "the type of " + name)
+    rows = imported(db, "all")
+    names = table.column_names
+    col = {name: [r[i] for r in rows] for i, name in enumerate(names)}
+    checks.eq(col["i8"], [1, -128, None], "int8")
+    checks.eq(col["u64"], [D(2 ** 64 - 1), D(0), D(9)], "uint64")
+    checks.eq(col["i64"], [-2 ** 63, 2 ** 63 - 1, None], "int64")
+    checks.eq(col["f16"], [1.5, -0.0009765625, None], "float16")
+    checks.eq(col["f32"], [0.25, -3.5, float(pa.scalar(1e30, pa.float32()).as_py())], "float32")
+    checks.eq(col["s"], ["a", "é€😀", None], "utf8")
+    checks.eq(col["vs"], ["short", "a string longer than twelve", None], "utf8 views")
+    checks.eq(col["vbin"], [b"0123456789abcdef", b"x", None], "binary views")
+    checks.eq(col["fbin"], [b"abc", b"\x00\x00\x01", None], "fixed-size binary")
+    checks.eq(col["d32"], [D("12.34"), D("-0.05"), None], "decimal32")
+    checks.eq(col["d128"], [D("9" * 38), D("-" + "9" * 38), None], "decimal128 at 38 digits")
+    checks.eq(col["d256"], [D("1.50"), D("-12345678901234567890.25"), None], "decimal256")
+    checks.eq(col["dneg"], [D(1200), D(-500), None], "a negative scale")
+    checks.eq(col["d32d"], ["0001-01-01", "9999-12-31", None], "date32")
+    checks.eq(col["d64d"], ["1970-01-01", None, "2024-02-29"], "date64")
+    checks.eq(col["ts"], ["00:00:00", None, "00:00:01"], "time32[s]")
+    checks.eq(col["tms"], ["01:02:03.004", None, "00:00:00"], "time32[ms]")
+    checks.eq(col["tns"], ["00:00:01.234567", None, "00:00:00"], "time64[ns], cut to microseconds")
+    checks.eq(col["tss"], ["0001-01-01 00:00:00", "9999-12-31 23:59:59", None], "timestamp[s]")
+    checks.eq(col["tsm"], ["2020-02-29 12:30:01.5", None, "1969-12-31 00:00:00"], "timestamp[ms]")
+    checks.eq(col["tsn"], ["1969-12-31 23:59:59.999999", "1970-01-01 00:00:00.000001", None],
+              "timestamp[ns], cut down to microseconds")
+    checks.eq(col["tsu"], ["2020-01-01 00:00:00.000001+00:00", None, None], "timestamp[us, UTC]")
+    checks.eq(col["tso"], ["2020-06-01 14:00:00+02:00", None, None], "a fixed zone's offset")
+    checks.eq(col["tsz"], ["2020-06-01 12:00:00+00:00", None, None], "a named zone's instant in UTC")
+    checks.eq(col["dus"], ["-2 23:59:59.999995", None, "00:00:00"], "duration[us]")
+    checks.eq(col["dss"], ["1 01:01:01", "-00:00:01", None], "duration[s]")
+    checks.eq(col["dns"][0], "-00:00:00.000001", "duration[ns], cut toward zero")
+    checks.eq(col["mdn"], ["1 mon 2 days 00:00:00.000003", None, "-1 years -2 mons -00:00:00.000001"],
+              "month_day_nano")
+    checks.eq(col["l"], [[1, None, 3], [], None], "list")
+    checks.eq(col["ll"], [["a"], None, ["b", None]], "large_list")
+    checks.eq(col["fl"], [[D("1.10"), D("2.20")], None, [None, D("0.01")]], "fixed_size_list")
+    checks.eq(col["dict"], ["p", "q", "p"], "a dictionary")
+    checks.eq(col["dictn"], ["y", None, "x"], "a dictionary of int8 indexes with a null")
+    checks.eq(col["nul"], [None, None, None], "null")
+    # Back out again: the same values where the types keep them.
+    back = pa.table(db.arrow('SELECT "i64", "d256", "tsm", "tsu", "mdn", "l" FROM "all"'))
+    checks.eq(back.column("i64").to_pylist(), table.column("i64").to_pylist(), "int64 back")
+    checks.eq(back.column("tsm").to_pylist(), table.column("tsm").to_pylist(), "timestamps back")
+    checks.eq(back.column("mdn").to_pylist(), table.column("mdn").to_pylist(), "month_day_nano back")
+    # Frames: polars' (string views) and pandas' (through pyarrow).
+    frame = pl.DataFrame({"k": [1, 2, 3], "name": ["a", None, "ccc" * 10], "x": [0.5, None, 1.5],
+                          "when": [datetime.datetime(2020, 1, 1), None, datetime.datetime(2021, 5, 6, 7, 8, 9)]})
+    checks.eq(db.import_arrow("frame", frame, create=True), 3, "a polars frame")
+    checks.eq(imported(db, "frame"), [(1, "a", 0.5, "2020-01-01 00:00:00"), (2, None, None, None),
+                                      (3, "ccc" * 10, 1.5, "2021-05-06 07:08:09")], "the polars frame's rows")
+    pandas = pa.table({"a": [1, 2], "b": ["x", "y"]}).to_pandas()
+    checks.eq(db.import_arrow("pandas", pa.Table.from_pandas(pandas, preserve_index=False), create=True), 2,
+              "a pandas frame")
+    # Many chunks, more rows than an INSERT takes at a time.
+    big = pa.table({"n": pa.array(range(120000), pa.int64()), "s": pa.array(["v%d" % i for i in range(120000)])})
+    reader = pa.RecordBatchReader.from_batches(big.schema, big.to_batches(max_chunksize=7777))
+    checks.eq(db.import_arrow("big", reader, create=True), 120000, "many chunks")
+    checks.eq(db.execute('SELECT count(*), sum("n"), max("s") FROM "big"'), [(120000, 119999 * 120000 // 2, "v99999")],
+              "the chunks' rows")
+    # Appends by name: other orders, defaults for the rest, conversions.
+    db.execute("CREATE TABLE app (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'none', amount DECIMAL(8,2))")
+    checks.eq(db.import_arrow("app", pa.table({"amount": [1.25, None], "id": pa.array([2, 1], pa.int64())})), 2,
+              "an append")
+    checks.eq(db.execute("SELECT * FROM app ORDER BY id"), [(1, "none", None), (2, "none", D("1.25"))],
+              "the appended rows")
+    # Refusals leave nothing behind.
+    for table_name, source, state, create in [
+            ("app", pa.table({"nope": [1]}), "42703", False),
+            ("nan", pa.table({"f": [1.0, float("nan")]}), "22003", True),
+            ("struct", pa.table({"s": pa.array([{"x": 1}])}), "0A000", True),
+            ("nested", pa.table({"l": pa.array([[[1]]])}), "0A000", True),
+            ("bad; DROP TABLE app", pa.table({"x": [1]}), "42602", True),
+            ("app", pa.table({"id": pa.array([3, 2], pa.int32())}), "23505", False),
+            ("app", pa.table({"id": pa.array([4, 2 ** 40], pa.int64())}), "22003", False)]:
+        exc = failure(lambda: db.import_arrow(table_name, source, create=create))
+        checks.eq(getattr(exc, "sqlstate", None), state, "refused import into %s: %r" % (table_name, exc))
+    checks.eq(db.execute("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('nan', 'struct')"),
+              [(0,)], "no table made by a failed import")
+    checks.eq(db.execute("SELECT count(*) FROM app"), [(2,)], "no row of a failed append")
+    stream = db.arrow("SELECT 1 AS x")
+    capsule = stream.__arrow_c_stream__()
+    other = dsadb.connect()
+    checks.eq(other.import_arrow("once", capsule, create=True), 1, "a capsule")
+    checks.eq(getattr(failure(lambda: other.import_arrow("once", capsule)), "sqlstate", None), "55000",
+              "a capsule read already")
+    other.close()
+    # The connection's own stream, while its cursor reads, blocks the writes.
+    exc = failure(lambda: db.import_arrow("self", db.arrow('SELECT * FROM "big"', chunk_rows=10), create=True))
+    checks.eq(getattr(exc, "sqlstate", None), "55006", "the connection's own stream: %r" % exc)
+    checks.eq(type(failure(lambda: db.import_arrow("x", [1, 2]))), TypeError, "not a stream")
+    # Inside a transaction: a failed import keeps the work before it.
+    db.execute("BEGIN")
+    db.execute("INSERT INTO app (id) VALUES (10)")
+    exc = failure(lambda: db.import_arrow("app", pa.table({"id": [11, 10]})))
+    checks.eq(getattr(exc, "sqlstate", None), "23505", "a duplicate inside a transaction")
+    checks.eq(db.import_arrow("app", pa.table({"id": [12]})), 1, "an import inside a transaction")
+    db.execute("COMMIT")
+    checks.eq([r[0] for r in db.execute("SELECT id FROM app ORDER BY id")], [1, 2, 10, 12], "the transaction's rows")
+    db.close()
 
 
 def main():
@@ -245,6 +440,17 @@ def main():
                 c = numeric[0]
                 compare(dsadb, pa, db, 'SELECT "c%d" / 3, CAST("c%d" AS TEXT), CASE WHEN "c%d" > 0 THEN 1 END '
                         'FROM t' % (c, c, c), [kinds[c], "TEXT", "INTEGER"], checks, chunk)
+            # The stream into another connection gives the same values again.
+            other = dsadb.connect()
+            try:
+                checks.eq(other.import_arrow("t", db.arrow("SELECT * FROM t", chunk_rows=chunk), create=True), rows,
+                          "rows imported")
+                first = pa.table(db.arrow("SELECT * FROM t"))
+                again = pa.table(other.arrow("SELECT * FROM t"))
+                checks.eq([str(f.type) for f in again.schema], [str(f.type) for f in first.schema], "types again")
+                checks.eq(again.to_pylist(), first.to_pylist(), "values again")
+            finally:
+                other.close()
             groups = [i for i, k in enumerate(kinds) if k in ("TEXT", "BOOLEAN", "DATE")]
             if groups:
                 g = groups[0]
@@ -256,6 +462,7 @@ def main():
         finally:
             db.close()
     edges(dsadb, pa, pl, checks)
+    imports(dsadb, pa, pl, checks)
     print("arrow: %d checks passed" % checks.count)
 
 

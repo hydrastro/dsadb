@@ -130,6 +130,10 @@ static db_status_t reader_open(db_t *db, db_copy_t *c)
 void db_copy_close(db_t *db, db_copy_t *c)
 {
     copy_reader_t *r;
+    if (c->format == DB_COPY_ARROW) {
+        db_arrow_close(db, c);
+        return;
+    }
     r = (copy_reader_t *)c->reader;
     c->more = 0;
     if (!r) return;
@@ -860,6 +864,7 @@ db_status_t db_copy_read(db_stmt_t *s, db_derived_t *d)
     int more, full;
     db = s->db;
     c = d->file;
+    if (c->format == DB_COPY_ARROW) return db_arrow_read(s, d);
     t = d->table;
     t->rows_in_blocks = 0;
     if (!c->reader) {

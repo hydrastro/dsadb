@@ -925,6 +925,56 @@ static PyObject *Connection_arrow(Connection *c, PyObject *args, PyObject *kwarg
     result->chunk_rows = (size_t)chunk_rows;
     return (PyObject *)result;
 }
+
+/* Connection.import_arrow(table, data, create=False): the rows of an
+ * Arrow stream (an object with __arrow_c_stream__, as pyarrow's and
+ * polars' tables and Connection.arrow's results are, or such a capsule)
+ * into a table, every row or none (db_arrow_import); the rows inserted.
+ * The stream is moved out of its capsule and read to its end. */
+static PyObject *Connection_import_arrow(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"table", "data", "create", NULL};
+    PyObject *table, *data, *capsule;
+    struct ArrowArrayStream *source, stream;
+    const char *name;
+    size_t rows;
+    db_status_t status;
+    int create;
+    create = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "UO|p:import_arrow", names, &table, &data, &create)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    name = PyUnicode_AsUTF8(table);
+    if (!name) return NULL;
+    if (PyCapsule_IsValid(data, "arrow_array_stream")) {
+        capsule = data;
+        Py_INCREF(capsule);
+    } else if (PyObject_HasAttrString(data, "__arrow_c_stream__")) {
+        capsule = PyObject_CallMethod(data, "__arrow_c_stream__", NULL);
+        if (!capsule) return NULL;
+    } else {
+        PyErr_SetString(PyExc_TypeError, "import_arrow reads an object with __arrow_c_stream__");
+        return NULL;
+    }
+    source = (struct ArrowArrayStream *)PyCapsule_GetPointer(capsule, "arrow_array_stream");
+    if (!source) {
+        Py_DECREF(capsule);
+        return NULL;
+    }
+    if (!source->release) {
+        Py_DECREF(capsule);
+        return raise_module("55000", "the Arrow stream was read already");
+    }
+    stream = *source;
+    source->release = NULL;
+    /* Room for the import: the cached statements let go. */
+    clear_cache(c);
+    c->search_valid = 0;
+    status = db_arrow_import(c->db, name, &stream, create ? DB_ARROW_CREATE : 0, &rows);
+    Py_DECREF(capsule);
+    if (status != DB_OK) return raise_status(c->db, status);
+    c->changes = rows;
+    return PyLong_FromSize_t(rows);
+}
 #endif
 
 static PyObject *graph_tuple(const db_graph_path_t *path)
@@ -2613,6 +2663,8 @@ static PyMethodDef Connection_methods[] = {
 #ifdef DB_ARROW
     {"arrow", (PyCFunction)(void (*)(void))Connection_arrow, METH_VARARGS | METH_KEYWORDS,
      "arrow(sql, params=(), chunk_rows=0) -> an object with __arrow_c_stream__ (pyarrow.table, polars, DuckDB)."},
+    {"import_arrow", (PyCFunction)(void (*)(void))Connection_import_arrow, METH_VARARGS | METH_KEYWORDS,
+     "import_arrow(table, data, create=False) -> rows: an Arrow stream's rows into a table, all or none."},
 #endif
     {"results", (PyCFunction)Connection_results, METH_VARARGS,
      "Run one statement and return each of its results as a list of rows: a CALL's OUT parameters' "

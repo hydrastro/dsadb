@@ -18,8 +18,9 @@ extern "C" {
  * float64, DECIMAL(p, s) decimal128(p, s), TEXT and TIME WITH TIME ZONE
  * utf8, BINARY binary, DATE date32, TIME time64[us], TIMESTAMP
  * timestamp[us], WITH TIME ZONE timestamp[us, UTC], INTERVAL DAY TO
- * SECOND duration[us], YEAR TO MONTH month_day_nano, collections list
- * (of utf8 for decimals), no type null. */
+ * SECOND duration[us], YEAR TO MONTH and PostgreSQL's INTERVAL
+ * month_day_nano, collections list, no type null. The values go in as the
+ * engine holds them, numbers and datetimes without text between. */
 #if LONG_MAX > 2147483647L && INT_MAX == 2147483647
 #define DB_ARROW 1
 #ifndef ARROW_C_DATA_INTERFACE
@@ -62,6 +63,24 @@ struct ArrowArrayStream {
 };
 #endif
 db_status_t db_arrow_stream(db_stmt_t *stmt, size_t chunk_rows, struct ArrowArrayStream *out);
+/* An Arrow stream of struct arrays into a table, every row or none (one
+ * transaction, or a savepoint inside one): into the columns its fields
+ * name, as an INSERT that names them does, or into a table made of its
+ * fields with DB_ARROW_CREATE. table is an SQL name ("orders",
+ * "s.\"Mixed Case\""). Types: bool BOOLEAN; int8, uint8, int16
+ * SMALLINT; uint16, int32 INTEGER; uint32, int64 BIGINT; uint64
+ * DECIMAL(20, 0); floats DOUBLE PRECISION (finite); strings and their
+ * views TEXT; binaries BLOB; decimal32 to decimal256(p, s) DECIMAL(p, s)
+ * (38 digits at most); date32, date64 DATE; time32, time64 TIME;
+ * timestamp TIMESTAMP, WITH TIME ZONE when it names a zone; duration
+ * INTERVAL DAY TO SECOND; interval_months INTERVAL YEAR TO MONTH;
+ * interval_day_time and month_day_nano PostgreSQL's INTERVAL; lists of
+ * these ARRAY; null TEXT; dictionaries as their values (nanoseconds cut
+ * to microseconds). The stream is read to its end and released, whatever
+ * the outcome; *rows (when not NULL) is the rows inserted. */
+#define DB_ARROW_CREATE 1
+db_status_t db_arrow_import(db_t *db, const char *table, struct ArrowArrayStream *stream, int flags,
+                            size_t *rows);
 #endif
 
 #ifdef __cplusplus

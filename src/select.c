@@ -4016,6 +4016,11 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
         db_is_any_interval(value->type)) {
         db_text_t *text;
         text = (db_text_t *)&vector->texts[pos];
+        if (text->size == DB_RAW_CELL) {
+            /* DB_RAW_VALUES: the value itself, for the library's reader. */
+            memcpy((char *)text->data, value, sizeof(*value));
+            return;
+        }
         if (value->type == DB_INTERVAL && vector->type != DB_INTERVAL) {
             /* A slot of a number's room: as much as fits (not expected). */
             char room[DB_VALUE_TEXT];
