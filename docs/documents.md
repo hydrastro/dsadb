@@ -99,8 +99,65 @@ keeps a call prepared, rewrite included, by its text), before and after
 | `find({age: {$gte: 88}}).limit(10)` | 403 µs | 241 µs |
 | `countDocuments({city: 'c7', age: {$lt: 10}})` | 109.7 ms | 2.2 ms |
 
+## MongoDB's drivers
+
+```sh
+dsadb --database ./data --serve --mongo-port 27017
+```
+
+```python
+import datetime, pymongo
+client = pymongo.MongoClient("localhost", 27017)
+users = client.shop.users                          # schema shop, table users
+users.insert_one({"name": "Ada", "age": 36, "joined": datetime.datetime(2024, 1, 2)})
+users.find_one({"name": "Ada"})
+list(users.find({"joined": {"$gte": datetime.datetime(2023, 1, 1)}}).sort("age", -1).limit(10))
+users.update_one({"name": "Bob"}, {"$set": {"age": 31}, "$setOnInsert": {"new": True}}, upsert=True)
+users.find_one_and_update({"name": "Ada"}, {"$inc": {"visits": 1}}, return_document=pymongo.ReturnDocument.AFTER)
+users.count_documents({"age": {"$lt": 40}})
+users.create_index([("name", 1)])
+```
+
+The server speaks MongoDB's wire protocol on `--mongo-port`. Each
+command becomes the Document API's calls, compiled into SQL as the
+shell's are: a MongoDB database is a schema (made by its first write;
+reading one that is not there finds nothing), a collection is a table of
+the API's (made by its first insert, with a unique index on `_id`), and
+`insert`, `find` (filter, sort, projection, skip, limit, batches through
+`getMore`), `update` (operators or a replacement, `multi`, `upsert` with
+`$setOnInsert`), `delete`, `findAndModify`, `count`, `distinct`,
+`aggregate` of the stages a find has (`$match`, `$sort`, `$skip`,
+`$limit`, `$project`) and of a `$group` counting documents (drivers'
+`count_documents`), `create`, `drop`, `dropDatabase`, `listDatabases`,
+`listCollections`, `createIndexes`, `listIndexes` and `dropIndexes` run,
+with the handshake and session commands a driver sends.
+
+Documents are kept as JSON, BSON's other types as MongoDB's Extended
+JSON wrappers (`{"$oid": ...}`, `{"$date": "2024-01-02T00:00:00.000Z"}`,
+`{"$numberDecimal": "9.50"}`, `{"$binary": ...}` and the rest), and read
+back as their BSON types: doubles stay doubles and integers integers
+(int32 when they fit). In filters an ObjectId and a date compare by
+their text (a date's in time order) and a decimal by its number, each
+with values of its own kind, so `{_id: oid}`, `$in` of ObjectIds and date
+ranges work, as do the filter rules above.
+
+Each write command is one transaction: a document that fails (a
+duplicate `_id`: code 11000) rolls back to its own savepoint and is a
+write error, and an ordered command stops there as MongoDB's does. A
+command that waits for another transaction's row lock runs again, whole,
+once that one ends. `nModified` counts the documents matched. A
+transaction of MongoDB's (`startTransaction`) is refused as a standalone
+server refuses it; so are update pipelines, the other aggregation stages
+(the next part of this API), SCRAM logins and compressed messages.
+
 ## Tests
 
+`tests/mongowire.py` speaks the protocol with a codec of its own
+(handshakes, sequences of documents, batches and cursors, every command
+above, write errors, a message asking no reply, a malformed one) and,
+with pymongo, runs random documents of every BSON type through the
+driver's calls against a model of these rules, and an update waiting
+for a PostgreSQL connection's row lock.
 `tests/document.py` runs random collections, filters of every operator
 nested under `$and`, `$or`, `$nor` and `$not`, sorts with skip and limit,
 updates, replaces and deletes against a model of these rules, through

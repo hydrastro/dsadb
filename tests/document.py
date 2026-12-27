@@ -417,7 +417,34 @@ def main():
             check(read_all(restored), docs, "restored")
             restored.close()
     errors(dsadb)
+    wrappers(dsadb)
     print("documents: %d checks passed" % CHECKS[0])
+
+
+def wrappers(dsadb):
+    """Extended JSON's scalars, as MongoDB's protocol keeps them: an
+    ObjectId and a date compare by their text, a decimal by its number,
+    each only with its own kind."""
+    db = dsadb.connect()
+    db.execute("db.createCollection('w')")
+    rows = [("a", "65a1b2c3d4e5f60718293a01", "2024-01-02T03:04:05.678Z", "10.50"),
+            ("b", "65a1b2c3d4e5f60718293a02", "2025-06-30T00:00:00.000Z", "9.5"),
+            ("c", "65a1b2c3d4e5f60718293a03", "2023-12-31T23:59:59.999Z", "-1E+2")]
+    for name, oid, date, dec in rows:
+        db.execute("db.w.insertOne({_id: {$oid: '%s'}, name: '%s', d: {$date: '%s'}, p: {$numberDecimal: '%s'}, "
+                   "plain: '%s'})" % (oid, name, date, dec, oid))
+    names = lambda q: sorted(json.loads(doc)["name"] for _, doc in db.execute(q))
+    check(names("db.w.find({_id: {$oid: '65a1b2c3d4e5f60718293a02'}})"), ["b"], "an ObjectId")
+    check(names("db.w.find({_id: {$in: [{$oid: '65a1b2c3d4e5f60718293a01'}, {$oid: '65a1b2c3d4e5f60718293a03'}]}})"),
+          ["a", "c"], "ObjectIds in $in")
+    check(names("db.w.find({_id: {$ne: {$oid: '65a1b2c3d4e5f60718293a01'}}})"), ["b", "c"], "$ne of an ObjectId")
+    check(names("db.w.find({plain: {$oid: '65a1b2c3d4e5f60718293a01'}})"), [], "an ObjectId is no string")
+    check(names("db.w.find({d: {$gte: {$date: '2024-01-01T00:00:00.000Z'}}})"), ["a", "b"], "dates in order")
+    check(names("db.w.find({d: {$lt: {$date: '2024-01-01T00:00:00.000Z'}}})"), ["c"], "a date before")
+    check(names("db.w.find({p: {$gt: {$numberDecimal: '9.6'}}})"), ["a"], "decimals by their number")
+    check(names("db.w.find({p: {$lte: {$numberDecimal: '9.5'}}})"), ["b", "c"], "a decimal's exponent")
+    check(names("db.w.find({p: 10.5})"), [], "a decimal is no double")
+    db.close()
 
 
 def errors(dsadb):

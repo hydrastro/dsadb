@@ -544,6 +544,15 @@ static void put_constant(db_sql_text_t *b, const dnode_t *v)
     } else put_literal(b, v->text);
 }
 
+/* An Extended JSON scalar kept as its wrapper: {"$oid": ...}, {"$date":
+ * ...} or {"$numberDecimal": ...}, its text a string. */
+static int scalar_wrapper(const dnode_t *v)
+{
+    return v->kind == '{' && v->first && !v->first->next && v->first->kind == '"' &&
+           (!strcmp(v->first->key, "$oid") || !strcmp(v->first->key, "$date") ||
+            !strcmp(v->first->key, "$numberDecimal"));
+}
+
 /* field <op> v, true only for a field of v's type: numbers with numbers,
  * strings with strings (by code point), Booleans and null by equality.
  * Positive: NULL where false, as WHERE takes it; under NOT the caller
@@ -581,6 +590,40 @@ static int put_compare(dparse_t *p, db_sql_text_t *b, const char *field, const c
         put_type(p, b, field);
         db_sql_put(b, " = 'null')");
         return 1;
+    case '{':
+        if (scalar_wrapper(v)) {
+            /* Extended JSON's scalars, kept as their wrappers (bson.h): an
+             * ObjectId and a date compare by their text (an ISO date's in
+             * its order), a decimal by its number, each with its own type. */
+            char *inner;
+            size_t n;
+            int decimal;
+            decimal = !strcmp(v->first->key, "$numberDecimal");
+            n = strlen(field);
+            inner = (char *)db_alloc(p->db, n + strlen(v->first->key) + 2);
+            if (!inner) return fail(p, "out of memory");
+            memcpy(inner, field, n);
+            inner[n] = '.';
+            strcpy(inner + n + 1, v->first->key);
+            db_sql_put(b, "(");
+            if (decimal) {
+                db_sql_put(b, "CAST(");
+                put_text(p, b, inner);
+                db_sql_put(b, " AS DOUBLE PRECISION)");
+            } else put_text(p, b, inner);
+            db_sql_put(b, " ");
+            db_sql_put(b, op);
+            db_sql_put(b, " ");
+            if (decimal) db_sql_put(b, "CAST(");
+            put_literal(b, v->first->text);
+            if (decimal) db_sql_put(b, " AS DOUBLE PRECISION)");
+            db_sql_put(b, " AND ");
+            put_type(p, b, field);
+            db_sql_put(b, " = 'object')");
+            db_free(p->db, inner);
+            return 1;
+        }
+        return fail(p, "comparing a field with a whole object or array is not supported");
     default:
         return fail(p, "comparing a field with a whole object or array is not supported");
     }
@@ -599,7 +642,8 @@ static int put_field(dparse_t *p, db_sql_text_t *b, const char *field, const dno
 {
     const dnode_t *op;
     int any;
-    if (v->kind != '{' || !v->first || v->first->key[0] != '$') return put_compare(p, b, field, "=", v);
+    if (v->kind != '{' || !v->first || v->first->key[0] != '$' || scalar_wrapper(v))
+        return put_compare(p, b, field, "=", v);
     db_sql_put(b, "(");
     any = 0;
     for (op = v->first; op; op = op->next) {
@@ -614,7 +658,8 @@ static int put_field(dparse_t *p, db_sql_text_t *b, const char *field, const dno
             if (!put_compare(p, b, field, "=", op)) return 0;
             db_sql_put(b, ", FALSE)");
         } else if (!strcmp(name, "$gt") || !strcmp(name, "$gte") || !strcmp(name, "$lt") || !strcmp(name, "$lte")) {
-            if (op->kind != '0' && op->kind != '"') return fail(p, "$gt, $gte, $lt and $lte take a number or a string");
+            if (op->kind != '0' && op->kind != '"' && op->kind != '{')
+                return fail(p, "$gt, $gte, $lt and $lte take a number, a string, a date or an ObjectId");
             if (!put_compare(p, b, field, !strcmp(name, "$gt") ? ">" : !strcmp(name, "$gte") ? ">=" :
                              !strcmp(name, "$lt") ? "<" : "<=", op))
                 return 0;

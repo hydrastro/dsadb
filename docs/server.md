@@ -729,6 +729,21 @@ synchronous standbys as the PostgreSQL connections. `--auth`, `--tls-cert`
 and `--require-tls` apply to it too. See
 [Cassandra's native protocol](cql.md#cassandras-native-protocol).
 
+## MongoDB's drivers (`--mongo-port`)
+
+```sh
+dsadb --database ./data --serve --mongo-port 27017
+```
+
+`--mongo-port` adds a listener for MongoDB's wire protocol (OP_MSG, and
+OP_QUERY for the first handshake) on the same address, where MongoDB's
+drivers connect (`pymongo.MongoClient("localhost", 27017)`). A database
+is a schema and a collection a [Document API](documents.md) table, so
+documents share the tables, transactions, row locks and standbys of the
+PostgreSQL connections. Logins are trust only (no SCRAM): with `--auth`
+other than trust the listener refuses MongoDB's connections. See
+[MongoDB's drivers](documents.md#mongodbs-drivers).
+
 ## MDX over PostgreSQL's protocol
 
 [MDX](mdx.md) queries of cubes are sent like SQL, in simple or extended

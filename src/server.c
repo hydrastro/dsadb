@@ -21,6 +21,7 @@
  * later; --require-tls refuses TCP connections without it. */
 #define _POSIX_C_SOURCE 200809L
 #include "server.h"
+#include "bson.h"
 #include "compress.h"
 #include "failover.h"
 #include "pgtext.h"
@@ -685,6 +686,14 @@ typedef struct client {
     struct cql_prepared *cql_prepared;
     struct cql_pages *cql_pages;
     char cql_keyspace[64];
+    /* A connection to --mongo-port: MongoDB's wire protocol
+     * (mongowire.inc): the request it answers (its id, OP_QUERY's reply
+     * or none at all), the database (schema) its session is in, and the
+     * results it keeps for getMore. */
+    int mongo, mongo_legacy, mongo_quiet, mongo_answered, mongo_db_missing;
+    long mongo_request;
+    char mongo_db[64];
+    struct mongo_cursor *mongo_cursors;
     unsigned long backup_page, backup_pages, backup_generation;
     /* A logical walsender (START_REPLICATION LOGICAL publication): the
      * publication whose changes it sends (logical.c). */
@@ -747,9 +756,10 @@ typedef struct server {
 #endif
     db_t *db;
     db_server_options_t options;
-    int listeners[3];
-    int listener_local[3];          /* 0 TCP, 1 the Unix socket, 2 CQL's port. */
+    int listeners[4];
+    int listener_local[4];          /* 0 TCP, 1 the Unix socket, 2 CQL's port, 3 MongoDB's. */
     unsigned long cql_page_ids;     /* Numbers the results CQL connections page through. */
+    unsigned long mongo_replies, mongo_cursor_ids; /* MongoDB's reply and cursor ids. */
     int listener_count;
     char socket_path[200];
     client_t *clients;
@@ -1302,12 +1312,20 @@ static char *copy_text(const char *s, size_t n)
 /* ---- replies ----------------------------------------------------------- */
 
 static void cql_state_error(client_t *c, const char *sqlstate, const char *message);
+static void mongo_state_error(client_t *c, const char *sqlstate, const char *message);
 
 static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
                               long position)
 {
     size_t at;
     char number[24];
+    if (c->mongo) {
+        /* A MongoDB connection's: a reply of ok 0 (mongowire.inc). */
+        (void)severity;
+        (void)position;
+        mongo_state_error(c, sqlstate, message);
+        return;
+    }
     if (c->cql) {
         /* A CQL connection's: an ERROR frame (cqlwire.inc). */
         (void)severity;
@@ -1333,6 +1351,7 @@ static void send_notice(client_t *c, const char *severity, const char *sqlstate,
 {
     size_t at;
     if (c->cql) return;
+    if (c->mongo) return;
     at = begin(&c->held, 'N');
     put_byte(&c->held, 'S'); put_string(&c->held, severity);
     put_byte(&c->held, 'V'); put_string(&c->held, severity);
@@ -1369,7 +1388,7 @@ static void ready(server_t *s, client_t *c)
 {
     size_t at;
     const char *zone;
-    if (c->cql) return;
+    if (c->cql || c->mongo) return;
     c->cancel_pending = 0;
     /* A changed TimeZone is reported, as PostgreSQL reports it. */
     zone = db_current_time_zone(s->db);
@@ -2684,7 +2703,7 @@ static int statement_of(void *user, size_t index, db_statement_info_t *out)
 static int server_progress(void *user)
 {
     server_t *s;
-    struct pollfd fds[3];
+    struct pollfd fds[4];
     client_t *c;
     int k, hit;
     s = (server_t *)user;
@@ -2701,7 +2720,7 @@ static int server_progress(void *user)
     for (c = s->clients; c; c = c->next) {
         unsigned char packet[16];
         const unsigned char *p;
-        if (!c->startup || c->closing || c->tls || c->tls_start || c->cql) continue;
+        if (!c->startup || c->closing || c->tls || c->tls_start || c->cql || c->mongo) continue;
         if (c->in.used - c->consumed >= 16) p = c->in.data + c->consumed;
         else if (c->in.used == c->consumed && recv(c->fd, packet, 16, MSG_PEEK | MSG_DONTWAIT) == 16) p = packet;
         else continue;
@@ -7554,6 +7573,7 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
+static int mongo_messages(server_t *s, client_t *c, int *budget);
 
 static int handle_messages(server_t *s, client_t *c, int *budget);
 #include "engines.inc"
@@ -7821,6 +7841,7 @@ static int fork_guard(void)
 static int handle_messages(server_t *s, client_t *c, int *budget)
 {
     if (c->cql) return cql_messages(s, c, budget);
+    if (c->mongo) return mongo_messages(s, c, budget);
     while (*budget > 0 && !c->closing && !c->engine_job) {
         size_t available, length, header, start;
         const unsigned char *p;
@@ -8079,6 +8100,7 @@ static void accept_client(server_t *s, int listener, int local)
     c->startup = 1;
     c->local = local == 1;
     c->cql = local == 2;
+    c->mongo = local == 3;
     strcpy(c->cql_keyspace, "public");
     c->pid = ++s->next_pid;
     c->secret = cancel_key(s);
@@ -8113,6 +8135,7 @@ static void accept_client(server_t *s, int listener, int local)
 }
 
 static void cql_client_free(client_t *c);
+static void mongo_client_free(client_t *c);
 
 static void free_client(server_t *s, client_t *c)
 {
@@ -8160,6 +8183,7 @@ static void free_client(server_t *s, client_t *c)
         free_statement(s, st);
     }
     cql_client_free(c);
+    mongo_client_free(c);
     if (c->session) {
         /* Away from its session (its transaction parks there), which then
          * goes with its transaction. */
@@ -8281,6 +8305,7 @@ static int read_tls(client_t *c)
 #endif
 
 #include "cqlwire.inc"
+#include "mongowire.inc"
 
 int db_server_tls_available(void)
 {
@@ -8698,6 +8723,19 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server.listener_local[server.listener_count] = 2;
         server.listeners[server.listener_count++] = fd;
     }
+    if (server.options.mongo_port) {
+        /* MongoDB's wire protocol (mongowire.inc), on the same address. */
+        int fd;
+        fd = listen_tcp(&server, server.options.mongo_port);
+        if (fd < 0) {
+            fprintf(stderr, "dsadb: cannot listen for MongoDB's protocol on %s:%d: %s\n",
+                    server.options.host ? server.options.host : "*", server.options.mongo_port, strerror(errno));
+            for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
+            return 1;
+        }
+        server.listener_local[server.listener_count] = 3;
+        server.listeners[server.listener_count++] = fd;
+    }
     if (!server.listener_count) {
         fputs("dsadb: nothing to listen on\n", stderr);
         return 1;
@@ -8843,6 +8881,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 server.options.socket_directory ? server.options.socket_directory : "", server.options.port);
         if (server.options.cql_port)
             fprintf(stderr, "dsadb: CQL's native protocol on port %d\n", server.options.cql_port);
+        if (server.options.mongo_port)
+            fprintf(stderr, "dsadb: MongoDB's wire protocol on port %d\n", server.options.mongo_port);
         if (tcp && server.options.auth == DB_AUTH_TRUST && strcmp(server.options.host, "127.0.0.1") &&
             strcmp(server.options.host, "localhost") && strcmp(server.options.host, "::1"))
             fprintf(stderr, "dsadb: warning: trust authentication on %s: whoever reaches the port connects as "
