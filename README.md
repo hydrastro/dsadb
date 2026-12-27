@@ -81,6 +81,10 @@ Serve it to PostgreSQL's clients, the shell among them, and to Cassandra's:
 ./build/dsadb -h localhost -p 5433 -d shopdb               # or psql, with the same options
 ```
 
+<p align="center">
+  <img src="docs/images/cql.gif" alt="Cassandra's cqlsh on dsadb's CQL port: a keyspace, a table in clustering order, rows inserted with a TTL, a set updated and write times read back, then the same rows from SQL over PostgreSQL's protocol" width="820">
+</p>
+
 The same rows answer every language, in the same shell:
 
 ```sql
@@ -100,6 +104,10 @@ db.createCollection("events");                                     -- MongoDB's 
 db.events.insertOne({kind: "login", user: "ann"});
 SELECT JSON_VALUE(doc, '$.kind') FROM events;                      -- the same rows, in SQL
 ```
+
+<p align="center">
+  <img src="docs/images/models.gif" alt="dsadb's shell: two tables walked as a property graph with GQL, a sales table answered as a cube with MDX, notes stored with MongoDB's calls, and one SQL join over all of them" width="820">
+</p>
 
 Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 [include/db.h](include/db.h)), or import the Python module (`make python`, or
