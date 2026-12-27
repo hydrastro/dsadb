@@ -280,6 +280,12 @@ class Reader:
             return (kind, self.option())
         if kind == 0x21:
             return (kind, self.option(), self.option())
+        if kind == 0x30:
+            keyspace, name = self.string(), self.string()
+            fields = tuple((self.string(), self.option()) for _ in range(self.short()))
+            return (kind, keyspace, name, fields)
+        if kind == 0x31:
+            return (kind, tuple(self.option() for _ in range(self.short())))
         if kind == 0x00:
             return (kind, self.string())
         return (kind,)
@@ -498,6 +504,11 @@ def encode(option, v):
     if v is None:
         return None
     kind = option[0]
+    if kind == 0x31:
+        return b"".join(bytes_value(encode(o, x)) for o, x in zip(option[1], v))
+    if kind == 0x30:
+        # As many fields as the value has: the rest null.
+        return b"".join(bytes_value(encode(o, x)) for (_, o), x in zip(option[3], v))
     if kind in (0x20, 0x22):
         items = list(v)
         return struct.pack(">i", len(items)) + b"".join(bytes_value(encode(option[1], x)) for x in items)
@@ -547,6 +558,17 @@ def decode(option, b):
     if b is None:
         return None
     kind = option[0]
+    if kind in (0x30, 0x31):
+        # A tuple's elements, or a user type's fields: those there are.
+        r = Reader(b)
+        parts = option[1] if kind == 0x31 else [o for _, o in option[3]]
+        out = []
+        for o in parts:
+            if r.at == len(b):
+                break
+            out.append(decode(o, r.bytes()))
+        check(r.at, len(b), "a tuple's or user type's bytes, all read")
+        return tuple(out)
     if kind in (0x20, 0x22):
         r = Reader(b)
         items = [decode(option[1], r.bytes()) for _ in range(r.int())]
@@ -996,6 +1018,90 @@ def types_round_trip(port, rng):
     check(decoded(c.execute(pin, [[3, 1, 2, 999], 2], pmarkers)), [(1,), (2,)], "IN ? LIMIT ?")
     c.close()
     return expected
+
+
+def composites(port, rng):
+    """Tuples and user types: the type options a statement's metadata
+    gives (a user type's keyspace, name and fields), random values bound
+    in their binary forms and read back, nested ones, lists and maps of
+    them, and the schema changes CREATE, ALTER and DROP TYPE announce."""
+    c = Conn(port)
+    c.query("USE wire")
+    check(c.query("CREATE TYPE point (x int, y double, label text)"), ("schema", "CREATED", "TYPE", "wire",
+                                                                       "point"), "CREATE TYPE announced")
+    c.query("CREATE TYPE shape (name text, at frozen<point>, corners frozen<list<int>>, extra blob)")
+    c.query("CREATE TABLE shapes (k int PRIMARY KEY, p frozen<point>, s shape, t tuple<int, text, frozen<point>>, "
+            "ps list<frozen<point>>, named map<text, frozen<tuple<bigint, boolean>>>)")
+    point = (0x30, "wire", "point", (("x", (0x09,)), ("y", (0x07,)), ("label", (0x0D,))))
+    shape = (0x30, "wire", "shape", (("name", (0x0D,)), ("at", point), ("corners", (0x20, (0x09,))),
+                                     ("extra", (0x03,))))
+    types = [point, shape, (0x31, ((0x09,), (0x0D,), point)), (0x20, point),
+             (0x21, (0x0D,), (0x31, ((0x02,), (0x04,))))]
+    pid, markers, _ = c.prepare("INSERT INTO shapes (k, p, s, t, ps, named) VALUES (?, ?, ?, ?, ?, ?)")
+    check([m[3] for m in markers["columns"]], [(0x09,)] + types, "the markers' type options")
+    sel, smarkers, scols = c.prepare("SELECT p, s, t, ps, named FROM shapes WHERE k = ?")
+    check([col[3] for col in scols["columns"]], types, "the columns' type options")
+
+    def a_point():
+        return (rng.randint(-2 ** 31, 2 ** 31 - 1), rng.choice([0.5, -1e300, 2.0 ** 52 + 1, None]),
+                random_text(rng) if rng.random() < 0.8 else None)
+
+    def kept(v):
+        # A user type's trailing null fields are left out; a tuple's stay.
+        v = list(v)
+        while v and v[-1] is None:
+            v.pop()
+        return tuple(v)
+
+    expected = {}
+    for k in range(40):
+        p = a_point()
+        s = (random_text(rng), a_point() if rng.random() < 0.7 else None,
+             [rng.randint(-9, 9) for _ in range(rng.randint(1, 3))] if rng.random() < 0.6 else None,
+             bytes(rng.randint(0, 255) for _ in range(rng.randint(1, 5))) if rng.random() < 0.5 else None)
+        t = (rng.randint(-99, 99), random_text(rng) if rng.random() < 0.8 else None, a_point())
+        ps = [a_point() for _ in range(rng.randint(1, 3))]
+        named = {random_text(rng): (rng.randint(-2 ** 63, 2 ** 63 - 1), rng.random() < 0.5)
+                 for _ in range(rng.randint(1, 3))}
+        row = [p, s, t, ps, named]
+        if rng.random() < 0.2:
+            row[rng.randrange(5)] = None
+        check(c.execute(pid, [k] + row, markers), ("void",), "INSERT of tuples and user types")
+        want = [kept(p) if row[0] is not None else None,
+                kept((s[0], kept(s[1]) if s[1] is not None else None, s[2], s[3])) if row[1] is not None else None,
+                (t[0], t[1], kept(t[2])) if row[2] is not None else None,
+                [kept(x) for x in ps] if row[3] is not None else None,
+                named if row[4] is not None else None]
+        expected[k] = want
+    for k, want in expected.items():
+        got = decoded(c.execute(sel, [k], smarkers))
+        check(len(got), 1, "one row")
+        check(list(got[0]), want, ("tuples and user types read back", k))
+    # A field read is its own column, named as Cassandra names it.
+    res = c.query("SELECT p.x, s.at FROM shapes WHERE k = 0")
+    check([(col[0], col[3]) for col in res[1]["columns"]], [("p.x", (0x09,)), ("s.at", point)], "fields' columns")
+    check(decoded(res), [(expected[0][0][0] if expected[0][0] else None,
+                          expected[0][1][1] if expected[0][1] and len(expected[0][1]) > 1 else None)],
+          "fields read")
+    # A value with fewer fields than its type: the rest null.
+    pp, pmarkers, _ = c.prepare("INSERT INTO shapes (k, p) VALUES (?, ?)")
+    c.execute(pp, [100, (5,)], pmarkers)
+    check(decoded(c.query("SELECT p FROM shapes WHERE k = 100")), [((5,),)], "a short user type value")
+    four = {"columns": [pmarkers["columns"][0], ("p", "wire", "shapes", (0x31, ((0x09,), (0x07,), (0x0D,),
+                                                                             (0x0D,))))]}
+    try:
+        c.execute(pp, [101, (1, 2.0, "x", "too many")], four)
+        raise AssertionError("a user type value with too many fields")
+    except Error as e:
+        check(e.code, 0x2200, "too many fields refused")
+    check(c.query("ALTER TYPE point ADD z int"), ("schema", "UPDATED", "TYPE", "wire", "point"), "ALTER TYPE")
+    res = c.query("SELECT p FROM shapes WHERE k = 100")
+    check(res[1]["columns"][0][3][3][-1], ("z", (0x09,)), "the field added in the metadata")
+    check(decoded(res), [((5,),)], "a value written before the field was added")
+    c.query("DROP TABLE shapes")
+    c.query("DROP TYPE shape")
+    check(c.query("DROP TYPE point"), ("schema", "DROPPED", "TYPE", "wire", "point"), "DROP TYPE")
+    c.close()
 
 
 def paging(port, rng):
@@ -1478,6 +1584,34 @@ def driver(port, auth=None):
         rest = session.execute(statement, paging_state=page.paging_state)
         seen += [r.id for r in rest]
         check(sorted(seen), sorted(ids), "a page resumed from its paging state")
+        # Tuples and user types: the driver's own classes, a registered one,
+        # its schema metadata and what it exports.
+        session.execute("CREATE TYPE IF NOT EXISTS address (street text, city text, zip int)")
+        session.execute("CREATE TABLE IF NOT EXISTS places (id int PRIMARY KEY, home frozen<address>, "
+                        "work address, at tuple<double, double>, past list<frozen<address>>)")
+        place = session.prepare("INSERT INTO places (id, home, work, at, past) VALUES (?, ?, ?, ?, ?)")
+        session.execute(place, (1, ("Main", "Rome", 100), (None, "Milan", None), (41.9, 12.5),
+                                [("Old", None, 7)]))
+        row = session.execute("SELECT * FROM places WHERE id = 1").one()
+        check((tuple(row.home), (row.work.city, row.work.zip), row.at, [tuple(x) for x in row.past]),
+              (("Main", "Rome", 100), ("Milan", None), (41.9, 12.5), [("Old", None, 7)]), "user types, read back")
+        session.execute("UPDATE places SET work.zip = 20100 WHERE id = 1")
+        check(session.execute("SELECT work.zip FROM places WHERE id = 1").one()[0], 20100, "a field updated")
+        meta = cluster.metadata.keyspaces["drv"]
+        check((meta.user_types["address"].field_names, meta.user_types["address"].field_types),
+              (["street", "city", "zip"], ["text", "text", "int"]), "the driver's user type metadata")
+        check(meta.tables["places"].columns["home"].cql_type, "frozen<address>", "a frozen user type column")
+        check("CREATE TYPE drv.address" in meta.export_as_string(), True, "exported with the keyspace")
+
+        class Address(object):
+            def __init__(self, street=None, city=None, zip=None):
+                self.street, self.city, self.zip = street, city, zip
+
+        cluster.register_user_type("drv", "address", Address)
+        session.execute(place, (2, Address("Via", "Turin", 10121), None, None, None))
+        home = session.execute("SELECT home FROM places WHERE id = 2").one().home
+        check((type(home).__name__, home.street, home.city, home.zip), ("Address", "Via", "Turin", 10121),
+              "a registered class, both ways")
         # JSON both ways, a prepared INSERT JSON and fromJson() bound.
         session.execute("CREATE TABLE IF NOT EXISTS docs (id int PRIMARY KEY, tags set<text>, at timestamp, "
                         "n decimal, m map<int, text>)")
@@ -1589,6 +1723,7 @@ def main():
             system_tables(server.cql)
             describe(server.cql)
             types_round_trip(server.cql, rng)
+            composites(server.cql, rng)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)

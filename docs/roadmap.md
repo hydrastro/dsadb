@@ -327,8 +327,10 @@ privileges and policies and ranks exactly.
 
 ### Languages
 
-- **CQL's remaining features.** Per-element write times in collections,
-  static columns, tuples and user types.
+- **CQL's remaining features.** [Tuples and user types](cql.md#tuples-and-user-types)
+  run, frozen or not, through the protocol and the drivers. Left:
+  per-element write times in collections, static columns, and tuples
+  and user types in primary keys, sets and map keys.
 - **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph)
   (several to a statement), several `MATCH`es, `OPTIONAL MATCH`,
   `FILTER`, `LET`, `RETURN *`, label expressions, `NEXT`, path variables

@@ -3903,15 +3903,18 @@ int db_cql_system_keyspace(const char *keyspace);
 /* (VALUES ...) AS "name"(columns): its rows; *empty with one row of nulls
  * standing for none. */
 db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t *out, int *empty);
-/* A column's CQL type (cql.c), as Cassandra prints it, into out[96]. */
-void db_cql_column_type(const db_column_t *column, char *out);
+/* A column's CQL type (cql.c), as Cassandra prints it, into
+ * out[DB_CQL_TYPE_SIZE]: a user type's by its name in the keyspace. */
+#define DB_CQL_TYPE_SIZE 192
+void db_cql_column_type(db_t *db, const char *keyspace, const db_column_t *column, char *out);
 /* DESCRIBE's rows, as Cassandra 4 answers it (VALUES ... AS "describe"):
  * names (keyspace_name, type, name), the statements that make an object
  * again (and create_statement), or the cluster's; *shape its columns. A
  * keyspace, table or index that is not there fails as Cassandra's does. */
 enum {
     DB_CQL_DESCRIBE_KEYSPACES, DB_CQL_DESCRIBE_TABLES, DB_CQL_DESCRIBE_NOTHING, DB_CQL_DESCRIBE_CLUSTER,
-    DB_CQL_DESCRIBE_SCHEMA, DB_CQL_DESCRIBE_KEYSPACE, DB_CQL_DESCRIBE_TABLE, DB_CQL_DESCRIBE_INDEX
+    DB_CQL_DESCRIBE_SCHEMA, DB_CQL_DESCRIBE_KEYSPACE, DB_CQL_DESCRIBE_TABLE, DB_CQL_DESCRIBE_INDEX,
+    DB_CQL_DESCRIBE_TYPES, DB_CQL_DESCRIBE_TYPE
 };
 db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
                             const db_cql_system_t **shape, int *empty);

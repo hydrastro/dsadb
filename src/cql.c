@@ -31,8 +31,13 @@
  * client's or the clock's), and reads a cell whose TTL has run out as
  * NULL and a row with nothing live as gone (cql_cell, cql_alive).
  *
- * Not here: static columns, tuples, user types, durations, materialized
- * views and user functions. */
+ * Tuples and user types (CREATE TYPE) are kept as JSON text, a domain's
+ * values; a user type is a domain of the keyspace named after it whose
+ * check, cql_udt(VALUE, 'field type, ...'), keeps its fields
+ * (cql_functions.c has the forms and the functions).
+ *
+ * Not here: static columns, durations, materialized views and user
+ * functions. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -49,15 +54,22 @@ typedef struct token {
     size_t at, len;
 } token_t;
 
+/* Room for a type's text as Cassandra prints it. */
+#define CQL_TYPE DB_CQL_TYPE_SIZE
+
 /* A column as CQL sees it. */
 typedef struct col {
     size_t index;                  /* In the table; DB_NONE for an element's type. */
     const char *name;
-    char type[96];                 /* The CQL type: int, list<text>, map<int, text>, ... */
+    char type[CQL_TYPE];                 /* The CQL type: int, list<text>, map<int, text>, ... */
     char sql[96];                  /* The SQL type a value is cast to. */
-    int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map. */
-    char element[48], key[48];     /* A list's or set's element type; a map's key and value types. */
-    char value[48];
+    int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map, 't' a tuple, 'u' a user type. */
+    char element[CQL_TYPE], key[CQL_TYPE];     /* A list's or set's element type; a map's key and value types. */
+    char value[CQL_TYPE];
+    /* The type as the functions and the native protocol read it
+     * (db_cql_type_parse), user types spelled out: NULL when it is type,
+     * as for every type without a tuple or a user type in it. */
+    const char *full;
     int counter, timeuuid, numeric_keys;
     int hidden;                    /* A system column (write_times.c): no name CQL knows. */
     unsigned long id;              /* Its cell's id in the write times (db_cell_id). */
@@ -93,7 +105,9 @@ typedef struct cql {
     int ttl_first, ttl_zero;
     const char *batch_ts;
     int selecting;                 /* In SELECT's selectors: a name is a column. */
-    char last_type[96];            /* The CQL type of the term just compiled, "" unknown. */
+    char last_type[CQL_TYPE];            /* The CQL type of the term just compiled, "" unknown. */
+    const char *last_full;         /* Its full form (col_t.full), NULL when it is last_type. */
+    char last_alias[64];           /* The name Cassandra gives it as a selector, "" for the usual. */
     db_sql_text_t columns;         /* A SELECT's result columns' CQL types, a line each. */
     /* Bind markers' names, by the number in each one's tag (put_marker):
      * the column it binds, as Cassandra names it. */
@@ -525,36 +539,65 @@ static int describe_type(col_t *col, const char *type)
     return 0;
 }
 
-/* Reads a type: name, or name<type, ...>, into out as Cassandra prints it. */
-static int read_type(cql_t *c, char *out, size_t room, int depth)
+static void put_type_name(db_sql_text_t *b, const char *name);
+
+/* Reads a type: name, or name<type, ...>, into out as Cassandra prints it:
+ * a tuple frozen, a user type by its name. in_frozen: directly inside
+ * frozen<>. */
+static int read_type_in(cql_t *c, char *out, size_t room, int depth, int in_frozen)
 {
     char name[64];
     size_t n;
+    int quoted, tuple;
+    quoted = cur(c)->kind == K_QNAME;
     if (!ident(c, name)) return 0;
-    if (!strcmp(name, "varchar")) strcpy(name, "text");
-    if (depth > 3 || strlen(name) + 1 >= room) { unsupported(c, "this type nests too deeply"); return 0; }
-    strcpy(out, name);
+    if (!quoted && !strcmp(name, "varchar")) strcpy(name, "text");
+    if (depth > 4) { unsupported(c, "this type nests too deeply"); return 0; }
+    if (strlen(name) + 2 >= room) { unsupported(c, "this type is too long"); return 0; }
     if (!take_punct(c, "<")) {
-        if (scalar_index(name) < 0) {
-            char message[256];
-            sprintf(message, "unknown type %.60s, or one this front end does not store (tuples, user types, "
-                    "durations, vectors)", name);
-            if (!strcmp(name, "duration") || !strcmp(name, "tuple") || !strcmp(name, "vector"))
-                unsupported(c, message);
-            else invalid(c, message);
+        db_sql_text_t b;
+        if (!quoted && scalar_index(name) >= 0) {
+            strcpy(out, name);
+            return 1;
+        }
+        if (!quoted && (!strcmp(name, "duration") || !strcmp(name, "vector") || !strcmp(name, "tuple"))) {
+            char message[96];
+            sprintf(message, "the type %s is not supported", name);
+            unsupported(c, message);
             return 0;
         }
+        /* A user type's name: describe() finds it. */
+        memset(&b, 0, sizeof(b));
+        b.db = c->db;
+        put_type_name(&b, name);
+        if (b.failed || b.size >= room) {
+            db_free(c->db, b.data);
+            unsupported(c, "this type is too long");
+            return 0;
+        }
+        memcpy(out, b.data, b.size);
+        out[b.size] = '\0';
+        db_free(c->db, b.data);
         return 1;
     }
-    if (strcmp(name, "list") && strcmp(name, "set") && strcmp(name, "map") && strcmp(name, "frozen")) {
-        unsupported(c, "tuples, vectors and user types are not supported");
+    if (quoted || (strcmp(name, "list") && strcmp(name, "set") && strcmp(name, "map") && strcmp(name, "frozen") &&
+                   strcmp(name, "tuple"))) {
+        unsupported(c, !strcmp(name, "vector") ? "vectors are not supported" : "unknown type");
         return 0;
     }
-    n = strlen(out);
+    tuple = !strcmp(name, "tuple") && !in_frozen;
+    n = 0;
+    if (tuple && strlen(name) + 10 >= room) { unsupported(c, "this type is too long"); return 0; }
+    if (tuple) {
+        strcpy(out, "frozen<");
+        n = 7;
+    }
+    strcpy(out + n, name);
+    n += strlen(name);
     out[n++] = '<';
     out[n] = '\0';
     for (;;) {
-        if (!read_type(c, out + n, room - n, depth + 1)) return 0;
+        if (!read_type_in(c, out + n, room - n, depth + 1, !strcmp(name, "frozen"))) return 0;
         n += strlen(out + n);
         if (!take_punct(c, ",")) break;
         if (n + 3 >= room) { unsupported(c, "this type is too long"); return 0; }
@@ -564,22 +607,354 @@ static int read_type(cql_t *c, char *out, size_t room, int depth)
     }
     /* A >> closes two levels in some spellings: list<frozen<list<int>>>. */
     expect_punct(c, ">");
-    if (n + 2 >= room) { unsupported(c, "this type is too long"); return 0; }
+    if (n + 3 >= room) { unsupported(c, "this type is too long"); return 0; }
     out[n++] = '>';
+    if (tuple) out[n++] = '>';
     out[n] = '\0';
     return c->status == DB_OK;
 }
 
-/* A column of an SQL table, as CQL types it. */
-static void column_type(const db_column_t *column, col_t *col)
+static int read_type(cql_t *c, char *out, size_t room, int depth)
 {
-    char type[96];
+    return read_type_in(c, out, room, depth, 0);
+}
+
+/* ---- tuples and user types ------------------------------------------------- */
+
+#define UDT_CHECK "cql_udt(VALUE, '"
+/* A user type's domain: "cql udt name", apart from the keyspace's tables. */
+#define UDT_DOMAIN "cql udt "
+
+static const char *col_full(const col_t *col)
+{
+    return col->full ? col->full : col->type;
+}
+
+/* A name as a type's text spells it: in double quotes when it is no
+ * lower-case name. */
+static void put_type_name(db_sql_text_t *b, const char *name)
+{
+    const char *p;
+    int plain;
+    plain = name[0] && !(name[0] >= '0' && name[0] <= '9');
+    for (p = name; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_')) plain = 0;
+    if (plain) db_sql_put(b, name);
+    else put_ident_to(b, name);
+}
+
+/* A name in a type's text, its quotes undone, into out[64]. */
+static int unquote_name(const char *t, size_t n, char *out)
+{
+    size_t i, k;
+    if (n >= 2 && t[0] == '"' && t[n - 1] == '"') {
+        for (i = 1, k = 0; i + 1 < n && k < 63; i++) {
+            out[k++] = t[i];
+            if (t[i] == '"') i++;
+        }
+        out[k] = '\0';
+        return k > 0;
+    }
+    if (!n || n >= 64) return 0;
+    memcpy(out, t, n);
+    out[n] = '\0';
+    return 1;
+}
+
+#define TYPED_CHECK "cql_typed(VALUE, '"
+
+/* The text a domain's check gives after marker (UDT_CHECK or
+ * TYPED_CHECK), its quotes undone, kept; NULL when there is none. */
+static const char *domain_text(cql_t *c, const char *domain, const char *marker)
+{
+    char *out;
+    const char *k, *at;
+    db_table_t **found;
+    size_t n;
+    k = domain;
+    found = (db_table_t **)ds_rh_map_get(&c->db->catalog, &k);
+    if (!found || !db_is_domain(*found)) return NULL;
+    at = strstr((*found)->view_text, marker);
+    if (!at) return NULL;
+    at += strlen(marker);
+    out = keep(c, at, strlen(at));
+    if (!out) return NULL;
+    /* The string literal's text, its doubled quotes undone. */
+    for (n = 0, k = at; *k; k++) {
+        if (*k == '\'') {
+            if (k[1] != '\'') break;
+            k++;
+        }
+        out[n++] = *k;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+/* The user type keyspace.name's fields as CREATE TYPE gave them, each a
+ * name and a type ("street text, zip int"), kept; NULL when there is none. */
+static const char *udt_fields(cql_t *c, const char *keyspace, const char *name)
+{
+    char key[160];
+    if (strlen(keyspace) > 63 || strlen(name) > 63) return NULL;
+    if (keyspace[0]) sprintf(key, "%s.%s%s", keyspace, UDT_DOMAIN, name);
+    else sprintf(key, "%s%s", UDT_DOMAIN, name);
+    return domain_text(c, key, UDT_CHECK);
+}
+
+/* Past a part of a type's text up to its next comma outside <> and "". */
+static const char *part_end(const char *at)
+{
+    int depth;
+    for (depth = 0; *at && !(*at == ',' && !depth); at++) {
+        if (*at == '<') depth++;
+        else if (*at == '>') depth--;
+        else if (*at == '"')
+            for (at++; *at && !(*at == '"' && at[1] != '"'); at++)
+                if (*at == '"') at++;
+        if (!*at) break;
+    }
+    return at;
+}
+
+/* Field i (from 0) of a user type's fields text: its name (quotes undone)
+ * and its type, kept. 0 past the last. */
+static int udt_field(cql_t *c, const char *fields, size_t i, const char **name, const char **type)
+{
+    const char *at, *end, *space;
+    char raw[64];
+    size_t k;
+    at = fields;
+    for (k = 0; k < i; k++) {
+        at = part_end(at);
+        if (!*at) return 0;
+        at++;
+    }
+    while (*at == ' ') at++;
+    if (!*at) return 0;
+    end = part_end(at);
+    if (*at == '"') {
+        for (space = at + 1; space < end && !(*space == '"' && space[1] != '"'); space++)
+            if (*space == '"') space++;
+        if (space < end) space++;
+    } else
+        for (space = at; space < end && *space != ' '; space++) {}
+    if (!unquote_name(at, (size_t)(space - at), raw)) return 0;
+    while (space < end && *space == ' ') space++;
+    while (end > space && end[-1] == ' ') end--;
+    if (space == end) return 0;
+    *name = keep(c, raw, strlen(raw));
+    *type = keep(c, space, (size_t)(end - space));
+    return *name && *type;
+}
+
+/* The type's full form (col_t.full) onto b, each user type of the
+ * statement's keyspace spelled out: 1; 0 for no type this front end
+ * stores; -1 for an unknown name, into unknown[64]. */
+static int expand_type(cql_t *c, db_sql_text_t *b, const char *type, size_t n, int depth, char *unknown)
+{
+    db_cql_type_t p;
+    size_t i;
+    int got;
+    if (depth > 8 || !db_cql_type_parse(type, n, &p) || p.kind == 'u') return 0;
+    if (p.frozen) db_sql_put(b, "frozen<");
+    if (!p.kind) {
+        char name[64];
+        const char *fields, *fname, *ftype;
+        if (!unquote_name(p.bare, p.bare_size, name)) return 0;
+        if (p.bare[0] != '"' && scalar_index(name) >= 0) db_sql_add(b, p.bare, p.bare_size);
+        else {
+            fields = udt_fields(c, c->schema, name);
+            if (!fields) {
+                strcpy(unknown, name);
+                return -1;
+            }
+            /* The statement spells the type's fields out: ALTER TYPE, as
+             * any change of the schema, prepares it again. */
+            c->db->cql_catalog = 1;
+            db_sql_put(b, "udt<");
+            db_sql_put(b, c->schema[0] ? c->schema : "public");
+            db_sql_put(b, ".");
+            db_sql_put(b, name);
+            for (i = 0; udt_field(c, fields, i, &fname, &ftype); i++) {
+                db_sql_put(b, ", ");
+                db_sql_put(b, fname);
+                db_sql_put(b, " ");
+                got = expand_type(c, b, ftype, strlen(ftype), depth + 1, unknown);
+                if (got <= 0) return got;
+            }
+            if (!i) return 0;
+            db_sql_put(b, ">");
+        }
+    } else {
+        db_sql_put(b, p.kind == 'l' ? "list<" : p.kind == 's' ? "set<" : p.kind == 'm' ? "map<" : "tuple<");
+        for (i = 0; i < p.count; i++) {
+            if (i) db_sql_put(b, ", ");
+            got = expand_type(c, b, p.part[i], p.size[i], depth + 1, unknown);
+            if (got <= 0) return got;
+        }
+        db_sql_put(b, ">");
+    }
+    if (p.frozen) db_sql_put(b, ">");
+    return 1;
+}
+
+/* As describe_type, for every type: tuples, the user types of the
+ * statement's keyspace (c->schema), and lists and maps of them. 0 with the
+ * error set when it is no type this front end stores. */
+static int describe(cql_t *c, col_t *col, const char *type)
+{
+    db_sql_text_t b;
+    db_cql_type_t p, e, d;
+    char unknown[64], message[160];
+    int got;
+    col->full = NULL;
+    if (describe_type(col, type)) return 1;
+    if (c->status != DB_OK) return 0;
+    if (strlen(type) >= sizeof(col->type)) { unsupported(c, "this type is too long"); return 0; }
+    memset(&b, 0, sizeof(b));
+    b.db = c->db;
+    unknown[0] = '\0';
+    got = expand_type(c, &b, type, strlen(type), 0, unknown);
+    if (got > 0 && b.failed) {
+        c->status = db_alloc_error(c->db);
+        got = 0;
+    }
+    if (got > 0) col->full = keep(c, b.data, b.size);
+    db_free(c->db, b.data);
+    if (got < 0) {
+        sprintf(message, "Unknown type %.60s", unknown);
+        invalid(c, message);
+        return 0;
+    }
+    if (!got || !col->full) {
+        if (c->status == DB_OK) unsupported(c, "collections of collections are not supported");
+        return 0;
+    }
+    (void)db_cql_type_parse(col->full, strlen(col->full), &p);
+    if (p.kind != 't' && p.kind != 'u' && !db_cql_type_composite(col->full, strlen(col->full))) {
+        unsupported(c, "collections of collections are not supported");
+        return 0;
+    }
+    strcpy(col->type, type);
+    col->counter = col->timeuuid = col->numeric_keys = 0;
+    col->element[0] = col->key[0] = col->value[0] = '\0';
+    if (p.kind == 't' || p.kind == 'u') {
+        col->kind = p.kind;
+        strcpy(col->sql, "TEXT");
+        return 1;
+    }
+    /* A list or map of tuples or user types: its parts as written. */
+    if (p.kind == 's') { unsupported(c, "sets of tuples or user types are not supported"); return 0; }
+    (void)db_cql_type_parse(type, strlen(type), &d);
+    if (p.kind == 'm') {
+        (void)db_cql_type_parse(p.part[0], p.size[0], &e);
+        if (e.kind) { unsupported(c, "map keys of tuples, user types or collections are not supported"); return 0; }
+        if (d.size[0] >= sizeof(col->key) || d.size[1] >= sizeof(col->value)) {
+            unsupported(c, "this type is too long");
+            return 0;
+        }
+        memcpy(col->key, d.part[0], d.size[0]);
+        col->key[d.size[0]] = '\0';
+        memcpy(col->value, d.part[1], d.size[1]);
+        col->value[d.size[1]] = '\0';
+        col->kind = 'm';
+        col->numeric_keys = numeric_type(col->key);
+        strcpy(col->sql, "TEXT");
+        return 1;
+    }
+    if (d.size[0] >= sizeof(col->element)) { unsupported(c, "this type is too long"); return 0; }
+    memcpy(col->element, d.part[0], d.size[0]);
+    col->element[d.size[0]] = '\0';
+    col->kind = 'l';
+    strcpy(col->sql, "TEXT ARRAY");
+    return 1;
+}
+
+/* describe without an error: 0 leaves c as it was. */
+static int describe_quiet(cql_t *c, col_t *col, const char *type)
+{
+    if (c->status != DB_OK) return 0;
+    if (describe(c, col, type)) return 1;
+    c->status = DB_OK;
+    db_clear_error(c->db);
+    return 0;
+}
+
+/* The display types of a tuple's elements, or the names and types of a
+ * user type's fields, kept. */
+typedef struct parts {
+    size_t count;
+    const char *name[DB_CQL_PARTS];
+    const char *type[DB_CQL_PARTS];
+} parts_t;
+
+static int composite_parts(cql_t *c, const col_t *col, parts_t *out)
+{
+    db_cql_type_t p;
+    out->count = 0;
+    if (!db_cql_type_parse(col->type, strlen(col->type), &p)) return 0;
+    if (col->kind == 't' && p.kind == 't') {
+        size_t i;
+        for (i = 0; i < p.count; i++) {
+            out->name[i] = "";
+            out->type[i] = keep(c, p.part[i], p.size[i]);
+            if (!out->type[i]) return 0;
+        }
+        out->count = p.count;
+        return 1;
+    }
+    if (col->kind == 'u' && !p.kind) {
+        char name[64];
+        const char *fields;
+        if (!unquote_name(p.bare, p.bare_size, name)) return 0;
+        fields = udt_fields(c, c->schema, name);
+        if (!fields) return 0;
+        while (out->count < DB_CQL_PARTS &&
+               udt_field(c, fields, out->count, &out->name[out->count], &out->type[out->count]))
+            out->count++;
+        return out->count > 0;
+    }
+    return 0;
+}
+
+/* A column of an SQL table, as CQL types it. */
+static void column_type(cql_t *c, const db_column_t *column, col_t *col)
+{
+    char type[CQL_TYPE];
     int base;
+    col->full = NULL;
     if (column->domain) {
         const char *name;
         name = db_bare_name(column->domain);
         if (!strncmp(name, "cql_", 4) && describe_type(col, name + 4)) return;
-        if (strchr(name, '<') && describe_type(col, name)) return;
+        {
+            /* A tuple, a frozen user type or a collection of them: the type
+             * its domain's check keeps. */
+            const char *typed;
+            typed = domain_text(c, column->domain, TYPED_CHECK);
+            if (typed && strlen(typed) < sizeof(type)) {
+                strcpy(type, typed);
+                if (describe_quiet(c, col, type)) return;
+            }
+        }
+        if (strchr(name, '<') && describe_quiet(c, col, name)) return;
+        if (!strncmp(name, UDT_DOMAIN, strlen(UDT_DOMAIN)) && strlen(name) < 64 + strlen(UDT_DOMAIN) &&
+            udt_fields(c, c->schema, name + strlen(UDT_DOMAIN))) {
+            /* A non-frozen user type: its own domain. */
+            db_sql_text_t b;
+            int ok;
+            memset(&b, 0, sizeof(b));
+            b.db = c->db;
+            put_type_name(&b, name + strlen(UDT_DOMAIN));
+            ok = !b.failed && b.size < sizeof(type);
+            if (ok) {
+                memcpy(type, b.data, b.size);
+                type[b.size] = '\0';
+            }
+            db_free(c->db, b.data);
+            if (ok && describe_quiet(c, col, type)) return;
+        }
     }
     base = db_base_type(column->type);
     switch (base) {
@@ -660,7 +1035,7 @@ static int table_ref(cql_t *c, int must_exist)
         c->cols[i].name = column->name;
         c->cols[i].hidden = db_hidden_column(column);
         c->cols[i].id = db_cell_id(column->name);
-        column_type(column, &c->cols[i]);
+        column_type(c, column, &c->cols[i]);
     }
     {
         size_t times, ttl;
@@ -945,13 +1320,16 @@ static int using_allowed(cql_t *c, int conditional)
 
 static void term(cql_t *c, const col_t *target);
 static void set_type(cql_t *c, const char *type);
+static void set_col_type(cql_t *c, const col_t *col);
 
-static void element_col(const col_t *of, int part, col_t *out)
+static int describe(cql_t *c, col_t *col, const char *type);
+
+static void element_col(cql_t *c, const col_t *of, int part, col_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->index = DB_NONE;
     out->name = of->name;
-    describe_type(out, part == 'k' ? of->key : part == 'v' ? of->value : of->element);
+    (void)describe(c, out, part == 'k' ? of->key : part == 'v' ? of->value : of->element);
 }
 
 /* A CQL string token's text, its quotes undone, into kept text. */
@@ -1135,14 +1513,14 @@ static void function_term(cql_t *c, const col_t *target)
     } else if (!strcmp(name, "tojson")) {
         db_sql_text_t saved;
         char *inner;
-        char type[96];
+        const char *type;
         expect_punct(c, "(");
         capture_begin(c, &saved);
         term(c, NULL);
-        strcpy(type, c->last_type);
+        type = c->last_full ? c->last_full : keep(c, c->last_type, strlen(c->last_type));
         inner = capture_end(c, &saved);
         expect_punct(c, ")");
-        if (!inner) return;
+        if (!inner || !type) return;
         if (!type[0]) { invalid(c, "toJson() needs an argument of a known type"); return; }
         put(c, "cql_to_json(");
         put(c, inner);
@@ -1167,10 +1545,10 @@ static void function_term(cql_t *c, const col_t *target)
         put(c, "), ");
         term(c, &text);
         put(c, ", ");
-        db_sql_text_literal(&c->out, target->type, strlen(target->type));
+        db_sql_text_literal(&c->out, col_full(target), strlen(col_full(target)));
         put(c, ")");
         expect_punct(c, ")");
-        set_type(c, target->type);
+        set_col_type(c, target);
         return;
     } else if (!strcmp(name, "blobastext") || !strcmp(name, "textasblob")) {
         call_args(c, name[0] == 'b' ? "CAST" : "CAST", 1);
@@ -1251,10 +1629,11 @@ static void collection_term(cql_t *c, const col_t *target)
         char **pieces;
         size_t room;
         if (target) {
-            element_col(target, 'k', &key);
-            element_col(target, 'v', &value);
+            element_col(c, target, 'k', &key);
+            element_col(c, target, 'v', &value);
         }
-        strcpy(numeric, target && target->numeric_keys ? "TRUE" : "FALSE");
+        strcpy(numeric, target && target->full ? (target->numeric_keys ? "3" : "2") :
+               target && target->numeric_keys ? "TRUE" : "FALSE");
         room = 16;
         pieces = (char **)db_alloc(c->db, room * sizeof(char *));
         if (!pieces) { c->status = db_alloc_error(c->db); return; }
@@ -1301,7 +1680,7 @@ static void collection_term(cql_t *c, const col_t *target)
         db_free(c->db, pieces);
         return;
     }
-    if (target) element_col(target, 'e', &element);
+    if (target) element_col(c, target, 'e', &element);
     if (!open_square) put(c, "SET(");
     put(c, open_square ? "ARRAY[" : "MULTISET[");
     n = 0;
@@ -1313,6 +1692,134 @@ static void collection_term(cql_t *c, const col_t *target)
     expect_punct(c, open_square ? "]" : "}");
     put(c, "]");
     if (!open_square) put(c, ")");
+}
+
+/* A tuple literal, (v, ...), for a tuple: cql_compose of its elements. */
+static void tuple_term(cql_t *c, const col_t *target)
+{
+    parts_t parts;
+    size_t n;
+    if (!composite_parts(c, target, &parts)) {
+        if (c->status == DB_OK) invalid(c, "a tuple type this front end cannot read");
+        return;
+    }
+    expect_punct(c, "(");
+    put(c, "cql_compose(");
+    db_sql_text_literal(&c->out, col_full(target), strlen(col_full(target)));
+    n = 0;
+    while (c->status == DB_OK && !punct(c, ")")) {
+        col_t element;
+        if (n == parts.count) {
+            char message[200];
+            sprintf(message, "Invalid tuple literal for %.40s: too many elements. Type %.60s expects %lu", target->name,
+                    target->type, (unsigned long)parts.count);
+            invalid(c, message);
+            return;
+        }
+        memset(&element, 0, sizeof(element));
+        element.index = DB_NONE;
+        element.name = target->name;
+        if (!describe(c, &element, parts.type[n])) return;
+        put(c, ", ");
+        term(c, &element);
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    put(c, ")");
+}
+
+/* A user type literal, {field: v, ...}: cql_compose of its fields in
+ * their order, NULL for those it leaves out. */
+static void udt_term(cql_t *c, const col_t *target)
+{
+    parts_t parts;
+    char *values[DB_CQL_PARTS];
+    size_t i;
+    if (!composite_parts(c, target, &parts)) {
+        if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
+        return;
+    }
+    for (i = 0; i < parts.count; i++) values[i] = NULL;
+    expect_punct(c, "{");
+    while (c->status == DB_OK && !punct(c, "}")) {
+        char name[64];
+        col_t field;
+        db_sql_text_t saved;
+        if (!ident(c, name)) return;
+        for (i = 0; i < parts.count && strcmp(parts.name[i], name); i++) {}
+        if (i == parts.count) {
+            char message[200];
+            sprintf(message, "Unknown field '%.60s' in value of user defined type %.60s", name, target->type);
+            c->at--;
+            invalid(c, message);
+            return;
+        }
+        if (values[i]) {
+            char message[160];
+            sprintf(message, "Duplicate field '%.60s' in user type literal", name);
+            invalid(c, message);
+            return;
+        }
+        expect_punct(c, ":");
+        memset(&field, 0, sizeof(field));
+        field.index = DB_NONE;
+        field.name = parts.name[i];
+        if (!describe(c, &field, parts.type[i])) return;
+        capture_begin(c, &saved);
+        term(c, &field);
+        values[i] = capture_end(c, &saved);
+        if (!values[i]) return;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, "}");
+    put(c, "cql_compose(");
+    db_sql_text_literal(&c->out, col_full(target), strlen(col_full(target)));
+    for (i = 0; i < parts.count; i++) {
+        put(c, ", ");
+        put(c, values[i] ? values[i] : "NULL");
+    }
+    put(c, ")");
+}
+
+/* A user type column's field, col.field, as a selector: cql_part. */
+static void field_term(cql_t *c, const col_t *col)
+{
+    parts_t parts;
+    col_t field;
+    char name[64], index[32];
+    size_t i;
+    if (!ident(c, name)) return;
+    if (!composite_parts(c, col, &parts)) {
+        if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
+        return;
+    }
+    for (i = 0; i < parts.count && strcmp(parts.name[i], name); i++) {}
+    if (i == parts.count) {
+        char message[200];
+        sprintf(message, "Undefined field %.60s in column %.60s", name, col->name);
+        c->at--;
+        invalid(c, message);
+        return;
+    }
+    memset(&field, 0, sizeof(field));
+    field.index = DB_NONE;
+    field.name = parts.name[i];
+    if (!describe(c, &field, parts.type[i])) return;
+    put(c, "cql_part(CAST(NULL AS ");
+    put(c, field.sql);
+    put(c, "), ");
+    put_col(c, col);
+    put(c, ", ");
+    db_sql_text_literal(&c->out, col_full(col), strlen(col_full(col)));
+    sprintf(index, ", %lu)", (unsigned long)i);
+    put(c, index);
+    set_col_type(c, &field);
+    if (strlen(col->name) + strlen(name) + 2 <= sizeof(c->last_alias)) {
+        strcpy(c->last_alias, col->name);
+        strcat(c->last_alias, ".");
+        strcat(c->last_alias, name);
+    }
 }
 
 /* A bind marker, tagged with its CQL type and the number of its name for
@@ -1377,6 +1884,14 @@ static void set_type(cql_t *c, const char *type)
 {
     strncpy(c->last_type, type, sizeof(c->last_type) - 1);
     c->last_type[sizeof(c->last_type) - 1] = '\0';
+    c->last_full = NULL;
+}
+
+/* The term's type is the column's, with its full form. */
+static void set_col_type(cql_t *c, const col_t *col)
+{
+    set_type(c, col->type);
+    c->last_full = col->full;
 }
 
 static void term(cql_t *c, const col_t *target)
@@ -1384,7 +1899,24 @@ static void term(cql_t *c, const col_t *target)
     const token_t *t;
     if (c->status != DB_OK) return;
     c->last_type[0] = '\0';
+    c->last_full = NULL;
+    c->last_alias[0] = '\0';
     t = cur(c);
+    if (target && (target->kind == 't' || target->kind == 'u') && t->kind != K_MARK && t->kind != K_NAMED &&
+        !word(c, "null") && !(t->kind == K_NAME && is_punct_at(c, c->at + 1, "("))) {
+        /* A tuple's or a user type's literal. */
+        if (target->kind == 't' && punct(c, "(")) tuple_term(c, target);
+        else if (target->kind == 'u' && punct(c, "{")) udt_term(c, target);
+        else {
+            char message[200];
+            sprintf(message, "Invalid %s literal for %.40s of type %.60s", target->kind == 't' ? "tuple" :
+                    "user type", target->name, target->type);
+            invalid(c, message);
+            return;
+        }
+        set_col_type(c, target);
+        return;
+    }
     switch (t->kind) {
     case K_STRING: case K_DOLLAR: {
         size_t size;
@@ -1458,7 +1990,17 @@ static void term(cql_t *c, const col_t *target)
         char named[64];
         if (t->kind == K_NAMED) marker_name(c, t, named);
         c->at++;
-        if (target && target->sql[0]) {
+        if (target && target->full) {
+            /* A tuple, a user type, or a collection of them: its one form. */
+            put(c, "cql_canonical(CAST(");
+            put_marker(c, target->full, t->kind == K_NAMED ? named : target->name);
+            put(c, " AS ");
+            put(c, target->sql);
+            put(c, "), ");
+            db_sql_text_literal(&c->out, target->full, strlen(target->full));
+            put(c, ")");
+            set_col_type(c, target);
+        } else if (target && target->sql[0]) {
             put(c, target->kind == 's' ? "SET(CAST(" : target->kind == 'm' ? "cql_map(CAST(" : "CAST(");
             put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
             put(c, " AS ");
@@ -1496,12 +2038,13 @@ static void term(cql_t *c, const col_t *target)
         }
         if (punct(c, "[") || punct(c, "{")) {
             collection_term(c, target);
-            set_type(c, target && target->kind ? target->type : "");
+            if (target && target->kind) set_col_type(c, target);
+            else set_type(c, "");
             return;
         }
         if (punct(c, "(")) {
             /* (type) term: a type hint. */
-            char type[96];
+            char type[CQL_TYPE];
             col_t hinted;
             c->at++;
             if (!read_type(c, type, sizeof(type), 0)) return;
@@ -1532,9 +2075,10 @@ static void term(cql_t *c, const col_t *target)
         if (c->selecting) {
             col_t *col;
             col = column_ref(c);
-            if (col) {
+            if (col && col->kind == 'u' && take_punct(c, ".")) field_term(c, col);
+            else if (col) {
                 put_col(c, col);
-                set_type(c, col->type);
+                set_col_type(c, col);
             }
             return;
         }
@@ -1544,9 +2088,10 @@ static void term(cql_t *c, const col_t *target)
         if (c->selecting) {
             col_t *col;
             col = column_ref(c);
-            if (col) {
+            if (col && col->kind == 'u' && take_punct(c, ".")) field_term(c, col);
+            else if (col) {
                 put_col(c, col);
-                set_type(c, col->type);
+                set_col_type(c, col);
             }
             return;
         }
@@ -1649,7 +2194,7 @@ static void create_keyspace(cql_t *c)
 
 typedef struct new_col {
     char name[64];
-    char type[96];
+    char type[CQL_TYPE];
     col_t col;
 } new_col_t;
 
@@ -1657,12 +2202,25 @@ typedef struct new_col {
  * list<int> as it is. */
 static void put_domain_name(cql_t *c, const char *schema, const col_t *col)
 {
-    char name[100];
+    char name[128];
     if (schema[0]) {
         put_ident(c, schema);
         put(c, ".");
     }
-    sprintf(name, "%s%.90s", col->kind || !strncmp(col->type, "frozen<", 7) ? "" : "cql_", col->type);
+    if (col->kind == 'u' && strncmp(col->type, "frozen<", 7) &&
+        unquote_name(col->type, strlen(col->type), name + strlen(UDT_DOMAIN))) {
+        /* A non-frozen user type: the type's own domain. */
+        memcpy(name, UDT_DOMAIN, strlen(UDT_DOMAIN));
+        put_ident(c, name);
+        return;
+    }
+    if (col->full && strlen(col->type) > 63) {
+        /* A long type's domain, by a hash of it; its check keeps the type. */
+        sprintf(name, "cql type %08lx", db_cell_id(col->type));
+        put_ident(c, name);
+        return;
+    }
+    sprintf(name, "%s%.120s", col->kind || !strncmp(col->type, "frozen<", 7) ? "" : "cql_", col->type);
     put_ident(c, name);
 }
 
@@ -1678,6 +2236,8 @@ static void put_domains(cql_t *c, const char *schema, new_col_t *cols, size_t n)
         col = &cols[i].col;
         s = col->kind ? -1 : scalar_index(col->type);
         if (s >= 0 && !scalars[s].domain) continue;
+        /* A non-frozen user type's values are of its own domain. */
+        if (col->kind == 'u' && strncmp(col->type, "frozen<", 7)) continue;
         for (k = 0; k < i && strcmp(cols[k].col.type, col->type); k++) {}
         if (k < i) continue;
         if (!written++) put(c, "BEGIN NOT ATOMIC DECLARE CONTINUE HANDLER FOR SQLSTATE '42710' BEGIN END; ");
@@ -1685,7 +2245,11 @@ static void put_domains(cql_t *c, const char *schema, new_col_t *cols, size_t n)
         put_domain_name(c, schema, col);
         put(c, " AS ");
         put(c, col->sql);
-        if (col->kind == 'm') put(c, " CHECK (VALUE IS JSON OBJECT)");
+        if (col->full) {
+            put(c, " CONSTRAINT \"cql type\" CHECK (cql_typed(VALUE, ");
+            db_sql_text_literal(&c->out, col->type, strlen(col->type));
+            put(c, "))");
+        } else if (col->kind == 'm') put(c, " CHECK (VALUE IS JSON OBJECT)");
         else if (s >= 0 && scalars[s].check) {
             put(c, " ");
             put(c, scalars[s].check);
@@ -1842,10 +2406,7 @@ static void create_table(cql_t *c)
             if (!read_type(c, cols[n].type, sizeof(cols[n].type), 0)) break;
             memset(&cols[n].col, 0, sizeof(col_t));
             cols[n].col.name = cols[n].name;
-            if (!describe_type(&cols[n].col, cols[n].type)) {
-                unsupported(c, "collections of collections are not supported");
-                break;
-            }
+            if (!describe(c, &cols[n].col, cols[n].type)) break;
             if (take(c, "static")) { unsupported(c, "static columns are not supported"); break; }
             if (take(c, "primary")) {
                 expect(c, "key");
@@ -1866,6 +2427,7 @@ static void create_table(cql_t *c)
         if (cols[key[i]].col.kind && strncmp(cols[key[i]].col.type, "frozen<", 7))
             invalid(c, "a PRIMARY KEY column cannot be a non-frozen collection");
         if (cols[key[i]].col.counter) invalid(c, "a counter cannot be part of the PRIMARY KEY");
+        if (cols[key[i]].col.full) unsupported(c, "tuples and user types cannot be part of the PRIMARY KEY here");
     }
     counters = others = 0;
     for (i = 0; i < n; i++) {
@@ -1993,10 +2555,7 @@ static void alter_table(cql_t *c)
             if (!read_type(c, cols[n].type, sizeof(cols[n].type), 0)) return;
             memset(&cols[n].col, 0, sizeof(col_t));
             cols[n].col.name = cols[n].name;
-            if (!describe_type(&cols[n].col, cols[n].type)) {
-                unsupported(c, "collections of collections are not supported");
-                return;
-            }
+            if (!describe(c, &cols[n].col, cols[n].type)) return;
             if (take(c, "static")) { unsupported(c, "static columns are not supported"); return; }
             n++;
             if (!paren || !take_punct(c, ",")) break;
@@ -2307,7 +2866,7 @@ static void relation(cql_t *c, rel_t *r)
         }
         r->kind = key ? R_CONTAINS_KEY : R_CONTAINS;
         if (c->status == DB_OK) {
-            element_col(r->col, key ? 'k' : 'e', &element);
+            element_col(c, r->col, key ? 'k' : 'e', &element);
             t = term_text(c, &element);
             if (t && key) {
                 put(c, "cql_map_remove(");
@@ -2676,7 +3235,7 @@ static void put_json_field(cql_t *c, const col_t *col, const char *source)
     put(c, ", ");
     db_sql_text_literal(&c->out, col->name, strlen(col->name));
     put(c, ", ");
-    db_sql_text_literal(&c->out, col->type, strlen(col->type));
+    db_sql_text_literal(&c->out, col_full(col), strlen(col_full(col)));
     sprintf(flag, ", %d", position < 0 ? 0 : position < (int)c->layout.partition ? 1 : 2);
     put(c, flag);
     put(c, ")");
@@ -3009,7 +3568,7 @@ static void insert_statement(cql_t *c)
 
 /* ---- UPDATE -------------------------------------------------------------- */
 
-enum { A_SET, A_ADD, A_PREPEND, A_REMOVE, A_COUNTER, A_ELEMENT };
+enum { A_SET, A_ADD, A_PREPEND, A_REMOVE, A_COUNTER, A_ELEMENT, A_FIELD };
 
 typedef struct assign {
     col_t *col;
@@ -3052,6 +3611,18 @@ static void put_assigned(cql_t *c, const assign_t *a, const char *current, const
         if (a->kind != A_REMOVE) put(c, a->kind == A_PREPEND ? ", 'p')" : a->col->kind == 's' ? ", 's')" : ", 'a')");
         else put(c, ")");
         return;
+    case A_FIELD:
+        /* u.f = v: a non-frozen user type's field (a->index its number). */
+        put(c, "cql_part_set(");
+        put(c, current);
+        put(c, ", ");
+        db_sql_text_literal(&c->out, col_full(a->col), strlen(col_full(a->col)));
+        put(c, ", ");
+        put(c, a->index);
+        put(c, ", ");
+        put(c, value);
+        put(c, ")");
+        return;
     default:
         /* A_ELEMENT: l[i] = v or m[k] = v. */
         put(c, a->col->kind == 'm' ? "cql_map_put(" : "cql_list_set(");
@@ -3060,7 +3631,8 @@ static void put_assigned(cql_t *c, const assign_t *a, const char *current, const
         put(c, index);
         put(c, ", ");
         put(c, value);
-        put(c, a->col->kind == 'm' ? (a->col->numeric_keys ? ", TRUE)" : ", FALSE)") : ")");
+        put(c, a->col->kind != 'm' ? ")" : a->col->full ? (a->col->numeric_keys ? ", 3)" : ", 2)") :
+               a->col->numeric_keys ? ", TRUE)" : ", FALSE)");
     }
 }
 
@@ -3108,13 +3680,48 @@ static int read_assignment(cql_t *c, assign_t *a)
         invalid(c, message);
         return 0;
     }
+    if (a->col->kind == 'u' && take_punct(c, ".")) {
+        /* A field of a non-frozen user type. */
+        parts_t parts;
+        col_t field;
+        char name[64], number[24];
+        size_t i;
+        if (!strncmp(a->col->type, "frozen<", 7)) {
+            char message[160];
+            sprintf(message, "Invalid operation for frozen UDT column %.60s", a->col->name);
+            invalid(c, message);
+            return 0;
+        }
+        if (!ident(c, name) || !composite_parts(c, a->col, &parts)) {
+            if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
+            return 0;
+        }
+        for (i = 0; i < parts.count && strcmp(parts.name[i], name); i++) {}
+        if (i == parts.count) {
+            char message[200];
+            sprintf(message, "UDT column %.60s does not have a field named %.60s", a->col->name, name);
+            invalid(c, message);
+            return 0;
+        }
+        memset(&field, 0, sizeof(field));
+        field.index = DB_NONE;
+        field.name = parts.name[i];
+        if (!describe(c, &field, parts.type[i])) return 0;
+        expect_punct(c, "=");
+        if (c->status != DB_OK) return 0;
+        sprintf(number, "%lu", (unsigned long)i);
+        a->index = keep(c, number, strlen(number));
+        a->kind = A_FIELD;
+        a->value = term_text(c, &field);
+        return a->value != NULL && a->index != NULL;
+    }
     if (take_punct(c, "[")) {
         col_t index;
         if (a->col->kind != 'l' && a->col->kind != 'm') {
             invalid(c, "element assignment applies to lists and maps");
             return 0;
         }
-        if (a->col->kind == 'm') element_col(a->col, 'k', &index);
+        if (a->col->kind == 'm') element_col(c, a->col, 'k', &index);
         else {
             memset(&index, 0, sizeof(index));
             describe_type(&index, "int");
@@ -3127,7 +3734,7 @@ static int read_assignment(cql_t *c, assign_t *a)
         a->kind = A_ELEMENT;
         {
             col_t element;
-            element_col(a->col, a->col->kind == 'm' ? 'v' : 'e', &element);
+            element_col(c, a->col, a->col->kind == 'm' ? 'v' : 'e', &element);
             a->value = term_text(c, &element);
         }
         return a->value != NULL;
@@ -3175,9 +3782,9 @@ static int read_assignment(cql_t *c, assign_t *a)
                 if (a->col->kind == 'm' && minus) {
                     /* m - {'k1', 'k2'}: the keys, a set. */
                     col_t keys;
-                    char type[110];
+                    char type[CQL_TYPE + 8];
                     memset(&keys, 0, sizeof(keys));
-                    sprintf(type, "set<%s>", a->col->key);
+                    sprintf(type, "set<%.*s>", CQL_TYPE - 8, a->col->key);
                     describe_type(&keys, type);
                     keys.name = a->col->name;
                     a->value = term_text(c, &keys);
@@ -3550,6 +4157,7 @@ typedef struct target {
     char name[64];
     size_t at;                     /* The token after the name. */
     size_t element;                /* The element's token, or 0. */
+    size_t field;                  /* A user type's field's name's token, or 0. */
 } target_t;
 
 /* DELETE ... USING TIMESTAMP t from a table that keeps write times: the
@@ -3579,8 +4187,8 @@ static void delete_at(cql_t *c, const where_t *w, const target_t *targets, size_
                 invalid(c, message);
                 return;
             }
-            if (targets[i].element) {
-                unsupported(c, "deleting elements USING TIMESTAMP is not supported");
+            if (targets[i].element || targets[i].field) {
+                unsupported(c, "deleting elements or fields USING TIMESTAMP is not supported");
                 return;
             }
             cols[count++] = col;
@@ -3631,8 +4239,12 @@ static void delete_statement(cql_t *c)
     while (c->status == DB_OK && !word(c, "from")) {
         if (n == DB_MAX_COLUMNS) { invalid(c, "too many columns"); return; }
         if (!ident(c, targets[n].name)) return;
-        targets[n].element = 0;
-        if (take_punct(c, "[")) {
+        targets[n].element = targets[n].field = 0;
+        if (take_punct(c, ".")) {
+            char field[64];
+            targets[n].field = c->at;
+            if (!ident(c, field)) return;
+        } else if (take_punct(c, "[")) {
             size_t depth;
             targets[n].element = c->at;
             depth = 1;
@@ -3719,14 +4331,43 @@ static void delete_statement(cql_t *c)
             if (i) put(c, ", ");
             put_ident(c, col->name);
             put(c, " = ");
-            if (!targets[i].element) {
+            if (targets[i].field) {
+                /* u.f: the field set to null, a non-frozen user type's. */
+                parts_t parts;
+                char name[64], number[24];
+                size_t k;
+                c->at = targets[i].field;
+                if (col->kind != 'u' || !strncmp(col->type, "frozen<", 7)) {
+                    sprintf(name, "%.60s", col->name);
+                    invalid(c, col->kind == 'u' ? "Frozen UDT column fields cannot be deleted" :
+                            "Invalid deletion of a field: the column is no user type");
+                    break;
+                }
+                if (!ident(c, name) || !composite_parts(c, col, &parts)) {
+                    if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
+                    break;
+                }
+                for (k = 0; k < parts.count && strcmp(parts.name[k], name); k++) {}
+                if (k == parts.count) {
+                    char message[200];
+                    sprintf(message, "UDT column %.60s does not have a field named %.60s", col->name, name);
+                    invalid(c, message);
+                    break;
+                }
+                put(c, "cql_part_set(");
+                put_ident(c, col->name);
+                put(c, ", ");
+                db_sql_text_literal(&c->out, col_full(col), strlen(col_full(col)));
+                sprintf(number, ", %lu, NULL)", (unsigned long)k);
+                put(c, number);
+            } else if (!targets[i].element) {
                 put(c, "NULL");
                 whole[nwhole++] = col;
             } else {
                 col_t index;
                 c->at = targets[i].element;
                 if (col->kind == 'm') {
-                    element_col(col, 'k', &index);
+                    element_col(c, col, 'k', &index);
                     put(c, "cql_map_remove(");
                     put_ident(c, col->name);
                     put(c, ", MULTISET[");
@@ -3771,7 +4412,8 @@ typedef struct selector {
     char alias[64];
     int aggregate;
     col_t *col;                    /* A bare column. */
-    char type[96];                 /* Its CQL type, "" unknown. */
+    char type[CQL_TYPE];                 /* Its CQL type, "" unknown. */
+    const char *full;              /* Its full form (col_t.full), NULL when it is type. */
     size_t from, to;               /* Its tokens, for the name SELECT JSON gives it. */
 } selector_t;
 
@@ -3966,7 +4608,8 @@ static void describe_statement(cql_t *c)
     take(c, "full");
     if (take(c, "keyspaces")) kind = DB_CQL_DESCRIBE_KEYSPACES;
     else if (take(c, "tables") || take(c, "columnfamilies")) kind = DB_CQL_DESCRIBE_TABLES;
-    else if (take(c, "types") || take(c, "functions") || take(c, "aggregates")) kind = DB_CQL_DESCRIBE_NOTHING;
+    else if (take(c, "types")) kind = DB_CQL_DESCRIBE_TYPES;
+    else if (take(c, "functions") || take(c, "aggregates")) kind = DB_CQL_DESCRIBE_NOTHING;
     else if (take(c, "cluster")) kind = DB_CQL_DESCRIBE_CLUSTER;
     else if (take(c, "schema")) kind = DB_CQL_DESCRIBE_SCHEMA;
     else if (take(c, "keyspace")) {
@@ -3979,8 +4622,11 @@ static void describe_statement(cql_t *c)
     } else if (take(c, "index")) {
         kind = DB_CQL_DESCRIBE_INDEX;
         if (!qualified_name(c, keyspace, name)) return;
-    } else if (word(c, "type") || word(c, "function") || word(c, "aggregate") || word(c, "materialized")) {
-        unsupported(c, "user types, functions, aggregates and materialized views are not supported");
+    } else if (take(c, "type")) {
+        kind = DB_CQL_DESCRIBE_TYPE;
+        if (!qualified_name(c, keyspace, name)) return;
+    } else if (word(c, "function") || word(c, "aggregate") || word(c, "materialized")) {
+        unsupported(c, "functions, aggregates and materialized views are not supported");
         return;
     } else {
         /* A keyspace, or else a table, or else an index. */
@@ -4005,8 +4651,8 @@ static void describe_statement(cql_t *c)
     put(c, "SELECT * FROM ");
     c->db->cql_catalog = 1;
     empty = 0;
-    c->status = db_cql_describe(c->db, kind, kind == DB_CQL_DESCRIBE_TABLES ? current : keyspace, name, &c->out,
-                                &shape, &empty);
+    c->status = db_cql_describe(c->db, kind, kind == DB_CQL_DESCRIBE_TABLES || kind == DB_CQL_DESCRIBE_TYPES ?
+                                current : keyspace, name, &c->out, &shape, &empty);
     if (c->status != DB_OK) return;
     if (empty) put(c, " WHERE FALSE");
     for (i = 0; i < shape->count; i++) {
@@ -4142,7 +4788,7 @@ static void select_statement(cql_t *c)
             memset(&sel[nsel], 0, sizeof(selector_t));
             sel[nsel].from = c->at;
             if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(") &&
-                !word(c, "true") && !word(c, "false") && !word(c, "null")) {
+                !is_punct_at(c, c->at + 1, ".") && !word(c, "true") && !word(c, "false") && !word(c, "null")) {
                 sel[nsel].col = column_ref(c);
                 if (!sel[nsel].col) break;
             } else if (word(c, "count") && is_punct_at(c, c->at + 1, "(")) {
@@ -4217,8 +4863,8 @@ static void select_statement(cql_t *c)
                     else if (col->counter)
                         sprintf(message, "Cannot use selection function %s on counter column %.60s", name, col->name);
                     else if (col->kind && strncmp(col->type, "frozen<", 7))
-                        sprintf(message, "Cannot use selection function %s on non-frozen collection %.60s", name,
-                                col->name);
+                        sprintf(message, "Cannot use selection function %s on non-frozen %s %.60s", name,
+                                col->kind == 'u' ? "user type" : "collection", col->name);
                     if (message[0]) invalid(c, message);
                     else if (!c->keeps) put(c, ttl ? "CAST(NULL AS INTEGER)" : "CAST(NULL AS BIGINT)");
                     else {
@@ -4239,6 +4885,8 @@ static void select_statement(cql_t *c)
                 term(c, NULL);
                 c->selecting = 0;
                 strcpy(sel[nsel].type, c->last_type);
+                sel[nsel].full = c->last_full;
+                if (c->last_alias[0]) strcpy(sel[nsel].alias, c->last_alias);
                 sel[nsel].sql = capture_end(c, &saved);
             }
             sel[nsel].to = c->at;
@@ -4427,7 +5075,7 @@ static void select_statement(cql_t *c)
             put(c, ", ");
         } else {
             if (i) db_sql_put(&c->columns, "\n");
-            db_sql_put(&c->columns, sel[i].col ? sel[i].col->type : sel[i].type);
+            db_sql_put(&c->columns, sel[i].col ? col_full(sel[i].col) : sel[i].full ? sel[i].full : sel[i].type);
             if (i) put(c, ", ");
         }
         if (sel[i].col) {
@@ -4458,7 +5106,7 @@ static void select_statement(cql_t *c)
         }
         if (json) {
             const char *type;
-            type = sel[i].col ? sel[i].col->type : sel[i].type;
+            type = sel[i].col ? col_full(sel[i].col) : sel[i].full ? sel[i].full : sel[i].type;
             put(c, ", ");
             db_sql_text_literal(&c->out, type, strlen(type));
             if (i % 21 == 20 || i + 1 == nsel) put(c, ")");
@@ -4620,6 +5268,339 @@ static void create_index(cql_t *c)
     put(c, ")");
 }
 
+/* ---- user types -------------------------------------------------------------- */
+
+/* [keyspace.]name of a user type: into c->schema, c->name and c->key, the
+ * statement's "table" (DB_CQL_TABLE). */
+static int type_ref(cql_t *c)
+{
+    char first[64], second[64];
+    free_table(c);
+    if (!ident(c, first)) return 0;
+    if (take_punct(c, ".")) {
+        if (!ident(c, second)) return 0;
+        strcpy(c->schema, strcmp(first, "public") ? first : "");
+        strcpy(c->name, second);
+    } else {
+        const char *schema;
+        schema = db_name_schema(c->db);
+        strcpy(c->schema, schema ? schema : "");
+        strcpy(c->name, first);
+    }
+    if (c->schema[0]) sprintf(c->key, "%s.%s", c->schema, c->name);
+    else strcpy(c->key, c->name);
+    if (c->schema[0] && !db_schema_exists(c->db, c->schema, strlen(c->schema))) {
+        char message[128];
+        sprintf(message, "keyspace %.60s does not exist", c->schema);
+        invalid(c, message);
+        return 0;
+    }
+    return 1;
+}
+
+/* A field's or user type's name: letters, digits and _, so that a type's
+ * text can spell it. */
+static int plain_name(cql_t *c, const char *name, const char *what)
+{
+    const char *p;
+    for (p = name; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')) {
+            char message[160];
+            sprintf(message, "%s names of letters, digits and _ only are supported", what);
+            unsupported(c, message);
+            return 0;
+        }
+    return 1;
+}
+
+/* A field's type in a user type: one this front end stores, frozen
+ * where it is another user type, no counter. */
+static int field_type(cql_t *c, char *type, size_t room)
+{
+    col_t col;
+    if (!read_type(c, type, room, 0)) return 0;
+    memset(&col, 0, sizeof(col));
+    col.name = "field";
+    if (!describe(c, &col, type)) return 0;
+    if (col.counter) { invalid(c, "A user type cannot contain counters"); return 0; }
+    if (col.kind == 'u' && strncmp(type, "frozen<", 7)) {
+        invalid(c, "A user type cannot contain a non-frozen user type");
+        return 0;
+    }
+    return 1;
+}
+
+/* The domain of a user type, with its fields' text. */
+static void put_udt_check(cql_t *c, const char *fields, size_t n)
+{
+    put(c, "CONSTRAINT \"cql type\" CHECK (cql_udt(VALUE, ");
+    db_sql_text_literal(&c->out, fields, n);
+    put(c, "))");
+}
+
+static void put_type_domain(cql_t *c)
+{
+    char name[96];
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    sprintf(name, "%s%.63s", UDT_DOMAIN, c->name);
+    put_ident(c, name);
+}
+
+/* CREATE TYPE [IF NOT EXISTS] [ks.]name (field type, ...): a domain over
+ * TEXT whose check keeps the fields. */
+static void create_type(cql_t *c)
+{
+    db_sql_text_t fields;
+    char names[DB_CQL_PARTS][64];
+    size_t n, i;
+    int if_not;
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    if (!type_ref(c) || !plain_name(c, c->name, "type")) return;
+    if (scalar_index(c->name) >= 0 || !strcmp(c->name, "list") || !strcmp(c->name, "set") ||
+        !strcmp(c->name, "map") || !strcmp(c->name, "frozen") || !strcmp(c->name, "tuple") ||
+        !strcmp(c->name, "udt") || !strcmp(c->name, "duration") || !strcmp(c->name, "vector")) {
+        char message[128];
+        sprintf(message, "%.60s is a reserved type name", c->name);
+        invalid(c, message);
+        return;
+    }
+    if (udt_fields(c, c->schema, c->name)) {
+        if (if_not) {
+            while (cur(c)->kind != K_END) c->at++;
+            put(c, "BEGIN ATOMIC END");
+            return;
+        }
+        {
+            char message[160];
+            sprintf(message, "A user type of name %.60s already exists", c->key);
+            fail_at(c, "42710", DB_CONSTRAINT, offset_of(c), message);
+            return;
+        }
+    }
+    memset(&fields, 0, sizeof(fields));
+    fields.db = c->db;
+    n = 0;
+    expect_punct(c, "(");
+    while (c->status == DB_OK) {
+        char type[CQL_TYPE];
+        if (n == DB_CQL_PARTS - 2) { unsupported(c, "too many fields"); break; }
+        if (!ident(c, names[n]) || !plain_name(c, names[n], "field")) break;
+        for (i = 0; i < n && strcmp(names[i], names[n]); i++) {}
+        if (i < n) {
+            char message[160];
+            sprintf(message, "Duplicate field name %.60s in type %.60s", names[n], c->name);
+            invalid(c, message);
+            break;
+        }
+        if (!field_type(c, type, sizeof(type))) break;
+        if (n) db_sql_put(&fields, ", ");
+        put_type_name(&fields, names[n]);
+        db_sql_put(&fields, " ");
+        db_sql_put(&fields, type);
+        n++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    if (c->status == DB_OK && !n) invalid(c, "a user type needs a field");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE TYPE");
+    if (c->status == DB_OK && fields.failed) c->status = db_alloc_error(c->db);
+    if (c->status == DB_OK) {
+        put(c, "CREATE DOMAIN ");
+        put_type_domain(c);
+        put(c, " AS TEXT ");
+        put_udt_check(c, fields.data, fields.size);
+    }
+    db_free(c->db, fields.data);
+}
+
+/* ALTER TYPE [ks.]name ADD field type | RENAME f TO g [AND ...]: the
+ * domain's check again, with the fields' new text. Values keep their
+ * fields by position, so neither touches them. */
+static void alter_type(cql_t *c)
+{
+    const char *fields, *name, *type;
+    db_sql_text_t b;
+    size_t i;
+    if (!type_ref(c)) return;
+    fields = udt_fields(c, c->schema, c->name);
+    if (!fields) {
+        char message[160];
+        sprintf(message, "No user type named %.60s exists.", c->key);
+        invalid(c, message);
+        return;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = c->db;
+    if (take(c, "add")) {
+        char field[64], t[CQL_TYPE];
+        if (!ident(c, field) || !plain_name(c, field, "field")) return;
+        for (i = 0; udt_field(c, fields, i, &name, &type); i++)
+            if (!strcmp(name, field)) {
+                char message[220];
+                sprintf(message, "Cannot add new field %.60s to type %.60s: a field of the same name already exists",
+                        field, c->key);
+                invalid(c, message);
+                return;
+            }
+        if (i >= DB_CQL_PARTS - 2) { unsupported(c, "too many fields"); return; }
+        if (!field_type(c, t, sizeof(t))) return;
+        db_sql_put(&b, fields);
+        db_sql_put(&b, ", ");
+        put_type_name(&b, field);
+        db_sql_put(&b, " ");
+        db_sql_put(&b, t);
+    } else if (take(c, "rename")) {
+        char from[DB_CQL_PARTS][64], to[DB_CQL_PARTS][64];
+        size_t n, k;
+        n = 0;
+        do {
+            if (n == DB_CQL_PARTS) { unsupported(c, "too many renames"); return; }
+            if (!ident(c, from[n])) return;
+            expect(c, "to");
+            if (!ident(c, to[n]) || !plain_name(c, to[n], "field")) return;
+            n++;
+        } while (c->status == DB_OK && take(c, "and"));
+        if (c->status != DB_OK) return;
+        for (k = 0; k < n; k++) {
+            int found;
+            found = 0;
+            for (i = 0; udt_field(c, fields, i, &name, &type); i++) {
+                if (!strcmp(name, from[k])) found = 1;
+                else if (!strcmp(name, to[k])) found = -1;
+                if (found < 0) break;
+            }
+            if (found <= 0) {
+                char message[200];
+                if (found < 0) sprintf(message, "Duplicate field name %.60s in type %.60s", to[k], c->key);
+                else sprintf(message, "Unknown field %.60s in user type %.60s", from[k], c->key);
+                invalid(c, message);
+                return;
+            }
+        }
+        for (i = 0; udt_field(c, fields, i, &name, &type); i++) {
+            if (i) db_sql_put(&b, ", ");
+            for (k = 0; k < n && strcmp(name, from[k]); k++) {}
+            put_type_name(&b, k < n ? to[k] : name);
+            db_sql_put(&b, " ");
+            db_sql_put(&b, type);
+        }
+    } else if (take(c, "alter")) {
+        invalid(c, "Altering of types is not allowed");
+        return;
+    } else {
+        fail(c, "expected ADD or RENAME");
+        return;
+    }
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after ALTER TYPE");
+    if (c->status == DB_OK && b.failed) c->status = db_alloc_error(c->db);
+    if (c->status == DB_OK) {
+        put(c, "BEGIN ATOMIC ALTER DOMAIN ");
+        put_type_domain(c);
+        put(c, " DROP CONSTRAINT \"cql type\"; ALTER DOMAIN ");
+        put_type_domain(c);
+        put(c, " ADD ");
+        put_udt_check(c, b.data, b.size);
+        put(c, "; END");
+    }
+    db_free(c->db, b.data);
+}
+
+/* Whether a type's text names the user type (as put_type_name spells it). */
+static int type_mentions(const char *text, const char *name)
+{
+    const char *at;
+    size_t n;
+    n = strlen(name);
+    for (at = strstr(text, name); at; at = strstr(at + 1, name)) {
+        int before, after;
+        before = at == text || at[-1] == '<' || at[-1] == ' ' || at[-1] == ',';
+        after = !at[n] || at[n] == '>' || at[n] == ',' || at[n] == ' ';
+        if (before && after) return 1;
+    }
+    return 0;
+}
+
+/* DROP TYPE [IF EXISTS] [ks.]name: refused while a table or another user
+ * type of the keyspace uses it. */
+static void drop_type(cql_t *c)
+{
+    db_sql_text_t spelled;
+    size_t cursor;
+    const void *key;
+    void *entry;
+    int if_exists;
+    if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
+    if (!type_ref(c)) return;
+    if (!udt_fields(c, c->schema, c->name)) {
+        if (if_exists) {
+            put(c, "BEGIN ATOMIC END");
+            return;
+        }
+        {
+            char message[160];
+            sprintf(message, "No user type named %.60s exists.", c->key);
+            invalid(c, message);
+            return;
+        }
+    }
+    memset(&spelled, 0, sizeof(spelled));
+    spelled.db = c->db;
+    put_type_name(&spelled, c->name);
+    if (spelled.failed) {
+        c->status = db_alloc_error(c->db);
+        return;
+    }
+    cursor = 0;
+    while (c->status == DB_OK && ds_rh_map_next(&c->db->catalog, &cursor, &key, &entry)) {
+        const db_table_t *t;
+        size_t n, i;
+        char message[220];
+        t = *(const db_table_t *const *)entry;
+        if (!t->name) continue;
+        n = db_schema_length(t->name);
+        if (n != strlen(c->schema) || (n && strncmp(t->name, c->schema, n))) continue;
+        if (db_is_domain(t)) {
+            const char *other, *bare;
+            bare = db_bare_name(t->name);
+            if (strncmp(bare, UDT_DOMAIN, strlen(UDT_DOMAIN)) || !strcmp(bare + strlen(UDT_DOMAIN), c->name))
+                continue;
+            other = strstr(t->view_text, UDT_CHECK);
+            if (other && type_mentions(other, spelled.data)) {
+                sprintf(message, "Cannot drop user type %.60s as it is still used by user type %.60s", c->key,
+                        bare + strlen(UDT_DOMAIN));
+                invalid(c, message);
+            }
+            continue;
+        }
+        if (t->view_text || t->info || t->sequence) continue;
+        for (i = 0; i < ds_vec_size(&t->columns); i++) {
+            const db_column_t *column;
+            col_t col;
+            column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+            if (!column->domain) continue;
+            memset(&col, 0, sizeof(col));
+            column_type(c, column, &col);
+            if (type_mentions(col.type, spelled.data)) {
+                sprintf(message, "Cannot drop user type %.60s as it is still used by table %.60s", c->key, t->name);
+                invalid(c, message);
+                break;
+            }
+        }
+    }
+    db_free(c->db, spelled.data);
+    if (c->status != DB_OK) return;
+    put(c, "DROP DOMAIN ");
+    put_type_domain(c);
+}
+
 static void drop_statement(cql_t *c)
 {
     int if_exists;
@@ -4657,7 +5638,8 @@ static void drop_statement(cql_t *c)
                 strcpy(c->name, owner->name);
             }
         } else c->name[0] = '\0';
-    } else unsupported(c, "this DROP is not supported");
+    } else if (take(c, "type")) drop_type(c);
+    else unsupported(c, "this DROP is not supported");
 }
 
 /* ---- statements -------------------------------------------------------------- */
@@ -4765,7 +5747,8 @@ static void statement(cql_t *c)
         if (take(c, "keyspace") || take(c, "schema")) create_keyspace(c);
         else if (take(c, "table") || take(c, "columnfamily")) create_table(c);
         else if (word(c, "index") || word(c, "custom")) create_index(c);
-        else unsupported(c, "this CREATE is not supported: types, functions, aggregates, materialized views, "
+        else if (take(c, "type")) create_type(c);
+        else unsupported(c, "this CREATE is not supported: functions, aggregates, materialized views, "
                          "triggers and roles are not");
     } else if (take(c, "alter")) {
         if (take(c, "keyspace") || take(c, "schema")) {
@@ -4780,6 +5763,7 @@ static void statement(cql_t *c)
             keyspace_options(c);
             put(c, "BEGIN ATOMIC END");
         } else if (take(c, "table") || take(c, "columnfamily")) alter_table(c);
+        else if (take(c, "type")) alter_type(c);
         else unsupported(c, "this ALTER is not supported");
     } else if (take(c, "drop")) drop_statement(c);
     else if (take(c, "describe") || take(c, "desc")) describe_statement(c);
@@ -4951,10 +5935,18 @@ db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     return c.status;
 }
 
-void db_cql_column_type(const db_column_t *column, char *out)
+void db_cql_column_type(db_t *db, const char *keyspace, const db_column_t *column, char *out)
 {
+    cql_t c;
     col_t col;
+    size_t i;
+    memset(&c, 0, sizeof(c));
+    c.db = db;
+    if (strcmp(keyspace, "public") && strlen(keyspace) < sizeof(c.schema)) strcpy(c.schema, keyspace);
     memset(&col, 0, sizeof(col));
-    column_type(column, &col);
+    column_type(&c, column, &col);
     strcpy(out, col.type);
+    for (i = 0; i < c.kept_count; i++) db_free(db, c.kept[i]);
+    db_free(db, c.kept);
+    if (c.status != DB_OK) db_clear_error(db);
 }

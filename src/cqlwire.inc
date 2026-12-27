@@ -102,6 +102,13 @@ static void cql_string(buffer_t *b, const char *s)
     put_bytes(b, s, n);
 }
 
+static void cql_string_n(buffer_t *b, const char *s, size_t n)
+{
+    if (n > 65535) n = 65535;
+    cql_short(b, (unsigned)n);
+    put_bytes(b, s, n);
+}
+
 /* A frame on the connection's replies: the header, its body's length set
  * once that is written (cql_end). */
 /* Two option values equal but for ASCII case. */
@@ -278,6 +285,9 @@ static long cql_read_bytes(cql_reader_t *r, const unsigned char **data)
 
 /* ---- CQL types ---------------------------------------------------------- */
 
+/* Room for a type's line: a user type's spells out its fields. */
+#define CQL_TYPE_ROOM 4096
+
 /* The i-th line of db_cql_info's text into out[size] ("" past its end). */
 static void cql_line(const char *text, size_t i, char *out, size_t size)
 {
@@ -368,24 +378,57 @@ static int cql_type_parts(const char *type, char *bare, char *first, char *secon
     return kind;
 }
 
-static void cql_type_option(buffer_t *b, const char *type)
+/* A type's [option]: a tuple's elements' and a user type's keyspace, name
+ * and fields' (udt<keyspace.name, field type, ...>, as cql.c spells it). */
+static void cql_type_option_n(buffer_t *b, const char *type, size_t n, int depth)
 {
-    char bare[96], first[96], second[96];
-    size_t i;
-    int kind;
-    kind = cql_type_parts(type, bare, first, second);
-    if (kind) {
-        cql_short(b, kind == 'l' ? 0x0020 : kind == 'm' ? 0x0021 : 0x0022);
-        cql_type_option(b, first);
-        if (kind == 'm') cql_type_option(b, second);
+    db_cql_type_t p;
+    size_t i, k;
+    if (depth > 16 || !db_cql_type_parse(type, n, &p)) {
+        cql_short(b, 0x000D);
         return;
     }
-    for (i = 0; i < sizeof(cql_type_ids) / sizeof(cql_type_ids[0]); i++)
-        if (!strcmp(cql_type_ids[i].name, bare)) {
-            cql_short(b, cql_type_ids[i].id);
-            return;
+    switch (p.kind) {
+    case 'l': case 's':
+        cql_short(b, p.kind == 'l' ? 0x0020 : 0x0022);
+        cql_type_option_n(b, p.part[0], p.size[0], depth + 1);
+        return;
+    case 'm':
+        cql_short(b, 0x0021);
+        cql_type_option_n(b, p.part[0], p.size[0], depth + 1);
+        cql_type_option_n(b, p.part[1], p.size[1], depth + 1);
+        return;
+    case 't':
+        cql_short(b, 0x0031);
+        cql_short(b, (unsigned)p.count);
+        for (i = 0; i < p.count; i++) cql_type_option_n(b, p.part[i], p.size[i], depth + 1);
+        return;
+    case 'u':
+        cql_short(b, 0x0030);
+        for (k = 0; k < p.size[0] && p.part[0][k] != '.'; k++) {}
+        cql_string_n(b, p.part[0], k);
+        cql_string_n(b, k < p.size[0] ? p.part[0] + k + 1 : "", k < p.size[0] ? p.size[0] - k - 1 : 0);
+        cql_short(b, (unsigned)(p.count - 1));
+        for (i = 1; i < p.count; i++) {
+            for (k = 0; k < p.size[i] && p.part[i][k] != ' '; k++) {}
+            cql_string_n(b, p.part[i], k);
+            cql_type_option_n(b, k < p.size[i] ? p.part[i] + k + 1 : "text", k < p.size[i] ? p.size[i] - k - 1 : 4,
+                              depth + 1);
         }
-    cql_short(b, 0x000D);
+        return;
+    default:
+        for (i = 0; i < sizeof(cql_type_ids) / sizeof(cql_type_ids[0]); i++)
+            if (strlen(cql_type_ids[i].name) == p.bare_size && !memcmp(cql_type_ids[i].name, p.bare, p.bare_size)) {
+                cql_short(b, cql_type_ids[i].id);
+                return;
+            }
+        cql_short(b, 0x000D);
+    }
+}
+
+static void cql_type_option(buffer_t *b, const char *type)
+{
+    cql_type_option_n(b, type, strlen(type), 0);
 }
 
 /* ---- values: Cassandra's binary forms from dsadb's, and back ------------ */
@@ -543,6 +586,7 @@ enum {
 typedef struct cql_codec {
     int kind;                       /* 0 a scalar, 'l' a list, 's' a set, 'm' a map. */
     int code, value;                /* The scalar's or element's (a map's key's) code; a map's value's. */
+    char *full;                     /* A tuple, a user type or a collection of them: its type, malloc'd. */
 } cql_codec_t;
 
 static int cql_code(const char *type)
@@ -565,6 +609,14 @@ static int cql_code(const char *type)
 static void cql_codec(const char *type, cql_codec_t *out)
 {
     char bare[96], first[96], second[96];
+    out->full = NULL;
+    if (db_cql_type_composite(type, strlen(type))) {
+        out->kind = 'c';
+        out->code = out->value = CQLT_TEXT;
+        out->full = (char *)malloc(strlen(type) + 1);
+        if (out->full) strcpy(out->full, type);
+        return;
+    }
     out->kind = cql_type_parts(type, bare, first, second);
     out->code = cql_code(out->kind ? first : bare);
     out->value = out->kind == 'm' ? cql_code(second) : CQLT_TEXT;
@@ -739,6 +791,181 @@ static void cql_scalar(buffer_t *b, int code, int sql_type, long integer, const 
     if (!b->failed) set_int32(b->data + at, (unsigned long)(b->used - at - 4));
 }
 
+/* ---- tuples and user types: Cassandra's forms from the JSON kept ------- */
+
+static size_t cql_json_space(const char *t, size_t at, size_t end)
+{
+    while (at < end && (t[at] == ' ' || t[at] == '\t' || t[at] == '\n' || t[at] == '\r')) at++;
+    return at;
+}
+
+/* Past one JSON value at t[at]; 0 when there is none. */
+static size_t cql_json_skip(const char *t, size_t at, size_t end, int depth)
+{
+    if (at >= end || depth > 64) return 0;
+    if (t[at] == '"') {
+        for (at++; at < end && t[at] != '"'; at++)
+            if (t[at] == '\\') at++;
+        return at < end ? at + 1 : 0;
+    }
+    if (t[at] == '[' || t[at] == '{') {
+        char close;
+        close = t[at] == '[' ? ']' : '}';
+        at = cql_json_space(t, at + 1, end);
+        if (at < end && t[at] == close) return at + 1;
+        for (;;) {
+            at = cql_json_skip(t, at, end, depth + 1);
+            if (!at) return 0;
+            at = cql_json_space(t, at, end);
+            if (close == '}' && at < end && t[at] == ':') {
+                at = cql_json_skip(t, cql_json_space(t, at + 1, end), end, depth + 1);
+                if (!at) return 0;
+                at = cql_json_space(t, at, end);
+            }
+            if (at < end && t[at] == ',') {
+                at = cql_json_space(t, at + 1, end);
+                continue;
+            }
+            return at < end && t[at] == close ? at + 1 : 0;
+        }
+    }
+    while (at < end && t[at] != ',' && t[at] != ']' && t[at] != '}' && t[at] != ':' && t[at] != ' ') at++;
+    return at;
+}
+
+/* A scalar from its JSON text (a string's unescaped), as [bytes]. */
+static void cql_json_scalar(buffer_t *b, const char *name, const char *t, size_t at, size_t end)
+{
+    db_text_t view;
+    char *text;
+    size_t i, size;
+    text = NULL;
+    if (t[at] == '"') {
+        i = at;
+        text = cql_json_token(t, end, &i, &size);
+        if (!text) {
+            b->failed = 1;
+            return;
+        }
+        view.data = text;
+        view.size = size;
+    } else {
+        view.data = t + at;
+        view.size = end - at;
+    }
+    if (!strcmp(name, "blob")) {
+        /* "0x..." */
+        size_t k, at4;
+        at4 = b->used;
+        cql_int(b, 0);
+        for (k = 2; k + 1 < view.size; k += 2)
+            put_byte(b, cql_hex((unsigned char)view.data[k]) * 16 + cql_hex((unsigned char)view.data[k + 1]));
+        if (!b->failed) set_int32(b->data + at4, (unsigned long)(b->used - at4 - 4));
+    } else cql_scalar(b, cql_code(name), DB_TEXT, 0, &view);
+    free(text);
+}
+
+/* One value of the type (db_cql_type_parse's text) from the JSON a tuple or
+ * user type keeps, t[at..end), as [bytes]. */
+static void cql_json_value(buffer_t *b, const char *type, size_t tn, const char *t, size_t at, size_t end, int depth)
+{
+    db_cql_type_t p;
+    size_t length_at, count_at, i, k, from, to;
+    long count;
+    if (end - at == 4 && !memcmp(t + at, "null", 4)) {
+        cql_int(b, -1);
+        return;
+    }
+    if (depth > 16 || !db_cql_type_parse(type, tn, &p) || at >= end) {
+        cql_int(b, -1);
+        return;
+    }
+    if (!p.kind) {
+        char name[32];
+        if (p.bare_size >= sizeof(name)) {
+            cql_int(b, -1);
+            return;
+        }
+        memcpy(name, p.bare, p.bare_size);
+        name[p.bare_size] = '\0';
+        cql_json_scalar(b, name, t, at, end);
+        return;
+    }
+    length_at = b->used;
+    cql_int(b, 0);
+    count_at = b->used;
+    if (p.kind == 'l' || p.kind == 's' || p.kind == 'm') cql_int(b, 0);
+    count = 0;
+    i = cql_json_space(t, at + 1, end);
+    for (k = 0; !b->failed; k++) {
+        if (i >= end || t[i] == ']' || t[i] == '}') {
+            if (p.kind != 't' || k >= p.count) break;
+            /* A tuple's missing elements: null. */
+            cql_int(b, -1);
+            continue;
+        }
+        from = i;
+        to = cql_json_skip(t, i, end, 0);
+        if (!to) break;
+        if (p.kind == 'm') {
+            /* "key": value. */
+            char *key;
+            size_t key_size, j;
+            db_text_t view;
+            j = from;
+            key = cql_json_token(t, to, &j, &key_size);
+            if (!key) {
+                b->failed = 1;
+                break;
+            }
+            view.data = key;
+            view.size = key_size;
+            {
+                db_cql_type_t kt;
+                char name[32];
+                if (db_cql_type_parse(p.part[0], p.size[0], &kt) && !kt.kind && kt.bare_size < sizeof(name)) {
+                    memcpy(name, kt.bare, kt.bare_size);
+                    name[kt.bare_size] = '\0';
+                    if (!strcmp(name, "blob")) {
+                        buffer_t quoted;
+                        memset(&quoted, 0, sizeof(quoted));
+                        cql_json_string(&quoted, key, key_size);
+                        cql_json_scalar(b, name, (const char *)quoted.data, 0, quoted.used);
+                        pgtext_free(&quoted);
+                    } else cql_scalar(b, cql_code(name), DB_TEXT, 0, &view);
+                } else cql_int(b, -1);
+            }
+            free(key);
+            i = cql_json_space(t, to, end);
+            if (i >= end || t[i] != ':') break;
+            from = cql_json_space(t, i + 1, end);
+            to = cql_json_skip(t, from, end, 0);
+            if (!to) break;
+            cql_json_value(b, p.part[1], p.size[1], t, from, to, depth + 1);
+        } else if (p.kind == 'l' || p.kind == 's') cql_json_value(b, p.part[0], p.size[0], t, from, to, depth + 1);
+        else if (k < (p.kind == 'u' ? p.count - 1 : p.count)) {
+            const char *et;
+            size_t etn;
+            if (p.kind == 'u') {
+                /* A field's part: its name, a space, its type. */
+                for (etn = 0; etn < p.size[k + 1] && p.part[k + 1][etn] != ' '; etn++) {}
+                et = p.part[k + 1] + etn + 1;
+                etn = p.size[k + 1] - etn - 1;
+            } else {
+                et = p.part[k];
+                etn = p.size[k];
+            }
+            cql_json_value(b, et, etn, t, from, to, depth + 1);
+        }
+        count++;
+        i = cql_json_space(t, to, end);
+        if (i < end && t[i] == ',') i = cql_json_space(t, i + 1, end);
+    }
+    if (b->failed) return;
+    if (p.kind == 'l' || p.kind == 's' || p.kind == 'm') set_int32(b->data + count_at, (unsigned long)count);
+    set_int32(b->data + length_at, (unsigned long)(b->used - length_at - 4));
+}
+
 /* One value of a column by its codec, as [bytes]: a collection's elements
  * from its encoding, a map's from its JSON object. */
 static void cql_value(buffer_t *b, const cql_codec_t *codec, int sql_type, int valid, long integer,
@@ -751,6 +978,48 @@ static void cql_value(buffer_t *b, const cql_codec_t *codec, int sql_type, int v
     }
     if (!codec->kind) {
         cql_scalar(b, codec->code, sql_type, integer, view);
+        return;
+    }
+    if (codec->kind == 'c') {
+        /* A tuple, a user type or a map of them: its JSON; a list of them:
+         * its elements' JSON. */
+        size_t tn;
+        if (!codec->full) {
+            b->failed = 1;
+            return;
+        }
+        tn = strlen(codec->full);
+        if (sql_type >= DB_ARRAY) {
+            db_cql_type_t p;
+            size_t offset, count_at;
+            int element_valid;
+            long element_integer, count;
+            db_text_t element;
+            char buffer[DB_ELEMENT_BUFFER];
+            if (!db_cql_type_parse(codec->full, tn, &p) || (p.kind != 'l' && p.kind != 's')) {
+                cql_int(b, -1);
+                return;
+            }
+            at = b->used;
+            cql_int(b, 0);
+            count_at = b->used;
+            cql_int(b, 0);
+            offset = 0;
+            count = 0;
+            while (db_collection_next(view, DB_TEXT, &offset, &element_valid, &element_integer, &element, buffer)) {
+                if (element_valid)
+                    cql_json_value(b, p.part[0], p.size[0], element.data, cql_json_space(element.data, 0, element.size),
+                                   element.size, 0);
+                else cql_int(b, -1);
+                count++;
+            }
+            if (!b->failed) {
+                set_int32(b->data + count_at, (unsigned long)count);
+                set_int32(b->data + at, (unsigned long)(b->used - at - 4));
+            }
+            return;
+        }
+        cql_json_value(b, codec->full, tn, view->data, cql_json_space(view->data, 0, view->size), view->size, 0);
         return;
     }
     at = b->used;
@@ -962,6 +1231,97 @@ static int cql_text_of(buffer_t *b, const char *type, const unsigned char *data,
     return !b->failed;
 }
 
+/* A value of the type in Cassandra's binary form as the JSON a tuple or
+ * user type keeps (cql_canonical puts it in its one form), onto b; 0 when
+ * the bytes are no such value. */
+static int cql_json_of(buffer_t *b, const char *type, size_t tn, const unsigned char *data, long n, int depth)
+{
+    db_cql_type_t p;
+    cql_reader_t r;
+    long count, k, fields;
+    if (n < 0) {
+        put_bytes(b, "null", 4);
+        return 1;
+    }
+    if (depth > 16 || !db_cql_type_parse(type, tn, &p)) return 0;
+    if (!p.kind) {
+        char name[32];
+        if (p.bare_size >= sizeof(name)) return 0;
+        memcpy(name, p.bare, p.bare_size);
+        name[p.bare_size] = '\0';
+        if (!strcmp(name, "blob")) {
+            static const char hex[] = "0123456789abcdef";
+            put_bytes(b, "\"0x", 3);
+            for (k = 0; k < n; k++) {
+                put_byte(b, hex[data[k] >> 4]);
+                put_byte(b, hex[data[k] & 15]);
+            }
+            put_byte(b, '"');
+            return !b->failed;
+        }
+        return cql_text_of(b, name, data, n, 1);
+    }
+    cql_reader(&r, data, (size_t)n);
+    if (p.kind == 'l' || p.kind == 's' || p.kind == 'm') {
+        count = cql_read_int(&r);
+        if (r.bad || count < 0 || (size_t)count > (size_t)n) return 0;
+        put_byte(b, p.kind == 'm' ? '{' : '[');
+        for (k = 0; k < count && !r.bad; k++) {
+            const unsigned char *e;
+            long len;
+            if (k) put_byte(b, ',');
+            len = cql_read_bytes(&r, &e);
+            if (r.bad) return 0;
+            if (p.kind == 'm') {
+                /* The key as a JSON string. */
+                buffer_t key;
+                db_cql_type_t kt;
+                char name[32];
+                int ok;
+                if (len < 0 || !db_cql_type_parse(p.part[0], p.size[0], &kt) || kt.kind ||
+                    kt.bare_size >= sizeof(name)) return 0;
+                memcpy(name, kt.bare, kt.bare_size);
+                name[kt.bare_size] = '\0';
+                memset(&key, 0, sizeof(key));
+                ok = !strcmp(name, "blob") ? cql_json_of(&key, p.part[0], p.size[0], e, len, depth + 1) :
+                     cql_text_of(&key, name, e, len, 0);
+                if (ok && !strcmp(name, "blob")) put_bytes(b, key.data, key.used);
+                else if (ok) cql_json_string(b, key.data ? (const char *)key.data : "", key.used);
+                pgtext_free(&key);
+                if (!ok) return 0;
+                put_byte(b, ':');
+                len = cql_read_bytes(&r, &e);
+                if (r.bad || !cql_json_of(b, p.part[1], p.size[1], e, len, depth + 1)) return 0;
+            } else if (!cql_json_of(b, p.part[0], p.size[0], e, len, depth + 1)) return 0;
+        }
+        put_byte(b, p.kind == 'm' ? '}' : ']');
+        return !b->failed && !r.bad;
+    }
+    /* A tuple's elements, or a user type's fields: as many as there are. */
+    fields = (long)(p.kind == 'u' ? p.count - 1 : p.count);
+    put_byte(b, '[');
+    for (k = 0; k < fields && r.at < r.n; k++) {
+        const unsigned char *e;
+        const char *et;
+        size_t etn;
+        long len;
+        if (k) put_byte(b, ',');
+        len = cql_read_bytes(&r, &e);
+        if (r.bad) return 0;
+        if (p.kind == 'u') {
+            for (etn = 0; etn < p.size[k + 1] && p.part[k + 1][etn] != ' '; etn++) {}
+            et = p.part[k + 1] + etn + 1;
+            etn = p.size[k + 1] - etn - 1;
+        } else {
+            et = p.part[k];
+            etn = p.size[k];
+        }
+        if (!cql_json_of(b, et, etn, e, len, depth + 1)) return 0;
+    }
+    put_byte(b, ']');
+    return !b->failed && r.at == r.n;
+}
+
 /* The SQL element type a list's or set's elements bind as. */
 static db_type_t cql_element_type(const char *type)
 {
@@ -985,8 +1345,63 @@ static db_status_t cql_bind(db_stmt_t *stmt, size_t i, const char *type, const u
     db_status_t status;
     int kind;
     if (n < 0) return db_bind_null(stmt, i);
-    kind = cql_type_parts(type, bare, first, second);
     memset(&text, 0, sizeof(text));
+    if (db_cql_type_composite(type, strlen(type))) {
+        /* A tuple, a user type or a map of them: the JSON it keeps; a list of
+         * them: a list of that JSON. The statement puts it in its one form. */
+        db_cql_type_t p;
+        if (!db_cql_type_parse(type, strlen(type), &p)) return DB_ERROR;
+        if (p.kind == 'l' || p.kind == 's') {
+            cql_reader_t r;
+            long count, k;
+            db_vector_t v;
+            unsigned char *valid;
+            db_text_t *texts;
+            buffer_t *parts;
+            cql_reader(&r, data, (size_t)n);
+            count = cql_read_int(&r);
+            if (r.bad || count < 0 || (size_t)count > (size_t)n) return DB_ERROR;
+            valid = (unsigned char *)calloc((size_t)count + 1, 1);
+            texts = (db_text_t *)calloc((size_t)count + 1, sizeof(db_text_t));
+            parts = (buffer_t *)calloc((size_t)count + 1, sizeof(buffer_t));
+            status = valid && texts && parts ? DB_OK : DB_NOMEM;
+            for (k = 0; status == DB_OK && k < count; k++) {
+                const unsigned char *e;
+                long len;
+                len = cql_read_bytes(&r, &e);
+                if (r.bad) status = DB_ERROR;
+                else if (len >= 0) {
+                    valid[k] = 1;
+                    if (!cql_json_of(&parts[k], p.part[0], p.size[0], e, len, 0)) status = DB_ERROR;
+                    else if (parts[k].failed) status = DB_NOMEM;
+                    texts[k].data = parts[k].data ? (const char *)parts[k].data : "";
+                    texts[k].size = parts[k].used;
+                }
+            }
+            if (status == DB_OK) {
+                v.type = DB_TEXT;
+                v.valid = valid;
+                v.integers = NULL;
+                v.texts = texts;
+                v.reals = NULL;
+                status = db_bind_collection(stmt, i, (db_type_t)((p.kind == 'l' ? DB_ARRAY : DB_MULTISET) + DB_TEXT),
+                                            &v, (size_t)count);
+            }
+            for (k = 0; parts && k < count; k++) pgtext_free(&parts[k]);
+            free(valid);
+            free(texts);
+            free(parts);
+            return status;
+        }
+        if (!cql_json_of(&text, type, strlen(type), data, n, 0)) {
+            pgtext_free(&text);
+            return DB_ERROR;
+        }
+        status = text.failed ? DB_NOMEM : db_bind_text(stmt, i, text.data ? (const char *)text.data : "", text.used);
+        pgtext_free(&text);
+        return status;
+    }
+    kind = cql_type_parts(type, bare, first, second);
     if (kind == 'l' || kind == 's') {
         /* [int n] then n [bytes]: a collection of the element type. */
         cql_reader_t r;
@@ -1183,7 +1598,7 @@ static void cql_specs(client_t *c, buffer_t *b, db_stmt_t *stmt, int markers)
     cql_string(b, keyspace);
     cql_string(b, table);
     for (i = 0; i < count; i++) {
-        char type[96], name[128];
+        char type[CQL_TYPE_ROOM], name[128];
         cql_line(types, i, type, sizeof(type));
         if (!type[0]) strcpy(type, markers ? "blob" : cql_type_of_sql(db_column_type(stmt, i)));
         if (markers) {
@@ -1300,7 +1715,12 @@ static void cql_no_rows(client_t *c, unsigned stream, db_stmt_t *stmt, const cha
         return;
     }
     cql_table_of(c, stmt, keyspace, table);
-    if (!strcmp(what, "table") || !strcmp(what, "columnfamily")) {
+    if (!strcmp(what, "type")) {
+        cql_string(&c->held, !strcmp(word, "create") ? "CREATED" : !strcmp(word, "alter") ? "UPDATED" : "DROPPED");
+        cql_string(&c->held, "TYPE");
+        cql_string(&c->held, keyspace);
+        cql_string(&c->held, table);
+    } else if (!strcmp(what, "table") || !strcmp(what, "columnfamily")) {
         cql_string(&c->held, !strcmp(word, "create") ? "CREATED" : !strcmp(word, "alter") ? "UPDATED" : "DROPPED");
         cql_string(&c->held, "TABLE");
         cql_string(&c->held, keyspace);
@@ -1439,7 +1859,7 @@ static int cql_run(server_t *s, client_t *c, unsigned stream, db_stmt_t *stmt, c
     codecs = (cql_codec_t *)malloc(((size_t)e->columns + 1) * sizeof(*codecs));
     if (!codecs) e->rows.failed = 1;
     for (i = 0; codecs && i < (size_t)e->columns; i++) {
-        char type[96];
+        char type[CQL_TYPE_ROOM];
         cql_line(types, i, type, sizeof(type));
         cql_codec(type[0] ? type : cql_type_of_sql(db_column_type(stmt, i)), &codecs[i]);
     }
@@ -1486,6 +1906,7 @@ static int cql_run(server_t *s, client_t *c, unsigned stream, db_stmt_t *stmt, c
         if (e->rows.failed) break;
     }
     db_reset(stmt);
+    for (i = 0; codecs && i < (size_t)e->columns; i++) free(codecs[i].full);
     free(codecs);
     if (e->rows.failed || e->specs.failed) {
         cql_pages_free(e);
@@ -1532,7 +1953,7 @@ static int cql_parameters(client_t *c, cql_reader_t *r, db_stmt_t *stmt, cql_que
             const unsigned char *data;
             char *name;
             long n;
-            char type[96], marker[128];
+            char type[CQL_TYPE_ROOM], marker[128];
             int bound;
             name = flags & 0x40 ? cql_read_text(r, 0) : NULL;
             n = cql_read_bytes(r, &data);
@@ -1757,7 +2178,7 @@ static void cql_batch(server_t *s, client_t *c, unsigned stream, cql_reader_t *r
             for (v = 0; v < values && !r->bad; v++) {
                 const unsigned char *data;
                 long len;
-                char type[96];
+                char type[CQL_TYPE_ROOM];
                 len = cql_read_bytes(r, &data);
                 if (failed || r->bad || !stmt) continue;
                 cql_line(types, v, type, sizeof(type));

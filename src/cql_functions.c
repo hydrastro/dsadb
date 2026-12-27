@@ -76,7 +76,8 @@ enum {
     CQLF_MAP_REMOVE, CQLF_TO_JSON, CQLF_JSON_MEMBERS, CQLF_FROM_JSON, CQLF_JSON_FIELD, CQLF_JSON_HAS,
     CQLF_JSON_COLUMNS, CQLF_STAMP, CQLF_EXPIRE, CQLF_DEAD, CQLF_WRITE_TIME, CQLF_MERGE, CQLF_MERGE_TTL,
     CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
-    CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL
+    CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
+    CQLF_TYPED
 };
 
 static const struct {
@@ -99,7 +100,10 @@ static const struct {
     { "cql_live", CQLF_LIVE, 2, 2 }, { "cql_alive", CQLF_ALIVE, 2, 2 + 2 * DB_MAX_COLUMNS },
     { "cql_writetime", CQLF_WRITETIME, 4, 4 }, { "cql_ttl", CQLF_TTL, 3, 3 }, { "cql_before", CQLF_BEFORE, 2, 2 },
     { "cql_expired", CQLF_EXPIRED, 1, 1 }, { "cql_prune", CQLF_PRUNE, 2, 2 }, { "cql_prune_ttl", CQLF_PRUNE_TTL, 1, 1 },
-    { "cql_json_ids", CQLF_JSON_IDS, 3, 3 }, { "cql_cell", CQLF_CELL, 3, 3 }
+    { "cql_json_ids", CQLF_JSON_IDS, 3, 3 }, { "cql_cell", CQLF_CELL, 3, 3 },
+    { "cql_compose", CQLF_COMPOSE, 1, DB_CQL_PARTS }, { "cql_canonical", CQLF_CANONICAL, 2, 2 },
+    { "cql_part", CQLF_PART, 4, 4 }, { "cql_part_set", CQLF_PART_SET, 4, 4 }, { "cql_udt", CQLF_UDT, 2, 2 },
+    { "cql_typed", CQLF_TYPED, 2, 2 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -134,6 +138,14 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         if (!db_is_collection(type))
             return db_fail(db, DB_TYPE, offset, "a CQL collection function needs a typed list or set");
         *out = type;
+        return DB_OK;
+    case CQLF_CANONICAL: case CQLF_PART:
+        /* The value's, or the typed NULL's, type. */
+        *out = (int)args[0].u.basic.integer;
+        if (*out == DB_NULL) *out = DB_TEXT;
+        return DB_OK;
+    case CQLF_UDT: case CQLF_TYPED:
+        *out = DB_BOOLEAN;
         return DB_OK;
     case CQLF_FROM_JSON: case CQLF_JSON_FIELD:
         /* The typed NULL's type. */
@@ -1186,14 +1198,17 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
 {
     entries_t e;
     db_status_t status;
-    int code;
+    int code, raw;
     size_t last;
     code = (int)ins->value.u.basic.integer;
     memset(&e, 0, sizeof(e));
     e.db = s->db;
     last = ins->index - 1;
+    /* The last argument: TRUE, or 1, for numeric keys; 2 added when the
+     * values are kept JSON (tuples and user types, cql_compose's). */
     e.numeric = args[last].type != DB_NULL && (args[last].type == DB_BOOLEAN || args[last].type == DB_INTEGER) &&
-                args[last].u.basic.integer != 0;
+                (args[last].u.basic.integer & 1) != 0;
+    raw = args[last].type == DB_INTEGER && (args[last].u.basic.integer & 2) != 0;
     status = DB_OK;
     if (args[0].type == DB_TEXT) status = read_object(&e, &args[0].u.basic.text, ins->offset);
     else if (args[0].type != DB_NULL) status = db_fail(s->db, DB_TYPE, ins->offset, "a map is a JSON object");
@@ -1205,7 +1220,14 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
         if (args[1].type == DB_NULL) status = db_fail(s->db, DB_TYPE, ins->offset, "a map key cannot be null");
         else {
             status = key_text(s->db, &args[1], ins->offset, &key, &key_size);
-            if (status == DB_OK) {
+            if (status == DB_OK && raw && args[2].type == DB_TEXT) {
+                value_size = args[2].u.basic.text.size;
+                value = db_copy(s->db, args[2].u.basic.text.data, value_size);
+                if (!value) {
+                    db_free(s->db, key);
+                    status = db_alloc_error(s->db);
+                } else status = entries_add(&e, key, key_size, value, value_size, value);
+            } else if (status == DB_OK) {
                 status = json_text(s->db, &args[2], ins->offset, &value, &value_size);
                 if (status != DB_OK) db_free(s->db, key);
                 else status = entries_add(&e, key, key_size, value, value_size, value);
@@ -1334,6 +1356,8 @@ static int json_type_is_integer(const char *t)
 }
 
 #define JSON_NAME 128
+/* Room for a type's text: a user type's spells its fields. */
+#define DB_CQL_TYPE_ROOM 4096
 
 /* The SQL type a scalar CQL type's values take. */
 static int json_sql_type(const char *t)
@@ -1538,6 +1562,12 @@ static int compare_elements(const void *a, const void *b)
     return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
 }
 
+/* Tuples, user types and collections holding them (below). */
+static db_status_t composite_read(db_stmt_t *s, size_t offset, const char *type, size_t tn, int sql, const char *t,
+                                  size_t at, size_t end, db_value_t *out, int depth);
+static db_status_t composite_write(db_stmt_t *s, size_t offset, db_sql_text_t *b, const db_value_t *v,
+                                   const char *type, size_t tn, int depth);
+
 /* The JSON value t[at..end) as a value of the CQL type, sql its SQL type:
  * lists and sets from arrays, maps from objects, either also from a
  * string holding one. */
@@ -1547,6 +1577,8 @@ static db_status_t json_read(db_stmt_t *s, size_t offset, const char *type, int 
     char bare[96], first[96], second[96], *inner;
     int kind;
     db_status_t status;
+    if (db_cql_type_composite(type, strlen(type))) return composite_read(s, offset, type, strlen(type), sql, t, at,
+                                                                         end, out, 0);
     kind = json_type_parts(type, bare, first, second);
     if (!kind) return json_scalar(s, offset, bare, sql, t, at, end, out);
     db_value_clear(out);
@@ -1729,6 +1761,7 @@ static db_status_t json_write(db_stmt_t *s, size_t offset, db_sql_text_t *b, con
         db_sql_put(b, "null");
         return DB_OK;
     }
+    if (db_cql_type_composite(type, strlen(type))) return composite_write(s, offset, b, v, type, strlen(type), 0);
     kind = json_type_parts(type, bare, first, second);
     if ((kind == 'l' || kind == 's') && db_is_collection(v->type)) {
         db_value_t *items;
@@ -2026,7 +2059,7 @@ static db_status_t json_op(db_stmt_t *s, const db_instruction_t *ins, const db_v
 {
     db_sql_text_t b;
     db_status_t status;
-    char type[96], column[JSON_NAME + 1];
+    char type[DB_CQL_TYPE_ROOM], column[JSON_NAME + 1];
     size_t at, end, vat, vend;
     int code, found;
     code = (int)ins->value.u.basic.integer;
@@ -2138,6 +2171,1056 @@ static db_status_t json_op(db_stmt_t *s, const db_instruction_t *ins, const db_v
         return DB_OK;
     }
     }
+}
+
+/* ---- tuples and user types ------------------------------------------------ */
+
+/* A tuple's or a user type's value is kept as text: a JSON array of its
+ * elements, or of its fields in their order, each as a map's value is kept
+ * (strings, numbers, true and false, "0x..." for blobs, dates and times as
+ * strings, collections as arrays and objects, tuples and user types as
+ * arrays again), null for a null one. A user type's trailing null fields
+ * are left out, so a value written before ALTER TYPE ADD reads as one
+ * written after, and its fields are found by position, so a renamed field
+ * keeps its values. One value has one text, so equal values compare
+ * equal: every write goes through cql_compose or cql_canonical. A
+ * non-frozen user type whose fields are all null is null.
+ *
+ *   cql_compose(type, v, ...)         the value of a tuple or user type from its elements' values
+ *   cql_canonical(v, type)            v (JSON text, or a list of them) in its one form
+ *   cql_part(typed, v, type, i)       element or field i (from 0), of typed's SQL type
+ *   cql_part_set(v, type, i, x)       v with field i set to x, for a non-frozen user type
+ *   cql_udt(v, fields)                the check of a user type's domain: v is a JSON array of at
+ *                                     most as many values as fields has
+ *   cql_typed(v, type)                the check of the domain of a tuple, frozen user type or
+ *                                     collection of them: v's text is a JSON array (an object for
+ *                                     a map); the domain's name need not spell a long type
+ */
+
+static int add_part(db_cql_type_t *out, const char *t, size_t from, size_t to)
+{
+    while (from < to && t[from] == ' ') from++;
+    while (to > from && t[to - 1] == ' ') to--;
+    if (from == to || out->count == DB_CQL_PARTS) return 0;
+    out->part[out->count] = t + from;
+    out->size[out->count++] = to - from;
+    return 1;
+}
+
+int db_cql_type_parse(const char *t, size_t n, db_cql_type_t *out)
+{
+    size_t open, i, start;
+    int depth;
+    out->kind = out->frozen = 0;
+    out->count = 0;
+    while (n > 8 && !memcmp(t, "frozen<", 7) && t[n - 1] == '>') {
+        t += 7;
+        n -= 8;
+        out->frozen = 1;
+    }
+    out->bare = t;
+    out->bare_size = n;
+    for (open = 0; open < n && t[open] != '<'; open++) {}
+    if (open == n) return n > 0;
+    if (t[n - 1] != '>') return 0;
+    if (open == 4 && !memcmp(t, "list", 4)) out->kind = 'l';
+    else if (open == 3 && !memcmp(t, "set", 3)) out->kind = 's';
+    else if (open == 3 && !memcmp(t, "map", 3)) out->kind = 'm';
+    else if (open == 5 && !memcmp(t, "tuple", 5)) out->kind = 't';
+    else if (open == 3 && !memcmp(t, "udt", 3)) out->kind = 'u';
+    else return 0;
+    depth = 0;
+    start = open + 1;
+    for (i = open + 1; i + 1 < n; i++) {
+        if (t[i] == '<') depth++;
+        else if (t[i] == '>') depth--;
+        else if (t[i] == ',' && !depth) {
+            if (!add_part(out, t, start, i)) return 0;
+            start = i + 1;
+        }
+    }
+    if (depth || !add_part(out, t, start, n - 1)) return 0;
+    if (out->kind == 'l' || out->kind == 's') return out->count == 1;
+    if (out->kind == 'm') return out->count == 2;
+    return out->kind == 'u' ? out->count >= 2 : 1;
+}
+
+int db_cql_type_composite(const char *type, size_t n)
+{
+    db_cql_type_t p, e;
+    if (!db_cql_type_parse(type, n, &p)) return 0;
+    if (p.kind == 't' || p.kind == 'u') return 1;
+    if (p.kind != 'l' && p.kind != 's' && p.kind != 'm') return 0;
+    if (!db_cql_type_parse(p.part[p.count - 1], p.size[p.count - 1], &e)) return 0;
+    return e.kind == 't' || e.kind == 'u';
+}
+
+/* Element i's type: a tuple's part i, a user type's field i (from 0),
+ * the field's name into *name when asked. */
+static void element_type(const db_cql_type_t *p, size_t i, const char **type, size_t *tn, const char **name,
+                         size_t *nn)
+{
+    const char *f;
+    size_t n, k;
+    if (p->kind != 'u') {
+        *type = p->part[i];
+        *tn = p->size[i];
+        if (name) {
+            *name = "";
+            *nn = 0;
+        }
+        return;
+    }
+    f = p->part[i + 1];
+    n = p->size[i + 1];
+    for (k = 0; k < n && f[k] != ' '; k++) {}
+    if (name) {
+        *name = f;
+        *nn = k;
+    }
+    while (k < n && f[k] == ' ') k++;
+    *type = f + k;
+    *tn = n - k;
+}
+
+static size_t element_count(const db_cql_type_t *p)
+{
+    return p->kind == 'u' ? p->count - 1 : p->count;
+}
+
+/* A scalar type's name, NUL-terminated; 0 for a longer text. */
+static int scalar_name(const db_cql_type_t *p, char *out, size_t room)
+{
+    if (p->kind || p->bare_size >= room) return 0;
+    memcpy(out, p->bare, p->bare_size);
+    out[p->bare_size] = '\0';
+    return 1;
+}
+
+static db_status_t composite_bad(db_t *db, size_t offset, const db_cql_type_t *p, const char *what)
+{
+    char message[200];
+    sprintf(message, "a value of %.*s needs %s", (int)(p->bare_size > 80 ? 80 : p->bare_size), p->bare, what);
+    return db_fail_state(db, "22000", DB_TYPE, offset, message);
+}
+
+static int is_null_at(const char *t, size_t at, size_t end)
+{
+    return end - at == 4 && !memcmp(t + at, "null", 4);
+}
+
+/* Whether what was put on b from `from` on is null. */
+static int put_null(const db_sql_text_t *b, size_t from)
+{
+    return !b->failed && b->size - from == 4 && !memcmp(b->data + from, "null", 4);
+}
+
+/* The JSON text of a value already of its scalar type. */
+static db_status_t put_scalar(db_stmt_t *s, size_t offset, const db_value_t *v, db_sql_text_t *b)
+{
+    char *text;
+    size_t size;
+    db_status_t status;
+    status = json_text(s->db, v, offset, &text, &size);
+    if (status != DB_OK) return status;
+    db_sql_add(b, text, size);
+    db_free(s->db, text);
+    return DB_OK;
+}
+
+static db_status_t stored_canon(db_stmt_t *s, size_t offset, const char *type, size_t tn, const char *t, size_t at,
+                                size_t end, db_sql_text_t *b, int depth);
+
+/* The elements of a set, cast to their type, sorted, without duplicates. */
+static db_status_t put_set_items(db_stmt_t *s, size_t offset, const char *name, db_value_t *items, size_t count,
+                                 db_sql_text_t *b)
+{
+    size_t i, k;
+    db_status_t status;
+    int sql;
+    sql = json_sql_type(name);
+    for (i = 0; i < count; i++) {
+        status = json_cast(s, offset, sql, name, &items[i], &items[i]);
+        if (status != DB_OK) return status;
+    }
+    if (count > 1) {
+        qsort(items, count, sizeof(*items), compare_elements);
+        for (i = 1, k = 1; i < count; i++)
+            if (db_compare_values(&items[i], &items[k - 1])) items[k++] = items[i];
+        count = k;
+    }
+    db_sql_add(b, "[", 1);
+    for (i = 0; i < count; i++) {
+        if (i) db_sql_add(b, ", ", 2);
+        status = put_scalar(s, offset, &items[i], b);
+        if (status != DB_OK) return status;
+    }
+    db_sql_add(b, "]", 1);
+    return DB_OK;
+}
+
+/* A map's object: each key read as its type, each value in its one form. */
+static db_status_t canon_map(db_stmt_t *s, size_t offset, const db_cql_type_t *p, const char *t, size_t at,
+                             size_t end, db_sql_text_t *b, int depth)
+{
+    entries_t e;
+    char key_type[32];
+    size_t i;
+    db_status_t status;
+    db_cql_type_t k;
+    if (t[at] != '{') return composite_bad(s->db, offset, p, "a JSON object");
+    if (!db_cql_type_parse(p->part[0], p->size[0], &k) || !scalar_name(&k, key_type, sizeof(key_type)))
+        return composite_bad(s->db, offset, p, "scalar keys");
+    memset(&e, 0, sizeof(e));
+    e.db = s->db;
+    e.numeric = json_type_is_integer(key_type) || !strcmp(key_type, "float") || !strcmp(key_type, "double") ||
+                !strcmp(key_type, "decimal");
+    status = DB_OK;
+    i = skip_space(t, at + 1, end);
+    while (status == DB_OK && i < end && t[i] != '}') {
+        char *key, *key_out;
+        size_t key_size, key_out_size, value_end;
+        db_value_t typed;
+        db_sql_text_t value;
+        int got;
+        if (t[i] != '"') { status = composite_bad(s->db, offset, p, "a JSON object"); break; }
+        got = read_string(s->db, t, &i, end, &key, &key_size);
+        if (got <= 0) { status = got < 0 ? db_alloc_error(s->db) : composite_bad(s->db, offset, p, "a JSON object");
+            break; }
+        i = skip_space(t, i, end);
+        value_end = i < end && t[i] == ':' ? skip_value(t, skip_space(t, i + 1, end), end, 0) : 0;
+        if (!value_end) {
+            db_free(s->db, key);
+            status = composite_bad(s->db, offset, p, "a JSON object");
+            break;
+        }
+        i = skip_space(t, i + 1, end);
+        status = json_from_string(s, offset, key_type, json_sql_type(key_type), key, key_size, &typed);
+        db_free(s->db, key);
+        if (status == DB_OK) status = key_text(s->db, &typed, offset, &key_out, &key_out_size);
+        if (status != DB_OK) break;
+        memset(&value, 0, sizeof(value));
+        value.db = s->db;
+        status = stored_canon(s, offset, p->part[1], p->size[1], t, i, value_end, &value, depth + 1);
+        if (status == DB_OK && value.failed) status = db_alloc_error(s->db);
+        if (status == DB_OK) status = entries_add(&e, key_out, key_out_size, value.data, value.size, value.data);
+        else {
+            db_free(s->db, key_out);
+            db_free(s->db, value.data);
+        }
+        i = skip_space(t, value_end, end);
+        if (status == DB_OK && i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+    }
+    if (status == DB_OK) {
+        db_value_t object;
+        status = write_object(s, &e, &object);
+        if (status == DB_OK) {
+            if (object.type == DB_NULL) db_sql_put(b, "null");
+            else db_sql_add(b, object.u.basic.text.data, object.u.basic.text.size);
+        }
+    }
+    entries_free(&e);
+    return status;
+}
+
+/* The JSON value t[at..end) of the type, onto b in its one form: what a
+ * tuple or user type keeps for an element. */
+static db_status_t stored_canon(db_stmt_t *s, size_t offset, const char *type, size_t tn, const char *t, size_t at,
+                                size_t end, db_sql_text_t *b, int depth)
+{
+    db_cql_type_t p;
+    char name[32];
+    db_status_t status;
+    size_t i, k, begin, mark;
+    if (!db_cql_type_parse(type, tn, &p)) return db_fail(s->db, DB_TYPE, offset, "an unknown CQL type");
+    if (depth > 16) return composite_bad(s->db, offset, &p, "fewer levels");
+    if (is_null_at(t, at, end)) {
+        db_sql_put(b, "null");
+        return DB_OK;
+    }
+    if (!p.kind) {
+        db_value_t v;
+        if (!scalar_name(&p, name, sizeof(name))) return composite_bad(s->db, offset, &p, "a known type");
+        status = json_scalar(s, offset, name, json_sql_type(name), t, at, end, &v);
+        if (status != DB_OK) return status;
+        return put_scalar(s, offset, &v, b);
+    }
+    if (p.kind == 'm') return canon_map(s, offset, &p, t, at, end, b, depth);
+    if (t[at] != '[') return composite_bad(s->db, offset, &p, "a JSON array");
+    begin = b->size;
+    if (p.kind == 's') {
+        db_cql_type_t e;
+        db_value_t *items;
+        size_t count, room;
+        if (!db_cql_type_parse(p.part[0], p.size[0], &e) || !scalar_name(&e, name, sizeof(name)))
+            return composite_bad(s->db, offset, &p, "scalar elements");
+        items = NULL;
+        count = room = 0;
+        status = DB_OK;
+        for (i = skip_space(t, at + 1, end); status == DB_OK && i < end && t[i] != ']';) {
+            size_t value_end;
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) { status = composite_bad(s->db, offset, &p, "a JSON array"); break; }
+            if (is_null_at(t, i, value_end)) {
+                status = db_fail_state(s->db, "22004", DB_TYPE, offset, "null is not supported inside collections");
+                break;
+            }
+            if (count == room) {
+                db_value_t *grown;
+                room = room ? room * 2 : 8;
+                grown = (db_value_t *)db_alloc(s->db, room * sizeof(*grown));
+                if (!grown) { status = db_alloc_error(s->db); break; }
+                if (count) memcpy(grown, items, count * sizeof(*grown));
+                db_free(s->db, items);
+                items = grown;
+            }
+            status = json_scalar(s, offset, name, json_sql_type(name), t, i, value_end, &items[count]);
+            if (status == DB_OK) count++;
+            i = skip_space(t, value_end, end);
+            if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        if (status == DB_OK) {
+            if (count) status = put_set_items(s, offset, name, items, count, b);
+            else db_sql_put(b, "null");
+        }
+        db_free(s->db, items);
+        return status;
+    }
+    db_sql_add(b, "[", 1);
+    mark = b->size;
+    i = skip_space(t, at + 1, end);
+    for (k = 0; p.kind == 'l' || k < element_count(&p); k++) {
+        const char *et;
+        size_t etn, value_end, from;
+        if (p.kind == 'l' && (i >= end || t[i] == ']')) break;
+        if (k) db_sql_add(b, ", ", 2);
+        element_type(&p, p.kind == 'l' ? 0 : k, &et, &etn, NULL, NULL);
+        from = b->size;
+        if (i < end && t[i] != ']') {
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) return composite_bad(s->db, offset, &p, "a JSON array");
+            if (p.kind == 'l' && is_null_at(t, i, value_end))
+                return db_fail_state(s->db, "22004", DB_TYPE, offset, "null is not supported inside collections");
+            status = stored_canon(s, offset, et, etn, t, i, value_end, b, depth + 1);
+            if (status != DB_OK) return status;
+            i = skip_space(t, value_end, end);
+            if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        } else db_sql_put(b, "null");
+        if (p.kind != 'u' || !put_null(b, from)) mark = b->size;
+    }
+    if (i >= end || t[i] != ']' || skip_space(t, i + 1, end) != end)
+        return composite_bad(s->db, offset, &p, p.kind == 'u' ? "at most its fields" : p.kind == 't' ?
+                             "as many elements as its type has" : "a JSON array");
+    if (p.kind == 'l' && mark == begin + 1) {
+        /* An empty list is null. */
+        b->size = begin;
+        db_sql_put(b, "null");
+        return DB_OK;
+    }
+    if (p.kind == 'u') {
+        b->size = mark;
+        if (mark == begin + 1 && !p.frozen) {
+            b->size = begin;
+            db_sql_put(b, "null");
+            return DB_OK;
+        }
+    }
+    db_sql_add(b, "]", 1);
+    return DB_OK;
+}
+
+/* A value of SQL onto b as an element of the type is kept. */
+static db_status_t stored_of(db_stmt_t *s, size_t offset, const char *type, size_t tn, const db_value_t *v,
+                             db_sql_text_t *b, int depth)
+{
+    db_cql_type_t p;
+    char name[32];
+    db_status_t status;
+    if (!db_cql_type_parse(type, tn, &p)) return db_fail(s->db, DB_TYPE, offset, "an unknown CQL type");
+    if (v->type == DB_NULL) {
+        db_sql_put(b, "null");
+        return DB_OK;
+    }
+    if (!p.kind) {
+        db_value_t typed;
+        if (!scalar_name(&p, name, sizeof(name))) return composite_bad(s->db, offset, &p, "a known type");
+        status = json_cast(s, offset, json_sql_type(name), name, v, &typed);
+        if (status != DB_OK) return status;
+        return put_scalar(s, offset, &typed, b);
+    }
+    if ((p.kind == 'l' || p.kind == 's') && db_is_collection(v->type)) {
+        db_cql_type_t e;
+        db_value_t *items;
+        size_t count, i;
+        int composite;
+        if (!db_cql_type_parse(p.part[0], p.size[0], &e)) return composite_bad(s->db, offset, &p, "a known type");
+        composite = e.kind == 't' || e.kind == 'u';
+        if (!composite && !scalar_name(&e, name, sizeof(name)))
+            return composite_bad(s->db, offset, &p, "scalar elements");
+        status = db_collection_unpack(s->db, v, &items, &count);
+        if (status != DB_OK) return status;
+        if (!count) db_sql_put(b, "null");
+        else if (p.kind == 's' && !composite) status = put_set_items(s, offset, name, items, count, b);
+        else {
+            db_sql_add(b, "[", 1);
+            for (i = 0; status == DB_OK && i < count; i++) {
+                if (i) db_sql_add(b, ", ", 2);
+                if (items[i].type == DB_NULL)
+                    status = db_fail_state(s->db, "22004", DB_TYPE, offset, "null is not supported inside collections");
+                else if (composite && items[i].type == DB_TEXT)
+                    status = stored_canon(s, offset, p.part[0], p.size[0], items[i].u.basic.text.data,
+                                          skip_space(items[i].u.basic.text.data, 0, items[i].u.basic.text.size),
+                                          items[i].u.basic.text.size, b, depth + 1);
+                else status = stored_of(s, offset, p.part[0], p.size[0], &items[i], b, depth + 1);
+            }
+            db_sql_add(b, "]", 1);
+        }
+        db_free(s->db, items);
+        return status;
+    }
+    if (v->type != DB_TEXT) return composite_bad(s->db, offset, &p, "its JSON text");
+    {
+        size_t at, end;
+        const char *t;
+        t = v->u.basic.text.data;
+        end = v->u.basic.text.size;
+        at = skip_space(t, 0, end);
+        while (end > at && (t[end - 1] == ' ' || t[end - 1] == '\n')) end--;
+        if (at >= end) return composite_bad(s->db, offset, &p, "its JSON text");
+        return stored_canon(s, offset, type, tn, t, at, end, b, depth);
+    }
+}
+
+/* The stored JSON t[at..end) of the type as a value of SQL type sql
+ * (DB_NULL: the type's own): what an element reads as. */
+static db_status_t stored_value(db_stmt_t *s, size_t offset, const char *type, size_t tn, int sql, const char *t,
+                                size_t at, size_t end, db_value_t *out)
+{
+    db_cql_type_t p;
+    char name[96];
+    db_value_clear(out);
+    if (!db_cql_type_parse(type, tn, &p)) return db_fail(s->db, DB_TYPE, offset, "an unknown CQL type");
+    if (is_null_at(t, at, end)) return DB_OK;
+    if (!p.kind) {
+        if (!scalar_name(&p, name, 32)) return composite_bad(s->db, offset, &p, "a known type");
+        return json_scalar(s, offset, name, sql == DB_NULL ? json_sql_type(name) : sql, t, at, end, out);
+    }
+    if (p.kind == 'm' || p.kind == 't' || p.kind == 'u') return text_result(s, t + at, end - at, out);
+    {
+        db_cql_type_t e;
+        if (!db_cql_type_parse(p.part[0], p.size[0], &e)) return composite_bad(s->db, offset, &p, "a known type");
+        if (e.kind == 't' || e.kind == 'u') {
+            /* A list of JSON texts. */
+            db_value_t *items;
+            size_t count, room, i;
+            db_status_t status;
+            items = NULL;
+            count = room = 0;
+            status = DB_OK;
+            if (t[at] != '[') return composite_bad(s->db, offset, &p, "a JSON array");
+            for (i = skip_space(t, at + 1, end); status == DB_OK && i < end && t[i] != ']';) {
+                size_t value_end;
+                value_end = skip_value(t, i, end, 0);
+                if (!value_end) { status = composite_bad(s->db, offset, &p, "a JSON array"); break; }
+                if (count == room) {
+                    db_value_t *grown;
+                    room = room ? room * 2 : 8;
+                    grown = (db_value_t *)db_alloc(s->db, room * sizeof(*grown));
+                    if (!grown) { status = db_alloc_error(s->db); break; }
+                    if (count) memcpy(grown, items, count * sizeof(*grown));
+                    db_free(s->db, items);
+                    items = grown;
+                }
+                status = text_result(s, t + i, value_end - i, &items[count]);
+                if (status == DB_OK) count++;
+                i = skip_space(t, value_end, end);
+                if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+            }
+            if (status == DB_OK && count)
+                status = db_collection_build(s, offset, sql != DB_NULL ? sql :
+                                             (p.kind == 'l' ? DB_ARRAY : DB_MULTISET) + DB_TEXT, items, count, out);
+            db_free(s->db, items);
+            return status;
+        }
+        if (tn >= sizeof(name)) return composite_bad(s->db, offset, &p, "a shorter type");
+        memcpy(name, type, tn);
+        name[tn] = '\0';
+        if (sql == DB_NULL) {
+            char element[32];
+            if (!scalar_name(&e, element, sizeof(element))) return composite_bad(s->db, offset, &p, "a known type");
+            sql = (p.kind == 'l' ? DB_ARRAY : DB_MULTISET) + json_sql_type(element);
+        }
+        return json_read(s, offset, name, sql, t, at, end, out);
+    }
+}
+
+/* The values of a JSON array t[at..end) one by one: [*from, *to) the
+ * next, 0 past the last. */
+static int next_element(const char *t, size_t end, size_t *i, size_t *from, size_t *to)
+{
+    size_t value_end;
+    if (*i >= end || t[*i] == ']') return 0;
+    value_end = skip_value(t, *i, end, 0);
+    if (!value_end) return -1;
+    *from = *i;
+    *to = value_end;
+    *i = skip_space(t, value_end, end);
+    if (*i < end && t[*i] == ',') *i = skip_space(t, *i + 1, end);
+    return 1;
+}
+
+/* A stored value's JSON array: t[*at..*end), the first element at *i. */
+static int array_of(const db_value_t *v, const char **t, size_t *i, size_t *end)
+{
+    size_t n, at;
+    if (v->type != DB_TEXT) return 0;
+    *t = v->u.basic.text.data;
+    n = v->u.basic.text.size;
+    at = skip_space(*t, 0, n);
+    if (at >= n || (*t)[at] != '[') return 0;
+    *i = skip_space(*t, at + 1, n);
+    *end = n;
+    return 1;
+}
+
+static db_status_t composite_result(db_stmt_t *s, db_sql_text_t *b, db_status_t status, db_value_t *out)
+{
+    if (status == DB_OK && b->failed) status = db_alloc_error(s->db);
+    if (status == DB_OK && !(b->size == 4 && !memcmp(b->data, "null", 4)))
+        status = text_result(s, b->data ? b->data : "", b->size, out);
+    db_free(s->db, b->data);
+    return status;
+}
+
+static db_status_t composite_op(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                                db_value_t *out)
+{
+    db_sql_text_t b;
+    db_cql_type_t p;
+    const db_value_t *type;
+    db_status_t status;
+    size_t i, k;
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    type = code == CQLF_COMPOSE ? &args[0] : code == CQLF_PART ? &args[2] : &args[1];
+    if (code == CQLF_TYPED) {
+        /* cql_typed(v, type): a tuple's or user type's text is a JSON array,
+         * a map's an object; the check keeps the type for cql.c. */
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        if (args[0].type == DB_TEXT && args[1].type == DB_TEXT &&
+            db_cql_type_parse(args[1].u.basic.text.data, args[1].u.basic.text.size, &p)) {
+            const char *t;
+            size_t at, n;
+            t = args[0].u.basic.text.data;
+            n = args[0].u.basic.text.size;
+            at = skip_space(t, 0, n);
+            if (p.kind == 't' || p.kind == 'u') out->u.basic.integer = at < n && t[at] == '[';
+            else if (p.kind == 'm') out->u.basic.integer = at < n && t[at] == '{';
+        }
+        return DB_OK;
+    }
+    if (code == CQLF_UDT) {
+        /* cql_udt(v, fields): at most as many values as fields. */
+        const char *t, *f;
+        size_t end, from, to, fields, n;
+        int depth, got;
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = 1;
+        if (args[0].type == DB_NULL) return DB_OK;
+        if (!array_of(&args[0], &t, &i, &end)) {
+            out->u.basic.integer = 0;
+            return DB_OK;
+        }
+        f = args[1].type == DB_TEXT ? args[1].u.basic.text.data : "";
+        n = args[1].type == DB_TEXT ? args[1].u.basic.text.size : 0;
+        for (fields = 1, depth = 0, k = 0; k < n; k++) {
+            if (f[k] == '<') depth++;
+            else if (f[k] == '>') depth--;
+            else if (f[k] == ',' && !depth) fields++;
+        }
+        for (k = 0; (got = next_element(t, end, &i, &from, &to)) > 0; k++) {}
+        out->u.basic.integer = got == 0 && k <= fields && i < end && t[i] == ']' &&
+                               skip_space(t, i + 1, end) == end;
+        return DB_OK;
+    }
+    if (type->type != DB_TEXT || !db_cql_type_parse(type->u.basic.text.data, type->u.basic.text.size, &p))
+        return db_fail(s->db, DB_TYPE, ins->offset, "a CQL function needs a known type");
+    switch (code) {
+    case CQLF_COMPOSE:
+        if (p.kind != 't' && p.kind != 'u') return composite_bad(s->db, ins->offset, &p, "a tuple or a user type");
+        db_sql_add(&b, "[", 1);
+        status = DB_OK;
+        {
+            size_t mark, n;
+            n = ins->index - 1;
+            mark = b.size;
+            for (k = 0; status == DB_OK && k < element_count(&p); k++) {
+                const char *et;
+                size_t etn, from;
+                if (k) db_sql_add(&b, ", ", 2);
+                element_type(&p, k, &et, &etn, NULL, NULL);
+                from = b.size;
+                if (k < n) status = stored_of(s, ins->offset, et, etn, &args[k + 1], &b, 0);
+                else db_sql_put(&b, "null");
+                if (p.kind != 'u' || !put_null(&b, from)) mark = b.size;
+            }
+            if (status == DB_OK && n > element_count(&p))
+                status = composite_bad(s->db, ins->offset, &p, "fewer values");
+            b.size = mark;
+            if (p.kind == 'u' && mark == 1 && !p.frozen) b.size = 0, db_sql_put(&b, "null");
+            else db_sql_add(&b, "]", 1);
+        }
+        return composite_result(s, &b, status, out);
+    case CQLF_CANONICAL:
+        if (args[0].type == DB_NULL) return DB_OK;
+        if (db_is_collection(args[0].type)) {
+            /* A list of tuples or user types: each element in its form. */
+            db_value_t *items;
+            size_t count;
+            if (p.kind != 'l' && p.kind != 's') return composite_bad(s->db, ins->offset, &p, "a JSON text");
+            status = db_collection_unpack(s->db, &args[0], &items, &count);
+            for (i = 0; status == DB_OK && i < count; i++) {
+                if (items[i].type == DB_NULL) {
+                    status = db_fail_state(s->db, "22004", DB_TYPE, ins->offset,
+                                           "null is not supported inside collections");
+                    break;
+                }
+                b.size = 0;
+                if (items[i].type != DB_TEXT) status = composite_bad(s->db, ins->offset, &p, "JSON texts");
+                else status = stored_canon(s, ins->offset, p.part[0], p.size[0], items[i].u.basic.text.data,
+                                           skip_space(items[i].u.basic.text.data, 0, items[i].u.basic.text.size),
+                                           items[i].u.basic.text.size, &b, 0);
+                if (status == DB_OK && b.failed) status = db_alloc_error(s->db);
+                if (status == DB_OK) status = text_result(s, b.data, b.size, &items[i]);
+            }
+            if (status == DB_OK && count) status = db_collection_build(s, ins->offset, args[0].type, items, count, out);
+            db_free(s->db, items);
+            db_free(s->db, b.data);
+            return status;
+        }
+        status = stored_of(s, ins->offset, type->u.basic.text.data, type->u.basic.text.size, &args[0], &b, 0);
+        return composite_result(s, &b, status, out);
+    case CQLF_PART: {
+        /* cql_part(typed, v, type, i). */
+        const char *t, *et;
+        size_t end, from, to, etn, want;
+        int got;
+        if (args[1].type == DB_NULL || args[3].type != DB_INTEGER) return DB_OK;
+        if (!array_of(&args[1], &t, &i, &end)) return composite_bad(s->db, ins->offset, &p, "a JSON array");
+        want = (size_t)args[3].u.basic.integer;
+        if (args[3].u.basic.integer < 0 || want >= element_count(&p)) return DB_OK;
+        for (k = 0; (got = next_element(t, end, &i, &from, &to)) > 0 && k < want; k++) {}
+        if (got <= 0) return got < 0 ? composite_bad(s->db, ins->offset, &p, "a JSON array") : DB_OK;
+        element_type(&p, want, &et, &etn, NULL, NULL);
+        return stored_value(s, ins->offset, et, etn, ins->result_type, t, from, to, out);
+    }
+    default: {
+        /* cql_part_set(v, type, i, x): a non-frozen user type's field set. */
+        const char *t, *et;
+        size_t end, from, from_at, to, etn, want, mark;
+        int got;
+        if (p.kind != 'u' || args[2].type != DB_INTEGER || args[2].u.basic.integer < 0 ||
+            (size_t)args[2].u.basic.integer >= element_count(&p))
+            return composite_bad(s->db, ins->offset, &p, "a field of a user type");
+        want = (size_t)args[2].u.basic.integer;
+        t = "";
+        end = i = 0;
+        if (args[0].type != DB_NULL && !array_of(&args[0], &t, &i, &end))
+            return composite_bad(s->db, ins->offset, &p, "a JSON array");
+        db_sql_add(&b, "[", 1);
+        mark = b.size;
+        status = DB_OK;
+        for (k = 0; status == DB_OK && k < element_count(&p); k++) {
+            got = args[0].type == DB_NULL ? 0 : next_element(t, end, &i, &from_at, &to);
+            if (got < 0) { status = composite_bad(s->db, ins->offset, &p, "a JSON array"); break; }
+            if (k > want && !got) break;
+            if (k) db_sql_add(&b, ", ", 2);
+            element_type(&p, k, &et, &etn, NULL, NULL);
+            from = b.size;
+            if (k == want) status = stored_of(s, ins->offset, et, etn, &args[3], &b, 0);
+            else if (got) db_sql_add(&b, t + from_at, to - from_at);
+            else db_sql_put(&b, "null");
+            if (!put_null(&b, from)) mark = b.size;
+        }
+        b.size = mark;
+        if (mark == 1 && !p.frozen) b.size = 0, db_sql_put(&b, "null");
+        else db_sql_add(&b, "]", 1);
+        return composite_result(s, &b, status, out);
+    }
+    }
+}
+
+/* The SQL type an element of the type is read as. */
+static int element_sql(const char *type, size_t tn)
+{
+    db_cql_type_t p, e;
+    char name[32];
+    if (!db_cql_type_parse(type, tn, &p)) return DB_TEXT;
+    if (!p.kind) return scalar_name(&p, name, sizeof(name)) ? json_sql_type(name) : DB_TEXT;
+    if (p.kind != 'l' && p.kind != 's') return DB_TEXT;
+    if (!db_cql_type_parse(p.part[0], p.size[0], &e) || e.kind || !scalar_name(&e, name, sizeof(name)))
+        return (p.kind == 'l' ? DB_ARRAY : DB_MULTISET) + DB_TEXT;
+    return (p.kind == 'l' ? DB_ARRAY : DB_MULTISET) + json_sql_type(name);
+}
+
+static db_status_t composite_write(db_stmt_t *s, size_t offset, db_sql_text_t *b, const db_value_t *v,
+                                   const char *type, size_t tn, int depth);
+
+/* toJson of a value of the type t[0..tn). */
+static db_status_t write_element(db_stmt_t *s, size_t offset, db_sql_text_t *b, const db_value_t *v,
+                                 const char *type, size_t tn, int depth)
+{
+    char name[96];
+    if (db_cql_type_composite(type, tn)) return composite_write(s, offset, b, v, type, tn, depth + 1);
+    if (tn >= sizeof(name)) return db_fail(s->db, DB_TYPE, offset, "toJson of a type this long");
+    memcpy(name, type, tn);
+    name[tn] = '\0';
+    return json_write(s, offset, b, v, name);
+}
+
+/* A name as toJson writes a member's: in quotes again when it is no
+ * lower-case name. */
+static void json_member_name(db_sql_text_t *b, const char *name, size_t n)
+{
+    size_t i;
+    int plain;
+    plain = n > 0;
+    for (i = 0; i < n; i++)
+        if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_')) plain = 0;
+    if (plain) {
+        json_out_string(b, name, n);
+        return;
+    }
+    db_sql_add(b, "\"\\\"", 3);
+    for (i = 0; i < n; i++) {
+        if (name[i] == '"') db_sql_add(b, "\\\"\\\"", 4);
+        else if (name[i] == '\\') db_sql_add(b, "\\\\", 2);
+        else db_sql_add(b, name + i, 1);
+    }
+    db_sql_add(b, "\\\"\"", 3);
+}
+
+/* toJson of a tuple, a user type, or a collection holding them. */
+static db_status_t composite_write(db_stmt_t *s, size_t offset, db_sql_text_t *b, const db_value_t *v,
+                                   const char *type, size_t tn, int depth)
+{
+    db_cql_type_t p;
+    db_status_t status;
+    size_t i, k;
+    if (v->type == DB_NULL) {
+        db_sql_put(b, "null");
+        return DB_OK;
+    }
+    if (!db_cql_type_parse(type, tn, &p) || depth > 16) return db_fail(s->db, DB_TYPE, offset, "toJson of this type");
+    if (p.kind == 't' || p.kind == 'u') {
+        const char *t, *et, *name;
+        size_t end, from, to, etn, nn;
+        int got;
+        if (!array_of(v, &t, &i, &end)) return composite_bad(s->db, offset, &p, "a JSON array");
+        db_sql_add(b, p.kind == 't' ? "[" : "{", 1);
+        status = DB_OK;
+        for (k = 0; status == DB_OK && k < element_count(&p); k++) {
+            db_value_t element;
+            got = next_element(t, end, &i, &from, &to);
+            if (got < 0) return composite_bad(s->db, offset, &p, "a JSON array");
+            if (k) db_sql_add(b, ", ", 2);
+            element_type(&p, k, &et, &etn, &name, &nn);
+            if (p.kind == 'u') {
+                json_member_name(b, name, nn);
+                db_sql_add(b, ": ", 2);
+            }
+            if (!got) {
+                db_sql_put(b, "null");
+                continue;
+            }
+            status = stored_value(s, offset, et, etn, DB_NULL, t, from, to, &element);
+            if (status == DB_OK) status = write_element(s, offset, b, &element, et, etn, depth);
+        }
+        db_sql_add(b, p.kind == 't' ? "]" : "}", 1);
+        return status;
+    }
+    if (p.kind == 'm') {
+        entries_t e;
+        char key_type[32];
+        db_cql_type_t kt;
+        if (v->type != DB_TEXT) return composite_bad(s->db, offset, &p, "a JSON object");
+        if (!db_cql_type_parse(p.part[0], p.size[0], &kt) || !scalar_name(&kt, key_type, sizeof(key_type)))
+            return composite_bad(s->db, offset, &p, "scalar keys");
+        memset(&e, 0, sizeof(e));
+        e.db = s->db;
+        status = read_object(&e, &v->u.basic.text, offset);
+        db_sql_put(b, "{");
+        for (i = 0; status == DB_OK && i < e.count; i++) {
+            db_value_t typed, element;
+            db_sql_text_t key;
+            if (i) db_sql_put(b, ", ");
+            memset(&key, 0, sizeof(key));
+            key.db = s->db;
+            status = json_from_string(s, offset, key_type, json_sql_type(key_type), e.items[i].key,
+                                      e.items[i].key_size, &typed);
+            if (status == DB_OK) status = json_write(s, offset, &key, &typed, key_type);
+            if (status == DB_OK && key.failed) status = db_alloc_error(s->db);
+            if (status == DB_OK) {
+                if (key.size && key.data[0] == '"') db_sql_add(b, key.data, key.size);
+                else json_out_string(b, key.data, key.size);
+            }
+            db_free(s->db, key.data);
+            db_sql_put(b, ": ");
+            if (status == DB_OK)
+                status = stored_value(s, offset, p.part[1], p.size[1], DB_NULL, e.items[i].value, 0,
+                                      e.items[i].value_size, &element);
+            if (status == DB_OK) status = write_element(s, offset, b, &element, p.part[1], p.size[1], depth);
+        }
+        db_sql_put(b, "}");
+        entries_free(&e);
+        return status;
+    }
+    if ((p.kind == 'l' || p.kind == 's') && db_is_collection(v->type)) {
+        db_value_t *items;
+        size_t count;
+        status = db_collection_unpack(s->db, v, &items, &count);
+        if (status != DB_OK) return status;
+        db_sql_put(b, "[");
+        for (i = 0; status == DB_OK && i < count; i++) {
+            if (i) db_sql_put(b, ", ");
+            status = write_element(s, offset, b, &items[i], p.part[0], p.size[0], depth);
+        }
+        db_sql_put(b, "]");
+        db_free(s->db, items);
+        return status;
+    }
+    return composite_bad(s->db, offset, &p, "a value of its type");
+}
+
+static db_status_t composite_read(db_stmt_t *s, size_t offset, const char *type, size_t tn, int sql, const char *t,
+                                  size_t at, size_t end, db_value_t *out, int depth);
+
+/* fromJson of an element of the type t[0..tn), as its SQL value. */
+static db_status_t read_element(db_stmt_t *s, size_t offset, const char *type, size_t tn, const char *t,
+                                size_t at, size_t end, db_value_t *out, int depth)
+{
+    char name[96];
+    if (db_cql_type_composite(type, tn))
+        return composite_read(s, offset, type, tn, element_sql(type, tn), t, at, end, out, depth + 1);
+    if (tn >= sizeof(name)) return db_fail(s->db, DB_TYPE, offset, "fromJson of a type this long");
+    memcpy(name, type, tn);
+    name[tn] = '\0';
+    return json_read(s, offset, name, element_sql(type, tn), t, at, end, out);
+}
+
+/* Whether a JSON member's name names the field: in quotes exactly, else
+ * in lower case. */
+static int names_field(const char *key, size_t kn, const char *field, size_t fn)
+{
+    size_t i;
+    if (kn >= 2 && key[0] == '"' && key[kn - 1] == '"') return kn - 2 == fn && !memcmp(key + 1, field, fn);
+    if (kn != fn) return 0;
+    for (i = 0; i < kn; i++) {
+        int ch;
+        ch = (unsigned char)key[i];
+        if (ch >= 'A' && ch <= 'Z') ch += 32;
+        if (ch != (unsigned char)field[i]) return 0;
+    }
+    return 1;
+}
+
+/* fromJson of a tuple (an array), a user type (an object by its fields'
+ * names), or a collection holding them. */
+static db_status_t composite_read(db_stmt_t *s, size_t offset, const char *type, size_t tn, int sql, const char *t,
+                                  size_t at, size_t end, db_value_t *out, int depth)
+{
+    db_cql_type_t p;
+    db_status_t status;
+    db_sql_text_t b;
+    char *inner;
+    size_t i, k;
+    db_value_clear(out);
+    if (!db_cql_type_parse(type, tn, &p) || depth > 16) return db_fail(s->db, DB_TYPE, offset, "fromJson of this type");
+    if (is_null_at(t, at, end)) return DB_OK;
+    inner = NULL;
+    if (t[at] == '"') {
+        /* A value as a string of JSON: read that. */
+        size_t size;
+        int got;
+        i = at;
+        got = read_string(s->db, t, &i, end, &inner, &size);
+        if (got < 0) return db_alloc_error(s->db);
+        if (!got || i != end) return composite_bad(s->db, offset, &p, "a JSON value");
+        t = inner;
+        at = skip_space(t, 0, size);
+        end = size;
+        while (end > at && (t[end - 1] == ' ' || t[end - 1] == '\n' || t[end - 1] == '\t' || t[end - 1] == '\r'))
+            end--;
+        if (at >= end || skip_value(t, at, end, 0) != end) {
+            db_free(s->db, inner);
+            return composite_bad(s->db, offset, &p, "a JSON value");
+        }
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    status = DB_OK;
+    if (p.kind == 't') {
+        size_t from, to;
+        int got;
+        if (t[at] != '[') status = composite_bad(s->db, offset, &p, "a JSON array");
+        i = skip_space(t, at + 1, end);
+        db_sql_add(&b, "[", 1);
+        for (k = 0; status == DB_OK && k < p.count; k++) {
+            db_value_t element;
+            const char *et;
+            size_t etn;
+            if (k) db_sql_add(&b, ", ", 2);
+            got = next_element(t, end, &i, &from, &to);
+            if (got < 0) { status = composite_bad(s->db, offset, &p, "a JSON array"); break; }
+            if (!got) {
+                db_sql_put(&b, "null");
+                continue;
+            }
+            element_type(&p, k, &et, &etn, NULL, NULL);
+            status = read_element(s, offset, et, etn, t, from, to, &element, depth);
+            if (status == DB_OK) status = stored_of(s, offset, et, etn, &element, &b, 0);
+        }
+        db_sql_add(&b, "]", 1);
+        if (status == DB_OK && (i >= end || t[i] != ']'))
+            status = db_fail_state(s->db, "22000", DB_TYPE, offset, "Tuple contains extra items");
+    } else if (p.kind == 'u') {
+        /* The members by the fields' names, then the fields in order. */
+        db_value_t values[DB_CQL_PARTS];
+        size_t fields, mark;
+        fields = element_count(&p);
+        for (k = 0; k < fields; k++) db_value_clear(&values[k]);
+        if (t[at] != '{') status = composite_bad(s->db, offset, &p, "a JSON object");
+        i = skip_space(t, at + 1, end);
+        while (status == DB_OK && i < end && t[i] != '}') {
+            size_t value_end;
+            const char *et, *name;
+            size_t etn, nn;
+            char *key;
+            size_t key_size;
+            int got;
+            if (t[i] != '"') { status = composite_bad(s->db, offset, &p, "a JSON object"); break; }
+            got = read_string(s->db, t, &i, end, &key, &key_size);
+            if (got <= 0) {
+                status = got < 0 ? db_alloc_error(s->db) : composite_bad(s->db, offset, &p, "a JSON object");
+                break;
+            }
+            i = skip_space(t, i, end);
+            value_end = i < end && t[i] == ':' ? skip_value(t, skip_space(t, i + 1, end), end, 0) : 0;
+            if (!value_end) {
+                db_free(s->db, key);
+                status = composite_bad(s->db, offset, &p, "a JSON object");
+                break;
+            }
+            i = skip_space(t, i + 1, end);
+            for (k = 0; k < fields; k++) {
+                element_type(&p, k, &et, &etn, &name, &nn);
+                if (names_field(key, key_size, name, nn)) break;
+            }
+            if (k == fields) {
+                char message[200];
+                sprintf(message, "Unknown field '%.*s' in value of user defined type %.*s",
+                        (int)(key_size > 60 ? 60 : key_size), key, (int)(p.size[0] > 60 ? 60 : p.size[0]),
+                        p.part[0]);
+                db_free(s->db, key);
+                status = db_fail_state(s->db, "22000", DB_TYPE, offset, message);
+                break;
+            }
+            db_free(s->db, key);
+            element_type(&p, k, &et, &etn, NULL, NULL);
+            status = read_element(s, offset, et, etn, t, i, value_end, &values[k], depth);
+            i = skip_space(t, value_end, end);
+            if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        db_sql_add(&b, "[", 1);
+        mark = b.size;
+        for (k = 0; status == DB_OK && k < fields; k++) {
+            const char *et;
+            size_t etn, from;
+            if (k) db_sql_add(&b, ", ", 2);
+            element_type(&p, k, &et, &etn, NULL, NULL);
+            from = b.size;
+            status = stored_of(s, offset, et, etn, &values[k], &b, 0);
+            if (!put_null(&b, from)) mark = b.size;
+        }
+        b.size = mark;
+        if (mark == 1 && !p.frozen) b.size = 0, db_sql_put(&b, "null");
+        else db_sql_add(&b, "]", 1);
+    } else if (p.kind == 'l' || p.kind == 's') {
+        db_value_t *items;
+        size_t count, room, from, to;
+        int got;
+        items = NULL;
+        count = room = 0;
+        if (t[at] != '[') status = composite_bad(s->db, offset, &p, "a JSON array");
+        i = skip_space(t, at + 1, end);
+        while (status == DB_OK && (got = next_element(t, end, &i, &from, &to)) != 0) {
+            if (got < 0) { status = composite_bad(s->db, offset, &p, "a JSON array"); break; }
+            if (is_null_at(t, from, to)) {
+                status = db_fail_state(s->db, "22004", DB_TYPE, offset, "null is not supported inside collections");
+                break;
+            }
+            if (count == room) {
+                db_value_t *grown;
+                room = room ? room * 2 : 8;
+                grown = (db_value_t *)db_alloc(s->db, room * sizeof(*grown));
+                if (!grown) { status = db_alloc_error(s->db); break; }
+                if (count) memcpy(grown, items, count * sizeof(*grown));
+                db_free(s->db, items);
+                items = grown;
+            }
+            status = read_element(s, offset, p.part[0], p.size[0], t, from, to, &items[count], depth);
+            if (status == DB_OK) count++;
+        }
+        if (status == DB_OK && count) status = db_collection_build(s, offset, sql, items, count, out);
+        db_free(s->db, items);
+        db_free(s->db, inner);
+        return status;
+    } else if (p.kind == 'm') {
+        /* An object whose values are tuples or user types. */
+        status = DB_OK;
+        db_sql_add(&b, "{", 1);
+        if (t[at] != '{') status = composite_bad(s->db, offset, &p, "a JSON object");
+        i = skip_space(t, at + 1, end);
+        k = 0;
+        while (status == DB_OK && i < end && t[i] != '}') {
+            size_t key_at, value_end;
+            db_value_t element;
+            key_at = i;
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end || t[i] != '"') { status = composite_bad(s->db, offset, &p, "a JSON object"); break; }
+            i = skip_space(t, value_end, end);
+            if (i >= end || t[i] != ':') { status = composite_bad(s->db, offset, &p, "a JSON object"); break; }
+            i = skip_space(t, i + 1, end);
+            value_end = skip_value(t, i, end, 0);
+            if (!value_end) { status = composite_bad(s->db, offset, &p, "a JSON object"); break; }
+            if (is_null_at(t, i, value_end)) {
+                status = db_fail_state(s->db, "22004", DB_TYPE, offset, "Invalid null value in map");
+                break;
+            }
+            status = read_element(s, offset, p.part[1], p.size[1], t, i, value_end, &element, depth);
+            if (status != DB_OK) break;
+            if (k++) db_sql_add(&b, ", ", 2);
+            db_sql_add(&b, t + key_at, skip_value(t, key_at, end, 0) - key_at);
+            db_sql_add(&b, ": ", 2);
+            status = stored_of(s, offset, p.part[1], p.size[1], &element, &b, 0);
+            i = skip_space(t, value_end, end);
+            if (i < end && t[i] == ',') i = skip_space(t, i + 1, end);
+        }
+        db_sql_add(&b, "}", 1);
+        if (status == DB_OK && b.failed) status = db_alloc_error(s->db);
+        if (status == DB_OK) {
+            /* The keys in their type's form and order: canonical again. */
+            db_sql_text_t again;
+            memset(&again, 0, sizeof(again));
+            again.db = s->db;
+            status = canon_map(s, offset, &p, b.data, 0, b.size, &again, 0);
+            db_free(s->db, b.data);
+            b = again;
+        }
+    } else status = composite_bad(s->db, offset, &p, "a tuple or a user type");
+    db_free(s->db, inner);
+    return composite_result(s, &b, status, out);
 }
 
 /* ---- write times and TTLs ------------------------------------------------- */
@@ -2521,6 +3604,8 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
     case CQLF_JSON_COLUMNS:
         return json_op(s, ins, args, out);
     case CQLF_JSON_IDS: return json_ids(s, ins, args, out);
+    case CQLF_COMPOSE: case CQLF_CANONICAL: case CQLF_PART: case CQLF_PART_SET: case CQLF_UDT: case CQLF_TYPED:
+        return composite_op(s, ins, code, args, out);
     case CQLF_STAMP: case CQLF_EXPIRE: case CQLF_DEAD: case CQLF_WRITE_TIME: case CQLF_MERGE: case CQLF_MERGE_TTL:
     case CQLF_NEWER: case CQLF_LIVE: case CQLF_CELL: case CQLF_ALIVE: case CQLF_WRITETIME: case CQLF_TTL:
     case CQLF_BEFORE: case CQLF_EXPIRED: case CQLF_PRUNE: case CQLF_PRUNE_TTL:

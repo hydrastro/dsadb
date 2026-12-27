@@ -929,6 +929,24 @@ const char *db_parameter_name(const db_stmt_t *stmt, size_t index);
 #define DB_CQL_MARKER_NAMES 2
 #define DB_CQL_TABLE 3
 const char *db_cql_info(const db_stmt_t *stmt, int what);
+/* A CQL type as those lines spell it: a scalar's name; list<T>, set<T>, map<K, V>,
+ * frozen<T>; tuple<T, ...>; a user type as udt<keyspace.name, field T,
+ * ...>. Its parts point into the text; a user type's first part is its
+ * name, the others its fields, each a name, a space and a type. 0 when
+ * the text is no such type. */
+#define DB_CQL_PARTS 66
+typedef struct db_cql_type {
+    int kind;                      /* 0 a scalar, 'l', 's', 'm', 't' a tuple, 'u' a user type. */
+    int frozen;
+    const char *bare;              /* The type without frozen<>. */
+    size_t bare_size, count;
+    const char *part[DB_CQL_PARTS];
+    size_t size[DB_CQL_PARTS];
+} db_cql_type_t;
+int db_cql_type_parse(const char *type, size_t n, db_cql_type_t *out);
+/* Whether values of the type are kept as JSON text for a tuple or a user
+ * type, or are collections holding such texts. */
+int db_cql_type_composite(const char *type, size_t n);
 /* The client's timestamp for the CQL writes that run next, in
  * microseconds since 1970 as two 32-bit halves (CQL's protocol sends it);
  * set 0 to write at the clock's time again. */

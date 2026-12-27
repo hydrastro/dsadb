@@ -255,6 +255,131 @@ static void map_value(row_writer_t *w, const char *const *pairs, size_t count)
     db_free(w->out->db, json.data);
 }
 
+/* ---- user types: domains whose check keeps their fields (cql.c) -------- */
+
+static int by_keyspace(const void *a, const void *b);
+
+#define UDT_CHECK "cql_udt(VALUE, '"
+#define UDT_DOMAIN "cql udt "
+
+/* A user type's fields text ("street text, zip int"), its quotes undone,
+ * into a new buffer; NULL for any other entry. */
+static char *udt_text(db_t *db, const db_table_t *t)
+{
+    const char *at, *k;
+    char *out;
+    size_t n;
+    if (!t->name || !db_is_domain(t) || !t->view_text) return NULL;
+    at = strstr(t->view_text, UDT_CHECK);
+    if (!at) return NULL;
+    at += strlen(UDT_CHECK);
+    out = (char *)db_alloc(db, strlen(at) + 1);
+    if (!out) return NULL;
+    for (n = 0, k = at; *k; k++) {
+        if (*k == '\'') {
+            if (k[1] != '\'') break;
+            k++;
+        }
+        out[n++] = *k;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+/* Field i of a fields text: its name, as written (quoted when it is no
+ * lower-case name), and its type, into name[64] and type[DB_CQL_TYPE_SIZE]; 0 past the
+ * last. */
+static int udt_split(const char *fields, size_t i, char *name, char *type)
+{
+    const char *at, *end, *space;
+    size_t k;
+    int depth;
+    at = fields;
+    for (k = 0; k <= i; k++) {
+        while (*at == ' ') at++;
+        if (!*at) return 0;
+        for (end = at, depth = 0; *end && !(*end == ',' && !depth); end++) {
+            if (*end == '<') depth++;
+            else if (*end == '>') depth--;
+            else if (*end == '"')
+                for (end++; *end && !(*end == '"' && end[1] != '"'); end++)
+                    if (*end == '"') end++;
+            if (!*end) break;
+        }
+        if (k < i) {
+            if (!*end) return 0;
+            at = end + 1;
+        }
+    }
+    if (*at == '"') {
+        for (space = at + 1; space < end && !(*space == '"' && space[1] != '"'); space++)
+            if (*space == '"') space++;
+        if (space < end) space++;
+    } else
+        for (space = at; space < end && *space != ' '; space++) {}
+    if (space - at >= 64) return 0;
+    memcpy(name, at, (size_t)(space - at));
+    name[space - at] = '\0';
+    while (space < end && *space == ' ') space++;
+    while (end > space && end[-1] == ' ') end--;
+    if (end - space >= DB_CQL_TYPE_SIZE || end == space) return 0;
+    memcpy(type, space, (size_t)(end - space));
+    type[end - space] = '\0';
+    return 1;
+}
+
+/* A field's name without its quotes. */
+static void udt_bare(const char *name, char *out)
+{
+    size_t i, k;
+    if (name[0] != '"') {
+        strcpy(out, name);
+        return;
+    }
+    for (i = 1, k = 0; name[i] && name[i + 1]; i++) {
+        out[k++] = name[i];
+        if (name[i] == '"') i++;
+    }
+    out[k] = '\0';
+}
+
+/* The catalog's user types by keyspace, then name. */
+static db_table_t **sorted_types(db_t *db, size_t *count)
+{
+    db_table_t **list;
+    size_t cursor, n, room;
+    const void *key;
+    void *entry;
+    n = 0;
+    room = 8;
+    *count = 0;
+    list = (db_table_t **)db_alloc(db, room * sizeof(*list));
+    if (!list) return NULL;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        db_table_t *t;
+        t = *(db_table_t **)entry;
+        if (!t->name || !db_is_domain(t) || !t->view_text || !strstr(t->view_text, UDT_CHECK) ||
+            strncmp(db_bare_name(t->name), UDT_DOMAIN, strlen(UDT_DOMAIN))) continue;
+        if (n == room) {
+            db_table_t **grown;
+            grown = (db_table_t **)db_alloc(db, room * 2 * sizeof(*list));
+            if (!grown) {
+                db_free(db, list);
+                return NULL;
+            }
+            memcpy(grown, list, n * sizeof(*list));
+            db_free(db, list);
+            list = grown;
+            room *= 2;
+        }
+        list[n++] = t;
+    }
+    if (n) qsort(list, n, sizeof(*list), by_keyspace);
+    *count = n;
+    return list;
+}
+
 /* A UUID made from two numbers, stable for the same ones. */
 static void make_uuid(unsigned long a, unsigned long b, char *out)
 {
@@ -355,12 +480,68 @@ static void split_key(const char *key, char *keyspace, char *name)
     name[63] = '\0';
 }
 
+/* A user type's keyspace and name, from its domain's catalog key. */
+static void type_key(const char *key, char *keyspace, char *name)
+{
+    split_key(key, keyspace, name);
+    if (!strncmp(name, UDT_DOMAIN, strlen(UDT_DOMAIN))) memmove(name, name + strlen(UDT_DOMAIN),
+                                                                strlen(name) - strlen(UDT_DOMAIN) + 1);
+}
+
 static int by_text(const void *a, const void *b)
 {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
 /* The schemas, and public, by name. */
+/* system_schema.types: each user type's fields' names and types. */
+static void type_rows(db_t *db, row_writer_t *w)
+{
+    db_table_t **list;
+    size_t count, i, k;
+    list = sorted_types(db, &count);
+    for (i = 0; i < count; i++) {
+        char keyspace[64], name[64], field[64], bare[64], type[DB_CQL_TYPE_SIZE];
+        char *fields;
+        db_sql_text_t names, types;
+        fields = udt_text(db, list[i]);
+        if (!fields) {
+            w->out->failed = 1;
+            continue;
+        }
+        type_key(list[i]->name, keyspace, name);
+        memset(&names, 0, sizeof(names));
+        memset(&types, 0, sizeof(types));
+        names.db = types.db = db;
+        db_sql_put(&names, "ARRAY[");
+        db_sql_put(&types, "ARRAY[");
+        for (k = 0; udt_split(fields, k, field, type); k++) {
+            if (k) {
+                db_sql_put(&names, ", ");
+                db_sql_put(&types, ", ");
+            }
+            udt_bare(field, bare);
+            db_sql_text_literal(&names, bare, strlen(bare));
+            db_sql_text_literal(&types, type, strlen(type));
+        }
+        db_sql_put(&names, "]");
+        db_sql_put(&types, "]");
+        if (names.failed || types.failed) w->out->failed = 1;
+        else {
+            row_begin(w);
+            text_value(w, keyspace);
+            text_value(w, name);
+            value(w, names.data);
+            value(w, types.data);
+            row_end(w);
+        }
+        db_free(db, names.data);
+        db_free(db, types.data);
+        db_free(db, fields);
+    }
+    db_free(db, list);
+}
+
 static void keyspace_rows(db_t *db, row_writer_t *w)
 {
     static const char *const replication[] = {
@@ -450,7 +631,7 @@ static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const ch
     db_key_layout(db, t, &layout);
     for (i = 0; i < ds_vec_size(&t->columns); i++) {
         const db_column_t *column;
-        char type[96], position[24], bytes[140];
+        char type[DB_CQL_TYPE_SIZE], position[24], bytes[140];
         int place;
         size_t n;
         column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
@@ -458,7 +639,7 @@ static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const ch
         place = -1;
         for (k = 0; k < layout.count; k++)
             if (layout.columns[k] == i) place = (int)k;
-        db_cql_column_type(column, type);
+        db_cql_column_type(db, keyspace, column, type);
         row_begin(w);
         text_value(w, keyspace);
         text_value(w, name);
@@ -551,6 +732,7 @@ db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t
     db_sql_put(out, "(VALUES ");
     if (t->which == T_LOCAL) local_row(db, &w);
     else if (t->which == T_KEYSPACES) keyspace_rows(db, &w);
+    else if (t->which == T_TYPES) type_rows(db, &w);
     else if (t->which == T_TABLES || t->which == T_COLUMNS || t->which == T_INDEXES) {
         db_table_t **list;
         size_t count;
@@ -660,11 +842,11 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
         k++;
     }
     for (i = 0; i < k; i++) {
-        char type[96];
+        char type[DB_CQL_TYPE_SIZE];
         size_t j;
         for (j = 0; j < n; j++)
             if (((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j))->name == order[i]) break;
-        db_cql_column_type((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j), type);
+        db_cql_column_type(db, keyspace, (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j), type);
         db_sql_put(b, "    ");
         put_name(b, order[i]);
         db_sql_put(b, " ");
@@ -700,6 +882,99 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
     }
     db_sql_put(b, ";");
     db_free(db, order);
+}
+
+/* CREATE TYPE as Cassandra's DESCRIBE writes it. */
+static void type_statement(db_sql_text_t *b, const char *keyspace, const char *name, const char *fields)
+{
+    char field[64], type[DB_CQL_TYPE_SIZE];
+    size_t k;
+    db_sql_put(b, "CREATE TYPE ");
+    put_name(b, keyspace);
+    db_sql_put(b, ".");
+    put_name(b, name);
+    db_sql_put(b, " (\n");
+    for (k = 0; udt_split(fields, k, field, type); k++) {
+        if (k) db_sql_put(b, ",\n");
+        db_sql_put(b, "    ");
+        db_sql_put(b, field);
+        db_sql_put(b, " ");
+        db_sql_put(b, type);
+    }
+    db_sql_put(b, "\n);");
+}
+
+/* Whether a fields text names the user type name. */
+static int names_type(const char *fields, const char *name)
+{
+    const char *at;
+    size_t n;
+    n = strlen(name);
+    for (at = strstr(fields, name); at; at = strstr(at + 1, name))
+        if ((at == fields || at[-1] == '<' || at[-1] == ' ' || at[-1] == ',') &&
+            (!at[n] || at[n] == '>' || at[n] == ',' || at[n] == ' '))
+            return 1;
+    return 0;
+}
+
+static void text_row(row_writer_t *w, const char *a, const char *b, const char *c, const char *d);
+
+/* The keyspace's user types' statements onto w, each after those its
+ * fields use; only the one named when only is given. */
+static void type_rows_of(db_t *db, row_writer_t *w, const char *keyspace, const char *only)
+{
+    db_table_t **list;
+    char **fields;
+    unsigned char *done;
+    size_t count, i, k, left;
+    int moved;
+    list = sorted_types(db, &count);
+    fields = (char **)db_alloc(db, (count + 1) * sizeof(char *));
+    done = (unsigned char *)db_alloc(db, count + 1);
+    if (!fields || !done) {
+        w->out->failed = 1;
+        db_free(db, list);
+        db_free(db, fields);
+        db_free(db, done);
+        return;
+    }
+    left = 0;
+    for (i = 0; i < count; i++) {
+        char ks[64], name[64];
+        type_key(list[i]->name, ks, name);
+        done[i] = (unsigned char)(strcmp(ks, keyspace) || (only && strcmp(name, only)));
+        fields[i] = done[i] ? NULL : udt_text(db, list[i]);
+        if (!done[i]) left++;
+    }
+    for (moved = 1; left && moved;) {
+        moved = 0;
+        for (i = 0; i < count; i++) {
+            char ks[64], name[64];
+            db_sql_text_t text;
+            if (done[i]) continue;
+            for (k = 0; k < count; k++) {
+                char other[64];
+                if (k == i || done[k] || !fields[i]) continue;
+                type_key(list[k]->name, ks, other);
+                if (names_type(fields[i], other)) break;
+            }
+            if (k < count && left > 1) continue;
+            type_key(list[i]->name, ks, name);
+            memset(&text, 0, sizeof(text));
+            text.db = db;
+            type_statement(&text, ks, name, fields[i] ? fields[i] : "");
+            text_row(w, ks, "type", name, text.data ? text.data : "");
+            if (text.failed) w->out->failed = 1;
+            db_free(db, text.data);
+            done[i] = 1;
+            left--;
+            moved = 1;
+        }
+    }
+    for (i = 0; i < count; i++) db_free(db, fields[i]);
+    db_free(db, fields);
+    db_free(db, done);
+    db_free(db, list);
 }
 
 static void index_statement(db_sql_text_t *b, const char *keyspace, const char *table, const char *index,
@@ -787,7 +1062,7 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
     w.rows = 0;
     w.column = 0;
     *shape = kind == DB_CQL_DESCRIBE_CLUSTER ? &describe_cluster :
-             kind == DB_CQL_DESCRIBE_KEYSPACES || kind == DB_CQL_DESCRIBE_TABLES ||
+             kind == DB_CQL_DESCRIBE_KEYSPACES || kind == DB_CQL_DESCRIBE_TABLES || kind == DB_CQL_DESCRIBE_TYPES ||
              kind == DB_CQL_DESCRIBE_NOTHING ? &describe_names : &describe_statements;
     w.t = *shape;
     count = schema_count = 0;
@@ -829,6 +1104,7 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
                 if (text.failed) out->failed = 1;
                 db_free(db, text.data);
             }
+            type_rows_of(db, &w, ks, NULL);
             for (i = 0; i < count; i++) {
                 char tks[64], tname[64];
                 split_key(list[i]->name, tks, tname);
@@ -841,6 +1117,26 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
             db_free(db, schemas);
             return db_fail_state(db, "42000", DB_SYNTAX, 0, message);
         }
+    } else if (kind == DB_CQL_DESCRIBE_TYPES) {
+        db_table_t **types;
+        size_t type_count;
+        found = 1;
+        types = sorted_types(db, &type_count);
+        for (i = 0; i < type_count; i++) {
+            char tks[64], tname[64];
+            type_key(types[i]->name, tks, tname);
+            if (!keyspace || !strcmp(tks, keyspace)) text_row(&w, tks, "type", tname, NULL);
+        }
+        db_free(db, types);
+    } else if (kind == DB_CQL_DESCRIBE_TYPE) {
+        type_rows_of(db, &w, keyspace, name);
+        if (!w.rows) {
+            sprintf(message, "Type '%.60s.%.60s' not found", keyspace, name);
+            db_free(db, list);
+            db_free(db, schemas);
+            return db_fail_state(db, "42000", DB_SYNTAX, 0, message);
+        }
+        found = 1;
     } else if (kind == DB_CQL_DESCRIBE_TABLES) {
         found = 1;
         for (i = 0; i < count; i++) {

@@ -94,12 +94,17 @@ These match Cassandra:
   describe the database as a one-node Cassandra cluster would: one token
   owns the ring, every keyspace replicates as `SimpleStrategy` with one
   replica, and the schema version changes with the schema. Their rows come
-  from the catalog. `system_schema`'s `views`, `types`, `functions`,
-  `aggregates` and `triggers` are empty, as is `system_virtual_schema`.
-- **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `CLUSTER`, `SCHEMA`,
-  `KEYSPACE ks`, `TABLE t`, `INDEX i` and `DESCRIBE name` answer as
-  Cassandra 4's server does: names, or the statements that make the
-  objects again, which cqlsh prints.
+  from the catalog, `system_schema.types` included. `system_schema`'s
+  `views`, `functions`, `aggregates` and `triggers` are empty, as is
+  `system_virtual_schema`.
+- **Tuples and user types.** `tuple<...>` and `CREATE TYPE`, frozen or
+  not, in columns, in lists and as map values;
+  [tuples and user types](#tuples-and-user-types) has the details.
+- **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `CLUSTER`,
+  `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i` and
+  `DESCRIBE name` answer as Cassandra 4's server does: names, or the
+  statements that make the objects again (a keyspace's types before
+  its tables), which cqlsh prints.
 
 These differ from Cassandra, because a dsadb row keeps one write time
 per cell, not a set of timestamped cells
@@ -114,11 +119,12 @@ per cell, not a set of timestamped cells
 - Writes go through dsadb's transactions, so they are isolated.
   `SERIAL` and `LOCAL_SERIAL` consistency levels do not apply here.
 
-Not supported, with an error that says so: static columns, tuples,
-user types, durations, vectors, `frozen` collections nested in
-collections, indexes on collections, materialized views, user-defined
-functions and aggregates, roles, `SELECT JSON` of the system tables,
-`MAXWRITETIME`, and a bind marker for a `BATCH`'s own timestamp.
+Not supported, with an error that says so: static columns, durations,
+vectors, `frozen` collections nested in collections, sets of tuples or
+user types, tuples and user types in a primary key or as a map's key,
+indexes on collections, materialized views, user-defined functions and
+aggregates, roles, `SELECT JSON` of the system tables, `MAXWRITETIME`,
+and a bind marker for a `BATCH`'s own timestamp.
 Bind markers in a `BEGIN BATCH` text are the
 batch's parameters, in order, as in a protocol `BATCH`. A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
@@ -169,6 +175,46 @@ CREATE TABLE cache (k text PRIMARY KEY, v blob) WITH default_time_to_live = 600;
   as it is. A deletion leaves no tombstone once its row is gone, so a
   later write with an older time is not shadowed; `VACUUM` forgets the
   times of deleted and expired cells the same way.
+
+### Tuples and user types
+
+```sql
+CREATE TYPE address (street text, city text, zip int, phones set<text>);
+CREATE TABLE people (id int PRIMARY KEY, home frozen<address>, work address,
+                     at tuple<double, double>, past list<frozen<address>>,
+                     visits map<text, frozen<tuple<date, int>>>);
+INSERT INTO people (id, home, at) VALUES (1, {street: 'Main', city: 'Rome'}, (41.9, 12.5));
+UPDATE people SET work.city = 'Milan', past = past + [{city: 'Turin'}] WHERE id = 1;
+SELECT home.city, work, at FROM people WHERE id = 1;
+DELETE work.city FROM people WHERE id = 1;
+ALTER TYPE address ADD country text;
+ALTER TYPE address RENAME zip TO postcode;
+```
+
+A tuple takes a literal `(v, ...)` and is always frozen, as in
+Cassandra. A user type takes `{field: v, ...}`; the fields it leaves out
+are null. `col.field` reads a field, as a column named `col.field`, and
+a non-frozen user type's fields are written and deleted one at a time.
+Both bind from the protocol in their binary forms, and Cassandra's
+drivers read them back as their own tuples and user types (the Python
+driver's classes registered with `register_user_type` too). `toJson`,
+`fromJson`, `SELECT JSON` and `INSERT JSON` write and read a user type as
+an object by its fields' names, a tuple as an array. A field added with
+`ALTER TYPE ... ADD` is null in the values written before it, and a
+field renamed keeps its values. `DROP TYPE` is refused while a table or
+another type uses the type.
+
+Where they are kept: a user type is a domain of the keyspace, named
+`cql udt name`, over `TEXT`, whose check holds its fields
+(`cql_udt(VALUE, 'street text, city text, ...')`), so dumps and
+snapshots keep it as they keep any domain. A value is the JSON array of
+its fields in their order (a user type's trailing nulls left out), each
+as a map's values are kept; one value has one text, so equality, `IF`
+conditions and filters compare them as Cassandra does. A tuple's column,
+a frozen user type's and a collection of them is of a domain whose check
+holds the CQL type (`cql_typed(VALUE, 'frozen<address>')`). As with
+collections, a non-frozen user type is one cell for write times and
+TTLs, and its field updates are written as the whole value.
 
 ### JSON
 
@@ -242,6 +288,9 @@ after the CQL type:
 | `ascii`, `tinyint`, `uuid`, `timeuuid` | domains whose checks are Cassandra's: ASCII only, -128 to 127, 36 characters, version 1 |
 | `list<t>`, `set<t>` | domains over `t ARRAY` and `t MULTISET` |
 | `map<k, v>` | a domain over `TEXT` holding a JSON object |
+| `tuple<...>`, `frozen<t>` of a user type | domains over `TEXT` holding a JSON array |
+| a user type `t` | the domain `cql udt t` over `TEXT`, holding a JSON array of its fields |
+| `list<frozen<t>>`, `map<k, frozen<t>>` of tuples and user types | domains over `TEXT ARRAY` and `TEXT` |
 
 A table made in SQL is read by CQL too. Its partition key is its first
 key column unless it has a key layout, and its columns' types are
@@ -260,7 +309,14 @@ SELECT cql_map_put('{"a":1}', 'b', 2, FALSE);            -- {"a":1,"b":2}
 SELECT cql_to_json(ARRAY[1, 2], 'list<int>');             -- [1, 2]
 SELECT cql_from_json(CAST(NULL AS INTEGER ARRAY), '["3", 1]', 'list<int>');
 SELECT cql_json_field(CAST(NULL AS DATE), '{"Day": "2026-12-19"}', 'day', 'date', 0);
+SELECT cql_compose('tuple<int, text>', 1, 'a');          -- [1, "a"]
+SELECT cql_part(CAST(NULL AS TEXT), '[1, "a"]', 'tuple<int, text>', 1);   -- a
 ```
+
+The functions that read and write tuples and user types take the type
+spelled out, a user type as `udt<keyspace.name, field type, ...>`:
+`cql_compose`, `cql_canonical` (a value in its one form), `cql_part`, and
+`cql_part_set` (a field set).
 
 `cql_token` gives Cassandra's tokens: for the int keys 1 to 5 they are
 -4069959284402364209, -3248873570005575792, 9010454139840013625,
@@ -362,6 +418,10 @@ metadata, token map and schema agreement come from the system tables.
 
 - `OPTIONS`, `STARTUP` and the version a driver tries first;
 - every type above, sent and read back with random values;
+- tuples and user types: their type options (a user type's keyspace,
+  name and fields), random values nested in each other and in lists
+  and maps, field reads, a value with fewer fields, and the schema
+  changes `CREATE`, `ALTER` and `DROP TYPE` announce;
 - marker names, `dict` binding and values sent with names;
 - paging, including paging states taken to another connection and
   paging states of other values;
@@ -382,8 +442,10 @@ metadata, token map and schema agreement come from the system tables.
 With `cassandra-driver` installed (3.30 is the version checked), it also
 checks DataStax's Python driver with its default settings: protocol
 negotiation, schema metadata and its refresh after DDL, prepared
-statements bound by name for every type, paging and a page resumed from
-its paging state, batches, conditional writes and their `[applied]`,
+statements bound by name for every type, tuples and user types (its own
+classes, a registered one, and its user type metadata), paging and a
+page resumed from its paging state, batches, conditional writes and
+their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
 each compression the driver has, its codec counted to see frames go
 both ways compressed, with and without a password.
@@ -411,4 +473,9 @@ installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
 - timeuuid order and ranges;
 - the domains' checks;
 - collections bound from Python;
-- a live directory reopened with its key layouts and types.
+- tuples and user types against a model over a random run of literal
+  and bound writes, field updates and deletions, list appends and map
+  elements, read back whole, by field and by `toJson`; `ALTER TYPE`,
+  `DESCRIBE`, filters, `IF`, a TTL, and their refusals;
+- a live directory reopened with its key layouts and types, user
+  types and tuples among them.

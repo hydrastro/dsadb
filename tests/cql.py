@@ -659,6 +659,331 @@ def run_types(db):
                   (decimal.Decimal("-98765432109876543.000000000000000001"), None)], ("decimals", got))
 
 
+# ---- tuples and user types ----------------------------------------------------
+
+# A model of the values as dsadb keeps them (JSON: a user type's fields in
+# order, its trailing nulls left out; a tuple's elements, all of them; an
+# empty collection null), and of what toJson() writes.
+ADDR = [("street", "text"), ("zip", "int"), ("tags", "set")]
+PERSON = [("name", "text"), ("home", "addr"), ("scores", "list")]
+
+
+def trimmed(values):
+    values = list(values)
+    while values and values[-1] is None:
+        values.pop()
+    return values
+
+
+def random_text_value(rng):
+    return "".join(rng.choice("ab'\"\\é€😀 ,{}[]") for _ in range(rng.randint(0, 6)))
+
+
+def random_addr(rng, frozen=True):
+    """A user type value: its fields (some missing), and how the model keeps it."""
+    fields = {}
+    if rng.random() < 0.8:
+        fields["street"] = random_text_value(rng)
+    if rng.random() < 0.6:
+        fields["zip"] = rng.randint(-2 ** 31, 2 ** 31 - 1)
+    if rng.random() < 0.5:
+        fields["tags"] = set(random_text_value(rng) for _ in range(rng.randint(0, 3)))
+    return fields
+
+
+def addr_kept(fields, frozen=True):
+    tags = fields.get("tags")
+    kept = trimmed([fields.get("street"), fields.get("zip"), sorted(tags) if tags else None])
+    return kept if kept or frozen else None
+
+
+def random_person(rng):
+    fields = {}
+    if rng.random() < 0.8:
+        fields["name"] = random_text_value(rng)
+    if rng.random() < 0.6:
+        fields["home"] = random_addr(rng)
+    if rng.random() < 0.5:
+        fields["scores"] = [rng.randint(-99, 99) for _ in range(rng.randint(0, 3))]
+    return fields
+
+
+def person_kept(fields):
+    home = fields.get("home")
+    return trimmed([fields.get("name"), addr_kept(home) if home is not None else None, fields.get("scores") or None])
+
+
+def random_tuple(rng):
+    m = {random_text_value(rng): rng.randint(-9, 9) for _ in range(rng.randint(0, 2))}
+    return (rng.randint(-2 ** 31, 2 ** 31 - 1), random_text_value(rng) if rng.random() < 0.8 else None, m)
+
+
+def tuple_kept(t):
+    return [t[0], t[1], dict(sorted(t[2].items())) if t[2] else None]
+
+
+def cql_string(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def addr_literal(fields):
+    parts = []
+    for name, _ in ADDR:
+        if name in fields:
+            v = fields[name]
+            if name == "tags":
+                parts.append("tags: {%s}" % ", ".join(cql_string(x) for x in sorted(v)))
+            elif name == "street":
+                parts.append("street: " + cql_string(v))
+            else:
+                parts.append("zip: %d" % v)
+    return "{%s}" % ", ".join(parts)
+
+
+def person_literal(fields):
+    parts = []
+    if "name" in fields:
+        parts.append("name: " + cql_string(fields["name"]))
+    if "home" in fields:
+        parts.append("home: " + addr_literal(fields["home"]))
+    if "scores" in fields:
+        parts.append("scores: [%s]" % ", ".join(str(x) for x in fields["scores"]))
+    return "{%s}" % ", ".join(parts)
+
+
+def tuple_literal(t):
+    m = "{%s}" % ", ".join("%s: %d" % (cql_string(k), v) for k, v in t[2].items())
+    return "(%d, %s, %s)" % (t[0], cql_string(t[1]) if t[1] is not None else "null", m)
+
+
+def addr_json(kept):
+    if kept is None:
+        return None
+    kept = list(kept) + [None] * (3 - len(kept))
+    return {"street": kept[0], "zip": kept[1], "tags": kept[2]}
+
+
+def person_json(kept):
+    if kept is None:
+        return None
+    kept = list(kept) + [None] * (3 - len(kept))
+    return {"name": kept[0], "home": addr_json(kept[1]), "scores": kept[2]}
+
+
+def run_composites(db, rng, steps):
+    db.execute("CREATE TYPE addr (street text, zip int, tags set<text>)")
+    db.execute("CREATE TYPE IF NOT EXISTS addr (other int)")
+    raises(lambda: db.execute("CREATE TYPE addr (other int)"), "already exists")
+    db.execute("CREATE TYPE person (name text, home frozen<addr>, scores frozen<list<int>>)")
+    db.execute("CREATE TABLE ct (k int PRIMARY KEY, a frozen<addr>, b addr, p frozen<person>, "
+               "tu tuple<int, text, frozen<map<text, int>>>, la list<frozen<addr>>, "
+               "mt map<text, frozen<tuple<int, boolean>>>)")
+    check(db.execute("SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = "
+                     "'public'") == [("addr", ["street", "zip", "tags"], ["text", "int", "set<text>"]),
+                                     ("person", ["name", "home", "scores"], ["text", "frozen<addr>",
+                                                                             "frozen<list<int>>"])],
+          "system_schema.types")
+    got = db.execute("SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = 'public' AND "
+                     "table_name = 'ct'")
+    check(sorted(got) == [("a", "frozen<addr>"), ("b", "addr"), ("k", "int"), ("la", "list<frozen<addr>>"),
+                          ("mt", "map<text, frozen<tuple<int, boolean>>>"), ("p", "frozen<person>"),
+                          ("tu", "frozen<tuple<int, text, frozen<map<text, int>>>>")], ("the columns' types", got))
+    # A row is there once an INSERT or an UPDATE of a value that is not
+    # null makes it (and stays when its values are set to null later).
+    model = {}
+
+    def row_of(k):
+        return model.setdefault(k, {"there": False, "a": None, "b": None, "p": None, "tu": None, "la": None,
+                                    "mt": None})
+
+    def made(row, *values):
+        if any(v is not None for v in values):
+            row["there"] = True
+
+    for step in range(steps):
+        k = rng.randint(0, 12)
+        op = rng.random()
+        if op < 0.3:
+            # INSERT, literals: the columns written, the others left.
+            row = row_of(k)
+            cols, values = ["k"], [str(k)]
+            if rng.random() < 0.6:
+                a = random_addr(rng)
+                cols.append("a")
+                values.append(addr_literal(a))
+                row["a"] = addr_kept(a)
+            if rng.random() < 0.5:
+                b = random_addr(rng)
+                cols.append("b")
+                values.append(addr_literal(b))
+                row["b"] = addr_kept(b, frozen=False)
+            if rng.random() < 0.5:
+                p = random_person(rng)
+                cols.append("p")
+                values.append(person_literal(p))
+                row["p"] = person_kept(p)
+            if rng.random() < 0.5:
+                t = random_tuple(rng)
+                cols.append("tu")
+                values.append(tuple_literal(t))
+                row["tu"] = tuple_kept(t)
+            if rng.random() < 0.4:
+                items = [random_addr(rng) for _ in range(rng.randint(0, 3))]
+                cols.append("la")
+                values.append("[%s]" % ", ".join(addr_literal(x) for x in items))
+                row["la"] = [addr_kept(x) for x in items] or None
+            db.execute("INSERT INTO ct (%s) VALUES (%s)" % (", ".join(cols), ", ".join(values)))
+            row["there"] = True
+        elif op < 0.5:
+            # INSERT, markers: the values as JSON, put in their one form.
+            row = row_of(k)
+            a, p, t = random_addr(rng), random_person(rng), random_tuple(rng)
+            spelled = json.dumps([a.get("street"), a.get("zip"), sorted(a.get("tags") or []) or None])
+            pt = json.dumps([t[0], t[1], t[2] or None])
+            db.execute("INSERT INTO ct (k, a, tu) VALUES (?, ?, ?)", (k, spelled, pt))
+            row["a"] = addr_kept(a)
+            row["tu"] = tuple_kept(t)
+            row["there"] = True
+            if rng.random() < 0.5:
+                db.execute("UPDATE ct SET p = ? WHERE k = ?", (json.dumps(person_kept(p)), k))
+                row["p"] = person_kept(p)
+        elif op < 0.7:
+            # A non-frozen user type's fields, one by one.
+            row = row_of(k)
+            name = rng.choice(["street", "zip", "tags"])
+            current = list(row["b"] or []) + [None] * 3
+            deleting = rng.random() < 0.3
+            if deleting:
+                db.execute("DELETE b.%s FROM ct WHERE k = %d" % (name, k))
+                value = None
+            elif name == "street":
+                value = random_text_value(rng)
+                db.execute("UPDATE ct SET b.street = ? WHERE k = ?", (value, k))
+            elif name == "zip":
+                value = rng.randint(-99, 99)
+                db.execute("UPDATE ct SET b.zip = %d WHERE k = %d" % (value, k))
+            else:
+                value = sorted(set(random_text_value(rng) for _ in range(rng.randint(0, 2)))) or None
+                db.execute("UPDATE ct SET b.tags = {%s} WHERE k = %d" % (", ".join(cql_string(x) for x in value or []),
+                                                                        k))
+            current[[n for n, _ in ADDR].index(name)] = value
+            if deleting and not row["there"]:
+                continue
+            row["b"] = trimmed(current[:3]) or None
+            made(row, value)
+        elif op < 0.85:
+            # Collections of them: list appends, map elements.
+            row = row_of(k)
+            if rng.random() < 0.5:
+                x = random_addr(rng)
+                db.execute("UPDATE ct SET la = la + [%s] WHERE k = %d" % (addr_literal(x), k))
+                row["la"] = (row["la"] or []) + [addr_kept(x)]
+                row["there"] = True
+            else:
+                key = random_text_value(rng)
+                if rng.random() < 0.25:
+                    db.execute("UPDATE ct SET mt[%s] = null WHERE k = %d" % (cql_string(key), k))
+                    if row["mt"]:
+                        row["mt"].pop(key, None)
+                        row["mt"] = row["mt"] or None
+                else:
+                    value = [rng.randint(-9, 9), rng.random() < 0.5]
+                    db.execute("UPDATE ct SET mt[%s] = (%d, %s) WHERE k = %d" % (cql_string(key), value[0],
+                                                                                "true" if value[1] else "false", k))
+                    row["mt"] = dict(sorted(dict(row["mt"] or {}, **{key: value}).items()))
+                    row["there"] = True
+        else:
+            db.execute("DELETE FROM ct WHERE k = %d" % k)
+            model.pop(k, None)
+        if step % 25 == 24 or step == steps - 1:
+            verify_composites(db, model)
+    # Their refusals.
+    raises(lambda: db.execute("UPDATE ct SET a.zip = 1 WHERE k = 1"), "frozen")
+    raises(lambda: db.execute("INSERT INTO ct (k, a) VALUES (1, {nope: 1})"), "Unknown field 'nope'")
+    raises(lambda: db.execute("INSERT INTO ct (k, tu) VALUES (1, (1, 'x', {}, 4))"), "too many elements")
+    raises(lambda: db.execute("INSERT INTO ct (k, tu) VALUES (1, 'text')"), "Invalid tuple literal")
+    raises(lambda: db.execute("INSERT INTO ct (k, a) VALUES (1, 5)"), "Invalid user type literal")
+    raises(lambda: db.execute("CREATE TABLE bad (k frozen<addr> PRIMARY KEY)"), "PRIMARY KEY")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, s set<frozen<addr>>)"), "sets of tuples")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, s nope)"), "Unknown type nope")
+    raises(lambda: db.execute("CREATE TYPE c (n counter)"), "counters")
+    raises(lambda: db.execute("CREATE TYPE bad (b addr)"), "non-frozen")
+    raises(lambda: db.execute("CREATE TYPE int (a int)"), "reserved")
+    raises(lambda: db.execute("DROP TYPE addr"), "still used by")
+    raises(lambda: db.execute("SELECT writetime(b) FROM ct"), "non-frozen user type")
+    raises(lambda: db.execute("SELECT a.nope FROM ct"), "Undefined field nope")
+    # A field added keeps the values written before it; a field renamed
+    # keeps its values, found by position.
+    db.execute("ALTER TYPE addr ADD country text")
+    db.execute("INSERT INTO ct (k, a) VALUES (100, {street: 's', country: 'IT'})")
+    check(db.execute("SELECT a, a.country FROM ct WHERE k = 100") == [('["s", null, null, "IT"]', "IT")],
+          "a field added")
+    db.execute("ALTER TYPE addr RENAME street TO road AND zip TO code")
+    check(db.execute("SELECT a.road, a.country FROM ct WHERE k = 100") == [("s", "IT")], "fields renamed")
+    check(db.execute("SELECT toJson(a) FROM ct WHERE k = 100") ==
+          [('{"road": "s", "code": null, "tags": null, "country": "IT"}',)], "toJson after the renames")
+    raises(lambda: db.execute("ALTER TYPE addr ADD road int"), "already exists")
+    raises(lambda: db.execute("ALTER TYPE addr RENAME nope TO x"), "Unknown field nope")
+    raises(lambda: db.execute("ALTER TYPE addr ALTER road TYPE int"), "not allowed")
+    db.execute("ALTER TYPE addr RENAME road TO street AND code TO zip")
+    db.execute("DELETE FROM ct WHERE k = 100")
+    verify_composites(db, model, width=4)
+    # DESCRIBE writes the types before the tables that use them.
+    got = db.execute("DESCRIBE TYPE person")
+    check(got == [("public", "type", "person", "CREATE TYPE public.person (\n    name text,\n    home frozen<addr>,\n"
+                   "    scores frozen<list<int>>\n);")], ("DESCRIBE TYPE", got))
+    check(db.execute("DESCRIBE TYPES") == [("public", "type", "addr"), ("public", "type", "person")], "TYPES")
+    kinds = [r[1] for r in db.execute("DESCRIBE KEYSPACE public")]
+    check(kinds.index("type") < kinds.index("table"), ("types before tables", kinds))
+    # Conditions and filters compare the values' one form.
+    db.execute("INSERT INTO ct (k, a, tu) VALUES (200, {zip: 1, street: 'x'}, (1, 'y', {'b': 2, 'a': 1}))")
+    check(db.execute("SELECT k FROM ct WHERE a = {street: 'x', zip: 1} ALLOW FILTERING") == [(200,)], "a filter")
+    check(db.execute("SELECT k FROM ct WHERE tu = ? ALLOW FILTERING", ('[1, "y", {"a": 1, "b": 2}]',)) == [(200,)],
+          "a filter by a marker")
+    check(db.execute("UPDATE ct SET b = {zip: 3} WHERE k = 200 IF a = {street: 'x', zip: 1}") == [(True,)],
+          "IF on a user type")
+    check(db.execute("SELECT b FROM ct WHERE k = 200") == [("[null, 3]",)], "IF applied")
+    db.execute("DELETE FROM ct WHERE k = 200")
+    # A frozen value written with a TTL is gone with it.
+    db.execute("INSERT INTO ct (k, a, tu) VALUES (300, {zip: 1}, (1, 'x', {})) USING TTL 1")
+    check(db.execute("SELECT a FROM ct WHERE k = 300") == [("[null, 1]",)], "before the TTL")
+    time.sleep(2.1)
+    check(db.execute("SELECT a, tu FROM ct WHERE k = 300") == [], "expired with its row")
+    db.execute("DROP TABLE ct")
+    db.execute("DROP TYPE person")
+    db.execute("DROP TYPE addr")
+    check(db.execute("SELECT * FROM system_schema.types") == [], "the types dropped")
+
+
+def verify_composites(db, model, width=3):
+    got = {r[0]: r[1:] for r in db.execute("SELECT k, a, b, p, tu, la, mt FROM ct")}
+    there = {k: row for k, row in model.items() if row["there"]}
+    check(set(got) == set(there), ("the rows", sorted(got), sorted(there)))
+    for k, row in there.items():
+        a, b, p, tu, la, mt = got[k]
+        for name, value, want in (("a", a, row["a"]), ("b", b, row["b"]), ("p", p, row["p"]), ("tu", tu, row["tu"]),
+                                  ("mt", mt, row["mt"])):
+            check((json.loads(value) if value is not None else None) == want, (k, name, value, want))
+        check((None if la is None else [json.loads(x) for x in la]) == row["la"], (k, "la", la, row["la"]))
+        fields = db.execute("SELECT a.street, a.zip, b.tags, p.home, toJson(p), toJson(la) FROM ct WHERE k = %d" % k)
+        street, zipcode, tags, home, pj, laj = fields[0]
+        ka = (row["a"] or []) + [None] * width
+        check((street, zipcode) == (ka[0], ka[1]), (k, "a's fields", street, zipcode, ka))
+        kb = (row["b"] or []) + [None] * width
+        check(tags == kb[2], (k, "b.tags", tags, kb))
+        kp = (row["p"] or []) + [None] * 3
+        check((json.loads(home) if home is not None else None) == kp[1], (k, "p.home", home, kp))
+        want = person_json(row["p"])
+        if want is not None and width == 4 and want["home"] is not None:
+            want["home"]["country"] = None
+        check(json.loads(pj) == want, (k, "toJson(p)", pj, want))
+        wl = None if row["la"] is None else [addr_json(x) for x in row["la"]]
+        if wl and width == 4:
+            for x in wl:
+                x["country"] = None
+        check(json.loads(laj) == wl, (k, "toJson(la)", laj, wl))
+
+
 # ---- JSON ---------------------------------------------------------------------
 
 JSON_COLUMNS = [("k", "int"), ("c", "text"), ("i", "int"), ("b", "bigint"), ("s", "smallint"), ("t", "tinyint"),
@@ -906,6 +1231,13 @@ def run_schema(db, path, module):
         db.execute("INSERT INTO log (who, at, what) VALUES ('ada', ?, ?)", (i, ["e%d" % i]))
     db.execute("ALTER TABLE log ADD tags set<int>")
     db.execute("ALTER TABLE log RENAME at TO seq")
+    # A user type and a tuple, kept as domains: found again once reopened.
+    db.execute("CREATE TYPE place (name text, near frozen<tuple<double, double>>)")
+    db.execute("CREATE TABLE visits (who text PRIMARY KEY, last frozen<place>, all_of list<frozen<place>>, "
+               "now place)")
+    db.execute("INSERT INTO visits (who, last, all_of, now) VALUES ('ada', {name: 'Rome', near: (41.9, 12.5)}, "
+               "[{name: 'Turin'}], {name: 'Milan'})")
+    places = [('["Rome", [41.9, 12.5]]', ['["Turin"]'], '["Milan"]', "Rome", "Milan")]
     db.execute("UPDATE log SET tags = tags + {1} WHERE who = 'ada' AND seq = 2")
     raises(lambda: db.execute("ALTER TABLE log RENAME tags TO t"), "non PRIMARY KEY")
     raises(lambda: db.execute("ALTER TABLE log DROP seq"), "PRIMARY KEY column")
@@ -924,6 +1256,12 @@ def run_schema(db, path, module):
     check(db.execute("SELECT seq FROM log WHERE who = 'ada' ORDER BY seq ASC LIMIT 1") == [(0,)], "reopened ORDER BY")
     db.execute("UPDATE log SET what = what + ['more'] WHERE who = 'ada' AND seq = 0")
     check(db.execute("SELECT what FROM log WHERE who = 'ada' AND seq = 0") == [(["e0", "more"],)], "reopened update")
+    got = db.execute("SELECT last, all_of, now, last.name, now.name FROM visits WHERE who = 'ada'")
+    check(got == places, ("user types reopened", got))
+    db.execute("UPDATE visits SET now.near = (1.5, 2.5) WHERE who = 'ada'")
+    check(db.execute("SELECT now FROM visits WHERE who = 'ada'") == [('["Milan", [1.5, 2.5]]',)], "a field, reopened")
+    check(db.execute("SELECT type FROM system_schema.columns WHERE keyspace_name = 'app' AND table_name = 'visits' "
+                     "AND column_name = 'now'") == [("place",)], "a non-frozen user type, reopened")
     db.execute("DROP KEYSPACE app")
     # Prepared before, USE app is SET SCHEMA's to refuse; new, CQL's.
     raises(lambda: db.execute("USE app"), ("does not exist", "unknown schema"))
@@ -962,6 +1300,7 @@ def main():
     run_refusals(db)
     run_write_times(db, dsadb)
     run_types(db)
+    run_composites(db, rng, max(steps // 2, 60))
     run_json(db, rng, max(steps // 2, 50))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
