@@ -984,6 +984,205 @@ def verify_composites(db, model, width=3):
         check(json.loads(laj) == wl, (k, "toJson(la)", laj, wl))
 
 
+# ---- static columns -------------------------------------------------------------
+
+def run_statics(db, rng, steps):
+    """Static columns against a model: a partition's static cells beside its
+    rows, read with each row, or alone while one is live and the partition
+    has no rows; INSERT, UPDATE and DELETE of either, by the partition key
+    or the whole key, in batches too."""
+    db.execute("CREATE TABLE sc (p int, c int, s int static, s2 text static, v int, l list<int>, "
+               "PRIMARY KEY (p, c))")
+    got = db.execute("SELECT column_name, kind FROM system_schema.columns WHERE keyspace_name = 'public' AND "
+                     "table_name = 'sc'")
+    check(sorted(got) == [("c", "clustering"), ("l", "regular"), ("p", "partition_key"), ("s", "static"),
+                          ("s2", "static"), ("v", "regular")], ("static columns' kinds", got))
+    check("    s int static,\n    s2 text static,\n" in db.execute("DESCRIBE TABLE sc")[0][3], "DESCRIBE static")
+    check(db.execute("SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'public' AND "
+                     "table_name = 'sc static'") == [], "the static table is no table of its own")
+    parts = {}
+
+    def part(p):
+        return parts.setdefault(p, {"s": None, "s2": None, "rows": {}})
+
+    def row(p, c):
+        return part(p)["rows"].setdefault(c, {"v": None, "l": None})
+
+    def words(rng, n):
+        return "".join(rng.choice("ab'é ") for _ in range(n))
+
+    for step in range(steps):
+        p = rng.randint(0, 9)
+        c = rng.randint(0, 4)
+        op = rng.random()
+        if op < 0.25:
+            # INSERT of a row, the static columns among its columns or not.
+            cols = {"p": p, "c": c, "v": rng.choice([None, rng.randint(-99, 99)])}
+            if rng.random() < 0.5:
+                cols["s"] = rng.choice([None, rng.randint(-99, 99)])
+            if rng.random() < 0.3:
+                cols["s2"] = words(rng, 3)
+            names = list(cols)
+            rng.shuffle(names)
+            if rng.random() < 0.5:
+                db.execute("INSERT INTO sc (%s) VALUES (%s)" % (", ".join(names), ", ".join("?" for _ in names)),
+                           [cols[n] for n in names])
+            else:
+                db.execute("INSERT INTO sc (%s) VALUES (%s)" % (", ".join(names), ", ".join(
+                    "null" if cols[n] is None else "'%s'" % cols[n].replace("'", "''") if n == "s2" else str(cols[n])
+                    for n in names)))
+            r = row(p, c)
+            r["v"] = cols["v"]
+            for n in ("s", "s2"):
+                if n in cols:
+                    part(p)[n] = cols[n]
+        elif op < 0.35:
+            # INSERT of the static columns alone.
+            s = rng.randint(-99, 99)
+            db.execute("INSERT INTO sc (p, s) VALUES (?, ?)", (p, s))
+            part(p)["s"] = s
+        elif op < 0.5:
+            # UPDATE of the static columns by the partition key (IN too).
+            if rng.random() < 0.3:
+                q = sorted({p, rng.randint(0, 9)})
+                s2 = words(rng, 2)
+                db.execute("UPDATE sc SET s2 = ? WHERE p IN (%s)" % ", ".join(map(str, q)), (s2,))
+                for x in q:
+                    part(x)["s2"] = s2
+            else:
+                s = rng.choice([None, rng.randint(-99, 99)])
+                db.execute("UPDATE sc SET s = ? WHERE p = ?", (s, p))
+                if s is not None or p in parts:
+                    part(p)["s"] = s
+        elif op < 0.65:
+            # UPDATE of a row, a static column beside it now and then.
+            v = rng.randint(-99, 99)
+            if rng.random() < 0.4:
+                s = rng.randint(-99, 99)
+                db.execute("UPDATE sc SET s = ?, v = ?, l = l + ? WHERE p = ? AND c = ?", (s, v, [v], p, c))
+                part(p)["s"] = s
+                r = row(p, c)
+                r["l"] = (r["l"] or []) + [v]
+            else:
+                db.execute("UPDATE sc SET v = ? WHERE p = ? AND c = ?", (v, p, c))
+                r = row(p, c)
+            r["v"] = v
+        elif op < 0.75:
+            # DELETE of static cells, or of them and a row's cells.
+            if rng.random() < 0.5:
+                db.execute("DELETE s FROM sc WHERE p = ?", (p,))
+                if p in parts:
+                    parts[p]["s"] = None
+            else:
+                db.execute("DELETE s2, v FROM sc WHERE p = ? AND c = ?", (p, c))
+                if p in parts:
+                    parts[p]["s2"] = None
+                    if c in parts[p]["rows"]:
+                        parts[p]["rows"][c]["v"] = None
+        elif op < 0.85:
+            # DELETE of a row, or of the partition.
+            if rng.random() < 0.6:
+                db.execute("DELETE FROM sc WHERE p = ? AND c = ?", (p, c))
+                if p in parts:
+                    parts[p]["rows"].pop(c, None)
+            else:
+                db.execute("DELETE FROM sc WHERE p = %d" % p)
+                parts.pop(p, None)
+        else:
+            # A BATCH: a row and a static column, its markers in order.
+            v, s = rng.randint(-99, 99), rng.randint(-99, 99)
+            db.execute("BEGIN BATCH INSERT INTO sc (p, c, s, v) VALUES (?, ?, ?, ?); "
+                       "UPDATE sc SET s2 = ? WHERE p = ?; APPLY BATCH", (p, c, s, v, "b%d" % s, p))
+            part(p)["s"] = s
+            part(p)["s2"] = "b%d" % s
+            r = row(p, c)
+            r["v"] = v
+        if step % 20 == 19 or step == steps - 1:
+            verify_statics(db, parts)
+    # Their TTLs: a static column's expiry, the partition gone with it.
+    db.execute("INSERT INTO sc (p, s) VALUES (100, 1) USING TTL 1")
+    db.execute("INSERT INTO sc (p, c, v, s2) VALUES (101, 1, 1, 'x')")
+    db.execute("UPDATE sc USING TTL 1 SET s2 = 'y' WHERE p = 101")
+    check(db.execute("SELECT p, c, s, s2 FROM sc WHERE p IN (100, 101)") == [(100, None, 1, None), (101, 1, None, "y")],
+          "before the TTLs")
+    time.sleep(2.1)
+    check(db.execute("SELECT p, c, s, s2 FROM sc WHERE p IN (100, 101)") == [(101, 1, None, None)], "after them")
+    got = db.execute("SELECT ttl(s2), writetime(v) FROM sc WHERE p = 101")
+    check(got[0][0] is None and got[0][1] > 0, ("write times of static and other columns", got))
+    db.execute("DELETE FROM sc WHERE p = 101")
+    # Cassandra's refusals, and what is not supported here.
+    raises(lambda: db.execute("UPDATE sc SET s = 1 WHERE p = 1 AND c = 1"), "modifies only static columns")
+    raises(lambda: db.execute("DELETE s FROM sc WHERE p = 1 AND c = 1"), "modifies only static columns")
+    raises(lambda: db.execute("INSERT INTO sc (p, v) VALUES (1, 1)"), "clustering keys are missing")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, s int static)"), "at least one clustering")
+    raises(lambda: db.execute("CREATE TABLE bad (k int, c int static, PRIMARY KEY (k, c))"), "PRIMARY KEY")
+    raises(lambda: db.execute("INSERT INTO sc (p, c, v) VALUES (1, 1, 1) IF NOT EXISTS"), "not supported")
+    raises(lambda: db.execute("INSERT INTO sc JSON '{\"p\": 1, \"s\": 1}'"), "not supported")
+    # ALTER TABLE: a static column added to a table with rows, then dropped;
+    # a row SQL writes is read by CQL; a partition key renamed.
+    db.execute("CREATE TABLE sa (p int, c int, v int, PRIMARY KEY (p, c))")
+    db.execute("INSERT INTO sa (p, c, v) VALUES (1, 1, 1)")
+    db.execute("ALTER TABLE sa ADD s int static")
+    db.execute("UPDATE sa SET s = 7 WHERE p = 2")
+    check(db.execute("SELECT * FROM sa") == [(1, 1, None, 1), (2, None, 7, None)], "a static column added")
+    db.execute("SET language = sql")
+    db.execute("INSERT INTO sa (p, c, v) VALUES (3, 1, 3)")
+    db.execute("SET language = cql")
+    check(db.execute("SELECT * FROM sa WHERE p = 3") == [(3, 1, None, 3)], "a row SQL wrote")
+    db.execute("ALTER TABLE sa RENAME p TO q")
+    db.execute("INSERT INTO sa (q, c, v) VALUES (4, 1, 4)")
+    check(db.execute("SELECT * FROM sa WHERE q = 4") == [(4, 1, None, 4)], "a partition key renamed")
+    db.execute("ALTER TABLE sa RENAME q TO p")
+    db.execute("ALTER TABLE sa DROP s")
+    check(db.execute("SELECT * FROM sa") == [(1, 1, 1), (4, 1, 4), (3, 1, 3)], "and dropped")
+    db.execute("DROP TABLE sa")
+    db.execute("TRUNCATE sc")
+    check(db.execute("SELECT count(*) FROM sc") == [(0,)], "TRUNCATE")
+    db.execute("DROP TABLE sc")
+    db.execute("SET language = sql")
+    check(db.execute("SELECT count(*) FROM information_schema.tables WHERE table_name LIKE 's% static'") == [(0,)],
+          "DROP TABLE takes the static table")
+    db.execute("SET language = cql")
+
+
+def verify_statics(db, parts):
+    want = []
+    order = sorted(parts, key=lambda p: (token(["int"], [p]), p))
+    for p in order:
+        st = parts[p]
+        if st["rows"]:
+            for c in sorted(st["rows"]):
+                r = st["rows"][c]
+                want.append((p, c, st["s"], st["s2"], r["l"], r["v"]))
+        elif st["s"] is not None or st["s2"] is not None:
+            want.append((p, None, st["s"], st["s2"], None, None))
+    got = db.execute("SELECT * FROM sc")
+    check(got == want, ("SELECT * of static columns", got, want))
+    check(db.execute("SELECT count(*) FROM sc") == [(len(want),)], "count(*)")
+    for p in range(10):
+        mine = [w for w in want if w[0] == p]
+        check(db.execute("SELECT * FROM sc WHERE p = ?", (p,)) == mine, ("a partition", p))
+        check(db.execute("SELECT s, s2 FROM sc WHERE p = %d" % p) == [w[2:4] for w in mine], ("its statics", p))
+        rows = [w for w in mine if w[1] is not None]
+        if rows:
+            c = rows[-1][1]
+            check(db.execute("SELECT c, s FROM sc WHERE p = ? AND c = ?", (p, c)) == [(c, rows[-1][2])],
+                  ("a row with its statics", p, c))
+        check(db.execute("SELECT * FROM sc WHERE p = %d AND c >= 0" % p) == rows, ("a slice", p))
+    distinct = []
+    for w in want:
+        if not distinct or distinct[-1][0] != w[0]:
+            distinct.append((w[0], w[2]))
+    check(db.execute("SELECT DISTINCT p, s FROM sc") == distinct, "DISTINCT with a static column")
+    first = []
+    for w in want:
+        if not first or first[-1][0] != w[0]:
+            first.append(w)
+    check(db.execute("SELECT * FROM sc PER PARTITION LIMIT 1") == first, "PER PARTITION LIMIT")
+    check(db.execute("SELECT p FROM sc WHERE s > 0 ALLOW FILTERING") == [(w[0],) for w in want if w[2] is not None
+                                                                          and w[2] > 0], "a filter on a static")
+
+
 # ---- JSON ---------------------------------------------------------------------
 
 JSON_COLUMNS = [("k", "int"), ("c", "text"), ("i", "int"), ("b", "bigint"), ("s", "smallint"), ("t", "tinyint"),
@@ -1301,6 +1500,7 @@ def main():
     run_write_times(db, dsadb)
     run_types(db)
     run_composites(db, rng, max(steps // 2, 60))
+    run_statics(db, rng, max(steps // 2, 60))
     run_json(db, rng, max(steps // 2, 50))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.

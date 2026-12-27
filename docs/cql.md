@@ -100,6 +100,11 @@ These match Cassandra:
 - **Tuples and user types.** `tuple<...>` and `CREATE TYPE`, frozen or
   not, in columns, in lists and as map values;
   [tuples and user types](#tuples-and-user-types) has the details.
+- **Static columns.** A `STATIC` column holds one value for its
+  partition: written by the partition key alone or beside a row, read
+  with each of the partition's rows, and alone while it is set and the
+  partition has no rows; [static columns](#static-columns) has the
+  details.
 - **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `CLUSTER`,
   `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i` and
   `DESCRIBE name` answer as Cassandra 4's server does: names, or the
@@ -119,12 +124,14 @@ per cell, not a set of timestamped cells
 - Writes go through dsadb's transactions, so they are isolated.
   `SERIAL` and `LOCAL_SERIAL` consistency levels do not apply here.
 
-Not supported, with an error that says so: static columns, durations,
-vectors, `frozen` collections nested in collections, sets of tuples or
-user types, tuples and user types in a primary key or as a map's key,
-indexes on collections, materialized views, user-defined functions and
-aggregates, roles, `SELECT JSON` of the system tables, `MAXWRITETIME`,
-and a bind marker for a `BATCH`'s own timestamp.
+Not supported, with an error that says so: durations, vectors, `frozen`
+collections nested in collections, sets of tuples or user types, tuples
+and user types in a primary key or as a map's key, static counters and,
+on tables with static columns, conditional statements, `INSERT JSON`,
+`DELETE ... USING TIMESTAMP` and `IN ?` on the key; indexes on
+collections, materialized views, user-defined functions and aggregates,
+roles, `SELECT JSON` of the system tables, `MAXWRITETIME`, and a bind
+marker for a `BATCH`'s own timestamp.
 Bind markers in a `BEGIN BATCH` text are the
 batch's parameters, in order, as in a protocol `BATCH`. A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
@@ -216,6 +223,44 @@ holds the CQL type (`cql_typed(VALUE, 'frozen<address>')`). As with
 collections, a non-frozen user type is one cell for write times and
 TTLs, and its field updates are written as the whole value.
 
+### Static columns
+
+```sql
+CREATE TABLE board (team int, at timestamp, score int STATIC, motto text STATIC, note text,
+                    PRIMARY KEY (team, at));
+INSERT INTO board (team, score) VALUES (1, 0);                  -- the partition's static columns alone
+INSERT INTO board (team, at, note, score) VALUES (1, '2026-12-27', 'a goal', 1);
+UPDATE board SET motto = 'onward' WHERE team = 1;               -- by the partition key alone
+SELECT at, score, motto, note FROM board WHERE team = 1;        -- each row with the static columns
+SELECT DISTINCT team, score FROM board;
+DELETE score FROM board WHERE team = 1;
+ALTER TABLE board ADD coach text STATIC;
+```
+
+As in Cassandra: an `INSERT` with the partition key and static columns
+only writes them alone; `UPDATE` and `DELETE` of static columns alone
+take the partition key alone, and refuse clustering columns; deleting a
+row leaves the static columns, deleting the partition takes them. A
+partition with no live rows reads as one row of its static columns, its
+other columns null, while one of them is set and no clustering or other
+column is restricted. `SELECT *` gives the key, the static columns, then
+the others, each by name; `SELECT DISTINCT` takes static columns beside
+the partition key; `system_schema.columns` gives them as `static` and
+`DESCRIBE` writes them so. They take TTLs and write times as any other
+cell.
+
+Where they are kept: a table with static columns has a second table,
+`"name static"`, keyed by the partition key, holding the static columns
+and their write times, and a row for each of the table's partitions. A
+read joins each of its rows with the partition's live rows (a lateral
+join, one probe of the partition key's index each); a write to both is
+one block, its markers still in the statement's order. A trigger on
+the table, `"name static key"`, gives each new partition its row there,
+for rows SQL writes too. `DROP`, `TRUNCATE`, `RENAME` of a key column
+and a default TTL keep the two tables together. On a thousand
+partitions of ten rows here, a partition read took 9 µs with static
+columns and 6 µs without, and a row's `INSERT` 12 µs and 2 µs.
+
 ### JSON
 
 ```sql
@@ -294,7 +339,8 @@ after the CQL type:
 
 A table made in SQL is read by CQL too. Its partition key is its first
 key column unless it has a key layout, and its columns' types are
-read from their SQL types.
+read from their SQL types. A table with static columns keeps them in
+`"name static"` ([static columns](#static-columns)).
 
 ## Functions
 
@@ -422,6 +468,8 @@ metadata, token map and schema agreement come from the system tables.
   name and fields), random values nested in each other and in lists
   and maps, field reads, a value with fewer fields, and the schema
   changes `CREATE`, `ALTER` and `DROP TYPE` announce;
+- static columns: markers named and in the statement's order, rows
+  read back against a model, and a prepared batch;
 - marker names, `dict` binding and values sent with names;
 - paging, including paging states taken to another connection and
   paging states of other values;
@@ -443,9 +491,9 @@ With `cassandra-driver` installed (3.30 is the version checked), it also
 checks DataStax's Python driver with its default settings: protocol
 negotiation, schema metadata and its refresh after DDL, prepared
 statements bound by name for every type, tuples and user types (its own
-classes, a registered one, and its user type metadata), paging and a
-page resumed from its paging state, batches, conditional writes and
-their `[applied]`,
+classes, a registered one, and its user type metadata), static columns
+in its metadata, paging and a page resumed from its paging state,
+batches, conditional writes and their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
 each compression the driver has, its codec counted to see frames go
 both ways compressed, with and without a password.
@@ -477,5 +525,12 @@ installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
   and bound writes, field updates and deletions, list appends and map
   elements, read back whole, by field and by `toJson`; `ALTER TYPE`,
   `DESCRIBE`, filters, `IF`, a TTL, and their refusals;
+- static columns against a model over a random run of row and
+  static-only writes, updates by the partition key (`IN` too) and by the
+  whole key, cell, row and partition deletions and batches, read back
+  whole in token order, by partition, with slices, `DISTINCT`, `PER
+  PARTITION LIMIT` and filters; TTLs, `ALTER TABLE ADD` and `DROP` of a
+  static column on a table with rows, `TRUNCATE`, `DROP`, and the
+  refusals;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them.

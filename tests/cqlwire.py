@@ -1104,6 +1104,63 @@ def composites(port, rng):
     c.close()
 
 
+def statics(port, rng):
+    """Static columns: markers named and ordered as the statement has
+    them, though it is written as several; a partition's static columns
+    read with each row and alone; prepared batches of them."""
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE board (team int, at int, score int static, motto text static, note text, "
+            "PRIMARY KEY (team, at))")
+    pid, markers, _ = c.prepare("INSERT INTO board (team, motto, at, note, score) VALUES (?, ?, ?, ?, ?)")
+    check([(m[0], m[3]) for m in markers["columns"]],
+          [("team", (0x09,)), ("motto", (0x0D,)), ("at", (0x09,)), ("note", (0x0D,)), ("score", (0x09,))],
+          "a static table's markers, in the statement's order")
+    upd, umarkers, _ = c.prepare("UPDATE board USING TTL ? SET score = ?, note = ? WHERE team = ? AND at = ?")
+    check([m[0] for m in umarkers["columns"]], ["[ttl]", "score", "note", "team", "at"], "UPDATE's markers")
+    only, omarkers, _ = c.prepare("INSERT INTO board (team, score) VALUES (?, ?)")
+    model = {}
+    for _ in range(60):
+        team, at = rng.randint(0, 5), rng.randint(0, 3)
+        kind = rng.random()
+        if kind < 0.4:
+            motto, note, score = random_text(rng, 4), random_text(rng, 3), rng.randint(-99, 99)
+            c.execute(pid, [team, motto, at, note, score], markers)
+            p = model.setdefault(team, {"rows": {}, "score": None, "motto": None})
+            p["rows"][at] = note
+            p["score"], p["motto"] = score, motto
+        elif kind < 0.7:
+            score, note = rng.randint(-99, 99), random_text(rng, 3)
+            c.execute(upd, [600, score, note, team, at], umarkers)
+            p = model.setdefault(team, {"rows": {}, "score": None, "motto": None})
+            p["rows"][at] = note
+            p["score"] = score
+        else:
+            score = rng.randint(-99, 99)
+            c.execute(only, [team, score], omarkers)
+            model.setdefault(team, {"rows": {}, "score": None, "motto": None})["score"] = score
+    sel, smarkers, scols = c.prepare("SELECT * FROM board WHERE team = ?")
+    check([col[0] for col in scols["columns"]], ["team", "at", "motto", "score", "note"],
+          "*: the key, the static columns, then the others")
+    for team in range(6):
+        p = model.get(team)
+        want = []
+        if p and p["rows"]:
+            want = [(team, at, p["motto"], p["score"], note) for at, note in sorted(p["rows"].items())]
+        elif p and (p["score"] is not None or p["motto"] is not None):
+            want = [(team, None, p["motto"], p["score"], None)]
+        check(decoded(c.execute(sel, [team], smarkers)), want, ("a partition with static columns", team))
+    # A prepared batch: its markers in order across the statements.
+    bid, bmarkers, _ = c.prepare("BEGIN BATCH UPDATE board SET motto = ? WHERE team = ?; "
+                                 "INSERT INTO board (team, at, note) VALUES (?, ?, ?) APPLY BATCH")
+    check([m[0] for m in bmarkers["columns"]], ["motto", "team", "team", "at", "note"], "a batch's markers")
+    c.execute(bid, ["batched", 9, 9, 1, "n"], bmarkers)
+    check(decoded(c.query("SELECT team, at, motto, score, note FROM board WHERE team = 9")),
+          [(9, 1, "batched", None, "n")], "a prepared batch of static and other columns")
+    c.query("DROP TABLE board")
+    c.close()
+
+
 def paging(port, rng):
     c = Conn(port)
     c.query("USE wire")
@@ -1612,6 +1669,19 @@ def driver(port, auth=None):
         home = session.execute("SELECT home FROM places WHERE id = 2").one().home
         check((type(home).__name__, home.street, home.city, home.zip), ("Address", "Via", "Turin", 10121),
               "a registered class, both ways")
+        # Static columns: the driver's metadata, and a partition's static
+        # column read with its rows.
+        session.execute("CREATE TABLE IF NOT EXISTS games (league int, round int, season text static, "
+                        "home text, PRIMARY KEY (league, round))")
+        game = session.prepare("INSERT INTO games (league, season, round, home) VALUES (?, ?, ?, ?)")
+        session.execute(game, (1, "2026", 1, "Rome"))
+        session.execute(game, (1, "2027", 2, "Turin"))
+        check([tuple(r) for r in session.execute("SELECT round, season, home FROM games WHERE league = 1")],
+              [(1, "2027", "Rome"), (2, "2027", "Turin")], "a static column through the driver")
+        games = cluster.metadata.keyspaces["drv"].tables["games"]
+        check((games.columns["season"].is_static, games.columns["home"].is_static), (True, False),
+              "the driver sees a static column")
+        check("season text static" in games.export_as_string(), True, "exported as static")
         # JSON both ways, a prepared INSERT JSON and fromJson() bound.
         session.execute("CREATE TABLE IF NOT EXISTS docs (id int PRIMARY KEY, tags set<text>, at timestamp, "
                         "n decimal, m map<int, text>)")
@@ -1724,6 +1794,7 @@ def main():
             describe(server.cql)
             types_round_trip(server.cql, rng)
             composites(server.cql, rng)
+            statics(server.cql, rng)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)

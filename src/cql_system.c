@@ -397,11 +397,45 @@ static unsigned long text_hash(const char *s)
 
 /* ---- the catalog -------------------------------------------------------- */
 
+/* A table's static columns' table ("name static", cql.c): part of its
+ * table, no table of its own. */
+static int static_part(const db_table_t *t)
+{
+    size_t n;
+    n = strlen(t->name);
+    return n > 7 && !strcmp(t->name + n - 7, " static");
+}
+
 static int user_table(db_t *db, const db_table_t *t)
 {
     return t && t->name && t->name[0] != '.' && !t->info && !t->view_text && !t->sequence && !t->detached &&
            !db_is_schema(t) && !db_is_function(t) && !db_is_trigger(t) && !db_is_domain(t) &&
-           !db_is_assertion(t) && !db_is_module(t) && !db_history_name(t->name) && db_auth_visible(db, t);
+           !db_is_assertion(t) && !db_is_module(t) && !db_history_name(t->name) && !static_part(t) &&
+           db_auth_visible(db, t);
+}
+
+/* A table's static columns' table, or NULL. */
+static const db_table_t *statics_of(db_t *db, const db_table_t *t)
+{
+    char key[160];
+    const char *k;
+    db_table_t **found;
+    if (strlen(t->name) > 140) return NULL;
+    sprintf(key, "%s static", t->name);
+    k = key;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+    return found && !(*found)->view_text && !(*found)->info ? *found : NULL;
+}
+
+/* Whether a column of a static table is one of its key's. */
+static int static_key(db_t *db, const db_table_t *st, size_t i)
+{
+    db_key_layout_t layout;
+    size_t k;
+    db_key_layout(db, st, &layout);
+    for (k = 0; k < layout.count; k++)
+        if (layout.columns[k] == i) return 1;
+    return 0;
 }
 
 static int by_name(const void *a, const void *b)
@@ -659,6 +693,34 @@ static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const ch
         text_value(w, type);
         row_end(w);
     }
+    {
+        /* The static columns: kind static, as Cassandra's. */
+        const db_table_t *st;
+        st = statics_of(db, t);
+        for (i = 0; st && i < ds_vec_size(&st->columns); i++) {
+            const db_column_t *column;
+            char type[DB_CQL_TYPE_SIZE], bytes[140];
+            size_t n;
+            column = (const db_column_t *)ds_vec_at((ds_vec_t *)&st->columns, i);
+            if (db_hidden_column(column) || static_key(db, st, i)) continue;
+            db_cql_column_type(db, keyspace, column, type);
+            row_begin(w);
+            text_value(w, keyspace);
+            text_value(w, name);
+            text_value(w, column->name);
+            text_value(w, "none");
+            n = strlen(column->name);
+            if (n > 63) n = 63;
+            strcpy(bytes, "X'");
+            for (k = 0; k < n; k++) sprintf(bytes + 2 + 2 * k, "%02x", (unsigned char)column->name[k]);
+            strcat(bytes, "'");
+            value(w, bytes);
+            text_value(w, "static");
+            value(w, "-1");
+            text_value(w, type);
+            row_end(w);
+        }
+    }
 }
 
 static void index_rows(row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
@@ -812,12 +874,19 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
                             const char *name)
 {
     db_key_layout_t layout;
-    size_t i, k, n;
+    size_t i, k, n, ns, first;
     const char **order;
+    const db_column_t **columns;
+    const db_table_t *st;
     db_key_layout(db, t, &layout);
     n = ds_vec_size(&t->columns);
-    order = (const char **)db_alloc(db, (n + 1) * sizeof(*order));
-    if (!order) {
+    st = statics_of(db, t);
+    ns = st ? ds_vec_size(&st->columns) : 0;
+    order = (const char **)db_alloc(db, (n + ns + 1) * sizeof(*order));
+    columns = (const db_column_t **)db_alloc(db, (n + ns + 1) * sizeof(*columns));
+    if (!order || !columns) {
+        db_free(db, order);
+        db_free(db, columns);
         b->failed = 1;
         return;
     }
@@ -826,9 +895,26 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
     db_sql_put(b, ".");
     put_name(b, name);
     db_sql_put(b, " (\n");
-    for (i = 0; i < layout.count; i++)
-        order[i] = ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, layout.columns[i]))->name;
+    for (i = 0; i < layout.count; i++) {
+        columns[i] = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, layout.columns[i]);
+        order[i] = columns[i]->name;
+    }
     k = layout.count;
+    /* The static columns by name, then the others by name. */
+    for (i = 0; i < ns; i++) {
+        const db_column_t *column;
+        size_t j;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&st->columns, i);
+        if (db_hidden_column(column) || static_key(db, st, i)) continue;
+        for (j = k; j > layout.count && strcmp(order[j - 1], column->name) > 0; j--) {
+            order[j] = order[j - 1];
+            columns[j] = columns[j - 1];
+        }
+        order[j] = column->name;
+        columns[j] = column;
+        k++;
+    }
+    first = k;
     for (i = 0; i < n; i++) {
         const db_column_t *column;
         size_t j;
@@ -837,20 +923,22 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
         for (j = 0, key = 0; j < layout.count; j++)
             if (layout.columns[j] == i) key = 1;
         if (key || db_hidden_column(column)) continue;
-        for (j = k; j > layout.count && strcmp(order[j - 1], column->name) > 0; j--) order[j] = order[j - 1];
+        for (j = k; j > first && strcmp(order[j - 1], column->name) > 0; j--) {
+            order[j] = order[j - 1];
+            columns[j] = columns[j - 1];
+        }
         order[j] = column->name;
+        columns[j] = column;
         k++;
     }
     for (i = 0; i < k; i++) {
         char type[DB_CQL_TYPE_SIZE];
-        size_t j;
-        for (j = 0; j < n; j++)
-            if (((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j))->name == order[i]) break;
-        db_cql_column_type(db, keyspace, (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, j), type);
+        db_cql_column_type(db, keyspace, columns[i], type);
         db_sql_put(b, "    ");
         put_name(b, order[i]);
         db_sql_put(b, " ");
         db_sql_put(b, type);
+        if (i >= layout.count && i < first) db_sql_put(b, " static");
         if (layout.count == 1 && i == 0) db_sql_put(b, " PRIMARY KEY");
         db_sql_put(b, i + 1 < k || layout.count > 1 ? ",\n" : "\n");
     }
@@ -882,6 +970,7 @@ static void table_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, con
     }
     db_sql_put(b, ";");
     db_free(db, order);
+    db_free(db, columns);
 }
 
 /* CREATE TYPE as Cassandra's DESCRIBE writes it. */

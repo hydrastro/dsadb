@@ -36,8 +36,11 @@
  * check, cql_udt(VALUE, 'field type, ...'), keeps its fields
  * (cql_functions.c has the forms and the functions).
  *
- * Not here: static columns, durations, materialized views and user
- * functions. */
+ * Static columns live in a second table, "name static", keyed by the
+ * partition key with a row for each partition: reads join it with the
+ * partition's rows (put_select_from), writes to both are one block.
+ *
+ * Not here: durations, materialized views and user functions. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -72,6 +75,7 @@ typedef struct col {
     const char *full;
     int counter, timeuuid, numeric_keys;
     int hidden;                    /* A system column (write_times.c): no name CQL knows. */
+    int is_static;                 /* A static column: kept in the table's static table. */
     unsigned long id;              /* Its cell's id in the write times (db_cell_id). */
 } col_t;
 
@@ -114,6 +118,17 @@ typedef struct cql {
     const char **marker_names;
     size_t marker_count, marker_room;
     int described;                 /* The statement's table is c->schema and c->name (DB_CQL_TABLE). */
+    /* Static columns: the table "name static", keyed by the partition key,
+     * with a row for each partition (put_static_key), holding the static
+     * columns and their write times; its columns, which statements written
+     * to it use (enter_static); how many of cols are the table's own (the
+     * static ones follow). static_read: a SELECT of such a table, whose
+     * rows' times read as "cql row times" and "cql row expiry". */
+    db_table_t *statics;
+    col_t *static_cols;
+    size_t static_ncols, main_ncols;
+    db_key_layout_t static_layout;
+    int static_read;
 } cql_t;
 
 static int letter(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -982,11 +997,49 @@ static void column_type(cql_t *c, const db_column_t *column, col_t *col)
 static void free_table(cql_t *c)
 {
     db_free(c->db, c->cols);
-    c->cols = NULL;
-    c->ncols = 0;
-    c->table = NULL;
+    db_free(c->db, c->static_cols);
+    c->cols = c->static_cols = NULL;
+    c->ncols = c->static_ncols = c->main_ncols = 0;
+    c->table = c->statics = NULL;
     c->keeps = 0;
     c->default_ttl = 0;
+    c->static_read = 0;
+}
+
+/* A table's columns as col_ts into *out (n of them, room for extra more). */
+static int load_cols(cql_t *c, const db_table_t *t, size_t extra, col_t **out, size_t *n)
+{
+    size_t i;
+    *n = ds_vec_size(&t->columns);
+    *out = (col_t *)db_alloc(c->db, (*n + extra + 1) * sizeof(col_t));
+    if (!*out) {
+        c->status = db_alloc_error(c->db);
+        return 0;
+    }
+    for (i = 0; i < *n; i++) {
+        const db_column_t *column;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        memset(&(*out)[i], 0, sizeof(col_t));
+        (*out)[i].index = i;
+        (*out)[i].name = column->name;
+        (*out)[i].hidden = db_hidden_column(column);
+        (*out)[i].id = db_cell_id(column->name);
+        column_type(c, column, &(*out)[i]);
+    }
+    return 1;
+}
+
+/* The static table of the table key, or NULL. */
+static db_table_t *static_table(cql_t *c, const char *key)
+{
+    char name[160];
+    const char *k;
+    db_table_t **found;
+    if (strlen(key) > 140) return NULL;
+    sprintf(name, "%s static", key);
+    k = name;
+    found = (db_table_t **)ds_rh_map_get(&c->db->catalog, &k);
+    return found && !(*found)->view_text && !(*found)->info && !(*found)->sequence ? *found : NULL;
 }
 
 /* [keyspace.]name, into c->schema, c->name and c->key; the table, if it
@@ -1024,18 +1077,25 @@ static int table_ref(cql_t *c, int must_exist)
     }
     c->table = *found;
     db_key_layout(c->db, c->table, &c->layout);
-    c->ncols = ds_vec_size(&c->table->columns);
-    c->cols = (col_t *)db_alloc(c->db, (c->ncols + 1) * sizeof(col_t));
-    if (!c->cols) { c->status = db_alloc_error(c->db); return 0; }
-    for (i = 0; i < c->ncols; i++) {
-        const db_column_t *column;
-        column = (const db_column_t *)ds_vec_at(&c->table->columns, i);
-        memset(&c->cols[i], 0, sizeof(col_t));
-        c->cols[i].index = i;
-        c->cols[i].name = column->name;
-        c->cols[i].hidden = db_hidden_column(column);
-        c->cols[i].id = db_cell_id(column->name);
-        column_type(c, column, &c->cols[i]);
+    c->statics = static_table(c, c->key);
+    if (c->statics) {
+        if (!load_cols(c, c->statics, 0, &c->static_cols, &c->static_ncols)) return 0;
+        db_key_layout(c->db, c->statics, &c->static_layout);
+    }
+    if (!load_cols(c, c->table, c->static_ncols, &c->cols, &c->ncols)) return 0;
+    c->main_ncols = c->ncols;
+    for (i = 0; c->statics && i < c->static_ncols; i++) {
+        /* The static columns, after the table's own: the static table's
+         * columns that are not its key. */
+        size_t k;
+        if (c->static_cols[i].hidden) continue;
+        for (k = 0; k < c->static_layout.count && c->static_layout.columns[k] != i; k++) {}
+        if (k < c->static_layout.count) continue;
+        c->cols[c->ncols] = c->static_cols[i];
+        c->cols[c->ncols].index = c->ncols;
+        c->cols[c->ncols].is_static = 1;
+        c->static_cols[i].is_static = 1;
+        c->ncols++;
     }
     {
         size_t times, ttl;
@@ -1043,6 +1103,58 @@ static int table_ref(cql_t *c, int must_exist)
         c->default_ttl = c->keeps ? db_default_ttl(c->db, c->table) : 0;
     }
     return 1;
+}
+
+/* Statements written to the static table: c's table is it, until
+ * leave_static puts the table back. */
+typedef struct side {
+    db_table_t *table;
+    char name[64], key[130];
+    db_key_layout_t layout;
+    col_t *cols;
+    size_t ncols;
+    int keeps;
+} side_t;
+
+static void enter_static(cql_t *c, side_t *saved)
+{
+    saved->table = c->table;
+    strcpy(saved->name, c->name);
+    strcpy(saved->key, c->key);
+    saved->layout = c->layout;
+    saved->cols = c->cols;
+    saved->ncols = c->ncols;
+    saved->keeps = c->keeps;
+    c->table = c->statics;
+    if (strlen(c->name) < 56) strcat(c->name, " static");
+    if (strlen(c->key) < 122) strcat(c->key, " static");
+    c->layout = c->static_layout;
+    c->cols = c->static_cols;
+    c->ncols = c->static_ncols;
+    {
+        size_t times, ttl;
+        c->keeps = db_write_times_columns(c->table, &times, &ttl);
+    }
+}
+
+static void leave_static(cql_t *c, const side_t *saved)
+{
+    c->table = saved->table;
+    strcpy(c->name, saved->name);
+    strcpy(c->key, saved->key);
+    c->layout = saved->layout;
+    c->cols = saved->cols;
+    c->ncols = saved->ncols;
+    c->keeps = saved->keeps;
+}
+
+/* The static table's column of a column's name (in enter_static), or NULL. */
+static col_t *static_col(cql_t *c, const col_t *col)
+{
+    size_t i;
+    for (i = 0; i < c->static_ncols; i++)
+        if (!c->static_cols[i].hidden && !strcmp(c->static_cols[i].name, col->name)) return &c->static_cols[i];
+    return NULL;
 }
 
 static col_t *find_col(cql_t *c, const char *name)
@@ -1095,6 +1207,19 @@ static col_t *key_col(cql_t *c, size_t i)
 
 /* In a table that keeps write times (write_times.c), a column as CQL reads
  * it: NULL once its TTL has run out. qualifier: "" or "name.". */
+/* The system column holding a column's expiries: the static table's for
+ * a static column; a SELECT of a table with static columns reads its rows'
+ * as "cql row expiry" (put_select_from), its times as "cql row times". */
+static const char *ttl_of(const cql_t *c, const col_t *col)
+{
+    return c->static_read && !col->is_static ? "\"cql row expiry\"" : "\".ttl\"";
+}
+
+static const char *times_of(const cql_t *c, const col_t *col)
+{
+    return c->static_read && !col->is_static ? "\"cql row times\"" : "\".cql\"";
+}
+
 static void put_col_as(cql_t *c, const col_t *col, const char *qualifier)
 {
     char id[32];
@@ -1106,7 +1231,7 @@ static void put_col_as(cql_t *c, const col_t *col, const char *qualifier)
     sprintf(id, ", %lu, ", col->id);
     put(c, "cql_cell(");
     put(c, qualifier);
-    put(c, "\".ttl\"");
+    put(c, ttl_of(c, col));
     put(c, id);
     put(c, qualifier);
     put_ident(c, col->name);
@@ -1138,11 +1263,40 @@ static void put_alive(cql_t *c, const char *qualifier)
     put(c, "\".cql\"");
     for (i = 0; i < c->ncols; i++) {
         char id[32];
-        if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
+        if (c->cols[i].hidden || c->cols[i].is_static || key_position(c, &c->cols[i]) >= 0) continue;
         sprintf(id, ", %lu, ", c->cols[i].id);
         put(c, id);
         put(c, qualifier);
         put_ident(c, c->cols[i].name);
+    }
+    put(c, "))");
+}
+
+/* Whether a partition's static row is there: a static cell not null and
+ * live (cql_alive alone counts a row without TTLs live, as a row is). */
+static void put_static_alive(cql_t *c)
+{
+    size_t i, k;
+    for (i = k = 0; i < c->ncols; i++) if (c->cols[i].is_static) k++;
+    if (!k) {
+        /* Its static columns all dropped. */
+        put(c, "FALSE");
+        return;
+    }
+    put(c, "(cql_alive(\".ttl\", \".cql\"");
+    for (i = 0; i < c->ncols; i++) {
+        char id[32];
+        if (!c->cols[i].is_static) continue;
+        sprintf(id, ", %lu, ", c->cols[i].id);
+        put(c, id);
+        put_ident(c, c->cols[i].name);
+    }
+    put(c, ") AND (");
+    for (i = k = 0; i < c->ncols; i++) {
+        if (!c->cols[i].is_static) continue;
+        if (k++) put(c, " OR ");
+        put_ident(c, c->cols[i].name);
+        put(c, " IS NOT NULL");
     }
     put(c, "))");
 }
@@ -2337,14 +2491,115 @@ static void table_options(cql_t *c, new_col_t *cols, size_t n, const size_t *key
     (void)n;
 }
 
+/* The statement's table's static table, [keyspace.]"name static". */
+static void put_static_name(cql_t *c)
+{
+    char name[80];
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    sprintf(name, "%.63s static", c->name);
+    put_ident(c, name);
+}
+
+/* The trigger that gives each partition its row of the static table, made
+ * by the first row written to the partition, by CQL or SQL; keys: the
+ * partition key's columns. */
+static void put_static_trigger(cql_t *c, col_t *const *keys, size_t partition)
+{
+    char name[80];
+    size_t i;
+    put(c, "CREATE TRIGGER ");
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    sprintf(name, "%.63s static key", c->name);
+    put_ident(c, name);
+    put(c, " AFTER INSERT ON ");
+    put_table(c);
+    put(c, " REFERENCING NEW ROW AS \"cql new\" FOR EACH ROW INSERT INTO ");
+    put_static_name(c);
+    put(c, " (");
+    for (i = 0; i < partition; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, keys[i]->name);
+    }
+    put(c, ") VALUES (");
+    for (i = 0; i < partition; i++) {
+        if (i) put(c, ", ");
+        put(c, "\"cql new\".");
+        put_ident(c, keys[i]->name);
+    }
+    put(c, ") ON CONFLICT (");
+    for (i = 0; i < partition; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, keys[i]->name);
+    }
+    put(c, ") DO NOTHING; ");
+}
+
+/* CREATE TABLE "name static" (partition key, static columns): cols[0..partition)
+ * the partition key's columns, then the static ones. */
+static void put_static_table(cql_t *c, col_t *const *cols, size_t n, size_t partition, long ttl, int if_not)
+{
+    size_t i;
+    char name[80];
+    put(c, if_not ? "CREATE TABLE IF NOT EXISTS " : "CREATE TABLE ");
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    sprintf(name, "%.63s static", c->name);
+    put_ident(c, name);
+    put(c, " (");
+    for (i = 0; i < n; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, cols[i]->name);
+        put(c, " ");
+        put_column_type(c, c->schema, cols[i]);
+        if (i < partition) put(c, " NOT NULL");
+    }
+    put(c, ", PRIMARY KEY (");
+    for (i = 0; i < partition; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, cols[i]->name);
+    }
+    put(c, ")) WITH (write_times = on");
+    if (ttl > 0) {
+        char number[48];
+        sprintf(number, ", default_time_to_live = %ld", ttl);
+        put(c, number);
+    }
+    if (partition > 1) {
+        db_sql_text_t list;
+        memset(&list, 0, sizeof(list));
+        list.db = c->db;
+        db_sql_add(&list, "(", 1);
+        for (i = 0; i < partition; i++) {
+            if (i) db_sql_add(&list, ", ", 2);
+            put_ident_to(&list, cols[i]->name);
+        }
+        db_sql_add(&list, ")", 1);
+        put(c, ", partition_key = ");
+        db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+        if (list.failed) c->status = db_alloc_error(c->db);
+        db_free(c->db, list.data);
+    }
+    put(c, "); ");
+    put_static_trigger(c, cols, partition);
+}
+
 static void create_table(cql_t *c)
 {
     new_col_t *cols;
     size_t n, i, key[DB_MAX_COLUMNS], nkey, partition;
     unsigned char descending[DB_MAX_COLUMNS];
     char *comment;
-    int if_not, counters, others;
+    int if_not, counters, others, statics;
     long ttl;
+    size_t k0;
     if_not = 0;
     if (take(c, "if")) {
         expect(c, "not");
@@ -2407,8 +2662,17 @@ static void create_table(cql_t *c)
             memset(&cols[n].col, 0, sizeof(col_t));
             cols[n].col.name = cols[n].name;
             if (!describe(c, &cols[n].col, cols[n].type)) break;
-            if (take(c, "static")) { unsupported(c, "static columns are not supported"); break; }
+            if (take(c, "static")) {
+                if (cols[n].col.counter) { unsupported(c, "static counters are not supported"); break; }
+                cols[n].col.is_static = 1;
+            }
             if (take(c, "primary")) {
+                if (cols[n].col.is_static) {
+                    char message[128];
+                    sprintf(message, "Static column %.60s cannot be part of the PRIMARY KEY", cols[n].name);
+                    invalid(c, message);
+                    break;
+                }
                 expect(c, "key");
                 if (nkey) { invalid(c, "multiple PRIMARY KEYs specified"); break; }
                 key[nkey++] = n;
@@ -2427,16 +2691,25 @@ static void create_table(cql_t *c)
         if (cols[key[i]].col.kind && strncmp(cols[key[i]].col.type, "frozen<", 7))
             invalid(c, "a PRIMARY KEY column cannot be a non-frozen collection");
         if (cols[key[i]].col.counter) invalid(c, "a counter cannot be part of the PRIMARY KEY");
+        if (cols[key[i]].col.is_static) {
+            char message[128];
+            sprintf(message, "Static column %.60s cannot be part of the PRIMARY KEY", cols[key[i]].name);
+            invalid(c, message);
+        }
         if (cols[key[i]].col.full) unsupported(c, "tuples and user types cannot be part of the PRIMARY KEY here");
     }
-    counters = others = 0;
+    counters = others = statics = 0;
     for (i = 0; i < n; i++) {
         size_t k;
         for (k = 0; k < nkey && key[k] != i; k++) {}
         if (k < nkey) continue;
         if (cols[i].col.counter) counters++;
         else others++;
+        if (cols[i].col.is_static) statics++;
     }
+    if (c->status == DB_OK && statics && partition == nkey)
+        invalid(c, "Static columns are only useful (and thus allowed) if the table has at least one clustering "
+                "column");
     if (c->status == DB_OK && counters && others) invalid(c, "cannot mix counter and non counter columns in the same table");
     table_options(c, cols, n, key, nkey, partition, descending, &comment, &ttl);
     if (c->status == DB_OK && counters && ttl > 0)
@@ -2451,9 +2724,10 @@ static void create_table(cql_t *c)
     put(c, if_not ? "CREATE TABLE IF NOT EXISTS " : "CREATE TABLE ");
     put_table(c);
     put(c, " (");
-    for (i = 0; i < n; i++) {
+    for (i = 0, k0 = 0; i < n; i++) {
         size_t k;
-        if (i) put(c, ", ");
+        if (cols[i].col.is_static) continue;
+        if (k0++) put(c, ", ");
         put_ident(c, cols[i].name);
         put(c, " ");
         put_column_type(c, c->schema, &cols[i].col);
@@ -2533,6 +2807,15 @@ static void create_table(cql_t *c)
         db_sql_text_literal(&c->out, comment, strlen(comment));
         put(c, "; ");
     }
+    if (statics) {
+        /* The static columns: a table of their own, keyed by the partition
+         * key, with write times as the table's. */
+        col_t *sc[DB_MAX_COLUMNS];
+        size_t m;
+        for (i = 0, m = 0; i < partition; i++) sc[m++] = &cols[key[i]].col;
+        for (i = 0; i < n; i++) if (cols[i].col.is_static) sc[m++] = &cols[i].col;
+        put_static_table(c, sc, m, partition, ttl, if_not);
+    }
     put(c, "END");
     db_free(c->db, cols);
 }
@@ -2541,6 +2824,7 @@ static void create_table(cql_t *c)
 
 static void alter_table(cql_t *c)
 {
+    size_t i0;
     if (!table_ref(c, 1)) return;
     if (take(c, "add")) {
         new_col_t cols[16];
@@ -2556,7 +2840,15 @@ static void alter_table(cql_t *c)
             memset(&cols[n].col, 0, sizeof(col_t));
             cols[n].col.name = cols[n].name;
             if (!describe(c, &cols[n].col, cols[n].type)) return;
-            if (take(c, "static")) { unsupported(c, "static columns are not supported"); return; }
+            if (take(c, "static")) {
+                if (c->layout.partition == c->layout.count) {
+                    invalid(c, "Static columns are only useful (and thus allowed) if the table has at least one "
+                            "clustering column");
+                    return;
+                }
+                if (cols[n].col.counter) { unsupported(c, "static counters are not supported"); return; }
+                cols[n].col.is_static = 1;
+            }
             n++;
             if (!paren || !take_punct(c, ",")) break;
         }
@@ -2565,8 +2857,48 @@ static void alter_table(cql_t *c)
         put(c, "BEGIN ATOMIC ");
         put_domains(c, c->schema, cols, n);
         for (i = 0; i < n; i++) {
+            char name[80];
+            if (cols[i].col.is_static && !c->statics) {
+                /* The first static column: the static table, with a row for
+                 * each partition there is. */
+                col_t *sc[DB_MAX_COLUMNS];
+                size_t m, k;
+                for (k = m = 0; k < c->layout.partition; k++) sc[m++] = key_col(c, k);
+                for (k = i; k < n; k++) if (cols[k].col.is_static) sc[m++] = &cols[k].col;
+                put_static_table(c, sc, m, c->layout.partition, c->default_ttl, 0);
+                put(c, "INSERT INTO ");
+                if (c->schema[0]) {
+                    put_ident(c, c->schema);
+                    put(c, ".");
+                }
+                sprintf(name, "%.63s static", c->name);
+                put_ident(c, name);
+                put(c, " (");
+                for (k = 0; k < c->layout.partition; k++) {
+                    if (k) put(c, ", ");
+                    put_ident(c, key_col(c, k)->name);
+                }
+                put(c, ") SELECT DISTINCT ");
+                for (k = 0; k < c->layout.partition; k++) {
+                    if (k) put(c, ", ");
+                    put_ident(c, key_col(c, k)->name);
+                }
+                put(c, " FROM ");
+                put_table(c);
+                put(c, "; ");
+                for (k = i; k < n; k++) cols[k].col.is_static = cols[k].col.is_static ? 2 : 0;
+                continue;
+            }
+            if (cols[i].col.is_static == 2) continue;
             put(c, "ALTER TABLE ");
-            put_table(c);
+            if (cols[i].col.is_static) {
+                if (c->schema[0]) {
+                    put_ident(c, c->schema);
+                    put(c, ".");
+                }
+                sprintf(name, "%.63s static", c->name);
+                put_ident(c, name);
+            } else put_table(c);
             put(c, " ADD COLUMN ");
             put_ident(c, cols[i].name);
             put(c, " ");
@@ -2590,7 +2922,15 @@ static void alter_table(cql_t *c)
                 return;
             }
             put(c, "ALTER TABLE ");
-            put_table(c);
+            if (col->is_static) {
+                char name[80];
+                if (c->schema[0]) {
+                    put_ident(c, c->schema);
+                    put(c, ".");
+                }
+                sprintf(name, "%.63s static", c->name);
+                put_ident(c, name);
+            } else put_table(c);
             put(c, " DROP COLUMN ");
             put_ident(c, col->name);
             put(c, "; ");
@@ -2600,6 +2940,10 @@ static void alter_table(cql_t *c)
         if (paren) expect_punct(c, ")");
         put(c, "END");
     } else if (take(c, "rename")) {
+        char renamed[DB_MAX_COLUMNS][64];
+        int moved;
+        moved = 0;
+        for (i0 = 0; i0 < c->layout.partition; i0++) strcpy(renamed[i0], key_col(c, i0)->name);
         put(c, "BEGIN ATOMIC ");
         do {
             col_t *col;
@@ -2621,7 +2965,39 @@ static void alter_table(cql_t *c)
             put(c, " TO ");
             put_ident(c, to);
             put(c, "; ");
+            if (c->statics && is_partition(c, col)) {
+                put(c, "ALTER TABLE ");
+                put_static_name(c);
+                put(c, " RENAME COLUMN ");
+                put_ident(c, col->name);
+                put(c, " TO ");
+                put_ident(c, to);
+                put(c, "; ");
+                strcpy(renamed[key_position(c, col)], to);
+                moved = 1;
+            }
         } while (c->status == DB_OK && take(c, "and"));
+        if (moved && c->status == DB_OK) {
+            /* The trigger that keeps the partitions' static rows, by the
+             * key's new names. */
+            col_t keys[DB_MAX_COLUMNS];
+            col_t *pointers[DB_MAX_COLUMNS];
+            char name[80];
+            put(c, "DROP TRIGGER ");
+            if (c->schema[0]) {
+                put_ident(c, c->schema);
+                put(c, ".");
+            }
+            sprintf(name, "%.63s static key", c->name);
+            put_ident(c, name);
+            put(c, "; ");
+            for (i0 = 0; i0 < c->layout.partition; i0++) {
+                keys[i0] = *key_col(c, i0);
+                keys[i0].name = renamed[i0];
+                pointers[i0] = &keys[i0];
+            }
+            put_static_trigger(c, pointers, c->layout.partition);
+        }
         put(c, "END");
     } else if (word(c, "with")) {
         size_t key[1];
@@ -2653,6 +3029,11 @@ static void alter_table(cql_t *c)
             put_table(c);
             sprintf(number, " SET (default_time_to_live = %ld); ", ttl);
             put(c, number);
+            if (c->statics) {
+                put(c, "ALTER TABLE ");
+                put_static_name(c);
+                put(c, number);
+            }
         }
         if (comment) {
             put(c, "COMMENT ON TABLE ");
@@ -3462,15 +3843,22 @@ static void insert_json(cql_t *c)
     if (if_not) put(c, ")");
 }
 
+static void put_insert(cql_t *c, col_t *const *cols, char *const *values, size_t n, int if_not, int marker);
+static void insert_static(cql_t *c, col_t *const *cols, char *const *values, size_t n, int if_not);
+
 static void insert_statement(cql_t *c)
 {
     col_t *cols[DB_MAX_COLUMNS];
     char *values[DB_MAX_COLUMNS];
     size_t n, i, k;
-    int if_not, keys, counter;
+    int if_not, counter;
     expect(c, "into");
     if (!table_ref(c, 1)) return;
     if (take(c, "json")) {
+        if (c->statics) {
+            unsupported(c, "INSERT JSON into a table with static columns is not supported");
+            return;
+        }
         insert_json(c);
         return;
     }
@@ -3507,6 +3895,10 @@ static void insert_statement(cql_t *c)
     for (i = 0; i < c->ncols; i++) if (c->cols[i].counter) counter = 1;
     if (counter) { invalid(c, "INSERT statements are not allowed on counter tables, use UPDATE instead"); return; }
     if (!using_allowed(c, if_not)) return;
+    if (c->statics) {
+        insert_static(c, cols, values, n, if_not);
+        return;
+    }
     for (i = 0; i < c->layout.count; i++) {
         for (k = 0; k < n && cols[k]->index != c->layout.columns[i]; k++) {}
         if (k == n) {
@@ -3522,6 +3914,16 @@ static void insert_statement(cql_t *c)
         put(c, "SELECT COUNT(*) > 0 AS \"[applied]\" FROM NEW TABLE (");
         db_sql_put(&c->columns, "boolean");
     }
+    put_insert(c, cols, values, n, if_not, 1);
+    if (if_not) put(c, ")");
+}
+
+/* INSERT ... ON CONFLICT of the values, the row marker's time written
+ * when marker. */
+static void put_insert(cql_t *c, col_t *const *cols, char *const *values, size_t n, int if_not, int marker)
+{
+    size_t i, k;
+    int keys;
     put(c, "INSERT INTO ");
     put_table(c);
     put(c, " (");
@@ -3538,7 +3940,7 @@ static void insert_statement(cql_t *c)
     if (c->keeps) {
         /* Write times: the row marker and the cells written. */
         char *ids;
-        ids = ids_text(c, cols, n, 1);
+        ids = ids_text(c, cols, n, marker);
         if (!ids) return;
         put(c, ", ");
         put_meta(c, ids, 0);
@@ -3563,7 +3965,122 @@ static void insert_statement(cql_t *c)
             put_ident(c, cols[i]->name);
         }
     }
-    if (if_not) put(c, ")");
+}
+
+/* A statement written as several (to a table with static columns): its
+ * terms holding markers named first, in the statement's order, by the
+ * default of a variable nothing reads, so the markers, each one parameter
+ * (take_markers), come in that order. USING's before the terms when
+ * using_first (UPDATE's), else after them. */
+static void put_prelude(cql_t *c, char *const *texts, size_t n, int using_first)
+{
+    size_t i, written;
+    written = 0;
+    for (i = 0; i < n + 2; i++) {
+        const char *text;
+        size_t at;
+        at = using_first ? (i < 2 ? n + i : i - 2) : i;
+        if (at < n) text = texts[at];
+        else {
+            int ttl;
+            ttl = at == n ? c->ttl_first : !c->ttl_first;
+            text = ttl ? c->using_ttl : c->using_ts;
+        }
+        if (!text || !strstr(text, "?/*cql:")) continue;
+        put(c, written++ ? " AND (" : "DECLARE \"cql markers\" BOOLEAN DEFAULT (");
+        put(c, text);
+        put(c, ") IS NULL");
+    }
+    if (written) put(c, "; ");
+}
+
+/* INSERT into a table with static columns: the static columns into its
+ * static table (with the partition key), the rest as a row, all or none of
+ * the clustering columns given. */
+static void insert_static(cql_t *c, col_t *const *cols, char *const *values, size_t n, int if_not)
+{
+    col_t *main_cols[DB_MAX_COLUMNS], *stat_cols[DB_MAX_COLUMNS];
+    char *main_values[DB_MAX_COLUMNS], *stat_values[DB_MAX_COLUMNS];
+    size_t nm, ns, i, k, clustering, statics, regular;
+    if (if_not) {
+        unsupported(c, "conditional statements on tables with static columns are not supported");
+        return;
+    }
+    clustering = statics = regular = 0;
+    for (i = 0; i < c->layout.count; i++) {
+        for (k = 0; k < n && cols[k]->index != c->layout.columns[i]; k++) {}
+        if (k == n && i < c->layout.partition) {
+            char message[160];
+            sprintf(message, "some partition key parts are missing: %.60s", key_col(c, i)->name);
+            invalid(c, message);
+            return;
+        }
+        if (k < n && i >= c->layout.partition) clustering++;
+    }
+    for (i = 0; i < n; i++) {
+        if (cols[i]->is_static) statics++;
+        else if (key_position(c, cols[i]) < 0) regular++;
+    }
+    if (clustering < c->layout.count - c->layout.partition && (clustering || regular || !statics)) {
+        for (i = c->layout.partition; i < c->layout.count; i++) {
+            for (k = 0; k < n && cols[k]->index != c->layout.columns[i]; k++) {}
+            if (k == n) {
+                char message[160];
+                sprintf(message, "some clustering keys are missing: %.60s", key_col(c, i)->name);
+                invalid(c, message);
+                return;
+            }
+        }
+    }
+    nm = ns = 0;
+    for (i = 0; i < n; i++) {
+        if (cols[i]->is_static || is_partition(c, cols[i])) {
+            stat_cols[ns] = static_col(c, cols[i]);
+            stat_values[ns++] = values[i];
+        }
+        if (!cols[i]->is_static) {
+            main_cols[nm] = cols[i];
+            main_values[nm++] = values[i];
+        }
+    }
+    for (i = 0; i < ns; i++)
+        if (!stat_cols[i]) {
+            invalid(c, "the table's static columns are not as its static table has them");
+            return;
+        }
+    if (!statics || !clustering) {
+        /* One table: one statement. A row's partition gets its row of the
+         * static table from the table's trigger (put_static_trigger). */
+        side_t saved;
+        if (clustering) put_insert(c, main_cols, main_values, nm, 0, 1);
+        else {
+            enter_static(c, &saved);
+            put_insert(c, stat_cols, stat_values, ns, 0, 0);
+            leave_static(c, &saved);
+        }
+        return;
+    }
+    put(c, "BEGIN ATOMIC ");
+    {
+        /* The markers in the columns' order: the row's first, then the
+         * static columns', unless a static one comes before another. */
+        int later;
+        later = 0;
+        for (i = 0; i < n; i++) {
+            if (!cols[i]->is_static && later) break;
+            if (cols[i]->is_static && strstr(values[i], "?/*cql:")) later = 1;
+        }
+        if (i < n) put_prelude(c, values, n, 0);
+    }
+    put_insert(c, main_cols, main_values, nm, 0, 1);
+    put(c, "; ");
+    {
+        side_t saved;
+        enter_static(c, &saved);
+        put_insert(c, stat_cols, stat_values, ns, 0, 0);
+        leave_static(c, &saved);
+    }
+    put(c, "; END");
 }
 
 /* ---- UPDATE -------------------------------------------------------------- */
@@ -3880,13 +4397,16 @@ static void if_clause(cql_t *c, int *exists, char **conditions)
     *conditions = capture_end(c, &saved);
 }
 
+static void put_update_merge(cql_t *c, const assign_t *sets, size_t n, const where_t *w);
+static void update_static(cql_t *c, const assign_t *sets, size_t n, where_t *w, int exists, const char *conditions);
+
 static void update_statement(cql_t *c)
 {
     assign_t sets[DB_MAX_COLUMNS];
     char *values[DB_MAX_COLUMNS], *indexes[DB_MAX_COLUMNS];
     size_t n, i, k;
     where_t *w;
-    int exists, creating;
+    int exists;
     char *conditions;
     if (!table_ref(c, 1)) return;
     using_clause(c);
@@ -3910,6 +4430,12 @@ static void update_statement(cql_t *c)
     where_clause(c, w);
     if_clause(c, &exists, &conditions);
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after UPDATE");
+    if (c->status == DB_OK && c->statics) {
+        update_static(c, sets, n, w, exists, conditions);
+        where_free(c, w);
+        db_free(c->db, w);
+        return;
+    }
     if (c->status == DB_OK) full_key(c, w, 0);
     if (c->status == DB_OK) using_allowed(c, exists || conditions != NULL);
     if (c->status == DB_OK && (exists || conditions)) {
@@ -3993,10 +4519,20 @@ static void update_statement(cql_t *c)
         db_free(c->db, w);
         return;
     }
-    /* MERGE: each term computed once, in the source, in the statement's
-     * order (an element's index before its value, SET before WHERE); the
-     * row's current values when it is there; a missing row made only when
-     * some value would make it, as in Cassandra. */
+    put_update_merge(c, sets, n, w);
+    where_free(c, w);
+    db_free(c->db, w);
+}
+
+/* UPDATE's MERGE: each term computed once, in the source, in the
+ * statement's order (an element's index before its value, SET before
+ * WHERE); the row's current values when it is there; a missing row made
+ * only when some value would make it, as in Cassandra. */
+static void put_update_merge(cql_t *c, const assign_t *sets, size_t n, const where_t *w)
+{
+    char *values[DB_MAX_COLUMNS], *indexes[DB_MAX_COLUMNS];
+    size_t i, k;
+    int creating;
     put(c, "MERGE INTO ");
     put_table(c);
     put(c, " AS \"cql target\" USING (SELECT ");
@@ -4006,11 +4542,7 @@ static void update_statement(cql_t *c)
         char *ids;
         for (i = 0; i < n; i++) assigned[i] = sets[i].col;
         ids = ids_text(c, assigned, n, 0);
-        if (!ids) {
-            where_free(c, w);
-            db_free(c->db, w);
-            return;
-        }
+        if (!ids) return;
         put_meta(c, ids, 1);
         put(c, ", ");
     }
@@ -4038,7 +4570,7 @@ static void update_statement(cql_t *c)
     }
     put(c, " FROM ");
     for (k = 0; k < w->count; k++) {
-        rel_t *r;
+        const rel_t *r;
         char alias[32];
         r = &w->rels[k];
         sprintf(alias, "\"k%d\"", key_position(c, r->col));
@@ -4147,8 +4679,115 @@ static void update_statement(cql_t *c)
         if (c->keeps) put(c, ", \"cql source\".\"w\", \"cql source\".\"x\"");
         put(c, ")");
     }
-    where_free(c, w);
-    db_free(c->db, w);
+}
+
+/* Whether w restricts a clustering column (or a column beyond the key). */
+static int clustering_restricted(cql_t *c, const where_t *w)
+{
+    size_t k;
+    for (k = 0; k < w->count; k++) {
+        const rel_t *r;
+        r = &w->rels[k];
+        if (r->kind == R_TUPLE || (r->col && !is_partition(c, r->col))) return 1;
+    }
+    return 0;
+}
+
+/* The partition key's restrictions only (EQ and IN lists), their columns the
+ * static table's: into out, 0 with the error set otherwise. */
+static int static_where(cql_t *c, const where_t *w, where_t *out)
+{
+    size_t k;
+    out->count = 0;
+    for (k = 0; k < w->count; k++) {
+        const rel_t *r;
+        r = &w->rels[k];
+        if (!r->col || !is_partition(c, r->col)) continue;
+        if (r->kind != R_EQ && r->kind != R_IN) {
+            unsupported(c, "tables with static columns take = and IN (v, ...) on the partition key here");
+            return 0;
+        }
+        out->rels[out->count] = *r;
+        out->rels[out->count].col = static_col(c, r->col);
+        if (!out->rels[out->count].col) { invalid(c, "a partition key column its static table lacks"); return 0; }
+        out->count++;
+    }
+    return 1;
+}
+
+/* UPDATE of a table with static columns: the static columns' assignments a
+ * MERGE into the static table, by the partition key alone; the others the
+ * rows', by the whole key; one block, its markers in the statement's order. */
+static void update_static(cql_t *c, const assign_t *sets, size_t n, where_t *w, int exists, const char *conditions)
+{
+    assign_t main_sets[DB_MAX_COLUMNS], stat_sets[DB_MAX_COLUMNS];
+    char *texts[2 * DB_MAX_COLUMNS + 64 * 8];
+    size_t nm, ns, nt, i, k;
+    where_t *partition;
+    if (exists || conditions) {
+        unsupported(c, "conditional statements on tables with static columns are not supported");
+        return;
+    }
+    nm = ns = 0;
+    for (i = 0; i < n; i++) {
+        if (sets[i].col->is_static) {
+            stat_sets[ns] = sets[i];
+            stat_sets[ns].col = static_col(c, sets[i].col);
+            if (!stat_sets[ns].col) { invalid(c, "a static column its static table lacks"); return; }
+            ns++;
+        } else main_sets[nm++] = sets[i];
+    }
+    if (!nm && clustering_restricted(c, w)) {
+        invalid(c, "Invalid restrictions on clustering columns since the UPDATE statement modifies only static "
+                "columns");
+        return;
+    }
+    if (nm && !full_key(c, w, 0)) return;
+    if (!nm) {
+        for (i = 0; i < c->layout.partition; i++)
+            if (!key_rel(c, w, i)) {
+                char message[160];
+                sprintf(message, "some partition key parts are missing: %.60s", key_col(c, i)->name);
+                invalid(c, message);
+                return;
+            }
+    }
+    for (k = 0; k < w->count; k++)
+        if (w->rels[k].kind == R_IN_MARK) {
+            unsupported(c, "IN ? on the key of a table with static columns is not supported");
+            return;
+        }
+    partition = (where_t *)db_alloc(c->db, sizeof(where_t));
+    if (!partition) { c->status = db_alloc_error(c->db); return; }
+    if (!static_where(c, w, partition)) {
+        db_free(c->db, partition);
+        return;
+    }
+    /* The terms in the statement's order: USING's, SET's, WHERE's. */
+    nt = 0;
+    for (i = 0; i < n; i++) {
+        if (sets[i].kind == A_ELEMENT) texts[nt++] = sets[i].index;
+        texts[nt++] = sets[i].value;
+    }
+    for (k = 0; k < w->count; k++)
+        for (i = 0; i < w->rels[k].nterms && nt < sizeof(texts) / sizeof(texts[0]); i++)
+            texts[nt++] = w->rels[k].terms[i];
+    if (ns && nm) {
+        put(c, "BEGIN ATOMIC ");
+        put_prelude(c, texts, nt, 1);
+    }
+    if (ns) {
+        side_t saved;
+        enter_static(c, &saved);
+        put_update_merge(c, stat_sets, ns, partition);
+        leave_static(c, &saved);
+        if (nm) put(c, "; ");
+    }
+    /* A row made has its partition's row of the static table from the
+     * table's trigger. */
+    if (nm) put_update_merge(c, main_sets, nm, w);
+    if (ns && nm) put(c, "; END");
+    db_free(c->db, partition);
 }
 
 /* ---- DELETE ----------------------------------------------------------------- */
@@ -4227,10 +4866,132 @@ static void delete_at(cql_t *c, const where_t *w, const target_t *targets, size_
     put_merges(c, "\"cql target\".", stamp, n ? "NULL" : "cql_dead('0')");
 }
 
+static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const where_t *w, int exists,
+                             const char *conditions);
+
+/* DELETE from a table with static columns: a partition from both tables,
+ * rows from the table, static columns from the static table by the
+ * partition key alone, the others from the rows; one block, the rows'
+ * statement first, holding every marker the static table's repeats. */
+static void delete_static(cql_t *c, const target_t *targets, size_t n, where_t *w, int exists,
+                          const char *conditions)
+{
+    target_t main_targets[DB_MAX_COLUMNS];
+    col_t *stat[DB_MAX_COLUMNS];
+    size_t nm, ns, i;
+    int clustering;
+    where_t *partition;
+    side_t saved;
+    if (exists || conditions) {
+        unsupported(c, "conditional statements on tables with static columns are not supported");
+        return;
+    }
+    if (c->using_ts || c->batch_ts) {
+        unsupported(c, "DELETE ... USING TIMESTAMP of a table with static columns is not supported");
+        return;
+    }
+    clustering = clustering_restricted(c, w);
+    nm = ns = 0;
+    for (i = 0; i < n; i++) {
+        col_t *col;
+        col = find_col(c, targets[i].name);
+        if (!col) {
+            char message[128];
+            sprintf(message, "undefined column name %.60s", targets[i].name);
+            invalid(c, message);
+            return;
+        }
+        if (!col->is_static) {
+            main_targets[nm++] = targets[i];
+            continue;
+        }
+        if (targets[i].element || targets[i].field) {
+            unsupported(c, "deleting a static column's elements or fields is not supported");
+            return;
+        }
+        stat[ns] = static_col(c, col);
+        if (!stat[ns]) { invalid(c, "a static column its static table lacks"); return; }
+        ns++;
+    }
+    if (ns && !nm && clustering) {
+        invalid(c, "Invalid restrictions on clustering columns since the DELETE statement modifies only static "
+                "columns");
+        return;
+    }
+    if (nm || !n) {
+        if (!full_key(c, w, !n)) return;
+    } else
+        for (i = 0; i < c->layout.partition; i++)
+            if (!key_rel(c, w, i)) {
+                char message[160];
+                sprintf(message, "some partition key parts are missing: %.60s", key_col(c, i)->name);
+                invalid(c, message);
+                return;
+            }
+    if (!using_allowed(c, 0)) return;
+    for (i = 0; i < w->count; i++)
+        if (w->rels[i].kind == R_IN_MARK) {
+            unsupported(c, "IN ? on the key of a table with static columns is not supported");
+            return;
+        }
+    partition = (where_t *)db_alloc(c->db, sizeof(where_t));
+    if (!partition) { c->status = db_alloc_error(c->db); return; }
+    if (!static_where(c, w, partition)) {
+        db_free(c->db, partition);
+        return;
+    }
+    put(c, "BEGIN ATOMIC ");
+    if (!n) {
+        put(c, "DELETE FROM ");
+        put_table(c);
+        put_where(c, w, NULL);
+        put(c, "; ");
+        if (!clustering) {
+            /* The whole partition: its static columns too. */
+            enter_static(c, &saved);
+            put(c, "DELETE FROM ");
+            put_table(c);
+            put_where(c, partition, NULL);
+            put(c, "; ");
+            leave_static(c, &saved);
+        }
+    } else {
+        if (nm) {
+            put_delete_cells(c, main_targets, nm, w, 0, NULL);
+            put(c, "; ");
+        }
+        if (ns) {
+            /* The static cells deleted now: written NULL, with no TTL. */
+            char *ids;
+            enter_static(c, &saved);
+            put(c, "UPDATE ");
+            put_table(c);
+            put(c, " SET ");
+            for (i = 0; i < ns; i++) {
+                put_ident(c, stat[i]->name);
+                put(c, " = NULL, ");
+            }
+            ids = ids_text(c, stat, ns, 0);
+            if (ids) {
+                put(c, "\".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", NULL, cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time())), \".cql\" = cql_merge(\".cql\", cql_stamp(");
+                put(c, ids);
+                put(c, ", cql_write_time()))");
+            }
+            put_where(c, partition, NULL);
+            put(c, "; ");
+            leave_static(c, &saved);
+        }
+    }
+    put(c, "END");
+    db_free(c->db, partition);
+}
+
 static void delete_statement(cql_t *c)
 {
     target_t targets[DB_MAX_COLUMNS];
-    size_t n, i, mark;
+    size_t n;
     where_t *w;
     int exists;
     char *conditions;
@@ -4271,6 +5032,12 @@ static void delete_statement(cql_t *c)
     where_clause(c, w);
     if_clause(c, &exists, &conditions);
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after DELETE");
+    if (c->status == DB_OK && c->statics) {
+        delete_static(c, targets, n, w, exists, conditions);
+        where_free(c, w);
+        db_free(c->db, w);
+        return;
+    }
     if (c->status == DB_OK) full_key(c, w, !n);
     if (c->status == DB_OK) using_allowed(c, exists || conditions != NULL);
     if (c->status == DB_OK && c->keeps && (exists || conditions)) {
@@ -4303,106 +5070,113 @@ static void delete_statement(cql_t *c)
         put_table(c);
         put_where(c, w, conditions);
         if (exists || conditions) put(c, ")");
-    } else if (c->status == DB_OK) {
-        col_t *whole[DB_MAX_COLUMNS];
-        size_t nwhole;
-        nwhole = 0;
-        if (exists || conditions) put(c, "FINAL TABLE (");
-        put(c, "UPDATE ");
-        put_table(c);
-        put(c, " SET ");
-        mark = c->at;
-        for (i = 0; c->status == DB_OK && i < n; i++) {
-            col_t *col;
-            col = find_col(c, targets[i].name);
-            if (!col) {
-                char message[128];
-                sprintf(message, "undefined column name %.60s", targets[i].name);
-                invalid(c, message);
-                break;
-            }
-            if (key_position(c, col) >= 0) {
-                char message[128];
-                sprintf(message, "invalid identifier %.60s for deletion (should not be a PRIMARY KEY part)",
-                        col->name);
-                invalid(c, message);
-                break;
-            }
-            if (i) put(c, ", ");
-            put_ident(c, col->name);
-            put(c, " = ");
-            if (targets[i].field) {
-                /* u.f: the field set to null, a non-frozen user type's. */
-                parts_t parts;
-                char name[64], number[24];
-                size_t k;
-                c->at = targets[i].field;
-                if (col->kind != 'u' || !strncmp(col->type, "frozen<", 7)) {
-                    sprintf(name, "%.60s", col->name);
-                    invalid(c, col->kind == 'u' ? "Frozen UDT column fields cannot be deleted" :
-                            "Invalid deletion of a field: the column is no user type");
-                    break;
-                }
-                if (!ident(c, name) || !composite_parts(c, col, &parts)) {
-                    if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
-                    break;
-                }
-                for (k = 0; k < parts.count && strcmp(parts.name[k], name); k++) {}
-                if (k == parts.count) {
-                    char message[200];
-                    sprintf(message, "UDT column %.60s does not have a field named %.60s", col->name, name);
-                    invalid(c, message);
-                    break;
-                }
-                put(c, "cql_part_set(");
-                put_ident(c, col->name);
-                put(c, ", ");
-                db_sql_text_literal(&c->out, col_full(col), strlen(col_full(col)));
-                sprintf(number, ", %lu, NULL)", (unsigned long)k);
-                put(c, number);
-            } else if (!targets[i].element) {
-                put(c, "NULL");
-                whole[nwhole++] = col;
-            } else {
-                col_t index;
-                c->at = targets[i].element;
-                if (col->kind == 'm') {
-                    element_col(c, col, 'k', &index);
-                    put(c, "cql_map_remove(");
-                    put_ident(c, col->name);
-                    put(c, ", MULTISET[");
-                    term(c, &index);
-                    put(c, col->numeric_keys ? "], TRUE)" : "], FALSE)");
-                } else if (col->kind == 'l') {
-                    memset(&index, 0, sizeof(index));
-                    describe_type(&index, "int");
-                    index.name = "index";
-                    put(c, "cql_list_delete(");
-                    put_ident(c, col->name);
-                    put(c, ", ");
-                    term(c, &index);
-                    put(c, ")");
-                } else invalid(c, "element deletion applies to lists and maps");
-            }
-        }
-        c->at = mark;
-        if (c->status == DB_OK && c->keeps && nwhole) {
-            /* The cells deleted now: written NULL, with no TTL. */
-            char *ids;
-            ids = ids_text(c, whole, nwhole, 0);
-            if (ids) {
-                put(c, ", \".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", NULL, cql_stamp(");
-                put(c, ids);
-                put(c, ", cql_write_time())), \".cql\" = cql_merge(\".cql\", cql_stamp(");
-                put(c, ids);
-                put(c, ", cql_write_time()))");
-            }
-        }
-        put_where(c, w, conditions);
-        if (exists || conditions) put(c, ")");
-    }
+    } else if (c->status == DB_OK) put_delete_cells(c, targets, n, w, exists, conditions);
     where_free(c, w);
     db_free(c->db, w);
+}
+
+/* DELETE of columns or elements: an UPDATE of the rows that sets them
+ * null, or takes the elements out. */
+static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const where_t *w, int exists,
+                             const char *conditions)
+{
+    size_t i, mark;
+    col_t *whole[DB_MAX_COLUMNS];
+    size_t nwhole;
+    nwhole = 0;
+    if (exists || conditions) put(c, "FINAL TABLE (");
+    put(c, "UPDATE ");
+    put_table(c);
+    put(c, " SET ");
+    mark = c->at;
+    for (i = 0; c->status == DB_OK && i < n; i++) {
+        col_t *col;
+        col = find_col(c, targets[i].name);
+        if (!col) {
+            char message[128];
+            sprintf(message, "undefined column name %.60s", targets[i].name);
+            invalid(c, message);
+            break;
+        }
+        if (key_position(c, col) >= 0) {
+            char message[128];
+            sprintf(message, "invalid identifier %.60s for deletion (should not be a PRIMARY KEY part)",
+                    col->name);
+            invalid(c, message);
+            break;
+        }
+        if (i) put(c, ", ");
+        put_ident(c, col->name);
+        put(c, " = ");
+        if (targets[i].field) {
+            /* u.f: the field set to null, a non-frozen user type's. */
+            parts_t parts;
+            char name[64], number[24];
+            size_t k;
+            c->at = targets[i].field;
+            if (col->kind != 'u' || !strncmp(col->type, "frozen<", 7)) {
+                sprintf(name, "%.60s", col->name);
+                invalid(c, col->kind == 'u' ? "Frozen UDT column fields cannot be deleted" :
+                        "Invalid deletion of a field: the column is no user type");
+                break;
+            }
+            if (!ident(c, name) || !composite_parts(c, col, &parts)) {
+                if (c->status == DB_OK) invalid(c, "a user type this front end cannot read");
+                break;
+            }
+            for (k = 0; k < parts.count && strcmp(parts.name[k], name); k++) {}
+            if (k == parts.count) {
+                char message[200];
+                sprintf(message, "UDT column %.60s does not have a field named %.60s", col->name, name);
+                invalid(c, message);
+                break;
+            }
+            put(c, "cql_part_set(");
+            put_ident(c, col->name);
+            put(c, ", ");
+            db_sql_text_literal(&c->out, col_full(col), strlen(col_full(col)));
+            sprintf(number, ", %lu, NULL)", (unsigned long)k);
+            put(c, number);
+        } else if (!targets[i].element) {
+            put(c, "NULL");
+            whole[nwhole++] = col;
+        } else {
+            col_t index;
+            c->at = targets[i].element;
+            if (col->kind == 'm') {
+                element_col(c, col, 'k', &index);
+                put(c, "cql_map_remove(");
+                put_ident(c, col->name);
+                put(c, ", MULTISET[");
+                term(c, &index);
+                put(c, col->numeric_keys ? "], TRUE)" : "], FALSE)");
+            } else if (col->kind == 'l') {
+                memset(&index, 0, sizeof(index));
+                describe_type(&index, "int");
+                index.name = "index";
+                put(c, "cql_list_delete(");
+                put_ident(c, col->name);
+                put(c, ", ");
+                term(c, &index);
+                put(c, ")");
+            } else invalid(c, "element deletion applies to lists and maps");
+        }
+    }
+    c->at = mark;
+    if (c->status == DB_OK && c->keeps && nwhole) {
+        /* The cells deleted now: written NULL, with no TTL. */
+        char *ids;
+        ids = ids_text(c, whole, nwhole, 0);
+        if (ids) {
+            put(c, ", \".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", NULL, cql_stamp(");
+            put(c, ids);
+            put(c, ", cql_write_time())), \".cql\" = cql_merge(\".cql\", cql_stamp(");
+            put(c, ids);
+            put(c, ", cql_write_time()))");
+        }
+    }
+    put_where(c, w, conditions);
+    if (exists || conditions) put(c, ")");
 }
 
 /* ---- SELECT ----------------------------------------------------------------- */
@@ -4710,6 +5484,65 @@ static void json_name(cql_t *c, const selector_t *sel, char *out)
     out[n] = '\0';
 }
 
+/* SELECT's FROM and WHERE. A table with static columns is read from its
+ * static table, which has a row for each partition, each joined with the
+ * partition's live rows; a partition with none is its static columns
+ * alone, while one is live and no clustering or other column is
+ * restricted, as in Cassandra. The rows' times are "cql row times" and
+ * "cql row expiry" there (a derived table shows no name beginning with a
+ * period), the static columns' ".cql" and ".ttl". */
+static void put_select_from(cql_t *c, where_t *w)
+{
+    size_t i;
+    db_sql_text_t saved;
+    char *visible;
+    if (!c->statics) {
+        put_table(c);
+        put_where(c, w, c->keeps ? alive_text(c, "") : NULL);
+        return;
+    }
+    if (c->schema[0]) {
+        put_ident(c, c->schema);
+        put(c, ".");
+    }
+    {
+        char name[80];
+        sprintf(name, "%.63s static", c->name);
+        put_ident(c, name);
+    }
+    put(c, " AS ");
+    put_ident(c, c->name);
+    put(c, " LEFT JOIN LATERAL (SELECT ");
+    for (i = 0; i < c->main_ncols; i++) {
+        if (c->cols[i].hidden || is_partition(c, &c->cols[i])) continue;
+        put_ident(c, c->cols[i].name);
+        put(c, ", ");
+    }
+    put(c, "\"cql row\".\".cql\" AS \"cql row times\", \"cql row\".\".ttl\" AS \"cql row expiry\" FROM ");
+    put_table(c);
+    put(c, " AS \"cql row\" WHERE ");
+    for (i = 0; i < c->layout.partition; i++) {
+        put(c, "\"cql row\".");
+        put_ident(c, key_col(c, i)->name);
+        put(c, " = ");
+        put_ident(c, c->name);
+        put(c, ".");
+        put_ident(c, key_col(c, i)->name);
+        put(c, " AND ");
+    }
+    put_alive(c, "\"cql row\".");
+    put(c, ") AS \"cql rows\" ON TRUE");
+    /* A row of the partition, or its static columns while one is live. */
+    capture_begin(c, &saved);
+    put(c, "(");
+    put_ident(c, key_col(c, c->layout.partition)->name);
+    put(c, " IS NOT NULL OR ");
+    put_static_alive(c);
+    put(c, ")");
+    visible = capture_end(c, &saved);
+    put_where(c, w, visible);
+}
+
 static void select_statement(cql_t *c)
 {
     selector_t *sel;
@@ -4744,6 +5577,7 @@ static void select_statement(cql_t *c)
         return;
     }
     if (!table_ref(c, 1)) return;
+    c->static_read = c->statics != NULL;
     from_at = c->at;
     c->at = select_at;
     room = c->ncols + 8;
@@ -4767,19 +5601,25 @@ static void select_statement(cql_t *c)
             sel[nsel].col = key_col(c, i);
             nsel++;
         }
-        for (;;) {
-            col_t *next;
-            next = NULL;
-            for (i = 0; i < c->ncols; i++) {
-                if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0) continue;
-                if (nsel && sel[nsel - 1].col && key_position(c, sel[nsel - 1].col) < 0 &&
-                    strcmp(c->cols[i].name, sel[nsel - 1].col->name) <= 0) continue;
-                if (!next || strcmp(c->cols[i].name, next->name) < 0) next = &c->cols[i];
+        for (k = 0; k < 2; k++) {
+            /* The static columns by name, then the others, as Cassandra. */
+            const col_t *last;
+            last = NULL;
+            for (;;) {
+                col_t *next;
+                next = NULL;
+                for (i = 0; i < c->ncols; i++) {
+                    if (c->cols[i].hidden || key_position(c, &c->cols[i]) >= 0 || c->cols[i].is_static != !k)
+                        continue;
+                    if (last && strcmp(c->cols[i].name, last->name) <= 0) continue;
+                    if (!next || strcmp(c->cols[i].name, next->name) < 0) next = &c->cols[i];
+                }
+                if (!next || nsel >= room) break;
+                memset(&sel[nsel], 0, sizeof(selector_t));
+                sel[nsel].col = next;
+                last = next;
+                nsel++;
             }
-            if (!next || nsel >= room) break;
-            memset(&sel[nsel], 0, sizeof(selector_t));
-            sel[nsel].col = next;
-            nsel++;
         }
     } else {
         while (c->status == DB_OK) {
@@ -4868,7 +5708,13 @@ static void select_statement(cql_t *c)
                     if (message[0]) invalid(c, message);
                     else if (!c->keeps) put(c, ttl ? "CAST(NULL AS INTEGER)" : "CAST(NULL AS BIGINT)");
                     else {
-                        put(c, ttl ? "cql_ttl(\".ttl\", " : "cql_writetime(\".cql\", \".ttl\", ");
+                        put(c, ttl ? "cql_ttl(" : "cql_writetime(");
+                        if (!ttl) {
+                            put(c, times_of(c, col));
+                            put(c, ", ");
+                        }
+                        put(c, ttl_of(c, col));
+                        put(c, ", ");
                         sprintf(id, "%lu, ", col->id);
                         put(c, id);
                         put_ident(c, col->name);
@@ -5049,12 +5895,17 @@ static void select_statement(cql_t *c)
     if (c->status == DB_OK && order_given && !partition_eq)
         invalid(c, "ORDER BY is only supported when the partition key is restricted by an EQ or an IN");
     if (c->status == DB_OK && distinct) {
-        for (i = 0; i < nsel; i++)
+        size_t keys;
+        for (i = keys = 0; i < nsel; i++) {
+            if (sel[i].col && sel[i].col->is_static) continue;
             if (!sel[i].col || !is_partition(c, sel[i].col)) {
-                invalid(c, "SELECT DISTINCT queries must only request partition key columns");
+                invalid(c, "SELECT DISTINCT queries must only request partition key columns and/or static columns "
+                        "(not clustering columns)");
                 break;
             }
-        if (c->status == DB_OK && nsel != c->layout.partition)
+            keys++;
+        }
+        if (c->status == DB_OK && keys != c->layout.partition)
             invalid(c, "SELECT DISTINCT queries must request all the partition key columns");
     }
     if (c->status != DB_OK) goto done;
@@ -5123,6 +5974,7 @@ static void select_statement(cql_t *c)
             put_ident(c, c->cols[i].name);
             put(c, ", ");
         }
+        if (c->statics) put(c, "\"cql row times\", \"cql row expiry\", ");
         put(c, "ROW_NUMBER() OVER (PARTITION BY ");
         for (i = 0; i < c->layout.partition; i++) {
             if (i) put(c, ", ");
@@ -5136,16 +5988,12 @@ static void select_statement(cql_t *c)
             }
         }
         put(c, ") AS \"cql rank\" FROM ");
-        put_table(c);
-        put_where(c, w, c->keeps ? alive_text(c, "") : NULL);
+        put_select_from(c, w);
         put(c, ") AS ");
         put_ident(c, c->name);
         put(c, " WHERE \"cql rank\" <= ");
         put(c, per_partition);
-    } else {
-        put_table(c);
-        put_where(c, w, c->keeps ? alive_text(c, "") : NULL);
-    }
+    } else put_select_from(c, w);
     if (distinct || ngroup) {
         size_t count;
         count = distinct ? c->layout.partition : ngroup;
@@ -5614,8 +6462,14 @@ static void drop_statement(cql_t *c)
     } else if (take(c, "table") || take(c, "columnfamily")) {
         if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
         if (!table_ref(c, !if_exists)) return;
+        if (c->statics) {
+            put(c, "BEGIN ATOMIC DROP TABLE ");
+            put_static_name(c);
+            put(c, "; ");
+        }
         put(c, if_exists ? "DROP TABLE IF EXISTS " : "DROP TABLE ");
         put_table(c);
+        if (c->statics) put(c, "; END");
     } else if (take(c, "index")) {
         db_table_t *owner;
         db_unique_t *unique;
@@ -5691,6 +6545,11 @@ static void batch_statement(cql_t *c)
             inner.in_batch = 1;
             inner.batch_ts = c->using_ts;
             inner.out.db = c->db;
+            /* The batch's markers, numbered across its statements: one
+             * repeated in a statement written as several is one parameter. */
+            inner.marker_names = c->marker_names;
+            inner.marker_count = c->marker_count;
+            inner.marker_room = c->marker_room;
             /* The inner statement sees K_END at its end. */
             {
                 token_t saved_token;
@@ -5698,6 +6557,18 @@ static void batch_statement(cql_t *c)
                 c->tok[end].kind = K_END;
                 statement(&inner);
                 c->tok[end] = saved_token;
+            }
+            {
+                size_t k, first;
+                first = c->marker_count;
+                c->marker_names = inner.marker_names;
+                c->marker_count = inner.marker_count;
+                c->marker_room = inner.marker_room;
+                /* The names the statement kept, kept by the batch. */
+                for (k = first; k < c->marker_count; k++) {
+                    c->marker_names[k] = keep(c, c->marker_names[k], strlen(c->marker_names[k]));
+                    if (!c->marker_names[k]) c->marker_names[k] = "";
+                }
             }
             if (inner.status == DB_OK && inner.out.failed) inner.status = db_alloc_error(c->db);
             if (inner.status != DB_OK) c->status = inner.status;
@@ -5770,8 +6641,14 @@ static void statement(cql_t *c)
     else if (take(c, "truncate")) {
         if (!take(c, "table")) take(c, "columnfamily");
         if (!table_ref(c, 1)) return;
+        if (c->statics) {
+            put(c, "BEGIN ATOMIC TRUNCATE TABLE ");
+            put_static_name(c);
+            put(c, "; ");
+        }
         put(c, "TRUNCATE TABLE ");
         put_table(c);
+        if (c->statics) put(c, "; END");
     } else fail(c, "expected a CQL statement");
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after the statement");
 }
@@ -5784,7 +6661,8 @@ static db_status_t take_markers(cql_t *c, int explain)
     db_sql_text_t types, names;
     char *sql;
     size_t i, k, n;
-    int markers;
+    int markers, named;
+    unsigned char *seen;
     for (i = 0; i < 4; i++) {
         db_free(c->db, c->db->cql_info[i]);
         c->db->cql_info[i] = NULL;
@@ -5795,6 +6673,28 @@ static db_status_t take_markers(cql_t *c, int explain)
     sql = c->out.data;
     n = c->out.size;
     markers = 0;
+    named = 0;
+    seen = NULL;
+    if (sql && c->marker_count) {
+        /* A marker the SQL holds more than once (a statement written as
+         * several, a table's static columns' among them): each becomes
+         * $cqlN, one parameter wherever it is, in the order the markers
+         * first appear (put_prelude puts them in the statement's order). */
+        seen = (unsigned char *)db_alloc(c->db, c->marker_count);
+        if (!seen) return db_alloc_error(c->db);
+        memset(seen, 0, c->marker_count);
+        for (i = 0; i + 7 <= n; i++) {
+            size_t end, hash;
+            unsigned long number;
+            if (sql[i] != '?' || memcmp(sql + i + 1, "/*cql:", 6)) continue;
+            for (end = i + 7; end + 1 < n && !(sql[end] == '*' && sql[end + 1] == '/'); end++) {}
+            for (hash = end; hash > i + 7 && sql[hash - 1] != '#'; hash--) {}
+            if (hash <= i + 7) continue;
+            number = strtoul(sql + hash, NULL, 10);
+            if (number < c->marker_count && seen[number]++) named = 1;
+        }
+        memset(seen, 0, c->marker_count);
+    }
     for (i = 0, k = 0; sql && i < n; ) {
         if (sql[i] == '\'' || sql[i] == '"') {
             /* A literal or a name, its doubled quotes included; E'..'
@@ -5824,21 +6724,33 @@ static db_status_t take_markers(cql_t *c, int explain)
         } else if (sql[i] == '?' && i + 7 <= n && !memcmp(sql + i + 1, "/*cql:", 6)) {
             size_t end, hash;
             unsigned long number;
+            int first;
             for (end = i + 7; end + 1 < n && !(sql[end] == '*' && sql[end + 1] == '/'); end++) {}
             for (hash = end; hash > i + 7 && sql[hash - 1] != '#'; hash--) {}
-            if (markers++) {
-                db_sql_put(&types, "\n");
-                db_sql_put(&names, "\n");
+            number = hash > i + 7 ? strtoul(sql + hash, NULL, 10) : (unsigned long)-1;
+            /* Seen already: the same parameter, no line of its own. */
+            first = !named || number >= c->marker_count || !seen[number]++;
+            if (first) {
+                if (markers++) {
+                    db_sql_put(&types, "\n");
+                    db_sql_put(&names, "\n");
+                }
+                if (hash > i + 7) {
+                    db_sql_add(&types, sql + i + 7, hash - 1 - (i + 7));
+                    if (number < c->marker_count) db_sql_put(&names, c->marker_names[number]);
+                } else db_sql_add(&types, sql + i + 7, end - (i + 7));
             }
-            if (hash > i + 7) {
-                db_sql_add(&types, sql + i + 7, hash - 1 - (i + 7));
-                number = strtoul(sql + hash, NULL, 10);
-                if (number < c->marker_count) db_sql_put(&names, c->marker_names[number]);
-            } else db_sql_add(&types, sql + i + 7, end - (i + 7));
-            sql[k++] = '?';
+            if (named && number < c->marker_count) {
+                /* $cqlN is never longer than the tag it replaces. */
+                char mark[32];
+                sprintf(mark, "$cql%lu", number);
+                memcpy(sql + k, mark, strlen(mark));
+                k += strlen(mark);
+            } else sql[k++] = '?';
             i = end + 2;
         } else sql[k++] = sql[i++];
     }
+    db_free(c->db, seen);
     if (sql) {
         sql[k] = '\0';
         c->out.size = k;
