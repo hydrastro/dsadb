@@ -145,7 +145,9 @@ db.close()
 ```
 
 `connect` also takes `reader=True` (a live directory, read-only),
-`sort_memory` (bytes) and `timeout` (seconds a statement may run).
+`sort_memory` (bytes), `timeout` (seconds a statement may run) and
+`max_prepared_transactions` (how many prepared transactions two-phase
+commit keeps; 0, the default, turns `PREPARE TRANSACTION` off).
 `results()` returns every result of a statement, as a `CALL` of a
 procedure with result sets has; `integrity_check()` and `set_clock()`
 mirror their C counterparts, and a connection is a context manager.

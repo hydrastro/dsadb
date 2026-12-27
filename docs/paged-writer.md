@@ -574,12 +574,23 @@ updated a third of them (a 722 MB store, peak 62 MB) and committed in
 rows and rolling back took 18 s (peak 64 MB). Killed right after the
 commit, the store reopened under 64 MiB with every row (peak 51 MB);
 killed before it, with none of them. The alternating-table test commits 20,000
-single-row updates under 2 MiB. Savepoints, payload checksums, WAL frame
+single-row updates under 2 MiB. Under 16 MiB, a transaction of 600
+rounds, each a savepoint, an UPDATE of 4,000 rows, an INSERT of 3,000
+and every third round a DELETE, every seventh rolled back to its
+savepoint (1.8 million rows inserted in all), committed in 13.5 s at a
+peak of 16.7 MB and reopened with every row: a savepoint costs a mark
+(96 bytes, given back when it is released or rolled back past), and its
+undo goes to pages with the rest. Payload checksums, WAL frame
 locations, per-table state, rows of statements that hold them all,
-RETURNING batches and optional change-stream capture can still exhaust
-memory. `make test-paged-undo` checks interleaved writes, nested
-savepoints, process exit, encrypted undo and private page errors. `tests/paged_batches.py` compares batched statements with a
-resident copy, failing batches and rollbacks from undo pages included.
+RETURNING batches and optional change-stream capture still grow with a
+transaction, and `PREPARE TRANSACTION` needs a resident writer.
+`make test-paged-undo` checks interleaved writes, nested savepoints,
+process exit, encrypted undo and private page errors.
+`tests/paged_batches.py` compares batched statements with a resident
+copy, failing batches and rollbacks from undo pages included, and
+`tests/transaction_memory.py` runs 160 such rounds, nested savepoints
+released among them, against a resident copy, and kills one before its
+commit.
 
 `db_paged_spill_stats` and Python `db.paged_spill_stats` report the
 threshold, current and maximum logical file bytes, file count and cumulative

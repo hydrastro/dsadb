@@ -2759,10 +2759,10 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
 {
     static char *names[] = {"snapshot", "load", "live", "reader", "memory_limit", "sort_memory", "timeout",
                             "buffer_pool", "paged_write", "write_memory", "temp_directory", "write_spill_limit",
-                            "key", "key_iterations", "page_compression", NULL};
+                            "key", "key_iterations", "page_compression", "max_prepared_transactions", NULL};
     const char *snapshot, *load, *live, *temp_directory, *key_data;
     int reader, paged_write;
-    Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit, key_size;
+    Py_ssize_t memory_limit, sort_memory, buffer_pool, write_memory, write_spill_limit, key_size, max_prepared;
     unsigned long key_iterations;
     const char *page_compression;
     PyObject *timeout, *key;
@@ -2773,14 +2773,14 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     (void)self;
     snapshot = load = live = temp_directory = NULL;
     reader = paged_write = 0;
-    memory_limit = sort_memory = buffer_pool = write_memory = write_spill_limit = -1;
+    memory_limit = sort_memory = buffer_pool = write_memory = write_spill_limit = max_prepared = -1;
     timeout = key = NULL;
     key_iterations = 0;
     page_compression = NULL;
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnznOkz:connect", names, &snapshot, &load,
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|$zzzpnnOnpnznOkzn:connect", names, &snapshot, &load,
                                      &live, &reader, &memory_limit, &sort_memory, &timeout, &buffer_pool, &paged_write,
                                      &write_memory, &temp_directory, &write_spill_limit, &key, &key_iterations,
-                                     &page_compression))
+                                     &page_compression, &max_prepared))
         return NULL;
     if (page_compression && strcmp(page_compression, "lz4") && strcmp(page_compression, "off")) {
         PyErr_SetString(PyExc_ValueError, "page_compression is 'lz4' or 'off'");
@@ -2871,6 +2871,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
         return NULL;
     }
     if (sort_memory >= 0) db_set_sort_memory(db, (size_t)sort_memory);
+    if (max_prepared >= 0) db_set_max_prepared_transactions(db, (long)max_prepared);
     c = PyObject_New(Connection, &ConnectionType);
     if (!c) { db_close(db); return NULL; }
     c->db = db;

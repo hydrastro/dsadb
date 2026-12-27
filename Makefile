@@ -553,6 +553,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/io_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/engine_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/prepared_waits.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/transaction_memory.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/server_profile.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/background_server.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/vacuum_server.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)

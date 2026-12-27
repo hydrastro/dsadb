@@ -250,8 +250,13 @@ privileges and policies and ranks exactly.
   64 MiB, a transaction of 2.5 million inserts and 833,000 updates (a
   722 MB store) commits, rolls back, and recovers after a kill before
   or after its commit. A transaction alternating 20,000 updates over two
-  tables commits under 2 MiB. Savepoints, WAL frame locations, prepared
-  state and resident sessions still depend on available memory.
+  tables commits under 2 MiB, and one of 600 savepoints with 1.8 million
+  inserts and 2.4 million updates, a seventh of them rolled back to their
+  savepoints, under 16 MiB. Prepared transactions wait in their files,
+  not in memory ([two-phase commit](server.md#two-phase-commit-parallel-scans-and-logical-replication)).
+  Left: `PREPARE TRANSACTION` on a paged writer (it needs a resident
+  one), and WAL frame locations and resident sessions, which still grow
+  with what they hold.
 - **Write-optimized tables (W03).** A paged writer's tail is the LSM
   tree's: recent changes in memory, then [durable runs](paged-writer.md#durable-runs)
   (sorted, with slot bitmaps and Bloom filters, merged four of a size at

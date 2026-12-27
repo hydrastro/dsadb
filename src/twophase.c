@@ -8,7 +8,9 @@
  * of its journal (db_delta_capture), in a file of the live directory's
  * dsadb.prepared/, written and synced before PREPARE returns. The
  * transaction then leaves the tables (undone, as a rollback), and the
- * session is free. What it wrote stays held: the tables it changed and
+ * session is free. The segment is the file's alone: memory keeps a
+ * prepared transaction's name, owner and held tables, and COMMIT PREPARED
+ * reads the segment back (a store without a directory keeps it). What it wrote stays held: the tables it changed and
  * their foreign-key neighbours, either way, take no other change until it
  * ends (55P03), and VACUUM waits, so the kept segment still applies.
  *
@@ -49,8 +51,8 @@ typedef struct db_prepared_xact {
     unsigned long high, low;        /* The marker as two 32-bit halves. */
     double prepared_at;
     unsigned long xid;
-    unsigned char *bytes;           /* The commit's segment, or NULL for none. */
-    size_t size;
+    unsigned char *bytes;           /* The commit's segment, NULL when the file has it (or none). */
+    size_t size;                    /* Its bytes, in memory or in the file. */
     ds_vec_t held;                  /* char *: names of the tables held. */
 } db_prepared_xact_t;
 
@@ -273,7 +275,8 @@ static db_status_t write_file(db_t *db, const db_prepared_xact_t *p)
 {
     buffer_t b;
     char name[40], temporary[48];
-    unsigned long seconds, micros;
+    unsigned char tail[4];
+    unsigned long seconds, micros, crc;
     size_t i;
     int dir, fd, ok;
     memset(&b, 0, sizeof(b));
@@ -294,12 +297,13 @@ static db_status_t write_file(db_t *db, const db_prepared_xact_t *p)
     add32(&b, (unsigned long)ds_vec_size(&p->held));
     for (i = 0; i < ds_vec_size(&p->held); i++) add_text(&b, *(char **)ds_vec_at((ds_vec_t *)&p->held, i));
     add32(&b, (unsigned long)p->size);
-    add(&b, p->bytes, p->size);
-    add32(&b, db_crc32(0, b.data, b.used));
     if (b.failed) {
         db_free(db, b.data);
         return db_alloc_error(db);
     }
+    /* The header, then the segment as it is, then their CRC. */
+    crc = db_crc32(db_crc32(0, b.data, b.used), p->bytes, p->size);
+    put32(tail, crc);
     sprintf(name, "%s.prepared", p->marker);
     sprintf(temporary, "%s.new", p->marker);
     dir = prepared_dir(db, 1);
@@ -308,7 +312,8 @@ static db_status_t write_file(db_t *db, const db_prepared_xact_t *p)
         fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         ok = fd >= 0;
         if (ok) {
-            ok = write_all(fd, b.data, b.used) == 0 && sync_fd(fd) == 0;
+            ok = write_all(fd, b.data, b.used) == 0 && (!p->size || write_all(fd, p->bytes, p->size) == 0) &&
+                 write_all(fd, tail, 4) == 0 && sync_fd(fd) == 0;
             (void)close(fd);
         }
         ok = ok && renameat(dir, temporary, dir, name) == 0 && sync_fd(dir) == 0;
@@ -329,6 +334,133 @@ static db_status_t remove_file(db_t *db, const db_prepared_xact_t *p)
     ok = (unlinkat(dir, name, 0) == 0 || errno == ENOENT) && sync_fd(dir) == 0;
     (void)close(dir);
     return ok ? DB_OK : db_fail(db, DB_IO, 0, "cannot remove the prepared transaction's file");
+}
+
+/* ---- reading a prepared file -------------------------------------------- */
+
+static db_status_t hold(db_t *db, db_prepared_xact_t *p, const char *name);
+
+/* A prepared file read in order, a piece at a time: every byte but the
+ * last four goes through the CRC, which those four must match. */
+typedef struct file_reader {
+    int fd;
+    unsigned long crc;
+    unsigned long left;             /* Bytes before the CRC not read yet. */
+    int failed;
+} file_reader_t;
+
+static int take(file_reader_t *r, void *out, size_t n)
+{
+    unsigned char *p;
+    ssize_t got;
+    p = (unsigned char *)out;
+    if (r->failed || n > r->left) {
+        r->failed = 1;
+        return 0;
+    }
+    while (n) {
+        got = read(r->fd, p, n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            r->failed = 1;
+            return 0;
+        }
+        r->crc = db_crc32(r->crc, p, (size_t)got);
+        p += got;
+        n -= (size_t)got;
+        r->left -= (unsigned long)got;
+    }
+    return 1;
+}
+
+static int take32(file_reader_t *r, unsigned long *out)
+{
+    unsigned char b[4];
+    if (!take(r, b, 4)) return 0;
+    *out = get32(b);
+    return 1;
+}
+
+static int take_text(file_reader_t *r, char *out, size_t room)
+{
+    unsigned long n;
+    if (!take32(r, &n)) return 0;
+    if (n >= room) {
+        r->failed = 1;
+        return 0;
+    }
+    if (!take(r, out, n)) return 0;
+    out[n] = '\0';
+    return 1;
+}
+
+static int take_skip(file_reader_t *r, unsigned long n)
+{
+    unsigned char chunk[4096];
+    size_t k;
+    while (n) {
+        k = n < sizeof(chunk) ? (size_t)n : sizeof(chunk);
+        if (!take(r, chunk, k)) return 0;
+        n -= k;
+    }
+    return 1;
+}
+
+/* All read, and the CRC matches. */
+static int take_end(file_reader_t *r)
+{
+    unsigned char b[4];
+    ssize_t got;
+    if (r->failed || r->left) return 0;
+    do { got = read(r->fd, b, 4); } while (got < 0 && errno == EINTR);
+    return got == 4 && get32(b) == (r->crc & 0xFFFFFFFFUL);
+}
+
+/* The file of p (its marker), open for reading at its start. */
+static int open_file(db_t *db, const char *marker, file_reader_t *r)
+{
+    char name[40];
+    struct stat info;
+    int dir;
+    memset(r, 0, sizeof(*r));
+    r->fd = -1;
+    dir = prepared_dir(db, 0);
+    if (dir < 0) return 0;
+    sprintf(name, "%s.prepared", marker);
+    r->fd = openat(dir, name, O_RDONLY);
+    (void)close(dir);
+    if (r->fd < 0) return 0;
+    if (fstat(r->fd, &info) != 0 || info.st_size < 48 || info.st_size > 0x40000000L) {
+        (void)close(r->fd);
+        r->fd = -1;
+        return 0;
+    }
+    r->left = (unsigned long)info.st_size - 4;
+    return 1;
+}
+
+/* The header up to the segment's length: into q (its held tables too,
+ * when held). */
+static int take_header(db_t *db, file_reader_t *r, db_prepared_xact_t *q, int held, unsigned long *size,
+                       db_status_t *status)
+{
+    unsigned char magic[4];
+    unsigned long version, high_s, low_s, micros, high_x, low_x, count, i;
+    char text[GID_LIMIT];
+    int ok;
+    version = high_s = low_s = micros = high_x = low_x = count = 0;
+    ok = take(r, magic, 4) && !memcmp(magic, FILE_MAGIC, 4) && take32(r, &version) && version == 1 &&
+         take32(r, &q->high) && take32(r, &q->low) && take32(r, &high_s) && take32(r, &low_s) &&
+         take32(r, &micros) && take32(r, &high_x) && take32(r, &low_x) && take_text(r, q->owner, sizeof(q->owner)) &&
+         take_text(r, q->gid, sizeof(q->gid)) && take32(r, &count);
+    for (i = 0; ok && i < count && *status == DB_OK; i++) {
+        ok = take_text(r, text, sizeof(text));
+        if (ok && held) *status = hold(db, q, text);
+    }
+    ok = ok && take32(r, size) && *size == r->left;
+    q->prepared_at = (double)(((high_s << 16) << 16) | low_s) + (double)micros / 1e6;
+    q->xid = ((high_x << 16) << 16) | low_x;
+    return ok;
 }
 
 /* ---- markers ----------------------------------------------------------- */
@@ -514,7 +646,14 @@ db_status_t db_prepare_transaction(db_stmt_t *stmt)
     new_marker(p);
     status = db_delta_capture(db, &p->bytes, &p->size);
     if (status == DB_OK) status = hold_tables(db, p);
-    if (status == DB_OK && db_live_directory(db) >= 0) status = write_file(db, p);
+    if (status == DB_OK && db_live_directory(db) >= 0) {
+        status = write_file(db, p);
+        /* The file keeps the segment from now on. */
+        if (status == DB_OK) {
+            db_free(db, p->bytes);
+            p->bytes = NULL;
+        }
+    }
     if (status == DB_OK && ds_vec_push(&db->prepared_xacts, &p) != DS_OK) {
         (void)remove_file(db, p);
         status = db_alloc_error(db);
@@ -532,21 +671,47 @@ db_status_t db_prepare_transaction(db_stmt_t *stmt)
 
 /* ---- COMMIT PREPARED, ROLLBACK PREPARED ----------------------------------- */
 
+/* The segment's records count and records, from the file, into place:
+ * count at its start, the records at records. */
+static db_status_t load(db_t *db, const db_prepared_xact_t *p, unsigned long *count, unsigned char *records)
+{
+    db_prepared_xact_t q;
+    file_reader_t r;
+    db_status_t status;
+    unsigned long size;
+    int ok;
+    if (!open_file(db, p->marker, &r)) return db_fail(db, DB_IO, 0, "cannot read a prepared transaction's file");
+    memset(&q, 0, sizeof(q));
+    status = DB_OK;
+    ok = take_header(db, &r, &q, 0, &size, &status) && q.high == p->high && q.low == p->low && size == p->size &&
+         take32(&r, count) && take(&r, records, p->size - 4) && take_end(&r);
+    (void)close(r.fd);
+    return ok ? DB_OK : db_fail(db, DB_CORRUPT, 0, "a prepared transaction's file is damaged");
+}
+
 static db_status_t apply(db_t *db, db_prepared_xact_t *p)
 {
     unsigned char *segment, *own;
+    unsigned long count;
     size_t size;
     db_status_t status;
     if (p->size < 4) return DB_OK;
+    count = 0;
     /* The records with the marker first: one more record. */
     size = p->size + 9;
     segment = (unsigned char *)db_alloc(db, 2 * size);
     if (!segment) return db_alloc_error(db);
-    put32(segment, get32(p->bytes) + 1);
+    if (p->bytes) {
+        count = get32(p->bytes);
+        memcpy(segment + 13, p->bytes + 4, p->size - 4);
+    } else if ((status = load(db, p, &count, segment + 13)) != DB_OK) {
+        db_free(db, segment);
+        return status;
+    }
+    put32(segment, count + 1);
     segment[4] = 17;
     put32(segment + 5, p->high);
     put32(segment + 9, p->low);
-    memcpy(segment + 13, p->bytes + 4, p->size - 4);
     /* The segment numbers slots as the store does; the tables, after a
      * background compaction, may number them otherwise (background.c). */
     own = segment + size;
@@ -594,86 +759,44 @@ db_status_t db_finish_prepared(db_stmt_t *stmt, int commit)
 
 /* ---- a restart ----------------------------------------------------------- */
 
-static int take32(const unsigned char **p, const unsigned char *end, unsigned long *out)
-{
-    if (end - *p < 4) return 0;
-    *out = get32(*p);
-    *p += 4;
-    return 1;
-}
-
-static int take_text(const unsigned char **p, const unsigned char *end, char *out, size_t room)
-{
-    unsigned long n;
-    if (!take32(p, end, &n) || n >= room || (unsigned long)(end - *p) < n) return 0;
-    memcpy(out, *p, n);
-    out[n] = '\0';
-    *p += n;
-    return 1;
-}
-
+/* A prepared file read back: its header, and its segment read through
+ * for the CRC but left in the file. */
 static db_status_t read_file(db_t *db, int dir, const char *name)
 {
     struct stat info;
-    unsigned char *data;
-    const unsigned char *p, *end;
-    unsigned long version, high_s, low_s, micros, high_x, low_x, count, size, i;
+    file_reader_t r;
     db_prepared_xact_t *q;
     db_status_t status;
-    char text[GID_LIMIT];
-    int fd, ok;
-    fd = openat(dir, name, O_RDONLY);
-    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot read a prepared transaction's file");
-    if (fstat(fd, &info) != 0 || info.st_size < 48 || info.st_size > 0x40000000L) {
-        (void)close(fd);
+    unsigned long size;
+    int ok;
+    memset(&r, 0, sizeof(r));
+    r.fd = openat(dir, name, O_RDONLY);
+    if (r.fd < 0) return db_fail(db, DB_IO, 0, "cannot read a prepared transaction's file");
+    if (fstat(r.fd, &info) != 0 || info.st_size < 48 || info.st_size > 0x40000000L) {
+        (void)close(r.fd);
         return db_fail(db, DB_CORRUPT, 0, "a prepared transaction's file is damaged");
     }
-    data = (unsigned char *)db_alloc(db, (size_t)info.st_size);
-    if (!data) {
-        (void)close(fd);
-        return db_alloc_error(db);
-    }
-    ok = read(fd, data, (size_t)info.st_size) == (ssize_t)info.st_size;
-    (void)close(fd);
-    if (!ok || memcmp(data, FILE_MAGIC, 4) ||
-        get32(data + info.st_size - 4) != db_crc32(0, data, (size_t)info.st_size - 4)) {
-        db_free(db, data);
-        return db_fail(db, DB_CORRUPT, 0, "a prepared transaction's file is damaged");
-    }
+    r.left = (unsigned long)info.st_size - 4;
     q = (db_prepared_xact_t *)db_calloc(db, 1, sizeof(*q));
     if (!q) {
-        db_free(db, data);
+        (void)close(r.fd);
         return db_alloc_error(db);
     }
     ds_vec_init(&q->held, sizeof(char *), &db->context);
-    p = data + 4;
-    end = data + info.st_size - 4;
-    ok = take32(&p, end, &version) && version == 1 && take32(&p, end, &q->high) && take32(&p, end, &q->low) &&
-         take32(&p, end, &high_s) && take32(&p, end, &low_s) && take32(&p, end, &micros) &&
-         take32(&p, end, &high_x) && take32(&p, end, &low_x) && take_text(&p, end, q->owner, sizeof(q->owner)) &&
-         take_text(&p, end, q->gid, sizeof(q->gid)) && take32(&p, end, &count);
     status = DB_OK;
-    for (i = 0; ok && i < count && status == DB_OK; i++) {
-        ok = take_text(&p, end, text, sizeof(text));
-        if (ok) status = hold(db, q, text);
-    }
-    ok = ok && take32(&p, end, &size) && (unsigned long)(end - p) == size;
-    if (ok && size) {
-        q->bytes = (unsigned char *)db_alloc(db, size);
-        if (!q->bytes) status = db_alloc_error(db);
-        else {
-            memcpy(q->bytes, p, size);
-            q->size = size;
-        }
-    }
-    db_free(db, data);
+    ok = take_header(db, &r, q, 1, &size, &status) && take_skip(&r, size) && take_end(&r);
+    (void)close(r.fd);
+    q->size = (size_t)size;
     if (!ok || status != DB_OK) {
         free_prepared(db, q);
         return status != DB_OK ? status : db_fail(db, DB_CORRUPT, 0, "a prepared transaction's file is damaged");
     }
-    q->prepared_at = (double)(((high_s << 16) << 16) | low_s) + (double)micros / 1e6;
-    q->xid = ((high_x << 16) << 16) | low_x;
+    /* Named by its marker, as COMMIT PREPARED opens it. */
     sprintf(q->marker, "%08lx%08lx", q->high, q->low);
+    if (strncmp(name, q->marker, 16)) {
+        free_prepared(db, q);
+        return db_fail(db, DB_CORRUPT, 0, "a prepared transaction's file is damaged");
+    }
     if (marker_seen(db, q->high, q->low)) {
         /* Committed before a crash took the file's removal. */
         status = remove_file(db, q);

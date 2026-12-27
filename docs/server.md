@@ -1007,7 +1007,11 @@ serializable validation, and a REPEATABLE READ snapshot's rebase. Other
 transactions that wrote its rows lose, as at a commit. It then keeps the
 commit's segment in `dsadb.prepared/`, synced before the statement
 returns. The transaction leaves the session, which is free for the next
-one.
+one. Only the file keeps the segment: memory holds a prepared
+transaction's name, owner and held tables, so prepared transactions
+larger together than the memory budget wait on disk. `COMMIT PREPARED`
+reads the segment back and checks its CRC; a restart reads the files'
+headers and checks their CRCs without holding the segments.
 - Until it ends, the tables it wrote and their foreign-key neighbours
   take no other change: a write fails at once with 55P03, and VACUUM and
   compaction wait. PostgreSQL holds row locks and makes writers wait, so
