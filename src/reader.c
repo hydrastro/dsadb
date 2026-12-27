@@ -73,6 +73,7 @@ db_status_t db_reader_write_capture(db_t *db, unsigned char **out, size_t *size)
 void db_reader_write_end(db_t *db)
 {
     if (!db || !(db->reader_copy & DB_COPY_WRITES)) return;
+    db_writeset_draws_end(db);
     db_undo_to(db, 0);
     ds_vec_clear(&db->savepoints);
     db_marks_truncate(db, 0);

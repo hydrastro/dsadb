@@ -74,7 +74,10 @@ void db_undo_to(db_t *db, size_t count)
             /* Restore the definition; values handed out stay used. */
             db_sequence_t *target;
             target = t->sequence ? t->sequence : t->identity;
-            if (target && entry.saved) *target = *entry.saved;
+            if (target && entry.saved) {
+                *target = *entry.saved;
+                db_sequence_range_drop(db, t);
+            }
             if (t->identity && t->identity_always != entry.restart_identity) {
                 t->identity_always = entry.restart_identity;
                 t->version = ++db->layout_epoch;

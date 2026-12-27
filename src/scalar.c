@@ -1410,7 +1410,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     if (op == OP_NEXTVAL || op == OP_CURRVAL || op == OP_SETVAL) {
         db_table_t *rel;
         db_sequence_t *seq;
-        if (db->reader_copy) return db_reader_refuses(db, "a sequence function");
+        /* A copy draws NEXTVAL from its range in a write it captures. */
+        if (db->reader_copy && (op != OP_NEXTVAL || !(db->reader_copy & DB_COPY_WRITES)))
+            return db_reader_refuses(db, "a sequence function");
         rel = ins->value.u.relation;
         seq = rel->sequence ? rel->sequence : rel->identity;
         if (op == OP_NEXTVAL) return db_sequence_next(db, rel, seq, out);

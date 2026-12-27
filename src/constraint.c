@@ -653,6 +653,7 @@ void db_undo_constraint(db_t *db, db_change_t *change)
     db_table_t *t;
     t = change->table;
     if (change->kind == ST_ADD_CONSTRAINT && change->constraint == DB_CONSTRAINT_IDENTITY) {
+        db_sequence_range_drop(db, t);
         db_free(db, t->identity);
         t->identity = NULL;
         t->identity_column = 0;

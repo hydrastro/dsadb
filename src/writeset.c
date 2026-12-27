@@ -31,9 +31,10 @@
  * Only plain tables travel: not temporary, paged, hidden, information or
  * view tables, and none that a foreign key, an incremental view, a ledger,
  * system versioning or a WITHOUT OVERLAPS key involves; nor any table of
- * a database with triggers or assertions. Sequences and generated keys
- * stay the primary's: a copy refuses them, so a statement that draws one
- * runs on the primary.
+ * a database with triggers or assertions. A copy draws a sequence's (or an
+ * identity column's) values from a range it shares with the primary
+ * (sequence.c), refusing when it has none; other generated keys stay the
+ * primary's: a statement that draws one runs on the primary.
  *
  * The bytes: "DSWS", the count of entries (u32), then each entry: its
  * kind (u8: 2 INSERT, 3 UPDATE, 4 DELETE), its table's name (u16 length
@@ -43,7 +44,10 @@
  * UPDATE's or DELETE's edits, each as where the row is (u8 0 and the slot
  * as u32, or u8 1 and an earlier INSERT entry of the set and the row's
  * place in it, two u32s), the version replaced, and for an UPDATE the new
- * one, each as its length and bytes. Integers are little-endian. */
+ * one, each as its length and bytes. Then the sequences the write drew
+ * from (u32 count), each as its name and the last value it drew (u16
+ * lengths and bytes, the value as text), for the primary's CURRVAL.
+ * Integers are little-endian. */
 #include "internal.h"
 #include "snapshot.h"
 
@@ -89,6 +93,62 @@ static int put_row(db_t *db, db_table_t *t, const db_value_t *row, ds_vec_t *v, 
     ds_vec_clear(scratch);
     if (db_row_encode(db, t, row, scratch) != DB_OK) return 0;
     return put32(v, (unsigned long)ds_vec_size(scratch)) && put(v, ds_vec_data(scratch), ds_vec_size(scratch));
+}
+
+static int put16(ds_vec_t *v, size_t n)
+{
+    unsigned char b[2];
+    b[0] = (unsigned char)(n & 0xFF);
+    b[1] = (unsigned char)((n >> 8) & 0xFF);
+    return n <= 0xFFFF && put(v, b, 2);
+}
+
+/* The sequences the captured write drew values from (their tables'
+ * ranges, sequence.c), and the last value of each. */
+static int put_draws(db_t *db, ds_vec_t *v)
+{
+    ds_vec_t names;
+    size_t cursor, count;
+    const void *key;
+    void *value;
+    int ok;
+    ds_vec_init(&names, 1, &db->context);
+    count = 0;
+    ok = 1;
+    cursor = 0;
+    while (ok && db->sequences_drawn && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        db_sequence_t *seq;
+        char text[64];
+        size_t n;
+        t = *(db_table_t **)value;
+        seq = t->sequence ? t->sequence : t->identity;
+        if (!seq || !seq->range_drawn || !seq->has_last) continue;
+        n = db_format_number(&seq->last, text);
+        ok = put16(&names, strlen(t->name)) && put(&names, t->name, strlen(t->name)) && put16(&names, n) &&
+             put(&names, text, n);
+        count++;
+    }
+    ok = ok && put32(v, (unsigned long)count) && put(v, ds_vec_data(&names), ds_vec_size(&names));
+    ds_vec_destroy(&names);
+    return ok;
+}
+
+/* The draws' marks go with the write that made them. */
+void db_writeset_draws_end(db_t *db)
+{
+    size_t cursor;
+    const void *key;
+    void *value;
+    if (!db->sequences_drawn) return;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        t = *(db_table_t **)value;
+        if (t->sequence) t->sequence->range_drawn = 0;
+        if (t->identity) t->identity->range_drawn = 0;
+    }
+    db->sequences_drawn = 0;
 }
 
 static size_t inserted_rows(const db_change_t *e)
@@ -179,6 +239,7 @@ db_status_t db_writeset_capture(db_t *db, unsigned char **out, size_t *size)
         }
     }
     ds_vec_destroy(&scratch);
+    if (ok == 1 && !put_draws(db, &v)) ok = 0;
     if (ok == 1) {
         *out = (unsigned char *)malloc(ds_vec_size(&v));
         if (*out) {
@@ -548,6 +609,44 @@ static db_status_t apply_all(db_t *db, ws_reader_t *r, size_t first, const size_
             status = skip_entry(db, r, &entries[i]);
         } else status = entries[i].kind == WS_INSERT ? apply_insert(db, r, &entries[i]) :
                         apply_edits(db, r, entries, i, set);
+    }
+    /* The last values the write drew: CURRVAL gives them from now. */
+    if (status == DB_OK) {
+        unsigned long draws, d;
+        draws = get32(r);
+        for (d = 0; d < draws && !r->bad; d++) {
+            size_t length, size;
+            const unsigned char *drawn;
+            db_table_t *owner;
+            db_sequence_t *seq;
+            db_value_t last;
+            char text[64];
+            length = (size_t)get16(r);
+            bytes = take(r, length);
+            size = (size_t)get16(r);
+            drawn = take(r, size);
+            if (r->bad || length >= sizeof(key) || size >= sizeof(text)) break;
+            memcpy(key, bytes, length);
+            key[length] = '\0';
+            memcpy(text, drawn, size);
+            text[size] = '\0';
+            {
+                const char *lookup;
+                db_table_t **found;
+                lookup = key;
+                found = (db_table_t **)ds_rh_map_get(&db->catalog, &lookup);
+                owner = found ? *found : NULL;
+            }
+            seq = owner ? (owner->sequence ? owner->sequence : owner->identity) : NULL;
+            if (!seq || db_parse_number(db, text[0] == '-' ? text + 1 : text, strlen(text[0] == '-' ? text + 1 : text),
+                                        text[0] == '-', DB_BIGINT, 0, &last) != DB_OK) {
+                db_clear_error(db);
+                continue;
+            }
+            seq->last = last;
+            seq->has_last = 1;
+        }
+        if (r->bad) status = db_fail(db, DB_FORMAT, 0, "a damaged write set");
     }
     if (status == DB_OK && r->at != r->n) status = db_fail(db, DB_FORMAT, 0, "a damaged write set");
     if (status == DB_OK && first > n) status = db_fail(db, DB_FORMAT, 0, "a write set shorter than its block");

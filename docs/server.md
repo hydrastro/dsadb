@@ -266,9 +266,14 @@ Handing a read over costs more than a quick read itself. The server
 therefore times each statement (each shape, for simple queries) on the
 engine threads. One that took less than `--engine-min-us` microseconds
 (50 by default) runs on the server's own engine from then on, and is
-measured again one run in 64. `--engine-min-us 0` sends every read that
-can go, which pays when the server's thread is the bottleneck and cores
-are free.
+measured again one run in 64. So does one under 2 ms from a connection
+that is alone: no other connection ran a statement in the last 2 ms,
+none has input waiting, and no engine thread runs a job. A lone client
+gains nothing from the hand-off, which only adds to each statement, and
+nothing waits behind such a statement long; a longer one still goes, so
+that one arriving meanwhile need not wait for it. `--engine-min-us 0`
+sends every read that can go, alone or not, which pays when the
+server's thread is the bottleneck and cores are free.
 
 The costs:
 
@@ -388,8 +393,8 @@ These stay on the server's engine:
   statements changed rows on the server's engine; and statements of a
   session that made temporary objects or whose transactions are
   SERIALIZABLE;
-- statements that draw from a sequence (SERIAL, IDENTITY, `nextval`),
-  take a generated key, or name `ROW_ID()`;
+- statements that take a generated key other than a sequence's value, or
+  name `ROW_ID()`;
 - writes to a table that a foreign key, an incremental view, a ledger,
   system versioning or a `WITHOUT OVERLAPS` key involves, or to a
   temporary, paged or system table, and every write of a database with
@@ -397,15 +402,41 @@ These stay on the server's engine:
 - writes whose changes take more than 256 MiB, or a quarter of the
   memory limit;
 - quick writes, under `--engine-min-us` (50 by default), since handing a
-  write over costs more than running it;
+  write over costs more than running it, and those under 2 ms from a
+  connection that is alone (as reads);
 - writes that fail on the copy: the server's engine runs them again, so
   the error is its own.
+
+Sequences go too: a SERIAL or IDENTITY column's values and `nextval`'s.
+The server's engine and the copies draw a sequence's next values from
+one range they share, each in turn under one lock, so the values rise in
+the order they are drawn, from every connection, as one sequence's do. A
+connection's ids always rise, and one client's come out 1, 2, 3, as
+without engine threads. The server's engine fills the range ahead, when
+a copy finds a quarter of it or less left: 64 values first, then twice
+the last part, up to 4,096. Each part advances the sequence and is
+logged as its reservation, so after a crash the sequence skips values
+rather than give any twice; a part never wraps, and a cycling sequence
+starts over once its last part is spent. A statement that the copy
+cannot finish (it ran out of values, or failed there) gives its values
+back when no one drew after them, so running it again on the server's
+engine leaves no gap; when its changes miss at the server's engine, its
+values are lost, as a rolled-back transaction's are. `setval`, `ALTER
+SEQUENCE` (by the sequence's name, or a serial column's
+`table_column_seq`), `ALTER TABLE ... ALTER COLUMN ... RESTART`,
+`TRUNCATE ... RESTART IDENTITY` and the rollback of any of them end the
+range, and the next values follow the sequence's new state. `pg_sequences`,
+and a sequence read as a table, give the last value handed out, as
+without engine threads; at a clean stop the values a range did not hand
+out go back, so the sequence goes on from the last one handed out.
+`CURRVAL` after a write that a copy ran gives the value the copy drew.
 
 `SHOW engine_writes` says whether writes go. `SHOW engine_writes_applied`
 counts the writes whose changes the server's engine applied, and `SHOW
 engine_writes_rerun` those it ran itself after their changes missed.
-Writes an engine thread ran are not counted in `pg_stat_statements`, as
-its reads are not.
+`SHOW engine_sequence_ranges` counts the times the server's engine filled
+a sequence's range or handed one to a copy. Writes an engine thread ran
+are not counted in `pg_stat_statements`, as its reads are not.
 
 What this buys: a long write no longer holds up the others, and slow
 writes from several clients run on several cores. Here, while one client
@@ -432,6 +463,28 @@ applies every commit, which costs a little: 0.93 to 0.97 times the rate
 without engine threads. Sent to the copies anyway (`--engine-min-us
 0`), they ran at 0.72 to 0.74 times, which is why they stay.
 
+With sequences on the copies and a lone connection's statements kept
+on the server's engine, a later run here (same machine and settings;
+the rates vary by about a tenth from run to run):
+
+| Workload | Clients | No engine threads | 2 engine threads |
+| --- | ---: | ---: | ---: |
+| `serial`: an aggregate over 2,000 accounts inserted into a table keyed by a bigserial column | 1 | 4,234 | 4,269 |
+| | 4 | 5,293 | 7,322 |
+| | 16 | 6,818 | 9,737 |
+| `block`: the `heavy` write, a read of 5,000 accounts, `COMMIT` | 1 | 1,705 | 1,606 |
+| | 4 | 1,890 | 2,201 |
+| | 16 | 2,070 | 2,385 |
+| `heavy` | 1 | 3,204 | 3,709 |
+| | 4 | 3,548 | 6,041 |
+| | 16 | 4,933 | 7,759 |
+
+The inserts ran 1.38 and 1.43 times as fast with 4 and 16 clients, with
+lower p99s (1.07 against 1.35 ms, 2.91 against 3.54 ms); one client's
+ran as without engine threads. Blocks ran 1.16 and 1.15 times as fast;
+one client's at 0.94 times, where they ran at 0.78 times before a lone
+connection's statements stayed.
+
 `tests/engine_writes.py` runs a corpus of writes, transaction blocks and
 random workloads on a server with two engine threads and on one without,
 over both protocols: every reply (rows, command tags, errors, the
@@ -440,15 +493,22 @@ corpus covers every column type, keys, unique and check constraints,
 generated columns, upserts, `MERGE`, `UPDATE ... FROM`, partitions,
 schemas and long strings; the blocks read their own writes, roll back,
 fail, use savepoints, sequences and locking reads, and run read-only or
-at REPEATABLE READ. It then checks that clients writing the same rows at
-once keep every invariant (counters, transfers, keys from several
-clients, and transfers in blocks under both schedulers, run again after
-a deadlock or a lost validation) with the copies answering as the
-primary, and that a write of a row another session's open transaction
-holds waits for it. A cancelled write must change
-nothing, short writes must not wait for a long one, a pipeline must read
-its own writes, and writes must go on across schema changes, a restart
-and `--engine-writes off`.
+at REPEATABLE READ. A second corpus draws from serial, bigserial,
+smallserial and identity columns and from rising, falling, cycling and
+bounded sequences through `setval`, `ALTER SEQUENCE`, `TRUNCATE ...
+RESTART IDENTITY` and their rollback: every id, `CURRVAL` and
+`pg_sequences` must be the same too. It then checks that clients writing
+the same rows at once keep every invariant (counters, transfers, keys
+from several clients, and transfers in blocks under both schedulers, run
+again after a deadlock or a lost validation) with the copies answering
+as the primary, and that a write of a row another session's open
+transaction holds waits for it. A cancelled write must change nothing,
+short writes must not wait for a long one, a pipeline must read its own
+writes, and writes must go on across schema changes. Clients drawing
+from the same sequences at once must get every value once, each
+client's rising; a statement of 5,000 values, more than a range holds,
+must get consecutive ones. After a restart (and with `--engine-writes
+off`) each sequence must go on from the last value handed out.
 
 ### Waits and lags
 

@@ -87,6 +87,7 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
         return db_fail(db, DB_CONSTRAINT, 0, "cannot truncate a table referenced by a foreign key");
     /* RESTART IDENTITY also restarts the identity column, transactionally. */
     if (change->restart_identity && t->identity && !change->saved) {
+        db_sequence_settle(db, t);
         change->saved = db_sequence_copy(db, t->identity);
         if (!change->saved) return db_alloc_error(db);
     }
@@ -125,6 +126,7 @@ db_status_t db_truncate_table(db_t *db, db_change_t *change)
         t->identity->current = t->identity->start;
         t->identity->called = 0;
         t->identity->has_reserved = 0;
+        db_sequence_range_drop(db, t);
     }
     change->retired = old;
     return DB_OK;
@@ -164,7 +166,10 @@ void db_finish_truncate(db_t *db, db_change_t *change, int commit)
         t->last_id = old->last_id;
         t->holes = old->holes;
         t->store_slots = old->store_slots;
-        if (change->saved && t->identity) *t->identity = *change->saved;
+        if (change->saved && t->identity) {
+            *t->identity = *change->saved;
+            db_sequence_range_drop(db, t);
+        }
     }
     db_free(db, old);
 }

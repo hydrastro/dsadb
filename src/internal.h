@@ -648,7 +648,25 @@ typedef struct db_sequence {
     db_value_t last;               /* CURRVAL: the latest NEXTVAL of this session. */
     db_type_t type;                /* DB_INTEGER (with smallint) or DB_BIGINT */
     int smallint, cycle, called, has_reserved, has_last;
+    /* An engine thread's copy: a write it captures drew from its table's
+     * range (drawn: count values, the first of them range_first), or found
+     * it missing, spent or low (wanted). */
+    db_value_t range_first;
+    unsigned long range_count;
+    int range_wanted, range_drawn;
 } db_sequence_t;
+
+/* A sequence's values that a primary and its engine threads' copies draw
+ * in turn (sequence.c), next to end by step, under the server's lock: one
+ * order for all, as one sequence's. The primary's table holds it while
+ * the sequence's state is end; a setval, restart or new definition there
+ * makes it dead, never filled again, and the copies take the next. */
+struct db_sequence_range {
+    db_range_lock_t lock;
+    db_value_t next, end, step;
+    unsigned long left, size, refs;
+    int open, dead;
+};
 
 typedef struct db_sequence_def {
     char *sequence_name;           /* An identity's SEQUENCE NAME (PostgreSQL's): its catalog key. */
@@ -799,6 +817,7 @@ typedef struct db_table {
     ds_vec_t uniques;              /* db_unique_t *, stable addresses for the hasher. */
     db_sequence_t *sequence;       /* A standalone sequence: no columns or rows. */
     db_sequence_t *identity;       /* The identity column's generator, if any. */
+    db_sequence_range_t *range;    /* Its values shared with engine threads' copies (sequence.c), or NULL. */
     size_t identity_column;
     int identity_always;           /* GENERATED ALWAYS rather than BY DEFAULT. */
     ds_vec_t generated;            /* db_generated_t, in column order. */
@@ -2279,6 +2298,7 @@ struct db {
     int rebuild_key64;               /* An index rebuild met a BIGINT key: 64-bit keys. */
     int paged_layout_changed;       /* Replayed an empty table's physical layout; read only. */
     int paged_layout_rules;         /* Preparing (not running) an empty table's UPDATE rules. */
+    int sequences_drawn;            /* A copy's captured write drew from a range, or tried (sequence.c). */
     /* Decoded blocks of page-backed tables, newest first, charged to the
      * budget and kept below a quarter of the memory limit when unpinned. */
     struct db_disk_block *block_newest, *block_oldest;
@@ -4200,6 +4220,17 @@ db_status_t db_reader_refuses(db_t *db, const char *what);
  * malloc's, NULL with *size 0 when nothing changed; DB_STATE when a
  * change cannot travel (the primary then runs the statement). */
 db_status_t db_writeset_capture(db_t *db, unsigned char **out, size_t *size);
+/* The marks of the sequences a copy's captured write drew from, cleared. */
+void db_writeset_draws_end(db_t *db);
+/* The table's range left (sequence.c): dead on a primary, whose sequence
+ * moved another way or is gone; a copy's only let go. Settled: the
+ * primary's sequence first takes back what the range did not hand out,
+ * before its state is read (an ALTER, a saved state). Shown: its state as
+ * read (pg_sequences), with a range's last value handed out; 0 when not
+ * yet called. */
+void db_sequence_range_drop(db_t *db, db_table_t *t);
+void db_sequence_settle(db_t *db, db_table_t *t);
+int db_sequence_shown(db_t *db, const db_table_t *t, const db_sequence_t *seq, db_value_t *out);
 /* insert_rows's reservations (db.c): 0 when memory ran out. */
 int db_reserve_rows(db_t *db, db_table_t *t, size_t needed);
 int db_reserve_keys(db_t *db, db_table_t *t, size_t needed);

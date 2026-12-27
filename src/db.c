@@ -269,6 +269,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
     db_unique_destroy(db, table);
     db_free(db, table->view_text);
     db_free(db, table->enum_labels);
+    db_sequence_range_drop(db, table);
     db_free(db, table->sequence);
     db_free(db, table->identity);
     for (i = 0; i < ds_vec_size(&table->generated); i++)
@@ -5935,6 +5936,8 @@ static db_status_t alter_sequence(db_stmt_t *stmt, db_change_t *record)
         if (!t->sequence) return db_fail(db, DB_TYPE, 0, "not a sequence");
         target = t->sequence;
     }
+    /* From the last value handed out, not a shared range's end. */
+    db_sequence_settle(db, t);
     status = db_sequence_define(db, &next, stmt->sequence_def, target);
     if (status != DB_OK) return status;
     record->saved = db_sequence_copy(db, target);

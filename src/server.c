@@ -841,7 +841,7 @@ static void engines_apply(server_t *s);
 static int engines_writes(server_t *s);
 static int engines_alive(server_t *s);
 enum { ENGINE_ANSWERED, ENGINE_SENT_BACK, ENGINE_PARSES, ENGINE_UNSYNCED, ENGINE_WRITES_APPLIED,
-       ENGINE_WRITES_RERUN };
+       ENGINE_WRITES_RERUN, ENGINE_RANGES };
 static unsigned long engines_count(server_t *s, int which);
 /* What the engine threads measure: a record's lag from its sync until a
  * copy applied it, the apply itself, a statement's wait from its hand-over
@@ -5384,12 +5384,14 @@ static const char *server_report(void *user, const char *name, size_t size)
             size == 13 && !strncmp(name, "engine_parses", 13) ? ENGINE_PARSES :
             size == 15 && !strncmp(name, "engine_unsynced", 15) ? ENGINE_UNSYNCED :
             size == 21 && !strncmp(name, "engine_writes_applied", 21) ? ENGINE_WRITES_APPLIED :
-            size == 19 && !strncmp(name, "engine_writes_rerun", 19) ? ENGINE_WRITES_RERUN : -1;
+            size == 19 && !strncmp(name, "engine_writes_rerun", 19) ? ENGINE_WRITES_RERUN :
+            size == 22 && !strncmp(name, "engine_sequence_ranges", 22) ? ENGINE_RANGES : -1;
     if (which >= 0) {
         /* Statements the engine threads answered, those they sent back to
          * the server's own engine, the Parses they took with theirs, the
-         * reads that stayed because a commit waited for its sync, and the
-         * writes whose rows the server's engine applied, or ran again. */
+         * reads that stayed because a commit waited for its sync, the
+         * writes whose rows the server's engine applied, or ran again, and
+         * the values the server's engine shared with them. */
         sprintf(s->report_text, "%lu", engines_count(s, which));
         return s->report_text;
     }
@@ -8647,6 +8649,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         /* The round: every connection's complete messages, the database's
          * holder alone while there is one. */
         pending = 0;
+        engines_round(&server);
         for (c = server.visit; c; c = c->visit_next) {
             budget = ROUND_MESSAGES;
             server.running = c;

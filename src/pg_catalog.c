@@ -2754,6 +2754,9 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return status;
     }
     case INFO_PG_SEQUENCE: case INFO_PG_SEQUENCES:
+        /* A copy's last values run ahead of those handed out (logged
+         * reservations): the primary answers. */
+        if (view->info == INFO_PG_SEQUENCES && db->reader_copy) return db_reader_refuses(db, "a sequence's last value");
         memset(&w, 0, sizeof(w));
         while (status == DB_OK && relation_next(db, &w, &r)) {
             const db_sequence_t *seq;
@@ -2781,7 +2784,10 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
                 sequence_value(db, &seq->increment, &v[7]);
                 v[8] = boolean(seq->cycle);
                 v[9] = bigint(1);
-                if (seq->called) sequence_value(db, &seq->current, &v[10]);
+                {
+                    db_value_t last;
+                    if (db_sequence_shown(db, r.table, seq, &last)) sequence_value(db, &last, &v[10]);
+                }
             }
             status = db_info_append(db, view, v);
         }

@@ -805,6 +805,38 @@ db_status_t db_writeset_apply_open(db_t *db, const unsigned char *bytes, size_t 
 int db_block_offloadable(const db_t *db);
 size_t db_transaction_changes(const db_t *db);
 size_t db_transaction_rows(const db_t *db);
+/* Sequences on the copies: a primary and its copies draw a sequence's
+ * (or an identity column's table's) next values from a range they share,
+ * in turn under the caller's lock, so values rise in the order drawn, as
+ * one sequence's. db_sequence_range, on the primary: the range of the
+ * name, made at first, given more values when a quarter or less is left
+ * (first, then twice the last part's, at most most; the sequence advanced
+ * past them and logged); *out, unless NULL, a new reference to it. A copy
+ * draws only in a write it captures, from the range it took
+ * (db_reader_range: the reference becomes the copy's). One without a
+ * range, or with a quarter of it left, wants: fn hears the name and
+ * whether the copy has the range alive (db_reader_ranges_wanted, before
+ * db_reader_write_end). A setval, restart or new definition on the primary
+ * leaves its range dead, and copies want the next. A write set carries
+ * the last value a captured write drew, which the primary's CURRVAL then
+ * gives. Once the copies are gone, db_sequence_ranges_return gives the
+ * primary's sequences back the values their ranges did not hand out. */
+typedef struct db_sequence_range db_sequence_range_t;
+typedef struct db_range_lock {
+    void (*lock)(void *user);
+    void (*unlock)(void *user);
+    void *user;
+} db_range_lock_t;
+db_status_t db_sequence_range(db_t *db, const char *name, unsigned long first, unsigned long most,
+                              const db_range_lock_t *lock, db_sequence_range_t **out);
+db_status_t db_reader_range(db_t *db, const char *name, db_sequence_range_t *range);
+void db_sequence_range_release(db_sequence_range_t *range);
+db_status_t db_reader_ranges_wanted(db_t *db, void (*fn)(void *user, const char *name, int has), void *user);
+/* A copy's write that goes to the primary instead (before
+ * db_reader_write_end): the values it drew go back to their ranges, when
+ * no one drew after them. */
+void db_reader_write_undraw(db_t *db);
+void db_sequence_ranges_return(db_t *db);
 /* The running session's state that a read depends on: its settings,
  * time zone, read-only default, text modes, user, role, schema and pid,
  * as bytes the same build reads back. *size: the bytes it took (at most

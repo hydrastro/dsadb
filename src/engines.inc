@@ -48,6 +48,9 @@
 #define ENGINE_REMEASURE 64         /* One run in this many of a quick statement measures it again. */
 #define ENGINE_MISSES 2             /* A write whose sets missed this often in a row stays (measured again). */
 #define ENGINE_BLOCK_MAX (16UL * 1024UL * 1024UL) /* A block's set past this stays on the primary. */
+#define ENGINE_ALONE_US 2000.0      /* Shorter, on a server nothing else keeps busy: run there. */
+#define ENGINE_RANGE_FIRST 64       /* A sequence's first values shared with the copies. */
+#define ENGINE_RANGE_MOST 4096      /* The most it takes at once, doubling. */
 #define ENGINE_BUCKETS 512
 #define ENGINE_MAX 64
 
@@ -98,7 +101,19 @@ typedef struct engine_job {
     int block;
     unsigned char *block_set;
     size_t block_set_size, block_entries, block_rows;
+    /* The sequences whose values its copy ran out of, or nearly (has:
+     * the copy holds their range), and the engine that ran it. */
+    struct { char *name; int has; } *wanted;
+    int wanted_count, engine;
 } engine_job_t;
+
+/* A sequence's range for a copy to take (db_reader_range), before its
+ * next job. */
+typedef struct engine_take {
+    struct engine_take *next;
+    char *name;
+    db_sequence_range_t *range;
+} engine_take_t;
 
 /* What a statement takes on an engine, smoothed: one that takes less than
  * engine_min_us runs on the server's own engine, which answers it sooner
@@ -131,6 +146,7 @@ typedef struct engine {
     client_t shapes;                /* Its simple queries' shapes (shape_statement). */
     shape_t shape;
     server_t view;                  /* What shape_statement reads: the copy as db, the options. */
+    engine_take_t *takes;           /* Sequences' ranges for its copy to take (the pool's lock). */
 } engine_t;
 
 typedef struct engines {
@@ -164,6 +180,18 @@ typedef struct engines {
     int writes_on;
     unsigned long writes_applied, writes_rerun;
     engine_job_t *applying, **applying_tail;
+    /* The lock of the sequences' ranges the primary and the copies share,
+     * and the times the primary gave a range more values or a copy. */
+    pthread_mutex_t ranges;
+    db_range_lock_t range_lock;
+    unsigned long ranges_given;
+    /* Jobs handed to the engines and those back (the loop's own);
+     * whether more than one connection has work now (engines_round); the
+     * connection that ran a statement last, when, and when another did. */
+    unsigned long submitted, collected;
+    int busy;
+    const void *last_client;
+    double last_us, other_us;
 } engines_t;
 
 static void engine_free_job(engine_job_t *job)
@@ -180,6 +208,8 @@ static void engine_free_job(engine_job_t *job)
     free(job->out.data);
     free(job->changes);
     free(job->block_set);
+    while (job->wanted_count > 0) free(job->wanted[--job->wanted_count].name);
+    free(job->wanted);
     free(job);
 }
 
@@ -364,6 +394,48 @@ static int engine_bind(engine_job_t *job, db_stmt_t *stmt, short **formats, int 
     return 1;
 }
 
+/* A sequence the job's copy wants values of (db_reader_ranges_wanted). */
+static void engine_wants(void *user, const char *name, int has)
+{
+    engine_job_t *job;
+    void *grown;
+    char *copy;
+    job = (engine_job_t *)user;
+    if (job->wanted_count >= 16) return;
+    copy = copy_text(name, strlen(name));
+    grown = realloc(job->wanted, ((size_t)job->wanted_count + 1) * sizeof(*job->wanted));
+    if (grown) job->wanted = grown;
+    if (!copy || !grown) {
+        free(copy);
+        return;
+    }
+    job->wanted[job->wanted_count].name = copy;
+    job->wanted[job->wanted_count++].has = has;
+}
+
+/* Ranges the copy takes (outside the pool's lock). */
+static void engine_take(engine_t *e, engine_take_t *list)
+{
+    while (list) {
+        engine_take_t *t;
+        t = list;
+        list = t->next;
+        (void)db_reader_range(e->db, t->name, t->range);
+        free(t->name);
+        free(t);
+    }
+}
+
+static void engines_range_lock(void *user)
+{
+    pthread_mutex_lock((pthread_mutex_t *)user);
+}
+
+static void engines_range_unlock(void *user)
+{
+    pthread_mutex_unlock((pthread_mutex_t *)user);
+}
+
 /* Microseconds of a clock that only goes forward. */
 static double engine_clock(void)
 {
@@ -478,11 +550,15 @@ static void engine_run(engine_t *e, engine_job_t *job)
     free(widths);
     if (job->write) {
         /* What it changed goes to the primary (a block's whole set again,
-         * when the statement changed anything); the copy's own goes. */
+         * when the statement changed anything); the copy's own goes. The
+         * sequences it ran out of values of, or nearly, go with the job. */
         if (ok && !reply.held.failed &&
             (db_transaction_changes(e->db) != job->block_entries || db_transaction_rows(e->db) != job->block_rows) &&
             db_reader_write_capture(e->db, &job->changes, &job->changes_size) != DB_OK)
             ok = 0;
+        /* A write the primary runs instead draws there: these go back. */
+        if (!ok || reply.held.failed) db_reader_write_undraw(e->db);
+        (void)db_reader_ranges_wanted(e->db, engine_wants, job);
         db_reader_write_end(e->db);
     }
     if (!ok || reply.held.failed) {
@@ -556,6 +632,16 @@ static void *engine_main(void *argument)
             engine_records_prune(pool);
             continue;
         }
+        if (e->takes) {
+            /* Sequences' ranges for its next writes. */
+            engine_take_t *takes;
+            takes = e->takes;
+            e->takes = NULL;
+            pthread_mutex_unlock(&pool->lock);
+            engine_take(e, takes);
+            pthread_mutex_lock(&pool->lock);
+            continue;
+        }
         job = pool->queue;
         if (job && job->serial <= e->applied) {
             double now;
@@ -566,6 +652,7 @@ static void *engine_main(void *argument)
             hist_add(&pool->profile[EPROF_WAIT], now - job->submitted_us);
             hist_add(&pool->profile[EPROF_CATCH_UP], job->caught_up_us - job->submitted_us);
             e->job = job;
+            job->engine = (int)(e - pool->engines);
             pthread_mutex_unlock(&pool->lock);
             engine_run(e, job);
             pthread_mutex_lock(&pool->lock);
@@ -651,6 +738,10 @@ static int engines_start(server_t *s)
     (void)fcntl(pool->wake[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(pool->wake[1], F_SETFD, FD_CLOEXEC);
     pthread_mutex_init(&pool->lock, NULL);
+    pthread_mutex_init(&pool->ranges, NULL);
+    pool->range_lock.lock = engines_range_lock;
+    pool->range_lock.unlock = engines_range_unlock;
+    pool->range_lock.user = &pool->ranges;
     pthread_cond_init(&pool->work, NULL);
     pthread_cond_init(&pool->loaded, NULL);
     pool->records_tail = &pool->records;
@@ -777,16 +868,43 @@ static unsigned long engines_key(const char *sql, size_t n)
 
 /* The statement of key goes to an engine: it takes long enough there, or
  * has not been measured, or is measured again. */
-static int engines_route(engines_t *pool, unsigned long key, int counted)
+/* Whether connection who, running a statement now, is alone: no other
+ * ran one in the last ENGINE_ALONE_US, none has work this round, and no
+ * engine runs a job. */
+static int engines_alone(engines_t *pool, const void *who)
+{
+    double now;
+    now = now_us();
+    if (pool->last_client != who) {
+        pool->other_us = pool->last_us;
+        pool->last_client = who;
+    }
+    pool->last_us = now;
+    return !pool->busy && pool->submitted == pool->collected && now - pool->other_us > ENGINE_ALONE_US;
+}
+
+static int engines_route(engines_t *pool, unsigned long key, int counted, const void *who)
 {
     size_t probe;
+    int alone;
+    alone = engines_alone(pool, who);
     for (probe = 0; probe < 8; probe++) {
         engine_cost_t *c;
         c = &pool->costs[(key + probe) % ENGINE_COSTS];
         if (!c->key) return 1;
         if (c->key == key) {
             /* A write whose rows kept moving on stays, as a quick one. */
-            if (c->misses < ENGINE_MISSES && (pool->min_us <= 0 || c->us >= (double)pool->min_us)) return 1;
+            if (c->misses < ENGINE_MISSES && (pool->min_us <= 0 || c->us >= (double)pool->min_us)) {
+                /* Alone on a server nothing else keeps busy, a statement
+                 * short of a few milliseconds runs there: the hand-off
+                 * would only add to it, and none waits behind it long. */
+                if (pool->min_us <= 0 || !alone || c->us >= ENGINE_ALONE_US) return 1;
+                if (counted && ++c->local >= ENGINE_REMEASURE) {
+                    c->local = 0;
+                    return 1;
+                }
+                return 0;
+            }
             /* A run kept here counts toward the next measure (a Parse's
              * does not: its Bind's will). */
             if (counted && ++c->local >= ENGINE_REMEASURE) {
@@ -938,6 +1056,7 @@ static void engines_submit(server_t *s, client_t *c, engine_job_t *job)
     engines_t *pool;
     pool = s->engines;
     c->engine_job = job;
+    pool->submitted++;
     pthread_mutex_lock(&pool->lock);
     job->submitted_us = now_us();
     if (pool->applied_any >= job->serial) job->caught_up_us = job->submitted_us;
@@ -961,7 +1080,7 @@ static int engines_take_query(server_t *s, client_t *c, const char *sql, size_t 
     if (!one_statement(sql, n)) return 0;
     pgtext_first_words(sql, n, words);
     key = engines_key(sql, n);
-    if (!engines_route(s->engines, key, 1)) return 0;
+    if (!engines_route(s->engines, key, 1, c)) return 0;
     kind = engines_eligible(s, c, words);
     if (!kind || ((kind & (ENGINE_WRITE | ENGINE_BLOCK)) && engines_row_ids(sql))) return 0;
     job = engines_job(s, c, JOB_QUERY, sql);
@@ -1082,7 +1201,7 @@ static int engines_take_bind(server_t *s, client_t *c, const unsigned char *body
     st = find_statement(c, (const char *)body + 1);
     if (!st || (!st->stmt && !st->deferred) || st->busy || st->notify) return 0;
     key = st->key ? st->key : engines_text_key(st->text, strlen(st->text));
-    if (!engines_route(s->engines, key, 1)) return 0;
+    if (!engines_route(s->engines, key, 1, c)) return 0;
     begin = c->consumed - (size + 5);
     at = c->consumed;
     if (!engines_rest(c, &at, &describe, &describe_size, &execute, &execute_size)) return 0;
@@ -1134,7 +1253,7 @@ static int engines_take_parse(server_t *s, client_t *c, const unsigned char *bod
     if (count < 0 || i + 4 * (size_t)count > size) return 0;
     /* A quick statement stays, first of all: its Bind counts the run. */
     key = engines_text_key(query, n);
-    if (!engines_route(s->engines, key, 0)) return 0;
+    if (!engines_route(s->engines, key, 0, c)) return 0;
     at = c->consumed;
     if (!engines_peek(c, at, &type, &bind, &bind_size) || type != 'B' || bind_size < 2 || bind[0] != '\0' ||
         bind[1] != '\0')
@@ -1211,6 +1330,63 @@ static void engines_rerun(server_t *s, client_t *c, engine_job_t *job)
     c->engine_job = NULL;
     c->engines_skip = 1;
     engines_read_on(s, c);
+}
+
+/* The sequences a job's copy wanted values of: their ranges given more
+ * when a quarter or less is left (logged), and, for a copy without one,
+ * taken by every copy before its next job. */
+static void engines_grant(server_t *s, engine_job_t *job)
+{
+    engines_t *pool;
+    int w, k;
+    pool = s->engines;
+    for (w = 0; w < job->wanted_count; w++) {
+        const char *name;
+        name = job->wanted[w].name;
+        if (job->wanted[w].has) {
+            if (db_sequence_range(s->db, name, ENGINE_RANGE_FIRST, ENGINE_RANGE_MOST, &pool->range_lock, NULL) ==
+                DB_OK)
+                pool->ranges_given++;
+            continue;
+        }
+        for (k = 0; k < pool->count; k++) {
+            engine_take_t *t;
+            db_sequence_range_t *range;
+            if (!pool->engines[k].alive) continue;
+            /* A sequence gone, or cycling: its statements stay here. */
+            if (db_sequence_range(s->db, name, ENGINE_RANGE_FIRST, ENGINE_RANGE_MOST, &pool->range_lock, &range) !=
+                DB_OK)
+                break;
+            t = (engine_take_t *)calloc(1, sizeof(*t));
+            if (t) t->name = copy_text(name, strlen(name));
+            if (!t || !t->name) {
+                if (t) free(t);
+                db_sequence_range_release(range);
+                break;
+            }
+            t->range = range;
+            pool->ranges_given++;
+            pthread_mutex_lock(&pool->lock);
+            t->next = pool->engines[k].takes;
+            pool->engines[k].takes = t;
+            pthread_cond_broadcast(&pool->work);
+            pthread_mutex_unlock(&pool->lock);
+        }
+    }
+    while (job->wanted_count > 0) free(job->wanted[--job->wanted_count].name);
+}
+
+/* A round's start: whether another connection than the one running has
+ * work (input), for engines_route. */
+static void engines_round(server_t *s)
+{
+    client_t *c;
+    int ready;
+    if (!s->engines) return;
+    ready = 0;
+    for (c = s->visit; c && ready < 2; c = c->visit_next)
+        if (!c->closing && c->consumed < c->in.used) ready++;
+    s->engines->busy = ready >= 2;
 }
 
 /* The writes' sets, at the round's end: each applied in its client's
@@ -1321,6 +1497,7 @@ static void engines_collect(server_t *s)
         pool->queue_tail = &pool->queue;
     }
     pthread_mutex_unlock(&pool->lock);
+    for (job = list; job; job = job->next) pool->collected++;
     /* Those that waited for the database come first, in their order. */
     if (pool->deferred) {
         engine_job_t **tail;
@@ -1333,6 +1510,8 @@ static void engines_collect(server_t *s)
         client_t *c;
         list = job->next;
         job->next = NULL;
+        /* Sequences its copy ran short of: values for the copies. */
+        if (job->wanted_count) engines_grant(s, job);
         c = job->client;
         if (!c || c->closing) {
             if (c) c->engine_job = NULL;
@@ -1436,7 +1615,8 @@ static unsigned long engines_count(server_t *s, int which)
     if (!s->engines) return 0;
     return which == ENGINE_PARSES ? s->engines->parses : which == ENGINE_SENT_BACK ? s->engines->primaries :
            which == ENGINE_UNSYNCED ? s->engines->unsynced : which == ENGINE_WRITES_APPLIED ?
-           s->engines->writes_applied : which == ENGINE_WRITES_RERUN ? s->engines->writes_rerun : s->engines->jobs;
+           s->engines->writes_applied : which == ENGINE_WRITES_RERUN ? s->engines->writes_rerun :
+           which == ENGINE_RANGES ? s->engines->ranges_given : s->engines->jobs;
 }
 
 /* What the engine threads measured (EPROF_*): none without them. */
@@ -1486,6 +1666,18 @@ static void engines_stop(server_t *s)
     pthread_cond_broadcast(&pool->work);
     pthread_mutex_unlock(&pool->lock);
     for (k = 0; k < pool->count; k++) pthread_join(pool->engines[k].thread, NULL);
+    /* The copies are gone: the ranges they did not take, and the values
+     * the primary's ranges did not hand out, go back. */
+    for (k = 0; k < pool->count; k++)
+        while (pool->engines[k].takes) {
+            engine_take_t *t;
+            t = pool->engines[k].takes;
+            pool->engines[k].takes = t->next;
+            db_sequence_range_release(t->range);
+            free(t->name);
+            free(t);
+        }
+    db_sequence_ranges_return(s->db);
     while ((job = pool->queue) != NULL) {
         pool->queue = job->next;
         if (job->client) job->client->engine_job = NULL;
@@ -1518,6 +1710,7 @@ static void engines_stop(server_t *s)
     close(pool->wake[0]);
     close(pool->wake[1]);
     pthread_mutex_destroy(&pool->lock);
+    pthread_mutex_destroy(&pool->ranges);
     pthread_cond_destroy(&pool->work);
     pthread_cond_destroy(&pool->loaded);
     free(pool->engines);

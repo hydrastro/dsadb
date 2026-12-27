@@ -24,6 +24,9 @@ Workloads:
          stay with the server's engine unless --min-us 0)
   block  a transaction block: the heavy write, then a range read of
          5,000 accounts that sees it, then COMMIT
+  serial an insert that reads: an aggregate over a range of 2,000
+         accounts into a table keyed by a bigserial column (the copies
+         draw its ids from values the server's engine shares with them)
 A setting may end in :reads to keep writes on the server's engine
 (--engine-writes off): --threads 0,2:reads,2 compares the three.
 pgbench comes from PATH, or --pgbench. --min-us sets --engine-min-us.
@@ -69,6 +72,15 @@ SCRIPTS = {
              "WHERE aid BETWEEN :lo AND :lo + 2000) WHERE aid = :aid;\n"
              "SELECT count(*), sum(abalance) FROM pgbench_accounts WHERE aid BETWEEN :lo AND :lo + 5000;\n"
              "END;\n",
+    "serial": "\\set lo random(1, 98000 * :scale)\n"
+              "INSERT INTO bench_log (aid, total) SELECT CAST(:lo AS int), count(*) + sum(abalance) % 7 "
+              "FROM pgbench_accounts "
+              "WHERE aid BETWEEN :lo AND :lo + 2000;\n",
+}
+
+# Tables a workload writes besides pgbench's own, made once before it runs.
+SETUP = {
+    "serial": "CREATE TABLE bench_log (id bigserial PRIMARY KEY, aid int, total bigint);\n",
 }
 
 
@@ -153,7 +165,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=10, help="each run's length")
     parser.add_argument("--scale", type=int, default=2, help="pgbench -i -s")
     parser.add_argument("--workloads", default="point,range,mixed",
-                        help="point, range, mixed, heavy, update, block")
+                        help="point, range, mixed, heavy, update, block, serial")
     parser.add_argument("--protocol", default="prepared", choices=("prepared", "extended", "simple"),
                         help="pgbench -M")
     parser.add_argument("--pgbench", default=shutil.which("pgbench"), help="the pgbench binary")
@@ -176,6 +188,11 @@ def main():
                 pgbench(args.pgbench, port, ["-i", "-s", str(args.scale), "-q"])
                 proc, port = restart(program, root, threads, args.min_us, proc)
                 for workload in workloads:
+                    if workload in SETUP:
+                        script = os.path.join(root, workload + "-setup.sql")
+                        with open(script, "w") as f:
+                            f.write(SETUP[workload])
+                        pgbench(args.pgbench, port, ["-n", "-f", script, "-t", "1", "-c", "1"])
                     if workload == "point":
                         mode = ["-S", "-M", args.protocol]
                     else:
