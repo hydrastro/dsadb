@@ -56,6 +56,7 @@ db_status_t db_vector_knn_build(db_stmt_t *projection, size_t dimensions, unsign
     return omitted(projection->db);
 }
 void db_vector_knn_free(db_vector_knn_t *index) { (void)index; }
+void db_vector_texts_free(db_stmt_t *s) { (void)s; }
 db_status_t db_vector_knn_search(db_vector_knn_t *index, const double *query, size_t dimensions, size_t k,
                                  const db_vector_ann_options_t *approximate, db_vector_neighbor_t *hits,
                                  size_t *count, db_vector_knn_stats_t *stats)
