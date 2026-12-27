@@ -885,6 +885,13 @@ static int index_target(db_t *db, const db_table_t *t, const db_index_t *ix, con
     return 1;
 }
 
+/* A vector index's similarity, as Cassandra names it; NULL for cosine,
+ * its default, an index's options leaving it out. */
+static const char *similarity_name(int metric)
+{
+    return metric == DB_VECTOR_L2 ? "euclidean" : metric == DB_VECTOR_IP ? "dot_product" : NULL;
+}
+
 static void index_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
 {
     char internal[80];
@@ -900,14 +907,31 @@ static void index_rows(db_t *db, row_writer_t *w, const db_table_t *t, const cha
         index_name = db_bare_name(ix->name);
         if (!strcmp(index_name, internal) || index_name[0] == '.' || !index_target(db, t, ix, keyspace, target))
             continue;
-        options[0] = "target";
-        options[1] = target;
         row_begin(w);
         text_value(w, keyspace);
         text_value(w, name);
         text_value(w, index_name);
-        text_value(w, "COMPOSITES");
-        map_value(w, options, 1);
+        if (ix->options.method == DB_METHOD_HNSW) {
+            /* A vector's: Cassandra 5's storage-attached index. */
+            const char *sai[6];
+            size_t n;
+            n = 0;
+            sai[n++] = "class_name";
+            sai[n++] = "org.apache.cassandra.index.sai.StorageAttachedIndex";
+            if (similarity_name(ix->options.metric)) {
+                sai[n++] = "similarity_function";
+                sai[n++] = similarity_name(ix->options.metric);
+            }
+            sai[n++] = "target";
+            sai[n++] = target;
+            text_value(w, "CUSTOM");
+            map_value(w, sai, n / 2);
+        } else {
+            options[0] = "target";
+            options[1] = target;
+            text_value(w, "COMPOSITES");
+            map_value(w, options, 1);
+        }
         row_end(w);
     }
 }
@@ -1241,10 +1265,13 @@ static void type_rows_of(db_t *db, row_writer_t *w, const char *keyspace, const 
     db_free(db, list);
 }
 
+/* CREATE INDEX as Cassandra's DESCRIBE writes it; a vector's (custom) as
+ * Cassandra 5's storage-attached index, its options those not its
+ * defaults. */
 static void index_statement(db_sql_text_t *b, const char *keyspace, const char *table, const char *index,
-                            const char *target)
+                            const char *target, int custom, const char *similarity)
 {
-    db_sql_put(b, "CREATE INDEX ");
+    db_sql_put(b, custom ? "CREATE CUSTOM INDEX " : "CREATE INDEX ");
     put_name(b, index);
     db_sql_put(b, " ON ");
     put_name(b, keyspace);
@@ -1252,7 +1279,13 @@ static void index_statement(db_sql_text_t *b, const char *keyspace, const char *
     put_name(b, table);
     db_sql_put(b, " (");
     db_sql_put(b, target);
-    db_sql_put(b, ");");
+    db_sql_put(b, custom ? ") USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'" : ")");
+    if (similarity) {
+        db_sql_put(b, " WITH OPTIONS = {'similarity_function': '");
+        db_sql_put(b, similarity);
+        db_sql_put(b, "'}");
+    }
+    db_sql_put(b, ";");
 }
 
 /* CREATE MATERIALIZED VIEW as Cassandra's DESCRIBE writes it. */
@@ -1374,7 +1407,9 @@ static void table_rows(db_t *db, row_writer_t *w, const db_table_t *t, const cha
         if (!strcmp(index_name, internal) || index_name[0] == '.' || (only_index && strcmp(index_name, only_index)) ||
             !index_target(db, t, ix, keyspace, target)) continue;
         text.size = 0;
-        index_statement(&text, keyspace, name, index_name, target);
+        index_statement(&text, keyspace, name, index_name, target,
+                        ix->options.method == DB_METHOD_HNSW,
+                        ix->options.method == DB_METHOD_HNSW ? similarity_name(ix->options.metric) : NULL);
         text_row(w, keyspace, "index", index_name, text.data ? text.data : "");
     }
     if (text.failed) w->out->failed = 1;

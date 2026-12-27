@@ -79,6 +79,14 @@
  *   cql_term(v, mode [, value])       the string the element v (the key v, with value: the entry)
  *                                     is among them
  *
+ * Durations and vectors:
+ *
+ *   cql_duration(text)                a duration's canonical text, as Cassandra writes it
+ *                                     (1y2mo3d4h5m6s7ms8us9ns), from any form CQL reads
+ *   cql_duration_add(datetime, d, sign)   a timestamp or date moved by the duration (sign -1: back)
+ *   cql_vector(v, dimension, float)   v (an array or [1, 2, 3]) checked to have the dimension, its
+ *                                     elements floats when float is TRUE
+ *
  * As in CQL, an empty collection is NULL. Members name columns as INSERT
  * JSON reads them: "\"Name\"" exactly, other names in lower case. */
 #define _POSIX_C_SOURCE 200809L
@@ -100,7 +108,7 @@ enum {
     CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
     CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
     CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
-    CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM
+    CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM, CQLF_DURATION, CQLF_DURATION_ADD, CQLF_VECTOR
 };
 
 static const struct {
@@ -131,7 +139,8 @@ static const struct {
     { "cql_element_cells", CQLF_ELEMENT_CELLS, 8, 8 + 3 * DB_MAX_COLUMNS },
     { "cql_writetimes", CQLF_WRITETIMES, 4, 4 }, { "cql_ttls", CQLF_TTLS, 4, 4 },
     { "cql_maxwritetime", CQLF_MAXWRITETIME, 4, 4 }, { "cql_minwritetime", CQLF_MINWRITETIME, 4, 4 },
-    { "cql_terms", CQLF_TERMS, 2, 2 }, { "cql_term", CQLF_TERM, 2, 3 }
+    { "cql_terms", CQLF_TERMS, 2, 2 }, { "cql_term", CQLF_TERM, 2, 3 }, { "cql_duration", CQLF_DURATION, 1, 1 },
+    { "cql_duration_add", CQLF_DURATION_ADD, 3, 3 }, { "cql_vector", CQLF_VECTOR, 3, 3 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -210,6 +219,14 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         return DB_OK;
     case CQLF_CELL:
         *out = (int)args[2].u.basic.integer;
+        return DB_OK;
+    case CQLF_DURATION_ADD:
+        /* The datetime's type. */
+        *out = (int)args[0].u.basic.integer;
+        if (*out == DB_NULL) *out = DB_TIMESTAMP_TZ;
+        return DB_OK;
+    case CQLF_VECTOR:
+        *out = DB_ARRAY + DB_DOUBLE;
         return DB_OK;
     case CQLF_WRITETIME: case CQLF_WRITE_TIME:
         *out = DB_BIGINT;
@@ -1383,6 +1400,517 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
     return status;
 }
 
+/* ---- durations: Cassandra's months, days and nanoseconds -------------------- */
+
+/* A duration as Cassandra keeps one: months, days and nanoseconds, all of
+ * one sign; their magnitudes here, and the sign. */
+typedef struct duration {
+    unsigned long months, days;
+    u64_t nanos;
+    int negative;
+} duration_t;
+
+#define INT_LIMIT 2147483647UL
+
+static int below64(u64_t a, u64_t b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+
+static u64_t sub64(u64_t a, u64_t b)
+{
+    u64_t r;
+    r.lo = (a.lo - b.lo) & M32;
+    r.hi = (a.hi - b.hi - (a.lo < b.lo ? 1UL : 0UL)) & M32;
+    return r;
+}
+
+/* n / d, and the remainder; d is not 0. */
+static u64_t divmod64(u64_t n, u64_t d, u64_t *rest)
+{
+    u64_t q, r;
+    int i;
+    q = r = u64(0, 0);
+    for (i = 63; i >= 0; i--) {
+        r = shl64(r, 1);
+        if (i >= 32 ? (n.hi >> (i - 32)) & 1UL : (n.lo >> i) & 1UL) r.lo |= 1UL;
+        if (!below64(r, d)) {
+            r = sub64(r, d);
+            if (i >= 32) q.hi |= 1UL << (i - 32);
+            else q.lo |= 1UL << i;
+        }
+    }
+    *rest = r;
+    return q;
+}
+
+/* The nanoseconds in one of a unit: hours down to nanoseconds. */
+static u64_t unit_nanos(int unit)
+{
+    switch (unit) {
+    case 4: return u64(0x346UL, 0x30B8A000UL);      /* 3,600,000,000,000 */
+    case 5: return u64(0xDUL, 0xF8475800UL);        /* 60,000,000,000 */
+    case 6: return u64(0, 1000000000UL);
+    case 7: return u64(0, 1000000UL);
+    case 8: return u64(0, 1000UL);
+    default: return u64(0, 1);
+    }
+}
+
+/* nanos + n * unit's, within a signed 64-bit value; 0 past it. */
+static int add_nanos(duration_t *d, u64_t n, int unit)
+{
+    u64_t per, sum, limit, most, rest;
+    per = unit_nanos(unit);
+    limit = u64(0x7FFFFFFFUL, M32);
+    most = divmod64(limit, per, &rest);
+    if (below64(most, n)) return 0;
+    sum = add64(d->nanos, mul64(n, per));
+    if (below64(limit, sum)) return 0;
+    d->nanos = sum;
+    return 1;
+}
+
+static int add_count(unsigned long *field, unsigned long n, unsigned long times)
+{
+    if (n > INT_LIMIT / times || *field > INT_LIMIT - n * times) return 0;
+    *field += n * times;
+    return 1;
+}
+
+/* A run of digits at t[*at] as a 64-bit magnitude; 0 for none or more. */
+static int read_count(const char *t, size_t n, size_t *at, u64_t *out)
+{
+    size_t start;
+    *out = u64(0, 0);
+    start = *at;
+    while (*at < n && t[*at] >= '0' && t[*at] <= '9') {
+        u64_t ten;
+        ten = mul64(*out, u64(0, 10));
+        if (out->hi > 0x0CCCCCCCUL) return 0;
+        *out = add64(ten, u64(0, (unsigned long)(t[*at] - '0')));
+        (*at)++;
+    }
+    return *at > start;
+}
+
+static int lower_at(const char *t, size_t n, size_t at)
+{
+    return at < n ? (t[at] >= 'A' && t[at] <= 'Z' ? t[at] + 32 : (unsigned char)t[at]) : 0;
+}
+
+static const char *const unit_names[10] = {
+    "years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds",
+    "nanoseconds"
+};
+
+/* Cassandra's message when a total is past its limit. */
+static int too_many(int unit, char *why)
+{
+    if (why)
+        sprintf(why, "Invalid duration. The total number of %s must be less or equal to %s",
+                unit <= 1 ? "months" : unit <= 3 ? "days" : "nanoseconds",
+                unit <= 3 ? "2147483647" : "9223372036854775807");
+    return 0;
+}
+
+/* One component of a duration: the count of a unit (0 years, 1 months, 2
+ * weeks, 3 days, 4 hours ... 9 nanoseconds) added to d. */
+static int add_unit(duration_t *d, u64_t count, int unit, char *why)
+{
+    int fits;
+    if (unit <= 3 && count.hi) return too_many(unit, why);
+    switch (unit) {
+    case 0: fits = add_count(&d->months, count.lo, 12); break;
+    case 1: fits = add_count(&d->months, count.lo, 1); break;
+    case 2: fits = add_count(&d->days, count.lo, 7); break;
+    case 3: fits = add_count(&d->days, count.lo, 1); break;
+    default: fits = add_nanos(d, count, unit); break;
+    }
+    return fits ? 1 : too_many(unit, why);
+}
+
+/* Cassandra's message for text that is no duration: the text without its
+ * sign. */
+static int not_duration(const char *t, size_t n, char *why)
+{
+    if (why) {
+        size_t k;
+        k = n && t[0] == '-' ? 1 : 0;
+        sprintf(why, "Unable to convert '%.*s' to a duration", (int)(n - k < 80 ? n - k : 80), t + k);
+    }
+    return 0;
+}
+
+/* Cassandra's forms: 1y2mo3w4d5h6m7s8ms9us10ns (each unit once, in that
+ * order, µs for us too), ISO 8601's P1Y2M3DT4H5M6S and P2W, and its
+ * alternative P0001-02-03T04:05:06; a leading - for a negative one; ""
+ * for none, as Cassandra writes it. Cassandra's message in why (room for
+ * 160, or NULL) when it is no duration. */
+static int duration_read(const char *t, size_t n, duration_t *d, char *why)
+{
+    size_t at;
+    u64_t count;
+    int last, unit;
+    memset(d, 0, sizeof(*d));
+    at = 0;
+    if (!n) return 1;
+    if (at < n && t[at] == '-') {
+        d->negative = 1;
+        at++;
+    }
+    if (at >= n) return not_duration(t, n, why);
+    if (lower_at(t, n, at) == 'p') {
+        at++;
+        if (at + 19 == n && t[at + 4] == '-' && t[at + 7] == '-' && lower_at(t, n, at + 10) == 't' &&
+            t[at + 13] == ':' && t[at + 16] == ':') {
+            /* P0001-02-03T04:05:06 */
+            static const int places[6] = {0, 5, 8, 11, 14, 17}, widths[6] = {4, 2, 2, 2, 2, 2};
+            static const int units[6] = {0, 1, 3, 4, 5, 6};
+            int k;
+            for (k = 0; k < 6; k++) {
+                size_t from;
+                from = at + (size_t)places[k];
+                if (!read_count(t, from + (size_t)widths[k], &from, &count) ||
+                    from != at + (size_t)places[k] + (size_t)widths[k]) return not_duration(t, n, why);
+                if (!add_unit(d, count, units[k], why)) return 0;
+            }
+            return 1;
+        }
+        {
+            /* P2W */
+            size_t w;
+            w = at;
+            if (read_count(t, n, &w, &count) && lower_at(t, n, w) == 'w')
+                return w + 1 == n ? add_unit(d, count, 2, why) : not_duration(t, n, why);
+        }
+        {
+            /* P[nY][nM][nD][T[nH][nM][nS]], each part as ISO 8601's
+             * pattern in Cassandra leaves it out ("P" and "PT" for none). */
+            static const char date_units[3] = {'y', 'm', 'd'}, time_units[3] = {'h', 'm', 's'};
+            static const int date_codes[3] = {0, 1, 3}, time_codes[3] = {4, 5, 6};
+            int k;
+            k = 0;
+            while (at < n && lower_at(t, n, at) != 't') {
+                if (!read_count(t, n, &at, &count)) return not_duration(t, n, why);
+                while (k < 3 && lower_at(t, n, at) != date_units[k]) k++;
+                if (k == 3) return not_duration(t, n, why);
+                if (!add_unit(d, count, date_codes[k], why)) return 0;
+                at++;
+                k++;
+            }
+            if (at < n) {
+                at++;
+                k = 0;
+                while (at < n) {
+                    if (!read_count(t, n, &at, &count)) return not_duration(t, n, why);
+                    while (k < 3 && lower_at(t, n, at) != time_units[k]) k++;
+                    if (k == 3) return not_duration(t, n, why);
+                    if (!add_unit(d, count, time_codes[k], why)) return 0;
+                    at++;
+                    k++;
+                }
+            }
+            return 1;
+        }
+    }
+    last = -1;
+    while (at < n) {
+        int c0, c1;
+        if (!read_count(t, n, &at, &count)) return not_duration(t, n, why);
+        c0 = lower_at(t, n, at);
+        c1 = lower_at(t, n, at + 1);
+        if (c0 == 'm' && c1 == 'o') unit = 1;
+        else if (c0 == 'm' && c1 == 's') unit = 7;
+        else if (c0 == 'u' && c1 == 's') unit = 8;
+        else if ((unsigned char)t[at] == 0xC2 && at + 2 < n && (unsigned char)t[at + 1] == 0xB5 &&
+                 lower_at(t, n, at + 2) == 's') unit = 8;
+        else if (c0 == 'n' && c1 == 's') unit = 9;
+        else if (c0 == 'y') unit = 0;
+        else if (c0 == 'w') unit = 2;
+        else if (c0 == 'd') unit = 3;
+        else if (c0 == 'h') unit = 4;
+        else if (c0 == 'm') unit = 5;
+        else if (c0 == 's') unit = 6;
+        else return not_duration(t, n, why);
+        if (unit <= last && why) {
+            if (unit == last) sprintf(why, "Invalid duration. The %s are specified multiple times", unit_names[unit]);
+            else sprintf(why, "Invalid duration. The %s should be after %s", unit_names[last], unit_names[unit]);
+        }
+        if (unit <= last || !add_unit(d, count, unit, why)) return 0;
+        last = unit;
+        at += unit == 1 || unit == 7 || unit == 9 ? 2 : unit == 8 ? ((unsigned char)t[at] == 0xC2 ? 3 : 2) : 1;
+    }
+    return last >= 0 ? 1 : not_duration(t, n, why);
+}
+
+static void put_count(char *out, size_t *n, u64_t v, const char *unit)
+{
+    char digits[24];
+    size_t k;
+    k = 0;
+    do {
+        u64_t rest;
+        v = divmod64(v, u64(0, 10), &rest);
+        digits[k++] = (char)('0' + rest.lo);
+    } while (v.hi || v.lo);
+    while (k) out[(*n)++] = digits[--k];
+    while (*unit) out[(*n)++] = *unit++;
+}
+
+/* Cassandra's text of a duration (Duration.toString): years and months,
+ * days, then hours down to nanoseconds, each when not 0; "" for none.
+ * Room for 80 bytes. */
+static void duration_write(const duration_t *d, char *out)
+{
+    static const char *const units[] = {"h", "m", "s", "ms", "us", "ns"};
+    size_t n;
+    int k;
+    u64_t rest;
+    n = 0;
+    if (d->negative && (d->months || d->days || d->nanos.hi || d->nanos.lo)) out[n++] = '-';
+    if (d->months >= 12) put_count(out, &n, u64(0, d->months / 12), "y");
+    if (d->months % 12) put_count(out, &n, u64(0, d->months % 12), "mo");
+    if (d->days) put_count(out, &n, u64(0, d->days), "d");
+    rest = d->nanos;
+    for (k = 0; k < 6 && (rest.hi || rest.lo); k++) {
+        u64_t per, count;
+        per = unit_nanos(4 + k);
+        if (below64(rest, per)) continue;
+        count = divmod64(rest, per, &rest);
+        put_count(out, &n, count, units[k]);
+    }
+    out[n] = '\0';
+}
+
+/* The canonical text of any duration text (room for 80); 0 when it is
+ * none, with Cassandra's message in why (room for 160, or NULL). */
+int db_cql_duration_canonical(const char *t, size_t n, char *out, char *why)
+{
+    duration_t d;
+    if (!duration_read(t, n, &d, why)) return 0;
+    duration_write(&d, out);
+    return 1;
+}
+
+/* A duration's fields as the protocol sends them, each a signed 64-bit
+ * value big-endian (two's complement). */
+int db_cql_duration_fields(const char *t, size_t n, unsigned char months[8], unsigned char days[8],
+                           unsigned char nanos[8])
+{
+    duration_t d;
+    u64_t v[3];
+    int k, i;
+    if (!duration_read(t, n, &d, NULL)) return 0;
+    v[0] = u64(0, d.months);
+    v[1] = u64(0, d.days);
+    v[2] = d.nanos;
+    for (k = 0; k < 3; k++) {
+        unsigned char *out;
+        out = k == 0 ? months : k == 1 ? days : nanos;
+        if (d.negative) v[k] = add64(xor64(v[k], u64(M32, M32)), u64(0, 1));
+        for (i = 0; i < 4; i++) {
+            out[i] = (unsigned char)((v[k].hi >> (24 - 8 * i)) & 0xFFUL);
+            out[4 + i] = (unsigned char)((v[k].lo >> (24 - 8 * i)) & 0xFFUL);
+        }
+    }
+    return 1;
+}
+
+/* The canonical text of the protocol's fields (room for 80); 0 when they
+ * are of more than one sign or out of range. */
+int db_cql_duration_from_fields(const unsigned char months[8], const unsigned char days[8],
+                                const unsigned char nanos[8], char *out)
+{
+    duration_t d;
+    u64_t v[3];
+    int k, i, negative[3], any_negative, any_positive;
+    any_negative = any_positive = 0;
+    for (k = 0; k < 3; k++) {
+        const unsigned char *in;
+        in = k == 0 ? months : k == 1 ? days : nanos;
+        v[k] = u64(0, 0);
+        for (i = 0; i < 4; i++) {
+            v[k].hi = (v[k].hi << 8) | in[i];
+            v[k].lo = (v[k].lo << 8) | in[4 + i];
+        }
+        negative[k] = (v[k].hi & 0x80000000UL) != 0;
+        if (negative[k]) v[k] = add64(xor64(v[k], u64(M32, M32)), u64(0, 1));
+        if (negative[k]) any_negative = 1;
+        else if (v[k].hi || v[k].lo) any_positive = 1;
+    }
+    /* One sign, and totals text can hold (as Cassandra's parser does). */
+    if (any_negative && any_positive) return 0;
+    if (v[0].hi || v[0].lo > INT_LIMIT || v[1].hi || v[1].lo > INT_LIMIT || (v[2].hi & 0x80000000UL)) return 0;
+    d.months = v[0].lo;
+    d.days = v[1].lo;
+    d.nanos = v[2];
+    d.negative = any_negative;
+    duration_write(&d, out);
+    return 1;
+}
+
+
+/* cql_duration(text): its canonical text. cql_duration_add(datetime,
+ * duration, sign): a timestamp (or date) moved by the duration, as
+ * Cassandra moves one: months on the calendar in UTC (the day kept within
+ * the month), then days, then the nanoseconds as whole milliseconds; a
+ * date by months and days alone. */
+static db_status_t duration_op(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                               db_value_t *out)
+{
+    char text[96], why[160];
+    duration_t d;
+    if (args[0].type == DB_NULL || args[code == CQLF_DURATION ? 0 : 1].type == DB_NULL) return DB_OK;
+    if (code == CQLF_DURATION) {
+        if (db_base_type(args[0].type) != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "a duration is text");
+        if (!db_cql_duration_canonical(args[0].u.basic.text.data, args[0].u.basic.text.size, text, why))
+            return db_fail_state(s->db, "22007", DB_TYPE, ins->offset, why);
+        return text_result(s, text, strlen(text), out);
+    }
+    if (db_base_type(args[1].type) != DB_TEXT ||
+        !duration_read(args[1].u.basic.text.data, args[1].u.basic.text.size, &d, NULL))
+        return db_fail(s->db, DB_TYPE, ins->offset, "a duration is text of a duration");
+    if (args[2].type == DB_INTEGER && args[2].u.basic.integer < 0) d.negative = !d.negative;
+    *out = args[0];
+    if (args[0].type == DB_DATE || args[0].type == DB_TIMESTAMP || args[0].type == DB_TIMESTAMP_TZ) {
+        long months, days, ordinal;
+        if (args[0].type == DB_DATE && (d.nanos.hi || d.nanos.lo))
+            return db_fail_state(s->db, "22008", DB_RANGE, ins->offset,
+                                 "The duration must have a day precision. Durations with hours, minutes, "
+                                 "seconds, milliseconds, microseconds or nanoseconds cannot be added to a date");
+        months = (long)d.months;
+        days = (long)d.days;
+        if (d.negative) {
+            months = -months;
+            days = -days;
+        }
+        if (months) {
+            if (!db_add_months(out->u.temporal.day, (double)months, &ordinal))
+                return db_fail_state(s->db, "22008", DB_RANGE, ins->offset, "date out of range");
+            out->u.temporal.day = ordinal;
+        }
+        out->u.temporal.day += days;
+        if (args[0].type != DB_DATE && (d.nanos.hi || d.nanos.lo)) {
+            /* Whole milliseconds, toward zero; the time within its day. */
+            u64_t rest, ms;
+            long millis_day, ms_low, carry_days, second, micro;
+            ms = divmod64(d.nanos, u64(0, 1000000UL), &rest);
+            /* ms below 2^63 / 10^6, so days below 2^37: split by days. */
+            carry_days = 0;
+            {
+                u64_t whole_days, in_day;
+                whole_days = divmod64(ms, u64(0, 86400000UL), &in_day);
+                carry_days = (long)whole_days.lo;
+                ms_low = (long)in_day.lo;
+            }
+            if (d.negative) {
+                carry_days = -carry_days;
+                ms_low = -ms_low;
+            }
+            millis_day = out->u.temporal.second * 1000L + out->u.temporal.microsecond / 1000L + ms_low;
+            micro = out->u.temporal.microsecond % 1000L;
+            carry_days += floor_div(millis_day, 86400000L);
+            millis_day -= floor_div(millis_day, 86400000L) * 86400000L;
+            second = millis_day / 1000L;
+            out->u.temporal.day += carry_days;
+            out->u.temporal.second = second;
+            out->u.temporal.microsecond = (millis_day % 1000L) * 1000L + micro;
+        }
+        return DB_OK;
+    }
+    return db_fail(s->db, DB_TYPE, ins->offset, "a duration moves a timestamp or a date");
+}
+
+/* cql_vector(v, dimension, float): a vector of the dimension, its
+ * elements rounded to floats when float is TRUE; an array, a list or the
+ * text [1, 2, 3]. */
+static db_status_t vector_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *items, *rounded;
+    size_t count, i;
+    long dimension;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    dimension = args[1].type == DB_INTEGER ? args[1].u.basic.integer : -1;
+    items = NULL;
+    count = 0;
+    if (db_base_type(args[0].type) == DB_TEXT) {
+        /* [1, 2.5, 3] or {1, 2.5, 3}. */
+        const char *t;
+        size_t n, at, room;
+        t = args[0].u.basic.text.data;
+        n = args[0].u.basic.text.size;
+        at = skip_space(t, 0, n);
+        if (at >= n || (t[at] != '[' && t[at] != '{')) return db_fail(s->db, DB_TYPE, ins->offset, "a vector");
+        room = 8;
+        items = (db_value_t *)db_alloc(s->db, room * sizeof(*items));
+        if (!items) return db_alloc_error(s->db);
+        at = skip_space(t, at + 1, n);
+        while (at < n && t[at] != ']' && t[at] != '}') {
+            char number[64], *end;
+            size_t k;
+            for (k = 0; at < n && k < sizeof(number) - 1 && t[at] != ',' && t[at] != ']' && t[at] != '}'; at++)
+                if (t[at] != ' ') number[k++] = t[at];
+            number[k] = '\0';
+            if (count == room) {
+                db_value_t *grown;
+                grown = (db_value_t *)db_alloc(s->db, room * 2 * sizeof(*items));
+                if (!grown) {
+                    db_free(s->db, items);
+                    return db_alloc_error(s->db);
+                }
+                memcpy(grown, items, count * sizeof(*items));
+                db_free(s->db, items);
+                items = grown;
+                room *= 2;
+            }
+            db_value_clear(&items[count]);
+            items[count].type = DB_DOUBLE;
+            items[count].u.real = strtod(number, &end);
+            if (!k || *end) {
+                db_free(s->db, items);
+                return db_fail(s->db, DB_TYPE, ins->offset, "a vector's element is a number");
+            }
+            count++;
+            if (at < n && t[at] == ',') at = skip_space(t, at + 1, n);
+        }
+        status = DB_OK;
+    } else status = db_collection_unpack(s->db, &args[0], &items, &count);
+    if (status != DB_OK) return status;
+    if ((long)count != dimension) {
+        char message[160];
+        sprintf(message, "Invalid vector literal: expected %ld elements, but given %lu", dimension,
+                (unsigned long)count);
+        db_free(s->db, items);
+        return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, message);
+    }
+    rounded = (db_value_t *)db_alloc(s->db, (count + 1) * sizeof(*rounded));
+    if (!rounded) {
+        db_free(s->db, items);
+        return db_alloc_error(s->db);
+    }
+    for (i = 0; i < count; i++) {
+        double x;
+        if (items[i].type == DB_NULL) {
+            db_free(s->db, items);
+            db_free(s->db, rounded);
+            return db_fail_state(s->db, "22004", DB_TYPE, ins->offset, "a vector's element cannot be null");
+        }
+        if (!db_is_numeric(items[i].type)) {
+            db_free(s->db, items);
+            db_free(s->db, rounded);
+            return db_fail(s->db, DB_TYPE, ins->offset, "a vector's element is a number");
+        }
+        x = db_to_double(&items[i]);
+        if (args[2].type == DB_BOOLEAN && args[2].u.basic.integer) x = (double)(float)x;
+        db_value_clear(&rounded[i]);
+        rounded[i].type = DB_DOUBLE;
+        rounded[i].u.real = x;
+    }
+    status = db_collection_build(s, ins->offset, DB_ARRAY + DB_DOUBLE, rounded, count, out);
+    db_free(s->db, items);
+    db_free(s->db, rounded);
+    return status;
+}
+
 /* ---- the terms of an index of elements ---------------------------------- */
 
 /* One term: a value as a map keeps it (raw: JSON text kept as it is), a
@@ -1546,6 +2074,12 @@ static int json_type_parts(const char *type, char *bare, char *first, char *seco
         first[n - open - 1] = '\0';
         return body[0] == 'l' ? 'l' : 's';
     }
+    if (!strncmp(body, "vector<", 7) && (comma = strchr(body, ',')) != NULL) {
+        /* A vector reads and writes as a list of its elements. */
+        memcpy(first, body + 7, (size_t)(comma - body) - 7);
+        first[comma - body - 7] = '\0';
+        return 'l';
+    }
     if (!strncmp(body, "map<", 4) && (comma = strchr(body, ',')) != NULL) {
         memcpy(first, body + 4, (size_t)(comma - body) - 4);
         first[comma - body - 4] = '\0';
@@ -1561,7 +2095,7 @@ static int json_type_parts(const char *type, char *bare, char *first, char *seco
 static int json_type_is_string(const char *t)
 {
     return !strcmp(t, "text") || !strcmp(t, "ascii") || !strcmp(t, "varchar") || !strcmp(t, "inet") ||
-           !strcmp(t, "uuid") || !strcmp(t, "timeuuid");
+           !strcmp(t, "uuid") || !strcmp(t, "timeuuid") || !strcmp(t, "duration");
 }
 
 static int json_type_is_integer(const char *t)
@@ -1664,6 +2198,14 @@ static db_status_t json_from_string(db_stmt_t *s, size_t offset, const char *typ
                 if (i == 8 || i == 13 || i == 18 || i == 23 ? t[i] != '-' : hex_digit((unsigned char)t[i]) < 0)
                     break;
             if (n != 36 || i != 36) return json_bad(s->db, offset, type, "a UUID", t, n);
+        }
+        if (!strcmp(type, "duration")) {
+            /* Its one text. */
+            char canonical[96];
+            if (!db_cql_duration_canonical(t, n, canonical, NULL))
+                return json_bad(s->db, offset, type, "a duration", t, n);
+            status = text_result(s, canonical, strlen(canonical), out);
+            return status == DB_OK ? json_cast(s, offset, sql, type, out, out) : status;
         }
         status = text_result(s, t, n, out);
         if (status != DB_OK) return status;
@@ -1895,6 +2437,8 @@ static db_status_t json_read(db_stmt_t *s, size_t offset, const char *type, int 
                 items = grown;
             }
             status = json_scalar(s, offset, first, element, t, i, value_end, &items[count]);
+            if (status == DB_OK && items[count].type == DB_DOUBLE && !strcmp(first, "float") && strstr(type, "vector<"))
+                items[count].u.real = (double)(float)items[count].u.real;     /* a vector's floats */
             if (status == DB_OK) count++;
             i = skip_space(t, value_end, end);
             if (status == DB_OK && i < end && t[i] == ',') i = skip_space(t, i + 1, end);
@@ -4712,6 +5256,10 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return element_times(s, ins, code, args, out);
     case CQLF_TERMS: case CQLF_TERM:
         return index_terms(s, ins, code, args, out);
+    case CQLF_DURATION: case CQLF_DURATION_ADD:
+        return duration_op(s, ins, code, args, out);
+    case CQLF_VECTOR:
+        return vector_op(s, ins, args, out);
     default:
         break;
     }

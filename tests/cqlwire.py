@@ -476,13 +476,47 @@ def decoded(res, options=None):
 TYPE_IDS = {"ascii": 0x01, "bigint": 0x02, "blob": 0x03, "boolean": 0x04, "counter": 0x05, "decimal": 0x06,
             "double": 0x07, "float": 0x08, "int": 0x09, "timestamp": 0x0B, "uuid": 0x0C, "text": 0x0D,
             "varint": 0x0E, "timeuuid": 0x0F, "inet": 0x10, "date": 0x11, "time": 0x12, "smallint": 0x13,
-            "tinyint": 0x14}
+            "tinyint": 0x14, "duration": 0x15}
+VECTOR = "org.apache.cassandra.db.marshal.VectorType"
+ELEMENT_CLASSES = {"float": "org.apache.cassandra.db.marshal.FloatType",
+                   "double": "org.apache.cassandra.db.marshal.DoubleType"}
+
+
+def vector_option(cql_type):
+    """vector<float, 3>: Cassandra 5's custom VectorType."""
+    element, size = cql_type[7:-1].replace(" ", "").split(",")
+    return (0x00, "%s(%s, %s)" % (VECTOR, ELEMENT_CLASSES[element], size))
+
+
+def vint(n):
+    """A signed value as Cassandra's VIntCoding writes it: zigzag, then
+    the count of the bytes after the first in its leading ones."""
+    z = (n << 1) ^ (n >> 63)
+    size = (639 - (64 - (z | 1).bit_length()) * 9) >> 6
+    if size == 1:
+        return bytes([z])
+    out = bytearray(z.to_bytes(size, "big")) if size < 9 else bytearray(b"\0" + z.to_bytes(8, "big"))
+    out[0] |= ~(0xFF >> (size - 1)) & 0xFF
+    return bytes(out)
+
+
+def read_vint(b, at):
+    first = b[at]
+    extra = 0
+    while extra < 8 and first & (0x80 >> extra):
+        extra += 1
+    z = first & (0xFF >> extra) if extra < 8 else 0
+    for i in range(extra):
+        z = (z << 8) | b[at + 1 + i]
+    return (z >> 1) ^ -(z & 1), at + 1 + extra
 
 
 def option_of(cql_type):
     t = cql_type.replace(" ", "")
     if t.startswith("frozen<"):
         return option_of(t[7:-1])
+    if t.startswith("vector<"):
+        return vector_option(t)
     for kind, word in ((0x20, "list<"), (0x22, "set<")):
         if t.startswith(word):
             return (kind, option_of(t[len(word):-1]))
@@ -505,6 +539,11 @@ def encode(option, v):
     if v is None:
         return None
     kind = option[0]
+    if kind == 0x15:
+        return b"".join(vint(x) for x in v)
+    if kind == 0x00 and option[1].startswith(VECTOR):
+        form = ">f" if "FloatType" in option[1] else ">d"
+        return b"".join(struct.pack(form, x) for x in v)
     if kind == 0x31:
         return b"".join(bytes_value(encode(o, x)) for o, x in zip(option[1], v))
     if kind == 0x30:
@@ -559,6 +598,18 @@ def decode(option, b):
     if b is None:
         return None
     kind = option[0]
+    if kind == 0x15:
+        at, out = 0, []
+        for _ in range(3):
+            value, at = read_vint(b, at)
+            out.append(value)
+        check(at, len(b), "a duration's bytes, all read")
+        return tuple(out)
+    if kind == 0x00 and option[1].startswith(VECTOR):
+        form, width = (">f", 4) if "FloatType" in option[1] else (">d", 8)
+        size = int(option[1].rstrip(")").split(",")[-1])
+        check(len(b), size * width, "a vector's bytes: its elements' alone")
+        return [struct.unpack(form, b[i:i + width])[0] for i in range(0, len(b), width)]
     if kind in (0x30, 0x31):
         # A tuple's elements, or a user type's fields: those there are.
         r = Reader(b)
@@ -1215,6 +1266,82 @@ def elements(port, rng):
     c.close()
 
 
+def f32(x):
+    return struct.unpack(">f", struct.pack(">f", x))[0]
+
+
+def random_duration_fields(rng):
+    sign = rng.choice([1, -1])
+    months = rng.choice([0, rng.randint(0, 50), rng.randint(0, 2 ** 31 - 1)])
+    days = rng.choice([0, rng.randint(0, 50), rng.randint(0, 2 ** 31 - 1)])
+    nanos = rng.choice([0, rng.randint(0, 10 ** 12), rng.randint(0, 2 ** 63 - 1)])
+    return (sign * months, sign * days, sign * nanos)
+
+
+def durations_and_vectors(port, rng):
+    """Durations and vectors on the wire, as Cassandra 5 sends them: a
+    duration as three zigzag vints, a vector as the custom VectorType with
+    its elements' bytes alone; their markers, a list of durations; values
+    that are none refused; ANN by a marker; a similarity's float."""
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE dv (k int PRIMARY KEY, d duration, v vector<float, 3>, w vector<double, 2>, "
+            "l list<duration>)")
+    c.query("CREATE CUSTOM INDEX dv_v ON dv (v) USING 'StorageAttachedIndex' "
+            "WITH OPTIONS = {'similarity_function': 'euclidean'}")
+    pid, markers, _ = c.prepare("INSERT INTO dv (k, d, v, w, l) VALUES (?, ?, ?, ?, ?)")
+    check([m[3] for m in markers["columns"]], [(0x09,), (0x15,), option_of("vector<float, 3>"),
+                                               option_of("vector<double, 2>"), (0x20, (0x15,))], "their markers")
+    check(option_of("vector<float, 3>"), (0x00, VECTOR + "(org.apache.cassandra.db.marshal.FloatType, 3)"),
+          "a vector's custom type")
+    model = {}
+    for k in range(60):
+        row = [random_duration_fields(rng), [f32(rng.uniform(-1, 1)) for _ in range(3)],
+               [rng.uniform(-100, 100) for _ in range(2)],
+               [random_duration_fields(rng) for _ in range(rng.randint(1, 3))]]
+        if k % 9 == 8:
+            row = [None, None, None, None]
+        c.execute(pid, [k] + row, markers)
+        model[k] = tuple(row)
+    sel, smarkers, scols = c.prepare("SELECT d, v, w, l FROM dv WHERE k = ?")
+    check([col[3] for col in scols["columns"]], [m[3] for m in markers["columns"][1:]], "their columns' types")
+    for k, want in model.items():
+        check(decoded(c.execute(sel, [k], smarkers)), [want], ("durations and vectors read back", k))
+    # The text Cassandra writes of the vints.
+    c.execute(pid, [100, (14, 3, 3723004005006), [1.0, 0.0, 0.0], [0.5, 2.0], [(0, 0, -5)]], markers)
+    check(decoded(c.query("SELECT toJson(d), toJson(l) FROM dv WHERE k = 100")),
+          [('"1y2mo3d1h2m3s4ms5us6ns"', '["-5ns"]')], "the text of a duration")
+    model[100] = ((14, 3, 3723004005006), [1.0, 0.0, 0.0], [0.5, 2.0], [(0, 0, -5)])
+    # Values that are none: mixed signs, short vectors, months past 32 bits.
+    for d, v in (((1, -1, 0), [0.0, 0.0, 0.0]), ((2 ** 31, 0, 0), [0.0, 0.0, 0.0])):
+        try:
+            c.execute(pid, [900, d, v, None, None], markers)
+            raise AssertionError(("a duration that is none", d))
+        except Error as e:
+            check(e.code, 0x2200, ("a duration that is none", d))
+    try:
+        c.request(EXECUTE, short(len(pid)) + pid + short(1) + b"\x01" + short(5) + bytes_value(b"\0\0\0\1") +
+                  bytes_value(vint(0) * 3) + bytes_value(b"\0" * 8) + bytes_value(None) + bytes_value(None),
+                  raise_error=True)
+        raise AssertionError("a vector of two floats for three")
+    except Error as e:
+        check(e.code, 0x2200, "a vector of two floats for three")
+    # ANN by a marker, nearest by the index's similarity, with each one's.
+    ann, amarkers, acols = c.prepare("SELECT k, similarity_euclidean(v, ?) FROM dv ORDER BY v ANN OF ? LIMIT 3")
+    check([m[3] for m in amarkers["columns"]], [option_of("vector<float, 3>")] * 2, "ANN's markers")
+    check([col[3] for col in acols["columns"]], [(0x09,), (0x08,)], "a similarity is a float")
+    for _ in range(5):
+        query = [f32(rng.uniform(-1, 1)) for _ in range(3)]
+        got = decoded(c.execute(ann, [query, query], amarkers))
+        ranked = sorted((1 / (1 + sum((x - y) ** 2 for x, y in zip(row[1], query))), k)
+                        for k, row in model.items() if row[1] is not None)[::-1]
+        check([k for k, _ in got], [k for _, k in ranked[:3]], ("ANN's nearest", query))
+        for (k, similarity), (want, _) in zip(got, ranked):
+            check(abs(similarity - want) < 1e-5, True, ("a similarity", k, similarity, want))
+    c.query("DROP TABLE dv")
+    c.close()
+
+
 def paging(port, rng):
     c = Conn(port)
     c.query("USE wire")
@@ -1826,6 +1953,40 @@ def driver(port, auth=None):
         session.execute(prepared_ttl, (3, "t", 100, 5))
         row = session.execute("SELECT writetime(v), ttl(v) FROM stamped WHERE k = 3").one()
         check((row[0], 90 <= row[1] <= 100), (5, True), "USING's markers bound")
+        # Durations and vectors as the driver binds and reads them; ANN by
+        # markers; the vector index in the driver's metadata.
+        from cassandra.util import Duration
+        session.execute("CREATE TABLE IF NOT EXISTS emb (id int PRIMARY KEY, took duration, v vector<float, 3>, "
+                        "w vector<double, 2>, at timestamp)")
+        session.execute("CREATE CUSTOM INDEX IF NOT EXISTS ON emb (v) USING 'StorageAttachedIndex' "
+                        "WITH OPTIONS = {'similarity_function': 'dot_product'}")
+        put = session.prepare("INSERT INTO emb (id, took, v, w, at) VALUES (?, ?, ?, ?, ?)")
+        vectors = {1: [0.5, 0.25, 0.0], 2: [1.0, 0.0, 0.0], 3: [0.0, 0.0, 1.0]}
+        for k, v in vectors.items():
+            session.execute(put, (k, Duration(k, 2 * k, 10 ** 9 * k) if k != 3 else Duration(0, 0, -5), v,
+                                  [k / 3, -k * 1e10], datetime.datetime(2026, 1, 31)))
+        rows = {r.id: r for r in session.execute("SELECT id, took, v, w FROM emb")}
+        check({k: (r.took, r.v, r.w) for k, r in rows.items()},
+              {k: (Duration(k, 2 * k, 10 ** 9 * k) if k != 3 else Duration(0, 0, -5), vectors[k], [k / 3, -k * 1e10])
+               for k in vectors}, "durations and vectors through the driver")
+        ann = session.prepare("SELECT id, similarity_dot_product(v, ?) AS s FROM emb ORDER BY v ANN OF ? LIMIT 2")
+        check([tuple(r) for r in session.execute(ann, ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]))], [(2, 1.0), (1, 0.75)],
+              "ANN through the driver")
+        moved = session.execute("SELECT at + 1mo, at - 1d FROM emb WHERE id = 1")
+        check((moved.column_names, tuple(moved.one())),
+              (["at + 1mo", "at - 1d"], (datetime.datetime(2026, 2, 28), datetime.datetime(2026, 1, 30))),
+              "a timestamp moved by durations")
+        cluster.refresh_schema_metadata()
+        table = cluster.metadata.keyspaces["drv"].tables["emb"]
+        check((table.columns["took"].cql_type, table.columns["v"].cql_type), ("duration", "vector<float, 3>"),
+              "the driver's types")
+        index = table.indexes["emb_v_idx"]
+        check((index.kind, dict(index.index_options)),
+              ("CUSTOM", {"class_name": "org.apache.cassandra.index.sai.StorageAttachedIndex",
+                          "similarity_function": "dot_product", "target": "v"}), "a vector index's metadata")
+        check("CREATE CUSTOM INDEX emb_v_idx ON drv.emb (v) USING 'org.apache.cassandra.index.sai."
+              "StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'dot_product'};" in
+              table.export_as_string(), True, "the driver writes the vector index")
         # Errors arrive as the driver's exceptions.
         from cassandra import InvalidRequest
         try:
@@ -1866,6 +2027,14 @@ SELECT name FROM items WHERE id = 2;
 EXPAND OFF;
 PAGING 1;
 SELECT id FROM items;
+PAGING OFF;
+CREATE TABLE vec (id int PRIMARY KEY, took duration, emb vector<float, 3>);
+INSERT INTO vec (id, took, emb) VALUES (1, 1h30m, [0.5, 1, -2]);
+INSERT INTO vec (id, took, emb) VALUES (2, -P2W, [1, 1, 1]);
+SELECT * FROM vec;
+CREATE CUSTOM INDEX ON vec (emb) USING 'StorageAttachedIndex';
+SELECT id, similarity_cosine(emb, [1, 1, 1]) FROM vec ORDER BY emb ANN OF [1, 1, 1] LIMIT 1;
+DESCRIBE TABLE vec;
 DROP KEYSPACE shell;
 """)
     script.close()
@@ -1881,7 +2050,10 @@ DROP KEYSPACE shell;
                   "    id int PRIMARY KEY,", "    tags set<text>", "shell", "@ Row 1", " name | nut",
                   "Page size: 1", "CREATE INDEX items_tags_idx ON shell.items (values(tags));",
                   "CREATE MATERIALIZED VIEW shell.items_by_name AS", "    PRIMARY KEY (name, id)", " id | qty",
-                  "  2 |   7"):
+                  "  2 |   7", " id | emb          | took", "  1 | [0.5, 1, -2] | 1h30m", "  2 |    [1, 1, 1] |  -14d",
+                  " id | system.similarity_cosine(emb, [1, 1, 1])", "    emb vector<float, 3>,",
+                  "CREATE CUSTOM INDEX vec_emb_idx ON shell.vec (emb) USING "
+                  "'org.apache.cassandra.index.sai.StorageAttachedIndex';"):
         check(piece in out, True, ("cqlsh printed", piece, out[-3000:]))
 
 
@@ -1903,6 +2075,7 @@ def main():
             composites(server.cql, rng)
             statics(server.cql, rng)
             elements(server.cql, rng)
+            durations_and_vectors(server.cql, rng)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)

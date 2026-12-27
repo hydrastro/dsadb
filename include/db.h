@@ -1088,6 +1088,14 @@ int db_cql_type_parse(const char *type, size_t n, db_cql_type_t *out);
 /* Whether values of the type are kept as JSON text for a tuple or a user
  * type, or are collections holding such texts. */
 int db_cql_type_composite(const char *type, size_t n);
+/* CQL's durations: the canonical text of a duration's text (room for 80
+ * bytes), and the fields CQL's protocol sends, months, days and
+ * nanoseconds, each a signed 64-bit big-endian value; 0 for no duration. */
+int db_cql_duration_canonical(const char *t, size_t n, char *out, char *why);
+int db_cql_duration_fields(const char *t, size_t n, unsigned char months[8], unsigned char days[8],
+                           unsigned char nanos[8]);
+int db_cql_duration_from_fields(const unsigned char months[8], const unsigned char days[8],
+                                const unsigned char nanos[8], char *out);
 /* The client's timestamp for the CQL writes that run next, in
  * microseconds since 1970 as two 32-bit halves (CQL's protocol sends it);
  * set 0 to write at the clock's time again. */

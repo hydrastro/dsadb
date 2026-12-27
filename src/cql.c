@@ -73,7 +73,9 @@ typedef struct col {
     const char *name;
     char type[CQL_TYPE];                 /* The CQL type: int, list<text>, map<int, text>, ... */
     char sql[96];                  /* The SQL type a value is cast to. */
-    int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map, 't' a tuple, 'u' a user type. */
+    int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map, 't' a tuple, 'u' a user type,
+                                    * 'v' a vector (of floats or doubles, dims of them). */
+    int dims;
     char element[CQL_TYPE], key[CQL_TYPE];     /* A list's or set's element type; a map's key and value types. */
     char value[CQL_TYPE];
     /* The type as the functions and the native protocol read it
@@ -118,7 +120,7 @@ typedef struct cql {
     int selecting;                 /* In SELECT's selectors: a name is a column. */
     char last_type[CQL_TYPE];            /* The CQL type of the term just compiled, "" unknown. */
     const char *last_full;         /* Its full form (col_t.full), NULL when it is last_type. */
-    char last_alias[64];           /* The name Cassandra gives it as a selector, "" for the usual. */
+    char last_alias[160];          /* The name Cassandra gives it as a selector, "" for the usual. */
     db_sql_text_t columns;         /* A SELECT's result columns' CQL types, a line each. */
     /* Bind markers' names, by the number in each one's tag (put_marker):
      * the column it binds, as Cassandra names it. */
@@ -136,6 +138,7 @@ typedef struct cql {
     size_t static_ncols, main_ncols;
     db_key_layout_t static_layout;
     int static_read;
+    const col_t *ann;              /* ORDER BY v ANN OF: rows with a live v only. */
 } cql_t;
 
 static int letter(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -179,6 +182,24 @@ static int uuid_at(const char *s, size_t n)
         } else if (!hexdigit((unsigned char)s[i])) return 0;
     }
     return n == 36 || !(letter((unsigned char)s[36]) || digit((unsigned char)s[36]));
+}
+
+/* µ in UTF-8, as in 3µs. */
+static int micro_at(const char *s, size_t n)
+{
+    return n >= 2 && (unsigned char)s[0] == 0xC2 && (unsigned char)s[1] == 0xB5;
+}
+
+/* P0001-02-03T04:05:06 */
+static int alternative_at(const char *s, size_t n)
+{
+    static const char shape[] = "P9999-99-99T99:99:99";
+    size_t i;
+    if (n < 20) return 0;
+    for (i = 1; i < 20; i++)
+        if (shape[i] == '9' ? !digit((unsigned char)s[i]) :
+            shape[i] == 'T' ? s[i] != 'T' && s[i] != 't' : s[i] != shape[i]) return 0;
+    return n == 20 || !(letter((unsigned char)s[20]) || digit((unsigned char)s[20]));
 }
 
 static db_status_t lex(cql_t *c)
@@ -246,11 +267,16 @@ static db_status_t lex(cql_t *c)
                     while (i < n && digit((unsigned char)s[i])) i++;
                 }
             }
-            if (i < n && (letter((unsigned char)s[i]))) {
-                /* 1h30m: a duration. */
+            if (i < n && (letter((unsigned char)s[i]) || micro_at(s + i, n - i))) {
+                /* 1h30m (or 3µs): a duration. */
                 t.kind = K_DURATION;
-                while (i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i]))) i++;
+                while (i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i]) || micro_at(s + i, n - i)))
+                    i += micro_at(s + i, n - i) ? 2 : 1;
             }
+        } else if ((ch == 'P' || ch == 'p') && alternative_at(s + i, n - i)) {
+            /* P0001-02-03T04:05:06: a duration in ISO 8601's alternative form. */
+            t.kind = K_DURATION;
+            i += 20;
         } else if (letter(ch)) {
             t.kind = K_NAME;
             while (i < n && (letter((unsigned char)s[i]) || digit((unsigned char)s[i]))) i++;
@@ -479,7 +505,9 @@ static const struct {
     { "timeuuid", "VARCHAR(36)", "CHECK (CHAR_LENGTH(VALUE) = 36 AND SUBSTRING(VALUE FROM 15 FOR 1) = '1')", 1 },
     { "tinyint", "SMALLINT", "CHECK (VALUE BETWEEN -128 AND 127)", 1 },
     { "uuid", "VARCHAR(36)", "CHECK (CHAR_LENGTH(VALUE) = 36)", 1 },
-    { "varint", "DECIMAL(38, 0)", NULL, 1 }
+    { "varint", "DECIMAL(38, 0)", NULL, 1 },
+    /* Cassandra's text of the duration (cql_functions.c), one per value. */
+    { "duration", "TEXT", "CHECK (cql_duration(VALUE) = VALUE)", 1 }
 };
 
 static int scalar_index(const char *name)
@@ -509,6 +537,7 @@ static int describe_type(col_t *col, const char *type)
     memset(col->key, 0, sizeof(col->key));
     memset(col->value, 0, sizeof(col->value));
     col->kind = 0;
+    col->dims = 0;
     col->counter = col->timeuuid = col->numeric_keys = 0;
     if (strlen(type) >= sizeof(col->type)) return 0;
     strcpy(col->type, type);
@@ -535,9 +564,25 @@ static int describe_type(col_t *col, const char *type)
     if (!n || inner[n - 1] != '>' || n >= sizeof(body)) return 0;
     memcpy(body, inner, n - 1);
     body[n - 1] = '\0';
+    if (!strncmp(type, "vector<", 7)) {
+        /* vector<float, 3>: a VECTOR of the dimension, its own domain. */
+        char *comma;
+        long dims;
+        comma = strchr(body, ',');
+        if (!comma || comma[1] != ' ') return 0;
+        *comma = '\0';
+        if (strcmp(body, "float") && strcmp(body, "double")) return 0;
+        dims = strtol(comma + 2, NULL, 10);
+        if (dims < 1 || dims > 16000) return 0;
+        col->kind = 'v';
+        col->dims = (int)dims;
+        strcpy(col->element, body);
+        sprintf(col->sql, "VECTOR(%ld)", dims);
+        return 1;
+    }
     if (!strncmp(type, "list<", 5) || !strncmp(type, "set<", 4)) {
         k = scalar_index(body);
-        if (k < 0 || !strcmp(body, "counter")) return 0;
+        if (k < 0 || !strcmp(body, "counter") || (type[0] == 's' && !strcmp(body, "duration"))) return 0;
         col->kind = type[0] == 'l' ? 'l' : 's';
         strcpy(col->element, body);
         sprintf(col->sql, "%s %s", scalars[k].sql, col->kind == 'l' ? "ARRAY" : "MULTISET");
@@ -549,7 +594,8 @@ static int describe_type(col_t *col, const char *type)
         if (!comma || comma[1] != ' ') return 0;
         *comma = '\0';
         if (scalar_index(body) < 0 || scalar_index(comma + 2) < 0 || strlen(body) >= sizeof(col->key) ||
-            strlen(comma + 2) >= sizeof(col->value) || !strcmp(body, "counter") || !strcmp(comma + 2, "counter"))
+            strlen(comma + 2) >= sizeof(col->value) || !strcmp(body, "counter") || !strcmp(comma + 2, "counter") ||
+            !strcmp(body, "duration"))
             return 0;
         col->kind = 'm';
         strcpy(col->key, body);
@@ -582,7 +628,7 @@ static int read_type_in(cql_t *c, char *out, size_t room, int depth, int in_froz
             strcpy(out, name);
             return 1;
         }
-        if (!quoted && (!strcmp(name, "duration") || !strcmp(name, "vector") || !strcmp(name, "tuple"))) {
+        if (!quoted && (!strcmp(name, "vector") || !strcmp(name, "tuple"))) {
             char message[96];
             sprintf(message, "the type %s is not supported", name);
             unsupported(c, message);
@@ -602,9 +648,36 @@ static int read_type_in(cql_t *c, char *out, size_t room, int depth, int in_froz
         db_free(c->db, b.data);
         return 1;
     }
+    if (!quoted && !strcmp(name, "vector")) {
+        /* vector<float, n> */
+        char element[64];
+        long dims;
+        if (!ident(c, element)) return 0;
+        if (strcmp(element, "float") && strcmp(element, "double")) {
+            unsupported(c, "vectors of float and double are supported");
+            return 0;
+        }
+        expect_punct(c, ",");
+        if (c->status != DB_OK) return 0;
+        if (cur(c)->kind != K_NUMBER || cur(c)->len > 5 || memchr(c->src + cur(c)->at, '.', cur(c)->len)) {
+            invalid(c, "a vector's dimension is a whole number");
+            return 0;
+        }
+        dims = strtol(c->src + cur(c)->at, NULL, 10);
+        c->at++;
+        if (dims < 1 || dims > 16000) {
+            invalid(c, "a vector's dimension is 1 to 16000");
+            return 0;
+        }
+        expect_punct(c, ">");
+        if (c->status != DB_OK) return 0;
+        if (room < 40) { unsupported(c, "this type is too long"); return 0; }
+        sprintf(out, "vector<%s, %ld>", element, dims);
+        return 1;
+    }
     if (quoted || (strcmp(name, "list") && strcmp(name, "set") && strcmp(name, "map") && strcmp(name, "frozen") &&
                    strcmp(name, "tuple"))) {
-        unsupported(c, !strcmp(name, "vector") ? "vectors are not supported" : "unknown type");
+        unsupported(c, "unknown type");
         return 0;
     }
     tuple = !strcmp(name, "tuple") && !in_frozen;
@@ -629,6 +702,14 @@ static int read_type_in(cql_t *c, char *out, size_t room, int depth, int in_froz
     }
     /* A >> closes two levels in some spellings: list<frozen<list<int>>>. */
     expect_punct(c, ">");
+    if (c->status == DB_OK && !strcmp(name, "set") && !strcmp(out + strlen(name) + 1 + (tuple ? 7 : 0), "duration")) {
+        invalid(c, "Durations are not allowed inside sets: set<duration>");
+        return 0;
+    }
+    if (c->status == DB_OK && !strcmp(name, "map") && !strncmp(out + 4, "duration, ", 10)) {
+        invalid(c, "Durations are not allowed as map keys");
+        return 0;
+    }
     if (n + 3 >= room) { unsupported(c, "this type is too long"); return 0; }
     out[n++] = '>';
     if (tuple) out[n++] = '>';
@@ -1836,6 +1917,57 @@ static void function_term(cql_t *c, const col_t *target)
         expect_punct(c, ")");
         set_col_type(c, target);
         return;
+    } else if (!strcmp(name, "similarity_cosine") || !strcmp(name, "similarity_euclidean") ||
+               !strcmp(name, "similarity_dot_product")) {
+        /* Cassandra 5's similarities of two vectors, from 0 to 1: (1 +
+         * cosine) / 2, 1 / (1 + the squared distance), (1 + the dot
+         * product) / 2. A literal takes the other argument's type. */
+        const col_t *vector;
+        char *a, *b;
+        db_sql_text_t saved;
+        size_t k, depth;
+        expect_punct(c, "(");
+        vector = NULL;
+        for (k = c->at, depth = 0; k < c->count && c->tok[k].kind != K_END && !vector; k++) {
+            char arg[64];
+            size_t keep_at;
+            if (is_punct_at(c, k, "(") || is_punct_at(c, k, "[")) depth++;
+            else if (is_punct_at(c, k, ")") || is_punct_at(c, k, "]")) {
+                if (!depth) break;
+                depth--;
+            } else if (!depth && (c->tok[k].kind == K_NAME || c->tok[k].kind == K_QNAME) &&
+                       !is_punct_at(c, k + 1, "(")) {
+                keep_at = c->at;
+                c->at = k;
+                if (ident(c, arg) && c->table) {
+                    col_t *col;
+                    col = find_col(c, arg);
+                    if (col && col->kind == 'v') vector = col;
+                }
+                c->at = keep_at;
+                if (c->status != DB_OK) return;
+            }
+        }
+        if (!vector) {
+            invalid(c, "a similarity function takes a vector column");
+            return;
+        }
+        capture_begin(c, &saved);
+        term(c, vector);
+        a = capture_end(c, &saved);
+        expect_punct(c, ",");
+        capture_begin(c, &saved);
+        term(c, vector);
+        b = capture_end(c, &saved);
+        expect_punct(c, ")");
+        if (!a || !b) return;
+        put(c, name[11] == 'c' ? "CAST((2 - (" : name[11] == 'e' ? "CAST(1 / (1 + POWER(" : "CAST((1 - (");
+        put(c, a);
+        put(c, name[11] == 'c' ? " <=> " : name[11] == 'e' ? " <-> " : " <#> ");
+        put(c, b);
+        put(c, name[11] == 'e' ? ", 2)) AS REAL)" : ")) / 2 AS REAL)");
+        set_type(c, "float");
+        return;
     } else if (!strcmp(name, "blobastext") || !strcmp(name, "textasblob")) {
         call_args(c, name[0] == 'b' ? "CAST" : "CAST", 1);
         unsupported(c, "blob conversions are not supported");
@@ -2180,7 +2312,113 @@ static void set_col_type(cql_t *c, const col_t *col)
     c->last_full = col->full;
 }
 
+/* A duration literal at the token (1h30m, an ISO form, with a - before
+ * when negative), into out as Cassandra writes it (room for 96); 0 for
+ * none, the error set when the token was one but is out of range. */
+static int duration_at(cql_t *c, size_t at, int negative, char *out)
+{
+    const token_t *t;
+    char text[128], why[160];
+    if (at >= c->count) return 0;
+    t = &c->tok[at];
+    if (t->kind != K_DURATION && !(t->kind == K_NAME && t->len > 1 && (c->src[t->at] == 'P' || c->src[t->at] == 'p')))
+        return 0;
+    if (t->len + 2 > sizeof(text)) return 0;
+    text[0] = '-';
+    memcpy(text + 1, c->src + t->at, t->len);
+    if (db_cql_duration_canonical(text + !negative, t->len + (negative ? 1 : 0), out, why)) return 1;
+    if (t->kind == K_DURATION || digit((unsigned char)c->src[t->at + 1])) invalid(c, why);
+    return 0;
+}
+
+/* [1.5, 2, -3]: a vector's literal, as text a VECTOR reads, its elements
+ * floats for vector<float, n>; Cassandra's error for another count. */
+static void vector_term(cql_t *c, const col_t *target)
+{
+    db_sql_text_t b;
+    size_t count;
+    int is_float;
+    is_float = !strcmp(target->element, "float");
+    memset(&b, 0, sizeof(b));
+    b.db = c->db;
+    db_sql_put(&b, "[");
+    count = 0;
+    expect_punct(c, "[");
+    while (c->status == DB_OK && !punct(c, "]")) {
+        char digits[64], number[64];
+        int negative;
+        double x;
+        negative = take_punct(c, "-");
+        if (cur(c)->kind != K_NUMBER || cur(c)->len + 2 > sizeof(digits)) {
+            char message[200];
+            sprintf(message, "Invalid vector literal for %.40s of type %.60s: elements are numbers", target->name,
+                    target->type);
+            invalid(c, message);
+            break;
+        }
+        digits[0] = '-';
+        memcpy(digits + 1, c->src + cur(c)->at, cur(c)->len);
+        digits[cur(c)->len + 1] = '\0';
+        c->at++;
+        x = strtod(digits + !negative, NULL);
+        if (is_float) x = (double)(float)x;
+        sprintf(number, "%.17g", x);
+        if (count++) db_sql_put(&b, ", ");
+        db_sql_put(&b, number);
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, "]");
+    db_sql_put(&b, "]");
+    if (c->status == DB_OK && (long)count != target->dims) {
+        char message[200];
+        sprintf(message, "Invalid vector literal for %.40s of type %.60s; expected %d elements, but given %lu",
+                target->name, target->type, target->dims, (unsigned long)count);
+        invalid(c, message);
+    }
+    if (c->status == DB_OK && !b.failed) db_sql_text_literal(&c->out, b.data, b.size);
+    if (b.failed && c->status == DB_OK) c->status = db_alloc_error(c->db);
+    db_free(c->db, b.data);
+}
+
+static void term_primary(cql_t *c, const col_t *target);
+
+/* A term, then + or - durations: a timestamp or date moved by them
+ * (cql_duration_add), as Cassandra 4's arithmetic on datetimes. */
 static void term(cql_t *c, const col_t *target)
+{
+    size_t start;
+    start = c->out.size;
+    term_primary(c, target);
+    while (c->status == DB_OK && (punct(c, "+") || punct(c, "-"))) {
+        char text[96], type[CQL_TYPE];
+        char *left;
+        int minus;
+        if (!duration_at(c, c->at + 1, 0, text)) break;
+        minus = punct(c, "-");
+        strcpy(type, c->last_type);
+        if (strcmp(type, "timestamp") && strcmp(type, "date")) {
+            char message[160];
+            sprintf(message, "the operation '%s' between %.40s and duration is not supported", minus ? "-" : "+",
+                    type[0] ? type : "this value");
+            invalid(c, message);
+            return;
+        }
+        c->at += 2;
+        left = keep(c, c->out.data + start, c->out.size - start);
+        if (!left) return;
+        c->out.size = start;
+        if (c->out.data) c->out.data[start] = '\0';
+        put(c, "cql_duration_add(");
+        put(c, left);
+        put(c, ", ");
+        db_sql_text_literal(&c->out, text, strlen(text));
+        put(c, minus ? ", -1)" : ", 1)");
+        set_type(c, type);
+        c->last_alias[0] = '\0';
+    }
+}
+
+static void term_primary(cql_t *c, const col_t *target)
 {
     const token_t *t;
     if (c->status != DB_OK) return;
@@ -2188,6 +2426,37 @@ static void term(cql_t *c, const col_t *target)
     c->last_full = NULL;
     c->last_alias[0] = '\0';
     t = cur(c);
+    if (target && target->kind == 'v' && punct(c, "[")) {
+        vector_term(c, target);
+        set_type(c, target->type);
+        return;
+    }
+    if (target && !target->kind && !strcmp(target->type, "duration") && t->kind != K_MARK && t->kind != K_NAMED) {
+        char text[96], why[160];
+        int negative;
+        negative = punct(c, "-");
+        if (duration_at(c, c->at + (negative ? 1 : 0), negative, text)) {
+            c->at += negative ? 2 : 1;
+            db_sql_text_literal(&c->out, text, strlen(text));
+            set_type(c, "duration");
+            return;
+        }
+        if (c->status != DB_OK) return;
+        if (t->kind == K_STRING) {
+            size_t size;
+            char *given;
+            given = string_text(c, t, &size);
+            if (!given) return;
+            if (!db_cql_duration_canonical(given, size, text, why)) {
+                invalid(c, why);
+                return;
+            }
+            c->at++;
+            db_sql_text_literal(&c->out, text, strlen(text));
+            set_type(c, "duration");
+            return;
+        }
+    }
     if (target && (target->kind == 't' || target->kind == 'u') && t->kind != K_MARK && t->kind != K_NAMED &&
         !word(c, "null") && !(t->kind == K_NAME && is_punct_at(c, c->at + 1, "("))) {
         /* A tuple's or a user type's literal. */
@@ -2286,6 +2555,20 @@ static void term(cql_t *c, const col_t *target)
             db_sql_text_literal(&c->out, target->full, strlen(target->full));
             put(c, ")");
             set_col_type(c, target);
+        } else if (target && !target->kind && !strcmp(target->type, "duration")) {
+            /* Its one text, whatever form the value came in. */
+            put(c, "cql_duration(CAST(");
+            put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
+            put(c, " AS TEXT))");
+            set_type(c, target->type);
+        } else if (target && target->kind == 'v') {
+            char tail[64];
+            put(c, "cql_vector(CAST(");
+            put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
+            sprintf(tail, " AS DOUBLE PRECISION ARRAY), %d, %s)", target->dims,
+                    !strcmp(target->element, "float") ? "TRUE" : "FALSE");
+            put(c, tail);
+            set_type(c, target->type);
         } else if (target && target->sql[0]) {
             put(c, target->kind == 's' ? "SET(CAST(" : target->kind == 'm' ? "cql_map(CAST(" : "CAST(");
             put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
@@ -2298,10 +2581,23 @@ static void term(cql_t *c, const col_t *target)
         } else put_marker(c, NULL, t->kind == K_NAMED ? named : NULL);
         return;
     }
-    case K_DURATION:
-        unsupported(c, "durations are not supported");
+    case K_DURATION: {
+        char text[96];
+        if (!duration_at(c, c->at, 0, text)) return;
+        c->at++;
+        db_sql_text_literal(&c->out, text, strlen(text));
+        set_type(c, "duration");
         return;
+    }
     case K_PUNCT:
+        if (punct(c, "-") && c->tok[c->at + 1].kind == K_DURATION) {
+            char text[96];
+            if (!duration_at(c, c->at + 1, 1, text)) return;
+            c->at += 2;
+            db_sql_text_literal(&c->out, text, strlen(text));
+            set_type(c, "duration");
+            return;
+        }
         if (punct(c, "-") && c->tok[c->at + 1].kind == K_NUMBER) {
             const token_t *number;
             c->at++;
@@ -2536,6 +2832,11 @@ static void put_domains(cql_t *c, const char *schema, new_col_t *cols, size_t n)
             db_sql_text_literal(&c->out, col->type, strlen(col->type));
             put(c, "))");
         } else if (col->kind == 'm') put(c, " CHECK (VALUE IS JSON OBJECT)");
+        else if (col->kind == 'v') {
+            char check[64];
+            sprintf(check, " CHECK (CARDINALITY(VALUE) = %d)", col->dims);
+            put(c, check);
+        }
         else if (s >= 0 && scalars[s].check) {
             put(c, " ");
             put(c, scalars[s].check);
@@ -2823,6 +3124,13 @@ static void create_table(cql_t *c)
         if (cols[key[i]].col.kind && strncmp(cols[key[i]].col.type, "frozen<", 7))
             invalid(c, "a PRIMARY KEY column cannot be a non-frozen collection");
         if (cols[key[i]].col.counter) invalid(c, "a counter cannot be part of the PRIMARY KEY");
+        if (c->status == DB_OK && !strcmp(cols[key[i]].col.type, "duration")) {
+            char message[128];
+            sprintf(message, "duration type is not supported for PRIMARY KEY column '%.60s'", cols[key[i]].name);
+            invalid(c, message);
+        }
+        if (c->status == DB_OK && cols[key[i]].col.kind == 'v')
+            unsupported(c, "vectors cannot be part of the PRIMARY KEY here");
         if (cols[key[i]].col.is_static) {
             char message[128];
             sprintf(message, "Static column %.60s cannot be part of the PRIMARY KEY", cols[key[i]].name);
@@ -3528,6 +3836,8 @@ static void relation(cql_t *c, rel_t *r)
     } else if (comparison(c, r->op)) {
         char *t;
         if (r->col->kind && strcmp(r->op, "=")) invalid(c, "collections compare only for equality");
+        if (c->status == DB_OK && !strcmp(r->col->type, "duration") && strcmp(r->op, "=") && strcmp(r->op, "!="))
+            invalid(c, "Slice restrictions are not supported on duration columns");
         r->kind = !strcmp(r->op, "=") ? R_EQ : !strcmp(r->op, "!=") ? R_NEQ : R_SLICE;
         if (r->col->timeuuid && r->kind == R_SLICE) {
             t = term_text(c, r->col);
@@ -3599,6 +3909,15 @@ static void put_where(cql_t *c, const where_t *w, const char *extra)
     if (extra && *extra) {
         put(c, n++ ? " AND " : " WHERE ");
         put(c, extra);
+    }
+    if (c->ann) {
+        put(c, n++ ? " AND " : " WHERE ");
+        put_ident(c, c->ann->name);
+        put(c, " IS NOT NULL");
+        if (c->keeps) {
+            put(c, " AND ");
+            put_live(c, c->ann);
+        }
     }
 }
 
@@ -5626,7 +5945,7 @@ static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const 
 
 typedef struct selector {
     char *sql;
-    char alias[64];
+    char alias[160];
     int aggregate;
     col_t *col;                    /* A bare column. */
     char type[CQL_TYPE];                 /* Its CQL type, "" unknown. */
@@ -5899,9 +6218,74 @@ static void describe_statement(cql_t *c)
     }
 }
 
+/* The name Cassandra gives a selector of tokens [from, to): a native
+ * function as system.name(arguments), its name in lower case, its
+ * arguments' names joined by ", "; cast(x as type); a b + c with its
+ * operator spaced; a literal as written. Room for 160. */
+static void selector_name(cql_t *c, size_t from, size_t to, char *out)
+{
+    size_t k, n, i;
+    int depth;
+    n = 0;
+    depth = 0;
+#define PUT_CH(ch) do { if (n < 158) out[n++] = (char)(ch); } while (0)
+    for (k = from; k < to; k++) {
+        const token_t *t;
+        t = &c->tok[k];
+        if (t->kind == K_PUNCT) {
+            char p;
+            p = c->src[t->at];
+            if (t->len == 1 && p == ',') {
+                PUT_CH(',');
+                PUT_CH(' ');
+                continue;
+            }
+            if (t->len == 1 && p == ':' && depth) {
+                PUT_CH(':');
+                PUT_CH(' ');
+                continue;
+            }
+            if (t->len == 1 && (p == '+' || p == '*' || p == '/' || p == '%' ||
+                                (p == '-' && k > from && (c->tok[k - 1].kind != K_PUNCT ||
+                                                          strchr(")]}", c->src[c->tok[k - 1].at]))))) {
+                PUT_CH(' ');
+                PUT_CH(p);
+                PUT_CH(' ');
+                continue;
+            }
+            if (t->len == 1 && strchr("([{", p)) depth++;
+            if (t->len == 1 && strchr(")]}", p)) depth--;
+            for (i = 0; i < t->len; i++) PUT_CH(c->src[t->at + i]);
+            continue;
+        }
+        if (t->kind == K_NAME && is_punct_at(c, k + 1, "(") && !is_word_at(c, k, "cast") &&
+            !is_word_at(c, k, "writetime") && !is_word_at(c, k, "ttl") && !is_word_at(c, k, "maxwritetime") &&
+            !is_word_at(c, k, "minwritetime") && !(k > from && is_punct_at(c, k - 1, "."))) {
+            const char *system;
+            for (system = "system."; *system; system++) PUT_CH(*system);
+        }
+        if (t->kind == K_NAME && k > from && c->tok[k - 1].kind == K_NAME) PUT_CH(' ');
+        if (t->kind == K_QNAME) {
+            for (i = 1; i + 1 < t->len; i++) {
+                PUT_CH(c->src[t->at + i]);
+                if (c->src[t->at + i] == '"') i++;
+            }
+            continue;
+        }
+        for (i = 0; i < t->len; i++) {
+            int ch;
+            ch = (unsigned char)c->src[t->at + i];
+            PUT_CH(t->kind == K_NAME && ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        }
+    }
+#undef PUT_CH
+    out[n] = '\0';
+}
+
 /* The name SELECT JSON gives a selector, as Cassandra names it: its
- * alias or column, quoted when it is no lower-case name; a function's
- * text otherwise, with system. before a native function's name. */
+ * alias, column or function's name, quoted when it has a capital; a
+ * function's text otherwise, with system. before a native function's
+ * name. */
 static void json_name(cql_t *c, const selector_t *sel, char *out)
 {
     const char *name;
@@ -5909,10 +6293,9 @@ static void json_name(cql_t *c, const selector_t *sel, char *out)
     name = sel->alias[0] ? sel->alias : sel->col ? sel->col->name : NULL;
     if (name) {
         int plain;
-        plain = name[0] >= 'a' && name[0] <= 'z';
+        plain = 1;
         for (i = 0; name[i]; i++)
-            if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_'))
-                plain = 0;
+            if (name[i] >= 'A' && name[i] <= 'Z') plain = 0;
         if (plain) {
             strcpy(out, name);
             return;
@@ -6012,10 +6395,10 @@ static void select_statement(cql_t *c)
     selector_t *sel;
     size_t nsel, i, k, room;
     int json, distinct, star, allow, filtering, aggregates, partition_eq, partition_restricted;
-    int order_given, order_reversed;
+    int order_given, order_reversed, ann_metric;
     where_t *w;
-    char *limit, *per_partition;
-    col_t *order_cols[DB_MAX_COLUMNS];
+    char *limit, *per_partition, *ann;
+    col_t *order_cols[DB_MAX_COLUMNS], *ann_col;
     int order_desc[DB_MAX_COLUMNS];
     size_t norder, ngroup;
     col_t *group_cols[DB_MAX_COLUMNS];
@@ -6092,7 +6475,8 @@ static void select_statement(cql_t *c)
             memset(&sel[nsel], 0, sizeof(selector_t));
             sel[nsel].from = c->at;
             if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(") &&
-                !is_punct_at(c, c->at + 1, ".") && !word(c, "true") && !word(c, "false") && !word(c, "null")) {
+                !is_punct_at(c, c->at + 1, ".") && !is_punct_at(c, c->at + 1, "+") &&
+                !is_punct_at(c, c->at + 1, "-") && !word(c, "true") && !word(c, "false") && !word(c, "null")) {
                 sel[nsel].col = column_ref(c);
                 if (!sel[nsel].col) break;
             } else if (word(c, "count") && is_punct_at(c, c->at + 1, "(")) {
@@ -6212,6 +6596,7 @@ static void select_statement(cql_t *c)
                 strcpy(sel[nsel].type, c->last_type);
                 sel[nsel].full = c->last_full;
                 if (c->last_alias[0]) strcpy(sel[nsel].alias, c->last_alias);
+                else if (c->status == DB_OK) selector_name(c, sel[nsel].from, c->at, sel[nsel].alias);
                 sel[nsel].sql = capture_end(c, &saved);
             }
             sel[nsel].to = c->at;
@@ -6245,6 +6630,9 @@ static void select_statement(cql_t *c)
         if (c->status == DB_OK && ngroup < c->layout.partition)
             invalid(c, "group by needs the whole partition key");
     }
+    ann = NULL;
+    ann_col = NULL;
+    ann_metric = 0;
     if (c->status == DB_OK && take(c, "order")) {
         expect(c, "by");
         order_given = 1;
@@ -6253,6 +6641,50 @@ static void select_statement(cql_t *c)
             int desc;
             col = column_ref(c);
             if (!col) break;
+            if (take(c, "ann")) {
+                /* ORDER BY v ANN OF [...]: the nearest vectors first, by the
+                 * similarity of the vector index on v. */
+                db_sql_text_t saved;
+                size_t x;
+                expect(c, "of");
+                if (c->status != DB_OK) break;
+                if (norder) { invalid(c, "ANN ordering does not support any other ordering"); break; }
+                if (col->kind != 'v') {
+                    char message[160];
+                    sprintf(message, "ANN ordering is only supported on float vector indexes, not on %.60s",
+                            col->name);
+                    invalid(c, message);
+                    break;
+                }
+                for (x = 0; x < ds_vec_size(&c->table->indexes) && !ann_metric; x++) {
+                    const db_index_t *ix;
+                    ix = *(const db_index_t *const *)ds_vec_at(&c->table->indexes, x);
+                    if (ix->count == 1 && ix->columns[0] == col->index && ix->options.method == DB_METHOD_HNSW)
+                        ann_metric = ix->options.metric ? ix->options.metric : DB_VECTOR_L2;
+                }
+                c->db->cql_catalog = 1;
+                if (!ann_metric) {
+                    char message[200];
+                    sprintf(message, "ANN ordering by vector requires the column to be indexed using "
+                            "'StorageAttachedIndex' (%.60s is not)", col->name);
+                    invalid(c, message);
+                    break;
+                }
+                capture_begin(c, &saved);
+                if (cur(c)->kind == K_MARK || cur(c)->kind == K_NAMED) {
+                    /* Bare: the vector index reads the bound value. */
+                    char named[64];
+                    if (cur(c)->kind == K_NAMED) marker_name(c, cur(c), named);
+                    put_marker(c, col->type, cur(c)->kind == K_NAMED ? named : col->name);
+                    c->at++;
+                } else if (punct(c, "[")) vector_term(c, col);
+                else fail(c, "expected a vector");
+                ann = capture_end(c, &saved);
+                ann_col = col;
+                c->ann = col;
+                order_given = 0;
+                break;
+            }
             desc = take(c, "desc");
             if (!desc) take(c, "asc");
             if (key_position(c, col) < (int)c->layout.partition) {
@@ -6305,6 +6737,10 @@ static void select_statement(cql_t *c)
         allow = 1;
     }
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after SELECT");
+    if (c->status == DB_OK && ann && (!limit || (limit[0] != '?' && strtol(limit, NULL, 10) > 1000)))
+        invalid(c, "Use of ANN OF in an ORDER BY clause requires a LIMIT that is not greater than 1000");
+    if (c->status == DB_OK && ann && (per_partition || distinct || ngroup))
+        invalid(c, "ANN ordering is not supported with PER PARTITION LIMIT, DISTINCT or GROUP BY");
     /* Whether the query filters (Cassandra's rules, simplified). */
     filtering = 0;
     partition_eq = 1;
@@ -6499,7 +6935,13 @@ static void select_statement(cql_t *c)
         /* Token order, then each partition's clustering order. */
         int written;
         written = 0;
-        if (order_given) {
+        if (ann) {
+            put(c, " ORDER BY ");
+            put_ident(c, ann_col->name);
+            put(c, ann_metric == DB_VECTOR_COSINE ? " <=> " : ann_metric == DB_VECTOR_IP ? " <#> " :
+                ann_metric == DB_VECTOR_L1 ? " <+> " : " <-> ");
+            put(c, ann);
+        } else if (order_given) {
             put(c, " ORDER BY ");
             for (i = 0; i < norder; i++) {
                 if (i) put(c, ", ");
@@ -6541,7 +6983,7 @@ done:
  * frozen collection's, an index of its whole value, for equality. */
 static void create_index(cql_t *c)
 {
-    char name[64], what[16];
+    char name[64], what[16], similarity[32];
     int if_not, named, frozen, mode;
     col_t *col;
     if (take(c, "custom")) { /* SASI and SAI classes: one kind of index here. */ }
@@ -6572,20 +7014,94 @@ static void create_index(cql_t *c)
     if (!col) return;
     if (what[0]) expect_punct(c, ")");
     expect_punct(c, ")");
+    similarity[0] = '\0';
     if (take(c, "using")) {
-        if (cur(c)->kind == K_STRING) c->at++;
-        else fail(c, "expected the index class");
+        if (cur(c)->kind == K_STRING) {
+            /* Cassandra's storage-attached and SASI classes, by name or
+             * alias. */
+            static const char *const classes[] = {
+                "storageattachedindex", "sai", "org.apache.cassandra.index.sai.storageattachedindex", "sasiindex",
+                "org.apache.cassandra.index.sasi.sasiindex"
+            };
+            size_t size, k, known;
+            char *given, lower[96];
+            given = string_text(c, cur(c), &size);
+            if (!given) return;
+            for (k = 0; k < size && k + 1 < sizeof(lower); k++)
+                lower[k] = (char)(given[k] >= 'A' && given[k] <= 'Z' ? given[k] + 32 : given[k]);
+            lower[k] = '\0';
+            for (known = 0, k = 0; k < sizeof(classes) / sizeof(classes[0]); k++)
+                if (size < sizeof(lower) && !strcmp(lower, classes[k])) known = 1;
+            if (!known) {
+                char message[160];
+                sprintf(message, "Unable to find custom indexer class '%.80s'", given);
+                invalid(c, message);
+                return;
+            }
+            c->at++;
+        } else fail(c, "expected the index class");
         if (take(c, "with")) {
             expect(c, "options");
             expect_punct(c, "=");
             if (punct(c, "{")) {
-                while (cur(c)->kind != K_END && !punct(c, "}")) c->at++;
+                /* {'similarity_function': 'cosine'} for a vector; the rest
+                 * is SAI's tuning, read and left. */
+                while (cur(c)->kind != K_END && !punct(c, "}")) {
+                    if (cur(c)->kind == K_STRING && is_punct_at(c, c->at + 1, ":") &&
+                        c->tok[c->at + 2].kind == K_STRING) {
+                        size_t size, k;
+                        char *key, *value;
+                        key = string_text(c, cur(c), &size);
+                        value = string_text(c, &c->tok[c->at + 2], &size);
+                        if (key && value && !strcmp(key, "similarity_function") && size < sizeof(similarity)) {
+                            for (k = 0; k <= size; k++)
+                                similarity[k] = (char)(value[k] >= 'A' && value[k] <= 'Z' ? value[k] + 32 : value[k]);
+                        }
+                        c->at += 3;
+                        continue;
+                    }
+                    c->at++;
+                }
                 expect_punct(c, "}");
             }
         }
     }
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE INDEX");
     if (c->status != DB_OK) return;
+    if (col->kind == 'v') {
+        /* A vector's: an HNSW graph by its similarity, cosine unless named. */
+        const char *ops;
+        ops = !similarity[0] || !strcmp(similarity, "cosine") ? "vector_cosine_ops" :
+              !strcmp(similarity, "euclidean") ? "vector_l2_ops" : !strcmp(similarity, "dot_product") ?
+              "vector_ip_ops" : NULL;
+        if (!ops) {
+            char message[160];
+            sprintf(message, "Invalid similarity function %.40s: it is one of cosine, euclidean and dot_product",
+                    similarity);
+            invalid(c, message);
+            return;
+        }
+        if (!named) {
+            if (strlen(c->name) + strlen(col->name) + 5 > 57) {
+                invalid(c, "name the index: the default name would be too long");
+                return;
+            }
+            strcpy(name, c->name);
+            strcat(name, "_");
+            strcat(name, col->name);
+            strcat(name, "_idx");
+        }
+        put(c, if_not ? "CREATE INDEX IF NOT EXISTS " : "CREATE INDEX ");
+        put_ident(c, name);
+        put(c, " ON ");
+        put_table(c);
+        put(c, " USING hnsw (");
+        put_ident(c, col->name);
+        put(c, " ");
+        put(c, ops);
+        put(c, ")");
+        return;
+    }
     /* What is indexed: Cassandra's rules for each target. */
     frozen = !strncmp(col->type, "frozen<", 7);
     mode = 0;

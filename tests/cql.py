@@ -45,9 +45,11 @@ import datetime
 import decimal
 import importlib.util
 import json
+import math
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2085,6 +2087,285 @@ def run_element_indexes(db, rng, steps):
     db.execute("DROP TABLE ei")
 
 
+# ---- durations and vectors -----------------------------------------------------
+
+NANOS = [("h", 3600 * 10 ** 9), ("m", 60 * 10 ** 9), ("s", 10 ** 9), ("ms", 10 ** 6), ("us", 10 ** 3), ("ns", 1)]
+
+
+def duration_text(months, days, nanos):
+    """Cassandra's Duration.toString of months, days and nanoseconds of one sign."""
+    out = "-" if months < 0 or days < 0 or nanos < 0 else ""
+    months, days, nanos = abs(months), abs(days), abs(nanos)
+    if months >= 12:
+        out += "%dy" % (months // 12)
+    if months % 12:
+        out += "%dmo" % (months % 12)
+    if days:
+        out += "%dd" % days
+    for unit, per in NANOS:
+        if nanos >= per:
+            out += "%d%s" % (nanos // per, unit)
+            nanos %= per
+    return out
+
+
+def random_duration(rng):
+    sign = rng.choice([1, 1, -1])
+    months = rng.choice([0, 0, rng.randint(0, 40), rng.randint(0, 2 ** 31 - 1)])
+    days = rng.choice([0, 0, rng.randint(0, 60), rng.randint(0, 2 ** 31 - 1)])
+    nanos = rng.choice([0, rng.randint(0, 10 ** 13), rng.randint(0, 2 ** 63 - 1), rng.randint(0, 999)])
+    return sign * months, sign * days, sign * nanos
+
+
+def duration_spelled(rng, months, days, nanos):
+    """One of the forms CQL reads the duration in: units (weeks, mixed
+    case, µs), ISO 8601's P..T.. or PnW, or its alternative form."""
+    sign = "-" if months < 0 or days < 0 or nanos < 0 else ""
+    months, days, nanos = abs(months), abs(days), abs(nanos)
+    form = rng.random()
+    if form < 0.2 and not nanos % (10 ** 9) and months < 12 * 9999:
+        seconds = nanos // 10 ** 9
+        h, rest = divmod(seconds, 3600)
+        if h < 100 and days < 100 and months % 12 < 100 and rng.random() < 0.5:
+            return "%sP%04d-%02d-%02dT%02d:%02d:%02d" % (sign, months // 12, months % 12, days, h, rest // 60,
+                                                         rest % 60)
+        text = sign + "P"
+        if months >= 12:
+            text += "%dY" % (months // 12)
+        if months % 12:
+            text += "%dM" % (months % 12)
+        if days:
+            text += "%dD" % days
+        if seconds:
+            text += "T"
+            if h:
+                text += "%dH" % h
+            if rest // 60:
+                text += "%dM" % (rest // 60)
+            if rest % 60:
+                text += "%dS" % (rest % 60)
+        return text if text != sign + "P" else sign + "P0D"
+    if form < 0.3 and not months and not nanos and days and not days % 7:
+        return "%sP%dW" % (sign, days // 7)
+    parts = []
+    if months:
+        years, rest = divmod(months, 12) if rng.random() < 0.5 else (0, months)
+        if years:
+            parts.append("%d%s" % (years, rng.choice(["y", "Y"])))
+        if rest:
+            parts.append("%d%s" % (rest, rng.choice(["mo", "MO", "Mo"])))
+    if days:
+        weeks, rest = divmod(days, 7) if rng.random() < 0.3 else (0, days)
+        if weeks:
+            parts.append("%dw" % weeks)
+        if rest:
+            parts.append("%dd" % rest)
+    rest = nanos
+    for unit, per in NANOS:
+        if rest >= per and rng.random() < 0.7:
+            count = rest // per
+            parts.append("%d%s" % (count, rng.choice([unit, unit.upper()]) if unit != "us" else
+                                   rng.choice(["us", "µs", "US"])))
+            rest -= count * per
+    if rest:
+        parts.append("%dns" % rest)
+    return sign + "".join(parts) if parts else "0s"
+
+
+def moved(ms, months, days, nanos, sign):
+    """A timestamp (milliseconds since 1970) moved as Cassandra moves one:
+    months on the calendar (the day kept within the month), then days,
+    then the nanoseconds as whole milliseconds, toward zero."""
+    months, days, nanos = months * sign, days * sign, nanos * sign
+    t = datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=ms)
+    if months:
+        total = t.year * 12 + t.month - 1 + months
+        year, month = divmod(total, 12)
+        last = [31, 29 if year % 4 == 0 and (year % 100 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31,
+                30, 31][month]
+        t = t.replace(year=year, month=month + 1, day=min(t.day, last))
+    t += datetime.timedelta(days=days)
+    whole = int(nanos / 10 ** 6) if nanos >= 0 else -int(-nanos // 10 ** 6)
+    return t + datetime.timedelta(milliseconds=whole)
+
+
+def run_durations(db, rng, steps):
+    """Durations against a model of Cassandra's: random values written in
+    every form CQL reads, read back as Cassandra writes them, through
+    markers, JSON and toJson; timestamps and dates moved by them; the
+    refusals."""
+    db.execute("CREATE TABLE du (k int PRIMARY KEY, d duration, at timestamp, day date, l list<duration>, "
+               "m map<int, duration>)")
+    want = {}
+    for k in range(steps):
+        months, days, nanos = random_duration(rng)
+        text = duration_text(months, days, nanos)
+        spelled = duration_spelled(rng, months, days, nanos)
+        how = rng.random()
+        if how < 0.5:
+            db.execute("INSERT INTO du (k, d) VALUES (%d, %s)" % (k, spelled))
+        elif how < 0.7:
+            db.execute("INSERT INTO du (k, d) VALUES (?, ?)", (k, spelled))
+        elif how < 0.85:
+            db.execute("INSERT INTO du JSON '%s'" % json.dumps({"k": k, "d": spelled}))
+        else:
+            db.execute("UPDATE du SET d = fromJson(?) WHERE k = ?", (json.dumps(spelled), k))
+        want[k] = text
+        if k % 7 == 0:
+            got = db.execute("SELECT d, toJson(d) FROM du WHERE k = ?", (k,))
+            check(got == [(text, json.dumps(text))], ("a duration read back", spelled, got, text))
+    got = dict(db.execute("SELECT k, d FROM du"))
+    check(got == want, "every duration, as Cassandra writes it")
+    # In a list and as a map's values.
+    db.execute("UPDATE du SET l = [1h, -2d, P1Y], m = {1: 30m, 2: 1mo} WHERE k = 0")
+    check(db.execute("SELECT l, m FROM du WHERE k = 0") == [(["1h", "-2d", "1y"], '{"1":"30m","2":"1mo"}')],
+          "durations in collections")
+    # Timestamps and dates moved, in selectors and in WHERE.
+    for _ in range(steps):
+        ms = rng.randint(-2 * 10 ** 12, 4 * 10 ** 12)
+        months = rng.choice([0, rng.randint(0, 30)])
+        days = rng.choice([0, rng.randint(0, 400)])
+        nanos = rng.choice([0, rng.randint(0, 10 ** 15)])
+        sign = rng.choice([1, -1])
+        text = duration_text(months, days, nanos) or "0s"
+        db.execute("UPDATE du SET at = %d WHERE k = 1" % ms)
+        expected = moved(ms, months, days, nanos, sign)
+        got = db.execute("SELECT at %s %s FROM du WHERE k = 1" % ("+" if sign > 0 else "-", text))[0][0]
+        got = datetime.datetime.fromisoformat(got).replace(tzinfo=None) if isinstance(got, str) else \
+            got.replace(tzinfo=None)
+        check(got == expected, ("a timestamp moved", ms, text, sign, got, expected))
+    db.execute("UPDATE du SET day = '2024-02-29' WHERE k = 1")
+    check(str(db.execute("SELECT day + 1y, day - 1mo2d FROM du WHERE k = 1")[0][0])[:10] == "2025-02-28",
+          "a date moved by a year")
+    raises(lambda: db.execute("SELECT day + 1h FROM du WHERE k = 1"), "day precision")
+    db.execute("UPDATE du SET at = 0 WHERE k = 1")
+    db.execute("UPDATE du SET at = '2026-03-01 00:00:00' WHERE k = 2")
+    check(db.execute("SELECT k FROM du WHERE at > '2026-03-02 00:00:00' - 2d ALLOW FILTERING") == [(2,)],
+          "a moved timestamp in WHERE")
+    check(json.loads(db.execute("SELECT JSON k, d FROM du WHERE k = 3")[0][0]) == {"k": 3, "d": want[3]},
+          "SELECT JSON of a duration")
+    # Cassandra's refusals.
+    for text, message in (("1h1h", "The hours are specified multiple times"),
+                          ("12s3m", "The seconds should be after minutes"),
+                          ("2147483648d", "The total number of days must be less or equal to 2147483647"),
+                          ("178956971y", "The total number of months must be less or equal to 2147483647"),
+                          ("9223372036854775808ns", "The total number of nanoseconds must be less or equal to "
+                           "9223372036854775807"),
+                          ("2562048h", "The total number of nanoseconds"),
+                          ("P1M2Y", "Unable to convert 'P1M2Y' to a duration"),
+                          ("'2m12.5s'", "Unable to convert '2m12.5s' to a duration"),
+                          ("'-2µ'", "Unable to convert '2µ' to a duration"),
+                          ("'1Y-1M'", "Unable to convert '1Y-1M' to a duration"),
+                          ("'P0000-00-00T'", "Unable to convert")):
+        raises(lambda: db.execute("INSERT INTO du (k, d) VALUES (900, %s)" % text), message)
+        raises(lambda: db.execute("INSERT INTO du (k, d) VALUES (900, ?)", (text.strip("'"),)), message)
+    for text in ("P", "PT", "P0D", "0s", "-0h"):
+        db.execute("INSERT INTO du (k, d) VALUES (901, ?)", (text,))
+        check(db.execute("SELECT d FROM du WHERE k = 901") == [("",)], ("none, as Cassandra writes it", text))
+    db.execute("DELETE FROM du WHERE k = 901")
+    raises(lambda: db.execute("CREATE TABLE bad (d duration PRIMARY KEY)"), "not supported for PRIMARY KEY")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, s set<duration>)"), "inside sets")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, m map<duration, int>)"), "as map keys")
+    raises(lambda: db.execute("SELECT k FROM du WHERE d > 1h ALLOW FILTERING"), "Slice restrictions")
+    raises(lambda: db.execute("SELECT k + 1h FROM du"), "not supported")
+    db.execute("DROP TABLE du")
+
+
+def f32(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def similarity(kind, a, b):
+    """Cassandra 5's similarities, from 0 to 1."""
+    dot = sum(x * y for x, y in zip(a, b))
+    if kind == "cosine":
+        norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+        return (1 + dot / norm) / 2
+    if kind == "euclidean":
+        return 1 / (1 + sum((x - y) ** 2 for x, y in zip(a, b)))
+    return (1 + dot) / 2
+
+
+def run_vectors(db, rng, steps):
+    """Vectors against a model: random vectors of floats and doubles written
+    by literals and markers and read back (floats as floats), through JSON
+    too; the three similarities; ANN ordering by a vector index of each
+    similarity, its rows the nearest, without rows lacking a vector; the
+    refusals."""
+    db.execute("CREATE TABLE ve (k int PRIMARY KEY, f vector<float, 4>, g vector<double, 3>, n text)")
+    model = {}
+    for k in range(steps):
+        f = [round(rng.uniform(-1, 1), rng.randint(1, 6)) for _ in range(4)]
+        g = [rng.uniform(-10, 10) for _ in range(3)]
+        if rng.random() < 0.1:
+            db.execute("INSERT INTO ve (k, n) VALUES (?, 'none')", (k,))
+            model[k] = (None, None)
+            continue
+        if rng.random() < 0.5:
+            db.execute("INSERT INTO ve (k, f, g) VALUES (%d, [%s], [%s])" %
+                       (k, ", ".join(repr(x) for x in f), ", ".join(repr(x) for x in g)))
+        else:
+            db.execute("INSERT INTO ve (k, f, g) VALUES (?, ?, ?)", (k, f, g))
+        model[k] = ([f32(x) for x in f], g)
+    got = {k: (f, g) for k, f, g in db.execute("SELECT k, f, g FROM ve")}
+    check(got == model, "vectors read back, floats as floats")
+    for k in [k for k in model if model[k][0]][:20]:
+        got = json.loads(db.execute("SELECT toJson(f), toJson(g) FROM ve WHERE k = ?", (k,))[0][0])
+        check([f32(x) for x in got] == model[k][0], ("toJson of a vector of floats", got))
+        got = json.loads(db.execute("SELECT toJson(g) FROM ve WHERE k = ?", (k,))[0][0])
+        check(got == model[k][1], ("toJson of a vector of doubles", got))
+    db.execute("INSERT INTO ve JSON '{\"k\": %d, \"f\": [1, 2, 3, 4], \"g\": [0.5, 0, -1]}'" % (steps + 1))
+    model[steps + 1] = ([1.0, 2.0, 3.0, 4.0], [0.5, 0.0, -1.0])
+    check(db.execute("SELECT f, g FROM ve WHERE k = ?", (steps + 1,)) == [model[steps + 1]], "INSERT JSON of vectors")
+    # The similarities, of a column and a literal.
+    q = [0.25, -0.5, 0.75, 1.0]
+    for kind in ("cosine", "euclidean", "dot_product"):
+        got = dict(db.execute("SELECT k, similarity_%s(f, [0.25, -0.5, 0.75, 1.0]) FROM ve" % kind))
+        for k, (f, g) in model.items():
+            if f is None:
+                check(got[k] is None, ("a similarity of no vector", kind, k))
+            else:
+                check(abs(got[k] - similarity(kind, f, q)) < 1e-6, ("similarity_" + kind, k, got[k]))
+    raises(lambda: db.execute("SELECT k FROM ve ORDER BY f ANN OF [1, 0, 0, 0] LIMIT 3"), "StorageAttachedIndex")
+    for kind in ("cosine", "euclidean", "dot_product"):
+        db.execute("CREATE CUSTOM INDEX ve_f ON ve (f) USING '%s'%s" %
+                   (rng.choice(["StorageAttachedIndex", "sai", "org.apache.cassandra.index.sai.StorageAttachedIndex"]),
+                    "" if kind == "cosine" else " WITH OPTIONS = {'similarity_function': '%s'}" % kind))
+        for _ in range(5):
+            query = [rng.uniform(-1, 1) for _ in range(4)]
+            limit = rng.choice([1, 3, 10])
+            got = db.execute("SELECT k, similarity_%s(f, ?) FROM ve ORDER BY f ANN OF ? LIMIT %d" % (kind, limit),
+                             (query, query))
+            ranked = sorted(((similarity(kind, f, [f32(x) for x in query]), k) for k, (f, g) in model.items() if f),
+                            reverse=True)
+            check(len(got) == min(limit, len(ranked)), ("ANN's rows", kind, len(got)))
+            check([s for _, s in got] == sorted([s for _, s in got], reverse=True), ("ANN's order", kind, got))
+            best = {k for _, k in ranked[:limit]}
+            check(len({k for k, _ in got} & best) >= len(best) - 1, ("ANN's rows are the nearest", kind, got))
+        # Its options as Cassandra 5 keeps them: the class's full name, the
+        # similarity when it is not cosine, the default.
+        options = json.loads(db.execute("SELECT options FROM system_schema.indexes WHERE table_name = 've'")[0][0])
+        want = {"class_name": "org.apache.cassandra.index.sai.StorageAttachedIndex", "target": "f"}
+        if kind != "cosine":
+            want["similarity_function"] = kind
+        check(options == want, ("a vector index's options", options))
+        check(db.execute("DESCRIBE INDEX ve_f")[0][3] == "CREATE CUSTOM INDEX ve_f ON public.ve (f) USING "
+              "'org.apache.cassandra.index.sai.StorageAttachedIndex'%s;" %
+              ("" if kind == "cosine" else " WITH OPTIONS = {'similarity_function': '%s'}" % kind), "DESCRIBE INDEX")
+        db.execute("DROP INDEX ve_f")
+    db.execute("CREATE CUSTOM INDEX ON ve (f) USING 'StorageAttachedIndex'")
+    raises(lambda: db.execute("SELECT k FROM ve ORDER BY f ANN OF [1, 0, 0, 0]"), "requires a LIMIT")
+    raises(lambda: db.execute("SELECT k FROM ve ORDER BY f ANN OF [1, 0, 0, 0] LIMIT 1001"), "not greater than 1000")
+    raises(lambda: db.execute("SELECT k FROM ve ORDER BY n ANN OF [1, 0, 0, 0] LIMIT 1"), "vector")
+    raises(lambda: db.execute("INSERT INTO ve (k, f) VALUES (1, [1, 2])"), "expected 4 elements, but given 2")
+    raises(lambda: db.execute("INSERT INTO ve (k, f) VALUES (1, ?)", ([1.0, 2.0],)), "expected 4 elements")
+    raises(lambda: db.execute("CREATE TABLE bad (v vector<float, 2> PRIMARY KEY)"), "PRIMARY KEY")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, v vector<text, 2>)"), "float and double")
+    check(db.execute("SELECT type FROM system_schema.columns WHERE table_name = 've' AND column_name = 'f'") ==
+          [("vector<float, 4>",)], "a vector's type in the schema")
+    db.execute("DROP TABLE ve")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -2184,6 +2465,8 @@ def main():
     run_json(db, rng, max(steps // 2, 50))
     run_views(db, rng, max(steps // 2, 80))
     run_element_indexes(db, rng, max(steps // 2, 120))
+    run_durations(db, rng, max(steps // 4, 60))
+    run_vectors(db, rng, max(steps // 2, 150))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")

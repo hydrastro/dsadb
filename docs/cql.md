@@ -87,8 +87,11 @@ These match Cassandra:
   `CONTAINS` and `CONTAINS KEY`.
 - **Functions.** `token`, `now`, `uuid`, `toTimestamp`, `toDate`,
   `toUnixTimestamp`, `dateOf`, `minTimeuuid`, `maxTimeuuid`,
-  `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`
-  and `CAST`. Timestamps may be strings or milliseconds since 1970.
+  `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`,
+  `similarity_cosine`, `similarity_euclidean`, `similarity_dot_product`
+  and `CAST`. Timestamps may be strings or milliseconds since 1970. A
+  function's column is named as Cassandra names it:
+  `system.totimestamp(system.now())`, `cast(n as text)`, `at + 1mo`.
 - **Batches.** `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` is
   atomic. Its statements apply in the order written.
 - **Bind markers.** `?` and named markers (`:name`) work anywhere a
@@ -114,6 +117,11 @@ These match Cassandra:
   details.
 - **Materialized views** and **indexes of collections**: see
   [materialized views](#materialized-views) and [indexes](#indexes).
+- **Durations and vectors.** `duration` with every form Cassandra reads
+  and the text it writes, timestamps and dates moved by durations;
+  `vector<float, n>` and `vector<double, n>` with Cassandra 5's
+  similarity functions and `ORDER BY ... ANN OF` on a vector index:
+  [durations](#durations) and [vectors](#vectors).
 - **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `CLUSTER`,
   `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i`,
   `MATERIALIZED VIEW v` and `DESCRIBE name` answer as Cassandra 4's
@@ -134,7 +142,7 @@ per cell, not a set of timestamped cells
 - Writes go through dsadb's transactions, so they are isolated.
   `SERIAL` and `LOCAL_SERIAL` consistency levels do not apply here.
 
-Not supported, with an error that says so: durations, vectors, `frozen`
+Not supported, with an error that says so: `frozen`
 collections nested in collections, sets of tuples or user types, tuples
 and user types in a primary key or as a map's key, static counters and,
 on tables with static columns, conditional statements, `INSERT JSON`,
@@ -391,6 +399,64 @@ base row's `INSERT` took 5.5 µs against 2.3 µs without it, an `UPDATE`
 that moves the row in the view 11 µs against 6 µs, and a read of one of
 the view's partitions 2.5 µs.
 
+### Durations
+
+```sql
+CREATE TABLE trips (id int PRIMARY KEY, took duration, at timestamp);
+INSERT INTO trips (id, took, at) VALUES (1, 1h30m, '2026-01-31 08:00:00');
+INSERT INTO trips (id, took) VALUES (2, P1Y2M3DT4H);            -- ISO 8601; P2W and P0001-02-03T04:05:06 too
+SELECT at + 1mo, at - 2d FROM trips WHERE id = 1;               -- 2026-02-28 08:00, 2026-01-29 08:00
+```
+
+A duration reads in each of Cassandra's forms: units in their order
+(`y`, `mo`, `w`, `d`, `h`, `m`, `s`, `ms`, `us` or `µs`, `ns`, in any
+case), ISO 8601's `P1Y2M3DT4H5M6S` and `P2W`, and its alternative
+`P0001-02-03T04:05:06`, each with a leading `-` for a negative one, as a
+literal, a string or a marker. It is kept and read back as Cassandra
+writes it: `90m` is `1h30m`, `-P2W` is `-14d`, and none at all is the
+empty text. Months and days are counted to 2,147,483,647 and
+nanoseconds to 9,223,372,036,854,775,807; past them, a unit given twice
+or out of its order, the error is Cassandra's ("Invalid duration. The
+hours are specified multiple times").
+
+`at + 1mo` and `day - 2d`, a timestamp or date and a duration literal,
+move a time as Cassandra 4 does, in selectors and in `WHERE`: months on
+the calendar (January 31 and
+a month are February 28), then days, then the nanoseconds as whole
+milliseconds, toward zero. A date takes whole days only. A duration is
+no key, no set's element and no map's key, and is compared by `=` alone,
+as in Cassandra. Over the protocol a duration is its three vints, and
+the driver's `Duration`; `toJson` and `SELECT JSON` write its text.
+
+### Vectors
+
+```sql
+CREATE TABLE docs (id int PRIMARY KEY, body text, emb vector<float, 3>);
+INSERT INTO docs (id, body, emb) VALUES (1, 'a', [0.1, 0.2, 0.3]);
+CREATE CUSTOM INDEX ON docs (emb) USING 'StorageAttachedIndex'
+    WITH OPTIONS = {'similarity_function': 'dot_product'};   -- cosine unless named
+SELECT id, similarity_dot_product(emb, [1, 0, 0]) FROM docs ORDER BY emb ANN OF [1, 0, 0] LIMIT 10;
+```
+
+`vector<float, n>` and `vector<double, n>` hold exactly n numbers. A
+float vector keeps each as a float, rounded as Cassandra's would be, in
+literals, markers, `INSERT JSON` and `fromJson` alike. Another count
+fails with Cassandra's message ("Invalid vector literal for emb of type
+vector<float, 3>; expected 3 elements, but given 2"). The similarity
+functions give Cassandra 5's floats: cosine as `(1 + cos) / 2`,
+euclidean as `1 / (1 + d²)` and dot product as `(1 + a·b) / 2`.
+
+`ORDER BY emb ANN OF v LIMIT n` reads a vector index: an HNSW graph
+(`USING hnsw` in SQL) built for the index's similarity, its rows those
+that have a vector, nearest first. As in Cassandra, it needs the index
+and a `LIMIT` of at most 1,000, and takes no `PER PARTITION LIMIT`,
+`DISTINCT` or `GROUP BY`. The index is `CUSTOM` in
+`system_schema.indexes`, with the options Cassandra 5 keeps
+(`class_name`, `target` and a similarity other than cosine), and
+`DESCRIBE` writes it back. Over the protocol a vector is Cassandra 5's
+`VectorType`, its elements' bytes one after another, the driver's list
+of floats.
+
 ### Indexes
 
 ```sql
@@ -456,6 +522,8 @@ after the CQL type:
 | `tuple<...>`, `frozen<t>` of a user type | domains over `TEXT` holding a JSON array |
 | a user type `t` | the domain `cql udt t` over `TEXT`, holding a JSON array of its fields |
 | `list<frozen<t>>`, `map<k, frozen<t>>` of tuples and user types | domains over `TEXT ARRAY` and `TEXT` |
+| `duration` | a domain over `TEXT` holding Cassandra's text of it (`cql_duration`) |
+| `vector<float, n>`, `vector<double, n>` | domains over `VECTOR(n)` of n elements |
 
 A table made in SQL is read by CQL too. Its partition key is its first
 key column unless it has a key layout, and its columns' types are
@@ -493,6 +561,16 @@ The functions that read and write tuples and user types take the type
 spelled out, a user type as `udt<keyspace.name, field type, ...>`:
 `cql_compose`, `cql_canonical` (a value in its one form), `cql_part`, and
 `cql_part_set` (a field set).
+
+`cql_duration(text)` gives a duration's text as Cassandra writes it, or
+Cassandra's error; `cql_duration_add(t, d, sign)` moves a timestamp or
+date by one; `cql_vector(v, n, is_float)` checks a vector's count and
+rounds a float vector's elements:
+
+```sql
+SELECT cql_duration('P1DT90M');                                   -- 1d1h30m
+SELECT cql_duration_add(TIMESTAMP '2026-01-31 00:00:00', '1mo', 1);   -- 2026-02-28
+```
 
 `cql_token` gives Cassandra's tokens: for the int keys 1 to 5 they are
 -4069959284402364209, -3248873570005575792, 9010454139840013625,
@@ -608,6 +686,9 @@ metadata, token map and schema agreement come from the system tables.
 - paging, including paging states taken to another connection and
   paging states of other values;
 - `BATCH`es that fail and change nothing, and `UNPREPARED`;
+- durations as three zigzag vints and vectors as Cassandra 5's
+  `VectorType`, their markers and columns, random values read back,
+  values that are none refused, and `ANN OF ?` against a model;
 - the error codes, `Schema_change` and `Set_keyspace`;
 - the system tables against the tables made, and `DESCRIBE`, whose
   statements make the tables again;
@@ -627,7 +708,8 @@ negotiation, schema metadata and its refresh after DDL, prepared
 statements bound by name for every type, tuples and user types (its own
 classes, a registered one, and its user type metadata), static columns
 in its metadata, the elements' times as lists, a materialized view and
-indexes of elements in its metadata and its queries, paging and a page
+indexes of elements in its metadata and its queries, its `Duration` and
+vectors, `ANN OF` bound, a vector index in its metadata, paging and a page
 resumed from its paging state,
 batches, conditional writes and their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
@@ -641,8 +723,8 @@ formats, within the bound; a buffer one byte short is refused; and
 damaged and cut blocks never read or write outside their buffers (it
 runs under the sanitizers too). With `cqlsh`
 installed (6.2 is checked), a script of DDL (a view and an index of a
-set among it), writes, reads, `DESCRIBE`, `EXPAND` and `PAGING` is run
-through it and its output read.
+set among it), writes, reads, durations, vectors and `ANN OF`,
+`DESCRIBE`, `EXPAND` and `PAGING` is run through it and its output read.
 
 `tests/cql.py` checks:
 
@@ -687,5 +769,15 @@ through it and its output read.
   `CONTAINS` and `m[k] = v` of a map, a frozen map's equality, the
   plan reading the index, an element expiring, the targets and the
   default names, and the refusals;
+- durations against a model of Cassandra's: random ones written in
+  every form it reads (units in any case, weeks, `µs`, ISO 8601 and its
+  alternative), by literals, markers, `INSERT JSON` and `fromJson`, read
+  back as Cassandra writes them; timestamps moved by random durations
+  against a calendar model; dates, `WHERE`, collections of durations,
+  and Cassandra's errors word for word;
+- vectors against a model: floats rounded as floats, doubles kept, by
+  literals, markers and JSON; the three similarities; `ANN OF` by an
+  index of each similarity, its rows the nearest; the index's options
+  and `DESCRIBE`; the refusals;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them, a view and an index of elements.
