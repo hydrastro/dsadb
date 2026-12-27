@@ -855,6 +855,7 @@ typedef struct server {
      * before its sync (synchronous_commit off), and its wake pipe ready. */
     struct syncer *syncer;
     unsigned long sync_begun, sync_done, lazy_serial;
+    unsigned long sync_wanted;      /* The latest sync a reply waits for (disk_note). */
     int syncer_woken;
     /* The last record the change stream gave out (on_change_record): the
      * senders' end. Commits past it are written, not yet synced. */
@@ -7685,7 +7686,19 @@ static int sync_owed_now(server_t *s)
     db_sync_ticket_t *ticket;
     double from;
     y = s->syncer;
-    if (!db_sync_owed(s->db) || (y && y->ticket)) return 1;
+    if (y && y->ticket) return 1;
+    if (!db_sync_owed(s->db)) {
+        /* Nothing owed and none under way, but replies wait for the next
+         * sync: what they saw is durable already, the debt paid apart (a
+         * background compaction's switch syncs the new log). They go. */
+        if (s->sync_wanted > s->sync_done) {
+            client_t *c;
+            s->sync_begun = s->sync_done = s->sync_wanted;
+            for (c = s->clients; c; c = c->next)
+                if (c->disk_wait && c->disk_wait <= s->sync_done) visit_client(s, c);
+        }
+        return 1;
+    }
     from = now_us();
     if (y) {
         if (db_sync_begin(s->db, &ticket) != DB_OK) return 0;
@@ -7780,6 +7793,7 @@ static void disk_note(server_t *s, client_t *c, int wrote)
     unsigned long need;
     need = db_sync_owed(s->db) ? s->sync_begun + 1 : s->sync_begun;
     if (need > s->sync_done && need > c->disk_wait) c->disk_wait = need;
+    if (need > s->sync_wanted) s->sync_wanted = need;
     if (wrote && !db_sync_owed(s->db)) s->lazy_serial = db_stream_serial(s->db);
 }
 
