@@ -252,13 +252,53 @@ older MDX writes it (`AS '[Measures].[a] * 2'`).
 
 | Kind | Functions |
 | --- | --- |
-| Members | `Members`, `AllMembers`, `Children`, `Parent`, `CurrentMember`, `DefaultMember`, `FirstChild`, `LastChild`, `FirstSibling`, `LastSibling`, `Siblings`, `PrevMember`, `NextMember`, `Lag`, `Lead`, `Ancestor`, `Ancestors`, `Ascendants`, `Descendants` (with `SELF`, `AFTER`, `BEFORE`, `BEFORE_AND_AFTER`, `SELF_AND_AFTER`, `SELF_AND_BEFORE`, `SELF_BEFORE_AFTER`, `LEAVES`), `Cousin`, `Item`, `DataMember`, `StrToMember`, `m1 : m2` ranges (open with `NULL`) |
+| Members | `Members`, `AllMembers`, `Children`, `Parent`, `CurrentMember`, `DefaultMember`, `FirstChild`, `LastChild`, `FirstSibling`, `LastSibling`, `Siblings`, `PrevMember`, `NextMember`, `Lag`, `Lead`, `Ancestor`, `Ancestors`, `Ascendants`, `Descendants` (with `SELF`, `AFTER`, `BEFORE`, `BEFORE_AND_AFTER`, `SELF_AND_AFTER`, `SELF_AND_BEFORE`, `SELF_BEFORE_AFTER`, `LEAVES`), `Cousin`, `Item`, `DataMember`, `StrToMember`, `LinkMember`, `ValidMeasure`, `Root`, `m1 : m2` ranges (open with `NULL`) |
 | Periods | `ParallelPeriod`, `OpeningPeriod`, `ClosingPeriod`, `PeriodsToDate`, `LastPeriods`, `Ytd`, `Qtd`, `Mtd`, `Wtd` (to date within the level of type `YEARS`, `QUARTERS`, `MONTHS` or `WEEKS`; with no argument, of the current member of the first hierarchy that has one; `Ytd` on a hierarchy without types uses its first level) |
-| Sets | `{...}`, `CrossJoin` and `*`, `NonEmptyCrossJoin`, `Union` and `+`, `Except` and `-`, `Intersect` (each with `ALL`), `Distinct`, `Hierarchize` (`POST`), `Order` (`ASC`, `DESC`, `BASC`, `BDESC`), `TopCount`, `BottomCount`, `TopSum`, `BottomSum`, `TopPercent`, `BottomPercent`, `Filter`, `Head`, `Tail`, `Subset`, `NonEmpty`, `Generate` (of sets, or of strings with a delimiter), `Extract`, `DrilldownLevel`, `DrilldownMember` (`RECURSIVE`), `AddCalculatedMembers`, `StripCalculatedMembers`, `StrToSet`, `StrToTuple`, `Current`, `CurrentOrdinal` |
-| Values | `Sum`, `Avg`, `Min`, `Max`, `Median`, `Var`, `VarP`, `Stdev`, `StdevP`, `Aggregate`, `Count` (`INCLUDEEMPTY`, `EXCLUDEEMPTY`), `Rank`, `IIf`, `CASE`, `IsEmpty`, `CoalesceEmpty`, `IsLeaf`, `IsAncestor`, `IsSibling`, `IsGeneration`, `Value`, `StrToValue` |
-| Metadata | `Name`, `Caption`, `UniqueName`, `Key`, `MemberValue`, `Properties` (`KEY`, `NAME`, `CAPTION`, `UNIQUE_NAME`, `MEMBER_VALUE`, `LEVEL_NUMBER`, `CHILDREN_CARDINALITY`), `Level`, `Levels`, `Hierarchy`, `Dimension`, `Ordinal`, `SetToStr`, `TupleToStr` |
+| Sets | `{...}`, `CrossJoin` and `*`, `NonEmptyCrossJoin`, `Union` and `+`, `Except` and `-`, `Intersect` (each with `ALL`), `Distinct`, `Hierarchize` (`POST`), `Order` (`ASC`, `DESC`, `BASC`, `BDESC`), `TopCount`, `BottomCount`, `TopSum`, `BottomSum`, `TopPercent`, `BottomPercent`, `Filter`, `Head`, `Tail`, `Subset`, `NonEmpty`, `Generate` (of sets, or of strings with a delimiter), `Extract`, `DrilldownLevel`, `DrilldownLevelTop`, `DrilldownLevelBottom`, `DrilldownMember`, `DrilldownMemberTop`, `DrilldownMemberBottom` (`RECURSIVE`), `DrillupLevel`, `DrillupMember`, `ToggleDrillState`, `Exists`, `Leaves`, `Unorder`, `AddCalculatedMembers`, `StripCalculatedMembers`, `StrToSet`, `NameToSet`, `StrToTuple`, `Current`, `CurrentOrdinal` |
+| Values | `Sum`, `Avg`, `Min`, `Max`, `Median`, `Var`, `VarP`, `Stdev`, `StdevP`, `Aggregate`, `Count` (`INCLUDEEMPTY`, `EXCLUDEEMPTY`), `DistinctCount`, `Rank`, `Correlation`, `Covariance`, `CovarianceN`, `LinRegSlope`, `LinRegIntercept`, `LinRegR2`, `LinRegVariance`, `LinRegPoint`, `IIf`, `CASE`, `IsEmpty`, `CoalesceEmpty`, `IsLeaf`, `IsAncestor`, `IsSibling`, `IsGeneration`, `Value`, `StrToValue`, `Error` |
+| Metadata | `Name`, `Caption`, `UniqueName` (`MemberToStr`), `UserName`, `Key`, `MemberValue`, `Properties` (`KEY`, `NAME`, `CAPTION`, `UNIQUE_NAME`, `MEMBER_VALUE`, `LEVEL_NUMBER`, `CHILDREN_CARDINALITY`), `Level`, `Levels`, `Hierarchy`, `Dimension`, `Ordinal`, `SetToStr`, `TupleToStr` |
 | Strings and numbers | `Len`, `Left`, `Right`, `Mid`, `UCase`, `LCase`, `Trim`, `InStr`, `CStr`, `CDbl`, `CInt`, `Abs`, `Round`, `Int`, `Sqrt`, `Power`, `Exp`, `Ln` |
 | Operators | `+ - * /`, `\|\|`, `= <> < > <= >=`, `AND`, `OR`, `XOR`, `NOT`, `IS` (`IS NULL`, member identity) |
+
+These follow Analysis Services where it says what they do:
+
+- **Regressions.** `Correlation`, `Covariance` (over n), `CovarianceN`
+  (over n - 1) and the `LinReg` functions take a set, a y expression and
+  an x expression; without the x, the cells' values in the query's
+  context are the xs (a set of tuples with a measure gives them). A
+  point counts when both its values are numbers, so empty cells and text
+  are left out and zeros are kept. `LinRegSlope` and `LinRegIntercept`
+  are the least-squares line's, `LinRegR2` its coefficient of
+  determination, `LinRegVariance` its residuals' squares over n - 2, and
+  `LinRegPoint(x, ...)` the line's y at x. Where a value is undefined
+  (no points, or all xs equal), it is empty.
+- **The drills.** `DrilldownLevelTop` and `DrilldownLevelBottom`
+  (`set, count [, level [, value]]`) drill as `DrilldownLevel` does,
+  keeping each member's highest (lowest) `count` children by the value
+  (or the cells' values), in that order; `DrilldownMemberTop` and
+  `DrilldownMemberBottom` (`set1, set2, count [, value [, , RECURSIVE]]`)
+  do the same as `DrilldownMember`, and `RECURSIVE` drills a drilled
+  child that is in the second set too, at any depth. `DrillupLevel`
+  keeps the members at or above the level (the set itself when none is
+  at it), or without a level those above the set's lowest.
+  `DrillupMember` drops the descendants that immediately follow a member
+  of the second set; `ToggleDrillState` drills such a member up when a
+  descendant follows it and down otherwise. A member is drilled in its
+  hierarchy's place in each tuple.
+- **Exists** (`set1 [, set2 [, measure group]]`) keeps set1's tuples
+  that exist with some tuple of set2: with a measure group (any name: a
+  cube has one), a fact row under both, whatever its measures hold;
+  without, a row of each dimension the two sets share (a hierarchy of
+  another dimension asks nothing). With no set2, the tuples that have
+  facts.
+- `DistinctCount` counts the set's distinct tuples whose cells are not
+  empty; `Leaves` a hierarchy's (or a member's) members without
+  children; `Root` the All members of a dimension or of every one;
+  `LinkMember` the member of another hierarchy with the same keys at each
+  level; `ValidMeasure` the tuple's value (a cube has one fact table);
+  `Unorder` the set as it is; `NameToSet` the set of the member named;
+  `UserName` the session's user; `Error([text])` stops the query with
+  the text.
 
 ### What a cell is
 
@@ -485,7 +525,10 @@ few percent.
 
 `$system` schema rowsets (`dsadb_cubes` lists the cubes), `FORMAT_STRING`
 and cell properties in the result (they are read and ignored),
-writeback, and XMLA.
+writeback, XMLA, `VisualTotals`, `RollupChildren`, `LookupCube`, the
+calculation passes' functions, the `EXISTING` operator, `Axis` and the
+KPI functions. `Error` stops the query rather than making one cell an
+error.
 
 ## Tests
 
@@ -502,7 +545,10 @@ orderings, a degenerate dimension) with random queries (levels, children,
 lists, descendants and their flags, ranges, set operations, `Head` and
 `Tail`, `Hierarchize`, `TopCount`, `Filter`, `Order`, crossjoins under
 `NON EMPTY` with pruning on and off, calculated measures, `Lag`,
-`Aggregate` members, a cube's calculated measure, and slicers of members
+`Aggregate` members, a cube's calculated measure, the drills up and down
+with their `Top`, `Bottom` and `RECURSIVE` kinds, `ToggleDrillState`,
+`Exists` with and without a measure group, `Leaves`, the regressions and
+`DistinctCount` over another hierarchy's level, and slicers of members
 and sets), `Ytd` and `Mtd` by level type in each model's own month order,
 random subselects of members at any depth read through any hierarchy,
 and random `DRILLTHROUGH`s of one cell with random `RETURN`

@@ -9,7 +9,8 @@ Checks:
   - MDX's functions on a small star schema whose answers were worked by
     hand: navigation, set algebra, ordering, top-n, filters, aggregates,
     calculated members and their solve order, named sets, slicers, NON
-    EMPTY, ranges, periods, strings;
+    EMPTY, ranges, periods, strings, the regressions, the drills,
+    Exists, Leaves, Root and LinkMember;
   - SET language = mdx, MDX read in SQL's sessions, prepared statements
     that prepare again when a cube changes;
   - cubes' CALCULATED MEASUREs (every query's, hidden by a query's own
@@ -20,9 +21,10 @@ Checks:
     described before it runs, errors and their positions, DRILLTHROUGH's
     columns;
   - random star schemas (dangling and NULL keys, NULL measures, captions
-    and orderings, a degenerate dimension), random queries and random
-    drillthroughs, answered by a model in Python that reads the rows
-    itself; half the cubes have aggregates (incremental views the cells
+    and orderings, a degenerate dimension), random queries (the drills
+    and Exists, and regressions over another hierarchy's level among
+    them) and random drillthroughs, answered by a model in Python that
+    reads the rows itself; half the cubes have aggregates (incremental views the cells
     are read from when one holds them), and new facts come between
     queries;
   - aggregates: which cells read them (EXPLAIN), DROP and OR REPLACE,
@@ -354,6 +356,106 @@ def fixed(dsadb):
          "[Jan].Lead(5)) + 1 MEMBER [Measures].[z] AS IIf(NULL = 0, 1, 2) "
          "SELECT {[Measures].[d], [Measures].[e], [Measures].[z]} ON 0 FROM sales_cube",
          [(None, 1, 1)])
+    # Regressions and statistics of two series over a set: y revenue, x
+    # units of the months (350.50, 3), (30, 3), (120, 1), (15.25, 5) and
+    # (345, 3): Sxy = -209.5, Sxx = 8, n = 5, means 3 and 172.15.
+    syy = sum((y - 172.15) ** 2 for y in (350.5, 30, 120, 15.25, 345))
+    months = "[time].[month].Members"
+    rows("WITH MEMBER [Measures].[c] AS Correlation(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[cv] AS Covariance(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[cn] AS CovarianceN(%s, [Measures].[revenue], [Measures].[units]) "
+         "SELECT {[Measures].[c], [Measures].[cv], [Measures].[cn]} ON 0 FROM sales_cube" % (months, months, months),
+         [(-209.5 / (8 * syy) ** 0.5, -209.5 / 5, -209.5 / 4)])
+    slope = -209.5 / 8
+    rows("WITH MEMBER [Measures].[s] AS LinRegSlope(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[i] AS LinRegIntercept(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[r2] AS LinRegR2(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[v] AS LinRegVariance(%s, [Measures].[revenue], [Measures].[units]) "
+         "MEMBER [Measures].[p] AS LinRegPoint(4, %s, [Measures].[revenue], [Measures].[units]) "
+         "SELECT {[Measures].[s], [Measures].[i], [Measures].[r2], [Measures].[v], [Measures].[p]} ON 0 "
+         "FROM sales_cube" % ((months,) * 5),
+         [(slope, 172.15 - slope * 3, 209.5 ** 2 / (8 * syy), (syy - slope * -209.5) / 3,
+           slope * 4 + 172.15 - slope * 3)])
+    # Without an x, the cells' values: here the units of each (month, units).
+    rows("WITH MEMBER [Measures].[s] AS LinRegSlope(%s * {[Measures].[units]}, [Measures].[revenue]) "
+         "SELECT [Measures].[s] ON 0 FROM sales_cube" % months, [(slope,)])
+    rows("WITH MEMBER [Measures].[s] AS LinRegSlope({[time].[2023].[Q1].[Jan]}, [Measures].[revenue], "
+         "[Measures].[units]) MEMBER [Measures].[c] AS Correlation({[time].[2023].[Q1].[Jan], [time].[2023].[Q1]."
+         "[Feb]}, [Measures].[revenue], [Measures].[units]) SELECT {[Measures].[s], [Measures].[c]} ON 0 "
+         "FROM sales_cube", [(None, None)])
+    rows("WITH MEMBER [Measures].[d] AS DistinctCount({[time].[2023], [time].[2023], [time].[2024], "
+         "[time].[2024].[Q1]} * {[Measures].[revenue]}) SELECT [Measures].[d] ON 0, [channel].[channel].[channel]."
+         "Members ON 1 FROM sales_cube WHERE [product].[category].[Gear]", [("store", 1), ("web", 3)])
+    # The drills.
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownLevelTop([time].[year].Members, 1) ON 1 FROM sales_cube",
+         [(2023, None, D("500.50")), (2023, "Q1", D("380.50")), (2024, None, D("360.25")),
+          (2024, "Q2", D("345.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownLevelBottom([time].[year].Members, 1, , [Measures].[units]) "
+         "ON 1 FROM sales_cube", [(2023, None, D("500.50")), (2023, "Q2", D("120.00")), (2024, None, D("360.25")),
+                                  (2024, "Q2", D("345.00"))])
+    rows("SELECT [Measures].[units] ON 0, DrilldownLevelTop({[time].[2023]}, 5, [time].[quarter]) ON 1 "
+         "FROM sales_cube", [(2023, 7)])
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownMemberTop({[time].[2023], [time].[2024]}, {[time].[2024]}, 1) "
+         "ON 1 FROM sales_cube", [(2023, None, D("500.50")), (2024, None, D("360.25")), (2024, "Q2", D("345.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownMemberBottom({[time].[2023]}, {[time].[2023], "
+         "[time].[2023].[Q1]}, 1, [Measures].[revenue], , RECURSIVE) ON 1 FROM sales_cube",
+         [(2023, None, D("500.50")), (2023, "Q2", D("120.00"))])
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownMemberTop({[time].[2023]}, {[time].[2023], "
+         "[time].[2023].[Q1]}, 1, [Measures].[revenue], , RECURSIVE) ON 1 FROM sales_cube",
+         [(2023, None, None, D("500.50")), (2023, "Q1", None, D("380.50")), (2023, "Q1", "Jan", D("350.50"))])
+    rows("SELECT [Measures].[revenue] ON 0, DrilldownMember({[time].[2023]}, {[time].[2023], [time].[2023].[Q1]}, "
+         "RECURSIVE) ON 1 FROM sales_cube",
+         [(2023, None, None, D("500.50")), (2023, "Q1", None, D("380.50")), (2023, "Q1", "Jan", D("350.50")),
+          (2023, "Q1", "Feb", D("30.00")), (2023, "Q2", None, D("120.00"))])
+    jan = "{[time].[2023], [time].[2023].[Q1], [time].[2023].[Q1].[Jan], [time].[2024]}"
+    rows("SELECT [Measures].[revenue] ON 0, DrillupLevel(%s) ON 1 FROM sales_cube" % jan,
+         [(2023, None, D("500.50")), (2023, "Q1", D("380.50")), (2024, None, D("360.25"))])
+    rows("SELECT [Measures].[revenue] ON 0, DrillupLevel(%s, [time].[year]) ON 1 FROM sales_cube" % jan,
+         [(2023, D("500.50")), (2024, D("360.25"))])
+    rows("SELECT [Measures].[orders] ON 0, DrillupLevel({[time].[2023].[Q1], [time].[2023].[Q1].[Jan]}, "
+         "[time].[year]) ON 1 FROM sales_cube", [(2023, "Q1", None, 3), (2023, "Q1", "Jan", 2)])
+    rows("SELECT [Measures].[revenue] ON 0, DrillupMember({[time].[2023], [time].[2023].[Q1], [time].[2023].[Q2], "
+         "[time].[2024], [time].[2024].[Q1], [time].[2023].[Q1].[Jan]}, {[time].[2023]}) ON 1 FROM sales_cube",
+         [(2023, None, None, D("500.50")), (2024, None, None, D("360.25")), (2024, "Q1", None, D("15.25")),
+          (2023, "Q1", "Jan", D("350.50"))])
+    rows("SELECT [Measures].[revenue] ON 0, ToggleDrillState({[time].[2023], [time].[2023].[Q1], [time].[2024]}, "
+         "{[time].[2023], [time].[2024]}) ON 1 FROM sales_cube",
+         [(2023, None, D("500.50")), (2024, None, D("360.25")), (2024, "Q1", D("15.25")), (2024, "Q2", D("345.00"))])
+    # Exists: the dimension's rows, or the facts with a measure group named.
+    rows("SELECT [Measures].[revenue] ON 0, Exists([product].[brand].[brand].Members, "
+         "{[product].[category].[Bikes].[Road]}) ON 1 FROM sales_cube", [("Acme", D("295.00"))])
+    rows("SELECT [Measures].[orders] ON 0, Exists([product].[category].[name].Members, {[time].[2024]}, 'sales') "
+         "ON 1 FROM sales_cube", [("Bikes", "Mountain", "M200", 2), ("Gear", "Gloves", "G1", 1),
+                                  ("Gear", "Helmets", "H1", 2)])
+    rows("SELECT [Measures].[orders] ON 0, Exists([product].[category].[name].Members, {[time].[2024]}) ON 1 "
+         "FROM sales_cube", [("Bikes", "Mountain", "M200", 2), ("Bikes", "Road", "R100", 2),
+                             ("Gear", "Gloves", "G1", 1), ("Gear", "Helmets", "H1", 2)])
+    rows("SELECT [Measures].[orders] ON 0, Exists([time].[month].Members, {[channel].[store]} * "
+         "{[product].[brand].[Acme]}, 'sales') ON 1 FROM sales_cube", [(2023, "Q2", "Apr", 1), (2024, "Q2", "May", 2)])
+    rows("SELECT [Measures].[orders] ON 0, Exists([product].[brand].[brand].Members, , 'sales') ON 1 "
+         "FROM sales_cube", [("Acme", 4), ("Bolt", 3)])
+    rows("SELECT [Measures].[orders] ON 0, Exists([product].[brand].[brand].Members, {}) ON 1 FROM sales_cube", [])
+    # Members and sets more.
+    rows("SELECT [Measures].[revenue] ON 0, Leaves([time].[2023]) ON 1 FROM sales_cube",
+         [(2023, "Q1", "Jan", D("350.50")), (2023, "Q1", "Feb", D("30.00")), (2023, "Q2", "Apr", D("120.00"))])
+    rows("SELECT [Measures].[orders] ON 0, Leaves([product].[brand]) ON 1 FROM sales_cube", [("Acme", 4), ("Bolt", 3)])
+    rows("WITH MEMBER [Measures].[m] AS MemberToStr([time].[2023].[Q1]) MEMBER [Measures].[v] AS "
+         "ValidMeasure(([Measures].[units], [time].[2024])) SELECT {[Measures].[m], [Measures].[v]} ON 0 "
+         "FROM sales_cube", [("[time].[2023].[Q1]", 8)])
+    rows("SELECT [Measures].[revenue] ON 0, Unorder(NameToSet('[time].[2024]')) ON 1 FROM sales_cube",
+         [(2024, D("360.25"))])
+    rows("SELECT [Measures].[revenue] ON 0 FROM sales_cube WHERE Root([time])", [(D("860.75"),)])
+    rows("SELECT [Measures].[orders] ON 0 FROM sales_cube WHERE Root()", [(7,)])
+    check(q("WITH MEMBER [Measures].[u] AS UserName() SELECT [Measures].[u] ON 0 FROM sales_cube")[0][0] ==
+          q("SELECT current_user")[0][0], "UserName")
+    raises(lambda: q("WITH MEMBER [Measures].[x] AS IIf([Measures].[units] > 1, Error('too many units'), 0) "
+                     "SELECT [Measures].[x] ON 0 FROM sales_cube"), "too many units")
+    q("CREATE CUBE twin ON sales (DIMENSION product FROM products KEY product_id REFERENCES id HIERARCHY a "
+      "LEVELS (cat, sub) HIERARCHY b LEVELS (cat AS kind, sub AS part), MEASURE revenue AS SUM(amount))")
+    rows("SELECT [Measures].[revenue] ON 0, {LinkMember([product].[a].[Bikes].[Road], [product].[b]), "
+         "LinkMember([product].[a].[Gear], [product].[b])} ON 1 FROM twin",
+         [("Bikes", "Road", D("220.00")), ("Gear", None, D("90.25"))])
+    q("DROP CUBE twin")
     # Two languages: SET language = mdx reads a bare cube's name; SQL in it stays SQL.
     q("SET language = mdx")
     rows("SELECT FROM sales_cube", [(D("860.75"),)])
@@ -740,6 +842,53 @@ def member_text(h, p):
     return h.unique(p)
 
 
+def regression(fn, points, x0=None):
+    """Correlation, Covariance, CovarianceN and the LinReg functions of
+    (x, y) points, as the engine defines them."""
+    n = len(points)
+    if not n:
+        return None
+    mx = sum(x for x, _ in points) / n
+    my = sum(y for _, y in points) / n
+    sxx = sum((x - mx) * (x - mx) for x, _ in points)
+    syy = sum((y - my) * (y - my) for _, y in points)
+    sxy = sum((x - mx) * (y - my) for x, y in points)
+    if fn == "Covariance":
+        return sxy / n
+    if fn == "CovarianceN":
+        return sxy / (n - 1) if n > 1 else None
+    if fn == "Correlation":
+        return sxy / (sxx * syy) ** 0.5 if sxx > 0 and syy > 0 else None
+    if not sxx > 0:
+        return None
+    slope = sxy / sxx
+    if fn == "LinRegSlope":
+        return slope
+    if fn == "LinRegIntercept":
+        return my - slope * mx
+    if fn == "LinRegPoint":
+        return slope * x0 + my - slope * mx
+    if fn == "LinRegR2":
+        return sxy * sxy / (sxx * syy) if syy > 0 else None
+    sse = syy - slope * sxy
+    return (sse if sse > 0 else 0.0) / (n - 2) if n > 2 else None
+
+
+def is_under(a, b):
+    """b is a descendant of a (key paths)."""
+    return len(b) > len(a) and b[:len(a)] == a
+
+
+def by_value(kids, vals, descending):
+    """A stable sort by value, an empty value below every number."""
+    def key(p):
+        v = vals[p]
+        return (0 if v is None else 1, v or 0)
+    if descending:
+        return sorted(kids, key=lambda p: (-key(p)[0], -key(p)[1]))
+    return sorted(kids, key=key)
+
+
 def random_query(model, rng):
     """An MDX query and the rows the model expects of it."""
     hs = model.hiers
@@ -756,7 +905,8 @@ def random_query(model, rng):
     # Rows: a set of rows_h's members (key paths), and its text; the
     # axis reads values in the slicer's context.
     kind = rng.choice(["level", "members", "children", "list", "desc", "top", "filter", "order", "cross", "flags",
-                       "range", "setops", "head", "hierarchize", "lag"])
+                       "range", "setops", "head", "hierarchize", "lag", "drilltop", "drillup", "drillupmember",
+                       "toggle", "drillrecursive", "exists", "leaves"])
     depth = rng.randint(1, len(rows_h.levels))
     level_members = rows_h.levels_order[depth]
     head = "[%s]" % rows_h.dim if rows_h.default else "[%s].[%s]" % (rows_h.dim, rows_h.name)
@@ -869,6 +1019,93 @@ def random_query(model, rng):
         members = rng.sample(pool, min(len(pool), rng.randint(1, 5)))
         text = "Hierarchize({%s})" % ", ".join(member_text(rows_h, m) for m in members)
         members = sorted(members, key=rows_h.preorder.index)
+    elif kind == "drilltop" and depth < len(rows_h.levels):
+        m = rng.choice(["q", "n", "hi"])
+        k = rng.randint(0, 3)
+        bottom = rng.random() < 0.5
+        members = []
+        for p in level_members:
+            members.append(p)
+            kids = list(rows_h.children[p])
+            vals = {c: model.value(sliced({rows_h: c}), m) for c in kids}
+            members.extend(by_value(kids, vals, not bottom)[:k])
+        text = "%s(%s.Members, %d, , [Measures].[%s])" % ("DrilldownLevelBottom" if bottom else "DrilldownLevelTop",
+                                                          level_text, k, m)
+    elif kind in ("drillup", "drillupmember", "toggle") and [p for p in rows_h.preorder if p]:
+        pool = [p for p in rows_h.preorder if p]
+        seq = rng.sample(pool, min(len(pool), rng.randint(1, 6)))
+        if kind == "drillup" or rng.random() < 0.5:
+            seq.sort(key=rows_h.preorder.index)
+        listed = "{%s}" % ", ".join(member_text(rows_h, p) for p in seq)
+        if kind == "drillup":
+            if rng.random() < 0.5:
+                at = rng.randint(1, len(rows_h.levels))
+                members = [p for p in seq if len(p) <= at] if any(len(p) == at for p in seq) else list(seq)
+                text = "DrillupLevel(%s, [%s].[%s].[%s])" % (listed, rows_h.dim, rows_h.name,
+                                                             rows_h.levels[at - 1].name)
+            else:
+                lowest = max(len(p) for p in seq)
+                members = [p for p in seq if len(p) <= lowest - 1]
+                text = "DrillupLevel(%s)" % listed
+        else:
+            chosen = rng.sample(seq, min(len(seq), rng.randint(1, 2)))
+            members = []
+            i = 0
+            while i < len(seq):
+                p = seq[i]
+                members.append(p)
+                i += 1
+                if p not in chosen:
+                    continue
+                if (kind == "drillupmember" or (i < len(seq) and is_under(p, seq[i]))):
+                    while i < len(seq) and is_under(p, seq[i]):
+                        i += 1
+                else:
+                    members.extend(rows_h.children[p])
+            text = "%s(%s, {%s})" % ("DrillupMember" if kind == "drillupmember" else "ToggleDrillState", listed,
+                                     ", ".join(member_text(rows_h, p) for p in chosen))
+    elif kind == "drillrecursive":
+        pool = [p for p in rows_h.preorder if p and len(p) < len(rows_h.levels)]
+        chosen = rng.sample(pool, min(len(pool), rng.randint(1, 4))) if pool else []
+        top_k = rng.choice([None, 1, 2])
+        m = rng.choice(["q", "n", "hi"])
+        members = []
+
+        def drilled(p):
+            kids = list(rows_h.children[p])
+            if top_k is not None:
+                vals = {c: model.value(sliced({rows_h: c}), m) for c in kids}
+                kids = by_value(kids, vals, True)[:top_k]
+            for c in kids:
+                members.append(c)
+                if c in chosen:
+                    drilled(c)
+        for p in level_members:
+            members.append(p)
+            if p in chosen and rows_h.children[p]:
+                drilled(p)
+        targets = "{%s}" % ", ".join(member_text(rows_h, p) for p in chosen) if chosen else "{}"
+        if top_k is None:
+            text = "DrilldownMember(%s.Members, %s, RECURSIVE)" % (level_text, targets)
+        else:
+            text = "DrilldownMemberTop(%s.Members, %s, %d, [Measures].[%s], , RECURSIVE)" % (
+                level_text, targets, top_k, m)
+    elif kind == "exists" and others:
+        oh = rng.choice([h for h in hs if h is not rows_h])
+        candidates = [p for p in oh.preorder if p]
+        q = rng.choice(candidates) if candidates else ()
+        facts = rng.random() < 0.5 or oh.dim != rows_h.dim
+        if facts:
+            members = [p for p in level_members if model.rows_of({rows_h: p, oh: q})]
+        else:
+            rows = list(model.dims[oh.dim][2].values()) if oh.table else model.fact
+            members = [p for p in level_members
+                       if any(rows_h.path(r)[:len(p)] == p and oh.path(r)[:len(q)] == q for r in rows)]
+        text = "Exists(%s.Members, {%s}%s)" % (level_text, member_text(oh, q), ", 'fact'" if facts else "")
+    elif kind == "leaves":
+        p = rng.choice(rows_h.preorder)
+        members = [c for c in rows_h.preorder if not rows_h.children[c] and c[:len(p)] == p]
+        text = "Leaves(%s)" % (member_text(rows_h, p) if p else head)
     elif kind == "lag":
         members = list(level_members)
         text = level_text + ".Members"
@@ -876,6 +1113,8 @@ def random_query(model, rng):
         withs.append("MEMBER [Measures].[prev] AS ([Measures].[q], %s.CurrentMember.Lag(%d))" % (head, k))
         measures = [m for m in measures if m != "q"] + ["q"]
         lag_shift = k
+    elif second is None:
+        text, members = level_text + ".Members", list(level_members)
     else:
         oh, od = second[0], second[2]
         members = list(level_members)
@@ -889,9 +1128,26 @@ def random_query(model, rng):
                                                                   member_text(rows_h, agg[1])))
         text = "{%s, %s.[both]}" % (text, head)
         tuples = tuples + [(("calc", "both"),)]
+    stat = None
+    spare = [h for h in hs if h not in row_hiers]
+    if spare and rng.random() < 0.35:
+        sh = rng.choice(spare)
+        sd = rng.randint(1, len(sh.levels))
+        fn = rng.choice(["Correlation", "Covariance", "CovarianceN", "LinRegIntercept", "LinRegSlope", "LinRegR2",
+                         "LinRegVariance", "LinRegPoint", "DistinctCount"])
+        y, x = rng.choice(["q", "n", "hi"]), rng.choice(["q", "n", "hi"])
+        over = "[%s].[%s].[%s].Members" % (sh.dim, sh.name, sh.levels[sd - 1].name)
+        if fn == "DistinctCount":
+            formula = "DistinctCount(%s * {[Measures].[%s]})" % (over, y)
+        elif fn == "LinRegPoint":
+            formula = "LinRegPoint(3, %s, [Measures].[%s], [Measures].[%s])" % (over, y, x)
+        else:
+            formula = "%s(%s, [Measures].[%s], [Measures].[%s])" % (fn, over, y, x)
+        withs.append("MEMBER [Measures].[st] AS %s" % formula)
+        stat = (fn, sh, list(sh.levels_order[sd]), y, x)
     non_empty = rng.random() < 0.5
     columns = (["[Measures].[%s]" % m for m in measures] + (["[Measures].[calc]"] if calc else []) +
-               (["[Measures].[prev]"] if kind == "lag" else []))
+               (["[Measures].[prev]"] if kind == "lag" else []) + (["[Measures].[st]"] if stat else []))
     mdx = "%sSELECT {%s} ON 0, %s%s ON 1 FROM m%s" % (
         "WITH " + " ".join(withs) + " " if withs else "", ", ".join(columns),
         "NON EMPTY " if non_empty else "", text, slicer_text)
@@ -917,9 +1173,20 @@ def random_query(model, rng):
             if a is None and b is None:
                 return None
             return (a or 0) - (b or 0)
+        if measure == "st":
+            fn, sh, over, y, x = stat
+            values = []
+            for member in over:
+                here = dict(ctx)
+                here[sh] = member
+                values.append((model.value(here, x), model.value(here, y)))
+            if fn == "DistinctCount":
+                return len([v for _, v in values if v is not None])
+            return regression(fn, [(float(a), float(b)) for a, b in values if a is not None and b is not None], 3)
         return model.value(ctx, measure)
 
-    names = measures + (["calc"] if calc else []) + (["prev"] if kind == "lag" else [])
+    names = (measures + (["calc"] if calc else []) + (["prev"] if kind == "lag" else []) +
+             (["st"] if stat else []))
     want = []
     for t in tuples:
         cells = [cell(t, m) for m in names]

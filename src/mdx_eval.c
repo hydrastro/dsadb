@@ -3722,6 +3722,7 @@ static int tree_order(void *user, size_t a, size_t b)
 {
     tree_sort_t *t;
     mx_member_t *x, *y, *px[MDX_MAX_LEVELS + 2], *py[MDX_MAX_LEVELS + 2];
+    mx_val_t first;
     size_t nx, ny, k;
     t = (tree_sort_t *)user;
     x = TUPLE(t->s, a)[0];
@@ -3738,10 +3739,13 @@ static int tree_order(void *user, size_t a, size_t b)
         u = px[nx - k];
         w = py[ny - k];
         if (u == w) continue;
+        /* A copy: the second lookup may grow the map under the first. */
         vu = member_value(t, u);
+        if (!vu) return 0;
+        first = *vu;
         vw = member_value(t, w);
-        if (!vu || !vw) return 0;
-        r = compare_values(t->e, vu, vw);
+        if (!vw) return 0;
+        r = compare_values(t->e, &first, vw);
         if (r) return t->descending ? -r : r;
         return member_order(u, w, 0);
     }
@@ -4443,6 +4447,609 @@ static int vba_round_half_even(double x, double *out)
     return 1;
 }
 
+/* ---- Regressions, drills and existence ----------------------------------------- */
+
+/* Correlation, Covariance, CovarianceN and the LinReg functions over the
+ * set's points: y by the first expression, x by the second (or the
+ * cells' values in the context), a point kept when both are numbers.
+ * LinRegPoint's first argument is the x whose y it gives. */
+static db_status_t regression(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, int fn, mx_val_t *out)
+{
+    mx_set_t *s;
+    mx_val_t *ys, *xs;
+    size_t i, count, first;
+    double x0, sx, sy, mx, my, sxx, syy, sxy, slope, sse;
+    int x0_empty;
+    db_status_t status;
+    clear(out);
+    first = fn == MDX_F_LINREGPOINT ? 1 : 0;
+    x0 = 0;
+    x0_empty = 0;
+    if (first) TRY(eval_number(e, n->args[0], c, &x0, &x0_empty));
+    TRY(eval_set(e, n->args[first], c, &s));
+    TRY(values_of(e, s, n->args[first + 1], c, &ys));
+    TRY(values_of(e, s, absent(n, first + 2) ? NULL : n->args[first + 2], c, &xs));
+    sx = sy = 0;
+    count = 0;
+    for (i = 0; i < s->count; i++) {
+        if (!is_number(&xs[i]) || !is_number(&ys[i])) continue;
+        sx += to_double(&xs[i]);
+        sy += to_double(&ys[i]);
+        count++;
+    }
+    if (!count) return DB_OK;
+    mx = sx / (double)count;
+    my = sy / (double)count;
+    sxx = syy = sxy = 0;
+    for (i = 0; i < s->count; i++) {
+        double dx, dy;
+        if (!is_number(&xs[i]) || !is_number(&ys[i])) continue;
+        dx = to_double(&xs[i]) - mx;
+        dy = to_double(&ys[i]) - my;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    switch (fn) {
+    case MDX_F_COVARIANCE:
+        set_double(out, sxy / (double)count);
+        return DB_OK;
+    case MDX_F_COVARIANCEN:
+        if (count > 1) set_double(out, sxy / (double)(count - 1));
+        return DB_OK;
+    case MDX_F_CORRELATION:
+        if (sxx > 0 && syy > 0) set_double(out, sxy / sqrt(sxx * syy));
+        return DB_OK;
+    default:
+        break;
+    }
+    /* y = slope * x + intercept, by least squares. */
+    if (!(sxx > 0)) return DB_OK;
+    slope = sxy / sxx;
+    switch (fn) {
+    case MDX_F_LINREGSLOPE:
+        set_double(out, slope);
+        break;
+    case MDX_F_LINREGINTERCEPT:
+        set_double(out, my - slope * mx);
+        break;
+    case MDX_F_LINREGPOINT:
+        if (!x0_empty) set_double(out, slope * x0 + my - slope * mx);
+        break;
+    case MDX_F_LINREGR2:
+        if (syy > 0) set_double(out, sxy * sxy / (sxx * syy));
+        break;
+    default:
+        /* LinRegVariance: the residuals' squares over n - 2. */
+        sse = syy - slope * sxy;
+        if (count > 2) set_double(out, sse > 0 ? sse / (double)(count - 2) : 0.0);
+        break;
+    }
+    return DB_OK;
+}
+
+/* DistinctCount: the set's distinct tuples whose cells are not empty. */
+static db_status_t distinct_count(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    mx_set_t *s;
+    ds_rh_map_t seen;
+    size_t i, arity;
+    long count;
+    db_status_t status;
+    TRY(eval_set(e, n->args[0], c, &s));
+    arity = s->arity;
+    TRY(map_init(e, &seen, sizeof(mx_member_t **), 1, tuple_hash, tuple_equal, &arity));
+    count = 0;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < s->count; i++) {
+        mx_member_t **key;
+        mx_val_t v;
+        bool inserted;
+        key = TUPLE(s, i);
+        if (!ds_rh_map_emplace(&seen, &key, &inserted)) {
+            status = map_error(e);
+            break;
+        }
+        if (!inserted) continue;
+        status = value_at(e, s, i, NULL, c, &v);
+        if (status == DB_OK && v.kind != V_EMPTY) count++;
+    }
+    ds_rh_map_destroy(&seen);
+    if (status != DB_OK) return status;
+    set_int(out, count);
+    return DB_OK;
+}
+
+/* What a drill reads: the set, the member drilled in each tuple (pos),
+ * the second set's members (chosen), and for the Top and Bottom kinds the
+ * children kept (keep) by which value (expr), the top (which > 0) or the
+ * bottom (which < 0). */
+typedef struct drill {
+    const mx_ctx_t *c;
+    const mdx_node_t *n, *expr;
+    ds_rh_map_t *chosen;
+    size_t pos;
+    int which, recursive;
+    double keep;
+    mx_set_t *out;
+} drill_t;
+
+/* A tuple's children (its member at d->pos's), each in the tuple's
+ * place, after it: all, or the top or bottom keep by value in that
+ * order; with RECURSIVE a chosen child's children after it in turn. */
+static db_status_t drill_down(mx_engine_t *e, drill_t *d, mx_member_t *const *t, size_t arity, size_t level)
+{
+    mx_member_t *m, *tuple[MDX_MAX_HIERARCHIES];
+    mx_set_t *kids;
+    size_t k;
+    db_status_t status;
+    m = t[d->pos];
+    TRY(load_hierarchy(e, m->hier));
+    kids = new_set(e, arity, m->child_count);
+    if (!kids) return memory(e);
+    for (k = 0; k < m->child_count; k++) {
+        memcpy(tuple, t, arity * sizeof(*tuple));
+        tuple[d->pos] = m->children[k];
+        TRY(push(e, kids, tuple, arity, d->n));
+    }
+    if (d->which && kids->count) {
+        mx_val_t *values;
+        size_t *at, *tmp, take;
+        value_sort_t v;
+        TRY(values_of(e, kids, d->expr, d->c, &values));
+        at = positions(e, kids->count, &tmp);
+        if (!at) return memory(e);
+        v.e = e;
+        v.values = values;
+        v.descending = d->which > 0;
+        merge_sort(at, tmp, kids->count, value_order, &v);
+        take = d->keep <= 0 ? 0 : d->keep >= (double)kids->count ? kids->count : (size_t)d->keep;
+        kids = reorder(e, kids, at, take);
+        if (!kids) return memory(e);
+    }
+    for (k = 0; k < kids->count; k++) {
+        mx_member_t *child;
+        TRY(push(e, d->out, TUPLE(kids, k), arity, d->n));
+        child = TUPLE(kids, k)[d->pos];
+        if (d->recursive && d->chosen && level < MDX_MAX_LEVELS && child->child_count &&
+            ds_rh_map_contains(d->chosen, &child))
+            TRY(drill_down(e, d, TUPLE(kids, k), arity, level + 1));
+    }
+    return DB_OK;
+}
+
+/* A set's members as a map, for the drills' second sets. */
+static db_status_t member_map(mx_engine_t *e, const mx_set_t *s, ds_rh_map_t *out)
+{
+    size_t i;
+    db_status_t status;
+    TRY(map_init(e, out, sizeof(mx_member_t *), 1, pointer_hash, pointer_equal, NULL));
+    for (i = 0; i < s->count * s->arity; i++) {
+        bool inserted;
+        if (!ds_rh_map_emplace(out, &s->m[i], &inserted)) {
+            ds_rh_map_destroy(out);
+            return map_error(e);
+        }
+    }
+    return DB_OK;
+}
+
+/* The place of a second set's hierarchy in a first set's tuples; the
+ * first set's arity when it has none. */
+static size_t drill_position(const mx_set_t *s, const mx_set_t *which)
+{
+    size_t j;
+    if (!s->count || !which->count) return s->arity;
+    for (j = 0; j < s->arity; j++)
+        if (TUPLE(s, 0)[j]->hier == which->m[0]->hier) return j;
+    return s->arity;
+}
+
+/* DrilldownLevel, DrilldownMember and their Top and Bottom kinds,
+ * DrillupLevel, DrillupMember and ToggleDrillState. */
+static db_status_t drill_set(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    const mdx_node_t *const *a;
+    mx_set_t *s, *which, *t;
+    ds_rh_map_t chosen;
+    drill_t d;
+    size_t i, j, depth;
+    int fn, by_level, made;
+    db_status_t status;
+    a = (const mdx_node_t *const *)n->args;
+    fn = n->fn;
+    TRY(eval_set(e, a[0], c, &s));
+    t = new_set(e, s->arity, 0);
+    if (!t) return memory(e);
+    if (!s->count) return set_value(out, t);
+    memset(&d, 0, sizeof(d));
+    d.c = c;
+    d.n = n;
+    d.out = t;
+    by_level = fn == MDX_F_DRILLDOWNLEVEL || fn == MDX_F_DRILLDOWNLEVELTOP || fn == MDX_F_DRILLDOWNLEVELBOTTOM;
+    d.which = fn == MDX_F_DRILLDOWNLEVELTOP || fn == MDX_F_DRILLDOWNMEMBERTOP ? 1 :
+              fn == MDX_F_DRILLDOWNLEVELBOTTOM || fn == MDX_F_DRILLDOWNMEMBERBOTTOM ? -1 : 0;
+    depth = 0;
+    made = 0;
+    if (fn == MDX_F_DRILLUPLEVEL) {
+        /* At or above the level named (the set itself when none of its
+         * members is at it), or one above the set's lowest. */
+        size_t pos;
+        int at_level;
+        pos = 0;
+        at_level = 0;
+        if (!absent(n, 1)) {
+            mx_level_t *level;
+            TRY(eval_level(e, a[1], c, &level));
+            for (pos = 0; pos < s->arity && TUPLE(s, 0)[pos]->hier != level->hier; pos++) {}
+            if (pos == s->arity) return set_value(out, s);
+            depth = level->depth;
+            for (i = 0; i < s->count; i++)
+                if (TUPLE(s, i)[pos]->depth == depth) at_level = 1;
+            if (!at_level) return set_value(out, s);
+        } else {
+            for (i = 0; i < s->count; i++)
+                if (TUPLE(s, i)[0]->depth > depth) depth = TUPLE(s, i)[0]->depth;
+            if (!depth) return set_value(out, s);
+            depth--;
+        }
+        for (i = 0; i < s->count; i++)
+            if (TUPLE(s, i)[pos]->depth <= depth) TRY(push(e, t, TUPLE(s, i), s->arity, n));
+        return set_value(out, t);
+    }
+    if (by_level) {
+        const mdx_node_t *level_arg;
+        if (d.which) {
+            TRY(eval_number(e, a[1], c, &d.keep, NULL));
+            level_arg = absent(n, 2) ? NULL : a[2];
+            d.expr = absent(n, 3) || symbol(a[3], "include_calc_members") ? NULL : a[3];
+        } else level_arg = absent(n, 1) ? NULL : a[1];
+        if (level_arg) {
+            mx_level_t *level;
+            TRY(eval_level(e, level_arg, c, &level));
+            depth = level->depth;
+        } else
+            for (i = 0; i < s->count; i++)
+                if (TUPLE(s, i)[0]->depth > depth && TUPLE(s, i)[0]->kind != MK_CALC) depth = TUPLE(s, i)[0]->depth;
+    } else {
+        TRY(eval_set(e, a[1], c, &which));
+        TRY(member_map(e, which, &chosen));
+        made = 1;
+        d.chosen = &chosen;
+        if (fn == MDX_F_DRILLDOWNMEMBERTOP || fn == MDX_F_DRILLDOWNMEMBERBOTTOM) {
+            status = eval_number(e, a[2], c, &d.keep, NULL);
+            d.expr = absent(n, 3) || symbol(a[3], "recursive") || symbol(a[3], "include_calc_members") ? NULL : a[3];
+            for (j = 3; j < n->arg_count; j++)
+                if (!absent(n, j) && symbol(a[j], "recursive")) d.recursive = 1;
+        } else {
+            status = DB_OK;
+            d.recursive = !absent(n, 2) && symbol(a[2], "recursive");
+        }
+        if (status != DB_OK) {
+            ds_rh_map_destroy(&chosen);
+            return status;
+        }
+        if (fn == MDX_F_DRILLUPMEMBER || fn == MDX_F_TOGGLEDRILLSTATE) {
+            d.pos = drill_position(s, which);
+            if (d.pos == s->arity) {
+                ds_rh_map_destroy(&chosen);
+                return set_value(out, s);
+            }
+        }
+    }
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < s->count; i++) {
+        mx_member_t *m;
+        int drilled;
+        m = TUPLE(s, i)[d.pos];
+        status = push(e, t, TUPLE(s, i), s->arity, n);
+        if (status != DB_OK) break;
+        if (m->kind != MK_REAL && m->kind != MK_ALL) continue;
+        if (by_level ? m->depth != depth : !ds_rh_map_contains(&chosen, &m)) continue;
+        /* Drilled already: a descendant follows it. */
+        drilled = i + 1 < s->count && is_ancestor(m, TUPLE(s, i + 1)[d.pos]);
+        if (fn == MDX_F_DRILLUPMEMBER || (fn == MDX_F_TOGGLEDRILLSTATE && drilled)) {
+            while (i + 1 < s->count && is_ancestor(m, TUPLE(s, i + 1)[d.pos])) i++;
+            continue;
+        }
+        if (fn != MDX_F_TOGGLEDRILLSTATE && i + 1 < s->count && parent_of(TUPLE(s, i + 1)[d.pos]) == m) continue;
+        status = load_hierarchy(e, m->hier);
+        if (status == DB_OK && m->child_count) status = drill_down(e, &d, TUPLE(s, i), s->arity, 0);
+    }
+    if (made) ds_rh_map_destroy(&chosen);
+    if (status != DB_OK) return status;
+    return set_value(out, t);
+}
+
+/* Exists: the rows tuples are read against, each of arity members (one
+ * per hierarchy read, at its depth). */
+typedef struct exists_rows {
+    size_t arity;
+    mx_hier_t *hiers[MDX_MAX_HIERARCHIES];
+    size_t depths[MDX_MAX_HIERARCHIES];
+    mx_member_t **rows;
+    size_t count, cap;
+} exists_rows_t;
+
+static db_status_t exists_row(mx_engine_t *e, const db_batch_t *b, size_t row, void *user)
+{
+    exists_rows_t *x;
+    mx_member_t *t[MDX_MAX_HIERARCHIES];
+    size_t j, col;
+    db_status_t status;
+    x = (exists_rows_t *)user;
+    col = 0;
+    status = DB_OK;
+    for (j = 0; j < x->arity; j++) {
+        t[j] = member_from_row(e, x->hiers[j], b, row, &col, x->depths[j], &status);
+        if (status != DB_OK) return status;
+        if (!t[j]) return DB_OK;
+    }
+    if (x->count == x->cap) {
+        mx_member_t **grown;
+        size_t cap;
+        cap = x->cap ? x->cap * 2 : 256;
+        grown = (mx_member_t **)mdx_alloc(&e->pass, cap * x->arity * sizeof(*grown));
+        if (!grown) return memory(e);
+        if (x->count) memcpy(grown, x->rows, x->count * x->arity * sizeof(*grown));
+        x->rows = grown;
+        x->cap = cap;
+    }
+    memcpy(x->rows + x->count * x->arity, t, x->arity * sizeof(*t));
+    x->count++;
+    if (DB_INTERRUPTED(e->db)) return DB_CANCELLED;
+    return DB_OK;
+}
+
+/* A tuple is under row r: each of its members of a hierarchy read is the
+ * row's member or its ancestor (All, the measures and calculated members
+ * ask nothing). */
+static int under_row(mx_member_t *const *t, size_t arity, const exists_rows_t *x, size_t r)
+{
+    size_t j, k;
+    for (j = 0; j < arity; j++) {
+        const mx_member_t *m;
+        m = t[j];
+        if (m->kind != MK_REAL) continue;
+        for (k = 0; k < x->arity && x->hiers[k] != m->hier; k++) {}
+        if (k < x->arity && ancestor_at(x->rows[r * x->arity + k], m->depth) != m) return 0;
+    }
+    return 1;
+}
+
+/* The rows of the facts (dim NULL) or of one dimension's table, with the
+ * levels of the hierarchies the sets name (of that dimension), down to
+ * the deepest member of each. */
+static db_status_t exists_read(mx_engine_t *e, const mx_set_t *a, const mx_set_t *b, mx_dim_t *dim,
+                               exists_rows_t *x)
+{
+    db_sql_text_t sql;
+    params_t p;
+    mx_member_t *coords[MDX_MAX_HIERARCHIES];
+    int grouped[MDX_MAX_HIERARCHIES];
+    size_t h, i, j, l, filters;
+    const mx_set_t *sets[2];
+    db_status_t status;
+    memset(x, 0, sizeof(*x));
+    memset(grouped, 0, sizeof(grouped));
+    sets[0] = a;
+    sets[1] = b;
+    for (h = 1; h < e->hier_count; h++) {
+        size_t deepest;
+        mx_hier_t *hh;
+        hh = &e->hiers[h];
+        coords[h] = &hh->all;
+        if (dim && hh->dim != dim) continue;
+        deepest = 0;
+        for (i = 0; i < 2; i++)
+            for (j = 0; sets[i] && j < sets[i]->count * sets[i]->arity; j++)
+                if (sets[i]->m[j]->hier == hh && sets[i]->m[j]->kind == MK_REAL && sets[i]->m[j]->depth > deepest)
+                    deepest = sets[i]->m[j]->depth;
+        if (!deepest) continue;
+        TRY(load_hierarchy(e, hh));
+        x->hiers[x->arity] = hh;
+        x->depths[x->arity] = deepest;
+        x->arity++;
+        grouped[h] = 1;
+    }
+    if (!x->arity) return DB_OK;
+    memset(&sql, 0, sizeof(sql));
+    sql.db = e->db;
+    memset(&p, 0, sizeof(p));
+    db_sql_put(&sql, "SELECT DISTINCT ");
+    for (j = 0; j < x->arity; j++)
+        for (l = 1; l <= x->depths[j]; l++) {
+            if (j || l > 1) db_sql_put(&sql, ", ");
+            if (dim) {
+                db_sql_put(&sql, "(");
+                put_expr(&sql, x->hiers[j]->def->levels[l - 1].key);
+                db_sql_put(&sql, ")");
+            } else level_column(e, &sql, x->hiers[j], l);
+        }
+    if (dim) {
+        db_sql_put(&sql, " FROM ");
+        db_sql_put(&sql, dim->def->table ? dim->def->table : e->cube->fact);
+        status = DB_OK;
+    } else status = put_source(e, &sql, &p, coords, grouped, &filters);
+    if (status == DB_OK) status = run_sql(e, &sql, p.values, p.count, exists_row, x, "rows of Exists: ");
+    db_free(e->db, sql.data);
+    return status;
+}
+
+/* Exists(set1 [, set2 [, measure group]]): set1's tuples that are under
+ * some row together with some tuple of set2: a row of the facts with a
+ * measure group named (whatever its measures hold), else a row of each
+ * dimension the two sets share. */
+static db_status_t exists(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    const mdx_node_t *const *a;
+    mx_set_t *s, *which, *t;
+    exists_rows_t rows[MDX_MAX_HIERARCHIES];
+    size_t spaces, d, i, k, r;
+    int facts;
+    unsigned char *union_rows;
+    db_status_t status;
+    a = (const mdx_node_t *const *)n->args;
+    TRY(eval_set(e, a[0], c, &s));
+    which = NULL;
+    if (!absent(n, 1)) TRY(eval_set(e, a[1], c, &which));
+    facts = !absent(n, 2);
+    if (facts) {
+        const char *name;
+        size_t length;
+        TRY(eval_text(e, a[2], c, &name, &length));
+    }
+    t = new_set(e, s->arity, 0);
+    if (!t) return memory(e);
+    if (!s->count || (which && !which->count)) return set_value(out, t);
+    if (!which && !facts) return set_value(out, s);
+    spaces = 0;
+    if (facts) TRY(exists_read(e, s, which, NULL, &rows[spaces++]));
+    else
+        for (d = 1; d < e->dim_count; d++) {
+            int in_a, in_b;
+            in_a = in_b = 0;
+            for (k = 0; k < s->arity; k++)
+                if (TUPLE(s, 0)[k]->hier->dim == &e->dims[d]) in_a = 1;
+            for (k = 0; k < which->arity; k++)
+                if (TUPLE(which, 0)[k]->hier->dim == &e->dims[d]) in_b = 1;
+            if (in_a && in_b) {
+                TRY(exists_read(e, s, which, &e->dims[d], &rows[spaces]));
+                if (rows[spaces].arity) spaces++;
+            }
+        }
+    if (!spaces) return set_value(out, s);
+    union_rows = NULL;
+    if (spaces == 1) {
+        /* One space: the rows under some tuple of set2, then set1's under one of them. */
+        union_rows = (unsigned char *)mdx_alloc(&e->pass, rows[0].count + 1);
+        if (!union_rows) return memory(e);
+        for (r = 0; r < rows[0].count; r++) {
+            union_rows[r] = !which;
+            for (k = 0; which && k < which->count && !union_rows[r]; k++)
+                if (under_row(TUPLE(which, k), which->arity, &rows[0], r)) union_rows[r] = 1;
+        }
+    }
+    for (i = 0; i < s->count; i++) {
+        int found;
+        found = 0;
+        if (spaces == 1) {
+            for (r = 0; r < rows[0].count && !found; r++)
+                if (union_rows[r] && under_row(TUPLE(s, i), s->arity, &rows[0], r)) found = 1;
+        } else
+            for (k = 0; k < which->count && !found; k++) {
+                found = 1;
+                for (d = 0; d < spaces && found; d++) {
+                    found = 0;
+                    for (r = 0; r < rows[d].count && !found; r++)
+                        if (under_row(TUPLE(s, i), s->arity, &rows[d], r) &&
+                            under_row(TUPLE(which, k), which->arity, &rows[d], r))
+                            found = 1;
+                }
+            }
+        if (found) TRY(push(e, t, TUPLE(s, i), s->arity, n));
+        if (!(i & 63) && DB_INTERRUPTED(e->db)) return DB_CANCELLED;
+    }
+    return set_value(out, t);
+}
+
+/* LinkMember: the member of another hierarchy whose levels' keys are the
+ * member's. */
+static db_status_t link_member(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    mx_member_t *m, *path[MDX_MAX_LEVELS + 1], *at;
+    mx_hier_t *h;
+    mx_val_t v;
+    size_t d, k;
+    db_status_t status;
+    TRY(eval_member(e, n->args[0], c, &m));
+    TRY(eval(e, n->args[1], c, &v));
+    h = v.kind == V_DIM ? v.dim->hiers[0] : v.kind == V_HIER ? v.hier : NULL;
+    if (!h) return fail(e, n->args[1], "LinkMember needs a hierarchy");
+    clear(out);
+    if (!m || (m->kind != MK_REAL && m->kind != MK_ALL) || m->depth > h->level_count) {
+        set_member(out, NULL, h);
+        return DB_OK;
+    }
+    TRY(load_hierarchy(e, h));
+    for (at = m; at && at->depth; at = parent_of(at)) path[at->depth] = at;
+    at = &h->all;
+    for (d = 1; at && d <= m->depth; d++) {
+        mx_member_t *next;
+        next = NULL;
+        for (k = 0; k < at->child_count && !next; k++)
+            if (at->children[k]->key_length == path[d]->key_length &&
+                !memcmp(at->children[k]->key_text, path[d]->key_text, path[d]->key_length) &&
+                (at->children[k]->key.type == DB_NULL) == (path[d]->key.type == DB_NULL))
+                next = at->children[k];
+        at = next;
+    }
+    set_member(out, at, h);
+    return DB_OK;
+}
+
+/* Leaves: a hierarchy's (or a dimension's first) members without
+ * children, or a member's descendants that have none, in the
+ * hierarchy's order. */
+static db_status_t leaves(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    mx_val_t v;
+    mx_hier_t *h;
+    mx_member_t *under;
+    mx_set_t *s;
+    size_t i;
+    db_status_t status;
+    TRY(eval(e, n->args[0], c, &v));
+    if (v.kind == V_TUPLE && v.set->arity == 1) {
+        v.kind = V_MEMBER;
+        v.m = v.set->m[0];
+    }
+    under = v.kind == V_MEMBER ? v.m : NULL;
+    h = v.kind == V_MEMBER ? (v.m ? v.m->hier : NULL) : v.kind == V_DIM ? v.dim->hiers[0] :
+        v.kind == V_HIER ? v.hier : NULL;
+    if (!h || (under && under->kind != MK_REAL && under->kind != MK_ALL))
+        return fail(e, n->args[0], "Leaves needs a hierarchy, a dimension or a member");
+    TRY(load_hierarchy(e, h));
+    s = new_set(e, 1, 0);
+    if (!s) return memory(e);
+    for (i = 0; i < h->ordered_count; i++) {
+        mx_member_t *m;
+        m = h->ordered[i];
+        if (m->child_count || (under && m != under && !is_ancestor(under, m))) continue;
+        TRY(push(e, s, &m, 1, n));
+    }
+    return set_value(out, s);
+}
+
+/* Root: the All members of a dimension's hierarchies, or of the cube's. */
+static db_status_t root(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
+{
+    mx_member_t *t[MDX_MAX_HIERARCHIES];
+    mx_dim_t *dim;
+    mx_set_t *s;
+    size_t h, count;
+    db_status_t status;
+    dim = NULL;
+    if (!absent(n, 0)) {
+        mx_val_t v;
+        mx_hier_t *hh;
+        TRY(eval(e, n->args[0], c, &v));
+        hh = v.kind == V_DIM ? NULL : hierarchy_of(&v);
+        dim = v.kind == V_DIM ? v.dim : hh ? hh->dim : NULL;
+        if (!dim || !dim->index) return fail(e, n->args[0], "Root needs a dimension");
+    }
+    count = 0;
+    for (h = 1; h < e->hier_count; h++)
+        if (!dim || e->hiers[h].dim == dim) t[count++] = &e->hiers[h].all;
+    s = new_set(e, count, 1);
+    if (!s) return memory(e);
+    TRY(push(e, s, t, count, n));
+    clear(out);
+    out->kind = V_TUPLE;
+    out->set = s;
+    return DB_OK;
+}
+
 static db_status_t call(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, mx_val_t *out)
 {
     mx_val_t v, w;
@@ -5022,83 +5629,21 @@ static db_status_t call(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, 
         TRY(combine(e, t, NULL, MDX_F_UNION, 0, n, &t));
         return set_value(out, t);
     }
-    case MDX_F_DRILLDOWNLEVEL:
-    case MDX_F_DRILLDOWNMEMBER: {
-        size_t depth;
-        mx_set_t *which;
-        ds_rh_map_t chosen;
-        int recursive, made;
-        mx_member_t *tuple[MDX_MAX_HIERARCHIES];
+    case MDX_F_DRILLDOWNLEVEL: case MDX_F_DRILLDOWNMEMBER: case MDX_F_DRILLDOWNLEVELTOP:
+    case MDX_F_DRILLDOWNLEVELBOTTOM: case MDX_F_DRILLDOWNMEMBERTOP: case MDX_F_DRILLDOWNMEMBERBOTTOM:
+    case MDX_F_DRILLUPLEVEL: case MDX_F_DRILLUPMEMBER: case MDX_F_TOGGLEDRILLSTATE:
+        return drill_set(e, n, c, out);
+    case MDX_F_EXISTS:
+        return exists(e, n, c, out);
+    case MDX_F_UNORDER:
         TRY(eval_set(e, a[0], c, &s));
-        t = new_set(e, s->arity, 0);
-        if (!t) return memory(e);
-        if (!s->count) return set_value(out, t);
-        depth = 0;
-        which = NULL;
-        recursive = 0;
-        made = 0;
-        if (n->fn == MDX_F_DRILLDOWNLEVEL) {
-            if (!absent(n, 1)) {
-                mx_level_t *level;
-                TRY(eval_level(e, a[1], c, &level));
-                depth = level->depth;
-            } else
-                for (i = 0; i < s->count; i++)
-                    if (TUPLE(s, i)[0]->depth > depth && TUPLE(s, i)[0]->kind != MK_CALC) depth = TUPLE(s, i)[0]->depth;
-        } else {
-            TRY(eval_set(e, a[1], c, &which));
-            recursive = !absent(n, 2) && symbol(a[2], "recursive");
-            TRY(map_init(e, &chosen, sizeof(mx_member_t *), 1, pointer_hash, pointer_equal, NULL));
-            made = 1;
-            for (i = 0; i < which->count * which->arity; i++) {
-                bool inserted;
-                if (!ds_rh_map_emplace(&chosen, &which->m[i], &inserted)) {
-                    ds_rh_map_destroy(&chosen);
-                    return map_error(e);
-                }
-            }
-        }
-        status = DB_OK;
-        for (i = 0; status == DB_OK && i < s->count; i++) {
-            mx_member_t *first;
-            int drill;
-            first = TUPLE(s, i)[0];
-            status = push(e, t, TUPLE(s, i), s->arity, n);
-            if (status != DB_OK) break;
-            if (first->kind != MK_REAL && first->kind != MK_ALL) continue;
-            status = load_hierarchy(e, first->hier);
-            if (status != DB_OK) break;
-            drill = n->fn == MDX_F_DRILLDOWNLEVEL ? first->depth == depth : ds_rh_map_contains(&chosen, &first);
-            if (!drill || !first->child_count) continue;
-            if (i + 1 < s->count && parent_of(TUPLE(s, i + 1)[0]) == first) continue;
-            for (j = 0; status == DB_OK && j < first->child_count; j++) {
-                memcpy(tuple, TUPLE(s, i), s->arity * sizeof(*tuple));
-                tuple[0] = first->children[j];
-                status = push(e, t, tuple, s->arity, n);
-                if (status == DB_OK && recursive && ds_rh_map_contains(&chosen, &tuple[0])) {
-                    mx_set_t *more;
-                    size_t k, x;
-                    /* A drilled child that is chosen too: its own children. */
-                    more = new_set(e, s->arity, 0);
-                    if (!more) {
-                        status = memory(e);
-                        break;
-                    }
-                    for (x = 0; status == DB_OK && x < tuple[0]->child_count; x++) {
-                        mx_member_t *deeper[MDX_MAX_HIERARCHIES];
-                        memcpy(deeper, tuple, s->arity * sizeof(*deeper));
-                        deeper[0] = tuple[0]->children[x];
-                        status = push(e, more, deeper, s->arity, n);
-                    }
-                    for (k = 0; status == DB_OK && k < more->count; k++)
-                        status = push(e, t, TUPLE(more, k), s->arity, n);
-                }
-            }
-        }
-        if (made) ds_rh_map_destroy(&chosen);
-        if (status != DB_OK) return status;
-        return set_value(out, t);
-    }
+        return set_value(out, s);
+    case MDX_F_LINKMEMBER:
+        return link_member(e, n, c, out);
+    case MDX_F_LEAVES:
+        return leaves(e, n, c, out);
+    case MDX_F_ROOT:
+        return root(e, n, c, out);
     case MDX_F_ADDCALCULATEDMEMBERS:
     case MDX_F_STRIPCALCULATEDMEMBERS:
         TRY(eval_set(e, a[0], c, &s));
@@ -5162,6 +5707,31 @@ static db_status_t call(mx_engine_t *e, const mdx_node_t *n, const mx_ctx_t *c, 
     case MDX_F_SUM: case MDX_F_AVG: case MDX_F_MIN: case MDX_F_MAX: case MDX_F_MEDIAN:
     case MDX_F_VAR: case MDX_F_VARP: case MDX_F_STDEV: case MDX_F_STDEVP:
         return statistic(e, n, c, n->fn, out);
+    case MDX_F_CORRELATION: case MDX_F_COVARIANCE: case MDX_F_COVARIANCEN: case MDX_F_LINREGINTERCEPT:
+    case MDX_F_LINREGSLOPE: case MDX_F_LINREGR2: case MDX_F_LINREGVARIANCE: case MDX_F_LINREGPOINT:
+        return regression(e, n, c, n->fn, out);
+    case MDX_F_DISTINCTCOUNT:
+        return distinct_count(e, n, c, out);
+    case MDX_F_VALIDMEASURE:
+        return eval_value(e, a[0], c, out);
+    case MDX_F_USERNAME: {
+        const char *user;
+        user = db_current_user(e->db);
+        if (!user) user = "";
+        return set_text(e, out, user, strlen(user));
+    }
+    case MDX_F_ERROR: {
+        const char *text;
+        size_t length;
+        char message[256];
+        text = "Error";
+        length = 5;
+        if (!absent(n, 0)) TRY(eval_text(e, a[0], c, &text, &length));
+        if (length > sizeof(message) - 1) length = sizeof(message) - 1;
+        memcpy(message, text, length);
+        message[length] = '\0';
+        return db_fail_state(e->db, "P0001", DB_CONSTRAINT, n->at, message);
+    }
     case MDX_F_AGGREGATE:
         return aggregate(e, n, c, out);
     case MDX_F_RANK: {
