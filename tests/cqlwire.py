@@ -6,7 +6,8 @@ version a driver tries first, every CQL type sent and read back in its
 binary form (random values, seeded), marker names and dict binding,
 paging (from the result a connection keeps, and from another
 connection's paging state), named values, BATCH all or nothing,
-UNPREPARED, the error codes, Schema_change and Set_keyspace,
+UNPREPARED, the error codes, Schema_change and Set_keyspace, functions
+and aggregates (their schema changes and FunctionFailure),
 system.local, system.peers and system_schema against the tables made,
 a statement waiting for another connection's row lock, passwords
 (PasswordAuthenticator), and TLS when openssl is there. Compression:
@@ -455,6 +456,8 @@ def result(data, columns=None):
         rest = [r.string()]
         if target != "KEYSPACE":
             rest.append(r.string())
+        if target in ("FUNCTION", "AGGREGATE"):
+            rest.append(r.string_list())
         return ("schema", change, target) + tuple(rest)
     check(kind, 0x0002, "a Rows result")
     meta = metadata(r)
@@ -1437,6 +1440,68 @@ def operators_and_functions(port):
     c.close()
 
 
+def functions(port):
+    """User-defined functions and aggregates on the wire: their schema
+    changes (keyspace, name, argument types), a function's failure as
+    Cassandra's FunctionFailure (keyspace, function, argument types),
+    their columns' names and types, and their system_schema rows."""
+    c = Conn(port)
+    c.query("USE wire")
+    check(c.query("CREATE FUNCTION twice(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+                  "AS 'return x * 2;'"), ("schema", "CREATED", "FUNCTION", "wire", "twice", ["int"]), "CREATE FUNCTION")
+    check(c.query("CREATE OR REPLACE FUNCTION twice(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+                  "AS 'return x + x;'"), ("schema", "UPDATED", "FUNCTION", "wire", "twice", ["int"]), "replaced")
+    check(c.query("CREATE FUNCTION IF NOT EXISTS twice(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+                  "AS 'return 0;'"), ("void",), "IF NOT EXISTS of one that is")
+    check(c.query("CREATE FUNCTION acc(s tuple<int, bigint>, v int) CALLED ON NULL INPUT RETURNS tuple<int, bigint> "
+                  "LANGUAGE java AS 'if (v != null) { s.setInt(0, s.getInt(0) + 1); s.setLong(1, s.getLong(1) + v); } "
+                  "return s;'"),
+          ("schema", "CREATED", "FUNCTION", "wire", "acc", ["frozen<tuple<int, bigint>>", "int"]), "a tuple argument")
+    c.query("CREATE FUNCTION mean(s tuple<int, bigint>) CALLED ON NULL INPUT RETURNS double LANGUAGE java "
+            "AS 'return s.getInt(0) == 0 ? null : Double.valueOf((double) s.getLong(1) / s.getInt(0));'")
+    check(c.query("CREATE AGGREGATE average(int) SFUNC acc STYPE tuple<int, bigint> FINALFUNC mean "
+                  "INITCOND (0, 0)"), ("schema", "CREATED", "AGGREGATE", "wire", "average", ["int"]),
+          "CREATE AGGREGATE")
+    c.query("CREATE FUNCTION fails(x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+            "AS 'throw new IllegalStateException(\"no \" + x);'")
+    c.query("CREATE TABLE nums (k int PRIMARY KEY, v int)")
+    for k in range(1, 5):
+        c.query("INSERT INTO nums (k, v) VALUES (%d, %d)" % (k, k * 10))
+    res = c.query("SELECT twice(v), average(v), wire.twice(k) FROM nums WHERE k IN (1, 2, 3, 4)")
+    check([col[0] for col in res[1]["columns"]], ["wire.twice(v)", "wire.average(v)", "wire.twice(k)"],
+          "their columns' names")
+    check([col[3] for col in res[1]["columns"]], [(0x09,), (0x07,), (0x09,)], "their columns' types")
+    res = c.query("SELECT twice(v) FROM nums WHERE k = 2")
+    check(decoded(res), [(40,)], "a function's value")
+    res = c.query("SELECT average(v) FROM nums")
+    check(decoded(res), [(25.0,)], "an aggregate's value")
+    try:
+        c.query("SELECT fails(v) FROM nums WHERE k = 3")
+        raise AssertionError("a function that throws")
+    except Error as e:
+        check((e.code, e.message, e.rest.string(), e.rest.string(), e.rest.string_list()),
+              (0x1400, "execution of 'wire.fails[int]' failed: java.lang.IllegalStateException: no 30", "wire",
+               "fails", ["int"]), "FunctionFailure")
+    try:
+        c.query("CREATE FUNCTION bad(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return x +;'")
+        raise AssertionError("Java that does not compile")
+    except Error as e:
+        check((e.code, e.message.split("\n")[0]), (0x2200, "Java source compilation failed:"), "InvalidRequest")
+    res = c.query("SELECT function_name, argument_types, argument_names, return_type FROM system_schema.functions "
+                  "WHERE keyspace_name = 'wire'")
+    pair = "frozen<tuple<int, bigint>>"
+    check(sorted(decoded(res)), [("acc", [pair, "int"], ["s", "v"], pair), ("fails", ["int"], ["x"], "int"),
+                                 ("mean", [pair], ["s"], "double"), ("twice", ["int"], ["x"], "int")],
+          "system_schema.functions")
+    check(c.query("DROP AGGREGATE average"), ("schema", "DROPPED", "AGGREGATE", "wire", "average", ["int"]),
+          "DROP AGGREGATE")
+    check(c.query("DROP FUNCTION twice"), ("schema", "DROPPED", "FUNCTION", "wire", "twice", ["int"]),
+          "DROP FUNCTION")
+    check(c.query("DROP FUNCTION IF EXISTS twice"), ("void",), "DROP of none")
+    c.query("DROP TABLE nums")
+    c.close()
+
+
 def paging(port, rng):
     c = Conn(port)
     c.query("USE wire")
@@ -2089,6 +2154,43 @@ def driver(port, auth=None):
         check("CREATE CUSTOM INDEX emb_v_idx ON drv.emb (v) USING 'org.apache.cassandra.index.sai."
               "StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'dot_product'};" in
               table.export_as_string(), True, "the driver writes the vector index")
+        # Functions and aggregates: in the driver's metadata as its schema
+        # changes refresh it, and a failure as its FunctionFailure.
+        from cassandra import FunctionFailure
+        session.execute("CREATE FUNCTION plus(s bigint, v int) RETURNS NULL ON NULL INPUT RETURNS bigint "
+                        "LANGUAGE java AS 'return s + v;'")
+        session.execute("CREATE AGGREGATE total(int) SFUNC plus STYPE bigint INITCOND 0")
+        session.execute("CREATE FUNCTION fails(v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+                        "AS 'throw new ArithmeticException(\"no \" + v);'")
+        meta = cluster.metadata.keyspaces["drv"]
+        for _ in range(100):
+            if "total(int)" in meta.aggregates and "fails(int)" in meta.functions:
+                break
+            time.sleep(0.05)
+        check((sorted(meta.functions), sorted(meta.aggregates)), (["fails(int)", "plus(bigint,int)"], ["total(int)"]),
+              "the driver's functions and aggregates")
+        check(meta.functions["plus(bigint,int)"].as_cql_query(),
+              "CREATE FUNCTION drv.plus(s bigint, v int) RETURNS NULL ON NULL INPUT RETURNS bigint LANGUAGE java "
+              "AS $$return s + v;$$", "the driver writes the function")
+        check(meta.aggregates["total(int)"].as_cql_query(),
+              "CREATE AGGREGATE drv.total(int) SFUNC plus STYPE bigint INITCOND 0", "and the aggregate")
+        session.execute("CREATE TABLE IF NOT EXISTS amounts (k int, c int, v int, PRIMARY KEY (k, c))")
+        add = session.prepare("INSERT INTO amounts (k, c, v) VALUES (?, ?, ?)")
+        for c in range(6):
+            session.execute(add, (c % 2, c, c * 7))
+        totals = session.prepare("SELECT k, total(v) AS sum, plus(5, ?) FROM amounts WHERE k = ?")
+        check([tuple(r) for r in session.execute(totals, (3, 1))], [(1, 63, 8)], "a prepared aggregate and function")
+        try:
+            session.execute("SELECT fails(v) FROM amounts WHERE k = 0 AND c = 2")
+            check(True, False, "a FunctionFailure")
+        except FunctionFailure as e:
+            check((e.keyspace, e.function, e.arg_types), ("drv", "fails", ["int"]), "the driver's FunctionFailure")
+        session.execute("DROP AGGREGATE total")
+        for _ in range(100):
+            if "total(int)" not in meta.aggregates:
+                break
+            time.sleep(0.05)
+        check(sorted(cluster.metadata.keyspaces["drv"].aggregates), [], "a dropped aggregate leaves the metadata")
         # Errors arrive as the driver's exceptions.
         from cassandra import InvalidRequest
         try:
@@ -2179,6 +2281,7 @@ def main():
             elements(server.cql, rng)
             durations_and_vectors(server.cql, rng)
             operators_and_functions(server.cql)
+            functions(server.cql)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)

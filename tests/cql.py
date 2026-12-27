@@ -35,9 +35,13 @@ Checks, under SET language = cql:
   - indexes of a collection's elements (values, keys, entries, full)
     against a model: CONTAINS, CONTAINS KEY, m[k] = v and equality without
     ALLOW FILTERING, an element expiring, the targets and default names;
+  - user-defined functions: random Java programs against a Python model
+    of Java, Java's types and methods over CQL's, aggregates against
+    Python's folds in Cassandra's row order, system_schema, DESCRIBE,
+    overloads and the refusals;
   - SET language switching with cached statements, and a live directory
-    reopened: its tables' key layouts and CQL types, a view and an index
-    of elements kept.
+    reopened: its tables' key layouts and CQL types, a view, an index of
+    elements, functions and aggregates kept.
 
 Usage: cql.py DSADB_MODULE.so [SEED] [STEPS]
 """
@@ -964,6 +968,8 @@ def write_times_persist(module, directory):
           ("the elements' times reopened", got))
     db.execute("INSERT INTO p (k, v) VALUES (1, 'b') USING TIMESTAMP 76")
     check(db.execute("SELECT v FROM p WHERE k = 1") == [("a",)], "times resolve after reopening")
+    db.execute("CREATE FUNCTION shout(v text) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS $$ return v.toUpperCase() + \"/*!*/\"; $$")
     db.execute("SET language = sql")
     dump = db.dump()
     dump = dump if isinstance(dump, str) else "".join(dump)
@@ -984,6 +990,9 @@ def write_times_persist(module, directory):
     copy.execute("SET language = cql")
     copy.execute("USE ks")
     check(copy.execute("SELECT v, writetime(v) FROM p WHERE k = 1") == [("a", 77)], "read back from the dump")
+    check(copy.execute("SELECT shout(v) FROM p WHERE k = 1") == [("A/*!*/",)], "a function read back from the dump")
+    check(copy.execute("SELECT body FROM system_schema.functions WHERE keyspace_name = 'ks'") ==
+          [(' return v.toUpperCase() + "/*!*/"; ',)], "its body, as written")
     check(copy.execute("SELECT s, writetime(s), writetime(m) FROM pe WHERE k = 1") == [([1, 2], [10, 20], [10, 20])],
           "the elements' times read back from the dump")
 
@@ -2839,6 +2848,575 @@ def run_blobs_and_masks(db, rng, steps):
     db.execute("DROP TABLE mk")
 
 
+# ---- user-defined functions and aggregates (Java, cql_udf.c) ----------------
+
+class JavaOverflow(Exception):
+    """A value past Java's int: Java wraps it around, SQL stops; not checked."""
+
+
+class JavaBreak(Exception):
+    pass
+
+
+class JavaContinue(Exception):
+    pass
+
+
+class JavaReturn(Exception):
+    def __init__(self, value):
+        Exception.__init__(self)
+        self.value = value
+
+
+def int_kept(v):
+    if not -2 ** 31 <= v < 2 ** 31:
+        raise JavaOverflow()
+    return v
+
+
+class JavaProgram:
+    """A random Java function of (int a, int b, String s, List<Integer> xs)
+    returning an int: its source, and a Python model of what it computes."""
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.count = 0
+        self.scopes = [["a", "b"]]      # ints in scope that can be assigned
+        self.fixed = [[]]               # ints in scope that cannot (loop variables)
+        self.body = self.block(0, 5) + [("return", self.expr(2))]
+
+    def name(self):
+        self.count += 1
+        return "v%d" % self.count
+
+    def ints(self):
+        return [n for scope in self.scopes for n in scope] + [n for scope in self.fixed for n in scope]
+
+    def assignable(self):
+        return [n for scope in self.scopes for n in scope]
+
+    def expr(self, depth):
+        rng = self.rng
+        choice = rng.randrange(13 if depth > 0 else 4)
+        if choice == 0:
+            return ("lit", rng.randint(-20, 20))
+        if choice in (1, 2):
+            return ("var", rng.choice(self.ints()))
+        if choice == 3:
+            return rng.choice([("length",), ("size",), ("first",)])
+        if choice in (4, 5, 6):
+            return ("bin", rng.choice("+-+-*"), self.expr(depth - 1), self.expr(depth - 1))
+        if choice == 7:
+            return ("div", rng.choice("/%"), self.expr(depth - 1), rng.choice([-7, -3, -2, 2, 3, 4, 5]))
+        if choice == 8:
+            return ("ternary", self.cond(depth - 1), self.expr(depth - 1), self.expr(depth - 1))
+        if choice == 9:
+            return ("call", rng.choice(["max", "min"]), self.expr(depth - 1), self.expr(depth - 1))
+        if choice == 10:
+            return ("abs", self.expr(depth - 1))
+        if choice == 11:
+            return ("neg", self.expr(depth - 1))
+        return ("var", rng.choice(self.ints()))
+
+    def cond(self, depth):
+        rng = self.rng
+        choice = rng.randrange(8 if depth > 0 else 5)
+        if choice in (0, 1):
+            return ("cmp", rng.choice(["<", "<=", ">", ">=", "==", "!="]), self.expr(depth), self.expr(depth))
+        if choice == 2:
+            return ("empty",)
+        if choice == 3:
+            return ("starts", rng.choice(["a", "b", "ab"]))
+        if choice == 4:
+            return ("contains", rng.randint(-3, 3))
+        if choice == 5:
+            return ("and", self.cond(depth - 1), self.cond(depth - 1))
+        if choice == 6:
+            return ("or", self.cond(depth - 1), self.cond(depth - 1))
+        return ("not", self.cond(depth - 1))
+
+    def block(self, loops, room):
+        out = []
+        for _ in range(self.rng.randint(1, room)):
+            out.append(self.statement(loops, max(room - 2, 1)))
+        return out
+
+    def scoped(self, loops, room, fixed=None):
+        self.scopes.append([])
+        self.fixed.append([fixed] if fixed else [])
+        body = self.block(loops, room)
+        self.scopes.pop()
+        self.fixed.pop()
+        return body
+
+    def statement(self, loops, room):
+        rng = self.rng
+        choice = rng.randrange(12)
+        if choice in (0, 1):
+            name = self.name()
+            node = ("decl", name, self.expr(2))
+            self.scopes[-1].append(name)
+            return node
+        if choice in (2, 3):
+            op = rng.choice(["=", "+=", "-=", "*="])
+            value = ("lit", rng.choice([-2, 2, 3])) if op == "*=" else self.expr(2)
+            return ("assign", rng.choice(self.assignable()), op, value)
+        if choice == 4:
+            return ("step", rng.choice(self.assignable()), rng.choice(["++", "--"]))
+        if choice == 5:
+            otherwise = self.scoped(loops, room) if rng.random() < 0.5 else None
+            return ("if", self.cond(2), self.scoped(loops, room), otherwise)
+        if choice == 6 and loops < 2:
+            name = self.name()
+            return ("for", name, rng.randint(0, 4), self.scoped(loops + 1, room, name))
+        if choice == 7 and loops < 2:
+            name = self.name()
+            return ("each", name, self.scoped(loops + 1, room, name))
+        if choice == 8 and loops < 2:
+            counter = self.name()
+            self.fixed[-1].append(counter)
+            kind = rng.choice(["while", "do"])
+            return (kind, counter, rng.randint(0, 3), self.scoped(loops + 1, room))
+        if choice == 9 and loops:
+            return (rng.choice(["break", "continue"]), self.cond(1))
+        if choice == 10:
+            return ("return_if", self.cond(1), self.expr(1))
+        return ("assign", rng.choice(self.assignable()), "+=", self.expr(1))
+
+    # ---- the source ----
+
+    def expr_java(self, e):
+        kind = e[0]
+        if kind == "lit":
+            return "(%d)" % e[1] if e[1] < 0 else str(e[1])
+        if kind == "var":
+            return e[1]
+        if kind == "length":
+            return "s.length()"
+        if kind == "size":
+            return "xs.size()"
+        if kind == "first":
+            return "(xs.isEmpty() ? -1 : xs.get(0))"
+        if kind == "bin":
+            return "(%s %s %s)" % (self.expr_java(e[2]), e[1], self.expr_java(e[3]))
+        if kind == "div":
+            return "(%s %s %s)" % (self.expr_java(e[2]), e[1], self.expr_java(("lit", e[3])))
+        if kind == "ternary":
+            return "(%s ? %s : %s)" % (self.cond_java(e[1]), self.expr_java(e[2]), self.expr_java(e[3]))
+        if kind == "call":
+            return "Math.%s(%s, %s)" % (e[1], self.expr_java(e[2]), self.expr_java(e[3]))
+        if kind == "abs":
+            return "Math.abs(%s)" % self.expr_java(e[1])
+        return "-(%s)" % self.expr_java(e[1])
+
+    def cond_java(self, c):
+        kind = c[0]
+        if kind == "cmp":
+            return "%s %s %s" % (self.expr_java(c[2]), c[1], self.expr_java(c[3]))
+        if kind == "empty":
+            return "s.isEmpty()"
+        if kind == "starts":
+            return 's.startsWith("%s")' % c[1]
+        if kind == "contains":
+            return "xs.contains(%d)" % c[1]
+        if kind == "not":
+            return "!(%s)" % self.cond_java(c[1])
+        return "(%s %s %s)" % (self.cond_java(c[1]), "&&" if kind == "and" else "||", self.cond_java(c[2]))
+
+    def java(self, statements=None, indent="    "):
+        lines = []
+        for st in self.body if statements is None else statements:
+            kind = st[0]
+            if kind == "decl":
+                lines.append("%sint %s = %s;" % (indent, st[1], self.expr_java(st[2])))
+            elif kind == "assign":
+                lines.append("%s%s %s %s;" % (indent, st[1], st[2], self.expr_java(st[3])))
+            elif kind == "step":
+                lines.append("%s%s%s;" % (indent, st[1], st[2]))
+            elif kind == "if":
+                lines.append("%sif (%s) {" % (indent, self.cond_java(st[1])))
+                lines.extend(self.java(st[2], indent + "    "))
+                if st[3] is not None:
+                    lines.append("%s} else {" % indent)
+                    lines.extend(self.java(st[3], indent + "    "))
+                lines.append("%s}" % indent)
+            elif kind == "for":
+                lines.append("%sfor (int %s = 0; %s < %d; %s++) {" % (indent, st[1], st[1], st[2], st[1]))
+                lines.extend(self.java(st[3], indent + "    "))
+                lines.append("%s}" % indent)
+            elif kind == "each":
+                lines.append("%sfor (int %s : xs) {" % (indent, st[1]))
+                lines.extend(self.java(st[2], indent + "    "))
+                lines.append("%s}" % indent)
+            elif kind == "while":
+                lines.append("%sint %s = 0;" % (indent, st[1]))
+                lines.append("%swhile (%s < %d) {" % (indent, st[1], st[2]))
+                lines.append("%s    %s++;" % (indent, st[1]))
+                lines.extend(self.java(st[3], indent + "    "))
+                lines.append("%s}" % indent)
+            elif kind == "do":
+                lines.append("%sint %s = 0;" % (indent, st[1]))
+                lines.append("%sdo {" % indent)
+                lines.append("%s    %s++;" % (indent, st[1]))
+                lines.extend(self.java(st[3], indent + "    "))
+                lines.append("%s} while (%s < %d);" % (indent, st[1], st[2]))
+            elif kind in ("break", "continue"):
+                lines.append("%sif (%s) %s;" % (indent, self.cond_java(st[1]), kind))
+            elif kind == "return_if":
+                lines.append("%sif (%s) return %s;" % (indent, self.cond_java(st[1]), self.expr_java(st[2])))
+            else:
+                lines.append("%sreturn %s;" % (indent, self.expr_java(st[1])))
+        return lines
+
+    # ---- the model ----
+
+    def value(self, e, env):
+        kind = e[0]
+        if kind == "lit":
+            return e[1]
+        if kind == "var":
+            return env[e[1]]
+        if kind == "length":
+            return len(env["s"])
+        if kind == "size":
+            return len(env["xs"])
+        if kind == "first":
+            return env["xs"][0] if env["xs"] else -1
+        if kind == "bin":
+            x, y = self.value(e[2], env), self.value(e[3], env)
+            return int_kept(x + y if e[1] == "+" else x - y if e[1] == "-" else x * y)
+        if kind == "div":
+            x = self.value(e[2], env)
+            q = int_kept(java_div(x, e[3]))
+            return q if e[1] == "/" else int_kept(x - e[3] * q)
+        if kind == "ternary":
+            return self.value(e[2], env) if self.truth(e[1], env) else self.value(e[3], env)
+        if kind == "call":
+            x, y = self.value(e[2], env), self.value(e[3], env)
+            return max(x, y) if e[1] == "max" else min(x, y)
+        if kind == "abs":
+            return int_kept(abs(self.value(e[1], env)))
+        return int_kept(-self.value(e[1], env))
+
+    def truth(self, c, env):
+        kind = c[0]
+        if kind == "cmp":
+            x, y = self.value(c[2], env), self.value(c[3], env)
+            return {"<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y, "==": x == y, "!=": x != y}[c[1]]
+        if kind == "empty":
+            return env["s"] == ""
+        if kind == "starts":
+            return env["s"].startswith(c[1])
+        if kind == "contains":
+            return c[1] in env["xs"]
+        if kind == "not":
+            return not self.truth(c[1], env)
+        if kind == "and":
+            return self.truth(c[1], env) and self.truth(c[2], env)
+        return self.truth(c[1], env) or self.truth(c[2], env)
+
+    def run(self, statements, env):
+        for st in statements:
+            kind = st[0]
+            if kind == "decl":
+                env[st[1]] = self.value(st[2], env)
+            elif kind == "assign":
+                v = self.value(st[3], env)
+                old = env[st[1]]
+                env[st[1]] = int_kept(v if st[2] == "=" else old + v if st[2] == "+=" else
+                                      old - v if st[2] == "-=" else old * v)
+            elif kind == "step":
+                env[st[1]] = int_kept(env[st[1]] + (1 if st[2] == "++" else -1))
+            elif kind == "if":
+                if self.truth(st[1], env):
+                    self.run(st[2], env)
+                elif st[3] is not None:
+                    self.run(st[3], env)
+            elif kind in ("for", "each"):
+                for item in (range(st[2]) if kind == "for" else list(env["xs"])):
+                    env[st[1]] = item
+                    try:
+                        self.run(st[3] if kind == "for" else st[2], env)
+                    except JavaBreak:
+                        break
+                    except JavaContinue:
+                        continue
+            elif kind in ("while", "do"):
+                env[st[1]] = 0
+                first = True
+                while (first and kind == "do") or env[st[1]] < st[2]:
+                    first = False
+                    env[st[1]] += 1
+                    try:
+                        self.run(st[3], env)
+                    except JavaBreak:
+                        break
+                    except JavaContinue:
+                        continue
+            elif kind == "break":
+                if self.truth(st[1], env):
+                    raise JavaBreak()
+            elif kind == "continue":
+                if self.truth(st[1], env):
+                    raise JavaContinue()
+            elif kind == "return_if":
+                if self.truth(st[1], env):
+                    raise JavaReturn(self.value(st[2], env))
+            else:
+                raise JavaReturn(self.value(st[1], env))
+
+    def result(self, a, b, s, xs):
+        if a is None or b is None or s is None or not xs:
+            return None            # RETURNS NULL ON NULL INPUT; an empty list is null
+        try:
+            self.run(self.body, {"a": a, "b": b, "s": s, "xs": xs})
+        except JavaReturn as r:
+            return r.value
+        raise AssertionError("the program fell off its end")
+
+
+def run_udfs(db, rng, steps):
+    db.execute("CREATE KEYSPACE fn WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    db.execute("USE fn")
+    db.execute("CREATE TABLE inputs (id int PRIMARY KEY, a int, b int, s text, xs list<int>)")
+    rows = {}
+    for i in range(10):
+        row = (rng.randint(-30, 30) if i else None, rng.randint(-30, 30),
+               "".join(rng.choice("ab") for _ in range(rng.randint(0, 4))),
+               [rng.randint(-4, 4) for _ in range(rng.randint(0, 4))])
+        rows[i] = row
+        db.execute("INSERT INTO inputs (id, a, b, s, xs) VALUES (?, ?, ?, ?, ?)", (i,) + row)
+    tried = 0
+    for n in range(steps):
+        program = JavaProgram(rng)
+        try:
+            want = {i: program.result(*row) for i, row in rows.items()}
+        except (JavaOverflow, RecursionError):
+            continue
+        source = "\n".join(program.java())
+        db.execute("CREATE FUNCTION p%d(a int, b int, s text, xs list<int>) RETURNS NULL ON NULL INPUT RETURNS int "
+                   "LANGUAGE java AS $$\n%s\n$$" % (n, source))
+        got = dict(db.execute("SELECT id, p%d(a, b, s, xs) FROM inputs" % n))
+        check(got == want, ("a Java function", source, got, want))
+        db.execute("DROP FUNCTION p%d" % n)
+        tried += 1
+    check(tried > steps // 3, ("random functions tried", tried))
+    run_udf_types(db)
+    run_udas(db, rng)
+    run_udf_refusals(db)
+    db.execute("USE public")
+    db.execute("DROP KEYSPACE fn")
+    check(db.execute("SELECT * FROM system_schema.functions WHERE keyspace_name = 'fn'") == [],
+          "a keyspace's functions go with it")
+
+
+def run_udf_types(db):
+    """Java's types and methods over CQL's: strings, longs, doubles,
+    decimals, collections, tuples, user types, and Cassandra's examples."""
+    db.execute("CREATE TYPE point (x int, y int)")
+    db.execute("CREATE TABLE typed (id int PRIMARY KEY, t text, l bigint, d double, m map<text, int>, "
+               "st set<text>, tu frozen<tuple<int, text>>, pt frozen<point>, dc decimal)")
+    db.execute("INSERT INTO typed (id, t, l, d, m, st, tu, pt, dc) VALUES (1, 'Hello', 9000000000, 2.5, "
+               "{'a': 1, 'b': 2}, {'x', 'y'}, (3, 'z'), {x: 4, y: -5}, 1.25)")
+    db.execute("INSERT INTO typed (id) VALUES (2)")
+    cases = [
+        ("text", "t text", "t", "return t.toUpperCase() + \"!\" + t.length();", ["HELLO!5", None]),
+        ("text", "t text", "t", "return t == null ? \"none\" : t.substring(1, 3) + t.indexOf('l');",
+         ["el2", "none"], "CALLED"),
+        ("bigint", "l bigint", "l", "return l * 2 + 1;", [18000000001, None]),
+        ("double", "d double", "d", "return Math.sqrt(d * 10) + Math.floor(d);", [5.0 + 2.0, None]),
+        ("int", "m map<text, int>", "m", "int total = 0; for (String k : m.keySet()) total += m.get(k); return total;",
+         [3, None]),
+        ("int", "m map<text, int>", "m", "return m.containsKey(\"b\") ? m.get(\"b\") : -1;", [2, None]),
+        ("text", "m map<text, int>", "m",
+         "String out = \"\"; for (Map.Entry<String, Integer> e : m.entrySet()) out += e.getKey() + e.getValue(); "
+         "return out;", ["a1b2", None]),
+        ("list<int>", "m map<text, int>", "m",
+         "List<Integer> out = new ArrayList<>(); for (int v : m.values()) out.add(v * 10); return out;",
+         [[10, 20], None]),
+        ("int", "st set<text>", "st", "return st.size() + (st.contains(\"x\") ? 100 : 0);", [102, None]),
+        ("text", "tu tuple<int, text>", "tu", "return tu.getString(1) + tu.getInt(0);", ["z3", None]),
+        ("int", "pt point", "pt", "return pt.getInt(\"x\") * pt.getInt(\"y\");", [-20, None]),
+        ("decimal", "dc decimal", "dc", "return dc.multiply(new java.math.BigDecimal(\"4\"));",
+         [decimal.Decimal("5.00"), None]),
+        ("int", "t text", "t", "int n = 0; for (int i = 0; i < t.length(); i++) if (t.charAt(i) == 'l') n++; "
+         "return n;", [2, None]),
+        ("boolean", "l bigint", "l", "return l > Integer.MAX_VALUE;", [True, None]),
+        ("int", "l bigint", "l", "return (int) (l % 1000);", [0, None]),
+    ]
+    for i, case in enumerate(cases):
+        returns, arg, column, body, want = case[:5]
+        called = (case[5] if len(case) > 5 else "RETURNS NULL") + " ON NULL INPUT"
+        db.execute("CREATE FUNCTION t%d(%s) %s RETURNS %s LANGUAGE java AS $$ %s $$" % (i, arg, called, returns, body))
+        got = [r[0] for r in db.execute("SELECT t%d(%s) FROM typed WHERE id IN (1, 2)" % (i, column))]
+        check(got == want, ("a UDF of Java's types", body, got, want))
+    # Cassandra's documentation: a function, then an aggregate of a tuple.
+    db.execute("CREATE OR REPLACE FUNCTION fLog (input double) CALLED ON NULL INPUT RETURNS double LANGUAGE java "
+               "AS 'return Double.valueOf(Math.log(input.doubleValue()));'")
+    check(db.execute("SELECT fLog(d) FROM typed WHERE id = 1") == [(math.log(2.5),)], "fLog")
+    db.execute("CREATE FUNCTION udfctx(i int) RETURNS NULL ON NULL INPUT RETURNS tuple<int, text> LANGUAGE java "
+               "AS $$ TupleValue t = udfContext.newReturnTupleValue(); t.setInt(0, i); t.setString(1, \"n\" + i); "
+               "return t; $$")
+    check(db.execute("SELECT udfctx(id), tu FROM typed WHERE id = 1") == [('[1, "n1"]', '[3, "z"]')],
+          "udfContext's tuple, as a tuple column reads")
+
+
+def fold_order(rows):
+    """The rows in Cassandra's order: by the partition's token, then by the
+    clustering column, DESC."""
+    return sorted(rows, key=lambda r: (token(["int"], [r[0]]), -r[1]))
+
+
+def run_udas(db, rng):
+    db.execute("CREATE TABLE facts (p int, c int, v int, w text, PRIMARY KEY (p, c)) WITH CLUSTERING ORDER BY (c DESC)")
+    rows = []
+    for p in range(5):
+        for c in rng.sample(range(20), rng.randint(1, 6)):
+            v = rng.randint(-50, 50) if rng.random() < 0.85 else None
+            w = "".join(rng.choice("xyz") for _ in range(rng.randint(1, 3))) if rng.random() < 0.85 else None
+            rows.append((p, c, v, w))
+            db.execute("INSERT INTO facts (p, c, v, w) VALUES (?, ?, ?, ?)", (p, c, v, w))
+    db.execute("CREATE FUNCTION sq(state bigint, x int) RETURNS NULL ON NULL INPUT RETURNS bigint LANGUAGE java "
+               "AS 'return state + (long) x * x;'")
+    db.execute("CREATE AGGREGATE squares(int) SFUNC sq STYPE bigint INITCOND 0")
+    db.execute("CREATE FUNCTION pos(state int, x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS 'if (x != null && x > 0) return state + 1; return state;'")
+    db.execute("CREATE AGGREGATE positives(int) SFUNC pos STYPE int INITCOND 0")
+    db.execute("CREATE FUNCTION mx(state int, x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS 'if (x == null) return state; if (state == null || x > state) return x; return state;'")
+    db.execute("CREATE FUNCTION shown(state int) CALLED ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return state == null ? \"none\" : \"max=\" + state;'")
+    db.execute("CREATE AGGREGATE biggest(int) SFUNC mx STYPE int FINALFUNC shown")
+    db.execute("CREATE FUNCTION avg_state(state tuple<int, bigint>, val int) CALLED ON NULL INPUT "
+               "RETURNS tuple<int, bigint> LANGUAGE java AS 'if (val != null) { state.setInt(0, state.getInt(0) + 1); "
+               "state.setLong(1, state.getLong(1) + val.intValue()); } return state;'")
+    db.execute("CREATE FUNCTION avg_final(state tuple<int, bigint>) CALLED ON NULL INPUT RETURNS double LANGUAGE java "
+               "AS 'double r = 0; if (state.getInt(0) == 0) return null; r = state.getLong(1); "
+               "r /= state.getInt(0); return Double.valueOf(r);'")
+    db.execute("CREATE AGGREGATE average(int) SFUNC avg_state STYPE tuple<int, bigint> FINALFUNC avg_final "
+               "INITCOND (0, 0)")
+    db.execute("CREATE FUNCTION cat(state text, x text) CALLED ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return x == null ? state : state + x + \";\";'")
+    db.execute("CREATE AGGREGATE joined(text) SFUNC cat STYPE text INITCOND ''")
+    db.execute("CREATE FUNCTION wsum(state bigint, x int, y int) RETURNS NULL ON NULL INPUT RETURNS bigint "
+               "LANGUAGE java AS 'return state + (long) x * y;'")
+    db.execute("CREATE AGGREGATE weighted(int, int) SFUNC wsum STYPE bigint INITCOND 0")
+
+    def model(part):
+        vs = [r[2] for r in part if r[2] is not None]
+        biggest = "max=%d" % max(vs) if vs else "none"
+        return (sum(v * v for v in vs), sum(1 for v in vs if v > 0), biggest,
+                sum(vs) / len(vs) if vs else None, "".join(r[3] + ";" for r in fold_order(part) if r[3] is not None),
+                sum(r[2] * r[1] for r in part if r[2] is not None))
+
+    query = "SELECT squares(v), positives(v), biggest(v), average(v), joined(w), weighted(v, c) FROM facts"
+    got = db.execute(query)
+    check(len(got) == 1 and tuple(got[0]) == model(rows), ("aggregates over the table", got, model(rows)))
+    got = db.execute(query.replace("SELECT ", "SELECT p, ") + " GROUP BY p")
+    want = [(p,) + model([r for r in rows if r[0] == p]) for p in sorted(set(r[0] for r in rows),
+                                                                          key=lambda p: token(["int"], [p]))]
+    check([tuple(r) for r in got] == want, ("aggregates by partition", got, want))
+    for p in range(5):
+        got = db.execute(query + " WHERE p = ?", (p,))
+        check(tuple(got[0]) == model([r for r in rows if r[0] == p]), ("aggregates of a partition", p, got))
+    got = db.execute("SELECT fn.squares(v) AS s, count(*) FROM facts WHERE p = 0")
+    check(got == [(model([r for r in rows if r[0] == 0])[0], sum(1 for r in rows if r[0] == 0))],
+          ("a qualified aggregate beside a native one", got))
+    # An aggregate of no rows: its initial state, through its final function.
+    check(tuple(db.execute(query + " WHERE p = 99")[0]) == (0, 0, "none", None, "", 0), "aggregates of no rows")
+    # Their rows, and DESCRIBE.
+    got = db.execute("SELECT aggregate_name, argument_types, final_func, initcond, return_type, state_func, state_type "
+                     "FROM system_schema.aggregates WHERE keyspace_name = 'fn'")
+    check(sorted(got) == sorted([
+        ("average", ["int"], "avg_final", "(0, 0)", "double", "avg_state", "frozen<tuple<int, bigint>>"),
+        ("biggest", ["int"], "shown", None, "text", "mx", "int"),
+        ("joined", ["text"], None, "''", "text", "cat", "text"),
+        ("positives", ["int"], None, "0", "int", "pos", "int"),
+        ("squares", ["int"], None, "0", "bigint", "sq", "bigint"),
+        ("weighted", ["int", "int"], None, "0", "bigint", "wsum", "bigint")]), ("system_schema.aggregates", got))
+    got = db.execute("SELECT argument_names, argument_types, called_on_null_input, language, return_type, body "
+                     "FROM system_schema.functions WHERE keyspace_name = 'fn' AND function_name = 'wsum'")
+    check(got == [(["state", "x", "y"], ["bigint", "int", "int"], False, "java", "bigint",
+                   "return state + (long) x * y;")], ("system_schema.functions", got))
+    got = db.execute("DESCRIBE AGGREGATE fn.average")
+    check(got[0][3] == "CREATE AGGREGATE fn.average(int)\n    SFUNC avg_state\n    STYPE frozen<tuple<int, bigint>>\n"
+          "    FINALFUNC avg_final\n    INITCOND (0, 0);", ("DESCRIBE AGGREGATE", got))
+    got = db.execute("DESCRIBE FUNCTION fn.sq")
+    check(got[0][3] == "CREATE FUNCTION fn.sq(state bigint, x int)\n    RETURNS NULL ON NULL INPUT\n"
+          "    RETURNS bigint\n    LANGUAGE java\n    AS $$return state + (long) x * x;$$;", ("DESCRIBE FUNCTION", got))
+    got = [r[2] for r in db.execute("DESCRIBE AGGREGATES")]
+    check(got == ["average(int)", "biggest(int)", "joined(text)", "positives(int)", "squares(int)",
+                  "weighted(int, int)"], ("DESCRIBE AGGREGATES", got))
+    kinds = [r[1] for r in db.execute("DESCRIBE KEYSPACE fn")]
+    check(kinds.index("function") < kinds.index("aggregate") < kinds.index("table"), ("the keyspace's order", kinds))
+    # Dropping: an aggregate's functions stay while it does.
+    raises(lambda: db.execute("DROP FUNCTION sq"), "is still referenced by aggregate 'fn.squares'")
+    db.execute("DROP AGGREGATE squares")
+    db.execute("DROP FUNCTION sq")
+    raises(lambda: db.execute("SELECT squares(v) FROM facts"), "unknown function")
+    raises(lambda: db.execute("DROP AGGREGATE squares"), "doesn't exist")
+    db.execute("DROP AGGREGATE IF EXISTS squares")
+    raises(lambda: db.execute("CREATE AGGREGATE bad(int) SFUNC nope STYPE int"), "State function fn.nope(int, int) "
+           "doesn't exist")
+    raises(lambda: db.execute("CREATE AGGREGATE bad(int) SFUNC pos STYPE int FINALFUNC nope"),
+           "Final function fn.nope(int) doesn't exist")
+    raises(lambda: db.execute("CREATE AGGREGATE bad(int) SFUNC pos STYPE bigint"), "doesn't exist")
+    db.execute("DROP TABLE facts")
+
+
+def run_udf_refusals(db):
+    db.execute("CREATE TABLE r (id int PRIMARY KEY, v int, t text)")
+    db.execute("INSERT INTO r (id, v, t) VALUES (1, 5, 'five')")
+    db.execute("CREATE FUNCTION ov(x int) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return \"int \" + x;'")
+    db.execute("CREATE FUNCTION ov(x text) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return \"text \" + x;'")
+    check(db.execute("SELECT ov(v), ov(t), ov(7), ov('s') FROM r") == [("int 5", "text five", "int 7", "text s")],
+          "overloads chosen by their arguments' types")
+    raises(lambda: db.execute("DROP FUNCTION ov"), "matches multiple function definitions")
+    raises(lambda: db.execute("CREATE FUNCTION ov(x int) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+                              "AS 'return \"\";'"), "Function 'fn.ov' already exists")
+    db.execute("CREATE FUNCTION IF NOT EXISTS ov(x int) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return \"\";'")
+    db.execute("CREATE OR REPLACE FUNCTION ov(x int) RETURNS NULL ON NULL INPUT RETURNS text LANGUAGE java "
+               "AS 'return \"new \" + x;'")
+    check(db.execute("SELECT ov(v) FROM r") == [("new 5",)], "a function replaced")
+    raises(lambda: db.execute("CREATE OR REPLACE FUNCTION ov(x int) RETURNS NULL ON NULL INPUT RETURNS int "
+                              "LANGUAGE java AS 'return 1;'"), "is not compatible with the return type")
+    raises(lambda: db.execute("CREATE OR REPLACE FUNCTION ov(x int) CALLED ON NULL INPUT RETURNS text "
+                              "LANGUAGE java AS 'return \"\";'"), "must have CALLED ON NULL INPUT directive")
+    db.execute("DROP FUNCTION ov(text)")
+    db.execute("DROP FUNCTION ov")
+    raises(lambda: db.execute("CREATE OR REPLACE FUNCTION IF NOT EXISTS f(x int) RETURNS NULL ON NULL INPUT "
+                              "RETURNS int LANGUAGE java AS 'return x;'"), "Cannot use both")
+    raises(lambda: db.execute("CREATE FUNCTION f(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE javascript "
+                              "AS 'x'"), "Currently only Java UDFs are available")
+    raises(lambda: db.execute("CREATE FUNCTION f(x int, x int) RETURNS NULL ON NULL INPUT RETURNS int "
+                              "LANGUAGE java AS 'return x;'"), "Duplicate argument names")
+    for body, error in (("retur x;", "Java source compilation failed"),
+                        ("if (x > 1) return 1;", "This method must return a result of type Integer"),
+                        ("return 1;\nx = 2;", "Line 2: Unreachable code"),
+                        ("while (true) { x++; }\nreturn x;", "Unreachable code"),
+                        ("return y;", "Java source compilation failed"),
+                        ("return x +;", "Java source compilation failed")):
+        raises(lambda: db.execute("CREATE FUNCTION f(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+                                  "AS $$%s$$" % body), error)
+    db.execute("CREATE FUNCTION loops(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS 'while (true) { if (x > 100) break; x *= 2; } for (;;) { x--; if (x % 7 == 0) return x; }'")
+    check(db.execute("SELECT loops(v) FROM r") == [(154,)], "loops that end by a break or a return")
+    db.execute("CREATE FUNCTION fails(x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS 'if (x == null) throw new IllegalArgumentException(\"no value\"); return x;'")
+    check(db.execute("SELECT fails(v) FROM r") == [(5,)], "a function that may throw")
+    db.execute("INSERT INTO r (id) VALUES (2)")
+    raises(lambda: db.execute("SELECT fails(v) FROM r WHERE id = 2"),
+           "execution of 'fn.fails[int]' failed: java.lang.IllegalArgumentException: no value")
+    raises(lambda: db.execute("SELECT nothing(v) FROM r"), "unknown function")
+    raises(lambda: db.execute("SELECT other.fails(v) FROM r"), "unknown function other.fails")
+    raises(lambda: db.execute("DROP FUNCTION fails(text)"), "doesn't exist")
+    db.execute("DROP FUNCTION IF EXISTS fails(text)")
+    db.execute("DROP TABLE r")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -2870,12 +3448,25 @@ def run_schema(db, path, module):
     db.execute("CREATE MATERIALIZED VIEW log_by_seq AS SELECT * FROM log WHERE seq IS NOT NULL AND who IS NOT NULL "
                "PRIMARY KEY (seq, who)")
     db.execute("CREATE INDEX ON log (tags)")
+    # A function and an aggregate: SQL functions that keep their Java.
+    db.execute("CREATE FUNCTION tagged(state int, tags set<int>) CALLED ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS $$ return tags == null ? state : state + tags.size(); $$")
+    db.execute("CREATE FUNCTION plus(state int, v int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java "
+               "AS 'return state + v;'")
+    db.execute("CREATE AGGREGATE total(int) SFUNC plus STYPE int INITCOND 0")
     db.close()
     # Reopened: the key layout and the CQL types are the database's.
     db = module.connect(live=path)
     db.execute("SET language = cql")
     db.execute("USE app")
     check(db.execute("SELECT * FROM log WHERE who = 'ada'") == want, "reopened")
+    check(db.execute("SELECT tagged(10, tags) FROM log WHERE who = 'ada' AND seq = 2") == [(11,)],
+          "a function, reopened")
+    check(db.execute("SELECT function_name, argument_names FROM system_schema.functions WHERE keyspace_name = 'app'")
+          == [("plus", ["state", "v"]), ("tagged", ["state", "tags"])], "the functions' rows, reopened")
+    check(db.execute("SELECT total(seq) FROM log WHERE who = 'ada'") == [(6,)], "an aggregate, reopened")
+    check(db.execute("DESCRIBE AGGREGATE total")[0][3] ==
+          "CREATE AGGREGATE app.total(int)\n    SFUNC plus\n    STYPE int\n    INITCOND 0;", "its statement, reopened")
     check(db.execute("SELECT seq FROM log WHERE who = 'ada' ORDER BY seq ASC LIMIT 1") == [(0,)], "reopened ORDER BY")
     db.execute("UPDATE log SET what = what + ['more'] WHERE who = 'ada' AND seq = 0")
     check(db.execute("SELECT what FROM log WHERE who = 'ada' AND seq = 0") == [(["e0", "more"],)], "reopened update")
@@ -2942,6 +3533,7 @@ def main():
     run_vectors(db, rng, max(steps // 2, 150))
     run_functions(db, rng, max(steps // 4, 60))
     run_blobs_and_masks(db, rng, max(steps // 4, 60))
+    run_udfs(db, rng, max(steps // 4, 60))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")

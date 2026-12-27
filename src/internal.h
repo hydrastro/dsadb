@@ -3960,6 +3960,32 @@ db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, const char *o
 /* A column's CQL type (cql.c), as Cassandra prints it, into
  * out[DB_CQL_TYPE_SIZE]: a user type's by its name in the keyspace. */
 #define DB_CQL_TYPE_SIZE 192
+
+/* CQL's user-defined functions (cql_udf.c). A CQL type's SQL type (into
+ * sql) and a tuple's or user type's full spelling (into full, room for
+ * twice DB_CQL_TYPE_SIZE): the kind Java sees, as cql_udf.c's types, 0
+ * for none. */
+typedef int (*db_cql_describe_t)(void *user, const char *cql, char *sql, char *full);
+db_status_t db_cql_udf_translate(db_t *db, const char *display, const char *body, size_t n, size_t count,
+                                 char *const *names, char *const *types, const char *returns,
+                                 db_cql_describe_t describe, void *user, char **out, char *message, size_t room);
+/* A function or aggregate CQL made: the SQL function that runs it (its
+ * catalog key) and its definition. */
+#define DB_CQL_UDF_ARGS 16
+typedef struct db_cql_udf {
+    char key[2 * DB_CQL_TYPE_SIZE];
+    char keyspace[64], name[64];
+    int aggregate, called;
+    size_t count;
+    char names[DB_CQL_UDF_ARGS][64];
+    char types[DB_CQL_UDF_ARGS][DB_CQL_TYPE_SIZE];
+    char returns[DB_CQL_TYPE_SIZE], language[16];
+    char state_func[64], state_type[DB_CQL_TYPE_SIZE], final_func[64];
+    char *body, *initcond;
+} db_cql_udf_t;
+db_status_t db_cql_udfs(db_t *db, db_cql_udf_t **out, size_t *count);
+void db_cql_udfs_free(db_t *db, db_cql_udf_t *list, size_t n);
+void db_cql_json_string(db_sql_text_t *b, const char *s, size_t n);
 void db_cql_column_type(db_t *db, const char *keyspace, const db_column_t *column, char *out);
 /* A name as CQL writes it (cql_system.c): bare, or quoted. */
 void db_cql_put_name(db_sql_text_t *b, const char *name);
@@ -3973,7 +3999,8 @@ int db_cql_index_target(const db_table_t *t, const db_index_t *ix, char *column,
 enum {
     DB_CQL_DESCRIBE_KEYSPACES, DB_CQL_DESCRIBE_TABLES, DB_CQL_DESCRIBE_NOTHING, DB_CQL_DESCRIBE_CLUSTER,
     DB_CQL_DESCRIBE_SCHEMA, DB_CQL_DESCRIBE_KEYSPACE, DB_CQL_DESCRIBE_TABLE, DB_CQL_DESCRIBE_INDEX,
-    DB_CQL_DESCRIBE_TYPES, DB_CQL_DESCRIBE_TYPE, DB_CQL_DESCRIBE_VIEW
+    DB_CQL_DESCRIBE_TYPES, DB_CQL_DESCRIBE_TYPE, DB_CQL_DESCRIBE_VIEW, DB_CQL_DESCRIBE_FUNCTIONS,
+    DB_CQL_DESCRIBE_FUNCTION, DB_CQL_DESCRIBE_AGGREGATES, DB_CQL_DESCRIBE_AGGREGATE
 };
 db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
                             const db_cql_system_t **shape, int *empty);

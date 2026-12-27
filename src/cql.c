@@ -121,6 +121,10 @@ typedef struct cql {
     char last_type[CQL_TYPE];            /* The CQL type of the term just compiled, "" unknown. */
     const char *last_full;         /* Its full form (col_t.full), NULL when it is last_type. */
     char last_alias[160];          /* The name Cassandra gives it as a selector, "" for the usual. */
+    int last_aggregate;            /* A user-defined aggregate's call: the selector aggregates. */
+    char *routine;                 /* A function's or aggregate's change: DB_CQL_TABLE's lines (routine_changed) */
+    size_t udf_names[16];          /* The tokens of the keyspace's functions called by bare name (selector_name) */
+    size_t udf_named;
     db_sql_text_t columns;         /* A SELECT's result columns' CQL types, a line each. */
     /* Bind markers' names, by the number in each one's tag (put_marker):
      * the column it binds, as Cassandra names it. */
@@ -1803,6 +1807,7 @@ static void native_name(char *name)
 static void selector_name(cql_t *c, size_t from, size_t to, char *out);
 static int number_size(const char *t, int *floating);
 static int string_type(const char *t);
+static int udf_call(cql_t *c);
 
 /* One argument of a function: its SQL (kept), its CQL type into type, and
  * the name Cassandra gives it into text (room for 160). */
@@ -2371,8 +2376,9 @@ static void function_term(cql_t *c, const col_t *target)
         return;
     } else {
         char message[128];
-        sprintf(message, "unknown function %.60s", name);
         c->at--;
+        if (udf_call(c)) return;
+        sprintf(message, "unknown function %.60s", name);
         invalid(c, message);
     }
     (void)target;
@@ -2443,6 +2449,15 @@ static void collection_term(cql_t *c, const col_t *target)
     }
     if (empty) {
         c->at++;
+        if (target && (target->kind == 'l' || target->kind == 's') && !strncmp(target->type, "frozen<", 7) &&
+            target->sql[0]) {
+            /* A frozen collection's empty value is a value. */
+            put(c, target->kind == 's' ? "CAST(MULTISET[] AS " : "CAST(ARRAY[] AS ");
+            put(c, target->sql);
+            put(c, ")");
+            set_col_type(c, target);
+            return;
+        }
         put(c, "NULL");
         return;
     }
@@ -3074,7 +3089,8 @@ static void term_primary(cql_t *c, const col_t *target)
         }
     }
     if (target && (target->kind == 't' || target->kind == 'u') && t->kind != K_MARK && t->kind != K_NAMED &&
-        !word(c, "null") && !(t->kind == K_NAME && is_punct_at(c, c->at + 1, "("))) {
+        !word(c, "null") && !(t->kind == K_NAME && is_punct_at(c, c->at + 1, "(")) &&
+        !(c->selecting && (t->kind == K_NAME || t->kind == K_QNAME))) {
         /* A tuple's or a user type's literal. */
         if (target->kind == 't' && punct(c, "(")) tuple_term(c, target);
         else if (target->kind == 'u' && punct(c, "{")) udt_term(c, target);
@@ -3159,8 +3175,14 @@ static void term_primary(cql_t *c, const col_t *target)
     case K_MARK:
     case K_NAMED: {
         char named[64];
+        int emptied;
         if (t->kind == K_NAMED) marker_name(c, t, named);
         c->at++;
+        /* A list's or set's empty value is null, as Cassandra keeps it
+         * (a frozen one's stays empty). */
+        emptied = target && (target->kind == 'l' || target->kind == 's') && strncmp(target->type, "frozen<", 7) &&
+                  target->sql[0];
+        if (emptied) put(c, "cql_empty_null(");
         if (target && target->full) {
             /* A tuple, a user type, or a collection of them: its one form. */
             put(c, "cql_canonical(CAST(");
@@ -3211,6 +3233,7 @@ static void term_primary(cql_t *c, const col_t *target)
             else if (target->kind == 'm') put(c, target->numeric_keys ? ", TRUE)" : ", FALSE)");
             set_type(c, target->type);
         } else put_marker(c, NULL, t->kind == K_NAMED ? named : NULL);
+        if (emptied) put(c, ")");
         return;
     }
     case K_DURATION: {
@@ -3284,6 +3307,22 @@ static void term_primary(cql_t *c, const col_t *target)
         }
         if (is_punct_at(c, c->at + 1, "(")) {
             function_term(c, target);
+            return;
+        }
+        if (is_punct_at(c, c->at + 1, ".") && c->tok[c->at + 2].kind == K_NAME && is_punct_at(c, c->at + 3, "(")) {
+            /* ks.name(...): a keyspace's function, or system's. */
+            if (is_word_at(c, c->at, "system")) {
+                c->at += 2;
+                function_term(c, target);
+                return;
+            }
+            if (udf_call(c)) return;
+            {
+                char message[160];
+                sprintf(message, "unknown function %.*s.%.*s", (int)(t->len < 60 ? t->len : 60), c->src + t->at,
+                        (int)(c->tok[c->at + 2].len < 60 ? c->tok[c->at + 2].len : 60), c->src + c->tok[c->at + 2].at);
+                invalid(c, message);
+            }
             return;
         }
         if (c->selecting) {
@@ -6794,7 +6833,8 @@ static void describe_statement(cql_t *c)
     if (take(c, "keyspaces")) kind = DB_CQL_DESCRIBE_KEYSPACES;
     else if (take(c, "tables") || take(c, "columnfamilies")) kind = DB_CQL_DESCRIBE_TABLES;
     else if (take(c, "types")) kind = DB_CQL_DESCRIBE_TYPES;
-    else if (take(c, "functions") || take(c, "aggregates")) kind = DB_CQL_DESCRIBE_NOTHING;
+    else if (take(c, "functions")) kind = DB_CQL_DESCRIBE_FUNCTIONS;
+    else if (take(c, "aggregates")) kind = DB_CQL_DESCRIBE_AGGREGATES;
     else if (take(c, "cluster")) kind = DB_CQL_DESCRIBE_CLUSTER;
     else if (take(c, "schema")) kind = DB_CQL_DESCRIBE_SCHEMA;
     else if (take(c, "keyspace")) {
@@ -6815,8 +6855,10 @@ static void describe_statement(cql_t *c)
         kind = DB_CQL_DESCRIBE_VIEW;
         if (c->status != DB_OK || !qualified_name(c, keyspace, name)) return;
     } else if (word(c, "function") || word(c, "aggregate")) {
-        unsupported(c, "functions and aggregates are not supported");
-        return;
+        kind = word(c, "function") ? DB_CQL_DESCRIBE_FUNCTION : DB_CQL_DESCRIBE_AGGREGATE;
+        c->at++;
+        if (!qualified_name(c, keyspace, name)) return;
+        if (!keyspace[0]) strcpy(keyspace, "public");
     } else {
         /* A keyspace, or else a table, or else an index. */
         size_t at;
@@ -6840,7 +6882,8 @@ static void describe_statement(cql_t *c)
     put(c, "SELECT * FROM ");
     c->db->cql_catalog = 1;
     empty = 0;
-    c->status = db_cql_describe(c->db, kind, kind == DB_CQL_DESCRIBE_TABLES || kind == DB_CQL_DESCRIBE_TYPES ?
+    c->status = db_cql_describe(c->db, kind, kind == DB_CQL_DESCRIBE_TABLES || kind == DB_CQL_DESCRIBE_TYPES ||
+                                kind == DB_CQL_DESCRIBE_FUNCTIONS || kind == DB_CQL_DESCRIBE_AGGREGATES ?
                                 current : keyspace, name, &c->out, &shape, &empty);
     if (c->status != DB_OK) return;
     if (empty) put(c, " WHERE FALSE");
@@ -6852,8 +6895,9 @@ static void describe_statement(cql_t *c)
 
 /* The name Cassandra gives a selector of tokens [from, to): a native
  * function as system.name(arguments), its name in lower case, its
- * arguments' names joined by ", "; cast(x as type); a b + c with its
- * operator spaced; a literal as written. Room for 160. */
+ * arguments' names joined by ", "; a function CQL made as ks.name(...);
+ * cast(x as type); a b + c with its operator spaced; a literal as
+ * written. Room for 160. */
 static void selector_name(cql_t *c, size_t from, size_t to, char *out)
 {
     size_t k, n, i;
@@ -6894,7 +6938,15 @@ static void selector_name(cql_t *c, size_t from, size_t to, char *out)
             !is_word_at(c, k, "writetime") && !is_word_at(c, k, "ttl") && !is_word_at(c, k, "maxwritetime") &&
             !is_word_at(c, k, "minwritetime") && !(k > from && is_punct_at(c, k - 1, "."))) {
             const char *system;
-            for (system = "system."; *system; system++) PUT_CH(*system);
+            size_t u;
+            for (u = 0; u < c->udf_named && c->udf_names[u] != k; u++) {}
+            if (u < c->udf_named) {
+                system = db_name_schema(c->db);
+                if (!system || !system[0]) system = "public";
+                for (; *system; system++) PUT_CH(*system);
+                PUT_CH('.');
+            } else
+                for (system = "system."; *system; system++) PUT_CH(*system);
         }
         if (t->kind == K_NAME && k > from && c->tok[k - 1].kind == K_NAME) PUT_CH(' ');
         if (t->kind == K_QNAME) {
@@ -7237,8 +7289,14 @@ static void select_statement(cql_t *c)
             } else {
                 capture_begin(c, &saved);
                 c->selecting = 1;
+                c->last_aggregate = 0;
                 term(c, NULL);
                 c->selecting = 0;
+                if (c->last_aggregate) {
+                    sel[nsel].aggregate = 1;
+                    aggregates = 1;
+                    c->last_aggregate = 0;
+                }
                 strcpy(sel[nsel].type, c->last_type);
                 sel[nsel].full = c->last_full;
                 if (c->last_alias[0]) strcpy(sel[nsel].alias, c->last_alias);
@@ -8194,6 +8252,9 @@ static void drop_type(cql_t *c)
     put_type_domain(c);
 }
 
+static void create_routine(cql_t *c);
+static void drop_routine(cql_t *c, int aggregate);
+
 static void drop_statement(cql_t *c)
 {
     int if_exists;
@@ -8249,7 +8310,800 @@ static void drop_statement(cql_t *c)
     else if (take(c, "materialized")) {
         expect(c, "view");
         if (c->status == DB_OK) drop_view(c);
-    } else unsupported(c, "this DROP is not supported");
+    } else if (take(c, "function")) drop_routine(c, 0);
+    else if (take(c, "aggregate")) drop_routine(c, 1);
+    else unsupported(c, "this DROP is not supported");
+}
+
+/* ---- user-defined functions and aggregates ----------------------------------------- */
+
+/* A CQL function is an SQL function of its keyspace named name(types),
+ * whose body is the SQL/PSM cql_udf.c makes of its Java, its definition
+ * in a comment first (cql_udf.c reads it back). An aggregate is an SQL
+ * function of arrays of its arguments' values, which folds its state
+ * function over them in order and gives the final function's value; a
+ * call of it is a call of that with ARRAY_AGG of its arguments. */
+
+/* The kind Java sees of a CQL type, its SQL type and its full spelling
+ * (cql_udf.c's describe). */
+static int udf_describe(void *user, const char *cql, char *sql, char *full)
+{
+    cql_t *c;
+    col_t col;
+    const char *t;
+    c = (cql_t *)user;
+    memset(&col, 0, sizeof(col));
+    col.index = DB_NONE;
+    col.name = "value";
+    if (!describe(c, &col, cql)) {
+        c->status = DB_OK;
+        return 0;
+    }
+    if (strlen(col.sql) >= DB_CQL_TYPE_SIZE || strlen(col_full(&col)) >= 2 * DB_CQL_TYPE_SIZE) return 0;
+    strcpy(sql, col.sql);
+    strcpy(full, col_full(&col));
+    if (col.full) {
+        if (!strncmp(col.full, "udt<", 4) || !strncmp(col.full, "frozen<udt<", 11)) return 'U';
+        if (!strncmp(col.full, "tuple<", 6) || !strncmp(col.full, "frozen<tuple<", 13)) return 'T';
+        return col.kind == 'm' ? 'M' : col.kind == 's' ? 'S' : col.kind == 'l' ? 'L' : 0;
+    }
+    if (col.kind == 'l' || col.kind == 'v') return 'L';
+    if (col.kind == 's') return 'S';
+    if (col.kind == 'm') return 'M';
+    t = col.type;
+    if (!strcmp(t, "int") || !strcmp(t, "smallint") || !strcmp(t, "tinyint")) return 'i';
+    if (!strcmp(t, "bigint") || !strcmp(t, "counter")) return 'l';
+    if (!strcmp(t, "float")) return 'f';
+    if (!strcmp(t, "double")) return 'd';
+    if (!strcmp(t, "decimal")) return 'D';
+    if (!strcmp(t, "varint")) return 'I';
+    if (!strcmp(t, "boolean")) return 'z';
+    if (!strcmp(t, "text") || !strcmp(t, "ascii") || !strcmp(t, "varchar") || !strcmp(t, "inet")) return 's';
+    if (!strcmp(t, "uuid") || !strcmp(t, "timeuuid")) return 'u';
+    if (!strcmp(t, "timestamp")) return 't';
+    if (!strcmp(t, "date")) return 'a';
+    if (!strcmp(t, "time")) return 'h';
+    if (!strcmp(t, "blob")) return 'b';
+    if (!strcmp(t, "duration")) return 'r';
+    return 0;
+}
+
+/* A routine's SQL name: "keyspace"."name(types)", its keyspace's schema
+ * left out for public. */
+static void put_routine_name(cql_t *c, const char *keyspace, const char *name, char types[][CQL_TYPE],
+                             size_t count)
+{
+    db_sql_text_t b;
+    size_t i;
+    memset(&b, 0, sizeof(b));
+    b.db = c->db;
+    db_sql_put(&b, name);
+    db_sql_put(&b, "(");
+    for (i = 0; i < count; i++) {
+        if (i) db_sql_put(&b, ", ");
+        db_sql_put(&b, types[i]);
+    }
+    db_sql_put(&b, ")");
+    if (keyspace[0] && strcmp(keyspace, "public")) {
+        put_ident(c, keyspace);
+        put(c, ".");
+    }
+    if (b.failed) c->status = db_alloc_error(c->db);
+    else put_ident(c, b.data);
+    db_free(c->db, b.data);
+}
+
+/* The routine's text as Cassandra names it in a failure: ks.name[types]. */
+static void routine_display(const char *keyspace, const char *name, char types[][CQL_TYPE], size_t count,
+                            char *out, size_t room)
+{
+    size_t i, n;
+    n = 0;
+    out[0] = '\0';
+    if (strlen(keyspace) + strlen(name) + 4 >= room) return;
+    sprintf(out, "%s.%s[", keyspace[0] ? keyspace : "public", name);
+    n = strlen(out);
+    for (i = 0; i < count && n + strlen(types[i]) + 4 < room; i++) {
+        if (i) strcpy(out + n, ", "), n += 2;
+        strcpy(out + n, types[i]);
+        n += strlen(types[i]);
+    }
+    strcpy(out + n, "]");
+}
+
+/* The keyspace and name of a routine at the cursor: [ks.]name. */
+static int routine_ref(cql_t *c, char *keyspace, char *name)
+{
+    char first[64];
+    const char *schema;
+    if (!ident(c, first)) return 0;
+    if (take_punct(c, ".")) {
+        strcpy(keyspace, first);
+        if (!ident(c, name)) return 0;
+    } else {
+        schema = db_name_schema(c->db);
+        strcpy(keyspace, schema ? schema : "public");
+        strcpy(name, first);
+    }
+    if (!keyspace[0]) strcpy(keyspace, "public");
+    if (strcmp(keyspace, "public") && !db_schema_exists(c->db, keyspace, strlen(keyspace))) {
+        char message[128];
+        sprintf(message, "keyspace %.60s does not exist", keyspace);
+        invalid(c, message);
+        return 0;
+    }
+    if (!strcmp(keyspace, "system") || !strcmp(keyspace, "system_schema")) {
+        invalid(c, "Cannot add functions to the system keyspaces");
+        return 0;
+    }
+    /* The routine's types are its keyspace's. */
+    if (strcmp(keyspace, "public")) strcpy(c->schema, keyspace);
+    else c->schema[0] = '\0';
+    /* The catalog decides what the statement means: prepared again
+     * after any change of it. */
+    c->db->cql_catalog = 1;
+    return plain_name(c, name, "function");
+}
+
+/* The routine of keyspace, name (an aggregate or a function) and types,
+ * among list; -1 for none. */
+static long find_routine(const db_cql_udf_t *list, size_t n, const char *keyspace, const char *name, int aggregate,
+                         char types[][CQL_TYPE], size_t count, int any_kind)
+{
+    size_t i, k;
+    for (i = 0; i < n; i++) {
+        if (strcmp(list[i].keyspace, keyspace) || strcmp(list[i].name, name) || list[i].count != count ||
+            (!any_kind && list[i].aggregate != aggregate))
+            continue;
+        for (k = 0; k < count && !strcmp(list[i].types[k], types[k]); k++) {}
+        if (k == count) return (long)i;
+    }
+    return -1;
+}
+
+static void json_member(db_sql_text_t *b, const char *key, const char *value)
+{
+    db_sql_put(b, ", ");
+    db_cql_json_string(b, key, strlen(key));
+    db_sql_put(b, ": ");
+    if (value) db_cql_json_string(b, value, strlen(value));
+    else db_sql_put(b, "null");
+}
+
+static void json_list(db_sql_text_t *b, const char *key, char items[][CQL_TYPE], size_t count)
+{
+    size_t i;
+    db_sql_put(b, ", ");
+    db_cql_json_string(b, key, strlen(key));
+    db_sql_put(b, ": [");
+    for (i = 0; i < count; i++) {
+        if (i) db_sql_put(b, ", ");
+        db_cql_json_string(b, items[i], strlen(items[i]));
+    }
+    db_sql_put(b, "]");
+}
+
+/* CREATE [OR REPLACE] FUNCTION | AGGREGATE [IF NOT EXISTS] ... */
+/* What the protocol's schema change says of a function or aggregate made
+ * (updated: one replaced) or dropped: DB_CQL_TABLE's lines are its
+ * keyspace, its name, "UPDATED" or "", then its arguments' types. */
+static void routine_changed(cql_t *c, const char *keyspace, const char *name, char types[][CQL_TYPE], size_t count,
+                            int updated)
+{
+    db_sql_text_t b;
+    size_t i;
+    memset(&b, 0, sizeof(b));
+    b.db = c->db;
+    db_sql_put(&b, keyspace);
+    db_sql_put(&b, "\n");
+    db_sql_put(&b, name);
+    db_sql_put(&b, updated ? "\nUPDATED" : "\n");
+    for (i = 0; i < count; i++) {
+        db_sql_put(&b, "\n");
+        db_sql_put(&b, types[i]);
+    }
+    if (b.failed) {
+        db_free(c->db, b.data);
+        c->status = db_alloc_error(c->db);
+        return;
+    }
+    db_free(c->db, c->routine);
+    c->routine = b.data;
+}
+
+static void create_routine(cql_t *c)
+{
+    int or_replace, if_not, aggregate;
+    char keyspace[64], name[64], display[512];
+    char types[DB_CQL_UDF_ARGS][CQL_TYPE], names[DB_CQL_UDF_ARGS][CQL_TYPE];
+    size_t count, i;
+    db_cql_udf_t *list;
+    size_t listed;
+    long existing;
+    or_replace = 0;
+    if (take(c, "or")) {
+        expect(c, "replace");
+        or_replace = 1;
+    }
+    aggregate = take(c, "aggregate");
+    if (!aggregate) expect(c, "function");
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    if (c->status != DB_OK || !routine_ref(c, keyspace, name)) return;
+    if (or_replace && if_not) {
+        invalid(c, "Cannot use both 'OR REPLACE' and 'IF NOT EXISTS' directives");
+        return;
+    }
+    /* (name type, ...) for a function, (type, ...) for an aggregate. */
+    expect_punct(c, "(");
+    count = 0;
+    while (c->status == DB_OK && !punct(c, ")")) {
+        if (count == DB_CQL_UDF_ARGS) {
+            unsupported(c, "too many arguments");
+            return;
+        }
+        if (!aggregate && !ident(c, names[count])) return;
+        if (!read_type(c, types[count], CQL_TYPE, 0)) return;
+        if (!aggregate) {
+            char sql[DB_CQL_TYPE_SIZE], full[2 * DB_CQL_TYPE_SIZE];
+            for (i = 0; i < count && strcmp(names[i], names[count]); i++) {}
+            if (i < count) {
+                char message[320];
+                sprintf(message, "Duplicate argument names for given function %.60s.%.60s with argument names %.60s",
+                        keyspace, name, names[count]);
+                invalid(c, message);
+                return;
+            }
+            if (!udf_describe(c, types[count], sql, full)) {
+                if (c->status == DB_OK) unsupported(c, "an argument of this type is not supported here");
+                return;
+            }
+        }
+        count++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect_punct(c, ")");
+    if (c->status != DB_OK) return;
+    routine_display(keyspace, name, types, count, display, sizeof(display));
+    if ((c->status = db_cql_udfs(c->db, &list, &listed)) != DB_OK) return;
+    existing = find_routine(list, listed, keyspace, name, aggregate, types, count, 1);
+    if (existing >= 0 && list[existing].aggregate != aggregate) {
+        char message[200];
+        sprintf(message, aggregate ? "Aggregate '%.60s.%.60s' cannot replace a function" :
+                "Function '%.60s.%.60s' cannot replace an aggregate", keyspace, name);
+        db_cql_udfs_free(c->db, list, listed);
+        invalid(c, message);
+        return;
+    }
+    if (existing >= 0 && if_not) {
+        db_cql_udfs_free(c->db, list, listed);
+        while (cur(c)->kind != K_END) c->at++;
+        put(c, "BEGIN ATOMIC END");
+        return;
+    }
+    if (existing >= 0 && !or_replace) {
+        char message[200];
+        sprintf(message, "%s '%.60s.%.60s' already exists", aggregate ? "Aggregate" : "Function", keyspace, name);
+        db_cql_udfs_free(c->db, list, listed);
+        fail_at(c, "42723", DB_CONSTRAINT, offset_of(c), message);
+        return;
+    }
+    if (!aggregate) {
+        /* (CALLED | RETURNS NULL) ON NULL INPUT RETURNS type LANGUAGE java AS body */
+        int called;
+        char returns[CQL_TYPE], language[64], sql[DB_CQL_TYPE_SIZE], full[2 * DB_CQL_TYPE_SIZE], message[512];
+        char *body, *psm, *arg_names[DB_CQL_UDF_ARGS], *arg_types[DB_CQL_UDF_ARGS];
+        size_t size;
+        db_sql_text_t meta;
+        called = take(c, "called");
+        if (!called) {
+            expect(c, "returns");
+            expect(c, "null");
+        }
+        expect(c, "on");
+        expect(c, "null");
+        expect(c, "input");
+        expect(c, "returns");
+        if (c->status != DB_OK || !read_type(c, returns, sizeof(returns), 0)) {
+            db_cql_udfs_free(c->db, list, listed);
+            return;
+        }
+        if (existing >= 0 && list[existing].called != called) {
+            sprintf(message, "Function '%.60s.%.60s' must have %s directive", keyspace, name,
+                    called ? "CALLED ON NULL INPUT" : "RETURNS NULL ON NULL INPUT");
+            db_cql_udfs_free(c->db, list, listed);
+            invalid(c, message);
+            return;
+        }
+        if (existing >= 0 && strcmp(list[existing].returns, returns)) {
+            sprintf(message, "Cannot replace function '%.60s.%.60s', the new return type %.60s is not compatible "
+                    "with the return type %.60s of existing function", keyspace, name, returns,
+                    list[existing].returns);
+            db_cql_udfs_free(c->db, list, listed);
+            invalid(c, message);
+            return;
+        }
+        db_cql_udfs_free(c->db, list, listed);
+        expect(c, "language");
+        if (c->status != DB_OK || !ident(c, language)) return;
+        if (strcmp(language, "java")) {
+            invalid(c, "Currently only Java UDFs are available in Cassandra. For more information - CASSANDRA-18252 "
+                    "and CASSANDRA-17281");
+            return;
+        }
+        expect(c, "as");
+        if (c->status != DB_OK) return;
+        if (cur(c)->kind != K_STRING && cur(c)->kind != K_DOLLAR) {
+            fail(c, "expected the function's body");
+            return;
+        }
+        body = string_text(c, cur(c), &size);
+        if (!body) return;
+        c->at++;
+        if (!at_end(c)) {
+            fail(c, "unexpected text after CREATE FUNCTION");
+            return;
+        }
+        if (!udf_describe(c, returns, sql, full)) {
+            if (c->status == DB_OK) unsupported(c, "a result of this type is not supported here");
+            return;
+        }
+        for (i = 0; i < count; i++) {
+            arg_names[i] = names[i];
+            arg_types[i] = types[i];
+        }
+        if (db_cql_udf_translate(c->db, display, body, size, count, arg_names, arg_types, returns, udf_describe, c,
+                                 &psm, message, sizeof(message)) != DB_OK) {
+            if (c->status == DB_OK) invalid(c, message[0] ? message : "Java source compilation failed");
+            return;
+        }
+        put(c, or_replace ? "CREATE OR REPLACE FUNCTION " : "CREATE FUNCTION ");
+        put_routine_name(c, keyspace, name, types, count);
+        put(c, "(");
+        for (i = 0; i < count; i++) {
+            char arg_sql[DB_CQL_TYPE_SIZE], arg_full[2 * DB_CQL_TYPE_SIZE];
+            udf_describe(c, types[i], arg_sql, arg_full);
+            if (i) put(c, ", ");
+            put_ident(c, names[i]);
+            put(c, " ");
+            put(c, arg_sql);
+        }
+        put(c, ") RETURNS ");
+        put(c, sql);
+        put(c, called ? " CALLED ON NULL INPUT" : " RETURNS NULL ON NULL INPUT");
+        put(c, " LANGUAGE SQL BEGIN ATOMIC /*cql {");
+        memset(&meta, 0, sizeof(meta));
+        meta.db = c->db;
+        db_cql_json_string(&meta, "kind", 4);
+        db_sql_put(&meta, ": \"function\"");
+        json_member(&meta, "keyspace", keyspace);
+        json_member(&meta, "name", name);
+        json_list(&meta, "names", names, count);
+        json_list(&meta, "types", types, count);
+        json_member(&meta, "returns", returns);
+        db_sql_put(&meta, called ? ", \"called\": true" : ", \"called\": false");
+        json_member(&meta, "language", "java");
+        db_sql_put(&meta, ", ");
+        db_cql_json_string(&meta, "body", 4);
+        db_sql_put(&meta, ": ");
+        db_cql_json_string(&meta, body, size);
+        if (meta.failed) c->status = db_alloc_error(c->db);
+        else db_sql_add(&c->out, meta.data, meta.size);
+        db_free(c->db, meta.data);
+        put(c, "}*/ ");
+        put(c, psm);
+        put(c, " END");
+        db_free(c->db, psm);
+        routine_changed(c, keyspace, name, types, count, existing >= 0);
+        return;
+    }
+    {
+        /* SFUNC f STYPE t [FINALFUNC g] [INITCOND term] */
+        char sfunc[64], ffunc[64], stype[CQL_TYPE], returns[CQL_TYPE], message[400];
+        char state_args[DB_CQL_UDF_ARGS][CQL_TYPE];
+        char ssql[DB_CQL_TYPE_SIZE], sfull[2 * DB_CQL_TYPE_SIZE], rsql[DB_CQL_TYPE_SIZE], rfull[2 * DB_CQL_TYPE_SIZE];
+        long sf, ff;
+        char *initcond_sql, initcond_text[512];
+        int state_called;
+        db_sql_text_t meta;
+        col_t state;
+        initcond_sql = NULL;
+        initcond_text[0] = '\0';
+        ffunc[0] = '\0';
+        expect(c, "sfunc");
+        if (c->status != DB_OK || !ident(c, sfunc)) goto aggregate_done;
+        expect(c, "stype");
+        if (c->status != DB_OK || !read_type(c, stype, sizeof(stype), 0)) goto aggregate_done;
+        if (take(c, "finalfunc") && !ident(c, ffunc)) goto aggregate_done;
+        memset(&state, 0, sizeof(state));
+        state.index = DB_NONE;
+        state.name = "initcond";
+        if (!describe(c, &state, stype)) goto aggregate_done;
+        if (take(c, "initcond")) {
+            db_sql_text_t saved;
+            size_t from;
+            from = c->at;
+            capture_begin(c, &saved);
+            term(c, &state);
+            initcond_sql = capture_end(c, &saved);
+            if (!initcond_sql) goto aggregate_done;
+            selector_name(c, from, c->at, initcond_text);
+        }
+        if (c->status == DB_OK && !at_end(c)) {
+            fail(c, "unexpected text after CREATE AGGREGATE");
+            goto aggregate_done;
+        }
+        /* The state function takes the state, then the arguments. */
+        strcpy(state_args[0], stype);
+        for (i = 0; i < count && i + 1 < DB_CQL_UDF_ARGS; i++) strcpy(state_args[i + 1], types[i]);
+        sf = find_routine(list, listed, keyspace, sfunc, 0, state_args, count + 1, 0);
+        if (sf < 0) {
+            char wanted[512];
+            routine_display(keyspace, sfunc, state_args, count + 1, wanted, sizeof(wanted));
+            wanted[strlen(wanted) - 1] = ')';
+            *strchr(wanted, '[') = '(';
+            sprintf(message, "State function %.300s doesn't exist", wanted);
+            invalid(c, message);
+            goto aggregate_done;
+        }
+        if (strcmp(list[sf].returns, stype)) {
+            sprintf(message, "State function %.60s.%.60s return type must be the same as the first argument type - "
+                    "check STYPE, argument and return types", keyspace, sfunc);
+            invalid(c, message);
+            goto aggregate_done;
+        }
+        state_called = list[sf].called;
+        ff = -1;
+        if (ffunc[0]) {
+            ff = find_routine(list, listed, keyspace, ffunc, 0, state_args, 1, 0);
+            if (ff < 0) {
+                sprintf(message, "Final function %.60s.%.60s(%.100s) doesn't exist", keyspace, ffunc, stype);
+                invalid(c, message);
+                goto aggregate_done;
+            }
+        }
+        strcpy(returns, ff >= 0 ? list[ff].returns : stype);
+        if (existing >= 0 && strcmp(list[existing].returns, returns)) {
+            sprintf(message, "Cannot replace aggregate '%.60s.%.60s', the new return type %.60s isn't compatible with "
+                    "the return type %.60s of existing function", keyspace, name, returns, list[existing].returns);
+            invalid(c, message);
+            goto aggregate_done;
+        }
+        for (i = 0; i < count; i++) {
+            char sql[DB_CQL_TYPE_SIZE], full[2 * DB_CQL_TYPE_SIZE];
+            int kind;
+            kind = udf_describe(c, types[i], sql, full);
+            if (!kind || kind == 'L' || kind == 'S' || kind == 'M') {
+                if (c->status == DB_OK) unsupported(c, "aggregates of collections are not supported here");
+                goto aggregate_done;
+            }
+        }
+        if (!udf_describe(c, stype, ssql, sfull) || !udf_describe(c, returns, rsql, rfull)) {
+            if (c->status == DB_OK) unsupported(c, "an aggregate of this state is not supported here");
+            goto aggregate_done;
+        }
+        put(c, or_replace ? "CREATE OR REPLACE FUNCTION " : "CREATE FUNCTION ");
+        put_routine_name(c, keyspace, name, types, count);
+        put(c, "(");
+        for (i = 0; i < count; i++) {
+            char sql[DB_CQL_TYPE_SIZE], full[2 * DB_CQL_TYPE_SIZE], arg[24];
+            udf_describe(c, types[i], sql, full);
+            if (i) put(c, ", ");
+            sprintf(arg, "\"#a%lu\" ", (unsigned long)i + 1);
+            put(c, arg);
+            put(c, sql);
+            put(c, " ARRAY");
+        }
+        put(c, ") RETURNS ");
+        put(c, rsql);
+        put(c, " CALLED ON NULL INPUT LANGUAGE SQL BEGIN ATOMIC /*cql {");
+        memset(&meta, 0, sizeof(meta));
+        meta.db = c->db;
+        db_cql_json_string(&meta, "kind", 4);
+        db_sql_put(&meta, ": \"aggregate\"");
+        json_member(&meta, "keyspace", keyspace);
+        json_member(&meta, "name", name);
+        json_list(&meta, "types", types, count);
+        json_member(&meta, "sfunc", sfunc);
+        json_member(&meta, "stype", stype);
+        json_member(&meta, "finalfunc", ffunc[0] ? ffunc : NULL);
+        json_member(&meta, "initcond", initcond_text[0] ? initcond_text : NULL);
+        json_member(&meta, "returns", returns);
+        if (meta.failed) c->status = db_alloc_error(c->db);
+        else db_sql_add(&c->out, meta.data, meta.size);
+        db_free(c->db, meta.data);
+        put(c, "}*/ DECLARE \"#state\" ");
+        put(c, ssql);
+        put(c, "; SET \"#state\" = ");
+        put(c, initcond_sql ? initcond_sql : "NULL");
+        put(c, "; FOR \"#r\" AS SELECT ");
+        for (i = 0; i < count; i++) {
+            char column[24];
+            sprintf(column, "%s\"#e%lu\"", i ? ", " : "", (unsigned long)i + 1);
+            put(c, column);
+        }
+        if (!count) put(c, "\"#o\"");
+        put(c, " FROM UNNEST(");
+        for (i = 0; i < count; i++) {
+            char column[24];
+            sprintf(column, "%s\"#a%lu\"", i ? ", " : "", (unsigned long)i + 1);
+            put(c, column);
+        }
+        put(c, ") WITH ORDINALITY AS \"#t\"(");
+        for (i = 0; i < count; i++) {
+            char column[24];
+            sprintf(column, "\"#e%lu\", ", (unsigned long)i + 1);
+            put(c, column);
+        }
+        put(c, "\"#o\") ORDER BY \"#o\" DO ");
+        if (!state_called) {
+            /* RETURNS NULL ON NULL INPUT: a null leaves the state. */
+            put(c, "IF \"#state\" IS NOT NULL");
+            for (i = 0; i < count; i++) {
+                char column[40];
+                sprintf(column, " AND \"#e%lu\" IS NOT NULL", (unsigned long)i + 1);
+                put(c, column);
+            }
+            put(c, " THEN ");
+        }
+        put(c, "SET \"#state\" = ");
+        put_routine_name(c, keyspace, sfunc, state_args, count + 1);
+        put(c, "(\"#state\"");
+        for (i = 0; i < count; i++) {
+            char column[24];
+            sprintf(column, ", \"#e%lu\"", (unsigned long)i + 1);
+            put(c, column);
+        }
+        put(c, "); ");
+        if (!state_called) put(c, "END IF; ");
+        put(c, "END FOR; RETURN ");
+        if (ff >= 0) {
+            put_routine_name(c, keyspace, ffunc, state_args, 1);
+            put(c, "(\"#state\")");
+        } else put(c, "\"#state\"");
+        put(c, "; END");
+        routine_changed(c, keyspace, name, types, count, existing >= 0);
+    aggregate_done:
+        db_cql_udfs_free(c->db, list, listed);
+        return;
+    }
+}
+
+/* DROP FUNCTION | AGGREGATE [IF EXISTS] [ks.]name [(types)] */
+static void drop_routine(cql_t *c, int aggregate)
+{
+    int if_exists, typed;
+    char keyspace[64], name[64], types[DB_CQL_UDF_ARGS][CQL_TYPE], message[700];
+    size_t count, listed, i, matches;
+    db_cql_udf_t *list;
+    long found;
+    if_exists = 0;
+    if (take(c, "if")) {
+        expect(c, "exists");
+        if_exists = 1;
+    }
+    if (c->status != DB_OK || !routine_ref(c, keyspace, name)) return;
+    count = 0;
+    typed = take_punct(c, "(");
+    while (typed && c->status == DB_OK && !punct(c, ")")) {
+        if (count == DB_CQL_UDF_ARGS) {
+            unsupported(c, "too many arguments");
+            return;
+        }
+        if (!read_type(c, types[count], CQL_TYPE, 0)) return;
+        count++;
+        if (!take_punct(c, ",")) break;
+    }
+    if (typed) expect_punct(c, ")");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after DROP");
+    if (c->status != DB_OK) return;
+    if ((c->status = db_cql_udfs(c->db, &list, &listed)) != DB_OK) return;
+    found = -1;
+    if (typed) found = find_routine(list, listed, keyspace, name, aggregate, types, count, 0);
+    else {
+        for (matches = 0, i = 0; i < listed; i++)
+            if (!strcmp(list[i].keyspace, keyspace) && !strcmp(list[i].name, name) && list[i].aggregate == aggregate) {
+                found = (long)i;
+                matches++;
+            }
+        if (matches > 1) {
+            sprintf(message, "'DROP %s %.60s.%.60s' matches multiple function definitions; specify the argument types "
+                    "by issuing a statement like 'DROP %s %.60s.%.60s (type, type, ...)'. Hint: use cqlsh 'DESCRIBE "
+                    "%s %.60s.%.60s' command to find all overloads", aggregate ? "AGGREGATE" : "FUNCTION", keyspace,
+                    name, aggregate ? "AGGREGATE" : "FUNCTION", keyspace, name, aggregate ? "AGGREGATE" : "FUNCTION",
+                    keyspace, name);
+            db_cql_udfs_free(c->db, list, listed);
+            invalid(c, message);
+            return;
+        }
+    }
+    if (found < 0) {
+        db_cql_udfs_free(c->db, list, listed);
+        if (if_exists) {
+            put(c, "BEGIN ATOMIC END");
+            return;
+        }
+        sprintf(message, "%s '%.60s.%.60s' doesn't exist", aggregate ? "Aggregate" : "Function", keyspace, name);
+        fail_at(c, "42883", DB_NOT_FOUND, offset_of(c), message);
+        return;
+    }
+    if (!aggregate)
+        for (i = 0; i < listed; i++) {
+            /* An aggregate's state or final function stays while it does. */
+            if (!list[i].aggregate || strcmp(list[i].keyspace, keyspace) ||
+                (strcmp(list[i].state_func, name) && strcmp(list[i].final_func, name)))
+                continue;
+            if (!strcmp(list[i].state_func, name) && list[found].count != list[i].count + 1) continue;
+            if (strcmp(list[i].state_func, name) && list[found].count != 1) continue;
+            if (strcmp(list[found].types[0], list[i].state_type)) continue;
+            sprintf(message, "Function '%.60s.%.60s' is still referenced by aggregate '%.60s.%.60s'", keyspace, name,
+                    keyspace, list[i].name);
+            db_cql_udfs_free(c->db, list, listed);
+            invalid(c, message);
+            return;
+        }
+    put(c, "DROP FUNCTION ");
+    {
+        char found_types[DB_CQL_UDF_ARGS][CQL_TYPE];
+        for (i = 0; i < list[found].count; i++) strcpy(found_types[i], list[found].types[i]);
+        put_routine_name(c, keyspace, name, found_types, list[found].count);
+        routine_changed(c, keyspace, name, found_types, list[found].count, 0);
+    }
+    db_cql_udfs_free(c->db, list, listed);
+}
+
+/* A call of a function or aggregate CQL made: [ks.]name(args), at the
+ * cursor's name; 0 when no routine has the name (the cursor kept). An
+ * argument is typed by the routine's parameter; of overloads, the one
+ * the arguments' types match. */
+static int udf_call(cql_t *c)
+{
+    char keyspace[64], name[64], message[400];
+    size_t mark, listed, i, k, count, depth, matches;
+    db_cql_udf_t *list;
+    long chosen;
+    char *args[DB_CQL_UDF_ARGS], arg_types[DB_CQL_UDF_ARGS][CQL_TYPE];
+    mark = c->at;
+    if (!ident(c, name)) return 0;
+    if (take_punct(c, ".")) {
+        strcpy(keyspace, name);
+        if (!ident(c, name)) return 0;
+    } else {
+        const char *schema;
+        schema = db_name_schema(c->db);
+        strcpy(keyspace, schema && schema[0] ? schema : "public");
+    }
+    if (!punct(c, "(")) {
+        c->at = mark;
+        return 0;
+    }
+    c->db->cql_catalog = 1;
+    if ((c->status = db_cql_udfs(c->db, &list, &listed)) != DB_OK) return 1;
+    /* The arguments' count, from the tokens. */
+    count = 0;
+    depth = 0;
+    for (k = c->at + 1; k < c->count && c->tok[k].kind != K_END; k++) {
+        if (is_punct_at(c, k, "(") || is_punct_at(c, k, "[") || is_punct_at(c, k, "{")) depth++;
+        else if (is_punct_at(c, k, ")") || is_punct_at(c, k, "]") || is_punct_at(c, k, "}")) {
+            if (!depth) break;
+            depth--;
+        } else if (!depth && is_punct_at(c, k, ",")) count++;
+    }
+    if (k > c->at + 1) count++;
+    chosen = -1;
+    for (matches = 0, i = 0; i < listed; i++)
+        if (!strcmp(list[i].keyspace, keyspace) && !strcmp(list[i].name, name) && list[i].count == count) {
+            chosen = (long)i;
+            matches++;
+        }
+    if (!matches) {
+        int named;
+        for (named = 0, i = 0; i < listed; i++)
+            if (!strcmp(list[i].keyspace, keyspace) && !strcmp(list[i].name, name)) named = 1;
+        db_cql_udfs_free(c->db, list, listed);
+        if (!named) {
+            c->at = mark;
+            return 0;
+        }
+        sprintf(message, "Invalid number of arguments in call to function %.60s.%.60s: none of its overloads takes "
+                "%lu", keyspace, name, (unsigned long)count);
+        invalid(c, message);
+        return 1;
+    }
+    if (matches > 1) {
+        /* The arguments' own types choose among the overloads. */
+        size_t at;
+        at = c->at;
+        c->at++;
+        for (k = 0; k < count && c->status == DB_OK; k++) {
+            db_sql_text_t saved;
+            capture_begin(c, &saved);
+            term(c, NULL);
+            strcpy(arg_types[k], c->last_type);
+            (void)capture_end(c, &saved);
+            if (k + 1 < count) expect_punct(c, ",");
+        }
+        c->at = at;
+        if (c->status != DB_OK) {
+            db_cql_udfs_free(c->db, list, listed);
+            return 1;
+        }
+        chosen = -1;
+        for (matches = 0, i = 0; i < listed; i++) {
+            if (strcmp(list[i].keyspace, keyspace) || strcmp(list[i].name, name) || list[i].count != count) continue;
+            for (k = 0; k < count && (!arg_types[k][0] || !strcmp(arg_types[k], list[i].types[k])); k++) {}
+            if (k == count) {
+                chosen = (long)i;
+                matches++;
+            }
+        }
+        if (matches != 1) {
+            size_t n;
+            n = (size_t)sprintf(message, "Ambiguous call to function %.60s.%.60s (can be matched by following "
+                                "signatures: ", keyspace, name);
+            for (i = 0; i < listed && n < 300; i++) {
+                if (strcmp(list[i].keyspace, keyspace) || strcmp(list[i].name, name) || list[i].count != count)
+                    continue;
+                n += (size_t)sprintf(message + n, "%s%.40s.%.40s : (%.60s%s) -> %.40s", message[n - 1] == ' ' ? "" :
+                                     ", ", keyspace, name, list[i].count ? list[i].types[0] : "",
+                                     list[i].count > 1 ? ", ..." : "", list[i].returns);
+            }
+            if (n < 340) strcpy(message + n, "): use type casts to disambiguate");
+            db_cql_udfs_free(c->db, list, listed);
+            invalid(c, message);
+            return 1;
+        }
+    }
+    /* The call: its arguments typed by its parameters. */
+    expect_punct(c, "(");
+    for (k = 0; k < count && c->status == DB_OK; k++) {
+        db_sql_text_t saved;
+        col_t typed;
+        memset(&typed, 0, sizeof(typed));
+        typed.index = DB_NONE;
+        typed.name = list[chosen].count && !list[chosen].aggregate ? list[chosen].names[k] : "value";
+        if (!describe(c, &typed, list[chosen].types[k])) break;
+        capture_begin(c, &saved);
+        term(c, &typed);
+        args[k] = capture_end(c, &saved);
+        if (!args[k]) break;
+        if (k + 1 < count) expect_punct(c, ",");
+    }
+    expect_punct(c, ")");
+    if (c->status == DB_OK) {
+        char types[DB_CQL_UDF_ARGS][CQL_TYPE];
+        for (k = 0; k < count; k++) strcpy(types[k], list[chosen].types[k]);
+        put_routine_name(c, keyspace, name, types, count);
+        put(c, "(");
+        for (k = 0; k < count; k++) {
+            if (k) put(c, ", ");
+            if (list[chosen].aggregate) put(c, "ARRAY_AGG(");
+            put(c, args[k]);
+            if (list[chosen].aggregate && c->table && c->layout.count) {
+                /* Folded in the rows' order, as Cassandra reads them: by
+                 * token, then each partition's clustering order. */
+                size_t o;
+                put(c, " ORDER BY ");
+                put_token(c, NULL);
+                for (o = c->layout.partition; o < c->layout.count; o++) {
+                    put(c, ", ");
+                    put_order_column(c, key_col(c, o), c->layout.descending[o]);
+                }
+            }
+            if (list[chosen].aggregate) put(c, ")");
+        }
+        put(c, ")");
+        set_type(c, list[chosen].returns);
+        if (list[chosen].aggregate) c->last_aggregate = 1;
+        if (!is_punct_at(c, mark + 1, ".") && c->udf_named < sizeof(c->udf_names) / sizeof(c->udf_names[0]))
+            c->udf_names[c->udf_named++] = mark;
+    }
+    db_cql_udfs_free(c->db, list, listed);
+    return 1;
 }
 
 /* ---- materialized views ------------------------------------------------------ */
@@ -8853,7 +9707,8 @@ static void statement(cql_t *c)
         else if (take(c, "materialized")) {
             expect(c, "view");
             if (c->status == DB_OK) create_view(c);
-        } else unsupported(c, "this CREATE is not supported: functions, aggregates, triggers and roles are not");
+        } else if (word(c, "or") || word(c, "function") || word(c, "aggregate")) create_routine(c);
+        else unsupported(c, "this CREATE is not supported: triggers and roles are not");
     } else if (take(c, "alter")) {
         if (take(c, "keyspace") || take(c, "schema")) {
             char name[64];
@@ -9010,7 +9865,10 @@ static db_status_t take_markers(cql_t *c, int explain)
         c->db->cql_info[DB_CQL_COLUMN_TYPES] = db_copy(c->db, c->columns.data, c->columns.size);
         if (!c->db->cql_info[DB_CQL_COLUMN_TYPES]) return db_alloc_error(c->db);
     }
-    if (c->name[0]) {
+    if (c->routine) {
+        c->db->cql_info[DB_CQL_TABLE] = c->routine;
+        c->routine = NULL;
+    } else if (c->name[0]) {
         /* The keyspace, then the table. */
         char *line;
         const char *keyspace;
@@ -9076,6 +9934,7 @@ db_status_t db_cql_rewrite(db_t *db, const char *sql, size_t size, char **out)
     if (c.status == DB_OK) *out = c.out.data;
     else db_free(db, c.out.data);
     db_free(db, c.columns.data);
+    db_free(db, c.routine);
     for (i = 0; i < c.kept_count; i++) db_free(db, c.kept[i]);
     db_free(db, c.kept);
     db_free(db, c.marker_names);

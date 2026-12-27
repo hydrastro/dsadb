@@ -619,6 +619,158 @@ static void type_rows(db_t *db, row_writer_t *w)
     db_free(db, list);
 }
 
+/* ---- functions and aggregates: SQL functions that hold them (cql.c) ---- */
+
+static void put_list(db_sql_text_t *b, char items[][DB_CQL_TYPE_SIZE], size_t count)
+{
+    size_t i;
+    db_sql_put(b, "ARRAY[");
+    for (i = 0; i < count; i++) {
+        if (i) db_sql_put(b, ", ");
+        db_sql_text_literal(b, items[i], strlen(items[i]));
+    }
+    db_sql_put(b, "]");
+}
+
+/* system_schema.functions' rows (aggregate 0) or aggregates' (1), of one
+ * keyspace and name or all. */
+static void routine_rows(db_t *db, row_writer_t *w, int aggregate, const char *only_keyspace, const char *only)
+{
+    db_cql_udf_t *list;
+    size_t n, i, k;
+    if (db_cql_udfs(db, &list, &n) != DB_OK) {
+        w->out->failed = 1;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        db_sql_text_t b;
+        db_cql_udf_t *u;
+        char names[DB_CQL_UDF_ARGS][DB_CQL_TYPE_SIZE];
+        u = &list[i];
+        if (u->aggregate != aggregate || (only_keyspace && strcmp(u->keyspace, only_keyspace)) ||
+            (only && strcmp(u->name, only)))
+            continue;
+        memset(&b, 0, sizeof(b));
+        b.db = db;
+        row_begin(w);
+        text_value(w, u->keyspace);
+        text_value(w, u->name);
+        put_list(&b, u->types, u->count);
+        value(w, b.data);
+        if (!aggregate) {
+            for (k = 0; k < u->count; k++) strcpy(names[k], u->names[k]);
+            b.size = 0;
+            put_list(&b, names, u->count);
+            value(w, b.data);
+            text_value(w, u->body ? u->body : "");
+            value(w, u->called ? "TRUE" : "FALSE");
+            text_value(w, u->language[0] ? u->language : "java");
+            text_value(w, u->returns);
+        } else {
+            if (u->final_func[0]) text_value(w, u->final_func);
+            else value(w, NULL);
+            if (u->initcond) text_value(w, u->initcond);
+            else value(w, NULL);
+            text_value(w, u->returns);
+            text_value(w, u->state_func);
+            text_value(w, u->state_type);
+        }
+        row_end(w);
+        if (b.failed) w->out->failed = 1;
+        db_free(db, b.data);
+    }
+    db_cql_udfs_free(db, list, n);
+}
+
+static void put_name(db_sql_text_t *b, const char *name);
+
+/* CREATE FUNCTION and CREATE AGGREGATE as Cassandra's DESCRIBE writes
+ * them. */
+static void routine_statement(db_sql_text_t *b, const db_cql_udf_t *u)
+{
+    size_t k;
+    db_sql_put(b, u->aggregate ? "CREATE AGGREGATE " : "CREATE FUNCTION ");
+    put_name(b, u->keyspace);
+    db_sql_put(b, ".");
+    put_name(b, u->name);
+    db_sql_put(b, "(");
+    for (k = 0; k < u->count; k++) {
+        if (k) db_sql_put(b, ", ");
+        if (!u->aggregate) {
+            put_name(b, u->names[k]);
+            db_sql_put(b, " ");
+        }
+        db_sql_put(b, u->types[k]);
+    }
+    db_sql_put(b, ")\n");
+    if (!u->aggregate) {
+        db_sql_put(b, u->called ? "    CALLED ON NULL INPUT\n" : "    RETURNS NULL ON NULL INPUT\n");
+        db_sql_put(b, "    RETURNS ");
+        db_sql_put(b, u->returns);
+        db_sql_put(b, "\n    LANGUAGE ");
+        db_sql_put(b, u->language[0] ? u->language : "java");
+        db_sql_put(b, "\n    AS $$");
+        db_sql_put(b, u->body ? u->body : "");
+        db_sql_put(b, "$$;");
+        return;
+    }
+    db_sql_put(b, "    SFUNC ");
+    put_name(b, u->state_func);
+    db_sql_put(b, "\n    STYPE ");
+    db_sql_put(b, u->state_type);
+    if (u->final_func[0]) {
+        db_sql_put(b, "\n    FINALFUNC ");
+        put_name(b, u->final_func);
+    }
+    if (u->initcond) {
+        db_sql_put(b, "\n    INITCOND ");
+        db_sql_put(b, u->initcond);
+    }
+    db_sql_put(b, ";");
+}
+
+static void text_row(row_writer_t *w, const char *keyspace, const char *type, const char *name, const char *text);
+
+/* DESCRIBE's rows of a keyspace's functions (aggregate 0) or aggregates:
+ * names (statements 0) or statements, of one name or all; how many. */
+static size_t describe_routines(db_t *db, row_writer_t *w, int aggregate, const char *keyspace, const char *only,
+                                int statements)
+{
+    db_cql_udf_t *list;
+    size_t n, i, k, rows;
+    if (db_cql_udfs(db, &list, &n) != DB_OK) {
+        w->out->failed = 1;
+        return 0;
+    }
+    rows = 0;
+    for (i = 0; i < n; i++) {
+        db_sql_text_t text, name;
+        const db_cql_udf_t *u;
+        u = &list[i];
+        if (u->aggregate != aggregate || (keyspace && strcmp(u->keyspace, keyspace)) || (only && strcmp(u->name, only)))
+            continue;
+        memset(&text, 0, sizeof(text));
+        memset(&name, 0, sizeof(name));
+        text.db = name.db = db;
+        db_sql_put(&name, u->name);
+        db_sql_put(&name, "(");
+        for (k = 0; k < u->count; k++) {
+            if (k) db_sql_put(&name, ", ");
+            db_sql_put(&name, u->types[k]);
+        }
+        db_sql_put(&name, ")");
+        if (statements) routine_statement(&text, u);
+        text_row(w, u->keyspace, aggregate ? "aggregate" : "function", name.data ? name.data : "",
+                 statements ? (text.data ? text.data : "") : NULL);
+        if (text.failed || name.failed) w->out->failed = 1;
+        db_free(db, text.data);
+        db_free(db, name.data);
+        rows++;
+    }
+    db_cql_udfs_free(db, list, n);
+    return rows;
+}
+
 static void keyspace_rows(db_t *db, row_writer_t *w)
 {
     static const char *const replication[] = {
@@ -982,6 +1134,8 @@ db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, const char *o
     if (t->which == T_LOCAL) local_row(db, &w);
     else if (t->which == T_KEYSPACES) keyspace_rows(db, &w);
     else if (t->which == T_TYPES) type_rows(db, &w);
+    else if (t->which == T_FUNCTIONS || t->which == T_AGGREGATES)
+        routine_rows(db, &w, t->which == T_AGGREGATES, only_keyspace, only_table);
     else if (t->which == T_TABLES || t->which == T_COLUMNS || t->which == T_INDEXES || t->which == T_VIEWS) {
         db_table_t **list;
         size_t count;
@@ -1445,6 +1599,7 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
     w.column = 0;
     *shape = kind == DB_CQL_DESCRIBE_CLUSTER ? &describe_cluster :
              kind == DB_CQL_DESCRIBE_KEYSPACES || kind == DB_CQL_DESCRIBE_TABLES || kind == DB_CQL_DESCRIBE_TYPES ||
+             kind == DB_CQL_DESCRIBE_FUNCTIONS || kind == DB_CQL_DESCRIBE_AGGREGATES ||
              kind == DB_CQL_DESCRIBE_NOTHING ? &describe_names : &describe_statements;
     w.t = *shape;
     count = schema_count = 0;
@@ -1487,6 +1642,8 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
                 db_free(db, text.data);
             }
             type_rows_of(db, &w, ks, NULL);
+            (void)describe_routines(db, &w, 0, ks, NULL, 1);
+            (void)describe_routines(db, &w, 1, ks, NULL, 1);
             for (i = 0; i < count; i++) {
                 char tks[64], tname[64];
                 split_key(list[i]->name, tks, tname);
@@ -1510,6 +1667,18 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
             if (!keyspace || !strcmp(tks, keyspace)) text_row(&w, tks, "type", tname, NULL);
         }
         db_free(db, types);
+    } else if (kind == DB_CQL_DESCRIBE_FUNCTIONS || kind == DB_CQL_DESCRIBE_AGGREGATES) {
+        found = 1;
+        (void)describe_routines(db, &w, kind == DB_CQL_DESCRIBE_AGGREGATES, keyspace, NULL, 0);
+    } else if (kind == DB_CQL_DESCRIBE_FUNCTION || kind == DB_CQL_DESCRIBE_AGGREGATE) {
+        if (!describe_routines(db, &w, kind == DB_CQL_DESCRIBE_AGGREGATE, keyspace, name, 1) && !out->failed) {
+            sprintf(message, "User defined %s '%.60s.%.60s' not found",
+                    kind == DB_CQL_DESCRIBE_AGGREGATE ? "aggregate" : "function", keyspace, name);
+            db_free(db, list);
+            db_free(db, schemas);
+            return db_fail_state(db, "42000", DB_SYNTAX, 0, message);
+        }
+        found = 1;
     } else if (kind == DB_CQL_DESCRIBE_TYPE) {
         type_rows_of(db, &w, keyspace, name);
         if (!w.rows) {

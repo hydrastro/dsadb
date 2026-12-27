@@ -109,9 +109,9 @@ These match Cassandra:
   describe the database as a one-node Cassandra cluster would: one token
   owns the ring, every keyspace replicates as `SimpleStrategy` with one
   replica, and the schema version changes with the schema. Their rows come
-  from the catalog, `system_schema.types` and `views` included.
-  `system_schema`'s `functions`, `aggregates` and `triggers` are empty,
-  as is `system_virtual_schema`.
+  from the catalog, `system_schema.types`, `views`, `functions` and
+  `aggregates` included. `system_schema.triggers` is empty, as is
+  `system_virtual_schema`.
 - **Tuples and user types.** `tuple<...>` and `CREATE TYPE`, frozen or
   not, in columns, in lists and as map values;
   [tuples and user types](#tuples-and-user-types) has the details.
@@ -127,11 +127,15 @@ These match Cassandra:
   `vector<float, n>` and `vector<double, n>` with Cassandra 5's
   similarity functions and `ORDER BY ... ANN OF` on a vector index:
   [durations](#durations) and [vectors](#vectors).
-- **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `CLUSTER`,
-  `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i`,
-  `MATERIALIZED VIEW v` and `DESCRIBE name` answer as Cassandra 4's
-  server does: names, or the statements that make the objects again (a
-  keyspace's types before its tables, a table's indexes and views after
+- **User-defined functions and aggregates.** `CREATE FUNCTION ...
+  LANGUAGE java` and `CREATE AGGREGATE`, called like Cassandra's own
+  functions: [user-defined functions](#user-defined-functions-and-aggregates).
+- **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `FUNCTIONS`,
+  `AGGREGATES`, `CLUSTER`, `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`,
+  `FUNCTION f`, `AGGREGATE a`, `INDEX i`, `MATERIALIZED VIEW v` and
+  `DESCRIBE name` answer as Cassandra 4's server does: names, or the
+  statements that make the objects again (a keyspace's types, functions
+  and aggregates before its tables, a table's indexes and views after
   it), which cqlsh prints.
 
 These differ from Cassandra, because a dsadb row keeps one write time
@@ -152,8 +156,8 @@ collections nested in collections, sets of tuples or user types, tuples
 and user types in a primary key or as a map's key, static counters and,
 on tables with static columns, conditional statements, `INSERT JSON`,
 `DELETE ... USING TIMESTAMP` and `IN ?` on the key; materialized views
-of tables with static columns, user-defined functions and aggregates,
-roles, `SELECT JSON` of the system tables, `writetime` and `ttl` of a
+of tables with static columns, aggregates of collections, roles,
+`SELECT JSON` of the system tables, `writetime` and `ttl` of a
 non-frozen user type, and a bind marker for a `BATCH`'s own timestamp.
 Bind markers in a `BEGIN BATCH` text are the
 batch's parameters, in order, as in a protocol `BATCH`. A `double` or
@@ -529,6 +533,75 @@ UUID, the epoch, a vector of them); `mask_replace(v, r)`;
 the value's bytes by `SHA-256` or `MD5`, `SHA-1`, `SHA-384` and
 `SHA-512`. A null stays null.
 
+### User-defined functions and aggregates
+
+```sql
+CREATE FUNCTION ks.fact(n int) RETURNS NULL ON NULL INPUT RETURNS bigint LANGUAGE java
+AS $$ long r = 1; for (int i = 2; i <= n; i++) r *= i; return r; $$;
+
+CREATE FUNCTION avg_state(state tuple<int, bigint>, val int) CALLED ON NULL INPUT
+RETURNS tuple<int, bigint> LANGUAGE java
+AS $$ if (val != null) { state.setInt(0, state.getInt(0) + 1);
+      state.setLong(1, state.getLong(1) + val.intValue()); } return state; $$;
+CREATE FUNCTION avg_final(state tuple<int, bigint>) CALLED ON NULL INPUT RETURNS double LANGUAGE java
+AS $$ return state.getInt(0) == 0 ? null : Double.valueOf((double) state.getLong(1) / state.getInt(0)); $$;
+CREATE AGGREGATE average(int) SFUNC avg_state STYPE tuple<int, bigint> FINALFUNC avg_final INITCOND (0, 0);
+
+SELECT fact(n), ks.fact(3), average(v) FROM readings WHERE sensor = 7;
+```
+
+A function's Java is compiled when the function is made, into SQL/PSM:
+dsadb runs no JVM. The Java is the part UDFs are written in: blocks,
+`if`, `while`, `do`, `for` and for-each over a list, a set, a map's
+`keySet()`, `values()` or `entrySet()`, `break`, `continue`, `return`
+and `throw`, local variables, assignments with `+=` and the other
+compound operators, `++` and `--`, the ternary and casts; the methods of
+`String`, the boxed numbers, `BigDecimal`, `BigInteger`, `List`, `Set`,
+`Map`, `Map.Entry`, `TupleValue` and `UDTValue`, `Math`'s and the boxed
+types' static methods, and `udfContext`'s factories
+(`newReturnTupleValue()`, `newArgUDTValue("arg")`, ...). An `int`'s
+division goes toward zero, a `String` and a number concatenate as in
+Java, and Java's rule of reachable code applies: a body whose end can be
+reached without a `return` is refused ("This method must return a result
+of type Integer"), and so is a statement after a `return` ("Line 2:
+Unreachable code"). Java that is not in that part is refused when the
+function is made, as Cassandra refuses Java that does not compile:
+"Java source compilation failed: Line 1: ...". Other languages get
+Cassandra 5's refusal.
+
+A call is resolved as Cassandra resolves one: a name alone is the
+current keyspace's, `ks.name` another's; of overloads, the one whose
+argument types the call's match ("Ambiguous call" otherwise), each
+argument typed by its parameter. `RETURNS NULL ON NULL INPUT` gives null
+for a null argument without running the body; an empty list or set is
+null, as Cassandra keeps it. A `throw` stops the statement with
+Cassandra's message, "execution of 'ks.f[int]' failed:
+java.lang.IllegalStateException: ...", which a driver reads as its
+`FunctionFailure`, with the keyspace, function and argument types.
+
+An aggregate folds the rows in the order Cassandra reads them (by
+token, then each partition's clustering order), one call of its state
+function a row from `INITCOND` (or null), skipping a row with a null
+argument when the state function `RETURNS NULL ON NULL INPUT`, then its
+`FINALFUNC`; with `GROUP BY`, each group. It may sit beside native
+aggregates and `count(*)`.
+
+`CREATE OR REPLACE`, `IF NOT EXISTS`, `DROP FUNCTION f [(types)]` and
+`DROP AGGREGATE` check what Cassandra checks, with its messages: a
+replaced function keeps its return type and `ON NULL INPUT`, an
+aggregate's state and final functions must exist and stay while it does,
+and a `DROP` of an overloaded name names its types. The functions are
+`system_schema.functions` and `aggregates` rows, `DESCRIBE FUNCTION`s
+and schema changes of `FUNCTION` and `AGGREGATE` on the wire, so a
+driver's metadata has them. They are SQL functions of the keyspace's
+schema that keep their Java, so they survive a reopened database and a
+dump.
+
+Where Java's `int` would wrap around, SQL stops the statement with an
+error here; a null where Java would throw `NullPointerException`
+(arithmetic on a null argument of a `CALLED ON NULL INPUT` function) is
+null here.
+
 ### Indexes
 
 ```sql
@@ -765,6 +838,10 @@ metadata, token map and schema agreement come from the system tables.
   model;
 - the operators' and functions' columns: their types as Cassandra's
   table gives them and their names as Cassandra's;
+- user-defined functions and aggregates: their schema changes with
+  their argument types, a failure as `FunctionFailure` with its
+  keyspace, function and argument types, their columns, and
+  `system_schema.functions`;
 - the error codes, `Schema_change` and `Set_keyspace`;
 - the system tables against the tables made, and `DESCRIBE`, whose
   statements make the tables again;
@@ -785,7 +862,8 @@ statements bound by name for every type, tuples and user types (its own
 classes, a registered one, and its user type metadata), static columns
 in its metadata, the elements' times as lists, a materialized view and
 indexes of elements in its metadata and its queries, its `Duration` and
-vectors, `ANN OF` bound, a vector index in its metadata, paging and a page
+vectors, `ANN OF` bound, a vector index in its metadata, functions and
+aggregates in its metadata and its `FunctionFailure`, paging and a page
 resumed from its paging state,
 batches, conditional writes and their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
@@ -865,5 +943,14 @@ set among it), writes, reads, durations, vectors and `ANN OF`,
   every scalar type of random values both ways, and the masking
   functions against a model of random text, lengths and paddings, with
   `mask_hash`'s digests checked by Python's `hashlib`;
+- user-defined functions against a model of Java: random programs of
+  loops (`for`, for-each, `while`, `do`), `if`, `break`, `continue`,
+  early returns, compound assignments, `Math`'s functions, `String`'s
+  and `List`'s methods and Java's division, run over random rows; Java's
+  types and methods over every CQL type, collections, tuples and user
+  types; aggregates against Python's folds, over the table, by partition
+  and of one, in Cassandra's row order; `system_schema`, `DESCRIBE`,
+  overloads, `OR REPLACE`, the `DROP` rules and Cassandra's refusals;
 - a live directory reopened with its key layouts and types, user
-  types and tuples among them, a view and an index of elements.
+  types and tuples among them, a view, an index of elements, and
+  functions and aggregates (and a function read back from a dump).

@@ -110,7 +110,7 @@ enum {
     CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
     CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM, CQLF_DURATION, CQLF_DURATION_ADD, CQLF_VECTOR,
     CQLF_COLLECTION_COUNT, CQLF_COLLECTION_AGG, CQLF_MAP_PART, CQLF_AS_BLOB, CQLF_FROM_BLOB, CQLF_MASK_PART,
-    CQLF_MASK_HASH
+    CQLF_MASK_HASH, CQLF_EMPTY_NULL
 };
 
 static const struct {
@@ -146,7 +146,7 @@ static const struct {
     { "cql_collection_count", CQLF_COLLECTION_COUNT, 1, 1 }, { "cql_collection_agg", CQLF_COLLECTION_AGG, 3, 3 },
     { "cql_map_part", CQLF_MAP_PART, 4, 4 }, { "cql_as_blob", CQLF_AS_BLOB, 2, 2 },
     { "cql_from_blob", CQLF_FROM_BLOB, 3, 3 }, { "cql_mask_part", CQLF_MASK_PART, 5, 5 },
-    { "cql_mask_hash", CQLF_MASK_HASH, 2, 2 }
+    { "cql_mask_hash", CQLF_MASK_HASH, 2, 2 }, { "cql_empty_null", CQLF_EMPTY_NULL, 1, 1 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -237,6 +237,12 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         return DB_OK;
     case CQLF_COLLECTION_COUNT:
         *out = DB_INTEGER;
+        return DB_OK;
+    case CQLF_EMPTY_NULL:
+        /* The collection's type. */
+        *out = (int)args[0].u.basic.integer;
+        if (!db_is_collection((db_type_t)*out))
+            return db_fail(db, DB_TYPE, offset, "cql_empty_null takes a list or a set");
         return DB_OK;
     case CQLF_COLLECTION_AGG:
         /* An element's type. */
@@ -4588,13 +4594,14 @@ static db_status_t composite_op(db_stmt_t *s, const db_instruction_t *ins, int c
         return stored_value(s, ins->offset, et, etn, ins->result_type, t, from, to, out);
     }
     default: {
-        /* cql_part_set(v, type, i, x): a non-frozen user type's field set. */
+        /* cql_part_set(v, type, i, x): a non-frozen user type's field set;
+         * a tuple's element (all of a tuple's kept). */
         const char *t, *et;
         size_t end, from, from_at, to, etn, want, mark;
         int got;
-        if (p.kind != 'u' || args[2].type != DB_INTEGER || args[2].u.basic.integer < 0 ||
+        if ((p.kind != 'u' && p.kind != 't') || args[2].type != DB_INTEGER || args[2].u.basic.integer < 0 ||
             (size_t)args[2].u.basic.integer >= element_count(&p))
-            return composite_bad(s->db, ins->offset, &p, "a field of a user type");
+            return composite_bad(s->db, ins->offset, &p, "a field of a user type or tuple");
         want = (size_t)args[2].u.basic.integer;
         t = "";
         end = i = 0;
@@ -4606,14 +4613,14 @@ static db_status_t composite_op(db_stmt_t *s, const db_instruction_t *ins, int c
         for (k = 0; status == DB_OK && k < element_count(&p); k++) {
             got = args[0].type == DB_NULL ? 0 : next_element(t, end, &i, &from_at, &to);
             if (got < 0) { status = composite_bad(s->db, ins->offset, &p, "a JSON array"); break; }
-            if (k > want && !got) break;
+            if (k > want && !got && p.kind == 'u') break;
             if (k) db_sql_add(&b, ", ", 2);
             element_type(&p, k, &et, &etn, NULL, NULL);
             from = b.size;
             if (k == want) status = stored_of(s, ins->offset, et, etn, &args[3], &b, 0);
             else if (got) db_sql_add(&b, t + from_at, to - from_at);
             else db_sql_put(&b, "null");
-            if (!put_null(&b, from)) mark = b.size;
+            if (!put_null(&b, from) || p.kind == 't') mark = b.size;
         }
         b.size = mark;
         if (mark == 1 && !p.frozen) b.size = 0, db_sql_put(&b, "null");
@@ -6287,6 +6294,11 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return mask_part(s, ins, args, out);
     case CQLF_MASK_HASH:
         return mask_hash(s, ins, args, out);
+    case CQLF_EMPTY_NULL:
+        /* A list or set of no elements is null, as Cassandra keeps one
+         * that is not frozen. */
+        if (args[0].type != DB_NULL && db_collection_count(&args[0])) *out = args[0];
+        return DB_OK;
     default:
         break;
     }

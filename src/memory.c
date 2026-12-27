@@ -98,6 +98,8 @@ void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset
     char message[sizeof(db->error.message)], routine[64];
     size_t n, i;
     if (db->error.code == DB_NOMEM || db->error.code == DB_OK) return;
+    /* A CQL function's failure is named as Cassandra names it already. */
+    if (!strncmp(db->error.message, "execution of '", 14)) return;
     /* An overload is named as its routine. */
     n = db_routine_name_length(name);
     if (n < strlen(name) && n < sizeof(routine)) {

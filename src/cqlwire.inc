@@ -46,6 +46,7 @@ enum {
 #define CQLE_UNAUTHORIZED 0x2100
 #define CQLE_INVALID 0x2200
 #define CQLE_ALREADY 0x2400
+#define CQLE_FUNCTION_FAILURE 0x1400
 #define CQLE_UNPREPARED 0x2500
 
 typedef struct cql_prepared {
@@ -168,6 +169,43 @@ static void cql_error(client_t *c, unsigned stream, long code, const char *messa
         cql_string(&c->held, "");
         cql_string(&c->held, "");
     }
+    if (code == CQLE_FUNCTION_FAILURE) {
+        /* "execution of 'ks.name[t1, t2]' failed: ...": the keyspace, the
+         * function and its arguments' types. */
+        char keyspace[64], function[64], types[16][96];
+        const char *p, *dot, *open, *close;
+        size_t n, k;
+        keyspace[0] = function[0] = '\0';
+        n = 0;
+        p = message + 14;
+        dot = strchr(p, '.');
+        open = strchr(p, '[');
+        close = open ? strchr(open, ']') : NULL;
+        if (dot && open && close && dot < open && (size_t)(dot - p) < sizeof(keyspace) &&
+            (size_t)(open - dot - 1) < sizeof(function)) {
+            memcpy(keyspace, p, (size_t)(dot - p));
+            keyspace[dot - p] = '\0';
+            memcpy(function, dot + 1, (size_t)(open - dot - 1));
+            function[open - dot - 1] = '\0';
+            p = open + 1;
+            while (p < close && n < 16) {
+                const char *end;
+                int depth;
+                for (end = p, depth = 0; end < close && (depth || *end != ','); end++)
+                    depth += *end == '<' ? 1 : *end == '>' ? -1 : 0;
+                k = (size_t)(end - p) < sizeof(types[n]) - 1 ? (size_t)(end - p) : sizeof(types[n]) - 1;
+                memcpy(types[n], p, k);
+                types[n][k] = '\0';
+                n++;
+                p = end < close ? end + 1 : close;
+                while (*p == ' ') p++;
+            }
+        }
+        cql_string(&c->held, keyspace);
+        cql_string(&c->held, function);
+        cql_short(&c->held, (unsigned)n);
+        for (k = 0; k < n; k++) cql_string(&c->held, types[k]);
+    }
     cql_end(c, at);
 }
 
@@ -183,6 +221,8 @@ static void cql_state_error(client_t *c, const char *sqlstate, const char *messa
     else if (!strncmp(sqlstate, "28", 2)) code = CQLE_CREDENTIALS;
     else if (!strcmp(sqlstate, "08P01")) code = CQLE_PROTOCOL;
     else if (!strncmp(sqlstate, "53", 2)) code = CQLE_OVERLOADED;
+    else if (!strncmp(sqlstate, "38", 2) && message && !strncmp(message, "execution of '", 14))
+        code = CQLE_FUNCTION_FAILURE;
     else if (sqlstate[0] == '2' || !strncmp(sqlstate, "42", 2) || !strncmp(sqlstate, "44", 2) ||
              !strncmp(sqlstate, "0A", 2) || !strncmp(sqlstate, "3D", 2) || !strncmp(sqlstate, "3F", 2))
         code = CQLE_INVALID;
@@ -2086,6 +2126,45 @@ static void cql_no_rows(client_t *c, unsigned stream, db_stmt_t *stmt, const cha
     }
     rest = cql_word(rest, what);
     if (!strcmp(what, "custom")) rest = cql_word(rest, what);
+    if (!strcmp(what, "or")) {
+        rest = cql_word(rest, what);
+        rest = cql_word(rest, what);
+    }
+    if (!strcmp(what, "function") || !strcmp(what, "aggregate")) {
+        /* A function's or aggregate's change: its keyspace, its name and
+         * its arguments' types (cql.c's routine_changed). Nothing made
+         * (IF NOT EXISTS of one that is) or dropped: Void. */
+        const char *info;
+        char change[16], type[CQL_TYPE_ROOM];
+        size_t count, i;
+        info = db_cql_info(stmt, DB_CQL_TABLE);
+        if (!info) {
+            cql_int(&c->held, 0x0001);
+            cql_end(c, at);
+            return;
+        }
+        cql_line(info, 0, keyspace, 64);
+        cql_line(info, 1, name, 64);
+        cql_line(info, 2, change, sizeof(change));
+        for (count = 0; ; count++) {
+            const char *p;
+            size_t line;
+            for (p = info, line = 0; *p && line < count + 3; p++) if (*p == '\n') line++;
+            if (line < count + 3) break;
+        }
+        cql_int(&c->held, 0x0005);
+        cql_string(&c->held, !strcmp(word, "drop") ? "DROPPED" : change[0] ? "UPDATED" : "CREATED");
+        cql_string(&c->held, !strcmp(what, "function") ? "FUNCTION" : "AGGREGATE");
+        cql_string(&c->held, keyspace);
+        cql_string(&c->held, name);
+        cql_short(&c->held, (unsigned)count);
+        for (i = 0; i < count; i++) {
+            cql_line(info, i + 3, type, sizeof(type));
+            cql_string(&c->held, type);
+        }
+        cql_end(c, at);
+        return;
+    }
     cql_int(&c->held, 0x0005);
     if (!strcmp(what, "keyspace") || !strcmp(what, "schema")) {
         const char *after;
