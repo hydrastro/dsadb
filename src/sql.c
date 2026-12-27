@@ -10275,8 +10275,23 @@ static void table_parameters(parser_t *p, int reset)
             if (reset) p->stmt->ledger = 2;
             else {
                 advance(p);
-                p->stmt->ledger = ledger_choice(p, "ledger");
+                /* updatable: every version kept in a history (ledger.c). */
+                if (take_keyword(p, "updatable")) p->stmt->ledger = 3;
+                else if (p->token == TK_STRING && !p->binary && p->end - p->start == 11 &&
+                         text_is_word(p->sql + p->start + 1, 9, "updatable")) {
+                    advance(p);
+                    p->stmt->ledger = 3;
+                } else p->stmt->ledger = ledger_choice(p, "ledger");
             }
+        } else if (keyword(p, "ledger_history") && !reset && followed_by(p, TK_EQ, NULL)) {
+            /* The append-only ledger table to link as the history. */
+            advance(p);
+            advance(p);
+            if (p->stmt->kind != ST_TABLE_STORAGE) {
+                parse_fail(p, DB_SYNTAX, "ledger_history goes with ALTER TABLE ... SET (ledger = updatable)");
+                return;
+            }
+            p->stmt->new_name = relation_name(p, NULL);
         } else if (keyword(p, "ledger_id") && !reset && followed_by(p, TK_EQ, NULL)) {
             /* The number a dump gives the ledger table back (ledger.c). */
             unsigned long n;
@@ -10286,8 +10301,8 @@ static void table_parameters(parser_t *p, int reset)
             n = 0;
             if (p->token == TK_NUMBER && p->end - p->start <= 9)
                 for (i = p->start; i < p->end; i++) n = n * 10 + (unsigned long)(p->sql[i] - '0');
-            if (!n || p->stmt->kind != ST_CREATE) {
-                parse_fail(p, DB_SYNTAX, "ledger_id takes a positive number, in CREATE TABLE");
+            if (!n || (p->stmt->kind != ST_CREATE && p->stmt->kind != ST_TABLE_STORAGE)) {
+                parse_fail(p, DB_SYNTAX, "ledger_id takes a positive number, in CREATE or ALTER TABLE");
                 return;
             }
             p->stmt->ledger_id = n;

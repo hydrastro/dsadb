@@ -2819,7 +2819,7 @@ struct db_stmt {
     int temporary, on_commit_delete;   /* CREATE ... TEMPORARY TABLE, ON COMMIT DELETE ROWS. */
     int or_replace;                /* CREATE OR REPLACE VIEW */
     int storage_policy;            /* WITH (storage = ...) or SET: DB_STORAGE_* + 1; 0 none. */
-    int ledger;                    /* WITH (ledger = ...) or SET: 1 on, 2 off; 0 none. */
+    int ledger;                    /* WITH (ledger = ...) or SET: 1 on, 2 off, 3 updatable; 0 none. */
     int write_times;               /* WITH (write_times = ...) or SET: 1 on, 2 off; 0 none. */
     unsigned long ledger_id;       /* WITH (ledger_id = n): the ledger table's number, as dumps keep it. */
     char *partition_key_text;      /* WITH (partition_key = '...'): key_layout.c reads it. */
@@ -3678,6 +3678,7 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
 #define DB_RAW_VALUES 2
 #define DB_RAW_CELL ((size_t)-2)
 db_status_t db_raw_bits(db_stmt_t *stmt, int bits);
+db_status_t db_bind_typed(db_stmt_t *stmt, size_t index, const db_value_t *value);
 db_status_t db_fold_value(db_stmt_t *s, db_aggregate_t *agg, db_value_t *state, db_value_t value);
 /* An INTEGER's, or a whole BIGINT's that fits a long, value (value.c). */
 int db_value_long(const db_value_t *v, long *out);
@@ -3920,6 +3921,11 @@ int db_key_layout_need(db_stmt_t *s);
 db_status_t db_key_layout_follow(db_stmt_t *s);
 /* Ledger tables (ledger.c): tamper-evident tables that take inserts only. */
 int db_ledger_present(db_t *db);
+/* A ledger table's kind, 0 for any other table: an append-only one, an
+ * updatable one, or an updatable one's history (ledger.c). */
+#define DB_LEDGER_APPEND 1
+#define DB_LEDGER_UPDATABLE 2
+#define DB_LEDGER_HISTORY 3
 int db_is_ledger(db_t *db, db_table_t *t);
 /* write_times.c: CQL's write times and TTLs on a table. */
 unsigned long db_cell_id(const char *name);
@@ -3932,10 +3938,11 @@ db_status_t db_write_times_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
 db_status_t db_write_times_purge(db_t *db);
 int db_ledger_need(db_stmt_t *s);
 db_status_t db_ledger_follow(db_stmt_t *s);
-db_status_t db_ledger_set(db_t *db, db_table_t *t, int on);
+db_status_t db_ledger_set(db_stmt_t *s, db_table_t *t);
 db_status_t db_ledger_guard(db_stmt_t *s);
 db_status_t db_ledger_check(db_t *db, size_t mark);
 db_status_t db_ledger_ddl(db_t *db, db_table_t *t, db_sql_text_t *b);
+db_status_t db_ledger_link_ddl(db_t *db, const char *key, db_table_t *t, db_sql_text_t *b);
 db_status_t db_ledger_digest(db_stmt_t *s, db_value_t *out);
 db_status_t db_ledger_verify(db_stmt_t *s, const db_value_t *digest, db_value_t *out);
 db_status_t db_ledger_rows(db_t *db, db_table_t *view);

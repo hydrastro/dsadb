@@ -2157,9 +2157,11 @@ SELECT dsadb_ledger_verify(?);              -- the digest: 2 rows verified, or X
 SELECT * FROM dsadb_ledger;                 -- ledger_id, schemaname, relname, rows, hash
 ```
 
-A ledger table only ever gains rows, and whoever holds a digest of it
-can check that the rows the digest counted are all still there,
-unchanged and in their order: SQL Server's append-only ledger tables.
+An append-only ledger table only ever gains rows, and whoever holds a
+digest of it can check that the rows the digest counted are all still
+there, unchanged and in their order: SQL Server's append-only ledger
+tables. An [updatable ledger table](#updatable-ledger-tables) takes
+updates and deletes too and keeps every version its rows had.
 `WITH (ledger = on)` makes one, and `ALTER TABLE t SET (ledger = on)`
 turns a table into one, its rows so far the first. A ledger table stays
 one (`ledger = off` and `RESET (ledger)` are refused) and is never
@@ -2201,6 +2203,49 @@ not read ledgers (0A000). Hashing takes about half a microsecond per
 row. `tests/ledger.py` checks the hashes against a model of random
 tables and inserts, and the verdicts against tampered copies, edited
 digests, reopened files, restored dumps and concurrent sessions.
+
+### Updatable ledger tables
+
+```sql
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT, balance DECIMAL(12,2))
+  WITH (ledger = updatable);
+INSERT INTO accounts VALUES (1, 'alice', 10.00);
+UPDATE accounts SET balance = 5.00 WHERE id = 1;
+SELECT ledger_operation, id, balance FROM accounts_ledger;
+-- INSERT 1 10.00 / DELETE 1 10.00 / INSERT 1 5.00
+```
+
+An updatable ledger table takes UPDATE, DELETE, MERGE and upserts too,
+and keeps every version its rows had in its history: an append-only
+ledger table named after it (`accounts_ledger`, in its schema) of
+`ledger_operation` (`INSERT` or `DELETE`), `ledger_transaction` (the
+transaction's number, as `txid_current()` gives it) and its columns.
+As each statement ends, what it did goes there: for each row it
+changed, in ROW_ID order, a DELETE of the version the row had before
+the statement and an INSERT of the one it has after (an update is both;
+a row it put and took away again, or left as it was, adds nothing).
+Work rolled back leaves nothing there either. `ALTER TABLE t SET
+(ledger = updatable)` makes an ordinary table one, its rows the
+history's first INSERTs; a table stays the kind of ledger it is.
+
+The history is hashed as an append-only table is and stands for its
+table in digests and in `dsadb_ledger` (its rows and its hash).
+Verifying also replays the whole history, each INSERT adding a version
+and each DELETE taking one of those away, which must leave the table's
+rows exactly: a row changed, removed or added other than through the
+table fails with XX001, as an edited history does. Verifying holds
+about 50 bytes in memory for each of the table's rows. TRUNCATE, DROP
+COLUMN, SET DATA TYPE and an ADD COLUMN that fills the rows are refused
+(42809); a nullable ADD COLUMN and RENAME COLUMN reach the history too.
+Only its table writes a history (42809), which cannot be dropped while
+its table exists (2BP01); dropping the table leaves the history a ledger
+table of its own. A dump writes the table as an ordinary one and, after
+the rows of both, `ALTER TABLE t SET (ledger = updatable, ledger_history
+= h, ledger_id = n)`, which links them only when the history replays to
+the rows (42809 otherwise). `tests/ledger.py` runs random histories of
+inserts, updates, deletes, upserts, MERGEs, rollbacks and savepoints
+against a model of both tables, and verifies every digest it took
+against tampered copies, reopened files and restored dumps.
 
 ## Write times and TTLs
 

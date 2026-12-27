@@ -1257,6 +1257,14 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
         if (d.status == DB_OK) d.status = db_table_foreign_keys(db, o->key, o->t, &d.b);
         flush(&d);
     }
+    /* An updatable ledger table and its history, both with their rows,
+     * linked again (ledger.c). */
+    for (i = 0; d.status == DB_OK && i < d.count; i++) {
+        o = &d.objects[d.order[i]];
+        if (o->kind != OBJ_TABLE) continue;
+        d.status = db_ledger_link_ddl(db, o->key, o->t, &d.b);
+        flush(&d);
+    }
     for (i = 0; d.status == DB_OK && i < d.count; i++) {
         o = &d.objects[d.order[i]];
         if (o->kind != OBJ_MATVIEW) continue;

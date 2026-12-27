@@ -1439,6 +1439,12 @@ const char *db_cql_info(const db_stmt_t *stmt, int what)
 }
 size_t db_changes(const db_stmt_t *stmt) { return stmt != NULL ? stmt->changes : 0; }
 
+/* An internal caller's value as it is (ledger.c). */
+db_status_t db_bind_typed(db_stmt_t *stmt, size_t index, const db_value_t *value)
+{
+    return bind_value(stmt, index, value);
+}
+
 static db_status_t bind_value(db_stmt_t *stmt, size_t index, const db_value_t *value)
 {
     db_parameter_t *parameter;
@@ -11060,6 +11066,9 @@ static db_change_t *insert_to_extend(db_t *db, db_table_t *t, size_t position)
     if (last->kind != ST_INSERT || last->table != t || last->name != t->name || last->shape ||
         last->first + last->count != position || DB_VSIZE(&last->items) != last->count)
         return NULL;
+    /* An updatable ledger table's statements each keep their own, which
+     * its history is written from as each ends (ledger.c). */
+    if (db_ledger_present(db) && db_is_ledger(db, t) == DB_LEDGER_UPDATABLE) return NULL;
     return last;
 }
 
@@ -11094,6 +11103,8 @@ static db_status_t fast_insert(db_stmt_t *stmt)
     if (stmt->fast_insert != 1 || db->has_triggers || db->has_assertions || db->trigger_depth ||
         (db->live && (db->uncertain || db->read_store)) || db_ivm_reads(db, t))
         return DB_DONE;
+    /* An updatable ledger table's history is written as a statement ends. */
+    if (db_ledger_present(db) && db_is_ledger(db, t) == DB_LEDGER_UPDATABLE) return DB_DONE;
     /* The table as it is now: constraints and indexes come and go. */
     if (t->disk || t->detached || t->on_commit_delete || t->identity || t->sequence || t->view_text || t->info ||
         DB_VSIZE(&t->generated) || DB_VSIZE(&t->uniques) || DB_VSIZE(&t->checks) || DB_VSIZE(&t->indexes) ||

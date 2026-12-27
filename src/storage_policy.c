@@ -176,7 +176,7 @@ db_status_t db_table_storage_statement(db_stmt_t *s)
     }
     t = *found;
     status = db_check_owner(db, t->name);
-    if (status == DB_OK && s->ledger) status = db_ledger_set(db, t, s->ledger == 1);
+    if (status == DB_OK && s->ledger) status = db_ledger_set(s, t);
     if (status == DB_OK && (s->write_times || s->default_ttl)) status = db_write_times_set(s, t);
     if (status == DB_OK && s->cursor_flags) status = db_replica_identity_set(s, t);
     if (status != DB_OK || !s->storage_policy) return status;
