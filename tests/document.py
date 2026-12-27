@@ -14,6 +14,7 @@ Usage: document.py DSADB_MODULE.so [ROUNDS]
 """
 import importlib.util
 import json
+import math
 import os
 import random
 import sys
@@ -56,69 +57,232 @@ def get(doc, path):
     return True, node
 
 
-def eq(found, x, v):
+MISSING = object()
+
+
+def path_values(doc, path):
+    """MongoDB's values of a filter's path: (value, element) pairs, the
+    path through objects and through arrays to their objects (a numeric
+    name to an element too), MISSING where an object has no such member;
+    at the end an array counts as itself and as each of its elements."""
+    parts = path.split(".")
+    out = []
+
+    def walk(node, i):
+        if i == len(parts):
+            out.append((node, False))
+            if isinstance(node, list):
+                out.extend((e, True) for e in node)
+            return
+        part = parts[i]
+        if isinstance(node, dict):
+            if part in node:
+                walk(node[part], i + 1)
+            else:
+                out.append((MISSING, False))
+        elif isinstance(node, list):
+            before = len(out)
+            numeric = part.isdigit()
+            for k, e in enumerate(node):
+                if numeric and k == int(part):
+                    walk(e, i + 1)
+                if isinstance(e, dict):
+                    walk(e, i)
+            if len(out) == before:
+                out.append((MISSING, False))
+        else:
+            out.append((MISSING, False))
+
+    walk(doc, 0)
+    return out
+
+
+WRAPPERS = {"$date": "date", "$oid": "oid", "$numberDecimal": "decimal"}
+OTHER_WRAPPERS = ("$binary", "$timestamp", "$regularExpression", "$minKey", "$maxKey", "$code")
+
+
+def cls(v):
     if v is None:
-        return not found or x is None
-    if not found:
-        return False
-    if isinstance(v, bool):
-        return isinstance(x, bool) and x == v
-    if is_num(v):
-        return is_num(x) and x == v
-    return isinstance(x, str) and x == v
-
-
-def compare(found, x, op, v):
-    if not found:
-        return False
-    if is_num(v):
-        if not is_num(x):
-            return False
-    elif not isinstance(x, str):
-        return False
-    return {"$gt": x > v, "$gte": x >= v, "$lt": x < v, "$lte": x <= v}[op]
-
-
-def jtype(found, x):
-    if not found:
-        return None
-    if x is None:
         return "null"
-    if isinstance(x, bool):
-        return "boolean"
-    if is_num(x):
+    if isinstance(v, bool):
+        return "bool"
+    if is_num(v):
         return "number"
-    if isinstance(x, str):
+    if isinstance(v, str):
         return "string"
-    return "array" if isinstance(x, list) else "object"
+    if isinstance(v, list):
+        return "array"
+    if v:
+        first = next(iter(v))
+        if first in WRAPPERS:
+            return WRAPPERS[first]
+        if first in OTHER_WRAPPERS:
+            return "other"
+    return "object"
+
+
+def rank(v):
+    if v is MISSING:
+        return 0
+    if v is None:
+        return 1
+    if isinstance(v, bool):
+        return 6
+    if is_num(v):
+        return 2
+    if isinstance(v, str):
+        return 3
+    return 4 if isinstance(v, dict) else 5
+
+
+def cmp3(a, b):
+    return (a > b) - (a < b)
+
+
+def mongo_compare(a, b):
+    """MongoDB's order (dsadb_doc_compare): by rank, then numbers by
+    value, strings by code point, objects field by field (the value's
+    rank, the name, the value), arrays element by element."""
+    ra, rb = rank(a), rank(b)
+    if ra != rb:
+        return cmp3(ra, rb)
+    if ra in (0, 1):
+        return 0
+    if ra == 2:
+        return cmp3(float(a), float(b))
+    if ra in (3, 6):
+        return cmp3(a, b)
+    if ra == 4:
+        xs, ys = list(a.items()), list(b.items())
+        for (ka, va), (kb, vb) in zip(xs, ys):
+            c = cmp3(rank(va), rank(vb)) or cmp3(ka.encode(), kb.encode()) or mongo_compare(va, vb)
+            if c:
+                return c
+        return cmp3(len(xs), len(ys))
+    for x, y in zip(a, b):
+        c = mongo_compare(x, y)
+        if c:
+            return c
+    return cmp3(len(a), len(b))
+
+
+def class_compare(a, b, c):
+    if c in ("date", "oid"):
+        return mongo_compare(next(iter(a.values())), next(iter(b.values())))
+    if c == "decimal":
+        return cmp3(float(a["$numberDecimal"]), float(b["$numberDecimal"]))
+    return mongo_compare(a, b)
+
+
+def equals(x, v):
+    if x is MISSING:
+        return v is None
+    if cls(x) != cls(v):
+        return False
+    return class_compare(x, v, cls(x)) == 0
+
+
+def any_equals(cands, v):
+    return any(equals(x, v) for x, _ in cands)
+
+
+def is_operators(v):
+    return isinstance(v, dict) and bool(v) and next(iter(v)).startswith("$") and cls(v) == "object"
+
+
+TYPE_CODES = {1: "double", 2: "string", 3: "object", 4: "array", 5: "binData", 7: "objectId", 8: "bool", 9: "date",
+              10: "null", 11: "regex", 16: "int", 17: "timestamp", 18: "long", 19: "decimal", -1: "minKey",
+              127: "maxKey"}
+
+
+def type_matches(x, t):
+    if is_num(t):
+        t = TYPE_CODES[int(t)]
+    c = cls(x)
+    if t == "number":
+        return c in ("number", "decimal")
+    if t in ("double", "int", "long"):
+        if c != "number":
+            return False
+        # By the stored spelling: $inc writes 5.0 as 5.
+        integral = not isinstance(x, float) or x.is_integer()
+        if t == "double":
+            return not integral
+        return integral and ((abs(x) < 2 ** 31) == (t == "int"))
+    return {"string": c == "string", "object": c == "object", "array": isinstance(x, list), "bool": c == "bool",
+            "null": c == "null", "date": c == "date", "objectId": c == "oid", "decimal": c == "decimal"}.get(t, False)
+
+
+def truthy(v):
+    if isinstance(v, bool):
+        return v
+    if is_num(v):
+        return v != 0
+    return v is not None
+
+
+def elem_match(cands, spec):
+    value_form = is_operators(spec) and next(iter(spec)) not in ("$and", "$or", "$nor")
+    for x, element in cands:
+        if element or not isinstance(x, list):
+            continue
+        for e in x:
+            if value_form and operators_match([(e, False)], spec):
+                return True
+            if not value_form and isinstance(e, dict) and matches(e, spec):
+                return True
+    return False
+
+
+def operator_match(cands, op, v):
+    if op == "$eq":
+        return any_equals(cands, v)
+    if op == "$ne":
+        return not any_equals(cands, v)
+    if op in ("$gt", "$gte", "$lt", "$lte"):
+        if v is None:
+            return False if op in ("$gt", "$lt") else any_equals(cands, v)
+        for x, _ in cands:
+            if x is MISSING or cls(x) != cls(v):
+                continue
+            c = class_compare(x, v, cls(v))
+            if {"$gt": c > 0, "$gte": c >= 0, "$lt": c < 0, "$lte": c <= 0}[op]:
+                return True
+        return False
+    if op == "$in":
+        return any(any_equals(cands, i) for i in v)
+    if op == "$nin":
+        return not any(any_equals(cands, i) for i in v)
+    if op == "$all":
+        if not v:
+            return False
+        return all(elem_match(cands, i["$elemMatch"]) if is_operators(i) else any_equals(cands, i) for i in v)
+    if op == "$exists":
+        there = any(x is not MISSING for x, _ in cands)
+        want = truthy(v) or isinstance(v, (str, dict, list))
+        return there == want
+    if op == "$type":
+        ts = v if isinstance(v, list) else [v]
+        return any(x is not MISSING and any(type_matches(x, t) for t in ts) for x, _ in cands)
+    if op == "$size":
+        return any(not element and isinstance(x, list) and len(x) == v for x, element in cands)
+    if op == "$elemMatch":
+        return elem_match(cands, v)
+    if op == "$not":
+        return not operators_match(cands, v)
+    if op == "$mod":
+        d, r = math.trunc(v[0]), math.trunc(v[1])
+        return any(is_num(x) and math.fmod(math.trunc(x), d) == r for x, _ in cands)
+    raise AssertionError(op)
+
+
+def operators_match(cands, ops):
+    return all(operator_match(cands, op, v) for op, v in ops.items())
 
 
 def field_matches(doc, path, cond):
-    found, x = get(doc, path)
-    if not (isinstance(cond, dict) and cond and next(iter(cond)).startswith("$")):
-        return eq(found, x, cond)
-    for op, v in cond.items():
-        if op == "$eq":
-            ok = eq(found, x, v)
-        elif op == "$ne":
-            ok = not eq(found, x, v)
-        elif op in ("$gt", "$gte", "$lt", "$lte"):
-            ok = compare(found, x, op, v)
-        elif op == "$in":
-            ok = any(eq(found, x, i) for i in v)
-        elif op == "$nin":
-            ok = not any(eq(found, x, i) for i in v)
-        elif op == "$exists":
-            ok = (jtype(found, x) is not None) == (v not in (False, 0, None))
-        elif op == "$type":
-            ok = jtype(found, x) == {"int": "number", "double": "number", "bool": "boolean"}.get(v, v)
-        elif op == "$not":
-            ok = not field_matches(doc, path, v)
-        else:
-            raise AssertionError(op)
-        if not ok:
-            return False
-    return True
+    cands = path_values(doc, path)
+    return operators_match(cands, cond) if is_operators(cond) else any_equals(cands, cond)
 
 
 def matches(doc, f):
@@ -136,7 +300,24 @@ def matches(doc, f):
     return True
 
 
+def jtype(found, x):
+    if not found:
+        return None
+    if x is None:
+        return "null"
+    if isinstance(x, bool):
+        return "boolean"
+    if is_num(x):
+        return "number"
+    if isinstance(x, str):
+        return "string"
+    return "array" if isinstance(x, list) else "object"
+
+
 def spelling(x):
+    # A number as the table spells it: $inc writes 5.0 as 5.
+    if isinstance(x, float) and x.is_integer():
+        return str(int(x))
     return json.dumps(x)
 
 
@@ -221,6 +402,73 @@ def unset_path(doc, path):
         del parent[parts[-1]]
 
 
+class ModelError(Exception):
+    pass
+
+
+def new_array(op, old, operand):
+    """The array an array update operator makes (dsadb_doc_array_update)."""
+    if old is not MISSING and not isinstance(old, list):
+        raise ModelError(op)
+    old = [] if old is MISSING else list(old)
+    if op in ("$push", "$addToSet"):
+        values = operand["$each"] if isinstance(operand, dict) and "$each" in operand else [operand]
+        if op == "$addToSet":
+            added = []
+            for v in values:
+                if not any(mongo_compare(v, x) == 0 for x in old + added):
+                    added.append(v)
+            return old + added
+        position = operand.get("$position") if isinstance(operand, dict) and "$each" in operand else None
+        at = len(old) if position is None else max(0, len(old) + position) if position < 0 else min(position, len(old))
+        out = old[:at] + list(values) + old[at:]
+        slice_ = operand.get("$slice") if isinstance(operand, dict) and "$each" in operand else None
+        if slice_ is not None:
+            out = out[:slice_] if slice_ >= 0 else out[len(out) + slice_:] if -slice_ < len(out) else out
+        return out
+    if op == "$pull":
+        if is_operators(operand):
+            return [e for e in old if not operators_match([(e, False)], operand)]
+        if isinstance(operand, dict) and cls(operand) == "object":
+            return [e for e in old if not (isinstance(e, dict) and matches(e, operand))]
+        return [e for e in old if mongo_compare(e, operand) != 0]
+    if op == "$pullAll":
+        return [e for e in old if not any(mongo_compare(e, x) == 0 for x in operand)]
+    return old[:-1] if operand == 1 else old[1:]
+
+
+def array_update(doc, op, path, operand):
+    """An array update at a dotted path: missing objects made for $push
+    and $addToSet; a path through a value that is no object, or an
+    array's missing element, leaves the document as it was."""
+    parts = path.split(".")
+    node = doc
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        if isinstance(node, dict):
+            if part not in node:
+                if op in ("$push", "$addToSet"):
+                    cur = node
+                    for name in parts[i:-1]:
+                        cur[name] = {}
+                        cur = cur[name]
+                    cur[parts[-1]] = new_array(op, MISSING, operand)
+                return
+            if last:
+                node[part] = new_array(op, node[part], operand)
+                return
+            node = node[part]
+        elif isinstance(node, list):
+            if not part.isdigit() or int(part) >= len(node):
+                return
+            if last:
+                node[int(part)] = new_array(op, node[int(part)], operand)
+                return
+            node = node[int(part)]
+        else:
+            return
+
+
 def apply_update(doc, update):
     for op, fields in update.items():
         for path, v in fields.items():
@@ -228,10 +476,12 @@ def apply_update(doc, update):
                 set_path(doc, path, json.loads(json.dumps(v)))
             elif op == "$unset":
                 unset_path(doc, path)
-            else:
+            elif op == "$inc":
                 found, x = get(doc, path)
                 if not found or is_num(x):
                     set_path(doc, path, float((x if found else 0) + v))
+            else:
+                array_update(doc, op, path, json.loads(json.dumps(v)))
 
 
 # ---- random data -------------------------------------------------------------
@@ -253,6 +503,28 @@ def document(rng):
     return {f: doc_value(rng) for f in rng.sample(FIELDS, rng.randint(1, 5))}
 
 
+def array_operand(rng, op):
+    if op == "$pop":
+        return rng.choice([1, -1])
+    if op == "$pullAll":
+        return [scalar(rng) for _ in range(rng.randint(0, 2))]
+    if op == "$pull":
+        k = rng.random()
+        if k < 0.5:
+            return scalar(rng)
+        if k < 0.8:
+            return {rng.choice(["$gte", "$lt", "$ne"]): comparable(rng)}
+        return {rng.choice(FIELDS): scalar(rng)}
+    if rng.random() < 0.6:
+        return doc_value(rng)
+    each = {"$each": [doc_value(rng) for _ in range(rng.randint(0, 3))]}
+    if op == "$push" and rng.random() < 0.5:
+        each["$position"] = rng.randint(-2, 3)
+    if op == "$push" and rng.random() < 0.4:
+        each["$slice"] = rng.randint(-3, 3)
+    return each
+
+
 def path(rng):
     p = rng.choice(FIELDS)
     if rng.random() < 0.25:
@@ -268,9 +540,32 @@ def condition(rng, depth=0):
     k = rng.random()
     if k < 0.3:
         return scalar(rng)
+    if k < 0.36:
+        # A whole object or array, equal as MongoDB compares them.
+        return rng.choice([{"a": 1}, {"b": "x"}, [], [1, "a"], [0, 1], ["a", "b"], {}])
     ops = {}
     for _ in range(rng.randint(1, 2)):
-        op = rng.choice(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type", "$not"])
+        op = rng.choice(["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type", "$not",
+                         "$size", "$all", "$elemMatch", "$mod", "$type"])
+        if op == "$size":
+            ops[op] = rng.randint(0, 3)
+            continue
+        if op == "$all":
+            ops[op] = [scalar(rng) for _ in range(rng.randint(0, 2))]
+            if rng.random() < 0.2:
+                ops[op].append({"$elemMatch": {"$gte": comparable(rng)}})
+            continue
+        if op == "$elemMatch":
+            if depth > 1:
+                continue
+            if rng.random() < 0.5:
+                ops[op] = {rng.choice(["$gt", "$lt", "$eq", "$ne"]): comparable(rng)}
+            else:
+                ops[op] = filt(rng, depth + 2) or {"a": scalar(rng)}
+            continue
+        if op == "$mod":
+            ops[op] = [rng.choice([2, 3, -2]), rng.choice([0, 1])]
+            continue
         if op in ("$eq", "$ne"):
             ops[op] = scalar(rng)
         elif op in ("$in", "$nin"):
@@ -278,12 +573,13 @@ def condition(rng, depth=0):
         elif op == "$exists":
             ops[op] = rng.choice([True, False, 1, 0])
         elif op == "$type":
-            ops[op] = rng.choice(["number", "string", "object", "array", "bool", "null", "int", "double"])
+            ops[op] = rng.choice(["number", "string", "object", "array", "bool", "null", "int", "double", "long", 2,
+                                  ["string", "null"]])
         elif op == "$not":
             if depth > 1:
                 continue
             inner = condition(rng, depth + 1)
-            if not isinstance(inner, dict):
+            if not is_operators(inner):
                 inner = {"$eq": inner}
             ops[op] = inner
         else:
@@ -376,16 +672,31 @@ def main():
                 elif k < 0.78:
                     f = filt(rng)
                     update = {}
-                    for op in rng.sample(["$set", "$unset", "$inc"], rng.randint(1, 2)):
-                        update[op] = {path(rng): (doc_value(rng) if op == "$set" else
-                                                  rng.choice([1, 2.5, -4]) if op == "$inc" else "")}
+                    for op in rng.sample(["$set", "$unset", "$inc", "$push", "$addToSet", "$pull", "$pullAll",
+                                          "$pop"], rng.randint(1, 2)):
+                        update[op] = {path(rng): array_operand(rng, op) if op not in ("$set", "$unset", "$inc") else
+                                      doc_value(rng) if op == "$set" else
+                                      rng.choice([1, 2.5, -4]) if op == "$inc" else ""}
                     one = rng.random() < 0.4
                     q = "db.c.%s(%s, %s)" % ("updateOne" if one else "updateMany", shell(f), shell(update))
                     CONTEXT["query"] = q
-                    db.execute(q)
                     hit = [i for i in sorted(docs) if matches(docs[i], f)]
-                    for i in hit[:1] if one else hit:
-                        apply_update(docs[i], update)
+                    after = json.loads(json.dumps(docs))
+                    after = {int(i): d for i, d in after.items()}
+                    try:
+                        for i in hit[:1] if one else hit:
+                            apply_update(after[i], update)
+                        failing = False
+                    except ModelError:
+                        failing = True
+                    try:
+                        db.execute(q)
+                        refused = False
+                    except dsadb.Error:
+                        refused = True
+                    check(refused, failing, "an array update of a value that is no array is refused")
+                    if not failing:
+                        docs = after
                     check(read_all(db), docs, "update")
                 elif k < 0.85:
                     f = filt(rng)
@@ -451,11 +762,19 @@ def errors(dsadb):
     db = dsadb.connect()
     db.execute("db.createCollection('c')")
     for bad, fragment in (("db.c.find({a: {$regex: 'x'}})", "does not support"),
-                          ("db.c.find({a: {b: 1}})", "whole object"),
+                          ("db.c.find({a: {$size: -1}})", "whole number"),
+                          ("db.c.find({a: {$mod: [0, 1]}})", "by zero"),
+                          ("db.c.find({a: {$type: 'nothing'}})", "type's name"),
+                          ("db.c.find({a: {$not: 1}})", "object of operators"),
+                          ("db.c.find({a: {$elemMatch: 1}})", "takes an object"),
+                          ("db.c.find({a: {$all: 1}})", "take an array"),
                           ("db.c.find({a: 1}).foo(1)", "sort"),
                           ("db.c.insertOne([1])", "object"),
                           ("db.c.insertOne({a: 'x\\q'})", "escape"),
-                          ("db.c.updateMany({}, {$push: {a: 1}})", "does not support"),
+                          ("db.c.updateMany({}, {$rename: {a: 'b'}})", "does not support"),
+                          ("db.c.updateMany({}, {$pop: {a: 2}})", "1 or -1"),
+                          ("db.c.updateMany({}, {$pullAll: {a: 1}})", "takes an array"),
+                          ("db.c.updateMany({}, {$push: {a: {$each: [1], $sort: 1}}})", "$each"),
                           ("db.c.bogus()", "unknown method"),
                           ("db.c.find({a: 1}) junk", "extra text"),
                           ("db.c.insertOne({a: 1} ", "expected"),

@@ -15,8 +15,12 @@ db.users.find({age: {$gte: 30}, "address.city": "London"}).sort({age: -1}).skip(
 db.users.findOne({name: "Cy"});
 db.users.countDocuments({age: {$exists: true}});
 
+db.users.find({tags: "math"});                        // an array holding "math"
+db.users.find({tags: {$all: ["math", "art"]}, scores: {$elemMatch: {$gte: 80, $lt: 90}}});
+
 db.users.updateMany({name: "Ada"}, {$set: {"address.city": "Paris"}, $inc: {visits: 1}, $unset: {tags: ""}});
-db.users.updateOne({name: "Cy"}, {$set: {age: 31}});
+db.users.updateOne({name: "Cy"}, {$set: {age: 31}, $push: {tags: {$each: ["chess", "go"], $slice: -5}}});
+db.users.updateMany({}, {$pull: {tags: "go"}, $addToSet: {roles: "user"}});
 db.users.replaceOne({name: "Bob"}, {name: "Bob", age: 30});
 db.users.deleteOne({age: {$lt: 18}});
 db.users.deleteMany({});
@@ -51,24 +55,33 @@ Documents are stored as strict JSON with their numbers spelled as given.
 
 ## Filters
 
+Filters read documents as MongoDB's do. A field's value is found through
+objects, and through an array to each of its objects (`"items.price"` of
+`{items: [{price: 5}, {price: 9}]}` is 5 and 9; a number names an
+element too: `"items.0.price"`), and a value that is an array counts as
+itself and as each of its elements: `{tags: "math"}` matches
+`["math", "art"]`, `{tags: ["math", "art"]}` the array itself.
+
 | | |
 | --- | --- |
-| `{field: value}`, `$eq`, `$ne` | equality of the same JSON type: `{age: 30}` matches the number 30, not the string `"30"`; `{x: null}` matches a null or a missing `x`; `$ne` matches a missing field |
-| `$gt`, `$gte`, `$lt`, `$lte` | numbers with numbers, strings with strings (by code point) |
+| `{field: value}`, `$eq`, `$ne` | equality of the same kind: `{age: 30}` matches the number 30 (or 30.0), not the string `"30"`; `{x: null}` matches a null or a missing `x`; an object or an array equals one with the same fields in the same order, or the same elements; `$ne` matches what `$eq` does not |
+| `$gt`, `$gte`, `$lt`, `$lte` | values of the same kind: numbers with numbers, strings with strings (by code point), dates, ObjectIds and decimals each with their own, objects, arrays and Booleans with theirs |
 | `$in`, `$nin` | any of the values, as `$eq` (and `$nin` as `$ne`) |
+| `$all` | every value (or `{$elemMatch: ...}`) |
+| `$size` | an array of that length |
+| `$elemMatch` | an element meeting every condition: operators of its value (`{$gte: 80, $lt: 90}`), or a filter of an object element |
 | `$exists` | the field is there (a null counts) |
-| `$type` | `number` (and `int`, `long`, `double`, `decimal`), `string`, `object`, `array`, `bool`, `null` |
+| `$type` | `double`, `int`, `long`, `decimal`, `number`, `string`, `object`, `array`, `bool`, `null`, `date`, `objectId`, `binData`, `regex`, `timestamp`, their numbers, or an array of them |
 | `$not` | the field's operators, negated |
+| `$mod` | `[divisor, remainder]` of the number's whole part |
 | `$and`, `$or`, `$nor` | at the top of a filter or nested |
+| `$expr` | an [aggregation expression](#the-aggregation-pipeline)'s truth, at the top of a filter |
 
-Dotted names reach into objects (`"address.city"`) and arrays by
-position (`"tags.0"`). Arrays are matched as values: `{tags: "math"}`
-does not look inside an array `tags`, and comparing a field with a
-whole object or array is an error, as are `$regex`, `$elemMatch` and the
-other operators not listed.
+`$regex`, `$text`, `$where` and the geospatial operators are errors.
 
 `sort` orders across types as MongoDB does (null or missing, numbers,
-strings, objects, arrays, Booleans), then within the type, then by `id`.
+strings, objects, arrays, Booleans), then within the type, then by `id`;
+an array sorts as an array, not by its least or greatest element.
 
 ## Updates
 
@@ -78,6 +91,21 @@ strings, objects, arrays, Booleans), then within the type, then by `id`.
 missing array slot, or passes through a value that is no object, leaves
 the document unchanged. `updateOne`, `replaceOne` and `deleteOne` act on
 the first matching document by `id`.
+
+The array operators change an array, or make one where the field is
+missing:
+
+| | |
+| --- | --- |
+| `$push` | appends a value, or `{$each: [...]}` with `$position` (where, from the end when negative) and `$slice` (the first n, or the last when negative) |
+| `$addToSet` | appends a value, or each of `$each`, not equal to an element already there |
+| `$pull` | removes the elements equal to a value, meeting operators (`{$gte: 6}`), or, for an object of fields, the object elements that filter matches |
+| `$pullAll` | removes the elements equal to any of the values |
+| `$pop` | removes the last element (1) or the first (-1) |
+
+One of them on a field that holds anything but an array (null
+too) is an error, and the update changes no document. The operators run
+in the order written, each on the result of the one before.
 
 The SQL functions behind them are usable directly:
 
@@ -162,6 +190,9 @@ SELECT dsadb_doc_matches('[1, 2]', '[2, 3]');               -- true
 | `dsadb_doc_if_null(a, b)`, `dsadb_doc_to_string(j)`, `dsadb_doc_to_number(j, whole)` | `$ifNull`, `$toString`, `$toDouble` and `$toInt` |
 | `dsadb_doc_round(x, places)`, `dsadb_doc_check(x, code)` | rounding half to even; `x` if a whole number (1) or a whole number not below 0 (2) |
 | `dsadb_doc_matches(local, foreign)` | `$lookup`'s equality |
+| `dsadb_doc_filter(doc, filter)` | a filter's truth of a document, MongoDB's way (find's filters of fields that may hold arrays) |
+| `dsadb_doc_push(a, values [, position, slice])`, `dsadb_doc_add_to_set(a, values)`, `dsadb_doc_pull(a, condition)`, `dsadb_doc_pull_all(a, values)`, `dsadb_doc_pop(a, end)` | the array an array update operator makes |
+| `dsadb_doc_array_update(doc, op, path, operand [, position, slice])` | the document with one of them applied at a path |
 
 ## Indexes
 
@@ -170,6 +201,17 @@ equality with strings and Booleans and `$in` of strings;
 `createIndex({field: 1}, {kind: "number"})` indexes its number, which
 serves numeric equality and ranges. Both are expression indexes the
 planner picks like any other; `EXPLAIN` on the equivalent SQL shows them.
+
+An index of a field's value answers a filter only while the field holds
+no arrays. So `createIndex`, when no document holds an array on the
+field's path, adds a CHECK named `"<collection>.<field> scalar"` that
+keeps it so, and filters of that field read it as the index does. A
+write of this API that puts an array there (`$push`, an array `$set`, a
+document inserted with one) drops the CHECK first: from then on the
+field is read MongoDB's way, its elements matched, and the index no
+longer answers those filters (MongoDB's multikey indexes, which index
+each element, are not here). A plain SQL write of such an array fails
+on the CHECK while it is there.
 
 100,000 documents `{name, age, city}` through the Python module (which
 keeps a call prepared, rewrite included, by its text), before and after
@@ -233,6 +275,12 @@ server refuses it; so are update pipelines, `$out` and `$merge` (the
 pipeline only reads), `explain`, SCRAM logins and compressed messages.
 
 ## Tests
+
+`tests/document.py` runs random documents (arrays and nested objects
+among them) through random filters of every operator, sorts, updates of
+every operator (an array one on a field that holds no array refused),
+deletes, indexes made and dropped, reopenings and a dump, against a model
+of these rules.
 
 `tests/aggregate.py` runs random pipelines of every stage, with random
 expressions of every operator, over random collections (numbers,

@@ -1044,7 +1044,8 @@ typedef enum db_op {
      * JSON text (NULL: missing) in MongoDB's meaning. */
     OP_DOC_RANK, OP_DOC_COMPARE, OP_DOC_NUMBER, OP_DOC_STRING, OP_DOC_TRUTH, OP_DOC_TYPE, OP_DOC_CHECK,
     OP_DOC_ROUND, OP_DOC_SIZE, OP_DOC_ELEMENT, OP_DOC_IN, OP_DOC_CONCAT, OP_DOC_IF_NULL, OP_DOC_TO_STRING,
-    OP_DOC_TO_NUMBER, OP_DOC_MATCHES
+    OP_DOC_TO_NUMBER, OP_DOC_MATCHES, OP_DOC_FILTER, OP_DOC_PUSH, OP_DOC_ADD_TO_SET, OP_DOC_PULL, OP_DOC_PULL_ALL,
+    OP_DOC_POP, OP_DOC_ARRAY_UPDATE
 } db_op_t;
 
 #define DB_JSON_ERROR 1
@@ -1058,7 +1059,7 @@ typedef enum db_op {
 #define DB_JSON_ARRAY_EMPTY 256
 #define DB_JSON_OBJECT_EMPTY 512
 #define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_REMOVE)
-#define DB_DOC_OP(op) ((op) >= OP_DOC_RANK && (op) <= OP_DOC_MATCHES)
+#define DB_DOC_OP(op) ((op) >= OP_DOC_RANK && (op) <= OP_DOC_ARRAY_UPDATE)
 #define DB_JSONB_OP(op) ((op) >= OP_JSONB_GET && (op) <= OP_TO_JSONB)
 /* JSONB's reads that never fail: NULL, not an error, when nothing is there. */
 #define DB_JSONB_READ(op) (((op) >= OP_JSONB_GET && (op) <= OP_JSONB_EXISTS_ALL) || (op) == OP_JSONB_TYPEOF || \

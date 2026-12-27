@@ -19,7 +19,9 @@
  * SQL as literals; names go in as quoted identifiers. */
 #include "internal.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- a relaxed JSON reader ------------------------------------------- */
@@ -42,6 +44,9 @@ typedef struct dparse {
     size_t error_at;
     const char *column;            /* The documents' column filters read: doc, or a stage's sN.doc. */
     unsigned aliases;              /* The aggregation pipeline's aliases, counted. */
+    const char *collection;        /* The call's collection. */
+    char drops[32][64];            /* The guards (CHECKs) a write drops first. */
+    size_t drop_count;
 } dparse_t;
 
 /* The kinds of SQL an aggregation expression compiles to (the pipeline,
@@ -649,6 +654,8 @@ static int put_compare(dparse_t *p, db_sql_text_t *b, const char *field, const c
     }
 }
 
+static void put_name(db_sql_text_t *b, const char *name);
+
 static int put_filter(dparse_t *p, db_sql_text_t *b, const dnode_t *f);
 
 static void put_not(db_sql_text_t *b)
@@ -726,6 +733,396 @@ static int put_field(dparse_t *p, db_sql_text_t *b, const char *field, const dno
     return 1;
 }
 
+/* ---- fields that hold no arrays ------------------------------------------ *
+ *
+ * MongoDB's filters find a value in an array as in a field, {tags: "a"}
+ * matching ["a", "b"], and a path goes through arrays to their objects:
+ * dsadb_doc_filter (docvalue.c) reads a filter so. An index of a field's
+ * text or number answers a filter only where the field holds no arrays,
+ * so createIndex keeps an indexed field free of them while it is: a CHECK
+ * named "<collection>.<field> scalar" that no value on the path is an
+ * array. There a filter's SQL reads the field directly, as the index does;
+ * a write of this API that puts an array there drops the CHECK first, the
+ * field read MongoDB's way from then on. */
+
+#define GUARD_SUFFIX " scalar"
+#define GUARDS_MAX 32
+
+/* The collection's table, as a statement names it: the session's
+ * temporary one, else its schema's, else public's. */
+static const db_table_t *collection_table(dparse_t *p, const char *name)
+{
+    char key[96];
+    const char *k, *schema;
+    db_table_t **found;
+    db_t *db;
+    db = p->db;
+    if (db->temp_id && strlen(name) < 32) {
+        sprintf(key, "pg_temp_%lu.", db->temp_id);
+        strcat(key, name);
+        k = key;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (found) return *found;
+    }
+    schema = db_name_schema(db);
+    if (schema && strlen(schema) + 1 + strlen(name) <= 63) {
+        strcpy(key, schema);
+        strcat(key, ".");
+        strcat(key, name);
+        k = key;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (found) return *found;
+    }
+    k = name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+    return found ? *found : NULL;
+}
+
+/* "<collection>.<path> scalar" into out (64 bytes); 0 when longer. */
+static int guard_name(char *out, const char *collection, const char *path)
+{
+    if (strlen(collection) + 1 + strlen(path) + strlen(GUARD_SUFFIX) > 63) return 0;
+    strcpy(out, collection);
+    strcat(out, ".");
+    strcat(out, path);
+    strcat(out, GUARD_SUFFIX);
+    return 1;
+}
+
+/* A path a guard can keep: names, none of them a number. */
+static int plain_path(const char *path)
+{
+    const char *c, *start;
+    int digits;
+    if (!*path) return 0;
+    for (start = c = path, digits = 1;; c++) {
+        if (*c == '.' || !*c) {
+            if (c == start || digits) return 0;
+            if (!*c) return 1;
+            start = c + 1;
+            digits = 1;
+        } else if (*c < '0' || *c > '9')
+            digits = 0;
+    }
+}
+
+static int has_check(const db_table_t *t, const char *name)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->checks); i++) {
+        const db_check_t *c;
+        c = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);
+        if (c->name && !strcmp(c->name, name)) return 1;
+    }
+    return 0;
+}
+
+/* Whether the base documents' path holds no arrays: its guard is there. */
+static int guarded(dparse_t *p, const char *path)
+{
+    char name[64];
+    const db_table_t *t;
+    if (p->column || !p->collection || !plain_path(path) || !guard_name(name, p->collection, path)) return 0;
+    t = collection_table(p, p->collection);
+    return t && has_check(t, name);
+}
+
+/* The guards' paths (in their CHECKs' names), into paths[]. */
+static size_t guard_paths(dparse_t *p, const char *collection, const char **paths, size_t *sizes)
+{
+    const db_table_t *t;
+    size_t i, n, c, s;
+    t = collection_table(p, collection);
+    if (!t) return 0;
+    c = strlen(collection);
+    s = strlen(GUARD_SUFFIX);
+    for (n = 0, i = 0; i < ds_vec_size((ds_vec_t *)&t->checks) && n < GUARDS_MAX; i++) {
+        const db_check_t *k;
+        size_t len;
+        k = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);
+        if (!k->name) continue;
+        len = strlen(k->name);
+        if (len <= c + 1 + s || strncmp(k->name, collection, c) || k->name[c] != '.' ||
+            strcmp(k->name + len - s, GUARD_SUFFIX))
+            continue;
+        paths[n] = k->name + c + 1;
+        sizes[n++] = len - c - 1 - s;
+    }
+    return n;
+}
+
+/* Whether a value on path (each of its prefixes) is an array (none 0),
+ * or none is (none 1). */
+static int put_arrays_on(dparse_t *p, db_sql_text_t *b, const char *path, int none)
+{
+    char prefix[512];
+    size_t i, n;
+    int first;
+    n = strlen(path);
+    if (n >= sizeof(prefix)) return fail(p, "a field path is too long");
+    db_sql_put(b, "(");
+    for (first = 1, i = 1; i <= n; i++) {
+        if (i < n && path[i] != '.') continue;
+        memcpy(prefix, path, i);
+        prefix[i] = '\0';
+        if (!first) db_sql_put(b, none ? " AND " : " OR ");
+        first = 0;
+        db_sql_put(b, none ? "COALESCE(json_type(doc, " : "json_type(doc, ");
+        if (!put_path(p, b, prefix)) return 0;
+        db_sql_put(b, none ? "), '') <> 'array'" : ") = 'array'");
+    }
+    db_sql_put(b, ")");
+    return 1;
+}
+
+/* Whether the node puts an array on path (dotted, n bytes) of it. */
+static int node_puts_array(const dnode_t *d, const char *path, size_t n)
+{
+    const dnode_t *m;
+    size_t hn;
+    if (!d) return 0;
+    if (d->kind == '[') return 1;
+    if (!n || d->kind != '{') return 0;
+    for (hn = 0; hn < n && path[hn] != '.'; hn++) continue;
+    for (m = d->first; m; m = m->next)
+        if (strlen(m->key) == hn && !memcmp(m->key, path, hn))
+            return node_puts_array(m, hn < n ? path + hn + 1 : path + n, hn < n ? n - hn - 1 : 0);
+    return 0;
+}
+
+static int numeric_name_in(const char *s, size_t n)
+{
+    size_t i, start;
+    int digits;
+    for (start = 0, digits = 1, i = 0; i <= n; i++) {
+        if (i == n || s[i] == '.') {
+            if (i > start && digits) return 1;
+            start = i + 1;
+            digits = 1;
+        } else if (s[i] < '0' || s[i] > '9')
+            digits = 0;
+    }
+    return 0;
+}
+
+/* Whether an update puts an array on a guarded path g (gn bytes). */
+static int update_puts_array(const dnode_t *u, const char *g, size_t gn)
+{
+    const dnode_t *op, *f;
+    for (op = u->first; op; op = op->next) {
+        int arrays, sets;
+        arrays = !strcmp(op->key, "$push") || !strcmp(op->key, "$addToSet");
+        sets = !strcmp(op->key, "$set") || !strcmp(op->key, "$setOnInsert");
+        if ((!arrays && !sets) || op->kind != '{') continue;
+        for (f = op->first; f; f = f->next) {
+            size_t kn;
+            kn = strlen(f->key);
+            if (kn == gn && !memcmp(f->key, g, gn)) {
+                if (arrays || f->kind == '[') return 1;
+            } else if (kn < gn && !memcmp(f->key, g, kn) && g[kn] == '.') {
+                /* An object or an array set above it. */
+                if (arrays || node_puts_array(f, g + kn + 1, gn - kn - 1)) return 1;
+            } else if (kn > gn && !memcmp(f->key, g, gn) && f->key[gn] == '.') {
+                /* Below it: an array slot made on the way, to be safe. */
+                if (numeric_name_in(f->key + gn + 1, kn - gn - 1)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The guards a write's documents or update break: dropped first. */
+static void note_drops(dparse_t *p, const char *collection, const dnode_t *docs, const dnode_t *update)
+{
+    const char *paths[GUARDS_MAX];
+    size_t sizes[GUARDS_MAX], n, i;
+    n = guard_paths(p, collection, paths, sizes);
+    for (i = 0; i < n; i++) {
+        int breaks;
+        breaks = 0;
+        if (update) breaks = update_puts_array(update, paths[i], sizes[i]);
+        else if (docs && docs->kind == '[') {
+            const dnode_t *d;
+            for (d = docs->first; d && !breaks; d = d->next) breaks = node_puts_array(d, paths[i], sizes[i]);
+        } else breaks = node_puts_array(docs, paths[i], sizes[i]);
+        if (breaks && p->drop_count < GUARDS_MAX) {
+            char name[64];
+            if (sizes[i] + strlen(collection) + 1 + strlen(GUARD_SUFFIX) > 63) continue;
+            memcpy(name, paths[i], sizes[i]);
+            name[sizes[i]] = '\0';
+            guard_name(p->drops[p->drop_count++], collection, name);
+        }
+    }
+}
+
+/* BEGIN ATOMIC ALTER TABLE ... DROP CONSTRAINT ...; the write; END. */
+static int wrap_drops(dparse_t *p, db_sql_text_t *b, const char *collection)
+{
+    db_sql_text_t w;
+    size_t i;
+    if (!p->drop_count) return 1;
+    memset(&w, 0, sizeof(w));
+    w.db = p->db;
+    db_sql_put(&w, "BEGIN ATOMIC ");
+    for (i = 0; i < p->drop_count; i++) {
+        db_sql_put(&w, "ALTER TABLE ");
+        put_name(&w, collection);
+        db_sql_put(&w, " DROP CONSTRAINT ");
+        put_name(&w, p->drops[i]);
+        db_sql_put(&w, "; ");
+    }
+    db_sql_add(&w, b->data, b->size);
+    db_sql_put(&w, "; END");
+    if (w.failed) {
+        db_free(p->db, w.data);
+        return fail(p, "out of memory");
+    }
+    db_free(p->db, b->data);
+    *b = w;
+    return 1;
+}
+
+/* ---- MongoDB's filters, checked ------------------------------------------ */
+
+static int validate_filter(dparse_t *p, const dnode_t *f, int depth);
+
+static int type_name_known(const dnode_t *t)
+{
+    static const char *const names[] = {
+        "double", "string", "object", "array", "binData", "objectId", "bool", "date", "null", "regex", "int",
+        "timestamp", "long", "decimal", "number", "minKey", "maxKey", "1", "2", "3", "4", "5", "7", "8", "9", "10",
+        "11", "16", "17", "18", "19", "-1", "127"
+    };
+    size_t i;
+    if (t->kind != '"' && t->kind != '0') return 0;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcmp(t->text, names[i])) return 1;
+    return 0;
+}
+
+/* An object of operators, not a wrapper's or an object's value. */
+static int operators_node(const dnode_t *v)
+{
+    return v->kind == '{' && v->first && v->first->key[0] == '$' && !scalar_wrapper(v);
+}
+
+static int validate_operators(dparse_t *p, const dnode_t *ops, int depth)
+{
+    const dnode_t *op, *item;
+    if (depth > 32) return fail(p, "a filter nests too deeply");
+    for (op = ops->first; op; op = op->next) {
+        const char *n;
+        n = op->key;
+        if (!strcmp(n, "$eq") || !strcmp(n, "$ne") || !strcmp(n, "$gt") || !strcmp(n, "$gte") || !strcmp(n, "$lt") ||
+            !strcmp(n, "$lte") || !strcmp(n, "$exists"))
+            continue;
+        if (!strcmp(n, "$in") || !strcmp(n, "$nin") || !strcmp(n, "$all")) {
+            if (op->kind != '[') return fail(p, "$in, $nin and $all take an array");
+            if (n[1] == 'a')
+                for (item = op->first; item; item = item->next)
+                    if (operators_node(item)) {
+                        if (strcmp(item->first->key, "$elemMatch") || item->first->next)
+                            return fail(p, "$all takes values, or {$elemMatch: ...} each");
+                        if (!validate_operators(p, item, depth + 1)) return 0;
+                    }
+        } else if (!strcmp(n, "$type")) {
+            if (op->kind == '[') {
+                if (!op->first) return fail(p, "$type takes a type's name or number");
+                for (item = op->first; item; item = item->next)
+                    if (!type_name_known(item)) return fail(p, "$type takes a type's name or number");
+            } else if (!type_name_known(op))
+                return fail(p, "$type takes a type's name or number");
+        } else if (!strcmp(n, "$size")) {
+            if (op->kind != '0' || op->text[0] == '-' || strtod(op->text, NULL) != floor(strtod(op->text, NULL)))
+                return fail(p, "$size takes a whole number not below 0");
+        } else if (!strcmp(n, "$elemMatch")) {
+            if (op->kind != '{') return fail(p, "$elemMatch takes an object");
+            if (operators_node(op) && strcmp(op->first->key, "$and") && strcmp(op->first->key, "$or") &&
+                strcmp(op->first->key, "$nor")) {
+                if (!validate_operators(p, op, depth + 1)) return 0;
+            } else if (!validate_filter(p, op, depth + 1))
+                return 0;
+        } else if (!strcmp(n, "$not")) {
+            if (!operators_node(op)) return fail(p, "$not takes an object of operators");
+            if (!validate_operators(p, op, depth + 1)) return 0;
+        } else if (!strcmp(n, "$mod")) {
+            if (op->kind != '[' || !op->first || op->first->kind != '0' || !op->first->next ||
+                op->first->next->kind != '0' || op->first->next->next)
+                return fail(p, "$mod takes [divisor, remainder]");
+            if (strtod(op->first->text, NULL) > -1 && strtod(op->first->text, NULL) < 1) return fail(p, "$mod by zero");
+        } else
+            return fail(p, "an operator this API does not support (it has $eq $ne $gt $gte $lt $lte $in $nin $all "
+                           "$exists $type $size $elemMatch $not $mod)");
+    }
+    return 1;
+}
+
+static int validate_filter(dparse_t *p, const dnode_t *f, int depth)
+{
+    const dnode_t *m, *c;
+    if (depth > 32) return fail(p, "a filter nests too deeply");
+    if (f->kind != '{') return fail(p, "a filter is an object");
+    for (m = f->first; m; m = m->next) {
+        if (!strcmp(m->key, "$and") || !strcmp(m->key, "$or") || !strcmp(m->key, "$nor")) {
+            if (m->kind != '[' || !m->first) return fail(p, "$and, $or and $nor take a non-empty array");
+            for (c = m->first; c; c = c->next)
+                if (!validate_filter(p, c, depth + 1)) return 0;
+        } else if (m->key[0] == '$')
+            return fail(p, "an operator this API does not support at the top of a filter ($and $or $nor $expr)");
+        else if (!*m->key)
+            return fail(p, "an empty field name");
+        else if (operators_node(m) && !validate_operators(p, m, depth + 1))
+            return 0;
+    }
+    return 1;
+}
+
+static int simple_operand(const dnode_t *v)
+{
+    return v->kind == '"' || v->kind == '0' || v->kind == 't' || v->kind == 'f' || v->kind == 'n' ||
+           scalar_wrapper(v);
+}
+
+/* A field's condition the SQL of a guarded field answers exactly. */
+static int sql_condition(dparse_t *p, const dnode_t *m)
+{
+    const dnode_t *op, *item;
+    if (!guarded(p, m->key)) return 0;
+    if (!operators_node(m)) return simple_operand(m);
+    for (op = m->first; op; op = op->next) {
+        if (!strcmp(op->key, "$eq") || !strcmp(op->key, "$ne")) {
+            if (!simple_operand(op)) return 0;
+        } else if (!strcmp(op->key, "$gt") || !strcmp(op->key, "$gte") || !strcmp(op->key, "$lt") ||
+                   !strcmp(op->key, "$lte")) {
+            if (op->kind != '0' && op->kind != '"' && !scalar_wrapper(op)) return 0;
+        } else if (!strcmp(op->key, "$in") || !strcmp(op->key, "$nin")) {
+            if (op->kind != '[') return 0;
+            for (item = op->first; item; item = item->next)
+                if (!simple_operand(item)) return 0;
+        } else if (strcmp(op->key, "$exists"))
+            return 0;
+    }
+    return 1;
+}
+
+/* dsadb_doc_filter(doc, '{"field": condition}'). */
+static int put_doc_filter(dparse_t *p, db_sql_text_t *b, const dnode_t *m)
+{
+    dnode_t one, wrap;
+    if (operators_node(m) && !validate_operators(p, m, 1)) return 0;
+    one = *m;
+    one.next = NULL;
+    memset(&wrap, 0, sizeof(wrap));
+    wrap.kind = '{';
+    wrap.first = &one;
+    db_sql_put(b, "dsadb_doc_filter(");
+    put_column(p, b);
+    db_sql_put(b, ", ");
+    if (!put_json_literal(p, b, &wrap)) return 0;
+    db_sql_put(b, ")");
+    return 1;
+}
+
 /* A filter document: every member must hold. */
 static int put_filter(dparse_t *p, db_sql_text_t *b, const dnode_t *f)
 {
@@ -755,7 +1152,10 @@ static int put_filter(dparse_t *p, db_sql_text_t *b, const dnode_t *f)
             if (!put_expression(p, b, m, p->column ? p->column : "doc", EX_BOOL)) return 0;
         } else if (m->key[0] == '$') {
             return fail(p, "an operator this API does not support at the top of a filter ($and $or $nor $expr)");
-        } else if (!put_field(p, b, m->key, m))
+        } else if (sql_condition(p, m)) {
+            /* A field that holds no arrays: read as its index reads it. */
+            if (!put_field(p, b, m->key, m)) return 0;
+        } else if (!put_doc_filter(p, b, m))
             return 0;
     }
     db_sql_put(b, ")");
@@ -792,22 +1192,90 @@ static int put_sort(dparse_t *p, db_sql_text_t *b, const dnode_t *s)
     return 1;
 }
 
-/* An update document's operators as the new doc: $set, $unset, $inc. */
+/* An array update's operand: the values ($each's, or the one) as an
+ * array, and $push's $position and $slice. */
+static int put_array_operand(dparse_t *p, db_sql_text_t *b, const char *op, const dnode_t *v)
+{
+    const dnode_t *m, *each, *position, *slice;
+    dnode_t one, wrap;
+    each = position = slice = NULL;
+    if (!strcmp(op, "$push") || !strcmp(op, "$addToSet")) {
+        if (v->kind == '{' && v->first && !strcmp(v->first->key, "$each")) {
+            for (m = v->first; m; m = m->next) {
+                if (!strcmp(m->key, "$each") && m->kind == '[') each = m;
+                else if (op[1] == 'p' && !strcmp(m->key, "$position") && m->kind == '0') position = m;
+                else if (op[1] == 'p' && !strcmp(m->key, "$slice") && m->kind == '0') slice = m;
+                else return fail(p, op[1] == 'p' ? "$push takes a value, or {$each: [...]} with $position and $slice"
+                                                 : "$addToSet takes a value, or {$each: [...]}");
+            }
+            if (!each) return fail(p, "$each takes an array");
+            if (!put_json_literal(p, b, each)) return 0;
+        } else {
+            one = *v;
+            one.next = NULL;
+            memset(&wrap, 0, sizeof(wrap));
+            wrap.kind = '[';
+            wrap.first = &one;
+            if (!put_json_literal(p, b, &wrap)) return 0;
+        }
+        if (op[1] == 'p') {
+            db_sql_put(b, ", ");
+            if (position) put_constant(b, position);
+            else db_sql_put(b, "NULL");
+            db_sql_put(b, ", ");
+            if (slice) put_constant(b, slice);
+            else db_sql_put(b, "NULL");
+        }
+        return 1;
+    }
+    if (!strcmp(op, "$pop")) {
+        if (v->kind != '0' || (strcmp(v->text, "1") && strcmp(v->text, "-1"))) return fail(p, "$pop takes 1 or -1");
+        db_sql_put(b, v->text);
+        return 1;
+    }
+    if (!strcmp(op, "$pullAll") && v->kind != '[') return fail(p, "$pullAll takes an array");
+    if (!strcmp(op, "$pull")) {
+        if (operators_node(v)) {
+            if (!validate_operators(p, v, 1)) return 0;
+        } else if (v->kind == '{' && !scalar_wrapper(v) && !validate_filter(p, v, 1))
+            return 0;
+    }
+    return put_json_literal(p, b, v);
+}
+
+/* An update document's operators as the new doc: $set, $unset, $inc, and
+ * the array ones ($push, $addToSet, $pull, $pullAll, $pop). */
 static int put_update(dparse_t *p, db_sql_text_t *b, const dnode_t *u)
 {
     db_sql_text_t inner;
     const dnode_t *op, *f;
-    if (u->kind != '{' || !u->first) return fail(p, "an update is an object of $set, $unset or $inc");
+    if (u->kind != '{' || !u->first) return fail(p, "an update is an object of operators ($set $unset $inc ...)");
     memset(&inner, 0, sizeof(inner));
     inner.db = p->db;
     db_sql_put(&inner, "doc");
     for (op = u->first; op; op = op->next) {
-        if (op->kind != '{') return fail(p, "$set, $unset and $inc take an object");
+        if (op->kind != '{') return fail(p, "an update operator takes an object of fields");
         for (f = op->first; f; f = f->next) {
             db_sql_text_t next;
             memset(&next, 0, sizeof(next));
             next.db = p->db;
-            if (!strcmp(op->key, "$set")) {
+            if (!strcmp(op->key, "$push") || !strcmp(op->key, "$addToSet") || !strcmp(op->key, "$pull") ||
+                !strcmp(op->key, "$pullAll") || !strcmp(op->key, "$pop")) {
+                /* The array's new value spliced into the document (docvalue.c). */
+                db_sql_put(&next, "dsadb_doc_array_update(");
+                db_sql_add(&next, inner.data, inner.size);
+                db_sql_put(&next, ", ");
+                put_literal(&next, op->key);
+                db_sql_put(&next, ", ");
+                put_literal(&next, f->key);
+                db_sql_put(&next, ", ");
+                if (!put_array_operand(p, &next, op->key, f)) {
+                    db_free(p->db, inner.data);
+                    db_free(p->db, next.data);
+                    return 0;
+                }
+                db_sql_put(&next, ")");
+            } else if (!strcmp(op->key, "$set")) {
                 db_sql_put(&next, "json_set(");
                 db_sql_add(&next, inner.data, inner.size);
                 db_sql_put(&next, ", ");
@@ -847,7 +1315,8 @@ static int put_update(dparse_t *p, db_sql_text_t *b, const dnode_t *u)
                 db_sql_put(&next, " END");
             } else {
                 db_free(p->db, inner.data);
-                return fail(p, "an update operator this API does not support (it has $set $unset $inc)");
+                return fail(p, "an update operator this API does not support (it has $set $unset $inc $push "
+                               "$addToSet $pull $pullAll $pop)");
             }
             db_free(p->db, inner.data);
             inner = next;
@@ -2694,15 +3163,29 @@ static int pipeline_stages(dparse_t *p, pipeline_t *pl, const dnode_t *stages, i
 static int put_pipeline(dparse_t *p, db_sql_text_t *b, const char *collection, const dnode_t *stages)
 {
     pipeline_t pl;
+    const dnode_t *first;
     memset(&pl, 0, sizeof(pl));
     pl.q.db = p->db;
     if (stages->kind != '[') return fail(p, "aggregate takes an array of stages");
     db_sql_put(&pl.q, "SELECT doc, id AS ord FROM ");
     put_name(&pl.q, collection);
-    if (!pipeline_stages(p, &pl, stages, 0)) {
-        db_free(p->db, pl.q.data);
-        return 0;
+    first = stages->first;
+    if (first && first->kind == '{' && first->first && !first->first->next && !strcmp(first->first->key, "$match") &&
+        first->first->kind == '{') {
+        /* A first $match filters the collection itself, as a find's filter
+         * does: its fields' indexes answer it. */
+        db_sql_put(&pl.q, " WHERE ");
+        if (!put_filter(p, &pl.q, first->first)) {
+            db_free(p->db, pl.q.data);
+            return 0;
+        }
+        first = first->next;
     }
+    for (; first; first = first->next)
+        if (!pipeline_stage(p, &pl, first, 0)) {
+            db_free(p->db, pl.q.data);
+            return 0;
+        }
     if (pl.q.failed) {
         db_free(p->db, pl.q.data);
         return fail(p, "out of memory");
@@ -2758,6 +3241,7 @@ static int compile(dparse_t *p, db_sql_text_t *b)
     }
     if (!take(p, '.')) return fail(p, "expected '.' and a method");
     space(p);
+    p->collection = collection;
     m = p->s + p->pos;
     mn = 0;
     while (ident_part(peek(p))) {
@@ -2770,6 +3254,7 @@ static int compile(dparse_t *p, db_sql_text_t *b)
         call(p, method_is(m, mn, "insertOne") ? "insertOne" : "insertMany", args, 2, &count);
         if (p->error) return 0;
         if (count < 1) return fail(p, "insertOne takes a document; insertMany an array of them");
+        note_drops(p, collection, args[0], NULL);
         db_sql_put(b, "INSERT INTO ");
         put_name(b, collection);
         db_sql_put(b, " (doc) VALUES ");
@@ -2849,6 +3334,7 @@ static int compile(dparse_t *p, db_sql_text_t *b)
         call(p, replace ? "replaceOne" : one ? "updateOne" : "updateMany", args, 2, &count);
         if (p->error) return 0;
         if (count != 2) return fail(p, "an update takes a filter and an update");
+        note_drops(p, collection, replace ? args[1] : NULL, replace ? NULL : args[1]);
         db_sql_put(b, "UPDATE ");
         put_name(b, collection);
         db_sql_put(b, " SET doc = ");
@@ -2907,6 +3393,51 @@ static int compile(dparse_t *p, db_sql_text_t *b)
             db_sql_put(b, ")");
         }
         db_sql_put(b, ")");
+        {
+            /* Each field's guard, when no document holds an array on it:
+             * the index answers filters of the field while it holds none. */
+            db_sql_text_t guards;
+            const db_table_t *t;
+            memset(&guards, 0, sizeof(guards));
+            guards.db = p->db;
+            t = collection_table(p, collection);
+            for (k = args[0]->first; k; k = k->next) {
+                char name[64];
+                if (!plain_path(k->key) || !guard_name(name, collection, k->key) || (t && has_check(t, name)))
+                    continue;
+                db_sql_put(&guards, " IF NOT EXISTS (SELECT 1 FROM ");
+                put_name(&guards, collection);
+                db_sql_put(&guards, " WHERE ");
+                if (!put_arrays_on(p, &guards, k->key, 0)) {
+                    db_free(p->db, guards.data);
+                    return 0;
+                }
+                db_sql_put(&guards, ") THEN ALTER TABLE ");
+                put_name(&guards, collection);
+                db_sql_put(&guards, " ADD CONSTRAINT ");
+                put_name(&guards, name);
+                db_sql_put(&guards, " CHECK ");
+                if (!put_arrays_on(p, &guards, k->key, 1)) {
+                    db_free(p->db, guards.data);
+                    return 0;
+                }
+                db_sql_put(&guards, "; END IF;");
+            }
+            if (guards.size) {
+                db_sql_text_t block;
+                memset(&block, 0, sizeof(block));
+                block.db = p->db;
+                db_sql_put(&block, "BEGIN ATOMIC ");
+                db_sql_add(&block, b->data, b->size);
+                db_sql_put(&block, ";");
+                db_sql_add(&block, guards.data, guards.size);
+                db_sql_put(&block, " END");
+                db_free(p->db, b->data);
+                *b = block;
+            }
+            db_free(p->db, guards.data);
+            if (b->failed) return fail(p, "out of memory");
+        }
     } else if (method_is(m, mn, "drop")) {
         call(p, "drop", args, 0, &count);
         if (p->error) return 0;
@@ -2916,6 +3447,7 @@ static int compile(dparse_t *p, db_sql_text_t *b)
         return fail(p, "an unknown method (the API has insertOne insertMany find findOne countDocuments "
                        "updateOne updateMany replaceOne deleteOne deleteMany createIndex drop)");
     if (!ok) return 0;
+    if (!wrap_drops(p, b, collection)) return 0;
 end:
     (void)i;
     take(p, ';');

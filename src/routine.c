@@ -52,6 +52,7 @@ typedef struct run {
     int control;                   /* 1 LEAVE, 2 ITERATE, 3 an EXIT handler's exit. */
     const db_psm_t *target;
     size_t row_count;
+    size_t changed;                /* The rows its statements changed, for a block's own count. */
     condition_t current;
     condition_t stacked[16];
     size_t handling;
@@ -837,6 +838,7 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
     if (status == DB_OK) {
         status = db_execute(s);
         x->row_count = status == DB_OK ? db_changes(s) : 0;
+        x->changed += x->row_count;
     }
     db_finalize(s);
     return status;
@@ -877,6 +879,7 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
     case PSM_SQL:
         status = db_execute(n->stmt);
         x->row_count = status == DB_OK ? db_changes(n->stmt) : 0;
+        x->changed += x->row_count;
         db_reset(n->stmt);
         return status;
     case PSM_EXECUTE:
@@ -1463,6 +1466,8 @@ db_status_t db_call(db_stmt_t *s)
     if (status != DB_OK && status != DB_NOMEM && found) db_prefix_error(db, "procedure", db_bare_name(key), 0);
     if (status == DB_OK && s->returning) status = db_return_row(s, NULL);
     if (status == DB_OK && x->results) hand_results(x, s);
+    /* BEGIN ATOMIC ... END: the rows its statements changed. */
+    if (status == DB_OK && !found) s->changes = x->changed;
     db->frame = frame;
     if (x->r) run_free(x);
     db_routine_free(db, r);

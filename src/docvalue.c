@@ -31,11 +31,19 @@
  *   dsadb_doc_to_number(j, whole)  $toDouble, $toInt and $toLong
  *   dsadb_doc_matches(l, f)        $lookup's equality: an array on either
  *                                  side by its elements, null and missing
- *                                  as one */
+ *                                  as one
+ *   dsadb_doc_filter(doc, filter)  a find's filter, MongoDB's way: arrays
+ *                                  by their elements, paths through them
+ *   dsadb_doc_push(a, values, position, slice), dsadb_doc_add_to_set(a,
+ *   values), dsadb_doc_pull(a, condition), dsadb_doc_pull_all(a, values),
+ *   dsadb_doc_pop(a, end)          the array update operators' new arrays
+ *   dsadb_doc_array_update(doc, op, path, operand [, position, slice])
+ *                                  the document with one of them applied */
 #include "internal.h"
 
 #include <errno.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -476,6 +484,16 @@ static int whole_kind(jtext_t *j)
     return probe.at == probe.n ? k : -1;
 }
 
+/* The kind of the value at j, which may be followed by more text. */
+static int value_kind(jtext_t *j)
+{
+    jtext_t probe;
+    int k;
+    k = kind(j);
+    probe = *j;
+    return k && skip(&probe, 0) ? k : -1;
+}
+
 /* An object's one member of name (a wrapper's): its string, or NULL. */
 static char *wrapper_string(jtext_t *j, const char *name, size_t *size)
 {
@@ -567,6 +585,1319 @@ static int array_holds(const jtext_t *arr, const jtext_t *v, int *found)
     }
 }
 
+/* ---- MongoDB's filters (dsadb_doc_filter) ------------------------------- *
+ *
+ * A field's values, as MongoDB finds them: a path's names through
+ * objects, and through an array to each of its objects (a numeric name
+ * to its element as well); missing where an object has no such member.
+ * At the end an array counts as itself and as each of its elements, so
+ * {tags: "a"} matches an array holding "a". Operators compare values of
+ * one class (numbers, strings, dates, ObjectIds, decimals, objects,
+ * arrays, Booleans), as MongoDB brackets types. */
+
+#define CANDIDATES_MAX 100000
+
+typedef struct candidate {
+    size_t at;                     /* The value's place in the document's text. */
+    int missing, element;          /* No value; an element of an array at the end. */
+} candidate_t;
+
+typedef struct candidates {
+    candidate_t *items;
+    size_t count, room;
+    int failed;
+} candidates_t;
+
+enum { CL_MISSING, CL_NULL, CL_NUMBER, CL_STRING, CL_OBJECT, CL_ARRAY, CL_BOOL, CL_DATE, CL_OID, CL_DECIMAL,
+       CL_OTHER };
+
+static void add_candidate(candidates_t *c, size_t at, int missing, int element)
+{
+    if (c->failed) return;
+    if (c->count == c->room) {
+        candidate_t *grown;
+        size_t room;
+        room = c->room ? c->room * 2 : 8;
+        if (room > CANDIDATES_MAX) {
+            c->failed = 1;
+            return;
+        }
+        grown = (candidate_t *)realloc(c->items, room * sizeof(*grown));
+        if (!grown) {
+            c->failed = 1;
+            return;
+        }
+        c->items = grown;
+        c->room = room;
+    }
+    c->items[c->count].at = at;
+    c->items[c->count].missing = missing;
+    c->items[c->count++].element = element;
+}
+
+/* The member of the object at j named name (n bytes): 1 with *value at
+ * it, 0 when there is none, -1 for bad JSON. */
+static int member(const jtext_t *j, const char *name, size_t n, jtext_t *value)
+{
+    jtext_t w;
+    w = *j;
+    w.at++;
+    space(&w);
+    if (w.at < w.n && w.s[w.at] == '}') return 0;
+    for (;;) {
+        char room[64], *key;
+        size_t kn;
+        int same;
+        jtext_t k;
+        if (kind(&w) != '"') return -1;
+        k = w;
+        if (!skip_string(&w)) return -1;
+        /* The key decoded when it has escapes, else compared in place. */
+        if (!memchr(k.s + k.at + 1, '\\', w.at - k.at - 2))
+            same = w.at - k.at - 2 == n && !memcmp(k.s + k.at + 1, name, n);
+        else {
+            key = w.at - k.at < sizeof(room) ? room : (char *)malloc(w.at - k.at);
+            if (!key || !read_string(&k, key, &kn)) {
+                if (key != room) free(key);
+                return -1;
+            }
+            same = kn == n && !memcmp(key, name, n);
+            if (key != room) free(key);
+        }
+        space(&w);
+        if (w.at >= w.n || w.s[w.at] != ':') return -1;
+        w.at++;
+        space(&w);
+        if (same) {
+            *value = w;
+            return 1;
+        }
+        if (!skip(&w, 1)) return -1;
+        space(&w);
+        if (w.at >= w.n) return -1;
+        if (w.s[w.at] == ',') {
+            w.at++;
+            space(&w);
+            continue;
+        }
+        return w.s[w.at] == '}' ? 0 : -1;
+    }
+}
+
+/* The values at path (names[from..n)) from the value at j. */
+static int path_values(const jtext_t *j, const char *const *names, const size_t *sizes, size_t from, size_t n,
+                       candidates_t *out, int depth)
+{
+    jtext_t w;
+    int k;
+    if (depth > DOC_DEPTH) return 0;
+    w = *j;
+    k = kind(&w);
+    if (from == n) {
+        add_candidate(out, w.at, 0, 0);
+        if (k == '[') {
+            jtext_t e;
+            e = w;
+            e.at++;
+            space(&e);
+            if (e.at < e.n && e.s[e.at] == ']') return 1;
+            for (;;) {
+                space(&e);
+                add_candidate(out, e.at, 0, 1);
+                if (!skip(&e, depth + 1)) return 0;
+                space(&e);
+                if (e.at >= e.n) return 0;
+                if (e.s[e.at] == ',') {
+                    e.at++;
+                    continue;
+                }
+                return e.s[e.at] == ']';
+            }
+        }
+        return 1;
+    }
+    if (k == '{') {
+        jtext_t v;
+        int found;
+        found = member(&w, names[from], sizes[from], &v);
+        if (found < 0) return 0;
+        if (!found) {
+            add_candidate(out, 0, 1, 0);
+            return 1;
+        }
+        return path_values(&v, names, sizes, from + 1, n, out, depth + 1);
+    }
+    if (k == '[') {
+        jtext_t e;
+        size_t before, index, i, numeric;
+        before = out->count;
+        for (numeric = sizes[from] > 0, i = 0; i < sizes[from]; i++)
+            if (names[from][i] < '0' || names[from][i] > '9') numeric = 0;
+        index = 0;
+        if (numeric)
+            for (i = 0; i < sizes[from] && index < 100000000UL; i++)
+                index = index * 10 + (size_t)(names[from][i] - '0');
+        e = w;
+        e.at++;
+        space(&e);
+        if (e.at < e.n && e.s[e.at] != ']')
+            for (i = 0;; i++) {
+                int ek;
+                space(&e);
+                ek = kind(&e);
+                /* An element by its position; each object element by the name. */
+                if (numeric && i == index && !path_values(&e, names, sizes, from + 1, n, out, depth + 1)) return 0;
+                if (ek == '{' && !path_values(&e, names, sizes, from, n, out, depth + 1)) return 0;
+                if (!skip(&e, depth + 1)) return 0;
+                space(&e);
+                if (e.at >= e.n) return 0;
+                if (e.s[e.at] == ',') {
+                    e.at++;
+                    continue;
+                }
+                if (e.s[e.at] != ']') return 0;
+                break;
+            }
+        if (out->count == before) add_candidate(out, 0, 1, 0);
+        return 1;
+    }
+    add_candidate(out, 0, 1, 0);
+    return 1;
+}
+
+static int value_class(jtext_t *j)
+{
+    jtext_t w;
+    char *key;
+    size_t kn;
+    int k, c;
+    w = *j;
+    k = kind(&w);
+    switch (k) {
+    case 'n': return CL_NULL;
+    case '0': return CL_NUMBER;
+    case '"': return CL_STRING;
+    case '[': return CL_ARRAY;
+    case 't': case 'f': return CL_BOOL;
+    case '{': break;
+    default: return CL_OTHER;
+    }
+    w.at++;
+    if (kind(&w) != '"') return CL_OBJECT;
+    key = string_copy(&w, &kn);
+    if (!key) return CL_OBJECT;
+    c = !strcmp(key, "$date") ? CL_DATE : !strcmp(key, "$oid") ? CL_OID : !strcmp(key, "$numberDecimal") ? CL_DECIMAL :
+        key[0] == '$' && (!strcmp(key, "$binary") || !strcmp(key, "$timestamp") || !strcmp(key, "$regularExpression")
+                          || !strcmp(key, "$minKey") || !strcmp(key, "$maxKey") || !strcmp(key, "$code")) ? CL_OTHER :
+        CL_OBJECT;
+    free(key);
+    return c;
+}
+
+/* A wrapper's one member's value, for its class's order. */
+static int wrapped(const jtext_t *j, jtext_t *inner)
+{
+    jtext_t w;
+    w = *j;
+    w.at++;
+    if (kind(&w) != '"' || !skip_string(&w)) return 0;
+    space(&w);
+    if (w.at >= w.n || w.s[w.at] != ':') return 0;
+    w.at++;
+    space(&w);
+    *inner = w;
+    return 1;
+}
+
+/* a against b of one class: -1, 0, 1 into *out; 0 for bad JSON. */
+static int class_compare(jtext_t *a, jtext_t *b, int cls, int *out)
+{
+    jtext_t x, y;
+    if (cls == CL_DATE || cls == CL_OID || cls == CL_DECIMAL) {
+        if (!wrapped(a, &x) || !wrapped(b, &y)) return 0;
+        if (cls == CL_DECIMAL && kind(&x) == '"' && kind(&y) == '"') {
+            char *p, *q;
+            size_t pn, qn;
+            double u, v;
+            p = string_copy(&x, &pn);
+            q = p ? string_copy(&y, &qn) : NULL;
+            if (!q) {
+                free(p);
+                return 0;
+            }
+            u = strtod(p, NULL);
+            v = strtod(q, NULL);
+            free(p);
+            free(q);
+            *out = u < v ? -1 : u > v ? 1 : 0;
+            return 1;
+        }
+        return compare(&x, &y, 1, out);
+    }
+    x = *a;
+    y = *b;
+    return compare(&x, &y, 1, out);
+}
+
+/* Whether v (a filter's value) equals a candidate, null and missing alike. */
+static int equals(const jtext_t *doc, const candidate_t *c, jtext_t *v, int *out)
+{
+    jtext_t x;
+    int vc, cc, r;
+    vc = value_class(v);
+    if (c->missing) {
+        *out = vc == CL_NULL;
+        return 1;
+    }
+    x = *doc;
+    x.at = c->at;
+    cc = value_class(&x);
+    if (cc != vc) {
+        *out = 0;
+        return 1;
+    }
+    if (!class_compare(&x, v, cc, &r)) return 0;
+    *out = r == 0;
+    return 1;
+}
+
+static int any_equals(const jtext_t *doc, const candidates_t *cs, jtext_t *v, int *out)
+{
+    size_t i;
+    *out = 0;
+    for (i = 0; i < cs->count && !*out; i++)
+        if (!equals(doc, &cs->items[i], v, out)) return 0;
+    return 1;
+}
+
+/* MongoDB's $type names (and codes) of a value. */
+static int type_matches(jtext_t *x, jtext_t *t, int *out)
+{
+    static const char *const codes[][2] = {
+        {"1", "double"}, {"2", "string"}, {"3", "object"}, {"4", "array"}, {"5", "binData"}, {"7", "objectId"},
+        {"8", "bool"}, {"9", "date"}, {"10", "null"}, {"11", "regex"}, {"16", "int"}, {"17", "timestamp"},
+        {"18", "long"}, {"19", "decimal"}, {"-1", "minKey"}, {"127", "maxKey"}
+    };
+    char room[48], *name;
+    const char *want;
+    size_t n, i;
+    int k, cls;
+    jtext_t w;
+    w = *t;
+    k = kind(&w);
+    if (k == '0') {
+        size_t start;
+        start = w.at;
+        if (!skip(&w, 0) || w.at - start >= sizeof(room)) return 0;
+        memcpy(room, t->s + start, w.at - start);
+        room[w.at - start] = '\0';
+        for (want = NULL, i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
+            if (!strcmp(room, codes[i][0])) want = codes[i][1];
+        if (!want) return 0;
+        name = NULL;
+    } else if (k == '"') {
+        name = string_copy(&w, &n);
+        if (!name) return 0;
+        want = name;
+    } else return 0;
+    w = *x;
+    cls = value_class(&w);
+    k = kind(&w);
+    if (!strcmp(want, "number")) *out = cls == CL_NUMBER || cls == CL_DECIMAL;
+    else if (!strcmp(want, "double") || !strcmp(want, "int") || !strcmp(want, "long")) {
+        *out = 0;
+        if (cls == CL_NUMBER) {
+            jtext_t probe;
+            size_t start;
+            int integral;
+            double v;
+            probe = w;
+            start = probe.at;
+            if (!skip(&probe, 0)) {
+                free(name);
+                return 0;
+            }
+            for (integral = 1, i = start; i < probe.at; i++)
+                if (w.s[i] == '.' || w.s[i] == 'e' || w.s[i] == 'E') integral = 0;
+            probe = w;
+            if (!read_number(&probe, &v)) {
+                free(name);
+                return 0;
+            }
+            *out = !strcmp(want, "double") ? !integral : integral && (!strcmp(want, "int") ? fabs(v) < 2147483648.0
+                                                                       : fabs(v) >= 2147483648.0);
+        }
+    } else if (!strcmp(want, "string")) *out = cls == CL_STRING;
+    else if (!strcmp(want, "object")) *out = cls == CL_OBJECT;
+    else if (!strcmp(want, "array")) *out = k == '[';
+    else if (!strcmp(want, "bool")) *out = cls == CL_BOOL;
+    else if (!strcmp(want, "null")) *out = cls == CL_NULL;
+    else if (!strcmp(want, "date")) *out = cls == CL_DATE;
+    else if (!strcmp(want, "objectId")) *out = cls == CL_OID;
+    else if (!strcmp(want, "decimal")) *out = cls == CL_DECIMAL;
+    else if (!strcmp(want, "binData") || !strcmp(want, "regex") || !strcmp(want, "timestamp") ||
+             !strcmp(want, "minKey") || !strcmp(want, "maxKey")) {
+        static const char *const keys[][2] = {
+            {"binData", "$binary"}, {"regex", "$regularExpression"}, {"timestamp", "$timestamp"},
+            {"minKey", "$minKey"}, {"maxKey", "$maxKey"}
+        };
+        jtext_t inner;
+        *out = 0;
+        if (k == '{' && wrapped(&w, &inner)) {
+            jtext_t kw;
+            char *key;
+            size_t kn;
+            kw = w;
+            kw.at++;
+            key = string_copy(&kw, &kn);
+            for (i = 0; key && i < sizeof(keys) / sizeof(keys[0]); i++)
+                if (!strcmp(want, keys[i][0]) && !strcmp(key, keys[i][1])) *out = 1;
+            free(key);
+        }
+    } else {
+        free(name);
+        return 0;
+    }
+    free(name);
+    return 1;
+}
+
+static int filter_matches(const jtext_t *doc, const jtext_t *filter, int depth, int *out, const char **error);
+
+/* Whether the value at j is an object of operators (not a wrapper). */
+static int operators_object(const jtext_t *j)
+{
+    jtext_t w;
+    int cls;
+    w = *j;
+    if (kind(&w) != '{') return 0;
+    w.at++;
+    space(&w);
+    if (w.at >= w.n || w.s[w.at] != '"' || w.at + 1 >= w.n || w.s[w.at + 1] != '$') return 0;
+    w = *j;
+    cls = value_class(&w);
+    return cls == CL_OBJECT;
+}
+
+/* The operators of ops (an object) over a field's values. */
+static int operators_match(const jtext_t *doc, candidates_t *cs, const jtext_t *ops, int depth, int *out,
+                           const char **error);
+
+/* $elemMatch of spec over the arrays among the values. */
+static int elem_match(const jtext_t *doc, candidates_t *cs, const jtext_t *spec, int depth, int *out,
+                      const char **error)
+{
+    size_t i;
+    int value_form;
+    jtext_t w;
+    if (depth > DOC_DEPTH) return 0;
+    w = *spec;
+    if (kind(&w) != '{') {
+        *error = "$elemMatch takes an object";
+        return 0;
+    }
+    /* Operators of the element's value, or a filter of an object element. */
+    value_form = operators_object(spec);
+    if (value_form) {
+        jtext_t k;
+        char *key;
+        size_t kn;
+        k = w;
+        k.at++;
+        key = string_copy(&k, &kn);
+        if (!key) return 0;
+        if (!strcmp(key, "$and") || !strcmp(key, "$or") || !strcmp(key, "$nor")) value_form = 0;
+        free(key);
+    }
+    *out = 0;
+    for (i = 0; i < cs->count && !*out; i++) {
+        jtext_t a, e;
+        if (cs->items[i].missing || cs->items[i].element) continue;
+        a = *doc;
+        a.at = cs->items[i].at;
+        if (kind(&a) != '[') continue;
+        e = a;
+        e.at++;
+        space(&e);
+        if (e.at < e.n && e.s[e.at] == ']') continue;
+        for (;;) {
+            int m;
+            space(&e);
+            m = 0;
+            if (value_form) {
+                candidates_t one;
+                memset(&one, 0, sizeof(one));
+                add_candidate(&one, e.at, 0, 0);
+                if (one.failed || !operators_match(doc, &one, spec, depth + 1, &m, error)) {
+                    free(one.items);
+                    return 0;
+                }
+                free(one.items);
+            } else if (kind(&e) == '{') {
+                jtext_t element;
+                element = e;
+                element.s = doc->s;
+                if (!filter_matches(&element, spec, depth + 1, &m, error)) return 0;
+            }
+            if (m) {
+                *out = 1;
+                break;
+            }
+            if (!skip(&e, depth + 1)) return 0;
+            space(&e);
+            if (e.at >= e.n) return 0;
+            if (e.s[e.at] == ',') {
+                e.at++;
+                continue;
+            }
+            break;
+        }
+    }
+    return 1;
+}
+
+/* A number of a filter's value: 1 when it is one. */
+static int number_of(jtext_t *v, double *out)
+{
+    jtext_t w;
+    w = *v;
+    return kind(&w) == '0' && read_number(&w, out);
+}
+
+static int operator_match(const jtext_t *doc, candidates_t *cs, const char *op, jtext_t *v, int depth, int *out,
+                          const char **error)
+{
+    size_t i;
+    jtext_t w;
+    if (!strcmp(op, "$eq")) return any_equals(doc, cs, v, out);
+    if (!strcmp(op, "$ne")) {
+        if (!any_equals(doc, cs, v, out)) return 0;
+        *out = !*out;
+        return 1;
+    }
+    if (!strcmp(op, "$gt") || !strcmp(op, "$gte") || !strcmp(op, "$lt") || !strcmp(op, "$lte")) {
+        int vc, strict, wants_greater;
+        vc = value_class(v);
+        strict = op[3] != 'e';
+        wants_greater = op[1] == 'g';
+        if (vc == CL_NULL) {
+            /* $gte and $lte of null: as $eq; $gt and $lt: none. */
+            if (strict) {
+                *out = 0;
+                return 1;
+            }
+            return any_equals(doc, cs, v, out);
+        }
+        *out = 0;
+        for (i = 0; i < cs->count && !*out; i++) {
+            jtext_t x;
+            int r;
+            if (cs->items[i].missing) continue;
+            x = *doc;
+            x.at = cs->items[i].at;
+            if (value_class(&x) != vc) continue;
+            if (!class_compare(&x, v, vc, &r)) return 0;
+            *out = wants_greater ? (strict ? r > 0 : r >= 0) : (strict ? r < 0 : r <= 0);
+        }
+        return 1;
+    }
+    if (!strcmp(op, "$in") || !strcmp(op, "$nin") || !strcmp(op, "$all")) {
+        int all;
+        w = *v;
+        if (kind(&w) != '[') {
+            *error = "$in, $nin and $all take an array";
+            return 0;
+        }
+        all = op[1] == 'a';
+        w.at++;
+        space(&w);
+        *out = 0;
+        if (w.at < w.n && w.s[w.at] == ']') {
+            *out = !strcmp(op, "$nin");
+            return 1;
+        }
+        *out = all;
+        for (;;) {
+            jtext_t item;
+            int m;
+            space(&w);
+            item = w;
+            if (all && operators_object(&item)) {
+                /* {$all: [{$elemMatch: ...}, ...]} */
+                jtext_t inner;
+                if (!wrapped(&item, &inner)) return 0;
+                if (!elem_match(doc, cs, &inner, depth + 1, &m, error)) return 0;
+            } else if (!any_equals(doc, cs, &item, &m))
+                return 0;
+            if (all && !m) *out = 0;
+            if (!all && m) *out = 1;
+            if (!skip(&w, depth + 1)) return 0;
+            space(&w);
+            if (w.at >= w.n) return 0;
+            if (w.s[w.at] == ',') {
+                w.at++;
+                continue;
+            }
+            break;
+        }
+        if (!strcmp(op, "$nin")) *out = !*out;
+        return 1;
+    }
+    if (!strcmp(op, "$exists")) {
+        int want;
+        {
+            double d;
+            jtext_t probe;
+            probe = *v;
+            want = kind(&probe) == 't' || (number_of(&probe, &d) && d != 0) || kind(&probe) == '"' ||
+                   kind(&probe) == '{' || kind(&probe) == '[';
+        }
+        *out = 0;
+        for (i = 0; i < cs->count; i++)
+            if (!cs->items[i].missing) *out = 1;
+        if (!want) *out = !*out;
+        return 1;
+    }
+    if (!strcmp(op, "$type")) {
+        *out = 0;
+        w = *v;
+        for (i = 0; i < cs->count && !*out; i++) {
+            jtext_t x;
+            if (cs->items[i].missing) continue;
+            x = *doc;
+            x.at = cs->items[i].at;
+            if (kind(&w) == '[') {
+                /* Any of the types. */
+                jtext_t t;
+                t = w;
+                t.at++;
+                space(&t);
+                while (t.at < t.n && t.s[t.at] != ']' && !*out) {
+                    if (!type_matches(&x, &t, out)) {
+                        *error = "$type takes a type's name or number";
+                        return 0;
+                    }
+                    if (!skip(&t, 1)) return 0;
+                    space(&t);
+                    if (t.at < t.n && t.s[t.at] == ',') t.at++;
+                    space(&t);
+                }
+            } else if (!type_matches(&x, &w, out)) {
+                *error = "$type takes a type's name or number";
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if (!strcmp(op, "$size")) {
+        double n;
+        if (!number_of(v, &n) || n != floor(n) || n < 0) {
+            *error = "$size takes a whole number not below 0";
+            return 0;
+        }
+        *out = 0;
+        for (i = 0; i < cs->count && !*out; i++) {
+            jtext_t x;
+            size_t count, from, to;
+            if (cs->items[i].missing || cs->items[i].element) continue;
+            x = *doc;
+            x.at = cs->items[i].at;
+            if (kind(&x) != '[') continue;
+            if (!array_elements(&x, -1, &count, &from, &to)) return 0;
+            *out = (double)count == n;
+        }
+        return 1;
+    }
+    if (!strcmp(op, "$elemMatch")) return elem_match(doc, cs, v, depth, out, error);
+    if (!strcmp(op, "$not")) {
+        if (!operators_object(v)) {
+            *error = "$not takes an object of operators";
+            return 0;
+        }
+        if (!operators_match(doc, cs, v, depth + 1, out, error)) return 0;
+        *out = !*out;
+        return 1;
+    }
+    if (!strcmp(op, "$mod")) {
+        double d, r;
+        jtext_t a;
+        size_t count, from, to;
+        w = *v;
+        if (kind(&w) != '[' || !array_elements(&w, -1, &count, &from, &to) || count != 2) {
+            *error = "$mod takes [divisor, remainder]";
+            return 0;
+        }
+        a = w;
+        a.at++;
+        space(&a);
+        if (!read_number(&a, &d)) {
+            *error = "$mod takes [divisor, remainder]";
+            return 0;
+        }
+        space(&a);
+        a.at++;
+        space(&a);
+        if (!read_number(&a, &r) || (d = d < 0 ? ceil(d) : floor(d)) == 0) {
+            *error = d == 0 ? "$mod by zero" : "$mod takes [divisor, remainder]";
+            return 0;
+        }
+        r = r < 0 ? ceil(r) : floor(r);
+        *out = 0;
+        for (i = 0; i < cs->count && !*out; i++) {
+            jtext_t x;
+            double c;
+            if (cs->items[i].missing) continue;
+            x = *doc;
+            x.at = cs->items[i].at;
+            if (kind(&x) != '0' || !read_number(&x, &c)) continue;
+            c = c < 0 ? ceil(c) : floor(c);
+            *out = fmod(c, d) == r;
+        }
+        return 1;
+    }
+    *error = "a filter operator this API does not support";
+    return 0;
+}
+
+static int operators_match(const jtext_t *doc, candidates_t *cs, const jtext_t *ops, int depth, int *out,
+                           const char **error)
+{
+    jtext_t w;
+    if (depth > DOC_DEPTH) return 0;
+    w = *ops;
+    w.at++;
+    space(&w);
+    *out = 1;
+    if (w.at < w.n && w.s[w.at] == '}') return 1;
+    for (;;) {
+        char *op;
+        size_t on;
+        int m;
+        jtext_t v;
+        if (kind(&w) != '"') return 0;
+        op = string_copy(&w, &on);
+        if (!op) return 0;
+        space(&w);
+        if (w.at >= w.n || w.s[w.at] != ':') {
+            free(op);
+            return 0;
+        }
+        w.at++;
+        space(&w);
+        v = w;
+        if (!operator_match(doc, cs, op, &v, depth, &m, error)) {
+            free(op);
+            return 0;
+        }
+        free(op);
+        if (!m) *out = 0;
+        if (!skip(&w, depth + 1)) return 0;
+        space(&w);
+        if (w.at >= w.n) return 0;
+        if (w.s[w.at] == ',') {
+            w.at++;
+            space(&w);
+            continue;
+        }
+        return w.s[w.at] == '}';
+    }
+}
+
+/* A field's condition (a value, or an object of operators) at path. */
+static int field_matches(const jtext_t *doc, const char *path, size_t plen, const jtext_t *cond, int depth,
+                         int *out, const char **error)
+{
+    const char *names[64];
+    size_t sizes[64], n, i, start;
+    candidates_t cs;
+    jtext_t c;
+    int ok;
+    for (n = 0, start = 0, i = 0; i <= plen; i++)
+        if (i == plen || path[i] == '.') {
+            if (n == 64 || i == start) {
+                *error = "a field path is a name or dotted names";
+                return 0;
+            }
+            names[n] = path + start;
+            sizes[n++] = i - start;
+            start = i + 1;
+        }
+    memset(&cs, 0, sizeof(cs));
+    if (!path_values(doc, names, sizes, 0, n, &cs, depth) || cs.failed) {
+        free(cs.items);
+        return 0;
+    }
+    c = *cond;
+    ok = operators_object(&c) ? operators_match(doc, &cs, &c, depth + 1, out, error) : any_equals(doc, &cs, &c, out);
+    free(cs.items);
+    return ok;
+}
+
+static int filter_matches(const jtext_t *doc, const jtext_t *filter, int depth, int *out, const char **error)
+{
+    jtext_t w;
+    if (depth > DOC_DEPTH) return 0;
+    w = *filter;
+    if (kind(&w) != '{') {
+        *error = "a filter is an object";
+        return 0;
+    }
+    w.at++;
+    space(&w);
+    *out = 1;
+    if (w.at < w.n && w.s[w.at] == '}') return 1;
+    for (;;) {
+        char *key;
+        size_t kn;
+        int m;
+        jtext_t v;
+        if (kind(&w) != '"') return 0;
+        key = string_copy(&w, &kn);
+        if (!key) return 0;
+        space(&w);
+        if (w.at >= w.n || w.s[w.at] != ':') {
+            free(key);
+            return 0;
+        }
+        w.at++;
+        space(&w);
+        v = w;
+        m = 1;
+        if (!strcmp(key, "$and") || !strcmp(key, "$or") || !strcmp(key, "$nor")) {
+            jtext_t e;
+            int any, all;
+            e = v;
+            if (kind(&e) != '[') {
+                *error = "$and, $or and $nor take a non-empty array";
+                free(key);
+                return 0;
+            }
+            e.at++;
+            space(&e);
+            any = 0;
+            all = 1;
+            while (e.at < e.n && e.s[e.at] != ']') {
+                int sub;
+                jtext_t f;
+                f = e;
+                if (!filter_matches(doc, &f, depth + 1, &sub, error)) {
+                    free(key);
+                    return 0;
+                }
+                if (sub) any = 1;
+                else all = 0;
+                if (!skip(&e, depth + 1)) {
+                    free(key);
+                    return 0;
+                }
+                space(&e);
+                if (e.at < e.n && e.s[e.at] == ',') e.at++;
+                space(&e);
+            }
+            m = key[1] == 'a' ? all : key[1] == 'o' ? any : !any;
+        } else if (key[0] == '$') {
+            *error = "an operator this API does not support at the top of a filter ($and $or $nor $expr)";
+            free(key);
+            return 0;
+        } else if (!field_matches(doc, key, kn, &v, depth + 1, &m, error)) {
+            free(key);
+            return 0;
+        }
+        free(key);
+        if (!m) *out = 0;
+        if (!skip(&w, depth + 1)) return 0;
+        space(&w);
+        if (w.at >= w.n) return 0;
+        if (w.s[w.at] == ',') {
+            w.at++;
+            space(&w);
+            continue;
+        }
+        return w.s[w.at] == '}';
+    }
+}
+
+/* ---- the array update operators ----------------------------------------- */
+
+/* The JSON of an array's elements [from, to) and more, into t. */
+static void put_elements(db_sql_text_t *t, const char *s, size_t from, size_t to, int *first)
+{
+    while (from < to && strchr(" \t\r\n", s[from])) from++;
+    while (to > from && strchr(" \t\r\n", s[to - 1])) to--;
+    if (to <= from) return;
+    if (!*first) db_sql_put(t, ",");
+    db_sql_add(t, s + from, to - from);
+    *first = 0;
+}
+
+/* The elements of the array at j, one place each: their starts and ends
+ * into *places (2 per element, malloc'd), *count of them. */
+static int element_places(const jtext_t *j, size_t **places, size_t *count)
+{
+    jtext_t e;
+    size_t room, n;
+    size_t *p;
+    *places = NULL;
+    *count = 0;
+    e = *j;
+    if (kind(&e) != '[') return 0;
+    e.at++;
+    space(&e);
+    if (e.at < e.n && e.s[e.at] == ']') return 1;
+    room = 16;
+    p = (size_t *)malloc(room * sizeof(*p));
+    if (!p) return 0;
+    for (n = 0;;) {
+        space(&e);
+        if (n + 2 > room) {
+            size_t *grown;
+            room *= 2;
+            grown = (size_t *)realloc(p, room * sizeof(*p));
+            if (!grown) {
+                free(p);
+                return 0;
+            }
+            p = grown;
+        }
+        p[n] = e.at;
+        if (!skip(&e, 1)) {
+            free(p);
+            return 0;
+        }
+        p[n + 1] = e.at;
+        n += 2;
+        space(&e);
+        if (e.at >= e.n) {
+            free(p);
+            return 0;
+        }
+        if (e.s[e.at] == ',') {
+            e.at++;
+            continue;
+        }
+        if (e.s[e.at] != ']') {
+            free(p);
+            return 0;
+        }
+        break;
+    }
+    *places = p;
+    *count = n / 2;
+    return 1;
+}
+
+/* Whether the element at e equals any element of the array at among. */
+static int holds_equal(const jtext_t *among, const jtext_t *e, int *found)
+{
+    jtext_t x;
+    x = *e;
+    return array_holds(among, &x, found);
+}
+
+/* The array an update operator makes of the array at a (have_a 0:
+ * missing) and its operand v, into t ("[...]"); *none when it leaves a
+ * missing field missing ($pull and $pop). op: OP_DOC_PUSH and the rest;
+ * extra: $push's position and slice, $pop's end. */
+static db_status_t new_array(db_stmt_t *s, const db_instruction_t *ins, int op, jtext_t *a, int have_a, jtext_t *v,
+                             int have_v, const db_value_t *extra, db_sql_text_t *t, int *none)
+{
+    db_t *db;
+    int ka, kv, first;
+    size_t *places, *vplaces, count, vcount, i;
+    db_status_t status;
+    const char *name;
+    db = s->db;
+    *none = 0;
+    name = op == OP_DOC_PUSH ? "$push" : op == OP_DOC_ADD_TO_SET ? "$addToSet" : op == OP_DOC_PULL ? "$pull" :
+           op == OP_DOC_PULL_ALL ? "$pullAll" : "$pop";
+    ka = have_a ? value_kind(a) : 0;
+    kv = have_v ? value_kind(v) : 0;
+    if (ka < 0 || kv < 0) return bad_json(db, ins);
+    if (ka && ka != '[') {
+        char message[96];
+        sprintf(message, "%s takes an array field", name);
+        return refused(db, ins, message);
+    }
+    if (!ka && op != OP_DOC_PUSH && op != OP_DOC_ADD_TO_SET) {
+        *none = 1;
+        return DB_OK;
+    }
+    places = vplaces = NULL;
+    count = vcount = 0;
+    if (ka && !element_places(a, &places, &count)) return bad_json(db, ins);
+    first = 1;
+    db_sql_put(t, "[");
+    status = DB_OK;
+    switch (op) {
+    case OP_DOC_PUSH: case OP_DOC_ADD_TO_SET: {
+        /* The values (an array: $each's, or one): appended, or for
+         * $addToSet those not there yet (nor among those before). */
+        double position, slice;
+        int positioned, sliced;
+        size_t at, total, keep_from, keep_to, k;
+        size_t *all;
+        if (kv != '[' || !element_places(v, &vplaces, &vcount)) {
+            status = bad_json(db, ins);
+            break;
+        }
+        positioned = op == OP_DOC_PUSH && extra && extra[0].type != DB_NULL;
+        sliced = op == OP_DOC_PUSH && extra && extra[1].type != DB_NULL;
+        position = positioned ? db_to_double(&extra[0]) : 0;
+        slice = sliced ? db_to_double(&extra[1]) : 0;
+        if ((positioned && position != floor(position)) || (sliced && slice != floor(slice))) {
+            status = refused(db, ins, "$position and $slice take whole numbers");
+            break;
+        }
+        all = (size_t *)malloc((count + vcount + 1) * 2 * sizeof(*all));
+        if (!all) {
+            status = db_alloc_error(db);
+            break;
+        }
+        /* The elements as (text, start, end): 0 the array's, 1 the values'. */
+        at = !positioned ? count : position < 0 ? (-position >= (double)count ? 0 : count - (size_t)-position) :
+             position > (double)count ? count : (size_t)position;
+        total = 0;
+        for (k = 0; k < at; k++) {
+            all[2 * total] = places[2 * k];
+            all[2 * total++ + 1] = places[2 * k + 1];
+        }
+        {
+            for (k = 0; k < vcount; k++) {
+                if (op == OP_DOC_ADD_TO_SET) {
+                    /* Not if the array, or a value before it, holds it. */
+                    int found;
+                    jtext_t e;
+                    size_t m;
+                    e = *v;
+                    e.at = vplaces[2 * k];
+                    found = 0;
+                    if (ka && !holds_equal(a, &e, &found)) {
+                        status = bad_json(db, ins);
+                        break;
+                    }
+                    for (m = 0; !found && m < k; m++) {
+                        jtext_t x, y;
+                        int c;
+                        x = *v;
+                        x.at = vplaces[2 * m];
+                        y = e;
+                        if (!compare(&x, &y, 1, &c)) {
+                            status = bad_json(db, ins);
+                            break;
+                        }
+                        found = !c;
+                    }
+                    if (status != DB_OK) break;
+                    if (found) continue;
+                }
+                all[2 * total] = vplaces[2 * k] | ((size_t)1 << (sizeof(size_t) * 8 - 1));
+                all[2 * total++ + 1] = vplaces[2 * k + 1];
+            }
+        }
+        if (status != DB_OK) {
+            free(all);
+            break;
+        }
+        for (k = at; k < count; k++) {
+            all[2 * total] = places[2 * k];
+            all[2 * total++ + 1] = places[2 * k + 1];
+        }
+        keep_from = 0;
+        keep_to = total;
+        if (sliced) {
+            if (slice >= 0) keep_to = slice < (double)total ? (size_t)slice : total;
+            else keep_from = -slice < (double)total ? total - (size_t)-slice : 0;
+        }
+        for (k = keep_from; k < keep_to; k++) {
+            size_t from;
+            int value;
+            value = (all[2 * k] >> (sizeof(size_t) * 8 - 1)) & 1;
+            from = all[2 * k] & ~((size_t)1 << (sizeof(size_t) * 8 - 1));
+            put_elements(t, value ? v->s : a->s, from, all[2 * k + 1], &first);
+        }
+        free(all);
+        break;
+    }
+    case OP_DOC_PULL: case OP_DOC_PULL_ALL: {
+        /* $pull: those equal to a value, matching operators, or (an
+         * object of fields) those objects the filter matches; $pullAll:
+         * those equal to any of the values. */
+        int ops, filter;
+        ops = op == OP_DOC_PULL && operators_object(v);
+        filter = op == OP_DOC_PULL && !ops && kv == '{' && value_class(v) == CL_OBJECT;
+        if (op == OP_DOC_PULL_ALL && kv != '[') {
+            status = refused(db, ins, "$pullAll takes an array");
+            break;
+        }
+        for (i = 0; i < count; i++) {
+            jtext_t e;
+            int gone;
+            const char *error;
+            e = *a;
+            e.at = places[2 * i];
+            error = NULL;
+            gone = 0;
+            if (ops) {
+                candidates_t one;
+                memset(&one, 0, sizeof(one));
+                add_candidate(&one, e.at, 0, 0);
+                if (one.failed || !operators_match(a, &one, v, 1, &gone, &error)) {
+                    free(one.items);
+                    status = error ? refused(db, ins, error) : bad_json(db, ins);
+                    break;
+                }
+                free(one.items);
+            } else if (filter) {
+                if (kind(&e) == '{' && !filter_matches(&e, v, 1, &gone, &error)) {
+                    status = error ? refused(db, ins, error) : bad_json(db, ins);
+                    break;
+                }
+            } else if (op == OP_DOC_PULL_ALL) {
+                if (!holds_equal(v, &e, &gone)) {
+                    status = bad_json(db, ins);
+                    break;
+                }
+            } else {
+                jtext_t x, y;
+                int c;
+                x = e;
+                y = *v;
+                if (!compare(&x, &y, 1, &c)) {
+                    status = bad_json(db, ins);
+                    break;
+                }
+                gone = !c;
+            }
+            if (!gone) put_elements(t, a->s, places[2 * i], places[2 * i + 1], &first);
+        }
+        break;
+    }
+    default: {
+        /* $pop: 1 the last, -1 the first. */
+        double dir;
+        size_t from, to;
+        dir = extra ? db_to_double(&extra[0]) : 0;
+        if (dir != 1 && dir != -1) {
+            status = refused(db, ins, "$pop takes 1 or -1");
+            break;
+        }
+        from = dir < 0 ? 1 : 0;
+        to = dir < 0 || !count ? count : count - 1;
+        for (i = from; i < to; i++) put_elements(t, a->s, places[2 * i], places[2 * i + 1], &first);
+        break;
+    }
+    }
+    free(places);
+    free(vplaces);
+    db_sql_put(t, "]");
+    if (status == DB_OK && t->failed) status = db_alloc_error(db);
+    return status;
+}
+
+static db_status_t array_update(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t extra[2];
+    jtext_t a, v;
+    int have_a, have_v, none;
+    db_sql_text_t t;
+    db_status_t status;
+    have_a = json_arg(&args[0], &a);
+    have_v = ins->op == OP_DOC_POP ? 0 : json_arg(&args[1], &v);
+    if (have_a < 0 || have_v < 0)
+        return db_fail_state(s->db, "42804", DB_TYPE, ins->offset, "a document value is JSON text");
+    memset(&t, 0, sizeof(t));
+    t.db = s->db;
+    memset(extra, 0, sizeof(extra));
+    extra[0].type = extra[1].type = DB_NULL;
+    if (ins->op == OP_DOC_POP) extra[0] = args[1];
+    else if (ins->op == OP_DOC_PUSH) {
+        if (ins->index > 2) extra[0] = args[2];
+        if (ins->index > 3) extra[1] = args[3];
+    }
+    status = new_array(s, ins, (int)ins->op, &a, have_a, &v, have_v, extra, &t, &none);
+    if (status == DB_OK && !none) status = put_text(s, t.data, t.size, out);
+    db_free(s->db, t.data);
+    return status;
+}
+
+
+/* A JSON string of n bytes of text, into t. */
+static void put_json_string(db_sql_text_t *t, const char *text, size_t n)
+{
+    size_t i;
+    db_sql_put(t, "\"");
+    for (i = 0; i < n; i++) {
+        unsigned char c;
+        char esc[8];
+        c = (unsigned char)text[i];
+        if (c == '"' || c == '\\') {
+            esc[0] = '\\';
+            esc[1] = (char)c;
+            db_sql_add(t, esc, 2);
+        } else if (c < 0x20) {
+            sprintf(esc, "\\u%04x", c);
+            db_sql_add(t, esc, 6);
+        } else db_sql_add(t, text + i, 1);
+    }
+    db_sql_put(t, "\"");
+}
+
+/* dsadb_doc_array_update(doc, op, path, operand [, position, slice]):
+ * the document with an array update operator applied at a dotted path
+ * (a number its array's element), the path's missing objects made for
+ * $push and $addToSet; a path through a value that is no object (or an
+ * array's missing element) leaves it as it was, as this API's $set does. */
+static db_status_t doc_array_update(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                    db_value_t *out)
+{
+    db_t *db;
+    jtext_t doc, node, v;
+    const char *path, *opname;
+    size_t plen, start, i, close_at, made_from;
+    int op, have_v, none, blocked, found;
+    db_value_t extra[2];
+    db_sql_text_t arr, t;
+    db_status_t status;
+    db = s->db;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (json_arg(&args[0], &doc) <= 0 || args[1].type != DB_TEXT || args[2].type != DB_TEXT)
+        return db_fail_state(db, "42804", DB_TYPE, ins->offset, "a document, an operator and a path are text");
+    opname = args[1].u.basic.text.data;
+    op = !strcmp(opname, "$push") ? OP_DOC_PUSH : !strcmp(opname, "$addToSet") ? OP_DOC_ADD_TO_SET :
+         !strcmp(opname, "$pull") ? OP_DOC_PULL : !strcmp(opname, "$pullAll") ? OP_DOC_PULL_ALL :
+         !strcmp(opname, "$pop") ? OP_DOC_POP : 0;
+    if (!op) return refused(db, ins, "an array update operator: $push $addToSet $pull $pullAll $pop");
+    memset(extra, 0, sizeof(extra));
+    extra[0].type = extra[1].type = DB_NULL;
+    have_v = 0;
+    if (op == OP_DOC_POP) extra[0] = args[3];
+    else {
+        have_v = json_arg(&args[3], &v);
+        if (have_v <= 0) return db_fail_state(db, "42804", DB_TYPE, ins->offset, "an operand is JSON text");
+        if (ins->index > 4) extra[0] = args[4];
+        if (ins->index > 5) extra[1] = args[5];
+    }
+    if (whole_kind(&doc) != '{') return bad_json(db, ins);
+    path = args[2].u.basic.text.data;
+    plen = args[2].u.basic.text.size;
+    /* The path's value: found [node.at, end), or missing below the object
+     * that closes at close_at, its names from made_from on to be made. */
+    node = doc;
+    space(&node);
+    blocked = 0;
+    found = 1;
+    close_at = 0;
+    made_from = 0;
+    for (start = 0, i = 0; i <= plen && found && !blocked; i++) {
+        size_t n;
+        int k;
+        if (i < plen && path[i] != '.') continue;
+        n = i - start;
+        if (!n) return refused(db, ins, "a field path is a name or dotted names");
+        k = kind(&node);
+        if (k == '{') {
+            jtext_t value;
+            int m;
+            m = member(&node, path + start, n, &value);
+            if (m < 0) return bad_json(db, ins);
+            if (m) node = value;
+            else {
+                jtext_t probe;
+                probe = node;
+                if (!skip(&probe, 0)) return bad_json(db, ins);
+                close_at = probe.at - 1;
+                made_from = start;
+                found = 0;
+            }
+        } else if (k == '[') {
+            size_t count, from, to, j;
+            unsigned long index;
+            for (index = 0, j = start; j < i; j++) {
+                if (path[j] < '0' || path[j] > '9' || index > 100000000UL) {
+                    blocked = 1;
+                    break;
+                }
+                index = index * 10 + (unsigned long)(path[j] - '0');
+            }
+            if (!blocked) {
+                if (!array_elements(&node, (long)index, &count, &from, &to)) return bad_json(db, ins);
+                if (index >= count) blocked = 1;
+                else node.at = from;
+            }
+        } else blocked = 1;
+        start = i + 1;
+    }
+    if (blocked) {
+        *out = args[0];
+        return DB_OK;
+    }
+    memset(&arr, 0, sizeof(arr));
+    arr.db = db;
+    status = new_array(s, ins, op, &node, found, &v, have_v, extra, &arr, &none);
+    if (status != DB_OK || none) {
+        db_free(db, arr.data);
+        if (status == DB_OK) *out = args[0];
+        return status;
+    }
+    memset(&t, 0, sizeof(t));
+    t.db = db;
+    if (found) {
+        jtext_t end;
+        end = node;
+        if (!skip(&end, 0)) {
+            db_free(db, arr.data);
+            return bad_json(db, ins);
+        }
+        db_sql_add(&t, doc.s, node.at);
+        db_sql_add(&t, arr.data, arr.size);
+        db_sql_add(&t, doc.s + end.at, doc.n - end.at);
+    } else {
+        /* "name":{"name":...[...]}, before the object's close. */
+        size_t back, depth, k;
+        int empty;
+        back = close_at;
+        while (back > 0 && strchr(" \t\r\n", doc.s[back - 1])) back--;
+        empty = back > 0 && doc.s[back - 1] == '{';
+        db_sql_add(&t, doc.s, close_at);
+        if (!empty) db_sql_put(&t, ",");
+        for (depth = 0, start = made_from, k = made_from; k <= plen; k++) {
+            if (k < plen && path[k] != '.') continue;
+            if (depth++) db_sql_put(&t, "{");
+            put_json_string(&t, path + start, k - start);
+            db_sql_put(&t, ":");
+            start = k + 1;
+        }
+        db_sql_add(&t, arr.data, arr.size);
+        while (--depth) db_sql_put(&t, "}");
+        db_sql_add(&t, doc.s + close_at, doc.n - close_at);
+    }
+    db_free(db, arr.data);
+    if (t.failed) {
+        db_free(db, t.data);
+        return db_alloc_error(db);
+    }
+    status = put_text(s, t.data, t.size, out);
+    db_free(db, t.data);
+    return status;
+}
+
+static db_status_t doc_filter(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    jtext_t doc, filter;
+    int have_doc, have_filter, m;
+    const char *error;
+    have_doc = json_arg(&args[0], &doc);
+    have_filter = json_arg(&args[1], &filter);
+    if (have_doc < 0 || have_filter <= 0)
+        return db_fail_state(s->db, "42804", DB_TYPE, ins->offset, "a document and its filter are JSON text");
+    if (!have_doc) return DB_OK;
+    space(&doc);
+    error = NULL;
+    if (!filter_matches(&doc, &filter, 0, &m, &error))
+        return error ? refused(s->db, ins, error) : bad_json(s->db, ins);
+    return put_boolean(m, out);
+}
+
 db_status_t db_doc_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
 {
     (void)s;
@@ -574,7 +1905,7 @@ db_status_t db_doc_type(db_stmt_t *s, const db_instruction_t *ins, const db_valu
     switch (ins->op) {
     case OP_DOC_RANK: case OP_DOC_COMPARE: case OP_DOC_SIZE: *out = DB_INTEGER; break;
     case OP_DOC_NUMBER: case OP_DOC_CHECK: case OP_DOC_ROUND: case OP_DOC_TO_NUMBER: *out = DB_DOUBLE; break;
-    case OP_DOC_TRUTH: case OP_DOC_IN: case OP_DOC_MATCHES: *out = DB_BOOLEAN; break;
+    case OP_DOC_TRUTH: case OP_DOC_IN: case OP_DOC_MATCHES: case OP_DOC_FILTER: *out = DB_BOOLEAN; break;
     default: *out = DB_TEXT; break;
     }
     return DB_OK;
@@ -586,6 +1917,9 @@ db_status_t db_doc_function(db_stmt_t *s, const db_instruction_t *ins, const db_
     jtext_t a, b;
     int have_a, have_b, k;
     db = s->db;
+    if (ins->op == OP_DOC_FILTER) return doc_filter(s, ins, args, out);
+    if (ins->op >= OP_DOC_PUSH && ins->op <= OP_DOC_POP) return array_update(s, ins, args, out);
+    if (ins->op == OP_DOC_ARRAY_UPDATE) return doc_array_update(s, ins, args, out);
     have_a = ins->index > 0 ? json_arg(&args[0], &a) : 0;
     have_b = ins->index > 1 ? json_arg(&args[1], &b) : 0;
     /* A number where a JSON value goes (the rounding's and the index's

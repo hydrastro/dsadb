@@ -11,7 +11,8 @@ ordered insert stopping there), a message asking for no reply, and a
 malformed one. With pymongo installed, the driver too: random documents
 of every BSON type the tables keep, random filters, sorts, updates,
 upserts, deletes and findAndModify against a model of the Document
-API's rules, projections, indexes, databases as schemas; random
+API's rules, arrays by their elements and the array update operators,
+projections, indexes, databases as schemas; random
 aggregation pipelines against aggregate.py's model; and, with psycopg,
 an update waiting for a PostgreSQL connection's row lock.
 
@@ -514,6 +515,22 @@ def driver(port, rng):
                 check(len(gone), 1, "one deleted")
                 del model[gone[0]]
         check({d["_id"]: d for d in coll.find()}, model, ("after delete", f))
+    # Arrays: found by their elements, changed by the array operators.
+    holding = lambda f: sorted(d["k"] for d in model.values() if isinstance(d.get("tags"), list) and f(d["tags"]))
+    check(sorted(d["k"] for d in coll.find({"tags": "red"})), holding(lambda t: "red" in t), "an element matched")
+    check(sorted(d["k"] for d in coll.find({"tags": {"$all": ["red", "blue"]}})),
+          holding(lambda t: "red" in t and "blue" in t), "$all")
+    check(sorted(d["k"] for d in coll.find({"tags": {"$size": 2}})), holding(lambda t: len(t) == 2), "$size")
+    coll.update_many({"tags": "red"}, {"$push": {"tags": {"$each": ["pink", "red"], "$slice": -3}}})
+    for d in model.values():
+        if isinstance(d.get("tags"), list) and "red" in d["tags"]:
+            d["tags"] = (d["tags"] + ["pink", "red"])[-3:]
+    coll.update_many({}, {"$pull": {"tags": {"$in": ["green", "pink"]}}, "$addToSet": {"seen": "x"}})
+    for d in model.values():
+        if isinstance(d.get("tags"), list):
+            d["tags"] = [t for t in d["tags"] if t not in ("green", "pink")]
+        d["seen"] = ["x"]
+    check({d["_id"]: d for d in coll.find()}, model, "$push with $each and $slice, $pull, $addToSet")
     # Projections, distinct, indexes.
     doc = coll.find_one({"sub": {"$exists": True}}, {"sub.x": 1, "k": 1})
     if doc:

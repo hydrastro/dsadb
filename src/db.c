@@ -11838,6 +11838,7 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
         if (doc) {
             db_free(db, text);
             text = doc;
+            from_gql = 1;
         }
     }
     status = db_prepare_sql(db, text ? text : sql, out);
@@ -11845,7 +11846,8 @@ static db_status_t prepare_text(db_t *db, const char *sql, db_stmt_t **out)
     if (status == DB_OK && !session_text(sql)) (*out)->language = (int)db->settings[DB_SETTING_LANGUAGE] + 1;
     if (status == DB_OK && from_gql) {
         /* GQL read the graph's definition (and CREATE GRAPH whether it is
-         * there, and its type): a change to them prepares it again. */
+         * there, and its type), a document call its collection's (which
+         * fields hold no arrays): a change to them prepares it again. */
         (*out)->catalog_text = 1;
         (*out)->ddl_serial = db->ddl_serial;
         (*out)->resolves = 1;
