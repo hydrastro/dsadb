@@ -209,6 +209,162 @@ static void sha1(const unsigned char *data, size_t size, unsigned char out[20])
     for (i = 0; i < 20; i++) out[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
 }
 
+void db_sha1_digest(const unsigned char *data, size_t size, unsigned char out[20])
+{
+    sha1(data, size, out);
+}
+
+void db_sha256_digest(const unsigned char *data, size_t size, unsigned char out[32])
+{
+    sha256(data, size, out);
+}
+
+/* ---- SHA-512 and SHA-384 ----------------------------------------------- */
+
+/* 64-bit words as their 32-bit halves, as C89 has no wider type. */
+typedef struct { unsigned long hi, lo; } w64_t;
+
+static w64_t w64_add(w64_t a, w64_t b)
+{
+    w64_t r;
+    r.lo = W32(a.lo + b.lo);
+    r.hi = W32(a.hi + b.hi + (r.lo < a.lo ? 1UL : 0UL));
+    return r;
+}
+
+/* Rotated right by n (0 < n < 64), and shifted right by n. */
+static w64_t w64_rotr(w64_t a, int n)
+{
+    w64_t r;
+    if (n >= 32) {
+        unsigned long t;
+        t = a.hi;
+        a.hi = a.lo;
+        a.lo = t;
+        n -= 32;
+    }
+    if (!n) return a;
+    r.hi = W32((a.hi >> n) | (a.lo << (32 - n)));
+    r.lo = W32((a.lo >> n) | (a.hi << (32 - n)));
+    return r;
+}
+
+static w64_t w64_shr(w64_t a, int n)
+{
+    w64_t r;
+    if (n >= 32) {
+        r.hi = 0;
+        r.lo = a.hi >> (n - 32);
+    } else {
+        r.hi = a.hi >> n;
+        r.lo = W32((a.lo >> n) | (a.hi << (32 - n)));
+    }
+    return r;
+}
+
+static w64_t w64_xor(w64_t a, w64_t b) { a.hi ^= b.hi; a.lo ^= b.lo; return a; }
+
+static void sha512_block(w64_t h[8], const unsigned char *b)
+{
+    static const unsigned long k[160] = {
+        0x428a2f98UL, 0xd728ae22UL, 0x71374491UL, 0x23ef65cdUL, 0xb5c0fbcfUL, 0xec4d3b2fUL, 0xe9b5dba5UL,
+        0x8189dbbcUL, 0x3956c25bUL, 0xf348b538UL, 0x59f111f1UL, 0xb605d019UL, 0x923f82a4UL, 0xaf194f9bUL,
+        0xab1c5ed5UL, 0xda6d8118UL, 0xd807aa98UL, 0xa3030242UL, 0x12835b01UL, 0x45706fbeUL, 0x243185beUL,
+        0x4ee4b28cUL, 0x550c7dc3UL, 0xd5ffb4e2UL, 0x72be5d74UL, 0xf27b896fUL, 0x80deb1feUL, 0x3b1696b1UL,
+        0x9bdc06a7UL, 0x25c71235UL, 0xc19bf174UL, 0xcf692694UL, 0xe49b69c1UL, 0x9ef14ad2UL, 0xefbe4786UL,
+        0x384f25e3UL, 0x0fc19dc6UL, 0x8b8cd5b5UL, 0x240ca1ccUL, 0x77ac9c65UL, 0x2de92c6fUL, 0x592b0275UL,
+        0x4a7484aaUL, 0x6ea6e483UL, 0x5cb0a9dcUL, 0xbd41fbd4UL, 0x76f988daUL, 0x831153b5UL, 0x983e5152UL,
+        0xee66dfabUL, 0xa831c66dUL, 0x2db43210UL, 0xb00327c8UL, 0x98fb213fUL, 0xbf597fc7UL, 0xbeef0ee4UL,
+        0xc6e00bf3UL, 0x3da88fc2UL, 0xd5a79147UL, 0x930aa725UL, 0x06ca6351UL, 0xe003826fUL, 0x14292967UL,
+        0x0a0e6e70UL, 0x27b70a85UL, 0x46d22ffcUL, 0x2e1b2138UL, 0x5c26c926UL, 0x4d2c6dfcUL, 0x5ac42aedUL,
+        0x53380d13UL, 0x9d95b3dfUL, 0x650a7354UL, 0x8baf63deUL, 0x766a0abbUL, 0x3c77b2a8UL, 0x81c2c92eUL,
+        0x47edaee6UL, 0x92722c85UL, 0x1482353bUL, 0xa2bfe8a1UL, 0x4cf10364UL, 0xa81a664bUL, 0xbc423001UL,
+        0xc24b8b70UL, 0xd0f89791UL, 0xc76c51a3UL, 0x0654be30UL, 0xd192e819UL, 0xd6ef5218UL, 0xd6990624UL,
+        0x5565a910UL, 0xf40e3585UL, 0x5771202aUL, 0x106aa070UL, 0x32bbd1b8UL, 0x19a4c116UL, 0xb8d2d0c8UL,
+        0x1e376c08UL, 0x5141ab53UL, 0x2748774cUL, 0xdf8eeb99UL, 0x34b0bcb5UL, 0xe19b48a8UL, 0x391c0cb3UL,
+        0xc5c95a63UL, 0x4ed8aa4aUL, 0xe3418acbUL, 0x5b9cca4fUL, 0x7763e373UL, 0x682e6ff3UL, 0xd6b2b8a3UL,
+        0x748f82eeUL, 0x5defb2fcUL, 0x78a5636fUL, 0x43172f60UL, 0x84c87814UL, 0xa1f0ab72UL, 0x8cc70208UL,
+        0x1a6439ecUL, 0x90befffaUL, 0x23631e28UL, 0xa4506cebUL, 0xde82bde9UL, 0xbef9a3f7UL, 0xb2c67915UL,
+        0xc67178f2UL, 0xe372532bUL, 0xca273eceUL, 0xea26619cUL, 0xd186b8c7UL, 0x21c0c207UL, 0xeada7dd6UL,
+        0xcde0eb1eUL, 0xf57d4f7fUL, 0xee6ed178UL, 0x06f067aaUL, 0x72176fbaUL, 0x0a637dc5UL, 0xa2c898a6UL,
+        0x113f9804UL, 0xbef90daeUL, 0x1b710b35UL, 0x131c471bUL, 0x28db77f5UL, 0x23047d84UL, 0x32caab7bUL,
+        0x40c72493UL, 0x3c9ebe0aUL, 0x15c9bebcUL, 0x431d67c4UL, 0x9c100d4cUL, 0x4cc5d4beUL, 0xcb3e42b6UL,
+        0x597f299cUL, 0xfc657e2aUL, 0x5fcb6fabUL, 0x3ad6faecUL, 0x6c44198cUL, 0x4a475817UL
+    };
+    w64_t w[80], v[8], t1, t2, s0, s1, ch, maj, kk;
+    int i, j;
+    for (i = 0; i < 16; i++) {
+        w[i].hi = w[i].lo = 0;
+        for (j = 0; j < 4; j++) {
+            w[i].hi = (w[i].hi << 8) | b[8 * i + j];
+            w[i].lo = (w[i].lo << 8) | b[8 * i + 4 + j];
+        }
+    }
+    for (i = 16; i < 80; i++) {
+        s0 = w64_xor(w64_xor(w64_rotr(w[i - 15], 1), w64_rotr(w[i - 15], 8)), w64_shr(w[i - 15], 7));
+        s1 = w64_xor(w64_xor(w64_rotr(w[i - 2], 19), w64_rotr(w[i - 2], 61)), w64_shr(w[i - 2], 6));
+        w[i] = w64_add(w64_add(w[i - 16], s0), w64_add(w[i - 7], s1));
+    }
+    for (i = 0; i < 8; i++) v[i] = h[i];
+    for (i = 0; i < 80; i++) {
+        s1 = w64_xor(w64_xor(w64_rotr(v[4], 14), w64_rotr(v[4], 18)), w64_rotr(v[4], 41));
+        ch.hi = (v[4].hi & v[5].hi) ^ (W32(~v[4].hi) & v[6].hi);
+        ch.lo = (v[4].lo & v[5].lo) ^ (W32(~v[4].lo) & v[6].lo);
+        kk.hi = k[2 * i];
+        kk.lo = k[2 * i + 1];
+        t1 = w64_add(w64_add(w64_add(v[7], s1), w64_add(ch, kk)), w[i]);
+        s0 = w64_xor(w64_xor(w64_rotr(v[0], 28), w64_rotr(v[0], 34)), w64_rotr(v[0], 39));
+        maj.hi = (v[0].hi & v[1].hi) ^ (v[0].hi & v[2].hi) ^ (v[1].hi & v[2].hi);
+        maj.lo = (v[0].lo & v[1].lo) ^ (v[0].lo & v[2].lo) ^ (v[1].lo & v[2].lo);
+        t2 = w64_add(s0, maj);
+        for (j = 7; j > 0; j--) v[j] = v[j - 1];
+        v[4] = w64_add(v[4], t1);
+        v[0] = w64_add(t1, t2);
+    }
+    for (i = 0; i < 8; i++) h[i] = w64_add(h[i], v[i]);
+}
+
+/* SHA-512, or SHA-384 (its own start, its first 48 bytes) when out_size
+ * is 48. */
+void db_sha512_digest(const unsigned char *data, size_t size, unsigned char *out, size_t out_size)
+{
+    static const unsigned long start512[16] = {
+        0x6a09e667UL, 0xf3bcc908UL, 0xbb67ae85UL, 0x84caa73bUL, 0x3c6ef372UL, 0xfe94f82bUL, 0xa54ff53aUL,
+        0x5f1d36f1UL, 0x510e527fUL, 0xade682d1UL, 0x9b05688cUL, 0x2b3e6c1fUL, 0x1f83d9abUL, 0xfb41bd6bUL,
+        0x5be0cd19UL, 0x137e2179UL
+    };
+    static const unsigned long start384[16] = {
+        0xcbbb9d5dUL, 0xc1059ed8UL, 0x629a292aUL, 0x367cd507UL, 0x9159015aUL, 0x3070dd17UL, 0x152fecd8UL,
+        0xf70e5939UL, 0x67332667UL, 0xffc00b31UL, 0x8eb44a87UL, 0x68581511UL, 0xdb0c2e0dUL, 0x64f98fa7UL,
+        0x47b5481dUL, 0xbefa4fa4UL
+    };
+    w64_t h[8];
+    unsigned char block[128];
+    size_t i, rest;
+    const unsigned long *start;
+    start = out_size == 48 ? start384 : start512;
+    for (i = 0; i < 8; i++) {
+        h[i].hi = start[2 * i];
+        h[i].lo = start[2 * i + 1];
+    }
+    for (i = 0; i + 128 <= size; i += 128) sha512_block(h, data + i);
+    rest = size - i;
+    memset(block, 0, sizeof(block));
+    if (rest) memcpy(block, data + i, rest);
+    block[rest] = 0x80;
+    if (rest >= 112) {
+        sha512_block(h, block);
+        memset(block, 0, sizeof(block));
+    }
+    for (i = 0; i < 4; i++) {
+        block[127 - i] = (unsigned char)(W32((unsigned long)size << 3) >> (8 * i));
+        block[123 - i] = (unsigned char)(W32((unsigned long)(size >> 29)) >> (8 * i));
+    }
+    sha512_block(h, block);
+    for (i = 0; i < out_size && i < 64; i++)
+        out[i] = (unsigned char)((i % 8 < 4 ? h[i / 8].hi : h[i / 8].lo) >> (24 - 8 * (i % 4)));
+}
+
 /* CRC-32, reflected, polynomial 0xEDB88320, bit by bit. */
 static unsigned long crc32(const unsigned char *data, size_t size)
 {

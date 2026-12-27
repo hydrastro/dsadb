@@ -109,7 +109,8 @@ enum {
     CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
     CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
     CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM, CQLF_DURATION, CQLF_DURATION_ADD, CQLF_VECTOR,
-    CQLF_COLLECTION_COUNT, CQLF_COLLECTION_AGG, CQLF_MAP_PART
+    CQLF_COLLECTION_COUNT, CQLF_COLLECTION_AGG, CQLF_MAP_PART, CQLF_AS_BLOB, CQLF_FROM_BLOB, CQLF_MASK_PART,
+    CQLF_MASK_HASH
 };
 
 static const struct {
@@ -143,7 +144,9 @@ static const struct {
     { "cql_terms", CQLF_TERMS, 2, 2 }, { "cql_term", CQLF_TERM, 2, 3 }, { "cql_duration", CQLF_DURATION, 1, 1 },
     { "cql_duration_add", CQLF_DURATION_ADD, 3, 3 }, { "cql_vector", CQLF_VECTOR, 3, 3 },
     { "cql_collection_count", CQLF_COLLECTION_COUNT, 1, 1 }, { "cql_collection_agg", CQLF_COLLECTION_AGG, 3, 3 },
-    { "cql_map_part", CQLF_MAP_PART, 4, 4 }
+    { "cql_map_part", CQLF_MAP_PART, 4, 4 }, { "cql_as_blob", CQLF_AS_BLOB, 2, 2 },
+    { "cql_from_blob", CQLF_FROM_BLOB, 3, 3 }, { "cql_mask_part", CQLF_MASK_PART, 5, 5 },
+    { "cql_mask_hash", CQLF_MASK_HASH, 2, 2 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -243,6 +246,16 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
     case CQLF_MAP_PART:
         /* The witness's: a set of the keys, a list of the values. */
         *out = (int)args[3].u.basic.integer;
+        return DB_OK;
+    case CQLF_AS_BLOB: case CQLF_MASK_HASH:
+        *out = DB_BINARY;
+        return DB_OK;
+    case CQLF_FROM_BLOB:
+        /* The witness's type. */
+        *out = (int)args[2].u.basic.integer;
+        return DB_OK;
+    case CQLF_MASK_PART:
+        *out = DB_TEXT;
         return DB_OK;
     case CQLF_VECTOR:
         /* A VECTOR's doubles; another vector's own array. */
@@ -2257,6 +2270,658 @@ static db_status_t map_part(db_stmt_t *s, const db_instruction_t *ins, const db_
     db_free(s->db, items);
     members_free(s->db, &m);
     return status;
+}
+
+/* ---- blob conversions and masking ----------------------------------------- */
+
+/* A decimal's or varint's value as Cassandra serializes it: (a decimal's
+ * four-byte scale, then) the unscaled value's shortest two's complement,
+ * big-endian. A decimal's scale is its fewest digits after the point. */
+static int number_bytes(const db_value_t *v, int scaled, unsigned char *out, size_t *size)
+{
+    char text[DB_NUMBER_BUFFER];
+    unsigned char mag[40];
+    size_t n, i, k, first;
+    long scale;
+    int negative, seen_point;
+    if (v->type != DB_DECIMAL && v->type != DB_INTEGER && v->type != DB_BIGINT) return 0;
+    n = db_format_number(v, text);
+    negative = n && text[0] == '-';
+    /* The digits after the point, less the trailing zeros. */
+    if (memchr(text, '.', n)) {
+        while (n && text[n - 1] == '0') n--;
+        if (n && text[n - 1] == '.') n--;
+    }
+    if (!scaled && memchr(text, '.', n)) return 0;
+    memset(mag, 0, sizeof(mag));
+    scale = 0;
+    seen_point = 0;
+    for (i = negative ? 1 : 0; i < n; i++) {
+        unsigned carry;
+        if (text[i] == '.') {
+            seen_point = 1;
+            continue;
+        }
+        if (text[i] < '0' || text[i] > '9') return 0;
+        if (seen_point) scale++;
+        carry = (unsigned)(text[i] - '0');
+        for (k = sizeof(mag); k-- > 0;) {
+            carry += mag[k] * 10U;
+            mag[k] = (unsigned char)(carry & 0xFF);
+            carry >>= 8;
+        }
+        if (carry) return 0;
+    }
+    if (negative) {
+        unsigned carry;
+        carry = 1;
+        for (k = sizeof(mag); k-- > 0;) {
+            carry += (unsigned char)~mag[k];
+            mag[k] = (unsigned char)(carry & 0xFF);
+            carry >>= 8;
+        }
+    }
+    /* The shortest form: a leading byte that only repeats the sign goes. */
+    first = 0;
+    while (first + 1 < sizeof(mag) && ((mag[first] == 0 && !(mag[first + 1] & 0x80)) ||
+                                       (mag[first] == 0xFF && (mag[first + 1] & 0x80))))
+        first++;
+    *size = 0;
+    if (scaled) {
+        put_be(out, u64(0, (unsigned long)scale), 4);
+        *size = 4;
+    }
+    memcpy(out + *size, mag + first, sizeof(mag) - first);
+    *size += sizeof(mag) - first;
+    return 1;
+}
+
+/* The digits of a two's complement big-endian integer (n bytes, at most
+ * 32), with a point scale digits from the end; 0 when it is too long. */
+static int bytes_number(const unsigned char *b, size_t n, long scale, char *out)
+{
+    unsigned char mag[32];
+    char digits[100];
+    size_t k, count, i;
+    int negative;
+    if (!n || n > sizeof(mag) || scale < 0 || scale > 60) return 0;
+    negative = (b[0] & 0x80) != 0;
+    for (k = 0; k < n; k++) mag[k] = (unsigned char)(negative ? ~b[k] : b[k]);
+    if (negative) {
+        unsigned carry;
+        carry = 1;
+        for (k = n; k-- > 0;) {
+            carry += mag[k];
+            mag[k] = (unsigned char)(carry & 0xFF);
+            carry >>= 8;
+        }
+    }
+    count = 0;
+    for (;;) {
+        unsigned rest;
+        int zero;
+        rest = 0;
+        zero = 1;
+        for (k = 0; k < n; k++) {
+            unsigned cur;
+            cur = (rest << 8) | mag[k];
+            mag[k] = (unsigned char)(cur / 10);
+            rest = cur % 10;
+            if (mag[k]) zero = 0;
+        }
+        digits[count++] = (char)('0' + rest);
+        if (zero || count >= sizeof(digits) - 1) break;
+    }
+    while (count <= (size_t)scale) digits[count++] = '0';
+    i = 0;
+    if (negative) out[i++] = '-';
+    while (count) {
+        out[i++] = digits[--count];
+        if (scale && count == (size_t)scale) out[i++] = '.';
+    }
+    out[i] = '\0';
+    return 1;
+}
+
+/* An IPv4 or IPv6 address's text, as 4 or 16 bytes; 0 for none. */
+static size_t inet_bytes(const char *t, size_t n, unsigned char *out)
+{
+    size_t i, groups, gap;
+    unsigned long parts[8];
+    int k, dots;
+    for (dots = 0, i = 0; i < n; i++) if (t[i] == '.') dots++;
+    if (!memchr(t, ':', n)) {
+        /* a.b.c.d */
+        unsigned long v;
+        size_t digits;
+        if (dots != 3) return 0;
+        for (k = 0, v = 0, digits = 0, i = 0; i <= n; i++) {
+            if (i == n || t[i] == '.') {
+                if (!digits || v > 255) return 0;
+                out[k++] = (unsigned char)v;
+                v = 0;
+                digits = 0;
+            } else if (t[i] >= '0' && t[i] <= '9' && digits < 3) {
+                v = v * 10 + (unsigned long)(t[i] - '0');
+                digits++;
+            } else return 0;
+        }
+        return 4;
+    }
+    /* Groups of hex, one :: for the zeros, perhaps a.b.c.d at the end. */
+    groups = 0;
+    gap = 8;
+    i = 0;
+    if (n >= 2 && t[0] == ':' && t[1] == ':') {
+        gap = 0;
+        i = 2;
+    } else if (n && t[0] == ':') return 0;
+    while (i < n) {
+        size_t start;
+        unsigned long v;
+        start = i;
+        v = 0;
+        while (i < n && hex_digit((unsigned char)t[i]) >= 0 && i - start < 4) v = v * 16 + (unsigned long)hex_digit(
+                                                                                        (unsigned char)t[i++]);
+        if (i < n && t[i] == '.') {
+            unsigned char four[4];
+            size_t end;
+            for (end = start; end < n && (t[end] == '.' || (t[end] >= '0' && t[end] <= '9')); end++) {}
+            if (end != n || groups > 6 || inet_bytes(t + start, n - start, four) != 4) return 0;
+            parts[groups++] = ((unsigned long)four[0] << 8) | four[1];
+            parts[groups++] = ((unsigned long)four[2] << 8) | four[3];
+            break;
+        }
+        if (i == start || groups == 8) return 0;
+        parts[groups++] = v;
+        if (i == n) break;
+        if (t[i] != ':') return 0;
+        i++;
+        if (i < n && t[i] == ':') {
+            if (gap != 8) return 0;
+            gap = groups;
+            i++;
+        } else if (i == n) return 0;
+    }
+    if (gap == 8 ? groups != 8 : groups > 7) return 0;
+    memset(out, 0, 16);
+    for (k = 0; k < (int)groups; k++) {
+        size_t at;
+        at = (size_t)k < gap ? (size_t)k : 8 - groups + (size_t)k;
+        out[2 * at] = (unsigned char)(parts[k] >> 8);
+        out[2 * at + 1] = (unsigned char)(parts[k] & 0xFF);
+    }
+    return 16;
+}
+
+/* An address's text as inet_ntop writes it: an IPv6 address's longest
+ * run of zero groups as ::, and an IPv4 address mapped (::ffff:) or kept
+ * (::) in it as a.b.c.d. */
+static void inet_text(const unsigned char *b, size_t n, char *out)
+{
+    unsigned long words[8];
+    int best, best_len, cur, cur_len, i;
+    size_t k;
+    if (n == 4) {
+        sprintf(out, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        return;
+    }
+    for (i = 0; i < 8; i++) words[i] = ((unsigned long)b[2 * i] << 8) | b[2 * i + 1];
+    best = cur = -1;
+    best_len = cur_len = 0;
+    for (i = 0; i < 8; i++) {
+        if (!words[i]) {
+            if (cur < 0) {
+                cur = i;
+                cur_len = 0;
+            }
+            cur_len++;
+            if (cur_len > best_len) {
+                best = cur;
+                best_len = cur_len;
+            }
+        } else cur = -1;
+    }
+    if (best_len < 2) best = -1;
+    k = 0;
+    for (i = 0; i < 8; i++) {
+        if (best >= 0 && i >= best && i < best + best_len) {
+            if (i == best) {
+                out[k++] = ':';
+                if (i == 0) out[k++] = ':';
+            }
+            continue;
+        }
+        if (i == 6 && best == 0 && (best_len == 6 || (best_len == 5 && words[5] == 0xFFFF))) {
+            sprintf(out + k, "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+            return;
+        }
+        sprintf(out + k, "%lx", words[i]);
+        k += strlen(out + k);
+        if (i < 7) out[k++] = ':';
+    }
+    if (best >= 0 && best + best_len == 8 && k && out[k - 1] != ':') out[k++] = ':';
+    out[k] = '\0';
+}
+
+/* A signed vint of a 64-bit two's complement value (8 big-endian bytes),
+ * as Cassandra writes a duration's fields. */
+static size_t put_vint(unsigned char *out, const unsigned char v[8])
+{
+    unsigned char z[8];
+    int i, zeros, size, negative;
+    negative = (v[0] & 0x80) != 0;
+    for (i = 0; i < 8; i++) {
+        unsigned char shifted;
+        shifted = (unsigned char)(((v[i] << 1) | (i < 7 ? v[i + 1] >> 7 : 0)) & 0xFF);
+        z[i] = (unsigned char)(negative ? ~shifted & 0xFF : shifted);
+    }
+    for (zeros = 0; zeros < 63; zeros++)
+        if (z[zeros / 8] & (0x80 >> (zeros % 8))) break;
+    size = (639 - zeros * 9) >> 6;
+    if (size == 9) {
+        out[0] = 0xFF;
+        memcpy(out + 1, z, 8);
+    } else {
+        memcpy(out, z + 8 - size, (size_t)size);
+        out[0] = (unsigned char)(out[0] | (~(0xFF >> (size - 1)) & 0xFF));
+    }
+    return (size_t)size;
+}
+
+static int read_vint(const unsigned char *data, size_t n, size_t *at, unsigned char v[8])
+{
+    unsigned char z[8];
+    int extra, i, negative;
+    if (*at >= n) return 0;
+    for (extra = 0; extra < 8 && (data[*at] & (0x80 >> extra)); extra++) {}
+    if (*at + 1 + (size_t)extra > n) return 0;
+    memset(z, 0, 8);
+    if (extra == 8) memcpy(z, data + *at + 1, 8);
+    else {
+        z[7 - extra] = (unsigned char)(data[*at] & (0xFF >> extra));
+        for (i = 0; i < extra; i++) z[8 - extra + i] = data[*at + 1 + i];
+    }
+    *at += 1 + (size_t)extra;
+    negative = z[7] & 1;
+    for (i = 7; i >= 0; i--) {
+        unsigned char shifted;
+        shifted = (unsigned char)((z[i] >> 1) | (i > 0 ? (z[i - 1] << 7) & 0x80 : 0));
+        v[i] = (unsigned char)(negative ? ~shifted & 0xFF : shifted);
+    }
+    return 1;
+}
+
+static db_status_t binary_result(db_stmt_t *s, const unsigned char *bytes, size_t n, db_value_t *out)
+{
+    db_status_t status;
+    status = text_result(s, (const char *)bytes, n, out);
+    if (status == DB_OK) out->type = DB_BINARY;
+    return status;
+}
+
+/* A value of the CQL type as Cassandra serializes it, into buffer (room
+ * for 64) or, for text, at *bytes. */
+static db_status_t value_bytes(db_stmt_t *s, size_t offset, const char *type, const db_value_t *v,
+                               unsigned char *buffer, const unsigned char **bytes, size_t *size)
+{
+    *bytes = buffer;
+    if (!strcmp(type, "varint") || !strcmp(type, "decimal")) {
+        if (!number_bytes(v, type[0] == 'd', buffer, size)) return db_fail(s->db, DB_TYPE, offset, "a number");
+        return DB_OK;
+    }
+    if (!strcmp(type, "inet")) {
+        if (!db_is_string(v->type) || db_is_collection(v->type) || v->u.basic.text.size > 64 ||
+            !(*size = inet_bytes(v->u.basic.text.data, v->u.basic.text.size, buffer)))
+            return db_fail(s->db, DB_TYPE, offset, "an inet address");
+        return DB_OK;
+    }
+    if (!strcmp(type, "duration")) {
+        unsigned char fields[3][8];
+        int k;
+        if (!db_is_string(v->type) || db_is_collection(v->type) ||
+            !db_cql_duration_fields(v->u.basic.text.data, v->u.basic.text.size, fields[0], fields[1], fields[2]))
+            return db_fail(s->db, DB_TYPE, offset, "a duration");
+        *size = 0;
+        for (k = 0; k < 3; k++) *size += put_vint(buffer + *size, fields[k]);
+        return DB_OK;
+    }
+    if (!strcmp(type, "blob")) {
+        if (db_base_type(v->type) != DB_BINARY && db_base_type(v->type) != DB_TEXT)
+            return db_fail(s->db, DB_TYPE, offset, "a blob");
+        *bytes = (const unsigned char *)v->u.basic.text.data;
+        *size = v->u.basic.text.size;
+        return DB_OK;
+    }
+    return serialize(s->db, type, strlen(type), v, buffer, bytes, size, offset);
+}
+
+/* cql_as_blob(v, type): typeAsBlob, a value's bytes as Cassandra's. */
+static db_status_t as_blob(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    char type[24];
+    unsigned char buffer[64];
+    const unsigned char *bytes;
+    size_t size;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (db_base_type(args[1].type) != DB_TEXT || args[1].u.basic.text.size >= sizeof(type))
+        return db_fail(s->db, DB_TYPE, ins->offset, "cql_as_blob: a CQL type");
+    memcpy(type, args[1].u.basic.text.data, args[1].u.basic.text.size);
+    type[args[1].u.basic.text.size] = '\0';
+    status = value_bytes(s, ins->offset, type, &args[0], buffer, &bytes, &size);
+    return status == DB_OK ? binary_result(s, bytes, size, out) : status;
+}
+
+static db_status_t json_cast(db_stmt_t *s, size_t offset, int type, const char *cql, const db_value_t *in,
+                             db_value_t *out);
+
+/* Text that is UTF-8, as Cassandra's text type checks it. */
+static int utf8_valid(const unsigned char *t, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n;) {
+        size_t more, k;
+        unsigned long c;
+        if (t[i] < 0x80) {
+            i++;
+            continue;
+        }
+        more = t[i] >= 0xF0 && t[i] <= 0xF4 ? 3 : t[i] >= 0xE0 && t[i] < 0xF0 ? 2 : t[i] >= 0xC2 && t[i] < 0xE0 ?
+               1 : 0;
+        if (!more || i + more >= n) return 0;
+        c = t[i] & (0x3F >> more);
+        for (k = 1; k <= more; k++) {
+            if (i + k >= n || (t[i + k] & 0xC0) != 0x80) return 0;
+            c = (c << 6) | (t[i + k] & 0x3F);
+        }
+        if ((more == 2 && (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF))) || (more == 3 && (c < 0x10000 || c > 0x10FFFF)))
+            return 0;
+        i += more + 1;
+    }
+    return 1;
+}
+
+/* cql_from_blob(b, type, witness): blobAsType, the value of the type the
+ * bytes serialize; Cassandra's error for bytes that are none. */
+static db_status_t from_blob(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    char type[24], text[160];
+    const unsigned char *b;
+    size_t n;
+    int ok;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (db_base_type(args[1].type) != DB_TEXT || args[1].u.basic.text.size >= sizeof(type) ||
+        (db_base_type(args[0].type) != DB_BINARY && db_base_type(args[0].type) != DB_TEXT))
+        return db_fail(s->db, DB_TYPE, ins->offset, "cql_from_blob: a blob and a CQL type");
+    memcpy(type, args[1].u.basic.text.data, args[1].u.basic.text.size);
+    type[args[1].u.basic.text.size] = '\0';
+    b = (const unsigned char *)args[0].u.basic.text.data;
+    n = args[0].u.basic.text.size;
+    db_value_clear(out);
+    if (!n && strcmp(type, "text") && strcmp(type, "varchar") && strcmp(type, "ascii")) return DB_OK;
+    ok = 0;
+    status = DB_OK;
+    if (!strcmp(type, "int") || !strcmp(type, "smallint") || !strcmp(type, "tinyint") || !strcmp(type, "bigint") ||
+        !strcmp(type, "counter")) {
+        size_t width, k;
+        u64_t v;
+        width = type[0] == 'i' ? 4 : type[0] == 's' ? 2 : type[0] == 't' ? 1 : 8;
+        if (n == width) {
+            v = u64((b[0] & 0x80) ? M32 : 0, (b[0] & 0x80) ? M32 : 0);
+            for (k = 0; k < n; k++) {
+                v.hi = ((v.hi << 8) | (v.lo >> 24)) & M32;
+                v.lo = ((v.lo << 8) | b[k]) & M32;
+            }
+            if (width == 8) bigint_value(v, out);
+            else {
+                out->type = DB_INTEGER;
+                out->u.basic.integer = (v.hi & 0x80000000UL) ? -(long)(((~v.lo) & M32) + 1) : (long)v.lo;
+            }
+            ok = 1;
+        }
+    } else if (!strcmp(type, "boolean")) {
+        if (n == 1) {
+            out->type = DB_BOOLEAN;
+            out->u.basic.integer = b[0] != 0;
+            ok = 1;
+        }
+    } else if (!strcmp(type, "float") || !strcmp(type, "double")) {
+        unsigned char raw[8];
+        unsigned int one;
+        size_t k, width;
+        int little;
+        width = type[0] == 'f' ? 4 : 8;
+        if (n == width) {
+            one = 1;
+            little = *(unsigned char *)&one == 1;
+            for (k = 0; k < width; k++) raw[little ? width - 1 - k : k] = b[k];
+            out->type = DB_DOUBLE;
+            if (width == 4) {
+                float f;
+                memcpy(&f, raw, 4);
+                out->u.real = f;
+            } else memcpy(&out->u.real, raw, 8);
+            ok = out->u.real - out->u.real == 0.0;    /* finite: SQL's doubles are */
+        }
+    } else if (!strcmp(type, "text") || !strcmp(type, "varchar") || !strcmp(type, "ascii")) {
+        size_t k;
+        ok = 1;
+        if (type[0] == 'a') {
+            for (k = 0; k < n; k++) if (b[k] >= 0x80) ok = 0;
+        } else ok = utf8_valid(b, n);
+        if (ok) status = text_result(s, (const char *)b, n, out);
+    } else if (!strcmp(type, "uuid") || !strcmp(type, "timeuuid")) {
+        if (n == 16 && (type[0] == 'u' || (b[6] >> 4) == 1)) {
+            static const char hex[] = "0123456789abcdef";
+            size_t k, j;
+            for (j = 0, k = 0; k < 16; k++) {
+                if (k == 4 || k == 6 || k == 8 || k == 10) text[j++] = '-';
+                text[j++] = hex[b[k] >> 4];
+                text[j++] = hex[b[k] & 15];
+            }
+            status = text_result(s, text, 36, out);
+            ok = 1;
+        }
+    } else if (!strcmp(type, "timestamp") || !strcmp(type, "date") || !strcmp(type, "time")) {
+        size_t width, k;
+        double v;
+        width = type[1] == 'a' ? 4 : 8;
+        if (n == width) {
+            int negative;
+            negative = type[1] != 'a' && (b[0] & 0x80);
+            for (v = 0.0, k = 0; k < n; k++) v = v * 256.0 + (double)(negative ? (unsigned char)~b[k] : b[k]);
+            if (negative) v = -v - 1.0;
+            if (type[1] == 'a') {
+                /* Days since 1970 and 2^31. */
+                out->type = DB_DATE;
+                out->u.temporal.day = (long)(v - 2147483648.0) + EPOCH_DAY;
+                ok = 1;
+            } else if (type[1] == 'i' && type[2] == 'm' && type[4] == 's') {
+                /* Milliseconds since 1970. */
+                double days;
+                days = v >= 0 ? (double)(long)(v / 86400000.0) : -(double)(long)((-v + 86399999.0) / 86400000.0);
+                out->type = DB_TIMESTAMP_TZ;
+                out->u.temporal.day = (long)days + EPOCH_DAY;
+                v -= days * 86400000.0;
+                out->u.temporal.second = (long)(v / 1000.0);
+                out->u.temporal.microsecond = (long)(v - (double)out->u.temporal.second * 1000.0) * 1000L;
+                ok = days > -3000000.0 && days < 3000000.0;
+            } else if (v >= 0.0 && v < 86400.0 * 1e9) {
+                /* Nanoseconds since midnight. */
+                out->type = DB_TIME;
+                out->u.temporal.day = 0;
+                out->u.temporal.second = (long)(v / 1e9);
+                out->u.temporal.microsecond = (long)((v - (double)out->u.temporal.second * 1e9) / 1000.0);
+                ok = 1;
+            }
+        }
+    } else if (!strcmp(type, "varint") || !strcmp(type, "decimal")) {
+        long scale;
+        scale = 0;
+        if (type[0] == 'd' && n >= 5) {
+            scale = (long)(((unsigned long)b[0] << 24) | ((unsigned long)b[1] << 16) | ((unsigned long)b[2] << 8) |
+                           b[3]);
+            b += 4;
+            n -= 4;
+        }
+        if ((type[0] == 'v' || scale || n) && bytes_number(b, n, scale, text)) {
+            db_value_t digits;
+            status = text_result(s, text, strlen(text), &digits);
+            if (status == DB_OK) status = json_cast(s, ins->offset, DB_DECIMAL, type, &digits, out);
+            ok = 1;
+        }
+    } else if (!strcmp(type, "inet")) {
+        if (n == 4 || n == 16) {
+            inet_text(b, n, text);
+            status = text_result(s, text, strlen(text), out);
+            ok = 1;
+        }
+    } else if (!strcmp(type, "duration")) {
+        unsigned char fields[3][8];
+        size_t at;
+        at = 0;
+        if (read_vint(b, n, &at, fields[0]) && read_vint(b, n, &at, fields[1]) && read_vint(b, n, &at, fields[2]) &&
+            at == n && db_cql_duration_from_fields(fields[0], fields[1], fields[2], text)) {
+            status = text_result(s, text, strlen(text), out);
+            ok = 1;
+        }
+    }
+    if (status != DB_OK) return status;
+    if (!ok) {
+        /* Cassandra's message, the bytes in hex. */
+        static const char hex[] = "0123456789abcdef";
+        char message[200];
+        size_t k, j;
+        db_value_clear(out);
+        j = (size_t)sprintf(message, "In call to function system.blobas%s, value 0x", type);
+        for (k = 0; k < n && k < 32; k++) {
+            message[j++] = hex[((const unsigned char *)args[0].u.basic.text.data)[k] >> 4];
+            message[j++] = hex[((const unsigned char *)args[0].u.basic.text.data)[k] & 15];
+        }
+        sprintf(message + j, "%s is not a valid binary representation for type %s", n > 32 ? "..." : "", type);
+        return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, message);
+    }
+    return DB_OK;
+}
+
+/* cql_mask_part(value, begin, end, padding, inner): mask_inner, the
+ * first begin and last end characters kept and those between replaced by
+ * the padding; mask_outer (inner false), the reverse. A null begin or end
+ * is 0. */
+static db_status_t mask_part(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    const char *t, *pad;
+    size_t n, chars, i, k, keep_front, keep_back, pad_size, room, at;
+    long begin, end;
+    char *masked;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (db_base_type(args[0].type) != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "mask a text");
+    begin = args[1].type == DB_INTEGER ? args[1].u.basic.integer : 0;
+    end = args[2].type == DB_INTEGER ? args[2].u.basic.integer : 0;
+    if (begin < 0 || end < 0) {
+        char message[120];
+        sprintf(message, "Function system.mask_%s requires a positive %s length, but found %ld",
+                args[4].type == DB_BOOLEAN && args[4].u.basic.integer ? "inner" : "outer", begin < 0 ? "begin" : "end",
+                begin < 0 ? begin : end);
+        return db_fail_state(s->db, "22000", DB_RANGE, ins->offset, message);
+    }
+    pad = "*";
+    pad_size = 1;
+    if (args[3].type != DB_NULL && db_base_type(args[3].type) == DB_TEXT) {
+        pad = args[3].u.basic.text.data;
+        pad_size = args[3].u.basic.text.size;
+        for (chars = 0, i = 0; i < pad_size; i++) if (((unsigned char)pad[i] & 0xC0) != 0x80) chars++;
+        if (chars != 1)
+            return db_fail_state(s->db, "22000", DB_RANGE, ins->offset,
+                                 "The padding argument for function mask must be a single character");
+    }
+    t = args[0].u.basic.text.data;
+    n = args[0].u.basic.text.size;
+    for (chars = 0, i = 0; i < n; i++) if (((unsigned char)t[i] & 0xC0) != 0x80) chars++;
+    if (args[4].type == DB_BOOLEAN && args[4].u.basic.integer) {
+        keep_front = (size_t)begin < chars ? (size_t)begin : chars;
+        keep_back = (size_t)end < chars - keep_front ? (size_t)end : chars - keep_front;
+    } else {
+        /* mask_outer: the first and last masked, the middle kept. */
+        size_t mask_front, mask_back;
+        mask_front = (size_t)begin < chars ? (size_t)begin : chars;
+        mask_back = (size_t)end < chars - mask_front ? (size_t)end : chars - mask_front;
+        keep_front = mask_front;
+        keep_back = mask_back;
+    }
+    room = n + chars * pad_size + 1;
+    masked = (char *)db_alloc(s->db, room);
+    if (!masked) return db_alloc_error(s->db);
+    for (at = 0, k = 0, i = 0; i < n;) {
+        size_t len;
+        int masked_here;
+        len = 1;
+        while (i + len < n && ((unsigned char)t[i + len] & 0xC0) == 0x80) len++;
+        masked_here = args[4].type == DB_BOOLEAN && args[4].u.basic.integer ?
+                      k >= keep_front && k < chars - keep_back : k < keep_front || k >= chars - keep_back;
+        if (masked_here) {
+            memcpy(masked + at, pad, pad_size);
+            at += pad_size;
+        } else {
+            memcpy(masked + at, t + i, len);
+            at += len;
+        }
+        i += len;
+        k++;
+    }
+    {
+        db_status_t status;
+        status = text_result(s, masked, at, out);
+        if (status == DB_OK) out->type = args[0].type;
+        db_free(s->db, masked);
+        return status;
+    }
+}
+
+/* cql_mask_hash(bytes, algorithm): mask_hash, the digest of a value's
+ * bytes by MD5, SHA-1, SHA-256 (the default), SHA-384 or SHA-512. */
+static db_status_t mask_hash(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    char name[16];
+    unsigned char sum[64];
+    size_t i, n, size;
+    const unsigned char *data;
+    if (args[0].type == DB_NULL) return DB_OK;
+    strcpy(name, "SHA-256");
+    if (args[1].type != DB_NULL) {
+        if (db_base_type(args[1].type) != DB_TEXT || args[1].u.basic.text.size >= sizeof(name))
+            return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, "Hash algorithm not found");
+        n = args[1].u.basic.text.size;
+        for (i = 0; i < n; i++) {
+            int ch;
+            ch = (unsigned char)args[1].u.basic.text.data[i];
+            name[i] = (char)(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
+        }
+        name[n] = '\0';
+    }
+    data = (const unsigned char *)args[0].u.basic.text.data;
+    size = args[0].u.basic.text.size;
+    if (!strcmp(name, "MD5")) {
+        db_md5_digest(data, size, sum);
+        n = 16;
+    } else if (!strcmp(name, "SHA-1") || !strcmp(name, "SHA1") || !strcmp(name, "SHA")) {
+        db_sha1_digest(data, size, sum);
+        n = 20;
+    } else if (!strcmp(name, "SHA-256") || !strcmp(name, "SHA256")) {
+        db_sha256_digest(data, size, sum);
+        n = 32;
+    } else if (!strcmp(name, "SHA-384") || !strcmp(name, "SHA384") || !strcmp(name, "SHA-512") ||
+               !strcmp(name, "SHA512")) {
+        n = strstr(name, "384") ? 48 : 64;
+        db_sha512_digest(data, size, sum, n);
+    } else {
+        char message[80];
+        sprintf(message, "Hash algorithm not found: %.20s", name);
+        return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, message);
+    }
+    return binary_result(s, sum, n, out);
 }
 
 /* ---- the terms of an index of elements ---------------------------------- */
@@ -5614,6 +6279,14 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return collection_agg(s, ins, args, out);
     case CQLF_MAP_PART:
         return map_part(s, ins, args, out);
+    case CQLF_AS_BLOB:
+        return as_blob(s, ins, args, out);
+    case CQLF_FROM_BLOB:
+        return from_blob(s, ins, args, out);
+    case CQLF_MASK_PART:
+        return mask_part(s, ins, args, out);
+    case CQLF_MASK_HASH:
+        return mask_hash(s, ins, args, out);
     default:
         break;
     }

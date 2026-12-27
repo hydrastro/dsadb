@@ -1416,18 +1416,23 @@ def operators_and_functions(port):
     c.query("INSERT INTO ops (k, n, b, f, d, v, x, l, m, at) VALUES (1, 7, 10, 1.5, 2.5, 100, 'a', [1, 2], "
             "{2: 'two'}, '2026-01-31 00:00:00')")
     columns = ["n + 1", "n * f", "b + f", "n + v", "-n", "x + 'z'", "at + 1mo", "abs(n)", "round(d)", "exp(f)",
-               "map_keys(m)", "map_values(m)", "collection_count(l)", "collection_sum(l)", "to_unix_timestamp(at)"]
+               "map_keys(m)", "map_values(m)", "collection_count(l)", "collection_sum(l)", "to_unix_timestamp(at)",
+               "intAsBlob(n)", "blob_as_int(0x00000005)", "mask_inner(x, 1, null)", "mask_hash(x)"]
     _, _, cols = c.prepare("SELECT %s FROM ops WHERE k = 1" % ", ".join(columns))
     check([col[0] for col in cols["columns"]],
           ["n + 1", "n * f", "b + f", "n + v", "-n", "x + 'z'", "at + 1mo", "system.abs(n)", "system.round(d)",
            "system.exp(f)", "system.map_keys(m)", "system.map_values(m)", "system.collection_count(l)",
-           "system.collection_sum(l)", "system.to_unix_timestamp(at)"], "the columns' names, as Cassandra's")
+           "system.collection_sum(l)", "system.to_unix_timestamp(at)", "system.intasblob(n)",
+           "system.blob_as_int(0x00000005)", "system.mask_inner(x, 1, null)", "system.mask_hash(x)"],
+          "the columns' names, as Cassandra's")
     check([col[3] for col in cols["columns"]],
           [(0x09,), (0x08,), (0x07,), (0x0E,), (0x09,), (0x0D,), (0x0B,), (0x09,), (0x07,), (0x08,),
-           (0x22, (0x09,)), (0x20, (0x0D,)), (0x09,), (0x09,), (0x02,)], "the columns' types, as Cassandra's")
+           (0x22, (0x09,)), (0x20, (0x0D,)), (0x09,), (0x09,), (0x02,), (0x03,), (0x09,), (0x0D,), (0x03,)],
+          "the columns' types, as Cassandra's")
     got = decoded(c.query("SELECT %s FROM ops WHERE k = 1" % ", ".join(columns)))[0]
-    check(got[:6] + got[7:9] + got[10:14],
-          (8, 10.5, 11.5, 107, -7, "az", 7, 3.0, frozenset([2]), ["two"], 2, 3), "their values")
+    check(got[:6] + got[7:9] + got[10:14] + got[15:18],
+          (8, 10.5, 11.5, 107, -7, "az", 7, 3.0, frozenset([2]), ["two"], 2, 3, b"\0\0\0\7", 5, "a"),
+          "their values")
     c.query("DROP TABLE ops")
     c.close()
 

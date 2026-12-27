@@ -4172,6 +4172,9 @@ db_status_t db_normalize(db_stmt_t *s, const db_instruction_t *ins, const db_val
 /* Digests for logins (digest.c, login.c). */
 void db_sha256_compress(unsigned long h[8], const unsigned char *block);
 void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16]);
+void db_sha1_digest(const unsigned char *data, size_t size, unsigned char out[20]);
+void db_sha256_digest(const unsigned char *data, size_t size, unsigned char out[32]);
+void db_sha512_digest(const unsigned char *data, size_t size, unsigned char *out, size_t out_size);
 /* Pages of an encrypted store that failed their tag (live.c). */
 unsigned long db_store_seal_failures(const db_t *db);
 /* A live store whose pages are compressed (pack.c). */

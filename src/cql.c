@@ -1755,25 +1755,6 @@ static void put_millis(cql_t *c, const char *digits, int negative)
     put(c, text);
 }
 
-/* A function call's arguments, each a term of no known type. */
-static void call_args(cql_t *c, const char *sql_name, size_t want)
-{
-    size_t n;
-    put(c, sql_name);
-    put(c, "(");
-    n = 0;
-    expect_punct(c, "(");
-    while (c->status == DB_OK && !punct(c, ")")) {
-        if (n) put(c, ", ");
-        term(c, NULL);
-        n++;
-        if (!take_punct(c, ",")) break;
-    }
-    expect_punct(c, ")");
-    put(c, ")");
-    if (want != DB_NONE && n != want && c->status == DB_OK) invalid(c, "wrong number of arguments");
-}
-
 /* A term in a token's place: token(a, b) inside a WHERE's comparison. */
 static void token_call(cql_t *c, const char *types)
 {
@@ -1821,6 +1802,7 @@ static void native_name(char *name)
 
 static void selector_name(cql_t *c, size_t from, size_t to, char *out);
 static int number_size(const char *t, int *floating);
+static int string_type(const char *t);
 
 /* One argument of a function: its SQL (kept), its CQL type into type, and
  * the name Cassandra gives it into text (room for 160). */
@@ -1845,6 +1827,182 @@ static void wrong_arg(cql_t *c, const char *name, const char *wanted, const char
     sprintf(message, "Function system.%.30s requires %.40s argument, but found argument %.100s of type %.60s", name,
             wanted, arg, type[0] ? type : "unknown");
     invalid(c, message);
+}
+
+/* intasblob, int_as_blob, blobasint, blob_as_int: the conversion's
+ * type (text for varchar) and its direction. */
+static int blob_function(const char *name, char *type, int *to_blob)
+{
+    size_t n;
+    char bare[24];
+    const char *from;
+    n = strlen(name);
+    if (n > 8 && !strcmp(name + n - 8, "_as_blob")) {
+        n -= 8;
+        from = name;
+    } else if (n > 6 && !strcmp(name + n - 6, "asblob")) {
+        n -= 6;
+        from = name;
+    } else if (!strncmp(name, "blob_as_", 8)) {
+        from = name + 8;
+        n -= 8;
+    } else if (!strncmp(name, "blobas", 6)) {
+        from = name + 6;
+        n -= 6;
+    } else return 0;
+    if (!n || n >= sizeof(bare)) return 0;
+    memcpy(bare, from, n);
+    bare[n] = '\0';
+    if (!strcmp(bare, "varchar")) strcpy(bare, "text");
+    if (scalar_index(bare) < 0 || !strcmp(bare, "blob")) return 0;
+    if (type) strcpy(type, bare);
+    if (to_blob) *to_blob = from == name;
+    return 1;
+}
+
+/* Cassandra 5's masking functions: mask_null, mask_default (a fixed value
+ * of the type), mask_replace, mask_inner and mask_outer (of text) and
+ * mask_hash (the digest of the value's bytes). A null stays null. */
+static void mask_function(cql_t *c, const char *name)
+{
+    char type[CQL_TYPE], text[160], *arg;
+    col_t of;
+    expect_punct(c, "(");
+    arg = function_arg(c, type, text);
+    if (!arg) return;
+    memset(&of, 0, sizeof(of));
+    of.index = DB_NONE;
+    if (!type[0] || !describe_type(&of, type)) {
+        char message[256];
+        sprintf(message, "Function system.%.20s requires an argument of a known type, but found %.100s", name, text);
+        invalid(c, message);
+        return;
+    }
+    of.name = "value";
+    if (!strcmp(name, "mask_null")) {
+        expect_punct(c, ")");
+        put(c, "CAST(NULL AS ");
+        put(c, of.sql);
+        put(c, ")");
+    } else if (!strcmp(name, "mask_default")) {
+        /* Cassandra's masked values: '****', zero, false, the empty blob,
+         * the zero UUID, the epoch's time, a vector's of each element. */
+        const char *element;
+        char value[160];
+        expect_punct(c, ")");
+        element = of.kind == 'v' ? of.element : of.type;
+        if (of.full || (of.kind && of.kind != 'v')) {
+            if (of.full) {
+                unsupported(c, "mask_default of tuples and user types is not supported");
+                return;
+            }
+            put(c, "CAST(NULL AS ");
+            put(c, of.sql);
+            put(c, ")");
+            set_type(c, type);
+            return;
+        }
+        if (string_type(element)) strcpy(value, "'****'");
+        else if (number_size(element, &of.counter) || !strcmp(element, "counter")) strcpy(value, "0");
+        else if (!strcmp(element, "boolean")) strcpy(value, "FALSE");
+        else if (!strcmp(element, "blob")) strcpy(value, "X''");
+        else if (!strcmp(element, "uuid")) strcpy(value, "'00000000-0000-0000-0000-000000000000'");
+        else if (!strcmp(element, "timeuuid"))
+            strcpy(value, "cql_min_timeuuid(CAST('1970-01-01 00:00:00+00:00' AS TIMESTAMP(3) WITH TIME ZONE))");
+        else if (!strcmp(element, "timestamp"))
+            strcpy(value, "CAST('1970-01-01 00:00:00+00:00' AS TIMESTAMP(3) WITH TIME ZONE)");
+        else if (!strcmp(element, "date")) strcpy(value, "DATE '1970-01-01'");
+        else if (!strcmp(element, "time")) strcpy(value, "TIME '00:00:00'");
+        else if (!strcmp(element, "duration")) strcpy(value, "''");
+        else if (!strcmp(element, "inet")) strcpy(value, "'0.0.0.0'");
+        else strcpy(value, "NULL");
+        put(c, "CASE WHEN (");
+        put(c, arg);
+        put(c, ") IS NULL THEN NULL ELSE ");
+        if (of.kind == 'v') {
+            int k;
+            put(c, numeric_vector(&of) ? "CAST('[" : "ARRAY[");
+            for (k = 0; k < of.dims; k++) {
+                if (k) put(c, ", ");
+                put(c, numeric_vector(&of) ? "0" : value);
+            }
+            put(c, numeric_vector(&of) ? "]' AS " : "]");
+            if (numeric_vector(&of)) {
+                put(c, of.sql);
+                put(c, ")");
+            }
+        } else {
+            put(c, "CAST(");
+            put(c, value);
+            put(c, " AS ");
+            put(c, of.sql);
+            put(c, ")");
+        }
+        put(c, " END");
+    } else if (!strcmp(name, "mask_replace")) {
+        db_sql_text_t saved;
+        char *with;
+        expect_punct(c, ",");
+        capture_begin(c, &saved);
+        term(c, &of);
+        with = capture_end(c, &saved);
+        expect_punct(c, ")");
+        if (!with) return;
+        put(c, "CASE WHEN (");
+        put(c, arg);
+        put(c, ") IS NULL THEN NULL ELSE ");
+        put(c, with);
+        put(c, " END");
+    } else if (!strcmp(name, "mask_inner") || !strcmp(name, "mask_outer")) {
+        col_t number, padding;
+        if (!string_type(type)) {
+            wrong_arg(c, name, "a text", text, type);
+            return;
+        }
+        memset(&number, 0, sizeof(number));
+        number.index = DB_NONE;
+        describe_type(&number, "int");
+        number.name = "length";
+        memset(&padding, 0, sizeof(padding));
+        padding.index = DB_NONE;
+        describe_type(&padding, "text");
+        padding.name = "padding";
+        put(c, "cql_mask_part(");
+        put(c, arg);
+        put(c, ", ");
+        expect_punct(c, ",");
+        term(c, &number);
+        put(c, ", ");
+        expect_punct(c, ",");
+        term(c, &number);
+        put(c, ", ");
+        if (take_punct(c, ",")) term(c, &padding);
+        else put(c, "NULL");
+        expect_punct(c, ")");
+        put(c, name[5] == 'i' ? ", TRUE)" : ", FALSE)");
+    } else {
+        col_t algorithm;
+        if (of.kind || of.full) {
+            unsupported(c, "mask_hash of collections, vectors, tuples and user types is not supported");
+            return;
+        }
+        memset(&algorithm, 0, sizeof(algorithm));
+        algorithm.index = DB_NONE;
+        describe_type(&algorithm, "text");
+        algorithm.name = "algorithm";
+        put(c, "cql_mask_hash(cql_as_blob(");
+        put(c, arg);
+        put(c, ", '");
+        put(c, !strcmp(type, "varchar") ? "text" : type);
+        put(c, "'), ");
+        if (take_punct(c, ",")) term(c, &algorithm);
+        else put(c, "NULL");
+        expect_punct(c, ")");
+        put(c, ")");
+        set_type(c, "blob");
+        return;
+    }
+    set_type(c, type);
 }
 
 static void function_term(cql_t *c, const col_t *target)
@@ -2155,9 +2313,62 @@ static void function_term(cql_t *c, const col_t *target)
         put(c, name[11] == 'e' ? ", 2)) AS REAL)" : ")) / 2 AS REAL)");
         set_type(c, "float");
         return;
-    } else if (!strcmp(name, "blobastext") || !strcmp(name, "textasblob")) {
-        call_args(c, name[0] == 'b' ? "CAST" : "CAST", 1);
-        unsupported(c, "blob conversions are not supported");
+    } else if (blob_function(name, NULL, NULL)) {
+        /* typeAsBlob and blobAsType (and type_as_blob, blob_as_type):
+         * Cassandra's bytes of a value, and the value of bytes. */
+        char type[24], arg_type[CQL_TYPE], text[160], message[320], *arg;
+        int to_blob;
+        col_t typed;
+        blob_function(name, type, &to_blob);
+        expect_punct(c, "(");
+        memset(&typed, 0, sizeof(typed));
+        typed.index = DB_NONE;
+        describe_type(&typed, to_blob ? type : "blob");
+        typed.name = "value";
+        {
+            db_sql_text_t saved;
+            size_t from;
+            from = c->at;
+            capture_begin(c, &saved);
+            term(c, &typed);
+            strcpy(arg_type, c->last_type);
+            arg = capture_end(c, &saved);
+            if (arg) selector_name(c, from, c->at, text);
+        }
+        expect_punct(c, ")");
+        if (!arg) return;
+        if (arg_type[0] && strcmp(arg_type, typed.type) &&
+            !(!strcmp(typed.type, "text") && (!strcmp(arg_type, "varchar") || !strcmp(arg_type, "ascii")))) {
+            sprintf(message, "Type error: %.100s cannot be passed as argument 0 of function system.%.30s of type %.30s",
+                    text, name, typed.type);
+            invalid(c, message);
+            return;
+        }
+        if (to_blob) {
+            put(c, "cql_as_blob(");
+            put(c, arg);
+            put(c, ", '");
+            put(c, type);
+            put(c, "')");
+            set_type(c, "blob");
+        } else {
+            col_t result;
+            memset(&result, 0, sizeof(result));
+            describe_type(&result, type);
+            put(c, "cql_from_blob(");
+            put(c, arg);
+            put(c, ", '");
+            put(c, type);
+            put(c, "', CAST(NULL AS ");
+            put(c, result.sql);
+            put(c, "))");
+            set_type(c, type);
+        }
+        return;
+    } else if (!strcmp(name, "mask_null") || !strcmp(name, "mask_default") || !strcmp(name, "mask_replace") ||
+               !strcmp(name, "mask_inner") || !strcmp(name, "mask_outer") || !strcmp(name, "mask_hash")) {
+        mask_function(c, name);
+        return;
     } else {
         char message[128];
         sprintf(message, "unknown function %.60s", name);

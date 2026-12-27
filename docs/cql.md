@@ -91,8 +91,8 @@ These match Cassandra:
   `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`
   (and Cassandra 5's names for them: `to_timestamp`, `current_date` and
   so on), `similarity_cosine`, `similarity_euclidean`,
-  `similarity_dot_product`, `CAST`, Cassandra 5's math and collection
-  functions, and the operators `+ - * / %`
+  `similarity_dot_product`, `CAST`, the blob conversions, Cassandra 5's
+  math, collection and masking functions, and the operators `+ - * / %`
   ([operators and functions](#operators-and-functions)). Timestamps may
   be strings or milliseconds since 1970. A function's column is named as
   Cassandra names it: `system.totimestamp(system.now())`,
@@ -505,6 +505,30 @@ Where Java would overflow an `int`, divide by zero or take the logarithm
 of 0, SQL stops the statement with an error here, since its integers
 do not wrap and its doubles are finite.
 
+```sql
+SELECT intAsBlob(n), blobAsText(b), bigint_as_blob(3) FROM t;          -- 0x0000000000000003
+SELECT mask_inner(email, 1, null), mask_outer(name, 2, 1, '#'), mask_hash(name, 'SHA-512'),
+       mask_default(phone), mask_replace(salary, -1), mask_null(notes) FROM people;
+```
+
+The blob conversions, `typeAsBlob` and `blobAsType` (or `type_as_blob`
+and `blob_as_type`) for every scalar type, give a value's bytes as
+Cassandra serializes them and read them back: an `int`'s four bytes, a
+`varint`'s shortest two's complement, a `decimal`'s scale and unscaled
+value (its fewest digits after the point), a `duration`'s vints. Bytes
+that are no value of the type are refused with Cassandra's message ("In
+call to function system.blobasint, value 0x01 is not a valid binary
+representation for type int"), and so is an argument of another type.
+
+The masking functions are Cassandra 5's: `mask_null`; `mask_default`, a
+fixed value of the type (`****`, 0, false, the empty blob, the zero
+UUID, the epoch, a vector of them); `mask_replace(v, r)`;
+`mask_inner(text, begin, end [, padding])`, the first `begin` and last
+`end` characters kept and the rest padded (`*` unless named), and
+`mask_outer`, the reverse; `mask_hash(v [, algorithm])`, the digest of
+the value's bytes by `SHA-256` or `MD5`, `SHA-1`, `SHA-384` and
+`SHA-512`. A null stays null.
+
 ### Indexes
 
 ```sql
@@ -837,5 +861,9 @@ set among it), writes, reads, durations, vectors and `ANN OF`,
   arithmetic give them, precedence, parentheses, signs, concatenation,
   durations, WHERE and values; the math functions and the collection
   functions against Java's results; the snake_case names; the refusals;
+- the blob conversions against a model of Cassandra's serialization,
+  every scalar type of random values both ways, and the masking
+  functions against a model of random text, lengths and paddings, with
+  `mask_hash`'s digests checked by Python's `hashlib`;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them, a view and an index of elements.

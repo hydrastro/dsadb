@@ -43,7 +43,9 @@ Usage: cql.py DSADB_MODULE.so [SEED] [STEPS]
 """
 import datetime
 import decimal
+import hashlib
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -2617,6 +2619,226 @@ def run_functions(db, rng, steps):
     db.execute("DROP TABLE sn")
 
 
+# ---- blob conversions and masking ------------------------------------------------
+
+def varint_bytes(n):
+    """The shortest two's complement of n, as BigInteger.toByteArray."""
+    length = 1
+    while True:
+        try:
+            return n.to_bytes(length, "big", signed=True)
+        except OverflowError:
+            length += 1
+
+
+def zigzag_vint(n):
+    z = (n << 1) ^ (n >> 63)
+    size = (639 - (64 - (z | 1).bit_length()) * 9) >> 6
+    if size == 1:
+        return bytes([z])
+    out = bytearray(z.to_bytes(size, "big")) if size < 9 else bytearray(b"\0" + z.to_bytes(8, "big"))
+    out[0] |= ~(0xFF >> (size - 1)) & 0xFF
+    return bytes(out)
+
+
+def cassandra_bytes(t, v):
+    """A value's bytes as Cassandra serializes it (a decimal's scale its
+    fewest digits after the point, as dsadb keeps 18)."""
+    if t in ("int", "bigint", "smallint", "tinyint"):
+        return struct.pack({"int": ">i", "bigint": ">q", "smallint": ">h", "tinyint": ">b"}[t], v)
+    if t == "boolean":
+        return b"\x01" if v else b"\x00"
+    if t in ("float", "double"):
+        return struct.pack(">f" if t == "float" else ">d", v)
+    if t in ("text", "ascii"):
+        return v.encode()
+    if t in ("uuid", "timeuuid"):
+        return uuid.UUID(v).bytes
+    if t == "timestamp":
+        return struct.pack(">q", v)
+    if t == "date":
+        return struct.pack(">I", v + 2 ** 31)
+    if t == "time":
+        return struct.pack(">q", v)
+    if t == "varint":
+        return varint_bytes(v)
+    if t == "decimal":
+        sign, digits, exponent = v.normalize().as_tuple()
+        scale = max(0, -exponent)
+        unscaled = int(v.scaleb(scale))
+        return struct.pack(">i", scale) + varint_bytes(unscaled)
+    if t == "inet":
+        return ipaddress.ip_address(v).packed
+    if t == "duration":
+        return b"".join(zigzag_vint(x) for x in v)
+    raise ValueError(t)
+
+
+def mask_inner(text, begin, end, padding="*"):
+    begin, end = begin or 0, end or 0
+    n = len(text)
+    front = min(begin, n)
+    back = min(end, n - front)
+    return text[:front] + padding * (n - front - back) + text[n - back:]
+
+
+def mask_outer(text, begin, end, padding="*"):
+    begin, end = begin or 0, end or 0
+    n = len(text)
+    front = min(begin, n)
+    back = min(end, n - front)
+    return padding * front + text[front:n - back] + padding * back
+
+
+def run_blobs_and_masks(db, rng, steps):
+    """Blob conversions against a model of Cassandra's serialization: each
+    scalar type's typeAsBlob of random values, its bytes as Cassandra's,
+    blobAsType reading them back, the snake_case names, Cassandra's errors
+    for bytes that are none and arguments of another type; then the
+    masking functions against a model: mask_inner and mask_outer of random
+    text and lengths (nulls among them) and paddings, mask_hash's digests,
+    mask_default, mask_replace and mask_null, and their refusals."""
+    kinds = ["int", "bigint", "smallint", "tinyint", "boolean", "float", "double", "text", "ascii", "uuid",
+             "timeuuid", "timestamp", "date", "time", "varint", "decimal", "inet", "duration"]
+    db.execute("CREATE TABLE bc (k int PRIMARY KEY, %s)" % ", ".join("c%d %s" % (i, t) for i, t in enumerate(kinds)))
+
+    def value(t):
+        if t == "int":
+            return rng.randint(-2 ** 31, 2 ** 31 - 1)
+        if t == "bigint":
+            return rng.randint(-2 ** 63, 2 ** 63 - 1)
+        if t == "smallint":
+            return rng.randint(-2 ** 15, 2 ** 15 - 1)
+        if t == "tinyint":
+            return rng.randint(-128, 127)
+        if t == "boolean":
+            return rng.random() < 0.5
+        if t == "float":
+            return f32(rng.uniform(-1e6, 1e6))
+        if t == "double":
+            return rng.uniform(-1e12, 1e12)
+        if t == "text":
+            return random_text_value(rng)
+        if t == "ascii":
+            return "".join(chr(rng.randint(32, 126)) for _ in range(rng.randint(0, 8)))
+        if t == "uuid":
+            return str(uuid.UUID(int=rng.getrandbits(128), version=4))
+        if t == "timeuuid":
+            return str(uuid.UUID(fields=(rng.getrandbits(32), rng.getrandbits(16), rng.getrandbits(12) | 0x1000,
+                                         0x80 | rng.getrandbits(6), rng.getrandbits(8), rng.getrandbits(48))))
+        if t == "timestamp":
+            return rng.randint(-2208988800000, 4102444800000)
+        if t == "date":
+            return rng.randint(-25567, 47482)
+        if t == "time":
+            return rng.randrange(0, 86400 * 10 ** 6) * 1000
+        if t == "varint":
+            return rng.choice([rng.randint(-10 ** 37, 10 ** 37), rng.randint(-300, 300), -128, 128, -129, 127])
+        if t == "decimal":
+            return decimal.Decimal(rng.randint(-10 ** 15, 10 ** 15)).scaleb(-rng.randint(0, 18))
+        if t == "inet":
+            return str(ipaddress.IPv4Address(rng.getrandbits(32))) if rng.random() < 0.5 else \
+                str(ipaddress.IPv6Address(rng.getrandbits(128)))
+        return random_duration(rng)
+
+    model = {}
+    for k in range(steps):
+        row = [value(t) for t in kinds]
+        literals = []
+        for t, v in zip(kinds, row):
+            if t == "timestamp":
+                literals.append(str(v))
+            elif t == "date":
+                day = datetime.date(1970, 1, 1) + datetime.timedelta(days=v)
+                literals.append("'%04d-%02d-%02d'" % (day.year, day.month, day.day))
+            elif t == "time":
+                micros = v // 1000
+                literals.append("'%02d:%02d:%02d.%06d'" % (micros // 3600000000, micros // 60000000 % 60,
+                                                         micros // 1000000 % 60, micros % 1000000))
+            elif t in ("text", "ascii", "inet"):
+                literals.append("'%s'" % v.replace("'", "''"))
+            elif t in ("uuid", "timeuuid"):
+                literals.append(v)
+            elif t == "duration":
+                literals.append(duration_spelled(rng, *v))
+            elif t == "boolean":
+                literals.append("true" if v else "false")
+            elif t in ("float", "double"):
+                literals.append(repr(v))
+            else:
+                literals.append(str(v))
+        db.execute("INSERT INTO bc (k, %s) VALUES (%d, %s)" % (", ".join("c%d" % i for i in range(len(kinds))), k,
+                                                                 ", ".join(literals)))
+        model[k] = row
+    blobs = {r[0]: r[1:] for r in db.execute("SELECT k, %s FROM bc" % ", ".join(
+        "%sAsBlob(c%d)" % (t, i) if i % 2 else "%s_as_blob(c%d)" % (t, i) for i, t in enumerate(kinds)))}
+    backs = {r[0]: r[1:] for r in db.execute("SELECT k, %s FROM bc" % ", ".join(
+        "blobAs%s(%sAsBlob(c%d))" % (t, t, i) if i % 2 else "blob_as_%s(%s_as_blob(c%d))" % (t, t, i)
+        for i, t in enumerate(kinds)))}
+    plain = {r[0]: r[1:] for r in db.execute("SELECT k, %s FROM bc" % ", ".join(
+        "c%d" % i for i in range(len(kinds))))}
+    for k, row in model.items():
+        for i, t in enumerate(kinds):
+            want = cassandra_bytes(t, row[i])
+            check(blobs[k][i] == want, ("typeAsBlob", t, row[i], blobs[k][i], want))
+            check(backs[k][i] == plain[k][i], ("blobAsType reads it back", t, backs[k][i], plain[k][i]))
+    check(db.execute("SELECT bigint_as_blob(3), blob_as_bigint(0x0000000000000003), intAsBlob(258), "
+                     "blobAsText(0x68c3a9) FROM bc WHERE k = 0")[0] == (b"\0" * 7 + b"\3", 3, b"\0\0\1\2", "hé"),
+          "the documented forms")
+    for t, b in (("int", "0x01"), ("bigint", "0x0102"), ("text", "0xff"), ("ascii", "0x80"), ("uuid", "0x00"),
+                 ("timeuuid", "0x" + "00" * 16), ("inet", "0x010203"), ("duration", "0x00"), ("boolean", "0x0102")):
+        raises(lambda: db.execute("SELECT blobAs%s(%s) FROM bc WHERE k = 0" % (t, b)),
+               "In call to function system.blobas%s, value %s is not a valid binary representation for type %s" %
+               (t, b, t))
+    raises(lambda: db.execute("SELECT intAsBlob(c7) FROM bc"),
+           "Type error: c7 cannot be passed as argument 0 of function system.intasblob of type int")
+    raises(lambda: db.execute("SELECT blobAsInt(c0) FROM bc"), "cannot be passed as argument 0")
+    raises(lambda: db.execute("SELECT blobAsBlob(c0) FROM bc"), "unknown function")
+    db.execute("DROP TABLE bc")
+    # The masking functions.
+    db.execute("CREATE TABLE mk (k int PRIMARY KEY, t text, a ascii, n int, d double, l list<int>, "
+               "v vector<float, 2>, u uuid)")
+    texts = {}
+    for k in range(steps):
+        t = random_text_value(rng) * rng.randint(1, 3)
+        a = "".join(chr(rng.randint(32, 126)) for _ in range(rng.randint(0, 9)))
+        db.execute("INSERT INTO mk (k, t, a, n, d, l, v, u) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (k, t, a, k, k / 2, [k], [1.5, -2.0], str(uuid.UUID(int=k))))
+        texts[k] = (t, a)
+    for _ in range(max(steps // 10, 6)):
+        begin = rng.choice([None, 0, 1, 2, 5, 40])
+        end = rng.choice([None, 0, 1, 3, 40])
+        padding = rng.choice([None, "#", "é", "*"])
+        tail = (", '%s'" % padding) if padding else ""
+        got = {r[0]: r[1:] for r in db.execute(
+            "SELECT k, mask_inner(t, ?, ?%s), mask_outer(t, ?, ?%s), mask_inner(a, ?, ?%s) FROM mk" %
+            (tail, tail, tail), (begin, end, begin, end, begin, end))}
+        for k, (t, a) in texts.items():
+            pad = padding or "*"
+            want = (mask_inner(t, begin, end, pad), mask_outer(t, begin, end, pad), mask_inner(a, begin, end, pad))
+            check(tuple(got[k]) == want, ("mask_inner and mask_outer", t, begin, end, padding, got[k], want))
+    for algorithm, name in ((None, "sha256"), ("SHA-512", "sha512"), ("MD5", "md5"), ("SHA-1", "sha1"),
+                            ("sha-384", "sha384")):
+        tail = ", '%s'" % algorithm if algorithm else ""
+        got = {r[0]: r[1:] for r in db.execute("SELECT k, mask_hash(t%s), mask_hash(n%s) FROM mk" % (tail, tail))}
+        for k, (t, a) in texts.items():
+            check(got[k] == (hashlib.new(name, t.encode()).digest(), hashlib.new(name, struct.pack(">i", k)).digest()),
+                  ("mask_hash", algorithm, k))
+    check(db.execute("SELECT mask_default(t), mask_default(a), mask_default(n), mask_default(d), mask_default(l), "
+                     "mask_default(v), mask_default(u), mask_replace(t, 'REDACTED'), mask_replace(n, -1), "
+                     "mask_null(t) FROM mk WHERE k = 1") ==
+          [("****", "****", 0, 0.0, None, [0.0, 0.0], "00000000-0000-0000-0000-000000000000", "REDACTED", -1, None)],
+          "mask_default, mask_replace and mask_null")
+    db.execute("INSERT INTO mk (k) VALUES (-1)")
+    check(db.execute("SELECT mask_inner(t, 1, 1), mask_default(n), mask_replace(t, 'x'), mask_hash(t) FROM mk "
+                     "WHERE k = -1") == [(None, None, None, None)], "a null stays null")
+    raises(lambda: db.execute("SELECT mask_inner(n, 1, 1) FROM mk"), "requires a text argument")
+    raises(lambda: db.execute("SELECT mask_inner(t, -1, 1) FROM mk"), "positive begin length")
+    raises(lambda: db.execute("SELECT mask_outer(t, 1, 1, '##') FROM mk"), "a single character")
+    raises(lambda: db.execute("SELECT mask_hash(t, 'SHA-3') FROM mk"), "Hash algorithm not found")
+    db.execute("DROP TABLE mk")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -2719,6 +2941,7 @@ def main():
     run_durations(db, rng, max(steps // 4, 60))
     run_vectors(db, rng, max(steps // 2, 150))
     run_functions(db, rng, max(steps // 4, 60))
+    run_blobs_and_masks(db, rng, max(steps // 4, 60))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")
