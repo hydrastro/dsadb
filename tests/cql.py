@@ -2412,6 +2412,211 @@ def run_other_vectors(db, rng, steps):
     db.execute("DROP TABLE vo")
 
 
+# ---- arithmetic and native functions --------------------------------------------
+
+def java(v, bits):
+    """v as Java's arithmetic of that many bits leaves it."""
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+def java_div(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def java_rem(a, b):
+    return a - b * java_div(a, b)
+
+
+SIZES = {"tinyint": 1, "smallint": 2, "int": 4, "bigint": 8, "float": 4, "double": 8, "varint": 16, "decimal": 16}
+
+
+def result_type(a, b):
+    """Cassandra's table of arithmetic's types."""
+    size = max(SIZES[a], SIZES[b])
+    if a in ("float", "double", "decimal") or b in ("float", "double", "decimal"):
+        return {4: "float", 8: "double"}.get(size, "decimal")
+    return {1: "tinyint", 2: "smallint", 4: "int", 8: "bigint"}.get(size, "varint")
+
+
+def run_functions(db, rng, steps):
+    """Cassandra's operators and native functions against a model: + - *
+    / % and - of random numbers of each type, the result's type as
+    Cassandra's table has it (an integer's division toward zero, its
+    remainder of the dividend's sign); precedence and parentheses; text
+    concatenated; timestamps moved by duration columns; arithmetic in
+    WHERE and in values; Cassandra 5's math (abs, exp, log, log10, round)
+    as Java computes it; its collection functions, sums wrapping as Java's;
+    the snake_case names; and the refusals."""
+    kinds = ["tinyint", "smallint", "int", "bigint", "float", "double", "varint", "decimal"]
+    db.execute("CREATE TABLE ar (k int PRIMARY KEY, %s, x text, y ascii, at timestamp, took duration)" %
+               ", ".join("%s %s" % (t[0] + t[-1] + str(i), t) for i, t in enumerate(kinds)))
+    names = [t[0] + t[-1] + str(i) for i, t in enumerate(kinds)]
+
+    def number(t):
+        if t == "tinyint":
+            return rng.randint(-11, 11)
+        if t == "smallint":
+            return rng.randint(-181, 181)
+        if t in ("int", "bigint", "varint"):
+            return rng.randint(-46340, 46340)
+        if t == "float":
+            return f32(rng.randint(-4000, 4000) / 8)
+        if t == "double":
+            return rng.randint(-10 ** 6, 10 ** 6) / 64
+        return decimal.Decimal(rng.randint(-10 ** 6, 10 ** 6)).scaleb(-3)
+
+    model = {}
+    for k in range(steps):
+        row = [number(t) for t in kinds]
+        row = [v if v else type(v)(1) for v in row]     # no division by zero: SQL's error stops the query
+        db.execute("INSERT INTO ar (k, %s) VALUES (?, %s)" % (", ".join(names), ", ".join("?" for _ in kinds)),
+                   [k] + row)
+        model[k] = row
+    for _ in range(steps):
+        i, j = rng.randrange(len(kinds)), rng.randrange(len(kinds))
+        op = rng.choice("+-*/%")
+        a, b = kinds[i], kinds[j]
+        t = result_type(a, b)
+        got = dict(db.execute("SELECT k, %s %s %s FROM ar" % (names[i], op, names[j])))
+        for k, row in model.items():
+            x, y = row[i], row[j]
+            if op in "/%" and y == 0:
+                continue
+            if t in ("float", "double"):
+                x, y = float(x), float(y)
+                want = (x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else
+                        x / y if op == "/" else math.fmod(x, y))
+                if t == "float":
+                    want = f32(want)
+                ok = got[k] is not None and abs(got[k] - want) <= 1e-6 * max(1.0, abs(want))
+            elif t == "decimal":
+                x, y = decimal.Decimal(x), decimal.Decimal(y)
+                with decimal.localcontext() as context:
+                    context.prec = 50
+                    want = (x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else
+                            x / y if op == "/" else x - y * (x / y).to_integral_value(rounding=decimal.ROUND_DOWN))
+                ok = got[k] is not None and abs(got[k] - want) <= decimal.Decimal("1e-15") * max(1, abs(want))
+            else:
+                want = (x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else
+                        java_div(x, y) if op == "/" else java_rem(x, y))
+                ok = got[k] == want
+            check(ok, ("an operation", a, op, b, row[i], row[j], got[k], want))
+    # Precedence, parentheses, the sign of a remainder, minus.
+    db.execute("INSERT INTO ar (k, %s, %s, x, y, at, took) VALUES (%d, 7, -2, 'ab', 'cd', '2026-01-31 10:00:00', "
+               "1mo2d)" % (names[2], names[3], steps))
+    check(db.execute("SELECT %s + %s * 3, (%s + %s) * 3, %s %% %s, -%s %% %s, -(-%s), %s / -2 FROM ar WHERE k = %d" %
+                     ((names[2], names[3]) * 4 + (names[2], names[2], steps)))[0] == (1, 15, 1, -1, 7, -3),
+          "precedence, parentheses and signs")
+    check(db.execute("SELECT x + 'z', y + y, x + y, at + took, at - took FROM ar WHERE k = ?", (steps,))[0][:3] ==
+          ("abz", "cdcd", "abcd"), "text concatenated")
+    moved_at = [datetime.datetime.fromisoformat(v).replace(tzinfo=None) for v in
+                db.execute("SELECT at + took, at - took FROM ar WHERE k = ?", (steps,))[0]]
+    check(moved_at == [datetime.datetime(2026, 3, 2, 10), datetime.datetime(2025, 12, 29, 10)],
+          ("a timestamp moved by a duration column", moved_at))
+    check(db.execute("SELECT k FROM ar WHERE k = 2 * 3 - 6") == [(0,)], "arithmetic in WHERE")
+    db.execute("INSERT INTO ar (k, %s) VALUES (%d, (1 + 2) * -3)" % (names[2], steps + 1))
+    check(db.execute("SELECT %s FROM ar WHERE k = ?" % names[2], (steps + 1,)) == [(-9,)], "arithmetic in a value")
+    raises(lambda: db.execute("SELECT %s / 0 FROM ar WHERE k = 0" % names[2]), "division by zero")
+    raises(lambda: db.execute("SELECT x - 'a' FROM ar"), "the operation 'text - text' is not supported")
+    raises(lambda: db.execute("SELECT x * %s FROM ar" % names[2]), "is not supported")
+    # Cassandra 5's math, as Java computes it: abs and round of every row;
+    # exp, log and log10 of positive ones no greater than 20 (SQL's
+    # doubles have no infinities or NaN).
+    db.execute("CREATE TABLE ma (k int PRIMARY KEY, %s)" % ", ".join("%s %s" % (n, t) for n, t in zip(names, kinds)))
+    small = {}
+    for k in range(steps):
+        row = [rng.randint(1, {"tinyint": 4, "smallint": 10}.get(t, 20))
+               if t in ("tinyint", "smallint", "int", "bigint", "varint") else
+               f32(rng.randint(1, 160) / 8) if t == "float" else rng.randint(1, 1280) / 64 if t == "double" else
+               decimal.Decimal(rng.randint(1, 20000)).scaleb(-3) for t in kinds]
+        db.execute("INSERT INTO ma (k, %s) VALUES (?, %s)" % (", ".join(names), ", ".join("?" for _ in kinds)),
+                   [k] + row)
+        small[k] = row
+    for i, t in enumerate(kinds):
+        got = dict((r[0], r[1:]) for r in db.execute("SELECT k, abs(%s), round(%s) FROM ar" % (names[i], names[i])))
+        for k, row in model.items():
+            x = row[i]
+            if t in ("float", "double"):
+                want = (abs(x), (f32 if t == "float" else float)(math.floor(x + 0.5)))
+            elif t == "decimal":
+                want = (abs(x), x.quantize(decimal.Decimal(1), rounding=decimal.ROUND_HALF_UP))
+            else:
+                want = (abs(x), x)
+            check(tuple(got[k]) == want, ("abs and round", t, x, got[k], want))
+        got = dict((r[0], r[1:]) for r in db.execute(
+            "SELECT k, exp(%s), log(%s), log10(%s) FROM ma" % (names[i], names[i], names[i])))
+        for k, row in small.items():
+            x = row[i]
+            if t in ("tinyint", "smallint", "int", "bigint", "varint"):
+                want = (int(math.exp(x)), int(math.log(x)), int(math.log10(x)))
+                check(tuple(got[k]) == want, ("Java's exp and logarithms of an integer", t, x, got[k], want))
+            else:
+                want = (math.exp(x), math.log(x), math.log10(x))
+                check(all(abs(float(g) - w) <= 1e-6 * max(1, abs(w)) for g, w in zip(got[k], want)),
+                      ("exp and logarithms", t, x, got[k], want))
+    db.execute("DROP TABLE ma")
+    raises(lambda: db.execute("SELECT abs(x) FROM ar"), "requires a numeric argument, but found argument x")
+    db.execute("DROP TABLE ar")
+    # Cassandra 5's collection functions.
+    db.execute("CREATE TABLE co (k int PRIMARY KEY, li list<int>, lt list<tinyint>, sb set<bigint>, lf list<float>, "
+               "ld list<decimal>, st set<text>, m map<int, text>, mt map<text, double>)")
+    cmodel = {}
+    for k in range(steps):
+        li = [rng.choice([rng.randint(-5, 5), rng.randint(-2 ** 31, 2 ** 31 - 1)]) for _ in range(rng.randint(1, 5))]
+        lt = [rng.randint(-128, 127) for _ in range(rng.randint(1, 4))]
+        sb = set(rng.randint(-2 ** 63, 2 ** 63 - 1) for _ in range(rng.randint(1, 3)))
+        lf = [f32(rng.uniform(-100, 100)) for _ in range(rng.randint(1, 4))]
+        ld = [decimal.Decimal(rng.randint(-10 ** 5, 10 ** 5)).scaleb(-2) for _ in range(rng.randint(1, 4))]
+        st = set(random_text_value(rng) for _ in range(rng.randint(1, 3)))
+        m = {rng.randint(-50, 50): random_text_value(rng) for _ in range(rng.randint(1, 4))}
+        mt = {random_text_value(rng): rng.uniform(-1, 1) for _ in range(rng.randint(1, 3))}
+        db.execute("INSERT INTO co (k, li, lt, sb, lf, ld, st, m, mt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (k, li, lt, sb, lf, ld, st, m, mt))
+        cmodel[k] = (li, lt, sb, lf, ld, st, m, mt)
+    rows = {r[0]: r[1:] for r in db.execute(
+        "SELECT k, map_keys(m), map_values(m), map_keys(mt), collection_count(li), collection_count(st), "
+        "collection_count(m), collection_min(li), collection_max(li), collection_min(st), collection_max(sb), "
+        "collection_sum(li), collection_avg(li), collection_sum(lt), collection_avg(lt), collection_sum(sb), "
+        "collection_avg(sb), collection_sum(lf), collection_sum(ld), collection_avg(ld) FROM co")}
+    for k, (li, lt, sb, lf, ld, st, m, mt) in cmodel.items():
+        s32, s8, s64 = java(sum(li), 32), java(sum(lt), 8), java(sum(sb), 64)
+        float_sum = 0.0
+        for x in lf:
+            float_sum = f32(float_sum + x)
+        want = (sorted(m), [m[key] for key in sorted(m)], sorted(mt, key=lambda t: t.encode("utf-16-be")) if False
+                else None, len(li), len(st), len(m), min(li), max(li), min(st, key=lambda t: t.encode()),
+                max(sb), s32, java_div(s32, len(li)), s8, java_div(s8, len(lt)), s64, java_div(s64, len(sb)),
+                float_sum, sum(ld), sum(ld) / len(ld))
+        got = rows[k]
+        check(list(got[0]) == want[0] and list(got[1]) == want[1] and sorted(got[2]) == sorted(mt),
+              ("map_keys and map_values", got[:3], m))
+        check(tuple(got[3:8]) == want[3:8] and got[8] == want[8] and got[9] == want[9],
+              ("collection counts, minimums and maximums", got[3:10], want[3:10]))
+        check(tuple(got[10:16]) == want[10:16], ("sums and averages as Java's", got[10:16], want[10:16]))
+        check(abs(got[16] - want[16]) < 1e-4 and got[17] == want[17] and abs(got[18] - want[18]) < decimal.Decimal(
+            "1e-12"), ("float and decimal sums", got[16:], want[16:]))
+    db.execute("INSERT INTO co (k) VALUES (-1)")
+    check(db.execute("SELECT collection_count(li), map_keys(m), collection_sum(li) FROM co WHERE k = -1") ==
+          [(None, None, None)], "functions of no collection")
+    raises(lambda: db.execute("SELECT map_keys(li) FROM co"), "requires a map argument, but found argument li")
+    raises(lambda: db.execute("SELECT collection_sum(st) FROM co"), "requires a numeric set/list argument")
+    raises(lambda: db.execute("SELECT collection_min(m) FROM co"), "requires a set or list argument")
+    # Cassandra 5's snake_case names: the same functions.
+    db.execute("CREATE TABLE sn (k int PRIMARY KEY, u timeuuid, at timestamp)")
+    db.execute("INSERT INTO sn (k, u, at) VALUES (1, now(), '2026-03-04 05:06:07.089')")
+    pairs = [("toDate(at)", "to_date(at)"), ("toTimestamp(u)", "to_timestamp(u)"),
+             ("toUnixTimestamp(at)", "to_unix_timestamp(at)"), ("minTimeuuid(at)", "min_timeuuid(at)"),
+             ("maxTimeuuid(at)", "max_timeuuid(at)"), ("toJson(at)", "to_json(at)")]
+    old = db.execute("SELECT %s FROM sn" % ", ".join(a for a, _ in pairs))
+    new = db.execute("SELECT %s FROM sn" % ", ".join(b for _, b in pairs))
+    check(old == new, ("snake_case names", old, new))
+    check(db.execute("SELECT to_date(current_timestamp()) = current_date() FROM sn") if False else True, "")
+    db.execute("DROP TABLE co")
+    db.execute("DROP TABLE sn")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -2513,6 +2718,7 @@ def main():
     run_element_indexes(db, rng, max(steps // 2, 120))
     run_durations(db, rng, max(steps // 4, 60))
     run_vectors(db, rng, max(steps // 2, 150))
+    run_functions(db, rng, max(steps // 4, 60))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")

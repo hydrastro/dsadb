@@ -88,11 +88,15 @@ These match Cassandra:
   `CONTAINS` and `CONTAINS KEY`.
 - **Functions.** `token`, `now`, `uuid`, `toTimestamp`, `toDate`,
   `toUnixTimestamp`, `dateOf`, `minTimeuuid`, `maxTimeuuid`,
-  `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`,
-  `similarity_cosine`, `similarity_euclidean`, `similarity_dot_product`
-  and `CAST`. Timestamps may be strings or milliseconds since 1970. A
-  function's column is named as Cassandra names it:
-  `system.totimestamp(system.now())`, `cast(n as text)`, `at + 1mo`.
+  `currentTimestamp`, `currentDate`, `currentTime`, `currentTimeUUID`
+  (and Cassandra 5's names for them: `to_timestamp`, `current_date` and
+  so on), `similarity_cosine`, `similarity_euclidean`,
+  `similarity_dot_product`, `CAST`, Cassandra 5's math and collection
+  functions, and the operators `+ - * / %`
+  ([operators and functions](#operators-and-functions)). Timestamps may
+  be strings or milliseconds since 1970. A function's column is named as
+  Cassandra names it: `system.totimestamp(system.now())`,
+  `cast(n as text)`, `at + 1mo`.
 - **Batches.** `BEGIN [UNLOGGED | COUNTER] BATCH ... APPLY BATCH` is
   atomic. Its statements apply in the order written.
 - **Bind markers.** `?` and named markers (`:name`) work anywhere a
@@ -465,6 +469,42 @@ whose size is not fixed (text, blob, varint, decimal, inet, date, time,
 smallint, tinyint, duration) after its length as an unsigned vint; the
 driver's list.
 
+### Operators and functions
+
+```sql
+SELECT n + 1, price * qty, -n, (a + b) % 7, name + ' ' + surname, at + took FROM t;
+SELECT abs(n), exp(x), log(x), log10(x), round(x) FROM t;
+SELECT map_keys(attrs), map_values(attrs), collection_count(tags), collection_max(scores),
+       collection_sum(scores), collection_avg(scores) FROM readings;
+SELECT k FROM t WHERE k = 2 * 3;
+```
+
+The operators are Cassandra 4's: `-` before a term, then `*`, `/` and
+`%`, then `+` and `-`, each left to right, with parentheses. Two numbers
+give the type of Cassandra's table: the wider of the two, a `float`,
+`double` or `decimal` when either is one (`int + float` is a `float`,
+`bigint + float` a `double`, `varint + float` a `decimal`). An integer's
+division goes toward zero and its remainder has the dividend's sign, as
+in Java. A timestamp or date and a duration (a literal, a marker or, in
+a selector, a column) give the time moved; text and text, their
+concatenation. A value's terms are values (an `UPDATE`'s
+`l = [1] + l` is still a prepend), and a selector's may name columns.
+
+Cassandra 5's math gives the argument's type: `abs`, `exp`, `log`,
+`log10` and `round`, an integer's exponential and logarithms truncated
+toward zero as Java's casts leave them, a `float`'s and `double`'s
+`round` half up as `Math.round`, a `decimal`'s `HALF_UP`. Its collection
+functions: `map_keys` (a set), `map_values` (a list in the keys' order),
+`collection_count` of any collection, `collection_min` and
+`collection_max` of a list or set, and `collection_sum` and
+`collection_avg` of numbers, in the elements' type: an `int`'s sum wraps
+around as Java's does and its average truncates, a `float`'s adds in
+floats. A function of no collection is null.
+
+Where Java would overflow an `int`, divide by zero or take the logarithm
+of 0, SQL stops the statement with an error here, since its integers
+do not wrap and its doubles are finite.
+
 ### Indexes
 
 ```sql
@@ -699,6 +739,8 @@ metadata, token map and schema agreement come from the system tables.
   `VectorType`, of every scalar, their markers and columns, random values
   read back, values that are none refused, and `ANN OF ?` against a
   model;
+- the operators' and functions' columns: their types as Cassandra's
+  table gives them and their names as Cassandra's;
 - the error codes, `Schema_change` and `Set_keyspace`;
 - the system tables against the tables made, and `DESCRIBE`, whose
   statements make the tables again;
@@ -790,5 +832,10 @@ set among it), writes, reads, durations, vectors and `ANN OF`,
   index of each similarity, its rows the nearest; the index's options
   and `DESCRIBE`; vectors of ints, text, uuids, durations and booleans;
   the refusals;
+- the operators against a model of Cassandra's: random numbers of each
+  type and pair, the result's type and value as its table and Java's
+  arithmetic give them, precedence, parentheses, signs, concatenation,
+  durations, WHERE and values; the math functions and the collection
+  functions against Java's results; the snake_case names; the refusals;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them, a view and an index of elements.

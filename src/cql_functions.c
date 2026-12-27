@@ -108,7 +108,8 @@ enum {
     CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
     CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
     CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
-    CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM, CQLF_DURATION, CQLF_DURATION_ADD, CQLF_VECTOR
+    CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM, CQLF_DURATION, CQLF_DURATION_ADD, CQLF_VECTOR,
+    CQLF_COLLECTION_COUNT, CQLF_COLLECTION_AGG, CQLF_MAP_PART
 };
 
 static const struct {
@@ -140,7 +141,9 @@ static const struct {
     { "cql_writetimes", CQLF_WRITETIMES, 4, 4 }, { "cql_ttls", CQLF_TTLS, 4, 4 },
     { "cql_maxwritetime", CQLF_MAXWRITETIME, 4, 4 }, { "cql_minwritetime", CQLF_MINWRITETIME, 4, 4 },
     { "cql_terms", CQLF_TERMS, 2, 2 }, { "cql_term", CQLF_TERM, 2, 3 }, { "cql_duration", CQLF_DURATION, 1, 1 },
-    { "cql_duration_add", CQLF_DURATION_ADD, 3, 3 }, { "cql_vector", CQLF_VECTOR, 3, 3 }
+    { "cql_duration_add", CQLF_DURATION_ADD, 3, 3 }, { "cql_vector", CQLF_VECTOR, 3, 3 },
+    { "cql_collection_count", CQLF_COLLECTION_COUNT, 1, 1 }, { "cql_collection_agg", CQLF_COLLECTION_AGG, 3, 3 },
+    { "cql_map_part", CQLF_MAP_PART, 4, 4 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -228,6 +231,18 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         /* The datetime's type. */
         *out = (int)args[0].u.basic.integer;
         if (*out == DB_NULL) *out = DB_TIMESTAMP_TZ;
+        return DB_OK;
+    case CQLF_COLLECTION_COUNT:
+        *out = DB_INTEGER;
+        return DB_OK;
+    case CQLF_COLLECTION_AGG:
+        /* An element's type. */
+        *out = db_is_collection((db_type_t)args[0].u.basic.integer) ?
+               db_element_type((db_type_t)args[0].u.basic.integer) : DB_TEXT;
+        return DB_OK;
+    case CQLF_MAP_PART:
+        /* The witness's: a set of the keys, a list of the values. */
+        *out = (int)args[3].u.basic.integer;
         return DB_OK;
     case CQLF_VECTOR:
         /* A VECTOR's doubles; another vector's own array. */
@@ -1952,6 +1967,295 @@ static db_status_t vector_op(db_stmt_t *s, const db_instruction_t *ins, const db
     status = db_collection_build(s, ins->offset, DB_ARRAY + DB_DOUBLE, rounded, count, out);
     db_free(s->db, items);
     db_free(s->db, rounded);
+    return status;
+}
+
+/* ---- Cassandra 5's collection functions ---------------------------------- */
+
+/* The members of a map's JSON object, each key's text (owned) and its
+ * value's [at, end) in t; count and the arrays owned by the caller. */
+typedef struct {
+    char **keys;
+    size_t *keys_size, *at, *end;
+    size_t count;
+} members_t;
+
+static void members_free(db_t *db, members_t *m)
+{
+    size_t i;
+    for (i = 0; m->keys && i < m->count; i++) db_free(db, m->keys[i]);
+    db_free(db, m->keys);
+    db_free(db, m->keys_size);
+    db_free(db, m->at);
+    db_free(db, m->end);
+    memset(m, 0, sizeof(*m));
+}
+
+static db_status_t map_members(db_stmt_t *s, size_t offset, const char *t, size_t n, members_t *m)
+{
+    size_t i, room;
+    memset(m, 0, sizeof(*m));
+    i = skip_space(t, 0, n);
+    if (i >= n || t[i] != '{') return db_fail(s->db, DB_TYPE, offset, "a map is a JSON object");
+    i = skip_space(t, i + 1, n);
+    room = 0;
+    while (i < n && t[i] != '}') {
+        char *key;
+        size_t key_size, end;
+        int got;
+        if (m->count == room) {
+            size_t grown_room;
+            char **keys;
+            size_t *sizes, *ats, *ends;
+            grown_room = room ? room * 2 : 8;
+            keys = (char **)db_alloc(s->db, grown_room * sizeof(char *));
+            sizes = (size_t *)db_alloc(s->db, grown_room * sizeof(size_t));
+            ats = (size_t *)db_alloc(s->db, grown_room * sizeof(size_t));
+            ends = (size_t *)db_alloc(s->db, grown_room * sizeof(size_t));
+            if (!keys || !sizes || !ats || !ends) {
+                db_free(s->db, keys);
+                db_free(s->db, sizes);
+                db_free(s->db, ats);
+                db_free(s->db, ends);
+                members_free(s->db, m);
+                return db_alloc_error(s->db);
+            }
+            if (m->count) {
+                memcpy(keys, m->keys, m->count * sizeof(char *));
+                memcpy(sizes, m->keys_size, m->count * sizeof(size_t));
+                memcpy(ats, m->at, m->count * sizeof(size_t));
+                memcpy(ends, m->end, m->count * sizeof(size_t));
+            }
+            db_free(s->db, m->keys);
+            db_free(s->db, m->keys_size);
+            db_free(s->db, m->at);
+            db_free(s->db, m->end);
+            m->keys = keys;
+            m->keys_size = sizes;
+            m->at = ats;
+            m->end = ends;
+            room = grown_room;
+        }
+        got = t[i] == '"' ? read_string(s->db, t, &i, n, &key, &key_size) : 0;
+        if (got < 0) {
+            members_free(s->db, m);
+            return db_alloc_error(s->db);
+        }
+        i = got ? skip_space(t, i, n) : n;
+        end = i < n && t[i] == ':' ? skip_value(t, skip_space(t, i + 1, n), n, 0) : 0;
+        if (!got || !end) {
+            if (got) db_free(s->db, key);
+            members_free(s->db, m);
+            return db_fail(s->db, DB_TYPE, offset, "a map is a JSON object");
+        }
+        m->keys[m->count] = key;
+        m->keys_size[m->count] = key_size;
+        m->at[m->count] = skip_space(t, i + 1, n);
+        m->end[m->count] = end;
+        m->count++;
+        i = skip_space(t, end, n);
+        if (i < n && t[i] == ',') i = skip_space(t, i + 1, n);
+    }
+    return DB_OK;
+}
+
+/* cql_collection_count(c): collection_count, the elements of a list or
+ * set, the members of a map. */
+static db_status_t collection_count(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                    db_value_t *out)
+{
+    size_t count;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (db_is_collection(args[0].type)) {
+        db_value_t *items;
+        status = db_collection_unpack(s->db, &args[0], &items, &count);
+        if (status != DB_OK) return status;
+        db_free(s->db, items);
+    } else if (db_base_type(args[0].type) == DB_TEXT) {
+        members_t m;
+        status = map_members(s, ins->offset, args[0].u.basic.text.data, args[0].u.basic.text.size, &m);
+        if (status != DB_OK) return status;
+        count = m.count;
+        members_free(s->db, &m);
+    } else return db_fail(s->db, DB_TYPE, ins->offset, "collection_count takes a collection");
+    db_value_clear(out);
+    out->type = DB_INTEGER;
+    out->u.basic.integer = (long)count;
+    return DB_OK;
+}
+
+/* A two's complement value cut to bits (8, 16, 32 or 64) and signed, as
+ * Java's arithmetic of a byte, short, int or long leaves it. */
+static u64_t wrapped(u64_t v, int bits)
+{
+    unsigned long low;
+    if (bits == 64) return v;
+    low = v.lo & (bits == 32 ? M32 : bits == 16 ? 0xFFFFUL : 0xFFUL);
+    if (low & (1UL << (bits - 1))) return u64(M32, bits == 32 ? low : low | (M32 & ~((1UL << bits) - 1)));
+    return u64(0, low);
+}
+
+/* cql_collection_agg(c, op, element): collection_min (op 1), _max (2),
+ * _sum (3) and _avg (4) of a list's or set's elements, element their CQL
+ * type. A sum and an average are of the type, as Cassandra computes them
+ * with Java's arithmetic: an int's sum wraps around and its average
+ * truncates, a float's adds in floats; of no elements, 0. */
+static db_status_t collection_agg(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                  db_value_t *out)
+{
+    db_value_t *items;
+    size_t count, i, used;
+    long op;
+    int type;
+    char element[16];
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (!db_is_collection(args[0].type)) return db_fail(s->db, DB_TYPE, ins->offset, "a list or a set");
+    op = args[1].type == DB_INTEGER ? args[1].u.basic.integer : 0;
+    element[0] = '\0';
+    if (db_base_type(args[2].type) == DB_TEXT && args[2].u.basic.text.size < sizeof(element)) {
+        memcpy(element, args[2].u.basic.text.data, args[2].u.basic.text.size);
+        element[args[2].u.basic.text.size] = '\0';
+    }
+    type = db_element_type(args[0].type);
+    status = db_collection_unpack(s->db, &args[0], &items, &count);
+    if (status != DB_OK) return status;
+    db_value_clear(out);
+    if (op == 1 || op == 2) {
+        size_t best;
+        best = count;
+        for (i = 0; i < count; i++) {
+            int order;
+            if (items[i].type == DB_NULL) continue;
+            order = best == count ? 0 : db_compare_values(&items[i], &items[best]);
+            if (best == count || (op == 1 ? order < 0 : order > 0)) best = i;
+        }
+        if (best < count) {
+            if (db_base_type(items[best].type) == DB_TEXT || db_base_type(items[best].type) == DB_BINARY) {
+                status = text_result(s, items[best].u.basic.text.data, items[best].u.basic.text.size, out);
+                out->type = items[best].type;
+                out->u.basic.integer = items[best].u.basic.integer;
+            } else *out = items[best];
+        }
+        db_free(s->db, items);
+        return status;
+    }
+    for (used = 0, i = 0; i < count; i++)
+        if (items[i].type != DB_NULL) items[used++] = items[i];
+    if (type == DB_DOUBLE) {
+        /* float adds in floats, double in doubles. */
+        double sum;
+        int narrow;
+        narrow = !strcmp(element, "float");
+        sum = 0.0;
+        for (i = 0; i < used; i++) {
+            sum += db_to_double(&items[i]);
+            if (narrow) sum = (double)(float)sum;
+        }
+        if (op == 4 && used) sum /= (double)used;
+        if (narrow) sum = (double)(float)sum;
+        out->type = DB_DOUBLE;
+        out->u.real = sum;
+    } else if (type == DB_DECIMAL) {
+        /* varint and decimal: exact; a varint's average toward zero. */
+        db_value_t sum, n, rest;
+        db_value_clear(&sum);
+        sum.type = DB_INTEGER;
+        sum.u.basic.integer = 0;
+        for (i = 0; status == DB_OK && i < used; i++) status = db_numeric_op(s->db, OP_ADD, &sum, &items[i],
+                                                                             ins->offset, &sum);
+        if (status == DB_OK && op == 4 && used) {
+            db_value_clear(&n);
+            n.type = DB_INTEGER;
+            n.u.basic.integer = (long)used;
+            if (!strcmp(element, "varint")) {
+                status = db_numeric_op(s->db, OP_REM, &sum, &n, ins->offset, &rest);
+                if (status == DB_OK) status = db_numeric_op(s->db, OP_SUB, &sum, &rest, ins->offset, &sum);
+            }
+            if (status == DB_OK) status = db_numeric_op(s->db, OP_DIV, &sum, &n, ins->offset, &sum);
+        }
+        if (status == DB_OK) *out = sum;
+    } else {
+        /* tinyint, smallint, int, bigint and counter: Java's wrapping
+         * sum of the width, an average truncated toward zero. */
+        u64_t sum, v;
+        int bits, negative;
+        bits = !strcmp(element, "tinyint") ? 8 : !strcmp(element, "smallint") ? 16 :
+               !strcmp(element, "int") ? 32 : 64;
+        sum = u64(0, 0);
+        for (i = 0; i < used; i++) {
+            if (!integer64(&items[i], &v)) {
+                db_free(s->db, items);
+                return db_fail(s->db, DB_TYPE, ins->offset, "collection_sum and collection_avg take numbers");
+            }
+            sum = wrapped(add64(sum, v), bits);
+        }
+        if (op == 4 && used) {
+            u64_t magnitude, rest;
+            negative = (sum.hi & 0x80000000UL) != 0;
+            magnitude = negative ? add64(xor64(sum, u64(M32, M32)), u64(0, 1)) : sum;
+            magnitude = divmod64(magnitude, u64(0, (unsigned long)used), &rest);
+            sum = negative ? add64(xor64(magnitude, u64(M32, M32)), u64(0, 1)) : magnitude;
+        }
+        if (bits == 64) bigint_value(sum, out);
+        else {
+            out->type = DB_INTEGER;
+            out->u.basic.integer = (sum.hi & 0x80000000UL) ? -(long)(((~sum.lo) & M32) + 1) : (long)sum.lo;
+        }
+    }
+    db_free(s->db, items);
+    return status;
+}
+
+static int json_type_parts(const char *type, char *bare, char *first, char *second);
+static int json_sql_type(const char *t);
+static db_status_t json_from_string(db_stmt_t *s, size_t offset, const char *type, int sql, const char *t,
+                                    size_t n, db_value_t *out);
+static db_status_t json_scalar(db_stmt_t *s, size_t offset, const char *type, int sql, const char *t, size_t at,
+                               size_t end, db_value_t *out);
+
+/* cql_map_part(m, part, type, witness): map_keys (part 1), the set of a
+ * map's keys, and map_values (2), the list of its values in their keys'
+ * order, each of the map type's key or value type, as witness's type. */
+static db_status_t map_part(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    char type[96], bare[96], first[96], second[96];
+    const char *part_type;
+    members_t m;
+    db_value_t *items;
+    size_t i, n;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    if (db_base_type(args[0].type) != DB_TEXT || db_base_type(args[2].type) != DB_TEXT ||
+        args[2].u.basic.text.size >= sizeof(type))
+        return db_fail(s->db, DB_TYPE, ins->offset, "map_keys and map_values take a map");
+    memcpy(type, args[2].u.basic.text.data, args[2].u.basic.text.size);
+    type[args[2].u.basic.text.size] = '\0';
+    if (json_type_parts(type, bare, first, second) != 'm')
+        return db_fail(s->db, DB_TYPE, ins->offset, "map_keys and map_values take a map");
+    part_type = args[1].type == DB_INTEGER && args[1].u.basic.integer == 2 ? second : first;
+    status = map_members(s, ins->offset, args[0].u.basic.text.data, args[0].u.basic.text.size, &m);
+    if (status != DB_OK) return status;
+    n = m.count;
+    items = (db_value_t *)db_alloc(s->db, (n + 1) * sizeof(*items));
+    if (!items) {
+        members_free(s->db, &m);
+        return db_alloc_error(s->db);
+    }
+    for (i = 0; status == DB_OK && i < n; i++) {
+        if (part_type == first)
+            status = json_from_string(s, ins->offset, first, json_sql_type(first), m.keys[i], m.keys_size[i],
+                                      &items[i]);
+        else status = json_scalar(s, ins->offset, second, json_sql_type(second), args[0].u.basic.text.data,
+                                  m.at[i], m.end[i], &items[i]);
+    }
+    if (status == DB_OK) {
+        if (n) status = db_collection_build(s, ins->offset, ins->result_type, items, n, out);
+        else db_value_clear(out);
+    }
+    db_free(s->db, items);
+    members_free(s->db, &m);
     return status;
 }
 
@@ -5304,6 +5608,12 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return duration_op(s, ins, code, args, out);
     case CQLF_VECTOR:
         return vector_op(s, ins, args, out);
+    case CQLF_COLLECTION_COUNT:
+        return collection_count(s, ins, args, out);
+    case CQLF_COLLECTION_AGG:
+        return collection_agg(s, ins, args, out);
+    case CQLF_MAP_PART:
+        return map_part(s, ins, args, out);
     default:
         break;
     }

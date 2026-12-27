@@ -1406,6 +1406,32 @@ def durations_and_vectors(port, rng):
     c.close()
 
 
+def operators_and_functions(port):
+    """Operators and Cassandra 5's functions on the wire: each column's
+    type as Cassandra's table gives it, and its name as Cassandra's."""
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE ops (k int PRIMARY KEY, n int, b bigint, f float, d double, v varint, x text, "
+            "l list<int>, m map<int, text>, at timestamp)")
+    c.query("INSERT INTO ops (k, n, b, f, d, v, x, l, m, at) VALUES (1, 7, 10, 1.5, 2.5, 100, 'a', [1, 2], "
+            "{2: 'two'}, '2026-01-31 00:00:00')")
+    columns = ["n + 1", "n * f", "b + f", "n + v", "-n", "x + 'z'", "at + 1mo", "abs(n)", "round(d)", "exp(f)",
+               "map_keys(m)", "map_values(m)", "collection_count(l)", "collection_sum(l)", "to_unix_timestamp(at)"]
+    _, _, cols = c.prepare("SELECT %s FROM ops WHERE k = 1" % ", ".join(columns))
+    check([col[0] for col in cols["columns"]],
+          ["n + 1", "n * f", "b + f", "n + v", "-n", "x + 'z'", "at + 1mo", "system.abs(n)", "system.round(d)",
+           "system.exp(f)", "system.map_keys(m)", "system.map_values(m)", "system.collection_count(l)",
+           "system.collection_sum(l)", "system.to_unix_timestamp(at)"], "the columns' names, as Cassandra's")
+    check([col[3] for col in cols["columns"]],
+          [(0x09,), (0x08,), (0x07,), (0x0E,), (0x09,), (0x0D,), (0x0B,), (0x09,), (0x07,), (0x08,),
+           (0x22, (0x09,)), (0x20, (0x0D,)), (0x09,), (0x09,), (0x02,)], "the columns' types, as Cassandra's")
+    got = decoded(c.query("SELECT %s FROM ops WHERE k = 1" % ", ".join(columns)))[0]
+    check(got[:6] + got[7:9] + got[10:14],
+          (8, 10.5, 11.5, 107, -7, "az", 7, 3.0, frozenset([2]), ["two"], 2, 3), "their values")
+    c.query("DROP TABLE ops")
+    c.close()
+
+
 def paging(port, rng):
     c = Conn(port)
     c.query("USE wire")
@@ -2147,6 +2173,7 @@ def main():
             statics(server.cql, rng)
             elements(server.cql, rng)
             durations_and_vectors(server.cql, rng)
+            operators_and_functions(server.cql)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)

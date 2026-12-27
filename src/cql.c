@@ -1802,10 +1802,173 @@ static void token_call(cql_t *c, const char *types)
 static const char *partition_types(cql_t *c);
 
 /* Functions in terms: now(), uuid(), toTimestamp(...), and the rest. */
+/* Cassandra 5's snake_case names of native functions: the older names. */
+static void native_name(char *name)
+{
+    static const char *const names[][2] = {
+        {"current_timeuuid", "currenttimeuuid"}, {"current_timestamp", "currenttimestamp"},
+        {"current_date", "currentdate"}, {"current_time", "currenttime"}, {"to_timestamp", "totimestamp"},
+        {"to_date", "todate"}, {"to_unix_timestamp", "tounixtimestamp"}, {"min_timeuuid", "mintimeuuid"},
+        {"max_timeuuid", "maxtimeuuid"}, {"to_json", "tojson"}, {"from_json", "fromjson"}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcmp(name, names[i][0])) {
+            strcpy(name, names[i][1]);
+            return;
+        }
+}
+
+static void selector_name(cql_t *c, size_t from, size_t to, char *out);
+static int number_size(const char *t, int *floating);
+
+/* One argument of a function: its SQL (kept), its CQL type into type, and
+ * the name Cassandra gives it into text (room for 160). */
+static char *function_arg(cql_t *c, char *type, char *text)
+{
+    db_sql_text_t saved;
+    size_t from;
+    char *sql;
+    from = c->at;
+    capture_begin(c, &saved);
+    term(c, NULL);
+    strcpy(type, c->last_type);
+    sql = capture_end(c, &saved);
+    if (sql) selector_name(c, from, c->at, text);
+    return sql;
+}
+
+/* Cassandra's refusal of an argument of another type. */
+static void wrong_arg(cql_t *c, const char *name, const char *wanted, const char *arg, const char *type)
+{
+    char message[320];
+    sprintf(message, "Function system.%.30s requires %.40s argument, but found argument %.100s of type %.60s", name,
+            wanted, arg, type[0] ? type : "unknown");
+    invalid(c, message);
+}
+
 static void function_term(cql_t *c, const col_t *target)
 {
     char name[64];
     if (!ident(c, name)) return;
+    native_name(name);
+    if (!strcmp(name, "abs") || !strcmp(name, "exp") || !strcmp(name, "log") || !strcmp(name, "log10") ||
+        !strcmp(name, "round")) {
+        /* Cassandra 5's math, of the argument's type: an integer's
+         * exponential and logarithms toward zero, as Java's casts leave
+         * them; a float's or double's round half up (Math.round), a
+         * decimal's HALF_UP. */
+        char type[CQL_TYPE], text[160], *arg;
+        int floating;
+        col_t typed;
+        expect_punct(c, "(");
+        arg = function_arg(c, type, text);
+        expect_punct(c, ")");
+        if (!arg) return;
+        if (!number_size(type, &floating)) {
+            wrong_arg(c, name, "a numeric", text, type);
+            return;
+        }
+        if (!strcmp(type, "counter")) strcpy(type, "bigint");
+        memset(&typed, 0, sizeof(typed));
+        describe_type(&typed, type);
+        put(c, "CAST(");
+        if (!strcmp(name, "abs")) {
+            put(c, "ABS(");
+            put(c, arg);
+            put(c, ")");
+        } else if (!strcmp(name, "round")) {
+            if (!floating) put(c, arg);
+            else if (!strcmp(type, "decimal")) {
+                put(c, "ROUND(");
+                put(c, arg);
+                put(c, ")");
+            } else {
+                put(c, "FLOOR(CAST(");
+                put(c, arg);
+                put(c, " AS DOUBLE PRECISION) + 0.5)");
+            }
+        } else {
+            put(c, floating ? "" : "TRUNC(");
+            put(c, !strcmp(name, "exp") ? "EXP(CAST(" : !strcmp(name, "log") ? "LN(CAST(" : "LOG10(CAST(");
+            put(c, arg);
+            put(c, " AS DOUBLE PRECISION))");
+            if (!floating) put(c, ")");
+        }
+        put(c, " AS ");
+        put(c, typed.sql);
+        put(c, ")");
+        set_type(c, type);
+        return;
+    }
+    if (!strcmp(name, "map_keys") || !strcmp(name, "map_values") || !strcmp(name, "collection_count") ||
+        !strcmp(name, "collection_min") || !strcmp(name, "collection_max") || !strcmp(name, "collection_sum") ||
+        !strcmp(name, "collection_avg")) {
+        /* Cassandra 5's functions of a collection. */
+        char type[CQL_TYPE], text[160], result[CQL_TYPE + 8], *arg;
+        int floating;
+        col_t of, made;
+        expect_punct(c, "(");
+        arg = function_arg(c, type, text);
+        expect_punct(c, ")");
+        if (!arg) return;
+        memset(&of, 0, sizeof(of));
+        if (!describe_type(&of, type)) of.kind = 0;
+        if (name[0] == 'm') {
+            if (of.kind != 'm') {
+                wrong_arg(c, name, "a map", text, type);
+                return;
+            }
+            if (of.full && name[4] == 'v') {
+                unsupported(c, "map_values of tuples and user types is not supported");
+                return;
+            }
+            sprintf(result, name[4] == 'k' ? "set<%.80s>" : "list<%.80s>", name[4] == 'k' ? of.key : of.value);
+            memset(&made, 0, sizeof(made));
+            if (!describe_type(&made, result)) {
+                unsupported(c, "this map's keys or values");
+                return;
+            }
+            put(c, "cql_map_part(");
+            put(c, arg);
+            put(c, name[4] == 'k' ? ", 1, '" : ", 2, '");
+            put(c, "map<");
+            put(c, of.key);
+            put(c, ", ");
+            put(c, of.value);
+            put(c, ">', CAST(NULL AS ");
+            put(c, made.sql);
+            put(c, "))");
+            set_type(c, result);
+            return;
+        }
+        if (!strcmp(name, "collection_count")) {
+            if (of.kind != 'l' && of.kind != 's' && of.kind != 'm') {
+                wrong_arg(c, name, "a collection", text, type);
+                return;
+            }
+            put(c, "cql_collection_count(");
+            put(c, arg);
+            put(c, ")");
+            set_type(c, "int");
+            return;
+        }
+        if ((of.kind != 'l' && of.kind != 's') || of.full ||
+            ((!strcmp(name, "collection_sum") || !strcmp(name, "collection_avg")) &&
+             !number_size(of.element, &floating))) {
+            wrong_arg(c, name, of.kind && (name[11] == 's' || name[11] == 'a') ? "a numeric set/list" :
+                      "a set or list", text, type);
+            return;
+        }
+        put(c, "cql_collection_agg(");
+        put(c, arg);
+        put(c, !strcmp(name, "collection_min") ? ", 1, '" : !strcmp(name, "collection_max") ? ", 2, '" :
+               !strcmp(name, "collection_sum") ? ", 3, '" : ", 4, '");
+        put(c, of.element);
+        put(c, "')");
+        set_type(c, !strcmp(of.element, "counter") ? "bigint" : of.element);
+        return;
+    }
     if (!strcmp(name, "now") || !strcmp(name, "currenttimeuuid")) {
         expect_punct(c, "(");
         expect_punct(c, ")");
@@ -1842,6 +2005,7 @@ static void function_term(cql_t *c, const col_t *target)
             if (ident(c, arg)) {
                 col_t *col;
                 col = c->table && !punct(c, "(") ? find_col(c, arg) : NULL;
+                native_name(arg);
                 is_uuid = (col && (col->timeuuid || !strcmp(col->type, "uuid"))) || !strcmp(arg, "now") ||
                           !strcmp(arg, "currenttimeuuid");
             }
@@ -2447,40 +2611,215 @@ static void vector_list_term(cql_t *c, const col_t *target)
     collection_term(c, &as_list);
 }
 
-/* A term, then + or - durations: a timestamp or date moved by them
- * (cql_duration_add), as Cassandra 4's arithmetic on datetimes. */
-static void term(cql_t *c, const col_t *target)
+/* ---- arithmetic -------------------------------------------------------------- */
+
+/* Cassandra 4's operators: - before a term, * / % before + -, each left
+ * to right. A number and a number give the type of Cassandra's table (the
+ * wider one, a float, double or decimal when either is one); a timestamp
+ * or date and a duration, the time moved (cql_duration_add); text and
+ * text, their concatenation. A value's terms have no columns, a
+ * selector's may. */
+static void term_multiplicative(cql_t *c, const col_t *target);
+static void term_unary(cql_t *c, const col_t *target);
+
+/* The operator at the cursor, one of ops, when a right operand follows. */
+static int arith_op(cql_t *c, const char *ops)
 {
-    size_t start;
-    start = c->out.size;
-    term_primary(c, target);
-    while (c->status == DB_OK && (punct(c, "+") || punct(c, "-"))) {
-        char text[96], type[CQL_TYPE];
-        char *left;
-        int minus;
-        if (!duration_at(c, c->at + 1, 0, text)) break;
-        minus = punct(c, "-");
-        strcpy(type, c->last_type);
-        if (strcmp(type, "timestamp") && strcmp(type, "date")) {
-            char message[160];
-            sprintf(message, "the operation '%s' between %.40s and duration is not supported", minus ? "-" : "+",
-                    type[0] ? type : "this value");
-            invalid(c, message);
-            return;
-        }
-        c->at += 2;
-        left = keep(c, c->out.data + start, c->out.size - start);
-        if (!left) return;
-        c->out.size = start;
-        if (c->out.data) c->out.data[start] = '\0';
+    const token_t *t, *next;
+    t = cur(c);
+    if (t->kind != K_PUNCT || t->len != 1 || !strchr(ops, c->src[t->at])) return 0;
+    next = &c->tok[c->at + 1];
+    if (next->kind == K_END) return 0;
+    if ((next->kind == K_NAME || next->kind == K_QNAME) && !c->selecting && !is_punct_at(c, c->at + 2, "(") &&
+        !is_word_at(c, c->at + 1, "true") && !is_word_at(c, c->at + 1, "false") && !is_word_at(c, c->at + 1, "null"))
+        return 0;      /* X = <value> + X, a prepend */
+    if (next->kind == K_PUNCT && c->tok[c->at + 1].len == 1 && !strchr("(-[{", c->src[next->at])) return 0;
+    return c->src[t->at];
+}
+
+/* A number type's place in Cassandra's table: its size in bytes (a
+ * varint or decimal the widest), 0 when it is no number. */
+static int number_size(const char *t, int *floating)
+{
+    *floating = !strcmp(t, "float") || !strcmp(t, "double") || !strcmp(t, "decimal");
+    if (!strcmp(t, "tinyint")) return 1;
+    if (!strcmp(t, "smallint")) return 2;
+    if (!strcmp(t, "int") || !strcmp(t, "float")) return 4;
+    if (!strcmp(t, "bigint") || !strcmp(t, "counter") || !strcmp(t, "double")) return 8;
+    if (!strcmp(t, "varint") || !strcmp(t, "decimal")) return 16;
+    return 0;
+}
+
+static const char *number_result(const char *a, const char *b)
+{
+    int fa, fb, sa, sb, size;
+    sa = number_size(a, &fa);
+    sb = number_size(b, &fb);
+    size = sa > sb ? sa : sb;
+    if (fa || fb) return size == 4 ? "float" : size == 8 ? "double" : "decimal";
+    return size == 1 ? "tinyint" : size == 2 ? "smallint" : size == 4 ? "int" : size == 8 ? "bigint" : "varint";
+}
+
+static int string_type(const char *t)
+{
+    return !strcmp(t, "text") || !strcmp(t, "ascii") || !strcmp(t, "varchar");
+}
+
+/* left op right, left the output since start: the operation's SQL in its
+ * place, its type the result's. */
+static void arith_combine(cql_t *c, size_t start, int op, const col_t *target)
+{
+    char left_type[CQL_TYPE], right_type[CQL_TYPE], message[200];
+    char *left, *right;
+    db_sql_text_t saved;
+    col_t operand;
+    int timed;
+    strcpy(left_type, c->last_type);
+    left = keep(c, c->out.data ? c->out.data + start : "", c->out.size - start);
+    if (!left) return;
+    c->out.size = start;
+    if (c->out.data) c->out.data[start] = '\0';
+    c->at++;
+    /* The right operand typed by the left: a duration for a time, the
+     * left's type for a marker. */
+    timed = !strcmp(left_type, "timestamp") || !strcmp(left_type, "date");
+    memset(&operand, 0, sizeof(operand));
+    operand.index = DB_NONE;
+    if (!describe_type(&operand, timed && (op == '+' || op == '-') ? "duration" :
+                       number_size(left_type, &timed) || string_type(left_type) ? left_type : "int"))
+        describe_type(&operand, "int");
+    timed = !strcmp(left_type, "timestamp") || !strcmp(left_type, "date");
+    operand.name = target ? target->name : "value";
+    capture_begin(c, &saved);
+    if (op == '+' || op == '-') term_multiplicative(c, &operand);
+    else term_unary(c, &operand);
+    strcpy(right_type, c->last_type);
+    right = capture_end(c, &saved);
+    if (!right) return;
+    if (timed && (op == '+' || op == '-') && !strcmp(right_type, "duration")) {
         put(c, "cql_duration_add(");
         put(c, left);
         put(c, ", ");
-        db_sql_text_literal(&c->out, text, strlen(text));
-        put(c, minus ? ", -1)" : ", 1)");
+        put(c, right);
+        put(c, op == '-' ? ", -1)" : ", 1)");
+        set_type(c, left_type);
+        return;
+    }
+    if (number_size(left_type, &timed) && number_size(right_type, &timed)) {
+        const char *result;
+        col_t typed;
+        result = number_result(left_type, right_type);
+        memset(&typed, 0, sizeof(typed));
+        describe_type(&typed, result);
+        put(c, op == '/' && !strcmp(result, "varint") ? "TRUNC(" : "(");
+        put(c, "CAST(");
+        put(c, left);
+        put(c, " AS ");
+        put(c, typed.sql);
+        put(c, op == '+' ? ") + CAST(" : op == '-' ? ") - CAST(" : op == '*' ? ") * CAST(" :
+               op == '/' ? ") / CAST(" : ") % CAST(");
+        put(c, right);
+        put(c, " AS ");
+        put(c, typed.sql);
+        put(c, "))");
+        if (op == '/' && !strcmp(result, "varint")) {
+            /* BigInteger's division: toward zero. */
+            const char *whole;
+            whole = keep(c, c->out.data ? c->out.data + start : "", c->out.size - start);
+            if (!whole) return;
+            c->out.size = start;
+            put(c, "CAST(");
+            put(c, whole);
+            put(c, " AS DECIMAL(38, 0))");
+        }
+        set_type(c, result);
+        return;
+    }
+    if (op == '+' && string_type(left_type) && string_type(right_type)) {
+        put(c, "(");
+        put(c, left);
+        put(c, " || ");
+        put(c, right);
+        put(c, ")");
+        set_type(c, !strcmp(left_type, "ascii") && !strcmp(right_type, "ascii") ? "ascii" : "text");
+        return;
+    }
+    sprintf(message, "the operation '%.40s %c %.40s' is not supported", left_type[0] ? left_type : "?", op,
+            right_type[0] ? right_type : "?");
+    invalid(c, message);
+}
+
+/* (int) 3, (list<text>) [...]: a type in parentheses before a term. */
+static int type_hint_at(cql_t *c, size_t at)
+{
+    char name[64];
+    const token_t *t;
+    size_t n;
+    t = &c->tok[at];
+    if (t->kind != K_NAME || t->len >= sizeof(name)) return 0;
+    for (n = 0; n < t->len; n++) {
+        int ch;
+        ch = (unsigned char)c->src[t->at + n];
+        name[n] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+    }
+    name[n] = '\0';
+    if (scalar_index(name) >= 0 || !strcmp(name, "varchar")) return is_punct_at(c, at + 1, ")");
+    return (!strcmp(name, "list") || !strcmp(name, "set") || !strcmp(name, "map") || !strcmp(name, "frozen") ||
+            !strcmp(name, "tuple") || !strcmp(name, "vector")) && is_punct_at(c, at + 1, "<");
+}
+
+/* A term: products and sums of them. */
+static void term(cql_t *c, const col_t *target)
+{
+    size_t start;
+    int op;
+    start = c->out.size;
+    term_multiplicative(c, target);
+    while (c->status == DB_OK && (op = arith_op(c, "+-")) != 0) arith_combine(c, start, op, target);
+}
+
+static void term_multiplicative(cql_t *c, const col_t *target)
+{
+    size_t start;
+    int op;
+    start = c->out.size;
+    term_unary(c, target);
+    while (c->status == DB_OK && (op = arith_op(c, "*/%")) != 0) arith_combine(c, start, op, target);
+}
+
+/* - term, ( term ) and the rest. */
+static void term_unary(cql_t *c, const col_t *target)
+{
+    if (c->status != DB_OK) return;
+    if (punct(c, "-") && c->tok[c->at + 1].kind != K_NUMBER && c->tok[c->at + 1].kind != K_DURATION &&
+        !(target && !target->kind && !strcmp(target->type, "duration"))) {
+        char type[CQL_TYPE];
+        int floating;
+        c->at++;
+        put(c, "(- ");
+        term_unary(c, target);
+        put(c, ")");
+        strcpy(type, c->last_type);
+        if (c->status == DB_OK && !number_size(type, &floating)) {
+            char message[160];
+            sprintf(message, "the operation '-%.60s' is not supported", type[0] ? type : "?");
+            invalid(c, message);
+            return;
+        }
         set_type(c, type);
         c->last_alias[0] = '\0';
+        return;
     }
+    if (punct(c, "(") && !(target && (target->kind == 't' || target->full)) && !type_hint_at(c, c->at + 1)) {
+        /* ( term ): a group. */
+        c->at++;
+        put(c, "(");
+        term(c, target);
+        put(c, ")");
+        expect_punct(c, ")");
+        return;
+    }
+    term_primary(c, target);
 }
 
 static void term_primary(cql_t *c, const col_t *target)
@@ -6553,12 +6892,26 @@ static void select_statement(cql_t *c)
     } else {
         while (c->status == DB_OK) {
             db_sql_text_t saved;
-            if (nsel == room) { unsupported(c, "too many selectors"); break; }
+            if (nsel == room) {
+                /* As many selectors as the statement has. */
+                selector_t *grown;
+                grown = (selector_t *)db_alloc(c->db, room * 2 * sizeof(selector_t));
+                if (!grown) {
+                    c->status = db_alloc_error(c->db);
+                    break;
+                }
+                memcpy(grown, sel, room * sizeof(selector_t));
+                db_free(c->db, sel);
+                sel = grown;
+                room *= 2;
+            }
             memset(&sel[nsel], 0, sizeof(selector_t));
             sel[nsel].from = c->at;
             if ((cur(c)->kind == K_NAME || cur(c)->kind == K_QNAME) && !is_punct_at(c, c->at + 1, "(") &&
                 !is_punct_at(c, c->at + 1, ".") && !is_punct_at(c, c->at + 1, "+") &&
-                !is_punct_at(c, c->at + 1, "-") && !word(c, "true") && !word(c, "false") && !word(c, "null")) {
+                !is_punct_at(c, c->at + 1, "-") && !is_punct_at(c, c->at + 1, "*") &&
+                !is_punct_at(c, c->at + 1, "/") && !is_punct_at(c, c->at + 1, "%") && !word(c, "true") &&
+                !word(c, "false") && !word(c, "null")) {
                 sel[nsel].col = column_ref(c);
                 if (!sel[nsel].col) break;
             } else if (word(c, "count") && is_punct_at(c, c->at + 1, "(")) {
