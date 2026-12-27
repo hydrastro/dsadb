@@ -8,7 +8,9 @@ that engine threads answer count their wait, run and reply, and every
 copy counts each record's lag and apply; a read that came with an
 unsynced commit stays on the server and is counted; pg_stat_reset()
 starts every count again; the texts parse, and their quantiles are in
-order. Without engine threads, the engine counters stay empty.
+order. Writes an engine thread runs count their queue and sync wait on
+the server and their run on the engine. Without engine threads, the
+engine counters stay empty.
 
 Usage: server_profile.py DSADB_BINARY
 """
@@ -155,7 +157,9 @@ def stop(proc):
 
 
 def engines(program, root):
-    proc, port = start(program, os.path.join(root, "engines"), ["--engine-threads", "2", "--engine-min-us", "0"])
+    # The writes stay on the server's engine here (--engine-writes off).
+    proc, port = start(program, os.path.join(root, "engines"),
+                       ["--engine-threads", "2", "--engine-min-us", "0", "--engine-writes", "off"])
     try:
         a = Connection(port)
         a.query("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
@@ -230,10 +234,33 @@ def plain(program, root):
         stop(proc)
 
 
+def engine_writes(program, root):
+    """Writes on the engine threads: their queue and the round's sync on
+    the server, their run on an engine thread."""
+    proc, port = start(program, os.path.join(root, "writes"), ["--engine-threads", "2", "--engine-min-us", "0"])
+    try:
+        a = Connection(port)
+        a.query("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        a.query("INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g")
+        settled(a)
+        reset(a)
+        for k in range(20):
+            a.query("UPDATE t SET v = v + 1 WHERE id = %d" % (k + 1))
+        check(int(a.query("SHOW engine_writes_applied")[0][0]) >= 20, True, "applied from the copies")
+        check(measured(a, "server_write_queue")["count"], 20, "their queue here")
+        check(measured(a, "server_write_run")["count"], 0, "no run here")
+        check(measured(a, "server_sync_wait")["count"], 20, "each commit waits for its round's sync")
+        check(measured(a, "engine_run")["count"] >= 20, True, "their run on an engine")
+        a.close()
+    finally:
+        stop(proc)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory() as root:
         engines(program, root)
+        engine_writes(program, root)
         plain(program, root)
     print("server profile: %d checks passed" % CHECKS[0])
 
