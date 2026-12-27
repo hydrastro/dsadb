@@ -25451,7 +25451,7 @@ static void graph_type_statement(parser_t *p, int creating, int replace)
     db_status_t status;
     s = p->stmt;
     s->kind = ST_CUBE;
-    s->cube_flags = 8 | (creating ? 1 : 0) | (replace ? 2 : 0);
+    s->cube_flags = 16 | (creating ? 1 : 0) | (replace ? 2 : 0);
     begin = p->start;
     end = p->size;
     while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;

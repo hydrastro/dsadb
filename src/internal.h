@@ -3176,7 +3176,9 @@ struct db_stmt {
     char *cql_info[4];             /* CQL text's types, marker names and table (db_cql_info). */
     struct mdx_query *mdx;         /* ST_MDX: the query, its cube read (mdx.c). */
     char *cube_text;               /* ST_CUBE: the text after CUBE. */
-    int cube_flags;                /* ST_CUBE: 1 CREATE, 2 OR REPLACE. */
+    /* ST_CUBE: 1 CREATE, 2 OR REPLACE; 4 an MDX session object (8 a set);
+     * 16 a graph type. */
+    int cube_flags;
     char *plan_base;               /* EXPLAIN (COSTS): the plan without its costs. */
     char *costs_text;              /* EXPLAIN (COSTS): the plan with them, as last estimated. */
     struct db_profile *profile;
@@ -3882,7 +3884,8 @@ void db_mdx_free(db_stmt_t *s);
 db_status_t db_cube_ddl(db_stmt_t *s);
 db_status_t db_cube_dump(db_t *db, db_dump_writer_t write, void *user);
 /* GQL graph types (graph_types.c): CREATE and DROP GRAPH TYPE run as
- * ST_CUBE with cube_flags 8, read at prepare by db_graph_type_check;
+ * ST_CUBE with cube_flags 16 (MDX's session sets have 4 | 8), read at
+ * prepare by db_graph_type_check;
  * GQL's CREATE GRAPH and DROP GRAPH become one atomic block of SQL
  * (*out, or NULL for any other statement). */
 db_status_t db_graph_type_ddl(db_stmt_t *s);

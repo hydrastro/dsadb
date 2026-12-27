@@ -1558,7 +1558,7 @@ const char *db_command_tag(const db_stmt_t *stmt)
     case ST_COMMENT: return "COMMENT";
     case ST_PROPERTY_GRAPH: return stmt->graph_definition ? "CREATE PROPERTY GRAPH" : "DROP PROPERTY GRAPH";
     case ST_CUBE: return (stmt->cube_flags & 4) ? db_mdx_session_tag(stmt) :
-                         (stmt->cube_flags & 8) ? ((stmt->cube_flags & 1) ? "CREATE GRAPH TYPE" : "DROP GRAPH TYPE") :
+                         (stmt->cube_flags & 16) ? ((stmt->cube_flags & 1) ? "CREATE GRAPH TYPE" : "DROP GRAPH TYPE") :
                          (stmt->cube_flags & 1) ? "CREATE CUBE" : "DROP CUBE";
     case ST_MDX: return "SELECT";
     case ST_ALTER_INDEX: return "ALTER INDEX";
@@ -10954,7 +10954,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         mark = ds_vec_size(&stmt->db->journal);
         status = db_graph_dependency(stmt);
         if (status == DB_OK) status = stmt->kind == ST_PROPERTY_GRAPH ? db_property_graph(stmt) :
-                                      stmt->kind == ST_CUBE && (stmt->cube_flags & 8) ? db_graph_type_ddl(stmt) :
+                                      stmt->kind == ST_CUBE && (stmt->cube_flags & 16) ? db_graph_type_ddl(stmt) :
                                       stmt->kind == ST_CUBE ? db_cube_ddl(stmt) :
                  stmt->kind == ST_COMMENT ? db_comment(stmt) :
                  stmt->kind == ST_COLLATION ? db_collation_statement(stmt) :
