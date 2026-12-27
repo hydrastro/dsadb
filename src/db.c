@@ -11073,8 +11073,10 @@ static db_change_t *insert_to_extend(db_t *db, db_table_t *t, size_t position)
     size_t n;
     n = DB_VSIZE(&db->journal);
     /* Beside parked transactions each statement keeps a change of its
-     * own, which a conflict undoes (concurrency.c). */
-    if (!n || db->parked) return NULL;
+     * own, which a conflict undoes (concurrency.c); and on a copy that
+     * captures a write, whose primary applies only the changes past those
+     * a block made before (writeset.c). */
+    if (!n || db->parked || (db->reader_copy & DB_COPY_WRITES)) return NULL;
     if (DB_VSIZE(&db->savepoints) &&
         ((db_savepoint_t *)DB_VDATA(&db->savepoints) + DB_VSIZE(&db->savepoints) - 1)->change_count > n - 1)
         return NULL;

@@ -369,10 +369,25 @@ subquery, a join, a unique check) saw every commit acknowledged before
 the statement came, as the snapshot a READ COMMITTED statement takes at
 its start does.
 
+A READ COMMITTED transaction block's reads and writes go too, while its
+transaction stays the server engine's. Each of its statements carries
+what the block changed so far, which the copy replays first, so the
+statement reads the block's own writes; the copy then hands back
+everything the block changed, and the server's engine applies the
+statement's part in the client's open transaction. Between statements
+that transaction parks as any does: under the pessimistic scheduler its
+rows are locked, and others' writes of them wait for its end; under the
+optimistic one, whoever commits first wins, and the block that loses
+fails with 40001. `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints run on the
+server's engine.
+
 These stay on the server's engine:
 
-- statements in a transaction block, and those of a session that made
-  temporary objects or whose transactions are SERIALIZABLE;
+- statements of blocks at REPEATABLE READ or SERIALIZABLE, or with
+  savepoints or open cursors, and the rest of a block once one of its
+  statements changed rows on the server's engine; and statements of a
+  session that made temporary objects or whose transactions are
+  SERIALIZABLE;
 - statements that draw from a sequence (SERIAL, IDENTITY, `nextval`),
   take a generated key, or name `ROW_ID()`;
 - writes to a table that a foreign key, an incremental view, a ledger,
@@ -417,16 +432,20 @@ applies every commit, which costs a little: 0.93 to 0.97 times the rate
 without engine threads. Sent to the copies anyway (`--engine-min-us
 0`), they ran at 0.72 to 0.74 times, which is why they stay.
 
-`tests/engine_writes.py` runs a corpus of writes and random workloads on
-a server with two engine threads and on one without, over both
-protocols: every reply (rows, command tags, errors) and every table
-afterwards must be the same. The corpus covers every column type, keys,
-unique and check constraints, generated columns, upserts, `MERGE`,
-`UPDATE ... FROM`, partitions, schemas, and long strings. It then checks
-that clients writing the same rows at once keep every invariant
-(counters, transfers, keys from several clients) with the copies
-answering as the primary, and that a write of a row another session's
-open transaction holds waits for it. A cancelled write must change
+`tests/engine_writes.py` runs a corpus of writes, transaction blocks and
+random workloads on a server with two engine threads and on one without,
+over both protocols: every reply (rows, command tags, errors, the
+transaction's state) and every table afterwards must be the same. The
+corpus covers every column type, keys, unique and check constraints,
+generated columns, upserts, `MERGE`, `UPDATE ... FROM`, partitions,
+schemas and long strings; the blocks read their own writes, roll back,
+fail, use savepoints, sequences and locking reads, and run read-only or
+at REPEATABLE READ. It then checks that clients writing the same rows at
+once keep every invariant (counters, transfers, keys from several
+clients, and transfers in blocks under both schedulers, run again after
+a deadlock or a lost validation) with the copies answering as the
+primary, and that a write of a row another session's open transaction
+holds waits for it. A cancelled write must change
 nothing, short writes must not wait for a long one, a pipeline must read
 its own writes, and writes must go on across schema changes, a restart
 and `--engine-writes off`.

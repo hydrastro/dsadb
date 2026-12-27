@@ -713,6 +713,17 @@ typedef struct client {
      * the engines until the query or the Sync ends. */
     struct engine_job *engine_job;
     int engines_skip;
+    /* Its transaction block's statements on the engine threads: every
+     * change the block made so far, as the copies capture it (a write
+     * set, which the next statement's copy replays first), how many of the
+     * open transaction's journal entries that is, and the primary's first
+     * slot of each INSERT entry among them ((size_t)-1 for others). The
+     * block's statements go to the copies while its journal holds just
+     * those entries; anything else in it keeps the rest on the primary. */
+    unsigned char *block_set;
+    size_t block_set_size, block_entries, block_rows;
+    size_t *block_firsts;
+    unsigned long block_generation;  /* The store's generation when the set began: its slots are that's. */
     /* What its statement waited for (server_profile_t): when its bytes
      * came (the kernel's time for TCP: stamped), when it began waiting
      * for another transaction (0: it does not), its waits for others so
@@ -2872,6 +2883,16 @@ static int suspended_portal(client_t *c)
  * or a suspended result of its own is open. */
 static void end_notifies(server_t *s, client_t *c, int committed);
 
+/* A block's state on the engine threads let go: its block ended. */
+static void block_reset(client_t *c)
+{
+    free(c->block_set);
+    free(c->block_firsts);
+    c->block_set = NULL;
+    c->block_firsts = NULL;
+    c->block_set_size = c->block_entries = c->block_rows = 0;
+}
+
 static void settle_owner(server_t *s, client_t *c)
 {
     /* An advisory lock let go: who waited for this connection runs. */
@@ -2887,6 +2908,7 @@ static void settle_owner(server_t *s, client_t *c)
     if (s->owner == c) s->owner = NULL;
     /* An open transaction that parks: others run beside it. */
     if (c->in_transaction) return;
+    block_reset(c);
     wake_waiters(s, c);
     /* The block ended: committed unless it had failed or rolled back. */
     if (c->pending.used) end_notifies(s, c, !c->failed && !c->rolled_back);
@@ -5643,6 +5665,16 @@ static void ready_idle(client_t *c)
     finish(&c->held, at);
 }
 
+/* In a transaction block that has not failed (an engine thread ran its
+ * statement). */
+static void ready_block(client_t *c)
+{
+    size_t at;
+    at = begin(&c->held, 'Z');
+    put_byte(&c->held, 'T');
+    finish(&c->held, at);
+}
+
 static void text_columns(client_t *c, const char *const *names, size_t n)
 {
     size_t at, i;
@@ -7838,6 +7870,7 @@ static void free_client(server_t *s, client_t *c)
     statement_t *st;
     portal_t *p;
     engines_forget(c);
+    block_reset(c);
     shapes_free(c);
     if (c->exported[0]) db_snapshot_unexport(s->db, c->exported);
     if (c->building) {

@@ -22,6 +22,8 @@ Workloads:
          the server's engine applies)
   update a quick write: an account's balance by its key (quick writes
          stay with the server's engine unless --min-us 0)
+  block  a transaction block: the heavy write, then a range read of
+         5,000 accounts that sees it, then COMMIT
 A setting may end in :reads to keep writes on the server's engine
 (--engine-writes off): --threads 0,2:reads,2 compares the three.
 pgbench comes from PATH, or --pgbench. --min-us sets --engine-min-us.
@@ -60,6 +62,13 @@ SCRIPTS = {
     "update": "\\set aid random(1, 100000 * :scale)\n"
               "\\set delta random(-5000, 5000)\n"
               "UPDATE pgbench_accounts SET abalance = abalance + :delta WHERE aid = :aid;\n",
+    "block": "\\set lo random(1, 94000 * :scale)\n"
+             "\\set aid random(1, 100000 * :scale)\n"
+             "BEGIN;\n"
+             "UPDATE pgbench_accounts SET abalance = (SELECT count(*) + sum(abalance) % 7 FROM pgbench_accounts "
+             "WHERE aid BETWEEN :lo AND :lo + 2000) WHERE aid = :aid;\n"
+             "SELECT count(*), sum(abalance) FROM pgbench_accounts WHERE aid BETWEEN :lo AND :lo + 5000;\n"
+             "END;\n",
 }
 
 
@@ -143,7 +152,8 @@ def main():
     parser.add_argument("--clients", default="1,4,16", help="pgbench client counts")
     parser.add_argument("--seconds", type=int, default=10, help="each run's length")
     parser.add_argument("--scale", type=int, default=2, help="pgbench -i -s")
-    parser.add_argument("--workloads", default="point,range,mixed", help="point, range, mixed, heavy, update")
+    parser.add_argument("--workloads", default="point,range,mixed",
+                        help="point, range, mixed, heavy, update, block")
     parser.add_argument("--protocol", default="prepared", choices=("prepared", "extended", "simple"),
                         help="pgbench -M")
     parser.add_argument("--pgbench", default=shutil.which("pgbench"), help="the pgbench binary")

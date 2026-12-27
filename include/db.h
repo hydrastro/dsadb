@@ -784,6 +784,27 @@ void db_reader_write_end(db_t *db);
 db_status_t db_writeset_apply(db_t *db, const unsigned char *bytes, size_t size, int *applied);
 int db_writes_offloadable(const db_t *db);
 unsigned long db_schema_serial(const db_t *db);
+/* A READ COMMITTED transaction block's statements on the copies: a copy
+ * replays what the block changed so far (db_writeset_replay, after
+ * db_reader_write_begin) before the statement, and captures the whole set
+ * again after it; the primary applies the entries from first on in the
+ * session's open transaction (db_writeset_apply_open), the INSERT entries
+ * before first at the slots firsts gives, and hands back every entry's
+ * (*firsts_out, malloc's, (size_t)-1 for others; *count_out entries).
+ * *applied 0 when they no longer fit: nothing changed. The open
+ * transaction's journal must hold just the first entries.
+ * db_block_offloadable: 0 when the session's open block cannot go to the
+ * copies (another isolation level, savepoints, cursors, a pinned or
+ * doomed one); 1 its reads can; 3 its reads and writes can.
+ * db_transaction_changes: the entries of the open transaction's journal;
+ * db_transaction_rows: their rows (one for a change of the schema), which
+ * grow when an INSERT joins the entry before it. */
+db_status_t db_writeset_replay(db_t *db, const unsigned char *bytes, size_t size);
+db_status_t db_writeset_apply_open(db_t *db, const unsigned char *bytes, size_t size, size_t first,
+                                   const size_t *firsts, size_t **firsts_out, size_t *count_out, int *applied);
+int db_block_offloadable(const db_t *db);
+size_t db_transaction_changes(const db_t *db);
+size_t db_transaction_rows(const db_t *db);
 /* The running session's state that a read depends on: its settings,
  * time zone, read-only default, text modes, user, role, schema and pid,
  * as bytes the same build reads back. *size: the bytes it took (at most

@@ -481,7 +481,28 @@ static db_status_t apply_edits(db_t *db, ws_reader_t *r, ws_entry_t *entries, si
     return DB_OK;
 }
 
-static db_status_t apply_all(db_t *db, ws_reader_t *r, ws_entry_t **out, size_t *count)
+/* An entry applied before (a block's earlier statement): its rows read
+ * past, its INSERT's first slot the primary's from then. */
+static db_status_t skip_entry(db_t *db, ws_reader_t *r, const ws_entry_t *entry)
+{
+    size_t j, size;
+    for (j = 0; j < entry->rows && !r->bad; j++) {
+        if (entry->kind != WS_INSERT) {
+            if (get8(r) == 1) {
+                (void)get32(r);
+                (void)get32(r);
+            } else (void)get32(r);
+        }
+        (void)take_span(r, &size);
+        if (entry->kind == WS_UPDATE) (void)take_span(r, &size);
+    }
+    return r->bad ? db_fail(db, DB_FORMAT, 0, "a damaged write set") : DB_OK;
+}
+
+/* The set's entries from first on applied in the open transaction; those
+ * before it applied already, their INSERTs' first slots in firsts. */
+static db_status_t apply_all(db_t *db, ws_reader_t *r, size_t first, const size_t *firsts, ws_entry_t **out,
+                             size_t *count)
 {
     ws_entry_t *entries;
     size_t i, n, name, width;
@@ -522,9 +543,14 @@ static db_status_t apply_all(db_t *db, ws_reader_t *r, ws_entry_t **out, size_t 
             set = take(r, (width + 7) / 8);
             if (!set) return db_fail(db, DB_FORMAT, 0, "a damaged write set");
         }
-        status = entries[i].kind == WS_INSERT ? apply_insert(db, r, &entries[i]) : apply_edits(db, r, entries, i, set);
+        if (i < first) {
+            entries[i].first = firsts ? firsts[i] : 0;
+            status = skip_entry(db, r, &entries[i]);
+        } else status = entries[i].kind == WS_INSERT ? apply_insert(db, r, &entries[i]) :
+                        apply_edits(db, r, entries, i, set);
     }
     if (status == DB_OK && r->at != r->n) status = db_fail(db, DB_FORMAT, 0, "a damaged write set");
+    if (status == DB_OK && first > n) status = db_fail(db, DB_FORMAT, 0, "a write set shorter than its block");
     return status;
 }
 
@@ -557,7 +583,7 @@ db_status_t db_writeset_apply(db_t *db, const unsigned char *bytes, size_t size,
     r.n = size;
     r.at = 0;
     r.bad = 0;
-    status = apply_all(db, &r, &entries, &count);
+    status = apply_all(db, &r, 0, NULL, &entries, &count);
     db_free(db, entries);
     /* Rows and keys parked transactions hold, and tables a prepared one
      * holds: the primary's statement waits for them, the set does not. */
@@ -588,4 +614,114 @@ db_status_t db_writeset_apply(db_t *db, const unsigned char *bytes, size_t size,
     *applied = 1;
     if (db->live && db->logged_changes >= db->compact_check) db_maybe_compact(db);
     return DB_OK;
+}
+
+/* ---- transaction blocks --------------------------------------------------
+
+ * A block's statements run on the copies one after another, and its
+ * transaction stays the primary's. Before each statement the copy replays
+ * what the block changed so far (db_writeset_replay: the block's set, in
+ * its capture transaction), so the statement reads the block's own
+ * writes; it then hands back the whole set again, the statement's changes
+ * at its end. The primary applies the entries past those it has
+ * (db_writeset_apply_open) in the client's open transaction, which then
+ * parks as any does: its rows locked under the pessimistic scheduler, or
+ * checked when it comes back under the optimistic one. The rest is the
+ * primary's as before: COMMIT, ROLLBACK, savepoints, and any statement a
+ * copy cannot run, after which the block stays on the primary. */
+
+db_status_t db_writeset_replay(db_t *db, const unsigned char *bytes, size_t size)
+{
+    ws_reader_t r;
+    ws_entry_t *entries;
+    size_t count;
+    db_status_t status;
+    if (!db) return DB_ERROR;
+    if (!(db->reader_copy & DB_COPY_WRITES) || !db->transaction)
+        return db_fail(db, DB_STATE, 0, "a block's changes replay in a captured write");
+    r.p = bytes;
+    r.n = size;
+    r.at = 0;
+    r.bad = 0;
+    status = apply_all(db, &r, 0, NULL, &entries, &count);
+    db_free(db, entries);
+    /* Rows the block changed that moved on since: the primary decides. */
+    if (status == DB_DONE) return db_reader_refuses(db, "a block whose rows moved on");
+    return status;
+}
+
+db_status_t db_writeset_apply_open(db_t *db, const unsigned char *bytes, size_t size, size_t first,
+                                   const size_t *firsts, size_t **firsts_out, size_t *count_out, int *applied)
+{
+    ws_reader_t r;
+    ws_entry_t *entries;
+    size_t count, mark, i, *out;
+    db_status_t status;
+    *applied = 0;
+    *firsts_out = NULL;
+    *count_out = 0;
+    if (!db) return DB_ERROR;
+    db_clear_error(db);
+    if (!db_writes_offloadable(db) || !db->transaction || db->doomed || db->has_triggers || db->has_assertions ||
+        db->row_fault != DB_OK || ds_vec_size(&db->journal) != first)
+        return DB_OK;
+    if (db->buffer_pool_size) db_cache_maintain(db);
+    db->statement_serial++;
+    mark = ds_vec_size(&db->journal);
+    r.p = bytes;
+    r.n = size;
+    r.at = 0;
+    r.bad = 0;
+    status = apply_all(db, &r, first, firsts, &entries, &count);
+    if (status == DB_OK && db->parked) status = db_txn_conflicts(db, mark);
+    if (status == DB_OK && db_prepared_count(db)) status = db_prepared_conflicts(db, mark);
+    out = NULL;
+    if (status == DB_OK) {
+        out = (size_t *)malloc((count ? count : 1) * sizeof(*out));
+        if (!out) status = db_alloc_error(db);
+        for (i = 0; out && i < count; i++) out[i] = entries[i].kind == WS_INSERT ? entries[i].first : (size_t)-1;
+    }
+    db_free(db, entries);
+    if (status != DB_OK) {
+        db_undo_to(db, mark);
+        db->lock_holder = NULL;
+        free(out);
+        if (status == DB_DONE || status == DB_BUSY || status == DB_CONSTRAINT) {
+            db_clear_error(db);
+            return DB_OK;
+        }
+        return status;
+    }
+    *firsts_out = out;
+    *count_out = count;
+    *applied = 1;
+    return DB_OK;
+}
+
+int db_block_offloadable(const db_t *db)
+{
+    if (!db || !db->transaction || db->isolation > 1 || db->doomed || db->pinned || db->hidden || db->ssi ||
+        db->snapshot_on ||
+        db->snapshot_pending || db->readers || db->writer || ds_vec_size((ds_vec_t *)&db->savepoints))
+        return 0;
+    return db->read_only ? 1 : 3;
+}
+
+size_t db_transaction_changes(const db_t *db)
+{
+    return db ? ds_vec_size((ds_vec_t *)&db->journal) : 0;
+}
+
+size_t db_transaction_rows(const db_t *db)
+{
+    size_t i, n, rows;
+    if (!db) return 0;
+    n = ds_vec_size((ds_vec_t *)&db->journal);
+    for (i = rows = 0; i < n; i++) {
+        const db_change_t *e;
+        e = (const db_change_t *)ds_vec_at((ds_vec_t *)&db->journal, i);
+        rows += e->kind == ST_INSERT ? inserted_rows(e) :
+                e->kind == ST_UPDATE || e->kind == ST_DELETE ? ds_vec_size((ds_vec_t *)&e->items) : 1;
+    }
+    return rows;
 }

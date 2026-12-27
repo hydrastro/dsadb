@@ -2,9 +2,11 @@
 """The server with engine threads (--engine-threads): copies of the
 database that answer reads, kept current by the primary's changes.
 
-With every read that can go sent to them (--engine-min-us 0): a corpus
-of queries answers the same on them as on the server's own engine (a
-transaction block keeps a statement there), over the simple protocol and
+With every read that can go sent to them (--engine-min-us 0) and writes
+kept on the server's engine (--engine-writes off; tests/engine_writes.py
+checks writes on them): a corpus of queries answers the same on them as
+on the server's own engine (a transaction block keeps a statement
+there), over the simple protocol and
 the extended one, text and binary; the session's state goes with each
 statement (time zones, the search path, a user under row security,
 date and interval styles); every write is seen by the next read, from
@@ -53,9 +55,12 @@ def free_port():
 class Server:
     def __init__(self, program, directory, extra):
         self.port = free_port()
+        # Reads alone: a transaction block keeps its statements on the
+        # server's engine, which answers what the copies are checked
+        # against (tests/engine_writes.py checks writes and blocks there).
         self.proc = subprocess.Popen(
             [program, "--database", directory, "--serve", "--host", "127.0.0.1", "--port", str(self.port),
-             "--no-socket"] + extra,
+             "--no-socket", "--engine-writes", "off"] + extra,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(400):
             try:

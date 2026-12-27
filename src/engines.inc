@@ -31,12 +31,23 @@
  * changed: then the statement's messages, left unread while the job ran,
  * are read again and run on the primary, waits and errors its own. A
  * statement whose sets keep missing stays on the primary (measured again
- * now and then), as a quick one does. */
+ * now and then), as a quick one does.
+ *
+ * A READ COMMITTED transaction block's reads and writes go too, its
+ * transaction the primary's. Each statement carries what the block changed
+ * so far (the client's block set), which the copy replays before running
+ * it, so that it reads the block's own writes; the copy hands back the
+ * whole set again, and the primary applies the entries past those it has
+ * in the client's open transaction, which parks between statements as any
+ * does. While the open transaction's journal holds just the set's entries
+ * the block's statements may go; a statement run on the primary that
+ * changes the journal (or a savepoint, a cursor) keeps the rest there. */
 
 #define ENGINE_STATEMENTS 256       /* Statements an engine keeps prepared. */
 #define ENGINE_COSTS 4096           /* Statements whose time on an engine the server keeps. */
 #define ENGINE_REMEASURE 64         /* One run in this many of a quick statement measures it again. */
 #define ENGINE_MISSES 2             /* A write whose sets missed this often in a row stays (measured again). */
+#define ENGINE_BLOCK_MAX (16UL * 1024UL * 1024UL) /* A block's set past this stays on the primary. */
 #define ENGINE_BUCKETS 512
 #define ENGINE_MAX 64
 
@@ -81,6 +92,12 @@ typedef struct engine_job {
     unsigned char *changes;
     size_t changes_size, span;
     unsigned long schema, generation;
+    /* A transaction block's statement: what the block changed before it
+     * (the client's block set, a copy; NULL for none yet) and how many
+     * journal entries that is. */
+    int block;
+    unsigned char *block_set;
+    size_t block_set_size, block_entries, block_rows;
 } engine_job_t;
 
 /* What a statement takes on an engine, smoothed: one that takes less than
@@ -162,6 +179,7 @@ static void engine_free_job(engine_job_t *job)
     free(job->oids);
     free(job->out.data);
     free(job->changes);
+    free(job->block_set);
     free(job);
 }
 
@@ -399,8 +417,16 @@ static void engine_run(engine_t *e, engine_job_t *job)
         if (job->parse) simple_message(&reply, '1');
         simple_message(&reply, '2');
     }
-    /* A write runs in a transaction the copy never commits. */
+    /* A write runs in a transaction the copy never commits; a block's
+     * statement there too, after what the block changed before it. */
     if (job->write && db_reader_write_begin(e->db) != DB_OK) {
+        db_reset(stmt);
+        free(formats);
+        free(reply.held.data);
+        return;
+    }
+    if (job->block_set && db_writeset_replay(e->db, job->block_set, job->block_set_size) != DB_OK) {
+        db_reader_write_end(e->db);
         db_reset(stmt);
         free(formats);
         free(reply.held.data);
@@ -451,8 +477,11 @@ static void engine_run(engine_t *e, engine_job_t *job)
     free(formats);
     free(widths);
     if (job->write) {
-        /* What it changed goes to the primary; the copy's own goes. */
-        if (ok && !reply.held.failed && db_reader_write_capture(e->db, &job->changes, &job->changes_size) != DB_OK)
+        /* What it changed goes to the primary (a block's whole set again,
+         * when the statement changed anything); the copy's own goes. */
+        if (ok && !reply.held.failed &&
+            (db_transaction_changes(e->db) != job->block_entries || db_transaction_rows(e->db) != job->block_rows) &&
+            db_reader_write_capture(e->db, &job->changes, &job->changes_size) != DB_OK)
             ok = 0;
         db_reader_write_end(e->db);
     }
@@ -806,15 +835,18 @@ static void engines_note(engines_t *pool, unsigned long key, double us)
 }
 
 /* The connection's statement can go to an engine (its session in use):
- * 1 a read, 2 a write. */
+ * 1 a read, 2 a write, either with 4 in a transaction block. */
+#define ENGINE_READ 1
+#define ENGINE_WRITE 2
+#define ENGINE_BLOCK 4
 static int engines_eligible(server_t *s, client_t *c, char words[3][32])
 {
     engines_t *pool;
-    int write;
+    int write, block, how;
     pool = s->engines;
     if (!pool || pool->stop || !pool->alive) return 0;
-    if (c->failed || c->in_transaction || c->copy || c->replication || c->cql || c->cancel_pending || c->resume ||
-        c->rerun || c->building || c->engines_skip || s->owner || db_in_transaction(s->db))
+    if (c->failed || c->copy || c->replication || c->cql || c->cancel_pending || c->resume || c->rerun ||
+        c->building || c->engines_skip || c->implicit_block || s->owner)
         return 0;
     write = !strcmp(words[0], "insert") || !strcmp(words[0], "update") || !strcmp(words[0], "delete") ||
             !strcmp(words[0], "merge");
@@ -822,6 +854,16 @@ static int engines_eligible(server_t *s, client_t *c, char words[3][32])
     if (!write && strcmp(words[0], "select") && strcmp(words[0], "with") && strcmp(words[0], "values") &&
         strcmp(words[0], "table"))
         return 0;
+    /* A block's statements go with the writes, while its journal holds
+     * just what the copies ran. */
+    block = c->in_transaction || db_in_transaction(s->db);
+    if (block) {
+        how = db_block_offloadable(s->db);
+        if (!pool->writes_on || !how || (write && how != 3) || db_transaction_changes(s->db) != c->block_entries ||
+            db_transaction_rows(s->db) != c->block_rows || c->block_set_size > ENGINE_BLOCK_MAX ||
+            (c->block_entries && c->block_generation != db_store_generation(s->db)))
+            return 0;
+    }
     if (db_session_made_temporaries(s->db) || db_session_serializable(s->db)) return 0;
     /* A commit not yet handed to the copies (an unsynced one) would be
      * missing there: the read stays (counted: the callers have routed it
@@ -830,7 +872,28 @@ static int engines_eligible(server_t *s, client_t *c, char words[3][32])
         pool->unsynced++;
         return 0;
     }
-    return write ? 2 : 1;
+    return (write ? ENGINE_WRITE : ENGINE_READ) | (block ? ENGINE_BLOCK : 0);
+}
+
+/* A write's job, or a block's statement's (kind: engines_eligible's), its
+ * messages' span left unread: 0 when memory ran out. */
+static int engines_writing(client_t *c, engine_job_t *job, int kind, size_t span)
+{
+    job->write = 1;
+    job->span = span;
+    if (kind & ENGINE_BLOCK) {
+        job->block = 1;
+        job->block_entries = c->block_entries;
+        job->block_rows = c->block_rows;
+        if (c->block_set) {
+            job->block_set = (unsigned char *)malloc(c->block_set_size);
+            if (!job->block_set) return 0;
+            memcpy(job->block_set, c->block_set, c->block_set_size);
+            job->block_set_size = c->block_set_size;
+        }
+    }
+    c->consumed -= span;
+    return 1;
 }
 
 /* A write's text the copies leave to the primary: ROW_ID() names the
@@ -900,14 +963,13 @@ static int engines_take_query(server_t *s, client_t *c, const char *sql, size_t 
     key = engines_key(sql, n);
     if (!engines_route(s->engines, key, 1)) return 0;
     kind = engines_eligible(s, c, words);
-    if (!kind || (kind == 2 && engines_row_ids(sql))) return 0;
+    if (!kind || ((kind & (ENGINE_WRITE | ENGINE_BLOCK)) && engines_row_ids(sql))) return 0;
     job = engines_job(s, c, JOB_QUERY, sql);
     if (!job) return 0;
     job->key = key;
-    if (kind == 2) {
-        job->write = 1;
-        job->span = span;
-        c->consumed -= span;
+    if ((kind & (ENGINE_WRITE | ENGINE_BLOCK)) && !engines_writing(c, job, kind, span)) {
+        engine_free_job(job);
+        return 0;
     }
     engines_submit(s, c, job);
     return 1;
@@ -1025,18 +1087,19 @@ static int engines_take_bind(server_t *s, client_t *c, const unsigned char *body
     at = c->consumed;
     if (!engines_rest(c, &at, &describe, &describe_size, &execute, &execute_size)) return 0;
     kind = engines_eligible(s, c, st->words);
-    if (!kind || (kind == 2 && engines_row_ids(st->sql))) return 0;
+    if (!kind || ((kind & (ENGINE_WRITE | ENGINE_BLOCK)) && engines_row_ids(st->sql))) return 0;
     job = engines_bind_job(s, c, st, key, NULL, 0, body, size, describe, describe_size, execute, execute_size);
     if (!job) return 0;
     /* The unnamed portal is this Bind's, as on the primary; the Describe
      * and Execute are read (a write's are left unread, its Bind too). */
-    drop_portal(c, "");
     c->consumed = at;
-    if (kind == 2) {
-        job->write = 1;
-        job->span = at - begin;
-        c->consumed = begin;
+    if ((kind & (ENGINE_WRITE | ENGINE_BLOCK)) && !engines_writing(c, job, kind, at - begin)) {
+        /* No memory for its block: the Bind runs on the primary. */
+        c->consumed = begin + (size + 5);
+        engine_free_job(job);
+        return 0;
     }
+    drop_portal(c, "");
     st->executions++;
     if (st->text) activity_start(s, c, 'E', st->text, strlen(st->text));
     engines_submit(s, c, job);
@@ -1080,7 +1143,7 @@ static int engines_take_parse(server_t *s, client_t *c, const unsigned char *bod
     if (!engines_rest(c, &at, &describe, &describe_size, &execute, &execute_size)) return 0;
     pgtext_first_words(query, n, words);
     eligible = engines_eligible(s, c, words);
-    if (!eligible || (eligible == 2 && engines_row_ids(query))) return 0;
+    if (!eligible || ((eligible & (ENGINE_WRITE | ENGINE_BLOCK)) && engines_row_ids(query))) return 0;
     next = statement_end(query, n, 0, &end);
     if (next < n && pgtext_skip_space(query, n, next) != n) return 0;
     st = (statement_t *)calloc(1, sizeof(*st));
@@ -1111,10 +1174,13 @@ static int engines_take_parse(server_t *s, client_t *c, const unsigned char *bod
     c->statements = st;
     drop_portal(c, "");
     c->consumed = at;
-    if (eligible == 2) {
-        job->write = 1;
-        job->span = at - begin;
-        c->consumed = begin;
+    if ((eligible & (ENGINE_WRITE | ENGINE_BLOCK)) && !engines_writing(c, job, eligible, at - begin)) {
+        /* Its Parse runs on the primary after all: the statement goes. */
+        c->consumed = begin + (size + 5);
+        c->statements = st->next;
+        free_statement(s, st);
+        engine_free_job(job);
+        return 0;
     }
     st->executions++;
     activity_start(s, c, 'E', st->text, strlen(st->text));
@@ -1178,9 +1244,28 @@ static void engines_apply(server_t *s)
         }
         applied = 0;
         s->running = c;
-        if (job->schema == db_schema_serial(s->db) && job->generation == db_store_generation(s->db) &&
-            db_writeset_apply(s->db, job->changes, job->changes_size, &applied) != DB_OK)
-            applied = 0;
+        if (job->schema != db_schema_serial(s->db) || job->generation != db_store_generation(s->db)) {}
+        else if (!job->block) {
+            if (db_writeset_apply(s->db, job->changes, job->changes_size, &applied) != DB_OK) applied = 0;
+        } else if (db_in_transaction(s->db) && db_transaction_changes(s->db) == job->block_entries &&
+                   db_transaction_rows(s->db) == job->block_rows && c->block_entries == job->block_entries) {
+            size_t *firsts, count;
+            if (db_writeset_apply_open(s->db, job->changes, job->changes_size, job->block_entries, c->block_firsts,
+                                       &firsts, &count, &applied) != DB_OK)
+                applied = 0;
+            if (applied) {
+                /* The block's set is the copy's, and its slots the primary's. */
+                if (!c->block_entries) c->block_generation = job->generation;
+                free(c->block_set);
+                free(c->block_firsts);
+                c->block_set = job->changes;
+                c->block_set_size = job->changes_size;
+                c->block_entries = count;
+                c->block_rows = db_transaction_rows(s->db);
+                c->block_firsts = firsts;
+                job->changes = NULL;
+            }
+        }
         s->running = NULL;
         if (!applied) {
             engines_rerun(s, c, job);
@@ -1194,7 +1279,12 @@ static void engines_apply(server_t *s)
         c->cancel_pending = 0;
         c->consumed += job->span;
         put_bytes(&c->held, job->out.data, job->out.used);
-        if (job->kind == JOB_QUERY) ready_idle(c);
+        if (job->kind == JOB_QUERY) {
+            if (job->block) ready_block(c);
+            else ready_idle(c);
+        }
+        /* An open block may now hold the database (too large to park). */
+        if (job->block) settle_owner(s, c);
         sync_note(s, c);
         activity_end(s, c, job->kind == JOB_QUERY ? 'Q' : 'E');
         profile_end(s, c, 1, 1);
@@ -1299,8 +1389,18 @@ static void engines_collect(server_t *s)
                 engines_note(pool, job->key, job->took);
                 if (s->profile) hist_add(&s->profile->hist[PROF_ENGINE_REPLY], now_us() - job->done_us);
                 put_bytes(&c->held, job->out.data, job->out.used);
-            } else send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
-            if (job->kind == JOB_QUERY) ready_idle(c);
+            } else {
+                send_error_fields(c, "ERROR", "57014", "canceling statement due to user request", 0);
+                /* A block's statement that fails fails its block. */
+                if (job->block) c->failed = 1;
+            }
+            if (job->kind == JOB_QUERY && job->block && !c->failed) ready_block(c);
+            else if (job->kind == JOB_QUERY && job->block) {
+                size_t at;
+                at = begin(&c->held, 'Z');
+                put_byte(&c->held, 'E');
+                finish(&c->held, at);
+            } else if (job->kind == JOB_QUERY) ready_idle(c);
             else if (job->outcome != JOB_DONE) c->skipping = 1;
         }
         c->rerun = 0;

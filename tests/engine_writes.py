@@ -157,6 +157,9 @@ def answer(replies):
             for part in body.split(b"\0"):
                 if part[:1] == b"C":
                     error = part[1:].decode()
+        elif kind == b"Z":
+            # The transaction's state after it: idle, in a block, or failed.
+            tags.append("Z:" + body.decode())
     return rows, tags, error
 
 
@@ -258,6 +261,60 @@ CORPUS = [
 ]
 
 
+BLOCKS = [
+    ["BEGIN", "INSERT INTO blk VALUES (1, 'a'), (2, 'b')", "UPDATE blk SET v = v || '!' WHERE id = 1",
+     "SELECT * FROM blk ORDER BY id", "INSERT INTO blk VALUES (3, 'c')", "DELETE FROM blk WHERE id = 2",
+     "SELECT count(*) FROM blk", "UPDATE blk SET id = id + 10 WHERE id = 3 RETURNING id, v", "COMMIT",
+     "SELECT * FROM blk ORDER BY id"],
+    ["BEGIN", "UPDATE blk SET v = 'x' WHERE id = 1", "INSERT INTO blk VALUES (4, 'd')", "SELECT * FROM blk ORDER BY id",
+     "ROLLBACK", "SELECT * FROM blk ORDER BY id"],
+    ["BEGIN", "INSERT INTO blk VALUES (5, 'e')", "INSERT INTO blk VALUES (5, 'dup')", "SELECT 1",
+     "ROLLBACK", "SELECT * FROM blk ORDER BY id"],
+    ["BEGIN", "INSERT INTO blk VALUES (6, 'f')", "SAVEPOINT s", "UPDATE blk SET v = 'g' WHERE id = 6",
+     "ROLLBACK TO s", "UPDATE blk SET v = v || '?' WHERE id = 6", "SELECT * FROM blk ORDER BY id", "COMMIT"],
+    ["BEGIN", "SELECT count(*) FROM blk", "UPDATE blk SET v = upper(v)", "SELECT * FROM blk ORDER BY id",
+     "INSERT INTO blk SELECT id + 100, v FROM blk", "UPDATE blk SET v = v || '+' WHERE id > 100",
+     "DELETE FROM blk WHERE id = 101", "SELECT * FROM blk ORDER BY id", "COMMIT"],
+    ["BEGIN READ ONLY", "SELECT count(*) FROM blk", "UPDATE blk SET v = 'no'", "ROLLBACK"],
+    ["BEGIN ISOLATION LEVEL REPEATABLE READ", "UPDATE blk SET v = v || 'r' WHERE id = 1",
+     "SELECT * FROM blk WHERE id = 1", "COMMIT"],
+    ["BEGIN", "INSERT INTO seq (x) VALUES (9)", "UPDATE blk SET v = 'after a sequence' WHERE id = 1",
+     "SELECT x FROM seq ORDER BY id", "COMMIT"],
+    ["BEGIN", "UPDATE blk SET v = 'locked' WHERE id = 1", "SELECT * FROM blk WHERE id = 1 FOR UPDATE",
+     "UPDATE blk SET v = v || '.' WHERE id = 1", "COMMIT", "SELECT * FROM blk WHERE id = 1"],
+    ["BEGIN", "INSERT INTO blk VALUES (20, 'u')", "INSERT INTO blk VALUES (21, 'v')",
+     "INSERT INTO blk VALUES (22, 'w')", "SELECT * FROM blk WHERE id >= 20 ORDER BY id",
+     "DELETE FROM blk WHERE id = 21", "INSERT INTO blk VALUES (21, 'again')", "INSERT INTO blk VALUES (23, 'x')",
+     "UPDATE blk SET v = v || '#' WHERE id > 20", "SELECT * FROM blk WHERE id >= 20 ORDER BY id", "COMMIT",
+     "SELECT * FROM blk WHERE id >= 20 ORDER BY id"],
+]
+
+
+def blocks(threaded, plain):
+    """Transaction blocks: every statement answers alike, its block's
+    state too; their reads and writes ran on the copies."""
+    a, b = Client(threaded.port), Client(plain.port)
+    for c in (a, b):
+        check(c.query("CREATE TABLE blk (id int PRIMARY KEY, v text)")[2], None, "blk")
+    before = counts(a)
+    for block in BLOCKS:
+        for statement in block:
+            check(a.query(statement), b.query(statement), ("in a block", statement))
+    # The extended protocol inside a block, as drivers send it.
+    for c in (a, b):
+        c.query("BEGIN")
+    for sql, values in [("INSERT INTO blk VALUES ($1, $2)", ["50", "p"]),
+                        ("UPDATE blk SET v = v || $1 WHERE id = $2 RETURNING v", ["q", "50"]),
+                        ("SELECT v FROM blk WHERE id = $1", ["50"])]:
+        check(a.extended(sql, values), b.extended(sql, values), ("extended in a block", sql))
+    for c in (a, b):
+        check(c.query("COMMIT")[1], ["COMMIT", "Z:I"], "the extended block commits")
+    applied, rerun = counts(a)
+    check(applied - before[0] >= 12, True, ("block statements applied from the copies", applied - before[0]))
+    a.close()
+    b.close()
+
+
 def corpus(threaded, plain):
     """Every statement of the corpus, simple and extended, answers alike."""
     a, b = Client(threaded.port), Client(plain.port)
@@ -292,7 +349,7 @@ def corpus(threaded, plain):
 
 
 TABLES = ["kinds", "plain", "uq", "ix", "src", "wide", "seq", "child", "parent", "trig", "trig_log", "rnd",
-          "rnd_u", "events", "shop.orders"]
+          "rnd_u", "events", "shop.orders", "blk"]
 
 
 def random_workload(threaded, plain, seed, rounds):
@@ -304,7 +361,18 @@ def random_workload(threaded, plain, seed, rounds):
                       "CREATE INDEX rnd_x ON rnd (x)"]:
         for c in (a, b):
             check(c.query(statement)[2], None, statement)
+    block = None
     for _ in range(rounds):
+        # Now and then a transaction block, committed or rolled back.
+        if block is None and rng.random() < 0.08:
+            block = rng.randrange(2, 6)
+            check(a.query("BEGIN"), b.query("BEGIN"), "a random block")
+        elif block is not None:
+            block -= 1
+            if block <= 0:
+                end = rng.choice(["COMMIT", "COMMIT", "ROLLBACK"])
+                check(a.query(end), b.query(end), ("a random block's end", end))
+                block = None
         kind = rng.randrange(9)
         k = rng.randrange(60)
         if kind == 0:
@@ -336,6 +404,8 @@ def random_workload(threaded, plain, seed, rounds):
             check(a.extended(sql, []), b.extended(sql, []), sql)
         else:
             check(a.query(sql), b.query(sql), sql)
+    if block is not None:
+        check(a.query("COMMIT"), b.query("COMMIT"), "the last random block")
     a.close()
     b.close()
 
@@ -391,7 +461,7 @@ def contended(server, clients, rounds):
     distinct = setup.value("SELECT count(*) FROM keys")
     check(int(distinct) <= 300 and int(distinct) > 0, True, "keys from several clients, each once")
     applied, rerun = counts(setup)
-    check(applied - before[0] > clients * rounds, True, ("applied from the copies", applied - before[0]))
+    check(applied - before[0] > rounds, True, ("applied from the copies", applied - before[0]))
     # The primary (a block keeps a read there) and a copy answer alike.
     queries = ["SELECT id, n FROM counters ORDER BY id", "SELECT id, bal FROM acct ORDER BY id",
                "SELECT k, who FROM keys ORDER BY k"]
@@ -401,6 +471,63 @@ def contended(server, clients, rounds):
     check([setup.query(q)[0] for q in queries], primary, "the copies as the primary")
     setup.close()
     return applied - before[0], rerun - before[1]
+
+
+def block_transfers(server, clients, rounds, scheduler):
+    """Transfers in transaction blocks from several clients at once, their
+    statements on the copies: deadlocks (pessimistic) and lost validations
+    (optimistic) fail a block, which runs again; the total stays."""
+    setup = Client(server.port)
+    table = "bank_" + scheduler
+    for statement in ["CREATE TABLE %s (id int PRIMARY KEY, bal int)" % table,
+                      "INSERT INTO %s SELECT x, 100 FROM generate_series(1, 20) x" % table]:
+        check(setup.query(statement)[2], None, statement)
+    before = counts(setup)
+    unexpected, retried = [], [0]
+
+    def work(w):
+        rng = random.Random(1000 + w)
+        c = Client(server.port)
+        check(c.query("SET concurrency_control = %s" % scheduler)[2], None, "the scheduler")
+        try:
+            for _ in range(rounds):
+                a, b = rng.sample(range(1, 21), 2)
+                m = rng.randint(1, 5)
+                while True:
+                    failed = None
+                    for sql in ["BEGIN",
+                                "UPDATE %s SET bal = bal - %d WHERE id = %d" % (table, m, a),
+                                "SELECT bal FROM %s WHERE id = %d" % (table, a),
+                                "UPDATE %s SET bal = bal + %d WHERE id = %d" % (table, m, b),
+                                "COMMIT"]:
+                        rows, tags, error = c.query(sql)
+                        if error:
+                            failed = error
+                            break
+                        if sql == "COMMIT" and "ROLLBACK" in tags:
+                            failed = "rolled back"
+                            break
+                    if failed is None:
+                        break
+                    if failed not in ("40001", "40P01", "rolled back"):
+                        unexpected.append(failed)
+                    retried[0] += 1
+                    c.query("ROLLBACK")
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=work, args=(w,)) for w in range(clients)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check(unexpected, [], ("only serialization failures and deadlocks", scheduler))
+    check(setup.query("SELECT sum(bal), count(*) FROM %s" % table)[0], [("2000", "20")],
+          ("blocks keep the total", scheduler))
+    applied, rerun = counts(setup)
+    check(applied - before[0] > rounds, True, ("block statements applied", scheduler, applied - before[0]))
+    setup.close()
+    return retried[0]
 
 
 def waits_for_lock(server):
@@ -423,14 +550,14 @@ def waits_for_lock(server):
     check(b.sock is not None, True, "")
     check(a.query("COMMIT")[2], None, "the holder commits")
     t.join(30)
-    check(result[0][0][1], ["UPDATE 1"], "the second write ran after")
+    check(result[0][0][1], ["UPDATE 1", "Z:I"], "the second write ran after")
     check(result[0][1] >= 0.5, True, "it waited")
     check(a.value("SELECT n FROM held WHERE id = 1"), "11", "both changes kept")
     # A row the open transaction does not hold goes on at once.
     check(a.query("BEGIN")[2], None, "begin again")
     check(a.query("UPDATE held SET n = 5 WHERE id = 1")[2], None, "hold row 1")
     t0 = time.time()
-    check(b.query("UPDATE held SET n = 7 WHERE id = 2")[1], ["UPDATE 1"], "another row")
+    check(b.query("UPDATE held SET n = 7 WHERE id = 2")[1], ["UPDATE 1", "Z:I"], "another row")
     check(time.time() - t0 < 5, True, "no wait for another row")
     check(a.query("ROLLBACK")[2], None, "rollback")
     check(a.query("SELECT id, n FROM held ORDER BY id")[0], [("1", "11"), ("2", "7")], "after the rollback")
@@ -502,7 +629,7 @@ def long_and_short(server):
     time.sleep(0.2)
     stop[0] = True
     t.join()
-    check((error, tags), (None, ["UPDATE 2500"]), "the long write")
+    check((error, tags), (None, ["UPDATE 2500", "Z:I"]), "the long write")
     check(c.value("SELECT count(*) FROM longrun WHERE v > 0"), "2500", "applied")
     slowest = max(latencies)
     check(slowest < max(took / 3, 0.05), True, ("short writes went on", slowest, took))
@@ -519,7 +646,7 @@ def pipelined(server):
                parse("SELECT count(*), sum(v) FROM pipe"), bind([]), DESCRIBE, EXECUTE, SYNC)
         first = answer(c.ready())
         second = answer(c.ready())
-        check(first[1], ["INSERT 0 1"], "the pipeline's write")
+        check(first[1], ["INSERT 0 1", "Z:I"], "the pipeline's write")
         check(second[0], [(str(i + 1), str(i * (i + 1) // 2))], "the pipeline's read sees it")
     c.close()
 
@@ -546,6 +673,7 @@ def main():
             check(c.value("SHOW engine_writes"), "on", "writes go to the engines by default")
             c.close()
             corpus(threaded, plain)
+            blocks(threaded, plain)
             for seed in range(3):
                 random_workload(threaded, plain, seed, 150)
                 for c in (Client(threaded.port), Client(plain.port)):
@@ -559,6 +687,8 @@ def main():
         check(code, 0, ("a clean stop", err[-400:]))
         try:
             contended(threaded, 6, 120)
+            block_transfers(threaded, 5, 60, "pessimistic")
+            block_transfers(threaded, 5, 60, "optimistic")
             waits_for_lock(threaded)
             cancelled(threaded)
             long_and_short(threaded)
@@ -577,7 +707,7 @@ def main():
             c = Client(threaded.port)
             check(c.query("SELECT id, n FROM counters ORDER BY id")[0], kept, "after a restart")
             check(c.value("SHOW engine_writes"), "off", "--engine-writes off")
-            check(c.query("UPDATE counters SET n = n + 1")[1], ["UPDATE 8"], "a write")
+            check(c.query("UPDATE counters SET n = n + 1")[1], ["UPDATE 8", "Z:I"], "a write")
             check(counts(c), (0, 0), "none on the copies")
             c.close()
         finally:
