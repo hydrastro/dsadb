@@ -74,7 +74,7 @@ typedef struct col {
     char type[CQL_TYPE];                 /* The CQL type: int, list<text>, map<int, text>, ... */
     char sql[96];                  /* The SQL type a value is cast to. */
     int kind;                      /* 0 a scalar, 'l' list, 's' set, 'm' map, 't' a tuple, 'u' a user type,
-                                    * 'v' a vector (of floats or doubles, dims of them). */
+                                    * 'v' a vector (of a scalar, dims of them). */
     int dims;
     char element[CQL_TYPE], key[CQL_TYPE];     /* A list's or set's element type; a map's key and value types. */
     char value[CQL_TYPE];
@@ -518,6 +518,13 @@ static int scalar_index(const char *name)
     return -1;
 }
 
+/* A vector of floats or doubles: a VECTOR, which a vector index and the
+ * similarity functions read. */
+static int numeric_vector(const col_t *col)
+{
+    return col->kind == 'v' && (!strcmp(col->element, "float") || !strcmp(col->element, "double"));
+}
+
 static int numeric_type(const char *t)
 {
     return !strcmp(t, "int") || !strcmp(t, "bigint") || !strcmp(t, "smallint") || !strcmp(t, "tinyint") ||
@@ -565,19 +572,23 @@ static int describe_type(col_t *col, const char *type)
     memcpy(body, inner, n - 1);
     body[n - 1] = '\0';
     if (!strncmp(type, "vector<", 7)) {
-        /* vector<float, 3>: a VECTOR of the dimension, its own domain. */
+        /* vector<float, 3>: a VECTOR of the dimension, which a vector
+         * index reads; of another scalar, an ARRAY of it. Its own domain
+         * either way. */
         char *comma;
         long dims;
         comma = strchr(body, ',');
         if (!comma || comma[1] != ' ') return 0;
         *comma = '\0';
-        if (strcmp(body, "float") && strcmp(body, "double")) return 0;
+        k = scalar_index(body);
+        if (k < 0 || !strcmp(body, "counter")) return 0;
         dims = strtol(comma + 2, NULL, 10);
         if (dims < 1 || dims > 16000) return 0;
         col->kind = 'v';
         col->dims = (int)dims;
         strcpy(col->element, body);
-        sprintf(col->sql, "VECTOR(%ld)", dims);
+        if (!strcmp(body, "float") || !strcmp(body, "double")) sprintf(col->sql, "VECTOR(%ld)", dims);
+        else sprintf(col->sql, "%s ARRAY", scalars[k].sql);
         return 1;
     }
     if (!strncmp(type, "list<", 5) || !strncmp(type, "set<", 4)) {
@@ -649,12 +660,17 @@ static int read_type_in(cql_t *c, char *out, size_t room, int depth, int in_froz
         return 1;
     }
     if (!quoted && !strcmp(name, "vector")) {
-        /* vector<float, n> */
+        /* vector<float, n>, or of another scalar */
         char element[64];
         long dims;
         if (!ident(c, element)) return 0;
-        if (strcmp(element, "float") && strcmp(element, "double")) {
-            unsupported(c, "vectors of float and double are supported");
+        if (scalar_index(element) < 0 || !strcmp(element, "counter") || punct(c, "<")) {
+            unsupported(c, scalar_index(element) < 0 && !punct(c, "<") && strcmp(element, "frozen") &&
+                        strcmp(element, "list") && strcmp(element, "set") && strcmp(element, "map") &&
+                        strcmp(element, "tuple") && strcmp(element, "vector") ?
+                        "vectors of user types are not supported" : !strcmp(element, "counter") ?
+                        "counters are not supported within vectors" :
+                        "vectors of collections, tuples and vectors are not supported");
             return 0;
         }
         expect_punct(c, ",");
@@ -1952,6 +1968,13 @@ static void function_term(cql_t *c, const col_t *target)
             invalid(c, "a similarity function takes a vector column");
             return;
         }
+        if (!numeric_vector(vector)) {
+            char message[256];
+            sprintf(message, "Function system.%.30s requires a float vector argument, but found argument %.40s of "
+                    "type %.60s", name, vector->name, vector->type);
+            invalid(c, message);
+            return;
+        }
         capture_begin(c, &saved);
         term(c, vector);
         a = capture_end(c, &saved);
@@ -1994,6 +2017,16 @@ static void function_term(cql_t *c, const col_t *target)
 }
 
 /* A collection literal: [..], {..} or {k: v, ..}. */
+/* A null literal where an element goes: Cassandra's refusal. */
+static int null_element(cql_t *c, size_t at, const char *within)
+{
+    char message[64];
+    if (!is_word_at(c, at, "null")) return 0;
+    sprintf(message, "null is not supported inside %s", within);
+    invalid(c, message);
+    return 1;
+}
+
 static void collection_term(cql_t *c, const col_t *target)
 {
     col_t element, key, value;
@@ -2059,10 +2092,12 @@ static void collection_term(cql_t *c, const col_t *target)
         while (c->status == DB_OK) {
             char *k, *v;
             if (!target && opened == 0) strcpy(numeric, cur(c)->kind == K_NUMBER ? "TRUE" : "FALSE");
+            if (null_element(c, c->at, "collections")) break;
             capture_begin(c, &saved);
             term(c, target ? &key : NULL);
             k = capture_end(c, &saved);
             expect_punct(c, ":");
+            if (null_element(c, c->at, "collections")) break;
             capture_begin(c, &saved);
             term(c, target ? &value : NULL);
             v = capture_end(c, &saved);
@@ -2104,6 +2139,7 @@ static void collection_term(cql_t *c, const col_t *target)
     n = 0;
     while (c->status == DB_OK) {
         if (n++) put(c, ", ");
+        if (null_element(c, c->at, target && target->dims ? "vectors" : "collections")) break;
         term(c, target ? &element : NULL);
         if (!take_punct(c, ",")) break;
     }
@@ -2382,6 +2418,35 @@ static void vector_term(cql_t *c, const col_t *target)
 
 static void term_primary(cql_t *c, const col_t *target);
 
+/* [a, b, c] for a vector of a scalar other than float and double: a list
+ * literal of exactly its dimension, its elements typed. */
+static void vector_list_term(cql_t *c, const col_t *target)
+{
+    col_t as_list;
+    size_t k, depth;
+    long count;
+    count = 0;
+    depth = 0;
+    for (k = c->at + 1; k < c->count && c->tok[k].kind != K_END; k++) {
+        if (is_punct_at(c, k, "(") || is_punct_at(c, k, "[") || is_punct_at(c, k, "{")) depth++;
+        else if (is_punct_at(c, k, ")") || is_punct_at(c, k, "]") || is_punct_at(c, k, "}")) {
+            if (!depth) break;
+            depth--;
+        } else if (!depth && is_punct_at(c, k, ",")) count++;
+    }
+    if (k > c->at + 1) count++;
+    if (count != target->dims) {
+        char message[200];
+        sprintf(message, "Invalid vector literal for %.40s of type %.60s; expected %d elements, but given %ld",
+                target->name, target->type, target->dims, count);
+        invalid(c, message);
+        return;
+    }
+    as_list = *target;
+    as_list.kind = 'l';
+    collection_term(c, &as_list);
+}
+
 /* A term, then + or - durations: a timestamp or date moved by them
  * (cql_duration_add), as Cassandra 4's arithmetic on datetimes. */
 static void term(cql_t *c, const col_t *target)
@@ -2427,7 +2492,8 @@ static void term_primary(cql_t *c, const col_t *target)
     c->last_alias[0] = '\0';
     t = cur(c);
     if (target && target->kind == 'v' && punct(c, "[")) {
-        vector_term(c, target);
+        if (numeric_vector(target)) vector_term(c, target);
+        else vector_list_term(c, target);
         set_type(c, target->type);
         return;
     }
@@ -2563,11 +2629,27 @@ static void term_primary(cql_t *c, const col_t *target)
             set_type(c, target->type);
         } else if (target && target->kind == 'v') {
             char tail[64];
-            put(c, "cql_vector(CAST(");
+            int durations;
+            durations = !strcmp(target->element, "duration");
+            put(c, durations ? "cql_vector(cql_duration(CAST(" : "cql_vector(CAST(");
             put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
-            sprintf(tail, " AS DOUBLE PRECISION ARRAY), %d, %s)", target->dims,
-                    !strcmp(target->element, "float") ? "TRUE" : "FALSE");
+            if (numeric_vector(target))
+                sprintf(tail, " AS DOUBLE PRECISION ARRAY), %d, %s)", target->dims,
+                        !strcmp(target->element, "float") ? "TRUE" : "FALSE");
+            else {
+                put(c, " AS ");
+                put(c, target->sql);
+                sprintf(tail, ")%s, %d, NULL)", durations ? ")" : "", target->dims);
+            }
             put(c, tail);
+            set_type(c, target->type);
+        } else if (target && target->kind == 'l' && !strcmp(target->element, "duration") && target->sql[0]) {
+            /* A list's durations, each in its one text. */
+            put(c, "cql_duration(CAST(");
+            put_marker(c, target->type, t->kind == K_NAMED ? named : target->name);
+            put(c, " AS ");
+            put(c, target->sql);
+            put(c, "))");
             set_type(c, target->type);
         } else if (target && target->sql[0]) {
             put(c, target->kind == 's' ? "SET(CAST(" : target->kind == 'm' ? "cql_map(CAST(" : "CAST(");
@@ -7068,6 +7150,13 @@ static void create_index(cql_t *c)
     }
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE INDEX");
     if (c->status != DB_OK) return;
+    if (col->kind == 'v' && !numeric_vector(col)) {
+        char message[200];
+        sprintf(message, "SAI ANN indexes are only allowed on vector columns with float elements, and %.40s is "
+                "%.60s", col->name, col->type);
+        invalid(c, message);
+        return;
+    }
     if (col->kind == 'v') {
         /* A vector's: an HNSW graph by its similarity, cosine unless named. */
         const char *ops;

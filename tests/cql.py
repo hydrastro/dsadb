@@ -2360,10 +2360,56 @@ def run_vectors(db, rng, steps):
     raises(lambda: db.execute("INSERT INTO ve (k, f) VALUES (1, [1, 2])"), "expected 4 elements, but given 2")
     raises(lambda: db.execute("INSERT INTO ve (k, f) VALUES (1, ?)", ([1.0, 2.0],)), "expected 4 elements")
     raises(lambda: db.execute("CREATE TABLE bad (v vector<float, 2> PRIMARY KEY)"), "PRIMARY KEY")
-    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, v vector<text, 2>)"), "float and double")
     check(db.execute("SELECT type FROM system_schema.columns WHERE table_name = 've' AND column_name = 'f'") ==
           [("vector<float, 4>",)], "a vector's type in the schema")
     db.execute("DROP TABLE ve")
+    run_other_vectors(db, rng, max(steps // 3, 40))
+
+
+def run_other_vectors(db, rng, steps):
+    """Vectors of other scalars, as Cassandra 5 has them: n non-null
+    elements of the type, by literals, markers and JSON, read back against
+    a model; no similarity or vector index of them; the refusals."""
+    db.execute("CREATE TABLE vo (k int PRIMARY KEY, i vector<int, 3>, t vector<text, 2>, u vector<uuid, 1>, "
+               "d vector<duration, 2>, b vector<boolean, 2>)")
+    model = {}
+    for k in range(steps):
+        i = [rng.randint(-2 ** 31, 2 ** 31 - 1) for _ in range(3)]
+        t = [random_text_value(rng) for _ in range(2)]
+        u = [str(uuid.UUID(int=rng.getrandbits(128), version=4))]
+        d = [random_duration(rng) for _ in range(2)]
+        b = [rng.random() < 0.5 for _ in range(2)]
+        how = rng.random()
+        if how < 0.4:
+            db.execute("INSERT INTO vo (k, i, t, u, d, b) VALUES (%d, [%s], [%s], [%s], [%s], [%s])" %
+                       (k, ", ".join(map(str, i)), ", ".join("'%s'" % x.replace("'", "''") for x in t), u[0],
+                        ", ".join(duration_spelled(rng, *x) for x in d), ", ".join(str(x).lower() for x in b)))
+        elif how < 0.8:
+            db.execute("INSERT INTO vo (k, i, t, u, d, b) VALUES (?, ?, ?, ?, ?, ?)",
+                       (k, i, t, u, [duration_spelled(rng, *x) for x in d], b))
+        else:
+            db.execute("INSERT INTO vo JSON ?", (json.dumps({"k": k, "i": i, "t": t, "u": u, "b": b,
+                                                             "d": [duration_spelled(rng, *x) for x in d]}),))
+        model[k] = (i, t, u, [duration_text(*x) for x in d], b)
+    got = {r[0]: tuple(r[1:]) for r in db.execute("SELECT k, i, t, u, d, b FROM vo")}
+    check(got == model, "vectors of other scalars read back")
+    for k in list(model)[:10]:
+        got = db.execute("SELECT toJson(i), toJson(t), toJson(d) FROM vo WHERE k = ?", (k,))[0]
+        check([json.loads(x) for x in got] == [model[k][0], model[k][1], model[k][3]], ("toJson of vectors", got))
+    raises(lambda: db.execute("INSERT INTO vo (k, i) VALUES (1, [1, 2])"),
+           "Invalid vector literal for i of type vector<int, 3>; expected 3 elements, but given 2")
+    raises(lambda: db.execute("INSERT INTO vo (k, i) VALUES (1, ?)", ([1, 2, 3, 4],)), "expected 3 elements")
+    raises(lambda: db.execute("INSERT INTO vo (k, t) VALUES (1, ['a', null])"), "null is not supported inside vectors")
+    raises(lambda: db.execute("INSERT INTO vo (k, t) VALUES (1, ?)", (["a", None],)), "cannot be null")
+    raises(lambda: db.execute("SELECT similarity_cosine(i, [1, 2, 3]) FROM vo"),
+           "requires a float vector argument, but found argument i of type vector<int, 3>")
+    raises(lambda: db.execute("CREATE CUSTOM INDEX ON vo (i) USING 'StorageAttachedIndex'"),
+           "only allowed on vector columns with float elements")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, v vector<list<int>, 2>)"), "not supported")
+    raises(lambda: db.execute("CREATE TABLE bad (k int PRIMARY KEY, v vector<counter, 2>)"), "counters")
+    check(db.execute("SELECT type FROM system_schema.columns WHERE table_name = 'vo' AND column_name = 't'") ==
+          [("vector<text, 2>",)], "a vector of text's type in the schema")
+    db.execute("DROP TABLE vo")
 
 
 def run_schema(db, path, module):

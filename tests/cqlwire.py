@@ -478,20 +478,38 @@ TYPE_IDS = {"ascii": 0x01, "bigint": 0x02, "blob": 0x03, "boolean": 0x04, "count
             "varint": 0x0E, "timeuuid": 0x0F, "inet": 0x10, "date": 0x11, "time": 0x12, "smallint": 0x13,
             "tinyint": 0x14, "duration": 0x15}
 VECTOR = "org.apache.cassandra.db.marshal.VectorType"
-ELEMENT_CLASSES = {"float": "org.apache.cassandra.db.marshal.FloatType",
-                   "double": "org.apache.cassandra.db.marshal.DoubleType"}
+MARSHAL = "org.apache.cassandra.db.marshal."
+CLASSES = {"ascii": "AsciiType", "bigint": "LongType", "blob": "BytesType", "boolean": "BooleanType",
+           "date": "SimpleDateType", "decimal": "DecimalType", "double": "DoubleType", "duration": "DurationType",
+           "float": "FloatType", "inet": "InetAddressType", "int": "Int32Type", "smallint": "ShortType",
+           "text": "UTF8Type", "time": "TimeType", "timestamp": "TimestampType", "timeuuid": "TimeUUIDType",
+           "tinyint": "ByteType", "uuid": "UUIDType", "varint": "IntegerType"}
+# A vector's elements of these types have no length before them, as in
+# Cassandra 5 and its drivers.
+WIDTHS = {"boolean": 1, "int": 4, "float": 4, "bigint": 8, "double": 8, "timestamp": 8, "uuid": 16, "timeuuid": 16}
 
 
 def vector_option(cql_type):
     """vector<float, 3>: Cassandra 5's custom VectorType."""
     element, size = cql_type[7:-1].replace(" ", "").split(",")
-    return (0x00, "%s(%s, %s)" % (VECTOR, ELEMENT_CLASSES[element], size))
+    return (0x00, "%s(%s%s, %s)" % (VECTOR, MARSHAL, CLASSES[element], size))
+
+
+def vector_parts(option):
+    """The element type and dimension of a VectorType's option."""
+    inner = option[1][len(VECTOR) + 1:-1]
+    name, size = inner.rsplit(",", 1)
+    element = next(t for t, c in CLASSES.items() if MARSHAL + c == name.strip())
+    return element, int(size)
 
 
 def vint(n):
     """A signed value as Cassandra's VIntCoding writes it: zigzag, then
     the count of the bytes after the first in its leading ones."""
-    z = (n << 1) ^ (n >> 63)
+    return uvint((n << 1) ^ (n >> 63))
+
+
+def uvint(z):
     size = (639 - (64 - (z | 1).bit_length()) * 9) >> 6
     if size == 1:
         return bytes([z])
@@ -500,7 +518,7 @@ def vint(n):
     return bytes(out)
 
 
-def read_vint(b, at):
+def read_uvint(b, at):
     first = b[at]
     extra = 0
     while extra < 8 and first & (0x80 >> extra):
@@ -508,7 +526,12 @@ def read_vint(b, at):
     z = first & (0xFF >> extra) if extra < 8 else 0
     for i in range(extra):
         z = (z << 8) | b[at + 1 + i]
-    return (z >> 1) ^ -(z & 1), at + 1 + extra
+    return z, at + 1 + extra
+
+
+def read_vint(b, at):
+    z, at = read_uvint(b, at)
+    return (z >> 1) ^ -(z & 1), at
 
 
 def option_of(cql_type):
@@ -542,8 +565,10 @@ def encode(option, v):
     if kind == 0x15:
         return b"".join(vint(x) for x in v)
     if kind == 0x00 and option[1].startswith(VECTOR):
-        form = ">f" if "FloatType" in option[1] else ">d"
-        return b"".join(struct.pack(form, x) for x in v)
+        element, size = vector_parts(option)
+        check(len(v), size, "a vector of its dimension")
+        parts = [encode(option_of(element), x) for x in v]
+        return b"".join(p if element in WIDTHS else uvint(len(p)) + p for p in parts)
     if kind == 0x31:
         return b"".join(bytes_value(encode(o, x)) for o, x in zip(option[1], v))
     if kind == 0x30:
@@ -606,10 +631,16 @@ def decode(option, b):
         check(at, len(b), "a duration's bytes, all read")
         return tuple(out)
     if kind == 0x00 and option[1].startswith(VECTOR):
-        form, width = (">f", 4) if "FloatType" in option[1] else (">d", 8)
-        size = int(option[1].rstrip(")").split(",")[-1])
-        check(len(b), size * width, "a vector's bytes: its elements' alone")
-        return [struct.unpack(form, b[i:i + width])[0] for i in range(0, len(b), width)]
+        element, size = vector_parts(option)
+        out, at = [], 0
+        for _ in range(size):
+            width = WIDTHS.get(element)
+            if width is None:
+                width, at = read_uvint(b, at)
+            out.append(decode(option_of(element), b[at:at + width]))
+            at += width
+        check(at, len(b), "a vector's bytes, all read")
+        return out
     if kind in (0x30, 0x31):
         # A tuple's elements, or a user type's fields: those there are.
         r = Reader(b)
@@ -1339,6 +1370,39 @@ def durations_and_vectors(port, rng):
         for (k, similarity), (want, _) in zip(got, ranked):
             check(abs(similarity - want) < 1e-5, True, ("a similarity", k, similarity, want))
     c.query("DROP TABLE dv")
+    # Vectors of other scalars: fixed elements alone, others after their
+    # lengths as unsigned vints.
+    kinds = ["int", "bigint", "text", "boolean", "uuid", "timestamp", "date", "smallint", "varint", "decimal",
+             "inet", "blob", "duration", "ascii", "tinyint", "time", "timeuuid", "double"]
+    c.query("CREATE TABLE vo (k int PRIMARY KEY, %s)" % ", ".join("c%d vector<%s, %d>" % (i, t, 1 + i % 3)
+                                                                 for i, t in enumerate(kinds)))
+    pid, markers, _ = c.prepare("INSERT INTO vo (k, %s) VALUES (?, %s)" %
+                                (", ".join("c%d" % i for i in range(len(kinds))), ", ".join("?" for _ in kinds)))
+    check([m[3] for m in markers["columns"][1:]], [option_of("vector<%s, %d>" % (t, 1 + i % 3))
+                                                   for i, t in enumerate(kinds)], "the vectors' markers")
+    check(markers["columns"][3][3], (0x00, VECTOR + "(org.apache.cassandra.db.marshal.UTF8Type, 3)"),
+          "a vector of text's custom type")
+    sel, smarkers, _ = c.prepare("SELECT %s FROM vo WHERE k = ?" % ", ".join("c%d" % i for i in range(len(kinds))))
+    for k in range(30):
+        row = []
+        for i, t in enumerate(kinds):
+            values = []
+            for _ in range(1 + i % 3):
+                values.append(random_duration_fields(rng) if t == "duration" else random_value(rng, t))
+            row.append(values)
+        c.execute(pid, [k] + row, markers)
+        got = decoded(c.execute(sel, [k], smarkers))[0]
+        for t, value, want in zip(kinds, got, row):
+            CHECKS[0] += 1
+            assert all(same(t, x, y) for x, y in zip(value, want)) and len(value) == len(want), (k, t, value, want)
+    try:
+        c.request(EXECUTE, short(len(pid)) + pid + short(1) + b"\x01" + short(1 + len(kinds)) +
+                  bytes_value(b"\0\0\0\1") + bytes_value(b"\0\0\0\1\0") +
+                  b"".join(bytes_value(None) for _ in kinds[1:]), raise_error=True)
+        raise AssertionError("a vector of ints with a byte too many")
+    except Error as e:
+        check(e.code, 0x2200, "a vector of ints with a byte too many")
+    c.query("DROP TABLE vo")
     c.close()
 
 
@@ -1976,6 +2040,13 @@ def driver(port, auth=None):
         check((moved.column_names, tuple(moved.one())),
               (["at + 1mo", "at - 1d"], (datetime.datetime(2026, 2, 28), datetime.datetime(2026, 1, 30))),
               "a timestamp moved by durations")
+        from cassandra.util import Date
+        session.execute("CREATE TABLE IF NOT EXISTS mixed (id int PRIMARY KEY, t vector<text, 2>, i vector<int, 3>, "
+                        "d vector<date, 1>)")
+        session.execute(session.prepare("INSERT INTO mixed (id, t, i, d) VALUES (?, ?, ?, ?)"),
+                        (1, ["a", "bé"], [1, -2, 3], [Date(20000)]))
+        check(tuple(session.execute("SELECT t, i, d FROM mixed WHERE id = 1").one()),
+              (["a", "bé"], [1, -2, 3], [Date(20000)]), "vectors of other scalars through the driver")
         cluster.refresh_schema_metadata()
         table = cluster.metadata.keyspaces["drv"].tables["emb"]
         check((table.columns["took"].cql_type, table.columns["v"].cql_type), ("duration", "vector<float, 3>"),

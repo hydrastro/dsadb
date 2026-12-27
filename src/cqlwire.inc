@@ -355,7 +355,36 @@ static int cql_vector_type(const char *type, size_t n, char *element, long *dims
     memcpy(element, type + 7, k);
     element[k] = '\0';
     *dims = strtol(comma + 1, NULL, 10);
-    return (!strcmp(element, "float") || !strcmp(element, "double")) && *dims > 0;
+    return *dims > 0;
+}
+
+/* The byte count of a vector's element of the type when it is fixed (no
+ * length before it), as Cassandra 5 and its drivers have it; 0 for the
+ * types whose elements carry their lengths. */
+static int cql_vector_width(const char *element)
+{
+    if (!strcmp(element, "boolean")) return 1;
+    if (!strcmp(element, "int") || !strcmp(element, "float")) return 4;
+    if (!strcmp(element, "bigint") || !strcmp(element, "double") || !strcmp(element, "timestamp")) return 8;
+    if (!strcmp(element, "uuid") || !strcmp(element, "timeuuid")) return 16;
+    return 0;
+}
+
+/* Cassandra's class of a scalar type, as a custom type names it. */
+static const char *cql_marshal_class(const char *element)
+{
+    static const char *const classes[][2] = {
+        {"ascii", "AsciiType"}, {"bigint", "LongType"}, {"blob", "BytesType"}, {"boolean", "BooleanType"},
+        {"date", "SimpleDateType"}, {"decimal", "DecimalType"}, {"double", "DoubleType"},
+        {"duration", "DurationType"}, {"float", "FloatType"}, {"inet", "InetAddressType"}, {"int", "Int32Type"},
+        {"smallint", "ShortType"}, {"text", "UTF8Type"}, {"time", "TimeType"}, {"timestamp", "TimestampType"},
+        {"timeuuid", "TimeUUIDType"}, {"tinyint", "ByteType"}, {"uuid", "UUIDType"}, {"varchar", "UTF8Type"},
+        {"varint", "IntegerType"}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+        if (!strcmp(classes[i][0], element)) return classes[i][1];
+    return "UTF8Type";
 }
 
 /* A type without frozen<>, into bare, and its kind: 'l' list, 's' set,
@@ -412,7 +441,7 @@ static void cql_type_option_n(buffer_t *b, const char *type, size_t n, int depth
         /* A custom type: Cassandra 5's class of vectors. */
         char name[160];
         sprintf(name, "org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.%s, %ld)",
-                !strcmp(element, "float") ? "FloatType" : "DoubleType", dims);
+                cql_marshal_class(element), dims);
         cql_short(b, 0x0000);
         cql_string(b, name);
         return;
@@ -616,19 +645,53 @@ enum {
     CQLT_UUID, CQLT_TIMESTAMP, CQLT_DATE, CQLT_TIME, CQLT_DECIMAL, CQLT_VARINT, CQLT_INET, CQLT_DURATION
 };
 
+/* A vector's element's byte count by its code (cql_code), as
+ * cql_vector_width gives it. */
+static int cql_code_width(int code)
+{
+    switch (code) {
+    case CQLT_BOOLEAN: return 1;
+    case CQLT_INT: case CQLT_FLOAT: return 4;
+    case CQLT_BIGINT: case CQLT_DOUBLE: case CQLT_TIMESTAMP: return 8;
+    case CQLT_UUID: return 16;
+    default: return 0;
+    }
+}
+
+
 /* Cassandra's signed vint of a 64-bit two's complement value, given as
  * big-endian bytes: zigzag, then the bytes it needs, the first's top bits
  * counting the ones that follow. */
+static void cql_unsigned_vint(buffer_t *b, const unsigned char z[8]);
+
 static void cql_vint(buffer_t *b, const unsigned char v[8])
 {
-    unsigned char z[8], out[9];
-    int i, zeros, size, negative;
+    unsigned char z[8];
+    int i, negative;
     negative = (v[0] & 0x80) != 0;
     for (i = 0; i < 8; i++) {
         unsigned char shifted;
         shifted = (unsigned char)(((v[i] << 1) | (i < 7 ? v[i + 1] >> 7 : 0)) & 0xFF);
         z[i] = (unsigned char)(negative ? ~shifted & 0xFF : shifted);
     }
+    cql_unsigned_vint(b, z);
+}
+
+/* An unsigned vint of a length: a vector's element's that carries one. */
+static void cql_length_vint(buffer_t *b, unsigned long n)
+{
+    unsigned char z[8];
+    int i;
+    for (i = 0; i < 8; i++) z[i] = (unsigned char)(i < 4 ? 0 : (n >> (8 * (7 - i))) & 0xFFUL);
+    cql_unsigned_vint(b, z);
+}
+
+/* The unsigned vint of z, 8 big-endian bytes: the bytes it needs, the
+ * first's top bits counting the ones that follow. */
+static void cql_unsigned_vint(buffer_t *b, const unsigned char z[8])
+{
+    unsigned char out[9];
+    int zeros, size;
     /* Leading zeros of z | 1. */
     for (zeros = 0; zeros < 63; zeros++)
         if (z[zeros / 8] & (0x80 >> (zeros % 8))) break;
@@ -641,6 +704,26 @@ static void cql_vint(buffer_t *b, const unsigned char v[8])
         out[0] = (unsigned char)(out[0] | (~(0xFF >> (size - 1)) & 0xFF));
     }
     put_bytes(b, out, (size_t)size);
+}
+
+/* An unsigned vint at data[*at] of a length below 2^31; 0 when it is cut
+ * short or more. */
+static int cql_read_length_vint(const unsigned char *data, long n, long *at, long *length)
+{
+    int extra, i;
+    unsigned long v;
+    if (*at >= n) return 0;
+    for (extra = 0; extra < 8 && (data[*at] & (0x80 >> extra)); extra++) {}
+    if (extra > 4 || *at + 1 + extra > n) return 0;
+    v = (unsigned long)(data[*at] & (0xFF >> extra));
+    for (i = 0; i < extra; i++) {
+        if (v > 0x7FFFFFUL) return 0;
+        v = (v << 8) | data[*at + 1 + i];
+    }
+    if (v > 0x7FFFFFFFUL) return 0;
+    *at += 1 + extra;
+    *length = (long)v;
+    return 1;
 }
 
 /* A signed vint at data[*at], into v as 8 big-endian bytes; 0 when it is
@@ -701,7 +784,7 @@ static void cql_codec(const char *type, cql_codec_t *out)
     out->full = NULL;
     if (cql_vector_type(type, strlen(type), element, &dims)) {
         out->kind = 'v';
-        out->code = !strcmp(element, "float") ? CQLT_FLOAT : CQLT_DOUBLE;
+        out->code = cql_code(element);
         out->value = (int)dims;
         return;
     }
@@ -1132,7 +1215,44 @@ static void cql_value(buffer_t *b, const cql_codec_t *codec, int sql_type, int v
     }
     at = b->used;
     cql_int(b, 0);
-    if (codec->kind == 'v') {
+    if (codec->kind == 'v' && codec->code != CQLT_FLOAT && codec->code != CQLT_DOUBLE) {
+        /* A vector of another scalar: each element's bytes, after its
+         * length as an unsigned vint when its type's size is not fixed. */
+        size_t offset;
+        int element_valid, element_type, width;
+        long element_integer, count;
+        db_text_t element;
+        char buffer[DB_ELEMENT_BUFFER];
+        if (sql_type < DB_ARRAY) {
+            b->used = at;
+            cql_int(b, -1);
+            return;
+        }
+        element_type = sql_type - DB_ARRAY;
+        width = cql_code_width(codec->code);
+        offset = 0;
+        count = 0;
+        while (db_collection_next(view, (db_type_t)element_type, &offset, &element_valid, &element_integer,
+                                  &element, buffer)) {
+            buffer_t one;
+            if (!element_valid) break;
+            memset(&one, 0, sizeof(one));
+            cql_scalar(&one, codec->code, element_type, element_integer, &element);
+            if (one.failed || one.used < 4 || (width && one.used - 4 != (size_t)width)) {
+                pgtext_free(&one);
+                break;
+            }
+            if (!width) cql_length_vint(b, (unsigned long)(one.used - 4));
+            put_bytes(b, one.data + 4, one.used - 4);
+            pgtext_free(&one);
+            count++;
+        }
+        if (count != codec->value) {
+            b->used = at;
+            cql_int(b, -1);
+            return;
+        }
+    } else if (codec->kind == 'v') {
         /* A vector: its elements' bytes alone, of their fixed size. */
         size_t offset;
         int element_valid;
@@ -1562,6 +1682,75 @@ static db_status_t cql_bind(db_stmt_t *stmt, size_t i, const char *type, const u
     {
         char element[16];
         long dims;
+        if (cql_vector_type(type, strlen(type), element, &dims) && strcmp(element, "float") &&
+            strcmp(element, "double")) {
+            /* dims elements, each of its type's size or after its length
+             * as an unsigned vint: an array of the element type. */
+            db_vector_t v;
+            unsigned char *valid;
+            long *integers, k, at, width;
+            db_text_t *texts;
+            buffer_t *parts;
+            db_type_t element_type;
+            width = cql_vector_width(element);
+            element_type = cql_element_type(element);
+            valid = (unsigned char *)calloc((size_t)dims + 1, 1);
+            integers = (long *)calloc((size_t)dims + 1, sizeof(long));
+            texts = (db_text_t *)calloc((size_t)dims + 1, sizeof(db_text_t));
+            parts = (buffer_t *)calloc((size_t)dims + 1, sizeof(buffer_t));
+            status = valid && integers && texts && parts ? DB_OK : DB_NOMEM;
+            at = 0;
+            for (k = 0; status == DB_OK && k < dims; k++) {
+                long len;
+                const unsigned char *e;
+                len = width;
+                if (!width && !cql_read_length_vint(data, n, &at, &len)) {
+                    status = DB_ERROR;
+                    break;
+                }
+                if (at + len > n) {
+                    status = DB_ERROR;
+                    break;
+                }
+                e = data + at;
+                at += len;
+                valid[k] = 1;
+                if (element_type == DB_BINARY) {
+                    texts[k].data = (const char *)e;
+                    texts[k].size = (size_t)len;
+                    continue;
+                }
+                if (!cql_text_of(&parts[k], element, e, len, 0)) {
+                    status = DB_ERROR;
+                    break;
+                }
+                put_byte(&parts[k], 0);
+                if (parts[k].failed) {
+                    status = DB_NOMEM;
+                    break;
+                }
+                parts[k].used--;
+                if (element_type == DB_INTEGER) integers[k] = strtol((const char *)parts[k].data, NULL, 10);
+                else if (element_type == DB_BOOLEAN) integers[k] = parts[k].data[0] == 't';
+                texts[k].data = (const char *)parts[k].data;
+                texts[k].size = parts[k].used;
+            }
+            if (status == DB_OK && at != n) status = DB_ERROR;
+            if (status == DB_OK) {
+                v.type = element_type;
+                v.valid = valid;
+                v.integers = integers;
+                v.texts = texts;
+                v.reals = NULL;
+                status = db_bind_collection(stmt, i, (db_type_t)(DB_ARRAY + element_type), &v, (size_t)dims);
+            }
+            for (k = 0; parts && k < dims; k++) pgtext_free(&parts[k]);
+            free(valid);
+            free(integers);
+            free(texts);
+            free(parts);
+            return status;
+        }
         if (cql_vector_type(type, strlen(type), element, &dims)) {
             /* dims floats (or doubles), big-endian, no lengths: a list of
              * doubles. */

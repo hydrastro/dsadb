@@ -55,7 +55,8 @@ These match Cassandra:
 - **Collections.** Lists keep their order and duplicates. Sets are kept
   sorted and without duplicates. Maps are kept sorted by key, in the
   order of the key's type (`map<int, text>` sorts numerically). An empty
-  collection is null.
+  collection is null, and a null inside a collection's literal is
+  refused, as in Cassandra.
 - **Collection changes.** Collections support `+` and `-`, `l = [x] + l`,
   `l[i] = v` and `m[k] = v` (null takes the key out), and
   `DELETE l[i], m[k] FROM ...`. Setting `l[i]` on a missing or null
@@ -440,7 +441,12 @@ SELECT id, similarity_dot_product(emb, [1, 0, 0]) FROM docs ORDER BY emb ANN OF 
 
 `vector<float, n>` and `vector<double, n>` hold exactly n numbers. A
 float vector keeps each as a float, rounded as Cassandra's would be, in
-literals, markers, `INSERT JSON` and `fromJson` alike. Another count
+literals, markers, `INSERT JSON` and `fromJson` alike. A vector of
+another scalar (`vector<int, 3>`, `vector<text, 2>`, `vector<duration,
+2>`) holds n values of it, none null, as Cassandra 5's vectors do; the
+similarity functions and vector indexes take vectors of floats (and of
+doubles, here). Vectors of collections, tuples, user types and vectors
+are not supported. Another count
 fails with Cassandra's message ("Invalid vector literal for emb of type
 vector<float, 3>; expected 3 elements, but given 2"). The similarity
 functions give Cassandra 5's floats: cosine as `(1 + cos) / 2`,
@@ -454,8 +460,10 @@ and a `LIMIT` of at most 1,000, and takes no `PER PARTITION LIMIT`,
 `system_schema.indexes`, with the options Cassandra 5 keeps
 (`class_name`, `target` and a similarity other than cosine), and
 `DESCRIBE` writes it back. Over the protocol a vector is Cassandra 5's
-`VectorType`, its elements' bytes one after another, the driver's list
-of floats.
+`VectorType`: its elements' bytes one after another, each of a type
+whose size is not fixed (text, blob, varint, decimal, inet, date, time,
+smallint, tinyint, duration) after its length as an unsigned vint; the
+driver's list.
 
 ### Indexes
 
@@ -524,6 +532,7 @@ after the CQL type:
 | `list<frozen<t>>`, `map<k, frozen<t>>` of tuples and user types | domains over `TEXT ARRAY` and `TEXT` |
 | `duration` | a domain over `TEXT` holding Cassandra's text of it (`cql_duration`) |
 | `vector<float, n>`, `vector<double, n>` | domains over `VECTOR(n)` of n elements |
+| `vector<t, n>` of another scalar | domains over `t ARRAY` of n elements |
 
 A table made in SQL is read by CQL too. Its partition key is its first
 key column unless it has a key layout, and its columns' types are
@@ -687,8 +696,9 @@ metadata, token map and schema agreement come from the system tables.
   paging states of other values;
 - `BATCH`es that fail and change nothing, and `UNPREPARED`;
 - durations as three zigzag vints and vectors as Cassandra 5's
-  `VectorType`, their markers and columns, random values read back,
-  values that are none refused, and `ANN OF ?` against a model;
+  `VectorType`, of every scalar, their markers and columns, random values
+  read back, values that are none refused, and `ANN OF ?` against a
+  model;
 - the error codes, `Schema_change` and `Set_keyspace`;
 - the system tables against the tables made, and `DESCRIBE`, whose
   statements make the tables again;
@@ -778,6 +788,7 @@ set among it), writes, reads, durations, vectors and `ANN OF`,
 - vectors against a model: floats rounded as floats, doubles kept, by
   literals, markers and JSON; the three similarities; `ANN OF` by an
   index of each similarity, its rows the nearest; the index's options
-  and `DESCRIBE`; the refusals;
+  and `DESCRIBE`; vectors of ints, text, uuids, durations and booleans;
+  the refusals;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them, a view and an index of elements.

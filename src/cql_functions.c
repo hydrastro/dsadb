@@ -220,13 +220,18 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
     case CQLF_CELL:
         *out = (int)args[2].u.basic.integer;
         return DB_OK;
+    case CQLF_DURATION:
+        /* Text, or an array of durations' texts. */
+        *out = db_is_collection((db_type_t)args[0].u.basic.integer) ? (int)args[0].u.basic.integer : DB_TEXT;
+        return DB_OK;
     case CQLF_DURATION_ADD:
         /* The datetime's type. */
         *out = (int)args[0].u.basic.integer;
         if (*out == DB_NULL) *out = DB_TIMESTAMP_TZ;
         return DB_OK;
     case CQLF_VECTOR:
-        *out = DB_ARRAY + DB_DOUBLE;
+        /* A VECTOR's doubles; another vector's own array. */
+        *out = (int)args[2].u.basic.integer == DB_BOOLEAN ? DB_ARRAY + DB_DOUBLE : (int)args[0].u.basic.integer;
         return DB_OK;
     case CQLF_WRITETIME: case CQLF_WRITE_TIME:
         *out = DB_BIGINT;
@@ -1759,6 +1764,33 @@ static db_status_t duration_op(db_stmt_t *s, const db_instruction_t *ins, int co
     char text[96], why[160];
     duration_t d;
     if (args[0].type == DB_NULL || args[code == CQLF_DURATION ? 0 : 1].type == DB_NULL) return DB_OK;
+    if (code == CQLF_DURATION && db_is_collection(args[0].type) && db_base_type(args[0].type) == DB_TEXT) {
+        /* A list's or vector's durations, each in its one text. */
+        db_value_t *items;
+        size_t count, i;
+        char (*texts)[96];
+        db_status_t status;
+        status = db_collection_unpack(s->db, &args[0], &items, &count);
+        if (status != DB_OK) return status;
+        texts = (char (*)[96])db_alloc(s->db, (count + 1) * sizeof(*texts));
+        if (!texts) {
+            db_free(s->db, items);
+            return db_alloc_error(s->db);
+        }
+        for (i = 0; i < count && status == DB_OK; i++) {
+            if (items[i].type == DB_NULL) continue;
+            if (!db_cql_duration_canonical(items[i].u.basic.text.data, items[i].u.basic.text.size, texts[i], why))
+                status = db_fail_state(s->db, "22007", DB_TYPE, ins->offset, why);
+            else {
+                items[i].u.basic.text.data = texts[i];
+                items[i].u.basic.text.size = strlen(texts[i]);
+            }
+        }
+        if (status == DB_OK) status = db_collection_build(s, ins->offset, args[0].type, items, count, out);
+        db_free(s->db, texts);
+        db_free(s->db, items);
+        return status;
+    }
     if (code == CQLF_DURATION) {
         if (db_base_type(args[0].type) != DB_TEXT) return db_fail(s->db, DB_TYPE, ins->offset, "a duration is text");
         if (!db_cql_duration_canonical(args[0].u.basic.text.data, args[0].u.basic.text.size, text, why))
@@ -1832,7 +1864,7 @@ static db_status_t vector_op(db_stmt_t *s, const db_instruction_t *ins, const db
     dimension = args[1].type == DB_INTEGER ? args[1].u.basic.integer : -1;
     items = NULL;
     count = 0;
-    if (db_base_type(args[0].type) == DB_TEXT) {
+    if (!db_is_collection(args[0].type) && db_base_type(args[0].type) == DB_TEXT) {
         /* [1, 2.5, 3] or {1, 2.5, 3}. */
         const char *t;
         size_t n, at, room;
@@ -1881,6 +1913,18 @@ static db_status_t vector_op(db_stmt_t *s, const db_instruction_t *ins, const db
                 (unsigned long)count);
         db_free(s->db, items);
         return db_fail_state(s->db, "22000", DB_TYPE, ins->offset, message);
+    }
+    if (args[2].type != DB_BOOLEAN) {
+        /* A vector of another scalar: its array, of no nulls. */
+        for (i = 0; i < count; i++)
+            if (items[i].type == DB_NULL) {
+                db_free(s->db, items);
+                return db_fail_state(s->db, "22004", DB_TYPE, ins->offset, "a vector's element cannot be null");
+            }
+        status = !db_is_collection(args[0].type) ? db_fail(s->db, DB_TYPE, ins->offset, "a vector") :
+                 db_collection_build(s, ins->offset, args[0].type, items, count, out);
+        db_free(s->db, items);
+        return status;
     }
     rounded = (db_value_t *)db_alloc(s->db, (count + 1) * sizeof(*rounded));
     if (!rounded) {
