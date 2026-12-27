@@ -33,7 +33,9 @@ Checks:
     (INTEGER, SMALLINT and BIGINT keys by value; DECIMAL and DOUBLE keys
     read by the join), with filters, aggregate
     members, subselects, dangling and NULL keys, and the dimensions it
-    leaves to the joins (keys of text, or repeated).
+    leaves to the joins (keys of text, or repeated); degenerate
+    dimensions, whose levels are expressions over the facts' columns,
+    grouped by those values beside the keys.
 
 Usage: mdx.py DSADB_MODULE.so DSADB_CLI [SEED] [QUERIES]
 """
@@ -1273,6 +1275,34 @@ def key_grouping(dsadb):
         ("SELECT [Measures].[revenue] ON 0, [product].[cat].Members ON 1 FROM k", False),
     ]
     for text, keyed in cases:
+        q("SET mdx_key_grouping = 0")
+        want = q(text)
+        q("SET mdx_key_grouping = 1")
+        same_rows(q(text), want, text)
+        plan = "\n".join(r[0] for r in q("EXPLAIN " + text))
+        check(("cells by keys" in plan) == keyed, (text, plan))
+    # Degenerate dimensions, their levels expressions over the facts' own
+    # columns: grouped by those values, beside the keys.
+    q("CREATE CUBE kd ON sales (DIMENSION place FROM shops KEY shop REFERENCES id LEVELS (region, city), "
+      "DIMENSION goods LEVELS (product), "
+      "DIMENSION size LEVELS (CASE WHEN qty >= 5 THEN 'big' ELSE 'small' END AS band, qty), "
+      "MEASURE revenue AS SUM(amount), MEASURE orders AS COUNT(*), MEASURE top AS MAX(amount), "
+      "MEASURE mean AS AVG(amount))")
+    for text, keyed in [
+            ("SELECT [Measures].[revenue] ON 0, [goods].[product].Members * [place].[region].Members ON 1 FROM kd",
+             True),
+            ("SELECT [Measures].[revenue] ON 0, [goods].[product].Members ON 1 FROM kd", False),
+            ("SELECT {[Measures].[orders], [Measures].[top]} ON 0, [size].[band].Members * [place].[region].Members "
+             "ON 1 FROM kd", True),
+            ("SELECT [Measures].[revenue] ON 0, [size].[qty].Members ON 1 FROM kd WHERE ([goods].[a], [place].[r1])",
+             True),
+            ("WITH MEMBER [size].[mixed] AS Aggregate({[size].[big].[7], [size].[small]}) SELECT [Measures].[revenue] "
+             "ON 0, {[size].[mixed], [size].[big]} * [place].[region].Members ON 1 FROM kd", True),
+            ("SELECT [Measures].[revenue] ON 0, [place].[region].Members ON 1 FROM (SELECT {[size].[big]} ON 0 "
+             "FROM kd)", True),
+            ("SELECT NON EMPTY [goods].[product].Members * [size].[band].Members * [place].[city].Members ON 0 FROM kd",
+             True),
+            ("SELECT [Measures].[mean] ON 0, [size].[band].Members ON 1 FROM kd", False)]:
         q("SET mdx_key_grouping = 0")
         want = q(text)
         q("SET mdx_key_grouping = 1")

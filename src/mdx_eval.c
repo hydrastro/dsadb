@@ -2612,6 +2612,8 @@ typedef struct keyed {
     keymap_t *maps[MDX_MAX_HIERARCHIES];
     mx_dim_t *dims[MDX_MAX_HIERARCHIES];
     size_t dim_count;
+    mx_dim_t *valued[MDX_MAX_HIERARCHIES]; /* Degenerate dimensions: by their levels' values. */
+    size_t valued_count, columns;  /* columns: the keys' and the values', before the measures. */
     mx_member_t **members;         /* A row's leaf members, by hierarchy. */
     mx_member_t **probe;
     int fallback;                  /* A fact key not an integer's: the join reads them. */
@@ -2657,6 +2659,24 @@ static int inside_space(const mx_space_t *sp, mx_member_t *leaf)
     return 0;
 }
 
+/* The level expressions of the degenerate dimensions read, each
+ * hierarchy's from its coarsest, after the keys (when comma). */
+static void put_valued_levels(db_sql_text_t *b, keyed_t *x, int comma)
+{
+    size_t i, j, l;
+    for (i = 0; i < x->valued_count; i++)
+        for (j = 0; j < x->valued[i]->hier_count; j++) {
+            mx_hier_t *hier;
+            hier = x->valued[i]->hiers[j];
+            for (l = 0; l < hier->level_count; l++) {
+                if (comma) db_sql_put(b, ", ");
+                comma = 1;
+                put_expr(b, hier->def->levels[l].key);
+                x->columns++;
+            }
+        }
+}
+
 static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, void *user)
 {
     keyed_t *x;
@@ -2687,6 +2707,20 @@ static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, vo
         for (j = 0; j < x->dims[i]->hier_count; j++)
             x->members[x->dims[i]->hiers[j]->index] = x->maps[i]->leaves[*at * x->maps[i]->hiers + j];
     }
+    {
+        /* A degenerate dimension's leaves, by their levels' values as the
+         * hierarchy was read (outside a subselect's space: none). */
+        size_t col;
+        col = x->dim_count;
+        for (i = 0; i < x->valued_count; i++)
+            for (j = 0; j < x->valued[i]->hier_count; j++) {
+                mx_hier_t *hier;
+                hier = x->valued[i]->hiers[j];
+                x->members[hier->index] = member_from_row(e, hier, b, row, &col, hier->level_count, &status);
+                if (status != DB_OK) return status;
+                if (!x->members[hier->index]) return DB_OK;
+            }
+    }
     for (h = 1; h < e->hier_count; h++) {
         mx_member_t *m;
         m = g->cells[0]->m[h];
@@ -2700,10 +2734,10 @@ static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, vo
     for (h = 1; h < e->hier_count; h++)
         if (g->grouped[h] && !x->members[h]) return DB_OK;
     memcpy(x->probe, g->cells[0]->m, e->hier_count * sizeof(*x->probe));
-    status = roll_up(e, g, x->members, b, row, x->dim_count, x->probe);
+    status = roll_up(e, g, x->members, b, row, x->columns, x->probe);
     for (i = 0; status == DB_OK && i < g->absorbed_count; i++) {
         memcpy(x->probe, g->absorbed[i]->cells[0]->m, e->hier_count * sizeof(*x->probe));
-        status = roll_up(e, g->absorbed[i], x->members, b, row, x->dim_count, x->probe);
+        status = roll_up(e, g->absorbed[i], x->members, b, row, x->columns, x->probe);
     }
     if (status == DB_OK && DB_INTERRUPTED(e->db)) status = DB_CANCELLED;
     return status;
@@ -2711,9 +2745,10 @@ static db_status_t keyed_row(mx_engine_t *e, const db_batch_t *b, size_t row, vo
 
 /* The group's cells from the facts grouped by the keys of the dimensions
  * it reads: when every hierarchy it reads is a dimension table's with an
- * integer key of its own (the rows' leaf members known by key), every
- * measure rolls up, and the key combinations are few. *done 0: read it as
- * before. */
+ * integer key of its own (the rows' leaf members known by key) or, beside
+ * one, a degenerate dimension's (by its levels' values, the facts' own),
+ * every measure rolls up, and the key combinations are few. *done 0: read
+ * it as before. */
 static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
 {
     mx_member_t *fixed[MDX_MAX_HIERARCHIES];
@@ -2739,19 +2774,34 @@ static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
             need[h] = g->depths[h];
             dims[e->hiers[h].dim->index] = 1;
         } else member_needs(g->cells[0]->m[h], need, dims, &other, 0);
-        /* Every hierarchy read is a dimension table's. */
-        if (need[h] && !e->hiers[h].dim->def->table) return DB_OK;
     }
-    for (sp = e->spaces; sp; sp = sp->next) {
-        if (!e->hiers[sp->hier].dim->def->table) return DB_OK;
-        dims[e->hiers[sp->hier].dim->index] = 1;
-    }
+    /* A degenerate dimension's levels read (member_needs marks the
+     * dimension tables only, which aggregates join). */
+    for (h = 1; h < e->hier_count; h++)
+        if (need[h]) dims[e->hiers[h].dim->index] = 1;
+    for (sp = e->spaces; sp; sp = sp->next) dims[e->hiers[sp->hier].dim->index] = 1;
     if (other) return DB_OK;
     memset(&x, 0, sizeof(x));
     x.g = g;
     groups = 1;
     for (d = 1; d < e->dim_count; d++) {
         if (!dims[d]) continue;
+        if (!e->dims[d].def->table) {
+            /* Degenerate: its hierarchies' leaves, as many groups. */
+            size_t j;
+            for (j = 0; j < e->dims[d].hier_count; j++) {
+                mx_hier_t *hier;
+                hier = e->dims[d].hiers[j];
+                if (!hier->loaded) {
+                    status = load_hierarchy(e, hier);
+                    if (status != DB_OK) return status;
+                }
+                groups *= hier->level_sizes[hier->level_count] ? hier->level_sizes[hier->level_count] : 1;
+                if (groups > KEYS_MAX_GROUPS) return DB_OK;
+            }
+            x.valued[x.valued_count++] = &e->dims[d];
+            continue;
+        }
         if (x.dim_count == MDX_MAX_KEYS) return DB_OK;
         x.maps[x.dim_count] = keymap_of(e, &e->dims[d], &status);
         if (status != DB_OK) return status;
@@ -2760,6 +2810,8 @@ static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
         if (groups > KEYS_MAX_GROUPS) return DB_OK;
         x.dims[x.dim_count++] = &e->dims[d];
     }
+    /* Degenerate dimensions alone: the facts' own GROUP BY, its
+     * conditions in WHERE, has no join to spare. */
     if (!x.dim_count) return DB_OK;
     x.members = (mx_member_t **)mdx_alloc(&e->pass, e->hier_count * sizeof(*x.members));
     x.probe = (mx_member_t **)mdx_alloc(&e->pass, e->hier_count * sizeof(*x.probe));
@@ -2773,6 +2825,8 @@ static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
         db_sql_put(&b, "\"mdx$f\".");
         db_sql_put(&b, x.dims[i]->def->fact_keys[0]);
     }
+    x.columns = x.dim_count;
+    put_valued_levels(&b, &x, x.dim_count > 0);
     for (i = 0; i < g->measure_list_count; i++) {
         db_sql_put(&b, ", ");
         put_expr(&b, e->cube->measures[g->measure_list[i]].expr);
@@ -2784,6 +2838,12 @@ static db_status_t read_group_keys(mx_engine_t *e, group_t *g, int *done)
         if (i) db_sql_put(&b, ", ");
         db_sql_put(&b, "\"mdx$f\".");
         db_sql_put(&b, x.dims[i]->def->fact_keys[0]);
+    }
+    {
+        size_t columns;
+        columns = x.columns;
+        put_valued_levels(&b, &x, x.dim_count > 0);
+        x.columns = columns;
     }
     for (h = 1; h < e->hier_count; h++) {
         fixed[h] = g->fixed[h];

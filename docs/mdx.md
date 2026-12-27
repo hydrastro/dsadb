@@ -452,14 +452,20 @@ cells (pass 1): SELECT "mdx$d1"."mdx$h1l1", (SUM(amount)) FROM "sales" AS "mdx$f
    group of keys maps to its members, passes the shape's conditions,
    subselects and aggregate members in memory, and rolls up to its
    cells. It needs every hierarchy the shape reads to be a dimension
-   table's with a single integer key no two of its rows share, measures
-   that roll up, and at most 65,536 key combinations; otherwise the
-   joins run. Keys meet by value, as the join's equality has them:
+   table's with a single integer key no two of its rows share, or,
+   beside one, a degenerate dimension's, whose levels (expressions over
+   the facts' own columns, `EXTRACT(YEAR FROM day)` among them) are
+   grouped by their values in the same query and map to members as keys
+   do; measures that roll up; and at most 65,536 key combinations;
+   otherwise the joins run (a degenerate dimension alone has no join to
+   spare, and its conditions go into the facts' `WHERE`). Keys meet by
+   value, as the join's equality has them:
    INTEGER, SMALLINT and BIGINT keys on either side, mixed widths and
    signs included; a dimension or fact key of another type (DECIMAL,
    DOUBLE PRECISION, text) sends the shape to the join before any cell
    is counted. On a million facts and a thousand shops, revenue and
-   orders by region took 9 ms this way and 110 ms through the join.
+   orders by region took 9 ms this way and 110 ms through the join, and
+   by region and a degenerate channel 64 ms rather than 163.
 5. The last pass's axes and cells become the rows.
 
 The SQL these passes run is the work: a query by year costs what the
