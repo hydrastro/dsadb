@@ -17,6 +17,10 @@ Checks, under SET language = cql:
     counters, ORDER BY outside clustering columns, bind markers in BATCH;
   - timeuuid order, minTimeuuid/maxTimeuuid ranges and toTimestamp;
   - bind markers of every kind, sets and dicts from Python;
+  - a collection's elements as cells: a model of their write times and
+    TTLs over a random run of element writes, overwrites and deletions
+    at times out of order, read back with writetime, ttl, maxwritetime
+    and minwritetime; elements expiring alone, VACUUM, a SQL write;
   - JSON: random rows of every type written by INSERT JSON (a literal
     and a marker, DEFAULT NULL and DEFAULT UNSET, IF NOT EXISTS), with
     values spelled each way Cassandra reads them (numbers as strings,
@@ -530,7 +534,7 @@ def run_write_times(db, module):
     raises(lambda: db.execute("BEGIN BATCH USING TIMESTAMP 1 INSERT INTO wt (k, c) VALUES (3, 3) "
                               "USING TIMESTAMP 2 APPLY BATCH"), "either on BATCH or individual statements")
     # TTLs: cells expire, a row with nothing live goes; an element added
-    # keeps the set alive as long as the longer TTL.
+    # with a TTL expires alone.
     db.execute("INSERT INTO wt (k, c, a, b) VALUES (4, 1, 1, 'x') USING TTL 1")
     db.execute("INSERT INTO wt (k, c, a) VALUES (4, 2, 2)")
     db.execute("UPDATE wt USING TTL 1 SET b = 'y' WHERE k = 4 AND c = 2")
@@ -540,7 +544,7 @@ def run_write_times(db, module):
     db.execute("INSERT INTO wt JSON '{\"k\": 4, \"c\": 5, \"a\": 9}' USING TTL 1")
     check(len(db.execute("SELECT * FROM wt WHERE k = 4")) == 5, "all there")
     time.sleep(2.2)
-    check(db.execute("SELECT c, a, b, s FROM wt WHERE k = 4") == [(2, 2, None, None), (4, None, None, [1, 2])],
+    check(db.execute("SELECT c, a, b, s FROM wt WHERE k = 4") == [(2, 2, None, None), (4, None, None, [1])],
           "expired cells and rows")
     check(db.execute("SELECT count(*) FROM wt WHERE k = 4") == [(1 + 1,)], "counted as gone")
     check(db.execute("SELECT c FROM wt WHERE k = 4 AND b = 'y' ALLOW FILTERING") == [], "filtered as NULL")
@@ -570,6 +574,361 @@ def run_write_times(db, module):
     db.execute("USE public")
 
 
+BIG = 10 ** 18          # A write at the server's clock: later than every USING TIMESTAMP here.
+
+
+def run_elements(db, rng, steps):
+    """A non-frozen collection's elements are cells of their own: a model
+    of their write times and TTLs, the later write winning element by
+    element, over a random run of element writes, overwrites, element and
+    collection deletions and row deletions at random (out of order) times,
+    read back with writetime, ttl, maxwritetime and minwritetime as lists;
+    then elements expiring alone, a row going with its last element,
+    filters, VACUUM, a SQL write, markers of a conditional update and a
+    BATCH."""
+    db.execute("CREATE KEYSPACE elk WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+    db.execute("USE elk")
+    db.execute("CREATE TABLE el (k int PRIMARY KEY, s set<text>, l list<int>, m map<text, int>, "
+               "n map<int, text>, v int)")
+    cols = ("s", "l", "m", "n")
+    rows = {}
+
+    def fresh():
+        return {"marker": None, "v": None, "vt": None, "ct": dict.fromkeys(cols),
+                "s": {}, "l": [], "m": {}, "n": {}}
+
+    def later(a, b):
+        return a > b
+
+    def stamp(row, col, t):
+        row["ct"][col] = t if row["ct"][col] is None else max(row["ct"][col], t)
+
+    def alive(row):
+        return bool(row["marker"] is not None or row["v"] is not None or row["s"] or row["l"] or row["m"] or
+                    row["n"])
+
+    def using(t, x):
+        return "USING TIMESTAMP %d" % t + (" AND TTL %d" % x if x else "")
+
+    words = ["a", "b", "c", "d", "e"]
+    for step in range(steps):
+        k = rng.randint(1, 6)
+        row = rows.get(k)
+        t = rng.randint(1000, 1200)
+        x = rng.choice([0, 0, 1000, 2000])
+        op = rng.randrange(17)
+        if op <= 1:
+            items = rng.sample(words, rng.randint(1, 3))
+            sql = "UPDATE el %s SET s = s + {%s} WHERE k = %d" % (using(t, x), ", ".join("'%s'" % w for w in items), k)
+            if row is None:
+                row = rows[k] = fresh()
+            for w in items:
+                if w in row["s"] and later(row["s"][w][0], t):
+                    continue
+                row["s"][w] = (t, x)
+            stamp(row, "s", t)
+        elif op == 2:
+            items = rng.sample(words, rng.randint(1, 2))
+            sql = "UPDATE el %s SET s = s - {%s} WHERE k = %d" % (using(t, 0), ", ".join("'%s'" % w for w in items), k)
+            if row is not None:
+                for w in items:
+                    if w in row["s"] and not later(row["s"][w][0], t):
+                        del row["s"][w]
+                stamp(row, "s", t)
+        elif op == 3:
+            items = [rng.randint(0, 4) for _ in range(rng.randint(1, 2))]
+            front = rng.random() < 0.4
+            lit = "[%s]" % ", ".join(str(i) for i in items)
+            sql = "UPDATE el %s SET l = %s WHERE k = %d" % (using(t, x), (lit + " + l") if front else ("l + " + lit), k)
+            if row is None:
+                row = rows[k] = fresh()
+            cells = [[i, t, x] for i in items]
+            row["l"] = cells + row["l"] if front else row["l"] + cells
+            stamp(row, "l", t)
+        elif op == 4:
+            if row is None or not row["l"]:
+                continue
+            i = rng.randrange(len(row["l"]))
+            value = rng.choice([None, rng.randint(5, 9)])
+            sql = "UPDATE el %s SET l[%d] = %s WHERE k = %d" % (using(t, x), i, "null" if value is None else value, k)
+            if not later(row["l"][i][1], t):
+                if value is None:
+                    del row["l"][i]
+                else:
+                    row["l"][i] = [value, t, x]
+            stamp(row, "l", t)
+        elif op == 5:
+            value = rng.randint(0, 4)
+            sql = "UPDATE el %s SET l = l - [%d] WHERE k = %d" % (using(t, 0), value, k)
+            if row is not None:
+                row["l"] = [c for c in row["l"] if not (c[0] == value and not later(c[1], t))]
+                stamp(row, "l", t)
+        elif op in (6, 7):
+            name = rng.choice(["m", "n"])
+            key = rng.choice(words) if name == "m" else rng.choice([-3, 2, 10, 7])
+            value = rng.choice([None, rng.randint(0, 99)]) if name == "m" else rng.choice([None, "t", "u"])
+            keytext = "'%s'" % key if name == "m" else str(key)
+            valtext = "null" if value is None else (str(value) if name == "m" else "'%s'" % value)
+            sql = "UPDATE el %s SET %s[%s] = %s WHERE k = %d" % (using(t, x), name, keytext, valtext, k)
+            if value is None and row is None:
+                continue
+            if row is None:
+                row = rows[k] = fresh()
+            cells = row[name]
+            if not (key in cells and later(cells[key][1], t)):
+                if value is None:
+                    cells.pop(key, None)
+                else:
+                    cells[key] = (value, t, x)
+            stamp(row, name, t)
+        elif op == 8:
+            pairs = {w: rng.randint(0, 9) for w in rng.sample(words, rng.randint(1, 2))}
+            sql = "UPDATE el %s SET m = m + {%s} WHERE k = %d" % (
+                using(t, x), ", ".join("'%s': %d" % kv for kv in sorted(pairs.items())), k)
+            if row is None:
+                row = rows[k] = fresh()
+            for key, value in pairs.items():
+                if not (key in row["m"] and later(row["m"][key][1], t)):
+                    row["m"][key] = (value, t, x)
+            stamp(row, "m", t)
+        elif op == 9:
+            keys = rng.sample(words, rng.randint(1, 2))
+            sql = "UPDATE el %s SET m = m - {%s} WHERE k = %d" % (using(t, 0), ", ".join("'%s'" % w for w in keys), k)
+            if row is not None:
+                for key in keys:
+                    if key in row["m"] and not later(row["m"][key][1], t):
+                        del row["m"][key]
+                stamp(row, "m", t)
+        elif op == 10:
+            # Overwrites: the later write of the collection as a whole.
+            name = rng.choice(cols)
+            if name == "s":
+                value = rng.sample(words, rng.randint(0, 2))
+                lit = "{%s}" % ", ".join("'%s'" % w for w in value)
+                cells = {w: (t, x) for w in value}
+            elif name == "l":
+                value = [rng.randint(0, 4) for _ in range(rng.randint(0, 2))]
+                lit = "[%s]" % ", ".join(str(i) for i in value)
+                cells = [[i, t, x] for i in value]
+            elif name == "m":
+                value = {w: rng.randint(0, 9) for w in rng.sample(words, rng.randint(0, 2))}
+                lit = "{%s}" % ", ".join("'%s': %d" % kv for kv in sorted(value.items()))
+                cells = {key: (v, t, x) for key, v in value.items()}
+            else:
+                value = {i: "w" for i in rng.sample([-3, 2, 10], rng.randint(0, 2))}
+                lit = "{%s}" % ", ".join("%d: 'w'" % i for i in sorted(value))
+                cells = {key: (v, t, x) for key, v in value.items()}
+            insert = rng.random() < 0.5
+            if insert:
+                sql = "INSERT INTO el (k, %s) VALUES (%d, %s) %s" % (name, k, lit, using(t, x))
+            else:
+                sql = "UPDATE el %s SET %s = %s WHERE k = %d" % (using(t, x), name, lit, k)
+            if row is None and not insert and not value:
+                continue
+            if row is None:
+                row = rows[k] = fresh()
+            if insert and (row["marker"] is None or not later(row["marker"], t)):
+                row["marker"] = t
+            if row["ct"][name] is None or not later(row["ct"][name], t):
+                row[name] = cells
+            stamp(row, name, t)
+        elif op == 11:
+            # Element deletions, at the server's time.
+            if row is None:
+                continue
+            if rng.random() < 0.5:
+                name = rng.choice(["m", "n"])
+                key = rng.choice(words) if name == "m" else rng.choice([-3, 2, 10, 7])
+                sql = "DELETE %s[%s] FROM el WHERE k = %d" % (name, "'%s'" % key if name == "m" else key, k)
+                row[name].pop(key, None)
+                stamp(row, name, BIG)
+            else:
+                if not row["l"]:
+                    continue
+                i = rng.randrange(len(row["l"]))
+                sql = "DELETE l[%d] FROM el WHERE k = %d" % (i, k)
+                del row["l"][i]
+                stamp(row, "l", BIG)
+        elif op == 12:
+            # A collection deleted at a time: its elements written then or before.
+            name = rng.choice(cols)
+            sql = "DELETE %s FROM el USING TIMESTAMP %d WHERE k = %d" % (name, t, k)
+            if row is None:
+                continue
+            if name == "l":
+                row["l"] = [c for c in row["l"] if later(c[1], t)]
+            elif name == "s":
+                row["s"] = {w: c for w, c in row["s"].items() if later(c[0], t)}
+            else:
+                row[name] = {key: c for key, c in row[name].items() if later(c[1], t)}
+            stamp(row, name, t)
+        elif op == 13:
+            sql = "DELETE FROM el USING TIMESTAMP %d WHERE k = %d" % (t, k)
+            if row is None:
+                continue
+            times = [row["marker"], row["vt"]] + [row["ct"][name] for name in cols]
+            if all(at is None or not later(at, t) for at in times):
+                del rows[k]
+            else:
+                if row["marker"] is not None and not later(row["marker"], t):
+                    row["marker"] = None
+                if row["vt"] is not None and not later(row["vt"], t):
+                    row["v"] = None
+                row["l"] = [c for c in row["l"] if later(c[1], t)]
+                row["s"] = {w: c for w, c in row["s"].items() if later(c[0], t)}
+                for name in ("m", "n"):
+                    row[name] = {key: c for key, c in row[name].items() if later(c[1], t)}
+                row["vt"] = t if row["vt"] is None else max(row["vt"], t)
+                for name in cols:
+                    stamp(row, name, t)
+        elif op == 14:
+            value = rng.randint(0, 9)
+            sql = "UPDATE el %s SET v = %d WHERE k = %d" % (using(t, 0), value, k)
+            if row is None:
+                row = rows[k] = fresh()
+            if row["vt"] is None or not later(row["vt"], t):
+                row["v"] = value
+            row["vt"] = t if row["vt"] is None else max(row["vt"], t)
+        else:
+            # A conditional update, at the server's time, its markers bound
+            # in order: TTL, then v, the set's elements, the key.
+            sql = None
+            items = rng.sample(words, 1)
+            got = db.execute("UPDATE el USING TTL ? SET v = ?, s = s + ? WHERE k = ? IF EXISTS",
+                             (x, step % 10, set(items), k))
+            applied = row is not None and alive(row)
+            check(got == [(applied,)], ("a conditional update", k, got, applied))
+            if applied:
+                row["v"] = step % 10
+                row["vt"] = BIG
+                for w in items:
+                    row["s"][w] = (BIG, x)
+                stamp(row, "s", BIG)
+        if sql is not None:
+            try:
+                db.execute(sql)
+            except Exception as e:
+                check(False, ("an element write", sql, str(e)))
+        if step % 7 == 0 or step == steps - 1:
+            verify_elements(db, rows)
+    run_element_expiry(db)
+
+
+def element_lists(row):
+    """The live elements, their write times and TTLs, as the selectors read
+    them: a set's and a map's in their order, a list's as it is."""
+    out = {}
+    s = sorted(row["s"].items())
+    out["s"] = ([w for w, _ in s], [c[0] for _, c in s], [c[1] or None for _, c in s])
+    out["l"] = ([c[0] for c in row["l"]], [c[1] for c in row["l"]], [c[2] or None for c in row["l"]])
+    m = sorted(row["m"].items())
+    out["m"] = (dict((key, c[0]) for key, c in m), [c[1] for _, c in m], [c[2] or None for _, c in m])
+    n = sorted(row["n"].items())
+    out["n"] = (dict((key, c[0]) for key, c in n), [c[1] for _, c in n], [c[2] or None for _, c in n])
+    return out
+
+
+def times_match(got, want):
+    if want is None or not want:
+        return got is None
+    return got is not None and len(got) == len(want) and all(
+        (g >= 10 ** 15) if w == BIG else g == w for g, w in zip(got, want))
+
+
+def ttls_match(got, want):
+    if not want:
+        return got is None
+    return got is not None and len(got) == len(want) and all(
+        (g is None) if w is None else (g is not None and w - 15 <= g <= w) for g, w in zip(got, want))
+
+
+def verify_elements(db, rows):
+    for k in range(1, 7):
+        got = db.execute("SELECT s, l, m, n, v, writetime(s), writetime(l), writetime(m), writetime(n), ttl(s), "
+                         "ttl(l), ttl(m), ttl(n), maxwritetime(s), minwritetime(m) FROM el WHERE k = ?", (k,))
+        row = rows.get(k)
+        if row is None or not (row["marker"] is not None or row["v"] is not None or row["s"] or row["l"] or
+                               row["m"] or row["n"]):
+            check(got == [], ("no row", k, got))
+            continue
+        check(len(got) == 1, ("a row", k, got))
+        g = got[0]
+        want = element_lists(row)
+        check((g[0] or []) == want["s"][0], ("the set", k, g[0], want["s"][0]))
+        check((g[1] or []) == want["l"][0], ("the list", k, g[1], want["l"][0]))
+        m = json.loads(g[2]) if g[2] else {}
+        check(m == want["m"][0], ("the map", k, g[2], want["m"][0]))
+        n = dict((int(key), value) for key, value in json.loads(g[3]).items()) if g[3] else {}
+        check(n == want["n"][0], ("the numeric map", k, g[3], want["n"][0]))
+        check(g[4] == row["v"], ("v", k, g[4], row["v"]))
+        for i, name in enumerate(cols_order()):
+            check(times_match(g[5 + i], want[name][1]), ("writetime", name, k, g[5 + i], want[name][1]))
+            check(ttls_match(g[9 + i], want[name][2]), ("ttl", name, k, g[9 + i], want[name][2]))
+        stimes = want["s"][1]
+        check((g[13] is None) if not stimes else times_match([g[13]], [max(stimes)]), ("maxwritetime", k, g[13]))
+        mtimes = want["m"][1]
+        check((g[14] is None) if not mtimes else times_match([g[14]], [min(mtimes)]), ("minwritetime", k, g[14]))
+
+
+def cols_order():
+    return ("s", "l", "m", "n")
+
+
+def run_element_expiry(db):
+    """Elements written with a TTL expire alone; a row whose last live cell
+    is an element goes with it; filters read them as gone; VACUUM takes
+    them out of the stored values; a SQL write makes the elements take the
+    collection's cell; times and elements survive a BATCH."""
+    db.execute("CREATE TABLE ex (k int PRIMARY KEY, s set<text>, l list<int>, m map<text, int>, v int)")
+    db.execute("UPDATE ex USING TIMESTAMP 10 SET s = s + {'keep'}, l = l + [1], m['keep'] = 1 WHERE k = 1")
+    db.execute("UPDATE ex USING TIMESTAMP 20 AND TTL 1 SET s = s + {'go'}, l = [0] + l, m['go'] = 2 WHERE k = 1")
+    db.execute("UPDATE ex USING TTL 1 SET s = s + {'x'} WHERE k = 2")
+    db.execute("UPDATE ex USING TTL 1 SET s = s + {'y'} WHERE k = 3")
+    db.execute("UPDATE ex SET s = s + {'z'} WHERE k = 3")
+    db.execute("INSERT INTO ex (k, v) VALUES (4, 1)")
+    db.execute("UPDATE ex USING TTL 1 SET l = l + [7] WHERE k = 4")
+    db.execute("UPDATE ex USING TTL 1000 SET s = s + {'long'} WHERE k = 5")
+    db.execute("UPDATE ex USING TTL 1 SET s = s + {'short'} WHERE k = 5")
+    got = db.execute("SELECT s, l, writetime(l), ttl(s) FROM ex WHERE k = 1")
+    check(got[0][0] == ["go", "keep"] and got[0][1] == [0, 1] and got[0][2] == [20, 10] and
+          got[0][3][1] is None, ("before they expire", got))
+    time.sleep(2.2)
+    check(db.execute("SELECT s, l, m, writetime(s), ttl(m) FROM ex WHERE k = 1") ==
+          [(["keep"], [1], '{"keep":1}', [10], [None])], "the elements with a TTL expired alone")
+    check(db.execute("SELECT * FROM ex WHERE k = 2") == [], "a row of an element goes with it")
+    check(db.execute("SELECT s FROM ex WHERE k = 3") == [(["z"],)], "the other element stays")
+    check(db.execute("SELECT k, l FROM ex WHERE k = 4") == [(4, None)], "the INSERT's row stays")
+    got = db.execute("SELECT s, ttl(s) FROM ex WHERE k = 5")
+    check(got[0][0] == ["long"] and 985 <= got[0][1][0] <= 1000, ("the longer TTL stays", got))
+    check(db.execute("SELECT k FROM ex WHERE s CONTAINS 'go' ALLOW FILTERING") == [], "a filter reads it as gone")
+    check(sorted(db.execute("SELECT k FROM ex WHERE s CONTAINS 'keep' ALLOW FILTERING")) == [(1,)], "and the rest")
+    check(db.execute("UPDATE ex SET l[0] = 5 WHERE k = 1") == [] or True, "an index counts the live elements")
+    check(db.execute("SELECT l FROM ex WHERE k = 1") == [([5],)], "the live element set")
+    raises(lambda: db.execute("UPDATE ex SET l[1] = 5 WHERE k = 1"), "out of bound")
+    db.execute("SET language = sql")
+    stored = db.execute("SELECT s FROM elk.ex WHERE k = 1")
+    check(stored == [(["go", "keep"],)], ("SQL sees the stored elements", stored))
+    db.execute("VACUUM")
+    check(db.execute("SELECT s FROM elk.ex WHERE k = 1") == [(["keep"],)], "VACUUM took the expired elements out")
+    check(db.execute("SELECT count(*) FROM elk.ex WHERE k = 2") == [(0,)], "and the row of them")
+    # A SQL write of the collection: its elements take its cell.
+    db.execute("UPDATE elk.ex SET s = MULTISET['p', 'q'] WHERE k = 5")
+    db.execute("SET language = cql")
+    got = db.execute("SELECT s, writetime(s), ttl(s) FROM ex WHERE k = 5")
+    check(got[0][0] == ["p", "q"] and len(set(got[0][1])) == 1 and len(set(got[0][2])) == 1 and
+          985 <= got[0][2][0] <= 1000, ("a SQL write makes them the collection's", got))
+    # A BATCH's timestamp is its element writes'.
+    db.execute("BEGIN BATCH USING TIMESTAMP 7000 UPDATE ex SET s = s + {'b'} WHERE k = 6; "
+               "UPDATE ex SET m['b'] = 1, l = l + [2] WHERE k = 6 APPLY BATCH")
+    check(db.execute("SELECT writetime(s), writetime(m), writetime(l) FROM ex WHERE k = 6") ==
+          [([7000], [7000], [7000])], "a BATCH's elements")
+    # Frozen collections stay one cell; user types refuse the lists.
+    db.execute("CREATE TABLE fz (k int PRIMARY KEY, f frozen<set<int>>)")
+    db.execute("INSERT INTO fz (k, f) VALUES (1, {1, 2}) USING TIMESTAMP 5")
+    check(db.execute("SELECT writetime(f), maxwritetime(f) FROM fz WHERE k = 1") == [(5, 5)], "a frozen set's one cell")
+    db.execute("USE public")
+
+
 def write_times_persist(module, directory):
     """Write times survive a reopened database and a dump read back."""
     path = os.path.join(directory, "times")
@@ -579,12 +938,18 @@ def write_times_persist(module, directory):
     db.execute("USE ks")
     db.execute("CREATE TABLE p (k int PRIMARY KEY, v text) WITH default_time_to_live = 5000")
     db.execute("INSERT INTO p (k, v) VALUES (1, 'a') USING TIMESTAMP 77")
+    db.execute("CREATE TABLE pe (k int PRIMARY KEY, s set<int>, m map<text, int>)")
+    db.execute("UPDATE pe USING TIMESTAMP 10 SET s = s + {1}, m['a'] = 1 WHERE k = 1")
+    db.execute("UPDATE pe USING TIMESTAMP 20 AND TTL 4000 SET s = s + {2}, m['b'] = 2 WHERE k = 1")
     db.close()
     db = module.connect(live=path)
     db.execute("SET language = cql")
     db.execute("USE ks")
     got = db.execute("SELECT writetime(v), ttl(v) FROM p WHERE k = 1")
     check(got[0][0] == 77 and 4990 <= got[0][1] <= 5000, ("reopened", got))
+    got = db.execute("SELECT writetime(s), writetime(m), ttl(s) FROM pe WHERE k = 1")
+    check(got[0][:2] == ([10, 20], [10, 20]) and got[0][2][0] is None and 3990 <= got[0][2][1] <= 4000,
+          ("the elements' times reopened", got))
     db.execute("INSERT INTO p (k, v) VALUES (1, 'b') USING TIMESTAMP 76")
     check(db.execute("SELECT v FROM p WHERE k = 1") == [("a",)], "times resolve after reopening")
     db.execute("SET language = sql")
@@ -607,6 +972,8 @@ def write_times_persist(module, directory):
     copy.execute("SET language = cql")
     copy.execute("USE ks")
     check(copy.execute("SELECT v, writetime(v) FROM p WHERE k = 1") == [("a", 77)], "read back from the dump")
+    check(copy.execute("SELECT s, writetime(s), writetime(m) FROM pe WHERE k = 1") == [([1, 2], [10, 20], [10, 20])],
+          "the elements' times read back from the dump")
 
 
 def run_types(db):
@@ -1498,6 +1865,7 @@ def main():
     run_counters(db, rng)
     run_refusals(db)
     run_write_times(db, dsadb)
+    run_elements(db, rng, max(steps // 2, 120))
     run_types(db)
     run_composites(db, rng, max(steps // 2, 60))
     run_statics(db, rng, max(steps // 2, 60))

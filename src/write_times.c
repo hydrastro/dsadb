@@ -12,8 +12,10 @@
  * CQL (cql.c) creates its tables with them, stamps every write, resolves
  * writes by their times (the later wins, as USING TIMESTAMP asks), and
  * reads a cell whose TTL has run out as NULL and a row with nothing live
- * as gone. SQL statements see the stored values; VACUUM removes the cells
- * and rows that have expired, and the times of deletions with them.
+ * as gone. A non-frozen collection's elements are cells of their own,
+ * kept in ".cql" after the row's. SQL statements see the stored values;
+ * VACUUM removes the cells, elements and rows that have expired, and the
+ * times of deletions with them.
  *
  * A table's default TTL is a row of the hidden table ".time_to_live",
  * keyed by the table's catalog key: journaled, logged and kept in
@@ -36,13 +38,14 @@ static db_table_t *hidden(db_t *db)
     return found ? *found : NULL;
 }
 
-/* A cell's id: a hash of the column's name, never 0 (the row marker's). */
+/* A cell's id: a hash of the column's name, never 0 (the row marker's) or
+ * 0xFFFFFFFF (the trailer before the elements' cells, cql_functions.c). */
 unsigned long db_cell_id(const char *name)
 {
     unsigned long h;
     h = 2166136261UL;
     while (*name) h = ((h ^ (unsigned char)*name++) * 16777619UL) & 0xFFFFFFFFUL;
-    return h ? h : 1;
+    return h && h != 0xFFFFFFFFUL ? h : 1;
 }
 
 int db_write_times_columns(const db_table_t *t, size_t *times, size_t *ttl)
@@ -229,8 +232,9 @@ static void put_id(db_sql_text_t *b, const char *name)
     db_sql_put(b, number);
 }
 
-/* VACUUM: the expired rows deleted, the expired cells made NULL and their
- * times forgotten, in every table that keeps write times. */
+/* VACUUM: the expired rows deleted, the expired cells made NULL (and the
+ * expired elements taken out of collections) and their times forgotten, in
+ * every table that keeps write times. */
 db_status_t db_write_times_purge(db_t *db)
 {
     size_t cursor, times, ttl, columns[DB_MAX_COLUMNS], n, i, count, done;
@@ -293,14 +297,14 @@ db_status_t db_write_times_purge(db_t *db)
             const char *column;
             column = ((const db_column_t *)ds_vec_at(&(*found)->columns, columns[i]))->name;
             db_sql_quoted(&b, column, '"');
-            db_sql_put(&b, " = CASE WHEN cql_live(\".ttl\", ");
+            db_sql_put(&b, " = cql_cell(\".ttl\", ");
             put_id(&b, column);
-            db_sql_put(&b, ") THEN ");
+            db_sql_put(&b, ", ");
             db_sql_quoted(&b, column, '"');
-            db_sql_put(&b, " END, ");
+            db_sql_put(&b, ", \".cql\"), ");
         }
-        db_sql_put(&b, "\".cql\" = cql_prune(\".cql\", \".ttl\"), \".ttl\" = cql_prune_ttl(\".ttl\") "
-                   "WHERE \".ttl\" IS NOT NULL AND cql_expired(\".ttl\")");
+        db_sql_put(&b, "\".cql\" = cql_prune(\".cql\", \".ttl\"), \".ttl\" = cql_prune_ttl(\".ttl\", \".cql\") "
+                   "WHERE \".ttl\" IS NOT NULL AND cql_expired(\".ttl\", \".cql\")");
         status = db_sql_run_text(db, &b, 1, NULL, NULL);
     }
     for (i = 0; i < n; i++) db_free(db, keys[i]);

@@ -29,7 +29,10 @@
  * (write_times.c), stamps each cell it writes with the write's time and
  * TTL, keeps a cell's later write (USING TIMESTAMP, the BATCH's, the
  * client's or the clock's), and reads a cell whose TTL has run out as
- * NULL and a row with nothing live as gone (cql_cell, cql_alive).
+ * NULL and a row with nothing live as gone (cql_cell, cql_alive). Each
+ * element of a non-frozen collection is a cell too: element writes
+ * compile to cql_element_value and cql_element_cells, which keep the
+ * elements' times and TTLs after the row's cells (tracked).
  *
  * Tuples and user types (CREATE TYPE) are kept as JSON text, a domain's
  * values; a user type is a domain of the keyspace named after it whose
@@ -1220,6 +1223,15 @@ static const char *times_of(const cql_t *c, const col_t *col)
     return c->static_read && !col->is_static ? "\"cql row times\"" : "\".cql\"";
 }
 
+/* A non-frozen collection of a table that keeps write times: each of its
+ * elements is a cell of its own, with its write time and TTL, kept in
+ * ".cql" after the row's cells (cql_functions.c's elements). */
+static int tracked(const cql_t *c, const col_t *col)
+{
+    return c->keeps && !col->counter && (col->kind == 'l' || col->kind == 's' || col->kind == 'm') &&
+           strncmp(col->type, "frozen<", 7) != 0;
+}
+
 static void put_col_as(cql_t *c, const col_t *col, const char *qualifier)
 {
     char id[32];
@@ -1235,6 +1247,12 @@ static void put_col_as(cql_t *c, const col_t *col, const char *qualifier)
     put(c, id);
     put(c, qualifier);
     put_ident(c, col->name);
+    if (tracked(c, col)) {
+        /* Without its expired elements. */
+        put(c, ", ");
+        put(c, qualifier);
+        put(c, times_of(c, col));
+    }
     put(c, ")");
 }
 
@@ -1392,8 +1410,10 @@ static void put_meta_names(cql_t *c, const char *prefix)
 }
 
 /* SET's merges of a write's times and expiries into the row's; added:
- * NULL, or the ids of the collections added to. */
-static void put_merges_added(cql_t *c, const char *qualifier, const char *times, const char *ttl, const char *added)
+ * NULL, or the ids of the collections added to; cells: NULL, or the
+ * ".cql" to set (the merge with the elements' cells, put_element_cells). */
+static void put_merges_added(cql_t *c, const char *qualifier, const char *times, const char *ttl, const char *added,
+                             const char *cells)
 {
     put(c, "\".ttl\" = cql_merge_ttl(");
     put(c, qualifier);
@@ -1407,6 +1427,11 @@ static void put_merges_added(cql_t *c, const char *qualifier, const char *times,
         put(c, ", ");
         put(c, added);
     }
+    if (cells) {
+        put(c, "), \".cql\" = ");
+        put(c, cells);
+        return;
+    }
     put(c, "), \".cql\" = cql_merge(");
     put(c, qualifier);
     put(c, "\".cql\", ");
@@ -1416,7 +1441,110 @@ static void put_merges_added(cql_t *c, const char *qualifier, const char *times,
 
 static void put_merges(cql_t *c, const char *qualifier, const char *times, const char *ttl)
 {
-    put_merges_added(c, qualifier, times, ttl, NULL);
+    put_merges_added(c, qualifier, times, ttl, NULL, NULL);
+}
+
+/* ---- elements' cells ----------------------------------------------------- */
+
+/* An element write of a statement: the collection, elements_apply's code
+ * (cql_functions.c), and the SQL of its index and operand. */
+typedef struct elem {
+    const col_t *col;
+    int code;
+    const char *index, *operand;
+} elem_t;
+
+/* Where element writes read a row's cells: the qualifier of its columns
+ * ("" or "\"cql target\"."), NULL for a row not there yet; the SQL of the
+ * write's stamps (cql_stamp) and expiries (cql_expire, or NULL). */
+typedef struct cells_at {
+    const char *qualifier;
+    const char *stamps, *expiries;
+} cells_at_t;
+
+/* cql_element_value's form of a collection: a list's or a set's type, the
+ * column's; for a map 1 for numeric keys, plus 2 when its values are kept
+ * JSON (tuples and user types). */
+static long element_form(const cql_t *c, const col_t *col)
+{
+    if (col->kind == 'm') return (col->numeric_keys ? 1 : 0) + (col->full ? 2 : 0);
+    if (c->table && col->index < ds_vec_size(&c->table->columns))
+        return ((const db_column_t *)ds_vec_at((ds_vec_t *)&c->table->columns, col->index))->type;
+    return DB_ARRAY + DB_TEXT;
+}
+
+static char *missing_value(cql_t *c, const col_t *col);
+
+/* cql_element_value's arguments, and cql_element_cells' after the cells,
+ * for elems[first]'s collection: the row's times and expiries, the
+ * write's, the collection's id, form and value as kept, then its element
+ * writes (elems[first] and the later ones of the same collection). */
+static void put_element_args(cql_t *c, const elem_t *elems, size_t n, size_t first, const cells_at_t *at)
+{
+    const col_t *col;
+    char text[64];
+    size_t i;
+    col = elems[first].col;
+    if (at->qualifier) {
+        put(c, at->qualifier);
+        put(c, "\".cql\", ");
+        put(c, at->qualifier);
+        put(c, "\".ttl\", ");
+    } else put(c, "NULL, NULL, ");
+    put(c, at->stamps);
+    put(c, ", ");
+    put(c, at->expiries ? at->expiries : "NULL");
+    sprintf(text, ", %lu, %ld, ", col->id, element_form(c, col));
+    put(c, text);
+    if (at->qualifier) {
+        put(c, at->qualifier);
+        put_ident(c, col->name);
+    } else {
+        char *start;
+        start = missing_value(c, col);
+        if (start) put(c, start);
+    }
+    for (i = first; i < n; i++) {
+        char op[16];
+        if (elems[i].col != col) continue;
+        sprintf(op, ", '%c', ", elems[i].code);
+        put(c, op);
+        put(c, elems[i].index ? elems[i].index : "NULL");
+        put(c, ", ");
+        put(c, elems[i].operand ? elems[i].operand : "NULL");
+    }
+}
+
+static int elem_first(const elem_t *elems, size_t i)
+{
+    size_t k;
+    for (k = 0; k < i && elems[k].col != elems[i].col; k++) {}
+    return k == i;
+}
+
+/* inner, a ".cql" value, with the elements' cells of each collection elems
+ * write: cql_element_cells around it, a collection's at a time. */
+static void put_element_cells(cql_t *c, const char *inner, const elem_t *elems, size_t n, const cells_at_t *at)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (elem_first(elems, i)) put(c, "cql_element_cells(");
+    put(c, inner);
+    for (i = 0; i < n; i++) {
+        if (!elem_first(elems, i)) continue;
+        put(c, ", ");
+        put_element_args(c, elems, n, i, at);
+        put(c, ")");
+    }
+}
+
+/* put_element_cells' text, kept; NULL when it fails. */
+static char *element_cells_text(cql_t *c, const char *inner, const elem_t *elems, size_t n, const cells_at_t *at)
+{
+    db_sql_text_t saved;
+    capture_begin(c, &saved);
+    put_element_cells(c, inner, elems, n, at);
+    return capture_end(c, &saved);
 }
 
 /* A plain assignment of a later write: CASE WHEN cql_newer(...) THEN; its
@@ -3099,6 +3227,14 @@ static char *term_text(cql_t *c, const col_t *target)
 
 /* One relation: col op term, col IN (...) | ?, col CONTAINS [KEY] term,
  * (c1, c2) op (t1, t2), token(a, b) op term. */
+/* A relation's column: a collection whose elements are cells without its
+ * expired ones, others as kept (an index may hold them). */
+static void put_rel_col(cql_t *c, const col_t *col)
+{
+    if (tracked(c, col)) put_col(c, col);
+    else put_ident(c, col->name);
+}
+
 static void relation(cql_t *c, rel_t *r)
 {
     db_sql_text_t saved;
@@ -3251,22 +3387,22 @@ static void relation(cql_t *c, rel_t *r)
             t = term_text(c, &element);
             if (t && key) {
                 put(c, "cql_map_remove(");
-                put_ident(c, r->col->name);
+                put_rel_col(c, r->col);
                 put(c, ", MULTISET[");
                 put(c, t);
                 put(c, "], ");
                 put(c, r->col->numeric_keys ? "TRUE" : "FALSE");
                 put(c, ") IS DISTINCT FROM ");
-                put_ident(c, r->col->name);
+                put_rel_col(c, r->col);
             } else if (t) {
                 put(c, t);
                 put(c, " = ANY (");
                 if (r->col->kind == 's') {
                     /* A set's elements as an array. */
                     put(c, "ARRAY(SELECT \"cql element\" FROM UNNEST(");
-                    put_ident(c, r->col->name);
+                    put_rel_col(c, r->col);
                     put(c, ") AS \"cql elements\"(\"cql element\"))");
-                } else put_ident(c, r->col->name);
+                } else put_rel_col(c, r->col);
                 put(c, ")");
             }
         }
@@ -3298,7 +3434,7 @@ static void relation(cql_t *c, rel_t *r)
             t = term_text(c, r->col);
             r->terms = NULL;
             if (t) {
-                put_ident(c, r->col->name);
+                put_rel_col(c, r->col);
                 put(c, " ");
                 put(c, !strcmp(r->op, "!=") ? "<>" : r->op);
                 put(c, " ");
@@ -4153,14 +4289,58 @@ static void put_assigned(cql_t *c, const assign_t *a, const char *current, const
     }
 }
 
+/* elements_apply's code of an assignment that writes a collection by
+ * element, else 0. */
+static int element_code(const assign_t *a)
+{
+    switch (a->kind) {
+    case A_ADD: return a->col->kind == 'm' ? 'm' : a->col->kind == 's' ? 's' : 'a';
+    case A_PREPEND: return 'p';
+    case A_REMOVE: return a->col->kind == 'm' ? 'r' : '-';
+    case A_ELEMENT: return a->col->kind == 'm' ? 'k' : 'i';
+    default: return 0;
+    }
+}
+
+/* The assignments' element writes of tracked collections (a missing row's
+ * list has no element to set); their count. */
+static size_t assign_elems(const cql_t *c, const assign_t *sets, size_t n, char **values, char **indexes,
+                           int missing, elem_t *out)
+{
+    size_t i, k;
+    for (i = k = 0; i < n; i++) {
+        if (!tracked(c, sets[i].col) || !element_code(&sets[i])) continue;
+        if (missing && sets[i].kind == A_ELEMENT && sets[i].col->kind == 'l') continue;
+        out[k].col = sets[i].col;
+        out[k].code = element_code(&sets[i]);
+        out[k].index = indexes[i];
+        out[k].operand = values[i];
+        k++;
+    }
+    return k;
+}
+
 /* The column's new value after every assignment to it in order (several
  * may change one map or list): start is its value before them. values[i]
- * and indexes[i] are assignment i's term and index SQL. */
+ * and indexes[i] are assignment i's term and index SQL. at: where the
+ * row's cells are, for a tracked collection's element writes. */
 static void put_column_value(cql_t *c, const assign_t *sets, size_t n, size_t first, const char *start,
-                             char **values, char **indexes, int missing)
+                             char **values, char **indexes, int missing, const cells_at_t *at)
 {
     char *current;
     size_t i;
+    if (at) {
+        elem_t elems[DB_MAX_COLUMNS];
+        size_t count, k;
+        count = assign_elems(c, sets, n, values, indexes, missing, elems);
+        for (k = 0; k < count && elems[k].col != sets[first].col; k++) {}
+        if (k < count) {
+            put(c, "cql_element_value(");
+            put_element_args(c, elems, count, k, at);
+            put(c, ")");
+            return;
+        }
+    }
     current = keep(c, start, strlen(start));
     for (i = first; current && i < n; i++) {
         db_sql_text_t saved;
@@ -4234,16 +4414,19 @@ static int read_assignment(cql_t *c, assign_t *a)
     }
     if (take_punct(c, "[")) {
         col_t index;
+        char name[80];
         if (a->col->kind != 'l' && a->col->kind != 'm') {
             invalid(c, "element assignment applies to lists and maps");
             return 0;
         }
+        /* The markers' names Cassandra gives them: key(m), idx(l), value(m). */
         if (a->col->kind == 'm') element_col(c, a->col, 'k', &index);
         else {
             memset(&index, 0, sizeof(index));
             describe_type(&index, "int");
-            index.name = "index";
         }
+        sprintf(name, a->col->kind == 'm' ? "key(%.63s)" : "idx(%.63s)", a->col->name);
+        index.name = name;
         a->index = term_text(c, &index);
         expect_punct(c, "]");
         expect_punct(c, "=");
@@ -4252,6 +4435,8 @@ static int read_assignment(cql_t *c, assign_t *a)
         {
             col_t element;
             element_col(c, a->col, a->col->kind == 'm' ? 'v' : 'e', &element);
+            sprintf(name, "value(%.63s)", a->col->name);
+            element.name = name;
             a->value = term_text(c, &element);
         }
         return a->value != NULL;
@@ -4408,6 +4593,7 @@ static void update_statement(cql_t *c)
     where_t *w;
     int exists;
     char *conditions;
+    cells_at_t at;
     if (!table_ref(c, 1)) return;
     using_clause(c);
     expect(c, "set");
@@ -4450,25 +4636,39 @@ static void update_statement(cql_t *c)
             put_table(c);
             put(c, " SET ");
             extra = conditions;
+            at.qualifier = "";
+            at.stamps = at.expiries = NULL;
             if (c->keeps) {
-                /* Written now, the TTL's marker first; on a live row. */
+                /* Written now, the TTL's marker first; on a live row. The
+                 * times after the values, which the elements' cells repeat. */
                 col_t *assigned[DB_MAX_COLUMNS];
                 db_sql_text_t saved;
                 char *ids;
                 for (i = 0; i < n; i++) assigned[i] = sets[i].col;
                 ids = ids_text(c, assigned, n, 0);
-                if (!ids) {
+                if (ids) {
+                    capture_begin(c, &saved);
+                    put(c, "cql_stamp(");
+                    put(c, ids);
+                    put(c, ", cql_write_time())");
+                    at.stamps = capture_end(c, &saved);
+                    capture_begin(c, &saved);
+                    put(c, "cql_expire(");
+                    put(c, ids);
+                    put(c, ", ");
+                    put_ttl(c);
+                    put(c, ")");
+                    at.expiries = capture_end(c, &saved);
+                }
+                if (!at.stamps || !at.expiries) {
                     where_free(c, w);
                     db_free(c->db, w);
                     return;
                 }
-                put(c, "\".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", cql_expire(");
-                put(c, ids);
+                put(c, "\".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", ");
+                put(c, at.expiries);
                 put(c, ", ");
-                put_ttl(c);
-                put(c, "), cql_stamp(");
-                put(c, ids);
-                put(c, ", cql_write_time())");
+                put(c, at.stamps);
                 {
                     col_t *added[DB_MAX_COLUMNS];
                     size_t nadded;
@@ -4481,9 +4681,7 @@ static void update_statement(cql_t *c)
                         put(c, list);
                     }
                 }
-                put(c, "), \".cql\" = cql_merge(\".cql\", cql_stamp(");
-                put(c, ids);
-                put(c, ", cql_write_time())), ");
+                put(c, "), ");
                 capture_begin(c, &saved);
                 if (conditions) {
                     put(c, conditions);
@@ -4493,10 +4691,12 @@ static void update_statement(cql_t *c)
                 extra = capture_end(c, &saved);
             }
             for (i = 0; i < n; i++) {
-                db_sql_text_t saved;
-                char *name;
                 values[i] = sets[i].value;
                 indexes[i] = sets[i].index;
+            }
+            for (i = 0; i < n; i++) {
+                db_sql_text_t saved;
+                char *name;
                 for (k = 0; k < i && sets[k].col != sets[i].col; k++) {}
                 if (k < i) continue;
                 if (i) put(c, ", ");
@@ -4505,7 +4705,23 @@ static void update_statement(cql_t *c)
                 capture_begin(c, &saved);
                 put_col(c, sets[i].col);
                 name = capture_end(c, &saved);
-                if (name) put_column_value(c, sets, n, i, name, values, indexes, 0);
+                if (name) put_column_value(c, sets, n, i, name, values, indexes, 0, c->keeps ? &at : NULL);
+            }
+            if (c->keeps) {
+                elem_t elems[DB_MAX_COLUMNS];
+                size_t count;
+                db_sql_text_t saved;
+                char *inner;
+                count = assign_elems(c, sets, n, values, indexes, 0, elems);
+                capture_begin(c, &saved);
+                put(c, "cql_merge(\".cql\", ");
+                put(c, at.stamps);
+                put(c, ")");
+                inner = capture_end(c, &saved);
+                if (inner) {
+                    put(c, ", \".cql\" = ");
+                    put_element_cells(c, inner, elems, count, &at);
+                }
             }
             put_where(c, w, extra);
             put(c, ")");
@@ -4533,6 +4749,11 @@ static void put_update_merge(cql_t *c, const assign_t *sets, size_t n, const whe
     char *values[DB_MAX_COLUMNS], *indexes[DB_MAX_COLUMNS];
     size_t i, k;
     int creating;
+    cells_at_t target, fresh;
+    target.qualifier = "\"cql target\".";
+    target.stamps = fresh.stamps = "\"cql source\".\"w\"";
+    target.expiries = fresh.expiries = "\"cql source\".\"x\"";
+    fresh.qualifier = NULL;
     put(c, "MERGE INTO ");
     put_table(c);
     put(c, " AS \"cql target\" USING (SELECT ");
@@ -4626,18 +4847,22 @@ static void put_update_merge(cql_t *c, const assign_t *sets, size_t n, const whe
          * elements and a counter's count are added to. */
         newer = c->keeps && sets[i].kind == A_SET;
         if (newer) put_newer(c, sets[i].col, "\"cql target\".", "\"cql source\".\"w\"");
-        if (current) put_column_value(c, sets, n, i, current, values, indexes, 0);
+        if (current) put_column_value(c, sets, n, i, current, values, indexes, 0, &target);
         if (newer) put_newer_end(c, sets[i].col, "\"cql target\".");
     }
     if (c->keeps) {
         col_t *added[DB_MAX_COLUMNS];
-        size_t nadded;
-        char *ids;
+        elem_t elems[DB_MAX_COLUMNS];
+        size_t nadded, count;
+        char *ids, *cells;
         for (i = nadded = 0; i < n; i++)
             if (sets[i].kind != A_SET) added[nadded++] = sets[i].col;
         ids = nadded ? ids_text(c, added, nadded, 0) : NULL;
+        count = assign_elems(c, sets, n, values, indexes, 0, elems);
+        cells = count ? element_cells_text(c, "cql_merge(\"cql target\".\".cql\", \"cql source\".\"w\")", elems,
+                                           count, &target) : NULL;
         put(c, ", ");
-        put_merges_added(c, "\"cql target\".", "\"cql source\".\"w\"", "\"cql source\".\"x\"", ids);
+        put_merges_added(c, "\"cql target\".", "\"cql source\".\"w\"", "\"cql source\".\"x\"", ids, cells);
     }
     creating = 0;
     for (i = 0; i < n; i++)
@@ -4674,9 +4899,16 @@ static void put_update_merge(cql_t *c, const assign_t *sets, size_t n, const whe
             if (k < i) continue;
             put(c, ", ");
             start = missing_value(c, sets[i].col);
-            if (start) put_column_value(c, sets, n, i, start, values, indexes, 1);
+            if (start) put_column_value(c, sets, n, i, start, values, indexes, 1, &fresh);
         }
-        if (c->keeps) put(c, ", \"cql source\".\"w\", \"cql source\".\"x\"");
+        if (c->keeps) {
+            elem_t elems[DB_MAX_COLUMNS];
+            size_t count;
+            count = assign_elems(c, sets, n, values, indexes, 1, elems);
+            put(c, ", ");
+            put_element_cells(c, "\"cql source\".\"w\"", elems, count, &fresh);
+            put(c, ", \"cql source\".\"x\"");
+        }
         put(c, ")");
     }
 }
@@ -4805,9 +5037,11 @@ typedef struct target {
 static void delete_at(cql_t *c, const where_t *w, const target_t *targets, size_t n)
 {
     col_t *cols[DB_MAX_COLUMNS];
+    elem_t elems[DB_MAX_COLUMNS];
+    cells_at_t at;
     db_sql_text_t saved;
-    char *ids, *stamp;
-    size_t i, count;
+    char *ids, *stamp, *cells;
+    size_t i, count, nelems;
     count = 0;
     if (n) {
         for (i = 0; i < n; i++) {
@@ -4855,15 +5089,40 @@ static void delete_at(cql_t *c, const where_t *w, const target_t *targets, size_
     if (!w->count) put(c, "TRUE");
     if (!n) put(c, " WHEN MATCHED AND cql_before(\"cql target\".\".cql\", \"cql source\".\"w\") THEN DELETE");
     put(c, " WHEN MATCHED THEN UPDATE SET ");
-    for (i = 0; i < count; i++) {
+    at.qualifier = "\"cql target\".";
+    at.stamps = stamp;
+    at.expiries = NULL;
+    for (i = nelems = 0; i < count; i++) {
         put_ident(c, cols[i]->name);
         put(c, " = ");
-        put_newer(c, cols[i], "\"cql target\".", stamp);
-        put(c, "NULL");
-        put_newer_end(c, cols[i], "\"cql target\".");
+        if (tracked(c, cols[i])) {
+            /* A collection's elements written at or before t go. */
+            elems[nelems].col = cols[i];
+            elems[nelems].code = 'o';
+            elems[nelems].index = elems[nelems].operand = NULL;
+            put(c, "cql_element_value(");
+            put_element_args(c, elems, nelems + 1, nelems, &at);
+            put(c, ")");
+            nelems++;
+        } else {
+            put_newer(c, cols[i], "\"cql target\".", stamp);
+            put(c, "NULL");
+            put_newer_end(c, cols[i], "\"cql target\".");
+        }
         put(c, ", ");
     }
-    put_merges(c, "\"cql target\".", stamp, n ? "NULL" : "cql_dead('0')");
+    cells = NULL;
+    if (nelems) {
+        db_sql_text_t inner;
+        char *merged;
+        capture_begin(c, &inner);
+        put(c, "cql_merge(\"cql target\".\".cql\", ");
+        put(c, stamp);
+        put(c, ")");
+        merged = capture_end(c, &inner);
+        if (merged) cells = element_cells_text(c, merged, elems, nelems, &at);
+    }
+    put_merges_added(c, "\"cql target\".", stamp, n ? "NULL" : "cql_dead('0')", NULL, cells);
 }
 
 static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const where_t *w, int exists,
@@ -5080,10 +5339,11 @@ static void delete_statement(cql_t *c)
 static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const where_t *w, int exists,
                              const char *conditions)
 {
-    size_t i, mark;
-    col_t *whole[DB_MAX_COLUMNS];
+    size_t i, mark, nelems, emitted;
+    col_t *whole[DB_MAX_COLUMNS], *all[DB_MAX_COLUMNS];
+    elem_t elems[DB_MAX_COLUMNS];
     size_t nwhole;
-    nwhole = 0;
+    nwhole = nelems = emitted = 0;
     if (exists || conditions) put(c, "FINAL TABLE (");
     put(c, "UPDATE ");
     put_table(c);
@@ -5105,7 +5365,41 @@ static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const 
             invalid(c, message);
             break;
         }
-        if (i) put(c, ", ");
+        if (targets[i].element && tracked(c, col) && (col->kind == 'm' || col->kind == 'l')) {
+            /* An element of a collection whose elements are cells: an
+             * element write, a collection's together below. */
+            col_t index;
+            db_sql_text_t saved;
+            char *text, name[80];
+            if (nelems == DB_MAX_COLUMNS) {
+                invalid(c, "too many deletions");
+                break;
+            }
+            c->at = targets[i].element;
+            sprintf(name, col->kind == 'm' ? "key(%.63s)" : "idx(%.63s)", col->name);
+            capture_begin(c, &saved);
+            if (col->kind == 'm') {
+                element_col(c, col, 'k', &index);
+                index.name = name;
+                put(c, "MULTISET[");
+                term(c, &index);
+                put(c, "]");
+            } else {
+                memset(&index, 0, sizeof(index));
+                describe_type(&index, "int");
+                index.name = name;
+                term(c, &index);
+            }
+            text = capture_end(c, &saved);
+            if (!text) break;
+            elems[nelems].col = col;
+            elems[nelems].code = col->kind == 'm' ? 'r' : 'd';
+            elems[nelems].index = col->kind == 'm' ? NULL : text;
+            elems[nelems].operand = col->kind == 'm' ? text : NULL;
+            nelems++;
+            continue;
+        }
+        if (emitted++) put(c, ", ");
         put_ident(c, col->name);
         put(c, " = ");
         if (targets[i].field) {
@@ -5142,9 +5436,12 @@ static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const 
             whole[nwhole++] = col;
         } else {
             col_t index;
+            char name[80];
             c->at = targets[i].element;
+            sprintf(name, col->kind == 'm' ? "key(%.63s)" : "idx(%.63s)", col->name);
             if (col->kind == 'm') {
                 element_col(c, col, 'k', &index);
+                index.name = name;
                 put(c, "cql_map_remove(");
                 put_ident(c, col->name);
                 put(c, ", MULTISET[");
@@ -5153,7 +5450,7 @@ static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const 
             } else if (col->kind == 'l') {
                 memset(&index, 0, sizeof(index));
                 describe_type(&index, "int");
-                index.name = "index";
+                index.name = name;
                 put(c, "cql_list_delete(");
                 put_ident(c, col->name);
                 put(c, ", ");
@@ -5163,16 +5460,49 @@ static void put_delete_cells(cql_t *c, const target_t *targets, size_t n, const 
         }
     }
     c->at = mark;
-    if (c->status == DB_OK && c->keeps && nwhole) {
-        /* The cells deleted now: written NULL, with no TTL. */
-        char *ids;
-        ids = ids_text(c, whole, nwhole, 0);
+    if (c->status == DB_OK && c->keeps && (nwhole || nelems)) {
+        /* The cells deleted now: written NULL, with no TTL; the elements
+         * as element writes now. */
+        cells_at_t at;
+        db_sql_text_t saved;
+        char *ids, *inner;
+        for (i = 0; i < nwhole; i++) all[i] = whole[i];
+        for (i = 0; i < nelems; i++) all[nwhole + i] = (col_t *)elems[i].col;
+        ids = ids_text(c, all, nwhole + nelems, 0);
+        at.qualifier = "";
+        at.expiries = NULL;
+        at.stamps = NULL;
+        if (ids) {
+            capture_begin(c, &saved);
+            put(c, "cql_stamp(");
+            put(c, ids);
+            put(c, ", cql_write_time())");
+            at.stamps = capture_end(c, &saved);
+        }
+        for (i = 0; at.stamps && i < nelems; i++) {
+            if (!elem_first(elems, i)) continue;
+            if (emitted++) put(c, ", ");
+            put_ident(c, elems[i].col->name);
+            put(c, " = cql_element_value(");
+            put_element_args(c, elems, nelems, i, &at);
+            put(c, ")");
+        }
+        ids = nwhole ? ids_text(c, whole, nwhole, 0) : NULL;
         if (ids) {
             put(c, ", \".ttl\" = cql_merge_ttl(\".ttl\", \".cql\", NULL, cql_stamp(");
             put(c, ids);
-            put(c, ", cql_write_time())), \".cql\" = cql_merge(\".cql\", cql_stamp(");
-            put(c, ids);
             put(c, ", cql_write_time()))");
+        }
+        if (at.stamps) {
+            capture_begin(c, &saved);
+            put(c, "cql_merge(\".cql\", ");
+            put(c, at.stamps);
+            put(c, ")");
+            inner = capture_end(c, &saved);
+            if (inner) {
+                put(c, ", \".cql\" = ");
+                put_element_cells(c, inner, elems, nelems, &at);
+            }
         }
     }
     put_where(c, w, conditions);
@@ -5467,7 +5797,7 @@ static void json_name(cql_t *c, const selector_t *sel, char *out)
     if (sel->to > sel->from && c->tok[sel->from].kind == K_NAME && is_punct_at(c, sel->from + 1, "(") &&
         !is_word_at(c, sel->from, "cast") && !is_word_at(c, sel->from, "count") &&
         !is_word_at(c, sel->from, "writetime") && !is_word_at(c, sel->from, "ttl") &&
-        !is_word_at(c, sel->from, "maxwritetime")) {
+        !is_word_at(c, sel->from, "maxwritetime") && !is_word_at(c, sel->from, "minwritetime")) {
         strcpy(out, "system.");
         n = 7;
     }
@@ -5677,37 +6007,50 @@ static void select_statement(cql_t *c)
                 sel[nsel].sql = capture_end(c, &saved);
                 sel[nsel].aggregate = 1;
                 aggregates = 1;
-            } else if ((word(c, "writetime") || word(c, "ttl") || word(c, "maxwritetime")) &&
-                       is_punct_at(c, c->at + 1, "(")) {
+            } else if ((word(c, "writetime") || word(c, "ttl") || word(c, "maxwritetime") ||
+                        word(c, "minwritetime")) && is_punct_at(c, c->at + 1, "(")) {
                 /* A cell's write time (bigint, microseconds) and the seconds
-                 * its TTL has left (int): NULL for a NULL cell. */
+                 * its TTL has left (int): NULL for a NULL cell. Of a
+                 * non-frozen collection, its elements' as lists, or the
+                 * latest or earliest of them (Cassandra 5's). */
                 char fn[16];
                 col_t *col;
-                int ttl;
-                if (word(c, "maxwritetime")) {
-                    unsupported(c, "MAXWRITETIME is not supported");
-                    break;
-                }
+                int ttl, most;
                 ident(c, fn);
                 ttl = !strcmp(fn, "ttl");
+                most = !strcmp(fn, "maxwritetime") ? 1 : !strcmp(fn, "minwritetime") ? -1 : 0;
                 c->at++;
                 capture_begin(c, &saved);
                 col = column_ref(c);
                 if (col) {
                     char message[160], id[32];
                     const char *name;
-                    name = ttl ? "ttl" : "writeTime";
+                    int elements;
+                    name = ttl ? "ttl" : most > 0 ? "maxWriteTime" : most < 0 ? "minWriteTime" : "writeTime";
+                    elements = tracked(c, col);
                     message[0] = '\0';
                     if (key_position(c, col) >= 0)
                         sprintf(message, "Cannot use selection function %s on PRIMARY KEY part %.60s", name, col->name);
                     else if (col->counter)
                         sprintf(message, "Cannot use selection function %s on counter column %.60s", name, col->name);
-                    else if (col->kind && strncmp(col->type, "frozen<", 7))
+                    else if (col->kind && strncmp(col->type, "frozen<", 7) && !elements && !(most && col->kind == 'u'))
                         sprintf(message, "Cannot use selection function %s on non-frozen %s %.60s", name,
                                 col->kind == 'u' ? "user type" : "collection", col->name);
                     if (message[0]) invalid(c, message);
-                    else if (!c->keeps) put(c, ttl ? "CAST(NULL AS INTEGER)" : "CAST(NULL AS BIGINT)");
-                    else {
+                    else if (!c->keeps)
+                        put(c, elements ? (ttl ? "CAST(NULL AS INTEGER ARRAY)" : "CAST(NULL AS BIGINT ARRAY)") :
+                               ttl ? "CAST(NULL AS INTEGER)" : "CAST(NULL AS BIGINT)");
+                    else if (elements) {
+                        put(c, ttl ? "cql_ttls(" : most > 0 ? "cql_maxwritetime(" : most < 0 ? "cql_minwritetime(" :
+                               "cql_writetimes(");
+                        put(c, times_of(c, col));
+                        put(c, ", ");
+                        put(c, ttl_of(c, col));
+                        sprintf(id, ", %lu, ", col->id);
+                        put(c, id);
+                        put_ident(c, col->name);
+                        put(c, ")");
+                    } else {
                         put(c, ttl ? "cql_ttl(" : "cql_writetime(");
                         if (!ttl) {
                             put(c, times_of(c, col));
@@ -5720,11 +6063,13 @@ static void select_statement(cql_t *c)
                         put_ident(c, col->name);
                         put(c, ")");
                     }
-                    sprintf(sel[nsel].alias, "%s(%.50s)", ttl ? "ttl" : "writetime", col->name);
+                    sprintf(sel[nsel].alias, "%.12s(%.48s)", fn, col->name);
+                    strcpy(sel[nsel].type, ttl ? (elements ? "list<int>" : "int") :
+                           elements && !most ? "list<bigint>" : "bigint");
                 }
                 expect_punct(c, ")");
                 sel[nsel].sql = capture_end(c, &saved);
-                strcpy(sel[nsel].type, ttl ? "int" : "bigint");
+                if (!col) strcpy(sel[nsel].type, ttl ? "int" : "bigint");
             } else {
                 capture_begin(c, &saved);
                 c->selecting = 1;

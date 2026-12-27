@@ -60,6 +60,11 @@ These match Cassandra:
   `l[i] = v` and `m[k] = v` (null takes the key out), and
   `DELETE l[i], m[k] FROM ...`. Setting `l[i]` on a missing or null
   list fails, as in Cassandra.
+- **Elements are cells.** Each element of a non-frozen list, set or map
+  has its own write time and TTL: an element added with a TTL expires
+  alone, the later write of an element wins, and `writetime`, `ttl`,
+  `maxwritetime` and `minwritetime` read them as Cassandra 5 does
+  ([write times and TTLs](#write-times-and-ttls)).
 - **Row order.** Rows come back in token order. A token is computed
   as Cassandra's `Murmur3Partitioner` computes it, so `token()` gives the
   same numbers. Within a partition, rows follow its clustering order.
@@ -130,8 +135,8 @@ and user types in a primary key or as a map's key, static counters and,
 on tables with static columns, conditional statements, `INSERT JSON`,
 `DELETE ... USING TIMESTAMP` and `IN ?` on the key; indexes on
 collections, materialized views, user-defined functions and aggregates,
-roles, `SELECT JSON` of the system tables, `MAXWRITETIME`, and a bind
-marker for a `BATCH`'s own timestamp.
+roles, `SELECT JSON` of the system tables, `writetime` and `ttl` of a
+non-frozen user type, and a bind marker for a `BATCH`'s own timestamp.
 Bind markers in a `BEGIN BATCH` text are the
 batch's parameters, in order, as in a protocol `BATCH`. A `double` or
 `float` holds finite numbers: SQL's `DOUBLE PRECISION` has no NaN or
@@ -176,12 +181,36 @@ CREATE TABLE cache (k text PRIMARY KEY, v blob) WITH default_time_to_live = 600;
   the stored values: an expired cell stays until `VACUUM` removes it,
   and rows and cells a SQL statement writes carry no time. Tables made
   by SQL without `write_times` take no `USING TTL` or `USING TIMESTAMP`.
-- **Differences.** A collection is one cell: elements added with a TTL
-  keep the whole collection as long as the longer of its TTLs, and a
-  collection set or deleted at an older time than its last write stays
-  as it is. A deletion leaves no tombstone once its row is gone, so a
-  later write with an older time is not shadowed; `VACUUM` forgets the
-  times of deleted and expired cells the same way.
+- **Elements.** Each element of a non-frozen collection is a cell of its
+  own. `s = s + {x}`, `l = l + [x]`, `l = [x] + l`, `l[i] = v`,
+  `m[k] = v` and `m = m + {k: v}` write the elements they name at the
+  write's time and with its TTL; `-`, `DELETE l[i]` and `DELETE m[k]`
+  take them out. An element whose last write is later than the write
+  stays as it is, and `DELETE s ... USING TIMESTAMP t` (or the row's)
+  takes out the elements written at or before `t`. An element whose TTL
+  has run out is gone from reads, filters, `IF` conditions and the list
+  that `l[i]` counts, and a row whose last live cell was such an
+  element goes with it. A value set whole (`INSERT`, `s = {...}`) is
+  one write of all its elements.
+
+  ```sql
+  UPDATE sessions USING TTL 600 SET tokens = tokens + {'a1'} WHERE id = ?;
+  SELECT writetime(tokens), ttl(tokens), maxwritetime(tokens) FROM sessions WHERE id = ?;
+  ```
+
+  `writetime(c)` and `ttl(c)` of a non-frozen collection are lists, a
+  `list<bigint>` and a `list<int>` with an entry for each live element
+  in the collection's order (null for an element without a TTL), and
+  `maxwritetime(c)` and `minwritetime(c)` the latest and earliest
+  write. Of any other column they are its `writetime`. The elements'
+  times follow the row's cells in `.cql`; a SQL statement that writes a
+  collection gives its elements the collection's time and TTL.
+- **Differences.** A collection set whole at an older time than its last
+  write (of any of its elements) stays as it is, where Cassandra keeps
+  the elements written after it and adds the others. A non-frozen user
+  type is one cell. A deletion leaves no tombstone once its row or element is
+  gone, so a later write with an older time is not shadowed; `VACUUM`
+  forgets the times of deleted and expired cells the same way.
 
 ### Tuples and user types
 
@@ -221,7 +250,8 @@ conditions and filters compare them as Cassandra does. A tuple's column,
 a frozen user type's and a collection of them is of a domain whose check
 holds the CQL type (`cql_typed(VALUE, 'frozen<address>')`). As with
 collections, a non-frozen user type is one cell for write times and
-TTLs, and its field updates are written as the whole value.
+TTLs (`maxwritetime` and `minwritetime` read its time), and its field
+updates are written as the whole value.
 
 ### Static columns
 
@@ -470,6 +500,10 @@ metadata, token map and schema agreement come from the system tables.
   changes `CREATE`, `ALTER` and `DROP TYPE` announce;
 - static columns: markers named and in the statement's order, rows
   read back against a model, and a prepared batch;
+- the elements' times: `writetime`, `ttl`, `maxwritetime` and
+  `minwritetime` of collections typed and read back against a model,
+  their markers named as Cassandra names them (`key(m)`, `value(m)`),
+  and a conditional element write bound in order;
 - marker names, `dict` binding and values sent with names;
 - paging, including paging states taken to another connection and
   paging states of other values;
@@ -492,7 +526,8 @@ checks DataStax's Python driver with its default settings: protocol
 negotiation, schema metadata and its refresh after DDL, prepared
 statements bound by name for every type, tuples and user types (its own
 classes, a registered one, and its user type metadata), static columns
-in its metadata, paging and a page resumed from its paging state,
+in its metadata, the elements' times as lists, paging and a page resumed
+from its paging state,
 batches, conditional writes and their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
 each compression the driver has, its codec counted to see frames go
@@ -532,5 +567,12 @@ installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
   PARTITION LIMIT` and filters; TTLs, `ALTER TABLE ADD` and `DROP` of a
   static column on a table with rows, `TRUNCATE`, `DROP`, and the
   refusals;
+- collections' elements as cells against a model over a random run of
+  element writes, overwrites, element, collection and row deletions at
+  times out of order, read back with `writetime`, `ttl`,
+  `maxwritetime` and `minwritetime`; then elements expiring alone,
+  a row going with its last one, filters, `l[i]` counting the live
+  ones, `VACUUM`, a SQL write, a `BATCH`, and the times reopened and
+  read back from a dump;
 - a live directory reopened with its key layouts and types, user
   types and tuples among them.

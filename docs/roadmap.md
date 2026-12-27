@@ -327,11 +327,12 @@ privileges and policies and ranks exactly.
 
 ### Languages
 
-- **CQL's remaining features.** [Tuples and user types](cql.md#tuples-and-user-types)
-  and [static columns](cql.md#static-columns) run through the protocol
-  and the drivers. Left: per-element write times in collections, tuples
-  and user types in primary keys, sets and map keys, and conditional
-  statements on tables with static columns.
+- **CQL's remaining features.** [Tuples and user types](cql.md#tuples-and-user-types),
+  [static columns](cql.md#static-columns) and collections whose
+  [elements are cells](cql.md#write-times-and-ttls) run through the
+  protocol and the drivers. Left: tuples and user types in primary keys,
+  sets and map keys, non-frozen user types' fields as cells, and
+  conditional statements on tables with static columns.
 - **GQL beyond linear queries (G03).** [Data-changing statements](gql.md#changing-the-graph)
   (several to a statement), several `MATCH`es, `OPTIONAL MATCH`,
   `FILTER`, `LET`, `RETURN *`, label expressions, `NEXT`, path variables

@@ -48,14 +48,22 @@
  *                                     the longer of its old and new expiries
  *   cql_newer(old, new, id)           whether new's write of id is kept
  *   cql_live(ttl, id)                 whether id's cell has not expired
- *   cql_cell(ttl, id, value)          value while id's cell has not expired, then NULL
+ *   cql_cell(ttl, id, value [, times])   value while id's cell has not expired, then NULL;
+ *                                     with times, a collection without its expired elements
  *   cql_alive(ttl, times, id, value, ...)   whether the row is there: its marker live, or a
  *                                     value not NULL whose cell is live
  *   cql_writetime(times, ttl, id, value)   the cell's write time; NULL when it is NULL
  *   cql_ttl(ttl, id, value)           the seconds the cell has left; NULL for none
  *   cql_before(times, time)           whether no cell was written after time
- *   cql_expired(ttl)                  whether a cell has expired
- *   cql_prune(times, ttl)             times without the expired cells; cql_prune_ttl(ttl)
+ *   cql_expired(ttl [, times])        whether a cell (or, with times, an element) has expired
+ *   cql_prune(times, ttl)             times without the expired cells; cql_prune_ttl(ttl [, times])
+ *   cql_element_value(times, ttl, stamps, expiries, id, form, value, code, index, operand, ...)
+ *                                     a non-frozen collection after its element writes, each
+ *                                     element a cell of its own: the elements' functions below
+ *   cql_element_cells(cells, times, ttl, stamps, ...)   cells with those elements' cells
+ *   cql_writetimes(times, ttl, id, value), cql_ttls(...)   its live elements' write times and the
+ *                                     seconds their TTLs have left, as lists
+ *   cql_maxwritetime(...), cql_minwritetime(...)   the latest and the earliest of them
  *   cql_json_ids(json, names, ids)    '0' and the ids of the names (a line each) the JSON object
  *                                     has members for: what INSERT JSON ... DEFAULT UNSET writes
  *
@@ -70,6 +78,8 @@
 #include <string.h>
 #include <sys/time.h>
 
+#include <dsa/algorithms/hash.h>
+
 enum {
     CQLF_TOKEN, CQLF_TIMEUUID, CQLF_UUID_TIMESTAMP, CQLF_UUID_ORDER, CQLF_MIN_TIMEUUID, CQLF_MAX_TIMEUUID,
     CQLF_ADD, CQLF_REMOVE, CQLF_LIST_SET, CQLF_LIST_DELETE, CQLF_MAP, CQLF_MAP_PUT, CQLF_MAP_MERGE,
@@ -77,7 +87,8 @@ enum {
     CQLF_JSON_COLUMNS, CQLF_STAMP, CQLF_EXPIRE, CQLF_DEAD, CQLF_WRITE_TIME, CQLF_MERGE, CQLF_MERGE_TTL,
     CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
     CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
-    CQLF_TYPED
+    CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
+    CQLF_MINWRITETIME
 };
 
 static const struct {
@@ -99,11 +110,15 @@ static const struct {
     { "cql_merge", CQLF_MERGE, 2, 2 }, { "cql_merge_ttl", CQLF_MERGE_TTL, 4, 5 }, { "cql_newer", CQLF_NEWER, 3, 3 },
     { "cql_live", CQLF_LIVE, 2, 2 }, { "cql_alive", CQLF_ALIVE, 2, 2 + 2 * DB_MAX_COLUMNS },
     { "cql_writetime", CQLF_WRITETIME, 4, 4 }, { "cql_ttl", CQLF_TTL, 3, 3 }, { "cql_before", CQLF_BEFORE, 2, 2 },
-    { "cql_expired", CQLF_EXPIRED, 1, 1 }, { "cql_prune", CQLF_PRUNE, 2, 2 }, { "cql_prune_ttl", CQLF_PRUNE_TTL, 1, 1 },
-    { "cql_json_ids", CQLF_JSON_IDS, 3, 3 }, { "cql_cell", CQLF_CELL, 3, 3 },
+    { "cql_expired", CQLF_EXPIRED, 1, 2 }, { "cql_prune", CQLF_PRUNE, 2, 2 }, { "cql_prune_ttl", CQLF_PRUNE_TTL, 1, 2 },
+    { "cql_json_ids", CQLF_JSON_IDS, 3, 3 }, { "cql_cell", CQLF_CELL, 3, 4 },
     { "cql_compose", CQLF_COMPOSE, 1, DB_CQL_PARTS }, { "cql_canonical", CQLF_CANONICAL, 2, 2 },
     { "cql_part", CQLF_PART, 4, 4 }, { "cql_part_set", CQLF_PART_SET, 4, 4 }, { "cql_udt", CQLF_UDT, 2, 2 },
-    { "cql_typed", CQLF_TYPED, 2, 2 }
+    { "cql_typed", CQLF_TYPED, 2, 2 },
+    { "cql_element_value", CQLF_ELEMENT_VALUE, 7, 7 + 3 * DB_MAX_COLUMNS },
+    { "cql_element_cells", CQLF_ELEMENT_CELLS, 8, 8 + 3 * DB_MAX_COLUMNS },
+    { "cql_writetimes", CQLF_WRITETIMES, 4, 4 }, { "cql_ttls", CQLF_TTLS, 4, 4 },
+    { "cql_maxwritetime", CQLF_MAXWRITETIME, 4, 4 }, { "cql_minwritetime", CQLF_MINWRITETIME, 4, 4 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -122,7 +137,9 @@ int db_cql_volatile(int code)
 {
     return code == CQLF_TIMEUUID || code == CQLF_EXPIRE || code == CQLF_DEAD || code == CQLF_WRITE_TIME ||
            code == CQLF_LIVE || code == CQLF_CELL || code == CQLF_ALIVE || code == CQLF_WRITETIME || code == CQLF_TTL ||
-           code == CQLF_EXPIRED || code == CQLF_PRUNE || code == CQLF_PRUNE_TTL;
+           code == CQLF_EXPIRED || code == CQLF_PRUNE || code == CQLF_PRUNE_TTL || code == CQLF_ELEMENT_VALUE ||
+           code == CQLF_ELEMENT_CELLS || code == CQLF_WRITETIMES || code == CQLF_TTLS || code == CQLF_MAXWRITETIME ||
+           code == CQLF_MINWRITETIME;
 }
 
 db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
@@ -158,8 +175,22 @@ db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, siz
         *out = DB_BOOLEAN;
         return DB_OK;
     case CQLF_STAMP: case CQLF_EXPIRE: case CQLF_DEAD: case CQLF_MERGE: case CQLF_MERGE_TTL: case CQLF_PRUNE:
-    case CQLF_PRUNE_TTL:
+    case CQLF_PRUNE_TTL: case CQLF_ELEMENT_CELLS:
         *out = DB_BINARY;
+        return DB_OK;
+    case CQLF_ELEMENT_VALUE:
+        /* The collection's type, the column's. */
+        *out = (int)args[6].u.basic.integer;
+        if (*out == DB_NULL) *out = DB_TEXT;
+        return DB_OK;
+    case CQLF_WRITETIMES:
+        *out = DB_ARRAY + DB_BIGINT;
+        return DB_OK;
+    case CQLF_TTLS:
+        *out = DB_ARRAY + DB_INTEGER;
+        return DB_OK;
+    case CQLF_MAXWRITETIME: case CQLF_MINWRITETIME:
+        *out = DB_BIGINT;
         return DB_OK;
     case CQLF_JSON_IDS:
         *out = DB_TEXT;
@@ -334,6 +365,15 @@ static void bigint_value(u64_t v, db_value_t *out)
 static int integer64(const db_value_t *v, u64_t *out)
 {
     db_key_t key;
+    if (v->type == DB_INTEGER) {
+        unsigned long u;
+        u = (unsigned long)v->u.basic.integer;
+        out->lo = u & 0xFFFFFFFFUL;
+        /* A long of 32 bits extends its sign; >> 16 >> 16, as one shift of
+         * 32 would not be C there. */
+        out->hi = sizeof(long) > 4 ? (u >> 16 >> 16) & 0xFFFFFFFFUL : v->u.basic.integer < 0 ? 0xFFFFFFFFUL : 0;
+        return 1;
+    }
     if (!db_primary_key(v, &key)) return 0;
     *out = u64((unsigned long)key.bytes[4] | ((unsigned long)key.bytes[5] << 8) | ((unsigned long)key.bytes[6] << 16) |
                ((unsigned long)key.bytes[7] << 24),
@@ -790,6 +830,14 @@ done:
 
 /* ---- maps: JSON objects with sorted keys -------------------------------- */
 
+/* An element's cell (the elements' functions, below): its write time, its
+ * expiry in seconds since 1970 (0 for none) and the hash of the element as
+ * the collection keeps it, by which the collection's elements are known. */
+typedef struct meta {
+    u64_t time;
+    unsigned long expiry, hash;
+} meta_t;
+
 typedef struct entry {
     char *key;                     /* Decoded, owned. */
     size_t key_size;
@@ -797,6 +845,7 @@ typedef struct entry {
     size_t value_size;
     char *owned;                   /* A value made here, or NULL. */
     size_t order;
+    meta_t meta;                   /* Its cell, in the elements' functions. */
 } entry_t;
 
 typedef struct entries {
@@ -1087,12 +1136,12 @@ static void put_json_string(db_sql_text_t *b, const char *s, size_t n)
     db_sql_add(b, "\"", 1);
 }
 
+static db_status_t write_entries(db_stmt_t *s, const entries_t *e, db_value_t *out);
+
 /* The entries, the last of equal keys kept, as a JSON object; NULL when none. */
 static db_status_t write_object(db_stmt_t *s, entries_t *e, db_value_t *out)
 {
-    db_sql_text_t b;
     size_t i, k;
-    db_status_t status;
     sort_entries(e);
     for (i = 0, k = 0; i < e->count; i++) {
         if (k && !compare_keys(&e->items[k - 1], &e->items[i], e->numeric)) {
@@ -1110,6 +1159,15 @@ static db_status_t write_object(db_stmt_t *s, entries_t *e, db_value_t *out)
         } else e->items[k++] = e->items[i];
     }
     e->count = k;
+    return write_entries(s, e, out);
+}
+
+/* The entries in their order as a JSON object; NULL when there are none. */
+static db_status_t write_entries(db_stmt_t *s, const entries_t *e, db_value_t *out)
+{
+    db_sql_text_t b;
+    size_t i;
+    db_status_t status;
     db_value_clear(out);
     if (!e->count) return DB_OK;
     memset(&b, 0, sizeof(b));
@@ -1194,6 +1252,61 @@ static db_status_t json_text(db_t *db, const db_value_t *v, size_t offset, char 
     return DB_OK;
 }
 
+/* The keys to take out of a map: a collection's elements, or a JSON array's. */
+static db_status_t read_keys(db_stmt_t *s, const db_value_t *v, size_t offset, entries_t *gone)
+{
+    db_status_t status;
+    size_t i;
+    status = DB_OK;
+    if (db_is_collection(v->type)) {
+        db_value_t *items;
+        size_t n;
+        status = db_collection_unpack(s->db, v, &items, &n);
+        for (i = 0; status == DB_OK && i < n; i++) {
+            char *key;
+            size_t key_size;
+            if (items[i].type == DB_NULL) continue;
+            status = key_text(s->db, &items[i], offset, &key, &key_size);
+            if (status == DB_OK) status = entries_add(gone, key, key_size, "", 0, NULL);
+        }
+        db_free(s->db, items);
+    } else if (v->type == DB_TEXT) {
+        const char *t;
+        size_t n, at, end;
+        t = v->u.basic.text.data;
+        n = v->u.basic.text.size;
+        at = skip_space(t, 0, n);
+        if (at >= n || t[at] != '[') status = db_fail(s->db, DB_TYPE, offset, "expected a JSON array of keys");
+        else at = skip_space(t, at + 1, n);
+        while (status == DB_OK && at < n && t[at] != ']') {
+            char *key;
+            size_t key_size;
+            int got;
+            key = NULL;
+            key_size = 0;
+            end = at;
+            if (t[at] == '"') {
+                got = read_string(s->db, t, &at, n, &key, &key_size);
+                if (got < 0) status = db_alloc_error(s->db);
+                else if (!got) status = db_fail(s->db, DB_TYPE, offset, "expected a JSON array of keys");
+                end = at;
+            } else {
+                end = skip_value(t, at, n, 0);
+                if (!end) status = db_fail(s->db, DB_TYPE, offset, "expected a JSON array of keys");
+                else {
+                    key = db_copy(s->db, t + at, end - at);
+                    key_size = end - at;
+                    if (!key) status = db_alloc_error(s->db);
+                }
+            }
+            if (status == DB_OK) status = entries_add(gone, key, key_size, "", 0, NULL);
+            at = skip_space(t, end, n);
+            if (at < n && t[at] == ',') at = skip_space(t, at + 1, n);
+        }
+    } else status = db_fail(s->db, DB_TYPE, offset, "expected the keys to take out");
+    return status;
+}
+
 static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     entries_t e;
@@ -1237,58 +1350,12 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
         if (args[1].type != DB_TEXT) status = db_fail(s->db, DB_TYPE, ins->offset, "a map is a JSON object");
         else status = read_object(&e, &args[1].u.basic.text, ins->offset);
     } else if (status == DB_OK && code == CQLF_MAP_REMOVE && args[1].type != DB_NULL) {
-        /* The keys: a collection's elements, or a JSON array's. */
         entries_t gone;
         size_t i, k;
         memset(&gone, 0, sizeof(gone));
         gone.db = s->db;
         gone.numeric = e.numeric;
-        if (db_is_collection(args[1].type)) {
-            db_value_t *items;
-            size_t n;
-            status = db_collection_unpack(s->db, &args[1], &items, &n);
-            for (i = 0; status == DB_OK && i < n; i++) {
-                char *key;
-                size_t key_size;
-                if (items[i].type == DB_NULL) continue;
-                status = key_text(s->db, &items[i], ins->offset, &key, &key_size);
-                if (status == DB_OK) status = entries_add(&gone, key, key_size, "", 0, NULL);
-            }
-            db_free(s->db, items);
-        } else if (args[1].type == DB_TEXT) {
-            const char *t;
-            size_t n, at, end;
-            t = args[1].u.basic.text.data;
-            n = args[1].u.basic.text.size;
-            at = skip_space(t, 0, n);
-            if (at >= n || t[at] != '[') status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
-            else at = skip_space(t, at + 1, n);
-            while (status == DB_OK && at < n && t[at] != ']') {
-                char *key;
-                size_t key_size;
-                int got;
-                key = NULL;
-                key_size = 0;
-                end = at;
-                if (t[at] == '"') {
-                    got = read_string(s->db, t, &at, n, &key, &key_size);
-                    if (got < 0) status = db_alloc_error(s->db);
-                    else if (!got) status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
-                    end = at;
-                } else {
-                    end = skip_value(t, at, n, 0);
-                    if (!end) status = db_fail(s->db, DB_TYPE, ins->offset, "expected a JSON array of keys");
-                    else {
-                        key = db_copy(s->db, t + at, end - at);
-                        key_size = end - at;
-                        if (!key) status = db_alloc_error(s->db);
-                    }
-                }
-                if (status == DB_OK) status = entries_add(&gone, key, key_size, "", 0, NULL);
-                at = skip_space(t, end, n);
-                if (at < n && t[at] == ',') at = skip_space(t, at + 1, n);
-            }
-        } else status = db_fail(s->db, DB_TYPE, ins->offset, "expected the keys to take out");
+        status = read_keys(s, &args[1], ins->offset, &gone);
         for (i = 0; status == DB_OK && i < e.count; i++)
             for (k = 0; k < gone.count; k++)
                 if (!compare_keys(&e.items[i], &gone.items[k], e.numeric)) {
@@ -3230,6 +3297,21 @@ static db_status_t composite_read(db_stmt_t *s, size_t offset, const char *type,
 #define MAX_TTL 630720000L         /* Cassandra's: 20 years. */
 #define MAX_ENTRIES (DB_MAX_COLUMNS + 1)
 
+/* A non-frozen collection's elements are cells of their own, each with a
+ * write time and a TTL. ".cql" keeps them after its cells: an entry with
+ * the id TRAILER, then a section for each collection that has them, in id
+ * order: the collection's id and its element count (4 bytes each), then
+ * each element's time (8 bytes), expiry (4, 0 for none) and hash (4), in
+ * the order the collection keeps its elements. A section whose hashes are
+ * not its collection's elements' (a SQL statement wrote the collection) is
+ * not read: the elements take the collection's cell. MARK, a collection's
+ * expiry in ".ttl", says that its elements may expire one by one and the
+ * whole does not; any other expiry is the latest of its elements'. */
+#define TRAILER 0xFFFFFFFFUL
+#define MARK 0xFFFFFFFFUL
+#define SECTION_HEAD 8
+#define ELEMENT_ENTRY 16
+
 typedef struct cell {
     unsigned long id;
     u64_t time;                    /* Microseconds; in ".ttl", the expiry in seconds in lo. */
@@ -3272,6 +3354,7 @@ static void read_cells(const db_value_t *v, int times, cells_t *out)
     step = times ? TIME_ENTRY : TTL_ENTRY;
     for (n = 0; n + step <= size && out->count < MAX_ENTRIES; n += step) {
         cell_t *c;
+        if (times && get32(p + n) == TRAILER) break;
         c = &out->at[out->count++];
         c->id = get32(p + n);
         if (times) c->time = u64(get32(p + n + 4), get32(p + n + 8));
@@ -3317,16 +3400,19 @@ static int by_id(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* The entries as a value, in id order; NULL when there are none. */
-static db_status_t write_cells(db_stmt_t *s, cells_t *c, int times, db_value_t *out)
+/* The entries as a value, in id order, then tail (".cql"'s sections)
+ * after the trailer; NULL when there are none. */
+static db_status_t write_cells_tail(db_stmt_t *s, cells_t *c, int times, const unsigned char *tail, size_t tail_size,
+                                    db_value_t *out)
 {
     unsigned char *bytes;
-    size_t i, step;
+    size_t i, step, size;
     out->type = DB_NULL;
-    if (!c->count) return DB_OK;
+    if (!c->count && !tail_size) return DB_OK;
     qsort(c->at, c->count, sizeof(cell_t), by_id);
     step = times ? TIME_ENTRY : TTL_ENTRY;
-    bytes = (unsigned char *)db_text_alloc(s, c->count * step + 1);
+    size = c->count * step + (tail_size ? TIME_ENTRY + tail_size : 0);
+    bytes = (unsigned char *)db_text_alloc(s, size + 1);
     if (!bytes) return db_alloc_error(s->db);
     for (i = 0; i < c->count; i++) {
         put32(bytes + i * step, c->at[i].id);
@@ -3335,12 +3421,170 @@ static db_status_t write_cells(db_stmt_t *s, cells_t *c, int times, db_value_t *
             put32(bytes + i * step + 8, c->at[i].time.lo);
         } else put32(bytes + i * step + 4, c->at[i].time.lo);
     }
-    bytes[c->count * step] = '\0';
+    if (tail_size) {
+        unsigned char *t;
+        t = bytes + c->count * step;
+        put32(t, TRAILER);
+        put32(t + 4, 0);
+        put32(t + 8, 0);
+        memcpy(t + TIME_ENTRY, tail, tail_size);
+    }
+    bytes[size] = '\0';
     out->type = DB_BINARY;
     out->u.basic.text.data = (char *)bytes;
-    out->u.basic.text.size = c->count * step;
+    out->u.basic.text.size = size;
     return DB_OK;
 }
+
+static db_status_t write_cells(db_stmt_t *s, cells_t *c, int times, db_value_t *out)
+{
+    return write_cells_tail(s, c, times, NULL, 0, out);
+}
+
+/* ---- the sections of ".cql": elements' cells -------------------------------- */
+
+typedef struct section {
+    unsigned long id;
+    size_t count;
+    const unsigned char *at;       /* Its elements' entries, ELEMENT_ENTRY bytes each. */
+} section_t;
+
+/* Where a ".cql" value's sections are: none (NULL) without a trailer. */
+static const unsigned char *sections_of(const db_value_t *v, const unsigned char **end)
+{
+    const unsigned char *p;
+    size_t n, i;
+    *end = NULL;
+    if (v->type != DB_BINARY && v->type != DB_TEXT) return NULL;
+    p = (const unsigned char *)v->u.basic.text.data;
+    n = v->u.basic.text.size;
+    for (i = 0; i + TIME_ENTRY <= n; i += TIME_ENTRY)
+        if (get32(p + i) == TRAILER) {
+            *end = p + n;
+            return p + i + TIME_ENTRY;
+        }
+    return NULL;
+}
+
+static int next_section(const unsigned char **p, const unsigned char *end, section_t *out)
+{
+    size_t count;
+    if (!*p || (size_t)(end - *p) < SECTION_HEAD) return 0;
+    count = get32(*p + 4);
+    if ((size_t)(end - *p - SECTION_HEAD) / ELEMENT_ENTRY < count) return 0;
+    out->id = get32(*p);
+    out->count = count;
+    out->at = *p + SECTION_HEAD;
+    *p += SECTION_HEAD + count * ELEMENT_ENTRY;
+    return 1;
+}
+
+static int find_section(const db_value_t *times, unsigned long id, section_t *out)
+{
+    const unsigned char *p, *end;
+    p = sections_of(times, &end);
+    while (next_section(&p, end, out))
+        if (out->id == id) return 1;
+    return 0;
+}
+
+static void meta_at(const section_t *sec, size_t i, meta_t *m)
+{
+    const unsigned char *p;
+    p = sec->at + i * ELEMENT_ENTRY;
+    m->time = u64(get32(p), get32(p + 4));
+    m->expiry = get32(p + 8);
+    m->hash = get32(p + 12);
+}
+
+static int meta_live(const meta_t *m, unsigned long now)
+{
+    return !m->expiry || m->expiry > now;
+}
+
+/* A growing run of bytes. */
+typedef struct bytes {
+    db_t *db;
+    unsigned char *data;
+    size_t size, room;
+    int failed;
+} bytes_t;
+
+static void bytes_add(bytes_t *b, const unsigned char *p, size_t n)
+{
+    if (b->failed || !n) return;
+    if (b->size + n > b->room) {
+        unsigned char *grown;
+        size_t room;
+        room = b->room ? b->room * 2 : 256;
+        while (room < b->size + n) room *= 2;
+        grown = (unsigned char *)db_alloc(b->db, room);
+        if (!grown) {
+            b->failed = 1;
+            return;
+        }
+        if (b->size) memcpy(grown, b->data, b->size);
+        db_free(b->db, b->data);
+        b->data = grown;
+        b->room = room;
+    }
+    memcpy(b->data + b->size, p, n);
+    b->size += n;
+}
+
+static void bytes_put32(bytes_t *b, unsigned long v)
+{
+    unsigned char four[4];
+    put32(four, v);
+    bytes_add(b, four, 4);
+}
+
+static void section_put(bytes_t *b, unsigned long id, const meta_t *meta, size_t count)
+{
+    size_t i;
+    bytes_put32(b, id);
+    bytes_put32(b, (unsigned long)count);
+    for (i = 0; i < count; i++) {
+        bytes_put32(b, meta[i].time.hi);
+        bytes_put32(b, meta[i].time.lo);
+        bytes_put32(b, meta[i].expiry);
+        bytes_put32(b, meta[i].hash);
+    }
+}
+
+static void section_copy(bytes_t *b, const section_t *sec)
+{
+    bytes_add(b, sec->at - SECTION_HEAD, SECTION_HEAD + sec->count * ELEMENT_ENTRY);
+}
+
+/* cells (a ".cql") with count elements' cells as id's section: none for 0. */
+static db_status_t with_section(db_stmt_t *s, const db_value_t *cells, unsigned long id, const meta_t *meta,
+                                size_t count, db_value_t *out)
+{
+    cells_t c;
+    const unsigned char *p, *end;
+    section_t sec;
+    bytes_t b;
+    int done;
+    db_status_t status;
+    read_cells(cells, 1, &c);
+    p = sections_of(cells, &end);
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    done = !count;
+    while (next_section(&p, end, &sec)) {
+        if (!done && sec.id >= id) {
+            section_put(&b, id, meta, count);
+            done = 1;
+        }
+        if (sec.id != id) section_copy(&b, &sec);
+    }
+    if (!done) section_put(&b, id, meta, count);
+    status = b.failed ? db_alloc_error(s->db) : write_cells_tail(s, &c, 1, b.data, b.size, out);
+    db_free(s->db, b.data);
+    return status;
+}
+
 
 /* The ids of a list '0,12,345'; 0 when it is malformed. */
 static int read_ids(const db_value_t *v, unsigned long *ids, size_t *count)
@@ -3406,6 +3650,692 @@ static int id_arg(const db_value_t *v, unsigned long *out)
     return 1;
 }
 
+/* ---- elements' cells: a non-frozen collection's ------------------------------ */
+
+typedef struct item {
+    db_value_t value;
+    meta_t meta;
+} item_t;
+
+/* A collection's live elements with their cells: a list's or a set's
+ * values (items), or a map's entries. */
+typedef struct elements {
+    db_stmt_t *s;
+    int map;
+    int type;                      /* A list's or a set's type, when known; else 0. */
+    int hashes;                    /* The elements' hashes wanted (or a section to check). */
+    int converted;                 /* Some element is of another type than type's. */
+    item_t *items;
+    size_t count, room;
+    entries_t entries;
+} elements_t;
+
+static void elements_init(elements_t *el, db_stmt_t *s, int map, int numeric)
+{
+    memset(el, 0, sizeof(*el));
+    el->s = s;
+    el->map = map;
+    el->hashes = 1;
+    el->entries.db = s->db;
+    el->entries.numeric = numeric;
+}
+
+static void elements_free(elements_t *el)
+{
+    db_free(el->s->db, el->items);
+    el->items = NULL;
+    el->count = el->room = 0;
+    entries_free(&el->entries);
+}
+
+static size_t elements_count(const elements_t *el)
+{
+    return el->map ? el->entries.count : el->count;
+}
+
+static meta_t *element_meta(elements_t *el, size_t i)
+{
+    return el->map ? &el->entries.items[i].meta : &el->items[i].meta;
+}
+
+static unsigned long value_hash(const db_value_t *v)
+{
+    return db_tuple_hash(v, 1) & 0xFFFFFFFFUL;
+}
+
+static unsigned long entry_hash(const entry_t *e)
+{
+    return ds_hash_combine32(ds_hash_fnv1a32(e->key, e->key_size), ds_hash_fnv1a32(e->value, e->value_size)) &
+           0xFFFFFFFFUL;
+}
+
+static db_status_t items_room(elements_t *el, size_t n)
+{
+    item_t *grown;
+    size_t room;
+    if (el->count + n <= el->room) return DB_OK;
+    room = el->room ? el->room * 2 : 8;
+    while (room < el->count + n) room *= 2;
+    grown = (item_t *)db_alloc(el->s->db, room * sizeof(item_t));
+    if (!grown) return db_alloc_error(el->s->db);
+    if (el->count) memcpy(grown, el->items, el->count * sizeof(item_t));
+    db_free(el->s->db, el->items);
+    el->items = grown;
+    el->room = room;
+    return DB_OK;
+}
+
+static db_status_t item_insert(elements_t *el, size_t at, const db_value_t *v, const meta_t *m)
+{
+    db_status_t status;
+    status = items_room(el, 1);
+    if (status != DB_OK) return status;
+    if (at < el->count) memmove(&el->items[at + 1], &el->items[at], (el->count - at) * sizeof(item_t));
+    el->items[at].value = *v;
+    el->items[at].meta = *m;
+    el->items[at].meta.hash = el->hashes ? value_hash(v) : 0;
+    if (el->type && v->type != DB_NULL && v->type != db_element_type(el->type)) el->converted = 1;
+    el->count++;
+    return DB_OK;
+}
+
+static void element_drop(elements_t *el, size_t at)
+{
+    if (el->map) {
+        entries_t *e;
+        e = &el->entries;
+        db_free(e->db, e->items[at].key);
+        db_free(e->db, e->items[at].owned);
+        if (at + 1 < e->count) memmove(&e->items[at], &e->items[at + 1], (e->count - at - 1) * sizeof(entry_t));
+        e->count--;
+        return;
+    }
+    if (at + 1 < el->count) memmove(&el->items[at], &el->items[at + 1], (el->count - at - 1) * sizeof(item_t));
+    el->count--;
+}
+
+/* The cell of id's collection as a whole, its write time and its expiry
+ * (0 for none or MARK): whether that expiry has passed. */
+static int whole_cell(const db_value_t *times, const db_value_t *ttl, unsigned long id, unsigned long now, meta_t *m)
+{
+    cells_t c;
+    cell_t *e;
+    m->time = u64(0, 0);
+    m->expiry = 0;
+    m->hash = 0;
+    read_cells(times, 1, &c);
+    e = find_cell(&c, id);
+    if (e) m->time = e->time;
+    read_cells(ttl, 0, &c);
+    e = find_cell(&c, id);
+    if (e && e->time.lo != MARK) m->expiry = e->time.lo;
+    return m->expiry && m->expiry <= now;
+}
+
+/* The live elements of value, a collection as kept, with their cells:
+ * times' section for id when its hashes are the elements', else the cell
+ * of the collection as a whole. */
+static db_status_t elements_load(elements_t *el, const db_value_t *value, const db_value_t *times,
+                                 const db_value_t *ttl, unsigned long id, unsigned long now, size_t offset)
+{
+    meta_t whole, m;
+    section_t sec;
+    size_t i, k, n;
+    int valid;
+    db_status_t status;
+    if (value->type == DB_NULL || whole_cell(times, ttl, id, now, &whole)) return DB_OK;
+    valid = find_section(times, id, &sec);
+    if (valid) el->hashes = 1;
+    if (el->map) {
+        if (value->type != DB_TEXT) return db_fail(el->s->db, DB_TYPE, offset, "a map is a JSON object");
+        status = read_object(&el->entries, &value->u.basic.text, offset);
+        if (status != DB_OK) return status;
+        for (i = 0; i < el->entries.count; i++) {
+            el->entries.items[i].meta = whole;
+            el->entries.items[i].meta.hash = el->hashes ? entry_hash(&el->entries.items[i]) : 0;
+        }
+    } else {
+        db_value_t *values;
+        if (!db_is_collection(value->type))
+            return db_fail(el->s->db, DB_TYPE, offset, "a CQL collection function needs a typed list or set");
+        status = db_collection_unpack(el->s->db, value, &values, &n);
+        if (status != DB_OK) return status;
+        status = items_room(el, n);
+        for (i = 0; status == DB_OK && i < n; i++) {
+            el->items[i].value = values[i];
+            el->items[i].meta = whole;
+            el->items[i].meta.hash = el->hashes ? value_hash(&values[i]) : 0;
+        }
+        if (status == DB_OK) el->count = n;
+        db_free(el->s->db, values);
+        if (status != DB_OK) return status;
+    }
+    n = elements_count(el);
+    valid = valid && n && sec.count == n;
+    for (i = 0; valid && i < n; i++) {
+        meta_at(&sec, i, &m);
+        if (m.hash != element_meta(el, i)->hash) valid = 0;
+    }
+    for (i = 0; valid && i < n; i++) meta_at(&sec, i, element_meta(el, i));
+    if (el->map) {
+        entries_t *e;
+        e = &el->entries;
+        for (i = k = 0; i < e->count; i++)
+            if (meta_live(&e->items[i].meta, now)) e->items[k++] = e->items[i];
+            else {
+                db_free(e->db, e->items[i].key);
+                db_free(e->db, e->items[i].owned);
+            }
+        e->count = k;
+    } else {
+        for (i = k = 0; i < el->count; i++)
+            if (meta_live(&el->items[i].meta, now)) el->items[k++] = el->items[i];
+        el->count = k;
+    }
+    return DB_OK;
+}
+
+/* A map's entry for key (owned) with value (owned) or borrowed, neither to
+ * take the key out, unless the key's last write is later than w. */
+static db_status_t map_write(elements_t *el, char *key, size_t key_size, char *value, size_t value_size,
+                             const char *borrowed, const meta_t *w)
+{
+    entries_t *e;
+    entry_t probe;
+    size_t i;
+    db_status_t status;
+    e = &el->entries;
+    probe.key = key;
+    probe.key_size = key_size;
+    for (i = 0; i < e->count && compare_keys(&e->items[i], &probe, e->numeric); i++) {}
+    if (i < e->count && later(e->items[i].meta.time, w->time)) {
+        db_free(e->db, key);
+        db_free(e->db, value);
+        return DB_OK;
+    }
+    if (!value && !borrowed) {
+        db_free(e->db, key);
+        if (i < e->count) element_drop(el, i);
+        return DB_OK;
+    }
+    if (i < e->count) {
+        db_free(e->db, key);
+        db_free(e->db, e->items[i].owned);
+    } else {
+        status = entries_add(e, key, key_size, "", 0, NULL);
+        if (status != DB_OK) {
+            db_free(e->db, value);
+            return status;
+        }
+    }
+    e->items[i].value = value ? value : borrowed;
+    e->items[i].value_size = value_size;
+    e->items[i].owned = value;
+    e->items[i].meta = *w;
+    e->items[i].meta.hash = entry_hash(&e->items[i]);
+    return DB_OK;
+}
+
+static db_status_t map_apply(elements_t *el, int op, int raw, const db_value_t *index, const db_value_t *operand,
+                             const meta_t *w, size_t offset)
+{
+    db_t *db;
+    db_status_t status;
+    size_t i;
+    db = el->s->db;
+    if (op == 'k') {
+        /* m[k] = v; NULL takes k out. */
+        char *key, *value;
+        size_t key_size, value_size;
+        if (index->type == DB_NULL) return db_fail(db, DB_TYPE, offset, "a map key cannot be null");
+        status = key_text(db, index, offset, &key, &key_size);
+        if (status != DB_OK) return status;
+        if (operand->type == DB_NULL) return map_write(el, key, key_size, NULL, 0, NULL, w);
+        value = NULL;
+        value_size = 0;
+        if (raw && operand->type == DB_TEXT) {
+            value_size = operand->u.basic.text.size;
+            value = db_copy(db, operand->u.basic.text.data, value_size);
+            if (!value) status = db_alloc_error(db);
+        } else status = json_text(db, operand, offset, &value, &value_size);
+        if (status != DB_OK) {
+            db_free(db, key);
+            return status;
+        }
+        return map_write(el, key, key_size, value, value_size, NULL, w);
+    }
+    if (op == 'm' || op == 'r') {
+        /* m + {k: v, ...}, a null value taking its key out; m - {k, ...}. */
+        entries_t given;
+        if (operand->type == DB_NULL) return DB_OK;
+        memset(&given, 0, sizeof(given));
+        given.db = db;
+        given.numeric = el->entries.numeric;
+        if (op == 'r') status = read_keys(el->s, operand, offset, &given);
+        else if (operand->type != DB_TEXT) status = db_fail(db, DB_TYPE, offset, "a map is a JSON object");
+        else status = read_object(&given, &operand->u.basic.text, offset);
+        for (i = 0; status == DB_OK && i < given.count; i++) {
+            entry_t *g;
+            int gone;
+            g = &given.items[i];
+            gone = op == 'r' || (g->value_size == 4 && !memcmp(g->value, "null", 4));
+            status = map_write(el, g->key, g->key_size, NULL, gone ? 0 : g->value_size, gone ? NULL : g->value, w);
+            g->key = NULL;
+        }
+        entries_free(&given);
+        return status;
+    }
+    return db_fail(db, DB_TYPE, offset, "an element write CQL does not know");
+}
+
+/* An element write at w's time and with its expiry: code (a for append,
+ * p prepend, s a set's add, - remove, i a list's l[i] = v, d its DELETE
+ * l[i], m a map's merge, k its m[k] = v, r its keys taken out, o the
+ * elements written at or before w taken out), the index (a list's
+ * position, a map's key) and the operand. An element whose last write is
+ * later than w stays as it is. */
+static db_status_t elements_apply(elements_t *el, int raw, const db_value_t *code, const db_value_t *index,
+                                  const db_value_t *operand, const meta_t *w, size_t offset)
+{
+    db_t *db;
+    int op;
+    size_t i, k;
+    db_status_t status;
+    db = el->s->db;
+    op = code->type == DB_TEXT && code->u.basic.text.size ? code->u.basic.text.data[0] : 0;
+    if (op == 'o') {
+        for (i = elements_count(el); i-- > 0; )
+            if (!later(element_meta(el, i)->time, w->time)) element_drop(el, i);
+        return DB_OK;
+    }
+    if (el->map) return map_apply(el, op, raw, index, operand, w, offset);
+    if (op == 'a' || op == 'p' || op == 's' || op == '-') {
+        db_value_t *values;
+        size_t n;
+        if (operand->type == DB_NULL) return DB_OK;
+        if (!db_is_collection(operand->type))
+            return db_fail(db, DB_TYPE, offset, "a CQL collection function needs a typed list or set");
+        status = db_collection_unpack(db, operand, &values, &n);
+        if (status != DB_OK) return status;
+        if (op == 'a' || op == 'p') {
+            for (i = 0; status == DB_OK && i < n; i++)
+                status = item_insert(el, op == 'a' ? el->count : i, &values[i], w);
+        } else if (op == 's') {
+            for (i = 0; status == DB_OK && i < n; i++) {
+                size_t lo, hi;
+                /* The set is sorted: where values[i] is, or goes. */
+                lo = 0;
+                hi = el->count;
+                while (lo < hi) {
+                    size_t mid;
+                    int c;
+                    mid = lo + (hi - lo) / 2;
+                    c = db_compare_values(&el->items[mid].value, &values[i]);
+                    if (!c) {
+                        lo = mid;
+                        break;
+                    }
+                    if (c < 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo < el->count && !db_compare_values(&el->items[lo].value, &values[i])) {
+                    if (!later(el->items[lo].meta.time, w->time)) {
+                        el->items[lo].meta.time = w->time;
+                        el->items[lo].meta.expiry = w->expiry;
+                    }
+                } else status = item_insert(el, lo, &values[i], w);
+            }
+        } else
+            for (i = el->count; i-- > 0; ) {
+                for (k = 0; k < n && db_compare_values(&el->items[i].value, &values[k]); k++) {}
+                if (k < n && !later(el->items[i].meta.time, w->time)) element_drop(el, i);
+            }
+        db_free(db, values);
+        return status;
+    }
+    if (op == 'i' || op == 'd') {
+        long at;
+        if (index->type != DB_INTEGER) return db_fail(db, DB_TYPE, offset, "a list index is an integer");
+        if (!el->count)
+            return db_fail(db, DB_RANGE, offset, op == 'i' ? "attempted to set an element on a list which is null" :
+                           "attempted to delete an element from a list which is null");
+        at = index->u.basic.integer;
+        if (at < 0 || (unsigned long)at >= (unsigned long)el->count) {
+            char message[96];
+            sprintf(message, "list index %ld out of bound, list has size %lu", at, (unsigned long)el->count);
+            return db_fail(db, DB_RANGE, offset, message);
+        }
+        if (later(el->items[at].meta.time, w->time)) return DB_OK;
+        if (op == 'd' || operand->type == DB_NULL) element_drop(el, (size_t)at);
+        else {
+            el->items[at].value = *operand;
+            el->items[at].meta = *w;
+            el->items[at].meta.hash = el->hashes ? value_hash(operand) : 0;
+            if (el->type && operand->type != db_element_type(el->type)) el->converted = 1;
+        }
+        return DB_OK;
+    }
+    return db_fail(db, DB_TYPE, offset, "an element write CQL does not know");
+}
+
+/* The elements as a collection: a list's or a set's of type, a map's JSON. */
+static db_status_t elements_value(elements_t *el, int type, size_t offset, db_value_t *out)
+{
+    db_value_t *values;
+    size_t i;
+    db_status_t status;
+    db_value_clear(out);
+    if (el->map) return write_entries(el->s, &el->entries, out);
+    if (!el->count) return DB_OK;
+    values = (db_value_t *)db_alloc(el->s->db, el->count * sizeof(db_value_t));
+    if (!values) return db_alloc_error(el->s->db);
+    for (i = 0; i < el->count; i++) values[i] = el->items[i].value;
+    status = db_collection_build(el->s, offset, type, values, el->count, out);
+    db_free(el->s->db, values);
+    return status;
+}
+
+/* cells with the elements' cells as id's section, each hash the element's
+ * as a collection of type keeps it. */
+static db_status_t elements_cells(elements_t *el, int type, const db_value_t *cells, unsigned long id, size_t offset,
+                                  db_value_t *out)
+{
+    meta_t *meta;
+    size_t i, n;
+    db_status_t status;
+    n = elements_count(el);
+    meta = NULL;
+    status = DB_OK;
+    if (n) {
+        meta = (meta_t *)db_alloc(el->s->db, n * sizeof(meta_t));
+        if (!meta) return db_alloc_error(el->s->db);
+        for (i = 0; i < n; i++) meta[i] = *element_meta(el, i);
+        if (!el->map && el->converted) {
+            /* An element written of another type: its hash as kept. */
+            db_value_t kept, *values;
+            size_t k;
+            status = elements_value(el, type, offset, &kept);
+            if (status == DB_OK) status = db_collection_unpack(el->s->db, &kept, &values, &k);
+            if (status == DB_OK) {
+                for (i = 0; i < n && i < k; i++) meta[i].hash = value_hash(&values[i]);
+                db_free(el->s->db, values);
+            }
+        }
+    }
+    if (status == DB_OK) status = with_section(el->s, cells, id, meta, n, out);
+    db_free(el->s->db, meta);
+    return status;
+}
+
+/* cql_element_value(times, ttl, stamps, expiries, id, form, value, code,
+ * index, operand, ...): a collection (value, as kept, and its row's times
+ * and ttl) after its element writes at the stamps' time and with the
+ * expiries' expiry for id; cql_element_cells(cells, times, ...): cells
+ * with the elements' cells after those writes. form is a list's or a set's
+ * type, or for a map 1 for numeric keys plus 2 for values kept JSON. */
+static db_status_t element_op(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                              size_t count, db_value_t *out)
+{
+    const db_value_t *a;
+    elements_t el;
+    meta_t w;
+    cells_t c;
+    cell_t *e;
+    unsigned long id, now;
+    long form;
+    size_t i;
+    int map;
+    db_status_t status;
+    out->type = DB_NULL;
+    a = code == CQLF_ELEMENT_CELLS ? args + 1 : args;
+    if (code == CQLF_ELEMENT_CELLS) count--;
+    if (!id_arg(&a[4], &id) || a[5].type != DB_INTEGER)
+        return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "malformed element write");
+    form = a[5].u.basic.integer;
+    map = form < DB_ARRAY;
+    now = now_seconds();
+    read_cells(&a[2], 1, &c);
+    e = find_cell(&c, id);
+    w.time = e ? e->time : u64(0, 0);
+    read_cells(&a[3], 0, &c);
+    e = find_cell(&c, id);
+    w.expiry = e ? e->time.lo : 0;
+    w.hash = 0;
+    elements_init(&el, s, map, map && (form & 1));
+    if (!map) el.type = (int)form;
+    /* The value needs the hashes only to check a section. */
+    el.hashes = code == CQLF_ELEMENT_CELLS;
+    status = elements_load(&el, &a[6], &a[0], &a[1], id, now, ins->offset);
+    for (i = 7; status == DB_OK && i + 2 < count; i += 3)
+        status = elements_apply(&el, map && (form & 2), &a[i], &a[i + 1], &a[i + 2], &w, ins->offset);
+    if (status == DB_OK && map) sort_entries(&el.entries);
+    if (status == DB_OK)
+        status = code == CQLF_ELEMENT_VALUE ? elements_value(&el, (int)form, ins->offset, out) :
+                 elements_cells(&el, (int)form, &args[0], id, ins->offset, out);
+    elements_free(&el);
+    return status;
+}
+
+/* cql_cell's value with times: a collection without its expired
+ * elements, when times knows them. */
+static db_status_t cell_elements(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *ttl, unsigned long id,
+                                 const db_value_t *value, const db_value_t *times, db_value_t *out)
+{
+    section_t sec;
+    meta_t m;
+    elements_t el;
+    unsigned long now;
+    size_t i;
+    db_status_t status;
+    *out = *value;
+    if (!find_section(times, id, &sec)) return DB_OK;
+    now = now_seconds();
+    for (i = 0; i < sec.count; i++) {
+        meta_at(&sec, i, &m);
+        if (!meta_live(&m, now)) break;
+    }
+    if (i == sec.count) return DB_OK;
+    elements_init(&el, s, value->type == DB_TEXT, 0);
+    status = elements_load(&el, value, times, ttl, id, now, ins->offset);
+    if (status == DB_OK) status = elements_value(&el, value->type, ins->offset, out);
+    else if (status != DB_NOMEM) {
+        /* A value a SQL statement wrote that is no collection: as kept. */
+        db_clear_error(s->db);
+        *out = *value;
+        status = DB_OK;
+    }
+    elements_free(&el);
+    return status;
+}
+
+/* Whether id's collection, value (not NULL, its cell live), has a live
+ * element. */
+static int elements_alive(db_stmt_t *s, const db_value_t *ttl, const db_value_t *times, unsigned long id,
+                          const db_value_t *value, unsigned long now)
+{
+    section_t sec;
+    meta_t m;
+    elements_t el;
+    size_t i;
+    int alive;
+    if (!find_section(times, id, &sec)) return 1;
+    for (i = 0; i < sec.count; i++) {
+        meta_at(&sec, i, &m);
+        if (meta_live(&m, now)) return 1;
+    }
+    elements_init(&el, s, value->type == DB_TEXT, 0);
+    if (elements_load(&el, value, times, ttl, id, now, 0) != DB_OK) {
+        db_clear_error(s->db);
+        alive = 1;
+    } else alive = elements_count(&el) > 0;
+    elements_free(&el);
+    return alive;
+}
+
+/* Whether some element's TTL in times has run out. */
+static int elements_expired(const db_value_t *times, unsigned long now)
+{
+    const unsigned char *p, *end;
+    section_t sec;
+    meta_t m;
+    size_t i;
+    p = sections_of(times, &end);
+    while (next_section(&p, end, &sec))
+        for (i = 0; i < sec.count; i++) {
+            meta_at(&sec, i, &m);
+            if (!meta_live(&m, now)) return 1;
+        }
+    return 0;
+}
+
+/* Whether id's collection still has an element with a TTL to run. */
+static int elements_expire(const db_value_t *times, unsigned long id, unsigned long now)
+{
+    section_t sec;
+    meta_t m;
+    size_t i;
+    if (!find_section(times, id, &sec)) return 0;
+    for (i = 0; i < sec.count; i++) {
+        meta_at(&sec, i, &m);
+        if (m.expiry && m.expiry > now) return 1;
+    }
+    return 0;
+}
+
+static int id_in(const unsigned long *ids, size_t n, unsigned long id)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (ids[i] == id) return 1;
+    return 0;
+}
+
+/* cql_merge's: c (the merged cells), with old's sections but those of the
+ * ids young's writes took (won), and young's of those. */
+static db_status_t merge_sections(db_stmt_t *s, cells_t *c, const db_value_t *old, const db_value_t *young,
+                                  const unsigned long *won, size_t nwon, db_value_t *out)
+{
+    section_t at[2 * MAX_ENTRIES], sec;
+    const unsigned char *p, *end;
+    size_t n, i, k;
+    bytes_t b;
+    db_status_t status;
+    n = 0;
+    p = sections_of(old, &end);
+    while (n < MAX_ENTRIES && next_section(&p, end, &sec))
+        if (!id_in(won, nwon, sec.id)) at[n++] = sec;
+    p = sections_of(young, &end);
+    while (n < 2 * MAX_ENTRIES && next_section(&p, end, &sec))
+        if (id_in(won, nwon, sec.id)) at[n++] = sec;
+    if (!n) return write_cells(s, c, 1, out);
+    for (i = 1; i < n; i++) {
+        sec = at[i];
+        for (k = i; k > 0 && at[k - 1].id > sec.id; k--) at[k] = at[k - 1];
+        at[k] = sec;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    for (i = 0; i < n; i++) section_copy(&b, &at[i]);
+    status = b.failed ? db_alloc_error(s->db) : write_cells_tail(s, c, 1, b.data, b.size, out);
+    db_free(s->db, b.data);
+    return status;
+}
+
+/* cql_prune's: c (times without the expired cells), with times' sections
+ * without their expired elements, and none for a collection expired whole
+ * (by ttl). */
+static db_status_t prune_sections(db_stmt_t *s, cells_t *c, const db_value_t *times, cells_t *ttl, unsigned long now,
+                                  db_value_t *out)
+{
+    const unsigned char *p, *end;
+    section_t sec;
+    meta_t m;
+    bytes_t b;
+    size_t i, live;
+    db_status_t status;
+    p = sections_of(times, &end);
+    if (!p) return write_cells(s, c, 1, out);
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    while (next_section(&p, end, &sec)) {
+        cell_t *e;
+        e = find_cell(ttl, sec.id);
+        if (e && e->time.lo <= now) continue;
+        for (i = live = 0; i < sec.count; i++) {
+            meta_at(&sec, i, &m);
+            if (meta_live(&m, now)) live++;
+        }
+        if (!live) continue;
+        bytes_put32(&b, sec.id);
+        bytes_put32(&b, (unsigned long)live);
+        for (i = 0; i < sec.count; i++) {
+            meta_at(&sec, i, &m);
+            if (meta_live(&m, now)) bytes_add(&b, sec.at + i * ELEMENT_ENTRY, ELEMENT_ENTRY);
+        }
+    }
+    status = b.failed ? db_alloc_error(s->db) : write_cells_tail(s, c, 1, b.data, b.size, out);
+    db_free(s->db, b.data);
+    return status;
+}
+
+/* cql_writetimes, cql_ttls, cql_maxwritetime and cql_minwritetime of
+ * (times, ttl, id, value): of the collection's live elements, NULL for
+ * none. */
+static db_status_t element_times(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                                 db_value_t *out)
+{
+    elements_t el;
+    unsigned long id, now;
+    size_t i, n;
+    db_status_t status;
+    out->type = DB_NULL;
+    if (args[3].type == DB_NULL || !id_arg(&args[2], &id)) return DB_OK;
+    now = now_seconds();
+    elements_init(&el, s, args[3].type == DB_TEXT, 0);
+    el.hashes = 0;
+    status = elements_load(&el, &args[3], &args[0], &args[1], id, now, ins->offset);
+    if (status != DB_OK && status != DB_NOMEM) {
+        db_clear_error(s->db);
+        status = DB_OK;
+        elements_free(&el);
+        return status;
+    }
+    n = elements_count(&el);
+    if (status == DB_OK && n) {
+        if (code == CQLF_MAXWRITETIME || code == CQLF_MINWRITETIME) {
+            u64_t best;
+            best = element_meta(&el, 0)->time;
+            for (i = 1; i < n; i++) {
+                u64_t t;
+                t = element_meta(&el, i)->time;
+                if (code == CQLF_MAXWRITETIME ? later(t, best) : later(best, t)) best = t;
+            }
+            bigint_value(best, out);
+        } else {
+            db_value_t *values;
+            values = (db_value_t *)db_alloc(s->db, n * sizeof(db_value_t));
+            if (!values) status = db_alloc_error(s->db);
+            for (i = 0; status == DB_OK && i < n; i++) {
+                const meta_t *m;
+                m = element_meta(&el, i);
+                memset(&values[i], 0, sizeof(values[i]));
+                values[i].type = DB_NULL;
+                if (code == CQLF_WRITETIMES) bigint_value(m->time, &values[i]);
+                else if (m->expiry) {
+                    values[i].type = DB_INTEGER;
+                    values[i].u.basic.integer = (long)(m->expiry - now);
+                }
+            }
+            if (status == DB_OK)
+                status = db_collection_build(s, ins->offset, code == CQLF_WRITETIMES ? DB_ARRAY + DB_BIGINT :
+                                             DB_ARRAY + DB_INTEGER, values, n, out);
+            db_free(s->db, values);
+        }
+    }
+    elements_free(&el);
+    return status;
+}
+
 static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
                           size_t count, db_value_t *out)
 {
@@ -3449,12 +4379,15 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
     case CQLF_MERGE:
         read_cells(&args[0], 1, &a);
         read_cells(&args[1], 1, &b);
-        for (i = 0; i < b.count; i++) {
+        for (i = n = 0; i < b.count; i++) {
             cell_t *old;
             old = find_cell(&a, b.at[i].id);
-            if (!old || !later(old->time, b.at[i].time)) set_cell(&a, b.at[i].id, b.at[i].time);
+            if (!old || !later(old->time, b.at[i].time)) {
+                set_cell(&a, b.at[i].id, b.at[i].time);
+                ids[n++] = b.at[i].id;
+            }
         }
-        return write_cells(s, &a, 1, out);
+        return merge_sections(s, &a, &args[0], &args[1], ids, n, out);
     case CQLF_MERGE_TTL:
         /* old_ttl, old times, new_ttl, new times [, ids added to]. */
         read_cells(&args[0], 0, &a);
@@ -3464,17 +4397,23 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
         n = 0;
         if (count > 4 && !read_ids(&args[4], ids, &n))
             return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "malformed write-time ids");
+        now = now_seconds();
         for (i = 0; i < d.count; i++) {
             cell_t *old, *expiry, *had;
             size_t k;
             old = find_cell(&b, d.at[i].id);
             expiry = find_cell(&c, d.at[i].id);
             for (k = 0; k < n && ids[k] != d.at[i].id; k++) {}
-            if (k < n && old) {
-                /* Elements added: the cell lives while any may. */
-                had = find_cell(&a, d.at[i].id);
-                if (!had || !expiry) drop_cell(&a, d.at[i].id);
-                else if (expiry->time.lo > had->time.lo) had->time = expiry->time;
+            had = find_cell(&a, d.at[i].id);
+            if (k < n && old && !(had && had->time.lo != MARK && had->time.lo <= now)) {
+                /* Elements added to a collection there: it lives while any
+                 * may, MARK when some never expire and some do. */
+                if (!had) {
+                    if (expiry) set_cell(&a, d.at[i].id, u64(0, MARK));
+                } else if (had->time.lo != MARK) {
+                    if (!expiry) had->time = u64(0, MARK);
+                    else if (expiry->time.lo > had->time.lo) had->time = expiry->time;
+                }
                 continue;
             }
             if (old && later(old->time, d.at[i].time)) continue;
@@ -3508,6 +4447,8 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
         if (args[0].type != DB_NULL && id_arg(&args[1], &id)) {
             read_cells(&args[0], 0, &a);
             if (!live_at(&a, id, now_seconds())) return DB_OK;
+            if (count > 3 && args[2].type != DB_NULL && find_cell(&a, id))
+                return cell_elements(s, ins, &args[0], id, &args[2], &args[3], out);
         }
         *out = args[2];
         return DB_OK;
@@ -3522,8 +4463,9 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
         if (find_cell(&b, 0) && live_at(&a, 0, now)) return DB_OK;
         for (i = 2; i + 1 < count; i += 2) {
             unsigned long id;
-            if (args[i + 1].type == DB_NULL || !id_arg(&args[i], &id)) continue;
-            if (live_at(&a, id, now)) return DB_OK;
+            if (args[i + 1].type == DB_NULL || !id_arg(&args[i], &id) || !live_at(&a, id, now)) continue;
+            /* A collection's elements expiring one by one: one live. */
+            if (!find_cell(&a, id) || elements_alive(s, &args[0], &args[1], id, &args[i + 1], now)) return DB_OK;
         }
         out->u.basic.integer = 0;
         return DB_OK;
@@ -3564,6 +4506,7 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
         now = now_seconds();
         for (i = 0; i < a.count; i++)
             if (a.at[i].time.lo <= now) out->u.basic.integer = 1;
+        if (count > 1 && !out->u.basic.integer) out->u.basic.integer = elements_expired(&args[1], now);
         return DB_OK;
     case CQLF_PRUNE: case CQLF_PRUNE_TTL:
         read_cells(&args[code == CQLF_PRUNE ? 1 : 0], 0, &a);
@@ -3572,7 +4515,12 @@ static db_status_t ttl_op(db_stmt_t *s, const db_instruction_t *ins, int code, c
         else b = a;
         for (i = 0; i < a.count; i++)
             if (a.at[i].time.lo <= now) drop_cell(&b, a.at[i].id);
-        return write_cells(s, &b, code == CQLF_PRUNE, out);
+        if (code == CQLF_PRUNE) return prune_sections(s, &b, &args[0], &a, now, out);
+        if (count > 1)
+            /* MARK once no element has a TTL left to run. */
+            for (i = 0; i < a.count; i++)
+                if (a.at[i].time.lo == MARK && !elements_expire(&args[1], a.at[i].id, now)) drop_cell(&b, a.at[i].id);
+        return write_cells(s, &b, 0, out);
     default: {
         struct timeval clock;
         if (s->db->cql_write_set) {
@@ -3610,6 +4558,10 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
     case CQLF_NEWER: case CQLF_LIVE: case CQLF_CELL: case CQLF_ALIVE: case CQLF_WRITETIME: case CQLF_TTL:
     case CQLF_BEFORE: case CQLF_EXPIRED: case CQLF_PRUNE: case CQLF_PRUNE_TTL:
         return ttl_op(s, ins, code, args, ins->index, out);
+    case CQLF_ELEMENT_VALUE: case CQLF_ELEMENT_CELLS:
+        return element_op(s, ins, code, args, ins->index, out);
+    case CQLF_WRITETIMES: case CQLF_TTLS: case CQLF_MAXWRITETIME: case CQLF_MINWRITETIME:
+        return element_times(s, ins, code, args, out);
     default:
         break;
     }

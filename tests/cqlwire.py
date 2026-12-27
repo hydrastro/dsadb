@@ -1161,6 +1161,59 @@ def statics(port, rng):
     c.close()
 
 
+def elements(port, rng):
+    """A collection's elements as cells: writetime, ttl, maxwritetime and
+    minwritetime of non-frozen collections as Cassandra 5 types them
+    (list<bigint>, list<int> with nulls, bigint), element writes and
+    deletions bound by markers, a conditional one's in order."""
+    c = Conn(port)
+    c.query("USE wire")
+    c.query("CREATE TABLE cells (k int PRIMARY KEY, s set<text>, l list<int>, m map<text, int>, v int)")
+    add, amarkers, _ = c.prepare("UPDATE cells USING TIMESTAMP ? AND TTL ? SET s = s + ?, m[?] = ? WHERE k = ?")
+    check([m[0] for m in amarkers["columns"]], ["[timestamp]", "[ttl]", "s", "key(m)", "value(m)", "k"],
+          "an element write's markers")
+    model = {}
+    for _ in range(40):
+        k, t = rng.randint(0, 3), rng.randint(100, 200)
+        ttl = rng.choice([0, 0, 900])
+        word, key, value = rng.choice("abc"), rng.choice("xyz"), rng.randint(0, 9)
+        c.execute(add, [t, ttl, frozenset([word]), key, value, k], amarkers)
+        row = model.setdefault(k, {"s": {}, "m": {}})
+        if not (word in row["s"] and row["s"][word][0] > t):
+            row["s"][word] = (t, ttl)
+        if not (key in row["m"] and row["m"][key][1] > t):
+            row["m"][key] = (value, t, ttl)
+    res = c.query("SELECT k, s, writetime(s), ttl(s), maxwritetime(s), minwritetime(m), writetime(m), m FROM cells")
+    options = [col[3] for col in res[1]["columns"]]
+    check(options[2:7], [(0x20, (0x02,)), (0x20, (0x09,)), (0x02,), (0x02,), (0x20, (0x02,))],
+          "the types of the elements' times")
+    check([col[0] for col in res[1]["columns"]][2:6],
+          ["writetime(s)", "ttl(s)", "maxwritetime(s)", "minwritetime(m)"], "their names")
+    for k, s, times, ttls, most, least, mtimes, m in decoded(res):
+        row = model[k]
+        words = sorted(row["s"])
+        check((sorted(s), times), (words, [row["s"][w][0] for w in words]), ("a set's elements' times", k))
+        check([t is None for t in ttls], [not row["s"][w][1] for w in words], ("which elements have TTLs", k))
+        check(all(t is None or 880 <= t <= 900 for t in ttls), True, ("their TTLs", ttls))
+        check(most, max(row["s"][w][0] for w in words), "maxwritetime")
+        keys = sorted(row["m"])
+        check(mtimes, [row["m"][key][1] for key in keys], ("a map's", k))
+        check(least, min(mtimes), "minwritetime")
+        check(m, dict((key, row["m"][key][0]) for key in keys), ("the map", k))
+    # An element deleted by a marker; a conditional write's markers in order.
+    gone, gmarkers, _ = c.prepare("DELETE m[?] FROM cells WHERE k = ?")
+    c.execute(gone, ["x", 0], gmarkers)
+    check(decoded(c.query("SELECT m FROM cells WHERE k = 0"))[0][0].get("x"), None, "an element deleted")
+    cond, cmarkers, _ = c.prepare("UPDATE cells USING TTL ? SET v = ?, s = s + ?, l = l + ? WHERE k = ? IF EXISTS")
+    check([m[0] for m in cmarkers["columns"]], ["[ttl]", "v", "s", "l", "k"], "a conditional write's markers")
+    c.execute(cond, [700, 5, frozenset(["q"]), [3, 4], 1], cmarkers)
+    got = decoded(c.query("SELECT v, l, ttl(l), s FROM cells WHERE k = 1"))[0]
+    check((got[0], got[1], "q" in got[3]), (5, [3, 4], True), ("bound in order", got))
+    check(all(690 <= t <= 700 for t in got[2]), True, ("its TTL", got[2]))
+    c.query("DROP TABLE cells")
+    c.close()
+
+
 def paging(port, rng):
     c = Conn(port)
     c.query("USE wire")
@@ -1598,6 +1651,14 @@ def driver(port, auth=None):
                                      "tags": {"a", "b%d" % i}, "score": decimal.Decimal("%d.25" % i)})
         rows = list(session.execute(SimpleStatement("SELECT * FROM users", fetch_size=4)))
         check(sorted(r.id for r in rows), sorted(ids), "paged by the driver")
+        session.execute("UPDATE users USING TIMESTAMP 5 SET tags = tags + {'c'} WHERE id = %s", (ids[0],))
+        session.execute("UPDATE users USING TTL 600 SET tags = {'x', 'y'} WHERE id = %s", (ids[1],))
+        row = session.execute("SELECT writetime(tags), maxwritetime(tags), minwritetime(tags) FROM users "
+                              "WHERE id = %s", (ids[0],)).one()
+        check((len(row[0]), row[0][2], row[1] == max(row[0]), row[2]), (3, 5, True, 5),
+              ("the driver reads the elements' times", row))
+        row = session.execute("SELECT ttl(tags) FROM users WHERE id = %s", (ids[1],)).one()
+        check(all(590 <= t <= 600 for t in row[0]), True, ("and their TTLs", row))
         row = session.execute("SELECT * FROM users WHERE id = %s", (ids[3],)).one()
         check((row.name, row.score, sorted(row.tags)), ("n3", decimal.Decimal("3.25"), ["a", "b3"]), "a row")
         batch = BatchStatement()
@@ -1795,6 +1856,7 @@ def main():
             types_round_trip(server.cql, rng)
             composites(server.cql, rng)
             statics(server.cql, rng)
+            elements(server.cql, rng)
             paging(server.cql, rng)
             named_values_and_batches(server.cql)
             lock_wait(server.cql)
