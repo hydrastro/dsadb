@@ -1462,6 +1462,79 @@ static reuse_log_t *reuse_of(db_t *db)
     return db->live && db->live->log.ops == &reuse_log_ops ? (reuse_log_t *)db->live->log.impl : NULL;
 }
 
+/* A sync apart (db_sync_begin): the log's descriptor, its own duplicate
+ * (the log may be replaced meanwhile), the change stream's last serial it
+ * covers, and what the sync found. */
+struct db_sync_ticket {
+    int fd, error;
+    unsigned long serial;
+    struct timespec began, ended;
+};
+
+db_status_t db_sync_begin(db_t *db, db_sync_ticket_t **ticket)
+{
+    reuse_log_t *r;
+    db_sync_ticket_t *t;
+    if (db == NULL || ticket == NULL) return DB_ERROR;
+    *ticket = NULL;
+    db_clear_error(db);
+    if (db->live == NULL || (db->read_store && !db->writer)) return DB_OK;
+    if (db_check_usable(db) != DB_OK) return db->error.code;
+    r = reuse_of(db);
+    if (!r || !r->unsynced) return db_sync(db);
+    t = (db_sync_ticket_t *)calloc(1, sizeof(*t));
+    if (t) t->fd = dup(r->fd);
+    if (!t || t->fd < 0) {
+        free(t);
+        return db_sync(db);
+    }
+    /* The log stays unsynced for every other sync, which syncs it again. */
+    t->serial = db_stream_serial(db);
+    db->sync_owed = 0;
+    *ticket = t;
+    return DB_OK;
+}
+
+int db_sync_run(db_sync_ticket_t *ticket)
+{
+    int done;
+    if (ticket == NULL) return EINVAL;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ticket->began);
+    done = -1;
+#if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
+    do { done = fdatasync(ticket->fd); } while (done < 0 && errno == EINTR);
+    if (done < 0 && errno != EINVAL && errno != ENOSYS) {
+        ticket->error = errno;
+        (void)clock_gettime(CLOCK_MONOTONIC, &ticket->ended);
+        return ticket->error;
+    }
+#endif
+    /* A descriptor or file system without fdatasync: fsync instead. */
+    if (done < 0) do { done = fsync(ticket->fd); } while (done < 0 && errno == EINTR);
+    ticket->error = done < 0 ? errno : 0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ticket->ended);
+    return ticket->error;
+}
+
+db_status_t db_sync_end(db_t *db, db_sync_ticket_t *ticket)
+{
+    int error;
+    if (db == NULL || ticket == NULL) return DB_ERROR;
+    db_clear_error(db);
+    error = ticket->error;
+    (void)close(ticket->fd);
+    if (!error) {
+        db_stat_wal_sync(db, (double)(ticket->ended.tv_sec - ticket->began.tv_sec) * 1000.0 +
+                             (double)(ticket->ended.tv_nsec - ticket->began.tv_nsec) / 1e6);
+        /* Durable: the change stream's records up to it go out. */
+        db_stream_synced_upto(db, ticket->serial);
+    }
+    free(ticket);
+    if (!error) return DB_OK;
+    db->uncertain = 1;
+    return db_check_usable(db);
+}
+
 /* Syncs the commits synchronous_commit off left unsynced. */
 static ds_status_t log_flush(db_t *db)
 {

@@ -8,7 +8,9 @@
  * database until it ends, the others waiting. Commits run with the sync
  * owed (db_set_group_commit) and one sync pays for all the commits of a
  * round, whose replies wait for it: group commit, a sync shared by every
- * connection that committed meanwhile.
+ * connection that committed meanwhile. The sync runs on a thread of its
+ * own (--sync-thread) while the loop goes on; each reply waits for the
+ * syncs of the commits its statement could have read.
  *
  * Simple and extended queries (Parse, Bind, Describe, Execute, Sync,
  * Close, Flush) with $n parameters in text or binary, results in text or
@@ -78,6 +80,9 @@
 #endif
 #ifndef DSADB_DEFAULT_ENGINE_WRITES
 #define DSADB_DEFAULT_ENGINE_WRITES 1
+#endif
+#ifndef DSADB_DEFAULT_SYNC_THREAD
+#define DSADB_DEFAULT_SYNC_THREAD 1
 #endif
 #ifndef DSADB_DEFAULT_ENGINE_MIN_US
 #define DSADB_DEFAULT_ENGINE_MIN_US 50
@@ -706,6 +711,9 @@ typedef struct client {
      * confirm this serial: written (1), flushed (2) or applied (3). */
     unsigned long sync_wait;
     int sync_level;
+    /* Its replies wait for the log's sync of this number (disk_note): a
+     * statement of it read what commits not yet on disk changed. */
+    unsigned long disk_wait;
     /* Its statement runs on an engine thread (engines.inc): nothing more
      * is read until it is done. A write's messages stay unread meanwhile
      * (consumed stops before them): when the copy's rows no longer fit,
@@ -832,9 +840,22 @@ typedef struct server {
     size_t type_capacity;
     struct engines *engines;        /* Engine threads (engines.inc), or NULL. */
     int engines_woken;              /* Their wake pipe was ready: jobs came back. */
+    /* The log's sync on its own thread (--sync-thread), or NULL; the syncs
+     * begun and done (numbered from 1), the last commit acknowledged
+     * before its sync (synchronous_commit off), and its wake pipe ready. */
+    struct syncer *syncer;
+    unsigned long sync_begun, sync_done, lazy_serial;
+    int syncer_woken;
+    /* The last record the change stream gave out (on_change_record): the
+     * senders' end. Commits past it are written, not yet synced. */
+    unsigned long stream_synced;
     server_profile_t *profile;      /* What it measures (NULL: nothing). */
 } server_t;
 
+static int flush_client(client_t *c);
+/* The log's sync (below): what a connection's replies wait for. */
+static void disk_note(server_t *s, client_t *c, int wrote);
+static int disk_holds(server_t *s, client_t *c);
 /* Engine threads (engines.inc, below). */
 static void engines_feed(server_t *s, const db_stream_record_t *r);
 static void engines_apply(server_t *s);
@@ -5360,6 +5381,7 @@ static const char *server_report(void *user, const char *name, size_t size)
         return s->report_text;
     }
     if (size == 13 && !strncmp(name, "engine_writes", 13)) return engines_writes(s) ? "on" : "off";
+    if (size == 11 && !strncmp(name, "sync_thread", 11)) return s->syncer ? "on" : "off";
     {
         /* What the server measures (server_profile_t), then the engine
          * threads' (EPROF_*). */
@@ -5730,11 +5752,19 @@ static void ring_clear(server_t *s)
     s->ring_bytes = 0;
 }
 
+/* The senders' end: the last record given out. With the log's sync on
+ * its thread, commits after it are written and wait for their sync. */
+static unsigned long stream_end(server_t *s)
+{
+    return s->syncer ? s->stream_synced : db_stream_serial(s->db);
+}
+
 static void on_change_record(void *user, const db_stream_record_t *r)
 {
     server_t *s;
     ring_record_t *slot;
     s = (server_t *)user;
+    if (r->serial > s->stream_synced) s->stream_synced = r->serial;
     engines_feed(s, r);
     if (s->ring_first + s->ring_count == s->ring_capacity) {
         if (s->ring_first && s->ring_first >= s->ring_capacity / 2) {
@@ -5973,9 +6003,9 @@ static void pump_walsender(server_t *s, client_t *c)
             if (!send_record(s, c, r->kind, r->serial, r->seconds, r->micros, r->bytes, r->size)) return;
             continue;
         }
-        first = s->ring_count ? s->ring[s->ring_first].serial : db_stream_serial(s->db) + 1;
+        first = s->ring_count ? s->ring[s->ring_first].serial : stream_end(s) + 1;
         /* Not written yet, or written and not yet synced: later. */
-        if (c->send_next >= first || c->send_next > db_stream_serial(s->db)) break;
+        if (c->send_next >= first || c->send_next > stream_end(s)) break;
         {
             /* Older than the ring: the history the store keeps for its
              * replication slots, then the archive. */
@@ -6032,7 +6062,7 @@ static void pump_walsender(server_t *s, client_t *c)
             size_t at;
             at = begin(&c->held, 'd');
             put_byte(&c->held, 'k');
-            put_int64(&c->held, c->pgoutput ? DB_LSN_END(db_stream_serial(s->db)) : db_stream_serial(s->db));
+            put_int64(&c->held, c->pgoutput ? DB_LSN_END(stream_end(s)) : stream_end(s));
             if (c->pgoutput) put_pg_now(&c->held);
             else put_int64(&c->held, (unsigned long)time(NULL));
             put_byte(&c->held, ask);
@@ -6097,7 +6127,7 @@ static void replica_status(server_t *s, client_t *c, const unsigned char *p, siz
             ring_record_t *r;
             r = ring_find(s, values[i]);
             if (r) *lags[i] = now - ((double)r->seconds + (double)r->micros / 1e6);
-        } else if (values[i] >= db_stream_serial(s->db) && now - c->reply_time > 10.0) *lags[i] = -1;
+        } else if (values[i] >= stream_end(s) && now - c->reply_time > 10.0) *lags[i] = -1;
         *mine[i] = values[i];
     }
     c->reply_time = now;
@@ -6571,7 +6601,7 @@ static int replication_command(server_t *s, client_t *c, const char *sql)
             c->logical = 1;
             sprintf(c->publication, "%.255s", name);
             c->walsender = WAL_STREAMING;
-            c->send_next = from ? from : db_stream_serial(s->db) + 1;
+            c->send_next = from ? from : stream_end(s) + 1;
             c->written = c->flushed = c->replayed = c->send_next - 1;
             c->write_lag = c->flush_lag = c->replay_lag = -1;
             c->reply_time = c->last_send = now_seconds();
@@ -6655,7 +6685,7 @@ static int replication_rows(void *user, size_t index, db_replication_t *out)
         } else out->client_port = -1;
         out->backend_start = c->backend_start;
         out->state = c->walsender == WAL_BACKUP ? "backup" :
-                     c->send_next <= db_stream_serial(s->db) ? "catchup" : "streaming";
+                     c->send_next <= stream_end(s) ? "catchup" : "streaming";
         out->sent = c->send_next ? c->send_next - 1 : 0;
         out->written = c->written;
         out->flushed = c->flushed;
@@ -7528,6 +7558,218 @@ static int cql_messages(server_t *s, client_t *c, int *budget);
 static int handle_messages(server_t *s, client_t *c, int *budget);
 #include "engines.inc"
 
+/* ---- the log's sync on a thread of its own (--sync-thread) -----------------
+ *
+ * The round's owed sync runs apart (db_sync_begin, db_sync_run on the
+ * thread, db_sync_end back here) while the loop goes on with statements,
+ * the copies' answers and other connections' replies. One is under way at
+ * a time; the commits made meanwhile owe the next, which begins as soon as
+ * it ends. A reply waits for every sync covering a commit its statement
+ * could have read (disk_note): one run here while a commit was not yet on
+ * disk (owed, or in the sync under way) waits for the sync that covers it,
+ * so no reply goes out before what it saw is durable, as without the
+ * thread. A copy's read waits for none: the copies apply only what a sync
+ * made durable. */
+typedef struct syncer {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t go;
+    db_sync_ticket_t *ticket;       /* The sync under way, or NULL. */
+    int done, stop;                 /* It ended; the thread is to stop. */
+    int wake[2];                    /* A byte when a sync ends. */
+    double began_us;
+} syncer_t;
+
+static void *syncer_main(void *argument)
+{
+    syncer_t *y;
+    y = (syncer_t *)argument;
+    pthread_mutex_lock(&y->lock);
+    while (!y->stop) {
+        if (y->ticket && !y->done) {
+            db_sync_ticket_t *ticket;
+            ticket = y->ticket;
+            pthread_mutex_unlock(&y->lock);
+            (void)db_sync_run(ticket);
+            pthread_mutex_lock(&y->lock);
+            y->done = 1;
+            if (write(y->wake[1], "s", 1) < 0) {}
+            continue;
+        }
+        pthread_cond_wait(&y->go, &y->lock);
+    }
+    pthread_mutex_unlock(&y->lock);
+    return NULL;
+}
+
+/* The thread, with the epoll set to wake the loop (none without one: the
+ * loop then syncs in place). */
+static void syncer_start(server_t *s)
+{
+    syncer_t *y;
+    struct epoll_event ev;
+    if (!s->options.sync_thread || s->epfd < 0 || s->replica) return;
+    y = (syncer_t *)calloc(1, sizeof(*y));
+    if (!y) return;
+    if (pipe(y->wake) != 0) {
+        free(y);
+        return;
+    }
+    (void)fcntl(y->wake[0], F_SETFL, fcntl(y->wake[0], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(y->wake[1], F_SETFL, fcntl(y->wake[1], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(y->wake[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(y->wake[1], F_SETFD, FD_CLOEXEC);
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = &y->wake[0];
+    pthread_mutex_init(&y->lock, NULL);
+    pthread_cond_init(&y->go, NULL);
+    if (epoll_ctl(s->epfd, EPOLL_CTL_ADD, y->wake[0], &ev) != 0 ||
+        pthread_create(&y->thread, NULL, syncer_main, y) != 0) {
+        (void)epoll_ctl(s->epfd, EPOLL_CTL_DEL, y->wake[0], NULL);
+        pthread_mutex_destroy(&y->lock);
+        pthread_cond_destroy(&y->go);
+        close(y->wake[0]);
+        close(y->wake[1]);
+        free(y);
+        return;
+    }
+    s->syncer = y;
+}
+
+/* A sync failed: every reply waiting goes as a PANIC, and the server
+ * stops (the commits' outcome is uncertain). */
+static void sync_failed(server_t *s)
+{
+    client_t *c;
+    /* No sync is to come: nothing waits for one, and the PANICs go now. */
+    s->sync_done = s->sync_begun;
+    for (c = s->clients; c; c = c->next) {
+        c->disk_wait = 0;
+        if (!c->held.used) continue;
+        c->held.used = 0;
+        send_error_fields(c, "PANIC", "58030", "could not sync the log; the database stopped", 0);
+        release_held(c);
+        (void)flush_client(c);
+        c->closing = 1;
+        visit_client(s, c);
+    }
+    stopping = 1;
+}
+
+/* The owed sync begins: on the thread, or here without one. 0 when it
+ * failed. */
+static int sync_owed_now(server_t *s)
+{
+    syncer_t *y;
+    db_sync_ticket_t *ticket;
+    double from;
+    y = s->syncer;
+    if (!db_sync_owed(s->db) || (y && y->ticket)) return 1;
+    from = now_us();
+    if (y) {
+        if (db_sync_begin(s->db, &ticket) != DB_OK) return 0;
+        s->sync_begun++;
+        if (ticket) {
+            pthread_mutex_lock(&y->lock);
+            y->ticket = ticket;
+            y->done = 0;
+            y->began_us = from;
+            pthread_cond_signal(&y->go);
+            pthread_mutex_unlock(&y->lock);
+            return 1;
+        }
+    } else {
+        if (db_sync(s->db) != DB_OK) return 0;
+        s->sync_begun++;
+    }
+    /* Synced in place: its replies go at the round's end. */
+    s->sync_done = s->sync_begun;
+    profile_synced(s, from);
+    return 1;
+}
+
+/* The sync under way ended: the replies waiting for it go out at the
+ * round's end, and the commits since owe the next, which begins now. 0
+ * when a sync failed. */
+static int syncer_collect(server_t *s)
+{
+    syncer_t *y;
+    db_sync_ticket_t *ticket;
+    client_t *c;
+    char drain[16];
+    db_status_t status;
+    y = s->syncer;
+    if (!y || !s->syncer_woken) return 1;
+    s->syncer_woken = 0;
+    while (read(y->wake[0], drain, sizeof(drain)) > 0) continue;
+    pthread_mutex_lock(&y->lock);
+    ticket = y->done ? y->ticket : NULL;
+    if (ticket) {
+        y->ticket = NULL;
+        y->done = 0;
+    }
+    pthread_mutex_unlock(&y->lock);
+    if (!ticket) return 1;
+    status = db_sync_end(s->db, ticket);
+    profile_synced(s, y->began_us);
+    if (status != DB_OK) return 0;
+    s->sync_done = s->sync_begun;
+    for (c = s->clients; c; c = c->next)
+        if (c->disk_wait && c->disk_wait <= s->sync_done) visit_client(s, c);
+    return sync_owed_now(s);
+}
+
+/* The thread stops, after the sync under way: 0 when that failed. */
+static int syncer_stop(server_t *s)
+{
+    syncer_t *y;
+    db_sync_ticket_t *ticket;
+    db_status_t status;
+    y = s->syncer;
+    if (!y) return 1;
+    pthread_mutex_lock(&y->lock);
+    y->stop = 1;
+    pthread_cond_signal(&y->go);
+    pthread_mutex_unlock(&y->lock);
+    pthread_join(y->thread, NULL);
+    status = DB_OK;
+    ticket = y->ticket;
+    if (ticket) {
+        /* Begun and not run: run here. */
+        if (!y->done) (void)db_sync_run(ticket);
+        status = db_sync_end(s->db, ticket);
+        s->sync_done = s->sync_begun;
+    }
+    if (s->epfd >= 0) (void)epoll_ctl(s->epfd, EPOLL_CTL_DEL, y->wake[0], NULL);
+    close(y->wake[0]);
+    close(y->wake[1]);
+    pthread_mutex_destroy(&y->lock);
+    pthread_cond_destroy(&y->go);
+    free(y);
+    s->syncer = NULL;
+    return status == DB_OK;
+}
+
+/* A statement ran here while commits were not yet on disk: owed, or in
+ * the sync under way. It may have read them, so the connection's replies
+ * wait for the sync that covers them all. One that committed with no
+ * sync owed (synchronous_commit off) was acknowledged before its sync. */
+static void disk_note(server_t *s, client_t *c, int wrote)
+{
+    unsigned long need;
+    need = db_sync_owed(s->db) ? s->sync_begun + 1 : s->sync_begun;
+    if (need > s->sync_done && need > c->disk_wait) c->disk_wait = need;
+    if (wrote && !db_sync_owed(s->db)) s->lazy_serial = db_stream_serial(s->db);
+}
+
+static int disk_holds(server_t *s, client_t *c)
+{
+    if (c->disk_wait > s->sync_done) return 1;
+    c->disk_wait = 0;
+    return 0;
+}
+
 /* ---- forks ------------------------------------------------------------------
  *
  * A background compaction forks this process (background.c), its I/O and
@@ -7545,13 +7787,17 @@ static void fork_hold(void)
 {
     if (!forking) return;
     if (forking->engines) pthread_mutex_lock(&forking->engines->lock);
+    if (forking->engines) pthread_mutex_lock(&forking->engines->ranges);
     if (forking->io_ready) pthread_mutex_lock(&forking->io_lock);
+    if (forking->syncer) pthread_mutex_lock(&forking->syncer->lock);
 }
 
 static void fork_release(void)
 {
     if (!forking) return;
+    if (forking->syncer) pthread_mutex_unlock(&forking->syncer->lock);
     if (forking->io_ready) pthread_mutex_unlock(&forking->io_lock);
+    if (forking->engines) pthread_mutex_unlock(&forking->engines->ranges);
     if (forking->engines) pthread_mutex_unlock(&forking->engines->lock);
 }
 
@@ -7729,7 +7975,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
             c->consumed = start;
             c->rerun = 1;
             c->blocked_us = now_us();
-            if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
+            if (!disk_holds(s, c) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
             return 1;
         }
         /* A write the copies could not apply ran here: the next goes again. */
@@ -7741,8 +7987,9 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
         if (c->skipping) c->unsynced = 0;
         /* It wrote: with synchronous standbys, its replies wait for them. */
         if (db_stream_serial(s->db) != serial) sync_note(s, c);
-        /* With no sync owed, a reply needs no wait. */
-        if (!db_sync_owed(s->db) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
+        /* What it could read is on disk: a reply needs no wait. */
+        disk_note(s, c, db_stream_serial(s->db) != serial);
+        if (!disk_holds(s, c) && !sync_holds(s, c) && !holds_pipeline(c)) release_held(c);
     }
     return 1;
 }
@@ -8357,6 +8604,7 @@ void db_server_options_init(db_server_options_t *options)
     options->engine_threads = DSADB_DEFAULT_ENGINE_THREADS;
     options->engine_min_us = DSADB_DEFAULT_ENGINE_MIN_US;
     options->engine_writes = DSADB_DEFAULT_ENGINE_WRITES;
+    options->sync_thread = DSADB_DEFAULT_SYNC_THREAD;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -8388,7 +8636,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     server.visit_tail = &server.visit;
     server.db = db;
     server.options = *options;
-    if ((options->io_threads || options->engine_threads) && !fork_guard()) return 1;
+    if ((options->io_threads || options->engine_threads || options->sync_thread) && !fork_guard()) return 1;
     if (server.options.max_connections <= 0) server.options.max_connections = 1000;
     if (server.options.tls_cert || server.options.tls_key) {
 #ifdef DSADB_TLS
@@ -8469,6 +8717,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     /* Replication and archiving: the change stream's records into the
      * ring replicas read; a replica follows its primary. */
     db_set_change_stream(db, on_change_record, &server);
+    server.stream_synced = db_stream_serial(db);
     db_set_replication_source(db, replication_rows, &server);
     db_set_report_source(db, server_report, &server);
     server.start = server.options;
@@ -8616,7 +8865,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
     }
 #endif
-    if (options->io_threads || options->engine_threads) forking = &server;
+    syncer_start(&server);
+    if (options->io_threads || options->engine_threads || server.syncer) forking = &server;
     io_start(&server);
     if (!engines_start(&server)) {
         forking = NULL;
@@ -8633,6 +8883,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
         long round_at;
         /* pg_stat_reset() ran: what the server measures starts again. */
         if (server.profile && db_stats_reset_time(db) != server.profile->reset_at) profile_reset(&server);
+        /* The log's sync that ended: its replies; the next begins. */
+        if (!syncer_collect(&server)) sync_failed(&server);
         /* The engine threads' finished statements: their replies, or the
          * primary runs them. */
         engines_collect(&server);
@@ -8760,23 +9012,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
         /* Writes the engine threads ran: their rows applied here, last,
          * so that the round's statements went to the copies before them. */
         engines_apply(&server);
-        if (db_sync_owed(db)) {
-            /* One sync for the commits of the round; then their replies. */
-            double sync_from;
-            sync_from = now_us();
-            if (db_sync(db) != DB_OK) {
-                for (c = server.clients; c; c = c->next)
-                    if (c->held.used) {
-                        c->held.used = 0;
-                        send_error_fields(c, "PANIC", "58030", "could not sync the log; the database stopped", 0);
-                        c->closing = 1;
-                        visit_client(&server, c);
-                    }
-                stopping = 1;
-            }
-            profile_synced(&server, sync_from);
-        }
-        if (server.profile) server.profile->commit_count = 0;
+        /* One sync for the commits of the round, here or on its thread;
+         * then the replies that waited for it. */
+        if (!sync_owed_now(&server)) sync_failed(&server);
+        if (server.profile && !server.syncer) server.profile->commit_count = 0;
         if (server.upstream && upstream_streaming(server.upstream) && !db_sync_owed(db))
             upstream_feedback(server.upstream, upstream_received(server.upstream) > replica_flushed(&server) ?
                               upstream_received(server.upstream) : replica_flushed(&server), replica_flushed(&server),
@@ -8798,7 +9037,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
              * are enough. */
             writes = 0;
             for (c = list; c; c = c->visit_next) {
-                if (!sync_holds(&server, c) && !holds_pipeline(c)) release_held(c);
+                if (!disk_holds(&server, c) && !sync_holds(&server, c) && !holds_pipeline(c)) release_held(c);
                 if (c->out.failed || c->in.failed) c->closing = 2;
                 c->io_ok = 1;
                 if (!c->out.used) continue;
@@ -9016,6 +9255,10 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     server.engines_woken = 1;
                     continue;
                 }
+                if (server.syncer && events[e].data.ptr == (void *)&server.syncer->wake[0]) {
+                    server.syncer_woken = 1;
+                    continue;
+                }
                 for (k = 0; k < server.listener_count && events[e].data.ptr != (void *)&server.listeners[k]; k++)
                     continue;
                 if (k < server.listener_count) {
@@ -9054,6 +9297,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     }
     forking = NULL;
     engines_stop(&server);
+    if (!syncer_stop(&server)) sync_failed(&server);
     io_end(&server);
     while (server.clients) {
         client_t *c;

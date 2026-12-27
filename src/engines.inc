@@ -983,10 +983,13 @@ static int engines_eligible(server_t *s, client_t *c, char words[3][32])
             return 0;
     }
     if (db_session_made_temporaries(s->db) || db_session_serializable(s->db)) return 0;
-    /* A commit not yet handed to the copies (an unsynced one) would be
-     * missing there: the read stays (counted: the callers have routed it
-     * by its cost first). */
-    if (db_stream_serial(s->db) != pool->handed) {
+    /* A commit acknowledged before its sync (synchronous_commit off) is
+     * not yet on the copies, nor one this connection's replies still wait
+     * for: the statement stays, to read them (counted: the callers have
+     * routed it by its cost first). A commit no one was told of yet, the
+     * copies may lack, as a reader elsewhere would not see it before its
+     * sync. */
+    if (pool->handed < s->lazy_serial || c->disk_wait > s->sync_done) {
         pool->unsynced++;
         return 0;
     }
@@ -1462,6 +1465,9 @@ static void engines_apply(server_t *s)
         /* An open block may now hold the database (too large to park). */
         if (job->block) settle_owner(s, c);
         sync_note(s, c);
+        /* Its commit's reply waits for the commit's sync (a block's
+         * statement commits nothing, and read only what was synced). */
+        if (!job->block) disk_note(s, c, 1);
         activity_end(s, c, job->kind == JOB_QUERY ? 'Q' : 'E');
         profile_end(s, c, 1, 1);
         engine_free_job(job);
@@ -1585,7 +1591,9 @@ static void engines_collect(server_t *s)
         c->rerun = 0;
         activity_end(s, c, job->kind == JOB_QUERY ? 'Q' : 'E');
         profile_end(s, c, 0, job->outcome != JOB_PRIMARY);
-        if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+        /* A copy read only what syncs made durable: its reply waits for
+         * none but those its connection's earlier replies wait for. */
+        if (!disk_holds(s, c) && !sync_holds(s, c)) release_held(c);
         visit_client(s, c);
         engine_free_job(job);
     }

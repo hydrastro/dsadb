@@ -4912,6 +4912,7 @@ db_status_t db_stream_written(db_t *db, int kind);
 /* A discarded write's serials past serial given back (db_delta_fillers). */
 void db_stream_unwritten(db_t *db, unsigned long serial);
 void db_stream_synced(db_t *db);
+void db_stream_synced_upto(db_t *db, unsigned long serial);
 void db_stream_close(db_t *db);
 db_status_t db_live_append(db_t *db, const unsigned char *bytes, size_t size);
 /* A commit's bytes this store made (a prepared transaction's), after the

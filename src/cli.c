@@ -749,6 +749,8 @@ static void usage(FILE *out)
         "                    (measured as they run; 50 by default; 0: every statement that can go goes)\n",
         "  --engine-writes on|off  writes too run on the copies, the server applying the rows they\n",
         "                    changed (on by default)\n",
+        "  --sync-thread on|off  the log's sync on a thread of its own, the server going on meanwhile\n",
+        "                    (on by default)\n",
         "\nReplication and recovery:\n",
         "  --serve --archive DIR [--wal-keep-size BYTES] [--wal-sender-timeout MS]\n",
         "          [--synchronous-standby-names NAMES]\n",
@@ -990,6 +992,12 @@ int main(int argc, char **argv)
             if (i + 1 >= argc) goto usage;
             if (!strcmp(argv[i + 1], "on")) serve.engine_writes = 1;
             else if (!strcmp(argv[i + 1], "off")) serve.engine_writes = 0;
+            else goto usage;
+            i++;
+        } else if (!strcmp(argv[i], "--sync-thread")) {
+            if (i + 1 >= argc) goto usage;
+            if (!strcmp(argv[i + 1], "on")) serve.sync_thread = 1;
+            else if (!strcmp(argv[i + 1], "off")) serve.sync_thread = 0;
             else goto usage;
             i++;
         } else if (!strcmp(argv[i], "--engine-min-us")) {

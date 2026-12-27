@@ -332,6 +332,11 @@ $(BUILD_DIR)/test-snapshot-io: tests/snapshot_io.c $(BUILD_DIR)/libdsadb.a inclu
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=fsync,--wrap=rename -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
 
+# A power loss for a server's log, preloaded (tests/sync_thread.py).
+$(BUILD_DIR)/power-loss.so: tests/power_loss.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -fPIC -shared -o $@ $< -ldl $(THREAD_LIBS)
+
 $(BUILD_DIR)/test-live-io: tests/live_io.c $(BUILD_DIR)/libdsadb.a include/db.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -Iinclude $(LDFLAGS) \
 	  -Wl,--wrap=fsync,--wrap=fdatasync,--wrap=pwrite,--wrap=pread,--wrap=ftruncate,--wrap=renameat -o $@ $< $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
@@ -361,7 +366,7 @@ bench-window-clients: $(BUILD_DIR)/dsadb
 
 # The server's engine threads against none, with pgbench (bench/engine_threads.py).
 .PHONY: bench-engine-threads
-bench-engine-threads: $(BUILD_DIR)/dsadb
+bench-engine-threads: $(BUILD_DIR)/dsadb $(BUILD_DIR)/power-loss.so
 	$(PYTHON) -B bench/engine_threads.py --bin $(abspath $(BUILD_DIR)/dsadb) $(BENCH_ARGS)
 
 # Where the server's time goes: its waits and lags by path (bench/server_profile.py).
@@ -434,7 +439,8 @@ test-vector-ann-python: $(PYTHON_MODULE)
 test-vector-roundtrip: $(PYTHON_MODULE) $(BUILD_DIR)/libdsadb.so $(BUILD_DIR)/dsadb
 	$(PYTHON) tests/vector_ann_roundtrip.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(BUILD_DIR)/dsadb)
 
-test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-paged-writer test-paged-spill test-live-views test-kv test-multimodel
+test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-paged-writer test-paged-spill \
+  test-live-views test-kv test-multimodel $(BUILD_DIR)/power-loss.so
 	$(PYTHON) tests/python_module.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	cd tests && $(PYTHON) fast_paths.py $(abspath $(BUILD_DIR)/libdsadb.so) $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/syntax_extras.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
@@ -553,6 +559,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/io_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/engine_threads.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/engine_writes.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/sync_thread.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(BUILD_DIR)/power-loss.so)
 	$(PYTHON) tests/prepared_waits.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/transaction_memory.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/server_profile.py $(abspath $(BUILD_DIR)/dsadb)

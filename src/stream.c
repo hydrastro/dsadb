@@ -257,6 +257,45 @@ void db_stream_unwritten(db_t *db, unsigned long serial)
     if (db->stream_serial > serial) db->stream_serial = serial;
 }
 
+/* A sync that began after serial ended: the records up to it are
+ * durable and go out, in order; those after wait for their own. */
+void db_stream_synced_upto(db_t *db, unsigned long serial)
+{
+    size_t i, n, k;
+    struct db_archive **retained;
+    pending_t *all;
+    if (!db->stream_pending_ready || !(n = ds_vec_size(&db->stream_pending))) return;
+    all = (pending_t *)ds_vec_data(&db->stream_pending);
+    for (k = 0; k < n && all[k].serial <= serial; k++) continue;
+    if (k == n) {
+        db_stream_synced(db);
+        return;
+    }
+    for (i = 0; i < k; i++) {
+        pending_t *p;
+        db_stream_record_t r;
+        p = (pending_t *)ds_vec_at(&db->stream_pending, i);
+        if (db->archive) archive_append(db, db->archive, p);
+        retained = db_live_retained(db);
+        if (retained && *retained) archive_append(db, *retained, p);
+        if (db->stream_fn) {
+            r.kind = p->kind;
+            r.serial = p->serial;
+            r.seconds = p->seconds;
+            r.micros = p->micros;
+            r.bytes = p->bytes;
+            r.size = p->size;
+            db->stream_fn(db->stream_user, &r);
+        }
+        db_free(db, p->bytes);
+    }
+    if (!k) return;
+    all = (pending_t *)ds_vec_data(&db->stream_pending);
+    n = ds_vec_size(&db->stream_pending);
+    memmove(all, all + k, (n - k) * sizeof(*all));
+    for (i = 0; i < k; i++) ds_vec_pop(&db->stream_pending, NULL);
+}
+
 /* The log is synced: what was written is durable, and goes out. */
 void db_stream_synced(db_t *db)
 {

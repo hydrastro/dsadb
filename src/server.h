@@ -100,6 +100,10 @@ typedef struct db_server_options {
      * the rows it changed to the server's engine to apply (writeset.c);
      * one whose rows moved on meanwhile runs on the server's engine. */
     int engine_writes;
+    /* The log's sync on a thread of its own (1, the default): the server
+     * goes on while the disk syncs a round's commits, each reply waiting
+     * for the sync of every commit its statement could have read. */
+    int sync_thread;
 } db_server_options_t;
 /* db_serve's answer when another member took over: the server stopped,
  * and started again it follows the new primary (rewound if need be). */

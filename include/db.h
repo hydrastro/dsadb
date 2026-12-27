@@ -216,6 +216,21 @@ db_status_t db_sync(db_t *db);
  * commit since, as a server does for the commits that arrive together. */
 void db_set_group_commit(db_t *db, int on);
 int db_sync_owed(const db_t *db);
+/* The owed sync on another thread, while db's own goes on: db_sync_begin
+ * takes what db_sync would sync (a ticket, NULL when there was none, or
+ * when the log syncs only in place and db_sync ran) and leaves nothing
+ * owed; commits after it owe their own. db_sync_run syncs it on any
+ * thread, touching nothing of db: 0, or the errno that failed. Back on
+ * db's thread, db_sync_end frees the ticket: the change stream's records
+ * of the commits before db_sync_begin go out (to the archive, replicas
+ * and copies), or, when the sync failed, the commits' outcome is
+ * uncertain (DB_IO_UNCERTAIN), as when db_sync fails. A later sync of the
+ * log (db_sync, a checkpoint) syncs it again rather than count on one
+ * under way. */
+typedef struct db_sync_ticket db_sync_ticket_t;
+db_status_t db_sync_begin(db_t *db, db_sync_ticket_t **ticket);
+int db_sync_run(db_sync_ticket_t *ticket);
+db_status_t db_sync_end(db_t *db, db_sync_ticket_t *ticket);
 /* Repack committed rows and reclaim live database history. */
 db_status_t db_vacuum(db_t *db);
 /* An encrypted live store's new passphrase: its key sealed again under

@@ -2565,7 +2565,7 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
             if (!use_session(s, c)) return 1;
             c->cql_stream = c->cql_login_stream;
             cql_login(s, c, c->cql_login_stream, 0);
-            if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+            if (!disk_holds(s, c) && !sync_holds(s, c)) release_held(c);
             continue;
         }
         available = c->in.used - c->consumed;
@@ -2672,7 +2672,7 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
             c->busy = 0;
             c->consumed = start;
             c->rerun = 1;
-            if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+            if (!disk_holds(s, c) && !sync_holds(s, c)) release_held(c);
             return 1;
         }
         if (c->session && !c->login_pending && !c->auth) {
@@ -2681,7 +2681,9 @@ static int cql_messages(server_t *s, client_t *c, int *budget)
         }
         c->wait_deadline = 0;
         if (db_stream_serial(s->db) != serial) sync_note(s, c);
-        if (!db_sync_owed(s->db) && !sync_holds(s, c)) release_held(c);
+        /* What it could read is on disk: a reply needs no wait. */
+        disk_note(s, c, db_stream_serial(s->db) != serial);
+        if (!disk_holds(s, c) && !sync_holds(s, c)) release_held(c);
     }
     return 1;
 }

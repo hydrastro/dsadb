@@ -24,11 +24,18 @@ Workloads:
          stay with the server's engine unless --min-us 0)
   block  a transaction block: the heavy write, then a range read of
          5,000 accounts that sees it, then COMMIT
+  tpcb   pgbench's own TPC-B-like transaction (three updates, a read and
+         an insert, then COMMIT)
   serial an insert that reads: an aggregate over a range of 2,000
          accounts into a table keyed by a bigserial column (the copies
          draw its ids from values the server's engine shares with them)
 A setting may end in :reads to keep writes on the server's engine
-(--engine-writes off): --threads 0,2:reads,2 compares the three.
+(--engine-writes off): --threads 0,2:reads,2 compares the three; and in
+:nosync for the log's sync on the server's own thread (--sync-thread
+off): --threads 0:nosync,0,2:nosync,2. --slow-sync-us N makes each sync
+of the log take N microseconds more, as a slow disk's would (preloading
+build/power-loss.so, which keeps the log's writes in memory until a sync
+writes them; --preload names another path).
 pgbench comes from PATH, or --pgbench. --min-us sets --engine-min-us.
 --protocol sets pgbench's -M: prepared (the default), extended (a Parse
 of the unnamed statement before each Bind, as libpq's PQexecParams
@@ -98,17 +105,26 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / tick
 
 
+SLOW = {"us": 0, "preload": None}
+
+
 def start(program, root, threads, min_us):
     port = free_port()
-    count, _, reads = threads.partition(":")
+    parts = threads.split(":")
     args = [program, "--database", os.path.join(root, "db"), "--serve", "--host", "127.0.0.1",
-            "--port", str(port), "--no-socket", "--engine-threads", count]
-    if reads:
+            "--port", str(port), "--no-socket", "--engine-threads", parts[0]]
+    if "reads" in parts[1:]:
         args += ["--engine-writes", "off"]
+    if "nosync" in parts[1:]:
+        args += ["--sync-thread", "off"]
     if min_us is not None:
         args += ["--engine-min-us", str(min_us)]
+    env = dict(os.environ)
+    if SLOW["us"]:
+        env["LD_PRELOAD"] = SLOW["preload"]
+        env["DSADB_SLOW_SYNC_US"] = str(SLOW["us"])
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL, env=env)
     for _ in range(400):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
@@ -165,12 +181,20 @@ def main():
     parser.add_argument("--seconds", type=int, default=10, help="each run's length")
     parser.add_argument("--scale", type=int, default=2, help="pgbench -i -s")
     parser.add_argument("--workloads", default="point,range,mixed",
-                        help="point, range, mixed, heavy, update, block, serial")
+                        help="point, range, mixed, heavy, update, block, serial, tpcb")
     parser.add_argument("--protocol", default="prepared", choices=("prepared", "extended", "simple"),
                         help="pgbench -M")
     parser.add_argument("--pgbench", default=shutil.which("pgbench"), help="the pgbench binary")
     parser.add_argument("--json", help="the results as JSON lines here too")
+    parser.add_argument("--slow-sync-us", type=int, default=0, help="each sync of the log this much slower")
+    parser.add_argument("--preload", help="the library that slows the syncs (build/power-loss.so)")
     args = parser.parse_args()
+    if args.slow_sync_us:
+        SLOW["us"] = args.slow_sync_us
+        SLOW["preload"] = os.path.abspath(args.preload or os.path.join(os.path.dirname(os.path.abspath(args.bin)),
+                                                                       "power-loss.so"))
+        if not os.path.exists(SLOW["preload"]):
+            sys.exit("no %s: make build/power-loss.so" % SLOW["preload"])
     if not args.pgbench:
         sys.exit("pgbench not found: give --pgbench PATH")
     program = os.path.abspath(args.bin)
@@ -195,6 +219,8 @@ def main():
                         pgbench(args.pgbench, port, ["-n", "-f", script, "-t", "1", "-c", "1"])
                     if workload == "point":
                         mode = ["-S", "-M", args.protocol]
+                    elif workload == "tpcb":
+                        mode = ["-b", "tpcb-like", "-M", args.protocol]
                     else:
                         script = os.path.join(root, workload + ".sql")
                         with open(script, "w") as f:

@@ -57,8 +57,10 @@ it suspended hold the database until they end; settings a connection
 names at startup (libpq's `options=-c name=value`, or a setting's name,
 as asyncpg's `server_settings` send them) are SET in its session; `--idle-transaction-timeout MS` rolls back
 and closes a connection that idles in a block. Commits run with their sync
-owed (`db_set_group_commit`) and one `db_sync` pays for all the commits
-of a round, whose replies wait for it: group commit. `--auth
+owed (`db_set_group_commit`) and one sync pays for all the commits of a
+round, whose replies wait for it: group commit. The sync runs on [a
+thread of its own](#the-logs-sync-on-its-own-thread) while the server
+goes on. `--auth
 scram-sha-256` (or `password`) asks for passwords and logs each
 connection in as its role (see
 [Passwords](#passwords-scram-sha-256-psqls-d-and-pg_stat_statements)).
@@ -227,9 +229,11 @@ the server's engine would:
   Parse of the unnamed statement before them when it came with them;
 - outside a transaction block, from a session that has made no temporary
   objects and whose transactions are not SERIALIZABLE;
-- when every commit has already been handed to the copies (with
-  `synchronous_commit = off`, reads stay on the server's engine while
-  commits wait for their sync).
+- when the copies have every commit acknowledged before the statement
+  came. A commit under `synchronous_commit = off` is acknowledged before
+  its sync and reaches the copies only with it, so reads stay on the
+  server's engine until then; so do a connection's statements while its
+  own replies wait for a sync.
 
 The job carries the session's state: its settings, time zone, read-only
 default, user, role, schema and pid. It also carries the serial the copy
@@ -509,6 +513,57 @@ from the same sequences at once must get every value once, each
 client's rising; a statement of 5,000 values, more than a range holds,
 must get consecutive ones. After a restart (and with `--engine-writes
 off`) each sequence must go on from the last value handed out.
+
+### The log's sync on its own thread
+
+A round's commits share one sync of the log, and their replies wait for
+it. That sync runs on a thread of its own (`--sync-thread on`, the
+default; `off` syncs on the server's thread, which waits for the disk
+meanwhile). While the disk syncs, the server goes on: it reads and runs
+the next statements, collects the engine threads' answers, applies their
+writes and sends the replies that need no sync. One sync is under way at
+a time; the commits made meanwhile owe the next, which begins as soon as
+the first ends.
+
+What a reply waits for keeps the guarantee of a server without the
+thread: no reply goes out before every commit it could have shown is on
+disk. A statement that ran on the server's engine while a commit was not
+yet synced, its own or another connection's, may have read it, so the
+connection's replies wait for the sync that covers that commit. A read
+that an engine thread's copy answered waits for no sync: the copies
+receive only what a sync made durable. Replies still go out in order on
+each connection. A sync that fails ends the server as before: every
+reply waiting for a sync becomes a PANIC (58030), since those commits'
+outcome is uncertain. `SHOW sync_thread` says whether the thread runs.
+
+With each sync of the log made 2 ms slower (pgbench, 8 s a run, scale 2,
+two cores), 16 clients of the `mixed` workload, 9 range reads to 1
+update of a random account, ran 1.32 times as fast without engine
+threads (2,234 against 1,693 transactions per second), and 1.12 times
+with 4 clients. With two engine threads they ran at about the same rate
+with the thread or without, both near twice the rate without engine
+threads: the copies already answer the reads, and the two cores are
+busy. pgbench's TPC-B-like transactions ran at the same rate either way
+(370 to 400 per second): each of their statements runs on the server's
+engine right after other connections' commits, which it may read, so it
+waits for their sync. PostgreSQL hides a commit from other transactions
+until it is on disk, so those need not wait; that is left to do.
+`make bench-engine-threads BENCH_ARGS="--threads 0:nosync,0,2:nosync,2
+--workloads mixed,tpcb --slow-sync-us 2000"` runs these.
+
+`tests/sync_thread.py` runs the server under `tests/power_loss.c`, a
+library that keeps what the server writes to its log in memory until a
+sync of the log covers it, and makes each sync slow, so a `kill -9` loses
+what no sync covered, as a power loss loses what a disk had not made
+durable. Writers insert keys, alone and in transaction blocks, noting
+each commit acknowledged; readers note every key a reply showed them;
+the server is killed at a random moment and started again. Every
+acknowledged key, and every key shown, must be there, with the thread
+and without, with engine threads and without; a server that sent replies
+before their sync loses some in every run. With slow syncs, the copies'
+reads must not wait for them with the thread, and must without it. A sync
+made to fail must answer the waiting commit with a PANIC and stop the
+server, which then opens again.
 
 ### Waits and lags
 
