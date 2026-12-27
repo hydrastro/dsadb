@@ -339,6 +339,20 @@ def identities(dsadb):
     case(db, "INSERT INTO f VALUES (4)", [])
     shown = db.execute("SHOW CREATE TABLE a")[0][1]
     check("GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3)" in shown, True, shown)
+    # ALTER SEQUENCE reaches an identity's sequence by its PostgreSQL name,
+    # a serial column's table_column_seq or its SEQUENCE NAME, as NEXTVAL does.
+    case(db, "CREATE TABLE g (id SERIAL PRIMARY KEY, v TEXT)", [])
+    case(db, "INSERT INTO g (v) VALUES ('a')", [])
+    case(db, "ALTER SEQUENCE g_id_seq RESTART WITH 1000", [])
+    case(db, "INSERT INTO g (v) VALUES ('b')", [])
+    case(db, "ALTER SEQUENCE public.g_id_seq INCREMENT BY 10", [])
+    case(db, "INSERT INTO g (v) VALUES ('c')", [])
+    case(db, "SELECT id, v FROM g ORDER BY id", [(1, "a"), (1000, "b"), (1010, "c")])
+    case(db, "SELECT increment_by, last_value FROM pg_sequences WHERE sequencename = 'g_id_seq'", [(10, 1010)])
+    case(db, "ALTER SEQUENCE a_id_seq RESTART WITH 100", [])
+    case(db, "INSERT INTO a (v) VALUES ('w')", [])
+    case(db, "SELECT max(id) FROM a", [(100,)])
+    case(db, "ALTER SEQUENCE g_nothing_seq RESTART", "unknown sequence")
     # pg_catalog's functions and settings.
     case(db, "SELECT pg_catalog.set_config('search_path', '', false), pg_catalog.upper('a')", [("", "A")])
     case(db, "SET statement_timeout = 0", [])

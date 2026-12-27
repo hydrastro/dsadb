@@ -5907,18 +5907,29 @@ static int has_column(db_t *db, const char *table, const char *column)
 static db_status_t alter_sequence(db_stmt_t *stmt, db_change_t *record)
 {
     db_t *db;
-    db_table_t **found, *t;
+    db_table_t **found, *t, *alias;
     db_sequence_t *target, next;
     db_column_t *column;
     db_status_t status;
     db = stmt->db;
     found = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+    alias = NULL;
+    if (!found && !stmt->identity_target) {
+        /* PostgreSQL's name of an identity's sequence (a serial column's
+         * table_column_seq, or its SEQUENCE NAME), as NEXTVAL takes it. */
+        alias = db_identity_sequence(db, stmt->table_name);
+        if (alias) found = &alias;
+    }
     if (!found) return db_fail(db, DB_NOT_FOUND, 0, stmt->identity_target ? "unknown table" : "unknown sequence");
     t = *found;
     if (stmt->identity_target) {
         column = t->identity ? (db_column_t *)ds_vec_at(&t->columns, t->identity_column) : NULL;
         if (!column || strcmp(column->name, stmt->identity_target))
             return db_fail(db, DB_CONSTRAINT, 0, "column is not an identity column");
+        target = t->identity;
+    } else if (alias) {
+        if (stmt->sequence_def->has_type)
+            return db_fail(db, DB_TYPE, 0, "a column's sequence keeps the column's type");
         target = t->identity;
     } else {
         if (!t->sequence) return db_fail(db, DB_TYPE, 0, "not a sequence");
