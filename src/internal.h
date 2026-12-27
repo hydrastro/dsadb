@@ -2634,7 +2634,7 @@ struct db_stmt {
     db_t *db;
     db_kind_t kind;
     db_state_t state;
-    int vacuum_indexed;             /* VACUUM (INDEXED): 1; VACUUM (BACKGROUND): 2. */
+    int vacuum_indexed;             /* VACUUM (INDEXED): 1; VACUUM (BACKGROUND): 2; DB_VACUUM_* flags. */
     int uses_clock;
     int uses_sample;               /* Draw a TABLESAMPLE seed per execution. */
     int binding_types_valid, values_query, existence_only;
@@ -4923,6 +4923,14 @@ int db_background_running(const db_t *db);
 int db_background_allowed(db_t *db);
 db_status_t db_background_start(db_t *db);
 void db_background_poll(db_t *db, int closing);
+/* VACUUM that waits for a background compaction (db_vacuum_waits): the
+ * statement's flags beside its options (vacuum_indexed's 1 and 2). */
+#define DB_VACUUM_WAITING 4
+#define DB_VACUUM_FINISHED 8
+#define DB_VACUUM_GIVEN_UP 16
+#define DB_VACUUM_CANCELLED 32
+#define DB_VACUUM_FULL 64           /* VACUUM FULL: the ordinary compaction, never one in the background. */
+int db_vacuum_concurrently(db_t *db);
 void db_background_abandon(db_t *db, const char *why);
 void db_background_close(db_t *db);
 /* Whether a paged writer's background compaction's child still reads the

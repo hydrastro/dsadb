@@ -77,6 +77,7 @@ typedef struct background {
     db_paged_shadow_t *shadow;      /* A paged writer's: the copied commits replayed as copied. */
     db_slot_map_t *maps;
     size_t map_count;
+    int manual;                     /* A VACUUM waits for it (db_vacuum_concurrently): counted as one. */
 } background_t;
 
 static background_t *state_of(const db_t *db)
@@ -765,7 +766,7 @@ static void finish(db_t *db, background_t *b)
             (void)db_stream_written(db, 'R');
             db_stream_synced(db);
             db->compact_check = 65536UL;
-            db_stat_vacuumed(db, 1);
+            db_stat_vacuumed(db, !b->manual);
             p->background_finished++;
             p->background_segments = db_translation_segments(b->translation);
             /* The copied segments and the marker, unless the shadow took them. */
@@ -814,7 +815,7 @@ static void finish(db_t *db, background_t *b)
     db->sync_owed = 0;
     db->logged_changes = db_translation_changes(b->translation);
     db->compact_check = 65536UL;
-    db_stat_vacuumed(db, 1);
+    db_stat_vacuumed(db, !b->manual);
     p->background_finished++;
     p->background_segments = db_translation_segments(b->translation);
     p->background_last_ms = (db_wall_seconds() - b->started) * 1000.0;
@@ -912,6 +913,53 @@ void db_background_close(db_t *db)
     if (db->uncertain) db_background_abandon(db, "the store's state is uncertain");
     else db_background_poll(db, 1);
     if (db_background_running(db)) db_background_abandon(db, "the database closed");
+    db->error = saved;
+}
+
+/* VACUUM in a server whose statements wait (db_control): the store
+ * compacts in the background, as VACUUM (BACKGROUND) does, the statement
+ * waiting. 1 when one runs (started now, or running already); 0 to compact
+ * the ordinary way. */
+int db_vacuum_concurrently(db_t *db)
+{
+    if (!db || !db->live || db->transaction) return 0;
+    if (!db_background_running(db)) {
+        if (!db_background_allowed(db)) return 0;
+        if (db_background_start(db) != DB_OK) {
+            db_clear_error(db);
+            return 0;
+        }
+        if (!db_background_running(db)) return 0;
+    }
+    state_of(db)->manual = 1;
+    return 1;
+}
+
+int db_vacuum_waits(const db_stmt_t *stmt)
+{
+    return stmt && stmt->kind == ST_VACUUM && (stmt->vacuum_indexed & DB_VACUUM_WAITING) != 0;
+}
+
+void db_vacuum_resume(db_stmt_t *stmt, int finished)
+{
+    int flag;
+    if (!stmt || stmt->kind != ST_VACUUM) return;
+    flag = finished > 0 ? DB_VACUUM_FINISHED : finished < 0 ? DB_VACUUM_CANCELLED : DB_VACUUM_GIVEN_UP;
+    stmt->vacuum_indexed = (stmt->vacuum_indexed & (3 | DB_VACUUM_FULL)) | flag;
+}
+
+int db_vacuum_resumes(const db_stmt_t *stmt)
+{
+    return stmt && stmt->kind == ST_VACUUM &&
+           (stmt->vacuum_indexed & (DB_VACUUM_FINISHED | DB_VACUUM_GIVEN_UP | DB_VACUUM_CANCELLED)) != 0;
+}
+
+void db_compaction_poll(db_t *db)
+{
+    db_error_t saved;
+    if (!db || !db_background_running(db) || db->transaction) return;
+    saved = db->error;
+    db_background_poll(db, 0);
     db->error = saved;
 }
 

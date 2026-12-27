@@ -2439,6 +2439,17 @@ def incremental_backups(psycopg, program, root):
         check(out.returncode, 0, out.stderr)
         return out.stdout.splitlines()
 
+    def instance_of(directory):
+        """The store's instance, its generation's (a compaction in the
+        background, as the server's VACUUM is, makes the next)."""
+        try:
+            with open(os.path.join(directory, "dsadb.generation")) as f:
+                name = "dsadb.instance.%d" % int(f.read())
+        except FileNotFoundError:
+            name = "dsadb.instance"
+        with open(os.path.join(directory, name)) as f:
+            return f.read().strip()
+
     def label(directory):
         return dict(line.split(" ", 1) for line in open(os.path.join(directory, "backup_label")).read().splitlines())
 
@@ -2485,8 +2496,8 @@ def incremental_backups(psycopg, program, root):
         query(pdir, "INSERT INTO t VALUES (2003, 'local')")
         refreshed(backup(ldir, "--database", pdir), "a local refresh")
         check(query(ldir, "SELECT count(*), sum(id) FROM t")[1], "2003\t2007006", "the local backup's rows")
-        check(label(ldir)["source"], open(os.path.join(pdir, "dsadb.instance")).read().strip(), "the source's instance")
-        check(label(ldir)["store"], open(os.path.join(ldir, "dsadb.instance")).read().strip(), "the backup's instance")
+        check(label(ldir)["source"], instance_of(pdir), "the source's instance")
+        check(label(ldir)["store"], instance_of(ldir), "the backup's instance")
         out = subprocess.run([program, "--base-backup", ldir, "--database", pdir], capture_output=True, text=True,
                              timeout=60)
         check((out.returncode, "--incremental" in out.stderr), (1, True), ("without --incremental", out.stderr))

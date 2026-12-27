@@ -20417,17 +20417,26 @@ static void transaction_statement(parser_t *p)
             depth = 0;
             do {
                 if (depth == 1 && take_keyword(p, "indexed")) {
-                    s->vacuum_indexed = 1;
-                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed = 0;
+                    s->vacuum_indexed = (s->vacuum_indexed & DB_VACUUM_FULL) | 1;
+                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed &= DB_VACUUM_FULL;
                     else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
                              p->token != TK_COMMA && p->token != TK_RPAREN)
                         parse_fail(p, DB_SYNTAX, "expected a boolean for INDEXED");
                     continue;
                 }
+                /* FULL: the ordinary compaction, in the server too. */
+                if (depth == 1 && take_keyword(p, "full")) {
+                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed &= ~DB_VACUUM_FULL;
+                    else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
+                             p->token != TK_COMMA && p->token != TK_RPAREN)
+                        parse_fail(p, DB_SYNTAX, "expected a boolean for FULL");
+                    else s->vacuum_indexed |= DB_VACUUM_FULL;
+                    continue;
+                }
                 /* BACKGROUND: the writer goes on while it runs (2). */
                 if (depth == 1 && take_keyword(p, "background")) {
-                    s->vacuum_indexed = 2;
-                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed = 0;
+                    s->vacuum_indexed = (s->vacuum_indexed & DB_VACUUM_FULL) | 2;
+                    if (take_keyword(p, "off") || take_keyword(p, "false")) s->vacuum_indexed &= DB_VACUUM_FULL;
                     else if (!take_keyword(p, "on") && !take_keyword(p, "true") &&
                              p->token != TK_COMMA && p->token != TK_RPAREN)
                         parse_fail(p, DB_SYNTAX, "expected a boolean for BACKGROUND");
@@ -20439,8 +20448,11 @@ static void transaction_statement(parser_t *p)
             } while (p->status == DB_OK && depth && p->token != TK_END);
             if (depth && p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unclosed VACUUM options");
         }
-        while (take_keyword(p, "full") || take_keyword(p, "freeze") || take_keyword(p, "verbose") ||
-               take_keyword(p, "analyze") || take_keyword(p, "analyse")) {}
+        for (;;) {
+            if (take_keyword(p, "full")) s->vacuum_indexed |= DB_VACUUM_FULL;
+            else if (!take_keyword(p, "freeze") && !take_keyword(p, "verbose") && !take_keyword(p, "analyze") &&
+                     !take_keyword(p, "analyse")) break;
+        }
         while (p->status == DB_OK && p->token == TK_NAME) {
             char *table;
             table = relation_name(p, NULL);

@@ -652,6 +652,13 @@ typedef struct client {
     int building;
     char build_table[128], build_index[128];
     size_t build_rows;
+    /* Its VACUUM waits for a paged writer's compaction in the background
+     * (db_vacuum_waits), which goes on between rounds and has ended once
+     * the counts of those finished and given up pass vacuum_ends; then the
+     * statement runs again (vacuum_ended: 1 finished, 2 given up, 3
+     * cancelled). */
+    int vacuuming, vacuum_ended;
+    unsigned long vacuum_ends, vacuum_finished;
     char zone_reported[64];         /* The TimeZone its ParameterStatus last gave. */
     /* Replication (a replica's connection, replication=dsadb at startup):
      * sending a base backup (WAL_BACKUP: its next page, its pages, the
@@ -851,7 +858,8 @@ static int holds_pipeline(const client_t *c)
  * transfer, the start of a connection, replies held, a close. */
 static int keeps_visit(const client_t *c)
 {
-    return c->consumed < c->in.used || c->login_pending || c->building || c->closing || c->startup || c->auth ||
+    return c->consumed < c->in.used || c->login_pending || c->building || c->vacuuming || c->closing || c->startup ||
+           c->auth ||
            c->waits_for || c->walsender || c->copy || (c->held.used && !holds_pipeline(c)) || c->sync_wait;
 }
 
@@ -2528,9 +2536,9 @@ static int activity_of(void *user, size_t index, db_activity_t *out)
             return 1;
         }
     }
-    if (c == s->running || c->building || c->engine_job) {
-        /* Running (here or on an engine thread), or building its index
-         * between the rounds. */
+    if (c == s->running || c->building || c->vacuuming || c->engine_job) {
+        /* Running (here or on an engine thread), or building its index or
+         * compacting between the rounds. */
         out->state = "active";
         out->xact_start = c->xact_start ? c->xact_start : c->query_start;
     } else if (c->waits_for || (c->in.used > c->consumed && !c->copy)) {
@@ -2713,6 +2721,33 @@ static void wake_waiters(server_t *s, client_t *c)
             visit_client(s, w);
         } else if (w->waits_for) left = 1;
     s->waiting = left;
+}
+
+/* VACUUM of a paged writer, its compaction in the background
+ * (db_vacuum_waits): the connection waits, the compaction going on
+ * between the rounds, until it ends. */
+static int vacuum_waits(server_t *s, client_t *c, db_stmt_t *stmt)
+{
+    db_compaction_stats_t stats;
+    if (!db_vacuum_waits(stmt)) return 0;
+    (void)db_compaction_stats(s->db, &stats);
+    c->vacuum_ends = stats.finished + stats.abandoned;
+    c->vacuum_finished = stats.finished;
+    c->vacuuming = 1;
+    c->busy = 1;
+    return 1;
+}
+
+/* The VACUUM again, its compaction ended: done, or the ordinary way;
+ * kept for its next run should this one wait (vacuum_taken). */
+static void vacuum_again(client_t *c, db_stmt_t *stmt)
+{
+    if (c->vacuum_ended) db_vacuum_resume(stmt, c->vacuum_ended == 1 ? 1 : c->vacuum_ended == 3 ? -1 : 0);
+}
+
+static void vacuum_taken(client_t *c, db_stmt_t *stmt)
+{
+    if (c->vacuum_ended && stmt && !db_vacuum_resumes(stmt)) c->vacuum_ended = 0;
 }
 
 /* A statement failed with DB_BUSY: another session's transaction holds
@@ -3513,7 +3548,16 @@ again:
             return 0;
         }
     }
+    vacuum_again(c, stmt);
     status = db_execute(stmt);
+    vacuum_taken(c, stmt);
+    if (status == DB_BUSY && resumable && vacuum_waits(s, c, stmt)) {
+        /* VACUUM of a paged writer: compacted between rounds; the
+         * statement runs again once that ends. */
+        if (shaped) db_reset(stmt);
+        else db_finalize(stmt);
+        return -1;
+    }
     if (status != DB_OK && status == DB_BUSY && resumable &&
         db_index_build_of(stmt, c->build_table, sizeof(c->build_table), c->build_index, sizeof(c->build_index))) {
         /* CREATE INDEX CONCURRENTLY: the index is built between rounds,
@@ -4184,7 +4228,15 @@ static int start_portal(server_t *s, client_t *c, portal_t *p, const char *sql)
     /* Again after a wait: with the names it began with (another
      * connection's login, say, came meanwhile). */
     if (c->rerun) db_keep_names(p->stmt);
+    vacuum_again(c, p->stmt);
     status = db_execute(p->stmt);
+    vacuum_taken(c, p->stmt);
+    if (status == DB_BUSY && vacuum_waits(s, c, p->stmt)) {
+        /* VACUUM of a paged writer: compacted between rounds; the
+         * Execute runs again once that ends. */
+        settle_owner(s, c);
+        return 0;
+    }
     if (status == DB_BUSY &&
         db_index_build_of(p->stmt, c->build_table, sizeof(c->build_table), c->build_index, sizeof(c->build_index))) {
         /* CREATE INDEX CONCURRENTLY: built between rounds; the Execute
@@ -7483,10 +7535,12 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
          * waits for is open, or the store is being rewritten and this one
          * would start a transaction: only startup goes on. */
         if (!c->startup && !c->walsender &&
-            ((s->owner && s->owner != c) || c->waits_for || c->building || (s->draining && !c->in_transaction))) {
+            ((s->owner && s->owner != c) || c->waits_for || c->building || c->vacuuming ||
+             (s->draining && !c->in_transaction))) {
             /* What came waits for another transaction (its own index's
-             * build is none): from now until it runs (profile_start). */
-            if (!c->building && !c->blocked_us && c->in.used > c->consumed) c->blocked_us = now_us();
+             * build or compaction is none): from now until it runs
+             * (profile_start). */
+            if (!c->building && !c->vacuuming && !c->blocked_us && c->in.used > c->consumed) c->blocked_us = now_us();
             return 1;
         }
         if (c->login_pending) {
@@ -8522,7 +8576,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
     while (!stopping) {
         client_t *c, **at;
         size_t n;
-        int pending, budget, wait_ms, sweep, closing;
+        int pending, budget, wait_ms, sweep, closing, vacuums;
         long round_at;
         /* pg_stat_reset() ran: what the server measures starts again. */
         if (server.profile && db_stats_reset_time(db) != server.profile->reset_at) profile_reset(&server);
@@ -8573,6 +8627,29 @@ int db_serve(db_t *db, const db_server_options_t *options)
                 c->building = 0;
                 server.woken = 1;
             } else pending = 1;
+        }
+        /* VACUUM of a paged writer: its compaction in the background goes
+         * on between the rounds, in the database's own session, the
+         * commits of the rounds copied over to the new generation, which
+         * it switches to once caught up; then the statement runs again. */
+        vacuums = 0;
+        for (c = server.visit; c; c = c->visit_next) {
+            db_compaction_stats_t stats;
+            if (!c->vacuuming || c->closing) continue;
+            if (c->cancel_pending) {
+                c->cancel_pending = 0;
+                c->vacuuming = 0;
+                c->vacuum_ended = 3;
+                server.woken = 1;
+                continue;
+            }
+            if (!vacuums && !server.owner && db_session_use(db, NULL) == DB_OK) db_compaction_poll(db);
+            (void)db_compaction_stats(db, &stats);
+            if (stats.finished + stats.abandoned != c->vacuum_ends || !stats.running) {
+                c->vacuuming = 0;
+                c->vacuum_ended = stats.finished != c->vacuum_finished ? 1 : 2;
+                server.woken = 1;
+            } else vacuums = 1;
         }
         /* Logical replication's subscriptions (logical.c). */
         subscribers_sync(&server);
@@ -8837,6 +8914,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
             }
         if (server.woken) pending = 1;
         server.woken = 0;
+        /* A compaction a VACUUM waits for: its child's word, its slices. */
+        if (vacuums && wait_ms > 5) wait_ms = 5;
         /* A replica waiting to connect again; records a socket held back. */
         if (server.replica && !server.upstream && wait_ms > 500) wait_ms = 500;
         /* Failover: the lease's keepalives and the election clock. */

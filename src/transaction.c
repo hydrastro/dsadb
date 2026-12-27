@@ -322,9 +322,24 @@ db_status_t db_control(db_stmt_t *stmt)
     if ((stmt->kind == ST_VACUUM || stmt->kind == ST_CHECKPOINT) && db->hidden)
         return db_fail_state(db, "25001", DB_STATE, 0,
                              "VACUUM and CHECKPOINT cannot run in a REPEATABLE READ transaction that hides later commits");
-    if (stmt->kind == ST_VACUUM)
-        return stmt->vacuum_indexed == 2 ? db_vacuum_background(db) :
-               stmt->vacuum_indexed ? db_vacuum_indexed(db) : db_vacuum(db);
+    if (stmt->kind == ST_VACUUM) {
+        int how, flags;
+        flags = stmt->vacuum_indexed;
+        how = flags & 3;
+        stmt->vacuum_indexed = how | (flags & DB_VACUUM_FULL);
+        /* Run again after the compaction it waited for (db_vacuum_waits). */
+        if (flags & DB_VACUUM_FINISHED) return DB_OK;
+        if (flags & DB_VACUUM_CANCELLED)
+            return db_fail_state(db, "57014", DB_STATE, 0, "canceling statement due to user request");
+        /* The server (whose statements run again): a plain VACUUM compacts
+         * in the background, the other connections going on, and waits. */
+        if (!(flags & (DB_VACUUM_GIVEN_UP | DB_VACUUM_FULL)) && !how && db->concurrent_builds && !db->hidden &&
+            db_vacuum_concurrently(db)) {
+            stmt->vacuum_indexed |= DB_VACUUM_WAITING;
+            return db_fail(db, DB_BUSY, 0, "VACUUM waits for its compaction in the background");
+        }
+        return how == 2 ? db_vacuum_background(db) : how ? db_vacuum_indexed(db) : db_vacuum(db);
+    }
     if (stmt->kind == ST_CHECKPOINT) return db_checkpoint(db);
     if (stmt->kind == ST_PREPARE || stmt->kind == ST_DEALLOCATE) return db_prepared_statement(stmt);
     if (stmt->kind == ST_DISCARD) return db_discard_statement(stmt);

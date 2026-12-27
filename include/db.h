@@ -843,6 +843,19 @@ void db_set_concurrent_builds(db_t *db, int on);
 int db_index_build_of(db_stmt_t *stmt, char *table, size_t table_room, char *index, size_t index_room);
 db_status_t db_index_build_step(db_t *db, const char *table, const char *index, size_t budget, int *done);
 void db_index_build_cancel(db_t *db, const char *table, const char *index);
+/* VACUUM the same way: on a paged writer that can compact in the
+ * background (db_vacuum_background), a VACUUM starts the compaction, or
+ * takes one already running, and fails with DB_BUSY; db_vacuum_waits says
+ * so. Between statements db_compaction_poll copies the commits made since
+ * over to the new generation and switches to it once caught up, the other
+ * connections committing meanwhile, until db_compaction_stats counts it
+ * finished or given up. Then db_vacuum_resume(stmt, 1) before the
+ * statement runs again makes it return at once (0: it compacts the
+ * ordinary way; -1: it fails, cancelled). */
+int db_vacuum_waits(const db_stmt_t *stmt);
+void db_vacuum_resume(db_stmt_t *stmt, int finished);
+int db_vacuum_resumes(const db_stmt_t *stmt);  /* Still to take what db_vacuum_resume gave it. */
+void db_compaction_poll(db_t *db);
 /* A live database's log has outgrown its data (the setting compact_ratio):
  * db_compact rewrites the store as VACUUM does, with no transaction open
  * or parked (DB_BUSY otherwise). A commit does it by itself when it can;

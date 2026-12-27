@@ -555,6 +555,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/prepared_waits.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/server_profile.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/background_server.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/vacuum_server.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/pgoutput.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/debezium.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/standby_log.py $(abspath $(BUILD_DIR)/dsadb)

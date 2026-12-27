@@ -1106,6 +1106,10 @@ int db_txn_concurrent(const db_stmt_t *stmt)
     case ST_OPEN_CURSOR: case ST_CLOSE_CURSOR: case ST_MOVE_CURSOR: case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA:
     case ST_MAINTENANCE: case ST_COPY_OUT:
         return 1;
+    case ST_VACUUM:
+        /* Run again once its compaction finished (db_vacuum_resume), it
+         * changes nothing. */
+        return (stmt->vacuum_indexed & (DB_VACUUM_FINISHED | DB_VACUUM_CANCELLED)) != 0;
     default:
         return 0;
     }

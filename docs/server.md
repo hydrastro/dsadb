@@ -580,6 +580,46 @@ transactions during builds and compares every key's rows through the
 index with a scan's; and the refusals, cancels and `kill -9` at random
 moments.
 
+## VACUUM while others write
+
+```sql
+VACUUM;        -- the store compacts while the other connections commit
+VACUUM FULL;   -- the ordinary compaction: they wait
+```
+
+In the server, `VACUUM` compacts the store
+[in the background](live-storage.md#compact-in-the-background), as
+`VACUUM (BACKGROUND)` does: a forked child writes the store's image while
+the other connections go on committing, the server copies their commits
+over to the new generation between its rounds and switches to it once
+caught up, and the connection that asked waits (`pg_stat_activity` shows
+it `active`) and gets `VACUUM` once the new generation is published. It
+counts as a manual VACUUM in `pg_stat_user_tables`. A `VACUUM` that finds
+a compaction running waits for that one, and two at once wait for one.
+`VACUUM FULL` (or `VACUUM (FULL)`) compacts the ordinary way, holding every
+other statement back until it ends, and packs the slots of deleted rows,
+which the background compaction keeps in memory (up to as many as the
+live rows; past that a `VACUUM` is the ordinary one too).
+
+As any `VACUUM`, it waits for open transactions to end before it starts.
+A schema change while it waits gives its compaction up, and the `VACUUM`
+then compacts the ordinary way; a cancel fails it with 57014, the
+compaction going on by itself. Where the store cannot compact in the
+background (rows evicted to their file, a base backup being taken, a
+change stream whose consumer does not follow), `VACUUM` is the ordinary
+one. A crash at any step leaves the store as committed, in the old
+generation or the new one.
+
+Over a million rows here, half of them updated since the last compaction,
+a `VACUUM` took 0.15 to 0.25 s while another connection committed 850 to
+1,000 single-row updates, the slowest in 18 ms; `VACUUM FULL` took 0.25 s
+and held the updates back for all of it. tests/vacuum_server.py runs
+connections committing their own keys through VACUUMs, two VACUUMs at
+once, one during a running compaction, a schema change and a cancel while
+one waits, engine threads reading through the switch, and the server
+stopped at each step of the compaction, every acknowledged commit there
+when it starts again.
+
 ## Replication, hot standbys and point-in-time recovery
 
 ```sh

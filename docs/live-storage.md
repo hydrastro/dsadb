@@ -19,7 +19,7 @@ after forking. Calls on a handle require external serialization.
 | RELEASE [SAVEPOINT] name | Releases the latest matching savepoint and its descendants. |
 | COMMIT [WORK] | Emits the transaction's change records and calls the DSA WAL sync. A successful sync acknowledges the commit. |
 | ROLLBACK [WORK] or close | Discards uncommitted changes. Closing first requires all statements to be finalized. |
-| VACUUM | Rewrites the live catalog and rows through the WAL, packs deleted slots, then checkpoints. Requires an idle database. |
+| VACUUM | Rewrites the live catalog and rows through the WAL, packs deleted slots, then checkpoints. Requires an idle database. In the server it compacts [in the background](#compact-in-the-background) while the other connections commit; `VACUUM FULL` is the ordinary one there. |
 | VACUUM (INDEXED) | Also publishes a [live index](live-index.md) for subsequent paged opens. |
 | CHECKPOINT | Copies committed pages to the home store and restarts the WAL. Requires an idle live database. |
 
@@ -116,7 +116,10 @@ journal and DSA allocations share the configured memory budget.
 
 Two kinds of work compact a store. Explicit work (`VACUUM`, `CHECKPOINT`,
 `--rebuild-live-index`) is synchronous: the statement returns once the
-rewrite is done, and the writer waits for it. The automatic compaction
+rewrite is done, and the writer waits for it. In the server, a `VACUUM`
+returns once the rewrite is done too, but the rewrite runs in the
+background and the other connections go on
+([VACUUM while others write](server.md#vacuum-while-others-write)). The automatic compaction
 that `compact_ratio` starts after a commit runs in the
 [background](#compact-in-the-background) instead, unless
 `compaction_background = off`, which makes it wait as VACUUM does.
@@ -172,7 +175,10 @@ before its own. A `VACUUM` packs the slots and they are the store's again;
 once the tables hold more holes than live rows, the next compaction is
 such a `VACUUM`.
 
-`VACUUM (BACKGROUND)` starts one at once and returns. `VACUUM` gives a
+`VACUUM (BACKGROUND)` starts one at once and returns. In the server a
+`VACUUM` starts one, or takes the one running, and returns once it is
+published ([VACUUM while others write](server.md#vacuum-while-others-write)).
+Elsewhere, and as `VACUUM FULL` in the server, `VACUUM` gives a
 background compaction up and compacts as above, as do a schema change or a
 truncation while one runs, and a child that fails or dies: its files go and
 the store stays as committed. Closing the database waits for the child and

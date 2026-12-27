@@ -235,8 +235,11 @@ privileges and policies and ranks exactly.
   new base and its tree go into the store's next generation of files,
   published by one rename, while readers keep the generation they
   opened and its files go when they close; `compact_ratio` runs it by
-  itself, and a kill at any step leaves one generation. Left: the
-  writer's own commits wait while the new base is built.
+  itself, and a kill at any step leaves one generation. A writer goes on
+  committing through `VACUUM (BACKGROUND)`, and in the server a plain
+  [VACUUM](server.md#vacuum-while-others-write) compacts in the
+  background while the other connections commit, the statement waiting
+  for the switch (`VACUUM FULL` is the ordinary one).
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads, a large statement stages its rows
   [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)

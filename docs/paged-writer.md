@@ -344,7 +344,11 @@ table in 0.16 s instead of 0.53 s.
 new base; readers do not wait. The automatic compaction and `VACUUM
 (BACKGROUND)` build it in a forked child instead, while the writer goes
 on committing, and then carry its commits over to the new slots
-([background compaction](live-storage.md#compact-in-the-background)).
+([background compaction](live-storage.md#compact-in-the-background)): a
+writer whose commits must go on runs `VACUUM (BACKGROUND)` and reads
+`compaction_stats` for the end. In the server, a plain `VACUUM` compacts
+so and waits for it while the other connections commit
+([VACUUM while others write](server.md#vacuum-while-others-write)).
 
 ## Offline migration and compaction
 
