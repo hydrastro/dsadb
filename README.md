@@ -6,9 +6,10 @@
 </p>
 
 <p align="center">
-  <b>An embedded relational database in strict C89, built on <a href="https://github.com/hydrastro/dsa">dsa</a>.</b><br>
-  In memory or durable on disk, larger than memory when it has to be,<br>
-  fluent in SQL:2023 and in PostgreSQL's wire protocol.
+  <b>An embedded multi-model database in strict C89, built on <a href="https://github.com/hydrastro/dsa">dsa</a>.</b><br>
+  SQL:2023, graphs, documents, wide columns, cubes and key-value maps over the same rows,<br>
+  in memory or durable on disk, larger than memory when it has to be,<br>
+  and fluent in PostgreSQL's wire protocol.
 </p>
 
 <p align="center">
@@ -24,25 +25,37 @@
 
 ## Why dsadb
 
+- **One engine, many models.** SQL, GQL on property graphs, CQL with
+  Cassandra's protocol, MongoDB's document calls, MDX on cubes and
+  key-value maps all compile into the same plans, over the same rows,
+  indexes and transactions. A change made through one is there for the
+  others at once.
 - **Fast.** Queries compile to bytecode that runs over dsa's hash maps, trees
   and vectors. In the complete benchmark it answers faster than SQLite in 83
   of 84 queries, and than PostgreSQL and MariaDB in every one.
 - **Durable.** A live database is a directory: a write-ahead log synced at
-  every commit, checkpoints, a store that compacts itself, and recovery that
-  is tested by crashing it.
+  every commit, checkpoints, compaction in the background while you go on
+  writing, and recovery that is tested by crashing it. Encrypted page by
+  page and compressed, if you ask.
 - **Larger than memory.** Past its memory limit, rows move to a heap file
-  that a buffer pool caches under LRU, FIFO, CLOCK or SIEVE.
+  that a buffer pool caches under LRU, FIFO, CLOCK or SIEVE. A paged writer
+  commits small transactions to indexed stores of any size, keeps its recent
+  changes in an LSM-style tail written out by a background process, and
+  spills transactions larger than memory to disk.
 - **Fluent.** Most of SQL:2023's relational language, from window functions
-  and recursive queries to MATCH_RECOGNIZE, temporal tables and SQL/PSM.
+  and recursive queries to MATCH_RECOGNIZE, temporal tables and SQL/PSM;
+  JSONB with PostgreSQL's jsonpath, and vectors with HNSW indexes.
 - **Speaks PostgreSQL.** psql, libpq, psycopg, JDBC and pgbench connect to
-  `dsadb --serve`; PostgreSQL's and MySQL's dumps load as they are written.
+  `dsadb --serve`; PostgreSQL's and MySQL's dumps load as they are written,
+  and PostgreSQL's subscribers and Debezium follow its logical replication.
 - **A shell of its own.** `dsadb shop` opens psql's shell on the database,
   with no server; `dsadb postgresql://...` takes it to any PostgreSQL server.
   Its output is psql's byte for byte, from `\x` to `\d+`, with history,
   Tab completion and colors, and without readline or libpq.
-- **Tunable to the bone.** Every trade-off is a setting: seven hash maps and
-  seven ordered structures to choose from, and pessimistic, optimistic or
-  adaptive concurrency control per session.
+- **Tunable to the bone.** Every trade-off is a setting, with a build-time
+  default: seven hash maps and seven ordered structures to choose from,
+  pessimistic, optimistic or adaptive concurrency control per session, row
+  or column storage per table, commits synced at once or a moment later.
 
 ## Quick start
 
@@ -71,81 +84,64 @@ directory to `dsadb` and you are in its shell:
 ./build/dsadb shopdb -At -c "SELECT count(*) FROM orders"  # scripts, as with psql
 ```
 
-Serve it to PostgreSQL's clients, the shell among them:
+Serve it to PostgreSQL's clients, the shell among them, and to Cassandra's:
 
 ```sh
-./build/dsadb --database shopdb --serve --port 5433
+./build/dsadb --database shopdb --serve --port 5433 --cql-port 9042
 ./build/dsadb -h localhost -p 5433 -d shopdb               # or psql, with the same options
+```
+
+The same rows answer every language, in the same shell:
+
+```sql
+CREATE TABLE person(id INT PRIMARY KEY, name TEXT, age INT);
+CREATE TABLE knows(id INT PRIMARY KEY, a INT, b INT);
+CREATE PROPERTY GRAPH friends
+  VERTEX TABLES (person KEY (id) LABEL person PROPERTIES (name, age))
+  EDGE TABLES (knows KEY (id) SOURCE KEY (a) REFERENCES person (id)
+               DESTINATION KEY (b) REFERENCES person (id) LABEL knows);
+INSERT INTO person VALUES (1, 'ann', 34), (2, 'bob', 29), (3, 'cy', 41);
+INSERT INTO knows VALUES (1, 1, 2), (2, 2, 3);
+
+USE friends
+MATCH (a {name: 'ann'})-[:knows]->{1,3}(b) RETURN b.name, b.age;   -- GQL: bob and cy
+
+db.createCollection("events");                                     -- MongoDB's calls
+db.events.insertOne({kind: "login", user: "ann"});
+SELECT JSON_VALUE(doc, '$.kind') FROM events;                      -- the same rows, in SQL
 ```
 
 Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 [include/db.h](include/db.h)), or import the Python module (`make python`, or
-`nix build .#dsadb-python`):
+`nix build .#dsadb-python`), which also hands rows to pyarrow, polars and
+pandas as Arrow streams:
 
 <p align="center">
   <img src="docs/images/python.gif" alt="Python: a million rows of about 200 MB loaded into a database limited to 64 MB of memory, then counted and looked up" width="820">
 </p>
 
 Build the standalone C library with `nix build .#dsadb-embedded`.
-Run `nix run .#benchmark-hybrid -- --quick` for a checked [hybrid search
-comparison](docs/hybrid-search.md) and latency plot. Hybrid search, which
-intersects range, text and point indexes, is on by default
-(`SET hybrid_search = off` compares against single-index plans).
-Use `nix run .#benchmark-window-hybrid -- --matrix` to check regional
-totals and measure memory and CPU time across point updates. Pass
-`--selectivity` to compare [nearest matches per region](docs/hybrid-search.md#nearest-matches-per-region)
-across different price ranges and map areas.
 
-Run `nix run .#benchmark-indexed` to compare [indexed snapshots](docs/indexed-snapshots.md)
-with ordinary paged snapshots. The report includes a plot of reopen time,
-peak engine memory and file size.
-
-Run `nix run .#benchmark-live-index` to compare [live indexed recovery](docs/live-index.md)
-with ordinary replay before and after updates. The report includes both dense
-and shuffled primary keys, verified queries, SVG plots and raw timings.
-
-Run `nix run .#benchmark-paged-writer` to compare [paged writes](docs/paged-writer.md)
-with the resident writer. The offline report plots elapsed time and peak
-memory for the same durable transaction on identical indexed databases.
-
-Run `nix run .#benchmark-paged-spill` to compare commit and rollback for
-[transactions larger than memory](docs/paged-writer.md#transactions-larger-than-the-memory-limit).
-The report separates staging time, completion time, engine memory and temporary writes.
-
-Run `nix run .#benchmark-kv` to compare [integer maps](docs/integer-maps.md)
-with SQL for single and batch reads, put and compare-exchange.
-The report also compares autocommit with [atomic batches](docs/integer-maps.md#atomic-batches)
-and verifies each synchronous write stream on reopen.
-
-Run `nix run .#benchmark-expiry` to compare [deadline-aware reads](docs/integer-maps.md#key-expiry)
-with equivalent SQL and measure ordered cleanup on resident and paged writers.
-
-Run `nix run .#benchmark-ranges` to measure [ordered scans](docs/live-index.md#ordered-scan-benchmark)
-over sequential and shuffled keys. The offline report compares forward
-and reverse reads before and after live updates and deletes.
-
-Run `nix run .#benchmark-live-views` to see how [concurrent paged readers](docs/live-views.md)
-affect the writer. The offline report plots WAL growth and measures update latency,
-deferred checkpoints and the time to drain the WAL after readers close.
-
-On a closed live directory, [`--compact-paged`](docs/paged-writer.md#offline-migration-and-compaction)
-builds the first index or merges committed changes into a fresh base.
-Then use `--database DIR --paged-write` for small writes under a memory limit;
-`VACUUM` on that writer [compacts online](docs/paged-writer.md#online-compaction)
-while readers keep the files they opened.
+For stores much larger than memory, [`--compact-paged`](docs/paged-writer.md#offline-migration-and-compaction)
+builds an index on a closed live directory; `--database DIR --paged-write`
+then commits small transactions under a memory limit, readers in other
+processes open the same directory, and `VACUUM` on the writer
+[compacts online](docs/paged-writer.md#online-compaction) while they keep
+the files they opened.
 
 ## What is in it
 
 | Area | What you get |
 | --- | --- |
-| **Storage** | In memory, or durable in a live directory: write-ahead log, checkpoints, small commits sharing pages, compaction. Encryption at rest, page by page (ChaCha20-Poly1305), with keys changed in place; data files compressed (LZ4). Snapshots as single files, queried in place or loaded. A buffer pool for data larger than memory. SQL dumps, `COPY`, `LOAD DATA`, `INTO OUTFILE`. [More](docs/storage.md) |
-| **Transactions** | READ COMMITTED, REPEATABLE READ (snapshot isolation) and SERIALIZABLE (serializable snapshot isolation), all beside other sessions. Pessimistic, optimistic or adaptive concurrency control; deadlocks detected, or avoided with NO_WAIT, WAIT-DIE or WOUND-WAIT. Row and advisory locks, two-phase commit, transactional DDL. [More](docs/transactions.md) |
-| **SQL** | Window functions, recursive queries with SEARCH and CYCLE, MERGE, LATERAL, grouping sets, MATCH_RECOGNIZE, delta tables. System-versioned and application-time tables, assertions, domains, triggers, SQL/PSM functions and procedures, cursors, sequences, generated columns, arrays and multisets, collations, named time zones, regular expressions. Full-text search, vectors, spatial functions, partitioned tables, materialized views kept incrementally, foreign tables, roles, privileges and row-level security. [More](docs/sql.md) |
+| **Storage** | In memory, or durable in a live directory: write-ahead log, checkpoints, small commits sharing pages, compaction in the background while the writer commits. Encryption at rest, page by page (ChaCha20-Poly1305), with keys changed in place; data files compressed (LZ4). Snapshots as single files, queried in place or loaded. A buffer pool for data larger than memory, and a paged writer for indexed stores of any size, its recent changes in durable runs merged as they grow. SQL dumps, `COPY`, `LOAD DATA`, `INTO OUTFILE`, Arrow streams in and out. [More](docs/storage.md) |
+| **Transactions** | READ COMMITTED, REPEATABLE READ (snapshot isolation) and SERIALIZABLE (serializable snapshot isolation), all beside other sessions. Pessimistic, optimistic or adaptive concurrency control; deadlocks detected, or avoided with NO_WAIT, WAIT-DIE or WOUND-WAIT. Row and advisory locks, savepoints, two-phase commit whose prepared transactions wait on disk, transactional DDL, and one transaction across every model. [More](docs/transactions.md) |
+| **SQL** | Window functions, recursive queries with SEARCH and CYCLE, MERGE, LATERAL, grouping sets, MATCH_RECOGNIZE, delta tables. System-versioned and application-time tables, ledger tables, assertions, domains, triggers, SQL/PSM functions and procedures, cursors, sequences, generated columns, arrays and multisets, collations, named time zones, regular expressions. Full-text search, JSON and JSONB with PostgreSQL 16's jsonpath, vectors with HNSW indexes, spatial functions, partitioned tables, materialized views kept incrementally, foreign tables, roles, privileges and row-level security. [More](docs/sql.md) |
+| **Graphs** | Property graphs over ordinary tables: SQL/PGQ's `GRAPH_TABLE` and [GQL](docs/gql.md), with quantified paths, data changes, and shortest paths searched natively over a compressed adjacency. Graph analytics from C and Python: paths, components, closures, partitions, nearest vertices and topological rounds. [More](docs/property-graphs.md) |
+| **Other models** | [CQL](docs/cql.md) with Cassandra's native protocol: keyspaces, clustering order, counters, collections, tuples, user types, static columns, write times and TTLs for each cell and collection element; DataStax's driver and cqlsh connect. MongoDB's [document calls](docs/documents.md) compiled into SQL. [MDX](docs/mdx.md) on cubes declared over star schemas, answered from the tables or from aggregates kept up to date. Ordered [key-value maps](docs/integer-maps.md) with expiry and atomic batches. |
 | **Shell** | psql's shell, embedded or connected: aligned, expanded, unaligned and CSV output identical to psql's, `\d` and its kin, `\x`, `\timing`, `\watch`, `\copy`, `\gset`, variables, a pager. A line editor with history, reverse search, Tab completion, highlighting and bracketed paste. SCRAM, md5 and TLS connections to dsadb or PostgreSQL; Ctrl-C cancels on the server. [More](docs/shell.md) |
 | **Compatibility** | PostgreSQL's protocol, `pg_catalog`, `information_schema` and psql's `\d`. Cassandra's protocol for its drivers. PostgreSQL's and MySQL's dumps; syntax and functions from PostgreSQL, MySQL, Oracle (CONNECT BY, PIVOT, format models) and others. [More](docs/compatibility.md) |
-| **Languages** | SQL, and over the same rows and transactions: [GQL](docs/gql.md) on property graphs, [CQL](docs/cql.md) with Cassandra's protocol and cell TTLs, MongoDB's [document calls](docs/documents.md), and [MDX](docs/mdx.md) on cubes declared over star schemas. |
-| **Server** | SCRAM-SHA-256 passwords, TLS, group commit. Streaming replication with hot and synchronous standbys, archiving and point-in-time recovery, incremental base backups, rewinding an old primary, logical replication. `pg_stat_activity`, `pg_stat_statements`, cancelling and terminating, statement logs. [More](docs/server.md) |
-| **Tuning** | Runtime settings for what the engine trades off, and build-time defaults for all of them (`-DDSADB_DEFAULT_<NAME>=value`). A cost-based join order from statistics, bitmap OR scans, column mirrors for aggregates, parallel scans, simple queries at the speed of prepared ones. [More](docs/performance.md) |
+| **Server** | SCRAM-SHA-256 passwords, TLS, group commit; the sockets on I/O threads and reads on engine threads. Streaming replication with hot and synchronous standbys, automatic failover, archiving and point-in-time recovery, incremental base backups, rewinding an old primary. Logical replication through `pgoutput`, which PostgreSQL's subscribers and Debezium follow. `pg_stat_activity`, `pg_stat_statements`, cancelling and terminating, statement logs. [More](docs/server.md) |
+| **Tuning** | Runtime settings for what the engine trades off, and build-time defaults for all of them (`-DDSADB_DEFAULT_<NAME>=value`). A cost-based join order from statistics, bitmap OR scans, column mirrors for aggregates, parallel scans, simple queries at the speed of prepared ones. Smaller builds leave out graphs, vectors, text search and more (`make OMIT=...`). [More](docs/performance.md) |
 
 ## Performance
 
@@ -172,40 +168,74 @@ one-row commit took 2.1 ms, between MariaDB's 1.9 and PostgreSQL's 2.4.
 </picture>
 
 The numbers behind the charts, the C benchmark and the other measurements
-are in [docs/performance.md](docs/performance.md#benchmark-results).
+are in [docs/performance.md](docs/performance.md#benchmark-results). Each
+benchmark below checks its answers and writes a report:
+
+| Run | What it measures |
+| --- | --- |
+| `nix run .#benchmark-quick` | seven read workloads on dsadb, SQLite, PostgreSQL and MariaDB |
+| `nix run .#benchmark-durable` | committed write batches, synced |
+| `nix run .#benchmark-hybrid -- --quick` | [hybrid search](docs/hybrid-search.md) (range, text and point indexes intersected) against single-index plans |
+| `nix run .#benchmark-window-hybrid -- --matrix` | regional totals and [nearest matches per region](docs/hybrid-search.md#nearest-matches-per-region) across point updates |
+| `nix run .#benchmark-indexed` | [indexed snapshots](docs/indexed-snapshots.md) against paged ones: reopen time, memory and size |
+| `nix run .#benchmark-live-index` | [live indexed recovery](docs/live-index.md) against replay, on dense and shuffled keys |
+| `nix run .#benchmark-paged-writer` | [paged writes](docs/paged-writer.md) against the resident writer |
+| `nix run .#benchmark-paged-spill` | commits and rollbacks of [transactions larger than memory](docs/paged-writer.md#transactions-larger-than-the-memory-limit) |
+| `nix run .#benchmark-live-views` | how [paged readers](docs/live-views.md) in other processes affect the writer |
+| `nix run .#benchmark-ranges` | [ordered scans](docs/live-index.md#ordered-scan-benchmark) forward and back, before and after updates |
+| `nix run .#benchmark-kv` | [key-value maps](docs/integer-maps.md) against SQL, and [atomic batches](docs/integer-maps.md#atomic-batches) |
+| `nix run .#benchmark-expiry` | [deadline-aware reads](docs/integer-maps.md#key-expiry) and their cleanup |
 
 ## Documentation
+
+**Start here**
 
 | Guide | What it covers |
 | --- | --- |
 | [Building](docs/building.md) | Nix and Make builds, the demos, snapshots |
 | [Shell](docs/shell.md) | the interactive shell, on a database or a server |
 | [SQL](docs/sql.md) | the language, statement by statement |
+| [Embedding](docs/embedding.md) | the C API, Python (Arrow streams too), SQL/CLI, how dsa is used |
 | [Compatibility](docs/compatibility.md) | PostgreSQL's, MySQL's and other engines' SQL, drivers and tools |
-| [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
-| [Paged writes](docs/paged-writer.md) | small transactional writes to large indexed stores, savepoints and recovery |
-| [Integer maps](docs/integer-maps.md) | C and Python key-value access to integer, text, binary, JSON and numeric values: ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) over SQL tables |
-| [Live views](docs/live-views.md) | concurrent paged readers, a single paged writer, checkpoint pressure and WAL limits |
-| [Live indexes](docs/live-index.md) | indexed vacuum, offline rebuild, WAL replay and bulk lookups |
-| [Paged secondary keys](docs/paged-secondary.md) | experimental integer equality, ranges and IN lists, sparse edits, paged UNIQUE checks and benchmark |
-| [Indexed snapshots](docs/indexed-snapshots.md) | lazy paged open, B+ tree probes, recovery and benchmark |
-| [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, dumps |
-| [Server](docs/server.md) | the server, replication, backups, monitoring |
-| [Performance](docs/performance.md) | settings, structures, the optimizer, benchmarks |
-| [Hybrid search](docs/hybrid-search.md) | range, text, spatial and exact vector search, plans and benchmarks |
-| [Embedding](docs/embedding.md) | the C API, Python, SQL/CLI, how dsa is used |
-| [Tests](docs/testing.md) | the test suites |
-| [Architecture](docs/architecture.md) | the modules and their boundaries |
-| [Formats](docs/live-storage.md) | the live directory and the [snapshot format](docs/snapshot-format.md) |
-| [GQL](docs/gql.md) | queries and data changes over property graphs, next to SQL |
-| [Graph paths](docs/graph-paths.md) | batched minimum-hop paths and distances in C and Python, SQL multigraph reference and benchmarks |
-| [Graph topology](docs/graph-topology.md) | native dependency rounds, blocked vertices and a deterministic cycle witness |
-| [Engines and costs](docs/engines.md) | `dsadb_engines`: the engines behind every model, and the cost units the planner weighs them in |
+| [Server](docs/server.md) | the server, replication, failover, backups, two-phase commit, monitoring |
+
+**Models**
+
+| Guide | What it covers |
+| --- | --- |
+| [One transaction, every model](docs/multimodel.md) | how the models share rows, indexes and transactions |
+| [GQL](docs/gql.md) and [property graphs](docs/property-graphs.md) | queries and data changes over graphs declared on tables |
+| [Graph analytics](docs/graph-api.md) | paths, [components](docs/graph-components.md), [closures](docs/graph-closures.md), [partitions](docs/graph-partition.md), [nearest vertices](docs/graph-nearest.md) and [topology](docs/graph-topology.md), from C and Python |
+| [CQL](docs/cql.md) | Cassandra's query language and native protocol, for Cassandra's drivers |
 | [Documents](docs/documents.md) | MongoDB shell calls as statements: `db.users.find({age: {$gte: 30}})`, compiled into SQL |
-| [CQL](docs/cql.md) | Cassandra's query language: keyspaces, partitions and clustering order, counters, collections, Cassandra's tokens, and its native protocol for Cassandra's drivers |
-| [MDX](docs/mdx.md) | OLAP cubes over star schemas: `CREATE CUBE` with stored and calculated measures, MDX queries (calculated members, named sets, slicers, `NON EMPTY`, over a hundred functions) answered by SQL over the tables, and `DRILLTHROUGH` to the fact rows |
+| [JSON](docs/sql-json.md) | JSON text, SQL/JSON's constructors and JSONB with jsonpath |
+| [MDX](docs/mdx.md) | OLAP cubes over star schemas, MDX queries and `DRILLTHROUGH` to the fact rows |
+| [Key-value maps](docs/integer-maps.md) | C and Python access to integer, text, binary, JSON and numeric values: ordered scans, range deletion, atomic batches and [UTC expiry](docs/integer-maps.md#key-expiry) |
+| [Hybrid search](docs/hybrid-search.md) and [vectors](docs/vector-ann.md) | range, text, spatial and vector search, plans and benchmarks |
+
+**Storage and scale**
+
+| Guide | What it covers |
+| --- | --- |
+| [Storage](docs/storage.md) | live directories, snapshots, the buffer pool, encryption, compression, dumps |
+| [Transactions](docs/transactions.md) | isolation levels, schedulers, locks |
+| [Paged writes](docs/paged-writer.md) | small transactional writes to large indexed stores, durable runs, compaction, transactions larger than memory |
+| [Live views](docs/live-views.md) | concurrent paged readers, a single paged writer, checkpoint pressure and WAL limits |
+| [Live indexes](docs/live-index.md) and [indexed snapshots](docs/indexed-snapshots.md) | indexed vacuum, rebuilds, replay, lazy opens and bulk lookups |
+| [Paged secondary keys](docs/paged-secondary.md) | experimental equality, ranges, IN lists, text search and UNIQUE checks on paged tables |
+| [Formats](docs/live-storage.md) | the live directory and the [snapshot format](docs/snapshot-format.md) |
+
+**Inside**
+
+| Guide | What it covers |
+| --- | --- |
+| [Performance](docs/performance.md) | settings, structures, the optimizer, benchmarks |
+| [Engines and costs](docs/engines.md) | `dsadb_engines`: the engines behind every model, and the cost units the planner weighs them in |
+| [Architecture](docs/architecture.md) | the modules and their boundaries |
+| [Identity](docs/identity.md) | how row IDs, stream positions and stores keep their identity across writes, rewrites and forks |
 | [Build profiles](docs/build-profiles.md) | `make OMIT=...`: builds without GQL, graph search, periods, spatial, text, vectors or key-value |
-| [Roadmap](docs/roadmap.md) | what is still open |
+| [Tests](docs/testing.md) | the test suites and the release gate |
+| [Roadmap](docs/roadmap.md) | what each area does now, and the little that is left |
 
 ## Tests
 
@@ -223,8 +253,8 @@ nix flake check            # the Nix build, which runs make test test-differenti
 ## Layout
 
 ```text
-src/              the engine, the command line, the shell and the server
-include/          db.h (the C API) and sqlcli.h (SQL/CLI)
+src/              the engine, the command line, the shell and the servers
+include/          db.h (the C API), db_arrow.h and sqlcli.h (SQL/CLI)
 bindings/python/  the Python module
 tests/            C and Python suites
 bench/            benchmarks against SQLite, PostgreSQL and MariaDB
