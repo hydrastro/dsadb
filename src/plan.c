@@ -4016,6 +4016,13 @@ static db_expr_t *text_match(db_stmt_t *s, db_expr_t *expr, size_t column, const
     return expr;
 }
 
+/* The operators a JSONB index answers (jsonb_match). */
+static int jsonb_operator(int op)
+{
+    return op == OP_JSONB_CONTAINS || op == OP_JSONB_EXISTS || op == OP_JSONB_EXISTS_ANY || op == OP_JSONB_EXISTS_ALL ||
+           op == OP_JSONB_PATH_EXISTS || op == OP_JSONB_PATH_MATCH;
+}
+
 /* A conjunct j @> b, j ? k, j ?| keys or j ?& keys (or their functions)
  * whose j reads the column (or the expression an index keeps in it), its
  * other side fixed for one run: what a JSONB index answers. */
@@ -4071,7 +4078,9 @@ static int tsvector_column(db_stmt_t *s, size_t column, const db_expr_t *key)
 /* A WHERE's text searches on an expression that an index of tsvectors
  * keeps read the index's hidden column instead, which holds the
  * expression's value: a row's check then parses its stored tsvector
- * rather than splitting its document again. Through AND, OR and NOT. */
+ * rather than splitting its document again. So do JSONB operators on an
+ * expression an index keeps as JSONB (CQL's indexes of elements): the
+ * stored document, not one made again. Through AND, OR and NOT. */
 static size_t stored_vectors(db_stmt_t *s, db_expr_t *expr, const hidden_key_t *keys, size_t key_count,
                              size_t depth)
 {
@@ -4083,11 +4092,13 @@ static size_t stored_vectors(db_stmt_t *s, db_expr_t *expr, const hidden_key_t *
         return stored_vectors(s, expr->left, keys, key_count, depth + 1) +
                stored_vectors(s, expr->right, keys, key_count, depth + 1);
     if (expr->op == OP_NOT) return stored_vectors(s, expr->left, keys, key_count, depth + 1);
-    if (expr->op != OP_TS_MATCH || !expr->left || expr->left->op == OP_COLUMN) return 0;
+    if ((expr->op != OP_TS_MATCH && !jsonb_operator(expr->op)) || !expr->left || expr->left->op == OP_COLUMN)
+        return 0;
     for (i = 0; i < key_count; i++) {
-        if (keys[i].column >= s->left_width || !tsvector_column(s, keys[i].column, keys[i].expr) ||
-            !same_tree(s, expr->left, keys[i].expr, 0)) continue;
+        if (keys[i].column >= s->left_width || !same_tree(s, expr->left, keys[i].expr, 0)) continue;
         col = (const db_column_t *)ds_vec_at(&s->table->columns, keys[i].column);
+        if (expr->op == OP_TS_MATCH ? !tsvector_column(s, keys[i].column, keys[i].expr) : col->type != DB_JSONB)
+            continue;
         v = expr->left;
         v->op = OP_COLUMN;
         v->left = v->right = NULL;
@@ -4165,7 +4176,7 @@ static int reads_text_search(const db_expr_t *expr, size_t depth)
     if (expr->op == OP_AND || expr->op == OP_OR)
         return reads_text_search(expr->left, depth + 1) || reads_text_search(expr->right, depth + 1);
     if (expr->op == OP_NOT) return reads_text_search(expr->left, depth + 1);
-    return expr->op == OP_TS_MATCH;
+    return expr->op == OP_TS_MATCH || (jsonb_operator(expr->op) && expr->left && expr->left->op != OP_COLUMN);
 }
 
 /* Whether an index keeps an ordered view (order none, or USING hash

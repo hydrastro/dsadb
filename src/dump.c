@@ -113,6 +113,35 @@ static void put_text_literal(dump_t *d, const char *text, size_t size)
     db_sql_text_literal(&d->b, text, size);
 }
 
+/* A materialized view's WITH (primary_key = ..., its key layout's, and a
+ * CQL view's cql_view = ...), when its table has a key (matview.c). */
+static void view_parameters(dump_t *d, const char *key, const db_table_t *t)
+{
+    db_sql_text_t list;
+    db_text_t base, where_clause;
+    size_t columns[DB_MAX_COLUMNS], n, i;
+    n = t ? db_primary_columns(t, columns) : 0;
+    if (!n) return;
+    memset(&list, 0, sizeof(list));
+    list.db = d->db;
+    db_sql_put(&list, "(");
+    for (i = 0; i < n; i++) {
+        if (i) db_sql_put(&list, ", ");
+        db_sql_quoted(&list, ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[i]))->name, '"');
+    }
+    db_sql_put(&list, ")");
+    put(d, " WITH (primary_key = ");
+    put_text_literal(d, list.data ? list.data : "", list.size);
+    db_free(d->db, list.data);
+    if (list.failed && d->status == DB_OK) d->status = db_alloc_error(d->db);
+    if (d->status == DB_OK) d->status = db_key_layout_ddl(d->db, t, &d->b);
+    if (db_cql_view_of(d->db, key, &base, &where_clause)) {
+        put(d, ", cql_view = ");
+        put_text_literal(d, where_clause.data, where_clause.size);
+    }
+    put(d, ")");
+}
+
 /* ---- rows of hidden tables -------------------------------------------- */
 
 typedef struct rows {
@@ -632,6 +661,7 @@ static void definition(dump_t *d, const object_t *o)
         incremental = db_is_incremental(d->db, o->key);
         put(d, incremental ? "CREATE INCREMENTAL MATERIALIZED VIEW " : "CREATE MATERIALIZED VIEW ");
         put_key(d, o->key);
+        view_parameters(d, o->key, t);
         put(d, " AS ");
         put(d, o->text ? o->text : "");
         if (incremental) put(d, " WITH NO DATA");
@@ -1241,9 +1271,11 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
         o = &d.objects[d.order[i]];
         if (o->kind == OBJ_TABLE) table_rows(&d, o);
     }
+    /* A materialized view's own indexes too (an incremental view's for
+     * keeping it are made with it). */
     for (i = 0; d.status == DB_OK && i < d.count; i++) {
         o = &d.objects[d.order[i]];
-        if (o->kind != OBJ_TABLE) continue;
+        if (o->kind != OBJ_TABLE && o->kind != OBJ_MATVIEW) continue;
         d.status = db_table_ddl_parts(db, o->key, o->t, &d.b, DB_DDL_INDEXES);
         flush(&d);
     }

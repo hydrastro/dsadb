@@ -1,7 +1,8 @@
 """Materialized views: random changes to the base tables, refreshes inside
 and outside transactions, rollbacks, saves and reopenings; after each
 step the view holds what its query returned at its last refresh. Then
-the rules: what may change a materialized view and what may not."""
+the rules: what may change a materialized view and what may not; and
+views with a primary key and its layout, reopened, dumped and restored."""
 import glob
 import importlib.util
 import os
@@ -154,8 +155,68 @@ def rules():
     fails(db, "REFRESH MATERIALIZED VIEW totals", "42809")
 
 
+def keyed(directory):
+    """WITH (primary_key = ..., partition_key = ..., clustering_order =
+    ...): a view's table with a key, kept across refreshes and changes,
+    dumped with it; a key its rows break fails. CREATE TABLE AS takes one
+    too, its columns NOT NULL."""
+    global checks
+    path = os.path.join(directory, "keyed")
+    db = dsadb.connect(live=path)
+    db.execute("CREATE TABLE ev (id INTEGER PRIMARY KEY, dev INTEGER, at INTEGER, v TEXT)")
+    db.execute("INSERT INTO ev VALUES (1, 7, 1, 'a'), (2, 7, 2, 'b'), (3, 8, 1, 'c')")
+    db.execute("CREATE INCREMENTAL MATERIALIZED VIEW by_dev WITH (primary_key = '(dev, at, id)', "
+               "partition_key = '(dev)', clustering_order = '(at DESC, id ASC)', fillfactor = 90) AS "
+               "SELECT dev, at, id, v FROM ev WHERE dev IS NOT NULL AND at IS NOT NULL")
+    db.execute("CREATE MATERIALIZED VIEW by_v WITH (primary_key = '(v)') AS SELECT v, id FROM ev")
+    assert db.execute("SELECT constraint_type FROM information_schema.table_constraints WHERE table_name = "
+                      "'by_dev'") == [("PRIMARY KEY",)]
+    db.execute("INSERT INTO ev VALUES (4, 7, 3, 'd')")
+    db.execute("UPDATE ev SET at = 9 WHERE id = 1")
+    assert sorted(db.execute("SELECT * FROM by_dev")) == [(7, 2, 2, "b"), (7, 3, 4, "d"), (7, 9, 1, "a"),
+                                                          (8, 1, 3, "c")]
+    db.execute("SET language = cql")
+    assert db.execute("SELECT at, id FROM by_dev WHERE dev = 7") == [(9, 1), (3, 4), (2, 2)], "its key layout"
+    db.execute("SET language = sql")
+    db.execute("INSERT INTO ev VALUES (5, 9, 1, 'a')")
+    fails(db, "REFRESH MATERIALIZED VIEW by_v", "23505")
+    db.execute("DROP MATERIALIZED VIEW by_v")
+    fails(db, "CREATE INCREMENTAL MATERIALIZED VIEW dup WITH (primary_key = '(dev)') AS SELECT dev, id FROM ev",
+          "23505")
+    fails(db, "CREATE MATERIALIZED VIEW bad WITH (partition_key = '(v)') AS SELECT v FROM ev", "42P16")
+    fails(db, "CREATE MATERIALIZED VIEW bad WITH (cql_view = 'x') AS SELECT v FROM ev", "42601")
+    db.execute("CREATE TABLE copied WITH (primary_key = '(id)') AS SELECT id, v FROM ev")
+    fails(db, "INSERT INTO copied VALUES (1, 'again')", "23505")
+    fails(db, "INSERT INTO copied VALUES (NULL, 'x')", "23502")
+    checks += 4
+    db.close()
+    db = dsadb.connect(live=path)
+    db.execute("INSERT INTO ev VALUES (6, 8, 5, 'e')")
+    assert db.execute("SELECT id FROM by_dev WHERE dev = 8 ORDER BY at") == [(3,), (6,)], "kept, reopened"
+    # Dumped and restored: the key, its layout and the view's index.
+    db.execute("CREATE INDEX by_dev_v ON by_dev (v)")
+    text = db.dump()
+    assert "WITH (primary_key = '(\"dev\", \"at\", \"id\")', partition_key = '(dev)', clustering_order = " \
+           "'(at DESC, id ASC)')" in text and 'CREATE INDEX "by_dev_v" ON "by_dev"' in text, text
+    again = dsadb.connect()
+    for statement in text.split(";\n"):
+        statement = "\n".join(line for line in statement.split("\n") if not line.startswith("--")).strip()
+        if statement:
+            again.execute(statement)
+    assert again.dump() == text, "a dump of the restored database is the same"
+    assert sorted(again.execute("SELECT * FROM by_dev")) == sorted(db.execute("SELECT * FROM by_dev"))
+    again.execute("INSERT INTO ev VALUES (7, 8, 6, 'f')")
+    assert again.execute("SELECT id FROM by_dev WHERE dev = 8 ORDER BY at") == [(3,), (6,), (7,)], "kept, restored"
+    again.close()
+    db.close()
+    checks += 4
+
+
 with tempfile.TemporaryDirectory() as directory:
     for seed in range(12):
         run(seed, directory)
+    keyed(directory)
+
+
 rules()
 print("materialized views: %d checks" % checks)

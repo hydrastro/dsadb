@@ -16,7 +16,8 @@ a frame that does not decompress, a password with compression. Then
 random statements, the same through the wire and through the embedded
 module (SET language = cql), compared. With cassandra-driver installed,
 the DataStax driver too, with its default settings and with each
-compression it has.
+compression it has: a materialized view and indexes of elements in its
+metadata and its queries; with cqlsh, its DESCRIBE of them.
 
 Usage: cqlwire.py DSADB_CLI PYTHON_MODULE [SEED] [STEPS]
 """
@@ -1743,6 +1744,44 @@ def driver(port, auth=None):
         check((games.columns["season"].is_static, games.columns["home"].is_static), (True, False),
               "the driver sees a static column")
         check("season text static" in games.export_as_string(), True, "exported as static")
+        # Materialized views and indexes of elements: queried through the
+        # driver, and in its schema metadata.
+        session.execute("CREATE TABLE IF NOT EXISTS people (id int PRIMARY KEY, email text, tags set<text>, "
+                        "attrs map<text, int>)")
+        session.execute("CREATE MATERIALIZED VIEW IF NOT EXISTS people_by_email AS SELECT * FROM people "
+                        "WHERE email IS NOT NULL AND id IS NOT NULL PRIMARY KEY (email, id)")
+        session.execute("CREATE INDEX IF NOT EXISTS ON people (tags)")
+        session.execute("CREATE INDEX IF NOT EXISTS ON people (tags)")
+        session.execute("CREATE INDEX IF NOT EXISTS ON people (keys(attrs))")
+        put_person = session.prepare("INSERT INTO people (id, email, tags, attrs) VALUES (?, ?, ?, ?)")
+        for i in range(10):
+            session.execute(put_person, (i, "p%d@x" % (i % 3), {"t%d" % (i % 2), "all"}, {"k%d" % i: i}))
+        by_email = session.prepare("SELECT id FROM people_by_email WHERE email = ?")
+        check(sorted(r.id for r in session.execute(by_email, ("p1@x",))), [1, 4, 7], "a view through the driver")
+        session.execute("UPDATE people SET email = 'p1@x' WHERE id = 0")
+        check(sorted(r.id for r in session.execute(by_email, ("p1@x",))), [0, 1, 4, 7], "the view kept by a write")
+        tagged = session.prepare("SELECT id FROM people WHERE tags CONTAINS ?")
+        check(sorted(r.id for r in session.execute(tagged, ("t1",))), [1, 3, 5, 7, 9], "CONTAINS by an index")
+        keyed = session.prepare("SELECT id FROM people WHERE attrs CONTAINS KEY ?")
+        check([r.id for r in session.execute(keyed, ("k4",))], [4], "CONTAINS KEY by an index")
+        cluster.refresh_schema_metadata()
+        meta = cluster.metadata.keyspaces["drv"]
+        view = meta.views["people_by_email"]
+        check((view.base_table_name, [c.name for c in view.partition_key], [c.name for c in view.clustering_key],
+               view.include_all_columns, view.where_clause),
+              ("people", ["email"], ["id"], True, "email IS NOT NULL AND id IS NOT NULL"), "the driver's view")
+        check("people_by_email" in meta.tables["people"].views, True, "the table knows its view")
+        targets = {i.name: i.index_options["target"] for i in meta.tables["people"].indexes.values()}
+        check(targets, {"people_tags_idx": "values(tags)", "people_attrs_idx": "keys(attrs)"}, "its indexes")
+        check("CREATE MATERIALIZED VIEW drv.people_by_email" in meta.export_as_string(), True, "a view exported")
+        try:
+            session.execute("INSERT INTO people_by_email (email, id) VALUES ('z', 1)")
+            check(True, False, "a write to a view")
+        except Exception as e:
+            check("directly modify" in str(e), True, ("a write to a view refused", str(e)))
+        session.execute("DROP MATERIALIZED VIEW people_by_email")
+        cluster.refresh_schema_metadata()
+        check("people_by_email" in cluster.metadata.keyspaces["drv"].views, False, "a dropped view")
         # JSON both ways, a prepared INSERT JSON and fromJson() bound.
         session.execute("CREATE TABLE IF NOT EXISTS docs (id int PRIMARY KEY, tags set<text>, at timestamp, "
                         "n decimal, m map<int, text>)")
@@ -1815,6 +1854,11 @@ CREATE TABLE items (id int PRIMARY KEY, name text, tags set<text>, qty bigint);
 INSERT INTO items (id, name, tags, qty) VALUES (1, 'bolt', {'metal'}, 40);
 INSERT INTO items (id, name, tags, qty) VALUES (2, 'nut', {'metal', 'small'}, 7);
 SELECT * FROM items;
+CREATE INDEX ON items (tags);
+CREATE MATERIALIZED VIEW items_by_name AS SELECT name, qty FROM items WHERE name IS NOT NULL AND id IS NOT NULL
+    PRIMARY KEY (name, id);
+SELECT id, qty FROM items_by_name WHERE name = 'nut';
+SELECT id FROM items WHERE tags CONTAINS 'small';
 DESCRIBE TABLE items;
 DESCRIBE KEYSPACES;
 EXPAND ON;
@@ -1835,7 +1879,9 @@ DROP KEYSPACE shell;
     for piece in (" id | name | qty | tags", "  1 | bolt |  40 |          {'metal'}",
                   "  2 |  nut |   7 | {'metal', 'small'}", "(2 rows)", "CREATE TABLE shell.items (",
                   "    id int PRIMARY KEY,", "    tags set<text>", "shell", "@ Row 1", " name | nut",
-                  "Page size: 1"):
+                  "Page size: 1", "CREATE INDEX items_tags_idx ON shell.items (values(tags));",
+                  "CREATE MATERIALIZED VIEW shell.items_by_name AS", "    PRIMARY KEY (name, id)", " id | qty",
+                  "  2 |   7"):
         check(piece in out, True, ("cqlsh printed", piece, out[-3000:]))
 
 

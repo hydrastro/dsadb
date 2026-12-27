@@ -7805,6 +7805,8 @@ static void on_commit(parser_t *p)
     expect_keyword(p, "rows");
 }
 
+static void table_parameters(parser_t *p, int reset);
+
 static void create_as(parser_t *p, int names)
 {
     db_column_t column;
@@ -7822,6 +7824,10 @@ static void create_as(parser_t *p, int names)
         expect(p, TK_RPAREN);
     }
     on_commit(p);
+    if (p->status == DB_OK && keyword(p, "with") && followed_by(p, TK_LPAREN, NULL)) {
+        advance(p);
+        table_parameters(p, 0);
+    }
     expect_keyword(p, "as");
     wrapped = p->token == TK_LPAREN && !has_set_operator(p);
     if (wrapped) advance(p);
@@ -10353,6 +10359,52 @@ static void table_parameters(parser_t *p, int reset)
                 advance(p);
                 p->stmt->storage_policy = storage_choice(p);
             }
+        } else if (keyword(p, "primary_key") && !reset && followed_by(p, TK_EQ, NULL)) {
+            /* primary_key = '(a, b)': the key of a table made by a query
+             * (CREATE TABLE ... AS, a materialized view's), which names no
+             * column constraints. */
+            parser_t list;
+            char *text, *columns[DB_MAX_COLUMNS], *overlaps;
+            size_t size, count, i, k, offset;
+            offset = p->start;
+            advance(p);
+            advance(p);
+            if (p->stmt->kind != ST_CREATE || p->token != TK_STRING || p->binary) {
+                parse_fail(p, DB_SYNTAX, "primary_key takes the key's columns as a string, in CREATE TABLE");
+                return;
+            }
+            text = string_literal(p, &size);
+            if (!text) return;
+            for (i = 0; i < ds_vec_size(&p->stmt->unique_defs); i++)
+                if (((db_unique_def_t *)ds_vec_at(&p->stmt->unique_defs, i))->primary) break;
+            if (i < ds_vec_size(&p->stmt->unique_defs) || p->stmt->primary_name || memchr(text, '\0', size)) {
+                parse_fail(p, DB_SYNTAX, "a table has one primary key");
+                return;
+            }
+            for (i = 0; i < ds_vec_size(&p->stmt->columns); i++)
+                if (((db_column_t *)ds_vec_at(&p->stmt->columns, i))->primary) {
+                    parse_fail(p, DB_SYNTAX, "a table has one primary key");
+                    return;
+                }
+            memset(&list, 0, sizeof(list));
+            list.stmt = p->stmt;
+            list.sql = text;
+            list.size = size;
+            advance(&list);
+            overlaps = NULL;
+            count = name_list(&list, columns, "PRIMARY KEY", &overlaps);
+            if (list.status == DB_OK && (list.token != TK_END || overlaps))
+                parse_fail(&list, DB_SYNTAX, "expected the primary key's columns, as (a, b)");
+            if (list.status != DB_OK) {
+                p->status = list.status;
+                return;
+            }
+            /* Its columns are NOT NULL (a query's columns, once typed, too). */
+            for (k = 0; k < count; k++)
+                for (i = 0; i < ds_vec_size(&p->stmt->columns); i++)
+                    if (!strcmp(((db_column_t *)ds_vec_at(&p->stmt->columns, i))->name, columns[k]))
+                        ((db_column_t *)ds_vec_at(&p->stmt->columns, i))->not_null = 1;
+            primary_key(p, NULL, columns, count, offset, NULL);
         } else if (keyword(p, "partition_key") || keyword(p, "clustering_order")) {
             /* The key layout (key_layout.c), read once the table exists. */
             int partition;
@@ -10746,6 +10798,21 @@ static void create_table(parser_t *p)
         return;
     }
     if (keyword(p, "as")) { create_as(p, 0); return; }
+    if (keyword(p, "with") && followed_by(p, TK_LPAREN, NULL)) {
+        /* WITH (parameters) AS query: a table made by a query. */
+        parser_t look;
+        size_t depth;
+        look = *p;
+        advance(&look);
+        for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && !--depth) break;
+        }
+        if (look.status == DB_OK && look.token == TK_RPAREN) {
+            advance(&look);
+            if (keyword(&look, "as")) { create_as(p, 0); return; }
+        }
+    }
     if (keyword(p, "partition") && followed_by(p, TK_END, "of")) { partition_of_clause(p); return; }
     expect(p, TK_LPAREN);
     if (p->status == DB_OK && p->token == TK_NAME) {
@@ -24794,10 +24861,57 @@ static void lock_statement(parser_t *p)
     if (!mysql) take_keyword(p, "nowait");
 }
 
-/* CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(column, ...)] AS query
- * [WITH [NO] DATA], REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH
- * [NO] DATA] and DROP MATERIALIZED VIEW [IF EXISTS] name [CASCADE |
- * RESTRICT]: action 1, 2 and 3. They run as statements of their own. */
+/* A materialized view's WITH (parameter = value, ...): primary_key = '(a,
+ * b)' makes its table's primary key, partition_key and clustering_order
+ * its key layout as a table's (key_layout.c), and cql_view = 'where
+ * clause' makes it a CQL materialized view (matview.c); PostgreSQL's
+ * storage parameters change nothing. The texts go in fields that a
+ * view's statement has no other use for. */
+static void matview_parameters(parser_t *p)
+{
+    db_stmt_t *s;
+    s = p->stmt;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK && p->token != TK_RPAREN && p->token != TK_END) {
+        char **slot;
+        slot = keyword(p, "primary_key") ? &s->index_parts_text :
+               keyword(p, "partition_key") ? &s->partition_key_text :
+               keyword(p, "clustering_order") ? &s->clustering_order_text :
+               keyword(p, "cql_view") ? &s->comment_text : NULL;
+        if (slot) {
+            size_t size;
+            advance(p);
+            expect(p, TK_EQ);
+            if (p->status == DB_OK && (p->token != TK_STRING || p->binary)) {
+                parse_fail(p, DB_SYNTAX, "expected the view's parameter as a string");
+                return;
+            }
+            *slot = p->status == DB_OK ? string_literal(p, &size) : NULL;
+            if (!*slot) return;
+            if (memchr(*slot, '\0', size)) {
+                parse_fail(p, DB_SYNTAX, "a view's parameter cannot contain NUL");
+                return;
+            }
+        } else {
+            size_t depth;
+            for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN && !depth) break;
+                else if (p->token == TK_RPAREN) depth--;
+                else if (p->token == TK_COMMA && !depth) break;
+            }
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(column, ...)] [WITH
+ * (parameter = value, ...)] AS query [WITH [NO] DATA], REFRESH
+ * MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA] and DROP
+ * MATERIALIZED VIEW [IF EXISTS] name [CASCADE | RESTRICT]: action 1, 2
+ * and 3. They run as statements of their own. */
 static void matview_statement(parser_t *p, int action)
 {
     db_stmt_t *s;
@@ -24824,6 +24938,10 @@ static void matview_statement(parser_t *p, int action)
             if (p->status != DB_OK) return;
             s->matview_columns = db_arena_copy(s, p->sql + begin, end - begin);
             if (!s->matview_columns) { p->status = db_alloc_error(s->db); return; }
+        }
+        if (p->status == DB_OK && keyword(p, "with") && followed_by(p, TK_LPAREN, NULL)) {
+            advance(p);
+            matview_parameters(p);
         }
         expect_keyword(p, "as");
         if (p->status != DB_OK) return;

@@ -68,8 +68,15 @@ static const db_cql_system_column_t indexes_columns[] = {
 };
 
 static const db_cql_system_column_t views_columns[] = {
-    {"keyspace_name", "text", 'p'}, {"view_name", "text", 'c'}, {"base_table_id", "uuid", 0},
-    {"base_table_name", "text", 0}, {"comment", "text", 0}, {"id", "uuid", 0}, {"include_all_columns", "boolean", 0},
+    {"keyspace_name", "text", 'p'}, {"view_name", "text", 'c'}, {"additional_write_policy", "text", 0},
+    {"base_table_id", "uuid", 0}, {"base_table_name", "text", 0}, {"bloom_filter_fp_chance", "double", 0},
+    {"caching", "frozen<map<text, text>>", 0}, {"cdc", "boolean", 0}, {"comment", "text", 0},
+    {"compaction", "frozen<map<text, text>>", 0}, {"compression", "frozen<map<text, text>>", 0},
+    {"crc_check_chance", "double", 0}, {"dclocal_read_repair_chance", "double", 0},
+    {"default_time_to_live", "int", 0}, {"extensions", "frozen<map<text, blob>>", 0},
+    {"gc_grace_seconds", "int", 0}, {"id", "uuid", 0}, {"include_all_columns", "boolean", 0},
+    {"max_index_interval", "int", 0}, {"memtable_flush_period_in_ms", "int", 0}, {"min_index_interval", "int", 0},
+    {"read_repair", "text", 0}, {"read_repair_chance", "double", 0}, {"speculative_retry", "text", 0},
     {"where_clause", "text", 0}
 };
 
@@ -414,6 +421,42 @@ static int user_table(db_t *db, const db_table_t *t)
            db_auth_visible(db, t);
 }
 
+/* A CQL materialized view (matview.c): its base table and WHERE clause. */
+static const db_table_t *view_base(db_t *db, const db_table_t *t, db_text_t *where_clause)
+{
+    db_text_t base;
+    char key[140];
+    const char *k;
+    db_table_t **found;
+    if (!t || !t->name || !db_cql_view_of(db, t->name, &base, where_clause) || base.size >= sizeof(key)) return NULL;
+    memcpy(key, base.data, base.size);
+    key[base.size] = '\0';
+    k = key;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+    return found ? *found : NULL;
+}
+
+static int is_view(db_t *db, const db_table_t *t)
+{
+    db_text_t where_clause;
+    return db_cql_view_count(db) && view_base(db, t, &where_clause) != NULL;
+}
+
+/* Whether a view has all of its base table's columns (SELECT *). */
+static int all_columns(const db_table_t *view, const db_table_t *base)
+{
+    size_t i, k;
+    for (i = 0; i < ds_vec_size(&base->columns); i++) {
+        const db_column_t *column;
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&base->columns, i);
+        if (db_hidden_column(column)) continue;
+        for (k = 0; k < ds_vec_size(&view->columns); k++)
+            if (!strcmp(((const db_column_t *)ds_vec_at((ds_vec_t *)&view->columns, k))->name, column->name)) break;
+        if (k == ds_vec_size(&view->columns)) return 0;
+    }
+    return 1;
+}
+
 /* A table's static columns' table, or NULL. */
 static const db_table_t *statics_of(db_t *db, const db_table_t *t)
 {
@@ -658,6 +701,59 @@ static void table_row(db_t *db, row_writer_t *w, const db_table_t *t, const char
     row_end(w);
 }
 
+static void view_row(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+{
+    static const char *const caching[] = {"keys", "ALL", "rows_per_partition", "NONE"};
+    static const char *const compaction[] = {
+        "class", "org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy", "max_threshold", "32",
+        "min_threshold", "4"
+    };
+    static const char *const compression[] = {
+        "chunk_length_in_kb", "16", "class", "org.apache.cassandra.io.compress.LZ4Compressor"
+    };
+    const db_table_t *base;
+    db_text_t where_clause;
+    char id[40], base_id[40], keyspace_of[64], base_name[64], *where;
+    base = view_base(db, t, &where_clause);
+    if (!base) return;
+    split_key(base->name, keyspace_of, base_name);
+    make_uuid(text_hash(t->name), (unsigned long)strlen(t->name), id);
+    make_uuid(text_hash(base->name), (unsigned long)strlen(base->name), base_id);
+    where = db_copy(db, where_clause.data, where_clause.size);
+    if (!where) {
+        w->out->failed = 1;
+        return;
+    }
+    row_begin(w);
+    text_value(w, keyspace);
+    text_value(w, name);
+    text_value(w, "99p");
+    text_value(w, base_id);
+    text_value(w, base_name);
+    value(w, "0.01");
+    map_value(w, caching, 2);
+    value(w, "FALSE");
+    text_value(w, "");
+    map_value(w, compaction, 3);
+    map_value(w, compression, 2);
+    value(w, "1.0");
+    value(w, "0.0");
+    value(w, "0");
+    text_value(w, "{}");
+    value(w, "864000");
+    text_value(w, id);
+    value(w, all_columns(t, base) ? "TRUE" : "FALSE");
+    value(w, "2048");
+    value(w, "0");
+    value(w, "128");
+    text_value(w, "BLOCKING");
+    value(w, "0.0");
+    text_value(w, "99p");
+    text_value(w, where);
+    row_end(w);
+    db_free(db, where);
+}
+
 static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
 {
     db_key_layout_t layout;
@@ -723,23 +819,89 @@ static void column_rows(db_t *db, row_writer_t *w, const db_table_t *t, const ch
     }
 }
 
-static void index_rows(row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+/* A CQL index of a collection's elements (cql.c's create_index): an index
+ * of the expression CAST(cql_terms("col", mode) AS JSONB), mode 1 for
+ * values, 2 keys, 3 entries, 4 added for composite elements. Its column's
+ * name into column (room for 64), and the mode; 0 for another index. */
+int db_cql_index_target(const db_table_t *t, const db_index_t *ix, char *column, int *mode)
+{
+    db_text_t expr, predicate;
+    const char *at, *end;
+    size_t n;
+    if (!ix || ix->count != 1 || !db_index_hidden_part(t, ix->columns[0], &expr, &predicate) || predicate.size)
+        return 0;
+    at = expr.data;
+    end = expr.data + expr.size;
+    if ((size_t)(end - at) < 32 || strncmp(at, "CAST(cql_terms(\"", 16)) return 0;
+    at += 16;
+    for (n = 0; at < end && n < 63; at++) {
+        if (*at == '"') {
+            if (at + 1 < end && at[1] == '"') at++;
+            else break;
+        }
+        column[n++] = *at;
+    }
+    column[n] = '\0';
+    if (!n || at + 6 > end || strncmp(at, "\", ", 3) || at[3] < '1' || at[3] > '7') return 0;
+    *mode = at[3] - '0';
+    return !strncmp(at + 4, ") AS JSONB)", 11) && at + 15 == end;
+}
+
+static void put_name(db_sql_text_t *b, const char *name);
+
+/* An index's target as Cassandra writes it: a column's name, keys(m),
+ * values(c), entries(m) or full(f), names quoted as CQL quotes them, into
+ * out (room for 140); 0 for an index CQL did not make. */
+static int index_target(db_t *db, const db_table_t *t, const db_index_t *ix, const char *keyspace, char *out)
+{
+    static const char *const kinds[] = {"values(", "keys(", "entries("};
+    char column[64], type[DB_CQL_TYPE_SIZE];
+    const char *kind;
+    const db_column_t *c;
+    db_sql_text_t b;
+    int mode;
+    kind = NULL;
+    if (db_cql_index_target(t, ix, column, &mode)) kind = kinds[(mode - 1) & 3];
+    else {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, ix->columns[0]);
+        if (c->name[0] == '.') return 0;
+        strcpy(column, c->name);
+        db_cql_column_type(db, keyspace, c, type);
+        if (!strncmp(type, "frozen<", 7) && (!strncmp(type + 7, "list<", 5) || !strncmp(type + 7, "set<", 4) ||
+                                             !strncmp(type + 7, "map<", 4)))
+            kind = "full(";
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    if (kind) db_sql_put(&b, kind);
+    put_name(&b, column);
+    if (kind) db_sql_put(&b, ")");
+    if (b.failed || b.size >= 140) {
+        db_free(db, b.data);
+        return 0;
+    }
+    memcpy(out, b.data, b.size + 1);
+    db_free(db, b.data);
+    return 1;
+}
+
+static void index_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
 {
     char internal[80];
     size_t i;
     sprintf(internal, "%.48s_partition_key", name);
     for (i = 0; i < ds_vec_size(&t->indexes); i++) {
         const db_index_t *ix;
-        const db_column_t *column;
         const char *index_name;
         const char *options[2];
+        char target[80];
         ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&t->indexes, i);
         if (!ix->name || ix->count < 1) continue;
         index_name = db_bare_name(ix->name);
-        if (!strcmp(index_name, internal)) continue;
-        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, ix->columns[0]);
+        if (!strcmp(index_name, internal) || index_name[0] == '.' || !index_target(db, t, ix, keyspace, target))
+            continue;
         options[0] = "target";
-        options[1] = column->name;
+        options[1] = target;
         row_begin(w);
         text_value(w, keyspace);
         text_value(w, name);
@@ -783,7 +945,8 @@ static void local_row(db_t *db, row_writer_t *w)
     row_end(w);
 }
 
-db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t *out, int *empty)
+db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, const char *only_keyspace, const char *only_table,
+                               db_sql_text_t *out, int *empty)
 {
     row_writer_t w;
     size_t i;
@@ -795,17 +958,24 @@ db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t
     if (t->which == T_LOCAL) local_row(db, &w);
     else if (t->which == T_KEYSPACES) keyspace_rows(db, &w);
     else if (t->which == T_TYPES) type_rows(db, &w);
-    else if (t->which == T_TABLES || t->which == T_COLUMNS || t->which == T_INDEXES) {
+    else if (t->which == T_TABLES || t->which == T_COLUMNS || t->which == T_INDEXES || t->which == T_VIEWS) {
         db_table_t **list;
         size_t count;
         count = 0;
         list = sorted_entries(db, 0, &count);
         for (i = 0; i < count; i++) {
             char keyspace[64], name[64];
+            int view;
             split_key(list[i]->name, keyspace, name);
-            if (t->which == T_TABLES) table_row(db, &w, list[i], keyspace, name);
-            else if (t->which == T_COLUMNS) column_rows(db, &w, list[i], keyspace, name);
-            else index_rows(&w, list[i], keyspace, name);
+            if ((only_keyspace && strcmp(keyspace, only_keyspace)) || (only_table && strcmp(name, only_table)))
+                continue;
+            view = is_view(db, list[i]);
+            if (t->which == T_TABLES) {
+                if (!view) table_row(db, &w, list[i], keyspace, name);
+            } else if (t->which == T_VIEWS) {
+                if (view) view_row(db, &w, list[i], keyspace, name);
+            } else if (t->which == T_COLUMNS) column_rows(db, &w, list[i], keyspace, name);
+            else index_rows(db, &w, list[i], keyspace, name);
         }
         db_free(db, list);
     }
@@ -833,6 +1003,11 @@ db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t
 
 /* A name as CQL writes it: bare when lower case letters, digits and
  * underscores starting with a letter, quoted otherwise. */
+void db_cql_put_name(db_sql_text_t *b, const char *name)
+{
+    put_name(b, name);
+}
+
 static void put_name(db_sql_text_t *b, const char *name)
 {
     static const char *const reserved[] = {
@@ -1067,7 +1242,7 @@ static void type_rows_of(db_t *db, row_writer_t *w, const char *keyspace, const 
 }
 
 static void index_statement(db_sql_text_t *b, const char *keyspace, const char *table, const char *index,
-                            const char *column)
+                            const char *target)
 {
     db_sql_put(b, "CREATE INDEX ");
     put_name(b, index);
@@ -1076,8 +1251,62 @@ static void index_statement(db_sql_text_t *b, const char *keyspace, const char *
     db_sql_put(b, ".");
     put_name(b, table);
     db_sql_put(b, " (");
-    put_name(b, column);
+    db_sql_put(b, target);
     db_sql_put(b, ");");
+}
+
+/* CREATE MATERIALIZED VIEW as Cassandra's DESCRIBE writes it. */
+static void view_statement(db_t *db, db_sql_text_t *b, const db_table_t *t, const char *keyspace,
+                           const char *name)
+{
+    db_key_layout_t layout;
+    const db_table_t *base;
+    db_text_t where_clause;
+    char base_keyspace[64], base_name[64];
+    size_t i, k;
+    base = view_base(db, t, &where_clause);
+    if (!base) return;
+    split_key(base->name, base_keyspace, base_name);
+    db_key_layout(db, t, &layout);
+    db_sql_put(b, "CREATE MATERIALIZED VIEW ");
+    put_name(b, keyspace);
+    db_sql_put(b, ".");
+    put_name(b, name);
+    db_sql_put(b, " AS\n    SELECT ");
+    if (all_columns(t, base)) db_sql_put(b, "*");
+    else {
+        for (i = k = 0; i < ds_vec_size(&t->columns); i++) {
+            const db_column_t *column;
+            column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+            if (db_hidden_column(column)) continue;
+            if (k++) db_sql_put(b, ", ");
+            put_name(b, column->name);
+        }
+    }
+    db_sql_put(b, "\n    FROM ");
+    put_name(b, base_keyspace);
+    db_sql_put(b, ".");
+    put_name(b, base_name);
+    db_sql_put(b, "\n    WHERE ");
+    db_sql_add(b, where_clause.data, where_clause.size);
+    db_sql_put(b, "\n    PRIMARY KEY (");
+    if (layout.partition > 1) db_sql_put(b, "(");
+    for (i = 0; i < layout.count; i++) {
+        if (i) db_sql_put(b, i == layout.partition && layout.partition > 1 ? "), " : ", ");
+        put_name(b, ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, layout.columns[i]))->name);
+    }
+    if (layout.partition > 1 && layout.partition == layout.count) db_sql_put(b, ")");
+    db_sql_put(b, ")");
+    if (layout.partition < layout.count) {
+        db_sql_put(b, "\n WITH CLUSTERING ORDER BY (");
+        for (i = layout.partition; i < layout.count; i++) {
+            if (i > layout.partition) db_sql_put(b, ", ");
+            put_name(b, ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, layout.columns[i]))->name);
+            db_sql_put(b, layout.descending[i] ? " DESC" : " ASC");
+        }
+        db_sql_put(b, ")");
+    }
+    db_sql_put(b, ";");
 }
 
 /* A row of text values (NULL ones end the list early: those columns null). */
@@ -1109,13 +1338,26 @@ static const db_cql_system_t describe_names = {"", "describe", describe_columns,
 static const db_cql_system_t describe_statements = {"", "describe", describe_columns, 4, -1};
 static const db_cql_system_t describe_cluster = {"", "describe", cluster_columns, 3, -1};
 
-/* A table's statements, and its indexes', onto w. */
+/* A view's statement onto w. */
+static void view_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name)
+{
+    db_sql_text_t text;
+    memset(&text, 0, sizeof(text));
+    text.db = db;
+    view_statement(db, &text, t, keyspace, name);
+    text_row(w, keyspace, "materialized_view", name, text.data ? text.data : "");
+    if (text.failed) w->out->failed = 1;
+    db_free(db, text.data);
+}
+
+/* A table's statements, its indexes' and its views', onto w (one index's
+ * alone with only_index). */
 static void table_rows(db_t *db, row_writer_t *w, const db_table_t *t, const char *keyspace, const char *name,
                        const char *only_index)
 {
     db_sql_text_t text;
-    char internal[80];
-    size_t i;
+    char internal[80], target[140];
+    size_t i, n;
     memset(&text, 0, sizeof(text));
     text.db = db;
     if (!only_index) {
@@ -1129,14 +1371,30 @@ static void table_rows(db_t *db, row_writer_t *w, const db_table_t *t, const cha
         ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&t->indexes, i);
         if (!ix->name || ix->count < 1) continue;
         index_name = db_bare_name(ix->name);
-        if (!strcmp(index_name, internal) || (only_index && strcmp(index_name, only_index))) continue;
+        if (!strcmp(index_name, internal) || index_name[0] == '.' || (only_index && strcmp(index_name, only_index)) ||
+            !index_target(db, t, ix, keyspace, target)) continue;
         text.size = 0;
-        index_statement(&text, keyspace, name, index_name,
-                        ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, ix->columns[0]))->name);
+        index_statement(&text, keyspace, name, index_name, target);
         text_row(w, keyspace, "index", index_name, text.data ? text.data : "");
     }
     if (text.failed) w->out->failed = 1;
     db_free(db, text.data);
+    n = only_index ? 0 : db_cql_view_count(db);
+    for (i = 0; i < n; i++) {
+        db_text_t view, base, where_clause;
+        const char *key;
+        db_table_t **found;
+        char vkey[140], vks[64], vname[64];
+        if (!db_cql_view_at(db, i, &view, &base, &where_clause) || base.size != strlen(t->name) ||
+            memcmp(base.data, t->name, base.size) || view.size >= sizeof(vkey)) continue;
+        memcpy(vkey, view.data, view.size);
+        vkey[view.size] = '\0';
+        key = vkey;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!found) continue;
+        split_key(vkey, vks, vname);
+        view_rows(db, w, *found, vks, vname);
+    }
 }
 
 db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
@@ -1197,7 +1455,7 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
             for (i = 0; i < count; i++) {
                 char tks[64], tname[64];
                 split_key(list[i]->name, tks, tname);
-                if (!strcmp(tks, ks)) table_rows(db, &w, list[i], ks, tname, NULL);
+                if (!strcmp(tks, ks) && !is_view(db, list[i])) table_rows(db, &w, list[i], ks, tname, NULL);
             }
         }
         if (kind == DB_CQL_DESCRIBE_KEYSPACE && !found) {
@@ -1231,16 +1489,19 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
         for (i = 0; i < count; i++) {
             char tks[64], tname[64];
             split_key(list[i]->name, tks, tname);
-            if (!keyspace || !strcmp(tks, keyspace)) text_row(&w, tks, "table", tname, NULL);
+            if ((!keyspace || !strcmp(tks, keyspace)) && !is_view(db, list[i])) text_row(&w, tks, "table", tname, NULL);
         }
-    } else if (kind == DB_CQL_DESCRIBE_TABLE || kind == DB_CQL_DESCRIBE_INDEX) {
+    } else if (kind == DB_CQL_DESCRIBE_TABLE || kind == DB_CQL_DESCRIBE_INDEX || kind == DB_CQL_DESCRIBE_VIEW) {
         for (i = 0; i < count && !found; i++) {
             char tks[64], tname[64];
             split_key(list[i]->name, tks, tname);
             if (strcmp(tks, keyspace)) continue;
-            if (kind == DB_CQL_DESCRIBE_TABLE) {
+            if (kind == DB_CQL_DESCRIBE_TABLE || kind == DB_CQL_DESCRIBE_VIEW) {
                 if (strcmp(tname, name)) continue;
-                table_rows(db, &w, list[i], tks, tname, NULL);
+                /* A view by either name; a table only as a table. */
+                if (is_view(db, list[i])) view_rows(db, &w, list[i], tks, tname);
+                else if (kind == DB_CQL_DESCRIBE_TABLE) table_rows(db, &w, list[i], tks, tname, NULL);
+                else continue;
                 found = 1;
             } else {
                 size_t before;
@@ -1251,6 +1512,7 @@ db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char
         }
         if (!found) {
             sprintf(message, kind == DB_CQL_DESCRIBE_TABLE ? "Table '%.60s.%.60s' not found" :
+                    kind == DB_CQL_DESCRIBE_VIEW ? "Materialized view '%.60s.%.60s' not found" :
                     "Index '%.60s.%.60s' not found", keyspace, name);
             db_free(db, list);
             db_free(db, schemas);

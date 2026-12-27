@@ -3545,6 +3545,9 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->smallint = in->smallint;
         out->precision = in->precision;
         out->scale = in->scale;
+        /* A column of a domain is of the domain, as in PostgreSQL (the
+         * new table copies the name). */
+        if (ins->op == OP_COLUMN) out->domain = in->domain;
         if (out->type == DB_DECIMAL && !out->precision) {
             out->precision = DB_PRECISION;
             return 1;
@@ -5853,6 +5856,15 @@ static db_status_t create_from_query(db_stmt_t *s)
         if (result_column(s->insert_source, i, column) && column->type == DB_DECIMAL)
             column->precision = column->scale = 0;
         if (column->type == DB_NULL) column->type = DB_TEXT;
+    }
+    /* WITH (primary_key = ...): its columns are NOT NULL. */
+    for (i = 0; i < ds_vec_size(&s->unique_defs); i++) {
+        const db_unique_def_t *u;
+        size_t k;
+        u = (const db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
+        for (k = 0; u->primary && k < u->count; k++)
+            if (u->index[k] < ds_vec_size(&s->columns))
+                ((db_column_t *)ds_vec_at(&s->columns, u->index[k]))->not_null = 1;
     }
     memset(&entry, 0, sizeof(entry));
     entry.kind = ST_CREATE;

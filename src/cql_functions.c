@@ -67,6 +67,18 @@
  *   cql_json_ids(json, names, ids)    '0' and the ids of the names (a line each) the JSON object
  *                                     has members for: what INSERT JSON ... DEFAULT UNSET writes
  *
+ * Indexes of a collection's elements (cql.c's CREATE INDEX on keys(m),
+ * values(c) and entries(m)): a JSON array of strings, one for each element,
+ * which an index of CAST(... AS JSONB) keeps and ? finds (jsonb_index.c).
+ * mode 1 a value, 2 a key, 3 an entry, 4 added when the values are JSON
+ * already (tuples and user types):
+ *
+ *   cql_terms(c, mode)                a list's or set's elements, or a map's values, keys or entries,
+ *                                     each as one string: an element as a map keeps its value, a
+ *                                     key as the map keeps it, an entry as [key, value]
+ *   cql_term(v, mode [, value])       the string the element v (the key v, with value: the entry)
+ *                                     is among them
+ *
  * As in CQL, an empty collection is NULL. Members name columns as INSERT
  * JSON reads them: "\"Name\"" exactly, other names in lower case. */
 #define _POSIX_C_SOURCE 200809L
@@ -88,7 +100,7 @@ enum {
     CQLF_NEWER, CQLF_LIVE, CQLF_ALIVE, CQLF_WRITETIME, CQLF_TTL, CQLF_BEFORE, CQLF_EXPIRED, CQLF_PRUNE,
     CQLF_PRUNE_TTL, CQLF_JSON_IDS, CQLF_CELL, CQLF_COMPOSE, CQLF_CANONICAL, CQLF_PART, CQLF_PART_SET, CQLF_UDT,
     CQLF_TYPED, CQLF_ELEMENT_VALUE, CQLF_ELEMENT_CELLS, CQLF_WRITETIMES, CQLF_TTLS, CQLF_MAXWRITETIME,
-    CQLF_MINWRITETIME
+    CQLF_MINWRITETIME, CQLF_TERMS, CQLF_TERM
 };
 
 static const struct {
@@ -118,7 +130,8 @@ static const struct {
     { "cql_element_value", CQLF_ELEMENT_VALUE, 7, 7 + 3 * DB_MAX_COLUMNS },
     { "cql_element_cells", CQLF_ELEMENT_CELLS, 8, 8 + 3 * DB_MAX_COLUMNS },
     { "cql_writetimes", CQLF_WRITETIMES, 4, 4 }, { "cql_ttls", CQLF_TTLS, 4, 4 },
-    { "cql_maxwritetime", CQLF_MAXWRITETIME, 4, 4 }, { "cql_minwritetime", CQLF_MINWRITETIME, 4, 4 }
+    { "cql_maxwritetime", CQLF_MAXWRITETIME, 4, 4 }, { "cql_minwritetime", CQLF_MINWRITETIME, 4, 4 },
+    { "cql_terms", CQLF_TERMS, 2, 2 }, { "cql_term", CQLF_TERM, 2, 3 }
 };
 
 /* The function's code for count arguments; -2 for a CQL function name
@@ -1367,6 +1380,141 @@ static db_status_t map_op(db_stmt_t *s, const db_instruction_t *ins, const db_va
     }
     if (status == DB_OK) status = write_object(s, &e, out);
     entries_free(&e);
+    return status;
+}
+
+/* ---- the terms of an index of elements ---------------------------------- */
+
+/* One term: a value as a map keeps it (raw: JSON text kept as it is), a
+ * key as a map keeps it, or an entry as the JSON array [key, value]; the
+ * text into *term, owned. */
+static db_status_t one_term(db_stmt_t *s, size_t offset, int mode, const db_value_t *v, const db_value_t *value,
+                            char **term, size_t *size)
+{
+    db_sql_text_t b;
+    char *text;
+    size_t n;
+    db_status_t status;
+    int raw;
+    raw = (mode & 4) != 0;
+    mode &= 3;
+    if (mode == 1) {
+        if (raw && v->type == DB_TEXT) {
+            *term = db_copy(s->db, v->u.basic.text.data, v->u.basic.text.size);
+            *size = v->u.basic.text.size;
+            return *term ? DB_OK : db_alloc_error(s->db);
+        }
+        return json_text(s->db, v, offset, term, size);
+    }
+    status = key_text(s->db, v, offset, &text, &n);
+    if (status != DB_OK || mode == 2) {
+        *term = status == DB_OK ? text : NULL;
+        *size = n;
+        return status;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    db_sql_put(&b, "[");
+    put_json_string(&b, text, n);
+    db_sql_put(&b, ",");
+    db_free(s->db, text);
+    if (raw && value->type == DB_TEXT) db_sql_add(&b, value->u.basic.text.data, value->u.basic.text.size);
+    else {
+        status = json_text(s->db, value, offset, &text, &n);
+        if (status != DB_OK) {
+            db_free(s->db, b.data);
+            return status;
+        }
+        db_sql_add(&b, text, n);
+        db_free(s->db, text);
+    }
+    db_sql_put(&b, "]");
+    if (b.failed) {
+        db_free(s->db, b.data);
+        return db_alloc_error(s->db);
+    }
+    *term = b.data;
+    *size = b.size;
+    return DB_OK;
+}
+
+static db_status_t index_terms(db_stmt_t *s, const db_instruction_t *ins, int code, const db_value_t *args,
+                               db_value_t *out)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    char *term;
+    size_t n, i;
+    int mode;
+    if (args[1].type != DB_INTEGER || args[1].u.basic.integer < 1 || args[1].u.basic.integer > 7)
+        return db_fail(s->db, DB_TYPE, ins->offset, "an index term's mode is 1 to 7");
+    mode = (int)args[1].u.basic.integer;
+    if (args[0].type == DB_NULL || (code == CQLF_TERM && (mode & 3) == 3 && (ins->index < 3 ||
+                                                                             args[2].type == DB_NULL)))
+        return DB_OK;
+    if (code == CQLF_TERM) {
+        status = one_term(s, ins->offset, mode, &args[0], ins->index > 2 ? &args[2] : NULL, &term, &n);
+        if (status != DB_OK) return status;
+        status = text_result(s, term, n, out);
+        db_free(s->db, term);
+        return status;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = s->db;
+    db_sql_put(&b, "[");
+    status = DB_OK;
+    if (args[0].type == DB_TEXT) {
+        /* A map: its values as kept, its keys, or both. */
+        entries_t e;
+        memset(&e, 0, sizeof(e));
+        e.db = s->db;
+        status = read_object(&e, &args[0].u.basic.text, ins->offset);
+        for (i = 0; status == DB_OK && i < e.count; i++) {
+            if (i) db_sql_put(&b, ",");
+            if ((mode & 3) == 1) {
+                db_sql_text_t value;
+                memset(&value, 0, sizeof(value));
+                value.db = s->db;
+                db_sql_add(&value, e.items[i].value, e.items[i].value_size);
+                put_json_string(&b, value.data ? value.data : "", value.size);
+                db_free(s->db, value.data);
+            } else if ((mode & 3) == 2) put_json_string(&b, e.items[i].key, e.items[i].key_size);
+            else {
+                db_sql_text_t entry;
+                memset(&entry, 0, sizeof(entry));
+                entry.db = s->db;
+                db_sql_put(&entry, "[");
+                put_json_string(&entry, e.items[i].key, e.items[i].key_size);
+                db_sql_put(&entry, ",");
+                db_sql_add(&entry, e.items[i].value, e.items[i].value_size);
+                db_sql_put(&entry, "]");
+                if (entry.failed) status = db_alloc_error(s->db);
+                else put_json_string(&b, entry.data, entry.size);
+                db_free(s->db, entry.data);
+            }
+        }
+        entries_free(&e);
+    } else {
+        /* A list's or a set's elements. */
+        db_value_t *items;
+        size_t count;
+        items = NULL;
+        count = 0;
+        if ((mode & 3) != 1) status = db_fail(s->db, DB_TYPE, ins->offset, "a list or set has values only");
+        else status = db_collection_unpack(s->db, &args[0], &items, &count);
+        for (i = 0; status == DB_OK && i < count; i++) {
+            status = one_term(s, ins->offset, mode, &items[i], NULL, &term, &n);
+            if (status != DB_OK) break;
+            if (i) db_sql_put(&b, ",");
+            put_json_string(&b, term, n);
+            db_free(s->db, term);
+        }
+        db_free(s->db, items);
+    }
+    db_sql_put(&b, "]");
+    if (status == DB_OK && b.failed) status = db_alloc_error(s->db);
+    if (status == DB_OK) status = text_result(s, b.data, b.size, out);
+    db_free(s->db, b.data);
     return status;
 }
 
@@ -4562,6 +4710,8 @@ db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, cons
         return element_op(s, ins, code, args, ins->index, out);
     case CQLF_WRITETIMES: case CQLF_TTLS: case CQLF_MAXWRITETIME: case CQLF_MINWRITETIME:
         return element_times(s, ins, code, args, out);
+    case CQLF_TERMS: case CQLF_TERM:
+        return index_terms(s, ins, code, args, out);
     default:
         break;
     }

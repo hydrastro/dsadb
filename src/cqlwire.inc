@@ -1720,7 +1720,8 @@ static void cql_no_rows(client_t *c, unsigned stream, db_stmt_t *stmt, const cha
         cql_string(&c->held, "TYPE");
         cql_string(&c->held, keyspace);
         cql_string(&c->held, table);
-    } else if (!strcmp(what, "table") || !strcmp(what, "columnfamily")) {
+    } else if (!strcmp(what, "table") || !strcmp(what, "columnfamily") || !strcmp(what, "materialized")) {
+        /* A materialized view is a table to the protocol's version 4. */
         cql_string(&c->held, !strcmp(word, "create") ? "CREATED" : !strcmp(word, "alter") ? "UPDATED" : "DROPPED");
         cql_string(&c->held, "TABLE");
         cql_string(&c->held, keyspace);

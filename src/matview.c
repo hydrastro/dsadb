@@ -258,6 +258,145 @@ db_status_t db_matview_record(db_t *db, const char *key, const char *query)
     return status;
 }
 
+/* ---- keys and CQL views ------------------------------------------------ */
+
+/* WITH (primary_key = '(a, b)', partition_key = ..., clustering_order =
+ * ...): the view's table is made with the primary key (the clause for its
+ * CREATE TABLE ... AS), and then gets the layout, before an incremental
+ * view's rows go in, so its rows are read by key as a table's are. */
+void db_matview_key_clause(db_stmt_t *s, db_sql_text_t *b)
+{
+    if (!s->index_parts_text) return;
+    db_sql_put(b, " WITH (primary_key = ");
+    db_sql_quoted(b, s->index_parts_text, '\'');
+    db_sql_put(b, ")");
+}
+
+db_status_t db_matview_key(db_stmt_t *s)
+{
+    if (!s->index_parts_text) {
+        if (s->partition_key_text || s->clustering_order_text)
+            return db_fail_state(s->db, "42P16", DB_SYNTAX, 0, "a key layout needs a primary key");
+        return DB_OK;
+    }
+    if (!s->partition_key_text && !s->clustering_order_text) return DB_OK;
+    return db_key_layout_apply(s->db, s->table_name, s->partition_key_text, s->clustering_order_text);
+}
+
+/* CQL's materialized views (cql.c): incremental views made WITH (cql_view
+ * = 'where clause'), each a row of the hidden table ".cql_views" with its
+ * base table's catalog key and its WHERE clause as CQL wrote it, which
+ * system_schema.views and DESCRIBE give back. Journaled, logged and kept
+ * in snapshots as a table is; the row goes with DROP MATERIALIZED VIEW. */
+#define HIDDEN_CQL_VIEWS_KEY ".cql_views"
+#define HIDDEN_CQL_VIEWS "\".cql_views\""
+
+static db_table_t *cql_views(db_t *db)
+{
+    const char *key;
+    db_table_t **found;
+    key = HIDDEN_CQL_VIEWS_KEY;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    return found ? *found : NULL;
+}
+
+db_status_t db_cql_view_record(db_t *db, const char *key, const char *base, const char *where_clause)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    status = DB_OK;
+    if (!cql_views(db))
+        status = db_sql_run(db, "CREATE TABLE " HIDDEN_CQL_VIEWS " (name VARCHAR(130) PRIMARY KEY, base VARCHAR(130) "
+                            "NOT NULL, where_clause TEXT NOT NULL)", 1, NULL, NULL);
+    if (status != DB_OK) return status;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "INSERT INTO " HIDDEN_CQL_VIEWS " VALUES (");
+    db_sql_quoted(&b, key, '\'');
+    db_sql_put(&b, ", ");
+    db_sql_quoted(&b, base, '\'');
+    db_sql_put(&b, ", ");
+    db_sql_quoted(&b, where_clause, '\'');
+    db_sql_put(&b, ")");
+    status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+
+/* The CQL views whose name is key, or (prefix) whose name begins with it:
+ * gone. */
+static db_status_t cql_view_forget(db_t *db, const char *key, int prefix)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    char number[24];
+    if (!cql_views(db)) return DB_OK;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "DELETE FROM " HIDDEN_CQL_VIEWS " WHERE ");
+    if (prefix) {
+        sprintf(number, "%lu", (unsigned long)strlen(key));
+        db_sql_put(&b, "SUBSTRING(name FROM 1 FOR ");
+        db_sql_put(&b, number);
+        db_sql_put(&b, ") = ");
+    } else db_sql_put(&b, "name = ");
+    db_sql_quoted(&b, key, '\'');
+    status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+
+/* The CQL views: how many there are, and the i-th's catalog key, base
+ * table's key and WHERE clause (text of the hidden table's row, valid
+ * until it changes). db_cql_view_of: the one of key, or NULL. */
+size_t db_cql_view_count(db_t *db)
+{
+    db_table_t *h;
+    h = cql_views(db);
+    return h ? ds_vec_size(&h->rows) : 0;
+}
+
+int db_cql_view_at(db_t *db, size_t i, db_text_t *name, db_text_t *base, db_text_t *where_clause)
+{
+    db_table_t *h;
+    const db_row_slot_t *slots;
+    const db_value_t *row;
+    h = cql_views(db);
+    if (!h || i >= ds_vec_size(&h->rows)) return 0;
+    slots = (const db_row_slot_t *)ds_vec_data(&h->rows);
+    /* A hidden table is never evicted (evict.c): its rows are resident. */
+    row = slots[i].stored;
+    if (!row || db_row_is_handle(row) || db_base_type(row[0].type) != DB_TEXT ||
+        db_base_type(row[1].type) != DB_TEXT || db_base_type(row[2].type) != DB_TEXT) return 0;
+    *name = row[0].u.basic.text;
+    *base = row[1].u.basic.text;
+    *where_clause = row[2].u.basic.text;
+    return 1;
+}
+
+int db_cql_view_of(db_t *db, const char *key, db_text_t *base, db_text_t *where_clause)
+{
+    size_t i, n;
+    db_text_t name;
+    n = db_cql_view_count(db);
+    for (i = 0; i < n; i++)
+        if (db_cql_view_at(db, i, &name, base, where_clause) && name.size == strlen(key) &&
+            !memcmp(name.data, key, name.size)) return 1;
+    return 0;
+}
+
+/* Whether a CQL view reads the table of catalog key `key`. */
+int db_cql_view_reads(db_t *db, const char *key)
+{
+    size_t i, n;
+    db_text_t name, base, where_clause;
+    n = db_cql_view_count(db);
+    for (i = 0; i < n; i++)
+        if (db_cql_view_at(db, i, &name, &base, &where_clause) && base.size == strlen(key) &&
+            !memcmp(base.data, key, base.size)) return 1;
+    return 0;
+}
+
 static db_status_t create(db_stmt_t *s)
 {
     db_t *db;
@@ -269,6 +408,8 @@ static db_status_t create(db_stmt_t *s)
     key = s->table_name;
     if (s->if_not_exists && ds_rh_map_contains(&db->catalog, &key)) return DB_OK;
     if (s->matview_action == 4) return db_ivm_create(s);
+    if (s->comment_text)
+        return db_fail_state(db, "42601", DB_SYNTAX, 0, "a CQL view is an incremental materialized view");
     memset(&b, 0, sizeof(b));
     b.db = db;
     db_sql_put(&b, "CREATE TABLE ");
@@ -277,6 +418,7 @@ static db_status_t create(db_stmt_t *s)
         db_sql_put(&b, " ");
         db_sql_put(&b, s->matview_columns);
     }
+    db_matview_key_clause(s, &b);
     db_sql_put(&b, " AS (");
     db_sql_put(&b, s->cursor_query);
     db_sql_put(&b, s->no_data ? ") WITH NO DATA" : ") WITH DATA");
@@ -284,6 +426,7 @@ static db_status_t create(db_stmt_t *s)
     db_scope_enter(db, &scope, key);
     status = db_sql_run_text(db, &b, 0, NULL, NULL);
     db_scope_leave(db, &scope);
+    if (status == DB_OK) status = db_matview_key(s);
     if (status == DB_OK) status = db_matview_record(db, key, s->cursor_query);
     db_free(db, b.data);
     return status;
@@ -365,6 +508,7 @@ static db_status_t drop(db_stmt_t *s)
         status = db_sql_run_text(db, &b, 1, NULL, NULL);
     }
     if (status == DB_OK) status = db_ivm_forget(db, s->table_name, 0);
+    if (status == DB_OK) status = cql_view_forget(db, s->table_name, 0);
     db_free(db, b.data);
     return status;
 }
@@ -404,5 +548,6 @@ db_status_t db_matview_forget_schema(db_t *db, const char *schema_key)
     status = db_sql_run_text(db, &b, 1, NULL, NULL);
     db_free(db, b.data);
     if (status == DB_OK) status = db_ivm_forget(db, prefix, 1);
+    if (status == DB_OK) status = cql_view_forget(db, prefix, 1);
     return status;
 }

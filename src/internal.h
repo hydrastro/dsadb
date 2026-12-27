@@ -3317,6 +3317,18 @@ db_status_t db_ivm_keep(db_t *db, size_t mark);
 db_status_t db_ivm_flush(db_t *db);
 /* The hidden ".matviews" row of a new materialized view (matview.c). */
 db_status_t db_matview_record(db_t *db, const char *key, const char *query);
+/* A materialized view's WITH (primary_key = ..., partition_key = ...,
+ * clustering_order = ...) on its new table. */
+db_status_t db_matview_key(db_stmt_t *s);
+void db_matview_key_clause(db_stmt_t *s, db_sql_text_t *b);
+/* CQL's materialized views (matview.c): incremental views made WITH
+ * (cql_view = 'where clause'), with their base table's catalog key and
+ * the WHERE clause as CQL wrote it. */
+db_status_t db_cql_view_record(db_t *db, const char *key, const char *base, const char *where_clause);
+size_t db_cql_view_count(db_t *db);
+int db_cql_view_at(db_t *db, size_t i, db_text_t *name, db_text_t *base, db_text_t *where_clause);
+int db_cql_view_of(db_t *db, const char *key, db_text_t *base, db_text_t *where_clause);
+int db_cql_view_reads(db_t *db, const char *key);
 /* PostgreSQL's array literal text, '{a,"b c",NULL}', as a value of the
  * collection column col's type, packed in arena's text memory. */
 /* A collection as PostgreSQL's array text {...}, db_alloc'd (collection.c). */
@@ -3943,11 +3955,17 @@ const db_cql_system_t *db_cql_system_table(const char *keyspace, const char *nam
 int db_cql_system_keyspace(const char *keyspace);
 /* (VALUES ...) AS "name"(columns): its rows; *empty with one row of nulls
  * standing for none. */
-db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, db_sql_text_t *out, int *empty);
+db_status_t db_cql_system_rows(db_t *db, const db_cql_system_t *t, const char *only_keyspace, const char *only_table,
+                               db_sql_text_t *out, int *empty);
 /* A column's CQL type (cql.c), as Cassandra prints it, into
  * out[DB_CQL_TYPE_SIZE]: a user type's by its name in the keyspace. */
 #define DB_CQL_TYPE_SIZE 192
 void db_cql_column_type(db_t *db, const char *keyspace, const db_column_t *column, char *out);
+/* A name as CQL writes it (cql_system.c): bare, or quoted. */
+void db_cql_put_name(db_sql_text_t *b, const char *name);
+/* A CQL index of a collection's elements: its column and mode (1 values,
+ * 2 keys, 3 entries, 4 added for composite elements); 0 for another. */
+int db_cql_index_target(const db_table_t *t, const db_index_t *ix, char *column, int *mode);
 /* DESCRIBE's rows, as Cassandra 4 answers it (VALUES ... AS "describe"):
  * names (keyspace_name, type, name), the statements that make an object
  * again (and create_statement), or the cluster's; *shape its columns. A
@@ -3955,7 +3973,7 @@ void db_cql_column_type(db_t *db, const char *keyspace, const db_column_t *colum
 enum {
     DB_CQL_DESCRIBE_KEYSPACES, DB_CQL_DESCRIBE_TABLES, DB_CQL_DESCRIBE_NOTHING, DB_CQL_DESCRIBE_CLUSTER,
     DB_CQL_DESCRIBE_SCHEMA, DB_CQL_DESCRIBE_KEYSPACE, DB_CQL_DESCRIBE_TABLE, DB_CQL_DESCRIBE_INDEX,
-    DB_CQL_DESCRIBE_TYPES, DB_CQL_DESCRIBE_TYPE
+    DB_CQL_DESCRIBE_TYPES, DB_CQL_DESCRIBE_TYPE, DB_CQL_DESCRIBE_VIEW
 };
 db_status_t db_cql_describe(db_t *db, int kind, const char *keyspace, const char *name, db_sql_text_t *out,
                             const db_cql_system_t **shape, int *empty);
@@ -3963,6 +3981,7 @@ int db_key_layout_set(db_t *db, const db_table_t *t);
 db_status_t db_key_layout_ddl(db_t *db, const db_table_t *t, db_sql_text_t *b);
 int db_key_layout_need(db_stmt_t *s);
 db_status_t db_key_layout_follow(db_stmt_t *s);
+db_status_t db_key_layout_apply(db_t *db, const char *key, const char *partition_text, const char *clustering_text);
 /* Ledger tables (ledger.c): tamper-evident tables that take inserts only. */
 int db_ledger_present(db_t *db);
 /* A ledger table's kind, 0 for any other table: an append-only one, an

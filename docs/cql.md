@@ -75,7 +75,9 @@ These match Cassandra:
   - the partition key by `=` or `IN`;
   - clustering columns as a prefix, the last of which may be a slice
     (`c > x`, or `(c1, c2) > (x, y)`);
-  - a regular column only by `=`, and only with an index on it.
+  - a regular column only by `=`, and only with an index on it;
+  - `CONTAINS`, `CONTAINS KEY` and `m[k] = v` with an index of the
+    collection's elements ([indexes](#indexes)).
 - **Required keys.** `INSERT` and `UPDATE` need the full primary key.
   `DELETE` needs the partition key, plus either a clustering prefix or a
   range on clustering columns.
@@ -99,9 +101,9 @@ These match Cassandra:
   describe the database as a one-node Cassandra cluster would: one token
   owns the ring, every keyspace replicates as `SimpleStrategy` with one
   replica, and the schema version changes with the schema. Their rows come
-  from the catalog, `system_schema.types` included. `system_schema`'s
-  `views`, `functions`, `aggregates` and `triggers` are empty, as is
-  `system_virtual_schema`.
+  from the catalog, `system_schema.types` and `views` included.
+  `system_schema`'s `functions`, `aggregates` and `triggers` are empty,
+  as is `system_virtual_schema`.
 - **Tuples and user types.** `tuple<...>` and `CREATE TYPE`, frozen or
   not, in columns, in lists and as map values;
   [tuples and user types](#tuples-and-user-types) has the details.
@@ -110,11 +112,14 @@ These match Cassandra:
   with each of the partition's rows, and alone while it is set and the
   partition has no rows; [static columns](#static-columns) has the
   details.
+- **Materialized views** and **indexes of collections**: see
+  [materialized views](#materialized-views) and [indexes](#indexes).
 - **DESCRIBE.** `DESCRIBE KEYSPACES`, `TABLES`, `TYPES`, `CLUSTER`,
-  `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i` and
-  `DESCRIBE name` answer as Cassandra 4's server does: names, or the
-  statements that make the objects again (a keyspace's types before
-  its tables), which cqlsh prints.
+  `SCHEMA`, `KEYSPACE ks`, `TABLE t`, `TYPE t`, `INDEX i`,
+  `MATERIALIZED VIEW v` and `DESCRIBE name` answer as Cassandra 4's
+  server does: names, or the statements that make the objects again (a
+  keyspace's types before its tables, a table's indexes and views after
+  it), which cqlsh prints.
 
 These differ from Cassandra, because a dsadb row keeps one write time
 per cell, not a set of timestamped cells
@@ -133,8 +138,8 @@ Not supported, with an error that says so: durations, vectors, `frozen`
 collections nested in collections, sets of tuples or user types, tuples
 and user types in a primary key or as a map's key, static counters and,
 on tables with static columns, conditional statements, `INSERT JSON`,
-`DELETE ... USING TIMESTAMP` and `IN ?` on the key; indexes on
-collections, materialized views, user-defined functions and aggregates,
+`DELETE ... USING TIMESTAMP` and `IN ?` on the key; materialized views
+of tables with static columns, user-defined functions and aggregates,
 roles, `SELECT JSON` of the system tables, `writetime` and `ttl` of a
 non-frozen user type, and a bind marker for a `BATCH`'s own timestamp.
 Bind markers in a `BEGIN BATCH` text are the
@@ -331,6 +336,91 @@ statement runs, by `cql_json_field()` (below) from a one-row table of
 the marker; with `DEFAULT UNSET` the statement is a `MERGE` whose
 update keeps the columns the object does not name.
 
+### Materialized views
+
+```sql
+CREATE TABLE users (id int PRIMARY KEY, email text, name text, team int);
+CREATE MATERIALIZED VIEW users_by_email AS
+    SELECT * FROM users
+    WHERE email IS NOT NULL AND id IS NOT NULL
+    PRIMARY KEY (email, id);
+CREATE MATERIALIZED VIEW team_members AS
+    SELECT name FROM users
+    WHERE team IS NOT NULL AND id IS NOT NULL AND team > 0
+    PRIMARY KEY (team, id) WITH CLUSTERING ORDER BY (id DESC);
+SELECT id, name FROM users_by_email WHERE email = 'ada@example.com';
+```
+
+A view holds its base table's rows that meet its `WHERE`, keyed by its
+own primary key, and is read as a table is, with its own partitions and
+clustering order. Cassandra's rules apply: the view's primary key has
+every column of the base's and at most one other, each of them
+restricted by `IS NOT NULL`; the `WHERE` may also compare columns with
+literals (`=`, `IN`, ranges); the select list names columns (`*` for
+all of them, the key's always in), without functions or aliases. Writes
+go to the base: a write to the view, `TRUNCATE` of it and an index on
+it are refused, as is dropping the base while a view reads it.
+`ALTER MATERIALIZED VIEW v WITH ...` takes the options (a default TTL
+is refused, as in Cassandra) and `DROP MATERIALIZED VIEW` drops it.
+`system_schema.views` and `DESCRIBE` give them back; drivers read them
+into their schema metadata (the Python driver's `KeyspaceMetadata.views`).
+
+Every change to the base keeps its views in the change's own
+statement, whoever makes it: CQL's writes, batches and conditional
+writes, and SQL's or another language's statements on the same rows.
+The view's cells keep the base's write times and TTLs, so `writetime`
+and `ttl` read the same and a cell expires in both at once.
+
+These differ from Cassandra: a view is kept in the same transaction as
+its base (Cassandra's are eventually consistent); a table with views
+keeps its columns (`ALTER TABLE ... ADD`, `DROP` and `RENAME` are
+refused until its views are dropped); and a view's row is there while
+it has a live cell of its own or the base row's `INSERT` marker, so a
+base row kept alive only by a TTL'd column the view leaves out reads as
+gone in the view once its own cells have expired.
+
+Where they are kept: a view is an [incremental materialized
+view](sql.md#incremental-materialized-views) of the base, with a
+primary key and a key layout as a table's
+(`CREATE INCREMENTAL MATERIALIZED VIEW ks.v WITH (primary_key = '(email,
+id)', cql_view = 'email IS NOT NULL AND id IS NOT NULL') AS SELECT email,
+id, name, team, ".cql", ".ttl" FROM ks.users WHERE ...`), its rows
+carrying the base's cell times, and an index on its partition key when
+it has clustering columns. Dumps write it so. Here, with one view, a
+base row's `INSERT` took 5.5 µs against 2.3 µs without it, an `UPDATE`
+that moves the row in the view 11 µs against 6 µs, and a read of one of
+the view's partitions 2.5 µs.
+
+### Indexes
+
+```sql
+CREATE INDEX ON users (team);                 -- a column: team = 3
+CREATE INDEX ON readings (tags);              -- a set's or list's values: tags CONTAINS 'hot'
+CREATE INDEX ON readings (keys(attrs));       -- a map's keys: attrs CONTAINS KEY 'peak'
+CREATE INDEX ON readings (values(attrs));     -- its values: attrs CONTAINS 3
+CREATE INDEX ON readings (entries(attrs));    -- its entries: attrs['peak'] = 3
+CREATE INDEX ON places (full(home));          -- a frozen collection whole: home = {...}
+```
+
+A query that restricts a regular column by `=`, or a collection by
+`CONTAINS`, `CONTAINS KEY` or `m[k] = v`, needs an index of that kind
+on it, or `ALLOW FILTERING` (a restriction of another column too, as in
+Cassandra). `CUSTOM` indexes (SASI's, SAI's) are the same indexes here.
+An index without a name is called `table_column_idx`, then
+`table_column_idx_1` and so on; one of the same target as another is
+refused (with `IF NOT EXISTS`, nothing happens). `system_schema.indexes`
+gives each its target as Cassandra does: `team`, `values(tags)`,
+`keys(attrs)`, `entries(attrs)`, `full(home)`.
+
+Where they are kept: an index of a column is an index of it. An index of
+a collection's elements is a JSONB index (`USING GIN`) of the
+expression `CAST(cql_terms(col, mode) AS JSONB)`: a JSON array with a
+string for each element, key or entry (`cql_terms` and `cql_term`,
+under [functions](#functions)), and the query's term looked up there
+(`jsonb_exists`), exactly, before the live elements are tested for a
+row with TTLs. A `CONTAINS` of one value among 50,000 rows took 1.5 µs
+for each row it found here.
+
 ## Tables, as SQL sees them
 
 ```sql
@@ -387,6 +477,16 @@ SELECT cql_from_json(CAST(NULL AS INTEGER ARRAY), '["3", 1]', 'list<int>');
 SELECT cql_json_field(CAST(NULL AS DATE), '{"Day": "2026-12-19"}', 'day', 'date', 0);
 SELECT cql_compose('tuple<int, text>', 1, 'a');          -- [1, "a"]
 SELECT cql_part(CAST(NULL AS TEXT), '[1, "a"]', 'tuple<int, text>', 1);   -- a
+```
+
+`cql_terms(c, mode)` gives an index of elements its terms: a list's or
+set's values (mode 1), a map's values (1), keys (2) or entries (3), as a
+JSON array of strings, 4 added when the values are tuples or user types;
+`cql_term(v, mode [, value])` the term of one of them:
+
+```sql
+SELECT cql_terms('{"a":1,"b":2}', 3);                     -- ["[\"a\",1]","[\"b\",2]"]
+SELECT jsonb_exists(CAST(cql_terms(tags, 1) AS JSONB), cql_term('hot', 1)) FROM readings;
 ```
 
 The functions that read and write tuples and user types take the type
@@ -526,8 +626,9 @@ checks DataStax's Python driver with its default settings: protocol
 negotiation, schema metadata and its refresh after DDL, prepared
 statements bound by name for every type, tuples and user types (its own
 classes, a registered one, and its user type metadata), static columns
-in its metadata, the elements' times as lists, paging and a page resumed
-from its paging state,
+in its metadata, the elements' times as lists, a materialized view and
+indexes of elements in its metadata and its queries, paging and a page
+resumed from its paging state,
 batches, conditional writes and their `[applied]`,
 asynchronous calls, and `InvalidRequest` for an error. Then again with
 each compression the driver has, its codec counted to see frames go
@@ -539,8 +640,9 @@ long-match inputs of every size up to 300 KB come back from both
 formats, within the bound; a buffer one byte short is refused; and
 damaged and cut blocks never read or write outside their buffers (it
 runs under the sanitizers too). With `cqlsh`
-installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
-`EXPAND` and `PAGING` is run through it and its output read.
+installed (6.2 is checked), a script of DDL (a view and an index of a
+set among it), writes, reads, `DESCRIBE`, `EXPAND` and `PAGING` is run
+through it and its output read.
 
 `tests/cql.py` checks:
 
@@ -574,5 +676,16 @@ installed (6.2 is checked), a script of DDL, writes, reads, `DESCRIBE`,
   a row going with its last one, filters, `l[i]` counting the live
   ones, `VACUUM`, a SQL write, a `BATCH`, and the times reopened and
   read back from a dump;
+- materialized views against a model of their base table over a
+  random run of inserts, updates, row, partition and cell deletions,
+  batches, conditional writes and SQL's writes, read back whole in
+  token order and by partition in their clustering orders (`DESC`
+  among them); `system_schema.views` and `columns`, `DESCRIBE`, and
+  Cassandra's refusals;
+- indexes of elements against a model over a random run of element
+  writes and deletions: `CONTAINS` of a set and a list, `CONTAINS KEY`,
+  `CONTAINS` and `m[k] = v` of a map, a frozen map's equality, the
+  plan reading the index, an element expiring, the targets and the
+  default names, and the refusals;
 - a live directory reopened with its key layouts and types, user
-  types and tuples among them.
+  types and tuples among them, a view and an index of elements.

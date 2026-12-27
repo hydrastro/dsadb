@@ -3171,6 +3171,25 @@ dependencies (dropping a table the query reads leaves the rows; REFRESH
 then fails). [Incremental materialized views](#incremental-materialized-views)
 are kept without REFRESH.
 
+```sql
+CREATE INCREMENTAL MATERIALIZED VIEW by_device
+  WITH (primary_key = '(device, at, id)', partition_key = '(device)', clustering_order = '(at DESC, id ASC)')
+  AS SELECT device, at, id, v FROM readings WHERE device IS NOT NULL AND at IS NOT NULL;
+CREATE TABLE snapshot WITH (primary_key = '(id)') AS SELECT id, v FROM readings;
+```
+
+`WITH (primary_key = '(columns)')` gives the view's table a primary key,
+its columns NOT NULL, and `partition_key` and `clustering_order` its
+[key layout](cql.md#tables-as-sql-sees-them), so CQL reads it by
+partition in that order; a row that breaks the key fails the statement
+that makes it (CREATE, REFRESH, or for an incremental view the change to
+its tables), and dumps write the key back. Other parameters
+(PostgreSQL's storage parameters) change nothing. `CREATE TABLE ... AS`
+takes `primary_key` too. Its columns, a view's among them, are of the
+query's columns' domains when they read one directly, as in PostgreSQL.
+CQL's materialized views are such views, with `cql_view = 'where
+clause'`.
+
 ## Incremental materialized views
 
 ```sql

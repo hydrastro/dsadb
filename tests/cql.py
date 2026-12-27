@@ -28,8 +28,16 @@ Checks, under SET language = cql:
     any case and quoted), and by fromJson() in UPDATE; read back by
     SELECT JSON and toJson() against a model of Cassandra's JSON, and
     their refusals;
+  - materialized views against a model of their base table, after
+    random writes of every kind (SQL's too), read whole and by partition
+    in their clustering order; system_schema.views, DESCRIBE and
+    Cassandra's refusals;
+  - indexes of a collection's elements (values, keys, entries, full)
+    against a model: CONTAINS, CONTAINS KEY, m[k] = v and equality without
+    ALLOW FILTERING, an element expiring, the targets and default names;
   - SET language switching with cached statements, and a live directory
-    reopened: its tables' key layouts and CQL types kept.
+    reopened: its tables' key layouts and CQL types, a view and an index
+    of elements kept.
 
 Usage: cql.py DSADB_MODULE.so [SEED] [STEPS]
 """
@@ -1787,6 +1795,296 @@ def run_json(db, rng, steps):
     check(db.execute("SELECT count(*) FROM js") == [(len(model),)], "the refusals changed nothing")
 
 
+# ---- materialized views and indexes of elements -------------------------------
+
+VIEWS = {
+    # name: (selected columns or None for *, key (partition, clustering), descending, filter)
+    "v_by_a": (None, (["a"], ["p", "c"]), (), lambda r: r["a"] is not None),
+    "v_x": (["b", "s"], (["c"], ["p"]), ("p",), lambda r: r["b"] == "x"),
+    "v_big": (["a"], (["p", "a"], ["c"]), (), lambda r: r["a"] is not None and r["a"] > 3),
+}
+VIEW_TEXT = {
+    "v_by_a": "SELECT * FROM vb WHERE a IS NOT NULL AND p IS NOT NULL AND c IS NOT NULL PRIMARY KEY (a, p, c)",
+    "v_x": "SELECT b, s FROM vb WHERE p IS NOT NULL AND c IS NOT NULL AND b = 'x' PRIMARY KEY (c, p) "
+           "WITH CLUSTERING ORDER BY (p DESC)",
+    "v_big": "SELECT a FROM vb WHERE p IS NOT NULL AND c IS NOT NULL AND a IS NOT NULL AND a > 3 "
+             "PRIMARY KEY ((p, a), c)",
+}
+BASE_COLUMNS = ["p", "c", "a", "b", "s"]
+
+
+def view_columns(name):
+    """A view's columns as SELECT * gives them: the key, then the rest by name."""
+    selected, (part, clust), _, _ = VIEWS[name]
+    rest = sorted(set(BASE_COLUMNS if selected is None else selected) - set(part) - set(clust))
+    return part + clust + rest
+
+
+def view_rows(name, base):
+    """The rows a view holds, in its order: by its partition's token, then its clustering order."""
+    selected, (part, clust), desc, keep = VIEWS[name]
+    cols = view_columns(name)
+    rows = []
+    for (p, c), r in base.items():
+        if not keep(r) or any(r[k] is None for k in part + clust):
+            continue
+        rows.append(tuple(sorted(r[k]) if k == "s" and r[k] else r[k] for k in cols))
+
+    def order(row):
+        d = dict(zip(cols, row))
+        key = [token(["int"] * len(part), [d[k] for k in part])]
+        for k in clust:
+            key.append(-d[k] if k in desc else d[k])
+        return key
+    return sorted(rows, key=order)
+
+
+def run_views(db, rng, steps):
+    """Materialized views against a model: a view holds its base table's
+    rows that meet its WHERE, keyed by its own primary key, after every
+    write of every kind to the base (CQL's and SQL's), read whole and by
+    partition in its clustering order; Cassandra's refusals."""
+    db.execute("CREATE TABLE vb (p int, c int, a int, b text, s set<int>, PRIMARY KEY (p, c))")
+    for name in VIEWS:
+        db.execute("CREATE MATERIALIZED VIEW %s AS %s" % (name, VIEW_TEXT[name]))
+    base = {}
+    letters = ["x", "y", None]
+
+    def put(p, c, **cols):
+        r = base.setdefault((p, c), {"p": p, "c": c, "a": None, "b": None, "s": None})
+        for k, v in cols.items():
+            r[k] = v if not (k == "s" and not v) else None
+
+    def compare(step):
+        for name in VIEWS:
+            got = [tuple(sorted(x) if isinstance(x, (list, set)) else x for x in row)
+                   for row in db.execute("SELECT * FROM %s" % name)]
+            check(got == view_rows(name, base), ("view", name, step, got, view_rows(name, base)))
+        # A partition of v_by_a and of v_x, in their clustering order.
+        a = rng.randint(0, 6)
+        want = [r for r in view_rows("v_by_a", base) if r[0] == a]
+        got = [tuple(sorted(x) if isinstance(x, (list, set)) else x for x in row)
+               for row in db.execute("SELECT * FROM v_by_a WHERE a = ?", (a,))]
+        check(got == want, ("a partition of v_by_a", a, got, want))
+        c = rng.randint(0, 3)
+        want = [r[:2] for r in view_rows("v_x", base) if r[0] == c]
+        check(db.execute("SELECT c, p FROM v_x WHERE c = ?", (c,)) == want, ("v_x by c, p descending", c))
+
+    for step in range(steps):
+        p, c = rng.randint(0, 3), rng.randint(0, 3)
+        a = rng.choice([None, rng.randint(0, 6)])
+        b = rng.choice(letters)
+        op = rng.random()
+        if op < 0.3:
+            db.execute("INSERT INTO vb (p, c, a, b) VALUES (?, ?, ?, ?)", (p, c, a, b))
+            put(p, c, a=a, b=b)
+        elif op < 0.45:
+            db.execute("UPDATE vb SET a = ? WHERE p = ? AND c = ?", (a, p, c))
+            if (p, c) in base or a is not None:
+                put(p, c, a=a)
+        elif op < 0.55:
+            add = {rng.randint(0, 5)}
+            db.execute("UPDATE vb SET s = s + ?, b = ? WHERE p = ? AND c = ?", (add, b, p, c))
+            had = base.get((p, c), {}).get("s") or set()
+            put(p, c, s=set(had) | add, b=b)
+        elif op < 0.62:
+            db.execute("DELETE FROM vb WHERE p = ? AND c = ?", (p, c))
+            base.pop((p, c), None)
+        elif op < 0.66:
+            db.execute("DELETE FROM vb WHERE p = ?", (p,))
+            for k in [k for k in base if k[0] == p]:
+                del base[k]
+        elif op < 0.72:
+            db.execute("DELETE a FROM vb WHERE p = ? AND c = ?", (p, c))
+            if (p, c) in base:
+                base[(p, c)]["a"] = None
+        elif op < 0.8:
+            q = rng.randint(0, 3)
+            db.execute("BEGIN BATCH INSERT INTO vb (p, c, a) VALUES (?, ?, ?); UPDATE vb SET b = ? WHERE p = ? "
+                       "AND c = ?; APPLY BATCH", (p, c, a, b, q, c))
+            put(p, c, a=a)
+            if (q, c) in base or b is not None:
+                put(q, c, b=b)
+        elif op < 0.86:
+            applied = db.execute("INSERT INTO vb (p, c, a) VALUES (?, ?, ?) IF NOT EXISTS", (p, c, a))[0][0]
+            check(applied == ((p, c) not in base), ("IF NOT EXISTS", p, c))
+            if applied:
+                put(p, c, a=a)
+        elif op < 0.95:
+            # SQL writes the same rows, and the views follow.
+            db.execute("SET language = sql")
+            if (p, c) in base:
+                db.execute("UPDATE vb SET a = ?, b = ? WHERE p = ? AND c = ?", (a, b, p, c))
+                put(p, c, a=a, b=b)
+            else:
+                db.execute("INSERT INTO vb (p, c, a, b) VALUES (?, ?, ?, ?)", (p, c, a, b))
+                put(p, c, a=a, b=b)
+            db.execute("SET language = cql")
+        else:
+            db.execute("SET language = sql")
+            db.execute("DELETE FROM vb WHERE a IS NOT NULL AND a < 2")
+            db.execute("SET language = cql")
+            for k in [k for k, r in base.items() if r["a"] is not None and r["a"] < 2]:
+                del base[k]
+        if step % 5 == 4 or step == steps - 1:
+            compare(step)
+    # The schema tables and DESCRIBE.
+    rows = db.execute("SELECT view_name, base_table_name, include_all_columns, where_clause FROM system_schema.views")
+    check(sorted(rows) == [("v_big", "vb", False, "p IS NOT NULL AND c IS NOT NULL AND a IS NOT NULL AND a > 3"),
+                           ("v_by_a", "vb", True, "a IS NOT NULL AND p IS NOT NULL AND c IS NOT NULL"),
+                           ("v_x", "vb", False, "p IS NOT NULL AND c IS NOT NULL AND b = 'x'")],
+          ("system_schema.views", rows))
+    tables = [r[0] for r in db.execute("SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'public'")]
+    check("vb" in tables and "v_x" not in tables, ("a view is no table", tables))
+    columns = db.execute("SELECT column_name, kind, position, clustering_order FROM system_schema.columns "
+                         "WHERE keyspace_name = 'public' AND table_name = 'v_x'")
+    check(sorted(columns) == [("b", "regular", -1, "none"), ("c", "partition_key", 0, "none"),
+                              ("p", "clustering", 0, "desc"), ("s", "regular", -1, "none")], ("its columns", columns))
+    described = db.execute("DESCRIBE MATERIALIZED VIEW v_x")[0]
+    check(described[1:3] == ("materialized_view", "v_x") and described[3] ==
+          "CREATE MATERIALIZED VIEW public.v_x AS\n    SELECT c, p, b, s\n    FROM public.vb\n"
+          "    WHERE p IS NOT NULL AND c IS NOT NULL AND b = 'x'\n    PRIMARY KEY (c, p)\n"
+          " WITH CLUSTERING ORDER BY (p DESC);", ("DESCRIBE", described))
+    kinds = [r[1] for r in db.execute("DESCRIBE TABLE vb")]
+    check(kinds == ["table", "materialized_view", "materialized_view", "materialized_view"], ("with its views", kinds))
+    # Cassandra's refusals.
+    raises(lambda: db.execute("INSERT INTO v_by_a (a, p, c) VALUES (1, 1, 1)"), "directly modify")
+    raises(lambda: db.execute("UPDATE v_x SET b = 'y' WHERE c = 1 AND p = 1"), "directly modify")
+    raises(lambda: db.execute("DELETE FROM v_x WHERE c = 1"), "directly modify")
+    raises(lambda: db.execute("TRUNCATE v_x"), "truncate base table instead")
+    raises(lambda: db.execute("DROP TABLE vb"), "materialized views still depend on it (public.{")
+    raises(lambda: db.execute("DROP TABLE v_x"), "DROP TABLE on Materialized View")
+    raises(lambda: db.execute("ALTER TABLE vb ADD z int"), "drop the views first")
+    raises(lambda: db.execute("CREATE INDEX ON v_x (b)"), "not supported on materialized views")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vb WHERE a IS NOT NULL "
+                              "PRIMARY KEY (a, p, c)"), "required to be filtered by 'IS NOT NULL'")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vb WHERE a IS NOT NULL AND p IS NOT NULL "
+                              "PRIMARY KEY (a, p)"), "without primary key columns c")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vb WHERE a IS NOT NULL AND b IS NOT NULL "
+                              "AND p IS NOT NULL AND c IS NOT NULL PRIMARY KEY (a, b, p, c)"),
+           "more than one non-primary")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vb WHERE p IS NOT NULL AND c IS NOT NULL "
+                              "AND a = ? PRIMARY KEY (p, c)", (1,)), "Bind variables are not allowed")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT count(a) FROM vb WHERE p IS NOT NULL "
+                              "AND c IS NOT NULL PRIMARY KEY (p, c)"), "Cannot use function")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM v_x WHERE c IS NOT NULL "
+                              "AND p IS NOT NULL PRIMARY KEY (c, p)"), "against other materialized views")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW v_x AS SELECT * FROM vb WHERE p IS NOT NULL "
+                              "AND c IS NOT NULL PRIMARY KEY (p, c)"), "already existing")
+    db.execute("CREATE MATERIALIZED VIEW IF NOT EXISTS v_x AS SELECT * FROM vb WHERE p IS NOT NULL "
+               "AND c IS NOT NULL PRIMARY KEY (p, c)")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vb WHERE p IS NOT NULL "
+                              "AND c IS NOT NULL PRIMARY KEY (p, c) WITH default_time_to_live = 5"),
+           "default_time_to_live for a materialized view")
+    db.execute("CREATE TABLE vcount (k int PRIMARY KEY, n counter)")
+    raises(lambda: db.execute("CREATE MATERIALIZED VIEW w AS SELECT * FROM vcount WHERE k IS NOT NULL "
+                              "PRIMARY KEY (k)"), "counter tables")
+    db.execute("ALTER MATERIALIZED VIEW v_x WITH comment = 'by c'")
+    raises(lambda: db.execute("ALTER MATERIALIZED VIEW nope WITH comment = 'x'"), "doesn't exist")
+    for name in VIEWS:
+        db.execute("DROP MATERIALIZED VIEW %s" % name)
+    db.execute("DROP MATERIALIZED VIEW IF EXISTS v_x")
+    raises(lambda: db.execute("DROP MATERIALIZED VIEW v_x"), "doesn't exist")
+    check(db.execute("SELECT view_name FROM system_schema.views") == [], "the views are gone")
+    db.execute("ALTER TABLE vb ADD z int")
+    db.execute("DROP TABLE vb")
+
+
+def run_element_indexes(db, rng, steps):
+    """Indexes of a collection's elements against a model: values of a set
+    and a list, a map's keys, values and entries, a frozen map whole;
+    CONTAINS, CONTAINS KEY, m[k] = v and equality answered without ALLOW
+    FILTERING, after random element writes; Cassandra's refusals and
+    targets."""
+    db.execute("CREATE TABLE ei (k int PRIMARY KEY, s set<text>, l list<int>, m map<text, int>, "
+               "fm frozen<map<text, int>>)")
+    raises(lambda: db.execute("SELECT k FROM ei WHERE s CONTAINS 'a'"), "use ALLOW FILTERING")
+    for target in ("s", "values(l)", "keys(m)", "values(m)", "entries(m)", "full(fm)"):
+        db.execute("CREATE INDEX ON ei (%s)" % target)
+    raises(lambda: db.execute("CREATE INDEX ON ei (keys(s))"), "non-map type")
+    raises(lambda: db.execute("CREATE INDEX ON ei (full(s))"), "only be created on frozen collections")
+    raises(lambda: db.execute("CREATE INDEX ON ei (fm)"), "fully indexed by using the 'full(fm)' modifier")
+    raises(lambda: db.execute("CREATE INDEX ON ei (entries(l))"), "non-map type")
+    targets = sorted(db.execute("SELECT index_name, options FROM system_schema.indexes WHERE table_name = 'ei'"))
+    check([(n, json.loads(o)["target"]) for n, o in targets] ==
+          [("ei_fm_idx", "full(fm)"), ("ei_l_idx", "values(l)"), ("ei_m_idx", "keys(m)"),
+           ("ei_m_idx_1", "values(m)"), ("ei_m_idx_2", "entries(m)"), ("ei_s_idx", "values(s)")],
+          ("the indexes' targets, default names numbered", targets))
+    check(db.execute("DESCRIBE INDEX ei_m_idx_2")[0][3] == "CREATE INDEX ei_m_idx_2 ON public.ei (entries(m));",
+          "DESCRIBE INDEX")
+    rows = {}
+    words = ["a", "b", "c", "d'q"]
+    for step in range(steps):
+        k = rng.randint(0, 25)
+        r = rows.setdefault(k, {"s": set(), "l": [], "m": {}, "fm": None})
+        op = rng.random()
+        if op < 0.2:
+            s, l = set(rng.sample(words, rng.randint(0, 3))), [rng.randint(0, 5) for _ in range(rng.randint(0, 3))]
+            m = {w: rng.randint(0, 5) for w in rng.sample(words, rng.randint(0, 3))}
+            fm = rng.choice([None, {w: rng.randint(0, 2) for w in rng.sample(words, rng.randint(1, 2))}])
+            db.execute("INSERT INTO ei (k, s, l, m, fm) VALUES (?, ?, ?, ?, ?)", (k, s, l, m, fm))
+            rows[k] = {"s": s, "l": l, "m": m, "fm": fm}
+        elif op < 0.35:
+            w = rng.choice(words)
+            db.execute("UPDATE ei SET s = s + ? WHERE k = ?", ({w}, k))
+            r["s"].add(w)
+        elif op < 0.45:
+            w = rng.choice(words)
+            db.execute("UPDATE ei SET s = s - ? WHERE k = ?", ({w}, k))
+            r["s"].discard(w)
+        elif op < 0.55:
+            v = rng.randint(0, 5)
+            db.execute("UPDATE ei SET l = l + ? WHERE k = ?", ([v], k))
+            r["l"].append(v)
+        elif op < 0.7:
+            w, v = rng.choice(words), rng.randint(0, 5)
+            db.execute("UPDATE ei SET m[?] = ? WHERE k = ?", (w, v, k))
+            r["m"][w] = v
+        elif op < 0.8:
+            w = rng.choice(words)
+            db.execute("UPDATE ei SET m = m - ? WHERE k = ?", ({w}, k))
+            r["m"].pop(w, None)
+        elif op < 0.88:
+            db.execute("DELETE FROM ei WHERE k = ?", (k,))
+            del rows[k]
+        else:
+            fm = {w: rng.randint(0, 2) for w in rng.sample(words, rng.randint(1, 2))}
+            db.execute("UPDATE ei SET fm = ? WHERE k = ?", (fm, k))
+            r["fm"] = fm
+        if step % 4:
+            continue
+        live = {k: r for k, r in rows.items() if r["s"] or r["l"] or r["m"] or r["fm"] is not None or k in rows}
+        w, v = rng.choice(words), rng.randint(0, 5)
+        fm = rng.choice([r["fm"] for r in rows.values() if r["fm"]] or [{"a": 1}])
+        for query, params, want in (
+                ("SELECT k FROM ei WHERE s CONTAINS ?", (w,), [k for k, r in live.items() if w in r["s"]]),
+                ("SELECT k FROM ei WHERE l CONTAINS ?", (v,), [k for k, r in live.items() if v in r["l"]]),
+                ("SELECT k FROM ei WHERE m CONTAINS KEY ?", (w,), [k for k, r in live.items() if w in r["m"]]),
+                ("SELECT k FROM ei WHERE m CONTAINS ?", (v,), [k for k, r in live.items() if v in r["m"].values()]),
+                ("SELECT k FROM ei WHERE m[?] = ?", (w, v), [k for k, r in live.items() if r["m"].get(w) == v]),
+                ("SELECT k FROM ei WHERE fm = ?", (fm,), [k for k, r in live.items() if r["fm"] == fm]),
+                ("SELECT k FROM ei WHERE s CONTAINS ? AND m CONTAINS KEY ? ALLOW FILTERING", (w, w),
+                 [k for k, r in live.items() if w in r["s"] and w in r["m"]])):
+            got = sorted(x[0] for x in db.execute(query, params))
+            check(got == sorted(want), (query, params, got, sorted(want)))
+    db.execute("SET language = sql")
+    plan = db.execute("EXPLAIN SELECT 1 FROM ei WHERE jsonb_exists(CAST(cql_terms(\"m\", 3) AS JSONB), "
+                      "cql_term('a', 3, 1))")[0][0]
+    db.execute("SET language = cql")
+    check("JSONB SEARCH USING INDEX ei_m_idx_2" in plan, ("an index of entries answers m[k] = v", plan))
+    # An element written with a TTL is found until it expires.
+    db.execute("INSERT INTO ei (k, s) VALUES (100, {'kept'})")
+    db.execute("UPDATE ei USING TTL 1 SET s = s + {'brief'}, m['brief'] = 1 WHERE k = 100")
+    check(db.execute("SELECT k FROM ei WHERE s CONTAINS 'brief'") == [(100,)], "a TTL'd element found")
+    time.sleep(2.2)
+    check(db.execute("SELECT k FROM ei WHERE s CONTAINS 'brief'") == [], "and gone once it expired")
+    check(db.execute("SELECT k FROM ei WHERE m CONTAINS KEY 'brief'") == [], "its key too")
+    check(db.execute("SELECT k FROM ei WHERE s CONTAINS 'kept'") == [(100,)], "the rest found")
+    db.execute("DROP INDEX ei_m_idx_2")
+    raises(lambda: db.execute("SELECT k FROM ei WHERE m['a'] = 1"), "use ALLOW FILTERING")
+    db.execute("DROP TABLE ei")
+
+
 def run_schema(db, path, module):
     db.execute("CREATE KEYSPACE app WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
     db.execute("USE app")
@@ -1813,6 +2111,11 @@ def run_schema(db, path, module):
     got = db.execute("SELECT column_name, domain_name FROM information_schema.columns WHERE table_schema = 'app' "
                      "AND table_name = 'log' ORDER BY ordinal_position")
     check(got == [("who", None), ("seq", None), ("what", "list<text>"), ("tags", "set<int>")], ("domains", got))
+    db.execute("SET language = cql")
+    # A view and an index of elements, kept by the database too.
+    db.execute("CREATE MATERIALIZED VIEW log_by_seq AS SELECT * FROM log WHERE seq IS NOT NULL AND who IS NOT NULL "
+               "PRIMARY KEY (seq, who)")
+    db.execute("CREATE INDEX ON log (tags)")
     db.close()
     # Reopened: the key layout and the CQL types are the database's.
     db = module.connect(live=path)
@@ -1828,7 +2131,16 @@ def run_schema(db, path, module):
     check(db.execute("SELECT now FROM visits WHERE who = 'ada'") == [('["Milan", [1.5, 2.5]]',)], "a field, reopened")
     check(db.execute("SELECT type FROM system_schema.columns WHERE keyspace_name = 'app' AND table_name = 'visits' "
                      "AND column_name = 'now'") == [("place",)], "a non-frozen user type, reopened")
+    check(db.execute("SELECT who, what FROM log_by_seq WHERE seq = 0") == [("ada", ["e0", "more"])],
+          "a view, reopened and kept by a write since")
+    db.execute("INSERT INTO log (who, seq, what) VALUES ('bob', 0, ['b0'])")
+    check(db.execute("SELECT who FROM log_by_seq WHERE seq = 0") == [("ada",), ("bob",)], "the view still kept")
+    check(db.execute("SELECT who, seq FROM log WHERE tags CONTAINS 1") == [("ada", 2)],
+          "an index of elements, reopened")
+    check(db.execute("SELECT view_name FROM system_schema.views WHERE keyspace_name = 'app'") == [("log_by_seq",)],
+          "the view's row, reopened")
     db.execute("DROP KEYSPACE app")
+    check(db.execute("SELECT view_name FROM system_schema.views") == [], "the keyspace's views go with it")
     # Prepared before, USE app is SET SCHEMA's to refuse; new, CQL's.
     raises(lambda: db.execute("USE app"), ("does not exist", "unknown schema"))
     raises(lambda: db.execute("USE  app"), "does not exist")
@@ -1870,6 +2182,8 @@ def main():
     run_composites(db, rng, max(steps // 2, 60))
     run_statics(db, rng, max(steps // 2, 60))
     run_json(db, rng, max(steps // 2, 50))
+    run_views(db, rng, max(steps // 2, 80))
+    run_element_indexes(db, rng, max(steps // 2, 120))
     # The session's language: SQL reads the same tables; cached statements
     # are prepared again in the language now set.
     cql_count = db.execute("SELECT count(*) FROM m")

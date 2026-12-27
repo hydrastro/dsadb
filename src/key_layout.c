@@ -230,6 +230,35 @@ int db_key_layout_need(db_stmt_t *s)
     }
 }
 
+/* The layout WITH (partition_key = ..., clustering_order = ...) gives
+ * the table of catalog key `key`, which has its primary key: a new table,
+ * or a materialized view's (matview.c). */
+db_status_t db_key_layout_apply(db_t *db, const char *key, const char *partition_text, const char *clustering_text)
+{
+    db_table_t **found;
+    size_t columns[DB_MAX_COLUMNS], count, partition, named;
+    unsigned char descending[DB_MAX_COLUMNS];
+    db_status_t status;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || (*found)->view_text) return DB_OK;
+    count = db_primary_columns(*found, columns);
+    memset(descending, 0, sizeof(descending));
+    partition = 1;
+    if ((partition_text || clustering_text) && !count)
+        return db_fail_state(db, "42P16", DB_SYNTAX, 0, "a key layout needs a primary key");
+    if (partition_text) {
+        status = read_list(db, *found, partition_text, columns, count, 0, descending, &partition);
+        if (status == DB_OK && !partition) status = db_fail(db, DB_SYNTAX, 0, "a partition key has a column");
+        if (status != DB_OK) return status;
+    }
+    if (clustering_text) {
+        status = read_list(db, *found, clustering_text, columns + partition, count - partition, 1,
+                           descending + partition, &named);
+        if (status != DB_OK) return status;
+    }
+    return store(db, key, partition, descending, count);
+}
+
 /* After CREATE, DROP or RENAME of a table: its layout row follows. */
 db_status_t db_key_layout_follow(db_stmt_t *s)
 {
@@ -237,31 +266,8 @@ db_status_t db_key_layout_follow(db_stmt_t *s)
     db_sql_text_t b;
     db_status_t status;
     db = s->db;
-    if (s->kind == ST_CREATE) {
-        const char *key;
-        db_table_t **found;
-        size_t columns[DB_MAX_COLUMNS], count, partition, named;
-        unsigned char descending[DB_MAX_COLUMNS];
-        key = s->table_name;
-        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
-        if (!found || (*found)->view_text) return DB_OK;
-        count = db_primary_columns(*found, columns);
-        memset(descending, 0, sizeof(descending));
-        partition = 1;
-        if ((s->partition_key_text || s->clustering_order_text) && !count)
-            return db_fail_state(db, "42P16", DB_SYNTAX, 0, "a key layout needs a primary key");
-        if (s->partition_key_text) {
-            status = read_list(db, *found, s->partition_key_text, columns, count, 0, descending, &partition);
-            if (status == DB_OK && !partition) status = db_fail(db, DB_SYNTAX, 0, "a partition key has a column");
-            if (status != DB_OK) return status;
-        }
-        if (s->clustering_order_text) {
-            status = read_list(db, *found, s->clustering_order_text, columns + partition, count - partition, 1,
-                               descending + partition, &named);
-            if (status != DB_OK) return status;
-        }
-        return store(db, key, partition, descending, count);
-    }
+    if (s->kind == ST_CREATE) return db_key_layout_apply(db, s->table_name, s->partition_key_text,
+                                                         s->clustering_order_text);
     if (!hidden(db)) return DB_OK;
     memset(&b, 0, sizeof(b));
     b.db = db;

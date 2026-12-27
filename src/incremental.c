@@ -2314,6 +2314,7 @@ db_status_t db_ivm_create(db_stmt_t *s)
             }
             db_sql_put(&b, ")");
         }
+        db_matview_key_clause(s, &b);
         db_sql_put(&b, " AS (");
         put_query(&b, v, 0, 0, 1);
         db_sql_put(&b, ") WITH NO DATA");
@@ -2337,6 +2338,14 @@ db_status_t db_ivm_create(db_stmt_t *s)
         char suffix[32];
         sprintf(suffix, "r%lu", (unsigned long)i + 1);
         status = view_index(db, v, suffix, v->r_at + i, 1);
+    }
+    /* A key, and a CQL view's row: one table's rows, each a view row. */
+    if (status == DB_OK) status = db_matview_key(s);
+    if (status == DB_OK && s->comment_text) {
+        if (v->kind != KIND_ROWS || v->base_count != 1 || !s->index_parts_text)
+            status = db_fail_state(db, "42601", DB_SYNTAX, 0,
+                                   "a CQL view has a primary key and the rows of one table");
+        else status = db_cql_view_record(db, key, v->bases[0].key, s->comment_text);
     }
     if (status == DB_OK) status = db_matview_record(db, key, s->cursor_query);
     if (status == DB_OK && !s->no_data) status = refresh_whole(db, v, 1);

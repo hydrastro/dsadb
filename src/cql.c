@@ -43,7 +43,11 @@
  * partition key with a row for each partition: reads join it with the
  * partition's rows (put_select_from), writes to both are one block.
  *
- * Not here: durations, materialized views and user functions. */
+ * A materialized view is an incremental materialized view (incremental.c)
+ * of its base table's rows, keyed as its PRIMARY KEY says, with their
+ * write times (create_view): every write to the base keeps it.
+ *
+ * Not here: durations and user functions. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -2950,10 +2954,24 @@ static void create_table(cql_t *c)
 
 /* ---- ALTER TABLE ------------------------------------------------------------ */
 
+static int is_view(const cql_t *c);
+static int refuse_view(cql_t *c, const char *message);
+static int views_of(cql_t *c, char *out, size_t room);
+static void drop_view(cql_t *c);
+
 static void alter_table(cql_t *c)
 {
     size_t i0;
+    char views[200];
     if (!table_ref(c, 1)) return;
+    if (refuse_view(c, "Cannot use ALTER TABLE on Materialized View")) return;
+    if ((word(c, "add") || word(c, "drop") || word(c, "rename") || word(c, "alter")) &&
+        views_of(c, views, sizeof(views))) {
+        char message[300];
+        sprintf(message, "a table with materialized views keeps its columns: drop the views first (%.200s)", views);
+        unsupported(c, message);
+        return;
+    }
     if (take(c, "add")) {
         new_col_t cols[16];
         size_t n, i;
@@ -3178,7 +3196,7 @@ static void alter_table(cql_t *c)
 
 /* ---- WHERE ------------------------------------------------------------------ */
 
-enum { R_EQ, R_IN, R_IN_MARK, R_SLICE, R_TOKEN, R_TUPLE, R_CONTAINS, R_CONTAINS_KEY, R_NEQ, R_LIKE };
+enum { R_EQ, R_IN, R_IN_MARK, R_SLICE, R_TOKEN, R_TUPLE, R_CONTAINS, R_CONTAINS_KEY, R_NEQ, R_LIKE, R_ENTRY };
 
 typedef struct rel {
     int kind;
@@ -3188,6 +3206,7 @@ typedef struct rel {
     size_t nterms;
     char *sql;                     /* The whole relation's SQL. */
     size_t first, last;            /* A tuple's columns: key positions. */
+    int indexed;                   /* CONTAINS [KEY] or m[k] = v that an index of elements answers. */
 } rel_t;
 
 typedef struct where {
@@ -3233,6 +3252,60 @@ static void put_rel_col(cql_t *c, const col_t *col)
 {
     if (tracked(c, col)) put_col(c, col);
     else put_ident(c, col->name);
+}
+
+/* The mode of a CQL index of col's elements of that kind (1 values, 2
+ * keys, 3 entries; 4 added for composite values), 0 when none is. */
+static int elements_index(const cql_t *c, const col_t *col, int kind)
+{
+    size_t i;
+    char column[64];
+    int mode;
+    /* What the statement compiles to depends on the indexes: an index
+     * made or dropped prepares it again. */
+    c->db->cql_catalog = 1;
+    for (i = 0; c->table && i < ds_vec_size(&c->table->indexes); i++) {
+        const db_index_t *ix;
+        ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&c->table->indexes, i);
+        if (db_cql_index_target(c->table, ix, column, &mode) && (mode & 3) == kind && !strcmp(column, col->name))
+            return mode;
+    }
+    return 0;
+}
+
+/* The elements' terms of col's live value, as an index of them keeps
+ * them: jsonb_exists(CAST(cql_terms(col, mode) AS JSONB), cql_term(t, mode
+ * [, v])) (cql_functions.c). indexed: of the column as stored, the
+ * expression the index keeps, which the planner reads it from. */
+static void put_term_test(cql_t *c, const col_t *col, int mode, const char *t, const char *v, int indexed)
+{
+    char number[16];
+    sprintf(number, "%d", mode);
+    put(c, "jsonb_exists(CAST(cql_terms(");
+    if (indexed) put_ident(c, col->name);
+    else put_rel_col(c, col);
+    put(c, ", ");
+    put(c, number);
+    put(c, ") AS JSONB), cql_term(");
+    put(c, t);
+    put(c, ", ");
+    put(c, number);
+    if (v) {
+        put(c, ", ");
+        put(c, v);
+    }
+    put(c, "))");
+}
+
+/* After an index's test of col's elements: " AND (ttl IS NULL OR " for
+ * the live elements' test, which only a row with TTLs needs; nothing for
+ * a column whose elements have no times (the index's answer is exact). */
+static void exact_after_index(cql_t *c, const col_t *col)
+{
+    if (!tracked(c, col)) return;
+    put(c, " AND (");
+    put(c, ttl_of(c, col));
+    put(c, " IS NULL OR ");
 }
 
 static void relation(cql_t *c, rel_t *r)
@@ -3371,21 +3444,57 @@ static void relation(cql_t *c, rel_t *r)
                 }
             }
         }
+    } else if (punct(c, "[")) {
+        /* m[k] = v: a map's entry. */
+        col_t key, value;
+        char *k, *v;
+        int mode;
+        c->at++;
+        if (r->col->kind != 'm') {
+            invalid(c, "only a map's entries can be restricted by key");
+            r->sql = capture_end(c, &saved);
+            return;
+        }
+        element_col(c, r->col, 'k', &key);
+        k = term_text(c, &key);
+        expect_punct(c, "]");
+        expect_punct(c, "=");
+        element_col(c, r->col, 'v', &value);
+        v = c->status == DB_OK ? term_text(c, &value) : NULL;
+        r->kind = R_ENTRY;
+        mode = elements_index(c, r->col, 3);
+        if (k && v) {
+            if (mode) {
+                put_term_test(c, r->col, mode, k, v, 1);
+                r->indexed = 1;
+                exact_after_index(c, r->col);
+            }
+            if (!mode || tracked(c, r->col)) put_term_test(c, r->col, 3 + (r->col->full ? 4 : 0), k, v, 0);
+            if (mode && tracked(c, r->col)) put(c, ")");
+        }
     } else if (take(c, "contains")) {
-        int key;
+        int key, mode;
         col_t element;
         char *t;
         key = take(c, "key");
-        if (!r->col->kind || (key && r->col->kind != 'm')) {
+        if (!r->col->kind || r->col->kind == 't' || r->col->kind == 'u' || (key && r->col->kind != 'm')) {
             invalid(c, key ? "CONTAINS KEY applies to maps" : "CONTAINS applies to collections");
-        } else if (r->col->kind == 'm' && !key) {
-            unsupported(c, "CONTAINS on a map's values is not supported");
         }
         r->kind = key ? R_CONTAINS_KEY : R_CONTAINS;
         if (c->status == DB_OK) {
-            element_col(c, r->col, key ? 'k' : 'e', &element);
+            element_col(c, r->col, key ? 'k' : r->col->kind == 'm' ? 'v' : 'e', &element);
             t = term_text(c, &element);
-            if (t && key) {
+            mode = elements_index(c, r->col, key ? 2 : 1);
+            if (t && mode) {
+                /* The index's rows, exact, but for elements a TTL may
+                 * have taken away. */
+                put_term_test(c, r->col, mode, t, NULL, 1);
+                r->indexed = 1;
+                exact_after_index(c, r->col);
+                if (!tracked(c, r->col)) t = NULL;
+            }
+            if (t && !key && r->col->kind == 'm') put_term_test(c, r->col, 1 + (r->col->full ? 4 : 0), t, NULL, 0);
+            else if (t && key) {
                 put(c, "cql_map_remove(");
                 put_rel_col(c, r->col);
                 put(c, ", MULTISET[");
@@ -3405,6 +3514,7 @@ static void relation(cql_t *c, rel_t *r)
                 } else put_rel_col(c, r->col);
                 put(c, ")");
             }
+            if (t && mode) put(c, ")");
         }
     } else if (take(c, "like")) {
         char *t;
@@ -3990,6 +4100,7 @@ static void insert_statement(cql_t *c)
     int if_not, counter;
     expect(c, "into");
     if (!table_ref(c, 1)) return;
+    if (refuse_view(c, "Cannot directly modify a materialized view")) return;
     if (take(c, "json")) {
         if (c->statics) {
             unsupported(c, "INSERT JSON into a table with static columns is not supported");
@@ -4595,6 +4706,7 @@ static void update_statement(cql_t *c)
     char *conditions;
     cells_at_t at;
     if (!table_ref(c, 1)) return;
+    if (refuse_view(c, "Cannot directly modify a materialized view")) return;
     using_clause(c);
     expect(c, "set");
     n = 0;
@@ -5279,6 +5391,7 @@ static void delete_statement(cql_t *c)
     }
     expect(c, "from");
     if (!table_ref(c, 1)) return;
+    if (refuse_view(c, "Cannot directly modify a materialized view")) return;
     using_clause(c);
     if (c->status == DB_OK && c->using_ttl) {
         invalid(c, "a DELETE takes no TTL");
@@ -5588,7 +5701,24 @@ static void system_select(cql_t *c, size_t select_at, int distinct)
     put(c, " FROM ");
     empty = 0;
     c->db->cql_catalog = 1;
-    if (c->status == DB_OK) c->status = db_cql_system_rows(c->db, t, &c->out, &empty);
+    {
+        /* keyspace_name = '...' and table_name (or view_name) = '...',
+         * literals of the WHERE: only those tables' rows are made (the
+         * WHERE still reads them). */
+        char *only[2];
+        size_t k;
+        only[0] = only[1] = NULL;
+        for (k = c->at; c->status == DB_OK && k + 2 < c->count; k++) {
+            size_t size;
+            int which;
+            which = is_word_at(c, k, "keyspace_name") ? 0 : is_word_at(c, k, "table_name") ||
+                    is_word_at(c, k, "view_name") ? 1 : -1;
+            if (which < 0 || !is_punct_at(c, k + 1, "=") || c->tok[k + 2].kind != K_STRING) continue;
+            if (k > c->at && !is_word_at(c, k - 1, "where") && !is_word_at(c, k - 1, "and")) continue;
+            only[which] = string_text(c, &c->tok[k + 2], &size);
+        }
+        if (c->status == DB_OK) c->status = db_cql_system_rows(c->db, t, only[0], only[1], &c->out, &empty);
+    }
     where = 0;
     if (empty) {
         put(c, " WHERE FALSE");
@@ -5729,8 +5859,12 @@ static void describe_statement(cql_t *c)
     } else if (take(c, "type")) {
         kind = DB_CQL_DESCRIBE_TYPE;
         if (!qualified_name(c, keyspace, name)) return;
-    } else if (word(c, "function") || word(c, "aggregate") || word(c, "materialized")) {
-        unsupported(c, "functions, aggregates and materialized views are not supported");
+    } else if (take(c, "materialized")) {
+        expect(c, "view");
+        kind = DB_CQL_DESCRIBE_VIEW;
+        if (c->status != DB_OK || !qualified_name(c, keyspace, name)) return;
+    } else if (word(c, "function") || word(c, "aggregate")) {
+        unsupported(c, "functions and aggregates are not supported");
         return;
     } else {
         /* A keyspace, or else a table, or else an index. */
@@ -6197,8 +6331,9 @@ static void select_statement(cql_t *c)
                                               "columns");
             continue;
         }
+        if (r->indexed) continue;
         if (r->kind == R_NEQ || r->kind == R_LIKE || r->kind == R_CONTAINS || r->kind == R_CONTAINS_KEY ||
-            (r->col && key_position(c, r->col) < 0)) {
+            r->kind == R_ENTRY || (r->col && key_position(c, r->col) < 0)) {
             /* A regular column: answered by an index on it, or filtered. */
             if (r->kind == R_EQ && r->col) {
                 size_t x;
@@ -6397,10 +6532,17 @@ done:
 
 /* ---- indexes, drops, truncate, use ---------------------------------------- */
 
+/* CREATE [CUSTOM] INDEX [IF NOT EXISTS] [name] ON [ks.]t (target) [USING
+ * 'class' [WITH OPTIONS = {...}]]: SASI, SAI and the default are one
+ * kind of index here. A column's index is an index of it; a collection's
+ * elements (values(c), the default for a non-frozen collection, keys(m),
+ * entries(m)) an index of the JSON array of their terms, which CONTAINS,
+ * CONTAINS KEY and m[k] = v read (cql_terms, cql_functions.c); full(f), a
+ * frozen collection's, an index of its whole value, for equality. */
 static void create_index(cql_t *c)
 {
-    char name[64];
-    int if_not, named;
+    char name[64], what[16];
+    int if_not, named, frozen, mode;
     col_t *col;
     if (take(c, "custom")) { /* SASI and SAI classes: one kind of index here. */ }
     expect(c, "index");
@@ -6417,14 +6559,18 @@ static void create_index(cql_t *c)
     }
     expect(c, "on");
     if (!table_ref(c, 1)) return;
+    if (refuse_view(c, "Secondary indexes are not supported on materialized views")) return;
     expect_punct(c, "(");
+    what[0] = '\0';
     if ((word(c, "keys") || word(c, "values") || word(c, "entries") || word(c, "full")) &&
         is_punct_at(c, c->at + 1, "(")) {
-        unsupported(c, "indexes on collections are not supported");
-        return;
+        strcpy(what, word(c, "keys") ? "keys" : word(c, "values") ? "values" : word(c, "entries") ? "entries" :
+               "full");
+        c->at += 2;
     }
     col = column_ref(c);
     if (!col) return;
+    if (what[0]) expect_punct(c, ")");
     expect_punct(c, ")");
     if (take(c, "using")) {
         if (cur(c)->kind == K_STRING) c->at++;
@@ -6438,24 +6584,109 @@ static void create_index(cql_t *c)
             }
         }
     }
-    if (c->status == DB_OK && col->kind) unsupported(c, "indexes on collections are not supported");
     if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE INDEX");
     if (c->status != DB_OK) return;
+    /* What is indexed: Cassandra's rules for each target. */
+    frozen = !strncmp(col->type, "frozen<", 7);
+    mode = 0;
+    if (col->kind == 'l' || col->kind == 's' || col->kind == 'm') {
+        char message[320];
+        if (!what[0]) strcpy(what, frozen ? "" : "values");
+        if (frozen && strcmp(what, "full")) {
+            sprintf(message, "Cannot create %.10s() index on frozen column %.60s. Frozen collections are immutable "
+                    "and must be fully indexed by using the 'full(%.60s)' modifier", what[0] ? what : "values",
+                    col->name, col->name);
+            invalid(c, message);
+            return;
+        }
+        if (!frozen && !strcmp(what, "full")) {
+            invalid(c, "full() indexes can only be created on frozen collections");
+            return;
+        }
+        if ((!strcmp(what, "keys") || !strcmp(what, "entries")) && col->kind != 'm') {
+            sprintf(message, "Cannot create index on %.10s of column %.60s with non-map type", what, col->name);
+            invalid(c, message);
+            return;
+        }
+        if (!frozen) mode = (!strcmp(what, "keys") ? 2 : !strcmp(what, "entries") ? 3 : 1) + (col->full ? 4 : 0);
+    } else if (what[0]) {
+        char message[200];
+        sprintf(message, "Cannot create %.10s() index on %.60s: it is not a collection", what, col->name);
+        invalid(c, message);
+        return;
+    } else if (col->kind) {
+        unsupported(c, "indexes on tuples and user types are not supported");
+        return;
+    }
+    if (col->counter) {
+        invalid(c, "Cannot create secondary index on a counter column");
+        return;
+    }
+    if (key_position(c, col) >= 0 && c->layout.count == 1) {
+        invalid(c, "Cannot create secondary index on the only partition key column");
+        return;
+    }
+    {
+        /* An index of the same target: one is enough. */
+        size_t i;
+        for (i = 0; i < ds_vec_size(&c->table->indexes); i++) {
+            const db_index_t *ix;
+            char column[64];
+            int m;
+            ix = *(const db_index_t *const *)ds_vec_at((ds_vec_t *)&c->table->indexes, i);
+            if (mode ? !db_cql_index_target(c->table, ix, column, &m) || m != mode || strcmp(column, col->name) :
+                ix->count != 1 || ix->columns[0] != col->index) continue;
+            if (if_not) {
+                put(c, "BEGIN ATOMIC END");
+                return;
+            }
+            if (!named) {
+                char message[200];
+                sprintf(message, "Index %.60s is a duplicate of existing index %.60s",
+                        ix->name ? db_bare_name(ix->name) : "", ix->name ? db_bare_name(ix->name) : "");
+                invalid(c, message);
+                return;
+            }
+        }
+    }
     if (!named) {
-        if (strlen(c->name) + strlen(col->name) + 5 > 63) {
+        /* table_column_idx, then _1, _2 ... as Cassandra names another. */
+        unsigned long n;
+        if (strlen(c->name) + strlen(col->name) + 5 > 57) {
             invalid(c, "name the index: the default name would be too long");
             return;
         }
-        {
-            char made[160];
-            sprintf(made, "%s_%s_idx", c->name, col->name);
-            strcpy(name, made);
+        for (n = 0; n < 1000; n++) {
+            char made[200], qualified[300];
+            db_table_t *owner;
+            db_unique_t *unique;
+            if (n) sprintf(made, "%.63s_%.63s_idx_%lu", c->name, col->name, n);
+            else sprintf(made, "%.63s_%.63s_idx", c->name, col->name);
+            qualified[0] = '\0';
+            if (c->schema[0]) {
+                strcpy(qualified, c->schema);
+                strcat(qualified, ".");
+            }
+            strcat(qualified, made);
+            unique = NULL;
+            if (!db_index_named(c->db, qualified, &owner, &unique) && !unique) {
+                strcpy(name, made);
+                break;
+            }
         }
     }
     put(c, if_not ? "CREATE INDEX IF NOT EXISTS " : "CREATE INDEX ");
     put_ident(c, name);
     put(c, " ON ");
     put_table(c);
+    if (mode) {
+        char number[16];
+        sprintf(number, ", %d) AS JSONB))", mode);
+        put(c, " USING GIN (CAST(cql_terms(");
+        put_ident(c, col->name);
+        put(c, number);
+        return;
+    }
     put(c, " (");
     put_ident(c, col->name);
     put(c, ")");
@@ -6805,8 +7036,16 @@ static void drop_statement(cql_t *c)
         put_ident(c, name);
         put(c, " CASCADE");
     } else if (take(c, "table") || take(c, "columnfamily")) {
+        char views[200];
         if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
         if (!table_ref(c, !if_exists)) return;
+        if (refuse_view(c, "Cannot use DROP TABLE on Materialized View")) return;
+        if (c->table && views_of(c, views, sizeof(views))) {
+            char message[300];
+            sprintf(message, "Cannot drop table when materialized views still depend on it (%.200s)", views);
+            invalid(c, message);
+            return;
+        }
         if (c->statics) {
             put(c, "BEGIN ATOMIC DROP TABLE ");
             put_static_name(c);
@@ -6838,7 +7077,485 @@ static void drop_statement(cql_t *c)
             }
         } else c->name[0] = '\0';
     } else if (take(c, "type")) drop_type(c);
-    else unsupported(c, "this DROP is not supported");
+    else if (take(c, "materialized")) {
+        expect(c, "view");
+        if (c->status == DB_OK) drop_view(c);
+    } else unsupported(c, "this DROP is not supported");
+}
+
+/* ---- materialized views ------------------------------------------------------ */
+
+/* The statement's table is a CQL materialized view: an incremental view of
+ * one table made WITH (cql_view = ...), matview.c's registry. */
+static int is_view(const cql_t *c)
+{
+    db_text_t base, where_clause;
+    /* The answer is the catalog's: a view made or dropped prepares the
+     * statement again. */
+    c->db->cql_catalog = 1;
+    return c->table && db_cql_view_of(c->db, c->key, &base, &where_clause);
+}
+
+/* A write, a TRUNCATE or an index of a view, refused as Cassandra does. */
+static int refuse_view(cql_t *c, const char *message)
+{
+    if (c->status != DB_OK || !is_view(c)) return 0;
+    invalid(c, message);
+    return 1;
+}
+
+/* The views of the statement's table, "ks.{a, b}" into out, as Cassandra
+ * names them; 0 when it has none. */
+static int views_of(cql_t *c, char *out, size_t room)
+{
+    size_t i, n, at;
+    db_text_t name, base, where_clause;
+    int found;
+    found = 0;
+    at = 0;
+    n = db_cql_view_count(c->db);
+    for (i = 0; i < n; i++) {
+        size_t bare;
+        if (!db_cql_view_at(c->db, i, &name, &base, &where_clause) || base.size != strlen(c->key) ||
+            memcmp(base.data, c->key, base.size)) continue;
+        bare = db_schema_length(c->key) ? db_schema_length(c->key) + 1 : 0;
+        if (!found) {
+            const char *keyspace;
+            keyspace = c->schema[0] ? c->schema : "public";
+            if (strlen(keyspace) + 3 < room) {
+                strcpy(out, keyspace);
+                strcat(out, ".{");
+                at = strlen(out);
+            }
+        } else if (at + 2 < room) {
+            memcpy(out + at, ", ", 2);
+            at += 2;
+        }
+        if (name.size > bare && at + name.size - bare + 2 < room) {
+            memcpy(out + at, name.data + bare, name.size - bare);
+            at += name.size - bare;
+        }
+        found = 1;
+    }
+    if (found && at + 2 <= room) {
+        out[at++] = '}';
+        out[at] = '\0';
+    }
+    return found;
+}
+
+/* CREATE MATERIALIZED VIEW [IF NOT EXISTS] [ks.]v AS SELECT * | columns
+ * FROM [ks.]base WHERE relations PRIMARY KEY (...) [WITH options]: an
+ * incremental materialized view (incremental.c) of the base's rows that
+ * meet the relations, keyed by the view's primary key, and with their
+ * write times and TTLs, so every write to the base (CQL's, SQL's, any)
+ * keeps it in its own statement, and it reads as a CQL table does. */
+static void create_view(cql_t *c)
+{
+    char vschema[64], vname[64], first[64], second[64], vkey[130], names[DB_MAX_COLUMNS][64];
+    new_col_t *vcols;
+    col_t *picked[DB_MAX_COLUMNS], *keyed[DB_MAX_COLUMNS];
+    unsigned char not_null[DB_MAX_COLUMNS], descending[DB_MAX_COLUMNS];
+    size_t nnames, npicked, nkey, partition, nv, i, k, key[DB_MAX_COLUMNS], others;
+    db_sql_text_t where_sql, where_cql, list;
+    char *comment;
+    long ttl;
+    int if_not, all;
+    const char *current;
+    if_not = 0;
+    if (take(c, "if")) {
+        expect(c, "not");
+        expect(c, "exists");
+        if_not = 1;
+    }
+    if (!ident(c, first)) return;
+    current = db_name_schema(c->db);
+    if (take_punct(c, ".")) {
+        if (!ident(c, second)) return;
+        strcpy(vschema, strcmp(first, "public") ? first : "");
+        strcpy(vname, second);
+    } else {
+        strcpy(vschema, current ? current : "");
+        strcpy(vname, first);
+    }
+    if (vschema[0]) sprintf(vkey, "%s.%s", vschema, vname);
+    else strcpy(vkey, vname);
+    expect(c, "as");
+    expect(c, "select");
+    if (c->status != DB_OK) return;
+    nnames = 0;
+    all = take_punct(c, "*");
+    while (!all && c->status == DB_OK) {
+        if (nnames == DB_MAX_COLUMNS) { unsupported(c, "too many columns"); return; }
+        if (!ident(c, names[nnames])) return;
+        if (punct(c, "(")) { invalid(c, "Cannot use function when defining a materialized view"); return; }
+        if (word(c, "as")) { invalid(c, "Cannot use alias when defining a materialized view"); return; }
+        nnames++;
+        if (!take_punct(c, ",")) break;
+    }
+    expect(c, "from");
+    if (c->status != DB_OK || !table_ref(c, 1)) return;
+    if (strcmp(c->schema, vschema)) {
+        invalid(c, "Cannot create a materialized view on a table in a separate keyspace");
+        return;
+    }
+    if (is_view(c)) { invalid(c, "Materialized views cannot be created against other materialized views"); return; }
+    for (i = 0; i < c->ncols; i++)
+        if (c->cols[i].counter) { invalid(c, "Materialized views are not supported on counter tables"); return; }
+    if (c->statics) {
+        unsupported(c, "materialized views of tables with static columns are not supported");
+        return;
+    }
+    {
+        const char *k0;
+        k0 = vkey;
+        if (ds_rh_map_contains(&c->db->catalog, &k0) && !if_not) {
+            char message[200];
+            sprintf(message, "Cannot add already existing table \"%.60s\" to keyspace \"%.60s\"", vname,
+                    vschema[0] ? vschema : "public");
+            fail_at(c, "42P07", DB_CONSTRAINT, offset_of(c), message);
+            return;
+        }
+    }
+    npicked = 0;
+    for (i = 0; i < nnames; i++) {
+        col_t *col;
+        col = find_col(c, names[i]);
+        if (!col) {
+            char message[160];
+            sprintf(message, "Unknown column name detected in CREATE MATERIALIZED VIEW statement: %.60s", names[i]);
+            invalid(c, message);
+            return;
+        }
+        for (k = 0; k < npicked && picked[k] != col; k++) {}
+        if (k == npicked) picked[npicked++] = col;
+    }
+    /* WHERE: IS NOT NULL on any column, comparisons and IN with literals. */
+    memset(&where_sql, 0, sizeof(where_sql));
+    where_sql.db = c->db;
+    where_cql = where_sql;
+    memset(not_null, 0, sizeof(not_null));
+    expect(c, "where");
+    while (c->status == DB_OK) {
+        col_t *col;
+        size_t from, at;
+        char op[3];
+        col = column_ref(c);
+        if (!col) break;
+        if (where_sql.size) {
+            db_sql_put(&where_sql, " AND ");
+            db_sql_put(&where_cql, " AND ");
+        }
+        put_ident_to(&where_sql, col->name);
+        db_cql_put_name(&where_cql, col->name);
+        if (take(c, "is")) {
+            expect(c, "not");
+            expect(c, "null");
+            db_sql_put(&where_sql, " IS NOT NULL");
+            db_sql_put(&where_cql, " IS NOT NULL");
+            not_null[col->index] = 1;
+        } else if (take(c, "in")) {
+            expect_punct(c, "(");
+            db_sql_put(&where_sql, " IN (");
+            db_sql_put(&where_cql, " IN (");
+            while (c->status == DB_OK) {
+                char *t;
+                if (cur(c)->kind == K_MARK || cur(c)->kind == K_NAMED) {
+                    invalid(c, "Bind variables are not allowed in CREATE MATERIALIZED VIEW statements");
+                    break;
+                }
+                from = c->at;
+                t = term_text(c, col);
+                if (!t) break;
+                db_sql_put(&where_sql, t);
+                at = c->tok[c->at - 1].at + c->tok[c->at - 1].len;
+                db_sql_add(&where_cql, c->src + c->tok[from].at, at - c->tok[from].at);
+                if (!take_punct(c, ",")) break;
+                db_sql_put(&where_sql, ", ");
+                db_sql_put(&where_cql, ", ");
+            }
+            expect_punct(c, ")");
+            db_sql_put(&where_sql, ")");
+            db_sql_put(&where_cql, ")");
+        } else {
+            char *t;
+            op[0] = '\0';
+            if (take_punct(c, "=")) strcpy(op, "=");
+            else if (take_punct(c, "<=")) strcpy(op, "<=");
+            else if (take_punct(c, ">=")) strcpy(op, ">=");
+            else if (take_punct(c, "<")) strcpy(op, "<");
+            else if (take_punct(c, ">")) strcpy(op, ">");
+            else if (take_punct(c, "!=")) strcpy(op, "<>");
+            if (!op[0]) { fail(c, "expected IS NOT NULL or a comparison"); break; }
+            if (col->kind && strcmp(op, "=")) { invalid(c, "collections compare only for equality"); break; }
+            if (cur(c)->kind == K_MARK || cur(c)->kind == K_NAMED) {
+                invalid(c, "Bind variables are not allowed in CREATE MATERIALIZED VIEW statements");
+                break;
+            }
+            db_sql_put(&where_sql, " ");
+            db_sql_put(&where_sql, op);
+            db_sql_put(&where_sql, " ");
+            db_sql_put(&where_cql, " ");
+            db_sql_put(&where_cql, strcmp(op, "<>") ? op : "!=");
+            db_sql_put(&where_cql, " ");
+            from = c->at;
+            t = term_text(c, col);
+            if (!t) break;
+            db_sql_put(&where_sql, t);
+            at = c->tok[c->at - 1].at + c->tok[c->at - 1].len;
+            db_sql_add(&where_cql, c->src + c->tok[from].at, at - c->tok[from].at);
+        }
+        if (!take(c, "and")) break;
+    }
+    /* PRIMARY KEY ((a, b), c) or (a, c), of the base's columns. */
+    nkey = partition = 0;
+    expect(c, "primary");
+    expect(c, "key");
+    expect_punct(c, "(");
+    if (c->status == DB_OK && take_punct(c, "(")) {
+        while (c->status == DB_OK) {
+            col_t *col;
+            col = column_ref(c);
+            if (!col) break;
+            if (nkey == DB_MAX_COLUMNS) { unsupported(c, "too many columns"); break; }
+            keyed[nkey++] = col;
+            if (!take_punct(c, ",")) break;
+        }
+        expect_punct(c, ")");
+        partition = nkey;
+    }
+    while (c->status == DB_OK && !punct(c, ")")) {
+        col_t *col;
+        if (nkey && !take_punct(c, ",") && partition) { expect_punct(c, ","); break; }
+        col = column_ref(c);
+        if (!col) break;
+        if (nkey == DB_MAX_COLUMNS) { unsupported(c, "too many columns"); break; }
+        keyed[nkey++] = col;
+        if (!partition) partition = 1;
+    }
+    expect_punct(c, ")");
+    if (c->status == DB_OK && !nkey) invalid(c, "a materialized view needs a PRIMARY KEY");
+    others = 0;
+    for (i = 0; c->status == DB_OK && i < nkey; i++) {
+        char message[200];
+        for (k = 0; k < i; k++)
+            if (keyed[k] == keyed[i]) invalid(c, "a column is in the PRIMARY KEY twice");
+        if (keyed[i]->kind && strncmp(keyed[i]->type, "frozen<", 7))
+            invalid(c, "a PRIMARY KEY column cannot be a non-frozen collection");
+        if (keyed[i]->full) unsupported(c, "tuples and user types cannot be part of the PRIMARY KEY here");
+        if (key_position(c, keyed[i]) < 0) others++;
+        if (c->status == DB_OK && !not_null[keyed[i]->index]) {
+            sprintf(message, "Primary key column '%.60s' is required to be filtered by 'IS NOT NULL'", keyed[i]->name);
+            invalid(c, message);
+        }
+    }
+    if (c->status == DB_OK && others > 1) {
+        char message[300];
+        size_t at;
+        strcpy(message, "Cannot include more than one non-primary key column in materialized view primary key (got ");
+        at = strlen(message);
+        for (i = 0, k = 0; i < nkey && at + 70 < sizeof(message); i++) {
+            if (key_position(c, keyed[i]) >= 0) continue;
+            if (k++) { strcpy(message + at, ", "); at += 2; }
+            sprintf(message + at, "%.60s", keyed[i]->name);
+            at = strlen(message);
+        }
+        strcpy(message + at, ")");
+        invalid(c, message);
+    }
+    for (i = 0; c->status == DB_OK && i < c->layout.count; i++) {
+        col_t *col;
+        col = &c->cols[c->layout.columns[i]];
+        for (k = 0; k < nkey && keyed[k] != col; k++) {}
+        if (k == nkey) {
+            char message[300];
+            sprintf(message, "Cannot create materialized view %.60s without primary key columns %.60s from base %.60s",
+                    vname, col->name, c->name);
+            invalid(c, message);
+        }
+    }
+    if (c->status != DB_OK) {
+        db_free(c->db, where_sql.data);
+        db_free(c->db, where_cql.data);
+        return;
+    }
+    /* The view's columns: its key's, then the others it selects. */
+    vcols = (new_col_t *)db_alloc(c->db, DB_MAX_COLUMNS * sizeof(new_col_t));
+    if (!vcols) {
+        db_free(c->db, where_sql.data);
+        db_free(c->db, where_cql.data);
+        c->status = db_alloc_error(c->db);
+        return;
+    }
+    nv = 0;
+    for (i = 0; i < nkey; i++) {
+        strcpy(vcols[nv].name, keyed[i]->name);
+        vcols[nv].col = *keyed[i];
+        key[i] = nv++;
+    }
+    for (i = 0; i < c->ncols; i++) {
+        col_t *col;
+        col = &c->cols[i];
+        if (col->hidden) continue;
+        for (k = 0; k < nkey && keyed[k] != col; k++) {}
+        if (k < nkey) continue;
+        if (!all) {
+            for (k = 0; k < npicked && picked[k] != col; k++) {}
+            if (k == npicked) continue;
+        }
+        strcpy(vcols[nv].name, col->name);
+        vcols[nv].col = *col;
+        nv++;
+    }
+    memset(descending, 0, sizeof(descending));
+    table_options(c, vcols, nv, key, nkey, partition, descending, &comment, &ttl);
+    if (c->status == DB_OK && ttl > 0)
+        invalid(c, "Cannot set default_time_to_live for a materialized view. Data in a materialized view always "
+                "expire at the same time than the corresponding data in the parent table.");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after CREATE MATERIALIZED VIEW");
+    if (c->status != DB_OK || where_sql.failed || where_cql.failed) {
+        if (c->status == DB_OK) c->status = db_alloc_error(c->db);
+        db_free(c->db, vcols);
+        db_free(c->db, where_sql.data);
+        db_free(c->db, where_cql.data);
+        return;
+    }
+    put(c, "BEGIN ATOMIC ");
+    put(c, if_not ? "CREATE INCREMENTAL MATERIALIZED VIEW IF NOT EXISTS " : "CREATE INCREMENTAL MATERIALIZED VIEW ");
+    if (vschema[0]) {
+        put_ident(c, vschema);
+        put(c, ".");
+    }
+    put_ident(c, vname);
+    put(c, " WITH (primary_key = ");
+    memset(&list, 0, sizeof(list));
+    list.db = c->db;
+    db_sql_add(&list, "(", 1);
+    for (i = 0; i < nkey; i++) {
+        if (i) db_sql_add(&list, ", ", 2);
+        put_ident_to(&list, vcols[i].name);
+    }
+    db_sql_add(&list, ")", 1);
+    db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+    list.size = 0;
+    db_sql_add(&list, "(", 1);
+    for (i = 0; i < partition; i++) {
+        if (i) db_sql_add(&list, ", ", 2);
+        put_ident_to(&list, vcols[i].name);
+    }
+    db_sql_add(&list, ")", 1);
+    put(c, ", partition_key = ");
+    db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+    if (partition < nkey) {
+        list.size = 0;
+        db_sql_add(&list, "(", 1);
+        for (i = partition; i < nkey; i++) {
+            if (i > partition) db_sql_add(&list, ", ", 2);
+            put_ident_to(&list, vcols[i].name);
+            db_sql_put(&list, descending[i] ? " DESC" : " ASC");
+        }
+        db_sql_add(&list, ")", 1);
+        put(c, ", clustering_order = ");
+        db_sql_quoted(&c->out, list.failed ? "" : list.data, '\'');
+    }
+    put(c, ", cql_view = ");
+    db_sql_quoted(&c->out, where_cql.data, '\'');
+    put(c, ") AS SELECT ");
+    for (i = 0; i < nv; i++) {
+        if (i) put(c, ", ");
+        put_ident(c, vcols[i].name);
+    }
+    if (c->keeps) put(c, ", \".cql\", \".ttl\"");
+    put(c, " FROM ");
+    put_table(c);
+    put(c, " WHERE ");
+    put(c, where_sql.data);
+    put(c, "; ");
+    if (partition < nkey) {
+        /* Rows are read by partition, as a table's (create_table). */
+        char index[100];
+        sprintf(index, "%.48s_partition_key", vname);
+        put(c, if_not ? "CREATE INDEX IF NOT EXISTS " : "CREATE INDEX ");
+        put_ident(c, index);
+        put(c, " ON ");
+        if (vschema[0]) {
+            put_ident(c, vschema);
+            put(c, ".");
+        }
+        put_ident(c, vname);
+        put(c, " (");
+        for (i = 0; i < partition; i++) {
+            if (i) put(c, ", ");
+            put_ident(c, vcols[i].name);
+        }
+        put(c, "); ");
+    }
+    put(c, "END");
+    if (list.failed) c->status = db_alloc_error(c->db);
+    db_free(c->db, list.data);
+    db_free(c->db, vcols);
+    db_free(c->db, where_sql.data);
+    db_free(c->db, where_cql.data);
+    /* The statement's table (DB_CQL_TABLE) is the view. */
+    free_table(c);
+    strcpy(c->schema, vschema);
+    strcpy(c->name, vname);
+    strcpy(c->key, vkey);
+}
+
+/* ALTER MATERIALIZED VIEW [ks.]v WITH options: their values are kept by
+ * none of the view's rows, so the view must exist and the options read;
+ * a default TTL is refused, as Cassandra refuses it. */
+static void alter_view(cql_t *c)
+{
+    new_col_t *none;
+    unsigned char descending[1];
+    size_t key[1];
+    char *comment;
+    long ttl;
+    if (!table_ref(c, 0)) return;
+    if (!is_view(c)) {
+        char message[200];
+        sprintf(message, "Materialized view '%.60s' doesn't exist", c->name);
+        invalid(c, message);
+        return;
+    }
+    if (!word(c, "with")) { fail(c, "expected WITH"); return; }
+    none = NULL;
+    descending[0] = 0;
+    key[0] = 0;
+    if (word(c, "with") && is_word_at(c, c->at + 1, "clustering")) {
+        invalid(c, "Cannot change the clustering order of a materialized view");
+        return;
+    }
+    table_options(c, none, 0, key, 0, 0, descending, &comment, &ttl);
+    if (c->status == DB_OK && ttl > 0)
+        invalid(c, "Cannot set or alter default_time_to_live for a materialized view. Data in a materialized view "
+                "always expire at the same time than the corresponding data in the parent table.");
+    if (c->status == DB_OK && !at_end(c)) fail(c, "unexpected text after ALTER MATERIALIZED VIEW");
+    if (c->status == DB_OK) put(c, "BEGIN ATOMIC END");
+}
+
+/* DROP MATERIALIZED VIEW [IF EXISTS] [ks.]v. */
+static void drop_view(cql_t *c)
+{
+    int if_exists;
+    if_exists = take(c, "if") ? (expect(c, "exists"), 1) : 0;
+    if (!table_ref(c, 0)) return;
+    if (!is_view(c)) {
+        if (if_exists && !c->table) {
+            put(c, "BEGIN ATOMIC END");
+            return;
+        }
+        {
+            char message[200];
+            sprintf(message, "Materialized view '%.60s' doesn't exist", c->name);
+            invalid(c, message);
+        }
+        return;
+    }
+    put(c, "DROP MATERIALIZED VIEW ");
+    put_table(c);
 }
 
 /* ---- statements -------------------------------------------------------------- */
@@ -6964,8 +7681,10 @@ static void statement(cql_t *c)
         else if (take(c, "table") || take(c, "columnfamily")) create_table(c);
         else if (word(c, "index") || word(c, "custom")) create_index(c);
         else if (take(c, "type")) create_type(c);
-        else unsupported(c, "this CREATE is not supported: functions, aggregates, materialized views, "
-                         "triggers and roles are not");
+        else if (take(c, "materialized")) {
+            expect(c, "view");
+            if (c->status == DB_OK) create_view(c);
+        } else unsupported(c, "this CREATE is not supported: functions, aggregates, triggers and roles are not");
     } else if (take(c, "alter")) {
         if (take(c, "keyspace") || take(c, "schema")) {
             char name[64];
@@ -6980,12 +7699,16 @@ static void statement(cql_t *c)
             put(c, "BEGIN ATOMIC END");
         } else if (take(c, "table") || take(c, "columnfamily")) alter_table(c);
         else if (take(c, "type")) alter_type(c);
-        else unsupported(c, "this ALTER is not supported");
+        else if (take(c, "materialized")) {
+            expect(c, "view");
+            if (c->status == DB_OK) alter_view(c);
+        } else unsupported(c, "this ALTER is not supported");
     } else if (take(c, "drop")) drop_statement(c);
     else if (take(c, "describe") || take(c, "desc")) describe_statement(c);
     else if (take(c, "truncate")) {
         if (!take(c, "table")) take(c, "columnfamily");
         if (!table_ref(c, 1)) return;
+        if (refuse_view(c, "Cannot TRUNCATE materialized view directly; must truncate base table instead")) return;
         if (c->statics) {
             put(c, "BEGIN ATOMIC TRUNCATE TABLE ");
             put_static_name(c);
