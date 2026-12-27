@@ -9,8 +9,15 @@
 #include "postings.h"
 #include "tail.h"
 #include <dsa/algorithms/hash.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #if CHAR_BIT != 8
 #error "Snapshot format 1 requires eight-bit bytes"
@@ -2433,6 +2440,8 @@ int db_live_tail_stats(db_t *db, db_live_tail_stats_t *out)
     out->flushes = db->paged->run_flushes;
     out->merges = db->paged->run_merges;
     out->merging = db->paged->merge != NULL;
+    out->flushing = db->paged->flush != NULL;
+    out->failures = db->paged->run_failures;
     return any || db->paged->run_count || db->paged->run_flushes;
 }
 
@@ -2580,6 +2589,8 @@ static void note_codes(db_t *db, db_disk_table_t *disk, unsigned long slot, cons
     }
 }
 
+static void flush_before_settle(db_t *db, db_tail_t *rows);
+
 /* Remember the newest row image. A simultaneous key swap can already
  * have reassigned the old key, so remove only a mapping we still own. */
 static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slot,
@@ -2624,8 +2635,10 @@ static db_status_t record_version(db_t *db, db_table_t *table, unsigned long slo
     status = db_tail_set(rows, slot, &x, fresh ? NULL : &prior);
     if (status == DB_OK && row) note_codes(db, disk, slot, row);
     if (status == DB_OK && row && table->primary != DB_NONE) status = db_tail_own(rows, x.key, slot);
-    if (status == DB_OK)
+    if (status == DB_OK) {
+        flush_before_settle(db, rows);
         status = db_tail_settle(rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS]);
+    }
     if (status != DB_OK) return status;
     db_live_index_change(db, kind, fresh, new_block);
     return DB_OK;
@@ -6998,8 +7011,13 @@ int db_paged_tails_in_memory(db_t *db)
     return 1;
 }
 
+static void flush_discard(db_t *db, int thaw);
+
 void db_paged_state_free(db_t *db)
 {
+    /* A flush still in the background (not finished at the close) goes:
+     * the tails go too. */
+    flush_discard(db, 0);
     release_runs(db);
     if (db->paged) db_store_maps_free(db);
     db_free(db, db->paged);
@@ -7479,6 +7497,10 @@ static db_status_t settle_runs(db_t *db, unsigned long budget)
             budget = 0;
             continue;
         }
+        /* None begins while a flush works in the background: the merge's
+         * run would take a number after the flush's and a place before
+         * it, and the manifest lists numbers in order (live.c). */
+        if (db->paged->flush) break;
         if (n > limit) status = merge_begin(db, 0, n);
         else {
             if (n < 4) break;
@@ -7499,46 +7521,314 @@ static db_status_t settle_runs(db_t *db, unsigned long budget)
     return status;
 }
 
-/* After a commit (paged_writer.inc): once the tails' changed slots pass
- * paged_run_rows, they go to a new run; past paged_run_limit runs, the
- * runs merge. A failure keeps the changes in the tails (the commit stands). */
-db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
+/* ---- a flush in the background ------------------------------------------- */
+
+/* With paged_flush_background on, the commit whose changes fill the tails
+ * forks: the child writes their run, as the flush below does, syncs it,
+ * says so through a pipe and exits; the writer freezes the tails' changes
+ * so far (db_tail_freeze), goes on committing into new ones, and after a
+ * later commit, once the child is done, has the manifest name the run and
+ * gives the tails the run in place of their frozen changes. The commit
+ * pays for the fork, not the run. A child that fails or dies, or a schema
+ * change meanwhile, gives the run up: its file goes and the frozen changes
+ * come back into the tails. Should they fill again first, the next commit
+ * waits for the child; a forced flush, a checkpoint, a compaction and a
+ * close finish it first. */
+#define FLUSH_MAGIC "DSRF"
+
+typedef struct flush_report {
+    char magic[4];
+    int status;
+} flush_report_t;
+
+typedef struct run_flush {
+    pid_t pid;
+    int fd;                         /* The pipe from the child, until read. */
+    unsigned long id;               /* The run's file. */
+    unsigned long ddl;              /* The schema's serial at the fork. */
+    flush_report_t report;
+    size_t got;
+} run_flush_t;
+
+static db_status_t run_end(db_t *db, unsigned long id, db_run_head_t *head);
+static db_status_t write_run(db_t *db, int fd, const db_run_head_t *head);
+
+static void flush_sleep_ms(long ms)
 {
-    db_run_writer_t *w;
+    struct timespec t;
+    t.tv_sec = ms / 1000;
+    t.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+}
+
+/* The child: the run of the tails as the fork left them, synced, its word
+ * and out. It never touches the store's other files. */
+static void flush_child(db_t *db, int fd, const db_run_head_t *head, int out, pid_t parent)
+{
+    flush_report_t r;
+    const char *test;
+    db_status_t status;
+    size_t done;
+    (void)signal(SIGINT, SIG_DFL);
+    (void)signal(SIGTERM, SIG_DFL);
+    (void)signal(SIGHUP, SIG_DFL);
+    (void)signal(SIGPIPE, SIG_DFL);
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+    if (getppid() != parent) _exit(1);
+    /* What the child allocates is its own: a budget of its own on top of
+     * what it shares with the writer. */
+    db->config.memory_limit = db->config.memory_limit > DB_NONE - db->used ? DB_NONE :
+                              db->config.memory_limit + db->used;
+    memset(&r, 0, sizeof(r));
+    memcpy(r.magic, FLUSH_MAGIC, 4);
+    /* Tests: a child that dies, fails or takes its time. */
+    test = getenv("DSADB_TEST_FLUSH_CHILD");
+    if (test && !strcmp(test, "die")) _exit(1);
+    if (test && !strncmp(test, "delay:", 6)) flush_sleep_ms(atol(test + 6));
+    status = test && !strcmp(test, "fail") ? db_fail(db, DB_IO, 0, "the test's child failed") : write_run(db, fd, head);
+    r.status = (int)status;
+    for (done = 0; done < sizeof(r);) {
+        ssize_t n;
+        n = write(out, (const char *)&r + done, sizeof(r) - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    _exit(status == DB_OK ? 0 : 1);
+}
+
+static int flushes_in_memory(db_t *db)
+{
+    return db_paged_tails_in_memory(db) && !db_background_running(db);
+}
+
+/* The fork, then the tails' changes so far frozen. Not DB_OK: flush at
+ * once instead. */
+static db_status_t flush_start(db_t *db)
+{
+    run_flush_t *f;
     db_run_head_t head;
-    db_run_t *run;
-    ds_vec_t state;
     const void *key;
     void *value;
     size_t cursor;
-    unsigned long total, limit, id, pace, budget;
-    db_status_t status;
-    int fd;
-    long at;
-    if (!db->writer || !db->live_index || (!force && !db->settings[DB_SETTING_PAGED_RUNS])) return DB_OK;
-    if (!db_paged_state_of(db)) return db_alloc_error(db);
-    if (db->paged->runs_blocked) return DB_OK;
-    total = 0;
+    unsigned long id;
+    int fds[2], fd;
+    pid_t pid, parent;
+    if (!flushes_in_memory(db)) return DB_STATE;
+    f = (run_flush_t *)db_calloc(db, 1, sizeof(*f));
+    if (!f) return db_alloc_error(db);
+    fd = db_live_run_create(db, &id);
+    if (fd < 0) {
+        db_free(db, f);
+        return db_fail(db, DB_IO, 0, "cannot create a run file");
+    }
+    /* The run's end in the log, read here: the child reads no file. */
+    if (run_end(db, id, &head) != DB_OK) {
+        (void)close(fd);
+        db_live_run_remove(db, id);
+        db_free(db, f);
+        return db->error.code;
+    }
+    if (pipe(fds) != 0) {
+        (void)close(fd);
+        db_live_run_remove(db, id);
+        db_free(db, f);
+        return db_fail(db, DB_IO, 0, "cannot make a flush's pipe");
+    }
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    parent = getpid();
+    pid = fork();
+    if (pid == 0) {
+        (void)close(fds[0]);
+        flush_child(db, fd, &head, fds[1], parent);
+    }
+    (void)close(fds[1]);
+    (void)close(fd);
+    if (pid < 0) {
+        (void)close(fds[0]);
+        db_live_run_remove(db, id);
+        db_free(db, f);
+        return db_fail(db, DB_IO, 0, "cannot fork a flush");
+    }
+    (void)fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    f->pid = pid;
+    f->fd = fds[0];
+    f->id = id;
+    f->ddl = db->ddl_serial;
+    /* The changes the child writes stand still; a tail that cannot freeze
+     * keeps them all, and takes no part of the run. */
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         db_table_t *table;
         table = *(db_table_t **)value;
-        if (run_table(table) && table->disk->tail) total += db_tail_private_count(table->disk->tail->rows);
+        if (!run_table(table) || !table->disk->tail || !db_tail_private_count(table->disk->tail->rows)) continue;
+        if (db_tail_freeze(table->disk->tail->rows) != DB_OK) db_clear_error(db);
     }
-    limit = (unsigned long)db->settings[DB_SETTING_PAGED_RUN_ROWS];
-    if (!limit) limit = (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS];
-    if (!limit) limit = (unsigned long)(db->config.memory_limit / 4 / 146);
-    if (limit < RUN_ROWS_MIN) limit = RUN_ROWS_MIN;
-    /* A merge in progress goes on at paged_merge_pace entries a changed
-     * slot (at least 4096 a commit); zero merges at once. */
-    pace = (unsigned long)db->settings[DB_SETTING_PAGED_MERGE_PACE];
-    budget = pace ? (changed > ((unsigned long)-1 - RUN_ROWS_MIN) / pace ? (unsigned long)-1 :
-                     pace * changed + RUN_ROWS_MIN) : (unsigned long)-1;
-    if (!total || (!force && total < limit)) return db->paged->merge ? settle_runs(db, budget) : DB_OK;
-    fd = db_live_run_create(db, &id);
-    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
+    db->paged->flush = f;
+    return DB_OK;
+}
+
+/* The child's word: 1 once it came (or the pipe closed), 0 while it works. */
+static int flush_heard(run_flush_t *f, int wait)
+{
+    ssize_t n;
+    if (f->fd < 0) return 1;
+    if (wait) (void)fcntl(f->fd, F_SETFL, fcntl(f->fd, F_GETFL) & ~O_NONBLOCK);
+    while (f->got < sizeof(f->report)) {
+        n = read(f->fd, (char *)&f->report + f->got, sizeof(f->report) - f->got);
+        if (n > 0) {
+            f->got += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        break;
+    }
+    (void)close(f->fd);
+    f->fd = -1;
+    return 1;
+}
+
+static void flush_reap(run_flush_t *f)
+{
+    int status;
+    pid_t got;
+    if (f->pid <= 0) return;
+    do { got = waitpid(f->pid, &status, 0); } while (got < 0 && errno == EINTR);
+    f->pid = -1;
+}
+
+/* The tails' frozen changes back where they were (a run given up); a
+ * tail without the memory keeps them frozen for its next run. */
+static void tails_thaw(db_t *db)
+{
+    db_error_t saved;
+    const void *key;
+    void *value;
+    size_t cursor;
+    saved = db->error;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        if (table->disk && table->disk->tail) (void)db_tail_thaw(table->disk->tail->rows);
+    }
+    db->error = saved;
+}
+
+/* A flush in the background, once its child is done (when wait, waiting
+ * for it): the run named and the tails' frozen changes given its place,
+ * or given up. */
+static db_status_t flush_settle(db_t *db, int wait)
+{
+    run_flush_t *f;
+    db_run_t *run;
+    db_status_t status;
+    const void *key;
+    void *value;
+    size_t cursor;
+    long at;
+    f = (run_flush_t *)db->paged->flush;
+    if (!f || !flush_heard(f, wait)) return DB_OK;
+    flush_reap(f);
+    db->paged->flush = NULL;
+    status = DB_OK;
+    if (f->got == sizeof(f->report) && !memcmp(f->report.magic, FLUSH_MAGIC, 4) && f->report.status == DB_OK &&
+        db->ddl_serial == f->ddl && !db->paged->runs_blocked) {
+        db_live_run_crash_point(db, 1);
+        status = publish_run(db, f->id, db->paged->run_count, 0, &run);
+        if (status == DB_OK) {
+            cursor = 0;
+            while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+                db_table_t *table;
+                db_tail_t *tail;
+                table = *(db_table_t **)value;
+                if (!run_table(table) || !table->disk->tail) continue;
+                tail = table->disk->tail->rows;
+                if (!db_tail_frozen(tail)) continue;
+                at = db_run_find(run, table->name);
+                status = at < 0 ? db_tail_thaw(tail) : db_tail_frozen_done(tail, run, (size_t)at);
+                if (status != DB_OK) db_clear_error(db);
+            }
+            db->paged->run_flushes++;
+            db_free(db, f);
+            return DB_OK;
+        }
+    }
+    /* Given up: the file goes, and the frozen changes come back (or stay
+     * frozen for the next run, which takes them too). */
+    tails_thaw(db);
+    db_live_run_remove(db, f->id);
+    db->paged->run_failures++;
+    db_free(db, f);
+    return status;
+}
+
+/* A frozen tail due to move to its pages (a large transaction): the
+ * flush's end first, after its child, so that it can; frozen still (no
+ * run took the changes), they come back into level 0. */
+static void flush_before_settle(db_t *db, db_tail_t *rows)
+{
+    db_error_t saved;
+    if (!db_tail_frozen(rows) ||
+        !db_tail_settle_due(rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS], 0))
+        return;
+    saved = db->error;
+    if (db->paged && db->paged->flush) (void)flush_settle(db, 1);
+    (void)db_tail_thaw(rows);
+    db->error = saved;
+}
+
+/* The child stopped and its file gone; the tails thawed when thaw. */
+static void flush_discard(db_t *db, int thaw)
+{
+    run_flush_t *f;
+    if (!db->paged || !(f = (run_flush_t *)db->paged->flush)) return;
+    if (f->pid > 0) (void)kill(f->pid, SIGKILL);
+    if (f->fd >= 0) (void)close(f->fd);
+    f->fd = -1;
+    flush_reap(f);
+    db->paged->flush = NULL;
+    if (thaw) tails_thaw(db);
+    if (db->live) db_live_run_remove(db, f->id);
+    db_free(db, f);
+}
+
+void db_paged_flush_finish(db_t *db)
+{
+    db_error_t saved;
+    if (!db->paged || !db->paged->flush) return;
+    if (db->uncertain) {
+        flush_discard(db, 1);
+        return;
+    }
+    saved = db->error;
+    (void)flush_settle(db, 1);
+    db->error = saved;
+}
+
+/* The run's head: its id, and where in the log the commits it holds end. */
+static db_status_t run_end(db_t *db, unsigned long id, db_run_head_t *head)
+{
+    run_head(db, id, head);
+    return stream_end(db, &head->end_page, &head->end_offset);
+}
+
+/* The tails' changes as the run head names, its file open at fd, synced:
+ * a flush's before the manifest names it. */
+static db_status_t write_run(db_t *db, int fd, const db_run_head_t *head)
+{
+    db_run_writer_t *w;
+    ds_vec_t state;
+    const void *key;
+    void *value;
+    size_t cursor;
+    db_status_t status;
     status = db_run_create(db, fd, &w);
-    if (status != DB_OK) { db_live_run_remove(db, id); return status; }
+    if (status != DB_OK) return status;
     ds_vec_init(&state, 1, &db->context);
     cursor = 0;
     while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
@@ -7555,13 +7845,84 @@ db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
         if (status == DB_OK) status = db_run_state(w, (const unsigned char *)ds_vec_data(&state), ds_vec_size(&state));
     }
     ds_vec_destroy(&state);
-    if (status == DB_OK) {
-        run_head(db, id, &head);
-        status = stream_end(db, &head.end_page, &head.end_offset);
-    }
-    if (status == DB_OK) status = db_run_finish(w, &head);
-    if (status == DB_OK) db_live_run_crash_point(db, 1);
+    if (status == DB_OK) status = db_run_finish(w, head);
     db_run_close_writer(w);
+    return status;
+}
+
+/* Merges, once a run landed since they were last looked for (here, or
+ * by a flush's end elsewhere), or while one is spread over commits; none
+ * begins while a flush works in the background (settle_runs). */
+static db_status_t runs_settle(db_t *db, unsigned long budget)
+{
+    if (db->paged->merge) return settle_runs(db, budget);
+    if (db->paged->run_flushes == db->paged->runs_checked || db->paged->flush) return DB_OK;
+    db->paged->runs_checked = db->paged->run_flushes;
+    return settle_runs(db, budget);
+}
+
+/* After a commit (paged_writer.inc): once the tails' changed slots pass
+ * paged_run_rows, they go to a new run; past paged_run_limit runs, the
+ * runs merge. A failure keeps the changes in the tails (the commit stands). */
+db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
+{
+    db_run_t *run;
+    const void *key;
+    void *value;
+    size_t cursor;
+    db_run_head_t head;
+    unsigned long total, limit, id, pace, budget;
+    db_status_t status;
+    int fd, due, background;
+    long at;
+    if (!db->writer || !db->live_index || (!force && !db->settings[DB_SETTING_PAGED_RUNS])) return DB_OK;
+    if (!db_paged_state_of(db)) return db_alloc_error(db);
+    background = !force && db->settings[DB_SETTING_PAGED_FLUSH_BACKGROUND];
+    limit = (unsigned long)db->settings[DB_SETTING_PAGED_RUN_ROWS];
+    if (!limit) {
+        limit = (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS];
+        if (!limit) limit = (unsigned long)(db->config.memory_limit / 4 / 146);
+        /* In the background the frozen changes and the new ones share
+         * what the tails keep: each takes half, before a tail would move
+         * to its pages (which a flush in the background cannot take). */
+        if (background) limit /= 2;
+    }
+    if (limit < RUN_ROWS_MIN) limit = RUN_ROWS_MIN;
+    /* A merge in progress goes on at paged_merge_pace entries a changed
+     * slot (at least 4096 a commit); zero merges at once. */
+    pace = (unsigned long)db->settings[DB_SETTING_PAGED_MERGE_PACE];
+    budget = pace ? (changed > ((unsigned long)-1 - RUN_ROWS_MIN) / pace ? (unsigned long)-1 :
+                     pace * changed + RUN_ROWS_MIN) : (unsigned long)-1;
+    total = 0;
+    due = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *table;
+        table = *(db_table_t **)value;
+        if (!run_table(table) || !table->disk->tail) continue;
+        total += db_tail_fresh_count(table->disk->tail->rows);
+        if (background &&
+            db_tail_settle_due(table->disk->tail->rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS], 1))
+            due = 1;
+    }
+    /* A flush in the background: its end once its child is done, waited
+     * for when forced, or when the tails filled again meanwhile (half way
+     * to their pages: not while frozen). */
+    if (db->paged->flush && flush_settle(db, force || due || total >= limit) != DB_OK) db_clear_error(db);
+    if (db->paged->runs_blocked) return DB_OK;
+    if (db->paged->flush || !total || (!force && !due && total < limit)) return runs_settle(db, budget);
+    /* In the background: the merges a landed run calls for begin first,
+     * so that the child's run takes a later number than theirs. */
+    if (background && flushes_in_memory(db)) {
+        status = runs_settle(db, budget);
+        if (flush_start(db) != DB_OK) db_clear_error(db);
+        else return status;
+    }
+    fd = db_live_run_create(db, &id);
+    if (fd < 0) return db_fail(db, DB_IO, 0, "cannot create a run file");
+    status = run_end(db, id, &head);
+    if (status == DB_OK) status = write_run(db, fd, &head);
+    if (status == DB_OK) db_live_run_crash_point(db, 1);
     if (status == DB_OK) status = publish_run(db, id, db->paged->run_count, 0, &run);
     if (status != DB_OK) {
         db_live_run_remove(db, id);
@@ -7580,7 +7941,7 @@ db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed)
         if (db_tail_add_run(tail, run, (size_t)at) == DB_OK) db_tail_clear_private(tail);
     }
     db->paged->run_flushes++;
-    return settle_runs(db, budget);
+    return runs_settle(db, budget);
 }
 
 static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int counting, int rebasing);

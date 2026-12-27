@@ -2132,6 +2132,7 @@ enum {
     DB_SETTING_COST_DISTANCE,
     DB_SETTING_COST_DISTANCE_VALUE,
     DB_SETTING_PAGED_TEXT_POSTINGS,
+    DB_SETTING_PAGED_FLUSH_BACKGROUND,
     DB_SETTING_COUNT
 };
 /* hybrid_candidates: the candidate list a hybrid window query reads. */
@@ -2485,6 +2486,7 @@ struct db {
     char *session_schema;           /* SET SCHEMA; NULL: public. */
     const char *scope_schema;       /* The definition's schema (NULL: public)... */
     int scope_set;                  /* ...when set; else session_schema. */
+    int uncertain;                  /* The store's tables may not match its files: no clean close. */
     unsigned long resolution_serial; /* SET SCHEMA or a new object in a schema. */
     unsigned long resolved_names;   /* Unqualified names resolved so far. */
     unsigned long ddl_serial;       /* Counts schema changes and undone changes. */
@@ -2502,7 +2504,6 @@ struct db {
     db_temporal_t version_time, fixed_clock;
     int version_time_set, clock_fixed;
     struct db_transition *transitions; /* Transition tables in scope. */
-    int uncertain;
     size_t used;
     /* Released small blocks kept for reuse, by size class (memory.c),
      * when the default allocator serves: rows and their versions come
@@ -4888,6 +4889,7 @@ typedef struct db_paged_state {
     unsigned long *run_ids;
     size_t run_count;
     unsigned long run_flushes, run_merges, run_failures;
+    unsigned long runs_checked;     /* run_flushes when merges were last looked for. */
     unsigned long online_compactions;
     double online_compaction_ms, online_compaction_last_ms;
     /* A segment since the base that a run cannot stand for (a schema
@@ -4895,6 +4897,7 @@ typedef struct db_paged_state {
      * run is written until the next compaction. */
     int runs_blocked;
     void *merge;                    /* A merge in progress (snapshot.c). */
+    void *flush;                    /* A flush in the background (snapshot.c). */
     /* A background compaction in progress (background.c), and the
      * counts and times db_compaction_stats reports. */
     void *background;

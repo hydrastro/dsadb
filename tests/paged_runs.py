@@ -17,7 +17,18 @@ and replays only the segments after the newest.
 - readers opening in a loop while the writer flushes and merges;
 - no runs over a schema change or a sequence's step until a compaction;
 - a run's file or the manifest blocked: the changes stay in the tail;
-- a merge spread over commits, readers during it, a writer closed in it.
+- a merge spread over commits, readers during it, a writer closed in it;
+- statements cached until the budget is spent: the one that runs out of
+  memory comes undone and runs again;
+- a flush in the background (paged_flush_background, the default): a child
+  kept at work over many commits (DSADB_TEST_FLUSH_CHILD=delay:N) while the
+  writer and readers read the frozen changes under the new ones, a child
+  that fails or dies (the changes come back into the tail), the writer
+  closed, compacted or killed with a child at work, and the commit that
+  forks not waiting for the run.
+
+Each part runs with paged_flush_background on, and the parts whose flushes
+it changes with it off too.
 
 Usage: python3 tests/paged_runs.py MODULE
 """
@@ -62,12 +73,29 @@ def seed(path, rows=30000, secondary=True):
         db.vacuum_indexed()
 
 
+# paged_flush_background for the writers of the run (main runs both).
+MODE = ["on"]
+
+
 def writer(path, **options):
     w = dsadb.connect(live=str(path), paged_write=True, **options)
     w.execute("SET paged_secondary = on")
     w.execute("SET paged_run_rows = 4096")
     w.execute("SET compact_ratio = 0")
+    w.execute("SET paged_flush_background = " + MODE[0])
     return w
+
+
+def settled(w):
+    """The writer's tail statistics once a flush in the background ended:
+    CHECKPOINT waits for it first, even when readers then defer it."""
+    try:
+        w.execute("CHECKPOINT")
+    except dsadb.Error as e:
+        if "deferred" not in str(e):
+            raise
+    check(w.live_tail_stats["flushing"], 0, "no flush in the background after a checkpoint")
+    return w.live_tail_stats
 
 
 def compare(c, r, what):
@@ -138,8 +166,9 @@ def histories(root):
             w = writer(paged)
             w.execute("SET paged_run_limit = 6")
             compare(w, r, "the writer reopened")
-    stats = w.live_tail_stats
+    stats = settled(w)
     check(stats["flushes"] > 0 and stats["merges"] > 0 and stats["runs"] > 0, True, ("runs written", stats))
+    manifest(paged, "after the histories")
     # An online compaction folds the runs into the next base; the readers
     # keep the runs and files they opened.
     w.execute("VACUUM")
@@ -153,7 +182,7 @@ def histories(root):
         reader.close()
     for _ in range(12):
         apply((w, r), h.statements())
-    check(w.live_tail_stats["flushes"] > 0, True, "runs again in the next generation")
+    check(settled(w)["flushes"] > 0, True, "runs again in the next generation")
     w.integrity_check()
     w.close()
     for mode in (dict(reader=True), dict(paged_write=True)):
@@ -186,6 +215,7 @@ def kills(root):
                 os.environ["DSADB_TEST_RUN_KILL"] = str(point)
                 for sqls in statements:
                     apply((w,), sqls)
+                    settled(w)
             except BaseException:
                 code = 4
             os._exit(code)
@@ -291,7 +321,7 @@ def race(root, seconds=4.0):
             except dsadb.Error:
                 pass
     check(w.execute("SELECT COUNT(*), SUM(v) FROM acct"), [(n, 100 * n)], "the writer's total")
-    stats = w.live_tail_stats
+    stats = settled(w)
     check(stats["flushes"] > 2 and stats["merges"] > 0, True, ("flushed and merged", stats))
     w.close()
     for pid in children:
@@ -314,7 +344,7 @@ def blocked(root):
     with writer(path) as w, dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
         for _ in range(12):
             apply((w, r), h.statements())
-        check(w.live_tail_stats["flushes"] > 0, True, "runs after a resident writer's rows")
+        check(settled(w)["flushes"] > 0, True, "runs after a resident writer's rows")
         compare(w, r, "runs over a resident writer's rows")
     for change in ("CREATE TABLE other(x INT PRIMARY KEY)", "CREATE SEQUENCE s", None):
         if change:
@@ -325,7 +355,7 @@ def blocked(root):
         with writer(path) as w, dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
             for _ in range(12):
                 apply((w, r), h.statements())
-            flushes = w.live_tail_stats["flushes"]
+            flushes = settled(w)["flushes"]
             check(flushes == 0, change is not None, ("runs after", change, flushes))
             compare(w, r, ("after", change))
             if change:
@@ -350,7 +380,7 @@ def failures(root):
             (path / blocker).mkdir()
             for _ in range(10):
                 apply((w, r), h.statements())
-            check(w.live_tail_stats["flushes"], 0, ("no run past", blocker))
+            check(settled(w)["flushes"], 0, ("no run past", blocker))
             check(sorted(n for n in os.listdir(path) if n.startswith("dsadb.run") and n != blocker), [],
                   ("nothing of the failed runs left", blocker))
             compare(w, r, ("the writer with its changes in the tail", blocker))
@@ -358,11 +388,196 @@ def failures(root):
                 compare(c, r, ("a reader replaying them", blocker))
             (path / blocker).rmdir()
             apply((w, r), h.statements())
-            check(w.live_tail_stats["flushes"], 1, ("then a run", blocker))
+            check(settled(w)["flushes"], 1, ("then a run", blocker))
             compare(w, r, ("after the run", blocker))
         with dsadb.connect(live=str(path), reader=True) as c, \
                 dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
             compare(c, r, ("a reader of the run", blocker))
+
+
+def child_at_work(w, r, h, what, limit=60):
+    """Commits until one forks a flush child, which stays at work."""
+    for _ in range(limit):
+        apply((w, r), h.statements())
+        if w.live_tail_stats["flushing"]:
+            return
+    raise AssertionError(("no flush in the background", what, w.live_tail_stats))
+
+
+def manifest(path, what):
+    """The manifest lists its runs in the order of their numbers, and a
+    reader opened now takes them all."""
+    ids = [int(n) for n in (path / "dsadb.runs").read_text().split("\n")[2:] if n]
+    check(ids, sorted(set(ids)), ("the manifest's numbers in order", what))
+    with dsadb.connect(live=str(path), reader=True) as c:
+        check(c.live_tail_stats["runs"], len(ids), ("a reader takes every run", what, ids))
+
+
+def run_files(path):
+    listed = set()
+    if (path / "dsadb.runs").exists():
+        listed = set((path / "dsadb.runs").read_text().split("\n")[2:]) - {""}
+    files = set(n[len("dsadb.run-"):] for n in os.listdir(path) if n.startswith("dsadb.run-"))
+    return files, listed
+
+
+def background(root):
+    """A flush in the background: the frozen changes read under the new
+    ones while the child works, its failures given up, the writer closed,
+    compacted and killed with a child at work, and the commit that forks
+    not waiting for the run."""
+    path, shadow = root / "bg", root / "bg_shadow"
+    seed(path)
+    seed(shadow, secondary=False)
+    h = History(55)
+    r = dsadb.connect(live=str(shadow), memory_limit=1 << 30)
+    w = writer(path)
+    w.execute("SET paged_run_rows = 12000")
+    # A child at work over many commits: every read through the tails,
+    # the writer's and new readers', against the copy.
+    os.environ["DSADB_TEST_FLUSH_CHILD"] = "delay:400"
+    busy = 0
+    for i in range(36):
+        apply((w, r), h.statements())
+        busy += w.live_tail_stats["flushing"]
+        compare(w, r, ("the writer with a child at work", i))
+        if i % 6 == 5:
+            with dsadb.connect(live=str(path), reader=True) as c:
+                compare(c, r, ("a reader with a child at work", i))
+    check(busy > 3, True, ("commits with a child at work", busy))
+    stats = settled(w)
+    check(stats["flushes"] > 0 and stats["failures"] == 0, True, ("runs from the children", stats))
+    manifest(path, "the children's runs")
+    # Merges due while a child works begin once its run is named, so the
+    # merged run's number stays before the runs after it.
+    w.execute("SET paged_run_limit = 3")
+    w.execute("SET paged_merge_pace = 1")
+    os.environ["DSADB_TEST_FLUSH_CHILD"] = "delay:150"
+    merges = stats["merges"]
+    for i in range(30):
+        apply((w, r), h.statements())
+        if i % 10 == 9:
+            compare(w, r, ("merges with children at work", i))
+    stats = settled(w)
+    check(stats["merges"] > merges, True, ("merges with children at work", stats))
+    manifest(path, "merges with children at work")
+    compare(w, r, "after merges with children at work")
+    w.execute("SET paged_run_limit = 16")
+    w.execute("SET paged_merge_pace = 8")
+    compare(w, r, "the writer after the children's runs")
+    # A child that fails or dies: the run is given up, its file goes, the
+    # frozen changes come back under the ones since, and the next flush
+    # writes them.
+    for how in ("fail", "die"):
+        os.environ["DSADB_TEST_FLUSH_CHILD"] = how
+        flushes, failures = stats["flushes"], stats["failures"]
+        child_at_work(w, r, h, how)
+        for i in range(4):
+            apply((w, r), h.statements())
+            compare(w, r, ("a child that fails", how, i))
+        stats = settled(w)
+        check((stats["flushes"], stats["failures"] > failures), (flushes, True), ("given up", how, stats))
+        files, listed = run_files(path)
+        check(files, listed, ("the given up run's file went", how))
+        compare(w, r, ("the frozen changes came back", how))
+        with dsadb.connect(live=str(path), reader=True) as c:
+            compare(c, r, ("a reader replaying them", how))
+        del os.environ["DSADB_TEST_FLUSH_CHILD"]
+        apply((w, r), h.statements())
+        stats = settled(w)
+        check(stats["flushes"] > flushes, True, ("then a run of them", how, stats))
+        compare(w, r, ("after their run", how))
+    # The commit that forks does not wait for the run.
+    os.environ["DSADB_TEST_FLUSH_CHILD"] = "delay:1500"
+    slowest = 0.0
+    for _ in range(60):
+        sqls = h.statements()
+        began = time.time()
+        apply((w,), sqls)
+        took = time.time() - began
+        apply((r,), sqls)
+        if w.live_tail_stats["flushing"]:
+            slowest = took
+            break
+    check(0 < slowest < 1.0, True, ("the commit that forked waited for its child", slowest))
+    # Closed with a child at work: the close waits for it and names its run.
+    w.close()
+    del os.environ["DSADB_TEST_FLUSH_CHILD"]
+    files, listed = run_files(path)
+    check(files, listed, "the close named the child's run")
+    manifest(path, "after the close")
+    with dsadb.connect(live=str(path), reader=True) as c:
+        check(c.live_tail_stats["runs"] > 0, True, "a reader of the runs")
+        compare(c, r, "a reader after the close")
+    # Compacted with a child at work: the run first, then the new base.
+    w = writer(path)
+    w.execute("SET paged_run_rows = 12000")
+    os.environ["DSADB_TEST_FLUSH_CHILD"] = "delay:300"
+    child_at_work(w, r, h, "before VACUUM")
+    w.execute("VACUUM")
+    del os.environ["DSADB_TEST_FLUSH_CHILD"]
+    stats = w.live_tail_stats
+    check((stats["flushing"], stats["runs"], stats["memory_slots"]), (0, 0, 0), ("compacted", stats))
+    check(sorted(n for n in os.listdir(path) if n.startswith("dsadb.run")), [], "no runs after the compaction")
+    compare(w, r, "the writer after the compaction")
+    w.integrity_check()
+    w.close()
+    r.close()
+    # Killed with a child at work: the child goes with it, every commit
+    # stands, and the next writer removes the run no manifest names.
+    statements = [h.statements() for _ in range(40)]
+    pid = os.fork()
+    if pid == 0:
+        code = 3
+        try:
+            w = writer(path)
+            w.execute("SET paged_run_rows = 12000")
+            os.environ["DSADB_TEST_FLUSH_CHILD"] = "delay:5000"
+            for sqls in statements:
+                apply((w,), sqls)
+                if w.live_tail_stats["flushing"]:
+                    os._exit(86)
+        except BaseException:
+            code = 4
+        os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    check(os.WEXITSTATUS(status), 86, "killed with a child at work")
+    with dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        for sqls in statements:
+            with dsadb.connect(live=str(path), reader=True) as c:
+                if c.execute(ALL) == r.execute(ALL):
+                    break
+            apply((r,), sqls)
+        with dsadb.connect(live=str(path), reader=True) as c:
+            compare(c, r, "a reader after the kill")
+        files, listed = run_files(path)
+        check(len(files - listed), 1, ("the child's unnamed run", files, listed))
+        with writer(path) as w:
+            compare(w, r, "a writer after the kill")
+            files, listed = run_files(path)
+            check(files, listed, "the next writer removed it")
+            apply((w, r), h.statements())
+            compare(w, r, "a commit after the kill")
+            w.integrity_check()
+
+
+def budget(root):
+    """Statements cached until the budget is spent: one that then runs out
+    of memory comes undone (its slots' versions in the runs need no new
+    entry), the module lets its cache go and runs it again, and the writer
+    matches its copy."""
+    path, shadow = root / "budget", root / "budget_shadow"
+    seed(path)
+    seed(shadow, secondary=False)
+    rng = random.Random(77)
+    with writer(path, memory_limit=24 << 20) as w, dsadb.connect(live=str(shadow), memory_limit=1 << 30) as r:
+        for i in range(120):
+            keys = ",".join(str(rng.randint(1, 30000)) for _ in range(700))
+            apply((w, r), ["UPDATE t SET a = a + 1, b = 'budget %d' WHERE k IN (%s)" % (i, keys)])
+        stats = settled(w)
+        check(stats["flushes"] > 0, True, ("runs under a small budget", stats))
+        compare(w, r, "the writer after statements that ran out of memory")
+        w.integrity_check()
 
 
 def paced(root):
@@ -378,7 +593,7 @@ def paced(root):
         w.execute("SET paged_merge_pace = 1")
         for _ in range(200):
             apply((w, r), h.statements())
-            if w.live_tail_stats["merging"]:
+            if settled(w)["merging"]:
                 break
         check(w.live_tail_stats["merging"], 1, "a merge over commits")
         with dsadb.connect(live=str(path), reader=True) as c:
@@ -393,8 +608,9 @@ def paced(root):
         w.execute("SET paged_merge_pace = 1")
         for _ in range(60):
             apply((w, r), h.statements())
-        check(w.live_tail_stats["merges"] > 0, True, ("merged by the next writer", w.live_tail_stats))
+        check(settled(w)["merges"] > 0, True, ("merged by the next writer", w.live_tail_stats))
         compare(w, r, "after the merges")
+        manifest(path, "after the paced merges")
         w.close()
         with dsadb.connect(live=str(path), reader=True) as c:
             compare(c, r, "a reader after the merges")
@@ -402,6 +618,8 @@ def paced(root):
 
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
+    background(root)
+    budget(root)
     paced(root)
     failures(root)
     blocked(root)
@@ -409,4 +627,12 @@ with tempfile.TemporaryDirectory() as work:
     histories(root)
     kills(root)
     opening(root)
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work)
+    MODE[0] = "off"
+    budget(root)
+    paced(root)
+    failures(root)
+    histories(root)
+    kills(root)
 print("paged runs: %d checks passed" % CHECKS[0])

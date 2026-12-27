@@ -168,6 +168,9 @@
 #ifndef DSADB_DEFAULT_PAGED_MERGE_PACE
 #define DSADB_DEFAULT_PAGED_MERGE_PACE 8
 #endif
+#ifndef DSADB_DEFAULT_PAGED_FLUSH_BACKGROUND
+#define DSADB_DEFAULT_PAGED_FLUSH_BACKGROUND 1
+#endif
 #ifndef DSADB_DEFAULT_PAGED_TAIL_ROWS
 #define DSADB_DEFAULT_PAGED_TAIL_ROWS 0
 #endif
@@ -619,7 +622,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_text_postings", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_TEXT_POSTINGS,
       "with paged_secondary_types, indexed images post a text index's tsvectors once for each lexeme "
       "(v17 and later), which text searches read; off keeps one TEXT key for each, in smaller images "
-      "older readers open", NULL }
+      "older readers open", NULL },
+    { "paged_flush_background", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_FLUSH_BACKGROUND,
+      "on: the commit that fills a paged writer's tails forks a child that writes their run while the writer "
+      "goes on committing, and a later commit names it; off: that commit writes the run itself", NULL }
 };
 
 static int spec_kind(int kind)
@@ -804,6 +810,7 @@ const char *db_setting_category(int which)
     case DB_SETTING_PAGED_UNIQUE_PROBES: case DB_SETTING_PAGED_STATEMENT_ROWS:
     case DB_SETTING_PAGED_STATEMENT_BATCHES: case DB_SETTING_PAGED_TAIL_ROWS: case DB_SETTING_PAGED_RUNS:
     case DB_SETTING_PAGED_RUN_ROWS: case DB_SETTING_PAGED_RUN_LIMIT: case DB_SETTING_PAGED_MERGE_PACE:
+    case DB_SETTING_PAGED_FLUSH_BACKGROUND:
     case DB_SETTING_HYBRID_SEARCH: case DB_SETTING_SPATIAL_DELTA_LIMIT: case DB_SETTING_HYBRID_PROBE_LIMIT: case DB_SETTING_HYBRID_SPATIAL_RECHECK_ROWS:
     case DB_SETTING_CANDIDATE_BUDGET: case DB_SETTING_PERIOD_DELTA_LIMIT: case DB_SETTING_NATIVE_GRAPH_SEARCH:
     case DB_SETTING_COLUMNAR_SCANS: case DB_SETTING_JOIN_MAP: case DB_SETTING_GROUP_MAP:

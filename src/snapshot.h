@@ -143,6 +143,10 @@ db_status_t db_paged_rebase(db_t *db);
  * paged_run_rows (force: whatever they are, even with paged_runs off). */
 db_status_t db_paged_runs_flush(db_t *db, int force, unsigned long changed);
 void db_paged_runs_close(db_t *db);
+/* A flush in the background (paged_flush_background) finished now, after
+ * its child (a checkpoint, a compaction and a close do first); given up on
+ * a handle whose state is uncertain. */
+void db_paged_flush_finish(db_t *db);
 /* Whether no paged table's tail holds a change a run does not (after a
  * flush: the private pages hold nothing). */
 int db_paged_tails_empty(db_t *db);

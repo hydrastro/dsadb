@@ -52,6 +52,20 @@ db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsign
                             unsigned long *slot);
 /* Slots with a version, at least (a removed one can still count). */
 unsigned long db_tail_count(const db_tail_t *t);
+/* A flush in the background (snapshot.c): db_tail_freeze stands level 0
+ * still, the changes after going to a new one, while a child writes the
+ * frozen changes as a run; db_tail_frozen_done gives the tail the run in
+ * their place. db_tail_thaw brings them back into level 0, all or none:
+ * refused (memory), they stay frozen and are read there, and the next
+ * run (db_tail_export) takes them. A tail on its pages (level 1) does
+ * not freeze. db_tail_fresh_count: the private versions but the frozen
+ * ones. */
+struct db_run;
+db_status_t db_tail_freeze(db_tail_t *t);
+int db_tail_frozen(const db_tail_t *t);
+db_status_t db_tail_frozen_done(db_tail_t *t, struct db_run *run, size_t table);
+db_status_t db_tail_thaw(db_tail_t *t);
+unsigned long db_tail_fresh_count(const db_tail_t *t);
 /* Versions with edited set. */
 unsigned long db_tail_edited(const db_tail_t *t);
 /* Whether level 1 holds anything. */
@@ -60,8 +74,11 @@ int db_tail_spilled(const db_tail_t *t);
  * db_tail_count); their number. Meant for a tail that has not spilled. */
 size_t db_tail_slots(const db_tail_t *t, unsigned long *slots);
 /* Level 0 moves to level 1 once it holds more than limit slots (zero:
- * as many as a quarter of the memory budget holds). */
+ * as many as a quarter of the memory budget holds), its codes once they
+ * pass a sixteenth. Not while frozen: db_tail_settle_due says when it
+ * would (half: when it is half way there), so a flush's end comes first. */
 db_status_t db_tail_settle(db_tail_t *t, unsigned long limit);
+int db_tail_settle_due(const db_tail_t *t, unsigned long limit, int half);
 /* An undo that could not restore the tail: every later use fails with
  * status, rather than answer from a tail that is not the log's. */
 void db_tail_fail(db_tail_t *t, db_status_t status);

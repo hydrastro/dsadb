@@ -15,7 +15,14 @@
  * empties the maps. It runs when level 0 outgrows its limit, between
  * changes; if it fails, level 0 keeps its entries (and still shadows
  * whatever reached the trees), so lookups stay right and a later move
- * tries again. */
+ * tries again.
+ *
+ * A flush in the background (snapshot.c) freezes level 0: its maps and
+ * codes stand still between a new level 0 and level 1 while a child
+ * writes them as a run, and go once the run is the tail's
+ * (db_tail_frozen_done), or come back into level 0 (db_tail_thaw). Level
+ * 0 does not move to level 1 meanwhile (the frozen changes would shadow
+ * newer ones). */
 #include "tail.h"
 #include "runs.h"
 #include "cipher.h"
@@ -75,6 +82,14 @@ struct db_tail {
     /* Durable runs (runs.h), oldest first, and the table's place in each. */
     db_run_t **runs;
     size_t *run_tables, run_count, run_capacity;
+    /* Level 0 frozen for a flush in the background, its versions with
+     * edited set, its owned keys sorted on demand. */
+    int frozen;
+    ds_rh_map_t frozen_versions, frozen_owners;
+    ds_ab_tree_t *frozen_codes;
+    unsigned long frozen_edited, frozen_code_count;
+    unsigned long *frozen_ordered;
+    size_t frozen_ordered_count;
 };
 
 typedef struct owner_entry {
@@ -106,30 +121,36 @@ static db_status_t tree_error(db_t *db, ds_status_t rc)
     return db_fail(db, DB_IO, 0, "private tail file I/O failed");
 }
 
-db_status_t db_tail_open(db_t *db, db_tail_t **out)
+/* Level 0's maps, empty. */
+static db_status_t level0_maps(db_t *db, ds_rh_map_t *versions, ds_rh_map_t *owners)
 {
     ds_rh_map_config_t config;
-    db_tail_t *t;
-    *out = NULL;
-    t = (db_tail_t *)db_calloc(db, 1, sizeof(*t));
-    if (!t) return db_alloc_error(db);
-    t->db = db;
     ds_rh_map_config_init(&config);
     config.context = &db->context;
     config.hash = slot_hash;
     config.equal = slot_equal;
     config.key_size = sizeof(live_u32_t);
     config.value_size = sizeof(live_version_t);
-    if (ds_rh_map_init(&t->versions, &config, 0) != DS_OK) {
-        db_free(db, t);
-        return db_alloc_error(db);
-    }
+    if (ds_rh_map_init(versions, &config, 0) != DS_OK) return db_alloc_error(db);
     config.hash = ds_rh_map_hash_ulong;
     config.equal = ds_rh_map_equal_ulong;
     config.key_size = sizeof(unsigned long);
     config.value_size = sizeof(live_u32_t);
-    if (ds_rh_map_init(&t->owners, &config, 0) != DS_OK) {
-        ds_rh_map_destroy(&t->versions);
+    if (ds_rh_map_init(owners, &config, 0) != DS_OK) {
+        ds_rh_map_destroy(versions);
+        return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+db_status_t db_tail_open(db_t *db, db_tail_t **out)
+{
+    db_tail_t *t;
+    *out = NULL;
+    t = (db_tail_t *)db_calloc(db, 1, sizeof(*t));
+    if (!t) return db_alloc_error(db);
+    t->db = db;
+    if (level0_maps(db, &t->versions, &t->owners) != DB_OK) {
         db_free(db, t);
         return db_alloc_error(db);
     }
@@ -167,10 +188,13 @@ static void codes_close(db_tail_t *t)
     t->code0_count = 0;
 }
 
+static void frozen_drop(db_tail_t *t);
+
 void db_tail_close(db_tail_t *t)
 {
     size_t i;
     if (!t) return;
+    frozen_drop(t);
     for (i = 0; i < t->run_count; i++) db_run_release(t->runs[i]);
     db_free(t->db, t->runs);
     db_free(t->db, t->run_tables);
@@ -368,6 +392,7 @@ db_status_t db_tail_find(db_tail_t *t, unsigned long slot, live_version_t *out)
     if (t->failed) return refused(t);
     key = (live_u32_t)slot;
     x = (const live_version_t *)ds_rh_map_get(&t->versions, &key);
+    if (!x && t->frozen) x = (const live_version_t *)ds_rh_map_get(&t->frozen_versions, &key);
     if (x) {
         if (!x->id) return DB_DONE;
         *out = *x;
@@ -406,7 +431,7 @@ db_status_t db_tail_remove(db_tail_t *t, unsigned long slot, const live_version_
     ds_status_t rc;
     if (t->failed) return refused(t);
     key = (live_u32_t)slot;
-    if (present(t->level1, slot)) {
+    if (present(t->level1, slot) || (t->frozen && ds_rh_map_contains(&t->frozen_versions, &key))) {
         memset(&gone, 0, sizeof(gone));
         rc = ds_rh_map_put(&t->versions, &key, &gone);
         if (rc != DS_OK && rc != DS_EXISTS) return db_store_error(t->db, rc);
@@ -435,6 +460,7 @@ db_status_t db_tail_owner(db_tail_t *t, unsigned long key, unsigned long *slot)
     size_t i;
     if (t->failed) return refused(t);
     value = (const live_u32_t *)ds_rh_map_get(&t->owners, &key);
+    if (!value && t->frozen) value = (const live_u32_t *)ds_rh_map_get(&t->frozen_owners, &key);
     if (value) {
         if ((unsigned long)*value == LIVE_MAX) return DB_DONE;
         *slot = (unsigned long)*value;
@@ -486,8 +512,10 @@ db_status_t db_tail_disown(db_tail_t *t, unsigned long key, unsigned long slot)
     if (owner != slot) return DB_OK;
     forget_order(t);
     /* Level 1 or a run may map the key (the filters cannot tell): a
-     * removal mark, harmless if they do not, spares reading their pages. */
-    if (!bloom_may(t->level1, key) && !runs_may_own(t, key)) {
+     * removal mark, harmless if they do not, spares reading their pages.
+     * The frozen level does when it has the key. */
+    if (!bloom_may(t->level1, key) && !runs_may_own(t, key) &&
+        !(t->frozen && ds_rh_map_contains(&t->frozen_owners, &key))) {
         (void)ds_rh_map_remove(&t->owners, &key, NULL);
         return DB_OK;
     }
@@ -538,7 +566,7 @@ static db_status_t level1_nearest(db_tail_t *t, unsigned long key, int reverse, 
     status = DB_DONE;
     while (rc == DS_OK && ds_pbtree_iter_valid(&it)) {
         k = reverse ? ~it.key : it.key;
-        if (!ds_rh_map_contains(&t->owners, &k)) {
+        if (!ds_rh_map_contains(&t->owners, &k) && !(t->frozen && ds_rh_map_contains(&t->frozen_owners, &k))) {
             live_u32_t value;
             memcpy(&value, it.value, sizeof(value));
             *found = k;
@@ -598,6 +626,61 @@ db_status_t db_tail_nearest(db_tail_t *t, unsigned long key, int reverse, unsign
     }
 }
 
+/* The frozen level's owned keys, sorted. */
+static db_status_t frozen_order(db_tail_t *t)
+{
+    const void *k;
+    void *v;
+    size_t i, n;
+    if (t->frozen_ordered || !t->frozen) return DB_OK;
+    n = ds_rh_map_size(&t->frozen_owners);
+    if (!n) return DB_OK;
+    if (n > DB_NONE / sizeof(unsigned long)) return db_fail(t->db, DB_LIMIT, 0, "too many live keys");
+    t->frozen_ordered = (unsigned long *)db_alloc(t->db, n * sizeof(unsigned long));
+    if (!t->frozen_ordered) return db_alloc_error(t->db);
+    i = 0;
+    t->frozen_ordered_count = 0;
+    while (ds_rh_map_next(&t->frozen_owners, &i, &k, &v))
+        if ((unsigned long)*(const live_u32_t *)v != LIVE_MAX)
+            t->frozen_ordered[t->frozen_ordered_count++] = *(const unsigned long *)k;
+    qsort(t->frozen_ordered, t->frozen_ordered_count, sizeof(unsigned long), compare_keys);
+    return DB_OK;
+}
+
+/* The frozen level's nearest key that level 0 does not shadow. */
+static db_status_t frozen_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
+                                  unsigned long *slot)
+{
+    const live_u32_t *value;
+    db_status_t status;
+    size_t lo, hi, mid;
+    status = frozen_order(t);
+    if (status != DB_OK || !t->frozen_ordered_count) return status == DB_OK ? DB_DONE : status;
+    lo = 0;
+    hi = t->frozen_ordered_count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (t->frozen_ordered[mid] < key || (reverse && t->frozen_ordered[mid] == key)) lo = mid + 1;
+        else hi = mid;
+    }
+    for (;;) {
+        unsigned long k;
+        if (reverse) {
+            if (!lo) return DB_DONE;
+            k = t->frozen_ordered[--lo];
+        } else {
+            if (lo >= t->frozen_ordered_count) return DB_DONE;
+            k = t->frozen_ordered[lo++];
+        }
+        if (ds_rh_map_contains(&t->owners, &k)) continue;
+        value = (const live_u32_t *)ds_rh_map_get(&t->frozen_owners, &k);
+        if (!value || (unsigned long)*value == LIVE_MAX) return db_fail(t->db, DB_CORRUPT, 0, "missing live key");
+        *found = k;
+        *slot = (unsigned long)*value;
+        return DB_ROW;
+    }
+}
+
 static db_status_t private_nearest(db_tail_t *t, unsigned long key, int reverse, unsigned long *found,
                                    unsigned long *slot)
 {
@@ -626,6 +709,15 @@ static db_status_t private_nearest(db_tail_t *t, unsigned long key, int reverse,
         if (!value || (unsigned long)*value == LIVE_MAX) return db_fail(t->db, DB_CORRUPT, 0, "missing live key");
         *slot = (unsigned long)*value;
     }
+    if (t->frozen) {
+        deep = frozen_nearest(t, key, reverse, &deep_key, &deep_slot);
+        if (deep != DB_ROW && deep != DB_DONE) return deep;
+        if (deep == DB_ROW && (!near || (reverse ? deep_key > *found : deep_key < *found))) {
+            *found = deep_key;
+            *slot = deep_slot;
+            near = 1;
+        }
+    }
     deep = level1_nearest(t, key, reverse, &deep_key, &deep_slot);
     if (deep != DB_ROW && deep != DB_DONE) return deep;
     if (deep == DB_ROW && (!near || (reverse ? deep_key > *found : deep_key < *found))) {
@@ -637,6 +729,14 @@ static db_status_t private_nearest(db_tail_t *t, unsigned long key, int reverse,
 }
 
 unsigned long db_tail_private_count(const db_tail_t *t)
+{
+    unsigned long n;
+    n = db_tail_fresh_count(t);
+    if (t->frozen) n += (unsigned long)ds_rh_map_size(&t->frozen_versions);
+    return n;
+}
+
+unsigned long db_tail_fresh_count(const db_tail_t *t)
 {
     unsigned long n;
     n = (unsigned long)ds_rh_map_size(&t->versions);
@@ -658,7 +758,7 @@ unsigned long db_tail_edited(const db_tail_t *t)
 {
     unsigned long n;
     size_t i;
-    n = t->edited;
+    n = t->edited + (t->frozen ? t->frozen_edited : 0);
     for (i = 0; i < t->run_count; i++) n += db_run_edited(t->runs[i], t->run_tables[i]);
     return n;
 }
@@ -677,6 +777,10 @@ size_t db_tail_slots(const db_tail_t *t, unsigned long *slots)
     i = n = 0;
     while (ds_rh_map_next(&t->versions, &i, &k, &v))
         if (((const live_version_t *)v)->id) slots[n++] = (unsigned long)*(const live_u32_t *)k;
+    i = 0;
+    while (t->frozen && ds_rh_map_next(&t->frozen_versions, &i, &k, &v))
+        if (((const live_version_t *)v)->id && !ds_rh_map_contains(&t->versions, k))
+            slots[n++] = (unsigned long)*(const live_u32_t *)k;
     return n;
 }
 
@@ -883,13 +987,15 @@ db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsig
     ds_status_t rc;
     int level;
     if (!db_tail_coded(t) || set >= t->code_sets) return DB_OK;
-    for (level = 0; level < 2; level++) {
+    for (level = -1; level < 2; level++) {
+        if (level == -1 && (!t->frozen || !t->frozen_codes)) continue;
         if (level == 1 && (!t->codes1 || !ds_pbtree_size(&t->codes1[set].tree))) break;
         rc = DS_OK;
-        if (level == 0) ds_ab_cursor_seek(&t->codes0[set], &lo, &cursor);
+        if (level == -1) ds_ab_cursor_seek(&t->frozen_codes[set], &lo, &cursor);
+        else if (level == 0) ds_ab_cursor_seek(&t->codes0[set], &lo, &cursor);
         else rc = ds_pbtree_iter_init(&it, &t->codes1[set].tree, lo);
         for (;;) {
-            if (level == 0) {
+            if (level <= 0) {
                 item = (const unsigned long *)ds_ab_cursor_item(&cursor);
                 if (!item || *item > hi) break;
                 word = *item;
@@ -911,7 +1017,7 @@ db_status_t db_tail_code_slots(db_tail_t *t, size_t set, unsigned long lo, unsig
                 *capacity = room;
             }
             (*slots)[(*count)++] = word & LIVE_MAX;
-            if (level == 0) ds_ab_cursor_next(&cursor);
+            if (level <= 0) ds_ab_cursor_next(&cursor);
             else rc = ds_pbtree_iter_next(&it);
         }
         if (level == 1) {
@@ -970,16 +1076,37 @@ static void move_codes(db_tail_t *t)
     t->codes_moved++;
 }
 
+/* Level 0's codes past their share of the memory budget (half of it
+ * when half). */
+static int codes_due(const db_tail_t *t, int half)
+{
+    unsigned long most;
+    most = (unsigned long)(t->db->config.memory_limit / 16 / CODE_BYTES_AT_WORST);
+    if (half) most /= 2;
+    return db_tail_coded(t) && t->code0_count > LEVEL0_MIN / (half ? 2 : 1) && t->code0_count > most;
+}
+
+static int slots_due(const db_tail_t *t, unsigned long limit, int half)
+{
+    if (!limit) limit = (unsigned long)(t->db->config.memory_limit / 4 / SLOT_BYTES_AT_WORST);
+    if (limit < LEVEL0_MIN) limit = LEVEL0_MIN;
+    if (half) limit /= 2;
+    return ds_rh_map_size(&t->versions) > limit || ds_rh_map_size(&t->owners) > limit;
+}
+
+int db_tail_settle_due(const db_tail_t *t, unsigned long limit, int half)
+{
+    return !t->failed && (codes_due(t, half) || slots_due(t, limit, half));
+}
+
 db_status_t db_tail_settle(db_tail_t *t, unsigned long limit)
 {
     db_status_t status;
     if (t->failed) return refused(t);
-    if (db_tail_coded(t) && t->code0_count > LEVEL0_MIN &&
-        t->code0_count > t->db->config.memory_limit / 16 / CODE_BYTES_AT_WORST)
-        move_codes(t);
-    if (!limit) limit = (unsigned long)(t->db->config.memory_limit / 4 / SLOT_BYTES_AT_WORST);
-    if (limit < LEVEL0_MIN) limit = LEVEL0_MIN;
-    if (ds_rh_map_size(&t->versions) <= limit && ds_rh_map_size(&t->owners) <= limit) return DB_OK;
+    /* Frozen, level 0 stays (the flush's end lets it move). */
+    if (t->frozen) return DB_OK;
+    if (codes_due(t, 0)) move_codes(t);
+    if (!slots_due(t, limit, 0)) return DB_OK;
     status = level1_open(t);
     if (status == DB_OK) status = move_versions(t);
     if (status == DB_OK) status = move_owners(t);
@@ -1005,9 +1132,12 @@ void db_tail_stats(const db_tail_t *t, db_live_tail_stats_t *out)
     i = 0;
     while (ds_rh_map_next(&t->versions, &i, &k, &v))
         out->memory_slots += ((const live_version_t *)v)->id != 0;
+    i = 0;
+    while (t->frozen && ds_rh_map_next(&t->frozen_versions, &i, &k, &v))
+        out->memory_slots += ((const live_version_t *)v)->id != 0 && !ds_rh_map_contains(&t->versions, k);
     out->moves += t->moves;
     if (db_tail_coded(t)) {
-        out->codes += t->code0_count;
+        out->codes += t->code0_count + (t->frozen ? t->frozen_code_count : 0);
         for (i = 0; t->codes1 && i < t->code_sets; i++) {
             out->codes += ds_pbtree_size(&t->codes1[i].tree);
             out->pages += ds_page_store_count(&t->codes1[i].store);
@@ -1087,9 +1217,11 @@ db_status_t db_tail_export(db_tail_t *t, struct db_run_writer *w)
     db_status_t status;
     size_t i;
     if (t->failed) return refused(t);
-    /* Everything onto the pages: level 0's removals take effect there,
-     * and the trees give each kind in order. */
-    status = level1_open(t);
+    /* A frozen level that no run took (its flush given up) back in level
+     * 0 first; then everything onto the pages: level 0's removals take
+     * effect there, and the trees give each kind in order. */
+    status = db_tail_thaw(t);
+    if (status == DB_OK) status = level1_open(t);
     if (status == DB_OK) status = move_versions(t);
     if (status == DB_OK) status = move_owners(t);
     if (status != DB_OK) return status;
@@ -1124,9 +1256,138 @@ db_status_t db_tail_export(db_tail_t *t, struct db_run_writer *w)
     return status;
 }
 
+/* ---- a flush in the background ---------------------------------------- */
+
+/* The code trees of a level 0, empty. */
+static ds_ab_tree_t *codes_new(db_tail_t *t)
+{
+    ds_ab_tree_t *codes;
+    size_t i;
+    codes = (ds_ab_tree_t *)db_calloc(t->db, t->code_sets, sizeof(*codes));
+    for (i = 0; codes && i < t->code_sets; i++)
+        if (ds_ab_init(&codes[i], 16, 64, sizeof(unsigned long), compare_words, NULL, &t->db->context) != DS_OK) {
+            while (i) ds_ab_destroy(&codes[--i]);
+            db_free(t->db, codes);
+            codes = NULL;
+        }
+    return codes;
+}
+
+static void frozen_drop(db_tail_t *t)
+{
+    size_t i;
+    if (!t->frozen) return;
+    ds_rh_map_destroy(&t->frozen_versions);
+    ds_rh_map_destroy(&t->frozen_owners);
+    for (i = 0; t->frozen_codes && i < t->code_sets; i++) ds_ab_destroy(&t->frozen_codes[i]);
+    db_free(t->db, t->frozen_codes);
+    db_free(t->db, t->frozen_ordered);
+    t->frozen_codes = NULL;
+    t->frozen_ordered = NULL;
+    t->frozen_ordered_count = 0;
+    t->frozen_edited = t->frozen_code_count = 0;
+    t->frozen = 0;
+}
+
+db_status_t db_tail_freeze(db_tail_t *t)
+{
+    ds_rh_map_t versions, owners;
+    ds_ab_tree_t *codes;
+    db_status_t status;
+    if (t->failed) return refused(t);
+    if (t->frozen) return db_fail(t->db, DB_STATE, 0, "the tail is frozen already");
+    if (db_tail_on_pages(t)) return db_fail(t->db, DB_STATE, 0, "a tail on its pages does not freeze");
+    status = level0_maps(t->db, &versions, &owners);
+    if (status != DB_OK) return status;
+    codes = NULL;
+    if (t->codes0 && !t->codes_dropped) {
+        codes = codes_new(t);
+        if (!codes) {
+            ds_rh_map_destroy(&versions);
+            ds_rh_map_destroy(&owners);
+            return db_alloc_error(t->db);
+        }
+    }
+    t->frozen_versions = t->versions;
+    t->frozen_owners = t->owners;
+    t->versions = versions;
+    t->owners = owners;
+    t->frozen_codes = t->codes0;
+    t->frozen_code_count = t->code0_count;
+    t->codes0 = codes;
+    t->code0_count = 0;
+    t->frozen_edited = t->edited;
+    t->edited = 0;
+    t->frozen_ordered = t->ordered;
+    t->frozen_ordered_count = t->ordered_count;
+    t->ordered = NULL;
+    t->ordered_count = 0;
+    t->frozen = 1;
+    return DB_OK;
+}
+
+int db_tail_frozen(const db_tail_t *t)
+{
+    return t && t->frozen;
+}
+
+db_status_t db_tail_frozen_done(db_tail_t *t, struct db_run *run, size_t table)
+{
+    db_status_t status;
+    if (!t->frozen) return DB_OK;
+    /* Not taken, the frozen changes stay: the run has them too. */
+    status = db_tail_add_run(t, run, table);
+    if (status == DB_OK) frozen_drop(t);
+    return status;
+}
+
+db_status_t db_tail_thaw(db_tail_t *t)
+{
+    ds_ab_cursor_t cursor;
+    const unsigned long *item;
+    const void *k;
+    void *v;
+    size_t i;
+    ds_status_t rc;
+    if (!t->frozen) return DB_OK;
+    if (t->failed) return refused(t);
+    /* Room for them all first: refused, nothing changes and they stay
+     * frozen (lookups read them there as well). */
+    rc = ds_rh_map_reserve(&t->versions, ds_rh_map_size(&t->versions) + ds_rh_map_size(&t->frozen_versions));
+    if (rc == DS_OK)
+        rc = ds_rh_map_reserve(&t->owners, ds_rh_map_size(&t->owners) + ds_rh_map_size(&t->frozen_owners));
+    if (rc != DS_OK) return db_store_error(t->db, rc);
+    /* What level 0 has not changed since comes back to it. */
+    i = 0;
+    while (ds_rh_map_next(&t->frozen_versions, &i, &k, &v)) {
+        if (ds_rh_map_contains(&t->versions, k)) continue;
+        if (ds_rh_map_put(&t->versions, k, v) == DS_OK && ((const live_version_t *)v)->edited) t->edited++;
+    }
+    i = 0;
+    while (ds_rh_map_next(&t->frozen_owners, &i, &k, &v))
+        if (!ds_rh_map_contains(&t->owners, k)) (void)ds_rh_map_put(&t->owners, k, v);
+    forget_order(t);
+    for (i = 0; t->frozen_codes && db_tail_coded(t) && i < t->code_sets; i++) {
+        ds_ab_cursor_first(&t->frozen_codes[i], &cursor);
+        while ((item = (const unsigned long *)ds_ab_cursor_item(&cursor)) != NULL) {
+            rc = ds_ab_insert(&t->codes0[i], item);
+            if (rc == DS_OK) t->code0_count++;
+            else if (rc != DS_EXISTS) {
+                /* Without them all, none. */
+                codes_drop(t);
+                break;
+            }
+            ds_ab_cursor_next(&cursor);
+        }
+    }
+    frozen_drop(t);
+    return DB_OK;
+}
+
 void db_tail_clear_private(db_tail_t *t)
 {
     size_t i;
+    frozen_drop(t);
     level1_close(t->db, t->level1);
     t->level1 = NULL;
     ds_rh_map_clear(&t->versions);

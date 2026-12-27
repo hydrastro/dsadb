@@ -1003,6 +1003,8 @@ db_status_t db_live_compact_online(db_t *db)
     if (db->transaction || db->readers || db->parked || db_prepared_count(db))
         return db_fail(db, DB_BUSY, 0, "finish transactions and cursors before an online compaction");
     if (sizeof(unsigned long) < 8) return db_fail(db, DB_LIMIT, 0, "live indexes require 64-bit unsigned long");
+    /* A flush in the background first: the new base folds the runs. */
+    db_paged_flush_finish(db);
     began = db_wall_seconds();
     dir = db_live_directory(db);
     status = db_live_next_begin(db, &next);

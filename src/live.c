@@ -884,6 +884,8 @@ db_status_t db_checkpoint(db_t *db)
     if (db->transaction || db->live == NULL)
         return db_fail(db, DB_STATE, 0, "checkpoint requires an idle live database");
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
+    /* A paged writer's flush in the background ends first (snapshot.c). */
+    db_paged_flush_finish(db);
     return checkpoint_committed(db);
 }
 

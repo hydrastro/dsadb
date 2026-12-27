@@ -600,6 +600,8 @@ db_status_t db_background_start(db_t *db)
     status = db_write_times_purge(db);
     db->compacting = 0;
     if (status == DB_OK) status = db_sync(db);
+    /* A flush in the background first: the child's tails are the run's. */
+    db_paged_flush_finish(db);
     /* A paged writer's tails, in memory, are the child's as the fork left
      * them; tails on their private pages, which the writer goes on
      * changing, go to a run first (runs do not change). */

@@ -271,28 +271,73 @@ A crash leaves the manifest of the last completed flush or merge: a run
 it does not name is removed by the next writer or exclusive open, and
 the segments after the named ones replay. A reader whose budget the
 runs' bitmaps and filters would pass an eighth of replays the segments
-instead. `tests/paged_runs.py` runs random histories through flushes and
-both kinds of merge against a resident copy with readers kept open
-across merges, kills the writer at each step of a flush and of a merge
+instead.
+
+### Flushes in the background
+
+With `paged_flush_background` on (the default), the commit that fills
+the tails does not write their run. It forks a child that writes the
+run, syncs it and says so through a pipe, and it freezes the tails'
+changes so far; the writer goes on committing into new ones, and a
+lookup reads the new changes, then the frozen ones, then the runs and
+the base. After a later commit, once the child is done, the manifest
+names the run and the tails read it in place of their frozen changes.
+The frozen changes and the new ones share what the tails keep, so with
+`paged_run_rows` zero a run starts at half of it, before a tail would
+move to its pages (a flush in the background cannot take a tail on its
+pages). Should the tails fill again before the child is done, that
+commit waits for it, and so does a statement that would move a frozen
+tail to its pages; a checkpoint, a compaction and a close wait for it
+too. No merge begins while a child works (the merged run would take a
+later number than the child's and a place before it, and the manifest
+lists runs in the order of their numbers); one in progress goes on.
+
+A child that fails or dies gives its run up: its file goes and the
+frozen changes come back into the tails, under the changes made since,
+all of them or, short of memory, none: they then stay frozen, read
+there, and the next run takes them too. The child reads only memory
+(the run's end in the log is read before the fork), writes only its
+run's file, and allocates on a budget of its own; on Linux it ends with
+the writer, and the next writer removes a file no manifest names. The
+pages the writer changes while it works are copied once for the child.
+The commit writes the run itself, as before, with
+`paged_flush_background` off, with a tail on its private pages, during
+a background compaction, or when the fork fails.
+
+`tests/paged_runs.py` runs random histories through flushes and both
+kinds of merge against a resident copy with readers kept open across
+merges, kills the writer at each step of a flush and of a merge
 (`DSADB_TEST_RUN_KILL=1` to 4), and opens readers in a loop while the
-writer flushes and merges. `live_tail_stats` reports the runs, their
-slots, and the flushes and merges a handle wrote.
+writer flushes and merges, with flushes in the background and at the
+commit. Children kept at work across many commits
+(`DSADB_TEST_FLUSH_CHILD=delay:N`, milliseconds), failing (`fail`) and
+dying (`die`) check the frozen changes, their return and the writer
+closed, compacted and killed meanwhile. `live_tail_stats` reports the
+runs, their slots, the flushes and merges a handle wrote and those that
+failed, and `flushing` while a child works.
 
 On a million rows under 64 MiB, a million random updates in commits of a
 thousand (with a primary key, a secondary and a unique key):
 
-| | Updates per second | Written | Store | Reader opens in | Holding |
-| --- | --- | --- | --- | --- | --- |
-| `paged_runs` on (8 flushes, 2 merges) | 49,800 | 370 MB | 295 MB | 121 ms | 7.0 MB |
-| `paged_runs` off | 42,200 | 268 MB | 258 MB | 7,001 ms | 33 MB |
-| resident live store, 1 GiB | 98,900 | 195 MB | 258 MB | 2,866 ms | 367 MB |
+| | Updates per second | Commits: median, p99, slowest | Written | Store | Reader opens in | Holding |
+| --- | --- | --- | --- | --- | --- | --- |
+| `paged_runs` on, flushed in the background (16 flushes, 4 merges) | 54,700 | 16.9, 44.5, 85.6 ms | 360 MB | 316 MB | 176 ms | 11.1 MB |
+| `paged_runs` on, flushed at the commit (8 flushes, 2 merges) | 61,400 | 13.7, 57.9, 206.9 ms | 387 MB | 295 MB | 53 ms | 5.6 MB |
+| `paged_runs` off | 55,100 | 14.7, 100.5, 491.0 ms | 268 MB | 258 MB | 5,018 ms | 33 MB |
+| resident live store, 1 GiB | 124,700 | 6.6, 41.3, 70.3 ms | 195 MB | 258 MB | 1,577 ms | 367 MB |
 
-Written is what the process sent to the disk (the log, checkpoints, the
-private tail's pages and the runs). The runs add a little under 40% to
-it and open the store 58 times faster with a fifth of the memory; the
-store is 4% larger than compacted, the resident one 36%. Reproduce it
-with `python3 bench/paged_runs.py --module build/python/dsadb*.so
---rows 1000000 --rounds 1000 --batch 1000`.
+Written is what the process and its children sent to the disk (the log,
+checkpoints, the private tail's pages and the runs). A run flushed at
+the commit stalls the commit that writes it; in the background the
+slowest commit took 86 ms instead of 207 ms, and the 99th percentile
+45 ms instead of 58 ms, for 11% fewer updates a second (the child shares
+the two cores here) and runs half the size, so a reader opens four
+instead of two. The runs add 34 to 44% to what is written and open the
+store 28 to 95 times faster than replaying the log, with a third to a
+sixth of the memory; the store is 4 to 11% larger than compacted, the
+resident one 36%. Reproduce it with `python3 bench/paged_runs.py
+--module build/python/dsadb*.so --rows 1000000 --rounds 1000 --batch
+1000`.
 
 ## Online compaction
 

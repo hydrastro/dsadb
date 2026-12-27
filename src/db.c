@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 #include "graph_match.h"
+#include "snapshot.h"
 #include <dsa/algorithms/sort.h>
 #include <limits.h>
 #include <math.h>
@@ -296,8 +297,10 @@ db_status_t db_close(db_t *db)
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     if (db->vector_indexes) return db_fail(db, DB_BUSY, 0, "free vector projections before closing");
     /* A background compaction finishes first: its copy of the commits
-     * reads them with the tables' columns (background.c). */
+     * reads them with the tables' columns (background.c); a flush in the
+     * background too (snapshot.c). */
     db_background_close(db);
+    db_paged_flush_finish(db);
     if (db->writer) db_paged_undo(db, 0);
     db_undo_to(db, 0);
     db_prepared_release(db);

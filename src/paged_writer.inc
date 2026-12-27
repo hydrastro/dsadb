@@ -822,6 +822,12 @@ invalid:
 }
 
 
+static int same_version(const live_version_t *a, const live_version_t *b)
+{
+    return a->key == b->key && a->page == b->page && a->offset == b->offset && a->id == b->id &&
+           a->edited == b->edited;
+}
+
 static db_status_t restore_metadata(db_t *db, paged_undo_t *old, undo_io_t *io,
                                     size_t slot_offset, size_t block_offset)
 {
@@ -860,13 +866,21 @@ static db_status_t restore_metadata(db_t *db, paged_undo_t *old, undo_io_t *io,
                 slot = slots ? slots + j : NULL;
                 pos = slot ? slot->pos : old->slots + i + j;
                 if (pass == 1) {
+                    unsigned long owner;
                     if (!slot->present || slot->version.page == (live_u32_t)U32_MAX_VALUE) continue;
+                    /* Still its key's owner (a slot the statement did not reach). */
+                    if (db_tail_owner(tail->rows, slot->version.key, &owner) == DB_ROW && owner == slot->pos)
+                        continue;
                     status = db_tail_own(tail->rows, slot->version.key, slot->pos);
                     if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
                     continue;
                 }
                 status = db_tail_find(tail->rows, pos, &x);
                 if (status == DB_DONE) continue;
+                /* A slot that still has its version (one the failed statement
+                 * did not reach) needs nothing: no entry added, which memory
+                 * could refuse when a statement ran out of it. */
+                if (status == DB_ROW && slot && slot->present && same_version(&x, &slot->version)) continue;
                 if (status == DB_ROW) {
                     status = DB_OK;
                     if (old->table->primary != DB_NONE && x.page != (live_u32_t)U32_MAX_VALUE)
@@ -877,6 +891,7 @@ static db_status_t restore_metadata(db_t *db, paged_undo_t *old, undo_io_t *io,
                 }
                 if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
             }
+            flush_before_settle(db, tail->rows);
             status = db_tail_settle(tail->rows, (unsigned long)db->settings[DB_SETTING_PAGED_TAIL_ROWS]);
             if (status != DB_OK) { db_tail_fail(tail->rows, status); return status; }
         }
@@ -915,7 +930,20 @@ db_status_t db_paged_undo_check(db_t *db)
     return db_fail(db, db->writer->undo_error, 0, "private undo failed, reopen the database");
 }
 
+static db_status_t paged_undo(db_t *db, size_t count);
+
+/* An undo, a failed statement's included, may take the reserve a
+ * ROLLBACK does: a statement that ran out of memory still comes undone. */
 db_status_t db_paged_undo(db_t *db, size_t count)
+{
+    db_status_t status;
+    db->memory_reserve++;
+    status = paged_undo(db, count);
+    db->memory_reserve--;
+    return status;
+}
+
+static db_status_t paged_undo(db_t *db, size_t count)
 {
     db_paged_writer_t *w;
     paged_undo_t old;
