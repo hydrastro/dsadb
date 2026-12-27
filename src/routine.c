@@ -11,6 +11,7 @@
  * run are read whole first: what they return is fixed when they open. */
 #include "internal.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -1265,20 +1266,50 @@ static db_psm_var_t *param_var(db_routine_t *r, size_t i)
     return NULL;
 }
 
-size_t db_block_markers(const char *text, size_t *offsets, size_t room)
+static int name_char(char c)
 {
-    size_t i, n;
+    return isalnum((unsigned char)c) || c == '_' || (unsigned char)c >= 128;
+}
+
+size_t db_block_markers(const char *text, size_t *offsets, size_t *lengths, size_t room)
+{
+    size_t i, j, n;
     n = 0;
     for (i = 0; text[i]; i++) {
         char c;
         c = text[i];
         if (c == '\'' || c == '"') {
+            /* E'...' takes backslash escapes. */
+            int escapes;
+            escapes = c == '\'' && i && (text[i - 1] == 'e' || text[i - 1] == 'E') &&
+                      (i < 2 || !name_char(text[i - 2]));
             for (i++; text[i]; i++)
-                if (text[i] == c) {
+                if (escapes && text[i] == '\\' && text[i + 1]) i++;
+                else if (text[i] == c) {
                     if (text[i + 1] != c) break;
                     i++;
                 }
             if (!text[i]) break;
+        } else if (c == '$' && (!i || !name_char(text[i - 1])) && text[i + 1] && !isdigit((unsigned char)text[i + 1]) &&
+                   (text[i + 1] == '$' || name_char(text[i + 1]))) {
+            /* $tag$...$tag$ is a string; $name a marker. */
+            for (j = i + 1; text[j] != '$' && name_char(text[j]); j++) {}
+            if (text[j] == '$') {
+                size_t length;
+                const char *close;
+                length = j + 1 - i;
+                for (close = strchr(text + j + 1, '$'); close && strncmp(close, text + i, length);
+                     close = strchr(close + 1, '$')) {}
+                if (!close) break;
+                i = (size_t)(close - text) + length - 1;
+                continue;
+            }
+            if (offsets && n < room) {
+                offsets[n] = i;
+                lengths[n] = j - i;
+            }
+            n++;
+            i = j - 1;
         } else if (c == '-' && text[i + 1] == '-') {
             while (text[i + 1] && text[i + 1] != '\n') i++;
         } else if (c == '/' && text[i + 1] == '*') {
@@ -1286,24 +1317,57 @@ size_t db_block_markers(const char *text, size_t *offsets, size_t room)
             if (!text[i]) break;
             i++;
         } else if (c == '?') {
-            if (offsets && n < room) offsets[n] = i;
+            if (offsets && n < room) {
+                offsets[n] = i;
+                lengths[n] = 1;
+            }
             n++;
         }
     }
     return n;
 }
 
-/* A block's text with each ? its parameter's value, as a literal. */
+/* The block parameter of each marker: a ? its own, a $name the one of
+ * its name (made by the first). How many there are, or DB_NONE when
+ * names is set and they are not names' (the block's parameters). */
+size_t db_block_slots(const char *text, const size_t *at, const size_t *len, size_t n, size_t *slots,
+                      const ds_vec_t *names)
+{
+    size_t i, j, count;
+    count = 0;
+    for (i = 0; i < n; i++) {
+        for (j = 0; len[i] > 1 && j < i; j++)
+            if (len[j] == len[i] && !memcmp(text + at[j], text + at[i], len[i])) break;
+        if (len[i] > 1 && j < i) {
+            slots[i] = slots[j];
+            continue;
+        }
+        slots[i] = count++;
+        if (names) {
+            const db_parameter_t *p;
+            if (slots[i] >= ds_vec_size(names)) return DB_NONE;
+            p = (const db_parameter_t *)ds_vec_at((ds_vec_t *)names, slots[i]);
+            if ((len[i] > 1) != (p->name != NULL) ||
+                (p->name && (strlen(p->name) != len[i] - 1 || memcmp(p->name, text + at[i] + 1, len[i] - 1))))
+                return DB_NONE;
+        }
+    }
+    return names && count != ds_vec_size(names) ? DB_NONE : count;
+}
+
+/* A block's text with each ? and $name its parameter's value, as a
+ * literal. */
 static db_status_t bind_block(db_stmt_t *s, const char *text, char **out)
 {
     db_sql_text_t b;
     size_t *at, n, i, from;
     db_status_t status;
     *out = NULL;
-    n = ds_vec_size(&s->parameters);
-    at = (size_t *)db_alloc(s->db, n * sizeof(size_t));
+    n = db_block_markers(text, NULL, NULL, 0);
+    at = (size_t *)db_alloc(s->db, 3 * n * sizeof(size_t) + 1);
     if (!at) return db_alloc_error(s->db);
-    if (db_block_markers(text, at, n) != n) {
+    db_block_markers(text, at, at + n, n);
+    if (db_block_slots(text, at, at + n, n, at + 2 * n, &s->parameters) == DB_NONE) {
         db_free(s->db, at);
         return db_fail(s->db, DB_STATE, 0, "the block's parameters changed; prepare again");
     }
@@ -1313,13 +1377,13 @@ static db_status_t bind_block(db_stmt_t *s, const char *text, char **out)
     for (i = 0, from = 0; i < n && status == DB_OK; i++) {
         const db_parameter_t *p;
         db_column_t c;
-        p = (const db_parameter_t *)ds_vec_at(&s->parameters, i);
+        p = (const db_parameter_t *)ds_vec_at(&s->parameters, at[2 * n + i]);
         if (!p->bound) {
             status = db_fail_state(s->db, "07002", DB_STATE, 0, "a parameter of the block is not bound");
             break;
         }
         db_sql_add(&b, text + from, at[i] - from);
-        from = at[i] + 1;
+        from = at[i] + at[n + i];
         memset(&c, 0, sizeof(c));
         c.type = p->value.type;
         c.char_limit = -1;

@@ -2814,12 +2814,15 @@ BEGIN ATOMIC
 END;
 ```
 
-Its `?` markers are the statement's parameters, in order; as it runs
-each is written into the block as a literal of the value bound (a
-DOUBLE as `CAST(... AS DOUBLE PRECISION)`, a datetime or interval
-typed), so a block takes parameters as any statement does, arrays and
-multisets excepted (0A000). GQL's data-changing statements run as such
-blocks ([GQL](gql.md#changing-the-graph)).
+Its `?` markers are the statement's parameters, in order, and its
+`$name` markers too, one parameter for each name however often it is
+written (markers inside strings, dollar-quoted ones included, and
+comments are text); as it runs each is written into the block as a
+literal of the value bound (a DOUBLE as `CAST(... AS DOUBLE PRECISION)`,
+a datetime or interval typed), so a block takes parameters as any
+statement does, arrays and multisets excepted (0A000). GQL's
+data-changing statements run as such blocks
+([GQL](gql.md#changing-the-graph)).
 
 The shell and the server keep its semicolons, as they do a procedure's
 (CQL's `BEGIN BATCH ... APPLY BATCH` runs as one; see [CQL](cql.md)).

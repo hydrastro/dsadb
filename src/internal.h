@@ -3919,9 +3919,13 @@ db_status_t db_ledger_verify(db_stmt_t *s, const db_value_t *digest, db_value_t 
 db_status_t db_ledger_rows(db_t *db, db_table_t *view);
 db_status_t db_cells_encode(db_t *db, const db_table_t *table, const db_value_t *row, const size_t *columns,
                             size_t count, ds_vec_t *out);
-/* A block's ? markers outside quotes and comments: how many, and up to
- * room of their offsets (routine.c). */
-size_t db_block_markers(const char *text, size_t *offsets, size_t room);
+/* A block's parameter markers (? and $name) outside quotes and comments:
+ * how many, and up to room of their offsets and lengths (routine.c). */
+size_t db_block_markers(const char *text, size_t *offsets, size_t *lengths, size_t room);
+/* Each marker's parameter: a ? its own, a $name its name's. How many, or
+ * DB_NONE when they are not those of names (when given). */
+size_t db_block_slots(const char *text, const size_t *at, const size_t *len, size_t n, size_t *slots,
+                      const ds_vec_t *names);
 /* A DECIMAL result column's precision and scale, when fixed (arrow.c). */
 int db_result_decimal(db_stmt_t *s, size_t i, int *precision, int *scale);
 /* scale, min_scale and trim_scale of a number (numeric.c). */

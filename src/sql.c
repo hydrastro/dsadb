@@ -20132,13 +20132,24 @@ static void block_statement(parser_t *p)
     s->call_text = text;
     s->call_count = 0;
     {
-        /* Its ? markers are the statement's parameters, written into
-         * the block as literals of their values when it runs (db_call). */
-        size_t n;
-        db_parameter_t none;
-        memset(&none, 0, sizeof(none));
-        for (n = db_block_markers(text, NULL, 0); p->status == DB_OK && n; n--)
-            if (ds_vec_push(&s->parameters, &none) != DS_OK) p->status = db_alloc_error(s->db);
+        /* Its ? and $name markers are the statement's parameters (one for
+         * each name), written into the block as literals of their values
+         * when it runs (db_call). */
+        size_t n, i, *at;
+        db_parameter_t slot;
+        n = db_block_markers(text, NULL, NULL, 0);
+        at = (size_t *)db_alloc(s->db, 3 * n * sizeof(size_t) + 1);
+        if (!at) { p->status = db_alloc_error(s->db); return; }
+        db_block_markers(text, at, at + n, n);
+        db_block_slots(text, at, at + n, n, at + 2 * n, NULL);
+        for (i = 0; p->status == DB_OK && i < n; i++) {
+            if (at[2 * n + i] < ds_vec_size(&s->parameters)) continue;
+            memset(&slot, 0, sizeof(slot));
+            if (at[n + i] > 1 && !(slot.name = db_arena_copy(s, text + at[i] + 1, at[n + i] - 1)))
+                p->status = db_alloc_error(s->db);
+            else if (ds_vec_push(&s->parameters, &slot) != DS_OK) p->status = db_alloc_error(s->db);
+        }
+        db_free(s->db, at);
     }
 }
 

@@ -55,6 +55,18 @@ def main():
     check(db.execute("SELECT count(*) FROM s.t WHERE a = 30") == [(1,)], "inside a transaction")
     db.execute("ROLLBACK")
     check(db.execute("SELECT count(*) FROM s.t WHERE a = 30") == [(0,)], "rolled back with it")
+    # Parameters: each ? its own, each $name one however often written;
+    # markers in strings and comments are text.
+    db.execute("BEGIN ATOMIC INSERT INTO t VALUES (?, ?); INSERT INTO t VALUES (? + 1, 'q'); END", (40, "p", 40))
+    check(db.execute("SELECT a, b FROM s.t WHERE a >= 40 ORDER BY a") == [(40, "p"), (41, "q")], "? markers")
+    db.execute("BEGIN ATOMIC INSERT INTO t VALUES ($k, $v); INSERT INTO t VALUES ($k + 1, $v || '!'); END",
+               {"k": 50, "v": "n"})
+    check(db.execute("SELECT a, b FROM s.t WHERE a >= 50 ORDER BY a") == [(50, "n"), (51, "n!")], "$name markers")
+    db.execute("BEGIN ATOMIC INSERT INTO t VALUES (60, $$a ? and $x$$); INSERT INTO t VALUES (61, $q$? $y$q$); "
+               "INSERT INTO t VALUES (62, E'it\\'s ? $z'); /* ? $w */ INSERT INTO t VALUES (?, '?'); -- ? $u\nEND",
+               (63,))
+    check(db.execute("SELECT b FROM s.t WHERE a >= 60 ORDER BY a") == [("a ? and $x",), ("? $y",), ("it's ? $z",),
+                                                                        ("?",)], "markers in strings and comments")
     db.execute("BEGIN ATOMIC CREATE TABLE u (x INTEGER); COMMENT ON TABLE u IS 'made in a block'; END")
     check(db.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'u'") == [(1,)], "DDL")
     for bad, fragment in (("BEGIN ATOMIC INSERT INTO t VALUES (1; END", "expected"),
