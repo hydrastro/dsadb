@@ -1,27 +1,17 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img src="docs/images/logo-light.svg" alt="dsadb" width="296">
-  </picture>
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+  <img src="docs/images/logo-light.svg" alt="dsadb" width="296">
+</picture>
 
-<p align="center">
-  <b>An embedded multi-model database in strict C89, built on <a href="https://github.com/hydrastro/dsa">dsa</a>.</b><br>
-  SQL:2023, graphs, documents, wide columns, cubes and key-value maps over the same rows,<br>
-  in memory or durable on disk, larger than memory when it has to be,<br>
-  and fluent in PostgreSQL's wire protocol.
-</p>
+**An embedded multi-model database in strict C89, built on [dsa](https://github.com/hydrastro/dsa).**
+SQL:2023, graphs, documents, wide columns, cubes and key-value maps over the
+same rows, in memory or durable on disk, larger than memory when it has to
+be, and fluent in PostgreSQL's wire protocol.
 
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#what-is-in-it">Features</a> ·
-  <a href="#performance">Performance</a> ·
-  <a href="#documentation">Documentation</a>
-</p>
+[Quick start](#quick-start) · [Features](#what-is-in-it) · [Performance](#performance) ·
+[Documentation](#documentation)
 
-<p align="center">
-  <img src="docs/images/shell.gif" alt="dsadb's shell on a database: a table created, a million rows inserted, grouped with a window function, described with \d and looked up by key" width="820">
-</p>
+![dsadb's shell on a database: a table created, a million rows inserted, grouped with a window function, described with \d and looked up by key](docs/images/shell.gif)
 
 ## Why dsadb
 
@@ -116,9 +106,7 @@ Or embed it: link `libdsadb` from C ([examples/embedded.c](examples/embedded.c),
 `nix build .#dsadb-python`), which also hands rows to pyarrow, polars and
 pandas as Arrow streams:
 
-<p align="center">
-  <img src="docs/images/python.gif" alt="Python: a million rows of about 200 MB loaded into a database limited to 64 MB of memory, then counted and looked up" width="820">
-</p>
+![Python: a million rows of about 200 MB loaded into a database limited to 64 MB of memory, then counted and looked up](docs/images/python.gif)
 
 Build the standalone C library with `nix build .#dsadb-embedded`.
 
