@@ -1255,20 +1255,22 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         return DB_OK;
     }
     if (stmt->kind == ST_INSERT && !count) {
-        /* Without a column list, the columns a statement can see. */
+        /* Without a column list, the columns a statement can see: as
+         * PostgreSQL has it, the first of them when the values are fewer. */
         size_t visible;
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
         for (j = visible = 0; j < width; j++) visible += !db_hidden_column(&columns[j]);
-        if (visible != width && stmt->insert_width == visible) {
+        if (stmt->insert_width && (stmt->insert_width < visible || (visible != width &&
+                                                                    stmt->insert_width == visible))) {
             db_target_t t;
-            for (j = 0; j < width; j++) {
+            for (j = 0; j < width && count < stmt->insert_width; j++) {
                 if (db_hidden_column(&columns[j])) continue;
                 t.name = columns[j].name;
                 t.column = j;
                 t.offset = 0;
                 if (ds_vec_push(&stmt->targets, &t) != DS_OK) return db_alloc_error(stmt->db);
+                count++;
             }
-            count = visible;
         } else if (visible != width)
             return db_fail(stmt->db, DB_TYPE, 0, "VALUES width does not match target columns");
     }
@@ -6342,10 +6344,11 @@ static db_status_t compile_merge(db_stmt_t *s)
         }
         if (c->action == MERGE_DELETE) db_require(s, s->table_name, NULL, PRIV_DELETE);
         if (c->action != MERGE_UPDATE && c->action != MERGE_INSERT) continue;
-        /* Without names, the values go to the columns statements see. */
+        /* Without names, the values go to the columns statements see, the
+         * first of them when they are fewer (PostgreSQL's rule). */
         for (k = visible = 0; k < width; k++)
             visible += !db_hidden_column((db_column_t *)ds_vec_at(&s->table->columns, k));
-        if (c->action == MERGE_INSERT && (c->named ? c->named : visible) != c->count)
+        if (c->action == MERGE_INSERT && (c->named ? c->named != c->count : c->count > visible))
             return db_fail(s->db, DB_TYPE, c->offset, "VALUES width does not match target columns");
         memset(seen, 0, sizeof(seen));
         for (j = 0; j < c->count; j++) {

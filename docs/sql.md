@@ -2298,6 +2298,11 @@ default, the next identity value, or the generated value; generated and
 GENERATED ALWAYS identity columns take only DEFAULT, as in INSERT and
 UPDATE.
 
+An INSERT or MERGE `INSERT` without a column list may give fewer values
+than the table has columns, as in PostgreSQL: they go to the first
+columns, and the rest take their defaults (`INSERT INTO line VALUES (2)`).
+More values than columns are refused.
+
 ## Extended CASE, row values, hypothetical set functions and more syntax
 
 ```sql
