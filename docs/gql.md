@@ -21,6 +21,9 @@ RETURN DISTINCT c.name;
 
 MATCH ANY SHORTEST (a {name: ?})-[:knows]->{1,}(b) RETURN b;
 
+MATCH ALL SHORTEST TRAIL p = (a {name: ?})-[:knows]->{1,4}(b)
+RETURN b.name, path_length(p), p;
+
 MATCH (a)-[:knows]->(b), (b)-[:lives]->(c)
 RETURN c.name, count(*) AS n GROUP BY c.name ORDER BY n DESC LIMIT 5;
 
@@ -43,7 +46,9 @@ MATCH (a:person)-[:knows]->(b)-[:lives]->(c {name: 'rome'}) RETURN a.name;
 | Vertices | `(v)`, `(v:label)`, `(v IS label)`, `(:label)`, `()`; a property map `{name: value, ...}` of literals or `?`; `WHERE` on the vertex |
 | Labels | a name, or an expression: `a\|b`, `a&b`, `!a`, `%` (any label) and parentheses, `!` binding tightest |
 | Edges | `-[e:label]->`, `<-[e:label]-`, `-[e:label]-` (either direction), and `->`, `<-`, `-` without a variable |
-| Quantifiers | `{m,n}` on an edge (every walk, as SQL/PGQ); `{m,}` and `{m,n}` under `MATCH ANY` or `ANY SHORTEST` |
+| Quantifiers | `{m,n}` on an edge (n at most 8); `{m,}` under `MATCH ANY` or `ANY SHORTEST` of walks |
+| Path modes | `WALK` (the default), `TRAIL` (no edge twice), `ACYCLIC` (no vertex twice), `SIMPLE` (no vertex twice but the last as the first), then `PATH` or `PATHS` if wanted |
+| Path searches | `ALL` (the default), `ANY`, `ANY k`, `ANY SHORTEST`, `ALL SHORTEST`, `SHORTEST k`, `SHORTEST k GROUP` or `GROUPS` (`MATCH SHORTEST 2 TRAIL GROUPS p = ...`): what each pair of end vertices keeps |
 | Paths | one or more, separated by commas, joined on the variables they share |
 | Filters | `WHERE` after the patterns, any SQL condition over `v.property` |
 | Statements | more `MATCH`es (joined on shared variables, each with its `WHERE`), `OPTIONAL MATCH path [WHERE ...]` (one path each; its rows kept with nulls when it finds none), `FILTER [WHERE] condition`, `LET name = value, ...` (read later as `name`), in any order before `RETURN` |
@@ -88,6 +93,17 @@ it. An element read without matching it again (`RETURN a NEXT RETURN
 a.name`) is read by its key, an edge between vertices of its ends'
 labels; a null one, as an `OPTIONAL MATCH` returns, stays a row with
 null properties. Each part may end in `NEXT` again.
+
+A path mode or search goes before the path, and its variable after it
+(`MATCH ANY SHORTEST p = (a)-[:knows]->{1,3}(b)`): the pattern's
+`GRAPH_TABLE` takes them as they are, and the [SQL/PGQ
+side](named-graph-query.md#path-modes-and-searches) says how they run. A
+search keeps paths for each pair of end vertices, so over label
+alternatives (below) it needs arms that cannot end at the same pair of
+vertices: `MATCH ALL SHORTEST (a)-[e]->(b)`, whose edges join people to
+people or to cities, runs one search in each arm; a path whose arms
+could both join two people is refused (0A000) until its labels are
+written.
 
 A path whose elements may take more than one label is a `UNION ALL` of a
 `GRAPH_TABLE` per assignment of labels that fits (32 at most): each arm

@@ -285,7 +285,7 @@ def errors():
         for sql, state in (
                 ("SELECT * FROM GRAPH_TABLE (net MATCH (x IS place)-[r IS road]->{1,2}(y IS place) "
                  "COLUMNS (SUM(x.kind) AS n)) g", '0A000'),
-                ("SELECT * FROM GRAPH_TABLE (net MATCH ANY (x IS place)-[r IS road]->{1,2}(y IS place) "
+                ("SELECT * FROM GRAPH_TABLE (net MATCH ANY (x IS place)-[r IS road]->{1,}(y IS place) "
                  "COLUMNS (x.id AS s, COUNT(r.id) AS n)) g", '0A000'),
                 ("SELECT * FROM GRAPH_TABLE (net MATCH (x IS place)-[r IS road]->{1,2}(y IS place) "
                  "COLUMNS (r.id AS n)) g", '0A000'),
@@ -295,7 +295,7 @@ def errors():
                  "COLUMNS (SUM(r.missing) AS n)) g", None),
                 ("SELECT * FROM GRAPH_TABLE (net MATCH p = (x IS place)-[r IS road]->{1,2}(y IS place) "
                  "COLUMNS (NODES(q) AS n)) g", '42703'),
-                ("SELECT * FROM GRAPH_TABLE (net MATCH p = ANY (x IS place)-[r IS road]->{1,2}(y IS place) "
+                ("SELECT * FROM GRAPH_TABLE (net MATCH p = ANY (x IS place)-[r IS road]->{1,}(y IS place) "
                  "COLUMNS (p AS n)) g", '0A000')):
             try:
                 db.execute(sql)
@@ -305,6 +305,20 @@ def errors():
                 CHECKS[0] += 1
             else:
                 raise AssertionError(("no error", sql))
+        # Bounded, MATCH ANY keeps one path of each pair of ends, its group
+        # read as any path's.
+        db.execute("INSERT INTO city VALUES (7, 0), (8, 0), (9, 0)")
+        db.execute("INSERT INTO road VALUES (70, 7, 8, 1, 'a', 1.0), (71, 8, 9, 1, 'b', 1.0), (72, 7, 9, 5, 'c', 1.0)")
+        got = db.execute("SELECT * FROM GRAPH_TABLE (net MATCH ANY SHORTEST p = (x IS place WHERE x.id = 7)"
+                         "-[r IS road]->{1,2}(y IS place) COLUMNS (y.id AS t, COUNT(r.id) AS n, SUM(r.km) AS km, "
+                         "p AS path)) g ORDER BY 1")
+        check([tuple(r[:3]) for r in got], [(8, 1, 1), (9, 1, 5)], 'any shortest: one path of each pair')
+        got = db.execute("SELECT * FROM GRAPH_TABLE (net MATCH ALL (x IS place WHERE x.id = 7)"
+                         "-[r IS road]->{1,2}(y IS place WHERE y.id = 9) "
+                         "COLUMNS (COUNT(r.id) AS n, SUM(r.km) AS km)) g")
+        check(sorted(tuple(r) for r in got), [(1, 5), (2, 2)], 'all: every path of the pair')
+        db.execute("DELETE FROM road WHERE id >= 70")
+        db.execute("DELETE FROM city WHERE id >= 7")
         # A group of one: an edge pattern without a quantifier.
         db.execute("INSERT INTO city VALUES (1, 0), (2, 0)")
         db.execute("INSERT INTO road VALUES (10, 1, 2, 4, 't', 1.25)")

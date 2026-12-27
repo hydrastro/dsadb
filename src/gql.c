@@ -496,11 +496,13 @@ static elem_t *path_var(gql_t *g, const char *var, size_t path)
 static int column_here(gql_t *g, size_t c)
 {
     elem_t *e;
-    char column[64];
+    char column[64], key[64];
     if (g->columns[c].key) return 1;
     e = path_var(g, g->columns[c].var, g->columns[c].path);
     if (!e) return 0;
-    if (db_graph_property_column(g->db, g->graph_name, e->edge, e->label, g->columns[c].name, "", column) == DB_OK)
+    /* The element's key reads as a property too, as GRAPH_TABLE has it. */
+    if (key_column(g, e, key) != DB_OK) key[0] = '\0';
+    if (db_graph_property_column(g->db, g->graph_name, e->edge, e->label, g->columns[c].name, key, column) == DB_OK)
         return 1;
     db_clear_error(g->db);
     return 0;
@@ -771,11 +773,22 @@ static db_status_t path(gql_t *g, size_t *t)
         if (!name_of(g, *t, p->var, NULL)) return fail(g, *t, "name too long");
         *t += 2;
     }
+    /* The prefix, as SQL/PGQ reads it: a search (ALL, ANY [k], ANY or ALL
+     * SHORTEST, SHORTEST k [GROUP]), a mode (WALK, TRAIL, SIMPLE,
+     * ACYCLIC) and PATH or PATHS, up to the path's first vertex. */
     p->prefix_at = p->prefix_end = *t;
-    if (is_kw(g, *t, "any") || is_kw(g, *t, "all")) {
+    while (is_kw(g, *t, "any") || is_kw(g, *t, "all") || is_kw(g, *t, "shortest") || is_kw(g, *t, "walk") ||
+           is_kw(g, *t, "trail") || is_kw(g, *t, "simple") || is_kw(g, *t, "acyclic") || is_kw(g, *t, "path") ||
+           is_kw(g, *t, "paths") || is_kw(g, *t, "group") || is_kw(g, *t, "groups") ||
+           (*t > p->prefix_at && g->toks[*t].kind == T_NUMBER)) {
         (*t)++;
-        if (is_kw(g, *t, "shortest")) (*t)++;
         p->prefix_end = *t;
+    }
+    /* The path's variable may follow its prefix too (MATCH TRAIL p = ...). */
+    if (!p->var[0] && p->prefix_end > p->prefix_at && (g->toks[*t].kind == T_IDENT || g->toks[*t].kind == T_QIDENT) &&
+        is_punct(g, *t + 1, "=")) {
+        if (!name_of(g, *t, p->var, NULL)) return fail(g, *t, "name too long");
+        *t += 2;
     }
     for (;;) {
         if (!is_punct(g, *t, "(")) return fail(g, *t, "expected ( to start a vertex");
@@ -1106,6 +1119,27 @@ static int one_arm(const gql_t *g, size_t p)
     return g->narms[p] == 1;
 }
 
+/* Whether path p's prefix searches (ANY, SHORTEST: anything but ALL)
+ * while two of its arms can join the same pair of vertices: the search
+ * keeps paths for each pair of end vertices, and each arm would keep its
+ * own. */
+static int searched_across_arms(const gql_t *g, size_t p)
+{
+    const path_t *path;
+    size_t t, a, b, last;
+    int searched;
+    path = &g->paths[p];
+    for (t = path->prefix_at, searched = 0; t < path->prefix_end; t++)
+        if (is_kw(g, t, "any") || is_kw(g, t, "shortest")) searched = 1;
+    if (!searched || path->count == 0) return 0;
+    last = path->count - 1;
+    for (a = 0; a < g->narms[p]; a++)
+        for (b = a + 1; b < g->narms[p]; b++)
+            if (g->arm_def[p][a][0] == g->arm_def[p][b][0] && g->arm_def[p][a][last] == g->arm_def[p][b][last])
+                return 1;
+    return 0;
+}
+
 /* ---- the SQL --------------------------------------------------------- */
 
 static int single_value(const gql_t *g, size_t t)
@@ -1213,6 +1247,18 @@ static void graph_table(gql_t *g, out_t *o, size_t p, const char *alias)
         sprintf(text, ") AS gql_p%c%lu", path_suffixes[i], (unsigned long)p);
         put(o, text);
     }
+    if (!n) {
+        /* An arm that reads none of the columns still has rows: its first
+         * vertex's key. */
+        char key[64];
+        e = &g->elems[path->first];
+        if (key_column(g, e, key) == DB_OK) {
+            put_quoted(o, e->var);
+            put(o, ".");
+            put_quoted(o, key);
+            put(o, " AS gql_k");
+        } else db_clear_error(g->db);
+    }
     put(o, ")) AS ");
     put(o, alias);
 }
@@ -1240,6 +1286,10 @@ static db_status_t put_path(gql_t *g, out_t *o, size_t p)
         graph_table(g, o, p, text);
         return DB_OK;
     }
+    if (searched_across_arms(g, p))
+        return db_fail_state(g->db, "0A000", DB_SYNTAX, g->toks[g->paths[p].prefix_at].at,
+                             "a path search (ANY, SHORTEST) over label alternatives that can join the same two "
+                             "vertices needs the labels written");
     put(o, "(");
     for (a = 0; a < g->narms[p] || (!a && !g->narms[p]); a++) {
         if (g->narms[p]) use_arm(g, p, a);
@@ -1513,9 +1563,10 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
             for (k = 0; k < g->ninput_param; k++) note_param(o, g->input_params[k]);
         }
         at = from.text;
-        for (i = 0; i < g->npath; i++) {
+        for (i = 0; i < g->npath && status == DB_OK; i++) {
             if (i || g->input) put(o, g->paths[i].optional ? " LEFT JOIN " : " JOIN ");
-            put_path(g, o, i);
+            status = put_path(g, o, i);
+            if (status != DB_OK) break;
             if (i || g->input) {
                 size_t a, c;
                 put(o, " ON ");
@@ -1539,7 +1590,7 @@ static db_status_t put_source(gql_t *g, out_t *o, const range_t *extra, size_t n
                 if (on[i].size) put_out(o, &on[i], 0, on[i].size);
             }
         }
-        if (cond.size) {
+        if (cond.size && status == DB_OK) {
             put(o, " WHERE ");
             put_out(o, &cond, 0, cond.size);
         }

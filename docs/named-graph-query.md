@@ -161,8 +161,9 @@ A path variable, `MATCH p = (x IS place)-[r IS road]->{1,3}(y IS place)`
 order, the vertices between a quantified edge's steps included,
 `NODES(p)` and `EDGES(p)` those of its vertices or its edges, and
 `PATH_LENGTH(p)` its number of edges, as GQL's functions of a path
-variable are. Under `MATCH ANY`, whose rows are pairs of ends, a path
-variable is refused (0A000).
+variable are. Under `MATCH ANY` of unbounded length, whose rows are
+pairs of ends, a path variable is refused (0A000); bounded, each pair's
+row is one of its paths (see [Path modes and searches](#path-modes-and-searches)).
 
 ```sql
 SELECT g.path FROM GRAPH_TABLE(net MATCH p = (x IS place WHERE x.id = 1)-[r IS road]->{2}(y IS place)
@@ -171,8 +172,8 @@ SELECT g.path FROM GRAPH_TABLE(net MATCH p = (x IS place WHERE x.id = 1)-[r IS r
 
 Each length's chain reads its edges' values through one lateral
 subquery per edge pattern, so the aggregates are the engine's own, with
-their types; `MATCH ANY` returns pairs of ends, not paths, and takes
-none. `make test-graph-table` compares the bags of (start, end, edges,
+their types; `MATCH ANY` of unbounded length returns pairs of ends, not
+paths, and takes none. `make test-graph-table` compares the bags of (start, end, edges,
 aggregates) for every direction against a brute-force walk enumerator,
 while the edges change between executions of the same prepared
 statements, inside rolled-back transactions and under a row policy
@@ -229,11 +230,58 @@ FROM GRAPH_TABLE(net MATCH (x IS place WHERE x.name = 'A')-[r IS road]-{1,2}(y I
                  COLUMNS (y.name AS to_name)) g;
 ```
 
+### Path modes and searches
+
+Before the pattern, as SQL/PGQ and GQL write them, a **path mode**
+says which walks count, and a **search** which of them each pair of end
+vertices keeps:
+
+| Mode | A path counts when |
+|---|---|
+| `WALK` (the default) | always |
+| `TRAIL` | no edge repeats |
+| `ACYCLIC` | no vertex repeats |
+| `SIMPLE` | no vertex repeats, except that the last may be the first |
+
+| Search | Each pair of end vertices keeps |
+|---|---|
+| `ALL` (the default) | every path |
+| `ANY` | one path, any of them |
+| `ANY k` | k paths (or all, if fewer) |
+| `ANY SHORTEST`, `SHORTEST 1` | one path of the least length |
+| `SHORTEST k` | k paths, shortest first |
+| `ALL SHORTEST`, `SHORTEST 1 GROUP` | every path of the least length |
+| `SHORTEST k GROUP` (or `GROUPS`) | every path whose length is one of the k least |
+
+They combine as `search mode PATH` (or `PATHS`), with the `GROUP` of a
+`SHORTEST k` after the mode: `MATCH ALL SHORTEST TRAIL PATHS ...`,
+`MATCH SHORTEST 2 ACYCLIC GROUPS ...`. k is 1 to 1,000,000.
+
+```sql
+-- The shortest routes from A to each place, all of them when they tie,
+-- never driving a road twice.
+SELECT * FROM GRAPH_TABLE(net
+  MATCH ALL SHORTEST TRAIL p = (x IS place WHERE x.name = 'A')-[r IS road]->{1,4}(y IS place)
+  COLUMNS (y.name AS place, PATH_LENGTH(p) AS roads, p AS path)) g;
+```
+
+A mode is one condition for each pair of edges (or vertices) of one
+table on the walk, on each length's chain; a search ranks each pair's
+paths with a window (`ROW_NUMBER`, `RANK` or `DENSE_RANK` over the pair,
+by length) and keeps the first ones. So every element stays readable,
+and both take quantifiers up to the bound of eight edges a chain has. An
+unbounded quantifier is a search of reachability, below, and takes `ANY`
+or `ANY SHORTEST` of walks; with a mode, or another search, it is
+refused (0A000): bound it.
+
 ### Reachability: MATCH ANY
 
 `MATCH ANY` (or `MATCH ANY SHORTEST`, the same here, since only the end
 vertices are projected) returns each pair of end vertices joined by at
-least one path of the allowed lengths, once. Nothing enumerates paths:
+least one path of the allowed lengths, once. When the COLUMNS read
+more than the ends (a vertex between, an edge or the path) and the
+pattern is bounded, it is the search of the section above instead,
+which keeps one of each pair's paths. Nothing enumerates paths:
 a breadth-first search visits each (vertex, length) state once, so cycles
 and dense graphs cost at most vertices × lengths states. The bound may be
 as long as 65,535 edges, or open, `{m,}`.

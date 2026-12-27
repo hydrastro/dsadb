@@ -464,9 +464,15 @@ def multi_segment():
         db.execute("SET SESSION AUTHORIZATION buyer")
         check(db.execute(anyq), [('Acme', 'bike'), ('Acme', 'car')], 'any skips a hidden depot')
         db.execute("SET SESSION AUTHORIZATION DEFAULT")
+        # Reading the path's other elements keeps one path for each pair of
+        # ends: any of the walks between them.
         for cols in ("d.city AS a", "s.id AS a", "k.qty AS a"):
-            failure(db, "SELECT * FROM GRAPH_TABLE(supply MATCH ANY (f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->"
-                        "(i IS item) COLUMNS (%s)) g" % cols, '0A000')
+            walks = "(f IS firm)-[s IS ships]->(d IS depot)-[k IS stocks]->(i IS item)"
+            columns = "COLUMNS (f.name AS firm, i.title AS item, %s)) g" % cols
+            every = db.execute("SELECT * FROM GRAPH_TABLE(supply MATCH %s %s" % (walks, columns))
+            one = db.execute("SELECT * FROM GRAPH_TABLE(supply MATCH ANY %s %s" % (walks, columns))
+            check(sorted(r[:2] for r in one), sorted(set(r[:2] for r in every)), ('a path for each pair', cols))
+            check(all(r in every for r in one), True, ('a walk of the pair', cols))
 
 
 def reach_segments(vertices, shape, edge_sets, filters):
@@ -645,7 +651,7 @@ def errors():
                         "COLUMNS (x.id AS s)) g" % tuple(bad.split(' ')[0:1] + bad.split(' ')[1:]), '22023')
         failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->{1,}(y IS place) "
                     "COLUMNS (x.id AS s)) g", '42601')
-        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place)-[r IS road]->(y IS place) "
+        failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH ANY (x IS place)-[r IS road]->{1,}(y IS place) "
                     "COLUMNS (r.id AS e)) g", '0A000')
         for bad in ('{0,2}', '{3,2}', '{1,9}', '{0}'):
             failure(db, "SELECT * FROM GRAPH_TABLE(net MATCH (x IS place)-[r IS road]->%s(y IS place) "

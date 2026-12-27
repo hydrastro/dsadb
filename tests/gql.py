@@ -2,7 +2,9 @@
 labels and two edge labels: labels written as : or IS, inferred, as
 expressions (| & ! %) and missing, over a union of the labels that fit,
 property maps, vertex WHERE, edges in each direction, quantified and ANY
-paths, several path patterns joined on shared variables, several MATCH
+paths, path modes (TRAIL, ACYCLIC, SIMPLE) and searches (ANY k, ANY and
+ALL SHORTEST, SHORTEST k, GROUPS) against the model's walks, several
+path patterns joined on shared variables, several MATCH
 statements, OPTIONAL MATCH with and without WHERE, FILTER, LET, RETURN
 with DISTINCT, *, aliases, aggregates and GROUP BY, ORDER BY,
 SKIP/OFFSET and LIMIT, bare element variables, ? parameters, composite
@@ -150,6 +152,7 @@ def oracle(db, rng, people, cities, knows, lives):
     labels(db, people, cities, knows, lives)
     chained(db, people, cities, knows, lives)
     path_values(db, people, cities, knows, lives)
+    path_searches(db, rng, people, knows)
 
 
 def path_values(db, people, cities, knows, lives):
@@ -205,6 +208,95 @@ def path_values(db, people, cities, knows, lives):
     check(sorted_rows(q), sorted_rows([(j(k, k2),) for k, (a, b, s) in knows.items() if a == start
                                        for k2, (x, y, t) in knows.items() if x == b]),
           'a quantified path from one vertex')
+
+
+def path_searches(db, rng, people, knows):
+    """Path modes (WALK, TRAIL, SIMPLE, ACYCLIC) and searches (ALL, ANY k,
+    ANY SHORTEST, ALL SHORTEST, SHORTEST k, SHORTEST k GROUPS) over a
+    quantified edge in each direction, against the model's walks: each
+    pair of end vertices keeps the paths its search keeps."""
+    j = lambda *keys: '[' + ','.join(str(k) for k in keys) + ']'
+    for arrow in ('->', '<-', '-'):
+        steps = collections.defaultdict(list)
+        for k, (a, b, s) in knows.items():
+            if arrow in ('->', '-'):
+                steps[a].append((k, b))
+            if arrow == '<-' or (arrow == '-' and a != b):
+                steps[b].append((k, a))
+        lo, hi = rng.choice(((1, 2), (1, 3), (2, 3)))
+        walks, frontier = [], [((v,), ()) for v in people]
+        for length in range(1, hi + 1):
+            frontier = [(nodes + (w,), edges + (k,)) for nodes, edges in frontier for k, w in steps[nodes[-1]]]
+            if length >= lo:
+                walks.extend(frontier)
+        modes = {'WALK': lambda n, e: True,
+                 'TRAIL': lambda n, e: len(set(e)) == len(e),
+                 'ACYCLIC': lambda n, e: len(set(n)) == len(n),
+                 'SIMPLE': lambda n, e: len(set(n[:-1])) == len(n) - 1 and len(set(n[1:])) == len(n) - 1}
+        edge = {'->': '-[:knows]->', '<-': '<-[:knows]-', '-': '-[:knows]-'}[arrow]
+        for mode, keeps in modes.items():
+            paths = [(n, e) for n, e in walks if keeps(n, e)]
+            text = lambda n, e: j(*[x for pair in zip(n, e + (None,)) for x in pair if x is not None])
+            pairs = collections.defaultdict(list)
+            for n, e in paths:
+                pairs[(n[0], n[-1])].append((len(e), text(n, e)))
+            query = "MATCH %s p = (a:person)%s{%d,%d}(b) RETURN a.id, b.id, path_length(p), p" % (mode, edge, lo, hi)
+            grouped = ("MATCH SHORTEST %d " + mode +
+                       " GROUPS p = (a:person)%s{%d,%d}(b) RETURN a.id, b.id, path_length(p), p")
+            got = db.execute(query)
+            check(sorted(got), sorted((n[0], n[-1], len(e), text(n, e)) for n, e in paths), ('a mode', arrow, mode))
+            got = db.execute(query.replace("MATCH ", "MATCH ALL SHORTEST "))
+            want = []
+            for (a, b), found in pairs.items():
+                least = min(f[0] for f in found)
+                want += [(a, b, f[0], f[1]) for f in found if f[0] == least]
+            check(sorted(got), sorted(want), ('all shortest', arrow, mode))
+            for k in (1, 2):
+                got = db.execute(grouped % (k, edge, lo, hi))
+                want = []
+                for (a, b), found in pairs.items():
+                    lengths = sorted(set(f[0] for f in found))[:k]
+                    want += [(a, b, f[0], f[1]) for f in found if f[0] in lengths]
+                check(sorted(got), sorted(want), ('shortest groups', arrow, mode, k))
+            for prefix, k in (("ANY SHORTEST", 1), ("SHORTEST 1", 1), ("SHORTEST 2", 2), ("ANY 2", 2), ("ANY", 1)):
+                got = db.execute(query.replace("MATCH ", "MATCH %s " % prefix))
+                kept = collections.defaultdict(list)
+                for a, b, length, p in got:
+                    kept[(a, b)].append((length, p))
+                check(sorted(kept), sorted(pairs), ('a row for each pair', prefix, arrow, mode))
+                for pair, rows in kept.items():
+                    found = pairs[pair]
+                    check(len(rows), min(k, len(found)), ('paths kept', prefix, arrow, mode))
+                    check(len(set(rows)), len(rows), ('each path once', prefix, arrow, mode))
+                    check(all(r in found for r in rows), True, ('paths of the pair', prefix, arrow, mode))
+                    if "SHORTEST" in prefix:
+                        check(sorted(r[0] for r in rows), sorted(f[0] for f in found)[:k],
+                              ('the shortest kept', prefix, arrow, mode))
+    # ANY over one edge, the edge read: one of each pair's edges.
+    got = db.execute("MATCH ANY (a:person)-[e:knows]->(b) RETURN a.id, b.id, e.id")
+    ends = collections.defaultdict(set)
+    for k, (a, b, s) in knows.items():
+        ends[(a, b)].add(k)
+    check(sorted(r[:2] for r in got), sorted(ends), 'any edge: a row for each pair')
+    check(all(r[2] in ends[(r[0], r[1])] for r in got), True, 'any edge: an edge of the pair')
+    # SQL/PGQ's form, and the prefix before the path's variable.
+    q = db.execute("SELECT a, b, n FROM GRAPH_TABLE (world MATCH ALL SHORTEST TRAIL PATHS "
+                   "(x IS person)-[e IS knows]->{1,2}(y IS person) COLUMNS (x.id AS a, y.id AS b, x.name AS n)) g")
+    q2 = db.execute("MATCH ALL SHORTEST TRAIL PATHS (x:person)-[:knows]->{1,2}(y) RETURN x.id, y.id, x.name")
+    check(sorted(q), sorted(q2), 'SQL/PGQ and GQL alike')
+    # Over label alternatives whose arms end at different pairs of vertices,
+    # each arm's search is the search.
+    q = db.execute("MATCH ALL SHORTEST (a)-[e]->(b) RETURN a.id, e.id, b.id")
+    q2 = db.execute("MATCH ALL SHORTEST (a)-[e:knows]->(b) RETURN a.id, e.id, b.id")
+    q3 = db.execute("MATCH ALL SHORTEST (a)-[e:lives]->(b) RETURN a.id, e.id, b.id")
+    check(sorted(q), sorted(q2 + q3), 'a search over label alternatives')
+    for sql, part in (("MATCH TRAIL (a:person)-[:knows]->{1,}(b) RETURN b", "upper bound"),
+                      ("MATCH SHORTEST (a:person)-[:knows]->{1,2}(b) RETURN b", "number of paths, or GROUP"),
+                      ("MATCH ANY 2 SHORTEST (a:person)-[:knows]->{1,2}(b) RETURN b", "takes no number"),
+                      ("MATCH SHORTEST 0 (a:person)-[:knows]->{1,2}(b) RETURN b", "1 to 1000000"),
+                      ("MATCH ANY SHORTEST (a:person)-[e]-(m)-[f]-(b:person) RETURN b", "needs the labels written"),
+                      ("MATCH ANY p = (a:person)-[:knows]->{1,}(b) RETURN p", "bound it")):
+        failure(db, sql, part, ('refused', sql))
 
 
 def chained(db, people, cities, knows, lives):
@@ -424,7 +516,8 @@ def basics():
         failure(db, "MATCH (a:person) RETURN a UNION MATCH (a:person) DELETE a", "not changes", 'change in a union')
         check(db.execute("MATCH (a:person) MATCH (b:city) RETURN count(*)"), [(len(people) * len(cities),)],
               'two MATCH without a shared variable')
-        failure(db, "MATCH p = ANY (a:person)-[:knows]->{1,2}(b) RETURN p", "not paths", 'a path value of MATCH ANY')
+        failure(db, "MATCH p = ANY (a:person)-[:knows]->{1,}(b) RETURN p", "bound it",
+                'a path value of MATCH ANY of unbounded length')
         failure(db, "MATCH a = (a:person) RETURN a", "names an element", 'path variable named as an element')
         failure(db, "MATCH (a:person)-[e:knows]->*(b) RETURN a", "{m,n}", 'star quantifier')
         failure(db, "MATCH (a:person {name: ?}) RETURN ?, a.name", "change order", 'parameter in RETURN', ('p1', 1))
