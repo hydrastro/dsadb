@@ -42,6 +42,7 @@ typedef struct {
     int timed_out;
     int graph_busy;
     int armed;                     /* executemany: one deadline for the call */
+    PyObject *pool;                /* Its open Pool (borrowed): the database is the pool's. */
 } Connection;
 
 static PyObject *raise_status_at(db_t *db, db_status_t status, Py_ssize_t index)
@@ -482,6 +483,7 @@ static db_stmt_t *statement(Connection *c, PyObject *sql)
 static int check_open(Connection *c)
 {
     if (c->graph_busy) { raise_module("55000", "graph query in progress"); return -1; }
+    if (c->pool) { raise_module("55000", "the database is its pool's while the pool is open"); return -1; }
     if (c->db) return 0;
     raise_module("08003", "the connection is closed");
     return -1;
@@ -2172,6 +2174,7 @@ static PyObject *Connection_close(Connection *c, PyObject *unused)
     db_status_t status;
     (void)unused;
     if (c->graph_busy) return raise_module("55000", "graph query in progress");
+    if (c->pool) return raise_module("55000", "close the connection's pool first");
     if (!c->db) Py_RETURN_NONE;
     while (c->views) unlink_view(c->views);
     while (c->vector_indexes) unlink_vector_index(c->vector_indexes);
@@ -2604,6 +2607,303 @@ static void Connection_dealloc(Connection *c)
 
 #include "graph_methods.inc"
 
+/* ---- many threads, one database: Connection.pool (db_pool_open) ---------
+ * A Pool keeps copies of the connection's live database; each thread runs
+ * its statements in a PoolSession of its own, the GIL let go while they
+ * run, so that the copies answer several threads' reads and writes at
+ * once. While the pool is open the connection runs nothing itself. */
+typedef struct {
+    PyObject_HEAD
+    Connection *connection;
+    db_pool_t *pool;
+    PyObject *sessions;            /* Its PoolSessions, closed with it. */
+} Pool;
+
+typedef struct {
+    PyObject_HEAD
+    Pool *pool;
+    db_pool_session_t *session;
+    int busy;                      /* A statement of it runs (on some thread). */
+} PoolSession;
+
+static PyTypeObject PoolType;
+static PyTypeObject PoolSessionType;
+
+typedef struct {
+    PyObject *params;
+    PyObject *rows;
+    int failed;                    /* A callback raised: the exception is set. */
+} pool_call_t;
+
+/* Its parameters, from a sequence or a dict, the GIL taken. */
+static int pool_bind(void *user, db_stmt_t *stmt)
+{
+    pool_call_t *call;
+    PyGILState_STATE gil;
+    size_t n, i;
+    int rc;
+    call = (pool_call_t *)user;
+    if (call->failed) return 1;
+    if (!call->params || call->params == Py_None) return 0;
+    gil = PyGILState_Ensure();
+    rc = 0;
+    n = db_parameter_count(stmt);
+    if (PyDict_Check(call->params)) {
+        for (i = 0; i < n && !rc; i++) {
+            const char *name;
+            PyObject *value;
+            name = db_parameter_name(stmt, i + 1);
+            value = name ? PyDict_GetItemString(call->params, name) : NULL;
+            if (!value) {
+                raise_module("07001", name ? "a $name parameter without a value" :
+                                             "a ? parameter takes its value from a sequence, not a dict");
+                rc = 1;
+            } else if (bind_one(stmt, i + 1, value, NULL) < 0) rc = 1;
+        }
+    } else {
+        PyObject *seq;
+        seq = PySequence_Fast(call->params, "parameters must be a sequence");
+        if (!seq) rc = 1;
+        else if ((size_t)PySequence_Fast_GET_SIZE(seq) != n) {
+            char message[96];
+            sprintf(message, "expected %lu parameters, got %ld", (unsigned long)n, (long)PySequence_Fast_GET_SIZE(seq));
+            raise_module("07001", message);
+            rc = 1;
+        }
+        for (i = 0; seq && !rc && i < n; i++)
+            if (bind_one(stmt, i + 1, PySequence_Fast_GET_ITEM(seq, i), NULL) < 0) rc = 1;
+        Py_XDECREF(seq);
+    }
+    if (rc) call->failed = 1;
+    PyGILState_Release(gil);
+    return rc;
+}
+
+/* A batch of its rows as tuples, the GIL taken. */
+static int pool_rows(void *user, db_stmt_t *stmt, const db_batch_t *batch)
+{
+    pool_call_t *call;
+    PyGILState_STATE gil;
+    size_t r, k;
+    int rc;
+    (void)stmt;
+    call = (pool_call_t *)user;
+    gil = PyGILState_Ensure();
+    rc = 0;
+    for (r = 0; r < batch->row_count && !rc; r++) {
+        PyObject *row;
+        row = PyTuple_New((Py_ssize_t)batch->column_count);
+        if (!row) rc = 1;
+        for (k = 0; row && k < batch->column_count; k++) {
+            PyObject *value;
+            value = cell(&batch->columns[k], r);
+            if (!value) {
+                rc = 1;
+                break;
+            }
+            PyTuple_SET_ITEM(row, (Py_ssize_t)k, value);
+        }
+        if (row && !rc && PyList_Append(call->rows, row) < 0) rc = 1;
+        Py_XDECREF(row);
+    }
+    if (rc) call->failed = 1;
+    PyGILState_Release(gil);
+    return rc;
+}
+
+static PyObject *raise_pool_error(const db_error_t *e, db_status_t status)
+{
+    PyObject *exc, *value;
+    exc = PyObject_CallFunction(DsadbError, "s", e->message[0] ? e->message : db_status_name(status));
+    if (!exc) return NULL;
+    value = PyLong_FromLong((long)(e->code ? e->code : status));
+    if (value) { PyObject_SetAttrString(exc, "code", value); Py_DECREF(value); }
+    value = PyUnicode_FromString(db_status_name(e->code ? e->code : status));
+    if (value) { PyObject_SetAttrString(exc, "status", value); Py_DECREF(value); }
+    value = PyUnicode_FromString(e->sqlstate[0] ? e->sqlstate : db_status_sqlstate(status));
+    if (value) { PyObject_SetAttrString(exc, "sqlstate", value); Py_DECREF(value); }
+    PyErr_SetObject(DsadbError, exc);
+    Py_DECREF(exc);
+    return NULL;
+}
+
+static PyObject *PoolSession_execute(PoolSession *s, PyObject *args)
+{
+    PyObject *sql, *params;
+    const char *text;
+    pool_call_t call;
+    db_error_t error;
+    db_status_t status;
+    params = NULL;
+    if (!PyArg_ParseTuple(args, "U|O:execute", &sql, &params)) return NULL;
+    if (!s->session) return raise_module("08003", "the pool session is closed");
+    if (s->busy) return raise_module("55000", "the pool session runs a statement on another thread");
+    text = PyUnicode_AsUTF8(sql);
+    if (!text) return NULL;
+    call.params = params;
+    call.failed = 0;
+    call.rows = PyList_New(0);
+    if (!call.rows) return NULL;
+    s->busy = 1;
+    Py_BEGIN_ALLOW_THREADS
+    status = db_pool_run(s->session, text, pool_bind, pool_rows, &call, &error);
+    Py_END_ALLOW_THREADS
+    s->busy = 0;
+    if (call.failed) {
+        Py_DECREF(call.rows);
+        return NULL;
+    }
+    if (status != DB_OK) {
+        Py_DECREF(call.rows);
+        return raise_pool_error(&error, status);
+    }
+    return call.rows;
+}
+
+static void pool_session_end(PoolSession *s)
+{
+    if (!s->session) return;
+    Py_BEGIN_ALLOW_THREADS
+    db_pool_session_close(s->session);
+    Py_END_ALLOW_THREADS
+    s->session = NULL;
+}
+
+static PyObject *PoolSession_close(PoolSession *s, PyObject *unused)
+{
+    (void)unused;
+    if (s->busy) return raise_module("55000", "the pool session runs a statement on another thread");
+    pool_session_end(s);
+    Py_RETURN_NONE;
+}
+
+static void PoolSession_dealloc(PoolSession *s)
+{
+    if (!s->busy) pool_session_end(s);
+    Py_XDECREF(s->pool);
+    Py_TYPE(s)->tp_free((PyObject *)s);
+}
+
+static PyMethodDef PoolSession_methods[] = {
+    {"execute", (PyCFunction)PoolSession_execute, METH_VARARGS,
+     "execute(sql, params=None)\nRun one statement in the session, on a copy when it can: its rows as a list of "
+     "tuples. Other threads' sessions run theirs meanwhile."},
+    {"close", (PyCFunction)PoolSession_close, METH_NOARGS, "End the session (rolling back an open block)."},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyObject *Pool_session(Pool *p, PyObject *unused)
+{
+    PoolSession *s;
+    db_status_t status;
+    (void)unused;
+    if (!p->pool) return raise_module("08003", "the pool is closed");
+    s = PyObject_New(PoolSession, &PoolSessionType);
+    if (!s) return NULL;
+    s->pool = p;
+    Py_INCREF(p);
+    s->session = NULL;
+    s->busy = 0;
+    Py_BEGIN_ALLOW_THREADS
+    status = db_pool_session_open(p->pool, &s->session);
+    Py_END_ALLOW_THREADS
+    if (status != DB_OK) {
+        Py_DECREF(s);
+        return raise_module("53200", "cannot open a pool session");
+    }
+    if (PyList_Append(p->sessions, (PyObject *)s) < 0) {
+        Py_DECREF(s);
+        return NULL;
+    }
+    return (PyObject *)s;
+}
+
+static int pool_end(Pool *p)
+{
+    Py_ssize_t i;
+    if (!p->pool) return 0;
+    for (i = 0; p->sessions && i < PyList_GET_SIZE(p->sessions); i++)
+        if (((PoolSession *)PyList_GET_ITEM(p->sessions, i))->busy) {
+            raise_module("55000", "a pool session runs a statement on another thread");
+            return -1;
+        }
+    for (i = 0; p->sessions && i < PyList_GET_SIZE(p->sessions); i++)
+        pool_session_end((PoolSession *)PyList_GET_ITEM(p->sessions, i));
+    Py_BEGIN_ALLOW_THREADS
+    db_pool_close(p->pool);
+    Py_END_ALLOW_THREADS
+    p->pool = NULL;
+    if (p->connection) p->connection->pool = NULL;
+    return 0;
+}
+
+static PyObject *Pool_close(Pool *p, PyObject *unused)
+{
+    (void)unused;
+    if (pool_end(p) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+static PyObject *Pool_stats(Pool *p, PyObject *unused)
+{
+    db_pool_stats_t stats;
+    (void)unused;
+    if (!p->pool) return raise_module("08003", "the pool is closed");
+    db_pool_stats(p->pool, &stats);
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:k}", "copies", stats.copies, "reads", stats.reads,
+                         "applied", stats.applied, "rerun", stats.rerun, "database", stats.database,
+                         "waits", stats.waits);
+}
+
+static void Pool_dealloc(Pool *p)
+{
+    if (pool_end(p) < 0) PyErr_Clear();
+    Py_XDECREF(p->sessions);
+    Py_XDECREF(p->connection);
+    Py_TYPE(p)->tp_free((PyObject *)p);
+}
+
+static PyMethodDef Pool_methods[] = {
+    {"session", (PyCFunction)Pool_session, METH_NOARGS, "A session for one thread's statements."},
+    {"stats", (PyCFunction)Pool_stats, METH_NOARGS,
+     "What ran where: copies, reads, applied, rerun, database, waits."},
+    {"close", (PyCFunction)Pool_close, METH_NOARGS,
+     "Close the pool and its sessions; the connection is the program's again."},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyObject *Connection_pool(Connection *c, PyObject *args, PyObject *kwargs)
+{
+    static char *names[] = {"copies", NULL};
+    int copies;
+    Pool *p;
+    db_status_t status;
+    copies = 2;
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "|i:pool", names, &copies)) return NULL;
+    if (check_open(c) < 0) return NULL;
+    p = PyObject_New(Pool, &PoolType);
+    if (!p) return NULL;
+    p->pool = NULL;
+    p->connection = c;
+    Py_INCREF(c);
+    p->sessions = PyList_New(0);
+    if (!p->sessions) {
+        Py_DECREF(p);
+        return NULL;
+    }
+    clear_cache(c);
+    Py_BEGIN_ALLOW_THREADS
+    status = db_pool_open(c->db, copies, &p->pool);
+    Py_END_ALLOW_THREADS
+    if (status != DB_OK) {
+        raise_status(c->db, status);
+        Py_DECREF(p);
+        return NULL;
+    }
+    c->pool = (PyObject *)p;
+    return (PyObject *)p;
+}
+
 static PyMethodDef Connection_methods[] = {
     {"graph_topology", (PyCFunction)(void (*)(void))api_graph_topology, METH_VARARGS | METH_KEYWORDS,
      "graph_topology(sql, params=(), max_rows=None, closures=None) -> (layers, blocked, cycle_or_None)"},
@@ -2672,6 +2972,8 @@ static PyMethodDef Connection_methods[] = {
     {"executemany", (PyCFunction)Connection_executemany, METH_VARARGS,
      "executemany(sql, sequence_of_params)"},
     {"close", (PyCFunction)Connection_close, METH_NOARGS, "Finalize statements and close."},
+    {"pool", (PyCFunction)(void (*)(void))Connection_pool, METH_VARARGS | METH_KEYWORDS,
+     "pool(copies=2)\nCopies of the live database for many threads' statements at once (Pool)."},
     {"save", (PyCFunction)Connection_save, METH_VARARGS, "Write a snapshot file of the database."},
     {"save_indexed", (PyCFunction)Connection_save_indexed, METH_VARARGS,
      "Write an immutable snapshot with a paged B+ tree."},
@@ -2883,6 +3185,7 @@ static PyObject *dsadb_connect(PyObject *self, PyObject *args, PyObject *kwargs)
     c->timed_out = 0;
     c->armed = 0;
     c->graph_busy = 0;
+    c->pool = NULL;
     c->cache = PyDict_New();
     if (!c->cache) { Py_DECREF(c); return NULL; }
     if (set_timeout(c, timeout) < 0) { Py_DECREF(c); return NULL; }
@@ -2987,6 +3290,20 @@ PyMODINIT_FUNC PyInit_dsadb(void)
     if (PyType_Ready(&KeyViewType) < 0) return NULL;
     if (VectorIndex_ready() < 0) return NULL;
     if (PyType_Ready(&ConnectionType) < 0) return NULL;
+    PoolType.tp_name = "dsadb.Pool";
+    PoolType.tp_basicsize = sizeof(Pool);
+    PoolType.tp_dealloc = (destructor)Pool_dealloc;
+    PoolType.tp_flags = Py_TPFLAGS_DEFAULT;
+    PoolType.tp_doc = "Copies of a live database that many threads' statements run on at once.";
+    PoolType.tp_methods = Pool_methods;
+    if (PyType_Ready(&PoolType) < 0) return NULL;
+    PoolSessionType.tp_name = "dsadb.PoolSession";
+    PoolSessionType.tp_basicsize = sizeof(PoolSession);
+    PoolSessionType.tp_dealloc = (destructor)PoolSession_dealloc;
+    PoolSessionType.tp_flags = Py_TPFLAGS_DEFAULT;
+    PoolSessionType.tp_doc = "One thread's statements on a pool.";
+    PoolSessionType.tp_methods = PoolSession_methods;
+    if (PyType_Ready(&PoolSessionType) < 0) return NULL;
 #ifdef DB_ARROW
     ArrowResultType.tp_dealloc = (destructor)ArrowResult_dealloc;
     ArrowResultType.tp_flags = Py_TPFLAGS_DEFAULT;

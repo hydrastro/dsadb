@@ -852,6 +852,45 @@ db_status_t db_reader_ranges_wanted(db_t *db, void (*fn)(void *user, const char 
  * no one drew after them. */
 void db_reader_write_undraw(db_t *db);
 void db_sequence_ranges_return(db_t *db);
+/* Many threads of one program writing one database (pool.c): a pool of
+ * copies of a live database (1 to 64), each following its commits. Each
+ * thread runs its statements in a pool session of its own (one thread at
+ * a time per session): a read, and an INSERT, UPDATE, DELETE or MERGE
+ * outside a transaction block, run on a copy the thread takes for it,
+ * beside the other threads' statements, the write's changed rows then
+ * applied to the database (or, when they moved on, the statement run on
+ * the database). Every other statement, and every statement of a session
+ * in a transaction block, runs on the database, one at a time, in the
+ * session's own: blocks park between statements, and one that needs a
+ * row another block holds waits for that block's end (a cycle of waits
+ * fails it with 40P01: roll the block back). bind binds the statement's
+ * parameters, rows takes its result's batches (either may run twice
+ * over for one statement, on a copy and then the database, but rows only
+ * when no batch came from the copy; nonzero stops the statement, 57014);
+ * neither may run another statement of the pool. error gets the failure.
+ * While the pool is open, the program reaches the database through it
+ * alone; db_pool_close ends its sessions (rolling back their blocks) and
+ * gives the sequences back the values their ranges did not hand out. */
+typedef struct db_pool db_pool_t;
+typedef struct db_pool_session db_pool_session_t;
+typedef int (*db_pool_bind_fn)(void *user, db_stmt_t *stmt);
+typedef int (*db_pool_rows_fn)(void *user, db_stmt_t *stmt, const db_batch_t *batch);
+typedef struct db_pool_stats {
+    unsigned long copies;           /* That follow the database. */
+    unsigned long reads;            /* Answered by a copy. */
+    unsigned long applied;          /* Writes whose rows a copy changed and the database applied. */
+    unsigned long rerun;            /* Writes the database ran after their rows moved on. */
+    unsigned long database;         /* Statements the database ran. */
+    unsigned long waits;            /* Times a statement waited for another session's block. */
+    unsigned long queued;           /* Commits' records some copy has not applied yet. */
+} db_pool_stats_t;
+db_status_t db_pool_open(db_t *db, int copies, db_pool_t **out);
+void db_pool_close(db_pool_t *pool);
+db_status_t db_pool_session_open(db_pool_t *pool, db_pool_session_t **out);
+void db_pool_session_close(db_pool_session_t *session);
+db_status_t db_pool_run(db_pool_session_t *session, const char *sql, db_pool_bind_fn bind, db_pool_rows_fn rows,
+                        void *user, db_error_t *error);
+void db_pool_stats(db_pool_t *pool, db_pool_stats_t *out);
 /* The running session's state that a read depends on: its settings,
  * time zone, read-only default, text modes, user, role, schema and pid,
  * as bytes the same build reads back. *size: the bytes it took (at most

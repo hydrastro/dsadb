@@ -308,7 +308,9 @@ privileges and policies and ranks exactly.
   waiting only for the syncs of the commits it could have read; the
   copies' reads wait for none. Left: hiding a commit from other
   transactions until it is synced, as PostgreSQL does, so that they need
-  not wait for it.
+  not wait for it. An embedding program's threads write one database
+  through a [pool](embedding.md#many-threads-one-database) of such copies
+  (MW05), in C and Python, the GIL let go while a statement runs.
   The server [measures](server.md#waits-and-lags) its statements' queues,
   their waits for each other and the syncs, and the copies' lag. Left:
   mixed writes, memory, replay lag and failover measured on a larger
@@ -410,6 +412,7 @@ These come from a wider task list and are left out on purpose:
 | Trade-off | Systems on each side | Switch | Default |
 | --- | --- | --- | --- |
 | Embedded or isolated server | SQLite / PostgreSQL | the library, or `dsadb --serve` (PostgreSQL's protocol) | embedded |
+| One handle or many threads, embedded | SQLite's one writer / a server's backends | `db_pool_open`, Python's `Connection.pool` (copies the threads' statements run on) | one handle |
 | Row or column storage | PostgreSQL, InnoDB / DuckDB, ClickHouse | column mirrors, `SET columnar_scans` | mirrors on |
 | Durable or fast commits | `synchronous_commit` in PostgreSQL, `synchronous` in SQLite | `SET synchronous_commit`, `wal_writer_delay` | durable |
 | Locks or optimism | PostgreSQL, InnoDB / optimistic engines | `SET concurrency_control = pessimistic / optimistic / adaptive`, `deadlock_policy` | pessimistic |

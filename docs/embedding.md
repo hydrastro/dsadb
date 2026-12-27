@@ -89,7 +89,8 @@ checkout unless `make DSADB_COMMIT=...` names it): the project has no
 version numbers. Build a program against the header of that same commit,
 since a structure such as `db_vector_t` can change between commits.
 
-Calls on one database require external serialization. Multiple read cursors
+Calls on one database require external serialization, unless they go
+through a pool (below). Multiple read cursors
 may coexist. An active cursor blocks all writes with `DB_BUSY` until consumed
 to `DB_DONE`, reset, cancelled and fetched, or finalized. Cancellation is a
 same-thread cooperative operation between fetches, not a cross-thread flag.
@@ -113,6 +114,56 @@ whole statement, including uniqueness of the final keys. A statement error
 preserves earlier successful statements in the active transaction. Commit and
 rollback apply to DDL and data. A prepared plan bound to a table whose CREATE
 was rolled back returns `DB_STATE` when executed again.
+
+### Many threads, one database
+
+A program whose threads all read and write one live database opens a
+pool on it: copies of the database (1 to 64) that follow its commits,
+as the server's [engine threads](server.md#engine-threads) do. Each
+thread runs its statements in a pool session of its own:
+
+```c
+db_pool_t *pool;
+db_pool_session_t *session;
+db_error_t error;
+db_pool_open(db, 3, &pool);                     /* three copies */
+db_pool_session_open(pool, &session);           /* one per thread */
+db_pool_run(session, "INSERT INTO log (who) VALUES (?) RETURNING id", bind, rows, &state, &error);
+db_pool_session_close(session);
+db_pool_close(pool);
+```
+
+A read, and an `INSERT`, `UPDATE`, `DELETE` or `MERGE` outside a
+transaction block, runs on a copy that the thread takes for it, beside
+the other threads' statements: the read sees every commit made before
+it began, and the write's changed rows are then applied to the
+database, as its commit, unless they moved on meanwhile; the database
+then runs the statement itself, so its answer and its errors are always
+the database's own. A serial or identity column draws its values from
+a range the database shares with the copies, in one order, so each
+session's ids rise. Every other statement (schema changes, `SET`,
+transaction control), and every statement of a session inside a
+transaction block, runs on the database, one at a time, in the session's
+own: blocks park between statements, as the server's do, and a statement
+that needs a row another block holds waits for that block's end (under
+the pessimistic scheduler); a cycle of such waits fails the statement
+that closes it with 40P01, after which the session rolls back.
+
+`bind` binds a statement's parameters (`?` or `$name`) and `rows`
+receives its result's batches; either may be called twice for one
+statement, on a copy and then on the database, but `rows` only when no
+batch came from the copy. Neither may run another statement of the pool.
+While the pool is open, the program reaches the database through it
+alone; `db_pool_close` ends the sessions (rolling back their open
+blocks) and gives the sequences back the values their ranges did not
+hand out. `db_pool_stats` counts the reads and writes the copies
+answered, the writes run again and the statements of the database.
+
+`tests/pool.c` runs four threads that insert rows keyed by a serial
+column, bump shared counters, move money in blocks and read the total,
+then the same transfers under the pessimistic scheduler: every id once,
+each thread's rising, the counters and the total whole, and the same
+after the database opens again.
 
 ## Python
 
@@ -151,6 +202,27 @@ commit keeps; 0, the default, turns `PREPARE TRANSACTION` off).
 `results()` returns every result of a statement, as a `CALL` of a
 procedure with result sets has; `integrity_check()` and `set_clock()`
 mirror their C counterparts, and a connection is a context manager.
+
+A live connection's `pool(copies=2)` gives many threads one database
+([a pool](#many-threads-one-database)): each thread takes a session of
+its own, whose `execute` runs one statement with the GIL let go, so the
+copies answer several threads' statements at once.
+
+```python
+pool = db.pool(copies=2)
+def work(k):
+    session = pool.session()
+    session.execute("INSERT INTO log (who) VALUES (?) RETURNING id", (k,))
+    session.execute("SELECT count(*) FROM log WHERE who = ?", (k,))
+    session.close()
+...
+print(pool.stats())     # {'copies': 2, 'reads': ..., 'applied': ..., 'rerun': ..., 'database': ..., 'waits': ...}
+pool.close()            # the connection runs statements again
+```
+
+While the pool is open the connection itself refuses statements
+(55000). Here, two threads ran 40 scans of 50,000 rows in the time one
+thread ran 20.
 
 ### Arrow
 
