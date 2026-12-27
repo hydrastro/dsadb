@@ -12,6 +12,8 @@ typedef struct db_server_options {
     int port;                       /* TCP port, and the Unix socket's number. */
     int cql_port;                   /* CQL's native protocol on this TCP port (cqlwire.inc); 0: none. */
     int mongo_port;                 /* MongoDB's wire protocol on this TCP port (mongowire.inc); 0: none. */
+    int redis_port;                 /* Redis's protocol (RESP) on this TCP port (rediswire.inc); 0: none. */
+    int redis_fsync;                /* Redis's appendfsync: 0 always (a commit waits for its sync), 1 everysec, 2 no. */
     const char *socket_directory;   /* Where .s.PGSQL.<port> goes; NULL: none. */
     int max_connections;
     /* A connection idle inside a transaction block this long (ms) is

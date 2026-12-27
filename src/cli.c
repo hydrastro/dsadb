@@ -736,6 +736,8 @@ static void usage(FILE *out)
         "  --host ADDR --port N --socket-dir DIR --no-tcp --no-socket --max-connections N\n",
         "  --cql-port N      Cassandra's native protocol (v4) for CQL on port N too (9042, say)\n",
         "  --mongo-port N    MongoDB's wire protocol for the Document API on port N too (27017, say)\n",
+        "  --redis-port N    Redis's protocol (RESP) for keys in tables on port N too (6379, say)\n",
+        "  --redis-appendfsync always|everysec|no  whether a Redis write waits for its sync (always)\n",
         "  --auth METHOD --auth-local METHOD    trust, password, md5, scram-sha-256\n",
         "  --tls-cert FILE --tls-key FILE [--require-tls]\n",
         "  --idle-transaction-timeout MS  --max-prepared-transactions N  --no-shapes  --verbose\n",
@@ -973,6 +975,17 @@ int main(int argc, char **argv)
             size_t port;
             if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
             serve.mongo_port = (int)port;
+        } else if (!strcmp(argv[i], "--redis-port")) {
+            size_t port;
+            if (!parse_bytes(argv[++i], &port) || port == 0 || port > 65535) goto usage;
+            serve.redis_port = (int)port;
+        } else if (!strcmp(argv[i], "--redis-appendfsync")) {
+            const char *v;
+            v = argv[++i];
+            if (!strcmp(v, "always")) serve.redis_fsync = 0;
+            else if (!strcmp(v, "everysec")) serve.redis_fsync = 1;
+            else if (!strcmp(v, "no")) serve.redis_fsync = 2;
+            else goto usage;
         } else if (!strcmp(argv[i], "--socket-dir")) serve.socket_directory = argv[++i];
         else if (!strcmp(argv[i], "--tls-cert")) serve.tls_cert = argv[++i];
         else if (!strcmp(argv[i], "--tls-key")) serve.tls_key = argv[++i];

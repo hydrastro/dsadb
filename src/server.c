@@ -694,6 +694,23 @@ typedef struct client {
     long mongo_request;
     char mongo_db[64];
     struct mongo_cursor *mongo_cursors;
+    /* A connection to --redis-port: Redis's protocol (rediswire.inc):
+     * RESP's version (2, or 3 after HELLO 3), the database SELECT chose,
+     * the name CLIENT SETNAME gave, MULTI's state (1 open, 2 with a
+     * command refused) and its queued commands, the keys WATCH watches,
+     * QUIT's close, the arguments read and its prepared statements. */
+    int redis, redis_proto, redis_db, redis_multi, redis_quit;
+    size_t redis_queued;
+    char redis_name[64];
+    struct rd_queued *redis_queue;
+    struct rd_watch *redis_watch;
+    struct rd_arg *redis_argv;
+    size_t redis_argv_cap;
+    struct rd_cache *redis_cache;
+    struct rd_name *redis_channels, *redis_patterns;   /* SUBSCRIBE's and PSUBSCRIBE's. */
+    size_t redis_channel_count, redis_pattern_count;
+    struct rd_block *redis_block;   /* BLPOP's and its kinds' wait. */
+    unsigned long redis_fsync_applied;   /* The server's appendfsync generation set, plus one. */
     unsigned long backup_page, backup_pages, backup_generation;
     /* A logical walsender (START_REPLICATION LOGICAL publication): the
      * publication whose changes it sends (logical.c). */
@@ -756,10 +773,17 @@ typedef struct server {
 #endif
     db_t *db;
     db_server_options_t options;
-    int listeners[4];
-    int listener_local[4];          /* 0 TCP, 1 the Unix socket, 2 CQL's port, 3 MongoDB's. */
+    int listeners[5];
+    int listener_local[5];          /* 0 TCP, 1 the Unix socket, 2 CQL's port, 3 MongoDB's, 4 Redis's. */
     unsigned long cql_page_ids;     /* Numbers the results CQL connections page through. */
     unsigned long mongo_replies, mongo_cursor_ids; /* MongoDB's reply and cursor ids. */
+    /* Redis's protocol (rediswire.inc): WATCH's versions, by the slot of a
+     * key's hash; which tables of each Redis database are made. */
+    unsigned long redis_versions[4096];
+    unsigned char redis_made[16];
+    size_t redis_blocked;           /* Connections BLPOP and its kinds block. */
+    int redis_fsync;                /* appendfsync (server.h's), CONFIG SET's too. */
+    unsigned long redis_fsync_generation;
     int listener_count;
     char socket_path[200];
     client_t *clients;
@@ -1314,6 +1338,7 @@ static char *copy_text(const char *s, size_t n)
 
 static void cql_state_error(client_t *c, const char *sqlstate, const char *message);
 static void mongo_state_error(client_t *c, const char *sqlstate, const char *message);
+static void redis_state_error(client_t *c, const char *sqlstate, const char *message);
 
 static void send_error_fields(client_t *c, const char *severity, const char *sqlstate, const char *message,
                               long position)
@@ -1325,6 +1350,13 @@ static void send_error_fields(client_t *c, const char *severity, const char *sql
         (void)severity;
         (void)position;
         mongo_state_error(c, sqlstate, message);
+        return;
+    }
+    if (c->redis) {
+        /* A Redis connection's: an error reply (rediswire.inc). */
+        (void)severity;
+        (void)position;
+        redis_state_error(c, sqlstate, message);
         return;
     }
     if (c->cql) {
@@ -1352,7 +1384,7 @@ static void send_notice(client_t *c, const char *severity, const char *sqlstate,
 {
     size_t at;
     if (c->cql) return;
-    if (c->mongo) return;
+    if (c->mongo || c->redis) return;
     at = begin(&c->held, 'N');
     put_byte(&c->held, 'S'); put_string(&c->held, severity);
     put_byte(&c->held, 'V'); put_string(&c->held, severity);
@@ -1389,7 +1421,7 @@ static void ready(server_t *s, client_t *c)
 {
     size_t at;
     const char *zone;
-    if (c->cql || c->mongo) return;
+    if (c->cql || c->mongo || c->redis) return;
     c->cancel_pending = 0;
     /* A changed TimeZone is reported, as PostgreSQL reports it. */
     zone = db_current_time_zone(s->db);
@@ -2704,7 +2736,7 @@ static int statement_of(void *user, size_t index, db_statement_info_t *out)
 static int server_progress(void *user)
 {
     server_t *s;
-    struct pollfd fds[4];
+    struct pollfd fds[5];
     client_t *c;
     int k, hit;
     s = (server_t *)user;
@@ -2721,7 +2753,7 @@ static int server_progress(void *user)
     for (c = s->clients; c; c = c->next) {
         unsigned char packet[16];
         const unsigned char *p;
-        if (!c->startup || c->closing || c->tls || c->tls_start || c->cql || c->mongo) continue;
+        if (!c->startup || c->closing || c->tls || c->tls_start || c->cql || c->mongo || c->redis) continue;
         if (c->in.used - c->consumed >= 16) p = c->in.data + c->consumed;
         else if (c->in.used == c->consumed && recv(c->fd, packet, 16, MSG_PEEK | MSG_DONTWAIT) == 16) p = packet;
         else continue;
@@ -2997,6 +3029,8 @@ static size_t channel_name(const char *sql, size_t n, size_t i, char *out)
     return i;
 }
 
+static long redis_deliver(server_t *s, const char *channel, size_t cn, const char *message, size_t mn);
+
 static void deliver(server_t *s, client_t *from, const char *channel, const char *payload)
 {
     client_t *c;
@@ -3012,6 +3046,8 @@ static void deliver(server_t *s, client_t *from, const char *channel, const char
                 visit_client(s, c);
                 break;
             }
+    /* And to Redis's subscribers of the channel (rediswire.inc). */
+    (void)redis_deliver(s, channel, strlen(channel), payload, strlen(payload));
 }
 
 /* The transaction ended: its NOTIFYs go out after a commit. */
@@ -7575,6 +7611,7 @@ static int failover_command(server_t *s, client_t *c, const char *word, const ch
 /* Handles the complete messages read; 0 when the connection is to close. */
 static int cql_messages(server_t *s, client_t *c, int *budget);
 static int mongo_messages(server_t *s, client_t *c, int *budget);
+static int redis_messages(server_t *s, client_t *c, int *budget);
 
 static int handle_messages(server_t *s, client_t *c, int *budget);
 #include "engines.inc"
@@ -7856,6 +7893,7 @@ static int handle_messages(server_t *s, client_t *c, int *budget)
 {
     if (c->cql) return cql_messages(s, c, budget);
     if (c->mongo) return mongo_messages(s, c, budget);
+    if (c->redis) return redis_messages(s, c, budget);
     while (*budget > 0 && !c->closing && !c->engine_job) {
         size_t available, length, header, start;
         const unsigned char *p;
@@ -8115,6 +8153,7 @@ static void accept_client(server_t *s, int listener, int local)
     c->local = local == 1;
     c->cql = local == 2;
     c->mongo = local == 3;
+    c->redis = local == 4;
     strcpy(c->cql_keyspace, "public");
     c->pid = ++s->next_pid;
     c->secret = cancel_key(s);
@@ -8150,6 +8189,7 @@ static void accept_client(server_t *s, int listener, int local)
 
 static void cql_client_free(client_t *c);
 static void mongo_client_free(client_t *c);
+static void redis_client_free(client_t *c);
 
 static void free_client(server_t *s, client_t *c)
 {
@@ -8198,6 +8238,7 @@ static void free_client(server_t *s, client_t *c)
     }
     cql_client_free(c);
     mongo_client_free(c);
+    redis_client_free(c);
     if (c->session) {
         /* Away from its session (its transaction parks there), which then
          * goes with its transaction. */
@@ -8320,6 +8361,7 @@ static int read_tls(client_t *c)
 
 #include "cqlwire.inc"
 #include "mongowire.inc"
+#include "rediswire.inc"
 
 int db_server_tls_available(void)
 {
@@ -8750,6 +8792,20 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server.listener_local[server.listener_count] = 3;
         server.listeners[server.listener_count++] = fd;
     }
+    server.redis_fsync = server.options.redis_fsync;
+    if (server.options.redis_port) {
+        /* Redis's protocol (rediswire.inc), on the same address. */
+        int fd;
+        fd = listen_tcp(&server, server.options.redis_port);
+        if (fd < 0) {
+            fprintf(stderr, "dsadb: cannot listen for Redis's protocol on %s:%d: %s\n",
+                    server.options.host ? server.options.host : "*", server.options.redis_port, strerror(errno));
+            for (k = 0; k < server.listener_count; k++) close(server.listeners[k]);
+            return 1;
+        }
+        server.listener_local[server.listener_count] = 4;
+        server.listeners[server.listener_count++] = fd;
+    }
     if (!server.listener_count) {
         fputs("dsadb: nothing to listen on\n", stderr);
         return 1;
@@ -8897,6 +8953,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
             fprintf(stderr, "dsadb: CQL's native protocol on port %d\n", server.options.cql_port);
         if (server.options.mongo_port)
             fprintf(stderr, "dsadb: MongoDB's wire protocol on port %d\n", server.options.mongo_port);
+        if (server.options.redis_port)
+            fprintf(stderr, "dsadb: Redis's protocol on port %d\n", server.options.redis_port);
         if (tcp && server.options.auth == DB_AUTH_TRUST && strcmp(server.options.host, "127.0.0.1") &&
             strcmp(server.options.host, "localhost") && strcmp(server.options.host, "::1"))
             fprintf(stderr, "dsadb: warning: trust authentication on %s: whoever reaches the port connects as "
@@ -9262,6 +9320,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     server.woken = 1;
                 } else if (left < wait_ms) wait_ms = (int)left;
             }
+        /* Redis's blocking pops: keys that changed, deadlines passed. */
+        redis_timers(&server, &wait_ms);
         if (server.woken) pending = 1;
         server.woken = 0;
         /* A compaction a VACUUM waits for: its child's word, its slices. */

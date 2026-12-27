@@ -6,6 +6,8 @@ INTEGER primary key. The value is nullable, and can be an INTEGER or one of the
 TEXT or VARCHAR, BYTEA and JSONB.
 SQL and map calls see each other's changes, share transactions and
 savepoints, and recover from the same WAL. There is no separate map file.
+Redis's clients keep their strings, hashes, lists, sets and sorted sets
+in tables the same way, over [Redis's protocol](redis.md).
 
 ## Python
 

@@ -744,6 +744,20 @@ PostgreSQL connections. Logins are trust only (no SCRAM): with `--auth`
 other than trust the listener refuses MongoDB's connections. See
 [MongoDB's drivers](documents.md#mongodbs-drivers).
 
+## Redis's clients (`--redis-port`)
+
+```sh
+dsadb --database ./data --serve --redis-port 6379 [--redis-appendfsync always|everysec|no]
+```
+
+`--redis-port` adds a listener for Redis's protocol (RESP2, and RESP3
+after `HELLO 3`) on the same address, where redis-cli and Redis's clients
+connect. Keys are rows of the schema `redis`'s tables, so they share the
+transactions, row locks, log and standbys of the PostgreSQL connections;
+`PUBLISH` and `NOTIFY` reach each other's subscribers. Logins are trust
+only. `--redis-appendfsync everysec` (or `no`) answers a write before its
+sync. See [Redis's protocol](redis.md).
+
 ## MDX over PostgreSQL's protocol
 
 [MDX](mdx.md) queries of cubes are sent like SQL, in simple or extended
