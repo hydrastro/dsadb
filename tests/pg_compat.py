@@ -921,6 +921,64 @@ def custom_settings(dsadb):
     db.close()
 
 
+def trigger_names(dsadb, cli, work):
+    """Trigger names as PostgreSQL scopes them, within their tables: one
+    name on many tables, DROP TRIGGER ... ON, CREATE OR REPLACE TRIGGER,
+    COMMENT ON TRIGGER ... ON, and the functions their triggers need."""
+    path = os.path.join(work, "trigger_names")
+    db = dsadb.connect(live=path)
+    for sql in ("CREATE TABLE posts (id INTEGER PRIMARY KEY, stamp TEXT)",
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, stamp TEXT)",
+                "CREATE TABLE set_stamp (id INTEGER)",
+                "CREATE FUNCTION stamp_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "NEW.stamp := TG_NAME || ' on ' || TG_TABLE_NAME; RETURN NEW; END $$",
+                "CREATE TRIGGER set_stamp BEFORE INSERT OR UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION stamp_row()",
+                "CREATE TRIGGER set_stamp BEFORE INSERT OR UPDATE ON users FOR EACH ROW EXECUTE FUNCTION stamp_row()",
+                "INSERT INTO posts VALUES (1, NULL)", "INSERT INTO users VALUES (1, NULL)"):
+        case(db, sql, [])
+    case(db, "CREATE TRIGGER set_stamp BEFORE DELETE ON users FOR EACH ROW EXECUTE FUNCTION stamp_row()",
+         "trigger already exists")
+    case(db, "SELECT stamp FROM posts", [("set_stamp on posts",)])
+    case(db, "SELECT stamp FROM users", [("set_stamp on users",)])
+    case(db, "SELECT DISTINCT trigger_name, event_object_table FROM information_schema.triggers ORDER BY 2",
+         [("set_stamp", "posts"), ("set_stamp", "users")])
+    case(db, "CREATE OR REPLACE TRIGGER set_stamp BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION stamp_row()",
+         [])
+    case(db, "INSERT INTO users VALUES (2, NULL)", [])
+    case(db, "SELECT id, stamp FROM users ORDER BY id", [(1, "set_stamp on users"), (2, None)])
+    case(db, "COMMENT ON TRIGGER set_stamp ON users IS 'stamps users'", [])
+    db.close()
+    # Kept, and dumped, with their names and tables.
+    db = dsadb.connect(live=path)
+    case(db, "INSERT INTO posts VALUES (2, NULL)", [])
+    case(db, "UPDATE users SET id = id", [])
+    case(db, "SELECT stamp FROM posts WHERE id = 2", [("set_stamp on posts",)])
+    case(db, "SELECT stamp FROM users ORDER BY id", [("set_stamp on users",), ("set_stamp on users",)])
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    check(out.stdout.count('CREATE TRIGGER "set_stamp" '), 2, out.stdout)
+    check('COMMENT ON TRIGGER "set_stamp" ON "users" IS' in out.stdout, True, out.stdout)
+    restored = os.path.join(work, "trigger_names_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    case(db, "INSERT INTO posts VALUES (3, NULL)", [])
+    case(db, "SELECT stamp FROM posts WHERE id = 3", [("set_stamp on posts",)])
+    case(db, "SELECT DISTINCT trigger_name, event_object_table FROM information_schema.triggers ORDER BY 2",
+         [("set_stamp", "posts"), ("set_stamp", "users")])
+    # DROP TRIGGER ... ON drops that table's; a function its triggers run stays.
+    case(db, "DROP FUNCTION stamp_row()", "is used by trigger set_stamp")
+    case(db, "DROP TRIGGER set_stamp ON posts", [])
+    case(db, "DROP TRIGGER set_stamp ON posts", 'trigger "set_stamp" does not exist')
+    case(db, "DROP TRIGGER IF EXISTS set_stamp ON posts", [])
+    case(db, "SELECT DISTINCT event_object_table FROM information_schema.triggers", [("users",)])
+    case(db, "DROP FUNCTION IF EXISTS stamp_row() CASCADE", [])
+    case(db, "SELECT count(*) FROM information_schema.triggers", [(0,)])
+    case(db, "SELECT count(*) FROM set_stamp", [(0,)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -935,6 +993,7 @@ def main():
         json_records(dsadb)
         special_datetimes(dsadb)
         custom_settings(dsadb)
+        trigger_names(dsadb, cli, work)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

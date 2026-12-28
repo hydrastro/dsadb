@@ -388,7 +388,10 @@ def fixed_cases(engine):
     error("CREATE TRIGGER bad AFTER INSERT OR INSERT ON inv DELETE FROM inv", -4)
     error("CREATE TRIGGER bad AFTER INSERT ON inv FOR EACH ROW SIGNAL SQLSTATE '123'", -4)
     error("CREATE TRIGGER inv_big AFTER INSERT ON inv DELETE FROM inv", -8, "already exists")
-    error("CREATE TRIGGER inv AFTER INSERT ON inv DELETE FROM inv", -8)
+    # A trigger may have its table's name, as in PostgreSQL; ON tells them apart.
+    ok("CREATE TRIGGER inv AFTER INSERT ON inv DELETE FROM inv")
+    error("DROP TRIGGER inv", -8, "not a trigger")
+    ok("DROP TRIGGER inv ON inv")
     ok("CREATE VIEW inv_view AS SELECT * FROM inv")
     error("CREATE TRIGGER bad AFTER INSERT ON inv_view FOR EACH ROW DELETE FROM inv", -5, "base table")
     # Kinds stay apart.

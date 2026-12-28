@@ -2041,6 +2041,8 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
             status = describe_function(db, view, v, table);
         } else if (db_is_trigger(table)) {
             if (view->info != INFO_TRIGGERS) continue;
+            /* name@table, a name another object has, is name. */
+            v[2].u.basic.text.size = db_trigger_name_length(table->name);
             status = describe_trigger(db, view, v, table);
         } else if (db_is_assertion(table)) {
             const char *condition;

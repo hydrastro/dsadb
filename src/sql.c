@@ -7474,6 +7474,52 @@ db_status_t db_trigger_rewrite(db_t *db, const db_trigger_def_t *def, const db_t
 
 /* CREATE TRIGGER name ... : the definition is kept as text, checked by
  * compiling its statements when it is created. */
+size_t db_trigger_name_length(const char *key)
+{
+    const char *bare, *at;
+    bare = db_bare_name(key);
+    at = strchr(bare, '@');
+    return at ? (size_t)(at - bare) : strlen(bare);
+}
+
+/* The trigger key name (a key) means on table (a key): name when it is
+ * free or that table's trigger, else the trigger of its schema shown as
+ * name on that table, else name@table, the key a new one takes. */
+static char *trigger_key(parser_t *p, char *name, const char *table)
+{
+    db_t *db;
+    db_table_t **found, *t;
+    const char *k;
+    const void *key;
+    void *entry;
+    char made[72];
+    size_t cursor, n, schema;
+    db = p->stmt->db;
+    if (!name || !table) return name;
+    k = name;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+    if (!found || (db_is_trigger(*found) && !strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, 0))->name, table)))
+        return name;
+    schema = db_schema_length(name);
+    n = strlen(db_bare_name(name));
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t) || db_schema_length(t->name) != schema || strncmp(t->name, name, schema) ||
+            db_trigger_name_length(t->name) != n || strncmp(db_bare_name(t->name), db_bare_name(name), n) ||
+            strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, table))
+            continue;
+        k = db_arena_copy(p->stmt, t->name, strlen(t->name));
+        if (!k) p->status = db_alloc_error(db);
+        return (char *)k;
+    }
+    if (strlen(name) + 1 + strlen(db_bare_name(table)) > 63) return name;
+    sprintf(made, "%s@%s", name, db_bare_name(table));
+    k = db_arena_copy(p->stmt, made, strlen(made));
+    if (!k) p->status = db_alloc_error(db);
+    return (char *)k;
+}
+
 static void create_trigger(parser_t *p)
 {
     db_trigger_def_t *def;
@@ -7490,6 +7536,7 @@ static void create_trigger(parser_t *p)
     begin = p->start;
     trigger_definition(p, def);
     end = p->start;
+    if (p->status == DB_OK) p->stmt->table_name = trigger_key(p, p->stmt->table_name, def->table);
     /* Its owner needs TRIGGER on the table. */
     if (p->status == DB_OK) db_require(p->stmt, def->table, NULL, PRIV_TRIGGER);
     if (p->status == DB_OK) {
@@ -25814,7 +25861,11 @@ static void comment_statement(parser_t *p)
             }
             expect(p, TK_RPAREN);
         }
-        if (p->status == DB_OK && kind == DB_COMMENT_TRIGGER && take_keyword(p, "on")) relation_name(p, NULL);
+        if (p->status == DB_OK && kind == DB_COMMENT_TRIGGER && take_keyword(p, "on")) {
+            char *table;
+            table = relation_name(p, NULL);
+            if (p->status == DB_OK) s->table_name = trigger_key(p, s->table_name, table);
+        }
     }
     expect_keyword(p, "is");
     if (p->status != DB_OK) return;
@@ -26656,6 +26707,12 @@ static void parse_statement(parser_t *pp)
                 stmt->if_exists = 1;
             }
             stmt->table_name = relation_name(&p, NULL);
+            if (p.status == DB_OK && stmt->drop_trigger && take_keyword(&p, "on")) {
+                /* PostgreSQL's DROP TRIGGER name ON table. */
+                char *table;
+                table = relation_name(&p, NULL);
+                if (p.status == DB_OK) stmt->table_name = trigger_key(&p, stmt->table_name, table);
+            }
             if (p.status == DB_OK && p.token == TK_COMMA && !stmt->drop_function && !stmt->drop_trigger &&
                 !stmt->drop_domain && !stmt->drop_assertion) {
                 /* DROP TABLE a, b, ...: each in turn, all or nothing. */
@@ -26732,8 +26789,9 @@ static void parse_statement(parser_t *pp)
             }
             /* A table's or a view's dependents: refused or dropped with it. */
             if (take_keyword(&p, "cascade")) {
-                if (stmt->drop_function || stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion)
-                    parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE needs a table, a view or a sequence");
+                /* A function's: the triggers and views that need it. */
+                if (stmt->drop_trigger || stmt->drop_domain || stmt->drop_assertion)
+                    parse_fail(&p, DB_SYNTAX, "DROP ... CASCADE needs a table, a view, a sequence or a function");
                 stmt->drop_behavior = DROP_CASCADE;
             } else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         }
@@ -26898,6 +26956,9 @@ static void parse_statement(parser_t *pp)
                 if (p.status == DB_OK) create_function(&p);
             } else if (take_keyword(&p, "procedure")) {
                 if (p.status == DB_OK) create_procedure(&p);
+            } else if (take_keyword(&p, "trigger")) {
+                /* PostgreSQL's: the table's trigger of the name replaced. */
+                if (p.status == DB_OK) create_trigger(&p);
             } else if (take_keyword(&p, "cube")) {
                 if (p.status == DB_OK) cube_statement(&p, 1, 1);
             } else if (take_keyword(&p, "property")) {

@@ -1559,6 +1559,9 @@ and recursive queries; each call site counts toward the limit of 64
 nested queries per statement. An error inside a body points at the call
 and names the function. `information_schema.routines` and
 `information_schema.parameters` describe functions and their parameters.
+`DROP FUNCTION name [(types)] [RESTRICT | CASCADE]` refuses to drop a
+trigger function that triggers execute (2BP01), or with CASCADE drops
+those triggers and the views that call the function with it.
 
 ## Triggers
 
@@ -1613,10 +1616,14 @@ or rolls back with it, and in autocommit mode the statement runs in a
 transaction of its own. Triggers may fire other triggers, up to 16 levels
 deep. A trigger is checked when created by compiling its statements, and
 compiled again whenever it fires, so it sees the tables and columns as
-they are then. Trigger names share the namespace of tables. DROP TABLE
-drops the table's triggers and RENAME TABLE keeps them;
-`information_schema.triggers` lists them with one row per event. The CLI
-keeps the semicolons inside `BEGIN ATOMIC ... END` together.
+they are then. As in PostgreSQL, a trigger may take the name of a table
+or of another table's trigger: the triggers are told apart by their
+tables in `DROP TRIGGER [IF EXISTS] name ON table`, `COMMENT ON TRIGGER
+name ON table` and `CREATE OR REPLACE TRIGGER`, which replaces the
+table's trigger of the name. DROP TABLE drops the table's
+triggers and RENAME TABLE keeps them; `information_schema.triggers`
+lists them with one row per event. The CLI keeps the semicolons inside
+`BEGIN ATOMIC ... END` together.
 
 ### INSTEAD OF triggers
 

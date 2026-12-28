@@ -75,6 +75,24 @@ static void run_free(db_t *db, trigger_run_t *r)
     db_free(db, r);
 }
 
+/* The trigger's name as it is shown: its key without a table's @name. */
+static void shown_name(const char *key, char *out, size_t room)
+{
+    size_t n;
+    n = db_schema_length(key);
+    n = n ? n + 1 + db_trigger_name_length(key) : db_trigger_name_length(key);
+    if (n >= room) n = room - 1;
+    memcpy(out, key, n);
+    out[n] = '\0';
+}
+
+static void trigger_error(db_t *db, const trigger_run_t *r)
+{
+    char name[80];
+    shown_name(r->name, name, sizeof(name));
+    db_prefix_error(db, "trigger", name, 0);
+}
+
 static void set_free(db_t *db, struct db_trigger_set *set)
 {
     trigger_run_t *r;
@@ -269,6 +287,43 @@ static db_table_t *trigger_function(db_t *db, const char *name, int *is_trigger)
     return first;
 }
 
+db_status_t db_trigger_function_user(db_t *db, const char *key, const char **trigger)
+{
+    db_trigger_def_t *def;
+    db_table_t **found, *t, *f;
+    db_scope_t scope;
+    db_status_t status;
+    const void *k;
+    void *entry;
+    size_t cursor;
+    int is_trigger;
+    *trigger = NULL;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found || !(*found)->view_text || !strstr((*found)->view_text, DB_PLPGSQL_MARK)) return DB_OK;
+    def = (db_trigger_def_t *)db_alloc(db, sizeof(*def));
+    if (!def) return db_alloc_error(db);
+    status = DB_OK;
+    cursor = 0;
+    while (!*trigger && ds_rh_map_next(&db->catalog, &cursor, &k, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t)) continue;
+        status = db_trigger_parse(db, t->view_text, def);
+        if (status != DB_OK) {
+            /* A stored trigger that no longer reads names nothing. */
+            db_clear_error(db);
+            status = DB_OK;
+            continue;
+        }
+        if (!def->routine[0]) continue;
+        db_scope_enter(db, &scope, t->name);
+        f = trigger_function(db, def->routine, &is_trigger);
+        db_scope_leave(db, &scope);
+        if (f == *found) *trigger = t->name;
+    }
+    db_free(db, def);
+    return status;
+}
+
 /* EXECUTE FUNCTION's arguments as TG_ARGV holds them: strings' contents,
  * numbers and names as written (names lowercased unless quoted). */
 static db_status_t trigger_arguments(db_t *db, trigger_run_t *r)
@@ -328,7 +383,7 @@ static db_status_t prepare_routine(db_t *db, trigger_run_t *r)
     db_trigger_def_t *def;
     db_plpgsql_trigger_t info;
     const char *names[DB_MAX_COLUMNS];
-    char *source, *psm, schema[72];
+    char *source, *psm, schema[72], name[72];
     db_sql_text_t b;
     db_table_t *f;
     db_column_t column;
@@ -349,7 +404,11 @@ static db_status_t prepare_routine(db_t *db, trigger_run_t *r)
     memset(&info, 0, sizeof(info));
     info.columns = names;
     info.count = width;
-    info.name = db_bare_name(r->name);
+    n = db_trigger_name_length(r->name);
+    if (n >= sizeof(name)) n = sizeof(name) - 1;
+    memcpy(name, db_bare_name(r->name), n);
+    name[n] = '\0';
+    info.name = name;
     info.when = def->before ? "BEFORE" : def->instead ? "INSTEAD OF" : "AFTER";
     info.level = def->row ? "ROW" : "STATEMENT";
     info.table = db_bare_name(r->subject->name);
@@ -738,7 +797,7 @@ db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_ro
         status = prepare_run(s->db, r);
         if (status == DB_OK) status = fire(s->db, r, event, old_row, new_row);
         if (status != DB_OK) {
-            db_prefix_error(s->db, "trigger", r->name, 0);
+            trigger_error(s->db, r);
             return status;
         }
     }
@@ -770,7 +829,7 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before)
         status = prepare_run(s->db, r);
         if (status == DB_OK) status = fire(s->db, r, first_event(r->def->events & events), NULL, NULL);
         if (status != DB_OK) {
-            db_prefix_error(s->db, "trigger", r->name, 0);
+            trigger_error(s->db, r);
             return status;
         }
     }
@@ -799,7 +858,7 @@ static db_status_t before_row(db_stmt_t *s, int event, const unsigned char *assi
                                    "a BEFORE trigger cannot skip a row of this statement yet (RETURN NULL)");
         }
         if (status != DB_OK) {
-            db_prefix_error(s->db, "trigger", r->name, 0);
+            trigger_error(s->db, r);
             return status;
         }
     }
@@ -943,7 +1002,7 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
                 }
             }
         }
-        if (status != DB_OK && status != DB_CANCELLED) db_prefix_error(db, "trigger", r->name, 0);
+        if (status != DB_OK && status != DB_CANCELLED) trigger_error(db, r);
     }
     return status;
 }

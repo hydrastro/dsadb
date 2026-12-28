@@ -5551,6 +5551,8 @@ static db_status_t create_function(db_stmt_t *s)
         db_status_t status;
         status = db_check_owner(db, s->table_name);
         if (status != DB_OK) return status;
+    } else if (found && s->or_replace && db_is_trigger(*found) && !strncmp(s->view_text, "TRIGGER ", 8)) {
+        /* CREATE OR REPLACE TRIGGER: the key is the same table's trigger (sql.c). */
     } else if (found && (!s->or_replace || (domain ? !db_is_domain(*found) : !db_is_function(*found) ||
                   db_is_procedure(*found) != !strncmp(s->view_text, "PROCEDURE ", 10))))
         return db_fail(db, DB_CONSTRAINT, 0, db_is_procedure(*found) ? "procedure already exists" :
@@ -6608,6 +6610,12 @@ static db_status_t written_changes(db_stmt_t *stmt)
     if (stmt->kind == ST_CREATE && stmt->view_text) return create_function(stmt);
     if (stmt->kind == ST_DROP && stmt->if_exists &&
         !ds_rh_map_contains(&db->catalog, &stmt->table_name)) return DB_OK;
+    if (stmt->kind == ST_DROP && stmt->drop_trigger && !ds_rh_map_contains(&db->catalog, &stmt->table_name)) {
+        char message[128];
+        sprintf(message, "trigger \"%.*s\" does not exist", (int)db_trigger_name_length(stmt->table_name),
+                db_bare_name(stmt->table_name));
+        return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+    }
     if (stmt->drop_schema) return db_drop_schema(stmt);
     if (stmt->drop_module) return db_drop_module(stmt);
     if (stmt->if_column && ds_rh_map_contains(&db->catalog, &stmt->table_name) &&
@@ -6687,6 +6695,22 @@ static db_status_t written_changes(db_stmt_t *stmt)
         }
         if (found && stmt->drop_domain && db_is_domain(*found)) {
             status = db_domain_function(db, (*found)->name, &function);
+            if (status != DB_OK) {
+                if (record != &entry) ds_vec_pop(&db->journal, NULL);
+                return status;
+            }
+        }
+        if (found && stmt->kind == ST_DROP && stmt->drop_function && stmt->drop_behavior != DROP_CASCADE &&
+            db_is_function(*found)) {
+            /* A trigger function its triggers execute stays (PostgreSQL's 2BP01). */
+            const char *trigger;
+            status = db_trigger_function_user(db, (*found)->name, &trigger);
+            if (status == DB_OK && trigger) {
+                sprintf(message, "function %.*s is used by trigger %.*s; use DROP FUNCTION ... CASCADE",
+                        (int)db_routine_name_length(db_bare_name((*found)->name)), db_bare_name((*found)->name),
+                        (int)db_trigger_name_length(trigger), db_bare_name(trigger));
+                status = db_fail_state(db, "2BP01", DB_CONSTRAINT, 0, message);
+            }
             if (status != DB_OK) {
                 if (record != &entry) ds_vec_pop(&db->journal, NULL);
                 return status;

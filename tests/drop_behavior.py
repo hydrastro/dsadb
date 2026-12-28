@@ -63,9 +63,9 @@ def fixed(library):
     case("DROP TABLE t CASCADE", "unknown table")
     case("DROP TABLE IF EXISTS t CASCADE", [])
     case("DROP VIEW IF EXISTS gone RESTRICT", [])
-    for sql in ["DROP FUNCTION f CASCADE", "DROP TRIGGER g CASCADE", "DROP DOMAIN d CASCADE",
-                "DROP ASSERTION a CASCADE"]:
-        case(sql, "DROP ... CASCADE needs a table, a view or a sequence")
+    for sql in ["DROP TRIGGER g CASCADE", "DROP DOMAIN d CASCADE", "DROP ASSERTION a CASCADE"]:
+        case(sql, "DROP ... CASCADE needs a table, a view, a sequence or a function")
+    case("DROP FUNCTION f CASCADE", "unknown table")
     # A sequence's CASCADE drops the column defaults that draw from it.
     case("CREATE SEQUENCE sd", [])
     case("CREATE TABLE sdt (id INTEGER DEFAULT nextval('sd'), v INTEGER)", [])

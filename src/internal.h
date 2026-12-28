@@ -4555,6 +4555,10 @@ typedef struct db_trigger_def {
     size_t args_start, args_end;
 } db_trigger_def_t;
 int db_is_trigger(const db_table_t *t);
+/* PostgreSQL names a trigger within its table: one whose name another
+ * object of its schema has is keyed name@table (sql.c). The bytes of the
+ * name it is shown by: its key's bare name up to the @. */
+size_t db_trigger_name_length(const char *key);
 unsigned long db_trigger_order(const char *text);
 unsigned long db_trigger_next_order(db_t *db);
 
@@ -4882,6 +4886,9 @@ typedef struct db_transition {
 db_table_t *db_transition_table(const db_t *db, const char *name);
 struct db_trigger_set;
 db_status_t db_trigger_validate(db_t *db, const char *text, db_table_t *subject);
+/* A trigger that executes the function keyed key (its key in *trigger,
+ * NULL for none): DROP FUNCTION refuses, or with CASCADE drops it. */
+db_status_t db_trigger_function_user(db_t *db, const char *key, const char **trigger);
 db_status_t db_trigger_statement(db_stmt_t *s, int before);
 db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
                                   const db_value_t *old_row, db_value_t *new_row);

@@ -95,6 +95,20 @@ static void put_key(dump_t *d, const char *key)
     } else put_name(d, key);
 }
 
+/* A trigger's key as its name: without the @table that a name another
+ * object has takes (sql.c). */
+static void put_trigger_key(dump_t *d, const char *key)
+{
+    char name[80];
+    size_t n;
+    n = db_schema_length(key);
+    n = n ? n + 1 + db_trigger_name_length(key) : db_trigger_name_length(key);
+    if (n >= sizeof(name)) n = sizeof(name) - 1;
+    memcpy(name, key, n);
+    name[n] = '\0';
+    put_key(d, name);
+}
+
 /* A routine's key without its overload's "#n". */
 static void routine_key(const char *key, char *out, size_t size)
 {
@@ -1033,7 +1047,7 @@ static void triggers_and_assertions(dump_t *d)
                 if (!strncmp(at, "/*", 2) && strstr(at, "*/")) at = strstr(at, "*/") + 2;
                 while (*at == ' ') at++;
                 put(d, "CREATE TRIGGER ");
-                put_key(d, t->name);
+                put_trigger_key(d, t->name);
                 put(d, " ");
                 put(d, at);
             } else {
@@ -1148,8 +1162,13 @@ static void put_object(dump_t *d, db_table_t *t, const char *key, int comment)
     }
     if (t && t->sequence) put(d, "SEQUENCE ");
     else if (t && db_is_domain(t)) put(d, "DOMAIN ");
-    else if (t && db_is_trigger(t)) put(d, "TRIGGER ");
-    else if (t && comment && t->view_text) put(d, "VIEW ");
+    else if (t && db_is_trigger(t)) {
+        put(d, "TRIGGER ");
+        put_trigger_key(d, key);
+        put(d, " ON ");
+        put_key(d, ((db_column_t *)ds_vec_at(&t->columns, 0))->name);
+        return;
+    } else if (t && comment && t->view_text) put(d, "VIEW ");
     else if (t && comment && db_is_matview(d->db, key)) put(d, "MATERIALIZED VIEW ");
     else put(d, "TABLE ");
     put_key(d, key);
