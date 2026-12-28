@@ -1539,23 +1539,75 @@ static db_status_t rd_getex(rd_ctx_t *x)
     return status;
 }
 
-static db_status_t rd_mget(rd_ctx_t *x)
+/* MGET's keys, read up to 16 a statement: each asked key's row (kind 0
+ * for none), a key asked twice filling both. */
+#define RD_MGET_ROWS 16
+typedef struct rd_mget_rows {
+    const rd_arg_t *keys;
+    size_t count;
+    rd_key_t rows[RD_MGET_ROWS];
+} rd_mget_rows_t;
+
+static db_status_t rd_mget_row(void *user, const db_batch_t *b, size_t row)
 {
-    size_t i;
-    db_status_t status;
-    rd_array(x->c, x->argc - 1);
-    for (i = 1; i < x->argc; i++) {
-        rd_key_t k;
-        status = rd_lookup(x->s, x->c, x->db, &x->argv[i], &k);
-        if (status != DB_OK) {
-            rd_key_free(&k);
-            return status;
-        }
-        if (k.kind == RK_STRING) rd_bulk(x->c, k.value.p ? k.value.p : "", k.value.n);
-        else rd_null(x->c);
-        rd_key_free(&k);
+    rd_mget_rows_t *m;
+    const char *p, *kp;
+    size_t n, kn, j;
+    m = (rd_mget_rows_t *)user;
+    if (!rd_cell(b, 0, row, &kp, &kn)) return DB_OK;
+    for (j = 0; j < m->count; j++) {
+        rd_key_t *k;
+        if (m->keys[j].n != kn || (kn && memcmp(m->keys[j].p, kp, kn))) continue;
+        k = &m->rows[j];
+        if (rd_cell(b, 1, row, &p, &n)) k->kind = rd_kind_of(p, n);
+        k->until = rd_cell(b, 3, row, &p, &n) ? rd_stamp_ms(p, n) : -1;
+        if (rd_cell(b, 2, row, &p, &n)) rd_bytes_add(&k->value, p, n);
     }
     return DB_OK;
+}
+
+static db_status_t rd_mget(rd_ctx_t *x)
+{
+    char pattern[64 + 3 * RD_MGET_ROWS], sql[64 + 3 * RD_MGET_ROWS + 32];
+    rd_param_t p[RD_MGET_ROWS];
+    rd_mget_rows_t m;
+    size_t i, j, n;
+    db_status_t status;
+    rd_array(x->c, x->argc - 1);
+    status = rd_ensure(x->s, x->c, x->db, RK_NONE);
+    for (i = 1; status == DB_OK && i < x->argc; i += m.count) {
+        m.keys = &x->argv[i];
+        m.count = x->argc - i < RD_MGET_ROWS ? x->argc - i : RD_MGET_ROWS;
+        memset(m.rows, 0, sizeof(m.rows));
+        strcpy(pattern, "SELECT k, kind, v, until FROM # WHERE k IN (?");
+        n = strlen(pattern);
+        for (j = 0; j < m.count; j++) {
+            m.rows[j].until = -1;
+            rd_param_key(&p[j], &m.keys[j]);
+            if (j) {
+                memcpy(pattern + n, ", ?", 3);
+                n += 3;
+            }
+        }
+        strcpy(pattern + n, ")");
+        rd_sql(sql, pattern, x->db, RK_NONE);
+        status = rd_run(x->s, x->c, sql, p, m.count, rd_mget_row, &m, NULL);
+        for (j = 0; status == DB_OK && j < m.count; j++) {
+            rd_key_t *k;
+            k = &m.rows[j];
+            if (k->value.failed) status = DB_NOMEM;
+            else if (k->kind && k->until >= 0 && k->until <= rd_now_ms()) {
+                /* Past its deadline: read again, which removes it. */
+                rd_key_free(k);
+                status = rd_lookup(x->s, x->c, x->db, &m.keys[j], k);
+            }
+            if (status != DB_OK) break;
+            if (k->kind == RK_STRING) rd_bulk(x->c, k->value.p ? k->value.p : "", k->value.n);
+            else rd_null(x->c);
+        }
+        for (j = 0; j < m.count; j++) rd_key_free(&m.rows[j]);
+    }
+    return status;
 }
 
 /* MSET's pairs from argv[i] on, count of them (2 to 16), in one statement:
@@ -2495,6 +2547,46 @@ static db_status_t rd_hsetnx(rd_ctx_t *x)
     return status;
 }
 
+/* The rows of key argv[1]'s members argv[i..i+count) (column: m, or f of
+ * a hash) in kind's table, `what` of them read (one or two byte columns,
+ * then a score where l is scored), into l: one statement, a probe of the
+ * key for each (at most 16). */
+#define RD_READ_ROWS 16
+static db_status_t rd_read_members(rd_ctx_t *x, int kind, const char *column, const char *what, size_t i,
+                                   size_t count, rd_list_t *l)
+{
+    char pattern[96 + 3 * RD_READ_ROWS], sql[96 + 3 * RD_READ_ROWS + 32];
+    rd_param_t p[1 + RD_READ_ROWS];
+    db_status_t status;
+    size_t j, n;
+    sprintf(pattern, "SELECT %s FROM @ WHERE k = ? AND %s IN (?", what, column);
+    n = strlen(pattern);
+    for (j = 1; j < count; j++) {
+        memcpy(pattern + n, ", ?", 3);
+        n += 3;
+    }
+    strcpy(pattern + n, ")");
+    rd_param_key(&p[0], &x->argv[1]);
+    for (j = 0; j < count; j++) rd_param_key(&p[1 + j], &x->argv[i + j]);
+    rd_sql(sql, pattern, x->db, kind);
+    status = rd_run(x->s, x->c, sql, p, 1 + count, rd_list_row, l, NULL);
+    if (status == DB_OK && (l->failed || l->data.failed)) status = DB_NOMEM;
+    return status;
+}
+
+/* The row of l whose first column is member a: its place, l->count for
+ * none. */
+static size_t rd_member_row(const rd_list_t *l, const rd_arg_t *a)
+{
+    const char *v;
+    size_t r, n;
+    for (r = 0; r < l->count; r++) {
+        v = rd_item(l, r, 0, &n);
+        if (n == a->n && (!n || !memcmp(v, a->p, n))) return r;
+    }
+    return l->count;
+}
+
 static db_status_t rd_hget(rd_ctx_t *x)
 {
     rd_key_t k;
@@ -2507,6 +2599,28 @@ static db_status_t rd_hget(rd_ctx_t *x)
     rd_key_free(&k);
     if (found < 0) return status;
     if (many) rd_array(x->c, x->argc - 2);
+    if (many && found && x->argc > 3) {
+        /* Up to 16 fields a statement. */
+        size_t j, r, count;
+        rd_list_t l;
+        for (i = 2; i < x->argc; i += count) {
+            count = x->argc - i < RD_READ_ROWS ? x->argc - i : RD_READ_ROWS;
+            rd_list_init(&l, 2, 0, 0);
+            status = rd_read_members(x, RK_HASH, "f", "f, v", i, count, &l);
+            for (j = i; status == DB_OK && j < i + count; j++) {
+                r = rd_member_row(&l, &x->argv[j]);
+                if (r < l.count) {
+                    const char *v;
+                    size_t n;
+                    v = rd_item(&l, r, 1, &n);
+                    rd_bulk(x->c, v, n);
+                } else rd_null(x->c);
+            }
+            rd_list_free(&l);
+            if (status != DB_OK) return status;
+        }
+        return DB_OK;
+    }
     for (i = 2; i < x->argc; i++) {
         memset(&v, 0, sizeof(v));
         got = 0;
@@ -3566,6 +3680,19 @@ static db_status_t rd_sismember(rd_ctx_t *x)
     rd_key_free(&k);
     if (found < 0) return status;
     if (many) rd_array(x->c, x->argc - 2);
+    if (many && found && x->argc > 3) {
+        /* Up to 16 members a statement. */
+        size_t j, count;
+        for (i = 2; i < x->argc; i += count) {
+            count = x->argc - i < RD_READ_ROWS ? x->argc - i : RD_READ_ROWS;
+            rd_list_init(&l, 1, 0, 0);
+            status = rd_read_members(x, RK_SET, "m", "m", i, count, &l);
+            for (j = i; status == DB_OK && j < i + count; j++) rd_int(x->c, rd_member_row(&l, &x->argv[j]) < l.count);
+            rd_list_free(&l);
+            if (status != DB_OK) return status;
+        }
+        return DB_OK;
+    }
     rd_sql(sql, "SELECT count(*) FROM @ WHERE k = ? AND m = ?", x->db, RK_SET);
     for (i = 2; i < x->argc; i++) {
         long there;
@@ -4010,6 +4137,24 @@ static db_status_t rd_zscore(rd_ctx_t *x)
     rd_key_free(&k);
     if (found < 0) return status;
     if (many) rd_array(x->c, x->argc - 2);
+    if (many && found && x->argc > 3) {
+        /* Up to 16 members a statement. */
+        size_t j, r, count;
+        rd_list_t l;
+        for (i = 2; i < x->argc; i += count) {
+            count = x->argc - i < RD_READ_ROWS ? x->argc - i : RD_READ_ROWS;
+            rd_list_init(&l, 1, 1, 0);
+            status = rd_read_members(x, RK_ZSET, "m", "m, s, inf", i, count, &l);
+            for (j = i; status == DB_OK && j < i + count; j++) {
+                r = rd_member_row(&l, &x->argv[j]);
+                if (r < l.count) rd_double(x->c, l.score[r]);
+                else rd_null(x->c);
+            }
+            rd_list_free(&l);
+            if (status != DB_OK) return status;
+        }
+        return DB_OK;
+    }
     for (i = 2; i < x->argc; i++) {
         double score;
         int got;

@@ -243,7 +243,10 @@ database loads. When WHERE has equalities between every column of an index
 and constants, parameters or outer references (correlated subqueries), the
 scan reads only that chain; the whole WHERE still runs on each candidate.
 UNIQUE constraints and unique indexes serve the same lookups through their
-maps. Without a primary-key path the planner prefers a UNIQUE key, then the
+maps. A WHERE that holds nothing but a UNIQUE key's equalities (and the
+IN list it probes) is decided by the map: its rows need no other test, so
+`HMGET` of ten fields, one statement `WHERE k = ? AND f IN (...)`, takes
+37,000 instructions instead of 66,000. Without a primary-key path the planner prefers a UNIQUE key, then the
 widest covered index. An IN list of constants or parameters (up to 64)
 on one column of a UNIQUE key, or of an index of two columns or more,
 the key's other columns equal, probes the key once for each value

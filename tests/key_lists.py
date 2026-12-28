@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """IN lists on one column of a composite UNIQUE key or index, its other
-columns equal, against sqlite3.
+columns equal, and equalities on every column of a key, against sqlite3.
 
 Each round makes a table with a UNIQUE (a, b) constraint, indexes on
 (c, b) and (b, c, a), a table with a composite PRIMARY KEY (k, m) and
 one with a TEXT PRIMARY KEY (an IN list on it alone), then runs random
 writes, in transactions that commit or roll back,
 between random queries: equalities on a key's columns but one, which
-has an IN list (repeated values, NULLs, a value of another kind), with
-other conditions or none, as SELECTs, counts, UPDATEs and DELETEs. Both
-engines must give the same rows and changes; EXPLAIN must show a
-MULTI-PROBE (a probe for each value) for a good share of them, and the
-integrity check must pass. The integer columns are INTEGER or BIGINT,
+has an IN list (repeated values, NULLs, a value of another kind) or an
+= ANY (VALUES ...) list, and equalities on all of a key's columns, with
+other conditions or none (a second equality of a key column among them:
+the probe then decides nothing alone), as SELECTs, counts, UPDATEs and
+DELETEs. Both engines must give the same rows and changes; EXPLAIN must
+show a probe of a key for a good share of them, and the integrity check
+must pass. The integer columns are INTEGER or BIGINT,
 each round's choice."""
 import ctypes as C
 import random
@@ -73,12 +75,30 @@ def write(rng):
                                                   "id %% 11 = %d" % rng.randint(0, 10)])
 
 
+def any_values(term):
+    """An IN list's term as x = ANY (VALUES (v), ...)."""
+    if " IN (" not in term:
+        return term
+    column, items = term.split(" IN (", 1)
+    return "%s = ANY (VALUES %s)" % (column, ", ".join("(%s)" % item for item in items[:-1].split(", ")))
+
+
+def sqlite_terms(sql):
+    """The SQL as sqlite3 reads it: = ANY (VALUES ...) as IN."""
+    while " = ANY (VALUES (" in sql:
+        head, tail = sql.split(" = ANY (VALUES (", 1)
+        items, rest = tail.split("))", 1)
+        sql = "%s IN (%s)%s" % (head, items.replace("), (", ", "), rest)
+    return sql
+
+
 def query(rng):
     """(sql, whether a key takes it as a probe for each listed value)."""
     a = lambda: number(rng, 6, 0.03)
     b = lambda: word(rng, 0.03)
     c = lambda: number(rng, 9, 0.03)
-    shape = rng.choice(["a=b in", "b=a in", "c=b in", "b=c in", "b=c=a in", "a=c=b in", "k=m in", "m=k in", "e in"])
+    shape = rng.choice(["a=b in", "b=a in", "c=b in", "b=c in", "b=c=a in", "a=c=b in", "k=m in", "m=k in", "e in",
+                        "a=b", "k=m", "e="])
     if shape == "a=b in":
         terms = ["a = %s" % a(), "b IN %s" % in_list(rng, b)]
     elif shape == "b=a in":
@@ -95,15 +115,28 @@ def query(rng):
         terms = ["k = %s" % word(rng, 0), "m IN %s" % in_list(rng, lambda: str(rng.randint(-2, 9)))]
     elif shape == "m=k in":
         terms = ["m = %d" % rng.randint(-2, 9), "k IN %s" % in_list(rng, lambda: word(rng, 0))]
+    elif shape == "a=b":
+        terms = ["a = %s" % a(), "b = %s" % b()]
+    elif shape == "k=m":
+        terms = ["k = %s" % word(rng, 0), "m = %d" % rng.randint(-2, 9)]
+    elif shape == "e=":
+        terms = ["e = '%s'" % rng.choice(WORDS + ["q", "qq"])]
     else:
         terms = ["e IN %s" % in_list(rng, lambda: rng.choice(["'%s'" % w for w in WORDS + ["q", "qq"]]))]
-    table = "u" if shape in ("k=m in", "m=k in") else "w" if shape == "e in" else "t"
+    table = "u" if shape in ("k=m in", "m=k in", "k=m") else "w" if shape in ("e in", "e=") else "t"
+    if rng.random() < 0.1:
+        # The same key column equal twice: values that agree or not.
+        terms.append({"t": "a = %s" % a(), "u": "m = %d" % rng.randint(-2, 9),
+                      "w": "e = '%s'" % rng.choice(WORDS)}[table])
     if rng.random() < 0.3:
         terms.append("id %% 3 <> %d" % rng.randint(0, 2) if table == "t" else "v IS NOT NULL")
     if rng.random() < 0.1 and table == "t":
         # A double beside the integers: a key the probe takes or leaves.
         terms.append("a IN (2.5, 3.0, 1)")
     rng.shuffle(terms)
+    if rng.random() < 0.2:
+        # x = ANY (VALUES (v), ...), PostgreSQL's spelling of the list.
+        terms = [any_values(term) for term in terms]
     what = rng.choice(["id", "count(*), min(id), max(id)", "id, a, b, c"]) if table == "t" else \
         rng.choice(["k, m, v", "count(*), sum(v)"]) if table == "u" else rng.choice(["e, v", "count(*), sum(v)"])
     return "SELECT %s FROM %s WHERE %s" % (what, table, " AND ".join(terms))
@@ -151,12 +184,12 @@ def main(path, rounds=10, steps=500):
             sql = query(rng)
             mine = engine.run(sql)
             assert not (isinstance(mine, tuple) and mine[0] == "error"), (r, step, sql, mine)
-            theirs = [tuple(row) for row in oracle.execute(sql).fetchall()]
+            theirs = [tuple(row) for row in oracle.execute(sqlite_terms(sql)).fetchall()]
             mine, theirs = sorted([tuple(row) for row in mine], key=repr), sorted(theirs, key=repr)
             assert mine == theirs, (r, step, sql, mine, theirs)
             checks += 1
             plan = engine.run("EXPLAIN " + sql)
-            if any("MULTI-PROBE" in str(row) for row in plan):
+            if any("UNIQUE KEY" in str(row) or "MULTI-PROBE" in str(row) for row in plan):
                 probed += 1
             if step % 50 == 0:
                 assert engine.lib.db_integrity_check(engine.db) == 0, (r, step, engine.error())
@@ -169,7 +202,7 @@ def main(path, rounds=10, steps=500):
             assert mine == theirs, (r, table)
         assert engine.lib.db_integrity_check(engine.db) == 0, (r, engine.error())
     assert probed > checks // 2, (probed, checks)
-    print("key list checks passed: %d queries (%d planned as a probe a value), %d rounds" % (checks, probed, rounds))
+    print("key list checks passed: %d queries (%d planned as a probe of a key), %d rounds" % (checks, probed, rounds))
 
 
 if __name__ == "__main__":

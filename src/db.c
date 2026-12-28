@@ -8244,6 +8244,15 @@ static db_status_t probe_auto_index(db_stmt_t *s)
     return DB_OK;
 }
 
+/* Whether a UNIQUE key's probe decides the WHERE (plan.c's key_exact):
+ * its rows need no other test, the table's own and alone, as a group's
+ * HAVING reads it. */
+static int probe_decides(const db_stmt_t *s)
+{
+    return s->rare && s->rare->key_exact && !s->table->disk && !ds_vec_size(&s->joins) &&
+           !(s->group_input && s->having);
+}
+
 /* Room for n more slots after the probe's count in index_slots. */
 static db_status_t index_room(db_stmt_t *s, size_t n)
 {
@@ -8310,6 +8319,7 @@ static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t 
     }
     if (s->db->ssi) s->ssi_keyed = 2;
     unique_slots(s);
+    if (s->unique_probe) s->probe_exact = probe_decides(s);
     return DB_OK;
 }
 
@@ -8358,6 +8368,7 @@ static db_status_t probe_index(db_stmt_t *s)
         db_unique_tag(s->unique_probe, key);
         slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
         if (slot) s->index_slots[s->probe_count++] = *slot;
+        s->probe_exact = probe_decides(s);
         return DB_OK;
     }
     n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots, s->index_capacity);

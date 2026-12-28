@@ -121,6 +121,11 @@ redis-py and redis-cli against the server ([testing](testing.md)).
   `ZREVRANGE` from an end) read only their rows, through the ordered view
   of an index on `(k, s, inf, m)` that keeps `k` and `s`; a range by rank
   far from either end reads the rows before it.
+- Commands of many keys, fields or members take up to 16 of them a
+  statement: `MSET`'s pairs and the elements of `LPUSH`, `RPUSH` and
+  `SADD` in one INSERT of many rows, those of `SREM`, `HDEL` and `ZREM`
+  in one DELETE, and `MGET`, `HMGET`, `SMISMEMBER` and `ZMSCORE` in one
+  SELECT, each an IN list that probes the key once for each value.
 - `ZUNION`, `ZINTER` and `ZDIFF` merge their inputs in member order. As
   Redis does, a union or an intersection takes its inputs smallest first,
   which decides what a sum of `inf` and `-inf` (0) gives, a weight of 0

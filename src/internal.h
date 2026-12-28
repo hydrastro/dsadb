@@ -2673,6 +2673,9 @@ typedef struct db_stmt_rare {
      * first in_values, the rest by ->next (plan_index). */
     db_expr_t *in_values;
     size_t in_key;
+    /* The WHERE is the UNIQUE key's terms alone (its columns' equalities,
+     * the IN list): the probe's rows need no other test (probe_exact). */
+    int key_exact;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)

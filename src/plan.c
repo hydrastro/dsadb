@@ -3773,6 +3773,37 @@ static void index_in_lists(const db_stmt_t *s, const db_expr_t *expr, db_expr_t 
     if (n && !lists[expr->left->index]) lists[expr->left->index] = expr->left->next;
 }
 
+/* Whether every conjunct of expr is one of the terms a UNIQUE key's probe
+ * took: an equality of one of its columns with the value it probes, or the
+ * IN list of the column it lists (lists[c] its first value). */
+static int key_terms_only(const db_expr_t *expr, db_expr_t **values, db_expr_t **lists, const size_t *columns,
+                          size_t count)
+{
+    const db_expr_t *col, *value;
+    size_t j;
+    if (!expr) return 0;
+    if (expr->op == OP_AND)
+        return key_terms_only(expr->left, values, lists, columns, count) &&
+               key_terms_only(expr->right, values, lists, columns, count);
+    col = expr->left;
+    if (!col) return 0;
+    if (expr->op == OP_EQ) {
+        value = expr->right;
+        if (col->op != OP_COLUMN) {
+            col = expr->right;
+            value = expr->left;
+        }
+        if (!col || col->op != OP_COLUMN) return 0;
+        for (j = 0; j < count; j++)
+            if (columns[j] == col->index && values[col->index] == value) return 1;
+        return 0;
+    }
+    if (!membership_list(expr) || col->op != OP_COLUMN || !lists) return 0;
+    for (j = 0; j < count; j++)
+        if (columns[j] == col->index && lists[col->index] == col->next && !values[col->index]) return 1;
+    return 0;
+}
+
 /* A key whose columns are equal but for one with an IN list: its place
  * (count when none). */
 static size_t covered_but_list(db_expr_t **values, db_expr_t **lists, const size_t *columns, size_t count)
@@ -3883,9 +3914,16 @@ static db_status_t plan_index(db_stmt_t *s)
             columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
             s->rare->in_values = lists[columns[at]];
             s->rare->in_key = at;
+            if (s->unique_probe && key_terms_only(s->where, values, lists, columns, s->unique_probe->count))
+                s->rare->key_exact = 1;
         }
     }
     if (!s->unique_probe && !s->index_probe) return DB_OK;
+    if (s->unique_probe && at == DB_NONE &&
+        key_terms_only(s->where, values, NULL, s->unique_probe->columns, s->unique_probe->count)) {
+        if (!stmt_rare(s)) return db_alloc_error(s->db);
+        s->rare->key_exact = 1;
+    }
     columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
     count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
     s->index_keys = (db_expr_t **)db_arena_alloc(s, count * sizeof(db_expr_t *));

@@ -195,6 +195,14 @@ def strings(c):
     check(c.call("TTL", "mt"), -1, "MSET drops a deadline")
     check(c.call("MSET", "m3", "x", "m3", "y", "m3", "z", "m4", "w"), "OK", "MSET of a key thrice")
     check(c.call("MGET", "m3", "m4"), [b"z", b"w"], "MSET's last value")
+    # MGET reads up to 16 keys a statement: repeats, a list, a missing key
+    # and one past its deadline among 22.
+    c.call("SET", "mx", "gone", "PX", "1")
+    time.sleep(0.01)
+    asked = ["m%d" % (i % 9) for i in range(18)] + ["ml", "nope", "mx", "m3"]
+    want = [{"m1": b"c", "m2": b"e", "m3": b"z", "m4": b"w"}.get(k, b"v%s" % k[1:].encode()) for k in asked[:18]]
+    check(c.call("MGET", *asked), want + [b"b", None, None, b"z"], "MGET of 22")
+    check(c.call("EXISTS", "mx"), 0, "MGET removes a key past its deadline")
     check(c.call("MSETNX", *["n%d" % (i // 2) if i % 2 == 0 else "w" for i in range(40)]), 1, "MSETNX of 20")
     check(c.call("MGET", "n0", "n19"), [b"w", b"w"], "MSETNX's keys")
     check(c.call("MSETNX", "n20", "x", "n3", "y"), 0, "MSETNX with a key there")
@@ -425,9 +433,15 @@ def sets(c):
     c.call("HSET", "hm", *sum([["f%d" % i, "v"] for i in range(25)], []))
     check(c.call("HDEL", "hm", *["f%d" % (i % 18) for i in range(36)]), 18, "HDEL of 36 with repeats")
     check(c.call("HLEN", "hm"), 7, "HDEL's rest")
+    check(c.call("HMGET", "hm", *["f%d" % (24 - i % 10) for i in range(20)] + ["f1", "nope"]),
+          [b"v" if 24 - i % 10 >= 18 else None for i in range(20)] + [None, None], "HMGET of 22")
+    check(c.call("SMISMEMBER", "sm", *["m%d" % i for i in range(18, 24)] + ["a", "nope", "a"] * 4),
+          [0, 0, 1, 1, 1, 0] + [1, 0, 1] * 4, "SMISMEMBER of 18")
     c.call("ZADD", "zm", *sum([[str(i), "z%d" % i] for i in range(25)], []))
     check(c.call("ZREM", "zm", *["z%d" % (24 - i) for i in range(20)] + ["z3", "nope"]), 21, "ZREM of 22")
     check(c.call("ZRANGE", "zm", 0, -1), [b"z0", b"z1", b"z2", b"z4"], "ZREM's rest")
+    check(c.call("ZMSCORE", "zm", *["z%d" % (i % 6) for i in range(18)]),
+          [None if i % 6 in (3, 5) else str(i % 6).encode() for i in range(18)], "ZMSCORE of 18")
     check(c.call("DEL", "sm", "hm", "zm"), 3, "DEL of the three")
     check(sorted(c.call("SMEMBERS", "s")), [b"a", b"b", b"c", b"d"], "SMEMBERS")
     check(c.call("SISMEMBER", "s", "a"), 1, "SISMEMBER")
