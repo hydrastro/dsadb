@@ -339,6 +339,18 @@ checks the rows, reading the stored tsvector instead of splitting each
 document again. A TSVECTOR column that holds a value that is no
 tsvector, which @@ splits as a document, makes the index give up and the
 search read the table, until the next write.
+An index on an array column answers PostgreSQL's `a @> b`, `a <@ b`
+and `a && b`, either way round, as its GIN over arrays does (`ARRAY
+SEARCH USING INDEX`): the first such search builds an inverted index of
+the rows' elements (each element that is not NULL, numbers by value, and
+a mark for an empty array), and writes are folded in at the next search.
+`@>` takes the rows with every element of b, `&&` those with one, `<@`
+those with one or none at all; the WHERE then judges them. A `b` with a
+NULL element finds nothing for `@>` and an empty one reads the table.
+On 200,000 rows of three tags each, here, `tags @> ARRAY['w5']` (200
+rows) took 64 µs instead of 28 ms and `tags && ARRAY['w5', 'w6']` 134 µs
+instead of 31 ms; building the index took the first search 94 ms.
+
 `USING GIN`, `GIST` and the other methods are accepted alike. On a paged
 table (a snapshot or a live store read paged) a `USING GIN` index's
 lexeme postings serve the same searches, reading few pages ([paged text

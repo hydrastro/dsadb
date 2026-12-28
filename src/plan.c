@@ -3259,7 +3259,10 @@ static const char *range_label(const db_stmt_t *s, char *out)
     size_t n;
     if (s->range_in) return "IN-LIST RANGE";
     if (s->range_like) return "PREFIX RANGE";
-    if (s->range_text) return s->range_text->op == OP_TS_MATCH ? "TEXT SEARCH" : "JSONB SEARCH";
+    if (s->range_text)
+        return s->range_text->op == OP_TS_MATCH ? "TEXT SEARCH" :
+               db_is_array(((const db_column_t *)ds_vec_at(&s->table->columns, s->range_index->columns[0]))->type) ?
+               "ARRAY SEARCH" : "JSONB SEARCH";
     if (!DB_RANGE_PREFIX(s)) return "RANGE";
     n = DB_RANGE_PREFIX(s) + (s->range_lower || s->range_upper);
     sprintf(out, n == 1 ? "RANGE ON %lu COLUMN" : "RANGE ON %lu COLUMNS", (unsigned long)n);
@@ -4351,6 +4354,34 @@ static db_expr_t *jsonb_match(db_stmt_t *s, db_expr_t *expr, size_t column, cons
         !reads_column(s, expr->left, column, key) || !range_operand(expr->left->next)) return NULL;
     /* @@ on a JSONB column is jsonpath's (the program reads it so too). */
     if (expr->op == OP_TS_MATCH) expr->op = OP_JSONB_PATH_MATCH;
+    return expr;
+}
+
+/* A conjunct a @> b, a <@ b or a && b (or their functions), either way
+ * round, whose a reads the array column (or the expression an index keeps
+ * in it) and whose b is fixed for one run: what an index of its elements
+ * answers (jsonb_index.c). Turned so the column comes first, as the
+ * candidates read it. */
+static db_expr_t *array_match(db_stmt_t *s, db_expr_t *expr, size_t column, const db_expr_t *key)
+{
+    db_expr_t *found, *a, *b;
+    if (expr->op == OP_AND) {
+        found = array_match(s, expr->left, column, key);
+        return found ? found : array_match(s, expr->right, column, key);
+    }
+    if ((expr->op != OP_JSONB_CONTAINS && expr->op != OP_JSONB_CONTAINED && expr->op != OP_ARRAY_CONTAINS &&
+         expr->op != OP_ARRAY_CONTAINED && expr->op != OP_ARRAY_OVERLAP) || !expr->left || !expr->left->next ||
+        expr->left->next->next) return NULL;
+    a = expr->left;
+    b = a->next;
+    if (reads_column(s, a, column, key) && range_operand(b)) return expr;
+    if (!reads_column(s, b, column, key) || !range_operand(a)) return NULL;
+    b->next = a;
+    a->next = NULL;
+    expr->left = b;
+    expr->op = expr->op == OP_JSONB_CONTAINS ? OP_JSONB_CONTAINED : expr->op == OP_JSONB_CONTAINED ? OP_JSONB_CONTAINS :
+               expr->op == OP_ARRAY_CONTAINS ? OP_ARRAY_CONTAINED : expr->op == OP_ARRAY_CONTAINED ? OP_ARRAY_CONTAINS :
+               expr->op;
     return expr;
 }
 
@@ -5448,17 +5479,19 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
         /* The search alone is the WHERE: an exact query's rows pass it. */
         s->range_index_decides = s->where == match && !ds_vec_size(&s->joins);
     }
-    /* Else a JSONB document's keys or contents (jsonb_index.c), by the
-     * same path: the candidates a text search's would take. */
+    /* Else a JSONB document's keys or contents, or an array's elements
+     * (jsonb_index.c), by the same path: the candidates a text search's
+     * would take. */
     for (i = 0; !s->range_index && i < ds_vec_size(&s->table->indexes); i++) {
         db_expr_t *match;
         const db_column_t *col;
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
         if (!ix->count || ix->columns[0] >= s->left_width) continue;
         col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
-        if (col->type != DB_JSONB) continue;
+        if (col->type != DB_JSONB && !db_is_array(col->type)) continue;
         key = column_key(keys, key_count, ix->columns[0]);
-        match = jsonb_match(s, s->where, ix->columns[0], key);
+        match = col->type == DB_JSONB ? jsonb_match(s, s->where, ix->columns[0], key) :
+                array_match(s, s->where, ix->columns[0], key);
         if (!match) continue;
         s->range_index = ix;
         s->range_text = match;

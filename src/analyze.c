@@ -1860,7 +1860,10 @@ db_status_t db_plan_costs(db_stmt_t *s)
             if (s->spatial_index) engine = "r-tree";
             else if (DB_PERIOD_INDEX(s)) engine = "interval tree";
             else if (s->range_index && s->range_text)
-                engine = s->range_text->op == OP_TS_MATCH ? "text index" : "jsonb index";
+                engine = s->range_text->op == OP_TS_MATCH ? "text index" :
+                         db_is_array(((const db_column_t *)ds_vec_at(&s->table->columns,
+                                                                       s->range_index->columns[0]))->type) ?
+                         "array index" : "jsonb index";
             else if (s->unique_probe) engine = "btree index";
             else if (ix) engine = ix->options.method == DB_METHOD_HASH ? "hash index" : "btree index";
             else if (s->lookup || s->lookup_row_id || s->probe_list || s->key_range || s->lower_id || s->upper_id)

@@ -477,6 +477,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/compression.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/background_compaction.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/jsonb.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/array_index.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/jsonpath.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/monitoring.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/parallel.py $(abspath $(PYTHON_MODULE))

@@ -1,5 +1,7 @@
 /* An index of a JSONB column's documents that answers @>, ?, ?| and ?&
- * (PostgreSQL's GIN over jsonb, as jsonb_ops and jsonb_path_ops together).
+ * (PostgreSQL's GIN over jsonb, as jsonb_ops and jsonb_path_ops together),
+ * and of an array column's elements that answers @>, <@ and && (its GIN
+ * over arrays, array_ops).
  *
  * Built when a query first asks it, and kept as an inverted index (DSA's
  * ds_inverted_index_t): a document for each row version, its terms
@@ -165,6 +167,25 @@ static void walk(terms_t *t, const db_jsonb_t *v, unsigned long path, size_t dep
     term(t, 'v', word, 8);
 }
 
+/* An array's terms: 'e' and the hash of each element that is not NULL,
+ * equal elements hashing alike (numbers by value, as GROUP BY's), and 'z'
+ * for an empty array, which <@ finds in any other. */
+static int elements(terms_t *t, db_t *db, const db_value_t *v)
+{
+    db_value_t *e;
+    size_t n, i;
+    unsigned char word[4];
+    if (db_collection_unpack(db, v, &e, &n) != DB_OK) return 0;
+    if (!n) term(t, 'z', NULL, 0);
+    for (i = 0; i < n; i++)
+        if (e[i].type != DB_NULL) {
+            put_word(word, db_tuple_hash(&e[i], 1));
+            term(t, 'e', word, 4);
+        }
+    db_free(db, e);
+    return 1;
+}
+
 /* What ? finds of a document. */
 static void keys(terms_t *t, const db_jsonb_t *v)
 {
@@ -218,15 +239,17 @@ static int json_add(struct db_index_json *x, const db_table_t *t, const db_index
           db_row_peek(x->db, (db_table_t *)t, db_slot((db_table_t *)t, slot), &x->held) : NULL;
     if (!row) return 1;
     v = &row[ix->columns[0]];
-    if (v->type != DB_JSONB) return 1;
-    db_jsonb_of(v, &root);
+    if (v->type != DB_JSONB && !db_is_array(v->type)) return 1;
     ds_vec_clear(&x->bytes);
     ds_vec_clear(&x->ends);
     g.bytes = &x->bytes;
     g.ends = &x->ends;
     g.failed = 0;
-    keys(&g, &root);
-    walk(&g, &root, DB_JSON_PATH_ROOT, 0);
+    if (v->type == DB_JSONB) {
+        db_jsonb_of(v, &root);
+        keys(&g, &root);
+        walk(&g, &root, DB_JSON_PATH_ROOT, 0);
+    } else if (!elements(&g, x->db, v)) return 0;
     doc = x->next_doc;
     if (g.failed || !tokens(&x->bytes, &x->ends, &x->tokens) ||
         ds_invidx_add(&x->inv, doc, (const ds_invidx_term_t *)ds_vec_data(&x->tokens), ds_vec_size(&x->tokens)) !=
@@ -317,6 +340,113 @@ static db_status_t json_ready(db_t *db, const db_table_t *t, db_index_t *ix)
 
 /* ---- answering ---------------------------------------------------------------------- */
 
+/* The current rows of a result's documents into index_slots, in slot
+ * order: 0 when memory runs out. */
+static int result_slots(db_stmt_t *s, struct db_index_json *x, ds_invidx_result_t *result, size_t *count)
+{
+    const size_t *doc_slot, *slot_doc;
+    size_t i, n, slot, slots, rows;
+    n = 0;
+    if (result->count > s->index_capacity) {
+        size_t *grown;
+        grown = (size_t *)db_alloc(s->db, result->count * sizeof(*grown));
+        if (!grown) {
+            ds_invidx_result_free(&x->inv, result);
+            db_clear_error(s->db);
+            return 0;
+        }
+        db_free(s->db, s->index_slots);
+        s->index_slots = grown;
+        s->index_capacity = result->count;
+    }
+    doc_slot = (const size_t *)ds_vec_data(&x->doc_slot);
+    slot_doc = (const size_t *)ds_vec_data(&x->slot_doc);
+    slots = ds_vec_size(&x->slot_doc);
+    rows = ds_vec_size(&s->table->rows);
+    for (i = 0; i < result->count; i++) {
+        /* A row written since its document was added has a later one. */
+        slot = doc_slot[result->docs[i]];
+        if (slot >= slots || slot_doc[slot] != result->docs[i] || slot >= rows || !db_slot(s->table, slot)->stored)
+            continue;
+        s->index_slots[n++] = slot;
+    }
+    ds_invidx_result_free(&x->inv, result);
+    /* Documents are added in slot order: rows written since come later. */
+    for (i = 1; i < n && s->index_slots[i - 1] < s->index_slots[i]; i++) {}
+    if (i < n) qsort(s->index_slots, n, sizeof(size_t), compare_slots);
+    *count = n;
+    return 1;
+}
+
+/* An array column's candidates for a op b, b fixed (the planner puts the
+ * column first): for @> the rows with every element of b (none when b
+ * has a NULL, every row when it is empty, which the index cannot narrow),
+ * for && those with one of them, for <@ those with one of them or none at
+ * all. Hashes may meet, so the WHERE judges them. */
+static int array_candidates(db_stmt_t *s, db_index_t *ix, int type, int op, const db_value_t *query, size_t *count)
+{
+    struct db_index_json *x;
+    ds_vec_t bytes, ends, toks;
+    ds_invidx_result_t result;
+    ds_invidx_term_t *t;
+    db_value_t parsed, *e;
+    terms_t g;
+    size_t n, i, nulls;
+    int all, ok;
+    unsigned char word[4];
+    all = op == OP_JSONB_CONTAINS || op == OP_ARRAY_CONTAINS;
+    db_value_clear(&parsed);
+    if (query->type == DB_TEXT) {
+        /* '{a,b}': as the WHERE reads it, an array of the column's type. */
+        db_column_t column;
+        memset(&column, 0, sizeof(column));
+        column.type = type;
+        if (db_collection_literal(s, &column, query->u.basic.text.data, query->u.basic.text.size, &parsed) !=
+            DB_OK) {
+            db_clear_error(s->db);
+            return 0;
+        }
+        query = &parsed;
+    }
+    if (!db_is_array(query->type) || db_collection_unpack(s->db, query, &e, &n) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    ds_vec_init(&bytes, 1, &s->db->context);
+    ds_vec_init(&ends, sizeof(size_t), &s->db->context);
+    ds_vec_init(&toks, sizeof(ds_invidx_term_t), &s->db->context);
+    g.bytes = &bytes;
+    g.ends = &ends;
+    g.failed = 0;
+    for (i = nulls = 0; i < n; i++)
+        if (e[i].type == DB_NULL) nulls++;
+        else {
+            put_word(word, db_tuple_hash(&e[i], 1));
+            term(&g, 'e', word, 4);
+        }
+    db_free(s->db, e);
+    if (op == OP_JSONB_CONTAINED || op == OP_ARRAY_CONTAINED) term(&g, 'z', NULL, 0);
+    ok = !g.failed && tokens(&bytes, &ends, &toks);
+    *count = 0;
+    if (ok && all && !ds_vec_size(&toks) && !nulls) ok = 0;
+    else if (ok && (all ? !nulls : 1) && ds_vec_size(&toks)) {
+        if (json_ready(s->db, s->table, ix) != DB_OK) ok = 0;
+        else {
+            x = ix->json;
+            t = (ds_invidx_term_t *)ds_vec_data(&toks);
+            n = ds_vec_size(&toks);
+            memset(&result, 0, sizeof(result));
+            ok = ds_invidx_boolean(&x->inv, all ? t : NULL, all ? n : 0, all ? NULL : t, all ? 0 : n, NULL, 0,
+                                   &result) == DS_OK && result_slots(s, x, &result, count);
+        }
+    }
+    ds_vec_destroy(&bytes);
+    ds_vec_destroy(&ends);
+    ds_vec_destroy(&toks);
+    if (!ok) db_clear_error(s->db);
+    return ok;
+}
+
 /* The slots of the documents with every term of one of a jsonpath's
  * clauses: 1 with them (none, when no row can answer true), 0 when the
  * index cannot narrow the rows. */
@@ -392,13 +522,17 @@ int db_json_candidates(db_stmt_t *s, db_index_t *ix, int op, const db_value_t *q
     ds_vec_t bytes, ends, toks;
     ds_invidx_result_t result;
     terms_t g;
-    const size_t *doc_slot, *slot_doc;
-    size_t i, n, slot, slots, rows;
+    size_t n;
     int any, ok;
     db_value_t parsed;
     *count = 0;
     *exact = 0;
     if (s->table->disk) return 0;
+    {
+        const db_column_t *col;
+        col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+        if (db_is_array(col->type)) return array_candidates(s, ix, col->type, op, query, count);
+    }
     if (op == OP_JSONB_PATH_EXISTS || op == OP_JSONB_PATH_MATCH || op == OP_TS_MATCH)
         return path_candidates(s, ix, op != OP_JSONB_PATH_EXISTS, query, count);
     /* A quoted string, as the WHERE reads it: a document or a path. */
@@ -475,33 +609,7 @@ int db_json_candidates(db_stmt_t *s, db_index_t *ix, int op, const db_value_t *q
         return 0;
     }
     n = 0;
-    if (result.count) {
-        if (result.count > s->index_capacity) {
-            size_t *grown;
-            grown = (size_t *)db_alloc(s->db, result.count * sizeof(*grown));
-            if (!grown) {
-                ds_invidx_result_free(&x->inv, &result);
-                db_clear_error(s->db);
-                return 0;
-            }
-            db_free(s->db, s->index_slots);
-            s->index_slots = grown;
-            s->index_capacity = result.count;
-        }
-        doc_slot = (const size_t *)ds_vec_data(&x->doc_slot);
-        slot_doc = (const size_t *)ds_vec_data(&x->slot_doc);
-        slots = ds_vec_size(&x->slot_doc);
-        rows = ds_vec_size(&s->table->rows);
-        for (i = 0; i < result.count; i++) {
-            /* A row written since its document was added has a later one. */
-            slot = doc_slot[result.docs[i]];
-            if (slot >= slots || slot_doc[slot] != result.docs[i] || slot >= rows || !db_slot(s->table, slot)->stored)
-                continue;
-            s->index_slots[n++] = slot;
-        }
-        ds_invidx_result_free(&x->inv, &result);
-        qsort(s->index_slots, n, sizeof(size_t), compare_slots);
-    }
+    if (result.count && !result_slots(s, x, &result, &n)) return 0;
     *count = n;
     *exact = op != OP_JSONB_CONTAINS;
     return 1;
@@ -519,7 +627,7 @@ db_status_t db_json_check(db_t *db, db_table_t *t, db_index_t *ix)
         const db_value_t *row;
         if (!db_slot(t, slot)->stored) continue;
         row = db_row_peek(db, t, db_slot(t, slot), &x->held);
-        if (!row || row[ix->columns[0]].type != DB_JSONB) continue;
+        if (!row || (row[ix->columns[0]].type != DB_JSONB && !db_is_array(row[ix->columns[0]].type))) continue;
         doc = slot < ds_vec_size(&x->slot_doc) ? *(size_t *)ds_vec_at(&x->slot_doc, slot) : DB_NONE;
         if (doc == DB_NONE || !ds_invidx_contains(&x->inv, doc) || *(size_t *)ds_vec_at(&x->doc_slot, doc) != slot) {
             db_row_holder_release(db, &x->held);

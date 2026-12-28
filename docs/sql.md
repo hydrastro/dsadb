@@ -2747,7 +2747,8 @@ duplicates (NULL elements alike; a multiset's order does not count) and
 order them element by element, NULLs and prefixes first. PostgreSQL's
 `a @> b`, `a <@ b` and `a && b` ask whether one array holds every
 element of the other, or shares one with it, as sets
-(compatibility.md).
+(compatibility.md); an index on the column answers them from its
+elements (performance.md).
 
 `UNNEST(c, ...) [WITH ORDINALITY] [AS] t [(names)]` in FROM lists the
 elements of each collection side by side, the shorter ones padded with
