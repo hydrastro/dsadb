@@ -3518,10 +3518,20 @@ static int membership_list(const db_expr_t *expr)
            (expr->op == OP_ANY_VALUES && expr->value.u.basic.integer == OP_EQ);
 }
 
+static db_stmt_rare_t *stmt_rare(db_stmt_t *s);
+static int range_operand(const db_expr_t *expr);
+
+/* A key value of a list: bound, or (computed) one a run computes once,
+ * as CAST(? AS INTEGER). */
+static int list_key(const db_expr_t *expr, int computed)
+{
+    return is_bound_value(expr) || (computed && range_operand(expr));
+}
+
 /* A positive tuple list on a unique key can probe any indexed component.
  * Other components remain part of the executable SQL predicate. */
 static int tuple_probe_keys(db_expr_t *expr, size_t pk, int row_id,
-                            db_expr_t **keys, size_t *n)
+                            db_expr_t **keys, size_t *n, int computed)
 {
     size_t width, col, pos;
     db_expr_t *arg;
@@ -3532,7 +3542,7 @@ static int tuple_probe_keys(db_expr_t *expr, size_t pk, int row_id,
     if (col == width) return 0;
     for (pos = col + width; pos < expr->index; pos += width) {
         arg = advance_operand(arg, width);
-        if (!is_bound_value(arg)) return 0;
+        if (!list_key(arg, computed)) return 0;
         if (keys) keys[*n] = arg;
         (*n)++;
     }
@@ -3540,38 +3550,38 @@ static int tuple_probe_keys(db_expr_t *expr, size_t pk, int row_id,
 }
 
 static int collect_probe_keys(db_expr_t *expr, size_t pk, int row_id,
-                              db_expr_t **keys, size_t *n, int *residual)
+                              db_expr_t **keys, size_t *n, int *residual, int computed)
 {
     db_expr_t *col, *arg;
     if (expr->op == OP_OR)
-        return collect_probe_keys(expr->left, pk, row_id, keys, n, residual) &&
-               collect_probe_keys(expr->right, pk, row_id, keys, n, residual);
+        return collect_probe_keys(expr->left, pk, row_id, keys, n, residual, computed) &&
+               collect_probe_keys(expr->right, pk, row_id, keys, n, residual, computed);
     if (expr->op == OP_ROW_ANY && expr->value.u.row_test.comparison == OP_EQ) {
         *residual = 1;
-        return tuple_probe_keys(expr, pk, row_id, keys, n);
+        return tuple_probe_keys(expr, pk, row_id, keys, n, computed);
     }
     if (expr->op == OP_AND) {
         size_t count;
         count = 0;
         *residual = 1;
-        if (collect_probe_keys(expr->left, pk, row_id, NULL, &count, residual)) {
+        if (collect_probe_keys(expr->left, pk, row_id, NULL, &count, residual, computed)) {
             if (!keys) { *n += count; return 1; }
-            return collect_probe_keys(expr->left, pk, row_id, keys, n, residual);
+            return collect_probe_keys(expr->left, pk, row_id, keys, n, residual, computed);
         }
-        return collect_probe_keys(expr->right, pk, row_id, keys, n, residual);
+        return collect_probe_keys(expr->right, pk, row_id, keys, n, residual, computed);
     }
     col = expr->left;
     if (expr->op == OP_EQ || expr->op == OP_NOT_DISTINCT) {
         arg = expr->right;
-        if (is_bound_value(col)) { col = expr->right; arg = expr->left; }
-        if (!probe_column(col, pk, row_id) || !is_bound_value(arg)) return 0;
+        if (list_key(col, computed)) { col = expr->right; arg = expr->left; }
+        if (!probe_column(col, pk, row_id) || !list_key(arg, computed)) return 0;
         if (keys) keys[*n] = arg;
         (*n)++;
         return 1;
     }
     if (!membership_list(expr) || !probe_column(col, pk, row_id)) return 0;
     for (arg = col->next; arg; arg = arg->next) {
-        if (!is_bound_value(arg)) return 0;
+        if (!list_key(arg, computed)) return 0;
         if (keys) keys[*n] = arg;
         (*n)++;
     }
@@ -3580,11 +3590,14 @@ static int collect_probe_keys(db_expr_t *expr, size_t pk, int row_id,
 
 static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
 {
-    int row_id = 0, residual = 0;
-    size_t n = 0, pk = 0;
+    int row_id = 0, residual = 0, computed;
+    size_t n = 0, pk = 0, i;
     db_status_t status;
     if (!expr || s->lookup || s->probe_list || !s->table || s->info || s->series ||
         s->preserves_right) return DB_OK;
+    /* A resident table's keys may be computed once a run (db.c's
+     * probe_membership evaluates them); a paged one's are bound. */
+    computed = !s->table->disk;
     if (expr->op == OP_AND) {
         status = plan_membership(s, expr->left);
         return status == DB_OK ? plan_membership(s, expr->right) : status;
@@ -3595,7 +3608,7 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
         if (!row_id && (pk == DB_NONE || (s->table->disk && !db_disk_keys_ordered(s->table) && !db_disk_indexed(s->table)))) continue;
         n = 0;
         residual = 0;
-        if (collect_probe_keys(expr, pk, row_id, NULL, &n, &residual) && n) break;
+        if (collect_probe_keys(expr, pk, row_id, NULL, &n, &residual, computed) && n) break;
     }
     if (row_id > 1) return DB_OK;
     if (n > DB_NONE/sizeof(size_t) || n > DB_NONE/sizeof(db_expr_t *))
@@ -3606,7 +3619,17 @@ static db_status_t plan_membership(db_stmt_t *s, db_expr_t *expr)
     s->probe_row_id = row_id;
     s->probe_exact = !residual && expr == s->where && !s->table->disk && !ds_vec_size(&s->joins);
     s->probe_keys = 0;
-    collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys, &residual);
+    collect_probe_keys(expr, pk, row_id, s->probe_list, &s->probe_keys, &residual, computed);
+    for (i = 0; i < s->probe_keys; i++) {
+        if (is_bound_value(s->probe_list[i])) continue;
+        if (!stmt_rare(s)) return db_alloc_error(s->db);
+        if (!s->rare->member_programs) {
+            s->rare->member_programs = (db_program_t **)db_arena_alloc(s, s->probe_keys * sizeof(db_program_t *));
+            if (!s->rare->member_programs) return db_alloc_error(s->db);
+        }
+        status = program_new(s, s->probe_list[i], &s->rare->member_programs[i], 0, 0);
+        if (status != DB_OK) return status;
+    }
     return DB_OK;
 }
 
@@ -3715,6 +3738,8 @@ static int same_tree(const db_stmt_t *s, const db_expr_t *a, const db_expr_t *b,
     return same_tree(s, a->right, b->right, depth + 1);
 }
 
+/* Each column's value an equality of the WHERE gives it: bound, or
+ * computed once a run (range_operand: CAST(? AS UUID), lower(?)). */
 static void index_equalities(db_stmt_t *s, db_expr_t *expr, db_expr_t **values, const hidden_key_t *keys,
                              size_t key_count)
 {
@@ -3734,15 +3759,47 @@ static void index_equalities(db_stmt_t *s, db_expr_t *expr, db_expr_t **values, 
         /* An expression index's expression = value. */
         for (k = 0; k < key_count; k++) {
             if (values[keys[k].column]) continue;
-            if (is_bound_value(expr->right) && same_tree(s, expr->left, keys[k].expr, 0))
+            if (range_operand(expr->right) && same_tree(s, expr->left, keys[k].expr, 0))
                 values[keys[k].column] = expr->right;
-            else if (is_bound_value(expr->left) && same_tree(s, expr->right, keys[k].expr, 0))
+            else if (range_operand(expr->left) && same_tree(s, expr->right, keys[k].expr, 0))
                 values[keys[k].column] = expr->left;
         }
         return;
     }
-    if (column->index >= s->left_width || !is_bound_value(value)) return;
+    if (column->index >= s->left_width || !range_operand(value)) return;
     if (!values[column->index]) values[column->index] = value;
+}
+
+/* The programs of a probe's computed values: each run evaluates them
+ * before it probes (db.c's probe_index). */
+static db_status_t probe_programs(db_stmt_t *s, size_t count)
+{
+    db_expr_t *v;
+    size_t j, n;
+    db_status_t status;
+    for (j = n = 0; j < count; j++)
+        if (s->index_keys[j] && !is_bound_value(s->index_keys[j])) n++;
+    for (v = s->rare ? s->rare->in_values : NULL; v; v = v->next)
+        if (!is_bound_value(v)) n++;
+    if (!n) return DB_OK;
+    if (!stmt_rare(s)) return db_alloc_error(s->db);
+    s->rare->key_programs = (db_program_t **)db_arena_alloc(s, count * sizeof(db_program_t *));
+    if (!s->rare->key_programs) return db_alloc_error(s->db);
+    for (j = 0; j < count; j++)
+        if (s->index_keys[j] && !is_bound_value(s->index_keys[j])) {
+            status = program_new(s, s->index_keys[j], &s->rare->key_programs[j], 0, 0);
+            if (status != DB_OK) return status;
+        }
+    for (v = s->rare->in_values, n = 0; v; v = v->next) n++;
+    if (!n) return DB_OK;
+    s->rare->list_programs = (db_program_t **)db_arena_alloc(s, n * sizeof(db_program_t *));
+    if (!s->rare->list_programs) return db_alloc_error(s->db);
+    for (v = s->rare->in_values, j = 0; v; v = v->next, j++)
+        if (!is_bound_value(v)) {
+            status = program_new(s, v, &s->rare->list_programs[j], 0, 0);
+            if (status != DB_OK) return status;
+        }
+    return DB_OK;
 }
 
 static int covered(db_expr_t **values, const size_t *columns, size_t count)
@@ -3752,10 +3809,9 @@ static int covered(db_expr_t **values, const size_t *columns, size_t count)
     return 1;
 }
 
-static db_stmt_rare_t *stmt_rare(db_stmt_t *s);
-
 /* The WHERE's conjuncts that are IN lists of a plain column, of up to 64
- * values fixed for the execution: lists[c] the first value for column c. */
+ * values fixed for the execution (bound or computed once a run): lists[c]
+ * the first value for column c. */
 static void index_in_lists(const db_stmt_t *s, const db_expr_t *expr, db_expr_t **lists)
 {
     const db_expr_t *arg;
@@ -3769,7 +3825,7 @@ static void index_in_lists(const db_stmt_t *s, const db_expr_t *expr, db_expr_t 
     if (!membership_list(expr) || !expr->left || expr->left->op != OP_COLUMN || expr->left->index >= s->left_width)
         return;
     for (n = 0, arg = expr->left->next; arg; arg = arg->next)
-        if (!is_bound_value(arg) || ++n > 64) return;
+        if (!range_operand(arg) || ++n > 64) return;
     if (n && !lists[expr->left->index]) lists[expr->left->index] = expr->left->next;
 }
 
@@ -3929,7 +3985,7 @@ static db_status_t plan_index(db_stmt_t *s)
     s->index_keys = (db_expr_t **)db_arena_alloc(s, count * sizeof(db_expr_t *));
     if (!s->index_keys) return db_alloc_error(s->db);
     for (j = 0; j < count; j++) s->index_keys[j] = values[columns[j]];
-    return DB_OK;
+    return probe_programs(s, count);
 }
 
 /* Whether an index's ordered view (index.c) can serve a column: its

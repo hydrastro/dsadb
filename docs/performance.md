@@ -240,14 +240,22 @@ A secondary index maps the hash of its key columns to a chain of the rows
 holding that key, kept current by every INSERT, UPDATE, DELETE, upsert,
 MERGE, TRUNCATE, VACUUM and ROLLBACK, and rebuilt from the rows when a
 database loads. When WHERE has equalities between every column of an index
-and constants, parameters or outer references (correlated subqueries), the
-scan reads only that chain; the whole WHERE still runs on each candidate.
+and constants, parameters, outer references (correlated subqueries) or
+values a run computes once from them, the scan reads only that chain; the
+whole WHERE still runs on each candidate. A computed value is one such as
+`CAST(? AS UUID)`, `?::text`, `lower(?)` or `? + 1`, which is worked out
+before the probe (a failure leaves the WHERE to meet it as a scan would);
+one that changes from row to row (random(), uuid(), user functions) is not
+probed. ORMs and drivers write such casts: on 100,000 rows keyed by UUID,
+`WHERE id = ?::uuid` took 2.1 µs instead of 10.7 ms, and `WHERE id IN
+(?::int, ?::int, ?::int)` on an INTEGER key 1.2 µs instead of 14.7 ms.
 UNIQUE constraints and unique indexes serve the same lookups through their
 maps. A WHERE that holds nothing but a UNIQUE key's equalities (and the
 IN list it probes) is decided by the map: its rows need no other test, so
 `HMGET` of ten fields, one statement `WHERE k = ? AND f IN (...)`, takes
-37,000 instructions instead of 66,000. Without a primary-key path the planner prefers a UNIQUE key, then the
-widest covered index. An IN list of constants or parameters (up to 64)
+37,000 instructions instead of 66,000. Without a primary-key path the
+planner prefers a UNIQUE key, then the widest covered index. An IN list of
+constants, parameters or computed values (up to 64)
 on one column of a UNIQUE key, or of an index of two columns or more,
 the key's other columns equal, probes the key once for each value
 (`MULTI-PROBE`, PostgreSQL's array scan of an index); NULLs in the list

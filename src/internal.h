@@ -2676,6 +2676,10 @@ typedef struct db_stmt_rare {
     /* The WHERE is the UNIQUE key's terms alone (its columns' equalities,
      * the IN list): the probe's rows need no other test (probe_exact). */
     int key_exact;
+    /* Programs of the probe's computed values (CAST(? AS UUID), lower(?)),
+     * NULL for a bound one: index_keys' parallel, the IN list's, and
+     * probe_list's (a primary key's list). */
+    db_program_t **key_programs, **list_programs, **member_programs;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)

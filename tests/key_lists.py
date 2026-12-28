@@ -8,7 +8,8 @@ one with a TEXT PRIMARY KEY (an IN list on it alone), then runs random
 writes, in transactions that commit or roll back,
 between random queries: equalities on a key's columns but one, which
 has an IN list (repeated values, NULLs, a value of another kind) or an
-= ANY (VALUES ...) list, and equalities on all of a key's columns, with
+= ANY (VALUES ...) list, and equalities on all of a key's columns, some
+values computed (CAST(... AS INTEGER), lower(...), || ''), with
 other conditions or none (a second equality of a key column among them:
 the probe then decides nothing alone), as SELECTs, counts, UPDATEs and
 DELETEs. Both engines must give the same rows and changes; EXPLAIN must
@@ -31,6 +32,16 @@ def number(rng, high, null=0.1):
 
 def word(rng, null=0.1):
     return "NULL" if rng.random() < null else "'%s'" % rng.choice(WORDS)
+
+
+def computed(rng, value, text):
+    """The value, or (a quarter of the time) an expression of it that a
+    run computes once: what a probe then evaluates before it looks."""
+    if rng.random() >= 0.25:
+        return value
+    if text:
+        return rng.choice(["lower(%s)", "(%s || '')", "CAST(%s AS TEXT)", "upper(%s)"]) % value
+    return rng.choice(["CAST(%s AS INTEGER)", "(%s + 0)", "abs(%s)"]) % value
 
 
 def in_list(rng, value):
@@ -75,28 +86,38 @@ def write(rng):
                                                   "id %% 11 = %d" % rng.randint(0, 10)])
 
 
+def items_of(text):
+    """The comma-separated items of a list's text, commas inside
+    parentheses or quotes kept."""
+    items, depth, quoted, start = [], 0, False, 0
+    for i, ch in enumerate(text):
+        if ch == "'":
+            quoted = not quoted
+        elif not quoted and ch == "(":
+            depth += 1
+        elif not quoted and ch == ")":
+            depth -= 1
+        elif not quoted and ch == "," and depth == 0:
+            items.append(text[start:i].strip())
+            start = i + 1
+    items.append(text[start:].strip())
+    return items
+
+
 def any_values(term):
     """An IN list's term as x = ANY (VALUES (v), ...)."""
     if " IN (" not in term:
         return term
     column, items = term.split(" IN (", 1)
-    return "%s = ANY (VALUES %s)" % (column, ", ".join("(%s)" % item for item in items[:-1].split(", ")))
-
-
-def sqlite_terms(sql):
-    """The SQL as sqlite3 reads it: = ANY (VALUES ...) as IN."""
-    while " = ANY (VALUES (" in sql:
-        head, tail = sql.split(" = ANY (VALUES (", 1)
-        items, rest = tail.split("))", 1)
-        sql = "%s IN (%s)%s" % (head, items.replace("), (", ", "), rest)
-    return sql
+    return "%s = ANY (VALUES %s)" % (column, ", ".join("(%s)" % item for item in items_of(items[:-1])))
 
 
 def query(rng):
-    """(sql, whether a key takes it as a probe for each listed value)."""
-    a = lambda: number(rng, 6, 0.03)
-    b = lambda: word(rng, 0.03)
-    c = lambda: number(rng, 9, 0.03)
+    """The SELECT, and the same as sqlite3 reads it (IN lists for the
+    = ANY (VALUES ...) ones)."""
+    a = lambda: computed(rng, number(rng, 6, 0.03), False)
+    b = lambda: computed(rng, word(rng, 0.03), True)
+    c = lambda: computed(rng, number(rng, 9, 0.03), False)
     shape = rng.choice(["a=b in", "b=a in", "c=b in", "b=c in", "b=c=a in", "a=c=b in", "k=m in", "m=k in", "e in",
                         "a=b", "k=m", "e="])
     if shape == "a=b in":
@@ -112,17 +133,21 @@ def query(rng):
     elif shape == "a=c=b in":
         terms = ["a = %s" % a(), "c = %s" % c(), "b IN %s" % in_list(rng, b)]
     elif shape == "k=m in":
-        terms = ["k = %s" % word(rng, 0), "m IN %s" % in_list(rng, lambda: str(rng.randint(-2, 9)))]
+        terms = ["k = %s" % computed(rng, word(rng, 0), True),
+                 "m IN %s" % in_list(rng, lambda: computed(rng, str(rng.randint(-2, 9)), False))]
     elif shape == "m=k in":
-        terms = ["m = %d" % rng.randint(-2, 9), "k IN %s" % in_list(rng, lambda: word(rng, 0))]
+        terms = ["m = %s" % computed(rng, str(rng.randint(-2, 9)), False),
+                 "k IN %s" % in_list(rng, lambda: computed(rng, word(rng, 0), True))]
     elif shape == "a=b":
         terms = ["a = %s" % a(), "b = %s" % b()]
     elif shape == "k=m":
-        terms = ["k = %s" % word(rng, 0), "m = %d" % rng.randint(-2, 9)]
+        terms = ["k = %s" % computed(rng, word(rng, 0), True),
+                 "m = %s" % computed(rng, str(rng.randint(-2, 9)), False)]
     elif shape == "e=":
-        terms = ["e = '%s'" % rng.choice(WORDS + ["q", "qq"])]
+        terms = ["e = %s" % computed(rng, "'%s'" % rng.choice(WORDS + ["q", "qq"]), True)]
     else:
-        terms = ["e IN %s" % in_list(rng, lambda: rng.choice(["'%s'" % w for w in WORDS + ["q", "qq"]]))]
+        terms = ["e IN %s" % in_list(rng, lambda: computed(rng, rng.choice(["'%s'" % w for w in WORDS + ["q", "qq"]]),
+                                                            True))]
     table = "u" if shape in ("k=m in", "m=k in", "k=m") else "w" if shape in ("e in", "e=") else "t"
     if rng.random() < 0.1:
         # The same key column equal twice: values that agree or not.
@@ -134,12 +159,14 @@ def query(rng):
         # A double beside the integers: a key the probe takes or leaves.
         terms.append("a IN (2.5, 3.0, 1)")
     rng.shuffle(terms)
+    theirs = " AND ".join(terms)
     if rng.random() < 0.2:
         # x = ANY (VALUES (v), ...), PostgreSQL's spelling of the list.
         terms = [any_values(term) for term in terms]
     what = rng.choice(["id", "count(*), min(id), max(id)", "id, a, b, c"]) if table == "t" else \
         rng.choice(["k, m, v", "count(*), sum(v)"]) if table == "u" else rng.choice(["e, v", "count(*), sum(v)"])
-    return "SELECT %s FROM %s WHERE %s" % (what, table, " AND ".join(terms))
+    return ("SELECT %s FROM %s WHERE %s" % (what, table, " AND ".join(terms)),
+            "SELECT %s FROM %s WHERE %s" % (what, table, theirs))
 
 
 def main(path, rounds=10, steps=500):
@@ -181,10 +208,10 @@ def main(path, rounds=10, steps=500):
                     oracle.execute(end)
                     in_transaction = False
                 continue
-            sql = query(rng)
+            sql, oracle_sql = query(rng)
             mine = engine.run(sql)
             assert not (isinstance(mine, tuple) and mine[0] == "error"), (r, step, sql, mine)
-            theirs = [tuple(row) for row in oracle.execute(sqlite_terms(sql)).fetchall()]
+            theirs = [tuple(row) for row in oracle.execute(oracle_sql).fetchall()]
             mine, theirs = sorted([tuple(row) for row in mine], key=repr), sorted(theirs, key=repr)
             assert mine == theirs, (r, step, sql, mine, theirs)
             checks += 1

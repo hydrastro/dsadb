@@ -2058,8 +2058,11 @@ static db_status_t global_group(db_stmt_t *s)
     state = (db_value_t *)db_calloc(s->db, 1, s->aggregate_state_bytes);
     if (!state) return db_alloc_error(s->db);
     init_aggregates(s, state);
+    /* A probe that reads every row this run (scan_fallback: a DOUBLE key
+     * several integer keys round to) counts nothing from its slots: the
+     * rows come through source_next, the WHERE deciding. */
     if (!s->series && s->table && (!s->predicate || s->probe_exact || s->range_index_decides) &&
-        !ds_vec_size(&s->joins)) {
+        !ds_vec_size(&s->joins) && !s->scan_fallback) {
         status = metadata_group(s, state);
         if (status != DB_DONE) {
             if (status == DB_OK) status = finish_group(s, s->null_keys, state);
@@ -2093,7 +2096,7 @@ static db_status_t global_group(db_stmt_t *s)
      * directly: resident slots as left_next chooses them, or page rows; a
      * WHERE runs through db_test as it would in source_next. */
     if (!s->series && s->table && !ds_vec_size(&s->joins) && ds_vec_size(&s->aggregates) == 1 &&
-        !(s->table->disk && s->count_blocks)) {
+        !(s->table->disk && s->count_blocks) && !s->scan_fallback) {
         db_aggregate_t *agg;
         db_instruction_t *ins;
         agg = (db_aggregate_t *)ds_vec_data(&s->aggregates);

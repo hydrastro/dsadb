@@ -7800,6 +7800,8 @@ static int compare_probe_values(const void *a, const void *b)
     return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
 }
 
+static int run_operand(db_stmt_t *s, const db_expr_t *expr, db_program_t *program, db_value_t *out);
+
 static db_status_t probe_membership(db_stmt_t *s)
 {
     db_value_t v;
@@ -7826,7 +7828,14 @@ static db_status_t probe_membership(db_stmt_t *s)
     if (s->table->disk && !s->probe_row_id && !s->probe_values)
         s->probe_values = (db_value_t *)db_arena_alloc(s, s->probe_keys * sizeof(db_value_t));
     for (i = 0; i < s->probe_keys; i++) {
-        v = bound_value(s, s->probe_list[i]);
+        if (!run_operand(s, s->probe_list[i], s->rare && s->rare->member_programs ? s->rare->member_programs[i] :
+                         NULL, &v)) {
+            /* A computed key that fails: every row, the WHERE meeting
+             * the failure. */
+            s->scan_fallback = 1;
+            s->probe_count = 0;
+            return DB_OK;
+        }
         /* SERIALIZABLE holds each key listed (ssi.c). */
         if (s->db->ssi && !s->probe_row_id) db_ssi_read_primary(s->db, s->table, &v);
         slot = probe_slot(s, &v);
@@ -8277,12 +8286,13 @@ static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t 
     const db_expr_t *v;
     const size_t *slot;
     db_status_t status;
-    size_t i, n, at;
+    size_t i, n, at, place;
     at = s->rare->in_key;
     for (i = 0; i < count; i++)
         if (i != at && key[i].type == DB_NULL) return DB_OK;
-    for (v = s->rare->in_values; v; v = v->next) {
-        key[at] = bound_value(s, v);
+    for (v = s->rare->in_values, place = 0; v; v = v->next, place++) {
+        /* A computed value is used before the next is computed. */
+        if (!run_operand(s, v, s->rare->list_programs ? s->rare->list_programs[place] : NULL, &key[at])) break;
         if (key[at].type == DB_NULL) continue;
         if (!db_index_key_usable(s->table, columns, count, key)) break;
         if (s->unique_probe) {
@@ -8324,7 +8334,9 @@ static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t 
 }
 
 /* Candidates from a UNIQUE map or a secondary index, in slot order. A key
- * whose hash could disagree with the stored cells falls back to a scan. */
+ * whose hash could disagree with the stored cells falls back to a scan,
+ * as does a computed value whose evaluation fails (the WHERE then meets
+ * the failure). */
 static db_status_t probe_index(db_stmt_t *s)
 {
     db_value_t key[DB_MAX_COLUMNS];
@@ -8332,11 +8344,25 @@ static db_status_t probe_index(db_stmt_t *s)
     size_t count, i, n;
     columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
     count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
-    for (i = 0; i < count; i++)
-        if (s->index_keys[i]) key[i] = bound_value(s, s->index_keys[i]);
-        else db_value_clear(&key[i]);
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
+    for (i = 0; i < count; i++) {
+        db_program_t *program;
+        program = s->rare && s->rare->key_programs ? s->rare->key_programs[i] : NULL;
+        if (!s->index_keys[i]) db_value_clear(&key[i]);
+        else if (!program) key[i] = bound_value(s, s->index_keys[i]);
+        else {
+            /* Its text kept apart from the next evaluation's. */
+            if (!run_operand(s, s->index_keys[i], program, &key[i])) return DB_OK;
+            if (db_is_string(key[i].type) && key[i].u.basic.text.size) {
+                char *copy;
+                copy = (char *)db_text_alloc(s, key[i].u.basic.text.size);
+                if (!copy) return db_alloc_error(s->db);
+                memcpy(copy, key[i].u.basic.text.data, key[i].u.basic.text.size);
+                key[i].u.basic.text.data = copy;
+            }
+        }
+    }
     if (!s->rare || !s->rare->in_values) {
         if (!db_index_key_usable(s->table, columns, count, key)) return DB_OK;
     }
@@ -10891,7 +10917,8 @@ static void ssi_reads(db_stmt_t *s, const db_value_t *lookup)
     size_t i;
     db = s->db;
     if (s->table && !s->left_derived && !s->series && ssi_reads_table(s)) {
-        if (s->kind == ST_INSERT) db_ssi_read_table(db, s->table);
+        /* A probe that read every row (scan_fallback) read the table. */
+        if (s->kind == ST_INSERT || s->scan_fallback) db_ssi_read_table(db, s->table);
         else if (lookup && !s->lookup_row_id) db_ssi_read_primary(db, s->table, lookup);
         else if (s->ssi_keyed == 1) db_ssi_read_key(db, s->table, s->ssi_list, s->ssi_hash);
         else if (s->ssi_keyed != 2) db_ssi_read_table(db, s->table);
@@ -11141,7 +11168,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
      * source ordinal equals the output ordinal before projection. */
     if (stmt->offset && stmt->kind == ST_SELECT && !stmt->explain_only && !stmt->windowed &&
         stmt->table && !stmt->table->disk && !stmt->series && !stmt->grouped &&
-        !stmt->distinct && !ds_vec_size(&stmt->joins) && !ds_vec_size(&stmt->order) &&
+        !stmt->distinct && !ds_vec_size(&stmt->joins) && !ds_vec_size(&stmt->order) && !stmt->scan_fallback &&
         (stmt->probe_exact || (!stmt->where && !stmt->table->holes))) {
         stmt->position = stmt->offset;
         stmt->matched = stmt->offset;
