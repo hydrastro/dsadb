@@ -1964,12 +1964,13 @@ typedef enum db_kind {
     ST_DISCARD                     /* DISCARD ALL, PLANS, SEQUENCES, TEMP: prepare_name names which. */
 } db_kind_t;
 
-/* Privileges (SQL:2023 12.3): what GRANT names, as bits. */
+/* Privileges (SQL:2023 12.3): what GRANT names, as bits. CREATE is a
+ * schema's, as PostgreSQL grants it. */
 enum {
     PRIV_SELECT = 1, PRIV_INSERT = 2, PRIV_UPDATE = 4, PRIV_DELETE = 8, PRIV_REFERENCES = 16,
-    PRIV_TRIGGER = 32, PRIV_USAGE = 64, PRIV_EXECUTE = 128
+    PRIV_TRIGGER = 32, PRIV_USAGE = 64, PRIV_EXECUTE = 128, PRIV_CREATE = 256
 };
-#define PRIV_COUNT 8
+#define PRIV_COUNT 9
 enum { AUTH_GRANT, AUTH_REVOKE, AUTH_CREATE_ROLE, AUTH_DROP_ROLE, AUTH_CHECK_ROLE };
 
 /* GRANT, REVOKE, CREATE ROLE and DROP ROLE (12.2-12.7), as read. */
@@ -1980,8 +1981,18 @@ typedef struct db_grant_stmt {
     int cascade;                   /* REVOKE ... CASCADE. */
     int granted_by;                /* 0; 1 CURRENT_USER; 2 CURRENT_ROLE (also CREATE ROLE's WITH ADMIN). */
     int all;                       /* ALL PRIVILEGES. */
-    char kind;                     /* 'T' table or view, 'S' sequence, 'D' domain, 'F' function. */
-    char *object;                  /* Its catalog key. */
+    char kind;                     /* 'T' table or view, 'S' sequence, 'D' domain, 'F' function, 'N' schema. */
+    char *object;                  /* Its catalog key (a schema's: "s."). */
+    /* PostgreSQL's ON ALL {TABLES | ...} IN SCHEMA s, ...: the schemas'
+     * keys, each object of kind in them; FUNCTIONS 1, PROCEDURES 2 and
+     * ROUTINES 3. */
+    char **schemas;
+    size_t schema_count;
+    int routines;
+    /* ALTER DEFAULT PRIVILEGES: what objects of kind get when the roles
+     * in names (none: the session's) create them, in schemas (none: in
+     * any). */
+    int defaults;
     size_t count;                  /* Privileges named, each with its columns (none: the object's). */
     int privileges[PRIV_COUNT];
     char **columns[PRIV_COUNT];
@@ -4785,6 +4796,14 @@ db_status_t db_auth_each_grant(db_t *db, db_auth_grant_row_t row, void *user);
 db_status_t db_auth_each_role(db_t *db, int kind, db_auth_role_row_t row, void *user);
 int db_auth_visible(db_t *db, const db_table_t *t);
 int db_auth_present(db_t *db);
+/* ALTER DEFAULT PRIVILEGES: whether any are set, and granting them on a
+ * new object (kind 'T', 'S', 'F', 'D' or 'N'). Each default of the
+ * dump's, as ALTER DEFAULT PRIVILEGES writes it. */
+int db_auth_defaults_present(db_t *db);
+db_status_t db_auth_defaults_apply(db_t *db, const char *key, char kind);
+typedef db_status_t (*db_auth_default_row_t)(db_t *db, void *user, const char *creator, const char *schema,
+                                             char kind, const char *grantee, const char *privilege, int grantable);
+db_status_t db_auth_each_default(db_t *db, db_auth_default_row_t row, void *user);
 
 /* collection.c: arrays and multisets. */
 int db_collection_valid(int type, const char *data, size_t size);

@@ -356,6 +356,11 @@ CREATE UNIQUE INDEX once_tag ON once (tag) NULLS NOT DISTINCT;
 INSERT INTO once VALUES (1, NULL);
 CREATE FUNCTION upto(n INTEGER) RETURNS TABLE (k INTEGER) BEGIN
   DECLARE i INTEGER DEFAULT 0; WHILE i < n DO SET i = i + 1; SET k = i; RETURN NEXT; END WHILE; END;
+GRANT USAGE ON SCHEMA sales TO reader;
+GRANT CREATE ON SCHEMA sales TO writer WITH GRANT OPTION;
+ALTER DEFAULT PRIVILEGES IN SCHEMA sales GRANT SELECT ON TABLES TO reader;
+ALTER DEFAULT PRIVILEGES FOR ROLE writer GRANT USAGE ON SEQUENCES TO PUBLIC;
+CREATE TABLE sales.returns (id INTEGER);
 CREATE TEMPORARY TABLE scratch (x INTEGER);
 INSERT INTO scratch VALUES (1);
 """
@@ -383,7 +388,11 @@ def fixed(dsadb, cli, work):
                    'ALTER SEQUENCE "ticket_numbers" OWNED BY "tickets"."no"', 'CREATE SCHEMA "moved" AUTHORIZATION "reader"',
                    'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', "word TEXT DEFAULT 'hi', n INTEGER = order_count()",
                    'CREATE UNIQUE INDEX "once_tag" ON "once" ("tag") NULLS NOT DISTINCT',
-                   'COMMENT ON TYPE "mood" IS', 'GRANT USAGE ON TYPE "mood" TO PUBLIC', '"email" TEXT COLLATE NOCASE'):
+                   'COMMENT ON TYPE "mood" IS', 'GRANT USAGE ON TYPE "mood" TO PUBLIC', '"email" TEXT COLLATE NOCASE',
+                   'GRANT USAGE ON SCHEMA "sales" TO "reader"', 'GRANT CREATE ON SCHEMA "sales" TO "writer" WITH GRANT',
+                   'ALTER DEFAULT PRIVILEGES FOR ROLE "dsadb" IN SCHEMA "sales" GRANT SELECT ON TABLES TO "reader"',
+                   'ALTER DEFAULT PRIVILEGES FOR ROLE "writer" GRANT USAGE ON SEQUENCES TO PUBLIC',
+                   'GRANT SELECT ON TABLE "sales"."returns" TO "reader"'):
         check(needle in text, True, needle)
     check("scratch" in text, False, "temporary tables are left out")
     again = reload(dsadb, cli, work, text, "fixed-again")

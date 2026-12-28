@@ -2917,6 +2917,31 @@ persist in snapshots, live logs and paged reads.
 `administrable_role_authorizations`, each with the grants made to or by
 the session's identifiers (all of them for `dsadb`); its other views
 list only objects the session owns or holds a privilege on.
+
+PostgreSQL's forms work as well:
+
+```sql
+GRANT USAGE ON SCHEMA shop TO clerk;
+GRANT SELECT ON ALL TABLES IN SCHEMA shop TO clerk;   -- each one there now
+ALTER DEFAULT PRIVILEGES IN SCHEMA shop GRANT SELECT ON TABLES TO clerk;
+ALTER DEFAULT PRIVILEGES FOR ROLE ann REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+```
+
+`GRANT ... ON ALL {TABLES | SEQUENCES | FUNCTIONS | PROCEDURES |
+ROUTINES} IN SCHEMA s, ...` (and REVOKE) is the statement for each such
+object of the schemas when it runs, all or nothing; TABLES includes
+views. `GRANT {USAGE | CREATE | ALL} ON SCHEMA s` keeps the schema's
+privileges, which `has_schema_privilege` reports and the dump writes;
+what a session may use is still its objects' privileges (as in the
+standard, which has no schema privileges), and creating in a schema
+still takes owning it, as its objects are its owner's. `ALTER DEFAULT
+PRIVILEGES [FOR ROLE r, ...] [IN SCHEMA s, ...] {GRANT | REVOKE} ... ON
+{TABLES | SEQUENCES | FUNCTIONS | ROUTINES | TYPES | SCHEMAS} ...` sets
+what the objects r creates (the session's user, or its role) get, in
+those schemas or anywhere: the creator grants them in the same
+transaction as the CREATE. A session sets its own defaults and those of
+roles it holds; `dsadb` sets anyone's. They show in `pg_default_acl`,
+persist, and go with DROP ROLE.
 `with_hierarchy` is YES for SELECT, which covers what WITH HIERARCHY
 OPTION would. An embedded database has no login: `SET SESSION
 AUTHORIZATION` takes any user name, so privileges guard a cooperating

@@ -25,9 +25,10 @@
 #define HIDDEN_MEMBERS "\".members\""
 #define HIDDEN_GRANTS "\".grants\""
 #define HIDDEN_LOGINS "\".logins\""
+#define HIDDEN_DEFAULTS "\".default_grants\""
 
 static const char *const privilege_names[PRIV_COUNT] = {
-    "SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES", "TRIGGER", "USAGE", "EXECUTE"
+    "SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES", "TRIGGER", "USAGE", "EXECUTE", "CREATE"
 };
 
 typedef struct auth_role { char *name, *creator; } auth_role_t;
@@ -38,9 +39,17 @@ typedef struct auth_grant {
     int privilege, grantable;
 } auth_grant_t;
 
+/* ALTER DEFAULT PRIVILEGES: what a creator's new objects of kind (in
+ * schema, "s.", or any with NULL) give grantee. */
+typedef struct auth_default {
+    char *creator, *schema, *grantee;
+    char kind;
+    int privilege, grantable;
+} auth_default_t;
+
 struct db_auth_cache {
     unsigned long serial;
-    ds_vec_t roles, members, grants;
+    ds_vec_t roles, members, grants, defaults;
 };
 
 const char *db_privilege_name(int privilege)
@@ -87,6 +96,7 @@ static void clear_cache(db_t *db, struct db_auth_cache *c)
     free_strings(db, &c->roles, 2);
     free_strings(db, &c->members, 3);
     free_strings(db, &c->grants, 4);
+    free_strings(db, &c->defaults, 3);
 }
 
 void db_auth_destroy(db_t *db)
@@ -96,6 +106,7 @@ void db_auth_destroy(db_t *db)
     ds_vec_destroy(&db->auth->roles);
     ds_vec_destroy(&db->auth->members);
     ds_vec_destroy(&db->auth->grants);
+    ds_vec_destroy(&db->auth->defaults);
     db_free(db, db->auth);
     db->auth = NULL;
 }
@@ -200,6 +211,28 @@ static db_status_t grant_row(db_t *db, const db_batch_t *b, size_t r, void *user
     return status;
 }
 
+static db_status_t default_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    auth_default_t d;
+    char *kind, *privilege;
+    db_status_t status;
+    status = DB_OK;
+    d.creator = text_of(db, &b->columns[0], r, &status);
+    d.schema = text_of(db, &b->columns[1], r, &status);
+    kind = text_of(db, &b->columns[2], r, &status);
+    d.grantee = text_of(db, &b->columns[3], r, &status);
+    privilege = text_of(db, &b->columns[4], r, &status);
+    d.kind = kind ? kind[0] : 'T';
+    d.privilege = privilege ? privilege_of(privilege) : 0;
+    d.grantable = b->columns[5].valid[r] && b->columns[5].integers[r];
+    db_free(db, kind);
+    db_free(db, privilege);
+    if (status == DB_OK && ds_vec_push(&((struct db_auth_cache *)user)->defaults, &d) != DS_OK)
+        status = db_alloc_error(db);
+    if (status != DB_OK) { db_free(db, d.creator); db_free(db, d.schema); db_free(db, d.grantee); }
+    return status;
+}
+
 /* PostgreSQL's predefined roles: they always exist (GRANT pg_monitor TO
  * a monitoring role), cannot be dropped, and pg_monitor contains the
  * three after it. pg_read_all_data reads every table, pg_write_all_data
@@ -265,6 +298,7 @@ static db_status_t load(db_t *db, struct db_auth_cache **out)
         ds_vec_init(&c->roles, sizeof(auth_role_t), &db->context);
         ds_vec_init(&c->members, sizeof(auth_member_t), &db->context);
         ds_vec_init(&c->grants, sizeof(auth_grant_t), &db->context);
+        ds_vec_init(&c->defaults, sizeof(auth_default_t), &db->context);
         db->auth = c;
     }
     c = db->auth;
@@ -279,6 +313,9 @@ static db_status_t load(db_t *db, struct db_auth_cache **out)
     if (status == DB_OK && hidden_exists(db, ".grants"))
         status = internal(db, "SELECT grantee, grantor, kind, object, col, privilege, grantable FROM "
                           HIDDEN_GRANTS, grant_row, c);
+    if (status == DB_OK && hidden_exists(db, ".default_grants"))
+        status = internal(db, "SELECT creator, schema_key, kind, grantee, privilege, grantable FROM "
+                          HIDDEN_DEFAULTS, default_row, c);
     if (status == DB_OK) status = add_predefined(db, c);
     if (status != DB_OK) { clear_cache(db, c); return status; }
     c->serial = db->auth_serial;
@@ -401,7 +438,7 @@ int db_auth_user_holds(db_t *db, const char *user, const char *object, int schem
     static const struct { const char *name; int privilege; } names[] = {
         {"SELECT", PRIV_SELECT}, {"INSERT", PRIV_INSERT}, {"UPDATE", PRIV_UPDATE}, {"DELETE", PRIV_DELETE},
         {"REFERENCES", PRIV_REFERENCES}, {"TRIGGER", PRIV_TRIGGER}, {"USAGE", PRIV_USAGE},
-        {"EXECUTE", PRIV_EXECUTE}, {"TRUNCATE", 0}, {"MAINTAIN", 0}, {"CREATE", 0}
+        {"EXECUTE", PRIV_EXECUTE}, {"TRUNCATE", 0}, {"MAINTAIN", 0}, {"CREATE", PRIV_CREATE}
     };
     struct db_auth_cache *c;
     const char *p;
@@ -415,10 +452,11 @@ int db_auth_user_holds(db_t *db, const char *user, const char *object, int schem
     for (p = privilege_word(privileges, word, &option); p; p = privilege_word(p, word, &option)) {
         for (i = 0; i < sizeof(names) / sizeof(names[0]) && strcmp(names[i].name, word); i++) continue;
         if (i == sizeof(names) / sizeof(names[0])) return -1;
-        /* The owner's alone: TRUNCATE, MAINTAIN, a schema's CREATE. A
-         * schema's USAGE: its owner's, a grant's, and public's for all. */
-        if (!names[i].privilege) any |= has_id(&ids, OWNER) || has_id(&ids, owner_of(db, object));
-        else if (schema && !strcmp(object, "public.") && !option) any |= names[i].privilege == PRIV_USAGE;
+        /* The owner's alone: TRUNCATE, MAINTAIN. A schema's CREATE and
+         * USAGE: its owner's and a grant's, and public's USAGE for all. */
+        if (!names[i].privilege || (names[i].privilege == PRIV_CREATE && !schema))
+            any |= has_id(&ids, OWNER) || has_id(&ids, owner_of(db, object));
+        else if (schema && !strcmp(object, "public.") && !option && names[i].privilege == PRIV_USAGE) any = 1;
         /* A table's own privilege: a column's grant is not one (PostgreSQL's
          * has_table_privilege; has_column_privilege asks for those). */
         else any |= holds(db, c, &ids, object, schema ? NULL : "", names[i].privilege, option);
@@ -1128,6 +1166,13 @@ static db_status_t drop_role(db_stmt_t *s, struct db_auth_cache *c)
         literal(sql, name);
         status = change(db, sql);
     }
+    if (status == DB_OK && hidden_exists(db, ".default_grants")) {
+        strcpy(sql, "DELETE FROM " HIDDEN_DEFAULTS " WHERE creator = ");
+        literal(sql, name);
+        strcat(sql, " OR grantee = ");
+        literal(sql, name);
+        status = change(db, sql);
+    }
     /* What the role granted rests on nothing now. */
     if (status == DB_OK) status = abandoned(db, 1);
     if (status == DB_OK && db->session_role && !strcmp(db->session_role, name)) {
@@ -1220,6 +1265,7 @@ static int applicable(char kind)
     case 'T': return PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_REFERENCES | PRIV_TRIGGER;
     case 'S': case 'D': return PRIV_USAGE;
     case 'F': return PRIV_EXECUTE;
+    case 'N': return PRIV_USAGE | PRIV_CREATE;
     default: return 0;
     }
 }
@@ -1504,6 +1550,241 @@ static db_status_t revoke(db_stmt_t *s)
     return status;
 }
 
+/* Whether the catalog entry t is an object ON ALL ... IN SCHEMA names:
+ * of the statement's kind, in one of its schemas (public's keys have no
+ * schema), and not an overload's second entry (name#2: the routine's
+ * grants cover its overloads). */
+static int in_schemas(const db_grant_stmt_t *g, const db_table_t *t)
+{
+    size_t i, n, size;
+    if (t->temporary || t->name[0] == '.' || t->info || db_history_name(t->name) || db_is_schema(t) ||
+        db_is_trigger(t) || db_is_assertion(t) || db_is_module(t) || db_is_domain(t))
+        return 0;
+    if (g->kind == 'T' && (t->sequence || db_is_function(t))) return 0;
+    if (g->kind == 'S' && !t->sequence) return 0;
+    if (g->kind == 'F') {
+        if (!db_is_function(t)) return 0;
+        if (g->routines == 1 && db_is_procedure(t)) return 0;
+        if (g->routines == 2 && !db_is_procedure(t)) return 0;
+        size = strlen(t->name);
+        while (size && t->name[size - 1] >= '0' && t->name[size - 1] <= '9') size--;
+        if (size > 1 && size < strlen(t->name) && t->name[size - 1] == '#') return 0;
+    }
+    n = db_schema_length(t->name);
+    for (i = 0; i < g->schema_count; i++) {
+        if (!strcmp(g->schemas[i], "public.") ? !n : n + 1 == strlen(g->schemas[i]) &&
+            !strncmp(t->name, g->schemas[i], n + 1))
+            return 1;
+    }
+    return 0;
+}
+
+static int compare_keys(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* GRANT or REVOKE ... ON ALL ... IN SCHEMA: the statement for each such
+ * object there now, in the order of their names; all or nothing. */
+static db_status_t each_in_schemas(db_stmt_t *s, struct db_auth_cache *c)
+{
+    db_grant_stmt_t *g;
+    db_t *db;
+    char **keys, *saved;
+    const void *key;
+    void *value;
+    size_t cursor, count, n, i;
+    db_status_t status;
+    db = s->db;
+    g = s->grant;
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value))
+        if (in_schemas(g, *(db_table_t **)value)) count++;
+    if (!count) return DB_OK;
+    /* The keys first: a grant may create the table that keeps them. */
+    keys = (char **)db_calloc(db, count, sizeof(char *));
+    if (!keys) return db_alloc_error(db);
+    status = DB_OK;
+    n = 0;
+    cursor = 0;
+    while (status == DB_OK && n < count && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        db_table_t *t;
+        t = *(db_table_t **)value;
+        if (!in_schemas(g, t)) continue;
+        keys[n] = db_copy(db, t->name, strlen(t->name));
+        if (!keys[n++]) status = db_alloc_error(db);
+    }
+    if (status == DB_OK) qsort(keys, n, sizeof(char *), compare_keys);
+    saved = g->object;
+    for (i = 0; i < n && status == DB_OK; i++) {
+        g->object = keys[i];
+        status = g->action == AUTH_GRANT ? grant_privileges(s, c) : revoke(s);
+        if (status == DB_OK) status = load(db, &c);
+    }
+    g->object = saved;
+    for (i = 0; i < n; i++) db_free(db, keys[i]);
+    db_free(db, keys);
+    return status;
+}
+
+/* ALTER DEFAULT PRIVILEGES: for each role (the session's user when none
+ * is named), which the session must be or hold (the database owner may
+ * name any), and each schema or none, the defaults GRANT adds and REVOKE
+ * takes away (GRANT OPTION FOR: their grant option). */
+static db_status_t alter_defaults(db_stmt_t *s, struct db_auth_cache *c)
+{
+    db_grant_stmt_t *g;
+    db_t *db;
+    char sql[1000];
+    const char *creator;
+    ids_t ids;
+    size_t r, k, i, j, roles, schemas;
+    db_status_t status;
+    db = s->db;
+    g = s->grant;
+    status = DB_OK;
+    if (!hidden_exists(db, ".default_grants"))
+        status = internal(db, "CREATE TABLE " HIDDEN_DEFAULTS " (creator VARCHAR(63), schema_key VARCHAR(64), "
+                          "kind VARCHAR(1), grantee VARCHAR(63), privilege VARCHAR(10), grantable BOOLEAN)",
+                          NULL, NULL);
+    if (status != DB_OK) return status;
+    session_ids(db, c, &ids);
+    roles = g->name_count ? g->name_count : 1;
+    schemas = g->schema_count ? g->schema_count : 1;
+    for (i = 0; i < g->count; i++)
+        if (!(applicable(g->kind) & g->privileges[i]) && !g->all)
+            return db_fail(db, DB_CONSTRAINT, 0, "invalid grant operation: the privilege does not apply to the object");
+    for (r = 0; r < roles && status == DB_OK; r++) {
+        creator = g->name_count ? g->names[r] : db_current_user(db);
+        if (!db_is_owner_user(db_current_user(db)) && !has_id(&ids, creator))
+            return db_fail(db, DB_DENIED, 0, "permission denied: default privileges are set for oneself or a role "
+                           "one holds");
+        for (k = 0; k < schemas && status == DB_OK; k++)
+            for (i = 0; i < g->count && status == DB_OK; i++) {
+                if (!(applicable(g->kind) & g->privileges[i])) continue;
+                for (j = 0; j < g->grantee_count && status == DB_OK; j++) {
+                    char kind[2];
+                    const auth_default_t *existing;
+                    size_t e;
+                    existing = NULL;
+                    for (e = 0; e < ds_vec_size(&c->defaults); e++) {
+                        const auth_default_t *d;
+                        d = (const auth_default_t *)ds_vec_at(&c->defaults, e);
+                        if (d->kind == g->kind && d->privilege == g->privileges[i] && !strcmp(d->creator, creator) &&
+                            !strcmp(d->grantee, g->grantees[j]) &&
+                            same_text(d->schema, g->schema_count ? g->schemas[k] : NULL)) existing = d;
+                    }
+                    kind[0] = g->kind;
+                    kind[1] = '\0';
+                    if (g->action == AUTH_GRANT) {
+                        if (existing && (existing->grantable || !g->option)) continue;
+                        if (existing) strcpy(sql, "UPDATE " HIDDEN_DEFAULTS " SET grantable = TRUE WHERE creator = ");
+                        else {
+                            strcpy(sql, "INSERT INTO " HIDDEN_DEFAULTS " VALUES (");
+                            literal(sql, creator);
+                            strcat(sql, ", ");
+                            literal(sql, g->schema_count ? g->schemas[k] : NULL);
+                            strcat(sql, ", ");
+                            literal(sql, kind);
+                            strcat(sql, ", ");
+                            literal(sql, g->grantees[j]);
+                            strcat(sql, ", ");
+                            literal(sql, db_privilege_name(g->privileges[i]));
+                            strcat(sql, g->option ? ", TRUE)" : ", FALSE)");
+                            status = change(db, sql);
+                            if (status == DB_OK) status = load(db, &c);
+                            continue;
+                        }
+                    } else {
+                        if (!existing) continue;
+                        strcpy(sql, g->option ? "UPDATE " HIDDEN_DEFAULTS " SET grantable = FALSE WHERE creator = " :
+                               "DELETE FROM " HIDDEN_DEFAULTS " WHERE creator = ");
+                    }
+                    literal(sql, creator);
+                    strcat(sql, g->schema_count ? " AND schema_key = " : " AND schema_key IS NULL");
+                    if (g->schema_count) literal(sql, g->schemas[k]);
+                    strcat(sql, " AND kind = ");
+                    literal(sql, kind);
+                    strcat(sql, " AND grantee = ");
+                    literal(sql, g->grantees[j]);
+                    strcat(sql, " AND privilege = ");
+                    literal(sql, db_privilege_name(g->privileges[i]));
+                    status = change(db, sql);
+                    if (status == DB_OK) status = load(db, &c);
+                }
+            }
+    }
+    return status;
+}
+
+int db_auth_defaults_present(db_t *db)
+{
+    return hidden_exists(db, ".default_grants");
+}
+
+db_status_t db_auth_each_default(db_t *db, db_auth_default_row_t row, void *user)
+{
+    struct db_auth_cache *c;
+    size_t i;
+    db_status_t status;
+    if (!hidden_exists(db, ".default_grants")) return DB_OK;
+    status = load(db, &c);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&c->defaults); i++) {
+        const auth_default_t *d;
+        d = (const auth_default_t *)ds_vec_at(&c->defaults, i);
+        status = row(db, user, d->creator, d->schema, d->kind, d->grantee, db_privilege_name(d->privilege),
+                     d->grantable);
+    }
+    return status;
+}
+
+/* After key, of kind ('T', 'S', 'F', 'D' or 'N'), was created: the
+ * default privileges its creator (the session's user or role) set for
+ * such objects, everywhere or in its schema, granted by the creator. */
+db_status_t db_auth_defaults_apply(db_t *db, const char *key, char kind)
+{
+    struct db_auth_cache *c;
+    db_grant_stmt_t g;
+    char schema[70];
+    size_t i, n;
+    db_status_t status;
+    if (!hidden_exists(db, ".default_grants")) return DB_OK;
+    status = load(db, &c);
+    if (status != DB_OK || !ds_vec_size(&c->defaults)) return status;
+    n = db_schema_length(key);
+    if (kind == 'N' || n > 63) schema[0] = '\0';
+    else if (!n) strcpy(schema, "public.");
+    else {
+        memcpy(schema, key, n + 1);
+        schema[n + 1] = '\0';
+    }
+    status = ensure_tables(db);
+    memset(&g, 0, sizeof(g));
+    g.kind = kind;
+    g.object = (char *)key;
+    for (i = 0; status == DB_OK && i < ds_vec_size(&c->defaults); i++) {
+        const auth_default_t *d;
+        char *grantee, *creator;
+        int privilege;
+        d = (const auth_default_t *)ds_vec_at(&c->defaults, i);
+        if (d->kind != kind || (d->schema && strcmp(d->schema, schema))) continue;
+        if (strcmp(d->creator, db_current_user(db)) && (!db->session_role || strcmp(d->creator, db->session_role)))
+            continue;
+        g.option = d->grantable;
+        /* grant_one reloads the cache: the entry's text first. */
+        grantee = db_copy(db, d->grantee, strlen(d->grantee));
+        creator = db_copy(db, d->creator, strlen(d->creator));
+        privilege = d->privilege;
+        if (!grantee || !creator) status = db_alloc_error(db);
+        if (status == DB_OK) status = grant_one(db, c, &g, grantee, creator, privilege, NULL);
+        db_free(db, grantee);
+        db_free(db, creator);
+        if (status == DB_OK) status = load(db, &c);
+    }
+    return status;
+}
+
 /* GRANT, REVOKE, CREATE ROLE and DROP ROLE: all or nothing, in the
  * transaction or in one of their own. */
 db_status_t db_authorization(db_stmt_t *s)
@@ -1540,8 +1821,14 @@ db_status_t db_authorization(db_stmt_t *s)
             else status = s->grant->if_exists ? DB_OK : db_fail(s->db, DB_NOT_FOUND, 0, "unknown role");
             break;
         }
-        case AUTH_GRANT: status = s->grant->roles ? grant_roles(s, c) : grant_privileges(s, c); break;
-        default: status = revoke(s); break;
+        case AUTH_GRANT:
+            status = s->grant->defaults ? alter_defaults(s, c) : s->grant->roles ? grant_roles(s, c) :
+                     s->grant->schema_count ? each_in_schemas(s, c) : grant_privileges(s, c);
+            break;
+        default:
+            status = s->grant->defaults ? alter_defaults(s, c) : s->grant->schema_count ? each_in_schemas(s, c) :
+                     revoke(s);
+            break;
         }
     }
     if (implicit) {

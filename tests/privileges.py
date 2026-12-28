@@ -939,11 +939,99 @@ def rules(folder):
     ok("UPDATE v1 SET b = 8")
     be("dsadb")
 
+    # PostgreSQL's schema privileges are kept and reported; ON ALL ... IN
+    # SCHEMA grants on each object there now; a schema's grants go with it.
+    ok("CREATE SCHEMA shop")
+    ok("CREATE TABLE shop.items (id INTEGER)")
+    ok("CREATE VIEW shop.cheap AS SELECT id FROM shop.items")
+    ok("CREATE SEQUENCE shop.numbers")
+    ok("CREATE FUNCTION shop.one() RETURNS INTEGER RETURN 1")
+    ok("CREATE FUNCTION shop.one(x INTEGER) RETURNS INTEGER RETURN x")
+    ok("CREATE PROCEDURE shop.nothing() BEGIN END")
+    ok("GRANT USAGE ON SCHEMA shop TO dee")
+    ok("GRANT ALL ON SCHEMA shop TO eve WITH GRANT OPTION")
+    ok("SELECT has_schema_privilege('dee', 'shop', 'USAGE'), has_schema_privilege('dee', 'shop', 'CREATE'), "
+       "has_schema_privilege('eve', 'shop', 'CREATE WITH GRANT OPTION')", [(True, False, True)])
+    ok("GRANT SELECT ON ALL TABLES IN SCHEMA shop TO dee")
+    ok("GRANT USAGE ON ALL SEQUENCES IN SCHEMA shop TO dee")
+    ok("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA shop TO dee")
+    ok("SELECT table_name FROM information_schema.table_privileges WHERE grantee = 'dee' ORDER BY 1",
+       [("cheap",), ("items",)])
+    be("dee")
+    ok("SELECT id FROM shop.cheap", [])
+    ok("SELECT shop.one(), shop.one(2)", [(1, 2)])
+    ok("SELECT NEXT VALUE FOR shop.numbers", [(1,)])
+    fails("CALL shop.nothing()", "42501")
+    fails("INSERT INTO shop.items VALUES (1)", "42501")
+    # CREATE on a schema is kept, but creating there needs owning the
+    # schema: its objects are its owner's.
+    be("eve")
+    fails("CREATE TABLE shop.mine (x INTEGER)", "42501")
+    be("dsadb")
+    fails("GRANT USAGE ON ALL TABLES IN SCHEMA shop TO dee", "0LP01")
+    fails("GRANT SELECT (id) ON ALL TABLES IN SCHEMA shop TO dee", "42601")
+    fails("GRANT USAGE ON SCHEMA nowhere TO dee", "3F000")
+    ok("GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA shop TO dee")
+    be("dee")
+    ok("CALL shop.nothing()")
+    be("dsadb")
+    ok("REVOKE SELECT ON ALL TABLES IN SCHEMA shop FROM dee")
+    ok("SELECT count(*) FROM information_schema.table_privileges WHERE grantee = 'dee'", [(0,)])
+    ok("REVOKE CREATE ON SCHEMA shop FROM eve")
+    ok("SELECT has_schema_privilege('eve', 'shop', 'CREATE'), has_schema_privilege('eve', 'shop', 'USAGE')",
+       [(False, True)])
+    ok("DROP SCHEMA shop CASCADE")
+    ok("CREATE SCHEMA shop")
+    ok("SELECT has_schema_privilege('eve', 'shop', 'USAGE'), has_schema_privilege('dee', 'shop', 'USAGE')",
+       [(False, False)])
+
+    # PostgreSQL's ALTER DEFAULT PRIVILEGES: what a creator's new objects
+    # get, everywhere or in a schema, granted by the creator.
+    ok("CREATE SCHEMA shelf")
+    ok("ALTER DEFAULT PRIVILEGES IN SCHEMA shelf GRANT SELECT ON TABLES TO fay")
+    ok("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO fay WITH GRANT OPTION")
+    ok("ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO PUBLIC")
+    ok("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO fay")
+    fails("ALTER DEFAULT PRIVILEGES IN SCHEMA shelf GRANT USAGE ON SCHEMAS TO fay", "0LP01")
+    fails("ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON TABLES TO fay", "0LP01")
+    fails("ALTER DEFAULT PRIVILEGES GRANT SELECT (id) ON TABLES TO fay", "42601")
+    ok("CREATE TABLE shelf.books (id INTEGER)")
+    ok("CREATE TABLE loose (id INTEGER)")
+    ok("CREATE SEQUENCE shelf.numbers")
+    ok("CREATE FUNCTION shelf.two() RETURNS INTEGER RETURN 2")
+    ok("CREATE SCHEMA rack")
+    ok("SELECT pg_get_userbyid(defaclrole), defaclobjtype, defaclacl FROM pg_default_acl ORDER BY 2",
+       [("dsadb", "S", ["fay=U*/dsadb"]), ("dsadb", "f", ["=X/dsadb"]), ("dsadb", "n", ["fay=U/dsadb"]),
+        ("dsadb", "r", ["fay=r/dsadb"])])
+    be("fay")
+    ok("SELECT id FROM shelf.books", [])
+    fails("SELECT id FROM loose", "42501")
+    ok("SELECT NEXT VALUE FOR shelf.numbers", [(1,)])
+    ok("GRANT USAGE ON SEQUENCE shelf.numbers TO gus")
+    ok("SELECT shelf.two()", [(2,)])
+    ok("SELECT has_schema_privilege('rack', 'USAGE'), has_schema_privilege('shelf', 'USAGE')", [(True, False)])
+    fails("ALTER DEFAULT PRIVILEGES FOR ROLE dsadb GRANT SELECT ON TABLES TO fay", "42501")
+    ok("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO gus")
+    be("dsadb")
+    ok("ALTER DEFAULT PRIVILEGES IN SCHEMA shelf REVOKE SELECT ON TABLES FROM fay")
+    ok("CREATE TABLE shelf.more (id INTEGER)")
+    be("fay")
+    fails("SELECT id FROM shelf.more", "42501")
+    be("dsadb")
+    ok("ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC")
+    ok("ALTER DEFAULT PRIVILEGES REVOKE GRANT OPTION FOR USAGE ON SEQUENCES FROM fay")
+    ok("SELECT defaclacl FROM pg_default_acl WHERE defaclobjtype = 'S'", [(["fay=U/dsadb"],)])
+    ok("ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM fay")
+    ok("ALTER DEFAULT PRIVILEGES REVOKE ALL ON SCHEMAS FROM fay")
+    ok("SELECT defaclobjtype, defaclacl FROM pg_default_acl", [("r", ["gus=r/fay"])])
+
     # Everything persists: live log, snapshot, paged reader.
     live = os.path.join(folder, "rules-live")
     kept = dsadb.connect(live=live)
     for sql in SETUP + ["CREATE ROLE reader", "GRANT reader TO bob", "GRANT SELECT (a) ON t1 TO reader",
-                        "GRANT EXECUTE ON FUNCTION f TO PUBLIC"]:
+                        "GRANT EXECUTE ON FUNCTION f TO PUBLIC", "CREATE SCHEMA kept",
+                        "GRANT USAGE ON SCHEMA kept TO bob",
+                        "ALTER DEFAULT PRIVILEGES IN SCHEMA kept GRANT SELECT ON TABLES TO bob"]:
         kept.execute(sql)
     snap = os.path.join(folder, "rules.snap")
     kept.save(snap)
@@ -955,8 +1043,10 @@ def rules(folder):
         assert opened.execute("SELECT a FROM t1 ORDER BY a") == [(1,), (4,)]
         expect_error(opened, "SELECT b FROM t1", "42501")
         assert opened.execute("SELECT f(41)") == [(42,)]
+        assert opened.execute("SELECT has_schema_privilege('bob', 'kept', 'USAGE')") == [(True,)]
+        assert opened.execute("SELECT defaclacl FROM pg_default_acl") == [(["bob=r/dsadb"],)]
         opened.close()
-        checks += 4
+        checks += 6
     db.close()
     return checks
 

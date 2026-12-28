@@ -142,6 +142,7 @@ typedef struct parser {
     const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
     size_t graph_scan_count;
     int plpgsql_block;             /* DO's body: the block runs by PL/pgSQL's rules. */
+    int default_acl;               /* ALTER DEFAULT PRIVILEGES: ON TABLES, ... */
 } parser_t;
 
 /* SELECT DISTINCT ON (expressions): the query's statement and the
@@ -22829,7 +22830,7 @@ static char *grantee_name(parser_t *p)
 static int privilege_word(parser_t *p)
 {
     static const char *const words[PRIV_COUNT] = {
-        "select", "insert", "update", "delete", "references", "trigger", "usage", "execute"
+        "select", "insert", "update", "delete", "references", "trigger", "usage", "execute", "create"
     };
     int i;
     if (p->token != TK_NAME || p->quoted) return 0;
@@ -22837,12 +22838,90 @@ static int privilege_word(parser_t *p)
     return 0;
 }
 
-/* [TABLE] t | SEQUENCE s | {DOMAIN | TYPE} d | [SPECIFIC] {FUNCTION | ROUTINE} f [(types)] */
+/* A schema a grant names: its key, "s.". public, pg_catalog and
+ * information_schema are schemas too. */
+static char *granted_schema(parser_t *p)
+{
+    char *name, *key;
+    size_t offset, n;
+    offset = p->start;
+    name = schema_name(p);
+    if (p->status != DB_OK) return NULL;
+    n = strlen(name);
+    if (strcmp(name, "public") && strcmp(name, "pg_catalog") && strcmp(name, "information_schema") &&
+        !db_schema_exists(p->stmt->db, name, n)) {
+        p->status = db_fail_state(p->stmt->db, "3F000", DB_NOT_FOUND, offset, "unknown schema");
+        return NULL;
+    }
+    key = (char *)db_arena_alloc(p->stmt, n + 2);
+    if (!key) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(key, name, n);
+    key[n] = '.';
+    key[n + 1] = '\0';
+    return key;
+}
+
+/* PostgreSQL's ALL {TABLES | SEQUENCES | FUNCTIONS | PROCEDURES |
+ * ROUTINES} IN SCHEMA s [, ...], after ALL: each such object of the
+ * schemas when the statement runs. */
+static void grant_in_schemas(parser_t *p, db_grant_stmt_t *g)
+{
+    char *keys[GRANT_LIST];
+    size_t n;
+    if (take_keyword(p, "tables")) g->kind = 'T';
+    else if (take_keyword(p, "sequences")) g->kind = 'S';
+    else if (take_keyword(p, "functions")) g->routines = 1;
+    else if (take_keyword(p, "procedures")) g->routines = 2;
+    else if (take_keyword(p, "routines")) g->routines = 3;
+    else { parse_fail(p, DB_SYNTAX, "expected TABLES, SEQUENCES, FUNCTIONS, PROCEDURES or ROUTINES"); return; }
+    if (g->routines) g->kind = 'F';
+    expect_keyword(p, "in");
+    expect_keyword(p, "schema");
+    n = 0;
+    while (p->status == DB_OK) {
+        if (n == GRANT_LIST) { parse_fail(p, DB_LIMIT, "too many schemas"); return; }
+        keys[n++] = granted_schema(p);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    if (p->status != DB_OK) return;
+    g->schemas = (char **)db_arena_alloc(p->stmt, n * sizeof(char *));
+    if (!g->schemas) { p->status = db_alloc_error(p->stmt->db); return; }
+    memcpy(g->schemas, keys, n * sizeof(char *));
+    g->schema_count = n;
+    g->object = g->schemas[0];
+}
+
+/* [TABLE] t | SEQUENCE s | {DOMAIN | TYPE} d | [SPECIFIC] {FUNCTION | ROUTINE} f [(types)]
+ * | SCHEMA s | ALL {TABLES | ...} IN SCHEMA s, ... */
 static void grant_object(parser_t *p, db_grant_stmt_t *g)
 {
     db_table_t **found, *t;
     const char *key;
     int ok;
+    if (p->default_acl) {
+        /* ALTER DEFAULT PRIVILEGES: a kind of objects (FUNCTIONS covers
+         * procedures too). */
+        if (take_keyword(p, "tables")) g->kind = 'T';
+        else if (take_keyword(p, "sequences")) g->kind = 'S';
+        else if (take_keyword(p, "functions") || take_keyword(p, "routines")) g->kind = 'F';
+        else if (take_keyword(p, "types")) g->kind = 'D';
+        else if (take_keyword(p, "schemas")) g->kind = 'N';
+        else parse_fail(p, DB_SYNTAX, "expected TABLES, SEQUENCES, FUNCTIONS, ROUTINES, TYPES or SCHEMAS");
+        return;
+    }
+    if (keyword(p, "all") && !p->quoted) {
+        advance(p);
+        grant_in_schemas(p, g);
+        return;
+    }
+    if (take_keyword(p, "schema")) {
+        /* PostgreSQL's schema privileges, USAGE and CREATE: kept, and
+         * what has_schema_privilege reports. */
+        g->kind = 'N';
+        g->object = granted_schema(p);
+        return;
+    }
     if (take_keyword(p, "sequence")) g->kind = 'S';
     else if (take_keyword(p, "domain") || take_keyword(p, "type")) g->kind = 'D';
     else if (take_keyword(p, "function") || take_keyword(p, "routine") || take_keyword(p, "procedure")) g->kind = 'F';
@@ -22961,14 +23040,16 @@ static void grant_statement(parser_t *p, int revoke)
             if (!words[i]) { parse_fail(p, DB_SYNTAX, "expected a privilege"); return; }
         grant_object(p, g);
         if (p->status != DB_OK) return;
+        for (i = 0; g->schema_count && i < g->count; i++)
+            if (g->column_counts[i]) { parse_fail(p, DB_SYNTAX, "column privileges name one table"); return; }
         if (g->all) {
             /* Every privilege the object has. */
-            static const int all_of[4][7] = {
+            static const int all_of[5][7] = {
                 {PRIV_SELECT, PRIV_INSERT, PRIV_UPDATE, PRIV_DELETE, PRIV_REFERENCES, PRIV_TRIGGER, 0},
-                {PRIV_USAGE, 0}, {PRIV_USAGE, 0}, {PRIV_EXECUTE, 0}
+                {PRIV_USAGE, 0}, {PRIV_USAGE, 0}, {PRIV_EXECUTE, 0}, {PRIV_USAGE, PRIV_CREATE, 0}
             };
             const int *list;
-            list = all_of[g->kind == 'T' ? 0 : g->kind == 'S' ? 1 : g->kind == 'D' ? 2 : 3];
+            list = all_of[g->kind == 'T' ? 0 : g->kind == 'S' ? 1 : g->kind == 'D' ? 2 : g->kind == 'N' ? 4 : 3];
             for (i = 0; list[i]; i++) g->privileges[g->count++] = list[i];
         }
         if (g->option == 2) { parse_fail(p, DB_SYNTAX, "ADMIN OPTION is a role's"); return; }
@@ -23019,6 +23100,68 @@ static void grant_statement(parser_t *p, int revoke)
         if (take_keyword(p, "cascade")) g->cascade = 1;
         else take_keyword(p, "restrict");
     }
+}
+
+/* PostgreSQL's ALTER DEFAULT PRIVILEGES [FOR {ROLE | USER} r, ...] [IN
+ * SCHEMA s, ...] {GRANT ... ON {TABLES | SEQUENCES | FUNCTIONS | ROUTINES
+ * | TYPES | SCHEMAS} TO ... | REVOKE ... FROM ...}: the privileges the
+ * objects those roles create get (in those schemas), after DEFAULT
+ * PRIVILEGES. */
+static void alter_default_privileges(parser_t *p)
+{
+    char *roles[GRANT_LIST], *schemas[GRANT_LIST];
+    size_t role_count, schema_count, i;
+    db_grant_stmt_t *g;
+    int revoke;
+    role_count = schema_count = 0;
+    if (take_keyword(p, "for")) {
+        if (!take_keyword(p, "role")) expect_keyword(p, "user");
+        while (p->status == DB_OK) {
+            if (role_count == GRANT_LIST) { parse_fail(p, DB_LIMIT, "too many roles"); return; }
+            roles[role_count++] = identifier(p);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    if (p->status == DB_OK && take_keyword(p, "in")) {
+        expect_keyword(p, "schema");
+        while (p->status == DB_OK) {
+            if (schema_count == GRANT_LIST) { parse_fail(p, DB_LIMIT, "too many schemas"); return; }
+            schemas[schema_count++] = granted_schema(p);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "grant")) revoke = 0;
+    else {
+        expect_keyword(p, "revoke");
+        revoke = 1;
+    }
+    if (p->status != DB_OK) return;
+    p->default_acl = 1;
+    grant_statement(p, revoke);
+    p->default_acl = 0;
+    if (p->status != DB_OK) return;
+    g = p->stmt->grant;
+    if (g->roles) { parse_fail(p, DB_SYNTAX, "expected ON"); return; }
+    for (i = 0; i < g->count; i++)
+        if (g->column_counts[i]) { parse_fail(p, DB_SYNTAX, "default privileges have no columns"); return; }
+    if (g->granted_by) { parse_fail(p, DB_SYNTAX, "default privileges have no GRANTED BY"); return; }
+    if (schema_count && g->kind == 'N') {
+        p->status = db_fail_state(p->stmt->db, "0LP01", DB_SYNTAX, p->start,
+                                  "IN SCHEMA cannot be used with ON SCHEMAS");
+        return;
+    }
+    g->defaults = 1;
+    g->object = NULL;
+    g->names = role_count ? (char **)db_arena_alloc(p->stmt, role_count * sizeof(char *)) : NULL;
+    g->schemas = schema_count ? (char **)db_arena_alloc(p->stmt, schema_count * sizeof(char *)) : NULL;
+    if ((role_count && !g->names) || (schema_count && !g->schemas)) { p->status = db_alloc_error(p->stmt->db); return; }
+    if (role_count) memcpy(g->names, roles, role_count * sizeof(char *));
+    if (schema_count) memcpy(g->schemas, schemas, schema_count * sizeof(char *));
+    g->name_count = role_count;
+    g->schema_count = schema_count;
 }
 
 /* CREATE ROLE r [WITH ADMIN {CURRENT_USER | CURRENT_ROLE}], DROP ROLE r. */
@@ -27713,7 +27856,12 @@ static void parse_statement(parser_t *pp)
             } else if (take_keyword(&p, "restrict")) stmt->drop_behavior = DROP_RESTRICT;
         }
     } else if (!stmt->explain_only && take_keyword(&p, "alter")) {
-        if (take_keyword(&p, "policy")) policy_statement(&p, 2);
+        if (keyword(&p, "default") && followed_by(&p, TK_END, "privileges")) {
+            advance(&p);
+            advance(&p);
+            alter_default_privileges(&p);
+        }
+        else if (take_keyword(&p, "policy")) policy_statement(&p, 2);
         else if (take_keyword(&p, "domain")) alter_domain(&p);
         else if (take_keyword(&p, "type")) alter_type(&p);
         else if (take_keyword(&p, "schema")) alter_schema(&p);

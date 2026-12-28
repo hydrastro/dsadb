@@ -1182,7 +1182,27 @@ static void privileges(dump_t *d)
     select_rows(d, ".grants", "SELECT grantee, object, col, privilege, grantable FROM \".grants\" "
                 "ORDER BY object, grantee, privilege, col", &rows);
     for (i = 0; d->status == DB_OK && i < rows.count; i++) {
-        t = entry(d->db, CELL(rows, i, 1));
+        const char *object;
+        size_t n;
+        object = CELL(rows, i, 1);
+        n = strlen(object);
+        t = entry(d->db, object);
+        if (n > 1 && object[n - 1] == '.' && (!t || db_is_schema(t))) {
+            /* A schema's privilege (PostgreSQL's USAGE and CREATE). */
+            char name[70];
+            if (n > sizeof(name)) continue;
+            memcpy(name, object, n - 1);
+            name[n - 1] = '\0';
+            put(d, "GRANT ");
+            put(d, CELL(rows, i, 3));
+            put(d, " ON SCHEMA ");
+            put_name(d, name);
+            put(d, " TO ");
+            if (!strcmp(CELL(rows, i, 0), "PUBLIC")) put(d, "PUBLIC");
+            else put_name(d, CELL(rows, i, 0));
+            put(d, CELL(rows, i, 4) && strcmp(CELL(rows, i, 4), "0") ? " WITH GRANT OPTION;\n" : ";\n");
+            continue;
+        }
         if (!t || t->temporary) continue;
         put(d, "GRANT ");
         put(d, CELL(rows, i, 3));
@@ -1197,6 +1217,39 @@ static void privileges(dump_t *d)
         if (!strcmp(CELL(rows, i, 0), "PUBLIC")) put(d, "PUBLIC");
         else put_name(d, CELL(rows, i, 0));
         put(d, CELL(rows, i, 4) && strcmp(CELL(rows, i, 4), "0") ? " WITH GRANT OPTION;\n" : ";\n");
+    }
+    rows_free(d->db, &rows);
+    flush(d);
+}
+
+/* ALTER DEFAULT PRIVILEGES, after every object: loading the dump gives
+ * its objects the grants the dump writes, and new ones the defaults. */
+static void default_privileges(dump_t *d)
+{
+    rows_t rows;
+    size_t i;
+    select_rows(d, ".default_grants", "SELECT creator, schema_key, kind, grantee, privilege, grantable FROM "
+                "\".default_grants\" ORDER BY creator, schema_key NULLS FIRST, kind, grantee, privilege", &rows);
+    for (i = 0; d->status == DB_OK && i < rows.count; i++) {
+        const char *schema, *kind;
+        schema = CELL(rows, i, 1);
+        kind = CELL(rows, i, 2) ? CELL(rows, i, 2) : "T";
+        put(d, "ALTER DEFAULT PRIVILEGES FOR ROLE ");
+        put_name(d, CELL(rows, i, 0));
+        if (schema && strlen(schema) > 1 && strlen(schema) < 70) {
+            char name[70];
+            memcpy(name, schema, strlen(schema) - 1);
+            name[strlen(schema) - 1] = '\0';
+            put(d, " IN SCHEMA ");
+            put_name(d, name);
+        }
+        put(d, " GRANT ");
+        put(d, CELL(rows, i, 4));
+        put(d, *kind == 'S' ? " ON SEQUENCES TO " : *kind == 'F' ? " ON FUNCTIONS TO " :
+            *kind == 'D' ? " ON TYPES TO " : *kind == 'N' ? " ON SCHEMAS TO " : " ON TABLES TO ");
+        if (!strcmp(CELL(rows, i, 3), "PUBLIC")) put(d, "PUBLIC");
+        else put_name(d, CELL(rows, i, 3));
+        put(d, CELL(rows, i, 5) && strcmp(CELL(rows, i, 5), "0") ? " WITH GRANT OPTION;\n" : ";\n");
     }
     rows_free(d->db, &rows);
     flush(d);
@@ -1331,6 +1384,7 @@ db_status_t db_dump(db_t *db, db_dump_writer_t write, void *user)
     if (d.status == DB_OK) row_security(&d);
     if (d.status == DB_OK) replica_identities(&d);
     if (d.status == DB_OK) privileges(&d);
+    if (d.status == DB_OK) default_privileges(&d);
     if (d.status == DB_OK) comments(&d);
     release(&d);
     return d.status;

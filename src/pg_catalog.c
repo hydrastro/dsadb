@@ -2547,6 +2547,131 @@ static db_status_t monitor_rows(db_t *db, db_table_t *view)
     }
 }
 
+/* pg_default_acl: the defaults ALTER DEFAULT PRIVILEGES set, a row for
+ * each creator, schema (0: everywhere) and kind of object, its aclitems
+ * as PostgreSQL writes them: grantee=privileges/creator, * after one
+ * granted WITH GRANT OPTION, an empty grantee for PUBLIC. */
+typedef struct default_acl {
+    char creator[64], schema[66], grantee[64];
+    char kind;
+    int privileges, grantable;
+} default_acl_t;
+
+typedef struct default_acls {
+    db_t *db;
+    default_acl_t *list;
+    size_t count, capacity;
+} default_acls_t;
+
+static db_status_t default_acl_add(db_t *db, void *user, const char *creator, const char *schema, char kind,
+                                   const char *grantee, const char *privilege, int grantable)
+{
+    static const char *const names[] = { "INSERT", "SELECT", "UPDATE", "DELETE", "REFERENCES", "TRIGGER",
+                                         "EXECUTE", "USAGE", "CREATE" };
+    default_acls_t *a;
+    default_acl_t *e;
+    size_t i;
+    int bit;
+    a = (default_acls_t *)user;
+    for (bit = 0; bit < 9 && strcmp(names[bit], privilege); bit++) continue;
+    if (bit == 9 || strlen(creator) > 63 || strlen(grantee) > 63 || (schema && strlen(schema) > 65)) return DB_OK;
+    for (i = 0; i < a->count; i++) {
+        e = &a->list[i];
+        if (e->kind == kind && !strcmp(e->creator, creator) && !strcmp(e->grantee, grantee) &&
+            !strcmp(e->schema, schema ? schema : "")) break;
+    }
+    if (i == a->count) {
+        if (a->count == a->capacity) {
+            default_acl_t *grown;
+            size_t capacity;
+            capacity = a->capacity ? a->capacity * 2 : 8;
+            grown = (default_acl_t *)db_alloc(db, capacity * sizeof(*grown));
+            if (!grown) return db_alloc_error(db);
+            if (a->count) memcpy(grown, a->list, a->count * sizeof(*grown));
+            db_free(db, a->list);
+            a->list = grown;
+            a->capacity = capacity;
+        }
+        e = &a->list[a->count++];
+        memset(e, 0, sizeof(*e));
+        strcpy(e->creator, creator);
+        strcpy(e->grantee, grantee);
+        if (schema) strcpy(e->schema, schema);
+        e->kind = kind;
+    } else e = &a->list[i];
+    e->privileges |= 1 << bit;
+    if (grantable) e->grantable |= 1 << bit;
+    return DB_OK;
+}
+
+static int default_acl_order(const void *x, const void *y)
+{
+    const default_acl_t *a, *b;
+    int c;
+    a = (const default_acl_t *)x;
+    b = (const default_acl_t *)y;
+    c = strcmp(a->creator, b->creator);
+    if (!c) c = strcmp(a->schema, b->schema);
+    if (!c) c = a->kind - b->kind;
+    if (!c) c = strcmp(a->grantee, b->grantee);
+    return c;
+}
+
+static db_status_t default_acl_rows(db_t *db, db_table_t *view)
+{
+    static const char letters[] = "arwdxtXUC";
+    default_acls_t a;
+    db_value_t v[5], *items;
+    char *texts;
+    size_t i, j, k;
+    db_status_t status;
+    memset(&a, 0, sizeof(a));
+    status = db_auth_each_default(db, default_acl_add, &a);
+    if (status == DB_OK && a.count) qsort(a.list, a.count, sizeof(*a.list), default_acl_order);
+    items = a.count ? (db_value_t *)db_alloc(db, a.count * sizeof(*items)) : NULL;
+    texts = a.count ? (char *)db_alloc(db, a.count * 160) : NULL;
+    if (status == DB_OK && a.count && (!items || !texts)) status = db_alloc_error(db);
+    for (i = 0; status == DB_OK && i < a.count; i = j) {
+        const default_acl_t *first;
+        first = &a.list[i];
+        for (j = i; j < a.count && a.list[j].kind == first->kind && !strcmp(a.list[j].creator, first->creator) &&
+             !strcmp(a.list[j].schema, first->schema); j++) {
+            char *t;
+            int bit;
+            t = texts + (j - i) * 160;
+            strcpy(t, strcmp(a.list[j].grantee, "PUBLIC") ? a.list[j].grantee : "");
+            strcat(t, "=");
+            for (bit = 0; bit < 9; bit++) {
+                if (!(a.list[j].privileges & (1 << bit))) continue;
+                k = strlen(t);
+                t[k++] = letters[bit];
+                if (a.list[j].grantable & (1 << bit)) t[k++] = '*';
+                t[k] = '\0';
+            }
+            strcat(t, "/");
+            strcat(t, first->creator);
+            items[j - i] = text(t);
+        }
+        nulls(v, 5);
+        {
+            char key[160];
+            sprintf(key, "default acl %.63s %.65s %c", first->creator, first->schema, first->kind);
+            v[0] = integer(db_pg_name_oid(key));
+        }
+        v[1] = integer(db_pg_role_oid(first->creator));
+        v[2] = integer(!first->schema[0] ? 0 : !strcmp(first->schema, "public.") ? 2200 : namespace_oid(first->schema));
+        v[3] = text(first->kind == 'S' ? "S" : first->kind == 'F' ? "f" : first->kind == 'D' ? "T" :
+                    first->kind == 'N' ? "n" : "r");
+        status = db_collection_pack(db, NULL, DB_ARRAY + DB_TEXT, items, j - i, &v[4]);
+        if (status == DB_OK) status = db_info_append(db, view, v);
+        db_value_clear(&v[4]);
+    }
+    db_free(db, items);
+    db_free(db, texts);
+    db_free(db, a.list);
+    return status;
+}
+
 /* The type names of oids as a text[] (format_type's), owned: the caller
  * frees it. */
 static db_status_t type_names(db_t *db, const unsigned long *oids, size_t count, db_value_t *out)
@@ -2721,6 +2846,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_CLASS: return class_rows(db, view);
     case INFO_PG_ATTRIBUTE: return attribute_rows(db, view);
     case INFO_PG_TYPE: return type_rows(db, view);
+    case INFO_PG_DEFAULT_ACL: return default_acl_rows(db, view);
     case INFO_PG_INDEX: return index_rows(db, view);
     case INFO_PG_CONSTRAINT: return constraint_rows(db, view);
     case INFO_PG_ATTRDEF: return attrdef_rows(db, view);

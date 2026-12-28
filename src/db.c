@@ -3029,6 +3029,38 @@ static db_status_t grants_follow(db_stmt_t *stmt)
     }
 }
 
+/* ALTER DEFAULT PRIVILEGES: a new object (not one CREATE OR REPLACE or
+ * IF NOT EXISTS found) gets its creator's defaults, in the same
+ * transaction. */
+static int defaults_need(db_stmt_t *stmt)
+{
+    if (stmt->kind != ST_CREATE || stmt->temporary || !stmt->table_name || !db_auth_defaults_present(stmt->db))
+        return 0;
+    return !ds_rh_map_contains(&stmt->db->catalog, &stmt->table_name);
+}
+
+static db_status_t defaults_follow(db_stmt_t *stmt)
+{
+    db_table_t **found, *t;
+    char key[140];
+    size_t n;
+    char kind;
+    found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+    if (!found) return DB_OK;
+    t = *found;
+    if (db_is_trigger(t) || db_is_assertion(t) || db_is_module(t) || t->temporary) return DB_OK;
+    kind = db_is_schema(t) ? 'N' : t->sequence ? 'S' : db_is_function(t) ? 'F' : db_is_domain(t) ? 'D' : 'T';
+    n = strlen(t->name);
+    if (n >= sizeof(key)) return DB_OK;
+    memcpy(key, t->name, n + 1);
+    if (kind == 'F') {
+        /* An overload's entry, name#2: the routine's grants cover it. */
+        while (n && key[n - 1] >= '0' && key[n - 1] <= '9') n--;
+        if (n > 1 && n < strlen(key) && key[n - 1] == '#') key[n - 1] = '\0';
+    }
+    return db_auth_defaults_apply(stmt->db, key, kind);
+}
+
 /* MySQL's ON UPDATE CURRENT_TIMESTAMP, after CREATE TABLE or ADD COLUMN
  * made the table: for each such column a BEFORE UPDATE trigger, named
  * <table>_<column>_on_update, that sets it to the time of the statement
@@ -5813,6 +5845,8 @@ db_status_t db_drop_schema(db_stmt_t *stmt)
     db->matview_writes--;
     if (status == DB_OK && count) status = db_matview_forget_schema(db, stmt->table_name);
     if (status == DB_OK) status = db_comment_forget_schema(db, stmt->table_name);
+    /* The schema's own privileges go with it. */
+    if (status == DB_OK && db_auth_present(db)) status = db_auth_rename(db, stmt->table_name, NULL, NULL);
     if (status == DB_OK) {
         db_clear_error(db);
         memset(&entry, 0, sizeof(entry));
@@ -11505,12 +11539,13 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if (status == DB_OK && stmt->probe_query) status = probe_query(stmt);
         if (status == DB_OK && (grants_need(stmt) || db_comment_need(stmt) || on_update_need(stmt) ||
                                 policies_need(stmt) || partitions_need(stmt) || foreign_need(stmt) ||
-                                db_owned_need(stmt) || db_index_expression_need(stmt))) {
+                                db_owned_need(stmt) || db_index_expression_need(stmt) || defaults_need(stmt))) {
             /* The change and its grants', comments', policies', triggers'
              * and partitions', all or nothing. */
             size_t mark;
-            int implicit, grants, comments, triggers, policies, partitions, foreign, owned, expressions;
+            int implicit, grants, comments, triggers, policies, partitions, foreign, owned, expressions, defaults;
             grants = grants_need(stmt);
+            defaults = defaults_need(stmt);
             comments = db_comment_need(stmt);
             triggers = on_update_need(stmt);
             policies = policies_need(stmt);
@@ -11535,6 +11570,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
             if (status == DB_OK && foreign) status = foreign_follow(stmt);
             if (status == DB_OK && owned) status = db_owned_follow(stmt);
             if (status == DB_OK && expressions) status = db_index_expression_follow(stmt);
+            if (status == DB_OK && defaults) status = defaults_follow(stmt);
             status = end_implicit(stmt->db, implicit, mark, status);
         } else if (status == DB_OK) status = execute_write(stmt);
         if (stmt->sources) release_guard(stmt);

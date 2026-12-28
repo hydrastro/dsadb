@@ -840,6 +840,10 @@ def structure_sample(dsadb, cli, work):
     case(db, "SELECT public.shout('hi')", [("HI!",)])
     case(db, "COMMENT ON EXTENSION nothing IS 'x'", [])
     case(db, "COMMENT ON CONSTRAINT accounts_pkey ON accounts IS NULL", [])
+    case(db, "SELECT has_schema_privilege('anyone', 'app', 'USAGE'), has_table_privilege('anyone', "
+             "'app.active_users', 'SELECT'), has_table_privilege('anyone', 'app.users', 'SELECT')",
+         [(True, True, False)])
+    case(db, "SELECT defaclobjtype, defaclacl FROM pg_default_acl", [("r", ["=r/postgres"])])
     case(db, "CREATE INDEX users_name ON ONLY app.users (name)", [])
     case(db, "CREATE TABLE only (x int)", [])
     case(db, "CREATE INDEX only_x ON only (x)", [])

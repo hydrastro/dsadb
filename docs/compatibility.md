@@ -599,7 +599,9 @@ the schema with that name still comes first), an operator class may be
 qualified (`public.gin_trgm_ops`), and `citext` (or `public.citext`) is
 text under the NOCASE collation: its comparisons, keys and indexes
 ignore case. `COMMENT ON TYPE` and `GRANT ... ON TYPE` name an enum
-type or a domain, and `'t'::regtype` finds them.
+type or a domain, and `'t'::regtype` finds them. Schema privileges and
+`ALTER DEFAULT PRIVILEGES` load too ([roles and
+privileges](sql.md#roles-and-privileges)).
 [PL/pgSQL](#plpgsql) functions and triggers load. Not loaded:
 PostgreSQL's types with no counterpart here (`jsonb` loads as
 [JSONB](sql-json.md#jsonb), `json` as text). Intervals load as
