@@ -116,8 +116,10 @@ redis-py and redis-cli against the server ([testing](testing.md)).
 - A list's pushes, pops, `LINDEX`, `LSET` and `LLEN` read or write one or
   two rows, and `LRANGE` the rows it answers with; `LINSERT` moves the
   elements on its shorter side and `LREM` writes the list again, linear as
-  Redis's are. A sorted set's ranges read its key's rows through an index
-  on `(k, s, inf, m)` and keep those of the range.
+  Redis's are. A sorted set's ranges by score (`ZRANGEBYSCORE`, `ZCOUNT`,
+  `ZREVRANGE` from an end) read only their rows, through the ordered view
+  of an index on `(k, s, inf, m)` that keeps `k` and `s`; a range by rank
+  far from either end reads the rows before it.
 - `ZUNION`, `ZINTER` and `ZDIFF` merge their inputs in member order. As
   Redis does, a union or an intersection takes its inputs smallest first,
   which decides what a sum of `inf` and `-inf` (0) gives, a weight of 0

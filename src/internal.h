@@ -114,6 +114,17 @@ const char *db_map_kind_name(int kind);
 #define DB_ORDER_CHROMATIC 7
 #define DB_ORDER_NONE 8
 #define DB_ORDER_KINDS 9
+/* The most of an index's columns its ordered view orders by: each pair
+ * holds a value of each, so a range or an ORDER BY after equalities on
+ * the columns before it reads only its rows. DSADB_ORDER_KEYS is how many
+ * a view takes when its index's order spec names no keys (keys=n): all
+ * of the index's columns, up to the most. */
+#ifndef DSADB_ORDER_KEYS_MAX
+#define DSADB_ORDER_KEYS_MAX 4
+#endif
+#ifndef DSADB_ORDER_KEYS
+#define DSADB_ORDER_KEYS DSADB_ORDER_KEYS_MAX
+#endif
 /* Schedulers (concurrency_control, concurrency.c), specs as for maps:
  *   pessimistic                 a parking transaction locks every row it
  *                               wrote; others wait (the default)
@@ -2639,6 +2650,23 @@ typedef struct db_leading {
     unsigned long low, span;
 } db_leading_t;
 
+/* What few statements plan, kept apart from db_stmt_t (its rare): a
+ * period index (period.c), an index on a period's start and end whose
+ * interval tree finds the rows meeting [period_low, period_high],
+ * literals or parameters a conjunct gives; and the values the equalities
+ * on a range index's first `prefix` columns give, its range or its
+ * ORDER BY on the column after them (EP01). */
+typedef struct db_stmt_rare {
+    db_index_t *period_index;
+    db_expr_t *period_low, *period_high;
+    size_t prefix;
+    db_expr_t *equal[DSADB_ORDER_KEYS_MAX];
+    int order_next;                /* ORDER BY reads the column after them. */
+} db_stmt_rare_t;
+
+#define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
+#define DB_RANGE_PREFIX(s) ((s)->rare ? (s)->rare->prefix : (size_t)0)
+
 struct db_stmt {
     /* pg_stat_statements: the text an application prepared (track_statements),
      * and its entry while the generation holds. */
@@ -3038,12 +3066,11 @@ struct db_stmt {
     size_t current_of;             /* WHERE CURRENT OF: the hidden parameter's number, or 0. */
     int constraints_deferred;      /* SET CONSTRAINTS ... DEFERRED; names in check_defs[].name */
     db_index_t *index_probe;       /* WHERE equalities cover this index's columns, */
-    db_index_t *range_index;       /* or bounds cover its first column (range_lower ...). */
-    /* A period index (period.c): an index on a period's start and end
-     * whose interval tree finds the rows meeting [period_low,
-     * period_high], literals or parameters a conjunct gives. */
-    db_index_t *period_index;
-    db_expr_t *period_low, *period_high;
+    db_index_t *range_index;       /* or bounds cover its first column (range_lower ...), */
+    /* or, rare->prefix > 0, equalities cover its first rare->prefix
+     * columns and range_lower and range_upper (either may be NULL) bound
+     * the next; what few statements plan, rare holds (NULL otherwise). */
+    struct db_stmt_rare *rare;
     db_expr_t *range_lower, *range_upper;
     int range_lower_open, range_upper_open;
     int range_index_decides;       /* The WHERE is those bounds and nothing else. */
@@ -3553,11 +3580,15 @@ int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn c
 size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
 db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
 /* An index's ordered view (index.c): current for a reader; the positions
- * a lower or upper bound cuts; the slots of the rows between two
+ * a lower or upper bound cuts (on the first column; _prefix: on the first
+ * count columns, the last bound by open and upper, the others equal);
+ * how many columns its pairs hold; the slots of the rows between two
  * positions, in value order, appended after the *count in *slots (grown
  * as needed). */
 db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix);
 size_t db_index_order_find(const db_index_t *ix, const db_value_t *bound, int open, int upper);
+size_t db_index_order_find_prefix(const db_index_t *ix, const db_value_t *bounds, size_t count, int open, int upper);
+size_t db_index_order_keys(const db_index_t *ix);
 size_t db_index_order_size(const db_index_t *ix);
 int db_index_order_current(const db_table_t *t, const db_index_t *ix);
 /* An HNSW index's graph (hnsw.c): made or brought up to date with the
@@ -3631,10 +3662,16 @@ size_t db_index_order_values(const db_index_t *ix);
 void db_index_drop_orders(db_table_t *t);
 void db_index_cursor_open(const db_index_t *ix, db_index_cursor_t *c, size_t first, size_t end,
                           int descending, int nulls_first);
+/* A cursor in the order of the index's column depth - 1 inside a window
+ * whose pairs agree on the columns before it: values is where that
+ * column's NULLs end in it. */
+void db_index_cursor_open_at(const db_index_t *ix, db_index_cursor_t *c, size_t first, size_t values, size_t end,
+                             int descending, int nulls_first, int depth);
 /* 1 with the next row's slot, 0 at the end, -1 when the view changed
  * under the cursor (a write during the read). */
 int db_index_cursor_next(const db_table_t *t, const db_index_t *ix, db_index_cursor_t *c, size_t *slot);
 const db_value_t *db_index_cursor_peek(const db_index_t *ix, const db_index_cursor_t *c);
+const db_value_t *db_index_cursor_peek_key(const db_index_t *ix, const db_index_cursor_t *c, size_t key);
 void db_index_shift(db_table_t *t, size_t column, int delta);
 db_index_t *db_index_named(db_t *db, const char *name, db_table_t **table, db_unique_t **unique);
 size_t db_index_find(db_t *db, const db_index_t *ix, const db_table_t *t, const db_value_t *key, size_t *slots,

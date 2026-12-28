@@ -147,6 +147,21 @@ which ranges, `IN` lists, `LIKE 'prefix%'`, `ORDER BY ... LIMIT` and
 | `chromatic` | `deferred=off\|on`, `routers=pointer\|inline` | chromatic tree (Nurmi and Soisalon-Soininen): a red-black tree with relaxed balance; deferred, a reader takes a burst of writes in and rebalances once |
 | `none` | | no ordered view (as `USING hash`): ranges and ORDER BY read the table, equality still uses the map |
 
+Every structure but `none` also takes `keys=1..4`: how many of its index's
+columns a pair holds (`avl(keys=1)`, `array(keys=2)`). All of them, up to
+four, by default: each one past the first costs a value per row (32 bytes,
+a string's copy too) and serves equalities on the columns before it.
+`DSADB_ORDER_KEYS_MAX` and `DSADB_ORDER_KEYS` set the most and the default
+at compile time. On 200,000 rows with an index on `(u, at)` and 1,000
+users, here (queries per second, one run each):
+
+| query | dsadb | SQLite |
+| --- | --- | --- |
+| `SELECT id FROM t WHERE u = ? ORDER BY at DESC LIMIT 20` | 174,478 | 202,300 |
+| `SELECT count(*) FROM t WHERE u = ? AND at BETWEEN ? AND ?` | 404,892 | 473,967 |
+
+Reading only the first column, as before, these ran at 34,908 and 138.
+
 Writers never touch a view: they note the rows they change, and the next
 reader takes the notes in, merged into the array in one pass over it, or
 inserted into a tree in O(log n) each; a tree's positions are its ranks,
@@ -194,6 +209,11 @@ EXPLAIN SELECT * FROM orders WHERE placed_at >= ? AND placed_at < ?;
                                                        -- RANGE USING INDEX orders_placed
 EXPLAIN SELECT * FROM orders ORDER BY placed_at DESC LIMIT 20;
                                                        -- ORDER USING INDEX orders_placed | TOP-N IN INDEX ORDER
+CREATE INDEX posts_user_at ON posts (user_id, at);
+EXPLAIN SELECT * FROM posts WHERE user_id = ? ORDER BY at DESC LIMIT 20;
+                         -- RANGE ON 1 COLUMN IN ORDER USING INDEX posts_user_at | TOP-N IN INDEX ORDER
+EXPLAIN SELECT count(*) FROM posts WHERE user_id = ? AND at >= ?;
+                                                       -- RANGE ON 2 COLUMNS USING INDEX posts_user_at | AGGREGATE
 EXPLAIN SELECT count(*) FROM orders WHERE placed_at < CAST(? AS DATE);
                                                        -- RANGE USING INDEX orders_placed | AGGREGATE
 CREATE INDEX orders_status ON orders (status);
@@ -228,13 +248,20 @@ after CREATE INDEX or DROP INDEX on it (C callers see `DB_STATE`, "prepare
 again"; the Python module does it for them), so they plan with the
 indexes the table has.
 
-Ranges and ORDER BY use an index's first column too. The first statement
-that needs it builds the index's ordered view, the column's values in
-order with NULLs first; later writes note the rows they link, and the next
-reader merges them in. WHERE bounds on the column (`<`, `<=`, `>`, `>=`,
-`BETWEEN`, or `=` on the first column of a longer index) read just the
-rows between them (`RANGE USING INDEX`); when the bounds are the whole
-WHERE the rows need no other test, and `count(*)` counts them. A range
+Ranges and ORDER BY use an index's columns in order too. The first
+statement that needs it builds the index's ordered view: each row's values
+of the index's columns (all of them, up to four; `keys=n` in the index's
+order spec keeps the first n, as below), in order with NULLs first; later
+writes note the rows they link, and the next reader merges them in. WHERE
+bounds on the first column (`<`, `<=`, `>`, `>=`, `BETWEEN`, or `=` on the
+first column of a longer index) read just the rows between them (`RANGE
+USING INDEX`); when the bounds are the whole WHERE the rows need no other
+test, and `count(*)` counts them. Equalities on the first columns (to
+constants or parameters), then bounds on the next column or ORDER BY it,
+read just the rows that agree with them (`RANGE ON n COLUMNS USING
+INDEX`), as equalities on two columns or more do alone: a timeline's
+`WHERE user_id = ? ORDER BY at DESC LIMIT 20` reads twenty rows, and the
+WHERE still judges each. A range
 that holds much of the table scans it instead. A bound may be computed,
 as `CAST(? AS DATE)`, `? + 1`, `lower(?)` or `now() - INTERVAL '1' DAY`
 (the clock is read once per execution): it is worked out once per
@@ -250,7 +277,8 @@ view without reading rows (`MIN/MAX FROM INDEX`); among values that
 compare equal, as times with different zones, the one in the row a scan
 meets first. ORDER BY the column under
 a LIMIT reads rows in that order, NULLs where the ORDER BY puts them and
-ties in table order, and stops once no later row can enter the result
+ties in the order of the index's later columns, then table order, and
+stops once no later row can enter the result
 (`ORDER USING INDEX`), with or without a range on the same column. Given
 a range on one index and an order on another index or the primary key,
 the cheaper is chosen at execution from the range's size. Indexes on an

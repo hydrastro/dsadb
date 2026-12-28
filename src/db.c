@@ -8749,20 +8749,77 @@ static int range_bound(db_stmt_t *s, int side, db_value_t *out)
  * positions hold just the rows inside the bounds. A LIKE prefix's window
  * is never exact, as the WHERE still judges the rest of the pattern; an
  * IN list's index is read whole here (index_in_slots gathers the list). */
+/* A prefix range's equalities' values (EP01), each of its column's kind:
+ * 0 when one cannot bound the view; *null when one is NULL (no row has
+ * it), *same unless one is of another type. */
+static int prefix_values(db_stmt_t *s, const db_index_t *ix, db_value_t *bounds, int *null, int *same)
+{
+    size_t k;
+    *null = 0;
+    *same = 1;
+    for (k = 0; k < s->rare->prefix; k++) {
+        bounds[k] = bound_value(s, s->rare->equal[k]);
+        if (!view_bound(s->table, ix->columns[k], &bounds[k])) return 0;
+        if (bounds[k].type == DB_NULL) *null = 1;
+        else if (bounds[k].type != ((const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[k]))->type)
+            *same = 0;
+    }
+    return 1;
+}
+
+/* A prefix range's window: the pairs equal to the equalities' values in
+ * the first prefix keys, and inside lo and hi in the next (past its NULLs
+ * when the range has only an upper bound; all of it with no bound). */
+static int prefix_window(db_stmt_t *s, const db_index_t *ix, const db_value_t *lo, const db_value_t *hi,
+                         size_t *first, size_t *end, int *exact)
+{
+    db_value_t bounds[DSADB_ORDER_KEYS_MAX];
+    const db_column_t *col;
+    size_t prefix;
+    int null, same;
+    prefix = s->rare->prefix;
+    if (!prefix_values(s, ix, bounds, &null, &same)) return 0;
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[prefix]);
+    if (null || (s->range_lower && lo->type == DB_NULL) || (s->range_upper && hi->type == DB_NULL)) {
+        *first = *end = 0;
+        *exact = 1;
+        return 1;
+    }
+    if (s->range_lower) {
+        bounds[prefix] = *lo;
+        *first = db_index_order_find_prefix(ix, bounds, prefix + 1, s->range_lower_open && lo->type == col->type, 0);
+        if (lo->type != col->type) same = 0;
+    } else if (s->range_upper) {
+        db_value_clear(&bounds[prefix]);
+        *first = db_index_order_find_prefix(ix, bounds, prefix + 1, 1, 0);
+    } else *first = db_index_order_find_prefix(ix, bounds, prefix, 0, 0);
+    if (s->range_upper) {
+        bounds[prefix] = *hi;
+        *end = db_index_order_find_prefix(ix, bounds, prefix + 1, s->range_upper_open && hi->type == col->type, 1);
+        if (hi->type != col->type) same = 0;
+    } else *end = db_index_order_find_prefix(ix, bounds, prefix, 0, 1);
+    if (*first > *end) *first = *end;
+    *exact = same;
+    return 1;
+}
+
 static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end, int *exact)
 {
     const db_column_t *col;
     db_value_t lo, hi;
+    size_t column;
     int ranged;
     /* An IN list's windows and a text search's candidates are gathered
      * apart: their index's order is whole. */
     ranged = s->range_index == ix && !s->range_in && !s->range_text;
     *exact = 0;
-    col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
+    /* A prefix range's bounds are on the column after its equalities. */
+    column = ix->columns[ranged ? DB_RANGE_PREFIX(s) : 0];
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, column);
     lo.type = hi.type = DB_NULL;
-    if (ranged && s->range_lower && (!range_bound(s, 0, &lo) || !view_bound(s->table, ix->columns[0], &lo)))
+    if (ranged && s->range_lower && (!range_bound(s, 0, &lo) || !view_bound(s->table, column, &lo)))
         return 0;
-    if (ranged && s->range_upper && (!range_bound(s, 1, &hi) || !view_bound(s->table, ix->columns[0], &hi)))
+    if (ranged && s->range_upper && (!range_bound(s, 1, &hi) || !view_bound(s->table, column, &hi)))
         return 0;
     if (db_index_order_ready(s->db, s->table, ix) != DB_OK) {
         db_clear_error(s->db);
@@ -8771,6 +8828,7 @@ static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end
     *first = 0;
     *end = db_index_order_size(ix);
     if (!ranged) return 1;
+    if (DB_RANGE_PREFIX(s)) return prefix_window(s, ix, &lo, &hi, first, end, exact);
     if (s->range_like) {
         int has_hi;
         if (!like_bounds(s, &lo, &hi, &has_hi)) return 0;
@@ -9303,6 +9361,30 @@ static db_status_t spatial_access(db_stmt_t *s, int *taken, spatial_probe_t *pro
     return DB_OK;
 }
 
+/* The ordered read's cursor over a window of the order index: a prefix
+ * range's (EP01) reads the column after its equalities in order, its
+ * NULLs ending inside the window where its NULL bound does; ORDER BY one
+ * of the equalities' columns, the same in every pair, any order. */
+static void order_cursor(db_stmt_t *s, size_t first, size_t end)
+{
+    db_value_t bounds[DSADB_ORDER_KEYS_MAX];
+    size_t prefix, values;
+    int null, same;
+    prefix = s->order_index == s->range_index ? DB_RANGE_PREFIX(s) : 0;
+    if (!prefix) {
+        db_index_cursor_open(s->order_index, &s->icursor, first, end, s->index_order_plan < 0, s->index_nulls_first);
+        return;
+    }
+    if (!s->rare->order_next || !prefix_values(s, s->order_index, bounds, &null, &same) || null) {
+        db_index_cursor_open_at(s->order_index, &s->icursor, first, first, end, 0, 1, 1);
+        return;
+    }
+    db_value_clear(&bounds[prefix]);
+    values = db_index_order_find_prefix(s->order_index, bounds, prefix + 1, 1, 0);
+    db_index_cursor_open_at(s->order_index, &s->icursor, first, values, end, s->index_order_plan < 0,
+                            s->index_nulls_first, (int)prefix + 1);
+}
+
 static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t *probe)
 {
     size_t first, end, live, k, n, order_first, order_end, limit;
@@ -9400,8 +9482,7 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         else order_exact = !s->where;
     }
     if (ordered) {
-        db_index_cursor_open(s->order_index, &s->icursor, order_first, order_end, s->index_order_plan < 0,
-                             s->index_nulls_first);
+        order_cursor(s, order_first, order_end);
         s->index_cursor = 1;
         s->key_cursor = s->index_order_plan;
         s->range_active = 0;
@@ -9497,8 +9578,8 @@ static db_status_t period_access(db_stmt_t *s, int *taken)
         s->pushed_active = 0;
     }
     if (!s->table || s->table->disk) return DB_OK;
-    col = (const db_column_t *)ds_vec_at(&s->table->columns, s->period_index->columns[0]);
-    if (!run_operand(s, s->period_low, NULL, &low) || !run_operand(s, s->period_high, NULL, &high)) {
+    col = (const db_column_t *)ds_vec_at(&s->table->columns, s->rare->period_index->columns[0]);
+    if (!run_operand(s, s->rare->period_low, NULL, &low) || !run_operand(s, s->rare->period_high, NULL, &high)) {
         db_clear_error(s->db);
         return DB_OK;
     }
@@ -9512,7 +9593,7 @@ static db_status_t period_access(db_stmt_t *s, int *taken)
             db_value_t swap;
             swap = low; low = high; high = swap;
         }
-        if (!db_period_candidates(s, s->table, s->period_index, &low, &high, live / 2 + 16, &s->index_slots,
+        if (!db_period_candidates(s, s->table, s->rare->period_index, &low, &high, live / 2 + 16, &s->index_slots,
                                   &s->index_capacity, &n)) return DB_OK;
     }
     s->search_stats.period_candidates = n;
@@ -10800,7 +10881,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
      * first while they hold fewer rows than its index range (when its
      * ordered view is current), or a few; the arm's access otherwise. */
     if (!indexed && (stmt->pushed_count || stmt->pushed_range) && !stmt->explain_only &&
-        (stmt->range_index || stmt->period_index || stmt->index_probe || stmt->unique_probe || stmt->bitmap_count ||
+        (stmt->range_index || DB_PERIOD_INDEX(stmt) || stmt->index_probe || stmt->unique_probe || stmt->bitmap_count ||
          stmt->key_range || stmt->lower_id || stmt->upper_id)) {
         size_t limit, first, end;
         int exact;
@@ -10816,7 +10897,7 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = start_search_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }
-    if (!indexed && stmt->period_index && !stmt->explain_only) {
+    if (!indexed && DB_PERIOD_INDEX(stmt) && !stmt->explain_only) {
         status = period_access(stmt, &indexed);
         if (status != DB_OK) goto failed;
     }

@@ -776,8 +776,11 @@ static db_status_t rd_ensure(server_t *s, client_t *c, int db, int kind)
                "NULL, inf SMALLINT NOT NULL DEFAULT 0, PRIMARY KEY (k, m))", db, kind);
         status = rd_plain(s, c, sql);
         if (status == DB_OK) {
-            sprintf(sql, "CREATE INDEX IF NOT EXISTS \"db%d_zset_ksim\" ON \"redis\".\"db%d_zset\" (k, s, inf, m)",
-                    db, db);
+            /* Its view keeps (k, s): the ranges after a key's equality
+             * read by score; inf and m only break ties, which a top-N
+             * settles; two keys add a fifth of the memory four add. */
+            sprintf(sql, "CREATE INDEX IF NOT EXISTS \"db%d_zset_ksim\" ON \"redis\".\"db%d_zset\" (k, s, inf, m) "
+                    "WITH (order = 'auto(keys=2)')", db, db);
             status = rd_plain(s, c, sql);
         }
     }

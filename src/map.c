@@ -49,17 +49,23 @@ static const char *const order_kinds[DB_ORDER_KINDS] = {
     "auto", "array", "ab", "weight_balanced", "randomized", "treap", "avl", "chromatic", "none"
 };
 
+/* Every ordered view's third parameter: how many of its index's columns
+ * its pairs hold (index.c). */
+#define KEYS {"keys", NULL, 1, DSADB_ORDER_KEYS_MAX, 0}
+
 static const param_t order_params[DB_ORDER_KINDS][3] = {
-    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
-    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
-    {{"a", NULL, 2, 60, 0}, {"b", NULL, 3, 120, 0}, {NULL, NULL, 0, 0, 0}},
-    {{"delta", NULL, 11, 127, 1}, {"gamma", NULL, 10, 126, 1}, {NULL, NULL, 0, 0, 0}},
-    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
-    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
-    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
-    {{"deferred", switches, 0, 0, 0}, {"routers", routers, 0, 0, 0}, {NULL, NULL, 0, 0, 0}},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, KEYS},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, KEYS},
+    {{"a", NULL, 2, 60, 0}, {"b", NULL, 3, 120, 0}, KEYS},
+    {{"delta", NULL, 11, 127, 1}, {"gamma", NULL, 10, 126, 1}, KEYS},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, KEYS},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, KEYS},
+    {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, KEYS},
+    {{"deferred", switches, 0, 0, 0}, {"routers", routers, 0, 0, 0}, KEYS},
     {{NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}, {NULL, NULL, 0, 0, 0}}
 };
+
+#undef KEYS
 
 /* The schedulers concurrency_control chooses (concurrency.c), and the
  * ways deadlock_policy keeps waiting transactions from deadlocking. */

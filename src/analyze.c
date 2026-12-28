@@ -1858,7 +1858,7 @@ db_status_t db_plan_costs(db_stmt_t *s)
             ix = s->unique_probe ? NULL : s->index_probe ? s->index_probe : s->range_index ? s->range_index :
                  s->order_index;
             if (s->spatial_index) engine = "r-tree";
-            else if (s->period_index) engine = "interval tree";
+            else if (DB_PERIOD_INDEX(s)) engine = "interval tree";
             else if (s->range_index && s->range_text)
                 engine = s->range_text->op == OP_TS_MATCH ? "text index" : "jsonb index";
             else if (s->unique_probe) engine = "btree index";

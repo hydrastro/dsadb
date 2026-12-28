@@ -382,7 +382,10 @@ static int index_order_settled(db_stmt_t *s)
     const db_value_t *next, *worst;
     db_order_t *key;
     if (ds_vec_size(&s->order) == 1) return 1;
-    next = db_index_cursor_peek(s->order_index, &s->icursor);
+    /* A prefix range's order: the key after its equalities. */
+    next = db_index_cursor_peek_key(s->order_index, &s->icursor,
+                                    s->order_index == s->range_index && s->rare && s->rare->order_next ?
+                                    s->rare->prefix : 0);
     if (!next) return 1;
     key = (db_order_t *)ds_vec_data(&s->order);
     worst = (const db_value_t *)heap_worst(s) + key->slot;

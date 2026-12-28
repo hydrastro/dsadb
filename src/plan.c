@@ -3101,7 +3101,7 @@ static int plan_vector_index(db_stmt_t *s)
         (s->limit == DB_NONE && !s->limit_parameter) || s->percent || s->with_ties || s->series ||
         s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id ||
         s->upper_id || s->auto_value || s->unique_probe || s->spatial_index ||
-        s->period_index || (s->range_index && !points) || s->order_index || s->filter_text || s->bitmap_count ||
+        DB_PERIOD_INDEX(s) || (s->range_index && !points) || s->order_index || s->filter_text || s->bitmap_count ||
         s->uses_sample || s->sample_filter || ds_vec_size(&s->outer_refs)) return 0;
     filter = s->index_probe ? s->index_probe : points ? s->range_index : NULL;
     key = (const db_order_t *)DB_VDATA(&s->order);
@@ -3154,13 +3154,18 @@ static int plan_vector_index(db_stmt_t *s)
 #define TIME_PLAN " | HISTORY ROWS BY ROW END INDEX"
 #define KEYED_PLAN " | DERIVED ROWS BY JOIN KEY WHEN THE ROWS BEFORE ARE FEW"
 
-/* What a range index's candidates come from, as EXPLAIN names it. */
-static const char *range_label(const db_stmt_t *s)
+/* What a range index's candidates come from, as EXPLAIN names it (a
+ * range after equalities: in out, how many columns it bounds). */
+static const char *range_label(const db_stmt_t *s, char *out)
 {
+    size_t n;
     if (s->range_in) return "IN-LIST RANGE";
     if (s->range_like) return "PREFIX RANGE";
     if (s->range_text) return s->range_text->op == OP_TS_MATCH ? "TEXT SEARCH" : "JSONB SEARCH";
-    return "RANGE";
+    if (!DB_RANGE_PREFIX(s)) return "RANGE";
+    n = DB_RANGE_PREFIX(s) + (s->range_lower || s->range_upper);
+    sprintf(out, n == 1 ? "RANGE ON %lu COLUMN" : "RANGE ON %lu COLUMNS", (unsigned long)n);
+    return out;
 }
 
 static db_status_t describe_plan(db_stmt_t *s)
@@ -3245,29 +3250,28 @@ static db_status_t describe_plan(db_stmt_t *s)
         access = text;
     }
     if (s->spatial_index) access = "SPATIAL SEARCH OR SCAN";
-    if (s->period_index) {
+    if (DB_PERIOD_INDEX(s)) {
         char *text;
-        text = (char *)db_arena_alloc(s, strlen(s->period_index->name) + 40);
+        text = (char *)db_arena_alloc(s, strlen(s->rare->period_index->name) + 40);
         if (!text) return db_alloc_error(s->db);
-        sprintf(text, "PERIOD SEARCH USING INDEX %s OR SCAN", s->period_index->name);
+        sprintf(text, "PERIOD SEARCH USING INDEX %s OR SCAN", s->rare->period_index->name);
         access = text;
     }
     if (s->range_index || s->order_index) {
-        char *text;
+        char *text, label[48];
         size_t room;
         room = (s->range_index ? strlen(s->range_index->name) : 0) +
-               (s->order_index ? strlen(s->order_index->name) : 0) + 64;
+               (s->order_index ? strlen(s->order_index->name) : 0) + 96;
         text = (char *)db_arena_alloc(s, room);
         if (!text) return db_alloc_error(s->db);
         if (s->range_index && s->order_index == s->range_index && !s->range_in && !s->range_text)
-            sprintf(text, "%s IN ORDER USING INDEX %s", s->range_like ? "PREFIX RANGE" : "RANGE",
-                    s->range_index->name);
+            sprintf(text, "%s IN ORDER USING INDEX %s", range_label(s, label), s->range_index->name);
         else if (s->range_index && s->order_index)
-            sprintf(text, "ADAPTIVE %s USING INDEX %s OR ORDER USING INDEX %s", range_label(s),
+            sprintf(text, "ADAPTIVE %s USING INDEX %s OR ORDER USING INDEX %s", range_label(s, label),
                     s->range_index->name, s->order_index->name);
         else if (s->range_index)
             sprintf(text, s->key_order_plan ? "ADAPTIVE %s USING INDEX %s OR PRIMARY KEY ORDER" : "%s USING INDEX %s",
-                    range_label(s), s->range_index->name);
+                    range_label(s, label), s->range_index->name);
         else sprintf(text, "ORDER USING INDEX %s", s->order_index->name);
         access = text;
     }
@@ -4840,6 +4844,14 @@ static int period_conjunct(db_expr_t *expr, size_t start, size_t end, db_expr_t 
     return 1;
 }
 
+/* The statement's rare plan (db_stmt_rare_t), made at first need: NULL
+ * when memory is short. */
+static db_stmt_rare_t *stmt_rare(db_stmt_t *s)
+{
+    if (!s->rare) s->rare = (db_stmt_rare_t *)db_arena_alloc(s, sizeof(db_stmt_rare_t));
+    return s->rare;
+}
+
 /* An index whose first two columns hold a period's start and end, and a
  * WHERE that bounds both: a period predicate, or start below one value
  * and end above another. Its interval tree offers the rows (db.c). */
@@ -4863,6 +4875,18 @@ static void plan_period(db_stmt_t *s)
         a = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
         b = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[1]);
         if (!db_period_type(a->type) || a->type != b->type) continue;
+        /* An equality on the start, then bounds on the end: a range after
+         * an equal prefix, which the ordered view's pairs hold just the
+         * rows of (plan_prefix_range). */
+        if (ordered_index(ix) && db_index_order_keys(ix) >= 2) {
+            db_expr_t *start_low, *start_high;
+            int start_low_open, start_high_open;
+            start_low = start_high = NULL;
+            start_low_open = start_high_open = 0;
+            column_bounds(s, s->where, ix->columns[0], NULL, &start_low, &start_low_open, &start_high,
+                          &start_high_open);
+            if (start_low && start_low == start_high && is_bound_value(start_low)) continue;
+        }
         low = high = NULL;
         if (!period_conjunct(s->where, ix->columns[0], ix->columns[1], &low, &high)) {
             lower = upper = ignored = NULL;
@@ -4874,9 +4898,10 @@ static void plan_period(db_stmt_t *s)
             low = lower;
             high = upper;
         }
-        s->period_index = ix;
-        s->period_low = low;
-        s->period_high = high;
+        if (!stmt_rare(s)) return;
+        s->rare->period_index = ix;
+        s->rare->period_low = low;
+        s->rare->period_high = high;
         return;
     }
 }
@@ -4906,13 +4931,78 @@ static void plan_query_text(db_stmt_t *s, int hybrid)
     }
 }
 
+/* Equalities on an index's first columns (bound values), then a range on
+ * the next one or its ORDER BY, or equalities on two columns or more: its
+ * ordered view's pairs that agree on them hold the rows (EP01). More
+ * equal columns win, then a range at both ends. 1 when one is planned:
+ * range_index, range_lower and range_upper (of the next column), and the
+ * equalities in rare. */
+static size_t index_order_column(db_stmt_t *s);
+
+static int plan_prefix_range(db_stmt_t *s, const hidden_key_t *keys, size_t key_count)
+{
+    db_expr_t *equal[DSADB_ORDER_KEYS_MAX], *best_equal[DSADB_ORDER_KEYS_MAX], *lower, *upper;
+    db_expr_t *best_lower, *best_upper;
+    db_index_t *ix, *best;
+    const db_expr_t *key;
+    size_t i, j, k, view_keys, ordered, best_prefix;
+    int lower_open, upper_open, best_lower_open, best_upper_open;
+    if (s->distance_order) return 0;
+    ordered = index_order_column(s);
+    best = NULL;
+    best_prefix = 0;
+    best_lower = best_upper = NULL;
+    best_lower_open = best_upper_open = 0;
+    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+        ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+        if (!ix->count || !ordered_index(ix)) continue;
+        view_keys = db_index_order_keys(ix);
+        for (j = 0; j + 1 < view_keys; j++) {
+            if (ix->columns[j] >= s->left_width || !view_column(s, ix->columns[j])) break;
+            key = column_key(keys, key_count, ix->columns[j]);
+            lower = upper = NULL;
+            lower_open = upper_open = 0;
+            column_bounds(s, s->where, ix->columns[j], key, &lower, &lower_open, &upper, &upper_open);
+            if (!lower || lower != upper || !is_bound_value(lower)) break;
+            equal[j] = lower;
+        }
+        if (!j || ix->columns[j] >= s->left_width || !view_column(s, ix->columns[j])) continue;
+        key = column_key(keys, key_count, ix->columns[j]);
+        lower = upper = NULL;
+        lower_open = upper_open = 0;
+        column_bounds(s, s->where, ix->columns[j], key, &lower, &lower_open, &upper, &upper_open);
+        /* One equality alone is the first column's point: the range below. */
+        if (!lower && !upper && ordered != ix->columns[j] && (j < 2 || scan_cheaper(s, ix, j))) continue;
+        if (best && (j < best_prefix || (j == best_prefix && (!lower || !upper || (best_lower && best_upper)))))
+            continue;
+        best = ix;
+        best_prefix = j;
+        for (k = 0; k < j; k++) best_equal[k] = equal[k];
+        best_lower = lower;
+        best_upper = upper;
+        best_lower_open = lower_open;
+        best_upper_open = upper_open;
+    }
+    if (!best || !stmt_rare(s)) return 0;
+    s->range_index = best;
+    s->rare->prefix = best_prefix;
+    for (k = 0; k < best_prefix; k++) s->rare->equal[k] = best_equal[k];
+    s->range_lower = best_lower;
+    s->range_upper = best_upper;
+    s->range_lower_open = best_lower_open;
+    s->range_upper_open = best_upper_open;
+    /* The WHERE still judges each row: the equalities stay in it. */
+    s->range_index_decides = 0;
+    return 1;
+}
+
 static void plan_index_range(db_stmt_t *s, int hybrid)
 {
     hidden_key_t keys[DB_MAX_COLUMNS];
     db_index_t *ix;
     db_expr_t *lower, *upper, *in, *like;
     const db_expr_t *key, *chosen;
-    int lower_open, upper_open;
+    int lower_open, upper_open, prefixed;
     size_t i, key_count;
     if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
         s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
@@ -4920,7 +5010,8 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
         s->left_width > DB_MAX_COLUMNS || !ds_vec_size(&s->table->indexes)) return;
     key_count = ds_vec_size(&s->table->generated) ? hidden_keys(s, keys) : 0;
     chosen = NULL;
-    for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
+    prefixed = plan_prefix_range(s, keys, key_count);
+    for (i = 0; !prefixed && i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
         if (!ix->count || ix->columns[0] >= s->left_width || !view_column(s, ix->columns[0]) || !ordered_index(ix))
             continue;
@@ -4940,7 +5031,7 @@ static void plan_index_range(db_stmt_t *s, int hybrid)
         s->range_upper_open = upper_open;
         chosen = key;
     }
-    if (s->range_index) {
+    if (s->range_index && !prefixed) {
         int lowers, uppers;
         lowers = uppers = 0;
         s->range_index_decides = !ds_vec_size(&s->joins) && index_terms(s, s->where, chosen, &lowers, &uppers) &&
@@ -5191,18 +5282,20 @@ static void plan_index_extremes(db_stmt_t *s)
     }
 }
 
-static void plan_index_order(db_stmt_t *s)
+/* The column ORDER BY's first key reads, when an index's order could
+ * serve the statement; DB_NONE otherwise. */
+static size_t index_order_column(db_stmt_t *s)
 {
     db_order_t *key;
     db_instruction_t *ins;
-    db_index_t *ix;
-    size_t i, column;
+    size_t column;
     if (s->kind != ST_SELECT || !s->table || s->table->disk || s->key_order_plan ||
         s->info || s->series || s->compound || s->values_query || s->left_derived ||
         ds_vec_size(&s->joins) || s->grouped || s->distinct || s->sorted_distinct || s->windowed ||
         s->id_order || s->lookup || s->lookup_row_id || s->probe_list || s->probe_query || s->key_range ||
         s->lower_id || s->upper_id || s->index_probe || s->unique_probe || s->auto_value ||
-        s->preserves_right || s->with_ties || !ds_vec_size(&s->order) || !ds_vec_size(&s->table->indexes)) return;
+        s->preserves_right || s->with_ties || !ds_vec_size(&s->order) || !ds_vec_size(&s->table->indexes))
+        return DB_NONE;
     key = (db_order_t *)ds_vec_at(&s->order, 0);
     ins = single_instruction(order_program(s, key));
     column = ins && ins->op == OP_COLUMN ? ins->index : DB_NONE;
@@ -5216,10 +5309,34 @@ static void plan_index_order(db_stmt_t *s)
         for (k = 0; k < key_count && column == DB_NONE; k++)
             if (same_tree(s, e, keys[k].expr, 0)) column = keys[k].column;
     }
-    if (column == DB_NONE || !view_column(s, column)) return;
+    return column != DB_NONE && view_column(s, column) ? column : DB_NONE;
+}
+
+/* ORDER BY an index's first column, or the column after the equalities
+ * of a range's prefix (the range index's): its ordered view's order. */
+static void plan_index_order(db_stmt_t *s)
+{
+    db_order_t *key;
+    db_index_t *ix;
+    size_t i, column, prefix;
+    column = index_order_column(s);
+    if (column == DB_NONE) return;
+    key = (db_order_t *)ds_vec_at(&s->order, 0);
+    prefix = DB_RANGE_PREFIX(s);
     for (i = 0; i < ds_vec_size(&s->table->indexes); i++) {
         ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
-        if (!ix->count || ix->columns[0] != column || !ordered_index(ix)) continue;
+        if (!ix->count || !ordered_index(ix)) continue;
+        if (prefix && ix == s->range_index) {
+            /* The window's pairs agree on the prefix: they read in the
+             * order of the column after it, or of one before it. */
+            if (ix->columns[prefix] == column || ix->columns[0] == column) {
+                s->order_index = ix;
+                s->rare->order_next = ix->columns[prefix] == column;
+                break;
+            }
+            continue;
+        }
+        if (ix->columns[0] != column) continue;
         if (!s->order_index || ix == s->range_index) s->order_index = ix;
     }
     if (!s->order_index) return;
@@ -6829,7 +6946,7 @@ db_status_t db_compile(db_stmt_t *s)
     plan_key_range(s, 1);
     hybrid = hybrid_input(s);
     plan_period(s);
-    if (!s->period_index) plan_index_range(s, hybrid);
+    if (!DB_PERIOD_INDEX(s)) plan_index_range(s, hybrid);
     plan_query_text(s, hybrid);
     /* No other access: a disjunction over indexes, a bitmap OR. */
     if (s->table && !s->table->disk && !s->info && !s->series && !s->lookup && !s->probe_list &&
