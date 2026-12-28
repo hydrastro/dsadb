@@ -365,21 +365,6 @@ void db_sha512_digest(const unsigned char *data, size_t size, unsigned char *out
         out[i] = (unsigned char)((i % 8 < 4 ? h[i / 8].hi : h[i / 8].lo) >> (24 - 8 * (i % 4)));
 }
 
-/* CRC-32, reflected, polynomial 0xEDB88320, bit by bit. */
-static unsigned long crc32(const unsigned char *data, size_t size)
-{
-    unsigned long crc;
-    size_t i;
-    int k;
-    crc = 0xFFFFFFFFUL;
-    for (i = 0; i < size; i++) {
-        crc ^= data[i];
-        for (k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
-        crc = W32(crc);
-    }
-    return W32(~crc);
-}
-
 /* ---- random numbers ----------------------------------------------------- */
 
 /* xoshiro128** (Blackman and Vigna): four 32-bit words, seeded once per
@@ -474,10 +459,16 @@ db_status_t db_digest_function(db_stmt_t *s, const db_instruction_t *ins, const 
     if (ins->op == OP_UUID) return db_uuid_value(s, out);
     if (args[0].type == DB_NULL) return DB_OK;
     if (ins->op == OP_CRC32) {
-        /* An unsigned 32-bit sum: a BIGINT. */
-        char digits[32];
-        sprintf(digits, "%lu", crc32((const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size));
-        return db_parse_number(s->db, digits, strlen(digits), 0, DB_BIGINT, 0, out);
+        /* An unsigned 32-bit sum (crc.c's, eight bytes a step): a BIGINT,
+         * its base-100 digits written directly. */
+        unsigned long sum;
+        sum = db_crc32(0, args[0].u.basic.text.data, args[0].u.basic.text.size);
+        out->type = DB_BIGINT;
+        for (i = 0; sum; i++) {
+            out->u.num.pair[i] = (unsigned char)(sum % 100UL);
+            sum /= 100UL;
+        }
+        return DB_OK;
     }
     if (ins->op == OP_MD5 || ins->op == OP_SHA1) {
         size_t n;
