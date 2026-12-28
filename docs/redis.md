@@ -158,17 +158,21 @@ defaults (no fsync), requests a second (the medians of three runs):
 
 | Command | redis-server | dsadb, `always` | dsadb, `everysec` |
 | --- | ---: | ---: | ---: |
-| GET | 109,890 | 105,820 | 125,786 |
-| SET | 124,224 | 34,722 | 69,686 |
-| INCR | 114,286 | 33,278 | 71,685 |
-| LPUSH | 103,093 | 28,902 | 55,249 |
-| LPOP | 109,890 | 28,289 | 48,780 |
-| HSET | 119,760 | 26,042 | 55,556 |
-| LRANGE_100 | 63,492 | 48,193 | 49,628 |
-| MSET (10 keys) | 109,290 | 16,207 | 22,883 |
+| GET | 108,108 | 116,959 | 106,383 |
+| SET | 113,636 | 37,453 | 74,349 |
+| INCR | 105,820 | 36,430 | 69,204 |
+| LPUSH | 115,607 | 29,630 | 56,657 |
+| LPOP | 125,786 | 31,056 | 56,180 |
+| HSET | 107,527 | 35,149 | 68,027 |
+| LRANGE_100 | 102,041 | 52,910 | 50,000 |
+| MSET (10 keys) | 129,870 | 24,038 | 37,523 |
 
-Reads beat Redis's; a write is a transaction that is logged, and with
-`always` synced, before its reply, where Redis by default keeps the
-change in memory only. The commits of a round share one write of the
-log's last page ([write-behind](server.md#commits-that-share-a-write-of-the-log-write-behind)),
-which nearly doubles the writes under `everysec`.
+GET runs about as fast as Redis's, LRANGE_100 at about half its rate. A
+write is a transaction that is logged, and with `always` synced, before
+its reply, where Redis by default keeps the change in memory only. The
+commits of a round share one write of the log's last page
+([write-behind](server.md#commits-that-share-a-write-of-the-log-write-behind)),
+which nearly doubles the writes under `everysec`. With its append-only
+file synced every second (`appendonly yes`), redis-server ran as fast as
+without it here. These runs are noisy: the same command varies by a
+tenth or more from one run to the next.

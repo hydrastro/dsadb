@@ -180,6 +180,26 @@ def strings(c):
     check(c.call("MSETNX", "b", "3", "c", "4"), 0, "MSETNX of a key there")
     check(c.call("MSETNX", "c", "4", "d", "5"), 1, "MSETNX")
     check(str(c.call("MSET", "a")), "ERR wrong number of arguments for 'mset' command", "MSET of one")
+    # MSET writes up to 16 pairs a statement; a chunk with a key of another
+    # kind goes one pair at a time. A repeated key keeps its last value.
+    pairs = []
+    for i in range(37):
+        pairs += ["m%d" % i, "v%d" % i]
+    check(c.call("MSET", *pairs), "OK", "MSET of 37 pairs")
+    check(c.call("MGET", *pairs[::2]), [b"v%d" % i for i in range(37)], "MGET of 37 keys")
+    c.call("RPUSH", "ml", "x")
+    c.call("SET", "mt", "old", "EX", "1000")
+    check(c.call("MSET", "m1", "a", "ml", "b", "m1", "c", "mt", "d", "m2", "e"), "OK", "MSET over a list")
+    check(c.call("MGET", "m1", "ml", "mt", "m2"), [b"c", b"b", b"d", b"e"], "MSET's keys")
+    check(c.call("TYPE", "ml"), "string", "MSET makes a list a string")
+    check(c.call("TTL", "mt"), -1, "MSET drops a deadline")
+    check(c.call("MSET", "m3", "x", "m3", "y", "m3", "z", "m4", "w"), "OK", "MSET of a key thrice")
+    check(c.call("MGET", "m3", "m4"), [b"z", b"w"], "MSET's last value")
+    check(c.call("MSETNX", *["n%d" % (i // 2) if i % 2 == 0 else "w" for i in range(40)]), 1, "MSETNX of 20")
+    check(c.call("MGET", "n0", "n19"), [b"w", b"w"], "MSETNX's keys")
+    check(c.call("MSETNX", "n20", "x", "n3", "y"), 0, "MSETNX with a key there")
+    check(c.call("EXISTS", "n20"), 0, "MSETNX writes none then")
+    c.call("DEL", *(pairs[::2] + ["ml", "mt"] + ["n%d" % i for i in range(20)]))
     check(c.call("INCR", "a"), 2, "INCR")
     check(c.call("INCRBY", "a", "-12"), -10, "INCRBY")
     check(c.call("DECR", "a"), -11, "DECR")
@@ -624,6 +644,15 @@ def transactions(c, port):
     check(got[:2] + got[3:], ["OK", 2, b"2"], "EXEC's replies")
     check(is_error(got[2], "WRONGTYPE"), True, "a failed command, the others kept")
     check(str(c.call("EXEC")), "ERR EXEC without MULTI", "EXEC alone")
+    # MSET over a key of another kind inside EXEC: its one statement fails
+    # and is undone, the pairs go one at a time, the block goes on.
+    c.call("RPUSH", "ml", "x")
+    c.call("MULTI")
+    c.call("MSET", "m1", "1", "ml", "2", "m2", "3")
+    c.call("GET", "ml")
+    c.call("INCR", "m1")
+    check(c.call("EXEC"), ["OK", b"2", 2], "MSET over a list in EXEC")
+    check(c.call("MGET", "m1", "ml", "m2"), [b"2", b"2", b"3"], "MSET's keys after EXEC")
     c.call("MULTI")
     check(str(c.call("MULTI")), "ERR MULTI calls can not be nested", "nested MULTI")
     check(is_error(c.call("NOSUCH")), True, "an unknown command")
@@ -684,6 +713,8 @@ WATCH_CASES = [
     ("EXPIRE", LEASE, 0, 0, [("EXPIRE", "lease", "100")], None),
     ("PERSIST", [("SET", "lease", "held", "EX", "100")], 0, 0, [("PERSIST", "lease")], None),
     ("an INCR that fails", [("SET", "lease", "abc")], 0, 0, [("INCR", "lease")], ["OK"]),
+    ("an MSET of it among others", LEASE, 0, 0, [("MSET", "a", "1", "b", "2", "lease", "x", "c", "3")], None),
+    ("an MSET of other keys", LEASE, 0, 0, [("MSET", "a", "1", "b", "2", "c", "3", "d", "4")], ["OK"]),
     ("a hash's new field", [("HSET", "lease", "f", "1")], 0, 0, [("HSET", "lease", "g", "2")], None),
     ("a hash past its deadline at WATCH, read", [("HSET", "lease", "f", "1"), ("PEXPIRE", "lease", "40")], 0.15, 0,
      [("HGET", "lease", "f")], ["OK"]),
@@ -1096,6 +1127,7 @@ def random_command(rng):
         return rng.choice([
             ["SET", k, v] + rng.choice([[], ["NX"], ["XX"], ["GET"], ["EX", "1000"], ["KEEPTTL"], ["XX", "GET"]]),
             ["GET", k], ["GETSET", k, v], ["GETDEL", k], ["SETNX", k, v], ["MSET", k, v, o, v],
+            ["MSET", o, v, k, n, o, e, rng.choice(KEYS), v, k, v],
             ["MSETNX", k, v, o, v], ["MGET", k, o], ["INCR", k], ["DECR", k], ["INCRBY", k, n],
             ["DECRBY", k, n], ["APPEND", k, v], ["STRLEN", k], ["GETRANGE", k, n, str(rng.randint(-3, 9))],
             ["SETRANGE", k, str(rng.randint(0, 6)), v], ["INCRBYFLOAT", k, rng.choice(["0.5", "-1.25", "3", "1e2"])]])

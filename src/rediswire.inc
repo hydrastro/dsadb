@@ -1558,9 +1558,40 @@ static db_status_t rd_mget(rd_ctx_t *x)
     return DB_OK;
 }
 
+/* MSET's pairs from argv[i] on, count of them (2 to 16), in one statement:
+ * SET's upsert of strings or new keys; *changed the rows it wrote, all
+ * of them unless a key is of another kind. */
+#define RD_MSET_ROWS 16
+#define RD_MSET_TEXT (64 + 24 * RD_MSET_ROWS + 96)   /* The text's first row, the others, the rest. */
+static db_status_t rd_set_strings(rd_ctx_t *x, size_t i, size_t count, size_t *changed)
+{
+    char pattern[RD_MSET_TEXT], sql[RD_MSET_TEXT + 32];
+    rd_param_t p[2 * RD_MSET_ROWS];
+    db_status_t status;
+    size_t j, n;
+    *changed = 0;
+    status = rd_ensure(x->s, x->c, x->db, RK_NONE);
+    if (status != DB_OK) return status;
+    strcpy(pattern, "INSERT INTO # (k, kind, v, until) VALUES (?, 'string', ?, NULL)");
+    n = strlen(pattern);
+    for (j = 0; j < count; j++) {
+        if (j) {
+            memcpy(pattern + n, ", (?, 'string', ?, NULL)", 24);
+            n += 24;
+        }
+        rd_param_key(&p[2 * j], &x->argv[i + 2 * j]);
+        rd_param_blob(&p[2 * j + 1], x->argv[i + 2 * j + 1].p, x->argv[i + 2 * j + 1].n);
+    }
+    strcpy(pattern + n, " ON CONFLICT (k) DO UPDATE SET v = excluded.v, until = NULL WHERE kind = 'string'");
+    rd_sql(sql, pattern, x->db, RK_STRING);
+    return rd_run(x->s, x->c, sql, p, 2 * count, NULL, NULL, changed);
+}
+
+/* MSET and MSETNX, in the command's transaction: up to 16 pairs a
+ * statement; one with a key of another kind, again one pair at a time. */
 static db_status_t rd_mset(rd_ctx_t *x)
 {
-    size_t i;
+    size_t i, j, count, changed;
     db_status_t status;
     int nx;
     char message[96];
@@ -1581,17 +1612,30 @@ static db_status_t rd_mset(rd_ctx_t *x)
                 return DB_OK;
             }
         }
-    for (i = 1; i < x->argc; i += 2) {
-        rd_key_t k;
-        size_t changed;
-        /* As SET writes a string or a new key, in one statement. */
-        status = rd_set_string(x, &x->argv[i], &x->argv[i + 1], -1, &changed);
-        if (status != DB_OK) return status;
-        if (changed) continue;
-        status = rd_lookup(x->s, x->c, x->db, &x->argv[i], &k);
-        rd_key_free(&k);
-        if (status == DB_OK) status = rd_put_string(x, &x->argv[i], x->argv[i + 1].p, x->argv[i + 1].n, -1, k.kind);
-        if (status != DB_OK) return status;
+    for (i = 1; i < x->argc; i += 2 * count) {
+        count = (x->argc - i) / 2;
+        if (count > RD_MSET_ROWS) count = RD_MSET_ROWS;
+        if (count > 1) {
+            status = rd_set_strings(x, i, count, &changed);
+            if (status != DB_OK) return status;
+            if (changed == count) {
+                for (j = 0; j < count; j++) rd_note(x->s, x->db, &x->argv[i + 2 * j]);
+                continue;
+            }
+        }
+        for (j = i; j < i + 2 * count; j += 2) {
+            rd_key_t k;
+            /* As SET writes a string or a new key, in one statement; a
+             * key of another kind is looked up, removed and written. */
+            status = rd_set_string(x, &x->argv[j], &x->argv[j + 1], -1, &changed);
+            if (status != DB_OK) return status;
+            if (changed) continue;
+            status = rd_lookup(x->s, x->c, x->db, &x->argv[j], &k);
+            rd_key_free(&k);
+            if (status == DB_OK)
+                status = rd_put_string(x, &x->argv[j], x->argv[j + 1].p, x->argv[j + 1].n, -1, k.kind);
+            if (status != DB_OK) return status;
+        }
     }
     if (nx) rd_int(x->c, 1);
     else rd_ok(x->c);
