@@ -4,6 +4,7 @@ CONTINUE, SELECT ... INTO (STRICT), FOUND, PERFORM, RAISE and its
 conditions, ASSERT, exception handlers with SQLERRM and SQLSTATE, cursors,
 EXECUTE and GET DIAGNOSTICS, and trigger functions with NEW, OLD, the TG_
 variables and RETURN NULL, each against what PostgreSQL gives."""
+import decimal
 import importlib.util
 import os
 import shutil
@@ -386,6 +387,44 @@ def main():
     run("SELECT id, v, s FROM ids WHERE id >= 4 ORDER BY id", [(4, 1, "none"), (5, 7, "dyn+")])
     fails("DO $$ DECLARE n int; BEGIN EXECUTE 'DELETE FROM ids WHERE id = 99' INTO n; END $$", "42601")
     fails("DO $$ BEGIN EXECUTE 'SELECT $2' USING 1; END $$", "42P02")
+    # %ROWTYPE and %TYPE: a table's row and a column's type; records filled from one table.
+    run("CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, salary DECIMAL(10,2))")
+    run("INSERT INTO emp VALUES (1, 'ann', 100), (2, 'bob', 200)")
+    run("CREATE FUNCTION raise_of(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE e emp%ROWTYPE; "
+        "s emp.salary%TYPE := 0; BEGIN SELECT * INTO e FROM emp WHERE id = k; IF NOT FOUND THEN RETURN 'none'; "
+        "END IF; s := e.salary * 1.1; RETURN e.name || ':' || s; END $$")
+    run("SELECT raise_of(1), raise_of(3)", [("ann:110.00", "none")])
+    run("CREATE FUNCTION rec(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT * INTO r FROM emp WHERE id = k; RETURN r.name || '/' || r.id; END $$")
+    run("SELECT rec(2)", [("bob/2",)])
+    run("CREATE PROCEDURE copy_emp(k int, INOUT new_id int) LANGUAGE plpgsql AS $$ DECLARE r emp%ROWTYPE; BEGIN "
+        "SELECT * INTO STRICT r FROM emp WHERE id = k; r.id := r.id + 100; r.name := upper(r.name); "
+        "INSERT INTO emp VALUES (r.*); new_id := r.id; END $$")
+    run("CALL copy_emp(1, NULL)", [(101,)])
+    run("SELECT * FROM emp WHERE id = 101", [(101, "ANN", decimal.Decimal("100.00"))])
+    run("CREATE FUNCTION names() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r emp%ROWTYPE; acc text := ''; BEGIN "
+        "FOR r IN SELECT * FROM emp ORDER BY id LOOP acc := acc || r.name || ','; END LOOP; RETURN acc; END $$")
+    run("SELECT names()", [("ann,bob,ANN,",)])
+    run("DO $$ DECLARE r record; BEGIN INSERT INTO emp VALUES (50, 'zed', 5) RETURNING * INTO r; "
+        "IF r.name <> 'zed' THEN RAISE EXCEPTION 'bad %', r.name; END IF; "
+        "UPDATE emp SET salary = salary + 1 WHERE id = 50 RETURNING * INTO r; "
+        "IF r.salary <> 6 THEN RAISE EXCEPTION 'bad salary'; END IF; END $$")
+    run("CREATE FUNCTION by_dyn(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r emp%ROWTYPE; BEGIN "
+        "EXECUTE 'SELECT * FROM emp WHERE id = $1' INTO r USING k; RETURN r.name; END $$")
+    run("SELECT by_dyn(2), by_dyn(9)", [("bob", None)])
+    run("CREATE SCHEMA hr")
+    run("CREATE TABLE hr.staff (id INTEGER PRIMARY KEY, nick VARCHAR(10))")
+    run("INSERT INTO hr.staff VALUES (7, 'x')")
+    run("CREATE FUNCTION nick(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE n hr.staff.nick%TYPE; "
+        "r hr.staff%ROWTYPE; BEGIN SELECT * INTO r FROM hr.staff WHERE id = k; n := r.nick || '!'; RETURN n; END $$")
+    run("SELECT nick(7)", [("x!",)])
+    run("CREATE FUNCTION too_long() RETURNS text LANGUAGE plpgsql AS $$ DECLARE n hr.staff.nick%TYPE; BEGIN "
+        "n := repeat('y', 20); RETURN n; END $$")
+    fails("SELECT too_long()", "22001")
+    fails("CREATE FUNCTION nofield() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r emp%ROWTYPE; BEGIN "
+          "RETURN r.nope; END $$", "42703", 'no field "nope"')
+    fails("CREATE FUNCTION nocol() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v emp.nope%TYPE; BEGIN "
+          "RETURN v; END $$", "42703")
     # PL/pgSQL's EXECUTE drops a query's rows; SQL/PSM's dynamic statement is none.
     run("DO $$ BEGIN EXECUTE 'SELECT 1'; IF NOT FOUND THEN RAISE EXCEPTION 'no row?'; END IF; END $$")
     fails("BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'SELECT 1'; END", "42601")
@@ -396,7 +435,8 @@ def main():
 
     # What is refused, and syntax errors.
     fails("DO $$ BEGIN SELECT 1; END $$", "42601", "no destination")
-    fails("DO $$ DECLARE r t%ROWTYPE; BEGIN NULL; END $$", "0A000", "%ROWTYPE")
+    fails("DO $$ DECLARE r nosuch%ROWTYPE; BEGIN NULL; END $$", "42P01", "%ROWTYPE")
+    fails("DO $$ DECLARE r record; BEGIN SELECT 1, 2 INTO r; END $$", "0A000", "record")
     fails("DO $$ BEGIN RETURN NEXT 1; END $$", "0A000", "RETURN NEXT")
     fails("DO $$ BEGIN x := ; END $$", "42601", "syntax error")
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")

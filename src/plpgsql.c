@@ -60,8 +60,14 @@ typedef struct pl {
     const char *const *params;
     size_t nparams;
     char vars[64][64];             /* Declared names, lowercased unless quoted. */
-    int record[64];                /* ... that are record variables. */
+    int record[64];                /* ... that are record variables (1), or of a row type (2): */
+    const db_table_t *rowtype[64]; /* ... whose columns "r.c" are its fields. */
     size_t nvars;
+    /* A record that SELECT * INTO or RETURNING * INTO fills from one
+     * table: its name and that table, whose row type it takes. */
+    char bound[16][64];
+    const db_table_t *bound_table[16];
+    size_t nbound;
     char aliases[16][64];          /* name ALIAS FOR $n. */
     size_t alias_of[16], naliases;
     ploop_t loops[48];
@@ -528,9 +534,49 @@ static size_t put_trigger_token(pl_t *pl, size_t k, size_t to)
     return 0;
 }
 
+static const db_table_t *var_rowtype(const pl_t *pl, size_t k);
+static size_t table_width(const db_table_t *t);
+static const char *table_column(const db_table_t *t, size_t i);
+
+/* A variable of a row type: r.c its field "r.c", r.* its fields, r
+ * alone their ROW; the tokens it takes. */
+static size_t put_rowtype_token(pl_t *pl, size_t k, size_t to, const db_table_t *t)
+{
+    char name[64], field[64];
+    size_t i;
+    name_of(pl, k, name, sizeof(name));
+    if (punct(pl, k + 1, '.') && k + 2 < to && op(pl, k + 2, "*")) {
+        for (i = 0; i < table_width(t); i++) {
+            if (i) put(pl, ", ");
+            put_name(pl, name, table_column(t, i));
+        }
+        return 3;
+    }
+    if (punct(pl, k + 1, '.') && k + 2 < to && name_token(pl, k + 2)) {
+        name_of(pl, k + 2, field, sizeof(field));
+        for (i = 0; i < table_width(t) && strcmp(table_column(t, i), field); i++) {}
+        if (i == table_width(t)) {
+            char why[160];
+            sprintf(why, "record \"%.60s\" has no field \"%.60s\"", name, field);
+            fail(pl, k + 2, "42703", why);
+            return 3;
+        }
+        put_name(pl, name, field);
+        return 3;
+    }
+    put(pl, "ROW(");
+    for (i = 0; i < table_width(t); i++) {
+        if (i) put(pl, ", ");
+        put_name(pl, name, table_column(t, i));
+    }
+    put(pl, ")");
+    return 1;
+}
+
 static size_t put_token(pl_t *pl, size_t k, size_t to)
 {
     const ptoken_t *t;
+    const db_table_t *rowtype;
     int dotted;
     t = &pl->tok[k];
     dotted = k > 0 && punct(pl, k - 1, '.');
@@ -539,6 +585,8 @@ static size_t put_token(pl_t *pl, size_t k, size_t to)
         used = put_trigger_token(pl, k, to);
         if (used) return used;
     }
+    if ((t->kind == P_WORD || t->kind == P_QUOTED) && !dotted && (rowtype = var_rowtype(pl, k)) != NULL)
+        return put_rowtype_token(pl, k, to, rowtype);
     if (t->kind == P_PARAM) {
         unsigned long n;
         size_t i;
@@ -685,10 +733,11 @@ static void declare_var(pl_t *pl, size_t k, int record)
 {
     if (pl->nvars == sizeof(pl->vars) / sizeof(pl->vars[0])) return;
     name_of(pl, k, pl->vars[pl->nvars], sizeof(pl->vars[0]));
+    pl->rowtype[pl->nvars] = NULL;
     pl->record[pl->nvars++] = record;
 }
 
-/* 1 a record variable, 0 a declared other, -1 not declared. */
+/* 2 of a row type, 1 a record variable, 0 a declared other, -1 not declared. */
 static int var_kind(const pl_t *pl, size_t k)
 {
     char name[64];
@@ -697,6 +746,167 @@ static int var_kind(const pl_t *pl, size_t k)
     for (i = pl->nvars; i-- > 0;)
         if (!strcmp(pl->vars[i], name)) return pl->record[i];
     return -1;
+}
+
+/* The table of a variable of a row type at token k, or NULL. */
+static const db_table_t *var_rowtype(const pl_t *pl, size_t k)
+{
+    char name[64];
+    size_t i;
+    if (!name_token(pl, k)) return NULL;
+    name_of(pl, k, name, sizeof(name));
+    for (i = pl->nvars; i-- > 0;)
+        if (!strcmp(pl->vars[i], name)) return pl->record[i] == 2 ? pl->rowtype[i] : NULL;
+    return NULL;
+}
+
+static size_t table_width(const db_table_t *t)
+{
+    return ds_vec_size((ds_vec_t *)&t->columns);
+}
+
+static const char *table_column(const db_table_t *t, size_t i)
+{
+    return ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i))->name;
+}
+
+/* The table or view [schema.]name at token k names (the default schema
+ * first; a schema only when qualified), NULL for none; *end the token
+ * after the name. */
+static const db_table_t *table_named(pl_t *pl, size_t k, size_t *end, int qualified)
+{
+    char schema[64], name[64], key[140];
+    const char *keys[2], *at;
+    db_table_t **found;
+    size_t i;
+    *end = k;
+    if (!name_token(pl, k)) return NULL;
+    schema[0] = '\0';
+    name_of(pl, k, name, sizeof(name));
+    *end = k + 1;
+    if (qualified && punct(pl, k + 1, '.') && name_token(pl, k + 2)) {
+        strcpy(schema, name);
+        name_of(pl, k + 2, name, sizeof(name));
+        *end = k + 3;
+    }
+    keys[0] = keys[1] = NULL;
+    if (schema[0]) {
+        sprintf(key, "%s.%s", schema, name);
+        keys[0] = key;
+    } else {
+        at = db_name_schema(pl->db);
+        if (at && strlen(at) < 64) {
+            sprintf(key, "%s.%s", at, name);
+            keys[0] = key;
+        }
+        keys[1] = name;
+    }
+    for (i = 0; i < 2; i++) {
+        if (!keys[i]) continue;
+        found = (db_table_t **)ds_rh_map_get(&pl->db->catalog, &keys[i]);
+        if (found && !(*found)->sequence && !db_is_function(*found) && !db_is_trigger(*found) &&
+            !db_is_domain(*found) && !db_is_assertion(*found) && !db_is_schema(*found) && !db_is_module(*found))
+            return *found;
+    }
+    return NULL;
+}
+
+static const db_table_t *find_table(pl_t *pl, size_t k, size_t *end)
+{
+    return table_named(pl, k, end, 1);
+}
+
+/* A column's type as a declaration writes it: its domain's base type. */
+static void put_column_type(pl_t *pl, const db_column_t *column)
+{
+    db_sql_text_t b;
+    db_column_t base;
+    base = *column;
+    base.domain = NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = pl->db;
+    db_sql_column_type(&b, &base);
+    if (b.failed) pl->nomem = 1;
+    else put_n(pl, b.data, b.size);
+    db_free(pl->db, b.data);
+}
+
+/* A variable of a row type: its fields "r.c" declared, one a column. */
+static void declare_rowtype(pl_t *pl, size_t k, const db_table_t *t)
+{
+    char name[64];
+    size_t i;
+    declare_var(pl, k, 2);
+    if (pl->nvars && pl->record[pl->nvars - 1] == 2) pl->rowtype[pl->nvars - 1] = t;
+    name_of(pl, k, name, sizeof(name));
+    for (i = 0; i < table_width(t); i++) {
+        put(pl, "DECLARE ");
+        put_name(pl, name, table_column(t, i));
+        put(pl, " ");
+        put_column_type(pl, (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i));
+        put(pl, ";\n");
+    }
+}
+
+/* Targets [from, to) spans: a variable of a row type stands for its
+ * fields. Their number, and the i-th of them. */
+static size_t target_count(const pl_t *pl, size_t (*targets)[2], size_t n)
+{
+    const db_table_t *t;
+    size_t i, count;
+    for (i = count = 0; i < n; i++) {
+        t = targets[i][1] == targets[i][0] + 1 ? var_rowtype(pl, targets[i][0]) : NULL;
+        count += t ? table_width(t) : 1;
+    }
+    return count;
+}
+
+static void put_target(pl_t *pl, size_t (*targets)[2], size_t n, size_t i)
+{
+    const db_table_t *t;
+    char name[64];
+    size_t j;
+    for (j = 0; j < n; j++) {
+        t = targets[j][1] == targets[j][0] + 1 ? var_rowtype(pl, targets[j][0]) : NULL;
+        if (t && i < table_width(t)) {
+            name_of(pl, targets[j][0], name, sizeof(name));
+            put_name(pl, name, table_column(t, i));
+            return;
+        }
+        if (!t && !i) {
+            put_span(pl, targets[j][0], targets[j][1]);
+            return;
+        }
+        i -= t ? table_width(t) : 1;
+    }
+}
+
+static void put_targets(pl_t *pl, size_t (*targets)[2], size_t n)
+{
+    size_t i, count;
+    count = target_count(pl, targets, n);
+    for (i = 0; i < count; i++) {
+        if (i) put(pl, ", ");
+        put_target(pl, targets, n, i);
+    }
+}
+
+/* A target list at token k (name[.name], ...): its spans; the token
+ * after it, or k on a syntax error (failed). */
+static size_t read_targets(pl_t *pl, size_t k, size_t (*targets)[2], size_t room, size_t *n)
+{
+    size_t end;
+    *n = 0;
+    for (;;) {
+        if (!name_token(pl, k) || *n == room) { syntax(pl, k); return k; }
+        end = k + 1;
+        while (punct(pl, end, '.') && name_token(pl, end + 1)) end += 2;
+        targets[*n][0] = k;
+        targets[(*n)++][1] = end;
+        k = end;
+        if (!punct(pl, k, ',')) return k;
+        k++;
+    }
 }
 
 /* name [CONSTANT] type [COLLATE c] [NOT NULL] [{DEFAULT | := | =} e];
@@ -753,12 +963,70 @@ static void declarations(pl_t *pl)
                !is(pl, k, "collate"))
             k++;
         if (k == type) { syntax(pl, k); return; }
-        for (i = type; i < k; i++)
-            if (punct(pl, i, '%')) { unsupported(pl, i, "%TYPE and %ROWTYPE are not supported yet"); return; }
+        for (i = type; i < k && !punct(pl, i, '%'); i++) {}
+        if (i < k && is(pl, i + 1, "rowtype") && i + 2 == k) {
+            /* t%ROWTYPE: the table's columns, as the fields "r.c". */
+            const db_table_t *t;
+            size_t end;
+            t = find_table(pl, type, &end);
+            if (!t || end != i) {
+                fail(pl, type, "42P01", "%ROWTYPE names no table");
+                return;
+            }
+            if (!punct(pl, k, ';')) { unsupported(pl, k, "a row type variable takes no default"); return; }
+            declare_rowtype(pl, name, t);
+            pl->at = k;
+            expect_semi(pl);
+            continue;
+        }
+        if (i < k && is(pl, i + 1, "type") && i + 2 == k) {
+            /* t.c%TYPE: the column's type. */
+            const db_table_t *t;
+            const db_column_t *column;
+            size_t end, c;
+            char field[64];
+            t = NULL;
+            end = type;
+            if (i == type + 3 || i == type + 5) t = table_named(pl, type, &end, i == type + 5);
+            if (!t || !punct(pl, end, '.') || end + 2 != i) {
+                unsupported(pl, type, "%TYPE names a table's column here");
+                return;
+            }
+            name_of(pl, end + 1, field, sizeof(field));
+            for (c = 0; c < table_width(t) && strcmp(table_column(t, c), field); c++) {}
+            if (c == table_width(t)) {
+                fail(pl, end + 1, "42703", "%TYPE names no column of the table");
+                return;
+            }
+            column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, c);
+            declare_var(pl, name, 0);
+            put(pl, "DECLARE ");
+            put_span(pl, name, name + 1);
+            put(pl, " ");
+            put_column_type(pl, column);
+            if (is(pl, k, "not") && is(pl, k + 1, "null")) k += 2;
+            if (is(pl, k, "default") || op(pl, k, ":=") || op(pl, k, "=")) {
+                semi = scan_to(pl, k + 1, NULL, NULL);
+                put(pl, " DEFAULT ");
+                put_span(pl, k + 1, semi);
+                k = semi;
+            }
+            pl->at = k;
+            expect_semi(pl);
+            put(pl, ";\n");
+            continue;
+        }
+        if (i < k) { unsupported(pl, i, "%TYPE and %ROWTYPE name a table here"); return; }
         if (k == type + 1 && is(pl, type, "record")) {
-            declare_var(pl, name, 1);
+            /* A record filled from one table's rows only takes its row type. */
+            char rname[64];
+            size_t b;
+            name_of(pl, name, rname, sizeof(rname));
+            for (b = 0; b < pl->nbound && strcmp(pl->bound[b], rname); b++) {}
             semi = scan_to(pl, k, NULL, NULL);
             if (semi != k) { unsupported(pl, k, "a record variable takes no default"); return; }
+            if (b < pl->nbound && pl->bound_table[b]) declare_rowtype(pl, name, pl->bound_table[b]);
+            else declare_var(pl, name, 1);
             pl->at = semi;
             expect_semi(pl);
             continue;
@@ -1118,7 +1386,7 @@ static void for_statement(pl_t *pl, const char *user)
 {
     ploop_t *l;
     char label[80], again[80], stem[32];
-    size_t in, k, loop, dots, by, targets[16], ntargets, i;
+    size_t in, k, loop, dots, by, targets[16], ntargets, i, spans[16][2], width;
     int reverse;
     pl->at++;
     in = scan_to(pl, pl->at, "in", NULL);
@@ -1198,7 +1466,12 @@ static void for_statement(pl_t *pl, const char *user)
     strcpy(l->leave, label);
     strcpy(l->again, label);
     put(pl, label);
-    if (ntargets == 1 && var_kind(pl, targets[0]) != 0) {
+    for (i = 0; i < ntargets; i++) {
+        spans[i][0] = targets[i];
+        spans[i][1] = targets[i] + 1;
+    }
+    width = target_count(pl, spans, ntargets);
+    if (ntargets == 1 && var_kind(pl, targets[0]) == 1) {
         /* A record: the loop's own row, read as r.column. */
         put(pl, ": FOR ");
         put_span(pl, targets[0], targets[0] + 1);
@@ -1214,16 +1487,16 @@ static void for_statement(pl_t *pl, const char *user)
         put(pl, ") AS \"");
         put(pl, stem);
         put(pl, " query\" (");
-        for (i = 0; i < ntargets; i++) {
-            char column[16];
+        for (i = 0; i < width; i++) {
+            char column[48];
             sprintf(column, "%s\"%lu\"", i ? ", " : "", (unsigned long)i + 1);
             put(pl, column);
         }
         put(pl, ") DO\n");
-        for (i = 0; i < ntargets; i++) {
-            char column[16];
+        for (i = 0; i < width; i++) {
+            char column[48];
             put(pl, "SET ");
-            put_span(pl, targets[i], targets[i] + 1);
+            put_target(pl, spans, ntargets, i);
             put(pl, " = \"");
             put(pl, stem);
             sprintf(column, " row\".\"%lu\";\n", (unsigned long)i + 1);
@@ -1413,8 +1686,12 @@ static void execute_statement(pl_t *pl)
     put(pl, "EXECUTE IMMEDIATE ");
     put_span(pl, k, end);
     if (is(pl, into, "into")) {
+        size_t targets[32][2], n, after;
+        after = read_targets(pl, into + 1 + strict, targets, 32, &n);
+        if (pl->failed) return;
+        if (after != using) { syntax(pl, after); return; }
         put(pl, " INTO ");
-        put_span(pl, into + 1 + strict, using);
+        put_targets(pl, targets, n);
     }
     if (is(pl, using, "using")) {
         put(pl, " USING ");
@@ -1524,36 +1801,23 @@ static void cursor_statement(pl_t *pl)
 /* SELECT ... INTO [STRICT] t, ... ...: the first row, or NULLs. */
 static void select_into(pl_t *pl, size_t k, size_t into, size_t semi)
 {
-    size_t t, targets[32][2], n, after, i;
+    size_t t, targets[32][2], n, after, i, count;
     int strict;
-    char column[24];
+    char column[48];
     t = into + 1;
     strict = is(pl, t, "strict");
     if (strict) t++;
-    n = 0;
-    for (;;) {
-        size_t end;
-        if (!name_token(pl, t) || n == 32) { syntax(pl, t); return; }
-        end = t + 1;
-        while (punct(pl, end, '.') && name_token(pl, end + 1)) end += 2;
-        targets[n][0] = t;
-        targets[n++][1] = end;
-        t = end;
-        if (!punct(pl, t, ',')) break;
-        t++;
-    }
-    after = t;
+    after = read_targets(pl, t, targets, 32, &n);
+    if (pl->failed) return;
     if (n == 1 && targets[0][1] == targets[0][0] + 1 && var_kind(pl, targets[0][0]) == 1) {
-        unsupported(pl, targets[0][0], "a SELECT ... INTO a record variable is not supported yet");
+        unsupported(pl, targets[0][0], "a SELECT ... INTO a record of no table's rows is not supported yet");
         return;
     }
-    put(pl, n == 1 && !strict && !pl->found ? "SET " : "SET (");
-    for (i = 0; i < n; i++) {
-        if (i) put(pl, ", ");
-        put_span(pl, targets[i][0], targets[i][1]);
-    }
+    count = target_count(pl, targets, n);
+    put(pl, count == 1 && !strict && !pl->found ? "SET " : "SET (");
+    put_targets(pl, targets, n);
     if (strict || pl->found) put(pl, ", \"found rows\"");
-    put(pl, n == 1 && !strict && !pl->found ? " = (SELECT \"into\".\"1\"" : ") = (SELECT \"into\".*");
+    put(pl, count == 1 && !strict && !pl->found ? " = (SELECT \"into\".\"1\"" : ") = (SELECT \"into\".*");
     if (strict || pl->found) put(pl, ", COUNT(*) OVER ()");
     put(pl, " FROM (");
     put_span(pl, k, into);
@@ -1562,7 +1826,7 @@ static void select_into(pl_t *pl, size_t k, size_t into, size_t semi)
         put_span(pl, after, semi);
     }
     put(pl, ") AS \"into\" (");
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < count; i++) {
         sprintf(column, "%s\"%lu\"", i ? ", " : "", (unsigned long)i + 1);
         put(pl, column);
     }
@@ -1609,15 +1873,26 @@ static void sql_statement(pl_t *pl)
     if (change) {
         /* RETURNING ... INTO [STRICT] targets: SQL/PSM's form, the first
          * row or NULLs; STRICT wants one (more than one fails anyway). */
-        size_t returning, into;
+        size_t returning, into, after, targets[32][2], n;
+        int strict;
         returning = find_word(pl, k, semi, "returning");
         into = returning < semi ? find_word(pl, returning, semi, "into") : semi;
-        if (into < semi && is(pl, into + 1, "strict")) {
+        if (into < semi) {
+            strict = is(pl, into + 1, "strict");
+            after = read_targets(pl, into + 1 + strict, targets, 32, &n);
+            if (pl->failed) return;
             put_span(pl, k, into + 1);
             put(pl, " ");
-            put_span(pl, into + 2, semi);
-            put(pl, "; GET DIAGNOSTICS \"found rows\" = ROW_COUNT; IF \"found rows\" = 0 THEN SIGNAL SQLSTATE "
-                    "'P0002' SET MESSAGE_TEXT = 'query returned no rows'; END IF;");
+            put_targets(pl, targets, n);
+            if (after < semi) {
+                put(pl, " ");
+                put_span(pl, after, semi);
+            }
+            put(pl, ";");
+            if (strict)
+                put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT; IF \"found rows\" = 0 THEN SIGNAL SQLSTATE "
+                        "'P0002' SET MESSAGE_TEXT = 'query returned no rows'; END IF;");
+            else if (pl->found) put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT;");
             pl->at = semi + 1;
             return;
         }
@@ -1811,6 +2086,56 @@ static void block(pl_t *pl, const char *user, int top)
     pl->nvars = vars;
 }
 
+/* Records SELECT * INTO and RETURNING * INTO fill with one table's rows
+ * take its row type (declarations); two tables bind none. */
+static void bind_record(pl_t *pl, size_t name, const db_table_t *t)
+{
+    char rname[64];
+    size_t b;
+    if (!t) return;
+    name_of(pl, name, rname, sizeof(rname));
+    for (b = 0; b < pl->nbound && strcmp(pl->bound[b], rname); b++) {}
+    if (b < pl->nbound) {
+        if (pl->bound_table[b] != t) pl->bound_table[b] = NULL;
+        return;
+    }
+    if (pl->nbound == sizeof(pl->bound) / sizeof(pl->bound[0])) return;
+    strcpy(pl->bound[pl->nbound], rname);
+    pl->bound_table[pl->nbound++] = t;
+}
+
+static void bind_records(pl_t *pl)
+{
+    const db_table_t *t;
+    size_t k, name, end, start;
+    for (k = 1; k + 3 < pl->count; k++) {
+        if (!op(pl, k, "*") || !is(pl, k + 1, "into")) continue;
+        name = k + 2 + is(pl, k + 2, "strict");
+        if (!name_token(pl, name) || punct(pl, name + 1, '.') || punct(pl, name + 1, ',')) continue;
+        if (is(pl, k - 1, "select") && is(pl, name + 1, "from")) {
+            /* SELECT * INTO r FROM t [[AS] alias] {WHERE | ORDER | LIMIT | OFFSET | FOR | ;} */
+            t = find_table(pl, name + 2, &end);
+            if (is(pl, end, "as")) end++;
+            if (name_token(pl, end) && !is(pl, end, "where") && !is(pl, end, "order") && !is(pl, end, "limit") &&
+                !is(pl, end, "offset") && !is(pl, end, "for"))
+                end++;
+            if (punct(pl, end, ';') || is(pl, end, "where") || is(pl, end, "order") || is(pl, end, "limit") ||
+                is(pl, end, "offset") || is(pl, end, "for"))
+                bind_record(pl, name, t);
+        } else if (is(pl, k - 1, "returning")) {
+            /* INSERT INTO t ..., UPDATE t ..., DELETE FROM t ... RETURNING * INTO r */
+            for (start = k - 1; start > 0 && !punct(pl, start - 1, ';') && !is(pl, start - 1, "begin") &&
+                 !is(pl, start - 1, "then") && !is(pl, start - 1, "else") && !is(pl, start - 1, "loop");
+                 start--) {}
+            t = NULL;
+            if (is(pl, start, "insert") && is(pl, start + 1, "into")) t = find_table(pl, start + 2, &end);
+            else if (is(pl, start, "update")) t = find_table(pl, start + 1, &end);
+            else if (is(pl, start, "delete") && is(pl, start + 1, "from")) t = find_table(pl, start + 2, &end);
+            bind_record(pl, name, t);
+        }
+    }
+}
+
 static db_status_t translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
                              db_plpgsql_trigger_t *trigger, int kind, char **out)
 {
@@ -1840,6 +2165,7 @@ static db_status_t translate(db_t *db, const char *body, size_t size, const char
             if (is(pl, k, "perform")) pl->performs = 1;
             if (is(pl, k, "fetch")) pl->fetch = 1;
         }
+        bind_records(pl);
         user[0] = '\0';
         k = 0;
         if (op(pl, 0, "<<") && name_token(pl, 1) && op(pl, 2, ">>")) {

@@ -314,9 +314,12 @@ DO $$ BEGIN FOR i IN 1..3 LOOP CALL add_points(i, 10); END LOOP; END $$;
 
 `CREATE [OR REPLACE] FUNCTION` and `PROCEDURE ... LANGUAGE plpgsql` and
 `DO` blocks run PL/pgSQL, translated into the SQL/PSM routines run
-(`src/plpgsql.c`): variables (with defaults and `ALIAS FOR $n`), `:=`
-and `=`, `IF ... ELSIF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN [REVERSE] a
-.. b [BY s]`, `FOR r IN query` (a record, or a list of variables),
+(`src/plpgsql.c`): variables (with defaults and `ALIAS FOR $n`),
+`t%ROWTYPE` and `t.c%TYPE` (the table as it is when the routine is
+made: `r.c` a field, `r.*` and `r` the row), records that `SELECT *
+INTO` or `RETURNING * INTO` fill from one table, `:=` and `=`, `IF ...
+ELSIF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN [REVERSE] a .. b [BY s]`,
+`FOR r IN query` (a record, or a list of variables),
 `FOREACH x IN ARRAY a`, labels with `EXIT` and `CONTINUE [WHEN]`,
 `SELECT ... INTO [STRICT]` (the first row, NULLs for none; STRICT
 raises P0002 and P0003), `FOUND` after a query, `PERFORM`, a change of
@@ -332,8 +335,8 @@ void` (NULL) and a procedure's `RETURN;`. A function changes
 no data, as any function here; procedures and DO blocks may. A
 handler does not undo what its block changed before the error, which
 PostgreSQL's does. Not done yet: `RETURN NEXT` and `RETURN QUERY`,
-record variables other than a FOR loop's, `%TYPE` and `%ROWTYPE`,
-cursor arguments and `OPEN ... FOR`, and parameter defaults.
+other records than a FOR loop's and those of one table, a variable's
+`%TYPE`, cursor arguments and `OPEN ... FOR`, and parameter defaults.
 
 ### Trigger functions
 
