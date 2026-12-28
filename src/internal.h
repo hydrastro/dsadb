@@ -3803,7 +3803,15 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b);
 db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
-db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
+/* The upsert of insert_rows' pending rows; with generate, their generated
+ * columns are still to compute, for the rows it inserts. */
+db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending, int generate);
+/* Whether an upsert may compute its proposed rows' generated columns only
+ * for the rows it inserts: nothing reads them before (no trigger, CHECK,
+ * NOT NULL generated column, conflict target or excluded.column of one),
+ * their programs cannot fail (a conflicting row's error is PostgreSQL's
+ * too), on a resident writer. */
+int db_upsert_defers(db_stmt_t *s);
 db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming,
                             int share);
 db_status_t db_paged_upsert(db_stmt_t *s, ds_vec_t *pending);

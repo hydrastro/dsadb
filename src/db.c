@@ -2619,12 +2619,15 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key, next_key;
     size_t staged, mark;
-    int single, batches;
+    int single, batches, deferred;
     db_copy_t *copy;
     db = stmt->db;
     staged = mark = 0;
     copy = NULL;
     batches = insert_batches(stmt, table);
+    /* An upsert's rows that update keep their generated cells: those of
+     * the rows it inserts are computed there (db_upsert_defers). */
+    deferred = db_upsert_defers(stmt);
     if (table->has_key_high) next_key = table->key_high;
     else memset(&next_key, 0, sizeof(next_key));
     width = ds_vec_size(&table->columns);
@@ -2735,7 +2738,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             status = db_trigger_before_row(stmt, DB_EVENT_INSERT, NULL, NULL, row);
             if (status != DB_OK) goto done;
         }
-        if (ds_vec_size(&stmt->generated)) {
+        if (ds_vec_size(&stmt->generated) && !deferred) {
             status = db_generate(stmt, row);
             if (status != DB_OK) goto done;
         }
@@ -2778,7 +2781,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (!single) ds_rh_map_clear(&keys);
         }
     }
-    if (stmt->upsert) { status = db_upsert(stmt, &pending); goto done; }
+    if (stmt->upsert) { status = db_upsert(stmt, &pending, deferred); goto done; }
     if (ds_vec_size(&table->uniques)) {
         status = db->writer && table->disk ? db_paged_check_uniques(stmt, &pending) :
                  db_unique_check(db, table, &pending, stmt->skip_conflict);

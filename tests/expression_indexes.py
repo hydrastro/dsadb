@@ -464,6 +464,32 @@ def kept_generated(dsadb, rng, work):
     db.close()
 
 
+def upsert_generated(dsadb):
+    """An upsert computes a proposed row's generated columns before its
+    conflict, as PostgreSQL does, so their errors are raised; ones that
+    cannot fail wait for the rows it inserts, and are right either way."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE dz (id INTEGER PRIMARY KEY, b INTEGER, c INTEGER, "
+             "g INTEGER GENERATED ALWAYS AS (100 / b) STORED)", [])
+    case(db, "INSERT INTO dz (id, b, c) VALUES (1, 5, 0)", [])
+    case(db, "INSERT INTO dz (id, b, c) VALUES (1, 0, 7) ON CONFLICT (id) DO UPDATE SET c = excluded.c",
+         "division by zero")
+    case(db, "SELECT * FROM dz", [(1, 5, 0, 20)])
+    case(db, "CREATE TABLE hz (k TEXT PRIMARY KEY, v TEXT, h BIGINT GENERATED ALWAYS AS (crc32(k)) STORED, "
+             "u TEXT GENERATED ALWAYS AS (upper(k) || lower(v)) STORED)", [])
+    case(db, "INSERT INTO hz (k, v) VALUES ('a', 'X')", [])
+    case(db, "INSERT INTO hz (k, v) VALUES ('a', 'Y'), ('b', 'Z'), ('a', 'W') ON CONFLICT (k) "
+             "DO UPDATE SET v = excluded.v RETURNING k, h = crc32(k), u", [("a", True, "Ay"), ("b", True, "Bz"),
+                                                                         ("a", True, "Aw")])
+    case(db, "INSERT INTO hz (k, v) VALUES ('c', 'Q') ON CONFLICT (k) DO UPDATE SET v = excluded.v", [])
+    case(db, "SELECT k, v, h = crc32(k), u FROM hz ORDER BY k",
+         [("a", "W", True, "Aw"), ("b", "Z", True, "Bz"), ("c", "Q", True, "Cq")])
+    # One the assignments read as excluded.u is computed for every row.
+    case(db, "INSERT INTO hz (k, v) VALUES ('a', 'R') ON CONFLICT (k) DO UPDATE SET v = excluded.u", [])
+    case(db, "SELECT v, u FROM hz WHERE k = 'a'", [("Ar", "Aar")])
+    db.close()
+
+
 def persistence(dsadb, cli, work):
     live = os.path.join(work, "live")
     db = dsadb.connect(live=live)
@@ -525,6 +551,7 @@ def main():
         catalog_parts(dsadb)
         random_rounds(dsadb, rounds, rng)
         kept_generated(dsadb, rng, work)
+        upsert_generated(dsadb)
         persistence(dsadb, cli, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)

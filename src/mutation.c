@@ -1001,9 +1001,72 @@ failed:
     return status;
 }
 
+/* Whether program reads cell `cell` of its input row. */
+static int program_reads(const db_program_t *program, size_t cell)
+{
+    const db_instruction_t *ins;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&program->code); i++) {
+        ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
+        if (ins->op == OP_COLUMN && ins->index == cell) return 1;
+    }
+    return 0;
+}
+
+/* Whether a generated column's program cannot fail, so that a proposed
+ * row that conflicts would raise no error computing it, as PostgreSQL's
+ * does: names, literals, hashes, case, lengths, strings joined, tests. */
+static int never_fails(const db_program_t *program)
+{
+    const db_instruction_t *ins;
+    size_t i;
+    for (i = 0; i < ds_vec_size(&program->code); i++) {
+        ins = (const db_instruction_t *)ds_vec_at((ds_vec_t *)&program->code, i);
+        switch (ins->op) {
+        case OP_COLUMN: case OP_LITERAL: case OP_CRC32: case OP_MD5: case OP_SHA1: case OP_SHA256: case OP_LOWER:
+        case OP_UPPER: case OP_CHARS: case OP_OCTETS: case OP_CONCAT: case OP_COALESCE: case OP_IS_NULL:
+        case OP_IS_NOT_NULL: case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_AND:
+        case OP_OR: case OP_NOT:
+            break;
+        case OP_PIPE:
+            /* || of strings; of arrays it may pass a cardinality. */
+            if (ins->result_type != DB_TEXT && ins->result_type != DB_BINARY) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int db_upsert_defers(db_stmt_t *s)
+{
+    const db_generated_t *g;
+    const db_upsert_set_t *a;
+    const db_unique_t *u;
+    size_t i, j, width;
+    if (!s->upsert || !ds_vec_size(&s->generated) || s->triggers || DB_HAS_CHECKS(s) || s->db->writer) return 0;
+    for (i = 0; i < ds_vec_size(&s->generated); i++)
+        if (!never_fails(((const db_generated_program_t *)ds_vec_at(&s->generated, i))->program)) return 0;
+    width = ds_vec_size(&s->table->columns);
+    u = s->conflict_unique ? *(db_unique_t **)ds_vec_at(&s->table->uniques, s->conflict_unique - 1) : NULL;
+    for (i = 0; i < ds_vec_size(&s->table->generated); i++) {
+        g = (const db_generated_t *)ds_vec_at(&s->table->generated, i);
+        if (((const db_column_t *)ds_vec_at(&s->table->columns, g->column))->not_null) return 0;
+        for (j = 0; u && j < u->count; j++)
+            if (u->columns[j] == g->column) return 0;
+        for (a = s->upsert; a; a = a->next)
+            if (program_reads(a->program, width + g->column)) return 0;
+        if (s->upsert_predicate && program_reads(s->upsert_predicate, width + g->column)) return 0;
+    }
+    return 1;
+}
+
 /* Each input row gets a normal INSERT or UPDATE journal record. This
- * preserves input order for repeated keys, recovery and reverse undo. */
-static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *change)
+ * preserves input order for repeated keys, recovery and reverse undo.
+ * With generate, the row's generated columns are computed if it goes in
+ * (db_upsert_defers). */
+static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *change, int generate)
 {
     db_table_t *t;
     db_edit_t edit;
@@ -1022,6 +1085,10 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
         db_row_slot_t slot;
         if (t->last_id == DB_ROW_ID_MAX)
             return db_fail(s->db, DB_LIMIT, 0, "table row ID space exhausted");
+        if (generate) {
+            status = db_generate(s, *incoming);
+            if (status != DB_OK) return status;
+        }
         if (t->primary != DB_NONE && db_keymap_contains(&t->index, &key))
             return db_fail(s->db, DB_CONSTRAINT, 0, "duplicate primary key");
         slot.stored = *incoming;
@@ -1072,7 +1139,7 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     return DB_OK;
 }
 
-db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
+db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending, int generate)
 {
     db_change_t *change;
     size_t i, mark;
@@ -1084,7 +1151,7 @@ db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending)
         change = (db_change_t *)ds_vec_emplace(&s->db->journal);
         if (!change) { status = db_alloc_error(s->db); break; }
         memset(change, 0, sizeof(*change));
-        status = upsert_one(s, (db_value_t **)ds_vec_at(pending, i), change);
+        status = upsert_one(s, (db_value_t **)ds_vec_at(pending, i), change, generate);
         if (status != DB_OK) {
             ds_vec_destroy(&change->items);
             ds_vec_pop(&s->db->journal, NULL);

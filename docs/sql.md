@@ -1142,7 +1142,12 @@ It is computed anyway when the column itself is assigned (`SET total =
 DEFAULT`), when a BEFORE trigger may change the row, and for expressions
 that could read more than their columns: dates, times and intervals,
 whose texts and zones follow session settings, and functions such as
-`to_char`, `to_tsvector`, `current_setting` or `AT TIME ZONE`.
+`to_char`, `to_tsvector`, `current_setting` or `AT TIME ZONE`. An upsert
+computes the generated columns of the row it proposes before its
+conflict, as PostgreSQL does, so their errors are raised; those that
+cannot fail (hashes, case, lengths, strings joined, comparisons) and
+that nothing reads before (CHECKs, triggers, `excluded.` names, the
+conflict's key) are computed only for the rows it inserts.
 
 ## SIMILAR TO and more string functions
 
