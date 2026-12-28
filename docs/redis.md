@@ -80,8 +80,17 @@ redis-py and redis-cli against the server ([testing](testing.md)).
   with each command under a savepoint, so a command that fails (a
   WRONGTYPE, say) leaves the others, as in Redis; an unknown command or
   a wrong count of arguments before `EXEC` discards it (`EXECABORT`).
-  `WATCH` sees the writes made through this protocol: a watched key's
-  change aborts `EXEC`.
+- `WATCH` follows Redis 7: `EXEC` does not run once a watched key
+  changed (any write of it, the same value too) or its deadline passed,
+  even with no command reading it since. A key already past its deadline
+  at `WATCH` is missing: its removal changes nothing, its new value does.
+  It watches the keys themselves, so writes of other keys never abort it.
+  A change counts once committed, whoever commits it: a Redis command, or
+  SQL writing the key's rows (its string, deadline or elements; `TRUNCATE`
+  or `DROP` of a key table counts for all its keys). SQL's rollback, or a
+  savepoint's, changes nothing; a change and its undoing in two commits
+  still abort, as in Redis. An `EXEC` that waits for a lock SQL holds on a
+  watched key aborts once SQL commits its change.
 - A command that needs a row another transaction locked (an SQL session's
   open `UPDATE`, say) waits for it, then runs again whole.
 - A key past its deadline reads as missing, and the command that finds it
@@ -97,7 +106,7 @@ redis-py and redis-cli against the server ([testing](testing.md)).
   commands, `PING`, `QUIT` and `RESET`; RESP3 ones get pushes.
 - `BLPOP` and its kinds wait for a key of theirs to change or for their
   timeout, without holding a transaction open; inside `MULTI` they answer
-  at once.
+  at once. SQL's commit of a list's rows wakes them too.
 - `SCAN` orders keys by `h`, `crc32(k)`, and its cursor is the next key's
   `h` plus one, so keys others add or remove do not make it skip the keys
   present from start to end. `HSCAN`, `SSCAN` and `ZSCAN` answer in one

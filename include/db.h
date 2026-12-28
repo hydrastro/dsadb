@@ -494,6 +494,21 @@ void db_set_max_prepared_transactions(db_t *db, long count);
 /* A host that queues NOTIFYs to send at commit (the server) says whether
  * the session in use has any: PREPARE TRANSACTION then refuses (0A000). */
 void db_set_notifies_pending(db_t *db, int pending);
+/* A host that watches rows (the server's WATCH of Redis keys): at each
+ * COMMIT of db, while the watch is on, fn sees each changed row of the
+ * tables in schema, by its first column's bytes (a TEXT's or a BINARY's)
+ * before and after the change, the table's name without its schema; data
+ * NULL for none (an insert's before, a delete's after). A change whose
+ * rows it cannot name gives neither: TRUNCATE, DROP, a rename or a column
+ * change of the table; and a commit of a paged writer, table NULL then.
+ * fn runs inside the commit and must not use db. While the watch is on, a
+ * write outside a transaction to a database without a live store runs in
+ * one of its own, so that its rows are journaled for fn too. One watch
+ * per handle, set or cleared (fn NULL) while no other thread uses db;
+ * db_commit_watch_on may change at any time on db's own thread. */
+typedef void (*db_commit_fn)(void *user, const char *table, const db_text_t *before, const db_text_t *after);
+db_status_t db_set_commit_watch(db_t *db, const char *schema, db_commit_fn fn, void *user);
+void db_commit_watch_on(db_t *db, int on);
 /* Logical replication (logical.c): a walsender's changes of a publication
  * from a segment it streams (none: *out NULL), and the publication's rows
  * as they stand, both in logical form (malloc'd by the database's

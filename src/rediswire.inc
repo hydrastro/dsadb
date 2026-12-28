@@ -58,12 +58,19 @@ typedef struct rd_queued {
     char *bytes;
 } rd_queued_t;
 
-/* A key WATCH watches: its database, its slot's version then. */
+/* A key WATCH watches (Redis's watchedKey): in its client's list (next)
+ * and in its slot's chain of every client's watches (back: where it is
+ * linked); what the key was at WATCH: missing, there until its deadline
+ * (until, -1 for none), or there but past it (which Redis counts as
+ * missing); touched by a committed change of the key since. */
+enum { RW_ABSENT, RW_LIVE, RW_EXPIRED };
 typedef struct rd_watch {
     struct rd_watch *next;
-    int db;
-    size_t slot;
-    unsigned long version;
+    struct rd_watch *chain, **back;
+    int db, state, touched;
+    double until;
+    size_t slot, n;
+    char *key;                     /* n bytes, after the struct. */
 } rd_watch_t;
 
 typedef struct rd_param {
@@ -849,10 +856,92 @@ static void rd_key_free(rd_key_t *k)
     rd_bytes_free(&k->value);
 }
 
-/* WATCH's versions: a write bumps its key's slot. */
+/* The versions blocked clients wait on: a write bumps its key's slot.
+ * The slot chains WATCH's keys too. */
+static size_t rd_slot_bytes(int db, const char *p, size_t n)
+{
+    return (rd_hash(p, n) ^ (unsigned long)db * 2654435761UL) % RD_SLOTS;
+}
+
 static size_t rd_slot(int db, const rd_arg_t *key)
 {
-    return (rd_hash(key->p, key->n) ^ (unsigned long)db * 2654435761UL) % RD_SLOTS;
+    return rd_slot_bytes(db, key->p, key->n);
+}
+
+/* Commits are shown to the server (rd_committed) while a client watches
+ * keys or waits on them. */
+static void rd_commit_on(server_t *s)
+{
+    db_commit_watch_on(s->db, s->redis_watch_count != 0 || s->redis_blocked != 0);
+}
+
+/* A committed change of key in database db: its slot bumped, and the
+ * watches of it touched. A row of a kind's table (keyrow 0), one of the
+ * key's elements, is nothing to a key missing or past its deadline at
+ * WATCH. A key past its deadline then and now deleted is missing as it
+ * was, as Redis has it. */
+static void rd_touch(server_t *s, int db, const db_text_t *key, int keyrow, int deleted)
+{
+    rd_watch_t *w;
+    size_t slot;
+    slot = rd_slot_bytes(db, key->data, key->size);
+    s->redis_versions[slot]++;
+    for (w = s->redis_watched[slot]; w; w = w->chain) {
+        if (w->db != db || w->n != key->size || (key->size && memcmp(w->key, key->data, key->size))) continue;
+        if (w->state != RW_LIVE && !keyrow) continue;
+        if (w->state == RW_EXPIRED && deleted) w->state = RW_ABSENT;
+        else w->touched = 1;
+    }
+}
+
+/* Changes whose rows are unknown: every watch of database db touched
+ * (any database's for db -1). */
+static void rd_touch_db(server_t *s, int db)
+{
+    rd_watch_t *w;
+    size_t i;
+    for (i = 0; i < RD_SLOTS; i++) {
+        s->redis_versions[i]++;
+        for (w = s->redis_watched[i]; w; w = w->chain)
+            if (db < 0 || w->db == db) w->touched = 1;
+    }
+}
+
+/* A table of the redis schema as db<n> (keyrow 1) or db<n><suffix>, its
+ * database; -1 for any other name. */
+static int rd_table_db(const char *name, int *keyrow)
+{
+    int db;
+    if (name[0] != 'd' || name[1] != 'b' || name[2] < '0' || name[2] > '9') return -1;
+    db = name[2] - '0';
+    name += 3;
+    if (*name >= '0' && *name <= '9' && db) db = db * 10 + *name++ - '0';
+    if (db >= RD_DATABASES) return -1;
+    *keyrow = *name == '\0';
+    return db;
+}
+
+/* Every commit's change of a row of the redis schema, whoever made it:
+ * a Redis command, or SQL (db_set_commit_watch). */
+static void rd_committed(void *user, const char *table, const db_text_t *before, const db_text_t *after)
+{
+    server_t *s;
+    int db, keyrow, same;
+    s = (server_t *)user;
+    if (!table) {
+        rd_touch_db(s, -1);
+        return;
+    }
+    db = rd_table_db(table, &keyrow);
+    if (db < 0) return;
+    if (!before && !after) {
+        rd_touch_db(s, db);
+        return;
+    }
+    same = before && after && before->size == after->size &&
+           (!before->size || !memcmp(before->data, after->data, before->size));
+    if (before) rd_touch(s, db, before, keyrow, !same);
+    if (after && !same) rd_touch(s, db, after, keyrow, 0);
 }
 
 static void rd_note(server_t *s, int db, const rd_arg_t *key)
@@ -4634,6 +4723,7 @@ static void rd_unblock(server_t *s, client_t *c)
     free(c->redis_block);
     c->redis_block = NULL;
     if (s->redis_blocked) s->redis_blocked--;
+    rd_commit_on(s);
 }
 
 /* timeout in seconds, as Redis reads it: 0 forever. */
@@ -4679,6 +4769,7 @@ static db_status_t rd_block_on(rd_ctx_t *x, const rd_arg_t *keys, size_t count, 
         b->until = seconds > 0 ? rd_now_ms() + seconds * 1000.0 : 0;
         x->c->redis_block = b;
         x->s->redis_blocked++;
+        rd_commit_on(x->s);
     }
     for (i = 0; i < count; i++) {
         b->slots[i] = rd_slot(x->db, &keys[i]);
@@ -5363,13 +5454,16 @@ static void rd_queue_free(client_t *c)
     c->redis_queued = 0;
 }
 
-static void rd_unwatch(client_t *c)
+static void rd_unwatch(server_t *s, client_t *c)
 {
     while (c->redis_watch) {
         rd_watch_t *w;
         w = c->redis_watch;
         c->redis_watch = w->next;
+        *w->back = w->chain;
+        if (w->chain) w->chain->back = w->back;
         free(w);
+        if (s->redis_watch_count && !--s->redis_watch_count) rd_commit_on(s);
     }
 }
 
@@ -5421,16 +5515,35 @@ static db_status_t rd_discard(rd_ctx_t *x)
     }
     rd_queue_free(x->c);
     x->c->redis_multi = 0;
-    rd_unwatch(x->c);
+    rd_unwatch(x->s, x->c);
     rd_ok(x->c);
     return DB_OK;
 }
 
+/* What a key is for WATCH: missing, or there with its deadline. */
+typedef struct rd_seen {
+    int found;
+    double until;
+} rd_seen_t;
+
+static db_status_t rd_seen_row(void *user, const db_batch_t *b, size_t row)
+{
+    rd_seen_t *k;
+    const char *p;
+    size_t n;
+    k = (rd_seen_t *)user;
+    k->found = 1;
+    k->until = rd_cell(b, 0, row, &p, &n) ? rd_stamp_ms(p, n) : -1;
+    return DB_OK;
+}
+
+/* WATCH key [key ...]: each key as it is now, until EXEC, DISCARD or
+ * UNWATCH; a key watched already stays as it was. */
 static db_status_t rd_watch(rd_ctx_t *x)
 {
     size_t i;
     if (rd_is(&x->argv[0], "UNWATCH")) {
-        rd_unwatch(x->c);
+        rd_unwatch(x->s, x->c);
         rd_ok(x->c);
         return DB_OK;
     }
@@ -5439,14 +5552,44 @@ static db_status_t rd_watch(rd_ctx_t *x)
         return DB_OK;
     }
     for (i = 1; i < x->argc; i++) {
+        const rd_arg_t *key;
         rd_watch_t *w;
-        w = (rd_watch_t *)malloc(sizeof(*w));
+        rd_seen_t seen;
+        rd_param_t p;
+        char sql[128];
+        db_status_t status;
+        key = &x->argv[i];
+        for (w = x->c->redis_watch; w; w = w->next)
+            if (w->db == x->db && w->n == key->n && (!key->n || !memcmp(w->key, key->p, key->n))) break;
+        if (w) continue;
+        status = rd_ensure(x->s, x->c, x->db, RK_NONE);
+        if (status != DB_OK) return status;
+        memset(&p, 0, sizeof(p));
+        p.type = RP_BLOB;
+        p.p = key->p;
+        p.n = key->n;
+        seen.found = 0;
+        seen.until = -1;
+        rd_sql(sql, "SELECT until FROM # WHERE k = ?", x->db, RK_NONE);
+        status = rd_run(x->s, x->c, sql, &p, 1, rd_seen_row, &seen, NULL);
+        if (status != DB_OK) return status;
+        w = (rd_watch_t *)malloc(sizeof(*w) + key->n + 1);
         if (!w) return DB_NOMEM;
+        w->key = (char *)(w + 1);
+        if (key->n) memcpy(w->key, key->p, key->n);
+        w->n = key->n;
         w->db = x->db;
-        w->slot = rd_slot(x->db, &x->argv[i]);
-        w->version = x->s->redis_versions[w->slot];
+        w->touched = 0;
+        w->until = seen.until;
+        w->state = !seen.found ? RW_ABSENT : seen.until >= 0 && seen.until <= rd_now_ms() ? RW_EXPIRED : RW_LIVE;
+        w->slot = rd_slot(x->db, key);
         w->next = x->c->redis_watch;
         x->c->redis_watch = w;
+        w->chain = x->s->redis_watched[w->slot];
+        if (w->chain) w->chain->back = &w->chain;
+        w->back = &x->s->redis_watched[w->slot];
+        x->s->redis_watched[w->slot] = w;
+        if (!x->s->redis_watch_count++) rd_commit_on(x->s);
     }
     rd_ok(x->c);
     return DB_OK;
@@ -5455,7 +5598,7 @@ static db_status_t rd_watch(rd_ctx_t *x)
 static db_status_t rd_reset(rd_ctx_t *x)
 {
     rd_queue_free(x->c);
-    rd_unwatch(x->c);
+    rd_unwatch(x->s, x->c);
     x->c->redis_multi = 0;
     x->c->redis_db = 0;
     x->c->redis_proto = 2;
@@ -5474,6 +5617,7 @@ static db_status_t rd_exec(rd_ctx_t *x)
     rd_queued_t *q;
     rd_watch_t *w;
     db_status_t status;
+    double now;
     int opened;
     c = x->c;
     if (!c->redis_multi) {
@@ -5483,16 +5627,19 @@ static db_status_t rd_exec(rd_ctx_t *x)
     if (c->redis_multi == 2) {
         rd_queue_free(c);
         c->redis_multi = 0;
-        rd_unwatch(c);
+        rd_unwatch(x->s, c);
         rd_error(c, "EXECABORT Transaction discarded because of previous errors.");
         return DB_OK;
     }
+    /* A watched key changed, or reached its deadline since WATCH: as in
+     * Redis since 6.0.9, the transaction does not run. */
+    now = rd_now_ms();
     for (w = c->redis_watch; w; w = w->next)
-        if (x->s->redis_versions[w->slot] != w->version) break;
+        if (w->touched || (w->state == RW_LIVE && w->until >= 0 && w->until <= now)) break;
     if (w) {
         rd_queue_free(c);
         c->redis_multi = 0;
-        rd_unwatch(c);
+        rd_unwatch(x->s, c);
         rd_null_array(c);
         return DB_OK;
     }
@@ -5531,7 +5678,7 @@ static db_status_t rd_exec(rd_ctx_t *x)
     }
     rd_queue_free(c);
     c->redis_multi = 0;
-    rd_unwatch(c);
+    rd_unwatch(x->s, c);
     return DB_OK;
 }
 
@@ -5917,10 +6064,17 @@ static int redis_messages(server_t *s, client_t *c, int *budget)
     return 1;
 }
 
+/* Before the server's threads start: commits shown to rd_committed. */
+static int redis_start(server_t *s)
+{
+    rd_server = s;
+    return db_set_commit_watch(s->db, "redis", rd_committed, s) == DB_OK;
+}
+
 static void redis_client_free(client_t *c)
 {
     rd_queue_free(c);
-    rd_unwatch(c);
+    if (rd_server) rd_unwatch(rd_server, c);
     rd_cache_free(c);
     rd_names_free(&c->redis_channels, &c->redis_channel_count);
     rd_names_free(&c->redis_patterns, &c->redis_pattern_count);

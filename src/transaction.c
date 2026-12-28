@@ -23,6 +23,120 @@ db_status_t db_check_usable(db_t *db)
     return DB_OK;
 }
 
+/* db_set_commit_watch's hosts: the few handles a server serves, kept
+ * here rather than in every handle; changed while one thread uses them. */
+#define COMMIT_WATCHES 4
+static struct {
+    const db_t *db;
+    db_commit_fn fn;
+    void *user;
+    char schema[64];
+    int on;
+} commit_watches[COMMIT_WATCHES];
+static int commit_watch_count;
+
+static int commit_watch_slot(const db_t *db)
+{
+    int i;
+    if (!commit_watch_count) return -1;
+    for (i = 0; i < COMMIT_WATCHES; i++)
+        if (commit_watches[i].db == db) return i;
+    return -1;
+}
+
+db_status_t db_set_commit_watch(db_t *db, const char *schema, db_commit_fn fn, void *user)
+{
+    int i;
+    i = commit_watch_slot(db);
+    if (!fn) {
+        if (i >= 0) {
+            memset(&commit_watches[i], 0, sizeof(commit_watches[i]));
+            commit_watch_count--;
+        }
+        return DB_OK;
+    }
+    if (!schema || strlen(schema) >= sizeof(commit_watches[0].schema))
+        return db_fail(db, DB_LIMIT, 0, "commit watch schema name too long");
+    if (i < 0) {
+        for (i = 0; i < COMMIT_WATCHES && commit_watches[i].db; i++) ;
+        if (i == COMMIT_WATCHES) return db_fail(db, DB_LIMIT, 0, "too many commit watches");
+        commit_watch_count++;
+    }
+    commit_watches[i].db = db;
+    commit_watches[i].fn = fn;
+    commit_watches[i].user = user;
+    strcpy(commit_watches[i].schema, schema);
+    commit_watches[i].on = 0;
+    return DB_OK;
+}
+
+void db_commit_watch_on(db_t *db, int on)
+{
+    int i;
+    i = commit_watch_slot(db);
+    if (i >= 0) commit_watches[i].on = on != 0;
+}
+
+int db_commit_watching(const db_t *db)
+{
+    int i;
+    i = commit_watch_slot(db);
+    return i >= 0 && commit_watches[i].on;
+}
+
+/* A row's first column as the bytes fn sees, or NULL. */
+static const db_text_t *watched_key(const db_value_t *row, db_text_t *out)
+{
+    if (!row || (row[0].type != DB_TEXT && row[0].type != DB_BINARY)) return NULL;
+    *out = row[0].u.basic.text;
+    return out;
+}
+
+/* The name's part after the watch's schema, or NULL for another schema. */
+static const char *watched_table(const char *name, const char *schema)
+{
+    size_t n;
+    if (!name) return NULL;
+    n = db_schema_length(name);
+    return n && n == strlen(schema) && !memcmp(name, schema, n) ? name + n + 1 : NULL;
+}
+
+/* The commit's changes of the watched schema's rows to its host. */
+static void show_commit(db_t *db, int i)
+{
+    db_commit_fn fn;
+    void *user;
+    const char *schema, *name;
+    db_text_t before, after;
+    size_t e, j;
+    fn = commit_watches[i].fn;
+    user = commit_watches[i].user;
+    schema = commit_watches[i].schema;
+    for (e = 0; e < ds_vec_size(&db->journal); e++) {
+        const db_change_t *entry;
+        entry = (const db_change_t *)ds_vec_at(&db->journal, e);
+        if (!entry->table || entry->table->temporary) continue;
+        name = watched_table(entry->table->name, schema);
+        if (db_schema_edit(entry->kind)) {
+            if (!name) name = watched_table(entry->old_name, schema);
+            if (!name) name = watched_table(entry->new_name, schema);
+        }
+        if (!name) continue;
+        if (entry->kind == ST_INSERT) {
+            for (j = 0; j < ds_vec_size((ds_vec_t *)&entry->items); j++)
+                fn(user, name, NULL, watched_key(*(db_value_t **)ds_vec_at((ds_vec_t *)&entry->items, j), &after));
+        } else if (entry->kind == ST_UPDATE || entry->kind == ST_DELETE) {
+            for (j = 0; j < ds_vec_size((ds_vec_t *)&entry->items); j++) {
+                const db_edit_t *edit;
+                edit = (const db_edit_t *)ds_vec_at((ds_vec_t *)&entry->items, j);
+                fn(user, name, watched_key(edit->before, &before),
+                   entry->kind == ST_UPDATE ? watched_key(edit->after, &after) : NULL);
+            }
+        } else if (entry->kind == ST_TRUNCATE || db_schema_edit(entry->kind) || db_column_edit(entry->kind))
+            fn(user, name, NULL, NULL);
+    }
+}
+
 void db_undo_to(db_t *db, size_t count)
 {
     db_change_t entry;
@@ -171,6 +285,11 @@ db_status_t db_finish_transaction(db_t *db)
     if (db->writer) {
         status = db_paged_commit(db);
         if (status != DB_OK) return status;
+        if (commit_watch_count) {
+            int w;
+            w = commit_watch_slot(db);
+            if (w >= 0 && commit_watches[w].on) commit_watches[w].fn(commit_watches[w].user, NULL, NULL, NULL);
+        }
         db->commit_serial++;
         ds_vec_clear(&db->savepoints);
         db->transaction = db->read_only = 0;
@@ -197,6 +316,12 @@ db_status_t db_finish_transaction(db_t *db)
     }
     /* Committed: parked transactions that wrote its rows unlocked lose. */
     db_txn_committed(db);
+    /* A host watching rows sees what this commit changed. */
+    if (commit_watch_count) {
+        int w;
+        w = commit_watch_slot(db);
+        if (w >= 0 && commit_watches[w].on) show_commit(db, w);
+    }
     /* Temporary tables that empty at COMMIT and still exist. Only rows
      * this transaction wrote can be in them. */
     n = 0;

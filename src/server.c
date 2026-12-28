@@ -780,6 +780,10 @@ typedef struct server {
     /* Redis's protocol (rediswire.inc): WATCH's versions, by the slot of a
      * key's hash; which tables of each Redis database are made. */
     unsigned long redis_versions[4096];
+    /* WATCH's keys, every client's, chained by their versions' slots
+     * (rediswire.inc's rd_watch_t), and how many there are. */
+    struct rd_watch *redis_watched[4096];
+    size_t redis_watch_count;
     unsigned char redis_made[16];
     size_t redis_blocked;           /* Connections BLPOP and its kinds block. */
     int redis_fsync;                /* appendfsync (server.h's), CONFIG SET's too. */
@@ -8694,6 +8698,7 @@ static void server_stop_setup(server_t *s)
     size_t i;
     int k;
     db_set_change_stream(s->db, NULL, NULL);
+    (void)db_set_commit_watch(s->db, NULL, NULL, NULL);
     db_set_replication_source(s->db, NULL, NULL);
     db_set_report_source(s->db, NULL, NULL);
     db_set_activity_source(s->db, NULL, NULL);
@@ -8977,6 +8982,11 @@ int db_serve(db_t *db, const db_server_options_t *options)
         }
     }
 #endif
+    if (server.options.redis_port && !redis_start(&server)) {
+        fprintf(stderr, "dsadb: %s\n", db_last_error(db)->message);
+        server_stop_setup(&server);
+        return 1;
+    }
     syncer_start(&server);
     if (options->io_threads || options->engine_threads || server.syncer) forking = &server;
     io_start(&server);

@@ -122,14 +122,16 @@ class Conn:
 
 
 class Server:
+    """dsadb serving a live database in directory, or one in memory (None)."""
     def __init__(self, program, directory):
         self.program, self.directory = program, directory
         self.start()
 
     def start(self):
         self.port, self.redis = free_port(), free_port()
-        self.proc = subprocess.Popen([self.program, self.directory, "--serve", "--port", str(self.port),
-                                      "--redis-port", str(self.redis), "--no-socket"],
+        self.proc = subprocess.Popen([self.program] + ([self.directory] if self.directory else []) +
+                                     ["--serve", "--port", str(self.port), "--redis-port", str(self.redis),
+                                      "--no-socket"],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(200):
             try:
@@ -486,6 +488,160 @@ def transactions(c, port):
     other.close()
 
 
+# WATCH's cases: what the watching client sets up, how long it waits before WATCH,
+# how long after, what another client does then, and EXEC's reply in Redis 7.
+LEASE = [("SET", "lease", "held")]
+SHORT = [("SET", "lease", "held", "PX", "100")]
+GONE = [("SET", "lease", "held", "PX", "40")]
+WATCH_CASES = [
+    ("unchanged", LEASE, 0, 0, [], ["OK"]),
+    ("written by another client", LEASE, 0, 0, [("SET", "lease", "x")], None),
+    ("written with the same value", LEASE, 0, 0, [("SET", "lease", "held")], None),
+    ("missing, left so", [], 0, 0, [], ["OK"]),
+    ("missing, deleted", [], 0, 0, [("DEL", "lease")], ["OK"]),
+    ("its deadline passed", SHORT, 0, 0.2, [], None),
+    ("its deadline passed, then read", SHORT, 0, 0.2, [("GET", "lease")], None),
+    ("past its deadline at WATCH", GONE, 0.15, 0, [], ["OK"]),
+    ("past its deadline at WATCH, then read", GONE, 0.15, 0, [("GET", "lease")], ["OK"]),
+    ("past its deadline at WATCH, then deleted", GONE, 0.15, 0, [("DEL", "lease")], ["OK"]),
+    ("past its deadline at WATCH, then set", GONE, 0.15, 0, [("SET", "lease", "new")], None),
+    ("past its deadline at WATCH, FLUSHALL", GONE, 0.15, 0, [("FLUSHALL",)], ["OK"]),
+    ("FLUSHDB, the key missing", [("SET", "other", "1")], 0, 0, [("FLUSHDB",)], ["OK"]),
+    ("FLUSHDB, the key there", LEASE, 0, 0, [("FLUSHDB",)], None),
+    ("its name in another database", LEASE, 0, 0, [("SELECT", "2"), ("SET", "lease", "x"), ("SELECT", "0")],
+     ["OK"]),
+    ("EXPIRE", LEASE, 0, 0, [("EXPIRE", "lease", "100")], None),
+    ("PERSIST", [("SET", "lease", "held", "EX", "100")], 0, 0, [("PERSIST", "lease")], None),
+    ("an INCR that fails", [("SET", "lease", "abc")], 0, 0, [("INCR", "lease")], ["OK"]),
+    ("a hash's new field", [("HSET", "lease", "f", "1")], 0, 0, [("HSET", "lease", "g", "2")], None),
+    ("a hash past its deadline at WATCH, read", [("HSET", "lease", "f", "1"), ("PEXPIRE", "lease", "40")], 0.15, 0,
+     [("HGET", "lease", "f")], ["OK"]),
+    ("a list pushed", [("RPUSH", "lease", "a")], 0, 0, [("RPUSH", "lease", "b")], None),
+    ("a list popped empty", [("RPUSH", "lease", "a")], 0, 0, [("LPOP", "lease")], None),
+    ("renamed onto it", [("SET", "src", "1")], 0, 0, [("RENAME", "src", "lease")], None),
+    ("renamed away", LEASE, 0, 0, [("RENAME", "lease", "dst")], None),
+]
+
+
+def watch_cases(port):
+    """WATCH as Redis 7 has it: any change of a watched key aborts EXEC, and
+    so does its deadline passing (Redis 6.0.9); a key past its deadline at
+    WATCH is missing, and its deletion no change; other keys are nothing to
+    it, however many are written. The replies, one list per case."""
+    a, b = Conn(port), Conn(port)
+    replies = []
+    for name, setup, before, after, then, _ in WATCH_CASES:
+        a.call("FLUSHALL")
+        for command in setup:
+            a.call(*command)
+        time.sleep(before)
+        a.call("WATCH", "lease")
+        time.sleep(after)
+        for command in then:
+            b.call(*command)
+        a.call("MULTI")
+        a.call("SET", "marker", "published")
+        replies.append([a.call("EXEC"), a.call("EXISTS", "marker")])
+    a.call("FLUSHALL")
+    a.calls([("SET", "k1", "1"), ("SET", "k2", "1")])
+    a.call("WATCH", "k1", "k2")
+    a.call("WATCH", "k1")
+    b.call("INCR", "k2")
+    a.call("MULTI")
+    replies.append([a.call("EXEC")])
+    a.call("WATCH", "k1")
+    a.call("SET", "k1", "2")
+    a.call("MULTI")
+    replies.append([a.call("EXEC")])
+    a.call("MULTI")
+    replies.append([a.call("EXEC")])
+    # Writes of other keys never abort it.
+    watchers = [Conn(port) for _ in range(8)]
+    aborted = 0
+    for batch in range(2):
+        for i, w in enumerate(watchers):
+            w.call("SET", "customer:%d" % i, "v")
+            w.call("WATCH", "customer:%d" % i)
+            w.call("MULTI")
+            w.call("GET", "customer:%d" % i)
+        b.calls([("SET", "order:%d:%d" % (batch, j), "x") for j in range(4096)])
+        aborted += sum(w.call("EXEC") is None for w in watchers)
+    replies.append([aborted])
+    for conn in [a, b] + watchers:
+        conn.close()
+    return replies
+
+
+def watch_wanted():
+    return ([[want, 1 if want else 0] for _, _, _, _, _, want in WATCH_CASES] +
+            [[None], [None], [[]], [0]])
+
+
+def watch_sql(program, server):
+    """SQL's commits of the keys' rows end WATCH as Redis's writes do: a
+    rollback, or a savepoint's, changes nothing; a change and its undoing
+    in two commits still does. An EXEC waiting on SQL's lock of a watched
+    key aborts once SQL commits. A BLPOP takes a list SQL makes."""
+    a, b = Conn(server.redis), Conn(server.redis)
+    url = "postgresql://dsadb@127.0.0.1:%d/dsadb" % server.port
+
+    def sql(text):
+        done = subprocess.run([program, url, "-c", text], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60)
+        check(done.returncode, 0, ("SQL", text, done.stderr))
+
+    def update(value, key="k"):
+        return "UPDATE redis.db0 SET v = '%s'::bytea WHERE k = '%s'::bytea" % (value, key)
+    cases = [
+        ("an SQL commit", "k", [update("20")], None),
+        ("an SQL rollback", "k", ["BEGIN; " + update("20") + "; ROLLBACK"], ["OK"]),
+        ("a savepoint's rollback", "k", ["BEGIN; SAVEPOINT s; " + update("20") + "; ROLLBACK TO SAVEPOINT s; COMMIT"],
+         ["OK"]),
+        ("a change and its undoing", "k", [update("20"), update("10")], None),
+        ("another key's row", "k", [update("x", "other")], ["OK"]),
+        ("the row deleted", "k", ["DELETE FROM redis.db0 WHERE k = 'k'::bytea"], None),
+        ("TRUNCATE", "k", ["TRUNCATE redis.db0"], None),
+        ("a missing key's row made", "new", ["INSERT INTO redis.db0 (k, kind, v) VALUES ('new'::bytea, 'string', "
+                                             "'q'::bytea)"], None),
+        ("a hash's field", "h", ["UPDATE redis.db0_hash SET v = '9'::bytea WHERE k = 'h'::bytea"], None),
+    ]
+    for name, key, statements, want in cases:
+        a.call("FLUSHALL")
+        a.calls([("SET", "k", "10"), ("SET", "other", "1"), ("HSET", "h", "f", "1")])
+        a.call("WATCH", key)
+        for text in statements:
+            sql(text)
+        a.call("MULTI")
+        a.call("SET", "marker", "1")
+        check(a.call("EXEC"), want, ("WATCH and SQL", name))
+    a.call("FLUSHALL")
+    a.call("SET", "k", "10")
+    a.call("WATCH", "k")
+    shell = subprocess.Popen([program, url, "--shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+    shell.stdin.write("BEGIN;\n" + update("20") + ";\n")
+    shell.stdin.flush()
+    while not shell.stdout.readline().startswith("UPDATE"):
+        pass
+    a.call("MULTI")
+    a.call("SET", "k", "11")
+    a.send_raw(Conn.encode(["EXEC"]))
+    time.sleep(0.3)
+    shell.stdin.write("COMMIT;\n")
+    shell.stdin.close()
+    shell.stdout.read()
+    shell.wait()
+    check(a.reply(), None, "an EXEC that waited on SQL's lock of a watched key")
+    check(a.call("GET", "k"), b"20", "SQL's value kept")
+    b.send_raw(Conn.encode(["BLPOP", "q", "5"]))
+    time.sleep(0.2)
+    sql("BEGIN; INSERT INTO redis.db0 (k, kind, n, lo, hi) VALUES ('q'::bytea, 'list', 1, 0, 0); "
+        "INSERT INTO redis.db0_list (k, i, v) VALUES ('q'::bytea, 0, 'x'::bytea); COMMIT")
+    check(b.reply(), [b"q", b"x"], "BLPOP of a list SQL made")
+    a.close()
+    b.close()
+
+
 def more(c):
     """ZRANGESTORE, ZREMRANGEBY*, ZSCAN, S*STORE, SINTERCARD, SMOVE, LPOS,
     LINSERT, COPY, HRANDFIELD and ZRANDMEMBER."""
@@ -833,24 +989,45 @@ def normal(command, reply):
     return reply
 
 
-def against_redis(port, rng, steps):
-    """The same random commands to redis-server and to dsadb: the same
-    replies."""
+def start_redis():
+    """redis-server on a free port, or None without one."""
     server = shutil.which("redis-server")
     if not server:
-        print("redis: no redis-server, the comparison skipped")
-        return 0
+        return None, None
     theirs = free_port()
     proc = subprocess.Popen([server, "--port", str(theirs), "--save", "", "--appendonly", "no", "--bind",
                              "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL)
+    for _ in range(200):
+        try:
+            socket.create_connection(("127.0.0.1", theirs), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    return proc, theirs
+
+
+def watch_against_redis():
+    """WATCH's cases in redis-server itself: the replies the checks want."""
+    proc, theirs = start_redis()
+    if not proc:
+        print("redis: no redis-server, WATCH's cases not run in it")
+        return
     try:
-        for _ in range(200):
-            try:
-                socket.create_connection(("127.0.0.1", theirs), timeout=0.2).close()
-                break
-            except OSError:
-                time.sleep(0.05)
+        check(watch_cases(theirs), watch_wanted(), "WATCH's cases in redis-server")
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+def against_redis(port, rng, steps):
+    """The same random commands to redis-server and to dsadb: the same
+    replies."""
+    proc, theirs = start_redis()
+    if not proc:
+        print("redis: no redis-server, the comparison skipped")
+        return 0
+    try:
         ref, mine = Conn(theirs), Conn(port)
         ref.call("FLUSHALL")
         mine.call("FLUSHALL")
@@ -938,6 +1115,16 @@ def main():
             zsets(c)
             wrongtype(c)
             transactions(c, server.redis)
+            for (name, *_), got, want in zip(WATCH_CASES + [("two keys",), ("its own write",), ("no WATCH",),
+                                                            ("other keys written",)],
+                                             watch_cases(server.redis), watch_wanted()):
+                check(got, want, ("WATCH", name))
+            watch_sql(program, server)
+            memory = Server(program, None)
+            try:
+                watch_sql(program, memory)
+            finally:
+                memory.stop()
             more(c)
             pubsub(server.redis)
             blocking(server.redis)
@@ -946,6 +1133,7 @@ def main():
             c = sql_and_restart(server, c)
             c.close()
             compared = against_redis(server.redis, rng, steps)
+            watch_against_redis()
             redis_py(server.redis)
             redis_cli(server.redis)
         finally:

@@ -10036,6 +10036,13 @@ static int writes_rows(const db_stmt_t *stmt)
     return stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE;
 }
 
+/* What a commit watch (db_set_commit_watch) sees: rows changed, or a
+ * table emptied, dropped, renamed or given other columns. */
+static int watched_change(const db_stmt_t *stmt)
+{
+    return writes_rows(stmt) || stmt->kind == ST_TRUNCATE || db_schema_edit(stmt->kind) || db_column_edit(stmt->kind);
+}
+
 /* An autocommit statement whose level is SERIALIZABLE (the next
  * transaction's, else default_transaction_isolation) while serializable
  * transactions run beside it (ssi.c): reads and writes of rows only. */
@@ -10271,9 +10278,12 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     }
     if (!stmt->db->transaction && !stmt->db->execute_depth) stmt->db->version_time_set = 0;
     /* A write beside parked transactions runs in a transaction of its
-     * own, so a conflict can undo it. */
-    implicit = (db->parked || db_prepared_count(db) || db_snapshot_held(db)) && !db->execute_depth &&
-               writes_rows(stmt) && begin_implicit(db);
+     * own, so a conflict can undo it; so does one a commit watch must see
+     * where no live store journals it anyway. */
+    implicit = !db->execute_depth &&
+               (((db->parked || db_prepared_count(db) || db_snapshot_held(db)) && writes_rows(stmt)) ||
+                (!db->live && db_commit_watching(db) && watched_change(stmt))) &&
+               begin_implicit(db);
     marks = ds_vec_size(&db->marks);
     advisory = db_advisory_serial(db);
     /* A serializable statement outside a transaction beside serializable

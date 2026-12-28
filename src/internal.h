@@ -3811,6 +3811,7 @@ db_status_t db_prepared_conflicts(db_t *db, size_t mark);
 int db_prepared_row(db_t *db, size_t i, const char **gid, const char **owner, double *at, unsigned long *xid);
 db_status_t db_finish_transaction(db_t *db);
 void db_undo_to(db_t *db, size_t count);
+int db_commit_watching(const db_t *db);
 db_status_t db_live_commit(db_t *db);
 /* 0, or -1 when commits synchronous_commit off left unsynced failed to sync. */
 int db_live_close(db_t *db);
