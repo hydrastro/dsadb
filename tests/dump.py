@@ -347,6 +347,11 @@ COMMENT ON FUNCTION order_count IS 'how many';
 COMMENT ON TRIGGER first_trigger IS 'runs';
 COMMENT ON DOMAIN positive IS 'above zero';
 COMMENT ON INDEX keyed_label IS 'labels are unique';
+CREATE TABLE once (id INTEGER PRIMARY KEY, tag TEXT);
+CREATE UNIQUE INDEX once_tag ON once (tag) NULLS NOT DISTINCT;
+INSERT INTO once VALUES (1, NULL);
+CREATE FUNCTION upto(n INTEGER) RETURNS TABLE (k INTEGER) BEGIN
+  DECLARE i INTEGER DEFAULT 0; WHILE i < n DO SET i = i + 1; SET k = i; RETURN NEXT; END WHILE; END;
 CREATE TEMPORARY TABLE scratch (x INTEGER);
 INSERT INTO scratch VALUES (1);
 """
@@ -372,7 +377,8 @@ def fixed(dsadb, cli, work):
                    "WITH GRANT OPTION", "COMMENT ON INDEX \"keyed_label\"", "OVERRIDING SYSTEM VALUE",
                    "SELECT SETVAL('spent', 2, TRUE)", 'DEFAULT NEXT VALUE FOR "ticket_numbers"',
                    'ALTER SEQUENCE "ticket_numbers" OWNED BY "tickets"."no"', 'CREATE SCHEMA "moved" AUTHORIZATION "reader"',
-                   'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', "word TEXT DEFAULT 'hi', n INTEGER = order_count()"):
+                   'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', "word TEXT DEFAULT 'hi', n INTEGER = order_count()",
+                   'CREATE UNIQUE INDEX "once_tag" ON "once" ("tag") NULLS NOT DISTINCT'):
         check(needle in text, True, needle)
     check("scratch" in text, False, "temporary tables are left out")
     again = reload(dsadb, cli, work, text, "fixed-again")
@@ -419,6 +425,12 @@ def fixed(dsadb, cli, work):
           "routines")
     sql = "SELECT greeting('x'), greeting(word => 'yo', who => 'z'), greeting('w', n => 0)"
     check(again.execute(sql), db.execute(sql), "defaults and named arguments")
+    check(again.execute("SELECT * FROM upto(3)"), [(1,), (2,), (3,)], "a table function's SQL/PSM body")
+    try:
+        again.execute("INSERT INTO once VALUES (2, NULL)")
+        raise AssertionError("NULLS NOT DISTINCT lost")
+    except dsadb.Error:
+        pass
     for conn in (db, again):
         conn.execute("SET SESSION AUTHORIZATION alice")
     check(again.execute("SELECT id FROM docs ORDER BY id"), db.execute("SELECT id FROM docs ORDER BY id"), "policies")

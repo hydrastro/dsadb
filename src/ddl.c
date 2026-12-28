@@ -585,6 +585,7 @@ indexes:
         db_sql_put(b, " ");
         status = put_index_parts(db, b, t, u->name, u->columns, u->count, 0);
         if (status != DB_OK) return status;
+        if (u->nulls_not_distinct) db_sql_put(b, " NULLS NOT DISTINCT");
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }
     for (i = 0; (parts & (DB_DDL_INDEXES | DB_DDL_EXPRESSION_INDEXES)) && i < ds_vec_size(&t->indexes); i++) {

@@ -755,6 +755,43 @@ def json_values(dsadb):
     db.close()
 
 
+def migrations(dsadb):
+    """DDL as migration tools write it for PostgreSQL: constraints added
+    NOT VALID and validated later, ALTER COLUMN ... TYPE ... USING casts,
+    DROP INDEX CONCURRENTLY and UNIQUE indexes NULLS NOT DISTINCT."""
+    db = dsadb.connect()
+    for sql in ("CREATE TABLE parents (id int PRIMARY KEY)",
+                "CREATE TABLE kids (id int, parent_id int, code varchar(10))",
+                "INSERT INTO parents VALUES (1), (2)",
+                "INSERT INTO kids VALUES (1, 1, '10'), (2, 2, '20')",
+                "ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent_id) REFERENCES parents (id) "
+                "NOT VALID",
+                "ALTER TABLE kids VALIDATE CONSTRAINT kids_parent_fk",
+                "ALTER TABLE kids ADD CONSTRAINT kids_id_positive CHECK (id > 0) NOT VALID",
+                "ALTER TABLE kids VALIDATE CONSTRAINT kids_id_positive",
+                'ALTER TABLE "kids" ALTER COLUMN "code" TYPE integer USING "code"::integer',
+                "ALTER TABLE kids ALTER COLUMN code TYPE bigint USING CAST(code AS bigint)",
+                "ALTER TABLE kids ALTER COLUMN code SET DATA TYPE numeric(10,2) USING (code)",
+                "CREATE INDEX CONCURRENTLY kids_code ON kids (code)",
+                "DROP INDEX CONCURRENTLY kids_code",
+                "DROP INDEX CONCURRENTLY IF EXISTS kids_code",
+                "CREATE UNIQUE INDEX kids_parent_once ON kids (parent_id) NULLS NOT DISTINCT"):
+        case(db, sql, [])
+    case(db, "SELECT id, code FROM kids ORDER BY id", [(1, decimal.Decimal("10.00")), (2, decimal.Decimal("20.00"))])
+    case(db, "INSERT INTO kids VALUES (3, 9, 1)", "violates foreign key kids_parent_fk")
+    case(db, "INSERT INTO kids VALUES (-1, NULL, 1)", "CHECK constraint")
+    case(db, "INSERT INTO kids VALUES (3, NULL, 1)", [])
+    case(db, "INSERT INTO kids VALUES (4, NULL, 1)", "duplicate key")
+    case(db, "ALTER TABLE kids VALIDATE CONSTRAINT nothing_here", "constraint does not exist")
+    case(db, "ALTER TABLE kids ADD CONSTRAINT kids_unique UNIQUE (id) NOT VALID",
+         "only CHECK and FOREIGN KEY constraints can be marked NOT VALID")
+    case(db, "ALTER TABLE kids ALTER COLUMN code TYPE integer USING code + 1", "USING takes the column")
+    case(db, "SELECT indexdef FROM pg_indexes WHERE indexname = 'kids_parent_once'",
+         [("CREATE UNIQUE INDEX kids_parent_once ON kids USING btree (parent_id) NULLS NOT DISTINCT",)])
+    case(db, "CREATE INDEX kids_plain ON kids (code) NULLS NOT DISTINCT", "needs a UNIQUE index")
+    db.close()
+
+
 def array_sets(dsadb):
     """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
     elements: NULL elements equal none, an empty array is in any other."""
@@ -1076,6 +1113,7 @@ def main():
         changing_with(dsadb)
         json_rows(dsadb)
         json_values(dsadb)
+        migrations(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)

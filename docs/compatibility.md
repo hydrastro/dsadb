@@ -153,7 +153,13 @@ OPTIMIZE TABLE check their tables and have nothing to do; INCLUDE
 columns must exist, and WITH options are accepted. CONCURRENTLY builds
 the index while others write when a server runs it
 ([online index builds](server.md#building-an-index-while-others-write-create-index-concurrently)),
-and at once embedded.
+and at once embedded; `DROP INDEX CONCURRENTLY` drops it at once. A
+UNIQUE index may be `NULLS NOT DISTINCT`. As migration tools write
+PostgreSQL's DDL, `ADD CONSTRAINT ... NOT VALID` (CHECK or FOREIGN KEY)
+checks the rows already there at once, so `VALIDATE CONSTRAINT name` has
+nothing left to do (42704 for no such constraint), and `ALTER COLUMN c
+TYPE t USING c::t` (or `CAST(c AS t)`, or `c`) converts as SET DATA TYPE
+does; another USING expression is 0A000.
 tests/compat.py compares 3,600 writes with SQLite and the date
 functions, TO_HEX and TOP with Python.
 

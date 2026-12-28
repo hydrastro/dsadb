@@ -1238,6 +1238,9 @@ and constraints on existing data are possible. Prepared statements that
 write the table are prepared again after a CHECK or UNIQUE change. A table
 created in the open transaction takes constraint changes after COMMIT (its
 CREATE TABLE log record carries its constraints as of COMMIT).
+PostgreSQL's `NOT VALID` after a CHECK or FOREIGN KEY is accepted, the
+rows being checked at once, and `VALIDATE CONSTRAINT name` then has
+nothing to do.
 
 ## Row membership, column aliases and transaction modes
 

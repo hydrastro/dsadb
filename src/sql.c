@@ -10283,6 +10283,15 @@ static void create_index(parser_t *p)
         }
         expect(p, TK_RPAREN);
     }
+    if (p->status == DB_OK && take_keyword(p, "nulls")) {
+        /* PostgreSQL's NULLS [NOT] DISTINCT of a UNIQUE index (F292's). */
+        def.nulls_not_distinct = take_keyword(p, "not");
+        expect_keyword(p, "distinct");
+        if (p->status == DB_OK && !p->stmt->index_unique) {
+            parse_fail(p, DB_SYNTAX, "NULLS [NOT] DISTINCT needs a UNIQUE index");
+            return;
+        }
+    }
     if (take_keyword(p, "with")) index_with(p);
     if (p->status == DB_OK && take_keyword(p, "tablespace")) identifier(p);
     if (p->status == DB_OK && keyword(p, "where")) {
@@ -10368,13 +10377,17 @@ static void alter_index(parser_t *p)
     } else parse_fail(p, DB_SYNTAX, "expected RENAME, SET, RESET or ALTER");
 }
 
-/* ADD [CONSTRAINT name] CHECK (...) | UNIQUE ... | FOREIGN KEY ... */
+/* ADD [CONSTRAINT name] CHECK (...) | UNIQUE ... | FOREIGN KEY ...
+ * [NOT VALID]: PostgreSQL's NOT VALID, which skips the rows already
+ * there, checks them here as VALIDATE CONSTRAINT would, at once. */
 static void add_constraint(parser_t *p)
 {
     char *name;
+    int checked;
     name = NULL;
     p->stmt->kind = ST_ADD_CONSTRAINT;
     if (take_keyword(p, "constraint")) name = identifier(p);
+    checked = keyword(p, "check") || keyword(p, "foreign");
     if (take_keyword(p, "check")) check_constraint(p, name, NULL);
     else if (take_keyword(p, "unique")) unique_constraint(p, name, NULL);
     else if (take_keyword(p, "foreign")) foreign_key(p, name, NULL);
@@ -10388,6 +10401,53 @@ static void add_constraint(parser_t *p)
         count = name_list(p, columns, "PRIMARY KEY", &overlaps);
         primary_key(p, name, columns, count, offset, overlaps);
     } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY");
+    if (p->status == DB_OK && keyword(p, "not") && followed_by(p, TK_END, "valid")) {
+        if (!checked) {
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                      "only CHECK and FOREIGN KEY constraints can be marked NOT VALID");
+            return;
+        }
+        advance(p);
+        advance(p);
+    }
+}
+
+/* PostgreSQL's ALTER COLUMN c TYPE t USING expression, as migration tools
+ * write it: the column itself, or cast to the new type (c::t, CAST(c AS
+ * t)), which is how SET DATA TYPE converts its values. */
+static void type_using(parser_t *p, const db_column_t *column)
+{
+    db_column_t cast;
+    size_t at, parens;
+    char *name;
+    int form;
+    if (p->status != DB_OK || !take_keyword(p, "using")) return;
+    at = p->start;
+    for (parens = 0; p->token == TK_LPAREN; parens++) advance(p);
+    form = take_keyword(p, "cast") ? 2 : 1;
+    if (form == 2) {
+        expect(p, TK_LPAREN);
+        while (p->token == TK_LPAREN) { advance(p); parens++; }
+    }
+    name = p->status == DB_OK ? identifier(p) : NULL;
+    if (name && strcmp(name, column->name)) name = NULL;
+    memset(&cast, 0, sizeof(cast));
+    cast = *column;
+    if (name && form == 2) {
+        expect_keyword(p, "as");
+        if (p->status == DB_OK) column_type(p, &cast);
+        expect(p, TK_RPAREN);
+    } else if (name && p->token == TK_COLON) {
+        advance(p);
+        expect(p, TK_COLON);
+        if (p->status == DB_OK) column_type(p, &cast);
+    }
+    while (p->status == DB_OK && parens && p->token == TK_RPAREN) { advance(p); parens--; }
+    if (p->status != DB_OK) return;
+    if (!name || parens || p->token != TK_END || cast.type != column->type || cast.precision != column->precision ||
+        cast.scale != column->scale || cast.char_limit != column->char_limit || cast.smallint != column->smallint)
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, at,
+                                  "ALTER COLUMN ... TYPE USING takes the column, or the column cast to the new type");
 }
 
 static void alter_columns(parser_t *p)
@@ -10608,6 +10668,7 @@ static void alter_columns(parser_t *p)
             column_collation(p, &column, at);
         }
         p->stmt->alter_action = 5;
+        type_using(p, &column);
     } else if (take_keyword(p, "set")) {
         if (take_keyword(p, "default")) {
             p->stmt->alter_action = 1;
@@ -10627,6 +10688,7 @@ static void alter_columns(parser_t *p)
                 column_collation(p, &column, at);
             }
             p->stmt->alter_action = 5;
+            type_using(p, &column);
         } else {
             expect_keyword(p, "not");
             expect_keyword(p, "null");
@@ -27254,6 +27316,8 @@ static void parse_statement(parser_t *pp)
         } else if (take_keyword(&p, "extension")) extension_statement(&p, 0);
         else if (take_keyword(&p, "index")) {
             stmt->kind = ST_DROP_INDEX;
+            /* PostgreSQL's CONCURRENTLY: a drop here waits for no one. */
+            take_keyword(&p, "concurrently");
             if (take_keyword(&p, "if")) {
                 expect_keyword(&p, "exists");
                 stmt->if_exists = 1;
@@ -27526,6 +27590,24 @@ static void parse_statement(parser_t *pp)
                 expect_keyword(&p, "method");
                 if (p.status == DB_OK) stmt->storage_policy = storage_choice(&p);
             } else table_parameters(&p, reset);
+        }
+        else if (keyword(&p, "validate") && followed_by(&p, TK_END, "constraint")) {
+            /* PostgreSQL's VALIDATE CONSTRAINT name: a NOT VALID one was
+             * checked as it was added here, so there is nothing left. */
+            db_table_t **found;
+            const char *key;
+            size_t at;
+            char *name;
+            advance(&p);
+            advance(&p);
+            at = p.start;
+            name = identifier(&p);
+            key = stmt->table_name;
+            found = name && key ? (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key) : NULL;
+            if (p.status == DB_OK && found && !db_has_constraint(*found, name))
+                p.status = db_fail_state(stmt->db, "42704", DB_NOT_FOUND, at, "constraint does not exist");
+            stmt->kind = ST_MAINTENANCE;
+            stmt->cursor_flags = 3;
         }
         else if (keyword(&p, "add") || keyword(&p, "drop") || keyword(&p, "alter") ||
             ((keyword(&p, "disable") || keyword(&p, "enable")) && followed_by(&p, TK_END, "keys")))
