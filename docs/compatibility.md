@@ -266,8 +266,10 @@ ISFINITE, SCALE, MIN_SCALE, TRIM_SCALE and `ARRAY_AGG(DISTINCT v)`, and
 its json functions (`json_agg`, `json_object_agg`, `json_build_object`,
 `json_build_array`, `to_json`, `json_typeof`, `json_array_length`,
 `json_extract_path[_text]`, `json_each[_text]`,
-`json_array_elements[_text]`, `json_object_keys`) as their jsonb twins,
-whose objects keep each key once, sorted, in jsonb's text; SQLite's
+`json_array_elements[_text]`, `json_object_keys`, `row_to_json`) as their
+jsonb twins, whose objects keep each key once, sorted, in jsonb's text, a
+FROM item's name in `to_json(t)` or `json_agg(t)` its rows as objects;
+SQLite's
 UNIXEPOCH; and VERSION() and SCHEMA().
 PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
 strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$

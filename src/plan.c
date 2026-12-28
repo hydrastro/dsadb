@@ -1402,6 +1402,104 @@ static db_status_t append_columns(db_stmt_t *s, ds_vec_t *out, db_table_t *table
     return DB_OK;
 }
 
+/* The FROM item an unqualified name could mean as a whole row (its alias,
+ * or its table's name), when no input column bears the name, as
+ * PostgreSQL resolves t in to_json(t): its table and alias; NULL else. */
+static db_table_t *row_item(db_stmt_t *s, const char *name, const char **alias)
+{
+    db_table_t *table, *found;
+    const char *a;
+    db_join_t *join;
+    size_t source, i;
+    found = NULL;
+    table = s->table;
+    a = s->alias;
+    for (source = 0; table; source++) {
+        for (i = 0; i < ds_vec_size(&table->columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&table->columns, i))->name, name)) return NULL;
+        if (a && !found && !strcmp(a, name)) {
+            found = table;
+            *alias = a;
+        }
+        if (source == ds_vec_size(&s->joins)) break;
+        join = (db_join_t *)ds_vec_at(&s->joins, source);
+        table = join->table;
+        a = join->hidden ? NULL : join->alias;
+    }
+    return found;
+}
+
+/* A node the planner adds, counted as the parser's are (s->nodes sizes
+ * the type stack). */
+static db_expr_t *new_node(db_stmt_t *s, int op, const db_expr_t *like)
+{
+    db_expr_t *e;
+    if (s->nodes == s->db->config.max_expression_nodes) {
+        (void)db_fail(s->db, DB_LIMIT, like->offset, "expression node limit exceeded");
+        return NULL;
+    }
+    e = (db_expr_t *)db_arena_alloc(s, sizeof(*e));
+    if (!e) {
+        (void)db_alloc_error(s->db);
+        return NULL;
+    }
+    s->nodes++;
+    e->op = (db_op_t)op;
+    e->offset = like->offset;
+    e->base = like->base;
+    return e;
+}
+
+/* to_json(t), to_jsonb(t), row_to_json(t), json_agg(t) and jsonb_agg(t)
+ * of a FROM item t: its row as an object of its columns (jsonb_build_object
+ * of each name and value, so jsonb's key order), as PostgreSQL turns a
+ * row into JSON. The name a column bears stays the column. */
+static db_status_t json_rows(db_stmt_t *s, db_expr_t *expr, size_t depth)
+{
+    db_expr_t *arg, *col, *key, *value, **tail;
+    db_table_t *table;
+    const db_column_t *c;
+    const char *alias;
+    size_t i, n;
+    db_status_t status;
+    if (!expr || depth > 64) return DB_OK;
+    col = expr->left;
+    alias = NULL;
+    if ((expr->op == OP_TO_JSONB || (expr->op == OP_AGG && expr->aggregate == AGG_JSONB_AGG)) && col &&
+        col->op == OP_COLUMN && col->name && !col->qualifier && (table = row_item(s, col->name, &alias)) != NULL &&
+        alias) {
+        tail = &col->left;
+        *tail = NULL;
+        for (i = n = 0; i < ds_vec_size(&table->columns); i++) {
+            c = (const db_column_t *)ds_vec_at(&table->columns, i);
+            if (db_hidden_column(c)) continue;
+            key = new_node(s, OP_LITERAL, col);
+            value = key ? new_node(s, OP_COLUMN, col) : NULL;
+            if (!key || !value) return s->db->error.code;
+            key->value.type = DB_TEXT;
+            key->value.u.basic.text.data = db_arena_copy(s, c->name, strlen(c->name));
+            key->value.u.basic.text.size = strlen(c->name);
+            value->name = db_arena_copy(s, c->name, strlen(c->name));
+            value->qualifier = db_arena_copy(s, alias, strlen(alias));
+            if (!key->value.u.basic.text.data || !value->name || !value->qualifier) return db_alloc_error(s->db);
+            key->next = value;
+            *tail = key;
+            tail = &value->next;
+            n++;
+        }
+        col->op = OP_JSONB_BUILD_OBJECT;
+        col->name = NULL;
+        col->index = 2 * n;
+        db_value_clear(&col->value);
+        return DB_OK;
+    }
+    for (arg = expr->left; arg; arg = arg->next) {
+        status = json_rows(s, arg, depth + 1);
+        if (status != DB_OK) return status;
+    }
+    return json_rows(s, expr->right, depth + 1);
+}
+
 static db_status_t expand_star(db_stmt_t *s)
 {
     size_t i, j;
@@ -7021,6 +7119,20 @@ db_status_t db_compile(db_stmt_t *s)
     if (s->star) {
         status = expand_star(s);
         if (status != DB_OK) return status;
+    }
+    if (s->table) {
+        size_t nodes;
+        nodes = s->nodes;
+        for (i = 0; i < ds_vec_size(&s->projections); i++) {
+            status = json_rows(s, ((db_projection_t *)ds_vec_at(&s->projections, i))->expr, 0);
+            if (status != DB_OK) return status;
+        }
+        if (s->nodes != nodes) {
+            /* The rows' objects' nodes: room on the type stack for them. */
+            db_free(s->db, s->stack);
+            s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+            if (!s->stack) return db_alloc_error(s->db);
+        }
     }
     if (s->view_columns) {
         status = view_statement(s);

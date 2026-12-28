@@ -3532,7 +3532,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "json_extract_path_text", OP_JSONB_EXTRACT_PATH_TEXT, 2, 64 },
         { "json_strip_nulls", OP_JSONB_STRIP_NULLS, 1, 1 },
         { "json_build_object", OP_JSONB_BUILD_OBJECT, 0, 64 }, { "json_build_array", OP_JSONB_BUILD_ARRAY, 0, 64 },
-        { "to_json", OP_TO_JSONB, 1, 1 },
+        { "to_json", OP_TO_JSONB, 1, 1 }, { "row_to_json", OP_TO_JSONB, 1, 1 },
         { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
         { "inner_product", OP_INNER_PRODUCT, 2, 2 }, { "negative_inner_product", OP_NEG_INNER_PRODUCT, 2, 2 },
         { "l1_distance", OP_L1_DISTANCE, 2, 2 }, { "vector_dims", OP_VECTOR_DIMS, 1, 1 },

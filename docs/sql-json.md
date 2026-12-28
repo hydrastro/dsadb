@@ -340,6 +340,7 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 | `jsonb_each(j)`, `jsonb_each_text(j)` | A row for each member of an object (`key`, `value`), in key order |
 | `jsonb_object_keys(j)` | A row for each key of an object, in key order |
 | `jsonb_agg(v [ORDER BY ...])`, `jsonb_agg(DISTINCT v)` | The group's values as an array, NULLs as null; NULL for no rows |
+| `to_json(t)`, `to_jsonb(t)`, `row_to_json(t)`, `json_agg(t)`, `jsonb_agg(t)` | `t` a FROM item (a table, an alias, a derived table) with no column of that name: its row as an object of its columns, as PostgreSQL turns a row into JSON |
 | `jsonb_object_agg(k, v [ORDER BY ...])` | The group's pairs as an object, a later key replacing an earlier one |
 
 ```sql

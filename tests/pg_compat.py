@@ -7,6 +7,7 @@ their persistence, privileges, DROP SEQUENCE ... RESTRICT and CASCADE;
 defaults that are constant expressions ('x'::character varying,
 (0)::numeric, '{}'::text[]), now(), and array literals; x = ANY (array),
 an untyped string there read as array text; data-modifying WITH queries;
+a FROM item's rows as JSON (to_json(t), json_agg(t));
 OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
 COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
 name; pg_catalog.f(...) and set_config.
@@ -689,6 +690,34 @@ def changing_with(dsadb):
     db.close()
 
 
+def json_rows(dsadb):
+    """A FROM item's name in to_json, to_jsonb, row_to_json, json_agg and
+    jsonb_agg: its rows as objects of their columns."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, n NUMERIC(5,2), d DATE, j JSONB)", [])
+    case(db, "INSERT INTO t VALUES (1, 'x', 1.5, DATE '2024-01-02', '{\"a\": [1]}'), (2, NULL, NULL, NULL, NULL)", [])
+    one = '{"b": "x", "d": "2024-01-02", "j": {"a": [1]}, "n": 1.50, "id": 1}'
+    two = '{"b": null, "d": null, "j": null, "n": null, "id": 2}'
+    case(db, "SELECT to_json(t) FROM t ORDER BY id", [(one,), (two,)])
+    case(db, "SELECT to_jsonb(t), row_to_json(t) FROM t WHERE id = 2", [(two, two)])
+    case(db, "SELECT json_agg(t) FROM t", [("[%s, %s]" % (one, two),)])
+    case(db, "SELECT jsonb_agg(t ORDER BY id DESC) FROM t", [("[%s, %s]" % (two, one),)])
+    case(db, "SELECT json_agg(t) FILTER (WHERE id = 1), json_agg(t) FILTER (WHERE id > 5) FROM t",
+         [("[%s]" % one, None)])
+    case(db, "SELECT b, json_agg(t) FROM t GROUP BY b ORDER BY b", [(None, "[%s]" % two), ("x", "[%s]" % one)])
+    case(db, "SELECT json_agg(x) FROM (SELECT id, b FROM t ORDER BY id) AS x",
+         [('[{"b": "x", "id": 1}, {"b": null, "id": 2}]',)])
+    case(db, "SELECT to_json(a) FROM t AS a JOIN t AS c ON a.id = c.id WHERE c.id = 1", [(one,)])
+    case(db, "SELECT u.id, (SELECT json_agg(t) FROM t WHERE t.id = u.id) FROM t AS u ORDER BY 1",
+         [(1, "[%s]" % one), (2, "[%s]" % two)])
+    # A column of that name is the column.
+    case(db, "CREATE TABLE w (w INTEGER, v TEXT)", [])
+    case(db, "INSERT INTO w VALUES (5, 'q')", [])
+    case(db, "SELECT to_json(w) FROM w", [("5",)])
+    case(db, "SELECT to_json(nothing) FROM t", "unknown column")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -696,6 +725,7 @@ def main():
     try:
         sequence_defaults(dsadb)
         changing_with(dsadb)
+        json_rows(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)
