@@ -243,7 +243,10 @@ static void test_tables_and_bindings(void)
     expect_error(db, "INSERT INTO t VALUES (4,'four',TRUE,40),(5,'five',FALSE,1/0)", DB_RANGE);
     expect_error(db, "INSERT INTO t VALUES (4,'four',TRUE,40),(5,5,FALSE,0)", DB_TYPE);
     expect_error(db, "INSERT INTO t VALUES (NULL,'nil',TRUE,0)", DB_CONSTRAINT);
-    expect_error(db, "INSERT INTO t VALUES (1)", DB_TYPE);
+    /* Fewer values go to the first columns, as in PostgreSQL: label is
+     * then missing; more values than columns are refused. */
+    expect_error(db, "INSERT INTO t VALUES (1)", DB_CONSTRAINT);
+    expect_error(db, "INSERT INTO t VALUES (6,'six',TRUE,60,0)", DB_TYPE);
     expect_error(db, "CREATE TABLE t(a INTEGER)", DB_CONSTRAINT);
     expect_error(db, "CREATE TABLE dup(a INTEGER, A TEXT)", DB_CONSTRAINT);
     expect_error(db, "SELECT missing FROM t", DB_NOT_FOUND);
@@ -8529,7 +8532,10 @@ static void test_merge(void)
     expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET nope = 1", DB_NOT_FOUND);
     expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 'x'", DB_TYPE);
     expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.n THEN DELETE", DB_TYPE);
-    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (1)", DB_TYPE);
+    /* Fewer values than columns go to the first ones, as in PostgreSQL;
+     * more than there are columns is refused. */
+    expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (1, 2, 'x', NULL, 5, 6, 7)",
+                 DB_TYPE);
     expect_error(db, "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN DELETE", DB_SYNTAX);
     expect_error(db, "MERGE INTO t USING s ON t.id = s.id", DB_SYNTAX);
     execute(db, "CREATE VIEW tv AS SELECT * FROM t");
