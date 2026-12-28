@@ -2373,6 +2373,15 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         target.char_limit = -1;
         goto made;
     }
+    if (keyword(p, "json") && !p->quoted && expr->op == OP_CAST && !domain_named(p)) {
+        /* PostgreSQL's json, a string here: a document's text, or the
+         * string checked as JSON (jsonb_sql.c). */
+        expr->op = OP_JSON_IN;
+        expr->index = 1;
+        advance(p);
+        if (close) expect(p, TK_RPAREN);
+        return;
+    }
     if (keyword(p, "jsonpath") && !p->quoted && expr->op == OP_CAST) {
         /* PostgreSQL's jsonpath: the text form, checked and written as
          * PostgreSQL writes it (jsonpath.c). */
@@ -6683,7 +6692,7 @@ static db_derived_t *function_body(parser_t *p, function_def_t *def, const char 
         program = ((db_projection_t *)ds_vec_at(&d->query->projections, 0))->program;
         root = (db_instruction_t *)ds_vec_at(&program->code, ds_vec_size(&program->code) - 2);
         if (root->result_type != DB_UNKNOWN && root->result_type != DB_NULL &&
-            !db_can_assign_type(root->result_type, def->returns.type)) {
+            !db_can_store_type(root->result_type, def->returns.type)) {
             parse_fail(p, DB_TYPE, "function body type differs from its return type");
             return NULL;
         }
@@ -6767,7 +6776,7 @@ static db_derived_t *table_body(parser_t *p, function_def_t *def, const char *sq
     for (i = 0; i < width; i++) {
         type = (int)db_column_type(d->query, i);
         if (type != DB_NULL && type != DB_UNKNOWN && type != DB_PAIR &&
-            !db_can_assign_type(type, def->table_types[i].type)) {
+            !db_can_store_type(type, def->table_types[i].type)) {
             parse_fail(p, DB_TYPE, "function body type differs from its return type");
             return NULL;
         }

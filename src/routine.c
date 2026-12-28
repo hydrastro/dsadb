@@ -418,7 +418,7 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         if (status == DB_OK) {
             int type;
             type = ((db_projection_t *)ds_vec_at(&n->stmt->projections, 0))->program->type;
-            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_assign_type(type, x->r->returns.type))
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->returns.type))
                 status = db_fail(x->db, DB_TYPE, 0, "RETURN value type differs from the function's");
         }
         if (status == DB_OK) status = access_check(x, n->stmt, 1);

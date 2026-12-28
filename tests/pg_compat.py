@@ -718,6 +718,43 @@ def json_rows(dsadb):
     db.close()
 
 
+def json_values(dsadb):
+    """json, a string here: CAST(x AS json) and x::json, a document stored
+    into json and text columns and a json string into jsonb ones, and the
+    reads of documents (->, ->>, #>>, json_each ...) on json values."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE j (id INTEGER PRIMARY KEY, a json, b jsonb, c text, d varchar(5))", [])
+    for sql in ("INSERT INTO j VALUES (1, json_build_object('x', 1), json_build_object('x', 1), "
+                "json_build_object('x', 1), json_build_array())",
+                "INSERT INTO j (id, a) VALUES (2, '{\"n\": 2, \"tags\": [\"p\", \"q\"]}')",
+                "INSERT INTO j (id, c) VALUES (3, '{\"z\": 3}'::jsonb)",
+                "INSERT INTO j (id, a) VALUES (4, to_json('s'::text))",
+                "UPDATE j SET b = a WHERE id = 2",
+                "INSERT INTO j (id, b) SELECT 5, c FROM j WHERE id = 3"):
+        case(db, sql, [])
+    case(db, "SELECT id, a, b, c, d FROM j ORDER BY id",
+         [(1, '{"x": 1}', '{"x": 1}', '{"x": 1}', "[]"),
+          (2, '{"n": 2, "tags": ["p", "q"]}', '{"n": 2, "tags": ["p", "q"]}', None, None),
+          (3, None, None, '{"z": 3}', None), (4, '"s"', None, None, None), (5, None, '{"z": 3}', None, None)])
+    case(db, "INSERT INTO j (id, d) VALUES (6, json_build_object('x', 1))", "VARCHAR character limit exceeded")
+    case(db, "INSERT INTO j (id, b) VALUES (7, CAST('not json' AS text))", "invalid input syntax for type json")
+    case(db, "SELECT CAST('{\"b\":1, \"a\": [1,2]}' AS json), '{\"a\":1}'::json, json '[1, 2]', "
+             "CAST(jsonb_build_object('k', 2) AS json), CAST(NULL AS json)",
+         [('{"b":1, "a": [1,2]}', '{"a":1}', '[1, 2]', '{"k": 2}', None)])
+    case(db, "SELECT 'nope'::json", "invalid input syntax for type json")
+    case(db, "SELECT a->>'n', a->'tags', a#>>'{tags,1}', json_typeof(a->'tags'), json_array_length(a->'tags'), "
+             "json_extract_path_text(a, 'n') FROM j WHERE id = 2", [("2", '["p", "q"]', "q", "array", 2, "2")])
+    case(db, "SELECT key, value FROM j, json_each(j.a) WHERE id = 2 ORDER BY key",
+         [("n", "2"), ("tags", '["p", "q"]')])
+    case(db, "SELECT json_array_elements_text(a->'tags') FROM j WHERE id = 2", [("p",), ("q",)])
+    case(db, "CREATE FUNCTION doc(n int) RETURNS json RETURN json_build_object('n', n)", [])
+    case(db, "CREATE FUNCTION doc2(n int) RETURNS json LANGUAGE plpgsql AS $$ DECLARE v json; BEGIN "
+             "v := json_build_object('m', n); RETURN v; END $$", [])
+    case(db, "SELECT doc(3), doc(4)->>'n', doc2(5)", [('{"n": 3}', "4", '{"m": 5}')])
+    case(db, "SELECT b = c FROM j WHERE id = 1", "comparison operands have different types")
+    db.close()
+
+
 def array_sets(dsadb):
     """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
     elements: NULL elements equal none, an empty array is in any other."""
@@ -1038,6 +1075,7 @@ def main():
         sequence_defaults(dsadb)
         changing_with(dsadb)
         json_rows(dsadb)
+        json_values(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "jsonb.h"
 #include <stdio.h>
 
 int db_can_assign_type(int source, int target)
@@ -11,6 +12,17 @@ int db_can_assign_type(int source, int target)
            (db_zoneless(source) == db_zoneless(target) && db_is_temporal(source) && db_is_temporal(target)) ||
            /* Either interval class into PostgreSQL's interval. */
            (db_is_interval(source) && target == DB_INTERVAL);
+}
+
+/* Store assignment (INSERT, UPDATE, SET, RETURN) also takes a document
+ * into a string column, as its text, and a string into a JSONB column, as
+ * the document it reads as: PostgreSQL's assignment casts between jsonb
+ * and its json and text, json columns being strings here. Comparisons and
+ * calls do not. */
+int db_can_store_type(int source, int target)
+{
+    return db_can_assign_type(source, target) || (source == DB_JSONB && target == DB_TEXT) ||
+           (source == DB_TEXT && target == DB_JSONB);
 }
 
 /* Comparable or unifiable types: assignable one way or the other, and not
@@ -69,6 +81,34 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
     }
     if (db_is_collection(column->type) || db_is_collection(source->type))
         return db_collection_assign(db, column, source, target);
+    if (source->type == DB_JSONB && column->type == DB_TEXT) {
+        /* A document into a string column: its text. */
+        db_value_t text;
+        db_status_t status;
+        size_t n;
+        n = db_jsonb_value_text(source, DB_JSONB_TEXT_SQL, NULL, 0);
+        data = (char *)db_alloc(db, n + 1);
+        if (!data) return db_alloc_error(db);
+        (void)db_jsonb_value_text(source, DB_JSONB_TEXT_SQL, data, n + 1);
+        data[n] = '\0';
+        db_value_clear(&text);
+        text.type = DB_TEXT;
+        text.u.basic.text.data = data;
+        text.u.basic.text.size = n;
+        status = db_copy_cell(db, column, &text, target);
+        db_free(db, data);
+        return status;
+    }
+    if (source->type == DB_TEXT && column->type == DB_JSONB) {
+        /* A string into a JSONB column: the document it reads as (22P02). */
+        db_value_t doc;
+        db_status_t status;
+        status = db_jsonb_value(db, source->u.basic.text.data, source->u.basic.text.size, 0, &doc);
+        if (status != DB_OK) return status;
+        status = db_copy_cell(db, column, &doc, target);
+        db_free(db, (void *)doc.u.basic.text.data);
+        return status;
+    }
     if (source->type == DB_BINARY && (db->text_mode & DB_TEXT_MYSQL) && source->u.basic.text.size <= 8 &&
         (column->type == DB_INTEGER || column->type == DB_BIGINT)) {
         /* MySQL's bit values, as its dumps write them (_binary '\1'): the
@@ -167,7 +207,7 @@ static db_status_t check_assignment(db_stmt_t *s, size_t dst, db_program_t *prog
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, dst);
     if (program->type != DB_UNKNOWN && program->type != DB_NULL &&
-        !db_can_assign_type(program->type,column->type))
+        !db_can_store_type(program->type,column->type))
         return db_fail(s->db, DB_TYPE, offset, "assignment type differs from column");
     return DB_OK;
 }

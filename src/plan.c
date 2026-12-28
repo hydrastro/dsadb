@@ -6746,7 +6746,7 @@ static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t colum
             return db_fail(s->db, DB_TYPE, expr->offset, "a generated column cannot read generated columns");
     }
     col = (db_column_t *)ds_vec_at(&s->table->columns, column);
-    if ((*out)->type != DB_NULL && (*out)->type != DB_UNKNOWN && !db_can_assign_type((*out)->type, col->type))
+    if ((*out)->type != DB_NULL && (*out)->type != DB_UNKNOWN && !db_can_store_type((*out)->type, col->type))
         return db_fail(s->db, DB_TYPE, expr->offset, "generation expression type differs from its column");
     return DB_OK;
 }
@@ -6940,7 +6940,7 @@ static db_status_t compile_merge(db_stmt_t *s)
             }
             p = (db_projection_t *)ds_vec_at(&s->insert_source->projections, c->first + j);
             type = p->program->type;
-            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_assign_type(type, col->type))
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, col->type))
                 return db_fail(s->db, DB_TYPE, c->offset, "MERGE value type differs from target column");
         }
         for (k = 0; c->action == MERGE_INSERT && k < width; k++) {

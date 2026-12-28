@@ -1050,6 +1050,7 @@ typedef enum db_op {
      * jsonb_object_agg's argument: items(j, kind), the n-th member's key,
      * value or text (key order) or element, and the (key, value) pair. */
     OP_JSONB_ITEMS, OP_JSONB_ITEM_KEY, OP_JSONB_ITEM_VALUE, OP_JSONB_ITEM_TEXT, OP_JSONB_PAIR,
+    OP_JSON_IN,                    /* CAST(x AS json): a document's text, or a string checked as JSON. */
     OP_TO_JSONB,
     OP_PAIR,                       /* Binary set function arguments (Y, X). */
     OP_NEXTVAL, OP_CURRVAL, OP_SETVAL,
@@ -3473,6 +3474,7 @@ void db_interval_fields(const db_value_t *v, long *field);
 size_t db_quote_literal(const char *s, size_t n, char *out);
 db_status_t db_zone_shift(db_t *db, const db_value_t *v, int zone, size_t offset, db_value_t *out);
 int db_can_assign_type(int source, int target);
+int db_can_store_type(int source, int target);
 int db_comparable_types(int a, int b);
 db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
                               db_type_t type, size_t offset, db_value_t *out);

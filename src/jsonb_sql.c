@@ -34,10 +34,26 @@ int db_jsonb_argument(int op, size_t k)
     case OP_JSONB_PATH_QUERY_FIRST: case OP_JSONB_PATH_QUERY_ARRAY:
         /* The target, the path (text), $variables, silent. */
         return k == 0 || k == 2 ? DB_JSONB : DB_NULL;
-    case OP_JSONPATH_IN:
+    case OP_JSONPATH_IN: case OP_JSON_IN:
         return DB_NULL;
     default:
         return k == 0 ? DB_JSONB : DB_NULL;
+    }
+}
+
+/* Reads of a document that take a json value too, a string here (->,
+ * ->>, #>, #>>, json_typeof, json_array_length, json_extract_path[_text],
+ * json_strip_nulls, json_each and its kin): it reads as the document. */
+static int json_text_reader(int op)
+{
+    switch (op) {
+    case OP_JSONB_GET: case OP_JSONB_GET_TEXT: case OP_JSONB_PATH: case OP_JSONB_PATH_TEXT: case OP_JSONB_TYPEOF:
+    case OP_JSONB_ARRAY_LENGTH: case OP_JSONB_EXTRACT_PATH: case OP_JSONB_EXTRACT_PATH_TEXT:
+    case OP_JSONB_STRIP_NULLS: case OP_JSONB_PRETTY: case OP_JSONB_ITEMS: case OP_JSONB_ITEM_KEY:
+    case OP_JSONB_ITEM_VALUE: case OP_JSONB_ITEM_TEXT:
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -61,6 +77,8 @@ static int other_argument(int op, size_t k, int actual)
         return loose(actual, DB_TEXT) || actual == DB_INTEGER || actual == DB_BIGINT || actual == DB_ARRAY + DB_TEXT;
     case OP_JSONB_ITEMS: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_VALUE: case OP_JSONB_ITEM_TEXT:
         return loose(actual, DB_INTEGER) || actual == DB_BIGINT;
+    case OP_JSON_IN:
+        return loose(actual, DB_TEXT) || actual == DB_JSONB;
     default:
         return loose(actual, DB_TEXT);
     }
@@ -80,11 +98,12 @@ db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_va
             if (actual == DB_PAIR) goto mismatch;
             continue;
         }
+        if (!i && actual == DB_TEXT && json_text_reader(op)) continue;
         if (wanted == DB_NULL ? !other_argument(op, i, actual) : !loose(actual, wanted)) goto mismatch;
     }
     switch (op) {
     case OP_JSONB_GET_TEXT: case OP_JSONB_PATH_TEXT: case OP_JSONB_EXTRACT_PATH_TEXT: case OP_JSONB_TYPEOF:
-    case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT: case OP_JSONPATH_IN:
+    case OP_JSONB_PRETTY: case OP_JSONB_ITEM_KEY: case OP_JSONB_ITEM_TEXT: case OP_JSONPATH_IN: case OP_JSON_IN:
         *out = DB_TEXT;
         break;
     case OP_JSONB_CONTAINS: case OP_JSONB_CONTAINED: case OP_JSONB_EXISTS: case OP_JSONB_EXISTS_ANY:
@@ -1134,8 +1153,63 @@ db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out)
     return status;
 }
 
+/* CAST(x AS json): json values are strings here, a document as its text and
+ * a string as written, once it reads as JSON (22P02 otherwise). */
+static db_status_t json_in(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *arg, db_value_t *out)
+{
+    unsigned char *doc;
+    char *copy;
+    size_t size, n;
+    db_status_t status;
+    if (arg->type == DB_JSONB) {
+        n = db_jsonb_value_text(arg, DB_JSONB_TEXT_SQL, NULL, 0);
+        copy = (char *)db_text_alloc(s, n + 1);
+        if (!copy) return db_alloc_error(s->db);
+        (void)db_jsonb_value_text(arg, DB_JSONB_TEXT_SQL, copy, n + 1);
+    } else {
+        status = db_jsonb_encode(s->db, arg->u.basic.text.data, arg->u.basic.text.size, &doc, &size, NULL);
+        if (status == DB_FORMAT)
+            return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
+        if (status != DB_OK) return status;
+        db_free(s->db, doc);
+        n = arg->u.basic.text.size;
+        copy = (char *)db_text_alloc(s, n + 1);
+        if (!copy) return db_alloc_error(s->db);
+        if (n) memcpy(copy, arg->u.basic.text.data, n);
+    }
+    copy[n] = '\0';
+    out->type = DB_TEXT;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = n;
+    return DB_OK;
+}
+
+/* A json value, a string, as the document it reads as: in the statement's
+ * text memory, like a result (22P02 for one that is no JSON). */
+static db_status_t text_document(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *text, db_value_t *out)
+{
+    unsigned char *doc;
+    char *copy;
+    size_t size;
+    db_status_t status;
+    status = db_jsonb_encode(s->db, text->u.basic.text.data, text->u.basic.text.size, &doc, &size, NULL);
+    if (status == DB_FORMAT)
+        return db_fail_state(s->db, "22P02", DB_TYPE, ins->offset, "invalid input syntax for type json");
+    if (status != DB_OK) return status;
+    copy = (char *)db_text_alloc(s, size ? size : 1);
+    if (copy && size) memcpy(copy, doc, size);
+    db_free(s->db, doc);
+    if (!copy) return db_alloc_error(s->db);
+    db_value_clear(out);
+    out->type = DB_JSONB;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = size;
+    return DB_OK;
+}
+
 db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
+    db_value_t document;
     db_jsonb_t root, y;
     jbuild_t b;
     db_text_t *keys;
@@ -1150,8 +1224,13 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     for (i = 0; i < ins->index; i++)
         if (args[i].type == DB_NULL) return DB_OK;
     if (op == OP_TO_JSONB) return build(s, ins, args, out);
+    if (op == OP_JSON_IN) return json_in(s, ins, &args[0], out);
     if (op >= OP_JSONB_PATH_EXISTS && op <= OP_JSONPATH_IN) return db_jsonpath_function(s, ins, args, out);
-    db_jsonb_of(&args[0], &root);
+    if (args[0].type == DB_TEXT && json_text_reader(op)) {
+        status = text_document(s, ins, &args[0], &document);
+        if (status != DB_OK) return status;
+        db_jsonb_of(&document, &root);
+    } else db_jsonb_of(&args[0], &root);
     switch (op) {
     case OP_JSONB_GET: case OP_JSONB_GET_TEXT:
         return get(s, ins, &root, &args[1], out);

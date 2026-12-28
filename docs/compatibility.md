@@ -273,6 +273,12 @@ its json functions (`json_agg`, `json_object_agg`, `json_build_object`,
 `json_array_elements[_text]`, `json_object_keys`, `row_to_json`) as their
 jsonb twins, whose objects keep each key once, sorted, in jsonb's text, a
 FROM item's name in `to_json(t)` or `json_agg(t)` its rows as objects;
+its json type as a string: `CAST(x AS json)`, `x::json` and `json
+'...'` check a string as JSON and keep it as written (22P02 otherwise)
+and give a document's text, a document stored into a json or text column
+is its text and a string stored into a jsonb column the document it reads
+as (PostgreSQL's assignment casts), and `->`, `->>`, `#>`, `#>>`,
+`json_each` and the other reads of documents take json strings;
 SQLite's
 UNIXEPOCH; and VERSION() and SCHEMA().
 PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)

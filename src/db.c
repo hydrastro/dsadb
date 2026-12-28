@@ -2660,7 +2660,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             slot = targets ? targets[j].column : j;
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
             vector = &stmt->insert_source->vectors[j];
-            if (vector->type != DB_NULL && !db_can_assign_type(vector->type,column->type)) {
+            if (vector->type != DB_NULL && !db_can_store_type(vector->type,column->type)) {
                 status = db_fail(db, DB_TYPE, 0, "SELECT type differs from INSERT target");
                 goto done;
             }
@@ -7258,7 +7258,7 @@ static db_status_t instead_collect(db_stmt_t *stmt, ds_vec_t *pending)
             target = ds_vec_size(&stmt->targets) ? (db_target_t *)ds_vec_at(&stmt->targets, j) : NULL;
             column = (db_column_t *)ds_vec_at(&t->columns, target ? target->column : j);
             if (stmt->insert_source->vectors[j].type != DB_NULL &&
-                !db_can_assign_type(stmt->insert_source->vectors[j].type, column->type))
+                !db_can_store_type(stmt->insert_source->vectors[j].type, column->type))
                 status = db_fail(db, DB_TYPE, 0, "SELECT type differs from INSERT target");
         }
     }

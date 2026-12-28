@@ -558,7 +558,7 @@ static db_status_t prepare_steps(db_t *db, trigger_run_t *r)
             run->target = (size_t)column;
             type = result_type(run->stmt);
             if (type != DB_NULL &&
-                !db_can_assign_type(type, ((db_column_t *)ds_vec_at(&r->subject->columns, run->target))->type))
+                !db_can_store_type(type, ((db_column_t *)ds_vec_at(&r->subject->columns, run->target))->type))
                 status = db_fail(db, DB_TYPE, 0, "SET value type differs from the column");
             continue;
         }
