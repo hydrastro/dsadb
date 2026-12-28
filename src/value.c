@@ -426,6 +426,36 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         }
         return DB_OK;
     }
+    if ((ins->op == OP_ANY_ARRAY || ins->op == OP_ALL_ARRAY) && ins->index == 2) {
+        /* x op ANY ('{...}'): PostgreSQL's array text of x's type (an
+         * untyped x is text), and a parameter there wants that array.
+         * Other strings stay an int2vector's numbers ("1 2"). */
+        size_t root;
+        int left;
+        left = (int)stmt->stack[first].u.basic.integer;
+        type = (int)stmt->stack[first + 1].u.basic.integer;
+        root = stmt->stack[first + 1].u.basic.text.size;
+        if (left == DB_NULL || left == DB_UNKNOWN || left == DB_PAIR || db_is_collection(left)) return DB_OK;
+        if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, DB_ARRAY + left);
+        else if (type == DB_TEXT && untyped_at(program, root)) {
+            const db_instruction_t *literal;
+            const char *t;
+            size_t n;
+            int slot;
+            literal = (const db_instruction_t *)ds_vec_at(&program->code, root);
+            t = literal->value.u.basic.text.data;
+            n = literal->value.u.basic.text.size;
+            while (n && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r')) {
+                t++;
+                n--;
+            }
+            if (!n || (*t != '{' && *t != '[')) return DB_OK;
+            status = coerce_at(stmt, program, root, DB_ARRAY + left, &slot);
+            if (status != DB_OK) return status;
+            stmt->stack[first + 1].u.basic.integer = slot;
+        }
+        return DB_OK;
+    }
     if (ins->op == OP_SIMPLE_CASE) {
         /* An untyped string a simple CASE compares its operand with reads
          * as the operand's type (CASE flag WHEN 't', as PostgreSQL). */

@@ -364,7 +364,10 @@ A quoted string with no type of its own takes the type of what it meets,
 as PostgreSQL's unknown-typed literals do: compared with a number,
 BOOLEAN, datetime or interval column or expression (=, <, IN, BETWEEN,
 and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number, or
-assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. A
+assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. Beside
+`x = ANY (...)` or `x <> ALL (...)`, a string in PostgreSQL's array text
+(`'{1,2}'`) is an array of x's type, so `id = ANY ('{1,2}')` probes the
+key for each element; a parameter there wants that array. A
 string that does not read as that type is an error (22P02 for numbers),
 not a false comparison.
 

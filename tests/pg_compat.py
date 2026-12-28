@@ -5,7 +5,8 @@ Fixed cases through the Python module: sequence defaults (DEFAULT
 nextval('s'), NEXT VALUE FOR s) in every way a row can take its default,
 their persistence, privileges, DROP SEQUENCE ... RESTRICT and CASCADE;
 defaults that are constant expressions ('x'::character varying,
-(0)::numeric, '{}'::text[]), now(), and array literals; x = ANY (array);
+(0)::numeric, '{}'::text[]), now(), and array literals; x = ANY (array),
+an untyped string there read as array text;
 OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
 COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
 name; pg_catalog.f(...) and set_config.
@@ -241,6 +242,12 @@ def expression_defaults(dsadb):
     case(db, "INSERT INTO ck VALUES ('bad')", "CHECK constraint failed")
     case(db, "SELECT 1 = ANY (5)", "incompatible")
     case(db, "SELECT status FROM ck WHERE status <> ALL (ARRAY['x', 'y'])", [("new",)])
+    # An untyped string beside = ANY is the array text of its operand's
+    # type, as PostgreSQL reads '{...}'; other strings an int2vector's.
+    case(db, "SELECT status FROM ck WHERE status = ANY ('{new,old}')", [("new",)])
+    case(db, "SELECT 2 = ANY ('{1,2}'), 3 = ANY (' {1,2}'), 'b' = ANY ('{a,b}'), 2 = ANY ('1 2'), "
+             "DATE '2024-01-02' = ANY ('{2024-01-02}'), 1 <> ALL ('{2,3}')", [(True, False, True, True, True, True)])
+    case(db, "SELECT 1 = ANY ('{1,x}')", "invalid")
     # Interval text keeps its seconds.
     case(db, "CREATE TABLE iv (span INTERVAL DAY TO SECOND(6))", [])
     case(db, "INSERT INTO iv VALUES ('1 day 02:03:04'), ('00:00:00.000001')", [])
