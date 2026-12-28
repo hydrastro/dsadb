@@ -219,7 +219,11 @@ expressions use UTC. On NixOS, run the event-duration report with
   whole seconds within the minute.
 - `MAKE_DATE(year,month,day)`, `MAKE_TIME(hour,minute,second[,microsecond])`
   and `MAKE_TIMESTAMP(date,time)` construct typed values. MAKE_TIME takes
-  INTEGER components. CAST extracts the date or time from a timestamp.
+  INTEGER components, or PostgreSQL's seconds with a fraction; so do
+  PostgreSQL's `MAKE_TIMESTAMP(year,month,day,hour,minute,second)` and
+  `MAKE_TIMESTAMPTZ(... [,zone])`, which reads the time in the zone, or
+  the session's (22008 for a day or time out of range). CAST extracts the
+  date or time from a timestamp.
 - `DATE_TRUNC('unit', value)` preserves the input type and clears smaller
   fields. `TIMESTAMPADD(unit, count, value)` shifts a DATE or TIMESTAMP
   by an INTEGER count. A sub-day unit promotes a DATE to TIMESTAMP.

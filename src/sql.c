@@ -3552,7 +3552,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "encode", OP_ENCODE, 2, 2 }, { "decode", OP_DECODE, 2, 2 },
         { "hex", OP_HEX, 1, 1 }, { "unhex", OP_UNHEX, 1, 1 },
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
-        { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 2 }, { "date_trunc", OP_DATE_TRUNC, 2, 2 },
+        { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 6 }, { "make_timestamptz", OP_MAKE_TIMESTAMPTZ, 6, 7 },
+        { "date_trunc", OP_DATE_TRUNC, 2, 2 },
         { "date_bin", OP_DATE_BIN, 3, 3 }, { "time_bucket", OP_TIME_BUCKET, 2, 3 },
         { "justify_hours", OP_JUSTIFY_HOURS, 1, 1 }, { "justify_days", OP_JUSTIFY_DAYS, 1, 1 },
         { "date", OP_SQLITE_DATE, 0, DB_NONE }, { "time", OP_SQLITE_TIME, 0, DB_NONE },
@@ -18693,6 +18694,9 @@ static db_derived_t *waldir_source(parser_t *p, char **alias)
     return p->status == DB_OK ? d : NULL;
 }
 
+static int srf_name(const parser_t *p);
+static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out);
+
 static void from_clause(parser_t *p)
 {
     db_stmt_t *s;
@@ -18752,6 +18756,16 @@ static void from_clause(parser_t *p)
             s->left_derived = delta_source(p, &s->alias);
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
+        } else if ((srf_name(p) == 3 || srf_name(p) >= 7) && followed_by(p, TK_LPAREN, NULL)) {
+            /* A set-returning function the select list reads, in FROM. */
+            p->correlate = 1;
+            s->left_derived = srf_source(p, srf_name(p), &s->alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = outer_operands(p, s->left_derived, NULL);
+            if (p->status != DB_OK) return;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
         } else if (keyword(p, "pg_options_to_table") && followed_by(p, TK_LPAREN, NULL)) {
             s->left_derived = options_source(p, &s->alias);
             if (p->status != DB_OK) return;
@@ -18882,6 +18896,25 @@ static void from_clause(parser_t *p)
             }
             p->correlate = 1;
             join.derived = unnest_source(p, &join.alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
+        } else if ((srf_name(p) == 3 || srf_name(p) >= 7) && followed_by(p, TK_LPAREN, NULL)) {
+            /* STRING_TO_TABLE and its kin read the FROM items before them,
+             * as UNNEST does. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            p->correlate = 1;
+            join.derived = srf_source(p, srf_name(p), &join.alias);
             p->correlate = 0;
             if (p->status != DB_OK) return;
             join.name = join.alias;
@@ -19750,7 +19783,8 @@ typedef struct srf_item {
     size_t start, end;             /* The call's text (9: its argument's). */
     int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's,
                                     * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES, 9 _pg_expandarray,
-                                    * 10 a table function of one column (SETOF type). */
+                                    * 10 a table function of one column (SETOF type),
+                                    * 11 GENERATE_SUBSCRIPTS. */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
 
@@ -19761,7 +19795,8 @@ static int srf_name(const parser_t *p)
     k = jsonb_set_function(p);
     if (k == 1 || k == 2 || k == 5 || k == 6) return k == 5 ? 6 : k == 6 ? 4 : k + 3;
     return keyword(p, "unnest") ? 1 : keyword(p, "generate_series") ? 2 : keyword(p, "string_to_table") ? 3 :
-           keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 : 0;
+           keyword(p, "regexp_split_to_table") ? 7 : keyword(p, "regexp_matches") ? 8 :
+           keyword(p, "generate_subscripts") ? 11 : 0;
 }
 
 /* Whether look, after a set-returning call, ends its select item: an
@@ -19956,6 +19991,143 @@ static int has_op(const db_expr_t *e, db_op_t op, size_t depth)
     return 0;
 }
 
+/* A set-returning call as a FROM item of one column, for its alias to
+ * follow. */
+static void srf_item_text(const parser_t *p, const srf_item_t *srf, text_buffer_t *b)
+{
+    size_t open;
+    for (open = srf->start; open < srf->end && p->sql[open] != '('; open++) {}
+    if (srf->kind == 2) {
+        text_put(b, "(SELECT \"dsadb g\".v FROM ");
+        text_add(b, p->sql + srf->start, srf->end - srf->start);
+        text_put(b, " AS \"dsadb g\"(v))");
+    } else if (srf->kind == 3 || srf->kind == 7) {
+        /* STRING_TO_TABLE(text, delimiter): UNNEST(STRING_TO_ARRAY(...));
+         * REGEXP_SPLIT_TO_TABLE: UNNEST(REGEXP_SPLIT_TO_ARRAY(...)). */
+        text_put(b, srf->kind == 3 ? "UNNEST(STRING_TO_ARRAY" : "UNNEST(REGEXP_SPLIT_TO_ARRAY");
+        text_add(b, p->sql + open, srf->end - open);
+        text_put(b, ")");
+    } else if (srf->kind == 8) {
+        /* REGEXP_MATCHES(text, pattern [, options]): a row per match (the
+         * first alone without 'g'), each its text[]. */
+        text_put(b, "(SELECT DSADB_REGEXP_NTH(\"dsadb m\".n, ");
+        text_add(b, p->sql + open + 1, srf->end - open - 1);
+        text_put(b, " FROM GENERATE_SERIES(1, DSADB_REGEXP_MATCHES");
+        text_add(b, p->sql + open, srf->end - open);
+        text_put(b, ") AS \"dsadb m\"(n))");
+    } else if (srf->kind == 9) {
+        text_put(b, "UNNEST(DSADB_VECTOR_ARRAY(");
+        text_add(b, p->sql + srf->start, srf->end - srf->start);
+        text_put(b, ")) WITH ORDINALITY");
+    } else if (srf->kind == 11) {
+        /* GENERATE_SUBSCRIPTS(array, dimension [, reverse]): the
+         * dimension's subscripts, from its upper bound when reversed. */
+        size_t comma[3], n, depth, at, close;
+        for (close = srf->end; close > open && p->sql[close - 1] != ')'; close--) {}
+        n = depth = 0;
+        for (at = open + 1; at + 1 < close; at++) {
+            char c;
+            c = p->sql[at];
+            if (c == '\'') { for (at++; at + 1 < close && p->sql[at] != '\''; at++) {} continue; }
+            if (c == '(' || c == '[') depth++;
+            else if (c == ')' || c == ']') depth--;
+            else if (c == ',' && !depth && n < 3) comma[n++] = at;
+        }
+        text_put(b, "(SELECT \"dsadb g\".v FROM GENERATE_SERIES(");
+        if (n == 2) {
+            const char *reverse, *args;
+            size_t reverse_size, args_size;
+            reverse = p->sql + comma[1] + 1;
+            reverse_size = close - 1 - comma[1] - 1;
+            args = p->sql + open + 1;
+            args_size = comma[1] - open - 1;
+            text_put(b, "CASE WHEN (");
+            text_add(b, reverse, reverse_size);
+            text_put(b, ") THEN ARRAY_UPPER(");
+            text_add(b, args, args_size);
+            text_put(b, ") ELSE ARRAY_LOWER(");
+            text_add(b, args, args_size);
+            text_put(b, ") END, CASE WHEN (");
+            text_add(b, reverse, reverse_size);
+            text_put(b, ") THEN ARRAY_LOWER(");
+            text_add(b, args, args_size);
+            text_put(b, ") ELSE ARRAY_UPPER(");
+            text_add(b, args, args_size);
+            text_put(b, ") END, CASE WHEN (");
+            text_add(b, reverse, reverse_size);
+            text_put(b, ") THEN -1 ELSE 1 END");
+        } else {
+            text_put(b, "ARRAY_LOWER(");
+            text_add(b, p->sql + open + 1, close - 1 - open - 1);
+            text_put(b, "), ARRAY_UPPER(");
+            text_add(b, p->sql + open + 1, close - 1 - open - 1);
+            text_put(b, ")");
+        }
+        text_put(b, ") AS \"dsadb g\"(v))");
+    } else text_add(b, p->sql + srf->start, srf->end - srf->start);
+}
+
+/* STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE, REGEXP_MATCHES and
+ * GENERATE_SUBSCRIPTS in FROM [[AS] alias [(name)]]: a derived table of
+ * the column the select list reads them as, named after the function. */
+static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out)
+{
+    parser_t q, look;
+    text_buffer_t b;
+    srf_item_t srf;
+    db_derived_t *d;
+    char *alias, *names[DB_MAX_COLUMNS], name[32];
+    size_t depth, n, i;
+    look = *p;
+    memset(&srf, 0, sizeof(srf));
+    srf.start = look.start;
+    srf.kind = kind;
+    for (i = 0; i + 1 < sizeof(name) && i < look.end - look.start; i++)
+        name[i] = (char)lower_ascii((unsigned char)p->sql[look.start + i]);
+    name[i] = '\0';
+    advance(&look);
+    depth = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) depth--;
+        advance(&look);
+    } while (look.status == DB_OK && depth && look.token != TK_END);
+    if (look.status != DB_OK) { p->status = look.status; return NULL; }
+    srf.end = look.start;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "(SELECT \"dsadb srf\".v AS ");
+    text_quoted(&b, name, '"');
+    text_put(&b, " FROM ");
+    srf_item_text(p, &srf, &b);
+    text_put(&b, " AS \"dsadb srf\"(v))");
+    while (p->status == DB_OK && p->start < srf.end) advance(p);
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    q.correlate = 1;
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    /* As PostgreSQL names a function's one column: after its alias. */
+    if (alias && !n) names[n++] = alias;
+    if (!alias) alias = db_arena_copy(p->stmt, name, strlen(name));
+    if (!alias) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    p->status = db_derived_schema(d, alias, names, n);
+    *alias_out = alias;
+    return p->status == DB_OK ? d : NULL;
+}
+
 /* FROM's items (or none) and the set-returning call as a LATERAL item. */
 static void srf_from(parser_t *p, const srf_item_t *srf, int from)
 {
@@ -19996,33 +20168,7 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
         text_add(&b, p->sql + start, end - start);
         text_put(&b, ", LATERAL ");
     }
-    if (srf->kind == 2) {
-        text_put(&b, "(SELECT \"dsadb g\".v FROM ");
-        text_add(&b, p->sql + srf->start, srf->end - srf->start);
-        text_put(&b, " AS \"dsadb g\"(v))");
-    } else if (srf->kind == 3 || srf->kind == 7) {
-        /* STRING_TO_TABLE(text, delimiter): UNNEST(STRING_TO_ARRAY(...));
-         * REGEXP_SPLIT_TO_TABLE: UNNEST(REGEXP_SPLIT_TO_ARRAY(...)). */
-        size_t open;
-        for (open = srf->start; p->sql[open] != '('; open++) {}
-        text_put(&b, srf->kind == 3 ? "UNNEST(STRING_TO_ARRAY" : "UNNEST(REGEXP_SPLIT_TO_ARRAY");
-        text_add(&b, p->sql + open, srf->end - open);
-        text_put(&b, ")");
-    } else if (srf->kind == 8) {
-        /* REGEXP_MATCHES(text, pattern [, options]): a row per match (the
-         * first alone without 'g'), each its text[]. */
-        size_t open;
-        for (open = srf->start; p->sql[open] != '('; open++) {}
-        text_put(&b, "(SELECT DSADB_REGEXP_NTH(\"dsadb m\".n, ");
-        text_add(&b, p->sql + open + 1, srf->end - open - 1);
-        text_put(&b, " FROM GENERATE_SERIES(1, DSADB_REGEXP_MATCHES");
-        text_add(&b, p->sql + open, srf->end - open);
-        text_put(&b, ") AS \"dsadb m\"(n))");
-    } else if (srf->kind == 9) {
-        text_put(&b, "UNNEST(DSADB_VECTOR_ARRAY(");
-        text_add(&b, p->sql + srf->start, srf->end - srf->start);
-        text_put(&b, ")) WITH ORDINALITY");
-    } else text_add(&b, p->sql + srf->start, srf->end - srf->start);
+    srf_item_text(p, srf, &b);
     text_put(&b, srf->kind == 9 ? " AS \"dsadb srf\"(\"dsadb x\", \"dsadb n\")" : " AS \"dsadb srf\"(v)");
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
     q = *p;

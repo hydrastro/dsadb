@@ -792,6 +792,34 @@ def migrations(dsadb):
     db.close()
 
 
+def set_functions(dsadb):
+    """PostgreSQL's set-returning functions of the select list in FROM too
+    (string_to_table, regexp_split_to_table, regexp_matches,
+    generate_subscripts), and make_timestamp, make_timestamptz and
+    make_time with fractional seconds."""
+    db = dsadb.connect()
+    case(db, "SELECT * FROM string_to_table('a,b,c', ',')", [("a",), ("b",), ("c",)])
+    case(db, "SELECT x FROM string_to_table('a,b', ',') AS s (x)", [("a",), ("b",)])
+    case(db, "SELECT w FROM regexp_split_to_table('a1b22c', '[0-9]+') AS w", [("a",), ("b",), ("c",)])
+    case(db, "SELECT * FROM regexp_matches('a1b2', '([a-z])([0-9])', 'g')", [(["a", "1"],), (["b", "2"],)])
+    case(db, "SELECT * FROM generate_subscripts(ARRAY[10, 20, 30], 1)", [(1,), (2,), (3,)])
+    case(db, "SELECT i FROM generate_subscripts(ARRAY[10, 20, 30], 1, true) AS g (i)", [(3,), (2,), (1,)])
+    case(db, "SELECT generate_subscripts(ARRAY['x', 'y'], 1)", [(1,), (2,)])
+    case(db, "SELECT a[i] FROM (SELECT ARRAY[5, 6, 7] AS a) AS t, generate_subscripts(t.a, 1) AS g (i)",
+         [(5,), (6,), (7,)])
+    case(db, "SELECT t.id, w FROM (VALUES (1, 'p q'), (2, 'r')) AS t (id, s), regexp_split_to_table(t.s, ' ') AS w "
+             "ORDER BY 1, 2", [(1, "p"), (1, "q"), (2, "r")])
+    case(db, "SELECT t.id, w.x FROM (VALUES (1, 'p,q')) AS t (id, s) CROSS JOIN LATERAL string_to_table(t.s, ',') "
+             "AS w (x)", [(1, "p"), (1, "q")])
+    case(db, "SET TIME ZONE 'UTC'", [])
+    case(db, "SELECT CAST(make_timestamp(2024, 1, 2, 3, 4, 5.5) AS text), CAST(make_time(1, 2, 3.5) AS text), "
+             "CAST(make_timestamptz(2024, 7, 1, 12, 0, 0, 'Europe/Rome') AS text)",
+         [("2024-01-02 03:04:05.5", "01:02:03.5", "2024-07-01 10:00:00+00:00")])
+    case(db, "SELECT make_timestamp(2023, 2, 29, 0, 0, 0)", "date/time field value out of range")
+    case(db, "SELECT make_timestamptz(2024, 1, 1, 0, 0, 0, 'Nowhere/City')", "not recognized")
+    db.close()
+
+
 def array_sets(dsadb):
     """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
     elements: NULL elements equal none, an empty array is in any other."""
@@ -1114,6 +1142,7 @@ def main():
         json_rows(dsadb)
         json_values(dsadb)
         migrations(dsadb)
+        set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)

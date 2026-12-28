@@ -528,6 +528,21 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = op == OP_SECOND || op == OP_MILLISECOND || op == OP_EPOCH ? DB_DECIMAL : DB_INTEGER;
         return DB_OK;
     }
+    if ((op == OP_MAKE_TIMESTAMP && ins->index != 2) || op == OP_MAKE_TIMESTAMPTZ) {
+        /* PostgreSQL's MAKE_TIMESTAMP and MAKE_TIMESTAMPTZ (year, month,
+         * day, hour, min, sec [, zone]): the seconds may have a fraction. */
+        if (ins->index != 6 && !(op == OP_MAKE_TIMESTAMPTZ && ins->index == 7))
+            return db_fail(s->db, DB_SYNTAX, ins->offset, "wrong scalar function argument count");
+        for (i = 0; i < ins->index; i++) {
+            actual = (int)args[i].u.basic.integer;
+            if (actual == DB_NULL || actual == DB_UNKNOWN) continue;
+            if (i == 6 ? actual != DB_TEXT : i == 5 ? !db_is_numeric(actual) :
+                actual != DB_INTEGER && actual != DB_BIGINT)
+                goto mismatch;
+        }
+        *out = op == OP_MAKE_TIMESTAMP ? DB_TIMESTAMP : DB_TIMESTAMP_TZ;
+        return DB_OK;
+    }
     if (op == OP_MAKE_DATE || op == OP_MAKE_TIME || op == OP_MAKE_TIMESTAMP || op == OP_DATE_TRUNC) {
         for (i=0; i<ins->index; i++) {
             actual = (int)args[i].u.basic.integer;
@@ -537,6 +552,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             } else {
                 type = op == OP_MAKE_TIMESTAMP ? (i ? DB_TIME : DB_DATE) :
                        op == OP_DATE_TRUNC ? DB_TEXT : DB_INTEGER;
+                /* PostgreSQL's MAKE_TIME seconds may have a fraction. */
+                if (op == OP_MAKE_TIME && i == 2 && ins->index == 3 && db_is_numeric(actual)) continue;
                 if (actual != type) goto mismatch;
             }
         }

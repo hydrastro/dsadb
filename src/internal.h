@@ -918,6 +918,7 @@ typedef enum db_op {
     OP_TZ_HOUR, OP_TZ_MINUTE,      /* EXTRACT TIMEZONE_HOUR and TIMEZONE_MINUTE, */
     OP_TZ_SECONDS,                 /* and PostgreSQL's TIMEZONE, in seconds. */
     OP_MAKE_DATE, OP_MAKE_TIME, OP_MAKE_TIMESTAMP, OP_DATE_TRUNC, OP_TIMESTAMPADD, OP_TIMESTAMPDIFF, OP_LAST_DAY, OP_DAYS_IN_MONTH, OP_LEAP_YEAR,
+    OP_MAKE_TIMESTAMPTZ,           /* PostgreSQL's (year, month, day, hour, min, sec [, zone]). */
     /* Oracle's ADD_MONTHS and MONTHS_BETWEEN; SQL Server's DATEDIFF, which
      * counts the unit's boundaries crossed (the unit in value). */
     OP_ADD_MONTHS, OP_MONTHS_BETWEEN, OP_DATEDIFF,

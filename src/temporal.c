@@ -1293,6 +1293,65 @@ static db_status_t bin_datetime(db_t *db, const db_instruction_t *ins, const db_
     return DB_OK;
 }
 
+/* Seconds that may carry a fraction, as whole seconds and microseconds;
+ * 0 when out of range. */
+static int fraction_seconds(const db_value_t *v, long *seconds, long *micros)
+{
+    double s, whole;
+    s = v->type == DB_INTEGER || v->type == DB_BIGINT ? (double)v->u.basic.integer : db_to_double(v);
+    if (!(s >= 0.0 && s < 60.0)) return 0;
+    whole = floor(s);
+    *seconds = (long)whole;
+    *micros = (long)((s - whole) * 1000000.0 + 0.5);
+    if (*micros > 999999) *micros = 999999;
+    return 1;
+}
+
+/* PostgreSQL's MAKE_TIMESTAMP and MAKE_TIMESTAMPTZ (year, month, day,
+ * hour, min, sec [, zone]): MAKE_TIMESTAMPTZ reads the time in the zone
+ * given, or the session's, and shows the instant in the session's. */
+static db_status_t make_timestamp(db_t *db, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_temporal_t v;
+    db_value_t local, zoned;
+    const db_zone_t *named;
+    long part[5], seconds, micros;
+    size_t i;
+    int zone;
+    db_value_clear(out);
+    for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    for (i = 0; i < 5; i++) part[i] = args[i].u.basic.integer;
+    memset(&v, 0, sizeof(v));
+    if (!encode_date(part[0], part[1], part[2], &v.day) || !fraction_seconds(&args[5], &seconds, &micros) ||
+        !encode_time(part[3], part[4], seconds, micros, &v))
+        return db_fail_state(db, "22008", DB_RANGE, ins->offset, "date/time field value out of range");
+    local = db_temporal_part(DB_TIMESTAMP, v);
+    if (ins->op == OP_MAKE_TIMESTAMP) {
+        *out = local;
+        return DB_OK;
+    }
+    named = NULL;
+    zone = db_session_minutes_for(db, &local);
+    if (ins->index == 7) {
+        const char *text;
+        size_t size;
+        text = args[6].u.basic.text.data;
+        size = args[6].u.basic.text.size;
+        if (!db_zone_text(text, size, &zone) && !(named = db_zone_find(db, text, size))) {
+            char message[160];
+            sprintf(message, "time zone \"%.*s\" not recognized", (int)(size < 100 ? size : 100), text);
+            return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
+        }
+        if (named) zone = db_zone_minutes_for(db, named, &local);
+    }
+    {
+        db_status_t status;
+        status = db_zone_from_local(db, &local, zone, ins->offset, &zoned);
+        if (status != DB_OK) return status;
+        return db_zone_shift(db, &zoned, db_session_minutes_at(db, &zoned), ins->offset, out);
+    }
+}
+
 db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
                                  const db_value_t *args, db_value_t *out)
 {
@@ -1363,11 +1422,18 @@ db_status_t db_temporal_function(db_t *db, const db_instruction_t *ins,
             return db_fail(db,DB_RANGE,ins->offset,"invalid MAKE_DATE components");
         *out = db_temporal_part(DB_DATE,v);
     } else if (ins->op == OP_MAKE_TIME) {
-        if (!encode_time(args[0].u.basic.integer,args[1].u.basic.integer,args[2].u.basic.integer,
-                         ins->index == 4 ? args[3].u.basic.integer : 0,&v))
+        long seconds, micros;
+        seconds = args[2].u.basic.integer;
+        micros = ins->index == 4 ? args[3].u.basic.integer : 0;
+        if (ins->index == 3 && args[2].type != DB_INTEGER && args[2].type != DB_BIGINT &&
+            !fraction_seconds(&args[2], &seconds, &micros))
+            return db_fail(db,DB_RANGE,ins->offset,"invalid MAKE_TIME components");
+        if (!encode_time(args[0].u.basic.integer,args[1].u.basic.integer,seconds,micros,&v))
             return db_fail(db,DB_RANGE,ins->offset,"invalid MAKE_TIME components");
         *out = db_temporal_part(DB_TIME,v);
-    } else if (ins->op == OP_MAKE_TIMESTAMP)
+    } else if (ins->op == OP_MAKE_TIMESTAMP && ins->index == 6) return make_timestamp(db, ins, args, out);
+    else if (ins->op == OP_MAKE_TIMESTAMPTZ) return make_timestamp(db, ins, args, out);
+    else if (ins->op == OP_MAKE_TIMESTAMP)
         return db_temporal_arithmetic(db,OP_ADD,args,args+1,ins->offset,out);
     else if (ins->op == OP_DATE_TRUNC && args[1].type == DB_INTERVAL)
         return db_pgi_trunc(db, args[0].u.basic.text.data, args[0].u.basic.text.size, &args[1], ins->offset, out);
