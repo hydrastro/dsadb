@@ -507,7 +507,7 @@ static int path_candidates(db_stmt_t *s, db_index_t *ix, int match, const db_val
         }
         ds_invidx_result_free(&x->inv, &result);
     }
-    qsort(s->index_slots, n, sizeof(size_t), compare_slots);
+    if (n > 1) qsort(s->index_slots, n, sizeof(size_t), compare_slots);
     for (i = kept = 0; i < n; i++)
         if (!kept || s->index_slots[kept - 1] != s->index_slots[i]) s->index_slots[kept++] = s->index_slots[i];
     *count = kept;
