@@ -1918,6 +1918,23 @@ error in the query, a constraint, an assertion or FINAL TABLE's check
 undoes the change. Each execution of a prepared statement changes again.
 EXPLAIN shows `DATA CHANGE name [plan | OLD TABLE]` without running it.
 
+```sql
+WITH moved AS (DELETE FROM jobs WHERE state = 'done' RETURNING *)
+INSERT INTO archive SELECT * FROM moved;
+WITH u AS (UPDATE stock SET qty = qty - 1 WHERE sku = ? RETURNING qty) SELECT qty FROM u;
+```
+
+PostgreSQL's data-modifying WITH queries work the same way: in the WITH
+list of the outermost statement (a SELECT, INSERT, UPDATE or DELETE), a
+query may be an INSERT (upserts too), UPDATE or DELETE, whose RETURNING
+list makes its rows (UPDATE's as it wrote them, DELETE's as they were). It
+runs once when the statement runs, however many times the statement reads
+it: when first read, or after the statement when nothing reads it. The
+change and the statement succeed or fail together. A set operation over
+such a query is refused ("active read cursors block writes"), and the
+statement may see the change in the tables it reads, where PostgreSQL's
+reads them as they were before.
+
 Fix: a referential action (CASCADE, SET NULL, SET DEFAULT) that updates
 referencing rows fired `AFTER UPDATE OF column` triggers whatever their
 columns; it fires those that name a referencing column.

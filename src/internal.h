@@ -1480,6 +1480,10 @@ typedef struct db_reach {
 
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
+    /* PostgreSQL's data-modifying WITH query (WITH x AS (DELETE ...)):
+     * changes; ran once this execution ran it (execute_delta runs it
+     * after the statement when nothing read it). */
+    int changes, ran;
     const char *view_key;          /* The view this derived table reads, if one. */
     struct db_match *match;        /* MATCH_RECOGNIZE over the query's rows. */
     db_reach_t *reach;             /* MATCH ANY's native search (graph_reach.c). */

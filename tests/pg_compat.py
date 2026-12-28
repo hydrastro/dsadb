@@ -6,7 +6,7 @@ nextval('s'), NEXT VALUE FOR s) in every way a row can take its default,
 their persistence, privileges, DROP SEQUENCE ... RESTRICT and CASCADE;
 defaults that are constant expressions ('x'::character varying,
 (0)::numeric, '{}'::text[]), now(), and array literals; x = ANY (array),
-an untyped string there read as array text;
+an untyped string there read as array text; data-modifying WITH queries;
 OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
 COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
 name; pg_catalog.f(...) and set_config.
@@ -654,12 +654,48 @@ def replica_identity(dsadb, cli, work):
                                  "|", "i", "(2", "rows)"], "restored")
 
 
+def changing_with(dsadb):
+    """WITH x AS (INSERT | UPDATE | DELETE ... RETURNING ...): each runs
+    once, read or not, with the statement that holds it."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE jobs (id INTEGER PRIMARY KEY, state TEXT, n INTEGER)", [])
+    case(db, "CREATE TABLE done (id INTEGER PRIMARY KEY, state TEXT, n INTEGER)", [])
+    case(db, "INSERT INTO jobs VALUES (1, 'new', 1), (2, 'new', 2), (3, 'old', 3), (4, 'old', 4)", [])
+    case(db, "WITH d AS (DELETE FROM jobs WHERE state = 'old' RETURNING *) SELECT count(*), sum(n) FROM d", [(2, 7)])
+    case(db, "SELECT id FROM jobs ORDER BY id", [(1,), (2,)])
+    case(db, "WITH moved AS (DELETE FROM jobs WHERE id = 2 RETURNING *) INSERT INTO done SELECT * FROM moved", [])
+    case(db, "SELECT * FROM done", [(2, "new", 2)])
+    case(db, "WITH u AS (UPDATE jobs SET n = n + 10 RETURNING id, n) SELECT id, n FROM u", [(1, 11)])
+    case(db, "WITH i AS (INSERT INTO jobs VALUES (5, 'new', 5) RETURNING id) SELECT id * 100 FROM i", [(500,)])
+    # Read twice, run once; read by the outer UPDATE; never read.
+    case(db, "WITH d AS (DELETE FROM jobs WHERE id = 5 RETURNING id) SELECT a.id, b.id FROM d AS a, d AS b", [(5, 5)])
+    case(db, "WITH u AS (UPDATE jobs SET state = 'run' WHERE id = 1 RETURNING state) "
+             "UPDATE done SET state = (SELECT state FROM u) WHERE id = 2", [])
+    case(db, "SELECT state FROM done", [("run",)])
+    case(db, "WITH gone AS (DELETE FROM done) SELECT 1", [(1,)])
+    case(db, "WITH gone AS (DELETE FROM done) SELECT * FROM gone", "without RETURNING")
+    case(db, "SELECT count(*) FROM done", [(0,)])
+    case(db, "WITH d(x, y) AS (UPDATE jobs SET n = 0 RETURNING id, state) SELECT x, y FROM d", [(1, "run")])
+    case(db, "WITH i AS (INSERT INTO jobs VALUES (1, 'dup', 0) ON CONFLICT (id) DO UPDATE SET n = 9 RETURNING n) "
+             "SELECT n FROM i", [(9,)])
+    # One statement: a failure undoes the change; a rollback too.
+    case(db, "WITH d AS (DELETE FROM jobs RETURNING id) SELECT 1 / (id - id) FROM d", "division by zero")
+    case(db, "SELECT count(*) FROM jobs", [(1,)])
+    case(db, "BEGIN", [])
+    case(db, "WITH d AS (DELETE FROM jobs RETURNING id) SELECT count(*) FROM d", [(1,)])
+    case(db, "ROLLBACK", [])
+    case(db, "SELECT count(*) FROM jobs", [(1,)])
+    case(db, "SELECT * FROM (WITH d AS (DELETE FROM jobs RETURNING *) SELECT * FROM d) AS s", "outermost")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
     work = tempfile.mkdtemp(prefix="dsadb-pg-")
     try:
         sequence_defaults(dsadb)
+        changing_with(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

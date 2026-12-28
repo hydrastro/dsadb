@@ -130,7 +130,8 @@ def rules():
     same(db, "SELECT LOG2(8), LOG2(1)", [(3.0, 0.0)])
     same(db, "SELECT CHAR(65) || CHAR(66), SPACE(0)", [("AB", "")])
     same(db, "SELECT DATABASE(), SCHEMA()", [("public", "public")])
-    same(db, "SELECT VERSION() LIKE 'DSA DB %'", [(True,)])
+    # PostgreSQL's version first, as tools parse it, then the commit.
+    same(db, "SELECT VERSION() LIKE 'PostgreSQL 16.0 (DSA DB %)'", [(True,)])
     same(db, "SELECT CURDATE() = CURRENT_DATE, GETDATE() IS NOT NULL, NEWID() <> NEWID()", [(True, True, True)])
     same(db, "SELECT ISNULL(NULL), ISNULL(0), ISNULL(NULL, 'x')", [(True, False, "x")])
     same(db, "SELECT PG_TYPEOF(1), PG_TYPEOF('a')", [("integer", "text")])

@@ -4533,6 +4533,8 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
         status = time_bound(s, d);
         if (status != DB_OK) return status;
     }
+    /* A WITH query that changes data runs once an execution. */
+    d->ran = 1;
     status = db_raw_bits(d->query, DB_RAW_REALS | DB_RAW_VALUES);
     if (status == DB_OK) status = db_execute_at(d->query, &s->clock_value);
     if (status == DB_OK && d->query->delta == DELTA_FINAL) {
@@ -10929,6 +10931,7 @@ static int temporary_only(db_stmt_t *stmt)
 static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     db_t *db;
+    db_derived_t *d;
     const db_batch_t *batch;
     db_status_t status;
     size_t mark;
@@ -10936,11 +10939,16 @@ static db_status_t execute_delta(db_stmt_t *stmt, const db_temporal_t *clock)
     db = stmt->db;
     implicit = begin_implicit(db);
     mark = ds_vec_size(&db->journal);
+    for (d = stmt->sources; d; d = d->next) d->ran = 0;
     stmt->delta_running = 1;
     status = db_execute_at(stmt, clock);
     stmt->delta_running = 0;
     while (status == DB_OK && (status = fetch_batch(stmt, &batch)) == DB_ROW) status = db_buffer_batch(stmt, batch);
     if (status == DB_DONE) status = DB_OK;
+    /* A data-modifying WITH query nothing read runs now, as PostgreSQL
+     * runs each once. */
+    for (d = stmt->sources; status == DB_OK && d; d = d->next)
+        if (d->changes && !d->ran) status = materialize_source(stmt, d, 0);
     status = end_implicit(db, implicit, mark, status);
     if (status != DB_OK) {
         db_reset(stmt);

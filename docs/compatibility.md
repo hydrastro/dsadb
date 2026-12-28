@@ -484,6 +484,10 @@ in simple and extended query modes. It starts a disposable server.
   the rows committed by INSERT, UPDATE and DELETE (`n_tup_ins`,
   `n_tup_upd`, `n_tup_del`; a rollback's are not counted), and the live
   and dead rows.
+- `version()` answers `PostgreSQL 16.0 (DSA DB commit)`, the version
+  `server_version` reports first, as tools parse it (SQLAlchemy reads the
+  numbers after `PostgreSQL`), and `current_schema()` is CURRENT_SCHEMA,
+  as SQLAlchemy asks for it when it connects.
 - `SHOW` and `current_setting` answer PostgreSQL's reports:
   `server_version`, `server_version_num`, `TimeZone` (the session's,
   also `SHOW TIME ZONE`), `DateStyle`, `standard_conforming_strings`,

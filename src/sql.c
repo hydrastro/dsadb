@@ -2873,10 +2873,12 @@ static int compat_call(parser_t *p, db_expr_t *expr)
     expect(p, TK_RPAREN);
     if (p->status != DB_OK) return 1;
     if (body && !*body) {
-        /* version(): the commit the library was built from. */
-        made = (char *)db_arena_alloc(p->stmt, strlen(db_version()) + 16);
+        /* version(): PostgreSQL's version (server_version's) first, as
+         * tools read it ("PostgreSQL 16.0 ..."), then the commit the
+         * library was built from. */
+        made = (char *)db_arena_alloc(p->stmt, strlen(db_version()) + 40);
         if (!made) { p->status = db_alloc_error(p->stmt->db); return 1; }
-        sprintf(made, "'DSA DB %s'", db_version());
+        sprintf(made, "'PostgreSQL 16.0 (DSA DB %s)'", db_version());
         body = made;
     }
     if (!body) {
@@ -5119,6 +5121,16 @@ static db_expr_t *prefix(parser_t *p)
         if (!expr->value.u.basic.text.data) { p->status = db_alloc_error(p->stmt->db); return NULL; }
         expr->value.u.basic.text.size = strlen(expr->value.u.basic.text.data);
         if (keyword(p, "current_role") && !p->stmt->db->session_role) expr->value.type = DB_NULL;
+        if (keyword(p, "current_schema")) {
+            /* PostgreSQL's function form too: current_schema(). */
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (look.token == TK_LPAREN) {
+                advance(&look);
+                if (look.token == TK_RPAREN) *p = look;
+            }
+        }
         advance(p);
     } else if (clock_keyword(p) != DB_NULL) {
         expr->op = OP_CLOCK;
@@ -12858,6 +12870,9 @@ static void bind_search_cycle(parser_t *p, db_derived_t *d, search_cycle_parse_t
 }
 
 /* WITH names precede the query. A FROM subquery takes its alias after it. */
+static db_derived_t *changing_source(parser_t *p, char **alias, char **names, size_t n);
+static void projection_list(parser_t *p);
+
 static db_derived_t *derived_source(parser_t *p, char **alias, int named, int recursive)
 {
     db_derived_t *d;
@@ -12875,6 +12890,8 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     }
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
+    if (named && p->status == DB_OK && (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete")))
+        return changing_source(p, alias, names, n);
     saved = p->recursion;
     sc = NULL;
     if (recursive) {
@@ -12938,6 +12955,60 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
         d->query->plan = plan;
     }
     return d;
+}
+
+/* WITH name AS (INSERT | UPDATE | DELETE ... [RETURNING ...]),
+ * PostgreSQL's data-modifying WITH query, in the outermost statement: a
+ * statement of its own that runs once when the outer one does, read or
+ * not, its RETURNING rows the query's (none without RETURNING). The two
+ * succeed or fail together, as a delta table's change and its query do
+ * (execute_delta). */
+static db_derived_t *changing_source(parser_t *p, char **alias, char **names, size_t n)
+{
+    db_derived_t *d, **tail;
+    db_stmt_t *outer;
+    if (p->in_function) { parse_fail(p, DB_TYPE, "a function cannot modify SQL data"); return NULL; }
+    if (p->query_depth) {
+        parse_fail(p, DB_SYNTAX, "a WITH query that changes data must be in the outermost statement");
+        return NULL;
+    }
+    if (++p->queries > 64) { parse_fail(p, DB_LIMIT, "too many nested queries"); return NULL; }
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (!d) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    d->changes = 1;
+    outer = p->stmt;
+    p->status = db_statement_new(outer->db, &d->query);
+    if (p->status != DB_OK) return NULL;
+    p->query_depth++;
+    p->stmt = d->query;
+    if (take_keyword(p, "insert")) {
+        insert_rows(p);
+        conflict_clause(p);
+    } else if (take_keyword(p, "update")) modify_rows(p, ST_UPDATE);
+    else {
+        expect_keyword(p, "delete");
+        modify_rows(p, ST_DELETE);
+    }
+    if (p->status == DB_OK && p->stmt->instead)
+        parse_fail(p, DB_TYPE, "a WITH query cannot change a view through INSTEAD OF triggers");
+    if (p->status == DB_OK && take_keyword(p, "returning")) {
+        p->stmt->returning = 1;
+        projection_list(p);
+    }
+    if (p->status == DB_OK) p->status = db_compile(p->stmt);
+    p->stmt = outer;
+    p->query_depth--;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    d->parameters = db_parameter_count(d->query);
+    if (d->query->uses_clock) p->stmt->uses_clock = 1;
+    p->stmt->has_delta = 1;
+    p->status = db_derived_schema(d, *alias, names, n);
+    return p->status == DB_OK ? d : NULL;
 }
 
 /* {OLD | NEW | FINAL} TABLE (data change): a data change delta table. */
@@ -13253,6 +13324,13 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
     if (p->status != DB_OK || (info && *info)) return name;
     for (d = p->scope; d && !qualified; d = d->outer) {
         if (!strcmp(name, d->table->name)) {
+            if (d->changes && !d->query->returning) {
+                /* A WITH query that changes data has rows to read only
+                 * through RETURNING, as in PostgreSQL. */
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, start,
+                                          "a WITH query that changes data without RETURNING has no rows to read");
+                return name;
+            }
             *source = d;
             if (d == p->recursion.cte) {
                 p->recursion.references++;
