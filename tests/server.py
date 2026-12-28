@@ -578,6 +578,38 @@ def drivers(psycopg, server):
     a.execute("SELECT 1")
     got = [(n.channel, n.payload, n.pid == b.info.backend_pid) for n in a.notifies(timeout=1, stop_after=3)]
     check(got, [("jobs", "one", True), ("jobs", "in a block", True), ("Mixed", "it's", True)], "notifications")
+    # pg_notify and NOTIFY in functions and triggers ride their statement
+    # or transaction: a savepoint rolled back and a failed statement drop
+    # theirs, a transaction's repeats come once, a sender hears itself.
+    b.execute("CREATE TABLE nt (id INTEGER)")
+    b.execute("CREATE FUNCTION nt_tell() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+              "PERFORM pg_notify('jobs', 'row ' || NEW.id); RETURN NEW; END $$")
+    b.execute("CREATE TRIGGER nt_tell AFTER INSERT ON nt FOR EACH ROW EXECUTE FUNCTION nt_tell()")
+    b.execute("CREATE FUNCTION nt_ping(n INTEGER) RETURNS INTEGER BEGIN NOTIFY jobs, 'ping'; RETURN n; END")
+    b.execute("SELECT pg_notify('jobs', 'two')")
+    b.execute("INSERT INTO nt VALUES (1), (2), (1)")
+    b.execute("SELECT nt_ping(id) FROM nt")
+    b.execute("BEGIN")
+    b.execute("SELECT pg_notify('jobs', 'once')")
+    b.execute("NOTIFY jobs, 'once'")
+    b.execute("SAVEPOINT s")
+    b.execute("NOTIFY jobs, 'undone'")
+    b.execute("ROLLBACK TO SAVEPOINT s")
+    b.execute("COMMIT")
+    try:
+        b.execute("SELECT pg_notify('jobs', 'failed'), 1 / 0")
+        check("ran", "failed", "a failed statement's notification")
+    except psycopg.Error as e:
+        check(e.sqlstate, "22012", "a failed statement's notification")
+    try:
+        b.execute("SELECT pg_notify('', 'x')")
+        check("ran", "refused", "an empty channel")
+    except psycopg.Error as e:
+        check(e.sqlstate, "22023", "an empty channel")
+    a.execute("SELECT pg_notify('jobs', 'mine')")
+    got = [(n.payload, n.pid == b.info.backend_pid) for n in a.notifies(timeout=1, stop_after=6)]
+    check(got, [("two", True), ("row 1", True), ("row 2", True), ("ping", True), ("once", True),
+                ("mine", False)], "pg_notify, functions and triggers")
     a.execute("UNLISTEN *")
     b.execute("NOTIFY jobs, 'after'")
     check([n.payload for n in a.notifies(timeout=0.3)], [], "UNLISTEN *")
@@ -1872,6 +1904,12 @@ def replication_extras(psycopg, program, root):
             check("listened", "refused", "LISTEN on a standby")
         except psycopg.Error as e:
             check(e.sqlstate, "25006", "LISTEN on a standby")
+        for sql in ("NOTIFY jobs", "SELECT pg_notify('jobs', 'x')"):
+            try:
+                r1.execute(sql)
+                check("notified", "refused", sql)
+            except psycopg.Error as e:
+                check(e.sqlstate, "25006", sql)
         # A cascaded replica follows s1.
         c1 = Server(program, os.path.join(root, "x-c1"), extra=replica_args(s1, "c1"))
         servers.append(c1)

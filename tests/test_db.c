@@ -1036,6 +1036,136 @@ static void test_transactions(void)
     close_db(db);
 }
 
+/* NOTIFY and pg_notify (notify.c): what db_notification_take gives, as
+ * "channel:payload@pid " each, the handle's own pid shown as 0. */
+static void take_notifications(db_t *db, char *out, size_t size)
+{
+    const char *channel, *payload;
+    const void *session;
+    char item[200];
+    long pid;
+    out[0] = '\0';
+    while (db_notification_take(db, &channel, &payload, &pid, &session)) {
+        sprintf(item, "%.60s:%.60s@%ld ", channel, payload, session ? pid : 0L);
+        if (strlen(out) + strlen(item) < size) strcat(out, item);
+    }
+}
+
+/* Nothing kept without a consumer; with one, commits send in commit
+ * order, a rollback, a rolled back savepoint and a failed statement drop,
+ * a transaction's repeats come once, each session's wait for its own
+ * transaction, functions' and triggers' ride their statement; and an
+ * allocation failure fails the NOTIFY alone. */
+static void test_notifications(void)
+{
+    db_t *db;
+    db_session_t *other;
+    db_stmt_t *stmt;
+    const db_batch_t *batch;
+    db_config_t config;
+    fault_allocator_t fault;
+    db_status_t status;
+    char got[1024];
+    size_t nth;
+    int sent;
+    db = open_db(NULL);
+    execute(db, "NOTIFY quiet, 'nobody takes it'");
+    CHECK(!db_notification_ready(db));
+    expect_error(db, "SELECT pg_notify('', 'x')", DB_RANGE);
+    expect_error(db, "SELECT pg_notify(repeat('c', 64), 'x')", DB_RANGE);
+    expect_error(db, "SELECT pg_notify('c', repeat('x', 8000))", DB_RANGE);
+    db_notify_consumer(db, 1);
+    execute(db, "NOTIFY jobs, 'one'");
+    execute(db, "SELECT pg_notify('jobs', 'two')");
+    CHECK(db_notification_ready(db));
+    take_notifications(db, got, sizeof(got));
+    CHECK(!strcmp(got, "jobs:one@0 jobs:two@0 "));
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'a'");
+    execute(db, "NOTIFY Jobs, 'a'");
+    execute(db, "SELECT pg_notify('jobs', 'a'), pg_notify('other', 'a'), pg_notify('jobs', NULL)");
+    execute(db, "SAVEPOINT s");
+    execute(db, "NOTIFY jobs, 'undone'");
+    execute(db, "ROLLBACK TO SAVEPOINT s");
+    expect_error(db, "SELECT pg_notify('jobs', 'failed'), 1 / 0", DB_RANGE);
+    CHECK(!db_notification_ready(db));
+    execute(db, "COMMIT");
+    take_notifications(db, got, sizeof(got));
+    CHECK(!strcmp(got, "jobs:a@0 other:a@0 jobs:@0 "));
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'gone'");
+    execute(db, "ROLLBACK");
+    expect_error(db, "SELECT pg_notify('jobs', 'failed'), 1 / 0", DB_RANGE);
+    CHECK(!db_notification_ready(db));
+    /* Functions and triggers: their statement's. */
+    execute(db, "CREATE TABLE t (id INTEGER)");
+    execute(db, "CREATE FUNCTION tell() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "PERFORM pg_notify('rows', 'row ' || NEW.id); RETURN NEW; END $$");
+    execute(db, "CREATE TRIGGER t_tell AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tell()");
+    execute(db, "CREATE FUNCTION ping(n INTEGER) RETURNS INTEGER BEGIN NOTIFY pings; RETURN n; END");
+    CHECK(execute(db, "INSERT INTO t VALUES (1), (2), (1)") == 3);
+    take_notifications(db, got, sizeof(got));
+    CHECK(!strcmp(got, "rows:row 1@0 rows:row 2@0 "));
+    stmt = prepare(db, "SELECT ping(id) FROM t");
+    CHECK(db_execute(stmt) == DB_OK);
+    while ((status = db_next(stmt, &batch)) == DB_ROW) continue;
+    CHECK(status == DB_DONE);
+    db_finalize(stmt);
+    take_notifications(db, got, sizeof(got));
+    CHECK(!strcmp(got, "pings:@0 "));
+    /* Sessions: each waits for its own transaction; commit order counts. */
+    CHECK(db_session_new(db, &other) == DB_OK);
+    CHECK(db_session_set_pid(other, 4242) == DB_OK);
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'handle'");
+    CHECK(db_session_use(db, other) == DB_OK);
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'other'");
+    execute(db, "COMMIT");
+    CHECK(db_session_use(db, NULL) == DB_OK);
+    execute(db, "COMMIT");
+    take_notifications(db, got, sizeof(got));
+    CHECK(!strcmp(got, "jobs:other@4242 jobs:handle@0 "));
+    CHECK(db_session_use(db, other) == DB_OK);
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'never'");
+    CHECK(db_session_use(db, NULL) == DB_OK);
+    CHECK(db_session_free(db, other) == DB_OK);
+    CHECK(!db_notification_ready(db));
+    /* PREPARE TRANSACTION refuses a transaction with notifications. */
+    db_set_max_prepared_transactions(db, 2);
+    execute(db, "BEGIN");
+    execute(db, "NOTIFY jobs, 'held'");
+    expect_error(db, "PREPARE TRANSACTION 'n'", DB_STATE);
+    execute(db, "ROLLBACK");
+    CHECK(!db_notification_ready(db));
+    close_db(db);
+    /* Allocation failures: the NOTIFY fails, and nothing half made stays. */
+    sent = 0;
+    for (nth = 1; nth < 40; nth++) {
+        memset(&fault, 0, sizeof(fault));
+        db_config_init(&config);
+        config.allocate = fault_allocate; config.release = fault_release;
+        config.allocator_user = &fault;
+        db = open_db(&config);
+        db_notify_consumer(db, 1);
+        execute(db, "BEGIN");
+        stmt = prepare(db, "NOTIFY jobs, 'maybe'");
+        fault.calls = 0; fault.fail_at = nth;
+        status = db_execute(stmt);
+        fault.fail_at = 0;
+        db_finalize(stmt);
+        CHECK(status == DB_OK || status == DB_NOMEM);
+        execute(db, "COMMIT");
+        take_notifications(db, got, sizeof(got));
+        CHECK(!strcmp(got, status == DB_OK ? "jobs:maybe@0 " : ""));
+        sent += status == DB_OK;
+        close_db(db);
+        CHECK(fault.blocks == 0);
+    }
+    CHECK(sent > 0);
+}
+
 static void test_write_allocation_failures(void)
 {
     fault_allocator_t fault;
@@ -8738,6 +8868,7 @@ int main(void)
     test_insert_targets();
     test_snapshots();
     test_transactions();
+    test_notifications();
     test_write_allocation_failures();
     test_live_allocations();
     test_live_index_allocations();

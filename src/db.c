@@ -315,6 +315,7 @@ db_status_t db_close(db_t *db)
      * its session first. */
     db_ssi_close(db);
     db_advisory_close(db);
+    db_notify_close(db);
     if (db->signals_ready) ds_vec_destroy(&db->signals);
     db->signals_ready = 0;
     db->session_named = NULL;
@@ -2070,6 +2071,7 @@ void db_reset(db_stmt_t *stmt)
 {
     if (stmt && stmt->stat_open) stat_close(stmt);
     reset_statement(stmt, 0);
+    if (stmt) db_notify_rows_done(stmt->db, 0);
 }
 
 void db_reset_keep(db_stmt_t *stmt)
@@ -3430,8 +3432,10 @@ static db_status_t check_execution(db_stmt_t *stmt)
         stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE))
         return db_fail_state(stmt->db, "2F002", DB_STATE, 0,
                              "modifying SQL-data not permitted: a function changes no data");
-    /* CALL itself writes nothing; what it runs is checked in turn. */
-    if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0)
+    /* CALL itself writes nothing; what it runs is checked in turn. Nor
+     * does NOTIFY (notify.c). */
+    if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0 &&
+        !(stmt->kind == ST_MAINTENANCE && stmt->rare && stmt->rare->notify_channel))
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
     /* A published table whose replica identity is NOTHING takes no update
      * or delete, as in PostgreSQL (logical.c). */
@@ -10711,7 +10715,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
     db_status_t status;
     db_cursor_t *moved;
     size_t position, mark, marks;
-    unsigned long advisory, ended;
+    unsigned long advisory, ended, notifications;
     int implicit, outside;
     db_t *db;
     if (!stmt) return execute_statement(stmt);
@@ -10808,6 +10812,7 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
                begin_implicit(db);
     marks = ds_vec_size(&db->marks);
     advisory = db_advisory_serial(db);
+    notifications = db_notify_serial(db);
     /* A serializable statement outside a transaction beside serializable
      * transactions: watched too, a write as a transaction of its own. */
     if (!db->execute_depth && !db->ssi && (implicit || !db->transaction) && autocommit_serializable(db, stmt)) {
@@ -10862,8 +10867,11 @@ static db_status_t execute_statement_tracked(db_stmt_t *stmt)
      * that waits (it runs again) none of its advisory lock changes. */
     if (status != DB_OK && !db->execute_depth) db_marks_truncate(db, marks);
     if (status == DB_BUSY && !db->execute_depth) db_advisory_undo(db, advisory, 0);
+    /* Nor a failed statement's notifications, nor one's that waits. */
+    if (status != DB_OK && !db->execute_depth) db_notify_undo(db, notifications);
     if (implicit) status = end_implicit(db, 1, 0, status);
     if (!db->execute_depth) db_advisory_statement_end(db);
+    if (status == DB_OK && !db->execute_depth) db_notify_statement_end(db);
     if (status != DB_OK && moved) moved->position = position;
     /* A commit, or a write outside a transaction that returns no rows: a
      * moment to rewrite a store whose log outgrew its data. */
@@ -11946,6 +11954,8 @@ static db_status_t next_counted(db_stmt_t *s, const db_batch_t **out)
 {
     db_status_t status;
     status = next_profiled(s, out);
+    /* Notifications the rows' functions made, outside a transaction. */
+    if (s && status != DB_ROW && status != DB_BUSY) db_notify_rows_done(s->db, status != DB_DONE);
     if (s && s->stat_committed && status != DB_ROW && status != DB_DONE && status != DB_BUSY) {
         s->stat_committed = 0;
         if (s->db->stat_commits) s->db->stat_commits--;

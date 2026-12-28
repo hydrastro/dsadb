@@ -293,6 +293,7 @@ static void release(db_t *db, db_session_t *s)
     if (s->transaction) db_txn_forget(db, s, &s->journal);
     db_marks_forget(db, s, &s->marks);
     db_advisory_forget(db, s);
+    db_notify_forget(db, s);
     if (s->snapshot_on) db_snapshot_forget(db, s);
     if (s->ssi) db_ssi_abort(db, s->ssi);
     s->ssi = NULL;

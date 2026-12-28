@@ -618,7 +618,7 @@ db_status_t db_prepare_transaction(db_stmt_t *stmt)
                              "maximum number of prepared transactions reached (max_prepared_transactions)");
     status = preparable(db);
     if (status != DB_OK) return status;
-    if (db->notifies_pending)
+    if (db->notifies_pending || db_notify_waiting(db))
         return db_fail_state(db, "0A000", DB_STATE, 0,
                              "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY");
     /* What COMMIT checks; a failure rolls the transaction back. */

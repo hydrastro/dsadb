@@ -632,7 +632,8 @@ enum {
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
     PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
-    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH, PGF_FUNCTION_IDENTITY
+    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH, PGF_FUNCTION_IDENTITY,
+    PGF_NOTIFY
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -2105,6 +2106,7 @@ typedef struct db_savepoint {
     size_t change_count;
     size_t mark_count;             /* The row locks taken before it (concurrency.c). */
     unsigned long advisory_serial; /* The advisory lock changes before it (advisory.c). */
+    unsigned long notify_serial;   /* The notifications made before it (notify.c). */
     size_t mode_count;             /* The SET CONSTRAINTS before it (reference.c). */
 } db_savepoint_t;
 enum { DELTA_NONE, DELTA_OLD, DELTA_NEW, DELTA_FINAL };
@@ -2326,6 +2328,7 @@ struct db {
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
     char instance[17];              /* dsadb.instance (db_store_instance), or "" until read. */
+    int cql_uuid_ready;             /* cql_uuid_rest (below) is made. */
     char *lineage;                  /* dsadb.history's text (db_identity_history), or NULL until read. */
     db_replication_fn replication;
     void *replication_user;
@@ -2449,7 +2452,9 @@ struct db {
      * and the clock sequence and node of this database's UUIDs. */
     unsigned long cql_ticks_hi, cql_ticks_lo;
     unsigned char cql_uuid_rest[8];
-    int cql_uuid_ready;
+    /* NOTIFY and pg_notify (notify.c): waiting for their transactions,
+     * and sent for the consumer; NULL until the first. */
+    struct db_notify *notify;
     /* cql_write_time(): the client's timestamp for the statement running,
      * in microseconds, when cql_write_set (CQL's protocol gives it). */
     unsigned long cql_write_hi, cql_write_lo;
@@ -2717,6 +2722,8 @@ typedef struct db_stmt_rare {
      * DEFAULT (transaction.c). */
     int custom_kind;
     char *custom_name, *custom_value;
+    /* NOTIFY channel, 'payload' (notify.c); the payload NULL for none. */
+    char *notify_channel, *notify_payload;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -5191,6 +5198,17 @@ db_status_t db_snapshot_conflicts(db_t *db, size_t mark);
 const db_edit_t *db_snapshot_last_edit(db_t *db, const db_table_t *t, size_t position);
 const ds_vec_t *db_snapshot_journal(db_t *db, size_t newest_first);
 db_status_t db_snapshot_rebase(db_t *db);
+/* NOTIFY and pg_notify (notify.c). */
+db_status_t db_notify(db_t *db, const char *channel, size_t channel_size, const char *payload, size_t payload_size);
+int db_notify_waiting(db_t *db);
+unsigned long db_notify_serial(const db_t *db);
+void db_notify_end_transaction(db_t *db, int committed);
+void db_notify_undo(db_t *db, unsigned long serial);
+void db_notify_statement_end(db_t *db);
+void db_notify_rows_done(db_t *db, int failed);
+void db_notify_forget(db_t *db, const void *owner);
+void db_notify_close(db_t *db);
+
 /* Advisory locks (advisory.c). */
 int db_advisory_function(const char *name, size_t args);
 int db_advisory_type(int code);

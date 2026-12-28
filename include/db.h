@@ -506,6 +506,17 @@ void db_set_max_prepared_transactions(db_t *db, long count);
 /* A host that queues NOTIFYs to send at commit (the server) says whether
  * the session in use has any: PREPARE TRANSACTION then refuses (0A000). */
 void db_set_notifies_pending(db_t *db, int pending);
+/* NOTIFY channel, 'payload' and pg_notify(channel, payload), in SQL,
+ * functions and triggers: once a consumer is on (a server's LISTEN, or
+ * the application's), each commit's notifications wait, in commit order,
+ * for db_notification_take. It gives the oldest, its text valid until the
+ * next call, its sender's pid (db_session_set_pid) and session (NULL: the
+ * handle's own), and 1; or 0 when none waits. A transaction's same
+ * channel and payload come once; a rollback's, those after a rolled back
+ * savepoint and a failed statement's never. */
+void db_notify_consumer(db_t *db, int on);
+int db_notification_ready(const db_t *db);
+int db_notification_take(db_t *db, const char **channel, const char **payload, long *pid, const void **session);
 /* A host that watches rows (the server's WATCH of Redis keys): at each
  * COMMIT of db, while the watch is on, fn sees each changed row of the
  * tables in schema, by its first column's bytes (a TEXT's or a BINARY's)

@@ -3286,6 +3286,7 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"has_database_privilege", PGF_HAS_DATABASE, 2, 3, DB_BOOLEAN},
     {"pg_has_role", PGF_HAS_ROLE, 2, 3, DB_BOOLEAN},
     {"pg_cancel_backend", PGF_CANCEL_BACKEND, 1, 1, DB_BOOLEAN},
+    {"pg_notify", PGF_NOTIFY, 2, 2, DB_TEXT},
     {"hashtext", PGF_HASHTEXT, 1, 1, DB_INTEGER},
     {"pg_is_in_recovery", PGF_IS_IN_RECOVERY, 0, 0, DB_BOOLEAN},
     {"pg_current_wal_lsn", PGF_CURRENT_WAL_LSN, 0, 0, DB_TEXT},
@@ -3573,7 +3574,7 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     code = (int)ins->value.u.basic.integer;
     db_value_clear(out);
     oid = ins->index ? oid_argument(&args[0]) : 0;
-    if (code != PGF_FORMAT_TYPE) {
+    if (code != PGF_FORMAT_TYPE && code != PGF_NOTIFY) {
         size_t k;
         for (k = 1; k < ins->index; k++)
             if (args[k].type == DB_NULL) return DB_OK;
@@ -3776,6 +3777,16 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     case PGF_REGTYPE:
         format_type(db, oid, -1, buffer);
         return text_result(s, buffer, out);
+    case PGF_NOTIFY:
+        /* NOTIFY's function (notify.c): a NULL channel is an empty one,
+         * as a NULL payload is, as PostgreSQL's. */
+        db_value_clear(out);
+        if (args[0].type == DB_NULL) return db_notify(db, "", 0, "", 0);
+        if (args[0].type != DB_TEXT || (args[1].type != DB_TEXT && args[1].type != DB_NULL))
+            return db_fail_state(db, "42883", DB_TYPE, 0, "pg_notify takes a channel and a payload of text");
+        return db_notify(db, args[0].u.basic.text.data, args[0].u.basic.text.size,
+                         args[1].type == DB_TEXT ? args[1].u.basic.text.data : "",
+                         args[1].type == DB_TEXT ? args[1].u.basic.text.size : 0);
     case PGF_CANCEL_BACKEND: case PGF_TERMINATE_BACKEND: {
         /* A request the server carries out after this statement: true when
          * a connection has that pid. */

@@ -607,11 +607,9 @@ typedef struct client {
     int copy_simple;                /* The COPY came in a simple query. */
     char *rest;                     /* A simple query's statements after the COPY. */
     int copy_error;                 /* Writing the data failed: the COPY fails at its end. */
-    /* LISTEN's channels; NOTIFYs of the open transaction, sent at COMMIT. */
+    /* LISTEN's channels (the engine keeps NOTIFY's until they commit). */
     char **channels;
     size_t channel_count;
-    buffer_t pending;               /* channel NUL payload NUL, ... */
-    int rolled_back;                /* The statement that ended the block was a ROLLBACK. */
     /* Concurrent transactions: an open transaction parks in the session
      * while other connections run. A statement that must wait for another
      * transaction (a row it locked) leaves its message unread (busy) until
@@ -2293,7 +2291,6 @@ static void complete_tag_of(client_t *c, db_stmt_t *stmt, statement_t *st, unsig
 static int use_session(server_t *s, client_t *c)
 {
     if (db_session_use(s->db, c->session) != DB_OK) return 0;
-    db_set_notifies_pending(s->db, c->pending.used != 0);
     return 1;
 }
 
@@ -2964,7 +2961,7 @@ static int suspended_portal(client_t *c)
 
 /* After a client's statement: it holds the database while a transaction
  * or a suspended result of its own is open. */
-static void end_notifies(server_t *s, client_t *c, int committed);
+static void deliver_notifications(server_t *s);
 
 /* A block's state on the engine threads let go: its block ended. */
 static void block_reset(client_t *c)
@@ -2978,6 +2975,8 @@ static void block_reset(client_t *c)
 
 static void settle_owner(server_t *s, client_t *c)
 {
+    /* What its commit sent goes out before its ReadyForQuery. */
+    deliver_notifications(s);
     /* An advisory lock let go: who waited for this connection runs. */
     if (db_advisory_releases(s->db) != s->advisory_seen) {
         s->advisory_seen = db_advisory_releases(s->db);
@@ -2993,10 +2992,7 @@ static void settle_owner(server_t *s, client_t *c)
     if (c->in_transaction) return;
     block_reset(c);
     wake_waiters(s, c);
-    /* The block ended: committed unless it had failed or rolled back. */
-    if (c->pending.used) end_notifies(s, c, !c->failed && !c->rolled_back);
     c->failed = 0;
-    c->rolled_back = 0;
 }
 
 /* An error in a transaction block fails it, as PostgreSQL's do. */
@@ -3009,7 +3005,7 @@ static void statement_failed(server_t *s, client_t *c)
 
 static int is_notify_word(const char *w)
 {
-    return !strcmp(w, "listen") || !strcmp(w, "unlisten") || !strcmp(w, "notify");
+    return !strcmp(w, "listen") || !strcmp(w, "unlisten");
 }
 
 /* An identifier at i (bare, lower case, or quoted) into out (64 bytes). */
@@ -3041,7 +3037,7 @@ static size_t channel_name(const char *sql, size_t n, size_t i, char *out)
 
 static long redis_deliver(server_t *s, const char *channel, size_t cn, const char *message, size_t mn);
 
-static void deliver(server_t *s, client_t *from, const char *channel, const char *payload)
+static void deliver(server_t *s, long pid, const char *channel, const char *payload)
 {
     client_t *c;
     size_t k, at;
@@ -3049,7 +3045,7 @@ static void deliver(server_t *s, client_t *from, const char *channel, const char
         for (k = 0; k < c->channel_count; k++)
             if (!strcmp(c->channels[k], channel)) {
                 at = begin(&c->held, 'A');
-                put_int32(&c->held, from->pid);
+                put_int32(&c->held, pid);
                 put_string(&c->held, channel);
                 put_string(&c->held, payload);
                 finish(&c->held, at);
@@ -3060,23 +3056,18 @@ static void deliver(server_t *s, client_t *from, const char *channel, const char
     (void)redis_deliver(s, channel, strlen(channel), payload, strlen(payload));
 }
 
-/* The transaction ended: its NOTIFYs go out after a commit. */
-static void end_notifies(server_t *s, client_t *c, int committed)
+/* The engine's notifications that commits sent (NOTIFY, pg_notify, in
+ * SQL, functions and triggers): to the connections that LISTEN, and to
+ * Redis's subscribers of the channel. */
+static void deliver_notifications(server_t *s)
 {
-    size_t i;
-    if (committed)
-        for (i = 0; i < c->pending.used; ) {
-            const char *channel, *payload;
-            channel = (const char *)c->pending.data + i;
-            payload = channel + strlen(channel) + 1;
-            deliver(s, c, channel, payload);
-            i = (size_t)(payload + strlen(payload) + 1 - (const char *)c->pending.data);
-        }
-    c->pending.used = 0;
-    db_set_notifies_pending(s->db, 0);
+    const char *channel, *payload;
+    long pid;
+    while (db_notification_ready(s->db) && db_notification_take(s->db, &channel, &payload, &pid, NULL))
+        deliver(s, pid, channel, payload);
 }
 
-/* LISTEN channel, UNLISTEN channel | *, NOTIFY channel [, 'payload']. */
+/* LISTEN channel, UNLISTEN channel | *. */
 static void notify_statement(server_t *s, client_t *c, const char *sql)
 {
     char w[32], channel[64];
@@ -3113,38 +3104,9 @@ static void notify_statement(server_t *s, client_t *c, const char *sql)
         command_complete(c, "UNLISTEN");
         return;
     }
-    {
-        /* The payload: a string literal after a comma. */
-        char *payload;
-        size_t o;
-        payload = (char *)malloc(n + 1);
-        if (!payload) return;
-        o = 0;
-        i = pgtext_skip_space(sql, n, i);
-        if (i < n && sql[i] == ',') {
-            i = pgtext_skip_space(sql, n, i + 1);
-            if (i < n && sql[i] == '\'') {
-                for (i++; i < n; i++) {
-                    if (sql[i] == '\'') {
-                        if (i + 1 < n && sql[i + 1] == '\'') i++;
-                        else break;
-                    }
-                    payload[o++] = sql[i];
-                }
-            }
-        }
-        payload[o] = '\0';
-        if (db_in_transaction(s->db)) {
-            put_bytes(&c->pending, channel, strlen(channel) + 1);
-            put_bytes(&c->pending, payload, o + 1);
-            db_set_notifies_pending(s->db, 1);
-        } else deliver(s, c, channel, payload);
-        free(payload);
-        command_complete(c, "NOTIFY");
-    }
 }
 
-/* The server's own statements: LISTEN, UNLISTEN, NOTIFY, ALTER SYSTEM. */
+/* The server's own statements: LISTEN, UNLISTEN, ALTER SYSTEM. */
 static void alter_system(server_t *s, client_t *c, const char *sql);
 
 static int is_server_command(char words[3][32])
@@ -3162,8 +3124,7 @@ static void server_statement(server_t *s, client_t *c, const char *sql)
     }
     if (db_is_standby(s->db) && strcmp(words[0], "unlisten")) {
         /* As PostgreSQL's hot standby: no notifications. */
-        send_error_fields(c, "ERROR", "25006", !strcmp(words[0], "listen") ? "cannot execute LISTEN during recovery" :
-                          "cannot execute NOTIFY during recovery", 0);
+        send_error_fields(c, "ERROR", "25006", "cannot execute LISTEN during recovery", 0);
         statement_failed(s, c);
         return;
     }
@@ -3623,7 +3584,6 @@ static int simple_statement(server_t *s, client_t *c, const char *sql, const cha
                 db_finalize(stmt);
             }
             c->failed = 0;
-            c->rolled_back = 1;
             command_complete(c, "ROLLBACK");
             settle_owner(s, c);
             return 1;
@@ -3750,7 +3710,6 @@ again:
     forget_protocol(s, c, words, NULL, NULL);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
-        c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
     }
     if (!strcmp(words[0], "declare")) open_declared(s, sql);
     settle_owner(s, c);
@@ -3853,7 +3812,6 @@ static int run_sql_text_from(server_t *s, client_t *c, const char *sql, int resu
             db_finalize(end_stmt);
         }
         c->failed = 0;
-        c->rolled_back = !ok;
         settle_owner(s, c);
     }
     if (!any) simple_message(c, 'I');
@@ -4428,7 +4386,6 @@ static void implicit_block_end(server_t *s, client_t *c)
         db_finalize(end_stmt);
     }
     c->failed = 0;
-    c->rolled_back = !ok;
 }
 
 /* As PostgreSQL runs a pipeline: the statements before a Sync are one
@@ -4528,7 +4485,6 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
             db_finalize(rollback);
         }
         c->failed = 0;
-        c->rolled_back = 1;
         command_complete(c, "ROLLBACK");
         settle_owner(s, c);
         return;
@@ -4616,7 +4572,6 @@ static void execute_message(server_t *s, client_t *c, const unsigned char *body,
     forget_protocol(s, c, words, p->source, p);
     if (!strcmp(words[0], "rollback") || !strcmp(words[0], "abort")) {
         c->failed = 0;
-        c->rolled_back = strcmp(words[1], "to") && strcmp(words[2], "to");
     }
     if (!strcmp(words[0], "declare")) open_declared(s, sql);
     settle_owner(s, c);
@@ -8281,7 +8236,6 @@ static void free_client(server_t *s, client_t *c)
     wake_waiters(s, c);
     while (c->channel_count) free(c->channels[--c->channel_count]);
     free(c->channels);
-    free(c->pending.data);
     free(c->copy_sql);
     free(c->rest);
     free(c->in.data);
@@ -8732,6 +8686,7 @@ static void server_stop_setup(server_t *s)
     db_set_report_source(s->db, NULL, NULL);
     db_set_activity_source(s->db, NULL, NULL);
     db_set_statement_source(s->db, NULL, NULL);
+    db_notify_consumer(s->db, 0);
     db_set_progress_handler(s->db, 0, NULL, NULL);
     for (k = 0; k < s->listener_count; k++) close(s->listeners[k]);
     if (s->socket_path[0]) (void)unlink(s->socket_path);
@@ -8855,6 +8810,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
     db_set_concurrent_builds(db, 1);
     db_set_activity_source(db, activity_of, &server);
     db_set_statement_source(db, statement_of, &server);
+    /* NOTIFY's notifications wait for the connections that LISTEN. */
+    db_notify_consumer(db, 1);
     /* Every 16384 steps of a statement: a CancelRequest stops it. */
     db_set_progress_handler(db, 16384, server_progress, &server);
     /* Replication and archiving: the change stream's records into the
@@ -9365,6 +9322,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
                     server.woken = 1;
                 } else if (left < wait_ms) wait_ms = (int)left;
             }
+        /* Notifications other protocols' commits sent (a trigger's). */
+        deliver_notifications(&server);
         /* Redis's blocking pops: keys that changed, deadlines passed. */
         redis_timers(&server, &wait_ms);
         if (server.woken) pending = 1;

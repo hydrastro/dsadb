@@ -700,8 +700,14 @@ in simple and extended query modes. It starts a disposable server.
   (`TEXT 'x'`, `JSONB '{}'`, `BOOLEAN 'true'`, `NUMERIC '1.5'`), and
   `date_part` is `double precision`.
 - Over the server: `LISTEN channel`, `UNLISTEN channel | *` and `NOTIFY
-  channel [, 'payload']`, delivered at once outside a transaction block,
-  at its COMMIT inside one and never after ROLLBACK; server-side cursors
+  channel [, 'payload']` or `pg_notify(channel, payload)`, in SQL,
+  functions, procedures, triggers and `DO` blocks alike: sent when their
+  statement ends outside a transaction block and at its COMMIT inside
+  one, in commit order; never after ROLLBACK, a rolled back savepoint or
+  a statement that failed; a transaction's same channel and payload once,
+  as PostgreSQL does. A channel has 1 to 63 bytes, a payload fewer than
+  8000 (22023). An application of the library takes them itself
+  (`db_notify_consumer`, `db_notification_take`); server-side cursors
   (psycopg's named cursors): a `DECLARE` opens its cursor as
   PostgreSQL's does, a cursor's columns are described like a portal's,
   and its query takes `$n` parameters.

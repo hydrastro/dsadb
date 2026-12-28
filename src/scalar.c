@@ -1674,7 +1674,8 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         }
         return DB_OK;
     }
-    if (op == OP_PG_CATALOG && ins->index && args[0].type != DB_NULL)
+    if (op == OP_PG_CATALOG && ins->index &&
+        (args[0].type != DB_NULL || ins->value.u.basic.integer == PGF_NOTIFY))
         return db_pg_function_call(stmt, ins, args, out);   /* format_type(oid, NULL) has a value. */
     if (op == OP_CQL) return db_cql_function_call(stmt, ins, args, out);   /* NULLs mean empty collections. */
     if (op == OP_RAISE_ERROR) {

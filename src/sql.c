@@ -3333,6 +3333,9 @@ static int pg_catalog_call(parser_t *p, db_expr_t *expr)
         parse_fail(p, DB_SYNTAX, "wrong argument count for a pg_catalog function");
         return 1;
     }
+    /* pg_notify: the statement's rows are made at once, as an advisory
+     * lock's are, so its notifications are known when it ends. */
+    if (code == PGF_NOTIFY) p->advisory = 1;
     db_value_clear(&expr->value);
     expr->value.u.basic.integer = code;
     return 1;
@@ -22129,6 +22132,24 @@ static void transaction_statement(parser_t *p)
         take_keyword(p, "savepoint");
         s->kind = ST_RELEASE; s->savepoint_name = identifier(p);
     } else if (take_keyword(p, "checkpoint")) s->kind = ST_CHECKPOINT;
+    else if (take_keyword(p, "notify")) {
+        /* PostgreSQL's NOTIFY channel [, 'payload'] (notify.c). */
+        db_stmt_rare_t *rare;
+        rare = parse_rare(p);
+        if (!rare) return;
+        rare->notify_channel = identifier(p);
+        rare->notify_payload = NULL;
+        if (p->status == DB_OK && p->token == TK_COMMA) {
+            advance(p);
+            if (p->token != TK_STRING || p->binary) {
+                parse_fail(p, DB_SYNTAX, "NOTIFY's payload is a string");
+                return;
+            }
+            rare->notify_payload = token_text(p, NULL);
+            advance(p);
+        }
+        s->kind = ST_MAINTENANCE;
+    }
     else if (keyword(p, "reset") && (followed_by(p, TK_END, "role") ||
                                      (followed_by(p, TK_END, "session") && !followed_by(p, TK_END, "characteristics")))) {
         /* RESET ROLE: SET ROLE NONE; RESET SESSION AUTHORIZATION: back to
@@ -25873,6 +25894,9 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         }
         n->end = scan_span(p, 0, 1);
         m->r->changes_schema = 1;
+    } else if (keyword(p, "notify")) {
+        /* PostgreSQL's NOTIFY channel [, 'payload'] (notify.c). */
+        n->end = scan_span(p, 0, 1);
     } else if (keyword(p, "execute")) {
         /* EXECUTE IMMEDIATE value: a statement made at run time (T652). */
         advance(p);

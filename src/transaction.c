@@ -514,6 +514,12 @@ db_status_t db_control(db_stmt_t *stmt)
     }
     if (stmt->kind == ST_SET_SCHEMA) return db_set_schema(db, stmt->cursor_name);
     if (stmt->kind == ST_MAINTENANCE && stmt->analyze) return db_analyze(db, stmt->analyze_names, stmt->analyze_count);
+    if (stmt->kind == ST_MAINTENANCE && stmt->rare && stmt->rare->notify_channel) {
+        const char *payload;
+        payload = stmt->rare->notify_payload ? stmt->rare->notify_payload : "";
+        return db_notify(db, stmt->rare->notify_channel, strlen(stmt->rare->notify_channel), payload,
+                         strlen(payload));
+    }
     if (stmt->kind == ST_MAINTENANCE && stmt->cursor_flags == 4) {
         /* ... OWNER TO: the object stays its schema owner's; the session
          * must be one that could change it. */
@@ -671,6 +677,7 @@ db_status_t db_control(db_stmt_t *stmt)
         mark.change_count = db->writer ? db_paged_pending(db) : ds_vec_size(&db->journal);
         mark.mark_count = ds_vec_size(&db->marks);
         mark.advisory_serial = db_advisory_serial(db);
+        mark.notify_serial = db_notify_serial(db);
         mark.mode_count = ds_vec_size(&db->constraint_modes);
         if (ds_vec_push(&db->savepoints, &mark) != DS_OK) return db_alloc_error(db);
         return DB_OK;
@@ -690,6 +697,7 @@ db_status_t db_control(db_stmt_t *stmt)
                     ds_vec_resize(&db->constraint_modes, found->mode_count, NULL);
                 /* Transaction-level advisory locks taken since go too. */
                 db_advisory_undo(db, found->advisory_serial, 1);
+                db_notify_undo(db, found->notify_serial);
                 n++; /* Retain the named savepoint for further rollbacks. */
             }
             ds_vec_resize(&db->savepoints, n, NULL);
