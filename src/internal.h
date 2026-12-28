@@ -2196,6 +2196,8 @@ void db_query_stats_free(db_t *db);
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
 unsigned long db_crc32_zeros(unsigned long crc, size_t size);
 unsigned long db_crc32_combine(unsigned long a, unsigned long b, size_t b_size);
+/* A snapshot page's payload, whose combination has its tables ready. */
+#define CRC_PAGE_PAYLOAD 4076
 /* A transaction's SETs: each changed setting's value before the first
  * and after the last plain (not LOCAL) one. */
 typedef struct db_settings_saved {

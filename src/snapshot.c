@@ -42,6 +42,8 @@ static int valid_qualifier(int type, int qualifier, int fraction)
 #define HEADER_BYTES 16
 #define CRC_OFFSET (DB_PAGE_BYTES - 4)
 #define PAYLOAD_BYTES (CRC_OFFSET - HEADER_BYTES)
+/* crc.c's tables for a page's checksum are for this payload. */
+typedef char payload_is_crc_page_payload[PAYLOAD_BYTES == CRC_PAGE_PAYLOAD ? 1 : -1];
 #define DISK_RANGE_ROWS 256
 #define KEY_SIGN 2147483648UL
 /* A 64-bit key: a BIGINT with its sign bit flipped (64-bit hosts). */

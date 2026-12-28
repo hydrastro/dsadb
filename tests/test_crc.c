@@ -54,6 +54,8 @@ int main(void)
         a_size = (seed >> 8) % 5000;
         seed = seed * 1103515245UL + 12345UL;
         b_size = (seed >> 8) % 5000;
+        /* A page's payload as B, as every commit combines: its tables. */
+        if (i % 3 == 0) b_size = CRC_PAGE_PAYLOAD;
         CHECK(db_crc32_combine(db_crc32(0, buf, a_size), db_crc32(0, buf + a_size, b_size), b_size) ==
               db_crc32(0, buf, a_size + b_size));
         checks++;
