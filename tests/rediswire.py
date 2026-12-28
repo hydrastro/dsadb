@@ -325,6 +325,20 @@ def hashes(c):
     check(c.call("HDEL", "h", "f1", "f2", "f3", "f4", "n", "x"), 6, "HDEL of every field")
     check(c.call("EXISTS", "h"), 0, "a hash of no fields is gone")
     check(c.call("HGETALL", "nope"), [], "HGETALL of no key")
+    # The connection guesses whether a field is there: an update first
+    # after writes of fields that were, an insert first after new ones.
+    check(c.call("HSET", "g", "a", "1", "b", "2"), 2, "HSET of a new hash")
+    for i in range(4):
+        check(c.call("HSET", "g", "a", str(i)), 0, "HSET of a field there")
+    check(c.call("HSET", "g", "a", "x", "c", "3", "b", "y"), 1, "HSET of fields there and new, the update first")
+    check(c.call("HSETNX", "g", "a", "no"), 0, "HSETNX of a field there")
+    check(c.call("HINCRBY", "g", "i", "2"), 2, "HINCRBY of a new field")
+    check(c.call("HINCRBY", "g", "i", "3"), 5, "HINCRBY of a field there")
+    for i in range(4):
+        check(c.call("HSET", "g", "n%d" % i, "v"), 1, "HSET of a new field")
+    check(c.call("HSET", "g", "a", "z", "d", "4"), 1, "HSET of fields there and new, the insert first")
+    check(c.call("HLEN", "g"), 9, "HLEN after the guesses")
+    check(c.call("HMGET", "g", "a", "b", "c", "d", "i"), [b"z", b"y", b"3", b"4", b"5"], "the fields guessed")
     c.call("HSET", "h2", "a", "1", "b", "2", "ab", "3")
     check(sorted(c.call("HSCAN", "h2", "0", "MATCH", "a*")[1]), [b"1", b"3", b"a", b"ab"], "HSCAN MATCH")
     check(str(c.call("HSET", "h2", "a")), "ERR wrong number of arguments for 'hset' command", "HSET of a field alone")
@@ -370,6 +384,7 @@ def sets(c):
     c.call("FLUSHDB")
     check(c.call("SADD", "s", "a", "b", "c", "a"), 3, "SADD")
     check(c.call("SADD", "s", "c", "d"), 1, "SADD of one new")
+    check(c.call("SADD", "s", "a", "c"), 0, "SADD of members there")
     check(sorted(c.call("SMEMBERS", "s")), [b"a", b"b", b"c", b"d"], "SMEMBERS")
     check(c.call("SISMEMBER", "s", "a"), 1, "SISMEMBER")
     check(c.call("SMISMEMBER", "s", "a", "z"), [1, 0], "SMISMEMBER")

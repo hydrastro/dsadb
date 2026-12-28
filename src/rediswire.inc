@@ -1336,6 +1336,34 @@ static int rd_expiry_option(rd_ctx_t *x, size_t *i, rd_expiry_t *e, const char *
     return 1;
 }
 
+/* A string or no key: one statement writes it, as an update of a
+ * string's row or a new row (with its deadline, ms, or none for -1);
+ * *changed 0 for a key of another kind, which the update leaves for the
+ * caller's way. */
+static db_status_t rd_set_string(rd_ctx_t *x, const rd_arg_t *key, const rd_arg_t *value, double until,
+                                 size_t *changed)
+{
+    char sql[320], stamp[80];
+    rd_param_t p[3];
+    db_status_t status;
+    *changed = 0;
+    rd_param_key(&p[0], key);
+    rd_param_blob(&p[1], value->p, value->n);
+    memset(&p[2], 0, sizeof(p[2]));
+    if (until >= 0) {
+        rd_stamp(until, stamp);
+        p[2].type = RP_STAMP;
+        p[2].p = stamp;
+    } else p[2].type = RP_NULL;
+    status = rd_ensure(x->s, x->c, x->db, RK_NONE);
+    if (status != DB_OK) return status;
+    rd_sql(sql, "INSERT INTO # (k, kind, v, until) VALUES (?, 'string', ?, ?) ON CONFLICT (k) DO UPDATE "
+           "SET v = excluded.v, until = excluded.until WHERE kind = 'string'", x->db, RK_STRING);
+    status = rd_run(x->s, x->c, sql, p, 3, NULL, NULL, changed);
+    if (status == DB_OK && *changed) rd_note(x->s, x->db, key);
+    return status;
+}
+
 static db_status_t rd_set(rd_ctx_t *x)
 {
     rd_expiry_t e;
@@ -1361,28 +1389,10 @@ static db_status_t rd_set(rd_ctx_t *x)
         }
     }
     if (!nx && !xx && !get && !e.keep) {
-        /* A string or no key: one statement writes it, as an update of a
-         * string's row or a new row; a key of another kind, which the
-         * update leaves, takes the way below. */
-        char sql[320], stamp[80];
-        rd_param_t p[3];
         size_t changed;
-        rd_param_key(&p[0], &x->argv[1]);
-        rd_param_blob(&p[1], x->argv[2].p, x->argv[2].n);
-        memset(&p[2], 0, sizeof(p[2]));
-        if (e.until >= 0) {
-            rd_stamp(e.until, stamp);
-            p[2].type = RP_STAMP;
-            p[2].p = stamp;
-        } else p[2].type = RP_NULL;
-        status = rd_ensure(x->s, x->c, x->db, RK_NONE);
-        if (status != DB_OK) return status;
-        rd_sql(sql, "INSERT INTO # (k, kind, v, until) VALUES (?, 'string', ?, ?) ON CONFLICT (k) DO UPDATE "
-               "SET v = excluded.v, until = excluded.until WHERE kind = 'string'", x->db, RK_STRING);
-        status = rd_run(x->s, x->c, sql, p, 3, NULL, NULL, &changed);
+        status = rd_set_string(x, &x->argv[1], &x->argv[2], e.until, &changed);
         if (status != DB_OK) return status;
         if (changed) {
-            rd_note(x->s, x->db, &x->argv[1]);
             rd_ok(x->c);
             return DB_OK;
         }
@@ -1573,6 +1583,11 @@ static db_status_t rd_mset(rd_ctx_t *x)
         }
     for (i = 1; i < x->argc; i += 2) {
         rd_key_t k;
+        size_t changed;
+        /* As SET writes a string or a new key, in one statement. */
+        status = rd_set_string(x, &x->argv[i], &x->argv[i + 1], -1, &changed);
+        if (status != DB_OK) return status;
+        if (changed) continue;
         status = rd_lookup(x->s, x->c, x->db, &x->argv[i], &k);
         rd_key_free(&k);
         if (status == DB_OK) status = rd_put_string(x, &x->argv[i], x->argv[i + 1].p, x->argv[i + 1].n, -1, k.kind);
@@ -2327,13 +2342,43 @@ static db_status_t rd_field(rd_ctx_t *x, const rd_arg_t *key, const rd_arg_t *fi
     return status;
 }
 
+/* How rd_put_field writes a field: an insert, then an update when it is
+ * there; an insert only (HSETNX); an update, for a field read as there;
+ * or, the hash having fields, the order the connection's last writes of
+ * such fields suggest: the update first after two that were there. */
+#define RD_FIELD_ANY 0
+#define RD_FIELD_NEW 1
+#define RD_FIELD_THERE 2
+#define RD_FIELD_GUESS 3
+
+/* The connection's guess (0 to 3) told whether a field was there. */
+static void rd_field_seen(client_t *c, int there)
+{
+    if (there && c->redis_fields < 3) c->redis_fields++;
+    else if (!there && c->redis_fields > 0) c->redis_fields--;
+}
+
+/* A hash's field set to v, *added 1 when it is new (mode RD_FIELD_*). */
 static db_status_t rd_put_field(rd_ctx_t *x, const rd_arg_t *key, const rd_arg_t *field, const char *v, size_t n,
-                                int only_new, size_t *added)
+                                int mode, size_t *added)
 {
     char sql[320];
     rd_param_t p[3];
     db_status_t status;
     size_t changed;
+    int first;
+    if (added) *added = 0;
+    first = mode == RD_FIELD_THERE || (mode == RD_FIELD_GUESS && x->c->redis_fields >= 2);
+    if (first) {
+        rd_sql(sql, "UPDATE @ SET v = ? WHERE k = ? AND f = ?", x->db, RK_HASH);
+        rd_param_blob(&p[0], v, n);
+        rd_param_key(&p[1], key);
+        rd_param_key(&p[2], field);
+        status = rd_run(x->s, x->c, sql, p, 3, NULL, NULL, &changed);
+        if (status != DB_OK) return status;
+        if (mode == RD_FIELD_GUESS) rd_field_seen(x->c, changed != 0);
+        if (changed) return DB_OK;
+    }
     rd_param_key(&p[0], key);
     rd_param_key(&p[1], field);
     rd_param_blob(&p[2], v, n);
@@ -2342,7 +2387,8 @@ static db_status_t rd_put_field(rd_ctx_t *x, const rd_arg_t *key, const rd_arg_t
     status = rd_run(x->s, x->c, sql, p, 3, NULL, NULL, &changed);
     if (status != DB_OK) return status;
     if (added) *added = changed;
-    if (changed || only_new) return DB_OK;
+    if (mode == RD_FIELD_GUESS && !first) rd_field_seen(x->c, changed == 0);
+    if (changed || mode == RD_FIELD_NEW) return DB_OK;
     rd_sql(sql, "UPDATE @ SET v = ? WHERE k = ? AND f = ?", x->db, RK_HASH);
     rd_param_blob(&p[0], v, n);
     rd_param_key(&p[1], key);
@@ -2380,11 +2426,13 @@ static db_status_t rd_hset(rd_ctx_t *x)
     }
     if (rd_prepare_kind(x, &x->argv[1], RK_HASH, &existed, &status) < 0) return status;
     for (total = 0, i = 2; i < x->argc; i += 2) {
-        status = rd_put_field(x, &x->argv[1], &x->argv[i], x->argv[i + 1].p, x->argv[i + 1].n, 0, &added);
+        status = rd_put_field(x, &x->argv[1], &x->argv[i], x->argv[i + 1].p, x->argv[i + 1].n,
+                              existed ? RD_FIELD_GUESS : RD_FIELD_ANY, &added);
         if (status != DB_OK) return status;
         total += added;
     }
-    status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)total);
+    /* No new field of a hash that had some: its count stands. */
+    if (total || !existed) status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)total);
     if (status != DB_OK) return status;
     if (multi) rd_ok(x->c);
     else rd_int(x->c, (long)total);
@@ -2397,8 +2445,8 @@ static db_status_t rd_hsetnx(rd_ctx_t *x)
     size_t added;
     int existed;
     if (rd_prepare_kind(x, &x->argv[1], RK_HASH, &existed, &status) < 0) return status;
-    status = rd_put_field(x, &x->argv[1], &x->argv[2], x->argv[3].p, x->argv[3].n, 1, &added);
-    if (status == DB_OK) status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)added);
+    status = rd_put_field(x, &x->argv[1], &x->argv[2], x->argv[3].p, x->argv[3].n, RD_FIELD_NEW, &added);
+    if (status == DB_OK && (added || !existed)) status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)added);
     if (status == DB_OK) rd_int(x->c, (long)added);
     return status;
 }
@@ -2668,8 +2716,9 @@ static db_status_t rd_hincrby(rd_ctx_t *x)
         n = (size_t)sprintf(text, "%ld", now);
     }
     rd_bytes_free(&v);
-    status = rd_put_field(x, &x->argv[1], &x->argv[2], text, n, 0, &added);
-    if (status == DB_OK) status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)added);
+    /* The field read above: an update of it, or an insert of a new one. */
+    status = rd_put_field(x, &x->argv[1], &x->argv[2], text, n, got ? RD_FIELD_THERE : RD_FIELD_ANY, &added);
+    if (status == DB_OK && (added || !existed)) status = rd_counted(x->s, x->c, x->db, &x->argv[1], (long)added);
     if (status == DB_OK) {
         if (floating) rd_bulk(x->c, text, n);
         else rd_int(x->c, now);
@@ -2861,26 +2910,45 @@ static db_status_t rd_push(rd_ctx_t *x)
     return status;
 }
 
-/* Up to count elements off a list's head (or tail), removed, into out. */
+/* Up to count elements of list k (its row read) from its head or tail,
+ * taken out, into out; one is taken and read in one statement. */
+static db_status_t rd_pop_known(rd_ctx_t *x, const rd_arg_t *key, const rd_key_t *k, long count, int tail,
+                                rd_list_t *out)
+{
+    db_status_t status;
+    long take, from, to;
+    take = count < k->n ? count : k->n;
+    if (take <= 0) return DB_OK;
+    from = tail ? k->hi - take + 1 : k->lo;
+    to = tail ? k->hi : k->lo + take - 1;
+    rd_list_free(out);
+    if (from == to) {
+        char sql[256];
+        rd_param_t p[2];
+        rd_list_init(out, 1, 0, 1);
+        rd_param_key(&p[0], key);
+        rd_param_long(&p[1], from);
+        rd_sql(sql, "DELETE FROM @ WHERE k = ? AND i = ? RETURNING v, i", x->db, RK_LIST);
+        status = rd_run(x->s, x->c, sql, p, 2, rd_list_row, out, NULL);
+        if (status == DB_OK && (out->failed || out->data.failed)) status = DB_NOMEM;
+    } else {
+        status = rd_list_read(x, key, from, to, k->n, tail, out);
+        if (status == DB_OK) status = rd_list_cut(x, key, from, to, k->n);
+    }
+    if (status == DB_OK) status = rd_list_bounds(x, key, tail ? k->lo : to + 1, tail ? from - 1 : k->hi);
+    return status;
+}
+
 static db_status_t rd_pop_some(rd_ctx_t *x, const rd_arg_t *key, long count, int tail, rd_list_t *out)
 {
     rd_key_t k;
     db_status_t status;
-    long take, from, to;
     int found;
     rd_list_init(out, 1, 0, 1);
     found = rd_want(x, key, RK_LIST, &k, &status);
     rd_key_free(&k);
     if (found <= 0) return found < 0 ? status : DB_OK;
-    take = count < k.n ? count : k.n;
-    if (take <= 0) return DB_OK;
-    from = tail ? k.hi - take + 1 : k.lo;
-    to = tail ? k.hi : k.lo + take - 1;
-    rd_list_free(out);
-    status = rd_list_read(x, key, from, to, k.n, tail, out);
-    if (status == DB_OK) status = rd_list_cut(x, key, from, to, k.n);
-    if (status == DB_OK) status = rd_list_bounds(x, key, tail ? k.lo : to + 1, tail ? from - 1 : k.hi);
-    return status;
+    return rd_pop_known(x, key, &k, count, tail, out);
 }
 
 /* LPOP and RPOP key [count]. */
@@ -2912,7 +2980,8 @@ static db_status_t rd_pop(rd_ctx_t *x)
         return DB_OK;
     }
     rd_list_init(&l, 1, 0, 1);
-    if (count) status = rd_pop_some(x, &x->argv[1], count, tail, &l);
+    /* The key's row read above: its bounds say what to take. */
+    if (count) status = rd_pop_known(x, &x->argv[1], &k, count, tail, &l);
     if (status == DB_OK) {
         if (counted) rd_array(x->c, l.count);
         for (i = 0; i < l.count; i++) {
@@ -3329,7 +3398,8 @@ static db_status_t rd_sadd(rd_ctx_t *x)
         if (status != DB_OK) return status;
         added += (long)changed;
     }
-    status = rd_counted(x->s, x->c, x->db, &x->argv[1], added);
+    /* No new member of a set that had some: its count stands. */
+    if (added || !existed) status = rd_counted(x->s, x->c, x->db, &x->argv[1], added);
     if (status == DB_OK) rd_int(x->c, added);
     return status;
 }

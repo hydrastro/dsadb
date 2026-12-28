@@ -701,8 +701,10 @@ typedef struct client {
      * RESP's version (2, or 3 after HELLO 3), the database SELECT chose,
      * the name CLIENT SETNAME gave, MULTI's state (1 open, 2 with a
      * command refused) and its queued commands, the keys WATCH watches,
-     * QUIT's close, the arguments read and its prepared statements. */
-    int redis, redis_proto, redis_db, redis_multi, redis_quit;
+     * QUIT's close, the arguments read and its prepared statements;
+     * whether its last writes of hashes' fields found them there (0 to 3,
+     * rd_put_field). */
+    int redis, redis_proto, redis_db, redis_multi, redis_quit, redis_fields;
     size_t redis_queued;
     char redis_name[64];
     struct rd_queued *redis_queue;
