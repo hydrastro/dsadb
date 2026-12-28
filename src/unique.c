@@ -435,16 +435,21 @@ int db_cell_identical(const db_value_t *a, const db_value_t *b)
     return 0;
 }
 
-/* A map keeps its keys' values, a string's pointing into its row: only a
- * key of values held whole (numbers, booleans) stays as it is when the
- * row's new version replaces the old one. */
+/* A map keeps its keys' values, a string's pointing into its row: a key
+ * stays as it is when the row's new version replaces the old one if its
+ * values are held whole (numbers, booleans) or its strings are the old
+ * version's own, which an UPDATE's new version shares (db_updated_row). */
 static int unique_same(const db_unique_t *u, const db_value_t *a, const db_value_t *b)
 {
     size_t i;
+    const db_value_t *x, *y;
     if (u->overlaps) return 0;
-    for (i = 0; i < u->count; i++)
-        if (db_is_string(a[u->columns[i]].type) || !db_cell_identical(&a[u->columns[i]], &b[u->columns[i]]))
-            return 0;
+    for (i = 0; i < u->count; i++) {
+        x = &a[u->columns[i]];
+        y = &b[u->columns[i]];
+        if (db_is_string(x->type) && x->u.basic.text.data != y->u.basic.text.data) return 0;
+        if (!db_cell_identical(x, y)) return 0;
+    }
     return 1;
 }
 

@@ -1890,7 +1890,7 @@ static db_status_t paged_conflict_row(db_stmt_t *s, db_value_t *incoming,
     if (status != DB_ROW) return status;
     edit.position = target[3];
     edit.before = scan->row;
-    status = db_upsert_image(s, change, &edit, incoming);
+    status = db_upsert_image(s, change, &edit, incoming, 0);
     if (status != DB_OK) return status;
     if (indexed_key(t, edit.before) != indexed_key(t, edit.after)) {
         status = db_paged_conflict(s, edit.after, &found);

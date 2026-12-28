@@ -889,16 +889,33 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
     return status;
 }
 
+/* An upsert's new image without the strings it shares with the old
+ * version of its row. */
+static void release_image(db_t *db, const db_value_t *before, db_value_t *after, size_t width)
+{
+    size_t i;
+    if (!after) return;
+    for (i = 0; i < width; i++)
+        if (!db_is_string(after[i].type) || after[i].u.basic.text.data != before[i].u.basic.text.data)
+            db_value_release(db, &after[i]);
+    db_free(db, after);
+}
+
 /* The same excluded row, assignments, coercions and constraints for
  * resident and paged conflicts. The caller owns a new image only on
- * DB_OK. DB_DONE means the conflict predicate declined this row. */
-db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming)
+ * DB_OK. DB_DONE means the conflict predicate declined this row. With
+ * share (no triggers), the image's unassigned cells are the old row's,
+ * strings too, as an UPDATE's are (db_updated_row); the caller releases
+ * it with release_image. */
+db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming,
+                            int share)
 {
     db_upsert_set_t *assignment;
     db_value_t input[2 * DB_MAX_COLUMNS], values[DB_MAX_COLUMNS], predicate;
     db_column_t *cols;
     db_status_t status;
     size_t i, width;
+    unsigned char set[(DB_MAX_COLUMNS + 7) / 8];
     width = ds_vec_size(&s->table->columns);
     cols = (db_column_t *)ds_vec_data(&s->table->columns);
     edit->after = NULL;
@@ -910,14 +927,27 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
         if (predicate.type == DB_NULL || !predicate.u.basic.integer) return DB_DONE;
     }
     memcpy(values, edit->before, width * sizeof(*values));
+    memset(set, 0, sizeof(set));
     for (assignment = s->upsert; assignment; assignment = assignment->next) {
         status = db_eval(s, assignment->program, input, &values[assignment->dst]);
         if (status != DB_OK) return status;
         change->assigned[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
+        set[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
     }
     edit->after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit->after));
     if (!edit->after) return db_alloc_error(s->db);
+    share = share && !s->triggers;
+    /* The generated columns are computed below: never shared. */
+    for (i = 0; i < DB_VSIZE(&s->table->generated); i++) {
+        size_t c;
+        c = ((const db_generated_t *)DB_VDATA(&s->table->generated))[i].column;
+        set[c / 8] |= (unsigned char)(1 << (c % 8));
+    }
     for (i = 0; i < width; i++) {
+        if (share && !(set[i / 8] & (1 << (i % 8)))) {
+            edit->after[i] = values[i];
+            continue;
+        }
         status = db_copy_cell(s->db, &cols[i], &values[i], &edit->after[i]);
         if (status != DB_OK) goto failed;
     }
@@ -935,7 +965,7 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     }
     return DB_OK;
 failed:
-    db_row_destroy(s->db, edit->after, width);
+    release_image(s->db, edit->before, edit->after, width);
     edit->after = NULL;
     return status;
 }
@@ -996,15 +1026,15 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     s->left_id = db_slot(t, *hit)->id;
     status = db_row_load(s->db, t, db_slot(t, edit.position), &edit.before);
     if (status != DB_OK) return status;
-    status = db_upsert_image(s, change, &edit, *incoming);
+    status = db_upsert_image(s, change, &edit, *incoming, 1);
     if (status != DB_OK) return status;
     if (ds_vec_push(&change->items, &edit) != DS_OK) {
-        db_row_destroy(s->db, edit.after, width);
+        release_image(s->db, edit.before, edit.after, width);
         return db_alloc_error(s->db);
     }
     if (db_rows_keyed(t) || db_compare_values(&edit.before[t->primary], &edit.after[t->primary])) {
         status = db_apply_edits(s->db, change, 0);
-        if (status != DB_OK) db_row_destroy(s->db, edit.after, width);
+        if (status != DB_OK) release_image(s->db, edit.before, edit.after, width);
         return status;
     }
     db_slot(t, edit.position)->stored = edit.after;

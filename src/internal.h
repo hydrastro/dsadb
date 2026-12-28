@@ -3797,7 +3797,8 @@ db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
 db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending);
-db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming);
+db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, const db_value_t *incoming,
+                            int share);
 db_status_t db_paged_upsert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
 db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out);

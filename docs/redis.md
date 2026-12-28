@@ -157,14 +157,14 @@ defaults (no fsync), requests a second (the medians of three runs):
 
 | Command | redis-server | dsadb, `always` | dsadb, `everysec` |
 | --- | ---: | ---: | ---: |
-| GET | 102,040 | 114,942 | 136,986 |
-| SET | 125,000 | 32,573 | 67,796 |
-| INCR | 108,695 | 33,557 | 61,162 |
-| LPUSH | 105,263 | 31,104 | 49,019 |
-| LPOP | 121,951 | 27,816 | 50,890 |
-| HSET | 106,382 | 27,700 | 50,377 |
-| LRANGE_100 | 78,431 | 10,598 | 10,822 |
-| MSET (10 keys) | 126,582 | 15,026 | 18,331 |
+| GET | 100,503 | 120,482 | 137,931 |
+| SET | 99,502 | 34,247 | 76,923 |
+| INCR | 105,820 | 32,154 | 67,797 |
+| LPUSH | 122,699 | 28,902 | 54,348 |
+| LPOP | 125,786 | 28,090 | 50,891 |
+| HSET | 130,719 | 29,326 | 58,824 |
+| LRANGE_100 | 101,523 | 11,635 | 11,587 |
+| MSET (10 keys) | 139,860 | 18,553 | 25,674 |
 
 Reads beat Redis's; a write is a transaction that is logged, and with
 `always` synced, before its reply, where Redis by default keeps the
