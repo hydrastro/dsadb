@@ -277,7 +277,11 @@ SQLite's
 UNIXEPOCH; and VERSION() and SCHEMA().
 PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
 strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$
-LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter; SET
+LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter (in
+any body, SQL/PSM ones too), parameters without names (`add(integer,
+integer)`, read as `$1` and `$2`, and shown without names in the
+catalogs), and `CREATE PROCEDURE p(...) LANGUAGE SQL AS $$ statements
+$$`, which runs them as `BEGIN ATOMIC ... END`; SET
 search_path TO ..., SET timezone TO ... and the session settings drivers
 send (client_encoding, application_name, SET NAMES, ...); CREATE
 UNLOGGED TABLE and table options (WITH (fillfactor = 70), TABLESPACE,

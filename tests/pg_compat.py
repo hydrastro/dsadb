@@ -1007,6 +1007,26 @@ def parameter_defaults(dsadb):
     case(db, "CREATE FUNCTION bad(a int DEFAULT 1, b int) RETURNS int AS 'SELECT a' LANGUAGE sql",
          "input parameters after one with a default value must also have defaults")
     case(db, "SELECT label()", "wrong number of function arguments")
+    # Parameters without names, read as $1, $2 ...; $n for any parameter,
+    # in SQL/PSM bodies too; SQL procedures with an AS body.
+    for sql in ("CREATE FUNCTION add(integer, integer) RETURNS integer AS 'select $1 + $2;' LANGUAGE SQL "
+                "IMMUTABLE RETURNS NULL ON NULL INPUT",
+                "CREATE FUNCTION times(integer, by_ integer DEFAULT 2) RETURNS integer RETURN $1 * by_",
+                "CREATE FUNCTION echo(word text) RETURNS text BEGIN ATOMIC RETURN $1 || word; END",
+                "CREATE PROCEDURE book_two(text, int DEFAULT 7) LANGUAGE SQL AS $$ "
+                "INSERT INTO ledger VALUES ($1, $2); INSERT INTO ledger VALUES ($1 || '2', $2 * 2); $$",
+                "CREATE PROCEDURE grow(n int) AS 'UPDATE ledger SET amount = amount + n' LANGUAGE sql"):
+        case(db, sql, [])
+    case(db, "SELECT add(1, 2), add(NULL, 1), times(4), times(4, by_ => 3), echo('ab')", [(3, None, 8, 12, "abab")])
+    case(db, "CALL book_two('cy')", [])
+    case(db, "CALL grow(10)", [])
+    case(db, "SELECT * FROM ledger ORDER BY who", [("ann", 11), ("bob", 15), ("cy", 17), ("cy2", 24)])
+    case(db, "SELECT proname, pg_get_function_arguments(oid) FROM pg_proc WHERE proname IN ('add', 'book_two', "
+             "'times') ORDER BY 1",
+         [("add", "integer, integer"), ("book_two", "text, integer DEFAULT 7"),
+          ("times", "integer, by_ integer DEFAULT 2")])
+    case(db, "SELECT ordinal_position, parameter_name FROM information_schema.parameters "
+             "WHERE specific_name = 'times' ORDER BY 1", [(1, None), (2, "by_")])
     db.close()
 
 

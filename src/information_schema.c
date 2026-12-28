@@ -824,6 +824,7 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
         v[3] = integer_value((long)i + 1);
         v[4] = text_value(sig->modes[i] == 3 ? "INOUT" : sig->modes[i] == 2 ? "OUT" : "IN");
         v[5] = text_value(sig->names[i]);
+        if (db_unnamed_parameter(sig->names[i], i)) db_value_clear(&v[5]);
         type_values(&sig->types[i], v + 6);
         db_value_clear(&v[10]);
         if (sig->default_text[i]) {

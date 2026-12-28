@@ -4530,6 +4530,8 @@ typedef struct db_signature {
 /* pg_language's oid of plpgsql (pg_catalog.c). */
 #define DB_PG_PLPGSQL_OID 13583
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
+/* Whether a routine's i-th parameter was written without a name: "$i+1". */
+int db_unnamed_parameter(const char *name, size_t i);
 /* Whether a view is updatable: columns or expressions of one table or
  * updatable view, with no grouping, DISTINCT or subquery. */
 db_status_t db_view_updatable(db_t *db, const db_table_t *view, int *updatable);

@@ -6805,6 +6805,13 @@ int db_is_procedure(const db_table_t *t)
     return t->view_text && !strncmp(t->view_text, "PROCEDURE ", 10);
 }
 
+int db_unnamed_parameter(const char *name, size_t i)
+{
+    char n[24];
+    sprintf(n, "$%lu", (unsigned long)i + 1);
+    return !strcmp(name, n);
+}
+
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out)
 {
     parser_t q;
@@ -7879,21 +7886,22 @@ static void plpgsql_body(parser_t *p, const char *body, size_t at, char **names,
     db_free(p->stmt->db, psm);
 }
 
-/* PostgreSQL's CREATE PROCEDURE name (parameters) [LANGUAGE plpgsql] AS
- * $$body$$ ...: the procedure written as SQL:2023's, its PL/pgSQL body
- * as SQL/PSM; NULL when it is no PL/pgSQL procedure. */
+/* PostgreSQL's CREATE PROCEDURE name (parameters) LANGUAGE {plpgsql | sql}
+ * AS $$body$$ ...: the procedure written as SQL:2023's, its PL/pgSQL body
+ * as SQL/PSM, its SQL statements as BEGIN ATOMIC ... END, and parameters
+ * without names "$1", "$2" ...; NULL when it is neither. */
 static char *postgres_procedure(parser_t *p)
 {
     parser_t look;
     text_buffer_t b;
     size_t depth, open, close, at;
     char *body, *out, *names[DB_MAX_COLUMNS];
-    int plpgsql;
+    int plpgsql, sql;
     look = *p;
     depth = 0;
     open = close = at = DB_NONE;
     body = NULL;
-    plpgsql = 0;
+    plpgsql = sql = 0;
     while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
         if (look.token == TK_LPAREN) {
             if (!depth && open == DB_NONE) open = look.start;
@@ -7908,17 +7916,36 @@ static char *postgres_procedure(parser_t *p)
             if (!body) { p->status = look.status; return NULL; }
         } else if (!depth && keyword(&look, "language")) {
             advance(&look);
-            if (!keyword(&look, "plpgsql")) return NULL;
-            plpgsql = 1;
+            if (keyword(&look, "plpgsql")) plpgsql = 1;
+            else if (keyword(&look, "sql")) sql = 1;
+            else return NULL;
         } else if (!depth && (keyword(&look, "begin") || keyword(&look, "return"))) return NULL;
         advance(&look);
     }
     if (look.status != DB_OK) { p->status = look.status; return NULL; }
-    if (!plpgsql || !body || close == DB_NONE) return NULL;
+    if ((!plpgsql && !sql) || !body || close == DB_NONE) return NULL;
     memset(&b, 0, sizeof(b));
     b.db = p->stmt->db;
     text_add(&b, p->sql + p->start, open - p->start);
     depth = plpgsql_params(p, open, close, &b, names);
+    if (sql) {
+        /* LANGUAGE SQL AS 'statements': BEGIN ATOMIC statements END. */
+        size_t n;
+        const char *from;
+        for (from = body; *from && space((unsigned char)*from); from++) {}
+        n = strlen(from);
+        while (n && space((unsigned char)from[n - 1])) n--;
+        text_put(&b, " BEGIN ATOMIC ");
+        text_add(&b, from, n);
+        text_put(&b, n && from[n - 1] == ';' ? " END" : "; END");
+    }
+    if (sql && p->status == DB_OK) {
+        if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+        out = db_arena_copy(p->stmt, b.data, b.size);
+        db_free(p->stmt->db, b.data);
+        if (!out) p->status = db_alloc_error(p->stmt->db);
+        return out;
+    }
     text_put(&b, " LANGUAGE PLPGSQL ");
     if (p->status == DB_OK) plpgsql_body(p, body, at, names, depth, DB_PLPGSQL_PROCEDURE, &b);
     if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
@@ -7977,6 +8004,23 @@ static char *trigger_function(parser_t *p, const char *body, size_t at, size_t o
     db_free(p->stmt->db, b.data);
     if (!out) p->status = db_alloc_error(p->stmt->db);
     return out;
+}
+
+/* Whether a parameter between open and close has no name, its type alone,
+ * as PostgreSQL allows. */
+static int unnamed_parameters(parser_t *p, size_t open, size_t close)
+{
+    text_buffer_t b;
+    char *names[DB_MAX_COLUMNS];
+    size_t n, i;
+    int found;
+    if (open == DB_NONE || close == DB_NONE) return 0;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    n = plpgsql_params(p, open, close, &b, names);
+    db_free(p->stmt->db, b.data);
+    for (i = 0, found = 0; p->status == DB_OK && i < n; i++) found |= names[i][0] == '"' && names[i][1] == '$';
+    return found;
 }
 
 /* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
@@ -8054,7 +8098,10 @@ static char *postgres_function(parser_t *p)
             }
         }
         if (keyword(&look, "return") || keyword(&look, "begin")) {
-            if (!foreign) goto none;
+            /* A standard body: rewritten only to name the parameters. */
+            if (!foreign && !unnamed_parameters(p, open, close)) goto none;
+            if (p->status != DB_OK) goto none;
+            foreign = 1;
             body_start = look.start;
             body_end = DB_NONE;
             break;
@@ -8162,7 +8209,13 @@ static char *postgres_function(parser_t *p)
         if (!out) p->status = db_alloc_error(p->stmt->db);
         return out;
     }
-    text_add(&b, p->sql + p->start, head_end - p->start);
+    if (open != DB_NONE && close != DB_NONE && close < head_end) {
+        /* Parameters without names are "$1", "$2" ..., which $n reads. */
+        char *names[DB_MAX_COLUMNS];
+        text_add(&b, p->sql + p->start, open - p->start);
+        plpgsql_params(p, open, close, &b, names);
+        text_add(&b, p->sql + close + 1, head_end - close - 1);
+    } else text_add(&b, p->sql + p->start, head_end - p->start);
     text_add(&b, traits.data ? traits.data : "", traits.size);
     db_free(p->stmt->db, traits.data);
     text_put(&b, " ");
@@ -25274,6 +25327,16 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
     memset(&m, 0, sizeof(m));
     m.p = &q;
     m.r = out;
+    for (i = 0; q.status == DB_OK && i < def->count; i++) {
+        /* $n names the n-th parameter too (PostgreSQL), behind its name. */
+        v = (db_psm_var_t *)psm_array(&m, 1, sizeof(*v));
+        if (!v) break;
+        sprintf(v->name, "$%lu", (unsigned long)i + 1);
+        v->type = def->types[i];
+        v->slot = i;
+        v->outer = m.scope;
+        m.scope = v;
+    }
     for (i = 0; q.status == DB_OK && i < def->count; i++) {
         v = (db_psm_var_t *)psm_array(&m, 1, sizeof(*v));
         if (!v) break;

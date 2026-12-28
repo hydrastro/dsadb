@@ -2032,7 +2032,7 @@ static db_status_t function_text(db_t *db, long oid, int result, char *out, size
             if (i) strcat(out, ", ");
             if (sig->procedure && sig->modes[i] == 2) strcat(out, "OUT ");
             if (sig->procedure && sig->modes[i] == 3) strcat(out, "INOUT ");
-            if (sig->names[i][0]) {
+            if (sig->names[i][0] && !db_unnamed_parameter(sig->names[i], i)) {
                 put_ident(out, sig->names[i]);
                 strcat(out, " ");
             }
