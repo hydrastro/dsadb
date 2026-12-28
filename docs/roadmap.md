@@ -26,7 +26,7 @@ parentheses, such as S05, name tasks in the project's planner.
 
 | Track | Current implementation and evidence | Gate before expanding |
 | --- | --- | --- |
-| SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Expand clause-by-clause checks, especially for feature IDs declared supported without an executable sample. |
+| SQL & embedded | C89 C library, SQL shell, Python module, and a sampled SQL/CLI implementation. The capability report checks specific statements and compares published metadata with executable probes. | Every feature ID declared supported has an executable sample (RV25). Deepen them clause by clause (boundaries, errors, an independent implementation's answers), and the ten IDs declared unsupported. |
 | Storage & recovery | Resident/live stores with WAL, indexed snapshots, and restricted paged writers that compact online while readers keep the files they opened. Live stores encrypted page by page (ChaCha20-Poly1305) when made with a key, with their temporary files and their archive of changes sealed too, and their data files' pages compressed (LZ4) when made so. Whole-script restore covers scoped ordinary UNIQUE indexes, foreign keys and expression/partial indexes. Paged read replay supports layout changes when no old slots need decoding. | Broaden atomic replay beyond the tested DDL, and define nonempty row-layout evolution. Test restore separately from crash recovery. |
 | Property graph | `CREATE PROPERTY GRAPH` over tables, `GRAPH_TABLE` with labeled hops in either direction, quantified paths (`{m,n}`), path modes (`TRAIL`, `ACYCLIC`, `SIMPLE`) and searches (`ANY k`, `ALL SHORTEST`, `SHORTEST k [GROUPS]`), and [GQL](gql.md)'s queries (several `MATCH`es, `OPTIONAL MATCH`, `FILTER`, `LET`, label expressions and unlabeled elements over every label that fits, `NEXT`, composite queries) and data changes compiled to the same plans. `MATCH ANY` and `ANY SHORTEST` over integer keys run a native breadth-first search on a compressed adjacency, laid out from an index on the edges that writes keep when there is one, reading only the edges a search reaches, else built per query. Aggregates in COLUMNS read a quantified edge's group per path, in path order (`ARRAY_AGG(e.id)`: the edges each path took). Projections use the caller's grants and row policies. A RETURN after changes reads the graph as they left it, and a part after `NEXT` may change it. | A table is one label: `SET` of another label is refused. No full SQL/PGQ or GQL conformance claim. |
 | SQL/JSON | Bounded text-based JSON readers, shape predicates, decoded-key uniqueness and TEXT `JSON_ARRAY`/`JSON_OBJECT`. An explicit TEXT `FORMAT JSON` value validates and embeds one document; `JSON_SERIALIZE` returns the validated token as TEXT or BLOB. | Broader paths, binary input and native JSON remain separate; full SQL/JSON feature families are not claimed. |
@@ -232,18 +232,6 @@ privileges and policies and ranks exactly.
 
 ### Storage and transactions
 
-- **Incremental index maintenance (S03, S04).** Changed slot and primary
-  key metadata [move to pages](paged-writer.md#the-change-tail-on-pages)
-  as the tail grows, so replay memory stays bounded, and VACUUM on a
-  paged writer [compacts online](paged-writer.md#online-compaction): the
-  new base and its tree go into the store's next generation of files,
-  published by one rename, while readers keep the generation they
-  opened and its files go when they close; `compact_ratio` runs it by
-  itself, and a kill at any step leaves one generation. A writer goes on
-  committing through `VACUUM (BACKGROUND)`, and in the server a plain
-  [VACUUM](server.md#vacuum-while-others-write) compacts in the
-  background while the other connections commit, the statement waiting
-  for the switch (`VACUUM FULL` is the ordinary one).
 - **Transactions larger than memory (S05).** The paged writer spills its
   private payloads, a large statement stages its rows
   [a batch at a time](paged-writer.md#transactions-larger-than-the-memory-limit)
@@ -271,24 +259,15 @@ privileges and policies and ranks exactly.
   ([in the background](paged-writer.md#flushes-in-the-background)): the
   slowest of those thousand commits took 86 ms instead of 207 ms. Left:
   resident tables larger than memory taking runs too.
-- **Background compaction (W06).** A resident store's automatic
-  compaction [runs in a forked child](live-storage.md#compact-in-the-background)
-  while the writer goes on committing; the writer then copies the commits
-  made meanwhile, renumbered as the image numbers slots, and switches to
-  the new files: on 1.5 million rows the update it kept waiting 435 ms now
-  waits 8 ms at the fork and 1 ms at the switch. The server compacts so
-  too: the change stream carries the renumbering (a record of its own),
-  which replicas apply and keep in their stores, archives and
-  replication slots keep, and engine threads' copies follow. A paged
-  writer compacts so too: its tails in memory stay the child's, and the
-  commits copied after the image replay as they are copied onto copies of
-  its tables, which the switch hands over with the new index (on 1.5
-  million rows, 1.39 s of waiting became 9 ms at the start and 1.9 ms at
-  the switch, after 15,950 commits).
-- **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
-  take inserts only. Let them take updates and deletes too, the versions
-  they replace kept as history and every change hashed in commit order,
-  as SQL Server's updatable ledger tables do.
+- **Paged reads of rare terms and short ranges.** An indexed snapshot
+  read without [`paged_secondary`](paged-secondary.md) finds a rare text
+  term by reading every row's page, and short range counts and whole-table
+  sums run several times slower than SQLite's file does. With
+  `paged_secondary` on at the writer and the reader, the rare term comes
+  from its postings instead, for about twice the file and many times the
+  build. Left: counts from the postings alone where the index proves the
+  match, row reads grouped by page, a cheaper secondary build, and then
+  the default.
 
 ### Server and replication
 
@@ -322,22 +301,6 @@ privileges and policies and ranks exactly.
 
 ### Query engine and analytics
 
-- **Incremental materialized views (A04, X04).** [Incremental views](sql.md#incremental-materialized-views)
-  are kept by each statement from the rows it changed, recomputing only
-  the groups a change cannot adjust, and over time buckets they are
-  continuous aggregates (A05); with HAVING, each group a change touches
-  is made again, and `incremental_maintenance = commit` keeps them once
-  per transaction; self-joins and outer joins are kept too (a change on
-  an outer join's NULL side runs the query again), and a cube's
-  [aggregates](mdx.md#aggregates) are such views, which MDX reads in
-  the facts' place when one holds a query's cells.
-- **Faster cubes (QE14).** A cube's [aggregates](mdx.md#aggregates)
-  answer the cells they hold; other cells over a large fact table are
-  read from the facts grouped by their dimensions' keys, which column
-  mirrors answer a column at a time, and mapped to members in memory
-  (revenue by region over a million facts: 9 ms instead of 110). Levels
-  that are expressions over the fact's own columns still group through
-  the rows.
 - **Hybrid planning (H05).** The candidate list is now
   [chosen by cost](hybrid-search.md#choosing-a-candidate-list), the text
   posting's length read from the index's term counts, and
@@ -350,9 +313,11 @@ privileges and policies and ranks exactly.
   1.87x now). Left: the crossover between retaining changed points and
   rebuilding the tree, and the SQLite window comparisons extended to
   native text and geometry operators in other engines.
-- **SIMD loops (X01).** Behind a compile flag, for column aggregates and
-  vector distances, with the portable loop as the reference that
-  differential tests compare against. No GPU.
+- **Index ranges after an equal prefix (EP01).** The planner bounds an
+  index by its first column only, so `WHERE k = ? AND i BETWEEN ...` reads
+  all of `k`'s entries, and `ORDER BY` the next column under a `LIMIT`
+  sorts them (a timeline's `WHERE user = ? ORDER BY at DESC LIMIT 20`,
+  a sorted set's range in [Redis](redis.md)).
 
 ### Languages
 
@@ -381,6 +346,69 @@ privileges and policies and ranks exactly.
   paths, and a RETURN after a MATCH reads the elements its INSERTs make,
   keys drawn from their sequences when the maps give none. A NEXT after a
   RETURN that follows changes remains.
+- **Redis's other commands (LK02).** Bitmaps, HyperLogLog (DSA has
+  one), the sorted sets' unions and intersections, `LMPOP` and `ZMPOP`
+  ([not here yet](redis.md#not-here)).
+
+## Done since the plan was made
+
+What is left of these is in their text.
+
+- **Incremental index maintenance (S03, S04).** Changed slot and primary
+  key metadata [move to pages](paged-writer.md#the-change-tail-on-pages)
+  as the tail grows, so replay memory stays bounded, and VACUUM on a
+  paged writer [compacts online](paged-writer.md#online-compaction): the
+  new base and its tree go into the store's next generation of files,
+  published by one rename, while readers keep the generation they
+  opened and its files go when they close; `compact_ratio` runs it by
+  itself, and a kill at any step leaves one generation. A writer goes on
+  committing through `VACUUM (BACKGROUND)`, and in the server a plain
+  [VACUUM](server.md#vacuum-while-others-write) compacts in the
+  background while the other connections commit, the statement waiting
+  for the switch (`VACUUM FULL` is the ordinary one).
+- **Background compaction (W06).** A resident store's automatic
+  compaction [runs in a forked child](live-storage.md#compact-in-the-background)
+  while the writer goes on committing; the writer then copies the commits
+  made meanwhile, renumbered as the image numbers slots, and switches to
+  the new files: on 1.5 million rows the update it kept waiting 435 ms now
+  waits 8 ms at the fork and 1 ms at the switch. The server compacts so
+  too: the change stream carries the renumbering (a record of its own),
+  which replicas apply and keep in their stores, archives and
+  replication slots keep, and engine threads' copies follow. A paged
+  writer compacts so too: its tails in memory stay the child's, and the
+  commits copied after the image replay as they are copied onto copies of
+  its tables, which the switch hands over with the new index (on 1.5
+  million rows, 1.39 s of waiting became 9 ms at the start and 1.9 ms at
+  the switch, after 15,950 commits).
+- **Updatable ledger tables (L02).** [Ledger tables](sql.md#ledger-tables)
+  are append-only (`ledger = on`), or [updatable](sql.md#updatable-ledger-tables)
+  (`ledger = updatable`): UPDATE, DELETE, MERGE and upserts keep every
+  version a row had in an append-only history table beside it, each
+  statement's changes in ROW_ID order and nothing of work rolled back
+  (`tests/ledger_updatable.py`).
+- **Incremental materialized views (A04, X04).** [Incremental views](sql.md#incremental-materialized-views)
+  are kept by each statement from the rows it changed, recomputing only
+  the groups a change cannot adjust, and over time buckets they are
+  continuous aggregates (A05); with HAVING, each group a change touches
+  is made again, and `incremental_maintenance = commit` keeps them once
+  per transaction; self-joins and outer joins are kept too (a change on
+  an outer join's NULL side runs the query again), and a cube's
+  [aggregates](mdx.md#aggregates) are such views, which MDX reads in
+  the facts' place when one holds a query's cells.
+- **Faster cubes (QE14).** A cube's [aggregates](mdx.md#aggregates)
+  answer the cells they hold; other cells over a large fact table are
+  read from the facts grouped by their dimensions' keys, which column
+  mirrors answer a column at a time, and mapped to members in memory
+  (revenue by region over a million facts: 9 ms instead of 110). Levels
+  that are expressions over the facts' own columns (a degenerate
+  dimension) group in the same query beside such dimensions. The join
+  still runs for a hierarchy that is not a dimension table with one
+  integer key, a key of another type (DECIMAL, DOUBLE PRECISION, text),
+  more than 65,536 key combinations, or a degenerate dimension alone
+  ([when keys group](mdx.md#aggregates)).
+- **SIMD loops (X01).** Behind a compile flag, for column aggregates and
+  vector distances, with the portable loop as the reference that
+  differential tests compare against. No GPU.
 - **Binary documents (D01).** [JSONB](sql-json.md#jsonb) columns keep
   documents in a versioned, canonical binary form (`src/jsonb.c`),
   printed, compared and ordered as PostgreSQL's jsonb, through every

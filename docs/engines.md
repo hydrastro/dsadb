@@ -19,7 +19,8 @@ SELECT engine, model, answers, cost, in_build FROM dsadb_engines;
 | r-tree | spatial |
 | hybrid search | range, text and point candidates before vector ranking |
 | interval tree | application-time periods |
-| exact vector scan, approximate vectors | vectors |
+| exact vector scan, hnsw graph | vectors in SQL ([HNSW indexes](sql.md#hnsw-indexes); `USING ivfflat` gets the same graph) |
+| vector signatures | the C library's [native cosine candidates](vector-ann.md) |
 | graph csr, recursive query | graphs ([GQL](gql.md), GRAPH_TABLE) |
 | documents | the [Document API](documents.md), compiled into SQL |
 | wide column | [CQL](cql.md), compiled into SQL over tables with a key layout |
@@ -169,8 +170,10 @@ the HNSW graph, a scan and the filter's own index (a distance priced by
 the vector's values); `EXPLAIN (COSTS)`
 shows each table's engine and estimate. Still on fixed rules: when the
 native graph search replaces the recursive query, and the vector
-decision for a filter whose share the statistics cannot give, such
-as a function or a range bound by an unknown parameter. For literal
+decision for a filter whose share the statistics cannot give, such as
+a function's. A range bound by a parameter is not such a filter: its
+share is weighed again for the values bound when the statement runs
+(`CHEAPER FOR THE BOUND VALUES` in EXPLAIN). For literal
 comparisons, IN lists and BETWEEN, vector planning uses the same
 frequencies and histogram bounds as `EXPLAIN (COSTS)`. A single indexed
 INTEGER list proven to cover one interval of 2 to 4,096 values uses

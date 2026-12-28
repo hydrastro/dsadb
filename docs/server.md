@@ -1419,8 +1419,9 @@ a change's position can, as every change has one of its own.
   written with it, and its messages count on from the first of their
   spans, so each still has a place of its own and they keep their order
   (`tests/pgoutput.py` streams a commit and a prepared transaction of
-  70,000 changes each, confirms inside both spans and at the end, and
-  restarts). A commit written by an earlier build keeps the positions it
+  70,000 changes each, which take two spans, and of 140,000, which take
+  three, confirms inside the spans and at the end, and restarts). A
+  commit written by an earlier build keeps the positions it
   had, its changes past place 65,535 sharing that last one; a store with
   a commit of more spans than one needs this build or a later one to
   open. Begin carries the commit's LSN. `pg_current_wal_lsn()`, a slot's `confirmed_flush_lsn`

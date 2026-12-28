@@ -54,7 +54,19 @@ static const db_engine_t engines[] = {
      1
 #endif
     },
-    {"approximate vectors", "vector", "k nearest by signatures, then exact distances on the candidates",
+    {"hnsw graph", "vector",
+     "ORDER BY a distance LIMIT k through an hnsw index (ivfflat's declarations get the same graph): approximate, "
+     "its candidates' distances exact",
+     "max(hnsw_ef_search, k / share) * (16 * cost_distance + cost_index_row)",
+#ifdef DSADB_OMIT_VECTOR
+     0
+#else
+     1
+#endif
+    },
+    {"vector signatures", "vector",
+     "the C library's native candidates (db_vector_knn_build): k nearest by signatures, then exact distances "
+     "on the candidates",
      "candidates * dimensions",
 #ifdef DSADB_OMIT_VECTOR
      0

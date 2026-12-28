@@ -32,7 +32,8 @@ expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'graph csr';"
 expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'r-tree';"
 # An engine reported in the build answers its query; one left out refuses it.
 expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'exact vector scan';"
-expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'approximate vectors';"
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'hnsw graph';"
+expect 'FALSE' "SELECT in_build FROM dsadb_engines WHERE engine = 'vector signatures';"
 expect '0A000' "CREATE TABLE e(id INTEGER PRIMARY KEY, v VECTOR(2));
 SELECT id FROM e ORDER BY v <-> '[1,1]'::vector LIMIT 1;"
 expect 'TRUE' "SELECT in_build FROM dsadb_engines WHERE engine = 'column copy';"
