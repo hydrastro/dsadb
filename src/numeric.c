@@ -109,10 +109,26 @@ static void divide(const magnitude_t *a, const magnitude_t *b, magnitude_t *q, m
 int (db_is_wide)(int type) { return type == DB_BIGINT || type == DB_DECIMAL; }
 int (db_is_numeric)(int type) { return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE; }
 
+/* The highest nonzero base-100 pair of a packed number, -1 for zero: most
+ * values are small, and their high pairs are zero a word at a time. */
+static int top_pair(const db_value_t *v)
+{
+    unsigned long word;
+    int i;
+    i = DB_PRECISION / 2 - 1;
+    while (i + 1 >= (int)sizeof(word)) {
+        memcpy(&word, v->u.num.pair + i + 1 - sizeof(word), sizeof(word));
+        if (word) break;
+        i -= (int)sizeof(word);
+    }
+    while (i >= 0 && !v->u.num.pair[i]) i--;
+    return i;
+}
+
 static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scale)
 {
     unsigned long n;
-    int i;
+    int i, top;
     if (v->type == DB_INTEGER) {
         *negative = v->u.basic.integer < 0;
         n = (unsigned long)v->u.basic.integer;
@@ -121,13 +137,33 @@ static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scal
         while (n) { a->d[a->n++] = (unsigned char)(n % 10); n /= 10; }
     } else {
         *negative = v->u.num.negative; *scale = v->u.num.scale;
-        for (i = 0; i < DB_PRECISION/2; i++) {
+        /* The pairs up to the highest nonzero one; the digits above it
+         * zero, as unpacking all of them left them. */
+        top = top_pair(v);
+        for (i = 0; i <= top; i++) {
             a->d[2*i] = (unsigned char)(v->u.num.pair[i] % 10);
             a->d[2*i+1] = (unsigned char)(v->u.num.pair[i] / 10);
         }
-        a->n = DB_PRECISION;
+        memset(a->d + 2 * (top + 1), 0, (size_t)(DB_PRECISION - 2 * (top + 1)));
+        a->n = 2 * (top + 1);
         trim(a);
     }
+}
+
+/* A BIGINT copied as it is where it is below 10^18 (its scale 0): the
+ * value an assignment's unpacking and packing again would give. 0 for
+ * the others. */
+int db_bigint_copy(const db_value_t *v, db_value_t *out)
+{
+    int top;
+    if (v->type != DB_BIGINT || v->u.num.scale) return 0;
+    top = top_pair(v);
+    if (top >= 9) return 0;
+    db_value_clear(out);
+    out->type = DB_BIGINT;
+    memcpy(out->u.num.pair, v->u.num.pair, (size_t)(top + 1));
+    out->u.num.negative = (unsigned char)(v->u.num.negative && top >= 0);
+    return 1;
 }
 
 /* A value (its digits and scale) as PostgreSQL's base 10000 digits see
@@ -874,6 +910,16 @@ int db_primary_key(const db_value_t *v, db_key_t *out)
         return 1;
     }
     if (!db_is_wide(v->type)) return 0;
+    if (sizeof(unsigned long) >= 8 && !v->u.num.scale && (i = top_pair(v)) < 9) {
+        /* Below 10^18, within a long of 64 bits: its two's complement. */
+        for (small = 0; i >= 0; i--) small = small * 100UL + v->u.num.pair[i];
+        if (v->u.num.negative) small = 0UL - small;
+        for (j = 0; j < 8; j++) {
+            out->bytes[j] = (unsigned char)(small & 255UL);
+            small >>= 8;
+        }
+        return 1;
+    }
     unpack(v,&a,&neg,&scale);
     for (i=0; i<scale && i<a.n; i++) if (a.d[i]) return 0;
     shift(&a,-scale);

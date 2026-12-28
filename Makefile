@@ -485,6 +485,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/evaluation.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/short_circuit.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/bigint_aggregates.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/bigint_cells.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/temporary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/ddl_extras.py $(abspath $(PYTHON_MODULE))

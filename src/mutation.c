@@ -32,6 +32,7 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         *target = *source;
         return DB_OK;
     }
+    if (column->type == DB_BIGINT && db_bigint_copy(source, target)) return DB_OK;
     if (source->type == DB_NULL && column->not_null)
         return db_fail(db, DB_CONSTRAINT, 0, "NOT NULL constraint failed");
     if (db_is_numeric(source->type) && db_is_numeric(column->type) &&
@@ -257,6 +258,20 @@ static ds_status_t change_key(db_t *db, db_table_t *t, const db_value_t *row, co
 /* Remove the old version of every edited row from the UNIQUE maps, then
  * add the new versions. A duplicate restores the old entries. Undo puts
  * back keys the maps held before, so it needs no new capacity. */
+/* An edit's keys: its old row's out, its new row's in. An update (both
+ * rows, one slot) moves only the keys whose cells it changes. */
+static void edit_remove(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t position)
+{
+    if (other) db_unique_remove_changed(t, row, other, position);
+    else db_unique_remove(t, row, position);
+}
+
+static db_status_t edit_insert(db_t *db, db_table_t *t, const db_value_t *row, const db_value_t *other,
+                               size_t position)
+{
+    return other ? db_unique_insert_changed(db, t, row, other, position) : db_unique_insert(db, t, row, position);
+}
+
 static db_status_t unique_edits(db_t *db, db_table_t *t, db_edit_t *edits, size_t n, int reverse)
 {
     db_value_t *old, *fresh;
@@ -268,20 +283,24 @@ static db_status_t unique_edits(db_t *db, db_table_t *t, db_edit_t *edits, size_
     }
     for (i = 0; i < n; i++) {
         old = reverse ? edits[i].after : edits[i].before;
-        if (old) db_unique_remove(t, old, edits[i].position);
+        fresh = reverse ? edits[i].before : edits[i].after;
+        if (old) edit_remove(t, old, fresh, edits[i].position);
     }
     for (i = 0; i < n; i++) {
+        old = reverse ? edits[i].after : edits[i].before;
         fresh = reverse ? edits[i].before : edits[i].after;
         if (!fresh) continue;
-        status = db_unique_insert(db, t, fresh, edits[i].position);
+        status = edit_insert(db, t, fresh, old, edits[i].position);
         if (status == DB_OK) continue;
         for (j = 0; j < i; j++) {
+            old = reverse ? edits[j].after : edits[j].before;
             fresh = reverse ? edits[j].before : edits[j].after;
-            if (fresh) db_unique_remove(t, fresh, edits[j].position);
+            if (fresh) edit_remove(t, fresh, old, edits[j].position);
         }
         for (j = 0; j < n; j++) {
             old = reverse ? edits[j].after : edits[j].before;
-            if (old) (void)db_unique_insert(db, t, old, edits[j].position);
+            fresh = reverse ? edits[j].before : edits[j].after;
+            if (old) (void)edit_insert(db, t, old, fresh, edits[j].position);
         }
         return status;
     }

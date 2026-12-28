@@ -3472,6 +3472,7 @@ unsigned long db_numeric_hash(const db_value_t *value);
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
 int db_primary_key(const db_value_t *v, db_key_t *out);
+int db_bigint_copy(const db_value_t *v, db_value_t *out);
 void db_note_key(db_t *db, db_table_t *t, const db_key_t *key);
 int db_key_compare(const db_key_t *a, const db_key_t *b);
 /* keyorder.c: the ordered key view. */
@@ -3529,6 +3530,8 @@ db_status_t db_index_reserve(db_t *db, db_table_t *t, size_t slots, size_t keys)
 void db_index_link(db_table_t *t, const db_value_t *row, size_t pos);
 db_status_t db_index_insert(db_t *db, db_table_t *t, const db_value_t *row, size_t pos);
 void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos);
+void db_index_unlink_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t pos);
+void db_index_link_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t pos);
 void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to);
 db_status_t db_index_swap_empty(db_t *db, db_table_t *t, db_index_chains_t **old);
 void db_index_restore(db_t *db, db_table_t *t, db_index_chains_t *old, size_t count, int keep_current);
@@ -4923,6 +4926,10 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra);
 void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position);
 db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, size_t position);
 void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position);
+int db_cell_identical(const db_value_t *a, const db_value_t *b);
+void db_unique_remove_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t position);
+db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *row, const db_value_t *other,
+                                     size_t position);
 void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to);
 db_status_t db_unique_swap_empty(db_t *db, db_table_t *t, db_map_t **old);
 void db_unique_restore(db_t *db, db_table_t *t, db_map_t *old, size_t count, int keep_current);

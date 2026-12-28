@@ -594,8 +594,12 @@ staged rows. Unexpected publication errors remove staged index entries.
 No allocation is expected after reservations succeed.
 
 UPDATE and DELETE stage row edits and check the final primary-key set before
-publishing replacements. Undo restores old keys and row pointers in reverse
-statement order. Live commits encode only the transaction's changed rows and
+publishing replacements. An update whose new row has an index's cells as
+the old one had them, bit for bit, leaves that index's entry where it is
+(an index holds hashes and slots); a UNIQUE map keeps the entry of a key
+of numbers, while a key with a string is put in again, since the map's
+copy of it points into the row. Undo restores old keys and row pointers in
+reverse statement order. Live commits encode only the transaction's changed rows and
 schema into new pages, then sync the DSA WAL once for the SQL commit.
 [Live storage and recovery](live-storage.md)
 

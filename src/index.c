@@ -1609,6 +1609,69 @@ void db_index_unlink(db_table_t *t, const db_value_t *row, size_t pos)
         unlink_slot(t->build->index, h, pos);
 }
 
+/* Does an update from `other` to `row` leave index ix as it is? Its cells
+ * the same, bit for bit: its chains, and whatever it built of them (an
+ * ordered view, inverted texts or documents, an R-tree, an interval tree,
+ * a graph), hold what they held. An index of expressions alone takes
+ * every update. The answer reads only the two rows and the index's
+ * columns, never the structures a note may drop (spatial_delta_limit),
+ * so taking the old row out and putting the new one in ask the same. */
+static int index_same(const db_index_t *ix, const db_value_t *row, const db_value_t *other)
+{
+    size_t j;
+    if (!ix->count) return 0;
+    for (j = 0; j < ix->count; j++)
+        if (!db_cell_identical(&row[ix->columns[j]], &other[ix->columns[j]])) return 0;
+    return 1;
+}
+
+/* db_index_unlink of an update's old row `row`, its new one `other`: the
+ * indexes whose cells it keeps keep their entries (a build in progress
+ * takes the whole of it). */
+void db_index_unlink_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t pos)
+{
+    db_index_t *ix;
+    unsigned long h;
+    size_t i;
+    if (t->build) {
+        db_index_unlink(t, row, pos);
+        return;
+    }
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        ix = index_at(t, i);
+        if (index_same(ix, row, other)) continue;
+        if (pos < ix->chains.capacity && row_hash(ix, row, &h)) unlink_slot(ix, h, pos);
+        if (ix->text) db_text_note(ix, pos);
+        if (ix->json) db_json_note(ix, pos);
+        if (ix->space) db_spatial_note(ix, pos);
+        if (ix->period) db_period_note(ix, pos);
+        if (ix->vector) db_hnsw_note(ix, pos);
+    }
+}
+
+/* db_index_link of an update's new row `row`, its old one `other`. */
+void db_index_link_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t pos)
+{
+    db_index_t *ix;
+    unsigned long h;
+    size_t i;
+    if (t->build) {
+        db_index_link(t, row, pos);
+        return;
+    }
+    for (i = 0; i < ds_vec_size(&t->indexes); i++) {
+        ix = index_at(t, i);
+        if (index_same(ix, row, other)) continue;
+        if (row_hash(ix, row, &h)) link_slot(ix, h, pos);
+        if (ix->order) order_note(ix, pos);
+        if (ix->text) db_text_note(ix, pos);
+        if (ix->json) db_json_note(ix, pos);
+        if (ix->space) db_spatial_note(ix, pos);
+        if (ix->period) db_period_note(ix, pos);
+        if (ix->vector) db_hnsw_note(ix, pos);
+    }
+}
+
 /* VACUUM moves a row from slot `from` down to `to`, in increasing order. */
 void db_index_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t to)
 {

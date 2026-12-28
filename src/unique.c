@@ -420,6 +420,89 @@ void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position)
     db_index_unlink(t, row, position);
 }
 
+/* The same value in the same form, bit for bit, so a map's hash and
+ * equality read the same of it. Kinds not taken apart here count as
+ * changed. */
+int db_cell_identical(const db_value_t *a, const db_value_t *b)
+{
+    if (a->type != b->type || a->zone != b->zone) return 0;
+    if (a->type == DB_NULL) return 1;
+    if (a->type == DB_INTEGER || a->type == DB_BOOLEAN) return a->u.basic.integer == b->u.basic.integer;
+    if (db_is_string(a->type))
+        return a->u.basic.integer == b->u.basic.integer && a->u.basic.text.size == b->u.basic.text.size &&
+               (!a->u.basic.text.size || !memcmp(a->u.basic.text.data, b->u.basic.text.data, a->u.basic.text.size));
+    if (db_is_wide(a->type)) return !memcmp(&a->u.num, &b->u.num, sizeof(a->u.num));
+    return 0;
+}
+
+/* A map keeps its keys' values, a string's pointing into its row: only a
+ * key of values held whole (numbers, booleans) stays as it is when the
+ * row's new version replaces the old one. */
+static int unique_same(const db_unique_t *u, const db_value_t *a, const db_value_t *b)
+{
+    size_t i;
+    if (u->overlaps) return 0;
+    for (i = 0; i < u->count; i++)
+        if (db_is_string(a[u->columns[i]].type) || !db_cell_identical(&a[u->columns[i]], &b[u->columns[i]]))
+            return 0;
+    return 1;
+}
+
+/* An update of the row at position from `row` to `other` (or back): the
+ * keys of `row` out of the maps and indexes whose cells `other` changes;
+ * an unchanged key of numbers keeps its entry, as an index's hash does. */
+void db_unique_remove_changed(db_table_t *t, const db_value_t *row, const db_value_t *other, size_t position)
+{
+    db_unique_t *u;
+    db_value_t key[DB_MAX_COLUMNS];
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (!unique_same(u, row, other) && unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+    }
+    db_index_unlink_changed(t, row, other, position);
+}
+
+/* As db_unique_insert, for the maps and indexes whose cells changed from
+ * `other` to `row`: what db_unique_remove_changed took out. */
+db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *row, const db_value_t *other,
+                                     size_t position)
+{
+    db_unique_t *u;
+    db_value_t key[DB_MAX_COLUMNS];
+    size_t i, j;
+    ds_status_t rc;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (unique_same(u, row, other) || !unique_key(u, row, key)) continue;
+        rc = db_map_insert(&u->map, key, &position);
+        if (rc != DS_OK && rc != DS_EXISTS) {
+            db_map_compact(&u->map);
+            rc = db_map_insert(&u->map, key, &position);
+        }
+        if (rc == DS_OK) continue;
+        for (j = 0; j < i; j++) {
+            db_unique_t *taken;
+            taken = *(db_unique_t **)ds_vec_at(&t->uniques, j);
+            if (!unique_same(taken, row, other) && unique_key(taken, row, key)) db_map_remove(&taken->map, key, NULL);
+        }
+        return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
+    }
+    if (ds_vec_size(&t->indexes) || t->build) {
+        db_status_t status;
+        status = db_index_reserve(db, t, position + 1, 1);
+        if (status == DB_OK) db_index_link_changed(t, row, other, position);
+        else {
+            for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+                u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+                if (!unique_same(u, row, other) && unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+            }
+            return status;
+        }
+    }
+    return DB_OK;
+}
+
 /* Do rows a and b share a key: the primary key, or a UNIQUE one's? */
 int db_unique_same_key(const db_table_t *t, const db_value_t *a, const db_value_t *b)
 {
