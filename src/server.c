@@ -82,6 +82,9 @@
 #ifndef DSADB_DEFAULT_ENGINE_WRITES
 #define DSADB_DEFAULT_ENGINE_WRITES 1
 #endif
+#ifndef DSADB_DEFAULT_WRITE_BEHIND
+#define DSADB_DEFAULT_WRITE_BEHIND 1
+#endif
 #ifndef DSADB_DEFAULT_SYNC_THREAD
 #define DSADB_DEFAULT_SYNC_THREAD 1
 #endif
@@ -5442,6 +5445,7 @@ static const char *server_report(void *user, const char *name, size_t size)
     }
     if (size == 13 && !strncmp(name, "engine_writes", 13)) return engines_writes(s) ? "on" : "off";
     if (size == 11 && !strncmp(name, "sync_thread", 11)) return s->syncer ? "on" : "off";
+    if (size == 12 && !strncmp(name, "write_behind", 12)) return s->options.write_behind ? "on" : "off";
     {
         /* What the server measures (server_profile_t), then the engine
          * threads' (EPROF_*). */
@@ -7719,6 +7723,27 @@ static void sync_failed(server_t *s)
     stopping = 1;
 }
 
+/* The round's commits could not be written (write-behind): nobody hears
+ * of them. Replies not yet gone are dropped, a PANIC in their place, as
+ * when a sync fails; the database must open again. */
+static void behind_failed(server_t *s)
+{
+    client_t *c;
+    s->sync_done = s->sync_begun;
+    for (c = s->clients; c; c = c->next) {
+        c->disk_wait = 0;
+        if (!c->held.used && !c->out.used) continue;
+        c->held.used = 0;
+        c->out.used = 0;
+        send_error_fields(c, "PANIC", "58030", "could not write the log; the database stopped", 0);
+        release_held(c);
+        (void)flush_client(c);
+        c->closing = 1;
+        visit_client(s, c);
+    }
+    stopping = 1;
+}
+
 /* The owed sync begins: on the thread, or here without one. 0 when it
  * failed. */
 static int sync_owed_now(server_t *s)
@@ -8690,6 +8715,7 @@ void db_server_options_init(db_server_options_t *options)
     options->engine_min_us = DSADB_DEFAULT_ENGINE_MIN_US;
     options->engine_writes = DSADB_DEFAULT_ENGINE_WRITES;
     options->sync_thread = DSADB_DEFAULT_SYNC_THREAD;
+    options->write_behind = DSADB_DEFAULT_WRITE_BEHIND;
 }
 
 /* What db_serve set up before it stopped short. */
@@ -9024,6 +9050,9 @@ int db_serve(db_t *db, const db_server_options_t *options)
          * holder alone while there is one. */
         pending = 0;
         engines_round(&server);
+        /* Write-behind: the round's commits share one write of the log's
+         * last page, here after them, before any reply of theirs goes. */
+        db_set_write_behind(db, server.options.write_behind);
         for (c = server.visit; c; c = c->visit_next) {
             budget = ROUND_MESSAGES;
             server.running = c;
@@ -9031,6 +9060,8 @@ int db_serve(db_t *db, const db_server_options_t *options)
             server.running = NULL;
             if (budget == 0) pending = 1;
         }
+        db_set_write_behind(db, 0);
+        if (db_write_behind_flush(db) != DB_OK) behind_failed(&server);
         /* CREATE INDEX CONCURRENTLY: each build's next rows, between the
          * rounds, in the database's own session (no transaction): writes
          * of the round go on and keep the rows already linked. While a

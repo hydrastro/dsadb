@@ -128,7 +128,7 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
     sql(db, "INSERT INTO t VALUES (1,10),(2,20)");
     sql(db, "CREATE TABLE old_name(n INT PRIMARY KEY)");
     sql(db, "INSERT INTO old_name VALUES (1),(13)"); sql(db, "DELETE FROM old_name WHERE n=1");
-    CHECK(db_delta_write(db, &wal) == DB_OK && ds_page_store_sync(&wal) == DS_OK);
+    CHECK(db_delta_write(db, &wal, 0) == DB_OK && ds_page_store_sync(&wal) == DS_OK);
     sql(db, "COMMIT");
     sql(db, "BEGIN"); sql(db, "UPDATE t SET n=n+1 WHERE id=1"); sql(db, "DELETE FROM t WHERE id=2");
     sql(db, "INSERT INTO t VALUES (3,30),(4,40)"); sql(db, "DELETE FROM t WHERE id=4");
@@ -139,7 +139,7 @@ static void trial(int phase, ds_fault_crash_t mode, unsigned long seed)
     large[0] = 'A'; large[8999] = 'Z';
     CHECK(db_prepare(db, "INSERT INTO u VALUES (?)", &s) == DB_OK);
     CHECK(db_bind_text(s, 1, large, sizeof(large)) == DB_OK && db_execute(s) == DB_OK); db_finalize(s);
-    CHECK(db_delta_write(db, &wal) == DB_OK);
+    CHECK(db_delta_write(db, &wal, 0) == DB_OK);
     if (phase == 1) {
         CHECK(ds_fault_store_set(&volatile_log, fail_sync, NULL) == DS_OK);
         CHECK(ds_page_store_sync(&wal) == DS_ERR_IO);

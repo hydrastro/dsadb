@@ -215,6 +215,18 @@ db_status_t db_sync(db_t *db);
  * the caller holds its acknowledgment until one db_sync pays for every
  * commit since, as a server does for the commits that arrive together. */
 void db_set_group_commit(db_t *db, int on);
+/* Write-behind: with on, a commit of a live store leaves its last log
+ * page in memory, so that the commits that follow share its write: the
+ * page's write and the log's commit (with a sync any of them wanted,
+ * which is owed meanwhile, as with group commit) are owed until
+ * db_write_behind_flush, or until anything else uses the store, which
+ * writes them first. The caller says nothing about those commits to
+ * anyone until it has flushed, as a server does with the replies of the
+ * commits that arrive together. A flush that fails leaves the database
+ * to open again (DB_IO_UNCERTAIN). Off by default. */
+void db_set_write_behind(db_t *db, int on);
+int db_write_behind_owed(const db_t *db);
+db_status_t db_write_behind_flush(db_t *db);
 int db_sync_owed(const db_t *db);
 /* The owed sync on another thread, while db's own goes on: db_sync_begin
  * takes what db_sync would sync (a ticket, NULL when there was none, or

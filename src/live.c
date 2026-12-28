@@ -64,6 +64,11 @@ struct db_live {
     size_t run_count;
     int runs_vanished;
     unsigned long next_run;
+    /* Write-behind (db_set_write_behind): while behind is on, a commit's
+     * last log page stays in the tail buffer (snapshot.c), its write and
+     * the log's commit owed; owed_sync: one of those commits wanted its
+     * sync (synchronous_commit), owed meanwhile as db->sync_owed. */
+    int behind, owed, owed_sync;
 };
 
 /* The key a live directory opens or is made with. */
@@ -77,6 +82,7 @@ typedef struct live_key {
 } live_key_t;
 
 static db_status_t checkpoint_committed(db_t *db);
+static db_status_t live_settle(db_t *db);
 static void close_runs(db_t *db);
 static ds_status_t log_flush(db_t *db);
 static int sync_fd(int fd);
@@ -430,7 +436,8 @@ int db_live_close(db_t *db)
     int failed;
     live = db->live;
     if (live == NULL) return 0;
-    failed = log_flush(db) != DS_OK;
+    failed = live_settle(db) != DB_OK;
+    failed |= log_flush(db) != DS_OK;
     /* A background compaction not finished by now goes (db_close finished
      * the one it could). */
     db_background_abandon(db, "the database closed");
@@ -489,21 +496,48 @@ static void auto_checkpoint(db_t *db);
 
 static db_status_t write_live(db_t *db, int compact, db_isnap_t *index)
 {
+    struct db_live *live;
     db_status_t status;
     ds_page_store_t *wal;
+    int defer;
+    live = db->live;
+    /* Write-behind: a commit's last page waits for the next one, or for
+     * db_write_behind_flush, a sync it wants owed meanwhile (so nobody
+     * hears of the commit before it); not where only its own sync would
+     * pay it. Anything else first writes what is owed. */
+    defer = !compact && live->behind && !db->writer &&
+            (db->group_commit || !db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]);
+    if (!defer) {
+        status = live_settle(db);
+        if (status != DB_OK) return status;
+    }
     status = wal_open(db);
     if (status != DB_OK) return status;
-    wal = &db->live->wal;
+    wal = &live->wal;
     /* A compaction rewrites the store from page 0: another instance. */
     if (compact && !db->writer) status = db_store_instance_renew(db);
-    if (status == DB_OK) status = compact ? db_delta_compact(db, wal, index) : db_delta_write(db, wal);
+    if (status == DB_OK) status = compact ? db_delta_compact(db, wal, index) : db_delta_write(db, wal, defer);
     /* Keep the original sidecar usable if streaming fails before all
      * frames have been staged. Invalidate it before the commit marker. */
     if (status == DB_OK && compact && db->writer) status = db_store_instance_renew(db);
     if (status != DB_OK) {
-        /* No commit record was requested. Discard unsynced WAL state. */
+        /* No commit record was requested. Discard unsynced WAL state;
+         * commits that wait for a write-behind go with it, which nobody
+         * heard of: the database must open again. */
         ds_page_store_close(wal);
+        if (live->owed) {
+            live->owed = live->owed_sync = 0;
+            db->uncertain = 1;
+        }
         return status;
+    }
+    if (defer) {
+        live->owed = 1;
+        if (db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]) {
+            live->owed_sync = 1;
+            db->sync_owed = 1;
+        }
+        return DB_OK;
     }
     if (commit_sync(db, !compact) != DS_OK) {
         db->uncertain = 1;
@@ -527,6 +561,8 @@ static db_status_t append_locked(db_t *db, const unsigned char *bytes, size_t si
     db_status_t status;
     ds_page_store_t *wal;
     unsigned long before;
+    status = live_settle(db);
+    if (status != DB_OK) return status;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
@@ -613,7 +649,7 @@ int db_live_directory(db_t *db)
 /* A base backup's pages: the store's logical pages as of now. */
 unsigned long db_store_pages(db_t *db)
 {
-    if (!db || !db->live || wal_open(db) != DB_OK) return 0;
+    if (!db || !db->live || live_settle(db) != DB_OK || wal_open(db) != DB_OK) return 0;
     return ds_page_store_count(&db->live->wal);
 }
 
@@ -621,7 +657,7 @@ db_status_t db_store_read(db_t *db, unsigned long page, void *out)
 {
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
-    if (wal_open(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK || wal_open(db) != DB_OK) return db->error.code;
     rc = ds_page_store_read(&db->live->wal, page, out);
     return rc == DS_OK ? DB_OK : db_store_error(db, rc);
 }
@@ -663,7 +699,7 @@ db_status_t db_store_truncate(db_t *db, unsigned long pages)
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
     if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
-    if (wal_open(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK || wal_open(db) != DB_OK) return db->error.code;
     if (ds_page_store_count(&db->live->wal) <= pages) return DB_OK;
     if (!db->restoring) return db_fail(db, DB_STATE, 0, "only a store being restored is cut");
     rc = ds_page_store_truncate(&db->live->wal, pages);
@@ -767,7 +803,7 @@ db_status_t db_store_write(db_t *db, unsigned long page, const void *in)
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
     if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
-    if (wal_open(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK || wal_open(db) != DB_OK) return db->error.code;
     if (!db->restoring) {
         db_status_t status;
         if (ds_page_store_count(&db->live->wal) != 0)
@@ -790,7 +826,7 @@ db_status_t db_store_written(db_t *db)
     ds_status_t rc;
     if (!db || !db->live) return DB_ERROR;
     if (db->read_store) return db_fail(db, DB_STATE, 0, "cannot restore over an active paged view");
-    if (wal_open(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK || wal_open(db) != DB_OK) return db->error.code;
     rc = ds_page_store_sync(&db->live->wal);
     if (rc == DS_OK) rc = ds_wal_store_checkpoint(&db->live->wal);
     if (rc != DS_OK) return db_store_error(db, rc);
@@ -828,6 +864,8 @@ db_status_t db_live_sequence(db_t *db, db_table_t *owner, const db_sequence_t *s
     if (!db->live || owner->temporary || pending_schema(db, owner)) return DB_OK;
     if ((db->standby || db->fenced) && !db->applying)
         return db_fail_state(db, "25006", DB_STATE, 0, "cannot execute nextval() in a read-only transaction");
+    status = live_settle(db);
+    if (status != DB_OK) return status;
     status = wal_open(db);
     if (status != DB_OK) return status;
     wal = &db->live->wal;
@@ -886,6 +924,7 @@ db_status_t db_checkpoint(db_t *db)
     if (db->readers) return db_fail(db, DB_BUSY, 0, "finish read cursors before checkpoint");
     /* A paged writer's flush in the background ends first (snapshot.c). */
     db_paged_flush_finish(db);
+    if (live_settle(db) != DB_OK) return db->error.code;
     return checkpoint_committed(db);
 }
 
@@ -926,6 +965,7 @@ db_status_t db_sync(db_t *db)
     db_clear_error(db);
     if (db->live == NULL || (db->read_store && !db->writer)) return DB_OK;
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK) return db->error.code;
     db->sync_owed = 0;
     if (log_flush(db) != DS_OK) {
         db->uncertain = 1;
@@ -1480,6 +1520,7 @@ db_status_t db_sync_begin(db_t *db, db_sync_ticket_t **ticket)
     db_clear_error(db);
     if (db->live == NULL || (db->read_store && !db->writer)) return DB_OK;
     if (db_check_usable(db) != DB_OK) return db->error.code;
+    if (live_settle(db) != DB_OK) return db->error.code;
     r = reuse_of(db);
     if (!r || !r->unsynced) return db_sync(db);
     t = (db_sync_ticket_t *)calloc(1, sizeof(*t));
@@ -1544,15 +1585,16 @@ static ds_status_t log_flush(db_t *db)
     return log_sync(r);
 }
 
-/* A commit's sync: lazy under synchronous_commit off, unless the last
- * real sync is older than wal_writer_delay. A real sync also makes the
- * earlier lazy commits durable: they are in the same file before it. */
-static ds_status_t commit_sync(db_t *db, int may_wait)
+/* A commit's sync: lazy under synchronous_commit off (wants_sync 0),
+ * unless the last real sync is older than wal_writer_delay. A real sync
+ * also makes the earlier lazy commits durable: they are in the same file
+ * before it. */
+static ds_status_t commit_sync_as(db_t *db, int may_wait, int wants_sync)
 {
     reuse_log_t *r;
     ds_status_t rc;
     r = reuse_of(db);
-    if (r && may_wait && db->group_commit && db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]) {
+    if (r && may_wait && db->group_commit && wants_sync) {
         /* Group commit: the sync is owed, and db_sync pays it. */
         r->lazy = 1;
         rc = ds_page_store_sync(&db->live->wal);
@@ -1560,7 +1602,7 @@ static ds_status_t commit_sync(db_t *db, int may_wait)
         if (rc == DS_OK && r->unsynced) db->sync_owed = 1;
         return rc;
     }
-    if (!r || !may_wait || db->settings[DB_SETTING_SYNCHRONOUS_COMMIT]) {
+    if (!r || !may_wait || wants_sync) {
         rc = ds_page_store_sync(&db->live->wal);
         if (rc == DS_OK && !r) db_stream_synced(db);
         return rc;
@@ -1576,6 +1618,47 @@ static ds_status_t commit_sync(db_t *db, int may_wait)
         if (elapsed >= db->settings[DB_SETTING_WAL_WRITER_DELAY]) rc = log_sync(r);
     }
     return rc;
+}
+
+static ds_status_t commit_sync(db_t *db, int may_wait)
+{
+    return commit_sync_as(db, may_wait, db->settings[DB_SETTING_SYNCHRONOUS_COMMIT] != 0);
+}
+
+/* The page commits left owed (write-behind): written, and the log's
+ * commit synced as theirs would have been, one sync for them all. Every
+ * other use of the store comes after this. */
+static db_status_t live_settle(db_t *db)
+{
+    struct db_live *live;
+    int wants_sync;
+    live = db->live;
+    if (!live || !live->owed) return DB_OK;
+    wants_sync = live->owed_sync;
+    live->owed = live->owed_sync = 0;
+    if (db_delta_write_tail(db, &live->wal) != DB_OK || commit_sync_as(db, 1, wants_sync) != DS_OK) {
+        db->uncertain = 1;
+        return db_check_usable(db);
+    }
+    auto_checkpoint(db);
+    return DB_OK;
+}
+
+void db_set_write_behind(db_t *db, int on)
+{
+    if (db && db->live) db->live->behind = on != 0;
+}
+
+int db_write_behind_owed(const db_t *db)
+{
+    return db && db->live && db->live->owed;
+}
+
+db_status_t db_write_behind_flush(db_t *db)
+{
+    if (!db_write_behind_owed(db)) return DB_OK;
+    db_clear_error(db);
+    return live_settle(db);
 }
 
 /* checkpoint_pages: a checkpoint once the log has grown to the setting.

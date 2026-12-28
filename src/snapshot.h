@@ -199,7 +199,10 @@ db_status_t db_snapshot_read(db_t *db, ds_page_store_t *store, db_snapshot_visit
 int db_live_member_name(const char *name);
 int db_directory_has_live_store(int fd);
 db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index);
-db_status_t db_delta_write(db_t *db, ds_page_store_t *wal);
+/* A commit's segment; defer: its last page stays in the tail buffer, for
+ * db_delta_write_tail to write (a write-behind, live.c). */
+db_status_t db_delta_write(db_t *db, ds_page_store_t *wal, int defer);
+db_status_t db_delta_write_tail(db_t *db, ds_page_store_t *wal);
 db_status_t db_sequence_log(db_t *db, ds_page_store_t *wal, const db_table_t *owner, const db_sequence_t *seq);
 db_status_t db_delta_replay(db_t *db, ds_page_store_t *wal);
 db_status_t db_delta_write_raw(db_t *db, ds_page_store_t *wal, const unsigned char *bytes, size_t size);

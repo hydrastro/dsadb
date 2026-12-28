@@ -135,20 +135,21 @@ score of `-0` reads back as `0`.
 ## Speed
 
 `redis-benchmark -n 20000 -c 10` here, against redis-server 7.0 with its
-defaults (no fsync), requests a second:
+defaults (no fsync), requests a second (the medians of three runs):
 
 | Command | redis-server | dsadb, `always` | dsadb, `everysec` |
 | --- | ---: | ---: | ---: |
-| GET | 101,010 | 120,482 | 109,290 |
-| SET | 105,820 | 21,763 | 32,415 |
-| INCR | 103,627 | 22,676 | 31,250 |
-| LPUSH | 117,647 | 22,727 | 28,860 |
-| LPOP | 100,503 | 20,640 | 28,249 |
-| HSET | 106,383 | 20,833 | 29,412 |
-| LRANGE_100 | 85,470 | 10,707 | 9,926 |
-| MSET (10 keys) | 156,250 | 11,093 | 14,144 |
+| GET | 102,040 | 114,942 | 136,986 |
+| SET | 125,000 | 32,573 | 67,796 |
+| INCR | 108,695 | 33,557 | 61,162 |
+| LPUSH | 105,263 | 31,104 | 49,019 |
+| LPOP | 121,951 | 27,816 | 50,890 |
+| HSET | 106,382 | 27,700 | 50,377 |
+| LRANGE_100 | 78,431 | 10,598 | 10,822 |
+| MSET (10 keys) | 126,582 | 15,026 | 18,331 |
 
 Reads beat Redis's; a write is a transaction that is logged, and with
 `always` synced, before its reply, where Redis by default keeps the
-change in memory only. Half of a small write's time here goes to
-checksumming the log page its commit writes.
+change in memory only. The commits of a round share one write of the
+log's last page ([write-behind](server.md#commits-that-share-a-write-of-the-log-write-behind)),
+which nearly doubles the writes under `everysec`.

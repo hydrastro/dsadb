@@ -565,6 +565,34 @@ reads must not wait for them with the thread, and must without it. A sync
 made to fail must answer the waiting commit with a PANIC and stop the
 server, which then opens again.
 
+### Commits that share a write of the log (write-behind)
+
+The commits of a round's messages share one write of the log's last
+page, as they share one sync (`--write-behind on`, the default; `off`
+writes each commit's page as it commits). A commit adds its bytes to
+the page in memory and goes on; once every connection's messages of the
+round ran, the server writes the page and commits the log once for them
+all, and only then do the round's replies go out. Anything else that
+uses the store meanwhile (a checkpoint, a compaction, a base backup, a
+replica's or a prepared transaction's segment, a sync) writes the page
+first. So no reply ever tells of a commit before its write: a crash of
+the process keeps every acknowledged commit, and under
+`synchronous_commit` on the sync that follows the write keeps them through
+a power loss, as without write-behind. A write that fails ends the
+server as a failed sync does: every reply of the round becomes a PANIC
+(58030), and the database opens again. `SHOW write_behind` says whether
+it is on.
+
+With 10 `redis-benchmark` clients here (`-n 40000`), SETs ran 1.89
+times as fast with it under `appendfsync everysec` (68,729 against 36,265
+a second, the medians of three runs) and 1.33 times under `always`
+(33,168 against 24,906). `tests/write_behind.py` kills the server
+(SIGKILL) while writers set Redis keys, push to lists and insert SQL
+rows, noting each one acknowledged, under `always` and `everysec`, with
+write-behind on and off; started again, the server must have every
+acknowledged write. Ten writers' keys must all be there after a clean
+restart too.
+
 ### Waits and lags
 
 The server measures where its statements' time goes, and how far the

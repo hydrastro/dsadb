@@ -549,6 +549,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/cqlwire.py $(abspath $(BUILD_DIR)/dsadb) $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/mongowire.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/rediswire.py $(abspath $(BUILD_DIR)/dsadb)
+	$(PYTHON) tests/write_behind.py $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/mdx.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/mixed_keys.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/temporal_fk.py $(abspath $(PYTHON_MODULE))

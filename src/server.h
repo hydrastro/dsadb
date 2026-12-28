@@ -107,6 +107,10 @@ typedef struct db_server_options {
      * goes on while the disk syncs a round's commits, each reply waiting
      * for the sync of every commit its statement could have read. */
     int sync_thread;
+    /* Write-behind (1, the default): the commits of a round's messages
+     * share one write of the log's last page, done before any reply of
+     * the round goes out (db_set_write_behind). */
+    int write_behind;
 } db_server_options_t;
 /* db_serve's answer when another member took over: the server stopped,
  * and started again it follows the new primary (rewound if need be). */

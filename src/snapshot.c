@@ -227,7 +227,10 @@ static void finish_page(snapshot_stream_t *s, int writing)
                                                      db_crc32_zeros(sum, PAYLOAD_BYTES - s->position),
                                                      PAYLOAD_BYTES));
     }
-    if (s->append_store != NULL)
+    /* writing 2: the page stays in the buffer for a write-behind's
+     * db_delta_write_tail (live.c). */
+    if (s->append_store != NULL && writing == 2) rc = DS_OK;
+    else if (s->append_store != NULL)
         rc = ds_page_store_write(s->append_store, s->number, s->page);
     else rc = ds_pager_unpin(&s->pager, s->number);
     if (rc != DS_OK) s->status = db_store_error(s->db, rc);
@@ -6207,6 +6210,27 @@ static void write_changes(snapshot_stream_t *s, unsigned char *changes, size_t s
     }
 }
 
+/* The store's pages as its next segment counts them: with one more, the
+ * tail page a write-behind keeps in the buffer, when that one is new. */
+static unsigned long store_pages(db_t *db, ds_page_store_t *wal)
+{
+    unsigned long pages;
+    pages = ds_page_store_count(wal);
+    if (db_write_behind_owed(db) && db->delta_tail_valid && db->delta_tail_number + 1 > pages)
+        pages = db->delta_tail_number + 1;
+    return pages;
+}
+
+/* The tail page a write-behind left in the buffer, to the store. */
+db_status_t db_delta_write_tail(db_t *db, ds_page_store_t *wal)
+{
+    ds_status_t rc;
+    if (!db->delta_tail || !db->delta_tail_valid)
+        return db_fail(db, DB_CORRUPT, 0, "the log's last page, owed, is gone");
+    rc = ds_page_store_write(wal, db->delta_tail_number, db->delta_tail);
+    return rc == DS_OK ? DB_OK : db_store_error(db, rc);
+}
+
 /* The page buffer of a live store's segments, kept between commits. */
 static unsigned char *tail_buffer(db_t *db)
 {
@@ -6237,7 +6261,18 @@ static void resume_tail(snapshot_stream_t *s)
     }
     version = get32(b + 4);
     used = get32(b + 12);
-    if ((version != 1 && version != 2) || get32(b + 8) != last || used == 0 || used + 64 > PAYLOAD_BYTES) return;
+    if ((version != 1 && version != 2) || get32(b + 8) != last || used == 0 || used + 64 > PAYLOAD_BYTES) {
+        /* Not continued: a page a write-behind owes, whose newest bytes are
+         * only here, goes to the store before the next one takes the
+         * buffer. */
+        if (b == s->db->delta_tail && db_write_behind_owed(s->db) && s->db->delta_tail_valid &&
+            s->db->delta_tail_number == last) {
+            ds_status_t rc;
+            rc = ds_page_store_write(s->append_store, last, b);
+            if (rc != DS_OK) s->status = db_store_error(s->db, rc);
+        }
+        return;
+    }
     s->page = b;
     s->number = last;
     s->position = (size_t)used;
@@ -6251,7 +6286,7 @@ static db_status_t write_filler(db_t *db, ds_page_store_t *wal)
     snapshot_stream_t s;
     memset(&s, 0, sizeof(s));
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
-    s.pages_seen = ds_page_store_count(wal);
+    s.pages_seen = store_pages(db, wal);
     s.write_buffer = tail_buffer(db);
     if (s.write_buffer == NULL) return db_alloc_error(db);
     resume_tail(&s);
@@ -6280,10 +6315,10 @@ db_status_t db_delta_fillers(db_t *db, ds_page_store_t *wal, size_t count)
 
 static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
                                          db_slot_map_t *maps, size_t map_count, unsigned char *changes,
-                                         size_t changes_size, size_t spans);
+                                         size_t changes_size, size_t spans, int defer);
 
 static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
-                                 db_slot_map_t *maps, size_t map_count)
+                                 db_slot_map_t *maps, size_t map_count, int defer)
 {
     unsigned char *changes;
     size_t changes_size, spans;
@@ -6292,7 +6327,7 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
     changes = NULL;
     changes_size = 0;
     spans = 1;
-    if (compact) return write_image_or_commit(db, wal, compact, index, maps, map_count, NULL, 0, 1);
+    if (compact) return write_image_or_commit(db, wal, compact, index, maps, map_count, NULL, 0, 1, 0);
     /* A commit whose messages need more places than one span's: the
      * empty segments that hold the rest go first. A write that fails
      * gives their serials back, as the log discards their frames. */
@@ -6304,14 +6339,14 @@ static db_status_t write_segment(db_t *db, ds_page_store_t *wal, int compact, db
         db_stream_unwritten(db, before);
         return status;
     }
-    status = write_image_or_commit(db, wal, 0, index, maps, map_count, changes, changes_size, spans);
+    status = write_image_or_commit(db, wal, 0, index, maps, map_count, changes, changes_size, spans, defer);
     if (status != DB_OK) db_stream_unwritten(db, before);
     return status;
 }
 
 static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int compact, db_isnap_t *index,
                                          db_slot_map_t *maps, size_t map_count, unsigned char *changes,
-                                         size_t changes_size, size_t spans)
+                                         size_t changes_size, size_t spans, int defer)
 {
     snapshot_stream_t s;
     db_table_t *table;
@@ -6328,7 +6363,7 @@ static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int com
     s.db = db; s.magic = "DSDL"; s.append_store = wal;
     s.slot_maps = maps;
     s.slot_map_count = map_count;
-    s.pages_seen = compact ? 0 : ds_page_store_count(wal);
+    s.pages_seen = compact ? 0 : store_pages(db, wal);
     s.write_buffer = tail_buffer(db);
     if (s.write_buffer == NULL) {
         db_free(db, changes);
@@ -6358,7 +6393,7 @@ static db_status_t write_image_or_commit(db_t *db, ds_page_store_t *wal, int com
             write_table(&s, table, ds_vec_size(&table->rows), 1, NULL);
         }
     } else write_changes(&s, changes, changes_size, spans);
-    if (s.status == DB_OK) finish_page(&s, 1);
+    if (s.status == DB_OK) finish_page(&s, defer ? 2 : 1);
     if (compact && s.status == DB_OK) {
         rc = ds_page_store_truncate(wal, s.pages_seen);
         if (rc != DS_OK) return db_store_error(db, rc);
@@ -6513,25 +6548,25 @@ static void read_sequence_change(snapshot_stream_t *s)
     if (kind) (*found)->identity_always = kind == 2;
 }
 
-db_status_t db_delta_write(db_t *db, ds_page_store_t *wal)
+db_status_t db_delta_write(db_t *db, ds_page_store_t *wal, int defer)
 {
-    return write_segment(db, wal, 0, NULL, NULL, 0);
+    return write_segment(db, wal, 0, NULL, NULL, 0, defer);
 }
 
 db_status_t db_delta_compact(db_t *db, ds_page_store_t *wal, db_isnap_t *index)
 {
-    return write_segment(db, wal, 1, index, NULL, 0);
+    return write_segment(db, wal, 1, index, NULL, 0, 0);
 }
 
 db_status_t db_delta_compact_staged(db_t *db, ds_page_store_t *store, db_isnap_t *index)
 {
-    return write_segment(db, store, 2, index, NULL, 0);
+    return write_segment(db, store, 2, index, NULL, 0, 0);
 }
 
 db_status_t db_delta_compact_background(db_t *db, ds_page_store_t *store, struct db_isnap *index,
                                         db_slot_map_t *maps, size_t count)
 {
-    return write_segment(db, store, 3, index, maps, count);
+    return write_segment(db, store, 3, index, maps, count, 0);
 }
 
 /* After an online compaction published the writer's committed state as a
@@ -7203,6 +7238,10 @@ static db_status_t stream_end(db_t *db, unsigned long *page, unsigned long *offs
 
 db_status_t db_live_stream_end(db_t *db, unsigned long *page, unsigned long *offset)
 {
+    db_status_t status;
+    /* What a write-behind owes goes first: the store ends after it. */
+    status = db_write_behind_flush(db);
+    if (status != DB_OK) return status;
     return store_end(db, db_live_wal(db), page, offset);
 }
 
@@ -8509,6 +8548,8 @@ db_status_t db_translation_step(db_translation_t *t, double deadline, int *done)
     db_t *db;
     db = t->db;
     *done = 0;
+    status = db_write_behind_flush(db);
+    if (status != DB_OK) return status;
     store = db_live_wal(db);
     if (!store || t->page >= ds_page_store_count(store))
         return db_fail(db, DB_CORRUPT, 0, "a background compaction lost its place in the store");
