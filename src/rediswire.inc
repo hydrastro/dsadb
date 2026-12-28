@@ -2894,6 +2894,31 @@ static db_status_t rd_list_put(rd_ctx_t *x, const rd_arg_t *key, long at, const 
     return rd_run(x->s, x->c, sql, p, 3, NULL, NULL, NULL);
 }
 
+/* LPUSH's and RPUSH's elements argv[i..] (count of them, at most 16) at
+ * the positions from `at` on, down from it at the head: one statement. */
+#define RD_PUSH_ROWS 16
+#define RD_PUSH_TEXT (64 + 11 * RD_PUSH_ROWS)   /* The text's first row, then the others. */
+static db_status_t rd_list_put_many(rd_ctx_t *x, const rd_arg_t *key, long at, int tail, size_t i, size_t count)
+{
+    char pattern[RD_PUSH_TEXT], sql[RD_PUSH_TEXT + 32];
+    rd_param_t p[3 * RD_PUSH_ROWS];
+    size_t j, n;
+    strcpy(pattern, "INSERT INTO @ (k, i, v) VALUES (?, ?, ?)");
+    n = strlen(pattern);
+    for (j = 0; j < count; j++) {
+        if (j) {
+            memcpy(pattern + n, ", (?, ?, ?)", 11);
+            n += 11;
+        }
+        rd_param_key(&p[3 * j], key);
+        rd_param_long(&p[3 * j + 1], tail ? at + (long)j : at - (long)j);
+        rd_param_blob(&p[3 * j + 2], x->argv[i + j].p, x->argv[i + j].n);
+    }
+    pattern[n] = '\0';
+    rd_sql(sql, pattern, x->db, RK_LIST);
+    return rd_run(x->s, x->c, sql, p, 3 * count, NULL, NULL, NULL);
+}
+
 /* The list's positions lo..hi kept in its key's row; none: the key goes. */
 static db_status_t rd_list_bounds(rd_ctx_t *x, const rd_arg_t *key, long lo, long hi)
 {
@@ -2932,7 +2957,7 @@ static db_status_t rd_push(rd_ctx_t *x)
 {
     rd_key_t k;
     db_status_t status;
-    size_t i;
+    size_t i, count;
     int tail, only_existing, found;
     tail = rd_is(&x->argv[0], "RPUSH") || rd_is(&x->argv[0], "RPUSHX");
     only_existing = rd_is(&x->argv[0], "LPUSHX") || rd_is(&x->argv[0], "RPUSHX");
@@ -2944,10 +2969,12 @@ static db_status_t rd_push(rd_ctx_t *x)
         return DB_OK;
     }
     status = rd_list_make(x, &x->argv[1], &k);
-    for (i = 2; status == DB_OK && i < x->argc; i++) {
-        if (tail) k.hi++;
-        else k.lo--;
-        status = rd_list_put(x, &x->argv[1], tail ? k.hi : k.lo, x->argv[i].p, x->argv[i].n);
+    /* Up to 16 elements a statement. */
+    for (i = 2; status == DB_OK && i < x->argc; i += count) {
+        count = x->argc - i < RD_PUSH_ROWS ? x->argc - i : RD_PUSH_ROWS;
+        status = rd_list_put_many(x, &x->argv[1], tail ? k.hi + 1 : k.lo - 1, tail, i, count);
+        if (tail) k.hi += (long)count;
+        else k.lo -= (long)count;
     }
     if (status == DB_OK) status = rd_list_bounds(x, &x->argv[1], k.lo, k.hi);
     if (status == DB_OK) rd_int(x->c, k.hi - k.lo + 1);
@@ -3425,20 +3452,33 @@ static db_status_t rd_members(rd_ctx_t *x, const rd_arg_t *key, rd_list_t *out)
     return status;
 }
 
+/* SADD: up to 16 members a statement, an insert of those not there. */
+#define RD_SADD_ROWS 16
+#define RD_SADD_TEXT (64 + 8 * RD_SADD_ROWS + 40)   /* The text's first row, the others, the rest. */
 static db_status_t rd_sadd(rd_ctx_t *x)
 {
     db_status_t status;
-    char sql[256];
-    rd_param_t p[2];
-    size_t i, changed;
+    char pattern[RD_SADD_TEXT], sql[RD_SADD_TEXT + 32];
+    rd_param_t p[2 * RD_SADD_ROWS];
+    size_t i, j, n, count, changed;
     long added;
     int existed;
     if (rd_prepare_kind(x, &x->argv[1], RK_SET, &existed, &status) < 0) return status;
-    rd_sql(sql, "INSERT INTO @ (k, m) VALUES (?, ?) ON CONFLICT (k, m) DO NOTHING", x->db, RK_SET);
-    for (added = 0, i = 2; i < x->argc; i++) {
-        rd_param_key(&p[0], &x->argv[1]);
-        rd_param_key(&p[1], &x->argv[i]);
-        status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, &changed);
+    for (added = 0, i = 2; i < x->argc; i += count) {
+        count = x->argc - i < RD_SADD_ROWS ? x->argc - i : RD_SADD_ROWS;
+        strcpy(pattern, "INSERT INTO @ (k, m) VALUES (?, ?)");
+        n = strlen(pattern);
+        for (j = 0; j < count; j++) {
+            if (j) {
+                memcpy(pattern + n, ", (?, ?)", 8);
+                n += 8;
+            }
+            rd_param_key(&p[2 * j], &x->argv[1]);
+            rd_param_key(&p[2 * j + 1], &x->argv[i + j]);
+        }
+        strcpy(pattern + n, " ON CONFLICT (k, m) DO NOTHING");
+        rd_sql(sql, pattern, x->db, RK_SET);
+        status = rd_run(x->s, x->c, sql, p, 2 * count, NULL, NULL, &changed);
         if (status != DB_OK) return status;
         added += (long)changed;
     }

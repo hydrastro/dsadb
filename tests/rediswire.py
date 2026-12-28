@@ -369,6 +369,13 @@ def lists(c):
     check(c.call("RPUSH", "l", "a", "b", "c"), 3, "RPUSH")
     check(c.call("LPUSH", "l", "x", "y"), 5, "LPUSH")
     check(c.call("LRANGE", "l", 0, -1), [b"y", b"x", b"a", b"b", b"c"], "LRANGE")
+    # Up to 16 elements a statement: pushes of 40 and 17 keep their order.
+    many = ["e%d" % i for i in range(40)]
+    check(c.call("LPUSH", "lm", *many), 40, "LPUSH of 40")
+    check(c.call("RPUSH", "lm", *many[:17]), 57, "RPUSH of 17")
+    check(c.call("LRANGE", "lm", 0, -1), [v.encode() for v in many[::-1] + many[:17]], "the order of 57")
+    check(c.call("LINDEX", "lm", "39"), b"e0", "LINDEX after them")
+    check(c.call("DEL", "lm"), 1, "DEL of the list")
     for a, b, want in ((0, 0, [b"y"]), (-2, -1, [b"b", b"c"]), (1, 3, [b"x", b"a", b"b"]), (3, 1, []),
                        (-100, 100, [b"y", b"x", b"a", b"b", b"c"]), (5, 10, [])):
         check(c.call("LRANGE", "l", a, b), want, ("LRANGE", a, b))
@@ -405,6 +412,13 @@ def sets(c):
     check(c.call("SADD", "s", "a", "b", "c", "a"), 3, "SADD")
     check(c.call("SADD", "s", "c", "d"), 1, "SADD of one new")
     check(c.call("SADD", "s", "a", "c"), 0, "SADD of members there")
+    # Up to 16 members a statement: 40 with repeats, some there.
+    members = ["m%d" % (i % 23) for i in range(40)] + ["a", "b"]
+    check(c.call("SADD", "sm", *members), 25, "SADD of 42 with repeats")
+    check(c.call("SADD", "sm", *(members + ["new"])), 1, "SADD of 43, one new")
+    check(c.call("SCARD", "sm"), 26, "SCARD after them")
+    check(sorted(c.call("SMEMBERS", "sm")), sorted(set(v.encode() for v in members + ["new"])), "SMEMBERS of 26")
+    check(c.call("DEL", "sm"), 1, "DEL of the set")
     check(sorted(c.call("SMEMBERS", "s")), [b"a", b"b", b"c", b"d"], "SMEMBERS")
     check(c.call("SISMEMBER", "s", "a"), 1, "SISMEMBER")
     check(c.call("SMISMEMBER", "s", "a", "z"), [1, 0], "SMISMEMBER")
