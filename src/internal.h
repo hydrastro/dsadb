@@ -4895,6 +4895,10 @@ db_status_t db_paged_mutate(db_stmt_t *s);
 db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned);
 void db_live_index_restore(db_t *db, const db_live_index_stats_t *stats);
 db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id);
+/* COUNT over an INTEGER key interval of an indexed table no write changed
+ * (PAGE RANGE COUNT): the keys from the key map's runs, no row read, the
+ * scan left empty; otherwise nothing done. */
+db_status_t db_disk_count_keys(db_stmt_t *s);
 db_status_t db_isnap_verify(db_t *db);
 size_t db_disk_slots(const db_table_t *table);
 db_status_t db_disk_join_next(db_stmt_t *s, db_join_t *join, size_t block,

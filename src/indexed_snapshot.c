@@ -484,12 +484,18 @@ db_status_t db_isnap_verify(db_t *db)
 
 /* The tree's cached pages: 20 while it is written; a paged writer's, whose
  * every update looks up its slot's row id here, a 64th of its memory
- * budget (4 to 4096); 4 for a reader, which may be small. */
+ * budget (4 to 4096); a reader's, whose random probes would read and
+ * check a page of it each when it does not hold them, a 128th, no more
+ * than the tree's pages (4 to 4096). */
 static size_t index_frames(const db_isnap_t *x)
 {
     size_t frames;
     if (x->writing) return 20;
-    if (!db_live_paged_writer(x->db)) return 4;
+    if (!db_live_paged_writer(x->db)) {
+        frames = x->db->config.memory_limit / 128 / DB_PAGE_BYTES;
+        if (frames > x->index_pages) frames = x->index_pages;
+        return frames < 4 ? 4 : frames > 4096 ? 4096 : frames;
+    }
     frames = x->db->config.memory_limit / 64 / DB_PAGE_BYTES;
     return frames < 4 ? 4 : frames > 4096 ? 4096 : frames;
 }

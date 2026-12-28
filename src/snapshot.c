@@ -3055,10 +3055,73 @@ static db_status_t index_reverse_block(db_stmt_t *s, db_disk_scan_t *scan)
     return stream->status;
 }
 
+/* A bound's INTEGER value of a key interval's term; 0 for another type
+ * (the WHERE then reads the rows), -1 for NULL (no key in the interval). */
+static int interval_bound(db_stmt_t *s, const db_expr_t *e, long *out)
+{
+    db_value_t v;
+    if (e->op == OP_PARAM) v = ((db_parameter_t *)ds_vec_at(&s->parameters, e->index))->value;
+    else if (e->op == OP_LITERAL) v = e->value;
+    else return 0;
+    if (v.type == DB_NULL) return -1;
+    if (v.type != DB_INTEGER) return 0;
+    *out = v.u.basic.integer;
+    return 1;
+}
+
+/* The INTEGER keys [*lo, *hi] of a WHERE of terms on an INTEGER primary
+ * key alone (plan.c's key_interval), its bounds literals or parameters:
+ * 1, or 0 when it cannot say (another type, ROW_ID, an outer value). */
+static int key_interval_values(db_stmt_t *s, const db_expr_t *e, long *lo, long *hi)
+{
+    const db_expr_t *col, *bound;
+    long a, b;
+    int got, op, reversed;
+    if (e->op == OP_AND) return key_interval_values(s, e->left, lo, hi) && key_interval_values(s, e->right, lo, hi);
+    col = e->left;
+    if (e->op == OP_BETWEEN || e->op == OP_BETWEEN_SYMMETRIC) {
+        if (col->op != OP_COLUMN || col->index != s->table->primary) return 0;
+        got = interval_bound(s, col->next, &a);
+        if (got > 0) got = interval_bound(s, col->next->next, &b);
+        if (got <= 0) {
+            if (got < 0) *lo = 1, *hi = 0;
+            return got < 0;
+        }
+        if (e->op == OP_BETWEEN_SYMMETRIC && a > b) { long t = a; a = b; b = t; }
+        if (a > *lo) *lo = a;
+        if (b < *hi) *hi = b;
+        return 1;
+    }
+    op = e->op;
+    reversed = col->op != OP_COLUMN;
+    bound = reversed ? col : e->right;
+    if (reversed) col = e->right;
+    if (col->op != OP_COLUMN || col->index != s->table->primary) return 0;
+    got = interval_bound(s, bound, &a);
+    if (got < 0 && op == OP_NOT_DISTINCT) return 0;
+    if (got <= 0) {
+        if (got < 0) *lo = 1, *hi = 0;
+        return got < 0;
+    }
+    if (reversed) op = op == OP_LT ? OP_GT : op == OP_GT ? OP_LT : op == OP_LE ? OP_GE : op == OP_GE ? OP_LE : op;
+    switch (op) {
+    case OP_EQ: case OP_NOT_DISTINCT:
+        if (a > *lo) *lo = a;
+        if (a < *hi) *hi = a;
+        return 1;
+    case OP_GE: if (a > *lo) *lo = a; return 1;
+    case OP_GT: if (a == LONG_MAX) { *lo = 1; *hi = 0; return 1; } if (a + 1 > *lo) *lo = a + 1; return 1;
+    case OP_LE: if (a < *hi) *hi = a; return 1;
+    case OP_LT: if (a == LONG_MIN) { *lo = 1; *hi = 0; return 1; } if (a - 1 < *hi) *hi = a - 1; return 1;
+    default: return 0;
+    }
+}
+
 static db_status_t count_range(db_stmt_t *s, disk_range_t *range, int *covered)
 {
     db_value_t cells[DB_MAX_COLUMNS], result;
     db_status_t status;
+    long lo, hi, first, last;
     int end;
     *covered = 0;
     for (end = 0; end < 2; end++) {
@@ -3067,9 +3130,27 @@ static db_status_t count_range(db_stmt_t *s, disk_range_t *range, int *covered)
             cells[s->table->primary] = end ? range->key_max : range->key_min;
         status = db_eval(s, s->predicate, cells, &result);
         if (status != DB_OK) return status;
-        if (result.type != DB_BOOLEAN || !result.u.basic.integer) return DB_OK;
+        if (result.type != DB_BOOLEAN || !result.u.basic.integer) break;
     }
-    s->covered_count += range->live_count;
+    if (end == 2) {
+        s->covered_count += range->live_count;
+        *covered = 1;
+        return DB_OK;
+    }
+    /* A block in part: when its live rows' distinct INTEGER keys, all
+     * between its ends, are as many as the integers there (so every one),
+     * and no row of the table changed, the keys in the interval count
+     * without reading them. */
+    if (s->table->primary == DB_NONE || range->key_min.type != DB_INTEGER || range->key_max.type != DB_INTEGER ||
+        disk_edit_count(s->table->disk) || !range->live_count ||
+        (unsigned long)(range->key_max.u.basic.integer - range->key_min.u.basic.integer) != range->live_count - 1)
+        return DB_OK;
+    lo = LONG_MIN;
+    hi = LONG_MAX;
+    if (!key_interval_values(s, s->where, &lo, &hi)) return DB_OK;
+    first = range->key_min.u.basic.integer > lo ? range->key_min.u.basic.integer : lo;
+    last = range->key_max.u.basic.integer < hi ? range->key_max.u.basic.integer : hi;
+    if (first <= last) s->covered_count += (unsigned long)(last - first) + 1;
     *covered = 1;
     return DB_OK;
 }
@@ -3541,6 +3622,53 @@ db_status_t db_disk_probe_id(db_stmt_t *s, const db_value_t *value, size_t *id)
 }
 
 /* Seek one exact ID or key, or start a primary-key walk inside a run. */
+db_status_t db_disk_count_keys(db_stmt_t *s)
+{
+    db_disk_table_t *disk;
+    db_index_walk_t walk;
+    unsigned long klo, khi, key, last, first, from, to, v[6];
+    long lo, hi;
+    db_status_t status;
+    disk = s->table->disk;
+    if (!s->count_blocks || !disk->index || disk->key64 || wide_table(s->table) || s->table->primary == DB_NONE ||
+        ((db_column_t *)ds_vec_at(&s->table->columns, s->table->primary))->type != DB_INTEGER || s->table->holes ||
+        disk_edit_count(disk) || disk_ranges(disk) != base_ranges(disk) || s->scan_first >= s->scan_end)
+        return DB_OK;
+    lo = LONG_MIN;
+    hi = LONG_MAX;
+    if (!key_interval_values(s, s->where, &lo, &hi)) return DB_OK;
+    s->scan_end = s->scan_first;
+    if (lo < -2147483647L - 1) lo = -2147483647L - 1;
+    if (hi > 2147483647L) hi = 2147483647L;
+    if (lo > hi) return DB_OK;
+    klo = (unsigned long)(lo + 2147483647L + 1);
+    khi = (unsigned long)(hi + 2147483647L + 1);
+    db_isnap_probe(disk->index, 1);
+    memset(&walk, 0, sizeof(walk));
+    for (key = klo;;) {
+        if (DB_INTERRUPTED(s->db)) { status = DB_CANCELLED; break; }
+        status = db_isnap_advance(disk->index, disk->space + 3, key, &last, v, &walk);
+        if (status == DB_DONE) {
+            status = DB_OK;
+            break;
+        }
+        if (status != DB_OK) break;
+        first = v[4];
+        if (first > last || last - first >= DISK_RANGE_ROWS) {
+            status = db_fail(s->db, DB_CORRUPT, 0, "invalid indexed snapshot run");
+            break;
+        }
+        if (first > khi) break;
+        from = first > klo ? first : klo;
+        to = last < khi ? last : khi;
+        s->covered_count += to - from + 1;
+        if (last >= khi) break;
+        key = last + 1;
+    }
+    ds_pbtree_iter_destroy(&walk.iter);
+    return status;
+}
+
 db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id)
 {
     db_disk_table_t *disk;

@@ -11086,7 +11086,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         if ((stmt->kind == ST_SELECT || (stmt->db->writer &&
             (stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE))) && db_disk_indexed(stmt->table)) {
             if (stmt->lookup) value = bound_value(stmt, stmt->lookup);
-            status = db_disk_seek_point(stmt, stmt->lookup ? &value : NULL);
+            status = stmt->count_blocks ? db_disk_count_keys(stmt) : DB_OK;
+            if (status == DB_OK) status = db_disk_seek_point(stmt, stmt->lookup ? &value : NULL);
             if (status == DB_OK && stmt->page_secondary) {
                 if (stmt->page_secondary->op == OP_IN || stmt->page_secondary->op == OP_BETWEEN)
                     status = secondary_intervals(stmt);

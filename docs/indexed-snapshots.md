@@ -60,6 +60,13 @@ Per-statement scan statistics count data pager misses during execution.
   hit decodes one row, which can span several pages. A miss can skip data
   reads entirely. MIN and MAX of the primary key or ROW_ID() on the whole
   table can use the table summary.
+- `COUNT(*)` over an interval of an INTEGER primary key (`BETWEEN`,
+  comparisons, equalities, with literals or parameters) counts the key
+  map's runs of consecutive keys, reading no row (EXPLAIN: `PAGE RANGE
+  COUNT`), while no write has changed the table; a block the interval
+  covers counts from its summary otherwise, and one it covers in part
+  from its ends when its keys are consecutive. Here 64 keys of 100,000
+  counted in 1.1 µs, against 4.4 µs for SQLite's file and 154 µs before.
 - An eligible ascending primary-key ORDER BY can stream from the key map
   with or without a LIMIT. The cursor applies remaining filters and can
   stop once it reaches a requested limit. An eligible
@@ -88,11 +95,14 @@ format reads every row first, at some 260 MB/s here. Reuse an open
 reader where its snapshot is fresh enough, and use DSIX for readers that
 open often.
 
-The tree uses four pager frames per reader. A streaming cursor uses two
-data frames. Open costs also depend on schema size, number of tables, and
-any tables that need the ordinary path. Full integrity checks intentionally
-read the rows and verify index contents. The exporter measures the stream,
-then encodes data and index together. This adds CPU and disk work to export.
+A reader keeps the tree's pages in a 128th of its memory limit (32 pages
+of the default 16 MiB, never more than the tree has, at least four), so
+random probes stop reading and checking the same index pages again. A
+streaming cursor uses two data frames. Open costs also depend on schema
+size, number of tables, and any tables that need the ordinary path. Full
+integrity checks intentionally read the rows and verify index contents.
+The exporter measures the stream, then encodes data and index together.
+This adds CPU and disk work to export.
 
 The point maps share a single entry per run in each map when encoded row
 lengths match and IDs and primary keys increase consecutively. A run ends
