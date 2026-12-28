@@ -8771,6 +8771,14 @@ static int range_bound(db_stmt_t *s, int side, db_value_t *out)
  * positions hold just the rows inside the bounds. A LIKE prefix's window
  * is never exact, as the WHERE still judges the rest of the pattern; an
  * IN list's index is read whole here (index_in_slots gathers the list). */
+/* A bound of a column's type, or an integer of an integer column's: the
+ * view compares them as the WHERE does, so the window is what it keeps. */
+static int exact_kind(int bound, int column)
+{
+    return bound == column || ((bound == DB_INTEGER || bound == DB_BIGINT) &&
+                               (column == DB_INTEGER || column == DB_BIGINT));
+}
+
 /* A prefix range's equalities' values (EP01), each of its column's kind:
  * 0 when one cannot bound the view; *null when one is NULL (no row has
  * it), *same unless one is of another type. */
@@ -8783,7 +8791,8 @@ static int prefix_values(db_stmt_t *s, const db_index_t *ix, db_value_t *bounds,
         bounds[k] = bound_value(s, s->rare->equal[k]);
         if (!view_bound(s->table, ix->columns[k], &bounds[k])) return 0;
         if (bounds[k].type == DB_NULL) *null = 1;
-        else if (bounds[k].type != ((const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[k]))->type)
+        else if (!exact_kind(bounds[k].type,
+                             ((const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[k]))->type))
             *same = 0;
     }
     return 1;
@@ -8809,16 +8818,18 @@ static int prefix_window(db_stmt_t *s, const db_index_t *ix, const db_value_t *l
     }
     if (s->range_lower) {
         bounds[prefix] = *lo;
-        *first = db_index_order_find_prefix(ix, bounds, prefix + 1, s->range_lower_open && lo->type == col->type, 0);
-        if (lo->type != col->type) same = 0;
+        *first = db_index_order_find_prefix(ix, bounds, prefix + 1,
+                                            s->range_lower_open && exact_kind(lo->type, col->type), 0);
+        if (!exact_kind(lo->type, col->type)) same = 0;
     } else if (s->range_upper) {
         db_value_clear(&bounds[prefix]);
         *first = db_index_order_find_prefix(ix, bounds, prefix + 1, 1, 0);
     } else *first = db_index_order_find_prefix(ix, bounds, prefix, 0, 0);
     if (s->range_upper) {
         bounds[prefix] = *hi;
-        *end = db_index_order_find_prefix(ix, bounds, prefix + 1, s->range_upper_open && hi->type == col->type, 1);
-        if (hi->type != col->type) same = 0;
+        *end = db_index_order_find_prefix(ix, bounds, prefix + 1,
+                                          s->range_upper_open && exact_kind(hi->type, col->type), 1);
+        if (!exact_kind(hi->type, col->type)) same = 0;
     } else *end = db_index_order_find_prefix(ix, bounds, prefix, 0, 1);
     if (*first > *end) *first = *end;
     *exact = same;
@@ -8866,10 +8877,11 @@ static int index_window(db_stmt_t *s, db_index_t *ix, size_t *first, size_t *end
         *exact = 1;
         return 1;
     }
-    *exact = (!s->range_lower || lo.type == col->type) && (!s->range_upper || hi.type == col->type);
+    *exact = (!s->range_lower || exact_kind(lo.type, col->type)) && (!s->range_upper || exact_kind(hi.type, col->type));
     *first = s->range_lower ?
-        db_index_order_find(ix, &lo, s->range_lower_open && lo.type == col->type, 0) : db_index_order_values(ix);
-    if (s->range_upper) *end = db_index_order_find(ix, &hi, s->range_upper_open && hi.type == col->type, 1);
+        db_index_order_find(ix, &lo, s->range_lower_open && exact_kind(lo.type, col->type), 0) :
+        db_index_order_values(ix);
+    if (s->range_upper) *end = db_index_order_find(ix, &hi, s->range_upper_open && exact_kind(hi.type, col->type), 1);
     if (*first > *end) *first = *end;
     return 1;
 }
@@ -9492,6 +9504,14 @@ static db_status_t start_index_access(db_stmt_t *s, int *taken, spatial_probe_t 
         }
     }
     ordered = s->keep && s->order_index != NULL;
+    /* Without a row limit too, a range of the order index read through
+     * it (a window of at most a third of the rows), where ORDER BY is its
+     * one key alone: its rows come in that order, so none is sorted after
+     * (order_done, below). */
+    if (!ordered && s->order_index && ranged && s->order_index == s->range_index && !s->range_in &&
+        !s->range_text && k <= live / 3 + 16 && ds_vec_size(&s->order) == 1 && !s->distinct &&
+        !s->sorted_distinct && !s->windowed && !s->grouped && !s->percent && !s->with_ties && !s->offset)
+        ordered = 1;
     if (ordered && ranged && (s->order_index != s->range_index || s->range_in || s->range_text) &&
         ((double)k * (double)k < (double)s->keep * (double)live || (s->range_text && exact)))
         ordered = 0;

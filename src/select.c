@@ -4047,6 +4047,17 @@ void db_store_vector_value(db_t *db, db_vector_t *vector, size_t pos, const db_v
             text->size = n;
             return;
         }
+        if (value->type == DB_BIGINT && vector->integers) {
+            /* Below 10^18: its long and its digits at once. */
+            long n;
+            size_t len;
+            len = db_bigint_text_long(value, (char *)text->data, &n);
+            if (len) {
+                text->size = len;
+                ((long *)vector->integers)[pos] = n;
+                return;
+            }
+        }
         text->size = db_is_any_interval(value->type) ? db_format_interval(value,(char *)text->data) :
                      db_is_temporal(value->type) ? db_format_temporal(value,(char *)text->data) :
                      value->type == DB_DOUBLE ? db_format_double(value->u.real,(char *)text->data) :

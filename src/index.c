@@ -26,10 +26,11 @@
 
 /* ---- Ordered views ------------------------------------------------------
  * A range on an index's first column (c < x, c >= x, BETWEEN), or ORDER BY
- * it under a row limit, reads rows from the index's ordered view: a pair
- * per row of its values of the index's first columns (keys of them, all
- * by default, up to DSADB_ORDER_KEYS_MAX) and its slot, sorted by those
- * values in turn (NULLs first), then slot. A range on a later column after
+ * it under a row limit (or after such a range, which comes in its order),
+ * reads rows from the index's ordered view: a pair per row of its values
+ * of the index's first columns (keys of them, all by default, up to
+ * DSADB_ORDER_KEYS_MAX) and its slot, sorted by those values in turn
+ * (NULLs first), then slot. A range on a later column after
  * equalities on the ones before it, or ORDER BY it, reads the window of
  * pairs that agree on them; a bound names a prefix of the keys, and a probe
  * fills the rest with values below or above every value. The first
@@ -900,8 +901,13 @@ static int pair_current(const db_table_t *t, const db_index_t *ix, const order_p
         v = pair_key(p, k);
         cell = &row[ix->columns[k]];
         if (cell->type != v->type) return 0;
-        if (v->type == DB_INTEGER ? cell->u.basic.integer != v->u.basic.integer : db_compare_values(cell, v) != 0)
-            return 0;
+        if (v->type == DB_INTEGER) {
+            if (cell->u.basic.integer != v->u.basic.integer) return 0;
+        } else if (db_is_string(v->type) || db_is_wide(v->type) || v->type == DB_BOOLEAN) {
+            /* A pair copies its row's cells as they are: a current one is
+             * the same, bit for bit. */
+            if (!db_cell_identical(cell, v)) return 0;
+        } else if (db_compare_values(cell, v) != 0) return 0;
     }
     return 1;
 }

@@ -3473,6 +3473,7 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
 int db_primary_key(const db_value_t *v, db_key_t *out);
 int db_bigint_copy(const db_value_t *v, db_value_t *out);
+size_t db_bigint_text_long(const db_value_t *v, char *out, long *n);
 void db_note_key(db_t *db, db_table_t *t, const db_key_t *key);
 int db_key_compare(const db_key_t *a, const db_key_t *b);
 /* keyorder.c: the ordered key view. */

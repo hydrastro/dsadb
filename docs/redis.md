@@ -114,7 +114,8 @@ redis-py and redis-cli against the server ([testing](testing.md)).
   present from start to end. `HSCAN`, `SSCAN` and `ZSCAN` answer in one
   pass (cursor 0).
 - A list's pushes, pops, `LINDEX`, `LSET` and `LLEN` read or write one or
-  two rows, and `LRANGE` the rows it answers with; `LINSERT` moves the
+  two rows, and `LRANGE` the rows it answers with, in one range of the
+  index on `(k, i)` read in its order; `LINSERT` moves the
   elements on its shorter side and `LREM` writes the list again, linear as
   Redis's are. A sorted set's ranges by score (`ZRANGEBYSCORE`, `ZCOUNT`,
   `ZREVRANGE` from an end) read only their rows, through the ordered view
@@ -157,14 +158,14 @@ defaults (no fsync), requests a second (the medians of three runs):
 
 | Command | redis-server | dsadb, `always` | dsadb, `everysec` |
 | --- | ---: | ---: | ---: |
-| GET | 100,503 | 120,482 | 137,931 |
-| SET | 99,502 | 34,247 | 76,923 |
-| INCR | 105,820 | 32,154 | 67,797 |
-| LPUSH | 122,699 | 28,902 | 54,348 |
-| LPOP | 125,786 | 28,090 | 50,891 |
-| HSET | 130,719 | 29,326 | 58,824 |
-| LRANGE_100 | 101,523 | 11,635 | 11,587 |
-| MSET (10 keys) | 139,860 | 18,553 | 25,674 |
+| GET | 109,890 | 105,820 | 125,786 |
+| SET | 124,224 | 34,722 | 69,686 |
+| INCR | 114,286 | 33,278 | 71,685 |
+| LPUSH | 103,093 | 28,902 | 55,249 |
+| LPOP | 109,890 | 28,289 | 48,780 |
+| HSET | 119,760 | 26,042 | 55,556 |
+| LRANGE_100 | 63,492 | 48,193 | 49,628 |
+| MSET (10 keys) | 109,290 | 16,207 | 22,883 |
 
 Reads beat Redis's; a write is a transaction that is logged, and with
 `always` synced, before its reply, where Redis by default keeps the

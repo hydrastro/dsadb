@@ -11,7 +11,7 @@ or its ORDER BY (both directions, NULLS FIRST and LAST, with LIMIT), or
 equalities alone. Both engines must give the same rows; EXPLAIN must show
 the range on more than one column for the queries that can have it, and
 the integrity check (each view in order and holding every row) must
-pass."""
+pass. The integer columns are INTEGER or BIGINT, each round's choice."""
 import ctypes as C
 import random
 import sqlite3
@@ -117,8 +117,10 @@ def main(path, rounds=10, steps=400):
         spec = structure if not keys else (structure[:-1] + ", " + keys + ")" if "(" in structure else
                                            structure + "(" + keys + ")")
         oracle = sqlite3.connect(":memory:", isolation_level=None)
+        # BIGINT columns too, bounded by INTEGER literals (an exact window).
+        kinds = (rng.choice(["INTEGER", "BIGINT"]), rng.choice(["INTEGER", "BIGINT"]))
         for sql in ["DROP TABLE IF EXISTS t",
-                    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER, d DOUBLE PRECISION)"]:
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, a %s, b TEXT, c %s, d DOUBLE PRECISION)" % kinds]:
             engine.run(sql)
             oracle.execute(sql)
         for name, columns in [("i_ac", "a, c"), ("i_bca", "b, c, a"), ("i_ad", "a, d")]:

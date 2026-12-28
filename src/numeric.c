@@ -150,6 +150,32 @@ static void unpack(const db_value_t *v, magnitude_t *a, int *negative, int *scal
     }
 }
 
+/* A BIGINT below 10^18 (its scale 0) as a long of 64 bits and as the
+ * text db_format_number writes (NUL after it): the text's length, 0 for
+ * the others. */
+size_t db_bigint_text_long(const db_value_t *v, char *out, long *n)
+{
+    char digits[24], *at;
+    unsigned long u;
+    size_t len;
+    int i;
+    if (sizeof(unsigned long) < 8 || v->type != DB_BIGINT || v->u.num.scale) return 0;
+    i = top_pair(v);
+    if (i >= 9) return 0;
+    for (u = 0; i >= 0; i--) u = u * 100UL + v->u.num.pair[i];
+    *n = v->u.num.negative ? -(long)u : (long)u;
+    at = digits + sizeof(digits);
+    do {
+        *--at = (char)('0' + u % 10UL);
+        u /= 10UL;
+    } while (u);
+    if (v->u.num.negative && *n) *--at = '-';
+    len = (size_t)(digits + sizeof(digits) - at);
+    memcpy(out, at, len);
+    out[len] = '\0';
+    return len;
+}
+
 /* A BIGINT copied as it is where it is below 10^18 (its scale 0): the
  * value an assignment's unpacking and packing again would give. 0 for
  * the others. */

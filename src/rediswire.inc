@@ -134,9 +134,19 @@ static void rd_int(client_t *c, long n)
 
 static void rd_bulk(client_t *c, const char *p, size_t n)
 {
-    char text[32];
-    sprintf(text, "$%lu\r\n", (unsigned long)n);
-    rd_put(c, text);
+    char text[32], *at;
+    unsigned long left;
+    /* $<n>\r\n, the digits written from the end. */
+    at = text + sizeof(text);
+    *--at = '\n';
+    *--at = '\r';
+    left = (unsigned long)n;
+    do {
+        *--at = (char)('0' + left % 10);
+        left /= 10;
+    } while (left);
+    *--at = '$';
+    put_bytes(&c->held, at, (size_t)(text + sizeof(text) - at));
     put_bytes(&c->held, p, n);
     put_bytes(&c->held, "\r\n", 2);
 }
@@ -2724,7 +2734,8 @@ static db_status_t rd_hscan(rd_ctx_t *x)
 /* Few positions, or few of the list: read or removed one by one. */
 static int rd_list_few(long count, long total)
 {
-    return count <= 32 || count * 8 <= total;
+    (void)total;
+    return count <= 1;
 }
 
 /* The elements at positions from..to, in order or reversed (columns: v,

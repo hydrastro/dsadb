@@ -807,12 +807,33 @@ int db_value_exact_long(const db_value_t *v, long *out)
 /* Bound operands have a common type. NULL sorts below all non-NULL values.
  * INTEGERs and plain strings, the usual operands, compare here without a
  * stack frame; db_compare_mixed takes the rest. */
+/* Two BIGINTs (scale 0, so their pairs line up): the sign, then the
+ * pairs from the highest, eight at a time while they agree. */
+static int compare_bigints(const db_value_t *a, const db_value_t *b)
+{
+    unsigned long x, y;
+    int i, cmp;
+    if (a->u.num.negative != b->u.num.negative) return a->u.num.negative ? -1 : 1;
+    i = DB_PRECISION / 2 - 1;
+    while (i + 1 >= (int)sizeof(x)) {
+        memcpy(&x, a->u.num.pair + i + 1 - sizeof(x), sizeof(x));
+        memcpy(&y, b->u.num.pair + i + 1 - sizeof(y), sizeof(y));
+        if (x != y) break;
+        i -= (int)sizeof(x);
+    }
+    for (cmp = 0; i >= 0 && !cmp; i--)
+        if (a->u.num.pair[i] != b->u.num.pair[i]) cmp = a->u.num.pair[i] < b->u.num.pair[i] ? -1 : 1;
+    return a->u.num.negative ? -cmp : cmp;
+}
+
 int db_compare_values(const db_value_t *a, const db_value_t *b)
 {
     const unsigned char *x, *y;
     size_t length, left, right, i;
     if (a->type == DB_INTEGER && b->type == DB_INTEGER)
         return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+    if (a->type == DB_BIGINT && b->type == DB_BIGINT && !a->u.num.scale && !b->u.num.scale)
+        return compare_bigints(a, b);
     /* DOUBLE values are finite: no NaN to order. */
     if (a->type == DB_DOUBLE && b->type == DB_DOUBLE)
         return (a->u.real > b->u.real) - (a->u.real < b->u.real);
