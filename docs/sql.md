@@ -265,6 +265,13 @@ what it shifts, takes `n` modulo that width in bits (`1 << 33` is 2), and
 is -2). These operators, `~` included, bind more loosely than `+` and
 `*` (`1 + 2 & 3` is 3, `~ 1 + 1` is `~ 2`), as in PostgreSQL.
 
+PostgreSQL's other numeric operators are read too: `a ^ b` is POWER,
+from left to right (`2 ^ 3 ^ 2` is 64), binding tighter than `*` and
+looser than a sign (`-2 ^ 2` is 4); of integers it gives a DOUBLE
+PRECISION (`2 ^ -1` is 0.5), of a DECIMAL a DECIMAL. `|/ x` is the
+square root, `||/ x` the cube root and `@ x` the absolute value, binding
+as `~` does (`|/ 16 + 9` is 5).
+
 `BIT_AND`, `BIT_OR` and `BIT_XOR` are aggregate extensions. They ignore
 NULLs, return NULL on empty input, and support DISTINCT and FILTER through
 the memory and spill paths. `ANY` and `SOME` are boolean aggregate spellings

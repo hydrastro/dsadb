@@ -796,6 +796,29 @@ def array_functions(dsadb):
     db.close()
 
 
+def operators(dsadb):
+    """PostgreSQL's ^ (left to right, above * and below a sign), |/, ||/
+    and @, and its casts between booleans and integers."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("2 ^ 10, 2 ^ -1, 2.5 ^ 2, 4 ^ 0.5", (1024.0, 0.5, decimal.Decimal("6.25"), 2.0)),
+            ("-2 ^ 2, 2 * 3 ^ 2, 2 ^ 3 ^ 2, 2 ^ (3 ^ 2)", (4.0, 18.0, 64.0, 512.0)),
+            ("pg_typeof(2 ^ 10), pg_typeof(2.5 ^ 2), power(2, 3)", ("double precision", "numeric", 8)),
+            ("|/ 16, ||/ 27, |/ 16 + 9, @ -5, @ 3 - 5", (4.0, 3.0, 5.0, 5, 2)),
+            ("TRUE::INTEGER, CAST(FALSE AS INTEGER), CAST(TRUE AS BIGINT)", (1, 0, 1)),
+            ("0::BOOLEAN, 5::BOOLEAN, 1::BOOLEAN", (False, True, True)),
+            ("'yes'::BOOLEAN, 'no'::BOOLEAN, ' On '::BOOLEAN, 'OFF'::BOOLEAN", (True, False, True, False)),
+            ("'y'::BOOLEAN, 'n'::BOOLEAN, 't'::BOOLEAN, 'F'::BOOLEAN, '1'::BOOLEAN", (True, False, True, False, True)),
+            ("'unknown'::BOOLEAN, 5 & 3, 5 # 3", (None, 1, 6))):
+        case(db, "SELECT " + sql, [want])
+    case(db, "SELECT sum(x::INTEGER) FROM (VALUES (true), (false), (true)) AS v (x)", [(2,)])
+    case(db, "SELECT x ^ 2 FROM (VALUES (3), (NULL)) AS v (x)", [(9.0,), (None,)])
+    case(db, "SELECT ? ^ 2", [(9.0,)], [3])
+    case(db, "SELECT 'maybe'::BOOLEAN", "invalid BOOLEAN")
+    case(db, "SELECT TRUE::NUMERIC", "incompatible")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -806,6 +829,7 @@ def main():
         json_rows(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
+        operators(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

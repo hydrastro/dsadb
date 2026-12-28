@@ -124,7 +124,11 @@ ANALYZE t;  CLUSTER t;  OPTIMIZE TABLE t;
 ```
 
 `x::type` is CAST(x AS type), with the type names int2, int4, int8,
-tinyint, mediumint, timestamptz and timetz. `TOP n [PERCENT] [WITH
+tinyint, mediumint, timestamptz and timetz. As in PostgreSQL, a BOOLEAN
+casts to an integer (1 or 0) and an integer to a BOOLEAN (true unless
+0), and text casts to a BOOLEAN from `t`, `true`, `y`, `yes`, `on`, `1`
+and `f`, `false`, `n`, `no`, `off`, `0`, in any case and with spaces
+around. `TOP n [PERCENT] [WITH
 TIES]` after SELECT is FETCH FIRST (WITH TIES needs ORDER BY; TOP with
 LIMIT, OFFSET or FETCH is 42601). DIV is integer division truncated
 toward zero and MOD the remainder. DECODE with three or more arguments

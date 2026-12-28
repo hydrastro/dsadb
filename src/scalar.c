@@ -454,8 +454,10 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         actual = (int)args[1].u.basic.integer;
         if ((!db_is_numeric(type) && type != DB_NULL && type != DB_UNKNOWN) ||
             (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN)) goto mismatch;
-        /* An exact base keeps its type under an INTEGER exponent. */
-        *out = type == DB_DOUBLE || (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN) ?
+        /* An exact base keeps its type under an INTEGER exponent, but
+         * PostgreSQL's ^ gives an integer's power as a DOUBLE. */
+        *out = type == DB_DOUBLE || (actual != DB_INTEGER && actual != DB_NULL && actual != DB_UNKNOWN) ||
+               (ins->value.type == DB_INTEGER && ins->value.u.basic.integer == 1 && type != DB_DECIMAL) ?
                DB_DOUBLE : type;
         return DB_OK;
     }
@@ -788,6 +790,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (ins->value.type==DB_BOOLEAN) {
             if (actual!=DB_BOOLEAN && actual!=DB_TEXT && actual!=DB_INTEGER &&
                 actual!=DB_UNKNOWN && actual!=DB_NULL) goto mismatch;
+        } else if (actual == DB_BOOLEAN) {
+            /* PostgreSQL's boolean::integer, 1 or 0. */
+            if (ins->value.type != DB_INTEGER && ins->value.type != DB_BIGINT) goto mismatch;
         } else if (db_is_temporal(ins->value.type)) {
             /* Text, a timestamp (with or without a zone) to any datetime,
              * a type to itself with or without a zone, a date to a timestamp. */
@@ -1836,18 +1841,29 @@ numeric_range:
     if (op == OP_CAST && ins->value.type == DB_BOOLEAN) {
         long bit;
         if (args->type==DB_TEXT) {
+            /* TRUE, FALSE and UNKNOWN, and PostgreSQL's t, y, yes, on, 1
+             * and f, n, no, off, 0, in any case. */
+            static const char *const words[] = {"t", "true", "y", "yes", "on", "1",
+                                                "f", "false", "n", "no", "off", "0"};
             char word[8];
-            size_t n=args->u.basic.text.size;
+            const char *t;
+            size_t n, k;
+            t = args->u.basic.text.data;
+            n = args->u.basic.text.size;
+            while (n && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\r')) { t++; n--; }
+            while (n && (t[n - 1] == ' ' || t[n - 1] == '\t' || t[n - 1] == '\n' || t[n - 1] == '\r')) n--;
             if (n>7) goto bad_boolean;
             for (i=0;i<n;i++) {
-                int c=(unsigned char)args->u.basic.text.data[i];
+                int c=(unsigned char)t[i];
                 word[i]=(char)(c>='A' && c<='Z' ? c+'a'-'A' : c);
             }
-            if ((n==4 && !memcmp(word,"true",4)) || (n==1 && word[0]=='1')) bit=1;
-            else if ((n==5 && !memcmp(word,"false",5)) || (n==1 && word[0]=='0')) bit=0;
-            else if (n==7 && !memcmp(word,"unknown",7)) return DB_OK;
-            else goto bad_boolean;
-        } else {
+            word[n] = '\0';
+            if (!strcmp(word, "unknown")) return DB_OK;
+            for (k = 0; k < sizeof(words) / sizeof(words[0]) && strcmp(word, words[k]); k++) {}
+            if (k == sizeof(words) / sizeof(words[0])) goto bad_boolean;
+            bit = k < 6;
+        } else if (args->type == DB_INTEGER) bit = args->u.basic.integer != 0;   /* PostgreSQL's: not 0 */
+        else {
             bit=args->u.basic.integer;
             if (bit!=0 && bit!=1) goto bad_boolean;
         }
@@ -2057,6 +2073,12 @@ bad_boolean:
         target.smallint = ins->value.u.cast.smallint;
         if (args->type == DB_TEXT && target.type == DB_DOUBLE)
             return db_parse_double(db,args->u.basic.text.data,args->u.basic.text.size,ins->offset,out);
+        if (args->type == DB_BOOLEAN) {
+            db_value_clear(&parsed);
+            parsed.type = DB_INTEGER;
+            parsed.u.basic.integer = args->u.basic.integer != 0;
+            args = &parsed;
+        }
         if (args->type == DB_TEXT) {
             status = db_parse_number(db,args->u.basic.text.data,args->u.basic.text.size,0,
                                      DB_DECIMAL,ins->offset,&parsed);

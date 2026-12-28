@@ -13,7 +13,8 @@ enum token_kind {
     TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1,  /* <-> <=> <#> <+> */
     TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
     /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
-    TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED, TK_OVERLAP,
+    TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
+    TK_OVERLAP, TK_CARET,                  /* PostgreSQL's && (arrays) and ^ (POWER) */
     TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
     TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT  /* & | # << >>: PostgreSQL's bitwise operators */
 };
@@ -622,6 +623,7 @@ static void advance(parser_t *p)
                 p->token = TK_OVERLAP;
             } else p->token = TK_AMP;
             break;
+        case '^': p->token = TK_CARET; break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
@@ -5080,6 +5082,31 @@ static db_expr_t *prefix(parser_t *p)
         if (expr != NULL) expr->left = child;
         return expr;
     }
+    if ((p->token == TK_BAR || p->token == TK_PIPE) && p->end < p->size && p->sql[p->end] == '/') {
+        /* |/ x and ||/ x: PostgreSQL's square and cube roots, with its
+         * operators' precedence (|/ 16 + 9 is 5). */
+        db_expr_t *tail;
+        op = p->token == TK_BAR ? OP_SQRT : OP_CBRT;
+        advance(p);
+        advance(p);
+        child = expression(p, 46);
+        expr = node(p, op, offset);
+        if (!expr) return NULL;
+        tail = NULL;
+        add_arg(expr, &tail, child);
+        return expr;
+    }
+    if (p->token == TK_AT) {
+        /* @ x: PostgreSQL's absolute value. */
+        db_expr_t *tail;
+        advance(p);
+        child = expression(p, 46);
+        expr = node(p, OP_ABS, offset);
+        if (!expr) return NULL;
+        tail = NULL;
+        add_arg(expr, &tail, child);
+        return expr;
+    }
     if (p->token == TK_TILDE || p->token == TK_LIKE) {
         /* ~ x: PostgreSQL's bitwise NOT, with its operators' precedence
          * (~ 1 + 1 is ~ 2). */
@@ -5503,6 +5530,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_CONTAINS: *op = OP_JSONB_CONTAINS; return 45;
     case TK_CONTAINED: *op = OP_JSONB_CONTAINED; return 45;
     case TK_OVERLAP: *op = OP_ARRAY_OVERLAP; return 45;
+    case TK_CARET: *op = OP_POWER; return 65;
     case TK_EXISTS_ANY: *op = OP_JSONB_EXISTS_ANY; return 45;
     case TK_EXISTS_ALL: *op = OP_JSONB_EXISTS_ALL; return 45;
     case TK_PATH_EXISTS: *op = OP_JSONB_PATH_EXISTS; return 45;
@@ -5999,13 +6027,19 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         }
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
             op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op) || op == OP_BITAND || op == OP_BITOR ||
-            op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT || op == OP_ARRAY_OVERLAP) {
+            op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT || op == OP_ARRAY_OVERLAP ||
+            op == OP_POWER) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;
             add_arg(parent,&tail,left);
             add_arg(parent,&tail,expression(p,precedence+1));
-            if (op == OP_TS_MATCH) parent->index = 2;
+            if (op == OP_POWER) {
+                /* PostgreSQL's ^, left to right: POWER, an integer's as a
+                 * DOUBLE (scalar.c). */
+                parent->value.type = DB_INTEGER;
+                parent->value.u.basic.integer = 1;
+            } else if (op == OP_TS_MATCH) parent->index = 2;
             else if (op != OP_PIPE && op != OP_ARRAY_OVERLAP && !DB_JSONB_OP(op)) {
                 vector_literal(p, parent->left);
                 if (parent->left) vector_literal(p, parent->left->next);
