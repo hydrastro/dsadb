@@ -414,8 +414,10 @@ nomem:
 
 /* ALTER COLUMN ... SET DATA TYPE: new rows whose cell holds the converted
  * value, built before the table changes. A column that keys a constraint
- * or an index, or that an expression stores, keeps its type; CHECK
- * constraints compile for the new type and must hold for every row. */
+ * or an index, that an expression stores or that a generated column (an
+ * expression index's too) reads, keeps its type, as in PostgreSQL: the
+ * stored cells follow their inputs. CHECK constraints compile for the new
+ * type and must hold for every row. */
 static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, const db_column_t *definition)
 {
     ds_vec_t columns, rows;
@@ -456,6 +458,12 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
     db_value_clear(&next.default_value);
     status = db_statement_new(db, &scratch);
     if (status != DB_OK) return status;
+    i = (size_t)db_generated_mentions(scratch, t, col->name);
+    if (i) {
+        db_finalize(scratch);
+        return db_fail(db, DB_CONSTRAINT, 0, i == 2 ? "column is used by an index on an expression" :
+                       "column is used by a generated column");
+    }
     status = db_convert_allowed(scratch, (int)col->type, &next);
     if (status != DB_OK) { db_finalize(scratch); return status; }
     if (col->has_default && !col->clock_default) {

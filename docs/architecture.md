@@ -296,9 +296,11 @@ SET DATA TYPE rebuilds rows like ADD and DROP COLUMN: the new version is
 built completely before the table changes, the change keeps the old one,
 and whichever version loses (old at commit, new at rollback) frees its
 cells of that column. Key columns are excluded so the primary-key map,
-UNIQUE maps and index chains never need rehashing. CHECK constraints and
-generated columns are recompiled against the new layout before the
-statement succeeds. DROP COLUMN finds dependent views and triggers by
+UNIQUE maps and index chains never need rehashing, and so are the columns
+a generated column or an expression index reads, whose stored cells an
+update keeps while their inputs stay (db_generated_program_t). CHECK
+constraints and generated columns are recompiled against the new layout
+before the statement succeeds. DROP COLUMN finds dependent views and triggers by
 compiling them again after the drop, the same test DROP TABLE uses.
 
 ## Primary key order and expression evaluation

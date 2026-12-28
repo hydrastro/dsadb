@@ -14,6 +14,13 @@ indexed lookups with the same queries over an unindexed copy while rows
 change; the database is reloaded from its live log, a checkpoint, a saved
 snapshot and its own dump.
 
+An update keeps the cell of a generated column whose inputs it leaves, as
+PostgreSQL does, and computes it again when it assigns one, the column
+itself, or a trigger may change the row; a program of dates and times is
+computed every time. Random updates, upserts, MERGEs and rollbacks over a
+model check every cell and an expression index after each, then a reload;
+a column a generated column or an expression index reads keeps its type.
+
 Usage: expression_indexes.py DSADB_MODULE.so DSADB_CLI [ROUNDS]
 """
 import importlib.util
@@ -302,6 +309,161 @@ def catalog_parts(dsadb):
     db.close()
 
 
+KEPT_COLUMNS = "id, a, b, c, d, e, ts, ga, gab, gb, gc, g0, gts"
+
+
+def kept_row(i, row):
+    a, b, c, d, e, ts = row
+    return (i, a, b, c, d, e, ts, None if a is None else a.upper(),
+            None if a is None or b is None else "%s:%d" % (a, b), None if b is None else b * 3 + i,
+            None if c is None else len(c), 7, ts)
+
+
+def literal(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, int):
+        return str(v)
+    return "'%s'" % v.replace("'", "''")
+
+
+def stamp(v):
+    return "NULL" if v is None else "TIMESTAMP '%s'" % v
+
+
+def kept_generated(dsadb, rng, work):
+    """Generated columns an update leaves, recomputed ones, and the types
+    of their inputs (the module docstring)."""
+    live = os.path.join(work, "kept")
+    db = dsadb.connect(live=live)
+    case(db, "CREATE TABLE k (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c TEXT, d TEXT, e INTEGER, "
+             "ts TIMESTAMP, ga TEXT GENERATED ALWAYS AS (upper(a)) STORED, "
+             "gab TEXT GENERATED ALWAYS AS (a || ':' || CAST(b AS TEXT)) STORED, "
+             "gb BIGINT GENERATED ALWAYS AS (b * 3 + id) STORED, "
+             "gc INTEGER GENERATED ALWAYS AS (char_length(c)) STORED, g0 INTEGER GENERATED ALWAYS AS (7) STORED, "
+             "gts TEXT GENERATED ALWAYS AS (CAST(ts AS TEXT)) STORED)", [])
+    case(db, "CREATE INDEX k_ld ON k (lower(d))", [])
+    model = {}
+
+    def word():
+        return rng.choice([None, "x", "Ab", "zz", "Mixed", "it's", "q" * rng.randint(1, 30)])
+
+    def number():
+        return rng.choice([None, 0, 1, -5, rng.randint(-1000, 1000)])
+
+    def when():
+        return rng.choice([None, "2026-01-02 03:04:05", "1999-12-31 23:59:59", "2026-06-30 12:00:00"])
+
+    def some_id():
+        return rng.randint(1, 30)
+
+    def compare(context):
+        check(db.execute("SELECT %s FROM k ORDER BY id" % KEPT_COLUMNS),
+              [kept_row(i, model[i]) for i in sorted(model)], context)
+        values = set(r[3].lower() for r in model.values() if r[3] is not None) | {"nope"}
+        for v in sorted(values)[:4]:
+            check(db.execute("SELECT id FROM k WHERE lower(d) = %s ORDER BY id" % literal(v)),
+                  [(i,) for i in sorted(model) if model[i][3] is not None and model[i][3].lower() == v],
+                  (context, "lower(d)", v))
+
+    for i in range(1, 21):
+        model[i] = [word(), number(), word(), word(), number(), when()]
+        db.execute("INSERT INTO k (id, a, b, c, d, e, ts) VALUES (%d, %s)" %
+                   (i, ", ".join([literal(v) for v in model[i][:5]] + [stamp(model[i][5])])))
+    compare("inserted")
+    names = ["a", "b", "c", "d", "e"]
+    for step in range(400):
+        kind = rng.randrange(10)
+        i = some_id()
+        if kind == 0 and model:
+            # One or two plain columns of one row; e is no generated column's.
+            cols = rng.sample(range(5), rng.choice([1, 1, 2]))
+            vals = [word() if names[c] in "acd" else number() for c in cols]
+            db.execute("UPDATE k SET %s WHERE id = %d" %
+                       (", ".join("%s = %s" % (names[c], literal(v)) for c, v in zip(cols, vals)), i))
+            if i in model:
+                for c, v in zip(cols, vals):
+                    model[i][c] = v
+        elif kind == 1:
+            n = number()
+            lo = some_id()
+            db.execute("UPDATE k SET e = %s WHERE id >= %d" % (literal(n), lo))
+            for j in model:
+                if j >= lo:
+                    model[j][4] = n
+        elif kind == 2:
+            # The generated column itself, beside a column it does not read.
+            n = number()
+            db.execute("UPDATE k SET ga = DEFAULT, e = %s WHERE id = %d" % (literal(n), i))
+            if i in model:
+                model[i][4] = n
+        elif kind == 3:
+            # Upserts that assign some columns and leave the rest.
+            row = [word(), number(), word(), word(), number(), when()]
+            sets = rng.choice([["e"], ["a", "d"], ["b"], ["c", "e"], ["ts"]])
+            db.execute("INSERT INTO k (id, a, b, c, d, e, ts) VALUES (%d, %s) ON CONFLICT (id) DO UPDATE SET %s" %
+                       (i, ", ".join([literal(v) for v in row[:5]] + [stamp(row[5])]),
+                        ", ".join("%s = excluded.%s" % (n, n) for n in sets)))
+            if i in model:
+                for n in sets:
+                    c = (names + ["ts"]).index(n)
+                    model[i][c] = row[c]
+            else:
+                model[i] = row
+        elif kind == 4:
+            n = number()
+            db.execute("MERGE INTO k USING (VALUES (%d, %s)) AS s (id, n) ON k.id = s.id "
+                       "WHEN MATCHED THEN UPDATE SET b = s.n WHEN NOT MATCHED THEN INSERT (id, a, b) "
+                       "VALUES (s.id, 'm', s.n)" % (i, literal(n) if n is not None else "CAST(NULL AS INTEGER)"))
+            if i in model:
+                model[i][1] = n
+            else:
+                model[i] = ["m", n, None, None, None, None]
+        elif kind == 5:
+            db.execute("DELETE FROM k WHERE id = %d" % i)
+            model.pop(i, None)
+        elif kind == 6:
+            # A transaction rolled back: the shared and kept cells stay the old row's.
+            db.execute("BEGIN")
+            db.execute("UPDATE k SET e = 99 WHERE id = %d" % i)
+            db.execute("UPDATE k SET a = 'gone', d = 'Gone' WHERE id = %d" % i)
+            db.execute("UPDATE k SET e = 98")
+            db.execute("ROLLBACK")
+        elif kind == 7:
+            t = when()
+            db.execute("UPDATE k SET ts = %s WHERE id = %d" % (stamp(t), i))
+            if i in model:
+                model[i][5] = t
+        elif kind == 8:
+            db.execute("UPDATE k SET e = e + 1, c = c WHERE id < %d" % i)
+            for j in model:
+                if j < i and model[j][4] is not None:
+                    model[j][4] += 1
+        elif i not in model:
+            model[i] = [word(), number(), word(), word(), number(), when()]
+            db.execute("INSERT INTO k (id, a, b, c, d, e, ts) VALUES (%d, %s)" %
+                       (i, ", ".join([literal(v) for v in model[i][:5]] + [stamp(model[i][5])])))
+        if step % 10 == 0 or kind == 6:
+            compare(("step", step, kind))
+    compare("after the steps")
+    case(db, "ALTER TABLE k ALTER COLUMN b SET DATA TYPE BIGINT", "column is used by a generated column")
+    case(db, "ALTER TABLE k ALTER COLUMN c SET DATA TYPE VARCHAR(90)", "column is used by a generated column")
+    case(db, "ALTER TABLE k ALTER COLUMN d SET DATA TYPE VARCHAR(90)", "column is used by an index on an expression")
+    case(db, "ALTER TABLE k ALTER COLUMN e SET DATA TYPE BIGINT", [])
+    compare("e a BIGINT")
+    db.close()
+    db = dsadb.connect(live=live)
+    compare("reopened")
+    # A BEFORE trigger may change any cell: every generated column computes.
+    case(db, "CREATE TRIGGER k_up BEFORE UPDATE ON k FOR EACH ROW BEGIN ATOMIC SET new.a = new.c; END", [])
+    db.execute("UPDATE k SET e = 5")
+    for j in model:
+        model[j][0] = model[j][2]
+        model[j][4] = 5
+    compare("a trigger's change")
+    db.close()
+
+
 def persistence(dsadb, cli, work):
     live = os.path.join(work, "live")
     db = dsadb.connect(live=live)
@@ -362,6 +524,7 @@ def main():
         partial_unique(dsadb)
         catalog_parts(dsadb)
         random_rounds(dsadb, rounds, rng)
+        kept_generated(dsadb, rng, work)
         persistence(dsadb, cli, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)

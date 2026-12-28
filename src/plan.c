@@ -6345,6 +6345,49 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
 
 /* A generation expression follows the CHECK rules, reads no generated
  * column and yields a value the column accepts. */
+/* A date, time or interval: its text, zone or parts may follow the
+ * session's settings, so a program of one is not taken as pure. */
+static int session_typed(int type)
+{
+    type = db_base_type(type);
+    return db_is_temporal(type) || type == DB_INTERVAL || type == DB_INTERVAL_YM || type == DB_INTERVAL_DT;
+}
+
+/* The columns a generated column's program reads, and whether they alone
+ * decide its value (db_generated_program_t). */
+static void generated_inputs(db_generated_program_t *g)
+{
+    const db_instruction_t *ins;
+    size_t i;
+    memset(g->inputs, 0, sizeof(g->inputs));
+    g->pure = 1;
+    for (i = 0; i < ds_vec_size(&g->program->code); i++) {
+        ins = (const db_instruction_t *)ds_vec_at(&g->program->code, i);
+        if (session_typed(ins->result_type)) g->pure = 0;
+        switch (ins->op) {
+        case OP_COLUMN:
+            if (ins->index < DB_MAX_COLUMNS) g->inputs[ins->index / 8] |= (unsigned char)(1 << (ins->index % 8));
+            else g->pure = 0;
+            break;
+        /* Read the clock, the session, the catalog, a sequence or the
+         * row's version or place, or more than named columns. */
+        case OP_PARAM: case OP_STAR: case OP_CLOCK: case OP_ROW_ID: case OP_ROW_START: case OP_SLOT:
+        case OP_OUTPUT: case OP_OUTER: case OP_SUBQUERY: case OP_VARIABLE: case OP_RANDOM: case OP_UUID:
+        case OP_TO_CHAR: case OP_TO_DATE: case OP_TO_TIMESTAMP: case OP_AGE: case OP_SQLITE_DATE:
+        case OP_SQLITE_TIME: case OP_SQLITE_DATETIME: case OP_SQLITE_JULIANDAY: case OP_SQLITE_UNIXEPOCH:
+        case OP_SQLITE_STRFTIME: case OP_MYSQL_WEEK: case OP_MYSQL_YEARWEEK: case OP_DATEPART: case OP_DATENAME:
+        case OP_MYSQL_DATE_ADD: case OP_AT_ZONE: case OP_SAMPLE: case OP_CALL: case OP_ENUM: case OP_TO_TSVECTOR:
+        case OP_TO_TSQUERY: case OP_PLAINTO_TSQUERY: case OP_PHRASETO_TSQUERY: case OP_WEBSEARCH_TO_TSQUERY:
+        case OP_TS_HEADLINE: case OP_SET_CONFIG: case OP_CURRENT_SETTING: case OP_PG_CATALOG: case OP_ADVISORY:
+        case OP_CQL: case OP_NEXTVAL: case OP_CURRVAL: case OP_SETVAL: case OP_AGG: case OP_WINDOW: case OP_GROUP:
+        case OP_GROUPING: case OP_DOMAIN:
+            g->pure = 0;
+            break;
+        default: break;
+        }
+    }
+}
+
 static db_status_t generated_program(db_stmt_t *s, db_expr_t *expr, size_t column, db_program_t **out)
 {
     db_column_t *col;
@@ -6459,6 +6502,7 @@ static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
         g.column = ((db_generated_t *)ds_vec_at(&s->table->generated, i))->column;
         status = generated_program(s, exprs[n + i], g.column, &g.program);
         if (status != DB_OK) return status;
+        generated_inputs(&g);
         if (ds_vec_push(&s->generated, &g) != DS_OK) return db_alloc_error(s->db);
     }
     return DB_OK;

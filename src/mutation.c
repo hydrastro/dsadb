@@ -389,8 +389,9 @@ int db_generated_mentions(db_stmt_t *s, const db_table_t *t, const char *column)
     return found;
 }
 
-/* Compute the generated columns of an owned row from its other columns. */
-db_status_t db_generate(db_stmt_t *s, db_value_t *row)
+/* The generated columns of an owned row from its other columns, but for
+ * those in kept (NULL: none), whose cells stay. */
+static db_status_t generate(db_stmt_t *s, db_value_t *row, const unsigned char *kept)
 {
     db_generated_program_t *g;
     db_value_t value, cell;
@@ -400,6 +401,7 @@ db_status_t db_generate(db_stmt_t *s, db_value_t *row)
     db_value_clear(&cell);
     for (i = 0; i < ds_vec_size(&s->generated); i++) {
         g = (db_generated_program_t *)ds_vec_at(&s->generated, i);
+        if (kept && (kept[g->column / 8] & (1 << (g->column % 8)))) continue;
         /* A row start reads the transaction's time, read once. */
         if (!s->db->version_time_set &&
             ((db_instruction_t *)ds_vec_at(&g->program->code, 0))->op == OP_ROW_START) {
@@ -414,6 +416,29 @@ db_status_t db_generate(db_stmt_t *s, db_value_t *row)
         row[g->column] = cell;
     }
     return DB_OK;
+}
+
+db_status_t db_generate(db_stmt_t *s, db_value_t *row) { return generate(s, row, NULL); }
+
+/* The generated columns an update assigning `assigned` leaves as they are,
+ * as PostgreSQL leaves them: set in kept are those whose programs read the
+ * row's cells alone, none of them assigned, and that are not assigned
+ * themselves. None with triggers, which may change any cell, nor when no
+ * column is marked (any may change). */
+static void generated_kept(db_stmt_t *s, const unsigned char *assigned, unsigned char *kept)
+{
+    const db_generated_program_t *g;
+    size_t i, j;
+    int any;
+    memset(kept, 0, DB_MAX_COLUMNS / 8);
+    for (any = 0, j = 0; j < DB_MAX_COLUMNS / 8; j++) any |= assigned[j];
+    if (!any || s->triggers) return;
+    for (i = 0; i < ds_vec_size(&s->generated); i++) {
+        g = (const db_generated_program_t *)ds_vec_at(&s->generated, i);
+        if (!g->pure || (assigned[g->column / 8] & (1 << (g->column % 8)))) continue;
+        for (j = 0; j < DB_MAX_COLUMNS / 8 && !(g->inputs[j] & assigned[j]); j++) continue;
+        if (j == DB_MAX_COLUMNS / 8) kept[g->column / 8] |= (unsigned char)(1 << (g->column % 8));
+    }
 }
 
 /* The one generated column `column` of an owned row, as db_generate
@@ -620,6 +645,7 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
     db_status_t status;
     size_t i, width, count;
     int generated, share;
+    unsigned char kept[DB_MAX_COLUMNS / 8];
     t = stmt->table;
     width = DB_VSIZE(&t->columns);
     columns = (db_column_t *)DB_VDATA(&t->columns);
@@ -644,8 +670,11 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
     edit->after = (db_value_t *)db_alloc(stmt->db, width * sizeof(*edit->after));
     if (edit->after == NULL) return db_alloc_error(stmt->db);
     share = !stmt->triggers;
+    /* A generated column whose inputs the update leaves keeps its cell. */
+    if (generated) generated_kept(stmt, assigned, kept);
     for (i = 0; i < width; i++) {
-        if (!(assigned[i / 8] & (1 << (i % 8))) && !(generated && db_is_generated(t, i))) {
+        if (!(assigned[i / 8] & (1 << (i % 8))) &&
+            (!generated || (kept[i / 8] & (1 << (i % 8))) || !db_is_generated(t, i))) {
             if (share || !db_is_string(values[i].type)) {
                 edit->after[i] = values[i];
                 continue;
@@ -663,7 +692,7 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
         if (status != DB_OK) return status;
     }
     if (ds_vec_size(&stmt->generated)) {
-        status = db_generate(stmt, edit->after);
+        status = generate(stmt, edit->after, generated ? kept : NULL);
         if (status != DB_OK) return status;
     }
     return DB_HAS_CHECKS(stmt) ? db_check_row(stmt, edit->after) : DB_OK;
@@ -915,7 +944,7 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     db_column_t *cols;
     db_status_t status;
     size_t i, width;
-    unsigned char set[(DB_MAX_COLUMNS + 7) / 8];
+    unsigned char set[(DB_MAX_COLUMNS + 7) / 8], kept[DB_MAX_COLUMNS / 8];
     width = ds_vec_size(&s->table->columns);
     cols = (db_column_t *)ds_vec_data(&s->table->columns);
     edit->after = NULL;
@@ -937,11 +966,13 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     edit->after = (db_value_t *)db_calloc(s->db, width, sizeof(*edit->after));
     if (!edit->after) return db_alloc_error(s->db);
     share = share && !s->triggers;
-    /* The generated columns are computed below: never shared. */
+    /* The generated columns are computed below, never shared, but for
+     * those whose inputs the assignments leave (generated_kept). */
+    generated_kept(s, set, kept);
     for (i = 0; i < DB_VSIZE(&s->table->generated); i++) {
         size_t c;
         c = ((const db_generated_t *)DB_VDATA(&s->table->generated))[i].column;
-        set[c / 8] |= (unsigned char)(1 << (c % 8));
+        if (!(kept[c / 8] & (1 << (c % 8)))) set[c / 8] |= (unsigned char)(1 << (c % 8));
     }
     for (i = 0; i < width; i++) {
         if (share && !(set[i / 8] & (1 << (i % 8)))) {
@@ -956,7 +987,7 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
         if (status != DB_OK) goto failed;
     }
     if (ds_vec_size(&s->generated)) {
-        status = db_generate(s, edit->after);
+        status = generate(s, edit->after, kept);
         if (status != DB_OK) goto failed;
     }
     if (DB_HAS_CHECKS(s)) {

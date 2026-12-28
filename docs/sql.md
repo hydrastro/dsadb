@@ -1131,9 +1131,18 @@ columns of its row by every INSERT, UPDATE, upsert and MERGE, before CHECK
 constraints run. Its expression follows the CHECK rules (no subqueries,
 parameters, aggregates, clock, sequences or ROW_ID) and cannot read
 generated columns. Writes may give it only `DEFAULT`. The expression
-source is stored with the table; columns it reads cannot be dropped or
-renamed, and the generated column itself cannot be dropped, be the primary
-key, or take a DEFAULT.
+source is stored with the table; columns it reads cannot be dropped,
+renamed or change their type, and the generated column itself cannot be
+dropped, be the primary key, or take a DEFAULT.
+
+As in PostgreSQL, an UPDATE, upsert or MERGE that assigns none of the
+columns an expression reads keeps the column's value rather than
+computing it again (`UPDATE line SET note = 'x'` leaves `total` alone).
+It is computed anyway when the column itself is assigned (`SET total =
+DEFAULT`), when a BEFORE trigger may change the row, and for expressions
+that could read more than their columns: dates, times and intervals,
+whose texts and zones follow session settings, and functions such as
+`to_char`, `to_tsvector`, `current_setting` or `AT TIME ZONE`.
 
 ## SIMILAR TO and more string functions
 

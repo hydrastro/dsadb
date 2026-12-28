@@ -1851,6 +1851,12 @@ typedef struct db_generated_def {
 typedef struct db_generated_program {
     size_t column;
     db_program_t *program;
+    /* The columns its program reads, and whether they alone decide its
+     * value (no clock, setting, sequence, row version or date and time,
+     * whose texts and zones a session may change): an update assigning
+     * none of them keeps the cell, as PostgreSQL's does. */
+    unsigned char inputs[DB_MAX_COLUMNS / 8];
+    int pure;
 } db_generated_program_t;
 
 typedef struct db_foreign_key_def {
