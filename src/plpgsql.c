@@ -68,6 +68,7 @@ typedef struct pl {
     size_t nloops;
     unsigned serial;
     int kind, found, handler, fetch, raises, performs, is_void;
+    db_plpgsql_trigger_t *trigger; /* A trigger function's: its table and TG_ values. */
     char top[80];                  /* The outermost block's label. */
     const char *state;
     char why[200];
@@ -348,12 +349,196 @@ static void put(pl_t *pl, const char *text)
     put_n(pl, text, strlen(text));
 }
 
-static void put_token(pl_t *pl, size_t k)
+static void put_span(pl_t *pl, size_t from, size_t to);
+
+static void put_name(pl_t *pl, const char *side, const char *name)
+{
+    put(pl, "\"");
+    put(pl, side);
+    put(pl, ".");
+    for (; *name; name++) put_n(pl, *name == '"' ? "\"\"" : name, 1 + (*name == '"'));
+    put(pl, "\"");
+}
+
+static void put_literal(pl_t *pl, const char *text)
+{
+    put(pl, "'");
+    for (; *text; text++) put_n(pl, *text == '\'' ? "''" : text, 1 + (*text == '\''));
+    put(pl, "'");
+}
+
+/* A trigger's row, as ROW of its columns' parameters, every one read. */
+static void put_row(pl_t *pl, int side)
+{
+    db_plpgsql_trigger_t *t;
+    size_t i;
+    t = pl->trigger;
+    if (!t->columns) {
+        put(pl, "ROW(NULL)");
+        return;
+    }
+    put(pl, "ROW(");
+    for (i = 0; i < t->count; i++) {
+        if (i) put(pl, ", ");
+        put_name(pl, side ? "new" : "old", t->columns[i]);
+        t->used[side][i / 8] |= (unsigned char)(1 << (i % 8));
+    }
+    put(pl, ")");
+}
+
+/* NEW.* or OLD.*: its columns' parameters, one after another. */
+static void put_columns(pl_t *pl, int side)
+{
+    db_plpgsql_trigger_t *t;
+    size_t i;
+    t = pl->trigger;
+    if (!t->columns) {
+        put(pl, "NULL");
+        return;
+    }
+    for (i = 0; i < t->count; i++) {
+        if (i) put(pl, ", ");
+        put_name(pl, side ? "new" : "old", t->columns[i]);
+        t->used[side][i / 8] |= (unsigned char)(1 << (i % 8));
+    }
+}
+
+/* to_jsonb(NEW) and OLD's, a JSONB object of the row's columns, and
+ * to_json(NEW) and row_to_json(NEW), a JSON one in their order; NULL
+ * where the trigger has no such row. */
+static int put_row_json(pl_t *pl, size_t k)
+{
+    db_plpgsql_trigger_t *t;
+    size_t i;
+    int side, jsonb;
+    if (!(is(pl, k, "to_jsonb") || is(pl, k, "to_json") || is(pl, k, "row_to_json")) || !punct(pl, k + 1, '(') ||
+        !(is(pl, k + 2, "new") || is(pl, k + 2, "old")) || !punct(pl, k + 3, ')'))
+        return 0;
+    t = pl->trigger;
+    side = is(pl, k + 2, "new");
+    jsonb = is(pl, k, "to_jsonb");
+    if (!t->columns || !t->count || (t->level && !strcmp(t->level, "STATEMENT"))) {
+        put(pl, jsonb ? "CAST(NULL AS JSONB)" : "CAST(NULL AS TEXT)");
+        return 1;
+    }
+    put(pl, side ? "CASE WHEN \"tg_op\" <> 'DELETE' THEN " : "CASE WHEN \"tg_op\" <> 'INSERT' THEN ");
+    put(pl, jsonb ? "jsonb_build_object(" : "JSON_OBJECT(");
+    for (i = 0; i < t->count; i++) {
+        if (i) put(pl, ", ");
+        put_literal(pl, t->columns[i]);
+        put(pl, jsonb ? ", " : " VALUE ");
+        put_name(pl, side ? "new" : "old", t->columns[i]);
+        t->used[side][i / 8] |= (unsigned char)(1 << (i % 8));
+    }
+    put(pl, jsonb ? ") END" : " NULL ON NULL) END");
+    return 1;
+}
+
+/* In a trigger function: NEW.c, OLD.c, NEW.*, NEW, OLD, the rows as JSON,
+ * TG_ARGV[i], TG_ARGV and the other TG_ names; the tokens they take, 0
+ * for any other token. */
+static size_t put_trigger_token(pl_t *pl, size_t k, size_t to)
+{
+    db_plpgsql_trigger_t *t;
+    char name[64];
+    size_t i;
+    t = pl->trigger;
+    if (k + 3 < to && put_row_json(pl, k)) return 4;
+    if (is(pl, k, "new") || is(pl, k, "old")) {
+        int side;
+        side = is(pl, k, "new");
+        if (!punct(pl, k + 1, '.')) {
+            put_row(pl, side);
+            return 1;
+        }
+        if (k + 2 < to && (pl->tok[k + 2].kind == P_OP || pl->tok[k + 2].kind == P_PUNCT) &&
+            pl->tok[k + 2].end == pl->tok[k + 2].start + 1 && pl->src[pl->tok[k + 2].start] == '*') {
+            put_columns(pl, side);
+            return 3;
+        }
+        if (k + 2 >= to || !name_token(pl, k + 2)) {
+            syntax(pl, k + 2);
+            return 1;
+        }
+        name_of(pl, k + 2, name, sizeof(name));
+        if (t->columns) {
+            for (i = 0; i < t->count && strcmp(t->columns[i], name); i++) {}
+            if (i == t->count) {
+                char why[160];
+                sprintf(why, "record \"%s\" has no field \"%.60s\"", side ? "new" : "old", name);
+                fail(pl, k + 2, "42703", why);
+                return 3;
+            }
+            t->used[side][i / 8] |= (unsigned char)(1 << (i % 8));
+        }
+        put_name(pl, side ? "new" : "old", name);
+        return 3;
+    }
+    if (is(pl, k, "tg_argv")) {
+        size_t close, depth;
+        if (!punct(pl, k + 1, '[')) {
+            /* The whole array. */
+            if (!t->nargs) put(pl, "CAST(ARRAY[] AS TEXT ARRAY)");
+            else {
+                put(pl, "ARRAY[");
+                for (i = 0; i < t->nargs; i++) {
+                    if (i) put(pl, ", ");
+                    put_literal(pl, t->argv[i]);
+                }
+                put(pl, "]");
+            }
+            return 1;
+        }
+        for (close = k + 1, depth = 0; close < to; close++) {
+            if (punct(pl, close, '[')) depth++;
+            else if (punct(pl, close, ']') && !--depth) break;
+        }
+        if (close >= to) { syntax(pl, close); return 1; }
+        /* Counted from 0; NULL outside the arguments. */
+        put(pl, "CAST(CASE (");
+        put_span(pl, k + 2, close);
+        put(pl, ")");
+        for (i = 0; i < t->nargs; i++) {
+            char n[40];
+            sprintf(n, " WHEN %lu THEN ", (unsigned long)i);
+            put(pl, n);
+            put_literal(pl, t->argv[i]);
+        }
+        put(pl, t->nargs ? " END AS TEXT)" : " WHEN 0 THEN NULL END AS TEXT)");
+        return close - k + 1;
+    }
+    if (is(pl, k, "tg_op")) {
+        put(pl, "\"tg_op\"");
+        return 1;
+    }
+    if (is(pl, k, "tg_nargs")) {
+        char n[24];
+        sprintf(n, "%lu", (unsigned long)t->nargs);
+        put(pl, n);
+        return 1;
+    }
+    if (is(pl, k, "tg_name") || is(pl, k, "tg_when") || is(pl, k, "tg_level") || is(pl, k, "tg_table_name") ||
+        is(pl, k, "tg_relname") || is(pl, k, "tg_table_schema")) {
+        const char *value;
+        value = is(pl, k, "tg_name") ? t->name : is(pl, k, "tg_when") ? t->when : is(pl, k, "tg_level") ? t->level :
+                is(pl, k, "tg_table_schema") ? t->schema : t->table;
+        put_literal(pl, value ? value : "");
+        return 1;
+    }
+    return 0;
+}
+
+static size_t put_token(pl_t *pl, size_t k, size_t to)
 {
     const ptoken_t *t;
     int dotted;
     t = &pl->tok[k];
     dotted = k > 0 && punct(pl, k - 1, '.');
+    if (pl->kind == DB_PLPGSQL_TRIGGER && t->kind == P_WORD && !dotted) {
+        size_t used;
+        used = put_trigger_token(pl, k, to);
+        if (used) return used;
+    }
     if (t->kind == P_PARAM) {
         unsigned long n;
         size_t i;
@@ -363,22 +548,23 @@ static void put_token(pl_t *pl, size_t k)
             char why[80];
             sprintf(why, "there is no parameter $%lu", n);
             fail(pl, k, "42P02", why);
-            return;
+            return 1;
         }
         put(pl, pl->params[n - 1]);
-        return;
+        return 1;
     }
     if (t->kind == P_WORD && !dotted && !punct(pl, k + 1, '(') && !punct(pl, k + 1, '.')) {
         size_t i;
         char name[64];
-        if (pl->found && is(pl, k, "found")) { put(pl, "(\"found rows\" > 0)"); return; }
-        if (pl->handler && is(pl, k, "sqlerrm")) { put(pl, "\"sqlerrm\""); return; }
-        if (pl->handler && is(pl, k, "sqlstate")) { put(pl, "\"sqlstate\""); return; }
+        if (pl->found && is(pl, k, "found")) { put(pl, "(\"found rows\" > 0)"); return 1; }
+        if (pl->handler && is(pl, k, "sqlerrm")) { put(pl, "\"sqlerrm\""); return 1; }
+        if (pl->handler && is(pl, k, "sqlstate")) { put(pl, "\"sqlstate\""); return 1; }
         name_of(pl, k, name, sizeof(name));
         for (i = 0; i < pl->naliases; i++)
-            if (!strcmp(pl->aliases[i], name)) { put(pl, pl->params[pl->alias_of[i]]); return; }
+            if (!strcmp(pl->aliases[i], name)) { put(pl, pl->params[pl->alias_of[i]]); return 1; }
     }
     put_n(pl, pl->src + t->start, t->end - t->start);
+    return 1;
 }
 
 /* Tokens from..to (exclusive) as written, the space and comments between
@@ -387,9 +573,9 @@ static void put_token(pl_t *pl, size_t k)
 static void put_span(pl_t *pl, size_t from, size_t to)
 {
     size_t k;
-    for (k = from; k < to && !pl->failed; k++) {
+    for (k = from; k < to && !pl->failed;) {
         if (k > from) put_n(pl, pl->src + pl->tok[k - 1].end, pl->tok[k].start - pl->tok[k - 1].end);
-        put_token(pl, k);
+        k += put_token(pl, k, to);
     }
 }
 
@@ -1159,6 +1345,20 @@ static void return_statement(pl_t *pl)
     }
     semi = scan_to(pl, k, NULL, NULL);
     if (!punct(pl, semi, ';')) { syntax(pl, semi); return; }
+    if (pl->kind == DB_PLPGSQL_TRIGGER) {
+        /* NEW, OLD or NULL: which row the change goes on with. */
+        if (semi != k + 1 || !(is(pl, k, "new") || is(pl, k, "old") || is(pl, k, "null"))) {
+            unsupported(pl, k, "a trigger function returns NEW, OLD or NULL here");
+            return;
+        }
+        put(pl, is(pl, k, "new") ? "SET \"tg return\" = 1; " : is(pl, k, "old") ? "SET \"tg return\" = 2; " :
+                "SET \"tg return\" = 0; ");
+        put(pl, "LEAVE ");
+        put(pl, pl->top);
+        put(pl, ";");
+        pl->at = semi + 1;
+        return;
+    }
     if (semi == k) {
         if (pl->kind == DB_PLPGSQL_FUNCTION) put(pl, "RETURN NULL;");
         else {
@@ -1583,8 +1783,8 @@ static void block(pl_t *pl, const char *user, int top)
     pl->nvars = vars;
 }
 
-db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
-                                 int kind, char **out)
+static db_status_t translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
+                             db_plpgsql_trigger_t *trigger, int kind, char **out)
 {
     pl_t *pl;
     size_t k;
@@ -1598,6 +1798,7 @@ db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const 
     pl->size = size;
     pl->params = params;
     pl->nparams = count;
+    pl->trigger = trigger;
     pl->kind = kind & 3;
     pl->is_void = (kind & DB_PLPGSQL_VOID) != 0;
     if (tokenize(pl)) {
@@ -1633,4 +1834,65 @@ db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const 
     db_free(db, pl->tok);
     db_free(db, pl);
     return status;
+}
+
+db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
+                                 int kind, char **out)
+{
+    return translate(db, body, size, params, count, NULL, kind, out);
+}
+
+db_status_t db_plpgsql_trigger(db_t *db, const char *body, size_t size, db_plpgsql_trigger_t *trigger, char **out)
+{
+    memset(trigger->used, 0, sizeof(trigger->used));
+    return translate(db, body, size, NULL, 0, trigger, DB_PLPGSQL_TRIGGER, out);
+}
+
+/* The comment that keeps a trigger function's source: each \ is \\ and
+ * each * is \+, so that no star in it can end or open a comment. */
+char *db_plpgsql_mark(db_t *db, const char *source)
+{
+    size_t n, i, k, head;
+    char *out;
+    head = strlen(DB_PLPGSQL_MARK);
+    for (n = i = 0; source[i]; i++) n += source[i] == '*' || source[i] == '\\' ? 2 : 1;
+    out = (char *)db_alloc(db, head + n + 4);
+    if (!out) return NULL;
+    memcpy(out, DB_PLPGSQL_MARK, head);
+    for (i = 0, k = head; source[i]; i++) {
+        if (source[i] == '*') {
+            out[k++] = '\\';
+            out[k++] = '+';
+        } else {
+            if (source[i] == '\\') out[k++] = '\\';
+            out[k++] = source[i];
+        }
+    }
+    memcpy(out + k, " */", 4);
+    return out;
+}
+
+int db_plpgsql_source(db_t *db, const char *text, char **out)
+{
+    const char *at, *end;
+    char *copy;
+    size_t k;
+    *out = NULL;
+    at = strstr(text, DB_PLPGSQL_MARK);
+    if (!at) return 0;
+    at += strlen(DB_PLPGSQL_MARK);
+    end = strstr(at, "*/");
+    if (!end) return 0;
+    if (end > at && end[-1] == ' ') end--;
+    copy = (char *)db_alloc(db, (size_t)(end - at) + 1);
+    if (!copy) return -1;
+    for (k = 0; at < end; at++) {
+        if (*at == '\\' && at + 1 < end) {
+            at++;
+            copy[k++] = *at == '+' ? '*' : *at;
+        } else copy[k++] = *at;
+    }
+    copy[k] = '\0';
+    *out = copy;
+    return 1;
 }

@@ -3123,6 +3123,7 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"quote_ident", PGF_QUOTE_IDENT, 1, 1, DB_TEXT},
     {"pg_stat_statements_reset", PGF_STAT_STATEMENTS_RESET, 0, 3, DB_TEXT},
     {"pg_backend_pid", PGF_BACKEND_PID, 0, 0, DB_INTEGER},
+    {"pg_trigger_depth", PGF_TRIGGER_DEPTH, 0, 0, DB_INTEGER},
     {"has_table_privilege", PGF_HAS_TABLE, 2, 3, DB_BOOLEAN},
     {"has_sequence_privilege", PGF_HAS_TABLE, 2, 3, DB_BOOLEAN},
     {"has_schema_privilege", PGF_HAS_SCHEMA, 2, 3, DB_BOOLEAN},
@@ -3800,6 +3801,11 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         db_value_clear(out);
         out->type = DB_INTEGER;
         out->u.basic.integer = db_session_pid(db, db->current_session);
+        return DB_OK;
+    case PGF_TRIGGER_DEPTH:
+        db_value_clear(out);
+        out->type = DB_INTEGER;
+        out->u.basic.integer = db_trigger_depth(db);
         return DB_OK;
     case PGF_STAT_STATEMENTS_RESET:
         db_query_stats_reset(db);

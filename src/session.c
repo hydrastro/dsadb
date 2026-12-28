@@ -37,6 +37,7 @@ struct db_session {
      * stay here while the session runs too (custom, below). */
     ds_vec_t custom;
     int custom_ready;
+    int trigger_bodies;             /* Trigger bodies running: pg_trigger_depth(). */
 };
 
 /* A custom setting: its value, and while a transaction changed it, the
@@ -347,6 +348,22 @@ static db_session_t *running(db_t *db)
         s->custom_ready = 1;
     }
     return s;
+}
+
+/* A trigger's body starts (1) or ends (-1); a session that could not be
+ * made counts nothing. */
+void db_trigger_depth_add(db_t *db, int delta)
+{
+    db_session_t *s;
+    s = delta > 0 ? running(db) : db->current_session ? db->current_session : db->home_session;
+    if (s && (delta > 0 || s->trigger_bodies > 0)) s->trigger_bodies += delta;
+}
+
+int db_trigger_depth(db_t *db)
+{
+    db_session_t *s;
+    s = db->current_session ? db->current_session : db->home_session;
+    return s ? s->trigger_bodies : 0;
 }
 
 static db_custom_t *custom_find(db_session_t *s, const char *name, size_t n)

@@ -7181,7 +7181,8 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
         if (p->status == DB_OK && !any) { parse_fail(p, DB_SYNTAX, "expected OLD or NEW"); return; }
     }
     if (take_keyword(p, "for")) {
-        expect_keyword(p, "each");
+        /* PostgreSQL leaves EACH out at will. */
+        take_keyword(p, "each");
         if (take_keyword(p, "row")) def->row = 1;
         else expect_keyword(p, "statement");
     } else if (def->instead) def->row = 1;
@@ -7251,6 +7252,32 @@ static void trigger_definition(parser_t *p, db_trigger_def_t *def)
     }
     if (p->status != DB_OK) return;
     def->action_start = p->start;
+    if (keyword(p, "execute") && (followed_by(p, TK_END, "function") || followed_by(p, TK_END, "procedure"))) {
+        /* PostgreSQL's EXECUTE {FUNCTION | PROCEDURE} name (arguments): a
+         * PL/pgSQL trigger function, its name kept as written (trigger.c
+         * finds it in the trigger's schema), its arguments' span TG_ARGV. */
+        char *name;
+        int qualified;
+        advance(p);
+        advance(p);
+        name = qualified_name(p, NULL, &qualified);
+        if (p->status != DB_OK || !name) return;
+        if (strlen(name) >= sizeof(def->routine)) {
+            parse_fail(p, DB_LIMIT, "the function's name is too long");
+            return;
+        }
+        strcpy(def->routine, name);
+        if (p->token != TK_LPAREN) { parse_fail(p, DB_SYNTAX, "expected ( after the trigger function's name"); return; }
+        advance(p);
+        def->args_start = def->args_end = p->start;
+        while (p->status == DB_OK && p->token != TK_RPAREN) {
+            if (p->token == TK_END) { parse_fail(p, DB_SYNTAX, "expected )"); return; }
+            advance(p);
+            def->args_end = p->start;
+        }
+        expect(p, TK_RPAREN);
+        return;
+    }
     if (keyword(p, "begin")) {
         /* BEGIN ATOMIC ... END; SQLite and MySQL write BEGIN ... END. */
         advance(p);
@@ -7684,6 +7711,56 @@ static char *postgres_procedure(parser_t *p)
     return out;
 }
 
+/* PostgreSQL's CREATE FUNCTION name () RETURNS trigger LANGUAGE plpgsql
+ * AS $$body$$: a function that fails when called, its body checked and
+ * kept in a comment (DB_PLPGSQL_MARK) for the triggers that execute it,
+ * which translate it for their tables (trigger.c). */
+static char *trigger_function(parser_t *p, const char *body, size_t at, size_t open, size_t close,
+                              const text_buffer_t *traits)
+{
+    db_plpgsql_trigger_t check;
+    parser_t look;
+    text_buffer_t b;
+    char *psm, *mark, *out;
+    db_status_t status;
+    if (!body || open == DB_NONE || close == DB_NONE) {
+        parse_fail(p, DB_SYNTAX, "a PL/pgSQL function needs its parameters and an AS body");
+        return NULL;
+    }
+    look = *p;
+    look.position = open + 1;
+    advance(&look);
+    if (look.status != DB_OK || look.start < close) {
+        p->status = db_fail_state(p->stmt->db, "42P13", DB_SYNTAX, open,
+                                  "trigger functions cannot have declared arguments; use TG_ARGV");
+        return NULL;
+    }
+    memset(&check, 0, sizeof(check));
+    status = db_plpgsql_trigger(p->stmt->db, body, strlen(body), &check, &psm);
+    if (status != DB_OK) {
+        p->status = status;
+        p->stmt->db->error.offset += at + (p->sql[at] == '$' ? 2 : 1);
+        return NULL;
+    }
+    db_free(p->stmt->db, psm);
+    mark = db_plpgsql_mark(p->stmt->db, body);
+    if (!mark) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_add(&b, p->sql + p->start, open - p->start);
+    text_put(&b, "() RETURNS INTEGER");
+    text_add(&b, traits->data ? traits->data : "", traits->size);
+    text_put(&b, " BEGIN SIGNAL SQLSTATE '0A000' SET MESSAGE_TEXT = 'trigger functions can only be called as "
+                 "triggers'; RETURN NULL; END ");
+    text_put(&b, mark);
+    db_free(p->stmt->db, mark);
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    out = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!out) p->status = db_alloc_error(p->stmt->db);
+    return out;
+}
+
 /* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
  * [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., or its characteristics
  * with a standard RETURN body: the statement written as SQL:2023's (the
@@ -7694,7 +7771,7 @@ static char *postgres_function(parser_t *p)
 {
     parser_t look;
     text_buffer_t b, traits;
-    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at;
+    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at, trigger_at;
     char *body, *out;
     int foreign, returns_seen, in_head, plpgsql;
     look = *p;
@@ -7702,7 +7779,7 @@ static char *postgres_function(parser_t *p)
     foreign = 0;
     returns_seen = 0;
     plpgsql = 0;
-    open = close = body_at = void_at = DB_NONE;
+    open = close = body_at = void_at = trigger_at = DB_NONE;
     in_head = 1;
     head_end = DB_NONE;
     body = NULL;
@@ -7735,11 +7812,7 @@ static char *postgres_function(parser_t *p)
                 type = look;
                 advance(&type);
                 if (keyword(&type, "void")) void_at = type.start;
-                else if (keyword(&type, "trigger")) {
-                    p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, type.start,
-                                              "PL/pgSQL trigger functions are not supported yet");
-                    goto none;
-                }
+                else if (keyword(&type, "trigger")) trigger_at = type.start;
             }
             advance(&look);
             continue;
@@ -7830,7 +7903,17 @@ static char *postgres_function(parser_t *p)
         }
     }
     if (look.status != DB_OK) { p->status = look.status; goto none; }
+    if (trigger_at != DB_NONE && !plpgsql) {
+        p->status = db_fail_state(p->stmt->db, "42P13", DB_UNSUPPORTED, trigger_at,
+                                  "a trigger function is written in PL/pgSQL (LANGUAGE plpgsql)");
+        goto none;
+    }
     if (!foreign || head_end == DB_NONE) goto none;
+    if (plpgsql && trigger_at != DB_NONE) {
+        out = trigger_function(p, body, body_at, open, close, &traits);
+        db_free(p->stmt->db, traits.data);
+        return out;
+    }
     if (plpgsql) {
         /* PL/pgSQL: the parameters named, RETURNS void an INTEGER that is
          * NULL, and the body as SQL/PSM (plpgsql.c). */

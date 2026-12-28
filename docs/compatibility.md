@@ -329,10 +329,47 @@ string, `GET [STACKED] DIAGNOSTICS`, `$1` for an unnamed parameter,
 `RETURNS void` (NULL) and a procedure's `RETURN;`. A function changes
 no data, as any function here; procedures and DO blocks may. A
 handler does not undo what its block changed before the error, which
-PostgreSQL's does. Not done yet: trigger functions, `RETURN NEXT` and
-`RETURN QUERY`, record variables other than a FOR loop's, `%TYPE` and
-`%ROWTYPE`, `EXECUTE ... INTO` and `USING`, `RETURNING ... INTO`,
-cursor arguments and `OPEN ... FOR`, and parameter defaults.
+PostgreSQL's does. Not done yet: `RETURN NEXT` and `RETURN QUERY`,
+record variables other than a FOR loop's, `%TYPE` and `%ROWTYPE`,
+`EXECUTE ... INTO` and `USING`, `RETURNING ... INTO`, cursor arguments
+and `OPEN ... FOR`, and parameter defaults.
+
+### Trigger functions
+
+```sql
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.price < 0 THEN RETURN NULL; END IF;  -- the row is left out
+  NEW.updated := now();
+  INSERT INTO audit VALUES (TG_OP, TG_ARGV[0], to_jsonb(OLD), to_jsonb(NEW));
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER items_touch BEFORE INSERT OR UPDATE ON items
+  FOR EACH ROW EXECUTE FUNCTION touch('items');
+```
+
+`RETURNS trigger` makes a trigger function, and `CREATE TRIGGER ...
+EXECUTE {FUNCTION | PROCEDURE} name (arguments)` runs it for each row
+or once for the statement, after `WHEN` holds. For each trigger the
+function becomes an SQL/PSM procedure over its table (`src/trigger.c`),
+made as a statement first fires it: `NEW.c` and `OLD.c` are
+parameters (NULL where the event has no such row), `NEW.*`, the whole
+row (`NEW IS DISTINCT FROM OLD`), `to_jsonb(NEW)`, `to_json(NEW)` and
+`row_to_json(NEW)`, `TG_OP`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL`,
+`TG_TABLE_NAME`, `TG_RELNAME`, `TG_TABLE_SCHEMA`, `TG_NARGS`, and
+`TG_ARGV[i]` (from 0, NULL past the end) or `TG_ARGV` itself, the
+arguments as text. A BEFORE row trigger's `RETURN NEW` stores NEW as
+the function left it, `RETURN OLD` keeps an updated row as it was, and
+`RETURN NULL` leaves the row out of the INSERT, UPDATE, DELETE, upsert
+or MERGE, with no later trigger for it; a function that ends without
+`RETURN` fails with 2F005. Transition tables (`REFERENCING NEW TABLE
+AS t`) are tables its queries read, and `pg_trigger_depth()` counts the
+trigger bodies running. Calling the function directly fails with
+0A000, as PostgreSQL's does. As SQL has it, and not PostgreSQL, a
+BEFORE trigger changes no data (2F002), and triggers fire in the order
+they were created rather than by name. A function replaced with `OR
+REPLACE` serves the statements that start after it.
 
 ## Set-returning functions in the select list
 

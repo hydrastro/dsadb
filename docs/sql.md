@@ -1580,13 +1580,16 @@ DROP TRIGGER totals;
 ```
 
 `CREATE TRIGGER name {BEFORE | AFTER} event [OR event ...] ON table
-[REFERENCING ...] [FOR EACH {ROW | STATEMENT}] [WHEN (condition)] action`
-(SQL:2023 T211, T212, T213, T217) runs an action when INSERT, UPDATE
-[OF columns] or DELETE changes a base table. The action is one statement
-or `BEGIN ATOMIC statement; ... END`. Row triggers see the changed row as
-`NEW` and `OLD` unless REFERENCING renames them (`OLD [ROW] [AS] o`,
-`NEW [ROW] [AS] n`); AFTER triggers may also name `OLD TABLE` and
-`NEW TABLE` transition tables, which their statements read like tables.
+[REFERENCING ...] [FOR [EACH] {ROW | STATEMENT}] [WHEN (condition)]
+action` (SQL:2023 T211, T212, T213, T217) runs an action when INSERT,
+UPDATE [OF columns] or DELETE changes a base table. The action is one
+statement, `BEGIN ATOMIC statement; ... END`, or PostgreSQL's `EXECUTE
+FUNCTION name (arguments)` of a PL/pgSQL trigger function
+([compatibility](compatibility.md#trigger-functions)). Row triggers see
+the changed row as `NEW` and `OLD` unless REFERENCING renames them (`OLD
+[ROW] [AS] o`, `NEW [ROW] [AS] n`); AFTER triggers may also name `OLD
+TABLE` and `NEW TABLE` transition tables, which their statements read
+like tables.
 Statement triggers are FOR EACH STATEMENT, the default, and fire once per
 statement even when it changes no rows.
 

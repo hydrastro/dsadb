@@ -2736,7 +2736,14 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             row[table->primary] = value;
         }
         if (stmt->triggers) {
-            status = db_trigger_before_row(stmt, DB_EVENT_INSERT, NULL, NULL, row);
+            status = db_trigger_before_row_skip(stmt, DB_EVENT_INSERT, NULL, NULL, row);
+            if (status == DB_DONE) {
+                /* A trigger left the row out. */
+                ds_vec_pop(&pending, NULL);
+                db_row_destroy(db, row, width);
+                status = DB_OK;
+                continue;
+            }
             if (status != DB_OK) goto done;
         }
         if (ds_vec_size(&stmt->generated) && !deferred) {
@@ -6097,7 +6104,8 @@ static db_merge_clause_t *merge_clause(db_stmt_t *s, const db_batch_t *b, size_t
 }
 
 /* A new or updated target row with owned cells, defaults, a generated
- * key when an insert omits it, NOT NULL and CHECK. */
+ * key when an insert omits it, NOT NULL and CHECK; DB_DONE and none when
+ * a BEFORE trigger leaves the row out. */
 static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_batch_t *b, size_t r,
                              const db_value_t *before, db_key_t *next_key, db_value_t **out)
 {
@@ -6161,7 +6169,8 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
         unsigned char assigned[DB_MAX_COLUMNS / 8];
         memset(assigned, 0, sizeof(assigned));
         for (i = 0; i < c->count; i++) assigned[c->targets[i] / 8] |= (unsigned char)(1 << (c->targets[i] % 8));
-        status = db_trigger_before_row(s, before ? DB_EVENT_UPDATE : DB_EVENT_INSERT, assigned, before, row);
+        /* DB_DONE: a trigger left the row out, or as it is. */
+        status = db_trigger_before_row_skip(s, before ? DB_EVENT_UPDATE : DB_EVENT_INSERT, assigned, before, row);
         if (status != DB_OK) { db_row_destroy(s->db, row, width); return status; }
     }
     if (ds_vec_size(&s->generated)) {
@@ -6382,6 +6391,7 @@ static db_status_t execute_merge(db_stmt_t *s)
             }
             if (c->action == MERGE_INSERT) {
                 status = merge_row(s, c, b, r, NULL, &next_key, &row);
+                if (status == DB_DONE) { status = DB_OK; continue; }
                 if (status == DB_OK && ds_vec_push(&inserts, &row) != DS_OK) {
                     db_row_destroy(db, row, width);
                     status = db_alloc_error(db);
@@ -6399,7 +6409,12 @@ static db_status_t execute_merge(db_stmt_t *s)
             if (status != DB_OK) break;
             edit.after = NULL;
             if (c->action == MERGE_UPDATE) status = merge_row(s, c, b, r, edit.before, &next_key, &edit.after);
-            else if (s->triggers) status = db_trigger_before_row(s, DB_EVENT_DELETE, NULL, edit.before, NULL);
+            else if (s->triggers) status = db_trigger_before_row_skip(s, DB_EVENT_DELETE, NULL, edit.before, NULL);
+            if (status == DB_DONE) {
+                /* A trigger left the row as it is. */
+                status = DB_OK;
+                continue;
+            }
             if (status == DB_OK &&
                 ds_vec_push(c->action == MERGE_UPDATE ? &updates.items : &deletes.items, &edit) != DS_OK) {
                 db_row_destroy(db, edit.after, width);

@@ -635,6 +635,8 @@ static db_status_t clone_cell(db_t *db, const db_value_t *source, db_value_t *ta
     return DB_OK;
 }
 
+static void release_image(db_t *db, const db_value_t *before, db_value_t *after, size_t width);
+
 db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned)
 {
     db_value_t values[DB_MAX_COLUMNS];
@@ -688,7 +690,13 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
         }
     }
     if (stmt->triggers) {
-        status = db_trigger_before_row(stmt, DB_EVENT_UPDATE, assigned, edit->before, edit->after);
+        status = db_trigger_before_row_skip(stmt, DB_EVENT_UPDATE, assigned, edit->before, edit->after);
+        if (status == DB_DONE) {
+            /* A trigger left the row as it is. */
+            release_image(stmt->db, edit->before, edit->after, width);
+            edit->after = NULL;
+            return DB_DONE;
+        }
         if (status != DB_OK) return status;
     }
     if (ds_vec_size(&stmt->generated)) {
@@ -890,7 +898,8 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             (db_compare_values(&edit.before[stmt->table->period_start], &stmt->portion_values[1]) >= 0 ||
              db_compare_values(&stmt->portion_values[0], &edit.before[stmt->table->period_end]) >= 0)) continue;
         if (stmt->kind == ST_DELETE && stmt->triggers) {
-            status = db_trigger_before_row(stmt, DB_EVENT_DELETE, NULL, edit.before, NULL);
+            status = db_trigger_before_row_skip(stmt, DB_EVENT_DELETE, NULL, edit.before, NULL);
+            if (status == DB_DONE) { status = DB_OK; continue; }
             if (status != DB_OK) break;
         }
         {
@@ -900,6 +909,11 @@ db_status_t db_mutate(db_stmt_t *stmt, db_change_t *change)
             *kept = edit;
             if (stmt->kind == ST_UPDATE) {
                 status = db_updated_row(stmt, kept, change->assigned);
+                if (status == DB_DONE) {
+                    ds_vec_pop(&change->items, NULL);
+                    status = DB_OK;
+                    continue;
+                }
                 if (status != DB_OK) break;
             }
         }
@@ -983,7 +997,8 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
         if (status != DB_OK) goto failed;
     }
     if (s->triggers) {
-        status = db_trigger_before_row(s, DB_EVENT_UPDATE, change->assigned, edit->before, edit->after);
+        /* DB_DONE: a trigger left the row as it is, as a declined conflict. */
+        status = db_trigger_before_row_skip(s, DB_EVENT_UPDATE, change->assigned, edit->before, edit->after);
         if (status != DB_OK) goto failed;
     }
     if (ds_vec_size(&s->generated)) {

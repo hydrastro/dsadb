@@ -632,7 +632,7 @@ enum {
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
     PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
-    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE
+    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -3962,15 +3962,48 @@ ds_vec_t *db_session_journal(db_session_t *s);
 #define DB_PLPGSQL_FUNCTION 0
 #define DB_PLPGSQL_PROCEDURE 1
 #define DB_PLPGSQL_DO 2
+#define DB_PLPGSQL_TRIGGER 3
 #define DB_PLPGSQL_VOID 4              /* A function returning void: RETURN; and its end give NULL. */
 db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
                                  int kind, char **out);
+/* A trigger function's body for one trigger, or only its syntax when
+ * columns is NULL: NEW.c and OLD.c become the parameters "new.c" and
+ * "old.c" (used says which), TG_OP "tg_op", the other TG_ names their
+ * values, and RETURN NEW, OLD or NULL sets "tg return" to 1, 2 or 0. */
+typedef struct db_plpgsql_trigger {
+    const char *const *columns;    /* The table's columns, count of them. */
+    size_t count;
+    const char *name, *when, *level, *table, *schema;
+    const char *const *argv;       /* EXECUTE FUNCTION's arguments, as text. */
+    size_t nargs;
+    unsigned char used[2][DB_MAX_COLUMNS / 8];     /* OLD's, NEW's columns read. */
+} db_plpgsql_trigger_t;
+db_status_t db_plpgsql_trigger(db_t *db, const char *body, size_t size, db_plpgsql_trigger_t *trigger, char **out);
+/* A trigger function keeps its PL/pgSQL in its stored text, in a comment
+ * DB_PLPGSQL_MARK ... "*" "/" (its * and \ escaped): encode one, or find
+ * and decode it (1; 0 none; -1 out of memory). */
+#define DB_PLPGSQL_MARK "/*PLPGSQL TRIGGER "
+char *db_plpgsql_mark(db_t *db, const char *source);
+int db_plpgsql_source(db_t *db, const char *text, char **out);
+/* A PL/pgSQL trigger's procedure (routine.c, trigger.c): its text parsed
+ * once, its names read in key's schema, then run for each row with its
+ * parameters' values in order; INOUT and OUT ones come back in values,
+ * valid until the next run. With reads_only nothing it runs changes data
+ * (a BEFORE trigger's). */
+typedef struct db_trigger_routine db_trigger_routine_t;
+db_status_t db_trigger_routine_new(db_t *db, const char *key, const char *text, db_trigger_routine_t **out);
+db_status_t db_trigger_routine_run(db_t *db, db_trigger_routine_t *routine, db_value_t *values, size_t count,
+                                   int reads_only);
+void db_trigger_routine_free(db_t *db, db_trigger_routine_t *routine);
 /* PostgreSQL's custom settings (session.c): a name with a dot, its value
  * text for the session, SET LOCAL's for the transaction. */
 const char *db_custom_get(db_t *db, const char *name, size_t n);
 db_status_t db_custom_set(db_t *db, const char *name, size_t n, const char *value, size_t size, int local);
 db_status_t db_custom_reset_all(db_t *db);
 void db_custom_end(db_t *db, int committed);
+/* The session's trigger bodies running now: pg_trigger_depth(). */
+void db_trigger_depth_add(db_t *db, int delta);
+int db_trigger_depth(db_t *db);
 void db_session_doom(db_t *db, db_session_t *s, int reason);
 void db_txn_doom_parked(db_t *db, const void *owner, ds_vec_t *journal, ds_vec_t *savepoints);
 void db_txn_discard(db_t *db, ds_vec_t *journal);
@@ -4516,6 +4549,10 @@ typedef struct db_trigger_def {
     size_t action_start;           /* The action: a statement or BEGIN ATOMIC. */
     size_t step_count;
     db_trigger_step_t steps[DB_MAX_TRIGGER_STEPS];
+    /* EXECUTE FUNCTION name (arguments): a PL/pgSQL trigger function's,
+     * its arguments' span in the text (TG_ARGV); "" for none. */
+    char routine[128];
+    size_t args_start, args_end;
 } db_trigger_def_t;
 int db_is_trigger(const db_table_t *t);
 unsigned long db_trigger_order(const char *text);
@@ -4848,6 +4885,11 @@ db_status_t db_trigger_validate(db_t *db, const char *text, db_table_t *subject)
 db_status_t db_trigger_statement(db_stmt_t *s, int before);
 db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
                                   const db_value_t *old_row, db_value_t *new_row);
+/* The same, where the row can be left out: DB_DONE when a trigger skips
+ * it (a PL/pgSQL BEFORE trigger's RETURN NULL), and then none after it
+ * fires for the row. */
+db_status_t db_trigger_before_row_skip(db_stmt_t *s, int event, const unsigned char *assigned,
+                                       const db_value_t *old_row, db_value_t *new_row);
 db_status_t db_trigger_after(db_stmt_t *s, size_t mark);
 /* Whether a view has an INSTEAD OF trigger for an event. */
 int db_view_instead(db_t *db, const char *view, int event, db_status_t *status);
@@ -4938,6 +4980,8 @@ db_status_t db_paged_insert(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_paged_insert_part(db_stmt_t *s, ds_vec_t *pending);
 db_status_t db_paged_conflict(db_stmt_t *s, const db_value_t *row, int *found);
 db_status_t db_paged_mutate(db_stmt_t *s);
+/* An UPDATE's new image of edit->before; DB_DONE (and none) when a BEFORE
+ * trigger leaves the row as it is. */
 db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char *assigned);
 void db_live_index_restore(db_t *db, const db_live_index_stats_t *stats);
 db_status_t db_disk_seek_point(db_stmt_t *s, const db_value_t *id);

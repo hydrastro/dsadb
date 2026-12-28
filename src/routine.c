@@ -1565,3 +1565,71 @@ db_status_t db_function_run(db_stmt_t *s, db_call_t *call, db_value_t *args, db_
     }
     return status;
 }
+
+/* ---- trigger procedures ------------------------------------------------- */
+
+/* A PL/pgSQL trigger function, as the procedure trigger.c makes of it for
+ * one trigger: parsed once per triggering statement, run per row. */
+struct db_trigger_routine {
+    run_t x;
+};
+
+void db_trigger_routine_free(db_t *db, db_trigger_routine_t *t)
+{
+    if (!t) return;
+    if (t->x.r) run_free(&t->x);
+    db_routine_free(db, &t->x.routine);
+    db_value_release(db, &t->x.result);
+    db_free(db, t);
+}
+
+db_status_t db_trigger_routine_new(db_t *db, const char *key, const char *text, db_trigger_routine_t **out)
+{
+    db_trigger_routine_t *t;
+    db_status_t status;
+    *out = NULL;
+    t = (db_trigger_routine_t *)db_calloc(db, 1, sizeof(*t));
+    if (!t) return db_alloc_error(db);
+    status = run_new(db, NULL, text, &t->x.routine, &t->x);
+    if (status == DB_OK && !t->x.r->body) status = db_fail(db, DB_CORRUPT, 0, "not an SQL/PSM procedure");
+    if (status != DB_OK) {
+        db_trigger_routine_free(db, t);
+        return status;
+    }
+    if (key && strlen(key) < sizeof(t->x.keybuf)) {
+        strcpy(t->x.keybuf, key);
+        t->x.key = t->x.keybuf;
+    }
+    *out = t;
+    return DB_OK;
+}
+
+db_status_t db_trigger_routine_run(db_t *db, db_trigger_routine_t *t, db_value_t *values, size_t count,
+                                   int reads_only)
+{
+    run_t *x;
+    db_frame_t *frame;
+    db_status_t status;
+    size_t i;
+    x = &t->x;
+    if (db->call_depth >= 32) return db_fail(db, DB_LIMIT, 0, "routine calls nest too deeply");
+    if (x->busy) return db_fail(db, DB_LIMIT, 0, "a trigger function runs again while it runs");
+    run_reset(x);
+    x->busy = 1;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < x->r->count && i < count; i++)
+        if (x->r->modes[i] != 2) status = assign(x, param_var(x->r, i), &values[i]);
+    frame = db->frame;
+    db->frame = &x->frame;
+    db->call_depth++;
+    if (reads_only) db->function_depth++;
+    if (status == DB_OK) status = run_statement(x, x->r->body);
+    if (status == DB_OK && x->control == EXITING) x->control = 0;
+    if (reads_only) db->function_depth--;
+    db->call_depth--;
+    db->frame = frame;
+    for (i = 0; status == DB_OK && i < x->r->count && i < count; i++)
+        if (x->r->modes[i] != 1) values[i] = x->frame.values[param_var(x->r, i)->slot];
+    x->busy = 0;
+    return status;
+}

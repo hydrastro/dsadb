@@ -2,9 +2,13 @@
 blocks with variables, IF, CASE, every kind of loop with labels, EXIT and
 CONTINUE, SELECT ... INTO (STRICT), FOUND, PERFORM, RAISE and its
 conditions, ASSERT, exception handlers with SQLERRM and SQLSTATE, cursors,
-EXECUTE and GET DIAGNOSTICS, each against what PostgreSQL gives."""
+EXECUTE and GET DIAGNOSTICS, and trigger functions with NEW, OLD, the TG_
+variables and RETURN NULL, each against what PostgreSQL gives."""
 import importlib.util
+import os
+import shutil
 import sys
+import tempfile
 
 CHECKS = [0]
 
@@ -15,13 +19,180 @@ def check(ok, context):
         raise AssertionError(context)
 
 
+def triggers(run, fails):
+    """Trigger functions, as PostgreSQL runs them."""
+    # NEW, TG_OP and its kin; a BEFORE trigger's NEW is the row stored.
+    run("CREATE TABLE tt (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, note TEXT)")
+    run("CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := upper(NEW.name); "
+        "NEW.note := TG_OP || ' ' || TG_WHEN || ' ' || TG_LEVEL || ' ' || TG_TABLE_NAME || ' ' || TG_NAME; "
+        "RETURN NEW; END $$")
+    run("CREATE TRIGGER tt_stamp BEFORE INSERT OR UPDATE ON tt FOR EACH ROW EXECUTE FUNCTION stamp()")
+    run("INSERT INTO tt VALUES (1, 'ann', 1, NULL)")
+    run("SELECT name, note FROM tt", [("ANN", "INSERT BEFORE ROW tt tt_stamp")])
+    run("UPDATE tt SET n = 2")
+    run("SELECT name, n, note FROM tt", [("ANN", 2, "UPDATE BEFORE ROW tt tt_stamp")])
+    fails("SELECT stamp()", "0A000", "only be called as triggers")
+    # RETURN NULL leaves the row out: INSERT, UPDATE, DELETE, upserts, MERGE.
+    run("CREATE FUNCTION guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "IF TG_OP = 'DELETE' THEN IF OLD.n = 0 THEN RETURN NULL; END IF; RETURN OLD; END IF; "
+        "IF NEW.n < 0 THEN RETURN NULL; END IF; RETURN NEW; END $$")
+    run("CREATE TRIGGER tt_guard BEFORE INSERT OR UPDATE OR DELETE ON tt FOR EACH ROW EXECUTE FUNCTION guard()")
+    run("INSERT INTO tt VALUES (2, 'bob', -1, NULL), (3, 'cy', 0, NULL)")
+    run("SELECT id FROM tt ORDER BY id", [(1,), (3,)])
+    run("UPDATE tt SET n = -5 WHERE id = 3")
+    run("SELECT n FROM tt WHERE id = 3", [(0,)])
+    run("DELETE FROM tt")
+    run("SELECT id FROM tt", [(3,)])
+    run("INSERT INTO tt VALUES (3, 'x', -9, NULL) ON CONFLICT (id) DO UPDATE SET n = excluded.n")
+    run("INSERT INTO tt VALUES (3, 'x', 9, NULL) ON CONFLICT (id) DO UPDATE SET n = -excluded.n")
+    run("SELECT n FROM tt WHERE id = 3", [(0,)])
+    run("MERGE INTO tt USING (VALUES (3, 7), (4, -1), (5, 5)) AS s(id, n) ON tt.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET n = s.n WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'm', s.n, NULL)")
+    run("SELECT id, n FROM tt ORDER BY id", [(3, 7), (5, 5)])
+    run("MERGE INTO tt USING (VALUES (3), (5)) AS s(id) ON tt.id = s.id AND tt.n = 7 WHEN MATCHED THEN DELETE")
+    run("SELECT id FROM tt ORDER BY id", [(5,)])
+    # RETURN OLD keeps an updated row as it was; no RETURN at all fails.
+    run("CREATE TABLE ko (id INTEGER PRIMARY KEY, n INTEGER)")
+    run("CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 100 THEN RETURN OLD; "
+        "END IF; RETURN NEW; END $$")
+    run("CREATE TRIGGER ko_keep BEFORE UPDATE ON ko FOR EACH ROW EXECUTE FUNCTION keep()")
+    run("INSERT INTO ko VALUES (1, 1), (2, 2)")
+    run("UPDATE ko SET n = n * 100")
+    run("SELECT n FROM ko ORDER BY id", [(100,), (2,)])
+    run("CREATE FUNCTION noret() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := 0; END $$")
+    run("CREATE TRIGGER ko_noret BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION noret()")
+    fails("INSERT INTO ko VALUES (3, 3)", "2F005", "without RETURN")
+    run("DROP TRIGGER ko_noret")
+    # AFTER triggers: arguments, OLD and NEW as JSON, NEW.*.
+    run("CREATE TABLE audit (op TEXT, args TEXT, before JSONB, after JSONB, doc JSON)")
+    run("CREATE TABLE copied (id INTEGER, n INTEGER)")
+    run("CREATE FUNCTION log_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES "
+        "(TG_OP, TG_ARGV[0] || ',' || TG_ARGV[1] || ',' || coalesce(TG_ARGV[2], 'none') || ',' || TG_NARGS, "
+        "to_jsonb(OLD), to_jsonb(NEW), row_to_json(NEW)); "
+        "IF TG_OP = 'INSERT' THEN INSERT INTO copied VALUES (NEW.*); INSERT INTO copied SELECT NEW.*; END IF; "
+        "RETURN NULL; END $$")
+    run("CREATE TRIGGER ko_log AFTER INSERT OR UPDATE OR DELETE ON ko FOR EACH ROW "
+        "EXECUTE FUNCTION log_change(a, 'b c')")
+    run("INSERT INTO ko VALUES (5, 50)")
+    run("UPDATE ko SET n = 51 WHERE id = 5")
+    run("DELETE FROM ko WHERE id = 5")
+    run("SELECT op, args, before, after, doc FROM audit", [
+        ("INSERT", "a,b c,none,2", None, '{"n": 50, "id": 5}', '{"id":5,"n":50}'),
+        ("UPDATE", "a,b c,none,2", '{"n": 50, "id": 5}', '{"n": 51, "id": 5}', '{"id":5,"n":51}'),
+        ("DELETE", "a,b c,none,2", '{"n": 51, "id": 5}', None, None)])
+    run("SELECT * FROM copied", [(5, 50), (5, 50)])
+    run("CREATE TABLE argv (id INTEGER PRIMARY KEY, s TEXT)")
+    run("CREATE FUNCTION show_args() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN "
+        "NEW.s := ''; FOREACH a IN ARRAY TG_ARGV LOOP NEW.s := NEW.s || a || ';'; END LOOP; RETURN NEW; END $$")
+    run("CREATE TRIGGER argv_t BEFORE INSERT ON argv FOR EACH ROW EXECUTE FUNCTION show_args(Word, \"Quoted\", "
+        "'it''s', 3.5, -2)")
+    run("INSERT INTO argv VALUES (1, NULL)")
+    run("SELECT s FROM argv", [("word;Quoted;it's;3.5;-2;",)])
+    # A statement trigger reads its transition table.
+    run("CREATE TABLE totals (n INTEGER)")
+    run("INSERT INTO totals VALUES (0)")
+    run("CREATE FUNCTION add_rows() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c int; BEGIN "
+        "SELECT count(*) INTO c FROM fresh; UPDATE totals SET n = n + c; RETURN NULL; END $$")
+    run("CREATE TRIGGER ko_rows AFTER INSERT ON ko REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT "
+        "EXECUTE FUNCTION add_rows()")
+    run("INSERT INTO ko VALUES (10, 1), (11, 1), (12, 1)")
+    run("INSERT INTO ko VALUES (13, 1)")
+    run("SELECT n FROM totals", [(4,)])
+    # A BEFORE trigger changes no data, as SQL has it.
+    run("CREATE FUNCTION writes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO totals VALUES (1); "
+        "RETURN NEW; END $$")
+    run("CREATE TRIGGER ko_writes BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION writes()")
+    fails("INSERT INTO ko VALUES (20, 1)", "2F002")
+    run("DROP TRIGGER ko_writes")
+    # pg_trigger_depth(): 0 outside, the bodies running inside; WHEN reads the caller's.
+    run("CREATE TABLE chain (id INTEGER PRIMARY KEY, depth INTEGER)")
+    run("CREATE FUNCTION next_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO chain VALUES (NEW.id + 1, pg_trigger_depth()); RETURN NULL; END $$")
+    run("CREATE TRIGGER chain_next AFTER INSERT ON chain FOR EACH ROW WHEN (pg_trigger_depth() < 2) "
+        "EXECUTE FUNCTION next_link()")
+    run("INSERT INTO chain VALUES (1, pg_trigger_depth())")
+    run("SELECT * FROM chain ORDER BY id", [(1, 0), (2, 1), (3, 2)])
+    run("SELECT pg_trigger_depth()", [(0,)])
+    # Handlers inside, RAISE out of it; FOR ROW and EXECUTE PROCEDURE.
+    run("CREATE TABLE chk (id INTEGER PRIMARY KEY, depth INTEGER)")
+    run("CREATE FUNCTION checked() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "IF NEW.depth > 10 THEN RAISE EXCEPTION 'too deep: %', NEW.depth USING ERRCODE = '22023'; END IF; "
+        "BEGIN NEW.depth := 100 / NEW.depth; EXCEPTION WHEN division_by_zero THEN NEW.depth := -1; END; "
+        "RETURN NEW; END $$")
+    run("CREATE TRIGGER chk_t BEFORE INSERT ON chk FOR ROW EXECUTE PROCEDURE checked()")
+    run("INSERT INTO chk VALUES (1, 0), (2, 4)")
+    run("SELECT * FROM chk ORDER BY id", [(1, -1), (2, 25)])
+    fails("INSERT INTO chk VALUES (3, 11)", "22023", "too deep: 11")
+    run("SELECT count(*) FROM chk", [(2,)])
+    # Generated columns follow NEW; INSTEAD OF a view's INSERT; WHEN.
+    run("CREATE TABLE gen (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 10) STORED)")
+    run("CREATE FUNCTION twice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NEW.a * 2; RETURN NEW; "
+        "END $$")
+    run("CREATE TRIGGER gen_t BEFORE INSERT OR UPDATE ON gen FOR EACH ROW EXECUTE FUNCTION twice()")
+    run("INSERT INTO gen (id, a) VALUES (1, 1)")
+    run("UPDATE gen SET a = 3")
+    run("SELECT a, b FROM gen", [(6, 60)])
+    run("CREATE VIEW chk_view AS SELECT id, depth FROM chk")
+    run("CREATE FUNCTION via_view() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO chk VALUES (NEW.id, NEW.depth + 1); RETURN NEW; END $$")
+    run("CREATE TRIGGER chk_view_t INSTEAD OF INSERT ON chk_view FOR EACH ROW EXECUTE FUNCTION via_view()")
+    run("INSERT INTO chk_view VALUES (9, 1)")
+    run("SELECT depth FROM chk WHERE id = 9", [(50,)])
+    run("CREATE TABLE seen (id INTEGER, change TEXT)")
+    run("CREATE FUNCTION note_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO seen VALUES (NEW.id, OLD.depth || '->' || NEW.depth); RETURN NULL; END $$")
+    run("CREATE TRIGGER chk_seen AFTER UPDATE ON chk FOR EACH ROW WHEN (OLD.depth IS DISTINCT FROM NEW.depth) "
+        "EXECUTE FUNCTION note_change()")
+    run("UPDATE chk SET depth = depth WHERE id = 1")
+    run("UPDATE chk SET depth = 7 WHERE id = 2")
+    run("SELECT * FROM seen", [(2, "25->7")])
+    # Schemas: TG_TABLE_SCHEMA; a replaced function serves the next statement.
+    run("CREATE SCHEMA trg")
+    run("CREATE TABLE trg.items (id INTEGER PRIMARY KEY, s TEXT)")
+    run("CREATE FUNCTION trg.whereami() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "NEW.s := TG_TABLE_SCHEMA || '.' || TG_RELNAME; RETURN NEW; END $$")
+    run("CREATE TRIGGER items_t BEFORE INSERT ON trg.items FOR EACH ROW EXECUTE FUNCTION trg.whereami()")
+    run("INSERT INTO trg.items VALUES (1, NULL)")
+    run("CREATE OR REPLACE FUNCTION trg.whereami() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "NEW.s := 'replaced'; RETURN NEW; END $$")
+    run("INSERT INTO trg.items VALUES (2, NULL)")
+    run("SELECT s FROM trg.items ORDER BY id", [("trg.items",), ("replaced",)])
+    # What is refused.
+    fails("CREATE TRIGGER nofn BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION no_such_fn()", "42883")
+    run("CREATE FUNCTION plain() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$")
+    fails("CREATE TRIGGER notrg BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION plain()", "42P17")
+    run("CREATE FUNCTION nofield() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nope := 1; RETURN NEW; END $$")
+    fails("CREATE TRIGGER nf BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION nofield()", "42703", 'no field "nope"')
+    fails("CREATE FUNCTION argtrg(a int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$", "42P13")
+    fails("CREATE FUNCTION sqltrg() RETURNS trigger LANGUAGE sql AS $$ SELECT 1 $$", "42P13")
+    fails("CREATE FUNCTION badret() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "0A000")
+    fails("CREATE FUNCTION badsyn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a THEN END $$", "42601")
+
+
+def stored(dsadb, path, holder, run):
+    """A trigger function kept with the database, and as its dump makes it."""
+    holder[0] = dsadb.connect(live=path)
+    run("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+    run("CREATE FUNCTION mark() RETURNS trigger LANGUAGE plpgsql AS $$ /* a * comment */ BEGIN "
+        "NEW.s := NEW.s || '*' || E'\\\\'; RETURN NEW; END $$")
+    run("CREATE TRIGGER t_mark BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION mark()")
+    run("INSERT INTO t VALUES (1, 'a')")
+    holder[0].close()
+    holder[0] = dsadb.connect(live=path)
+    run("INSERT INTO t VALUES (2, 'b')")
+    run("SELECT s FROM t ORDER BY id", [("a*\\",), ("b*\\",)])
+    holder[0].close()
+
+
 def main():
     spec = importlib.util.spec_from_file_location("dsadb", sys.argv[1])
     dsadb = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dsadb)
     db = dsadb.connect()
+    holder = [db]
 
     def run(sql, want=None, params=None):
+        db = holder[0]
         got = db.execute(sql) if params is None else db.execute(sql, params)
         if want is not None:
             check(got == want, (sql, got, want))
@@ -29,6 +200,7 @@ def main():
             CHECKS[0] += 1
 
     def fails(sql, sqlstate, text=None):
+        db = holder[0]
         try:
             db.execute(sql)
         except Exception as e:  # dsadb.Error
@@ -185,9 +357,16 @@ def main():
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")
     fails("DO $$ BEGIN EXIT; END $$", "42601", "outside a loop")
     fails("DO $$ BEGIN RAISE no_such_condition; END $$", "42704")
-    fails("CREATE FUNCTION trg() RETURNS trigger AS $$ BEGIN RETURN NEW; END $$ LANGUAGE plpgsql", "0A000")
     fails("DO LANGUAGE plperl $$ 1 $$", "0A000")
     db.close()
+    holder[0] = dsadb.connect()
+    triggers(run, fails)
+    holder[0].close()
+    work = tempfile.mkdtemp(prefix="dsadb-plpgsql-")
+    try:
+        stored(dsadb, os.path.join(work, "db"), holder, run)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     print("plpgsql: %d checks passed" % CHECKS[0])
 
 

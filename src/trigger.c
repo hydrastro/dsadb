@@ -6,7 +6,10 @@
  * transition tables are private tables visible by name while a trigger's
  * statements are compiled. A triggering statement collects the catalog's
  * triggers once, prepares each trigger the first time it fires and frees
- * everything when it finishes. */
+ * everything when it finishes. A trigger that executes a PL/pgSQL trigger
+ * function runs it as an SQL/PSM procedure made for the trigger's table:
+ * TG_OP, its result and the columns of NEW and OLD it reads are its
+ * parameters, the other TG_ values written in (plpgsql.c). */
 
 typedef struct step_run {
     db_stmt_t *stmt;
@@ -28,6 +31,13 @@ typedef struct trigger_run {
     step_run_t steps[DB_MAX_TRIGGER_STEPS];
     db_table_t *transition[2];        /* OLD TABLE, NEW TABLE */
     db_transition_t scope[2];
+    db_trigger_routine_t *routine;    /* EXECUTE FUNCTION's, as a procedure. */
+    char *routine_text;
+    char **argv;                      /* Its arguments: TG_ARGV. */
+    size_t nargs;
+    size_t routine_params;            /* TG_OP, the result, then columns: */
+    unsigned short routine_map[2 * DB_MAX_COLUMNS];    /* side * DB_MAX_COLUMNS + column, side 1 NEW. */
+    int skipped;                      /* A BEFORE row trigger's RETURN NULL. */
 } trigger_run_t;
 
 struct db_trigger_set {
@@ -53,8 +63,13 @@ static void run_free(db_t *db, trigger_run_t *r)
             db_free(db, r->steps[i].map);
         }
     }
+    /* The procedure's statements read the transition tables: before them. */
+    db_trigger_routine_free(db, r->routine);
     db_table_destroy(db, r->transition[0]);
     db_table_destroy(db, r->transition[1]);
+    db_free(db, r->routine_text);
+    for (i = 0; i < r->nargs; i++) db_free(db, r->argv[i]);
+    db_free(db, r->argv);
     db_free(db, r->def);
     db_free(db, r->text);
     db_free(db, r);
@@ -219,6 +234,175 @@ static db_status_t prepare_sql(db_t *db, trigger_run_t *r, size_t start, size_t 
  * tables in scope, and check what each kind of trigger may do. */
 static db_status_t prepare_steps(db_t *db, trigger_run_t *r);
 
+/* The function EXECUTE FUNCTION names, in the trigger's schema first:
+ * the overload that is a PL/pgSQL trigger function, else the first. */
+static db_table_t *trigger_function(db_t *db, const char *name, int *is_trigger)
+{
+    char key[200], overload[240];
+    const char *schema, *k;
+    db_table_t **found, *first;
+    unsigned n;
+    int pass;
+    *is_trigger = 0;
+    first = NULL;
+    for (pass = 0; pass < 2; pass++) {
+        schema = pass ? NULL : db_name_schema(db);
+        if (!pass && (strchr(name, '.') || !schema)) continue;
+        if (strlen(name) > 127 || (schema && strlen(schema) > 63)) continue;
+        if (schema) sprintf(key, "%.63s.%.127s", schema, name);
+        else strcpy(key, name);
+        for (n = 1; n <= DB_MAX_OVERLOADS; n++) {
+            if (n == 1) strcpy(overload, key);
+            else if (!db_overload_key(key, n, overload)) break;
+            k = overload;
+            found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+            if (!found) continue;
+            if (!db_is_function(*found) || db_is_procedure(*found)) continue;
+            if ((*found)->view_text && strstr((*found)->view_text, DB_PLPGSQL_MARK)) {
+                *is_trigger = 1;
+                return *found;
+            }
+            if (!first) first = *found;
+        }
+        if (first) return first;
+    }
+    return first;
+}
+
+/* EXECUTE FUNCTION's arguments as TG_ARGV holds them: strings' contents,
+ * numbers and names as written (names lowercased unless quoted). */
+static db_status_t trigger_arguments(db_t *db, trigger_run_t *r)
+{
+    const char *at, *end, *from;
+    char *arg;
+    size_t n, k;
+    at = r->text + r->def->args_start;
+    end = r->text + r->def->args_end;
+    r->argv = (char **)db_calloc(db, (size_t)(end - at) / 2 + 1, sizeof(char *));
+    if (!r->argv) return db_alloc_error(db);
+    while (at < end) {
+        while (at < end && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r' || *at == ',')) at++;
+        if (at == end) break;
+        from = at;
+        if (*at == '\'' || *at == '"') {
+            char quote;
+            quote = *at++;
+            for (; at < end; at++)
+                if (*at == quote) {
+                    if (at + 1 < end && at[1] == quote) at++;
+                    else break;
+                }
+            if (at == end) return db_fail(db, DB_CORRUPT, 0, "invalid stored trigger");
+            at++;
+        } else
+            while (at < end && *at != ',' && *at != ' ' && *at != '\t' && *at != '\n' && *at != '\r') at++;
+        arg = (char *)db_alloc(db, (size_t)(at - from) + 1);
+        if (!arg) return db_alloc_error(db);
+        if (*from == '\'' || *from == '"') {
+            const char *c;
+            for (k = 0, c = from + 1; c < at - 1; c++) {
+                arg[k++] = *c;
+                if (*c == *from) c++;
+            }
+        } else
+            for (k = 0, n = 0; from + n < at; n++)
+                arg[k++] = (char)(from[n] >= 'A' && from[n] <= 'Z' ? from[n] + 'a' - 'A' : from[n]);
+        arg[k] = '\0';
+        r->argv[r->nargs++] = arg;
+    }
+    return DB_OK;
+}
+
+static void put_quoted(db_sql_text_t *b, const char *name)
+{
+    db_sql_put(b, "\"");
+    for (; *name; name++) db_sql_add(b, *name == '"' ? "\"\"" : name, *name == '"' ? 2 : 1);
+    db_sql_put(b, "\"");
+}
+
+/* EXECUTE FUNCTION: the function's PL/pgSQL for this trigger's table, as
+ * the text of a stored procedure, PROCEDURE (IN "tg_op" TEXT, INOUT "tg
+ * return" INTEGER, [IN]OUT "new.c" type ..., IN "old.c" type ...) body. */
+static db_status_t prepare_routine(db_t *db, trigger_run_t *r)
+{
+    db_trigger_def_t *def;
+    db_plpgsql_trigger_t info;
+    const char *names[DB_MAX_COLUMNS];
+    char *source, *psm, schema[72];
+    db_sql_text_t b;
+    db_table_t *f;
+    db_column_t column;
+    db_status_t status;
+    size_t i, n, width;
+    int side, found;
+    def = r->def;
+    f = trigger_function(db, def->routine, &found);
+    if (!f) return db_fail_state(db, "42883", DB_NOT_FOUND, 0, "the trigger's function does not exist");
+    if (!found) return db_fail_state(db, "42P17", DB_TYPE, 0, "the trigger's function must return type trigger");
+    found = db_plpgsql_source(db, f->view_text, &source);
+    if (found < 0) return db_alloc_error(db);
+    if (!found) return db_fail(db, DB_CORRUPT, 0, "invalid stored trigger function");
+    status = trigger_arguments(db, r);
+    if (status != DB_OK) { db_free(db, source); return status; }
+    width = ds_vec_size(&r->subject->columns);
+    for (i = 0; i < width; i++) names[i] = ((db_column_t *)ds_vec_at(&r->subject->columns, i))->name;
+    memset(&info, 0, sizeof(info));
+    info.columns = names;
+    info.count = width;
+    info.name = db_bare_name(r->name);
+    info.when = def->before ? "BEFORE" : def->instead ? "INSTEAD OF" : "AFTER";
+    info.level = def->row ? "ROW" : "STATEMENT";
+    info.table = db_bare_name(r->subject->name);
+    n = db_schema_length(r->subject->name);
+    if (n && n < sizeof(schema)) {
+        memcpy(schema, r->subject->name, n);
+        schema[n] = '\0';
+    } else strcpy(schema, "public");
+    info.schema = schema;
+    info.argv = (const char *const *)r->argv;
+    info.nargs = r->nargs;
+    status = db_plpgsql_trigger(db, source, strlen(source), &info, &psm);
+    db_free(db, source);
+    if (status != DB_OK) {
+        db_prefix_error(db, "function", db_bare_name(f->name), 0);
+        return status;
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "PROCEDURE (IN \"tg_op\" TEXT, INOUT \"tg return\" INTEGER");
+    n = 0;
+    for (side = 1; side >= 0; side--)
+        for (i = 0; i < width; i++) {
+            char name[80];
+            if (!(info.used[side][i / 8] & (1 << (i % 8)))) continue;
+            if (2 + n == DB_MAX_COLUMNS) {
+                db_free(db, psm);
+                db_free(db, b.data);
+                return db_fail(db, DB_LIMIT, 0, "a trigger function reads too many columns of NEW and OLD");
+            }
+            column = *(db_column_t *)ds_vec_at(&r->subject->columns, i);
+            column.domain = NULL;
+            db_sql_put(&b, side && def->before && def->row ? ", INOUT " : ", IN ");
+            sprintf(name, "%s.%.63s", side ? "new" : "old", column.name);
+            put_quoted(&b, name);
+            db_sql_put(&b, " ");
+            db_sql_column_type(&b, &column);
+            r->routine_map[n++] = (unsigned short)(side * DB_MAX_COLUMNS + i);
+        }
+    db_sql_put(&b, def->before ? ") READS SQL DATA " : ") ");
+    db_sql_put(&b, psm);
+    db_free(db, psm);
+    if (b.failed) {
+        db_free(db, b.data);
+        return db_alloc_error(db);
+    }
+    r->routine_text = b.data;
+    r->routine_params = 2 + n;
+    status = db_trigger_routine_new(db, f->name, r->routine_text, &r->routine);
+    if (status != DB_OK) db_prefix_error(db, "function", db_bare_name(f->name), 0);
+    return status;
+}
+
 /* A trigger's statements read names in its schema; one being validated
  * has its creator's scope already. */
 static db_status_t prepare_run(db_t *db, trigger_run_t *r)
@@ -261,6 +445,7 @@ static db_status_t prepare_steps(db_t *db, trigger_run_t *r)
         if (status == DB_OK && result_type(r->when) != DB_BOOLEAN && result_type(r->when) != DB_NULL)
             status = db_fail(db, DB_TYPE, 0, "WHEN requires a BOOLEAN condition");
     }
+    if (status == DB_OK && def->routine[0]) status = prepare_routine(db, r);
     for (i = 0; status == DB_OK && i < def->step_count; i++) {
         step = &def->steps[i];
         run = &r->steps[i];
@@ -331,16 +516,91 @@ static db_status_t single_value(db_stmt_t *s, db_value_t *out)
     return status == DB_DONE ? DB_OK : status;
 }
 
-/* One firing: the condition, then each statement in order. A SET sees
- * the assignments before it. */
-static db_status_t fire(db_t *db, trigger_run_t *r, const db_value_t *old_row, db_value_t *new_row)
+/* A PL/pgSQL trigger function's firing. Its result decides a BEFORE row
+ * trigger's row: NEW as the function left it, OLD's values, or none
+ * (r->skipped); the others' result is not read. */
+static db_status_t fire_routine(db_t *db, trigger_run_t *r, int event, const db_value_t *old_row,
+                                db_value_t *new_row)
 {
+    db_value_t values[DB_MAX_COLUMNS];
     db_trigger_def_t *def;
-    step_run_t *run;
+    db_column_t *column;
+    const char *op;
+    db_status_t status;
+    size_t i, n, width;
+    long result;
+    int side;
+    def = r->def;
+    n = r->routine_params;
+    op = event == DB_EVENT_INSERT ? "INSERT" : event == DB_EVENT_UPDATE ? "UPDATE" : "DELETE";
+    db_value_clear(&values[0]);
+    values[0].type = DB_TEXT;
+    values[0].u.basic.text.data = (char *)op;
+    values[0].u.basic.text.size = strlen(op);
+    db_value_clear(&values[1]);
+    values[1].type = DB_INTEGER;
+    values[1].u.basic.integer = 3;
+    for (i = 2; i < n; i++) {
+        const db_value_t *row;
+        row = r->routine_map[i - 2] >= DB_MAX_COLUMNS ? new_row : old_row;
+        if (row) values[i] = row[r->routine_map[i - 2] % DB_MAX_COLUMNS];
+        else db_value_clear(&values[i]);
+    }
+    /* Its statements, compiled as they first run, see the transition tables. */
+    for (side = 0; side < 2; side++)
+        if (r->transition[side]) {
+            r->scope[side].next = db->transitions;
+            db->transitions = &r->scope[side];
+        }
+    status = db_trigger_routine_run(db, r->routine, values, n, def->before);
+    for (side = 1; side >= 0; side--)
+        if (r->transition[side] && db->transitions == &r->scope[side]) db->transitions = r->scope[side].next;
+    if (status != DB_OK) return status;
+    result = values[1].type == DB_NULL ? 0 : values[1].u.basic.integer;
+    if (result == 3)
+        return db_fail_state(db, "2F005", DB_STATE, 0, "control reached end of trigger procedure without RETURN");
+    if (!def->before || !def->row) return DB_OK;
+    /* NEW is null in a DELETE trigger, OLD in an INSERT trigger. */
+    if (result == 0 || (result == 2 && !old_row) || (result == 1 && !new_row)) {
+        r->skipped = 1;
+        return DB_OK;
+    }
+    if (!new_row) return DB_OK;
+    width = ds_vec_size(&r->subject->columns);
+    for (i = 0; i < (result == 2 ? width : n - 2); i++) {
+        db_value_t cell;
+        const db_value_t *from;
+        size_t c;
+        if (result == 2) {
+            c = i;
+            from = &old_row[c];
+        } else {
+            if (r->routine_map[i] < DB_MAX_COLUMNS) continue;
+            c = r->routine_map[i] % DB_MAX_COLUMNS;
+            from = &values[i + 2];
+        }
+        /* Generated columns are computed after BEFORE triggers. */
+        if (db_is_generated(r->subject, c)) continue;
+        column = (db_column_t *)ds_vec_at(&r->subject->columns, c);
+        db_value_clear(&cell);
+        if (from->type != DB_NULL) {
+            status = db_copy_cell(db, column, from, &cell);
+            if (status != DB_OK) return status;
+        }
+        db_value_release(db, &new_row[c]);
+        new_row[c] = cell;
+    }
+    return DB_OK;
+}
+
+static db_status_t fire_steps(db_t *db, trigger_run_t *r, const db_value_t *old_row, db_value_t *new_row);
+
+/* One firing: the condition, then the body, which pg_trigger_depth()
+ * counts (not the condition, as in PostgreSQL). */
+static db_status_t fire(db_t *db, trigger_run_t *r, int event, const db_value_t *old_row, db_value_t *new_row)
+{
     db_value_t value;
     db_status_t status;
-    size_t i;
-    def = r->def;
     if (r->when) {
         status = bind_row(r->when, r->when_map, r->when_params, new_row, old_row);
         if (status == DB_OK) status = single_value(r->when, &value);
@@ -348,6 +608,21 @@ static db_status_t fire(db_t *db, trigger_run_t *r, const db_value_t *old_row, d
         if (status != DB_OK) return status;
         if (value.type != DB_BOOLEAN || !value.u.basic.integer) return DB_OK;
     }
+    db_trigger_depth_add(db, 1);
+    status = r->routine ? fire_routine(db, r, event, old_row, new_row) : fire_steps(db, r, old_row, new_row);
+    db_trigger_depth_add(db, -1);
+    return status;
+}
+
+/* The trigger's statements in order. A SET sees the assignments before it. */
+static db_status_t fire_steps(db_t *db, trigger_run_t *r, const db_value_t *old_row, db_value_t *new_row)
+{
+    db_trigger_def_t *def;
+    step_run_t *run;
+    db_value_t value;
+    db_status_t status;
+    size_t i;
+    def = r->def;
     for (i = 0; i < def->step_count; i++) {
         run = &r->steps[i];
         if (def->steps[i].kind == STEP_SIGNAL) {
@@ -461,13 +736,20 @@ db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_ro
         if (status != DB_OK) return status;
         if (!r->def->instead || !(r->def->events & event)) continue;
         status = prepare_run(s->db, r);
-        if (status == DB_OK) status = fire(s->db, r, old_row, new_row);
+        if (status == DB_OK) status = fire(s->db, r, event, old_row, new_row);
         if (status != DB_OK) {
             db_prefix_error(s->db, "trigger", r->name, 0);
             return status;
         }
     }
     return DB_OK;
+}
+
+/* The event a statement trigger fires for: the first of the trigger's
+ * the statement has (an upsert's INSERT). */
+static int first_event(int events)
+{
+    return events & DB_EVENT_INSERT ? DB_EVENT_INSERT : events & DB_EVENT_UPDATE ? DB_EVENT_UPDATE : DB_EVENT_DELETE;
 }
 
 db_status_t db_trigger_statement(db_stmt_t *s, int before)
@@ -486,7 +768,7 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before)
         if ((r->def->events & events) == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned))
             continue;
         status = prepare_run(s->db, r);
-        if (status == DB_OK) status = fire(s->db, r, NULL, NULL);
+        if (status == DB_OK) status = fire(s->db, r, first_event(r->def->events & events), NULL, NULL);
         if (status != DB_OK) {
             db_prefix_error(s->db, "trigger", r->name, 0);
             return status;
@@ -495,8 +777,8 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before)
     return DB_OK;
 }
 
-db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
-                                  const db_value_t *old_row, db_value_t *new_row)
+static db_status_t before_row(db_stmt_t *s, int event, const unsigned char *assigned, const db_value_t *old_row,
+                              db_value_t *new_row, int can_skip)
 {
     trigger_run_t *r;
     db_status_t status;
@@ -508,13 +790,32 @@ db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *
         if (!r->def->row || !r->def->before || !(r->def->events & event)) continue;
         if (event == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned)) continue;
         status = prepare_run(s->db, r);
-        if (status == DB_OK) status = fire(s->db, r, old_row, new_row);
+        r->skipped = 0;
+        if (status == DB_OK) status = fire(s->db, r, event, old_row, new_row);
+        if (status == DB_OK && r->skipped) {
+            r->skipped = 0;
+            if (can_skip) return DB_DONE;
+            status = db_fail_state(s->db, "0A000", DB_UNSUPPORTED, 0,
+                                   "a BEFORE trigger cannot skip a row of this statement yet (RETURN NULL)");
+        }
         if (status != DB_OK) {
             db_prefix_error(s->db, "trigger", r->name, 0);
             return status;
         }
     }
     return DB_OK;
+}
+
+db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *assigned,
+                                  const db_value_t *old_row, db_value_t *new_row)
+{
+    return before_row(s, event, assigned, old_row, new_row, 0);
+}
+
+db_status_t db_trigger_before_row_skip(db_stmt_t *s, int event, const unsigned char *assigned,
+                                       const db_value_t *old_row, db_value_t *new_row)
+{
+    return before_row(s, event, assigned, old_row, new_row, 1);
 }
 
 static int entry_event(const db_change_t *e)
@@ -617,7 +918,7 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
                 continue;
             status = prepare_run(db, r);
             if (status == DB_OK) status = fill_transitions(db, r, mark, end);
-            if (status == DB_OK) status = fire(db, r, NULL, NULL);
+            if (status == DB_OK) status = fire(db, r, first_event(r->def->events & events), NULL, NULL);
         } else {
             int first;
             first = 1;
@@ -638,7 +939,7 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
                     /* Firing appends to the journal, which may move: find the entry again. */
                     e = (db_change_t *)ds_vec_at(&db->journal, i);
                     entry_row(e, j, &old_row, &new_row);
-                    status = fire(db, r, old_row, new_row);
+                    status = fire(db, r, entry_event(e), old_row, new_row);
                 }
             }
         }
