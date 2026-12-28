@@ -678,6 +678,7 @@ test-differential: all
 	cd tests && $(PYTHON) constraint_log.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) indexes.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) prefix_ranges.py $(abspath $(BUILD_DIR)/libdsadb.so)
+	cd tests && $(PYTHON) key_lists.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) row_membership.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) regex.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	cd tests && $(PYTHON) search_cycle.py $(abspath $(BUILD_DIR)/libdsadb.so)

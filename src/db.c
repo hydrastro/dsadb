@@ -8244,6 +8244,75 @@ static db_status_t probe_auto_index(db_stmt_t *s)
     return DB_OK;
 }
 
+/* Room for n more slots after the probe's count in index_slots. */
+static db_status_t index_room(db_stmt_t *s, size_t n)
+{
+    size_t *bigger, want;
+    if (n <= s->index_capacity - s->probe_count) return DB_OK;
+    if (n > DB_NONE / sizeof(size_t) / 2 - s->probe_count) return db_fail(s->db, DB_LIMIT, 0, "too many index matches");
+    want = 2 * (s->probe_count + n);
+    bigger = (size_t *)db_alloc(s->db, want * sizeof(size_t));
+    if (!bigger) return db_alloc_error(s->db);
+    if (s->probe_count) memcpy(bigger, s->index_slots, s->probe_count * sizeof(size_t));
+    db_free(s->db, s->index_slots);
+    s->index_slots = s->probe_slots = bigger;
+    s->index_capacity = want;
+    return DB_OK;
+}
+
+/* An IN list on one key column (plan_index): the slots of each value's
+ * key, the other cells in key; NULLs match nothing. A value whose key the
+ * map or index cannot answer leaves the scan to read every row. */
+static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t count, db_value_t *key)
+{
+    const db_expr_t *v;
+    const size_t *slot;
+    db_status_t status;
+    size_t i, n, at;
+    at = s->rare->in_key;
+    for (i = 0; i < count; i++)
+        if (i != at && key[i].type == DB_NULL) return DB_OK;
+    for (v = s->rare->in_values; v; v = v->next) {
+        key[at] = bound_value(s, v);
+        if (key[at].type == DB_NULL) continue;
+        if (!db_index_key_usable(s->table, columns, count, key)) break;
+        if (s->unique_probe) {
+            for (i = 0; i < count; i++)
+                if (db_collation_tag(&key[i]) && (db_collation_tag(&key[i]) & 0x7F) != s->unique_probe->collations[i])
+                    break;
+            if (i < count) break;
+            db_unique_tag(s->unique_probe, key);
+        }
+        /* SERIALIZABLE holds each key probed. */
+        if (s->db->ssi) db_ssi_read_key(s->db, s->table, db_ssi_list(columns, count), db_tuple_hash(key, count));
+        if (s->unique_probe) {
+            slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
+            if (!slot) continue;
+            status = index_room(s, 1);
+            if (status != DB_OK) return status;
+            s->index_slots[s->probe_count++] = *slot;
+            continue;
+        }
+        n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots + s->probe_count,
+                          s->index_capacity - s->probe_count);
+        if (n > s->index_capacity - s->probe_count) {
+            status = index_room(s, n);
+            if (status != DB_OK) return status;
+            n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots + s->probe_count,
+                              s->index_capacity - s->probe_count);
+        }
+        s->probe_count += n;
+    }
+    if (v) {
+        s->range_active = 0;
+        s->probe_count = 0;
+        return DB_OK;
+    }
+    if (s->db->ssi) s->ssi_keyed = 2;
+    unique_slots(s);
+    return DB_OK;
+}
+
 /* Candidates from a UNIQUE map or a secondary index, in slot order. A key
  * whose hash could disagree with the stored cells falls back to a scan. */
 static db_status_t probe_index(db_stmt_t *s)
@@ -8253,10 +8322,14 @@ static db_status_t probe_index(db_stmt_t *s)
     size_t count, i, n;
     columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
     count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
-    for (i = 0; i < count; i++) key[i] = bound_value(s, s->index_keys[i]);
+    for (i = 0; i < count; i++)
+        if (s->index_keys[i]) key[i] = bound_value(s, s->index_keys[i]);
+        else db_value_clear(&key[i]);
     s->range_active = s->probe_exact = 0;
     s->probe_count = 0;
-    if (!db_index_key_usable(s->table, columns, count, key)) return DB_OK;
+    if (!s->rare || !s->rare->in_values) {
+        if (!db_index_key_usable(s->table, columns, count, key)) return DB_OK;
+    }
     if (!s->index_slots) {
         s->index_slots = (size_t *)db_alloc(s->db, 16 * sizeof(size_t));
         if (!s->index_slots) return db_alloc_error(s->db);
@@ -8264,6 +8337,7 @@ static db_status_t probe_index(db_stmt_t *s)
     }
     s->probe_slots = s->index_slots;
     s->range_active = 1;
+    if (s->rare && s->rare->in_values) return probe_index_list(s, columns, count, key);
     /* SERIALIZABLE holds the key probed (a NULL in it reads no row). */
     s->ssi_keyed = 2;
     for (i = 0; i < count; i++) if (key[i].type == DB_NULL) return DB_OK;

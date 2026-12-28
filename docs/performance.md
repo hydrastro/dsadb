@@ -223,6 +223,9 @@ CREATE INDEX orders_status ON orders (status);
 CREATE INDEX customer_name ON customer (name);
 EXPLAIN SELECT * FROM orders WHERE status IN ('new', 'held');
                                                        -- IN-LIST RANGE USING INDEX orders_status
+CREATE TABLE members (team INTEGER, member TEXT, PRIMARY KEY (team, member));
+EXPLAIN DELETE FROM members WHERE team = ? AND member IN (?, ?, ?);
+                            -- SEARCH USING UNIQUE KEY pk_members MULTI-PROBE
 EXPLAIN SELECT * FROM customer WHERE name LIKE ? || '%';
                                                        -- PREFIX RANGE USING INDEX customer_name
 EXPLAIN SELECT max(placed_at) FROM orders;             -- SCAN TABLE | MIN/MAX FROM INDEX
@@ -241,15 +244,23 @@ and constants, parameters or outer references (correlated subqueries), the
 scan reads only that chain; the whole WHERE still runs on each candidate.
 UNIQUE constraints and unique indexes serve the same lookups through their
 maps. Without a primary-key path the planner prefers a UNIQUE key, then the
-widest covered index. Foreign key actions and checks find referencing rows
-through an index on the referencing columns instead of scanning the child
-table. A unique index enforces uniqueness like a UNIQUE constraint but is
-not one: it is dropped with DROP INDEX and does not appear in
-`table_constraints`. Indexed columns cannot be dropped. Index names are
-unique in the database. Prepared statements on a table are prepared again
-after CREATE INDEX or DROP INDEX on it (C callers see `DB_STATE`, "prepare
-again"; the Python module does it for them), so they plan with the
-indexes the table has.
+widest covered index. An IN list of constants or parameters (up to 64)
+on one column of a UNIQUE key, or of an index of two columns or more,
+the key's other columns equal, probes the key once for each value
+(`MULTI-PROBE`, PostgreSQL's array scan of an index); NULLs in the list
+match nothing, a repeated value reads its rows once. A UNIQUE key so
+probed comes before an index whose columns are all equal, a listed index
+only when it is wider. On a 200,000-row table keyed by `(k, m)`, a
+DELETE of two members of one `k` took 0.027 ms instead of 17 ms. Foreign
+key actions and checks find referencing rows through an index on the
+referencing columns instead of scanning the child table. A unique index
+enforces uniqueness like a UNIQUE constraint but is not one: it is
+dropped with DROP INDEX and does not appear in `table_constraints`.
+Indexed columns cannot be dropped. Index names are unique in the
+database. Prepared statements on a table are prepared again after CREATE
+INDEX or DROP INDEX on it (C callers see `DB_STATE`, "prepare again"; the
+Python module does it for them), so they plan with the indexes the table
+has.
 
 Ranges and ORDER BY use an index's columns in order too. The first
 statement that needs it builds the index's ordered view: each row's values

@@ -418,7 +418,17 @@ def sets(c):
     check(c.call("SADD", "sm", *(members + ["new"])), 1, "SADD of 43, one new")
     check(c.call("SCARD", "sm"), 26, "SCARD after them")
     check(sorted(c.call("SMEMBERS", "sm")), sorted(set(v.encode() for v in members + ["new"])), "SMEMBERS of 26")
-    check(c.call("DEL", "sm"), 1, "DEL of the set")
+    # SREM, HDEL and ZREM take up to 16 a statement: 30 with repeats.
+    gone = ["m%d" % (i % 20) for i in range(30)] + ["nope"]
+    check(c.call("SREM", "sm", *gone), 20, "SREM of 31 with repeats")
+    check(sorted(c.call("SMEMBERS", "sm")), [b"a", b"b", b"m20", b"m21", b"m22", b"new"], "SREM's rest")
+    c.call("HSET", "hm", *sum([["f%d" % i, "v"] for i in range(25)], []))
+    check(c.call("HDEL", "hm", *["f%d" % (i % 18) for i in range(36)]), 18, "HDEL of 36 with repeats")
+    check(c.call("HLEN", "hm"), 7, "HDEL's rest")
+    c.call("ZADD", "zm", *sum([[str(i), "z%d" % i] for i in range(25)], []))
+    check(c.call("ZREM", "zm", *["z%d" % (24 - i) for i in range(20)] + ["z3", "nope"]), 21, "ZREM of 22")
+    check(c.call("ZRANGE", "zm", 0, -1), [b"z0", b"z1", b"z2", b"z4"], "ZREM's rest")
+    check(c.call("DEL", "sm", "hm", "zm"), 3, "DEL of the three")
     check(sorted(c.call("SMEMBERS", "s")), [b"a", b"b", b"c", b"d"], "SMEMBERS")
     check(c.call("SISMEMBER", "s", "a"), 1, "SISMEMBER")
     check(c.call("SMISMEMBER", "s", "a", "z"), [1, 0], "SMISMEMBER")

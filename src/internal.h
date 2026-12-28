@@ -2668,6 +2668,11 @@ typedef struct db_stmt_rare {
     size_t prefix;
     db_expr_t *equal[DSADB_ORDER_KEYS_MAX];
     int order_next;                /* ORDER BY reads the column after them. */
+    /* An IN list on one column of the UNIQUE key or index probed, its
+     * others equal (index_keys[in_key] NULL): a probe for each value, the
+     * first in_values, the rest by ->next (plan_index). */
+    db_expr_t *in_values;
+    size_t in_key;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)

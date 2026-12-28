@@ -2522,13 +2522,40 @@ static db_status_t rd_hget(rd_ctx_t *x)
     return DB_OK;
 }
 
+/* The members argv[2..] of argv[1] (column: m, or f of a hash) taken out
+ * of kind's table, up to 16 a statement (a probe of the key for each);
+ * *removed how many were there, a repeated one counted once. */
+#define RD_IN_ROWS 16
+static db_status_t rd_delete_members(rd_ctx_t *x, int kind, const char *column, long *removed)
+{
+    char pattern[64 + 3 * RD_IN_ROWS], sql[64 + 3 * RD_IN_ROWS + 32];
+    rd_param_t p[1 + RD_IN_ROWS];
+    db_status_t status;
+    size_t i, j, n, count, changed;
+    *removed = 0;
+    for (i = 2; i < x->argc; i += count) {
+        count = x->argc - i < RD_IN_ROWS ? x->argc - i : RD_IN_ROWS;
+        sprintf(pattern, "DELETE FROM @ WHERE k = ? AND %s IN (?", column);
+        n = strlen(pattern);
+        for (j = 1; j < count; j++) {
+            memcpy(pattern + n, ", ?", 3);
+            n += 3;
+        }
+        strcpy(pattern + n, ")");
+        rd_param_key(&p[0], &x->argv[1]);
+        for (j = 0; j < count; j++) rd_param_key(&p[1 + j], &x->argv[i + j]);
+        rd_sql(sql, pattern, x->db, kind);
+        status = rd_run(x->s, x->c, sql, p, 1 + count, NULL, NULL, &changed);
+        if (status != DB_OK) return status;
+        *removed += (long)changed;
+    }
+    return DB_OK;
+}
+
 static db_status_t rd_hdel(rd_ctx_t *x)
 {
     rd_key_t k;
     db_status_t status;
-    char sql[256];
-    rd_param_t p[2];
-    size_t i, changed;
     long n;
     int found;
     found = rd_want(x, &x->argv[1], RK_HASH, &k, &status);
@@ -2536,14 +2563,8 @@ static db_status_t rd_hdel(rd_ctx_t *x)
     if (found < 0) return status;
     n = 0;
     if (found) {
-        rd_sql(sql, "DELETE FROM @ WHERE k = ? AND f = ?", x->db, RK_HASH);
-        for (i = 2; i < x->argc; i++) {
-            rd_param_key(&p[0], &x->argv[1]);
-            rd_param_key(&p[1], &x->argv[i]);
-            status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, &changed);
-            if (status != DB_OK) return status;
-            n += (long)changed;
-        }
+        status = rd_delete_members(x, RK_HASH, "f", &n);
+        if (status != DB_OK) return status;
         if (n) {
             rd_note(x->s, x->db, &x->argv[1]);
             status = rd_counted(x->s, x->c, x->db, &x->argv[1], -n);
@@ -3492,9 +3513,6 @@ static db_status_t rd_srem(rd_ctx_t *x)
 {
     rd_key_t k;
     db_status_t status;
-    char sql[256];
-    rd_param_t p[2];
-    size_t i, changed;
     long removed;
     int found;
     found = rd_want(x, &x->argv[1], RK_SET, &k, &status);
@@ -3503,14 +3521,8 @@ static db_status_t rd_srem(rd_ctx_t *x)
         if (!found) rd_int(x->c, 0);
         return status;
     }
-    rd_sql(sql, "DELETE FROM @ WHERE k = ? AND m = ?", x->db, RK_SET);
-    for (removed = 0, i = 2; i < x->argc; i++) {
-        rd_param_key(&p[0], &x->argv[1]);
-        rd_param_key(&p[1], &x->argv[i]);
-        status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, &changed);
-        if (status != DB_OK) return status;
-        removed += (long)changed;
-    }
+    status = rd_delete_members(x, RK_SET, "m", &removed);
+    if (status != DB_OK) return status;
     if (removed) status = rd_counted(x->s, x->c, x->db, &x->argv[1], -removed);
     if (status == DB_OK) rd_int(x->c, removed);
     return status;
@@ -4016,9 +4028,6 @@ static db_status_t rd_zrem(rd_ctx_t *x)
 {
     rd_key_t k;
     db_status_t status;
-    char sql[256];
-    rd_param_t p[2];
-    size_t i, changed;
     long removed;
     int found;
     found = rd_want(x, &x->argv[1], RK_ZSET, &k, &status);
@@ -4027,14 +4036,8 @@ static db_status_t rd_zrem(rd_ctx_t *x)
         if (!found) rd_int(x->c, 0);
         return status;
     }
-    rd_sql(sql, "DELETE FROM @ WHERE k = ? AND m = ?", x->db, RK_ZSET);
-    for (removed = 0, i = 2; i < x->argc; i++) {
-        rd_param_key(&p[0], &x->argv[1]);
-        rd_param_key(&p[1], &x->argv[i]);
-        status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, &changed);
-        if (status != DB_OK) return status;
-        removed += (long)changed;
-    }
+    status = rd_delete_members(x, RK_ZSET, "m", &removed);
+    if (status != DB_OK) return status;
     if (removed) status = rd_counted(x->s, x->c, x->db, &x->argv[1], -removed);
     if (status == DB_OK) rd_int(x->c, removed);
     return status;

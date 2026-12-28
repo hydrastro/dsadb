@@ -3246,7 +3246,8 @@ static db_status_t describe_plan(db_stmt_t *s)
         name = s->unique_probe ? s->unique_probe->name : s->index_probe->name;
         text = (char *)db_arena_alloc(s, strlen(name) + 32);
         if (!text) return db_alloc_error(s->db);
-        sprintf(text, "SEARCH USING %s %s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name);
+        sprintf(text, "SEARCH USING %s %s%s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name,
+                s->rare && s->rare->in_values ? " MULTI-PROBE" : "");
         access = text;
     }
     if (s->spatial_index) access = "SPATIAL SEARCH OR SCAN";
@@ -3751,6 +3752,40 @@ static int covered(db_expr_t **values, const size_t *columns, size_t count)
     return 1;
 }
 
+static db_stmt_rare_t *stmt_rare(db_stmt_t *s);
+
+/* The WHERE's conjuncts that are IN lists of a plain column, of up to 64
+ * values fixed for the execution: lists[c] the first value for column c. */
+static void index_in_lists(const db_stmt_t *s, const db_expr_t *expr, db_expr_t **lists)
+{
+    const db_expr_t *arg;
+    size_t n;
+    if (!expr) return;
+    if (expr->op == OP_AND) {
+        index_in_lists(s, expr->left, lists);
+        index_in_lists(s, expr->right, lists);
+        return;
+    }
+    if (!membership_list(expr) || !expr->left || expr->left->op != OP_COLUMN || expr->left->index >= s->left_width)
+        return;
+    for (n = 0, arg = expr->left->next; arg; arg = arg->next)
+        if (!is_bound_value(arg) || ++n > 64) return;
+    if (n && !lists[expr->left->index]) lists[expr->left->index] = expr->left->next;
+}
+
+/* A key whose columns are equal but for one with an IN list: its place
+ * (count when none). */
+static size_t covered_but_list(db_expr_t **values, db_expr_t **lists, const size_t *columns, size_t count)
+{
+    size_t j, at;
+    for (at = count, j = 0; j < count; j++) {
+        if (values[columns[j]]) continue;
+        if (at < count || !lists[columns[j]]) return count;
+        at = j;
+    }
+    return at;
+}
+
 /* Whether, by the table's statistics, reading every row costs less than
  * probing the index for the rows its equalities keep: cost_row prices a
  * row a scan reads, cost_probe and cost_index_row a probe and each row it
@@ -3786,7 +3821,7 @@ static db_status_t plan_index(db_stmt_t *s)
     db_unique_t *u;
     db_index_t *ix;
     const size_t *columns;
-    size_t i, j, count, key_count;
+    size_t i, j, count, key_count, at;
     if (!s->where || !s->table || s->table->disk || s->info || s->series || s->left_derived || s->lookup ||
         s->lookup_row_id || s->probe_list || s->probe_query || s->key_range || s->lower_id || s->upper_id ||
         s->preserves_right || s->kind == ST_INSERT || s->left_width > DB_MAX_COLUMNS ||
@@ -3809,6 +3844,47 @@ static db_status_t plan_index(db_stmt_t *s)
     }
     if (!s->unique_probe && s->index_probe && scan_cheaper(s, s->index_probe, s->index_probe->count))
         s->index_probe = NULL;
+    at = DB_NONE;
+    if (!s->unique_probe) {
+        /* An IN list on one of a UNIQUE key's columns, or of a composite
+         * index's wider than an index of equalities, the others equal: a
+         * probe for each of its values, as PostgreSQL's array scan of an
+         * index. One column's list of an index is an ordered view's
+         * IN-list range. */
+        db_expr_t *lists[DB_MAX_COLUMNS];
+        size_t wider;
+        memset(lists, 0, sizeof(lists));
+        index_in_lists(s, s->where, lists);
+        for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->uniques); i++) {
+            u = *(db_unique_t **)ds_vec_at(&s->table->uniques, i);
+            j = u->overlaps ? u->count : covered_but_list(values, lists, u->columns, u->count);
+            if (j < u->count) {
+                s->unique_probe = u;
+                s->index_probe = NULL;
+                at = j;
+            }
+        }
+        wider = s->index_probe ? s->index_probe->count : 1;
+        for (i = 0; !s->unique_probe && i < ds_vec_size(&s->table->indexes); i++) {
+            size_t k;
+            ix = *(db_index_t **)ds_vec_at(&s->table->indexes, i);
+            for (k = 0; k < ix->count; k++)
+                if (((db_column_t *)ds_vec_at(&s->table->columns, ix->columns[k]))->collation) break;
+            if (k < ix->count || ix->count <= wider) continue;
+            j = covered_but_list(values, lists, ix->columns, ix->count);
+            if (j < ix->count) {
+                s->index_probe = ix;
+                wider = ix->count;
+                at = j;
+            }
+        }
+        if (at != DB_NONE) {
+            if (!stmt_rare(s)) return db_alloc_error(s->db);
+            columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
+            s->rare->in_values = lists[columns[at]];
+            s->rare->in_key = at;
+        }
+    }
     if (!s->unique_probe && !s->index_probe) return DB_OK;
     columns = s->unique_probe ? s->unique_probe->columns : s->index_probe->columns;
     count = s->unique_probe ? s->unique_probe->count : s->index_probe->count;
