@@ -676,19 +676,26 @@ static int rd_kind_bit(int kind)
 
 /* sql with "T" put for the table "redis"."db<n><suffix>" (of kind) and
  * "M" for the keys' table, into out. */
+/* A table's quoted name: "redis"."db<n><suffix>", written without printf
+ * (a command builds several statements' texts). */
+static size_t rd_table_name(char *out, int db, const char *suffix)
+{
+    size_t n;
+    memcpy(out, "\"redis\".\"db", 11);
+    n = 11;
+    if (db >= 10) out[n++] = (char)('0' + db / 10);
+    out[n++] = (char)('0' + db % 10);
+    while (*suffix) out[n++] = *suffix++;
+    out[n++] = '"';
+    return n;
+}
+
 static void rd_sql(char *out, const char *pattern, int db, int kind)
 {
-    char table[64], keys[64];
-    sprintf(keys, "\"redis\".\"db%d\"", db);
-    sprintf(table, "\"redis\".\"db%d%s\"", db, rd_suffix(kind));
     for (; *pattern; pattern++) {
-        if (*pattern == '@') {
-            strcpy(out, table);
-            out += strlen(table);
-        } else if (*pattern == '#') {
-            strcpy(out, keys);
-            out += strlen(keys);
-        } else *out++ = *pattern;
+        if (*pattern == '@') out += rd_table_name(out, db, rd_suffix(kind));
+        else if (*pattern == '#') out += rd_table_name(out, db, "");
+        else *out++ = *pattern;
     }
     *out = '\0';
 }
@@ -1208,6 +1215,33 @@ static db_status_t rd_set(rd_ctx_t *x)
                 rd_error(x->c, "ERR syntax error");
                 return DB_OK;
             }
+        }
+    }
+    if (!nx && !xx && !get && !e.keep) {
+        /* A string or no key: one statement writes it, as an update of a
+         * string's row or a new row; a key of another kind, which the
+         * update leaves, takes the way below. */
+        char sql[320], stamp[80];
+        rd_param_t p[3];
+        size_t changed;
+        rd_param_key(&p[0], &x->argv[1]);
+        rd_param_blob(&p[1], x->argv[2].p, x->argv[2].n);
+        memset(&p[2], 0, sizeof(p[2]));
+        if (e.until >= 0) {
+            rd_stamp(e.until, stamp);
+            p[2].type = RP_STAMP;
+            p[2].p = stamp;
+        } else p[2].type = RP_NULL;
+        status = rd_ensure(x->s, x->c, x->db, RK_NONE);
+        if (status != DB_OK) return status;
+        rd_sql(sql, "INSERT INTO # (k, kind, v, until) VALUES (?, 'string', ?, ?) ON CONFLICT (k) DO UPDATE "
+               "SET v = excluded.v, until = excluded.until WHERE kind = 'string'", x->db, RK_STRING);
+        status = rd_run(x->s, x->c, sql, p, 3, NULL, NULL, &changed);
+        if (status != DB_OK) return status;
+        if (changed) {
+            rd_note(x->s, x->db, &x->argv[1]);
+            rd_ok(x->c);
+            return DB_OK;
         }
     }
     status = rd_lookup(x->s, x->c, x->db, &x->argv[1], &k);
