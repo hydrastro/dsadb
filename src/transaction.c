@@ -524,12 +524,21 @@ db_status_t db_control(db_stmt_t *stmt)
          * and engine settings (SET, RESET). */
         int i;
         if (stmt->reset_settings) {
+            db_status_t status;
             for (i = 0; i < DB_SETTING_COUNT; i++) {
-                db_status_t status;
                 status = db_setting_assign(db, i, db_setting_default(i), 0);
                 if (status != DB_OK) return status;
             }
             (void)db_set_time_zone(db, NULL, 0);
+            status = db_custom_reset_all(db);
+            if (status != DB_OK) return status;
+        }
+        if (stmt->rare && stmt->rare->custom_kind) {
+            /* A custom setting (session.c). */
+            const char *value;
+            value = stmt->rare->custom_kind == 3 ? NULL : stmt->rare->custom_value;
+            return db_custom_set(db, stmt->rare->custom_name, strlen(stmt->rare->custom_name), value,
+                                 value ? strlen(value) : 0, stmt->rare->custom_kind == 2);
         }
         for (i = 0; i < stmt->set_count; i++) {
             db_status_t status;

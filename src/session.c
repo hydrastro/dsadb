@@ -33,7 +33,18 @@ struct db_session {
     int settings_changed;
     db_temporal_t version_time;
     int version_time_set;
+    /* PostgreSQL's custom settings (app.user): db_custom_t, by name. They
+     * stay here while the session runs too (custom, below). */
+    ds_vec_t custom;
+    int custom_ready;
 };
+
+/* A custom setting: its value, and while a transaction changed it, the
+ * value before it and the one a commit keeps (SET LOCAL's is neither). */
+typedef struct db_custom {
+    char *name, *value, *before, *after;
+    int changed;
+} db_custom_t;
 
 /* A session as a new connection's: the settings' defaults, no SETs. */
 static void blank(db_t *db, db_session_t *s)
@@ -303,7 +314,167 @@ static void release(db_t *db, db_session_t *s)
     db_free(db, s->session_schema);
     db_free(db, s->login_user);
     db_free(db, s->settings_saved);
+    if (s->custom_ready) {
+        size_t i;
+        for (i = 0; i < ds_vec_size(&s->custom); i++) {
+            db_custom_t *c;
+            c = (db_custom_t *)ds_vec_at(&s->custom, i);
+            db_free(db, c->name);
+            db_free(db, c->value);
+            db_free(db, c->before);
+            db_free(db, c->after);
+        }
+        ds_vec_destroy(&s->custom);
+    }
     db_free(db, s);
+}
+
+/* ---- custom settings ------------------------------------------------------ */
+
+/* The session statements run in: the current one, or the handle's own,
+ * whose record is made when first needed; NULL when memory runs out. */
+static db_session_t *running(db_t *db)
+{
+    db_session_t *s;
+    if (!db->current_session && !db->home_session) {
+        db->home_session = (db_session_t *)db_alloc(db, sizeof(*db->home_session));
+        if (!db->home_session) return NULL;
+        blank(db, db->home_session);
+    }
+    s = db->current_session ? db->current_session : db->home_session;
+    if (!s->custom_ready) {
+        ds_vec_init(&s->custom, sizeof(db_custom_t), &db->context);
+        s->custom_ready = 1;
+    }
+    return s;
+}
+
+static db_custom_t *custom_find(db_session_t *s, const char *name, size_t n)
+{
+    size_t i, k;
+    db_custom_t *c;
+    for (i = 0; i < ds_vec_size(&s->custom); i++) {
+        c = (db_custom_t *)ds_vec_at(&s->custom, i);
+        for (k = 0; k < n && c->name[k] &&
+                    (c->name[k] == (name[k] >= 'A' && name[k] <= 'Z' ? name[k] + 'a' - 'A' : name[k])); k++) {}
+        if (k == n && !c->name[k]) return c;
+    }
+    return NULL;
+}
+
+static char *custom_copy(db_t *db, const char *text, size_t n, int lower)
+{
+    char *copy;
+    size_t i;
+    copy = (char *)db_alloc(db, n + 1);
+    if (!copy) return NULL;
+    for (i = 0; i < n; i++) copy[i] = (char)(lower && text[i] >= 'A' && text[i] <= 'Z' ? text[i] + 'a' - 'A' : text[i]);
+    copy[n] = '\0';
+    return copy;
+}
+
+/* A custom setting's value, NULL when the session has none. */
+const char *db_custom_get(db_t *db, const char *name, size_t n)
+{
+    db_session_t *s;
+    db_custom_t *c;
+    s = db->current_session ? db->current_session : db->home_session;
+    if (!s || !s->custom_ready) return NULL;
+    c = custom_find(s, name, n);
+    return c ? c->value : NULL;
+}
+
+/* SET [LOCAL] name = value, set_config and RESET (value NULL: empty, as
+ * PostgreSQL resets a custom setting). In a transaction a ROLLBACK undoes
+ * it; LOCAL lasts until the transaction ends, and does nothing outside
+ * one. */
+db_status_t db_custom_set(db_t *db, const char *name, size_t n, const char *value, size_t size, int local)
+{
+    db_session_t *s;
+    db_custom_t *c, made;
+    char *copy;
+    if (local && !db->transaction) return DB_OK;
+    s = running(db);
+    if (!s) return db_alloc_error(db);
+    c = custom_find(s, name, n);
+    if (!c) {
+        memset(&made, 0, sizeof(made));
+        made.name = custom_copy(db, name, n, 1);
+        made.value = custom_copy(db, "", 0, 0);
+        if (!made.name || !made.value || ds_vec_push(&s->custom, &made) != DS_OK) {
+            db_free(db, made.name);
+            db_free(db, made.value);
+            return db_alloc_error(db);
+        }
+        c = (db_custom_t *)ds_vec_at(&s->custom, ds_vec_size(&s->custom) - 1);
+        if (db->transaction) {
+            /* Made in the transaction: a ROLLBACK leaves it empty. */
+            c->changed = 1;
+            c->before = custom_copy(db, "", 0, 0);
+            c->after = custom_copy(db, "", 0, 0);
+            if (!c->before || !c->after) return db_alloc_error(db);
+        }
+    }
+    copy = custom_copy(db, value ? value : "", value ? size : 0, 0);
+    if (!copy) return db_alloc_error(db);
+    if (db->transaction && !c->changed) {
+        c->changed = 1;
+        c->before = custom_copy(db, c->value, strlen(c->value), 0);
+        c->after = custom_copy(db, c->value, strlen(c->value), 0);
+        if (!c->before || !c->after) {
+            db_free(db, copy);
+            return db_alloc_error(db);
+        }
+    }
+    if (db->transaction && !local) {
+        db_free(db, c->after);
+        c->after = custom_copy(db, copy, strlen(copy), 0);
+        if (!c->after) {
+            db_free(db, copy);
+            return db_alloc_error(db);
+        }
+    }
+    db_free(db, c->value);
+    c->value = copy;
+    return DB_OK;
+}
+
+/* RESET ALL: every custom setting empty. */
+db_status_t db_custom_reset_all(db_t *db)
+{
+    db_session_t *s;
+    size_t i;
+    db_status_t status;
+    s = db->current_session ? db->current_session : db->home_session;
+    if (!s || !s->custom_ready) return DB_OK;
+    for (i = 0; i < ds_vec_size(&s->custom); i++) {
+        db_custom_t *c;
+        c = (db_custom_t *)ds_vec_at(&s->custom, i);
+        status = db_custom_set(db, c->name, strlen(c->name), NULL, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* The transaction ended: a commit keeps SET's values, a rollback the
+ * ones before; SET LOCAL's are gone either way. */
+void db_custom_end(db_t *db, int committed)
+{
+    db_session_t *s;
+    size_t i;
+    s = db->current_session ? db->current_session : db->home_session;
+    if (!s || !s->custom_ready) return;
+    for (i = 0; i < ds_vec_size(&s->custom); i++) {
+        db_custom_t *c;
+        c = (db_custom_t *)ds_vec_at(&s->custom, i);
+        if (!c->changed) continue;
+        db_free(db, c->value);
+        c->value = committed ? c->after : c->before;
+        db_free(db, committed ? c->before : c->after);
+        c->before = c->after = NULL;
+        c->changed = 0;
+        if (!c->value) c->value = custom_copy(db, "", 0, 0);
+    }
 }
 
 /* A parked transaction's journal (concurrency.c), NULL when it has none. */

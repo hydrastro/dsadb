@@ -878,6 +878,49 @@ def special_datetimes(dsadb):
     db.close()
 
 
+def custom_settings(dsadb):
+    """PostgreSQL's custom settings (a name with a dot): SET, SET LOCAL,
+    RESET, SHOW, set_config and current_setting, undone by ROLLBACK, and
+    read by a row-level security policy, as multi-tenant schemas do."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("SET app.user = '5'", []),
+            ("SELECT current_setting('app.user'), current_setting('APP.USER')", [("5", "5")]),
+            ("SHOW app.user", [("5",)]), ("SET app.user TO 7", []), ("SELECT current_setting('app.user')", [("7",)]),
+            ("SELECT set_config('app.user', '9', false), current_setting('app.user')", [("9", "9")]),
+            ("BEGIN", []), ("SET LOCAL app.user = 'local'", []), ("SHOW app.user", [("local",)]), ("COMMIT", []),
+            ("SHOW app.user", [("9",)]),
+            ("BEGIN", []), ("SET app.user = 'rolled'", []), ("ROLLBACK", []), ("SHOW app.user", [("9",)]),
+            ("BEGIN", []), ("SET SESSION app.user = 'kept'", []), ("COMMIT", []), ("SHOW app.user", [("kept",)]),
+            ("BEGIN", []), ("SELECT set_config('app.user', 'mine', true)", [("mine",)]),
+            ("SHOW app.user", [("mine",)]), ("COMMIT", []), ("SHOW app.user", [("kept",)]),
+            ("BEGIN", []), ("SET app.fresh = 'x'", []), ("ROLLBACK", []), ("SHOW app.fresh", [("",)]),
+            ("SET LOCAL app.user = 'outside'", []), ("SHOW app.user", [("kept",)]),
+            ("SET my.a.b = -3", []), ("SHOW my.a.b", [("-3",)]),
+            ("SET app.user = DEFAULT", []), ("SHOW app.user", [("",)]),
+            ("SET app.z = 'q'", []), ("RESET app.z", []), ("SHOW app.z", [("",)]),
+            ("SET app.z = 'q'", []), ("RESET ALL", []), ("SHOW app.z", [("",)]),
+            ("SELECT current_setting('app.never', true)", [(None,)])):
+        case(db, sql, want)
+    case(db, "SELECT current_setting('app.never')", "unrecognized configuration parameter")
+    # A policy per tenant, as PostgREST and Supabase write them.
+    for sql in ("CREATE TABLE docs (id INTEGER PRIMARY KEY, tenant INTEGER, body TEXT)",
+                "INSERT INTO docs VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 1, 'c')",
+                "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+                "CREATE POLICY tenant_rows ON docs USING (tenant = current_setting('app.tenant')::INTEGER)",
+                "CREATE ROLE app_user", "GRANT SELECT, INSERT ON docs TO app_user", "CREATE USER web",
+                "GRANT app_user TO web", "SET SESSION AUTHORIZATION 'web'", "SET ROLE app_user",
+                "SET app.tenant = '1'"):
+        case(db, sql, [])
+    case(db, "SELECT id FROM docs ORDER BY id", [(1,), (3,)])
+    case(db, "SELECT set_config('app.tenant', '2', false)", [("2",)])
+    case(db, "SELECT id FROM docs ORDER BY id", [(2,)])
+    case(db, "INSERT INTO docs VALUES (7, 1, 'x')", "row-level security")
+    case(db, "INSERT INTO docs VALUES (8, 2, 'y')", [])
+    case(db, "SELECT id FROM docs ORDER BY id", [(2,), (8,)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -891,6 +934,7 @@ def main():
         operators(dsadb)
         json_records(dsadb)
         special_datetimes(dsadb)
+        custom_settings(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

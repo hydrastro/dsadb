@@ -2699,6 +2699,11 @@ typedef struct db_stmt_rare {
      * finds for such a list (probe_slots then). */
     unsigned char *member_arrays;
     size_t *list_slots, list_room;
+    /* SET [LOCAL] of a custom setting (a name with a dot, app.user), or
+     * RESET of one: 1 SET, 2 SET LOCAL, 3 RESET; its value NULL for
+     * DEFAULT (transaction.c). */
+    int custom_kind;
+    char *custom_name, *custom_value;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -3951,6 +3956,12 @@ db_status_t db_txn_park(db_t *db, const void *owner);
 db_status_t db_txn_unpark(db_t *db, const void *owner, int recheck);
 void db_txn_committed(db_t *db);
 ds_vec_t *db_session_journal(db_session_t *s);
+/* PostgreSQL's custom settings (session.c): a name with a dot, its value
+ * text for the session, SET LOCAL's for the transaction. */
+const char *db_custom_get(db_t *db, const char *name, size_t n);
+db_status_t db_custom_set(db_t *db, const char *name, size_t n, const char *value, size_t size, int local);
+db_status_t db_custom_reset_all(db_t *db);
+void db_custom_end(db_t *db, int committed);
 void db_session_doom(db_t *db, db_session_t *s, int reason);
 void db_txn_doom_parked(db_t *db, const void *owner, ds_vec_t *journal, ds_vec_t *savepoints);
 void db_txn_discard(db_t *db, ds_vec_t *journal);

@@ -991,6 +991,7 @@ void db_settings_end(db_t *db, int committed)
 {
     int i;
     db_stat_transaction_end(db, committed);
+    db_custom_end(db, committed);
     /* Every transaction ends here: its snapshot, if it had one, and its
      * watch as a serializable one (ssi.c), too. */
     db_snapshot_end(db);
@@ -1122,6 +1123,8 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     if (ins->op == OP_CURRENT_SETTING) {
         if (which < 0) {
             const char *report;
+            report = db_custom_get(db, args[0].u.basic.text.data, args[0].u.basic.text.size);
+            if (report) return setting_result(s, report, out);
             report = db_setting_report(db, args[0].u.basic.text.data, args[0].u.basic.text.size, text);
             if (report) return setting_result(s, report, out);
             if (ins->index == 2 && args[1].u.basic.integer) return DB_OK;
@@ -1146,6 +1149,18 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
         if (status != DB_OK) return status;
         report = db_setting_report(db, "timezone", 8, text);
         return setting_result(s, report ? report : "UTC", out);
+    }
+    if (which < 0 && memchr(args[0].u.basic.text.data, '.', args[0].u.basic.text.size)) {
+        /* set_config('app.user', value, is_local): a custom setting, as
+         * SET [LOCAL] keeps it (session.c). */
+        status = db_custom_set(db, args[0].u.basic.text.data, args[0].u.basic.text.size,
+                               args[1].type == DB_NULL ? NULL : args[1].u.basic.text.data,
+                               args[1].type == DB_NULL ? 0 : args[1].u.basic.text.size,
+                               args[2].type == DB_BOOLEAN && args[2].u.basic.integer);
+        if (status != DB_OK) return status;
+        if (args[1].type == DB_NULL) return setting_result(s, "", out);
+        *out = args[1];
+        return DB_OK;
     }
     if (which < 0) {
         *out = args[1];

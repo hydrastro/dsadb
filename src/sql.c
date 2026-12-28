@@ -6441,6 +6441,8 @@ static void column_default(parser_t *p, db_column_t *column)
 }
 
 static void session_assignments(parser_t *p);
+static db_stmt_rare_t *parse_rare(parser_t *p);
+static char *custom_name(parser_t *p, const char *first);
 
 /* MySQL's ON UPDATE CURRENT_TIMESTAMP [(n)] (or NOW(), LOCALTIMESTAMP)
  * of a datetime column: noted for the trigger that keeps it. */
@@ -20924,7 +20926,8 @@ static void transaction_statement(parser_t *p)
             s->cursor_flags = 3;
             return;
         }
-        if ((p->token == TK_NAME && !p->quoted && (followed_by(p, TK_EQ, NULL) || followed_by(p, TK_END, "to"))) ||
+        if ((p->token == TK_NAME && !p->quoted && (followed_by(p, TK_EQ, NULL) || followed_by(p, TK_END, "to") ||
+                                                   followed_by(p, TK_DOT, NULL))) ||
             p->token == TK_AT || p->token == TK_ATAT ||
             ((keyword(p, "global") || keyword(p, "persist")) && followed_by(p, TK_NAME, NULL))) {
             session_assignments(p);
@@ -21027,6 +21030,17 @@ static void transaction_statement(parser_t *p)
             if (!name) return;
             which = db_setting_find(name, size);
             advance(p);
+            if (p->token == TK_DOT) {
+                /* RESET app.name: the custom setting empty. */
+                db_stmt_rare_t *rare;
+                char *full;
+                full = custom_name(p, name);
+                rare = full ? parse_rare(p) : NULL;
+                if (!rare) return;
+                rare->custom_kind = 3;
+                rare->custom_name = full;
+                return;
+            }
             if (!strcmp(name, "timezone") || !strcmp(name, "time_zone")) {
                 /* RESET timezone: UTC, the server's own. */
                 s->kind = ST_SET_ZONE;
@@ -24979,6 +24993,75 @@ static int has_word(const char *text, size_t size, const char *word)
  * and ANSI_QUOTES), standard_conforming_strings (PostgreSQL's backslash
  * escapes when off) and foreign_key_checks. A saved @value, or DEFAULT,
  * restores the standard. */
+static db_stmt_rare_t *parse_rare(parser_t *p)
+{
+    if (!p->stmt->rare) p->stmt->rare = (db_stmt_rare_t *)db_arena_alloc(p->stmt, sizeof(db_stmt_rare_t));
+    if (!p->stmt->rare) p->status = db_alloc_error(p->stmt->db);
+    return p->stmt->rare;
+}
+
+/* The rest of a custom setting's name, after its first part: .part ... */
+static char *custom_name(parser_t *p, const char *first)
+{
+    char *name, *part, *grown;
+    name = db_arena_copy(p->stmt, first, strlen(first));
+    while (name && p->status == DB_OK && p->token == TK_DOT) {
+        advance(p);
+        part = identifier(p);
+        if (!part) return NULL;
+        grown = (char *)db_arena_alloc(p->stmt, strlen(name) + strlen(part) + 2);
+        if (!grown) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+        strcpy(grown, name);
+        strcat(grown, ".");
+        strcat(grown, part);
+        name = grown;
+    }
+    if (!name && p->status == DB_OK) p->status = db_alloc_error(p->stmt->db);
+    return name;
+}
+
+/* SET [SESSION | LOCAL] app.name {= | TO} {value | DEFAULT}: the value a
+ * string, a number or a name, as text. */
+static void custom_assignment(parser_t *p, const char *first, int local)
+{
+    db_stmt_rare_t *rare;
+    char *name, *value;
+    size_t size;
+    name = custom_name(p, first);
+    if (p->status != DB_OK) return;
+    if (!take_keyword(p, "to")) expect(p, TK_EQ);
+    if (p->status != DB_OK) return;
+    value = NULL;
+    if (!take_keyword(p, "default")) {
+        int negative;
+        negative = p->token == TK_MINUS;
+        if (negative) advance(p);
+        if (p->token == TK_STRING && !p->binary && !negative) value = string_literal(p, &size);
+        else if ((p->token == TK_NAME && !negative) || p->token == TK_NUMBER || p->token == TK_WIDE ||
+                 p->token == TK_DECIMAL || p->token == TK_FLOAT) {
+            value = token_text(p, &size);
+            advance(p);
+        } else {
+            parse_fail(p, DB_SYNTAX, "expected a value for the parameter");
+            return;
+        }
+        if (!value) return;
+        if (negative) {
+            char *signed_value;
+            signed_value = (char *)db_arena_alloc(p->stmt, size + 2);
+            if (!signed_value) { p->status = db_alloc_error(p->stmt->db); return; }
+            signed_value[0] = '-';
+            memcpy(signed_value + 1, value, size + 1);
+            value = signed_value;
+        }
+    }
+    rare = parse_rare(p);
+    if (!rare) return;
+    rare->custom_kind = local ? 2 : 1;
+    rare->custom_name = name;
+    rare->custom_value = value;
+}
+
 static void session_assignments(parser_t *p)
 {
     db_stmt_t *s;
@@ -25009,6 +25092,12 @@ static void session_assignments(parser_t *p)
         }
         name = identifier(p);
         if (p->status != DB_OK) return;
+        if (setting && p->token == TK_DOT) {
+            /* A custom setting, PostgreSQL's app.user: its text kept for
+             * the session (session.c). */
+            custom_assignment(p, name, local || s->set_local);
+            return;
+        }
         if (p->token == TK_COLON) advance(p);   /* := */
         if (!take_keyword(p, "to")) expect(p, TK_EQ);
         if (p->status != DB_OK) return;
@@ -25664,6 +25753,16 @@ static void show_statement(parser_t *p)
         text_put(&b, name);
         text_put(&b, "') AS ");
         text_put(&b, name);
+    } else if (p->token == TK_NAME && !p->quoted && followed_by(p, TK_DOT, NULL)) {
+        /* SHOW app.name: a custom setting. */
+        char *first, *name;
+        first = identifier(p);
+        name = first ? custom_name(p, first) : NULL;
+        if (!name) return;
+        text_put(&b, "SELECT current_setting(");
+        text_quoted(&b, name, '\'');
+        text_put(&b, ") AS ");
+        text_quoted(&b, name, '"');
     } else if (take_keyword(p, "transaction")) {
         expect_keyword(p, "isolation");
         expect_keyword(p, "level");

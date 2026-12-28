@@ -2682,6 +2682,25 @@ statement has (see Roles and privileges). `DECLARE c CURSOR FOR stmt` declares a
 statement named by `PREPARE`. A `READ ONLY` transaction may still change
 temporary tables, as the standard allows, so cursors open in one.
 
+```sql
+SET app.tenant = '42';                       -- or set_config('app.tenant', '42', false)
+CREATE POLICY mine ON docs USING (tenant = current_setting('app.tenant')::INTEGER);
+BEGIN; SET LOCAL app.user = 'ann'; ... COMMIT; -- back to what it was
+SHOW app.tenant;  RESET app.tenant;
+```
+
+A setting whose name has a dot (`app.tenant`, `request.jwt.claims`) is
+PostgreSQL's custom setting: `SET [SESSION | LOCAL] name {= | TO} value
+| DEFAULT`, `set_config(name, value, is_local)`, `RESET name`, `RESET
+ALL`, `SHOW name` and `current_setting(name [, missing_ok])` keep and
+read its text for the session, as row-level security policies of
+multi-tenant schemas read it. Names are case-insensitive. Inside a
+transaction a ROLLBACK undoes a SET, and `SET LOCAL` (or `is_local`)
+lasts until the transaction ends; outside one, `SET LOCAL` does nothing.
+A setting once made stays, empty after RESET or a ROLLBACK; one never
+made is an error for `current_setting` unless `missing_ok`. Each session
+of a server keeps its own.
+
 ## Schemas
 
 ```sql
