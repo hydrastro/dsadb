@@ -173,7 +173,6 @@ static void rd_set_of(client_t *c, size_t n)
     rd_count(c, c->redis_proto == 3 ? '~' : '*', (long)n);
 }
 
-/* A double as Redis writes it: an integral one as an integer, else %.17g. */
 /* A double as Redis writes one: an integer's digits, inf, -inf, or the
  * fewest of 15, 16 or 17 significant digits that read back the same. */
 static size_t rd_double_text(double d, char *out)
@@ -555,31 +554,37 @@ typedef struct rd_list {
     int scored, indexed, failed;
 } rd_list_t;
 
+/* Room for more rows (two byte columns, a score and an index each): 0
+ * out of memory, the list marked failed. */
+static int rd_list_grow(rd_list_t *l)
+{
+    size_t cap;
+    size_t *at, *len;
+    double *score;
+    long *index;
+    cap = l->cap ? l->cap * 2 : 16;
+    at = (size_t *)realloc(l->at, cap * 2 * sizeof(size_t));
+    if (at) l->at = at;
+    len = (size_t *)realloc(l->len, cap * 2 * sizeof(size_t));
+    if (len) l->len = len;
+    score = (double *)realloc(l->score, cap * sizeof(double));
+    if (score) l->score = score;
+    index = (long *)realloc(l->index, cap * sizeof(long));
+    if (index) l->index = index;
+    if (!at || !len || !score || !index) {
+        l->failed = 1;
+        return 0;
+    }
+    l->cap = cap;
+    return 1;
+}
+
 static db_status_t rd_list_row(void *user, const db_batch_t *b, size_t row)
 {
     rd_list_t *l;
     size_t k, col;
     l = (rd_list_t *)user;
-    if (l->count + 2 > l->cap) {
-        size_t cap;
-        size_t *at, *len;
-        double *score;
-        long *index;
-        cap = l->cap ? l->cap * 2 : 16;
-        at = (size_t *)realloc(l->at, cap * 2 * sizeof(size_t));
-        if (at) l->at = at;
-        len = (size_t *)realloc(l->len, cap * 2 * sizeof(size_t));
-        if (len) l->len = len;
-        score = (double *)realloc(l->score, cap * sizeof(double));
-        if (score) l->score = score;
-        index = (long *)realloc(l->index, cap * sizeof(long));
-        if (index) l->index = index;
-        if (!at || !len || !score || !index) {
-            l->failed = 1;
-            return DB_OK;
-        }
-        l->cap = cap;
-    }
+    if (l->count + 2 > l->cap && !rd_list_grow(l)) return DB_OK;
     col = 0;
     for (k = 0; k < l->columns; k++) {
         const char *p;
@@ -625,6 +630,17 @@ static void rd_list_row_bytes(rd_list_t *l, const char *p, size_t n)
     l->at[l->count * 2] = l->data.n;
     l->len[l->count * 2] = n;
     rd_bytes_add(&l->data, p, n);
+    l->count++;
+}
+
+/* One more row of one byte column and a score (a scored list's). */
+static void rd_list_row_scored(rd_list_t *l, const char *p, size_t n, double score)
+{
+    if (l->count + 2 > l->cap && !rd_list_grow(l)) return;
+    l->at[l->count * 2] = l->data.n;
+    l->len[l->count * 2] = n;
+    rd_bytes_add(&l->data, p, n);
+    l->score[l->count] = score;
     l->count++;
 }
 
@@ -4227,13 +4243,32 @@ static db_status_t rd_zrank(rd_ctx_t *x)
     return status;
 }
 
+/* Up to count members off a sorted set's low (or high) end, removed,
+ * into out (scored). */
+static db_status_t rd_zpop_some(rd_ctx_t *x, const rd_arg_t *key, long count, int max, rd_list_t *out)
+{
+    char sql[256];
+    rd_param_t p[2];
+    db_status_t status;
+    size_t i, n;
+    status = rd_zselect(x, key, "", NULL, 0, max, 0, count, out);
+    rd_sql(sql, "DELETE FROM @ WHERE k = ? AND m = ?", x->db, RK_ZSET);
+    for (i = 0; status == DB_OK && i < out->count; i++) {
+        const char *m;
+        m = rd_item(out, i, 0, &n);
+        rd_param_key(&p[0], key);
+        rd_param_blob(&p[1], m, n);
+        status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, NULL);
+    }
+    if (status == DB_OK && out->count) status = rd_counted(x->s, x->c, x->db, key, -(long)out->count);
+    return status;
+}
+
 static db_status_t rd_zpop(rd_ctx_t *x)
 {
     rd_key_t k;
     rd_list_t l;
     db_status_t status;
-    char sql[256];
-    rd_param_t p[2];
     long count;
     size_t i, n;
     int found, max, counted;
@@ -4248,28 +4283,256 @@ static db_status_t rd_zpop(rd_ctx_t *x)
     rd_key_free(&k);
     if (found < 0) return status;
     rd_list_init(&l, 1, 1, 0);
-    if (found && count) status = rd_zselect(x, &x->argv[1], "", NULL, 0, max, 0, count, &l);
-    if (status != DB_OK) {
-        rd_list_free(&l);
-        return status;
+    if (found && count) status = rd_zpop_some(x, &x->argv[1], count, max, &l);
+    if (status == DB_OK) {
+        if (counted && x->c->redis_proto == 3) rd_array(x->c, l.count);
+        else rd_array(x->c, l.count * 2);
+        for (i = 0; i < l.count; i++) {
+            const char *m;
+            m = rd_item(&l, i, 0, &n);
+            if (counted && x->c->redis_proto == 3) rd_array(x->c, 2);
+            rd_bulk(x->c, m, n);
+            rd_double(x->c, l.score[i]);
+        }
     }
-    if (counted && x->c->redis_proto == 3) rd_array(x->c, l.count);
-    else rd_array(x->c, l.count * 2);
-    rd_sql(sql, "DELETE FROM @ WHERE k = ? AND m = ?", x->db, RK_ZSET);
-    for (i = 0; status == DB_OK && i < l.count; i++) {
-        const char *m;
-        m = rd_item(&l, i, 0, &n);
-        if (counted && x->c->redis_proto == 3) rd_array(x->c, 2);
-        rd_bulk(x->c, m, n);
-        rd_double(x->c, l.score[i]);
-        rd_param_key(&p[0], &x->argv[1]);
-        rd_param_blob(&p[1], m, n);
-        status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, NULL);
-    }
-    if (status == DB_OK && l.count) status = rd_counted(x->s, x->c, x->db, &x->argv[1], -(long)l.count);
     rd_list_free(&l);
     return status;
 }
+
+/* ---- sorted-set algebra ------------------------------------------------------------------------- */
+
+/* A sorted set's members with their scores, in member order. */
+static db_status_t rd_zby_member(rd_ctx_t *x, const rd_arg_t *key, rd_list_t *out)
+{
+    char sql[256];
+    rd_param_t p;
+    db_status_t status;
+    rd_param_key(&p, key);
+    rd_sql(sql, "SELECT m, s, inf FROM @ WHERE k = ? ORDER BY m", x->db, RK_ZSET);
+    rd_list_init(out, 1, 1, 0);
+    status = rd_run(x->s, x->c, sql, &p, 1, rd_list_row, out, NULL);
+    if (status == DB_OK && (out->failed || out->data.failed)) status = DB_NOMEM;
+    return status;
+}
+
+/* The indexes 0..count-1 ordered by key, stably (a merge sort): NULL out
+ * of memory. */
+static size_t *rd_order_by(const double *key, size_t count)
+{
+    size_t *at, *tmp, *swap, width, lo, mid, hi, a, b, k;
+    at = (size_t *)malloc((count + 1) * sizeof(size_t));
+    tmp = (size_t *)malloc((count + 1) * sizeof(size_t));
+    if (!at || !tmp) {
+        free(at);
+        free(tmp);
+        return NULL;
+    }
+    for (k = 0; k < count; k++) at[k] = k;
+    for (width = 1; width < count; width *= 2) {
+        for (lo = 0; lo < count; lo += 2 * width) {
+            mid = count - lo > width ? lo + width : count;
+            hi = count - mid > width ? mid + width : count;
+            a = lo;
+            b = mid;
+            k = lo;
+            while (a < mid && b < hi) tmp[k++] = key[at[b]] < key[at[a]] ? at[b++] : at[a++];
+            while (a < mid) tmp[k++] = at[a++];
+            while (b < hi) tmp[k++] = at[b++];
+        }
+        swap = at;
+        at = tmp;
+        tmp = swap;
+    }
+    free(tmp);
+    return at;
+}
+
+/* Two scores combined as ZUNION and ZINTER's AGGREGATE does: 's' summed
+ * (inf and -inf give 0), 'n' the smaller, 'x' the larger; b a NaN leaves
+ * a as it is for the last two. */
+static double rd_zcombine(double a, double b, int how)
+{
+    double r;
+    if (how == 'n') return b < a ? b : a;
+    if (how == 'x') return b > a ? b : a;
+    r = a + b;
+    return r != r ? 0.0 : r;
+}
+
+/* acc (scored, in member order) merged with in (in member order too):
+ * 'u' keeps the members of either, 'i' those of both, 'd' acc's that in
+ * lacks. A member of in counts weight times its score (1 in a set), a
+ * NaN made 0 when nan0; a member of both gets the two combined. 0 out of
+ * memory. */
+static int rd_zmerge(rd_list_t *acc, const rd_list_t *in, double weight, int op, int how, int nan0)
+{
+    rd_list_t out;
+    size_t a, b, n, m;
+    rd_list_init(&out, 1, 1, 0);
+    a = b = n = m = 0;
+    while (a < acc->count || b < in->count) {
+        const char *pa, *pb;
+        double v;
+        int r;
+        pa = a < acc->count ? rd_item(acc, a, 0, &n) : NULL;
+        pb = b < in->count ? rd_item(in, b, 0, &m) : NULL;
+        r = !pa ? 1 : !pb ? -1 : rd_compare(pa, n, pb, m);
+        v = 0;
+        if (r >= 0) {
+            v = weight * (in->scored ? in->score[b] : 1.0);
+            if (v != v && nan0) v = 0;
+        }
+        if (r < 0) {
+            if (op != 'i') rd_list_row_scored(&out, pa, n, acc->score[a]);
+            a++;
+        } else if (r > 0) {
+            if (op == 'u') rd_list_row_scored(&out, pb, m, v);
+            b++;
+        } else {
+            if (op != 'd') rd_list_row_scored(&out, pa, n, rd_zcombine(acc->score[a], v, how));
+            a++;
+            b++;
+        }
+    }
+    rd_list_free(acc);
+    *acc = out;
+    return !out.failed && !out.data.failed;
+}
+
+/* ZUNION, ZINTER and ZDIFF numkeys key [key ...] (ZUNION's and ZINTER's
+ * WEIGHTS and AGGREGATE, WITHSCORES), their STOREs (the destination
+ * first), and ZINTERCARD numkeys key [key ...] [LIMIT limit], as Redis
+ * runs them: the key types checked before the options; a set's members
+ * scored 1; a union or an intersection reads its inputs smallest first
+ * (which decides what inf and -inf give), a weighted NaN 0 where Redis
+ * makes it so; an intersection stops at its first empty input. */
+static db_status_t rd_zalgebra(rd_ctx_t *x)
+{
+    rd_list_t *in, acc;
+    double *weight, *size;
+    size_t from, keys, i, j, *order, *pick;
+    db_status_t status;
+    long numkeys, limit;
+    int op, how, store, card, scores, *kind, missing;
+    char name[24], text[96];
+    for (i = 0; i < x->argv[0].n && i + 1 < sizeof(name); i++) name[i] = (char)tolower((unsigned char)x->argv[0].p[i]);
+    name[i] = '\0';
+    store = name[i - 1] == 'e';
+    card = !strcmp(name, "zintercard");
+    op = name[1];
+    from = store ? 2 : 1;
+    if (!rd_long(x->argv[from].p, x->argv[from].n, &numkeys)) {
+        rd_error(x->c, "ERR value is not an integer or out of range");
+        return DB_OK;
+    }
+    if (numkeys < 1) {
+        sprintf(text, "ERR at least 1 input key is needed for '%s' command", name);
+        rd_error(x->c, text);
+        return DB_OK;
+    }
+    if ((unsigned long)numkeys > x->argc - from - 1) {
+        rd_error(x->c, "ERR syntax error");
+        return DB_OK;
+    }
+    keys = (size_t)numkeys;
+    in = (rd_list_t *)calloc(keys, sizeof(rd_list_t));
+    weight = (double *)malloc(keys * sizeof(double));
+    size = (double *)malloc(keys * sizeof(double));
+    kind = (int *)malloc(keys * sizeof(int));
+    order = pick = NULL;
+    rd_list_init(&acc, 1, 1, 0);
+    status = in && weight && size && kind ? DB_OK : DB_NOMEM;
+    for (missing = 0, i = 0; status == DB_OK && i < keys; i++) {
+        rd_key_t k;
+        rd_list_init(&in[i], 1, 1, 0);
+        weight[i] = 1;
+        status = rd_lookup(x->s, x->c, x->db, &x->argv[from + 1 + i], &k);
+        rd_key_free(&k);
+        kind[i] = k.kind;
+        if (!k.kind) missing = 1;
+        if (status == DB_OK && k.kind && k.kind != RK_SET && k.kind != RK_ZSET) {
+            rd_error(x->c, rd_wrongtype);
+            goto done;
+        }
+    }
+    how = 's';
+    limit = 0;
+    scores = 0;
+    for (j = from + 1 + keys; status == DB_OK && j < x->argc;) {
+        size_t left;
+        left = x->argc - j;
+        if (op != 'd' && !card && left > keys && rd_is(&x->argv[j], "WEIGHTS")) {
+            for (i = 0; i < keys; i++)
+                if (!rd_parse_double(x->argv[j + 1 + i].p, x->argv[j + 1 + i].n, &weight[i], 1)) {
+                    rd_error(x->c, "ERR weight value is not a float");
+                    goto done;
+                }
+            j += keys + 1;
+        } else if (op != 'd' && !card && left >= 2 && rd_is(&x->argv[j], "AGGREGATE")) {
+            how = rd_is(&x->argv[j + 1], "SUM") ? 's' : rd_is(&x->argv[j + 1], "MIN") ? 'n' :
+                  rd_is(&x->argv[j + 1], "MAX") ? 'x' : 0;
+            if (!how) {
+                rd_error(x->c, "ERR syntax error");
+                goto done;
+            }
+            j += 2;
+        } else if (!store && !card && rd_is(&x->argv[j], "WITHSCORES")) {
+            scores = 1;
+            j++;
+        } else if (card && left >= 2 && rd_is(&x->argv[j], "LIMIT")) {
+            if (!rd_long(x->argv[j + 1].p, x->argv[j + 1].n, &limit) || limit < 0) {
+                rd_error(x->c, "ERR LIMIT can't be negative");
+                goto done;
+            }
+            j += 2;
+        } else {
+            rd_error(x->c, "ERR syntax error");
+            goto done;
+        }
+    }
+    /* An intersection with a key missing is empty, as a difference from a
+     * missing key is: nothing read for them. */
+    if (status == DB_OK && !((op == 'i' && missing) || (op == 'd' && !kind[0])))
+        for (i = 0; status == DB_OK && i < keys; i++) {
+            if (kind[i] == RK_SET) status = rd_members(x, &x->argv[from + 1 + i], &in[i]);
+            else if (kind[i] == RK_ZSET) status = rd_zby_member(x, &x->argv[from + 1 + i], &in[i]);
+            size[i] = op == 'd' ? 0 : (double)in[i].count;
+        }
+    if (status == DB_OK && !((op == 'i' && missing) || (op == 'd' && !kind[0]))) {
+        order = rd_order_by(size, keys);
+        if (!order) status = DB_NOMEM;
+        for (i = 0; status == DB_OK && i < keys; i++) {
+            size_t at;
+            at = order[i];
+            if (!rd_zmerge(&acc, &in[at], weight[at], i ? op : 'u', how, op == 'u' || !i)) status = DB_NOMEM;
+            if (op != 'u' && !acc.count) break;
+        }
+    }
+    if (status != DB_OK) goto done;
+    if (card) rd_int(x->c, limit && (long)acc.count > limit ? limit : (long)acc.count);
+    else if (store) {
+        /* A score of -0 kept as 0, as Redis's small sorted sets keep it. */
+        for (i = 0; i < acc.count; i++)
+            if (acc.score[i] == 0) acc.score[i] = 0;
+        status = rd_zstore(x, &x->argv[1], &acc, NULL, acc.count);
+    } else {
+        pick = rd_order_by(acc.score, acc.count);
+        if (!pick) status = DB_NOMEM;
+        else rd_zreply(x->c, &acc, pick, acc.count, scores);
+    }
+done:
+    for (i = 0; in && i < keys; i++) rd_list_free(&in[i]);
+    rd_list_free(&acc);
+    free(in);
+    free(weight);
+    free(size);
+    free(kind);
+    free(order);
+    free(pick);
+    return status;
+}
+
+#include "redisbits.inc"
 
 /* ---- the connection and the server ------------------------------------------------------------- */
 
@@ -4859,23 +5122,14 @@ static db_status_t rd_bzpop(rd_ctx_t *x)
             return status;
         }
         if (!found) continue;
-        status = rd_zselect(x, &x->argv[i], "", NULL, 0, max, 0, 1, &l);
+        status = rd_zpop_some(x, &x->argv[i], 1, max, &l);
         if (status == DB_OK && l.count) {
-            char sql[256];
-            rd_param_t p[2];
             const char *m;
             m = rd_item(&l, 0, 0, &n);
-            rd_param_key(&p[0], &x->argv[i]);
-            rd_param_blob(&p[1], m, n);
-            rd_sql(sql, "DELETE FROM @ WHERE k = ? AND m = ?", x->db, RK_ZSET);
-            status = rd_run(x->s, x->c, sql, p, 2, NULL, NULL, NULL);
-            if (status == DB_OK) status = rd_counted(x->s, x->c, x->db, &x->argv[i], -1);
-            if (status == DB_OK) {
-                rd_array(x->c, 3);
-                rd_bulk(x->c, x->argv[i].p, x->argv[i].n);
-                rd_bulk(x->c, m, n);
-                rd_double(x->c, l.score[0]);
-            }
+            rd_array(x->c, 3);
+            rd_bulk(x->c, x->argv[i].p, x->argv[i].n);
+            rd_bulk(x->c, m, n);
+            rd_double(x->c, l.score[0]);
         }
         rd_list_free(&l);
         if (status != DB_OK) return status;
@@ -4883,6 +5137,91 @@ static db_status_t rd_bzpop(rd_ctx_t *x)
         return DB_OK;
     }
     return rd_block_on(x, &x->argv[1], x->argc - 2, seconds, 1);
+}
+
+/* LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count], ZMPOP numkeys
+ * key [key ...] MIN|MAX [COUNT count], and BLMPOP and BZMPOP (a timeout
+ * before numkeys): the first of the keys that exists gives up to count
+ * elements from that end, answered with its name; nothing there, a null
+ * array (or a wait, for BLMPOP and BZMPOP). Redis's order of checks:
+ * numkeys, the end, COUNT, the timeout. */
+static db_status_t rd_mpop(rd_ctx_t *x)
+{
+    double seconds;
+    size_t from, keys, i, j, n;
+    long numkeys, count;
+    int blocking, zset, end;
+    db_status_t status;
+    blocking = (x->argv[0].p[0] | 0x20) == 'b';
+    zset = (x->argv[0].p[blocking] | 0x20) == 'z';
+    from = blocking ? 2 : 1;
+    if (!rd_long(x->argv[from].p, x->argv[from].n, &numkeys) || numkeys < 1) {
+        rd_error(x->c, "ERR numkeys should be greater than 0");
+        return DB_OK;
+    }
+    if ((unsigned long)numkeys >= x->argc - from - 1) {
+        rd_error(x->c, "ERR syntax error");
+        return DB_OK;
+    }
+    keys = (size_t)numkeys;
+    j = from + 1 + keys;
+    end = rd_is(&x->argv[j], zset ? "MIN" : "LEFT") ? 0 : rd_is(&x->argv[j], zset ? "MAX" : "RIGHT") ? 1 : -1;
+    if (end < 0) {
+        rd_error(x->c, "ERR syntax error");
+        return DB_OK;
+    }
+    count = -1;
+    for (j++; j < x->argc; j++) {
+        if (count == -1 && j + 1 < x->argc && rd_is(&x->argv[j], "COUNT")) {
+            j++;
+            if (!rd_long(x->argv[j].p, x->argv[j].n, &count) || count < 1) {
+                rd_error(x->c, "ERR count should be greater than 0");
+                return DB_OK;
+            }
+        } else {
+            rd_error(x->c, "ERR syntax error");
+            return DB_OK;
+        }
+    }
+    if (count == -1) count = 1;
+    if (blocking && !rd_timeout(x->c, &x->argv[1], &seconds)) return DB_OK;
+    for (i = 0; i < keys; i++) {
+        const rd_arg_t *key;
+        rd_key_t k;
+        rd_list_t l;
+        int found;
+        key = &x->argv[from + 1 + i];
+        found = rd_want(x, key, zset ? RK_ZSET : RK_LIST, &k, &status);
+        rd_key_free(&k);
+        if (found < 0) {
+            rd_unblock(x->s, x->c);
+            return status;
+        }
+        if (!found) continue;
+        if (zset) status = rd_zpop_some(x, key, count, end, &l);
+        else status = rd_pop_some(x, key, count, end, &l);
+        if (status == DB_OK) {
+            rd_array(x->c, 2);
+            rd_bulk(x->c, key->p, key->n);
+            rd_array(x->c, l.count);
+            for (j = 0; j < l.count; j++) {
+                const char *v;
+                v = rd_item(&l, j, 0, &n);
+                if (zset) rd_array(x->c, 2);
+                rd_bulk(x->c, v, n);
+                if (zset) rd_double(x->c, l.score[j]);
+            }
+        }
+        rd_list_free(&l);
+        if (status != DB_OK) return status;
+        rd_unblock(x->s, x->c);
+        return DB_OK;
+    }
+    if (!blocking) {
+        rd_null_array(x->c);
+        return DB_OK;
+    }
+    return rd_block_on(x, &x->argv[from + 1], keys, seconds, 1);
 }
 
 /* BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout, and
@@ -5142,13 +5481,15 @@ static db_status_t rd_config(rd_ctx_t *x)
         {"maxclients", "10000"}, {"notify-keyspace-events", ""}, {"cluster-enabled", "no"}
     };
     static const char *const fsyncs[] = {"always", "everysec", "no"};
+    const size_t fixed = sizeof(params) / sizeof(params[0]);
     size_t i, j, count;
-    char port[16];
+    char port[16], sparse[24];
     if (rd_is(&x->argv[1], "GET") && x->argc >= 3) {
         sprintf(port, "%d", x->s->options.redis_port);
-        for (count = 0, i = 0; i < sizeof(params) / sizeof(params[0]) + 1; i++) {
+        sprintf(sparse, "%lu", (unsigned long)x->s->redis_hll_sparse);
+        for (count = 0, i = 0; i < fixed + 2; i++) {
             const char *name;
-            name = i < sizeof(params) / sizeof(params[0]) ? params[i][0] : "port";
+            name = i < fixed ? params[i][0] : i == fixed ? "port" : "hll-sparse-max-bytes";
             for (j = 2; j < x->argc; j++)
                 if (rd_match(x->argv[j].p, x->argv[j].n, name, strlen(name), 0)) {
                     count++;
@@ -5156,10 +5497,10 @@ static db_status_t rd_config(rd_ctx_t *x)
                 }
         }
         rd_map(x->c, count);
-        for (i = 0; i < sizeof(params) / sizeof(params[0]) + 1; i++) {
+        for (i = 0; i < fixed + 2; i++) {
             const char *name, *value;
-            name = i < sizeof(params) / sizeof(params[0]) ? params[i][0] : "port";
-            value = i < sizeof(params) / sizeof(params[0]) ? params[i][1] : port;
+            name = i < fixed ? params[i][0] : i == fixed ? "port" : "hll-sparse-max-bytes";
+            value = i < fixed ? params[i][1] : i == fixed ? port : sparse;
             if (!strcmp(name, "appendfsync")) value = fsyncs[x->s->redis_fsync];
             for (j = 2; j < x->argc; j++)
                 if (rd_match(x->argv[j].p, x->argv[j].n, name, strlen(name), 0)) {
@@ -5188,8 +5529,41 @@ static db_status_t rd_config(rd_ctx_t *x)
         rd_ok(x->c);
         return DB_OK;
     }
+    if (rd_is(&x->argv[1], "SET") && x->argc == 4 && rd_is(&x->argv[2], "HLL-SPARSE-MAX-BYTES")) {
+        /* The server's: how long a sparse HyperLogLog grows before it
+         * turns dense. A memory value as Redis reads one: digits, then
+         * b, k (1000), kb (1024), m, mb, g or gb. */
+        unsigned long v, unit;
+        const char *p;
+        size_t n, digits;
+        p = x->argv[3].p;
+        n = x->argv[3].n;
+        for (digits = 0; digits < n && isdigit((unsigned char)p[digits]); digits++) {}
+        unit = 0;
+        if (digits == n || (n - digits == 1 && (p[digits] | 0x20) == 'b')) unit = 1;
+        else if (n - digits <= 2 && (n - digits == 1 || (p[digits + 1] | 0x20) == 'b')) {
+            int c, binary;
+            c = p[digits] | 0x20;
+            binary = n - digits == 2;
+            unit = c == 'k' ? (binary ? 1024UL : 1000UL) : c == 'm' ? (binary ? 1048576UL : 1000000UL) :
+                   c == 'g' ? (binary ? 1073741824UL : 1000000000UL) : 0;
+        }
+        for (v = 0, i = 0; unit && i < digits; i++) {
+            if (v > (ULONG_MAX - (unsigned long)(p[i] - '0')) / 10) unit = 0;
+            else v = v * 10 + (unsigned long)(p[i] - '0');
+        }
+        if (!unit || !digits || v > (unsigned long)LONG_MAX / unit) {
+            rd_error(x->c, "ERR CONFIG SET failed (possibly related to argument 'hll-sparse-max-bytes') - "
+                     "argument must be a memory value");
+            return DB_OK;
+        }
+        x->s->redis_hll_sparse = (size_t)(v * unit);
+        rd_ok(x->c);
+        return DB_OK;
+    }
     if (rd_is(&x->argv[1], "SET")) {
-        rd_error(x->c, "ERR CONFIG SET takes appendfsync here: dsadb's other settings are SQL's SET");
+        rd_error(x->c, "ERR CONFIG SET takes appendfsync and hll-sparse-max-bytes here: dsadb's other settings "
+                 "are SQL's SET");
         return DB_OK;
     }
     rd_error(x->c, "ERR unknown subcommand or wrong number of arguments for 'config' command");
@@ -5216,55 +5590,63 @@ static db_status_t rd_reset(rd_ctx_t *x);
 
 static const rd_command_t rd_commands[] = {
     {"append", rd_append, 3, RF_WRITE}, {"auth", rd_auth, -2, 0}, {"bgsave", rd_save, -1, 0},
-    {"blmove", rd_blmove, 6, RF_WRITE}, {"blpop", rd_blpop, -3, RF_WRITE}, {"brpop", rd_blpop, -3, RF_WRITE},
-    {"brpoplpush", rd_blmove, 4, RF_WRITE}, {"bzpopmax", rd_bzpop, -3, RF_WRITE}, {"bzpopmin", rd_bzpop, -3, RF_WRITE},
-    {"client", rd_client, -2, 0}, {"command", rd_command_cmd, -1, 0}, {"config", rd_config, -2, 0},
-    {"copy", rd_copy, -3, RF_WRITE}, {"dbsize", rd_dbsize, 1, 0}, {"decr", rd_incr, 2, RF_WRITE},
-    {"decrby", rd_incr, 3, RF_WRITE}, {"del", rd_del, -2, RF_WRITE}, {"discard", rd_discard, 1, RF_NOQUEUE},
-    {"echo", rd_echo, 2, 0}, {"exec", rd_exec, 1, RF_NOQUEUE}, {"exists", rd_exists, -2, 0},
-    {"expire", rd_expire, -3, RF_WRITE}, {"expireat", rd_expire, -3, RF_WRITE}, {"expiretime", rd_ttl, 2, 0},
-    {"flushall", rd_flushdb, -1, RF_WRITE}, {"flushdb", rd_flushdb, -1, RF_WRITE}, {"get", rd_get, 2, 0},
-    {"getdel", rd_getdel, 2, RF_WRITE}, {"getex", rd_getex, -2, RF_WRITE}, {"getrange", rd_getrange, 4, 0},
-    {"getset", rd_getset, 3, RF_WRITE}, {"hdel", rd_hdel, -3, RF_WRITE}, {"hello", rd_hello, -1, RF_NOQUEUE},
-    {"hexists", rd_hexists, 3, 0}, {"hget", rd_hget, 3, 0}, {"hgetall", rd_hgetall, 2, 0},
-    {"hincrby", rd_hincrby, 4, RF_WRITE}, {"hincrbyfloat", rd_hincrby, 4, RF_WRITE}, {"hkeys", rd_hgetall, 2, 0},
-    {"hlen", rd_length, 2, 0}, {"hmget", rd_hget, -3, 0}, {"hmset", rd_hset, -4, RF_WRITE},
-    {"hrandfield", rd_hrandfield, -2, 0}, {"hscan", rd_hscan, -3, 0}, {"hset", rd_hset, -4, RF_WRITE},
-    {"hsetnx", rd_hsetnx, 4, RF_WRITE}, {"hstrlen", rd_hexists, 3, 0}, {"hvals", rd_hgetall, 2, 0},
-    {"incr", rd_incr, 2, RF_WRITE}, {"incrby", rd_incr, 3, RF_WRITE}, {"incrbyfloat", rd_incrbyfloat, 3, RF_WRITE},
-    {"info", rd_info, -1, 0}, {"keys", rd_keys, 2, 0}, {"lastsave", rd_save, 1, 0}, {"lindex", rd_lindex, 3, 0},
+    {"bitcount", rd_bitcount, -2, 0}, {"bitfield", rd_bitfield, -2, RF_WRITE}, {"bitfield_ro", rd_bitfield, -2, 0},
+    {"bitop", rd_bitop, -4, RF_WRITE}, {"bitpos", rd_bitpos, -3, 0}, {"blmove", rd_blmove, 6, RF_WRITE},
+    {"blmpop", rd_mpop, -5, RF_WRITE}, {"blpop", rd_blpop, -3, RF_WRITE}, {"brpop", rd_blpop, -3, RF_WRITE},
+    {"brpoplpush", rd_blmove, 4, RF_WRITE}, {"bzmpop", rd_mpop, -5, RF_WRITE}, {"bzpopmax", rd_bzpop, -3, RF_WRITE},
+    {"bzpopmin", rd_bzpop, -3, RF_WRITE}, {"client", rd_client, -2, 0}, {"command", rd_command_cmd, -1, 0},
+    {"config", rd_config, -2, 0}, {"copy", rd_copy, -3, RF_WRITE}, {"dbsize", rd_dbsize, 1, 0},
+    {"decr", rd_incr, 2, RF_WRITE}, {"decrby", rd_incr, 3, RF_WRITE}, {"del", rd_del, -2, RF_WRITE},
+    {"discard", rd_discard, 1, RF_NOQUEUE}, {"echo", rd_echo, 2, 0}, {"exec", rd_exec, 1, RF_NOQUEUE},
+    {"exists", rd_exists, -2, 0}, {"expire", rd_expire, -3, RF_WRITE}, {"expireat", rd_expire, -3, RF_WRITE},
+    {"expiretime", rd_ttl, 2, 0}, {"flushall", rd_flushdb, -1, RF_WRITE}, {"flushdb", rd_flushdb, -1, RF_WRITE},
+    {"get", rd_get, 2, 0}, {"getbit", rd_getbit, 3, 0}, {"getdel", rd_getdel, 2, RF_WRITE},
+    {"getex", rd_getex, -2, RF_WRITE}, {"getrange", rd_getrange, 4, 0}, {"getset", rd_getset, 3, RF_WRITE},
+    {"hdel", rd_hdel, -3, RF_WRITE}, {"hello", rd_hello, -1, RF_NOQUEUE}, {"hexists", rd_hexists, 3, 0},
+    {"hget", rd_hget, 3, 0}, {"hgetall", rd_hgetall, 2, 0}, {"hincrby", rd_hincrby, 4, RF_WRITE},
+    {"hincrbyfloat", rd_hincrby, 4, RF_WRITE}, {"hkeys", rd_hgetall, 2, 0}, {"hlen", rd_length, 2, 0},
+    {"hmget", rd_hget, -3, 0}, {"hmset", rd_hset, -4, RF_WRITE}, {"hrandfield", rd_hrandfield, -2, 0},
+    {"hscan", rd_hscan, -3, 0}, {"hset", rd_hset, -4, RF_WRITE}, {"hsetnx", rd_hsetnx, 4, RF_WRITE},
+    {"hstrlen", rd_hexists, 3, 0}, {"hvals", rd_hgetall, 2, 0}, {"incr", rd_incr, 2, RF_WRITE},
+    {"incrby", rd_incr, 3, RF_WRITE}, {"incrbyfloat", rd_incrbyfloat, 3, RF_WRITE}, {"info", rd_info, -1, 0},
+    {"keys", rd_keys, 2, 0}, {"lastsave", rd_save, 1, 0}, {"lindex", rd_lindex, 3, 0},
     {"linsert", rd_linsert, 5, RF_WRITE}, {"llen", rd_length, 2, 0}, {"lmove", rd_lmove, 5, RF_WRITE},
-    {"lpop", rd_pop, -2, RF_WRITE}, {"lpos", rd_lpos, -3, 0}, {"lpush", rd_push, -3, RF_WRITE},
-    {"lpushx", rd_push, -3, RF_WRITE}, {"lrange", rd_lrange, 4, 0}, {"lrem", rd_lrem, 4, RF_WRITE},
-    {"lset", rd_lset, 4, RF_WRITE}, {"ltrim", rd_ltrim, 4, RF_WRITE}, {"mget", rd_mget, -2, 0},
-    {"mset", rd_mset, -3, RF_WRITE}, {"msetnx", rd_mset, -3, RF_WRITE}, {"multi", rd_multi, 1, RF_NOQUEUE},
-    {"persist", rd_persist, 2, RF_WRITE}, {"pexpire", rd_expire, -3, RF_WRITE}, {"pexpireat", rd_expire, -3, RF_WRITE},
-    {"pexpiretime", rd_ttl, 2, 0}, {"ping", rd_ping, -1, 0}, {"psetex", rd_setex, 4, RF_WRITE},
-    {"psubscribe", rd_subscribe, -2, 0}, {"pttl", rd_ttl, 2, 0}, {"publish", rd_publish, 3, 0},
-    {"pubsub", rd_pubsub, -2, 0}, {"punsubscribe", rd_unsubscribe, -1, 0}, {"quit", rd_quit, -1, RF_NOQUEUE},
-    {"randomkey", rd_randomkey, 1, 0}, {"rename", rd_rename, 3, RF_WRITE}, {"renamenx", rd_rename, 3, RF_WRITE},
-    {"reset", rd_reset, 1, RF_NOQUEUE}, {"rpop", rd_pop, -2, RF_WRITE}, {"rpoplpush", rd_lmove, 3, RF_WRITE},
-    {"rpush", rd_push, -3, RF_WRITE}, {"rpushx", rd_push, -3, RF_WRITE}, {"sadd", rd_sadd, -3, RF_WRITE},
-    {"save", rd_save, 1, 0}, {"scan", rd_scan, -2, 0}, {"scard", rd_length, 2, 0}, {"sdiff", rd_setop, -2, 0},
+    {"lmpop", rd_mpop, -4, RF_WRITE}, {"lpop", rd_pop, -2, RF_WRITE}, {"lpos", rd_lpos, -3, 0},
+    {"lpush", rd_push, -3, RF_WRITE}, {"lpushx", rd_push, -3, RF_WRITE}, {"lrange", rd_lrange, 4, 0},
+    {"lrem", rd_lrem, 4, RF_WRITE}, {"lset", rd_lset, 4, RF_WRITE}, {"ltrim", rd_ltrim, 4, RF_WRITE},
+    {"mget", rd_mget, -2, 0}, {"mset", rd_mset, -3, RF_WRITE}, {"msetnx", rd_mset, -3, RF_WRITE},
+    {"multi", rd_multi, 1, RF_NOQUEUE}, {"persist", rd_persist, 2, RF_WRITE}, {"pexpire", rd_expire, -3, RF_WRITE},
+    {"pexpireat", rd_expire, -3, RF_WRITE}, {"pexpiretime", rd_ttl, 2, 0}, {"pfadd", rd_pfadd, -2, RF_WRITE},
+    {"pfcount", rd_pfcount, -2, RF_WRITE}, {"pfdebug", rd_pfdebug, 3, RF_WRITE}, {"pfmerge", rd_pfmerge, -2, RF_WRITE},
+    {"ping", rd_ping, -1, 0}, {"psetex", rd_setex, 4, RF_WRITE}, {"psubscribe", rd_subscribe, -2, 0},
+    {"pttl", rd_ttl, 2, 0}, {"publish", rd_publish, 3, 0}, {"pubsub", rd_pubsub, -2, 0},
+    {"punsubscribe", rd_unsubscribe, -1, 0}, {"quit", rd_quit, -1, RF_NOQUEUE}, {"randomkey", rd_randomkey, 1, 0},
+    {"rename", rd_rename, 3, RF_WRITE}, {"renamenx", rd_rename, 3, RF_WRITE}, {"reset", rd_reset, 1, RF_NOQUEUE},
+    {"rpop", rd_pop, -2, RF_WRITE}, {"rpoplpush", rd_lmove, 3, RF_WRITE}, {"rpush", rd_push, -3, RF_WRITE},
+    {"rpushx", rd_push, -3, RF_WRITE}, {"sadd", rd_sadd, -3, RF_WRITE}, {"save", rd_save, 1, 0},
+    {"scan", rd_scan, -2, 0}, {"scard", rd_length, 2, 0}, {"sdiff", rd_setop, -2, 0},
     {"sdiffstore", rd_setopstore, -3, RF_WRITE}, {"select", rd_select, 2, 0}, {"set", rd_set, -3, RF_WRITE},
-    {"setex", rd_setex, 4, RF_WRITE}, {"setnx", rd_setnx, 3, RF_WRITE}, {"setrange", rd_setrange, 4, RF_WRITE},
-    {"sinter", rd_setop, -2, 0}, {"sintercard", rd_sintercard, -3, 0}, {"sinterstore", rd_setopstore, -3, RF_WRITE},
-    {"sismember", rd_sismember, 3, 0}, {"smembers", rd_smembers, 2, 0}, {"smismember", rd_sismember, -3, 0},
-    {"smove", rd_smove, 4, RF_WRITE}, {"spop", rd_spop, -2, RF_WRITE}, {"srandmember", rd_spop, -2, 0},
-    {"srem", rd_srem, -3, RF_WRITE}, {"sscan", rd_hscan, -3, 0}, {"strlen", rd_strlen, 2, 0},
-    {"subscribe", rd_subscribe, -2, 0}, {"substr", rd_getrange, 4, 0}, {"sunion", rd_setop, -2, 0},
-    {"sunionstore", rd_setopstore, -3, RF_WRITE}, {"time", rd_time, 1, 0}, {"touch", rd_exists, -2, 0},
-    {"ttl", rd_ttl, 2, 0}, {"type", rd_type, 2, 0}, {"unlink", rd_del, -2, RF_WRITE},
+    {"setbit", rd_setbit, 4, RF_WRITE}, {"setex", rd_setex, 4, RF_WRITE}, {"setnx", rd_setnx, 3, RF_WRITE},
+    {"setrange", rd_setrange, 4, RF_WRITE}, {"sinter", rd_setop, -2, 0}, {"sintercard", rd_sintercard, -3, 0},
+    {"sinterstore", rd_setopstore, -3, RF_WRITE}, {"sismember", rd_sismember, 3, 0}, {"smembers", rd_smembers, 2, 0},
+    {"smismember", rd_sismember, -3, 0}, {"smove", rd_smove, 4, RF_WRITE}, {"spop", rd_spop, -2, RF_WRITE},
+    {"srandmember", rd_spop, -2, 0}, {"srem", rd_srem, -3, RF_WRITE}, {"sscan", rd_hscan, -3, 0},
+    {"strlen", rd_strlen, 2, 0}, {"subscribe", rd_subscribe, -2, 0}, {"substr", rd_getrange, 4, 0},
+    {"sunion", rd_setop, -2, 0}, {"sunionstore", rd_setopstore, -3, RF_WRITE}, {"time", rd_time, 1, 0},
+    {"touch", rd_exists, -2, 0}, {"ttl", rd_ttl, 2, 0}, {"type", rd_type, 2, 0}, {"unlink", rd_del, -2, RF_WRITE},
     {"unsubscribe", rd_unsubscribe, -1, 0}, {"unwatch", rd_watch, 1, RF_NOQUEUE}, {"watch", rd_watch, -2, RF_NOQUEUE},
     {"zadd", rd_zadd, -4, RF_WRITE}, {"zcard", rd_length, 2, 0}, {"zcount", rd_zcount, 4, 0},
-    {"zincrby", rd_zadd, 4, RF_WRITE}, {"zlexcount", rd_zcount, 4, 0}, {"zmscore", rd_zscore, -3, 0},
+    {"zdiff", rd_zalgebra, -3, 0}, {"zdiffstore", rd_zalgebra, -4, RF_WRITE}, {"zincrby", rd_zadd, 4, RF_WRITE},
+    {"zinter", rd_zalgebra, -3, 0}, {"zintercard", rd_zalgebra, -3, 0}, {"zinterstore", rd_zalgebra, -4, RF_WRITE},
+    {"zlexcount", rd_zcount, 4, 0}, {"zmpop", rd_mpop, -4, RF_WRITE}, {"zmscore", rd_zscore, -3, 0},
     {"zpopmax", rd_zpop, -2, RF_WRITE}, {"zpopmin", rd_zpop, -2, RF_WRITE}, {"zrandmember", rd_zrandmember, -2, 0},
     {"zrange", rd_zrange, -4, 0}, {"zrangebylex", rd_zrange, -4, 0}, {"zrangebyscore", rd_zrange, -4, 0},
     {"zrangestore", rd_zrange, -5, RF_WRITE}, {"zrank", rd_zrank, -3, 0}, {"zrem", rd_zrem, -3, RF_WRITE},
     {"zremrangebylex", rd_zremrange, 4, RF_WRITE}, {"zremrangebyrank", rd_zremrange, 4, RF_WRITE},
     {"zremrangebyscore", rd_zremrange, 4, RF_WRITE}, {"zrevrange", rd_zrange, -4, 0},
     {"zrevrangebylex", rd_zrange, -4, 0}, {"zrevrangebyscore", rd_zrange, -4, 0}, {"zrevrank", rd_zrank, -3, 0},
-    {"zscan", rd_zscan, -3, 0}, {"zscore", rd_zscore, 3, 0}
+    {"zscan", rd_zscan, -3, 0}, {"zscore", rd_zscore, 3, 0}, {"zunion", rd_zalgebra, -3, 0},
+    {"zunionstore", rd_zalgebra, -4, RF_WRITE}
 };
 
 #define RD_COMMANDS (sizeof(rd_commands) / sizeof(rd_commands[0]))

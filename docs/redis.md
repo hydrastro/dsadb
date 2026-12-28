@@ -63,12 +63,14 @@ orders them.
 | Strings | GET, SET (NX, XX, GET, EX, PX, EXAT, PXAT, KEEPTTL), SETNX, SETEX, PSETEX, GETSET, GETDEL, GETEX, MGET, MSET, MSETNX, INCR, DECR, INCRBY, DECRBY, INCRBYFLOAT, APPEND, STRLEN, GETRANGE, SUBSTR, SETRANGE |
 | Keys | DEL, UNLINK, EXISTS, TOUCH, TYPE, KEYS, SCAN (MATCH, COUNT, TYPE), RANDOMKEY, RENAME, RENAMENX, COPY (DB, REPLACE), EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT (NX, XX, GT, LT), TTL, PTTL, EXPIRETIME, PEXPIRETIME, PERSIST, DBSIZE, FLUSHDB, FLUSHALL, SELECT |
 | Hashes | HSET, HMSET, HSETNX, HGET, HMGET, HDEL, HLEN, HEXISTS, HSTRLEN, HGETALL, HKEYS, HVALS, HINCRBY, HINCRBYFLOAT, HRANDFIELD, HSCAN |
-| Lists | LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP (with counts), LLEN, LRANGE, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, LMOVE, RPOPLPUSH, BLPOP, BRPOP, BLMOVE, BRPOPLPUSH |
+| Lists | LPUSH, RPUSH, LPUSHX, RPUSHX, LPOP, RPOP (with counts), LLEN, LRANGE, LINDEX, LSET, LTRIM, LREM, LINSERT, LPOS, LMOVE, RPOPLPUSH, LMPOP, BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP |
 | Sets | SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SINTER, SUNION, SDIFF, SINTERSTORE, SUNIONSTORE, SDIFFSTORE, SINTERCARD, SMOVE, SPOP, SRANDMEMBER, SSCAN |
-| Sorted sets | ZADD (NX, XX, GT, LT, CH, INCR), ZINCRBY, ZSCORE, ZMSCORE, ZCARD, ZREM, ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZRANGESTORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK (WITHSCORE), ZPOPMIN, ZPOPMAX, BZPOPMIN, BZPOPMAX, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZRANDMEMBER, ZSCAN |
+| Sorted sets | ZADD (NX, XX, GT, LT, CH, INCR), ZINCRBY, ZSCORE, ZMSCORE, ZCARD, ZREM, ZRANGE (BYSCORE, BYLEX, REV, LIMIT, WITHSCORES), ZREVRANGE, ZRANGEBYSCORE, ZREVRANGEBYSCORE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZRANGESTORE, ZCOUNT, ZLEXCOUNT, ZRANK, ZREVRANK (WITHSCORE), ZPOPMIN, ZPOPMAX, ZMPOP, BZPOPMIN, BZPOPMAX, BZMPOP, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZREMRANGEBYLEX, ZRANDMEMBER, ZSCAN, ZUNION, ZINTER, ZDIFF (WEIGHTS, AGGREGATE, WITHSCORES), ZUNIONSTORE, ZINTERSTORE, ZDIFFSTORE, ZINTERCARD (LIMIT) |
+| Bitmaps | SETBIT, GETBIT, BITCOUNT, BITPOS (BYTE, BIT), BITOP (AND, OR, XOR, NOT), BITFIELD (GET, SET, INCRBY, OVERFLOW WRAP, SAT, FAIL), BITFIELD_RO |
+| HyperLogLog | PFADD, PFCOUNT, PFMERGE, PFDEBUG (GETREG, DECODE, ENCODING, TODENSE) |
 | Publish and subscribe | SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB (CHANNELS, NUMSUB, NUMPAT) |
 | Transactions | MULTI, EXEC, DISCARD, WATCH, UNWATCH |
-| Connection and server | PING, ECHO, QUIT, RESET, HELLO (2 and 3, AUTH, SETNAME), AUTH, CLIENT (SETNAME, GETNAME, ID, SETINFO, INFO, LIST, NO-EVICT, NO-TOUCH), COMMAND (COUNT, DOCS, LIST, INFO), INFO, TIME, CONFIG (GET; SET appendfsync), SAVE, BGSAVE, LASTSAVE |
+| Connection and server | PING, ECHO, QUIT, RESET, HELLO (2 and 3, AUTH, SETNAME), AUTH, CLIENT (SETNAME, GETNAME, ID, SETINFO, INFO, LIST, NO-EVICT, NO-TOUCH), COMMAND (COUNT, DOCS, LIST, INFO), INFO, TIME, CONFIG (GET; SET appendfsync and hll-sparse-max-bytes), SAVE, BGSAVE, LASTSAVE |
 
 The replies and errors are Redis 7's. A random sequence of these commands,
 in transactions too, is checked against redis-server's replies, and
@@ -116,6 +118,20 @@ redis-py and redis-cli against the server ([testing](testing.md)).
   elements on its shorter side and `LREM` writes the list again, linear as
   Redis's are. A sorted set's ranges read its key's rows through an index
   on `(k, s, inf, m)` and keep those of the range.
+- `ZUNION`, `ZINTER` and `ZDIFF` merge their inputs in member order. As
+  Redis does, a union or an intersection takes its inputs smallest first,
+  which decides what a sum of `inf` and `-inf` (0) gives, a weight of 0
+  times an infinite score is 0, and a set's members score 1.
+- Bitmaps are strings kept whole: `SETBIT`, `BITFIELD` and `SETRANGE`
+  write the string back, so a write costs the string's length (a
+  `SETBIT` that changes no bit writes nothing, and a `WATCH` of it holds).
+  `BITCOUNT` and `BITPOS` read the key before their range, as Redis 7.0
+  does, so a missing key answers 0 (or -1) whatever the range says.
+- A HyperLogLog is Redis's encoding byte for byte: the sparse form, its
+  turn to dense past `hll-sparse-max-bytes` (3000) or a count past 32,
+  and the cached count, so `GET` answers what redis-server would hold.
+  `PFCOUNT` of one key writes its count to the key when the cached one is
+  stale, as Redis's does, and a `WATCH` of the key sees that write.
 
 Logins are trust only: `AUTH` and `HELLO ... AUTH` are answered without a
 check, and with `--auth` other than trust the listener refuses Redis's
@@ -123,14 +139,14 @@ connections.
 
 ## Not here
 
-Lua scripts and functions (`EVAL`, `FCALL`), streams, bitmaps and
-bitfields, HyperLogLog, geospatial commands, `ZUNIONSTORE`, `ZINTERSTORE`,
-`ZDIFF` and their kinds, `LMPOP`, `BLMPOP`, `ZMPOP`, `SORT`, `OBJECT`,
-`DUMP` and `RESTORE`, `MOVE`, `SWAPDB`, keyspace notifications, client-side
-caching (`CLIENT TRACKING`), ACLs, cluster and replication commands
-(dsadb's own [replication](server.md#replication-hot-standbys-and-point-in-time-recovery)
-keeps the tables), and `CONFIG SET` of anything but `appendfsync`. A
-score of `-0` reads back as `0`.
+Lua scripts and functions (`EVAL`, `FCALL`), streams, geospatial
+commands, `SORT`, `OBJECT`, `DUMP` and `RESTORE`, `MOVE`, `SWAPDB`,
+keyspace notifications, client-side caching (`CLIENT TRACKING`), ACLs,
+cluster and replication commands (dsadb's own
+[replication](server.md#replication-hot-standbys-and-point-in-time-recovery)
+keeps the tables), and `CONFIG SET` of anything but `appendfsync` and
+`hll-sparse-max-bytes`. A score of `-0` reads back as `0`, as Redis's
+small sorted sets keep it.
 
 ## Speed
 

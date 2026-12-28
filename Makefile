@@ -125,7 +125,7 @@ PROGRAM_SOURCES = src/cli.c src/dump_file.c src/script.c src/server.c src/upstre
   src/editor.c src/pgwire.c
 PROGRAM_HEADERS = src/script.h src/dump_file.h src/server.h src/upstream.h src/failover.h src/pgtext.h src/shell.h \
   src/editor.h src/pgwire.h \
-  src/cqlwire.inc src/mongowire.inc src/rediswire.inc src/engines.inc src/compress.h src/bson.h
+  src/cqlwire.inc src/mongowire.inc src/rediswire.inc src/redisbits.inc src/engines.inc src/compress.h src/bson.h
 
 # The program: the CLI, the shell and the server (POSIX); the library stays C89 alone.
 $(BUILD_DIR)/dsadb: $(PROGRAM_SOURCES) $(PROGRAM_HEADERS) $(BUILD_DIR)/libdsadb.a include/db.h \

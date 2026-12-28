@@ -791,6 +791,7 @@ typedef struct server {
     size_t redis_blocked;           /* Connections BLPOP and its kinds block. */
     int redis_fsync;                /* appendfsync (server.h's), CONFIG SET's too. */
     unsigned long redis_fsync_generation;
+    size_t redis_hll_sparse;        /* hll-sparse-max-bytes: a sparse HyperLogLog's most. */
     int listener_count;
     char socket_path[200];
     client_t *clients;
@@ -8824,6 +8825,7 @@ int db_serve(db_t *db, const db_server_options_t *options)
         server.listeners[server.listener_count++] = fd;
     }
     server.redis_fsync = server.options.redis_fsync;
+    server.redis_hll_sparse = RD_HLL_SPARSE_MAX;
     if (server.options.redis_port) {
         /* Redis's protocol (rediswire.inc), on the same address. */
         int fd;

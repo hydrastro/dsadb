@@ -15,6 +15,7 @@ redis-py and redis-cli installed, they run the commands they document.
 
 Usage: rediswire.py DSADB_CLI [SEED] [STEPS]
 """
+import hashlib
 import os
 import random
 import shutil
@@ -429,6 +430,161 @@ def zsets(c):
     check(str(c.call("ZRANGEBYSCORE", "z", "x", "1")), "ERR min or max is not a float", "a bad bound")
 
 
+
+def zset_algebra(c):
+    """ZUNION, ZINTER, ZDIFF, their STOREs and ZINTERCARD, LMPOP and ZMPOP,
+    with the replies redis-server gives."""
+    c.call("FLUSHDB")
+    c.calls([("ZADD", "a", "1", "x", "2", "y", "3", "z"), ("ZADD", "b", "10", "y", "20", "z", "30", "w"),
+             ("SADD", "s", "y", "q"), ("SET", "str", "v"), ("ZADD", "c", "+inf", "y", "-inf", "z")])
+    check(c.call("ZUNIONSTORE", "d", "2", "a", "b"), 4, "ZUNIONSTORE")
+    check(c.call("ZRANGE", "d", 0, -1, "WITHSCORES"), [b"x", b"1", b"y", b"12", b"z", b"23", b"w", b"30"],
+          "the union's sums")
+    check(c.call("ZINTERSTORE", "d", "2", "a", "b", "WEIGHTS", "2", "3", "AGGREGATE", "MAX"), 2, "ZINTERSTORE")
+    check(c.call("ZRANGE", "d", 0, -1, "WITHSCORES"), [b"y", b"30", b"z", b"60"], "weighted, the larger")
+    check(c.call("ZUNION", "3", "a", "b", "s", "WITHSCORES"),
+          [b"q", b"1", b"x", b"1", b"y", b"13", b"z", b"23", b"w", b"30"], "a set's members score 1")
+    check(c.call("ZINTER", "2", "a", "s", "WITHSCORES"), [b"y", b"3"], "ZINTER with a set")
+    check(c.call("ZDIFF", "2", "a", "b", "WITHSCORES"), [b"x", b"1"], "ZDIFF")
+    check(c.call("ZDIFFSTORE", "d", "2", "b", "a"), 1, "ZDIFFSTORE")
+    check(c.call("ZINTERCARD", "2", "a", "b"), 2, "ZINTERCARD")
+    check(c.call("ZINTERCARD", "2", "a", "b", "LIMIT", "1"), 1, "ZINTERCARD LIMIT")
+    check(c.call("ZINTERCARD", "2", "a", "b", "LIMIT", "1", "LIMIT", "0"), 2, "the last LIMIT counts")
+    check(c.call("ZINTER", "2", "c", "a", "WEIGHTS", "0", "1", "WITHSCORES"), [b"y", b"2", b"z", b"3"],
+          "0 times inf is 0")
+    check(c.call("ZUNION", "2", "a", "c", "WEIGHTS", "1", "0", "AGGREGATE", "MIN", "WITHSCORES"),
+          [b"y", b"0", b"z", b"0", b"x", b"1"], "the smaller input read first")
+    c.calls([("ZADD", "i1", "+inf", "p"), ("ZADD", "i2", "-inf", "p"), ("ZADD", "zero", "0", "q")])
+    check(c.call("ZUNION", "2", "i1", "i2", "WITHSCORES"), [b"p", b"0"], "inf and -inf sum to 0")
+    check(c.call("ZUNION", "1", "zero", "WEIGHTS", "-1", "WITHSCORES"), [b"q", b"-0"], "a reply of -0")
+    check(c.call("ZUNIONSTORE", "neg", "1", "zero", "WEIGHTS", "-1"), 1, "a store of -0")
+    check(c.call("ZRANGE", "neg", 0, -1, "WITHSCORES"), [b"q", b"0"], "kept as 0")
+    check(c.call("ZUNIONSTORE", "str", "1", "b"), 3, "a store replaces a key of another kind")
+    check(c.call("ZINTERSTORE", "str", "2", "b", "none"), 0, "an empty result")
+    check(c.call("EXISTS", "str"), 0, "removes the destination")
+    c.call("SET", "str", "v")
+    for command, error in [(("ZUNIONSTORE", "d", "0", "a"), "ERR at least 1 input key is needed for 'zunionstore' "
+                            "command"), (("ZUNION", "-1", "a"), "ERR at least 1 input key is needed for 'zunion' "
+                            "command"), (("ZUNION", "x", "a"), "ERR value is not an integer or out of range"),
+                           (("ZUNIONSTORE", "d", "3", "a", "b"), "ERR syntax error"),
+                           (("ZUNIONSTORE", "d", "2", "a", "b", "WEIGHTS", "1"), "ERR syntax error"),
+                           (("ZUNIONSTORE", "d", "2", "a", "b", "AGGREGATE", "AVG"), "ERR syntax error"),
+                           (("ZUNION", "2", "a", "b", "WEIGHTS", "1", "x"), "ERR weight value is not a float"),
+                           (("ZUNION", "1", "a", "WEIGHTS", "nan"), "ERR weight value is not a float"),
+                           (("ZUNION", "2", "a", "str", "WEIGHTS", "1", "x"),
+                            "WRONGTYPE Operation against a key holding the wrong kind of value"),
+                           (("ZDIFF", "1", "a", "WEIGHTS", "1"), "ERR syntax error"),
+                           (("ZUNIONSTORE", "d", "2", "a", "b", "WITHSCORES"), "ERR syntax error"),
+                           (("ZINTERCARD", "2", "a", "b", "WITHSCORES"), "ERR syntax error"),
+                           (("ZINTERCARD", "0", "a"), "ERR at least 1 input key is needed for 'zintercard' command"),
+                           (("ZINTERCARD", "2", "a", "b", "LIMIT", "-1"), "ERR LIMIT can't be negative")]:
+        check(str(c.call(*command)), error, command)
+    c.calls([("RPUSH", "l", "a", "b", "c"), ("ZADD", "m", "1", "one", "2", "two", "3", "three")])
+    check(c.call("LMPOP", "2", "none", "l", "RIGHT", "COUNT", "2"), [b"l", [b"c", b"b"]], "LMPOP")
+    check(c.call("LMPOP", "1", "none", "LEFT"), None, "LMPOP of nothing")
+    check(c.call("ZMPOP", "2", "none", "m", "MIN", "COUNT", "2"), [b"m", [[b"one", b"1"], [b"two", b"2"]]], "ZMPOP")
+    check(c.call("ZMPOP", "1", "m", "MAX", "COUNT", "5"), [b"m", [[b"three", b"3"]]], "ZMPOP of all")
+    check(c.call("EXISTS", "m"), 0, "the sorted set gone")
+    check(str(c.call("LMPOP", "2", "none", "a", "LEFT")),
+          "WRONGTYPE Operation against a key holding the wrong kind of value", "LMPOP of a sorted set")
+    for command, error in [(("LMPOP", "0", "l", "LEFT"), "ERR numkeys should be greater than 0"),
+                           (("LMPOP", "2", "l", "LEFT"), "ERR syntax error"),
+                           (("LMPOP", "1", "l", "UP"), "ERR syntax error"),
+                           (("LMPOP", "1", "l", "LEFT", "COUNT", "1", "COUNT", "2"), "ERR syntax error"),
+                           (("ZMPOP", "1", "a", "MIN", "COUNT", "0"), "ERR count should be greater than 0"),
+                           (("BLMPOP", "x", "1", "l", "LEFT"), "ERR timeout is not a float or out of range"),
+                           (("BLMPOP", "x", "0", "l", "LEFT"), "ERR numkeys should be greater than 0")]:
+        check(str(c.call(*command)), error, command)
+
+
+
+def bitmaps(c):
+    """SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP and BITFIELD as redis-server
+    answers them."""
+    c.call("FLUSHDB")
+    c.calls([("SET", "s", "foobar"), ("RPUSH", "l", "a"), ("SET", "e", ""), ("ZADD", "z", "1", "m")])
+    wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value"
+    for command, want in [
+            (("BITCOUNT", "s"), 26), (("BITCOUNT", "s", "1", "1"), 6), (("BITCOUNT", "s", "1", "1", "BIT"), 1),
+            (("BITCOUNT", "s", "5", "30", "BIT"), 17), (("BITCOUNT", "s", "-5", "-10"), 0),
+            (("BITCOUNT", "none", "a", "b"), 0), (("BITCOUNT", "s", "-1", "-5", "xx"), 0), (("BITCOUNT", "e"), 0),
+            (("BITPOS", "s", "1", "7", "15", "BIT"), 9), (("BITPOS", "s", "0", "0", "-1", "BIT"), 0),
+            (("BITPOS", "none", "0"), 0), (("BITPOS", "none", "1", "a"), -1), (("BITPOS", "e", "0"), -1),
+            (("GETBIT", "s", "1"), 1), (("GETBIT", "s", "4294967295"), 0), (("SETBIT", "b", "7", "1"), 0),
+            (("GET", "b"), b"\x01"), (("SETBIT", "b", "100", "1"), 0), (("STRLEN", "b"), 13),
+            (("BITPOS", "b", "1", "2"), 100), (("BITOP", "AND", "d", "s", "none"), 6), (("GET", "d"), b"\0" * 6),
+            (("BITOP", "NOT", "d", "s"), 6), (("GET", "d"), bytes(255 - b for b in b"foobar")),
+            (("BITOP", "OR", "d", "none", "none"), 0), (("EXISTS", "d"), 0), (("BITOP", "OR", "l", "s"), 6),
+            (("TYPE", "l"), "string"),
+            (("BITFIELD", "f", "SET", "u8", "0", "255", "GET", "u8", "0", "GET", "i8", "0"), [0, 255, -1]),
+            (("BITFIELD", "f", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "300"), [255]),
+            (("BITFIELD", "f", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1", "GET", "u8", "0"), [None, 255]),
+            (("BITFIELD", "f", "SET", "i64", "8", "-1", "GET", "u63", "8", "GET", "i64", "8"),
+             [0, 9223372036854775807, -1]),
+            (("BITFIELD", "f", "GET", "u8", "#2", "SET", "u8", "#2", "7", "GET", "u8", "16"), [255, 255, 7]),
+            (("BITFIELD", "f", "OVERFLOW", "WRAP", "SET", "i8", "0", "200", "GET", "i8", "0"), [-1, -56]),
+            (("BITFIELD", "f", "OVERFLOW", "SAT", "INCRBY", "i8", "0", "-300"), [-128]),
+            (("BITFIELD", "g", "OVERFLOW", "FAIL", "INCRBY", "u2", "100", "5"), [None]), (("STRLEN", "g"), 13),
+            (("BITFIELD_RO", "f", "GET", "u8", "0", "GET", "i4", "4"), [128, 0]), (("BITFIELD", "none"), []),
+            (("EXISTS", "none"), 0)]:
+        check(c.call(*command), want, command)
+    for command, error in [
+            (("BITCOUNT", "s", "1"), "ERR syntax error"),
+            (("BITCOUNT", "s", "a", "b"), "ERR value is not an integer or out of range"),
+            (("BITPOS", "s", "2"), "ERR The bit argument must be 1 or 0."),
+            (("SETBIT", "s", "4294967296", "1"), "ERR bit offset is not an integer or out of range"),
+            (("SETBIT", "s", "0", "2"), "ERR bit is not an integer or out of range"),
+            (("BITOP", "NOT", "d", "s", "none"), "ERR BITOP NOT must be called with a single source key."),
+            (("BITOP", "FOO", "d", "s"), "ERR syntax error"),
+            (("BITFIELD", "f", "GET", "u64", "0"),
+             "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."),
+            (("BITFIELD", "f", "OVERFLOW", "WHAT", "GET", "u8", "0"), "ERR Invalid OVERFLOW type specified"),
+            (("BITFIELD_RO", "f", "SET", "u8", "0", "1"), "ERR BITFIELD_RO only supports the GET subcommand"),
+            (("SETBIT", "z", "0", "1"), wrongtype), (("GETBIT", "z", "0"), wrongtype),
+            (("BITFIELD", "z", "GET", "u8", "0"), wrongtype)]:
+        check(str(c.call(*command)), error, command)
+
+
+def hyperloglogs(c):
+    """PFADD, PFCOUNT and PFMERGE: Redis's HyperLogLog, byte for byte."""
+    c.call("FLUSHDB")
+    check(c.call("PFADD", "h", "a", "b", "c"), 1, "PFADD")
+    check(c.call("GET", "h"), b"HYLL\x01\0\0\0\0\0\0\0\0\0\0\x80`\xf3\x80P\xb1\x84K\xfb\x80BZ", "its sparse bytes")
+    check(c.call("PFCOUNT", "h"), 3, "PFCOUNT")
+    check(c.call("GET", "h"), b"HYLL\x01\0\0\0\x03\0\0\0\0\0\0\0`\xf3\x80P\xb1\x84K\xfb\x80BZ", "the count cached")
+    check(c.call("PFADD", "h", "a"), 0, "an element already counted")
+    check(c.call("PFADD", "h2", "x", "y"), 1, "another")
+    check(c.call("PFMERGE", "h3", "h", "h2"), "OK", "PFMERGE")
+    check(c.call("PFDEBUG", "DECODE", "h3"), b"Z:8436 v:1,1 Z:4274 v:2,1 Z:2220 v:3,1 Z:847 v:1,1 Z:593 v:2,1 z:9",
+          "the merge's opcodes")
+    check(c.call("PFCOUNT", "h", "h2", "none"), 5, "the count of a union")
+    check(c.call("PFCOUNT", "none"), 0, "of no key")
+    for i in range(0, 1000, 100):
+        c.call("PFADD", "big", *["e%d" % j for j in range(i, i + 100)])
+    check([c.call("PFDEBUG", "ENCODING", "big"), c.call("STRLEN", "big"), c.call("PFCOUNT", "big")],
+          ["sparse", 1906, 1008], "1000 elements, sparse")
+    for i in range(1000, 3000, 100):
+        c.call("PFADD", "big", *["e%d" % j for j in range(i, i + 100)])
+    check([c.call("PFDEBUG", "ENCODING", "big"), c.call("STRLEN", "big"), c.call("PFCOUNT", "big")],
+          ["dense", 12304, 2979], "3000 elements, dense")
+    check(hashlib.sha256(c.call("GET", "big")).hexdigest(),
+          "a79c6647dea1e8570562e201a1bc6571d88845e7fb45f82fd0ea810e49c9d5ff", "the dense registers")
+    c.calls([("SET", "s", "foobar"), ("RPUSH", "l", "a"), ("CONFIG", "SET", "hll-sparse-max-bytes", "100")])
+    c.call("PFADD", "small", *["x%d" % i for i in range(40)])
+    check(c.call("PFDEBUG", "ENCODING", "small"), "dense", "dense past hll-sparse-max-bytes")
+    check(c.call("CONFIG", "SET", "hll-sparse-max-bytes", "3kb"), "OK", "a memory value")
+    check(c.call("CONFIG", "GET", "hll-sparse-max-bytes"), [b"hll-sparse-max-bytes", b"3072"], "read back")
+    c.call("CONFIG", "SET", "hll-sparse-max-bytes", "3000")
+    for command, error in [(("PFADD", "s", "a"), "WRONGTYPE Key is not a valid HyperLogLog string value."),
+                           (("PFMERGE", "h", "s"), "WRONGTYPE Key is not a valid HyperLogLog string value."),
+                           (("PFCOUNT", "l"), "WRONGTYPE Operation against a key holding the wrong kind of value"),
+                           (("PFDEBUG", "FOO", "h"), "ERR Unknown PFDEBUG subcommand 'FOO'"),
+                           (("PFDEBUG", "ENCODING", "none"), "ERR The specified key does not exist"),
+                           (("CONFIG", "SET", "hll-sparse-max-bytes", "-5"), "ERR CONFIG SET failed (possibly related "
+                            "to argument 'hll-sparse-max-bytes') - argument must be a memory value")]:
+        check(str(c.call(*command)), error, command)
+
+
 def wrongtype(c):
     c.call("FLUSHDB")
     c.calls([("SET", "s", "v"), ("RPUSH", "l", "a"), ("HSET", "h", "f", "v"), ("SADD", "S", "m"),
@@ -520,6 +676,17 @@ WATCH_CASES = [
     ("a list popped empty", [("RPUSH", "lease", "a")], 0, 0, [("LPOP", "lease")], None),
     ("renamed onto it", [("SET", "src", "1")], 0, 0, [("RENAME", "src", "lease")], None),
     ("renamed away", LEASE, 0, 0, [("RENAME", "lease", "dst")], None),
+    ("a SETBIT that changes nothing", [("SETBIT", "lease", "3", "1")], 0, 0, [("SETBIT", "lease", "3", "1")],
+     ["OK"]),
+    ("a SETBIT that changes a bit", [("SETBIT", "lease", "3", "1")], 0, 0, [("SETBIT", "lease", "3", "0")], None),
+    ("PFCOUNT caching its count", [("PFADD", "lease", "a")], 0, 0, [("PFCOUNT", "lease")], None),
+    ("PFCOUNT of a cached count", [("PFADD", "lease", "a"), ("PFCOUNT", "lease")], 0, 0, [("PFCOUNT", "lease")],
+     ["OK"]),
+    ("PFADD of an element counted", [("PFADD", "lease", "a")], 0, 0, [("PFADD", "lease", "a")], ["OK"]),
+    ("ZUNIONSTORE onto it", [("ZADD", "src", "1", "m")], 0, 0, [("ZUNIONSTORE", "lease", "1", "src")], None),
+    ("an empty ZINTERSTORE, the key missing", [], 0, 0, [("ZINTERSTORE", "lease", "1", "none")], ["OK"]),
+    ("an empty BITOP, the key missing", [], 0, 0, [("BITOP", "OR", "lease", "none")], ["OK"]),
+    ("LMPOP of it", [("RPUSH", "lease", "a", "b")], 0, 0, [("LMPOP", "1", "lease", "LEFT")], None),
 ]
 
 
@@ -739,8 +906,8 @@ def pubsub(port):
 
 
 def blocking(port):
-    """BLPOP, BRPOP, BZPOPMIN, BLMOVE and BRPOPLPUSH: an element already
-    there, one that comes later, a timeout, and MULTI."""
+    """BLPOP, BRPOP, BZPOPMIN, BLMOVE, BRPOPLPUSH, BLMPOP and BZMPOP: an
+    element already there, one that comes later, a timeout, and MULTI."""
     a, b = Conn(port), Conn(port)
     a.call("DEL", "q", "q2", "z", "dst")
     a.call("RPUSH", "q", "first")
@@ -763,9 +930,19 @@ def blocking(port):
     check(a.call("BRPOPLPUSH", "none", "dst", "0.1"), None, "BRPOPLPUSH's timeout")
     check(str(a.call("BLPOP", "q", "-1")), "ERR timeout is negative", "a negative timeout")
     check(str(a.call("BLPOP", "q", "x")), "ERR timeout is not a float or out of range", "a bad timeout")
+    a.send_raw(Conn.encode(["BLMPOP", "5", "2", "q", "q3", "RIGHT", "COUNT", "2"]))
+    time.sleep(0.2)
+    b.call("RPUSH", "q3", "x", "y", "z")
+    check(a.reply(), [b"q3", [b"z", b"y"]], "BLMPOP of what was pushed later")
+    a.send_raw(Conn.encode(["BZMPOP", "5", "1", "z2", "MAX"]))
+    time.sleep(0.2)
+    b.call("ZADD", "z2", "2", "m", "1", "n")
+    check(a.reply(), [b"z2", [[b"m", b"2"]]], "BZMPOP")
+    check(a.call("BZMPOP", "0.1", "1", "none", "MIN"), None, "BZMPOP's timeout")
     a.call("MULTI")
     a.call("BLPOP", "none", "0")
-    check(a.call("EXEC"), [None], "MULTI does not block")
+    a.call("BLMPOP", "0", "1", "none", "LEFT")
+    check(a.call("EXEC"), [None, None], "MULTI does not block")
     # Two waiting: each gets one.
     c = Conn(port)
     a.send_raw(Conn.encode(["BLPOP", "w", "5"]))
@@ -934,6 +1111,10 @@ def random_command(rng):
             ["SISMEMBER", k, m], ["SMISMEMBER", k, m, "zz"], ["SCARD", k], ["SINTER", k, o], ["SUNION", k, o],
             ["SDIFF", k, o], [rng.choice(["SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE"]), rng.choice(KEYS), k, o],
             ["SINTERCARD", "2", k, o] + rng.choice([[], ["LIMIT", "1"]]), ["SMOVE", k, o, m]])
+    if kind < 0.88:
+        return algebra(rng, k, o)
+    if kind < 0.93:
+        return bits(rng, k, o)
     flags = rng.choice([[], ["NX"], ["XX"], ["GT"], ["LT"], ["CH"], ["XX", "CH"], ["GT", "CH"]])
     score = rng.choice(["1", "2.5", "-1", "0", "3", "+inf", "-inf"])
     lo = rng.choice(["-inf", "0", "(1", "2.5", "(-1", "+inf", "(-inf"])
@@ -955,6 +1136,41 @@ def random_command(rng):
         ["ZRANGESTORE", o, k, n, e], ["ZRANGESTORE", o, k, lo, hi, "BYSCORE"],
         ["ZREMRANGEBYSCORE", k, lo, hi], ["ZREMRANGEBYRANK", k, n, e], ["ZREMRANGEBYLEX", k, lex_lo, lex_hi],
         ["ZSCAN", k, "0"]])
+
+
+def bits(rng, k, o):
+    """Bitmaps and HyperLogLogs, of the same keys."""
+    n = str(rng.randint(-3, 40))
+    unit = rng.choice([[], ["BIT"], ["BYTE"]])
+    field = rng.choice(["u8", "i8", "u3", "i16", "i64", "u63"])
+    offset = rng.choice(["0", "5", "#1", "17"])
+    return rng.choice([
+        ["SETBIT", k, str(rng.randint(0, 40)), rng.choice("01")], ["GETBIT", k, str(rng.randint(0, 40))],
+        ["BITCOUNT", k] + rng.choice([[], [n, str(rng.randint(-3, 40))] + unit]),
+        ["BITPOS", k, rng.choice("01")] + rng.choice([[], [n], [n, str(rng.randint(-3, 40))] + unit]),
+        ["BITOP", rng.choice(["AND", "OR", "XOR"]), o, k, rng.choice(KEYS)], ["BITOP", "NOT", o, k],
+        ["BITFIELD", k] + rng.choice([[], ["OVERFLOW", rng.choice(["WRAP", "SAT", "FAIL"])]]) +
+        rng.choice([["GET", field, offset], ["SET", field, offset, rng.choice(["-1", "200", "5"])],
+                    ["INCRBY", field, offset, rng.choice(["1", "-100", "9223372036854775807"])]]),
+        ["PFADD", k] + [rng.choice("abcdefgh") for _ in range(rng.randint(0, 3))], ["PFCOUNT", k],
+        ["PFCOUNT", k, o], ["PFMERGE", o, k]])
+
+
+def algebra(rng, k, o):
+    """ZUNION's family and the M-pops, of the same keys."""
+    keys = [rng.choice(KEYS) for _ in range(rng.randint(1, 3))]
+    weights = rng.choice([[], ["WEIGHTS"] + [rng.choice(["1", "0", "-1", "2", "0.5", "inf"]) for _ in keys]])
+    aggregate = rng.choice([[], ["AGGREGATE", rng.choice(["SUM", "MIN", "MAX"])]])
+    count = rng.choice([[], ["COUNT", str(rng.randint(1, 3))]])
+    return rng.choice([
+        [rng.choice(["ZUNION", "ZINTER"]), str(len(keys))] + keys + weights + aggregate +
+        rng.choice([[], ["WITHSCORES"]]),
+        [rng.choice(["ZUNIONSTORE", "ZINTERSTORE"]), o, str(len(keys))] + keys + weights + aggregate,
+        ["ZDIFF", str(len(keys))] + keys + rng.choice([[], ["WITHSCORES"]]), ["ZDIFFSTORE", o, str(len(keys))] + keys,
+        ["ZINTERCARD", str(len(keys))] + keys + rng.choice([[], ["LIMIT", str(rng.randint(0, 2))]]),
+        ["LMPOP", str(len(keys))] + keys + [rng.choice(["LEFT", "RIGHT"])] + count,
+        ["ZMPOP", str(len(keys))] + keys + [rng.choice(["MIN", "MAX"])] + count,
+        ["BLMPOP", "0.01", "1", k, rng.choice(["LEFT", "RIGHT"])] + count, ["BZMPOP", "0.01", "1", k, "MIN"] + count])
 
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "KEYS", "HKEYS", "HVALS"}
@@ -1113,6 +1329,9 @@ def main():
             lists(c)
             sets(c)
             zsets(c)
+            zset_algebra(c)
+            bitmaps(c)
+            hyperloglogs(c)
             wrongtype(c)
             transactions(c, server.redis)
             for (name, *_), got, want in zip(WATCH_CASES + [("two keys",), ("its own write",), ("no WATCH",),
