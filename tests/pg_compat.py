@@ -980,6 +980,151 @@ def network_addresses(dsadb):
     db.close()
 
 
+FILMS = """{ "favorites" : [
+   { "kind" : "comedy", "films" : [
+     { "title" : "Bananas", "director" : "Woody Allen"},
+     { "title" : "The Dinner Game", "director" : "Francis Veber" } ] },
+   { "kind" : "horror", "films" : [ { "title" : "Psycho", "director" : "Alfred Hitchcock" } ] },
+   { "kind" : "thriller", "films" : [ { "title" : "Vertigo", "director" : "Alfred Hitchcock" } ] },
+   { "kind" : "drama", "films" : [ { "title" : "Yojimbo", "director" : "Akira Kurosawa" } ] }
+  ] }"""
+
+SHELF = """{"favorites": [{"movies": [{"name": "One", "director": "John Doe"}, {"name": "Two", "director": "Don Joe"}],
+  "books": [{"name": "Mystery", "authors": [{"name": "Brown Dan"}]},
+            {"name": "Wonder", "authors": [{"name": "Jun Murakami"}, {"name":"Craig Doe"}]}]}]}"""
+
+
+def json_table(dsadb):
+    """JSON_TABLE as PostgreSQL 17 has it: its documentation's examples and
+    their tables, then each column's reading (JSON_VALUE's, JSON_QUERY's,
+    JSON_EXISTS's) with its ON EMPTY and ON ERROR, nested and sibling
+    paths, PASSING, parameters, LATERAL over a table, and JSON_TABLE in
+    UPDATE, DELETE, MERGE, INSERT ... SELECT and a view."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE my_films (js jsonb)", [])
+    case(db, "INSERT INTO my_films VALUES (?)", [], (FILMS,))
+    case(db, "SELECT jt.* FROM my_films, JSON_TABLE (js, '$.favorites[*]' COLUMNS (id FOR ORDINALITY, "
+             "kind text PATH '$.kind', title text PATH '$.films[*].title' WITH WRAPPER, "
+             "director text PATH '$.films[*].director' WITH WRAPPER)) AS jt",
+         [(1, "comedy", '["Bananas", "The Dinner Game"]', '["Woody Allen", "Francis Veber"]'),
+          (2, "horror", '["Psycho"]', '["Alfred Hitchcock"]'), (3, "thriller", '["Vertigo"]', '["Alfred Hitchcock"]'),
+          (4, "drama", '["Yojimbo"]', '["Akira Kurosawa"]')])
+    case(db, "SELECT jt.* FROM my_films, JSON_TABLE (js, '$.favorites[*] ? (@.films[*].director == $filter)' "
+             "PASSING 'Alfred Hitchcock' AS filter COLUMNS (id FOR ORDINALITY, kind text PATH '$.kind', "
+             "title text FORMAT JSON PATH '$.films[*].title' OMIT QUOTES, "
+             "director text PATH '$.films[*].director' KEEP QUOTES)) AS jt",
+         [(1, "horror", "Psycho", '"Alfred Hitchcock"'), (2, "thriller", "Vertigo", '"Alfred Hitchcock"')])
+    case(db, "SELECT jt.* FROM my_films, JSON_TABLE (js, '$.favorites[*] ? (@.films[*].director == $filter)' "
+             "PASSING 'Alfred Hitchcock' AS filter COLUMNS (id FOR ORDINALITY, kind text PATH '$.kind', "
+             "NESTED PATH '$.films[*]' COLUMNS (title text FORMAT JSON PATH '$.title' OMIT QUOTES, "
+             "director text PATH '$.director' KEEP QUOTES))) AS jt",
+         [(1, "horror", "Psycho", '"Alfred Hitchcock"'), (2, "thriller", "Vertigo", '"Alfred Hitchcock"')])
+    case(db, "SELECT jt.* FROM my_films, JSON_TABLE (js, '$.favorites[*]' COLUMNS (id FOR ORDINALITY, "
+             "kind text PATH '$.kind', NESTED PATH '$.films[*]' COLUMNS (title text FORMAT JSON PATH '$.title' "
+             "OMIT QUOTES, director text PATH '$.director' KEEP QUOTES))) AS jt",
+         [(1, "comedy", "Bananas", '"Woody Allen"'), (1, "comedy", "The Dinner Game", '"Francis Veber"'),
+          (2, "horror", "Psycho", '"Alfred Hitchcock"'), (3, "thriller", "Vertigo", '"Alfred Hitchcock"'),
+          (4, "drama", "Yojimbo", '"Akira Kurosawa"')])
+    case(db, "SELECT * FROM JSON_TABLE (CAST(? AS json), '$.favorites[*]' COLUMNS (user_id FOR ORDINALITY, "
+             "NESTED '$.movies[*]' COLUMNS (movie_id FOR ORDINALITY, mname text PATH '$.name', director text), "
+             "NESTED '$.books[*]' COLUMNS (book_id FOR ORDINALITY, bname text PATH '$.name', "
+             "NESTED '$.authors[*]' COLUMNS (author_id FOR ORDINALITY, author_name text PATH '$.name'))))",
+         [(1, 1, "One", "John Doe", None, None, None, None), (1, 2, "Two", "Don Joe", None, None, None, None),
+          (1, None, None, None, 1, "Mystery", 1, "Brown Dan"), (1, None, None, None, 2, "Wonder", 1, "Jun Murakami"),
+          (1, None, None, None, 2, "Wonder", 2, "Craig Doe")], (SHELF,))
+    # JSON_VALUE's reading: one scalar, its text cast; ON EMPTY and ON ERROR.
+    one = "SELECT * FROM JSON_TABLE('%s', '$' COLUMNS (%s))"
+    case(db, one % ('{"a": "x"}', "a int PATH '$.a' DEFAULT -1 ON ERROR, b int PATH '$.b' DEFAULT -2 ON EMPTY, "
+                    "c int PATH '$.c' DEFAULT -3 ON EMPTY DEFAULT -4 ON ERROR, "
+                    "d text PATH 'strict $.d' DEFAULT 'e' ON EMPTY DEFAULT 'f' ON ERROR, e text PATH '$.zz'"),
+         [(-1, -2, -3, "f", None)])
+    case(db, one % ('{"a": "x"}', "b int PATH '$.b' ERROR ON EMPTY"), [(None,)])
+    case(db, one % ('{"a": "x"}', "b int PATH '$.b' ERROR ON EMPTY DEFAULT 3 ON ERROR"), [(3,)])
+    case(db, one % ('{"a": "x"}', "b int PATH '$.b' ERROR ON EMPTY ERROR ON ERROR"),
+         'no SQL/JSON item found for specified path of column "b"')
+    case(db, one % ('{"a": "x"}', "a int PATH '$.a' ERROR ON ERROR"), "numeric")
+    case(db, one % ('{"a": [1, 2]}', "a int PATH '$.a[*]', b int PATH '$.a[1]'"), [(None, 2)])
+    case(db, one % ('{"a": [1, 2]}', "a int PATH '$.a[*]' ERROR ON ERROR"),
+         'JSON path expression for column "a" should return single scalar item')
+    case(db, one % ('{"a": {"b": 1}}', "a text PATH '$.a' ERROR ON ERROR"),
+         'JSON path expression for column "a" should return single scalar item')
+    case(db, one % ('{"a": null, "b": true, "c": "2024-01-02", "d": 2.5}',
+                    "a int, b boolean, c date, ct text PATH '$.c', bt text PATH '$.b', d numeric(4,2), "
+                    "s text PATH '$.c.size()', ab text PATH '$.a.type()'"),
+         [(None, True, "2024-01-02", "2024-01-02", "true", decimal.Decimal("2.50"), "1", "null")])
+    # JSON_QUERY's: FORMAT JSON, a wrapper, quotes, a json or jsonb type.
+    case(db, one % ('{"a": {"b": 1}, "s": "x"}', "a text PATH '$.a', aj jsonb PATH '$.a', at json PATH '$.a', "
+                    "ax text FORMAT JSON PATH '$.a', s text FORMAT JSON PATH '$.s', so text PATH '$.s' OMIT QUOTES, "
+                    "sk text PATH '$.s' KEEP QUOTES ON SCALAR STRING"),
+         [(None, '{"b": 1}', '{"b": 1}', '{"b": 1}', '"x"', "x", '"x"')])
+    case(db, one % ('{"a": [1, 2]}', "a jsonb PATH '$.a[*]', b jsonb PATH '$.a[*]' WITH WRAPPER, "
+                    "c jsonb PATH '$.a' WITH CONDITIONAL WRAPPER, d jsonb PATH '$.a[0]' WITH CONDITIONAL WRAPPER, "
+                    "e jsonb PATH '$.zz' EMPTY ARRAY ON EMPTY, f jsonb PATH '$.zz' EMPTY OBJECT ON EMPTY, "
+                    "g text PATH '$.a[*]' WITH UNCONDITIONAL ARRAY WRAPPER, h int[] PATH '$.a'"),
+         [(None, "[1, 2]", "[1, 2]", "[1]", "[]", "{}", "[1, 2]", [1, 2])])
+    case(db, one % ('{"a": [1, 2]}', "a jsonb PATH '$.a[*]' ERROR ON ERROR"),
+         'JSON path expression for column "a" should return single item without wrapper')
+    # JSON_EXISTS's.
+    case(db, one % ('{"x": 1}', "e1 int EXISTS PATH '$.x', e2 int EXISTS PATH '$.y', e3 text EXISTS PATH '$.x', "
+                    "e4 boolean EXISTS PATH 'strict $.y' TRUE ON ERROR, "
+                    "e5 boolean EXISTS PATH 'strict $.y' UNKNOWN ON ERROR, e6 boolean EXISTS PATH 'strict $.y'"),
+         [(1, 0, "true", True, None, False)])
+    case(db, one % ('{"x": 1}', "e boolean EXISTS PATH 'strict $.y' ERROR ON ERROR"), 'does not contain key "y"')
+    # The row path's errors: none by default (EMPTY ON ERROR), or reported.
+    case(db, "SELECT * FROM JSON_TABLE('[1, 2]', 'strict $.a' COLUMNS (a int PATH '$'))", [])
+    case(db, "SELECT * FROM JSON_TABLE('[1, 2]', 'strict $.a' COLUMNS (a int PATH '$') EMPTY ARRAY ON ERROR)", [])
+    case(db, "SELECT * FROM JSON_TABLE('[1, 2]', 'strict $.a' COLUMNS (a int PATH '$') ERROR ON ERROR)",
+         "can only be applied to an object")
+    case(db, "SELECT * FROM JSON_TABLE(NULL, '$[*]' COLUMNS (a int PATH '$'))", [])
+    # Names: the alias's columns, JSON_TABLE's own name, duplicates, nested.
+    case(db, "SELECT * FROM JSON_TABLE('[{\"a\":1},{\"a\":2}]', '$[*]' AS rows COLUMNS (a int)) AS t(z)",
+         [(1,), (2,)])
+    case(db, "SELECT json_table.a, json_table.\"B\", nested FROM JSON_TABLE('[{\"a\":1}]', '$[*]' "
+             "COLUMNS (a int, \"B\" text PATH '$.a', nested text PATH '$.a'))", [(1, "1", "1")])
+    case(db, "SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS (a int, a text))", "duplicate JSON_TABLE column name")
+    case(db, "SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (a text EMPTY ON EMPTY))", "invalid ON EMPTY behavior")
+    case(db, "SELECT * FROM JSON_TABLE('[]', '$' COLUMNS (a text EXISTS NULL ON ERROR))", "invalid ON ERROR behavior")
+    case(db, "SELECT * FROM JSON_TABLE('{\"a\": \"1\", \"b\": [1, 2]}', '$' COLUMNS (a int, "
+             "NESTED PATH '$.b[*]' COLUMNS (b int PATH '$', n FOR ORDINALITY), NESTED PATH '$.c[*]' COLUMNS "
+             "(c int PATH '$')))", [(1, 1, 1, None), (1, 2, 2, None)])
+    # Parameters keep their places: the context, PASSING, a DEFAULT.
+    case(db, "SELECT * FROM JSON_TABLE(?, '$[*] ? (@.a > $min)' PASSING ? AS min COLUMNS (a int, "
+             "b int PATH '$.b' DEFAULT ? ON EMPTY))", [(2, 7), (3, 9)], ('[{"a":1},{"a":2},{"a":3,"b":9}]', 1, 7))
+    # Over a table's rows, as LATERAL reads them.
+    case(db, "CREATE TABLE orders (id int, doc jsonb)", [])
+    case(db, "INSERT INTO orders VALUES (1, '{\"customer\": \"ann\", \"items\": [{\"sku\": \"a\", "
+             "\"qty\": 2, \"price\": \"1.50\"}, {\"sku\": \"b\", \"qty\": \"x\"}]}'), "
+             "(2, '{\"customer\": \"bob\", \"items\": []}'), (3, NULL), "
+             "(4, '{\"customer\": \"cy\", \"items\": [{\"sku\": \"c\", \"qty\": 1, \"price\": null}]}')",
+         [])
+    case(db, "SELECT o.id, j.* FROM orders o, JSON_TABLE(o.doc, '$.items[*]' COLUMNS (n FOR ORDINALITY, sku text, "
+             "qty int PATH '$.qty', price numeric(8,2) PATH '$.price')) AS j ORDER BY o.id, j.n",
+         [(1, 1, "a", 2, decimal.Decimal("1.50")), (1, 2, "b", None, None), (4, 1, "c", 1, None)])
+    case(db, "SELECT o.id, j.sku FROM orders o LEFT JOIN JSON_TABLE(o.doc, '$.items[*]' COLUMNS (sku text)) AS j "
+             "ON TRUE ORDER BY o.id, j.sku", [(1, "a"), (1, "b"), (2, None), (3, None), (4, "c")])
+    case(db, "SELECT o.id, j.* FROM orders o CROSS JOIN LATERAL JSON_TABLE(o.doc, '$' COLUMNS (customer text, "
+             "n int PATH '$.items.size()', has_items boolean EXISTS PATH '$.items[0]')) j ORDER BY o.id",
+         [(1, "ann", 2, True), (2, "bob", 0, False), (4, "cy", 1, True)])
+    case(db, "SELECT (SELECT string_agg(sku, ',') FROM JSON_TABLE(o.doc, '$.items[*]' COLUMNS (sku text))) "
+             "FROM orders o ORDER BY id", [("a,b",), (None,), (None,), ("c",)])
+    case(db, "CREATE VIEW skus AS SELECT o.id, j.sku FROM orders o, JSON_TABLE(o.doc, '$.items[*]' "
+             "COLUMNS (sku text)) j", [])
+    case(db, "SELECT * FROM skus ORDER BY 1, 2", [(1, "a"), (1, "b"), (4, "c")])
+    # In data changes.
+    case(db, "CREATE TABLE items (sku text PRIMARY KEY, qty int, at timestamp)", [])
+    case(db, "INSERT INTO items SELECT * FROM JSON_TABLE(?, '$[*]' COLUMNS (sku text, qty int, at timestamp))", [],
+         ('[{"sku": "a", "qty": 1, "at": "2024-01-02 03:04:05"}, {"sku": "b", "qty": 2}]',))
+    case(db, "UPDATE items SET qty = j.qty FROM JSON_TABLE('[{\"sku\": \"a\", \"qty\": 10}]', '$[*]' "
+             "COLUMNS (sku text, qty int)) j WHERE items.sku = j.sku", [])
+    case(db, "DELETE FROM items USING JSON_TABLE('[\"b\"]', '$[*]' COLUMNS (sku text PATH '$')) j "
+             "WHERE items.sku = j.sku", [])
+    case(db, "MERGE INTO items USING JSON_TABLE('[{\"sku\": \"a\", \"qty\": 7}, {\"sku\": \"c\", "
+             "\"qty\": 3}]', '$[*]' COLUMNS (sku text, qty int)) j ON items.sku = j.sku WHEN MATCHED THEN "
+             "UPDATE SET qty = j.qty WHEN NOT MATCHED THEN INSERT (sku, qty) VALUES (j.sku, j.qty)", [])
+    case(db, "SELECT sku, qty, at FROM items ORDER BY sku", [("a", 7, "2024-01-02 03:04:05"), ("c", 3, None)])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1333,6 +1478,7 @@ def main():
         structure_sample(dsadb, cli, work)
         contrib_functions(dsadb)
         network_addresses(dsadb)
+        json_table(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

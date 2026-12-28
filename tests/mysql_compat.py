@@ -15,6 +15,7 @@
 * Untyped string literals beside numbers, booleans, datetimes and intervals
   (comparisons, IN, BETWEEN, arithmetic, COALESCE, assignments), against
   the same queries written with typed literals.
+* JSON_TABLE's examples of MySQL's documentation.
 * A mysqldump file loaded through the command line tool.
 
 Usage: mysql_compat.py DSADB_MODULE.so DSADB_CLI
@@ -540,10 +541,40 @@ def dump(cli):
     return 2
 
 
+def json_table(dsadb):
+    """JSON_TABLE as MySQL's documentation shows it, "strings" and all."""
+    db = dsadb.connect()
+    db.execute("SET sql_mode = ''")
+    cases = [
+        ("""SELECT * FROM JSON_TABLE('[{"x":2,"y":"8"},{"x":"3","y":"7"},{"x":"4","y":6}]', "$[1]" COLUMNS(
+            xval VARCHAR(100) PATH "$.x", yval VARCHAR(100) PATH "$.y")) AS jt1""", [("3", "7")]),
+        ("""SELECT * FROM JSON_TABLE('[{"a":"3"},{"a":2},{"b":1},{"a":0},{"a":[1,2]}]', "$[*]" COLUMNS(
+            rowid FOR ORDINALITY, ac VARCHAR(100) PATH "$.a" DEFAULT '111' ON EMPTY DEFAULT '999' ON ERROR,
+            aj JSON PATH "$.a" DEFAULT '{"x": 333}' ON EMPTY, bx INT EXISTS PATH "$.b")) AS tt""",
+         [(1, "3", '"3"', 0), (2, "2", "2", 0), (3, "111", '{"x": 333}', 1), (4, "0", "0", 0),
+          (5, "999", "[1, 2]", 0)]),
+        ("""SELECT * FROM JSON_TABLE('[ {"a": 1, "b": [11,111]}, {"a": 2, "b": [22,222]}, {"a":3}]', '$[*]'
+            COLUMNS(a INT PATH '$.a', NESTED PATH '$.b[*]' COLUMNS (b INT PATH '$'))) AS jt WHERE b IS NOT NULL""",
+         [(1, 11), (1, 111), (2, 22), (2, 222)]),
+        ("""SELECT * FROM JSON_TABLE('[{"a": 1, "b": [11,111]}, {"a": 2, "b": [22,222]}]', '$[*]' COLUMNS(
+            a INT PATH '$.a', NESTED PATH '$.b[*]' COLUMNS (b1 INT PATH '$'),
+            NESTED PATH '$.b[*]' COLUMNS (b2 INT PATH '$'))) AS jt""",
+         [(1, 11, None), (1, 111, None), (1, None, 11), (1, None, 111), (2, 22, None), (2, 222, None),
+          (2, None, 22), (2, None, 222)]),
+    ]
+    for sql, want in cases:
+        got = db.execute(sql)
+        assert got == want, (sql, got, want)
+    db.execute("SET sql_mode = DEFAULT")
+    db.close()
+    return len(cases)
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
     checks = types_and_defaults(dsadb)
+    checks += json_table(dsadb)
     checks += on_update(dsadb)
     checks += comments_and_modes(dsadb)
     checks += foreign_keys(dsadb)

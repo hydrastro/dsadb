@@ -18879,6 +18879,8 @@ static db_derived_t *waldir_source(parser_t *p, char **alias)
 
 static int srf_name(const parser_t *p);
 static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out);
+static int json_table_follows(const parser_t *p);
+static db_derived_t *json_table_source(parser_t *p, char **alias_out);
 
 static void from_clause(parser_t *p)
 {
@@ -18906,6 +18908,17 @@ static void from_clause(parser_t *p)
         s->left_derived = graph_table_source(p, &s->alias);
         if (p->status != DB_OK) return;
         s->table_name = s->alias;
+    } else if (json_table_follows(p)) {
+        /* JSON_TABLE reads no other FROM item here, but may read the
+         * queries around this one. */
+        p->correlate = 1;
+        s->left_derived = json_table_source(p, &s->alias);
+        p->correlate = 0;
+        if (p->status != DB_OK) return;
+        s->table_name = s->alias;
+        s->left_refs = outer_operands(p, s->left_derived, NULL);
+        if (p->status != DB_OK) return;
+        if (!s->left_derived->correlated) s->left_refs = NULL;
     } else {
         db_table_t *function;
         function = table_function_follows(p);
@@ -19049,9 +19062,29 @@ static void from_clause(parser_t *p)
         }
         if (!comma) expect_keyword(p, "join");
         lateral = take_keyword(p, "lateral");
-        function = p->status == DB_OK ? table_function_follows(p) : NULL;
+        function = p->status == DB_OK && !json_table_follows(p) ? table_function_follows(p) : NULL;
         if (p->status != DB_OK) return;
-        if (function) {
+        if (json_table_follows(p)) {
+            /* JSON_TABLE reads the FROM items before it, as LATERAL does,
+             * but after RIGHT, FULL or NATURAL JOIN only the queries
+             * around. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            p->correlate = 1;
+            join.derived = json_table_source(p, &join.alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
+        } else if (function) {
             /* Its arguments read the FROM items before it, as LATERAL
              * does, but after RIGHT, FULL or NATURAL JOIN only the
              * queries around. */
@@ -20366,6 +20399,736 @@ static void srf_from(parser_t *p, const srf_item_t *srf, int from)
     p->status = q.status;
     p->queries = q.queries;
     while (p->status == DB_OK && p->token != TK_END && p->start < end) advance(p);
+}
+
+/* JSON_TABLE (SQL:2023 7.11, as PostgreSQL 17 has it): a derived table
+ * read from the items of a row path over a JSON document, written as the
+ * query that reads them with jsonb_path_query and its kin (lax and strict
+ * paths, filters, PASSING's variables).
+ *
+ * A column is JT_ORDINAL (FOR ORDINALITY), JT_VALUE (read as JSON_VALUE
+ * reads it), JT_QUERY (as JSON_QUERY: FORMAT JSON, a wrapper, a quotes
+ * clause, or a json, jsonb or array type) or JT_EXISTS (as JSON_EXISTS);
+ * its level is its NESTED path's, 0 the row path's. ON EMPTY and ON ERROR
+ * are JTB_NULL (the default), JTB_ERROR, JTB_DEFAULT, JTB_EMPTY_ARRAY or
+ * JTB_EMPTY_OBJECT; EXISTS's JTB_FALSE (its default), JTB_TRUE or
+ * JTB_UNKNOWN. */
+enum { JT_ORDINAL, JT_VALUE, JT_QUERY, JT_EXISTS };
+enum { JTB_NULL, JTB_ERROR, JTB_DEFAULT, JTB_EMPTY_ARRAY, JTB_EMPTY_OBJECT, JTB_TRUE, JTB_FALSE, JTB_UNKNOWN };
+
+#define JT_LEVELS 32
+#define JT_PASSING 32
+
+typedef struct jt_behavior {
+    int kind;
+    size_t start, end, slot;       /* DEFAULT's expression, kept as "dsadb jt p".e<slot>. */
+} jt_behavior_t;
+
+typedef struct jt_column {
+    int kind, level, omit_quotes;
+    int wrapper;                   /* 0 none, 1 WITH [UNCONDITIONAL], 2 WITH CONDITIONAL. */
+    char *name, *path;
+    size_t type_start, type_end;
+    jt_behavior_t on_empty, on_error;
+} jt_column_t;
+
+typedef struct json_table {
+    jt_column_t columns[DB_MAX_COLUMNS];
+    size_t count, level_count, passing_count, default_count;
+    int parent[JT_LEVELS];
+    char *path[JT_LEVELS];
+    size_t passing_start[JT_PASSING], passing_end[JT_PASSING];
+    int passing_json[JT_PASSING];
+    char *passing_name[JT_PASSING];
+    size_t context_start, context_end;
+    int error_on_error;
+} json_table_t;
+
+static int json_table_follows(const parser_t *p)
+{
+    return keyword(p, "json_table") && followed_by(p, TK_LPAREN, NULL);
+}
+
+/* An expression's span, up to a ',' or ')' at its depth, or there one of
+ * the words of stops ("format" only before "json"). */
+static void jt_span(parser_t *p, const char *const *stops, size_t *start, size_t *end)
+{
+    size_t depth, k;
+    *start = *end = p->start;
+    depth = 0;
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI) {
+        if (!depth && (p->token == TK_COMMA || p->token == TK_RPAREN)) break;
+        if (!depth && stops) {
+            for (k = 0; stops[k] && !keyword(p, stops[k]); k++) continue;
+            if (stops[k] && (strcmp(stops[k], "format") || followed_by(p, TK_NAME, "json"))) break;
+        }
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN) depth--;
+        *end = p->end;
+        advance(p);
+    }
+    if (p->status == DB_OK && *end == *start) parse_fail(p, DB_SYNTAX, "expected an expression");
+}
+
+/* [FORMAT JSON [ENCODING name]] after a value: 1 if there. */
+static int jt_format(parser_t *p)
+{
+    if (!keyword(p, "format") || !followed_by(p, TK_NAME, "json")) return 0;
+    advance(p);
+    advance(p);
+    if (take_keyword(p, "encoding")) (void)identifier(p);
+    return 1;
+}
+
+/* A path: a string literal's text. */
+static char *jt_path(parser_t *p)
+{
+    char *text;
+    if (p->status != DB_OK) return NULL;
+    if (p->token != TK_STRING || p->binary) {
+        parse_fail(p, DB_SYNTAX, "a JSON_TABLE path is a string literal");
+        return NULL;
+    }
+    text = token_text(p, NULL);
+    if (text) advance(p);
+    return text;
+}
+
+/* A behavior and the ON EMPTY or ON ERROR after it (*error 0 or 1); 0 if
+ * there is none here. */
+static int jt_behavior(parser_t *p, json_table_t *t, jt_behavior_t *b, int *error)
+{
+    static const char *const on[] = { "on", NULL };
+    parser_t look;
+    look = *p;
+    memset(b, 0, sizeof(*b));
+    if (take_keyword(&look, "error")) b->kind = JTB_ERROR;
+    else if (take_keyword(&look, "null")) b->kind = JTB_NULL;
+    else if (take_keyword(&look, "true")) b->kind = JTB_TRUE;
+    else if (take_keyword(&look, "false")) b->kind = JTB_FALSE;
+    else if (take_keyword(&look, "unknown")) b->kind = JTB_UNKNOWN;
+    else if (take_keyword(&look, "empty")) {
+        b->kind = take_keyword(&look, "object") ? JTB_EMPTY_OBJECT : JTB_EMPTY_ARRAY;
+        if (b->kind == JTB_EMPTY_ARRAY) (void)take_keyword(&look, "array");
+    } else if (take_keyword(&look, "default")) {
+        b->kind = JTB_DEFAULT;
+        jt_span(&look, on, &b->start, &b->end);
+        if (look.status != DB_OK) { p->status = look.status; return 0; }
+    } else return 0;
+    if (!take_keyword(&look, "on")) return 0;
+    if (take_keyword(&look, "empty")) *error = 0;
+    else if (take_keyword(&look, "error")) *error = 1;
+    else return 0;
+    if (b->kind == JTB_DEFAULT) b->slot = t->default_count++;
+    *p = look;
+    return 1;
+}
+
+static void jt_columns(parser_t *p, json_table_t *t, int level);
+
+/* The column's type's first word, lower-cased ("[]" after an array's). */
+static void jt_type(const parser_t *p, const jt_column_t *c, char *out, size_t size)
+{
+    size_t i, n;
+    n = 0;
+    for (i = c->type_start; i < c->type_end && n + 3 < size; i++) {
+        char ch;
+        ch = (char)lower_ascii((unsigned char)p->sql[i]);
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '_') break;
+        out[n++] = ch;
+    }
+    out[n] = '\0';
+    if (c->type_end > c->type_start && p->sql[c->type_end - 1] == ']') strcpy(out + n, "[]");
+}
+
+static int jt_text_type(const char *type)
+{
+    return !strcmp(type, "text") || !strcmp(type, "varchar") || !strcmp(type, "char") ||
+           !strcmp(type, "character") || !strcmp(type, "bpchar") || !strcmp(type, "name") ||
+           !strcmp(type, "nvarchar") || !strcmp(type, "nchar") || !strcmp(type, "string");
+}
+
+/* NESTED [PATH] path [AS name] COLUMNS (...), at level: 1 if there. */
+static int jt_nested(parser_t *p, json_table_t *t, int level)
+{
+    parser_t look;
+    int child;
+    if (!keyword(p, "nested")) return 0;
+    look = *p;
+    advance(&look);
+    if (keyword(&look, "path")) {
+        parser_t after;
+        after = look;
+        advance(&after);
+        if (after.token == TK_STRING) look = after;
+    }
+    if (look.token != TK_STRING) return 0;
+    *p = look;
+    if (t->level_count == JT_LEVELS) { parse_fail(p, DB_LIMIT, "too many NESTED paths"); return 1; }
+    child = (int)t->level_count++;
+    t->parent[child] = level;
+    t->path[child] = jt_path(p);
+    if (take_keyword(p, "as")) (void)identifier(p);
+    expect_keyword(p, "columns");
+    jt_columns(p, t, child);
+    return 1;
+}
+
+static void jt_column(parser_t *p, json_table_t *t, int level)
+{
+    static const char *const type_stops[] = { "format", "path", "exists", "with", "without", "keep", "omit",
+                                              "error", "null", "default", "empty", "true", "false", "unknown", NULL };
+    jt_column_t *c;
+    jt_behavior_t b;
+    char type[24];
+    int error, seen;
+    if (jt_nested(p, t, level)) return;
+    if (t->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many JSON_TABLE columns"); return; }
+    c = &t->columns[t->count++];
+    memset(c, 0, sizeof(*c));
+    c->level = level;
+    c->name = identifier(p);
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "for")) {
+        expect_keyword(p, "ordinality");
+        c->kind = JT_ORDINAL;
+        return;
+    }
+    /* The type runs to the first clause (WITH TIME ZONE is a type's). */
+    c->type_start = c->type_end = p->start;
+    while (p->status == DB_OK && p->token != TK_END && p->token != TK_COMMA && p->token != TK_RPAREN) {
+        size_t k;
+        if (p->token == TK_NAME && !p->quoted) {
+            for (k = 0; type_stops[k] && !keyword(p, type_stops[k]); k++) continue;
+            if (type_stops[k] && !((keyword(p, "with") || keyword(p, "without")) && followed_by(p, TK_NAME, "time")))
+                break;
+        }
+        if (p->token == TK_LPAREN) {
+            size_t depth;
+            depth = 0;
+            do {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                c->type_end = p->end;
+                advance(p);
+            } while (p->status == DB_OK && depth && p->token != TK_END);
+            continue;
+        }
+        c->type_end = p->end;
+        advance(p);
+    }
+    if (p->status != DB_OK) return;
+    if (c->type_end == c->type_start) { parse_fail(p, DB_SYNTAX, "expected a JSON_TABLE column's type"); return; }
+    jt_type(p, c, type, sizeof(type));
+    c->kind = !strcmp(type, "json") || !strcmp(type, "jsonb") || strstr(type, "[]") ? JT_QUERY : JT_VALUE;
+    if (take_keyword(p, "exists")) c->kind = JT_EXISTS;
+    else if (jt_format(p)) c->kind = JT_QUERY;
+    if (take_keyword(p, "path")) c->path = jt_path(p);
+    if (c->kind != JT_EXISTS && (keyword(p, "with") || keyword(p, "without"))) {
+        c->wrapper = keyword(p, "with");
+        advance(p);
+        if (c->wrapper && take_keyword(p, "conditional")) c->wrapper = 2;
+        else if (c->wrapper) (void)take_keyword(p, "unconditional");
+        (void)take_keyword(p, "array");
+        expect_keyword(p, "wrapper");
+        c->kind = JT_QUERY;
+    }
+    if (c->kind != JT_EXISTS && (keyword(p, "keep") || keyword(p, "omit"))) {
+        c->omit_quotes = keyword(p, "omit");
+        advance(p);
+        expect_keyword(p, "quotes");
+        if (take_keyword(p, "on")) {
+            expect_keyword(p, "scalar");
+            expect_keyword(p, "string");
+        }
+        c->kind = JT_QUERY;
+        if (c->omit_quotes && c->wrapper && p->status == DB_OK) {
+            parse_fail(p, DB_SYNTAX, "SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used");
+            return;
+        }
+    }
+    if (c->kind == JT_EXISTS) c->on_error.kind = JTB_FALSE;
+    seen = 0;
+    while (p->status == DB_OK && jt_behavior(p, t, &b, &error)) {
+        int allowed;
+        if (seen & (error ? 2 : 3)) { parse_fail(p, DB_SYNTAX, "expected optional ON EMPTY before ON ERROR"); return; }
+        seen |= error ? 2 : 1;
+        allowed = c->kind == JT_EXISTS ? error && (b.kind == JTB_ERROR || b.kind >= JTB_TRUE) :
+                  c->kind == JT_VALUE ? b.kind <= JTB_DEFAULT : b.kind <= JTB_EMPTY_OBJECT;
+        if (!allowed) {
+            p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start,
+                                      error ? "invalid ON ERROR behavior for a JSON_TABLE column" :
+                                      "invalid ON EMPTY behavior for a JSON_TABLE column");
+            return;
+        }
+        if (error) c->on_error = b;
+        else c->on_empty = b;
+    }
+    if (p->status == DB_OK && !c->path) {
+        /* The default path: the member named as the column is. */
+        size_t k, n;
+        c->path = (char *)db_arena_alloc(p->stmt, 2 * strlen(c->name) + 6);
+        if (!c->path) { p->status = db_alloc_error(p->stmt->db); return; }
+        strcpy(c->path, "$.\"");
+        for (k = 0, n = 3; c->name[k]; k++) {
+            if (c->name[k] == '"' || c->name[k] == '\\') c->path[n++] = '\\';
+            c->path[n++] = c->name[k];
+        }
+        c->path[n++] = '"';
+        c->path[n] = '\0';
+    }
+}
+
+static void jt_columns(parser_t *p, json_table_t *t, int level)
+{
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        jt_column(p, t, level);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* Whether a column of column_level is in level's subtree. */
+static int jt_under(const json_table_t *t, int level, int column_level)
+{
+    while (column_level >= 0) {
+        if (column_level == level) return 1;
+        column_level = t->parent[column_level];
+    }
+    return 0;
+}
+
+static void jt_text(const parser_t *p, text_buffer_t *b, size_t start, size_t end)
+{
+    text_add(b, p->sql + start, end - start);
+}
+
+/* "dsadb jt <kind><n>": a level's items with its columns' (r), its
+ * children's rows (c). */
+static void jt_alias(text_buffer_t *b, const char *kind, size_t n)
+{
+    char name[40];
+    sprintf(name, "\"dsadb jt %s%lu\"", kind, (unsigned long)n);
+    text_put(b, name);
+}
+
+static void jt_name(text_buffer_t *b, const char *prefix, size_t n)
+{
+    char name[24];
+    sprintf(name, "%s%lu", prefix, (unsigned long)n);
+    text_put(b, name);
+}
+
+/* The SQL type of a column's values. */
+static void jt_result_type(const parser_t *p, const jt_column_t *c, text_buffer_t *b)
+{
+    char type[24];
+    if (c->kind == JT_ORDINAL) { text_put(b, "INTEGER"); return; }
+    jt_type(p, c, type, sizeof(type));
+    if (c->kind == JT_QUERY && !strcmp(type, "jsonb")) text_put(b, "JSONB");
+    else if (c->kind == JT_QUERY && !strcmp(type, "json")) text_put(b, "TEXT");
+    else jt_text(p, b, c->type_start, c->type_end);
+}
+
+/* A behavior's value; ERROR's raises state with before "name" after. */
+static void jt_behave(const parser_t *p, const jt_column_t *c, const jt_behavior_t *x, text_buffer_t *b,
+                      const char *state, const char *before, const char *after)
+{
+    char message[200];
+    switch (x->kind) {
+    case JTB_ERROR:
+        sprintf(message, "%s\"%s\"%s", before, c->name, after);
+        text_put(b, "RAISE_ERROR('");
+        text_put(b, state);
+        text_put(b, "', ");
+        text_quoted(b, message, '\'');
+        text_put(b, ")");
+        return;
+    case JTB_DEFAULT:
+        text_put(b, "\"dsadb jt p\".");
+        jt_name(b, "e", x->slot);
+        return;
+    case JTB_EMPTY_ARRAY:
+    case JTB_EMPTY_OBJECT:
+        text_put(b, x->kind == JTB_EMPTY_ARRAY ? "CAST('[]' AS " : "CAST('{}' AS ");
+        jt_result_type(p, c, b);
+        text_put(b, ")");
+        return;
+    default: text_put(b, "NULL"); return;
+    }
+}
+
+/* Whether the column tells a path's error from its empty result: their
+ * values differ. */
+static int jt_flags_error(const jt_column_t *c)
+{
+    if (c->on_error.kind == JTB_ERROR || c->on_empty.kind == JTB_ERROR) return 0;
+    return !(c->on_empty.kind == c->on_error.kind && c->on_error.kind != JTB_DEFAULT);
+}
+
+/* The value when the path has no item: ON EMPTY's; ON ERROR's when
+ * ON EMPTY is ERROR and ON ERROR is not, as in PostgreSQL. */
+static void jt_empty(const parser_t *p, const jt_column_t *c, text_buffer_t *b)
+{
+    if (c->on_empty.kind == JTB_ERROR && c->on_error.kind != JTB_ERROR)
+        jt_behave(p, c, &c->on_error, b, "", "", "");
+    else jt_behave(p, c, &c->on_empty, b, "22035", "no SQL/JSON item found for specified path of column ", "");
+}
+
+/* The column's items: "dsadb jt r<level>".a<i>. */
+static void jt_items(const json_table_t *t, const jt_column_t *c, text_buffer_t *b)
+{
+    jt_alias(b, "r", (size_t)c->level);
+    text_put(b, ".");
+    jt_name(b, "a", (size_t)(c - t->columns));
+}
+
+/* A query column's JSON: its one item, or the items' array (WITH
+ * WRAPPER; CONDITIONAL: one array or object as it is). */
+static void jt_json(const json_table_t *t, const jt_column_t *c, text_buffer_t *b)
+{
+    if (c->wrapper == 1) jt_items(t, c, b);
+    else if (c->wrapper == 2) {
+        text_put(b, "CASE WHEN JSONB_ARRAY_LENGTH(");
+        jt_items(t, c, b);
+        text_put(b, ") = 1 AND JSONB_TYPEOF(");
+        jt_items(t, c, b);
+        text_put(b, " -> 0) IN ('object', 'array') THEN ");
+        jt_items(t, c, b);
+        text_put(b, " -> 0 ELSE ");
+        jt_items(t, c, b);
+        text_put(b, " END");
+    } else {
+        jt_items(t, c, b);
+        text_put(b, " -> 0");
+    }
+}
+
+/* The value's text cast to the column's type, a refused one ON ERROR's:
+ * a scalar's (query 0) or the JSON's, a string's own under OMIT QUOTES. */
+static void jt_cast(const parser_t *p, const json_table_t *t, const jt_column_t *c, text_buffer_t *b, int query)
+{
+    int fallback;
+    fallback = c->on_error.kind != JTB_ERROR && c->on_error.kind != JTB_NULL;
+    if (fallback) text_put(b, "COALESCE(");
+    text_put(b, c->on_error.kind == JTB_ERROR ? "CAST(" : "TRY_CAST(");
+    if (!query) {
+        jt_items(t, c, b);
+        text_put(b, " ->> 0");
+    } else if (c->omit_quotes) {
+        text_put(b, "CASE WHEN JSONB_TYPEOF(");
+        jt_json(t, c, b);
+        text_put(b, ") = 'string' THEN ");
+        jt_json(t, c, b);
+        text_put(b, " #>> '{}' ELSE CAST(");
+        jt_json(t, c, b);
+        text_put(b, " AS TEXT) END");
+    } else {
+        text_put(b, "CAST(");
+        jt_json(t, c, b);
+        text_put(b, " AS TEXT)");
+    }
+    text_put(b, " AS ");
+    jt_result_type(p, c, b);
+    text_put(b, ")");
+    if (fallback) {
+        text_put(b, ", ");
+        jt_behave(p, c, &c->on_error, b, "", "", "");
+        text_put(b, ")");
+    }
+}
+
+/* A column's value at its level's item. */
+static void jt_expression(const parser_t *p, const json_table_t *t, const jt_column_t *c, text_buffer_t *b)
+{
+    static const char *const scalar = " should return single scalar item";
+    char type[24];
+    if (c->kind == JT_ORDINAL) {
+        text_put(b, "CAST(");
+        jt_alias(b, "r", (size_t)c->level);
+        text_put(b, ".o AS INTEGER)");
+        return;
+    }
+    jt_type(p, c, type, sizeof(type));
+    if (c->kind == JT_EXISTS) {
+        /* JSON_EXISTS: a silent path's NULL is its error. */
+        text_put(b, "CAST(");
+        if (jt_text_type(type)) text_put(b, "CASE ");
+        if (c->on_error.kind == JTB_TRUE || c->on_error.kind == JTB_FALSE) text_put(b, "COALESCE(");
+        text_put(b, "JSONB_PATH_EXISTS(");
+        jt_alias(b, "r", (size_t)c->level);
+        text_put(b, ".v, ");
+        text_quoted(b, c->path, '\'');
+        text_put(b, c->on_error.kind == JTB_ERROR ? ", \"dsadb jt p\".x, FALSE)" : ", \"dsadb jt p\".x, TRUE)");
+        if (c->on_error.kind == JTB_TRUE) text_put(b, ", TRUE)");
+        else if (c->on_error.kind == JTB_FALSE) text_put(b, ", FALSE)");
+        if (jt_text_type(type)) text_put(b, " WHEN TRUE THEN 'true' WHEN FALSE THEN 'false' END");
+        text_put(b, " AS ");
+        jt_text(p, b, c->type_start, c->type_end);
+        text_put(b, ")");
+        return;
+    }
+    text_put(b, "CASE ");
+    if (jt_flags_error(c)) {
+        text_put(b, "WHEN ");
+        jt_alias(b, "r", (size_t)c->level);
+        text_put(b, ".");
+        jt_name(b, "f", (size_t)(c - t->columns));
+        text_put(b, " THEN ");
+        jt_behave(p, c, &c->on_error, b, "", "", "");
+        text_put(b, " ");
+    }
+    text_put(b, "WHEN JSONB_ARRAY_LENGTH(");
+    jt_items(t, c, b);
+    text_put(b, ") = 0 THEN ");
+    jt_empty(p, c, b);
+    if (c->kind == JT_QUERY) {
+        if (!c->wrapper) {
+            text_put(b, " WHEN JSONB_ARRAY_LENGTH(");
+            jt_items(t, c, b);
+            text_put(b, ") > 1 THEN ");
+            jt_behave(p, c, &c->on_error, b, "22034", "JSON path expression for column ",
+                      " should return single item without wrapper");
+        }
+        text_put(b, " ELSE ");
+        if (!strcmp(type, "jsonb") && !c->omit_quotes) jt_json(t, c, b);
+        else jt_cast(p, t, c, b, 1);
+        text_put(b, " END");
+        return;
+    }
+    /* JSON_VALUE: one scalar, its text cast to the type; JSON null NULL. */
+    text_put(b, " WHEN JSONB_ARRAY_LENGTH(");
+    jt_items(t, c, b);
+    text_put(b, ") > 1 THEN ");
+    jt_behave(p, c, &c->on_error, b, "22034", "JSON path expression for column ", scalar);
+    text_put(b, " ELSE CASE JSONB_TYPEOF(");
+    jt_items(t, c, b);
+    text_put(b, " -> 0) WHEN 'null' THEN NULL WHEN 'object' THEN ");
+    jt_behave(p, c, &c->on_error, b, "2203F", "JSON path expression for column ", scalar);
+    text_put(b, " WHEN 'array' THEN ");
+    jt_behave(p, c, &c->on_error, b, "2203F", "JSON path expression for column ", scalar);
+    text_put(b, " ELSE ");
+    jt_cast(p, t, c, b, 0);
+    text_put(b, " END END");
+}
+
+static void jt_from(const parser_t *p, const json_table_t *t, int level, text_buffer_t *b);
+
+/* The select list of level's rows: outermost, every column under its
+ * name; else those of the subtrees of its parent's children (c<i>),
+ * the ones of level's siblings NULL. */
+static void jt_select(const parser_t *p, const json_table_t *t, int level, int outermost, text_buffer_t *b)
+{
+    size_t i;
+    int first, parent;
+    first = 1;
+    parent = t->parent[level];
+    for (i = 0; i < t->count; i++) {
+        const jt_column_t *c;
+        c = &t->columns[i];
+        if (!outermost && (c->level == parent || !jt_under(t, parent, c->level))) continue;
+        if (!first) text_put(b, ", ");
+        first = 0;
+        if (!jt_under(t, level, c->level)) {
+            text_put(b, "CAST(NULL AS ");
+            jt_result_type(p, c, b);
+            text_put(b, ")");
+        } else if (c->level == level) jt_expression(p, t, c, b);
+        else {
+            jt_alias(b, "c", (size_t)level);
+            text_put(b, ".");
+            jt_name(b, "c", i);
+        }
+        text_put(b, " AS ");
+        if (outermost) text_quoted(b, c->name, '"');
+        else jt_name(b, "c", i);
+    }
+    if (first) text_put(b, "NULL AS \"dsadb jt none\"");
+}
+
+/* FROM level's items, with its columns' items read once each, and its
+ * children's rows LEFT JOINed: one child's after another's, as
+ * PostgreSQL's UNION of sibling paths. */
+static void jt_from(const parser_t *p, const json_table_t *t, int level, text_buffer_t *b)
+{
+    size_t k, i;
+    int children;
+    if (t->parent[level] < 0) {
+        /* The document, PASSING's variables and the DEFAULTs, once. */
+        text_put(b, "(SELECT CAST((");
+        jt_text(p, b, t->context_start, t->context_end);
+        text_put(b, ") AS JSONB) AS d, ");
+        if (!t->passing_count) text_put(b, "CAST('{}' AS JSONB)");
+        else {
+            text_put(b, "JSONB_BUILD_OBJECT(");
+            for (k = 0; k < t->passing_count; k++) {
+                if (k) text_put(b, ", ");
+                text_quoted(b, t->passing_name[k], '\'');
+                text_put(b, t->passing_json[k] ? ", CAST((" : ", (");
+                jt_text(p, b, t->passing_start[k], t->passing_end[k]);
+                text_put(b, t->passing_json[k] ? ") AS JSONB)" : ")");
+            }
+            text_put(b, ")");
+        }
+        text_put(b, " AS x");
+        for (i = 0; i < t->count; i++) {
+            const jt_behavior_t *x[2];
+            int side;
+            x[0] = &t->columns[i].on_empty;
+            x[1] = &t->columns[i].on_error;
+            for (side = 0; side < 2; side++) {
+                if (x[side]->kind != JTB_DEFAULT) continue;
+                text_put(b, ", CAST((");
+                jt_text(p, b, x[side]->start, x[side]->end);
+                text_put(b, ") AS ");
+                jt_result_type(p, &t->columns[i], b);
+                text_put(b, ") AS ");
+                jt_name(b, "e", x[side]->slot);
+            }
+        }
+        text_put(b, ") AS \"dsadb jt p\" CROSS JOIN LATERAL ");
+    }
+    /* The items, and the columns' items of each beside it. */
+    text_put(b, "(SELECT \"dsadb jt i\".v, \"dsadb jt i\".o");
+    for (i = 0; i < t->count; i++) {
+        const jt_column_t *c;
+        c = &t->columns[i];
+        if (c->level != level || (c->kind != JT_VALUE && c->kind != JT_QUERY)) continue;
+        text_put(b, ", JSONB_PATH_QUERY_ARRAY(\"dsadb jt i\".v, ");
+        text_quoted(b, c->path, '\'');
+        text_put(b, c->on_error.kind == JTB_ERROR ? ", \"dsadb jt p\".x, FALSE) AS " : ", \"dsadb jt p\".x, TRUE) AS ");
+        jt_name(b, "a", i);
+        if (jt_flags_error(c)) {
+            text_put(b, ", JSONB_PATH_EXISTS(\"dsadb jt i\".v, ");
+            text_quoted(b, c->path, '\'');
+            text_put(b, ", \"dsadb jt p\".x, TRUE) IS NULL AS ");
+            jt_name(b, "f", i);
+        }
+    }
+    text_put(b, " FROM JSONB_PATH_QUERY(");
+    if (t->parent[level] < 0) text_put(b, "\"dsadb jt p\".d");
+    else {
+        jt_alias(b, "r", (size_t)t->parent[level]);
+        text_put(b, ".v");
+    }
+    text_put(b, ", ");
+    text_quoted(b, t->path[level] ? t->path[level] : "$", '\'');
+    text_put(b, t->error_on_error ? ", \"dsadb jt p\".x, FALSE)" : ", \"dsadb jt p\".x, TRUE)");
+    text_put(b, " WITH ORDINALITY AS \"dsadb jt i\"(v, o)) AS ");
+    jt_alias(b, "r", (size_t)level);
+    children = 0;
+    for (k = 0; k < t->level_count; k++) {
+        if (t->parent[k] != level) continue;
+        text_put(b, children ? " UNION ALL SELECT " : " LEFT JOIN LATERAL (SELECT ");
+        children = 1;
+        jt_select(p, t, (int)k, 0, b);
+        text_put(b, " FROM ");
+        jt_from(p, t, (int)k, b);
+    }
+    if (children) {
+        text_put(b, ") AS ");
+        jt_alias(b, "c", (size_t)level);
+        text_put(b, " ON TRUE");
+    }
+}
+
+/* JSON_TABLE (context [FORMAT JSON], path [AS name] [PASSING value [FORMAT
+ * JSON] AS name, ...] COLUMNS (...) [{ERROR | EMPTY [ARRAY]} ON ERROR])
+ * [[AS] alias [(names)]]: as LATERAL, it reads the FROM items before it.
+ * The context, PASSING's values and the DEFAULTs (cast to their columns'
+ * types) are read once per row before it, in the order written, so
+ * parameters keep their places. */
+static db_derived_t *json_table_source(parser_t *p, char **alias_out)
+{
+    static const char *const context_stops[] = { "format", NULL };
+    static const char *const passing_stops[] = { "as", "format", NULL };
+    json_table_t *t;
+    text_buffer_t b;
+    parser_t q;
+    db_derived_t *d;
+    char *alias, *names[DB_MAX_COLUMNS];
+    size_t i, j, n;
+    t = (json_table_t *)db_alloc(p->stmt->db, sizeof(*t));
+    if (!t) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(t, 0, sizeof(*t));
+    advance(p);
+    expect(p, TK_LPAREN);
+    jt_span(p, context_stops, &t->context_start, &t->context_end);
+    (void)jt_format(p);
+    expect(p, TK_COMMA);
+    t->level_count = 1;
+    t->parent[0] = -1;
+    t->path[0] = jt_path(p);
+    if (take_keyword(p, "as")) (void)identifier(p);
+    if (take_keyword(p, "passing")) {
+        while (p->status == DB_OK) {
+            if (t->passing_count == JT_PASSING) { parse_fail(p, DB_LIMIT, "too many PASSING values"); break; }
+            jt_span(p, passing_stops, &t->passing_start[t->passing_count], &t->passing_end[t->passing_count]);
+            t->passing_json[t->passing_count] = jt_format(p);
+            expect_keyword(p, "as");
+            t->passing_name[t->passing_count++] = identifier(p);
+            if (p->token != TK_COMMA) break;
+            advance(p);
+        }
+    }
+    expect_keyword(p, "columns");
+    jt_columns(p, t, 0);
+    if (p->status == DB_OK && (keyword(p, "error") || keyword(p, "empty"))) {
+        t->error_on_error = take_keyword(p, "error");
+        if (!t->error_on_error) {
+            advance(p);
+            (void)take_keyword(p, "array");
+        }
+        expect_keyword(p, "on");
+        expect_keyword(p, "error");
+    }
+    expect(p, TK_RPAREN);
+    for (i = 0; p->status == DB_OK && i < t->count; i++)
+        for (j = 0; j < i; j++)
+            if (!strcmp(t->columns[i].name, t->columns[j].name)) {
+                p->status = db_fail_state(p->stmt->db, "42701", DB_SYNTAX, p->start,
+                                          "duplicate JSON_TABLE column name");
+                break;
+            }
+    for (i = 0; p->status == DB_OK && i + 1 < t->passing_count; i++)
+        for (j = i + 1; j < t->passing_count; j++)
+            if (!strcmp(t->passing_name[i], t->passing_name[j])) {
+                p->status = db_fail_state(p->stmt->db, "42712", DB_SYNTAX, p->start, "a PASSING name is given twice");
+                break;
+            }
+    if (p->status != DB_OK) { db_free(p->stmt->db, t); return NULL; }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "(SELECT ");
+    jt_select(p, t, 0, 1, &b);
+    text_put(&b, " FROM ");
+    jt_from(p, t, 0, &b);
+    text_put(&b, ")");
+    db_free(p->stmt->db, t);
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    q.correlate = 1;
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!alias) alias = db_arena_copy(p->stmt, "json_table", 10);
+    if (!alias) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    p->status = db_derived_schema(d, alias, names, n);
+    *alias_out = alias;
+    return p->status == DB_OK ? d : NULL;
 }
 
 /* ---- result column names, as PostgreSQL figures them ------------------------

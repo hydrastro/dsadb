@@ -5148,7 +5148,13 @@ static void test_syntax_extras(void)
         "SELECT CAST('10.' || CAST(id AS VARCHAR(3)) || '/16' AS inet), CAST('2001:db8::' || CAST(id AS VARCHAR(3)) "
         "AS inet), network(CAST('10.1.2.3/' || CAST(8 + id AS VARCHAR(3)) AS inet)), "
         "CAST('10.1.2.3/8' AS inet) >> CAST('10.' || CAST(id AS VARCHAR(3)) || '.0.1' AS inet), "
-        "CAST('08:00:2b:01:02:0' || CAST(id AS VARCHAR(1)) AS macaddr8) FROM h WHERE id < 4"
+        "CAST('08:00:2b:01:02:0' || CAST(id AS VARCHAR(1)) AS macaddr8) FROM h WHERE id < 4",
+        /* JSON_TABLE: each column's reading, nested and sibling paths. */
+        "SELECT h.id, j.* FROM h, JSON_TABLE('{\"a\": [{\"k\": ' || CAST(id AS VARCHAR(3)) || ', \"s\": \"' || "
+        "COALESCE(y, 'n') || '\", \"p\": [1, 2]}, {\"k\": \"x\"}]}', '$.a[*] ? (@.k != $no)' PASSING 9 AS no "
+        "COLUMNS (n FOR ORDINALITY, k INTEGER PATH '$.k' DEFAULT -1 ON ERROR, s TEXT, w JSONB PATH '$.p[*]' WITH "
+        "WRAPPER, q TEXT PATH '$.s' OMIT QUOTES, e BOOLEAN EXISTS PATH '$.s', NESTED PATH '$.p[*]' COLUMNS (v INTEGER "
+        "PATH '$'), NESTED PATH '$.s' COLUMNS (t TEXT PATH '$' DEFAULT 'none' ON EMPTY))) AS j WHERE h.id < 4"
     };
     db_config_init(&config);
     db = open_db(&config);

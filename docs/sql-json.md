@@ -78,9 +78,10 @@ SELECT body IS JSON OBJECT WITH UNIQUE KEYS FROM events;
 
 No implicit array wrapping or unwrapping, explicit SQL/JSON path modes,
 nonterminal wildcards, variables, filters, OMIT QUOTES, DEFAULT ... ON
-ERROR, JSON_TABLE, native JSON type, or JSON indexes are implemented
-by these query functions. This is partial SQL/JSON coverage; T821 remains unsupported
-in `INFORMATION_SCHEMA.SQL_FEATURES`.
+ERROR, native JSON type, or JSON indexes are implemented by these query
+functions; [JSON_TABLE](#json_table) reads PostgreSQL's jsonpath instead.
+This is partial SQL/JSON coverage; T821 remains unsupported in
+`INFORMATION_SCHEMA.SQL_FEATURES`.
 
 ## Constructing a JSON array from SQL scalars
 
@@ -420,6 +421,61 @@ the item, the order and the error:
 `tests/jsonpath.py` checks 853 paths over 29 documents, 135,000 answers
 in all, against PostgreSQL 16's (`tests/jsonpath_postgres16.txt`), and
 each path's text.
+
+### JSON_TABLE
+
+```sql
+SELECT o.id, j.* FROM orders o,
+  JSON_TABLE(o.doc, '$.items[*] ? (@.qty >= $min)' PASSING 2 AS min
+    COLUMNS (n FOR ORDINALITY,
+             sku text,
+             qty int PATH '$.qty' DEFAULT 0 ON ERROR,
+             tags jsonb PATH '$.tags[*]' WITH WRAPPER,
+             gift boolean EXISTS PATH '$.gift',
+             NESTED PATH '$.parts[*]' COLUMNS (part text PATH '$'))) AS j;
+```
+
+`JSON_TABLE` (SQL:2023, PostgreSQL 17) is a FROM item: a row for each
+item its row path finds in the document (jsonb, json or text), reading
+the FROM items before it as `LATERAL` does. Its paths are the jsonpath
+above (lax or strict, filters, `PASSING` values as `$name`), and its
+columns read the row's item as PostgreSQL's do:
+
+- `name FOR ORDINALITY`: the row's number, from 1 (each nested path
+  numbers its own rows).
+- `name type [PATH path]` reads as `JSON_VALUE`: the path's one scalar,
+  its text cast to the type, JSON null as NULL. No item takes the ON EMPTY
+  value; several items, an array or object, or a value the type refuses
+  take the ON ERROR one. The path defaults to `$."name"`.
+- With `FORMAT JSON`, `WITH [CONDITIONAL | UNCONDITIONAL] [ARRAY]
+  WRAPPER`, `KEEP` or `OMIT QUOTES`, or a json, jsonb or array type, it
+  reads as `JSON_QUERY`: the item's JSON, or the items' array with a
+  wrapper (`CONDITIONAL` leaves one array or object as it is); `OMIT
+  QUOTES` takes a string's own text.
+- `name type EXISTS [PATH path]`: whether the path finds an item, cast
+  to the type (text is `true` or `false`).
+- `ON EMPTY` and `ON ERROR` take `NULL` (the default), `ERROR` or
+  `DEFAULT expression`, and for `JSON_QUERY`'s reading `EMPTY [ARRAY]`
+  and `EMPTY OBJECT`; `EXISTS` takes `FALSE` (the default), `TRUE`,
+  `UNKNOWN` or `ERROR ON ERROR`. As in PostgreSQL, `ERROR ON EMPTY` gives
+  the ON ERROR value unless that is `ERROR` too.
+- `NESTED [PATH] path COLUMNS (...)`: the path's rows over each row's
+  item, joined to that row (no item: one row, their columns NULL).
+  Sibling paths give their rows one after the other, each with the
+  other's columns NULL.
+- After `COLUMNS`, `ERROR ON ERROR` reports the row path's errors;
+  `EMPTY [ARRAY] ON ERROR`, the default, gives no rows for them.
+
+The context, the `PASSING` values and the `DEFAULT` values are read once
+per row, in the order they are written, so parameters keep their places
+(`JSON_TABLE($1, ...)`). The errors are PostgreSQL's: 22035 for no item
+under `ERROR ON EMPTY`, 22034 for several, 2203F for an array or object
+where a scalar goes, the path's own (2203A for a missing key in strict
+mode), 42701 for a column named twice. Without an alias the table is
+named `json_table`. It works in views and in `UPDATE ... FROM`, `DELETE
+... USING`, `MERGE ... USING` and `INSERT ... SELECT`; the `PLAN` clause
+is not implemented. `tests/pg_compat.py` checks PostgreSQL's documented
+examples and their tables.
 
 ### An index for `@>`, `?`, `@?` and `@@`
 
