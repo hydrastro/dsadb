@@ -4405,8 +4405,10 @@ static db_status_t keep_versions(db_stmt_t *s, db_derived_t *d)
 }
 
 /* A table function's arguments, assigned to its parameters as a scalar
- * call assigns them; empty when RETURNS NULL ON NULL INPUT meets a NULL. */
-static db_status_t bind_table_call(db_stmt_t *s, db_derived_t *d, size_t offset, int *empty)
+ * call assigns them; empty when RETURNS NULL ON NULL INPUT meets a NULL.
+ * values, for an SQL/PSM body, takes them; NULL binds the body query's
+ * parameters. */
+static db_status_t bind_table_call(db_stmt_t *s, db_derived_t *d, size_t offset, int *empty, db_value_t *values)
 {
     const db_call_t *call;
     db_derived_t *a;
@@ -4432,10 +4434,18 @@ static db_status_t bind_table_call(db_stmt_t *s, db_derived_t *d, size_t offset,
             if (status != DB_OK) db_value_release(s->db, &value);
         }
         if (status != DB_OK) break;
+        if (values) {
+            values[i] = value;
+            continue;
+        }
         parameter = (db_parameter_t *)ds_vec_at(&d->query->parameters, i);
         db_value_release(s->db, &parameter->value);
         parameter->value = value;
         parameter->bound = 1;
+    }
+    if (values && (status != DB_OK || *empty)) {
+        size_t j;
+        for (j = 0; j < i; j++) db_value_release(s->db, &values[j]);
     }
     if (a) {
         clear_text_chunks(a->query);
@@ -4520,6 +4530,35 @@ static db_status_t time_bound(db_stmt_t *s, db_derived_t *d)
     return DB_OK;
 }
 
+/* A table function with an SQL/PSM body: its routine runs with the call's
+ * arguments, and each row it returns (RETURN NEXT, RETURN QUERY) is one of
+ * the derived table's, assigned to its RETURNS TABLE. */
+static db_status_t materialize_routine(db_stmt_t *s, db_derived_t *d, size_t offset)
+{
+    db_value_t args[DB_MAX_COLUMNS];
+    db_derived_sink_t sink;
+    db_status_t status;
+    size_t i;
+    int empty;
+    status = bind_table_call(s, d, offset, &empty, args);
+    if (status != DB_OK) return status;
+    if (empty) { d->ready = 1; return DB_OK; }
+    if (d->table && !ds_vec_size(&d->table->rows)) d->table->rows_in_blocks = 1;
+    sink.db = s->db;
+    sink.d = d;
+    sink.offset = offset;
+    status = db_table_function_run(s, d->call, args, derived_row, &sink);
+    for (i = 0; i < d->call->count; i++) db_value_release(s->db, &args[i]);
+    if (status != DB_OK) {
+        if (status != DB_CANCELLED && status != DB_NOMEM) db_function_error(s->db, d->call->name, offset);
+        clear_source(s->db, d);
+        return status;
+    }
+    tag_derived(d);
+    d->ready = 1;
+    return DB_OK;
+}
+
 static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offset)
 {
     db_status_t status;
@@ -4531,9 +4570,10 @@ static db_status_t materialize_source(db_stmt_t *s, db_derived_t *d, size_t offs
     if (d->match) return db_match_materialize(s, d);
     if (d->reach) return db_reach_materialize(s, d);
     if (d->file) return db_copy_read(s, d);
+    if (d->call && d->call->psm) return materialize_routine(s, d, offset);
     if (d->call) {
         int empty;
-        status = bind_table_call(s, d, offset, &empty);
+        status = bind_table_call(s, d, offset, &empty, NULL);
         if (status != DB_OK) return status;
         if (empty) { d->ready = 1; return DB_OK; }
     }

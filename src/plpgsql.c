@@ -74,6 +74,7 @@ typedef struct pl {
     size_t nloops;
     unsigned serial;
     int kind, found, handler, fetch, raises, performs, is_void;
+    int setof;                     /* RETURNS SETOF or TABLE: RETURN NEXT and RETURN QUERY give its rows. */
     db_plpgsql_trigger_t *trigger; /* A trigger function's: its table and TG_ values. */
     char top[80];                  /* The outermost block's label. */
     const char *state;
@@ -1613,7 +1614,53 @@ static void return_statement(pl_t *pl)
     size_t k, semi;
     k = ++pl->at;
     if (is(pl, k, "next") || is(pl, k, "query")) {
-        unsupported(pl, k, "RETURN NEXT and RETURN QUERY are not supported yet");
+        /* A row, or a query's rows, of the function's result; a variable
+         * of a row type returns its fields. */
+        const db_table_t *t;
+        int next;
+        next = is(pl, k, "next");
+        if (!pl->setof) {
+            fail(pl, k, "42804", next ? "cannot use RETURN NEXT in a non-SETOF function" :
+                                       "cannot use RETURN QUERY in a non-SETOF function");
+            return;
+        }
+        semi = scan_to(pl, k + 1, NULL, NULL);
+        if (!punct(pl, semi, ';')) { syntax(pl, semi); return; }
+        if (!next && semi == k + 1) { syntax(pl, semi); return; }
+        if (!next && is(pl, k + 1, "execute")) {
+            /* RETURN QUERY EXECUTE string [USING values]: a dynamic query. */
+            size_t end, using;
+            end = scan_to(pl, k + 2, "using", NULL);
+            if (end == k + 2) { syntax(pl, end); return; }
+            using = end;
+            if (is(pl, using, "using")) semi = scan_to(pl, using + 1, NULL, NULL);
+            else semi = end;
+            if (!punct(pl, semi, ';')) { syntax(pl, semi); return; }
+            put(pl, "RETURN QUERY EXECUTE IMMEDIATE ");
+            put_span(pl, k + 2, end);
+            if (is(pl, using, "using")) {
+                put(pl, " USING ");
+                put_span(pl, using + 1, semi);
+            }
+            put(pl, ";");
+            if (pl->found) put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT;");
+            pl->at = semi + 1;
+            return;
+        }
+        put(pl, next ? "RETURN NEXT " : "RETURN QUERY ");
+        t = next && semi == k + 2 ? var_rowtype(pl, k + 1) : NULL;
+        if (t) {
+            char name[64];
+            size_t i;
+            name_of(pl, k + 1, name, sizeof(name));
+            for (i = 0; i < table_width(t); i++) {
+                if (i) put(pl, ", ");
+                put_name(pl, name, table_column(t, i));
+            }
+        } else put_span(pl, k + 1, semi);
+        put(pl, ";");
+        if (!next && pl->found) put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT;");
+        pl->at = semi + 1;
         return;
     }
     semi = scan_to(pl, k, NULL, NULL);
@@ -1633,7 +1680,8 @@ static void return_statement(pl_t *pl)
         return;
     }
     if (semi == k) {
-        if (pl->kind == DB_PLPGSQL_FUNCTION) put(pl, "RETURN NULL;");
+        if (pl->setof) put(pl, "RETURN;");
+        else if (pl->kind == DB_PLPGSQL_FUNCTION) put(pl, "RETURN NULL;");
         else {
             put(pl, "LEAVE ");
             put(pl, pl->top);
@@ -1642,6 +1690,11 @@ static void return_statement(pl_t *pl)
     } else {
         if (pl->kind != DB_PLPGSQL_FUNCTION || pl->is_void) {
             fail(pl, k, "42804", "RETURN cannot have a parameter in a procedure or a function returning void");
+            return;
+        }
+        if (pl->setof) {
+            fail(pl, k, "42804", "RETURN cannot have a parameter in function returning set; use RETURN NEXT or "
+                                 "RETURN QUERY");
             return;
         }
         put(pl, "RETURN ");
@@ -2154,6 +2207,7 @@ static db_status_t translate(db_t *db, const char *body, size_t size, const char
     pl->trigger = trigger;
     pl->kind = kind & 3;
     pl->is_void = (kind & DB_PLPGSQL_VOID) != 0;
+    pl->setof = (kind & DB_PLPGSQL_SETOF) != 0;
     if (tokenize(pl)) {
         for (k = 0; k < pl->count; k++) {
             int dotted;

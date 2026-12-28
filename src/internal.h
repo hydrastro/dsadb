@@ -3966,6 +3966,7 @@ ds_vec_t *db_session_journal(db_session_t *s);
 #define DB_PLPGSQL_DO 2
 #define DB_PLPGSQL_TRIGGER 3
 #define DB_PLPGSQL_VOID 4              /* A function returning void: RETURN; and its end give NULL. */
+#define DB_PLPGSQL_SETOF 8             /* RETURNS SETOF or TABLE: RETURN NEXT and RETURN QUERY. */
 db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
                                  int kind, char **out);
 /* A trigger function's body for one trigger, or only its syntax when
@@ -4506,6 +4507,10 @@ typedef struct db_call {
 } db_call_t;
 /* The overload of a call the argument types (args' integers) fit best. */
 const db_call_t *db_overload(const db_call_t *call, const db_value_t *args);
+/* A table function with an SQL/PSM body: its routine run with args, each
+ * row RETURN NEXT or RETURN QUERY gives passed to sink (routine.c). */
+db_status_t db_table_function_run(struct db_stmt *s, db_call_t *call, db_value_t *args,
+                                  db_status_t (*sink)(void *user, const db_value_t *values), void *user);
 int db_is_function(const db_table_t *t);
 /* A stored function's signature, read again for information_schema. */
 typedef struct db_signature {
@@ -4667,7 +4672,10 @@ typedef struct db_frame {
 enum {
     PSM_BLOCK, PSM_SQL, PSM_SET, PSM_SELECT_INTO, PSM_IF, PSM_CASE, PSM_LOOP, PSM_WHILE, PSM_REPEAT,
     PSM_FOR, PSM_LEAVE, PSM_ITERATE, PSM_SIGNAL, PSM_RESIGNAL, PSM_CALL, PSM_OPEN, PSM_FETCH, PSM_CLOSE,
-    PSM_DIAGNOSTICS, PSM_HANDLER, PSM_CURSOR, PSM_VARIABLE, PSM_CONDITION, PSM_RETURN, PSM_EXECUTE
+    PSM_DIAGNOSTICS, PSM_HANDLER, PSM_CURSOR, PSM_VARIABLE, PSM_CONDITION, PSM_RETURN, PSM_EXECUTE,
+    /* A table function's RETURN NEXT [values] and RETURN QUERY query
+     * (PostgreSQL's): a row, or a query's rows, of its result. */
+    PSM_RETURN_NEXT, PSM_RETURN_QUERY
 };
 
 typedef struct db_psm {
@@ -4728,6 +4736,12 @@ typedef struct db_routine {
     size_t returns_count;          /* RETURN statements in the body. */
     size_t result_sets;            /* DYNAMIC RESULT SETS: the most it returns. */
     char *defaults[DB_MAX_COLUMNS]; /* Each parameter's DEFAULT value's text (T522, T523), or NULL. */
+    /* RETURNS TABLE with an SQL/PSM body: its columns, variables of the
+     * frame from table_slot on, which RETURN NEXT returns as a row. */
+    int table;
+    size_t table_count, table_slot;
+    char **table_names;
+    db_column_t *table_types;
 } db_routine_t;
 
 int db_is_procedure(const db_table_t *t);

@@ -447,11 +447,57 @@ def main():
     run("SELECT p.proname, l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang "
         "WHERE p.proname IN ('count_of', 'plain_sql') ORDER BY 1", [("count_of", "plpgsql"), ("plain_sql", "sql")])
 
+    # Set-returning functions: RETURNS TABLE and SETOF, RETURN NEXT, RETURN
+    # QUERY [EXECUTE], read in FROM or, of one column, in a select list.
+    run("CREATE TABLE staff (id int PRIMARY KEY, name text, dept int, salary int)")
+    run("INSERT INTO staff VALUES (1, 'ann', 10, 100), (2, 'bob', 10, 200), (3, 'cy', 20, 300)")
+    run("CREATE FUNCTION by_dept(d int) RETURNS TABLE (id int, name text) LANGUAGE plpgsql AS $$ BEGIN "
+        "RETURN QUERY SELECT e.id, e.name FROM staff e WHERE e.dept = d ORDER BY e.id; END $$")
+    run("SELECT * FROM by_dept(10)", [(1, "ann"), (2, "bob")])
+    run("SELECT b.name FROM by_dept(20) AS b", [("cy",)])
+    run("SELECT x.k, x.who FROM by_dept(10) AS x (k, who) WHERE x.k > 1", [(2, "bob")])
+    run("CREATE FUNCTION even_ones(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..n LOOP "
+        "IF i % 2 = 0 THEN RETURN NEXT i; END IF; END LOOP; RETURN; END $$")
+    run("SELECT * FROM even_ones(7)", [(2,), (4,), (6,)])
+    run("SELECT even_ones FROM even_ones(4)", [(2,), (4,)])
+    run("SELECT even_ones(5)", [(2,), (4,)])
+    run("SELECT x, even_ones(x) AS e FROM (VALUES (2), (4)) AS t (x) ORDER BY 1, 2", [(2, 2), (4, 2), (4, 4)])
+    run("SELECT d.dept, e.even_ones FROM (SELECT DISTINCT dept FROM staff) AS d, LATERAL even_ones(d.dept / 5) AS e "
+        "ORDER BY 1, 2", [(10, 2), (20, 2), (20, 4)])
+    run("CREATE FUNCTION rich(m int) RETURNS SETOF staff LANGUAGE plpgsql AS $$ DECLARE r staff%ROWTYPE; BEGIN "
+        "FOR r IN SELECT * FROM staff WHERE salary >= m ORDER BY id LOOP RETURN NEXT r; END LOOP; END $$")
+    run("SELECT id, name FROM rich(200)", [(2, "bob"), (3, "cy")])
+    run("CREATE FUNCTION rich2(m int) RETURNS SETOF staff LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "FOR r IN SELECT * FROM staff WHERE salary < m ORDER BY id LOOP RETURN NEXT r; END LOOP; END $$")
+    run("SELECT id FROM rich2(200)", [(1,)])
+    run("CREATE FUNCTION pair_rows(n int) RETURNS TABLE (a int, b text) LANGUAGE plpgsql AS $$ BEGIN "
+        "FOR i IN 1..n LOOP a := i; b := 'x' || i; RETURN NEXT; END LOOP; END $$")
+    run("SELECT * FROM pair_rows(3)", [(1, "x1"), (2, "x2"), (3, "x3")])
+    run("CREATE FUNCTION named_or_none(d int) RETURNS TABLE (n text) LANGUAGE plpgsql AS $$ BEGIN "
+        "RETURN QUERY SELECT name FROM staff WHERE dept = d ORDER BY name; IF NOT FOUND THEN RETURN NEXT 'none'; "
+        "END IF; END $$")
+    run("SELECT * FROM named_or_none(10)", [("ann",), ("bob",)])
+    run("SELECT * FROM named_or_none(99)", [("none",)])
+    run("CREATE FUNCTION dyn(col text, m int) RETURNS TABLE (id int, v text) LANGUAGE plpgsql AS $$ BEGIN "
+        "RETURN QUERY EXECUTE format('SELECT id, %I FROM staff WHERE salary >= $1 ORDER BY id', col) USING m; END $$")
+    run("SELECT * FROM dyn('name', 200)", [(2, "bob"), (3, "cy")])
+    run("CREATE FUNCTION squares(n int) RETURNS SETOF int AS $$ SELECT x * x FROM generate_series(1, n) AS g (x) $$ "
+        "LANGUAGE sql")
+    run("SELECT squares(3)", [(1,), (4,), (9,)])
+    fails("SELECT pair_rows(2)", "42804", "several columns")
+    fails("CREATE FUNCTION notset() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "42804",
+          "RETURN NEXT or RETURN QUERY")
+    fails("CREATE FUNCTION notset() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; END $$",
+          "42804", "non-SETOF")
+    run("CREATE FUNCTION wide() RETURNS TABLE (a int) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY EXECUTE "
+        "'SELECT 1, 2'; END $$")
+    fails("SELECT * FROM wide()", "42601", "one column per column")
+
     # What is refused, and syntax errors.
     fails("DO $$ BEGIN SELECT 1; END $$", "42601", "no destination")
     fails("DO $$ DECLARE r nosuch%ROWTYPE; BEGIN NULL; END $$", "42P01", "%ROWTYPE")
     fails("DO $$ DECLARE r record; BEGIN SELECT 1, 2 INTO r; END $$", "0A000", "record")
-    fails("DO $$ BEGIN RETURN NEXT 1; END $$", "0A000", "RETURN NEXT")
+    fails("DO $$ BEGIN RETURN NEXT 1; END $$", "42804", "RETURN NEXT")
     fails("DO $$ BEGIN x := ; END $$", "42601", "syntax error")
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")
     fails("DO $$ BEGIN EXIT; END $$", "42601", "outside a loop")

@@ -346,9 +346,15 @@ no data, as any function here; procedures and DO blocks may. A
 handler does not undo what its block changed before the error, which
 PostgreSQL's does. Parameters may have defaults (`b int DEFAULT 10` or
 `b int = 10`), and calls may name their arguments (`f(b => 1, a => 2)`,
-or `:=`), as for any routine. Not done yet: `RETURN NEXT` and `RETURN
-QUERY`, other records than a FOR loop's and those of one table, a
-variable's `%TYPE`, and cursor arguments and `OPEN ... FOR`.
+or `:=`), as for any routine. Set-returning functions, `RETURNS TABLE
+(...)` and `RETURNS SETOF type` (a table's or view's row, or one column
+named after the function), return rows with `RETURN NEXT [value]`, `RETURN
+QUERY query` and `RETURN QUERY EXECUTE string [USING values]`, and are
+read in FROM or, of one column, in a select list (see [table
+functions](sql.md#table-functions)); `RETURN NEXT r` of a record or
+`%ROWTYPE` returns its fields. Not done yet: other records than a FOR
+loop's and those of one table, `SETOF record`, a variable's `%TYPE`, and
+cursor arguments and `OPEN ... FOR`.
 
 ### Trigger functions
 

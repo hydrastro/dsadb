@@ -1124,6 +1124,32 @@ def rules(folder):
     ok("SELECT step FROM rungs(skip => 2) ORDER BY 1", [(3,), (4,)])
     ok("SELECT step FROM TABLE (rungs(1, skip => 1))", [(2,)])
     fails("SELECT step FROM rungs(nope => 1)", "42601")
+    # Table functions with SQL/PSM bodies: RETURN NEXT returns the table's
+    # columns as their variables hold them, or the values given, or a FOR
+    # loop's row; RETURN QUERY a query's rows; RETURN alone ends them.
+    ok("CREATE FUNCTION tri(n INTEGER) RETURNS TABLE (k INTEGER, total INTEGER) BEGIN "
+       "DECLARE i INTEGER DEFAULT 1; SET total = 0; WHILE i <= n DO SET k = i; SET total = total + i; RETURN NEXT; "
+       "SET i = i + 1; END WHILE; END")
+    ok("SELECT * FROM tri(4)", [(1, 1), (2, 3), (3, 6), (4, 10)])
+    ok("SELECT t.total FROM tri(3) AS t WHERE t.k = 2", [(3,)])
+    ok("SELECT * FROM tri(0)", [])
+    ok("SELECT * FROM tri(NULL)", [])
+    ok("CREATE FUNCTION above(m INTEGER) RETURNS TABLE (step INTEGER, label VARCHAR(10)) READS SQL DATA BEGIN "
+       "RETURN QUERY SELECT step, 'rung' FROM ladder WHERE step > m ORDER BY step; "
+       "IF m < 0 THEN RETURN; END IF; RETURN NEXT 0, 'floor'; END")
+    ok("SELECT * FROM above(2)", [(3, "rung"), (4, "rung"), (0, "floor")])
+    ok("SELECT COUNT(*) FROM above(-1)", [(4,)])
+    ok("CREATE FUNCTION doubled_steps() RETURNS TABLE (d INTEGER) READS SQL DATA BEGIN "
+       "FOR r AS SELECT step * 2 AS twice FROM ladder ORDER BY step DO RETURN NEXT r; END FOR; END")
+    ok("SELECT * FROM doubled_steps()", [(8,), (6,), (4,), (2,)][::-1])
+    ok("SELECT l.step, t.k FROM ladder AS l, LATERAL tri(l.step) AS t WHERE t.total > 5 ORDER BY 1, 2",
+       [(3, 3), (4, 3), (4, 4)])
+    ok("SELECT * FROM TABLE (tri(2)) AS x (a, b)", [(1, 1), (2, 3)])
+    fails("CREATE FUNCTION bad() RETURNS TABLE (v INTEGER) BEGIN RETURN 1; END", "42601")
+    fails("CREATE FUNCTION bad() RETURNS TABLE (v INTEGER) BEGIN RETURN NEXT 1, 2; END", "42601")
+    fails("CREATE FUNCTION bad() RETURNS INTEGER BEGIN RETURN NEXT 1; END", "42601")
+    fails("CREATE FUNCTION bad(v INTEGER) RETURNS TABLE (v INTEGER) BEGIN RETURN NEXT 1; END", "42P13")
+    fails("SELECT tri(2)", "42804")
     # Procedures: IN and INOUT parameters (T522, T523), not OUT ones.
     ok("CREATE TABLE notes (m VARCHAR(10), n INTEGER)")
     ok("CREATE PROCEDURE scribble(IN m VARCHAR(10), IN n INTEGER DEFAULT 1) BEGIN INSERT INTO notes VALUES (m, n); END")

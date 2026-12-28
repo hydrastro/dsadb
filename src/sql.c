@@ -6793,6 +6793,66 @@ static db_derived_t *table_body(parser_t *p, function_def_t *def, const char *sq
     return p->status == DB_OK ? d : NULL;
 }
 
+static void type_sql(const db_column_t *c, char *out);
+
+/* A table function with an SQL/PSM body: the rows its routine returns as
+ * the derived table is materialized (db.c, routine.c), of the declared
+ * columns renamed as the call says. Its query, of NULLs, only types them. */
+static db_derived_t *routine_table(parser_t *p, function_def_t *def, char *alias, char **names, size_t given)
+{
+    parser_t q;
+    text_buffer_t b;
+    db_derived_t *d, **tail;
+    db_column_t columns[DB_MAX_COLUMNS];
+    char type[256], *text;
+    size_t i;
+    d = (db_derived_t *)db_arena_alloc(p->stmt, sizeof(*d));
+    if (d) d->call = (db_call_t *)db_arena_alloc(p->stmt, sizeof(*d->call));
+    if (!d || !d->call) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "SELECT ");
+    for (i = 0; i < def->table_count; i++) {
+        type_sql(&def->table_types[i], type);
+        text_put(&b, i ? ", CAST(NULL AS " : "CAST(NULL AS ");
+        text_put(&b, type);
+        text_put(&b, ")");
+    }
+    text = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    tail = &p->stmt->sources;
+    while (*tail) tail = &(*tail)->next;
+    *tail = d;
+    d->preceding = ds_vec_size(&p->stmt->parameters);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.closed = 1;
+    advance(&q);
+    nested_query(&q, &d->query, 0);
+    p->queries = q.queries;
+    if (q.status != DB_OK) { p->status = q.status; return NULL; }
+    d->parameters = 0;
+    d->kind = SOURCE_TABLE;
+    for (i = 0; i < def->table_count; i++) {
+        columns[i] = def->table_types[i];
+        columns[i].name = given ? names[i] : def->table_names[i];
+        columns[i].domain = NULL;
+        columns[i].not_null = columns[i].has_default = columns[i].clock_default = 0;
+    }
+    p->status = db_make_table(p->stmt->db, alias, columns, def->table_count, &d->table);
+    d->call->name = def->name;
+    d->call->psm = 1;
+    /* Its compiled routine is the statement's until it resets. */
+    d->call->next_psm = p->stmt->psm_calls;
+    p->stmt->psm_calls = d->call;
+    return p->status == DB_OK ? d : NULL;
+}
+
 /* The statement compiled this view or function: replacing or dropping it
  * detaches the entry, which the statement notices before it runs again. */
 static void depend(parser_t *p, db_table_t *t)
@@ -8015,6 +8075,59 @@ static char *trigger_function(parser_t *p, const char *body, size_t at, size_t o
     return out;
 }
 
+/* RETURNS SETOF type, at the word SETOF and up to end, as RETURNS TABLE:
+ * a table's or view's columns, or one column of the type named after the
+ * function, as PostgreSQL names it. */
+static void setof_table(parser_t *p, text_buffer_t *b, size_t at, size_t end)
+{
+    parser_t look, q;
+    db_table_t **found, *t;
+    db_column_t *c;
+    const char *key;
+    char *name, fname[64], type[256];
+    size_t start, stop, i;
+    look = *p;
+    copy_identifier(&look, fname);
+    while (look.status == DB_OK && look.token == TK_DOT) {
+        advance(&look);
+        copy_identifier(&look, fname);
+    }
+    if (look.status != DB_OK) { p->status = look.status; return; }
+    look = *p;
+    look.position = at;
+    advance(&look);
+    advance(&look);
+    start = look.start;
+    for (stop = end; stop > start && space((unsigned char)p->sql[stop - 1]); stop--) {}
+    t = NULL;
+    q = look;
+    name = relation_name(&q, NULL);
+    if (q.status == DB_OK && q.start >= stop && name) {
+        key = name;
+        found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+        t = found ? *found : NULL;
+        if (t && (db_is_function(t) || db_is_domain(t) || t->sequence || db_is_trigger(t) || db_is_module(t) ||
+                  db_is_schema(t) || !ds_vec_size(&t->columns)))
+            t = NULL;
+    } else if (q.status != DB_OK) db_clear_error(p->stmt->db);
+    text_put(b, "TABLE (");
+    if (t) {
+        for (i = 0; i < ds_vec_size(&t->columns); i++) {
+            c = (db_column_t *)ds_vec_at(&t->columns, i);
+            if (i) text_put(b, ", ");
+            text_quoted(b, c->name, '"');
+            text_put(b, " ");
+            type_sql(c, type);
+            text_put(b, type);
+        }
+    } else {
+        text_quoted(b, fname, '"');
+        text_put(b, " ");
+        text_add(b, p->sql + start, stop - start);
+    }
+    text_put(b, ")");
+}
+
 /* Whether a parameter between open and close has no name, its type alone,
  * as PostgreSQL allows. */
 static int unnamed_parameters(parser_t *p, size_t open, size_t close)
@@ -8042,15 +8155,15 @@ static char *postgres_function(parser_t *p)
 {
     parser_t look;
     text_buffer_t b, traits;
-    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at, trigger_at;
+    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at, trigger_at, setof_at;
     char *body, *out;
-    int foreign, returns_seen, in_head, plpgsql;
+    int foreign, returns_seen, in_head, plpgsql, table;
     look = *p;
     depth = 0;
     foreign = 0;
     returns_seen = 0;
-    plpgsql = 0;
-    open = close = body_at = void_at = trigger_at = DB_NONE;
+    plpgsql = table = 0;
+    open = close = body_at = void_at = trigger_at = setof_at = DB_NONE;
     in_head = 1;
     head_end = DB_NONE;
     body = NULL;
@@ -8084,6 +8197,8 @@ static char *postgres_function(parser_t *p)
                 advance(&type);
                 if (keyword(&type, "void")) void_at = type.start;
                 else if (keyword(&type, "trigger")) trigger_at = type.start;
+                else if (keyword(&type, "setof")) setof_at = type.start;
+                else if (keyword(&type, "table")) table = 1;
             }
             advance(&look);
             continue;
@@ -8182,6 +8297,7 @@ static char *postgres_function(parser_t *p)
                                   "a trigger function is written in PL/pgSQL (LANGUAGE plpgsql)");
         goto none;
     }
+    if (setof_at != DB_NONE) foreign = 1;
     if (!foreign || head_end == DB_NONE) goto none;
     if (plpgsql && trigger_at != DB_NONE) {
         out = trigger_function(p, body, body_at, open, close, &traits);
@@ -8204,13 +8320,16 @@ static char *postgres_function(parser_t *p)
             text_add(&b, p->sql + close + 1, void_at - close - 1);
             text_put(&b, "INTEGER");
             text_add(&b, p->sql + void_at + 4, head_end - void_at - 4);
+        } else if (setof_at != DB_NONE) {
+            text_add(&b, p->sql + close + 1, setof_at - close - 1);
+            setof_table(p, &b, setof_at, head_end);
         } else text_add(&b, p->sql + close + 1, head_end - close - 1);
         text_add(&b, traits.data ? traits.data : "", traits.size);
         db_free(p->stmt->db, traits.data);
         text_put(&b, " LANGUAGE PLPGSQL ");
         if (p->status == DB_OK)
-            plpgsql_body(p, body, body_at, names, n, DB_PLPGSQL_FUNCTION | (void_at != DB_NONE ? DB_PLPGSQL_VOID : 0),
-                         &b);
+            plpgsql_body(p, body, body_at, names, n, DB_PLPGSQL_FUNCTION | (void_at != DB_NONE ? DB_PLPGSQL_VOID : 0) |
+                         (setof_at != DB_NONE || table ? DB_PLPGSQL_SETOF : 0), &b);
         if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
         if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
         out = db_arena_copy(p->stmt, b.data, b.size);
@@ -8223,7 +8342,10 @@ static char *postgres_function(parser_t *p)
         char *names[DB_MAX_COLUMNS];
         text_add(&b, p->sql + p->start, open - p->start);
         plpgsql_params(p, open, close, &b, names);
-        text_add(&b, p->sql + close + 1, head_end - close - 1);
+        if (setof_at != DB_NONE && setof_at > close) {
+            text_add(&b, p->sql + close + 1, setof_at - close - 1);
+            setof_table(p, &b, setof_at, head_end);
+        } else text_add(&b, p->sql + close + 1, head_end - close - 1);
     } else text_add(&b, p->sql + p->start, head_end - p->start);
     text_add(&b, traits.data ? traits.data : "", traits.size);
     db_free(p->stmt->db, traits.data);
@@ -8384,9 +8506,6 @@ static void create_function(parser_t *p)
     begin = p->start;
     function_signature(p, def);
     if (p->status == DB_OK) check_defaults(p, def->name, p->sql, def, 0);
-    if (p->status == DB_OK && def->table && def->compound) {
-        parse_fail(p, DB_SYNTAX, "a table function's body is RETURN TABLE (query)"); return;
-    }
     if (p->status == DB_OK && def->compound) {
         /* An SQL/PSM body: its syntax now, its statements when it is created. */
         db_routine_t *r;
@@ -8408,11 +8527,21 @@ static void create_function(parser_t *p)
             return;
         }
         while (p->status == DB_OK && p->token != TK_END) advance(p);
-        memset(&column, 0, sizeof(column));
-        column = def->returns;
-        column.name = "result";
-        column.domain = NULL;
-        add_column(p, &column);
+        if (def->table) {
+            /* RETURN NEXT and RETURN QUERY give rows of these columns. */
+            size_t i;
+            for (i = 0; i < def->table_count && p->status == DB_OK; i++) {
+                column = def->table_types[i];
+                column.domain = NULL;
+                add_column(p, &column);
+            }
+        } else {
+            memset(&column, 0, sizeof(column));
+            column = def->returns;
+            column.name = "result";
+            column.domain = NULL;
+            add_column(p, &column);
+        }
         p->stmt->view_text = text;
         return;
     }
@@ -16842,7 +16971,8 @@ static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alia
     depend(p, entry);
     db_require(p->stmt, entry->name, NULL, PRIV_EXECUTE);
     if (p->status != DB_OK) return NULL;
-    d = table_body(p, def, q.sql, q.size, *alias, names, given);
+    d = def->compound ? routine_table(p, def, *alias, names, given) :
+        table_body(p, def, q.sql, q.size, *alias, names, given);
     if (!d) {
         if (p->status != DB_NOMEM) db_function_error(p->stmt->db, entry->name, start);
         return NULL;
@@ -19557,7 +19687,8 @@ static void star_modifiers(parser_t *p, db_projection_t *projection)
 typedef struct srf_item {
     size_t start, end;             /* The call's text (9: its argument's). */
     int kind;                      /* 1 UNNEST, 2 GENERATE_SERIES, 3 STRING_TO_TABLE, 4 to 6 JSONB's,
-                                    * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES, 9 _pg_expandarray. */
+                                    * 7 REGEXP_SPLIT_TO_TABLE, 8 REGEXP_MATCHES, 9 _pg_expandarray,
+                                    * 10 a table function of one column (SETOF type). */
     int parameters;                /* The call has parameters. */
 } srf_item_t;
 
@@ -19682,6 +19813,8 @@ static int expand_projection(parser_t *p, srf_item_t *srf, db_projection_t *proj
     return p->status == DB_OK ? 1 : -1;
 }
 
+static db_table_t *table_function_follows(parser_t *p);
+
 /* The item at p, when it is a set-returning call alone: 1 with its
  * projection reading the lateral item, 0 when it is not, -1 on an error. */
 static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *projection)
@@ -19692,6 +19825,18 @@ static int srf_projection(parser_t *p, srf_item_t *srf, db_projection_t *project
     kind = expand_projection(p, srf, projection);
     if (kind) return kind;
     kind = srf_name(p);
+    if (!kind && p->token == TK_NAME && !keyword(p, "table") && followed_by(p, TK_LPAREN, NULL)) {
+        /* A table function of one column, PostgreSQL's SETOF type, read
+         * in a select list as its column. */
+        db_table_t *f;
+        f = table_function_follows(p);
+        if (p->status != DB_OK) return -1;
+        if (f && ds_vec_size(&f->columns) != 1) {
+            p->status = db_fail(p->stmt->db, DB_TYPE, p->start, "a table function of several columns is read in FROM");
+            return -1;
+        }
+        if (f) kind = 10;
+    }
     if (!kind || !followed_by(p, TK_LPAREN, NULL)) return 0;
     look = *p;
     start = look.start;
@@ -24412,6 +24557,43 @@ typedef struct psm_parse {
 } psm_parse_t;
 
 static db_psm_t *psm_statement(psm_parse_t *m);
+static size_t psm_targets(psm_parse_t *m, db_psm_t *n);
+
+/* EXECUTE IMMEDIATE's value, up to PostgreSQL's INTO targets (into) and
+ * USING values; 0 with an error. */
+static int execute_spans(psm_parse_t *m, db_psm_t *n, int into)
+{
+    parser_t *p;
+    size_t parens, cases;
+    p = m->p;
+    n->start = p->start;
+    parens = cases = 0;
+    while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_SEMI && !parens)) {
+        if (p->token == TK_LPAREN) parens++;
+        else if (p->token == TK_RPAREN && parens) parens--;
+        else if (keyword(p, "case")) cases++;
+        else if (keyword(p, "end") && cases) cases--;
+        else if (!parens && !cases && (keyword(p, "into") || keyword(p, "using") || keyword(p, "end"))) break;
+        advance(p);
+    }
+    n->end = p->start;
+    while (n->end > n->start && space((unsigned char)p->sql[n->end - 1])) n->end--;
+    if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a statement"); return 0; }
+    if (p->status == DB_OK && into && take_keyword(p, "into")) {
+        /* The first row; NULLs for none (row_into's 3). */
+        n->into_mode = 3;
+        if (!psm_targets(m, n)) return 0;
+    }
+    if (p->status == DB_OK && take_keyword(p, "using")) {
+        n->start2 = p->start;
+        n->end2 = scan_span(p, 0, 1);
+        if (p->status == DB_OK && n->end2 == n->start2) {
+            parse_fail(p, DB_SYNTAX, "expected a value");
+            return 0;
+        }
+    }
+    return p->status == DB_OK;
+}
 
 static db_psm_t *psm_new(psm_parse_t *m, int kind)
 {
@@ -25229,9 +25411,32 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         if (!m->r->function) { parse_fail(p, DB_SYNTAX, "RETURN ends a function; a procedure uses LEAVE"); return NULL; }
         advance(p);
         n->kind = PSM_RETURN;
+        if (m->r->table && take_keyword(p, "next")) n->kind = PSM_RETURN_NEXT;
+        else if (m->r->table && take_keyword(p, "query")) n->kind = PSM_RETURN_QUERY;
+        else if (keyword(p, "next") || keyword(p, "query")) {
+            parse_fail(p, DB_SYNTAX, "RETURN NEXT and RETURN QUERY return rows of a table function"); return NULL;
+        }
+        if (n->kind == PSM_RETURN_QUERY && take_keyword(p, "execute")) {
+            /* RETURN QUERY EXECUTE [IMMEDIATE] value [USING values], as
+             * PostgreSQL's: a dynamic query's rows (run_dynamic). */
+            (void)take_keyword(p, "immediate");
+            n->kind = PSM_EXECUTE;
+            n->flag = 1;
+            if (!execute_spans(m, n, 0)) return NULL;
+            m->r->returns_count++;
+            return p->status == DB_OK ? n : NULL;
+        }
         n->start = p->start;
         n->end = scan_span(p, 0, 1);
-        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a value"); return NULL; }
+        if (p->status == DB_OK && n->end == n->start && n->kind != PSM_RETURN_NEXT && !m->r->table) {
+            parse_fail(p, DB_SYNTAX, "expected a value"); return NULL;
+        }
+        if (p->status == DB_OK && n->end == n->start && n->kind == PSM_RETURN_QUERY) {
+            parse_fail(p, DB_SYNTAX, "expected a query"); return NULL;
+        }
+        if (p->status == DB_OK && n->end != n->start && n->kind == PSM_RETURN && m->r->table) {
+            parse_fail(p, DB_SYNTAX, "a table function returns rows with RETURN NEXT or RETURN QUERY"); return NULL;
+        }
         m->r->returns_count++;
     } else if (keyword(p, "create") || keyword(p, "drop") || keyword(p, "alter") || keyword(p, "grant") ||
                keyword(p, "revoke") || keyword(p, "comment")) {
@@ -25249,36 +25454,7 @@ static db_psm_t *psm_statement(psm_parse_t *m)
             parse_fail(p, DB_SYNTAX, "a routine runs dynamic SQL with EXECUTE IMMEDIATE"); return NULL;
         }
         n->kind = PSM_EXECUTE;
-        n->start = p->start;
-        {
-            /* PostgreSQL's INTO targets and USING values may follow. */
-            size_t parens, cases;
-            parens = cases = 0;
-            while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_SEMI && !parens)) {
-                if (p->token == TK_LPAREN) parens++;
-                else if (p->token == TK_RPAREN && parens) parens--;
-                else if (keyword(p, "case")) cases++;
-                else if (keyword(p, "end") && cases) cases--;
-                else if (!parens && !cases && (keyword(p, "into") || keyword(p, "using") || keyword(p, "end"))) break;
-                advance(p);
-            }
-            n->end = p->start;
-            while (n->end > n->start && space((unsigned char)p->sql[n->end - 1])) n->end--;
-        }
-        if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a statement"); return NULL; }
-        if (p->status == DB_OK && take_keyword(p, "into")) {
-            /* The first row; NULLs for none (row_into's 3). */
-            n->into_mode = 3;
-            if (!psm_targets(m, n)) return NULL;
-        }
-        if (p->status == DB_OK && take_keyword(p, "using")) {
-            n->start2 = p->start;
-            n->end2 = scan_span(p, 0, 1);
-            if (p->status == DB_OK && n->end2 == n->start2) {
-                parse_fail(p, DB_SYNTAX, "expected a value");
-                return NULL;
-            }
-        }
+        if (!execute_spans(m, n, 1)) return NULL;
     } else if (keyword(p, "commit") || keyword(p, "rollback") || keyword(p, "start") || keyword(p, "savepoint") ||
                keyword(p, "release")) {
         parse_fail(p, DB_SYNTAX, "a routine cannot end or start transactions"); return NULL;
@@ -25356,13 +25532,35 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
         m.scope = v;
     }
     out->params = (db_psm_var_t *)m.scope;
+    if (q.status == DB_OK && out->function && def->table && def->compound) {
+        /* RETURNS TABLE's columns: variables RETURN NEXT returns. */
+        size_t j;
+        out->table = 1;
+        out->table_count = def->table_count;
+        out->table_names = def->table_names;
+        out->table_types = def->table_types;
+        out->table_slot = out->slots;
+        for (i = 0; q.status == DB_OK && i < def->table_count; i++) {
+            for (j = 0; j < def->count; j++)
+                if (!strcmp(def->names[j], def->table_names[i]))
+                    q.status = db_fail_state(db, "42P13", DB_CONSTRAINT, 0,
+                                             "a table function's column has a parameter's name");
+            v = q.status == DB_OK ? (db_psm_var_t *)psm_array(&m, 1, sizeof(*v)) : NULL;
+            if (!v) break;
+            strcpy(v->name, def->table_names[i]);
+            v->type = def->table_types[i];
+            v->slot = out->slots++;
+            v->outer = m.scope;
+            m.scope = v;
+        }
+    }
     if (q.status == DB_OK && body) {
         if (q.token == TK_END) q.status = db_fail(db, DB_SYNTAX, q.start, "expected a procedure body");
         else out->body = psm_statement(&m);
         if (q.status == DB_OK && q.token == TK_SEMI) advance(&q);
         if (q.status == DB_OK && q.token != TK_END)
             q.status = db_fail(db, DB_SYNTAX, q.start, "a routine body is one statement; use BEGIN ... END");
-        if (q.status == DB_OK && out->function && !out->returns_count)
+        if (q.status == DB_OK && out->function && !out->table && !out->returns_count)
             q.status = db_fail(db, DB_SYNTAX, 0, "a function needs a RETURN statement");
     }
     if (q.status != DB_OK) {

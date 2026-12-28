@@ -7127,6 +7127,20 @@ static void test_sql_functions(void)
                                   "ORDER BY tag(id)", 0);
     failures += sweep(db, &fault, "SELECT * FROM information_schema.routines, information_schema.parameters", 0);
     scalar(db, "SELECT CAST(SUM(add(id, v)) AS INT) FROM t", DB_INTEGER, 20100 + 400);
+    /* Defaults and named arguments; table functions with SQL/PSM bodies,
+     * whose routines run as their rows are read. */
+    execute(db, "CREATE FUNCTION greet(k INT, word TEXT DEFAULT 'hi') RETURNS TEXT RETURN word || CAST(k AS TEXT)");
+    execute(db, "CREATE FUNCTION upto(n INT, step INT DEFAULT 1) RETURNS TABLE (k INT, w TEXT) READS SQL DATA BEGIN "
+                "DECLARE i INT DEFAULT 1; WHILE i <= n DO SET k = i; SET w = greet(i); RETURN NEXT; "
+                "SET i = i + step; END WHILE; RETURN QUERY SELECT id, w FROM t WHERE id > 198; END");
+    execute(db, "CREATE FUNCTION evens(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..n LOOP "
+                "IF i % 2 = 0 THEN RETURN NEXT i; END IF; END LOOP; RETURN QUERY EXECUTE 'SELECT $1 * 100' "
+                "USING n; END $$");
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM upto(5, step => 2)", DB_INTEGER, 5);
+    failures += sweep(db, &fault, "SELECT greet(1), greet(word => 'yo', k => 2), u.w FROM upto(3) AS u", 0);
+    failures += sweep(db, &fault, "SELECT t.id, e.evens FROM t, LATERAL evens(t.v) AS e WHERE t.id < 6", 0);
+    failures += sweep(db, &fault, "SELECT evens(4)", 0);
+    scalar(db, "SELECT CAST(SUM(evens) AS INT) FROM evens(4)", DB_INTEGER, 406);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
     /* Functions survive the log, a checkpoint and reopening. */

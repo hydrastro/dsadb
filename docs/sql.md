@@ -3238,6 +3238,33 @@ operations, derived tables and other table functions over the
 parameters. information_schema.routines shows data_type `TABLE`, and
 information_schema.parameters lists the columns as OUT.
 
+```sql
+CREATE FUNCTION running(n INTEGER) RETURNS TABLE (k INTEGER, total INTEGER)
+BEGIN
+  DECLARE i INTEGER DEFAULT 1;
+  SET total = 0;
+  WHILE i <= n DO
+    SET k = i; SET total = total + i;
+    RETURN NEXT;                         -- the columns as they are now
+    SET i = i + 1;
+  END WHILE;
+  RETURN QUERY SELECT 0, SUM(pay) FROM emp;  -- a query's rows
+END;
+SELECT * FROM running(3);
+```
+
+The body may also be an SQL/PSM compound statement, with PostgreSQL's
+RETURN NEXT and RETURN QUERY: the table's columns are variables of the
+body, and `RETURN NEXT` returns them as a row, `RETURN NEXT values`
+those values, `RETURN NEXT r` the row of an enclosing `FOR r AS query`
+loop, `RETURN QUERY query` the query's rows and `RETURN QUERY EXECUTE
+value [USING values]` a dynamic query's; `RETURN` alone ends the rows,
+as does the end of the body. ROW_COUNT counts the rows RETURN QUERY
+returned. The routine runs when the call's rows are read, again when its
+arguments change. A table function of one column may also be called in
+a select list, as PostgreSQL's set-returning functions are: each row of
+the other items repeats for each of its rows.
+
 Set operation inputs read the queries around the compound too:
 `EXISTS (SELECT ... WHERE x = t.a UNION SELECT ... WHERE y = t.b)`
 correlates, as do INTERSECT, EXCEPT, grouping sets and recursive arms.

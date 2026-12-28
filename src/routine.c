@@ -63,6 +63,9 @@ typedef struct run {
     int returned, busy;
     unsigned long opened;          /* Cursors opened so far: their order. */
     db_result_set_t *results;      /* WITH RETURN cursors left open, newest first. */
+    /* A table function's rows, as RETURN NEXT and RETURN QUERY give them. */
+    db_status_t (*sink)(void *user, const db_value_t *values);
+    void *sink_user;
     char keybuf[72];
     db_routine_t routine;          /* What r points to, for a cached function. */
     size_t into_changes;           /* The rows row_into's statement changed. */
@@ -373,6 +376,32 @@ static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads)
     return DB_OK;
 }
 
+/* RETURN NEXT r, where r names an enclosing FOR r AS query loop: that
+ * loop, whose row it returns; NULL for values. */
+static db_psm_t *loop_named(run_t *x, const db_psm_t *n)
+{
+    const db_psm_var_t *v;
+    const char *t;
+    char name[64];
+    size_t i, k;
+    t = x->r->text;
+    for (i = n->start; i < n->end && isspace((unsigned char)t[i]); i++) {}
+    k = 0;
+    if (i < n->end && t[i] == '"') {
+        for (i++; i < n->end && t[i] != '"' && k < sizeof(name) - 1; i++) name[k++] = t[i];
+        if (i == n->end) return NULL;
+        i++;
+    } else
+        for (; i < n->end && (isalnum((unsigned char)t[i]) || t[i] == '_') && k < sizeof(name) - 1; i++)
+            name[k++] = (char)tolower((unsigned char)t[i]);
+    name[k] = '\0';
+    while (i < n->end && isspace((unsigned char)t[i])) i++;
+    if (!k || i != n->end) return NULL;
+    for (v = n->scope; v; v = v->outer)
+        if (v->loop && v->loop->kind == PSM_FOR && !strcmp(v->label, name)) return v->loop;
+    return NULL;
+}
+
 /* A node's statement, prepared the first time it runs. */
 static db_status_t prepare_node(run_t *x, db_psm_t *n)
 {
@@ -414,12 +443,43 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
             status = prepare_text(x, n->scope, text_of(x, "SELECT ", n->start2, n->end2, "", 0, 0, ""), &n->using);
         return status;
     case PSM_RETURN:
+        if (x->r->table) return DB_OK;
         status = prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
         if (status == DB_OK) {
             int type;
             type = ((db_projection_t *)ds_vec_at(&n->stmt->projections, 0))->program->type;
             if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->returns.type))
                 status = db_fail(x->db, DB_TYPE, 0, "RETURN value type differs from the function's");
+        }
+        if (status == DB_OK) status = access_check(x, n->stmt, 1);
+        return status;
+    case PSM_RETURN_NEXT: case PSM_RETURN_QUERY:
+        /* A row of the table's columns: the values given, a FOR loop's
+         * row, or a query's. */
+        if (n->kind == PSM_RETURN_NEXT && n->start == n->end) return DB_OK;
+        if (n->kind == PSM_RETURN_NEXT && (n->target = loop_named(x, n)) != NULL) {
+            status = prepare_node(x, n->target);
+            if (status == DB_OK && n->target->column_count != x->r->table_count)
+                status = db_fail(x->db, DB_SYNTAX, 0, "RETURN NEXT needs one value per column of the function's table");
+            for (i = 0; status == DB_OK && i < x->r->table_count; i++) {
+                int type;
+                type = (int)n->target->columns[i].type.type;
+                if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->table_types[i].type))
+                    status = db_fail(x->db, DB_TYPE, 0, "a returned row's type differs from the function's table");
+            }
+            return status;
+        }
+        status = prepare_text(x, n->scope, text_of(x, n->kind == PSM_RETURN_NEXT ? "SELECT " : "", n->start, n->end,
+                                                   "", 0, 0, ""), &n->stmt);
+        if (status == DB_OK && (n->stmt->kind != ST_SELECT || db_column_count(n->stmt) != x->r->table_count))
+            status = db_fail(x->db, DB_SYNTAX, 0, n->kind == PSM_RETURN_NEXT ?
+                             "RETURN NEXT needs one value per column of the function's table" :
+                             "RETURN QUERY needs a query of one column per column of the function's table");
+        for (i = 0; status == DB_OK && i < x->r->table_count; i++) {
+            int type;
+            type = ((db_projection_t *)ds_vec_at(&n->stmt->projections, i))->program->type;
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->table_types[i].type))
+                status = db_fail(x->db, DB_TYPE, 0, "a returned row's type differs from the function's table");
         }
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
         return status;
@@ -911,6 +971,8 @@ static char *dollar_markers(db_t *db, const char *sql, size_t **order, size_t *c
     return out;
 }
 
+static db_status_t sink_rows(run_t *x, db_stmt_t *s, size_t *rows);
+
 static db_status_t run_dynamic(run_t *x, db_psm_t *n)
 {
     db_value_t value;
@@ -953,8 +1015,13 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
         status = db_fail_state(x->db, "42601", DB_SYNTAX, 0, "INTO used with a command that cannot return data");
     else if (n->target_count && db_column_count(s) != n->target_count)
         status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
+    else if (n->flag == 1 && (s->kind != ST_SELECT || db_column_count(s) != x->r->table_count))
+        status = db_fail(x->db, DB_SYNTAX, 0,
+                         "RETURN QUERY needs a query of one column per column of the function's table");
+    else if (n->flag == 1 && !x->sink)
+        status = db_fail(x->db, DB_STATE, 0, "a table function's rows are read in FROM");
     /* PL/pgSQL drops a query's rows; SQL/PSM's dynamic statement is none. */
-    else if (!n->target_count && db_column_count(s) && !x->r->plpgsql)
+    else if (!n->target_count && n->flag != 1 && db_column_count(s) && !x->r->plpgsql)
         status = db_fail(x->db, DB_SYNTAX, 0, "a query in a routine needs INTO or a cursor");
     if (status == DB_OK) status = access_check(x, s, 1);
     if (status == DB_OK && n->using) {
@@ -979,7 +1046,12 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
         db_reset(n->using);
     }
     db_free(x->db, order);
-    if (status == DB_OK && n->target_count) {
+    if (status == DB_OK && n->flag == 1) {
+        /* RETURN QUERY EXECUTE: the query's rows are the function's. */
+        size_t rows;
+        status = sink_rows(x, s, &rows);
+        x->row_count = status == DB_OK ? rows : 0;
+    } else if (status == DB_OK && n->target_count) {
         status = row_into(x, s, n->targets, n->target_count, n->into_mode);
         if (status == DB_OK && s->kind != ST_SELECT) x->row_count = x->into_changes;
         x->changed += s->kind != ST_SELECT && status == DB_OK ? x->into_changes : 0;
@@ -1028,6 +1100,51 @@ static db_status_t run_call(run_t *x, db_psm_t *n)
 }
 
 /* A statement that can raise a condition; handlers see what it raised. */
+/* RETURN NEXT and RETURN QUERY: rows of a table function's result, for
+ * the derived table that reads it. RETURN NEXT without values returns the
+ * table's columns as their variables hold them; ROW_COUNT counts a
+ * query's rows. */
+/* A query's rows, each to the table function's sink. */
+static db_status_t sink_rows(run_t *x, db_stmt_t *s, size_t *rows)
+{
+    const db_batch_t *batch;
+    db_value_t row[DB_MAX_COLUMNS];
+    db_status_t status;
+    size_t i, r;
+    *rows = 0;
+    status = db_raw_bits(s, DB_RAW_REALS | DB_RAW_VALUES);
+    if (status == DB_OK) status = db_execute(s);
+    while (status == DB_OK) {
+        status = db_next(s, &batch);
+        if (status != DB_ROW) break;
+        status = DB_OK;
+        for (r = 0; status == DB_OK && r < batch->row_count; r++) {
+            for (i = 0; status == DB_OK && i < x->r->table_count; i++)
+                status = db_vector_cell(x->db, &batch->columns[i], r, &row[i]);
+            if (status == DB_OK) status = x->sink(x->sink_user, row);
+            ++*rows;
+        }
+    }
+    return status == DB_DONE ? DB_OK : status;
+}
+
+static db_status_t return_rows(run_t *x, db_psm_t *n)
+{
+    db_value_t row[DB_MAX_COLUMNS];
+    db_status_t status;
+    size_t i, rows;
+    if (!x->sink) return db_fail(x->db, DB_STATE, 0, "a table function's rows are read in FROM");
+    if (n->target) {
+        for (i = 0; i < x->r->table_count; i++) row[i] = x->frame.values[n->target->columns[i].slot];
+        return x->sink(x->sink_user, row);
+    }
+    if (!n->stmt) return x->sink(x->sink_user, x->frame.values + x->r->table_slot);
+    status = sink_rows(x, n->stmt, &rows);
+    db_reset(n->stmt);
+    if (n->kind == PSM_RETURN_QUERY) x->row_count = rows;
+    return status;
+}
+
 static db_status_t leaf(run_t *x, db_psm_t *n)
 {
     db_value_t value;
@@ -1085,12 +1202,14 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
         return set_diagnostics(x, n);
     case PSM_RETURN:
         db_value_release(x->db, &x->result);
-        status = single_value(x, n->stmt, &x->result);
+        if (n->stmt) status = single_value(x, n->stmt, &x->result);
         if (status != DB_OK) return status;
         x->returned = 1;
         x->control = RETURNING;
         x->target = NULL;
         return DB_OK;
+    case PSM_RETURN_NEXT: case PSM_RETURN_QUERY:
+        return return_rows(x, n);
     default:
         return DB_OK;
     }
@@ -1748,6 +1867,67 @@ db_status_t db_function_run(db_stmt_t *s, db_call_t *call, db_value_t *args, db_
     if (status == DB_OK && !x->returned)
         status = fail_state(x, "2F005", DB_STATE, "function executed no return statement");
     if (status == DB_OK && x->result.type != DB_NULL) status = db_copy_cell(db, &call->result, &x->result, out);
+    x->busy = 0;
+    if ((struct db_run *)x != call->cache) {
+        run_free(x);
+        db_routine_free(db, &x->routine);
+        db_value_release(db, &x->result);
+        db_free(db, x);
+    }
+    return status;
+}
+
+/* A table function with an SQL/PSM body (RETURNS TABLE): the routine runs
+ * with the call's arguments, each row it returns going to sink. */
+db_status_t db_table_function_run(db_stmt_t *s, db_call_t *call, db_value_t *args,
+                                  db_status_t (*sink)(void *user, const db_value_t *values), void *user)
+{
+    db_t *db;
+    db_table_t **found;
+    const char *key;
+    run_t *x;
+    db_frame_t *frame;
+    db_status_t status;
+    size_t i;
+    db = s->db;
+    if (db->call_depth >= 32) return db_fail(db, DB_LIMIT, 0, "routine calls nest too deeply");
+    x = (run_t *)call->cache;
+    if (x && !x->busy) run_reset(x);
+    else {
+        key = call->name;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+        if (!found || !db_is_function(*found) || db_is_procedure(*found))
+            return db_fail(db, DB_NOT_FOUND, 0, "unknown function");
+        x = (run_t *)db_calloc(db, 1, sizeof(*x));
+        if (!x) return db_alloc_error(db);
+        status = run_new(db, (*found)->name, (*found)->view_text, &x->routine, x);
+        if (status == DB_OK && (!x->r->body || !x->r->table))
+            status = db_fail(db, DB_CORRUPT, 0, "not an SQL/PSM table function");
+        if (status != DB_OK) {
+            if (x->r) run_free(x);
+            db_routine_free(db, &x->routine);
+            db_free(db, x);
+            return status;
+        }
+        strcpy(x->keybuf, (*found)->name);
+        x->key = x->keybuf;
+        if (!call->cache) call->cache = (struct db_run *)x;
+    }
+    x->busy = 1;
+    x->sink = sink;
+    x->sink_user = user;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < x->r->count; i++) status = assign(x, param_var(x->r, i), &args[i]);
+    frame = db->frame;
+    db->frame = &x->frame;
+    db->call_depth++;
+    db->function_depth++;
+    if (status == DB_OK) status = run_statement(x, x->r->body);
+    db->function_depth--;
+    db->call_depth--;
+    db->frame = frame;
+    x->sink = NULL;
+    x->sink_user = NULL;
     x->busy = 0;
     if ((struct db_run *)x != call->cache) {
         run_free(x);
