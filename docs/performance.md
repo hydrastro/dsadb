@@ -259,7 +259,13 @@ constants, parameters or computed values (up to 64)
 on one column of a UNIQUE key, or of an index of two columns or more,
 the key's other columns equal, probes the key once for each value
 (`MULTI-PROBE`, PostgreSQL's array scan of an index); NULLs in the list
-match nothing, a repeated value reads its rows once. A UNIQUE key so
+match nothing, a repeated value reads its rows once. So does
+`col = ANY (array)`, an array parameter or `ARRAY[...]` whose elements are
+the list (any number of them), as drivers pass a list in one parameter
+(`WHERE id = ANY($1)`); on the primary key, on a UNIQUE key and on an
+index's first column it reads only the elements' rows. On 100,000 rows,
+`WHERE id = ANY(?)` with three ids took 1.3 µs instead of 8.4 ms, with a
+hundred 12 µs instead of 120 ms. A UNIQUE key so
 probed comes before an index whose columns are all equal, a listed index
 only when it is wider. On a 200,000-row table keyed by `(k, m)`, a
 DELETE of two members of one `k` took 0.027 ms instead of 17 ms. Foreign
@@ -291,8 +297,9 @@ that holds much of the table scans it instead. A bound may be computed,
 as `CAST(? AS DATE)`, `? + 1`, `lower(?)` or `now() - INTERVAL '1' DAY`
 (the clock is read once per execution): it is worked out once per
 execution, unless it changes from row to row (random(), uuid(), user
-functions), when the WHERE reads every row. `col IN (values)` reads each
-value's rows (`IN-LIST RANGE USING INDEX`), and `col LIKE pattern [ESCAPE
+functions), when the WHERE reads every row. `col IN (values)` and
+`col = ANY (array)` read each value's rows (`IN-LIST RANGE USING INDEX`),
+and `col LIKE pattern [ESCAPE
 e]` the rows whose text begins with the pattern's literal prefix
 (`PREFIX RANGE USING INDEX`; LIKE compares bytes, case-sensitive, and the
 WHERE judges the rest of the pattern); a pattern that opens with `%` or

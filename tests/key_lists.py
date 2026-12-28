@@ -7,8 +7,9 @@ Each round makes a table with a UNIQUE (a, b) constraint, indexes on
 one with a TEXT PRIMARY KEY (an IN list on it alone), then runs random
 writes, in transactions that commit or roll back,
 between random queries: equalities on a key's columns but one, which
-has an IN list (repeated values, NULLs, a value of another kind) or an
-= ANY (VALUES ...) list, and equalities on all of a key's columns, some
+has an IN list (repeated values, NULLs, a value of another kind), an
+= ANY (VALUES ...) list or an = ANY (ARRAY[...]) array, and equalities on
+all of a key's columns, some
 values computed (CAST(... AS INTEGER), lower(...), || ''), with
 other conditions or none (a second equality of a key column among them:
 the probe then decides nothing alone), as SELECTs, counts, UPDATEs and
@@ -112,6 +113,14 @@ def any_values(term):
     return "%s = ANY (VALUES %s)" % (column, ", ".join("(%s)" % item for item in items_of(items[:-1])))
 
 
+def any_array(term):
+    """An IN list's term as x = ANY (ARRAY[v, ...]), the array the list."""
+    if " IN (" not in term:
+        return term
+    column, items = term.split(" IN (", 1)
+    return "%s = ANY (ARRAY[%s])" % (column, ", ".join(items_of(items[:-1])))
+
+
 def query(rng):
     """The SELECT, and the same as sqlite3 reads it (IN lists for the
     = ANY (VALUES ...) ones)."""
@@ -119,7 +128,7 @@ def query(rng):
     b = lambda: computed(rng, word(rng, 0.03), True)
     c = lambda: computed(rng, number(rng, 9, 0.03), False)
     shape = rng.choice(["a=b in", "b=a in", "c=b in", "b=c in", "b=c=a in", "a=c=b in", "k=m in", "m=k in", "e in",
-                        "a=b", "k=m", "e="])
+                        "a=b", "k=m", "e=", "id in"])
     if shape == "a=b in":
         terms = ["a = %s" % a(), "b IN %s" % in_list(rng, b)]
     elif shape == "b=a in":
@@ -140,6 +149,9 @@ def query(rng):
                  "k IN %s" % in_list(rng, lambda: computed(rng, word(rng, 0), True))]
     elif shape == "a=b":
         terms = ["a = %s" % a(), "b = %s" % b()]
+    elif shape == "id in":
+        # The INTEGER primary key's list: a probe of its key map each.
+        terms = ["id IN %s" % in_list(rng, lambda: computed(rng, str(rng.randint(-3, 160)), False))]
     elif shape == "k=m":
         terms = ["k = %s" % computed(rng, word(rng, 0), True),
                  "m = %s" % computed(rng, str(rng.randint(-2, 9)), False)]
@@ -160,9 +172,13 @@ def query(rng):
         terms.append("a IN (2.5, 3.0, 1)")
     rng.shuffle(terms)
     theirs = " AND ".join(terms)
-    if rng.random() < 0.2:
+    roll = rng.random()
+    if roll < 0.2:
         # x = ANY (VALUES (v), ...), PostgreSQL's spelling of the list.
         terms = [any_values(term) for term in terms]
+    elif roll < 0.4:
+        # x = ANY (ARRAY[...]): the array's elements, the list.
+        terms = [any_array(term) for term in terms]
     what = rng.choice(["id", "count(*), min(id), max(id)", "id, a, b, c"]) if table == "t" else \
         rng.choice(["k, m, v", "count(*), sum(v)"]) if table == "u" else rng.choice(["e, v", "count(*), sum(v)"])
     return ("SELECT %s FROM %s WHERE %s" % (what, table, " AND ".join(terms)),

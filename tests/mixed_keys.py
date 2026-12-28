@@ -6,7 +6,8 @@ as a DOUBLE, as PostgreSQL reads it: 3 = 3e0 holds, 3 = 3.5e0 does not,
 and from 2^53 on neighbouring integers round to one double, so
 9007199254740993 = 9007199254740992e0 holds. Every access path must agree
 with that predicate: primary-key lookups by literal and by parameter,
-IN lists, counts and sums of the rows a key list or an OR of keys finds,
+IN lists, counts and sums of the rows a key list, an array (= ANY) or an
+OR of keys finds,
 an OFFSET past them, UPDATE and DELETE by key, primary-key joins probed by DOUBLE
 values, hash joins of an exact column with a DOUBLE one, USING, NATURAL,
 LEFT and semi joins. Each query is answered by a model in Python
@@ -110,16 +111,18 @@ def queries(model, rng):
         # Parameters: a DOUBLE several keys round to makes the probe read
         # every row, which the count and the OFFSET must see too.
         values = [rng.choice(xs) for _ in range(rng.randint(1, 3))]
-        form = rng.choice(["eq", "in", "or"]) if kind == "count" else "in"
+        form = rng.choice(["eq", "in", "or", "any"]) if kind == "count" else rng.choice(["in", "any"])
         if form == "eq":
             values = values[:1]
         hits = [i for i, k in enumerate(model.p) if any(equal(k, v) for v in values)]
-        where = " OR ".join("k = ?" for _ in values) if form == "or" else \
+        where = " OR ".join("k = ?" for _ in values) if form == "or" else "k = ANY (?)" if form == "any" else \
             "k IN (%s)" % ", ".join("?" for _ in values)
+        # = ANY takes the values as one array of DOUBLEs.
+        params = (values,) if form == "any" else tuple(values)
         if kind == "offset":
-            return ("SELECT count(*) FROM (SELECT v FROM p WHERE %s OFFSET 1) AS z" % where, tuple(values),
+            return ("SELECT count(*) FROM (SELECT v FROM p WHERE %s OFFSET 1) AS z" % where, params,
                     [(max(0, len(hits) - 1),)])
-        return ("SELECT count(*), sum(v), max(v) FROM p WHERE %s" % where, tuple(values),
+        return ("SELECT count(*), sum(v), max(v) FROM p WHERE %s" % where, params,
                 [(len(hits), sum(hits) if hits else None, max(hits) if hits else None)])
     if kind in ("pjoin", "qjoin"):
         table = "p" if kind == "pjoin" else "q"

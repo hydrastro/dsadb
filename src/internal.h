@@ -2673,6 +2673,8 @@ typedef struct db_stmt_rare {
      * first in_values, the rest by ->next (plan_index). */
     db_expr_t *in_values;
     size_t in_key;
+    /* in_values is an array (= ANY's) whose elements are the list. */
+    int in_array;
     /* The WHERE is the UNIQUE key's terms alone (its columns' equalities,
      * the IN list): the probe's rows need no other test (probe_exact). */
     int key_exact;
@@ -2680,6 +2682,10 @@ typedef struct db_stmt_rare {
      * NULL for a bound one: index_keys' parallel, the IN list's, and
      * probe_list's (a primary key's list). */
     db_program_t **key_programs, **list_programs, **member_programs;
+    /* probe_list's entries that are arrays (= ANY's), and the slots a run
+     * finds for such a list (probe_slots then). */
+    unsigned char *member_arrays;
+    size_t *list_slots, list_room;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)

@@ -2259,6 +2259,7 @@ void db_finalize(db_stmt_t *stmt)
     db_drop_auto_index(stmt);
     db_vector_texts_free(stmt);
     db_free(db, stmt->index_slots);
+    if (stmt->rare) db_free(db, stmt->rare->list_slots);
     db_free(db, stmt->like_bounds);
     db_free(db, stmt->bound_text[0]);
     db_free(db, stmt->bound_text[1]);
@@ -7802,6 +7803,136 @@ static int compare_probe_values(const void *a, const void *b)
 
 static int run_operand(db_stmt_t *s, const db_expr_t *expr, db_program_t *program, db_value_t *out);
 
+/* A key list's values for one run: an IN list's, each bound or computed
+ * (programs[i], NULL for bound), or the elements of the array that
+ * = ANY reads, decoded once. */
+typedef struct list_values {
+    const db_expr_t *next;
+    db_program_t **programs;
+    size_t place;
+    db_value_t *elements;
+    size_t count, at;
+    int array;
+} list_values_t;
+
+/* 0 when an array cannot be read this run (its evaluation fails, or the
+ * value is no array): the probe leaves the WHERE to every row. */
+static int list_open(db_stmt_t *s, list_values_t *l, const db_expr_t *first, db_program_t **programs, int array)
+{
+    db_value_t v;
+    memset(l, 0, sizeof(*l));
+    l->programs = programs;
+    l->array = array;
+    if (!array) {
+        l->next = first;
+        return 1;
+    }
+    if (!run_operand(s, first, programs ? programs[0] : NULL, &v)) return 0;
+    /* A NULL array finds nothing, as = ANY of it is never true. */
+    if (v.type == DB_NULL) return 1;
+    if (!db_is_collection(v.type) || db_collection_unpack(s->db, &v, &l->elements, &l->count) != DB_OK) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    return 1;
+}
+
+/* The next value into *out: 1, or 0 when the list is done (*failed when
+ * a computed value's evaluation fails). An array's text elements point
+ * into it, a computed value's text is good until the next one. */
+static int list_next(db_stmt_t *s, list_values_t *l, db_value_t *out, int *failed)
+{
+    *failed = 0;
+    if (l->array) {
+        if (l->at >= l->count) return 0;
+        *out = l->elements[l->at++];
+        return 1;
+    }
+    if (!l->next) return 0;
+    if (!run_operand(s, l->next, l->programs ? l->programs[l->place] : NULL, out)) {
+        *failed = 1;
+        return 0;
+    }
+    l->next = l->next->next;
+    l->place++;
+    return 1;
+}
+
+static void list_close(db_stmt_t *s, list_values_t *l)
+{
+    db_free(s->db, l->elements);
+    l->elements = NULL;
+}
+
+/* Room in a key list's slots (list_slots) for n more than probe_count. */
+static int list_room(db_stmt_t *s, size_t n)
+{
+    size_t *bigger, want;
+    if (s->probe_slots == s->rare->list_slots && n <= s->rare->list_room - s->probe_count) return 1;
+    if (n > DB_NONE / sizeof(size_t) / 2 - s->probe_count) return 0;
+    want = 2 * (s->probe_count + n) + 16;
+    bigger = (size_t *)db_alloc(s->db, want * sizeof(size_t));
+    if (!bigger) {
+        db_clear_error(s->db);
+        return 0;
+    }
+    if (s->probe_count) memcpy(bigger, s->probe_slots, s->probe_count * sizeof(size_t));
+    db_free(s->db, s->rare->list_slots);
+    s->rare->list_slots = s->probe_slots = bigger;
+    s->rare->list_room = want;
+    return 1;
+}
+
+/* A resident table's key list with arrays among its entries: each entry's
+ * keys (an array's elements) probed, the slots into list_slots. A value
+ * that cannot be read, or no room, reads every row (scan_fallback). */
+static db_status_t probe_member_arrays(db_stmt_t *s)
+{
+    list_values_t l;
+    db_value_t v;
+    db_program_t *program;
+    size_t i, slot;
+    int failed;
+    s->probe_count = 0;
+    if (!list_room(s, s->probe_keys)) goto every_row;
+    for (i = 0; i < s->probe_keys; i++) {
+        program = s->rare->member_programs ? s->rare->member_programs[i] : NULL;
+        if (!s->rare->member_arrays[i]) {
+            if (!run_operand(s, s->probe_list[i], program, &v)) goto every_row;
+            /* SERIALIZABLE holds each key listed (ssi.c). */
+            if (s->db->ssi && !s->probe_row_id) db_ssi_read_primary(s->db, s->table, &v);
+            slot = probe_slot(s, &v);
+            if (slot == DB_NONE) continue;
+            if (!list_room(s, 1)) goto every_row;
+            s->probe_slots[s->probe_count++] = slot;
+            continue;
+        }
+        if (!list_open(s, &l, s->probe_list[i], s->rare->member_programs ? s->rare->member_programs + i : NULL, 1))
+            goto every_row;
+        failed = 0;
+        while (!failed && list_next(s, &l, &v, &failed)) {
+            if (DB_INTERRUPTED(s->db)) {
+                list_close(s, &l);
+                return DB_CANCELLED;
+            }
+            if (s->db->ssi && !s->probe_row_id) db_ssi_read_primary(s->db, s->table, &v);
+            slot = probe_slot(s, &v);
+            if (slot == DB_NONE) continue;
+            if (!list_room(s, 1)) failed = 1;
+            else s->probe_slots[s->probe_count++] = slot;
+        }
+        list_close(s, &l);
+        if (failed) goto every_row;
+    }
+    unique_slots(s);
+    if (s->db->ssi && !s->probe_row_id) s->ssi_keyed = 2;
+    return DB_OK;
+every_row:
+    s->scan_fallback = 1;
+    s->probe_count = 0;
+    return DB_OK;
+}
+
 static db_status_t probe_membership(db_stmt_t *s)
 {
     db_value_t v;
@@ -7827,6 +7958,12 @@ static db_status_t probe_membership(db_stmt_t *s)
     /* A paged table's blocks are read at the listed keys (block_window). */
     if (s->table->disk && !s->probe_row_id && !s->probe_values)
         s->probe_values = (db_value_t *)db_arena_alloc(s, s->probe_keys * sizeof(db_value_t));
+    if (s->rare && s->rare->member_arrays) {
+        /* Arrays among the entries (= ANY's): their elements, as many as
+         * they hold, into list_slots. */
+        for (i = 0; i < s->probe_keys && !s->rare->member_arrays[i]; i++) {}
+        if (i < s->probe_keys) return probe_member_arrays(s);
+    }
     for (i = 0; i < s->probe_keys; i++) {
         if (!run_operand(s, s->probe_list[i], s->rare && s->rare->member_programs ? s->rare->member_programs[i] :
                          NULL, &v)) {
@@ -8283,23 +8420,35 @@ static db_status_t index_room(db_stmt_t *s, size_t n)
  * map or index cannot answer leaves the scan to read every row. */
 static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t count, db_value_t *key)
 {
-    const db_expr_t *v;
+    list_values_t l;
     const size_t *slot;
     db_status_t status;
-    size_t i, n, at, place;
+    size_t i, n, at;
+    int failed, scan;
     at = s->rare->in_key;
     for (i = 0; i < count; i++)
         if (i != at && key[i].type == DB_NULL) return DB_OK;
-    for (v = s->rare->in_values, place = 0; v; v = v->next, place++) {
-        /* A computed value is used before the next is computed. */
-        if (!run_operand(s, v, s->rare->list_programs ? s->rare->list_programs[place] : NULL, &key[at])) break;
+    if (!list_open(s, &l, s->rare->in_values, s->rare->list_programs, s->rare->in_array)) {
+        s->range_active = 0;
+        return DB_OK;
+    }
+    scan = 0;
+    status = DB_OK;
+    /* A computed value is used before the next is computed. */
+    while (!scan && status == DB_OK && list_next(s, &l, &key[at], &failed)) {
         if (key[at].type == DB_NULL) continue;
-        if (!db_index_key_usable(s->table, columns, count, key)) break;
+        if (!db_index_key_usable(s->table, columns, count, key)) {
+            scan = 1;
+            break;
+        }
         if (s->unique_probe) {
             for (i = 0; i < count; i++)
                 if (db_collation_tag(&key[i]) && (db_collation_tag(&key[i]) & 0x7F) != s->unique_probe->collations[i])
                     break;
-            if (i < count) break;
+            if (i < count) {
+                scan = 1;
+                break;
+            }
             db_unique_tag(s->unique_probe, key);
         }
         /* SERIALIZABLE holds each key probed. */
@@ -8308,21 +8457,24 @@ static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t 
             slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
             if (!slot) continue;
             status = index_room(s, 1);
-            if (status != DB_OK) return status;
-            s->index_slots[s->probe_count++] = *slot;
+            if (status == DB_OK) s->index_slots[s->probe_count++] = *slot;
             continue;
         }
         n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots + s->probe_count,
                           s->index_capacity - s->probe_count);
         if (n > s->index_capacity - s->probe_count) {
             status = index_room(s, n);
-            if (status != DB_OK) return status;
+            if (status != DB_OK) break;
             n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots + s->probe_count,
                               s->index_capacity - s->probe_count);
         }
         s->probe_count += n;
     }
-    if (v) {
+    list_close(s, &l);
+    if (status != DB_OK) return status;
+    if (scan || failed) {
+        /* A value the map or index cannot answer, or one that cannot be
+         * computed: every row, the WHERE deciding. */
         s->range_active = 0;
         s->probe_count = 0;
         return DB_OK;
@@ -9039,11 +9191,15 @@ static int index_in_slots(db_stmt_t *s, size_t live, size_t *count, int *exact)
     db_index_t *ix;
     const db_column_t *col;
     const db_expr_t *arg;
+    list_values_t l;
     db_value_t v;
     size_t first, end, n, i, k;
+    int array, failed, served;
     ix = s->range_index;
     col = (const db_column_t *)ds_vec_at(&s->table->columns, ix->columns[0]);
-    if (!s->in_programs)
+    /* col = ANY (array): the array's elements are the list. */
+    array = s->range_in->op == OP_ANY_ARRAY;
+    if (!s->in_programs && !array)
         for (arg = s->range_in->left->next; arg; arg = arg->next) {
             v = bound_value(s, arg);
             if (!view_bound(s->table, ix->columns[0], &v)) return 0;
@@ -9054,22 +9210,29 @@ static int index_in_slots(db_stmt_t *s, size_t live, size_t *count, int *exact)
     }
     *exact = s->range_index_decides;
     n = 0;
+    if (!list_open(s, &l, s->range_in->left->next, s->in_programs, array)) return 0;
+    served = 1;
     /* Each value is looked up before the next is computed. */
-    for (arg = s->range_in->left->next, i = 0; arg; arg = arg->next, i++) {
-        if (!run_operand(s, arg, s->in_programs ? s->in_programs[i] : NULL, &v) ||
-            !view_bound(s->table, ix->columns[0], &v)) return 0;
+    while (list_next(s, &l, &v, &failed)) {
+        if (!view_bound(s->table, ix->columns[0], &v)) {
+            served = 0;
+            break;
+        }
         /* NULL among the values finds no row. */
         if (v.type == DB_NULL) continue;
         if (v.type != col->type) *exact = 0;
         first = db_index_order_find(ix, &v, 0, 0);
         end = db_index_order_find(ix, &v, 0, 1);
-        if (n + (end - first) > live / 3 + 16) return 0;
-        if (db_index_order_slots(s->db, s->table, ix, first, end, &s->index_slots, &s->index_capacity, &n) !=
+        if (n + (end - first) > live / 3 + 16 ||
+            db_index_order_slots(s->db, s->table, ix, first, end, &s->index_slots, &s->index_capacity, &n) !=
             DB_OK) {
             db_clear_error(s->db);
-            return 0;
+            served = 0;
+            break;
         }
     }
+    list_close(s, &l);
+    if (!served || failed) return 0;
     sort_slots(s->db, s->index_slots, n);
     for (i = k = 0; i < n; i++)
         if (!k || s->index_slots[k - 1] != s->index_slots[i]) s->index_slots[k++] = s->index_slots[i];
