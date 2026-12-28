@@ -378,6 +378,12 @@ beside an array in `@>`, `<@` and `&&`. A
 string that does not read as that type is an error (22P02 for numbers),
 not a false comparison.
 
+Dates and times read PostgreSQL's special words too, in any case:
+`epoch` (1970-01-01 00:00:00 UTC), `allballs` (a TIME's midnight), and
+`now`, `today`, `tomorrow` and `yesterday`, from the clock in the
+session's time zone when the value is read, so `DEFAULT 'now'` is the
+time of each insert. `infinity` and `-infinity` are refused (0A000).
+
 Arrays take PostgreSQL's `a @> b` (every element of b is in a), `a <@ b`
 (the other way) and `a && b` (an element in common), and their functions
 arraycontains, arraycontained and arrayoverlap. They treat the arrays

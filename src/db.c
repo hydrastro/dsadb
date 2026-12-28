@@ -10779,6 +10779,8 @@ db_status_t db_set_clock(db_t *db, const char *timestamp)
         db->clock_fixed = 0;
         return DB_OK;
     }
+    /* An ISO timestamp only: no word such as now or epoch. */
+    if (*timestamp < '0' || *timestamp > '9') return db_fail(db, DB_RANGE, 0, "invalid or out-of-range ISO date/time");
     status = db_parse_temporal(db, timestamp, strlen(timestamp), DB_TIMESTAMP, 0, &value);
     if (status != DB_OK) return status;
     db->fixed_clock = value.u.temporal;

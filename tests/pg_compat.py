@@ -853,6 +853,31 @@ def json_records(dsadb):
     db.close()
 
 
+def special_datetimes(dsadb):
+    """PostgreSQL's special date and time input: epoch, allballs, and now,
+    today, tomorrow and yesterday from the clock in the session's zone."""
+    db = dsadb.connect()
+    case(db, "SELECT 'epoch'::TIMESTAMP, 'epoch'::DATE, DATE 'epoch', ' Epoch '::TIMESTAMP, 'allballs'::TIME",
+         [("1970-01-01 00:00:00", "1970-01-01", "1970-01-01", "1970-01-01 00:00:00", "00:00:00")])
+    case(db, "SELECT 'epoch'::TIMESTAMP + 1700000000 * INTERVAL '1 second'", [("2023-11-14 22:13:20",)])
+    case(db, "SELECT 'today'::DATE = CURRENT_DATE, 'tomorrow'::DATE = CURRENT_DATE + 1, "
+             "'YESTERDAY'::DATE = CURRENT_DATE - 1, 'today'::TIMESTAMP = CAST(CURRENT_DATE AS TIMESTAMP)",
+         [(True, True, True, True)])
+    case(db, "SELECT 'now'::TIMESTAMPTZ >= now(), 'now'::TIMESTAMPTZ < now() + INTERVAL '1 minute', "
+             "'now'::DATE = CURRENT_DATE", [(True, True, True)])
+    case(db, "SET TIME ZONE 'Asia/Tokyo'", [])
+    case(db, "SELECT 'epoch'::TIMESTAMPTZ, 'today'::TIMESTAMPTZ = CAST(CURRENT_DATE AS TIMESTAMPTZ)",
+         [("1970-01-01 09:00:00+09:00", True)])
+    case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMPTZ DEFAULT 'now', d DATE DEFAULT 'today')", [])
+    case(db, "INSERT INTO t (id) VALUES (1)", [])
+    case(db, "SELECT ts >= now() - INTERVAL '1 minute', d = CURRENT_DATE FROM t", [(True, True)])
+    case(db, "SELECT 'infinity'::TIMESTAMP", "infinite dates and times are not supported")
+    case(db, "SELECT 'allballs'::DATE", "invalid")
+    case(db, "SELECT 'today'::TIME", "invalid")
+    case(db, "SELECT 'nowx'::TIMESTAMP", "invalid")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -865,6 +890,7 @@ def main():
         array_functions(dsadb)
         operators(dsadb)
         json_records(dsadb)
+        special_datetimes(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

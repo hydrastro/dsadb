@@ -377,6 +377,60 @@ static long digits(const char *p, size_t count)
     return n;
 }
 
+/* PostgreSQL's special values: now, today, tomorrow and yesterday (from
+ * the clock, in the session's zone), epoch and allballs (TIME's
+ * midnight), in any case with spaces around; *found 0 for other text. */
+static db_status_t special_temporal(db_t *db, const char *str, size_t size, db_type_t type, size_t offset,
+                                    db_value_t *out, int *found)
+{
+    static const char *const words[] = {"now", "today", "tomorrow", "yesterday", "epoch", "allballs",
+                                        "infinity", "-infinity", "+infinity"};
+    char word[10];
+    size_t i, k;
+    db_temporal_t utc;
+    db_value_t local;
+    db_status_t status;
+    int time;
+    *found = 0;
+    while (size && *str == ' ') { str++; size--; }
+    while (size && str[size - 1] == ' ') size--;
+    if (size < 3 || size > 9) return DB_OK;
+    for (i = 0; i < size; i++) word[i] = (char)(str[i] >= 'A' && str[i] <= 'Z' ? str[i] + 'a' - 'A' : str[i]);
+    word[size] = '\0';
+    for (k = 0; k < sizeof(words) / sizeof(words[0]) && strcmp(word, words[k]); k++) {}
+    if (k == sizeof(words) / sizeof(words[0])) return DB_OK;
+    *found = 1;
+    if (k >= 6)
+        return db_fail_state(db, "0A000", DB_UNSUPPORTED, offset, "infinite dates and times are not supported");
+    time = db_zoneless(type) == DB_TIME;
+    if (time ? k != 0 && k != 5 : k == 5) return db_fail(db, DB_RANGE, offset, "invalid or out-of-range ISO date/time");
+    memset(&utc, 0, sizeof(utc));
+    if (k == 5) {
+        *out = db_temporal_part(type, utc);
+        return DB_OK;
+    }
+    if (k == 4) {
+        (void)encode_date(1970, 1, 1, &utc.day);
+        *out = db_has_zone(type) ? db_clock_value(db, type, utc) : db_temporal_part(type, utc);
+        return DB_OK;
+    }
+    status = db_read_clock(db, &utc);
+    if (status != DB_OK) return status;
+    if (!k) {
+        *out = db_clock_value(db, type, utc);
+        return DB_OK;
+    }
+    /* A day's midnight where the session is. */
+    local = db_clock_value(db, DB_TIMESTAMP, utc);
+    local.u.temporal.second = local.u.temporal.microsecond = 0;
+    local.u.temporal.day += k == 2 ? 1 : k == 3 ? -1 : 0;
+    if (local.u.temporal.day < 0 || local.u.temporal.day > DB_LAST_DAY)
+        return db_fail(db, DB_RANGE, offset, "invalid or out-of-range ISO date/time");
+    if (db_has_zone(type)) return db_zone_from_local(db, &local, db_session_minutes_for(db, &local), offset, out);
+    *out = db_temporal_part(type, local.u.temporal);
+    return DB_OK;
+}
+
 db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
                               db_type_t type, size_t offset, db_value_t *out)
 {
@@ -384,6 +438,13 @@ db_status_t db_parse_temporal(db_t *db, const char *str, size_t size,
     long fraction;
     size_t i, n;
     int up;
+    if (size >= 3 && size <= 40 && (str[0] > '9' || str[size - 1] > '9' || str[0] == ' ' || str[0] == '-' ||
+                                     str[0] == '+')) {
+        db_status_t status;
+        int found;
+        status = special_temporal(db, str, size, type, offset, out, &found);
+        if (found) return status;
+    }
     if (db_has_zone(type)) {
         /* The local datetime, then its displacement or zone (a name, such
          * as Europe/Rome); without one, the session's time zone. */
