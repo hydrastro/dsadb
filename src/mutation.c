@@ -528,6 +528,11 @@ db_status_t db_return_row(db_stmt_t *s, const db_value_t *row)
 void db_clear_returned(db_stmt_t *s)
 {
     size_t i, width;
+    /* Most statements return no rows this way: nothing to give back. */
+    if (!s->returned.data && !DB_VSIZE(&s->final_ids)) {
+        s->returned_position = 0;
+        return;
+    }
     width = ds_vec_size(&s->projections);
     for (i = 0; i < ds_vec_size(&s->returned); i++)
         db_row_destroy(s->db, *(db_value_t **)ds_vec_at(&s->returned, i), width);

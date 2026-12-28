@@ -5610,7 +5610,9 @@ typedef struct rd_command {
 #define RF_WRITE 1
 #define RF_NOQUEUE 2               /* Runs at once inside MULTI too. */
 /* A write that is one statement when it can, which commits on its own:
- * the command opens a transaction (rd_begin) before it writes more. */
+ * the command opens a transaction (rd_begin) before it writes more. A key
+ * found past its deadline may go in a commit of its own before it: the
+ * key reads as missing either way. */
 #define RF_SOLO 4
 
 static db_status_t rd_info(rd_ctx_t *x);
@@ -5629,7 +5631,7 @@ static const rd_command_t rd_commands[] = {
     {"brpoplpush", rd_blmove, 4, RF_WRITE}, {"bzmpop", rd_mpop, -5, RF_WRITE}, {"bzpopmax", rd_bzpop, -3, RF_WRITE},
     {"bzpopmin", rd_bzpop, -3, RF_WRITE}, {"client", rd_client, -2, 0}, {"command", rd_command_cmd, -1, 0},
     {"config", rd_config, -2, 0}, {"copy", rd_copy, -3, RF_WRITE}, {"dbsize", rd_dbsize, 1, 0},
-    {"decr", rd_incr, 2, RF_WRITE}, {"decrby", rd_incr, 3, RF_WRITE}, {"del", rd_del, -2, RF_WRITE},
+    {"decr", rd_incr, 2, RF_WRITE | RF_SOLO}, {"decrby", rd_incr, 3, RF_WRITE | RF_SOLO}, {"del", rd_del, -2, RF_WRITE},
     {"discard", rd_discard, 1, RF_NOQUEUE}, {"echo", rd_echo, 2, 0}, {"exec", rd_exec, 1, RF_NOQUEUE},
     {"exists", rd_exists, -2, 0}, {"expire", rd_expire, -3, RF_WRITE}, {"expireat", rd_expire, -3, RF_WRITE},
     {"expiretime", rd_ttl, 2, 0}, {"flushall", rd_flushdb, -1, RF_WRITE}, {"flushdb", rd_flushdb, -1, RF_WRITE},
@@ -5640,8 +5642,8 @@ static const rd_command_t rd_commands[] = {
     {"hincrbyfloat", rd_hincrby, 4, RF_WRITE}, {"hkeys", rd_hgetall, 2, 0}, {"hlen", rd_length, 2, 0},
     {"hmget", rd_hget, -3, 0}, {"hmset", rd_hset, -4, RF_WRITE}, {"hrandfield", rd_hrandfield, -2, 0},
     {"hscan", rd_hscan, -3, 0}, {"hset", rd_hset, -4, RF_WRITE}, {"hsetnx", rd_hsetnx, 4, RF_WRITE},
-    {"hstrlen", rd_hexists, 3, 0}, {"hvals", rd_hgetall, 2, 0}, {"incr", rd_incr, 2, RF_WRITE},
-    {"incrby", rd_incr, 3, RF_WRITE}, {"incrbyfloat", rd_incrbyfloat, 3, RF_WRITE}, {"info", rd_info, -1, 0},
+    {"hstrlen", rd_hexists, 3, 0}, {"hvals", rd_hgetall, 2, 0}, {"incr", rd_incr, 2, RF_WRITE | RF_SOLO},
+    {"incrby", rd_incr, 3, RF_WRITE | RF_SOLO}, {"incrbyfloat", rd_incrbyfloat, 3, RF_WRITE}, {"info", rd_info, -1, 0},
     {"keys", rd_keys, 2, 0}, {"lastsave", rd_save, 1, 0}, {"lindex", rd_lindex, 3, 0},
     {"linsert", rd_linsert, 5, RF_WRITE}, {"llen", rd_length, 2, 0}, {"lmove", rd_lmove, 5, RF_WRITE},
     {"lmpop", rd_mpop, -4, RF_WRITE}, {"lpop", rd_pop, -2, RF_WRITE}, {"lpos", rd_lpos, -3, 0},
