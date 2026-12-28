@@ -406,11 +406,75 @@ static void write_cell(snapshot_stream_t *s, const db_column_t *column, const db
     }
 }
 
+/* write_cell's bytes for a cell of the common kinds, at out with room
+ * bytes: their count, or 0 for a cell write_cell must write (another
+ * kind, a field past 32 bits, or no room). */
+static size_t cell_bytes(const db_column_t *column, const db_value_t *cell, unsigned char *out, size_t room)
+{
+    unsigned char buf[4];
+    size_t n;
+    switch (cell->type) {
+    case DB_NULL:
+        if (room < 1) return 0;
+        out[0] = 0;
+        return 1;
+    case DB_BOOLEAN:
+        if (room < 2) return 0;
+        out[0] = 1;
+        out[1] = (unsigned char)(cell->u.basic.integer != 0);
+        return 2;
+    case DB_INTEGER:
+        n = column->smallint ? 2 : 4;
+        if (room < 1 + n) return 0;
+        out[0] = 1;
+        put32(buf, (unsigned long)cell->u.basic.integer);
+        memcpy(out + 1, buf, n);
+        return 1 + n;
+    case DB_BIGINT: {
+        db_key_t key;
+        if (room < 1 + sizeof(key.bytes)) return 0;
+        out[0] = 1;
+        db_primary_key(cell, &key);
+        memcpy(out + 1, key.bytes, sizeof(key.bytes));
+        return 1 + sizeof(key.bytes);
+    }
+    case DB_DOUBLE:
+        if (room < 9) return 0;
+        out[0] = 1;
+        double_bytes(cell->u.real, out + 1);
+        return 9;
+    case DB_TEXT: case DB_BINARY: case DB_JSONB:
+        n = cell->u.basic.text.size;
+        if (n > U32_MAX_VALUE || n > room || room - n < 5) return 0;
+        out[0] = 1;
+        put32(out + 1, (unsigned long)n);
+        if (n) memcpy(out + 5, cell->u.basic.text.data, n);
+        return 5 + n;
+    default:
+        return 0;
+    }
+}
+
+/* A row's cells, the common kinds encoded together so that a short row
+ * takes few write_bytes: the same bytes as write_cell's, one by one. */
 static void write_row(snapshot_stream_t *s, db_table_t *table, const db_value_t *row)
 {
-    size_t i;
-    for (i = 0; i < ds_vec_size(&table->columns) && s->status == DB_OK; i++)
-        write_cell(s, (db_column_t *)ds_vec_at(&table->columns, i), &row[i]);
+    unsigned char buf[512];
+    const db_column_t *column;
+    size_t i, at, n;
+    at = 0;
+    for (i = 0; i < ds_vec_size(&table->columns) && s->status == DB_OK; i++) {
+        column = (const db_column_t *)ds_vec_at(&table->columns, i);
+        n = cell_bytes(column, &row[i], buf + at, sizeof(buf) - at);
+        if (!n && at) {
+            write_bytes(s, buf, at);
+            at = 0;
+            n = cell_bytes(column, &row[i], buf, sizeof(buf));
+        }
+        if (n) at += n;
+        else write_cell(s, column, &row[i]);
+    }
+    if (at && s->status == DB_OK) write_bytes(s, buf, at);
 }
 
 /* A sequence state: type byte, flags (1 SMALLINT, 2 CYCLE, 4 called), then
