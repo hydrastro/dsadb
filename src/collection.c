@@ -290,6 +290,17 @@ static int compare_elements(const void *a, const void *b)
     return db_compare_values((const db_value_t *)a, (const db_value_t *)b);
 }
 
+static void reverse_values(db_value_t *v, size_t n)
+{
+    db_value_t swap;
+    size_t i;
+    for (i = 0; i < n / 2; i++) {
+        swap = v[i];
+        v[i] = v[n - 1 - i];
+        v[n - 1 - i] = swap;
+    }
+}
+
 /* Encode count elements (each NULL or of the element type) as a value of
  * type: in the statement's text arena, or owned (db_alloc) without one. A
  * multiset's elements are sorted first, in place. */
@@ -582,6 +593,39 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         if (known(a) && known(type) && db_element_type(a) != DB_NULL &&
             !db_can_assign_type(type, db_element_type(a)))
             return db_fail(s->db, DB_TYPE, ins->offset, "assigned element has the wrong type");
+        *out = known(a) ? a : DB_UNKNOWN;
+        return DB_OK;
+    case OP_ARRAY_POSITIONS:
+        if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_POSITIONS needs an array");
+        if (known(a) && known(b) && db_element_type(a) != DB_NULL && !db_comparable_types(b, db_element_type(a)))
+            return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_POSITIONS compares values of different types");
+        *out = DB_ARRAY + DB_INTEGER;
+        return DB_OK;
+    case OP_ARRAY_FILL:
+        if (db_is_collection(a))
+            return db_fail(s->db, DB_TYPE, ins->offset, "a collection's elements cannot be collections");
+        for (i = 1; i < ins->index; i++) {
+            type = (int)args[i].u.basic.integer;
+            if (known(type) && type != DB_ARRAY + DB_INTEGER && type != DB_ARRAY + DB_BIGINT &&
+                type != DB_ARRAY + DB_NULL)
+                return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_FILL takes its dimensions as an integer array");
+        }
+        *out = DB_ARRAY + (known(a) ? a : DB_TEXT);
+        return DB_OK;
+    case OP_ARRAY_REVERSE: case OP_ARRAY_SORT:
+        if (known(a) && !db_is_array(a))
+            return db_fail(s->db, DB_TYPE, ins->offset, op == OP_ARRAY_SORT ? "ARRAY_SORT needs an array" :
+                           "ARRAY_REVERSE needs an array");
+        for (i = 1; i < ins->index; i++)
+            if (known((int)args[i].u.basic.integer) && (int)args[i].u.basic.integer != DB_BOOLEAN)
+                return db_fail(s->db, DB_TYPE, ins->offset, "ARRAY_SORT's descending and nulls_first are booleans");
+        *out = known(a) ? a : DB_UNKNOWN;
+        return DB_OK;
+    case OP_ARRAY_SLICE:
+        if (known(a) && !db_is_array(a)) return db_fail(s->db, DB_TYPE, ins->offset, "only an array has slices");
+        for (i = 1; i < ins->index; i++)
+            if (!integral((int)args[i].u.basic.integer))
+                return db_fail(s->db, DB_TYPE, ins->offset, "an array position is an integer");
         *out = known(a) ? a : DB_UNKNOWN;
         return DB_OK;
     case OP_ARRAY_CONTAINS: case OP_ARRAY_CONTAINED: case OP_ARRAY_OVERLAP:
@@ -1070,6 +1114,99 @@ static db_status_t array_position(db_stmt_t *s, const db_instruction_t *ins, con
     return DB_OK;
 }
 
+/* ARRAY_POSITIONS (a, x): the positions of the elements not distinct
+ * from x, in order (NULL finds the NULLs); NULL for a NULL array. */
+static db_status_t array_positions(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                   db_value_t *out)
+{
+    db_value_t *elements;
+    size_t count, i, n;
+    db_status_t status;
+    if (args[0].type == DB_NULL) return DB_OK;
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    for (i = n = 0; i < count; i++)
+        if (args[1].type == DB_NULL ? elements[i].type == DB_NULL :
+            elements[i].type != DB_NULL && !db_compare_values(&elements[i], &args[1])) {
+            db_value_clear(&elements[n]);
+            elements[n].type = DB_INTEGER;
+            elements[n++].u.basic.integer = (long)(i + 1);
+        }
+    status = db_collection_pack(s->db, s, ins->result_type, elements, n, out);
+    db_free(s->db, elements);
+    return status;
+}
+
+/* ARRAY_FILL (v, ARRAY[n] [, ARRAY[1]]): n copies of v. Arrays have one
+ * dimension, from 1. */
+static db_status_t array_fill(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *dims, *elements;
+    size_t count, i, n;
+    long length;
+    int ok;
+    db_status_t status;
+    if (args[1].type == DB_NULL || (ins->index > 2 && args[2].type == DB_NULL))
+        return db_fail_state(s->db, "22004", DB_RANGE, ins->offset,
+                             "dimension array or low bound array cannot be null");
+    n = 0;
+    for (i = 1; i < ins->index; i++) {
+        status = db_collection_unpack(s->db, &args[i], &dims, &count);
+        if (status != DB_OK) return status;
+        length = count == 1 && dims[0].type != DB_NULL ? integer_of(&dims[0], &ok) : 0;
+        ok = count == 1 && dims[0].type != DB_NULL && ok;
+        db_free(s->db, dims);
+        if (!ok) return db_fail_state(s->db, "2202E", DB_RANGE, ins->offset, "arrays here have one dimension");
+        if (i == 2 && length != 1)
+            return db_fail_state(s->db, "0A000", DB_UNSUPPORTED, ins->offset, "arrays here start at 1");
+        if (i == 1) n = length > 0 ? (size_t)length : 0;
+    }
+    if (n > (size_t)DB_MAX_CARDINALITY) return db_fail(s->db, DB_RANGE, ins->offset, "array data, right truncation");
+    elements = (db_value_t *)db_alloc(s->db, (n + 1) * sizeof(*elements));
+    if (!elements) return db_alloc_error(s->db);
+    for (i = 0; i < n; i++) elements[i] = args[0];
+    status = build(s, ins, ins->result_type, elements, n, out);
+    db_free(s->db, elements);
+    return status;
+}
+
+/* ARRAY_REVERSE (a), and ARRAY_SORT (a [, descending [, nulls_first]]):
+ * the elements ascending, or descending, the NULLs last unless nulls_first
+ * (which defaults to descending). */
+static db_status_t array_order(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *elements, swap;
+    size_t count, i, nulls;
+    int descending, first;
+    db_status_t status;
+    for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    descending = ins->index > 1 && args[1].u.basic.integer;
+    first = ins->index > 2 ? args[2].u.basic.integer != 0 : descending;
+    if (ins->op == OP_ARRAY_SORT) {
+        /* The NULLs to the front, the rest sorted after them. */
+        for (i = nulls = 0; i < count; i++)
+            if (elements[i].type == DB_NULL) {
+                swap = elements[nulls];
+                elements[nulls++] = elements[i];
+                elements[i] = swap;
+            }
+        qsort(elements + nulls, count - nulls, sizeof(*elements), compare_elements);
+        /* Descending reverses the sorted part; NULLs move to the end
+         * unless they go first. */
+        if (descending) reverse_values(elements + nulls, count - nulls);
+        if (!first && nulls) {
+            reverse_values(elements, nulls);
+            reverse_values(elements + nulls, count - nulls);
+            reverse_values(elements, count);
+        }
+    } else reverse_values(elements, count);
+    status = db_collection_pack(s->db, s, args[0].type, elements, count, out);
+    db_free(s->db, elements);
+    return status;
+}
+
 /* a @> b: every element of b equals one of a (a NULL one equals none, an
  * empty b is in any a); a <@ b, the other way; a && b: some non-NULL
  * element in both. PostgreSQL's, the arrays as sets of their elements. */
@@ -1164,6 +1301,9 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
         if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
         return array_sets(s, ins, args, out);
     }
+    if (ins->op == OP_ARRAY_POSITIONS) return array_positions(s, ins, args, out);
+    if (ins->op == OP_ARRAY_FILL) return array_fill(s, ins, args, out);
+    if (ins->op == OP_ARRAY_REVERSE || ins->op == OP_ARRAY_SORT) return array_order(s, ins, args, out);
     if (ins->op == OP_MAX_CARDINALITY) {
         /* The declared type's maximum, whatever the value. */
         out->type = DB_INTEGER;
@@ -1252,6 +1392,30 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
              * statement keeps for the expression's lifetime. */
         }
         break;
+    case OP_ARRAY_SLICE: {
+        /* The elements from lo (1 when left out) to hi (the last), those
+         * outside the array left out: an empty array when none is in. */
+        long lo, hi;
+        size_t at;
+        lo = 1;
+        hi = (long)na;
+        ok = 1;
+        at = 1;
+        if (ins->value.u.basic.integer & 1) lo = integer_of(&args[at++], &ok);
+        if (ok && (ins->value.u.basic.integer & 2)) {
+            if (args[at].type == DB_NULL) break;
+            hi = integer_of(&args[at], &ok);
+        }
+        if (!ok) {
+            status = db_fail(db, DB_RANGE, ins->offset, "array element error: position out of range");
+            break;
+        }
+        if (lo < 1) lo = 1;
+        if (hi > (long)na) hi = (long)na;
+        status = db_collection_pack(db, s, args[0].type, lo <= hi ? a + (lo - 1) : a,
+                                    lo <= hi ? (size_t)(hi - lo + 1) : 0, out);
+        break;
+    }
     case OP_TRIM_ARRAY:
         n = integer_of(&args[1], &ok);
         /* A negative count is past any cardinality, as unsigned. */

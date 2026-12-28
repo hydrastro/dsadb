@@ -386,7 +386,21 @@ JSONB's.
 SELECT id FROM posts WHERE tags @> ARRAY['sql'];            -- tagged sql
 SELECT id FROM posts WHERE tags && '{c,go}';                -- tagged c or go
 SELECT ARRAY[1, 1] <@ ARRAY[1], ARRAY[1, 2] && ARRAY[3];    -- true, false
+SELECT tags[2:], tags[:1], array_positions(tags, 'sql') FROM posts;
+SELECT array_sort(ARRAY[3, NULL, 1], true), array_fill(0, ARRAY[3]);
 ```
+
+`a[lo:hi]` is PostgreSQL's slice: the elements from lo to hi, either
+bound left out for the array's end (`a[2:]`, `a[:3]`), the positions
+outside the array left out, so `a[5:9]` of a shorter array is `{}`; a
+NULL bound gives NULL. array_dims (`[1:3]`) and array_ndims give NULL
+for an empty array, as arrays here have one dimension from 1;
+array_positions finds every position not distinct from the value (NULL
+finds the NULLs); array_fill takes one dimension, starting at 1;
+PostgreSQL 18's array_reverse and array_sort (descending, and
+nulls_first, which follows descending) and array_to_json are there too.
+Not done: array_shuffle and array_sample, slices on the left of `SET`,
+and arrays of arrays.
 
 ## SHOW CREATE TABLE
 

@@ -3089,6 +3089,45 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         add_arg(expr, &tail, zero);
         return 1;
     }
+    if (!strcmp(expr->name, "array_ndims") || !strcmp(expr->name, "array_dims")) {
+        /* PostgreSQL's: 1 and '[1:n]' for an array of n elements, NULL for
+         * an empty one: NULLIF (SIGN (CARDINALITY (a)), 0) and '[1:' ||
+         * NULLIF (CARDINALITY (a), 0) || ']'. */
+        db_expr_t *count, *zero, *open, *close, *inner;
+        int dims;
+        dims = !strcmp(expr->name, "array_dims");
+        advance(p);
+        count = unary_call(p, OP_CARDINALITY, expression(p, 0), expr->offset);
+        expect(p, TK_RPAREN);
+        if (!dims) count = unary_call(p, OP_SIGN, count, expr->offset);
+        zero = node(p, OP_LITERAL, expr->offset);
+        inner = dims ? node(p, OP_NULLIF, expr->offset) : expr;
+        open = dims ? node(p, OP_LITERAL, expr->offset) : NULL;
+        close = dims ? node(p, OP_LITERAL, expr->offset) : NULL;
+        if (!zero || !count || !inner || (dims && (!open || !close))) return 1;
+        zero->value.type = DB_INTEGER;
+        zero->value.u.basic.integer = 0;
+        inner->op = OP_NULLIF;
+        tail = NULL;
+        add_arg(inner, &tail, count);
+        add_arg(inner, &tail, zero);
+        if (!dims) return 1;
+        open->value.type = close->value.type = DB_TEXT;
+        open->value.u.basic.text.data = "[1:";
+        open->value.u.basic.text.size = 3;
+        close->value.u.basic.text.data = "]";
+        close->value.u.basic.text.size = 1;
+        first = node(p, OP_PIPE, expr->offset);
+        if (!first) return 1;
+        tail = NULL;
+        add_arg(first, &tail, open);
+        add_arg(first, &tail, inner);
+        expr->op = OP_PIPE;
+        tail = NULL;
+        add_arg(expr, &tail, first);
+        add_arg(expr, &tail, close);
+        return 1;
+    }
     if (!strcmp(expr->name, "array_append") || !strcmp(expr->name, "array_prepend") ||
         !strcmp(expr->name, "array_cat")) {
         /* a || ARRAY[x], ARRAY[x] || a and a || b. */
@@ -3125,6 +3164,12 @@ static int foreign_call(parser_t *p, db_expr_t *expr)
         return 1;
     }
     return 0;
+}
+
+/* A slice's colon, a[lo:hi], not a cast's ::. */
+static int slice_colon(const parser_t *p)
+{
+    return p->token == TK_COLON && !(p->end < p->size && p->sql[p->end] == ':');
 }
 
 /* MATCH (columns) AGAINST: the parenthesized list, then AGAINST. */
@@ -3594,7 +3639,9 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "string_to_array", OP_STRING_TO_ARRAY, 2, 3 }, { "array_to_string", OP_ARRAY_TO_STRING, 2, 3 },
         { "array_position", OP_ARRAY_POSITION, 2, 3 }, { "array_remove", OP_ARRAY_REMOVE, 2, 2 },
         { "arraycontains", OP_ARRAY_CONTAINS, 2, 2 }, { "arraycontained", OP_ARRAY_CONTAINED, 2, 2 },
-        { "arrayoverlap", OP_ARRAY_OVERLAP, 2, 2 },
+        { "arrayoverlap", OP_ARRAY_OVERLAP, 2, 2 }, { "array_positions", OP_ARRAY_POSITIONS, 2, 2 },
+        { "array_fill", OP_ARRAY_FILL, 2, 3 }, { "array_reverse", OP_ARRAY_REVERSE, 1, 1 },
+        { "array_sort", OP_ARRAY_SORT, 1, 3 }, { "array_to_json", OP_TO_JSONB, 1, 1 },
         { "array_replace", OP_ARRAY_REPLACE, 3, 3 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
@@ -5647,15 +5694,38 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
             /* array [position] (6.24): an element; UNNEST reads c[[n]], any
              * collection's n-th element or NULL. */
             int unnest;
+            db_expr_t *lower;
             offset = p->start;
             advance(p);
             unnest = p->unnesting && p->token == TK_LBRACKET;
             if (unnest) advance(p);
+            lower = NULL;
+            if (!unnest && !slice_colon(p)) lower = expression(p, 0);
+            if (!unnest && slice_colon(p)) {
+                /* a[lo:hi], PostgreSQL's slice: either bound may be left out. */
+                int bounds;
+                advance(p);
+                parent = node(p, OP_ARRAY_SLICE, offset);
+                if (!parent) break;
+                tail = NULL;
+                add_arg(parent, &tail, left);
+                bounds = lower ? 1 : 0;
+                add_arg(parent, &tail, lower);
+                if (p->token != TK_RBRACKET) {
+                    add_arg(parent, &tail, expression(p, 0));
+                    bounds |= 2;
+                }
+                parent->value.type = DB_INTEGER;
+                parent->value.u.basic.integer = bounds;
+                expect(p, TK_RBRACKET);
+                left = parent;
+                continue;
+            }
             parent = node(p, unnest ? OP_ELEMENT_OR_NULL : OP_ELEMENT_AT, offset);
             if (!parent) break;
             tail = NULL;
             add_arg(parent, &tail, left);
-            add_arg(parent, &tail, expression(p, 0));
+            add_arg(parent, &tail, lower ? lower : expression(p, 0));
             expect(p, TK_RBRACKET);
             if (unnest) expect(p, TK_RBRACKET);
             left = parent;

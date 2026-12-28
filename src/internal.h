@@ -992,6 +992,12 @@ typedef enum db_op {
     /* PostgreSQL's arrays: a @> b (every element of b in a), a <@ b and
      * a && b (an element in common), as sets of their elements. */
     OP_ARRAY_CONTAINS, OP_ARRAY_CONTAINED, OP_ARRAY_OVERLAP,
+    /* PostgreSQL's a[lo:hi]: value.u.basic.integer has 1 when lo is
+     * given and 2 when hi is (each then an operand, in order). */
+    OP_ARRAY_SLICE,
+    /* PostgreSQL's ARRAY_POSITIONS, ARRAY_FILL, and its 18's ARRAY_REVERSE
+     * and ARRAY_SORT. */
+    OP_ARRAY_POSITIONS, OP_ARRAY_FILL, OP_ARRAY_REVERSE, OP_ARRAY_SORT,
     OP_ARRAY_ASSIGN,
     /* Vectors (vector.c): <->, <=>, <#> and INNER_PRODUCT, <+>, the
      * operator <=> (cosine distance, or MySQL's NULL-safe equality), and

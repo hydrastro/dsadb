@@ -757,6 +757,45 @@ def array_sets(dsadb):
     db.close()
 
 
+def array_functions(dsadb):
+    """PostgreSQL's a[lo:hi] slices and its array functions: array_dims,
+    array_ndims, array_positions, array_fill, array_reverse, array_sort
+    and array_to_json."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("(ARRAY[1,2,3,4])[2:3]", [2, 3]), ("(ARRAY[1,2,3,4])[2:]", [2, 3, 4]), ("(ARRAY[1,2,3,4])[:2]", [1, 2]),
+            ("(ARRAY[1,2,3,4])[:]", [1, 2, 3, 4]), ("(ARRAY[1,2,3,4])[3:2]", []),
+            ("(ARRAY[1,2,3,4])[-5:10]", [1, 2, 3, 4]),
+            ("(ARRAY[1,2,3,4])[5:9]", []), ("(ARRAY[1,2,3,4])[NULL:2]", None), ("(ARRAY[1,2,3])[1:NULL]", None),
+            ("(NULL::INTEGER[])[1:2]", None), ("ARRAY['a','b','c'][2:2]", ["b"]), ("(ARRAY[1,2,3])[1:2][2]", 2),
+            ("(ARRAY[1,2,3])[1::INTEGER:2]", [1, 2]), ("('{1,2,3}'::INTEGER[])[2:3]", [2, 3]),
+            ("array_dims(ARRAY[1,2,3])", "[1:3]"), ("array_dims(ARRAY[]::INTEGER[])", None),
+            ("array_ndims(ARRAY[1,2])", 1), ("array_ndims(ARRAY[]::INTEGER[])", None),
+            ("array_positions(ARRAY[1,2,1,NULL,1], 1)", [1, 3, 5]),
+            ("array_positions(ARRAY[1,NULL,NULL], NULL)", [2, 3]),
+            ("array_positions(ARRAY['a','b'], 'z')", []), ("array_positions(NULL::INTEGER[], 1)", None),
+            ("array_fill(7, ARRAY[3])", [7, 7, 7]), ("array_fill('x'::TEXT, ARRAY[2], ARRAY[1])", ["x", "x"]),
+            ("array_fill(7, ARRAY[0])", []), ("array_fill(NULL::INTEGER, ARRAY[2])", [None, None]),
+            ("array_reverse(ARRAY[1,2,3])", [3, 2, 1]), ("array_reverse(NULL::INTEGER[])", None),
+            ("array_sort(ARRAY[3,NULL,1,2])", [1, 2, 3, None]),
+            ("array_sort(ARRAY[3,NULL,1,2], true)", [None, 3, 2, 1]),
+            ("array_sort(ARRAY[3,NULL,1,2], false, true)", [None, 1, 2, 3]),
+            ("array_sort(ARRAY[3,NULL,1,2], true, false)", [3, 2, 1, None]),
+            ("array_sort(ARRAY['b','a','c'])", ["a", "b", "c"]),
+            ("array_to_json(ARRAY[1,2])", "[1, 2]")):
+        case(db, "SELECT " + sql, [(want,)])
+    case(db, "SELECT 'abc'[1:2]", "only an array has slices")
+    case(db, "SELECT array_fill(7, ARRAY[2,2])", "one dimension")
+    case(db, "SELECT array_fill(7, ARRAY[2], ARRAY[0])", "start at 1")
+    case(db, "SELECT array_fill(7, NULL)", "cannot be null")
+    case(db, "SELECT array_sort(5)", "needs an array")
+    case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER[])", [])
+    case(db, "INSERT INTO t VALUES (1, ARRAY[5,6,7]), (2, NULL), (3, ARRAY[]::INTEGER[])", [])
+    case(db, "SELECT id, a[2:], a[:1], a[?:?] FROM t ORDER BY id",
+         [(1, [6, 7], [5], [5, 6]), (2, None, None, None), (3, [], [], [])], [1, 2])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -766,6 +805,7 @@ def main():
         changing_with(dsadb)
         json_rows(dsadb)
         array_sets(dsadb)
+        array_functions(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)
