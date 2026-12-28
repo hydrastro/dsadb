@@ -477,7 +477,8 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
             if (db_sequence_default(c)) {
                 db_sql_put(b, "NEXT VALUE FOR ");
                 put_key(b, c->sequence);
-            } else if (c->clock_default) {
+            } else if (db_uuid_time_default(c)) db_sql_put(b, "UUID_GENERATE_V1MC()");
+            else if (c->clock_default) {
                 db_sql_put(b, c->type == DB_DATE ? "CURRENT_DATE" : c->type == DB_TIME ? "LOCALTIME" :
                            c->type == DB_TIME_TZ ? "CURRENT_TIME" : c->type == DB_TIMESTAMP ? "LOCALTIMESTAMP" :
                            c->type == DB_TIMESTAMP_TZ ? "CURRENT_TIMESTAMP" : "GEN_RANDOM_UUID()");

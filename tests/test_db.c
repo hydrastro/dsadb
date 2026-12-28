@@ -5136,7 +5136,14 @@ static void test_syntax_extras(void)
         "SELECT g, MIN(y), MAX(y), COUNT(*), AVG(x) FROM h GROUP BY g HAVING COUNT(*) > 1",
         "SELECT y || CAST(x AS VARCHAR(3)), MAX(y), SUM(id) FROM h GROUP BY y || CAST(x AS VARCHAR(3)), id % 37",
         "SELECT g, COUNT(*) FROM h GROUP BY g ORDER BY 2 DESC LIMIT 2",
-        "SELECT DISTINCT y, id % 50 FROM h ORDER BY 2, 1"
+        "SELECT DISTINCT y, id % 50 FROM h ORDER BY 2, 1",
+        /* PostgreSQL's contrib modules (contrib.c). */
+        "SELECT similarity(y, 'ab'), word_similarity('ab', y || ' x\xc3\xa9y'), strict_word_similarity('b', y), "
+        "show_trgm(y || ' \xc3\xa9t\xc3\xa9'), y % 'ab', y <-> 'bc' FROM h WHERE id < 4",
+        "SELECT unaccent('cr\xc3\xa8me \xc3\x86sir'), levenshtein(y, 'abc'), levenshtein_less_equal(y, 'b', 1), "
+        "soundex(y), difference(y, 'b') FROM h WHERE id < 3",
+        "SELECT digest(y, 'sha512'), hmac(y, 'k', 'sha224'), uuid_generate_v5(uuid_ns_url(), y), "
+        "length(gen_random_bytes(8)), length(uuid_generate_v1mc()) FROM h WHERE id < 3"
     };
     db_config_init(&config);
     db = open_db(&config);

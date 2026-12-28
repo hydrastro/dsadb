@@ -380,14 +380,16 @@ static db_status_t rebuild(db_t *db, db_table_t *t, db_column_change_t *c, int a
                 char uuid[37];
                 col = (db_column_t *)ds_vec_back(&columns);
                 fresh = *fill;
-                if (db_uuid_default(col)) {
+                status = DB_OK;
+                if (db_uuid_default(col) || db_uuid_time_default(col)) {
                     /* DEFAULT GEN_RANDOM_UUID(): a UUID of its own per row. */
-                    db_uuid_format(db, uuid);
+                    if (db_uuid_default(col)) db_uuid_format(db, uuid);
+                    else status = db_uuid_v1_format(db, uuid);
                     fresh.type = DB_TEXT;
                     fresh.u.basic.text.data = uuid;
                     fresh.u.basic.text.size = 36;
                 }
-                status = db_copy_cell(db, col, &fresh, &slot.stored[width]);
+                if (status == DB_OK) status = db_copy_cell(db, col, &fresh, &slot.stored[width]);
                 if (status != DB_OK) {
                     db_free(db, slot.stored);
                     free_rows(db, &rows, width, 0);

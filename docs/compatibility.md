@@ -303,6 +303,35 @@ ACCESS METHOD set the table's [storage policy](performance.md#storage-policies);
 name AS [NOT] MATERIALIZED (...). tests/dialects.py checks them against
 Python.
 
+The functions of PostgreSQL's common contrib modules are built in, as if
+`CREATE EXTENSION` had made them (it changes nothing):
+
+- pg_trgm: `similarity`, `word_similarity`, `strict_word_similarity`,
+  `show_trgm`, `show_limit` and `set_limit`; `text % text` (similarity at
+  least `pg_trgm.similarity_threshold`, 0.3 by default) and `text <->
+  text` (one less the similarity; between vectors `<->` stays the L2
+  distance). Trigrams are made as pg_trgm makes them (words of letters
+  and digits, lower-cased, two spaces before and one after, a trigram of
+  other characters folded by PostgreSQL's legacy CRC-32), so the numbers
+  are its, as real values. A `gin_trgm_ops` or `gist_trgm_ops` index is
+  accepted; it does not speed up `%`, `LIKE` or `<->` yet.
+- unaccent: `unaccent([dictionary,] text)`: letters without their
+  accents (canonically decomposed, their marks dropped) and the
+  ligatures, strokes, symbols and quotes that unaccent's rules spell out
+  (`Æ` AE, `ß` ss, `Ł` L, `ﬁ` fi, `“` "). Its `unaccent` dictionary is the
+  only one.
+- fuzzystrmatch: `levenshtein` (with costs too), `levenshtein_less_equal`,
+  `soundex` and `difference`, over characters, at most 255 each.
+- pgcrypto: `digest(data, type)` and `hmac(data, key, type)` with md5,
+  sha1, sha224, sha256, sha384 and sha512, and `gen_random_bytes(n)`.
+  Not here: `crypt`, `gen_salt` and the PGP functions.
+- uuid-ossp: `uuid_generate_v1`, `uuid_generate_v1mc` (time-ordered, with
+  a random multicast node), `uuid_generate_v3`, `uuid_generate_v4`,
+  `uuid_generate_v5` and the namespaces `uuid_nil`, `uuid_ns_dns`,
+  `uuid_ns_url`, `uuid_ns_oid` and `uuid_ns_x500`. `DEFAULT
+  uuid_generate_v1mc()` gives each row its own, as `gen_random_uuid()`
+  does.
+
 ## PL/pgSQL
 
 ```sql

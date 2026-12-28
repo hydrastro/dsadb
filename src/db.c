@@ -2485,6 +2485,7 @@ db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t
         return db_sequence_next(s->db, *found, (*found)->sequence, out);
     }
     if (db_uuid_default(col)) return db_uuid_value(s, out);
+    if (db_uuid_time_default(col)) return db_uuid_v1_value(s, out);
     *out = db_clock_value(s->db, col->type, s->clock_value);
     return DB_OK;
 }
@@ -4982,7 +4983,8 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
                 code[j].op == OP_CURRVAL || code[j].op == OP_SETVAL || code[j].op == OP_CALL ||
                 code[j].op == OP_SET_CONFIG || code[j].op == OP_CURRENT_SETTING || code[j].op == OP_ADVISORY ||
                 code[j].op == OP_RAISE_ERROR ||
-                (code[j].op == OP_CQL && db_cql_volatile((int)code[j].value.u.basic.integer))) return 0;
+                (code[j].op == OP_CQL && db_cql_volatile((int)code[j].value.u.basic.integer)) ||
+                (code[j].op == OP_CONTRIB && db_contrib_volatile((int)code[j].value.u.basic.integer))) return 0;
             if (code[j].op == OP_SUBQUERY && !deterministic_query(code[j].value.u.query->query, depth + 1)) return 0;
         }
     }
@@ -6096,7 +6098,8 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
                            "column is used by an index on an expression" : "column is used by a generated column");
     }
     db_value_clear(&fill);
-    if (definition && definition->clock_default == 1 && stmt->kind == ST_ADD_COLUMN) {
+    if (definition && (definition->clock_default == 1 || db_uuid_time_default(definition)) &&
+        stmt->kind == ST_ADD_COLUMN) {
         /* A UUID default: rebuild gives each row its own. */
         db_status_t status;
         status = db_computed_default(stmt, definition, &fill);

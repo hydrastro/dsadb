@@ -481,7 +481,8 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
         return DB_OK;
     }
     if (col->clock_default) {
-        *out = text_value(col->type == DB_TEXT ? "GEN_RANDOM_UUID()" : col->type == DB_DATE ? "CURRENT_DATE" :
+        *out = text_value(db_uuid_time_default(col) ? "UUID_GENERATE_V1MC()" :
+                          col->type == DB_TEXT ? "GEN_RANDOM_UUID()" : col->type == DB_DATE ? "CURRENT_DATE" :
                           col->type == DB_TIME ? "CURRENT_TIME" : "CURRENT_TIMESTAMP");
         return DB_OK;
     }

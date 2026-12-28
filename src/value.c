@@ -745,6 +745,9 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = db_temporal_arithmetic_type(ins->op,a,b);
                 if (result < 0)
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "unsupported temporal arithmetic");
+            } else if (ins->op == OP_REM && a == DB_TEXT && b == DB_TEXT) {
+                /* pg_trgm's text % text: whether they are similar. */
+                result = DB_BOOLEAN;
             } else if ((ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL || ins->op == OP_DIV ||
                         ins->op == OP_REM || ins->op == OP_NEG || ins->op == OP_POS) &&
                        (a == DB_UNKNOWN || b == DB_UNKNOWN) &&
@@ -1072,6 +1075,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         return local == a ? db_apply(db, op, &zoned, b, offset, out) : db_apply(db, op, a, &zoned, offset, out);
     }
     db_value_clear(out);
+    if (op == OP_REM && a->type == DB_TEXT && b->type == DB_TEXT) return db_trigram_match(db, a, b, out);
     /* Two INTEGERs take the same paths as below without the type tests. */
     if (a->type == DB_INTEGER && b->type == DB_INTEGER && op >= OP_ADD && op <= OP_GE) {
         if (op >= OP_EQ) {

@@ -592,10 +592,11 @@ static size_t collated_columns(const db_table_t *table)
 
 /* A column's default bits: a stored value, the clock's (or a UUID), or
  * both for a sequence's next value, whose sequence is written after the
- * column's domain. */
+ * column's domain, or on a character column for a time-ordered UUID's
+ * (uuid_generate_v1mc). */
 static int default_flags(const db_column_t *col)
 {
-    if (db_sequence_default(col)) return COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT;
+    if (db_sequence_default(col) || db_uuid_time_default(col)) return COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT;
     return col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0;
 }
 
@@ -5715,7 +5716,10 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
             flags &= ~COLUMN_CHECKS;
         }
         cols[i].clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
-        if (cols[i].clock_default && (flags & COLUMN_DEFAULT)) {
+        if (cols[i].clock_default && (flags & COLUMN_DEFAULT) && type == DB_TEXT) {
+            /* Both on text: a time-ordered UUID's. */
+            cols[i].clock_default = 3;
+        } else if (cols[i].clock_default && (flags & COLUMN_DEFAULT)) {
             /* Both: a sequence default, whose sequence follows. */
             if (!db_is_numeric(type)) { corrupt(s); return; }
             cols[i].clock_default = 2;
@@ -6043,7 +6047,8 @@ static void read_column_def(snapshot_stream_t *s, db_column_t *col, char name[64
     col->smallint = (flags & COLUMN_SMALLINT) != 0;
     col->clock_default = (flags & COLUMN_CLOCK_DEFAULT) != 0;
     col->has_default = col->clock_default || (flags & COLUMN_DEFAULT) != 0;
-    if (col->clock_default && (flags & COLUMN_DEFAULT)) {
+    if (col->clock_default && (flags & COLUMN_DEFAULT) && col->type == DB_TEXT) col->clock_default = 3;
+    else if (col->clock_default && (flags & COLUMN_DEFAULT)) {
         /* Both: a sequence default, whose sequence follows. */
         if (!db_is_numeric(col->type)) { corrupt(s); return; }
         col->clock_default = 2;

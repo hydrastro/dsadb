@@ -1323,6 +1323,35 @@ static int public_builtin(const parser_t *p)
     return !found || !db_is_function(*found);
 }
 
+static int builtin_function(parser_t *p, const char *name);
+
+/* At the '.' of schema.name (...), another schema's than public (as
+ * extensions., where hosted PostgreSQL puts its extensions): whether the
+ * schema has no function of the name and a built-in function has it. */
+static int schema_builtin(parser_t *p, const char *schema)
+{
+    parser_t look;
+    db_table_t **found;
+    const char *key;
+    char name[64], qualified[140];
+    size_t i;
+    if (strlen(schema) > 63 || !db_schema_exists(p->stmt->db, schema, strlen(schema))) return 0;
+    look = *p;
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_NAME || look.quoted || look.end - look.start >= sizeof(name))
+        return 0;
+    memcpy(name, look.sql + look.start, look.end - look.start);
+    name[look.end - look.start] = '\0';
+    for (i = 0; name[i]; i++) name[i] = (char)lower_ascii((unsigned char)name[i]);
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_LPAREN) return 0;
+    sprintf(qualified, "%s.%s", schema, name);
+    key = qualified;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (found && db_is_function(*found)) return 0;
+    return builtin_function(p, name) && p->status == DB_OK;
+}
+
 /* After qualifier.name and another '.' or '(' (6.6, 6.38): schema.table.
  * column, catalog.schema.table.column, schema.table.*, or a function
  * called with its schema, [catalog.]schema.function(...). A column keeps
@@ -3336,6 +3365,30 @@ static int pg_catalog_call(parser_t *p, db_expr_t *expr)
     /* pg_notify: the statement's rows are made at once, as an advisory
      * lock's are, so its notifications are known when it ends. */
     if (code == PGF_NOTIFY) p->advisory = 1;
+    db_value_clear(&expr->value);
+    expr->value.u.basic.integer = code;
+    return 1;
+}
+
+/* Functions of PostgreSQL's contrib modules (contrib.c): similarity,
+ * unaccent, levenshtein, digest, uuid_generate_v5 and the others. */
+static int contrib_call(parser_t *p, db_expr_t *expr)
+{
+    db_expr_t *tail;
+    int code;
+    if (!db_contrib_named(expr->name)) return 0;
+    expr->op = OP_CONTRIB;
+    tail = NULL;
+    if (followed_by(p, TK_RPAREN, NULL)) {
+        advance(p);
+        advance(p);
+    } else arg_list(p, expr, &tail);
+    if (p->status != DB_OK) return 1;
+    code = db_contrib_function(expr->name, expr->index);
+    if (code < 0) {
+        parse_fail(p, DB_SYNTAX, "wrong argument count for the function");
+        return 1;
+    }
     db_value_clear(&expr->value);
     expr->value.u.basic.integer = code;
     return 1;
@@ -5402,7 +5455,8 @@ static db_expr_t *prefix(parser_t *p)
             expect(p, TK_RBRACKET);
             return p->status == DB_OK ? expr : NULL;
         }
-        if (p->token == TK_DOT && !quoted && !strcmp(expr->name, "public") && public_builtin(p)) {
+        if (p->token == TK_DOT && !quoted &&
+            (!strcmp(expr->name, "public") ? public_builtin(p) : schema_builtin(p, expr->name))) {
             /* public.f (...) of an extension's function, as pg_dump writes
              * uuid_generate_v4 and its kin: the built-in one. */
             advance(p);
@@ -5461,6 +5515,7 @@ static db_expr_t *prefix(parser_t *p)
             if (advisory_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (cql_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (scalar_call(p, expr)) return expr;
+            if (contrib_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             if (window_call(p, expr)) return p->status == DB_OK ? expr : NULL;
             expr->op = OP_AGG;
             if (strcmp(expr->name, "count") == 0) expr->aggregate = AGG_COUNT;
@@ -6202,7 +6257,9 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
 static int uuid_default(const parser_t *p)
 {
     parser_t look;
-    if (!keyword(p, "gen_random_uuid") && !keyword(p, "uuid") && !keyword(p, "uuid_generate_v4")) return 0;
+    if (!keyword(p, "gen_random_uuid") && !keyword(p, "uuid") && !keyword(p, "uuid_generate_v4") &&
+        !keyword(p, "uuid_generate_v1") && !keyword(p, "uuid_generate_v1mc"))
+        return 0;
     look = *p;
     advance(&look);
     if (look.token != TK_LPAREN) return 0;
@@ -6222,7 +6279,8 @@ static int fixed_tree(const db_expr_t *e, size_t depth)
     if (e->op == OP_LITERAL) return 1;
     if (e->op < OP_NEG || e->op == OP_SUBQUERY || e->op == OP_NEXTVAL || e->op == OP_CURRVAL ||
         e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE ||
-        e->op == OP_ADVISORY || e->op == OP_RAISE_ERROR)
+        e->op == OP_ADVISORY || e->op == OP_RAISE_ERROR ||
+        (e->op == OP_CONTRIB && db_contrib_volatile((int)e->value.u.basic.integer)))
         return 0;
     for (arg = e->left; arg; arg = arg->next)
         if (!fixed_tree(arg, depth + 1)) return 0;
@@ -6354,9 +6412,12 @@ static int literal_default(parser_t *p, db_column_t *column)
     db_value_t *value;
     int negative, signed_literal;
     value = &column->default_value;
-    if ((keyword(p, "public") || keyword(p, "pg_catalog")) && !p->quoted && followed_by(p, TK_DOT, NULL)) {
+    if (p->token == TK_NAME && !p->quoted && followed_by(p, TK_DOT, NULL) &&
+        (keyword(p, "public") || keyword(p, "pg_catalog") || (p->end - p->start < 64 &&
+         db_schema_exists(p->stmt->db, p->sql + p->start, p->end - p->start)))) {
         /* public.uuid_generate_v4 () or pg_catalog.now (), as pg_dump
-         * qualifies them: the built-in function. */
+         * qualifies them (extensions.uuid_generate_v4 () where hosted
+         * PostgreSQL keeps them): the built-in function. */
         parser_t look;
         look = *p;
         advance(&look);
@@ -6397,7 +6458,8 @@ static int literal_default(parser_t *p, db_column_t *column)
         if (column->type != DB_TEXT || (column->char_limit > 0 && column->char_limit < 36)) {
             parse_fail(p, DB_TYPE, "a UUID default needs a character column of 36 or more"); return 1;
         }
-        column->clock_default = 1;
+        /* uuid_generate_v1 and v1mc: time-ordered UUIDs (clock_default 3). */
+        column->clock_default = keyword(p, "uuid_generate_v1") || keyword(p, "uuid_generate_v1mc") ? 3 : 1;
         advance(p);
         expect(p, TK_LPAREN);
         expect(p, TK_RPAREN);

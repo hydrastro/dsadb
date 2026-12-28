@@ -2074,7 +2074,8 @@ static int constant_tree(const db_expr_t *expr, size_t depth)
         expr->op == OP_CLOCK) return 1;
     if (expr->op < OP_NEG || expr->op == OP_SUBQUERY || expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL ||
         expr->op == OP_SETVAL || expr->op == OP_SET_CONFIG || expr->op == OP_ADVISORY || expr->op == OP_RAISE_ERROR ||
-        (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer))) return 0;
+        (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer)) ||
+        (expr->op == OP_CONTRIB && db_contrib_volatile((int)expr->value.u.basic.integer))) return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!constant_tree(arg, depth + 1)) return 0;
     return !expr->right || constant_tree(expr->right, depth + 1);
@@ -3578,6 +3579,11 @@ static db_status_t bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
     } else if (db_uuid_default(column)) {
         expr->op = OP_UUID;
         expr->index = 0;
+    } else if (db_uuid_time_default(column)) {
+        expr->op = OP_CONTRIB;
+        expr->index = 0;
+        db_value_clear(&expr->value);
+        expr->value.u.basic.integer = CONTRIB_UUID_V1MC;
     } else if (column->clock_default) {
         expr->op = OP_CLOCK;
         expr->value.type = column->type;
@@ -4167,7 +4173,8 @@ static int computed_bound(const db_expr_t *expr, size_t depth)
         expr->op == OP_SETVAL || expr->op == OP_RANDOM || expr->op == OP_UUID || expr->op == OP_CALL ||
         expr->op == OP_SAMPLE || expr->op == OP_AGG || expr->op == OP_GROUP || expr->op == OP_SET_CONFIG ||
         expr->op == OP_ADVISORY || expr->op == OP_RAISE_ERROR ||
-        (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer)))
+        (expr->op == OP_CQL && db_cql_volatile((int)expr->value.u.basic.integer)) ||
+        (expr->op == OP_CONTRIB && db_contrib_volatile((int)expr->value.u.basic.integer)))
         return 0;
     for (arg = expr->left; arg; arg = arg->next)
         if (!computed_bound(arg, depth + 1)) return 0;
@@ -6109,7 +6116,8 @@ static db_status_t check_allowed(db_stmt_t *s, const db_expr_t *expr, size_t dep
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot contain an aggregate or window function");
     if (expr->op == OP_CLOCK)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot read the clock");
-    if (expr->op == OP_RANDOM || expr->op == OP_UUID)
+    if (expr->op == OP_RANDOM || expr->op == OP_UUID ||
+        (expr->op == OP_CONTRIB && db_contrib_volatile((int)expr->value.u.basic.integer)))
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot use a random value");
     if (expr->op == OP_NEXTVAL || expr->op == OP_CURRVAL || expr->op == OP_SETVAL)
         return db_fail(s->db, DB_TYPE, expr->offset, "CHECK cannot use a sequence");
@@ -6721,6 +6729,9 @@ static void generated_inputs(db_generated_program_t *g)
         case OP_CQL: case OP_NEXTVAL: case OP_CURRVAL: case OP_SETVAL: case OP_AGG: case OP_WINDOW: case OP_GROUP:
         case OP_GROUPING: case OP_DOMAIN:
             g->pure = 0;
+            break;
+        case OP_CONTRIB:
+            if (db_contrib_volatile((int)ins->value.u.basic.integer)) g->pure = 0;
             break;
         default: break;
         }

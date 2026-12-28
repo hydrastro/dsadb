@@ -412,6 +412,8 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     if (op == OP_CQL)
         return db_cql_function_type(s->db, (int)ins->value.u.basic.integer, args, ins->index, ins->offset, out);
+    if (op == OP_CONTRIB)
+        return db_contrib_type(s->db, (int)ins->value.u.basic.integer, args, ins->index, ins->offset, out);
     if (op == OP_CURRENT_SETTING) {
         actual = (int)args[0].u.basic.integer;
         if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
@@ -1399,6 +1401,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         return op == OP_SUBSTRING ? substring(db, ins, args, out) : collated_like(stmt, ins, args, out);
     }
     if (op >= OP_ARRAY && op <= OP_ARRAY_ASSIGN) return db_collection_function(stmt, ins, args, out);
+    /* pg_trgm's text <-> text, where neither reads as a vector. */
+    if (op == OP_L2_DISTANCE && ins->index == 2 && db_trigram_text(&args[0]) && db_trigram_text(&args[1]))
+        return db_trigram_distance(db, &args[0], &args[1], out);
     if (op >= OP_L2_DISTANCE && op <= OP_L2_NORMALIZE) return db_vector_function(stmt, ins, args, out);
     if (op >= OP_TO_TSVECTOR && op <= OP_MATCH_AGAINST) return db_fts_function(stmt, ins, args, out);
     if (op >= OP_ST_GEOMFROMTEXT && op <= OP_MBR_EQUALS) return db_spatial_function(stmt, ins, args, out);
@@ -1678,6 +1683,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         (args[0].type != DB_NULL || ins->value.u.basic.integer == PGF_NOTIFY))
         return db_pg_function_call(stmt, ins, args, out);   /* format_type(oid, NULL) has a value. */
     if (op == OP_CQL) return db_cql_function_call(stmt, ins, args, out);   /* NULLs mean empty collections. */
+    if (op == OP_CONTRIB) return db_contrib_call(stmt, ins, args, out);
     if (op == OP_RAISE_ERROR) {
         /* An application's SQLSTATE: five digits or capitals, not of
          * class 00 (success), NULL none; the message as given (none for

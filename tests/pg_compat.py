@@ -850,6 +850,88 @@ def structure_sample(dsadb, cli, work):
     db.close()
 
 
+def contrib_functions(dsadb):
+    """Functions of PostgreSQL's contrib modules, built in: pg_trgm
+    (similarity, word_similarity, strict_word_similarity, show_trgm, % and
+    <-> on text, set_limit), unaccent, fuzzystrmatch (levenshtein, soundex,
+    difference), pgcrypto (digest, hmac, gen_random_bytes) and uuid-ossp,
+    with the values PostgreSQL's documentation and the RFCs give."""
+    db = dsadb.connect()
+    case(db, "SELECT show_trgm('cat'), show_trgm('Hello, World!')",
+         [(["  c", " ca", "at ", "cat"], ["  h", "  w", " he", " wo", "ell", "hel", "ld ", "llo", "lo ", "orl", "rld",
+                                          "wor"])])
+    case(db, "SELECT round(similarity('word', 'words')::numeric, 6), "
+             "round(similarity('word', 'two words')::numeric, 6), "
+             "round(word_similarity('word', 'two words')::numeric, 6), "
+             "round(strict_word_similarity('word', 'two words')::numeric, 6), similarity('', 'x')",
+         [(decimal.Decimal("0.571429"), decimal.Decimal("0.363636"), decimal.Decimal("0.800000"),
+           decimal.Decimal("0.571429"), 0.0)])
+    case(db, "SELECT 'word' % 'words', 'word' % 'two words', round(('abc' <-> 'abd')::numeric, 6), "
+             "'[1,2]' <-> '[2,2]'", [(True, True, decimal.Decimal("0.666667"), 1.0)])
+    case(db, "SELECT round(show_limit()::numeric, 2), set_limit(0.6) > 0.5, 'word' % 'words', "
+             "current_setting('pg_trgm.similarity_threshold')", [(decimal.Decimal("0.30"), True, False, "0.6")])
+    case(db, "SELECT set_limit(2)", "invalid value")
+    case(db, "SELECT set_limit(0.3)", [(0.30000001192092896,)])
+    case(db, "CREATE TABLE people (name text)", [])
+    case(db, "INSERT INTO people VALUES ('john'), ('jon'), ('joan'), ('mary')", [])
+    case(db, "CREATE INDEX people_trgm ON people USING gin (name public.gin_trgm_ops)", [])
+    case(db, "SELECT name FROM people WHERE name % 'jon' ORDER BY name <-> 'jon', name", [("jon",)])
+    case(db, "SELECT name FROM people ORDER BY name <-> 'jon', name LIMIT 2", [("jon",), ("joan",)])
+    case(db, "SELECT unaccent('Hôtel crème brûlée'), unaccent('unaccent', 'Æsir straße Łódź œuvre'), "
+             "unaccent('ﬁnal “quoted” – dash')", [("Hotel creme brulee", "AEsir strasse Lodz oeuvre",
+                                                     'final "quoted" - dash')])
+    case(db, "SELECT unaccent('nothing', 'x')", "dictionary does not exist")
+    case(db, "SELECT levenshtein('kitten', 'sitting'), levenshtein('kitten', 'sitting', 1, 1, 2), "
+             "levenshtein_less_equal('kitten', 'sitting', 2), levenshtein('ñu', 'nu')", [(3, 5, 3, 1)])
+    case(db, "SELECT levenshtein(repeat('a', 256), 'a')", "maximum length of 255 characters")
+    case(db, "SELECT soundex('Robert'), soundex('Rupert'), soundex('Tymczak'), soundex('Pfister'), "
+             "soundex('Ashcraft'), difference('Robert', 'Rupert'), difference('Ann', 'Andrew'), soundex('')",
+         [("R163", "R163", "T522", "P236", "A261", 4, 2, "")])
+    case(db, "SELECT encode(digest('abc', 'md5'), 'hex'), encode(digest('abc', 'sha1'), 'hex'), "
+             "encode(digest('abc', 'SHA224'), 'hex'), encode(digest(CAST('abc' AS bytea), 'sha256'), 'hex')",
+         [("900150983cd24fb0d6963f7d28e17f72", "a9993e364706816aba3e25717850c26c9cd0d89d",
+           "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+           "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")])
+    case(db, "SELECT encode(digest('abc', 'sha384'), 'hex'), encode(digest('abc', 'sha512'), 'hex')",
+         [("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+           "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd"
+           "454d4423643ce80e2a9ac94fa54ca49f")])
+    case(db, "SELECT digest('abc', 'sha3')", 'Cannot use "sha3": No such hash algorithm')
+    case(db, "SELECT encode(hmac('what do ya want for nothing?', 'Jefe', 'sha256'), 'hex'), "
+             "encode(hmac('what do ya want for nothing?', 'Jefe', 'md5'), 'hex')",
+         [("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "750c783e6ab0b503eaa86e310a5db738")])
+    case(db, "SELECT length(gen_random_bytes(16)), gen_random_bytes(4) <> gen_random_bytes(4)", [(16, True)])
+    case(db, "SELECT gen_random_bytes(0)", "Length not in range")
+    case(db, "SELECT uuid_generate_v5(uuid_ns_dns(), 'www.example.com'), "
+             "uuid_generate_v3(uuid_ns_dns(), 'www.example.com'), uuid_nil(), uuid_ns_url(), uuid_ns_oid(), "
+             "uuid_ns_x500()", [("2ed6657d-e927-568b-95e1-2665a8aea6a2", "5df41881-3aed-3515-88a7-2f4a814cf09e",
+                                 "00000000-0000-0000-0000-000000000000", "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+                                 "6ba7b812-9dad-11d1-80b4-00c04fd430c8", "6ba7b814-9dad-11d1-80b4-00c04fd430c8")])
+    case(db, "SELECT uuid_generate_v1() <> uuid_generate_v1(), substr(uuid_generate_v1mc(), 15, 1), "
+             "substr(uuid_generate_v1(), 20, 1) IN ('8', '9', 'a', 'b')", [(True, "1", True)])
+    case(db, "SELECT uuid_generate_v5('not a uuid', 'x')", "invalid input syntax for type uuid")
+    # Time-ordered UUIDs as column defaults, per row, kept by the dump.
+    case(db, "CREATE TABLE ids (id int, u uuid DEFAULT public.uuid_generate_v1mc(), plain text "
+             "GENERATED ALWAYS AS (unaccent(name)) STORED, name text)", [])
+    case(db, "INSERT INTO ids (id, name) VALUES (1, 'Crème'), (2, 'Brûlée')", [])
+    case(db, "SELECT count(DISTINCT u), min(substr(u, 15, 1)), max(plain) FROM ids", [(2, "1", "Creme")])
+    case(db, "SELECT column_default FROM information_schema.columns WHERE table_name = 'ids' AND column_name = 'u'",
+         [("UUID_GENERATE_V1MC()",)])
+    case(db, "CREATE TABLE bad (n text CHECK (n <> CAST(gen_random_bytes(1) AS text)))", "random value")
+    case(db, "SELECT similarity(NULL, 'a'), unaccent(NULL), levenshtein(NULL, 'a'), digest(NULL, 'md5')",
+         [(None, None, None, None)])
+    # Called through the schema an extension was made in, as hosted
+    # PostgreSQL keeps them in extensions: the built-in function, unless
+    # the schema has its own.
+    case(db, "CREATE SCHEMA extensions", [])
+    case(db, "SELECT extensions.similarity('a', 'a'), length(extensions.uuid_generate_v4())", [(1.0, 36)])
+    case(db, "CREATE TABLE keyed (id uuid DEFAULT extensions.uuid_generate_v4() PRIMARY KEY)", [])
+    case(db, "CREATE FUNCTION extensions.mine(t text) RETURNS text RETURN 'mine ' || t", [])
+    case(db, "SELECT extensions.mine('x'), extensions.soundex('Robert')", [("mine x", "R163")])
+    case(db, "SELECT extensions.nothing_here()", "unknown SQL function")
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1201,6 +1283,7 @@ def main():
         json_values(dsadb)
         migrations(dsadb)
         structure_sample(dsadb, cli, work)
+        contrib_functions(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

@@ -1021,6 +1021,7 @@ typedef enum db_op {
     OP_PG_CATALOG,                 /* A pg_catalog function (pg_catalog.c); value: its PGF_ code. */
     OP_ADVISORY,                   /* An advisory lock function (advisory.c); value: its code. */
     OP_CQL,                        /* A function of the CQL front end (cql_functions.c); value: its code. */
+    OP_CONTRIB,                    /* A function of PostgreSQL's contrib modules (contrib.c); value: its code. */
     /* PostgreSQL's x op ANY (array) and x op ALL (array): two operands,
      * the comparison in value.u.basic.integer. */
     OP_ANY_ARRAY, OP_ALL_ARRAY,
@@ -3379,6 +3380,8 @@ db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
  * column, a new UUID for a character column (DEFAULT GEN_RANDOM_UUID()),
  * or with clock_default 2 the next value of a sequence. */
 #define db_uuid_default(col) ((col)->clock_default == 1 && (col)->type == DB_TEXT)
+/* clock_default 3: a version 1 UUID per row (uuid_generate_v1mc). */
+#define db_uuid_time_default(col) ((col)->clock_default == 3)
 #define db_sequence_default(col) ((col)->clock_default == 2)
 /* A hidden column: the stored value of an index's expression (index.c's
  * expression indexes), named ".ix<n>". Statements cannot name it, and
@@ -4059,6 +4062,31 @@ int db_cql_json_members(db_t *db, const char *doc, size_t size, const char *cons
                         int *present, char *unknown, size_t room);
 int db_cql_volatile(int code);
 db_status_t db_cql_function_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
+/* contrib.c: functions of PostgreSQL's contrib modules (OP_CONTRIB):
+ * pg_trgm, unaccent, fuzzystrmatch, pgcrypto's digests, uuid-ossp. */
+enum {
+    CONTRIB_SIMILARITY, CONTRIB_WORD_SIMILARITY, CONTRIB_STRICT_WORD_SIMILARITY, CONTRIB_TRGM_DISTANCE,
+    CONTRIB_TRGM_MATCH, CONTRIB_SHOW_TRGM, CONTRIB_SHOW_LIMIT, CONTRIB_SET_LIMIT, CONTRIB_UNACCENT,
+    CONTRIB_LEVENSHTEIN, CONTRIB_LEVENSHTEIN_LE, CONTRIB_SOUNDEX, CONTRIB_DIFFERENCE, CONTRIB_DIGEST, CONTRIB_HMAC,
+    CONTRIB_RANDOM_BYTES, CONTRIB_UUID_V1, CONTRIB_UUID_V1MC, CONTRIB_UUID_V3, CONTRIB_UUID_V5, CONTRIB_UUID_NIL,
+    CONTRIB_UUID_NS_DNS, CONTRIB_UUID_NS_URL, CONTRIB_UUID_NS_OID, CONTRIB_UUID_NS_X500
+};
+int db_contrib_function(const char *name, size_t args);
+int db_contrib_named(const char *name);
+int db_contrib_volatile(int code);
+db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
+db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* pg_trgm's text % text and text <-> text (not vectors: db_trigram_text). */
+db_status_t db_trigram_match(db_t *db, const db_value_t *a, const db_value_t *b, db_value_t *out);
+db_status_t db_trigram_distance(db_t *db, const db_value_t *a, const db_value_t *b, db_value_t *out);
+int db_trigram_text(const db_value_t *v);
+/* uuid_generate_v1mc's UUID, as text (36 characters and a NUL). */
+db_status_t db_uuid_v1_format(db_t *db, char out[37]);
+db_status_t db_uuid_v1_value(db_stmt_t *s, db_value_t *out);
+/* string.c's UTF-8 and unaccent, for contrib.c. */
+unsigned long db_utf8_next(const db_text_t *text, size_t *at);
+size_t db_utf8_put(unsigned long c, char *out);
+db_status_t db_unaccent_text(db_stmt_t *s, const db_text_t *in, db_text_t *out);
 db_status_t db_cql_function_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* The language statements are read in (SET language): DB_LANGUAGE_*. */
 #define DB_LANGUAGE_SQL 0

@@ -1195,6 +1195,118 @@ int db_collate_folds(int collation)
     return collation == DB_COLLATE_NOCASE || collation == DB_COLLATE_NOACCENT;
 }
 
+/* UTF-8 for contrib.c: a scalar value at *at (advancing it), and one
+ * written to out (NULL: only counted). */
+unsigned long db_utf8_next(const db_text_t *text, size_t *at)
+{
+    return next_code(text, at);
+}
+
+size_t db_utf8_put(unsigned long c, char *out)
+{
+    return encode_code(c, out);
+}
+
+/* unaccent's letters that no canonical decomposition takes apart, as
+ * PostgreSQL's unaccent.rules gives them (ligatures, strokes, symbols
+ * and quotes too). */
+static const struct { unsigned long c; const char *to; } unaccent_extra[] = {
+    {0x00A9, "(C)"}, {0x00AB, "<<"}, {0x00AD, "-"}, {0x00AE, "(R)"}, {0x00B1, "+/-"}, {0x00BB, ">>"},
+    {0x00BC, " 1/4"}, {0x00BD, " 1/2"}, {0x00BE, " 3/4"}, {0x00C6, "AE"}, {0x00D0, "D"}, {0x00D7, "x"},
+    {0x00D8, "O"}, {0x00DE, "TH"}, {0x00DF, "ss"}, {0x00E6, "ae"}, {0x00F0, "d"}, {0x00F7, "/"},
+    {0x00F8, "o"}, {0x00FE, "th"}, {0x0110, "D"}, {0x0111, "d"}, {0x0126, "H"}, {0x0127, "h"},
+    {0x0131, "i"}, {0x0132, "IJ"}, {0x0133, "ij"}, {0x0138, "q"}, {0x013F, "L"}, {0x0140, "l"},
+    {0x0141, "L"}, {0x0142, "l"}, {0x0149, "'n"}, {0x014A, "N"}, {0x014B, "n"}, {0x0152, "OE"},
+    {0x0153, "oe"}, {0x0166, "T"}, {0x0167, "t"}, {0x017F, "s"}, {0x0180, "b"}, {0x0181, "B"},
+    {0x0182, "B"}, {0x0183, "b"}, {0x0187, "C"}, {0x0188, "c"}, {0x0189, "D"}, {0x018A, "D"},
+    {0x018B, "D"}, {0x018C, "d"}, {0x0190, "E"}, {0x0191, "F"}, {0x0192, "f"}, {0x0193, "G"},
+    {0x0195, "hv"}, {0x0196, "I"}, {0x0197, "I"}, {0x0198, "K"}, {0x0199, "k"}, {0x019A, "l"},
+    {0x019D, "N"}, {0x019E, "n"}, {0x01A2, "OI"}, {0x01A3, "oi"}, {0x01A4, "P"}, {0x01A5, "p"},
+    {0x01AB, "t"}, {0x01AC, "T"}, {0x01AD, "t"}, {0x01AE, "T"}, {0x01B2, "V"}, {0x01B3, "Y"},
+    {0x01B4, "y"}, {0x01B5, "Z"}, {0x01B6, "z"}, {0x01C4, "DZ"}, {0x01C5, "Dz"}, {0x01C6, "dz"},
+    {0x01C7, "LJ"}, {0x01C8, "Lj"}, {0x01C9, "lj"}, {0x01CA, "NJ"}, {0x01CB, "Nj"}, {0x01CC, "nj"},
+    {0x01E4, "G"}, {0x01E5, "g"}, {0x01F1, "DZ"}, {0x01F2, "Dz"}, {0x01F3, "dz"}, {0x0221, "d"},
+    {0x0224, "Z"}, {0x0225, "z"}, {0x0234, "l"}, {0x0235, "n"}, {0x0236, "t"}, {0x0237, "j"},
+    {0x0238, "db"}, {0x0239, "qp"}, {0x023A, "A"}, {0x023B, "C"}, {0x023C, "c"}, {0x023D, "L"},
+    {0x023E, "T"}, {0x023F, "s"}, {0x0240, "z"}, {0x0243, "B"}, {0x0244, "U"}, {0x0246, "E"},
+    {0x0247, "e"}, {0x0248, "J"}, {0x0249, "j"}, {0x024C, "R"}, {0x024D, "r"}, {0x024E, "Y"},
+    {0x024F, "y"}, {0x02B9, "'"}, {0x02BA, "\""}, {0x02BB, "'"}, {0x02BC, "'"}, {0x02BD, "'"},
+    {0x02C8, "'"}, {0x02CB, "`"}, {0x02CD, "_"}, {0x02D0, ":"}, {0x02DC, "~"}, {0x1E9E, "SS"},
+    {0x2002, " "}, {0x2003, " "}, {0x2004, " "}, {0x2005, " "}, {0x2006, " "}, {0x2008, " "},
+    {0x2009, " "}, {0x200A, " "}, {0x2010, "-"}, {0x2011, "-"}, {0x2012, "-"}, {0x2013, "-"},
+    {0x2014, "-"}, {0x2015, "-"}, {0x2018, "'"}, {0x2019, "'"}, {0x201A, ","}, {0x201B, "'"},
+    {0x201C, "\""}, {0x201D, "\""}, {0x201E, ",,"}, {0x201F, "\""}, {0x2024, "."}, {0x2025, ".."},
+    {0x2026, "..."}, {0x2039, "<"}, {0x203A, ">"}, {0x2044, "/"}, {0x20A0, "CE"}, {0x20A2, "Cr"},
+    {0x20A3, "Fr."}, {0x20A4, "L."}, {0x20A7, "Pts"}, {0x20B9, "Rs"}, {0x2100, "a/c"}, {0x2101, "a/s"},
+    {0x2103, "\xC2\xB0" "C"}, {0x2105, "c/o"}, {0x2106, "c/u"}, {0x2109, "\xC2\xB0" "F"}, {0x2116, "No"},
+    {0x2117, "(P)"}, {0x2120, "SM"}, {0x2121, "TEL"}, {0x2122, "TM"}, {0x2212, "-"}, {0x2215, "/"},
+    {0x2216, "\\"}, {0x2217, "*"}, {0x2223, "|"}, {0x2236, ":"}, {0x223C, "~"}, {0x2264, "<="},
+    {0x2265, ">="}, {0xFB00, "ff"}, {0xFB01, "fi"}, {0xFB02, "fl"}, {0xFB03, "ffi"}, {0xFB04, "ffl"},
+    {0xFB05, "st"}, {0xFB06, "st"}
+};
+
+static const char *unaccented(unsigned long c)
+{
+    size_t lo, hi, mid;
+    lo = 0;
+    hi = sizeof(unaccent_extra) / sizeof(unaccent_extra[0]);
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (unaccent_extra[mid].c < c) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < sizeof(unaccent_extra) / sizeof(unaccent_extra[0]) && unaccent_extra[lo].c == c ?
+           unaccent_extra[lo].to : NULL;
+}
+
+/* unaccent(text): each letter without its accents (canonically
+ * decomposed, its combining marks dropped, then composed back), and the
+ * letters, ligatures and symbols unaccented lists as theirs. */
+db_status_t db_unaccent_text(db_stmt_t *s, const db_text_t *in, db_text_t *out)
+{
+    unsigned long parts[32], c;
+    const char *to;
+    size_t used, at, n, k;
+    char *data;
+    int pass;
+    data = NULL;
+    used = 0;
+    for (pass = 0; pass < 2; pass++) {
+        used = 0;
+        for (at = 0; at < in->size;) {
+            c = next_code(in, &at);
+            if (c < 0x80) {
+                if (data) data[used] = (char)c;
+                used++;
+                continue;
+            }
+            to = unaccented(c);
+            if (to) {
+                if (data) memcpy(data + used, to, strlen(to));
+                used += strlen(to);
+                continue;
+            }
+            n = decompose_char(c, 0, NULL);
+            if (n > sizeof(parts) / sizeof(parts[0])) n = 0;
+            if (n) (void)decompose_char(c, 0, parts);
+            /* A letter with marks: the letter alone; a mark alone stays. */
+            if (n > 1 && !combining_class(parts[0])) {
+                for (k = 1; k < n && combining_class(parts[k]); k++) continue;
+                if (k == n) n = 1;
+                else n = 0;
+            } else n = 0;
+            used += encode_code(n ? parts[0] : c, data ? data + used : NULL);
+        }
+        if (pass) break;
+        data = (char *)db_text_alloc(s, used + 1);
+        if (!data) return db_alloc_error(s->db);
+    }
+    data[used] = '\0';
+    out->data = data;
+    out->size = used;
+    return DB_OK;
+}
+
 /* LIKE under NOCASE reads each character lowercased; under NOACCENT also
  * decomposed without its marks, so one character stays one character. */
 db_status_t db_collate_fold(db_stmt_t *s, int collation, const db_text_t *in, db_text_t *out)
