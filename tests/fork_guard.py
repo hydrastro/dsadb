@@ -1,4 +1,6 @@
-"""A threaded server must reject startup if the queue guards cannot be installed."""
+"""A threaded server must reject startup if the queue guards cannot be installed:
+I/O threads, engine threads or the log's sync thread (on by default), alone or
+together. With none of them it serves."""
 from pathlib import Path
 import socket
 import subprocess
@@ -7,17 +9,18 @@ import tempfile
 import time
 
 
-def run(io, engines):
+def run(io, engines, sync):
     with tempfile.TemporaryDirectory() as work:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         args = [sys.argv[1], "--database", str(Path(work) / "db"), "--serve", "--no-socket",
                 "--host", "127.0.0.1", "--port", str(port),
-                "--io-threads", str(io), "--engine-threads", str(engines)]
+                "--io-threads", str(io), "--engine-threads", str(engines),
+                "--sync-thread", "on" if sync else "off"]
         child = subprocess.Popen(args, stderr=subprocess.PIPE, text=True)
         try:
-            if io or engines:
+            if io or engines or sync:
                 err = child.communicate(timeout=10)[1]
                 assert child.returncode != 0 and "pthread_atfork" in err, (args, child.returncode, err)
                 assert "serving 127.0.0.1" not in err, err
@@ -37,6 +40,8 @@ def run(io, engines):
                 child.communicate(timeout=10)
 
 
-for pair in ((0, 0), (1, 0), (0, 1), (1, 1)):
-    run(*pair)
-print("threaded startup refused without the fork guard, single thread usable")
+for io in (0, 1):
+    for engines in (0, 1):
+        for sync in (False, True):
+            run(io, engines, sync)
+print("threaded startup refused without the fork guard (7 cases), single thread usable")
