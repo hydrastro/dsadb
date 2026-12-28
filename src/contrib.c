@@ -37,7 +37,21 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"uuid_ns_dns", CONTRIB_UUID_NS_DNS, 0, 0, DB_TEXT},
     {"uuid_ns_url", CONTRIB_UUID_NS_URL, 0, 0, DB_TEXT},
     {"uuid_ns_oid", CONTRIB_UUID_NS_OID, 0, 0, DB_TEXT},
-    {"uuid_ns_x500", CONTRIB_UUID_NS_X500, 0, 0, DB_TEXT}
+    {"uuid_ns_x500", CONTRIB_UUID_NS_X500, 0, 0, DB_TEXT},
+    /* Network addresses (inet.c): inet('...') casts as ::inet does. */
+    {"inet", CONTRIB_INET_IN, 1, 1, DB_TEXT}, {"cidr", CONTRIB_CIDR_IN, 1, 1, DB_TEXT},
+    {"macaddr", CONTRIB_MACADDR_IN, 1, 1, DB_TEXT}, {"macaddr8", CONTRIB_MACADDR8_IN, 1, 1, DB_TEXT},
+    {"host", CONTRIB_INET_HOST, 1, 1, DB_TEXT}, {"abbrev", CONTRIB_INET_ABBREV, 1, 1, DB_TEXT},
+    {"masklen", CONTRIB_INET_MASKLEN, 1, 1, DB_INTEGER}, {"family", CONTRIB_INET_FAMILY, 1, 1, DB_INTEGER},
+    {"network", CONTRIB_INET_NETWORK, 1, 1, DB_TEXT}, {"broadcast", CONTRIB_INET_BROADCAST, 1, 1, DB_TEXT},
+    {"netmask", CONTRIB_INET_NETMASK, 1, 1, DB_TEXT}, {"hostmask", CONTRIB_INET_HOSTMASK, 1, 1, DB_TEXT},
+    {"set_masklen", CONTRIB_INET_SET_MASKLEN, 2, 2, DB_TEXT},
+    {"inet_same_family", CONTRIB_INET_SAME_FAMILY, 2, 2, DB_BOOLEAN},
+    {"inet_merge", CONTRIB_INET_MERGE, 2, 2, DB_TEXT},
+    {"network_sub", CONTRIB_INET_SUBNET, 2, 2, DB_BOOLEAN}, {"network_subeq", CONTRIB_INET_SUBNET_EQ, 2, 2, DB_BOOLEAN},
+    {"network_sup", CONTRIB_INET_SUPERNET, 2, 2, DB_BOOLEAN},
+    {"network_supeq", CONTRIB_INET_SUPERNET_EQ, 2, 2, DB_BOOLEAN},
+    {"network_overlap", CONTRIB_INET_OVERLAP, 2, 2, DB_BOOLEAN}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -79,7 +93,7 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
         if (type == DB_NULL || type == DB_UNKNOWN) continue;
         text_like = type == DB_TEXT || ((code == CONTRIB_DIGEST || code == CONTRIB_HMAC) && i < 2 &&
                                         type == DB_BINARY);
-        if (code == CONTRIB_SET_LIMIT) text_like = db_is_numeric(type);
+        if (code == CONTRIB_SET_LIMIT || (code == CONTRIB_INET_SET_MASKLEN && i == 1)) text_like = db_is_numeric(type);
         else if ((code == CONTRIB_LEVENSHTEIN || code == CONTRIB_LEVENSHTEIN_LE) && i >= 2)
             text_like = type == DB_INTEGER || type == DB_BIGINT;
         else if (code == CONTRIB_RANDOM_BYTES) text_like = type == DB_INTEGER || type == DB_BIGINT;
@@ -886,6 +900,13 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
     }
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
+    if (code >= CONTRIB_INET_IN && code <= CONTRIB_MACADDR8_IN)
+        return db_inet_cast(s, DB_INET_INET + (code - CONTRIB_INET_IN), &args[0], ins->offset, out);
+    if (code >= CONTRIB_INET_SUBNET && code <= CONTRIB_INET_OVERLAP)
+        return db_inet_compare_op(db, DB_INET_SUBNET + (code - CONTRIB_INET_SUBNET), &args[0], &args[1], ins->offset,
+                                  out);
+    if (code >= CONTRIB_INET_HOST && code <= CONTRIB_INET_MERGE)
+        return db_inet_function(s, DB_INET_HOST + (code - CONTRIB_INET_HOST), args, ins->offset, out);
     switch (code) {
     case CONTRIB_SIMILARITY: case CONTRIB_TRGM_DISTANCE:
         status = text_similarity(db, &args[0].u.basic.text, &args[1].u.basic.text, &v);
@@ -938,8 +959,9 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         k = digest_named(&args[ins->index - 1].u.basic.text);
         if (!k) {
             char message[120];
-            sprintf(message, "Cannot use \"%.60s\": No such hash algorithm",
-                    args[ins->index - 1].u.basic.text.size <= 60 ? args[ins->index - 1].u.basic.text.data : "?");
+            sprintf(message, "Cannot use \"%.*s\": No such hash algorithm",
+                    (int)(args[ins->index - 1].u.basic.text.size <= 60 ? args[ins->index - 1].u.basic.text.size : 60),
+                    args[ins->index - 1].u.basic.text.data);
             return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
         }
         if (code == CONTRIB_HMAC) return hmac(s, k, &args[0].u.basic.text, &args[1].u.basic.text, out);

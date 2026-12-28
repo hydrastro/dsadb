@@ -932,6 +932,54 @@ def contrib_functions(dsadb):
     db.close()
 
 
+def network_addresses(dsadb):
+    """PostgreSQL's inet, cidr, macaddr and macaddr8, kept as their text:
+    the casts read and write them as PostgreSQL does (its documentation's
+    cidr input table), the functions and the <<, <<=, >>, >>= and &&
+    operators read the text, and a Devise users table works."""
+    db = dsadb.connect()
+    for text, out in (("192.168.100.128/25", "192.168.100.128/25"), ("192.168/24", "192.168.0.0/24"),
+                      ("192.168/25", "192.168.0.0/25"), ("192.168.1", "192.168.1.0/24"),
+                      ("192.168", "192.168.0.0/24"), ("128.1", "128.1.0.0/16"), ("128", "128.0.0.0/16"),
+                      ("128.1.2", "128.1.2.0/24"), ("10.1.2", "10.1.2.0/24"), ("10.1", "10.1.0.0/16"),
+                      ("10", "10.0.0.0/8"), ("10.1.2.3/32", "10.1.2.3/32"),
+                      ("2001:4f8:3:ba::/64", "2001:4f8:3:ba::/64"),
+                      ("2001:4f8:3:ba:2e0:81ff:fe22:d1f1/128", "2001:4f8:3:ba:2e0:81ff:fe22:d1f1/128"),
+                      ("::ffff:1.2.3.0/120", "::ffff:1.2.3.0/120"), ("::ffff:1.2.3.0/128", "::ffff:1.2.3.0/128")):
+        case(db, "SELECT CAST('%s' AS cidr)" % text, [(out,)])
+    case(db, "SELECT '10.1.2.3/8'::cidr", "invalid cidr value")
+    case(db, "SELECT '192.168.1.5'::inet, '192.168.1.5/24'::inet, '192.168.1.5/32'::inet, '10.1/16'::inet, "
+             "'::1'::inet, '2001:DB8::1/64'::inet, '2001:db8:0:0:1:0:0:1'::inet, inet '::ffff:1.2.3.4'",
+         [("192.168.1.5", "192.168.1.5/24", "192.168.1.5", "10.1.0.0/16", "::1", "2001:db8::1/64",
+           "2001:db8::1:0:0:1", "::ffff:1.2.3.4")])
+    for bad in ("bad", "1.2.3.4/33", "10.1", "10.1/24", "1:2:3:4:5:6:7:8:9", "1::2::3"):
+        case(db, "SELECT CAST('%s' AS inet)" % bad, "invalid input syntax for type inet")
+    case(db, "SELECT host('192.168.1.5/24'), masklen('192.168.1.5/24'), family('::1'), network('192.168.1.5/24'), "
+             "broadcast('192.168.1.5/24'), netmask('192.168.1.5/24'), hostmask('192.168.1.5/24')",
+         [("192.168.1.5", 24, 6, "192.168.1.0/24", "192.168.1.255/24", "255.255.255.0", "0.0.0.255")])
+    case(db, "SELECT set_masklen('192.168.1.5/24', 16), inet_same_family('1.2.3.4', '::1'), "
+             "inet_merge('192.168.1.5/24', '192.168.2.5/24'), netmask('::1/64'), abbrev('10.1.0.0/16'::inet)",
+         [("192.168.1.5/16", False, "192.168.0.0/22", "ffff:ffff:ffff:ffff::", "10.1.0.0/16")])
+    case(db, "SELECT '192.168.1.5' << '192.168.1.0/24', '192.168.1.0/24' << '192.168.1.0/24', "
+             "'192.168.1.0/24' <<= '192.168.1.0/24', '192.168.1.0/24' >> '192.168.1.5', "
+             "'192.168.1.0/24' >>= '192.168.1.0/24', '192.168.1.0/24' && '192.168.1.80/28', "
+             "'10.0.0.0/8' && '192.168.0.0/16', 1 << 3, 16 >> 2",
+         [(True, False, True, True, True, True, False, 8, 4)])
+    case(db, "SELECT '08:00:2b:01:02:03'::macaddr, '08-00-2B-01-02-03'::macaddr, '0800.2b01.0203'::macaddr, "
+             "'08002b010203'::macaddr, '08:00:2b:01:02:03'::macaddr8",
+         [("08:00:2b:01:02:03",) * 4 + ("08:00:2b:ff:fe:01:02:03",)])
+    case(db, "SELECT '08:00:2b'::macaddr", "invalid input syntax for type macaddr")
+    # A Devise users table: its trackable columns are inet.
+    case(db, "CREATE TABLE users (id bigint PRIMARY KEY, email character varying DEFAULT ''::character varying "
+             "NOT NULL, sign_in_count integer DEFAULT 0 NOT NULL, current_sign_in_ip inet, last_sign_in_ip inet, "
+             "allowed cidr DEFAULT '10.0.0.0/8'::cidr)", [])
+    case(db, "INSERT INTO users (id, current_sign_in_ip, last_sign_in_ip) VALUES (1, '127.0.0.1', '10.1.2.3')", [])
+    case(db, "SELECT id, current_sign_in_ip, allowed FROM users WHERE last_sign_in_ip << allowed",
+         [(1, "127.0.0.1", "10.0.0.0/8")])
+    case(db, "SELECT host(current_sign_in_ip), family(last_sign_in_ip) FROM users", [("127.0.0.1", 4)])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1284,6 +1332,7 @@ def main():
         migrations(dsadb)
         structure_sample(dsadb, cli, work)
         contrib_functions(dsadb)
+        network_addresses(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

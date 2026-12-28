@@ -629,6 +629,11 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
         *out = known(a) ? a : DB_UNKNOWN;
         return DB_OK;
     case OP_ARRAY_CONTAINS: case OP_ARRAY_CONTAINED: case OP_ARRAY_OVERLAP:
+        if (op == OP_ARRAY_OVERLAP && (a == DB_TEXT || b == DB_TEXT) && !db_is_array(a) && !db_is_array(b)) {
+            /* Network addresses' text (inet.c): either contains the other. */
+            *out = DB_BOOLEAN;
+            return DB_OK;
+        }
         if ((known(a) && !db_is_array(a)) || (known(b) && !db_is_array(b)))
             return db_fail(s->db, DB_TYPE, ins->offset, op == OP_ARRAY_OVERLAP ? "&& needs arrays" :
                            "@> and <@ need arrays or documents");
@@ -1299,6 +1304,8 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
     }
     if (ins->op == OP_ARRAY_CONTAINS || ins->op == OP_ARRAY_CONTAINED || ins->op == OP_ARRAY_OVERLAP) {
         if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
+        if (ins->op == OP_ARRAY_OVERLAP && args[0].type == DB_TEXT && args[1].type == DB_TEXT)
+            return db_inet_compare_op(s->db, DB_INET_OVERLAP, &args[0], &args[1], ins->offset, out);
         return array_sets(s, ins, args, out);
     }
     if (ins->op == OP_ARRAY_POSITIONS) return array_positions(s, ins, args, out);

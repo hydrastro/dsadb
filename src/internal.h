@@ -4069,7 +4069,13 @@ enum {
     CONTRIB_TRGM_MATCH, CONTRIB_SHOW_TRGM, CONTRIB_SHOW_LIMIT, CONTRIB_SET_LIMIT, CONTRIB_UNACCENT,
     CONTRIB_LEVENSHTEIN, CONTRIB_LEVENSHTEIN_LE, CONTRIB_SOUNDEX, CONTRIB_DIFFERENCE, CONTRIB_DIGEST, CONTRIB_HMAC,
     CONTRIB_RANDOM_BYTES, CONTRIB_UUID_V1, CONTRIB_UUID_V1MC, CONTRIB_UUID_V3, CONTRIB_UUID_V5, CONTRIB_UUID_NIL,
-    CONTRIB_UUID_NS_DNS, CONTRIB_UUID_NS_URL, CONTRIB_UUID_NS_OID, CONTRIB_UUID_NS_X500
+    CONTRIB_UUID_NS_DNS, CONTRIB_UUID_NS_URL, CONTRIB_UUID_NS_OID, CONTRIB_UUID_NS_X500,
+    /* Network addresses (inet.c): the casts, the functions, the operators. */
+    CONTRIB_INET_IN, CONTRIB_CIDR_IN, CONTRIB_MACADDR_IN, CONTRIB_MACADDR8_IN, CONTRIB_INET_HOST,
+    CONTRIB_INET_TEXT, CONTRIB_INET_ABBREV, CONTRIB_INET_MASKLEN, CONTRIB_INET_FAMILY, CONTRIB_INET_NETWORK,
+    CONTRIB_INET_BROADCAST, CONTRIB_INET_NETMASK, CONTRIB_INET_HOSTMASK, CONTRIB_INET_SET_MASKLEN,
+    CONTRIB_INET_SAME_FAMILY, CONTRIB_INET_MERGE, CONTRIB_INET_SUBNET, CONTRIB_INET_SUBNET_EQ,
+    CONTRIB_INET_SUPERNET, CONTRIB_INET_SUPERNET_EQ, CONTRIB_INET_OVERLAP
 };
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
@@ -4083,6 +4089,17 @@ int db_trigram_text(const db_value_t *v);
 /* uuid_generate_v1mc's UUID, as text (36 characters and a NUL). */
 db_status_t db_uuid_v1_format(db_t *db, char out[37]);
 db_status_t db_uuid_v1_value(db_stmt_t *s, db_value_t *out);
+/* inet.c: PostgreSQL's network addresses, kept as their text. */
+enum {
+    DB_INET_INET, DB_INET_CIDR, DB_INET_MACADDR, DB_INET_MACADDR8,
+    DB_INET_HOST, DB_INET_TEXT, DB_INET_ABBREV, DB_INET_MASKLEN, DB_INET_FAMILY, DB_INET_NETWORK,
+    DB_INET_BROADCAST, DB_INET_NETMASK, DB_INET_HOSTMASK, DB_INET_SET_MASKLEN, DB_INET_SAME_FAMILY,
+    DB_INET_MERGE, DB_INET_SUBNET, DB_INET_SUBNET_EQ, DB_INET_SUPERNET, DB_INET_SUPERNET_EQ, DB_INET_OVERLAP
+};
+db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t offset, db_value_t *out);
+db_status_t db_inet_function(db_stmt_t *s, int code, const db_value_t *args, size_t offset, db_value_t *out);
+db_status_t db_inet_compare_op(db_t *db, int which, const db_value_t *a, const db_value_t *b, size_t offset,
+                               db_value_t *out);
 /* string.c's UTF-8 and unaccent, for contrib.c. */
 unsigned long db_utf8_next(const db_text_t *text, size_t *at);
 size_t db_utf8_put(unsigned long c, char *out);

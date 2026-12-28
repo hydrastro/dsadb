@@ -16,7 +16,8 @@ enum token_kind {
     TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
     TK_OVERLAP, TK_CARET,                  /* PostgreSQL's && (arrays) and ^ (POWER) */
     TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
-    TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT  /* & | # << >>: PostgreSQL's bitwise operators */
+    TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT, /* & | # << >>: PostgreSQL's bitwise operators */
+    TK_SUBNET_EQ, TK_SUPERNET_EQ   /* <<= >>=: network addresses' (inet.c) */
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -696,6 +697,10 @@ static void advance(parser_t *p)
                 p->token = TK_CONTAINED; p->position++;
             } else if (p->position < p->size && p->sql[p->position] == '<') {
                 p->token = TK_SHIFT_LEFT; p->position++;
+                if (p->position < p->size && p->sql[p->position] == '=') {
+                    p->token = TK_SUBNET_EQ;
+                    p->position++;
+                }
             }
             break;
         case '>':
@@ -704,6 +709,10 @@ static void advance(parser_t *p)
                 p->token = TK_GE; p->position++;
             } else if (p->position < p->size && p->sql[p->position] == '>') {
                 p->token = TK_SHIFT_RIGHT; p->position++;
+                if (p->position < p->size && p->sql[p->position] == '=') {
+                    p->token = TK_SUPERNET_EQ;
+                    p->position++;
+                }
             }
             break;
         case '!':
@@ -1800,7 +1809,8 @@ static int typed_literal(parser_t *p, db_expr_t *expr)
 {
     static const char *const words[] = {
         "text", "varchar", "bpchar", "numeric", "decimal", "int", "integer", "int2", "int4", "int8", "smallint",
-        "bigint", "real", "float4", "float8", "boolean", "bool", "json", "jsonb", "uuid", "bytea", NULL
+        "bigint", "real", "float4", "float8", "boolean", "bool", "json", "jsonb", "uuid", "bytea", "inet", "cidr",
+        "macaddr", "macaddr8", NULL
     };
     parser_t look;
     db_expr_t *value;
@@ -2448,6 +2458,19 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         /* PostgreSQL's json, a string here: a document's text, or the
          * string checked as JSON (jsonb_sql.c). */
         expr->op = OP_JSON_IN;
+        expr->index = 1;
+        advance(p);
+        if (close) expect(p, TK_RPAREN);
+        return;
+    }
+    if ((keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") || keyword(p, "macaddr8")) &&
+        !p->quoted && expr->op == OP_CAST && !domain_named(p)) {
+        /* PostgreSQL's network addresses: their text checked and written
+         * as PostgreSQL writes it (inet.c). */
+        expr->op = OP_CONTRIB;
+        db_value_clear(&expr->value);
+        expr->value.u.basic.integer = keyword(p, "inet") ? CONTRIB_INET_IN : keyword(p, "cidr") ? CONTRIB_CIDR_IN :
+                                      keyword(p, "macaddr") ? CONTRIB_MACADDR_IN : CONTRIB_MACADDR8_IN;
         expr->index = 1;
         advance(p);
         if (close) expect(p, TK_RPAREN);
@@ -5667,6 +5690,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_HASH: *op = OP_BITXOR; return 45;
     case TK_SHIFT_LEFT: *op = OP_SHIFT_LEFT; return 45;
     case TK_SHIFT_RIGHT: *op = OP_SHIFT_RIGHT; return 45;
+    case TK_SUBNET_EQ: case TK_SUPERNET_EQ: *op = OP_CONTRIB; return 45;
     case TK_PLUS: *op = OP_ADD; return 50;
     case TK_MINUS: *op = OP_SUB; return 50;
     case TK_STAR: *op = OP_MUL; return 60;
@@ -6146,6 +6170,18 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
                 parent->left = left;
                 left = parent;
             }
+            continue;
+        }
+        if (op == OP_CONTRIB) {
+            /* <<= and >>= of network addresses (inet.c). */
+            parent = node(p, OP_CONTRIB, offset);
+            if (!parent) break;
+            db_value_clear(&parent->value);
+            parent->value.u.basic.integer = p->sql[offset] == '<' ? CONTRIB_INET_SUBNET_EQ : CONTRIB_INET_SUPERNET_EQ;
+            tail = NULL;
+            add_arg(parent, &tail, left);
+            add_arg(parent, &tail, expression(p, precedence + 1));
+            left = parent;
             continue;
         }
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
@@ -9845,6 +9881,12 @@ static void base_column_type(parser_t *p, db_column_t *column)
         /* A bare INTERVAL column is INTERVAL DAY TO SECOND. */
         if (db_is_interval(column->type) && !column->precision)
             column->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
+    }
+    else if ((keyword(p, "inet") || keyword(p, "cidr") || keyword(p, "macaddr") || keyword(p, "macaddr8")) &&
+             !p->quoted && !domain_named(p)) {
+        /* PostgreSQL's inet, cidr and MAC addresses: their text (inet.c). */
+        advance(p);
+        column->type = DB_TEXT;
     }
     else if (take_keyword(p, "text") || take_keyword(p, "tsvector") || take_keyword(p, "tsquery") ||
              take_keyword(p, "regconfig") || take_keyword(p, "tinytext") || take_keyword(p, "mediumtext") ||

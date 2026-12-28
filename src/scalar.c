@@ -245,6 +245,14 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     }
     type = test = DB_NULL;
     first = op == OP_SIMPLE_CASE ? 1 : 0;
+    if ((op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) && ins->index == 2 &&
+        ((int)args[0].u.basic.integer == DB_TEXT || (int)args[1].u.basic.integer == DB_TEXT) &&
+        !db_is_numeric((int)args[0].u.basic.integer) && !db_is_numeric((int)args[1].u.basic.integer)) {
+        /* Network addresses' text (inet.c): << and >>, contained by and
+         * containing. */
+        *out = DB_BOOLEAN;
+        return DB_OK;
+    }
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         type = DB_INTEGER;
         for (i = 0; i < ins->index; i++) {
@@ -1788,6 +1796,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
 numeric_range:
         return db_fail(db,DB_RANGE,ins->offset,"INTEGER result exceeds range");
     }
+    if ((op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) && ins->result_type == DB_BOOLEAN)
+        return db_inet_compare_op(db, op == OP_SHIFT_LEFT ? DB_INET_SUBNET : DB_INET_SUPERNET, &args[0], &args[1],
+                                  ins->offset, out);
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         db_bitwise(op, args, &args[ins->index-1], out);
         return DB_OK;

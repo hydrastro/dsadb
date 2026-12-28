@@ -332,6 +332,20 @@ The functions of PostgreSQL's common contrib modules are built in, as if
   uuid_generate_v1mc()` gives each row its own, as `gen_random_uuid()`
   does.
 
+PostgreSQL's network address types `inet`, `cidr`, `macaddr` and
+`macaddr8` are columns of their text (Devise's `current_sign_in_ip inet`
+loads as it is). A cast to one, `inet '...'` or `inet(text)` reads the
+text as PostgreSQL's input does (cidr's classful networks, `10.1/16`,
+IPv6 with `::` and a trailing IPv4 address, the MAC forms `08-00-2b...`
+and `0800.2b01.0203`) and writes it as PostgreSQL's output does
+(`192.168.1.5` for a /32, `2001:db8::1/64`), refusing what PostgreSQL
+refuses (22P02). `host`, `masklen`, `family`, `network`, `broadcast`,
+`netmask`, `hostmask`, `set_masklen`, `abbrev`, `inet_same_family` and
+`inet_merge` take such text, and between two texts `<<`, `<<=`, `>>`,
+`>>=` and `&&` test containment as PostgreSQL's do (between integers
+`<<` and `>>` stay shifts). Text written without a cast is kept as
+written, and addresses compare and sort as text.
+
 ## PL/pgSQL
 
 ```sql

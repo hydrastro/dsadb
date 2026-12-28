@@ -5143,7 +5143,12 @@ static void test_syntax_extras(void)
         "SELECT unaccent('cr\xc3\xa8me \xc3\x86sir'), levenshtein(y, 'abc'), levenshtein_less_equal(y, 'b', 1), "
         "soundex(y), difference(y, 'b') FROM h WHERE id < 3",
         "SELECT digest(y, 'sha512'), hmac(y, 'k', 'sha224'), uuid_generate_v5(uuid_ns_url(), y), "
-        "length(gen_random_bytes(8)), length(uuid_generate_v1mc()) FROM h WHERE id < 3"
+        "length(gen_random_bytes(8)), length(uuid_generate_v1mc()) FROM h WHERE id < 3",
+        /* Network addresses (inet.c). */
+        "SELECT CAST('10.' || CAST(id AS VARCHAR(3)) || '/16' AS inet), CAST('2001:db8::' || CAST(id AS VARCHAR(3)) "
+        "AS inet), network(CAST('10.1.2.3/' || CAST(8 + id AS VARCHAR(3)) AS inet)), "
+        "CAST('10.1.2.3/8' AS inet) >> CAST('10.' || CAST(id AS VARCHAR(3)) || '.0.1' AS inet), "
+        "CAST('08:00:2b:01:02:0' || CAST(id AS VARCHAR(1)) AS macaddr8) FROM h WHERE id < 4"
     };
     db_config_init(&config);
     db = open_db(&config);
