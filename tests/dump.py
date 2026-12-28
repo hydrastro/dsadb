@@ -346,6 +346,10 @@ COMMENT ON SEQUENCE counter IS 'counts';
 COMMENT ON FUNCTION order_count IS 'how many';
 COMMENT ON TRIGGER first_trigger IS 'runs';
 COMMENT ON DOMAIN positive IS 'above zero';
+COMMENT ON TYPE mood IS 'feelings';
+GRANT USAGE ON TYPE mood TO PUBLIC;
+CREATE TABLE people_ci (id INTEGER PRIMARY KEY, email citext UNIQUE);
+INSERT INTO people_ci VALUES (1, 'Ann@X.com');
 COMMENT ON INDEX keyed_label IS 'labels are unique';
 CREATE TABLE once (id INTEGER PRIMARY KEY, tag TEXT);
 CREATE UNIQUE INDEX once_tag ON once (tag) NULLS NOT DISTINCT;
@@ -378,7 +382,8 @@ def fixed(dsadb, cli, work):
                    "SELECT SETVAL('spent', 2, TRUE)", 'DEFAULT NEXT VALUE FOR "ticket_numbers"',
                    'ALTER SEQUENCE "ticket_numbers" OWNED BY "tickets"."no"', 'CREATE SCHEMA "moved" AUTHORIZATION "reader"',
                    'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', "word TEXT DEFAULT 'hi', n INTEGER = order_count()",
-                   'CREATE UNIQUE INDEX "once_tag" ON "once" ("tag") NULLS NOT DISTINCT'):
+                   'CREATE UNIQUE INDEX "once_tag" ON "once" ("tag") NULLS NOT DISTINCT',
+                   'COMMENT ON TYPE "mood" IS', 'GRANT USAGE ON TYPE "mood" TO PUBLIC', '"email" TEXT COLLATE NOCASE'):
         check(needle in text, True, needle)
     check("scratch" in text, False, "temporary tables are left out")
     again = reload(dsadb, cli, work, text, "fixed-again")

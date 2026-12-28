@@ -589,10 +589,22 @@ constant; `IN` lists deparsed as `x = ANY (ARRAY[...])` work, as `= ANY`
 and `<> ALL` over any array do. `ALTER ... OWNER TO` is accepted for
 every object: objects belong to their schema's owner here, and `ALTER
 SCHEMA s OWNER TO r` changes that owner. `ALTER TABLE ONLY` is
-`ALTER TABLE`. Not loaded: PL/pgSQL functions, PostgreSQL's own types
-(`jsonb` loads as [JSONB](sql-json.md#jsonb), `json` as text).
-Intervals load as PostgreSQL's when the restore runs under
-`interval_model = postgresql` (a server's).
+`ALTER TABLE`, and `CREATE INDEX ... ON ONLY t` indexes `t`.
+
+A schema dump's extension objects load as this engine's own: `COMMENT
+ON EXTENSION` is accepted (so are comments on constraints and
+policies, which are not kept), `public.uuid_generate_v4()` and
+`public.gen_random_uuid()` call the built-in functions (a function of
+the schema with that name still comes first), an operator class may be
+qualified (`public.gin_trgm_ops`), and `citext` (or `public.citext`) is
+text under the NOCASE collation: its comparisons, keys and indexes
+ignore case. `COMMENT ON TYPE` and `GRANT ... ON TYPE` name an enum
+type or a domain, and `'t'::regtype` finds them.
+[PL/pgSQL](#plpgsql) functions and triggers load. Not loaded:
+PostgreSQL's types with no counterpart here (`jsonb` loads as
+[JSONB](sql-json.md#jsonb), `json` as text). Intervals load as
+PostgreSQL's when the restore runs under `interval_model = postgresql`
+(a server's).
 
 ## Dumping with PostgreSQL's pg_dump
 

@@ -1297,6 +1297,31 @@ static int known_schema(parser_t *p, const char *catalog, const char *schema, in
     return 0;
 }
 
+/* At the '.' of public.name (...): whether no function of the schema
+ * has the name, so a built-in one may. */
+static int public_builtin(const parser_t *p)
+{
+    parser_t look;
+    db_table_t **found;
+    const char *key;
+    char name[64];
+    look = *p;
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_NAME || look.quoted || look.end - look.start >= sizeof(name))
+        return 0;
+    memcpy(name, look.sql + look.start, look.end - look.start);
+    name[look.end - look.start] = '\0';
+    {
+        size_t i;
+        for (i = 0; name[i]; i++) name[i] = (char)lower_ascii((unsigned char)name[i]);
+    }
+    advance(&look);
+    if (look.status != DB_OK || look.token != TK_LPAREN) return 0;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    return !found || !db_is_function(*found);
+}
+
 /* After qualifier.name and another '.' or '(' (6.6, 6.38): schema.table.
  * column, catalog.schema.table.column, schema.table.*, or a function
  * called with its schema, [catalog.]schema.function(...). A column keeps
@@ -1412,6 +1437,22 @@ static int domain_named(const parser_t *p)
     key = name;
     found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
     return found && db_is_domain(*found);
+}
+
+/* citext or public.citext, the citext extension's type, when no domain
+ * has the name: taken. */
+static int citext_type(parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    if (keyword(&look, "public") && !look.quoted && followed_by(&look, TK_DOT, NULL)) {
+        advance(&look);
+        advance(&look);
+    }
+    if (look.status != DB_OK || !keyword(&look, "citext") || look.quoted || domain_named(&look)) return 0;
+    advance(&look);
+    *p = look;
+    return 1;
 }
 
 static db_type_t temporal_keyword(const parser_t *p)
@@ -2405,7 +2446,7 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         advance(p);
         if (!take_keyword(p, "integer")) (void)take_keyword(p, "int");
         target.type = DB_BIGINT;
-    } else if (take_keyword(p,"text") || take_keyword(p, "regconfig")) target.type = DB_TEXT;
+    } else if (take_keyword(p,"text") || take_keyword(p, "regconfig") || citext_type(p)) target.type = DB_TEXT;
     else if (take_keyword(p,"boolean") || take_keyword(p,"bool")) target.type = DB_BOOLEAN;
     else if (keyword(p, "varchar") || keyword(p, "character") || keyword(p, "char") || keyword(p, "nchar") ||
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
@@ -5357,6 +5398,12 @@ static db_expr_t *prefix(parser_t *p)
             expect(p, TK_RBRACKET);
             return p->status == DB_OK ? expr : NULL;
         }
+        if (p->token == TK_DOT && !quoted && !strcmp(expr->name, "public") && public_builtin(p)) {
+            /* public.f (...) of an extension's function, as pg_dump writes
+             * uuid_generate_v4 and its kin: the built-in one. */
+            advance(p);
+            expr->name = identifier(p);
+        }
         if (p->token == TK_DOT) {
             advance(p);
             expr->qualifier = expr->name;
@@ -6303,6 +6350,15 @@ static int literal_default(parser_t *p, db_column_t *column)
     db_value_t *value;
     int negative, signed_literal;
     value = &column->default_value;
+    if ((keyword(p, "public") || keyword(p, "pg_catalog")) && !p->quoted && followed_by(p, TK_DOT, NULL)) {
+        /* public.uuid_generate_v4 () or pg_catalog.now (), as pg_dump
+         * qualifies them: the built-in function. */
+        parser_t look;
+        look = *p;
+        advance(&look);
+        advance(&look);
+        if (look.status == DB_OK && (uuid_default(&look) || now_call(&look))) *p = look;
+    }
     negative = p->token == TK_MINUS;
     signed_literal = negative || p->token == TK_PLUS;
     if (signed_literal) {
@@ -9713,7 +9769,13 @@ static void base_column_type(parser_t *p, db_column_t *column)
         advance(p);
         p->pg_interval = keyword(p, "interval");
     }
-    if (scalar_target_type(p, column)) {
+    if (citext_type(p)) {
+        /* The citext extension's case-insensitive text: text compared
+         * under NOCASE. */
+        column->type = DB_TEXT;
+        column->collation = DB_COLLATE_NOCASE;
+    }
+    else if (scalar_target_type(p, column)) {
         /* A bare INTERVAL column is INTERVAL DAY TO SECOND. */
         if (db_is_interval(column->type) && !column->precision)
             column->precision = DB_QUALIFIER(DB_FIELD_DAY, DB_FIELD_SECOND);
@@ -10144,16 +10206,25 @@ static void index_parts(parser_t *p, db_unique_def_t *def, size_t *expressions)
          * vector index's names the distance it ranks by. */
         if (p->status == DB_OK && p->token == TK_NAME && !keyword(p, "asc") && !keyword(p, "desc") &&
             !keyword(p, "nulls") && !keyword(p, "collate")) {
+            /* [schema.]opclass, as pg_dump qualifies an extension's. */
             char name[32];
-            size_t size;
+            size_t size, at;
+            at = p->start;
             size = p->end - p->start;
+            advance(p);
+            while (p->status == DB_OK && p->token == TK_DOT) {
+                advance(p);
+                at = p->start;
+                size = p->end - p->start;
+                if (p->token != TK_NAME) { parse_fail(p, DB_SYNTAX, "expected an operator class"); return; }
+                advance(p);
+            }
             if (def->count == 1 && size < sizeof(name)) {
                 size_t i;
-                for (i = 0; i < size; i++) name[i] = (char)tolower((unsigned char)p->sql[p->start + i]);
+                for (i = 0; i < size; i++) name[i] = (char)tolower((unsigned char)p->sql[at + i]);
                 name[size] = '\0';
                 p->stmt->index_options.metric = db_vector_metric_find(name);
             }
-            advance(p);
         }
         if (!take_keyword(p, "asc")) take_keyword(p, "desc");
         if (take_keyword(p, "nulls")) {
@@ -10247,6 +10318,10 @@ static void create_index(parser_t *p)
     if (!keyword(p, "on")) def.name = identifier(p);
     else if (p->stmt->if_not_exists) parse_fail(p, DB_SYNTAX, "IF NOT EXISTS needs an index name");
     expect_keyword(p, "on");
+    /* PostgreSQL's ON ONLY t, as pg_dump writes a partitioned table's:
+     * here the one table. */
+    if (keyword(p, "only") && !p->quoted && !followed_by(p, TK_LPAREN, NULL) &&
+        !followed_by(p, TK_NAME, "using")) advance(p);
     p->stmt->table_name = relation_name(p, NULL);
     if (take_keyword(p, "using")) p->stmt->index_options.method = index_method(p);
     if (p->status != DB_OK) return;
@@ -22762,14 +22837,14 @@ static int privilege_word(parser_t *p)
     return 0;
 }
 
-/* [TABLE] t | SEQUENCE s | DOMAIN d | [SPECIFIC] {FUNCTION | ROUTINE} f [(types)] */
+/* [TABLE] t | SEQUENCE s | {DOMAIN | TYPE} d | [SPECIFIC] {FUNCTION | ROUTINE} f [(types)] */
 static void grant_object(parser_t *p, db_grant_stmt_t *g)
 {
     db_table_t **found, *t;
     const char *key;
     int ok;
     if (take_keyword(p, "sequence")) g->kind = 'S';
-    else if (take_keyword(p, "domain")) g->kind = 'D';
+    else if (take_keyword(p, "domain") || take_keyword(p, "type")) g->kind = 'D';
     else if (take_keyword(p, "function") || take_keyword(p, "routine") || take_keyword(p, "procedure")) g->kind = 'F';
     else if (take_keyword(p, "specific")) {
         if (!take_keyword(p, "function") && !take_keyword(p, "procedure")) expect_keyword(p, "routine");
@@ -26634,8 +26709,31 @@ static void comment_statement(parser_t *p)
     else if (take_keyword(p, "function") || take_keyword(p, "procedure") || take_keyword(p, "routine"))
         kind = DB_COMMENT_ROUTINE;
     else if (take_keyword(p, "trigger")) kind = DB_COMMENT_TRIGGER;
-    else if (take_keyword(p, "domain")) kind = DB_COMMENT_DOMAIN;
+    else if (take_keyword(p, "domain") || take_keyword(p, "type")) kind = DB_COMMENT_DOMAIN;
     else if (take_keyword(p, "index")) kind = DB_COMMENT_INDEX;
+    else if (keyword(p, "extension") || keyword(p, "constraint") || keyword(p, "policy")) {
+        /* pg_dump's comments on extensions, constraints and policies: kept
+         * nowhere, as pg_dump's own are not dumped again. */
+        int on;
+        on = !keyword(p, "extension");
+        advance(p);
+        (void)qualified_name(p, NULL, &kind);
+        if (on) {
+            expect_keyword(p, "on");
+            (void)relation_name(p, NULL);
+        }
+        expect_keyword(p, "is");
+        if (p->status == DB_OK && !take_keyword(p, "null")) {
+            if (p->token != TK_STRING || p->binary) {
+                parse_fail(p, DB_SYNTAX, "a comment is a string literal or NULL");
+                return;
+            }
+            advance(p);
+        }
+        s->kind = ST_MAINTENANCE;
+        s->cursor_flags = 3;
+        return;
+    }
     else { parse_fail(p, DB_SYNTAX, "COMMENT ON a table, view, column, schema, sequence, routine, trigger, "
                       "domain or index"); return; }
     s->comment_kind = kind;

@@ -1161,7 +1161,7 @@ static void put_object(dump_t *d, db_table_t *t, const char *key, int comment)
         return;
     }
     if (t && t->sequence) put(d, "SEQUENCE ");
-    else if (t && db_is_domain(t)) put(d, "DOMAIN ");
+    else if (t && db_is_domain(t)) put(d, db_enum_labels(d->db, key) ? "TYPE " : "DOMAIN ");
     else if (t && db_is_trigger(t)) {
         put(d, "TRIGGER ");
         put_trigger_key(d, key);

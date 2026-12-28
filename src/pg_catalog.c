@@ -4037,6 +4037,29 @@ long db_pg_table_oid(db_t *db, const db_table_t *t)
     return oid;
 }
 
+/* A domain or an enum type by its [schema.]name, as written (an unquoted
+ * name folded too): its oid in pg_type. */
+static int user_type_oid(db_t *db, const char *name, long *out)
+{
+    char plain[200];
+    const char *k;
+    db_table_t **found;
+    size_t i, n;
+    int pass;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = n = 0; name[i] && n + 1 < sizeof(plain); i++)
+            if (name[i] != '"') plain[n++] = (char)(pass && name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+        plain[n] = '\0';
+        k = !strncmp(plain, "public.", 7) ? plain + 7 : plain;
+        found = (db_table_t **)ds_rh_map_get(&db->catalog, &k);
+        if (found && db_is_domain(*found)) {
+            *out = db_pg_name_oid((*found)->name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* 'name'::regclass and its kind: the oid a name has (a number is one). */
 db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
 {
@@ -4051,11 +4074,14 @@ db_status_t db_pg_lookup_oid(db_t *db, int kind, const char *name, long *out)
         return DB_OK;
     }
     if (kind == PGF_REGTYPE) {
+        const char *plain;
+        plain = !strncmp(name, "pg_catalog.", 11) ? name + 11 : name;
         for (i = 0; i < TYPE_COUNT; i++)
-            if (!strcmp(types[i].name, name) || (types[i].display && !strcmp(types[i].display, name))) {
+            if (!strcmp(types[i].name, plain) || (types[i].display && !strcmp(types[i].display, plain))) {
                 *out = types[i].oid;
                 return DB_OK;
             }
+        if (user_type_oid(db, name, out)) return DB_OK;
         return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "type does not exist");
     }
     if (kind == PGF_REGNAMESPACE) {

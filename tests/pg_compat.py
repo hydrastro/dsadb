@@ -792,6 +792,60 @@ def migrations(dsadb):
     db.close()
 
 
+def structure_sample(dsadb, cli, work):
+    """tests/pg_structure_sample.sql, a schema as pg_dump --schema-only
+    writes it (Rails' db/structure.sql), through the command line tool:
+    extensions' comments and schema-qualified functions, operator classes
+    and the citext type, CREATE INDEX ... ON ONLY and COPY FROM stdin."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    snap = os.path.join(work, "structure.db")
+    env = dict(os.environ, TZ="UTC")
+    with open(os.path.join(here, "pg_structure_sample.sql"), "rb") as f:
+        done = subprocess.run([cli, "--save", snap], stdin=f, capture_output=True, env=env)
+    assert done.returncode == 0, done.stderr.decode(errors="replace")
+    db = dsadb.connect(load=snap)
+    case(db, "SELECT version FROM schema_migrations ORDER BY 1",
+         [("20240101000000",), ("20240102000000",), ("20240103000000",)])
+    # citext: text compared without case, its unique key too (the refused
+    # row took identity 3, as in PostgreSQL).
+    case(db, "SELECT id, full_name FROM app.users WHERE email = 'ANN@example.COM'", [(1, "Dr. ann")])
+    case(db, "INSERT INTO app.users (email, name) VALUES ('BOB@Example.com', 'bo')", "duplicate key")
+    case(db, "INSERT INTO app.users (email, name) VALUES ('cy@example.com', 'cy')", [])
+    case(db, "SELECT id, email, full_name FROM app.users ORDER BY email",
+         [(1, "Ann@Example.com", "Dr. ann"), (2, "bob@example.com", None), (4, "cy@example.com", "Dr. cy")])
+    case(db, "SELECT n FROM app.user_counts", [(2,)])
+    case(db, "SELECT data_type, collation_name FROM information_schema.columns WHERE table_schema = 'app' "
+             "AND table_name = 'users' AND column_name = 'email'", [("text", "NOCASE")])
+    case(db, "SELECT CAST('Abc' AS citext), 'x'::public.citext", [("Abc", "x")])
+    # Sequences go on from their setval; defaults, triggers, keys work.
+    case(db, "INSERT INTO public.accounts (username, email, created_at, updated_at) "
+             "VALUES ('ann', 'a@x', '2024-01-01', '2024-01-01')", [])
+    case(db, "SELECT id, status, settings, tags, score FROM accounts",
+         [(1, "active", "{}", [], decimal.Decimal("0.00"))])
+    case(db, "UPDATE accounts SET score = 5", [])
+    case(db, "SELECT updated_at > created_at FROM accounts", [(True,)])
+    case(db, "UPDATE accounts SET score = -1", "CHECK constraint")
+    case(db, "INSERT INTO posts (account_id, title, created_at, updated_at) VALUES (1, 'hi', now(), now())", [])
+    case(db, "SELECT id, length(uuid), published FROM posts", [(1, 36, False)])
+    case(db, "INSERT INTO posts (account_id, title, created_at, updated_at) VALUES (9, 'no', now(), now())",
+         "violates foreign key")
+    case(db, "DELETE FROM accounts", [])
+    case(db, "SELECT count(*) FROM posts", [(0,)])
+    case(db, "SELECT obj_description('public.account_status'::regtype, 'pg_type')", [("where an account stands",)])
+    case(db, "INSERT INTO app.events VALUES (1, 1, '2024-05-01', '{}')", [])
+    case(db, "SELECT id FROM app.events_2024", [(1,)])
+    case(db, "SELECT length(public.gen_random_uuid()), length(public.uuid_generate_v4())", [(36, 36)])
+    # A function of the schema named as a built-in one stays the schema's.
+    case(db, "CREATE FUNCTION public.shout(t text) RETURNS text RETURN upper(t) || '!'", [])
+    case(db, "SELECT public.shout('hi')", [("HI!",)])
+    case(db, "COMMENT ON EXTENSION nothing IS 'x'", [])
+    case(db, "COMMENT ON CONSTRAINT accounts_pkey ON accounts IS NULL", [])
+    case(db, "CREATE INDEX users_name ON ONLY app.users (name)", [])
+    case(db, "CREATE TABLE only (x int)", [])
+    case(db, "CREATE INDEX only_x ON only (x)", [])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1142,6 +1196,7 @@ def main():
         json_rows(dsadb)
         json_values(dsadb)
         migrations(dsadb)
+        structure_sample(dsadb, cli, work)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
