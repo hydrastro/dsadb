@@ -1320,6 +1320,16 @@ db_status_t db_procedure_check(db_t *db, const char *key, const char *text)
     return status;
 }
 
+/* Whether n arguments can call the procedure: its last parameters, or
+ * those named arguments leave out, may take their defaults (T522, T523). */
+static int call_arity(const db_routine_t *r, size_t n)
+{
+    size_t j, defaults;
+    if (n > r->count) return 0;
+    for (j = defaults = 0; j < r->count; j++) defaults += r->defaults[j] != NULL;
+    return r->count - n <= defaults;
+}
+
 /* CALL's arguments and OUT columns, when it is prepared: OUT and INOUT
  * parameters come back as one row, read from the callee's frame. */
 db_status_t db_call_prepare(db_stmt_t *s)
@@ -1343,7 +1353,7 @@ db_status_t db_call_prepare(db_stmt_t *s)
                  DB_NOT_FOUND;
     }
     if (status != DB_OK && status != DB_NOT_FOUND) return status;
-    if (status == DB_NOT_FOUND || r.count != s->call_count) {
+    if (status == DB_NOT_FOUND || !call_arity(&r, s->call_count)) {
         /* Overloads (T341): procedures of the name differ in how many
          * parameters they take. */
         char overload[64];
@@ -1357,7 +1367,7 @@ db_status_t db_call_prepare(db_stmt_t *s)
             if (!found || !db_is_procedure(*found)) continue;
             status = db_routine_parse(s->db, (*found)->view_text, 0, &r);
             if (status != DB_OK) return status;
-            if (r.count == s->call_count) {
+            if (call_arity(&r, s->call_count)) {
                 s->call_name = db_arena_copy(s, overload, strlen(overload));
                 if (!s->call_name) { db_routine_free(s->db, &r); return db_alloc_error(s->db); }
             } else {
@@ -1374,13 +1384,14 @@ db_status_t db_call_prepare(db_stmt_t *s)
         }
     }
     /* Named arguments (T521) take their parameters' positions; the parser
-     * checked that they follow the positional ones and differ. */
-    if (s->call_arg_names) {
-        db_expr_t *ordered[DB_MAX_COLUMNS];
+     * checked that they follow the positional ones and differ. Parameters
+     * left out take their defaults, read in the procedure's schema. */
+    if (s->call_arg_names || s->call_count < r.count) {
+        db_expr_t *ordered[DB_MAX_COLUMNS], **args;
         size_t j, k;
         for (j = 0; j < r.count; j++) ordered[j] = NULL;
         for (k = 0; k < s->call_count; k++) {
-            if (!s->call_arg_names[k]) { ordered[k] = s->call_args[k]; continue; }
+            if (!s->call_arg_names || !s->call_arg_names[k]) { ordered[k] = s->call_args[k]; continue; }
             for (j = 0; j < r.count && strcmp(r.names[j], s->call_arg_names[k]); j++) {}
             if (j == r.count || ordered[j]) {
                 db_routine_free(s->db, &r);
@@ -1390,7 +1401,21 @@ db_status_t db_call_prepare(db_stmt_t *s)
             }
             ordered[j] = s->call_args[k];
         }
-        memcpy(s->call_args, ordered, r.count * sizeof(*ordered));
+        for (j = 0; j < r.count; j++) {
+            if (ordered[j]) continue;
+            if (!r.defaults[j]) {
+                db_routine_free(s->db, &r);
+                return db_fail(s->db, DB_TYPE, 0, "wrong number of arguments for the procedure");
+            }
+            status = db_parse_expression(s, s->call_name, r.defaults[j], &ordered[j]);
+            if (status != DB_OK) { db_routine_free(s->db, &r); return status; }
+        }
+        args = s->call_args;
+        if (r.count > s->call_count) args = (db_expr_t **)db_arena_alloc(s, r.count * sizeof(*args));
+        if (!args) { db_routine_free(s->db, &r); return db_alloc_error(s->db); }
+        memcpy(args, ordered, r.count * sizeof(*ordered));
+        s->call_args = args;
+        s->call_count = r.count;
         s->call_arg_names = NULL;
     }
     if (!s->stack) s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 2, sizeof(db_value_t));

@@ -308,6 +308,8 @@ CREATE FOREIGN TABLE outside (id INTEGER, name TEXT) SERVER files OPTIONS (filen
 CREATE FUNCTION twice(x INTEGER) RETURNS INTEGER RETURN x * 2;
 CREATE FUNCTION twice(x TEXT) RETURNS TEXT RETURN x || x;
 CREATE FUNCTION order_count() RETURNS BIGINT RETURN (SELECT count(*) FROM sales.orders);
+CREATE FUNCTION greeting(who TEXT, word TEXT DEFAULT 'hi', n INTEGER = order_count()) RETURNS TEXT
+  RETURN word || ' ' || who || n;
 CREATE PROCEDURE add_order(IN who VARCHAR(20), IN amount DECIMAL(10, 2))
   BEGIN ATOMIC INSERT INTO sales.orders (customer, total) VALUES (who, amount); END;
 CREATE MODULE tools PROCEDURE tools_noop() BEGIN END; FUNCTION tools_one() RETURNS INTEGER RETURN 1; END MODULE;
@@ -370,7 +372,7 @@ def fixed(dsadb, cli, work):
                    "WITH GRANT OPTION", "COMMENT ON INDEX \"keyed_label\"", "OVERRIDING SYSTEM VALUE",
                    "SELECT SETVAL('spent', 2, TRUE)", 'DEFAULT NEXT VALUE FOR "ticket_numbers"',
                    'ALTER SEQUENCE "ticket_numbers" OWNED BY "tickets"."no"', 'CREATE SCHEMA "moved" AUTHORIZATION "reader"',
-                   'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)'):
+                   'DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', "word TEXT DEFAULT 'hi', n INTEGER = order_count()"):
         check(needle in text, True, needle)
     check("scratch" in text, False, "temporary tables are left out")
     again = reload(dsadb, cli, work, text, "fixed-again")
@@ -415,6 +417,8 @@ def fixed(dsadb, cli, work):
     check(again.execute("SELECT * FROM events_2024"), [(1, "2024-05-01", "in")], "partition")
     check(again.execute("SELECT twice(4), twice('ab'), order_count()"), db.execute("SELECT twice(4), twice('ab'), order_count()"),
           "routines")
+    sql = "SELECT greeting('x'), greeting(word => 'yo', who => 'z'), greeting('w', n => 0)"
+    check(again.execute(sql), db.execute(sql), "defaults and named arguments")
     for conn in (db, again):
         conn.execute("SET SESSION AUTHORIZATION alice")
     check(again.execute("SELECT id FROM docs ORDER BY id"), db.execute("SELECT id FROM docs ORDER BY id"), "policies")

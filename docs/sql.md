@@ -1565,6 +1565,29 @@ and names the function. `information_schema.routines` and
 trigger function that triggers execute (2BP01), or with CASCADE drops
 those triggers and the views that call the function with it.
 
+```sql
+CREATE FUNCTION greet(name TEXT, greeting TEXT DEFAULT 'hello', mark TEXT = '!')
+  RETURNS TEXT RETURN greeting || ' ' || name || mark;
+SELECT greet('ann'), greet('bob', 'hi'), greet('cy', mark => '?'),
+       greet(greeting := 'hey', name := 'dee');
+```
+
+A parameter may have a default, `param type DEFAULT value` or `param
+type = value` (T522, T523, T525, as in PostgreSQL): a call that leaves
+out the last parameters, or names the others, takes their defaults.
+After an input parameter with a default, every input parameter needs
+one (42P13), and an OUT parameter takes none. Arguments may be named,
+`name => value` or `name := value` (T524), after any positional ones and
+in any order. A default is read in the routine's schema at each call,
+so `DEFAULT CURRENT_TIMESTAMP` or `DEFAULT NEXT VALUE FOR s` gives a new
+value each time. It reads no columns, parameters or `?` markers, and
+one whose value is fixed is computed when the routine is created, so
+`n SMALLINT DEFAULT 100000` fails there (22003). Among overloads, one
+that takes as many arguments as the call is chosen; otherwise the first
+that the call fits with its defaults. `parameter_default` in
+`information_schema.parameters`, `pronargdefaults` and `proargdefaults`
+in `pg_proc`, and `pg_get_function_arguments` show them.
+
 ## Triggers
 
 ```sql
@@ -3101,7 +3124,8 @@ CALL build(n => 4);
 ```
 
 CALL takes named arguments (`name => value`, T521) after any positional
-ones. A procedure's body may contain SQL-schema statements (T651); its
+ones, and parameters' defaults (T522, T523) for those it leaves out. A
+procedure's body may contain SQL-schema statements (T651); its
 statements then compile when they run, since what they name may not
 exist before. `EXECUTE IMMEDIATE value [INTO targets] [USING values]`
 (T652, with PostgreSQL's INTO and USING) runs a statement built at run

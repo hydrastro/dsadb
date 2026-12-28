@@ -1068,6 +1068,79 @@ def rules(folder):
     fails("CALL label(z => 1, b => 'x', c => NULL)", "42704")
     fails("CALL label(\"A\" => 1, b => 'x', c => NULL)", "42704")
     fails("CALL label(a => 1, c => NULL)", "42804")
+    # Parameters' defaults (T522, T523, T525, as PostgreSQL writes them):
+    # calls leave out the last parameters, or, naming the others (T524,
+    # name => value or :=), any that have one.
+    ok("CREATE FUNCTION greet(name VARCHAR(20), greeting VARCHAR(20) DEFAULT 'hello', punct VARCHAR(5) = '!') "
+       "RETURNS VARCHAR(50) RETURN greeting || ' ' || name || punct")
+    ok("SELECT greet('ann'), greet('bob', 'hi'), greet('cy', 'yo', '?')", [("hello ann!", "hi bob!", "yo cy?")])
+    ok("SELECT greet('ann', punct => '?'), greet(greeting => 'hey', name => 'bo'), greet('x', punct := '.')",
+       [("hello ann?", "hey bo!", "hello x.")])
+    ok("SELECT greet(?, punct => ?)", [("hello y;",)], ("y", ";"))
+    ok("SELECT greet(name => v) FROM (VALUES ('p'), ('q')) AS t (v) ORDER BY 1", [("hello p!",), ("hello q!",)])
+    for sql in ("SELECT greet()", "SELECT greet(punct => '?')", "SELECT greet('a', name => 'b')",
+                "SELECT greet(nope => 'b')", "SELECT greet('a', 'b', 'c', 'd')", "SELECT greet(name => 'a', 'b')",
+                "SELECT greet(name => 'a', name => 'b')"):
+        fails(sql, "42601")
+    fails("CREATE FUNCTION bad(a INTEGER DEFAULT 1, b INTEGER) RETURNS INTEGER RETURN a + b", "42P13")
+    fails("CREATE FUNCTION bad(a INTEGER, b INTEGER DEFAULT a) RETURNS INTEGER RETURN a + b", "42703")
+    fails("CREATE FUNCTION bad(a INTEGER DEFAULT ?) RETURNS INTEGER RETURN a", "42804")
+    fails("CREATE FUNCTION bad(a INTEGER DEFAULT 'x') RETURNS INTEGER RETURN a", "22018")
+    fails("CREATE FUNCTION bad(a SMALLINT DEFAULT 100000) RETURNS INTEGER RETURN a", "22003")
+    fails("CREATE FUNCTION bad(a INTEGER DEFAULT nothing_here()) RETURNS INTEGER RETURN a", "42883")
+    fails("CREATE FUNCTION bad(a INTEGER DEFAULT) RETURNS INTEGER RETURN a", "42601")
+    # A default is read at each call, in the function's schema: a
+    # sequence's next value is not taken when the function is created.
+    ok("CREATE SEQUENCE ticket")
+    ok("CREATE FUNCTION take(n BIGINT DEFAULT NEXT VALUE FOR ticket, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP) "
+       "RETURNS BIGINT RETURN CASE WHEN at IS NULL THEN -1 ELSE n END")
+    ok("SELECT take()", [(1,)])
+    ok("SELECT take(), take(at => NULL)", [(2, -1)])
+    ok("SELECT take(0)", [(0,)])
+    ok("CREATE FUNCTION after_take(n BIGINT DEFAULT (SELECT COUNT(*) FROM information_schema.parameters)) "
+       "RETURNS BOOLEAN RETURN n > 0")
+    ok("SELECT after_take()", [(True,)])
+    # Overloads: an exact count wins; otherwise the first that the
+    # arguments fit with defaults.
+    ok("CREATE FUNCTION shape(a INTEGER) RETURNS VARCHAR(10) RETURN 'one'")
+    ok("CREATE FUNCTION shape(a INTEGER, b INTEGER DEFAULT 5) RETURNS VARCHAR(10) "
+       "RETURN 'two ' || CAST(b AS VARCHAR(3))")
+    ok("SELECT shape(1), shape(1, 2), shape(b => 3, a => 1)", [("one", "two 2", "two 3")])
+    # SQL/PSM bodies, and a default calling the function itself fails
+    # where it is called, not by looping.
+    ok("CREATE FUNCTION steps(n INTEGER, by_ INTEGER DEFAULT 2) RETURNS INTEGER BEGIN "
+       "DECLARE s INTEGER DEFAULT 0; WHILE n > 0 DO SET s = s + by_; SET n = n - 1; END WHILE; RETURN s; END")
+    ok("SELECT steps(3), steps(by_ => 1, n => 4)", [(6, 4)])
+    ok("CREATE FUNCTION loops(a INTEGER DEFAULT 1) RETURNS INTEGER RETURN a")
+    ok("CREATE OR REPLACE FUNCTION loops(a INTEGER DEFAULT loops()) RETURNS INTEGER RETURN a")
+    fails("SELECT loops()", "54001")
+    ok("SELECT loops(5)", [(5,)])
+    # Table functions, in FROM.
+    ok("CREATE TABLE ladder (step INTEGER)")
+    ok("INSERT INTO ladder VALUES (1), (2), (3), (4)")
+    ok("CREATE FUNCTION rungs(top INTEGER DEFAULT 2, skip INTEGER DEFAULT 0) RETURNS TABLE (step INTEGER) "
+       "RETURN TABLE (SELECT step FROM ladder WHERE step > skip AND step <= top + skip)")
+    ok("SELECT step FROM rungs() ORDER BY 1", [(1,), (2,)])
+    ok("SELECT step FROM rungs(skip => 2) ORDER BY 1", [(3,), (4,)])
+    ok("SELECT step FROM TABLE (rungs(1, skip => 1))", [(2,)])
+    fails("SELECT step FROM rungs(nope => 1)", "42601")
+    # Procedures: IN and INOUT parameters (T522, T523), not OUT ones.
+    ok("CREATE TABLE notes (m VARCHAR(10), n INTEGER)")
+    ok("CREATE PROCEDURE scribble(IN m VARCHAR(10), IN n INTEGER DEFAULT 1) BEGIN INSERT INTO notes VALUES (m, n); END")
+    for sql in ("CALL scribble('a')", "CALL scribble('b', 2)", "CALL scribble(n => 3, m => 'c')", "CALL scribble(?)"):
+        ok(sql, None, ("d",) if "?" in sql else ())
+    ok("SELECT m, n FROM notes ORDER BY m", [("a", 1), ("b", 2), ("c", 3), ("d", 1)])
+    fails("CALL scribble()", "42804")
+    fails("CALL scribble(n => 4)", "42804")
+    ok("CREATE PROCEDURE doubled(INOUT x INTEGER DEFAULT 5) BEGIN SET x = x * 2; END")
+    ok("CALL doubled()", [(10,)])
+    ok("CALL doubled(1)", [(2,)])
+    fails("CREATE PROCEDURE bad(IN a INTEGER DEFAULT 1, OUT b INTEGER) BEGIN SET b = a; END", "42P13")
+    fails("CREATE PROCEDURE bad(OUT b INTEGER DEFAULT 1) BEGIN SET b = 2; END", "42P13")
+    fails("CREATE PROCEDURE bad(IN a INTEGER DEFAULT 'zz') BEGIN END", "22018")
+    ok("SELECT parameter_name, parameter_default FROM information_schema.parameters "
+       "WHERE specific_name = 'greet' ORDER BY ordinal_position",
+       [("name", None), ("greeting", "'hello'"), ("punct", "'!'")])
     # SQL-schema statements in procedures (T651): the body's statements
     # compile when they run, so they may name what it creates.
     ok("""CREATE PROCEDURE build(IN n INTEGER) BEGIN

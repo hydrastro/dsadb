@@ -237,6 +237,20 @@ def main():
     run("CREATE FUNCTION add3(a int) RETURNS int AS $body$ BEGIN RETURN a + 3; END; $body$ "
         "LANGUAGE plpgsql IMMUTABLE STRICT")
     run("SELECT add3(2), add3(NULL)", [(5, None)])
+    # Parameters' defaults, named or not, and named arguments.
+    run("CREATE FUNCTION scaled(a int, b int DEFAULT 10, c int = 1) RETURNS int AS $$ BEGIN RETURN a * b + c; END $$ "
+        "LANGUAGE plpgsql")
+    run("SELECT scaled(2), scaled(2, 3), scaled(2, c => 5), scaled(c := 0, a := 1)", [(21, 7, 25, 10)])
+    run("CREATE FUNCTION unnamed(int, int DEFAULT 4) RETURNS int AS $$ BEGIN RETURN $1 - $2; END $$ "
+        "LANGUAGE plpgsql")
+    run("SELECT unnamed(10), unnamed(10, 1)", [(6, 9)])
+    run("CREATE TABLE marks (who text, n int)")
+    run("CREATE PROCEDURE mark(who text, n int DEFAULT 1) LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO marks VALUES (who, n); END $$")
+    run("DO $$ BEGIN CALL mark('a'); CALL mark(n => 2, who => 'b'); PERFORM scaled(b => 0, a => 1); END $$")
+    run("SELECT who, n FROM marks ORDER BY who", [("a", 1), ("b", 2)])
+    fails("CREATE FUNCTION nodef(a int DEFAULT 1, b int) RETURNS int AS $$ BEGIN RETURN a; END $$ LANGUAGE plpgsql",
+          "42P13")
 
     # Loops: query, integer (BY, REVERSE), WHILE, LOOP, FOREACH; labels.
     run("CREATE FUNCTION total() RETURNS int AS $$ DECLARE s int := 0; r record; BEGIN "

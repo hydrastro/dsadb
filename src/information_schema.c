@@ -128,7 +128,7 @@ static const info_field_t parameters[] = {
     {"specific_catalog", DB_TEXT}, {"specific_schema", DB_TEXT}, {"specific_name", DB_TEXT},
     {"ordinal_position", DB_INTEGER}, {"parameter_mode", DB_TEXT}, {"parameter_name", DB_TEXT},
     {"data_type", DB_TEXT}, {"character_maximum_length", DB_INTEGER}, {"numeric_precision", DB_INTEGER},
-    {"numeric_scale", DB_INTEGER}
+    {"numeric_scale", DB_INTEGER}, {"parameter_default", DB_TEXT}
 };
 static const info_field_t triggers[] = {
     {"trigger_catalog", DB_TEXT}, {"trigger_schema", DB_TEXT}, {"trigger_name", DB_TEXT},
@@ -825,6 +825,12 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
         v[4] = text_value(sig->modes[i] == 3 ? "INOUT" : sig->modes[i] == 2 ? "OUT" : "IN");
         v[5] = text_value(sig->names[i]);
         type_values(&sig->types[i], v + 6);
+        db_value_clear(&v[10]);
+        if (sig->default_text[i]) {
+            v[10] = text_value("");
+            v[10].u.basic.text.data = sig->default_text[i];
+            v[10].u.basic.text.size = sig->default_size[i];
+        }
         status = append(db, view, v);
     }
     /* A table function's columns follow, as OUT (as PostgreSQL lists them). */
@@ -833,6 +839,7 @@ static db_status_t describe_function(db_t *db, db_table_t *view, db_value_t *v, 
         v[4] = text_value("OUT");
         v[5] = text_value(sig->table_names[i]);
         type_values(&sig->table_types[i], v + 6);
+        db_value_clear(&v[10]);
         status = append(db, view, v);
     }
     db_free(db, sig);
@@ -1341,6 +1348,10 @@ static const feature_t features[] = {
     {"T495", "", "Combined data change and retrieval", 1, NULL},
     {"T501", "", "Enhanced EXISTS predicate", 1, NULL},
     {"T521", "", "Named arguments in CALL statement", 1, NULL},
+    {"T522", "", "Default values for IN parameters of SQL-invoked procedures", 1, NULL},
+    {"T523", "", "Default values for INOUT parameters of SQL-invoked procedures", 1, NULL},
+    {"T524", "", "Named arguments in routine invocations other than a CALL statement", 1, NULL},
+    {"T525", "", "Default values for parameters of SQL-invoked functions", 1, NULL},
     {"T551", "", "Optional key words for default syntax", 1, NULL},
     {"T581", "", "Regular expression substring function", 1, NULL},
     {"T591", "", "UNIQUE constraints of possibly null columns", 1, NULL},

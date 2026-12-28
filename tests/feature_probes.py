@@ -242,6 +242,12 @@ sample("T491", keys("SELECT n FROM t, LATERAL (SELECT t.k+1 AS n) AS u ORDER BY 
 sample("T495", one("SELECT k FROM FINAL TABLE ("+ADD+")", 4))
 sample("T501", one("SELECT EXISTS (VALUES(1)), EXISTS (SELECT k FROM t WHERE k>9)", True, False))
 sample("T521", PROC, one("CALL p(y => NULL,x => 4)", 5))
+sample("T522", "CREATE PROCEDURE q(OUT y INT, IN x INT, IN d INT DEFAULT 10) BEGIN SET y=x+d; END",
+       one("CALL q(NULL, 4)", 14), one("CALL q(NULL, d => 1, x => 2)", 3))
+sample("T523", "CREATE PROCEDURE r(INOUT z INT DEFAULT 5) BEGIN SET z=z*2; END", one("CALL r()", 10),
+       one("CALL r(1)", 2))
+sample("T524", "CREATE FUNCTION g(x INT, y INT) RETURNS INT RETURN x-y", one("SELECT g(y => 1, x => 5)", 4))
+sample("T525", "CREATE FUNCTION h(x INT, y INT DEFAULT 2) RETURNS INT RETURN x*y", one("SELECT h(4), h(4, 3)", 8, 12))
 sample("T551", "CREATE TABLE u(n INT DEFAULT 6)", "INSERT INTO u(n) VALUES(DEFAULT)", one("TABLE u", 6))
 sample("T581", one("SELECT SUBSTRING_REGEX('[0-9]+' IN 'ab12c')", "12"))
 sample("T591", "CREATE TABLE u(n INT UNIQUE)", "INSERT INTO u VALUES(NULL),(NULL)", one("SELECT COUNT(*) FROM u", 2))

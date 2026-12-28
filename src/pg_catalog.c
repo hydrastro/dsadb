@@ -1853,7 +1853,7 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
     const void *key;
     void *entry;
     db_signature_t *sig;
-    char *args;
+    char *args, *defaults;
     sig = (db_signature_t *)db_alloc(db, sizeof(*sig));
     args = (char *)db_alloc(db, DB_MAX_COLUMNS * 8 + 8);
     if (!sig || !args) {
@@ -1898,15 +1898,32 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[14] = text(sig->deterministic ? "i" : "v");
         v[15] = text("u");
         v[16] = integer((long)sig->count);
-        v[17] = integer(0);
+        v[17] = integer((long)sig->defaults);
         v[18] = integer(sig->procedure ? 2278 : sig->table ? 2249 : trigger_function ? 2279 :
                         db_pg_type_oid(&sig->returns, &typmod));
         args[0] = '\0';
         for (i = 0; i < sig->count; i++)
             sprintf(args + strlen(args), i ? " %ld" : "%ld", db_pg_type_oid(&sig->types[i], &typmod));
         v[19] = text(args);
+        defaults = NULL;
+        if (sig->defaults) {
+            /* The defaults' text, as pg_get_expr shows PostgreSQL's trees. */
+            size_t at, size;
+            for (i = size = 0; i < sig->count; i++) size += sig->default_size[i] + 2;
+            defaults = (char *)db_alloc(db, size + 1);
+            if (!defaults) { status = db_alloc_error(db); break; }
+            for (i = at = 0; i < sig->count; i++) {
+                if (!sig->default_text[i]) continue;
+                if (at) { memcpy(defaults + at, ", ", 2); at += 2; }
+                memcpy(defaults + at, sig->default_text[i], sig->default_size[i]);
+                at += sig->default_size[i];
+            }
+            defaults[at] = '\0';
+            v[23] = text(defaults);
+        }
         v[25] = text(sig->body);
         status = db_info_append(db, view, v);
+        db_free(db, defaults);
     }
     db_free(db, sig);
     db_free(db, args);
@@ -1961,7 +1978,8 @@ static db_status_t function_body(db_stmt_t *s, long oid, db_value_t *out)
     return status;
 }
 
-/* pg_get_function_result and pg_get_function_arguments. */
+/* pg_get_function_result (result 1), pg_get_function_arguments (0), with
+ * the parameters' defaults, and pg_get_function_identity_arguments (2). */
 static db_status_t function_text(db_t *db, long oid, int result, char *out, size_t capacity, int *found)
 {
     size_t cursor, i;
@@ -1987,7 +2005,7 @@ static db_status_t function_text(db_t *db, long oid, int result, char *out, size
         if (status != DB_OK) break;
         *found = 1;
         out[0] = '\0';
-        if (result) {
+        if (result == 1) {
             if (sig->procedure) break;
             if (strstr(f->view_text, DB_PLPGSQL_MARK)) {
                 strcpy(out, "trigger");
@@ -2021,6 +2039,10 @@ static db_status_t function_text(db_t *db, long oid, int result, char *out, size
             t = db_pg_type_oid(&sig->types[i], &typmod);
             format_type(db, t, -1, type);
             strcat(out, type);
+            if (!result && sig->default_text[i] && strlen(out) + sig->default_size[i] + 200 < capacity) {
+                strcat(out, " DEFAULT ");
+                strncat(out, sig->default_text[i], sig->default_size[i]);
+            }
         }
         break;
     }
@@ -3108,7 +3130,7 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_get_viewdef", PGF_GET_VIEWDEF, 1, 2, DB_TEXT},
     {"pg_get_function_result", PGF_FUNCTION_RESULT, 1, 1, DB_TEXT},
     {"pg_get_function_arguments", PGF_FUNCTION_ARGUMENTS, 1, 1, DB_TEXT},
-    {"pg_get_function_identity_arguments", PGF_FUNCTION_ARGUMENTS, 1, 1, DB_TEXT},
+    {"pg_get_function_identity_arguments", PGF_FUNCTION_IDENTITY, 1, 1, DB_TEXT},
     {"pg_encoding_to_char", PGF_ENCODING_TO_CHAR, 1, 1, DB_TEXT},
     {"obj_description", PGF_OBJ_DESCRIPTION, 1, 2, DB_TEXT},
     {"col_description", PGF_COL_DESCRIPTION, 2, 2, DB_TEXT},
@@ -3510,10 +3532,11 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
             return status;
         }
         return r.table->view_text ? view_definition(s, r.table->view_text, out) : DB_OK;
-    case PGF_FUNCTION_RESULT: case PGF_FUNCTION_ARGUMENTS: {
+    case PGF_FUNCTION_RESULT: case PGF_FUNCTION_ARGUMENTS: case PGF_FUNCTION_IDENTITY: {
         int found;
         db_status_t status;
-        status = function_text(db, oid, code == PGF_FUNCTION_RESULT, buffer, sizeof(buffer), &found);
+        status = function_text(db, oid, code == PGF_FUNCTION_RESULT ? 1 : code == PGF_FUNCTION_IDENTITY ? 2 : 0,
+                               buffer, sizeof(buffer), &found);
         if (status != DB_OK) return status;
         return found ? text_result(s, buffer, out) : DB_OK;
     }

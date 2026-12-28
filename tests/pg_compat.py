@@ -979,6 +979,37 @@ def trigger_names(dsadb, cli, work):
     db.close()
 
 
+def parameter_defaults(dsadb):
+    """PostgreSQL's parameter defaults and named notation: DEFAULT or =
+    in CREATE FUNCTION and CREATE PROCEDURE, name => value and name :=
+    value in calls, and the catalogs that show them."""
+    db = dsadb.connect()
+    for sql in ("CREATE FUNCTION add_tax(amount numeric, rate numeric DEFAULT 0.25, extra numeric = 0) "
+                "RETURNS numeric AS $$ SELECT amount * (1 + rate) + extra $$ LANGUAGE sql IMMUTABLE",
+                "CREATE FUNCTION label(id int, prefix text DEFAULT 'item-') RETURNS text LANGUAGE plpgsql AS $$ "
+                "BEGIN RETURN prefix || id; END $$",
+                "CREATE TABLE ledger (who text, amount int)",
+                "CREATE PROCEDURE book(who text, amount int DEFAULT 1) LANGUAGE plpgsql AS $$ "
+                "BEGIN INSERT INTO ledger VALUES (who, amount); END $$"):
+        case(db, sql, [])
+    case(db, "SELECT add_tax(10), add_tax(10, 0.1), add_tax(10, extra => 1), add_tax(rate := 0, amount := 3)",
+         [(decimal.Decimal("12.50"), decimal.Decimal("11.0"), decimal.Decimal("13.50"), decimal.Decimal("3"))])
+    case(db, "SELECT label(7), label(id => 8, prefix => 'n')", [("item-7", "n8")])
+    case(db, "CALL book('ann')", [])
+    case(db, "CALL book(amount => 5, who => 'bob')", [])
+    case(db, "SELECT * FROM ledger ORDER BY who", [("ann", 1), ("bob", 5)])
+    case(db, "SELECT proname, pronargs, pronargdefaults, pg_get_expr(proargdefaults, 0), "
+             "pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid) "
+             "FROM pg_proc WHERE proname IN ('add_tax', 'book') ORDER BY 1",
+         [("add_tax", 3, 2, "0.25, 0", "amount numeric, rate numeric DEFAULT 0.25, extra numeric DEFAULT 0",
+           "amount numeric, rate numeric, extra numeric"),
+          ("book", 2, 1, "1", "who text, amount integer DEFAULT 1", "who text, amount integer")])
+    case(db, "CREATE FUNCTION bad(a int DEFAULT 1, b int) RETURNS int AS 'SELECT a' LANGUAGE sql",
+         "input parameters after one with a default value must also have defaults")
+    case(db, "SELECT label()", "wrong number of function arguments")
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -994,6 +1025,7 @@ def main():
         special_datetimes(dsadb)
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)
+        parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

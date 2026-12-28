@@ -219,6 +219,11 @@ typedef struct function_def {
     char **table_names;
     db_column_t *table_types;
     size_t result_sets;            /* DYNAMIC RESULT SETS n: a procedure's at most (T471). */
+    /* PostgreSQL's DEFAULT value (or = value) of the last parameters: the
+     * first with one, and each one's span in the text. */
+    size_t defaults_from;
+    size_t default_start[DB_MAX_COLUMNS], default_end[DB_MAX_COLUMNS];
+    size_t type_start[DB_MAX_COLUMNS], type_end[DB_MAX_COLUMNS]; /* Each parameter's type's span. */
 } function_def_t;
 static void procedure_signature(parser_t *p, function_def_t *def);
 
@@ -6521,9 +6526,43 @@ static void table_columns(parser_t *p, function_def_t *def)
 }
 
 /* (params) RETURNS type [characteristics] RETURN, up to the body. */
+static size_t scan_span(parser_t *p, int commas, int block);
+
+/* A parameter's DEFAULT value or = value (T522, T523, T525): its span is
+ * kept, to be read where a call leaves the parameter out. Input parameters
+ * after one with a default have one too, and so do a procedure's OUT
+ * parameters (PostgreSQL's rules). */
+static void parameter_default(parser_t *p, function_def_t *def, int mode)
+{
+    size_t at;
+    at = def->count;
+    if (p->status != DB_OK) return;
+    if (take_keyword(p, "default") || p->token == TK_EQ) {
+        if (p->token == TK_EQ) advance(p);
+        if (mode == 2) {
+            p->status = db_fail_state(p->stmt->db, "42P13", DB_SYNTAX, p->start,
+                                      "only input parameters can have default values");
+            return;
+        }
+        if (def->defaults_from == DB_NONE) def->defaults_from = at;
+        def->default_start[at] = p->start;
+        def->default_end[at] = scan_span(p, 1, 0);
+        while (def->default_end[at] > def->default_start[at] && space((unsigned char)p->sql[def->default_end[at] - 1]))
+            def->default_end[at]--;
+        if (p->status == DB_OK && def->default_end[at] == def->default_start[at])
+            parse_fail(p, DB_SYNTAX, "expected a default value");
+        return;
+    }
+    if (def->defaults_from == DB_NONE) return;
+    p->status = db_fail_state(p->stmt->db, "42P13", DB_SYNTAX, p->start,
+                              mode == 2 ? "procedure OUT parameters cannot appear after one with a default value" :
+                                          "input parameters after one with a default value must also have defaults");
+}
+
 static void function_signature(parser_t *p, function_def_t *def)
 {
     size_t i;
+    def->defaults_from = DB_NONE;
     expect(p, TK_LPAREN);
     while (p->status == DB_OK && p->token != TK_RPAREN) {
         if (def->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many function parameters"); return; }
@@ -6534,8 +6573,12 @@ static void function_signature(parser_t *p, function_def_t *def)
             if (!strcmp(def->names[i], def->names[def->count])) {
                 parse_fail(p, DB_CONSTRAINT, "duplicate function parameter name"); return;
             }
+        def->type_start[def->count] = p->start;
         column_type(p, &def->types[def->count]);
+        def->type_end[def->count] = p->start;
         def->types[def->count].name = def->names[def->count];
+        parameter_default(p, def, 1);
+        if (p->status != DB_OK) return;
         def->count++;
         if (p->token != TK_COMMA) break;
         advance(p);
@@ -6807,6 +6850,12 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
             out->table_types[i].domain = NULL;
         }
         out->body = q.sql + def->body_start;
+        for (i = 0; def->defaults_from != DB_NONE && i < def->count; i++) {
+            if (i < def->defaults_from) continue;
+            out->default_text[i] = q.sql + def->default_start[i];
+            out->default_size[i] = def->default_end[i] - def->default_start[i];
+            out->defaults++;
+        }
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
         out->plpgsql = def->plpgsql;
@@ -6867,7 +6916,116 @@ db_status_t db_domain_function(db_t *db, const char *domain, const char **functi
 /* One routine of a call: its definition read again, so each call site has
  * its own body. NULL with *misfit 1 for a table function, 2 for another
  * number of arguments. */
-static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, int *misfit)
+/* A call's arguments as written: each one's parameter name for named
+ * notation (name => value, T524), or NULL. */
+typedef struct call_args {
+    db_expr_t *args[DB_MAX_COLUMNS];
+    char *names[DB_MAX_COLUMNS];
+    size_t count;
+    int named;
+} call_args_t;
+
+/* Whether the name token is followed by => or :=: a named argument. */
+static int named_argument(const parser_t *p)
+{
+    size_t at;
+    if (p->token != TK_NAME) return 0;
+    for (at = p->position; at < p->size && (p->sql[at] == ' ' || p->sql[at] == '\t' || p->sql[at] == '\n' ||
+                                             p->sql[at] == '\r'); at++) {}
+    return at + 1 < p->size && ((p->sql[at] == '=' && p->sql[at + 1] == '>') ||
+                                (p->sql[at] == ':' && p->sql[at + 1] == '='));
+}
+
+/* An argument's name, and the => or := after it. Positional arguments come
+ * first, and no name is given twice. */
+static void argument_name(parser_t *p, char **names, size_t n)
+{
+    size_t i;
+    names[n] = NULL;
+    if (!named_argument(p)) {
+        if (n && names[n - 1]) parse_fail(p, DB_SYNTAX, "a positional argument follows a named one");
+        return;
+    }
+    names[n] = identifier(p);
+    if (!names[n]) return;
+    for (i = 0; i < n; i++)
+        if (names[i] && !strcmp(names[i], names[n])) { parse_fail(p, DB_SYNTAX, "an argument is named twice"); return; }
+    if (p->token == TK_COLON) advance(p);
+    else expect(p, TK_EQ);
+    if (p->token == TK_GT && p->sql[p->start - 1] == '=') advance(p);
+    else expect(p, TK_EQ);
+}
+
+/* The arguments of a call of a function of the schema's. */
+static void routine_arguments(parser_t *p, db_expr_t *expr, call_args_t *a)
+{
+    db_expr_t *tail;
+    tail = NULL;
+    a->count = 0;
+    a->named = 0;
+    expect(p, TK_LPAREN);
+    if (p->token == TK_RPAREN) { advance(p); return; }
+    while (p->status == DB_OK) {
+        if (a->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
+        argument_name(p, a->names, a->count);
+        if (p->status != DB_OK) return;
+        a->named |= a->names[a->count] != NULL;
+        a->args[a->count] = expression(p, 0);
+        if (!a->args[a->count]) return;
+        add_arg(expr, &tail, a->args[a->count]);
+        a->count++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* The arguments of a call for the function's parameters, in their order:
+ * the positional ones, the named ones where their names are, and default
+ * values (T525) for the rest, read from the function's text in its
+ * schema. 0 when the call does not fit the function. */
+static int bind_arguments(parser_t *p, db_expr_t *expr, const function_def_t *def, const char *text,
+                          const call_args_t *a)
+{
+    db_expr_t *slots[DB_MAX_COLUMNS], *tail;
+    db_scope_t scope;
+    parser_t d;
+    size_t j, k;
+    if (a->count > def->count) return 0;
+    for (j = 0; j < def->count; j++) slots[j] = NULL;
+    for (k = 0; k < a->count; k++) {
+        j = k;
+        if (a->names[k]) for (j = 0; j < def->count && strcmp(def->names[j], a->names[k]); j++) {}
+        if (j == def->count || slots[j]) return 0;
+        slots[j] = a->args[k];
+    }
+    for (j = 0; j < def->count; j++)
+        if (!slots[j] && (def->defaults_from == DB_NONE || j < def->defaults_from)) return 0;
+    db_scope_enter(p->stmt->db, &scope, def->name);
+    for (j = 0; p->status == DB_OK && j < def->count; j++) {
+        if (slots[j]) continue;
+        d = *p;
+        d.sql = text;
+        d.size = def->default_end[j];
+        d.position = def->default_start[j];
+        advance(&d);
+        slots[j] = expression(&d, 0);
+        if (d.status == DB_OK && d.token != TK_END) parse_fail(&d, DB_CORRUPT, "invalid stored default value");
+        p->status = d.status;
+    }
+    db_scope_leave(p->stmt->db, &scope);
+    if (p->status != DB_OK) return 1;
+    expr->left = NULL;
+    expr->index = 0;
+    tail = NULL;
+    for (j = 0; j < def->count; j++) {
+        slots[j]->next = NULL;
+        add_arg(expr, &tail, slots[j]);
+    }
+    return 1;
+}
+
+static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, int *misfit, const call_args_t *a)
 {
     const char *key;
     function_def_t *def;
@@ -6894,6 +7052,8 @@ static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, 
         return NULL;
     }
     if (def->table) { *misfit = 1; return NULL; }
+    if (a && !bind_arguments(p, expr, def, q.sql, a)) { *misfit = 2; return NULL; }
+    if (p->status != DB_OK) return NULL;
     if (expr->index != def->count) { *misfit = 2; return NULL; }
     depend(p, entry);
     {
@@ -6961,7 +7121,7 @@ static int function_call(parser_t *p, db_expr_t *expr)
 {
     db_table_t **found, *entries[DB_MAX_OVERLOADS];
     db_call_t *call, *first, *last;
-    db_expr_t *tail;
+    call_args_t *a;
     const char *key;
     char overload[64];
     size_t count, i;
@@ -6985,20 +7145,17 @@ static int function_call(parser_t *p, db_expr_t *expr)
     if (p->replacing && !strcmp(p->replacing, expr->name)) {
         parse_fail(p, DB_CONSTRAINT, "a function cannot call itself"); return 1;
     }
-    tail = NULL;
     expr->index = 0;
-    if (p->token == TK_LPAREN) {
-        parser_t look;
-        look = *p;
-        advance(&look);
-        if (look.token == TK_RPAREN) { *p = look; advance(p); }
-        else arg_list(p, expr, &tail);
-    }
+    a = (call_args_t *)db_arena_alloc(p->stmt, sizeof(*a));
+    if (!a) { p->status = db_alloc_error(p->stmt->db); return 1; }
+    a->count = 0;
+    a->named = 0;
+    if (p->token == TK_LPAREN) routine_arguments(p, expr, a);
     if (p->status != DB_OK) return 1;
     first = last = NULL;
     tables = 0;
-    for (i = 0; i < count; i++) {
-        call = routine_call(p, expr, entries[i], &misfit);
+    for (i = 0; !a->named && i < count; i++) {
+        call = routine_call(p, expr, entries[i], &misfit, NULL);
         if (p->status != DB_OK) return 1;
         if (!call) {
             tables += misfit == 1;
@@ -7008,6 +7165,14 @@ static int function_call(parser_t *p, db_expr_t *expr)
         if (last) last->overload = call;
         else first = call;
         last = call;
+    }
+    /* Named arguments, or too few: the first function they fit with its
+     * parameters' defaults. */
+    for (i = 0; !first && i < count; i++) {
+        call = routine_call(p, expr, entries[i], &misfit, a);
+        if (p->status != DB_OK) return 1;
+        tables += a->named && misfit == 1;
+        if (call) first = last = call->first_overload = call;
     }
     if (!first) {
         if (tables == (int)count)
@@ -8050,6 +8215,82 @@ none:
 /* CREATE [OR REPLACE] FUNCTION name ([IN] p type, ...) RETURNS type
  * [characteristics] RETURN expression (SQL:2023 11.60). The definition is
  * kept as text, like a view's query, and checked by compiling its body. */
+static db_status_t checked_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    (void)db; (void)b; (void)r; (void)user;
+    return DB_OK;
+}
+
+/* CREATE FUNCTION or PROCEDURE: each parameter's default value reads alone
+ * in the routine's schema as a value of the parameter's type, with no
+ * column, parameter or ? marker (PostgreSQL's rules); one whose value is
+ * fixed is computed, so that a constant that does not fit fails here. The
+ * signature was read from text, which starts at base in the statement. */
+static void check_defaults(parser_t *p, const char *key, const char *text, const function_def_t *def, size_t base)
+{
+    db_t *db;
+    db_sql_text_t b;
+    db_stmt_t *probe;
+    db_scope_t scope;
+    db_expr_t *e;
+    parser_t d;
+    db_status_t status;
+    size_t i, at;
+    int fixed;
+    db = p->stmt->db;
+    for (i = 0; p->status == DB_OK && def->defaults_from != DB_NONE && i < def->count; i++) {
+        if (i < def->defaults_from) continue;
+        memset(&d, 0, sizeof(d));
+        d.stmt = p->stmt;
+        d.sql = text;
+        d.size = def->default_end[i];
+        d.position = def->default_start[i];
+        for (advance(&d); d.status == DB_OK && d.token != TK_END; advance(&d))
+            if (d.token == TK_PARAMETER) {
+                p->status = db_fail(db, DB_TYPE, base + d.start, "a default value cannot contain parameters");
+                return;
+            }
+        if (d.status != DB_OK) { p->status = d.status; return; }
+        memset(&b, 0, sizeof(b));
+        b.db = db;
+        db_sql_put(&b, "SELECT CAST((");
+        at = b.size;
+        db_sql_add(&b, text + def->default_start[i], def->default_end[i] - def->default_start[i]);
+        db_sql_put(&b, ") AS ");
+        db_sql_add(&b, text + def->type_start[i], def->type_end[i] - def->type_start[i]);
+        db_sql_put(&b, ")");
+        if (b.failed || !b.data) { db_free(db, b.data); p->status = db_alloc_error(db); return; }
+        db_scope_enter(db, &scope, key);
+        status = db_statement_new(db, &probe);
+        fixed = 0;
+        if (status == DB_OK) {
+            memset(&d, 0, sizeof(d));
+            d.stmt = probe;
+            d.sql = text;
+            d.size = def->default_end[i];
+            d.position = def->default_start[i];
+            advance(&d);
+            e = expression(&d, 0);
+            fixed = d.status == DB_OK && d.token == TK_END && fixed_tree(e, 0);
+            if (d.status == DB_NOMEM) status = d.status;
+            db_finalize(probe);
+            db_clear_error(db);
+        }
+        if (status == DB_OK && fixed) status = db_sql_run(db, b.data, 0, checked_row, NULL);
+        else if (status == DB_OK) {
+            status = db_prepare(db, b.data, &probe);
+            if (status == DB_OK) db_finalize(probe);
+        }
+        db_scope_leave(db, &scope);
+        db_free(db, b.data);
+        if (status == DB_OK) continue;
+        at = db->error.offset >= at && db->error.offset - at < def->default_end[i] - def->default_start[i] ?
+             db->error.offset - at : 0;
+        db->error.offset = base + def->default_start[i] + at;
+        p->status = status;
+    }
+}
+
 static void create_function(parser_t *p)
 {
     function_def_t *def;
@@ -8080,6 +8321,7 @@ static void create_function(parser_t *p)
     def->name = p->stmt->table_name;
     begin = p->start;
     function_signature(p, def);
+    if (p->status == DB_OK) check_defaults(p, def->name, p->sql, def, 0);
     if (p->status == DB_OK && def->table && def->compound) {
         parse_fail(p, DB_SYNTAX, "a table function's body is RETURN TABLE (query)"); return;
     }
@@ -16443,8 +16685,9 @@ static db_table_t *table_function_follows(parser_t *p)
  * items before this one. refs: the arguments' outer references. */
 static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alias, db_expr_t **refs)
 {
-    size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], n, depth, start, size, i, given;
-    char *names[DB_MAX_COLUMNS], *text, *at;
+    size_t begin[DB_MAX_COLUMNS], end[DB_MAX_COLUMNS], slot[DB_MAX_COLUMNS], n, depth, start, size, i, j, given;
+    char *names[DB_MAX_COLUMNS], *named[DB_MAX_COLUMNS], *text, *at;
+    const char *stored, *from;
     function_def_t *def;
     db_derived_t *d, *a;
     db_call_t *call;
@@ -16477,6 +16720,16 @@ static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alia
     }
     expect(p, TK_RPAREN);
     if (table_form) expect(p, TK_RPAREN);
+    for (i = 0; p->status == DB_OK && i < n; i++) {
+        /* name => value (T524): the value's span. */
+        parser_t look;
+        look = *p;
+        look.position = begin[i];
+        advance(&look);
+        argument_name(&look, named, i);
+        if (look.status == DB_OK && named[i]) begin[i] = look.start;
+        p->status = look.status;
+    }
     if (p->status != DB_OK) return NULL;
     *alias = table_alias(p);
     given = 0;
@@ -16495,7 +16748,7 @@ static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alia
     def->name = entry->name;
     memset(&q, 0, sizeof(q));
     q.stmt = p->stmt;
-    q.sql = entry->view_text + 9;
+    q.sql = stored = entry->view_text + 9;
     q.size = strlen(q.sql);
     db_scope_enter(p->stmt->db, &scope, def->name);
     advance(&q);
@@ -16505,7 +16758,19 @@ static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alia
         p->status = q.status == DB_NOMEM ? q.status : db_fail(p->stmt->db, DB_CORRUPT, 0, "invalid stored function");
         return NULL;
     }
-    if (n != def->count) {
+    /* Each parameter's argument: by position, by name, or its default
+     * (T525), whose text is read with the arguments, in the caller's
+     * schema. */
+    for (j = 0; j < def->count; j++) slot[j] = DB_NONE;
+    for (i = 0; i < n && n <= def->count; i++) {
+        j = i;
+        if (named[i]) for (j = 0; j < def->count && strcmp(def->names[j], named[i]); j++) {}
+        if (j == def->count || slot[j] != DB_NONE) break;
+        slot[j] = i;
+    }
+    for (j = 0; i == n && j < def->count; j++)
+        if (slot[j] == DB_NONE && (def->defaults_from == DB_NONE || j < def->defaults_from)) break;
+    if (n > def->count || i < n || j < def->count) {
         p->status = db_fail(p->stmt->db, DB_SYNTAX, start, "wrong number of function arguments"); return NULL;
     }
     if (given && given != def->table_count) {
@@ -16550,21 +16815,23 @@ static db_derived_t *function_source(parser_t *p, db_table_t *entry, char **alia
     call->count = def->count;
     call->null_input = def->null_input;
     if (d->query->uses_clock) p->stmt->uses_clock = 1;
-    if (!n) return d;
+    if (!def->count) return d;
     /* The arguments: (SELECT (a1), (a2), ...), positions mapped back. */
     size = 32;
-    for (i = 0; i < n; i++) size += end[i] - begin[i] + 6;
+    for (j = 0; j < def->count; j++)
+        size += (slot[j] != DB_NONE ? end[slot[j]] - begin[slot[j]] : def->default_end[j] - def->default_start[j]) + 6;
     text = (char *)db_arena_alloc(p->stmt, size);
     if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
     at = append_word(text, "(SELECT ");
-    map.count = n;
+    map.count = def->count;
     map.start = start;
-    for (i = 0; i < n; i++) {
-        at = append_word(at, i ? ", (" : "(");
-        map.at[i] = (size_t)(at - text);
-        map.begin[i] = begin[i];
-        map.size[i] = end[i] - begin[i];
-        at = append_text(at, p->sql + begin[i], end[i] - begin[i], 0);
+    for (j = 0; j < def->count; j++) {
+        at = append_word(at, j ? ", (" : "(");
+        map.at[j] = (size_t)(at - text);
+        map.begin[j] = slot[j] != DB_NONE ? begin[slot[j]] : start;
+        map.size[j] = slot[j] != DB_NONE ? end[slot[j]] - begin[slot[j]] : 0;
+        from = slot[j] != DB_NONE ? p->sql + begin[slot[j]] : stored + def->default_start[j];
+        at = append_text(at, from, slot[j] != DB_NONE ? map.size[j] : def->default_end[j] - def->default_start[j], 0);
         at = append_word(at, ")");
     }
     append_word(at, ")");
@@ -24014,6 +24281,7 @@ static void procedure_signature(parser_t *p, function_def_t *def)
     size_t i;
     int mode;
     def->procedure = 1;
+    def->defaults_from = DB_NONE;
     expect(p, TK_LPAREN);
     while (p->status == DB_OK && p->token != TK_RPAREN) {
         if (def->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many procedure parameters"); return; }
@@ -24027,9 +24295,13 @@ static void procedure_signature(parser_t *p, function_def_t *def)
             if (!strcmp(def->names[i], def->names[def->count])) {
                 parse_fail(p, DB_CONSTRAINT, "duplicate procedure parameter name"); return;
             }
+        def->type_start[def->count] = p->start;
         column_type(p, &def->types[def->count]);
+        def->type_end[def->count] = p->start;
         def->types[def->count].name = def->names[def->count];
         def->modes[def->count] = mode;
+        parameter_default(p, def, mode);
+        if (p->status != DB_OK) return;
         def->count++;
         if (p->token != TK_COMMA) break;
         advance(p);
@@ -24994,6 +25266,10 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
         out->names[i] = def->names[i];
         out->types[i] = def->types[i];
         out->modes[i] = def->modes[i];
+        if (q.status != DB_OK || def->defaults_from == DB_NONE || i < def->defaults_from) continue;
+        out->defaults[i] = db_arena_copy(out->owner, text + def->default_start[i],
+                                         def->default_end[i] - def->default_start[i]);
+        if (!out->defaults[i]) q.status = db_alloc_error(db);
     }
     memset(&m, 0, sizeof(m));
     m.p = &q;
@@ -25070,6 +25346,25 @@ static void create_procedure(parser_t *p)
         p->status = status;
         if (p->stmt->db->error.offset >= 10 + mark) p->stmt->db->error.offset += begin - 10 - mark;
         return;
+    }
+    {
+        /* The defaults read alone (T522, T523). */
+        function_def_t *def;
+        parser_t q;
+        def = (function_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
+        if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
+        memset(def, 0, sizeof(*def));
+        memset(&q, 0, sizeof(q));
+        q.stmt = p->stmt;
+        q.sql = text;
+        q.size = strlen(text);
+        q.position = 10;
+        advance(&q);
+        procedure_signature(&q, def);
+        p->status = q.status;
+        if (p->status == DB_OK && def->defaults_from != DB_NONE)
+            check_defaults(p, p->stmt->table_name, text, def, begin >= 10 + mark ? begin - 10 - mark : 0);
+        if (p->status != DB_OK) return;
     }
     while (p->status == DB_OK && p->token != TK_END) advance(p);
     memset(&column, 0, sizeof(column));
@@ -25210,16 +25505,6 @@ static void create_module(parser_t *p)
     add_column(p, &column);
 }
 
-/* Whether the name token is followed by =>: a named argument. */
-static int named_argument(const parser_t *p)
-{
-    size_t at;
-    if (p->token != TK_NAME) return 0;
-    for (at = p->position; at < p->size && (p->sql[at] == ' ' || p->sql[at] == '\t' || p->sql[at] == '\n' ||
-                                             p->sql[at] == '\r'); at++) {}
-    return at + 1 < p->size && p->sql[at] == '=' && p->sql[at + 1] == '>';
-}
-
 /* CALL name (arguments) (SQL:2023 15.1), positional arguments first,
  * then any named ones (name => value, T521). */
 static void call_statement(parser_t *p)
@@ -25229,7 +25514,7 @@ static void call_statement(parser_t *p)
     const char *key;
     db_expr_t *args[DB_MAX_COLUMNS];
     char *names[DB_MAX_COLUMNS];
-    size_t n, i;
+    size_t n;
     s = p->stmt;
     s->kind = ST_CALL;
     s->call_name = relation_name(p, NULL);
@@ -25253,20 +25538,8 @@ static void call_statement(parser_t *p)
     n = 0;
     while (p->status == DB_OK && p->token != TK_RPAREN) {
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
-        names[n] = NULL;
-        if (named_argument(p)) {
-            names[n] = identifier(p);
-            if (!names[n]) return;
-            for (i = 0; i < n; i++)
-                if (names[i] && !strcmp(names[i], names[n])) {
-                    parse_fail(p, DB_SYNTAX, "an argument is named twice"); return;
-                }
-            expect(p, TK_EQ);
-            expect(p, TK_GT);
-            if (p->status != DB_OK) return;
-        } else if (n && names[n - 1]) {
-            parse_fail(p, DB_SYNTAX, "a positional argument follows a named one"); return;
-        }
+        argument_name(p, names, n);
+        if (p->status != DB_OK) return;
         args[n] = expression(p, 0);
         if (!args[n]) return;
         n++;

@@ -632,7 +632,7 @@ enum {
     PGF_REPLAY_PAUSE_STATE, PGF_RELOAD_CONF, PGF_DATABASE_SIZE, PGF_START_TIME, PGF_TXID_CURRENT,
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
     PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
-    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH
+    PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH, PGF_FUNCTION_IDENTITY
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -4522,6 +4522,10 @@ typedef struct db_signature {
     char table_names[DB_MAX_COLUMNS][64];
     db_column_t table_types[DB_MAX_COLUMNS];
     int plpgsql;                   /* LANGUAGE PLPGSQL: written in PL/pgSQL. */
+    /* Each parameter's DEFAULT value, within the stored text, or NULL. */
+    size_t defaults;
+    const char *default_text[DB_MAX_COLUMNS];
+    size_t default_size[DB_MAX_COLUMNS];
 } db_signature_t;
 /* pg_language's oid of plpgsql (pg_catalog.c). */
 #define DB_PG_PLPGSQL_OID 13583
@@ -4719,6 +4723,7 @@ typedef struct db_routine {
     db_column_t returns;
     size_t returns_count;          /* RETURN statements in the body. */
     size_t result_sets;            /* DYNAMIC RESULT SETS: the most it returns. */
+    char *defaults[DB_MAX_COLUMNS]; /* Each parameter's DEFAULT value's text (T522, T523), or NULL. */
 } db_routine_t;
 
 int db_is_procedure(const db_table_t *t);
