@@ -745,9 +745,12 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                 result = db_temporal_arithmetic_type(ins->op,a,b);
                 if (result < 0)
                     return db_fail(stmt->db, DB_TYPE, ins->offset, "unsupported temporal arithmetic");
-            } else if ((ins->op == OP_ADD || ins->op == OP_SUB) &&
+            } else if ((ins->op == OP_ADD || ins->op == OP_SUB || ins->op == OP_MUL || ins->op == OP_DIV ||
+                        ins->op == OP_REM || ins->op == OP_NEG || ins->op == OP_POS) &&
                        (a == DB_UNKNOWN || b == DB_UNKNOWN) &&
                        (accepts(a,DB_INTEGER) && accepts(b,DB_INTEGER))) {
+                /* An operand typed later, a correlated query's outer
+                 * column, leaves the result's type to it. */
                 result = DB_UNKNOWN;
             } else {
                 if ((!accepts(a, DB_INTEGER) && !db_is_numeric(a)) ||

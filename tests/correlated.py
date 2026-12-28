@@ -159,6 +159,16 @@ def main(path):
                 "SELECT id, (SELECT t.a * 2 + MAX(u.x) FROM u WHERE u.t_id = t.id) FROM t ORDER BY id",
                 "SELECT id FROM t WHERE (SELECT t.a + 1) > 3 ORDER BY id"):
         count = check(engine, oracle, sql)
+    # ... of any numeric type: a product, a quotient or a negation of an
+    # outer column that is no integer.
+    for sql in ("CREATE TABLE w(id INTEGER PRIMARY KEY, r DOUBLE PRECISION)",
+                "INSERT INTO w VALUES (1, 1.5), (2, -2.25), (3, NULL)"):
+        assert engine.run(sql) == [], sql
+        oracle.execute(sql)
+    for sql in ("SELECT id, (SELECT w.r * w.r) FROM w ORDER BY id",
+                "SELECT id, (SELECT -w.r), (SELECT w.r / 2), (SELECT 3 * w.r FROM t WHERE t.id = 2) FROM w ORDER BY id",
+                "SELECT id FROM w WHERE (SELECT w.r * 2) > 0 ORDER BY id"):
+        count = check(engine, oracle, sql)
     print("correlated subqueries compared with SQLite: %d, error cases: %d" % (count, len(errors)))
 
 
