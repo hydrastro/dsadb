@@ -819,6 +819,40 @@ def operators(dsadb):
     db.close()
 
 
+def json_records(dsadb):
+    """jsonb_to_record and jsonb_to_recordset with a column definition
+    list: members cast to the columns' types, JSON columns as they are,
+    missing members and JSON nulls NULL, laterally and with parameters."""
+    db = dsadb.connect()
+    case(db, """SELECT * FROM jsonb_to_recordset('[{"a":1,"b":"x"},{"a":2}]') AS x(a int, b text)""",
+         [(1, "x"), (2, None)])
+    case(db, """SELECT * FROM jsonb_to_record('{"a":1,"b":"x","c":{"d":[1]},"e":true,"f":null}') """
+             """AS x(a int, b text, c jsonb, e boolean, f text, g int)""", [(1, "x", '{"d": [1]}', True, None, None)])
+    case(db, """SELECT * FROM jsonb_to_record('{"a":1}') AS (a int)""", [(1,)])
+    case(db, """SELECT * FROM json_to_recordset('[{"a":1},{"a":2}]') WITH ORDINALITY AS x(a int)""",
+         [(1, 1), (2, 2)])
+    case(db, "SELECT * FROM jsonb_to_recordset(NULL) AS x(a int)", [])
+    case(db, "SELECT * FROM jsonb_to_record(NULL) AS x(a int)", [(None,)])
+    case(db, """SELECT * FROM jsonb_to_record('{"A":1,"a":2,"it''s":3}') AS x("A" int, a int, "it's" int)""",
+         [(1, 2, 3)])
+    case(db, """SELECT * FROM jsonb_to_record('{"n":"1.50","l":[1,2]}') AS x(n numeric(5,2), l int[])""",
+         [(decimal.Decimal("1.50"), [1, 2])])
+    case(db, """SELECT * FROM jsonb_to_recordset('[{"a":1}]')""", "column definition list is required")
+    case(db, """SELECT * FROM jsonb_to_record('{"a":"x"}') AS x(a int)""", "invalid")
+    case(db, "SELECT * FROM jsonb_to_recordset(?) AS x(id int, name text)", [(1, "a"), (2, None)],
+         ['[{"id": 1, "name": "a"}, {"id": 2}]'])
+    case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, j JSONB)", [])
+    case(db, """INSERT INTO t VALUES (1, '[{"k":1},{"k":2}]'), (2, '[{"k":3}]'), (3, NULL)""", [])
+    case(db, "SELECT t.id, x.k FROM t, jsonb_to_recordset(t.j) AS x(k int) ORDER BY 1, 2", [(1, 1), (1, 2), (2, 3)])
+    case(db, "SELECT (SELECT count(*) FROM jsonb_to_recordset(t.j) AS r(k int)) FROM t ORDER BY id",
+         [(2,), (1,), (0,)])
+    case(db, "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT)", [])
+    case(db, "INSERT INTO u SELECT * FROM jsonb_to_recordset(?) AS x(id int, name text) "
+             "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name RETURNING id, name", [(1, "a"), (2, "b")],
+         ['[{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]'])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -830,6 +864,7 @@ def main():
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)
+        json_records(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

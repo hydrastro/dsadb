@@ -13550,7 +13550,8 @@ static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kin
 
 /* PostgreSQL's set-returning functions of JSONB: 1 jsonb_array_elements,
  * 2 jsonb_array_elements_text, 3 jsonb_each, 4 jsonb_each_text, 5
- * jsonb_object_keys and 6 jsonb_path_query; else 0. */
+ * jsonb_object_keys, 6 jsonb_path_query, 7 jsonb_to_record and 8
+ * jsonb_to_recordset; else 0. */
 static int jsonb_set_function(const parser_t *p)
 {
     if (p->token != TK_NAME || p->quoted) return 0;
@@ -13559,7 +13560,9 @@ static int jsonb_set_function(const parser_t *p)
            keyword(p, "jsonb_each") || keyword(p, "json_each") ? 3 :
            keyword(p, "jsonb_each_text") || keyword(p, "json_each_text") ? 4 :
            keyword(p, "jsonb_object_keys") || keyword(p, "json_object_keys") ? 5 :
-           keyword(p, "jsonb_path_query") || keyword(p, "jsonb_path_query_tz") ? 6 : 0;
+           keyword(p, "jsonb_path_query") || keyword(p, "jsonb_path_query_tz") ? 6 :
+           keyword(p, "jsonb_to_record") || keyword(p, "json_to_record") ? 7 :
+           keyword(p, "jsonb_to_recordset") || keyword(p, "json_to_recordset") ? 8 : 0;
 }
 
 /* UNNEST ( collection, ... ) next, or a set-returning function of JSONB. */
@@ -13698,6 +13701,166 @@ static db_derived_t *options_source(parser_t *p, char **alias_out)
  *    (SELECT "jsonb position" FROM generate_series(1, COALESCE(
  *     dsadb_jsonb_items("jsonb value", kind), 0)) AS ...) AS ...)
  * with a key, a value or its text as the function gives them. */
+/* Whether n bytes of text are a lowercase word, in any case. */
+static int ascii_word(const char *text, const char *word, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        if ((text[i] >= 'A' && text[i] <= 'Z' ? text[i] + 'a' - 'A' : text[i]) != word[i]) return 0;
+    return 1;
+}
+
+/* jsonb_to_record (j) and jsonb_to_recordset (j) [WITH ORDINALITY] [AS]
+ * [alias] (name type, ...): an object's members, or each object's of an
+ * array, as the columns the list defines, read as
+ *   (SELECT CAST(o ->> 'name' AS type), ..., o -> 'doc', ... FROM (SELECT
+ *    CAST((j) AS JSONB) AS "jsonb value") AS "jsonb values" [, LATERAL
+ *    (SELECT dsadb_jsonb_value("jsonb value", "jsonb position") AS
+ *    "jsonb element", ... FROM generate_series(1, ...))])
+ * where a JSON or JSONB column takes the member itself; a missing member
+ * or a JSON null is NULL. */
+static db_derived_t *jsonb_record_source(parser_t *p, char **alias, int set)
+{
+    size_t begin, end, depth, start, size, i, n, from[DB_MAX_COLUMNS], to[DB_MAX_COLUMNS];
+    char *names[DB_MAX_COLUMNS], *text, *at;
+    const char *object;
+    unnest_map_t map;
+    parser_t q;
+    db_derived_t *d;
+    int ordinality;
+    start = p->start;
+    advance(p);
+    expect(p, TK_LPAREN);
+    begin = p->start;
+    depth = 0;
+    while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_RPAREN && !depth)) {
+        if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
+        else if (p->token == TK_RPAREN || p->token == TK_RBRACKET) depth--;
+        else if (!depth && p->token == TK_COMMA) {
+            parse_fail(p, DB_SYNTAX, "a set-returning function of JSONB takes one document");
+            return NULL;
+        }
+        advance(p);
+    }
+    end = p->start;
+    if (p->status == DB_OK && end == begin) parse_fail(p, DB_SYNTAX, "expected a document");
+    expect(p, TK_RPAREN);
+    ordinality = 0;
+    if (keyword(p, "with")) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (keyword(&look, "ordinality")) { *p = look; advance(p); ordinality = 1; }
+    }
+    if (keyword(p, "as")) {
+        /* AS (name type, ...), PostgreSQL's list without an alias. */
+        parser_t look;
+        look = *p;
+        advance(&look);
+        if (look.token == TK_LPAREN) *p = look;
+    }
+    *alias = p->token == TK_LPAREN ? NULL : table_alias(p);
+    if (p->status != DB_OK) return NULL;
+    if (p->token != TK_LPAREN) {
+        parse_fail(p, DB_SYNTAX, "a column definition list is required for functions returning record");
+        return NULL;
+    }
+    if (!*alias) *alias = (char *)(set ? "jsonb_to_recordset" : "jsonb_to_record");
+    advance(p);
+    n = 0;
+    size = 720 + 2 * strlen(*alias) + (end - begin);
+    while (p->status == DB_OK) {
+        if (n == DB_MAX_COLUMNS - 1) { parse_fail(p, DB_LIMIT, "too many columns"); return NULL; }
+        names[n] = identifier(p);
+        from[n] = p->start;
+        for (depth = 0; p->status == DB_OK && p->token != TK_END &&
+                        !(!depth && (p->token == TK_COMMA || p->token == TK_RPAREN)); advance(p)) {
+            if (p->token == TK_LPAREN || p->token == TK_LBRACKET) depth++;
+            else if (p->token == TK_RPAREN || p->token == TK_RBRACKET) depth--;
+        }
+        to[n] = p->start;
+        if (p->status == DB_OK && to[n] == from[n]) parse_fail(p, DB_SYNTAX, "expected a column type");
+        if (p->status != DB_OK) return NULL;
+        size += 4 * strlen(names[n]) + (to[n] - from[n]) + 48;
+        n++;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    text = (char *)db_arena_alloc(p->stmt, size);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    object = set ? "\"jsonb element\"" : "\"jsonb value\"";
+    at = append_word(text, "(SELECT ");
+    for (i = 0; i < n; i++) {
+        size_t k, length;
+        int json;
+        length = to[i] - from[i];
+        while (length && (p->sql[from[i] + length - 1] == ' ' || p->sql[from[i] + length - 1] == '\n')) length--;
+        json = (length == 5 && ascii_word(p->sql + from[i], "jsonb", 5)) ||
+               (length == 4 && ascii_word(p->sql + from[i], "json", 4));
+        if (i) at = append_word(at, ", ");
+        at = append_word(at, json ? "(" : "CAST(");
+        at = append_word(at, object);
+        at = append_word(at, json ? " -> '" : " ->> '");
+        for (k = 0; names[i][k]; k++) {
+            if (names[i][k] == '\'') *at++ = '\'';
+            *at++ = names[i][k];
+        }
+        *at = '\0';
+        at = append_word(at, json ? "')" : "' AS ");
+        if (!json) {
+            at = append_text(at, p->sql + from[i], length, 0);
+            at = append_word(at, ")");
+        }
+    }
+    if (ordinality) at = append_word(at, set ? ", CAST(\"jsonb position\" AS BIGINT)" : ", CAST(1 AS BIGINT)");
+    at = append_word(at, " FROM (SELECT CAST((");
+    map.count = 1;
+    map.start = start;
+    map.at[0] = (size_t)(at - text);
+    map.begin[0] = begin;
+    map.size[0] = end - begin;
+    at = append_text(at, p->sql + begin, end - begin, 0);
+    at = append_word(at, ") AS JSONB) AS \"jsonb value\") AS \"jsonb values\"");
+    if (set)
+        at = append_word(at, ", LATERAL (SELECT dsadb_jsonb_value(\"jsonb value\", \"jsonb position\") AS "
+                             "\"jsonb element\", \"jsonb position\" FROM generate_series(1, COALESCE("
+                             "dsadb_jsonb_items(\"jsonb value\", 0), 0)) AS \"jsonb series\"(\"jsonb position\")) "
+                             "AS \"jsonb positions\"");
+    at = append_word(at, ") AS ");
+    at = append_text(at, *alias, strlen(*alias), 1);
+    at = append_word(at, " (");
+    for (i = 0; i < n; i++) {
+        if (i) at = append_word(at, ", ");
+        at = append_text(at, names[i], strlen(names[i]), 1);
+    }
+    if (ordinality) at = append_word(at, ", ordinality");
+    append_word(at, ")");
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    q.correlate = p->correlate;
+    q.unnesting = 1;
+    advance(&q);
+    d = derived_source(&q, alias, 0, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid set-returning function");
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        p->stmt->db->error.offset = unnest_offset(&map, p->stmt->db->error.offset);
+        p->status = q.status;
+        return NULL;
+    }
+    unnest_offsets(d->query, &map);
+    return d;
+}
+
 static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
 {
     static const char *const columns[] = {
@@ -13719,6 +13882,7 @@ static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
     db_derived_t *d;
     int kind, ordinality;
     kind = jsonb_set_function(p) - 1;
+    if (kind >= 6) return jsonb_record_source(p, alias, kind == 7);
     start = p->start;
     advance(p);
     expect(p, TK_LPAREN);

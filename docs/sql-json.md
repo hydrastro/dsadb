@@ -339,6 +339,7 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 | `jsonb_array_elements(j)`, `jsonb_array_elements_text(j)` | A row for each element of an array (`value`), in FROM, laterally after other items, or in a select list |
 | `jsonb_each(j)`, `jsonb_each_text(j)` | A row for each member of an object (`key`, `value`), in key order |
 | `jsonb_object_keys(j)` | A row for each key of an object, in key order |
+| `jsonb_to_record(j) AS x(name type, ...)`, `jsonb_to_recordset(j) AS x(...)` | One row of an object's members, or a row for each object of an array, as the columns the list defines: each member's text cast to the type (a JSON or JSONB column takes the member itself), NULL when it is missing or null; the `json_` spellings too |
 | `jsonb_agg(v [ORDER BY ...])`, `jsonb_agg(DISTINCT v)` | The group's values as an array, NULLs as null; NULL for no rows |
 | `to_json(t)`, `to_jsonb(t)`, `row_to_json(t)`, `json_agg(t)`, `jsonb_agg(t)` | `t` a FROM item (a table, an alias, a derived table) with no column of that name: its row as an object of its columns, as PostgreSQL turns a row into JSON |
 | `jsonb_object_agg(k, v [ORDER BY ...])` | The group's pairs as an object, a later key replacing an earlier one |
@@ -346,6 +347,7 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 ```sql
 SELECT e.id, t.value FROM events e, jsonb_array_elements_text(e.body -> 'tags') AS t;   -- 1 | a, 1 | b
 SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;               -- a | [2], b | 1
+INSERT INTO items SELECT * FROM jsonb_to_recordset($1) AS r(id INTEGER, name TEXT, tags JSONB);
 SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
 ```
 
