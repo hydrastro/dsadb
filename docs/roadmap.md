@@ -262,7 +262,9 @@ privileges and policies and ranks exactly.
 - **Paged reads of rare terms and whole tables.** An indexed snapshot
   read without [`paged_secondary`](paged-secondary.md) finds a rare text
   term by reading every row's page, and whole-table sums and filters run
-  two to three and a half times slower than SQLite's file does. Counts of
+  one and a half to under three times slower than SQLite's file does
+  (two to three and a half before a row's simple cells were read where
+  they lie in their page). Counts of
   a primary key interval come from the key map
   ([indexed snapshots](indexed-snapshots.md#what-uses-the-tree)), four
   times faster than SQLite's file at 64 keys of 100,000, and point reads

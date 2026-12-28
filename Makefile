@@ -488,6 +488,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/bigint_cells.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_probes.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/paged_counts.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/paged_cells.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/temporary.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/ddl_extras.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/added_keys.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/libdsadb.so)

@@ -1856,43 +1856,124 @@ static void read_cell(snapshot_stream_t *s, const db_column_t *col, db_value_t *
 
 /* Paged open already validated every cell. Walk counted fields without
  * allocating or converting unreferenced values during SQL execution. */
+/* A present cell's bytes after its flag: its fixed size, 0 for a length
+ * and bytes (strings, documents, collections), -1 for no stored type. */
+static long cell_size(const db_column_t *col)
+{
+    switch (db_is_collection(col->type) ? DB_TEXT : col->type) {
+    case DB_TEXT: case DB_BINARY: case DB_JSONB: return 0;
+    case DB_INTEGER: return col->smallint ? 2 : 4;
+    case DB_BOOLEAN: return 1;
+    case DB_DECIMAL: return col->precision ? 1 + (col->precision+1L)/2L : 2 + DB_PRECISION/2L;
+    case DB_INTERVAL_YM: return 6;
+    case DB_INTERVAL_DT: return 11;
+    case DB_INTERVAL: return 16;
+    case DB_DATE: return 4;
+    case DB_TIME: case DB_BIGINT: case DB_DOUBLE: return 8;
+    case DB_TIMESTAMP: return 12;
+    case DB_TIME_TZ: return 10;
+    case DB_TIMESTAMP_TZ: return 14;
+    default: return -1;
+    }
+}
+
 static void skip_cell(snapshot_stream_t *s, const db_column_t *col)
 {
     size_t size;
     unsigned long bytes;
+    long fixed;
     int present;
     present = read_byte(s);
     if (!present) return;
     if (present != 1) { corrupt(s); return; }
-    switch (db_is_collection(col->type) ? DB_TEXT : col->type) {
-    case DB_TEXT: case DB_BINARY: case DB_JSONB:
+    fixed = cell_size(col);
+    if (fixed < 0) { corrupt(s); return; }
+    if (fixed) size = (size_t)fixed;
+    else {
         bytes = read_u32(s);
         if (bytes > (size_t)-1) { corrupt(s); return; }
         size = (size_t)bytes;
-        break;
-    case DB_INTEGER: size = col->smallint ? 2 : 4; break;
-    case DB_BOOLEAN: size = 1; break;
-    case DB_DECIMAL: size = col->precision ? 1 + (col->precision+1U)/2U : 2 + DB_PRECISION/2U; break;
-    case DB_INTERVAL_YM: size = 6; break;
-    case DB_INTERVAL_DT: size = 11; break;
-    case DB_INTERVAL: size = 16; break;
-    case DB_DATE: size = 4; break;
-    case DB_TIME: case DB_BIGINT: case DB_DOUBLE: size = 8; break;
-    case DB_TIMESTAMP: size = 12; break;
-    case DB_TIME_TZ: size = 10; break;
-    case DB_TIMESTAMP_TZ: size = 14; break;
-    default: corrupt(s); return;
     }
     read_bytes(s, NULL, size);
 }
 
 /* A row's cells into row, whose cells are clear: those used decoded,
  * the others passed over. */
+/* fill_columns' cells read where they lie in the page, as read_cell and
+ * skip_cell read them: absent cells, skipped ones of every stored type,
+ * and INTEGER, BOOLEAN and DOUBLE values. It stops at the first other
+ * cell, one past the page or one those would refuse, which they read
+ * then; the column it stopped at is returned. */
+static size_t fill_in_page(snapshot_stream_t *s, const db_column_t *cols, size_t width, const unsigned char *used,
+                           db_value_t *row)
+{
+    const unsigned char *base, *p, *end;
+    unsigned long n;
+    long fixed;
+    size_t i;
+    double d;
+    if (!PAGE_ROOM(s)) return 0;
+    base = s->page + HEADER_BYTES;
+    p = base + s->position;
+    end = base + s->used;
+    for (i = 0; i < width && p < end; i++) {
+        const db_column_t *col;
+        col = &cols[i];
+        if (*p > 1) break;
+        if (!*p) {
+            if (col->not_null && (!used || used[i])) break;
+            p++;
+            continue;
+        }
+        switch (col->type) {
+        case DB_INTEGER: fixed = col->smallint ? 2 : 4; break;
+        case DB_TEXT: case DB_BINARY: fixed = 0; break;
+        case DB_BIGINT: case DB_DOUBLE: fixed = 8; break;
+        default: fixed = cell_size(col); break;
+        }
+        if (fixed < 0) break;
+        if (used && !used[i]) {
+            if (!fixed) {
+                if (end - p < 5) break;
+                n = get32(p + 1);
+                if (n > (unsigned long)(end - p - 5)) break;
+                p += 5 + n;
+            } else {
+                if (end - p < 1 + fixed) break;
+                p += 1 + fixed;
+            }
+            continue;
+        }
+        if (!fixed || end - p < 1 + fixed) break;
+        if (col->type == DB_INTEGER) {
+            if (col->smallint) {
+                n = (unsigned long)p[1] | (unsigned long)p[2] << 8;
+                row[i].u.basic.integer = n <= 32767UL ? (long)n : (long)n - 65536L;
+            } else {
+                n = get32(p + 1);
+                row[i].u.basic.integer = n <= DB_INTEGER_MAX ? (long)n : -1L - (long)(U32_MAX_VALUE - n);
+            }
+        } else if (col->type == DB_BOOLEAN) {
+            if (p[1] > 1) break;
+            row[i].u.basic.integer = p[1];
+        } else if (col->type == DB_DOUBLE) {
+            d = bytes_double(p + 1);
+            if (d - d != 0.0) break;
+            row[i].u.real = d;
+        } else break;
+        row[i].type = col->type;
+        p += 1 + fixed;
+    }
+    s->position = (size_t)(p - base);
+    return i;
+}
+
 static int fill_columns(snapshot_stream_t *s, db_table_t *table, const unsigned char *used, db_value_t *row)
 {
     size_t i, width;
     width = ds_vec_size(&table->columns);
-    for (i = 0; i < width && s->status == DB_OK; i++) {
+    i = fill_in_page(s, (const db_column_t *)ds_vec_data(&table->columns), width, used, row);
+    for (; i < width && s->status == DB_OK; i++) {
         db_column_t *col;
         col = (db_column_t *)ds_vec_at(&table->columns, i);
         if (!used || used[i]) read_cell(s, col, &row[i]);
@@ -4391,7 +4472,9 @@ static void recycle_row(db_stmt_t *s, db_disk_scan_t *scan, size_t width)
     if (!scan->row) return;
     if (s->page_own || scan->spare) db_row_destroy(s->db, scan->row, width);
     else {
-        for (i = 0; i < width; i++) db_value_release(s->db, &scan->row[i]);
+        /* The strings freed, then every cell cleared at once. */
+        for (i = 0; i < width; i++)
+            if (db_is_string(scan->row[i].type)) db_free(s->db, (void *)scan->row[i].u.basic.text.data);
         memset(scan->row, 0, width * sizeof(*scan->row));
         scan->spare = scan->row;
     }
