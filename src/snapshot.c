@@ -190,7 +190,10 @@ static void finish_page(snapshot_stream_t *s, int writing)
         put32(s->page + 4, s->version == 2 ? 2 : 1);
         put32(s->page + 8, s->number);
         put32(s->page + 12, (unsigned long)s->position);
-        put32(s->page + CRC_OFFSET, db_crc32(0, s->page, CRC_OFFSET));
+        /* The bytes after the payload are zeros (a reader refuses a page
+         * whose are not): the checksum goes over them without reading. */
+        put32(s->page + CRC_OFFSET, db_crc32_zeros(db_crc32(0, s->page, HEADER_BYTES + s->position),
+                                                   CRC_OFFSET - HEADER_BYTES - s->position));
     }
     if (s->append_store != NULL)
         rc = ds_page_store_write(s->append_store, s->number, s->page);

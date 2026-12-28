@@ -226,6 +226,14 @@ $(BUILD_DIR)/test-simd-lanes: tests/test_simd.c src/simd.c src/simd.h src/intern
 
 # ChaCha20-Poly1305 against RFC 8439, and the portable Poly1305 (8-bit
 # limbs) against the 64-bit one on a digest of random messages.
+$(BUILD_DIR)/test-crc: tests/test_crc.c $(BUILD_DIR)/libdsadb.a | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
+	  -o $@ tests/test_crc.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
+
+.PHONY: test-crc
+test-crc: $(BUILD_DIR)/test-crc
+	./$(BUILD_DIR)/test-crc
+
 $(BUILD_DIR)/test-cipher: tests/test_cipher.c $(BUILD_DIR)/libdsadb.a src/cipher.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) $(INCLUDES) $(LDFLAGS) \
 	  -o $@ tests/test_cipher.c $(BUILD_DIR)/libdsadb.a $(DSA_LIBS) $(THREAD_LIBS)
@@ -596,7 +604,7 @@ check-headers: | $(BUILD_DIR)
 .PHONY: embedded test-embedded
 embedded: $(BUILD_DIR)/libdsadb.a $(BUILD_DIR)/embedded check-headers
 
-test-embedded: embedded test-postings test-compress test-simd test-cipher test-pack test-jsonb test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology \
+test-embedded: embedded test-postings test-compress test-simd test-crc test-cipher test-pack test-jsonb test-window-hybrid $(BUILD_DIR)/test-db $(BUILD_DIR)/test-kv $(BUILD_DIR)/test-graph-partition $(BUILD_DIR)/test-graph-routes $(BUILD_DIR)/test-sort-io $(BUILD_DIR)/test-snapshot-io $(BUILD_DIR)/test-live-io $(BUILD_DIR)/test-wal-crash $(BUILD_DIR)/test-graph-topology \
   $(BUILD_DIR)/test-pool
 	./$(BUILD_DIR)/test-db
 	rm -rf $(BUILD_DIR)/test-pool.db
