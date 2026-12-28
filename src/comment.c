@@ -138,10 +138,10 @@ int db_comment_need(db_stmt_t *s)
     s->follow_layout = db_key_layout_need(s) | (db_write_times_need(s) << 1) | (db_replica_identity_need(s) << 2);
     s->follow_ledger = db_ledger_need(s);
     if (s->follow_storage || s->follow_layout || s->follow_ledger || db_history_index_need(s)) return 1;
-    if (!present(s->db) || s->db->internal_auth) return 0;
+    /* The kind first: a row's change looks nothing up. */
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN: case ST_DROP_INDEX:
-        return s->table_name != NULL || s->constraint_name != NULL;
+        return (s->table_name != NULL || s->constraint_name != NULL) && !s->db->internal_auth && present(s->db);
     default:
         return 0;
     }

@@ -341,12 +341,20 @@ static double rd_stamp_ms(const char *p, size_t n)
 
 /* ---- statements --------------------------------------------------------------- */
 
+/* A word at a time: statements' texts are long. */
 static unsigned long rd_hash(const char *p, size_t n)
 {
-    unsigned long h;
+    unsigned long h, w;
     size_t i;
     h = 2166136261UL;
-    for (i = 0; i < n; i++) h = (h ^ (unsigned char)p[i]) * 16777619UL;
+    for (i = 0; i + sizeof(w) <= n; i += sizeof(w)) {
+        memcpy(&w, p + i, sizeof(w));
+        h = (h ^ w) * 2654435761UL;
+        h ^= h >> 15;
+    }
+    for (; i < n; i++) h = (h ^ (unsigned char)p[i]) * 16777619UL;
+    h ^= (h >> 16) >> 16;
+    h ^= h >> 13;
     return h & 0xFFFFFFFFUL;
 }
 
@@ -715,10 +723,16 @@ static size_t rd_table_name(char *out, int db, const char *suffix)
 
 static void rd_sql(char *out, const char *pattern, int db, int kind)
 {
-    for (; *pattern; pattern++) {
-        if (*pattern == '@') out += rd_table_name(out, db, rd_suffix(kind));
-        else if (*pattern == '#') out += rd_table_name(out, db, "");
-        else *out++ = *pattern;
+    size_t n;
+    for (;;) {
+        /* The text up to the next table, copied at once. */
+        n = strcspn(pattern, "@#");
+        memcpy(out, pattern, n);
+        out += n;
+        pattern += n;
+        if (!*pattern) break;
+        out += rd_table_name(out, db, *pattern == '@' ? rd_suffix(kind) : "");
+        pattern++;
     }
     *out = '\0';
 }
@@ -1193,11 +1207,22 @@ typedef struct rd_ctx {
     size_t argc;
     const rd_arg_t *argv;
     int db;
+    int opened;                    /* The command opened the transaction it runs in. */
 } rd_ctx_t;
 
 /* A command: done (DB_OK, its reply written), or a statement's failure
  * (the reply is the caller's). */
 typedef db_status_t (*rd_fn_t)(rd_ctx_t *x);
+
+/* The command's transaction, unless one is open (EXEC's, or SQL's). */
+static db_status_t rd_begin(rd_ctx_t *x)
+{
+    db_status_t status;
+    if (x->opened || db_in_transaction(x->s->db)) return DB_OK;
+    status = rd_plain(x->s, x->c, "BEGIN");
+    if (status == DB_OK) x->opened = 1;
+    return status;
+}
 
 static const char *rd_wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
@@ -1352,6 +1377,8 @@ static db_status_t rd_set(rd_ctx_t *x)
             return DB_OK;
         }
     }
+    status = rd_begin(x);
+    if (status != DB_OK) return status;
     status = rd_lookup(x->s, x->c, x->db, &x->argv[1], &k);
     if (status != DB_OK) {
         rd_key_free(&k);
@@ -5582,6 +5609,9 @@ typedef struct rd_command {
 
 #define RF_WRITE 1
 #define RF_NOQUEUE 2               /* Runs at once inside MULTI too. */
+/* A write that is one statement when it can, which commits on its own:
+ * the command opens a transaction (rd_begin) before it writes more. */
+#define RF_SOLO 4
 
 static db_status_t rd_info(rd_ctx_t *x);
 static db_status_t rd_command_cmd(rd_ctx_t *x);
@@ -5628,7 +5658,7 @@ static const rd_command_t rd_commands[] = {
     {"rpop", rd_pop, -2, RF_WRITE}, {"rpoplpush", rd_lmove, 3, RF_WRITE}, {"rpush", rd_push, -3, RF_WRITE},
     {"rpushx", rd_push, -3, RF_WRITE}, {"sadd", rd_sadd, -3, RF_WRITE}, {"save", rd_save, 1, 0},
     {"scan", rd_scan, -2, 0}, {"scard", rd_length, 2, 0}, {"sdiff", rd_setop, -2, 0},
-    {"sdiffstore", rd_setopstore, -3, RF_WRITE}, {"select", rd_select, 2, 0}, {"set", rd_set, -3, RF_WRITE},
+    {"sdiffstore", rd_setopstore, -3, RF_WRITE}, {"select", rd_select, 2, 0}, {"set", rd_set, -3, RF_WRITE | RF_SOLO},
     {"setbit", rd_setbit, 4, RF_WRITE}, {"setex", rd_setex, 4, RF_WRITE}, {"setnx", rd_setnx, 3, RF_WRITE},
     {"setrange", rd_setrange, 4, RF_WRITE}, {"sinter", rd_setop, -2, 0}, {"sintercard", rd_sintercard, -3, 0},
     {"sinterstore", rd_setopstore, -3, RF_WRITE}, {"sismember", rd_sismember, 3, 0}, {"smembers", rd_smembers, 2, 0},
@@ -6100,10 +6130,11 @@ static db_status_t rd_run_command(server_t *s, client_t *c, const rd_command_t *
         x.argc = argc;
         x.argv = argv;
         x.db = c->redis_db;
+        x.opened = 0;
         held = c->held.used;
-        opened = (k->flags & RF_WRITE) && !db_in_transaction(s->db);
-        status = opened ? rd_plain(s, c, "BEGIN") : DB_OK;
+        status = (k->flags & RF_WRITE) && !(k->flags & RF_SOLO) ? rd_begin(&x) : DB_OK;
         if (status == DB_OK) status = k->fn(&x);
+        opened = x.opened;
         if (status == DB_OK && opened) status = rd_plain(s, c, "COMMIT");
         if (status == DB_OK) return DB_OK;
         if (status == RD_WAIT || status == RD_BLOCK) {

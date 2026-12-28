@@ -110,10 +110,9 @@ int db_owned_need(db_stmt_t *s)
 {
     if (s->db->internal_auth) return 0;
     if (names_identity(s)) return 1;
-    if (!present(s->db)) return 0;
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN:
-        return s->table_name != NULL;
+        return s->table_name != NULL && present(s->db);
     default:
         return 0;
     }

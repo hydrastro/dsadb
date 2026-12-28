@@ -380,12 +380,13 @@ db_status_t db_expression_index(db_stmt_t *s)
 
 int db_index_expression_need(db_stmt_t *s)
 {
-    if (!present(s->db) || s->db->internal_auth) return 0;
+    int named;
     switch (s->kind) {
-    case ST_DROP: case ST_RENAME_TABLE: return s->table_name != NULL;
-    case ST_DROP_INDEX: return s->constraint_name != NULL;
+    case ST_DROP: case ST_RENAME_TABLE: named = s->table_name != NULL; break;
+    case ST_DROP_INDEX: named = s->constraint_name != NULL; break;
     default: return 0;
     }
+    return named && !s->db->internal_auth && present(s->db);
 }
 
 typedef struct row_text {

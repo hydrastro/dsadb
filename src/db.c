@@ -6455,6 +6455,9 @@ static db_status_t versioning_rules(db_stmt_t *stmt, db_table_t **history)
     if ((stmt->table_name && db_history_name(stmt->table_name)) ||
         (stmt->kind == ST_RENAME_TABLE && stmt->new_name && db_history_name(stmt->new_name)))
         return db_fail(db, DB_CONSTRAINT, 0, "names ending in $history belong to the histories of system-versioned tables");
+    /* A versioned table's rows change as any table's: no rule below is a row's. */
+    if (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE)
+        return DB_OK;
     key = stmt->table_name;
     found = key ? (db_table_t **)ds_rh_map_get(&db->catalog, &key) : NULL;
     if (!found || !db_versioned(*found, NULL, NULL)) return DB_OK;

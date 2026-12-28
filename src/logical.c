@@ -1634,11 +1634,10 @@ db_status_t db_replica_identity_set(db_stmt_t *s, db_table_t *t)
 
 int db_replica_identity_need(db_stmt_t *s)
 {
-    if (s->db->internal_auth || !identity_table(s->db)) return 0;
     switch (s->kind) {
     case ST_DROP: case ST_DROP_LIST: case ST_RENAME_TABLE: case ST_DROP_INDEX: case ST_DROP_CONSTRAINT:
     case ST_DROP_COLUMN: case ST_ALTER_INDEX: case ST_ALTER_COLUMN:
-        return 1;
+        return !s->db->internal_auth && identity_table(s->db) != NULL;
     default:
         return 0;
     }
