@@ -1539,10 +1539,12 @@ characteristics `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `CONTAINS SQL`,
 `{RETURNS NULL | CALLED} ON NULL INPUT` may come in any order. Arguments
 are assigned to the parameter types as an INSERT assigns to columns
 (numbers convert and round, DATE widens to TIMESTAMP, VARCHAR limits are
-enforced), and the body's value is cast to the return type, which must be
-assignable from it. Inside the body a column of an inner query hides a
-parameter of the same name, and `name.param` names the parameter
-explicitly.
+enforced), a quoted string of no type reads as its parameter's type, as
+in PostgreSQL (`next_day('2024-01-31')` of a DATE; among overloads one
+that takes a string first), and the body's value is cast to the return
+type, which must be assignable from it. Inside the body a column of an
+inner query hides a parameter of the same name, and `name.param` names
+the parameter explicitly.
 
 The definition is stored as text, like a view, and compiled at each call
 site, so the body sees the tables, views and functions that exist when the

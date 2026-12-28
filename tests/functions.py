@@ -11,6 +11,7 @@ NULL test of the arguments. Calls appear in select lists, WHERE, GROUP BY,
 ORDER BY, correlated subqueries, nested calls and window arguments. Then
 the functions are replaced, which later statements must see, and dropped.
 Fixed cases cover scoping, typing, errors and information_schema."""
+import decimal
 import random
 import sys
 
@@ -321,7 +322,10 @@ def fixed_cases(engine, counter):
     ok("CREATE FUNCTION short(v VARCHAR(3)) RETURNS VARCHAR(5) RETURN v || v", [])
     ok("SELECT short('ab'), short(NULL)", [("abab", None)])
     error("SELECT short('abcd')", -8, "function short: VARCHAR character limit exceeded")
-    error("SELECT half('1')", -5, "function argument type")
+    # An untyped string is read as the parameter's type, as in PostgreSQL.
+    ok("SELECT half('1')", [(decimal.Decimal("0.50"),)])
+    error("SELECT half(CAST('1' AS VARCHAR(5)))", -5, "function argument type")
+    error("SELECT half('one')", -5)
     error("SELECT half(1, 2)", -4, "wrong number of function arguments")
     error("SELECT half()", -4, "wrong number of function arguments")
     ok("CREATE FUNCTION stamp(d DATE) RETURNS TIMESTAMP RETURN d", [])

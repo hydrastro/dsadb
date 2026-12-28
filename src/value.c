@@ -374,6 +374,42 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     size_t k, n;
     int anchor, type;
     db_status_t status;
+    if (ins->op == OP_CALL && ins->value.u.call) {
+        /* An SQL-invoked function's argument: an untyped string is its
+         * parameter's type, as in PostgreSQL, and a parameter there wants
+         * it; the overload is the one the typed arguments choose. */
+        const db_call_t *call;
+        db_value_t kinds[DB_MAX_COLUMNS];
+        call = ins->value.u.call;
+        if (call->first_overload && call->first_overload->overload) {
+            /* A string's overload first (PostgreSQL's preferred category
+             * for unknown), then any the strings could be read as. */
+            const db_call_t *text;
+            text = db_overload(call, &stmt->stack[first]);
+            for (k = 0; !text && k < ins->index && k < DB_MAX_COLUMNS; k++) {
+                kinds[k] = stmt->stack[first + k];
+                if ((int)kinds[k].u.basic.integer == DB_TEXT && untyped_at(program, kinds[k].u.basic.text.size))
+                    kinds[k].u.basic.integer = DB_UNKNOWN;
+            }
+            call = text ? text : db_overload(call, kinds);
+            if (!call) return DB_OK;
+        }
+        for (k = 0; k < ins->index && k < call->count; k++) {
+            size_t root;
+            int wanted;
+            wanted = (int)call->types[k].type;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            root = stmt->stack[first + k].u.basic.text.size;
+            if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, wanted);
+            else if (type == DB_TEXT && wanted != DB_TEXT && coercible(wanted) && untyped_at(program, root)) {
+                int slot;
+                status = coerce_at(stmt, program, root, wanted, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
+        return DB_OK;
+    }
     if (DB_JSONB_OP(ins->op)) {
         /* Documents and paths where JSONB's operators take them: an
          * untyped string read as one, a parameter wanting one. */
