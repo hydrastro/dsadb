@@ -871,7 +871,8 @@ static jp_node_t *parse_comparison(jp_parser_t *p)
                 syntax(p, "invalid flag in like_regex");
                 return NULL;
             }
-        if (memchr(y->flags.data, 'x', y->flags.size) && !memchr(y->flags.data, 'q', y->flags.size)) {
+        if (y->flags.size && memchr(y->flags.data, 'x', y->flags.size) &&
+            !memchr(y->flags.data, 'q', y->flags.size)) {
             refuse(p, "0A000", "XQuery \"x\" flag (expanded regular expressions) is not implemented");
             return NULL;
         }
