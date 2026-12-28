@@ -1587,10 +1587,18 @@ static void sql_statement(pl_t *pl)
                                     find_word(pl, k, semi, "update") < semi ||
                                     find_word(pl, k, semi, "delete") < semi));
     if (change) {
-        size_t returning;
+        /* RETURNING ... INTO [STRICT] targets: SQL/PSM's form, the first
+         * row or NULLs; STRICT wants one (more than one fails anyway). */
+        size_t returning, into;
         returning = find_word(pl, k, semi, "returning");
-        if (returning < semi && find_word(pl, returning, semi, "into") < semi) {
-            unsupported(pl, find_word(pl, returning, semi, "into"), "RETURNING ... INTO is not supported yet");
+        into = returning < semi ? find_word(pl, returning, semi, "into") : semi;
+        if (into < semi && is(pl, into + 1, "strict")) {
+            put_span(pl, k, into + 1);
+            put(pl, " ");
+            put_span(pl, into + 2, semi);
+            put(pl, "; GET DIAGNOSTICS \"found rows\" = ROW_COUNT; IF \"found rows\" = 0 THEN SIGNAL SQLSTATE "
+                    "'P0002' SET MESSAGE_TEXT = 'query returned no rows'; END IF;");
+            pl->at = semi + 1;
             return;
         }
     }

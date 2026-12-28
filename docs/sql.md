@@ -2939,7 +2939,9 @@ handlers (`DECLARE {CONTINUE | EXIT | UNDO} HANDLER FOR {SQLSTATE
 'xxxxx' | condition | SQLEXCEPTION | SQLWARNING | NOT FOUND}, ...
 statement`). The statements are `SET v = value` and `SET (a, b) =
 (row)`, `SELECT ... INTO v, ...`, INSERT, UPDATE, DELETE, MERGE and
-TRUNCATE, `CALL`, `IF ... THEN ... ELSEIF ... ELSE ... END IF`, both
+TRUNCATE, which as PostgreSQL's may end in `RETURNING ... INTO v, ...`
+(the first row returned, NULLs for none, P0003 for more than one),
+`CALL`, `IF ... THEN ... ELSEIF ... ELSE ... END IF`, both
 `CASE` statements (20000 when nothing matches and there is no ELSE),
 `[label:] LOOP`, `WHILE ... DO`, `REPEAT ... UNTIL`, `FOR [name AS] query
 DO ... END FOR`, `LEAVE label`, `ITERATE label`, `OPEN`, `FETCH [NEXT]

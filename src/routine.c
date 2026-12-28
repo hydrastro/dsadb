@@ -65,6 +65,7 @@ typedef struct run {
     db_result_set_t *results;      /* WITH RETURN cursors left open, newest first. */
     char keybuf[72];
     db_routine_t routine;          /* What r points to, for a cached function. */
+    size_t into_changes;           /* The rows row_into's statement changed. */
 } run_t;
 
 enum { LEAVING = 1, ITERATING, EXITING, RETURNING };
@@ -424,7 +425,8 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
                             &n->stmt);
     case PSM_SELECT_INTO:
         status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, " ", n->start2, n->end2, ""), &n->stmt);
-        if (status == DB_OK && (n->stmt->kind != ST_SELECT || db_column_count(n->stmt) != n->target_count))
+        if (status == DB_OK && ((n->stmt->kind != ST_SELECT && !n->stmt->returning) ||
+                                db_column_count(n->stmt) != n->target_count))
             status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
         return status;
@@ -543,7 +545,8 @@ static db_status_t single_value(run_t *x, db_stmt_t *s, db_value_t *out)
 }
 
 /* The query's one row into targets: none leaves them and raises no data,
- * more than one fails (14.7, 9.1). */
+ * more than one fails (14.7, 9.1). With empty_is_null none sets them to
+ * NULL; 2 is a data change's RETURNING ... INTO, as PostgreSQL's. */
 static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size_t count, int empty_is_null)
 {
     const db_batch_t *batch;
@@ -551,6 +554,7 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
     db_status_t status;
     size_t i, rows;
     status = first_row(s, &batch);
+    x->into_changes = db_changes(s);
     if (status == DB_DONE) {
         db_reset(s);
         if (!empty_is_null) {
@@ -580,7 +584,11 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
         if (next == DB_ROW) rows = 2;
         else if (next != DB_DONE) { db_reset(s); return next; }
     }
+    x->into_changes = db_changes(s);
     db_reset(s);
+    /* A change's RETURNING (empty_is_null 2): PostgreSQL's too_many_rows. */
+    if (rows > 1 && empty_is_null == 2)
+        return fail_state(x, "P0003", DB_CONSTRAINT, "query returned more than one row");
     if (rows > 1) return fail_state(x, "21000", DB_CONSTRAINT, "cardinality violation: more than one row for INTO");
     x->row_count = 1;
     return DB_OK;
@@ -893,7 +901,12 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
         }
         return row_into(x, n->stmt, n->targets, n->target_count, 1);
     case PSM_SELECT_INTO:
-        return row_into(x, n->stmt, n->targets, n->target_count, 0);
+        if (n->stmt->kind == ST_SELECT) return row_into(x, n->stmt, n->targets, n->target_count, 0);
+        /* A change's RETURNING row: NULLs for none; its rows count. */
+        status = row_into(x, n->stmt, n->targets, n->target_count, 2);
+        x->row_count = status == DB_OK ? x->into_changes : 0;
+        x->changed += x->row_count;
+        return status;
     case PSM_VARIABLE:
         db_value_clear(&value);
         if (n->stmt) status = single_value(x, n->stmt, &value);

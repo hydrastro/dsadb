@@ -24852,7 +24852,34 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         psm_select_into(m, n);
     } else if (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete") || keyword(p, "merge") ||
                keyword(p, "truncate")) {
-        n->end = scan_span(p, 0, 1);
+        /* PostgreSQL's ... RETURNING exprs INTO targets: the first row
+         * returned into the targets, NULLs for none (routine.c). */
+        parser_t look;
+        size_t parens, cases;
+        int returning;
+        look = *p;
+        parens = cases = 0;
+        returning = 0;
+        while (look.status == DB_OK && look.token != TK_END && !(look.token == TK_SEMI && !parens)) {
+            if (look.token == TK_LPAREN) parens++;
+            else if (look.token == TK_RPAREN && parens) parens--;
+            else if (keyword(&look, "case")) cases++;
+            else if (keyword(&look, "end") && cases) cases--;
+            else if (!parens && !cases && keyword(&look, "end")) break;
+            else if (!parens && !cases && keyword(&look, "returning")) returning = 1;
+            else if (!parens && !cases && returning && keyword(&look, "into")) break;
+            advance(&look);
+        }
+        if (look.status != DB_OK) db_clear_error(p->stmt->db);
+        if (look.status == DB_OK && returning && keyword(&look, "into")) {
+            n->kind = PSM_SELECT_INTO;
+            n->end = look.start;
+            *p = look;
+            advance(p);
+            if (!psm_targets(m, n)) return NULL;
+            n->start2 = p->start;
+            n->end2 = scan_span(p, 0, 1);
+        } else n->end = scan_span(p, 0, 1);
     } else if (keyword(p, "return")) {
         if (!m->r->function) { parse_fail(p, DB_SYNTAX, "RETURN ends a function; a procedure uses LEAVE"); return NULL; }
         advance(p);

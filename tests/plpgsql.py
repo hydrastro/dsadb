@@ -346,13 +346,29 @@ def main():
     run("SELECT cur()", [(16 + 20 + 30 + 0 + 7,)])
     run("CREATE FUNCTION nothing() RETURNS void AS $$ BEGIN PERFORM 1; RETURN; END $$ LANGUAGE plpgsql")
     run("SELECT nothing()", [(None,)])
+    # RETURNING ... INTO: the row a change returns, NULLs for none, one at most.
+    run("CREATE TABLE ids (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v INTEGER, s TEXT)")
+    run("CREATE PROCEDURE add_id(a int, INOUT new_id int) LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO ids (v, s) VALUES (a, 's' || a) RETURNING id INTO new_id; "
+        "IF NOT FOUND THEN RAISE EXCEPTION 'none'; END IF; END $$")
+    run("CALL add_id(5, NULL)", [(1,)])
+    run("CALL add_id(6, NULL)", [(2,)])
+    run("DO $$ DECLARE n int; w text; BEGIN UPDATE ids SET v = v * 10 WHERE id = 1 RETURNING v, s INTO n, w; "
+        "INSERT INTO ids (v, s) VALUES (n, w || '!'); END $$")
+    run("DO $$ DECLARE n int; BEGIN DELETE FROM ids WHERE id = 99 RETURNING id INTO n; "
+        "IF n IS NULL AND NOT FOUND THEN INSERT INTO ids (v, s) VALUES (0, 'none'); END IF; END $$")
+    run("SELECT * FROM ids ORDER BY id", [(1, 50, "s5"), (2, 6, "s6"), (3, 50, "s5!"), (4, 0, "none")])
+    fails("DO $$ DECLARE n int; BEGIN DELETE FROM ids WHERE id = 99 RETURNING id INTO STRICT n; END $$", "P0002")
+    fails("DO $$ DECLARE n int; BEGIN UPDATE ids SET v = v + 1 RETURNING id INTO n; END $$", "P0003")
+    run("SELECT sum(v) FROM ids", [(106,)])
+    fails("CREATE FUNCTION grab() RETURNS int AS $$ DECLARE n int; BEGIN INSERT INTO ids (v) VALUES (1) "
+          "RETURNING id INTO n; RETURN n; END $$ LANGUAGE plpgsql", "2F002")
 
     # What is refused, and syntax errors.
     fails("DO $$ BEGIN SELECT 1; END $$", "42601", "no destination")
     fails("DO $$ DECLARE r t%ROWTYPE; BEGIN NULL; END $$", "0A000", "%ROWTYPE")
     fails("DO $$ BEGIN RETURN NEXT 1; END $$", "0A000", "RETURN NEXT")
     fails("DO $$ BEGIN EXECUTE 'SELECT 1' INTO x; END $$", "0A000", "EXECUTE ... INTO")
-    fails("DO $$ DECLARE n int; BEGIN INSERT INTO t VALUES (8, 8) RETURNING id INTO n; END $$", "0A000", "RETURNING")
     fails("DO $$ BEGIN x := ; END $$", "42601", "syntax error")
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")
     fails("DO $$ BEGIN EXIT; END $$", "42601", "outside a loop")
