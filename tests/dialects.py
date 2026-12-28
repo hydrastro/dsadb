@@ -163,7 +163,9 @@ def rules():
     same(db, "SELECT addone(1)", [(101,)])
     same(db, "SELECT is_deterministic FROM information_schema.routines WHERE routine_name IN ('addtwo', 'total') "
              "ORDER BY routine_name", [("YES",), ("NO",)])
-    fails(db, "CREATE FUNCTION bad(x INTEGER) RETURNS INTEGER AS $$ BEGIN RETURN x; END $$ LANGUAGE plpgsql", "0A000")
+    db.execute("CREATE FUNCTION plus(x INTEGER) RETURNS INTEGER AS $$ BEGIN RETURN x + 5; END $$ LANGUAGE plpgsql")
+    same(db, "SELECT plus(1)", [(6,)])
+    fails(db, "CREATE FUNCTION bad(x INTEGER) RETURNS INTEGER AS $$ SELECT x $$ LANGUAGE plperl", "0A000")
     fails(db, "CREATE FUNCTION two(x INTEGER) RETURNS INTEGER AS $$ SELECT 1; SELECT 2 $$ LANGUAGE SQL", "0A000")
     fails(db, "SELECT pick(1)", "42601")
     fails(db, "CREATE FUNCTION past(x INTEGER) RETURNS INTEGER AS $$ SELECT $2 $$ LANGUAGE SQL", "42703")

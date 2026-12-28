@@ -7563,6 +7563,127 @@ int db_routine_module(const db_table_t *t, char *out)
 
 static int followed_by(const parser_t *p, enum token_kind token, const char *word);
 
+static char *span_text(parser_t *p, size_t begin, size_t end);
+
+/* A PL/pgSQL routine's parameter list, open and close its parentheses:
+ * copied into b with a name "$n" before each unnamed parameter's type,
+ * and each parameter's name, as SQL text, into names. */
+static size_t plpgsql_params(parser_t *p, size_t open, size_t close, text_buffer_t *b, char **names)
+{
+    parser_t look, next;
+    size_t n, copied, depth;
+    char name[24];
+    int unnamed;
+    n = 0;
+    copied = open;
+    look = *p;
+    look.position = open + 1;
+    advance(&look);
+    while (look.status == DB_OK && look.token != TK_END && look.start < close) {
+        if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many parameters"); return 0; }
+        next = look;
+        advance(&next);
+        if ((keyword(&look, "in") || keyword(&look, "out") || keyword(&look, "inout") || keyword(&look, "variadic")) &&
+            next.token != TK_COMMA && next.start < close) {
+            look = next;
+            advance(&next);
+        }
+        /* An entry without a name: its type alone, or a type of two words. */
+        unnamed = next.token == TK_COMMA || next.start >= close || next.token == TK_LPAREN ||
+                  next.token == TK_LBRACKET || next.token == TK_EQ || keyword(&next, "default") ||
+                  ((keyword(&look, "double") || keyword(&look, "character") || keyword(&look, "char") ||
+                    keyword(&look, "timestamp") || keyword(&look, "time") || keyword(&look, "bit") ||
+                    keyword(&look, "national") || keyword(&look, "interval")) &&
+                   (keyword(&next, "precision") || keyword(&next, "varying") || keyword(&next, "with") ||
+                    keyword(&next, "without") || keyword(&next, "character")));
+        if (unnamed) {
+            text_add(b, p->sql + copied, look.start - copied);
+            sprintf(name, "\"$%lu\" ", (unsigned long)n + 1);
+            text_put(b, name);
+            copied = look.start;
+            name[strlen(name) - 1] = '\0';
+            names[n] = db_arena_copy(p->stmt, name, strlen(name));
+        } else names[n] = span_text(p, look.start, look.end);
+        if (!names[n]) { p->status = db_alloc_error(p->stmt->db); return 0; }
+        n++;
+        for (depth = 0; look.status == DB_OK && look.token != TK_END && look.start < close; advance(&look)) {
+            if (look.token == TK_LPAREN) depth++;
+            else if (look.token == TK_RPAREN && depth) depth--;
+            else if (!depth && look.token == TK_COMMA) { advance(&look); break; }
+        }
+    }
+    text_add(b, p->sql + copied, close + 1 - copied);
+    if (look.status != DB_OK) p->status = look.status;
+    return n;
+}
+
+/* A PL/pgSQL body as SQL/PSM (plpgsql.c) onto b; an error's offset that
+ * of the body's string at at. */
+static void plpgsql_body(parser_t *p, const char *body, size_t at, char **names, size_t n, int kind,
+                         text_buffer_t *b)
+{
+    char *psm;
+    db_status_t status;
+    status = db_plpgsql_translate(p->stmt->db, body, strlen(body), (const char *const *)names, n, kind, &psm);
+    if (status != DB_OK) {
+        p->status = status;
+        p->stmt->db->error.offset += at + (p->sql[at] == '$' ? 2 : 1);
+        return;
+    }
+    text_put(b, psm);
+    db_free(p->stmt->db, psm);
+}
+
+/* PostgreSQL's CREATE PROCEDURE name (parameters) [LANGUAGE plpgsql] AS
+ * $$body$$ ...: the procedure written as SQL:2023's, its PL/pgSQL body
+ * as SQL/PSM; NULL when it is no PL/pgSQL procedure. */
+static char *postgres_procedure(parser_t *p)
+{
+    parser_t look;
+    text_buffer_t b;
+    size_t depth, open, close, at;
+    char *body, *out, *names[DB_MAX_COLUMNS];
+    int plpgsql;
+    look = *p;
+    depth = 0;
+    open = close = at = DB_NONE;
+    body = NULL;
+    plpgsql = 0;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        if (look.token == TK_LPAREN) {
+            if (!depth && open == DB_NONE) open = look.start;
+            depth++;
+        } else if (look.token == TK_RPAREN && depth) {
+            if (!--depth && close == DB_NONE) close = look.start;
+        } else if (!depth && keyword(&look, "as") && open != DB_NONE) {
+            advance(&look);
+            if (look.token != TK_STRING) return NULL;
+            at = look.start;
+            body = token_text(&look, NULL);
+            if (!body) { p->status = look.status; return NULL; }
+        } else if (!depth && keyword(&look, "language")) {
+            advance(&look);
+            if (!keyword(&look, "plpgsql")) return NULL;
+            plpgsql = 1;
+        } else if (!depth && (keyword(&look, "begin") || keyword(&look, "return"))) return NULL;
+        advance(&look);
+    }
+    if (look.status != DB_OK) { p->status = look.status; return NULL; }
+    if (!plpgsql || !body || close == DB_NONE) return NULL;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_add(&b, p->sql + p->start, open - p->start);
+    depth = plpgsql_params(p, open, close, &b, names);
+    text_put(&b, " ");
+    if (p->status == DB_OK) plpgsql_body(p, body, at, names, depth, DB_PLPGSQL_PROCEDURE, &b);
+    if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    out = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!out) p->status = db_alloc_error(p->stmt->db);
+    return out;
+}
+
 /* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
  * [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., or its characteristics
  * with a standard RETURN body: the statement written as SQL:2023's (the
@@ -7573,13 +7694,15 @@ static char *postgres_function(parser_t *p)
 {
     parser_t look;
     text_buffer_t b, traits;
-    size_t depth, head_end, body_start, body_end;
+    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at;
     char *body, *out;
-    int foreign, returns_seen, in_head;
+    int foreign, returns_seen, in_head, plpgsql;
     look = *p;
     depth = 0;
     foreign = 0;
     returns_seen = 0;
+    plpgsql = 0;
+    open = close = body_at = void_at = DB_NONE;
     in_head = 1;
     head_end = DB_NONE;
     body = NULL;
@@ -7590,14 +7713,34 @@ static char *postgres_function(parser_t *p)
     while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
         int word;
         word = !depth && look.token == TK_NAME && !look.quoted;
-        if (look.token == TK_LPAREN) { depth++; advance(&look); continue; }
-        if (look.token == TK_RPAREN) { if (depth) depth--; advance(&look); continue; }
+        if (look.token == TK_LPAREN) {
+            if (!depth && !returns_seen && open == DB_NONE) open = look.start;
+            depth++;
+            advance(&look);
+            continue;
+        }
+        if (look.token == TK_RPAREN) {
+            if (depth && !--depth && !returns_seen && close == DB_NONE) close = look.start;
+            advance(&look);
+            continue;
+        }
         if (!word) {
             advance(&look);
             continue;
         }
         if (!returns_seen) {
-            if (keyword(&look, "returns")) returns_seen = 1;
+            if (keyword(&look, "returns")) {
+                parser_t type;
+                returns_seen = 1;
+                type = look;
+                advance(&type);
+                if (keyword(&type, "void")) void_at = type.start;
+                else if (keyword(&type, "trigger")) {
+                    p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, type.start,
+                                              "PL/pgSQL trigger functions are not supported yet");
+                    goto none;
+                }
+            }
             advance(&look);
             continue;
         }
@@ -7627,6 +7770,7 @@ static char *postgres_function(parser_t *p)
         }
         if (take_keyword(&look, "as")) {
             if (look.token != TK_STRING) goto none;
+            body_at = look.start;
             body = token_text(&look, NULL);
             if (!body) { p->status = look.status; goto none; }
             foreign = 1;
@@ -7634,6 +7778,11 @@ static char *postgres_function(parser_t *p)
             continue;
         }
         if (take_keyword(&look, "language")) {
+            if (keyword(&look, "plpgsql")) {
+                plpgsql = foreign = 1;
+                advance(&look);
+                continue;
+            }
             if (!keyword(&look, "sql")) {
                 p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, look.start,
                                           "a function's language is SQL (SQL/PSM bodies run as SQL)");
@@ -7682,6 +7831,36 @@ static char *postgres_function(parser_t *p)
     }
     if (look.status != DB_OK) { p->status = look.status; goto none; }
     if (!foreign || head_end == DB_NONE) goto none;
+    if (plpgsql) {
+        /* PL/pgSQL: the parameters named, RETURNS void an INTEGER that is
+         * NULL, and the body as SQL/PSM (plpgsql.c). */
+        char *names[DB_MAX_COLUMNS];
+        size_t n;
+        if (!body || open == DB_NONE || close == DB_NONE) {
+            db_free(p->stmt->db, traits.data);
+            parse_fail(p, DB_SYNTAX, "a PL/pgSQL function needs its parameters and an AS body");
+            return NULL;
+        }
+        text_add(&b, p->sql + p->start, open - p->start);
+        n = plpgsql_params(p, open, close, &b, names);
+        if (void_at != DB_NONE) {
+            text_add(&b, p->sql + close + 1, void_at - close - 1);
+            text_put(&b, "INTEGER");
+            text_add(&b, p->sql + void_at + 4, head_end - void_at - 4);
+        } else text_add(&b, p->sql + close + 1, head_end - close - 1);
+        text_add(&b, traits.data ? traits.data : "", traits.size);
+        db_free(p->stmt->db, traits.data);
+        text_put(&b, " ");
+        if (p->status == DB_OK)
+            plpgsql_body(p, body, body_at, names, n, DB_PLPGSQL_FUNCTION | (void_at != DB_NONE ? DB_PLPGSQL_VOID : 0),
+                         &b);
+        if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
+        if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+        out = db_arena_copy(p->stmt, b.data, b.size);
+        db_free(p->stmt->db, b.data);
+        if (!out) p->status = db_alloc_error(p->stmt->db);
+        return out;
+    }
     text_add(&b, p->sql + p->start, head_end - p->start);
     text_add(&b, traits.data ? traits.data : "", traits.size);
     db_free(p->stmt->db, traits.data);
@@ -20752,6 +20931,56 @@ static void gid_literal(parser_t *p)
 /* BEGIN [NOT] ATOMIC ... END as a statement of its own: SQL/PSM's
  * compound statement, run once as a procedure without a name or
  * parameters would be (routine.c), its names resolved as the session's. */
+static void block_statement(parser_t *p);
+
+/* PostgreSQL's DO [LANGUAGE plpgsql] $$body$$ [LANGUAGE plpgsql]: the
+ * PL/pgSQL body run as the compound statement it translates to (BEGIN
+ * NOT ATOMIC ... END, plpgsql.c). */
+static void do_statement(parser_t *p)
+{
+    text_buffer_t b;
+    char *body, *text;
+    size_t at;
+    int i;
+    body = NULL;
+    at = 0;
+    advance(p);
+    for (i = 0; i < 2 && p->status == DB_OK; i++) {
+        if (i && p->token != TK_STRING && !keyword(p, "language")) break;
+        if (take_keyword(p, "language")) {
+            if (!keyword(p, "plpgsql")) {
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start, "DO runs PL/pgSQL");
+                return;
+            }
+            advance(p);
+        }
+        if (!i) {
+            if (p->token != TK_STRING || p->binary) {
+                parse_fail(p, DB_SYNTAX, "expected the DO block's body");
+                return;
+            }
+            at = p->start;
+            body = token_text(p, NULL);
+            if (!body) return;
+            advance(p);
+        }
+    }
+    if (p->status != DB_OK) return;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    plpgsql_body(p, body, at, NULL, 0, DB_PLPGSQL_DO, &b);
+    if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return; }
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return; }
+    text = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+    p->sql = text;
+    p->size = strlen(text);
+    p->position = 0;
+    advance(p);
+    block_statement(p);
+}
+
 static void block_statement(parser_t *p)
 {
     db_stmt_t *s;
@@ -24619,6 +24848,15 @@ static void create_procedure(parser_t *p)
     db_status_t status;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    text = postgres_procedure(p);
+    if (p->status != DB_OK) return;
+    if (text) {
+        /* Read on in the rewritten text. */
+        p->sql = text;
+        p->size = strlen(text);
+        p->position = 0;
+        advance(p);
+    }
     p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
     begin = p->start;
@@ -26664,6 +26902,9 @@ static void parse_statement(parser_t *pp)
     else if (!stmt->explain_only && (keyword(&p, "insert") || keyword(&p, "replace"))) insert_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
     else if (!stmt->explain_only && take_keyword(&p, "call")) call_statement(&p);
+    else if (!stmt->explain_only && keyword(&p, "do") &&
+             (followed_by(&p, TK_STRING, NULL) || followed_by(&p, TK_END, "language")))
+        do_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "merge")) merge_statement(&p);
     else if (!stmt->explain_only && take_keyword(&p, "delete")) {
         /* MySQL's modifiers; IGNORE turns errors into warnings there. */

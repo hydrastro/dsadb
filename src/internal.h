@@ -3956,6 +3956,15 @@ db_status_t db_txn_park(db_t *db, const void *owner);
 db_status_t db_txn_unpark(db_t *db, const void *owner, int recheck);
 void db_txn_committed(db_t *db);
 ds_vec_t *db_session_journal(db_session_t *s);
+/* PostgreSQL's PL/pgSQL (plpgsql.c): a function's, a procedure's or a DO
+ * block's body as SQL/PSM's BEGIN ... END, db_alloc'd into *out; params
+ * name $1, $2, ...; a failure's offset is the body's. */
+#define DB_PLPGSQL_FUNCTION 0
+#define DB_PLPGSQL_PROCEDURE 1
+#define DB_PLPGSQL_DO 2
+#define DB_PLPGSQL_VOID 4              /* A function returning void: RETURN; and its end give NULL. */
+db_status_t db_plpgsql_translate(db_t *db, const char *body, size_t size, const char *const *params, size_t count,
+                                 int kind, char **out);
 /* PostgreSQL's custom settings (session.c): a name with a dot, its value
  * text for the session, SET LOCAL's for the transaction. */
 const char *db_custom_get(db_t *db, const char *name, size_t n);

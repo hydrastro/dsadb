@@ -287,6 +287,53 @@ ACCESS METHOD set the table's [storage policy](performance.md#storage-policies);
 name AS [NOT] MATERIALIZED (...). tests/dialects.py checks them against
 Python.
 
+## PL/pgSQL
+
+```sql
+CREATE FUNCTION grade(score int) RETURNS text AS $$
+DECLARE
+  best int;
+BEGIN
+  SELECT max(points) INTO best FROM results;
+  IF NOT FOUND OR best IS NULL THEN
+    RAISE EXCEPTION 'no results yet' USING ERRCODE = 'no_data_found';
+  END IF;
+  RETURN CASE WHEN score >= best THEN 'top' ELSE 'other' END;
+EXCEPTION WHEN division_by_zero THEN
+  RETURN 'n/a: ' || SQLERRM;
+END $$ LANGUAGE plpgsql;
+
+CREATE PROCEDURE add_points(k int, n int) LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE results SET points = points + n WHERE id = k;
+  IF NOT FOUND THEN INSERT INTO results VALUES (k, n); END IF;
+END $$;
+
+DO $$ BEGIN FOR i IN 1..3 LOOP CALL add_points(i, 10); END LOOP; END $$;
+```
+
+`CREATE [OR REPLACE] FUNCTION` and `PROCEDURE ... LANGUAGE plpgsql` and
+`DO` blocks run PL/pgSQL, translated into the SQL/PSM routines run
+(`src/plpgsql.c`): variables (with defaults and `ALIAS FOR $n`), `:=`
+and `=`, `IF ... ELSIF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN [REVERSE] a
+.. b [BY s]`, `FOR r IN query` (a record, or a list of variables),
+`FOREACH x IN ARRAY a`, labels with `EXIT` and `CONTINUE [WHEN]`,
+`SELECT ... INTO [STRICT]` (the first row, NULLs for none; STRICT
+raises P0002 and P0003), `FOUND` after a query, `PERFORM`, a change of
+rows or `FETCH`, `RAISE` at its levels (only EXCEPTION does anything)
+with `%` arguments, a condition name, `SQLSTATE` or `USING MESSAGE,
+ERRCODE`, `RAISE;` again in a handler, `ASSERT`, `EXCEPTION WHEN
+condition [OR ...] THEN` handlers with `SQLERRM` and `SQLSTATE`, bound
+cursors with `OPEN`, `FETCH ... INTO` and `CLOSE`, `EXECUTE` of a
+string, `GET [STACKED] DIAGNOSTICS`, `$1` for an unnamed parameter,
+`RETURNS void` (NULL) and a procedure's `RETURN;`. A function changes
+no data, as any function here; procedures and DO blocks may. A
+handler does not undo what its block changed before the error, which
+PostgreSQL's does. Not done yet: trigger functions, `RETURN NEXT` and
+`RETURN QUERY`, record variables other than a FOR loop's, `%TYPE` and
+`%ROWTYPE`, `EXECUTE ... INTO` and `USING`, `RETURNING ... INTO`,
+cursor arguments and `OPEN ... FOR`, and parameter defaults.
+
 ## Set-returning functions in the select list
 
 ```sql
