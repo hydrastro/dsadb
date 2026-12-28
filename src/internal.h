@@ -4521,7 +4521,10 @@ typedef struct db_signature {
     size_t table_count;
     char table_names[DB_MAX_COLUMNS][64];
     db_column_t table_types[DB_MAX_COLUMNS];
+    int plpgsql;                   /* LANGUAGE PLPGSQL: written in PL/pgSQL. */
 } db_signature_t;
+/* pg_language's oid of plpgsql (pg_catalog.c). */
+#define DB_PG_PLPGSQL_OID 13583
 db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *out);
 /* Whether a view is updatable: columns or expressions of one table or
  * updatable view, with no grouping, DISTINCT or subquery. */
@@ -4691,6 +4694,8 @@ typedef struct db_psm {
     size_t number;                 /* GET DIAGNOSTICS CONDITION n. */
     struct db_psm *chain;          /* Every node of the routine, for cleanup. */
     int with_return;               /* A cursor declared WITH RETURN (T471). */
+    struct db_stmt *using;         /* EXECUTE IMMEDIATE ... USING: the values, as one row. */
+    int into_mode;                 /* EXECUTE IMMEDIATE ... INTO: row_into's empty_is_null. */
 } db_psm_t;
 
 typedef struct db_routine {
@@ -4708,6 +4713,7 @@ typedef struct db_routine {
     struct db_stmt *owner;         /* Owns the parse's names and types. */
     db_psm_t *nodes;               /* All of them, through chain. */
     int function;                  /* A function: RETURN gives its value. */
+    int plpgsql;                   /* LANGUAGE PLPGSQL: PL/pgSQL's rules where they differ (EXECUTE). */
     int changes_schema;            /* Schema statements in the body (T651): its statements compile
                                     * when they run, as the objects they name may not exist before. */
     db_column_t returns;

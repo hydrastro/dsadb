@@ -482,7 +482,7 @@ static db_status_t prepare_routine(db_t *db, trigger_run_t *r)
             db_sql_column_type(&b, &column);
             r->routine_map[n++] = (unsigned short)(side * DB_MAX_COLUMNS + i);
         }
-    db_sql_put(&b, def->before ? ") READS SQL DATA " : ") ");
+    db_sql_put(&b, def->before ? ") LANGUAGE PLPGSQL READS SQL DATA " : ") LANGUAGE PLPGSQL ");
     db_sql_put(&b, psm);
     db_free(db, psm);
     if (b.failed) {

@@ -167,6 +167,8 @@ def triggers(run, fails):
     fails("CREATE FUNCTION sqltrg() RETURNS trigger LANGUAGE sql AS $$ SELECT 1 $$", "42P13")
     fails("CREATE FUNCTION badret() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$", "0A000")
     fails("CREATE FUNCTION badsyn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.a THEN END $$", "42601")
+    run("SELECT p.proname, p.prorettype, l.lanname, pg_get_function_result(p.oid) FROM pg_proc p "
+        "JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'stamp'", [("stamp", 2279, "plpgsql", "trigger")])
 
 
 def stored(dsadb, path, holder, run):
@@ -363,12 +365,39 @@ def main():
     run("SELECT sum(v) FROM ids", [(106,)])
     fails("CREATE FUNCTION grab() RETURNS int AS $$ DECLARE n int; BEGIN INSERT INTO ids (v) VALUES (1) "
           "RETURNING id INTO n; RETURN n; END $$ LANGUAGE plpgsql", "2F002")
+    # EXECUTE ... INTO [STRICT] ... USING: $1, $2 are USING's values.
+    run("CREATE FUNCTION count_of(tab text) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN "
+        "EXECUTE 'SELECT count(*) FROM ' || quote_ident(tab) INTO n; RETURN n; END $$")
+    run("SELECT count_of('ids')", [(4,)])
+    run("CREATE FUNCTION pick(lo int, hi int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE a int; b text; BEGIN "
+        "EXECUTE 'SELECT v, s FROM ids WHERE id BETWEEN $1 AND $2 OR id = $1 ORDER BY id DESC' INTO a, b "
+        "USING lo, hi; RETURN a || b; END $$")
+    run("SELECT pick(1, 2), pick(8, 9)", [("6s6", None)])
+    run("CREATE FUNCTION exactly(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN "
+        "EXECUTE 'SELECT v FROM ids WHERE id >= $1' INTO STRICT r USING k; RETURN r; END $$")
+    run("SELECT exactly(4)", [(0,)])
+    fails("SELECT exactly(1)", "P0003")
+    fails("SELECT exactly(9)", "P0002")
+    run("DO $$ DECLARE n int; BEGIN EXECUTE 'UPDATE ids SET v = v + $1 WHERE id = $2' USING 1, 4; "
+        "EXECUTE 'INSERT INTO ids (v, s) VALUES ($1, $2) RETURNING id' INTO n USING 7, 'dyn'; "
+        "EXECUTE format('UPDATE ids SET s = s || %L WHERE id = $1', '+') USING n; "
+        "EXECUTE 'SELECT * FROM ids WHERE id > $1' USING 100; IF FOUND THEN RAISE EXCEPTION 'found?'; END IF; "
+        "END $$")
+    run("SELECT id, v, s FROM ids WHERE id >= 4 ORDER BY id", [(4, 1, "none"), (5, 7, "dyn+")])
+    fails("DO $$ DECLARE n int; BEGIN EXECUTE 'DELETE FROM ids WHERE id = 99' INTO n; END $$", "42601")
+    fails("DO $$ BEGIN EXECUTE 'SELECT $2' USING 1; END $$", "42P02")
+    # PL/pgSQL's EXECUTE drops a query's rows; SQL/PSM's dynamic statement is none.
+    run("DO $$ BEGIN EXECUTE 'SELECT 1'; IF NOT FOUND THEN RAISE EXCEPTION 'no row?'; END IF; END $$")
+    fails("BEGIN NOT ATOMIC EXECUTE IMMEDIATE 'SELECT 1'; END", "42601")
+    # pg_proc names the language.
+    run("CREATE FUNCTION plain_sql() RETURNS int LANGUAGE sql RETURN 1")
+    run("SELECT p.proname, l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang "
+        "WHERE p.proname IN ('count_of', 'plain_sql') ORDER BY 1", [("count_of", "plpgsql"), ("plain_sql", "sql")])
 
     # What is refused, and syntax errors.
     fails("DO $$ BEGIN SELECT 1; END $$", "42601", "no destination")
     fails("DO $$ DECLARE r t%ROWTYPE; BEGIN NULL; END $$", "0A000", "%ROWTYPE")
     fails("DO $$ BEGIN RETURN NEXT 1; END $$", "0A000", "RETURN NEXT")
-    fails("DO $$ BEGIN EXECUTE 'SELECT 1' INTO x; END $$", "0A000", "EXECUTE ... INTO")
     fails("DO $$ BEGIN x := ; END $$", "42601", "syntax error")
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")
     fails("DO $$ BEGIN EXIT; END $$", "42601", "outside a loop")

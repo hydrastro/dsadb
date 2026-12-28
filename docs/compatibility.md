@@ -324,16 +324,16 @@ rows or `FETCH`, `RAISE` at its levels (only EXCEPTION does anything)
 with `%` arguments, a condition name, `SQLSTATE` or `USING MESSAGE,
 ERRCODE`, `RAISE;` again in a handler, `ASSERT`, `EXCEPTION WHEN
 condition [OR ...] THEN` handlers with `SQLERRM` and `SQLSTATE`, bound
-cursors with `OPEN`, `FETCH ... INTO` and `CLOSE`, `EXECUTE` of a
-string, `RETURNING ... INTO [STRICT]` after a change, `GET [STACKED]
-DIAGNOSTICS`, `$1` for an unnamed parameter, `RETURNS void` (NULL) and
-a procedure's `RETURN;`. A function changes
+cursors with `OPEN`, `FETCH ... INTO` and `CLOSE`, `EXECUTE string
+[INTO [STRICT] targets] [USING values]` (USING's values are the
+string's `$1`, `$2` ...), `RETURNING ... INTO [STRICT]` after a change,
+`GET [STACKED] DIAGNOSTICS`, `$1` for an unnamed parameter, `RETURNS
+void` (NULL) and a procedure's `RETURN;`. A function changes
 no data, as any function here; procedures and DO blocks may. A
 handler does not undo what its block changed before the error, which
 PostgreSQL's does. Not done yet: `RETURN NEXT` and `RETURN QUERY`,
 record variables other than a FOR loop's, `%TYPE` and `%ROWTYPE`,
-`EXECUTE ... INTO` and `USING`, cursor arguments and `OPEN ... FOR`,
-and parameter defaults.
+cursor arguments and `OPEN ... FOR`, and parameter defaults.
 
 ### Trigger functions
 

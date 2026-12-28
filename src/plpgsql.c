@@ -1392,21 +1392,41 @@ static void perform_statement(pl_t *pl)
     pl->at = semi + 1;
 }
 
+/* EXECUTE string [INTO [STRICT] targets] [USING values]; as SQL/PSM's
+ * EXECUTE IMMEDIATE with dsadb's INTO and USING: STRICT wants one row. */
 static void execute_statement(pl_t *pl)
 {
-    size_t k, end;
+    size_t k, end, into, using, semi;
+    int strict;
     k = ++pl->at;
     end = scan_to(pl, k, "into", "using");
-    if (is(pl, end, "into") || is(pl, end, "using")) {
-        unsupported(pl, end, "EXECUTE ... INTO and USING are not supported yet");
-        return;
+    if (end == k) { syntax(pl, end); return; }
+    into = using = semi = end;
+    strict = 0;
+    if (is(pl, end, "into")) {
+        strict = is(pl, end + 1, "strict");
+        using = scan_to(pl, end + 1, "using", NULL);
+        semi = using;
     }
-    if (!punct(pl, end, ';') || end == k) { syntax(pl, end); return; }
+    if (is(pl, using, "using")) semi = scan_to(pl, using + 1, NULL, NULL);
+    if (!punct(pl, semi, ';')) { syntax(pl, semi); return; }
     put(pl, "EXECUTE IMMEDIATE ");
     put_span(pl, k, end);
+    if (is(pl, into, "into")) {
+        put(pl, " INTO ");
+        put_span(pl, into + 1 + strict, using);
+    }
+    if (is(pl, using, "using")) {
+        put(pl, " USING ");
+        put_span(pl, using + 1, semi);
+    }
     put(pl, ";");
-    if (pl->found) put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT;");
-    pl->at = end + 1;
+    if (strict)
+        put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT; IF \"found rows\" = 0 THEN SIGNAL SQLSTATE 'P0002' "
+                "SET MESSAGE_TEXT = 'query returned no rows'; ELSEIF \"found rows\" > 1 THEN SIGNAL SQLSTATE 'P0003' "
+                "SET MESSAGE_TEXT = 'query returned more than one row'; END IF;");
+    else if (pl->found) put(pl, " GET DIAGNOSTICS \"found rows\" = ROW_COUNT;");
+    pl->at = semi + 1;
 }
 
 /* GET [CURRENT | STACKED] DIAGNOSTICS v = item, ...; */

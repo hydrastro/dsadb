@@ -3101,11 +3101,16 @@ CALL build(n => 4);
 CALL takes named arguments (`name => value`, T521) after any positional
 ones. A procedure's body may contain SQL-schema statements (T651); its
 statements then compile when they run, since what they name may not
-exist before. `EXECUTE IMMEDIATE value` (T652) runs a statement built at
-run time in the routine's scope: not a query (42601), not transaction
-control (2D000), not NULL (22004), and within the routine's data access
-indication (schema statements need MODIFIES SQL DATA; functions contain
-none). Routines with compound bodies may call each other in cycles
+exist before. `EXECUTE IMMEDIATE value [INTO targets] [USING values]`
+(T652, with PostgreSQL's INTO and USING) runs a statement built at run
+time in the routine's scope: INTO takes the first row a query or a
+RETURNING gives (NULLs for none; 42601 for a statement that returns
+none), a query without INTO runs with its rows dropped, USING's values
+are its parameters `$1`, `$2` ... (or its `?` in order), and it is not
+transaction control (2D000), not NULL (22004), and within the routine's
+data access indication (schema statements need MODIFIES SQL DATA;
+functions contain none). ROW_COUNT counts the rows a change made or a
+query returned. Routines with compound bodies may call each other in cycles
 (T655): a call of a routine not created yet resolves when it runs.
 
 ## Result sets from procedures

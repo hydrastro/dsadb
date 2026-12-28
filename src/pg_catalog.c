@@ -1867,6 +1867,7 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         db_table_t *f;
         db_scope_t scope;
         long typmod;
+        int trigger_function;
         f = *(db_table_t **)entry;
         if (!db_is_function(f) || !db_auth_visible(db, f)) continue;
         db_scope_enter(db, &scope, f->name);
@@ -1883,7 +1884,9 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[1].u.basic.text.size = db_routine_name_length(db_bare_name(f->name));
         v[2] = integer(namespace_oid(f->name));
         v[3] = integer(db_pg_role_oid(db_schema_owner(db, f->name)));
-        v[4] = integer(14);
+        /* A trigger function's own text is in a comment (plpgsql.c). */
+        trigger_function = strstr(f->view_text, DB_PLPGSQL_MARK) != NULL;
+        v[4] = integer(sig->plpgsql || trigger_function ? DB_PG_PLPGSQL_OID : 14);
         v[5] = real(100.0);
         v[6] = real(sig->table ? 1000.0 : 0.0);
         v[7] = integer(0);
@@ -1896,7 +1899,8 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[15] = text("u");
         v[16] = integer((long)sig->count);
         v[17] = integer(0);
-        v[18] = integer(sig->procedure ? 2278 : sig->table ? 2249 : db_pg_type_oid(&sig->returns, &typmod));
+        v[18] = integer(sig->procedure ? 2278 : sig->table ? 2249 : trigger_function ? 2279 :
+                        db_pg_type_oid(&sig->returns, &typmod));
         args[0] = '\0';
         for (i = 0; i < sig->count; i++)
             sprintf(args + strlen(args), i ? " %ld" : "%ld", db_pg_type_oid(&sig->types[i], &typmod));
@@ -1985,6 +1989,10 @@ static db_status_t function_text(db_t *db, long oid, int result, char *out, size
         out[0] = '\0';
         if (result) {
             if (sig->procedure) break;
+            if (strstr(f->view_text, DB_PLPGSQL_MARK)) {
+                strcpy(out, "trigger");
+                break;
+            }
             if (sig->table) {
                 strcpy(out, "TABLE(");
                 for (i = 0; i < sig->table_count && strlen(out) + 200 < capacity; i++) {
@@ -2948,9 +2956,9 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
         return status;
     case INFO_PG_LANGUAGE: {
         static const struct { long oid; const char *name; int pl; } languages[] = {
-            {12, "internal", 0}, {13, "c", 0}, {14, "sql", 1}
+            {12, "internal", 0}, {13, "c", 0}, {14, "sql", 1}, {DB_PG_PLPGSQL_OID, "plpgsql", 1}
         };
-        for (i = 0; status == DB_OK && i < 3; i++) {
+        for (i = 0; status == DB_OK && i < 4; i++) {
             nulls(v, 9);
             v[0] = integer(languages[i].oid);
             v[1] = text(languages[i].name);

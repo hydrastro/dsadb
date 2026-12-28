@@ -407,8 +407,12 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         if (n->start == n->end) return DB_OK;
         return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
     case PSM_EXECUTE:
-        /* The statement's text: run per execution by run_dynamic. */
-        return prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+        /* The statement's text: run per execution by run_dynamic; USING's
+         * values as one row. */
+        status = prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
+        if (status == DB_OK && n->end2 > n->start2)
+            status = prepare_text(x, n->scope, text_of(x, "SELECT ", n->start2, n->end2, "", 0, 0, ""), &n->using);
+        return status;
     case PSM_RETURN:
         status = prepare_text(x, n->scope, text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, ""), &n->stmt);
         if (status == DB_OK) {
@@ -546,7 +550,8 @@ static db_status_t single_value(run_t *x, db_stmt_t *s, db_value_t *out)
 
 /* The query's one row into targets: none leaves them and raises no data,
  * more than one fails (14.7, 9.1). With empty_is_null none sets them to
- * NULL; 2 is a data change's RETURNING ... INTO, as PostgreSQL's. */
+ * NULL; 2 is a data change's RETURNING ... INTO, as PostgreSQL's; 3 is
+ * EXECUTE ... INTO, the first of any rows, ROW_COUNT 2 for more. */
 static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size_t count, int empty_is_null)
 {
     const db_batch_t *batch;
@@ -557,6 +562,7 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
     x->into_changes = db_changes(s);
     if (status == DB_DONE) {
         db_reset(s);
+        if (empty_is_null == 3) x->row_count = 0;
         if (!empty_is_null) {
             x->row_count = 0;
             return fail_state(x, "02000", DB_NOT_FOUND, "no data");
@@ -583,9 +589,19 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
         while (next == DB_ROW && !more->row_count);
         if (next == DB_ROW) rows = 2;
         else if (next != DB_DONE) { db_reset(s); return next; }
+    } else if (empty_is_null == 3) {
+        for (i = 0; i < count; i++) {
+            status = db_vector_cell(x->db, &batch->columns[i], 0, &value);
+            if (status == DB_OK) status = assign(x, targets[i], &value);
+            if (status != DB_OK) { db_reset(s); return status; }
+        }
     }
     x->into_changes = db_changes(s);
     db_reset(s);
+    if (empty_is_null == 3) {
+        x->row_count = rows > 1 ? 2 : 1;
+        return DB_OK;
+    }
     /* A change's RETURNING (empty_is_null 2): PostgreSQL's too_many_rows. */
     if (rows > 1 && empty_is_null == 2)
         return fail_state(x, "P0003", DB_CONSTRAINT, "query returned more than one row");
@@ -814,11 +830,93 @@ static db_status_t run_for(run_t *x, db_psm_t *n)
 /* EXECUTE IMMEDIATE (T652): the value's text, prepared in the routine's
  * scope and run once. A query, or a statement that ends or starts a
  * transaction, is refused as the static forms are. */
+static int name_char(char c);
+
+/* A dynamic statement's PostgreSQL parameters $1, $2 ... (USING's
+ * values) as ? markers; which value each marker takes, from 0, in
+ * order[]. Strings, quoted names and comments stay as they are. */
+static char *dollar_markers(db_t *db, const char *sql, size_t **order, size_t *count)
+{
+    size_t i, j, k, n, room;
+    char *out;
+    n = strlen(sql);
+    *order = NULL;
+    *count = room = 0;
+    out = (char *)db_alloc(db, n + 1);
+    if (!out) return NULL;
+    for (i = j = 0; i < n;) {
+        char c;
+        c = sql[i];
+        if (c == '\'' || c == '"') {
+            int escapes;
+            escapes = c == '\'' && i && (sql[i - 1] == 'e' || sql[i - 1] == 'E') && (i < 2 || !name_char(sql[i - 2]));
+            out[j++] = sql[i++];
+            while (i < n) {
+                if (escapes && sql[i] == '\\' && i + 1 < n) { out[j++] = sql[i++]; out[j++] = sql[i++]; continue; }
+                if (sql[i] == c) {
+                    out[j++] = sql[i++];
+                    if (i < n && sql[i] == c) { out[j++] = sql[i++]; continue; }
+                    break;
+                }
+                out[j++] = sql[i++];
+            }
+            continue;
+        }
+        if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+            while (i < n && sql[i] != '\n') out[j++] = sql[i++];
+            continue;
+        }
+        if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+            out[j++] = sql[i++];
+            out[j++] = sql[i++];
+            while (i < n && !(sql[i] == '*' && i + 1 < n && sql[i + 1] == '/')) out[j++] = sql[i++];
+            if (i < n) { out[j++] = sql[i++]; out[j++] = sql[i++]; }
+            continue;
+        }
+        if (c == '$' && (!i || !name_char(sql[i - 1]))) {
+            for (k = i + 1; k < n && name_char(sql[k]) && !(sql[k] >= '0' && sql[k] <= '9'); k++) {}
+            if (k < n && sql[k] == '$') {
+                /* $tag$ ... $tag$ */
+                size_t length, at;
+                length = k + 1 - i;
+                for (at = k + 1; at + length <= n && memcmp(sql + at, sql + i, length); at++) {}
+                if (at + length > n) at = n - length;
+                memcpy(out + j, sql + i, at + length - i);
+                j += at + length - i;
+                i = at + length;
+                continue;
+            }
+            if (k == i + 1 && k < n && sql[k] >= '0' && sql[k] <= '9') {
+                size_t number;
+                for (number = 0; k < n && sql[k] >= '0' && sql[k] <= '9'; k++)
+                    if (number < 100000) number = number * 10 + (size_t)(sql[k] - '0');
+                if (*count == room) {
+                    size_t *grown;
+                    room = room ? room * 2 : 8;
+                    grown = (size_t *)db_alloc(db, room * sizeof(*grown));
+                    if (!grown) { db_free(db, out); db_free(db, *order); *order = NULL; return NULL; }
+                    if (*count) memcpy(grown, *order, *count * sizeof(*grown));
+                    db_free(db, *order);
+                    *order = grown;
+                }
+                (*order)[(*count)++] = number ? number - 1 : (size_t)-1;
+                out[j++] = '?';
+                i = k;
+                continue;
+            }
+        }
+        out[j++] = sql[i++];
+    }
+    out[j] = '\0';
+    return out;
+}
+
 static db_status_t run_dynamic(run_t *x, db_psm_t *n)
 {
     db_value_t value;
     db_stmt_t *s;
     db_status_t status;
+    size_t *order, markers;
     char *sql;
     status = single_value(x, n->stmt, &value);
     if (status != DB_OK) return status;
@@ -835,15 +933,69 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
     memcpy(sql, value.u.basic.text.data, value.u.basic.text.size);
     sql[value.u.basic.text.size] = '\0';
     db_value_release(x->db, &value);
+    order = NULL;
+    markers = 0;
+    if (n->using) {
+        /* USING's values are $1, $2 ... as PostgreSQL numbers them. */
+        char *marked;
+        marked = dollar_markers(x->db, sql, &order, &markers);
+        db_free(x->db, sql);
+        if (!marked) return db_alloc_error(x->db);
+        sql = marked;
+    }
     status = prepare_text(x, n->scope, sql, &s);
-    if (status != DB_OK) return status;
-    if (db_column_count(s)) status = db_fail(x->db, DB_SYNTAX, 0, "a query in a routine needs INTO or a cursor");
-    else if (s->kind == ST_BEGIN || s->kind == ST_COMMIT || s->kind == ST_ROLLBACK || s->kind == ST_SAVEPOINT ||
-             s->kind == ST_ROLLBACK_TO || s->kind == ST_RELEASE || s->kind == ST_SET_TRANSACTION ||
-             s->kind == ST_CHECKPOINT || s->kind == ST_VACUUM)
+    if (status != DB_OK) { db_free(x->db, order); return status; }
+    if (s->kind == ST_BEGIN || s->kind == ST_COMMIT || s->kind == ST_ROLLBACK || s->kind == ST_SAVEPOINT ||
+        s->kind == ST_ROLLBACK_TO || s->kind == ST_RELEASE || s->kind == ST_SET_TRANSACTION ||
+        s->kind == ST_CHECKPOINT || s->kind == ST_VACUUM)
         status = db_fail(x->db, DB_STATE, 0, "a routine cannot end or start transactions");
+    else if (n->target_count && !db_column_count(s))
+        status = db_fail_state(x->db, "42601", DB_SYNTAX, 0, "INTO used with a command that cannot return data");
+    else if (n->target_count && db_column_count(s) != n->target_count)
+        status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
+    /* PL/pgSQL drops a query's rows; SQL/PSM's dynamic statement is none. */
+    else if (!n->target_count && db_column_count(s) && !x->r->plpgsql)
+        status = db_fail(x->db, DB_SYNTAX, 0, "a query in a routine needs INTO or a cursor");
     if (status == DB_OK) status = access_check(x, s, 1);
-    if (status == DB_OK) {
+    if (status == DB_OK && n->using) {
+        /* Each marker takes its USING value; ? markers theirs in order. */
+        const db_batch_t *batch;
+        size_t i, k, width;
+        width = db_column_count(n->using);
+        status = first_row(n->using, &batch);
+        for (i = 0; status == DB_ROW && i < db_parameter_count(s); i++) {
+            k = i < markers ? order[i] : i;
+            if (k >= width) {
+                char why[80];
+                sprintf(why, "there is no parameter $%lu", (unsigned long)k + 1);
+                status = db_fail_state(x->db, "42P02", DB_NOT_FOUND, 0, why);
+                break;
+            }
+            status = db_vector_cell(x->db, &batch->columns[k], 0, &value);
+            if (status == DB_OK) status = db_bind_cell(s, i + 1, &value);
+            if (status == DB_OK) status = DB_ROW;
+        }
+        if (status == DB_ROW || status == DB_DONE) status = DB_OK;
+        db_reset(n->using);
+    }
+    db_free(x->db, order);
+    if (status == DB_OK && n->target_count) {
+        status = row_into(x, s, n->targets, n->target_count, n->into_mode);
+        if (status == DB_OK && s->kind != ST_SELECT) x->row_count = x->into_changes;
+        x->changed += s->kind != ST_SELECT && status == DB_OK ? x->into_changes : 0;
+    } else if (status == DB_OK && db_column_count(s)) {
+        /* PostgreSQL's EXECUTE of a query without INTO: its rows go. */
+        const db_batch_t *batch;
+        size_t rows;
+        status = db_execute(s);
+        rows = 0;
+        if (status == DB_OK) {
+            while ((status = db_next(s, &batch)) == DB_ROW) rows += batch->row_count;
+            if (status == DB_DONE) status = DB_OK;
+        }
+        x->row_count = status != DB_OK ? 0 : s->kind == ST_SELECT ? rows : db_changes(s);
+        if (s->kind != ST_SELECT) x->changed += x->row_count;
+    } else if (status == DB_OK) {
         status = db_execute(s);
         x->row_count = status == DB_OK ? db_changes(s) : 0;
         x->changed += x->row_count;
@@ -1087,6 +1239,8 @@ static void run_free(run_t *x)
     for (n = x->r->nodes; n; n = n->chain) {
         db_finalize(n->stmt);
         n->stmt = NULL;
+        db_finalize(n->using);
+        n->using = NULL;
     }
     for (i = 0; x->cursors && i < x->r->cursors; i++) rows_clear(x->db, &x->cursors[i]);
     db_free(x->db, x->cursors);
@@ -1600,11 +1754,13 @@ void db_trigger_routine_reset(db_t *db, db_trigger_routine_t *t)
 {
     db_psm_t *n;
     if (!t || !t->x.r) return;
-    for (n = t->x.r->nodes; n; n = n->chain)
+    for (n = t->x.r->nodes; n; n = n->chain) {
         if (n->stmt) {
             db_reset(n->stmt);
             db_clear_bindings(n->stmt);
         }
+        if (n->using) db_reset(n->using);
+    }
     run_reset(&t->x);
     db_result_sets_free(db, t->x.results);
     t->x.results = NULL;

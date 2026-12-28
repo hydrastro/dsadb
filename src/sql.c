@@ -141,6 +141,7 @@ typedef struct parser {
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
     const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
     size_t graph_scan_count;
+    int plpgsql_block;             /* DO's body: the block runs by PL/pgSQL's rules. */
 } parser_t;
 
 /* SELECT DISTINCT ON (expressions): the query's statement and the
@@ -207,6 +208,7 @@ typedef struct function_def {
     size_t returns_start, returns_end, body_start;
     int null_input, deterministic;
     const char *access;
+    int plpgsql;                   /* LANGUAGE PLPGSQL: translated from PL/pgSQL (plpgsql.c). */
     int procedure;                 /* CREATE PROCEDURE: modes, no RETURNS. */
     int compound;                  /* A function whose body is SQL/PSM, not RETURN value. */
     int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
@@ -6545,7 +6547,10 @@ static void function_signature(parser_t *p, function_def_t *def)
     else column_type(p, &def->returns);
     def->returns_end = p->start;
     while (p->status == DB_OK) {
-        if (take_keyword(p, "language")) expect_keyword(p, "sql");
+        if (take_keyword(p, "language")) {
+            if (take_keyword(p, "plpgsql")) def->plpgsql = 1;
+            else expect_keyword(p, "sql");
+        }
         else if (take_keyword(p, "deterministic")) def->deterministic = 1;
         else if (take_keyword(p, "not")) { expect_keyword(p, "deterministic"); def->deterministic = 0; }
         else if (take_keyword(p, "contains")) { expect_keyword(p, "sql"); def->access = "CONTAINS SQL"; }
@@ -6804,6 +6809,7 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         out->body = q.sql + def->body_start;
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
+        out->plpgsql = def->plpgsql;
         /* A procedure that states none may do anything. */
         out->access = def->access ? def->access : def->procedure ? "MODIFIES SQL DATA" : "CONTAINS SQL";
     }
@@ -7748,7 +7754,7 @@ static char *postgres_procedure(parser_t *p)
     b.db = p->stmt->db;
     text_add(&b, p->sql + p->start, open - p->start);
     depth = plpgsql_params(p, open, close, &b, names);
-    text_put(&b, " ");
+    text_put(&b, " LANGUAGE PLPGSQL ");
     if (p->status == DB_OK) plpgsql_body(p, body, at, names, depth, DB_PLPGSQL_PROCEDURE, &b);
     if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
@@ -7980,7 +7986,7 @@ static char *postgres_function(parser_t *p)
         } else text_add(&b, p->sql + close + 1, head_end - close - 1);
         text_add(&b, traits.data ? traits.data : "", traits.size);
         db_free(p->stmt->db, traits.data);
-        text_put(&b, " ");
+        text_put(&b, " LANGUAGE PLPGSQL ");
         if (p->status == DB_OK)
             plpgsql_body(p, body, body_at, names, n, DB_PLPGSQL_FUNCTION | (void_at != DB_NONE ? DB_PLPGSQL_VOID : 0),
                          &b);
@@ -21108,6 +21114,7 @@ static void do_statement(parser_t *p)
     p->size = strlen(text);
     p->position = 0;
     advance(p);
+    p->plpgsql_block = 1;
     block_statement(p);
 }
 
@@ -21122,8 +21129,9 @@ static void block_statement(parser_t *p)
     begin = p->start;
     end = p->size;
     while (end > begin && (space((unsigned char)p->sql[end - 1]) || p->sql[end - 1] == ';')) end--;
-    text = routine_text(p, "PROCEDURE () ", begin, end, &mark);
+    text = routine_text(p, p->plpgsql_block ? "PROCEDURE () LANGUAGE PLPGSQL " : "PROCEDURE () ", begin, end, &mark);
     if (!text) return;
+    if (p->plpgsql_block) mark += 17;
     r = (db_routine_t *)db_alloc(s->db, sizeof(*r));
     if (!r) { p->status = db_alloc_error(s->db); return; }
     status = db_routine_parse(s->db, text, 1, r);
@@ -24028,7 +24036,10 @@ static void procedure_signature(parser_t *p, function_def_t *def)
     }
     expect(p, TK_RPAREN);
     while (p->status == DB_OK) {
-        if (take_keyword(p, "language")) expect_keyword(p, "sql");
+        if (take_keyword(p, "language")) {
+            if (take_keyword(p, "plpgsql")) def->plpgsql = 1;
+            else expect_keyword(p, "sql");
+        }
         else if (take_keyword(p, "deterministic")) def->deterministic = 1;
         else if (take_keyword(p, "not")) { expect_keyword(p, "deterministic"); def->deterministic = 0; }
         else if (take_keyword(p, "contains")) { expect_keyword(p, "sql"); def->access = "CONTAINS SQL"; }
@@ -24905,8 +24916,35 @@ static db_psm_t *psm_statement(psm_parse_t *m)
         }
         n->kind = PSM_EXECUTE;
         n->start = p->start;
-        n->end = scan_span(p, 0, 1);
+        {
+            /* PostgreSQL's INTO targets and USING values may follow. */
+            size_t parens, cases;
+            parens = cases = 0;
+            while (p->status == DB_OK && p->token != TK_END && !(p->token == TK_SEMI && !parens)) {
+                if (p->token == TK_LPAREN) parens++;
+                else if (p->token == TK_RPAREN && parens) parens--;
+                else if (keyword(p, "case")) cases++;
+                else if (keyword(p, "end") && cases) cases--;
+                else if (!parens && !cases && (keyword(p, "into") || keyword(p, "using") || keyword(p, "end"))) break;
+                advance(p);
+            }
+            n->end = p->start;
+            while (n->end > n->start && space((unsigned char)p->sql[n->end - 1])) n->end--;
+        }
         if (p->status == DB_OK && n->end == n->start) { parse_fail(p, DB_SYNTAX, "expected a statement"); return NULL; }
+        if (p->status == DB_OK && take_keyword(p, "into")) {
+            /* The first row; NULLs for none (row_into's 3). */
+            n->into_mode = 3;
+            if (!psm_targets(m, n)) return NULL;
+        }
+        if (p->status == DB_OK && take_keyword(p, "using")) {
+            n->start2 = p->start;
+            n->end2 = scan_span(p, 0, 1);
+            if (p->status == DB_OK && n->end2 == n->start2) {
+                parse_fail(p, DB_SYNTAX, "expected a value");
+                return NULL;
+            }
+        }
     } else if (keyword(p, "commit") || keyword(p, "rollback") || keyword(p, "start") || keyword(p, "savepoint") ||
                keyword(p, "release")) {
         parse_fail(p, DB_SYNTAX, "a routine cannot end or start transactions"); return NULL;
@@ -24951,6 +24989,7 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
     out->result_sets = def->result_sets;
     out->access = def->access;
     out->deterministic = def->deterministic;
+    out->plpgsql = def->plpgsql;
     for (i = 0; i < def->count; i++) {
         out->names[i] = def->names[i];
         out->types[i] = def->types[i];
