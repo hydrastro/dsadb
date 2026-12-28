@@ -13,7 +13,7 @@ kept across a restart. With redis-server installed, random commands run
 against it and against dsadb and their replies are compared. With
 redis-py and redis-cli installed, they run the commands they document.
 
-Usage: redis.py DSADB_CLI [SEED] [STEPS]
+Usage: rediswire.py DSADB_CLI [SEED] [STEPS]
 """
 import os
 import random
