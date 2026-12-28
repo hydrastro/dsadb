@@ -584,6 +584,14 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
             return db_fail(s->db, DB_TYPE, ins->offset, "assigned element has the wrong type");
         *out = known(a) ? a : DB_UNKNOWN;
         return DB_OK;
+    case OP_ARRAY_CONTAINS: case OP_ARRAY_CONTAINED: case OP_ARRAY_OVERLAP:
+        if ((known(a) && !db_is_array(a)) || (known(b) && !db_is_array(b)))
+            return db_fail(s->db, DB_TYPE, ins->offset, op == OP_ARRAY_OVERLAP ? "&& needs arrays" :
+                           "@> and <@ need arrays or documents");
+        if (!unify_collections(a, b, &type))
+            return db_fail(s->db, DB_TYPE, ins->offset, "arrays have different element types");
+        *out = DB_BOOLEAN;
+        return DB_OK;
     case OP_MULTISET_UNION: case OP_MULTISET_INTERSECT: case OP_MULTISET_EXCEPT: case OP_SUBMULTISET:
         if ((known(a) && !db_is_multiset(a)) || (known(b) && !db_is_multiset(b)))
             return db_fail(s->db, DB_TYPE, ins->offset, "multiset operations need multisets");
@@ -1062,6 +1070,54 @@ static db_status_t array_position(db_stmt_t *s, const db_instruction_t *ins, con
     return DB_OK;
 }
 
+/* a @> b: every element of b equals one of a (a NULL one equals none, an
+ * empty b is in any a); a <@ b, the other way; a && b: some non-NULL
+ * element in both. PostgreSQL's, the arrays as sets of their elements. */
+static db_status_t array_sets(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *a, *b, *x, *y;
+    size_t na, nb, nx, ny, i, j;
+    db_status_t status;
+    status = db_collection_unpack(s->db, &args[0], &a, &na);
+    if (status != DB_OK) return status;
+    status = db_collection_unpack(s->db, &args[1], &b, &nb);
+    if (status != DB_OK) {
+        db_free(s->db, a);
+        return status;
+    }
+    out->type = DB_BOOLEAN;
+    if (ins->op == OP_ARRAY_OVERLAP) {
+        out->u.basic.integer = 0;
+        for (i = 0; i < na && !out->u.basic.integer; i++) {
+            if (a[i].type == DB_NULL) continue;
+            for (j = 0; j < nb; j++)
+                if (b[j].type != DB_NULL && !db_compare_values(&a[i], &b[j])) {
+                    out->u.basic.integer = 1;
+                    break;
+                }
+        }
+    } else {
+        /* x holds y: each of y in x. */
+        x = ins->op == OP_ARRAY_CONTAINS ? a : b;
+        nx = ins->op == OP_ARRAY_CONTAINS ? na : nb;
+        y = ins->op == OP_ARRAY_CONTAINS ? b : a;
+        ny = ins->op == OP_ARRAY_CONTAINS ? nb : na;
+        out->u.basic.integer = 1;
+        for (j = 0; j < ny && out->u.basic.integer; j++) {
+            out->u.basic.integer = 0;
+            if (y[j].type == DB_NULL) break;
+            for (i = 0; i < nx; i++)
+                if (x[i].type != DB_NULL && !db_compare_values(&x[i], &y[j])) {
+                    out->u.basic.integer = 1;
+                    break;
+                }
+        }
+    }
+    db_free(s->db, a);
+    db_free(s->db, b);
+    return DB_OK;
+}
+
 db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
                                    db_value_t *out)
 {
@@ -1103,6 +1159,10 @@ db_status_t db_collection_function(db_stmt_t *s, const db_instruction_t *ins, co
         if (!out->u.basic.integer && ok) out->type = DB_NULL;
         db_free(db, b);
         return DB_OK;
+    }
+    if (ins->op == OP_ARRAY_CONTAINS || ins->op == OP_ARRAY_CONTAINED || ins->op == OP_ARRAY_OVERLAP) {
+        if (args[0].type == DB_NULL || args[1].type == DB_NULL) return DB_OK;
+        return array_sets(s, ins, args, out);
     }
     if (ins->op == OP_MAX_CARDINALITY) {
         /* The declared type's maximum, whatever the value. */

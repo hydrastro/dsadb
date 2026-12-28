@@ -989,6 +989,9 @@ typedef enum db_op {
     /* A catalog vector (int2vector, oidvector: text here, as PostgreSQL
      * prints them, "2 1") as an INTEGER ARRAY; an array as it is. */
     OP_VECTOR_ARRAY,
+    /* PostgreSQL's arrays: a @> b (every element of b in a), a <@ b and
+     * a && b (an element in common), as sets of their elements. */
+    OP_ARRAY_CONTAINS, OP_ARRAY_CONTAINED, OP_ARRAY_OVERLAP,
     OP_ARRAY_ASSIGN,
     /* Vectors (vector.c): <->, <=>, <#> and INNER_PRODUCT, <+>, the
      * operator <=> (cosine distance, or MySQL's NULL-safe equality), and

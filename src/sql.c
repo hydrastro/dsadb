@@ -13,7 +13,7 @@ enum token_kind {
     TK_L2, TK_SPACESHIP, TK_NEG_IP, TK_L1,  /* <-> <=> <#> <+> */
     TK_LBRACE, TK_RBRACE,                   /* { }, path quantifiers */
     /* JSONB's -> ->> #> #>> #- @> <@ ?| ?& (? is TK_PARAMETER there). */
-    TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED,
+    TK_ARROW, TK_ARROW_TEXT, TK_HASH_ARROW, TK_HASH_ARROW_TEXT, TK_HASH_MINUS, TK_CONTAINS, TK_CONTAINED, TK_OVERLAP,
     TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
     TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT  /* & | # << >>: PostgreSQL's bitwise operators */
 };
@@ -615,7 +615,13 @@ static void advance(parser_t *p)
                 p->token = TK_HASH_MINUS;
             } else p->token = TK_HASH;
             break;
-        case '&': p->token = TK_AMP; break;
+        case '&':
+            /* && PostgreSQL's array overlap; & bitwise AND. */
+            if (p->position < p->size && p->sql[p->position] == '&') {
+                p->position++;
+                p->token = TK_OVERLAP;
+            } else p->token = TK_AMP;
+            break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
@@ -3587,6 +3593,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "weekofyear", OP_WEEK, 1, 1 },
         { "string_to_array", OP_STRING_TO_ARRAY, 2, 3 }, { "array_to_string", OP_ARRAY_TO_STRING, 2, 3 },
         { "array_position", OP_ARRAY_POSITION, 2, 3 }, { "array_remove", OP_ARRAY_REMOVE, 2, 2 },
+        { "arraycontains", OP_ARRAY_CONTAINS, 2, 2 }, { "arraycontained", OP_ARRAY_CONTAINED, 2, 2 },
+        { "arrayoverlap", OP_ARRAY_OVERLAP, 2, 2 },
         { "array_replace", OP_ARRAY_REPLACE, 3, 3 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
@@ -5447,6 +5455,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_HASH_MINUS: *op = OP_JSONB_DELETE_PATH; return 45;
     case TK_CONTAINS: *op = OP_JSONB_CONTAINS; return 45;
     case TK_CONTAINED: *op = OP_JSONB_CONTAINED; return 45;
+    case TK_OVERLAP: *op = OP_ARRAY_OVERLAP; return 45;
     case TK_EXISTS_ANY: *op = OP_JSONB_EXISTS_ANY; return 45;
     case TK_EXISTS_ALL: *op = OP_JSONB_EXISTS_ALL; return 45;
     case TK_PATH_EXISTS: *op = OP_JSONB_PATH_EXISTS; return 45;
@@ -5920,14 +5929,14 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         }
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
             op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op) || op == OP_BITAND || op == OP_BITOR ||
-            op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) {
+            op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT || op == OP_ARRAY_OVERLAP) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;
             add_arg(parent,&tail,left);
             add_arg(parent,&tail,expression(p,precedence+1));
             if (op == OP_TS_MATCH) parent->index = 2;
-            else if (op != OP_PIPE && !DB_JSONB_OP(op)) {
+            else if (op != OP_PIPE && op != OP_ARRAY_OVERLAP && !DB_JSONB_OP(op)) {
                 vector_literal(p, parent->left);
                 if (parent->left) vector_literal(p, parent->left->next);
             }

@@ -44,15 +44,15 @@ def check(got, want, context):
     assert got == want, (context, got, want)
 
 
-def run(db, sql):
+def run(db, sql, params=None):
     try:
-        return db.execute(sql)
+        return db.execute(sql) if params is None else db.execute(sql, params)
     except Exception as e:  # dsadb.Error
         return ("error", str(e))
 
 
-def case(db, sql, want):
-    got = run(db, sql)
+def case(db, sql, want, params=None):
+    got = run(db, sql, params)
     if isinstance(want, str):
         assert isinstance(got, tuple) and got[0] == "error" and want in got[1], (sql, got, want)
         CHECKS[0] += 1
@@ -718,6 +718,45 @@ def json_rows(dsadb):
     db.close()
 
 
+def array_sets(dsadb):
+    """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
+    elements: NULL elements equal none, an empty array is in any other."""
+    db = dsadb.connect()
+    t, f = True, False
+    for sql, want in (
+            ("ARRAY[1,2,3] @> ARRAY[2,3]", t), ("ARRAY[1,2,3] @> ARRAY[2,4]", f),
+            ("ARRAY[2,3] <@ ARRAY[1,2,3]", t), ("ARRAY[1,4] <@ ARRAY[1,2,3]", f),
+            ("ARRAY[1,2] && ARRAY[2,5]", t), ("ARRAY[1,2] && ARRAY[3,5]", f),
+            ("ARRAY[1,NULL] @> ARRAY[NULL]::INTEGER[]", f), ("ARRAY[1,NULL] && ARRAY[NULL,3]", f),
+            ("ARRAY[NULL]::INTEGER[] <@ ARRAY[1,NULL]", f),
+            ("ARRAY[1,2] @> ARRAY[]::INTEGER[]", t), ("ARRAY[]::INTEGER[] <@ ARRAY[1]", t),
+            ("ARRAY[]::INTEGER[] <@ ARRAY[]::INTEGER[]", t), ("ARRAY[]::INTEGER[] && ARRAY[1]", f),
+            ("ARRAY[1,1,1] @> ARRAY[1,1,1,1]", t), ("ARRAY[3,1] @> ARRAY[1,3,3]", t),
+            ("ARRAY[1.5,2] @> ARRAY[2.0]", t), ("ARRAY[1,2] @> '{1}'", t), ("'{1,2}' <@ ARRAY[1,2,3]", t),
+            ("ARRAY['a','b'] && '{b,c}'", t), ("ARRAY['a','b'] @> '{B}'", f),
+            ("NULL::INTEGER[] @> ARRAY[1]", None), ("ARRAY[1] && NULL::INTEGER[]", None),
+            ("arraycontains(ARRAY[1,2], ARRAY[2])", t), ("arraycontained(ARRAY[1,2], ARRAY[2])", f),
+            ("arrayoverlap(ARRAY[1,2], ARRAY[2])", t),
+            ("ARRAY[1] && ARRAY[1] = true", t), ("'{\"a\": 1, \"b\": 2}'::JSONB @> '{\"a\": 1}'", t)):
+        case(db, "SELECT " + sql, [(want,)])
+    case(db, "SELECT ARRAY[1,2] @> 1", "need arrays or documents")
+    case(db, "SELECT 1 && 1", "&& needs arrays")
+    case(db, "SELECT ARRAY[1,2] && ARRAY['x']", "different element types")
+    case(db, "SELECT 5 & 3", [(1,)])
+    case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, tags TEXT[], n INTEGER[])", [])
+    case(db, "INSERT INTO t VALUES (1, ARRAY['a','b'], ARRAY[1,2]), (2, ARRAY['c'], ARRAY[3]), "
+             "(3, NULL, ARRAY[]::INTEGER[])", [])
+    case(db, "SELECT id FROM t WHERE tags @> ARRAY['a'] ORDER BY id", [(1,)])
+    case(db, "SELECT id FROM t WHERE tags && '{c,z}' ORDER BY id", [(2,)])
+    case(db, "SELECT id FROM t WHERE n <@ '{1,2,3}' ORDER BY id", [(1,), (2,), (3,)])
+    case(db, "SELECT id FROM t WHERE NOT (tags && ARRAY['a']) ORDER BY id", [(2,)])
+    case(db, "SELECT id FROM t WHERE tags @> ? ORDER BY id", [(1,)], [["b"]])
+    case(db, "SELECT id FROM t WHERE n && ? ORDER BY id", [(1,), (2,)], [[2, 3]])
+    case(db, "SELECT id FROM t WHERE n @> ? ORDER BY id", [(1,), (2,), (3,)], [[]])
+    case(db, "SELECT ? @> ?, ? <@ ?", [(t, f)], [[1, 2], [2], [1, 2], [2]])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -726,6 +765,7 @@ def main():
         sequence_defaults(dsadb)
         changing_with(dsadb)
         json_rows(dsadb)
+        array_sets(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)
         persistence(dsadb, work)

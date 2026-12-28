@@ -426,6 +426,27 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         }
         return DB_OK;
     }
+    if ((ins->op == OP_ARRAY_CONTAINS || ins->op == OP_ARRAY_CONTAINED || ins->op == OP_ARRAY_OVERLAP) &&
+        ins->index == 2) {
+        /* An untyped string beside an array is that array's text
+         * ('{a,b}'), a parameter there wants it. */
+        for (k = 0; k < 2; k++) {
+            size_t root;
+            int other;
+            other = (int)stmt->stack[first + 1 - k].u.basic.integer;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            root = stmt->stack[first + k].u.basic.text.size;
+            if (!db_is_array(other)) continue;
+            if (type == DB_UNKNOWN) parameter_wants(stmt, program, root, other);
+            else if (type == DB_TEXT && untyped_at(program, root)) {
+                int slot;
+                status = coerce_at(stmt, program, root, other, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
+        return DB_OK;
+    }
     if ((ins->op == OP_ANY_ARRAY || ins->op == OP_ALL_ARRAY) && ins->index == 2) {
         /* x op ANY ('{...}'): PostgreSQL's array text of x's type (an
          * untyped x is text), and a parameter there wants that array.
@@ -563,6 +584,11 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
         }
         if (ins->op == OP_TS_MATCH && top >= 2 && (int)stmt->stack[top - 2].u.basic.integer == DB_JSONB)
             ins->op = OP_JSONB_PATH_MATCH;   /* jsonb @@ jsonpath, not a text search */
+        if ((ins->op == OP_JSONB_CONTAINS || ins->op == OP_JSONB_CONTAINED) && top >= 2 &&
+            (db_is_array((int)stmt->stack[top - 2].u.basic.integer) ||
+             db_is_array((int)stmt->stack[top - 1].u.basic.integer)))
+            /* @> and <@ beside an array: the arrays' (collection.c). */
+            ins->op = ins->op == OP_JSONB_CONTAINS ? OP_ARRAY_CONTAINS : OP_ARRAY_CONTAINED;
         if ((ins->op == OP_SUB || ins->op == OP_PIPE) && top >= 2) {
             /* PostgreSQL's jsonb - key and jsonb || jsonb (jsonb_sql.c). */
             int left, right;

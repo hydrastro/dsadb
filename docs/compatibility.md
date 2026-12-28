@@ -369,9 +369,24 @@ and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number, or
 assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. Beside
 `x = ANY (...)` or `x <> ALL (...)`, a string in PostgreSQL's array text
 (`'{1,2}'`) is an array of x's type, so `id = ANY ('{1,2}')` probes the
-key for each element; a parameter there wants that array. A
+key for each element; a parameter there wants that array. So it is
+beside an array in `@>`, `<@` and `&&`. A
 string that does not read as that type is an error (22P02 for numbers),
 not a false comparison.
+
+Arrays take PostgreSQL's `a @> b` (every element of b is in a), `a <@ b`
+(the other way) and `a && b` (an element in common), and their functions
+arraycontains, arraycontained and arrayoverlap. They treat the arrays
+as sets: duplicates count once, an empty array is in every other, and a
+NULL element equals nothing, so `ARRAY[NULL] <@ ARRAY[1, NULL]` is
+false. A NULL array gives NULL. Beside documents, `@>` and `<@` are
+JSONB's.
+
+```sql
+SELECT id FROM posts WHERE tags @> ARRAY['sql'];            -- tagged sql
+SELECT id FROM posts WHERE tags && '{c,go}';                -- tagged c or go
+SELECT ARRAY[1, 1] <@ ARRAY[1], ARRAY[1, 2] && ARRAY[3];    -- true, false
+```
 
 ## SHOW CREATE TABLE
 
