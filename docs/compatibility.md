@@ -353,7 +353,8 @@ CREATE TRIGGER items_touch BEFORE INSERT OR UPDATE ON items
 EXECUTE {FUNCTION | PROCEDURE} name (arguments)` runs it for each row
 or once for the statement, after `WHEN` holds. For each trigger the
 function becomes an SQL/PSM procedure over its table (`src/trigger.c`),
-made as a statement first fires it: `NEW.c` and `OLD.c` are
+made as a statement first fires it and kept as the trigger is
+([triggers](sql.md#triggers)): `NEW.c` and `OLD.c` are
 parameters (NULL where the event has no such row), `NEW.*`, the whole
 row (`NEW IS DISTINCT FROM OLD`), `to_jsonb(NEW)`, `to_json(NEW)` and
 `row_to_json(NEW)`, `TG_OP`, `TG_NAME`, `TG_WHEN`, `TG_LEVEL`,

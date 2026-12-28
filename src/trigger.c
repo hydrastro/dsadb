@@ -38,10 +38,15 @@ typedef struct trigger_run {
     size_t routine_params;            /* TG_OP, the result, then columns: */
     unsigned short routine_map[2 * DB_MAX_COLUMNS];    /* side * DB_MAX_COLUMNS + column, side 1 NEW. */
     int skipped;                      /* A BEFORE row trigger's RETURN NULL. */
+    int fresh;                        /* This statement loaded it (1) or prepared it (2). */
 } trigger_run_t;
 
 struct db_trigger_set {
-    trigger_run_t *runs;              /* Every trigger of the catalog, by name. */
+    trigger_run_t *runs;              /* Every trigger of the catalog, in firing order. */
+    int busy;                         /* A statement uses the session's kept set. */
+    /* What its statements were prepared under (db_trigger_finish). */
+    unsigned long ddl, resolution, auth, rls;
+    long language;
 };
 
 db_table_t *db_transition_table(const db_t *db, const char *name)
@@ -52,26 +57,49 @@ db_table_t *db_transition_table(const db_t *db, const char *name)
     return NULL;
 }
 
-static void run_free(db_t *db, trigger_run_t *r)
+/* A run as it was before it was prepared: loaded, or (unload) not even
+ * that. A failed statement leaves what it loaded or prepared so. */
+static void unprepare(db_t *db, trigger_run_t *r)
 {
     size_t i;
     db_finalize(r->when);
+    r->when = NULL;
     db_free(db, r->when_map);
-    if (r->def) {
-        for (i = 0; i < r->def->step_count; i++) {
-            db_finalize(r->steps[i].stmt);
-            db_free(db, r->steps[i].map);
-        }
+    r->when_map = NULL;
+    r->when_params = 0;
+    for (i = 0; r->def && i < r->def->step_count; i++) {
+        db_finalize(r->steps[i].stmt);
+        db_free(db, r->steps[i].map);
+        memset(&r->steps[i], 0, sizeof(r->steps[i]));
     }
     /* The procedure's statements read the transition tables: before them. */
     db_trigger_routine_free(db, r->routine);
+    r->routine = NULL;
     db_table_destroy(db, r->transition[0]);
     db_table_destroy(db, r->transition[1]);
+    r->transition[0] = r->transition[1] = NULL;
+    memset(r->scope, 0, sizeof(r->scope));
     db_free(db, r->routine_text);
+    r->routine_text = NULL;
     for (i = 0; i < r->nargs; i++) db_free(db, r->argv[i]);
     db_free(db, r->argv);
+    r->argv = NULL;
+    r->nargs = r->routine_params = 0;
+    r->prepared = 0;
+}
+
+static void unload(db_t *db, trigger_run_t *r)
+{
+    unprepare(db, r);
     db_free(db, r->def);
+    r->def = NULL;
     db_free(db, r->text);
+    r->text = NULL;
+}
+
+static void run_free(db_t *db, trigger_run_t *r)
+{
+    unload(db, r);
     db_free(db, r);
 }
 
@@ -93,7 +121,7 @@ static void trigger_error(db_t *db, const trigger_run_t *r)
     db_prefix_error(db, "trigger", name, 0);
 }
 
-static void set_free(db_t *db, struct db_trigger_set *set)
+void db_trigger_set_free(db_t *db, struct db_trigger_set *set)
 {
     trigger_run_t *r;
     if (!set) return;
@@ -125,11 +153,17 @@ static db_status_t run_new(db_t *db, db_table_t *entry, trigger_run_t **out)
 /* A trigger's definition is read once it may fire. */
 static db_status_t loaded(db_t *db, trigger_run_t *r)
 {
+    db_status_t status;
     if (r->def) return DB_OK;
     r->text = db_copy(db, r->entry->view_text, strlen(r->entry->view_text));
     r->def = (db_trigger_def_t *)db_calloc(db, 1, sizeof(*r->def));
-    if (!r->text || !r->def) return db_alloc_error(db);
-    return db_trigger_parse(db, r->text, r->def);
+    status = !r->text || !r->def ? db_alloc_error(db) : db_trigger_parse(db, r->text, r->def);
+    if (status != DB_OK) {
+        unload(db, r);
+        return status;
+    }
+    r->fresh |= 1;
+    return DB_OK;
 }
 
 /* A stored trigger's creation order: the number in the comment after
@@ -199,7 +233,7 @@ static db_status_t collect(db_t *db, struct db_trigger_set **out)
     }
     if (status != DB_OK || !set->runs) {
         if (status == DB_OK) db->has_triggers = 0;
-        set_free(db, set);
+        db_trigger_set_free(db, set);
         return status;
     }
     *out = set;
@@ -540,8 +574,13 @@ static db_status_t prepare_steps(db_t *db, trigger_run_t *r)
     for (side = 1; side >= 0; side--) {
         if (db->transitions == &r->scope[side]) db->transitions = r->scope[side].next;
     }
-    if (status == DB_OK) r->prepared = 1;
-    return status;
+    if (status != DB_OK) {
+        unprepare(db, r);
+        return status;
+    }
+    r->prepared = 1;
+    r->fresh |= 2;
+    return DB_OK;
 }
 
 static db_status_t bind_row(db_stmt_t *s, const unsigned short *map, size_t count,
@@ -1023,15 +1062,90 @@ int db_triggers_possible(db_stmt_t *s)
            (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE);
 }
 
-db_status_t db_trigger_begin(db_stmt_t *s)
+static int set_current(const db_t *db, const struct db_trigger_set *set)
 {
-    return collect(s->db, &s->triggers);
+    return set->ddl == db->ddl_serial && set->resolution == db->resolution_serial && set->auth == db->auth_serial &&
+           set->rls == db->rls_serial && set->language == db->settings[DB_SETTING_LANGUAGE];
 }
 
-void db_trigger_finish(db_stmt_t *s)
+/* A statement's triggers: the session's kept set when nothing they were
+ * prepared under changed and no statement uses it; else a new one. */
+db_status_t db_trigger_begin(db_stmt_t *s)
 {
-    set_free(s->db, s->triggers);
+    struct db_trigger_set **kept, *set;
+    db_status_t status;
+    kept = db_session_triggers(s->db);
+    if (kept && *kept && !(*kept)->busy) {
+        if (set_current(s->db, *kept)) {
+            (*kept)->busy = 1;
+            s->triggers = *kept;
+            return DB_OK;
+        }
+        db_trigger_set_free(s->db, *kept);
+        *kept = NULL;
+    }
+    status = collect(s->db, &set);
+    s->triggers = set;
+    if (status != DB_OK || !set) return status;
+    set->ddl = s->db->ddl_serial;
+    set->resolution = s->db->resolution_serial;
+    set->auth = s->db->auth_serial;
+    set->rls = s->db->rls_serial;
+    set->language = s->db->settings[DB_SETTING_LANGUAGE];
+    set->busy = 1;
+    return DB_OK;
+}
+
+/* The statement is done with its triggers: kept for the session's next
+ * as they were before it, when the catalog is as they were prepared for.
+ * A failed statement keeps no set it made and undoes what it loaded and
+ * prepared in the kept one, so that it leaves the memory as it was. */
+void db_trigger_finish(db_stmt_t *s, db_status_t status)
+{
+    struct db_trigger_set **kept, *set;
+    trigger_run_t *r;
+    db_table_t *t;
+    size_t i, j, width;
+    int side;
+    set = s->triggers;
     s->triggers = NULL;
+    if (!set) return;
+    kept = db_session_triggers(s->db);
+    /* A statement inside another's triggers keeps none: the outer one's,
+     * prepared further, is the one to keep. */
+    if (!kept || (*kept && *kept != set) || !set_current(s->db, set) ||
+        (*kept != set && (status != DB_OK || s->db->trigger_depth))) {
+        if (kept && *kept == set) *kept = NULL;
+        db_trigger_set_free(s->db, set);
+        return;
+    }
+    for (r = set->runs; r; r = r->next) {
+        if (status != DB_OK && (r->fresh & 1)) unload(s->db, r);
+        else if (status != DB_OK && (r->fresh & 2)) unprepare(s->db, r);
+        r->fresh = r->skipped = 0;
+        if (r->when) {
+            db_reset(r->when);
+            db_clear_bindings(r->when);
+        }
+        for (i = 0; r->def && i < r->def->step_count; i++)
+            if (r->steps[i].stmt) {
+                db_reset(r->steps[i].stmt);
+                db_clear_bindings(r->steps[i].stmt);
+            }
+        db_trigger_routine_reset(s->db, r->routine);
+        /* The transition tables' rows, and their room. */
+        for (side = 0; side < 2; side++) {
+            t = r->transition[side];
+            if (!t) continue;
+            width = ds_vec_size(&t->columns);
+            for (j = 0; j < ds_vec_size(&t->rows); j++) db_row_destroy(s->db, db_slot(t, j)->stored, width);
+            ds_vec_destroy(&t->rows);
+            ds_vec_init(&t->rows, sizeof(db_row_slot_t), &s->db->context);
+            t->last_id = 0;
+        }
+    }
+    set->busy = 0;
+    *kept = set;
 }
 
 /* CREATE TRIGGER compiles every part once, with empty transition tables. */

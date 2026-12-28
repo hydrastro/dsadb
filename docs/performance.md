@@ -721,6 +721,26 @@ and DOUBLE PRECISION here:
 `tests/internal_values.py` sends random tables of every type, NULLs and
 unconstrained NUMERIC's own scales included, through each of them.
 
+## Triggers kept from statement to statement
+
+A statement with triggers read them all from the catalog and compiled
+each one it fired, and threw them away at its end: a trigger cost every
+one-row statement its compilation again. Now a session keeps its
+triggers compiled, PL/pgSQL trigger functions' procedures and the
+queries inside them too, for its next statements, until the catalog,
+the default schema, privileges or policies change; a statement inside a
+trigger compiles its own, and a failed statement leaves the kept ones
+as they were. A one-row INSERT here, 20,000 times, with a BEFORE trigger
+that sets a column:
+
+| | before | now |
+| --- | --- | --- |
+| no trigger | 0.6 us | 0.6 us |
+| SQL trigger (`SET NEW.note = ...`) | 10.3 us | 1.8 us |
+| PL/pgSQL trigger function | 17 to 26 us | 2.5 us |
+
+In one INSERT of 5,000 rows the triggers cost 1.0 and 1.5 us a row.
+
 ## Grouping wide and computed strings
 
 Group runs store counted TEXT bytes, including embedded NULs and the CHAR

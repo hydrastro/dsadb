@@ -295,6 +295,7 @@ db_status_t db_close(db_t *db)
     int unsynced;
     if (db == NULL) return DB_ERROR;
     db_ivm_free(db);
+    db_session_triggers_free(db);
     if (db->statements != 0) return db_fail(db, DB_BUSY, 0, "finalize statements before closing");
     if (db->vector_indexes) return db_fail(db, DB_BUSY, 0, "free vector projections before closing");
     /* A background compaction finishes first: its copy of the commits
@@ -7358,8 +7359,8 @@ static db_status_t execute_instead(db_stmt_t *stmt)
     stmt->changes = 0;
     status = instead_rows(stmt);
     db->trigger_depth--;
-    db_trigger_finish(stmt);
     status = end_implicit(db, implicit, mark, status);
+    db_trigger_finish(stmt, status);
     if (status != DB_OK) stmt->changes = 0;
     return status;
 }
@@ -7453,11 +7454,17 @@ static db_status_t execute_changes(db_stmt_t *stmt)
     status = db_trigger_begin(stmt);
     if (status != DB_OK) return status;
     if (!db_trigger_relevant(stmt)) {
-        db_trigger_finish(stmt);
-        return write_kept(stmt);
+        /* None fires: the statement runs without them, kept meanwhile. */
+        struct db_trigger_set *set;
+        set = stmt->triggers;
+        stmt->triggers = NULL;
+        status = write_kept(stmt);
+        stmt->triggers = set;
+        db_trigger_finish(stmt, status);
+        return status;
     }
     if (db->trigger_depth >= DB_MAX_TRIGGER_DEPTH) {
-        db_trigger_finish(stmt);
+        db_trigger_finish(stmt, DB_LIMIT);
         return db_fail(db, DB_LIMIT, 0, "triggers nested too deeply");
     }
     implicit = begin_implicit(db);
@@ -7468,8 +7475,8 @@ static db_status_t execute_changes(db_stmt_t *stmt)
     if (status == DB_OK && db_ivm_present(db)) status = db_ivm_keep(db, mark);
     if (status == DB_OK) status = db_trigger_after(stmt, mark);
     db->trigger_depth--;
-    db_trigger_finish(stmt);
     status = end_implicit(db, implicit, mark, status);
+    db_trigger_finish(stmt, status);
     if (status != DB_OK) stmt->changes = 0;
     return status;
 }

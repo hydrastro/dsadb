@@ -7009,6 +7009,10 @@ static void test_intervals(void)
 }
 
 /* Run sql under allocation failures until it succeeds; nothing may leak. */
+/* Kept caches (a session's prepared triggers) may come out of a sweep's
+ * last, successful run smaller: an optional allocation failed in it. */
+static int sweep_may_shrink;
+
 static size_t sweep(db_t *db, fault_allocator_t *fault, const char *sql, int transaction)
 {
     db_stmt_t *s;
@@ -7038,7 +7042,8 @@ static size_t sweep(db_t *db, fault_allocator_t *fault, const char *sql, int tra
         CHECK(status == DB_NOMEM || status == DB_OK);
         if (transaction) execute(db, "ROLLBACK");
         /* A change committed outside a transaction keeps its rows. */
-        if (transaction || status != DB_OK) CHECK(before == fault->bytes);
+        if (transaction || status != DB_OK)
+            CHECK(status == DB_OK && sweep_may_shrink ? fault->bytes <= before : before == fault->bytes);
         if (status == DB_OK) break;
         failures++;
     }
@@ -7217,6 +7222,27 @@ static void test_triggers(void)
     failures += sweep(db, &fault, "SELECT * FROM information_schema.triggers", 0);
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM t", DB_INTEGER, 3);
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM log WHERE what = 'gone' AND id = 20", DB_INTEGER, 1);
+    /* PL/pgSQL trigger functions, their procedures kept from statement to
+     * statement: a failure leaves them, and the memory, as they were. */
+    execute(db, "CREATE TABLE pl(id INT PRIMARY KEY, v INT, w TEXT)");
+    execute(db, "CREATE FUNCTION pl_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "IF NEW.v < 0 THEN RETURN NULL; END IF; NEW.w := coalesce(NEW.w, '') || TG_OP; RETURN NEW; END $$");
+    execute(db, "CREATE FUNCTION pl_after() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN "
+                "SELECT count(*) INTO n FROM changed; INSERT INTO log VALUES (TG_ARGV[0], n, TG_NARGS); "
+                "RETURN NULL; END $$");
+    execute(db, "CREATE TRIGGER pl_b BEFORE INSERT OR UPDATE ON pl FOR EACH ROW EXECUTE FUNCTION pl_before()");
+    execute(db, "CREATE TRIGGER pl_a AFTER INSERT OR UPDATE ON pl REFERENCING NEW TABLE AS changed "
+                "FOR EACH STATEMENT EXECUTE FUNCTION pl_after('pl')");
+    sweep_may_shrink = 1;
+    failures += sweep(db, &fault, "INSERT INTO pl VALUES (1, 1, 'a'), (2, -1, 'b'), (3, 3, NULL)", 1);
+    execute(db, "INSERT INTO pl VALUES (1, 1, 'a'), (2, -1, 'b'), (3, 3, NULL)");
+    failures += sweep(db, &fault, "UPDATE pl SET v = v + 1, w = w || '!'", 1);
+    failures += sweep(db, &fault, "INSERT INTO pl VALUES (4, 4, 'd')", 0);
+    sweep_may_shrink = 0;
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM pl", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(SUM(id) AS INT) FROM log WHERE what = 'pl'", DB_INTEGER, 3);
+    scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM pl WHERE w = 'aINSERT' OR w = 'INSERT' OR w = 'dINSERT'",
+           DB_INTEGER, 3);
     close_db(db);
     CHECK(!fault.blocks && !fault.bytes);
     /* Triggers survive the log, a checkpoint and reopening; what they did is

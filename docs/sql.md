@@ -1615,15 +1615,17 @@ Everything a trigger does belongs to the triggering statement: it commits
 or rolls back with it, and in autocommit mode the statement runs in a
 transaction of its own. Triggers may fire other triggers, up to 16 levels
 deep. A trigger is checked when created by compiling its statements, and
-compiled again whenever it fires, so it sees the tables and columns as
-they are then. As in PostgreSQL, a trigger may take the name of a table
-or of another table's trigger: the triggers are told apart by their
-tables in `DROP TRIGGER [IF EXISTS] name ON table`, `COMMENT ON TRIGGER
-name ON table` and `CREATE OR REPLACE TRIGGER`, which replaces the
-table's trigger of the name. DROP TABLE drops the table's
-triggers and RENAME TABLE keeps them; `information_schema.triggers`
-lists them with one row per event. The CLI keeps the semicolons inside
-`BEGIN ATOMIC ... END` together.
+compiled again when a statement first fires it after the catalog, the
+default schema, privileges or policies changed, so it sees the tables
+and columns as they are then; until such a change the session keeps its
+triggers compiled for its next statements. As in PostgreSQL, a trigger
+may take the name of a table or of another table's trigger: the
+triggers are told apart by their tables in `DROP TRIGGER [IF EXISTS]
+name ON table`, `COMMENT ON TRIGGER name ON table` and `CREATE OR
+REPLACE TRIGGER`, which replaces the table's trigger of the name. DROP
+TABLE drops the table's triggers and RENAME TABLE keeps them;
+`information_schema.triggers` lists them with one row per event. The
+CLI keeps the semicolons inside `BEGIN ATOMIC ... END` together.
 
 ### INSTEAD OF triggers
 

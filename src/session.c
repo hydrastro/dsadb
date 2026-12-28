@@ -38,6 +38,7 @@ struct db_session {
     ds_vec_t custom;
     int custom_ready;
     int trigger_bodies;             /* Trigger bodies running: pg_trigger_depth(). */
+    struct db_trigger_set *triggers; /* Its statements' triggers, kept prepared (trigger.c). */
 };
 
 /* A custom setting: its value, and while a transaction changed it, the
@@ -287,6 +288,8 @@ db_status_t db_session_use(db_t *db, db_session_t *session)
 static void release(db_t *db, db_session_t *s)
 {
     ds_vec_t keep;
+    db_trigger_set_free(db, s->triggers);
+    s->triggers = NULL;
     if (s->transaction) db_txn_forget(db, s, &s->journal);
     db_marks_forget(db, s, &s->marks);
     db_advisory_forget(db, s);
@@ -348,6 +351,28 @@ static db_session_t *running(db_t *db)
         s->custom_ready = 1;
     }
     return s;
+}
+
+/* The session's kept triggers; NULL when its record cannot be made. */
+struct db_trigger_set **db_session_triggers(db_t *db)
+{
+    db_session_t *s;
+    s = running(db);
+    return s ? &s->triggers : NULL;
+}
+
+/* At close, before statements are counted: the handle's own session's
+ * and the current one's. */
+void db_session_triggers_free(db_t *db)
+{
+    db_session_t *s;
+    int i;
+    for (i = 0; i < 2; i++) {
+        s = i ? db->current_session : db->home_session;
+        if (!s) continue;
+        db_trigger_set_free(db, s->triggers);
+        s->triggers = NULL;
+    }
 }
 
 /* A trigger's body starts (1) or ends (-1); a session that could not be

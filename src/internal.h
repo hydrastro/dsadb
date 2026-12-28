@@ -3995,6 +3995,9 @@ db_status_t db_trigger_routine_new(db_t *db, const char *key, const char *text, 
 db_status_t db_trigger_routine_run(db_t *db, db_trigger_routine_t *routine, db_value_t *values, size_t count,
                                    int reads_only);
 void db_trigger_routine_free(db_t *db, db_trigger_routine_t *routine);
+/* Its statements reset and its variables cleared, as a kept trigger's
+ * between statements. */
+void db_trigger_routine_reset(db_t *db, db_trigger_routine_t *routine);
 /* PostgreSQL's custom settings (session.c): a name with a dot, its value
  * text for the session, SET LOCAL's for the transaction. */
 const char *db_custom_get(db_t *db, const char *name, size_t n);
@@ -4898,10 +4901,16 @@ db_status_t db_trigger_before_row(db_stmt_t *s, int event, const unsigned char *
 db_status_t db_trigger_before_row_skip(db_stmt_t *s, int event, const unsigned char *assigned,
                                        const db_value_t *old_row, db_value_t *new_row);
 db_status_t db_trigger_after(db_stmt_t *s, size_t mark);
+/* A session keeps the triggers its statements prepared (session.c), for
+ * the next statement while the catalog, names, privileges, policies and
+ * language stay as they were; nested statements prepare their own. */
+void db_trigger_set_free(db_t *db, struct db_trigger_set *set);
+struct db_trigger_set **db_session_triggers(db_t *db);
+void db_session_triggers_free(db_t *db);
 /* Whether a view has an INSTEAD OF trigger for an event. */
 int db_view_instead(db_t *db, const char *view, int event, db_status_t *status);
 db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_row, db_value_t *new_row);
-void db_trigger_finish(db_stmt_t *s);
+void db_trigger_finish(db_stmt_t *s, db_status_t status);
 db_status_t db_trigger_begin(db_stmt_t *s);
 int db_merge_events(const db_stmt_t *s, unsigned char *assigned);
 int db_triggers_possible(db_stmt_t *s);

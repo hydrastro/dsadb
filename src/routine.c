@@ -1583,6 +1583,21 @@ void db_trigger_routine_free(db_t *db, db_trigger_routine_t *t)
     db_free(db, t);
 }
 
+void db_trigger_routine_reset(db_t *db, db_trigger_routine_t *t)
+{
+    db_psm_t *n;
+    if (!t || !t->x.r) return;
+    for (n = t->x.r->nodes; n; n = n->chain)
+        if (n->stmt) {
+            db_reset(n->stmt);
+            db_clear_bindings(n->stmt);
+        }
+    run_reset(&t->x);
+    db_result_sets_free(db, t->x.results);
+    t->x.results = NULL;
+    t->x.busy = 0;
+}
+
 db_status_t db_trigger_routine_new(db_t *db, const char *key, const char *text, db_trigger_routine_t **out)
 {
     db_trigger_routine_t *t;
