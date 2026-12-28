@@ -89,7 +89,7 @@ typedef struct avl_room {
 typedef char order_room_follows[offsetof(order_room_t, more) == sizeof(order_pair_t) ? 1 : -1];
 typedef char avl_room_follows[offsetof(avl_room_t, more) == offsetof(avl_room_t, node.pair) + sizeof(order_pair_t)
                               ? 1 : -1];
-typedef char order_keys_fit[DSADB_ORDER_KEYS_MAX >= 1 && DSADB_ORDER_KEYS_MAX <= 127 &&
+typedef char order_keys_fit[DSADB_ORDER_KEYS_MAX >= 1 && DSADB_ORDER_KEYS_MAX <= 16 &&
                             DSADB_ORDER_KEYS >= 1 && DSADB_ORDER_KEYS <= DSADB_ORDER_KEYS_MAX ? 1 : -1];
 
 /* A probe's keys past its prefix: below, or above, every value. */
@@ -135,6 +135,12 @@ static order_pair_t *pair_at(void *base, size_t i, size_t n)
     return (order_pair_t *)(void *)((char *)base + i * n);
 }
 
+/* n of o's pairs at base sorted: their positions merge-sorted, then the
+ * pairs moved once along each cycle of the order (a pair's room the only
+ * copy). Short of memory, sorted in place by swaps, which DSA's sort makes
+ * a byte at a time. */
+static void sort_pairs(struct db_index_order *o, void *base, size_t n);
+
 static void free_pair_text(const struct db_index_order *o, const order_pair_t *p)
 {
     size_t k;
@@ -162,6 +168,10 @@ static int compare_prefix(const order_pair_t *x, const order_pair_t *y, size_t k
         int cmp;
         a = pair_key(x, k);
         b = pair_key(y, k);
+        if (a->type == DB_INTEGER && b->type == DB_INTEGER) {
+            if (a->u.basic.integer != b->u.basic.integer) return a->u.basic.integer < b->u.basic.integer ? -1 : 1;
+            continue;
+        }
         if (a->type == PROBE_LOW || a->type == PROBE_HIGH || b->type == PROBE_LOW || b->type == PROBE_HIGH) {
             int ra, rb;
             ra = a->type == PROBE_LOW ? -1 : a->type == PROBE_HIGH ? 1 : 0;
@@ -432,20 +442,37 @@ static size_t view_count(const struct db_index_order *o)
 static int view_at(struct db_index_order *o, size_t pos, order_pair_t *out)
 {
     if (o->kind != DB_ORDER_ARRAY) return tree_at(o, pos, out);
-    if (pos >= ds_vec_size(&o->pairs)) return 0;
-    memcpy(out, ds_vec_at(&o->pairs, pos), o->pair_size);
+    if (pos >= DB_VSIZE(&o->pairs)) return 0;
+    memcpy(out, pair_at(DB_VDATA(&o->pairs), pos, o->pair_size), o->pair_size);
     return 1;
+}
+
+/* The pair at a position, NULL past the end: the array's own, a tree's
+ * copied into room. Good until the view next changes. */
+static const order_pair_t *view_peek(struct db_index_order *o, size_t pos, order_room_t *room)
+{
+    if (o->kind != DB_ORDER_ARRAY) return tree_at(o, pos, &room->pair) ? &room->pair : NULL;
+    return pos < DB_VSIZE(&o->pairs) ? pair_at(DB_VDATA(&o->pairs), pos, o->pair_size) : NULL;
 }
 
 static size_t view_rank(struct db_index_order *o, const order_pair_t *probe)
 {
     size_t lo, hi, mid;
+    void *base;
     if (o->kind != DB_ORDER_ARRAY) return tree_rank(o, probe);
+    base = DB_VDATA(&o->pairs);
     lo = 0;
-    hi = ds_vec_size(&o->pairs);
+    hi = DB_VSIZE(&o->pairs);
     while (lo < hi) {
+        const order_pair_t *p;
         mid = lo + (hi - lo) / 2;
-        if (compare_pairs((const order_pair_t *)ds_vec_at(&o->pairs, mid), probe, o->keys) < 0) lo = mid + 1;
+        p = pair_at(base, mid, o->pair_size);
+        /* Integers whose first keys differ: those decide the order. */
+        if (p->value.type == DB_INTEGER && probe->value.type == DB_INTEGER &&
+            p->value.u.basic.integer != probe->value.u.basic.integer) {
+            if (p->value.u.basic.integer < probe->value.u.basic.integer) lo = mid + 1;
+            else hi = mid;
+        } else if (compare_pairs(p, probe, o->keys) < 0) lo = mid + 1;
         else hi = mid;
     }
     return lo;
@@ -493,6 +520,55 @@ static int make_pair(const struct db_index_order *o, const db_index_t *ix, const
         }
     }
     return 1;
+}
+
+static void sort_pairs(struct db_index_order *o, void *base, size_t n)
+{
+    size_t *at, *tmp, *swap, width, lo, mid, hi, a, b, k, i, j;
+    order_room_t held;
+    if (n < 2) return;
+    at = (size_t *)db_alloc(o->db, n * sizeof(size_t));
+    tmp = (size_t *)db_alloc(o->db, n * sizeof(size_t));
+    if (!at || !tmp) {
+        db_free(o->db, at);
+        db_free(o->db, tmp);
+        db_clear_error(o->db);
+        ds_intro_sort(base, n, o->pair_size, compare_pairs_with, o);
+        return;
+    }
+    for (i = 0; i < n; i++) at[i] = i;
+    for (width = 1; width < n; width *= 2) {
+        for (lo = 0; lo < n; lo += 2 * width) {
+            mid = n - lo > width ? lo + width : n;
+            hi = n - mid > width ? mid + width : n;
+            a = lo;
+            b = mid;
+            k = lo;
+            while (a < mid && b < hi)
+                tmp[k++] = compare_pairs(pair_at(base, at[b], o->pair_size), pair_at(base, at[a], o->pair_size),
+                                         o->keys) < 0 ? at[b++] : at[a++];
+            while (a < mid) tmp[k++] = at[a++];
+            while (b < hi) tmp[k++] = at[b++];
+        }
+        swap = at;
+        at = tmp;
+        tmp = swap;
+    }
+    /* Position i takes the pair at at[i]: each cycle moved through one
+     * held pair, at[j] = j marking the places done. */
+    for (i = 0; i < n; i++) {
+        if (at[i] == i) continue;
+        memcpy(&held, pair_at(base, i, o->pair_size), o->pair_size);
+        for (j = i; at[j] != i; j = k) {
+            k = at[j];
+            memcpy(pair_at(base, j, o->pair_size), pair_at(base, k, o->pair_size), o->pair_size);
+            at[j] = j;
+        }
+        memcpy(pair_at(base, j, o->pair_size), &held, o->pair_size);
+        at[j] = j;
+    }
+    db_free(o->db, at);
+    db_free(o->db, tmp);
 }
 
 /* How many of an index's columns its view's pairs hold: its order spec's
@@ -615,7 +691,7 @@ static db_status_t order_build(db_t *db, db_table_t *t, db_index_t *ix)
             sorted = 0;
         ds_vec_push(&o->pairs, &pair.pair);
     }
-    if (!sorted) ds_intro_sort(ds_vec_data(&o->pairs), ds_vec_size(&o->pairs), o->pair_size, compare_pairs_with, o);
+    if (!sorted) sort_pairs(o, ds_vec_data(&o->pairs), ds_vec_size(&o->pairs));
     if (o->kind != DB_ORDER_ARRAY && tree_fill(db, o, ix->options.order) != DB_OK) {
         order_drop(ix);
         return db->error.code;
@@ -725,7 +801,7 @@ db_status_t db_index_order_ready(db_t *db, db_table_t *t, db_index_t *ix)
         o->serial = ++db->order_serial;
         return DB_OK;
     }
-    ds_intro_sort(b, nb, n, compare_pairs_with, o);
+    sort_pairs(o, b, nb);
     na = ds_vec_size(&o->pairs);
     a = ds_vec_data(&o->pairs);
     ds_vec_init(&merged, n, &db->context);
@@ -820,9 +896,12 @@ static int pair_current(const db_table_t *t, const db_index_t *ix, const order_p
     row = db_row_peek(ix->order->db, (db_table_t *)t, db_slot((db_table_t *)t, p->slot), &ix->order->held);
     if (!row) return 0;
     for (k = 0; k < ix->order->keys; k++) {
-        const db_value_t *v;
+        const db_value_t *v, *cell;
         v = pair_key(p, k);
-        if (db_compare_values(&row[ix->columns[k]], v) || row[ix->columns[k]].type != v->type) return 0;
+        cell = &row[ix->columns[k]];
+        if (cell->type != v->type) return 0;
+        if (v->type == DB_INTEGER ? cell->u.basic.integer != v->u.basic.integer : db_compare_values(cell, v) != 0)
+            return 0;
     }
     return 1;
 }
@@ -887,7 +966,8 @@ void db_index_cursor_open_at(const db_index_t *ix, db_index_cursor_t *c, size_t 
 /* The next pair's position, consumed; 0 when the cursor is done. */
 static int cursor_take(const db_index_t *ix, db_index_cursor_t *c, size_t *pos)
 {
-    order_room_t p, q;
+    order_room_t proom, qroom;
+    const order_pair_t *p, *q;
     size_t start;
     while (c->seg < c->segs) {
         if (!c->down[c->seg]) {
@@ -898,9 +978,10 @@ static int cursor_take(const db_index_t *ix, db_index_cursor_t *c, size_t *pos)
                 /* The next run down: the pairs equal to the last one left. */
                 c->run_end = c->hi[c->seg];
                 start = c->run_end - 1;
-                if (view_at(ix->order, c->run_end - 1, &q.pair))
-                    while (start > c->lo[c->seg] && view_at(ix->order, start - 1, &p.pair) &&
-                           !compare_prefix(&p.pair, &q.pair, (size_t)c->down[c->seg]))
+                q = view_peek(ix->order, c->run_end - 1, &qroom);
+                if (q)
+                    while (start > c->lo[c->seg] && (p = view_peek(ix->order, start - 1, &proom)) != NULL &&
+                           !compare_prefix(p, q, (size_t)c->down[c->seg]))
                         start--;
                 c->run = start;
                 c->hi[c->seg] = start;
@@ -915,13 +996,15 @@ static int cursor_take(const db_index_t *ix, db_index_cursor_t *c, size_t *pos)
 
 int db_index_cursor_next(const db_table_t *t, const db_index_t *ix, db_index_cursor_t *c, size_t *slot)
 {
-    order_room_t p;
+    order_room_t room;
+    const order_pair_t *p;
     size_t pos;
     if (c->seg >= c->segs) return 0;
     if (!ix->order || ix->order->serial != c->serial) return -1;
     while (cursor_take(ix, c, &pos)) {
-        if (!view_at(ix->order, pos, &p.pair) || !pair_current(t, ix, &p.pair)) continue;
-        *slot = p.pair.slot;
+        p = view_peek(ix->order, pos, &room);
+        if (!p || !pair_current(t, ix, p)) continue;
+        *slot = p->slot;
         return 1;
     }
     return 0;
@@ -999,7 +1082,8 @@ size_t db_index_order_find_prefix(const db_index_t *ix, const db_value_t *bounds
 db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t *ix, size_t first, size_t end,
                                  size_t **slots, size_t *capacity, size_t *count)
 {
-    order_room_t p;
+    order_room_t room;
+    const order_pair_t *p;
     size_t i, n;
     if (!ix->order || first >= end) return DB_OK;
     /* Appended after the *count already there. */
@@ -1016,8 +1100,9 @@ db_status_t db_index_order_slots(db_t *db, const db_table_t *t, const db_index_t
     }
     for (i = first, n = *count; i < end; i++) {
         /* A stale pair: its slot no longer holds a row of that value. */
-        if (!view_at(ix->order, i, &p.pair) || !pair_current(t, ix, &p.pair)) continue;
-        (*slots)[n++] = p.pair.slot;
+        p = view_peek(ix->order, i, &room);
+        if (!p || !pair_current(t, ix, p)) continue;
+        (*slots)[n++] = p->slot;
     }
     *count = n;
     return DB_OK;

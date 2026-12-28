@@ -4939,6 +4939,55 @@ static void plan_query_text(db_stmt_t *s, int hybrid)
  * equalities in rare. */
 static size_t index_order_column(db_stmt_t *s);
 
+/* Whether the conjuncts of expr are exactly a prefix range's equalities
+ * (each in *equal's bit) and its bounds on the next column: rows the
+ * pairs agree on then satisfy the WHERE (as index_terms). */
+static int prefix_terms(const db_stmt_t *s, const db_expr_t *expr, const hidden_key_t *keys, size_t key_count,
+                        unsigned *equal, int *lower, int *upper)
+{
+    const db_expr_t *col, *bound;
+    const db_index_t *ix;
+    size_t k, prefix;
+    int reversed, less;
+    if (expr->op == OP_AND)
+        return prefix_terms(s, expr->left, keys, key_count, equal, lower, upper) &&
+               prefix_terms(s, expr->right, keys, key_count, equal, lower, upper);
+    ix = s->range_index;
+    prefix = s->rare->prefix;
+    col = expr->left;
+    if (!col) return 0;
+    if (expr->op == OP_BETWEEN) {
+        if (!reads_column(s, col, ix->columns[prefix], column_key(keys, key_count, ix->columns[prefix])) ||
+            !col->next || col->next != s->range_lower || col->next->next != s->range_upper) return 0;
+        ++*lower;
+        ++*upper;
+        return 1;
+    }
+    if (expr->op != OP_EQ && (expr->op < OP_LT || expr->op > OP_GE)) return 0;
+    reversed = range_operand(col);
+    bound = reversed ? col : expr->right;
+    if (reversed) col = expr->right;
+    if (!col) return 0;
+    if (expr->op == OP_EQ)
+        for (k = 0; k < prefix; k++)
+            if (bound == s->rare->equal[k] && reads_column(s, col, ix->columns[k], column_key(keys, key_count,
+                                                                                               ix->columns[k]))) {
+                *equal |= 1U << k;
+                return 1;
+            }
+    if (!reads_column(s, col, ix->columns[prefix], column_key(keys, key_count, ix->columns[prefix]))) return 0;
+    if (expr->op == OP_EQ) return 0;
+    less = expr->op == OP_LT || expr->op == OP_LE;
+    if (less != reversed) {
+        if (bound != s->range_upper) return 0;
+        ++*upper;
+    } else {
+        if (bound != s->range_lower) return 0;
+        ++*lower;
+    }
+    return 1;
+}
+
 static int plan_prefix_range(db_stmt_t *s, const hidden_key_t *keys, size_t key_count)
 {
     db_expr_t *equal[DSADB_ORDER_KEYS_MAX], *best_equal[DSADB_ORDER_KEYS_MAX], *lower, *upper;
@@ -4991,8 +5040,17 @@ static int plan_prefix_range(db_stmt_t *s, const hidden_key_t *keys, size_t key_
     s->range_upper = best_upper;
     s->range_lower_open = best_lower_open;
     s->range_upper_open = best_upper_open;
-    /* The WHERE still judges each row: the equalities stay in it. */
-    s->range_index_decides = 0;
+    /* The WHERE is the equalities and the bounds alone: the window's rows
+     * pass it (when its values are of their columns' types). */
+    {
+        unsigned equal;
+        int lowers, uppers;
+        equal = 0;
+        lowers = uppers = 0;
+        s->range_index_decides = !ds_vec_size(&s->joins) &&
+                                 prefix_terms(s, s->where, keys, key_count, &equal, &lowers, &uppers) &&
+                                 equal == (1U << best_prefix) - 1 && lowers <= 1 && uppers <= 1;
+    }
     return 1;
 }
 

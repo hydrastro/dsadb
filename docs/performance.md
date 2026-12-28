@@ -153,14 +153,17 @@ four, by default: each one past the first costs a value per row (32 bytes,
 a string's copy too) and serves equalities on the columns before it.
 `DSADB_ORDER_KEYS_MAX` and `DSADB_ORDER_KEYS` set the most and the default
 at compile time. On 200,000 rows with an index on `(u, at)` and 1,000
-users, here (queries per second, one run each):
+users, both in memory, prepared once and run with new parameters through
+each one's C API, here (queries per CPU second, the median of seven runs):
 
 | query | dsadb | SQLite |
 | --- | --- | --- |
-| `SELECT id FROM t WHERE u = ? ORDER BY at DESC LIMIT 20` | 174,478 | 202,300 |
-| `SELECT count(*) FROM t WHERE u = ? AND at BETWEEN ? AND ?` | 404,892 | 473,967 |
+| `SELECT id FROM t WHERE u = ? ORDER BY at DESC LIMIT 20` | 317,000 | 503,000 |
+| `SELECT count(*) FROM t WHERE u = ? AND at BETWEEN ? AND ?` | 617,000 | 1,018,000 |
 
-Reading only the first column, as before, these ran at 34,908 and 138.
+Reading only the first column, as before, these ran 34,800 and 102
+times a second. What is left of the gap is each execution's fixed cost
+(binding, setting up the run, a BIGINT's text).
 
 Writers never touch a view: they note the rows they change, and the next
 reader takes the notes in, merged into the array in one pass over it, or

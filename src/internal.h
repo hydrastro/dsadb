@@ -119,7 +119,7 @@ const char *db_map_kind_name(int kind);
  * the columns before it reads only its rows. DSADB_ORDER_KEYS is how many
  * a view takes when its index's order spec names no keys (keys=n): all
  * of the index's columns, up to the most. */
-#ifndef DSADB_ORDER_KEYS_MAX
+#ifndef DSADB_ORDER_KEYS_MAX /* 1 to 16 */
 #define DSADB_ORDER_KEYS_MAX 4
 #endif
 #ifndef DSADB_ORDER_KEYS
