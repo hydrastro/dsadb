@@ -507,18 +507,29 @@ static unsigned long crc_step(const unsigned long *rows, unsigned long r)
     return out & 0xFFFFFFFFUL;
 }
 
-/* db_crc32(crc, zeros, size) without reading them: what a page's checksum
- * takes for the zeros after its bytes, in at most 13 steps of 32 rows. */
-unsigned long db_crc32_zeros(unsigned long crc, size_t size)
+/* A register through size zero bytes, as raw bits (no inversions). */
+static unsigned long crc_shift(unsigned long r, size_t size)
 {
-    unsigned long r;
     int k;
-    r = (crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
     while (size >= 4096) {
         r = crc_step(crc_zero_steps[12], r);
         size -= 4096;
     }
     for (k = 0; size; k++, size >>= 1)
         if (size & 1) r = crc_step(crc_zero_steps[k], r);
-    return (r ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+    return r;
+}
+
+/* The CRC-32 of a then b, from theirs and b's length (zlib's
+ * crc32_combine): a's moved over b's length, then b's added. */
+unsigned long db_crc32_combine(unsigned long a, unsigned long b, size_t b_size)
+{
+    return (crc_shift(a & 0xFFFFFFFFUL, b_size) ^ b) & 0xFFFFFFFFUL;
+}
+
+/* db_crc32(crc, zeros, size) without reading them: what a page's checksum
+ * takes for the zeros after its bytes, in at most 13 steps of 32 rows. */
+unsigned long db_crc32_zeros(unsigned long crc, size_t size)
+{
+    return (crc_shift((crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL, size) ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
 }

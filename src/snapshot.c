@@ -181,19 +181,49 @@ static void corrupt(snapshot_stream_t *s)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot contents");
 }
 
+/* The live store's tail page (db->delta_tail) keeps, in the bytes past
+ * the page, its payload's CRC-32 so far: its page number, how many bytes
+ * it covers and the sum. Each commit that adds a few bytes to the page
+ * sums those alone. Whatever puts another page in the buffer forgets it
+ * (a zero there): a new page, one read back from the store, a paged
+ * writer's head page. */
+#define TAIL_SUM_MAGIC 0x44535353UL
+#define TAIL_SUM(s) ((s)->write_buffer && (s)->page == (s)->write_buffer && \
+                     (s)->write_buffer == (s)->db->delta_tail ? (s)->write_buffer + DB_PAGE_BYTES : NULL)
+
 static void finish_page(snapshot_stream_t *s, int writing)
 {
     ds_status_t rc;
     if (s->page == NULL) return;
     if (writing) {
+        unsigned char *kept;
+        unsigned long sum;
+        size_t from;
         memcpy(s->page, s->magic, 4);
         put32(s->page + 4, s->version == 2 ? 2 : 1);
         put32(s->page + 8, s->number);
         put32(s->page + 12, (unsigned long)s->position);
-        /* The bytes after the payload are zeros (a reader refuses a page
-         * whose are not): the checksum goes over them without reading. */
-        put32(s->page + CRC_OFFSET, db_crc32_zeros(db_crc32(0, s->page, HEADER_BYTES + s->position),
-                                                   CRC_OFFSET - HEADER_BYTES - s->position));
+        /* The payload's sum (from where the kept one ends), the zeros
+         * after it (a reader refuses a page whose are not) without
+         * reading them, then the header's before it all. */
+        kept = TAIL_SUM(s);
+        from = 0;
+        sum = 0;
+        if (kept && get32(kept) == TAIL_SUM_MAGIC && get32(kept + 4) == s->number &&
+            get32(kept + 8) <= s->position) {
+            from = get32(kept + 8);
+            sum = get32(kept + 12);
+        }
+        sum = db_crc32(sum, s->page + HEADER_BYTES + from, s->position - from);
+        if (kept) {
+            put32(kept, TAIL_SUM_MAGIC);
+            put32(kept + 4, s->number);
+            put32(kept + 8, (unsigned long)s->position);
+            put32(kept + 12, sum);
+        }
+        put32(s->page + CRC_OFFSET, db_crc32_combine(db_crc32(0, s->page, HEADER_BYTES),
+                                                     db_crc32_zeros(sum, PAYLOAD_BYTES - s->position),
+                                                     PAYLOAD_BYTES));
     }
     if (s->append_store != NULL)
         rc = ds_page_store_write(s->append_store, s->number, s->page);
@@ -237,6 +267,7 @@ static void write_bytes(snapshot_stream_t *s, const void *input, size_t size)
                 s->number = s->pages_seen;
                 memset(s->write_buffer, 0, DB_PAGE_BYTES);
                 s->page = s->write_buffer;
+                if (TAIL_SUM(s)) put32(s->write_buffer + DB_PAGE_BYTES, 0);
                 s->version = 1;
             } else {
                 rc = ds_pager_new(&s->pager, &s->number, &page);
@@ -6177,7 +6208,11 @@ static void write_changes(snapshot_stream_t *s, unsigned char *changes, size_t s
 /* The page buffer of a live store's segments, kept between commits. */
 static unsigned char *tail_buffer(db_t *db)
 {
-    if (!db->delta_tail) db->delta_tail = (unsigned char *)db_alloc(db, DB_PAGE_BYTES);
+    if (!db->delta_tail) {
+        /* The page, then its payload's kept sum (finish_page). */
+        db->delta_tail = (unsigned char *)db_alloc(db, DB_PAGE_BYTES + 16);
+        if (db->delta_tail) put32(db->delta_tail + DB_PAGE_BYTES, 0);
+    }
     return db->delta_tail;
 }
 
@@ -6194,6 +6229,7 @@ static void resume_tail(snapshot_stream_t *s)
     b = s->write_buffer;
     /* The buffer still holds the page the last segment wrote. */
     if (!s->db->delta_tail_valid || s->db->delta_tail_number != last) {
+        if (b == s->db->delta_tail) put32(b + DB_PAGE_BYTES, 0);
         if (ds_page_store_read(s->append_store, last, b) != DS_OK) return;
         if (memcmp(b, s->magic, 4) != 0 || get32(b + CRC_OFFSET) != db_crc32(0, b, CRC_OFFSET)) return;
     }
@@ -6377,7 +6413,10 @@ static db_status_t write_raw(db_t *db, ds_page_store_t *wal, const unsigned char
         if (s.pages_seen != w->first + (w->prefix != 0))
             return db_fail(db, DB_CORRUPT, 0, "paged transaction lost its append position");
         if (w->prefix) {
+            /* The writer's head page in the buffer: the kept sum of the
+             * page that was there goes (finish_page). */
             memcpy(s.write_buffer, w->head, DB_PAGE_BYTES);
+            put32(s.write_buffer + DB_PAGE_BYTES, 0);
             s.page = s.write_buffer;
             s.number = w->first;
             s.position = w->prefix;

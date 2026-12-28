@@ -2195,6 +2195,7 @@ void db_query_stats_reset(db_t *db);
 void db_query_stats_free(db_t *db);
 unsigned long db_crc32(unsigned long crc, const void *data, size_t size);
 unsigned long db_crc32_zeros(unsigned long crc, size_t size);
+unsigned long db_crc32_combine(unsigned long a, unsigned long b, size_t b_size);
 /* A transaction's SETs: each changed setting's value before the first
  * and after the last plain (not LOCAL) one. */
 typedef struct db_settings_saved {

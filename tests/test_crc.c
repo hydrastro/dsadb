@@ -1,7 +1,8 @@
 /* crc.c's CRC-32: the check value of "123456789", and db_crc32_zeros
  * against db_crc32 over the zeros it skips: every length a page's tail
  * can have, longer runs too, after random bytes and from any register,
- * and chained (make test-crc). */
+ * and chained; and db_crc32_combine against the sum of both parts at once
+ * (make test-crc). */
 #include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,17 @@ int main(void)
         /* In two steps, the same. */
         CHECK(db_crc32_zeros(db_crc32_zeros(crc, tail / 3), tail - tail / 3) == db_crc32(crc, zeros, tail));
         checks += 2;
+    }
+    /* A then B from their sums: zlib's crc32_combine. */
+    for (i = 0; i < 3000; i++) {
+        size_t a_size, b_size;
+        seed = seed * 1103515245UL + 12345UL;
+        a_size = (seed >> 8) % 5000;
+        seed = seed * 1103515245UL + 12345UL;
+        b_size = (seed >> 8) % 5000;
+        CHECK(db_crc32_combine(db_crc32(0, buf, a_size), db_crc32(0, buf + a_size, b_size), b_size) ==
+              db_crc32(0, buf, a_size + b_size));
+        checks++;
     }
     printf("crc: %lu checks\n", checks);
     return 0;
