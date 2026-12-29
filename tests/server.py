@@ -2856,6 +2856,30 @@ def temporary_tables(psycopg, server):
     check(c.execute("SELECT * FROM tt").fetchall(), [(100,)], "dropped: the permanent one again")
     c.execute("DROP TABLE tt")
     c.close()
+    # PostgreSQL's TEMP VIEW and TEMP SEQUENCE: the session's too.
+    a = psycopg.connect(server.dsn(), autocommit=True)
+    b = psycopg.connect(server.dsn(), autocommit=True)
+    a.execute("CREATE TABLE tv_base (k INTEGER)")
+    a.execute("INSERT INTO tv_base VALUES (1)")
+    a.execute("CREATE TEMP SEQUENCE ts")
+    a.execute("CREATE TEMP TABLE tt2 (x INTEGER)")
+    a.execute("INSERT INTO tt2 VALUES (7)")
+    a.execute("CREATE TEMP VIEW tv AS SELECT k * 2 AS d, (SELECT x FROM tt2) AS x FROM tv_base")
+    check(a.execute("SELECT nextval('ts'), nextval('ts')").fetchall(), [(1, 2)], "a temporary sequence")
+    check(a.execute("SELECT * FROM tv").fetchall(), [(2, 7)], "a temporary view over a temporary table")
+    b.execute("CREATE TEMP SEQUENCE ts START 100")
+    b.execute("CREATE OR REPLACE TEMP VIEW tv AS SELECT k * 3 AS d FROM tv_base")
+    check(b.execute("SELECT nextval('ts')").fetchall(), [(100,)], "another session's sequence")
+    check(b.execute("SELECT * FROM tv").fetchall(), [(3,)], "another session's view")
+    check(a.execute("SELECT nextval('ts')").fetchall(), [(3,)], "the first session's sequence")
+    a.close()
+    b.close()
+    time.sleep(0.3)
+    c = psycopg.connect(server.dsn(), autocommit=True)
+    check(c.execute("SELECT count(*) FROM pg_class WHERE relname IN ('ts', 'tv')").fetchall(), [(0,)],
+          "temporary views and sequences left with their sessions")
+    c.execute("DROP TABLE tv_base")
+    c.close()
 
 
 def tls(psycopg, program):

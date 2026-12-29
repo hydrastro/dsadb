@@ -3065,6 +3065,11 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         /* CREATE SEQUENCE: a catalog entry with no columns or rows. */
         status = db_create_sequence(s->db, s->table_name, s->sequence_def, &change->table);
         if (status == DB_OK) change->name = change->table->name;
+        /* CREATE TEMP SEQUENCE: the session's, never stored. */
+        if (status == DB_OK && s->temporary) {
+            change->table->temporary = s->temporary;
+            s->db->session_temporaries = 1;
+        }
         return status;
     }
     check_count = ds_vec_size(&s->check_defs);

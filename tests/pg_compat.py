@@ -1356,6 +1356,53 @@ def computed_defaults(dsadb, work):
     db.close()
 
 
+def statement_forms(dsadb, work):
+    """PostgreSQL's INSERT INTO t AS alias, read by ON CONFLICT's DO UPDATE
+    and RETURNING; MERGE's INSERT DEFAULT VALUES; CREATE [OR REPLACE] TEMP
+    VIEW and TEMP SEQUENCE, gone with the connection. Results PostgreSQL
+    17's."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE ict (key int PRIMARY KEY, fruit text, n int DEFAULT 0)", [])
+    case(db, "INSERT INTO ict AS i VALUES (1, 'apple', 0)", [])
+    case(db, "INSERT INTO ict AS i VALUES (1, 'pear', 0) ON CONFLICT (key) DO UPDATE SET fruit = i.fruit || '+' "
+             "|| excluded.fruit, n = i.n + 1", [])
+    case(db, "INSERT INTO ict AS i (key, fruit) VALUES (1, 'kiwi') ON CONFLICT (key) DO UPDATE SET n = i.n + 10 "
+             "WHERE i.n < 5 RETURNING i.key, i.n, i.fruit", [(1, 11, "apple+pear")])
+    case(db, "INSERT INTO ict AS i VALUES (1, 'fig', 0) ON CONFLICT (key) DO UPDATE SET n = ict.n", "unknown")
+    case(db, "CREATE TABLE md (k int, v text DEFAULT 'none', n int DEFAULT 5)", [])
+    case(db, "MERGE INTO md USING (VALUES (1)) AS s(k) ON md.k = s.k WHEN NOT MATCHED THEN INSERT DEFAULT VALUES",
+         [])
+    case(db, "SELECT * FROM md", [(None, "none", 5)])
+    # SELECT ... INTO a new table, as CREATE TABLE AS; ORDER BY ... USING; type 'literal'.
+    case(db, "SELECT key, fruit INTO TABLE si1 FROM ict WHERE key = 1", [])
+    case(db, "SELECT * FROM si1", [(1, "apple+pear")])
+    case(db, "WITH x AS (SELECT key FROM ict) SELECT count(*) AS c INTO TEMP si2 FROM x", [])
+    case(db, "SELECT * FROM si2", [(1,)])
+    case(db, "SELECT k INTO si3 FROM (VALUES (1), (2)) AS v(k) UNION SELECT 7", [])
+    case(db, "SELECT k FROM si3 ORDER BY k USING >", [(7,), (2,), (1,)])
+    case(db, "SELECT char 'c' = char 'c', name 'n s' = name 'n s ', name 'abc' || 'd'", [(True, False, "abcd")])
+    db.close()
+    path = os.path.join(work, "temporary_views")
+    db = dsadb.connect(live=path)
+    case(db, "CREATE TABLE tb (a int)", [])
+    case(db, "INSERT INTO tb VALUES (1), (2)", [])
+    case(db, "CREATE TEMP TABLE tt (x int)", [])
+    case(db, "INSERT INTO tt VALUES (10)", [])
+    case(db, "CREATE TEMP VIEW tv AS SELECT a + (SELECT x FROM tt) AS b FROM tb", [])
+    case(db, "SELECT * FROM tv ORDER BY b", [(11,), (12,)])
+    case(db, "CREATE OR REPLACE TEMP VIEW tv AS SELECT a * 2 AS b FROM tb", [])
+    case(db, "SELECT * FROM tv ORDER BY b", [(2,), (4,)])
+    case(db, "CREATE TEMPORARY SEQUENCE ts START 5", [])
+    case(db, "SELECT nextval('ts'), nextval('ts')", [(5, 6)])
+    case(db, "CREATE VIEW sv AS SELECT x FROM tt", "cannot read a temporary table")
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "SELECT * FROM tb ORDER BY a", [(1,), (2,)])
+    case(db, "SELECT * FROM tv", "unknown table")
+    case(db, "SELECT nextval('ts')", "unknown sequence")
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -1745,6 +1792,7 @@ def main():
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)
+        statement_forms(dsadb, work)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

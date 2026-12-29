@@ -1823,7 +1823,8 @@ static int mysql_interval(parser_t *p, db_expr_t *expr)
 static int typed_literal(parser_t *p, db_expr_t *expr)
 {
     static const char *const words[] = {
-        "text", "varchar", "bpchar", "numeric", "decimal", "int", "integer", "int2", "int4", "int8", "smallint",
+        "text", "varchar", "bpchar", "char", "name", "numeric", "decimal", "int", "integer", "int2", "int4", "int8",
+        "smallint",
         "bigint", "real", "float4", "float8", "boolean", "bool", "json", "jsonb", "uuid", "bytea", "inet", "cidr",
         "macaddr", "macaddr8", NULL
     };
@@ -9306,6 +9307,19 @@ static char *recursive_view(parser_t *p, size_t begin)
     return text;
 }
 
+/* The object's name; a session's temporary one, unqualified, in its own
+ * namespace, as create_table names its tables. */
+static void session_temporary_name(parser_t *p, int view)
+{
+    parser_t look;
+    int qualified;
+    look = *p;
+    (void)qualified_name(&look, NULL, &qualified);
+    p->stmt->table_name = object_name(p, view);
+    if (p->status == DB_OK && p->stmt->temporary && p->stmt->db->temp_id && p->stmt->table_name && !qualified)
+        p->stmt->table_name = temp_key(p, db_bare_name(p->stmt->table_name));
+}
+
 static void create_view(parser_t *p, int recursive)
 {
     db_column_t column;
@@ -9315,7 +9329,8 @@ static void create_view(parser_t *p, int recursive)
     size_t begin, end, i;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
-    p->stmt->db->defining = 1;
+    /* A stored view reads no temporary table; a temporary one may. */
+    if (!p->stmt->temporary) p->stmt->db->defining = 1;
     check = NULL;
     if (!p->stmt->or_replace && keyword(p, "if")) {
         advance(p);
@@ -9323,7 +9338,7 @@ static void create_view(parser_t *p, int recursive)
         expect_keyword(p, "exists");
         p->stmt->if_not_exists = 1;
     }
-    p->stmt->table_name = object_name(p, 1);
+    session_temporary_name(p, 1);
     if (p->stmt->or_replace) p->replacing = p->stmt->table_name;
     memset(&column, 0, sizeof(column));
     if (p->token == TK_LPAREN) {
@@ -10388,7 +10403,7 @@ static void create_sequence(parser_t *p)
         expect_keyword(p, "exists");
         p->stmt->if_not_exists = 1;
     }
-    p->stmt->table_name = object_name(p, 0);
+    session_temporary_name(p, 0);
     p->stmt->sequence_def = new_sequence_def(p);
     if (p->stmt->sequence_def) sequence_options(p, p->stmt->sequence_def, 0, 0);
 }
@@ -12541,6 +12556,9 @@ static void insert_rows(parser_t *p)
     through_view(p);
     row_security_write(p, DB_RLS_INSERT, 0);
     partition_write(p);
+    /* PostgreSQL's INSERT INTO t AS alias: the name ON CONFLICT's DO UPDATE
+     * and RETURNING read the target's row by, in the table's place. */
+    if (p->status == DB_OK && take_keyword(p, "as")) p->stmt->alias = identifier(p);
     if (p->token == TK_LPAREN) {
         db_target_t target;
         advance(p);
@@ -19177,6 +19195,7 @@ static db_derived_t *waldir_source(parser_t *p, char **alias)
 
 static int srf_name(const parser_t *p);
 static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out);
+
 static int json_table_follows(const parser_t *p);
 static db_derived_t *json_table_source(parser_t *p, char **alias_out);
 
@@ -19906,7 +19925,13 @@ static void order_clause(parser_t *p)
             if (!key.expr) return;
         }
         key.descending = take_keyword(p, "desc");
-        if (!key.descending) take_keyword(p, "asc");
+        if (!key.descending && take_keyword(p, "using")) {
+            /* PostgreSQL's USING < (ascending) or USING > (descending). */
+            if (p->token == TK_GT || p->token == TK_GE) key.descending = 1;
+            else if (p->token != TK_LT && p->token != TK_LE)
+                parse_fail(p, DB_SYNTAX, "ORDER BY USING takes < or >");
+            advance(p);
+        } else if (!key.descending) take_keyword(p, "asc");
         if (take_keyword(p, "nulls")) {
             key.nulls_first = take_keyword(p, "first");
             if (!key.nulls_first) expect_keyword(p, "last");
@@ -23722,6 +23747,10 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
                 advance(p);
             }
             expect(p, TK_RPAREN);
+        } else if (take_keyword(p, "default")) {
+            /* INSERT DEFAULT VALUES: every column its default. */
+            expect_keyword(p, "values");
+            return;
         }
         expect_keyword(p, "values");
         expect(p, TK_LPAREN);
@@ -25809,6 +25838,74 @@ static int outfile_statement(parser_t *p)
     if (b.failed) { db_free(b.db, b.data); p->status = db_alloc_error(b.db); return 1; }
     copy_query(p, c, b.data);
     db_free(b.db, b.data);
+    if (p->status == DB_OK) *p = look;
+    return 1;
+}
+
+/* PostgreSQL's SELECT ... INTO [TEMP | TEMPORARY | UNLOGGED] [TABLE] name
+ * FROM ..., outside a routine: CREATE TABLE name AS the query without
+ * INTO. 0 when the query has no such clause. */
+static int select_into_statement(parser_t *p)
+{
+    parser_t look, q;
+    text_buffer_t b;
+    size_t depth, into, name_start, name_end, after, end;
+    int temporary;
+    if (p->in_function) return 0;
+    look = *p;
+    depth = 0;
+    into = 0;
+    while (look.status == DB_OK && look.token != TK_END && !(look.token == TK_SEMI && !depth)) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && depth) depth--;
+        else if (!depth && (keyword(&look, "from") || keyword(&look, "insert") || keyword(&look, "update") ||
+                            keyword(&look, "delete") || keyword(&look, "merge")))
+            return 0;
+        else if (!depth && keyword(&look, "into")) {
+            into = look.start;
+            break;
+        }
+        advance(&look);
+    }
+    if (!into || look.status != DB_OK) return 0;
+    advance(&look);
+    if (look.token != TK_NAME || keyword(&look, "outfile") || keyword(&look, "dumpfile")) return 0;
+    temporary = take_keyword(&look, "temporary") || take_keyword(&look, "temp");
+    if (!temporary) take_keyword(&look, "unlogged");
+    take_keyword(&look, "table");
+    if (look.token != TK_NAME) return 0;
+    name_start = look.start;
+    while (look.status == DB_OK && look.token == TK_NAME) {
+        advance(&look);
+        if (look.token != TK_DOT) break;
+        advance(&look);
+    }
+    name_end = look.start;
+    after = look.start;
+    while (look.status == DB_OK && look.token != TK_END && !(look.token == TK_SEMI && !depth)) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && depth) depth--;
+        advance(&look);
+    }
+    end = look.start;
+    if (look.status != DB_OK) { p->status = look.status; return 1; }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, temporary ? "CREATE TEMP TABLE " : "CREATE TABLE ");
+    text_add(&b, p->sql + name_start, name_end - name_start);
+    text_put(&b, " AS ");
+    text_add(&b, p->sql + p->start, into - p->start);
+    text_put(&b, " ");
+    text_add(&b, p->sql + after, end - after);
+    if (b.failed) { db_free(b.db, b.data); p->status = db_alloc_error(b.db); return 1; }
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.size = strlen(b.data);
+    q.sql = db_arena_copy(p->stmt, b.data, q.size);
+    db_free(b.db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return 1; }
+    parse_statement(&q);
+    p->status = q.status;
     if (p->status == DB_OK) *p = look;
     return 1;
 }
@@ -28842,6 +28939,7 @@ static void parse_statement(parser_t *pp)
             { p.status = db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query"); return; }
     }
     if (!stmt->explain_only && starts_query(&p) && outfile_statement(&p)) {}
+    else if (!stmt->explain_only && starts_query(&p) && select_into_statement(&p)) {}
     else if (starts_query(&p) || keyword(&p,"values") || p.token == TK_LPAREN) {
         p.with_modify = !stmt->explain_only;
         read_query(&p);
@@ -29272,6 +29370,7 @@ static void parse_statement(parser_t *pp)
                 graph_type_statement(&p, 1, 1);
             } else {
                 int recursive;
+                if (take_keyword(&p, "temporary") || take_keyword(&p, "temp")) stmt->temporary = 3;
                 recursive = take_keyword(&p, "recursive");
                 expect_keyword(&p, "view");
                 if (p.status == DB_OK) create_view(&p, recursive);
@@ -29341,7 +29440,15 @@ static void parse_statement(parser_t *pp)
             /* The standard empties a temporary table at COMMIT unless told
              * otherwise; TEMP tables keep their rows, as elsewhere. */
             stmt->on_commit_delete = stmt->temporary == 1 || stmt->temporary == 2;
-            if (p.status == DB_OK) create_table(&p);
+            /* PostgreSQL's TEMP VIEW and TEMP SEQUENCE: the session's, as its tables. */
+            if (p.status == DB_OK && stmt->temporary == 3 && take_keyword(&p, "view")) create_view(&p, 0);
+            else if (p.status == DB_OK && stmt->temporary == 3 && keyword(&p, "recursive") &&
+                     followed_by(&p, TK_END, "view")) {
+                advance(&p);
+                advance(&p);
+                create_view(&p, 1);
+            } else if (p.status == DB_OK && stmt->temporary == 3 && take_keyword(&p, "sequence")) create_sequence(&p);
+            else if (p.status == DB_OK) create_table(&p);
         }
     }
     else if (!stmt->explain_only && keyword(&p, "declare") && declare_temporary(&p)) {}

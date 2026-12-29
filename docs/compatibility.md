@@ -163,6 +163,17 @@ checks the rows already there at once, so `VALIDATE CONSTRAINT name` has
 nothing left to do (42704 for no such constraint), and `ALTER COLUMN c
 TYPE t USING c::t` (or `CAST(c AS t)`, or `c`) converts as SET DATA TYPE
 does; another USING expression is 0A000.
+PostgreSQL's `INSERT INTO t AS alias` names the target's row for ON
+CONFLICT's DO UPDATE and for RETURNING, in the table's place; MERGE's
+`WHEN NOT MATCHED THEN INSERT DEFAULT VALUES` gives each column its
+default. `SELECT ... INTO [TEMP | UNLOGGED] [TABLE] name FROM ...`,
+outside a routine, is CREATE TABLE name AS the query without INTO.
+`CREATE [OR REPLACE] TEMP VIEW` and `CREATE TEMP SEQUENCE` are the
+session's, as its temporary tables are: never stored, gone with the
+connection, and a temporary view may read a temporary table (a stored
+view may not; PostgreSQL makes such a view temporary). `ORDER BY x USING
+<` sorts ascending and `USING >` descending, and `char 'c'` and `name
+'n'` are typed literals.
 tests/compat.py compares 3,600 writes with SQLite and the date
 functions, TO_HEX and TOP with Python.
 
