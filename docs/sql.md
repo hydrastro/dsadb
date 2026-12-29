@@ -1790,9 +1790,12 @@ statements, or SIGNAL, once the statement's changes and its referential
 actions are done: row triggers for every changed row, including rows that
 cascading foreign keys changed, and statement triggers for the
 statement's own table. Triggers of one timing fire in the order they
-were created, each for all its rows in turn. MERGE fires the triggers of the events its clauses
-cause, and `INSERT ... ON CONFLICT DO UPDATE` runs BEFORE INSERT on every
-proposed row, then BEFORE UPDATE and UPDATE triggers for rows it updates.
+were created, each for all its rows in turn. MERGE fires the triggers of
+the events its clauses cause, and `INSERT ... ON CONFLICT DO UPDATE`
+runs BEFORE INSERT on every proposed row, then BEFORE UPDATE and UPDATE
+triggers for rows it updates. As in PostgreSQL, a statement trigger for
+several events fires once for each of them such a statement can cause:
+INSERT, UPDATE, DELETE before it, DELETE, UPDATE, INSERT after it.
 `UPDATE OF columns` fires when the SET list names one of them (referential
 actions count as naming their columns).
 

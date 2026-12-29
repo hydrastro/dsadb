@@ -885,11 +885,31 @@ db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_ro
     return DB_OK;
 }
 
-/* The event a statement trigger fires for: the first of the trigger's
- * the statement has (an upsert's INSERT). */
-static int first_event(int events)
+/* The events a statement trigger fires for: those of its events the
+ * statement's clauses can cause (an upsert's INSERT and UPDATE, MERGE's),
+ * UPDATE when its SET names one of the trigger's UPDATE OF columns. */
+static int statement_fires(const trigger_run_t *r, int events, const unsigned char *assigned)
 {
-    return events & DB_EVENT_INSERT ? DB_EVENT_INSERT : events & DB_EVENT_UPDATE ? DB_EVENT_UPDATE : DB_EVENT_DELETE;
+    events &= r->def->events;
+    if ((events & DB_EVENT_UPDATE) && !fires_for_columns(r->def, r->subject, assigned)) events &= ~DB_EVENT_UPDATE;
+    return events;
+}
+
+/* A statement trigger fires once for each of those events, as
+ * PostgreSQL's do: INSERT, UPDATE, DELETE before the statement, DELETE,
+ * UPDATE, INSERT after it. */
+static db_status_t fire_statement(db_t *db, trigger_run_t *r, int events, int before)
+{
+    static const int order[2][3] = { { DB_EVENT_DELETE, DB_EVENT_UPDATE, DB_EVENT_INSERT },
+                                     { DB_EVENT_INSERT, DB_EVENT_UPDATE, DB_EVENT_DELETE } };
+    db_status_t status;
+    int i;
+    for (i = 0; i < 3; i++) {
+        if (!(events & order[before != 0][i])) continue;
+        status = fire(db, r, order[before != 0][i], NULL, NULL);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
 }
 
 db_status_t db_trigger_statement(db_stmt_t *s, int before)
@@ -897,18 +917,18 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before)
     trigger_run_t *r;
     unsigned char assigned[DB_MAX_COLUMNS / 8];
     db_status_t status;
-    int events;
+    int events, fired;
     if (!s->triggers) return DB_OK;
     events = statement_events(s, assigned);
     for (r = s->triggers->runs; r; r = r->next) {
         if (r->subject != s->table || !fires_now(s->triggers, r->entry)) continue;
         status = loaded(s->db, r);
         if (status != DB_OK) return status;
-        if (r->def->row || r->def->before != before || !(r->def->events & events)) continue;
-        if ((r->def->events & events) == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned))
-            continue;
+        if (r->def->row || r->def->before != before) continue;
+        fired = statement_fires(r, events, assigned);
+        if (!fired) continue;
         status = prepare_run(s->db, r);
-        if (status == DB_OK) status = fire(s->db, r, first_event(r->def->events & events), NULL, NULL);
+        if (status == DB_OK) status = fire_statement(s->db, r, fired, before);
         if (status != DB_OK) {
             trigger_error(s->db, r);
             return status;
@@ -1053,12 +1073,12 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
         if (status != DB_OK) break;
         if (r->def->before) continue;
         if (!r->def->row) {
-            if (r->subject != s->table || !(r->def->events & events)) continue;
-            if ((r->def->events & events) == DB_EVENT_UPDATE && !fires_for_columns(r->def, r->subject, assigned))
-                continue;
+            int fired;
+            fired = r->subject == s->table ? statement_fires(r, events, assigned) : 0;
+            if (!fired) continue;
             status = prepare_run(db, r);
             if (status == DB_OK) status = fill_transitions(db, r, mark, end);
-            if (status == DB_OK) status = fire(db, r, first_event(r->def->events & events), NULL, NULL);
+            if (status == DB_OK) status = fire_statement(db, r, fired, 0);
         } else {
             int first;
             first = 1;

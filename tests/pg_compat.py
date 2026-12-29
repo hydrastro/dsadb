@@ -1885,6 +1885,47 @@ def merge_by_source(dsadb):
     db.close()
 
 
+def statement_trigger_events(dsadb):
+    """A statement trigger for several events fires once for each event a
+    MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
+    (BEFORE: INSERT, UPDATE, DELETE; AFTER: DELETE, UPDATE, INSERT)."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE tgt (id integer PRIMARY KEY, v integer, w integer)")
+    q("CREATE TABLE src (id integer, v integer)")
+    q("CREATE TABLE log (n serial, what text)")
+    q("INSERT INTO tgt VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (5, 5, 5)")
+    q("INSERT INTO src VALUES (2, 20), (4, 40), (5, 50)")
+    q("CREATE FUNCTION strg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (what) "
+      "VALUES (TG_NAME || ' ' || TG_WHEN || ' ' || TG_OP); RETURN NULL; END $$")
+    q("CREATE TRIGGER a AFTER INSERT OR UPDATE OR DELETE ON tgt FOR EACH STATEMENT EXECUTE FUNCTION strg()")
+    q("CREATE TRIGGER c AFTER UPDATE OF w ON tgt FOR EACH STATEMENT EXECUTE FUNCTION strg()")
+
+    def log(sql, want):
+        q(sql)
+        check([w for (w,) in q("SELECT what FROM log ORDER BY n")], want, sql)
+        q("DELETE FROM log")
+    log("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED AND t.id = 2 THEN UPDATE SET v = s.v "
+        "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v, 0)",
+        ["a AFTER DELETE", "a AFTER UPDATE", "a AFTER INSERT"])
+    log("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET w = 9 "
+        "WHEN NOT MATCHED BY SOURCE THEN DELETE", ["a AFTER DELETE", "a AFTER UPDATE", "c AFTER UPDATE"])
+    log("INSERT INTO tgt VALUES (2, 0, 0), (7, 7, 7) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        ["a AFTER UPDATE", "a AFTER INSERT"])
+    log("INSERT INTO tgt VALUES (2, 0, 0), (8, 8, 8) ON CONFLICT (id) DO NOTHING", ["a AFTER INSERT"])
+    log("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING", [])
+    # BEFORE: the DELETE event's trigger runs only for a MERGE that can
+    # delete.
+    q("CREATE FUNCTION btrg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF TG_OP = 'DELETE' THEN "
+      "RAISE EXCEPTION 'before delete'; END IF; RETURN NULL; END $$")
+    q("CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON tgt FOR EACH STATEMENT EXECUTE FUNCTION btrg()")
+    case(db, "MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 "
+             "WHEN NOT MATCHED BY SOURCE THEN DELETE", "before delete")
+    log("MERGE INTO tgt t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 0",
+        ["a AFTER UPDATE"])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -2744,6 +2785,7 @@ def main():
         builtin_functions(dsadb)
         merge_returning(dsadb)
         merge_by_source(dsadb)
+        statement_trigger_events(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)
