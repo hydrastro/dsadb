@@ -3196,14 +3196,21 @@ static int maintenance_config(db_config_t *config, Py_ssize_t memory, PyObject *
 {
     db_config_init(config);
     if (memory >= 0) config->memory_limit = (size_t)memory;
-    if (secondary != Py_None) {
-        if (!PyBool_Check(secondary)) {
-            PyErr_SetString(PyExc_TypeError, "paged_secondary must be True, False or None");
-            return 0;
-        }
+    if (secondary == Py_None) return 1;
+    if (PyBool_Check(secondary)) {
         config->paged_secondary = secondary == Py_True;
+        return 1;
     }
-    return 1;
+    /* The setting's names: on (lists), entries, off. */
+    if (PyUnicode_Check(secondary)) {
+        if (PyUnicode_CompareWithASCIIString(secondary, "on") == 0) config->paged_secondary = 1;
+        else if (PyUnicode_CompareWithASCIIString(secondary, "entries") == 0) config->paged_secondary = 2;
+        else if (PyUnicode_CompareWithASCIIString(secondary, "off") == 0) config->paged_secondary = 0;
+        else secondary = NULL;
+        if (secondary) return 1;
+    }
+    PyErr_SetString(PyExc_TypeError, "paged_secondary must be True, False, None, 'on', 'entries' or 'off'");
+    return 0;
 }
 
 static PyObject *dsadb_compact_paged(PyObject *self, PyObject *args, PyObject *kwargs)

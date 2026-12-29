@@ -719,7 +719,7 @@ static void usage(FILE *out)
         "  --vacuum-indexed  compact a live database and build an index after SQL\n",
         "  --rebuild-live-index  rebuild a closed database's index from a compacted base\n",
         "  --compact-paged   compact a closed live database and build a new index\n",
-        "                    both offline builds accept --set paged_secondary=on|off\n",
+        "                    both offline builds accept --set paged_secondary=on|entries|off\n",
         "  --memory-limit BYTES  --buffer-pool BYTES  --sort-memory BYTES  --temp-dir DIR\n",
         "  --set NAME=VALUE  an engine setting, as SET does it\n",
         "  --timeout-ms MS   each statement's time limit\n",
@@ -1231,6 +1231,7 @@ int main(int argc, char **argv)
                 !strcasecmp(value, "yes") || !strcmp(value, "1")) config.paged_secondary = 1;
             else if (!strcasecmp(value, "off") || !strcasecmp(value, "false") ||
                      !strcasecmp(value, "no") || !strcmp(value, "0")) config.paged_secondary = 0;
+            else if (!strcasecmp(value, "entries")) config.paged_secondary = 2;
             else goto usage;
         }
         if (rebuild_index == 2) {

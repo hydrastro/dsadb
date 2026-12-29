@@ -115,8 +115,10 @@ typedef struct db_config {
      * memory_limit. */
     size_t buffer_pool_size;
     /* Initial paged_secondary setting, including offline index builds.
-     * -1 uses the build default, 0 selects v1, 1 selects v2. Reading
-     * an index always uses its header to determine the actual format. */
+     * -1 uses the build default (posting lists), 0 selects v1 (no
+     * postings), 1 posting lists, 2 a tree entry for each posting (v2
+     * and the versions before lists). Reading an index always uses its
+     * header to determine the actual format. */
     int paged_secondary;
     /* An encrypted live store: the key, any bytes (a passphrase). A
      * directory made with a key is encrypted, each page sealed with

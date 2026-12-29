@@ -63,8 +63,8 @@ SELECT k FROM account WHERE k < 97003 ORDER BY k DESC LIMIT 5;
 SELECT MIN(k), MAX(k) FROM account;
 ```
 
-To build or retain a v2 sidecar with secondary integer keys, pass
-`--set paged_secondary=on` to the offline operation. See
+An offline operation builds a sidecar with secondary keys' posting
+lists by default; pass `--set paged_secondary=off` for a v1 one. See
 [offline builds](paged-secondary.md#offline-builds) for format selection,
 downgrades and the equivalent C and Python calls.
 

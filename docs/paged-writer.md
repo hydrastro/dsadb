@@ -409,16 +409,16 @@ WAL frame directory. The operation reads the whole logical database.
 ```
 
 Python exposes `dsadb.compact_paged(directory, memory_limit=16777216)`.
-C uses `db_compact_paged(&config, directory, NULL, &stats)`.
-To include [secondary integer keys](paged-secondary.md#offline-builds)
-in the output, pass `--set paged_secondary=on`, the Python keyword
-`paged_secondary=True` or the C field `config.paged_secondary = 1`.
-The same options apply to offline index rebuilds.
-If keeping an archive, supply its directory with `--archive DIR` on
-**every** writing command including compaction, the Python `archive`
-keyword or the third C argument. This preserves the compaction record
-between earlier and later edits. The archive follows the normal DSADB
-archive policy. See the [recovery guide](server.md).
+C uses `db_compact_paged(&config, directory, NULL, &stats)`. The output
+includes [secondary keys' postings](paged-secondary.md#offline-builds)
+by default; to leave them out, pass `--set paged_secondary=off`, the
+Python keyword `paged_secondary=False` or the C field
+`config.paged_secondary = 0`. The same options apply to offline index
+rebuilds. If keeping an archive, supply its directory with `--archive
+DIR` on **every** writing command including compaction, the Python
+`archive` keyword or the third C argument. This preserves the compaction
+record between earlier and later edits. The archive follows the normal
+DSADB archive policy. See the [recovery guide](server.md).
 
 The compactor takes the directory lock, replays the store and checks its
 integrity. A checkpoint puts a stable input image in the data file.

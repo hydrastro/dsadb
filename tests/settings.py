@@ -57,7 +57,7 @@ def scoping(dsadb):
     db = dsadb.connect()
     check(show(db, "synchronous_commit"), "on", "default")
     check(show(db, "checkpoint_pages"), "1024", "default")
-    check(show(db, "paged_secondary"), "off", "version 1 indexes by default")
+    check(show(db, "paged_secondary"), "on", "posting lists by default")
     check(show(db, "paged_bigint_keys"), "on", "BIGINT-keyed tables in wide indexes by default")
     check(show(db, "paged_secondary_types"), "on", "typed postings by default")
     check(show(db, "paged_text_postings"), "on", "lexeme postings by default")

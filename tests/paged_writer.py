@@ -381,7 +381,9 @@ def guards(root):
     path = root / "guard"
     cli(path, "CREATE TABLE t(k INT PRIMARY KEY,v INT UNIQUE)")
     cli(path, "SELECT 1", "--paged-write", fail=True)
-    cli(path, "VACUUM (INDEXED)")
+    # Without postings (paged_secondary off), the UNIQUE key is a
+    # resident writer's.
+    cli(path, "SET paged_secondary = off; VACUUM (INDEXED)")
     cli(path, "INSERT INTO t VALUES(1,2)", "--paged-write", fail=True)
     cli(path, "SELECT 1", "--paged", "--paged-write", fail=True)
     cli(path, "CREATE TABLE child(v INT REFERENCES t(k)); VACUUM (INDEXED)")

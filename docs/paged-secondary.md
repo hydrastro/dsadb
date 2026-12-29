@@ -4,10 +4,12 @@ This is an experimental first part of S04. An equality, a range or an IN
 list on a single indexed column can find the matching base rows directly
 through the DSA paged B+ tree: an INTEGER or SMALLINT column, and a
 BIGINT, DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE, DOUBLE PRECISION, TEXT
-or BYTEA one ([typed keys](#typed-keys)). The setting defaults to off.
-`on` builds [posting lists](#posting-lists), a few bytes a row, and
-`entries` a tree entry for each row, as before them. Enable it on both
-the producer and the querying connection, before preparing statements.
+or BYTEA one ([typed keys](#typed-keys)). The setting defaults to `on`,
+[posting lists](#posting-lists) of a few bytes a row; `entries` builds
+a tree entry for each row, as before lists, and `off` no postings (build
+option `DSADB_DEFAULT_PAGED_SECONDARY`: 1, 2 or 0). The producer's
+setting decides the image and the querying connection's whether its
+plans read postings; set it before preparing statements.
 
 ## Try it on a disposable snapshot
 
@@ -77,10 +79,11 @@ instead ([posting lists](#posting-lists)).
   works, single-column or composite, including NULLS NOT DISTINCT.
   The other [paged writer restrictions](paged-writer.md) still apply.
   ON CONFLICT on tables with a secondary UNIQUE key needs a resident writer.
-- Rebuild a live base with --set paged_secondary=on --vacuum-indexed.
-  This is a real vacuum with the history and replication effects described
-  in [live storage](live-storage.md). Test on a disposable directory.
-  For a closed store, use one of the offline operations below.
+- Rebuild a live base with --vacuum-indexed (the setting is on by
+  default). This is a real vacuum with the history and replication
+  effects described in [live storage](live-storage.md). Test on a
+  disposable directory. For a closed store, use one of the offline
+  operations below.
 
 ## Typed keys
 
@@ -330,10 +333,11 @@ existing slot map, and reopen rebuilds it from the log.
 
 ## Offline builds
 
-Pass the setting on **each** maintenance invocation. The default build
-writes v1 when the setting is omitted, even if the previous index was v2.
-Both versions remain readable. The on-disk header selects the input
-layout independently of the requested output.
+The default build writes posting lists when the setting is omitted,
+whatever the previous index was: pass `--set paged_secondary=off` (v1)
+or `entries` on **each** maintenance invocation that should write
+another format. Every version remains readable. The on-disk header
+selects the input layout independently of the requested output.
 
 ~~~sh
 "$bin" --database "$dir/live" --rebuild-live-index --set paged_secondary=on
@@ -355,11 +359,12 @@ Include the archive option if the store uses one.
 ~~~
 
 Python exposes the keyword-only argument `paged_secondary` on
-`dsadb.rebuild_live_index` and `dsadb.compact_paged`. Use True for v2,
-False for v1 or None for the build default. In C, call
-`db_config_init(&config)`, then set `config.paged_secondary` to 1, 0
-or the default -1. This initializes the setting on ordinary connections
-as well. The size-aware C entry points still accept older configurations.
+`dsadb.rebuild_live_index` and `dsadb.compact_paged`: True or `"on"` for
+posting lists, `"entries"`, False or `"off"` for v1, or None for the
+build default. In C, call `db_config_init(&config)`, then set
+`config.paged_secondary` to 1, 2, 0 or the default -1. This initializes
+the setting on ordinary connections as well. The size-aware C entry
+points still accept older configurations.
 
 ## Format and recovery
 
@@ -368,8 +373,8 @@ the index holds a table keyed by BIGINT ([the wide
 layout](paged-writer.md#bigint-keys), 3 without the setting), 6 and 8
 with [typed keys](#typed-keys), 17 and later with [lexeme
 postings](#text-search), and 33 to 64 with [posting
-lists](#posting-lists) ([their layout](indexed-snapshots.md#posting-lists)).
-Version 1 remains the default. DSDB
+lists](#posting-lists) ([their layout](indexed-snapshots.md#posting-lists)),
+the default; with the setting off, version 1. DSDB
 rows, DSDL records and WAL bytes are unchanged. All versions open with
 either setting in the new reader. Old binaries
 reject a v2 snapshot and ignore a v2 live sidecar. Keep the old image until

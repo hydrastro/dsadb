@@ -264,15 +264,21 @@ privileges and policies and ranks exactly.
   term by reading every row's page, and whole-table sums and filters run
   one and a half to under three times slower than SQLite's file does
   (two to three and a half before a row's simple cells were read where
-  they lie in their page). Counts of
-  a primary key interval come from the key map
-  ([indexed snapshots](indexed-snapshots.md#what-uses-the-tree)), four
-  times faster than SQLite's file at 64 keys of 100,000, and point reads
-  match it now that a reader keeps the index's pages. With
-  `paged_secondary` on at the writer and the reader, the rare term comes
-  from its postings instead, for about twice the file and many times the
-  build. Left: row reads grouped by page, a cheaper secondary build, and
-  then the default.
+  they lie in their page). Counts of a primary key interval come from
+  the key map ([indexed
+  snapshots](indexed-snapshots.md#what-uses-the-tree)), four times
+  faster than SQLite's file at 64 keys of 100,000, and point reads match
+  it now that a reader keeps the index's pages. With `paged_secondary`
+  on, the default now, the rare term comes from its postings instead:
+  [posting lists](paged-secondary.md#posting-lists) of a few bytes a
+  row; for 20,000 documents, an image 1.1 times as large as one without
+  postings, built in 2.5 times the time, where an entry for each posting
+  made it 3.4 times as large and took 45 times. Rows are read in page
+  order, each page once, and a seek that would read more rows than a
+  scan scans. A [count](paged-secondary.md#counts) of an equality, a
+  range, an IN list or a text search comes from the postings: of a rare
+  term in 6.7 µs where SQLite's FTS5 takes 12.1, of 12,987 rows of a
+  million in 6.3 µs where SQLite takes 259.
 
 ### Server and replication
 

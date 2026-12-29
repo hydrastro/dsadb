@@ -21,6 +21,7 @@ spec = importlib.util.spec_from_file_location("dsadb", MODULE)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 ON = ("--set", "paged_secondary=on")
+OFF = ("--set", "paged_secondary=off")
 PLAN = "PAGED B+ TREE USING SECONDARY KEY"
 PAGE = 4096
 SETUP = """
@@ -65,7 +66,7 @@ def version(path):
 
 def snapshots(folder):
     old, new = folder / "old.dsix", folder / "new.dsix"
-    run("--save-indexed", old, sql=SETUP)
+    run("--save-indexed", old, *OFF, sql=SETUP)
     run("--load", old, "--save-indexed", new, *ON, sql="SELECT 1")
     # note TEXT has an index: typed postings (paged_secondary_types) in
     # posting lists, v38.
@@ -74,8 +75,10 @@ def snapshots(folder):
     run(*query, "--integrity-check")
     run("--load", old, "--paged", *ON, "--integrity-check")
     assert PLAN not in run("--load", old, "--paged", *ON, sql="EXPLAIN " + POINT).stdout
-    assert PLAN not in run(*query, sql="EXPLAIN " + POINT).stdout
+    assert PLAN not in run(*query, *OFF, sql="EXPLAIN " + POINT).stdout
     assert PLAN in run(*query, *ON, sql="EXPLAIN " + POINT).stdout
+    # Posting lists are the default.
+    assert PLAN in run(*query, sql="EXPLAIN " + POINT).stdout
     for sql in [
         POINT, "SELECT k FROM t WHERE 41=bucket AND ticket<>-559 ORDER BY ROW_ID()",
         "SELECT k FROM t WHERE bucket=41 ORDER BY ROW_ID() LIMIT 3 OFFSET 2",
@@ -91,12 +94,12 @@ def snapshots(folder):
     ]:
         answer = run("--load", new, sql=sql).stdout
         assert run(*query, *ON, sql=sql).stdout == answer, sql
-        assert run(*query, sql=sql).stdout == answer, sql
+        assert run(*query, *OFF, sql=sql).stdout == answer, sql
     for sql, rows in [(POINT, 8), ("SELECT k FROM t WHERE ticket=0", 1),
                       ("SELECT k FROM t WHERE bucket=888", 0)]:
         hit = run(*query, *ON, "--scan-stats", sql=sql)
         assert counter(hit, "base_rows") == rows, (sql, hit.stderr)
-    assert counter(run(*query, "--scan-stats", sql=POINT), "base_rows") > 1000
+    assert counter(run(*query, *OFF, "--scan-stats", sql=POINT), "base_rows") > 1000
     # Typed postings give a composite index's first column postings too.
     assert PLAN in run(*query, *ON, sql="EXPLAIN SELECT b FROM duo WHERE a=1").stdout
 
@@ -231,7 +234,7 @@ def live(folder):
             run(*base, *ON, "--vacuum-indexed")
             assert PLAN in run(*read, sql="EXPLAIN " + POINT).stdout
         if phase == "rebuild":
-            run(*base, "--rebuild-live-index")
+            run(*base, "--rebuild-live-index", *OFF)
             assert version(store / "dsadb.idx") == (b"DSLI", 1)
             assert PLAN not in run(*read, sql="EXPLAIN " + POINT).stdout
         run(*read, "--integrity-check")
@@ -246,7 +249,7 @@ def maintenance(folder):
     read = (*base, "--paged", *ON)
     write = (*base, "--paged-write", *ON)
     compact, rebuild = "--compact-paged", "--rebuild-live-index"
-    run(*base, "--vacuum-indexed", sql="""
+    run(*base, "--vacuum-indexed", *OFF, sql="""
         CREATE TABLE t(k INT PRIMARY KEY,bucket INT,ticket INT UNIQUE);
         CREATE INDEX ix ON t(bucket);
         INSERT INTO t SELECT value,value%199,-value FROM generate_series(1,1500);
@@ -265,7 +268,7 @@ def maintenance(folder):
         run(*read, "--integrity-check")
         assert run(*read, sql=whole).stdout == rows
         for query in queries:
-            assert (PLAN in run(*read, sql="EXPLAIN " + query).stdout) == (ver == 34), query
+            assert (PLAN in run(*read, sql="EXPLAIN " + query).stdout) == (ver in (2, 34)), query
             assert run(*read, sql=query).stdout == run(*base, sql=query).stdout
 
     before = run(*base, sql=whole).stdout
@@ -275,12 +278,13 @@ def maintenance(folder):
         run(*base, operation, *ON, "--set", "paged_secondary=bad", fails=True)
         run(*base, operation, "--set", "columnar_scans=on", fails=True)
     for operation in (module.compact_paged, module.rebuild_live_index):
-        try:
-            operation(str(store), paged_secondary="off")
-        except TypeError:
-            pass
-        else:
-            raise AssertionError("string converted to true")
+        for wrong in ("sometimes", 1):
+            try:
+                operation(str(store), paged_secondary=wrong)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError(("not a setting's value", wrong))
     assert index.read_bytes() == original
     run(*base, compact, *ON)
     verify(34, before)
@@ -310,6 +314,18 @@ def maintenance(folder):
     verify(34, after)
     module.rebuild_live_index(str(store), paged_secondary=False)
     verify(1, after)
+    # The setting's names; entries are the versions before lists.
+    module.rebuild_live_index(str(store), paged_secondary="entries")
+    verify(2, after)
+    run(*base, compact, "--set", "paged_secondary=entries")
+    verify(2, after)
+    module.compact_paged(str(store), paged_secondary="off")
+    verify(1, after)
+    module.compact_paged(str(store), paged_secondary="on")
+    verify(34, after)
+    module.rebuild_live_index(str(store), paged_secondary=False)
+    run(*base, rebuild)
+    verify(34, after)
     print("offline secondary upgrades, repair, replay and downgrade passed")
 
 
@@ -413,6 +429,7 @@ def writer(folder):
     select = "SELECT ROW_ID(), k,b,u,v FROM t ORDER BY ROW_ID()"
     one = "SELECT ROW_ID(),k,u FROM t WHERE b=? ORDER BY ROW_ID()"
     with module.connect(live=str(store), paged_write=True, write_memory=40) as db:
+        db.execute("SET paged_secondary=off")
         expect(db, "DELETE FROM t", "STATE")
         db.execute("SET paged_secondary=on")
         for sql in ("INSERT INTO t VALUES(1,2,3,4) ON CONFLICT DO NOTHING",
@@ -476,7 +493,7 @@ def writer(folder):
     with module.connect(live=str(store)) as resident:
         assert resident.execute(select) == saved
         expect(resident, "INSERT INTO t VALUES(10,9,2,77)", "CONSTRAINT")
-    run(*base, "--rebuild-live-index")
+    run(*base, "--rebuild-live-index", *OFF)
     run(*base, "--paged-write", *ON, sql="DELETE FROM t", fails=True)
 
 

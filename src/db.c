@@ -87,7 +87,7 @@ db_status_t db_open_sized(const db_config_t *config, size_t size, db_t **out)
     db_config_init(&defaults);
     config = db_config_complete(config, size, &full);
     chosen = config != NULL ? *config : defaults;
-    if (chosen.paged_secondary < -1 || chosen.paged_secondary > 1) return DB_RANGE;
+    if (chosen.paged_secondary < -1 || chosen.paged_secondary > 2) return DB_RANGE;
     if ((chosen.allocate == NULL) != (chosen.release == NULL)) return DB_ERROR;
     if (chosen.allocate == NULL) {
         chosen.allocate = defaults.allocate; chosen.release = defaults.release;

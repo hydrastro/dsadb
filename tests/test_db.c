@@ -8868,14 +8868,15 @@ static void test_config_layout(void)
     /* Through the header: every field, the pool among them. */
     db_config_init(&full);
     CHECK(full.buffer_pool_size == 0 && full.paged_secondary == -1);
-    full.paged_secondary = 2;
+    full.paged_secondary = 3;
     CHECK(db_open(&full, &db) == DB_RANGE && db == NULL);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 3; i++) {
+        static const char *const names[] = {"off", "on", "entries"};
         char value[8];
         full.paged_secondary = (int)i;
         CHECK(db_open(&full, &db) == DB_OK);
         CHECK(db_get_setting(db, "paged_secondary", value, sizeof(value)) == DB_OK);
-        CHECK(strcmp(value, i ? "on" : "off") == 0);
+        CHECK(strcmp(value, names[i]) == 0);
         CHECK(db_close(db) == DB_OK);
     }
     full.buffer_pool_size = 1024 * 1024;
