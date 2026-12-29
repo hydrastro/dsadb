@@ -346,6 +346,40 @@ refuses (22P02). `host`, `masklen`, `family`, `network`, `broadcast`,
 `<<` and `>>` stay shifts). Text written without a cast is kept as
 written, and addresses compare and sort as text.
 
+More of PostgreSQL's built-in functions give what PostgreSQL's give,
+their errors and SQLSTATEs too (`src/builtins.c`):
+
+- `to_regclass`, `to_regtype`, `to_regnamespace`, `to_regrole`,
+  `to_regproc` and `to_regprocedure`: the oid of what the name names, as
+  `'name'::regclass` reads it (unquoted parts in lower case), or NULL
+  when nothing has it, as migrations ask `to_regclass('users') IS NULL`.
+- `clock_timestamp()`, the time at the call, and `timeofday()`, its text
+  (`Mon Dec 28 23:34:10.042333 2026 UTC`).
+- `convert_from(bytes, encoding)` and `convert_to(text, encoding)`
+  between text and UTF8, LATIN1, WIN1252 or SQL_ASCII bytes (22021 for
+  bytes that are no such text, 22P05 for a character the encoding lacks);
+  `get_byte`, `set_byte`, `get_bit` and `set_bit` (bit n of byte n / 8,
+  from the least significant), `bit_count` of bytes, `sha224`, `sha384`
+  and `sha512`, `crc32c`, `uuid_send`, `int2send`, `int4send` and
+  `int8send`.
+- `uuidv7()`, as PostgreSQL 18 makes it (Unix milliseconds, twelve bits
+  of their fraction, each later than the one before), `uuidv4()`,
+  `uuid_extract_version` and `uuid_extract_timestamp` (versions 1 and
+  7). A cast to `uuid` checks its input as PostgreSQL's does (braces,
+  hyphens after any four digits; 22P02 otherwise) and writes it in lower
+  case with its hyphens; a string stored into a uuid column without a
+  cast is kept as written.
+- `unistr` (`\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX`, surrogate
+  pairs), `to_bin` and `to_oct` (an INTEGER's 32 bits, a BIGINT's 64),
+  `pg_size_bytes('1.5 MB')`, `date_subtract(t, interval)` and `text ^@
+  prefix`.
+
+A function written with its schema may have a built-in function's name
+(`CREATE FUNCTION public.uuidv7() ...`, as a dump of an older PostgreSQL
+has it): a call without the schema reaches the built-in one, as
+PostgreSQL's `pg_catalog` comes first, and `public.uuidv7()` the
+schema's.
+
 ## PL/pgSQL
 
 ```sql

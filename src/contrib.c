@@ -51,18 +51,21 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"network_sub", CONTRIB_INET_SUBNET, 2, 2, DB_BOOLEAN}, {"network_subeq", CONTRIB_INET_SUBNET_EQ, 2, 2, DB_BOOLEAN},
     {"network_sup", CONTRIB_INET_SUPERNET, 2, 2, DB_BOOLEAN},
     {"network_supeq", CONTRIB_INET_SUPERNET_EQ, 2, 2, DB_BOOLEAN},
-    {"network_overlap", CONTRIB_INET_OVERLAP, 2, 2, DB_BOOLEAN}
+    {"network_overlap", CONTRIB_INET_OVERLAP, 2, 2, DB_BOOLEAN},
+    {"sha224", CONTRIB_SHA224, 1, 1, DB_BINARY}, {"sha384", CONTRIB_SHA384, 1, 1, DB_BINARY},
+    {"sha512", CONTRIB_SHA512, 1, 1, DB_BINARY}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
 
+/* The modules' functions, then the built-in ones of builtins.c. */
 int db_contrib_function(const char *name, size_t args)
 {
     size_t i;
     for (i = 0; i < FUNCTION_COUNT; i++)
         if (!strcmp(functions[i].name, name) && args >= functions[i].lo && args <= functions[i].hi)
             return functions[i].code;
-    return -1;
+    return db_builtin_function(name, args);
 }
 
 int db_contrib_named(const char *name)
@@ -70,12 +73,13 @@ int db_contrib_named(const char *name)
     size_t i;
     for (i = 0; i < FUNCTION_COUNT; i++)
         if (!strcmp(functions[i].name, name)) return 1;
-    return 0;
+    return db_builtin_named(name);
 }
 
 /* Those that give something new each time: never folded, never kept. */
 int db_contrib_volatile(int code)
 {
+    if (code >= BUILTIN_FIRST) return db_builtin_volatile(code);
     return code == CONTRIB_RANDOM_BYTES || code == CONTRIB_UUID_V1 || code == CONTRIB_UUID_V1MC ||
            code == CONTRIB_SET_LIMIT || code == CONTRIB_SHOW_LIMIT || code == CONTRIB_TRGM_MATCH;
 }
@@ -85,6 +89,7 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
 {
     size_t i;
     int type, text_like;
+    if (code >= BUILTIN_FIRST) return db_builtin_type(db, code, args, count, offset, out);
     for (i = 0; i < FUNCTION_COUNT && functions[i].code != code; i++) continue;
     if (i == FUNCTION_COUNT) return db_fail(db, DB_ERROR, offset, "unknown contrib function");
     *out = functions[i].type;
@@ -92,7 +97,7 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
         type = (int)args[i].u.basic.integer;
         if (type == DB_NULL || type == DB_UNKNOWN) continue;
         text_like = type == DB_TEXT || ((code == CONTRIB_DIGEST || code == CONTRIB_HMAC) && i < 2 &&
-                                        type == DB_BINARY);
+                                        type == DB_BINARY) || (code >= CONTRIB_SHA224 && type == DB_BINARY);
         if (code == CONTRIB_SET_LIMIT || (code == CONTRIB_INET_SET_MASKLEN && i == 1)) text_like = db_is_numeric(type);
         else if ((code == CONTRIB_LEVENSHTEIN || code == CONTRIB_LEVENSHTEIN_LE) && i >= 2)
             text_like = type == DB_INTEGER || type == DB_BIGINT;
@@ -874,6 +879,7 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
     db_status_t status;
     db = s->db;
     code = (int)ins->value.u.basic.integer;
+    if (code >= BUILTIN_FIRST) return db_builtin_call(s, ins, args, out);
     db_value_clear(out);
     if (code == CONTRIB_SET_LIMIT) {
         /* set_limit(x): SET pg_trgm.similarity_threshold = x, x again. */
@@ -980,6 +986,16 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
             bytes[i] = (unsigned char)(r >> (8 * (i % 4)));
         }
         return binary_result(s, bytes, (size_t)n, out);
+    }
+    case CONTRIB_SHA224: case CONTRIB_SHA384: case CONTRIB_SHA512: {
+        db_text_t name;
+        unsigned char sum[64];
+        const digest_kind_t *k;
+        name.data = code == CONTRIB_SHA224 ? "sha224" : code == CONTRIB_SHA384 ? "sha384" : "sha512";
+        name.size = 6;
+        k = digest_named(&name);
+        digest_run(k, (const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);
+        return binary_result(s, sum, k->size, out);
     }
     case CONTRIB_UUID_V3: case CONTRIB_UUID_V5:
         return uuid_named(s, code == CONTRIB_UUID_V3 ? 3 : 5, &args[0].u.basic.text, &args[1].u.basic.text, out);

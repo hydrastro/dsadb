@@ -17,7 +17,8 @@ enum token_kind {
     TK_OVERLAP, TK_CARET,                  /* PostgreSQL's && (arrays) and ^ (POWER) */
     TK_EXISTS_ANY, TK_EXISTS_ALL, TK_PATH_EXISTS,      /* ... and jsonpath's @? */
     TK_AMP, TK_BAR, TK_HASH, TK_SHIFT_LEFT, TK_SHIFT_RIGHT, /* & | # << >>: PostgreSQL's bitwise operators */
-    TK_SUBNET_EQ, TK_SUPERNET_EQ   /* <<= >>=: network addresses' (inet.c) */
+    TK_SUBNET_EQ, TK_SUPERNET_EQ,  /* <<= >>=: network addresses' (inet.c) */
+    TK_CARET_AT                    /* ^@: PostgreSQL's starts_with */
 };
 
 /* Oracle's hierarchical query clauses, found ahead of the select list:
@@ -632,7 +633,13 @@ static void advance(parser_t *p)
                 p->token = TK_OVERLAP;
             } else p->token = TK_AMP;
             break;
-        case '^': p->token = TK_CARET; break;
+        case '^':
+            /* ^@ PostgreSQL's starts_with; ^ POWER. */
+            if (p->position < p->size && p->sql[p->position] == '@') {
+                p->position++;
+                p->token = TK_CARET_AT;
+            } else p->token = TK_CARET;
+            break;
         case '(': p->token = TK_LPAREN; break;
         case ')': p->token = TK_RPAREN; break;
         case '[': p->token = TK_LBRACKET; break;
@@ -2476,6 +2483,18 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         if (close) expect(p, TK_RPAREN);
         return;
     }
+    if (keyword(p, "uuid") && !p->quoted && expr->op == OP_CAST && !domain_named(p) &&
+        !followed_by(p, TK_LBRACKET, NULL) && !followed_by(p, TK_NAME, "array")) {
+        /* PostgreSQL's uuid: the input checked (22P02) and written as
+         * PostgreSQL writes it, lower case with its hyphens (builtins.c). */
+        expr->op = OP_CONTRIB;
+        db_value_clear(&expr->value);
+        expr->value.u.basic.integer = BUILTIN_UUID_IN;
+        expr->index = 1;
+        advance(p);
+        if (close) expect(p, TK_RPAREN);
+        return;
+    }
     if (keyword(p, "jsonpath") && !p->quoted && expr->op == OP_CAST) {
         /* PostgreSQL's jsonpath: the text form, checked and written as
          * PostgreSQL writes it (jsonpath.c). */
@@ -2847,6 +2866,10 @@ static int compat_call(parser_t *p, db_expr_t *expr)
         { "sha2", 2, "CASE WHEN \"$2\" IN (0, 256) THEN ENCODE(SHA256(\"$1\"), 'hex') END" },
         { "quote_literal", 1, "NULLIF(format('%L', \"$1\"), 'NULL')" },
         { "quote_nullable", 1, "format('%L', \"$1\")" },
+        /* PostgreSQL 16's date_subtract (date_add is MySQL's DATE_ADD's),
+         * PostgreSQL 18's uuidv4. */
+        { "date_subtract", 2, "(CAST(\"$1\" AS TIMESTAMP WITH TIME ZONE) - CAST(\"$2\" AS INTERVAL))" },
+        { "uuidv4", 0, "GEN_RANDOM_UUID()" },
         { "isfinite", 1, "CASE WHEN \"$1\" IS NOT NULL THEN TRUE END" },
         { "num_nulls", 1, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END))" },
         { "num_nulls", 2, "((CASE WHEN \"$1\" IS NULL THEN 1 ELSE 0 END) + "
@@ -5677,6 +5700,7 @@ static int infix(parser_t *p, db_op_t *op)
     case TK_CONTAINED: *op = OP_JSONB_CONTAINED; return 45;
     case TK_OVERLAP: *op = OP_ARRAY_OVERLAP; return 45;
     case TK_CARET: *op = OP_POWER; return 65;
+    case TK_CARET_AT: *op = OP_STARTS_WITH; return 45;
     case TK_EXISTS_ANY: *op = OP_JSONB_EXISTS_ANY; return 45;
     case TK_EXISTS_ALL: *op = OP_JSONB_EXISTS_ALL; return 45;
     case TK_PATH_EXISTS: *op = OP_JSONB_PATH_EXISTS; return 45;
@@ -6187,7 +6211,7 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         if (op == OP_PIPE || op == OP_L2_DISTANCE || op == OP_SPACESHIP || op == OP_NEG_INNER_PRODUCT ||
             op == OP_L1_DISTANCE || op == OP_TS_MATCH || DB_JSONB_OP(op) || op == OP_BITAND || op == OP_BITOR ||
             op == OP_BITXOR || op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT || op == OP_ARRAY_OVERLAP ||
-            op == OP_POWER) {
+            op == OP_POWER || op == OP_STARTS_WITH) {
             parent = node(p,op,offset);
             if (!parent) break;
             tail = NULL;
@@ -8639,7 +8663,7 @@ static void create_function(parser_t *p)
     function_def_t *def;
     db_column_t column;
     db_derived_t *body;
-    size_t begin, end, depth;
+    size_t begin, end, depth, named;
     char *text;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
@@ -8652,12 +8676,17 @@ static void create_function(parser_t *p)
         p->position = 0;
         advance(p);
     }
+    named = p->start;
     p->stmt->table_name = object_name(p, 1);
     if (p->status != DB_OK) return;
-    if (builtin_function(p, db_bare_name(p->stmt->table_name))) {
+    /* A built-in function's name would hide the function at every call
+     * but one with its schema: allowed so written (pg_dump writes it so),
+     * as PostgreSQL's pg_catalog comes first. */
+    if (!memchr(p->sql + named, '.', p->start - named) && builtin_function(p, db_bare_name(p->stmt->table_name))) {
         if (p->status == DB_OK) parse_fail(p, DB_CONSTRAINT, "a built-in function has this name");
         return;
     }
+    if (p->status != DB_OK) return;
     if (p->stmt->or_replace) p->replacing = p->stmt->table_name;
     def = (function_def_t *)db_arena_alloc(p->stmt, sizeof(*def));
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }

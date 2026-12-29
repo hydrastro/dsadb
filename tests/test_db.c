@@ -5154,7 +5154,13 @@ static void test_syntax_extras(void)
         "COALESCE(y, 'n') || '\", \"p\": [1, 2]}, {\"k\": \"x\"}]}', '$.a[*] ? (@.k != $no)' PASSING 9 AS no "
         "COLUMNS (n FOR ORDINALITY, k INTEGER PATH '$.k' DEFAULT -1 ON ERROR, s TEXT, w JSONB PATH '$.p[*]' WITH "
         "WRAPPER, q TEXT PATH '$.s' OMIT QUOTES, e BOOLEAN EXISTS PATH '$.s', NESTED PATH '$.p[*]' COLUMNS (v INTEGER "
-        "PATH '$'), NESTED PATH '$.s' COLUMNS (t TEXT PATH '$' DEFAULT 'none' ON EMPTY))) AS j WHERE h.id < 4"
+        "PATH '$'), NESTED PATH '$.s' COLUMNS (t TEXT PATH '$' DEFAULT 'none' ON EMPTY))) AS j WHERE h.id < 4",
+        /* PostgreSQL's built-in functions (builtins.c). */
+        "SELECT to_regclass('h'), to_regclass('none'), to_regtype('integer'), convert_from(convert_to(y || "
+        "'\xc3\xa9', 'LATIN1'), 'LATIN1'), get_bit(set_bit(convert_to(y, 'UTF8'), 1, 1), 1), "
+        "uuid_extract_version(uuidv7()), CAST(UPPER(gen_random_uuid()) AS uuid) IS NOT NULL, unistr('\\0061' || y), "
+        "to_bin(id), to_oct(id), pg_size_bytes(CAST(id AS VARCHAR(3)) || ' kB'), crc32c(y), "
+        "int8send(CAST(id AS BIGINT)), length(timeofday()), clock_timestamp() IS NOT NULL FROM h WHERE id < 4"
     };
     db_config_init(&config);
     db = open_db(&config);

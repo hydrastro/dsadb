@@ -4075,13 +4075,31 @@ enum {
     CONTRIB_INET_TEXT, CONTRIB_INET_ABBREV, CONTRIB_INET_MASKLEN, CONTRIB_INET_FAMILY, CONTRIB_INET_NETWORK,
     CONTRIB_INET_BROADCAST, CONTRIB_INET_NETMASK, CONTRIB_INET_HOSTMASK, CONTRIB_INET_SET_MASKLEN,
     CONTRIB_INET_SAME_FAMILY, CONTRIB_INET_MERGE, CONTRIB_INET_SUBNET, CONTRIB_INET_SUBNET_EQ,
-    CONTRIB_INET_SUPERNET, CONTRIB_INET_SUPERNET_EQ, CONTRIB_INET_OVERLAP
+    CONTRIB_INET_SUPERNET, CONTRIB_INET_SUPERNET_EQ, CONTRIB_INET_OVERLAP,
+    /* PostgreSQL 11's sha224, sha384 and sha512 of bytea, beside digest. */
+    CONTRIB_SHA224, CONTRIB_SHA384, CONTRIB_SHA512
 };
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
 int db_contrib_volatile(int code);
 db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
 db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* builtins.c: PostgreSQL's built-in functions beside contrib.c's, OP_CONTRIB
+ * codes from BUILTIN_FIRST (to_regclass, clock_timestamp, convert_from,
+ * get_byte, uuidv7, unistr, ...). */
+enum {
+    BUILTIN_TO_REGCLASS = 1000, BUILTIN_TO_REGTYPE, BUILTIN_TO_REGNAMESPACE, BUILTIN_TO_REGROLE, BUILTIN_TO_REGPROC,
+    BUILTIN_CLOCK_TIMESTAMP, BUILTIN_TIMEOFDAY, BUILTIN_CONVERT_FROM, BUILTIN_CONVERT_TO, BUILTIN_GET_BYTE,
+    BUILTIN_SET_BYTE, BUILTIN_GET_BIT, BUILTIN_SET_BIT, BUILTIN_UUIDV7, BUILTIN_UUID_VERSION, BUILTIN_UUID_TIMESTAMP,
+    BUILTIN_UNISTR, BUILTIN_TO_BIN, BUILTIN_TO_OCT, BUILTIN_SIZE_BYTES, BUILTIN_CRC32C, BUILTIN_UUID_SEND,
+    BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN
+};
+#define BUILTIN_FIRST BUILTIN_TO_REGCLASS
+int db_builtin_function(const char *name, size_t args);
+int db_builtin_named(const char *name);
+int db_builtin_volatile(int code);
+db_status_t db_builtin_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out);
+db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
 /* pg_trgm's text % text and text <-> text (not vectors: db_trigram_text). */
 db_status_t db_trigram_match(db_t *db, const db_value_t *a, const db_value_t *b, db_value_t *out);
 db_status_t db_trigram_distance(db_t *db, const db_value_t *a, const db_value_t *b, db_value_t *out);

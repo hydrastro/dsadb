@@ -1561,7 +1561,9 @@ prepared again; a rolled back replacement leaves it valid. Bodies cannot
 call themselves, use aggregates or window functions at their top level,
 contain parameters, or use NEXTVAL, SETVAL or NEXT VALUE FOR, and CHECK
 constraints and generated columns cannot call functions. A name already
-used by a built-in function or keyword form is refused. Calls work
+used by a built-in function or keyword form is refused unless written
+with its schema (`public.f`): calls without the schema then reach the
+built-in function, as in PostgreSQL. Calls work
 anywhere an expression does, including GROUP BY (calls of the same
 function with the same arguments match), window clauses, RETURNING, MERGE
 and recursive queries; each call site counts toward the limit of 64

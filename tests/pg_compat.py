@@ -1125,6 +1125,96 @@ def json_table(dsadb):
     db.close()
 
 
+def builtin_functions(dsadb):
+    """PostgreSQL's built-in functions of builtins.c, with the values of
+    PostgreSQL's documentation where it gives them: to_regclass and its
+    kin, clock_timestamp, convert_from and convert_to, the byte and bit
+    functions, uuidv7 and the uuid functions, a checked cast to uuid,
+    unistr, to_bin and to_oct, pg_size_bytes, crc32c, ^@; and a function
+    with a built-in function's name written with its schema."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE users (id int)", [])
+    case(db, "CREATE SCHEMA app", [])
+    case(db, "CREATE TABLE app.\"Orders\" (id int)", [])
+    case(db, "SELECT to_regclass('users') IS NOT NULL, to_regclass('public.USERS') = 'users'::regclass, "
+             "to_regclass('nope'), to_regclass('app.\"Orders\"') IS NOT NULL, to_regclass('app.orders'), "
+             "to_regclass('pg_class'), to_regclass(NULL)", [(True, True, None, True, None, 1259, None)])
+    case(db, "SELECT to_regtype('integer'), to_regtype('int4'), to_regtype('character varying(10)'), "
+             "to_regtype('nope'), to_regnamespace('app') IS NOT NULL, to_regnamespace('nope'), to_regrole('nope'), "
+             "to_regproc('pg_catalog.array_in'), to_regproc('nope')",
+         [(23, 23, 1043, None, True, None, None, "array_in", None)])
+    case(db, "SELECT clock_timestamp() >= CURRENT_TIMESTAMP, timeofday() LIKE '___ ___ __ __:__:__.______ ____ %'",
+         [(True, True)])
+    # Encodings: PostgreSQL's errors for bytes that are no such text.
+    case(db, "SELECT convert_from('\\x4142c3a9'::bytea, 'UTF8'), convert_from('\\x41e9'::bytea, 'LATIN1'), "
+             "convert_from('\\x80'::bytea, 'win-1252'), convert_to('Aé', 'LATIN1'), convert_to('A€', 'WIN1252'), "
+             "convert_to('Aé', 'utf-8')", [("ABé", "Aé", "€", b"A\xe9", b"A\x80", b"A\xc3\xa9")])
+    case(db, "SELECT convert_from('\\x41e9'::bytea, 'UTF8')", 'invalid byte sequence for encoding "UTF8": 0xe9')
+    case(db, "SELECT convert_to('A€', 'LATIN1')",
+         'character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"')
+    case(db, "SELECT convert_from('\\x41'::bytea, 'KOI9')", 'invalid source encoding name "KOI9"')
+    # The bytes and bits of PostgreSQL's documentation.
+    case(db, "SELECT get_byte('\\x1234567890'::bytea, 4), set_byte('\\x1234567890'::bytea, 4, 64), "
+             "get_bit('\\x1234567890'::bytea, 30), set_bit('\\x1234567890'::bytea, 30, 0), "
+             "bit_count('\\x1234567890'::bytea), bit_count(7)",
+         [(144, b"\x12\x34\x56\x78\x40", 1, b"\x12\x34\x56\x38\x90", 15, 3)])
+    case(db, "SELECT get_byte('\\x12'::bytea, 1)", "index 1 out of valid range, 0..0")
+    case(db, "SELECT set_bit('\\x12'::bytea, 0, 2)", "new bit must be 0 or 1")
+    case(db, "SELECT encode(sha224('abc'), 'hex'), encode(sha384(''), 'hex'), length(sha512('abc'::bytea))",
+         [("23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+           "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b", 64)])
+    case(db, "SELECT crc32c('abc'::bytea), crc32c('123456789'), crc32c('')", [(910901175, 3808858755, 0)])
+    case(db, "SELECT uuid_send('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), int2send(-2), int4send(258), "
+             "int8send(CAST(-1 AS BIGINT))",
+         [(bytes.fromhex("a0eebc999c0b4ef8bb6d6bb9bd380a11"), b"\xff\xfe", b"\x00\x00\x01\x02", b"\xff" * 8)])
+    # UUIDs: version 7, each later than the one before; the extractions
+    # of PostgreSQL's documentation and RFC 9562's version 1 example.
+    case(db, "SELECT length(uuidv7()), substr(uuidv7(), 15, 1), uuid_extract_version(uuidv7()), "
+             "uuid_extract_version(uuidv4()), uuid_extract_version('41db1265-8bc1-4ab3-992f-885799a4af1d'), "
+             "uuid_extract_timestamp(uuidv7()) IS NOT NULL", [(36, "7", 7, 4, 4, True)])
+    case(db, "SELECT count(DISTINCT u), bool_and(u < n) FROM (SELECT u, lead(u) OVER (ORDER BY g) AS n FROM "
+             "(SELECT g, uuidv7() AS u FROM generate_series(1, 2000) AS s(g)) AS a) AS b", [(2000, True)])
+    case(db, "SET TIME ZONE 'UTC'", [])
+    case(db, "SELECT CAST(uuid_extract_timestamp('019535d9-3df7-79fb-b466-fa907fa17f9e') AS TEXT), "
+             "CAST(uuid_extract_timestamp('C232AB00-9414-11EC-B3C8-9F6BDECED846') AS TEXT), "
+             "uuid_extract_timestamp(gen_random_uuid())",
+         [("2025-02-24 02:46:24.503+00:00", "2022-02-22 19:22:22+00:00", None)])
+    case(db, "SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid, "
+             "CAST('{a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11}' AS uuid), CAST('a0eebc999c0b4ef8bb6d6bb9bd380a11' AS uuid)",
+         [("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",) * 3])
+    case(db, "SELECT 'a0eebc99-9c0b'::uuid", 'invalid input syntax for type uuid: "a0eebc99-9c0b"')
+    case(db, "SELECT uuid_extract_version('nope')", 'invalid input syntax for type uuid: "nope"')
+    # A function with a built-in name, written with its schema (an older
+    # PostgreSQL's dump of its own uuidv7): the built-in one without it.
+    case(db, "CREATE FUNCTION public.uuidv7() RETURNS uuid LANGUAGE sql AS $$ SELECT gen_random_uuid() $$", [])
+    case(db, "SELECT substr(uuidv7(), 15, 1), substr(public.uuidv7(), 15, 1)", [("7", "4")])
+    case(db, "CREATE FUNCTION clock_timestamp() RETURNS int RETURN 1", "a built-in function has this name")
+    # The well-known uuid_generate_v7 of PL/pgSQL, before PostgreSQL 18.
+    case(db, "CREATE FUNCTION uuid_generate_v7() RETURNS uuid AS $$ BEGIN RETURN encode(set_bit(set_bit("
+             "overlay(uuid_send(gen_random_uuid()) placing substring(int8send(floor(extract(epoch from "
+             "clock_timestamp()) * 1000)::bigint) from 3) from 1 for 6), 52, 1), 53, 1), 'hex')::uuid; END $$ "
+             "LANGUAGE plpgsql VOLATILE", [])
+    case(db, "SELECT substr(uuid_generate_v7(), 15, 1), uuid_extract_version(uuid_generate_v7()), "
+             "abs(extract(epoch from uuid_extract_timestamp(uuid_generate_v7()) - clock_timestamp())) < 5",
+         [("7", 7, True)])
+    # Text, numbers, sizes.
+    case(db, "SELECT unistr('d\\0061t\\+000061'), unistr('d\\u0061t\\U00000061'), unistr('\\\\ \\d83d\\de00')",
+         [("data", "data", "\\ \U0001F600")])
+    case(db, "SELECT unistr('\\xyz')", "invalid Unicode escape")
+    case(db, "SELECT to_bin(2147483647), to_bin(-1234), to_oct(2147483647), to_oct(-1234), "
+             "to_bin(CAST(-1 AS BIGINT)), to_oct(CAST(255 AS BIGINT))",
+         [("1111111111111111111111111111111", "11111111111111111111101100101110", "17777777777", "37777775456",
+           "1" * 64, "377")])
+    case(db, "SELECT pg_size_bytes('1 kB'), pg_size_bytes('1.5 MB'), pg_size_bytes('100'), pg_size_bytes('1e3 bytes'), "
+             "pg_size_bytes('-2 GB'), pg_size_bytes(' 1TB ')", [(1024, 1572864, 100, 1000, -2147483648, 1099511627776)])
+    case(db, "SELECT pg_size_bytes('1 XB')", 'Invalid size unit: "XB"')
+    case(db, "SELECT pg_size_bytes('abc')", 'invalid size: "abc"')
+    case(db, "SELECT 'alphabet' ^@ 'alph', 'alphabet' ^@ 'bet', 2 ^ 3, CAST(date_subtract("
+             "'2021-11-01 00:00:00+00'::timestamptz, '1 day'::interval) AS TEXT)",
+         [(True, False, 8.0, "2021-10-31 00:00:00+00:00")])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1479,6 +1569,7 @@ def main():
         contrib_functions(dsadb)
         network_addresses(dsadb)
         json_table(dsadb)
+        builtin_functions(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

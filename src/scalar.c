@@ -253,6 +253,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_BOOLEAN;
         return DB_OK;
     }
+    if (op == OP_BIT_COUNT && ins->index == 1 && (int)args[0].u.basic.integer == DB_BINARY) {
+        /* PostgreSQL's bit_count(bytea): its bits set, a BIGINT. */
+        *out = DB_BIGINT;
+        return DB_OK;
+    }
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         type = DB_INTEGER;
         for (i = 0; i < ins->index; i++) {
@@ -1799,6 +1804,17 @@ numeric_range:
     if ((op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) && ins->result_type == DB_BOOLEAN)
         return db_inet_compare_op(db, op == OP_SHIFT_LEFT ? DB_INET_SUBNET : DB_INET_SUPERNET, &args[0], &args[1],
                                   ins->offset, out);
+    if (op == OP_BIT_COUNT && args[0].type == DB_BINARY) {
+        char digits[24];
+        unsigned long count;
+        size_t k;
+        for (k = 0, count = 0; k < args[0].u.basic.text.size; k++) {
+            unsigned bits;
+            for (bits = (unsigned char)args[0].u.basic.text.data[k]; bits; bits &= bits - 1U) count++;
+        }
+        sprintf(digits, "%lu", count);
+        return db_parse_number(db, digits, strlen(digits), 0, DB_BIGINT, ins->offset, out);
+    }
     if (op >= OP_BITAND && op <= OP_BIT_COUNT) {
         db_bitwise(op, args, &args[ins->index-1], out);
         return DB_OK;
