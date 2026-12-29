@@ -448,13 +448,14 @@ db_status_t db_paged_enable(db_t *db)
         return db_fail(db, DB_UNSUPPORTED, 0,
                        "paged writes need a compacted row layout; run resident VACUUM (INDEXED)");
     /* An apparently unrelated write can fire a trigger, change a parent
-     * key, feed a publication or be subject to a row policy. Fail closed
-     * for catalogs requiring those resident services. */
+     * key, feed a publication or be subject to a row policy, and a
+     * deferrable key's rows wait in the resident maps. Fail closed for
+     * catalogs requiring those resident services. */
     cursor = 0;
     while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
         table = *(db_table_t **)value;
         if (table->name[0] == '.' || ds_vec_size(&table->foreign_keys) ||
-            db_is_trigger(table) || db_is_assertion(table))
+            db_is_trigger(table) || db_is_assertion(table) || db_has_deferrable(table))
             return db_fail(db, DB_STATE, 0, "this catalog requires a resident writer");
     }
     w = (db_paged_writer_t *)db_calloc(db, 1, sizeof(*w));

@@ -300,6 +300,21 @@ static void write_u32(snapshot_stream_t *s, size_t n)
     write_bytes(s, buf, sizeof(buf));
 }
 
+/* A UNIQUE key's flags byte: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4
+ * the primary key, 8 WITHOUT OVERLAPS, 16 DEFERRABLE, 32 INITIALLY
+ * DEFERRED. An index is none of the others but the first; INITIALLY
+ * DEFERRED is DEFERRABLE. */
+static int unique_flags(const db_unique_t *u)
+{
+    return u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3) | (u->deferrable << 4) |
+           (u->initially_deferred << 5);
+}
+
+static int unique_flags_valid(int flags)
+{
+    return flags >= 0 && flags <= 63 && !((flags & 2) && (flags & 60)) && !((flags & 32) && !(flags & 16));
+}
+
 static void write_byte(snapshot_stream_t *s, int n)
 {
     unsigned char b;
@@ -1906,7 +1921,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             u = *(db_unique_t **)ds_vec_at(&table->uniques, i);
             if (creation && u->separate_wal) continue;
             write_name(s, u->name);
-            write_byte(s, u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3));
+            write_byte(s, unique_flags(u));
             write_byte(s, (int)u->count);
             for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
         }
@@ -6544,7 +6559,7 @@ static size_t read_foreign_keys(snapshot_stream_t *s, stored_foreign_t *keys, in
 
 typedef struct stored_unique {
     char name[64];
-    int nulls_not_distinct, index, primary, overlaps;
+    int nulls_not_distinct, index, primary, overlaps, deferral;
     size_t count, columns[DB_MAX_COLUMNS];
 } stored_unique_t;
 
@@ -6681,12 +6696,14 @@ static size_t read_checks(snapshot_stream_t *s, db_check_t *checks, char names[]
         uniques[i].nulls_not_distinct = read_byte(s);
         uniques[i].count = (size_t)read_byte(s);
         if (s->status != DB_OK) break;
-        /* 1 NULLS NOT DISTINCT, 2 an index, 4 the primary key, 8 WITHOUT OVERLAPS. */
-        if (uniques[i].nulls_not_distinct > 15 || ((uniques[i].nulls_not_distinct & 2) &&
-            (uniques[i].nulls_not_distinct & 12)) || !uniques[i].count || uniques[i].count > (size_t)width) {
+        /* 1 NULLS NOT DISTINCT, 2 an index, 4 the primary key, 8 WITHOUT
+         * OVERLAPS, 16 DEFERRABLE, 32 INITIALLY DEFERRED. */
+        if (!unique_flags_valid(uniques[i].nulls_not_distinct) || !uniques[i].count ||
+            uniques[i].count > (size_t)width) {
             corrupt(s); break;
         }
-        uniques[i].overlaps = uniques[i].nulls_not_distinct >> 3;
+        uniques[i].deferral = uniques[i].nulls_not_distinct >> 4;
+        uniques[i].overlaps = (uniques[i].nulls_not_distinct >> 3) & 1;
         uniques[i].primary = (uniques[i].nulls_not_distinct >> 2) & 1;
         uniques[i].index = (uniques[i].nulls_not_distinct >> 1) & 1;
         uniques[i].nulls_not_distinct &= 1;
@@ -7118,7 +7135,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
     for (i = 0; s->status == DB_OK && i < (int)unique_count; i++)
         s->status = db_unique_add(s->db, table, uniques[i].name, uniques[i].columns, uniques[i].count,
                                   uniques[i].nulls_not_distinct | (uniques[i].index << 1) |
-                                  (uniques[i].primary << 2) | (uniques[i].overlaps << 3));
+                                  (uniques[i].primary << 2) | (uniques[i].overlaps << 3) | (uniques[i].deferral << 4));
     if (s->status == DB_OK && (has_identity & 16)) {
         table->primary_name = db_copy(s->db, primary_name, strlen(primary_name));
         if (!table->primary_name) s->status = db_alloc_error(s->db);
@@ -7643,7 +7660,7 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
         u = *(db_unique_t **)ds_vec_at(&entry->items, 0);
         write_name(s, u->name);
         if (!add) return;
-        write_byte(s, u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3));
+        write_byte(s, unique_flags(u));
         write_byte(s, (int)u->count);
         for (j = 0; j < u->count; j++) write_byte(s, (int)u->columns[j]);
     } else if (entry->constraint == DB_CONSTRAINT_INDEX) {
@@ -8502,7 +8519,9 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
         if (kind == DB_CONSTRAINT_FOREIGN) read_name(s, parent);
         else if (kind == DB_CONSTRAINT_UNIQUE) flags = read_byte(s);
         count = (size_t)read_byte(s);
-        if (s->status == DB_OK && (!count || count > width || flags > 15 || ((flags & 2) && (flags & 12)))) corrupt(s);
+        if (s->status == DB_OK &&
+            (!count || count > width || (kind == DB_CONSTRAINT_UNIQUE && !unique_flags_valid(flags))))
+            corrupt(s);
         for (j = 0; s->status == DB_OK && j < count; j++) {
             columns[j] = (size_t)read_byte(s);
             if (columns[j] >= width) corrupt(s);

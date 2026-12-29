@@ -11055,7 +11055,37 @@ static int identity_alteration(parser_t *p)
 }
 
 static void unique_constraint(parser_t *p, char *name, char *column);
-static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps);
+static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps,
+                        int deferral);
+
+/* [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in either order:
+ * INITIALLY DEFERRED alone makes the constraint DEFERRABLE, as in SQL
+ * and PostgreSQL, and NOT DEFERRABLE refuses it (42601). */
+static void deferral_clause(parser_t *p, int *deferrable, int *initially_deferred)
+{
+    int refused;
+    refused = 0;
+    while (p->status == DB_OK) {
+        if (take_keyword(p, "deferrable")) *deferrable = 1;
+        else if (keyword(p, "not")) {
+            parser_t look;
+            look = *p;
+            advance(&look);
+            if (!keyword(&look, "deferrable")) break;
+            advance(&look);
+            *p = look;
+            *deferrable = 0;
+            refused = 1;
+        } else if (take_keyword(p, "initially")) {
+            *initially_deferred = take_keyword(p, "deferred");
+            if (!*initially_deferred) expect_keyword(p, "immediate");
+            if (*initially_deferred) *deferrable = 1;
+        } else break;
+    }
+    if (p->status == DB_OK && *initially_deferred && (refused || !*deferrable))
+        p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start,
+                                  "constraint declared INITIALLY DEFERRED must be DEFERRABLE");
+}
 
 /* (name [, name ...]) into at most DB_MAX_COLUMNS names. With overlaps,
  * a last `period WITHOUT OVERLAPS` names the period there instead. */
@@ -11493,12 +11523,15 @@ static void add_constraint(parser_t *p)
     else if (keyword(p, "primary")) {
         char *columns[DB_MAX_COLUMNS], *overlaps;
         size_t count, offset;
+        int deferrable, deferred;
         offset = p->start;
         overlaps = NULL;
         advance(p);
         expect_keyword(p, "key");
         count = name_list(p, columns, "PRIMARY KEY", &overlaps);
-        primary_key(p, name, columns, count, offset, overlaps);
+        deferrable = deferred = 0;
+        deferral_clause(p, &deferrable, &deferred);
+        if (p->status == DB_OK) primary_key(p, name, columns, count, offset, overlaps, deferrable | deferred << 1);
     } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY");
     if (p->status == DB_OK && keyword(p, "not") && followed_by(p, TK_END, "valid")) {
         if (!checked) {
@@ -12022,23 +12055,7 @@ static void foreign_key(parser_t *p, char *name, char *column)
             seen_update = 1;
         } else break;
     }
-    /* [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in either order. */
-    while (p->status == DB_OK) {
-        if (take_keyword(p, "deferrable")) def.deferrable = 1;
-        else if (keyword(p, "not")) {
-            parser_t look;
-            look = *p;
-            advance(&look);
-            if (!keyword(&look, "deferrable")) break;
-            advance(&look);
-            *p = look;
-            def.deferrable = 0;
-        } else if (take_keyword(p, "initially")) {
-            def.initially_deferred = take_keyword(p, "deferred");
-            if (!def.initially_deferred) expect_keyword(p, "immediate");
-            if (def.initially_deferred) def.deferrable = 1;
-        } else break;
-    }
+    deferral_clause(p, &def.deferrable, &def.initially_deferred);
     if (p->status == DB_OK && !constraint_enforcement(p) && p->status == DB_OK) {
         parse_fail(p, DB_SYNTAX, "only a CHECK constraint can be NOT ENFORCED"); return;
     }
@@ -12124,13 +12141,17 @@ static void period_definition(parser_t *p)
 }
 
 /* A PRIMARY KEY other than one INTEGER column: a UNIQUE so flagged. */
-static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps)
+/* deferral: 1 DEFERRABLE, 2 INITIALLY DEFERRED as well. */
+static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps,
+                        int deferral)
 {
     db_unique_def_t def;
     memset(&def, 0, sizeof(def));
     def.name = name;
     def.offset = offset;
     def.primary = 1;
+    def.deferrable = deferral & 1;
+    def.initially_deferred = (deferral >> 1) & 1;
     def.overlaps = overlaps;
     def.count = count;
     memcpy(def.columns, columns, count * sizeof(*columns));
@@ -12138,6 +12159,12 @@ static void primary_key(parser_t *p, char *name, char **columns, size_t count, s
         parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
     }
     if (ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
+}
+
+/* After a UNIQUE key's columns: its deferral. */
+static void unique_tail(parser_t *p, db_unique_def_t *def)
+{
+    deferral_clause(p, &def->deferrable, &def->initially_deferred);
 }
 
 /* UNIQUE [NULLS [NOT] DISTINCT] [(columns)]; a column constraint names its
@@ -12154,6 +12181,8 @@ static void unique_constraint(parser_t *p, char *name, char *column)
     }
     if (column) def.columns[def.count++] = column;
     else def.count = name_list(p, def.columns, "UNIQUE", &def.overlaps);
+    if (p->status != DB_OK) return;
+    unique_tail(p, &def);
     if (p->status != DB_OK) return;
     if (ds_vec_size(&p->stmt->unique_defs) == DB_MAX_UNIQUES) {
         parse_fail(p, DB_LIMIT, "too many UNIQUE constraints"); return;
@@ -12548,7 +12577,7 @@ static void table_parameters(parser_t *p, int reset)
                 for (i = 0; i < ds_vec_size(&p->stmt->columns); i++)
                     if (!strcmp(((db_column_t *)ds_vec_at(&p->stmt->columns, i))->name, columns[k]))
                         ((db_column_t *)ds_vec_at(&p->stmt->columns, i))->not_null = 1;
-            primary_key(p, NULL, columns, count, offset, NULL);
+            primary_key(p, NULL, columns, count, offset, NULL, 0);
         } else if (keyword(p, "partition_key") || keyword(p, "clustering_order")) {
             /* The key layout (key_layout.c), read once the table exists. */
             int partition;
@@ -12906,10 +12935,11 @@ static void create_table(parser_t *p)
     db_column_t column;
     db_column_t *previous;
     size_t i, j, primary_count, primary_offset, auto_offset;
-    int primary;
+    int primary, primary_deferrable, primary_deferred, deferrable, deferred;
     char *primary_columns[DB_MAX_COLUMNS], *primary_constraint, *primary_overlaps, *constraint, *auto_column;
     parser_t look;
     primary_count = primary_offset = auto_offset = 0;
+    primary_deferrable = primary_deferred = 0;
     primary_constraint = primary_overlaps = auto_column = NULL;
     p->stmt->kind = ST_CREATE;
     p->stmt->identity_column = DB_NONE;
@@ -13037,6 +13067,8 @@ static void create_table(parser_t *p)
                 primary = 1;
                 primary_constraint = constraint;
                 primary_count = name_list(p, primary_columns, "PRIMARY KEY", &primary_overlaps);
+                primary_deferrable = primary_deferred = 0;
+                deferral_clause(p, &primary_deferrable, &primary_deferred);
                 if (p->token != TK_COMMA) break;
                 advance(p);
                 continue;
@@ -13186,10 +13218,13 @@ static void create_table(parser_t *p)
                 expect_keyword(p, "key");
                 if (primary) parse_fail(p, DB_CONSTRAINT, "multiple primary keys");
                 primary = column.not_null = 1;
-                if (column.type == DB_INTEGER || column.type == DB_BIGINT) {
+                deferrable = deferred = 0;
+                deferral_clause(p, &deferrable, &deferred);
+                /* A deferrable key is a UNIQUE map, whose rows can wait. */
+                if ((column.type == DB_INTEGER || column.type == DB_BIGINT) && !deferrable) {
                     column.primary = 1;
                     p->stmt->primary_name = constraint;
-                } else primary_key(p, constraint, &column.name, 1, offset, NULL);
+                } else primary_key(p, constraint, &column.name, 1, offset, NULL, deferrable | deferred << 1);
             } else {
                 if (constraint) parse_fail(p, DB_SYNTAX, "expected a column constraint");
                 break;
@@ -13212,14 +13247,17 @@ static void create_table(parser_t *p)
         }
         if (i == ds_vec_size(&p->stmt->columns)) { parse_fail(p, DB_NOT_FOUND, "unknown primary key column"); return; }
         previous->not_null = 1;
-        if (primary_count == 1 && !primary_overlaps && (previous->type == DB_INTEGER || previous->type == DB_BIGINT)) {
+        if (primary_count == 1 && !primary_overlaps && !primary_deferrable &&
+            (previous->type == DB_INTEGER || previous->type == DB_BIGINT)) {
             previous->primary = 1;
             p->stmt->primary_name = primary_constraint;
         } else if (j == primary_count - 1)
-            primary_key(p, primary_constraint, primary_columns, primary_count, primary_offset, primary_overlaps);
+            primary_key(p, primary_constraint, primary_columns, primary_count, primary_offset, primary_overlaps,
+                        primary_deferrable | primary_deferred << 1);
     }
     if (p->status == DB_OK && primary && !primary_count && primary_overlaps)
-        primary_key(p, primary_constraint, primary_columns, 0, primary_offset, primary_overlaps);
+        primary_key(p, primary_constraint, primary_columns, 0, primary_offset, primary_overlaps,
+                    primary_deferrable | primary_deferred << 1);
     if (p->status == DB_OK && auto_column) {
         for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
             previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
@@ -30540,6 +30578,20 @@ static void parse_statement(parser_t *pp)
                 p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start, "one partition at a time");
         } else if (row_security_follows(&p)) alter_row_security(&p);
         else if (trigger_state_follows(&p)) alter_trigger_state(&p);
+        else if (keyword(&p, "alter") && followed_by(&p, TK_END, "constraint")) {
+            /* ALTER CONSTRAINT name [NOT] DEFERRABLE [INITIALLY ...]: a
+             * foreign key's deferral, as PostgreSQL 17 changes it. */
+            db_stmt_rare_t *rare;
+            int deferrable, deferred;
+            advance(&p);
+            advance(&p);
+            rare = parse_rare(&p);
+            if (rare && p.status == DB_OK) rare->altered_constraint = identifier(&p);
+            deferrable = deferred = 0;
+            deferral_clause(&p, &deferrable, &deferred);
+            stmt->kind = ST_TABLE_STORAGE;
+            if (rare) rare->constraint_deferral = 4 | deferrable | deferred << 1;
+        }
         else if (keyword(&p, "replica") && followed_by(&p, TK_END, "identity")) {
             /* PostgreSQL's REPLICA IDENTITY: what pgoutput sends of the
              * row an update or delete changes (logical.c). */

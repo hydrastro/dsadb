@@ -1387,6 +1387,40 @@ DEFAULT) and RESTRICT never wait, and in autocommit every check runs at the
 statement's end. `table_constraints` shows `is_deferrable` and
 `initially_deferred`.
 
+```sql
+CREATE TABLE slot (pos INTEGER PRIMARY KEY DEFERRABLE, item TEXT,
+  CONSTRAINT one_item UNIQUE (item) DEFERRABLE INITIALLY DEFERRED);
+UPDATE slot SET pos = CASE pos WHEN 1 THEN 2 WHEN 2 THEN 1 END
+  WHERE pos IN (1, 2);                  -- checked as the statement ends
+BEGIN;
+INSERT INTO slot VALUES (9, 'lamp');    -- 'lamp' may be there already
+DELETE FROM slot WHERE item = 'lamp' AND pos <> 9;
+COMMIT;                                 -- one_item checked here
+ALTER TABLE team ALTER CONSTRAINT team_lead_id_fkey NOT DEFERRABLE;
+```
+
+UNIQUE and PRIMARY KEY constraints can be `DEFERRABLE [INITIALLY
+DEFERRED]` too, as in PostgreSQL. Rows may then share a key while their
+statement runs, and until COMMIT while the key is deferred. A deferrable
+key that is not deferred is checked as each statement ends, so a
+statement can move keys through each other's values. The key's map holds
+one row of each key; the others wait beside it in a chain of that key,
+and lookups by the key find them too. When the row in the map goes, the
+next row of the chain takes its place. A row still waiting when the check
+runs is a violation (23505). A deferrable INTEGER key is kept like any
+other key, so tables with one are written by the resident writer. No
+foreign key can reference a deferrable key (55000), and no `ON CONFLICT`
+can use one as its arbiter (55000), as in PostgreSQL. TRUNCATE, ALTER
+TABLE and DROP TABLE refuse a table whose rows are waiting (55006).
+`pg_constraint` (`condeferrable`, `condeferred`), `pg_index`
+(`indimmediate`), `pg_get_constraintdef`, `table_constraints`, SHOW
+CREATE TABLE and dumps show the deferral.
+
+`ALTER TABLE t ALTER CONSTRAINT name [NOT] DEFERRABLE [INITIALLY
+{DEFERRED | IMMEDIATE}]` changes a foreign key's deferral, as PostgreSQL
+17 does. The key is dropped and added again in one transaction, so its
+rows are checked again. A constraint of another kind is refused (42809).
+
 ## Regular expressions
 
 ```sql

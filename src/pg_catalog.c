@@ -636,6 +636,8 @@ static void constraint_definition(const constraint_t *c, char *out, size_t capac
         column_list(c->table, c->index.columns, c->index.count, out);
         if (c->index.u && c->index.u->overlaps && c->table->period_name)
             period_suffix(out, c->table->period_name, " WITHOUT OVERLAPS)");
+        if (c->index.u && c->index.u->deferrable)
+            strcat(out, c->index.u->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
     } else if (c->type == 'f') {
         const db_foreign_key_t *fk;
         const char *rule;
@@ -1508,7 +1510,7 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         v[5] = boolean(r.nulls_not_distinct);
         v[6] = boolean(r.primary);
         v[7] = boolean(0);
-        v[8] = boolean(1);
+        v[8] = boolean(!(r.u && r.u->deferrable));
         v[9] = boolean(0);
         v[10] = v[12] = v[13] = boolean(1);
         v[11] = boolean(0);
@@ -1552,8 +1554,8 @@ static db_status_t constraint_rows(db_t *db, db_table_t *view)
             v[1] = text(c.name);
             v[2] = integer(namespace_oid(r.table->name));
             v[3] = text(c.type == 'p' ? "p" : c.type == 'u' ? "u" : c.type == 'f' ? "f" : "c");
-            v[4] = boolean(c.fk && c.fk->deferrable);
-            v[5] = boolean(c.fk && c.fk->initially_deferred);
+            v[4] = boolean(c.fk ? c.fk->deferrable : c.index.u && c.index.u->deferrable);
+            v[5] = boolean(c.fk ? c.fk->initially_deferred : c.index.u && c.index.u->initially_deferred);
             v[6] = boolean(!c.check || db_check_enforced(c.check->text));
             v[7] = integer(r.oid);
             v[8] = integer(0);

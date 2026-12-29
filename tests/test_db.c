@@ -6774,7 +6774,9 @@ static void test_deferred_constraints(void)
     execute(db, "COMMIT");
     expect_error(db, "BEGIN; SET CONSTRAINTS a_pkey DEFERRED", DB_SYNTAX);
     execute(db, "BEGIN");
-    expect_error(db, "SET CONSTRAINTS a_pkey DEFERRED", DB_NOT_FOUND);
+    /* A key that is not DEFERRABLE, as PostgreSQL says (42809). */
+    expect_error(db, "SET CONSTRAINTS a_pkey DEFERRED", DB_CONSTRAINT);
+    expect_error(db, "SET CONSTRAINTS no_such DEFERRED", DB_NOT_FOUND);
     execute(db, "ROLLBACK");
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM a", DB_INTEGER, 3);
     /* A failed allocation during the COMMIT check rolls back too. */

@@ -248,7 +248,7 @@ def fixed(library):
         ("BEGIN", []),
         ("INSERT INTO t VALUES (10, 1), (11, 1)", []),
         ("SET CONSTRAINTS few IMMEDIATE", "assertion few violated"),
-        ("SET CONSTRAINTS pos DEFERRED", "constraint is not deferrable"),
+        ("SET CONSTRAINTS pos DEFERRED", 'constraint "pos" is not deferrable'),
         ("SET CONSTRAINTS nothing DEFERRED", -7),
         ("DELETE FROM t WHERE id = 11", []),
         ("SET CONSTRAINTS ALL IMMEDIATE", []),

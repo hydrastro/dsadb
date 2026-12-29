@@ -2251,7 +2251,10 @@ db_status_t db_info_refresh(db_t *db, db_table_t *view)
                 v[2] = text_value(u->name);
                 if (view->info == INFO_CONSTRAINTS) {
                     v[6] = text_value(u->primary ? "PRIMARY KEY" : "UNIQUE");
+                    v[7] = text_value(u->deferrable ? "YES" : "NO");
+                    v[8] = text_value(u->initially_deferred ? "YES" : "NO");
                     status = append(db, view, v);
+                    v[7] = v[8] = text_value("NO");
                     continue;
                 }
                 for (j = 0; status == DB_OK && j < u->count; j++) {

@@ -2366,6 +2366,180 @@ def input_checks(dsadb):
     db.close()
 
 
+def deferrable_keys(dsadb, cli, work):
+    """UNIQUE and PRIMARY KEY constraints DEFERRABLE [INITIALLY DEFERRED]:
+    rows may share a key until their statement ends, or until COMMIT while
+    the key is deferred, as in PostgreSQL 17: SET CONSTRAINTS, savepoints,
+    lookups of the shared keys, ON CONFLICT's and foreign keys' refusals,
+    the catalogs, ALTER CONSTRAINT, a reopening and a dump."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    path = os.path.join(work, "deferrable_keys")
+    db = dsadb.connect(live=path)
+    case(db, "CREATE TABLE d (id integer UNIQUE DEFERRABLE INITIALLY DEFERRED, v text)", [])
+    case(db, "INSERT INTO d VALUES (1, 'a'), (2, 'b')", [])
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (1, 'dup')", [])
+    case(db, "SELECT v FROM d WHERE id = 1 ORDER BY v", [("a",), ("dup",)])
+    case(db, "SELECT v FROM d WHERE id IN (1, 2) ORDER BY v", [("a",), ("b",), ("dup",)])
+    db.integrity_check()
+    case(db, "DELETE FROM d WHERE v = 'a'", [])
+    case(db, "SELECT v FROM d WHERE id = 1", [("dup",)])
+    case(db, "COMMIT", [])
+    case(db, "SELECT * FROM d ORDER BY id", [(1, "dup"), (2, "b")])
+    db.integrity_check()
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (2, 'dup2')", [])
+    state(db, "COMMIT", "23505", "d_id_key")
+    case(db, "SELECT * FROM d ORDER BY id", [(1, "dup"), (2, "b")])
+    # Outside a transaction a statement commits, so checks, at once.
+    state(db, "INSERT INTO d VALUES (2, 'auto')", "23505")
+    case(db, "INSERT INTO d VALUES (3, NULL), (NULL, 'n1'), (NULL, 'n2')", [])
+    case(db, "SELECT count(*) FROM d", [(5,)])
+    # Savepoints take back the rows waiting since.
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (1, 'x')", [])
+    case(db, "SAVEPOINT s", [])
+    case(db, "INSERT INTO d VALUES (1, 'y'), (3, 'z')", [])
+    case(db, "SELECT count(*) FROM d WHERE id = 1", [(3,)])
+    case(db, "ROLLBACK TO s", [])
+    case(db, "SELECT v FROM d WHERE id = 1 ORDER BY v", [("dup",), ("x",)])
+    case(db, "UPDATE d SET id = 4 WHERE v = 'x'", [])
+    case(db, "COMMIT", [])
+    case(db, "SELECT id, v FROM d WHERE id IS NOT NULL ORDER BY id", [(1, "dup"), (2, "b"), (3, None), (4, "x")])
+    # DEFERRABLE INITIALLY IMMEDIATE: checked as the statement ends.
+    case(db, "CREATE TABLE e (id integer PRIMARY KEY DEFERRABLE, v text)", [])
+    case(db, "INSERT INTO e VALUES (1, 'a'), (2, 'b'), (3, 'c')", [])
+    case(db, "UPDATE e SET id = id + 1", [])
+    case(db, "UPDATE e SET id = CASE id WHEN 2 THEN 3 WHEN 3 THEN 2 ELSE id END", [])
+    case(db, "SELECT * FROM e ORDER BY id", [(2, "b"), (3, "a"), (4, "c")])
+    state(db, "INSERT INTO e VALUES (2, 'x')", "23505", "e_pkey")
+    state(db, "INSERT INTO e VALUES (7, 'x'), (7, 'y')", "23505")
+    case(db, "BEGIN", [])
+    state(db, "UPDATE e SET id = 2 WHERE id = 3", "23505")
+    case(db, "SET CONSTRAINTS e_pkey DEFERRED", [])
+    case(db, "INSERT INTO e VALUES (2, 'x')", [])
+    state(db, "SET CONSTRAINTS e_pkey IMMEDIATE", "23505")
+    case(db, "UPDATE e SET id = 10 WHERE v = 'x'", [])
+    case(db, "SET CONSTRAINTS ALL IMMEDIATE", [])
+    state(db, "INSERT INTO e VALUES (10, 'y')", "23505")
+    case(db, "SET CONSTRAINTS ALL DEFERRED", [])
+    case(db, "INSERT INTO e VALUES (10, 'y')", [])
+    case(db, "DELETE FROM e WHERE v = 'x'", [])
+    case(db, "COMMIT", [])
+    case(db, "SELECT * FROM e ORDER BY id", [(2, "b"), (3, "a"), (4, "c"), (10, "y")])
+    for sql, code in (("SET CONSTRAINTS e_pkey DEFERRED", None), ("SET CONSTRAINTS nosuch DEFERRED", "42704")):
+        case(db, "BEGIN", [])
+        if code:
+            state(db, sql, code, 'constraint "nosuch" does not exist')
+        else:
+            case(db, sql, [])
+        case(db, "ROLLBACK", [])
+    case(db, "CREATE TABLE f (id integer, CONSTRAINT fu UNIQUE (id) NOT DEFERRABLE INITIALLY IMMEDIATE)", [])
+    case(db, "BEGIN", [])
+    state(db, "SET CONSTRAINTS fu DEFERRED", "42809", 'constraint "fu" is not deferrable')
+    case(db, "ROLLBACK", [])
+    case(db, "CREATE TABLE g (id integer, CONSTRAINT gu UNIQUE (id) INITIALLY DEFERRED)", [])
+    state(db, "CREATE TABLE h (id integer UNIQUE NOT DEFERRABLE INITIALLY DEFERRED)", "42601",
+          "constraint declared INITIALLY DEFERRED must be DEFERRABLE")
+    # A key that may wait decides no conflict, and no foreign key names it.
+    for sql in ("INSERT INTO e VALUES (5, 'y') ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO e VALUES (5, 'y') ON CONFLICT DO NOTHING",
+                "INSERT INTO e VALUES (5, 'y') ON CONFLICT ON CONSTRAINT e_pkey DO UPDATE SET v = 'z'"):
+        state(db, sql, "55000", "ON CONFLICT does not support deferrable unique constraints")
+    case(db, "CREATE TABLE u2 (a integer UNIQUE DEFERRABLE, b integer UNIQUE)", [])
+    case(db, "INSERT INTO u2 VALUES (1, 1) ON CONFLICT (b) DO NOTHING", [])
+    case(db, "INSERT INTO u2 VALUES (2, 1) ON CONFLICT (b) DO NOTHING", [])
+    state(db, "INSERT INTO u2 VALUES (1, 2) ON CONFLICT (b) DO NOTHING", "23505", "u2_a_key")
+    state(db, "CREATE TABLE r (eid integer REFERENCES e)", "55000",
+          'cannot use a deferrable primary key for referenced table "e"')
+    state(db, "CREATE TABLE r2 (did integer REFERENCES d (id))", "55000",
+          'cannot use a deferrable unique constraint for referenced table "d"')
+    # Waiting rows hold the table as PostgreSQL's pending trigger events do.
+    for sql, verb in (("TRUNCATE d", "TRUNCATE"), ("ALTER TABLE d ADD COLUMN w integer", "ALTER TABLE"),
+                      ("DROP TABLE d", "DROP TABLE")):
+        case(db, "BEGIN", [])
+        case(db, "INSERT INTO d VALUES (2, 'dup3')", [])
+        state(db, sql, "55006", 'cannot %s "d" because it has pending trigger events' % verb)
+        case(db, "ROLLBACK", [])
+    case(db, "ALTER TABLE d ADD CONSTRAINT dv UNIQUE (v) DEFERRABLE INITIALLY DEFERRED", [])
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (7, 'b'), (8, 'b')", [])
+    case(db, "DELETE FROM d WHERE id = 8", [])
+    state(db, "COMMIT", "23505", "dv")
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (9, 'q'), (9, 'q2')", [])
+    case(db, "UPDATE d SET id = 99 WHERE v = 'q2'", [])
+    case(db, "COMMIT", [])
+    catalogs = (
+        ("SELECT conname, contype, condeferrable, condeferred, pg_get_constraintdef(oid) FROM pg_constraint "
+         "WHERE conrelid IN ('d'::regclass, 'e'::regclass, 'g'::regclass) ORDER BY 1",
+         [("d_id_key", "u", True, True, "UNIQUE (id) DEFERRABLE INITIALLY DEFERRED"),
+          ("dv", "u", True, True, "UNIQUE (v) DEFERRABLE INITIALLY DEFERRED"),
+          ("e_pkey", "p", True, False, "PRIMARY KEY (id) DEFERRABLE"),
+          ("gu", "u", True, True, "UNIQUE (id) DEFERRABLE INITIALLY DEFERRED")]),
+        ("SELECT indexrelid::regclass::text, indimmediate FROM pg_index "
+         "WHERE indrelid IN ('d'::regclass, 'e'::regclass, 'f'::regclass) ORDER BY 1",
+         [("d_id_key", False), ("dv", False), ("e_pkey", False), ("fu", True)]),
+        ("SELECT constraint_name, is_deferrable, initially_deferred FROM information_schema.table_constraints "
+         "WHERE table_name IN ('d', 'e', 'f') ORDER BY 1",
+         [("d_id_key", "YES", "YES"), ("dv", "YES", "YES"), ("e_pkey", "YES", "NO"), ("fu", "NO", "NO")]))
+    for sql, want in catalogs:
+        case(db, sql, want)
+    # ALTER CONSTRAINT: a foreign key's deferral, rolled back too.
+    case(db, "CREATE TABLE fk1 (a integer, CONSTRAINT fk1f FOREIGN KEY (a) REFERENCES f (id))", [])
+    deferral = "SELECT condeferrable, condeferred FROM pg_constraint WHERE conname = 'fk1f'"
+    for clause, want in (("DEFERRABLE INITIALLY DEFERRED", (True, True)), ("NOT DEFERRABLE", (False, False)),
+                         ("INITIALLY DEFERRED", (True, True)), ("DEFERRABLE INITIALLY IMMEDIATE", (True, False))):
+        case(db, "ALTER TABLE fk1 ALTER CONSTRAINT fk1f " + clause, [])
+        case(db, deferral, [want])
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE fk1 ALTER CONSTRAINT fk1f INITIALLY DEFERRED", [])
+    case(db, "INSERT INTO fk1 VALUES (42)", [])
+    case(db, "ROLLBACK", [])
+    case(db, deferral, [(True, False)])
+    state(db, "INSERT INTO fk1 VALUES (42)", "23503")
+    state(db, "ALTER TABLE fk1 ALTER CONSTRAINT nosuch DEFERRABLE", "42704",
+          'constraint "nosuch" of relation "fk1" does not exist')
+    state(db, "ALTER TABLE d ALTER CONSTRAINT d_id_key NOT DEFERRABLE", "42809",
+          'constraint "d_id_key" of relation "d" is not a foreign key constraint')
+    state(db, "ALTER TABLE fk1 ALTER CONSTRAINT fk1f NOT DEFERRABLE INITIALLY DEFERRED", "42601")
+    db.close()
+    # Kept by the store, and by its dump.
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    case(db, deferral, [(True, False)])
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO d VALUES (1, 'again')", [])
+    case(db, "SELECT count(*) FROM d WHERE id = 1", [(2,)])
+    state(db, "COMMIT", "23505")
+    case(db, "CHECKPOINT", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    check('UNIQUE ("id") DEFERRABLE INITIALLY DEFERRED' in out.stdout, True, out.stdout)
+    check('PRIMARY KEY ("id") DEFERRABLE' in out.stdout, True, out.stdout)
+    restored = os.path.join(work, "deferrable_keys_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    case(db, deferral, [(True, False)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -2405,6 +2579,7 @@ def main():
         create_as_execute(dsadb)
         trigger_states(dsadb, cli, work)
         input_checks(dsadb)
+        deferrable_keys(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

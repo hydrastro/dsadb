@@ -3,7 +3,13 @@
 
 /* UNIQUE constraints over DSA Swiss maps keyed by the constrained cells.
  * Callers keep the maps in step with the primary-key map: entries are
- * removed while a slot still holds the row they were made from. */
+ * removed while a slot still holds the row they were made from.
+ *
+ * A DEFERRABLE key's map holds one row per key; a row whose key another
+ * row holds waits in the key's extras, and takes the map's place when
+ * that row goes. The extras are checked as statements end, or at COMMIT
+ * while the key is deferred (db_unique_pending): any left is a
+ * violation, as PostgreSQL rechecks the keys its index let through. */
 
 void db_unique_tag(const db_unique_t *u, db_value_t *key)
 {
@@ -46,7 +52,8 @@ db_status_t db_unique_violation(db_t *db, const db_unique_t *u)
     return db_fail(db, DB_CONSTRAINT, 0, message);
 }
 
-/* flags: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4 the PRIMARY KEY. */
+/* flags: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4 the PRIMARY KEY, 8
+ * WITHOUT OVERLAPS, 16 DEFERRABLE, 32 INITIALLY DEFERRED. */
 db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
                           size_t count, int flags)
 {
@@ -60,19 +67,283 @@ db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_
     u->index = (flags >> 1) & 1;
     u->primary = (flags >> 2) & 1;
     u->overlaps = (flags >> 3) & 1;
+    u->deferrable = (flags >> 4) & 1;
+    u->initially_deferred = u->deferrable && ((flags >> 5) & 1);
+    ds_vec_init(&u->extras, sizeof(db_unique_extra_t), &db->context);
     unique_collations(u, t);
     u->name = db_copy(db, name, strlen(name));
     status = u->name ? db_tuple_map_db(db, &u->map, &u->count, sizeof(size_t), DB_MAP_ROLE_UNIQUE) :
                        db_alloc_error(db);
+    if (status == DB_OK && u->deferrable) {
+        status = db_tuple_map_db(db, &u->extra_heads, &u->count, sizeof(size_t), DB_MAP_ROLE_OTHER);
+        if (status != DB_OK) db_map_destroy(&u->map);
+    }
     if (status == DB_OK && ds_vec_push(&t->uniques, &u) != DS_OK) {
         db_map_destroy(&u->map);
+        if (u->deferrable) db_map_destroy(&u->extra_heads);
         status = db_alloc_error(db);
     }
     if (status != DB_OK) {
+        ds_vec_destroy(&u->extras);
         db_free(db, u->name);
         db_free(db, u);
     }
     return status;
+}
+
+/* ---- deferrable keys ----------------------------------------------------- */
+
+/* The waiting rows of one key form a chain (next, prev), whose first the
+ * key finds in extra_heads, its cells the first's row's; a head that
+ * could not be kept for memory leaves the key's rows to a scan
+ * (extras_lossy) until none waits. */
+
+static db_unique_extra_t *extra_at(db_unique_t *u, size_t i)
+{
+    return (db_unique_extra_t *)ds_vec_at(&u->extras, i);
+}
+
+static int extra_key(db_table_t *t, const db_unique_t *u, size_t position, db_value_t *key)
+{
+    const db_value_t *row;
+    if (position >= ds_vec_size(&t->rows)) return 0;
+    row = db_slot(t, position)->stored;
+    return row && unique_key(u, row, key);
+}
+
+/* The first waiting row of a key, or DB_NONE. */
+static size_t extra_first(db_table_t *t, db_unique_t *u, const db_value_t *key)
+{
+    db_value_t other[DB_MAX_COLUMNS];
+    const size_t *head;
+    size_t i;
+    if (!ds_vec_size(&u->extras)) return DB_NONE;
+    if (!u->extras_lossy) {
+        head = (const size_t *)db_map_get(&u->extra_heads, key);
+        return head ? *head : DB_NONE;
+    }
+    for (i = 0; i < ds_vec_size(&u->extras); i++)
+        if (extra_key(t, u, extra_at(u, i)->position, other) && u->map.equal(key, other, u->map.user)) return i;
+    return DB_NONE;
+}
+
+/* The next waiting row of the key after i, or DB_NONE. */
+static size_t extra_next(db_table_t *t, db_unique_t *u, const db_value_t *key, size_t i)
+{
+    db_value_t other[DB_MAX_COLUMNS];
+    if (!u->extras_lossy) return extra_at(u, i)->next;
+    for (i++; i < ds_vec_size(&u->extras); i++)
+        if (extra_key(t, u, extra_at(u, i)->position, other) && u->map.equal(key, other, u->map.user)) return i;
+    return DB_NONE;
+}
+
+static size_t extra_find(db_table_t *t, db_unique_t *u, const db_value_t *key, size_t position)
+{
+    size_t i;
+    for (i = extra_first(t, u, key); i != DB_NONE; i = extra_next(t, u, key, i))
+        if (extra_at(u, i)->position == position) return i;
+    return DB_NONE;
+}
+
+/* A row whose key, `key`, another row holds: it waits, its transaction's
+ * and its statement's. With room reserved (db_unique_reserve) this cannot
+ * fail. */
+static db_status_t extra_add(db_t *db, db_unique_t *u, const db_value_t *key, size_t position)
+{
+    db_unique_extra_t e, *head;
+    size_t *first, at;
+    e.position = position;
+    e.owner = db && db->transaction ? db->txn_stamp : 0;
+    e.level = db ? db->execute_depth : 0;
+    e.next = e.prev = DB_NONE;
+    at = ds_vec_size(&u->extras);
+    if (ds_vec_push(&u->extras, &e) != DS_OK) return db_alloc_error(db);
+    if (u->extras_lossy) return DB_OK;
+    first = (size_t *)db_map_get(&u->extra_heads, key);
+    if (first) {
+        /* Second in its chain: the head, and its cells, stay. */
+        head = extra_at(u, *first);
+        extra_at(u, at)->next = head->next;
+        extra_at(u, at)->prev = *first;
+        if (head->next != DB_NONE) extra_at(u, head->next)->prev = at;
+        head->next = at;
+    } else if (db_map_insert(&u->extra_heads, key, &at) != DS_OK) u->extras_lossy = 1;
+    return DB_OK;
+}
+
+/* The waiting row at i, whose key is key, leaves: its chain closes over
+ * it, a head's key passes to the next row, and the last row takes its
+ * place in extras. */
+static void extra_remove(db_table_t *t, db_unique_t *u, size_t i, const db_value_t *key)
+{
+    db_value_t other[DB_MAX_COLUMNS];
+    db_unique_extra_t e, *moved;
+    size_t last, *head;
+    e = *extra_at(u, i);
+    if (!u->extras_lossy) {
+        if (e.prev != DB_NONE) extra_at(u, e.prev)->next = e.next;
+        else {
+            db_map_remove(&u->extra_heads, key, NULL);
+            if (e.next != DB_NONE &&
+                (!extra_key(t, u, extra_at(u, e.next)->position, other) ||
+                 db_map_insert(&u->extra_heads, other, &e.next) != DS_OK))
+                u->extras_lossy = 1;
+        }
+        if (e.next != DB_NONE) extra_at(u, e.next)->prev = e.prev;
+    }
+    last = ds_vec_size(&u->extras) - 1;
+    if (i != last) {
+        *extra_at(u, i) = *extra_at(u, last);
+        moved = extra_at(u, i);
+        if (!u->extras_lossy) {
+            if (moved->prev != DB_NONE) extra_at(u, moved->prev)->next = i;
+            else if (extra_key(t, u, moved->position, other) &&
+                     (head = (size_t *)db_map_get(&u->extra_heads, other)) != NULL)
+                *head = i;
+            else u->extras_lossy = 1;
+            if (moved->next != DB_NONE) extra_at(u, moved->next)->prev = i;
+        }
+    }
+    ds_vec_pop(&u->extras, NULL);
+    if (!ds_vec_size(&u->extras)) {
+        db_map_clear(&u->extra_heads);
+        u->extras_lossy = 0;
+    }
+}
+
+/* A deferrable key's row in: the map's entry, or a waiting row when
+ * another row holds the key. */
+static db_status_t deferrable_link(db_t *db, db_unique_t *u, const db_value_t *key, size_t position)
+{
+    ds_status_t rc;
+    rc = db_map_insert(&u->map, key, &position);
+    if (rc != DS_OK && rc != DS_EXISTS) {
+        db_map_compact(&u->map);
+        rc = db_map_insert(&u->map, key, &position);
+    }
+    if (rc == DS_EXISTS) return extra_add(db, u, key, position);
+    return rc == DS_OK ? DB_OK : db_alloc_error(db);
+}
+
+/* The map's entry of a key passes to its first waiting row (one whose
+ * move fails for memory waits on, as found by the probes and
+ * db_unique_pending). */
+static void extra_promote(db_table_t *t, db_unique_t *u, const db_value_t *key)
+{
+    db_value_t other[DB_MAX_COLUMNS];
+    size_t i, at;
+    i = extra_first(t, u, key);
+    if (i == DB_NONE) return;
+    at = extra_at(u, i)->position;
+    if (!extra_key(t, u, at, other) || db_map_insert(&u->map, other, &at) != DS_OK) return;
+    extra_remove(t, u, i, other);
+}
+
+/* A deferrable key's row out: the map's entry goes to a waiting row of
+ * the key, if any; a waiting row leaves its chain. */
+static void deferrable_unlink(db_table_t *t, db_unique_t *u, const db_value_t *key, size_t position)
+{
+    size_t *slot, i;
+    slot = (size_t *)db_map_get(&u->map, key);
+    if (!slot || *slot != position) {
+        i = extra_find(t, u, key, position);
+        if (i != DB_NONE) extra_remove(t, u, i, key);
+        return;
+    }
+    db_map_remove(&u->map, key, NULL);
+    extra_promote(t, u, key);
+}
+
+/* A row's key out of a map: by key, or for a deferrable key by row. */
+static void unique_unlink(db_table_t *t, db_unique_t *u, const db_value_t *key, size_t position)
+{
+    if (u->deferrable) deferrable_unlink(t, u, key, position);
+    else db_map_remove(&u->map, key, NULL);
+}
+
+int db_unique_deferred(const db_t *db, const db_unique_t *u)
+{
+    int deferred;
+    if (!u->deferrable || !db->transaction) return 0;
+    return db_constraint_mode(db, u, &deferred) ? deferred : u->initially_deferred;
+}
+
+int db_unique_waiting(const db_table_t *t)
+{
+    const db_unique_t *u;
+    size_t i;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
+        if (u->deferrable && ds_vec_size((ds_vec_t *)&u->extras)) return 1;
+    }
+    return 0;
+}
+
+size_t db_unique_extras_matching(db_t *db, db_table_t *t, db_unique_t *u, const db_value_t *key, size_t *out,
+                                 size_t room)
+{
+    size_t i, n;
+    (void)db;
+    for (n = 0, i = extra_first(t, u, key); i != DB_NONE; i = extra_next(t, u, key, i), n++)
+        if (n < room) out[n] = extra_at(u, i)->position;
+    return n;
+}
+
+/* A table's waiting rows of the open transaction: a violation where
+ * another row holds the key; a row whose key no row holds (its move into
+ * the map failed for memory) moves now. */
+static db_status_t pending_table(db_t *db, db_table_t *t, int scope, const db_unique_t *only)
+{
+    db_unique_t *u;
+    db_value_t key[DB_MAX_COLUMNS];
+    db_unique_extra_t *e;
+    size_t i, k;
+    unsigned long owner;
+    char message[160];
+    owner = db->transaction ? db->txn_stamp : 0;
+    for (k = 0; k < ds_vec_size(&t->uniques); k++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, k);
+        if (!u->deferrable || !ds_vec_size(&u->extras)) continue;
+        if (scope == 0 && db_unique_deferred(db, u)) continue;
+        if (scope == 2 && (only ? u != only : !db_unique_deferred(db, u))) continue;
+        for (i = 0; i < ds_vec_size(&u->extras); i++) {
+            e = (db_unique_extra_t *)ds_vec_at(&u->extras, i);
+            if (e->owner != owner || (scope == 0 && e->level < db->execute_depth) ||
+                !extra_key(t, u, e->position, key))
+                continue;
+            if (!db_map_contains(&u->map, key)) {
+                if (db_map_insert(&u->map, key, &e->position) != DS_OK) return db_alloc_error(db);
+                extra_remove(t, u, i--, key);
+                continue;
+            }
+            sprintf(message, "duplicate key violates %s constraint %.63s", u->primary ? "PRIMARY KEY" : "UNIQUE",
+                    u->name);
+            return db_fail_state(db, "23505", DB_CONSTRAINT, 0, message);
+        }
+    }
+    return DB_OK;
+}
+
+db_status_t db_unique_pending(db_t *db, size_t mark, int scope, const db_unique_t *only)
+{
+    db_change_t *e, *f;
+    db_status_t status;
+    size_t i, j;
+    for (i = scope == 0 ? mark : 0; i < ds_vec_size(&db->journal); i++) {
+        e = (db_change_t *)ds_vec_at(&db->journal, i);
+        if (!e->table || e->table->detached || (e->kind != ST_INSERT && e->kind != ST_UPDATE) ||
+            !db_unique_waiting(e->table))
+            continue;
+        /* Each table once. */
+        for (j = scope == 0 ? mark : 0; j < i; j++) {
+            f = (db_change_t *)ds_vec_at(&db->journal, j);
+            if (f->table == e->table && (f->kind == ST_INSERT || f->kind == ST_UPDATE)) break;
+        }
+        if (j < i) continue;
+        status = pending_table(db, e->table, scope, only);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
 }
 
 /* A PRIMARY KEY other than one INTEGER column is a UNIQUE map so flagged. */
@@ -98,6 +369,14 @@ size_t *db_unique_find(db_unique_t *u, const db_value_t *row)
 int db_has_primary(const db_table_t *t)
 {
     return t->primary != DB_NONE || db_unique_primary(t);
+}
+
+int db_has_deferrable(const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if ((*(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i))->deferrable) return 1;
+    return 0;
 }
 
 int db_has_overlaps(const db_table_t *t)
@@ -176,7 +455,8 @@ db_status_t db_overlaps_check(db_t *db, db_table_t *t, const db_unique_t *u, con
 }
 
 /* After a statement: the rows its journal entries from `mark` inserted or
- * updated, table by table, against the tables' WITHOUT OVERLAPS keys. */
+ * updated, table by table, against the tables' WITHOUT OVERLAPS keys;
+ * then the rows waiting on deferrable keys checked immediately. */
 db_status_t db_check_overlaps(db_t *db, size_t mark)
 {
     db_change_t *e, *f;
@@ -221,7 +501,7 @@ db_status_t db_check_overlaps(db_t *db, size_t mark)
         }
     }
     ds_vec_destroy(&written);
-    return status;
+    return status == DB_OK ? db_unique_pending(db, mark, 0, NULL) : status;
 }
 
 /* The INTEGER primary key's name: declared, or table_pkey as PostgreSQL names it. */
@@ -249,6 +529,11 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t)
             n++;
             slot = (size_t *)db_map_get(&u->map, key);
             if (!slot || *slot != pos) {
+                /* A deferrable key's row waiting while another holds it. */
+                if (u->deferrable && extra_find(t, u, key, pos) != DB_NONE) {
+                    n--;
+                    continue;
+                }
                 db_row_holder_release(db, &held);
                 return db_fail(db, DB_CORRUPT, 0, "UNIQUE map misses a row");
             }
@@ -264,6 +549,8 @@ db_status_t db_unique_verify(db_t *db, db_table_t *t)
 
 void db_unique_free(db_t *db, db_unique_t *u)
 {
+    ds_vec_destroy(&u->extras);
+    if (u->deferrable) db_map_destroy(&u->extra_heads);
     db_map_destroy(&u->map);
     db_free(db, u->name);
     db_free(db, u);
@@ -295,6 +582,8 @@ void db_unique_destroy(db_t *db, db_table_t *t)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        ds_vec_destroy(&u->extras);
+        if (u->deferrable) db_map_destroy(&u->extra_heads);
         db_map_destroy(&u->map);
         db_free(db, u->name);
         db_free(db, u);
@@ -314,6 +603,9 @@ db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip
     db_status_t status;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        /* A deferrable key's duplicates wait in its extras (publish); it
+         * decides no conflict (plan.c refuses it as an arbiter). */
+        if (u->deferrable) continue;
         status = db_tuple_map_db(db, &seen, &u->count, 0, DB_MAP_ROLE_OTHER);
         if (status != DB_OK) return status;
         rows = (db_value_t **)ds_vec_data(pending);
@@ -348,21 +640,24 @@ db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (db_map_reserve(&u->map, db_map_size(&u->map) + extra) != DS_OK)
+        if (db_map_reserve(&u->map, db_map_size(&u->map) + extra) != DS_OK ||
+            (u->deferrable && (ds_vec_reserve(&u->extras, ds_vec_size(&u->extras) + extra) != DS_OK ||
+                               db_map_reserve(&u->extra_heads, db_map_size(&u->extra_heads) + extra) != DS_OK)))
             return db_alloc_error(db);
     }
     return ds_vec_size(&t->indexes) || t->build ? db_index_reserve(db, t, ds_vec_size(&t->rows) + extra, extra) : DB_OK;
 }
 
 /* After db_unique_check and db_unique_reserve: cannot fail. */
-void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position)
+void db_unique_publish(db_t *db, db_table_t *t, const db_value_t *row, size_t position)
 {
     db_unique_t *u;
     db_value_t key[DB_MAX_COLUMNS];
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (unique_key(u, row, key)) db_map_insert(&u->map, key, &position);
+        if (unique_key(u, row, key) && db_map_insert(&u->map, key, &position) == DS_EXISTS && u->deferrable)
+            (void)extra_add(db, u, key, position);
     }
     db_index_link(t, row, position);
 }
@@ -378,16 +673,21 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!unique_key(u, row, key)) continue;
-        rc = db_map_insert(&u->map, key, &position);
-        if (rc != DS_OK && rc != DS_EXISTS) {
-            db_map_compact(&u->map);
+        if (u->deferrable) {
+            if (deferrable_link(db, u, key, position) == DB_OK) continue;
+            rc = DS_ERR_ALLOC;
+        } else {
             rc = db_map_insert(&u->map, key, &position);
+            if (rc != DS_OK && rc != DS_EXISTS) {
+                db_map_compact(&u->map);
+                rc = db_map_insert(&u->map, key, &position);
+            }
+            if (rc == DS_OK) continue;
         }
-        if (rc == DS_OK) continue;
         for (j = 0; j < i; j++) {
             db_unique_t *other;
             other = *(db_unique_t **)ds_vec_at(&t->uniques, j);
-            if (unique_key(other, row, key)) db_map_remove(&other->map, key, NULL);
+            if (unique_key(other, row, key)) unique_unlink(t, other, key, position);
         }
         return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
     }
@@ -397,7 +697,7 @@ db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, siz
         if (status != DB_OK) {
             for (i = 0; i < ds_vec_size(&t->uniques); i++) {
                 u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-                if (unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+                if (unique_key(u, row, key)) unique_unlink(t, u, key, position);
             }
             return status;
         }
@@ -412,7 +712,7 @@ void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position)
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+        if (unique_key(u, row, key)) unique_unlink(t, u, key, position);
     }
     db_index_unlink(t, row, position);
 }
@@ -460,7 +760,7 @@ void db_unique_remove_changed(db_table_t *t, const db_value_t *row, const db_val
     size_t i;
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (!unique_same(u, row, other) && unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+        if (!unique_same(u, row, other) && unique_key(u, row, key)) unique_unlink(t, u, key, position);
     }
     db_index_unlink_changed(t, row, other, position);
 }
@@ -477,16 +777,21 @@ db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (unique_same(u, row, other) || !unique_key(u, row, key)) continue;
-        rc = db_map_insert(&u->map, key, &position);
-        if (rc != DS_OK && rc != DS_EXISTS) {
-            db_map_compact(&u->map);
+        if (u->deferrable) {
+            if (deferrable_link(db, u, key, position) == DB_OK) continue;
+            rc = DS_ERR_ALLOC;
+        } else {
             rc = db_map_insert(&u->map, key, &position);
+            if (rc != DS_OK && rc != DS_EXISTS) {
+                db_map_compact(&u->map);
+                rc = db_map_insert(&u->map, key, &position);
+            }
+            if (rc == DS_OK) continue;
         }
-        if (rc == DS_OK) continue;
         for (j = 0; j < i; j++) {
             db_unique_t *taken;
             taken = *(db_unique_t **)ds_vec_at(&t->uniques, j);
-            if (!unique_same(taken, row, other) && unique_key(taken, row, key)) db_map_remove(&taken->map, key, NULL);
+            if (!unique_same(taken, row, other) && unique_key(taken, row, key)) unique_unlink(t, taken, key, position);
         }
         return rc == DS_EXISTS ? db_unique_violation(db, u) : db_alloc_error(db);
     }
@@ -497,7 +802,7 @@ db_status_t db_unique_insert_changed(db_t *db, db_table_t *t, const db_value_t *
         else {
             for (i = 0; i < ds_vec_size(&t->uniques); i++) {
                 u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-                if (!unique_same(u, row, other) && unique_key(u, row, key)) db_map_remove(&u->map, key, NULL);
+                if (!unique_same(u, row, other) && unique_key(u, row, key)) unique_unlink(t, u, key, position);
             }
             return status;
         }
@@ -579,7 +884,12 @@ void db_unique_repoint(db_table_t *t, const db_value_t *row, size_t from, size_t
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         if (!unique_key(u, row, key)) continue;
         slot = (size_t *)db_map_get(&u->map, key);
-        if (slot) *slot = to;
+        if (slot && (!u->deferrable || *slot == from)) *slot = to;
+        else if (u->deferrable) {
+            size_t k;
+            k = extra_find(t, u, key, from);
+            if (k != DB_NONE) extra_at(u, k)->position = to;
+        }
     }
     db_index_repoint(t, row, from, to);
 }

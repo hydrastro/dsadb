@@ -400,6 +400,14 @@ typedef struct db_unique {
     int separate_wal;              /* Not in an earlier CREATE; written by its own journal entry. */
     int primary;                   /* The PRIMARY KEY, unless one INTEGER column (primary). */
     int overlaps;                  /* WITHOUT OVERLAPS the table's period: no map, checked after writes. */
+    /* DEFERRABLE [INITIALLY DEFERRED]: a row whose key another row holds
+     * in the map waits in extras (db_unique_extra_t), until either goes,
+     * or until the key is checked: as statements end, or at COMMIT when
+     * deferred (db_unique_pending). */
+    int deferrable, initially_deferred;
+    ds_vec_t extras;
+    db_map_t extra_heads;          /* A key's first waiting row (unique.c). */
+    int extras_lossy;              /* Its rows found by a scan of extras instead. */
     db_map_t map;
     /* The columns' collations: key cells compare and hash under them. */
     unsigned char collations[DB_MAX_COLUMNS];
@@ -409,6 +417,16 @@ typedef struct db_unique {
 } db_unique_t;
 /* Put a unique constraint's collations on the key cells of a probe. */
 void db_unique_tag(const db_unique_t *u, db_value_t *key);
+/* A row of a deferrable key that another row's key matches, the
+ * transaction that wrote it (its txn_stamp) and the depth of the
+ * statement that did (execute_depth): a statement checks its own and its
+ * triggers', as it ends. */
+typedef struct db_unique_extra {
+    size_t position;
+    unsigned long owner;
+    int level;
+    size_t next, prev;             /* The key's other waiting rows, DB_NONE at the ends. */
+} db_unique_extra_t;
 
 /* A secondary index (CREATE INDEX, src/index.c): the hash of a row's key
  * cells maps to the newest slot with that hash, and the slots of one hash
@@ -1914,6 +1932,7 @@ typedef struct db_unique_def {
     size_t index[DB_MAX_COLUMNS];
     size_t count, offset;
     int nulls_not_distinct, primary;
+    int deferrable, initially_deferred;
     char *overlaps;                /* period WITHOUT OVERLAPS */
     /* CREATE TABLE's MySQL index definitions: 1 an INDEX or KEY (a
      * secondary index), 2 a UNIQUE INDEX or KEY (a UNIQUE index). */
@@ -2762,6 +2781,10 @@ typedef struct db_stmt_rare {
      * USER (db_trigger_state_set). */
     int trigger_state;
     char *trigger_name;
+    /* ALTER TABLE ... ALTER CONSTRAINT name: the foreign key, and its new
+     * deferral plus 4 (1 DEFERRABLE, 2 INITIALLY DEFERRED; db.c). */
+    char *altered_constraint;
+    int constraint_deferral;
     /* pg_input_is_valid and pg_input_error_info: SELECT CAST (? AS type)
      * for the last type named, kept among domain_rules (which finalize
      * it), and the schema it was made under (builtins.c). */
@@ -4765,6 +4788,11 @@ int db_trigger_state(const char *text);
 int db_replica_role(db_t *db);
 /* ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER (db.c). */
 db_status_t db_trigger_state_set(db_stmt_t *s, db_table_t *t);
+db_status_t db_alter_constraint(db_stmt_t *s, db_table_t *t);
+/* ALTER TABLE t DROP CONSTRAINT name, and ALTER TABLE t ADD the foreign
+ * key again with another deferral (ddl.c). */
+db_status_t db_foreign_key_redefine(db_t *db, const char *key, const db_table_t *t, const db_foreign_key_t *f,
+                                    int deferral, db_sql_text_t *drop, db_sql_text_t *add);
 unsigned long db_trigger_next_order(db_t *db);
 
 /* Assertions (SQL:2023 F521): a view-like catalog entry whose text is
@@ -5298,9 +5326,24 @@ int db_has_primary(const db_table_t *t);
 void db_primary_name(const db_table_t *t, char *out);
 void db_unique_destroy(db_t *db, db_table_t *t);
 db_status_t db_unique_violation(db_t *db, const db_unique_t *u);
+/* Whether a deferrable key waits for COMMIT, as constraint modes say. */
+int db_unique_deferred(const db_t *db, const db_unique_t *u);
+/* The open transaction's rows that share a deferrable key: scope 0 after
+ * a statement (its journal from mark), the keys checked immediately; 1 at
+ * COMMIT, every key; 2 SET CONSTRAINTS ... IMMEDIATE, only's or, only
+ * NULL, every deferred key's. A violation fails (23505). */
+db_status_t db_unique_pending(db_t *db, size_t mark, int scope, const db_unique_t *only);
+/* Whether a table's deferrable keys hold rows waiting for their check
+ * (TRUNCATE, ALTER and DROP TABLE refuse it: 55006). */
+int db_unique_waiting(const db_table_t *t);
+int db_has_deferrable(const db_table_t *t);
+/* The rows of extras whose key is key's, appended at out (room of them);
+ * returns how many there are. */
+size_t db_unique_extras_matching(db_t *db, db_table_t *t, db_unique_t *u, const db_value_t *key, size_t *out,
+                                 size_t room);
 db_status_t db_unique_check(db_t *db, db_table_t *t, ds_vec_t *pending, int skip);
 db_status_t db_unique_reserve(db_t *db, db_table_t *t, size_t extra);
-void db_unique_publish(db_table_t *t, const db_value_t *row, size_t position);
+void db_unique_publish(db_t *db, db_table_t *t, const db_value_t *row, size_t position);
 db_status_t db_unique_insert(db_t *db, db_table_t *t, const db_value_t *row, size_t position);
 void db_unique_remove(db_table_t *t, const db_value_t *row, size_t position);
 int db_cell_identical(const db_value_t *a, const db_value_t *b);

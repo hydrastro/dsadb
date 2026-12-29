@@ -138,7 +138,7 @@ static int key_has_null(db_t *db, db_table_t *t, const size_t *columns, size_t c
 static int becomes_key(const db_table_t *t, const size_t *columns, size_t count, int flags)
 {
     const db_column_t *col;
-    if (count != 1 || !(flags & 4) || (flags & 10) || t->primary != DB_NONE || t->disk || db_unique_primary(t))
+    if (count != 1 || !(flags & 4) || (flags & 26) || t->primary != DB_NONE || t->disk || db_unique_primary(t))
         return 0;
     col = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[0]);
     return col->type == DB_INTEGER || col->type == DB_BIGINT;
@@ -231,7 +231,7 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
         return db_fail(db, DB_CONSTRAINT, 0, message);
     }
     if (becomes_key(t, def->index, def->count, def->nulls_not_distinct | (def->primary << 2) |
-                                                (def->overlaps ? 8 : 0))) {
+                                                (def->overlaps ? 8 : 0) | (def->deferrable << 4))) {
         db_column_t *col;
         change->new_name = db_copy(db, def->name, strlen(def->name));
         if (!change->new_name) return db_alloc_error(db);
@@ -253,7 +253,8 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
     ds_vec_init(&change->items, sizeof(db_unique_t *), &db->context);
     if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
     status = db_unique_add(db, t, def->name, def->index, def->count,
-                           def->nulls_not_distinct | (def->primary << 2) | (def->overlaps ? 8 : 0));
+                           def->nulls_not_distinct | (def->primary << 2) | (def->overlaps ? 8 : 0) |
+                           (def->deferrable << 4) | (def->initially_deferred << 5));
     if (status != DB_OK) { ds_vec_destroy(&change->items); return status; }
     u = unique_at(t, ds_vec_size(&t->uniques) - 1);
     status = u->overlaps ? db_overlaps_check(db, t, u, NULL, 0) : db_unique_fill(db, t, u);
@@ -997,7 +998,7 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
         if ((flags & 4) && (db_has_primary(t) || key_has_null(db, t, columns, count, &column)))
             return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
         if ((flags & 8) && !t->period_name) return db_fail(db, DB_CORRUPT, 0, "invalid stored WITHOUT OVERLAPS");
-        if (becomes_key(t, columns, count, flags & 15)) {
+        if (becomes_key(t, columns, count, flags & 63)) {
             /* The table's own key, as when it was added. */
             status = promote_key(db, t, columns[0], name);
             if (status == DB_CONSTRAINT) return db_fail(db, DB_CORRUPT, 0, "invalid stored primary key");
@@ -1005,7 +1006,7 @@ db_status_t db_replay_constraint(db_t *db, db_table_t *t, int kind, const char *
             ((db_column_t *)ds_vec_at(&t->columns, columns[0]))->not_null = 1;
             return DB_OK;
         }
-        status = db_unique_add(db, t, name, columns, count, flags & 15);
+        status = db_unique_add(db, t, name, columns, count, flags & 63);
         if (status != DB_OK) return status;
         u = unique_at(t, ds_vec_size(&t->uniques) - 1);
         status = u->overlaps ? db_overlaps_check(db, t, u, NULL, 0) : db_unique_fill(db, t, u);

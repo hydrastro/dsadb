@@ -3129,7 +3129,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         slot = db_slot(table, position + i);
         slot->stored = *(db_value_t **)ds_vec_at(&pending, i);
         slot->id = ++table->last_id;
-        db_unique_publish(table, slot->stored, position + i);
+        db_unique_publish(db, table, slot->stored, position + i);
     }
     stmt->changes = count;
     if (stmt->kind == ST_CREATE || db->transaction || db->live != NULL) {
@@ -3229,7 +3229,7 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
         } else
         status = db_unique_add(s->db, change->table, u->name, u->index, u->count,
                                u->nulls_not_distinct | (u->primary << 2) | (u->overlaps ? 8 : 0) |
-                               (u->index_kind == 2 ? 2 : 0));
+                               (u->index_kind == 2 ? 2 : 0) | (u->deferrable << 4) | (u->initially_deferred << 5));
         if (status != DB_OK && !s->insert_source) {
             ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
             db_table_destroy(s->db, change->table);
@@ -6290,6 +6290,48 @@ db_status_t db_trigger_state_set(db_stmt_t *s, db_table_t *t)
     return end_implicit(db, implicit, mark, status);
 }
 
+/* ALTER TABLE t ALTER CONSTRAINT name [NOT] DEFERRABLE [INITIALLY ...]:
+ * the foreign key dropped and added again with its new deferral, in one
+ * transaction (its rows checked again). Another kind of constraint is
+ * refused, as in PostgreSQL 17 (42809). */
+db_status_t db_alter_constraint(db_stmt_t *s, db_table_t *t)
+{
+    db_t *db;
+    db_foreign_key_t *fk;
+    db_sql_text_t drop, add;
+    const char *name;
+    char message[200];
+    size_t i, mark;
+    int deferral, implicit;
+    db_status_t status;
+    db = s->db;
+    name = s->rare->altered_constraint;
+    deferral = s->rare->constraint_deferral & 3;
+    fk = NULL;
+    for (i = 0; i < ds_vec_size(&t->foreign_keys); i++)
+        if (!strcmp((*(db_foreign_key_t **)ds_vec_at(&t->foreign_keys, i))->name, name))
+            fk = *(db_foreign_key_t **)ds_vec_at(&t->foreign_keys, i);
+    if (!fk) {
+        sprintf(message, db_has_constraint(t, name) ?
+                "constraint \"%.63s\" of relation \"%.63s\" is not a foreign key constraint" :
+                "constraint \"%.63s\" of relation \"%.63s\" does not exist", name, db_bare_name(t->name));
+        return db_has_constraint(t, name) ? db_fail_state(db, "42809", DB_CONSTRAINT, 0, message) :
+                                            db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+    }
+    if (fk->deferrable == (deferral & 1) && fk->initially_deferred == (deferral >> 1)) return DB_OK;
+    memset(&drop, 0, sizeof(drop));
+    memset(&add, 0, sizeof(add));
+    drop.db = add.db = db;
+    status = db_foreign_key_redefine(db, t->name, t, fk, deferral, &drop, &add);
+    mark = ds_vec_size(&db->journal);
+    implicit = begin_implicit(db);
+    if (status == DB_OK) status = db_sql_run_text(db, &drop, 1, NULL, NULL);
+    if (status == DB_OK) status = db_sql_run_text(db, &add, 1, NULL, NULL);
+    db_free(db, drop.data);
+    db_free(db, add.data);
+    return end_implicit(db, implicit, mark, status);
+}
+
 /* CREATE SCHEMA's elements, in order, in the new schema (11.1): names
  * they create or read without a schema are the new schema's first. The
  * caller's transaction undoes the schema with them on failure. */
@@ -6943,7 +6985,7 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
             db_primary_key(&row[t->primary], &key);
             db_note_key(db, t, &key);
         }
-        db_unique_publish(t, row, position + i);
+        db_unique_publish(db, t, row, position + i);
     }
     memset(&change, 0, sizeof(change));
     change.kind = ST_INSERT;
@@ -7323,6 +7365,22 @@ static db_status_t written_changes(db_stmt_t *stmt)
             if (!strcmp(((db_column_t *)ds_vec_at(&(*owner)->columns, i))->name, stmt->old_column)) break;
         if (owner && i < ds_vec_size(&(*owner)->columns) && !db_is_generated(*owner, i)) return DB_OK;
     }
+    if (stmt->table_name && (stmt->kind == ST_TRUNCATE || stmt->kind == ST_DROP || stmt->kind == ST_ADD_COLUMN ||
+                             stmt->kind == ST_DROP_COLUMN || stmt->kind == ST_ALTER_COLUMN ||
+                             stmt->kind == ST_RENAME_COLUMN || stmt->kind == ST_RENAME_TABLE ||
+                             stmt->kind == ST_ADD_CONSTRAINT || stmt->kind == ST_DROP_CONSTRAINT)) {
+        /* Rows waiting for a deferrable key's check: PostgreSQL's pending
+         * trigger events, which these wait out. */
+        db_table_t **owner;
+        char message[160];
+        owner = (db_table_t **)ds_rh_map_get(&db->catalog, &stmt->table_name);
+        if (owner && db_unique_waiting(*owner)) {
+            sprintf(message, "cannot %s \"%.63s\" because it has pending trigger events",
+                    stmt->kind == ST_TRUNCATE ? "TRUNCATE" : stmt->kind == ST_DROP ? "DROP TABLE" : "ALTER TABLE",
+                    db_bare_name((*owner)->name));
+            return db_fail_state(db, "55006", DB_STATE, 0, message);
+        }
+    }
     status = db_graph_dependency(stmt);
     if (status != DB_OK) return status;
     memset(&entry, 0, sizeof(entry));
@@ -7339,8 +7397,10 @@ static db_status_t written_changes(db_stmt_t *stmt)
      * failure must undo the statement: journal it even in autocommit. */
     references = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) &&
                  db_references_involved(db, stmt->table);
-    /* So do WITHOUT OVERLAPS keys, checked when the change is complete. */
-    overlaps = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) && db_has_overlaps(stmt->table);
+    /* So do WITHOUT OVERLAPS keys, checked when the change is complete,
+     * and deferrable keys, whose rows wait for the end of it. */
+    overlaps = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE) &&
+               (db_has_overlaps(stmt->table) || db_has_deferrable(stmt->table));
     /* And FOR PORTION OF, whose leftovers follow the change. */
     portion = stmt->portion_name != NULL;
     /* And system versioning: replaced rows go to the history, which is
@@ -9150,6 +9210,22 @@ static db_status_t index_room(db_stmt_t *s, size_t n)
     return DB_OK;
 }
 
+/* A deferrable key's rows that wait while another row holds it (unique.c):
+ * candidates too. */
+static db_status_t probe_extras(db_stmt_t *s, const db_value_t *key)
+{
+    size_t n;
+    db_status_t status;
+    if (!s->unique_probe->deferrable || !ds_vec_size(&s->unique_probe->extras)) return DB_OK;
+    n = db_unique_extras_matching(s->db, s->table, s->unique_probe, key, NULL, 0);
+    if (!n) return DB_OK;
+    status = index_room(s, n);
+    if (status != DB_OK) return status;
+    s->probe_count += db_unique_extras_matching(s->db, s->table, s->unique_probe, key, s->index_slots + s->probe_count,
+                                                n);
+    return DB_OK;
+}
+
 /* An IN list on one key column (plan_index): the slots of each value's
  * key, the other cells in key; NULLs match nothing. A value whose key the
  * map or index cannot answer leaves the scan to read every row. */
@@ -9190,9 +9266,9 @@ static db_status_t probe_index_list(db_stmt_t *s, const size_t *columns, size_t 
         if (s->db->ssi) db_ssi_read_key(s->db, s->table, db_ssi_list(columns, count), db_tuple_hash(key, count));
         if (s->unique_probe) {
             slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
-            if (!slot) continue;
-            status = index_room(s, 1);
-            if (status == DB_OK) s->index_slots[s->probe_count++] = *slot;
+            status = slot ? index_room(s, 1) : DB_OK;
+            if (slot && status == DB_OK) s->index_slots[s->probe_count++] = *slot;
+            if (status == DB_OK) status = probe_extras(s, key);
             continue;
         }
         n = db_index_find(s->db, s->index_probe, s->table, key, s->index_slots + s->probe_count,
@@ -9281,6 +9357,12 @@ static db_status_t probe_index(db_stmt_t *s)
         db_unique_tag(s->unique_probe, key);
         slot = (const size_t *)db_map_get(&s->unique_probe->map, key);
         if (slot) s->index_slots[s->probe_count++] = *slot;
+        if (s->unique_probe->deferrable && ds_vec_size(&s->unique_probe->extras)) {
+            db_status_t status;
+            status = probe_extras(s, key);
+            if (status != DB_OK) return status;
+            unique_slots(s);
+        }
         s->probe_exact = probe_decides(s);
         return DB_OK;
     }
@@ -12450,7 +12532,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
     slot = db_slot(t, position);
     slot->stored = row;
     slot->id = ++t->last_id;
-    db_unique_publish(t, row, position);
+    db_unique_publish(db, t, row, position);
     if (extend) {
         (void)ds_vec_push(&extend->items, &row);
         extend->count++;

@@ -127,14 +127,17 @@ void db_foreign_key_shift(db_t *db, const db_table_t *t, size_t column, int delt
 
 /* The UNIQUE constraint whose columns are the referenced ones, or NULL
  * for the primary key. */
-static db_unique_t *referenced_unique(const db_foreign_key_t *fk, const db_table_t *parent)
+/* The parent's key on the referenced columns: a deferrable one only when
+ * `deferrable` (none can be referenced, as in PostgreSQL: its rows can
+ * share a key until COMMIT). */
+static db_unique_t *matching_unique(const db_foreign_key_t *fk, const db_table_t *parent, int deferrable)
 {
     db_unique_t *u;
     size_t i, j, k;
     for (i = 0; i < ds_vec_size(&parent->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&parent->uniques, i);
         /* A WITHOUT OVERLAPS key is unique only with its period. */
-        if (u->count != fk->count || u->overlaps) continue;
+        if (u->count != fk->count || u->overlaps || u->deferrable != deferrable) continue;
         for (j = 0; j < u->count; j++) {
             for (k = 0; k < fk->count && fk->parent_columns[k] != u->columns[j]; k++) {}
             if (k == fk->count) break;
@@ -142,6 +145,11 @@ static db_unique_t *referenced_unique(const db_foreign_key_t *fk, const db_table
         if (j == u->count) return u;
     }
     return NULL;
+}
+
+static db_unique_t *referenced_unique(const db_foreign_key_t *fk, const db_table_t *parent)
+{
+    return matching_unique(fk, parent, 0);
 }
 
 static int is_primary(const db_foreign_key_t *fk, const db_table_t *parent)
@@ -263,8 +271,16 @@ static db_status_t bind_parent(db_t *db, const db_table_t *t, db_foreign_key_t *
             return db_fail(db, code, offset, "the periods of a PERIOD foreign key have incompatible types");
         if (!temporal_unique(fk, parent))
             return db_fail(db, code, offset, "referenced columns are not a WITHOUT OVERLAPS key");
-    } else if (!is_primary(fk, parent) && !referenced_unique(fk, parent))
+    } else if (!is_primary(fk, parent) && !referenced_unique(fk, parent)) {
+        db_unique_t *u;
+        char message[160];
+        if ((u = matching_unique(fk, parent, 1)) != NULL) {
+            sprintf(message, "cannot use a deferrable %s for referenced table \"%.63s\"",
+                    u->primary ? "primary key" : "unique constraint", db_bare_name(parent->name));
+            return db_fail_state(db, "55000", code, offset, message);
+        }
         return db_fail(db, code, offset, "referenced columns are not a PRIMARY KEY or UNIQUE constraint");
+    }
     for (j = 0; j < fk->count; j++) {
         child_col = (db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, fk->columns[j]);
         parent_col = (db_column_t *)ds_vec_at(&parent->columns, fk->parent_columns[j]);
@@ -1528,7 +1544,8 @@ db_status_t db_references_hold(db_t *db)
 }
 
 /* COMMIT, or SET CONSTRAINTS ... IMMEDIATE for `only`: the deferred
- * constraints must hold for every change of the transaction. */
+ * constraints must hold for every change of the transaction, deferrable
+ * UNIQUE keys' too at COMMIT. */
 db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only)
 {
     ds_vec_t refs;
@@ -1538,6 +1555,10 @@ db_status_t db_check_deferred(db_t *db, const db_foreign_key_t *only)
     size_t i;
     int any;
     db_status_t status;
+    if (!only) {
+        status = db_unique_pending(db, 0, 1, NULL);
+        if (status != DB_OK) return status;
+    }
     if (!db->foreign_keys || !db->transaction) return DB_OK;
     ds_vec_init(&refs, sizeof(fk_ref_t), &db->context);
     ds_vec_init(&cache.tables, sizeof(db_table_t *), &db->context);
@@ -1566,9 +1587,26 @@ static int assertion_deferrable(const db_table_t *t)
     return db_assertion_parse(t->view_text, &deferrable, &deferred, &condition, &length) == DB_OK && deferrable;
 }
 
-/* SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}. Making a
- * deferred constraint immediate checks it at once; a violation leaves
- * every mode as it was. */
+static int named_in(const db_stmt_t *s, const char *name)
+{
+    size_t n;
+    if (!ds_vec_size((ds_vec_t *)&s->check_defs)) return 1;
+    for (n = 0; n < ds_vec_size((ds_vec_t *)&s->check_defs); n++)
+        if (!strcmp(name, ((db_check_def_t *)ds_vec_at((ds_vec_t *)&s->check_defs, n))->name)) return 1;
+    return 0;
+}
+
+static db_status_t not_deferrable(db_t *db, const db_check_def_t *name)
+{
+    char message[120];
+    sprintf(message, "constraint \"%.63s\" is not deferrable", name->name);
+    return db_fail_state(db, "42809", DB_CONSTRAINT, name->offset, message);
+}
+
+/* SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE}: foreign keys,
+ * assertions and UNIQUE and PRIMARY KEY constraints. Making a deferred
+ * constraint immediate checks it at once; a violation leaves every mode
+ * as it was. */
 db_status_t db_set_constraints(db_stmt_t *s)
 {
     db_t *db;
@@ -1577,9 +1615,11 @@ db_status_t db_set_constraints(db_stmt_t *s)
     void *value;
     db_table_t *t;
     db_foreign_key_t *fk;
+    db_unique_t *u;
     db_check_def_t *name;
     db_status_t status;
     int pass;
+    char message[120];
     db = s->db;
     if (!db->transaction) return DB_OK;
     for (n = 0; n < ds_vec_size(&s->check_defs); n++) {
@@ -1591,16 +1631,29 @@ db_status_t db_set_constraints(db_stmt_t *s)
             for (i = 0; i < ds_vec_size(&t->foreign_keys); i++) {
                 fk = fk_at(t, i);
                 if (strcmp(fk->name, name->name)) continue;
-                if (!fk->deferrable) return db_fail(db, DB_CONSTRAINT, name->offset, "constraint is not deferrable");
+                if (!fk->deferrable) return not_deferrable(db, name);
                 found = 1;
             }
+            for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+                u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+                if (u->index || strcmp(u->name, name->name)) continue;
+                if (!u->deferrable) return not_deferrable(db, name);
+                found = 1;
+            }
+            if (t->primary != DB_NONE && !t->view_text) {
+                char primary[80];
+                db_primary_name(t, primary);
+                if (!strcmp(primary, name->name)) return not_deferrable(db, name);
+            }
             if (db_is_assertion(t) && !strcmp(t->name, name->name)) {
-                if (!assertion_deferrable(t))
-                    return db_fail(db, DB_CONSTRAINT, name->offset, "constraint is not deferrable");
+                if (!assertion_deferrable(t)) return not_deferrable(db, name);
                 found = 1;
             }
         }
-        if (!found) return db_fail(db, DB_NOT_FOUND, name->offset, "unknown deferrable constraint");
+        if (!found) {
+            sprintf(message, "constraint \"%.63s\" does not exist", name->name);
+            return db_fail_state(db, "42704", DB_NOT_FOUND, name->offset, message);
+        }
     }
     /* Pass 0 checks what becomes immediate; pass 1 sets the modes. */
     for (pass = 0; pass < 2; pass++) {
@@ -1620,6 +1673,18 @@ db_status_t db_set_constraints(db_stmt_t *s)
                     if (status != DB_OK) return status;
                 } else if (ds_vec_size(&s->check_defs)) {
                     status = set_mode(db, fk, s->constraints_deferred);
+                    if (status != DB_OK) return status;
+                }
+            }
+            for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+                u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+                if (!u->deferrable || !named_in(s, u->name)) continue;
+                if (pass == 0) {
+                    if (!db_unique_deferred(db, u)) continue;
+                    status = db_unique_pending(db, 0, 2, u);
+                    if (status != DB_OK) return status;
+                } else if (ds_vec_size(&s->check_defs)) {
+                    status = set_mode(db, u, s->constraints_deferred);
                     if (status != DB_OK) return status;
                 }
             }

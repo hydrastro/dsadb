@@ -1312,6 +1312,13 @@ static db_status_t view_targets(db_stmt_t *stmt)
 
 static db_status_t conflict_target(db_stmt_t *s);
 
+/* A deferrable key cannot decide a conflict: its rows may wait. */
+static db_status_t deferrable_arbiter(db_stmt_t *s)
+{
+    return db_fail_state(s->db, "55000", DB_CONSTRAINT, 0, "ON CONFLICT does not support deferrable unique "
+                         "constraints/exclusion constraints as arbiters");
+}
+
 static db_status_t bind_targets(db_stmt_t *stmt)
 {
     size_t i, j, count, width;
@@ -1341,6 +1348,8 @@ static db_status_t bind_targets(db_stmt_t *stmt)
         status = conflict_target(stmt);
         if (status != DB_OK) return status;
     }
+    /* DO NOTHING without a target: every key decides, none deferrable. */
+    if (stmt->skip_conflict && !stmt->conflict_count && db_has_deferrable(stmt->table)) return deferrable_arbiter(stmt);
     if (stmt->upsert) {
         db_upsert_set_t *a;
         columns = (db_column_t *)ds_vec_data(&stmt->table->columns);
@@ -2724,7 +2733,8 @@ static void plan_unique_probe(db_stmt_t *s, db_join_t *join)
         const db_unique_t *u;
         int covered;
         u = *(const db_unique_t *const *)ds_vec_at(&join->table->uniques, i);
-        if (u->overlaps || u->count > join->key_count) continue;
+        /* A deferrable key's map holds one of the rows a key may have. */
+        if (u->overlaps || u->deferrable || u->count > join->key_count) continue;
         covered = 1;
         for (k = 0; covered && k < u->count; k++) {
             const db_join_key_t *key;
@@ -4791,7 +4801,7 @@ static db_unique_t *single_unique(const db_table_t *t, size_t column)
     db_unique_t *u;
     for (i = 0; i < ds_vec_size((ds_vec_t *)&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
-        if (u->count == 1 && u->columns[0] == column && !u->overlaps && !u->collated) return u;
+        if (u->count == 1 && u->columns[0] == column && !u->overlaps && !u->collated && !u->deferrable) return u;
     }
     return NULL;
 }
@@ -6535,6 +6545,7 @@ static db_status_t conflict_constraint(db_stmt_t *s, const char *name)
         if (u->overlaps)
             return db_fail_state(s->db, "0A000", DB_CONSTRAINT, 0,
                                  "ON CONFLICT is not supported with a WITHOUT OVERLAPS constraint");
+        if (u->deferrable) return deferrable_arbiter(s);
         s->conflict_unique = i + 1;
         return DB_OK;
     }
@@ -6567,6 +6578,7 @@ static db_status_t conflict_target(db_stmt_t *s)
         for (i = 0; u && *(db_unique_t **)ds_vec_at(&t->uniques, i) != u; i++) {}
         if (t->primary == DB_NONE && !u)
             return db_fail(s->db, DB_CONSTRAINT, 0, "DO UPDATE needs a conflict target or a primary key");
+        if (t->primary == DB_NONE && u->deferrable) return deferrable_arbiter(s);
         s->conflict_unique = t->primary != DB_NONE ? 0 : i + 1;
         return DB_OK;
     }
@@ -6612,6 +6624,7 @@ static db_status_t conflict_target(db_stmt_t *s)
             if (!expr.data && !condition.data) matched = 0;
         }
         if (matched && covered == plain + expr_count) {
+            if (u->deferrable) return deferrable_arbiter(s);
             s->conflict_unique = i + 1;
             return DB_OK;
         }

@@ -383,6 +383,24 @@ static void put_foreign_key(db_sql_text_t *b, const db_table_t *t, const db_fore
     if (f->deferrable) db_sql_put(b, f->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
 }
 
+db_status_t db_foreign_key_redefine(db_t *db, const char *key, const db_table_t *t, const db_foreign_key_t *f,
+                                    int deferral, db_sql_text_t *drop, db_sql_text_t *add)
+{
+    db_foreign_key_t copy;
+    copy = *f;
+    copy.deferrable = deferral & 1;
+    copy.initially_deferred = (deferral >> 1) & 1;
+    db_sql_put(drop, "ALTER TABLE ");
+    put_key(drop, key);
+    db_sql_put(drop, " DROP CONSTRAINT ");
+    put_name(drop, f->name);
+    db_sql_put(add, "ALTER TABLE ");
+    put_key(add, key);
+    db_sql_put(add, " ADD ");
+    put_foreign_key(add, t, &copy);
+    return drop->failed || add->failed ? db_alloc_error(db) : DB_OK;
+}
+
 void db_sql_column_type(db_sql_text_t *b, const db_column_t *c)
 {
     put_type(b, c);
@@ -519,6 +537,7 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
             put_name(b, t->period_name);
             db_sql_put(b, " WITHOUT OVERLAPS)");
         } else put_columns(b, t, u->columns, u->count);
+        if (u->deferrable) db_sql_put(b, u->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
     }
     for (i = 0; i < ds_vec_size(&t->checks); i++) {
         check = (const db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i);

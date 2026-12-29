@@ -403,7 +403,7 @@ static db_status_t apply_insert(db_t *db, ws_reader_t *r, ws_entry_t *entry)
         slot = db_slot(t, position + j);
         slot->stored = *(db_value_t **)ds_vec_at(&pending, j);
         slot->id = ++t->last_id;
-        db_unique_publish(t, slot->stored, position + j);
+        db_unique_publish(db, t, slot->stored, position + j);
     }
     t->write_serial++;
     t->append_serial++;

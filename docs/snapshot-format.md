@@ -254,6 +254,14 @@ with YEAR = 1 through SECOND = 6) and the fractional seconds precision. A
 cell is a sign byte and, little-endian in base 100, 5 pairs of months or
 10 pairs of microseconds.
 
+### Deferrable UNIQUE keys
+
+Bit 4 of a UNIQUE entry's flag byte (table records and WAL tag 13) marks
+a DEFERRABLE key, and bit 5 an INITIALLY DEFERRED one, which needs bit 4.
+Neither goes with bit 1 (an index). A deferrable PRIMARY KEY on one
+INTEGER column is stored as a UNIQUE entry with bits 2 and 4. Older
+readers reject both bits.
+
 ### Deferrable foreign keys (0.63.0)
 
 Bit 7 of a foreign key's action byte (in table records and WAL tag 13)
