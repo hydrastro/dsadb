@@ -2810,6 +2810,10 @@ typedef struct db_stmt_rare {
     /* MERGE with WHEN NOT MATCHED BY SOURCE: the query column of its source
      * mark (DB_ROW_ID_SOURCE), 0 without such clauses. */
     size_t merge_source;
+    /* MERGE ... RETURNING's source columns: its outer references, each the
+     * query column whose value it takes for a returned row (db.c). */
+    size_t *returning_columns;
+    size_t returning_count;
     /* INSERT, UPDATE and MERGE: the target's expression defaults parsed
      * (each as written, then CAST to its column's type), then compiled, by
      * column; NULL for a column without one. */

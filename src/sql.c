@@ -24994,6 +24994,210 @@ static db_status_t merge_scope(db_stmt_t *q, const db_expr_t *e, size_t join, si
     return e->right ? merge_scope(q, e->right, join, depth + 1) : DB_OK;
 }
 
+/* MERGE ... RETURNING reads the source's columns too (PostgreSQL 17).
+ * Each column the list names, but a target column, is probed as a column
+ * of the MERGE query, which binds it; a star of a source item (and each
+ * source item's for a bare star) is probed as that item's star, its
+ * columns closed by an end marker. Once the query compiles,
+ * returning_sources turns the probes it bound in the source into outer
+ * references of the MERGE, which execute_merge fills from the query's
+ * row. */
+typedef struct returning_probe {
+    db_expr_t *node;               /* The list's column; NULL for a star. */
+    db_expr_t *end;                /* A star's end marker in the query. */
+    size_t projection;             /* The query's projection; the list's of a star. */
+} returning_probe_t;
+
+typedef struct returning_probes {
+    returning_probe_t items[DB_MAX_COLUMNS];
+    size_t count;
+    size_t stars;                  /* The query's projection the first star was. */
+} returning_probes_t;
+
+static int probe_room(parser_t *p, const db_stmt_t *q, const returning_probes_t *set)
+{
+    if (set->count < DB_MAX_COLUMNS && ds_vec_size(&q->projections) + 1 < DB_MAX_COLUMNS) return 1;
+    parse_fail(p, DB_LIMIT, "too many MERGE expressions");
+    return 0;
+}
+
+static db_expr_t *probe_push(parser_t *p, db_stmt_t *q, const db_expr_t *e, const char *name)
+{
+    db_projection_t projection;
+    db_expr_t *copy;
+    copy = (db_expr_t *)db_arena_alloc(q, sizeof(*copy));
+    if (!copy) { p->status = db_alloc_error(q->db); return NULL; }
+    memcpy(copy, e, sizeof(*copy));
+    copy->left = copy->next = copy->right = NULL;
+    memset(&projection, 0, sizeof(projection));
+    projection.expr = copy;
+    projection.name = (char *)name;
+    projection.named = 1;
+    if (ds_vec_push(&q->projections, &projection) != DS_OK) { p->status = db_alloc_error(q->db); return NULL; }
+    return copy;
+}
+
+static void probe_columns(parser_t *p, db_stmt_t *q, db_expr_t *e, const db_stmt_t *m, const db_table_t *target,
+                          returning_probes_t *set, size_t depth)
+{
+    db_expr_t *arg;
+    size_t i;
+    if (!e || depth > 256 || p->status != DB_OK) return;
+    if (e->op == OP_COLUMN && e->name && !(e->qualifier && !strcmp(e->qualifier, m->alias))) {
+        for (i = 0; !e->qualifier && target && i < ds_vec_size(&target->columns); i++)
+            if (!strcmp(((const db_column_t *)ds_vec_at((ds_vec_t *)&target->columns, i))->name, e->name)) break;
+        if ((e->qualifier || !target || i == ds_vec_size(&target->columns)) && probe_room(p, q, set) &&
+            probe_push(p, q, e, e->name)) {
+            set->items[set->count].node = e;
+            set->items[set->count].end = NULL;
+            set->items[set->count].projection = ds_vec_size(&q->projections) - 1;
+            set->count++;
+        }
+    }
+    for (arg = e->left; arg; arg = arg->next) probe_columns(p, q, arg, m, target, set, depth + 1);
+    if (e->right) probe_columns(p, q, e->right, m, target, set, depth + 1);
+}
+
+static void probe_star(parser_t *p, db_stmt_t *q, const db_expr_t *star, const char *alias, size_t projection,
+                       returning_probes_t *set)
+{
+    db_expr_t item, *end;
+    if (!alias || !probe_room(p, q, set)) return;
+    if (set->stars == DB_NONE) set->stars = ds_vec_size(&q->projections);
+    item = *star;
+    item.qualifier = (char *)alias;
+    if (!probe_push(p, q, &item, "*")) return;
+    q->star = 1;
+    memset(&item, 0, sizeof(item));
+    item.op = OP_LITERAL;
+    item.offset = star->offset;
+    end = probe_push(p, q, &item, "merge star end");
+    if (!end) return;
+    set->items[set->count].node = NULL;
+    set->items[set->count].end = end;
+    set->items[set->count].projection = projection;
+    set->count++;
+}
+
+/* Probes for the RETURNING list: its columns, then its stars. The source
+ * items are the query's FROM items before the target's join. */
+static void returning_probes(parser_t *p, db_stmt_t *m, db_stmt_t *q, size_t target_join, const db_table_t *target,
+                             returning_probes_t *set)
+{
+    db_projection_t *projection;
+    const db_join_t *join;
+    size_t i, j;
+    for (i = 0; p->status == DB_OK && i < ds_vec_size(&m->projections); i++) {
+        projection = (db_projection_t *)ds_vec_at(&m->projections, i);
+        if (projection->expr && projection->expr->op != OP_STAR)
+            probe_columns(p, q, projection->expr, m, target, set, 0);
+    }
+    for (i = 0; p->status == DB_OK && i < ds_vec_size(&m->projections); i++) {
+        projection = (db_projection_t *)ds_vec_at(&m->projections, i);
+        if (!projection->expr || projection->expr->op != OP_STAR || projection->star_edits) continue;
+        if (projection->expr->qualifier) {
+            if (strcmp(projection->expr->qualifier, m->alias))
+                probe_star(p, q, projection->expr, projection->expr->qualifier, i, set);
+            continue;
+        }
+        probe_star(p, q, projection->expr, q->alias ? q->alias : q->table_name ? db_bare_name(q->table_name) : NULL,
+                   i, set);
+        for (j = 0; p->status == DB_OK && j < target_join; j++) {
+            join = (const db_join_t *)ds_vec_at(&q->joins, j);
+            if (!join->hidden) probe_star(p, q, projection->expr, join->alias, i, set);
+        }
+    }
+}
+
+static db_status_t source_ref(db_stmt_t *m, db_expr_t *node, const char *name, const db_projection_t *column,
+                              size_t at, size_t *columns, size_t *count)
+{
+    db_outer_ref_t ref;
+    if (*count == DB_MAX_COLUMNS) return db_fail(m->db, DB_LIMIT, node->offset, "too many outer references");
+    memset(&ref, 0, sizeof(ref));
+    ref.name = (char *)name;
+    ref.qualifier = node->qualifier;
+    ref.offset = node->offset;
+    ref.type = column->program ? column->program->type : DB_UNKNOWN;
+    if (ds_vec_push(&m->outer_refs, &ref) != DS_OK) return db_alloc_error(m->db);
+    node->op = OP_OUTER;
+    node->index = ds_vec_size(&m->outer_refs) - 1;
+    db_value_clear(&node->value);
+    columns[(*count)++] = at;
+    return DB_OK;
+}
+
+/* Once the query compiled: each probe it bound in the source, before the
+ * target's columns, becomes an outer reference of the MERGE; a star of
+ * the list becomes the source columns its probes found, followed by the
+ * star itself when bare (the target's columns, the MERGE's own). */
+static db_status_t returning_sources(parser_t *p, db_stmt_t *m, db_stmt_t *q, size_t target_join,
+                                     const returning_probes_t *set)
+{
+    const db_projection_t *column;
+    db_projection_t *projection, added;
+    db_expr_t *node;
+    ds_vec_t list;
+    size_t columns[DB_MAX_COLUMNS], count, start, at, i, k;
+    int starred;
+    db_status_t status;
+    start = ((const db_join_t *)ds_vec_at(&q->joins, target_join))->start;
+    count = 0;
+    status = DB_OK;
+    for (k = 0; status == DB_OK && k < set->count && set->items[k].node; k++) {
+        column = (const db_projection_t *)ds_vec_at(&q->projections, set->items[k].projection);
+        if (column->expr->op == OP_COLUMN && column->expr->index < start)
+            status = source_ref(m, set->items[k].node, set->items[k].node->name, column, set->items[k].projection,
+                                columns, &count);
+    }
+    if (status == DB_OK && k < set->count) {
+        /* The stars' columns, each star's up to its end marker, from where
+         * the first star was (nothing before it expands). */
+        ds_vec_init(&list, sizeof(db_projection_t), &m->db->context);
+        at = set->stars;
+        for (i = 0; status == DB_OK && i < ds_vec_size(&m->projections); i++) {
+            projection = (db_projection_t *)ds_vec_at(&m->projections, i);
+            starred = 0;
+            for (; status == DB_OK && k < set->count && set->items[k].projection == i; k++) {
+                starred = 1;
+                for (; status == DB_OK && at < ds_vec_size(&q->projections); at++) {
+                    column = (const db_projection_t *)ds_vec_at(&q->projections, at);
+                    if (column->expr == set->items[k].end) { at++; break; }
+                    if (column->expr->op != OP_COLUMN || column->expr->index >= start) continue;
+                    node = (db_expr_t *)db_arena_alloc(m, sizeof(*node));
+                    if (!node) { status = db_alloc_error(m->db); break; }
+                    node->offset = projection->expr->offset;
+                    status = source_ref(m, node, column->name, column, at, columns, &count);
+                    memset(&added, 0, sizeof(added));
+                    added.expr = node;
+                    added.name = column->name;
+                    added.named = 1;
+                    if (status == DB_OK && ds_vec_size(&list) == DB_MAX_COLUMNS)
+                        status = db_fail(m->db, DB_LIMIT, 0, "projection column limit exceeded");
+                    if (status == DB_OK && ds_vec_push(&list, &added) != DS_OK) status = db_alloc_error(m->db);
+                }
+            }
+            /* A bare star keeps the target's columns; a source item's goes. */
+            if (status != DB_OK || (starred && projection->expr->qualifier)) continue;
+            if (ds_vec_size(&list) == DB_MAX_COLUMNS)
+                status = db_fail(m->db, DB_LIMIT, 0, "projection column limit exceeded");
+            else if (ds_vec_push(&list, projection) != DS_OK) status = db_alloc_error(m->db);
+        }
+        if (status == DB_OK) {
+            ds_vec_destroy(&m->projections);
+            m->projections = list;
+        } else ds_vec_destroy(&list);
+    }
+    if (status == DB_OK && count) {
+        if (!parse_rare(p)) return p->status;
+        m->rare->returning_columns = (size_t *)db_arena_alloc(m, count * sizeof(size_t));
+        if (!m->rare->returning_columns) return db_alloc_error(m->db);
+        memcpy(m->rare->returning_columns, columns, count * sizeof(size_t));
+        m->rare->returning_count = count;
+    }
+    return status;
+}
+
 /* MERGE INTO target [[AS] alias] USING source ON condition
  * WHEN [NOT] MATCHED [BY {SOURCE | TARGET}] [AND condition] THEN action
  * ... */
@@ -25004,6 +25208,7 @@ static void merge_statement(parser_t *p)
     db_merge_clause_t clause;
     db_expr_t *rid;
     const db_table_t *target;
+    returning_probes_t probes;
     size_t target_join, i, k;
     m = p->stmt;
     m->kind = ST_MERGE;
@@ -25096,6 +25301,18 @@ static void merge_statement(parser_t *p)
     p->stmt = m;
     p->query_depth--;
     if (p->status == DB_OK && k && parse_rare(p)) m->rare->merge_source = k;
+    probes.count = 0;
+    probes.stars = DB_NONE;
+    if (p->status == DB_OK && take_keyword(p, "returning")) {
+        /* PostgreSQL 17's RETURNING: the target's row as an INSERT or an
+         * UPDATE left it, as a DELETE found it, the source's row (NULL for
+         * BY SOURCE's rows), and merge_action(). */
+        m->returning = 1;
+        p->merge_returning = 1;
+        projection_list(p);
+        p->merge_returning = 0;
+        if (p->status == DB_OK) returning_probes(p, m, q, target_join, target, &probes);
+    }
     if (p->status == DB_OK) p->status = db_compile(q);
     for (k = 0; p->status == DB_OK && k < ds_vec_size(&m->merge_clauses); k++) {
         const db_merge_clause_t *c;
@@ -25108,14 +25325,7 @@ static void merge_statement(parser_t *p)
             p->status = merge_scope(q, ((db_projection_t *)ds_vec_at(&q->projections, c->first + i))->expr,
                                     target_join, 0);
     }
-    if (p->status == DB_OK && take_keyword(p, "returning")) {
-        /* PostgreSQL 17's RETURNING: the target's row as an INSERT or an
-         * UPDATE left it, as a DELETE found it, and merge_action(). */
-        m->returning = 1;
-        p->merge_returning = 1;
-        projection_list(p);
-        p->merge_returning = 0;
-    }
+    if (p->status == DB_OK && probes.count) p->status = returning_sources(p, m, q, target_join, &probes);
 }
 
 static void conflict_update(parser_t *p)

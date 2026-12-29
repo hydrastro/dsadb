@@ -1057,11 +1057,12 @@ RETURNING merge_action(), w.*;
 
 As in PostgreSQL 17, `RETURNING` gives a row for each row a clause
 changed: the target's row as the INSERT or UPDATE left it, or as the
-DELETE found it, and `merge_action()` its action (`INSERT`, `UPDATE` or
-`DELETE`; it is refused anywhere else). The list reads the target's
-columns; the source's are not read there yet. A MERGE with RETURNING may
-be a WITH query (`WITH m AS (MERGE ... RETURNING ...) SELECT ... FROM
-m`).
+DELETE found it, the source's row (NULL in the rows of BY SOURCE
+clauses), and `merge_action()` its action (`INSERT`, `UPDATE` or
+`DELETE`; it is refused anywhere else). `RETURNING *` lists the source's
+columns, then the target's; `s.*` is a source item's, and a bare name
+both have is the target's. A MERGE with RETURNING may be a WITH query
+(`WITH m AS (MERGE ... RETURNING ...) SELECT ... FROM m`).
 
 ## SQL:2023 literals
 

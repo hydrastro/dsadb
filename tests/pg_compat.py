@@ -1793,6 +1793,32 @@ def merge_returning(dsadb):
              "ON w.winename = s.n WHEN NOT MATCHED THEN INSERT VALUES (s.n, s.d))", [("Pinot",)])
     case(db, "SELECT stock FROM OLD TABLE (MERGE INTO wines w USING (VALUES ('Pinot')) AS s(n) ON w.winename = s.n "
              "WHEN MATCHED THEN DELETE)", [(3,)])
+    # The source's columns too, NULL in BY SOURCE's rows; a bare star is the
+    # source's columns, then the target's, as PostgreSQL 17 lists them.
+    q = db.execute
+    q("CREATE TABLE rt (id integer PRIMARY KEY, v integer, note text)")
+    q("CREATE TABLE rs (id integer, x integer, label text)")
+    q("CREATE TABLE re (id integer, tag text)")
+    q("INSERT INTO rt VALUES (1, 1, 'one'), (2, 2, 'two'), (3, 3, 'three')")
+    q("INSERT INTO rs VALUES (2, 20, 'b'), (4, 40, 'd')")
+    q("INSERT INTO re VALUES (2, 'x2'), (4, 'x4')")
+    case(db, "WITH m AS (MERGE INTO rt t USING rs s ON t.id = s.id WHEN MATCHED THEN UPDATE SET note = s.label || '!' "
+             "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, s.label) WHEN NOT MATCHED BY SOURCE THEN "
+             "UPDATE SET v = -t.v RETURNING merge_action() AS a, s.label, upper(s.label) AS u, t.note, "
+             "s.x + t.v AS sum) SELECT * FROM m ORDER BY a, note",
+         [("INSERT", "d", "D", "d", 80), ("UPDATE", "b", "B", "b!", 22), ("UPDATE", None, None, "one", None),
+          ("UPDATE", None, None, "three", None)])
+    case(db, "MERGE INTO rt t USING rs s JOIN re e ON e.id = s.id ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 "
+             "RETURNING *", [(2, 20, "b", 2, "x2", 2, 0, "b!"), (4, 40, "d", 4, "x4", 4, 0, "d")])
+    case(db, "MERGE INTO rt t USING generate_series(1, 2) g ON t.id = g WHEN MATCHED THEN UPDATE SET v = g * 100 "
+             "RETURNING g.*, t.v, g + 1", [(1, 100, 2), (2, 200, 3)])
+    case(db, "MERGE INTO rt t USING rs s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 5 "
+             "RETURNING (SELECT count(*) FROM re e WHERE e.id = s.id) AS c, s.id, ? + s.x", [(1, 2, 21), (1, 4, 41)],
+         (1,))
+    case(db, "MERGE INTO rt t USING (SELECT id AS k, label FROM rs) s ON t.id = s.k WHEN MATCHED THEN DELETE "
+             "RETURNING s.*, t.id, label", [(2, "b", 2, "b"), (4, "d", 4, "d")])
+    case(db, "MERGE INTO rt t USING rs s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING s.nope", "unknown column")
+    case(db, "SELECT * FROM rt ORDER BY id", [(1, 100, "one"), (3, -3, "three")])
     db.close()
 
 

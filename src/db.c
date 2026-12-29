@@ -7056,6 +7056,25 @@ static db_status_t portion_leftovers(db_stmt_t *stmt, size_t mark)
 
 /* One pass over `source LEFT JOIN target`, staging every action, then
  * updates, deletes and inserts as journal entries under one mark. */
+/* A returned row of MERGE: RETURNING's source columns (its outer
+ * references) are the query row's while the row is made, and none after
+ * it, as the query's batch holds them. */
+static db_status_t merge_return(db_stmt_t *s, const db_batch_t *b, size_t r, const db_value_t *row)
+{
+    db_outer_ref_t *ref;
+    size_t i, count;
+    db_status_t status;
+    count = s->rare ? s->rare->returning_count : 0;
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < count; i++) {
+        ref = (db_outer_ref_t *)ds_vec_at(&s->outer_refs, i);
+        status = db_vector_cell(s->db, &b->columns[s->rare->returning_columns[i]], r, &ref->value);
+    }
+    if (status == DB_OK) status = db_return_row(s, row);
+    for (i = 0; i < count; i++) db_value_clear(&((db_outer_ref_t *)ds_vec_at(&s->outer_refs, i))->value);
+    return status;
+}
+
 static db_status_t execute_merge(db_stmt_t *s)
 {
     db_t *db;
@@ -7133,7 +7152,7 @@ static db_status_t execute_merge(db_stmt_t *s)
                 if (status == DB_OK && s->returning && s->delta != DELTA_OLD) {
                     s->left_id = t->last_id + ds_vec_size(&inserts);
                     if (s->rare) s->rare->merge_action = MERGE_INSERT;
-                    status = db_return_row(s, row);
+                    status = merge_return(s, b, r, row);
                 }
                 continue;
             }
@@ -7159,8 +7178,8 @@ static db_status_t execute_merge(db_stmt_t *s)
                 (s->delta == DELTA_OLD || s->delta == DELTA_NONE || c->action == MERGE_UPDATE)) {
                 s->left_id = db_slot(t, pos)->id;
                 if (s->rare) s->rare->merge_action = (int)c->action;
-                status = db_return_row(s, s->delta == DELTA_OLD || c->action == MERGE_DELETE ? edit.before :
-                                          edit.after);
+                status = merge_return(s, b, r, s->delta == DELTA_OLD || c->action == MERGE_DELETE ? edit.before :
+                                      edit.after);
             }
         }
     }
