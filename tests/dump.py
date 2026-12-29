@@ -356,6 +356,14 @@ CREATE UNIQUE INDEX once_tag ON once (tag) NULLS NOT DISTINCT;
 INSERT INTO once VALUES (1, NULL);
 CREATE FUNCTION upto(n INTEGER) RETURNS TABLE (k INTEGER) BEGIN
   DECLARE i INTEGER DEFAULT 0; WHILE i < n DO SET i = i + 1; SET k = i; RETURN NEXT; END WHILE; END;
+CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER);
+INSERT INTO stock VALUES (1, 10);
+CREATE FUNCTION take(k int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE stock SET qty = qty - 1 WHERE id = k;
+  RETURN (SELECT qty FROM stock WHERE id = k); END $$;
+CREATE FUNCTION peek(k int) RETURNS int STABLE STRICT LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT qty FROM stock
+  WHERE id = k); END $$;
+CREATE FUNCTION restock(k int, n int) RETURNS int LANGUAGE sql AS $$ UPDATE stock SET qty = qty + n WHERE id = k;
+  SELECT qty FROM stock WHERE id = k $$;
 GRANT USAGE ON SCHEMA sales TO reader;
 GRANT CREATE ON SCHEMA sales TO writer WITH GRANT OPTION;
 ALTER DEFAULT PRIVILEGES IN SCHEMA sales GRANT SELECT ON TABLES TO reader;
@@ -440,6 +448,11 @@ def fixed(dsadb, cli, work):
     sql = "SELECT greeting('x'), greeting(word => 'yo', who => 'z'), greeting('w', n => 0)"
     check(again.execute(sql), db.execute(sql), "defaults and named arguments")
     check(again.execute("SELECT * FROM upto(3)"), [(1,), (2,), (3,)], "a table function's SQL/PSM body")
+    # PL/pgSQL and LANGUAGE sql functions that change data, with their volatility.
+    sql = "SELECT take(1), peek(1), restock(1, 5), peek(NULL)"
+    check(again.execute(sql), db.execute(sql), "functions that change data")
+    check(again.execute("SELECT proname, provolatile FROM pg_proc WHERE proname IN ('take', 'peek', 'restock') "
+                        "ORDER BY 1"), [("peek", "s"), ("restock", "v"), ("take", "v")], "volatility")
     try:
         again.execute("INSERT INTO once VALUES (2, NULL)")
         raise AssertionError("NULLS NOT DISTINCT lost")

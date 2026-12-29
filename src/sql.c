@@ -8522,7 +8522,11 @@ static char *postgres_function(parser_t *p)
                 keyword(&look, "return") || keyword(&look, "begin") ||
                 (keyword(&look, "returns") && followed_by(&look, TK_END, "null"))) {
                 in_head = 0;
+                /* Without the blanks before the characteristic, which the
+                 * text rewritten adds again: a dump restored reads alike. */
                 head_end = look.start;
+                while (head_end > p->start && (p->sql[head_end - 1] == ' ' || p->sql[head_end - 1] == '\t'))
+                    head_end--;
             } else {
                 advance(&look);
                 continue;
@@ -8592,8 +8596,13 @@ static char *postgres_function(parser_t *p)
             } else if (take_keyword(&look, "specific")) advance(&look);
             else if (take_keyword(&look, "parameter")) { advance(&look); advance(&look); }
             else advance(&look);
-            text_put(&traits, " ");
-            text_add(&traits, p->sql + from, look.start - from);
+            {
+                size_t to;
+                to = look.start;
+                while (to > from && (p->sql[to - 1] == ' ' || p->sql[to - 1] == '\t')) to--;
+                text_put(&traits, " ");
+                text_add(&traits, p->sql + from, to - from);
+            }
         }
     }
     if (look.status != DB_OK) { p->status = look.status; goto none; }
@@ -8610,6 +8619,8 @@ static char *postgres_function(parser_t *p)
         db_free(p->stmt->db, traits.data);
         return out;
     }
+    /* A PL/pgSQL function made SQL/PSM already (a dump's): as it reads. */
+    if (plpgsql && !body && body_start != DB_NONE) goto none;
     if (plpgsql) {
         /* PL/pgSQL: the parameters named, RETURNS void an INTEGER that is
          * NULL, and the body as SQL/PSM (plpgsql.c). */
