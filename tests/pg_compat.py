@@ -2366,6 +2366,102 @@ def input_checks(dsadb):
     db.close()
 
 
+def newer_functions(dsadb):
+    """PostgreSQL 16's and 17's random(min, max), array_shuffle,
+    array_sample, width_bucket(operand, thresholds), date_trunc(field,
+    timestamptz, zone), jsonb_set_lax, json_scalar, pg_column_size and
+    pg_size_pretty, as PostgreSQL 17 answers them."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    db = dsadb.connect()
+    case(db, "SELECT random(1, 1), random(-5, -5), pg_typeof(random(1, 10)), pg_typeof(random(1::bigint, 10)), "
+             "pg_typeof(random(1, 2.5))", [(1, -5, "integer", "bigint", "numeric")])
+    case(db, "SELECT random(NULL, 1), random(1, NULL)", [(None, None)])
+    state(db, "SELECT random(5, 1)", "22023", "lower bound must be less than or equal to upper bound")
+    case(db, "SELECT scale(random(1.5, 2.25)), random(1.5, 1.5)", [(2, decimal.Decimal("1.5"))])
+    draws = db.execute("SELECT random(1, 6) FROM generate_series(1, 600)")
+    check(set(v for (v,) in draws), {1, 2, 3, 4, 5, 6}, "random(1, 6) reaches every value")
+    draws = db.execute("SELECT random(-9223372036854775808, 9223372036854775807) FROM generate_series(1, 50)")
+    check(len(set(v for (v,) in draws)) > 40, True, "random over every bigint")
+    draws = db.execute("SELECT random(0.00, 0.03) FROM generate_series(1, 300)")
+    check(set(v for (v,) in draws), {decimal.Decimal(x) for x in ("0.00", "0.01", "0.02", "0.03")},
+          "random(0.00, 0.03) at scale 2")
+    case(db, "SELECT array_shuffle(ARRAY[1]), array_shuffle(ARRAY[]::int[]), array_shuffle(NULL::int[]), "
+             "pg_typeof(array_shuffle(ARRAY['a','b']))", [([1], [], None, "text[]")])
+    case(db, "SELECT array_sample(ARRAY[1,2,3], 0), array_sample(ARRAY[1,2,3], 3) @> ARRAY[1,2,3], "
+             "cardinality(array_sample(ARRAY[1,2,3], 2)), array_sample(ARRAY[1,2,3], NULL)", [([], True, 2, None)])
+    orders = set(tuple(v) for (v,) in db.execute("SELECT array_shuffle(ARRAY[1,2,3]) FROM generate_series(1, 200)"))
+    check(len(orders), 6, "array_shuffle reaches every order")
+    for n in (4, -1):
+        state(db, "SELECT array_sample(ARRAY[1,2,3], %d)" % n, "22023", "sample size must be between 0 and 3")
+    case(db, "SELECT width_bucket(5, ARRAY[1, 3, 5, 7]), width_bucket(0, ARRAY[1, 3]), width_bucket(9, ARRAY[1, 3]), "
+             "width_bucket(3, ARRAY[1, 3]), width_bucket(2.5, ARRAY[1.0, 3.0])", [(3, 0, 2, 2, 1)])
+    case(db, "SELECT width_bucket(NULL::int, ARRAY[1]), width_bucket(1, NULL::int[]), width_bucket(1, ARRAY[]::int[]), "
+             "width_bucket(date '2024-06-01', ARRAY[date '2024-01-01', date '2025-01-01'])", [(None, None, 0, 1)])
+    state(db, "SELECT width_bucket(1, ARRAY[1, NULL])", "22004", "thresholds array must not contain NULLs")
+    case(db, "SELECT width_bucket(5.35, 0.024, 10.06, 5)", [(3,)])
+    case(db, "SET TIME ZONE 'UTC'", [])
+    case(db, "SELECT CAST(date_trunc('day', timestamptz '2024-01-01 12:00+00', 'Asia/Tokyo') AS text), "
+             "CAST(date_trunc('hour', timestamptz '2024-01-01 12:34+00', 'UTC') AS text), "
+             "CAST(date_trunc('month', timestamptz '2024-03-31 23:30+00', 'Europe/Rome') AS text)",
+         [("2023-12-31 15:00:00+00:00", "2024-01-01 12:00:00+00:00", "2024-03-31 22:00:00+00:00")])
+    case(db, "SELECT date_trunc('day', NULL::timestamptz, 'UTC'), date_trunc('day', timestamptz '2024-01-01', NULL)",
+         [(None, None)])
+    state(db, "SELECT date_trunc('day', timestamptz '2024-01-01 12:00+00', 'Nowhere/Zone')", "22023",
+          'time zone "Nowhere/Zone" not recognized')
+    case(db, "SELECT jsonb_set_lax('{\"a\":1}', '{a}', NULL)::text, "
+             "jsonb_set_lax('{\"a\":1}', '{a}', NULL, true, 'delete_key')::text, "
+             "jsonb_set_lax('{\"a\":1}', '{a}', NULL, true, 'return_target')::text, "
+             "jsonb_set_lax('{\"a\":1}', '{b}', '2')::text",
+         [('{"a": null}', "{}", '{"a": 1}', '{"a": 1, "b": 2}')])
+    case(db, "SELECT jsonb_set_lax('{\"a\":1}', '{b}', NULL, false, 'use_json_null')::text, "
+             "jsonb_set_lax(NULL, '{a}', '1')", [('{"a": 1}', None)])
+    state(db, "SELECT jsonb_set_lax('{\"a\":1}', '{a}', NULL, true, 'raise_exception')", "22004",
+          "JSON value must not be null")
+    state(db, "SELECT jsonb_set_lax('{\"a\":1}', '{a}', NULL, true, 'nonsense')", "22023", "null_value_treatment")
+    case(db, "SELECT json_scalar(1.5)::text, json_scalar('x')::text, json_scalar(true)::text, json_scalar(NULL), "
+             "json_scalar(date '2024-01-02')::text", [("1.5", '"x"', "true", None, '"2024-01-02"')])
+    case(db, "SELECT pg_column_size(1), pg_column_size(1::bigint), pg_column_size(1.5::float8), pg_column_size(true), "
+             "pg_column_size('abc'::text), pg_column_size(repeat('x', 200)), pg_column_size(date '2024-01-01'), "
+             "pg_column_size(NULL::int)", [(4, 8, 8, 1, 7, 204, 4, None)])
+    case(db, "SELECT pg_column_size(1.5), pg_column_size(123456789.123), pg_column_size(10000::numeric), "
+             "pg_column_size(0::numeric), pg_column_size(0.0001), pg_column_size(-1.5)",
+         [(10, 14, 8, 6, 8, 10)])
+    case(db, "SELECT pg_column_size('{\"a\":1}'::jsonb), pg_column_size('[1, \"ab\", true, null, "
+             "{\"k\": [2.5]}]'::jsonb), pg_column_size('\"str\"'::jsonb), pg_column_size('12.5'::jsonb), "
+             "pg_column_size('{\"b\":2,\"a\":{\"c\":\"x\"}}'::jsonb), pg_column_size('[]'::jsonb), "
+             "pg_column_size('null'::jsonb)", [(28, 74, 15, 22, 52, 8, 12)])
+    case(db, "SELECT pg_column_size(ARRAY[1,2,3]), pg_column_size(ARRAY['a','bc']), pg_column_size(ARRAY[1,NULL,3]), "
+             "pg_column_size(ARRAY[]::int[]), pg_column_size(ARRAY[1::bigint]), pg_column_size('\\x0102'::bytea)",
+         [(36, 40, 40, 16, 32, 6)])
+    # A column's size as its row keeps it: a 1-byte header for short ones.
+    case(db, "CREATE TABLE cs (t text, n numeric, a int[], j jsonb, b bytea, c char(5))", [])
+    case(db, "INSERT INTO cs VALUES ('abc', 1.5, ARRAY[1,2,3], '{\"a\":1}', '\\x0102', 'z'), "
+             "(repeat('x', 200), 123456789.123, ARRAY[1,NULL,3], '[1, \"ab\", true, null, {\"k\": [2.5]}]', "
+             "NULL, NULL), (repeat('x', 126), 10000, ARRAY[]::int[], '\"str\"', NULL, NULL), "
+             "(repeat('x', 127), 0, ARRAY[7], '12.5', NULL, NULL)", [])
+    case(db, "SELECT pg_column_size(t), pg_column_size(n), pg_column_size(a), pg_column_size(j), pg_column_size(b), "
+             "pg_column_size(c) FROM cs ORDER BY length(t)",
+         [(4, 7, 33, 25, 3, 6), (127, 5, 13, 12, None, None), (131, 3, 25, 19, None, None),
+          (204, 11, 37, 71, None, None)])
+    case(db, "SELECT pg_size_pretty(0::bigint), pg_size_pretty(10239::bigint), pg_size_pretty(10240::bigint), "
+             "pg_size_pretty(10751::bigint), pg_size_pretty(10752::bigint), pg_size_pretty(-10240::bigint)",
+         [("0 bytes", "10239 bytes", "10 kB", "10 kB", "11 kB", "-10 kB")])
+    case(db, "SELECT pg_size_pretty(10485247::bigint), pg_size_pretty(10485248::bigint), "
+             "pg_size_pretty(20971519::bigint), pg_size_pretty(1099511627776::bigint), "
+             "pg_size_pretty(9223372036854775807::bigint)", [("10239 kB", "10 MB", "20 MB", "1024 GB", "8192 PB")])
+    case(db, "SELECT pg_size_pretty(1234.5::numeric), pg_size_pretty(12345678901234567890::numeric), "
+             "pg_size_pretty(NULL::bigint), pg_size_pretty(1024::bigint * 1024 * 1024 * 1024 * 1024 * 10), "
+             "pg_size_pretty(-1::bigint)", [("1234.5 bytes", "10965 PB", None, "10 PB", "-1 bytes")])
+    db.close()
+
+
 def deferrable_keys(dsadb, cli, work):
     """UNIQUE and PRIMARY KEY constraints DEFERRABLE [INITIALLY DEFERRED]:
     rows may share a key until their statement ends, or until COMMIT while
@@ -2581,6 +2677,7 @@ def main():
         create_as_execute(dsadb)
         trigger_states(dsadb, cli, work)
         input_checks(dsadb)
+        newer_functions(dsadb)
         deferrable_keys(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)

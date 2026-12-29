@@ -4200,8 +4200,14 @@ enum {
     BUILTIN_SET_BYTE, BUILTIN_GET_BIT, BUILTIN_SET_BIT, BUILTIN_UUIDV7, BUILTIN_UUID_VERSION, BUILTIN_UUID_TIMESTAMP,
     BUILTIN_UNISTR, BUILTIN_TO_BIN, BUILTIN_TO_OCT, BUILTIN_SIZE_BYTES, BUILTIN_CRC32C, BUILTIN_UUID_SEND,
     BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN, BUILTIN_MERGE_ACTION,
-    BUILTIN_INPUT_IS_VALID, BUILTIN_INPUT_ERROR, BUILTIN_COLLATION_FOR
+    BUILTIN_INPUT_IS_VALID, BUILTIN_INPUT_ERROR, BUILTIN_COLLATION_FOR, BUILTIN_RANDOM_RANGE,
+    BUILTIN_ARRAY_SHUFFLE, BUILTIN_ARRAY_SAMPLE, BUILTIN_WIDTH_BUCKET, BUILTIN_DATE_TRUNC_ZONE,
+    BUILTIN_JSONB_SET_LAX, BUILTIN_COLUMN_SIZE, BUILTIN_COLUMN_SIZE_STORED, BUILTIN_SIZE_PRETTY
 };
+/* pg_column_size of a value, as PostgreSQL stores it: in a row's column
+ * (stored) or as a computed value (sizes.c); pg_size_pretty's text. */
+db_status_t db_pg_column_size(db_stmt_t *s, const db_value_t *v, int stored, db_value_t *out);
+db_status_t db_pg_size_pretty(db_stmt_t *s, const db_value_t *v, db_value_t *out);
 /* Whether text is a type's name and nothing else, as CAST (x AS name)
  * reads it (sql.c): DB_OK, or the error (42601, or the type's 42704). */
 db_status_t db_type_name_check(db_t *db, const char *text, size_t size);

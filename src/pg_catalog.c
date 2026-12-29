@@ -3606,20 +3606,6 @@ static long size_estimate(const relation_t *r)
     return 8192L * ((rows * width + 8191L) / 8192L + 1);
 }
 
-static void size_pretty(long n, char *out)
-{
-    static const char *const units[] = {"bytes", "kB", "MB", "GB", "TB"};
-    int unit;
-    long limit;
-    unit = 0;
-    limit = 10 * 1024L;
-    while (unit < 4 && (n >= limit || n <= -limit)) {
-        n = (n + (n < 0 ? -512 : 512)) / 1024;
-        unit++;
-    }
-    sprintf(out, "%ld %s", n, units[unit]);
-}
-
 /* A text argument as a C string (cut at size - 1 bytes). */
 static void text_copy(const db_value_t *v, char *out, size_t size)
 {
@@ -3905,8 +3891,8 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         return DB_OK;
     }
     case PGF_SIZE_PRETTY:
-        size_pretty(oid, buffer);
-        return text_result(s, buffer, out);
+        /* PostgreSQL's units and rounding, a NUMERIC's too (sizes.c). */
+        return db_pg_size_pretty(s, &args[0], out);
     case PGF_SERIAL_SEQUENCE: {
         /* pg_get_serial_sequence(table, column): an identity's or a
          * nextval default's sequence. */

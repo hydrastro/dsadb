@@ -3527,6 +3527,8 @@ static int contrib_call(parser_t *p, db_expr_t *expr)
         }
         if (!parse_rare(p)) return 1;
     }
+    /* pg_column_size of a column: its size in the row, as stored. */
+    if (code == BUILTIN_COLUMN_SIZE && expr->left && expr->left->op == OP_COLUMN) code = BUILTIN_COLUMN_SIZE_STORED;
     db_value_clear(&expr->value);
     expr->value.u.basic.integer = code;
     return 1;
@@ -3923,6 +3925,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "bitxor", OP_BITXOR, 2, 2 }, { "bitnot", OP_BITNOT, 1, 1 },
         { "bit_count", OP_BIT_COUNT, 1, 1 },
         { "random", OP_RANDOM, 0, 0 }, { "rand", OP_RANDOM, 0, 0 },
+        /* SQL/JSON's JSON_SCALAR (PostgreSQL 17): the value as JSON. */
+        { "json_scalar", OP_TO_JSONB, 1, 1 },
         { "gen_random_uuid", OP_UUID, 0, 0 }, { "uuid", OP_UUID, 0, 0 }, { "uuid_generate_v4", OP_UUID, 0, 0 },
         { "md5", OP_MD5, 1, 1 }, { "sha256", OP_SHA256, 1, 1 },
         { "sha1", OP_SHA1, 1, 1 }, { "sha", OP_SHA1, 1, 1 }, { "crc32", OP_CRC32, 1, 1 },
@@ -4416,6 +4420,14 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
     }
     for (i = 0; i < sizeof(funcs)/sizeof(funcs[0]); i++) {
         if (strcmp(expr->name, funcs[i].name)) continue;
+        if (db_builtin_named(expr->name)) {
+            /* Another count of arguments may be a built-in function's:
+             * random(min, max), width_bucket(x, thresholds), date_trunc
+             * (field, t, zone). */
+            size_t n;
+            n = call_arguments(p);
+            if ((n < funcs[i].lo || n > funcs[i].hi) && db_builtin_function(expr->name, n) >= 0) return 0;
+        }
         expr->op = funcs[i].op;
         tail = NULL;
         if (!funcs[i].hi) {

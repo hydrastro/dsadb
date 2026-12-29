@@ -9,8 +9,10 @@
  * crc32c. Each gives what PostgreSQL's gives, errors (and their
  * SQLSTATEs) included. */
 #include "internal.h"
+#include "jsonb.h"
 
 #include <dsa/algorithms/hash.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +55,18 @@ static const struct { const char *name; int code; size_t lo, hi; int type; const
      * columns (sql.c). */
     {"dsadb_input_error", BUILTIN_INPUT_ERROR, 3, 3, DB_TEXT, "tti"},
     /* COLLATION FOR (x), never called by name. */
-    {" collation for", BUILTIN_COLLATION_FOR, 1, 1, DB_TEXT, "a"}
+    {" collation for", BUILTIN_COLLATION_FOR, 1, 1, DB_TEXT, "a"},
+    /* PostgreSQL 16's and 17's; the type of random's result is its
+     * arguments' (db_builtin_type), as are the arrays'. */
+    {"random", BUILTIN_RANDOM_RANGE, 2, 2, DB_INTEGER, "aa"},
+    {"array_shuffle", BUILTIN_ARRAY_SHUFFLE, 1, 1, DB_NULL, "a"},
+    {"array_sample", BUILTIN_ARRAY_SAMPLE, 2, 2, DB_NULL, "ai"},
+    {"width_bucket", BUILTIN_WIDTH_BUCKET, 2, 2, DB_INTEGER, "aa"},
+    {"date_trunc", BUILTIN_DATE_TRUNC_ZONE, 3, 3, DB_TIMESTAMP_TZ, "tat"},
+    {"jsonb_set_lax", BUILTIN_JSONB_SET_LAX, 3, 5, DB_JSONB, "aaaat"},
+    {"pg_column_size", BUILTIN_COLUMN_SIZE, 1, 1, DB_INTEGER, "a"},
+    /* pg_column_size of a column, as it lies in its row (sql.c). */
+    {" pg_column_size stored", BUILTIN_COLUMN_SIZE_STORED, 1, 1, DB_INTEGER, "a"}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -81,7 +94,57 @@ int db_builtin_volatile(int code)
 {
     return code == BUILTIN_CLOCK_TIMESTAMP || code == BUILTIN_TIMEOFDAY || code == BUILTIN_UUIDV7 ||
            code == BUILTIN_MERGE_ACTION || (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC) ||
-           code == BUILTIN_INPUT_IS_VALID || code == BUILTIN_INPUT_ERROR;
+           code == BUILTIN_INPUT_IS_VALID || code == BUILTIN_INPUT_ERROR || code == BUILTIN_RANDOM_RANGE ||
+           code == BUILTIN_ARRAY_SHUFFLE || code == BUILTIN_ARRAY_SAMPLE;
+}
+
+static int known_type(int type)
+{
+    return type != DB_NULL && type != DB_UNKNOWN;
+}
+
+/* The types of PostgreSQL 16's and 17's newer functions' results, and
+ * their arguments' (42883 for others). */
+static db_status_t newer_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
+{
+    int a, b;
+    a = count > 0 ? (int)args[0].u.basic.integer : DB_NULL;
+    b = count > 1 ? (int)args[1].u.basic.integer : DB_NULL;
+    switch (code) {
+    case BUILTIN_RANDOM_RANGE:
+        if ((known_type(a) && a != DB_INTEGER && a != DB_BIGINT && a != DB_DECIMAL) ||
+            (known_type(b) && b != DB_INTEGER && b != DB_BIGINT && b != DB_DECIMAL))
+            break;
+        *out = a == DB_DECIMAL || b == DB_DECIMAL ? DB_DECIMAL : a == DB_BIGINT || b == DB_BIGINT ? DB_BIGINT :
+               DB_INTEGER;
+        return DB_OK;
+    case BUILTIN_ARRAY_SHUFFLE: case BUILTIN_ARRAY_SAMPLE:
+        if (known_type(a) && !db_is_array(a)) break;
+        if (code == BUILTIN_ARRAY_SAMPLE && known_type(b) && b != DB_INTEGER && b != DB_BIGINT) break;
+        *out = a;
+        return DB_OK;
+    case BUILTIN_WIDTH_BUCKET:
+        if (known_type(b) && !db_is_array(b)) break;
+        *out = DB_INTEGER;
+        return DB_OK;
+    case BUILTIN_DATE_TRUNC_ZONE:
+        if ((known_type(a) && a != DB_TEXT) || (known_type(b) && !db_is_temporal(b) && b != DB_TEXT) ||
+            (count > 2 && known_type((int)args[2].u.basic.integer) && (int)args[2].u.basic.integer != DB_TEXT))
+            break;
+        *out = DB_TIMESTAMP_TZ;
+        return DB_OK;
+    case BUILTIN_JSONB_SET_LAX:
+        *out = DB_JSONB;
+        return DB_OK;
+    case BUILTIN_SIZE_PRETTY:
+        if (known_type(a) && a != DB_INTEGER && a != DB_BIGINT && a != DB_DECIMAL) break;
+        *out = DB_TEXT;
+        return DB_OK;
+    default:
+        *out = DB_INTEGER;
+        return DB_OK;
+    }
+    return db_fail_state(db, "42883", DB_TYPE, offset, "function does not exist for these argument types");
 }
 
 /* COLLATION FOR of a type that has none: PostgreSQL's error, the type
@@ -112,6 +175,8 @@ db_status_t db_builtin_type(db_t *db, int code, const db_value_t *args, size_t c
             !(db_is_collection(type) && db_element_type(type) == DB_TEXT))
             return no_collation(db, type);
     }
+    if (code >= BUILTIN_RANDOM_RANGE && code <= BUILTIN_SIZE_PRETTY)
+        return newer_type(db, code, args, count, offset, out);
     for (i = 0; i < FUNCTION_COUNT && functions[i].code != code; i++) continue;
     if (i == FUNCTION_COUNT) return db_fail(db, DB_ERROR, offset, "unknown built-in function");
     *out = functions[i].type;
@@ -463,6 +528,356 @@ static db_status_t collation_for(db_stmt_t *s, const db_value_t *x, db_value_t *
     sprintf(name, "\"%.60s\"", db_collation_name(x->zone));
     for (i = 1; name[i]; i++) if (name[i] >= 'A' && name[i] <= 'Z') name[i] = (char)(name[i] - 'A' + 'a');
     return text_result(s, name, out);
+}
+
+/* ---- PostgreSQL 16's and 17's newer functions --------------------------- */
+
+static unsigned long random64(db_t *db)
+{
+    unsigned long hi;
+    hi = db_random32(db);
+    return ((hi << 16) << 16) | db_random32(db);
+}
+
+/* A uniform draw in [0, range], range up to every unsigned long. */
+static unsigned long random_below(db_t *db, unsigned long range)
+{
+    unsigned long r, limit;
+    if (range == (unsigned long)-1) return random64(db);
+    limit = (unsigned long)-1 - ((unsigned long)-1 % (range + 1));
+    do r = random64(db);
+    while (r >= limit && limit);
+    return r % (range + 1);
+}
+
+/* A NUMERIC's digits with its scale: the text, the point dropped and
+ * the fraction padded to scale, into digits (sign apart). */
+static size_t scaled_digits(const db_value_t *v, int scale, char *digits, int *negative)
+{
+    char text[DB_PRECISION + 8], *p;
+    size_t n, k;
+    int fraction;
+    db_format_number(v, text);
+    p = text;
+    *negative = *p == '-';
+    if (*negative) p++;
+    n = 0;
+    for (; *p && *p != '.'; p++) digits[n++] = *p;
+    fraction = 0;
+    if (*p == '.')
+        for (p++; *p; p++, fraction++) digits[n++] = *p;
+    for (; fraction < scale; fraction++) digits[n++] = '0';
+    /* No leading zeros, one digit at least. */
+    for (k = 0; k + 1 < n && digits[k] == '0'; k++) {}
+    memmove(digits, digits + k, n - k);
+    n -= k;
+    digits[n] = '\0';
+    return n;
+}
+
+static int value_scale(const db_value_t *v)
+{
+    char text[DB_PRECISION + 8], *point;
+    db_format_number(v, text);
+    point = strchr(text, '.');
+    return point ? (int)strlen(point + 1) : 0;
+}
+
+/* random(min, max) of NUMERICs: min plus a uniform draw of the values at
+ * the larger scale up to max - min, digit by digit, a draw past the range
+ * drawn again. */
+static db_status_t random_numeric(db_stmt_t *s, const db_value_t *lo, const db_value_t *hi, size_t offset,
+                                  db_value_t *out)
+{
+    db_t *db;
+    db_value_t range, step, low, high;
+    char digits[DB_PRECISION + 8], drawn[DB_PRECISION + 8];
+    size_t n, i;
+    int scale, negative, tries;
+    db_status_t status;
+    db = s->db;
+    low = *lo;
+    high = *hi;
+    db_widen(&low, DB_DECIMAL);
+    db_widen(&high, DB_DECIMAL);
+    scale = value_scale(&low) > value_scale(&high) ? value_scale(&low) : value_scale(&high);
+    status = db_numeric_op(db, OP_SUB, &high, &low, offset, &range);
+    if (status != DB_OK) return status;
+    n = scaled_digits(&range, scale, digits, &negative);
+    for (tries = 0; tries < 1000; tries++) {
+        for (i = 0; i < n; i++) drawn[i] = (char)('0' + random_below(db, 9));
+        drawn[n] = '\0';
+        if (memcmp(drawn, digits, n) <= 0) break;
+    }
+    if (scale) {
+        /* The draw scaled back: its last `scale` digits the fraction. */
+        char text[DB_PRECISION + 16];
+        size_t whole;
+        whole = n > (size_t)scale ? n - (size_t)scale : 0;
+        memcpy(text, "0", 2);
+        if (whole) memcpy(text, drawn, whole);
+        i = whole ? whole : 1;
+        text[i++] = '.';
+        if ((size_t)scale > n) {
+            memset(text + i, '0', (size_t)scale - n);
+            i += (size_t)scale - n;
+            memcpy(text + i, drawn, n);
+            i += n;
+        } else {
+            memcpy(text + i, drawn + whole, (size_t)scale);
+            i += (size_t)scale;
+        }
+        text[i] = '\0';
+        status = db_parse_number(db, text, i, 0, DB_DECIMAL, offset, &step);
+    } else status = db_parse_number(db, drawn, n, 0, DB_DECIMAL, offset, &step);
+    if (status != DB_OK) return status;
+    return db_numeric_op(db, OP_ADD, &low, &step, offset, out);
+}
+
+/* An INTEGER's or a BIGINT's value; 0 for one past a long. */
+static int long_of(const db_value_t *v, long *out)
+{
+    char text[DB_PRECISION + 8], *p;
+    unsigned long n, limit;
+    int negative;
+    if (v->type == DB_INTEGER) {
+        *out = v->u.basic.integer;
+        return 1;
+    }
+    db_format_number(v, text);
+    p = text;
+    negative = *p == '-';
+    if (negative) p++;
+    limit = negative ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+    for (n = 0; *p >= '0' && *p <= '9'; p++) {
+        if (n > (limit - (unsigned long)(*p - '0')) / 10UL) return 0;
+        n = n * 10UL + (unsigned long)(*p - '0');
+    }
+    if (*p) return 0;
+    *out = negative ? (long)(0UL - n) : (long)n;
+    return 1;
+}
+
+/* PostgreSQL 17's random(min, max): a uniform draw in [min, max], of the
+ * arguments' type; 22023 when min > max. */
+static db_status_t random_range(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    long lo, hi;
+    unsigned long draw;
+    if (db_compare_values(&args[0], &args[1]) > 0)
+        return db_fail_state(s->db, "22023", DB_RANGE, ins->offset,
+                             "lower bound must be less than or equal to upper bound");
+    if (ins->result_type == DB_DECIMAL || args[0].type == DB_DECIMAL || args[1].type == DB_DECIMAL)
+        return random_numeric(s, &args[0], &args[1], ins->offset, out);
+    if (!long_of(&args[0], &lo) || !long_of(&args[1], &hi))
+        return db_fail(s->db, DB_RANGE, ins->offset, "bigint out of range");
+    draw = random_below(s->db, (unsigned long)hi - (unsigned long)lo);
+    lo = (long)((unsigned long)lo + draw);
+    if (ins->result_type == DB_BIGINT || args[0].type == DB_BIGINT || args[1].type == DB_BIGINT) {
+        char digits[24];
+        sprintf(digits, "%ld", lo);
+        return bigint_result(s->db, digits, ins->offset, out);
+    }
+    return integer_result(lo, out);
+}
+
+/* array_shuffle(a) and array_sample(a, n): its elements in a random
+ * order, all or n of them (22023 for n past the cardinality). */
+static db_status_t array_draw(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int sample,
+                              db_value_t *out)
+{
+    db_value_t *elements, swap;
+    size_t count, i, j, keep;
+    long n;
+    char message[80];
+    db_status_t status;
+    status = db_collection_unpack(s->db, &args[0], &elements, &count);
+    if (status != DB_OK) return status;
+    keep = count;
+    if (sample) {
+        n = args[1].u.basic.integer;
+        if (n < 0 || (unsigned long)n > (unsigned long)count) {
+            db_free(s->db, elements);
+            sprintf(message, "sample size must be between 0 and %lu", (unsigned long)count);
+            return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, message);
+        }
+        keep = (size_t)n;
+    }
+    /* Fisher and Yates, the first keep places drawn. */
+    for (i = 0; i < keep && i + 1 < count; i++) {
+        j = i + (size_t)random_below(s->db, (unsigned long)(count - 1 - i));
+        swap = elements[i];
+        elements[i] = elements[j];
+        elements[j] = swap;
+    }
+    status = db_collection_pack(s->db, s, (int)args[0].type, elements, keep, out);
+    db_free(s->db, elements);
+    return status;
+}
+
+/* width_bucket(operand, thresholds): how many of the thresholds, sorted
+ * ascending, the operand reaches (a binary search, as PostgreSQL's). */
+static db_status_t bucket_of(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t *t;
+    size_t count, lo, hi, mid, i;
+    db_status_t status;
+    status = db_collection_unpack(s->db, &args[1], &t, &count);
+    if (status != DB_OK) return status;
+    for (i = 0; i < count; i++)
+        if (t[i].type == DB_NULL) {
+            db_free(s->db, t);
+            return db_fail_state(s->db, "22004", DB_CONSTRAINT, ins->offset, "thresholds array must not contain NULLs");
+        }
+    lo = 0;
+    hi = count;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (db_compare_values(&args[0], &t[mid]) < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    db_free(s->db, t);
+    return integer_result((long)lo, out);
+}
+
+/* date_trunc(field, timestamptz, zone): truncated where the zone keeps
+ * its clocks, as the session's zone would were it that one. */
+static db_status_t trunc_zoned(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_t *db;
+    db_instruction_t call;
+    db_value_t part[2], shown;
+    const struct db_zone *named, *kept_named;
+    int zone, kept_zone, local_zone;
+    char message[160];
+    db_status_t status;
+    db = s->db;
+    named = NULL;
+    zone = 0;
+    if (!db_zone_text(args[2].u.basic.text.data, args[2].u.basic.text.size, &zone) &&
+        !(named = db_zone_find(db, args[2].u.basic.text.data, args[2].u.basic.text.size))) {
+        sprintf(message, "time zone \"%.*s\" not recognized",
+                (int)(args[2].u.basic.text.size < 100 ? args[2].u.basic.text.size : 100), args[2].u.basic.text.data);
+        return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
+    }
+    part[0] = args[0];
+    part[1] = args[1];
+    if (!db_has_zone(part[1].type)) {
+        /* A timestamp or a date: the instant it is in the session's zone. */
+        db_value_t local;
+        local = args[1];
+        if (local.type == DB_DATE) {
+            local.type = DB_TIMESTAMP;
+            local.u.temporal.second = local.u.temporal.microsecond = 0;
+        }
+        status = db_zone_from_local(db, &local, db_session_minutes_for(db, &local), ins->offset, &part[1]);
+        if (status != DB_OK) return status;
+    }
+    /* The instant as the zone's clocks show it. */
+    local_zone = named ? db_zone_minutes_at(db, named, &part[1]) : zone;
+    status = db_zone_shift(db, &part[1], local_zone, ins->offset, &shown);
+    if (status != DB_OK) return status;
+    part[1] = shown;
+    memset(&call, 0, sizeof(call));
+    call.op = OP_DATE_TRUNC;
+    call.index = 2;
+    call.offset = ins->offset;
+    call.result_type = DB_TIMESTAMP_TZ;
+    kept_zone = db->session_zone;
+    kept_named = db->session_named;
+    db->session_zone = named ? kept_zone : zone;
+    db->session_named = named;
+    status = db_temporal_function(db, &call, part, out);
+    db->session_zone = kept_zone;
+    db->session_named = kept_named;
+    if (status != DB_OK || out->type != DB_TIMESTAMP_TZ) return status;
+    /* Shown, as any instant, in the session's zone. */
+    part[0] = *out;
+    return db_zone_shift(db, &part[0], db_session_minutes_at(db, &part[0]), ins->offset, out);
+}
+
+/* jsonb_set_lax's edit of the document part[0] at the path part[1] with
+ * the value part[2], create in part[3]: jsonb_set's, or for a NULL value
+ * what the treatment says. */
+static db_status_t lax_edit(db_stmt_t *s, const db_instruction_t *ins, db_value_t *part, const db_value_t *args,
+                            db_value_t *out)
+{
+    static const char *const treatments[] = {"use_json_null", "delete_key", "return_target", "raise_exception"};
+    db_instruction_t call;
+    db_value_t null_value;
+    const char *treatment;
+    size_t n;
+    int which;
+    db_status_t status;
+    memset(&call, 0, sizeof(call));
+    call.offset = ins->offset;
+    call.result_type = DB_JSONB;
+    call.op = OP_JSONB_SET;
+    call.index = 4;
+    if (part[2].type != DB_NULL) return db_jsonb_function(s, &call, part, out);
+    treatment = ins->index > 4 ? args[4].u.basic.text.data : "use_json_null";
+    n = ins->index > 4 ? args[4].u.basic.text.size : strlen(treatment);
+    for (which = 0; which < 4 && (strlen(treatments[which]) != n || memcmp(treatments[which], treatment, n)); which++)
+        continue;
+    if (which == 4)
+        return db_fail_state(s->db, "22023", DB_RANGE, ins->offset, "null_value_treatment must be \"delete_key\", "
+                             "\"return_target\", \"use_json_null\", or \"raise_exception\"");
+    if (which == 3) return db_fail_state(s->db, "22004", DB_CONSTRAINT, ins->offset, "JSON value must not be null");
+    if (which == 2) return bytes_result(s, DB_JSONB, part[0].u.basic.text.data, part[0].u.basic.text.size, out);
+    if (which == 1) {
+        call.op = OP_JSONB_DELETE_PATH;
+        call.index = 2;
+        return db_jsonb_function(s, &call, part, out);
+    }
+    status = db_jsonb_value(s->db, "null", 4, ins->offset, &null_value);
+    if (status != DB_OK) return status;
+    part[2] = null_value;
+    status = db_jsonb_function(s, &call, part, out);
+    db_free(s->db, (void *)null_value.u.basic.text.data);
+    return status;
+}
+
+/* jsonb_set_lax(target, path, value[, create[, treatment]]): jsonb_set,
+ * and for a NULL value what treatment says: use_json_null (the default),
+ * delete_key, return_target or raise_exception. Text arguments are read
+ * as their types: the documents as jsonb, the path as text[]. */
+static db_status_t set_lax(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_value_t part[4];
+    void *held[2];
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ins->index; i++)
+        if (i != 2 && args[i].type == DB_NULL) return DB_OK;
+    part[0] = args[0];
+    part[1] = args[1];
+    part[2] = args[2];
+    if (ins->index > 3) part[3] = args[3];
+    else {
+        db_value_clear(&part[3]);
+        part[3].type = DB_BOOLEAN;
+        part[3].u.basic.integer = 1;
+    }
+    held[0] = held[1] = NULL;
+    status = DB_OK;
+    if (part[0].type == DB_TEXT) {
+        status = db_jsonb_value(s->db, args[0].u.basic.text.data, args[0].u.basic.text.size, ins->offset, &part[0]);
+        held[0] = (void *)part[0].u.basic.text.data;
+    }
+    if (status == DB_OK && part[1].type == DB_TEXT) {
+        db_column_t path;
+        memset(&path, 0, sizeof(path));
+        path.type = (db_type_t)(DB_ARRAY + DB_TEXT);
+        status = db_collection_literal(s, &path, args[1].u.basic.text.data, args[1].u.basic.text.size, &part[1]);
+    }
+    if (status == DB_OK && part[2].type == DB_TEXT) {
+        status = db_jsonb_value(s->db, args[2].u.basic.text.data, args[2].u.basic.text.size, ins->offset, &part[2]);
+        held[1] = (void *)part[2].u.basic.text.data;
+    }
+    if (status == DB_OK) status = lax_edit(s, ins, part, args, out);
+    db_free(s->db, held[0]);
+    db_free(s->db, held[1]);
+    return status;
 }
 
 /* ---- the clock ----------------------------------------------------------- */
@@ -1044,6 +1459,7 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
     }
     if (code == BUILTIN_UUIDV7) return uuid_v7(s, out);
     if (code == BUILTIN_COLLATION_FOR) return collation_for(s, &args[0], out);
+    if (code == BUILTIN_JSONB_SET_LAX) return set_lax(s, ins, args, out);
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     switch (code) {
@@ -1070,6 +1486,14 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         return number_send(s, code, &args[0], ins->offset, out);
     case BUILTIN_TO_BIN: case BUILTIN_TO_OCT: return to_base(s, &args[0], code == BUILTIN_TO_BIN ? 1 : 3, out);
     case BUILTIN_SIZE_BYTES: return size_bytes(s, &args[0].u.basic.text, ins->offset, out);
+    case BUILTIN_RANDOM_RANGE: return random_range(s, ins, args, out);
+    case BUILTIN_ARRAY_SHUFFLE: case BUILTIN_ARRAY_SAMPLE:
+        return array_draw(s, ins, args, code == BUILTIN_ARRAY_SAMPLE, out);
+    case BUILTIN_WIDTH_BUCKET: return bucket_of(s, ins, args, out);
+    case BUILTIN_DATE_TRUNC_ZONE: return trunc_zoned(s, ins, args, out);
+    case BUILTIN_COLUMN_SIZE: case BUILTIN_COLUMN_SIZE_STORED:
+        return db_pg_column_size(s, &args[0], code == BUILTIN_COLUMN_SIZE_STORED, out);
+    case BUILTIN_SIZE_PRETTY: return db_pg_size_pretty(s, &args[0], out);
     case BUILTIN_INPUT_IS_VALID: return input_check(s, &args[0].u.basic.text, &args[1].u.basic.text, -1, out);
     case BUILTIN_INPUT_ERROR:
         return input_check(s, &args[0].u.basic.text, &args[1].u.basic.text, args[2].u.basic.integer ? 1 : 0, out);

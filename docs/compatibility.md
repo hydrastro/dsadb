@@ -412,6 +412,19 @@ their errors and SQLSTATEs too (`src/builtins.c`):
   type (42704, also for `CAST (x AS nosuch)`). Each statement keeps the
   cast prepared for the last type it named, so a column checked
   against one type costs a computed expression a row.
+- PostgreSQL 16's and 17's `random(min, max)` (a uniform draw of the
+  arguments' type, a NUMERIC's at the larger scale; 22023 when min > max),
+  `array_shuffle`, `array_sample(a, n)`, `width_bucket(operand,
+  thresholds)` (how many of the sorted thresholds the operand reaches;
+  22004 for a NULL one), `date_trunc(field, timestamptz, zone)` (truncated
+  where the zone keeps its clocks), `jsonb_set_lax` (its four treatments of
+  a NULL value) and `json_scalar`.
+- `pg_column_size`: the bytes PostgreSQL gives the value, fixed widths,
+  varlenas with a 4-byte header computed and a 1-byte one for a short
+  column in its row, NUMERIC's base-10000 digits, and jsonb's and arrays'
+  layouts with their alignment. A SMALLINT counts 4 bytes and a uuid its
+  text here, as dsadb keeps them. `pg_size_pretty` writes bytes, kB, MB,
+  GB, TB and PB with PostgreSQL's limits and rounding, a NUMERIC's too.
 - `COLLATION FOR (expression)`: the name of its collation as an
   identifier (`"default"`, `"C"` for code point order, `"nocase"`,
   `"unicode"`), NULL for an untyped string or NULL, and 42804 for a type
