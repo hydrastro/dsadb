@@ -1349,13 +1349,16 @@ static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_st
 /* A query that calls a function that may change data reads the stored
  * tables of its FROM clauses through derived tables of their rows, made
  * as it starts (PostgreSQL's snapshot): the function may change them as
- * the query runs (SELECT f(id) FROM t). It is parsed again so; if that
- * fails it stays as it was, and such a change fails as it runs. */
+ * the query runs (SELECT f(id) FROM t), so does an INSERT's query (INSERT
+ * ... SELECT f(id) FROM t). It is parsed again so; if that fails it stays
+ * as it was, and such a change fails as it runs. */
 static db_status_t parse_snapshot(db_t *db, db_stmt_t **stmt, const char *sql, size_t size)
 {
     db_stmt_t *again;
     db_status_t status;
-    if ((*stmt)->kind != ST_SELECT || (*stmt)->lock_mode || !db_calls_writer(*stmt)) return DB_OK;
+    if ((*stmt)->kind == ST_INSERT ? !(*stmt)->insert_source || !db_calls_writer((*stmt)->insert_source) :
+        (*stmt)->kind != ST_SELECT || (*stmt)->lock_mode || !db_calls_writer(*stmt))
+        return DB_OK;
     status = db_statement_new(db, &again);
     if (status != DB_OK) return status;
     again->routine_scope = (*stmt)->routine_scope;
@@ -2816,15 +2819,47 @@ static db_copy_t *copy_file(db_stmt_t *source)
     return d && d->file && !d->file->foreign ? d->file : NULL;
 }
 
+static db_status_t fetch_batch(db_stmt_t *stmt, const db_batch_t **out);
+
+/* A query run whole, its rows kept for db_next: it holds no table in
+ * place while what reads its rows runs a BEFORE trigger's or a function's
+ * change between them (the guard of check_execution). */
+static db_status_t execute_kept(db_stmt_t *q, const db_temporal_t *clock)
+{
+    const db_batch_t *batch;
+    db_status_t status;
+    status = db_execute_at(q, clock);
+    while (status == DB_OK && (status = fetch_batch(q, &batch)) == DB_ROW) status = db_buffer_batch(q, batch);
+    if (status == DB_DONE) status = DB_OK;
+    if (status != DB_OK) return status;
+    q->buffered = 1;
+    q->state = ST_RUNNING;
+    return DB_OK;
+}
+
+/* Whether a change reads its query's rows whole first: its BEFORE row
+ * triggers run functions, which may change data between the rows. -1 on
+ * an error. (A function its query calls reads that query's own copies:
+ * parse_snapshot.) */
+static int keeps_rows(db_stmt_t *stmt)
+{
+    return db_trigger_before_function(stmt);
+}
+
 /* The INSERT's source run, a COPY's file read copy_rows rows at a time. */
 static db_status_t source_start(db_stmt_t *stmt, db_copy_t **copy)
 {
     db_status_t status;
+    int keep;
     *copy = copy_file(stmt->insert_source);
     if (*copy) (*copy)->piece_rows = (size_t)stmt->db->settings[DB_SETTING_COPY_ROWS];
     /* Its rows reach insert_rows as values, not text read back. */
     status = db_raw_bits(stmt->insert_source, DB_RAW_REALS | DB_RAW_VALUES);
-    return status == DB_OK ? db_execute_at(stmt->insert_source, &stmt->clock_value) : status;
+    if (status != DB_OK) return status;
+    keep = *copy ? 0 : keeps_rows(stmt);
+    if (keep < 0) return stmt->db->error.code;
+    return keep ? execute_kept(stmt->insert_source, &stmt->clock_value) :
+                  db_execute_at(stmt->insert_source, &stmt->clock_value);
 }
 
 /* The source's next batch: past its last, while a COPY's file goes on,
@@ -2899,11 +2934,15 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key, next_key;
     size_t staged, mark;
-    int single, batches, deferred;
+    int single, batches, deferred, upserting;
+    db_upsert_t upsert;
     db_copy_t *copy;
     db = stmt->db;
     staged = mark = 0;
     copy = NULL;
+    upserting = stmt->upsert && !db->writer;
+    upsert.per_row = 0;
+    if (upserting && db_upsert_start(stmt, &upsert) != DB_OK) return db->error.code;
     batches = insert_batches(stmt, table);
     /* An upsert's rows that update keep their generated cells: those of
      * the rows it inserts are computed there (db_upsert_defers). */
@@ -3012,6 +3051,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (status != DB_OK) goto done;
         }
         if (stmt->auto_key) {
+            /* After any key stored meanwhile (a BEFORE trigger's INSERT). */
+            if (table->has_key_high && db_key_compare(&table->key_high, &next_key) > 0) next_key = table->key_high;
             status = db_next_key(db, table, &next_key, &value);
             if (status != DB_OK) goto done;
             row[table->primary] = value;
@@ -3036,7 +3077,16 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             status = db_check_row(stmt, row);
             if (status != DB_OK) goto done;
         }
-        if (stmt->upsert) continue;
+        if (stmt->upsert) {
+            /* With BEFORE trigger functions, each row as it comes, before
+             * the next one's triggers, as PostgreSQL's; the source is read
+             * whole then (keeps_rows), else the rows wait for its end. */
+            if (upsert.per_row) {
+                status = db_upsert_row(stmt, (db_value_t **)ds_vec_back(&pending), deferred, &upsert);
+                if (status != DB_OK) goto done;
+            }
+            continue;
+        }
         if (table->primary != DB_NONE) {
             db_primary_key(&row[table->primary],&key);
             if (db->writer && table->disk) {
@@ -3070,7 +3120,16 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             if (!single) ds_rh_map_clear(&keys);
         }
     }
-    if (stmt->upsert) { status = db_upsert(stmt, &pending, deferred); goto done; }
+    if (stmt->upsert) {
+        if (db->writer) status = db_paged_upsert(stmt, &pending);
+        else {
+            for (i = 0; !upsert.per_row && status == DB_OK && i < ds_vec_size(&pending); i++)
+                status = db_upsert_row(stmt, (db_value_t **)ds_vec_at(&pending, i), deferred, &upsert);
+            upserting = 0;
+            status = db_upsert_end(stmt, &upsert, status);
+        }
+        goto done;
+    }
     if (ds_vec_size(&table->uniques)) {
         status = db->writer && table->disk ? db_paged_check_uniques(stmt, &pending) :
                  db_unique_check(db, table, &pending, stmt->skip_conflict);
@@ -3098,6 +3157,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         goto done;
     }
     position = ds_vec_size(&table->rows);
+    /* Rows its triggers' statements stored meanwhile come before. */
+    if (record) record->first = position;
     if (!reserve_rows(db, table, position + count) ||
         (table->primary != DB_NONE && !reserve_keys(db, table, db_keymap_size(&table->index) + count))) {
         status = db_alloc_error(db); goto done;
@@ -3139,6 +3200,7 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         ds_vec_init(&pending, sizeof(db_value_t *), &db->context);
     } else ds_vec_clear(&pending);
 done:
+    if (upserting) status = db_upsert_end(stmt, &upsert, status);
     if (stmt->insert_source) db_reset(stmt->insert_source);
     if (copy) db_copy_close(db, copy);
     /* A failed batch, or the source failing past one, takes back them all. */
@@ -3716,8 +3778,29 @@ static db_status_t check_execution(db_stmt_t *stmt)
             }
         }
     }
+    /* A table whose rows a statement under way is changing takes no other
+     * change of its rows until they are stored: its BEFORE triggers and the
+     * functions it calls change other tables (PostgreSQL's may change this
+     * one too). */
+    if (stmt->table && stmt->table->changing &&
+        (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE ||
+         stmt->kind == ST_TRUNCATE)) {
+        char message[160];
+        sprintf(message, "table \"%.63s\" is being changed by the statement that runs this one (an AFTER trigger "
+                "can change it)", db_bare_name(stmt->table->name));
+        return db_fail_state(stmt->db, "27000", DB_STATE, 0, message);
+    }
+    /* An INSERT's rows wait to be stored: its table's rows may change, not
+     * all go at once, as in PostgreSQL. */
+    if (stmt->table && stmt->table->inserting && stmt->kind == ST_TRUNCATE) {
+        char message[160];
+        sprintf(message, "cannot TRUNCATE \"%.63s\" because it is being used by active queries in this session",
+                db_bare_name(stmt->table->name));
+        return db_fail_state(stmt->db, "55006", DB_STATE, 0, message);
+    }
     /* What the running routine may run (routine.c): a STABLE function
-     * changes nothing, nor does a function a data change calls. */
+     * changes nothing, a BEFORE trigger or a function a change of rows
+     * calls changes data but not the schema. */
     if (stmt->db->frame && stmt->db->frame->refuses) {
         status = db_routine_allows(stmt);
         if (status != DB_OK) return status;
@@ -7005,7 +7088,13 @@ db_status_t db_publish_rows(db_t *db, db_table_t *t, ds_vec_t *rows)
 
 static db_status_t merge_inserts(db_stmt_t *s, ds_vec_t *rows)
 {
-    return db_publish_rows(s->db, s->table, rows);
+    db_status_t status;
+    size_t mark;
+    mark = ds_vec_size(&s->db->journal);
+    status = db_publish_rows(s->db, s->table, rows);
+    if (status == DB_OK && ds_vec_size(&s->db->journal) > mark)
+        ((db_change_t *)ds_vec_back(&s->db->journal))->made_by = s;
+    return status;
 }
 
 /* UPDATE or DELETE ... FOR PORTION OF: what lies outside the bounds of
@@ -7083,14 +7172,15 @@ static db_status_t execute_merge(db_stmt_t *s)
     db_stmt_t *q;
     const db_batch_t *b;
     db_change_t updates, deletes;
+    db_under_way_t under_way;
     ds_vec_t inserts;
     db_merge_clause_t *c;
     db_edit_t edit;
     db_value_t rid, *row;
     db_key_t next_key;
     unsigned char *touched;
-    size_t r, pos, mark, width, changes, source;
-    int kind;
+    size_t r, pos, mark, own, width, changes, source;
+    int kind, keep;
     db_status_t status;
     db = s->db;
     t = s->table;
@@ -7102,6 +7192,7 @@ static db_status_t execute_merge(db_stmt_t *s)
     memset(&deletes, 0, sizeof(deletes));
     updates.kind = ST_UPDATE; deletes.kind = ST_DELETE;
     updates.table = deletes.table = t;
+    updates.made_by = deletes.made_by = s;
     updates.name = deletes.name = t->name;
     ds_vec_init(&updates.items, sizeof(db_edit_t), &db->context);
     ds_vec_init(&deletes.items, sizeof(db_edit_t), &db->context);
@@ -7112,7 +7203,10 @@ static db_status_t execute_merge(db_stmt_t *s)
     if (!touched) return db_alloc_error(db);
     status = ds_vec_reserve(&db->journal, mark + 3) == DS_OK ? DB_OK : db_alloc_error(db);
     if (status == DB_OK) status = db_raw_bits(q, DB_RAW_REALS | DB_RAW_VALUES);
-    if (status == DB_OK) status = db_execute_at(q, &s->clock_value);
+    keep = status == DB_OK ? keeps_rows(s) : 0;
+    if (keep < 0) status = db->error.code;
+    db_change_starts(db, t, 0, &under_way);
+    if (status == DB_OK) status = keep ? execute_kept(q, &s->clock_value) : db_execute_at(q, &s->clock_value);
     while (status == DB_OK && (status = db_next(q, &b)) == DB_ROW) {
         status = DB_OK;
         for (r = 0; r < b->row_count && status == DB_OK; r++) {
@@ -7194,13 +7288,18 @@ static db_status_t execute_merge(db_stmt_t *s)
         memcpy(updates.assigned, all, sizeof(all));
     }
     changes = ds_vec_size(&updates.items) + ds_vec_size(&deletes.items) + ds_vec_size(&inserts);
+    /* Its entries follow those its triggers' and functions' statements
+     * journaled, and its checks walk them on. */
+    own = ds_vec_size(&db->journal);
+    if (status == DB_OK && ds_vec_reserve(&db->journal, own + 3) != DS_OK) status = db_alloc_error(db);
     /* Deletes first, so updated and inserted keys may reuse deleted ones. */
     if (status == DB_OK) status = merge_edits(db, &deletes);
     if (status == DB_OK) status = merge_edits(db, &updates);
     if (status == DB_OK) status = merge_inserts(s, &inserts);
-    if (status == DB_OK && db_references_involved(db, t)) status = db_enforce_references(db, mark);
-    if (status == DB_OK) status = db_check_overlaps(db, mark);
-    if (status == DB_OK) status = db_version_history(db, mark);
+    db_change_made(db, &under_way);
+    if (status == DB_OK && db_references_involved(db, t)) status = db_enforce_references(db, own);
+    if (status == DB_OK) status = db_check_overlaps(db, own);
+    if (status == DB_OK) status = db_version_history(db, own);
     if (status == DB_OK && !db->transaction) status = db_finish_transaction(db);
     if (status != DB_OK) db_undo_to(db, mark);
     else s->changes = changes;
@@ -7311,6 +7410,50 @@ static db_status_t follow_history(db_stmt_t *stmt, db_table_t *history)
 
 static db_status_t written_changes(db_stmt_t *stmt);
 
+/* A frame over the running one (its variables shown) refusing what
+ * refuses says, or what that one refuses when it refuses more (a STABLE
+ * function's, a statement changing the schema's); frame_back leaves it. */
+static void frame_over(db_t *db, db_frame_t *f, int refuses)
+{
+    int running;
+    running = db->frame ? db->frame->refuses : 0;
+    if (db->frame) *f = *db->frame;
+    else memset(f, 0, sizeof(*f));
+    f->refuses = running == DB_FRAME_NONVOLATILE || running == DB_FRAME_READS || running == DB_FRAME_SCHEMA ||
+                 running == DB_FRAME_LEFTOVERS ? running : refuses;
+    f->change = 1;
+    f->over = db->frame;
+    db->frame = f;
+}
+
+static void frame_back(db_t *db, db_frame_t *f)
+{
+    if (!f->change) return;
+    f->change = 0;
+    db->frame = f->over;
+}
+
+/* While the rows change, the table is held (check_execution), and what
+ * the change runs (its BEFORE triggers, the functions it calls) may
+ * change data, not the schema. */
+void db_change_starts(db_t *db, db_table_t *t, int inserting, db_under_way_t *u)
+{
+    frame_over(db, &u->frame, DB_FRAME_DURING);
+    u->table = t;
+    u->inserting = inserting;
+    if (!t) return;
+    if (inserting) t->inserting++;
+    else t->changing++;
+}
+
+void db_change_made(db_t *db, db_under_way_t *u)
+{
+    if (!u->frame.change) return;
+    if (u->table && u->inserting) u->table->inserting--;
+    else if (u->table) u->table->changing--;
+    frame_back(db, &u->frame);
+}
+
 static db_status_t write_changes(db_stmt_t *stmt)
 {
     db_t *db;
@@ -7340,15 +7483,22 @@ static db_status_t written_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_change_t entry, *record;
+    db_under_way_t under_way;
     db_status_t status;
-    size_t mark;
-    int references, overlaps, portion, versions;
+    size_t mark, own;
+    int references, overlaps, portion, versions, rows, journaled;
     db_table_t *history;
     db = stmt->db;
     status = versioning_rules(stmt, &history);
     if (status != DB_OK) return status;
     if (stmt->kind == ST_MERGE) return execute_merge(stmt);
-    if (stmt->upsert) return insert_rows(stmt, stmt->table, NULL);
+    if (stmt->upsert) {
+        /* Its checks run within: a cycle of actions back to its table waits. */
+        db_change_starts(db, stmt->table, 0, &under_way);
+        status = insert_rows(stmt, stmt->table, NULL);
+        db_change_made(db, &under_way);
+        return status;
+    }
     /* A statement prepared before its schema was dropped creates nothing. */
     if ((stmt->kind == ST_CREATE && stmt->table_name && schema_missing(db, stmt->table_name)) ||
         (stmt->kind == ST_RENAME_TABLE && stmt->new_name && schema_missing(db, stmt->new_name)))
@@ -7426,6 +7576,7 @@ static db_status_t written_changes(db_stmt_t *stmt)
     }
     record = &entry;
     entry.unjournaled = 1;
+    entry.made_by = stmt;
     /* Referential checks and actions work on journal entries, and a
      * failure must undo the statement: journal it even in autocommit. */
     references = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) &&
@@ -7441,8 +7592,13 @@ static db_status_t written_changes(db_stmt_t *stmt)
     versions = ((stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && db_versioned(stmt->table, NULL, NULL)) ||
                (stmt->kind == ST_CREATE && stmt->system_versioning) || history != NULL;
     mark = ds_vec_size(&db->journal);
-    if (db->transaction || db->live != NULL || references || overlaps || portion || versions) {
-        entry.unjournaled = 0;
+    /* A change of rows is journaled once its rows are stored: what it runs
+     * meanwhile (its BEFORE triggers, the functions it calls) journals its
+     * own changes first, so the statement's checks walk its entry on. */
+    rows = stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE;
+    journaled = db->transaction || db->live != NULL || references || overlaps || portion || versions;
+    if (journaled) entry.unjournaled = 0;
+    if (journaled && !rows) {
         if (ds_vec_push(&db->journal, &entry) != DS_OK) return db_alloc_error(db);
         record = (db_change_t *)ds_vec_back(&db->journal);
     }
@@ -7578,11 +7734,30 @@ static db_status_t written_changes(db_stmt_t *stmt)
         status = db_truncate_table(db, record);
         if (status == DB_OK)
             stmt->changes = ds_vec_size(&record->retired->rows) - record->retired->holes;
-    } else if (stmt->kind == ST_INSERT) status = insert_rows(stmt, stmt->table, record);
-    else status = db_mutate(stmt, record);
+    } else {
+        /* An INSERT's rows wait apart until they are stored, as other rows
+         * of its table change; an UPDATE's or DELETE's edits hold it. */
+        db_change_starts(db, stmt->table, stmt->kind == ST_INSERT, &under_way);
+        status = stmt->kind == ST_INSERT ? insert_rows(stmt, stmt->table, record) : db_mutate(stmt, record);
+        db_change_made(db, &under_way);
+    }
     if (status != DB_OK) {
         if (record != &entry) ds_vec_pop(&db->journal, NULL);
+        /* What its triggers and functions changed goes with it. */
+        if (ds_vec_size(&db->journal) > mark) db_undo_to(db, mark);
         return status;
+    }
+    own = ds_vec_size(&db->journal);
+    if (journaled && rows) {
+        if (ds_vec_push(&db->journal, &entry) != DS_OK) {
+            /* Its rows are stored: the entry takes them back. */
+            entry.count = stmt->changes;
+            db_undo_rows(db, &entry);
+            if (ds_vec_size(&db->journal) > mark) db_undo_to(db, mark);
+            stmt->changes = 0;
+            return db_alloc_error(db);
+        }
+        record = (db_change_t *)ds_vec_back(&db->journal);
     }
     if (stmt->kind == ST_CREATE && stmt->system_versioning) status = create_history(db, mark);
     else if (history) status = follow_history(stmt, history);
@@ -7597,10 +7772,17 @@ static db_status_t written_changes(db_stmt_t *stmt)
         return DB_OK;
     }
     if (references || overlaps || portion || versions) {
-        status = portion ? portion_leftovers(stmt, mark) : DB_OK;
-        if (status == DB_OK && references) status = db_enforce_references(db, mark);
-        if (status == DB_OK) status = db_check_overlaps(db, mark);
-        if (status == DB_OK) status = db_version_history(db, mark);
+        /* Its leftovers' BEFORE triggers change no data: the change is
+         * journaled, its checks are next. */
+        if (portion) {
+            db_frame_t leftovers;
+            frame_over(db, &leftovers, DB_FRAME_LEFTOVERS);
+            status = portion_leftovers(stmt, own);
+            frame_back(db, &leftovers);
+        }
+        if (status == DB_OK && references) status = db_enforce_references(db, own);
+        if (status == DB_OK) status = db_check_overlaps(db, own);
+        if (status == DB_OK) status = db_version_history(db, own);
         if (status != DB_OK) {
             db_undo_to(db, mark);
             stmt->changes = 0;
@@ -8165,14 +8347,35 @@ static db_status_t execute_write(db_stmt_t *stmt)
      * a MERGE, a trigger or a foreign key's action. */
     ledger = db_ledger_present(db) && (stmt->kind == ST_MERGE || db->has_triggers || db->foreign_keys ||
                                        !stmt->table || db_is_ledger(db, stmt->table));
-    /* Incremental views are kept inside the statement's transaction. */
-    if (!db->has_assertions && !ledger && !db_ivm_present(db)) return execute_changes(stmt);
+    /* Incremental views are kept inside the statement's transaction, and
+     * the changes of the functions it calls go with it. */
+    if (!db->has_assertions && !ledger && !db_ivm_present(db) && !db_calls_writer(stmt) &&
+        !(stmt->insert_source && db_calls_writer(stmt->insert_source)))
+        return execute_changes(stmt);
     implicit = begin_implicit(db);
     mark = ds_vec_size(&db->journal);
     status = execute_changes(stmt);
     if (status == DB_OK && ledger) status = db_ledger_check(db, mark);
     if (status == DB_OK && db->has_assertions) status = db_check_assertions(db, mark, 0, NULL);
     return end_implicit(db, implicit, mark, status);
+}
+
+/* Where a change's own journal entries begin, from mark: at its first,
+ * as the statements its BEFORE triggers and functions ran journal theirs
+ * before; the end when it changed no row, mark for a change of the
+ * schema. */
+static size_t own_entries(const db_stmt_t *stmt, size_t mark)
+{
+    const db_t *db;
+    size_t i, end;
+    db = stmt->db;
+    end = ds_vec_size((ds_vec_t *)&db->journal);
+    if (!stmt->table || (stmt->kind != ST_INSERT && stmt->kind != ST_UPDATE && stmt->kind != ST_DELETE &&
+                         stmt->kind != ST_MERGE))
+        return mark;
+    for (i = mark; i < end; i++)
+        if (((const db_change_t *)ds_vec_at((ds_vec_t *)&db->journal, i))->made_by == stmt) return i;
+    return end;
 }
 
 /* The statement's changes, then the incremental views that read what
@@ -8186,7 +8389,7 @@ static db_status_t write_kept(db_stmt_t *stmt)
     if (!db_ivm_present(db) || !db->transaction) return write_changes(stmt);
     mark = ds_vec_size(&db->journal);
     status = write_changes(stmt);
-    if (status == DB_OK) status = db_ivm_keep(db, mark);
+    if (status == DB_OK) status = db_ivm_keep(db, own_entries(stmt, mark));
     return status;
 }
 
@@ -8194,7 +8397,7 @@ static db_status_t execute_changes(db_stmt_t *stmt)
 {
     db_t *db;
     db_status_t status;
-    size_t mark;
+    size_t mark, own;
     int implicit;
     db = stmt->db;
     if (stmt->view_table && (stmt->instead || db->has_triggers)) {
@@ -8252,9 +8455,12 @@ static db_status_t execute_changes(db_stmt_t *stmt)
     mark = ds_vec_size(&db->journal);
     db->trigger_depth++;
     status = db_trigger_statement(stmt, 1);
+    own = ds_vec_size(&db->journal);
     if (status == DB_OK) status = write_changes(stmt);
-    if (status == DB_OK && db_ivm_present(db)) status = db_ivm_keep(db, mark);
-    if (status == DB_OK) status = db_trigger_after(stmt, mark);
+    /* Its own entries: those of its triggers' statements came first. */
+    if (status == DB_OK) own = own_entries(stmt, own);
+    if (status == DB_OK && db_ivm_present(db)) status = db_ivm_keep(db, own);
+    if (status == DB_OK) status = db_trigger_after(stmt, own);
     db->trigger_depth--;
     status = end_implicit(db, implicit, mark, status);
     db_trigger_finish(stmt, status);
@@ -11998,12 +12204,21 @@ static int changes_as_it_runs(const db_stmt_t *s)
  * its AFTER triggers run with none counted (trigger.c). */
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
+    db_under_way_t under_way;
     db_status_t status;
-    int changing;
+    int changing, rows;
     if (stmt == NULL) return DB_ERROR;
     changing = changes_as_it_runs(stmt) && stmt->db->changing < 65535;
     if (changing) stmt->db->changing++;
+    /* A change of rows: what it runs (its keys' and values' functions, its
+     * BEFORE triggers) changes data, not the schema; its table is held
+     * while its rows change (write_changes). Under a paged writer, what
+     * it runs changes no data. */
+    rows = (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE) &&
+           !stmt->db->writer;
+    if (rows) db_change_starts(stmt->db, NULL, 0, &under_way);
     status = execute_at(stmt, clock);
+    if (rows) db_change_made(stmt->db, &under_way);
     if (changing) stmt->db->changing--;
     return status;
 }
@@ -12478,7 +12693,7 @@ static db_status_t fast_insert(db_stmt_t *stmt)
         stmt->fast_insert_version = t->version;
     }
     if (stmt->fast_insert != 1 || db->has_triggers || db->has_assertions || db->trigger_depth ||
-        (db->live && (db->uncertain || db->read_store)) || db_ivm_reads(db, t))
+        (db->live && (db->uncertain || db->read_store)) || db_ivm_reads(db, t) || db_calls_writer(stmt))
         return DB_DONE;
     /* An updatable ledger table's history is written as a statement ends. */
     if (db_ledger_present(db) && db_is_ledger(db, t) == DB_LEDGER_UPDATABLE) return DB_DONE;

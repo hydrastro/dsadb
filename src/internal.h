@@ -871,6 +871,12 @@ typedef struct db_table {
      * store numbers them, which drops the holes the compaction's image
      * dropped; NULL when they are the store's (db_slot_map_t). */
     const struct db_slot_map *store_slots;
+    /* Statements whose change of its rows is under way (db.c): an
+     * UPDATE's, DELETE's, MERGE's or upsert's edits not made, and another
+     * change of its rows meanwhile (by a BEFORE trigger or a function the
+     * statement runs) fails (27000); an INSERT's rows not stored yet, and
+     * only TRUNCATE fails (55006). */
+    unsigned int changing, inserting;
 } db_table_t;
 
 /* The INTEGER primary keys of a resident table in ascending order, built
@@ -2169,6 +2175,10 @@ typedef struct db_change {
     int keys_kept;                  /* UPDATE: no edit can change a primary key. */
     int unjournaled;                /* Nothing reads the change after it is applied. */
     db_sequence_t *saved;           /* ALTER SEQUENCE and identity changes: the prior state. */
+    /* The statement whose own change of rows it is (db.c): its views and
+     * AFTER triggers walk the journal from its first such entry, past
+     * those its BEFORE triggers' and functions' statements made. */
+    const struct db_stmt *made_by;
 } db_change_t;
 
 typedef struct db_savepoint {
@@ -2403,7 +2413,7 @@ struct db {
     char instance[17];              /* dsadb.instance (db_store_instance), or "" until read. */
     /* Statements other than queries and CALL running (db_execute), less
      * those whose AFTER or INSTEAD OF triggers run now: a function they
-     * call cannot change data (routine.c). */
+     * call changes no data while one changes the schema (routine.c). */
     unsigned short changing;
     int cql_uuid_ready;             /* cql_uuid_rest (below) is made. */
     char *lineage;                  /* dsadb.history's text (db_identity_history), or NULL until read. */
@@ -3991,9 +4001,22 @@ int db_compare_mixed(const db_value_t *a, const db_value_t *b);
 db_status_t db_fetch_select(db_stmt_t *stmt);
 void db_drop_join_hashes(db_stmt_t *stmt);
 db_status_t db_check_assignments(db_stmt_t *stmt);
-/* The upsert of insert_rows' pending rows; with generate, their generated
- * columns are still to compute, for the rows it inserts. */
-db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending, int generate);
+/* The upsert of insert_rows' rows, each after its BEFORE INSERT triggers
+ * (as it comes, with BEFORE trigger functions, as PostgreSQL's; else
+ * once all are read): db_upsert_row inserts it or updates the row it
+ * conflicts with (with generate, its generated columns are still to
+ * compute, for a row it inserts), db_upsert_end journals the rows'
+ * changes, checks them, and undoes them all on a failure (status the
+ * statement's). */
+typedef struct db_upsert {
+    size_t mark, rows;
+    int per_row;                   /* BEFORE trigger functions: each row as it comes. */
+    int direct;                    /* Nothing it runs changes data: each change journaled at once. */
+    ds_vec_t made;                 /* db_change_t, journaled at the end */
+} db_upsert_t;
+db_status_t db_upsert_start(db_stmt_t *s, db_upsert_t *u);
+db_status_t db_upsert_row(db_stmt_t *s, db_value_t **incoming, int generate, db_upsert_t *u);
+db_status_t db_upsert_end(db_stmt_t *s, db_upsert_t *u, db_status_t status);
 /* Whether an upsert may compute its proposed rows' generated columns only
  * for the rows it inserts: nothing reads them before (no trigger, CHECK,
  * NOT NULL generated column, conflict target or excluded.column of one),
@@ -4063,6 +4086,8 @@ db_status_t db_prepared_gate(db_stmt_t *stmt);
 db_status_t db_prepared_conflicts(db_t *db, size_t mark);
 int db_prepared_row(db_t *db, size_t i, const char **gid, const char **owner, double *at, unsigned long *xid);
 db_status_t db_finish_transaction(db_t *db);
+/* A change of rows its statement could not journal: undone, let go. */
+void db_undo_rows(db_t *db, db_change_t *entry);
 void db_undo_to(db_t *db, size_t count);
 int db_commit_watching(const db_t *db);
 db_status_t db_live_commit(db_t *db);
@@ -4939,13 +4964,29 @@ typedef struct db_frame {
     /* What the routine running in it may not run (routine.c): 0 anything
      * its access allows; DB_FRAME_* below. */
     int refuses;
+    /* A change of rows running (db.c): the frame it stands over, whose
+     * variables it shows; an AFTER or INSTEAD OF trigger runs in that. */
+    int change;
+    struct db_frame *over;
 } db_frame_t;
 enum {
     DB_FRAME_NONVOLATILE = 1,      /* A STABLE or IMMUTABLE function: no change at all (0A000). */
-    DB_FRAME_BEFORE,               /* A BEFORE trigger: no data change (2F002). */
-    DB_FRAME_DURING,               /* Called as a statement changes data: no data change (0A000). */
-    DB_FRAME_READS                 /* Below a routine that does not say MODIFIES SQL DATA (2F002). */
+    DB_FRAME_BEFORE,               /* A BEFORE trigger and what it runs: data, not the schema (0A000). */
+    DB_FRAME_DURING,               /* Below a statement changing rows: data, not the schema (0A000). */
+    DB_FRAME_READS,                /* Below a routine that does not say MODIFIES SQL DATA (2F002). */
+    DB_FRAME_SCHEMA,               /* Called as a statement changes the schema: no data change (0A000). */
+    DB_FRAME_LEFTOVERS             /* FOR PORTION OF's leftover rows' BEFORE triggers: no data change (0A000). */
 };
+/* A change of a table's rows under way (db.c): the table is held (its
+ * changing count, NULL for none) and a frame over the routine's own lets
+ * what the change runs change data but not the schema. */
+typedef struct db_under_way {
+    db_table_t *table;
+    int inserting;
+    db_frame_t frame;
+} db_under_way_t;
+void db_change_starts(db_t *db, db_table_t *t, int inserting, db_under_way_t *u);
+void db_change_made(db_t *db, db_under_way_t *u);
 /* A function's PostgreSQL volatility (VOLATILE, STABLE, IMMUTABLE), or 0. */
 enum { DB_VOLATILE = 1, DB_STABLE, DB_IMMUTABLE };
 /* Whether the running routine may run s: a refusal as db_fail sets it. */
@@ -5241,6 +5282,10 @@ db_status_t db_trigger_begin(db_stmt_t *s);
 int db_merge_events(const db_stmt_t *s, unsigned char *assigned);
 int db_triggers_possible(db_stmt_t *s);
 int db_trigger_relevant(db_stmt_t *s);
+/* Whether a BEFORE row trigger on the statement's table runs a function,
+ * which may change data between the rows the statement reads: -1 when
+ * loading one failed. */
+int db_trigger_before_function(db_stmt_t *s);
 db_status_t db_bind_cell(db_stmt_t *stmt, size_t index, const db_value_t *value);
 void db_prefix_error(db_t *db, const char *kind, const char *name, size_t offset);
 db_status_t db_call_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);

@@ -577,10 +577,20 @@ is the value (all its rows for SETOF), a change's by its RETURNING, and
 RETURNS void runs them all and returns NULL. A trigger's function may
 call one that changes data.
 
-Not yet: a function called while INSERT, UPDATE, DELETE or MERGE runs
-(`INSERT INTO t VALUES (f())`, a column's DEFAULT, UPDATE's SET) does
-not change data (0A000; call it in a statement of its own first), and
-a BEFORE trigger changes no data (2F002, SQL's rule).
+A function called while INSERT, UPDATE or DELETE runs (`INSERT INTO t
+VALUES (f())`, INSERT ... SELECT f(x) FROM u, UPDATE's SET, its WHERE)
+changes data too, as PostgreSQL's does, and so does a BEFORE trigger's
+function (below): its changes go with the statement, which runs in a
+transaction of its own when none is open, and an INSERT's query reads
+its tables as they were when it started. While a statement's rows
+change, its table is held: an INSERT's table takes other changes of its
+rows meanwhile (its own rows are stored after them), but not TRUNCATE
+(55006); an UPDATE's, DELETE's, MERGE's or upsert's table takes none
+(27000), where PostgreSQL's changes other rows of it. Such a function
+changes no schema (0A000), nor does a function a statement changing the
+schema calls change data (CREATE TABLE ... AS SELECT f(), 0A000). Not
+yet: MERGE's actions call no function that changes data (0A000), as
+MERGE reads its target as the actions run.
 
 ### Trigger functions
 
@@ -615,9 +625,19 @@ or MERGE, with no later trigger for it; a function that ends without
 `RETURN` fails with 2F005. Transition tables (`REFERENCING NEW TABLE
 AS t`) are tables its queries read, and `pg_trigger_depth()` counts the
 trigger bodies running. Calling the function directly fails with
-0A000, as PostgreSQL's does. As SQL has it, and not PostgreSQL, a
-BEFORE trigger changes no data (2F002), and triggers fire in the order
-they were created rather than by name. A function replaced with `OR
+0A000, as PostgreSQL's does. A BEFORE trigger's function changes data
+as PostgreSQL's does: other tables, each row's changes before the row
+(the triggers of later rows see them), the parent of a row it inserts,
+a counter, an audit table; they go with a failed statement, and the
+statement's AFTER triggers and views do not see them again. Its own
+table waits as a function's does above, and it changes no schema
+(`CREATE TABLE` in it fails with 0A000; an AFTER trigger may). An
+upsert fires a row's BEFORE INSERT triggers, then its BEFORE UPDATE
+triggers when it conflicts, before the next row's, as PostgreSQL does;
+INSERT ... SELECT and MERGE read their source whole first, as the
+triggers may change it. A trigger in SQL's own form (`BEGIN ATOMIC`
+steps) keeps SQL's rule: a BEFORE trigger changes no data. Triggers fire
+in the order they were created rather than by name. A function replaced with `OR
 REPLACE` serves the statements that start after it.
 
 ## Set-returning functions in the select list

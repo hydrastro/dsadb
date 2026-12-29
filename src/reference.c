@@ -1259,6 +1259,15 @@ static db_status_t act_on_child(db_t *db, db_table_t *child, db_foreign_key_t *f
     ds_status_t rc;
     db_status_t status;
     int scan;
+    /* A table whose change is under way takes no action's change of its
+     * rows (check_execution's rule), but its own reference's. */
+    if (child->changing && fk->parent != child &&
+        (action == REF_CASCADE || action == REF_SET_NULL || action == REF_SET_DEFAULT)) {
+        char message[160];
+        sprintf(message, "table \"%.63s\" is being changed by the statement that runs this one (an AFTER "
+                "trigger can change it)", db_bare_name(child->name));
+        return db_fail_state(db, "27000", DB_STATE, 0, message);
+    }
     memset(&held, 0, sizeof(held));
     ds_vec_init(&asked, sizeof(const db_value_t *), &db->context);
     columns = fk->count;

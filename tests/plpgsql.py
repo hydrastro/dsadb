@@ -95,9 +95,22 @@ def changing_functions(run, fails):
     run("UPDATE wf_b SET w = w + 1 WHERE id = 5")
     run("SELECT msg FROM wf_log WHERE msg LIKE 'audit%' ORDER BY id", [("audit INSERT",), ("audit UPDATE",)])
     run("SELECT * FROM wf_b ORDER BY id", [(1, 112), (2, 124), (3, 33), (5, 51)])
-    # Not yet: a function that a data change calls changing data itself (PostgreSQL's may).
-    fails("INSERT INTO wf_b VALUES (6, wf_bump(1))", "0A000", "while the statement that calls it changes data")
-    fails("UPDATE wf_b SET w = wf_bump(1) WHERE id = 5", "0A000")
+    # A function a change calls changes data too, as PostgreSQL's may: other rows of an
+    # INSERT's table, other tables of an UPDATE's (whose own table waits: 27000).
+    run("DELETE FROM wf_log")
+    run("INSERT INTO wf_b VALUES (6, wf_bump(1))")
+    run("SELECT * FROM wf_b ORDER BY id", [(1, 113), (2, 124), (3, 33), (5, 51), (6, 113)])
+    run("SELECT msg FROM wf_log ORDER BY id", [("audit UPDATE",), ("bump 1",), ("audit INSERT",)])
+    fails("UPDATE wf_b SET w = wf_bump(1) WHERE id = 5", "27000", "is being changed by the statement")
+    run("DELETE FROM wf_log")
+    run("CREATE FUNCTION wf_note(m text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wf_log(msg) "
+        "VALUES (m); RETURN length(m); END $$")
+    run("UPDATE wf_b SET w = wf_note('set ' || id) WHERE id > 4")
+    run("SELECT * FROM wf_b ORDER BY id", [(1, 113), (2, 124), (3, 33), (5, 5), (6, 5)])
+    run("SELECT msg FROM wf_log ORDER BY id", [("set 5",), ("set 6",), ("audit UPDATE",), ("audit UPDATE",)])
+    run("DELETE FROM wf_b WHERE id = 6")
+    run("UPDATE wf_b SET w = 51 WHERE id = 5")
+    run("UPDATE wf_b SET w = 112 WHERE id = 1")
     run("SELECT * FROM wf_b ORDER BY id", [(1, 112), (2, 124), (3, 33), (5, 51)])
     # SQL's own: a function that does not say MODIFIES SQL DATA changes nothing.
     fails("CREATE FUNCTION wf_std() RETURNS INTEGER BEGIN DELETE FROM wf_log; RETURN 1; END", "2F002")
@@ -205,12 +218,16 @@ def triggers(run, fails):
     run("INSERT INTO ko VALUES (10, 1), (11, 1), (12, 1)")
     run("INSERT INTO ko VALUES (13, 1)")
     run("SELECT n FROM totals", [(4,)])
-    # A BEFORE trigger changes no data, as SQL has it.
+    # A BEFORE trigger changes data, as PostgreSQL's may: each row's comes first,
+    # the statement trigger after reads them all.
     run("CREATE FUNCTION writes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO totals VALUES (1); "
         "RETURN NEW; END $$")
     run("CREATE TRIGGER ko_writes BEFORE INSERT ON ko FOR EACH ROW EXECUTE FUNCTION writes()")
-    fails("INSERT INTO ko VALUES (20, 1)", "2F002")
+    run("INSERT INTO ko VALUES (20, 1), (21, 1)")
+    run("SELECT n FROM totals ORDER BY n", [(3,), (3,), (6,)])
     run("DROP TRIGGER ko_writes")
+    run("DELETE FROM totals WHERE n = 3")
+    run("UPDATE totals SET n = 4")
     # pg_trigger_depth(): 0 outside, the bodies running inside; WHEN reads the caller's.
     run("CREATE TABLE chain (id INTEGER PRIMARY KEY, depth INTEGER)")
     run("CREATE FUNCTION next_link() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "

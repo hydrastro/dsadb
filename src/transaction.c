@@ -137,12 +137,62 @@ static void show_commit(db_t *db, int i)
     }
 }
 
+/* An INSERT's rows out of their table: holes where rows of other
+ * sessions' transactions follow them, else popped. */
+static void undo_insert(db_t *db, const db_change_t *entry)
+{
+    db_table_t *t;
+    db_row_slot_t slot, *held;
+    db_key_t key;
+    size_t end, p;
+    t = entry->table;
+    end = entry->first + (entry->count ? entry->count : ds_vec_size((ds_vec_t *)&entry->items));
+    if (ds_vec_size(&t->rows) > end && end > entry->first) {
+        /* Slots of other sessions' transactions follow (concurrency.c):
+         * these become holes and keep their ids. The transaction's own
+         * rows: never evicted (evict.c). */
+        for (p = entry->first; p < end; p++) {
+            held = db_slot(t, p);
+            if (!held->stored) continue;
+            if (t->primary != DB_NONE) {
+                db_primary_key(&held->stored[t->primary], &key);
+                db_keymap_remove(&t->index, &key, NULL);
+            }
+            db_unique_remove(t, held->stored, p);
+            db_row_drop(db, t, held->stored);
+            held->stored = NULL;
+            t->holes++;
+        }
+        t->write_serial++;
+        return;
+    }
+    while (ds_vec_size(&t->rows) > entry->first) {
+        ds_vec_pop(&t->rows, &slot);
+        t->last_id--;
+        if (t->primary != DB_NONE && slot.stored) {
+            db_primary_key(&slot.stored[t->primary], &key);
+            db_keymap_remove(&t->index, &key, NULL);
+        }
+        if (slot.stored) db_unique_remove(t, slot.stored, ds_vec_size(&t->rows));
+        else if (t->holes) t->holes--;
+        db_row_drop(db, t, slot.stored);
+    }
+}
+
+/* A change of rows kept out of the journal (an INSERT's, UPDATE's or
+ * DELETE's whose entry could not be journaled): undone, then let go. */
+void db_undo_rows(db_t *db, db_change_t *entry)
+{
+    if (entry->table) entry->table->write_serial++;
+    if (entry->kind == ST_UPDATE || entry->kind == ST_DELETE) (void)db_apply_edits(db, entry, 1);
+    else if (entry->kind == ST_INSERT) undo_insert(db, entry);
+    db_release_change(db, entry, 0);
+}
+
 void db_undo_to(db_t *db, size_t count)
 {
     db_change_t entry;
     db_table_t *t;
-    db_row_slot_t slot;
-    db_key_t key;
     size_t n;
     int domains, resolved;
     domains = resolved = 0;
@@ -198,40 +248,7 @@ void db_undo_to(db_t *db, size_t count)
             }
         } else if (entry.kind == ST_UPDATE || entry.kind == ST_DELETE) {
             (void)db_apply_edits(db, &entry, 1);
-        } else if (entry.kind == ST_INSERT) {
-            size_t end;
-            end = entry.first + (entry.count ? entry.count : ds_vec_size(&entry.items));
-            if (ds_vec_size(&t->rows) > end && end > entry.first) {
-                /* Slots of other sessions' transactions follow (concurrency.c):
-                 * these become holes and keep their ids. */
-                size_t p;
-                /* The transaction's own rows: never evicted (evict.c). */
-                for (p = entry.first; p < end; p++) {
-                    db_row_slot_t *held;
-                    held = db_slot(t, p);
-                    if (!held->stored) continue;
-                    if (t->primary != DB_NONE) {
-                        db_primary_key(&held->stored[t->primary], &key);
-                        db_keymap_remove(&t->index, &key, NULL);
-                    }
-                    db_unique_remove(t, held->stored, p);
-                    db_row_drop(db, t, held->stored);
-                    held->stored = NULL;
-                    t->holes++;
-                }
-                t->write_serial++;
-            } else while (ds_vec_size(&t->rows) > entry.first) {
-                ds_vec_pop(&t->rows, &slot);
-                t->last_id--;
-                if (t->primary != DB_NONE && slot.stored) {
-                    db_primary_key(&slot.stored[t->primary],&key);
-                    db_keymap_remove(&t->index, &key, NULL);
-                }
-                if (slot.stored) db_unique_remove(t, slot.stored, ds_vec_size(&t->rows));
-                else if (t->holes) t->holes--;
-                db_row_drop(db, t, slot.stored);
-            }
-        }
+        } else if (entry.kind == ST_INSERT) undo_insert(db, &entry);
         db_release_change(db, &entry, 0);
     }
     if (domains) (void)db_domain_refresh(db);

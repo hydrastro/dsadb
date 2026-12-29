@@ -1208,46 +1208,72 @@ static db_status_t upsert_one(db_stmt_t *s, db_value_t **incoming, db_change_t *
     return DB_OK;
 }
 
-db_status_t db_upsert(db_stmt_t *s, ds_vec_t *pending, int generate)
+db_status_t db_upsert_start(db_stmt_t *s, db_upsert_t *u)
 {
-    db_change_t *change;
-    size_t i, mark;
+    int before;
+    u->mark = ds_vec_size(&s->db->journal);
+    u->rows = 0;
+    ds_vec_init(&u->made, sizeof(db_change_t), &s->db->context);
+    before = db_trigger_before_function(s);
+    if (before < 0) return s->db->error.code;
+    /* Without BEFORE trigger functions or functions that change data, its
+     * changes go to the journal as they are made, nothing coming between. */
+    u->per_row = before;
+    u->direct = !before && !db_calls_writer(s) && !(s->insert_source && db_calls_writer(s->insert_source));
+    return DB_OK;
+}
+
+db_status_t db_upsert_row(db_stmt_t *s, db_value_t **incoming, int generate, db_upsert_t *u)
+{
+    db_change_t one, *change;
+    db_row_slot_t *slot;
     db_status_t status;
-    if (s->db->writer) return db_paged_upsert(s, pending);
-    mark = ds_vec_size(&s->db->journal);
-    status = DB_OK;
-    for (i = 0; i < ds_vec_size(pending); i++) {
-        change = (db_change_t *)ds_vec_emplace(&s->db->journal);
-        if (!change) { status = db_alloc_error(s->db); break; }
-        memset(change, 0, sizeof(*change));
-        status = upsert_one(s, (db_value_t **)ds_vec_at(pending, i), change, generate);
-        if (status != DB_OK) {
-            ds_vec_destroy(&change->items);
-            ds_vec_pop(&s->db->journal, NULL);
-            if (status == DB_DONE) { status = DB_OK; continue; }
-            break;
-        }
-        if (s->returning) {
-            /* The journal entry stays, so a failure here is undone below.
-             * Subqueries read the table as this row left it. */
-            db_row_slot_t *slot;
-            if (s->sources) db_clear_sources(s);
-            slot = db_slot(s->table, change->kind == ST_INSERT ? change->first :
-                           ((db_edit_t *)ds_vec_at(&change->items, 0))->position);
-            s->left_id = slot->id;
-            status = db_return_row(s, db_row_get(s->db, s->table, slot));
-            if (status != DB_OK) break;
-        }
+    change = u->direct ? (db_change_t *)ds_vec_emplace(&s->db->journal) : &one;
+    if (!change) return db_alloc_error(s->db);
+    memset(change, 0, sizeof(*change));
+    change->made_by = s;
+    status = upsert_one(s, incoming, change, generate);
+    if (status != DB_OK) {
+        ds_vec_destroy(&change->items);
+        if (u->direct) ds_vec_pop(&s->db->journal, NULL);
+        return status == DB_DONE ? DB_OK : status;
     }
-    if (status == DB_OK) {
-        size_t changed;
-        changed = ds_vec_size(&s->db->journal) - mark;
-        if (changed && db_references_involved(s->db, s->table)) status = db_enforce_references(s->db, mark);
-        if (status == DB_OK && changed) status = db_check_overlaps(s->db, mark);
-        if (status == DB_OK && changed) status = db_version_history(s->db, mark);
-        if (status == DB_OK && changed && !s->db->transaction) status = db_finish_transaction(s->db);
-        if (status == DB_OK) s->changes = changed;
+    /* Else its change is journaled at the end: the statements of the
+     * BEFORE triggers of rows to come journal theirs first. */
+    if (!u->direct && ds_vec_push(&u->made, &one) != DS_OK) {
+        db_undo_rows(s->db, &one);
+        return db_alloc_error(s->db);
     }
-    if (status != DB_OK) db_undo_to(s->db, mark);
+    u->rows++;
+    if (!s->returning) return DB_OK;
+    /* A failure here is undone at the end. Subqueries read the table as
+     * this row left it. */
+    if (s->sources) db_clear_sources(s);
+    slot = db_slot(s->table, change->kind == ST_INSERT ? change->first :
+                   ((db_edit_t *)ds_vec_at(&change->items, 0))->position);
+    s->left_id = slot->id;
+    return db_return_row(s, db_row_get(s->db, s->table, slot));
+}
+
+db_status_t db_upsert_end(db_stmt_t *s, db_upsert_t *u, db_status_t status)
+{
+    size_t i, own, changed;
+    changed = ds_vec_size(&u->made);
+    own = u->direct ? u->mark : ds_vec_size(&s->db->journal);
+    if (changed && ds_vec_reserve(&s->db->journal, own + changed) != DS_OK) {
+        /* Not journaled: its rows are taken back here, the rest below. */
+        while (changed) db_undo_rows(s->db, (db_change_t *)ds_vec_at(&u->made, --changed));
+        if (status == DB_OK) status = db_alloc_error(s->db);
+    }
+    for (i = 0; i < changed; i++) (void)ds_vec_push(&s->db->journal, ds_vec_at(&u->made, i));
+    ds_vec_destroy(&u->made);
+    if (status == DB_OK && u->rows) {
+        if (db_references_involved(s->db, s->table)) status = db_enforce_references(s->db, own);
+        if (status == DB_OK) status = db_check_overlaps(s->db, own);
+        if (status == DB_OK) status = db_version_history(s->db, own);
+        if (status == DB_OK && !s->db->transaction) status = db_finish_transaction(s->db);
+    }
+    if (status == DB_OK) s->changes = u->rows;
+    if (status != DB_OK) db_undo_to(s->db, u->mark);
     return status;
 }

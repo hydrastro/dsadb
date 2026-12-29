@@ -2075,6 +2075,112 @@ def fuzzystrmatch_codes(dsadb):
     db.close()
 
 
+def before_trigger_writes(dsadb):
+    """A BEFORE trigger's function, and a function a change calls, change
+    other tables as PostgreSQL 17's do: each row's writes come before the
+    row, later rows' triggers see them, they go with a failed statement,
+    and the statement's AFTER triggers and views pass them. An INSERT's own
+    table takes other rows meanwhile; an UPDATE's, DELETE's, MERGE's or
+    upsert's waits (27000), and the schema stays (0A000)."""
+    db = dsadb.connect()
+    q = db.execute
+
+    def rows(sql, want):
+        check([tuple(r) for r in q(sql)], want, sql)
+
+    def fails(sql, state):
+        try:
+            q(sql)
+            check("no error", state, sql)
+        except Exception as e:
+            check(e.sqlstate, state, sql)
+    q("CREATE TABLE audit (n serial PRIMARY KEY, what text)")
+    q("CREATE TABLE t (id int PRIMARY KEY, v int)")
+    q("CREATE TABLE src (id int, v int)")
+    q("INSERT INTO src VALUES (10, 100), (11, 110), (12, 120)")
+    q("CREATE FUNCTION t_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (what) VALUES "
+      "(TG_OP || ' ' || COALESCE(NEW.id, OLD.id) || ' seen ' || (SELECT count(*) FROM audit)); "
+      "IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$")
+    q("CREATE TRIGGER t_b BEFORE INSERT OR UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION t_before()")
+    for sql in ("INSERT INTO t VALUES (1, 10)", "INSERT INTO t VALUES (2, 20), (3, 30)",
+                "INSERT INTO t SELECT * FROM src", "UPDATE t SET v = v + 1 WHERE id = 1",
+                "UPDATE t SET v = v + 1 WHERE id > 10", "DELETE FROM t WHERE id = 12",
+                "INSERT INTO t VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "UPDATE t SET v = s.v FROM src s WHERE t.id = s.id"):
+        q(sql)
+    rows("SELECT n, what FROM audit ORDER BY n",
+         [(1, "INSERT 1 seen 0"), (2, "INSERT 2 seen 1"), (3, "INSERT 3 seen 2"), (4, "INSERT 10 seen 3"),
+          (5, "INSERT 11 seen 4"), (6, "INSERT 12 seen 5"), (7, "UPDATE 1 seen 6"), (8, "UPDATE 11 seen 7"),
+          (9, "UPDATE 12 seen 8"), (10, "DELETE 12 seen 9"), (11, "INSERT 1 seen 10"), (12, "UPDATE 1 seen 11"),
+          (13, "UPDATE 10 seen 12"), (14, "UPDATE 11 seen 13")])
+    rows("SELECT * FROM t ORDER BY id", [(1, 99), (2, 20), (3, 30), (10, 100), (11, 110)])
+    fails("INSERT INTO t VALUES (2, 0)", "23505")
+    rows("SELECT count(*) FROM audit", [(14,)])
+    q("MERGE INTO t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED THEN "
+      "INSERT VALUES (s.id, s.v)")
+    rows("SELECT what FROM audit WHERE n > 14 ORDER BY n",
+         [("UPDATE 10 seen 14",), ("UPDATE 11 seen 15",), ("INSERT 12 seen 16",)])
+    # A parent row made before its child is checked; a counter kept by each row.
+    q("CREATE TABLE parent (id int PRIMARY KEY)")
+    q("CREATE TABLE child (id int PRIMARY KEY, p int REFERENCES parent)")
+    q("CREATE TABLE counters (k text PRIMARY KEY, n int)")
+    q("INSERT INTO counters VALUES ('child', 0)")
+    q("CREATE FUNCTION make_parent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO parent "
+      "VALUES (NEW.p) ON CONFLICT DO NOTHING; UPDATE counters SET n = n + 1 WHERE k = 'child'; RETURN NEW; END $$")
+    q("CREATE TRIGGER child_b BEFORE INSERT ON child FOR EACH ROW EXECUTE FUNCTION make_parent()")
+    q("INSERT INTO child VALUES (1, 7), (2, 7), (3, 8)")
+    rows("SELECT * FROM parent ORDER BY id", [(7,), (8,)])
+    rows("SELECT * FROM counters", [("child", 3)])
+    # A statement trigger through a function; an upsert's triggers in PostgreSQL's order.
+    q("CREATE FUNCTION log_it(w text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (what) "
+      "VALUES (w); END $$")
+    q("CREATE FUNCTION stmt_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM log_it('statement ' || "
+      "TG_OP); RETURN NULL; END $$")
+    q("CREATE TRIGGER child_s BEFORE INSERT ON child FOR EACH STATEMENT EXECUTE FUNCTION stmt_before()")
+    q("INSERT INTO child VALUES (6, 9)")
+    rows("SELECT what FROM audit ORDER BY n DESC LIMIT 1", [("statement INSERT",)])
+    q("CREATE TABLE u (id int PRIMARY KEY, v int)")
+    q("INSERT INTO u VALUES (1, 1)")
+    q("CREATE FUNCTION u_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM log_it('upsert ' || TG_OP || "
+      "' ' || NEW.id); RETURN NEW; END $$")
+    q("CREATE TRIGGER u_b BEFORE INSERT OR UPDATE ON u FOR EACH ROW EXECUTE FUNCTION u_b()")
+    rows("INSERT INTO u VALUES (1, 10), (2, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *",
+         [(1, 10), (2, 20)])
+    rows("SELECT what FROM audit WHERE what LIKE 'upsert%' ORDER BY n",
+         [("upsert INSERT 1",), ("upsert UPDATE 1",), ("upsert INSERT 2",)])
+    # An INSERT's table takes other rows meanwhile, even from an AFTER trigger of
+    # the statement its trigger runs; an UPDATE's waits; the schema stays.
+    q("CREATE TABLE a1 (id int PRIMARY KEY)")
+    q("CREATE TABLE b1 (id int PRIMARY KEY)")
+    q("CREATE FUNCTION a1_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO b1 VALUES (NEW.id); "
+      "RETURN NEW; END $$")
+    q("CREATE FUNCTION b1_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO a1 VALUES "
+      "(NEW.id + 1000) ON CONFLICT DO NOTHING; RETURN NULL; END $$")
+    q("CREATE TRIGGER a1_t BEFORE INSERT ON a1 FOR EACH ROW EXECUTE FUNCTION a1_b()")
+    q("CREATE TRIGGER b1_a AFTER INSERT ON b1 FOR EACH ROW WHEN (NEW.id < 1000) EXECUTE FUNCTION b1_after()")
+    q("INSERT INTO a1 VALUES (3)")
+    rows("SELECT (SELECT array_agg(id ORDER BY id) FROM a1), (SELECT array_agg(id ORDER BY id) FROM b1)",
+         [([3, 1003], [3, 1003])])
+    q("CREATE FUNCTION self_up() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE a1 SET id = id WHERE id = 3; "
+      "RETURN NEW; END $$")
+    q("CREATE TABLE a2 (id int PRIMARY KEY)")
+    q("CREATE TRIGGER a1_u BEFORE UPDATE ON a1 FOR EACH ROW EXECUTE FUNCTION self_up()")
+    fails("UPDATE a1 SET id = id + 0 WHERE id = 1003", "27000")
+    q("CREATE FUNCTION ddl_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE scratch (x int); "
+      "RETURN NEW; END $$")
+    q("CREATE TRIGGER a2_b BEFORE INSERT ON a2 FOR EACH ROW EXECUTE FUNCTION ddl_before()")
+    fails("INSERT INTO a2 VALUES (1)", "0A000")
+    # A function the change calls writes too.
+    q("CREATE FUNCTION bump() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit (what) VALUES ('bump'); "
+      "RETURN 1; END $$")
+    q("CREATE TABLE e (id int, v int)")
+    q("INSERT INTO e VALUES (1, bump())")
+    q("UPDATE e SET v = bump() + v")
+    rows("SELECT * FROM e", [(1, 2)])
+    rows("SELECT count(*) FROM audit WHERE what = 'bump'", [(2,)])
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -3056,6 +3162,7 @@ def main():
         relation_sizes(dsadb)
         json_query_types(dsadb)
         fuzzystrmatch_codes(dsadb)
+        before_trigger_writes(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

@@ -516,7 +516,9 @@ static db_status_t prepare_routine(db_t *db, trigger_run_t *r)
             db_sql_column_type(&b, &column);
             r->routine_map[n++] = (unsigned short)(side * DB_MAX_COLUMNS + i);
         }
-    db_sql_put(&b, def->before ? ") LANGUAGE PLPGSQL READS SQL DATA " : ") LANGUAGE PLPGSQL ");
+    /* A BEFORE trigger's function changes data as PostgreSQL's may: its
+     * frame keeps the schema and the tables under change (routine.c). */
+    db_sql_put(&b, ") LANGUAGE PLPGSQL ");
     db_sql_put(&b, psm);
     db_free(db, psm);
     if (b.failed) {
@@ -732,6 +734,7 @@ static db_status_t fire_steps(db_t *db, trigger_run_t *r, const db_value_t *old_
 static db_status_t fire(db_t *db, trigger_run_t *r, int event, const db_value_t *old_row, db_value_t *new_row)
 {
     db_value_t value;
+    db_frame_t *frame;
     db_status_t status;
     unsigned short changing;
     if (r->when) {
@@ -743,11 +746,17 @@ static db_status_t fire(db_t *db, trigger_run_t *r, int event, const db_value_t 
     }
     db_trigger_depth_add(db, 1);
     /* An AFTER or INSTEAD OF trigger runs when the change it follows is
-     * made: a function it calls may change data, as the trigger may. */
+     * made (or is the change): in the frame the change runs over, where
+     * a function it calls may change data, as the trigger may. */
     changing = db->changing;
-    if (!r->def->before) db->changing = 0;
+    frame = db->frame;
+    if (!r->def->before) {
+        db->changing = 0;
+        while (db->frame && db->frame->change) db->frame = db->frame->over;
+    }
     status = r->routine ? fire_routine(db, r, event, old_row, new_row) : fire_steps(db, r, old_row, new_row);
     db->changing = changing;
+    db->frame = frame;
     db_trigger_depth_add(db, -1);
     return status;
 }
@@ -1106,6 +1115,18 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
         if (status != DB_OK && status != DB_CANCELLED) trigger_error(db, r);
     }
     return status;
+}
+
+int db_trigger_before_function(db_stmt_t *s)
+{
+    trigger_run_t *r;
+    if (!s->triggers) return 0;
+    for (r = s->triggers->runs; r; r = r->next) {
+        if (r->subject != s->table) continue;
+        if (loaded(s->db, r) != DB_OK) return -1;
+        if (r->def->before && r->def->row && r->def->routine[0]) return 1;
+    }
+    return 0;
 }
 
 /* The statement's table has triggers, or a referential action may reach one. */

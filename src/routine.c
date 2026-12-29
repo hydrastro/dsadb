@@ -410,7 +410,20 @@ static int frame_refuses(const run_t *x, const db_frame_t *caller)
     if (!r->function) return caller ? caller->refuses : 0;
     if (!function_writes(r))
         return r->volatility == DB_STABLE || r->volatility == DB_IMMUTABLE ? DB_FRAME_NONVOLATILE : DB_FRAME_READS;
-    return x->db->changing ? DB_FRAME_DURING : 0;
+    /* Below a change under way, what it allows; called as a statement
+     * changes the schema, no change of data. */
+    if (caller && (caller->refuses == DB_FRAME_BEFORE || caller->refuses == DB_FRAME_DURING ||
+                   caller->refuses == DB_FRAME_SCHEMA || caller->refuses == DB_FRAME_LEFTOVERS))
+        return caller->refuses;
+    return x->db->changing ? DB_FRAME_SCHEMA : 0;
+}
+
+/* A change of rows: what a BEFORE trigger, or a function a change of rows
+ * calls, may run (the tables held aside: check_execution). */
+static int changes_rows(const db_stmt_t *s)
+{
+    return s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_DELETE || s->kind == ST_MERGE ||
+           s->kind == ST_TRUNCATE;
 }
 
 /* The statement's name in PostgreSQL's message. */
@@ -448,14 +461,23 @@ db_status_t db_routine_allows(db_stmt_t *s)
         return db_fail_state(db, "0A000", DB_STATE, 0, message);
     }
     if (!refuses || !changes_data(s)) return DB_OK;
+    /* PostgreSQL's BEFORE trigger, and a function a change of rows calls,
+     * may change data: rows of other tables here, as the change waits. */
+    if ((refuses == DB_FRAME_BEFORE || refuses == DB_FRAME_DURING) && changes_rows(s)) return DB_OK;
     if (refuses == DB_FRAME_BEFORE)
-        return db_fail_state(db, "2F002", DB_STATE, 0, "modifying SQL-data not permitted: a BEFORE trigger changes "
-                             "no data");
+        return db_fail_state(db, "0A000", DB_STATE, 0, "a BEFORE trigger cannot change the schema (an AFTER trigger "
+                             "can)");
+    if (refuses == DB_FRAME_DURING)
+        return db_fail_state(db, "0A000", DB_STATE, 0, "a function cannot change the schema while the statement "
+                             "that calls it changes rows");
     if (refuses == DB_FRAME_READS)
         return db_fail_state(db, "2F002", DB_STATE, 0, "modifying SQL-data not permitted: a function that does not "
                              "say MODIFIES SQL DATA changes no data");
+    if (refuses == DB_FRAME_LEFTOVERS)
+        return db_fail_state(db, "0A000", DB_STATE, 0, "the BEFORE triggers of FOR PORTION OF's leftover rows "
+                             "cannot change data");
     return db_fail_state(db, "0A000", DB_STATE, 0, "a function cannot change data while the statement that calls it "
-                         "changes data (call it from a statement of its own)");
+                         "changes the schema (call it from a statement of its own)");
 }
 
 /* RETURN NEXT r, where r names an enclosing FOR r AS query loop or a
@@ -2259,8 +2281,15 @@ db_status_t db_trigger_routine_run(db_t *db, db_trigger_routine_t *t, db_value_t
     for (i = 0; status == DB_OK && i < x->r->count && i < count; i++)
         if (x->r->modes[i] != 2) status = assign(x, param_var(x->r, i), &values[i]);
     frame = db->frame;
-    /* A BEFORE trigger changes no data (SQL's rule; PostgreSQL's lets it). */
-    x->frame.refuses = reads_only ? DB_FRAME_BEFORE : 0;
+    /* A BEFORE trigger changes data, not the schema, as the change it comes
+     * before is under way (PostgreSQL's may change both; a trigger in SQL's
+     * form changes neither); an AFTER trigger below one, what it allows. */
+    if (reads_only)
+        x->frame.refuses = frame && frame->refuses == DB_FRAME_LEFTOVERS ? DB_FRAME_LEFTOVERS : DB_FRAME_BEFORE;
+    else
+        x->frame.refuses = frame && (frame->refuses == DB_FRAME_BEFORE || frame->refuses == DB_FRAME_DURING ||
+                                     frame->refuses == DB_FRAME_SCHEMA || frame->refuses == DB_FRAME_LEFTOVERS) ?
+                           frame->refuses : 0;
     db->frame = &x->frame;
     db->call_depth++;
     if (reads_only) db->function_depth++;

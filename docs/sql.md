@@ -1806,8 +1806,10 @@ statement even when it changes no rows.
 BEFORE row triggers run on each proposed row, before generated columns,
 CHECK constraints and keys are checked: `SET new.column = expression`
 changes the row, and `SIGNAL SQLSTATE 'xxxxx' [SET MESSAGE_TEXT =
-'text']` rejects the statement with DB_CONSTRAINT. BEFORE triggers cannot
-change data. AFTER triggers run INSERT, UPDATE, DELETE or MERGE
+'text']` rejects the statement with DB_CONSTRAINT. BEFORE triggers in
+this form cannot change data (SQL's rule; PostgreSQL's trigger functions
+can: [trigger functions](compatibility.md#trigger-functions)). AFTER
+triggers run INSERT, UPDATE, DELETE or MERGE
 statements, or SIGNAL, once the statement's changes and its referential
 actions are done: row triggers for every changed row, including rows that
 cascading foreign keys changed, and statement triggers for the
