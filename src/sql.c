@@ -25018,6 +25018,9 @@ static void merge_statement(parser_t *p)
     if (p->status != DB_OK) return;
     q = m->insert_source;
     q->kind = ST_SELECT;
+    /* A routine's variables reach the query, as they reach the routine's
+     * other nested queries. */
+    if (!p->pending_function && !p->closed) q->routine_scope = m->routine_scope;
     p->query_depth++;
     p->stmt = q;
     from_clause(p);

@@ -107,6 +107,25 @@ def changing_functions(run, fails):
     run("SELECT count(*) FROM wf_log WHERE msg = 'm'", [(1,)])
 
 
+def merge_variables(run, fails):
+    """MERGE in a routine reads the routine's variables and parameters in
+    its ON, WHEN conditions, SET and VALUES, as PostgreSQL 17's does."""
+    run("CREATE TABLE mv_t (id int PRIMARY KEY, v int)")
+    run("CREATE TABLE mv_s (id int, x int)")
+    run("INSERT INTO mv_t VALUES (1, 1), (2, 2), (3, 3)")
+    run("INSERT INTO mv_s VALUES (2, 20), (4, 40)")
+    run("CREATE PROCEDURE mv_p(d int) LANGUAGE plpgsql AS $$ BEGIN MERGE INTO mv_t t USING mv_s s "
+        "ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.x + d; END $$")
+    run("CALL mv_p(5)")
+    run("SELECT * FROM mv_t ORDER BY id", [(1, 1), (2, 25), (3, 3)])
+    run("CREATE FUNCTION mv_f(d int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; lim int := d * 2; BEGIN "
+        "MERGE INTO mv_t t USING mv_s s ON t.id = s.id AND s.x > lim WHEN MATCHED AND t.v > d THEN "
+        "UPDATE SET v = t.v - d WHEN NOT MATCHED THEN INSERT VALUES (s.id, d); "
+        "GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END $$")
+    run("SELECT mv_f(3)", [(2,)])
+    run("SELECT * FROM mv_t ORDER BY id", [(1, 1), (2, 22), (3, 3), (4, 3)])
+
+
 def triggers(run, fails):
     """Trigger functions, as PostgreSQL runs them."""
     # NEW, TG_OP and its kin; a BEFORE trigger's NEW is the row stored.
@@ -690,6 +709,7 @@ def main():
     holder[0].close()
     holder[0] = dsadb.connect()
     changing_functions(run, fails)
+    merge_variables(run, fails)
     holder[0].close()
     holder[0] = dsadb.connect()
     records(run, fails)
