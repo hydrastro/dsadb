@@ -44,6 +44,7 @@ typedef struct trigger_run {
 struct db_trigger_set {
     trigger_run_t *runs;              /* Every trigger of the catalog, in firing order. */
     int busy;                         /* A statement uses the session's kept set. */
+    int replica;                      /* The statement's session_replication_role is replica. */
     /* What its statements were prepared under (db_trigger_finish). */
     unsigned long ddl, resolution, auth, rls;
     long language;
@@ -167,7 +168,8 @@ static db_status_t loaded(db_t *db, trigger_run_t *r)
 }
 
 /* A stored trigger's creation order: the number in the comment after
- * TRIGGER, 0 for a trigger stored before there was one. */
+ * TRIGGER, 0 for a trigger stored before there was one. A letter after
+ * the number is its state (db_trigger_state). */
 unsigned long db_trigger_order(const char *text)
 {
     unsigned long n;
@@ -175,7 +177,39 @@ unsigned long db_trigger_order(const char *text)
     if (strncmp(text, "TRIGGER /*", 10)) return 0;
     n = 0;
     for (i = 10; text[i] >= '0' && text[i] <= '9' && n < 100000000UL; i++) n = n * 10 + (unsigned long)(text[i] - '0');
+    if (text[i] == 'D' || text[i] == 'R' || text[i] == 'A') i++;
     return text[i] == '*' ? n : 0;
+}
+
+/* PostgreSQL's tgenabled of a stored trigger: 'O' as it was made, 'D'
+ * disabled, 'R' firing only for session_replication_role replica, 'A'
+ * always (ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER):
+ * the letter after its order. */
+int db_trigger_state(const char *text)
+{
+    size_t i;
+    if (strncmp(text, "TRIGGER /*", 10)) return 'O';
+    for (i = 10; text[i] >= '0' && text[i] <= '9'; i++) {}
+    return (text[i] == 'D' || text[i] == 'R' || text[i] == 'A') && text[i + 1] == '*' ? text[i] : 'O';
+}
+
+int db_replica_role(db_t *db)
+{
+    const char *role;
+    role = db_custom_get(db, "session_replication_role", 24);
+    return role && !strcmp(role, "replica");
+}
+
+/* Whether a trigger of the state fires: an 'O' one unless the session
+ * is a replica's, an 'R' one only then, an 'A' one always. */
+static int state_fires(int state, int replica)
+{
+    return state == 'A' || (state == 'O' && !replica) || (state == 'R' && replica);
+}
+
+static int fires_now(const struct db_trigger_set *set, const db_table_t *entry)
+{
+    return state_fires(db_trigger_state(entry->view_text), set->replica);
 }
 
 /* One past the latest trigger's creation order. */
@@ -815,7 +849,9 @@ int db_view_instead(db_t *db, const char *view, int event, db_status_t *status)
     cursor = 0;
     while (!found && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
         t = *(db_table_t **)entry;
-        if (!db_is_trigger(t) || strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, view)) continue;
+        if (!db_is_trigger(t) || strcmp(((db_column_t *)ds_vec_at(&t->columns, 0))->name, view) ||
+            !state_fires(db_trigger_state(t->view_text), db_replica_role(db)))
+            continue;
         if (!def && !(def = (db_trigger_def_t *)db_alloc(db, sizeof(*def)))) {
             *status = db_alloc_error(db);
             break;
@@ -835,7 +871,7 @@ db_status_t db_trigger_instead(db_stmt_t *s, int event, const db_value_t *old_ro
     trigger_run_t *r;
     db_status_t status;
     for (r = s->triggers->runs; r; r = r->next) {
-        if (r->subject != s->view_table) continue;
+        if (r->subject != s->view_table || !fires_now(s->triggers, r->entry)) continue;
         status = loaded(s->db, r);
         if (status != DB_OK) return status;
         if (!r->def->instead || !(r->def->events & event)) continue;
@@ -865,7 +901,7 @@ db_status_t db_trigger_statement(db_stmt_t *s, int before)
     if (!s->triggers) return DB_OK;
     events = statement_events(s, assigned);
     for (r = s->triggers->runs; r; r = r->next) {
-        if (r->subject != s->table) continue;
+        if (r->subject != s->table || !fires_now(s->triggers, r->entry)) continue;
         status = loaded(s->db, r);
         if (status != DB_OK) return status;
         if (r->def->row || r->def->before != before || !(r->def->events & events)) continue;
@@ -888,7 +924,7 @@ static db_status_t before_row(db_stmt_t *s, int event, const unsigned char *assi
     db_status_t status;
     if (!s->triggers) return DB_OK;
     for (r = s->triggers->runs; r; r = r->next) {
-        if (r->subject != s->table) continue;
+        if (r->subject != s->table || !fires_now(s->triggers, r->entry)) continue;
         status = loaded(s->db, r);
         if (status != DB_OK) return status;
         if (!r->def->row || !r->def->before || !(r->def->events & event)) continue;
@@ -1009,7 +1045,7 @@ db_status_t db_trigger_after(db_stmt_t *s, size_t mark)
     events = statement_events(s, assigned);
     status = DB_OK;
     for (r = s->triggers->runs; r && status == DB_OK; r = r->next) {
-        if (!r->subject) continue;
+        if (!r->subject || !fires_now(s->triggers, r->entry)) continue;
         for (i = mark; i < end; i++)
             if (((db_change_t *)ds_vec_at(&db->journal, i))->table == r->subject) break;
         if (i == end && r->subject != s->table) continue;
@@ -1058,7 +1094,7 @@ int db_trigger_relevant(db_stmt_t *s)
     trigger_run_t *r;
     if (!s->triggers) return 0;
     for (r = s->triggers->runs; r; r = r->next)
-        if (r->subject == s->table) return 1;
+        if (r->subject == s->table && fires_now(s->triggers, r->entry)) return 1;
     return db_references_involved(s->db, s->table);
 }
 
@@ -1084,6 +1120,7 @@ db_status_t db_trigger_begin(db_stmt_t *s)
     if (kept && *kept && !(*kept)->busy) {
         if (set_current(s->db, *kept)) {
             (*kept)->busy = 1;
+            (*kept)->replica = db_replica_role(s->db);
             s->triggers = *kept;
             return DB_OK;
         }
@@ -1099,6 +1136,7 @@ db_status_t db_trigger_begin(db_stmt_t *s)
     set->rls = s->db->rls_serial;
     set->language = s->db->settings[DB_SETTING_LANGUAGE];
     set->busy = 1;
+    set->replica = db_replica_role(s->db);
     return DB_OK;
 }
 

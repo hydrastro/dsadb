@@ -1845,6 +1845,173 @@ static db_status_t depend_rows(db_t *db, db_table_t *view)
     return status;
 }
 
+/* A trigger's EXECUTE FUNCTION arguments, as PostgreSQL's tgargs holds
+ * them: each one's bytes then a zero, written as bytea's hex text; and
+ * their number. A quoted one loses its quotes. */
+static size_t trigger_args(const char *text, size_t start, size_t end, char *out, size_t room)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i, n, count;
+    int quoted, any;
+    n = 0;
+    count = 0;
+    if (room < 3) return 0;
+    out[n++] = '\\';
+    out[n++] = 'x';
+    quoted = any = 0;
+    for (i = start; i <= end && n + 4 < room; i++) {
+        char c;
+        c = i < end ? text[i] : ',';
+        if (quoted) {
+            if (c == '\'' && i + 1 < end && text[i + 1] == '\'') i++;
+            else if (c == '\'') {
+                quoted = 0;
+                continue;
+            }
+        } else if (c == '\'') {
+            quoted = any = 1;
+            continue;
+        } else if (c == ',') {
+            if (any) {
+                out[n++] = '0';
+                out[n++] = '0';
+                count++;
+            }
+            any = 0;
+            continue;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        any = 1;
+        out[n++] = hex[((unsigned char)c) >> 4];
+        out[n++] = hex[((unsigned char)c) & 15];
+    }
+    out[n] = '\0';
+    return count;
+}
+
+/* pg_trigger: each trigger with its state (tgenabled, trigger.c) and its
+ * type's bits as PostgreSQL keeps them: row 1, before 2, insert 4,
+ * delete 8, update 16, instead of 64. */
+static db_status_t trigger_rows(db_t *db, db_table_t *view)
+{
+    db_value_t v[19];
+    db_trigger_def_t *def;
+    db_table_t *t, **subject, **routine;
+    const char *subject_name, *routine_name;
+    size_t cursor, n, k;
+    const void *key;
+    void *entry;
+    char name[72], state[2], attr[DB_MAX_COLUMNS * 4 + 1], *args, *when;
+    db_status_t status;
+    long type;
+    def = (db_trigger_def_t *)db_alloc(db, sizeof(*def));
+    args = (char *)db_alloc(db, 4096);
+    if (!def || !args) {
+        db_free(db, def);
+        db_free(db, args);
+        return db_alloc_error(db);
+    }
+    status = DB_OK;
+    cursor = 0;
+    while (status == DB_OK && ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t)) continue;
+        if (db_trigger_parse(db, t->view_text, def) != DB_OK) {
+            db_clear_error(db);
+            continue;
+        }
+        nulls(v, 19);
+        subject_name = ((db_column_t *)ds_vec_at(&t->columns, 0))->name;
+        subject = (db_table_t **)ds_rh_map_get(&db->catalog, &subject_name);
+        n = db_trigger_name_length(t->name);
+        if (n >= sizeof(name)) n = sizeof(name) - 1;
+        memcpy(name, db_bare_name(t->name), n);
+        name[n] = '\0';
+        v[0] = integer(db_pg_name_oid(t->name));
+        v[1] = integer(db_pg_name_oid(subject_name));
+        v[2] = integer(0);
+        v[3] = text(name);
+        routine_name = def->routine;
+        routine = def->routine[0] ? (db_table_t **)ds_rh_map_get(&db->catalog, &routine_name) : NULL;
+        v[4] = integer(routine ? db_pg_name_oid((*routine)->name) : 0);
+        type = (def->row ? 1 : 0) | (def->before ? 2 : 0) | (def->instead ? 64 : 0) |
+               (def->events & DB_EVENT_INSERT ? 4 : 0) | (def->events & DB_EVENT_DELETE ? 8 : 0) |
+               (def->events & DB_EVENT_UPDATE ? 16 : 0);
+        v[5] = integer(type);
+        state[0] = (char)db_trigger_state(t->view_text);
+        state[1] = '\0';
+        v[6] = text(state);
+        v[7] = boolean(0);
+        v[8] = v[9] = v[10] = integer(0);
+        v[11] = v[12] = boolean(0);
+        /* UPDATE OF's columns: their attnums, as int2vector text. */
+        attr[0] = '\0';
+        for (k = 0; subject && k < def->column_count; k++) {
+            size_t c;
+            for (c = 0; c < ds_vec_size(&(*subject)->columns); c++)
+                if (!strcmp(((db_column_t *)ds_vec_at(&(*subject)->columns, c))->name, def->columns[k])) break;
+            if (c < ds_vec_size(&(*subject)->columns))
+                sprintf(attr + strlen(attr), "%s%ld", attr[0] ? " " : "", attnum(*subject, c));
+        }
+        v[14] = text(attr);
+        v[13] = integer((long)trigger_args(t->view_text, def->args_start, def->args_end, args, 4096));
+        v[15] = text(args);
+        when = NULL;
+        if (def->when_end > def->when_start) {
+            when = (char *)db_alloc(db, def->when_end - def->when_start + 1);
+            if (!when) {
+                status = db_alloc_error(db);
+                break;
+            }
+            memcpy(when, t->view_text + def->when_start, def->when_end - def->when_start);
+            when[def->when_end - def->when_start] = '\0';
+            v[16] = text(when);
+        }
+        if (def->old_table[0]) v[17] = text(def->old_table);
+        if (def->new_table[0]) v[18] = text(def->new_table);
+        status = db_info_append(db, view, v);
+        db_free(db, when);
+    }
+    db_free(db, def);
+    db_free(db, args);
+    return status;
+}
+
+static db_status_t text_result(db_stmt_t *s, const char *t, db_value_t *out);
+
+/* pg_get_triggerdef(oid): CREATE TRIGGER, its name and its definition as
+ * it was written. */
+static db_status_t trigger_definition(db_stmt_t *s, long oid, db_value_t *out)
+{
+    db_t *db;
+    db_table_t *t;
+    size_t cursor, n;
+    const void *key;
+    void *entry;
+    const char *rest;
+    char *text;
+    db_status_t status;
+    db = s->db;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &entry)) {
+        t = *(db_table_t **)entry;
+        if (!db_is_trigger(t) || db_pg_name_oid(t->name) != oid) continue;
+        rest = t->view_text + 8;
+        if (!strncmp(rest, "/*", 2) && strstr(rest, "*/")) rest = strstr(rest, "*/") + 2;
+        while (*rest == ' ') rest++;
+        n = db_trigger_name_length(t->name);
+        text = (char *)db_alloc(db, 16 + n + strlen(rest) + 1);
+        if (!text) return db_alloc_error(db);
+        memcpy(text, "CREATE TRIGGER ", 15);
+        memcpy(text + 15, db_bare_name(t->name), n);
+        text[15 + n] = ' ';
+        strcpy(text + 16 + n, rest);
+        status = text_result(s, text, out);
+        db_free(db, text);
+        return status;
+    }
+    return DB_OK;
+}
+
 static db_status_t proc_rows(db_t *db, db_table_t *view)
 {
     db_value_t v[30];
@@ -2859,6 +3026,7 @@ db_status_t db_pg_catalog_rows(db_t *db, db_table_t *view)
     case INFO_PG_CONSTRAINT: return constraint_rows(db, view);
     case INFO_PG_ATTRDEF: return attrdef_rows(db, view);
     case INFO_PG_PROC: return proc_rows(db, view);
+    case INFO_PG_TRIGGER: return trigger_rows(db, view);
     case INFO_PG_DEPEND: return depend_rows(db, view);
     case INFO_PG_STATS: return db_stats_rows(db, view);
     case INFO_PG_AM:
@@ -3282,7 +3450,7 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_indexes_size", PGF_INDEXES_SIZE, 1, 1, DB_BIGINT},
     {"pg_size_pretty", PGF_SIZE_PRETTY, 1, 1, DB_TEXT},
     {"pg_get_statisticsobjdef_columns", PGF_NULL_TEXT, 1, 1, DB_TEXT},
-    {"pg_get_triggerdef", PGF_NULL_TEXT, 1, 2, DB_TEXT},
+    {"pg_get_triggerdef", PGF_TRIGGERDEF, 1, 2, DB_TEXT},
     {"pg_get_serial_sequence", PGF_SERIAL_SEQUENCE, 2, 2, DB_TEXT},
     {"quote_ident", PGF_QUOTE_IDENT, 1, 1, DB_TEXT},
     {"pg_stat_statements_reset", PGF_STAT_STATEMENTS_RESET, 0, 3, DB_TEXT},
@@ -3594,6 +3762,8 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
         return DB_OK;
     case PGF_FUNCTION_SQLBODY:
         return function_body(s, oid, out);
+    case PGF_TRIGGERDEF:
+        return trigger_definition(s, oid, out);
     case PGF_LEDGER_DIGEST:
         return db_ledger_digest(s, out);
     case PGF_LEDGER_VERIFY:

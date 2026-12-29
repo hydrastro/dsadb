@@ -635,7 +635,7 @@ enum {
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
     PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
     PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH, PGF_FUNCTION_IDENTITY,
-    PGF_NOTIFY
+    PGF_NOTIFY, PGF_TRIGGERDEF
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -2757,6 +2757,11 @@ typedef struct db_stmt_rare {
      * DEFAULT (transaction.c). */
     int custom_kind;
     char *custom_name, *custom_value;
+    /* ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER: the
+     * state ('D', 'O', 'R', 'A'), and the trigger's name, NULL for ALL or
+     * USER (db_trigger_state_set). */
+    int trigger_state;
+    char *trigger_name;
     /* NOTIFY channel, 'payload' (notify.c); the payload NULL for none. */
     char *notify_channel, *notify_payload;
     /* MERGE ... RETURNING: the action of the row returned (merge_action()). */
@@ -4741,6 +4746,11 @@ int db_is_trigger(const db_table_t *t);
  * name it is shown by: its key's bare name up to the @. */
 size_t db_trigger_name_length(const char *key);
 unsigned long db_trigger_order(const char *text);
+int db_trigger_state(const char *text);
+/* session_replication_role is replica: 'O' triggers rest, 'R' ones fire. */
+int db_replica_role(db_t *db);
+/* ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER (db.c). */
+db_status_t db_trigger_state_set(db_stmt_t *s, db_table_t *t);
 unsigned long db_trigger_next_order(db_t *db);
 
 /* Assertions (SQL:2023 F521): a view-like catalog entry whose text is

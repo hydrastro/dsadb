@@ -1759,6 +1759,28 @@ TABLE drops the table's triggers and RENAME TABLE keeps them;
 `information_schema.triggers` lists them with one row per event. The
 CLI keeps the semicolons inside `BEGIN ATOMIC ... END` together.
 
+```sql
+ALTER TABLE accounts DISABLE TRIGGER no_overdraft;
+ALTER TABLE accounts ENABLE REPLICA TRIGGER audit_balance;
+SET session_replication_role = replica;      -- origin, replica or local
+ALTER TABLE accounts ENABLE TRIGGER ALL;
+```
+
+`ALTER TABLE table {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER {name
+| ALL | USER}` sets a trigger's state, PostgreSQL's `tgenabled`: a
+disabled trigger does not fire; an enabled one fires unless the
+session's `session_replication_role` is `replica`; one enabled for
+REPLICA fires only then, one enabled ALWAYS in any session. `ALL` and
+`USER` name each trigger of the table (foreign keys are no triggers
+here, and stay enforced). The state belongs to the trigger: it is kept,
+rolled back with its transaction, and dumped as pg_dump writes it, an
+`ALTER TABLE ... DISABLE TRIGGER` after the `CREATE TRIGGER`. `SET
+[LOCAL] session_replication_role`, `RESET` and `SHOW` keep the role for
+the session or the transaction. `pg_trigger` lists the triggers with
+their states, type bits, arguments, `UPDATE OF` columns and transition
+tables, and `pg_get_triggerdef(oid)` gives a trigger's `CREATE TRIGGER`
+as it was written.
+
 ### INSTEAD OF triggers
 
 ```sql

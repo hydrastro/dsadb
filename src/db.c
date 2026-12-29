@@ -6186,6 +6186,92 @@ done:
     return status;
 }
 
+/* ALTER TABLE t {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER {name | ALL
+ * | USER}: each trigger's stored text with the state after its order
+ * (trigger.c), replaced as CREATE OR REPLACE TRIGGER replaces it, all in
+ * one transaction. */
+db_status_t db_trigger_state_set(db_stmt_t *s, db_table_t *t)
+{
+    db_t *db;
+    db_table_t *trigger, **list;
+    db_stmt_t *scratch;
+    db_column_t column;
+    const void *key;
+    void *value;
+    const char *name, *text, *rest;
+    char *changed, order[24];
+    size_t cursor, count, i, n, room, mark;
+    int state, implicit;
+    db_status_t status;
+    db = s->db;
+    state = s->rare->trigger_state;
+    name = s->rare->trigger_name;
+    count = 0;
+    cursor = 0;
+    while (ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        trigger = *(db_table_t **)value;
+        if (db_is_trigger(trigger) && !strcmp(((db_column_t *)ds_vec_at(&trigger->columns, 0))->name, t->name))
+            count++;
+    }
+    list = (db_table_t **)db_calloc(db, count ? count : 1, sizeof(*list));
+    if (!list) return db_alloc_error(db);
+    room = count;
+    count = 0;
+    cursor = 0;
+    while (count < room && ds_rh_map_next(&db->catalog, &cursor, &key, &value)) {
+        const char *bare;
+        trigger = *(db_table_t **)value;
+        if (!db_is_trigger(trigger) || strcmp(((db_column_t *)ds_vec_at(&trigger->columns, 0))->name, t->name))
+            continue;
+        bare = db_bare_name(trigger->name);
+        if (name && (db_trigger_name_length(trigger->name) != strlen(name) || strncmp(bare, name, strlen(name))))
+            continue;
+        list[count++] = trigger;
+    }
+    if (name && !count) {
+        char message[200];
+        db_free(db, list);
+        sprintf(message, "trigger \"%.60s\" for table \"%.60s\" does not exist", name, db_bare_name(t->name));
+        return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+    }
+    mark = ds_vec_size(&db->journal);
+    implicit = begin_implicit(db);
+    status = DB_OK;
+    for (i = 0; status == DB_OK && i < count; i++) {
+        text = list[i]->view_text;
+        if (db_trigger_state(text) == state) continue;
+        /* TRIGGER, the comment of its order and state, the definition. */
+        rest = text + 8;
+        if (!strncmp(rest, "/*", 2) && strstr(rest, "*/")) rest = strstr(rest, "*/") + 2;
+        while (*rest == ' ') rest++;
+        if (state == 'O') sprintf(order, "/*%lu*/ ", db_trigger_order(text));
+        else sprintf(order, "/*%lu%c*/ ", db_trigger_order(text), state);
+        status = db_statement_new(db, &scratch);
+        if (status != DB_OK) break;
+        n = strlen(rest);
+        changed = (char *)db_arena_alloc(scratch, 8 + strlen(order) + n + 1);
+        scratch->table_name = db_arena_copy(scratch, list[i]->name, strlen(list[i]->name));
+        memset(&column, 0, sizeof(column));
+        column.name = db_arena_copy(scratch, t->name, strlen(t->name));
+        column.type = DB_INTEGER;
+        if (!changed || !scratch->table_name || !column.name || ds_vec_push(&scratch->columns, &column) != DS_OK)
+            status = db_alloc_error(db);
+        else {
+            strcpy(changed, "TRIGGER ");
+            strcat(changed, order);
+            strcat(changed, rest);
+            scratch->view_text = changed;
+            scratch->or_replace = 1;
+            status = create_function(scratch);
+        }
+        db_finalize(scratch);
+    }
+    db_free(db, list);
+    /* Statements and kept trigger sets read the states again. */
+    db->ddl_serial++;
+    return end_implicit(db, implicit, mark, status);
+}
+
 /* CREATE SCHEMA's elements, in order, in the new schema (11.1): names
  * they create or read without a schema are the new schema's first. The
  * caller's transaction undoes the schema with them on failure. */

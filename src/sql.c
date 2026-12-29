@@ -24369,6 +24369,16 @@ static void transaction_statement(parser_t *p)
                 rare->custom_name = full;
                 return;
             }
+            if (!strcmp(name, "session_replication_role")) {
+                /* RESET session_replication_role: origin. */
+                db_stmt_rare_t *rare;
+                rare = parse_rare(p);
+                if (!rare) return;
+                rare->custom_kind = 1;
+                rare->custom_name = (char *)"session_replication_role";
+                rare->custom_value = (char *)"origin";
+                return;
+            }
             if (!strcmp(name, "timezone") || !strcmp(name, "time_zone")) {
                 /* RESET timezone: UTC, the server's own. */
                 s->kind = ST_SET_ZONE;
@@ -28661,6 +28671,36 @@ static void policy_statement(parser_t *p, int action)
         parse_fail(p, DB_SYNTAX, "WITH CHECK does not apply to SELECT or DELETE policies");
 }
 
+/* ALTER TABLE t {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER {name |
+ * ALL | USER}: PostgreSQL's states of its triggers (trigger.c). */
+static int trigger_state_follows(const parser_t *p)
+{
+    parser_t look;
+    look = *p;
+    if (!keyword(&look, "enable") && !keyword(&look, "disable")) return 0;
+    advance(&look);
+    if (keyword(&look, "replica") || keyword(&look, "always")) advance(&look);
+    return keyword(&look, "trigger");
+}
+
+static void alter_trigger_state(parser_t *p)
+{
+    db_stmt_rare_t *rare;
+    int state;
+    state = take_keyword(p, "disable") ? 'D' : 'O';
+    if (state == 'O') {
+        advance(p);
+        if (take_keyword(p, "replica")) state = 'R';
+        else if (take_keyword(p, "always")) state = 'A';
+    }
+    expect_keyword(p, "trigger");
+    rare = parse_rare(p);
+    if (!rare || p->status != DB_OK) return;
+    p->stmt->kind = ST_TABLE_STORAGE;
+    rare->trigger_state = state;
+    if (!take_keyword(p, "all") && !take_keyword(p, "user")) rare->trigger_name = identifier(p);
+}
+
 /* ALTER TABLE t {ENABLE | DISABLE | FORCE | NO FORCE} ROW LEVEL SECURITY. */
 static int row_security_follows(const parser_t *p)
 {
@@ -28814,6 +28854,38 @@ static void session_assignments(parser_t *p)
             /* A custom setting, PostgreSQL's app.user: its text kept for
              * the session (session.c). */
             custom_assignment(p, name, local || s->set_local);
+            return;
+        }
+        if (setting && !strcmp(name, "session_replication_role")) {
+            /* origin, replica or local, kept as a custom setting is: which
+             * triggers fire (trigger.c). */
+            db_stmt_rare_t *rare;
+            char *value;
+            size_t size;
+            if (!take_keyword(p, "to")) expect(p, TK_EQ);
+            if (p->status != DB_OK) return;
+            value = (char *)"origin";
+            if (!take_keyword(p, "default")) {
+                value = NULL;
+                if (p->token == TK_STRING && !p->binary) value = string_literal(p, &size);
+                else if (p->token == TK_NAME) {
+                    value = token_text(p, &size);
+                    advance(p);
+                }
+                if (p->status != DB_OK) return;
+                if (!value || (strcmp(value, "origin") && strcmp(value, "replica") && strcmp(value, "local"))) {
+                    char message[120];
+                    sprintf(message, "invalid value for parameter \"session_replication_role\": \"%.40s\"",
+                            value ? value : "");
+                    p->status = db_fail_state(p->stmt->db, "22023", DB_RANGE, p->start, message);
+                    return;
+                }
+            }
+            rare = parse_rare(p);
+            if (!rare) return;
+            rare->custom_kind = local || s->set_local ? 2 : 1;
+            rare->custom_name = (char *)"session_replication_role";
+            rare->custom_value = value;
             return;
         }
         if (p->token == TK_COLON) advance(p);   /* := */
@@ -30297,6 +30369,7 @@ static void parse_statement(parser_t *pp)
             if (p.status == DB_OK && p.token == TK_COMMA)
                 p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start, "one partition at a time");
         } else if (row_security_follows(&p)) alter_row_security(&p);
+        else if (trigger_state_follows(&p)) alter_trigger_state(&p);
         else if (keyword(&p, "replica") && followed_by(&p, TK_END, "identity")) {
             /* PostgreSQL's REPLICA IDENTITY: what pgoutput sends of the
              * row an update or delete changes (logical.c). */

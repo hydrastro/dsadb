@@ -10,7 +10,9 @@ an untyped string there read as array text; data-modifying WITH queries;
 a FROM item's rows as JSON (to_json(t), json_agg(t));
 OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
 COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
-name; pg_catalog.f(...) and set_config; CREATE TABLE ... AS EXECUTE.
+name; pg_catalog.f(...) and set_config; CREATE TABLE ... AS EXECUTE;
+ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER and
+session_replication_role.
 
 Then tests/pg_dump_sample.sql, written by PostgreSQL 16's pg_dump from
 tests/pg_dump_source.sql, goes through the command line tool (psql's
@@ -2134,6 +2136,92 @@ def parameter_defaults(dsadb):
     db.close()
 
 
+def trigger_states(dsadb, cli, work):
+    """ALTER TABLE ... {DISABLE | ENABLE [REPLICA | ALWAYS]} TRIGGER {name |
+    ALL | USER}: which triggers fire, under session_replication_role as
+    PostgreSQL's do, rolled back, kept, dumped and listed in pg_trigger."""
+    path = os.path.join(work, "trigger_states")
+    db = dsadb.connect(live=path)
+    for sql in ("CREATE TABLE gt (a INT PRIMARY KEY, b INT, c TEXT)",
+                "CREATE TABLE log (what TEXT)",
+                "CREATE FUNCTION mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "INSERT INTO log VALUES (TG_NAME); RETURN NEW; END $$",
+                "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "NEW.c := TG_NAME; RETURN NEW; END $$",
+                "CREATE TRIGGER t1 BEFORE INSERT ON gt FOR EACH ROW EXECUTE FUNCTION stamp()",
+                "CREATE TRIGGER t2 AFTER UPDATE OF b, c ON gt FOR EACH ROW WHEN (NEW.b > 0) "
+                "EXECUTE FUNCTION mark('x', 'it''s')",
+                "CREATE TRIGGER t3 AFTER DELETE ON gt REFERENCING OLD TABLE AS gone FOR EACH STATEMENT "
+                "EXECUTE FUNCTION mark()"):
+        case(db, sql, [])
+
+    def fired(sql):
+        """The triggers that fired: those that log, and t1, which stamps
+        the row it inserts."""
+        db.execute("UPDATE gt SET c = 'a' WHERE c = 't1'")
+        db.execute("DELETE FROM log")
+        db.execute(sql)
+        names = [r[0] for r in db.execute("SELECT what FROM log")]
+        names += [r[0] for r in db.execute("SELECT c FROM gt WHERE c = 't1'")]
+        return sorted(names)
+
+    check(fired("INSERT INTO gt VALUES (1, 1, 'a')"), ["t1"], "fires")
+    case(db, "ALTER TABLE gt DISABLE TRIGGER t1", [])
+    check(fired("INSERT INTO gt VALUES (2, 1, 'a')"), [], "disabled")
+    case(db, "SELECT tgname, tgenabled FROM pg_trigger ORDER BY tgname", [("t1", "D"), ("t2", "O"), ("t3", "O")])
+    # Rolled back with its transaction.
+    case(db, "BEGIN", [])
+    case(db, "ALTER TABLE gt ENABLE TRIGGER t1", [])
+    check(fired("INSERT INTO gt VALUES (3, 1, 'a')"), ["t1"], "enabled in the transaction")
+    case(db, "ROLLBACK", [])
+    check(fired("INSERT INTO gt VALUES (3, 1, 'a')"), [], "rolled back")
+    # REPLICA fires only for a replica's session, ALWAYS for any, the
+    # others only for an origin's.
+    case(db, "ALTER TABLE gt ENABLE REPLICA TRIGGER t1", [])
+    case(db, "ALTER TABLE gt ENABLE ALWAYS TRIGGER t3", [])
+    check(fired("INSERT INTO gt VALUES (4, 1, 'a')"), [], "replica trigger at the origin")
+    check(fired("UPDATE gt SET b = 2 WHERE a = 4"), ["t2"], "origin trigger at the origin")
+    case(db, "SET session_replication_role = replica", [])
+    case(db, "SHOW session_replication_role", [("replica",)])
+    check(fired("INSERT INTO gt VALUES (5, 1, 'a')"), ["t1"], "replica trigger at a replica")
+    check(fired("UPDATE gt SET b = 3 WHERE a = 5"), [], "origin trigger at a replica")
+    check(fired("DELETE FROM gt WHERE a = 5"), ["t3"], "always trigger at a replica")
+    case(db, "RESET session_replication_role", [])
+    case(db, "SELECT current_setting('session_replication_role')", [("origin",)])
+    check(fired("DELETE FROM gt WHERE a = 4"), ["t3"], "always trigger at the origin")
+    case(db, "SET session_replication_role = 'bogus'", "invalid value for parameter")
+    case(db, "SET session_replication_role = local", [])
+    check(fired("UPDATE gt SET b = 4 WHERE a = 1"), ["t2"], "origin trigger in a local session")
+    case(db, "SET session_replication_role = DEFAULT", [])
+    case(db, "ALTER TABLE gt DISABLE TRIGGER nosuch", 'trigger "nosuch" for table "gt" does not exist')
+    case(db, "ALTER TABLE gt DISABLE TRIGGER ALL", [])
+    check(fired("UPDATE gt SET b = 5 WHERE a = 1"), [], "all disabled")
+    case(db, "ALTER TABLE gt ENABLE TRIGGER USER", [])
+    case(db, "SELECT tgname, tgenabled FROM pg_trigger ORDER BY tgname", [("t1", "O"), ("t2", "O"), ("t3", "O")])
+    case(db, "ALTER TABLE gt DISABLE TRIGGER t2", [])
+    case(db, "SELECT tgname, tgtype, tgnargs, tgattr, tgoldtable, tgrelid::regclass, tgfoid::regproc "
+             "FROM pg_trigger ORDER BY tgname",
+         [("t1", 7, 0, "", None, "gt", "stamp"), ("t2", 17, 2, "2 3", None, "gt", "mark"),
+          ("t3", 8, 0, "", "gone", "gt", "mark")])
+    case(db, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 't1'",
+         [("CREATE TRIGGER t1 BEFORE INSERT ON gt FOR EACH ROW EXECUTE FUNCTION stamp()",)])
+    db.close()
+    # Kept, and dumped with the states.
+    db = dsadb.connect(live=path)
+    case(db, "SELECT tgname, tgenabled FROM pg_trigger ORDER BY tgname", [("t1", "O"), ("t2", "D"), ("t3", "O")])
+    check(fired("UPDATE gt SET b = 6 WHERE a = 1"), [], "kept disabled")
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    check('ALTER TABLE "gt" DISABLE TRIGGER "t2";' in out.stdout, True, out.stdout)
+    restored = os.path.join(work, "trigger_states_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    case(db, "SELECT tgname, tgenabled FROM pg_trigger ORDER BY tgname", [("t1", "O"), ("t2", "D"), ("t3", "O")])
+    db.close()
+
+
 def create_as_execute(dsadb):
     """CREATE TABLE ... AS EXECUTE name (values): the prepared query's rows
     and names, as PostgreSQL makes them, its errors included."""
@@ -2209,6 +2297,7 @@ def main():
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)
         create_as_execute(dsadb)
+        trigger_states(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

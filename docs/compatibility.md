@@ -545,7 +545,7 @@ CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.price < 0 THEN RETURN NULL; END IF;  -- the row is left out
   NEW.updated := now();
-  INSERT INTO audit VALUES (TG_OP, TG_ARGV[0], to_jsonb(OLD), to_jsonb(NEW));
+  NEW.source := TG_ARGV[0];
   RETURN NEW;
 END $$;
 

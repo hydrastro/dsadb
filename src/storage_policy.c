@@ -179,6 +179,7 @@ db_status_t db_table_storage_statement(db_stmt_t *s)
     if (status == DB_OK && s->ledger) status = db_ledger_set(s, t);
     if (status == DB_OK && (s->write_times || s->default_ttl)) status = db_write_times_set(s, t);
     if (status == DB_OK && s->cursor_flags) status = db_replica_identity_set(s, t);
+    if (status == DB_OK && s->rare && s->rare->trigger_state) return db_trigger_state_set(s, t);
     if (status != DB_OK || !s->storage_policy) return status;
     status = store(db, t->name, s->storage_policy - 1);
     if (status == DB_OK && t->mirror && s->storage_policy - 1 == DB_STORAGE_ROW) db_mirror_free(db, t);

@@ -1043,6 +1043,7 @@ static void triggers_and_assertions(dump_t *d)
             t = list[i];
             if (!pass) {
                 const char *at;
+                int state;
                 at = t->view_text + 8;
                 if (!strncmp(at, "/*", 2) && strstr(at, "*/")) at = strstr(at, "*/") + 2;
                 while (*at == ' ') at++;
@@ -1050,6 +1051,21 @@ static void triggers_and_assertions(dump_t *d)
                 put_trigger_key(d, t->name);
                 put(d, " ");
                 put(d, at);
+                state = db_trigger_state(t->view_text);
+                if (state != 'O') {
+                    /* Its state, as pg_dump writes it after the trigger. */
+                    char bare[72];
+                    size_t n;
+                    put(d, ";\nALTER TABLE ");
+                    put_key(d, ((db_column_t *)ds_vec_at(&t->columns, 0))->name);
+                    put(d, state == 'D' ? " DISABLE TRIGGER " : state == 'R' ? " ENABLE REPLICA TRIGGER " :
+                        " ENABLE ALWAYS TRIGGER ");
+                    n = db_trigger_name_length(t->name);
+                    if (n >= sizeof(bare)) n = sizeof(bare) - 1;
+                    memcpy(bare, db_bare_name(t->name), n);
+                    bare[n] = '\0';
+                    put_name(d, bare);
+                }
             } else {
                 int deferrable, deferred;
                 const char *condition;

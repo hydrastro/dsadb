@@ -1070,6 +1070,11 @@ const char *db_setting_report(const db_t *db, const char *name, size_t size, cha
         else sprintf(buffer, "%lu", bytes);
         return buffer;
     }
+    if (same_name(name, "session_replication_role", size)) {
+        const char *role;
+        role = db_custom_get((db_t *)db, "session_replication_role", 24);
+        return role && *role ? role : "origin";
+    }
     /* A hot standby is read-only (libpq's target_session_attrs asks). */
     if (same_name(name, "in_hot_standby", size)) return db->standby ? "on" : "off";
     /* An encrypted store's cipher (cipher.c); every page has a checksum. */
@@ -1130,7 +1135,8 @@ db_status_t db_setting_function(db_stmt_t *s, const db_instruction_t *ins, const
     if (ins->op == OP_CURRENT_SETTING) {
         if (which < 0) {
             const char *report;
-            report = db_custom_get(db, args[0].u.basic.text.data, args[0].u.basic.text.size);
+            report = same_name(args[0].u.basic.text.data, "session_replication_role", args[0].u.basic.text.size) ?
+                     NULL : db_custom_get(db, args[0].u.basic.text.data, args[0].u.basic.text.size);
             if (report) return setting_result(s, report, out);
             report = db_setting_report(db, args[0].u.basic.text.data, args[0].u.basic.text.size, text);
             if (report) return setting_result(s, report, out);
