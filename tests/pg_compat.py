@@ -1728,6 +1728,42 @@ def empty_select_lists(dsadb):
     db.close()
 
 
+def parenthesized_joins(dsadb):
+    """Joins inside parentheses, as PostgreSQL reads them: (b JOIN c ON
+    ...) joined as one FROM item whose tables keep their names outside
+    (b.x, b.*), or with an alias that names its columns instead. Results
+    PostgreSQL 17's."""
+    db = dsadb.connect()
+    for sql in ["CREATE TABLE pa (id int PRIMARY KEY, v int)", "CREATE TABLE pb (id int PRIMARY KEY, aid int)",
+                "CREATE TABLE pc (id int PRIMARY KEY, bid int)", "INSERT INTO pa VALUES (1, 10), (2, 20), (3, 30)",
+                "INSERT INTO pb VALUES (1, 1), (2, 2)", "INSERT INTO pc VALUES (1, 1)"]:
+        case(db, sql, [])
+    case(db, "SELECT * FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) ON pb.aid = pa.id ORDER BY 1",
+         [(1, 10, 1, 1, 1, 1), (2, 20, None, None, None, None), (3, 30, None, None, None, None)])
+    case(db, "SELECT pa.id, pb.id, pc.id FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) ON pb.aid = pa.id "
+             "ORDER BY 1", [(1, 1, 1), (2, None, None), (3, None, None)])
+    case(db, "SELECT pa.id, pb.* FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) ON pb.aid = pa.id ORDER BY 1",
+         [(1, 1, 1), (2, None, None), (3, None, None)])
+    case(db, "SELECT pa.id, j.* FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) AS j ON j.aid = pa.id ORDER BY 1",
+         [(1, 1, 1, 1, 1), (2, None, None, None, None), (3, None, None, None, None)])
+    case(db, "SELECT * FROM (pa JOIN pb ON pb.aid = pa.id) LEFT JOIN pc ON pc.bid = pb.id ORDER BY 1",
+         [(1, 10, 1, 1, 1, 1), (2, 20, 2, 2, None, None)])
+    case(db, "SELECT count(*) FROM pa JOIN (pb LEFT JOIN pc ON pc.bid = pb.id) ON pb.aid = pa.id WHERE pc.id IS NULL",
+         [(1,)])
+    case(db, "SELECT pa.id, x.id FROM pa LEFT JOIN ((pb JOIN pc ON pc.bid = pb.id) JOIN pb x ON x.id = pc.id) "
+             "ON pb.aid = pa.id ORDER BY 1", [(1, 1), (2, None), (3, None)])
+    case(db, "SELECT * FROM pa, (pb CROSS JOIN pc) WHERE pb.aid = pa.id ORDER BY 1",
+         [(1, 10, 1, 1, 1, 1), (2, 20, 2, 2, 1, 1)])
+    case(db, "SELECT id FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) ON pb.aid = pa.id",
+         'column reference "id" is ambiguous')
+    case(db, "SELECT pa.id, pb.id FROM pa LEFT JOIN (pb JOIN pb AS b2 ON b2.id = pb.id) ON pb.aid = pa.id "
+             "ORDER BY 1", [(1, 1), (2, 2), (3, None)])
+    case(db, "CREATE VIEW pv AS SELECT pa.id, pc.id AS cid FROM pa LEFT JOIN (pb JOIN pc ON pc.bid = pb.id) "
+             "ON pb.aid = pa.id", [])
+    case(db, "SELECT * FROM pv ORDER BY 1", [(1, 1), (2, None), (3, None)])
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -2125,6 +2161,7 @@ def main():
         alter_table_forms(dsadb)
         constraint_renames(dsadb, work)
         empty_select_lists(dsadb)
+        parenthesized_joins(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

@@ -34,14 +34,88 @@ static int find_period(db_stmt_t *s, db_expr_t *expr, int bind)
     return found;
 }
 
+/* A parenthesized join's FROM item named qualifier (d transparent,
+ * sql.c's nested_join_source): the range of d's columns its columns are,
+ * as SELECT * lists the items in the order written. 1 found, 0 not, 2
+ * named twice, 3 a join with USING or NATURAL inside, which lists other
+ * columns. */
+static int transparent_item(const db_derived_t *d, const char *qualifier, size_t *first, size_t *count)
+{
+    const db_stmt_t *q;
+    const db_table_t *table;
+    const db_derived_t *inner;
+    const db_join_t *join;
+    const char *alias;
+    size_t offset, w, k, i, n, visible, items, at, size;
+    int found, r;
+    q = d->query;
+    if (!q) return 0;
+    if (q->has_named_joins) return 3;
+    offset = 0;
+    found = 0;
+    items = ds_vec_size(&q->joins) + 1;
+    for (w = 0; w < items; w++) {
+        table = NULL;
+        alias = NULL;
+        inner = NULL;
+        if (q->reordered) {
+            if (q->left_written == w) {
+                table = q->table;
+                alias = q->alias;
+                inner = q->left_derived;
+            } else
+                for (k = 0; k < ds_vec_size(&q->joins); k++) {
+                    join = (const db_join_t *)ds_vec_at((ds_vec_t *)&q->joins, k);
+                    if (join->hidden || join->written != w) continue;
+                    table = join->table;
+                    alias = join->alias;
+                    inner = join->derived;
+                }
+        } else if (!w) {
+            table = q->table;
+            alias = q->alias;
+            inner = q->left_derived;
+        } else {
+            join = (const db_join_t *)ds_vec_at((ds_vec_t *)&q->joins, w - 1);
+            if (!join->hidden) {
+                table = join->table;
+                alias = join->alias;
+                inner = join->derived;
+            }
+        }
+        if (!table) continue;
+        n = table->star_columns ? table->star_columns : ds_vec_size(&table->columns);
+        for (i = visible = 0; i < n; i++)
+            if (!db_hidden_column((db_column_t *)ds_vec_at((ds_vec_t *)&table->columns, i))) visible++;
+        if (alias && !strcmp(alias, qualifier)) {
+            if (found) return 2;
+            found = 1;
+            *first = offset;
+            *count = visible;
+        } else if (inner && inner->transparent) {
+            r = transparent_item(inner, qualifier, &at, &size);
+            if (r == 3) return 3;
+            if (r == 2 || (r && found)) return 2;
+            if (r) {
+                found = 1;
+                *first = offset + at;
+                *count = size;
+            }
+        }
+        offset += visible;
+    }
+    return found;
+}
+
 static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
 {
-    size_t source, i, start;
+    size_t source, i, start, first, count;
     db_table_t *table;
     db_join_t *join;
     db_column_t *column;
+    db_derived_t *derived;
     const char *alias;
-    int found;
+    int found, inside, named_inside;
     if (s->kind == ST_INSERT && !s->binding_upsert && !s->binding_row)
         return db_fail(s->db, DB_NOT_FOUND, expr->offset, "column unavailable in VALUES");
     /* Expanded unqualified stars already carry a bound slot and type. */
@@ -66,11 +140,30 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         alias = "excluded";
         start = ds_vec_size(&table->columns);
     }
-    found = 0;
+    found = named_inside = 0;
+    derived = s->left_derived;
     for (source = 0; table; source++) {
-        if (alias && (!expr->qualifier || strcmp(expr->qualifier, alias) == 0)) {
+        /* A parenthesized join's items keep their names (transparent_item):
+         * the qualified name reads the range of its columns. */
+        inside = 0;
+        first = 0;
+        count = DB_NONE;
+        if (expr->qualifier && derived && derived->transparent && (!alias || strcmp(expr->qualifier, alias))) {
+            inside = transparent_item(derived, expr->qualifier, &first, &count);
+            if (inside == 2) {
+                char message[120];
+                sprintf(message, "table name \"%.60s\" specified more than once", expr->qualifier);
+                return db_fail_state(s->db, "42712", DB_TYPE, expr->offset, message);
+            }
+            if (inside == 3) {
+                named_inside = 1;
+                inside = 0;
+            }
+        }
+        if (inside || (alias && (!expr->qualifier || strcmp(expr->qualifier, alias) == 0))) {
             for (i = 0; i < ds_vec_size(&table->columns); i++) {
                 column = (db_column_t *)ds_vec_at(&table->columns, i);
+                if (inside && (i < first || i - first >= count)) continue;
                 if (strcmp(column->name, expr->name) != 0) continue;
                 if (expr->star_column && (size_t)expr->star_column != i + 1) continue;
                 if (found) {
@@ -103,8 +196,12 @@ static db_status_t bind_column(db_stmt_t *s, db_expr_t *expr)
         join = (db_join_t *)ds_vec_at(&s->joins, source);
         table = join->table;
         alias = join->hidden ? NULL : join->alias;
+        derived = join->hidden ? NULL : join->derived;
         start = join->start;
     }
+    if (!found && named_inside)
+        return db_fail_state(s->db, "0A000", DB_TYPE, expr->offset,
+                             "a parenthesized join with USING or NATURAL inside is read through its alias");
     if (!found && !expr->qualifier) {
         /* PostgreSQL's FROM generate_series(...) s: the alias of a
          * function of one column names its value too. */
@@ -1500,9 +1597,11 @@ static db_status_t json_rows(db_stmt_t *s, db_expr_t *expr, size_t depth)
     return json_rows(s, expr->right, depth + 1);
 }
 
+static int transparent_item(const db_derived_t *d, const char *qualifier, size_t *first, size_t *count);
+
 static db_status_t expand_star(db_stmt_t *s)
 {
-    size_t i, j;
+    size_t i, j, k, first, count;
     db_star_edit_t *edit;
     int qualifier_found;
     ds_vec_t out;
@@ -1552,12 +1651,25 @@ static db_status_t expand_star(db_stmt_t *s)
             } else if (!name || strcmp(s->alias, name) == 0) {
                 qualifier_found = 1;
                 status = append_columns(s, &out, s->table, s->alias, p->star_edits);
+            } else if (s->left_derived && s->left_derived->transparent &&
+                       transparent_item(s->left_derived, name, &first, &count) == 1) {
+                /* b.* of a parenthesized join: b's columns of its rows. */
+                qualifier_found = 1;
+                for (k = first; k < first + count && status == DB_OK; k++)
+                    status = append_column(s, &out, (db_column_t *)ds_vec_at(&s->table->columns, k), s->alias, k,
+                                           p->star_edits);
             }
             for (j = 0; j < ds_vec_size(&s->joins) && status == DB_OK && !(s->reordered && !name); j++) {
                 join = (db_join_t *)ds_vec_at(&s->joins, j);
                 if (!join->hidden && (!name || strcmp(join->alias, name) == 0)) {
                     qualifier_found = 1;
                     status = append_columns(s, &out, join->table, join->alias, p->star_edits);
+                } else if (!join->hidden && name && join->derived && join->derived->transparent &&
+                           transparent_item(join->derived, name, &first, &count) == 1) {
+                    qualifier_found = 1;
+                    for (k = first; k < first + count && status == DB_OK; k++)
+                        status = append_column(s, &out, (db_column_t *)ds_vec_at(&join->table->columns, k),
+                                               join->alias, k, p->star_edits);
                 }
                 if (name && join->using_alias && !strcmp(join->using_alias, name)) {
                     db_using_column_t *item;

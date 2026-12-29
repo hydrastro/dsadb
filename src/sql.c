@@ -15872,6 +15872,100 @@ static db_derived_t *jsonb_record_source(parser_t *p, char **alias, int set)
     return d;
 }
 
+/* ( FROM items with a JOIN or comma between them ) as a FROM item. */
+static int nested_join_follows(const parser_t *p)
+{
+    parser_t look;
+    size_t depth;
+    if (p->token != TK_LPAREN) return 0;
+    look = *p;
+    advance(&look);
+    if (starts_query(&look) || keyword(&look, "values")) return 0;
+    for (depth = 0; look.status == DB_OK && look.token != TK_END; advance(&look)) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) {
+            if (!depth) return 0;
+            depth--;
+        } else if (!depth && (look.token == TK_COMMA || keyword(&look, "join") || keyword(&look, "cross") ||
+                              keyword(&look, "natural") || keyword(&look, "inner") || keyword(&look, "left") ||
+                              keyword(&look, "right") || keyword(&look, "full")))
+            return 1;
+    }
+    return 0;
+}
+
+/* (a JOIN b ON ...) [[AS] alias [(columns)]], as PostgreSQL joins inside
+ * parentheses: the derived table SELECT * FROM a JOIN b ON .... Without
+ * an alias its items keep their names outside (transparent, plan.c), so
+ * a LEFT JOIN (b JOIN c ON ...) ON b.x = a.y joins a with the pairs. */
+static db_derived_t *nested_join_source(parser_t *p, char **alias)
+{
+    size_t open, close, depth, alias_begin, alias_end, size;
+    unnest_map_t map;
+    char *text, *at, label[40];
+    parser_t q;
+    db_derived_t *d;
+    int named;
+    open = p->start;
+    advance(p);
+    for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+        if (p->token == TK_LPAREN) depth++;
+        else if (p->token == TK_RPAREN && !depth--) break;
+    }
+    if (p->status != DB_OK) return NULL;
+    close = p->start;
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    alias_begin = p->start;
+    named = table_alias(p) != NULL;
+    if (p->status == DB_OK && named && p->token == TK_LPAREN) {
+        for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+            if (p->token == TK_LPAREN) depth++;
+            else if (p->token == TK_RPAREN && !--depth) { advance(p); break; }
+        }
+    }
+    if (p->status != DB_OK) return NULL;
+    alias_end = p->token == TK_END ? p->size : p->start;
+    sprintf(label, " \"dsadb join %lu\"", (unsigned long)open);
+    size = 32 + (close - open) + (named ? alias_end - alias_begin : strlen(label));
+    text = (char *)db_arena_alloc(p->stmt, size);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    at = append_word(text, "(SELECT * FROM ");
+    map.count = 1;
+    map.start = open;
+    map.at[0] = (size_t)(at - text);
+    map.begin[0] = open + 1;
+    map.size[0] = close - open - 1;
+    at = append_text(at, p->sql + open + 1, close - open - 1, 0);
+    at = append_word(at, ")");
+    if (named) {
+        at = append_word(at, " ");
+        append_text(at, p->sql + alias_begin, alias_end - alias_begin, 0);
+    } else append_word(at, label);
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = strlen(text);
+    q.query_depth = p->query_depth;
+    q.queries = p->queries;
+    q.scope = p->scope;
+    q.replacing = p->replacing;
+    q.in_function = p->in_function;
+    q.correlate = p->correlate;
+    advance(&q);
+    d = derived_source(&q, alias, 0, 0);
+    if (q.status == DB_OK && q.token != TK_END) parse_fail(&q, DB_SYNTAX, "invalid parenthesized join");
+    p->queries = q.queries;
+    if (q.status != DB_OK) {
+        p->stmt->db->error.offset = unnest_offset(&map, p->stmt->db->error.offset);
+        p->status = q.status;
+        return NULL;
+    }
+    unnest_offsets(d->query, &map);
+    d->transparent = !named;
+    return d;
+}
+
 static db_derived_t *jsonb_set_source(parser_t *p, char **alias)
 {
     static const char *const columns[] = {
@@ -20042,11 +20136,12 @@ static void from_clause(parser_t *p)
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
             s->left_refs = NULL;
-        } else if (unnest_follows(p) || p->token == TK_LPAREN) {
+        } else if (nested_join_follows(p) || unnest_follows(p) || p->token == TK_LPAREN) {
             /* A derived table reads no other FROM item here, but may read
              * the queries around this one. */
             p->correlate = 1;
-            s->left_derived = p->token == TK_LPAREN ? derived_source(p, &s->alias, 0, 0) : unnest_source(p, &s->alias);
+            s->left_derived = nested_join_follows(p) ? nested_join_source(p, &s->alias) :
+                              p->token == TK_LPAREN ? derived_source(p, &s->alias, 0, 0) : unnest_source(p, &s->alias);
             p->correlate = 0;
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
@@ -20404,7 +20499,8 @@ static void from_clause(parser_t *p)
             /* Not LATERAL: the derived table reads the queries around this
              * one, never the FROM items beside it. */
             p->correlate = 1;
-            join.derived = derived_source(p, &join.alias, 0, 0);
+            join.derived = nested_join_follows(p) ? nested_join_source(p, &join.alias) :
+                           derived_source(p, &join.alias, 0, 0);
             p->correlate = 0;
             if (p->status != DB_OK) return;
             join.name = join.alias;

@@ -598,6 +598,15 @@ every input row, before `CASE` decides whether it needs them.
 `SELECT ... FROM a, b, c WHERE ...` joins the listed relations as `CROSS
 JOIN`s from left to right. Explicit joins may follow the list.
 
+Joins nest in parentheses, as SQL and PostgreSQL write them: `a LEFT
+JOIN (b JOIN c ON c.bid = b.id) ON b.aid = a.id` joins a with the pairs
+of b and c, keeping a's rows that have none. The parenthesized join is
+one FROM item, the derived table `SELECT * FROM b JOIN c ON ...`, whose
+tables keep their names outside it (`b.aid`, `c.*`) unless it has an
+alias, `(b JOIN c ON ...) AS j`, which names its columns instead. A
+parenthesized join with USING or NATURAL inside is read through its
+alias (0A000 otherwise).
+
 ## Recursive queries
 
 ```sql

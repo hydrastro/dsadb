@@ -1501,6 +1501,10 @@ typedef struct db_reach {
 
 typedef struct db_derived {
     const char *arm_label;         /* Compound query inputs have a cursor, no private table. */
+    /* A parenthesized join without an alias, (a JOIN b ON ...): its query
+     * SELECT * FROM a JOIN b ON ..., whose FROM items keep their names in
+     * the enclosing statement (plan.c, transparent_lookup). */
+    int transparent;
     /* PostgreSQL's data-modifying WITH query (WITH x AS (DELETE ...)):
      * changes; ran once this execution ran it (execute_delta runs it
      * after the statement when nothing read it). */
