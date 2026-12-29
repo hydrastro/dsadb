@@ -1574,10 +1574,19 @@ static void test_result_reuse(void)
         CHECK(db_next(stmt, &batch) == DB_DONE);
     }
     CHECK(fault.calls == calls); /* No allocation in the repeated read path. */
+    for (i = 0; i < 100; i++) { /* Nor with a reset between runs: small vectors stay. */
+        db_reset(stmt);
+        CHECK(db_bind_integer(stmt, 1, (long)(1 + i % 2)) == DB_OK);
+        CHECK(db_execute(stmt) == DB_OK);
+        CHECK(db_next(stmt, &batch) == DB_ROW && batch->row_count == 1);
+        CHECK(batch->columns[0].integers[0] == (long)(1 + i % 2));
+        CHECK(db_next(stmt, &batch) == DB_DONE);
+    }
+    CHECK(fault.calls == calls);
     db_memory_stats(db, &before);
     db_reset(stmt);
     db_memory_stats(db, &after);
-    CHECK(after.used < before.used);
+    CHECK(after.used == before.used);
     db_finalize(stmt);
     stmt = prepare(db, "SELECT ?");
     CHECK(db_bind_integer(stmt, 1, 17) == DB_OK);
@@ -1613,6 +1622,23 @@ static void test_result_reuse(void)
     execute(db, "INSERT INTO reuse VALUES (3,'three')"); /* No leaked cursor guard. */
     close_db(db);
     CHECK(fault.blocks == 0 && fault.bytes == 0);
+    /* A reset releases result vectors past 64 KiB: four text columns of 4,096 rows. */
+    db_config_init(&config); config.batch_rows = 4096;
+    db = open_db(&config);
+    execute(db, "CREATE TABLE wide(id INTEGER PRIMARY KEY, s TEXT)");
+    execute(db, "INSERT INTO wide VALUES (1,'one'),(2,'two')");
+    stmt = prepare(db, "SELECT s, s, s, s FROM wide");
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW && batch->row_count == 2);
+    db_memory_stats(db, &before);
+    db_reset(stmt);
+    db_memory_stats(db, &after);
+    CHECK(after.used + 4 * 4096 * sizeof(db_text_t) <= before.used);
+    CHECK(db_execute(stmt) == DB_OK);
+    CHECK(db_next(stmt, &batch) == DB_ROW && batch->row_count == 2);
+    CHECK(memcmp(batch->columns[3].texts[1].data, "two", 3) == 0);
+    db_finalize(stmt);
+    close_db(db);
     puts("prepared-read reuse: 1000 executions, zero allocation calls after warmup");
 }
 

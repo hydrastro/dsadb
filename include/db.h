@@ -1686,7 +1686,11 @@ typedef db_status_t (*db_kv_value_fn)(void *user, size_t index, const db_kv_valu
 db_status_t db_kv_apply_values(db_t *db, const db_kv_value_op_t *ops, size_t count,
                                db_kv_value_fn result, void *user, size_t *failed);
 size_t db_changes(const db_stmt_t *stmt);
-/* reset also releases a read cursor and clears cancellation, keeping binds. */
+/* reset also releases a read cursor and clears cancellation, keeping binds.
+ * It keeps the result vectors for the next execution while they take at
+ * most 64 KiB (DSADB_RESET_KEEP_BYTES when the library is built) and a
+ * 256th of the memory limit, and releases larger ones; db_finalize
+ * releases everything. */
 void db_reset(db_stmt_t *stmt);
 /* Cooperative, same-thread cancellation between batch fetches. */
 void db_cancel(db_stmt_t *stmt);

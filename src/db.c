@@ -2077,12 +2077,20 @@ static void release_vectors(db_stmt_t *stmt);
 
 /* Reset for another execution. Internal re-executions (recursive arms,
  * derived tables, set operation inputs, restarts) keep the result vectors;
- * db_reset releases them, as its contract says. */
-/* A reset keeps a statement's result vectors up to these bytes, for its
- * next execution to fill again without allocating and zeroing them. */
+ * db_reset keeps them while they take at most these bytes and a 256th of
+ * the memory limit, for the next execution to fill again without
+ * allocating and zeroing them, and releases larger ones (0 releases them
+ * always). */
 #ifndef DSADB_RESET_KEEP_BYTES
 #define DSADB_RESET_KEEP_BYTES 65536
 #endif
+
+static size_t reset_keep(const db_t *db)
+{
+    size_t share;
+    share = db->config.memory_limit / 256;
+    return share < DSADB_RESET_KEEP_BYTES ? share : DSADB_RESET_KEEP_BYTES;
+}
 
 /* The bytes a statement's result vectors take, about. */
 static size_t vector_bytes(const db_stmt_t *stmt)
@@ -2122,7 +2130,7 @@ static void reset_statement(db_stmt_t *stmt, int keep)
     }
     if (stmt->insert_source) reset_statement(stmt->insert_source, keep);
     memset(&stmt->batch, 0, sizeof(stmt->batch));
-    if (!keep && vector_bytes(stmt) > DSADB_RESET_KEEP_BYTES) release_vectors(stmt);
+    if (!keep && vector_bytes(stmt) > reset_keep(stmt->db)) release_vectors(stmt);
     if (stmt->vectors) {
         stmt->batch.columns = stmt->vectors;
         stmt->batch.column_count = stmt->vector_count;
