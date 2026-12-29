@@ -1381,6 +1381,18 @@ def statement_forms(dsadb, work):
     case(db, "SELECT k INTO si3 FROM (VALUES (1), (2)) AS v(k) UNION SELECT 7", [])
     case(db, "SELECT k FROM si3 ORDER BY k USING >", [(7,), (2,), (1,)])
     case(db, "SELECT char 'c' = char 'c', name 'n s' = name 'n s ', name 'abc' || 'd'", [(True, False, "abcd")])
+    # A scalar function in FROM: a row of its value, named after the alias or the function.
+    case(db, "CREATE FUNCTION sq(x int) RETURNS int LANGUAGE sql AS $$ SELECT x * x $$", [])
+    case(db, "SELECT * FROM sq(4)", [(16,)])
+    case(db, "SELECT s, s.s FROM sq(5) AS s", [(25, 25)])
+    case(db, "SELECT t.v FROM sq(3) AS t(v)", [(9,)])
+    case(db, "SELECT sq FROM sq(2)", [(4,)])
+    case(db, "SELECT * FROM upper('abc')", [("ABC",)])
+    case(db, "SELECT * FROM generate_series(1, 3) AS g, sq(g) AS q ORDER BY g", [(1, 1), (2, 4), (3, 9)])
+    case(db, "SELECT g, q FROM generate_series(1, 2) AS g CROSS JOIN LATERAL sq(g + 1) AS q ORDER BY g",
+         [(1, 4), (2, 9)])
+    case(db, "SELECT * FROM sq(2) WITH ORDINALITY AS t(v, n)", [(4, 1)])
+    case(db, "SELECT count(*) FROM now()", [(1,)])
     db.close()
     path = os.path.join(work, "temporary_views")
     db = dsadb.connect(live=path)
@@ -1400,6 +1412,40 @@ def statement_forms(dsadb, work):
     case(db, "SELECT * FROM tb ORDER BY a", [(1,), (2,)])
     case(db, "SELECT * FROM tv", "unknown table")
     case(db, "SELECT nextval('ts')", "unknown sequence")
+    db.close()
+
+
+def out_parameters(dsadb):
+    """PostgreSQL's OUT parameters of a function: one row of the OUT
+    variables' values (the end of a PL/pgSQL body or a RETURN; gives it, an
+    SQL body its first row), SETOF record's rows, and with one OUT
+    parameter a scalar function. Results PostgreSQL 17's."""
+    db = dsadb.connect()
+    case(db, "CREATE FUNCTION pair(a int, OUT x int, OUT y text) LANGUAGE plpgsql AS $$ BEGIN x := a + 1; "
+             "y := 'v' || a; END $$", [])
+    case(db, "SELECT * FROM pair(1)", [(2, "v1")])
+    case(db, "SELECT x, y FROM pair(2)", [(3, "v2")])
+    case(db, "CREATE FUNCTION sp(a int, OUT x int, OUT y int) LANGUAGE sql AS $$ SELECT a, a * 2 $$", [])
+    case(db, "SELECT * FROM sp(5)", [(5, 10)])
+    case(db, "CREATE FUNCTION one(a int, OUT r int) LANGUAGE plpgsql AS $$ BEGIN r := a * 3; IF a > 5 THEN "
+             "r := 0; RETURN; END IF; r := r + 1; END $$", [])
+    case(db, "SELECT one(1), one(10)", [(4, 0)])
+    case(db, "SELECT * FROM one(2)", [(7,)])
+    case(db, "CREATE FUNCTION early(a int, OUT x int, OUT y int) RETURNS record LANGUAGE plpgsql AS $$ BEGIN "
+             "x := a; IF a < 0 THEN y := -1; RETURN; END IF; y := a * a; END $$", [])
+    case(db, "SELECT * FROM early(3) UNION ALL SELECT * FROM early(-2)", [(3, 9), (-2, -1)])
+    case(db, "CREATE FUNCTION rows3(n int, OUT i int, OUT sq int) RETURNS SETOF record LANGUAGE plpgsql AS $$ "
+             "BEGIN FOR k IN 1..n LOOP i := k; sq := k * k; RETURN NEXT; END LOOP; END $$", [])
+    case(db, "SELECT * FROM rows3(3)", [(1, 1), (2, 4), (3, 9)])
+    case(db, "CREATE FUNCTION sqone(a int, OUT x int) LANGUAGE sql AS $$ SELECT a + 100 $$", [])
+    case(db, "SELECT sqone(1)", [(101,)])
+    case(db, "CREATE FUNCTION two(OUT a int, OUT b text) LANGUAGE sql AS $$ SELECT 1, 'z' UNION ALL "
+             "SELECT 2, 'w' $$", [])
+    case(db, "SELECT * FROM two()", [(1, "z")])
+    case(db, "CREATE FUNCTION bad(a int, OUT x int) RETURNS TABLE (y int) LANGUAGE sql AS $$ SELECT 1 $$",
+         "OUT parameters and RETURNS TABLE are one or the other")
+    case(db, "CREATE FUNCTION io(INOUT a int) LANGUAGE plpgsql AS $$ BEGIN a := a + 1; END $$",
+         "INOUT parameters of a function are not supported")
     db.close()
 
 
@@ -1793,6 +1839,7 @@ def main():
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)
         statement_forms(dsadb, work)
+        out_parameters(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

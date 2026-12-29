@@ -460,9 +460,18 @@ named after the function), return rows with `RETURN NEXT [value]`, `RETURN
 QUERY query` and `RETURN QUERY EXECUTE string [USING values]`, and are
 read in FROM or, of one column, in a select list (see [table
 functions](sql.md#table-functions)); `RETURN NEXT r` of a record or
-`%ROWTYPE` returns its fields. Not done yet: other records than a FOR
-loop's and those of one table, `SETOF record`, and cursor arguments and
-`OPEN ... FOR`.
+`%ROWTYPE` returns its fields. OUT parameters (`f(a int, OUT x int, OUT
+y text)`, in PL/pgSQL or SQL) make a function of the others that returns
+one row of the OUT variables' values, which the end of a PL/pgSQL body
+or a `RETURN;` gives and an SQL body's first row is, `RETURNS SETOF
+record` the rows `RETURN NEXT` gives; with one OUT parameter the
+function returns its value. A scalar function in FROM (`SELECT * FROM
+f(1)`, `FROM t, f(t.a) AS v`) is a row of its value, the column named
+after the alias or the function, its arguments reading the FROM items
+before it as LATERAL does. Not done yet: INOUT parameters of a function,
+a function's row in a select list (`SELECT pair(1)`), other records than
+a FOR loop's and those of one table, and cursor arguments and `OPEN ...
+FOR`.
 
 ### Functions that change data
 

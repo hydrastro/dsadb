@@ -8561,6 +8561,287 @@ static void sql_function_body(parser_t *p, text_buffer_t *b, const char *body, i
     text_put(b, "END");
 }
 
+/* A PL/pgSQL body with each bare RETURN; written as with, and its
+ * trailing semicolon dropped. */
+static char *out_returns(parser_t *p, const char *body, const char *with)
+{
+    parser_t q;
+    text_buffer_t b;
+    size_t at, size;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = body;
+    q.size = size = strlen(body);
+    advance(&q);
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    at = 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        if (keyword(&q, "return") && followed_by(&q, TK_SEMI, NULL)) {
+            text_add(&b, body + at, q.start - at);
+            text_put(&b, with);
+            advance(&q);
+            at = q.end;
+        }
+        advance(&q);
+    }
+    if (q.status != DB_OK) { p->status = q.status; db_free(b.db, b.data); return NULL; }
+    while (size > at && (space((unsigned char)body[size - 1]) || body[size - 1] == ';')) size--;
+    text_add(&b, body + at, size - at);
+    if (b.failed) { db_free(b.db, b.data); p->status = db_alloc_error(b.db); return NULL; }
+    return b.data;
+}
+
+/* PostgreSQL's OUT parameters of a function, (a int, OUT x int, OUT y
+ * text): the function of the others RETURNS TABLE (x int, y text), one
+ * row of the OUT variables' values (SETOF record: the rows RETURN NEXT
+ * gives), or with one OUT parameter RETURNS its type, its variable's value.
+ * A PL/pgSQL body gives the row at its end and at a RETURN;, an SQL body
+ * its first row. The statement rewritten from its name on in PostgreSQL's
+ * form, or NULL when it has no OUT parameter. */
+static char *out_parameters(parser_t *p)
+{
+    parser_t look, q;
+    text_buffer_t b, returns, inputs;
+    size_t open, close, depth, begin, n_out, n_in, returns_start, returns_end, body_start, body_end, i;
+    char *names[DB_MAX_COLUMNS], *body, *made, tag[24];
+    size_t type_at[DB_MAX_COLUMNS], type_to[DB_MAX_COLUMNS];
+    int setof, plpgsql, sql_language, single;
+    look = *p;
+    while (look.status == DB_OK && look.token != TK_LPAREN && look.token != TK_END) advance(&look);
+    if (look.status != DB_OK || look.token != TK_LPAREN) return NULL;
+    open = look.start;
+    memset(&inputs, 0, sizeof(inputs));
+    inputs.db = p->stmt->db;
+    n_out = n_in = 0;
+    depth = 0;
+    advance(&look);
+    begin = look.start;
+    while (look.status == DB_OK && look.token != TK_END) {
+        if (look.token == TK_LPAREN || look.token == TK_LBRACKET) { depth++; advance(&look); continue; }
+        if (depth && (look.token == TK_RPAREN || look.token == TK_RBRACKET)) { depth--; advance(&look); continue; }
+        if (!depth && (look.token == TK_COMMA || look.token == TK_RPAREN)) {
+            /* One parameter, [begin, look.start). */
+            q = look;
+            q.position = begin;
+            advance(&q);
+            if (q.start < look.start && keyword(&q, "inout")) {
+                db_free(inputs.db, inputs.data);
+                p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, q.start,
+                                          "INOUT parameters of a function are not supported (OUT and IN are)");
+                return NULL;
+            }
+            if (q.start < look.start && keyword(&q, "out")) {
+                if (n_out == DB_MAX_COLUMNS) { db_free(inputs.db, inputs.data); return NULL; }
+                advance(&q);
+                names[n_out] = NULL;
+                {
+                    parser_t t;
+                    t = q;
+                    advance(&t);
+                    /* OUT name type, or OUT type: column1, column2, ... */
+                    if (t.start < look.start && q.token == TK_NAME) {
+                        names[n_out] = identifier(&q);
+                        if (q.status != DB_OK) { p->status = q.status; db_free(inputs.db, inputs.data); return NULL; }
+                    }
+                }
+                type_at[n_out] = q.start;
+                type_to[n_out] = look.start;
+                while (type_to[n_out] > type_at[n_out] && space((unsigned char)p->sql[type_to[n_out] - 1]))
+                    type_to[n_out]--;
+                n_out++;
+            } else if (look.start > begin) {
+                if (n_in++) text_put(&inputs, ", ");
+                text_add(&inputs, p->sql + begin, look.start - begin);
+            }
+            if (look.token == TK_RPAREN) break;
+            advance(&look);
+            begin = look.start;
+            continue;
+        }
+        advance(&look);
+    }
+    if (look.status != DB_OK || look.token != TK_RPAREN || !n_out) { db_free(inputs.db, inputs.data); return NULL; }
+    close = look.start;
+    advance(&look);
+    /* RETURNS record, SETOF record or a type: replaced. */
+    setof = plpgsql = sql_language = 0;
+    returns_start = returns_end = body_start = body_end = DB_NONE;
+    body = NULL;
+    depth = 0;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && depth) depth--;
+        else if (!depth && returns_start == DB_NONE && keyword(&look, "returns") &&
+                 !followed_by(&look, TK_END, "null")) {
+            returns_start = look.start;
+            advance(&look);
+            setof = take_keyword(&look, "setof");
+            if (keyword(&look, "table")) {
+                db_free(inputs.db, inputs.data);
+                p->status = db_fail_state(p->stmt->db, "42P13", DB_SYNTAX, look.start,
+                                          "OUT parameters and RETURNS TABLE are one or the other");
+                return NULL;
+            }
+            while (look.status == DB_OK && look.token != TK_END && !keyword(&look, "language") &&
+                   !keyword(&look, "as") && !keyword(&look, "immutable") && !keyword(&look, "stable") &&
+                   !keyword(&look, "volatile") && !keyword(&look, "strict") && !keyword(&look, "security") &&
+                   !keyword(&look, "parallel") && !keyword(&look, "cost") && !keyword(&look, "rows") &&
+                   !keyword(&look, "leakproof") && !keyword(&look, "called") && !keyword(&look, "returns") &&
+                   !keyword(&look, "set"))
+                advance(&look);
+            returns_end = look.start;
+            continue;
+        } else if (!depth && keyword(&look, "language")) {
+            advance(&look);
+            plpgsql = keyword(&look, "plpgsql");
+            sql_language = keyword(&look, "sql");
+        } else if (!depth && keyword(&look, "as") && followed_by(&look, TK_STRING, NULL)) {
+            advance(&look);
+            body_start = look.start;
+            body_end = look.end;
+            body = token_text(&look, NULL);
+            if (!body) { db_free(inputs.db, inputs.data); return NULL; }
+        }
+        advance(&look);
+    }
+    if (look.status != DB_OK || !body || (!plpgsql && !sql_language)) {
+        if (look.status != DB_OK) p->status = look.status;
+        db_free(inputs.db, inputs.data);
+        return NULL;
+    }
+    single = n_out == 1 && !setof;
+    memset(&returns, 0, sizeof(returns));
+    returns.db = p->stmt->db;
+    if (single) {
+        text_put(&returns, " RETURNS ");
+        text_add(&returns, p->sql + type_at[0], type_to[0] - type_at[0]);
+    } else {
+        text_put(&returns, " RETURNS TABLE (");
+        for (i = 0; i < n_out; i++) {
+            char column[24];
+            if (i) text_put(&returns, ", ");
+            if (names[i]) {
+                text_put(&returns, "\"");
+                text_put(&returns, names[i]);
+                text_put(&returns, "\" ");
+            } else {
+                sprintf(column, "column%lu ", (unsigned long)(i + 1));
+                text_put(&returns, column);
+            }
+            text_add(&returns, p->sql + type_at[i], type_to[i] - type_at[i]);
+        }
+        text_put(&returns, ")");
+    }
+    /* The body as the OUT variables give the result. */
+    made = NULL;
+    if (plpgsql && single && names[0]) {
+        text_buffer_t with, wrap;
+        char *inner;
+        memset(&with, 0, sizeof(with));
+        with.db = p->stmt->db;
+        text_put(&with, "RETURN \"");
+        text_put(&with, names[0]);
+        text_put(&with, "\";");
+        inner = with.failed ? NULL : out_returns(p, body, with.data);
+        memset(&wrap, 0, sizeof(wrap));
+        wrap.db = p->stmt->db;
+        text_put(&wrap, "DECLARE \"");
+        text_put(&wrap, names[0]);
+        text_put(&wrap, "\" ");
+        text_add(&wrap, p->sql + type_at[0], type_to[0] - type_at[0]);
+        text_put(&wrap, "; BEGIN ");
+        if (inner) text_put(&wrap, inner);
+        text_put(&wrap, "; ");
+        text_put(&wrap, with.data ? with.data : "");
+        text_put(&wrap, " END");
+        db_free(with.db, with.data);
+        db_free(wrap.db, inner);
+        made = inner && !wrap.failed ? wrap.data : NULL;
+        if (!made) db_free(wrap.db, wrap.data);
+    } else if (plpgsql && !setof) {
+        char *inner;
+        inner = out_returns(p, body, "RETURN NEXT; RETURN;");
+        if (inner) {
+            text_buffer_t wrap;
+            memset(&wrap, 0, sizeof(wrap));
+            wrap.db = p->stmt->db;
+            text_put(&wrap, "BEGIN ");
+            text_put(&wrap, inner);
+            text_put(&wrap, "; RETURN NEXT; END");
+            db_free(wrap.db, inner);
+            made = wrap.failed ? NULL : wrap.data;
+            if (!made) db_free(wrap.db, wrap.data);
+        }
+    } else if (sql_language && !single && !setof) {
+        /* Its first row, as PostgreSQL's function of OUT parameters gives. */
+        parser_t t;
+        size_t n, semis;
+        memset(&t, 0, sizeof(t));
+        t.stmt = p->stmt;
+        t.sql = body;
+        t.size = n = strlen(body);
+        while (n && (space((unsigned char)body[n - 1]) || body[n - 1] == ';')) n--;
+        t.size = n;
+        advance(&t);
+        for (semis = 0, depth = 0; t.status == DB_OK && t.token != TK_END; advance(&t)) {
+            if (t.token == TK_LPAREN) depth++;
+            else if (t.token == TK_RPAREN && depth) depth--;
+            else if (t.token == TK_SEMI && !depth) semis++;
+        }
+        if (t.status == DB_OK && !semis) {
+            text_buffer_t wrap;
+            memset(&wrap, 0, sizeof(wrap));
+            wrap.db = p->stmt->db;
+            text_put(&wrap, "SELECT * FROM (");
+            text_add(&wrap, body, n);
+            text_put(&wrap, ") AS \"dsadb out\" FETCH FIRST 1 ROW ONLY");
+            made = wrap.failed ? NULL : wrap.data;
+            if (!made) db_free(wrap.db, wrap.data);
+        }
+    }
+    if (p->status != DB_OK) {
+        db_free(inputs.db, inputs.data);
+        db_free(returns.db, returns.data);
+        db_free(p->stmt->db, made);
+        return NULL;
+    }
+    /* A dollar tag the body does not hold. */
+    strcpy(tag, "$dsadb_out$");
+    for (i = 0; strstr(made ? made : body, tag) && i < 1000; i++) sprintf(tag, "$dsadb_out%lu$", (unsigned long)i);
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_add(&b, p->sql + p->start, open - p->start);
+    text_put(&b, "(");
+    if (inputs.data) text_put(&b, inputs.data);
+    text_put(&b, ")");
+    text_put(&b, returns.data ? returns.data : "");
+    /* The rest: without the RETURNS clause, the body replaced. */
+    begin = close + 1;
+    if (returns_start != DB_NONE && returns_start < body_start) {
+        text_add(&b, p->sql + begin, returns_start - begin);
+        begin = returns_end;
+    }
+    text_add(&b, p->sql + begin, body_start - begin);
+    text_put(&b, tag);
+    text_put(&b, made ? made : body);
+    text_put(&b, tag);
+    begin = body_end;
+    if (returns_start != DB_NONE && returns_start > body_start) {
+        text_add(&b, p->sql + begin, returns_start - begin);
+        begin = returns_end;
+    }
+    text_add(&b, p->sql + begin, p->size - begin);
+    db_free(inputs.db, inputs.data);
+    db_free(returns.db, returns.data);
+    db_free(p->stmt->db, made);
+    if (b.failed) { db_free(b.db, b.data); p->status = db_alloc_error(b.db); return NULL; }
+    made = db_arena_copy(p->stmt, b.data, strlen(b.data));
+    db_free(b.db, b.data);
+    if (!made) p->status = db_alloc_error(p->stmt->db);
+    return made;
+}
+
 /* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
  * [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., or its characteristics
  * with a standard RETURN body: the statement written as SQL:2023's (the
@@ -8887,6 +9168,15 @@ static void create_function(parser_t *p)
     char *text;
     p->stmt->kind = ST_CREATE;
     p->stmt->no_data = 1;
+    text = out_parameters(p);
+    if (p->status != DB_OK) return;
+    if (text) {
+        /* OUT parameters: PostgreSQL's form without them, read on. */
+        p->sql = text;
+        p->size = strlen(text);
+        p->position = 0;
+        advance(p);
+    }
     text = postgres_function(p);
     if (p->status != DB_OK) return;
     if (text) {
@@ -19196,6 +19486,95 @@ static db_derived_t *waldir_source(parser_t *p, char **alias)
 static int srf_name(const parser_t *p);
 static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out);
 
+/* name (args) in FROM that no other form reads: PostgreSQL's scalar
+ * function as a table. Not GENERATE_SERIES, nor PostgreSQL's pg_ functions,
+ * which read as before. */
+static int scalar_call_follows(const parser_t *p)
+{
+    parser_t look;
+    if (p->token != TK_NAME) return 0;
+    if (!p->quoted && (keyword(p, "generate_series") || keyword(p, "generate_dates") || keyword(p, "lateral") ||
+                       keyword(p, "table") || keyword(p, "only") ||
+                       (p->end - p->start >= 3 && !strncmp(p->sql + p->start, "pg_", 3))))
+        return 0;
+    look = *p;
+    advance(&look);
+    while (look.status == DB_OK && look.token == TK_DOT) {
+        advance(&look);
+        if (look.token != TK_NAME) return 0;
+        advance(&look);
+    }
+    return look.status == DB_OK && look.token == TK_LPAREN;
+}
+
+/* PostgreSQL's scalar function in FROM, name (args) [WITH ORDINALITY]
+ * [[AS] alias [(column)]]: a row of its one value, its column named as the
+ * column list says, else as the alias, else as the function; its arguments
+ * read the FROM items before it, as LATERAL does. */
+static db_derived_t *scalar_call_source(parser_t *p, char **alias_out)
+{
+    parser_t q, look;
+    text_buffer_t b;
+    db_derived_t *d;
+    char *function, *alias, *names[DB_MAX_COLUMNS];
+    const char *column;
+    size_t depth, call_start, call_end, n;
+    int ordinality;
+    *alias_out = NULL;
+    look = *p;
+    call_start = look.start;
+    function = identifier(&look);
+    while (look.status == DB_OK && look.token == TK_DOT) {
+        advance(&look);
+        function = identifier(&look);
+    }
+    depth = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) depth--;
+        advance(&look);
+    } while (look.status == DB_OK && depth && look.token != TK_END);
+    if (look.status != DB_OK || depth) {
+        p->status = look.status != DB_OK ? look.status : db_fail(p->stmt->db, DB_SYNTAX, call_start, "expected )");
+        return NULL;
+    }
+    call_end = look.start;
+    *p = look;
+    ordinality = keyword(p, "with") && followed_by(p, TK_END, "ordinality");
+    if (ordinality) {
+        advance(p);
+        advance(p);
+    }
+    alias = table_alias(p);
+    n = p->status == DB_OK && alias && p->token == TK_LPAREN ? derived_names(p, names) : 0;
+    if (p->status != DB_OK) return NULL;
+    column = n ? names[0] : alias ? alias : function;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "(SELECT ");
+    text_add(&b, p->sql + call_start, call_end - call_start);
+    text_put(&b, " AS \"");
+    for (; *column; column++) text_add(&b, *column == '"' ? "\"\"" : column, *column == '"' ? 2 : 1);
+    text_put(&b, ordinality ? "\", CAST(1 AS BIGINT) AS ordinality)" : "\")");
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    if (!alias) alias = function;
+    p->status = db_derived_schema(d, alias, names, n);
+    if (p->status != DB_OK) return NULL;
+    *alias_out = alias;
+    return d;
+}
 static int json_table_follows(const parser_t *p);
 static db_derived_t *json_table_source(parser_t *p, char **alias_out);
 
@@ -19281,6 +19660,16 @@ static void from_clause(parser_t *p)
             if (!s->left_derived->correlated) s->left_refs = NULL;
         } else if (keyword(p, "pg_options_to_table") && followed_by(p, TK_LPAREN, NULL)) {
             s->left_derived = options_source(p, &s->alias);
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = outer_operands(p, s->left_derived, NULL);
+            if (p->status != DB_OK) return;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
+        } else if (scalar_call_follows(p)) {
+            /* A scalar function: a row of its value. */
+            p->correlate = 1;
+            s->left_derived = scalar_call_source(p, &s->alias);
+            p->correlate = 0;
             if (p->status != DB_OK) return;
             s->table_name = s->alias;
             s->left_refs = outer_operands(p, s->left_derived, NULL);
@@ -19470,6 +19859,25 @@ static void from_clause(parser_t *p)
             join.derived = waldir_source(p, &join.alias);
             if (p->status != DB_OK) return;
             join.name = join.alias;
+        } else if (scalar_call_follows(p)) {
+            /* A scalar function reads the FROM items before it, as LATERAL
+             * does, but after RIGHT, FULL or NATURAL JOIN only the queries around. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            p->correlate = 1;
+            join.derived = scalar_call_source(p, &join.alias);
+            p->correlate = 0;
+            if (p->status != DB_OK) return;
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
         } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates") ||
                     keyword(p, "pg_options_to_table") ||
                     (p->token == TK_NAME && !p->quoted && !strncmp(p->sql + p->start, "pg_", 3) &&
