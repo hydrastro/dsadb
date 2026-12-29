@@ -2725,6 +2725,8 @@ typedef struct db_stmt_rare {
     char *custom_name, *custom_value;
     /* NOTIFY channel, 'payload' (notify.c); the payload NULL for none. */
     char *notify_channel, *notify_payload;
+    /* MERGE ... RETURNING: the action of the row returned (merge_action()). */
+    int merge_action;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -4094,7 +4096,7 @@ enum {
     BUILTIN_CLOCK_TIMESTAMP, BUILTIN_TIMEOFDAY, BUILTIN_CONVERT_FROM, BUILTIN_CONVERT_TO, BUILTIN_GET_BYTE,
     BUILTIN_SET_BYTE, BUILTIN_GET_BIT, BUILTIN_SET_BIT, BUILTIN_UUIDV7, BUILTIN_UUID_VERSION, BUILTIN_UUID_TIMESTAMP,
     BUILTIN_UNISTR, BUILTIN_TO_BIN, BUILTIN_TO_OCT, BUILTIN_SIZE_BYTES, BUILTIN_CRC32C, BUILTIN_UUID_SEND,
-    BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN
+    BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN, BUILTIN_MERGE_ACTION
 };
 #define BUILTIN_FIRST BUILTIN_TO_REGCLASS
 int db_builtin_function(const char *name, size_t args);

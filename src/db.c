@@ -6483,6 +6483,7 @@ static db_status_t execute_merge(db_stmt_t *s)
                 /* A delta table's rows; inserts take the next identifiers. */
                 if (status == DB_OK && s->returning && s->delta != DELTA_OLD) {
                     s->left_id = t->last_id + ds_vec_size(&inserts);
+                    if (s->rare) s->rare->merge_action = MERGE_INSERT;
                     status = db_return_row(s, row);
                 }
                 continue;
@@ -6504,9 +6505,13 @@ static db_status_t execute_merge(db_stmt_t *s)
                 db_row_destroy(db, edit.after, width);
                 status = db_alloc_error(db);
             }
-            if (status == DB_OK && s->returning && (s->delta == DELTA_OLD || c->action == MERGE_UPDATE)) {
+            /* RETURNING (no delta table): a deleted row as it was too. */
+            if (status == DB_OK && s->returning &&
+                (s->delta == DELTA_OLD || s->delta == DELTA_NONE || c->action == MERGE_UPDATE)) {
                 s->left_id = db_slot(t, pos)->id;
-                status = db_return_row(s, s->delta == DELTA_OLD ? edit.before : edit.after);
+                if (s->rare) s->rare->merge_action = (int)c->action;
+                status = db_return_row(s, s->delta == DELTA_OLD || c->action == MERGE_DELETE ? edit.before :
+                                          edit.after);
             }
         }
     }

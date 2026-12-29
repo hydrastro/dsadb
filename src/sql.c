@@ -139,6 +139,7 @@ typedef struct parser {
     int advisory;                   /* An advisory lock function was called. */
     int with_modify;               /* The statement's read_query may be WITH ... INSERT, UPDATE, DELETE or MERGE. */
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
+    int merge_returning;           /* MERGE's RETURNING list: merge_action() reads its row's action. */
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
     const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
@@ -3416,6 +3417,8 @@ static int pg_catalog_call(parser_t *p, db_expr_t *expr)
     return 1;
 }
 
+static db_stmt_rare_t *parse_rare(parser_t *p);
+
 /* Functions of PostgreSQL's contrib modules (contrib.c): similarity,
  * unaccent, levenshtein, digest, uuid_generate_v5 and the others. */
 static int contrib_call(parser_t *p, db_expr_t *expr)
@@ -3434,6 +3437,15 @@ static int contrib_call(parser_t *p, db_expr_t *expr)
     if (code < 0) {
         parse_fail(p, DB_SYNTAX, "wrong argument count for the function");
         return 1;
+    }
+    if (code == BUILTIN_MERGE_ACTION) {
+        /* PostgreSQL 17's merge_action(): the action of the row MERGE
+         * returns, which execute_merge keeps in the statement's rare. */
+        if (!p->merge_returning) {
+            parse_fail(p, DB_SYNTAX, "merge_action() can only be used in the RETURNING list of a MERGE command");
+            return 1;
+        }
+        if (!parse_rare(p)) return 1;
     }
     db_value_clear(&expr->value);
     expr->value.u.basic.integer = code;
@@ -14028,7 +14040,8 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
     }
     if (p->status != DB_OK) return NULL;
     expect(p, TK_LPAREN);
-    if (named && p->status == DB_OK && (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete")))
+    if (named && p->status == DB_OK && (keyword(p, "insert") || keyword(p, "update") || keyword(p, "delete") ||
+                                        keyword(p, "merge")))
         return changing_source(p, alias, names, n);
     saved = p->recursion;
     sc = NULL;
@@ -14127,6 +14140,7 @@ static db_derived_t *changing_source(parser_t *p, char **alias, char **names, si
         insert_rows(p);
         conflict_clause(p);
     } else if (take_keyword(p, "update")) modify_rows(p, ST_UPDATE);
+    else if (take_keyword(p, "merge")) merge_statement(p);
     else {
         expect_keyword(p, "delete");
         modify_rows(p, ST_DELETE);
@@ -23512,6 +23526,14 @@ static void merge_statement(parser_t *p)
     p->stmt = m;
     p->query_depth--;
     if (p->status == DB_OK) p->status = db_compile(q);
+    if (p->status == DB_OK && take_keyword(p, "returning")) {
+        /* PostgreSQL 17's RETURNING: the target's row as an INSERT or an
+         * UPDATE left it, as a DELETE found it, and merge_action(). */
+        m->returning = 1;
+        p->merge_returning = 1;
+        projection_list(p);
+        p->merge_returning = 0;
+    }
 }
 
 static void conflict_update(parser_t *p)

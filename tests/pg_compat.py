@@ -1215,6 +1215,36 @@ def builtin_functions(dsadb):
     db.close()
 
 
+def merge_returning(dsadb):
+    """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
+    of its documentation, MERGE as a WITH query, and the delta tables
+    over MERGE as before."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE wines (winename text PRIMARY KEY, stock int)", [])
+    case(db, "CREATE TABLE wine_stock_changes (winename text, stock_delta int)", [])
+    case(db, "INSERT INTO wines VALUES ('Chateau', 10), ('Riesling', 5), ('Merlot', 2)", [])
+    case(db, "INSERT INTO wine_stock_changes VALUES ('Chateau', 5), ('Riesling', -5), ('Malbec', 7), ('Merlot', -1), "
+             "('Nope', -3)", [])
+    case(db, "WITH m AS (MERGE INTO wines w USING wine_stock_changes s ON s.winename = w.winename "
+             "WHEN NOT MATCHED AND s.stock_delta > 0 THEN INSERT VALUES (s.winename, s.stock_delta) "
+             "WHEN MATCHED AND w.stock + s.stock_delta > 0 THEN UPDATE SET stock = w.stock + s.stock_delta "
+             "WHEN MATCHED THEN DELETE RETURNING merge_action(), w.*) SELECT * FROM m ORDER BY winename",
+         [("UPDATE", "Chateau", 15), ("INSERT", "Malbec", 7), ("UPDATE", "Merlot", 1), ("DELETE", "Riesling", 5)])
+    case(db, "SELECT * FROM wines ORDER BY 1", [("Chateau", 15), ("Malbec", 7), ("Merlot", 1)])
+    case(db, "MERGE INTO wines AS w USING (VALUES ('Malbec', 1)) AS s(n, d) ON w.winename = s.n WHEN MATCHED THEN "
+             "UPDATE SET stock = w.stock + s.d RETURNING w.stock * 10 AS ten, merge_action() AS act, upper(winename)",
+         [(80, "UPDATE", "MALBEC")])
+    case(db, "MERGE INTO wines w USING (VALUES ('Zin')) AS s(n) ON w.winename = s.n WHEN NOT MATCHED THEN DO NOTHING "
+             "RETURNING *", [])
+    case(db, "SELECT merge_action()", "merge_action() can only be used in the RETURNING list of a MERGE command")
+    case(db, "UPDATE wines SET stock = 0 RETURNING merge_action()", "merge_action() can only be used")
+    case(db, "SELECT winename FROM FINAL TABLE (MERGE INTO wines w USING (VALUES ('Pinot', 3)) AS s(n, d) "
+             "ON w.winename = s.n WHEN NOT MATCHED THEN INSERT VALUES (s.n, s.d))", [("Pinot",)])
+    case(db, "SELECT stock FROM OLD TABLE (MERGE INTO wines w USING (VALUES ('Pinot')) AS s(n) ON w.winename = s.n "
+             "WHEN MATCHED THEN DELETE)", [(3,)])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -1570,6 +1600,7 @@ def main():
         network_addresses(dsadb)
         json_table(dsadb)
         builtin_functions(dsadb)
+        merge_returning(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

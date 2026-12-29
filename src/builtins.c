@@ -45,7 +45,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; const
     {"int4send", BUILTIN_INT4SEND, 1, 1, DB_BINARY, "i"},
     {"int8send", BUILTIN_INT8SEND, 1, 1, DB_BINARY, "i"},
     /* CAST(x AS uuid) (sql.c), never called by name. */
-    {" uuid", BUILTIN_UUID_IN, 1, 1, DB_TEXT, "t"}
+    {" uuid", BUILTIN_UUID_IN, 1, 1, DB_TEXT, "t"},
+    /* PostgreSQL 17's, in MERGE's RETURNING list only (sql.c). */
+    {"merge_action", BUILTIN_MERGE_ACTION, 0, 0, DB_TEXT, ""}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -72,7 +74,7 @@ int db_builtin_named(const char *name)
 int db_builtin_volatile(int code)
 {
     return code == BUILTIN_CLOCK_TIMESTAMP || code == BUILTIN_TIMEOFDAY || code == BUILTIN_UUIDV7 ||
-           (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC);
+           code == BUILTIN_MERGE_ACTION || (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC);
 }
 
 db_status_t db_builtin_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
@@ -857,6 +859,11 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         return DB_OK;
     }
     if (code == BUILTIN_TIMEOFDAY) return time_of_day(s, out);
+    if (code == BUILTIN_MERGE_ACTION) {
+        static const char *const actions[] = { "UPDATE", "DELETE", "INSERT" };
+        if (!s->rare || s->rare->merge_action < MERGE_UPDATE || s->rare->merge_action > MERGE_INSERT) return DB_OK;
+        return text_result(s, actions[s->rare->merge_action], out);
+    }
     if (code == BUILTIN_UUIDV7) return uuid_v7(s, out);
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;

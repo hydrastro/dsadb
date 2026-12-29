@@ -5164,7 +5164,11 @@ static void test_syntax_extras(void)
         /* pgcrypto's crypt and gen_salt (crypt.c). */
         "SELECT crypt(y, '$2a$04$CCCCCCCCCCCCCCCCCCCCC.'), crypt(y, '$1$abc'), crypt(y, '$5$rounds=1000$abc'), "
         "crypt(y, '$6$rounds=1000$abc'), length(gen_salt('bf', 4)), length(gen_salt('sha512crypt')) FROM h "
-        "WHERE id < 3"
+        "WHERE id < 3",
+        /* MERGE ... RETURNING and merge_action(). */
+        "MERGE INTO u USING (SELECT id, a FROM t WHERE id < 6) AS s ON u.id = s.id + 1000 WHEN MATCHED THEN "
+        "UPDATE SET x = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.id + 1000, s.a, 0) "
+        "RETURNING merge_action(), u.id, u.x"
     };
     db_config_init(&config);
     db = open_db(&config);

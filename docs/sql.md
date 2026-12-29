@@ -972,6 +972,24 @@ primary key is generated. `db_changes()` counts inserted, updated and
 deleted rows. Merging 100,000 source rows into a 100,000-row table takes
 about 0.1 s on a laptop core.
 
+```sql
+MERGE INTO wines w USING wine_stock_changes s ON s.winename = w.winename
+WHEN NOT MATCHED AND s.stock_delta > 0 THEN
+  INSERT VALUES (s.winename, s.stock_delta)
+WHEN MATCHED AND w.stock + s.stock_delta > 0 THEN
+  UPDATE SET stock = w.stock + s.stock_delta
+WHEN MATCHED THEN DELETE
+RETURNING merge_action(), w.*;
+```
+
+As in PostgreSQL 17, `RETURNING` gives a row for each row a clause
+changed: the target's row as the INSERT or UPDATE left it, or as the
+DELETE found it, and `merge_action()` its action (`INSERT`, `UPDATE` or
+`DELETE`; it is refused anywhere else). The list reads the target's
+columns; the source's are not read there yet. A MERGE with RETURNING may
+be a WITH query (`WITH m AS (MERGE ... RETURNING ...) SELECT ... FROM
+m`).
+
 ## SQL:2023 literals
 
 ```sql
