@@ -1796,6 +1796,95 @@ def merge_returning(dsadb):
     db.close()
 
 
+def merge_by_source(dsadb):
+    """PostgreSQL 17's (and SQL Server's) WHEN NOT MATCHED BY SOURCE and
+    BY TARGET: target rows no source row matches, their clauses reading
+    the target alone, as PostgreSQL 17 answers them."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE stock (item text PRIMARY KEY, qty integer, seen boolean DEFAULT true)")
+    q("CREATE TABLE delivery (item text, qty integer)")
+    q("INSERT INTO stock VALUES ('apple', 5, true), ('pear', 2, true), ('fig', 0, true), ('kiwi', 7, true)")
+    q("INSERT INTO delivery VALUES ('apple', 3), ('plum', 4), ('kiwi', 1)")
+    case(db, "WITH m AS (MERGE INTO stock s USING delivery d ON s.item = d.item "
+             "WHEN MATCHED THEN UPDATE SET qty = s.qty + d.qty "
+             "WHEN NOT MATCHED BY TARGET THEN INSERT (item, qty) VALUES (d.item, d.qty) "
+             "WHEN NOT MATCHED BY SOURCE AND qty = 0 THEN DELETE "
+             "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET seen = false "
+             "RETURNING merge_action() AS act, s.item, s.qty, s.seen) SELECT * FROM m ORDER BY item",
+         [("UPDATE", "apple", 8, True), ("DELETE", "fig", 0, True), ("UPDATE", "kiwi", 8, True),
+          ("UPDATE", "pear", 2, False), ("INSERT", "plum", 4, True)])
+    # An empty source: every target row is BY SOURCE's, here with a row
+    # assignment and DEFAULT.
+    got = q("MERGE INTO stock s USING (SELECT * FROM delivery WHERE qty > 100) d ON s.item = d.item "
+            "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET (qty, seen) = (s.qty * 10, DEFAULT) "
+            "RETURNING s.item, s.qty, s.seen")
+    check(sorted(got), [("apple", 80, True), ("kiwi", 80, True), ("pear", 20, True), ("plum", 40, True)],
+          "an empty source")
+    case(db, "SELECT * FROM stock ORDER BY item",
+         [("apple", 80, True), ("kiwi", 80, True), ("pear", 20, True), ("plum", 40, True)])
+    case(db, "MERGE INTO stock s USING delivery d ON true WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.item", [])
+    case(db, "MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY SOURCE THEN DO NOTHING "
+             "WHEN MATCHED THEN DO NOTHING RETURNING s.item", [])
+    # The scope of BY SOURCE: the target's columns alone.
+    for sql, code, text in (
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY SOURCE THEN UPDATE "
+             "SET qty = d.qty", "42P01", 'invalid reference to FROM-clause entry for table "d"'),
+            ("MERGE INTO stock s USING (SELECT item, qty AS n FROM delivery) d ON s.item = d.item "
+             "WHEN NOT MATCHED BY SOURCE AND n > 0 THEN DELETE", "42703", 'column "n" does not exist'),
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY SOURCE "
+             "AND (SELECT d.qty) > 0 THEN DELETE", "42P01", 'invalid reference to FROM-clause entry for table "d"'),
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY SOURCE THEN "
+             "INSERT VALUES ('x', 1)", "42601", None),
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN MATCHED THEN UPDATE SET qty = qty + 1",
+             "42702", 'column reference "qty" is ambiguous'),
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN MATCHED BY SOURCE THEN DELETE",
+             "42601", None),
+            ("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY TARGET BY SOURCE "
+             "THEN DELETE", "42601", None)):
+        try:
+            q(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    # A correlated subquery may read the target; parameters bind in text
+    # order across the clauses.
+    got = q("MERGE INTO stock s USING delivery d ON s.item = d.item WHEN NOT MATCHED BY SOURCE AND "
+            "(SELECT count(*) FROM delivery x WHERE x.item = s.item) = 0 THEN UPDATE SET qty = ? "
+            "WHEN MATCHED THEN UPDATE SET qty = ? RETURNING merge_action(), s.item, s.qty", (1, 2))
+    check(sorted(got), [("UPDATE", "apple", 2), ("UPDATE", "kiwi", 2), ("UPDATE", "pear", 1),
+                        ("UPDATE", "plum", 2)], "parameters in text order")
+    case(db, "SELECT item, qty FROM stock ORDER BY item", [("apple", 2), ("kiwi", 2), ("pear", 1), ("plum", 2)])
+    # A source of a RIGHT JOIN and one of generate_series, against
+    # PostgreSQL's rows.
+    q("CREATE TABLE tgt (id integer PRIMARY KEY, v integer)")
+    q("CREATE TABLE src (id integer, v integer)")
+    q("INSERT INTO tgt VALUES (1, 0), (2, 0), (3, 0), (4, 4), (5, 5), (6, 6)")
+    q("INSERT INTO src VALUES (2, 20), (4, 40), (5, 50)")
+    got = q("MERGE INTO tgt t USING src a RIGHT JOIN src b ON a.id = b.id + 1 ON t.id = b.id "
+            "WHEN MATCHED THEN UPDATE SET v = coalesce(a.v, -1) WHEN NOT MATCHED BY SOURCE THEN DELETE "
+            "RETURNING merge_action(), t.*")
+    check(sorted(got), [("DELETE", 1, 0), ("DELETE", 3, 0), ("DELETE", 6, 6), ("UPDATE", 2, -1),
+                        ("UPDATE", 4, 50), ("UPDATE", 5, -1)], "a RIGHT JOIN source")
+    got = q("MERGE INTO tgt t USING generate_series(1, 3) g ON t.id = g WHEN MATCHED THEN UPDATE SET v = 0 "
+            "WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), t.*")
+    check(sorted(got), [("DELETE", 4, 50), ("DELETE", 5, -1), ("UPDATE", 2, 0)], "a generate_series source")
+    # Every row of a larger table, with the counts PostgreSQL gives.
+    q("CREATE TABLE big (id integer PRIMARY KEY, v integer)")
+    q("INSERT INTO big SELECT value, value FROM generate_series(1, 3000)")
+    q("CREATE TABLE feed (id integer, v integer)")
+    q("INSERT INTO feed SELECT value * 2, value FROM generate_series(1, 1000)")
+    got = q("MERGE INTO big t USING feed s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = -s.v "
+            "WHEN NOT MATCHED BY SOURCE AND t.id % 3 = 0 THEN DELETE "
+            "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 100000 RETURNING merge_action()")
+    check((sum(1 for (a,) in got if a == "UPDATE"), sum(1 for (a,) in got if a == "DELETE")), (2333, 667),
+          "counts of a larger MERGE")
+    case(db, "SELECT count(*), sum(v) FROM big", [(2333, 135132166)])
+    db.close()
+
+
 def set_functions(dsadb):
     """PostgreSQL's set-returning functions of the select list in FROM too
     (string_to_table, regexp_split_to_table, regexp_matches,
@@ -2654,6 +2743,7 @@ def main():
         json_table(dsadb)
         builtin_functions(dsadb)
         merge_returning(dsadb)
+        merge_by_source(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

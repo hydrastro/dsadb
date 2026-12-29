@@ -6781,7 +6781,6 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
 
 static size_t exact_row_slot(db_table_t *table, const db_value_t *bound);
 
-/* The first WHEN clause of the row's kind whose condition is TRUE. */
 /* The events a MERGE's clauses can cause, and its updates' SET columns. */
 int db_merge_events(const db_stmt_t *s, unsigned char *assigned)
 {
@@ -6801,6 +6800,8 @@ int db_merge_events(const db_stmt_t *s, unsigned char *assigned)
     return events;
 }
 
+/* The first WHEN clause of the row's kind (1 matched, 0 not matched,
+ * MERGE_BY_SOURCE) whose condition is TRUE. */
 static db_merge_clause_t *merge_clause(db_stmt_t *s, const db_batch_t *b, size_t r, int matched,
                                        db_status_t *status)
 {
@@ -7068,11 +7069,13 @@ static db_status_t execute_merge(db_stmt_t *s)
     db_value_t rid, *row;
     db_key_t next_key;
     unsigned char *touched;
-    size_t r, pos, mark, width, changes;
+    size_t r, pos, mark, width, changes, source;
+    int kind;
     db_status_t status;
     db = s->db;
     t = s->table;
     q = s->insert_source;
+    source = s->rare ? s->rare->merge_source : 0;
     width = ds_vec_size(&t->columns);
     mark = ds_vec_size(&db->journal);
     memset(&updates, 0, sizeof(updates));
@@ -7097,7 +7100,17 @@ static db_status_t execute_merge(db_stmt_t *s)
             status = db_vector_cell(db, &b->columns[0], r, &rid);
             if (status != DB_OK) break;
             pos = rid.type == DB_NULL ? DB_NONE : exact_row_slot(t, &rid);
-            c = merge_clause(s, b, r, pos != DB_NONE, &status);
+            kind = pos != DB_NONE;
+            if (source) {
+                /* A target row no source row matched: the FULL JOIN's. */
+                status = db_vector_cell(db, &b->columns[source], r, &rid);
+                if (status != DB_OK) break;
+                if (rid.type == DB_NULL) {
+                    if (pos == DB_NONE) continue;
+                    kind = MERGE_BY_SOURCE;
+                }
+            }
+            c = merge_clause(s, b, r, kind, &status);
             if (status != DB_OK) break;
             if (!c || c->action == MERGE_NOTHING) continue;
             /* As in SQL:2023, a cardinality violation: one target row

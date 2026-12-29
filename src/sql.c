@@ -24950,14 +24950,61 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
     }
 }
 
+/* WHEN NOT MATCHED BY SOURCE reads the target row alone (PostgreSQL's
+ * scope): a bare name of a target column is the target's, even where the
+ * source has the name too. merge_scope refuses the source's columns. */
+static void target_names(db_expr_t *e, const db_table_t *target, char *alias, size_t depth)
+{
+    db_expr_t *arg;
+    size_t i;
+    if (!e || depth > 256) return;
+    if (e->op == OP_COLUMN && !e->qualifier && e->name) {
+        for (i = 0; i < ds_vec_size(&target->columns); i++)
+            if (!strcmp(((const db_column_t *)ds_vec_at((ds_vec_t *)&target->columns, i))->name, e->name)) {
+                e->qualifier = alias;
+                break;
+            }
+    }
+    for (arg = e->left; arg; arg = arg->next) target_names(arg, target, alias, depth + 1);
+    if (e->right) target_names(e->right, target, alias, depth + 1);
+}
+
+/* A compiled WHEN NOT MATCHED BY SOURCE expression reads no source column
+ * (nor a ROW_ID of the source), as the rows it reads have none: 42703 for
+ * a bare name, 42P01 for a qualified one. The target's join is the query's
+ * join'th. */
+static db_status_t merge_scope(db_stmt_t *q, const db_expr_t *e, size_t join, size_t depth)
+{
+    const db_expr_t *arg;
+    const db_join_t *target;
+    char message[160];
+    db_status_t status;
+    if (!e || depth > 256) return DB_OK;
+    target = (const db_join_t *)ds_vec_at(&q->joins, join);
+    if ((e->op == OP_COLUMN && e->index < target->start) || (e->op == OP_ROW_ID && e->index <= join)) {
+        if (e->qualifier) {
+            sprintf(message, "invalid reference to FROM-clause entry for table \"%.63s\"", e->qualifier);
+            return db_fail_state(q->db, "42P01", DB_NOT_FOUND, e->offset, message);
+        }
+        sprintf(message, "column \"%.63s\" does not exist", e->name ? e->name : "row_id");
+        return db_fail_state(q->db, "42703", DB_NOT_FOUND, e->offset, message);
+    }
+    for (arg = e->left; arg; arg = arg->next)
+        if ((status = merge_scope(q, arg, join, depth + 1)) != DB_OK) return status;
+    return e->right ? merge_scope(q, e->right, join, depth + 1) : DB_OK;
+}
+
 /* MERGE INTO target [[AS] alias] USING source ON condition
- * WHEN [NOT] MATCHED [AND condition] THEN action ... */
+ * WHEN [NOT] MATCHED [BY {SOURCE | TARGET}] [AND condition] THEN action
+ * ... */
 static void merge_statement(parser_t *p)
 {
     db_stmt_t *m, *q;
     db_join_t join;
     db_merge_clause_t clause;
     db_expr_t *rid;
+    const db_table_t *target;
+    size_t target_join, i, k;
     m = p->stmt;
     m->kind = ST_MERGE;
     expect_keyword(p, "into");
@@ -24982,6 +25029,7 @@ static void merge_statement(parser_t *p)
     if (!join.name || !join.alias) p->status = db_alloc_error(m->db);
     expect_keyword(p, "on");
     join.on = expression(p, 0);
+    target_join = ds_vec_size(&q->joins);
     if (p->status == DB_OK && ds_vec_push(&q->joins, &join) != DS_OK) p->status = db_alloc_error(m->db);
     rid = node(p, OP_ROW_ID, p->start);
     if (rid) {
@@ -24989,17 +25037,35 @@ static void merge_statement(parser_t *p)
         rid->qualifier = join.alias;
         merge_column(p, rid);
     }
+    {
+        db_table_t **found;
+        const char *key;
+        key = m->table_name;
+        found = key ? (db_table_t **)ds_rh_map_get(&m->db->catalog, &key) : NULL;
+        target = found && !db_is_function(*found) && !(*found)->view_text ? *found : NULL;
+    }
     p->merge_target = m;
     while (p->status == DB_OK && take_keyword(p, "when")) {
+        size_t first;
         memset(&clause, 0, sizeof(clause));
         clause.offset = p->start;
         clause.matched = !take_keyword(p, "not");
         expect_keyword(p, "matched");
+        /* PostgreSQL 17's and SQL Server's BY SOURCE (target rows no source
+         * row matches) and BY TARGET, the default. */
+        if (!clause.matched && take_keyword(p, "by")) {
+            if (take_keyword(p, "source")) clause.matched = MERGE_BY_SOURCE;
+            else expect_keyword(p, "target");
+        }
+        first = ds_vec_size(&q->projections);
         clause.condition = DB_NONE;
         if (take_keyword(p, "and")) clause.condition = merge_column(p, expression(p, 0));
         expect_keyword(p, "then");
         merge_action(p, &clause);
         if (p->status != DB_OK) break;
+        if (clause.matched == MERGE_BY_SOURCE && target)
+            for (i = first; i < ds_vec_size(&q->projections); i++)
+                target_names(((db_projection_t *)ds_vec_at(&q->projections, i))->expr, target, join.alias, 0);
         if (ds_vec_size(&m->merge_clauses) == DB_MAX_MERGE_CLAUSES) {
             parse_fail(p, DB_LIMIT, "too many WHEN clauses"); break;
         }
@@ -25008,9 +25074,37 @@ static void merge_statement(parser_t *p)
     p->merge_target = NULL;
     if (p->status == DB_OK && !ds_vec_size(&m->merge_clauses))
         parse_fail(p, DB_SYNTAX, "MERGE needs a WHEN clause");
+    for (k = 0; p->status == DB_OK && k < ds_vec_size(&m->merge_clauses); k++)
+        if (((db_merge_clause_t *)ds_vec_at(&m->merge_clauses, k))->matched == MERGE_BY_SOURCE) break;
+    if (p->status == DB_OK && k < ds_vec_size(&m->merge_clauses)) {
+        /* Target rows no source row matches come from a FULL JOIN, marked
+         * by a column that is NULL in them alone. */
+        ((db_join_t *)ds_vec_at(&q->joins, target_join))->kind = JOIN_FULL;
+        q->preserves_right = 1;
+        if (q->sample_filter) parse_fail(p, DB_SYNTAX, "TABLESAMPLE cannot sample this side of the join");
+        rid = node(p, OP_ROW_ID, p->start);
+        if (rid) {
+            rid->name = "merge source";
+            rid->qualifier = join.alias;
+            rid->value.u.basic.integer = DB_ROW_ID_SOURCE;
+            k = merge_column(p, rid);
+        }
+    } else k = 0;
     p->stmt = m;
     p->query_depth--;
+    if (p->status == DB_OK && k && parse_rare(p)) m->rare->merge_source = k;
     if (p->status == DB_OK) p->status = db_compile(q);
+    for (k = 0; p->status == DB_OK && k < ds_vec_size(&m->merge_clauses); k++) {
+        const db_merge_clause_t *c;
+        c = (const db_merge_clause_t *)ds_vec_at(&m->merge_clauses, k);
+        if (c->matched != MERGE_BY_SOURCE) continue;
+        if (c->condition != DB_NONE)
+            p->status = merge_scope(q, ((db_projection_t *)ds_vec_at(&q->projections, c->condition))->expr,
+                                    target_join, 0);
+        for (i = 0; p->status == DB_OK && i < c->count; i++)
+            p->status = merge_scope(q, ((db_projection_t *)ds_vec_at(&q->projections, c->first + i))->expr,
+                                    target_join, 0);
+    }
     if (p->status == DB_OK && take_keyword(p, "returning")) {
         /* PostgreSQL 17's RETURNING: the target's row as an INSERT or an
          * UPDATE left it, as a DELETE found it, and merge_action(). */

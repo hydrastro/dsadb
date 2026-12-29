@@ -1209,6 +1209,11 @@ static db_value_t leaf(db_stmt_t *stmt, const db_instruction_t *ins, const db_va
     }
     if (ins->op == OP_ROW_ID) {
         unsigned long id;
+        /* MERGE's source mark: none in a row the FULL JOIN with its
+         * target (the ROW_ID's join) adds for a target row nothing
+         * matched, when that join drains (select.c, unmatched_right). */
+        if (ins->value.u.basic.integer == DB_ROW_ID_SOURCE)
+            return db_row_id_value(ins->index && stmt->join_floor == ins->index ? 0 : 1);
         id = ins->index ? ((db_join_t *)ds_vec_at(&stmt->joins, ins->index-1))->current_id :
                           stmt->left_id;
         return db_row_id_value(id);

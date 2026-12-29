@@ -1942,9 +1942,18 @@ typedef struct db_unique_def {
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
  * first column is the target ROW_ID (NULL when unmatched) and whose other
- * columns hold every WHEN condition and SET/VALUES expression. */
+ * columns hold every WHEN condition and SET/VALUES expression. With WHEN
+ * NOT MATCHED BY SOURCE clauses the join is a FULL JOIN, and a column
+ * (rare->merge_source) marks the rows that have a source row. */
 typedef enum db_merge_action { MERGE_UPDATE, MERGE_DELETE, MERGE_INSERT, MERGE_NOTHING } db_merge_action_t;
 #define DB_MAX_MERGE_CLAUSES 16
+/* A clause's rows: 1 WHEN MATCHED, 0 WHEN NOT MATCHED [BY TARGET], and
+ * MERGE_BY_SOURCE: WHEN NOT MATCHED BY SOURCE, target rows no source row
+ * matches. */
+#define MERGE_BY_SOURCE 2
+/* ROW_ID's value.u.basic.integer for MERGE's source mark: 1 but in the
+ * rows a FULL JOIN adds for the target rows nothing matched (value.c). */
+#define DB_ROW_ID_SOURCE 1
 typedef struct db_merge_clause {
     int matched;
     db_merge_action_t action;
@@ -2798,6 +2807,9 @@ typedef struct db_stmt_rare {
     char *notify_channel, *notify_payload;
     /* MERGE ... RETURNING: the action of the row returned (merge_action()). */
     int merge_action;
+    /* MERGE with WHEN NOT MATCHED BY SOURCE: the query column of its source
+     * mark (DB_ROW_ID_SOURCE), 0 without such clauses. */
+    size_t merge_source;
     /* INSERT, UPDATE and MERGE: the target's expression defaults parsed
      * (each as written, then CAST to its column's type), then compiled, by
      * column; NULL for a column without one. */

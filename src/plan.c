@@ -325,6 +325,7 @@ static int matches_code(db_program_t *outer, size_t pos, db_program_t *part)
         x = (db_instruction_t *)ds_vec_at(&outer->code, pos + i);
         y = (db_instruction_t *)ds_vec_at(&part->code, i);
         if (x->op != y->op || x->index != y->index) return 0;
+        if (x->op == OP_ROW_ID && x->value.u.basic.integer != y->value.u.basic.integer) return 0;
         if ((x->op == OP_ROW_ANY || x->op == OP_ROW_ALL) &&
             (x->value.u.row_test.width != y->value.u.row_test.width ||
              x->value.u.row_test.comparison != y->value.u.row_test.comparison)) return 0;

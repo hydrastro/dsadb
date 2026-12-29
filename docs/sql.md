@@ -1009,22 +1009,41 @@ WHEN NOT MATCHED THEN DO NOTHING;
 ```
 
 `MERGE INTO target [[AS] alias] USING source ON condition` takes up to 16
-`WHEN [NOT] MATCHED [AND condition] THEN` clauses. A matched row can be
+`WHEN [NOT] MATCHED [BY SOURCE | BY TARGET] [AND condition] THEN`
+clauses. A matched row can be
 updated, deleted or left alone (`DO NOTHING`); an unmatched source row can
 be inserted, with or without a column list, or left alone. The first
 clause whose condition is TRUE applies. The source may be a table, view,
 derived table or join, and parameters bind in text order.
 
-MERGE is one `source LEFT JOIN target` query, so the planner's hash and
-primary-key joins apply. Every action is staged first: a target row that
-two source rows would change fails with `DB_CONSTRAINT` (a cardinality
-violation), as do primary-key, UNIQUE, NOT NULL and CHECK violations, and
-the table is left unchanged. Deletes apply before updates and inserts, so
-the statement may reuse a deleted key; constraints hold at the end of the
+```sql
+MERGE INTO stock s USING delivery d ON s.item = d.item
+WHEN MATCHED THEN UPDATE SET qty = s.qty + d.qty
+WHEN NOT MATCHED BY TARGET THEN INSERT (item, qty) VALUES (d.item, d.qty)
+WHEN NOT MATCHED BY SOURCE AND qty = 0 THEN DELETE
+WHEN NOT MATCHED BY SOURCE THEN UPDATE SET seen = false;
+```
+
+As in PostgreSQL 17 and SQL Server, `WHEN NOT MATCHED BY SOURCE` clauses
+take the target rows that no source row matches: such a row can be
+updated, deleted or left alone. Their conditions and SET values read the
+target's row alone, so a bare name is the target's column even when the
+source has one too, and a source column is refused (42703 for a bare
+name, 42P01 for a qualified one, as in PostgreSQL). `WHEN NOT MATCHED BY
+TARGET` is `WHEN NOT MATCHED`.
+
+MERGE is one `source LEFT JOIN target` query (a `FULL JOIN` when a
+clause is BY SOURCE: the rows it adds for unmatched target rows are
+those clauses' rows), so the planner's hash and primary-key joins apply.
+Every action is staged first: a target row that two source rows would
+change fails with `DB_CONSTRAINT` (a cardinality violation), as do
+primary-key, UNIQUE, NOT NULL and CHECK violations, and the table is
+left unchanged. Deletes apply before updates and inserts, so the
+statement may reuse a deleted key; constraints hold at the end of the
 statement. Omitted columns take their defaults, and an omitted integer
 primary key is generated. `db_changes()` counts inserted, updated and
 deleted rows. Merging 100,000 source rows into a 100,000-row table takes
-about 0.1 s on a laptop core.
+about 0.1 s here.
 
 ```sql
 MERGE INTO wines w USING wine_stock_changes s ON s.winename = w.winename
