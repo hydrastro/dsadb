@@ -9,7 +9,11 @@ queries, parameters and literals) are compared with a resident copy; the
 plan, and the rows and pages a selective search reads, against a scan's;
 inserts, updates and deletes in the tail, reopening, compaction and the
 integrity check; a snapshot without lexeme postings, and a reader with
-paged_secondary off, which scan.
+paged_secondary off, which scan. A COUNT of one lexeme's rows counts its
+postings when the column's keys are exact, reading one row: checked with
+two lexemes of one hash (mpmbhjf and wiyrptm), stored together (the keys
+are not exact: the rows are read) and one stored alone (the other counts
+none), past the writer's budget, and with changes in a live tail.
 """
 import importlib.util
 import os
@@ -84,6 +88,10 @@ def snapshot(folder, rng):
     keyed = os.path.join(folder, "keyed.dsix")
     resident.save_indexed(keyed)
     resident.execute("SET paged_text_postings = on")
+    resident.execute("SET paged_secondary = entries")
+    entries = os.path.join(folder, "entries.dsix")
+    resident.save_indexed(entries)
+    resident.execute("SET paged_secondary = on")
     resident.execute("SET paged_secondary_types = off")
     plain = os.path.join(folder, "untyped.dsix")
     resident.save_indexed(plain)
@@ -114,13 +122,32 @@ def snapshot(folder, rng):
     check(profile(reader, "w0")[1] >= len(data), True, "a common lexeme scans")
     reader.integrity_check()
     reader.close()
+    # A key's postings in a stripe are a list: under half the room of an
+    # entry each (paged_secondary = entries, version 22), which reads the
+    # same rows.
+    check(os.path.getsize(path) * 2 < os.path.getsize(entries), True,
+          ("lists take less room", os.path.getsize(path), os.path.getsize(entries)))
+    with open(path, "rb") as f:
+        head = f.read(8)
+    if head[:4] == b"DSIX":  # not sealed (make test-encrypted)
+        check(head[4:8], (54).to_bytes(4, "little"), "the image of lexeme posting lists")
+    with open(entries, "rb") as f:
+        head = f.read(8)
+    if head[:4] == b"DSIX":
+        check(head[4:8], (22).to_bytes(4, "little"), "the image of lexeme posting entries")
+    listed = dsadb.connect(snapshot=entries, memory_limit=1 << 28)
+    listed.execute("SET paged_secondary = on")
+    for _ in range(40):
+        q = query(rng)
+        check(rows(listed, q), rows(resident, q), ("the entries' image", q))
+    listed.integrity_check()
+    listed.close()
     # With paged_text_postings off, or without typed postings, there are
-    # no lexeme postings: a scan, over a smaller image (version 6).
-    check(os.path.getsize(keyed) < os.path.getsize(path), True, "lexeme postings take room")
+    # no lexeme postings: a scan (version 38 with lists, typed postings).
     with open(keyed, "rb") as f:
         head = f.read(8)
     if head[:4] == b"DSIX":  # not sealed (make test-encrypted)
-        check(head[4:8], (6).to_bytes(4, "little"), "the image without lexeme postings")
+        check(head[4:8], (38).to_bytes(4, "little"), "the image without lexeme postings")
     for image in (keyed, plain):
         untyped = dsadb.connect(snapshot=image, memory_limit=1 << 28)
         untyped.execute("SET paged_secondary = on")
@@ -129,6 +156,81 @@ def snapshot(folder, rng):
         untyped.integrity_check()
         untyped.close()
     resident.close()
+
+
+COUNT = "SELECT count(*) FROM docs WHERE to_tsvector('simple', body) @@ to_tsquery('simple', ?)"
+
+
+def counted(db, q):
+    """A count and the rows it read."""
+    p = db.execute("EXPLAIN ANALYZE " + COUNT, (q,))[0]
+    return db.execute(COUNT, (q,))[0][0], int(p[5])
+
+
+def counts(folder, rng):
+    data = [(i, doc(rng), i % 7) for i in range(1, 4001)]
+    cases = (("together", lambda i: " mpmbhjf" if i % 50 == 0 else " wiyrptm" if i % 70 == 0 else ""),
+             ("alone", lambda i: " mpmbhjf" if i % 50 == 0 else ""))
+    for name, extra in cases:
+        resident = dsadb.connect(memory_limit=1 << 28)
+        resident.execute("SET paged_secondary = on")
+        for sql in TABLE:
+            resident.execute(sql)
+        resident.executemany("INSERT INTO docs VALUES (?, ?, ?)", [(i, b + extra(i), n) for i, b, n in data])
+        path = os.path.join(folder, name + ".dsix")
+        resident.save_indexed(path)
+        reader = dsadb.connect(snapshot=path, memory_limit=1 << 28)
+        reader.execute("SET paged_secondary = on")
+        for q in ("w0", "w1", "w299", "rare3", "nosuch", "mpmbhjf", "wiyrptm", "w2 & w3", "w4:*", "", "!w5"):
+            want = resident.execute(COUNT, (q,))[0][0]
+            got, read = counted(reader, q)
+            check(got, want, (name, q))
+            if name == "alone" and q and q.isalnum():
+                # Exact keys: the postings counted, one row read at most.
+                check(read <= 1, True, (name, q, "rows read for a count", read))
+            elif name == "together" and q in ("mpmbhjf", "wiyrptm"):
+                # Two lexemes of one key: no key of the column is exact.
+                check(read >= want, True, (name, q, "the rows read, the keys shared", read))
+        # The statement's other shapes read rows as before.
+        for sql in (COUNT.replace("count(*)", "count(*), max(n)"), COUNT + " AND n = 3",
+                    COUNT.replace("count(*)", "count(n)")):
+            check(reader.execute(sql, ("w7",)), resident.execute(sql, ("w7",)), (name, sql))
+        reader.integrity_check()
+        reader.close()
+        resident.close()
+    # Past the writer's budget for the values it keeps, the keys are not
+    # exact: the counts read their rows.
+    resident = dsadb.connect(memory_limit=1 << 24)
+    resident.execute("SET paged_secondary = on")
+    for sql in TABLE:
+        resident.execute(sql)
+    resident.executemany("INSERT INTO docs VALUES (?, ?, ?)",
+                         [(i, " ".join("u%dx%d" % (i, k) for k in range(10)) + " w%d" % (i % 9), 0)
+                          for i in range(1, 6001)])
+    path = os.path.join(folder, "budget.dsix")
+    resident.save_indexed(path)
+    reader = dsadb.connect(snapshot=path, memory_limit=1 << 28)
+    reader.execute("SET paged_secondary = on")
+    got, read = counted(reader, "w3")
+    check(got, resident.execute(COUNT, ("w3",))[0][0], "past the budget")
+    check(read >= got, True, ("past the budget, the rows read", read))
+    reader.close()
+    resident.close()
+    # A live store's tail: counted by reading rows, the changes merged.
+    store = os.path.join(folder, "counted")
+    with dsadb.connect(live=store) as db:
+        db.execute("SET paged_secondary = on")
+        for sql in TABLE:
+            db.execute(sql)
+        db.executemany("INSERT INTO docs VALUES (?, ?, ?)", data[:2000])
+        db.vacuum_indexed()
+    with dsadb.connect(live=store) as db:
+        db.execute("UPDATE docs SET body = 'w0 w1 tail' WHERE id <= 30")
+        db.execute("DELETE FROM docs WHERE id BETWEEN 31 AND 60")
+        want = [db.execute(COUNT, (q,))[0][0] for q in ("w0", "tail", "w5")]
+    with dsadb.connect(live=store, reader=True) as db:
+        db.execute("SELECT set_config('paged_secondary', 'on', false)")
+        check([db.execute(COUNT, (q,))[0][0] for q in ("w0", "tail", "w5")], want, "counts over a tail")
 
 
 def cli(*args, sql="SELECT 1"):
@@ -187,5 +289,6 @@ def live(folder, rng):
 with tempfile.TemporaryDirectory() as work:
     rng = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 11)
     snapshot(work, rng)
+    counts(work, rng)
     live(work, rng)
 print("paged text search: %d checks passed" % checks)

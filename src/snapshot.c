@@ -1002,12 +1002,17 @@ static unsigned long lexeme_key(const char *lexeme, size_t size)
 
 /* A posting column's key words for a stored cell, ascending, each once:
  * the value's one, or a tsvector's lexemes' (none for an empty one). */
+struct key_values;
+
 typedef struct cell_keys {
     db_t *db;
     unsigned long *keys, inline_keys[32];
     size_t count, room;
     int failed;
+    struct key_values *track;      /* A writer's: the values the keys stand for. */
 } cell_keys_t;
+
+static void track_value(struct key_values *t, unsigned long key, const char *bytes, size_t size);
 
 static void add_lexeme(void *user, const char *lexeme, size_t size)
 {
@@ -1027,6 +1032,7 @@ static void add_lexeme(void *user, const char *lexeme, size_t size)
         c->room *= 2;
     }
     c->keys[c->count++] = lexeme_key(lexeme, size);
+    if (c->track) track_value(c->track, c->keys[c->count - 1], lexeme, size);
 }
 
 static int compare_key_words(const void *a, const void *b)
@@ -1038,7 +1044,8 @@ static int compare_key_words(const void *a, const void *b)
 }
 
 /* DB_OK, or the allocation's failure (*c released). */
-static db_status_t cell_keys(db_t *db, int kind, const db_value_t *cell, cell_keys_t *c)
+static db_status_t tracked_keys(db_t *db, int kind, const db_value_t *cell, cell_keys_t *c,
+                                struct key_values *track)
 {
     size_t i, n;
     int parsed;
@@ -1047,8 +1054,12 @@ static db_status_t cell_keys(db_t *db, int kind, const db_value_t *cell, cell_ke
     c->room = sizeof(c->inline_keys) / sizeof(c->inline_keys[0]);
     c->count = 0;
     c->failed = 0;
+    c->track = track;
     if (kind != POSTING_LEXEMES) {
         c->keys[c->count++] = stored_key(kind, cell);
+        if (track && (kind == POSTING_TEXT || kind == POSTING_BINARY))
+            track_value(track, c->keys[0], cell->u.basic.text.data,
+                        kind == POSTING_TEXT ? db_text_key_size(cell) : cell->u.basic.text.size);
         return DB_OK;
     }
     parsed = cell->type == DB_TEXT ?
@@ -1068,6 +1079,123 @@ static db_status_t cell_keys(db_t *db, int kind, const db_value_t *cell, cell_ke
         if (!n || c->keys[i] != c->keys[n - 1]) c->keys[n++] = c->keys[i];
     c->count = n;
     return DB_OK;
+}
+
+static db_status_t cell_keys(db_t *db, int kind, const db_value_t *cell, cell_keys_t *c)
+{
+    return tracked_keys(db, kind, cell, c, NULL);
+}
+
+/* ---- exact keys -------------------------------------------------------------
+ *
+ * A writer with posting lists tells, for each posting column, whether its
+ * keys stand for one value each (LIST_EXACT_KEYS, the table's entry at
+ * EXACT_KEY): INTEGER and DATE codes are their values; a TEXT, BYTEA or
+ * lexeme column's hashes are when no two of its values share one, which
+ * the writer sees keeping each key's first value (up to a budget), and a
+ * lexeme column holds no row whose text is no tsvector. A search may then
+ * count a key's postings rather than read their rows (db_disk_seek_text). */
+#define EXACT_KEY (U32_MAX_VALUE - 1)
+
+typedef struct key_values {
+    db_t *db;
+    unsigned long *keys;           /* Open addressing: key + 1, 0 free. */
+    size_t *offsets, *sizes;
+    char *bytes;
+    size_t count, room, used, capacity, budget;
+    int inexact;
+} key_values_t;
+
+static void key_values_free(key_values_t *t)
+{
+    db_free(t->db, t->keys);
+    db_free(t->db, t->offsets);
+    db_free(t->db, t->sizes);
+    db_free(t->db, t->bytes);
+    t->keys = NULL;
+    t->offsets = t->sizes = NULL;
+    t->bytes = NULL;
+    t->count = t->room = t->used = t->capacity = 0;
+}
+
+static void give_up(key_values_t *t)
+{
+    t->inexact = 1;
+    key_values_free(t);
+}
+
+static int key_values_grow(key_values_t *t)
+{
+    unsigned long *keys;
+    size_t *offsets, *sizes, room, i, j;
+    db_status_t saved;
+    room = t->room ? t->room * 2 : 1024;
+    if (room * (sizeof(*keys) + 2 * sizeof(size_t)) + t->capacity > t->budget) return 0;
+    saved = t->db->allocation_error;
+    keys = (unsigned long *)db_calloc(t->db, room, sizeof(*keys));
+    offsets = (size_t *)db_alloc(t->db, room * sizeof(*offsets));
+    sizes = (size_t *)db_alloc(t->db, room * sizeof(*sizes));
+    if (!keys || !offsets || !sizes) {
+        db_free(t->db, keys);
+        db_free(t->db, offsets);
+        db_free(t->db, sizes);
+        t->db->allocation_error = saved;
+        db_clear_error(t->db);
+        return 0;
+    }
+    for (i = 0; i < t->room; i++) {
+        if (!t->keys[i]) continue;
+        for (j = (size_t)((t->keys[i] * 2654435761UL) & (room - 1)); keys[j]; j = (j + 1) & (room - 1)) {}
+        keys[j] = t->keys[i];
+        offsets[j] = t->offsets[i];
+        sizes[j] = t->sizes[i];
+    }
+    db_free(t->db, t->keys);
+    db_free(t->db, t->offsets);
+    db_free(t->db, t->sizes);
+    t->keys = keys;
+    t->offsets = offsets;
+    t->sizes = sizes;
+    t->room = room;
+    return 1;
+}
+
+static void track_value(struct key_values *t, unsigned long key, const char *bytes, size_t size)
+{
+    size_t j;
+    if (!t || t->inexact) return;
+    if ((t->count + 1) * 2 > t->room && !key_values_grow(t)) { give_up(t); return; }
+    for (j = (size_t)(((key + 1) * 2654435761UL) & (t->room - 1)); t->keys[j]; j = (j + 1) & (t->room - 1))
+        if (t->keys[j] == key + 1) {
+            if (t->sizes[j] != size || (size && memcmp(t->bytes + t->offsets[j], bytes, size))) give_up(t);
+            return;
+        }
+    if (t->used + size > t->capacity) {
+        char *grown;
+        size_t capacity;
+        db_status_t saved;
+        capacity = t->capacity ? t->capacity * 2 : 4096;
+        while (capacity < t->used + size) capacity *= 2;
+        if (capacity + t->room * (sizeof(unsigned long) + 2 * sizeof(size_t)) > t->budget) { give_up(t); return; }
+        saved = t->db->allocation_error;
+        grown = (char *)db_alloc(t->db, capacity);
+        if (!grown) {
+            t->db->allocation_error = saved;
+            db_clear_error(t->db);
+            give_up(t);
+            return;
+        }
+        if (t->used) memcpy(grown, t->bytes, t->used);
+        db_free(t->db, t->bytes);
+        t->bytes = grown;
+        t->capacity = capacity;
+    }
+    if (size) memcpy(t->bytes + t->used, bytes, size);
+    t->keys[j] = key + 1;
+    t->offsets[j] = t->used;
+    t->sizes[j] = size;
+    t->used += size;
+    t->count++;
 }
 
 static void cell_keys_free(cell_keys_t *c)
@@ -1139,10 +1267,28 @@ static int index_spaces(snapshot_stream_t *s, db_table_t *table, unsigned long r
  * consecutive keys share two bookmarks. Store the start under the last
  * key, so lower_bound finds the covering run even for a sparse keyspace.
  * Never cross a block boundary. Only one unfinished run is buffered. */
+/* A posting as a writer with posting lists keeps it until its table's rows
+ * are written: its tree key (namespace above, suffix below), the row's
+ * place in the stream, its primary key, its ID above its slot. */
+typedef struct posting_record {
+    unsigned long key, position, primary, id_slot;
+} posting_record_t;
+
+/* The postings of a table being written as lists: sorted runs of the
+ * memory buffer, past the first spilled to temporary files. */
+typedef struct posting_buffer {
+    posting_record_t *records;
+    size_t count, room;
+    FILE **runs;
+    size_t run_count, run_room;
+} posting_buffer_t;
+
 typedef struct index_builder {
     unsigned long block[6], run[6], meta[6], last_key;
     int sparse;
     secondary_map_t secondary;
+    posting_buffer_t postings;
+    struct key_values *values;     /* Per posting column, with lists (exact keys). */
     /* 64-bit keys: runs keep to one high half, a group whose namespaces
      * (forward and reverse) the directory names; the last one used. */
     int key64;
@@ -1150,15 +1296,99 @@ typedef struct index_builder {
     int group_known;
 } index_builder_t;
 
+static int lexeme_postings(const secondary_map_t *map);
+
 static void start_index(snapshot_stream_t *s, db_table_t *table, unsigned long rows,
                         int sparse, index_builder_t *b)
 {
+    size_t room;
     memset(b, 0, sizeof(*b));
     b->sparse = sparse;
     b->key64 = key64_output(s, table);
     if (s->status != DB_OK) return;
-    if (!index_spaces(s, table, rows, s->append_store != NULL || s->rebuilding, &b->secondary))
+    if (!index_spaces(s, table, rows, s->append_store != NULL || s->rebuilding, &b->secondary)) {
         s->status = db_fail(s->db, DB_LIMIT, 0, "indexed namespace limit exceeded");
+        return;
+    }
+    if (!b->secondary.count || !db_isnap_lists(s->index)) return;
+    {
+        /* The values of hash-keyed columns, within an eighth of the memory
+         * left among them, for exact keys. */
+        size_t i;
+        db_status_t saved;
+        saved = s->db->allocation_error;
+        b->values = (key_values_t *)db_calloc(s->db, b->secondary.count, sizeof(key_values_t));
+        if (!b->values) {
+            s->db->allocation_error = saved;
+            db_clear_error(s->db);
+        }
+        for (i = 0; b->values && i < b->secondary.count; i++) {
+            b->values[i].db = s->db;
+            b->values[i].budget = db_memory_room(s->db) / 8 / b->secondary.count;
+        }
+    }
+    if (!rows) return;
+    /* Posting lists: a buffer of a quarter of the memory left (at most a
+     * million postings), sorted runs spilled past it. Without one each
+     * posting is an entry of its own, as lists allow. */
+    room = db_memory_room(s->db) / 4 / sizeof(posting_record_t);
+    if (room > 1048576) room = 1048576;
+    if (room > (size_t)rows * b->secondary.count && !lexeme_postings(&b->secondary))
+        room = (size_t)rows * b->secondary.count;
+    if (room < 64) return;
+    {
+        db_status_t saved;
+        saved = s->db->allocation_error;
+        b->postings.records = (posting_record_t *)db_alloc(s->db, room * sizeof(posting_record_t));
+        if (!b->postings.records) {
+            s->db->allocation_error = saved;
+            db_clear_error(s->db);
+            return;
+        }
+    }
+    b->postings.room = room;
+}
+
+static int compare_posting_records(const void *a, const void *b)
+{
+    unsigned long x, y;
+    x = ((const posting_record_t *)a)->key;
+    y = ((const posting_record_t *)b)->key;
+    return (x > y) - (x < y);
+}
+
+static void free_postings(posting_buffer_t *p, db_t *db)
+{
+    size_t i;
+    for (i = 0; i < p->run_count; i++) fclose(p->runs[i]);
+    db_free(db, p->runs);
+    db_free(db, p->records);
+    memset(p, 0, sizeof(*p));
+}
+
+/* The buffer, sorted, as a run in a temporary file. */
+static db_status_t spill_postings(snapshot_stream_t *s, posting_buffer_t *p)
+{
+    FILE *f;
+    if (p->run_count == p->run_room) {
+        FILE **grown;
+        grown = (FILE **)db_alloc(s->db, (p->run_room * 2 + 8) * sizeof(*grown));
+        if (!grown) return db_alloc_error(s->db);
+        if (p->run_count) memcpy(grown, p->runs, p->run_count * sizeof(*grown));
+        db_free(s->db, p->runs);
+        p->runs = grown;
+        p->run_room = p->run_room * 2 + 8;
+    }
+    qsort(p->records, p->count, sizeof(*p->records), compare_posting_records);
+    f = tmpfile();
+    if (!f) return db_fail(s->db, DB_IO, 0, "a temporary file for postings could not be made");
+    if (fwrite(p->records, sizeof(*p->records), p->count, f) != p->count || fflush(f) || fseek(f, 0L, SEEK_SET)) {
+        fclose(f);
+        return db_fail(s->db, DB_IO, 0, "postings could not be written to a temporary file");
+    }
+    p->runs[p->run_count++] = f;
+    p->count = 0;
+    return DB_OK;
 }
 
 static void write_postings(snapshot_stream_t *s, index_builder_t *b, const db_value_t *row,
@@ -1167,25 +1397,273 @@ static void write_postings(snapshot_stream_t *s, index_builder_t *b, const db_va
     unsigned long v[6], space, key;
     size_t i;
     const db_value_t *cell;
+    posting_buffer_t *p;
     index_position(v, start);
     v[2] = id;
     v[3] = at;
     v[4] = primary;
     v[5] = 0;
+    p = &b->postings;
     for (i = 0; i < b->secondary.count; i++) {
         cell_keys_t keys;
         size_t k;
         cell = row + b->secondary.columns[i];
         if (cell->type == DB_NULL) continue;
-        s->status = cell_keys(s->db, b->secondary.kinds[i], cell, &keys);
+        s->status = tracked_keys(s->db, b->secondary.kinds[i], cell, &keys, b->values ? &b->values[i] : NULL);
+        if (s->status == DB_OK && b->values && b->secondary.kinds[i] == POSTING_LEXEMES && keys.count &&
+            keys.keys[0] == LEXEME_NONE)
+            give_up(&b->values[i]);
         for (k = 0; s->status == DB_OK && k < keys.count; k++) {
             db_posting_key(&b->secondary.layout, i, keys.keys[k], at, &space, &key);
-            s->status = db_isnap_put(s->index, space, key, v);
-            b->meta[5]++;
+            if (!p->room) {
+                b->meta[5]++;
+                s->status = db_isnap_put(s->index, space, key, v);
+                continue;
+            }
+            /* With lists: kept, the buffer a sorted run when it is full. */
+            if (p->count == p->room) s->status = spill_postings(s, p);
+            if (s->status != DB_OK) break;
+            p->records[p->count].key = ((space << 16) << 16) | key;
+            p->records[p->count].position = (unsigned long)start;
+            p->records[p->count].primary = primary;
+            p->records[p->count++].id_slot = ((id << 16) << 16) | at;
         }
         cell_keys_free(&keys);
         if (s->status != DB_OK) return;
     }
+}
+
+/* ---- posting lists --------------------------------------------------------
+ *
+ * A writer with posting lists (db_isnap_lists) keeps a table's postings
+ * and writes them sorted once its rows are written: a key of one posting
+ * in a stripe as one entry, as before; a key of more as entries of up to
+ * LIST_POSTINGS each, at their first posting's place, whose words name a
+ * list on the index's list pages (db_isnap_list_write): its page, offset,
+ * number of postings and bytes, its last slot, and LIST_MARK with flags
+ * above it. The list holds each posting's slot, place, ID and primary
+ * key as varints, the first's whole and then each one's difference from
+ * the one before, as the flags allow: LIST_SLOT_IDS when every ID is its
+ * slot plus one (no IDs), LIST_SLOT_KEYS when the primary keys step as
+ * the slots do and LIST_SAME_KEYS when they are all the first's (none
+ * past the first, as for a table without one). The table's meta word 5
+ * counts the entries, not the postings. */
+#define LIST_MARK 1UL
+#define LIST_SLOT_IDS 1UL
+#define LIST_SLOT_KEYS 2UL
+#define LIST_SAME_KEYS 4UL
+#define LIST_POSTINGS 4096
+
+/* What reading a row costs, in a WHERE instruction's: by its posting
+ * (DB_SEEK_ROW_COST), and in a scan (DB_SCAN_ROW_COST). A seek whose
+ * postings are more rows than a scan would read for the same scans
+ * instead (seek_limit). */
+#ifndef DB_SEEK_ROW_COST
+#define DB_SEEK_ROW_COST 24
+#endif
+#ifndef DB_SCAN_ROW_COST
+#define DB_SCAN_ROW_COST 6
+#endif
+
+static size_t put_varint(unsigned char *out, unsigned long v)
+{
+    size_t n;
+    for (n = 0; v >= 128; n++) {
+        out[n] = (unsigned char)(v | 128);
+        v >>= 7;
+    }
+    out[n++] = (unsigned char)v;
+    return n;
+}
+
+/* A difference modulo 2^64, small when it is small either way. */
+static unsigned long zigzag(unsigned long delta)
+{
+    return (delta & KEY64_SIGN) ? ~(delta << 1) : delta << 1;
+}
+
+static unsigned long unzigzag(unsigned long v)
+{
+    return (v & 1) ? ~(v >> 1) : v >> 1;
+}
+
+static unsigned long record_id(const posting_record_t *r)
+{
+    return (r->id_slot >> 16) >> 16;
+}
+
+static unsigned long record_slot(const posting_record_t *r)
+{
+    return r->id_slot & U32_MAX_VALUE;
+}
+
+/* Up to LIST_POSTINGS of one key's postings in a stripe, in slot order:
+ * an entry of one, or a list and its entry. */
+static void emit_postings(snapshot_stream_t *s, index_builder_t *b, const posting_record_t *r, size_t n)
+{
+    unsigned char bytes[1024];
+    unsigned long v[6], flags, page, offset, at_page, at_offset, total;
+    size_t i, used;
+    int started;
+    bytes[0] = 0;
+    b->meta[5]++;
+    if (n == 1) {
+        index_position(v, (size_t)r->position);
+        v[2] = record_id(r);
+        v[3] = record_slot(r);
+        v[4] = r->primary;
+        v[5] = 0;
+        s->status = db_isnap_put(s->index, (r->key >> 16) >> 16, r->key & U32_MAX_VALUE, v);
+        return;
+    }
+    flags = LIST_SLOT_IDS | LIST_SLOT_KEYS | LIST_SAME_KEYS;
+    for (i = 0; i < n; i++) {
+        if (record_id(&r[i]) != record_slot(&r[i]) + 1) flags &= ~LIST_SLOT_IDS;
+        if (i && r[i].primary - r[i - 1].primary != record_slot(&r[i]) - record_slot(&r[i - 1]))
+            flags &= ~LIST_SLOT_KEYS;
+        if (r[i].primary != r->primary) flags &= ~LIST_SAME_KEYS;
+    }
+    if (flags & LIST_SLOT_KEYS) flags &= ~LIST_SAME_KEYS;
+    used = 0;
+    total = 0;
+    started = 0;
+    page = offset = 0;
+    for (i = 0; i < n; i++) {
+        if (sizeof(bytes) - used < 48) {
+            s->status = db_isnap_list_write(s->index, bytes, used, &at_page, &at_offset);
+            if (s->status != DB_OK) return;
+            if (!started) { page = at_page; offset = at_offset; started = 1; }
+            total += used;
+            used = 0;
+        }
+        if (!i) {
+            used += put_varint(bytes + used, record_slot(r));
+            used += put_varint(bytes + used, r->position);
+            if (!(flags & LIST_SLOT_IDS)) used += put_varint(bytes + used, record_id(r));
+            used += put_varint(bytes + used, r->primary);
+            continue;
+        }
+        used += put_varint(bytes + used, record_slot(&r[i]) - record_slot(&r[i - 1]));
+        used += put_varint(bytes + used, r[i].position - r[i - 1].position);
+        if (!(flags & LIST_SLOT_IDS)) used += put_varint(bytes + used, record_id(&r[i]) - record_id(&r[i - 1]));
+        if (!(flags & (LIST_SLOT_KEYS | LIST_SAME_KEYS)))
+            used += put_varint(bytes + used, zigzag(r[i].primary - r[i - 1].primary));
+    }
+    s->status = db_isnap_list_write(s->index, bytes, used, &at_page, &at_offset);
+    if (s->status != DB_OK) return;
+    if (!started) { page = at_page; offset = at_offset; }
+    total += used;
+    v[0] = page;
+    v[1] = offset;
+    v[2] = n;
+    v[3] = total;
+    v[4] = record_slot(&r[n - 1]);
+    v[5] = LIST_MARK | (flags << 8);
+    s->status = db_isnap_put(s->index, (r->key >> 16) >> 16, r->key & U32_MAX_VALUE, v);
+}
+
+/* Sorted postings: each key's in a stripe, the same tree key above the
+ * stripe's slot bits (mask), in entries of up to LIST_POSTINGS. */
+static void emit_sorted(snapshot_stream_t *s, index_builder_t *b, const posting_record_t *r, size_t n)
+{
+    unsigned long mask;
+    size_t i, j;
+    mask = b->secondary.layout.width - 1;
+    for (i = 0; i < n && s->status == DB_OK; i = j) {
+        for (j = i + 1; j < n && j - i < LIST_POSTINGS && (r[j].key & ~mask) == (r[i].key & ~mask); j++) {}
+        emit_postings(s, b, r + i, j - i);
+    }
+}
+
+/* The next record of each run, for the merge: a few at a time. */
+typedef struct run_reader {
+    FILE *file;
+    posting_record_t records[64];
+    size_t at, count;
+} run_reader_t;
+
+static int run_fill(run_reader_t *r)
+{
+    r->count = fread(r->records, sizeof(*r->records), sizeof(r->records) / sizeof(r->records[0]), r->file);
+    r->at = 0;
+    return r->count != 0;
+}
+
+/* The runs merged in key order into the buffer's records, a key's group
+ * (up to LIST_POSTINGS) at a time. */
+static void merge_runs(snapshot_stream_t *s, index_builder_t *b)
+{
+    posting_buffer_t *p;
+    run_reader_t *readers;
+    size_t i, live, best, group;
+    unsigned long mask;
+    p = &b->postings;
+    mask = b->secondary.layout.width - 1;
+    readers = (run_reader_t *)db_alloc(s->db, p->run_count * sizeof(*readers));
+    if (!readers) { s->status = db_alloc_error(s->db); return; }
+    live = 0;
+    for (i = 0; i < p->run_count; i++) {
+        readers[i].file = p->runs[i];
+        if (run_fill(&readers[i])) live++;
+        else if (ferror(p->runs[i])) s->status = db_fail(s->db, DB_IO, 0, "postings could not be read back");
+    }
+    group = 0;
+    while (live && s->status == DB_OK) {
+        best = p->run_count;
+        for (i = 0; i < p->run_count; i++)
+            if (readers[i].count && (best == p->run_count ||
+                readers[i].records[readers[i].at].key < readers[best].records[readers[best].at].key))
+                best = i;
+        if (group && (group == LIST_POSTINGS || group == p->room ||
+            (p->records[0].key & ~mask) != (readers[best].records[readers[best].at].key & ~mask))) {
+            emit_postings(s, b, p->records, group);
+            group = 0;
+            if (s->status != DB_OK) break;
+        }
+        p->records[group++] = readers[best].records[readers[best].at++];
+        if (readers[best].at == readers[best].count && !run_fill(&readers[best])) {
+            if (ferror(readers[best].file)) s->status = db_fail(s->db, DB_IO, 0, "postings could not be read back");
+            live--;
+        }
+    }
+    if (group && s->status == DB_OK) emit_postings(s, b, p->records, group);
+    db_free(s->db, readers);
+}
+
+/* A table's postings once its rows are written: sorted, from the runs
+ * when the buffer spilled, then written; an indexed table's exact keys. */
+static void flush_postings(snapshot_stream_t *s, index_builder_t *b, int indexed)
+{
+    posting_buffer_t *p;
+    size_t i;
+    p = &b->postings;
+    if (indexed && s->status == DB_OK && b->secondary.count && db_isnap_lists(s->index)) {
+        unsigned long v[6];
+        memset(v, 0, sizeof(v));
+        for (i = 0; i < b->secondary.count && i < 64; i++) {
+            int kind;
+            kind = b->secondary.kinds[i];
+            if (kind == POSTING_INTEGER || kind == POSTING_DATE ||
+                ((kind == POSTING_TEXT || kind == POSTING_BINARY || kind == POSTING_LEXEMES) &&
+                 b->values && !b->values[i].inexact))
+                v[i / 32] |= 1UL << (i % 32);
+        }
+        s->status = db_isnap_put(s->index, s->space + 1, EXACT_KEY, v);
+    }
+    for (i = 0; b->values && i < b->secondary.count; i++) key_values_free(&b->values[i]);
+    db_free(s->db, b->values);
+    b->values = NULL;
+    if (!p->room) return;
+    if (s->status == DB_OK && !p->run_count) {
+        qsort(p->records, p->count, sizeof(*p->records), compare_posting_records);
+        emit_sorted(s, b, p->records, p->count);
+    } else if (s->status == DB_OK) {
+        if (p->count) s->status = spill_postings(s, p);
+        if (s->status == DB_OK) merge_runs(s, b);
+    }
+    if (s->status == DB_OK) s->status = db_isnap_list_close(s->index);
+    else (void)db_isnap_list_close(s->index);
+    free_postings(p, s->db);
 }
 
 /* A 64-bit key's group: the directory, keyed by the key's high half in
@@ -1539,6 +2017,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         }
     }
     db_row_holder_release(s->db, &s->held);
+    if (packed) flush_postings(s, &builder, !unindexed);
     if (packed && unindexed && s->status == DB_OK) {
         descriptor[0] = descriptor[1] = descriptor[2] = descriptor[3] = UNINDEXED;
         descriptor[4] = live;
@@ -2223,6 +2702,7 @@ typedef struct db_disk_table {
     unsigned long base_slots, base_last;
     int key64;                     /* BIGINT keys of 64 bits in groups (key64_run). */
     unsigned long key_groups;
+    unsigned long exact_keys[2];   /* With lists: the posting columns of exact keys (EXACT_KEY). */
     live_overlay_t *tail;
     int explicit_ids;
     size_t start, end;            /* Logical byte interval of indexed rows. */
@@ -2325,6 +2805,17 @@ typedef struct posting_changes {
     int coded;
 } posting_changes_t;
 
+/* A posting list being read (emit_postings): where its bytes go on, a
+ * window of them, the postings left, its stripe's first slot, flags, and
+ * the last posting read as six words. */
+typedef struct posting_list {
+    unsigned long page, offset, bytes, left, base, flags, final;
+    unsigned long last[6];
+    size_t at, size;
+    int head;                      /* Its first posting comes next. */
+    unsigned char window[256];
+} posting_list_t;
+
 typedef struct db_disk_scan {
     snapshot_stream_t stream;
     size_t range;
@@ -2362,6 +2853,8 @@ typedef struct db_disk_scan {
     /* The last row's buffer, its cells clear, for the next row when the
      * consumer leaves rows to the cursor (page_own off). */
     db_value_t *spare;
+    /* The posting list being read, made when the first is met. */
+    posting_list_t *list;
 } db_disk_scan_t;
 
 static struct db_paged_shadow *shadow_of(const db_t *db);
@@ -2527,6 +3020,15 @@ static void open_indexed_table(snapshot_stream_t *s, db_table_t *table,
     disk->key64 = db_isnap_key64(s->index) && wide_table(table);
     s->status = db_isnap_get(s->index, s->space, 1, disk->meta);
     if (s->status != DB_OK) return;
+    disk->exact_keys[0] = disk->exact_keys[1] = 0;
+    if (db_isnap_lists(s->index) && disk->secondary.count) {
+        unsigned long exact[6];
+        s->status = db_isnap_get(s->index, s->space + 1, EXACT_KEY, exact);
+        if (s->status != DB_OK) return;
+        disk->exact_keys[0] = exact[0];
+        disk->exact_keys[1] = exact[1];
+        s->entries++;
+    }
     if (disk->key64) {
         unsigned long groups[6];
         s->status = db_isnap_get(s->index, s->space + 1, U32_MAX_VALUE, groups);
@@ -3154,6 +3656,7 @@ void db_disk_close(db_stmt_t *s)
     db_free(s->db, scan->reverse);
     db_free(s->db, scan->intervals);
     db_free(s->db, scan->batch);
+    db_free(s->db, scan->list);
     db_free(s->db, scan);
     s->disk_scan = NULL;
 }
@@ -4057,6 +4560,81 @@ static int coded_changes(db_stmt_t *s, db_disk_scan_t *scan)
     return 1;
 }
 
+static db_status_t count_postings(db_stmt_t *s, db_disk_scan_t *scan, unsigned long key, unsigned long limit,
+                                  unsigned long *count);
+static int counts_matches(const db_stmt_t *s);
+static int equality_alone(const db_stmt_t *s);
+static int range_alone(const db_stmt_t *s);
+static unsigned long seek_limit(const db_stmt_t *s);
+static int list_entry(const db_disk_table_t *disk, const unsigned long *words);
+static db_status_t list_corrupt(db_stmt_t *s);
+static db_status_t next_posting(db_stmt_t *s, db_disk_scan_t *scan, size_t ordinal, unsigned long encoded,
+                                unsigned long *next, unsigned long *v);
+static db_status_t read_indexed_point(db_stmt_t *s, db_disk_scan_t *scan, const db_value_t **out);
+
+/* Whether a statement may count a posting column's matches from its
+ * postings: COUNT of them alone, its WHERE the condition the postings
+ * answer (alone), the column's keys exact (EXACT_KEY), the table
+ * unchanged since its base. */
+static int counts_postings(const db_stmt_t *s, size_t ordinal, int alone)
+{
+    const db_disk_table_t *disk;
+    disk = s->table->disk;
+    return alone && counts_matches(s) && ordinal < 64 && ((disk->exact_keys[ordinal / 32] >> (ordinal % 32)) & 1) &&
+           (!disk->tail || !db_tail_count(disk->tail->rows)) && !disk_edit_count(disk) && !s->table->holes &&
+           disk->slots == disk->base_slots;
+}
+
+/* COUNT of an equality's rows from its key's postings: an exact code is
+ * the value's; a hash is one stored value's, whose first row tells
+ * whether it is the query's. */
+static db_status_t count_value(db_stmt_t *s, db_disk_scan_t *scan, int exact, unsigned long key,
+                               const db_value_t *value, unsigned long *count)
+{
+    unsigned long next, v[6];
+    const db_value_t *row, *cell;
+    db_status_t status;
+    int kind;
+    kind = secondary_kind(s->table, s->page_secondary_column);
+    if ((kind == POSTING_INTEGER || kind == POSTING_DATE) && !exact) return DB_DONE;
+    if (kind != POSTING_INTEGER && kind != POSTING_DATE && kind != POSTING_TEXT && kind != POSTING_BINARY)
+        return DB_DONE;
+    /* An INTEGER's code is its low 32 bits; a DATE's days past
+     * CODE_DAYS share the end codes. */
+    if (kind == POSTING_INTEGER && (value->u.basic.integer < CODE_MIN || value->u.basic.integer > CODE_MAX))
+        return DB_DONE;
+    if (kind == POSTING_DATE && (value->u.temporal.day - CODE_EPOCH_DAY >= CODE_DAYS ||
+                                 value->u.temporal.day - CODE_EPOCH_DAY <= -CODE_DAYS))
+        return DB_DONE;
+    status = count_postings(s, scan, key, (unsigned long)-1, count);
+    if (status != DB_OK || !*count || kind == POSTING_INTEGER || kind == POSTING_DATE) return status;
+    ds_pbtree_iter_destroy(&scan->walk.iter);
+    memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+    scan->posting_space = (unsigned long)-1;
+    next = 0;
+    status = next_posting(s, scan, scan->posting_ordinal, key, &next, v);
+    if (status == DB_DONE || (status == DB_CORRUPT && s->db->error.code != DB_CORRUPT))
+        return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+    if (status != DB_ROW) return status;
+    scan->stream.db = s->db;
+    scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
+    memcpy(scan->target, v, sizeof(v));
+    status = read_indexed_point(s, scan, &row);
+    if (status != DB_ROW) return status;
+    cell = row + s->page_secondary_column;
+    if (cell->type == DB_NULL || stored_key(kind, cell) != key)
+        return db_fail(s->db, DB_CORRUPT, 0, "secondary posting does not match stored row");
+    /* The stored value against the query's, as the posting codes read
+     * them: a TEXT's bytes without a CHAR's padding, a BYTEA's bytes. */
+    if (value->type != cell->type ||
+        (kind == POSTING_TEXT ? db_text_key_size(value) != db_text_key_size(cell) ||
+                                memcmp(value->u.basic.text.data, cell->u.basic.text.data, db_text_key_size(cell))
+                              : value->u.basic.text.size != cell->u.basic.text.size ||
+                                memcmp(value->u.basic.text.data, cell->u.basic.text.data, cell->u.basic.text.size)))
+        *count = 0;
+    return DB_OK;
+}
+
 db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
 {
     db_disk_scan_t *scan;
@@ -4067,12 +4645,129 @@ db_status_t db_disk_seek_secondary(db_stmt_t *s, const db_value_t *value)
     status = secondary_open(s, &scan);
     if (status != DB_OK || !scan) return status;
     scan->posting_key = code_key(code);
+    if (counts_postings(s, scan->posting_ordinal, equality_alone(s))) {
+        /* COUNT of the value's rows: its postings' number. */
+        unsigned long n;
+        s->disk_scan = scan;
+        status = count_value(s, scan, exact, scan->posting_key, value, &n);
+        if (status != DB_DONE) {
+            db_disk_close(s);
+            if (status != DB_OK) return status;
+            s->covered_count += (size_t)n;
+            s->scan_end = s->scan_first;
+            return DB_OK;
+        }
+        db_clear_error(s->db);
+        s->disk_scan = NULL;
+        ds_pbtree_iter_destroy(&scan->walk.iter);
+        memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+        scan->posting_space = (unsigned long)-1;
+    }
+    if (db_isnap_lists(s->table->disk->index)) {
+        /* Past seek_limit, a scan reads faster. */
+        unsigned long n, limit;
+        limit = seek_limit(s);
+        s->disk_scan = scan;
+        status = count_postings(s, scan, scan->posting_key, limit + 1, &n);
+        if (status != DB_OK || n > limit) {
+            db_disk_close(s);
+            return status;
+        }
+        s->disk_scan = NULL;
+        ds_pbtree_iter_destroy(&scan->walk.iter);
+        memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+        scan->posting_space = (unsigned long)-1;
+    }
     if (!coded_changes(s, scan)) {
         db_free(s->db, scan);
         return DB_OK;
     }
     s->disk_scan = scan;
     return DB_OK;
+}
+
+/* The most postings a seek reads rows by before a scan costs less: the
+ * scan tests the WHERE on every row, the seek on the rows its postings
+ * name, each read by itself. */
+static unsigned long seek_limit(const db_stmt_t *s)
+{
+    unsigned long rows, test;
+    rows = s->table->disk->secondary.layout.rows;
+    test = s->predicate ? (unsigned long)ds_vec_size(&s->predicate->code) : 0;
+    return rows / (DB_SEEK_ROW_COST + test) * (DB_SCAN_ROW_COST + test);
+}
+
+/* The postings within the scan's intervals, their number counted up to
+ * past limit: a list counts by its entry's word, unread. */
+static db_status_t count_intervals(db_stmt_t *s, db_disk_scan_t *scan, unsigned long limit, unsigned long *count)
+{
+    const db_postings_t *p;
+    unsigned long base, mask, space, key, end_space, end_key, found, found_space, words[6];
+    size_t k;
+    db_status_t status;
+    p = &s->table->disk->secondary.layout;
+    mask = p->width - 1;
+    *count = 0;
+    status = DB_OK;
+    for (base = 0; base < p->rows && *count <= limit && status == DB_OK; base += p->width)
+        for (k = 0; k < scan->interval_count && *count <= limit && status == DB_OK; k++) {
+            db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k], base, &space, &key);
+            db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k + 1], base + mask, &end_space, &end_key);
+            ds_pbtree_iter_destroy(&scan->walk.iter);
+            memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+            while (*count <= limit) {
+                if (DB_INTERRUPTED(s->db)) {
+                    status = DB_CANCELLED;
+                    break;
+                }
+                status = db_isnap_entry(s->table->disk->index, &scan->walk, space, key, end_space + 1, &found_space,
+                                        &found, words);
+                if (status != DB_OK) break;
+                if (found_space == end_space && found > end_key) {
+                    status = DB_DONE;
+                    break;
+                }
+                if (!list_entry(s->table->disk, words)) (*count)++;
+                else if (words[2] < 2) {
+                    status = list_corrupt(s);
+                    break;
+                } else *count += words[2];
+                if (found != U32_MAX_VALUE) {
+                    space = found_space;
+                    key = found + 1;
+                } else if (found_space < end_space) {
+                    space = found_space + 1;
+                    key = 0;
+                } else {
+                    status = DB_DONE;
+                    break;
+                }
+            }
+            if (status == DB_DONE) status = DB_OK;
+        }
+    ds_pbtree_iter_destroy(&scan->walk.iter);
+    memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+    scan->posting_space = (unsigned long)-1;
+    return status;
+}
+
+/* Whether the intervals' postings are the rows their condition holds
+ * for: an INTEGER's codes are its values; a DATE's are, but for the end
+ * codes that the days past CODE_DAYS share, which no end may reach. */
+static int exact_intervals(const db_stmt_t *s, const db_disk_scan_t *scan)
+{
+    size_t k;
+    long code;
+    int kind;
+    kind = secondary_kind(s->table, s->page_secondary_column);
+    if (kind == POSTING_INTEGER) return 1;
+    if (kind != POSTING_DATE) return 0;
+    for (k = 0; k < 2 * scan->interval_count; k++) {
+        code = (long)(scan->intervals[k] ^ KEY_SIGN);
+        if (code >= (long)KEY_SIGN) code -= (long)KEY_SIGN * 2;
+        if (code != CODE_MIN && code != CODE_MAX && (code >= CODE_DAYS - 1 || code <= 1 - CODE_DAYS)) return 0;
+    }
+    return 1;
 }
 
 /* A range or an IN list: each stripe's postings within the intervals,
@@ -4113,7 +4808,146 @@ db_status_t db_disk_seek_secondary_intervals(db_stmt_t *s, const unsigned long *
         return DB_OK;
     }
     s->disk_scan = scan;
+    if (db_isnap_lists(s->table->disk->index)) {
+        /* Lists count the intervals' postings by their entries: COUNT of
+         * exact ones is that; past seek_limit, a scan reads faster. */
+        unsigned long n, limit;
+        int exact;
+        exact = counts_postings(s, scan->posting_ordinal, range_alone(s)) && exact_intervals(s, scan);
+        limit = exact ? (unsigned long)-1 : seek_limit(s);
+        status = count_intervals(s, scan, limit, &n);
+        if (status != DB_OK || exact || n > limit) db_disk_close(s);
+        if (status != DB_OK) return status;
+        if (exact) {
+            s->covered_count += (size_t)n;
+            s->scan_end = s->scan_first;
+        }
+    }
     return DB_OK;
+}
+
+/* ---- reading posting lists --------------------------------------------- */
+
+static int list_entry(const db_disk_table_t *disk, const unsigned long *words)
+{
+    return words[5] != 0 && db_isnap_lists(disk->index);
+}
+
+static db_status_t list_corrupt(db_stmt_t *s)
+{
+    return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot posting list");
+}
+
+static db_status_t list_varint(db_stmt_t *s, db_disk_scan_t *scan, posting_list_t *l, unsigned long *out)
+{
+    unsigned long v;
+    unsigned shift;
+    db_status_t status;
+    v = 0;
+    for (shift = 0; shift < 64; shift += 7) {
+        unsigned char c;
+        if (l->at == l->size) {
+            size_t n;
+            if (!l->bytes) return list_corrupt(s);
+            n = l->bytes < sizeof(l->window) ? (size_t)l->bytes : sizeof(l->window);
+            status = db_isnap_list_read(s->table->disk->index, &scan->walk, &l->page, &l->offset, l->window, n);
+            if (status != DB_OK) return status;
+            l->bytes -= n;
+            l->at = 0;
+            l->size = n;
+        }
+        c = l->window[l->at++];
+        v |= (unsigned long)(c & 127) << shift;
+        if (!(c & 128)) {
+            *out = v;
+            return DB_OK;
+        }
+    }
+    return list_corrupt(s);
+}
+
+/* The list an entry names, whose first posting is at slot first. */
+static db_status_t list_open(db_stmt_t *s, db_disk_scan_t *scan, const unsigned long *words, unsigned long first)
+{
+    const db_postings_t *p;
+    posting_list_t *l;
+    p = &s->table->disk->secondary.layout;
+    if (!scan->list) {
+        scan->list = (posting_list_t *)db_alloc(s->db, sizeof(*scan->list));
+        if (!scan->list) return db_alloc_error(s->db);
+    }
+    l = scan->list;
+    if ((words[5] & 255) != LIST_MARK || words[2] < 2 || words[2] > LIST_POSTINGS || !words[3] ||
+        words[4] >= p->rows || first > words[4] || (first & ~(p->width - 1)) != (words[4] & ~(p->width - 1)))
+        return list_corrupt(s);
+    l->page = words[0];
+    l->offset = words[1];
+    l->left = words[2];
+    l->bytes = words[3];
+    l->final = words[4];
+    l->flags = words[5] >> 8;
+    l->base = first & ~(p->width - 1);
+    l->at = l->size = 0;
+    l->head = 1;
+    memset(l->last, 0, sizeof(l->last));
+    l->last[3] = first;
+    return DB_OK;
+}
+
+/* The list's next posting as six words in v; DB_DONE after its last, whose
+ * slot the entry names and after which no byte is left. */
+static db_status_t list_next(db_stmt_t *s, db_disk_scan_t *scan, unsigned long *v)
+{
+    posting_list_t *l;
+    unsigned long first[4], delta, step;
+    db_status_t status;
+    l = scan->list;
+    if (!l || !l->left) return DB_DONE;
+    if (l->head) {
+        l->head = 0;
+        status = list_varint(s, scan, l, &first[0]);
+        if (status == DB_OK) status = list_varint(s, scan, l, &first[1]);
+        if (status == DB_OK && !(l->flags & LIST_SLOT_IDS)) status = list_varint(s, scan, l, &first[2]);
+        else first[2] = first[0] + 1;
+        if (status == DB_OK) status = list_varint(s, scan, l, &first[3]);
+        if (status != DB_OK) return status;
+        if (first[0] != l->last[3]) return list_corrupt(s);
+        index_position(l->last, (size_t)first[1]);
+        l->last[2] = first[2];
+        l->last[3] = first[0];
+        l->last[4] = first[3];
+        l->last[5] = 0;
+    } else {
+        unsigned long position;
+        position = l->last[0] * PAYLOAD_BYTES + l->last[1];
+        status = list_varint(s, scan, l, &step);
+        if (status != DB_OK) return status;
+        if (!step || l->last[3] + step < l->last[3]) return list_corrupt(s);
+        l->last[3] += step;
+        status = list_varint(s, scan, l, &delta);
+        if (status != DB_OK) return status;
+        if (!delta) return list_corrupt(s);
+        index_position(l->last, (size_t)(position + delta));
+        if (!(l->flags & LIST_SLOT_IDS)) {
+            status = list_varint(s, scan, l, &delta);
+            if (status != DB_OK) return status;
+            if (!delta) return list_corrupt(s);
+            l->last[2] += delta;
+        } else l->last[2] = l->last[3] + 1;
+        if (l->flags & LIST_SLOT_KEYS) l->last[4] += step;
+        else if (!(l->flags & LIST_SAME_KEYS)) {
+            status = list_varint(s, scan, l, &delta);
+            if (status != DB_OK) return status;
+            l->last[4] += unzigzag(delta);
+        }
+    }
+    if ((l->last[3] & ~(s->table->disk->secondary.layout.width - 1)) != l->base ||
+        l->last[3] >= s->table->disk->secondary.layout.rows || l->last[3] > l->final)
+        return list_corrupt(s);
+    l->left--;
+    if (!l->left && (l->last[3] != l->final || l->bytes || l->at != l->size)) return list_corrupt(s);
+    memcpy(v, l->last, sizeof(l->last));
+    return DB_ROW;
 }
 
 static db_status_t posting_lower(void *arg, unsigned long space, unsigned long key,
@@ -4132,6 +4966,48 @@ static db_status_t posting_lower(void *arg, unsigned long space, unsigned long k
         scan->posting_space = space;
     }
     return db_isnap_advance(s->table->disk->index, space, key, found, words, &scan->walk);
+}
+
+/* The key's next base posting from slot *next on, as db_posting_next
+ * finds it, a list's postings in turn (the scan's list). */
+static db_status_t next_posting(db_stmt_t *s, db_disk_scan_t *scan, size_t ordinal, unsigned long encoded,
+                                unsigned long *next, unsigned long *v)
+{
+    const db_disk_table_t *disk;
+    const db_postings_t *p;
+    unsigned long space, key, found, mask, slot, words[6];
+    db_status_t status;
+    disk = s->table->disk;
+    if (!db_isnap_lists(disk->index))
+        return db_posting_next(&disk->secondary.layout, ordinal, encoded, next, posting_lower, s, v);
+    if (scan->list && scan->list->left) {
+        status = list_next(s, scan, v);
+        if (status == DB_ROW) *next = v[3] + 1;
+        return status;
+    }
+    p = &disk->secondary.layout;
+    mask = p->width - 1;
+    while (*next < p->rows) {
+        db_posting_key(p, ordinal, encoded, *next, &space, &key);
+        status = posting_lower(s, space, key, &found, words);
+        if (status != DB_OK && status != DB_DONE) return status;
+        if (status == DB_OK && found < key) return DB_CORRUPT;
+        if (status == DB_OK && (found & ~mask) == (key & ~mask)) {
+            slot = (*next & ~mask) + (found & mask);
+            if (list_entry(disk, words)) {
+                status = list_open(s, scan, words, slot);
+                if (status == DB_OK) status = list_next(s, scan, v);
+                if (status == DB_ROW) *next = v[3] + 1;
+                return status == DB_DONE ? list_corrupt(s) : status;
+            }
+            if (slot >= p->rows || words[3] != slot) return DB_CORRUPT;
+            memcpy(v, words, sizeof(words));
+            *next = slot + 1;
+            return DB_ROW;
+        }
+        *next = (*next & ~mask) + p->width;
+    }
+    return DB_DONE;
 }
 
 static int compare_posting_slots(const void *a, const void *b)
@@ -4159,28 +5035,42 @@ static db_status_t stripe_postings(db_stmt_t *s, db_disk_scan_t *scan)
     seen = scan->unique_slots ? (unsigned char *)(scan->batch + 6 * p->width) : NULL;
     if (seen) memset(seen, 0, ((size_t)p->width + 7) / 8);
     for (k = 0; k < scan->interval_count; k++) {
+        unsigned long found_space;
         db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k], base, &space, &key);
         db_posting_key(p, scan->posting_ordinal, scan->intervals[2 * k + 1], last, &end_space, &end_key);
         /* The next interval can be far ahead: seek from the root, as for
-         * the next stripe; within one, the iterator steps on. */
+         * the next stripe; within one, the iterator steps on, over the
+         * namespaces without postings too (a wide interval spans up to
+         * the stripe's width of them). */
         ds_pbtree_iter_destroy(&scan->walk.iter);
         memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
-        scan->posting_space = space;
+        scan->posting_space = (unsigned long)-1;
         for (;;) {
-            status = posting_lower(s, space, key, &found, words);
-            if (status == DB_DONE) {
-                if (space >= end_space) break;
-                space++;
-                key = 0;
-                continue;
-            }
+            if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+            status = db_isnap_entry(s->table->disk->index, &scan->walk, space, key, end_space + 1, &found_space,
+                                    &found, words);
+            if (status == DB_DONE) break;
             if (status != DB_OK) return status;
-            if (found < key) return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
-            if (space == end_space && found > end_key) break;
+            if (found_space == end_space && found > end_key) break;
+            space = found_space;
             slot = base + (found & mask);
-            if (slot >= p->rows || words[3] != slot)
+            if (list_entry(s->table->disk, words)) {
+                /* A list: its postings, all of this stripe. */
+                unsigned long v[6];
+                status = list_open(s, scan, words, slot);
+                while (status == DB_OK && (status = list_next(s, scan, v)) == DB_ROW) {
+                    if (seen && (seen[(v[3] & mask) / 8] & (1U << ((v[3] & mask) % 8)))) {}
+                    else if (scan->batch_count >= p->width) status = list_corrupt(s);
+                    else {
+                        if (seen) seen[(v[3] & mask) / 8] |= (unsigned char)(1U << ((v[3] & mask) % 8));
+                        memcpy(scan->batch + 6 * scan->batch_count++, v, sizeof(v));
+                    }
+                    if (status == DB_ROW) status = DB_OK;
+                }
+                if (status != DB_DONE) return status;
+            } else if (slot >= p->rows || words[3] != slot)
                 return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
-            if (seen && (seen[(found & mask) / 8] & (1U << ((found & mask) % 8)))) {}
+            else if (seen && (seen[(found & mask) / 8] & (1U << ((found & mask) % 8)))) {}
             else if (scan->batch_count >= p->width)
                 return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
             else {
@@ -4213,9 +5103,8 @@ static db_status_t base_posting(db_stmt_t *s, db_disk_scan_t *scan, unsigned lon
         memcpy(v, scan->batch + 6 * scan->batch_at++, 6 * sizeof(unsigned long));
         status = DB_ROW;
     } else
-        status = db_posting_next(&disk->secondary.layout, scan->posting_ordinal, scan->posting_key,
-                                 &scan->posting_next, posting_lower, s, v);
-    if (status == DB_CORRUPT)
+        status = next_posting(s, scan, scan->posting_ordinal, scan->posting_key, &scan->posting_next, v);
+    if (status == DB_CORRUPT && s->db->error.code != DB_CORRUPT)
         return db_fail(s->db, status, 0, "invalid snapshot secondary posting");
     if (status != DB_ROW) return status;
     if (!valid_record(disk, v) || !v[2] || v[2] > disk->base_last || v[5] ||
@@ -4329,6 +5218,37 @@ static db_status_t count_postings(db_stmt_t *s, db_disk_scan_t *scan, unsigned l
     ds_pbtree_iter_destroy(&scan->walk.iter);
     memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
     scan->posting_space = (unsigned long)-1;
+    if (db_isnap_lists(s->table->disk->index)) {
+        /* A list counts its postings by its entry's word, unread. */
+        const db_postings_t *p;
+        unsigned long space, suffix, found, mask, slot;
+        p = &s->table->disk->secondary.layout;
+        mask = p->width - 1;
+        while (*count < limit && next < p->rows) {
+            db_posting_key(p, scan->posting_ordinal, key, next, &space, &suffix);
+            status = posting_lower(s, space, suffix, &found, words);
+            if (status != DB_OK && status != DB_DONE) return status;
+            if (status == DB_OK && (found < suffix || (found & ~mask) != (suffix & ~mask))) status = DB_DONE;
+            if (status == DB_DONE) {
+                next = (next & ~mask) + p->width;
+                continue;
+            }
+            slot = (next & ~mask) + (found & mask);
+            if (list_entry(s->table->disk, words)) {
+                if (words[4] < slot || words[4] >= p->rows || (words[4] & ~mask) != (slot & ~mask) || words[2] < 2)
+                    return list_corrupt(s);
+                *count += words[2];
+                next = words[4] + 1;
+            } else {
+                if (slot >= p->rows || words[3] != slot)
+                    return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+                (*count)++;
+                next = slot + 1;
+            }
+        }
+        if (*count > limit) *count = limit;
+        return DB_OK;
+    }
     while (*count < limit) {
         status = db_posting_next(&s->table->disk->secondary.layout, scan->posting_ordinal, key, &next,
                                  posting_lower, s, words);
@@ -4372,6 +5292,164 @@ static void cover_lexeme(void *user, const char *lexeme, size_t size)
     if (c->count < sizeof(c->keys) / sizeof(c->keys[0])) c->keys[c->count++] = key;
 }
 
+/* A statement that counts the rows a text search matches, and nothing
+ * else: COUNT(*) (or of ROW_ID() or a NOT NULL column) with the search
+ * its whole WHERE, over one table, without groups. */
+/* A bound a seek reads: a literal or a parameter. */
+static int seek_bound(const db_expr_t *e)
+{
+    return e && (e->op == OP_LITERAL || e->op == OP_PARAM);
+}
+
+/* The WHERE's conjuncts bounding the posting column: 1 when each is one
+ * (*lower and *upper count their ends), 0 when one is something else. */
+static int range_terms(const db_stmt_t *s, const db_expr_t *e, int *lower, int *upper, int *list)
+{
+    const db_expr_t *column, *bound, *item;
+    int op;
+    if (e->op == OP_AND) return range_terms(s, e->left, lower, upper, list) &&
+                                range_terms(s, e->right, lower, upper, list);
+    if (e->op == OP_BETWEEN) {
+        column = e->left;
+        if (!column || column->op != OP_COLUMN || column->index != s->page_secondary_column ||
+            !seek_bound(column->next) || !seek_bound(column->next->next) || column->next->next->next)
+            return 0;
+        (*lower)++;
+        (*upper)++;
+        return 1;
+    }
+    if (e->op == OP_IN) {
+        column = e->left;
+        if (!column || column->op != OP_COLUMN || column->index != s->page_secondary_column) return 0;
+        for (item = column->next; item; item = item->next)
+            if (!seek_bound(item)) return 0;
+        (*list)++;
+        return 1;
+    }
+    if (e->op < OP_LT || e->op > OP_GE || !e->left || !e->right) return 0;
+    op = e->op;
+    column = e->left;
+    bound = e->right;
+    if (column->op != OP_COLUMN) {
+        column = e->right;
+        bound = e->left;
+        op = op == OP_LT ? OP_GT : op == OP_LE ? OP_GE : op == OP_GT ? OP_LT : OP_LE;
+    }
+    if (column->op != OP_COLUMN || column->index != s->page_secondary_column || !seek_bound(bound)) return 0;
+    if (op == OP_LT || op == OP_LE) (*upper)++;
+    else (*lower)++;
+    return 1;
+}
+
+/* WHERE a range or an IN list of the posting column alone, which its
+ * intervals are: an end each at most (secondary_end keeps the first). */
+static int range_alone(const db_stmt_t *s)
+{
+    int lower, upper, list;
+    lower = upper = list = 0;
+    return s->where && range_terms(s, s->where, &lower, &upper, &list) && lower <= 1 && upper <= 1 &&
+           (!list || (list == 1 && !lower && !upper));
+}
+
+/* WHERE col = bound alone, col the posting column: its bound is the
+ * one the seek read (secondary_term). */
+static int equality_alone(const db_stmt_t *s)
+{
+    const db_expr_t *column, *bound;
+    if (s->where->op != OP_EQ || !s->where->left || !s->where->right) return 0;
+    column = s->where->left;
+    bound = s->where->right;
+    if (column->op != OP_COLUMN) {
+        column = s->where->right;
+        bound = s->where->left;
+    }
+    return column->op == OP_COLUMN && column->index == s->page_secondary_column &&
+           (bound->op == OP_LITERAL || bound->op == OP_PARAM);
+}
+
+static int counts_matches(const db_stmt_t *s)
+{
+    const db_aggregate_t *agg;
+    const db_instruction_t *ins;
+    if (s->kind != ST_SELECT || !s->where || ds_vec_size(&s->joins) ||
+        ds_vec_size(&s->groups) || ds_vec_size(&s->aggregates) != 1 || s->compound || s->distinct)
+        return 0;
+    agg = (const db_aggregate_t *)ds_vec_at((ds_vec_t *)&s->aggregates, 0);
+    if (agg->kind != AGG_COUNT || agg->filter || agg->distinct || agg->ordered) return 0;
+    if (!agg->argument) return 1;
+    if (ds_vec_size(&agg->argument->code) != 1) return 0;
+    ins = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&agg->argument->code);
+    if (ins->op == OP_ROW_ID) return 1;
+    return ins->op == OP_COLUMN && ((const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns,
+                                                                     ins->index))->not_null;
+}
+
+/* A query's one lexeme, copied when it fits. */
+typedef struct query_lexeme {
+    char text[256];
+    size_t size;
+    int found;
+} query_lexeme_t;
+
+static void one_lexeme(void *user, const char *lexeme, size_t size)
+{
+    query_lexeme_t *q;
+    q = (query_lexeme_t *)user;
+    if (size > sizeof(q->text)) return;
+    memcpy(q->text, lexeme, size);
+    q->size = size;
+    q->found = 1;
+}
+
+static void same_lexeme(void *user, const char *lexeme, size_t size)
+{
+    query_lexeme_t *q;
+    q = (query_lexeme_t *)user;
+    if (size == q->size && !memcmp(lexeme, q->text, size)) q->found = 2;
+}
+
+/* The count of one lexeme's rows from its postings, when the column's keys
+ * are exact: the key's postings are then one stored lexeme's, and the
+ * first's row tells whether it is the query's (or the rows hold no other
+ * lexeme of its key). DB_DONE: count by reading the rows. */
+static db_status_t count_lexeme(db_stmt_t *s, db_disk_scan_t *scan, size_t ordinal, const db_value_t *query,
+                                unsigned long *count)
+{
+    query_lexeme_t q;
+    unsigned long key, next, v[6];
+    const db_value_t *row, *cell;
+    db_status_t status;
+    memset(&q, 0, sizeof(q));
+    if (!db_tsquery_lexeme(s, query, one_lexeme, &q) || !q.found) return DB_DONE;
+    key = lexeme_key(q.text, q.size);
+    status = count_postings(s, scan, key, (unsigned long)-1, count);
+    if (status != DB_OK || !*count) return status;
+    ds_pbtree_iter_destroy(&scan->walk.iter);
+    memset(&scan->walk.iter, 0, sizeof(scan->walk.iter));
+    scan->posting_space = (unsigned long)-1;
+    next = 0;
+    status = next_posting(s, scan, ordinal, key, &next, v);
+    if (status == DB_DONE || (status == DB_CORRUPT && s->db->error.code != DB_CORRUPT))
+        return db_fail(s->db, DB_CORRUPT, 0, "invalid snapshot secondary posting");
+    if (status != DB_ROW) return status;
+    scan->stream.db = s->db;
+    scan->stream.magic = s->db->live ? "DSDL" : "DSDB";
+    memcpy(scan->target, v, sizeof(v));
+    status = read_indexed_point(s, scan, &row);
+    if (status != DB_ROW) return status;
+    cell = row + s->page_secondary_column;
+    q.found = 1;
+    if (cell->type == DB_TEXT) {
+        int parsed;
+        parsed = db_tsvector_lexemes(s->db, cell->u.basic.text.data, cell->u.basic.text.size, same_lexeme, &q);
+        if (parsed < 0) return db_alloc_error(s->db);
+        if (parsed > 0) cell = NULL;
+    }
+    if (cell) return db_fail(s->db, DB_CORRUPT, 0, "secondary posting does not match stored row");
+    if (q.found != 2) *count = 0;
+    return DB_OK;
+}
+
 /* A text search on a column of lexeme postings: the rows of a cover of
  * its query (lexemes one of which every match holds, of the fewest base
  * postings), and those whose text is no tsvector, merged with the
@@ -4396,9 +5474,24 @@ db_status_t db_disk_seek_text(db_stmt_t *s, const db_value_t *query)
     if (!c.scan) return db_alloc_error(s->db);
     c.scan->posting_ordinal = ordinal;
     s->disk_scan = c.scan;
+    if (counts_postings(s, ordinal, s->where == s->page_secondary)) {
+        /* COUNT of one lexeme's rows, its keys exact: its postings'
+         * number (their entries' words for lists), one row read. */
+        unsigned long n;
+        status = count_lexeme(s, c.scan, ordinal, query, &n);
+        if (status != DB_DONE) {
+            db_disk_close(s);
+            if (status != DB_OK) return status;
+            s->covered_count += (size_t)n;
+            s->scan_end = s->scan_first;
+            return DB_OK;
+        }
+        db_clear_error(s->db);
+    }
     found = db_tsquery_cover(s, query, lexeme_postings_count, cover_lexeme, &c, &rows);
     ds_pbtree_iter_destroy(&c.scan->walk.iter);
     s->disk_scan = NULL;
+    db_free(s->db, c.scan->list);
     db_free(s->db, c.scan);
     status = c.status;
     if (status != DB_OK) return status;
@@ -5044,8 +6137,85 @@ db_status_t db_disk_copy_rows(db_stmt_t *s, db_table_t **out)
 /* Follow the authoritative row stream across block boundaries. Every
  * live row must agree with both point maps and its block summary. No
  * table-sized in-memory set of keys is needed for an indexed table. */
+/* A posting's share of the digest that compares a table's rows with its
+ * posting lists: its tree key and words, mixed. */
+static unsigned long posting_mix(unsigned long tree_key, const unsigned long *v)
+{
+    unsigned long h, m, k;
+    size_t i;
+    m = ((0xBF58476DUL << 16) << 16) | 0x1CE4E5B9UL;
+    h = tree_key ^ (((0x9E3779B9UL << 16) << 16) | 0x7F4A7C15UL);
+    for (i = 0; i <= 5; i++) {
+        k = i == 5 ? 0 : i == 0 ? v[0] * PAYLOAD_BYTES + v[1] : v[i];
+        if (i == 1) continue;
+        h ^= k + (((0x632BE59BUL << 16) << 16) | 0xD9B4E019UL) + (h << 6) + (h >> 2);
+        h *= m;
+        h ^= (h >> 16) >> 15;
+    }
+    return h;
+}
+
+/* A table's postings with lists, walked: their number and digest beside
+ * those of its rows (check_indexed_row), and its entries' (meta word 5). */
+static db_status_t check_posting_lists(db_stmt_t *s, const unsigned long *rows_digest, unsigned long *entries)
+{
+    db_disk_table_t *disk;
+    db_disk_scan_t *scan;
+    db_index_walk_t walk;
+    const db_postings_t *p;
+    unsigned long space, key, end, words[6], v[6], mask, digest[2];
+    db_status_t status;
+    disk = s->table->disk;
+    scan = s->disk_scan;
+    p = &disk->secondary.layout;
+    mask = p->width - 1;
+    memset(&walk, 0, sizeof(walk));
+    digest[0] = digest[1] = 0;
+    *entries = 0;
+    space = p->first;
+    key = 0;
+    end = p->first + disk->secondary.count * p->stride;
+    for (;;) {
+        unsigned long found_space, found_key, tree_key;
+        status = db_isnap_entry(disk->index, &walk, space, key, end, &found_space, &found_key, words);
+        if (status == DB_DONE) break;
+        if (status != DB_OK) goto done;
+        (*entries)++;
+        tree_key = ((found_space << 16) << 16) | found_key;
+        if (list_entry(disk, words)) {
+            unsigned long first;
+            first = words[4] & ~mask;
+            first |= found_key & mask;
+            status = list_open(s, scan, words, first);
+            while (status == DB_OK && (status = list_next(s, scan, v)) == DB_ROW) {
+                digest[0]++;
+                digest[1] += posting_mix((tree_key & ~mask) | (v[3] & mask), v);
+                status = DB_OK;
+            }
+            if (status != DB_DONE) goto done;
+        } else {
+            digest[0]++;
+            digest[1] += posting_mix(tree_key, words);
+        }
+        if (found_key == U32_MAX_VALUE) {
+            space = found_space + 1;
+            key = 0;
+        } else {
+            space = found_space;
+            key = found_key + 1;
+        }
+    }
+    status = DB_OK;
+    if (digest[0] != rows_digest[0] || digest[1] != rows_digest[1])
+        status = db_fail(s->db, DB_CORRUPT, 0, "snapshot secondary posting mismatch");
+done:
+    ds_pbtree_iter_destroy(&walk.iter);
+    return status;
+}
+
 static db_status_t check_indexed_row(db_stmt_t *s, const db_value_t *row, size_t count,
-                                     size_t *expected, unsigned long *block, unsigned long *meta)
+                                     size_t *expected, unsigned long *block, unsigned long *meta,
+                                     unsigned long *digest)
 {
     db_disk_table_t *disk;
     db_disk_scan_t *scan;
@@ -5092,6 +6262,13 @@ static db_status_t check_indexed_row(db_stmt_t *s, const db_value_t *row, size_t
             status = cell_keys(s->db, disk->secondary.kinds[i], cell, &keys);
             for (k = 0; status == DB_OK && k < keys.count; k++) {
                 db_posting_key(&disk->secondary.layout, i, keys.keys[k], count, &space, &suffix);
+                if (db_isnap_lists(disk->index)) {
+                    /* Lists: the rows' postings go into a digest that the
+                     * walk of the lists meets (check_posting_lists). */
+                    digest[0]++;
+                    digest[1] += posting_mix(((space << 16) << 16) | suffix, v);
+                    continue;
+                }
                 status = db_isnap_get(disk->index, space, suffix, posting);
                 if (status == DB_OK && (memcmp(v, posting, 5 * sizeof(*v)) || posting[5]))
                     status = db_fail(s->db, DB_CORRUPT, 0, "snapshot secondary posting mismatch");
@@ -5183,7 +6360,7 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
     const db_value_t *row;
     unsigned long previous;
     size_t count, previous_range, expected;
-    unsigned long indexed_block[6], meta[6] = {0};
+    unsigned long indexed_block[6], meta[6] = {0}, digest[2] = {0, 0};
     disk_range_t *range;
     if (table->disk->tail) {
         status = check_live_base(db, table);
@@ -5207,7 +6384,7 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
         previous = scan.left_id;
         if (db_disk_indexed(table)) {
             status = table->disk->tail ? check_live_row(&scan, row) :
-                     check_indexed_row(&scan, row, count, &expected, indexed_block, meta);
+                     check_indexed_row(&scan, row, count, &expected, indexed_block, meta, digest);
             if (status != DB_OK) break;
         } else if (table->primary != DB_NONE) {
             if (table->disk->ordered_keys) {
@@ -5234,6 +6411,11 @@ db_status_t db_disk_check(db_t *db, db_table_t *table)
         count++;
     }
     ds_rh_map_destroy(&keys);
+    if (status == DB_DONE && db_disk_indexed(table) && !table->disk->tail && table->disk->secondary.count &&
+        db_isnap_lists(table->disk->index)) {
+        status = check_posting_lists(&scan, digest, &meta[5]);
+        if (status == DB_OK) status = DB_DONE;
+    }
     db_disk_close(&scan);
     if (status != DB_DONE) return status;
     if (db_disk_indexed(table) && !table->disk->tail && memcmp(table->disk->meta, meta, sizeof(meta)))
@@ -5665,14 +6847,23 @@ static void rebuild_table(snapshot_stream_t *s, db_table_t *table,
     for (at = 0; at < rows && s->status == DB_OK; at++) {
         start = s->total;
         id = next_id(s, &ids);
-        if (s->status != DB_OK) return;
+        if (s->status != DB_OK) break;
         row = read_values(s, table);
-        if (!row) return;
+        if (!row) {
+            if (packed) {
+                size_t i;
+                free_postings(&builder.postings, s->db);
+                for (i = 0; builder.values && i < builder.secondary.count; i++) key_values_free(&builder.values[i]);
+                db_free(s->db, builder.values);
+            }
+            return;
+        }
         s->total = s->number * PAYLOAD_BYTES + s->position;
         if (packed && !unindexed && s->status == DB_OK)
             write_index_entry(s, table, &builder, id, row, at, start, at + 1 == rows);
         db_row_destroy(s->db, row, ds_vec_size(&table->columns));
     }
+    if (packed) flush_postings(s, &builder, !unindexed);
     if (packed && unindexed && s->status == DB_OK) {
         descriptor[0] = descriptor[1] = descriptor[2] = descriptor[3] = UNINDEXED;
         descriptor[4] = rows;

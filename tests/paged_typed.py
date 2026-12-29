@@ -11,10 +11,13 @@ parameters, DECIMAL bounds beside DOUBLE and DATE bounds beside
 TIMESTAMP, must return what the resident copy returns, through the
 postings (EXPLAIN says so) and after random paged inserts, updates and
 deletes, savepoints, rollback, checkpoints and reopening. A UNIQUE TEXT
-column is checked by the paged writer. The image versions (2 without
-typed columns or with the setting off, 6, 8 beside a BIGINT-keyed table)
-survive offline compaction and index rebuilds; collated and enumerated
-columns get no postings and still answer.
+column is checked by the paged writer. The image versions, with posting
+lists (34 without typed columns or with the setting off, 38, 40 beside a
+BIGINT-keyed table), survive offline compaction and index rebuilds;
+collated and enumerated columns get no postings and still answer. Each
+random condition's COUNT(*) must match too; counts from posting lists
+of equalities, ranges and IN lists read no row (INTEGER, DATE) or one
+(TEXT, CHAR, BYTEA), and other shapes, a tail and entries read rows.
 """
 from pathlib import Path
 import datetime
@@ -226,6 +229,9 @@ def compare(db, ref, values, rng, rounds, context, plans=True):
         check(sorted(db.execute(sql)), sorted(ref.execute(sql)), (context, where))
         if plans and posted and SECONDARY in plan(db, sql):
             used += 1
+        # COUNT(*) alone: from the postings where they are exact.
+        sql = "SELECT count(*) FROM t WHERE %s" % where
+        check(db.execute(sql), ref.execute(sql), (context, "count", where))
     if plans:
         assert used > rounds // 3, (context, used, rounds)
     for column in COLUMNS:
@@ -262,7 +268,7 @@ def history(root):
     path, shadow = root / "history", root / "shadow"
     seed(path, rows, random.Random(1), ("SET paged_secondary = on",))
     seed(shadow, rows, random.Random(1))
-    check_version(path, 6, "typed postings")
+    check_version(path, 38, "typed postings")
     with dsadb.connect(live=str(path), reader=True) as db, dsadb.connect(live=str(shadow)) as ref:
         db.execute("SELECT set_config('paged_secondary','on',false)")
         compare(db, ref, values, rng, 400, "reader")
@@ -325,7 +331,7 @@ def history(root):
         db.execute("SELECT set_config('paged_secondary','on',false)")
         compare(db, ref, values, rng, 200, "reopened")
     dsadb.compact_paged(str(path), paged_secondary=True)
-    check_version(path, 6, "compacted")
+    check_version(path, 38, "compacted")
     with dsadb.connect(live=str(path), reader=True) as db, dsadb.connect(live=str(shadow)) as ref:
         db.execute("SELECT set_config('paged_secondary','on',false)")
         compare(db, ref, values, rng, 200, "compacted")
@@ -339,14 +345,14 @@ def formats(root):
     rows = [random_row(k, values, rng) for k in range(1, 60)]
     off = root / "off"
     seed(off, rows, rng, ("SET paged_secondary = on", "SET paged_secondary_types = off"))
-    check_version(off, 2, "typed postings off")
+    check_version(off, 34, "typed postings off")
     with dsadb.connect(live=str(off), paged_write=True) as db:
         db.execute("SET paged_secondary = on")
         check(SECONDARY in plan(db, "SELECT id FROM t WHERE ts = TIMESTAMP '2024-05-06 07:08:09'"), False,
               "no typed postings")
         check(status_of(db, "UPDATE t SET s = 'x' WHERE id = 1"), "STATE", "a typed index without postings")
     dsadb.rebuild_live_index(str(off), paged_secondary=True)
-    check_version(off, 6, "rebuilt with typed postings")
+    check_version(off, 38, "rebuilt with typed postings")
     with dsadb.connect(live=str(off), paged_write=True) as db:
         db.execute("SET paged_secondary = on")
         db.execute("UPDATE t SET s = 'x' WHERE id = 1")
@@ -363,9 +369,9 @@ def formats(root):
         db.execute("CREATE INDEX p_n ON p(n)")
         db.executemany("INSERT INTO p VALUES(?,?,?)", [(k, k % 9, "s%d" % k) for k in range(100)])
         db.vacuum_indexed()
-    check_version(plain, 2, "no typed column: version 2")
+    check_version(plain, 34, "no typed column: version 34")
 
-    for keys, version in (("on", 14), ("fit", 8)):
+    for keys, version in (("on", 46), ("fit", 40)):
         wide = root / ("wide_" + keys)
         with dsadb.connect(live=str(wide)) as db:
             db.execute("SET paged_secondary = on")
@@ -433,8 +439,117 @@ def formats(root):
     ref.close()
 
 
+def counted(db, sql, args=()):
+    """A statement's rows and the base rows it decoded."""
+    p = db.execute("EXPLAIN ANALYZE " + sql, args)[0]
+    return db.execute(sql, args), int(p[5])
+
+
+COUNT_SCHEMA = ("CREATE TABLE k(id INT PRIMARY KEY, n INT, d DATE, s TEXT, c CHAR(6), v BYTEA, b BIGINT, "
+                "m INT NOT NULL, z TEXT)",
+                "CREATE INDEX k_n ON k(n)", "CREATE INDEX k_d ON k(d)", "CREATE INDEX k_s ON k(s)",
+                "CREATE INDEX k_c ON k(c)", "CREATE INDEX k_v ON k(v)", "CREATE INDEX k_b ON k(b)",
+                "CREATE VIEW kv AS SELECT * FROM k WHERE n > 3")
+
+
+def count_row(i):
+    return (i, None if i % 31 == 0 else i % 23 - 5,
+            None if i % 37 == 0 else datetime.date(2020, 1, 1) + datetime.timedelta(days=i % 40),
+            "mpmbhjf" if i % 97 == 0 else "s%d" % (i % 50), "c%d" % (i % 7), bytes([i % 5]), i % 11, i % 3,
+            None if i % 2 else "z")
+
+
+def counts(root):
+    """COUNT(*) of an equality, a range or an IN list from posting lists:
+    INTEGER and DATE keys counted unread, TEXT, CHAR and BYTEA keys (the
+    column's keys exact) with their first row read; other shapes, BIGINT
+    keys and a tail read rows; a seek past its share of the rows scans."""
+    path = root / "counts"
+    ref = dsadb.connect()
+    rows = [count_row(i) for i in range(1, 3001)]
+    with dsadb.connect(live=str(path)) as db:
+        db.execute("SET paged_secondary = on")
+        for c in (db, ref):
+            for sql in COUNT_SCHEMA:
+                c.execute(sql)
+            c.executemany("INSERT INTO k VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        db.vacuum_indexed()
+    exact = ("n = 5", "n = -5", "n = 100", "n < 3", "n >= 10", "n > 2 AND n <= 9", "9 >= n AND n > 2",
+             "n BETWEEN 0 AND 4", "n IN (1, 2, 17)", "n IN (3, 3, NULL)", "n IN (-7, 40)",
+             "d = DATE '2020-01-05'", "d < DATE '2020-01-20'", "d BETWEEN DATE '2020-01-03' AND DATE '2020-01-09'",
+             "d > '2020-01-30'", "d >= DATE '2019-01-01'")
+    hashed = ("s = 's7'", "s = 'nosuch'", "s = 'wiyrptm'", "s = 'mpmbhjf'", "c = 'c3'", "c = 'c3    '",
+              "c = 'c9'")
+    rows_read = ("b = 3", "n > 2 AND n > 5", "n < 9 AND n < 4", "n = 5 AND m = 1", "s IN ('s1', 's2')",
+                 "n BETWEEN SYMMETRIC 9 AND 2", "n <> 5", "n = 5 OR n = 6", "n + 0 = 5", "n = 4294967301")
+    with dsadb.connect(live=str(path), reader=True) as db:
+        db.execute("SELECT set_config('paged_secondary', 'on', false)")
+        for where in exact + hashed + rows_read:
+            for what in ("count(*)", "count(id)", "count(m)", "count(z)", "count(n)"):
+                sql = "SELECT %s FROM k WHERE %s" % (what, where)
+                got, read = counted(db, sql)
+                check(got, ref.execute(sql), sql)
+                if what in ("count(*)", "count(id)", "count(m)") and where in exact:
+                    check(read, 0, (sql, "rows read for an exact count"))
+                elif what == "count(*)" and where in hashed:
+                    check(read <= 1, True, (sql, "rows read for a hashed count", read))
+        got, read = counted(db, "SELECT count(*) FROM k WHERE v = ?", (bytes([3]),))
+        check((got, read <= 1), (ref.execute("SELECT count(*) FROM k WHERE v = ?", (bytes([3]),)), True), "BYTEA")
+        for value in (5, 100, -5, None):
+            sql = "SELECT count(*) FROM k WHERE n = ?"
+            check(db.execute(sql, (value,)), ref.execute(sql, (value,)), (sql, value))
+        # The statement around the count still applies.
+        for sql in ("SELECT count(*) FROM k WHERE n = 5 HAVING count(*) > 1000",
+                    "SELECT count(*) FROM k WHERE n < 3 LIMIT 1 OFFSET 1",
+                    "SELECT count(*) + 1 FROM k WHERE n = 5", "SELECT count(*) FROM kv WHERE n = 2",
+                    "SELECT count(*) FROM kv WHERE n < 6", "SELECT (SELECT count(*) FROM k WHERE n = 7)",
+                    "SELECT count(*), max(id) FROM k WHERE n = 5", "SELECT count(*) FROM k WHERE n = 5 GROUP BY m"):
+            check(sorted(db.execute(sql)), sorted(ref.execute(sql)), sql)
+        # Most of the rows: a scan reads them, the same rows.
+        for sql in ("SELECT id FROM k WHERE n > -5", "SELECT id FROM k WHERE n IN (0, 1, 2, 3, 4, 5, 6, 7, 8)",
+                    "SELECT id FROM k WHERE b < 11", "SELECT id FROM k WHERE n = 5"):
+            check(sorted(db.execute(sql)), sorted(ref.execute(sql)), sql)
+            check(SECONDARY in plan(db, sql), True, (sql, "planned through the postings"))
+        db.integrity_check()
+    # A tail: counted through its rows, the changes merged.
+    with dsadb.connect(live=str(path), paged_write=True) as db:
+        db.execute("SET paged_secondary = on")
+        for c in (db, ref):
+            c.execute("INSERT INTO k VALUES(5000, 5, DATE '2020-01-05', 's7', 'c3', NULL, 3, 0, NULL)")
+            c.execute("UPDATE k SET n = 6, s = 's8' WHERE id = 10")
+            c.execute("DELETE FROM k WHERE id = 33")
+        for where in exact + hashed:
+            sql = "SELECT count(*) FROM k WHERE %s" % where
+            check(db.execute(sql), ref.execute(sql), ("written", sql))
+    with dsadb.connect(live=str(path), reader=True) as db:
+        db.execute("SELECT set_config('paged_secondary', 'on', false)")
+        for where in exact + hashed:
+            sql = "SELECT count(*) FROM k WHERE %s" % where
+            check(db.execute(sql), ref.execute(sql), ("tail", sql))
+    # Entries, one a posting: counted through the rows.
+    entries = root / "count_entries"
+    with dsadb.connect(live=str(entries)) as db:
+        db.execute("SET paged_secondary = entries")
+        for sql in COUNT_SCHEMA:
+            db.execute(sql)
+        db.executemany("INSERT INTO k VALUES(?,?,?,?,?,?,?,?,?)", rows[:1500])
+        db.vacuum_indexed()
+    small = dsadb.connect()
+    for sql in COUNT_SCHEMA:
+        small.execute(sql)
+    small.executemany("INSERT INTO k VALUES(?,?,?,?,?,?,?,?,?)", rows[:1500])
+    with dsadb.connect(live=str(entries), reader=True) as db:
+        db.execute("SELECT set_config('paged_secondary', 'on', false)")
+        for where in exact + hashed:
+            sql = "SELECT count(*) FROM k WHERE %s" % where
+            check(db.execute(sql), small.execute(sql), ("entries", sql))
+    small.close()
+    ref.close()
+
+
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     history(root)
     formats(root)
+    counts(root)
 print("paged typed postings: %d checks passed" % CHECKS[0])

@@ -67,8 +67,9 @@ def snapshots(folder):
     old, new = folder / "old.dsix", folder / "new.dsix"
     run("--save-indexed", old, sql=SETUP)
     run("--load", old, "--save-indexed", new, *ON, sql="SELECT 1")
-    # note TEXT has an index: typed postings (paged_secondary_types), v6.
-    assert version(old) == (b"DSIX", 1) and version(new) == (b"DSIX", 6)
+    # note TEXT has an index: typed postings (paged_secondary_types) in
+    # posting lists, v38.
+    assert version(old) == (b"DSIX", 1) and version(new) == (b"DSIX", 38)
     query = ("--load", new, "--paged")
     run(*query, "--integrity-check")
     run("--load", old, "--paged", *ON, "--integrity-check")
@@ -206,7 +207,7 @@ def live(folder):
     base = ("--database", store)
     read = (*base, "--paged", *ON)
     run(*base, *ON, "--vacuum-indexed", sql=SETUP)
-    assert version(store / "dsadb.idx") == (b"DSLI", 6)
+    assert version(store / "dsadb.idx") == (b"DSLI", 38)
     run(*base, sql="BEGIN; UPDATE t SET bucket=990 WHERE k=41; ROLLBACK")
     assert PLAN in run(*read, sql="EXPLAIN " + POINT).stdout
     run(*base, sql="""BEGIN;
@@ -264,7 +265,7 @@ def maintenance(folder):
         run(*read, "--integrity-check")
         assert run(*read, sql=whole).stdout == rows
         for query in queries:
-            assert (PLAN in run(*read, sql="EXPLAIN " + query).stdout) == (ver == 2), query
+            assert (PLAN in run(*read, sql="EXPLAIN " + query).stdout) == (ver == 34), query
             assert run(*read, sql=query).stdout == run(*base, sql=query).stdout
 
     before = run(*base, sql=whole).stdout
@@ -282,10 +283,10 @@ def maintenance(folder):
             raise AssertionError("string converted to true")
     assert index.read_bytes() == original
     run(*base, compact, *ON)
-    verify(2, before)
+    verify(34, before)
     run(*write, sql="BEGIN; UPDATE t SET ticket=-42 WHERE k=41", fails=True)
     run(*write, sql="BEGIN; UPDATE t SET bucket=41 WHERE k=41; ROLLBACK")
-    verify(2, before)
+    verify(34, before)
     run(*write, sql="""BEGIN;
         UPDATE t SET bucket=41,ticket=2041 WHERE k=41;
         DELETE FROM t WHERE k=240;
@@ -295,18 +296,18 @@ def maintenance(folder):
     assert after != before
     index.unlink()
     module.rebuild_live_index(str(store), paged_secondary=True)
-    verify(2, after)
+    verify(34, after)
     run(*base, rebuild, *ON, "--set", "paged_secondary=off")
     verify(1, after)
     run(*base, rebuild, "--set", "PAGED_SECONDARY=YES")
-    verify(2, after)
+    verify(34, after)
     stats = module.compact_paged(str(store), paged_secondary=True)
     assert stats["indexed_before"] and stats["serial_after"] > stats["serial_before"]
-    verify(2, after)
+    verify(34, after)
     module.compact_paged(str(store), paged_secondary=False)
     verify(1, after)
     module.compact_paged(str(store), paged_secondary=True)
-    verify(2, after)
+    verify(34, after)
     module.rebuild_live_index(str(store), paged_secondary=False)
     verify(1, after)
     print("offline secondary upgrades, repair, replay and downgrade passed")

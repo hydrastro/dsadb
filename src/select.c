@@ -2347,6 +2347,19 @@ static db_status_t global_group(db_stmt_t *s)
                 } else if (!present || (agg->kind == AGG_MIN ? v < sum : v > sum)) sum = v;
                 present = 1;
             }
+            /* Rows a page path counted without reading them (a text
+             * search's postings, db_disk_seek_text). */
+            if (status == DB_OK && agg->kind == AGG_COUNT && s->covered_count) {
+                if (wide.type == DB_NULL && sum <= DB_INTEGER_MAX - (long)s->covered_count)
+                    sum += (long)s->covered_count;
+                else {
+                    if (wide.type == DB_NULL) {
+                        wide.type = DB_INTEGER;
+                        wide.u.basic.integer = 0;
+                    }
+                    status = db_count_add(s->db, &wide, (long)s->covered_count);
+                }
+            }
             if (present && wide.type != DB_NULL) {
                 if (status == DB_OK) status = db_count_add(s->db, &wide, sum);
                 *state = wide;

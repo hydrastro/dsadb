@@ -172,6 +172,10 @@ void db_isnap_need_typed(db_isnap_t *x);
 int db_isnap_lexemes(const db_isnap_t *x);
 void db_isnap_need_lexemes(db_isnap_t *x);
 db_status_t db_isnap_put(db_isnap_t *x, unsigned long space, unsigned long key, const unsigned long *words);
+int db_isnap_lists(const db_isnap_t *x);
+db_status_t db_isnap_list_write(db_isnap_t *x, const unsigned char *bytes, size_t size,
+                                unsigned long *page, unsigned long *offset);
+db_status_t db_isnap_list_close(db_isnap_t *x);
 db_status_t db_isnap_get(db_isnap_t *x, unsigned long space, unsigned long key, unsigned long *words);
 typedef struct db_bulk_index db_bulk_index_t;
 db_bulk_index_t *db_isnap_bulk_open(db_isnap_t *x, size_t count);
@@ -183,6 +187,11 @@ typedef struct db_index_walk {
 } db_index_walk_t;
 db_status_t db_isnap_advance(db_isnap_t *x, unsigned long space, unsigned long key,
                              unsigned long *last, unsigned long *words, db_index_walk_t *walk);
+db_status_t db_isnap_list_read(db_isnap_t *x, db_index_walk_t *walk, unsigned long *page,
+                               unsigned long *offset, unsigned char *out, size_t size);
+db_status_t db_isnap_entry(db_isnap_t *x, db_index_walk_t *walk, unsigned long space, unsigned long key,
+                           unsigned long end_space, unsigned long *found_space, unsigned long *found_key,
+                           unsigned long *words);
 void db_isnap_probe(db_isnap_t *x, int primary);
 /* The destination store must be empty. Decode into a fresh, private db
  * and discard it after any failure. The caller owns the store. */

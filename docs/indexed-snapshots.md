@@ -188,6 +188,30 @@ the same entry. Base + 1 keeps the table's group count under the low
 word 2^32 - 1. A lookup reads the directory, then the group, going on to
 the next group when the first has no run past the key.
 
+## Posting lists
+
+Versions 33 to 64 (the bit 32 of the version less one, beside the bit
+of [paged secondary keys](paged-secondary.md#format-and-recovery)) keep
+a key's postings in a stripe, when it has two or more, as entries of up
+to 4,096 of them, each under its first posting's tree key. Its six
+words are the list's page and offset, its number of postings and of
+bytes, its last posting's slot, and 1 with the list's flags shifted left
+by 8. The list's bytes are each posting's slot, position, ROW_ID and
+primary key as varints of seven bits a byte, low first: the first
+posting's whole, each later one's its difference from the one before
+(the primary key's zigzagged). Flag 1 leaves out the ROW_IDs (each is
+its slot plus one), flag 2 the primary keys after the first (they step
+as the slots do) and flag 4 the same (they all are the first's). A key
+with one posting in the stripe keeps an entry of six words, the last
+zero. List pages are tree pages: each holds the next list page's number
+plus one (zero for none) in its first word, then 4,076 bytes of lists,
+a list running on into the next. A table's sixth summary word counts
+its entries. Base + 1 keeps, under the low word 2^32 - 2, the table's
+posting columns whose keys are each one value's, a bit for each in
+posting order, in its first two words: INTEGER and DATE columns always,
+a TEXT, BYTEA or lexeme column when no two of its values shared a key
+within the writer's budget.
+
 ## Reproduce
 
 ```sh

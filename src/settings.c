@@ -321,6 +321,7 @@ static const char *const hybrid_candidate_names[] = { "auto", "range", "text", "
 static const char *const point_step_names[] = { "cost", "always", NULL };
 static const char *const statement_batch_names[] = { "memory", "always", NULL };
 static const char *const bigint_key_names[] = { "off", "fit", "on", NULL };
+static const char *const paged_secondary_names[] = { "off", "on", "entries", NULL };
 static const char *const null_order_names[] = {
     "nulls_first_on_asc_last_on_desc", "nulls_last_on_asc_first_on_desc", "nulls_first", "nulls_last", NULL
 };
@@ -353,6 +354,7 @@ static const char *const *choices(int which)
     case DB_SETTING_HYBRID_POINT_STEP: return point_step_names;
     case DB_SETTING_PAGED_STATEMENT_BATCHES: return statement_batch_names;
     case DB_SETTING_PAGED_BIGINT_KEYS: return bigint_key_names;
+    case DB_SETTING_PAGED_SECONDARY: return paged_secondary_names;
     default: return serializable_names;
     }
 }
@@ -468,8 +470,10 @@ static const setting_def_t settings[DB_SETTING_COUNT] = {
     { "paged_wal_pages", SETTING_INT, 0, 1L << 30, DSADB_DEFAULT_PAGED_WAL_PAGES,
       "maximum 4096-byte log pages for a paged writer including two headers. "
       "A pinned checkpoint can make COMMIT return BUSY. Zero disables the limit", NULL },
-    { "paged_secondary", SETTING_BOOL, 0, 1, DSADB_DEFAULT_PAGED_SECONDARY,
-      "build v2 indexed images and enable supported integer secondary reads and paged writes", NULL },
+    { "paged_secondary", SETTING_CHOICE, 0, 2, DSADB_DEFAULT_PAGED_SECONDARY,
+      "indexed images with postings of secondary keys, which paged reads and writes use: on, a key's "
+      "postings in a stripe packed in a list (v33 and later); entries, one tree entry each, as older "
+      "readers expect; off, none", NULL },
     { "spatial_delta_limit", SETTING_INT, 0, 4096, DSADB_DEFAULT_SPATIAL_DELTA_LIMIT,
       "distinct changed slots retained per point R-tree before rebuilding on a later read. "
       "Zero discards the tree on the first change", NULL },
@@ -849,7 +853,7 @@ int db_setting_parse(int which, const char *text, size_t size, long *out)
                 *out = (long)i;
                 return 1;
             }
-        if (which == DB_SETTING_SYNCHRONOUS_COMMIT) {
+        if (which == DB_SETTING_SYNCHRONOUS_COMMIT || which == DB_SETTING_PAGED_SECONDARY) {
             /* And a boolean's spellings, as PostgreSQL takes them. */
             if (same_name(text, "true", size) || same_name(text, "yes", size) || same_name(text, "1", size)) *out = 1;
             else if (same_name(text, "false", size) || same_name(text, "no", size) || same_name(text, "0", size))

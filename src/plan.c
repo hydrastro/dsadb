@@ -6111,12 +6111,15 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
     if (expr->op == OP_IN && !t->list) {
         /* col IN (bound, ...): its items follow the column. The cursor
          * reads a list of its own: typed copies, linked anew. */
-        size_t count;
+        size_t count, kept;
         db_expr_t *item, *read, *copy, *head, *tail;
         column = expr->left;
         if (!column || column->op != OP_COLUMN || !db_disk_secondary(s->table, column->index)) return;
         head = tail = NULL;
-        for (count = 0, item = column->next; item; item = item->next, count++) {
+        for (count = kept = 0, item = column->next; item; item = item->next, count++) {
+            /* A NULL item matches no row. */
+            if (item->op == OP_LITERAL && item->value.type == DB_NULL) continue;
+            kept++;
             read = secondary_bound(s, column->index, item, 0);
             copy = read ? (db_expr_t *)db_arena_alloc(s, sizeof(*copy)) : NULL;
             if (!copy) return;
@@ -6126,9 +6129,9 @@ static void secondary_term(db_stmt_t *s, db_expr_t *expr, secondary_terms_t *t)
             else head = copy;
             tail = copy;
         }
-        if (!count || count + 1 != expr->index) return;
+        if (!kept || count + 1 != expr->index) return;
         t->list = head;
-        t->list_count = count;
+        t->list_count = kept;
         t->list_column = column->index;
         return;
     }

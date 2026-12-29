@@ -2247,6 +2247,9 @@ enum { STATEMENT_BATCHES_MEMORY, STATEMENT_BATCHES_ALWAYS };
 /* paged_bigint_keys: BIGINT-keyed tables in a paged index: not at all,
  * when every key fits 32 bits (the wide layout), or with 64-bit keys. */
 enum { BIGINT_KEYS_OFF, BIGINT_KEYS_FIT, BIGINT_KEYS_ON };
+/* paged_secondary: postings packed in lists (1), one tree entry each (2). */
+#define DB_PAGED_SECONDARY_LISTS 1
+#define DB_PAGED_SECONDARY_ENTRIES 2
 /* default_null_order (DuckDB's names): where a sort key without NULLS
  * FIRST or LAST puts NULLs. */
 #define DB_NULLS_LOW 0             /* Below every value: first ascending (SQLite, MySQL, SQL Server). */
@@ -3704,6 +3707,7 @@ typedef unsigned long (*db_lexeme_count_fn)(void *user, const char *lexeme, size
 int db_tsvector_lexemes(db_t *db, const char *text, size_t size, db_lexeme_fn fn, void *user);
 int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn count, db_lexeme_fn emit,
                      void *user, unsigned long *rows);
+int db_tsquery_lexeme(db_stmt_t *s, const db_value_t *query, db_lexeme_fn emit, void *user);
 size_t db_index_order_edge(const db_table_t *t, const db_index_t *ix, size_t first, size_t end, int last);
 db_status_t db_index_extreme(db_stmt_t *s, db_index_t *ix, int last, db_value_t *out);
 /* An index's ordered view (index.c): current for a reader; the positions

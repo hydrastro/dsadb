@@ -50,6 +50,11 @@ int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn c
     *rows = 0;
     return 0;
 }
+int db_tsquery_lexeme(db_stmt_t *s, const db_value_t *query, db_lexeme_fn emit, void *user)
+{
+    (void)s; (void)query; (void)emit; (void)user;
+    return 0;
+}
 void db_text_drop(db_index_t *ix) { (void)ix; }
 int db_text_index_built(const db_index_t *ix) { (void)ix; return 0; }
 void db_text_note(db_index_t *ix, size_t slot) { (void)ix; (void)slot; }
@@ -4362,6 +4367,29 @@ int db_tsquery_cover(db_stmt_t *s, const db_value_t *query, db_lexeme_count_fn c
     fts_release(&m);
     *rows = cover.rows;
     return cover.rows != COVER_NONE;
+}
+
+/* A query of one lexeme, as @@ reads it, of any weight and no prefix: 1,
+ * the lexeme given to emit; 0 for any other query. */
+int db_tsquery_lexeme(db_stmt_t *s, const db_value_t *query, db_lexeme_fn emit, void *user)
+{
+    fts_mem_t m;
+    fts_node_t *q;
+    int single;
+    if (query->type != DB_TEXT) return 0;
+    m.db = s->db;
+    m.blocks = NULL;
+    m.failed = 0;
+    q = NULL;
+    if (query_operand(&m, s, FTS_ENGLISH, query, &q) != DB_OK) {
+        fts_release(&m);
+        db_clear_error(s->db);
+        return 0;
+    }
+    single = q && q->kind == Q_LEXEME && !q->prefix && !q->weights;
+    if (single) emit(user, q->text, q->size);
+    fts_release(&m);
+    return single;
 }
 
 int db_text_candidates(db_stmt_t *s, db_index_t *ix, const db_value_t *query, size_t *count, int *exact,

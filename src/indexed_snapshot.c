@@ -25,16 +25,22 @@
  * columns, snapshot.c posting_kind, and on the first column of a
  * composite key), which need postings, 64-bit keys (9 to 16: every
  * BIGINT-keyed table indexed, whatever its keys, snapshot.c key64_run;
- * entries of 64-bit words), and lexeme postings (17 to 32: a text index's
+ * entries of 64-bit words), lexeme postings (17 to 32: a text index's
  * tsvectors posted by lexeme, snapshot.c lexeme_column), which need
- * typed postings. */
+ * typed postings, and posting lists (33 to 64: a key's postings in a
+ * stripe packed in one list, snapshot.c flush_postings), which need
+ * postings. */
 #define INDEX_VERSION 1
 #define POSTING_BIT 1UL
 #define WIDE_BIT 2UL
 #define TYPED_BIT 4UL
 #define KEY64_BIT 8UL
 #define LEXEME_BIT 16UL
-#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT | KEY64_BIT | LEXEME_BIT))
+#define LIST_BIT 32UL
+#define LAST_VERSION (1 + (POSTING_BIT | WIDE_BIT | TYPED_BIT | KEY64_BIT | LEXEME_BIT | LIST_BIT))
+/* A posting list page: the next one's number plus one (0 for none), then
+ * this many bytes of the lists, which run on into the next page. */
+#define LIST_BYTES (TREE_BYTES - 4)
 
 struct db_isnap {
     db_t *db;
@@ -42,7 +48,13 @@ struct db_isnap {
     ds_pager_t pager;
     ds_pbtree_t tree;
     unsigned long pages, capacity, index_pages;
-    int writing, ready, secondary, wide, typed, key64, retry_key64, lexemes;
+    int writing, ready, secondary, wide, typed, key64, retry_key64, lexemes, lists;
+    /* While writing posting lists: the page they go on, pinned while open
+     * (list_data), and its bytes used. */
+    unsigned long list_page;
+    size_t list_used;
+    unsigned char *list_data;
+    int list_started;
     /* While writing: namespaces in use from 0 up, and the next one handed
      * out from the top for a 64-bit key's group (db_isnap_subspace). */
     unsigned long space_top, next_sub;
@@ -146,6 +158,11 @@ void db_isnap_need_lexemes(db_isnap_t *x)
     if (x->writing && x->secondary && x->typed && x->db->settings[DB_SETTING_PAGED_TEXT_POSTINGS]) x->lexemes = 1;
 }
 
+int db_isnap_lists(const db_isnap_t *x)
+{
+    return x && x->lists;
+}
+
 static unsigned long get_word(const unsigned char *src)
 {
     return (unsigned long)src[0] | ((unsigned long)src[1] << 8) |
@@ -156,7 +173,7 @@ static unsigned long version_of(const db_isnap_t *x)
 {
     return INDEX_VERSION + (x->secondary ? POSTING_BIT : 0) + (x->wide ? WIDE_BIT : 0) +
            (x->secondary && x->typed ? TYPED_BIT : 0) + (x->key64 ? KEY64_BIT : 0) +
-           (x->secondary && x->typed && x->lexemes ? LEXEME_BIT : 0);
+           (x->secondary && x->typed && x->lexemes ? LEXEME_BIT : 0) + (x->secondary && x->lists ? LIST_BIT : 0);
 }
 
 static void read_version(db_isnap_t *x, const unsigned char *header)
@@ -168,6 +185,7 @@ static void read_version(db_isnap_t *x, const unsigned char *header)
     x->typed = (bits & TYPED_BIT) != 0;
     x->key64 = (bits & KEY64_BIT) != 0;
     x->lexemes = (bits & LEXEME_BIT) != 0;
+    x->lists = (bits & LIST_BIT) != 0;
 }
 
 static int supported_version(const unsigned char *header)
@@ -176,7 +194,8 @@ static int supported_version(const unsigned char *header)
     version = get_word(header + 4);
     return version >= INDEX_VERSION && version <= LAST_VERSION &&
            (!((version - INDEX_VERSION) & TYPED_BIT) || ((version - INDEX_VERSION) & POSTING_BIT)) &&
-           (!((version - INDEX_VERSION) & LEXEME_BIT) || ((version - INDEX_VERSION) & TYPED_BIT));
+           (!((version - INDEX_VERSION) & LEXEME_BIT) || ((version - INDEX_VERSION) & TYPED_BIT)) &&
+           (!((version - INDEX_VERSION) & LIST_BIT) || ((version - INDEX_VERSION) & POSTING_BIT));
 }
 
 static void set_word(unsigned char *dst, unsigned long value)
@@ -418,6 +437,108 @@ void db_isnap_bulk_close(db_t *db, db_bulk_index_t *bulk)
     db_free(db, bulk);
 }
 
+/* ---- posting lists ------------------------------------------------------- */
+
+/* A list's bytes, on from where the last one ended: its page and offset
+ * in *page and *offset. The page being filled stays pinned until
+ * db_isnap_list_close. */
+db_status_t db_isnap_list_write(db_isnap_t *x, const unsigned char *bytes, size_t size,
+                                unsigned long *page, unsigned long *offset)
+{
+    unsigned long next;
+    void *data;
+    size_t n;
+    ds_status_t rc;
+    if (!x->writing || !x->lists) return db_fail(x->db, DB_ERROR, 0, "posting lists are not being written");
+    if (!x->list_data && x->list_started) {
+        rc = ds_pager_get(&x->pager, x->list_page, &data);
+        if (rc != DS_OK) return db_store_error(x->db, rc);
+        x->list_data = (unsigned char *)data;
+    }
+    if (!x->list_data || x->list_used == LIST_BYTES) {
+        rc = ds_pager_new(&x->pager, &next, &data);
+        if (rc != DS_OK) return db_store_error(x->db, rc);
+        if (x->list_data) {
+            set_word(x->list_data, next + 1);
+            rc = ds_pager_mark_dirty(&x->pager, x->list_page);
+            if (rc == DS_OK) rc = ds_pager_unpin(&x->pager, x->list_page);
+            if (rc != DS_OK) return db_store_error(x->db, rc);
+        }
+        x->list_page = next;
+        x->list_data = (unsigned char *)data;
+        x->list_used = 0;
+        x->list_started = 1;
+    }
+    *page = x->list_page;
+    *offset = (unsigned long)x->list_used;
+    while (size) {
+        if (x->list_used == LIST_BYTES) {
+            rc = ds_pager_new(&x->pager, &next, &data);
+            if (rc != DS_OK) return db_store_error(x->db, rc);
+            set_word(x->list_data, next + 1);
+            rc = ds_pager_mark_dirty(&x->pager, x->list_page);
+            if (rc == DS_OK) rc = ds_pager_unpin(&x->pager, x->list_page);
+            if (rc != DS_OK) return db_store_error(x->db, rc);
+            x->list_page = next;
+            x->list_data = (unsigned char *)data;
+            x->list_used = 0;
+        }
+        n = LIST_BYTES - x->list_used;
+        if (n > size) n = size;
+        memcpy(x->list_data + 4 + x->list_used, bytes, n);
+        x->list_used += n;
+        bytes += n;
+        size -= n;
+    }
+    return DB_OK;
+}
+
+/* The page being filled goes back to the pager (dirty); the next list
+ * goes on in it. */
+db_status_t db_isnap_list_close(db_isnap_t *x)
+{
+    ds_status_t rc;
+    if (!x->list_data) return DB_OK;
+    rc = ds_pager_mark_dirty(&x->pager, x->list_page);
+    if (rc == DS_OK) rc = ds_pager_unpin(&x->pager, x->list_page);
+    x->list_data = NULL;
+    return rc == DS_OK ? DB_OK : db_store_error(x->db, rc);
+}
+
+/* A list's bytes from (page, offset), through the walk's pager when it has
+ * one: size bytes into out, page and offset moved past them. */
+db_status_t db_isnap_list_read(db_isnap_t *x, db_index_walk_t *walk, unsigned long *page,
+                               unsigned long *offset, unsigned char *out, size_t size)
+{
+    ds_pager_t *pager;
+    void *data;
+    size_t n;
+    unsigned long next;
+    ds_status_t rc;
+    pager = walk && walk->bulk ? &walk->bulk->pager : &x->pager;
+    while (size) {
+        if (*offset > LIST_BYTES || *page == 0 || (!x->writing && *page >= x->index_pages))
+            return db_fail(x->db, DB_CORRUPT, 0, "invalid snapshot posting list");
+        rc = ds_pager_get(pager, *page, &data);
+        if (rc != DS_OK) return db_store_error(x->db, rc);
+        n = LIST_BYTES - *offset;
+        if (n > size) n = size;
+        memcpy(out, (unsigned char *)data + 4 + *offset, n);
+        next = get_word((unsigned char *)data);
+        rc = ds_pager_unpin(pager, *page);
+        if (rc != DS_OK) return db_store_error(x->db, rc);
+        out += n;
+        size -= n;
+        *offset += (unsigned long)n;
+        if (*offset == LIST_BYTES && size) {
+            if (!next) return db_fail(x->db, DB_CORRUPT, 0, "invalid snapshot posting list");
+            *page = next - 1;
+            *offset = 0;
+        }
+    }
+    return DB_OK;
+}
+
 /* Each ordered scan stays in a single tree namespace. Reverse live
  * directories use complemented keys, so both directions advance in
  * leaf order. An overlay can win the merge several times before the
@@ -464,6 +585,38 @@ db_status_t db_isnap_advance(db_isnap_t *x, unsigned long space, unsigned long k
     status = walk_lower(x, space, key, last, words, &temp);
     ds_pbtree_iter_destroy(&temp.iter);
     return status;
+}
+
+/* The first entry at or after (space, key), before end_space's: its
+ * namespace, key and words in found_space, found_key and words; DB_DONE
+ * past them. The walk's iterator steps on, as walk_lower's does. */
+db_status_t db_isnap_entry(db_isnap_t *x, db_index_walk_t *walk, unsigned long space, unsigned long key,
+                           unsigned long end_space, unsigned long *found_space, unsigned long *found_key,
+                           unsigned long *words)
+{
+    ds_pbtree_iter_t *it;
+    ds_status_t rc;
+    unsigned long target;
+    it = &walk->iter;
+    target = tree_key(space, key);
+    if (!it->tree) {
+        rc = ds_pbtree_iter_init(it, walk->bulk ? &walk->bulk->tree : &x->tree, target);
+        if (rc != DS_OK) {
+            memset(it, 0, sizeof(*it));
+            return db_store_error(x->db, rc);
+        }
+    } else {
+        while (ds_pbtree_iter_valid(it) && it->key < target) {
+            if (DB_INTERRUPTED(x->db)) return DB_CANCELLED;
+            rc = ds_pbtree_iter_next(it);
+            if (rc != DS_OK) return db_store_error(x->db, rc);
+        }
+    }
+    if (!ds_pbtree_iter_valid(it) || it->key < target || it->key >= tree_key(end_space, 0)) return DB_DONE;
+    *found_space = (it->key >> 16) >> 16;
+    *found_key = it->key & MAX_U32;
+    get_words(x, it->value, words);
+    return DB_OK;
 }
 
 void db_isnap_probe(db_isnap_t *x, int primary)
@@ -565,6 +718,7 @@ db_status_t db_isnap_encode(db_t *db, ds_page_store_t *file)
     init_views(&x, db, file);
     x.writing = 1;
     x.secondary = db->settings[DB_SETTING_PAGED_SECONDARY] != 0;
+    x.lists = db->settings[DB_SETTING_PAGED_SECONDARY] == DB_PAGED_SECONDARY_LISTS;
     x.key64 = wants_key64(db);
     status = db_snapshot_layout(db, NULL, NULL, &x.capacity);
     if (status != DB_OK) return status;
@@ -677,6 +831,7 @@ static db_status_t live_file(db_t *db, int fd, int writing, db_isnap_t **out)
     init_views(x, db, &file);
     x->writing = writing;
     x->secondary = writing && db->settings[DB_SETTING_PAGED_SECONDARY];
+    x->lists = writing && db->settings[DB_SETTING_PAGED_SECONDARY] == DB_PAGED_SECONDARY_LISTS;
     x->key64 = writing && (db->rebuild_key64 || wants_key64(db));
     *out = x;
     return DB_OK;
