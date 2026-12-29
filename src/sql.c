@@ -15900,6 +15900,142 @@ static db_derived_t *input_error_source(parser_t *p, char **alias_out)
     return p->status == DB_OK ? d : NULL;
 }
 
+/* The number of a ROWS FROM row: the first of its count functions' to
+ * have it. */
+static void rows_number(text_buffer_t *b, size_t count)
+{
+    char item[48];
+    size_t i;
+    if (count > 1) text_put(b, "COALESCE(");
+    for (i = 0; i < count; i++) {
+        sprintf(item, "%s\"dsadb rows %lu\".ordinality", i ? ", " : "", (unsigned long)i + 1);
+        text_put(b, item);
+    }
+    if (count > 1) text_put(b, ")");
+}
+
+/* ROWS FROM ( at p. */
+static int rows_from_follows(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "rows") || p->quoted) return 0;
+    look = *p;
+    advance(&look);
+    if (!keyword(&look, "from") || look.quoted) return 0;
+    advance(&look);
+    return look.status == DB_OK && look.token == TK_LPAREN;
+}
+
+/* ROWS FROM (f (...) [AS (columns)], ...) [WITH ORDINALITY] [[AS] alias
+ * [(names)]]: PostgreSQL's functions side by side, a row for each row of
+ * the longest, NULLs where one has ended. Read as the derived query that
+ * numbers each function's rows WITH ORDINALITY and joins each to those
+ * before on that number (FULL JOIN), in its order; its arguments read the
+ * FROM items before it, as a function's do. */
+static db_derived_t *rows_from_source(parser_t *p, char **alias_out)
+{
+    parser_t q;
+    text_buffer_t b;
+    size_t starts[DB_MAX_COLUMNS], ends[DB_MAX_COLUMNS], defs[DB_MAX_COLUMNS], defs_end[DB_MAX_COLUMNS];
+    size_t count, depth, i, n;
+    char item[80], *alias, *names[DB_MAX_COLUMNS];
+    int ordinality;
+    db_derived_t *d;
+    advance(p);
+    advance(p);
+    expect(p, TK_LPAREN);
+    for (count = 0; p->status == DB_OK; count++) {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many functions in ROWS FROM"); return NULL; }
+        starts[count] = p->start;
+        ends[count] = defs[count] = defs_end[count] = 0;
+        for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+            if (!depth && (p->token == TK_COMMA || p->token == TK_RPAREN)) break;
+            if (!depth && keyword(p, "as") && followed_by(p, TK_LPAREN, NULL)) {
+                /* A record function's column definitions. */
+                ends[count] = p->start;
+                advance(p);
+                defs[count] = p->end;
+                for (depth = 0; p->status == DB_OK && p->token != TK_END; advance(p)) {
+                    if (p->token == TK_LPAREN) depth++;
+                    else if (p->token == TK_RPAREN && !--depth) break;
+                }
+                defs_end[count] = p->start;
+                expect(p, TK_RPAREN);
+                break;
+            }
+            if (p->token == TK_LPAREN) depth++;
+            else if (p->token == TK_RPAREN) depth--;
+        }
+        if (!ends[count]) ends[count] = p->start;
+        if (p->status == DB_OK && ends[count] == starts[count]) parse_fail(p, DB_SYNTAX, "ROWS FROM needs a function");
+        if (p->status != DB_OK || p->token != TK_COMMA) { count++; break; }
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status != DB_OK) return NULL;
+    ordinality = keyword(p, "with") && followed_by(p, TK_END, "ordinality");
+    if (ordinality) {
+        advance(p);
+        advance(p);
+    }
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    text_put(&b, "(SELECT ");
+    for (i = 0; i < count; i++) {
+        sprintf(item, "%s\"dsadb rows %lu\"", i ? ", " : "", (unsigned long)i + 1);
+        text_put(&b, item);
+        text_put(&b, ".* EXCLUDE (ordinality)");
+    }
+    if (ordinality) {
+        text_put(&b, ", ");
+        rows_number(&b, count);
+        text_put(&b, " AS ordinality");
+    }
+    text_put(&b, " FROM ");
+    for (i = 0; i < count; i++) {
+        /* Each function after the first the first item of a query of its
+         * own, where any takes WITH ORDINALITY and column definitions. The
+         * joins keep the numbers' order: a FULL JOIN gives its left rows in
+         * their order, then the right rows no left row matched in theirs. */
+        if (i) text_put(&b, " FULL JOIN (SELECT * FROM ");
+        text_add(&b, p->sql + starts[i], ends[i] - starts[i]);
+        sprintf(item, " WITH ORDINALITY AS \"dsadb rows %lu\"", (unsigned long)i + 1);
+        text_put(&b, item);
+        if (defs_end[i]) {
+            text_put(&b, "(");
+            text_add(&b, p->sql + defs[i], defs_end[i] - defs[i]);
+            text_put(&b, ")");
+        }
+        if (!i) continue;
+        sprintf(item, ") AS \"dsadb rows %lu\" ON \"dsadb rows %lu\".ordinality = ", (unsigned long)i + 1,
+                (unsigned long)i + 1);
+        text_put(&b, item);
+        rows_number(&b, i);
+    }
+    text_put(&b, ")");
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    q.correlate = 1;
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!alias) alias = "rows_from";
+    p->status = db_derived_schema(d, alias, names, n);
+    *alias_out = alias;
+    return p->status == DB_OK ? d : NULL;
+}
+
 static db_derived_t *options_source(parser_t *p, char **alias_out)
 {
     parser_t q, look;
@@ -20367,6 +20503,13 @@ static void from_clause(parser_t *p)
         s->left_refs = outer_operands(p, s->left_derived, NULL);
         if (p->status != DB_OK) return;
         if (!s->left_derived->correlated) s->left_refs = NULL;
+    } else if (rows_from_follows(p)) {
+        s->left_derived = rows_from_source(p, &s->alias);
+        if (p->status != DB_OK) return;
+        s->table_name = s->alias;
+        s->left_refs = outer_operands(p, s->left_derived, NULL);
+        if (p->status != DB_OK) return;
+        if (!s->left_derived->correlated) s->left_refs = NULL;
     } else {
         db_table_t *function;
         function = table_function_follows(p);
@@ -20735,6 +20878,22 @@ static void from_clause(parser_t *p)
                 join.derived = d;
                 join.alias = alias;
             }
+            join.name = join.alias;
+            join.lateral_refs = outer_operands(p, join.derived, NULL);
+            if (p->status != DB_OK) return;
+            if (join.derived->correlated) {
+                join.lateral_stale = 1;
+                join.enclosing = closed;
+            } else join.lateral_refs = NULL;
+        } else if (rows_from_follows(p)) {
+            /* ROWS FROM: its functions read the FROM items before it. */
+            int closed;
+            closed = join.kind == JOIN_RIGHT || join.kind == JOIN_FULL || join.natural;
+            if (closed && lateral) {
+                parse_fail(p, DB_SYNTAX, "LATERAL cannot follow RIGHT, FULL or NATURAL JOIN"); return;
+            }
+            join.derived = rows_from_source(p, &join.alias);
+            if (p->status != DB_OK) return;
             join.name = join.alias;
             join.lateral_refs = outer_operands(p, join.derived, NULL);
             if (p->status != DB_OK) return;
@@ -21807,6 +21966,7 @@ static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out)
     db_derived_t *d;
     char *alias, *names[DB_MAX_COLUMNS], name[32];
     size_t depth, n, i;
+    int ordinality;
     look = *p;
     memset(&srf, 0, sizeof(srf));
     srf.start = look.start;
@@ -21823,14 +21983,22 @@ static db_derived_t *srf_source(parser_t *p, int kind, char **alias_out)
     } while (look.status == DB_OK && depth && look.token != TK_END);
     if (look.status != DB_OK) { p->status = look.status; return NULL; }
     srf.end = look.start;
+    /* WITH ORDINALITY: each row's number, in the order the function
+     * makes them. */
+    ordinality = keyword(&look, "with") && followed_by(&look, TK_END, "ordinality");
     memset(&b, 0, sizeof(b));
     b.db = p->stmt->db;
     text_put(&b, "(SELECT \"dsadb srf\".v AS ");
     text_quoted(&b, name, '"');
+    if (ordinality) text_put(&b, ", ROW_NUMBER() OVER () AS ordinality");
     text_put(&b, " FROM ");
     srf_item_text(p, &srf, &b);
     text_put(&b, " AS \"dsadb srf\"(v))");
     while (p->status == DB_OK && p->start < srf.end) advance(p);
+    if (ordinality) {
+        advance(p);
+        advance(p);
+    }
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
     q = *p;
     q.sql = db_arena_copy(p->stmt, b.data, b.size);

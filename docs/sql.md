@@ -308,7 +308,19 @@ rename either column.
 SELECT day, n
 FROM generate_dates(DATE '2024-02-28', DATE '2024-03-01')
 WITH ORDINALITY AS calendar(day, n);
+
+SELECT * FROM ROWS FROM (generate_series(1, 3), unnest(ARRAY['a', 'b']))
+WITH ORDINALITY AS t(n, s, o);                      -- 1 a 1, 2 b 2, 3 NULL 3
 ```
+
+As in PostgreSQL, `ROWS FROM (f(...) [AS (columns)], ...) [WITH
+ORDINALITY]` puts functions side by side: a row for each row of the
+longest, NULL where a function has no more, in the functions' order. A
+function may name a record's columns (`json_to_recordset(...) AS (a int,
+b text)`), and the arguments read the FROM items before it, as a
+function's do. It is the FULL JOIN of the functions on their rows'
+numbers. `string_to_table`, `regexp_split_to_table`, `regexp_matches` and
+`generate_subscripts` take `WITH ORDINALITY` too.
 
 Standalone VALUES accepts LIMIT, OFFSET and FETCH FIRST/NEXT. Copy rows
 between compatible tables with `INSERT INTO target TABLE source`, including

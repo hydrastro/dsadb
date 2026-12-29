@@ -1911,6 +1911,49 @@ def merge_by_source(dsadb):
     db.close()
 
 
+def rows_from(dsadb):
+    """PostgreSQL's ROWS FROM (...) [WITH ORDINALITY]: functions side by
+    side, NULLs for the shorter ones, in their rows' order, with column
+    definitions, aliases, LATERAL arguments and parameters, as PostgreSQL
+    17 answers them."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(10, 11))",
+             [(1, 10), (2, 11), (3, None)]),
+            ("SELECT * FROM ROWS FROM (generate_series(1, 3), unnest(ARRAY['a', 'b'])) WITH ORDINALITY",
+             [(1, "a", 1), (2, "b", 2), (3, None, 3)]),
+            ("SELECT n, s, o FROM ROWS FROM (generate_series(1, 2), unnest(ARRAY['a', 'b', 'c'])) WITH ORDINALITY "
+             "AS t(n, s, o)", [(1, "a", 1), (2, "b", 2), (None, "c", 3)]),
+            ("SELECT t.* FROM ROWS FROM (unnest(ARRAY[1, 2]), upper('x')) AS t(a, b)", [(1, "X"), (2, None)]),
+            ("SELECT * FROM ROWS FROM (generate_series(1, 2)) AS t", [(1,), (2,)]),
+            ("SELECT * FROM ROWS FROM (json_to_recordset('[{\"a\":1,\"b\":\"x\"},{\"a\":2}]') AS (a int, b text), "
+             "generate_series(1, 3))", [(1, "x", 1), (2, None, 2), (None, None, 3)]),
+            ("SELECT * FROM (VALUES (2), (3)) v(k), LATERAL ROWS FROM (generate_series(1, v.k), generate_series(5, 5)) "
+             "AS g(x, y) ORDER BY 1, 2", [(2, 1, 5), (2, 2, None), (3, 1, 5), (3, 2, None), (3, 3, None)]),
+            ("SELECT * FROM (VALUES (2)) v(k), ROWS FROM (generate_series(1, v.k)) AS g(x)", [(2, 1), (2, 2)]),
+            ("SELECT * FROM ROWS FROM (unnest(ARRAY[1,2], ARRAY['x','y','z']))", [(1, "x"), (2, "y"), (None, "z")]),
+            ("SELECT * FROM ROWS FROM (generate_series(1, 0), generate_series(1, 0))", []),
+            ("SELECT * FROM ROWS FROM (generate_series(1, 5), generate_series(10, 11), "
+             "unnest(ARRAY['a','b','c','d','e','f','g'])) WITH ORDINALITY",
+             [(1, 10, "a", 1), (2, 11, "b", 2), (3, None, "c", 3), (4, None, "d", 4), (5, None, "e", 5),
+              (None, None, "f", 6), (None, None, "g", 7)]),
+            ("SELECT * FROM ROWS FROM (unnest(ARRAY[]::int[]), generate_series(1, 3), unnest(ARRAY['x'])) "
+             "WITH ORDINALITY", [(None, 1, "x", 1), (None, 2, None, 2), (None, 3, None, 3)]),
+            ("SELECT * FROM ROWS FROM (regexp_split_to_table('a b c', ' '), string_to_table('x,y', ',')) "
+             "WITH ORDINALITY", [("a", "x", 1), ("b", "y", 2), ("c", None, 3)]),
+            ("SELECT * FROM regexp_split_to_table('a b', ' ') WITH ORDINALITY AS r(w, n)", [("a", 1), ("b", 2)]),
+            ("SELECT * FROM generate_subscripts(ARRAY[5, 6], 1) WITH ORDINALITY", [(1, 1), (2, 2)])):
+        case(db, sql, want)
+    case(db, "SELECT * FROM ROWS FROM (generate_series(1, ?), unnest(CAST(? AS int[]))) WITH ORDINALITY",
+         [(1, 7, 1), (2, 8, 2), (None, 9, 3)], (2, "{7,8,9}"))
+    case(db, "SELECT x.*, ? FROM ROWS FROM (generate_series(?, 3), upper(?)) AS x(a, b)",
+         [(2, "Q", "z"), (3, None, "z")], ("z", 2, "q"))
+    case(db, "SELECT count(*), sum(a), sum(b) FROM ROWS FROM (generate_series(1, 30000), generate_series(1, 15000)) "
+             "AS t(a, b)", [(30000, 450015000, 112507500)])
+    case(db, "SELECT * FROM ROWS FROM ()", "")
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -2888,6 +2931,7 @@ def main():
         merge_returning(dsadb)
         merge_by_source(dsadb)
         statement_trigger_events(dsadb)
+        rows_from(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)
