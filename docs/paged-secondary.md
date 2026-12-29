@@ -239,10 +239,10 @@ five; EXPLAIN shows the plan, the run decides):
 
 | query | scan ms | with postings ms |
 |---|---:|---:|
-| `sum(id)` where n = 5 (12,987 rows) | 56.3 | 17.3 |
-| where n < 40 (519,481 rows) | 55.4 | 56.4, a scan |
-| where the TEXT is one user's (200 rows) | 87.8 | 0.70 |
-| where n IN thirty values (389,610 rows) | 59.1 | 55.5, a scan |
+| `sum(id)` where n = 5 (12,987 rows) | 48.6 | 7.13 |
+| where n < 40 (519,481 rows) | 49.5 | 50.0, a scan |
+| where the TEXT is one user's (200 rows) | 81.9 | 0.22 |
+| where n IN thirty values (389,610 rows) | 59.0 | 59.0, a scan |
 
 ## Counts
 

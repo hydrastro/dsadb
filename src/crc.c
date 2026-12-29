@@ -1,7 +1,10 @@
 /* CRC-32 (IEEE 802.3, as zlib), the checksum of snapshot and live store
- * pages: ds_crc32's values, eight bytes a step (slicing-by-8), which a
- * small commit's page checksum is about five times faster for; and the
- * zeros after a page's bytes taken in a few steps, unread. */
+ * pages: ds_crc32's values, 64 bytes a step by the processor's
+ * carry-less multiply where it has one (x86-64's PCLMULQDQ: a page in
+ * about a ninth of the time), else eight bytes a step (slicing-by-8),
+ * which a small commit's page checksum is about five times faster for;
+ * and the zeros after a page's bytes taken in a few steps, unread.
+ * DSADB_CRC_PORTABLE leaves the tables alone. */
 #include "internal.h"
 
 static const unsigned long crc_tables[8][256] = {
@@ -367,12 +370,11 @@ static const unsigned long crc_tables[8][256] = {
     }
 };
 
-unsigned long db_crc32(unsigned long crc, const void *data, size_t size)
+/* The register over the bytes, as raw bits (no inversions): eight bytes
+ * a step through the tables. */
+static unsigned long crc_bytes(unsigned long crc, const unsigned char *p, size_t size)
 {
-    const unsigned char *p;
     unsigned long one, two;
-    p = (const unsigned char *)data;
-    crc = (crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
     while (size >= 8) {
         one = crc ^ ((unsigned long)p[0] | (unsigned long)p[1] << 8 |
                      (unsigned long)p[2] << 16 | (unsigned long)p[3] << 24);
@@ -385,7 +387,81 @@ unsigned long db_crc32(unsigned long crc, const void *data, size_t size)
         size -= 8;
     }
     while (size--) crc = crc_tables[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8);
-    return (crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+    return crc;
+}
+
+/* x86-64's carry-less multiply (PCLMULQDQ), where the processor has it:
+ * 64 bytes a step in four lanes of 128 bits, each lane folded onto the
+ * lane 64 bytes on by multiplying its halves by x^(512+32) and
+ * x^(512-32) modulo the polynomial (reflected, as the bytes come), then
+ * the lanes onto one another by x^(128+32) and x^(128-32), and the 16
+ * bytes that make it, with the bytes after them, through the tables.
+ * The constants are those powers, bit-reflected and doubled:
+ * [x^n mod P(x) * x^32]' << 1. */
+#if !defined(DSADB_CRC_PORTABLE) && defined(__x86_64__) && defined(__GNUC__) && \
+    (defined(__clang__) || __GNUC__ >= 5)
+#define CRC_FOLDS 1
+__extension__ typedef long long crc_lanes_t __attribute__((vector_size(16)));
+
+__attribute__((target("pclmul"))) static crc_lanes_t crc_fold(crc_lanes_t x, crc_lanes_t k, crc_lanes_t next)
+{
+    return __builtin_ia32_pclmulqdq128(x, k, 0x00) ^ __builtin_ia32_pclmulqdq128(x, k, 0x11) ^ next;
+}
+
+__attribute__((target("pclmul"))) static unsigned long crc_folded(unsigned long crc, const unsigned char *p,
+                                                                  size_t size)
+{
+    crc_lanes_t x0, x1, x2, x3, next, k;
+    unsigned char rest[16];
+    memcpy(&x0, p, 16);
+    memcpy(&x1, p + 16, 16);
+    memcpy(&x2, p + 32, 16);
+    memcpy(&x3, p + 48, 16);
+    memset(&next, 0, sizeof(next));
+    memcpy(&next, &crc, 4);
+    x0 ^= next;
+    p += 64;
+    size -= 64;
+    memset(&k, 0, sizeof(k));
+    k[0] = (long)(((1UL << 16) << 16) | 0x54442BD4UL);
+    k[1] = (long)(((1UL << 16) << 16) | 0xC6E41596UL);
+    while (size >= 64) {
+        memcpy(&next, p, 16);
+        x0 = crc_fold(x0, k, next);
+        memcpy(&next, p + 16, 16);
+        x1 = crc_fold(x1, k, next);
+        memcpy(&next, p + 32, 16);
+        x2 = crc_fold(x2, k, next);
+        memcpy(&next, p + 48, 16);
+        x3 = crc_fold(x3, k, next);
+        p += 64;
+        size -= 64;
+    }
+    k[0] = (long)(((1UL << 16) << 16) | 0x751997D0UL);
+    k[1] = (long)0xCCAA009EUL;
+    x0 = crc_fold(x0, k, x1);
+    x0 = crc_fold(x0, k, x2);
+    x0 = crc_fold(x0, k, x3);
+    while (size >= 16) {
+        memcpy(&next, p, 16);
+        x0 = crc_fold(x0, k, next);
+        p += 16;
+        size -= 16;
+    }
+    memcpy(rest, &x0, 16);
+    return crc_bytes(crc_bytes(0, rest, 16), p, size);
+}
+#endif
+
+unsigned long db_crc32(unsigned long crc, const void *data, size_t size)
+{
+    const unsigned char *p;
+    p = (const unsigned char *)data;
+    crc = (crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+#ifdef CRC_FOLDS
+    if (size >= 64 && __builtin_cpu_supports("pclmul")) return (crc_folded(crc, p, size) ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+#endif
+    return (crc_bytes(crc, p, size) ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
 }
 
 /* The register's change over 2^k zero bytes, k = 0..12 (to 4096), a

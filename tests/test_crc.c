@@ -1,8 +1,10 @@
-/* crc.c's CRC-32: the check value of "123456789", and db_crc32_zeros
- * against db_crc32 over the zeros it skips: every length a page's tail
- * can have, longer runs too, after random bytes and from any register,
- * and chained; and db_crc32_combine against the sum of both parts at once
- * (make test-crc). */
+/* crc.c's CRC-32: the check value of "123456789", and db_crc32 against
+ * the polynomial a bit at a time, at every length to 300 and random
+ * ones past it, any start and any register (the processor's folding
+ * runs from 64 bytes); db_crc32_zeros against db_crc32 over the zeros
+ * it skips: every length a page's tail can have, longer runs too, after
+ * random bytes and from any register, and chained; and db_crc32_combine
+ * against the sum of both parts at once (make test-crc). */
 #include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,18 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "test_crc.c:%d: %s\n", __LINE__, #x); \
     exit(EXIT_FAILURE); } } while (0)
+
+/* The reflected polynomial a bit at a time. */
+static unsigned long bitwise(unsigned long crc, const unsigned char *p, size_t n)
+{
+    int k;
+    crc = ~crc & 0xFFFFFFFFUL;
+    while (n--) {
+        crc ^= *p++;
+        for (k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1)));
+    }
+    return ~crc & 0xFFFFFFFFUL;
+}
 
 int main(void)
 {
@@ -25,6 +39,17 @@ int main(void)
     }
     memset(zeros, 0, sizeof(zeros));
     checks = 0;
+    for (i = 0; i < 20000; i++) {
+        unsigned long start;
+        size_t at;
+        seed = seed * 1103515245UL + 12345UL;
+        head = i < 300 * 64 ? i / 64 : (seed >> 8) % 9000;
+        at = i % 61;
+        seed = seed * 1103515245UL + 12345UL;
+        start = i % 5 ? (seed >> 3) & 0xFFFFFFFFUL : 0;
+        CHECK(db_crc32(start, buf + at, head) == bitwise(start, buf + at, head));
+        checks++;
+    }
     /* A page: 16 header bytes and a payload, then zeros to its checksum. */
     for (head = 0; head <= 4092; head += 1 + head / 64) {
         tail = 4092 - head;

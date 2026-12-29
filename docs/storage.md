@@ -104,8 +104,13 @@ at a page each, and a checkpoint copies home the few pages they share
 rather than one per commit: the longest commit, the one that runs the
 checkpoint, takes under 4 ms rather than 12.8 ms, and the mean one-row
 commit with synchronous_commit off 20 µs rather than 45. The pages'
-CRC-32 is computed eight bytes a step (2 µs a page, against 10 µs a byte
-at a time).
+CRC-32 is computed 64 bytes a step by the processor's carry-less
+multiply where x86-64 has it (PCLMULQDQ: 0.34 µs a page here, 11.9 GB/s),
+else eight bytes a step (3.1 µs, against 10 µs a byte at a time); build
+with `-DDSADB_CRC_PORTABLE` for the tables alone. Under callgrind a scan
+of 200,000 paged rows spends 1.3% of its instructions checksumming the
+pages, where it spent 8.9%, and a read of a few rows a page through
+postings 28%, where it spent 74%.
 
 ## Buffer pool: data larger than memory
 
