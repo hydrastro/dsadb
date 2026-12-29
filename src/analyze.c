@@ -1736,6 +1736,7 @@ void db_advice_note(db_stmt_t *s)
 {
     reorder_t *r;
     size_t k, column, count;
+    int any;
     db_t *db;
     db = s->db;
     if (!s->table || !s->table_name || s->left_derived || s->series || s->info || s->table->disk ||
@@ -1751,14 +1752,19 @@ void db_advice_note(db_stmt_t *s)
     if (!take_item(r, s->table_name, s->alias, 0)) goto done;
     r->n = 1;
     r->items[0].rows = s->rows_before;     /* The rows the scan read, as it started. */
-    r->items[0].stats = db_table_statistics(db, r->items[0].table);
     if (split(r, s->where, 0, 0) < 0) goto done;
-    for (k = 0; k < r->count; k++) {
+    for (k = 0, any = 0; k < r->count; k++) {
         conjunct_t *c;
         c = &r->conj[k];
         r->beyond = 0;
         if (expr_mask(r, c->expr, &c->mask, 0, 0) < 0 || r->beyond) c->mask = 0;
+        if (c->mask == 1 && drives(r, 0, c->expr, &column, &count) && !db_advice_indexed(s->table, column)) any = 1;
     }
+    /* The statistics that weigh the conditions are made only for one an
+     * index would drive on a column without one: a scan of other
+     * conditions (DBSIZE's) or none makes none. */
+    if (!any) goto done;
+    r->items[0].stats = db_table_statistics(db, r->items[0].table);
     weigh(r);
     for (k = 0; k < r->count; k++) {
         const db_column_t *col;

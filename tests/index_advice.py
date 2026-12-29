@@ -122,6 +122,16 @@ def main():
     check(not db.execute("SELECT * FROM dsadb_index_advice"), "pg_stat_reset clears it")
     db.execute("SELECT count(*) FROM big WHERE g = 1")
     check(set(advice(db)) == {("g", "equality")}, "noted again")
+    # Statistics are made for a condition an index would drive only: a scan
+    # of others (Redis's DBSIZE: until IS NULL OR until > now) makes none.
+    db.execute("CREATE TABLE fresh (id INTEGER PRIMARY KEY, g INTEGER, h INTEGER)")
+    db.execute("INSERT INTO fresh SELECT i, i % 40, i % 997 FROM generate_series(1, 2000) AS s(i)")
+    analyses = "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 'fresh'"
+    db.execute("SELECT count(*) FROM fresh WHERE g = 1 OR h = 3")
+    db.execute("SELECT count(*) FROM fresh WHERE g + h = 4")
+    check(db.execute(analyses) == [(0,)], ("no statistics for conditions no index drives", db.execute(analyses)))
+    db.execute("SELECT count(*) FROM fresh WHERE g = 1")
+    check(db.execute(analyses) == [(1,)], ("statistics for one it drives", db.execute(analyses)))
     print("index advice: %d checks passed" % CHECKS[0])
 
 

@@ -935,8 +935,10 @@ int db_compare_values(const db_value_t *a, const db_value_t *b)
     /* DOUBLE values are finite: no NaN to order. */
     if (a->type == DB_DOUBLE && b->type == DB_DOUBLE)
         return (a->u.real > b->u.real) - (a->u.real < b->u.real);
-    /* VARCHAR under the default collation: one test. */
-    if (a->type != DB_TEXT || b->type != DB_TEXT || ((long)(a->zone | b->zone) | a->u.basic.integer | b->u.basic.integer))
+    /* VARCHAR under the default collation, and binary strings (BYTEA, the
+     * Redis tables' keys): one test, then their bytes. */
+    if (a->type != b->type || (a->type != DB_TEXT && a->type != DB_BINARY) ||
+        ((long)(a->zone | b->zone) | a->u.basic.integer | b->u.basic.integer))
         return db_compare_mixed(a, b);
     x = (const unsigned char *)a->u.basic.text.data;
     y = (const unsigned char *)b->u.basic.text.data;
