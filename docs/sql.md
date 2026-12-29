@@ -3091,7 +3091,9 @@ characteristics are `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `NO SQL`,
 `PARAMETER STYLE SQL`, `DYNAMIC RESULT SETS 0` and `{NEW | OLD} SAVEPOINT
 LEVEL`. A body is one statement, usually `[label:] BEGIN [[NOT] ATOMIC]
 declarations statements END [label]`, whose declarations are variables
-(`DECLARE a, b type [DEFAULT value]`), conditions (`DECLARE c CONDITION
+(`DECLARE a, b type [DEFAULT value]`), records (`DECLARE r RECORD`,
+PostgreSQL's: `INTO r` and `SET (r) = (query)` give it the row's
+columns, read as `r.column`), conditions (`DECLARE c CONDITION
 [FOR SQLSTATE 'xxxxx']`), cursors (`DECLARE c CURSOR FOR query`) and
 handlers (`DECLARE {CONTINUE | EXIT | UNDO} HANDLER FOR {SQLSTATE
 'xxxxx' | condition | SQLEXCEPTION | SQLWARNING | NOT FOUND}, ...

@@ -4810,7 +4810,10 @@ typedef struct db_psm_var {
     char label[64];                /* Qualifier: block label, routine or FOR name. */
     db_column_t type;
     size_t slot;
-    struct db_psm *loop;           /* A FOR loop's columns: they live in the loop. */
+    /* A FOR loop's columns, or a record's fields (its PSM_VARIABLE node):
+     * they live in that node, and this name stands for them; a record's
+     * field points to its record. */
+    struct db_psm *loop;
     const struct db_psm_var *outer;
 } db_psm_var_t;
 

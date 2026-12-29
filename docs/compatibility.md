@@ -436,8 +436,8 @@ DO $$ BEGIN FOR i IN 1..3 LOOP CALL add_points(i, 10); END LOOP; END $$;
 `DO` blocks run PL/pgSQL, translated into the SQL/PSM routines run
 (`src/plpgsql.c`): variables (with defaults and `ALIAS FOR $n`),
 `t%ROWTYPE` and `t.c%TYPE` (the table as it is when the routine is
-made: `r.c` a field, `r.*` and `r` the row), records that `SELECT *
-INTO` or `RETURNING * INTO` fill from one table, `:=` and `=`, `IF ...
+made: `r.c` a field, `r.*` and `r` the row), records (see below), `:=`
+and `=`, `IF ...
 ELSIF`, `CASE`, `LOOP`, `WHILE`, `FOR i IN [REVERSE] a .. b [BY s]`,
 `FOR r IN query` (a record, or a list of variables),
 `FOREACH x IN ARRAY a`, labels with `EXIT` and `CONTINUE [WHEN]`,
@@ -473,10 +473,26 @@ record` the rows `RETURN NEXT` gives; with one OUT parameter the
 function returns its value. A scalar function in FROM (`SELECT * FROM
 f(1)`, `FROM t, f(t.a) AS v`) is a row of its value, the column named
 after the alias or the function, its arguments reading the FROM items
-before it as LATERAL does. Not done yet: INOUT parameters of a function,
-a function's row in a select list (`SELECT pair(1)`), other records than
-a FOR loop's and those of one table, and cursor arguments and `OPEN ...
-FOR`.
+before it as LATERAL does.
+
+A `record` variable takes the row of any query: `SELECT ... INTO r` of a
+join, of some columns or of aggregates, `FETCH c INTO r`, `EXECUTE ...
+INTO r` and `RETURNING ... INTO r`, its fields named as the query names
+its columns (`r.count` after `SELECT count(*) INTO r`), NULLs when there
+is no row. A record that `SELECT * INTO` or `RETURNING * INTO` fill
+from one table takes that table's row type. `RETURN` casts its value to
+the function's type, as an assignment does (`RETURN r.id` of an integer
+in a function that returns text). As in PostgreSQL, a record read
+before it is assigned fails with 55000, a field it has not with 42703
+(here as the function is made, as dsadb compiles the body then), and a
+record in a list of targets with 42601. A record keeps the columns of
+the row the statements that read it were compiled for: one that takes a
+row of other columns after a statement read it is refused (0A000),
+where PostgreSQL plans the statements again. Not done yet: INOUT
+parameters of a function, a function's row in a select list (`SELECT
+pair(1)`), assigning a record's field (`r.x := 1`), a whole record as a
+value (`row_to_json(r)`, `r IS NULL`), and cursor arguments and `OPEN
+... FOR`.
 
 ### Functions that change data
 

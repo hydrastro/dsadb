@@ -1027,7 +1027,14 @@ static void declarations(pl_t *pl)
             semi = scan_to(pl, k, NULL, NULL);
             if (semi != k) { unsupported(pl, k, "a record variable takes no default"); return; }
             if (b < pl->nbound && pl->bound_table[b]) declare_rowtype(pl, name, pl->bound_table[b]);
-            else declare_var(pl, name, 1);
+            else {
+                /* Any other: SQL/PSM's record here, the columns of the
+                 * first row the function compiles for it (routine.c). */
+                declare_var(pl, name, 1);
+                put(pl, "DECLARE ");
+                put_span(pl, name, name + 1);
+                put(pl, " RECORD;\n");
+            }
             pl->at = semi;
             expect_semi(pl);
             continue;
@@ -1743,6 +1750,18 @@ static void perform_statement(pl_t *pl)
     pl->at = semi + 1;
 }
 
+/* A record takes a row alone, as PostgreSQL has it. */
+static int record_alone(pl_t *pl, size_t (*targets)[2], size_t n)
+{
+    size_t i;
+    for (i = 0; n > 1 && i < n; i++)
+        if (targets[i][1] == targets[i][0] + 1 && var_kind(pl, targets[i][0]) == 1) {
+            fail(pl, targets[i][0], "42601", "record variable cannot be part of multiple-item INTO list");
+            return 0;
+        }
+    return 1;
+}
+
 /* EXECUTE string [INTO [STRICT] targets] [USING values]; as SQL/PSM's
  * EXECUTE IMMEDIATE with dsadb's INTO and USING: STRICT wants one row. */
 static void execute_statement(pl_t *pl)
@@ -1766,7 +1785,7 @@ static void execute_statement(pl_t *pl)
     if (is(pl, into, "into")) {
         size_t targets[32][2], n, after;
         after = read_targets(pl, into + 1 + strict, targets, 32, &n);
-        if (pl->failed) return;
+        if (pl->failed || !record_alone(pl, targets, n)) return;
         if (after != using) { syntax(pl, after); return; }
         put(pl, " INTO ");
         put_targets(pl, targets, n);
@@ -1880,18 +1899,15 @@ static void cursor_statement(pl_t *pl)
 static void select_into(pl_t *pl, size_t k, size_t into, size_t semi)
 {
     size_t t, targets[32][2], n, after, i, count;
-    int strict;
+    int strict, record;
     char column[48];
     t = into + 1;
     strict = is(pl, t, "strict");
     if (strict) t++;
     after = read_targets(pl, t, targets, 32, &n);
-    if (pl->failed) return;
-    if (n == 1 && targets[0][1] == targets[0][0] + 1 && var_kind(pl, targets[0][0]) == 1) {
-        unsupported(pl, targets[0][0], "a SELECT ... INTO a record of no table's rows is not supported yet");
-        return;
-    }
-    count = target_count(pl, targets, n);
+    if (pl->failed || !record_alone(pl, targets, n)) return;
+    record = n == 1 && targets[0][1] == targets[0][0] + 1 && var_kind(pl, targets[0][0]) == 1;
+    count = record ? 2 : target_count(pl, targets, n);
     put(pl, count == 1 && !strict && !pl->found ? "SET " : "SET (");
     put_targets(pl, targets, n);
     if (strict || pl->found) put(pl, ", \"found rows\"");
@@ -1903,12 +1919,13 @@ static void select_into(pl_t *pl, size_t k, size_t into, size_t semi)
         put(pl, " ");
         put_span(pl, after, semi);
     }
-    put(pl, ") AS \"into\" (");
-    for (i = 0; i < count; i++) {
+    /* A record takes the columns as the query names them. */
+    put(pl, record ? ") AS \"into\"" : ") AS \"into\" (");
+    for (i = 0; !record && i < count; i++) {
         sprintf(column, "%s\"%lu\"", i ? ", " : "", (unsigned long)i + 1);
         put(pl, column);
     }
-    put(pl, ") LIMIT 1);");
+    put(pl, record ? " LIMIT 1);" : ") LIMIT 1);");
     if (strict || pl->found) put(pl, " SET \"found rows\" = COALESCE(\"found rows\", 0);");
     if (strict) {
         put(pl, " IF \"found rows\" = 0 THEN SET \"raise text\" = 'query returned no rows';");
@@ -1958,7 +1975,7 @@ static void sql_statement(pl_t *pl)
         if (into < semi) {
             strict = is(pl, into + 1, "strict");
             after = read_targets(pl, into + 1 + strict, targets, 32, &n);
-            if (pl->failed) return;
+            if (pl->failed || !record_alone(pl, targets, n)) return;
             put_span(pl, k, into + 1);
             put(pl, " ");
             put_targets(pl, targets, n);
@@ -1989,6 +2006,10 @@ static int assignment(pl_t *pl)
     if (!name_token(pl, k)) return 0;
     k++;
     while (punct(pl, k, '.') && name_token(pl, k + 1)) k += 2;
+    if (k > pl->at + 1 && (op(pl, k, ":=") || op(pl, k, "=")) && var_kind(pl, pl->at) == 1) {
+        unsupported(pl, pl->at, "assigning a field of a record is not supported yet");
+        return 1;
+    }
     if (punct(pl, k, '[')) {
         size_t depth;
         for (depth = 0; k < pl->count && pl->tok[k].kind != P_END; k++) {

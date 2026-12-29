@@ -27272,16 +27272,21 @@ static void *psm_array(psm_parse_t *m, size_t count, size_t size)
     return a;
 }
 
-static db_psm_var_t *psm_lookup(const db_psm_var_t *scope, const char *qualifier, const char *name)
+/* A record a row's columns go to (rows): INTO r, SET (r) = (query). */
+static db_psm_var_t *psm_lookup(const db_psm_var_t *scope, const char *qualifier, const char *name, int rows)
 {
-    for (; scope; scope = scope->outer)
+    for (; scope; scope = scope->outer) {
         if (!scope->loop && !strcmp(scope->name, name) && (!qualifier || !strcmp(scope->label, qualifier)))
             return (db_psm_var_t *)scope;
+        if (rows && !qualifier && scope->loop && scope->loop->kind == PSM_VARIABLE && !strcmp(scope->label, name))
+            return (db_psm_var_t *)scope;
+    }
     return NULL;
 }
 
-/* A variable named as a target: name, or label.name. */
-static db_psm_var_t *psm_target(psm_parse_t *m)
+/* A variable named as a target: name, or label.name; a record too where a
+ * row goes (rows). */
+static db_psm_var_t *psm_target(psm_parse_t *m, int rows)
 {
     parser_t *p;
     char first[64], second[64];
@@ -27297,7 +27302,7 @@ static db_psm_var_t *psm_target(psm_parse_t *m)
         copy_identifier(p, second);
         if (p->status != DB_OK) return NULL;
     }
-    v = second[0] ? psm_lookup(m->scope, first, second) : psm_lookup(m->scope, NULL, first);
+    v = second[0] ? psm_lookup(m->scope, first, second, 0) : psm_lookup(m->scope, NULL, first, rows);
     if (!v) { p->status = db_fail(p->stmt->db, DB_NOT_FOUND, at, "unknown variable"); return NULL; }
     return v;
 }
@@ -27309,7 +27314,7 @@ static size_t psm_targets(psm_parse_t *m, db_psm_t *n)
     count = 0;
     do {
         if (count == DB_MAX_COLUMNS) { parse_fail(m->p, DB_LIMIT, "too many targets"); return 0; }
-        found[count] = psm_target(m);
+        found[count] = psm_target(m, 1);
         if (!found[count]) return 0;
         count++;
         if (m->p->token != TK_COMMA) break;
@@ -27657,6 +27662,25 @@ static db_psm_t *psm_declare(psm_parse_t *m, db_psm_t *block)
         if (p->token != TK_COMMA) break;
         advance(p);
     } while (p->status == DB_OK);
+    look = *p;
+    advance(&look);
+    if (keyword(p, "record") && look.token != TK_LPAREN && look.token != TK_DOT) {
+        /* DECLARE r RECORD (PostgreSQL's record): its fields are the
+         * columns of the first row the routine compiles for it (INTO r,
+         * SET (r) = (query)), read as r.field (routine.c). */
+        if (count > 1) { parse_fail(p, DB_SYNTAX, "a record is declared alone"); return NULL; }
+        advance(p);
+        if (keyword(p, "default")) { parse_fail(p, DB_SYNTAX, "a record takes no default"); return NULL; }
+        v = (db_psm_var_t *)psm_array(m, 1, sizeof(*v));
+        if (!v) return NULL;
+        memset(v, 0, sizeof(*v));
+        strcpy(v->label, names[0]);
+        strcpy(n->label, names[0]);
+        v->loop = n;
+        v->outer = m->scope;
+        m->scope = v;
+        return n;
+    }
     memset(&type, 0, sizeof(type));
     column_type(p, &type);
     if (p->status != DB_OK) return NULL;
@@ -27732,7 +27756,7 @@ static void psm_call(psm_parse_t *m, db_psm_t *n)
             psm_parse_t probe;
             probe = *m;
             probe.p = &look;
-            found[count] = psm_target(&probe);
+            found[count] = psm_target(&probe, 0);
             if (look.status != DB_OK || (look.token != TK_COMMA && look.token != TK_RPAREN)) found[count] = NULL;
             db_clear_error(p->stmt->db);
         }
@@ -27773,7 +27797,7 @@ static void psm_diagnostics(psm_parse_t *m, db_psm_t *n)
     count = 0;
     do {
         if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many items"); return; }
-        found[count] = psm_target(m);
+        found[count] = psm_target(m, 0);
         if (!found[count]) return;
         expect(p, TK_EQ);
         if (p->status != DB_OK) return;
@@ -28015,7 +28039,7 @@ static db_psm_t *psm_statement(psm_parse_t *m)
                 n->kind = PSM_SET;
                 n->targets = (db_psm_var_t **)psm_array(m, 1, sizeof(*n->targets));
                 if (!n->targets) return NULL;
-                n->targets[0] = psm_target(m);
+                n->targets[0] = psm_target(m, 0);
                 if (!n->targets[0]) return NULL;
                 n->target_count = 1;
                 expect(p, TK_EQ);

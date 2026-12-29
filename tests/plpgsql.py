@@ -259,6 +259,96 @@ def triggers(run, fails):
         "JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'stamp'", [("stamp", 2279, "plpgsql", "trigger")])
 
 
+def records(run, fails):
+    """A record takes the row of any query: SELECT ... INTO of a join, of
+    some columns, of aggregates, FETCH, EXECUTE and RETURNING ... INTO; its
+    fields named as the query names its columns. The expected values are
+    PostgreSQL 17's."""
+    run("CREATE TABLE rc_cust (id int PRIMARY KEY, name text)")
+    run("CREATE TABLE rc_ord (id int PRIMARY KEY, cust_id int, total numeric(10,2))")
+    run("CREATE TABLE rc_log (id int, what text)")
+    run("INSERT INTO rc_cust VALUES (1, 'ann'), (2, 'bob')")
+    run("INSERT INTO rc_ord VALUES (10, 1, 12.50), (11, 2, 7.25), (12, 1, 3.00)")
+    run("CREATE FUNCTION rc_join(p int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT o.id, o.total, c.name INTO r FROM rc_ord o JOIN rc_cust c ON c.id = o.cust_id WHERE o.id = p; "
+        "IF NOT FOUND THEN RETURN 'none'; END IF; RETURN r.name || ':' || r.total || ':' || r.id; END $$")
+    run("SELECT rc_join(10), rc_join(11), rc_join(99)", [("ann:12.50:10", "bob:7.25:11", "none")])
+    run("CREATE FUNCTION rc_sums(p int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT count(*) AS n, sum(total) AS s INTO r FROM rc_ord WHERE cust_id = p; RETURN r.n || '/' || r.s; "
+        "END $$")
+    run("SELECT rc_sums(1), rc_sums(3)", [("2/15.50", None)])
+    run("CREATE FUNCTION rc_strict(p int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT id, name INTO STRICT r FROM rc_cust WHERE id = p; RETURN r.name; END $$")
+    run("SELECT rc_strict(2)", [("bob",)])
+    fails("SELECT rc_strict(5)", "P0002", "query returned no rows")
+    run("CREATE FUNCTION rc_count() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT count(*) INTO r FROM rc_ord; RETURN r.count; END $$")
+    run("SELECT rc_count()", [(3,)])
+    run("CREATE FUNCTION rc_fetch() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; c CURSOR FOR "
+        "SELECT o.id, c.name FROM rc_ord o JOIN rc_cust c ON c.id = o.cust_id ORDER BY o.id; t text := ''; BEGIN "
+        "OPEN c; LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; t := t || r.id || r.name || ','; END LOOP; CLOSE c; "
+        "RETURN t; END $$")
+    run("SELECT rc_fetch()", [("10ann,11bob,12ann,",)])
+    run("CREATE FUNCTION rc_dyn(tbl text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "EXECUTE format('SELECT id, name FROM %I ORDER BY id DESC LIMIT 1', tbl) INTO r; RETURN r.id || r.name; "
+        "END $$")
+    run("SELECT rc_dyn('rc_cust')", [("2bob",)])
+    # A record no statement read yet takes a row of other columns.
+    run("CREATE FUNCTION rc_two() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "EXECUTE 'SELECT 1 AS a' INTO r; EXECUTE 'SELECT ''x'' AS b' INTO r; RETURN r.b; END $$")
+    run("SELECT rc_two()", [("x",)])
+    run("CREATE FUNCTION rc_ret() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "INSERT INTO rc_cust VALUES (3, 'cy') RETURNING id, upper(name) AS u INTO r; RETURN r.u || r.id; END $$")
+    run("SELECT rc_ret()", [("CY3",)])
+    # Its fields in statements, a loop's rows, NULLs for no row, a trigger's.
+    run("CREATE FUNCTION rc_use() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; n int; BEGIN "
+        "SELECT id, name INTO r FROM rc_cust WHERE id = 1; SELECT count(*) INTO n FROM rc_ord WHERE cust_id = r.id; "
+        "INSERT INTO rc_log VALUES (r.id, r.name); UPDATE rc_log SET what = upper(r.name) WHERE id = r.id; "
+        "RETURN n; END $$")
+    run("SELECT rc_use()", [(2,)])
+    run("SELECT * FROM rc_log", [(1, "ANN")])
+    run("CREATE FUNCTION rc_loop() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; t text := ''; BEGIN "
+        "FOR i IN 10..12 LOOP SELECT o.id, c.name, o.total INTO r FROM rc_ord o JOIN rc_cust c ON c.id = o.cust_id "
+        "WHERE o.id = i; t := t || r.name || r.total || ';'; END LOOP; RETURN t; END $$")
+    run("SELECT rc_loop()", [("ann12.50;bob7.25;ann3.00;",)])
+    run("CREATE FUNCTION rc_none() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT id, name INTO r FROM rc_cust WHERE id = 99; RETURN coalesce(r.name, 'null'); END $$")
+    run("SELECT rc_none()", [("null",)])
+    run("CREATE FUNCTION rc_later() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r record; i int := 0; BEGIN "
+        "LOOP i := i + 1; IF i > 1 THEN RETURN r.v; END IF; SELECT 41 + i AS v INTO r; END LOOP; END $$")
+    run("SELECT rc_later()", [(42,)])
+    run("CREATE FUNCTION rc_inner() RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text := ''; BEGIN "
+        "DECLARE r record; BEGIN SELECT name INTO r FROM rc_cust WHERE id = 1; t := r.name; END; RETURN t; END $$")
+    run("SELECT rc_inner()", [("ann",)])
+    run("CREATE FUNCTION rc_trig() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT count(*) AS n INTO r FROM rc_ord WHERE cust_id = NEW.id; "
+        "INSERT INTO rc_log VALUES (NEW.id, 'orders ' || r.n); RETURN NEW; END $$")
+    run("CREATE TRIGGER rc_tg AFTER INSERT ON rc_cust FOR EACH ROW EXECUTE FUNCTION rc_trig()")
+    run("INSERT INTO rc_cust VALUES (4, 'dee')")
+    run("SELECT * FROM rc_log ORDER BY id", [(1, "ANN"), (4, "orders 0")])
+    # RETURN casts its value to the function's type; a function per row.
+    run("CREATE FUNCTION rc_cast() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT o.id, c.id INTO r FROM rc_ord o JOIN rc_cust c ON c.id = o.cust_id WHERE o.id = 11; "
+        "RETURN r.id; END $$")
+    run("SELECT id, rc_cast() FROM rc_cust ORDER BY id", [(1, "11"), (2, "11"), (3, "11"), (4, "11")])
+    run("CREATE FUNCTION rc_num(p int) RETURNS numeric LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT o.total * 2 AS dbl, o.cust_id INTO r FROM rc_ord o WHERE o.id = p; RETURN r.dbl; END $$")
+    run("SELECT rc_num(10)", [(decimal.Decimal("25.00"),)])
+    run("CREATE FUNCTION rc_next() RETURNS SETOF rc_cust LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+        "SELECT id, name INTO r FROM rc_cust WHERE id = 1; RETURN NEXT r; END $$")
+    run("SELECT * FROM rc_next()", [(1, "ann")])
+    # As PostgreSQL has them: what is not assigned or not a field, a record
+    # in a list of targets. A field the record has not is refused as the
+    # function is made (PostgreSQL's, as it runs).
+    run("CREATE FUNCTION rc_unset() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN RETURN r.x; END $$")
+    fails("SELECT rc_unset()", "55000", 'record "r" is not assigned yet')
+    fails("CREATE FUNCTION rc_nofield() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN "
+          "SELECT 1 AS a INTO r; RETURN r.b; END $$", "42703", 'record "r" has no field "b"')
+    fails("CREATE FUNCTION rc_list() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; x int; BEGIN "
+          "SELECT id, name INTO r, x FROM rc_cust LIMIT 1; RETURN 'x'; END $$", "42601",
+          "record variable cannot be part of multiple-item INTO list")
+
+
 def stored(dsadb, path, holder, run):
     """A trigger function kept with the database, and as its dump makes it."""
     holder[0] = dsadb.connect(live=path)
@@ -587,7 +677,7 @@ def main():
     # What is refused, and syntax errors.
     fails("DO $$ BEGIN SELECT 1; END $$", "42601", "no destination")
     fails("DO $$ DECLARE r nosuch%ROWTYPE; BEGIN NULL; END $$", "42P01", "%ROWTYPE")
-    fails("DO $$ DECLARE r record; BEGIN SELECT 1, 2 INTO r; END $$", "0A000", "record")
+    fails("DO $$ DECLARE r record; BEGIN SELECT 1 AS a INTO r; r.a := 2; END $$", "0A000", "field of a record")
     fails("DO $$ BEGIN RETURN NEXT 1; END $$", "42804", "RETURN NEXT")
     fails("DO $$ BEGIN x := ; END $$", "42601", "syntax error")
     fails("DO $$ BEGIN IF true THEN NULL; END $$", "42601", "end of input")
@@ -600,6 +690,9 @@ def main():
     holder[0].close()
     holder[0] = dsadb.connect()
     changing_functions(run, fails)
+    holder[0].close()
+    holder[0] = dsadb.connect()
+    records(run, fails)
     holder[0].close()
     work = tempfile.mkdtemp(prefix="dsadb-plpgsql-")
     try:

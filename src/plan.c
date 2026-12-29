@@ -709,6 +709,21 @@ static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
             if (variable_named(v, v->label, expr)) found = v;
             continue;
         }
+        if (v->loop->kind == PSM_VARIABLE) {
+            /* A record's fields, named r.field: those of the row it took. */
+            char why[160];
+            if (!expr->qualifier || strcmp(expr->qualifier, v->label)) continue;
+            if (!v->loop->columns) {
+                sprintf(why, "record \"%.60s\" is not assigned yet", v->label);
+                return db_fail_state(s->db, "55000", DB_STATE, expr->offset, why);
+            }
+            for (j = 0; j < v->loop->column_count && !found; j++)
+                if (!strcmp(v->loop->columns[j].name, expr->name)) found = &v->loop->columns[j];
+            /* Read: it keeps these columns (routine.c). */
+            if (found) { v->loop->flag = 1; break; }
+            sprintf(why, "record \"%.60s\" has no field \"%.60s\"", v->label, expr->name);
+            return db_fail_state(s->db, "42703", DB_ERROR, expr->offset, why);
+        }
         for (j = 0; j < v->loop->column_count && !found; j++)
             if (variable_named(&v->loop->columns[j], v->label, expr)) found = &v->loop->columns[j];
     }

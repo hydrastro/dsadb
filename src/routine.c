@@ -102,13 +102,19 @@ static db_status_t frame_grow(run_t *x, size_t count)
     return DB_OK;
 }
 
-/* Store assignment (9.2) to a variable of its declared type. */
+static db_status_t own(db_t *db, const db_value_t *value, db_value_t *out);
+
+/* Store assignment (9.2) to a variable of its declared type; a record's
+ * field takes the value as it is. */
 static db_status_t assign(run_t *x, const db_psm_var_t *v, const db_value_t *value)
 {
     db_value_t cell;
     db_status_t status;
     if (value->type == DB_NULL) db_value_clear(&cell);
-    else {
+    else if (v->loop) {
+        status = own(x->db, value, &cell);
+        if (status != DB_OK) return status;
+    } else {
         status = db_copy_cell(x->db, &v->type, value, &cell);
         if (status != DB_OK) return status;
     }
@@ -452,8 +458,8 @@ db_status_t db_routine_allows(db_stmt_t *s)
                          "changes data (call it from a statement of its own)");
 }
 
-/* RETURN NEXT r, where r names an enclosing FOR r AS query loop: that
- * loop, whose row it returns; NULL for values. */
+/* RETURN NEXT r, where r names an enclosing FOR r AS query loop or a
+ * record: that node, whose row it returns; NULL for values. */
 static db_psm_t *loop_named(run_t *x, const db_psm_t *n)
 {
     const db_psm_var_t *v;
@@ -474,8 +480,111 @@ static db_psm_t *loop_named(run_t *x, const db_psm_t *n)
     while (i < n->end && isspace((unsigned char)t[i])) i++;
     if (!k || i != n->end) return NULL;
     for (v = n->scope; v; v = v->outer)
-        if (v->loop && v->loop->kind == PSM_FOR && !strcmp(v->label, name)) return v->loop;
+        if (v->loop && (v->loop->kind == PSM_FOR || v->loop->kind == PSM_VARIABLE) && !strcmp(v->label, name))
+            return v->loop;
     return NULL;
+}
+
+/* ---- records ------------------------------------------------------------ */
+
+/* DECLARE r RECORD: r stands for the columns of the row it last took, as
+ * the statement names and types them, kept in its node (columns; number
+ * the fields there is room for). Once a compiled statement reads r.field
+ * (flag, plan.c), r takes rows of those columns only, as the statements
+ * were compiled for them; before, a row of other columns reshapes it. */
+static int is_record(const db_psm_var_t *v)
+{
+    return v && v->loop && v->loop->kind == PSM_VARIABLE && !v->name[0];
+}
+
+static const char *field_name(const db_stmt_t *s, size_t i)
+{
+    const char *name;
+    name = db_column_name(s, i);
+    return name ? name : "?column?";
+}
+
+static db_status_t shape_record(run_t *x, const db_psm_var_t *record, db_stmt_t *s, size_t from, size_t width)
+{
+    db_psm_t *r;
+    db_psm_var_t *columns;
+    db_status_t status;
+    char why[200];
+    size_t i, first;
+    r = record->loop;
+    if (r->columns) {
+        int same;
+        same = r->column_count == width;
+        for (i = 0; same && i < width; i++)
+            same = !strcmp(r->columns[i].name, field_name(s, from + i)) &&
+                   (int)r->columns[i].type.type == (int)db_column_type(s, from + i);
+        if (same) return DB_OK;
+        if (r->flag) {
+            sprintf(why, "record \"%.60s\" takes rows of one type here: it is read as another row's", record->label);
+            return db_fail_state(x->db, "0A000", DB_UNSUPPORTED, 0, why);
+        }
+    }
+    for (i = 0; i < width; i++)
+        if (strlen(field_name(s, from + i)) > 63) return db_fail(x->db, DB_LIMIT, 0, "identifier too long");
+    columns = r->columns;
+    first = 0;
+    if (!columns || width > r->number) {
+        /* Room for the fields: new slots; a reshaped record's old ones are
+         * left. */
+        columns = (db_psm_var_t *)db_arena_alloc(x->r->owner, (width + 1) * sizeof(*columns));
+        if (!columns) return db_alloc_error(x->db);
+        status = frame_grow(x, x->frame.count + width);
+        if (status != DB_OK) return status;
+        first = x->frame.count - width;
+        r->number = width;
+    } else first = columns[0].slot;
+    for (i = 0; i < width; i++) {
+        db_psm_var_t *v;
+        v = &columns[i];
+        memset(v, 0, sizeof(*v));
+        strcpy(v->name, field_name(s, from + i));
+        strcpy(v->label, record->label);
+        v->type.name = v->name;
+        v->type.type = db_column_type(s, from + i);
+        v->type.char_limit = -1;
+        v->loop = r;
+        v->slot = first + i;
+        x->frame.types[v->slot] = v->type;
+    }
+    r->columns = columns;
+    r->column_count = width;
+    return DB_OK;
+}
+
+/* The targets a row of s fills: n's, a record among them standing for its
+ * fields, as many columns as the others leave; room holds them then. */
+static db_status_t into_targets(run_t *x, db_psm_t *n, db_stmt_t *s, db_psm_var_t **room,
+                                db_psm_var_t ***out, size_t *out_count)
+{
+    size_t i, j, k, at, width, fields;
+    db_status_t status;
+    at = n->target_count;
+    for (i = 0; i < n->target_count; i++)
+        if (is_record(n->targets[i])) {
+            if (at < n->target_count) return db_fail(x->db, DB_SYNTAX, 0, "a row goes into one record");
+            at = i;
+        }
+    *out = n->targets;
+    *out_count = n->target_count;
+    if (at == n->target_count) return DB_OK;
+    width = db_column_count(s);
+    if (width > DB_MAX_COLUMNS) return db_fail(x->db, DB_LIMIT, 0, "too many columns");
+    if (width + 1 < n->target_count) return db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
+    fields = width + 1 - n->target_count;
+    status = shape_record(x, n->targets[at], s, at, fields);
+    if (status != DB_OK) return status;
+    for (i = j = 0; i < n->target_count; i++) {
+        if (i != at) room[j++] = n->targets[i];
+        else for (k = 0; k < fields; k++) room[j++] = &n->targets[at]->loop->columns[k];
+    }
+    *out = room;
+    *out_count = j;
+    return DB_OK;
 }
 
 /* A node's statement, prepared the first time it runs. */
@@ -483,7 +592,8 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
 {
     db_stmt_t *s;
     db_status_t status;
-    size_t i, k, branches;
+    db_psm_var_t *room[DB_MAX_COLUMNS + 1], **targets;
+    size_t i, k, branches, count;
     char *sql;
     if (n->stmt) return DB_OK;
     switch (n->kind) {
@@ -504,7 +614,9 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
                   text_of(x, "SELECT ", n->start, n->end, "", 0, 0, "");
         } else sql = text_of(x, "SELECT (", n->start, n->end, ")", 0, 0, "");
         status = prepare_text(x, n->scope, sql, &n->stmt);
-        if (status == DB_OK && db_column_count(n->stmt) != n->target_count)
+        count = n->target_count;
+        if (status == DB_OK && n->flag) status = into_targets(x, n, n->stmt, room, &targets, &count);
+        if (status == DB_OK && db_column_count(n->stmt) != count)
             status = db_fail(x->db, DB_SYNTAX, 0, "SET needs one value per variable");
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
         return status;
@@ -524,7 +636,19 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         if (status == DB_OK) {
             int type;
             type = ((db_projection_t *)ds_vec_at(&n->stmt->projections, 0))->program->type;
-            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->returns.type))
+            if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->returns.type) &&
+                x->r->plpgsql && db_valid_column_type(x->r->returns.type)) {
+                /* PL/pgSQL's RETURN casts its value to the function's
+                 * type, as an assignment does. */
+                char cast[300];
+                strcpy(cast, ") AS ");
+                db_column_type_sql(&x->r->returns, cast + 5);
+                strcat(cast, ")");
+                db_finalize(n->stmt);
+                n->stmt = NULL;
+                status = prepare_text(x, n->scope, text_of(x, "SELECT CAST((", n->start, n->end, cast, 0, 0, ""),
+                                      &n->stmt);
+            } else if (type != DB_NULL && type != DB_UNKNOWN && !db_can_store_type(type, x->r->returns.type))
                 status = db_fail(x->db, DB_TYPE, 0, "RETURN value type differs from the function's");
         }
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
@@ -535,6 +659,13 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         if (n->kind == PSM_RETURN_NEXT && n->start == n->end) return DB_OK;
         if (n->kind == PSM_RETURN_NEXT && (n->target = loop_named(x, n)) != NULL) {
             status = prepare_node(x, n->target);
+            if (status == DB_OK && n->target->kind == PSM_VARIABLE && !n->target->columns) {
+                char why[120];
+                sprintf(why, "record \"%.60s\" is not assigned yet", n->target->label);
+                n->target = NULL;
+                return db_fail_state(x->db, "55000", DB_STATE, 0, why);
+            }
+            if (n->target->kind == PSM_VARIABLE) n->target->flag = 1;
             if (status == DB_OK && n->target->column_count != x->r->table_count)
                 status = db_fail(x->db, DB_SYNTAX, 0, "RETURN NEXT needs one value per column of the function's table");
             for (i = 0; status == DB_OK && i < x->r->table_count; i++) {
@@ -565,8 +696,10 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
                             &n->stmt);
     case PSM_SELECT_INTO:
         status = prepare_text(x, n->scope, text_of(x, "", n->start, n->end, " ", n->start2, n->end2, ""), &n->stmt);
+        count = n->target_count;
+        if (status == DB_OK) status = into_targets(x, n, n->stmt, room, &targets, &count);
         if (status == DB_OK && ((n->stmt->kind != ST_SELECT && !n->stmt->returning) ||
-                                db_column_count(n->stmt) != n->target_count))
+                                db_column_count(n->stmt) != count))
             status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
         return status;
@@ -921,16 +1054,23 @@ static db_status_t fetch_cursor(run_t *x, db_psm_t *n)
 {
     rows_t *r;
     db_status_t status;
-    size_t i;
+    db_psm_var_t *room[DB_MAX_COLUMNS + 1], **targets;
+    size_t i, count;
     r = &x->cursors[n->target->cursor_slot];
     if (!r->open) return fail_state(x, "24000", DB_STATE, "invalid cursor state: the cursor is not open");
-    if (n->target_count != r->width) return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
+    targets = n->targets;
+    count = n->target_count;
+    if (n->target->stmt) {
+        status = into_targets(x, n, n->target->stmt, room, &targets, &count);
+        if (status != DB_OK) return status;
+    }
+    if (count != r->width) return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
     if (r->next == r->count) {
         x->row_count = 0;
         return fail_state(x, "02000", DB_NOT_FOUND, "no data");
     }
     for (i = 0; i < r->width; i++) {
-        status = assign(x, n->targets[i], &r->row[r->next][i]);
+        status = assign(x, targets[i], &r->row[r->next][i]);
         if (status != DB_OK) return status;
     }
     r->next++;
@@ -1054,7 +1194,8 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
     db_value_t value;
     db_stmt_t *s;
     db_status_t status;
-    size_t *order, markers;
+    size_t *order, markers, count;
+    db_psm_var_t *room[DB_MAX_COLUMNS + 1], **targets;
     char *sql;
     status = single_value(x, n->stmt, &value);
     if (status != DB_OK) return status;
@@ -1072,7 +1213,7 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
     sql[value.u.basic.text.size] = '\0';
     db_value_release(x->db, &value);
     order = NULL;
-    markers = 0;
+    markers = count = 0;
     if (n->using) {
         /* USING's values are $1, $2 ... as PostgreSQL numbers them. */
         char *marked;
@@ -1089,7 +1230,8 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
         status = db_fail(x->db, DB_STATE, 0, "a routine cannot end or start transactions");
     else if (n->target_count && !db_column_count(s))
         status = db_fail_state(x->db, "42601", DB_SYNTAX, 0, "INTO used with a command that cannot return data");
-    else if (n->target_count && db_column_count(s) != n->target_count)
+    else if (n->target_count && (status = into_targets(x, n, s, room, &targets, &count)) != DB_OK) {}
+    else if (n->target_count && db_column_count(s) != count)
         status = db_fail(x->db, DB_SYNTAX, 0, "INTO needs one variable per column");
     else if (n->flag == 1 && (s->kind != ST_SELECT || db_column_count(s) != x->r->table_count))
         status = db_fail(x->db, DB_SYNTAX, 0,
@@ -1128,7 +1270,7 @@ static db_status_t run_dynamic(run_t *x, db_psm_t *n)
         status = sink_rows(x, s, &rows);
         x->row_count = status == DB_OK ? rows : 0;
     } else if (status == DB_OK && n->target_count) {
-        status = row_into(x, s, n->targets, n->target_count, n->into_mode);
+        status = row_into(x, s, targets, count, n->into_mode);
         if (status == DB_OK && s->kind != ST_SELECT) x->row_count = x->into_changes;
         x->changed += s->kind != ST_SELECT && status == DB_OK ? x->into_changes : 0;
     } else if (status == DB_OK && db_column_count(s)) {
@@ -1221,6 +1363,17 @@ static db_status_t return_rows(run_t *x, db_psm_t *n)
     return status;
 }
 
+/* SET (targets) = (row) and SELECT ... INTO: the row into the targets. */
+static db_status_t row_assign(run_t *x, db_psm_t *n, int empty_is_null)
+{
+    db_psm_var_t *room[DB_MAX_COLUMNS + 1], **targets;
+    size_t count;
+    db_status_t status;
+    status = into_targets(x, n, n->stmt, room, &targets, &count);
+    if (status != DB_OK) return status;
+    return row_into(x, n->stmt, targets, count, empty_is_null);
+}
+
 static db_status_t leaf(run_t *x, db_psm_t *n)
 {
     db_value_t value;
@@ -1244,11 +1397,11 @@ static db_status_t leaf(run_t *x, db_psm_t *n)
             db_value_release(x->db, &value);
             return status;
         }
-        return row_into(x, n->stmt, n->targets, n->target_count, 1);
+        return row_assign(x, n, 1);
     case PSM_SELECT_INTO:
-        if (n->stmt->kind == ST_SELECT) return row_into(x, n->stmt, n->targets, n->target_count, 0);
+        if (n->stmt->kind == ST_SELECT) return row_assign(x, n, 0);
         /* A change's RETURNING row: NULLs for none; its rows count. */
-        status = row_into(x, n->stmt, n->targets, n->target_count, 2);
+        status = row_assign(x, n, 2);
         x->row_count = status == DB_OK ? x->into_changes : 0;
         x->changed += x->row_count;
         return status;
@@ -1401,6 +1554,24 @@ static int later_routine(const db_t *db)
            (db->error.code == DB_NOT_FOUND && strstr(db->error.message, "unknown procedure") != NULL);
 }
 
+/* A statement that reads a record before the text assigns it: whether it
+ * is assigned when the statement runs is the run's to say. */
+static int unassigned_record(const db_t *db)
+{
+    return !strcmp(db->error.sqlstate, "55000") && strstr(db->error.message, "is not assigned yet") != NULL;
+}
+
+static db_status_t check_fetch(run_t *x, db_psm_t *n)
+{
+    db_psm_var_t *room[DB_MAX_COLUMNS + 1], **targets;
+    size_t count;
+    db_status_t status;
+    status = into_targets(x, n, n->target->stmt, room, &targets, &count);
+    if (status == DB_OK && db_column_count(n->target->stmt) != count)
+        status = db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
+    return status;
+}
+
 static db_status_t check_list(run_t *x, db_psm_t *n)
 {
     db_status_t status;
@@ -1409,13 +1580,13 @@ static db_status_t check_list(run_t *x, db_psm_t *n)
         /* A body that changes the schema compiles its statements as they
          * run: what they name may not exist yet. */
         status = x->r->changes_schema ? DB_OK : prepare_node(x, n);
-        if (status != DB_OK && later_routine(x->db)) {
+        if (status != DB_OK && (later_routine(x->db) || unassigned_record(x->db))) {
             db_clear_error(x->db);
             status = DB_OK;
         }
         if (status != DB_OK) return status;
-        if (n->kind == PSM_FETCH && n->target->stmt && db_column_count(n->target->stmt) != n->target_count)
-            return db_fail(x->db, DB_SYNTAX, 0, "FETCH needs one variable per column");
+        if (n->kind == PSM_FETCH && n->target->stmt) status = check_fetch(x, n);
+        if (status != DB_OK) return status;
         if (n->kind == PSM_HANDLER) status = check_list(x, n->body);
         else status = check_list(x, n->body);
         for (i = 0; status == DB_OK && n->branches && i <= n->branch_count; i++)
