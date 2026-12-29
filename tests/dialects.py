@@ -166,7 +166,9 @@ def rules():
     db.execute("CREATE FUNCTION plus(x INTEGER) RETURNS INTEGER AS $$ BEGIN RETURN x + 5; END $$ LANGUAGE plpgsql")
     same(db, "SELECT plus(1)", [(6,)])
     fails(db, "CREATE FUNCTION bad(x INTEGER) RETURNS INTEGER AS $$ SELECT x $$ LANGUAGE plperl", "0A000")
-    fails(db, "CREATE FUNCTION two(x INTEGER) RETURNS INTEGER AS $$ SELECT 1; SELECT 2 $$ LANGUAGE SQL", "0A000")
+    # Several statements: the last one's first row, as in PostgreSQL.
+    db.execute("CREATE FUNCTION two(x INTEGER) RETURNS INTEGER AS $$ SELECT 1; SELECT x + 1 $$ LANGUAGE SQL")
+    same(db, "SELECT two(5)", [(6,)])
     fails(db, "SELECT pick(1)", "42601")
     fails(db, "CREATE FUNCTION past(x INTEGER) RETURNS INTEGER AS $$ SELECT $2 $$ LANGUAGE SQL", "42703")
     # PostgreSQL's and MySQL's SET forms.

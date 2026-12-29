@@ -1388,7 +1388,7 @@ static void for_statement(pl_t *pl, const char *user)
     ploop_t *l;
     char label[80], again[80], stem[32];
     size_t in, k, loop, dots, by, targets[16], ntargets, i, spans[16][2], width;
-    int reverse;
+    int reverse, change;
     pl->at++;
     in = scan_to(pl, pl->at, "in", NULL);
     if (!is(pl, in, "in")) { syntax(pl, in); return; }
@@ -1460,7 +1460,10 @@ static void for_statement(pl_t *pl, const char *user)
     }
     if (reverse) { syntax(pl, in + 1); return; }
     if (is(pl, k, "execute")) { unsupported(pl, k, "FOR ... IN EXECUTE is not supported yet"); return; }
-    if (!is(pl, k, "select") && !is(pl, k, "with") && !is(pl, k, "values") && !punct(pl, k, '(')) {
+    /* A change's RETURNING rows: the change made whole first, a WITH
+     * query's rows (WITH c AS (INSERT ... RETURNING ...) SELECT * FROM c). */
+    change = is(pl, k, "insert") || is(pl, k, "update") || is(pl, k, "delete") || is(pl, k, "merge");
+    if (!change && !is(pl, k, "select") && !is(pl, k, "with") && !is(pl, k, "values") && !punct(pl, k, '(')) {
         unsupported(pl, k, "FOR over a cursor is not supported yet");
         return;
     }
@@ -1474,26 +1477,48 @@ static void for_statement(pl_t *pl, const char *user)
     width = target_count(pl, spans, ntargets);
     if (ntargets == 1 && var_kind(pl, targets[0]) == 1) {
         /* A record: the loop's own row, read as r.column. */
+        sprintf(stem, "for %u", ++pl->serial);
         put(pl, ": FOR ");
         put_span(pl, targets[0], targets[0] + 1);
         put(pl, " AS ");
+        if (change) {
+            put(pl, "WITH \"");
+            put(pl, stem);
+            put(pl, " change\" AS (");
+        }
         put_span(pl, k, loop);
+        if (change) {
+            put(pl, ") SELECT * FROM \"");
+            put(pl, stem);
+            put(pl, " change\"");
+        }
         put(pl, " DO\n");
     } else {
         sprintf(stem, "for %u", ++pl->serial);
         put(pl, ": FOR \"");
         put(pl, stem);
-        put(pl, " row\" AS SELECT * FROM (");
-        put_span(pl, k, loop);
-        put(pl, ") AS \"");
-        put(pl, stem);
-        put(pl, " query\" (");
+        put(pl, change ? " row\" AS WITH \"" : " row\" AS SELECT * FROM (");
+        if (change) {
+            put(pl, stem);
+            put(pl, " query\" (");
+        } else {
+            put_span(pl, k, loop);
+            put(pl, ") AS \"");
+            put(pl, stem);
+            put(pl, " query\" (");
+        }
         for (i = 0; i < width; i++) {
             char column[48];
             sprintf(column, "%s\"%lu\"", i ? ", " : "", (unsigned long)i + 1);
             put(pl, column);
         }
-        put(pl, ") DO\n");
+        if (change) {
+            put(pl, ") AS (");
+            put_span(pl, k, loop);
+            put(pl, ") SELECT * FROM \"");
+            put(pl, stem);
+            put(pl, " query\" DO\n");
+        } else put(pl, ") DO\n");
         for (i = 0; i < width; i++) {
             char column[48];
             put(pl, "SET ");

@@ -5168,7 +5168,10 @@ static void test_syntax_extras(void)
         /* MERGE ... RETURNING and merge_action(). */
         "MERGE INTO u USING (SELECT id, a FROM t WHERE id < 6) AS s ON u.id = s.id + 1000 WHEN MATCHED THEN "
         "UPDATE SET x = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.id + 1000, s.a, 0) "
-        "RETURNING merge_action(), u.id, u.x"
+        "RETURNING merge_action(), u.id, u.x",
+        /* Functions that change data: a query over the table they change. */
+        "SELECT sweep_bump(id), a FROM t WHERE id < 4 ORDER BY id",
+        "SELECT sweep_note('x'), sweep_two('y')"
     };
     db_config_init(&config);
     db = open_db(&config);
@@ -5264,6 +5267,16 @@ static void test_syntax_extras(void)
         CHECK(after.peak - before.used < 60000);
         db_finalize(s);
     }
+    /* Functions that change data, each statement of the sweep leaving the
+     * tables as large as they were. */
+    execute(db, "CREATE TABLE sweep_log (id SERIAL PRIMARY KEY, m TEXT)");
+    execute(db, "INSERT INTO sweep_log (m) VALUES ('seed')");
+    execute(db, "CREATE FUNCTION sweep_bump(k INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN "
+                "UPDATE t SET b = b + 1 WHERE id = k; RETURN (SELECT b FROM t WHERE id = k); END $$");
+    execute(db, "CREATE FUNCTION sweep_note(v TEXT) RETURNS INTEGER LANGUAGE sql AS $$ "
+                "UPDATE sweep_log SET m = v WHERE id = 1 RETURNING id $$");
+    execute(db, "CREATE FUNCTION sweep_two(v TEXT) RETURNS BIGINT LANGUAGE sql AS $$ UPDATE sweep_log SET m = v "
+                "WHERE id = 1; DELETE FROM sweep_log WHERE id = 99; SELECT COUNT(*) FROM sweep_log $$");
     failures = 0;
     for (i = 0; i < sizeof(sweeps) / sizeof(sweeps[0]); i++) failures += allocation_sweep(db, &fault, sweeps[i]);
     strcpy(sql, "SELECT ");

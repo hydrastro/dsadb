@@ -2329,6 +2329,10 @@ struct db {
     unsigned long restored_pages, applied_seconds, applied_micros;
     char identity[17];
     char instance[17];              /* dsadb.instance (db_store_instance), or "" until read. */
+    /* Statements other than queries and CALL running (db_execute), less
+     * those whose AFTER or INSTEAD OF triggers run now: a function they
+     * call cannot change data (routine.c). */
+    unsigned short changing;
     int cql_uuid_ready;             /* cql_uuid_rest (below) is made. */
     char *lineage;                  /* dsadb.history's text (db_identity_history), or NULL until read. */
     db_replication_fn replication;
@@ -2793,6 +2797,9 @@ struct db_stmt {
     char *alias;
     ds_vec_t visible;              /* Unqualified columns while binding named joins. */
     int has_named_joins;
+    /* A query calls a function that may change data (db_calls_writer): 0
+     * not yet known, 1 no, 2 yes. */
+    int writer_calls;
     size_t join_scope;             /* While a join's ON binds: the joins its names see; 0 all. */
     ds_vec_t joins;                /* Left-deep FROM list of db_join_t. */
     /* The cost-based join order (analyze.c): the FROM list was reordered,
@@ -4588,6 +4595,7 @@ typedef struct db_call {
     int returns;                   /* Result type. */
     struct db_stmt **domains;      /* Per parameter: a domain's rules, or NULL. */
     int psm;                       /* An SQL/PSM body: routine.c runs it, body is NULL. */
+    int writes;                    /* An SQL/PSM function that may change data (db_routine_writes). */
     db_column_t result;            /* The declared result. */
     struct db_run *cache;          /* PSM: the compiled routine, until the statement resets. */
     struct db_call *next_psm;      /* The statement's other PSM calls. */
@@ -4610,6 +4618,7 @@ typedef struct db_signature {
     db_column_t returns;
     const char *body;              /* Within the stored text. */
     int null_input, deterministic;
+    int volatility;                /* DB_VOLATILE, DB_STABLE, DB_IMMUTABLE, or 0 unsaid. */
     const char *access;            /* CONTAINS SQL, READS SQL DATA or NO SQL */
     int procedure;                 /* A procedure: modes, and no result. */
     int modes[DB_MAX_COLUMNS];
@@ -4757,7 +4766,26 @@ typedef struct db_frame {
     db_value_t *values;
     db_column_t *types;
     size_t count;
+    /* What the routine running in it may not run (routine.c): 0 anything
+     * its access allows; DB_FRAME_* below. */
+    int refuses;
 } db_frame_t;
+enum {
+    DB_FRAME_NONVOLATILE = 1,      /* A STABLE or IMMUTABLE function: no change at all (0A000). */
+    DB_FRAME_BEFORE,               /* A BEFORE trigger: no data change (2F002). */
+    DB_FRAME_DURING,               /* Called as a statement changes data: no data change (0A000). */
+    DB_FRAME_READS                 /* Below a routine that does not say MODIFIES SQL DATA (2F002). */
+};
+/* A function's PostgreSQL volatility (VOLATILE, STABLE, IMMUTABLE), or 0. */
+enum { DB_VOLATILE = 1, DB_STABLE, DB_IMMUTABLE };
+/* Whether the running routine may run s: a refusal as db_fail sets it. */
+db_status_t db_routine_allows(db_stmt_t *s);
+/* Whether a function of these characteristics may change data. */
+int db_routine_writes(const char *access, int volatility, int plpgsql, int deterministic);
+/* Whether a query calls a function that may change data (db_call_t.writes),
+ * itself or in a query it holds: it runs whole in a transaction of its
+ * own, or as one statement of the open one (db.c). */
+int db_calls_writer(db_stmt_t *q);
 
 enum {
     PSM_BLOCK, PSM_SQL, PSM_SET, PSM_SELECT_INTO, PSM_IF, PSM_CASE, PSM_LOOP, PSM_WHILE, PSM_REPEAT,
@@ -4812,6 +4840,7 @@ typedef struct db_routine {
     int modes[DB_MAX_COLUMNS];     /* 1 IN, 2 OUT, 3 INOUT */
     const char *access;            /* NO SQL, CONTAINS SQL, READS SQL DATA, MODIFIES SQL DATA, or NULL. */
     int deterministic;
+    int volatility;                /* DB_VOLATILE, DB_STABLE, DB_IMMUTABLE, or 0 unsaid. */
     const char *text;              /* The stored text the offsets index. */
     db_psm_t *body;
     db_psm_var_t *params;

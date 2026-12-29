@@ -1895,7 +1895,7 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[10] = v[11] = boolean(0);
         v[12] = boolean(sig->null_input);
         v[13] = boolean(sig->table);
-        v[14] = text(sig->deterministic ? "i" : "v");
+        v[14] = text(sig->volatility == DB_STABLE ? "s" : sig->deterministic ? "i" : "v");
         v[15] = text("u");
         v[16] = integer((long)sig->count);
         v[17] = integer((long)sig->defaults);

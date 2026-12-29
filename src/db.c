@@ -1268,6 +1268,36 @@ static db_status_t prepare_dynamic(db_t *db, const char *sql, size_t size, db_st
     return status;
 }
 
+/* A query that calls a function that may change data reads the stored
+ * tables of its FROM clauses through derived tables of their rows, made
+ * as it starts (PostgreSQL's snapshot): the function may change them as
+ * the query runs (SELECT f(id) FROM t). It is parsed again so; if that
+ * fails it stays as it was, and such a change fails as it runs. */
+static db_status_t parse_snapshot(db_t *db, db_stmt_t **stmt, const char *sql, size_t size)
+{
+    db_stmt_t *again;
+    db_status_t status;
+    if ((*stmt)->kind != ST_SELECT || (*stmt)->lock_mode || !db_calls_writer(*stmt)) return DB_OK;
+    status = db_statement_new(db, &again);
+    if (status != DB_OK) return status;
+    again->routine_scope = (*stmt)->routine_scope;
+    again->writer_calls = 3;
+    status = db_parse(again, sql, size);
+    if (status == DB_OK) status = db_matview_guard(again);
+    if (status == DB_OK) status = db_ledger_guard(again);
+    if (status == DB_OK) status = db_ivm_guard(again);
+    if (status == DB_OK) status = db_compile(again);
+    if (status != DB_OK) {
+        db_finalize(again);
+        if (status == DB_NOMEM) return status;
+        db_clear_error(db);
+        return DB_OK;
+    }
+    db_finalize(*stmt);
+    *stmt = again;
+    return DB_OK;
+}
+
 db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
 {
     db_stmt_t *stmt;
@@ -1307,6 +1337,7 @@ db_status_t db_prepare(db_t *db, const char *sql, db_stmt_t **out)
         stmt->kind != ST_CALL)
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
+    if (status == DB_OK) status = parse_snapshot(db, &stmt, sql, size);
     if (status == DB_OK && db->writer) status = db_paged_validate(stmt);
     if (status == DB_OK) status = db_requirements_recorded(stmt);
     db->defining = defining;
@@ -1335,6 +1366,7 @@ db_status_t db_prepare_scoped(db_t *db, const char *sql, const db_psm_var_t *sco
     if (status == DB_OK && db->read_store && ((stmt->kind != ST_SELECT && stmt->kind != ST_CALL) || stmt->has_delta))
         status = db_fail(db, DB_STATE, 0, "paged database is read-only");
     if (status == DB_OK) status = db_compile(stmt);
+    if (status == DB_OK) status = parse_snapshot(db, &stmt, sql, strlen(sql));
     if (status == DB_OK) status = db_requirements_recorded(stmt);
     db->defining = defining;
     if (status != DB_OK) { db_finalize(stmt); return status; }
@@ -1840,6 +1872,35 @@ void db_drop_auto_index(db_stmt_t *s)
     s->range_active = 0;
 }
 
+/* Whether t holds rows of the query's own: a derived table's, a table
+ * function's, VALUES'. */
+static int own_rows(const db_stmt_t *s, const db_table_t *t)
+{
+    const db_derived_t *d;
+    for (d = s->sources; d; d = d->next)
+        if (d->table == t) return 1;
+    return 0;
+}
+
+/* Whether a query reads a table's rows where they lie as it runs: its
+ * first FROM item or a join's is a stored table. Its read guard holds
+ * writes off (check_execution); one that reads only rows of its own,
+ * copied as they were made, does not count among the readers, so a
+ * function it calls may change data, as PostgreSQL's volatile function
+ * may (SELECT f(x), PERFORM f(x)). */
+static int reads_shared(const db_stmt_t *s)
+{
+    size_t i;
+    if (s->table && !(s->series && s->table == &s->series->schema) && !own_rows(s, s->table)) return 1;
+    if (s->disk_scan) return 1;
+    for (i = 0; i < ds_vec_size(&s->joins); i++) {
+        const db_join_t *join;
+        join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, i);
+        if (join->table && !own_rows(s, join->table)) return 1;
+    }
+    return 0;
+}
+
 static void release_guard(db_stmt_t *stmt)
 {
     size_t i;
@@ -1873,7 +1934,7 @@ static void release_guard(db_stmt_t *stmt)
             db_table_destroy(stmt->db, join->paged_rows);
             join->paged_rows = NULL;
         }
-        stmt->db->readers--;
+        if (stmt->read_guard == 1) stmt->db->readers--;
         stmt->read_guard = 0;
     }
     if (stmt->compound) db_set_close(stmt, stmt->compound);
@@ -3428,16 +3489,21 @@ static db_status_t check_execution(db_stmt_t *stmt)
             }
         }
     }
-    /* Inside an SQL/PSM function, whatever runs it, nothing changes data. */
-    if (stmt->db->function_depth && (stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE ||
-        stmt->kind == ST_MERGE || stmt->kind == ST_TRUNCATE))
-        return db_fail_state(stmt->db, "2F002", DB_STATE, 0,
-                             "modifying SQL-data not permitted: a function changes no data");
+    /* What the running routine may run (routine.c): a STABLE function
+     * changes nothing, nor does a function a data change calls. */
+    if (stmt->db->frame && stmt->db->frame->refuses) {
+        status = db_routine_allows(stmt);
+        if (status != DB_OK) return status;
+    }
     /* CALL itself writes nothing; what it runs is checked in turn. Nor
      * does NOTIFY (notify.c). */
     if (stmt->kind != ST_SELECT && stmt->kind != ST_CALL && stmt->db->readers != 0 &&
-        !(stmt->kind == ST_MAINTENANCE && stmt->rare && stmt->rare->notify_channel))
+        !(stmt->kind == ST_MAINTENANCE && stmt->rare && stmt->rare->notify_channel)) {
+        if (stmt->db->function_depth)
+            return db_fail_state(stmt->db, "0A000", DB_BUSY, 0, "a function cannot change data while a query "
+                                 "that calls it reads a table (read the rows first: WITH ... AS MATERIALIZED)");
         return db_fail(stmt->db, DB_BUSY, 0, "active read cursors block writes; reset or finalize them");
+    }
     /* A published table whose replica identity is NOTHING takes no update
      * or delete, as in PostgreSQL (logical.c). */
     if (stmt->db->logical_publications && (stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE) && stmt->table) {
@@ -4991,6 +5057,38 @@ static int deterministic_query(const db_stmt_t *q, size_t depth)
     for (d = q->sources; d; d = d->next)
         if (d->call || !deterministic_query(d->query, depth + 1)) return 0;
     return 1;
+}
+
+static int calls_writer(const db_stmt_t *q, size_t depth)
+{
+    const db_program_t *program;
+    const db_instruction_t *code;
+    const db_derived_t *d;
+    size_t i, j, n;
+    if (!q) return 0;
+    if (depth > 32) return 1;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&q->programs); i++) {
+        program = *(db_program_t **)ds_vec_at((ds_vec_t *)&q->programs, i);
+        code = (const db_instruction_t *)DB_VDATA(&program->code);
+        n = DB_VSIZE(&program->code);
+        for (j = 0; j < n; j++) {
+            if (code[j].op == OP_CALL) {
+                const db_call_t *call;
+                call = code[j].value.u.call;
+                if (call->writes || (call->body && calls_writer(call->body->query, depth + 1))) return 1;
+            }
+            if (code[j].op == OP_SUBQUERY && calls_writer(code[j].value.u.query->query, depth + 1)) return 1;
+        }
+    }
+    for (d = q->sources; d; d = d->next)
+        if ((d->call && d->call->writes) || calls_writer(d->query, depth + 1)) return 1;
+    return 0;
+}
+
+int db_calls_writer(db_stmt_t *q)
+{
+    if (!q->writer_calls) q->writer_calls = calls_writer(q, 0) ? 2 : 1;
+    return q->writer_calls == 2;
 }
 
 /* A statement that calls no SQL-invoked routine, which might change the
@@ -10567,7 +10665,8 @@ static int takes_snapshot(const db_stmt_t *stmt)
 /* Statements whose rows other sessions' parked transactions may hold. */
 static int writes_rows(const db_stmt_t *stmt)
 {
-    return stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE;
+    return stmt->kind == ST_INSERT || stmt->kind == ST_UPDATE || stmt->kind == ST_DELETE || stmt->kind == ST_MERGE ||
+           (stmt->kind == ST_SELECT && db_calls_writer((db_stmt_t *)stmt));
 }
 
 /* What a commit watch (db_set_commit_watch) sees: rows changed, or a
@@ -11243,7 +11342,41 @@ static void ssi_reads(db_stmt_t *s, const db_value_t *lookup)
     }
 }
 
+static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
+
+/* A statement that changes data or the schema as it runs: what it calls
+ * may not, as the change is under way. Queries, CALL and the session's
+ * statements (transactions, cursors, settings) do not. */
+static int changes_as_it_runs(const db_stmt_t *s)
+{
+    switch (s->kind) {
+    case ST_SELECT: case ST_CALL: case ST_COPY_OUT: case ST_MDX:
+    case ST_BEGIN: case ST_COMMIT: case ST_ROLLBACK: case ST_SAVEPOINT: case ST_ROLLBACK_TO: case ST_RELEASE:
+    case ST_SET_TRANSACTION: case ST_SET_CONSTRAINTS: case ST_PREPARE: case ST_DEALLOCATE: case ST_SET_ZONE:
+    case ST_DECLARE_CURSOR: case ST_OPEN_CURSOR: case ST_CLOSE_CURSOR: case ST_MOVE_CURSOR:
+    case ST_SET_AUTHORIZATION: case ST_SET_SCHEMA: case ST_DISCARD: case ST_LOCK:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* Every statement runs here. One that changes data counts among those
+ * changing it while it runs, which a function it calls reads (routine.c):
+ * its AFTER triggers run with none counted (trigger.c). */
 db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
+{
+    db_status_t status;
+    int changing;
+    if (stmt == NULL) return DB_ERROR;
+    changing = changes_as_it_runs(stmt) && stmt->db->changing < 65535;
+    if (changing) stmt->db->changing++;
+    status = execute_at(stmt, clock);
+    if (changing) stmt->db->changing--;
+    return status;
+}
+
+static db_status_t execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
 {
     size_t i;
     db_value_t value, lookup_value;
@@ -11260,7 +11393,12 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
         status = fast_insert(stmt);
         if (status != DB_DONE) return status;
     }
-    if (stmt->has_delta && !stmt->delta_running && !stmt->explain_only) return execute_delta(stmt, clock);
+    /* A query that calls a function that may change data runs whole in
+     * a transaction of its own (or as one statement of the open one), so
+     * the changes commit or roll back with it, as PostgreSQL's do. */
+    if ((stmt->has_delta || (stmt->kind == ST_SELECT && db_calls_writer(stmt))) && !stmt->delta_running &&
+        !stmt->explain_only)
+        return execute_delta(stmt, clock);
     if ((stmt->lock_mode || stmt->advisory_calls) && stmt->kind == ST_SELECT && !stmt->lock_running &&
         !stmt->explain_only)
         return execute_locking(stmt, clock);
@@ -11597,7 +11735,8 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock)
     } else {
         status = stmt->point_columns && stmt->vectors ? DB_OK : batch_create(stmt);
         if (status != DB_OK) goto failed;
-        stmt->db->readers++; stmt->read_guard = 1;
+        if (reads_shared(stmt)) { stmt->db->readers++; stmt->read_guard = 1; }
+        else stmt->read_guard = 2;
         stmt->state = ST_RUNNING;
         return DB_OK;
     }

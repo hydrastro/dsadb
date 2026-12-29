@@ -699,6 +699,7 @@ static db_status_t fire(db_t *db, trigger_run_t *r, int event, const db_value_t 
 {
     db_value_t value;
     db_status_t status;
+    unsigned short changing;
     if (r->when) {
         status = bind_row(r->when, r->when_map, r->when_params, new_row, old_row);
         if (status == DB_OK) status = single_value(r->when, &value);
@@ -707,7 +708,12 @@ static db_status_t fire(db_t *db, trigger_run_t *r, int event, const db_value_t 
         if (value.type != DB_BOOLEAN || !value.u.basic.integer) return DB_OK;
     }
     db_trigger_depth_add(db, 1);
+    /* An AFTER or INSTEAD OF trigger runs when the change it follows is
+     * made: a function it calls may change data, as the trigger may. */
+    changing = db->changing;
+    if (!r->def->before) db->changing = 0;
     status = r->routine ? fire_routine(db, r, event, old_row, new_row) : fire_steps(db, r, old_row, new_row);
+    db->changing = changing;
     db_trigger_depth_add(db, -1);
     return status;
 }

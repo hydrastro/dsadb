@@ -346,7 +346,9 @@ def fixed_cases(engine, counter):
     ok("CREATE SEQUENCE sq", [])
     error("CREATE FUNCTION bad(a INTEGER) RETURNS BIGINT RETURN NEXTVAL('sq')", -5, "modify SQL data")
     error("CREATE FUNCTION bad(a INTEGER) RETURNS BIGINT RETURN NEXT VALUE FOR sq", -5, "modify SQL data")
-    error("CREATE FUNCTION bad(a INTEGER) RETURNS INTEGER MODIFIES SQL DATA RETURN 1", -4)
+    # MODIFIES SQL DATA lets a function's statements change data; its RETURN value changes none.
+    ok("CREATE FUNCTION modifies(a INTEGER) RETURNS INTEGER MODIFIES SQL DATA RETURN a + 1", [])
+    ok("SELECT modifies(1)", [(2,)])
     ok("CREATE VIEW nv AS SELECT NEXTVAL('sq') AS n", [])
     error("CREATE FUNCTION bad(a INTEGER) RETURNS BIGINT RETURN (SELECT n FROM nv)", -5, "modify SQL data")
     error("CREATE FUNCTION abs(a INTEGER) RETURNS INTEGER RETURN a", -8, "built-in")

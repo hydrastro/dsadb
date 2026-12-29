@@ -20,6 +20,93 @@ def check(ok, context):
         raise AssertionError(context)
 
 
+def changing_functions(run, fails):
+    """Functions that change data, as PostgreSQL's VOLATILE function may:
+    PL/pgSQL and LANGUAGE sql bodies, called by queries over the tables
+    they change (which read the rows they started with), by PERFORM and
+    assignments, by triggers; STABLE and IMMUTABLE ones may not. The
+    expected values are PostgreSQL 17's."""
+    run("CREATE TABLE wf_b (id int PRIMARY KEY, w int)")
+    run("INSERT INTO wf_b VALUES (1, 10), (2, 20), (3, 30)")
+    run("CREATE TABLE wf_log (id serial PRIMARY KEY, msg text)")
+    run("CREATE FUNCTION wf_bump(k int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE wf_b SET w = w + 1 "
+        "WHERE id = k; INSERT INTO wf_log(msg) VALUES ('bump ' || k); RETURN (SELECT w FROM wf_b WHERE id = k); "
+        "END $$")
+    # The query reads the rows as they were when it started; the function sees its own changes.
+    run("SELECT wf_bump(id), w FROM wf_b ORDER BY id", [(11, 10), (21, 20), (31, 30)])
+    run("SELECT * FROM wf_b ORDER BY id", [(1, 11), (2, 21), (3, 31)])
+    run("SELECT msg FROM wf_log ORDER BY id", [("bump 1",), ("bump 2",), ("bump 3",)])
+    run("SELECT wf_bump(1)", [(12,)])
+    run("SELECT wf_bump(x) FROM (VALUES (2), (3)) AS v(x)", [(22,), (32,)])
+    run("SELECT b.id, wf_bump(b.id) FROM wf_b AS b JOIN wf_b AS c ON c.id = b.id WHERE b.id = 2", [(2, 23)])
+    # LANGUAGE sql: a change's RETURNING, several statements, void, SETOF, the first row.
+    run("CREATE FUNCTION wf_ins(m text) RETURNS int LANGUAGE sql AS $$ INSERT INTO wf_log(msg) VALUES (m) "
+        "RETURNING id $$")
+    run("SELECT wf_ins('hello')", [(8,)])
+    run("CREATE FUNCTION wf_two(m text) RETURNS bigint LANGUAGE sql AS $$ INSERT INTO wf_log(msg) VALUES (m); "
+        "SELECT count(*) FROM wf_log $$")
+    run("SELECT wf_two('x')", [(9,)])
+    run("CREATE FUNCTION wf_void(m text) RETURNS void LANGUAGE sql AS $$ DELETE FROM wf_log WHERE msg = m $$")
+    run("SELECT wf_void('hello')", [(None,)])
+    run("SELECT count(*) FROM wf_log", [(8,)])
+    run("CREATE FUNCTION wf_set(k int) RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO wf_log(msg) "
+        "SELECT 'g' || g FROM generate_series(1, k) g RETURNING id $$")
+    run("SELECT * FROM wf_set(2)", [(10,), (11,)])
+    run("CREATE FUNCTION wf_first() RETURNS int LANGUAGE sql AS $$ SELECT id FROM wf_b ORDER BY id DESC $$")
+    run("SELECT wf_first()", [(3,)])
+    # STABLE and IMMUTABLE change nothing; pg_proc says which is which.
+    run("CREATE FUNCTION wf_st(k int) RETURNS int STABLE LANGUAGE plpgsql AS $$ BEGIN UPDATE wf_b SET w = 0 "
+        "WHERE id = k; RETURN 1; END $$")
+    fails("SELECT wf_st(1)", "0A000", "UPDATE is not allowed in a non-volatile function")
+    run("CREATE FUNCTION wf_im(k int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wf_log(msg) "
+        "VALUES ('i'); RETURN 1; END $$")
+    fails("SELECT wf_im(1)", "0A000", "INSERT is not allowed in a non-volatile function")
+    run("CREATE FUNCTION wf_st2(k int) RETURNS int STABLE LANGUAGE sql AS $$ DELETE FROM wf_log WHERE id = k "
+        "RETURNING 1 $$")
+    fails("SELECT wf_st2(1)", "0A000", "DELETE is not allowed in a non-volatile function")
+    run("SELECT proname, provolatile FROM pg_proc WHERE proname IN ('wf_bump', 'wf_st', 'wf_im') ORDER BY 1",
+        [("wf_bump", "v"), ("wf_im", "i"), ("wf_st", "s")])
+    # A failing query takes its functions' changes with it.
+    run("CREATE FUNCTION wf_fail() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wf_log(msg) "
+        "VALUES ('lost'); RAISE EXCEPTION 'no'; END $$")
+    fails("SELECT wf_fail()", "P0001", "no")
+    run("SELECT count(*) FROM wf_log WHERE msg = 'lost'", [(0,)])
+    # PERFORM, assignments and functions inside functions.
+    run("DO $$ BEGIN PERFORM wf_bump(2); END $$")
+    run("SELECT w FROM wf_b WHERE id = 2", [(24,)])
+    run("CREATE FUNCTION wf_outer() RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN n := wf_bump(3); "
+        "PERFORM wf_ins('o'); RETURN n; END $$")
+    run("SELECT wf_outer()", [(33,)])
+    run("SELECT count(*) FROM wf_log WHERE msg = 'o'", [(1,)])
+    # FOR over a change's RETURNING rows, into a record or variables.
+    run("DO $$ DECLARE r record; BEGIN FOR r IN INSERT INTO wf_log(msg) VALUES ('a'), ('b') RETURNING id, msg "
+        "LOOP INSERT INTO wf_log(msg) VALUES (r.msg || '!'); END LOOP; END $$")
+    run("SELECT msg FROM wf_log WHERE msg IN ('a', 'b', 'a!', 'b!') ORDER BY id", [("a",), ("b",), ("a!",), ("b!",)])
+    run("DO $$ DECLARE i int; v int; t int := 0; BEGIN FOR i, v IN UPDATE wf_b SET w = w + 100 WHERE id < 3 "
+        "RETURNING id, w LOOP t := t + i * v; END LOOP; INSERT INTO wf_log(msg) VALUES ('t=' || t); END $$")
+    run("SELECT msg FROM wf_log WHERE msg LIKE 't=%'", [("t=360",)])
+    # A trigger's function calls one that changes data.
+    run("CREATE FUNCTION wf_audit(t text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO wf_log(msg) "
+        "VALUES ('audit ' || t); END $$")
+    run("CREATE FUNCTION wf_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM wf_audit(TG_OP); "
+        "RETURN NEW; END $$")
+    run("CREATE TRIGGER wf_t AFTER INSERT OR UPDATE ON wf_b FOR EACH ROW EXECUTE FUNCTION wf_trg()")
+    run("INSERT INTO wf_b VALUES (5, 50)")
+    run("UPDATE wf_b SET w = w + 1 WHERE id = 5")
+    run("SELECT msg FROM wf_log WHERE msg LIKE 'audit%' ORDER BY id", [("audit INSERT",), ("audit UPDATE",)])
+    run("SELECT * FROM wf_b ORDER BY id", [(1, 112), (2, 124), (3, 33), (5, 51)])
+    # Not yet: a function that a data change calls changing data itself (PostgreSQL's may).
+    fails("INSERT INTO wf_b VALUES (6, wf_bump(1))", "0A000", "while the statement that calls it changes data")
+    fails("UPDATE wf_b SET w = wf_bump(1) WHERE id = 5", "0A000")
+    run("SELECT * FROM wf_b ORDER BY id", [(1, 112), (2, 124), (3, 33), (5, 51)])
+    # SQL's own: a function that does not say MODIFIES SQL DATA changes nothing.
+    fails("CREATE FUNCTION wf_std() RETURNS INTEGER BEGIN DELETE FROM wf_log; RETURN 1; END", "2F002")
+    run("CREATE FUNCTION wf_mod() RETURNS INTEGER MODIFIES SQL DATA BEGIN INSERT INTO wf_log(msg) VALUES ('m'); "
+        "RETURN 1; END")
+    run("SELECT wf_mod()", [(1,)])
+    run("SELECT count(*) FROM wf_log WHERE msg = 'm'", [(1,)])
+
+
 def triggers(run, fails):
     """Trigger functions, as PostgreSQL runs them."""
     # NEW, TG_OP and its kin; a BEFORE trigger's NEW is the row stored.
@@ -378,8 +465,12 @@ def main():
     fails("DO $$ DECLARE n int; BEGIN DELETE FROM ids WHERE id = 99 RETURNING id INTO STRICT n; END $$", "P0002")
     fails("DO $$ DECLARE n int; BEGIN UPDATE ids SET v = v + 1 RETURNING id INTO n; END $$", "P0003")
     run("SELECT sum(v) FROM ids", [(106,)])
-    fails("CREATE FUNCTION grab() RETURNS int AS $$ DECLARE n int; BEGIN INSERT INTO ids (v) VALUES (1) "
-          "RETURNING id INTO n; RETURN n; END $$ LANGUAGE plpgsql", "2F002")
+    # A function may change data, as PostgreSQL's VOLATILE function does.
+    run("CREATE TABLE grabbed (id serial PRIMARY KEY, v int)")
+    run("CREATE FUNCTION grab() RETURNS int AS $$ DECLARE n int; BEGIN INSERT INTO grabbed (v) VALUES (1) "
+        "RETURNING id INTO n; RETURN n; END $$ LANGUAGE plpgsql")
+    run("SELECT grab()", [(1,)])
+    run("SELECT grab()", [(2,)])
     # EXECUTE ... INTO [STRICT] ... USING: $1, $2 are USING's values.
     run("CREATE FUNCTION count_of(tab text) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN "
         "EXECUTE 'SELECT count(*) FROM ' || quote_ident(tab) INTO n; RETURN n; END $$")
@@ -506,6 +597,9 @@ def main():
     db.close()
     holder[0] = dsadb.connect()
     triggers(run, fails)
+    holder[0].close()
+    holder[0] = dsadb.connect()
+    changing_functions(run, fails)
     holder[0].close()
     work = tempfile.mkdtemp(prefix="dsadb-plpgsql-")
     try:

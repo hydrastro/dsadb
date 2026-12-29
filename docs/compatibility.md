@@ -289,7 +289,8 @@ SQLite's
 UNIXEPOCH; and VERSION() and SCHEMA().
 PostgreSQL's E'\n' strings and $$dollar-quoted$$ (or $tag$...$tag$)
 strings; `CREATE FUNCTION f(x INT) RETURNS INT AS $$ SELECT x + 1 $$
-LANGUAGE SQL IMMUTABLE STRICT` with `$1` for the first parameter (in
+LANGUAGE SQL IMMUTABLE STRICT` (several statements too, the last one's
+first row the value) with `$1` for the first parameter (in
 any body, SQL/PSM ones too), parameters without names (`add(integer,
 integer)`, read as `$1` and `$2`, and shown without names in the
 catalogs), and `CREATE PROCEDURE p(...) LANGUAGE SQL AS $$ statements
@@ -431,8 +432,11 @@ cursors with `OPEN`, `FETCH ... INTO` and `CLOSE`, `EXECUTE string
 [INTO [STRICT] targets] [USING values]` (USING's values are the
 string's `$1`, `$2` ...), `RETURNING ... INTO [STRICT]` after a change,
 `GET [STACKED] DIAGNOSTICS`, `$1` for an unnamed parameter, `RETURNS
-void` (NULL) and a procedure's `RETURN;`. A function changes
-no data, as any function here; procedures and DO blocks may. A
+void` (NULL) and a procedure's `RETURN;`. `FOR r IN INSERT ...
+RETURNING ...` (or UPDATE, DELETE, MERGE) makes the change whole, then
+loops over its rows. A function may change data unless it is STABLE or
+IMMUTABLE (see [functions that change data](#functions-that-change-data));
+procedures and DO blocks may. A
 handler does not undo what its block changed before the error, which
 PostgreSQL's does. Parameters may have defaults (`b int DEFAULT 10` or
 `b int = 10`), and calls may name their arguments (`f(b => 1, a => 2)`,
@@ -443,8 +447,52 @@ QUERY query` and `RETURN QUERY EXECUTE string [USING values]`, and are
 read in FROM or, of one column, in a select list (see [table
 functions](sql.md#table-functions)); `RETURN NEXT r` of a record or
 `%ROWTYPE` returns its fields. Not done yet: other records than a FOR
-loop's and those of one table, `SETOF record`, a variable's `%TYPE`, and
-cursor arguments and `OPEN ... FOR`.
+loop's and those of one table, `SETOF record`, and cursor arguments and
+`OPEN ... FOR`.
+
+### Functions that change data
+
+```sql
+CREATE FUNCTION take(k int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE stock SET qty = qty - 1 WHERE id = k;
+  INSERT INTO moves (item) VALUES (k);
+  RETURN (SELECT qty FROM stock WHERE id = k);
+END $$;
+
+CREATE FUNCTION note(m text) RETURNS int LANGUAGE sql AS $$
+  INSERT INTO moves (item, memo) VALUES (0, m) RETURNING id $$;
+
+SELECT take(id), qty FROM stock WHERE qty > 0;   -- qty as it was before
+SELECT note('restocked');
+```
+
+As in PostgreSQL, a VOLATILE function (the default, in PL/pgSQL or
+LANGUAGE sql) may change data and run any statement; one declared
+STABLE or IMMUTABLE fails as its change runs, with PostgreSQL's 0A000
+(`UPDATE is not allowed in a non-volatile function`), and `pg_proc`
+says `v`, `s` or `i`. A function in SQL's own form may change data when
+it says MODIFIES SQL DATA (2F002 otherwise).
+
+A query that calls such a function reads the tables of its FROM clauses
+as they were when it started, as PostgreSQL's snapshot has them: each
+table is read through a copy of its rows (a filter on the key is pushed
+into the copy, so `WHERE id = 5` reads one row), so the function may
+change the very table the query reads, and the query's other columns
+show the rows as they were. The query runs whole before its first row
+is returned, in a transaction of its own (or as one statement of the
+open one), so the functions' changes commit or roll back with it. Its
+subqueries read the tables as they are when they run.
+
+A LANGUAGE sql body may be several statements; the last one's first row
+is the value (all its rows for SETOF), a change's by its RETURNING, and
+RETURNS void runs them all and returns NULL. A trigger's function may
+call one that changes data.
+
+Not yet: a function called while INSERT, UPDATE, DELETE or MERGE runs
+(`INSERT INTO t VALUES (f())`, a column's DEFAULT, UPDATE's SET) does
+not change data (0A000; call it in a statement of its own first), and
+a BEFORE trigger changes no data (2F002, SQL's rule).
 
 ### Trigger functions
 

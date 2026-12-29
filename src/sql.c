@@ -140,6 +140,10 @@ typedef struct parser {
     int with_modify;               /* The statement's read_query may be WITH ... INSERT, UPDATE, DELETE or MERGE. */
     db_stmt_t *merge_target;       /* MERGE's statement while its WHEN clauses parse. */
     int merge_returning;           /* MERGE's RETURNING list: merge_action() reads its row's action. */
+    /* A query that calls a function that may change data (db.c's
+     * parse_snapshot): each stored table in its FROM clauses is read
+     * through a derived table of its rows, as the query starts. */
+    int snapshot_tables;
     struct srf_item *srf;          /* The select list being read takes a set-returning call. */
     const char *rls_skip;          /* A row security policy's own query: its table read whole. */
     const graph_scan_t *graph_scans; /* Exact FROM offsets, only in generated GRAPH_TABLE SQL. */
@@ -211,6 +215,7 @@ typedef struct function_def {
     db_column_t returns;
     size_t returns_start, returns_end, body_start;
     int null_input, deterministic;
+    int volatility;                /* PostgreSQL's VOLATILE, STABLE, IMMUTABLE (DB_VOLATILE...), or 0. */
     const char *access;
     int plpgsql;                   /* LANGUAGE PLPGSQL: translated from PL/pgSQL (plpgsql.c). */
     int procedure;                 /* CREATE PROCEDURE: modes, no RETURNS. */
@@ -6800,13 +6805,21 @@ static void function_signature(parser_t *p, function_def_t *def)
         }
         else if (take_keyword(p, "deterministic")) def->deterministic = 1;
         else if (take_keyword(p, "not")) { expect_keyword(p, "deterministic"); def->deterministic = 0; }
+        /* PostgreSQL's volatility, which CREATE FUNCTION in its form
+         * writes (postgres_function): a VOLATILE function may change
+         * data, a STABLE or IMMUTABLE one may not. */
+        else if (take_keyword(p, "volatile")) { def->volatility = DB_VOLATILE; def->deterministic = 0; }
+        else if (take_keyword(p, "stable")) { def->volatility = DB_STABLE; def->deterministic = 0; }
+        else if (take_keyword(p, "immutable")) { def->volatility = DB_IMMUTABLE; def->deterministic = 1; }
         else if (take_keyword(p, "contains")) { expect_keyword(p, "sql"); def->access = "CONTAINS SQL"; }
         else if (take_keyword(p, "no")) { expect_keyword(p, "sql"); def->access = "NO SQL"; }
         else if (take_keyword(p, "reads")) {
             expect_keyword(p, "sql"); expect_keyword(p, "data");
             def->access = "READS SQL DATA";
+        } else if (take_keyword(p, "modifies")) {
+            expect_keyword(p, "sql"); expect_keyword(p, "data");
+            def->access = "MODIFIES SQL DATA";
         }
-        else if (keyword(p, "modifies")) { parse_fail(p, DB_SYNTAX, "a function cannot modify SQL data"); return; }
         else if (take_keyword(p, "returns") || take_keyword(p, "called")) {
             def->null_input = keyword(p, "null");
             if (def->null_input) advance(p);
@@ -7042,6 +7055,7 @@ static db_derived_t *routine_table(parser_t *p, function_def_t *def, char *alias
     p->status = db_make_table(p->stmt->db, alias, columns, def->table_count, &d->table);
     d->call->name = def->name;
     d->call->psm = 1;
+    d->call->writes = db_routine_writes(def->access, def->volatility, def->plpgsql, def->deterministic);
     /* Its compiled routine is the statement's until it resets. */
     d->call->next_psm = p->stmt->psm_calls;
     p->stmt->psm_calls = d->call;
@@ -7129,6 +7143,7 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         }
         out->null_input = def->null_input;
         out->deterministic = def->deterministic;
+        out->volatility = def->volatility;
         out->plpgsql = def->plpgsql;
         /* A procedure that states none may do anything. */
         out->access = def->access ? def->access : def->procedure ? "MODIFIES SQL DATA" : "CONTAINS SQL";
@@ -7337,6 +7352,7 @@ static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, 
     if (p->status != DB_OK) return NULL;
     for (end = q.size; end > def->body_start && space((unsigned char)q.sql[end - 1]); end--) {}
     call->psm = def->compound;
+    call->writes = call->psm && db_routine_writes(def->access, def->volatility, def->plpgsql, def->deterministic);
     call->result = def->returns;
     call->result.domain = NULL;
     call->result.name = "result";
@@ -8340,6 +8356,101 @@ static int unnamed_parameters(parser_t *p, size_t open, size_t close)
     return found;
 }
 
+/* A LANGUAGE sql function's body, as PostgreSQL runs it: its statements in
+ * order, the last one's first row its value (its rows, for SETOF), a
+ * change's by its RETURNING. One query is the body to inline, the first
+ * of its rows taken; anything else an SQL/PSM block. type_at..type_end is
+ * the declared result's type. */
+static void sql_function_body(parser_t *p, text_buffer_t *b, const char *body, int rows, int is_void,
+                              size_t type_at, size_t type_end)
+{
+    size_t starts[256], ends[256], count, i, n, depth;
+    int kinds[256], returning[256];
+    const char *at;
+    parser_t q;
+    at = body;
+    while (*at && space((unsigned char)*at)) at++;
+    n = strlen(at);
+    while (n && (space((unsigned char)at[n - 1]) || at[n - 1] == ';')) n--;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = at;
+    q.size = n;
+    advance(&q);
+    /* Each statement: 1 a query, 2 a change, 0 anything else. */
+    count = depth = 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        if (q.token == TK_SEMI && !depth) { advance(&q); continue; }
+        if (count == sizeof(starts) / sizeof(starts[0])) {
+            parse_fail(p, DB_LIMIT, "a function body has too many statements");
+            return;
+        }
+        starts[count] = q.start;
+        kinds[count] = keyword(&q, "select") || keyword(&q, "with") || keyword(&q, "values") ||
+                       keyword(&q, "table") || q.token == TK_LPAREN ? 1 :
+                       keyword(&q, "insert") || keyword(&q, "update") || keyword(&q, "delete") ||
+                       keyword(&q, "merge") ? 2 : 0;
+        returning[count] = 0;
+        while (q.status == DB_OK && q.token != TK_END && !(q.token == TK_SEMI && !depth)) {
+            if (q.token == TK_LPAREN) depth++;
+            else if (q.token == TK_RPAREN && depth) depth--;
+            else if (!depth && keyword(&q, "returning")) returning[count] = 1;
+            ends[count] = q.end;
+            advance(&q);
+        }
+        count++;
+    }
+    if (q.status != DB_OK) { p->status = q.status; return; }
+    if (!count) { parse_fail(p, DB_SYNTAX, "expected a function body"); return; }
+    if (count == 1 && kinds[0] == 1 && !is_void) {
+        /* RETURN (query), inlined where it is called. */
+        text_put(b, rows ? "RETURN (" : "RETURN (SELECT * FROM (");
+        text_add(b, at + starts[0], ends[0] - starts[0]);
+        text_put(b, rows ? ")" : ") AS \"dsadb q\" FETCH FIRST 1 ROW ONLY)");
+        return;
+    }
+    if (!is_void && !(kinds[count - 1] == 1 || (kinds[count - 1] == 2 && returning[count - 1]))) {
+        char message[160];
+        size_t k;
+        while (type_end > type_at && space((unsigned char)p->sql[type_end - 1])) type_end--;
+        k = type_at == DB_NONE || type_end - type_at > 48 ? 0 : type_end - type_at;
+        sprintf(message, "return type mismatch in function declared to return %.*s: its final statement must be "
+                "SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING", (int)k, k ? p->sql + type_at : "");
+        p->status = db_fail_state(p->stmt->db, "42P13", DB_TYPE, p->start, message);
+        return;
+    }
+    text_put(b, "BEGIN ATOMIC ");
+    for (i = 0; i < count; i++)
+        if (kinds[i] == 1 && (i + 1 < count || is_void)) {
+            text_put(b, "DECLARE \"dsadb rows\" INTEGER; ");
+            break;
+        }
+    for (i = 0; i < count; i++) {
+        if (i + 1 < count || is_void) {
+            /* A query's rows are read and dropped; anything else runs. */
+            if (kinds[i] == 1) text_put(b, "SET \"dsadb rows\" = (SELECT COUNT(*) FROM (");
+            text_add(b, at + starts[i], ends[i] - starts[i]);
+            text_put(b, kinds[i] == 1 ? ") AS \"dsadb q\"); " : "; ");
+        } else if (rows) {
+            text_put(b, kinds[i] == 1 ? "RETURN QUERY " : "RETURN QUERY WITH \"dsadb change\" AS (");
+            text_add(b, at + starts[i], ends[i] - starts[i]);
+            text_put(b, kinds[i] == 1 ? "; " : ") SELECT * FROM \"dsadb change\"; ");
+        } else if (kinds[i] == 1) {
+            text_put(b, "RETURN (SELECT * FROM (");
+            text_add(b, at + starts[i], ends[i] - starts[i]);
+            text_put(b, ") AS \"dsadb q\" FETCH FIRST 1 ROW ONLY); ");
+        } else {
+            /* A change's first RETURNING row, the whole change made. */
+            text_put(b, "FOR \"dsadb row\" AS WITH \"dsadb change\" (\"dsadb 1\") AS (");
+            text_add(b, at + starts[i], ends[i] - starts[i]);
+            text_put(b, ") SELECT * FROM \"dsadb change\" DO RETURN \"dsadb row\".\"dsadb 1\"; END FOR; "
+                        "RETURN NULL; ");
+        }
+    }
+    if (is_void) text_put(b, "RETURN NULL; ");
+    text_put(b, "END");
+}
+
 /* PostgreSQL's CREATE FUNCTION ... AS 'body' | $$body$$ [LANGUAGE SQL]
  * [IMMUTABLE | STABLE | VOLATILE] [STRICT] ..., or its characteristics
  * with a standard RETURN body: the statement written as SQL:2023's (the
@@ -8350,15 +8461,15 @@ static char *postgres_function(parser_t *p)
 {
     parser_t look;
     text_buffer_t b, traits;
-    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at, trigger_at, setof_at;
+    size_t depth, head_end, body_start, body_end, open, close, body_at, void_at, trigger_at, setof_at, type_at;
     char *body, *out;
-    int foreign, returns_seen, in_head, plpgsql, table;
+    int foreign, returns_seen, in_head, plpgsql, table, volatility;
     look = *p;
     depth = 0;
-    foreign = 0;
+    foreign = volatility = 0;
     returns_seen = 0;
     plpgsql = table = 0;
-    open = close = body_at = void_at = trigger_at = setof_at = DB_NONE;
+    open = close = body_at = void_at = trigger_at = setof_at = type_at = DB_NONE;
     in_head = 1;
     head_end = DB_NONE;
     body = NULL;
@@ -8390,6 +8501,7 @@ static char *postgres_function(parser_t *p)
                 returns_seen = 1;
                 type = look;
                 advance(&type);
+                type_at = type.start;
                 if (keyword(&type, "void")) void_at = type.start;
                 else if (keyword(&type, "trigger")) trigger_at = type.start;
                 else if (keyword(&type, "setof")) setof_at = type.start;
@@ -8448,13 +8560,11 @@ static char *postgres_function(parser_t *p)
             advance(&look);
             continue;
         }
-        if (take_keyword(&look, "immutable")) { text_put(&traits, " DETERMINISTIC"); foreign = 1; continue; }
-        if (keyword(&look, "stable") || keyword(&look, "volatile")) {
-            advance(&look);
-            text_put(&traits, " NOT DETERMINISTIC");
-            foreign = 1;
-            continue;
-        }
+        /* PostgreSQL's volatility, kept: a VOLATILE function (the
+         * default) may change data. */
+        if (take_keyword(&look, "immutable")) { text_put(&traits, " IMMUTABLE"); foreign = volatility = 1; continue; }
+        if (take_keyword(&look, "stable")) { text_put(&traits, " STABLE"); foreign = volatility = 1; continue; }
+        if (take_keyword(&look, "volatile")) { text_put(&traits, " VOLATILE"); foreign = volatility = 1; continue; }
         if (take_keyword(&look, "strict")) { text_put(&traits, " RETURNS NULL ON NULL INPUT"); foreign = 1; continue; }
         if (take_keyword(&look, "leakproof") || take_keyword(&look, "external")) { foreign = 1; continue; }
         if (keyword(&look, "not") && followed_by(&look, TK_END, "leakproof")) {
@@ -8494,6 +8604,7 @@ static char *postgres_function(parser_t *p)
     }
     if (setof_at != DB_NONE) foreign = 1;
     if (!foreign || head_end == DB_NONE) goto none;
+    if (!volatility && trigger_at == DB_NONE) text_put(&traits, " VOLATILE");
     if (plpgsql && trigger_at != DB_NONE) {
         out = trigger_function(p, body, body_at, open, close, &traits);
         db_free(p->stmt->db, traits.data);
@@ -8540,43 +8651,19 @@ static char *postgres_function(parser_t *p)
         if (setof_at != DB_NONE && setof_at > close) {
             text_add(&b, p->sql + close + 1, setof_at - close - 1);
             setof_table(p, &b, setof_at, head_end);
+        } else if (void_at != DB_NONE && void_at > close && body) {
+            /* RETURNS void: an INTEGER that is NULL, as PL/pgSQL's. */
+            text_add(&b, p->sql + close + 1, void_at - close - 1);
+            text_put(&b, "INTEGER");
+            text_add(&b, p->sql + void_at + 4, head_end - void_at - 4);
         } else text_add(&b, p->sql + close + 1, head_end - close - 1);
     } else text_add(&b, p->sql + p->start, head_end - p->start);
     text_add(&b, traits.data ? traits.data : "", traits.size);
     db_free(p->stmt->db, traits.data);
     text_put(&b, " ");
     if (body) {
-        const char *at;
-        size_t n;
-        parser_t q;
-        int query, several;
-        at = body;
-        while (*at && space((unsigned char)*at)) at++;
-        n = strlen(at);
-        while (n && (space((unsigned char)at[n - 1]) || at[n - 1] == ';')) n--;
-        /* One statement: no ; outside its strings and parentheses. */
-        memset(&q, 0, sizeof(q));
-        q.stmt = p->stmt;
-        q.sql = at;
-        q.size = n;
-        advance(&q);
-        query = keyword(&q, "select") || keyword(&q, "with") || keyword(&q, "values");
-        several = 0;
-        while (q.status == DB_OK && q.token != TK_END) {
-            if (q.token == TK_SEMI) several = 1;
-            advance(&q);
-        }
-        if (several) {
-            db_free(p->stmt->db, b.data);
-            p->status = db_fail_state(p->stmt->db, "0A000", DB_SYNTAX, p->start,
-                                      "a function body of several statements is written as BEGIN ATOMIC ... END");
-            return NULL;
-        }
-        if (query) {
-            text_put(&b, "RETURN (");
-            text_add(&b, at, n);
-            text_put(&b, ")");
-        } else text_add(&b, at, n);
+        sql_function_body(p, &b, body, setof_at != DB_NONE || table, void_at != DB_NONE, type_at, head_end);
+        if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
         /* What follows the statement stays. */
         text_add(&b, p->sql + look.start, p->size - look.start);
     } else text_add(&b, p->sql + body_start, p->size - body_start);
@@ -14134,6 +14221,8 @@ static db_derived_t *changing_source(parser_t *p, char **alias, char **names, si
     outer = p->stmt;
     p->status = db_statement_new(outer->db, &d->query);
     if (p->status != DB_OK) return NULL;
+    /* A routine's variables reach it, as they reach a nested query. */
+    if (!p->pending_function && !p->closed) d->query->routine_scope = outer->routine_scope;
     p->query_depth++;
     p->stmt = d->query;
     if (take_keyword(p, "insert")) {
@@ -14538,6 +14627,20 @@ static db_expr_t *outer_operands(parser_t *p, db_derived_t *d, db_expr_t *arg);
 /* FROM name [AS] alias (columns) for a table, view or WITH query: read it
  * as the derived table (SELECT * FROM name), so the column names belong to
  * this reference alone. */
+/* Whether a FROM item read_relation named is a stored relation the query
+ * reads through a derived table of its rows (p->snapshot_tables): a table,
+ * view or catalog table, not a WITH query's or a trigger's rows. */
+static int snapshot_relation(parser_t *p, const char *name, db_info_kind_t info)
+{
+    db_table_t **found;
+    const char *key;
+    if (p->status != DB_OK) return 0;
+    if (info) return 1;
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    return found && !(*found)->sequence;
+}
+
 static db_derived_t *renamed_relation(parser_t *p, const char *name, db_info_kind_t info, char *alias,
                                       db_derived_t *source)
 {
@@ -19046,6 +19149,15 @@ static void from_clause(parser_t *p)
                 if (p->status != DB_OK) return;
             }
         }
+        if (p->snapshot_tables && !s->left_derived && !s->series && s->table_name && !keyword(p, "tablesample") &&
+            snapshot_relation(p, s->table_name, s->info)) {
+            char *alias;
+            alias = s->alias ? s->alias : (char *)db_bare_name(s->table_name);
+            s->left_derived = renamed_relation(p, s->table_name, s->info, alias, NULL);
+            if (p->status != DB_OK) return;
+            s->info = INFO_NONE;
+            s->table_name = s->alias = alias;
+        }
         if (s->left_derived && s->left_derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
             p->recursion.alias = s->alias ? s->alias : s->table_name;
         if (take_keyword(p, "tablesample")) {
@@ -19338,6 +19450,13 @@ static void from_clause(parser_t *p)
                 join.name = join.alias;
             }
             if (!join.alias) join.alias = (char *)db_bare_name(join.name);
+            if (p->snapshot_tables && !join.derived && !keyword(p, "tablesample") &&
+                snapshot_relation(p, join.name, join.info)) {
+                join.derived = renamed_relation(p, join.name, join.info, join.alias, NULL);
+                if (p->status != DB_OK) return;
+                join.info = INFO_NONE;
+                join.name = join.alias;
+            }
             if (join.derived && join.derived == p->recursion.cte && p->query_depth == p->recursion.depth + 1)
                 p->recursion.alias = join.alias;
             if (take_keyword(p, "tablesample")) {
@@ -25886,6 +26005,8 @@ static void procedure_signature(parser_t *p, function_def_t *def)
         }
         else if (take_keyword(p, "deterministic")) def->deterministic = 1;
         else if (take_keyword(p, "not")) { expect_keyword(p, "deterministic"); def->deterministic = 0; }
+        /* A trigger function's PostgreSQL volatility: nothing for a procedure. */
+        else if (take_keyword(p, "volatile") || take_keyword(p, "stable") || take_keyword(p, "immutable")) {}
         else if (take_keyword(p, "contains")) { expect_keyword(p, "sql"); def->access = "CONTAINS SQL"; }
         else if (take_keyword(p, "no")) { expect_keyword(p, "sql"); def->access = "NO SQL"; }
         else if (take_keyword(p, "reads")) {
@@ -26867,6 +26988,7 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
     out->result_sets = def->result_sets;
     out->access = def->access;
     out->deterministic = def->deterministic;
+    out->volatility = def->volatility;
     out->plpgsql = def->plpgsql;
     for (i = 0; i < def->count; i++) {
         out->names[i] = def->names[i];
@@ -26928,7 +27050,9 @@ db_status_t db_routine_parse(db_t *db, const char *text, int body, db_routine_t 
         if (q.status == DB_OK && q.token == TK_SEMI) advance(&q);
         if (q.status == DB_OK && q.token != TK_END)
             q.status = db_fail(db, DB_SYNTAX, q.start, "a routine body is one statement; use BEGIN ... END");
-        if (q.status == DB_OK && out->function && !out->table && !out->returns_count)
+        /* SQL's rule; a PL/pgSQL function that ends without one fails as
+         * it ends (2F005), as in PostgreSQL (one that always raises). */
+        if (q.status == DB_OK && out->function && !out->table && !out->returns_count && !out->plpgsql)
             q.status = db_fail(db, DB_SYNTAX, 0, "a function needs a RETURN statement");
     }
     if (q.status != DB_OK) {
@@ -28490,7 +28614,9 @@ db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size)
     resolved = db->resolved_names;
     memset(&p, 0, sizeof(p));
     p.stmt = stmt; p.sql = sql; p.size = size;
+    p.snapshot_tables = stmt->writer_calls == 3;
     parse_statement(&p);
+    if (stmt->writer_calls == 3) stmt->writer_calls = 0;
     if (p.advisory) stmt->advisory_calls = 1;
     if (!scoped && db->resolved_names != resolved) {
         stmt->resolves = 1;

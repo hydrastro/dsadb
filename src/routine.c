@@ -347,8 +347,7 @@ static int starts_word(const char *text, const char *word)
 static int starts_word(const char *text, const char *word);
 static int changes_data(const db_stmt_t *s);
 
-/* What the routine's SQL-data access indication allows (11.60); a
- * function changes no data. */
+/* What the routine's SQL-data access indication allows (11.60). */
 static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads);
 
 static int changes_data(const db_stmt_t *s)
@@ -362,18 +361,95 @@ static int changes_data(const db_stmt_t *s)
            s->kind == ST_AUTHORIZATION;
 }
 
+/* Whether a function may change data: one that says MODIFIES SQL DATA,
+ * or PostgreSQL's VOLATILE function (its default, which CREATE FUNCTION
+ * in its form writes, and a PL/pgSQL function's that says nothing). As
+ * SQL has it, one that says neither changes no data; a STABLE or
+ * IMMUTABLE one fails as the change runs, as in PostgreSQL. */
+int db_routine_writes(const char *access, int volatility, int plpgsql, int deterministic)
+{
+    if (access) return !strcmp(access, "MODIFIES SQL DATA");
+    return volatility == DB_VOLATILE || (plpgsql && !volatility && !deterministic);
+}
+
+static int function_writes(const db_routine_t *r)
+{
+    return db_routine_writes(r->access, r->volatility, r->plpgsql, r->deterministic);
+}
+
 /* What the routine's SQL-data access indication allows (11.60). */
 static db_status_t access_check(run_t *x, const db_stmt_t *s, int reads)
 {
     const char *access;
     access = x->r->access;
-    if (x->r->function && changes_data(s))
-        return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted: a function changes no data");
+    if (x->r->function && changes_data(s) && !function_writes(x->r) && x->r->volatility != DB_STABLE &&
+        x->r->volatility != DB_IMMUTABLE)
+        return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted: a function that does not say "
+                          "MODIFIES SQL DATA changes no data");
     if (!access || !strcmp(access, "MODIFIES SQL DATA")) return DB_OK;
     if (changes_data(s)) return fail_state(x, "2F002", DB_STATE, "modifying SQL-data not permitted");
     if (reads && strcmp(access, "READS SQL DATA") && (s->table || s->sources || ds_vec_size(&s->joins)))
         return fail_state(x, "2F004", DB_STATE, "reading SQL-data not permitted");
     return DB_OK;
+}
+
+/* What a routine entered now may not run (db_frame_t.refuses), caller
+ * the frame it is entered from: a function, by its access and volatility
+ * and by whether a statement changing data calls it (whose changes are
+ * under way: db_t.changing); a procedure, what its caller may not. */
+static int frame_refuses(const run_t *x, const db_frame_t *caller)
+{
+    const db_routine_t *r;
+    r = x->r;
+    if (!r->function) return caller ? caller->refuses : 0;
+    if (!function_writes(r))
+        return r->volatility == DB_STABLE || r->volatility == DB_IMMUTABLE ? DB_FRAME_NONVOLATILE : DB_FRAME_READS;
+    return x->db->changing ? DB_FRAME_DURING : 0;
+}
+
+/* The statement's name in PostgreSQL's message. */
+static const char *command_name(const db_stmt_t *s)
+{
+    switch (s->kind) {
+    case ST_INSERT: return "INSERT";
+    case ST_UPDATE: return "UPDATE";
+    case ST_DELETE: return "DELETE";
+    case ST_MERGE: return "MERGE";
+    case ST_TRUNCATE: return "TRUNCATE TABLE";
+    case ST_CALL: return "CALL";
+    case ST_SELECT: return "SELECT FOR UPDATE";
+    case ST_CREATE: return "CREATE";
+    case ST_DROP: return "DROP";
+    case ST_CREATE_INDEX: return "CREATE INDEX";
+    case ST_DROP_INDEX: return "DROP INDEX";
+    case ST_ALTER_SEQUENCE: return "ALTER SEQUENCE";
+    case ST_AUTHORIZATION: return "GRANT";
+    default: return "ALTER TABLE";
+    }
+}
+
+db_status_t db_routine_allows(db_stmt_t *s)
+{
+    db_t *db;
+    char message[96];
+    int refuses;
+    db = s->db;
+    refuses = db->frame ? db->frame->refuses : 0;
+    if (refuses == DB_FRAME_NONVOLATILE) {
+        /* PostgreSQL's read-only command: a query that locks no row. */
+        if (s->kind == ST_SELECT ? !s->lock_mode : !changes_data(s) && s->kind != ST_CALL) return DB_OK;
+        sprintf(message, "%s is not allowed in a non-volatile function", command_name(s));
+        return db_fail_state(db, "0A000", DB_STATE, 0, message);
+    }
+    if (!refuses || !changes_data(s)) return DB_OK;
+    if (refuses == DB_FRAME_BEFORE)
+        return db_fail_state(db, "2F002", DB_STATE, 0, "modifying SQL-data not permitted: a BEFORE trigger changes "
+                             "no data");
+    if (refuses == DB_FRAME_READS)
+        return db_fail_state(db, "2F002", DB_STATE, 0, "modifying SQL-data not permitted: a function that does not "
+                             "say MODIFIES SQL DATA changes no data");
+    return db_fail_state(db, "0A000", DB_STATE, 0, "a function cannot change data while the statement that calls it "
+                         "changes data (call it from a statement of its own)");
 }
 
 /* RETURN NEXT r, where r names an enclosing FOR r AS query loop: that
@@ -1769,6 +1845,7 @@ db_status_t db_call(db_stmt_t *s)
         if (status == DB_OK && r->modes[i] != 2) status = assign(x, param_var(r, i), &value);
     }
     frame = db->frame;
+    x->frame.refuses = frame_refuses(x, frame);
     db->frame = &x->frame;
     db->call_depth++;
     if (status == DB_OK) status = run_statement(x, r->body);
@@ -1857,6 +1934,7 @@ db_status_t db_function_run(db_stmt_t *s, db_call_t *call, db_value_t *args, db_
     status = DB_OK;
     for (i = 0; status == DB_OK && i < x->r->count; i++) status = assign(x, param_var(x->r, i), &args[i]);
     frame = db->frame;
+    x->frame.refuses = frame_refuses(x, frame);
     db->frame = &x->frame;
     db->call_depth++;
     db->function_depth++;
@@ -1919,6 +1997,7 @@ db_status_t db_table_function_run(db_stmt_t *s, db_call_t *call, db_value_t *arg
     status = DB_OK;
     for (i = 0; status == DB_OK && i < x->r->count; i++) status = assign(x, param_var(x->r, i), &args[i]);
     frame = db->frame;
+    x->frame.refuses = frame_refuses(x, frame);
     db->frame = &x->frame;
     db->call_depth++;
     db->function_depth++;
@@ -2009,6 +2088,8 @@ db_status_t db_trigger_routine_run(db_t *db, db_trigger_routine_t *t, db_value_t
     for (i = 0; status == DB_OK && i < x->r->count && i < count; i++)
         if (x->r->modes[i] != 2) status = assign(x, param_var(x->r, i), &values[i]);
     frame = db->frame;
+    /* A BEFORE trigger changes no data (SQL's rule; PostgreSQL's lets it). */
+    x->frame.refuses = reads_only ? DB_FRAME_BEFORE : 0;
     db->frame = &x->frame;
     db->call_depth++;
     if (reads_only) db->function_depth++;

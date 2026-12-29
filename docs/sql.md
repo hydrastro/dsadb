@@ -1560,7 +1560,8 @@ whose body is one expression over its parameters (see Functions with
 SQL/PSM bodies for the others): CASE, subqueries that
 read tables, calls of other functions and any built-in. The
 characteristics `LANGUAGE SQL`, `[NOT] DETERMINISTIC`, `CONTAINS SQL`,
-`READS SQL DATA`, `NO SQL`, `SPECIFIC name`, `PARAMETER STYLE SQL` and
+`READS SQL DATA`, `MODIFIES SQL DATA`, `NO SQL`, PostgreSQL's `VOLATILE`,
+`STABLE` and `IMMUTABLE`, `SPECIFIC name`, `PARAMETER STYLE SQL` and
 `{RETURNS NULL | CALLED} ON NULL INPUT` may come in any order. Arguments
 are assigned to the parameter types as an INSERT assigns to columns
 (numbers convert and round, DATE widens to TIMESTAMP, VARCHAR limits are
@@ -3116,14 +3117,18 @@ SELECT id, fib(id), owner_of(id) FROM accounts WHERE owner_of(id) <> 'nobody';
 ```
 
 A function's body may be any SQL/PSM statement instead of `RETURN
-value` (SQL:2023 Part 4): everything a procedure body may hold, except
-changes to data, plus `RETURN value`, which ends it. Such a function is
+value` (SQL:2023 Part 4): everything a procedure body may hold, plus
+`RETURN value`, which ends it; it changes data only when it says
+MODIFIES SQL DATA (as PostgreSQL's VOLATILE functions may: see
+[functions that change
+data](compatibility.md#functions-that-change-data)). Such a function is
 called anywhere an expression may be (select lists, WHERE, GROUP BY,
 ORDER BY, VALUES, SET, other routines), once per row; its arguments are
 assigned to the parameters' types, its RETURN value to the result type
 (22001, 22003), and a call that ends without RETURN fails with 2F005.
-It may call itself and procedures; neither may change data while it
-runs (2F002, also when CREATE FUNCTION sees a data change). Each call
+It may call itself and procedures; without MODIFIES SQL DATA neither
+may change data while it runs (2F002, also when CREATE FUNCTION sees a
+data change). Each call
 site compiles the body once per execution of its statement and reuses
 it for every row, so a function over a large table costs a few
 microseconds a call. `RETURN value` bodies are still inlined into the
@@ -3186,8 +3191,8 @@ RETURNING gives (NULLs for none; 42601 for a statement that returns
 none), a query without INTO runs with its rows dropped, USING's values
 are its parameters `$1`, `$2` ... (or its `?` in order), and it is not
 transaction control (2D000), not NULL (22004), and within the routine's
-data access indication (schema statements need MODIFIES SQL DATA;
-functions contain none). ROW_COUNT counts the rows a change made or a
+data access indication (schema statements need MODIFIES SQL DATA).
+ROW_COUNT counts the rows a change made or a
 query returned. Routines with compound bodies may call each other in cycles
 (T655): a call of a routine not created yet resolves when it runs.
 
