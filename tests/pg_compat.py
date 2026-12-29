@@ -1215,6 +1215,75 @@ def builtin_functions(dsadb):
     db.close()
 
 
+def type_names(dsadb):
+    """PostgreSQL's type names a schema writes: bool, serial2/4/8, oid, xid,
+    name and bpchar(n), each as its cast reads it."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE tn (id serial8 PRIMARY KEY, f bool, o oid, x xid, n name, c bpchar(3))", [])
+    case(db, "INSERT INTO tn (f, o, x, n, c) VALUES (true, 2147483647, 7, 'pg_class', 'ab')", [])
+    case(db, "INSERT INTO tn (f, o, x, n, c) VALUES ('no', 1, 2, 'x', 'abc')", [])
+    case(db, "SELECT id, f, o, x, n, c FROM tn ORDER BY id",
+         [(1, True, 2147483647, 7, "pg_class", "ab "), (2, False, 1, 2, "x", "abc")])
+    case(db, "CREATE TABLE tn4 (id serial4, v int)", [])
+    case(db, "CREATE TABLE tn2 (id serial2, v int)", [])
+    case(db, "INSERT INTO tn4 (v) VALUES (1), (2)", [])
+    case(db, "INSERT INTO tn2 (v) VALUES (1)", [])
+    case(db, "SELECT (SELECT max(id) FROM tn4), (SELECT max(id) FROM tn2)", [(2, 1)])
+    case(db, "INSERT INTO tn (c) VALUES ('abcd')", "character limit exceeded")
+    case(db, "SELECT CAST(f AS bool), o::oid, n::name FROM tn WHERE id = 1", [(True, 2147483647, "pg_class")])
+    db.close()
+
+
+def recursive_reads(dsadb):
+    """WITH RECURSIVE as PostgreSQL reads it: its name inside a derived
+    table or a WITH query of the recursive arm, rows a LIMIT asks for when
+    the recursion has no end, and LATERAL items typed after those before
+    them in a correlated subquery."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE i8 (q1 int8, q2 int8)", [])
+    case(db, "INSERT INTO i8 VALUES (123, 456), (4567890123456789, 123)", [])
+    case(db, "SELECT *, (SELECT r FROM (SELECT q1 AS q2) x, LATERAL (SELECT q2 AS r) y) FROM i8",
+         [(123, 456, 123), (4567890123456789, 123, 4567890123456789)])
+    case(db, "SELECT q1, (SELECT r + 1 FROM (SELECT q1 AS q2) x, LATERAL (SELECT q2 * 2 AS r) y, "
+             "LATERAL (SELECT r AS s) z) FROM i8", [(123, 247), (4567890123456789, 9135780246913579)])
+    case(db, "WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM (SELECT n FROM q) y WHERE n < 5)) "
+             "SELECT * FROM q", [(1,), (2,), (3,), (4,), (5,)])
+    case(db, "WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL (WITH x AS (SELECT n FROM q) SELECT n + 1 FROM x "
+             "WHERE n < 5)) SELECT sum(n) FROM q", [(15,)])
+    case(db, "WITH RECURSIVE x(a) AS ((VALUES ('a'), ('b')) UNION ALL (WITH z AS NOT MATERIALIZED (SELECT * FROM x) "
+             "SELECT z.a || z1.a AS a FROM z CROSS JOIN z AS z1 WHERE length(z.a || z1.a) < 5)) "
+             "SELECT count(*), min(a), max(a) FROM x", [(22, "a", "bbbb")])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT * FROM t LIMIT 4",
+         [(1,), (2,), (3,), (4,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT n FROM t WHERE n > 3 LIMIT 3",
+         [(4,), (5,), (6,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT n * 2 FROM t LIMIT 4 OFFSET 2",
+         [(6,), (8,), (10,), (12,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION SELECT n % 3 + 1 FROM t) SELECT * FROM t LIMIT 10",
+         [(1,), (2,), (3,)])
+    case(db, "WITH RECURSIVE fib(a, b) AS (SELECT 0, 1 UNION ALL SELECT b, a + b FROM fib) SELECT a FROM fib LIMIT 8",
+         [(0,), (1,), (1,), (2,), (3,), (5,), (8,), (13,)])
+    case(db, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT EXISTS (SELECT 1 FROM t "
+             "WHERE n = 50)", [(True,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT * FROM (SELECT * FROM t "
+             "LIMIT 3) s", [(1,), (2,), (3,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT * FROM t "
+             "FETCH FIRST 2 ROWS ONLY", [(1,), (2,)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t LIMIT 10",
+         [(1,), (2,), (3,), (4,), (5,)])
+    case(db, "CREATE TABLE dept (id int PRIMARY KEY, parent int, name text)", [])
+    case(db, "INSERT INTO dept VALUES (0, NULL, 'ROOT'), (1, 0, 'A'), (2, 1, 'B'), (3, 2, 'C')", [])
+    case(db, "WITH RECURSIVE q AS (SELECT * FROM dept UNION ALL (WITH x AS (SELECT * FROM q) SELECT * FROM x)) "
+             "SELECT * FROM q LIMIT 6", [(0, None, "ROOT"), (1, 0, "A"), (2, 1, "B"), (3, 2, "C"), (0, None, "ROOT"),
+                                         (1, 0, "A")])
+    # Read twice, or wholly, the recursion runs to its end first.
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 6) "
+             "SELECT (SELECT count(*) FROM t), n FROM t ORDER BY n DESC LIMIT 2", [(6, 6), (6, 5)])
+    case(db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT * FROM t ORDER BY n LIMIT 2",
+         "memory budget exceeded")
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -1601,6 +1670,8 @@ def main():
         json_table(dsadb)
         builtin_functions(dsadb)
         merge_returning(dsadb)
+        type_names(dsadb)
+        recursive_reads(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

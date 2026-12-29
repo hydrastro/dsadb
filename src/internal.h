@@ -1515,6 +1515,11 @@ typedef struct db_derived {
     int ready;
     db_stmt_t *query;
     db_table_t *table;
+    /* The FROM items naming this WITH query, its own recursive references
+     * aside; a recursive query one LIMIT reads alone iterates while that
+     * reader asks for rows (db.c, db_recursion_more), its state here. */
+    size_t readers;
+    struct db_lazy_recursion *lazy;
     size_t preceding, parameters;
     /* FOR SYSTEM_TIME: the query reads every version; the kind, its bounds
      * (compiled in the statement whose FROM holds it) and the row start and
@@ -1628,6 +1633,9 @@ db_status_t db_reach_materialize(db_stmt_t *s, db_derived_t *d);
 /* EXPLAIN's words for the search: over the CSR, or the indexes it follows. */
 void db_reach_plan(db_t *db, const db_reach_t *r, char *out, size_t room);
 db_status_t db_derived_materialize(db_stmt_t *s, db_derived_t *d);
+/* A recursive WITH query read a part at a time: DB_ROW once its next
+ * iteration added rows, DB_DONE when it has all of them. */
+db_status_t db_recursion_more(db_stmt_t *s, db_derived_t *d);
 
 /* COPY (PostgreSQL), LOAD DATA and SELECT ... INTO OUTFILE (MySQL): rows
  * as lines of a text file (copy.c). */

@@ -612,14 +612,21 @@ Use `CAST` in the first arm when a later arm would widen a column or when the
 first arm produces NULL or a parameter. A `LIMIT` inside the definition
 stops the recursion after that many rows and `OFFSET` drops a prefix of the
 result; skipped rows still feed the next round. `ORDER BY` inside a
-recursive definition is rejected. The whole result is materialized before
-the outer query reads it, so an outer `LIMIT` does not stop the recursion:
-put the bound inside the definition or in a `WHERE` condition. Runaway
-recursion ends with `DB_LIMIT` at the connection memory budget, and a
-progress handler can cancel it.
+recursive definition is rejected.
+
+A query that reads the definition alone and wants only some of its rows
+(a `LIMIT` or `FETCH FIRST`, or `EXISTS`, without `ORDER BY`, grouping
+or `DISTINCT`), when nothing else reads it, takes its rows a round at a
+time and stops the recursion once it has them, as PostgreSQL does, so
+`WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t)
+SELECT * FROM t LIMIT 10` returns ten rows. Any other reader gets the
+whole result, materialized first: put the bound inside the definition or
+in a `WHERE` condition there. Runaway recursion ends with `DB_LIMIT` at
+the connection memory budget, and a progress handler can cancel it.
 
 The recursive arms may join, filter, use subqueries and refer to the
-working table more than once. `EXPLAIN` labels the definition
+working table more than once, also from a derived table or a `WITH`
+query of their own. `EXPLAIN` labels the definition
 `RECURSIVE SET QUERY`.
 
 ## Approximate numbers

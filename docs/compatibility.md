@@ -34,13 +34,16 @@ schema: CREATE DATABASE creates one, USE sets it, DROP DATABASE drops it
 with its objects. AUTO_INCREMENT (MySQL) and AUTOINCREMENT (SQLite) name
 the numbering an INTEGER or BIGINT primary key has already; elsewhere
 they are 42601. DEFAULT for such a key numbers the row as leaving it out
-does; NULL is still 23502. SERIAL, BIGSERIAL and SMALLSERIAL are identity
-columns BY DEFAULT, as in PostgreSQL. INSERT IGNORE and INSERT OR IGNORE
+does; NULL is still 23502. SERIAL, BIGSERIAL and SMALLSERIAL (also
+serial4, serial8 and serial2) are identity columns BY DEFAULT, as in
+PostgreSQL. PostgreSQL's system types are column types too: bool,
+bpchar(n) (CHAR(n)), oid and xid (INTEGER), xid8 (BIGINT) and name (a
+text, without the 63-byte bound). INSERT IGNORE and INSERT OR IGNORE
 skip rows whose key is taken (ON CONFLICT DO NOTHING); REPLACE and
 INSERT OR REPLACE replace them, every column from the new row (defaults
 for the ones it leaves out) but identity and generated columns; ON
-DUPLICATE KEY UPDATE is DO UPDATE on the primary key, with VALUES(c)
-the value proposed for c. A transaction already holds every lock, as one
+DUPLICATE KEY UPDATE is DO UPDATE on the primary key, with VALUES(c) the
+value proposed for c. A transaction already holds every lock, as one
 writer runs at a time: LOCK TABLE (any mode, NOWAIT, in a transaction:
 25P01 outside one), MySQL's LOCK TABLES and UNLOCK TABLES, and the
 locking clauses of queries (FOR UPDATE, NO KEY UPDATE, SHARE and KEY

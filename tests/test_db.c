@@ -3960,7 +3960,13 @@ static void test_recursive_queries(void)
         "SELECT n FROM reach ORDER BY n",
         "WITH RECURSIVE p(n, s) AS (SELECT a, 'x' FROM e WHERE a = 1 UNION ALL "
         "SELECT e.b, p.s || 'y' FROM p, e WHERE e.a = p.n AND CHAR_LENGTH(p.s) < 6) SELECT COUNT(*), MAX(s) FROM p",
-        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 9 OFFSET 2) SELECT x FROM c"
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 9 OFFSET 2) SELECT x FROM c",
+        /* Read a round at a time while a LIMIT asks for rows, and a
+         * reference to the query inside a derived table of its arm. */
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n > 2 LIMIT 5",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n % 4 + 1 FROM r) SELECT n FROM r LIMIT 9",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM (SELECT n FROM r) y WHERE n < 6)) "
+        "SELECT SUM(n) FROM r"
     };
     db_config_t config;
     fault_allocator_t fault;
@@ -4003,6 +4009,9 @@ static void test_recursive_queries(void)
     scalar(db, sql[0], DB_BIGINT, 210);
     CHECK(row_count(db, sql[1]) == 4);
     CHECK(row_count(db, sql[3]) == 9);
+    CHECK(row_count(db, sql[4]) == 5);
+    CHECK(row_count(db, sql[5]) == 4);
+    scalar(db, sql[6], DB_BIGINT, 21);
     scalar(db, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 0) SELECT COUNT(*) FROM c",
            DB_BIGINT, 0);
 

@@ -66,6 +66,7 @@ typedef struct recursion {
     search_cycle_parse_t *sc;
     char *alias;
     size_t arm_references;         /* References in the arm being parsed. */
+    struct recursion *outer;       /* The definition this one is nested in. */
 } recursion_t;
 
 /* Grouping sets expand into UNION ALL arms parsed from the same text. */
@@ -10159,7 +10160,32 @@ static void base_column_type(parser_t *p, db_column_t *column)
         }
         character_set(p);
     }
-    else if (take_keyword(p, "boolean")) column->type = DB_BOOLEAN;
+    else if (take_keyword(p, "boolean") || take_keyword(p, "bool")) column->type = DB_BOOLEAN;
+    /* PostgreSQL's system types a schema may name, as their casts read
+     * them: oid and xid INTEGER numbers, xid8 a BIGINT, name a text (63
+     * bytes there, unbounded here), bpchar(n) CHAR(n). */
+    else if (!p->quoted && (keyword(p, "oid") || keyword(p, "xid") || keyword(p, "xid8")) && !domain_named(p)) {
+        column->type = keyword(p, "xid8") ? DB_BIGINT : DB_INTEGER;
+        advance(p);
+    } else if (!p->quoted && keyword(p, "name") && !domain_named(p)) {
+        advance(p);
+        column->type = DB_TEXT;
+        column->char_limit = -1;
+    } else if (!p->quoted && keyword(p, "bpchar") && !domain_named(p)) {
+        advance(p);
+        column->type = DB_TEXT;
+        if (p->token == TK_LPAREN) {
+            advance(p);
+            if (p->status == DB_OK && (p->token != TK_NUMBER || !p->number || p->number > 10485760)) {
+                parse_fail(p, DB_RANGE, "bpchar's length must be between 1 and 10485760");
+                return;
+            }
+            column->char_limit = (long)p->number;
+            column->fixed_char = 1;
+            advance(p);
+            expect(p, TK_RPAREN);
+        }
+    }
     else if (!domain_type(p, column) && p->status == DB_OK) parse_fail(p, DB_SYNTAX, "unknown column type");
 }
 
@@ -12209,10 +12235,11 @@ static void create_table(parser_t *p)
         }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
-        if (keyword(p, "serial") || keyword(p, "bigserial") || keyword(p, "smallserial")) {
+        if (keyword(p, "serial") || keyword(p, "bigserial") || keyword(p, "smallserial") || keyword(p, "serial4") ||
+            keyword(p, "serial8") || keyword(p, "serial2")) {
             /* PostgreSQL's SERIAL: an integer identity column BY DEFAULT. */
-            column.type = keyword(p, "bigserial") ? DB_BIGINT : DB_INTEGER;
-            column.smallint = keyword(p, "smallserial");
+            column.type = keyword(p, "bigserial") || keyword(p, "serial8") ? DB_BIGINT : DB_INTEGER;
+            column.smallint = keyword(p, "smallserial") || keyword(p, "serial2");
             advance(p);
             identity_generator(p, &column, 0);
         } else if (keyword(p, "enum")) {
@@ -14162,6 +14189,7 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
             }
         }
         memset(&p->recursion, 0, sizeof(p->recursion));
+        p->recursion.outer = &saved;
         p->recursion.pending = 1;
         p->recursion.name = *alias;
         p->recursion.names = names;
@@ -14184,7 +14212,9 @@ static db_derived_t *derived_source(parser_t *p, char **alias, int named, int re
         if (p->status == DB_OK) bind_search_cycle(p, d, sc);
         if (p->status == DB_OK) search_cycle(p, &skipped);
     }
-    p->recursion = saved;
+    /* A recursive reference in a nested derived table or WITH query still
+     * makes the enclosing WITH RECURSIVE query recursive. */
+    if (recursive) p->recursion = saved;
     if (!d) return NULL;
     if (!named) {
         *alias = table_alias(p);
@@ -14566,6 +14596,7 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
 {
     char *name;
     db_derived_t *d;
+    recursion_t *r;
     db_table_t **found;
     const char *key;
     const graph_scan_t *scan;
@@ -14584,10 +14615,12 @@ static char *read_relation(parser_t *p, db_info_kind_t *info, db_derived_t **sou
                 return name;
             }
             *source = d;
-            if (d == p->recursion.cte) {
-                p->recursion.references++;
-                p->recursion.arm_references++;
-            }
+            /* A WITH RECURSIVE query's own name, also inside one nested in it. */
+            for (r = &p->recursion; r && d != r->cte; r = r->outer) continue;
+            if (r) {
+                r->references++;
+                r->arm_references++;
+            } else d->readers++;
             return name;
         }
     }

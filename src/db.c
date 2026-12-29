@@ -1809,10 +1809,13 @@ db_status_t db_clear_bindings(db_stmt_t *stmt)
     return DB_OK;
 }
 
+static void lazy_end(db_t *db, db_derived_t *d);
+
 static void clear_source(db_t *db, db_derived_t *d)
 {
     db_table_t *t;
     d->ready = 0;
+    lazy_end(db, d);
     db_free(db, d->int_keys);
     d->int_keys = NULL;
     db_free(db, d->int_bits);
@@ -4327,6 +4330,158 @@ static db_status_t stream_recursive(db_stmt_t *s, db_derived_t *d, db_stmt_t *ar
     return status;
 }
 
+/* WITH RECURSIVE read by one query that wants only some of its rows
+ * (LIMIT or FETCH FIRST, or EXISTS, without ORDER BY, grouping or
+ * DISTINCT): its rows come an iteration at a time, as that query's scan
+ * reaches the end of those it has (select.c, left_next), so a recursion
+ * without an end stops once the reader has its rows, as PostgreSQL's
+ * does. The table holds every row so far; the arms read working, the
+ * last iteration's, in its place while an iteration runs. */
+struct db_lazy_recursion {
+    ds_vec_t working;              /* The table's rows own these. */
+    db_map_t seen;                 /* UNION: the rows so far. */
+    int running;                   /* An iteration runs: no reader asks for more. */
+};
+
+static int lazy_reader(const db_stmt_t *s, const db_derived_t *d)
+{
+    return d->readers == 1 && s->left_derived == d && s->table == d->table && !ds_vec_size(&s->joins) &&
+           (s->limit != DB_NONE || s->limit_parameter || s->existence_only) && !s->compound && !s->grouped &&
+           !s->distinct && !ds_vec_size(&s->order) && !s->windowed && !s->with_ties && !s->left_copy && !d->search &&
+           !d->query->offset && !d->query->offset_parameter && d->query->limit == DB_NONE &&
+           !d->query->limit_parameter;
+}
+
+static void lazy_end(db_t *db, db_derived_t *d)
+{
+    struct db_lazy_recursion *z;
+    z = d->lazy;
+    if (!z) return;
+    if (!d->union_all) db_map_destroy(&z->seen);
+    ds_vec_destroy(&z->working);
+    db_free(db, z);
+    d->lazy = NULL;
+}
+
+/* An iteration's rows join the table's, those UNION has not seen, and
+ * become the working rows. */
+static db_status_t lazy_absorb(db_t *db, db_derived_t *d, ds_vec_t *fresh)
+{
+    struct db_lazy_recursion *z;
+    db_table_t *t;
+    db_row_slot_t *slot;
+    size_t i, width;
+    db_status_t status;
+    z = d->lazy;
+    t = d->table;
+    width = ds_vec_size(&t->columns);
+    status = DB_OK;
+    ds_vec_clear(&z->working);
+    for (i = 0; i < ds_vec_size(fresh); i++) {
+        slot = (db_row_slot_t *)ds_vec_at(fresh, i);
+        if (status != DB_OK) { db_row_destroy(db, slot->stored, width); continue; }
+        if (!d->union_all) {
+            if (db_map_contains(&z->seen, slot->stored)) { db_row_destroy(db, slot->stored, width); continue; }
+            if (db_map_insert(&z->seen, slot->stored, NULL) != DS_OK) {
+                status = db_alloc_error(db);
+                db_row_destroy(db, slot->stored, width);
+                continue;
+            }
+        }
+        if (ds_vec_push(&t->rows, slot) != DS_OK) {
+            /* UNION's map holds it: the table must own it before it goes. */
+            if (!d->union_all) db_map_remove(&z->seen, slot->stored, NULL);
+            db_row_destroy(db, slot->stored, width);
+            status = db_alloc_error(db);
+            continue;
+        }
+        if (ds_vec_push(&z->working, slot) != DS_OK) status = db_alloc_error(db);
+    }
+    ds_vec_clear(fresh);
+    return status;
+}
+
+/* One iteration: the recursive arms over the working rows. */
+static db_status_t lazy_iterate(db_stmt_t *s, db_derived_t *d)
+{
+    db_stmt_t *arms[DB_MAX_COLUMNS + 1];
+    struct db_lazy_recursion *z;
+    ds_vec_t rows, fresh;
+    db_table_t *t;
+    size_t count, i;
+    db_status_t status;
+    z = d->lazy;
+    t = d->table;
+    count = 0;
+    union_arms(d->query->compound, arms, &count);
+    ds_vec_init(&fresh, sizeof(db_row_slot_t), &s->db->context);
+    rows = t->rows;
+    t->rows = z->working;
+    z->running = 1;
+    status = DB_OK;
+    for (i = 1; i < count && status == DB_OK; i++) status = run_arm(s, d->query, arms[i], t, &fresh);
+    z->running = 0;
+    z->working = t->rows;
+    t->rows = rows;
+    if (status == DB_OK) status = lazy_absorb(s->db, d, &fresh);
+    destroy_slots(s->db, &fresh, ds_vec_size(&t->columns), 0);
+    ds_vec_destroy(&fresh);
+    return status;
+}
+
+/* The anchor's rows, and the state that makes the next iterations'. */
+static db_status_t lazy_begin(db_stmt_t *s, db_derived_t *d)
+{
+    db_stmt_t *arms[DB_MAX_COLUMNS + 1];
+    struct db_lazy_recursion *z;
+    ds_vec_t fresh;
+    size_t count, width;
+    db_status_t status;
+    width = ds_vec_size(&d->table->columns);
+    z = (struct db_lazy_recursion *)db_calloc(s->db, 1, sizeof(*z));
+    if (!z) return db_alloc_error(s->db);
+    if (!d->union_all) {
+        status = db_tuple_map(s, &z->seen, &width, 0, DB_MAP_ROLE_DISTINCT);
+        if (status != DB_OK) { db_free(s->db, z); return status; }
+    }
+    ds_vec_init(&z->working, sizeof(db_row_slot_t), &s->db->context);
+    d->lazy = z;
+    d->ready = 1;
+    count = 0;
+    union_arms(d->query->compound, arms, &count);
+    ds_vec_init(&fresh, sizeof(db_row_slot_t), &s->db->context);
+    z->running = 1;
+    status = run_arm(s, d->query, arms[0], d->table, &fresh);
+    z->running = 0;
+    if (status == DB_OK) status = lazy_absorb(s->db, d, &fresh);
+    destroy_slots(s->db, &fresh, width, 0);
+    ds_vec_destroy(&fresh);
+    if (status != DB_OK) {
+        lazy_end(s->db, d);
+        destroy_slots(s->db, &d->table->rows, width, 0);
+        d->ready = 0;
+    }
+    return status;
+}
+
+db_status_t db_recursion_more(db_stmt_t *s, db_derived_t *d)
+{
+    struct db_lazy_recursion *z;
+    size_t before;
+    db_status_t status;
+    z = d->lazy;
+    if (!z || z->running) return DB_DONE;
+    before = ds_vec_size(&d->table->rows);
+    while (ds_vec_size(&z->working)) {
+        if (DB_INTERRUPTED(s->db)) return DB_CANCELLED;
+        status = lazy_iterate(s, d);
+        if (status != DB_OK) return status;
+        if (ds_vec_size(&d->table->rows) > before) return DB_ROW;
+    }
+    lazy_end(s->db, d);
+    return DB_DONE;
+}
+
 static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
 {
     db_stmt_t *arms[DB_MAX_COLUMNS + 1];
@@ -4340,6 +4495,7 @@ static db_status_t materialize_recursive(db_stmt_t *s, db_derived_t *d)
     width = ds_vec_size(&t->columns);
     count = 0;
     union_arms(d->query->compound, arms, &count);
+    if (lazy_reader(s, d)) return lazy_begin(s, d);
     limit = d->query->limit;
     offset = d->query->offset;
     status = bound_count(d->query, d->query->limit_parameter, &limit);
@@ -4900,7 +5056,11 @@ static db_status_t prepare_subquery(db_stmt_t *s, db_derived_t *d, size_t offset
  * makes the subquery check its programs again before it next runs. */
 /* Retype the subquery's programs with its outer types and settle result
  * columns whose types depended on them. Errors surface on execution. */
-/* FROM items of q that read its outer references learn their types now. */
+static int recheck_programs(db_stmt_t *q);
+
+/* FROM items of q that read its outer references learn their types now,
+ * in order: a LATERAL item reads the columns of those before it, so q's
+ * programs are typed again after each. */
 static void retype_nested(db_stmt_t *q)
 {
     db_value_t types[DB_MAX_COLUMNS];
@@ -4912,6 +5072,7 @@ static void retype_nested(db_stmt_t *q)
             types[k].u.basic.integer = q->left_programs[k]->type;
         }
         db_correlate_types(q->left_derived, types);
+        (void)recheck_programs(q);
     }
     for (i = 0; i < ds_vec_size(&q->joins); i++) {
         join = (db_join_t *)ds_vec_at(&q->joins, i);
@@ -4921,6 +5082,7 @@ static void retype_nested(db_stmt_t *q)
             types[k].u.basic.integer = join->lateral[k]->type;
         }
         db_correlate_types(join->derived, types);
+        (void)recheck_programs(q);
     }
 }
 

@@ -442,17 +442,20 @@ static int leading_row(const db_leading_t *lead, const db_value_t *row)
     return lead->pass[(x > lead->value) - (x < lead->value) + 1] != 0;
 }
 
-static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
+/* A whole resident table in slot order: the common scan, decided once per
+ * execution, reading the slots directly. */
+static int plain_scan(const db_stmt_t *s)
+{
+    return !s->compound && s->table && !s->table->disk && !s->key_cursor && !s->series && !s->probe_list &&
+           !s->range_active && !s->lookup && !s->lower_id && !s->upper_id && s->id_order >= 0 ? 1 : 2;
+}
+
+static db_status_t left_scan(db_stmt_t *s, const db_value_t **row)
 {
     size_t first, total, i;
     db_table_t *input;
     if (s->plain_scan != 2) {
-        /* A whole resident table in slot order: the common scan, decided
-         * once per execution, reading the slots directly. */
-        if (!s->plain_scan)
-            s->plain_scan = !s->compound && s->table && !s->table->disk && !s->key_cursor && !s->series &&
-                            !s->probe_list && !s->range_active && !s->lookup && !s->lower_id && !s->upper_id &&
-                            s->id_order >= 0 ? 1 : 2;
+        if (!s->plain_scan) s->plain_scan = plain_scan(s);
         if (s->plain_scan == 1) {
             const db_row_slot_t *slots;
             input = s->left_copy ? s->left_copy : s->table;
@@ -603,6 +606,28 @@ static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
         }
     }
     return DB_DONE;
+}
+
+/* A recursive WITH query read a part at a time (db.c, db_recursion_more):
+ * the plain scan takes the next iteration's rows at the end of those it
+ * has; any other scan reads them all first. */
+static db_status_t left_next(db_stmt_t *s, const db_value_t **row)
+{
+    db_status_t status;
+    if (!s->left_derived || !s->left_derived->lazy || s->table != s->left_derived->table) return left_scan(s, row);
+    if (!s->plain_scan) s->plain_scan = plain_scan(s);
+    for (;;) {
+        if (s->plain_scan != 1 || s->left_copy) {
+            do status = db_recursion_more(s, s->left_derived);
+            while (status == DB_ROW);
+            if (status != DB_DONE) return status;
+            return left_scan(s, row);
+        }
+        status = left_scan(s, row);
+        if (status != DB_DONE) return status;
+        status = db_recursion_more(s, s->left_derived);
+        if (status != DB_ROW) return status;
+    }
 }
 
 static int named_keys_match(db_join_t *join, const db_value_t *prefix, const db_value_t *right)
