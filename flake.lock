@@ -3,17 +3,17 @@
     "dsa-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796512401,
-        "narHash": "sha256-ZiR0pIepvv4s2I2rIWIvluxXIoYQNADNxk1f67umAok=",
+        "lastModified": 1798529407,
+        "narHash": "sha256-yYyBCNX5+4tD1hAqYFEQ+kqwVD+lNYtZq7cAvhX/VUY=",
         "owner": "hydrastro",
         "repo": "dsa",
-        "rev": "89d67ce1417fa0e2f115034e9b329c5fc9841486",
+        "rev": "e1997569bf7670a950acea1415c8b65407bbd77e",
         "type": "github"
       },
       "original": {
         "owner": "hydrastro",
         "repo": "dsa",
-        "rev": "89d67ce1417fa0e2f115034e9b329c5fc9841486",
+        "rev": "e1997569bf7670a950acea1415c8b65407bbd77e",
         "type": "github"
       }
     },

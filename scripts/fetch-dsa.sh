@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-revision=89d67ce1417fa0e2f115034e9b329c5fc9841486
+revision=e1997569bf7670a950acea1415c8b65407bbd77e
 project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 destination="$project/deps/dsa"
 if [ -e "$destination" ]; then

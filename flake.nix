@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/3109eaae18e09d0b8aef23dc2579e7d94b8d4b4e";
     dsa-src = {
-      url = "github:hydrastro/dsa/89d67ce1417fa0e2f115034e9b329c5fc9841486";
+      url = "github:hydrastro/dsa/e1997569bf7670a950acea1415c8b65407bbd77e";
       flake = false;
     };
   };
@@ -63,7 +63,7 @@
         in rec {
           dsa = pkgs.stdenv.mkDerivation {
             pname = "dsa";
-            version = "0-89d67ce1417f";
+            version = "0-e1997569bf76";
             src = dsa-src;
             strictDeps = true;
             nativeBuildInputs = [ pkgs.gnumake ];

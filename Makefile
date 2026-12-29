@@ -421,6 +421,9 @@ bench-complete: all $(PYTHON_MODULE)
 	$(PYTHON) bench/complete.py --module $(abspath $(PYTHON_MODULE)) $(BENCH_ARGS)
 
 $(OBJECTS) $(BUILD_DIR)/sqlcli.o: $(BUILD_DIR)/compile.flags
+# A deps/dsa checkout moved to another revision rebuilds what its headers
+# describe (a Nix build's DSA is a new path, so new flags, already).
+$(OBJECTS) $(BUILD_DIR)/sqlcli.o: $(wildcard $(DSA_DIR)/include/dsa/*/*.h)
 $(BUILD_DIR)/simd.o $(BUILD_DIR)/hnsw.o: $(BUILD_DIR)/simd.flags
 $(BUILD_DIR)/zones.o: $(BUILD_DIR)/zones.flags
 
