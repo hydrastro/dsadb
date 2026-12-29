@@ -497,7 +497,7 @@ def fixed(library):
         ("DROP DOMAIN pos", "domain pos is used by column a of table t"),
         ("DROP DOMAIN pos CASCADE", "DROP ... CASCADE needs a table, a view, a sequence or a function"),
         ("CREATE TABLE w (x t)", "unknown column type"),
-        ("SELECT CAST(1 AS t)", "expected CAST target type"),
+        ("SELECT CAST(1 AS t)", 'type "t" does not exist'),
         ("CREATE DOMAIN x AS INTEGER CONSTRAINT n DEFAULT 5", "expected CHECK, NOT NULL or NULL"),
         ("CREATE DOMAIN x AS INTEGER CHECK (VALUE > 0) " + " ".join("CHECK (VALUE <> %d)" % i for i in range(32)),
          "too many domain constraints"),

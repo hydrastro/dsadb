@@ -400,6 +400,22 @@ their errors and SQLSTATEs too (`src/builtins.c`):
   pairs), `to_bin` and `to_oct` (an INTEGER's 32 bits, a BIGINT's 64),
   `pg_size_bytes('1.5 MB')`, `date_subtract(t, interval)` and `text ^@
   prefix`.
+- `pg_input_is_valid(text, type)`, whether the text is a value of the
+  type, and `pg_input_error_info(text, type)` in FROM, the error it
+  would raise (`message`, `detail`, `hint`, `sql_error_code`; NULLs for
+  a valid value), without failing. The text is read as `CAST (text AS
+  type)` reads it, except that a character type's length is checked as
+  an assignment checks it (`'abcdef'` is no `varchar(3)`, `'abc  '`
+  is), so a value they accept casts without an error; the message and
+  SQLSTATE are those the cast raises. The type's name is read alone
+  first: anything else in its text fails (42601), as does an unknown
+  type (42704, also for `CAST (x AS nosuch)`). Each statement keeps the
+  cast prepared for the last type it named, so a column checked
+  against one type costs a computed expression a row.
+- `COLLATION FOR (expression)`: the name of its collation as an
+  identifier (`"default"`, `"C"` for code point order, `"nocase"`,
+  `"unicode"`), NULL for an untyped string or NULL, and 42804 for a type
+  without collations, as PostgreSQL's.
 
 A function written with its schema may have a built-in function's name
 (`CREATE FUNCTION public.uuidv7() ...`, as a dump of an older PostgreSQL

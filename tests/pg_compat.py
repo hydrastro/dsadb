@@ -2260,6 +2260,112 @@ def create_as_execute(dsadb):
     db.close()
 
 
+def input_checks(dsadb):
+    """pg_input_is_valid and pg_input_error_info, which read text as a type
+    without failing, and COLLATION FOR, as PostgreSQL 17 answers them; the
+    messages and SQLSTATEs are dsadb's, those its CAST raises."""
+    db = dsadb.connect()
+    valid = (("42", "integer", True), ("42000000000", "integer", False), ("abc", "integer", False),
+             ("  42  ", "integer", True), ("", "integer", False), ("42000000000", "bigint", True),
+             ("2024-02-29", "date", True), ("2024-02-30", "date", False), ("2024-13-01", "date", False),
+             ("true", "boolean", True), ("maybe", "boolean", False), ('{"a":1}', "jsonb", True),
+             ('{"a":', "jsonb", False), ("12.5", "numeric(3,1)", True), ("12.55", "numeric(3,1)", True),
+             ("123.5", "numeric(3,1)", False), ("abc", "varchar(3)", True), ("abc  ", "varchar(3)", True),
+             ("abcdef", "varchar(3)", False), ("ab", "char(3)", True), ("abcd", "char(3)", False),
+             ("{1,2,3}", "integer[]", True), ("{1,x,3}", "integer[]", False),
+             ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "uuid", True), ("zz", "uuid", False),
+             ("192.168.1.1", "inet", True), ("192.168.1.300", "inet", False), ("1 day", "interval", True),
+             ("1 dy", "interval", False), ("\\x41", "bytea", True), ("\\xZZ", "bytea", False),
+             ("$.a", "jsonpath", True), ("$.", "jsonpath", False), ("a & b", "tsquery", True),
+             ("a & & b", "tsquery", False), ("x", "text", True), ("1", "int4", True), ("1", "INTEGER", True),
+             ("1", "pg_catalog.int4", True), ("now", "timestamptz", True), ("1", "timestamp with time zone", False))
+    for value, type_name, want in valid:
+        case(db, "SELECT pg_input_is_valid('%s', '%s')" % (value.replace("'", "''"), type_name), [(want,)])
+        case(db, "SELECT pg_input_is_valid(?, ?)", [(want,)], (value.replace("\\\\", "\\"), type_name))
+    case(db, "SELECT pg_input_is_valid(NULL, 'integer'), pg_input_is_valid('1', NULL)", [(None, None)])
+    case(db, "CREATE DOMAIN posint AS integer CHECK (VALUE > 0)", [])
+    case(db, "SELECT pg_input_is_valid('5', 'posint'), pg_input_is_valid('-5', 'posint'), "
+             "pg_input_is_valid('x', 'posint')", [(True, False, False)])
+    case(db, "SELECT sql_error_code FROM pg_input_error_info('-5', 'posint')", [("23514",)])
+    # The type's text names a type and nothing else.
+    for type_name, state in (("nosuchtype", "42704"), ('"integer"', "42704"), ("", "42601"),
+                             ("integer; DROP TABLE x", "42601"), ("integer) FROM t --", "42601"),
+                             ("integer /*", "42601"), ("integer, 1", "42601")):
+        try:
+            db.execute("SELECT pg_input_is_valid('1', ?)", (type_name,))
+            raise AssertionError(type_name)
+        except dsadb.Error as e:
+            check(e.sqlstate, state, type_name)
+    case(db, "SELECT pg_input_is_valid('1', 'integer --'), pg_input_is_valid('1', 'integer /* c */')",
+         [(True, True)])
+    case(db, "SELECT CAST(1 AS nosuch)", 'type "nosuch" does not exist')
+    case(db, 'SELECT 1::"no such"', 'type "no such" does not exist')
+    # Its error, as CAST raises it: NULLs for a valid value.
+    case(db, "SELECT * FROM pg_input_error_info('42', 'integer')", [(None, None, None, None)])
+    case(db, "SELECT * FROM pg_input_error_info('42000000000', 'integer')",
+         [("numeric assignment outside column range", None, None, "22003")])
+    case(db, "SELECT message, sql_error_code FROM pg_input_error_info('abcdef', 'varchar(3)')",
+         [("VARCHAR character limit exceeded", "22001")])
+    case(db, "SELECT sql_error_code FROM pg_input_error_info('$.', 'jsonpath')", [("42601",)])
+    case(db, "SELECT pg_input_error_info.sql_error_code FROM pg_input_error_info('x', 'date')", [("22007",)])
+    case(db, "SELECT c, m IS NULL FROM pg_input_error_info('x', 'boolean') AS e(m, d, h, c)", [("22018", False)])
+    case(db, "SELECT * FROM pg_input_error_info(?, 'integer')", [(None, None, None, None)], ("7",))
+    case(db, "SELECT sql_error_code FROM pg_input_error_info(?, ?)", [("22003",)], ("99999999999", "integer"))
+    case(db, "SELECT * FROM pg_input_error_info('1')", "takes a value and the name of a type")
+    case(db, "CREATE TABLE iv (id integer, v text, t text)", [])
+    case(db, "INSERT INTO iv VALUES (1, '42', 'integer'), (2, 'x', 'integer'), (3, '2024-01-01', 'date'), "
+             "(4, '2024-13-01', 'date'), (5, NULL, 'integer'), (6, 'true', 'boolean'), (7, '99999999999', 'bigint'), "
+             "(8, '1e400', 'double precision'), (9, 'abcd', 'char(3)'), (10, '{1}', 'integer[]')", [])
+    case(db, "SELECT id, pg_input_is_valid(v, t) FROM iv ORDER BY id",
+         [(1, True), (2, False), (3, True), (4, False), (5, None), (6, True), (7, True), (8, False), (9, False),
+          (10, True)])
+    case(db, "SELECT id, e.message IS NULL, e.sql_error_code FROM iv, pg_input_error_info(iv.v, iv.t) AS e "
+             "ORDER BY id",
+         [(1, True, None), (2, False, "22018"), (3, True, None), (4, False, "22007"), (5, True, None),
+          (6, True, None), (7, True, None), (8, False, "22003"), (9, False, "22001"), (10, True, None)])
+    case(db, "SELECT id, e.sql_error_code FROM iv CROSS JOIN LATERAL pg_input_error_info(v, 'integer') e "
+             "WHERE e.sql_error_code IS NOT NULL ORDER BY id",
+         [(2, "22018"), (3, "22018"), (4, "22018"), (6, "22018"), (7, "22003"), (8, "22018"), (9, "22018"),
+          (10, "22018")])
+    case(db, "SELECT count(*) FROM iv WHERE pg_input_is_valid(v, 'integer')", [(1,)])
+    # A failed check is no error: the transaction goes on.
+    case(db, "BEGIN", [])
+    case(db, "SELECT pg_input_is_valid('x', 'integer')", [(False,)])
+    case(db, "INSERT INTO iv VALUES (11, '5', 'posint')", [])
+    case(db, "COMMIT", [])
+    case(db, "SELECT count(*) FROM iv", [(11,)])
+    # A domain changed since: the check reads it again.
+    case(db, "SELECT pg_input_is_valid('7', 'small')", "does not exist")
+    case(db, "CREATE DOMAIN small AS integer CHECK (VALUE < 5)", [])
+    case(db, "SELECT pg_input_is_valid('7', 'small')", [(False,)])
+    case(db, "DROP DOMAIN small", [])
+    case(db, "CREATE DOMAIN small AS integer CHECK (VALUE < 10)", [])
+    case(db, "SELECT pg_input_is_valid('7', 'small')", [(True,)])
+    # COLLATION FOR: none for an untyped string or NULL.
+    case(db, "SELECT COLLATION FOR ('abc'), COLLATION FOR (NULL)", [(None, None)])
+    case(db, "SELECT COLLATION FOR ('abc'::text), COLLATION FOR (NULL::text), COLLATION FOR (upper('a'))",
+         [('"default"', '"default"', '"default"')])
+    case(db, "SELECT COLLATION FOR ('a' COLLATE \"C\"), COLLATION FOR ('a' COLLATE \"C\" || 'b')",
+         [('"C"', '"C"')])
+    case(db, "SELECT COLLATION FOR ('a' COLLATE nocase), COLLATION FOR ('a' COLLATE unicode)",
+         [('"nocase"', '"unicode"')])
+    case(db, "SELECT COLLATION FOR (ARRAY['a']), COLLATION FOR (CAST('x' AS varchar(3)))",
+         [('"default"', '"default"')])
+    for sql, name in (("SELECT COLLATION FOR (1)", "integer"), ("SELECT COLLATION FOR (NULL::integer)", "integer"),
+                      ("SELECT COLLATION FOR (ARRAY[1])", "integer[]"), ("SELECT COLLATION FOR (now())",
+                                                                         "timestamp with time zone")):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check((e.sqlstate, str(e)), ("42804", "collations are not supported by type " + name), sql)
+    case(db, "CREATE TABLE cn (a text COLLATE nocase, b text, collation integer)", [])
+    case(db, "INSERT INTO cn VALUES ('x', 'y', 1)", [])
+    case(db, "SELECT COLLATION FOR (a), COLLATION FOR (b), collation FROM cn", [('"nocase"', '"default"', 1)])
+    case(db, "SELECT collation FROM cn WHERE collation = 1 FOR UPDATE", [(1,)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -2298,6 +2404,7 @@ def main():
         trigger_names(dsadb, cli, work)
         create_as_execute(dsadb)
         trigger_states(dsadb, cli, work)
+        input_checks(dsadb)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

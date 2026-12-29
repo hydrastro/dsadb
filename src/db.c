@@ -2040,6 +2040,24 @@ static void clear_text_chunks(db_stmt_t *stmt)
     }
 }
 
+/* pg_input_is_valid's SELECT CAST (? AS type) (builtins.c), its
+ * parameter bound: the value computed from its program and dropped (1),
+ * once a run has typed the program for what is bound; 0 when it must run
+ * in full. */
+int db_eval_projection(db_stmt_t *q, db_status_t *status)
+{
+    db_projection_t *p;
+    db_value_t out;
+    if (!q->binding_types_valid || q->state == ST_RUNNING || q->values_query || ds_vec_size(&q->projections) != 1 ||
+        q->sources || q->table)
+        return 0;
+    p = (db_projection_t *)ds_vec_at(&q->projections, 0);
+    if (!p->program || p->window) return 0;
+    *status = db_eval(q, p->program, NULL, &out);
+    clear_text_chunks(q);
+    return 1;
+}
+
 /* ALTER COLUMN ... SET DATA TYPE: a stored value as the column's new type.
  * Within one kind of type (strings, numbers, datetimes) it is assigned as
  * an INSERT would; across kinds it is CAST first, then assigned, so a

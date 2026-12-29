@@ -1594,6 +1594,18 @@ static int session_value(const parser_t *p)
            keyword(p, "current_role") || keyword(p, "current_schema") || keyword(p, "current_catalog");
 }
 
+/* PostgreSQL's COLLATION FOR ( starts here. */
+static int collation_for(const parser_t *p)
+{
+    parser_t look;
+    if (!keyword(p, "collation") || p->quoted) return 0;
+    look = *p;
+    advance(&look);
+    if (!keyword(&look, "for") || look.quoted) return 0;
+    advance(&look);
+    return look.status == DB_OK && look.token == TK_LPAREN;
+}
+
 static db_type_t clock_keyword(const parser_t *p)
 {
     /* CURRENT_TIME and CURRENT_TIMESTAMP are WITH TIME ZONE (6.32), as in
@@ -2585,8 +2597,16 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
              keyword(p, "nvarchar") || keyword(p, "national") || keyword(p, "clob") || keyword(p, "nclob") ||
              keyword(p, "uuid") || (keyword(p, "uniqueidentifier") && !domain_named(p)) || keyword(p, "bit"))
         column_type(p, &target);
-    else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK)
-        parse_fail(p,DB_SYNTAX,"expected CAST target type");
+    else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK) {
+        char *name;
+        size_t n;
+        if (p->token == TK_NAME && (name = token_text(p, &n)) != NULL) {
+            /* A name that is no type: PostgreSQL's error. */
+            char message[120];
+            sprintf(message, "type \"%.*s\" does not exist", (int)(n > 80 ? 80 : n), name);
+            p->status = db_fail_state(p->stmt->db, "42704", DB_NOT_FOUND, p->start, message);
+        } else parse_fail(p,DB_SYNTAX,"expected CAST target type");
+    }
 made:
     if (!domain) collection_suffix(p, &target);
     if (target.type == DB_TEXT && expr->op == OP_CAST && expr->left && expr->left->op == OP_LITERAL &&
@@ -5574,6 +5594,29 @@ static db_expr_t *prefix(parser_t *p)
             }
         }
         advance(p);
+    } else if (collation_for(p)) {
+        /* PostgreSQL's COLLATION FOR (expression): the name of its
+         * collation, NULL for an untyped string or NULL, which has none. */
+        advance(p);
+        advance(p);
+        expect(p, TK_LPAREN);
+        if (p->status != DB_OK) return NULL;
+        expr->left = expression(p, 0);
+        expect(p, TK_RPAREN);
+        if (p->status != DB_OK || !expr->left) return NULL;
+        if (expr->left->op == OP_LITERAL && (expr->left->untyped || expr->left->value.type == DB_NULL)) {
+            db_value_clear(&expr->left->value);
+            expr->left->untyped = 0;
+            expr->op = OP_CAST;
+            expr->index = 1;
+            db_value_clear(&expr->value);
+            expr->value.type = DB_TEXT;
+        } else {
+            expr->op = OP_CONTRIB;
+            expr->index = 1;
+            db_value_clear(&expr->value);
+            expr->value.u.basic.integer = BUILTIN_COLLATION_FOR;
+        }
     } else if (clock_keyword(p) != DB_NULL) {
         expr->op = OP_CLOCK;
         expr->value.type = clock_keyword(p);
@@ -15707,6 +15750,91 @@ static void unnest_offsets(db_stmt_t *s, const unnest_map_t *m)
  * which, like LATERAL, may read the FROM items before it. */
 /* PostgreSQL's pg_options_to_table(options) as the first FROM item: a
  * row of option_name and option_value for each 'name=value'. */
+/* pg_input_error_info (text, type): the error its text would raise as
+ * the type, NULLs when it would raise none, read as
+ *   (SELECT dsadb_input_error(v, t, 0) AS message, NULL AS detail, NULL
+ *    AS hint, dsadb_input_error(v, t, 1) AS sql_error_code
+ *    FROM (VALUES (args)) AS "dsadb i"(v, t))
+ * so that each argument is written once. */
+/* The query of pg_input_error_info's row into b, from the call's name at
+ * p, each argument written once and read as text: DB_OK, or 42883 when
+ * it has not two. */
+static db_status_t input_error_text(const parser_t *p, text_buffer_t *b)
+{
+    parser_t look;
+    size_t depth, open, comma, commas;
+    look = *p;
+    advance(&look);
+    open = look.start;
+    comma = commas = depth = 0;
+    while (look.status == DB_OK && look.token != TK_END) {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN && !--depth) break;
+        else if (look.token == TK_COMMA && depth == 1) {
+            comma = look.start;
+            commas++;
+        }
+        advance(&look);
+    }
+    if (look.status != DB_OK) return look.status;
+    if (look.token != TK_RPAREN || commas != 1)
+        return db_fail_state(p->stmt->db, "42883", DB_NOT_FOUND, p->start,
+                             "function pg_input_error_info takes a value and the name of a type");
+    text_put(b, "(SELECT dsadb_input_error(\"dsadb i\".v, \"dsadb i\".t, 0) AS message, CAST(NULL AS TEXT) AS "
+             "detail, CAST(NULL AS TEXT) AS hint, dsadb_input_error(\"dsadb i\".v, \"dsadb i\".t, 1) AS "
+             "sql_error_code FROM (VALUES (CAST(");
+    text_add(b, p->sql + open + 1, comma - open - 1);
+    text_put(b, " AS TEXT), CAST(");
+    text_add(b, p->sql + comma + 1, look.start - comma - 1);
+    text_put(b, " AS TEXT))) AS \"dsadb i\"(v, t))");
+    return DB_OK;
+}
+
+static db_derived_t *input_error_source(parser_t *p, char **alias_out)
+{
+    parser_t q, look;
+    text_buffer_t b;
+    size_t depth, call_end, n;
+    db_derived_t *d;
+    char *alias, *names[DB_MAX_COLUMNS];
+    look = *p;
+    advance(&look);
+    depth = 0;
+    do {
+        if (look.token == TK_LPAREN) depth++;
+        else if (look.token == TK_RPAREN) depth--;
+        advance(&look);
+    } while (look.status == DB_OK && depth && look.token != TK_END);
+    if (look.status != DB_OK) { p->status = look.status; return NULL; }
+    call_end = look.start;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    p->status = input_error_text(p, &b);
+    if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return NULL; }
+    while (p->status == DB_OK && p->start < call_end) advance(p);
+    if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q = *p;
+    q.sql = db_arena_copy(p->stmt, b.data, b.size);
+    db_free(p->stmt->db, b.data);
+    if (!q.sql) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    q.size = strlen(q.sql);
+    q.position = 0;
+    advance(&q);
+    q.correlate = 1;
+    expect(&q, TK_LPAREN);
+    d = q.status == DB_OK ? child_source(&q, 0) : NULL;
+    p->status = q.status;
+    p->queries = q.queries;
+    if (!d) return NULL;
+    alias = table_alias(p);
+    n = derived_names(p, names);
+    if (p->status != DB_OK) return NULL;
+    if (!alias) alias = "pg_input_error_info";
+    p->status = db_derived_schema(d, alias, names, n);
+    *alias_out = alias;
+    return p->status == DB_OK ? d : NULL;
+}
+
 static db_derived_t *options_source(parser_t *p, char **alias_out)
 {
     parser_t q, look;
@@ -20218,6 +20346,13 @@ static void from_clause(parser_t *p)
             s->left_refs = outer_operands(p, s->left_derived, NULL);
             if (p->status != DB_OK) return;
             if (!s->left_derived->correlated) s->left_refs = NULL;
+        } else if (keyword(p, "pg_input_error_info") && followed_by(p, TK_LPAREN, NULL)) {
+            s->left_derived = input_error_source(p, &s->alias);
+            if (p->status != DB_OK) return;
+            s->table_name = s->alias;
+            s->left_refs = outer_operands(p, s->left_derived, NULL);
+            if (p->status != DB_OK) return;
+            if (!s->left_derived->correlated) s->left_refs = NULL;
         } else if (keyword(p, "pg_options_to_table") && followed_by(p, TK_LPAREN, NULL)) {
             s->left_derived = options_source(p, &s->alias);
             if (p->status != DB_OK) return;
@@ -20439,7 +20574,7 @@ static void from_clause(parser_t *p)
                 join.enclosing = closed;
             } else join.lateral_refs = NULL;
         } else if ((keyword(p, "generate_series") || keyword(p, "generate_dates") ||
-                    keyword(p, "pg_options_to_table") ||
+                    keyword(p, "pg_options_to_table") || keyword(p, "pg_input_error_info") ||
                     (p->token == TK_NAME && !p->quoted && !strncmp(p->sql + p->start, "pg_", 3) &&
                      p->end - p->start < 64 && pg_function_named(p))) && !p->quoted &&
                    followed_by(p, TK_LPAREN, NULL)) {
@@ -20478,6 +20613,11 @@ static void from_clause(parser_t *p)
                 text_add(&b, p->sql + open, call_end - open);
                 text_put(&b, " AS \"dsadb o\"(o))");
                 while (p->status == DB_OK && p->start < call_end) advance(p);
+            } else if (keyword(p, "pg_input_error_info")) {
+                p->status = input_error_text(p, &b);
+                if (p->status != DB_OK) { db_free(p->stmt->db, b.data); return; }
+                while (p->status == DB_OK && p->start < call_end) advance(p);
+                if (!keyword(p, "as") && !bare_alias(p)) text_put(&b, " AS pg_input_error_info");
             } else if (!keyword(p, "generate_series") && !keyword(p, "generate_dates")) {
                 /* PostgreSQL's function in FROM: its one value, a row,
                  * [WITH ORDINALITY] numbered. */
@@ -24987,6 +25127,36 @@ int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **na
     if (p.status == DB_OK && p.token != TK_END)
         parse_fail(&p, DB_SYNTAX, "unsupported clause or extra SQL statement");
     return p.status == DB_OK ? kind : -1;
+}
+
+db_status_t db_type_name_check(db_t *db, const char *text, size_t size)
+{
+    parser_t p;
+    db_stmt_t *scratch;
+    db_expr_t expr, operand;
+    db_status_t status;
+    char message[120];
+    status = db_statement_new(db, &scratch);
+    if (status != DB_OK) return status;
+    memset(&p, 0, sizeof(p));
+    p.stmt = scratch;
+    p.sql = text;
+    p.size = size;
+    memset(&expr, 0, sizeof(expr));
+    memset(&operand, 0, sizeof(operand));
+    operand.op = OP_LITERAL;
+    expr.op = OP_CAST;
+    expr.index = 1;
+    expr.left = &operand;
+    advance(&p);
+    if (p.status == DB_OK && p.token != TK_END) cast_target(&p, &expr, 0);
+    status = p.status;
+    if (status == DB_OK && (p.token != TK_END || !size)) {
+        sprintf(message, "invalid type name \"%.*s\"", (int)(size > 60 ? 60 : size), text);
+        status = db_fail_state(db, "42601", DB_SYNTAX, 0, message);
+    }
+    db_finalize(scratch);
+    return status;
 }
 
 int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name)

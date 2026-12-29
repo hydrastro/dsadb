@@ -47,7 +47,13 @@ static const struct { const char *name; int code; size_t lo, hi; int type; const
     /* CAST(x AS uuid) (sql.c), never called by name. */
     {" uuid", BUILTIN_UUID_IN, 1, 1, DB_TEXT, "t"},
     /* PostgreSQL 17's, in MERGE's RETURNING list only (sql.c). */
-    {"merge_action", BUILTIN_MERGE_ACTION, 0, 0, DB_TEXT, ""}
+    {"merge_action", BUILTIN_MERGE_ACTION, 0, 0, DB_TEXT, ""},
+    {"pg_input_is_valid", BUILTIN_INPUT_IS_VALID, 2, 2, DB_BOOLEAN, "tt"},
+    /* pg_input_error_info's message (0) and SQLSTATE (1), its FROM item's
+     * columns (sql.c). */
+    {"dsadb_input_error", BUILTIN_INPUT_ERROR, 3, 3, DB_TEXT, "tti"},
+    /* COLLATION FOR (x), never called by name. */
+    {" collation for", BUILTIN_COLLATION_FOR, 1, 1, DB_TEXT, "a"}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -74,13 +80,38 @@ int db_builtin_named(const char *name)
 int db_builtin_volatile(int code)
 {
     return code == BUILTIN_CLOCK_TIMESTAMP || code == BUILTIN_TIMEOFDAY || code == BUILTIN_UUIDV7 ||
-           code == BUILTIN_MERGE_ACTION || (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC);
+           code == BUILTIN_MERGE_ACTION || (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC) ||
+           code == BUILTIN_INPUT_IS_VALID || code == BUILTIN_INPUT_ERROR;
+}
+
+/* COLLATION FOR of a type that has none: PostgreSQL's error, the type
+ * named as pg_typeof names it. */
+static db_status_t no_collation(db_t *db, int type)
+{
+    static const char *const names[] = {"unknown", "integer", "boolean", "text", "bigint", "numeric", "date",
+                                        "time without time zone", "timestamp without time zone",
+                                        "double precision", "interval", "interval", "bytea",
+                                        "time with time zone", "timestamp with time zone", "jsonb", "interval"};
+    char message[120];
+    int base;
+    base = db_is_collection(type) ? db_element_type(type) : type;
+    sprintf(message, "collations are not supported by type %s%s",
+            base >= 0 && (size_t)base < sizeof(names) / sizeof(names[0]) ? names[base] : "unknown",
+            db_is_collection(type) ? "[]" : "");
+    return db_fail_state(db, "42804", DB_TYPE, 0, message);
 }
 
 db_status_t db_builtin_type(db_t *db, int code, const db_value_t *args, size_t count, size_t offset, int *out)
 {
     size_t i;
     int type, fits;
+    if (code == BUILTIN_COLLATION_FOR && count) {
+        /* Known before any row: a type with no collation fails now. */
+        type = (int)args[0].u.basic.integer;
+        if (type != DB_NULL && type != DB_UNKNOWN && type != DB_TEXT &&
+            !(db_is_collection(type) && db_element_type(type) == DB_TEXT))
+            return no_collation(db, type);
+    }
     for (i = 0; i < FUNCTION_COUNT && functions[i].code != code; i++) continue;
     if (i == FUNCTION_COUNT) return db_fail(db, DB_ERROR, offset, "unknown built-in function");
     *out = functions[i].type;
@@ -88,6 +119,7 @@ db_status_t db_builtin_type(db_t *db, int code, const db_value_t *args, size_t c
         type = (int)args[count].u.basic.integer;
         if (type == DB_NULL || type == DB_UNKNOWN) continue;
         switch (functions[i].args[count]) {
+        case 'a': fits = 1; break;
         case 't': fits = type == DB_TEXT; break;
         case 'b': fits = type == DB_BINARY || type == DB_TEXT; break;
         default: fits = type == DB_INTEGER || type == DB_BIGINT; break;
@@ -285,6 +317,152 @@ static db_status_t to_reg(db_stmt_t *s, int code, const db_text_t *text, db_valu
     }
     if (status != DB_OK) return status;
     return integer_result(oid, out);
+}
+
+/* ---- input checks -------------------------------------------------------- */
+
+/* SELECT CAST (? AS type), the type's text read alone first so that it
+ * can only name a type. */
+static db_status_t input_cast(db_t *db, const db_text_t *type, db_stmt_t **out)
+{
+    char *sql;
+    db_status_t status;
+    *out = NULL;
+    if (memchr(type->data, '\0', type->size)) return db_fail_state(db, "42601", DB_SYNTAX, 0, "invalid type name");
+    status = db_type_name_check(db, type->data, type->size);
+    if (status != DB_OK) return status;
+    sql = (char *)db_alloc(db, type->size + 24);
+    if (!sql) return db_alloc_error(db);
+    memcpy(sql, "SELECT CAST(? AS ", 17);
+    memcpy(sql + 17, type->data, type->size);
+    memcpy(sql + 17 + type->size, "\n)", 3);
+    status = db_prepare(db, sql, out);
+    db_free(db, sql);
+    return status;
+}
+
+/* The statement for a type, and its character type's length (0 for
+ * none): the one kept for the last type, or a new one, kept in its place
+ * when the type's text is short (*kept 1). */
+static db_status_t input_statement(db_stmt_t *s, const db_text_t *type, db_stmt_t **out, db_column_t *limit,
+                                   int *kept)
+{
+    db_stmt_rare_t *rare;
+    db_status_t status;
+    int bigint;
+    if (!s->rare) s->rare = (db_stmt_rare_t *)db_arena_alloc(s, sizeof(db_stmt_rare_t));
+    rare = s->rare;
+    *kept = 0;
+    memset(limit, 0, sizeof(*limit));
+    if (rare && rare->input_cast && rare->input_serial == s->db->ddl_serial && type->size < sizeof(rare->input_type) &&
+        !rare->input_type[type->size] && !memcmp(rare->input_type, type->data, type->size)) {
+        *out = rare->input_cast;
+        limit->char_limit = rare->input_limit;
+        limit->fixed_char = rare->input_fixed;
+        *kept = 1;
+        return DB_OK;
+    }
+    status = input_cast(s->db, type, out);
+    if (status != DB_OK) return status;
+    db_result_wire(*out, 0, limit, &bigint);
+    if (limit->type != DB_TEXT || limit->char_limit < 0) limit->char_limit = 0;
+    if (!rare || type->size >= sizeof(rare->input_type)) return DB_OK;
+    if (rare->input_cast) {
+        db_finalize(rare->input_cast);
+        *(db_stmt_t **)ds_vec_at(&s->domain_rules, rare->input_slot) = *out;
+    } else if (ds_vec_push(&s->domain_rules, out) == DS_OK) {
+        rare->input_slot = ds_vec_size(&s->domain_rules) - 1;
+    } else {
+        db_finalize(*out);
+        return db_alloc_error(s->db);
+    }
+    rare->input_cast = *out;
+    memcpy(rare->input_type, type->data, type->size);
+    rare->input_type[type->size] = '\0';
+    rare->input_serial = s->db->ddl_serial;
+    rare->input_limit = limit->char_limit;
+    rare->input_fixed = limit->fixed_char;
+    *kept = 1;
+    return DB_OK;
+}
+
+/* A character type's length, checked as an assignment's (9.2) rather
+ * than cut as CAST cuts: what a type's input reads. */
+static db_status_t input_length(db_t *db, const db_column_t *column, const db_text_t *value)
+{
+    size_t length, excess, i;
+    if (!db_utf8_length(value, &length) || length <= (size_t)column->char_limit) return DB_OK;
+    excess = length - (size_t)column->char_limit;
+    for (i = 0; i < excess; i++)
+        if (value->data[value->size - 1 - i] != ' ')
+            return db_fail(db, DB_CONSTRAINT, 0, column->fixed_char ? "CHAR character limit exceeded" :
+                           "VARCHAR character limit exceeded");
+    return DB_OK;
+}
+
+/* pg_input_is_valid (text, type) (what -1) and pg_input_error_info's
+ * message (0) and SQLSTATE (1): the text read as the type by SELECT CAST
+ * (? AS type), run in full once and then computed from its program,
+ * with a character type's length checked as its input checks it. An
+ * error of the value (class 22, a domain's check, 23, the syntax of a
+ * jsonpath or a tsquery, 42601, or a value not supported, 0A) is the
+ * answer; any other (the type's, memory, a cancel) is the call's. */
+static db_status_t input_check(db_stmt_t *s, const db_text_t *value, const db_text_t *type, int what,
+                               db_value_t *out)
+{
+    db_t *db;
+    db_stmt_t *q;
+    const db_batch_t *batch;
+    db_column_t limit;
+    db_error_t saved;
+    db_status_t status;
+    int failed, kept;
+    db = s->db;
+    status = input_statement(s, type, &q, &limit, &kept);
+    if (status != DB_OK) return status;
+    status = db_bind_text(q, 1, value->data, value->size);
+    if (status == DB_OK && !db_eval_projection(q, &status)) {
+        status = db_execute(q);
+        while (status == DB_OK) {
+            status = db_next(q, &batch);
+            if (status == DB_DONE) { status = DB_OK; break; }
+            if (status == DB_ROW) status = DB_OK;
+        }
+        if (kept) db_reset(q);
+    }
+    if (status == DB_OK && limit.char_limit > 0) status = input_length(db, &limit, value);
+    saved = db->error;
+    failed = status != DB_OK && (!strncmp(saved.sqlstate, "22", 2) || !strncmp(saved.sqlstate, "23", 2) ||
+                                 !strcmp(saved.sqlstate, "42601") || !strncmp(saved.sqlstate, "0A", 2));
+    if (!kept) db_finalize(q);
+    if (status != DB_OK && !failed) {
+        db->error = saved;
+        return status;
+    }
+    db_clear_error(db);
+    if (what < 0) {
+        out->type = DB_BOOLEAN;
+        out->u.basic.integer = !failed;
+        return DB_OK;
+    }
+    if (!failed) return DB_OK;
+    return text_result(s, what ? saved.sqlstate : saved.message, out);
+}
+
+/* COLLATION FOR (x): the name of a string's collation, quoted as an
+ * identifier; 42804 for a value of another type. */
+static db_status_t collation_for(db_stmt_t *s, const db_value_t *x, db_value_t *out)
+{
+    char name[80];
+    size_t i;
+    if (db_is_collection(x->type) && db_element_type(x->type) == DB_TEXT) return text_result(s, "\"default\"", out);
+    if (x->type != DB_TEXT && x->type != DB_NULL) return no_collation(s->db, (int)x->type);
+    if (x->type == DB_NULL || (x->zone & 0xFF00) != DB_COLLATE_TAG) return text_result(s, "\"default\"", out);
+    /* PostgreSQL's name for code point order; the rest are dsadb's. */
+    if ((x->zone & 0x7F) == DB_COLLATE_DEFAULT) return text_result(s, "\"C\"", out);
+    sprintf(name, "\"%.60s\"", db_collation_name(x->zone));
+    for (i = 1; name[i]; i++) if (name[i] >= 'A' && name[i] <= 'Z') name[i] = (char)(name[i] - 'A' + 'a');
+    return text_result(s, name, out);
 }
 
 /* ---- the clock ----------------------------------------------------------- */
@@ -865,6 +1043,7 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         return text_result(s, actions[s->rare->merge_action], out);
     }
     if (code == BUILTIN_UUIDV7) return uuid_v7(s, out);
+    if (code == BUILTIN_COLLATION_FOR) return collation_for(s, &args[0], out);
     /* The rest are strict: NULL for a NULL argument. */
     for (i = 0; i < ins->index; i++) if (args[i].type == DB_NULL) return DB_OK;
     switch (code) {
@@ -891,6 +1070,9 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         return number_send(s, code, &args[0], ins->offset, out);
     case BUILTIN_TO_BIN: case BUILTIN_TO_OCT: return to_base(s, &args[0], code == BUILTIN_TO_BIN ? 1 : 3, out);
     case BUILTIN_SIZE_BYTES: return size_bytes(s, &args[0].u.basic.text, ins->offset, out);
+    case BUILTIN_INPUT_IS_VALID: return input_check(s, &args[0].u.basic.text, &args[1].u.basic.text, -1, out);
+    case BUILTIN_INPUT_ERROR:
+        return input_check(s, &args[0].u.basic.text, &args[1].u.basic.text, args[2].u.basic.integer ? 1 : 0, out);
     case BUILTIN_CRC32C:
         sprintf(digits, "%lu", ds_crc32c(0, args[0].u.basic.text.data, args[0].u.basic.text.size) & 0xFFFFFFFFUL);
         return bigint_result(db, digits, ins->offset, out);

@@ -2762,6 +2762,15 @@ typedef struct db_stmt_rare {
      * USER (db_trigger_state_set). */
     int trigger_state;
     char *trigger_name;
+    /* pg_input_is_valid and pg_input_error_info: SELECT CAST (? AS type)
+     * for the last type named, kept among domain_rules (which finalize
+     * it), and the schema it was made under (builtins.c). */
+    db_stmt_t *input_cast;
+    size_t input_slot;
+    unsigned long input_serial;
+    char input_type[64];
+    long input_limit;              /* Its character type's length, 0 for none... */
+    int input_fixed;               /* ...and whether it is CHAR's. */
     /* NOTIFY channel, 'payload' (notify.c); the payload NULL for none. */
     char *notify_channel, *notify_payload;
     /* MERGE ... RETURNING: the action of the row returned (merge_action()). */
@@ -4167,8 +4176,12 @@ enum {
     BUILTIN_CLOCK_TIMESTAMP, BUILTIN_TIMEOFDAY, BUILTIN_CONVERT_FROM, BUILTIN_CONVERT_TO, BUILTIN_GET_BYTE,
     BUILTIN_SET_BYTE, BUILTIN_GET_BIT, BUILTIN_SET_BIT, BUILTIN_UUIDV7, BUILTIN_UUID_VERSION, BUILTIN_UUID_TIMESTAMP,
     BUILTIN_UNISTR, BUILTIN_TO_BIN, BUILTIN_TO_OCT, BUILTIN_SIZE_BYTES, BUILTIN_CRC32C, BUILTIN_UUID_SEND,
-    BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN, BUILTIN_MERGE_ACTION
+    BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN, BUILTIN_MERGE_ACTION,
+    BUILTIN_INPUT_IS_VALID, BUILTIN_INPUT_ERROR, BUILTIN_COLLATION_FOR
 };
+/* Whether text is a type's name and nothing else, as CAST (x AS name)
+ * reads it (sql.c): DB_OK, or the error (42601, or the type's 42704). */
+db_status_t db_type_name_check(db_t *db, const char *text, size_t size);
 #define BUILTIN_FIRST BUILTIN_TO_REGCLASS
 int db_builtin_function(const char *name, size_t args);
 int db_builtin_named(const char *name);
@@ -4365,6 +4378,7 @@ db_status_t db_regexp_array(db_stmt_t *s, const db_instruction_t *ins, const db_
  * types bigint and this engine INTEGER (COUNT, SUM of INTEGER,
  * ROW_NUMBER, RANK, DENSE_RANK, over windows too). */
 void db_result_wire(db_stmt_t *s, size_t i, db_column_t *out, int *bigint);
+int db_eval_projection(db_stmt_t *q, db_status_t *status);
 
 /* A table's column mirror, as dsadb_storage shows it. */
 typedef struct db_mirror_info {
