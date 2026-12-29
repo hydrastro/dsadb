@@ -9640,11 +9640,67 @@ static void create_as(parser_t *p, int names)
         table_parameters(p, 0);
     }
     expect_keyword(p, "as");
-    wrapped = p->token == TK_LPAREN && !has_set_operator(p);
-    if (wrapped) advance(p);
-    query_source(p);
-    if (p->status != DB_OK) return;
-    if (wrapped) expect(p, TK_RPAREN);
+    if (p->status == DB_OK && take_keyword(p, "execute")) {
+        /* AS EXECUTE name [(values)]: the prepared query, its values in
+         * place of its parameters, as EXECUTE runs it. */
+        parser_t q;
+        const char *values;
+        char *name, *text, *kept;
+        size_t depth, begin, end;
+        name = identifier(p);
+        values = NULL;
+        begin = end = 0;
+        if (p->status == DB_OK && p->token == TK_LPAREN) {
+            begin = p->end;
+            depth = 0;
+            advance(p);
+            while (p->status == DB_OK && p->token != TK_END && (depth || p->token != TK_RPAREN)) {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN) depth--;
+                advance(p);
+            }
+            end = p->start;
+            expect(p, TK_RPAREN);
+            values = p->sql + begin;
+        }
+        if (p->status != DB_OK) return;
+        text = db_prepared_query(p->stmt->db, name, values, end - begin);
+        if (!text) {
+            p->status = p->stmt->db->error.code;
+            return;
+        }
+        kept = db_arena_copy(p->stmt, text, strlen(text));
+        db_free(p->stmt->db, text);
+        /* Prepared again when a PREPARE or DEALLOCATE changes the names. */
+        p->stmt->dynamic_name = db_arena_copy(p->stmt, name, strlen(name));
+        p->stmt->dynamic_serial = p->stmt->db->prepared_serial;
+        if (!kept || !p->stmt->dynamic_name) {
+            p->status = db_alloc_error(p->stmt->db);
+            return;
+        }
+        q = *p;
+        q.sql = kept;
+        q.size = strlen(kept);
+        q.position = q.start = q.end = 0;
+        advance(&q);
+        if (q.status == DB_OK && !keyword(&q, "select") && !keyword(&q, "values") && !keyword(&q, "table") &&
+            !keyword(&q, "with"))
+            q.status = db_fail_state(q.stmt->db, "42809", DB_TYPE, 0, "prepared statement is not a SELECT");
+        if (q.status == DB_OK) query_source(&q);
+        if (q.status == DB_OK && q.token == TK_SEMI) advance(&q);
+        if (q.status == DB_OK && q.token != TK_END)
+            q.status = db_fail_state(q.stmt->db, "42809", DB_TYPE, 0, "prepared statement is not a SELECT");
+        if (q.status != DB_OK) {
+            p->status = q.status;
+            return;
+        }
+    } else {
+        wrapped = p->token == TK_LPAREN && !has_set_operator(p);
+        if (wrapped) advance(p);
+        query_source(p);
+        if (p->status != DB_OK) return;
+        if (wrapped) expect(p, TK_RPAREN);
+    }
     if (take_keyword(p, "with")) {
         p->stmt->no_data = take_keyword(p, "no");
         expect_keyword(p, "data");

@@ -3940,6 +3940,10 @@ db_status_t db_check_row(db_stmt_t *s, const db_value_t *row);
 db_status_t db_convert_value(db_stmt_t *scratch, const db_column_t *to, const db_value_t *from, db_value_t *out);
 db_status_t db_convert_allowed(db_stmt_t *scratch, int from, const db_column_t *to);
 db_status_t db_codec_function(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out);
+/* A prepared statement's text, the values in parentheses (size bytes,
+ * none when 0) put where its $n are, as EXECUTE name (values) runs it:
+ * db_alloc'd, NULL with an error (no such statement among them). */
+char *db_prepared_query(db_t *db, const char *name, const char *values, size_t size);
 int db_parse_execute(db_stmt_t *scratch, const char *sql, size_t size, char **name, char **text,
                      size_t *begin, size_t *end);
 int db_parse_fetch(db_stmt_t *scratch, const char *sql, size_t size);

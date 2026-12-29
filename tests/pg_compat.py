@@ -10,7 +10,7 @@ an untyped string there read as array text; data-modifying WITH queries;
 a FROM item's rows as JSON (to_json(t), json_agg(t));
 OWNER TO, ALTER SCHEMA ... OWNER TO, ALTER SEQUENCE ... OWNED BY; ALTER
 COLUMN ... ADD GENERATED ... AS IDENTITY and the identity's sequence
-name; pg_catalog.f(...) and set_config.
+name; pg_catalog.f(...) and set_config; CREATE TABLE ... AS EXECUTE.
 
 Then tests/pg_dump_sample.sql, written by PostgreSQL 16's pg_dump from
 tests/pg_dump_source.sql, goes through the command line tool (psql's
@@ -2134,6 +2134,44 @@ def parameter_defaults(dsadb):
     db.close()
 
 
+def create_as_execute(dsadb):
+    """CREATE TABLE ... AS EXECUTE name (values): the prepared query's rows
+    and names, as PostgreSQL makes them, its errors included."""
+    db = dsadb.connect()
+    db.execute("PREPARE q1(int) AS SELECT $1 * 2 AS d, 'x'::text AS t")
+    db.execute("PREPARE q2 AS SELECT generate_series(1, 3) AS n")
+    db.execute("PREPARE q4(text, int) AS SELECT $1 || '!' AS s, $2 AS n")
+    db.execute("CREATE TABLE ct0(v int)")
+    db.execute("PREPARE q3 AS INSERT INTO ct0 VALUES (9)")
+    case(db, "CREATE TABLE ct1 AS EXECUTE q1(21)", [])
+    case(db, "SELECT * FROM ct1", [(42, "x")])
+    case(db, "CREATE TABLE ct2 (dd, tt) AS EXECUTE q1(5) WITH NO DATA", [])
+    case(db, "SELECT * FROM ct2", [])
+    case(db, "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'ct2' "
+             "ORDER BY ordinal_position", [("dd", "integer"), ("tt", "text")])
+    case(db, "CREATE TEMP TABLE ct3 AS EXECUTE q1(1)", [])
+    case(db, "SELECT * FROM ct3", [(2, "x")])
+    case(db, "CREATE TABLE IF NOT EXISTS ct1 AS EXECUTE q1(1)", [])
+    case(db, "SELECT * FROM ct1", [(42, "x")])
+    case(db, "CREATE TABLE ct4 AS EXECUTE q2", [])
+    case(db, "SELECT * FROM ct4 ORDER BY n", [(1,), (2,), (3,)])
+    case(db, "CREATE TABLE ct9 AS EXECUTE q4('it''s', 7)", [])
+    case(db, "SELECT * FROM ct9", [("it's!", 7)])
+    for sql, state in (("CREATE TABLE ct5 AS EXECUTE q3", "42809"), ("CREATE TABLE ct6 AS EXECUTE nosuch", "26000"),
+                       ("CREATE TABLE ct7 AS EXECUTE q1", "42601"), ("CREATE TABLE ct8 AS EXECUTE q1(1, 2)", "42601")):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, state, sql)
+    # A statement prepared again after PREPARE changed the name's query.
+    db.execute("DEALLOCATE q2")
+    db.execute("PREPARE q2 AS SELECT 7 AS n")
+    case(db, "CREATE TABLE ct10 AS EXECUTE q2", [])
+    case(db, "SELECT * FROM ct10", [(7,)])
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -2170,6 +2208,7 @@ def main():
         special_datetimes(dsadb)
         custom_settings(dsadb)
         trigger_names(dsadb, cli, work)
+        create_as_execute(dsadb)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

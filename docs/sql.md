@@ -392,7 +392,15 @@ CREATE TABLE sales(region, amount) AS VALUES ('north', 10.25), ('south', 4.50);
 CREATE TABLE totals AS
   SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region;
 CREATE TABLE empty_sales AS TABLE sales WITH NO DATA;
+PREPARE top(int) AS
+  SELECT region, amount FROM sales ORDER BY amount DESC LIMIT $1;
+CREATE TABLE best AS EXECUTE top(1);
 ```
+
+`AS EXECUTE name (values)` takes a prepared query's rows and names, the
+values in place of its parameters, as `EXECUTE` runs it; a statement
+other than a query, or values that are not one for each parameter, fail
+as in PostgreSQL.
 
 The entire statement commits together. A failed copy leaves no table behind.
 You can also roll it back to a savepoint. The C API reports the number of

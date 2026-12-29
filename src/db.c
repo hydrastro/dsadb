@@ -1169,6 +1169,84 @@ static char *with_values(db_t *db, const char *text, const char *values, size_t 
     return b.data;
 }
 
+/* The highest $n of a statement's text, read as with_values reads it. */
+static unsigned long highest_parameter(const char *text)
+{
+    size_t i, n, next;
+    unsigned long k, high;
+    n = strlen(text);
+    high = 0;
+    for (i = 0; i < n; ) {
+        next = skip_quoted(text, n, i);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        if (text[i] == '$' && i + 1 < n && text[i + 1] >= '1' && text[i + 1] <= '9' &&
+            !(i && (text[i - 1] == '_' || (text[i - 1] >= 'a' && text[i - 1] <= 'z') ||
+                    (text[i - 1] >= 'A' && text[i - 1] <= 'Z')))) {
+            for (k = 0, i++; i < n && text[i] >= '0' && text[i] <= '9'; i++)
+                k = k * 10 + (unsigned long)(text[i] - '0');
+            if (k > high) high = k;
+            continue;
+        }
+        i++;
+    }
+    return high;
+}
+
+/* How many values a list has, split at its top-level commas. */
+static unsigned long value_count(const char *values, size_t size)
+{
+    size_t i, next, depth;
+    unsigned long count;
+    int any;
+    count = 1;
+    depth = 0;
+    any = 0;
+    for (i = 0; i < size; i++) {
+        next = skip_quoted(values, size, i);
+        if (next != i) {
+            i = next - 1;
+            any = 1;
+            continue;
+        }
+        if (values[i] == '(' || values[i] == '[') depth++;
+        else if ((values[i] == ')' || values[i] == ']') && depth) depth--;
+        else if (values[i] == ',' && !depth) count++;
+        if (values[i] != ' ' && values[i] != '\t' && values[i] != '\n' && values[i] != '\r') any = 1;
+    }
+    return any ? count : 0;
+}
+
+char *db_prepared_query(db_t *db, const char *name, const char *values, size_t size)
+{
+    db_prepared_t *entry;
+    char *copy;
+    size_t n;
+    entry = find_prepared(db, name, NULL);
+    if (!entry) {
+        db_fail_state(db, "26000", DB_NOT_FOUND, 0, "unknown prepared statement");
+        return NULL;
+    }
+    if (highest_parameter(entry->text) != value_count(values, size)) {
+        char message[160];
+        sprintf(message, "wrong number of parameters for prepared statement \"%.*s\"", (int)strlen(name) > 80 ? 80 :
+                (int)strlen(name), name);
+        db_fail_state(db, "42601", DB_SYNTAX, 0, message);
+        return NULL;
+    }
+    if (size) return with_values(db, entry->text, values, size);
+    n = strlen(entry->text);
+    copy = (char *)db_alloc(db, n + 1);
+    if (!copy) {
+        db_alloc_error(db);
+        return NULL;
+    }
+    memcpy(copy, entry->text, n + 1);
+    return copy;
+}
+
 /* EXECUTE IMMEDIATE 'text' and EXECUTE name [USING values] are prepared
  * as the statement they run: its text, with USING's values bound to its
  * parameters (evaluated once, as VALUES (...) would). PostgreSQL's
