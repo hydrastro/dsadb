@@ -762,8 +762,16 @@ typedef struct term {
     unsigned char *accept;         /* DB_TEXT ordered: by code, whether the string passes. */
     int nulls;                     /* 1: IS NULL, 2: IS NOT NULL; 0: a comparison. */
     long modulo;                   /* 0: the column itself. */
-    int op;                        /* OP_EQ .. OP_GE */
+    int op;                        /* OP_EQ .. OP_GE, OP_IN */
     long value;
+    /* OP_IN: its constants at code[in_first, in_first + in_count); keyed
+     * once the mirror is (in_keys): a TEXT's codes or a span of keys from
+     * value in accept, else keys sorted; a NULL among them (no row is
+     * then FALSE). */
+    size_t in_first, in_count, key_count;
+    unsigned long span;
+    long *keys;
+    int null_items;
 } term_t;
 
 /* A WHERE as a postfix program over the terms: a term's index, or
@@ -954,6 +962,30 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             top -= 2;
             break;
         }
+        case OP_IN: {
+            /* column IN (literals and parameters), each its own code: the
+             * constants keyed when the mirror is (in_keys). */
+            node_t *x;
+            size_t count, j;
+            if (ins->index < 2 || top < ins->index || used == MAX_TERMS || emitted == MAX_OPS) return 0;
+            count = ins->index - 1;
+            x = &stack[top - ins->index];
+            if (x->kind != 0 || i < count) return 0;
+            for (j = i - count; j < i; j++)
+                if (code[j].op != OP_LITERAL && code[j].op != OP_PARAM) return 0;
+            memset(&terms[used], 0, sizeof(terms[used]));
+            terms[used].column = x->column;
+            terms[used].type = x->type;
+            terms[used].op = OP_IN;
+            terms[used].in_first = i - count;
+            terms[used].in_count = count;
+            ops[emitted] = (int)used++;
+            x->kind = 3;
+            x->first = emitted++;
+            x->count = 1;
+            top -= count;
+            break;
+        }
         case OP_IS_NULL: case OP_IS_NOT_NULL: {
             node_t *a;
             if (top < 1 || used >= MAX_TERMS || emitted == MAX_OPS) return 0;
@@ -1027,7 +1059,8 @@ static int run_program(db_t *db, const term_t *terms, const int *ops, size_t cou
             memcpy(t, live, n);
             apply_term(term, &columns[term->column], t, n);
             valid = columns[term->column].valid;
-            for (k = 0; k < n; k++) f[k] = (unsigned char)(live[k] & (term->nulls ? 1 : valid[k]) & !t[k]);
+            if (term->null_items) memset(f, 0, n);
+            else for (k = 0; k < n; k++) f[k] = (unsigned char)(live[k] & (term->nulls ? 1 : valid[k]) & !t[k]);
             continue;
         }
         t = stack + (top - 1) * 2 * n;
@@ -1098,6 +1131,30 @@ static void apply_term(const term_t *t, const mirror_column_t *c, unsigned char 
     ok = c->valid;
     k = t->value;
     m = t->modulo;
+    if (t->op == OP_IN && t->type != DB_TEXT) {
+        if (t->accept) {
+            /* Keys within a span: a table of them. */
+            unsigned long d;
+            for (i = 0; i < n; i++) {
+                d = (unsigned long)v[i] - (unsigned long)k;
+                mask[i] &= (unsigned char)(ok[i] & (d <= t->span && t->accept[d]));
+            }
+            return;
+        }
+        for (i = 0; i < n; i++) {
+            size_t lo, hi, mid;
+            if (!(mask[i] &= ok[i])) continue;
+            lo = 0;
+            hi = t->key_count;
+            while (lo < hi) {
+                mid = lo + (hi - lo) / 2;
+                if (t->keys[mid] < v[i]) lo = mid + 1;
+                else hi = mid;
+            }
+            mask[i] = (unsigned char)(lo < t->key_count && t->keys[lo] == v[i]);
+        }
+        return;
+    }
     if (t->nulls) {
         for (i = 0; i < n; i++) mask[i] &= (unsigned char)(t->nulls == 1 ? !ok[i] : ok[i]);
         return;
@@ -1308,8 +1365,70 @@ static void release_accepts(db_t *db, term_t *terms, size_t count)
     size_t i;
     for (i = 0; i < count; i++) {
         db_free(db, terms[i].accept);
+        db_free(db, terms[i].keys);
         terms[i].accept = NULL;
+        terms[i].keys = NULL;
     }
+}
+
+static int compare_keys(const void *a, const void *b)
+{
+    long x, y;
+    x = *(const long *)a;
+    y = *(const long *)b;
+    return (x > y) - (x < y);
+}
+
+/* An IN term's constants as the mirror's keys: a TEXT's codes in accept
+ * (a string no row holds has none), others sorted in keys, and in accept
+ * from value when they span at most 65,536. 1 done, 0 when a constant is
+ * not one the mirror keys or memory ran out. */
+static int in_keys(const db_stmt_t *s, const db_program_t *p, term_t *t, const mirror_column_t *c)
+{
+    const db_instruction_t *code;
+    const db_value_t *v;
+    size_t j, n;
+    code = (const db_instruction_t *)ds_vec_data((ds_vec_t *)&p->code) + t->in_first;
+    if (t->type == DB_TEXT) {
+        t->accept = (unsigned char *)db_calloc(s->db, c->dict->count ? c->dict->count : 1, 1);
+        if (!t->accept) return 0;
+    } else {
+        t->keys = (long *)db_alloc(s->db, t->in_count * sizeof(long));
+        if (!t->keys) return 0;
+    }
+    for (j = n = 0; j < t->in_count; j++) {
+        v = constant_of(s, code + j);
+        if (!v) return 0;
+        if (v->type == DB_NULL) {
+            t->null_items = 1;
+            continue;
+        }
+        if (t->type == DB_TEXT) {
+            long found;
+            if (v->type != DB_TEXT || v->zone || v->u.basic.integer) return 0;
+            found = dict_find(c->dict, v->u.basic.text.data, v->u.basic.text.size,
+                              text_hash(v->u.basic.text.data, v->u.basic.text.size));
+            if (found >= 0) t->accept[found] = 1;
+        } else if (!constant_key(v, t->type, column_scale(s, t->column), &t->keys[n++])) return 0;
+    }
+    if (t->type == DB_TEXT) return 1;
+    qsort(t->keys, n, sizeof(long), compare_keys);
+    for (j = t->key_count = 0; j < n; j++)
+        if (!t->key_count || t->keys[t->key_count - 1] != t->keys[j]) t->keys[t->key_count++] = t->keys[j];
+    if (t->key_count && (unsigned long)t->keys[t->key_count - 1] - (unsigned long)t->keys[0] < 65536UL) {
+        t->value = t->keys[0];
+        t->span = (unsigned long)t->keys[t->key_count - 1] - (unsigned long)t->keys[0];
+        t->accept = (unsigned char *)db_calloc(s->db, (size_t)t->span + 1, 1);
+        if (!t->accept) return 0;
+        for (j = 0; j < t->key_count; j++) t->accept[(unsigned long)t->keys[j] - (unsigned long)t->value] = 1;
+    } else if (!t->key_count) {
+        /* Only NULLs: no row is TRUE. */
+        t->span = 0;
+        t->accept = (unsigned char *)db_calloc(s->db, 1, 1);
+        if (!t->accept) return 0;
+        t->value = 0;
+    }
+    return 1;
 }
 
 /* Scratch the mirror keeps for its callers, at least `bytes` long, until
@@ -1345,6 +1464,7 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
     struct db_column_mirror *m;
     if (!mirror_table(s) || count > DB_MAX_COLUMNS) return DB_DONE;
     terms_count = ops_count = 0;
+    memset(terms, 0, sizeof(terms));
     if (s->predicate && !compile(s, s->predicate, terms, &terms_count, ops, &ops_count)) return DB_DONE;
     for (i = 0; i < count; i++) wanted[i] = columns[i];
     for (i = 0; i < terms_count; i++) wanted[count + i] = terms[i].column;
@@ -1381,6 +1501,12 @@ db_status_t db_columnar_mask(db_stmt_t *s, const size_t *columns, size_t count, 
         terms[i].value = dict_find(d, terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size,
                                    text_hash(terms[i].text->u.basic.text.data, terms[i].text->u.basic.text.size));
     }
+    for (i = 0; i < terms_count; i++)
+        if (terms[i].op == OP_IN && !in_keys(s, s->predicate, &terms[i], &m->columns[terms[i].column])) {
+            release_accepts(s->db, terms, terms_count);
+            db_clear_error(s->db);
+            return DB_DONE;
+        }
     any_or = 0;
     for (i = 0; i < ops_count; i++) any_or |= ops[i] == -OP_OR || ops[i] == -OP_NOT;
     if (any_or) {

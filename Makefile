@@ -464,6 +464,7 @@ test-python: all $(PYTHON_MODULE) test-graph test-indexed test-live-index test-p
 	$(PYTHON) tests/grouping_budget.py $(abspath $(PYTHON_MODULE)) $(abspath $(BUILD_DIR)/dsadb)
 	$(PYTHON) tests/key_order.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/columnar.py $(abspath $(PYTHON_MODULE))
+	$(PYTHON) tests/in_lists.py $(abspath $(PYTHON_MODULE))
 	$(PYTHON) tests/concurrency.py $(abspath $(BUILD_DIR)/libdsadb.so)
 	$(PYTHON) tests/schedulers.py $(abspath $(BUILD_DIR)/libdsadb.so) 30
 	$(PYTHON) tests/snapshots.py $(abspath $(BUILD_DIR)/libdsadb.so) 30

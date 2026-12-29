@@ -1358,6 +1358,76 @@ static size_t fast_operand_start(const db_instruction_t *code, size_t end, unsig
     return end - 1 - arity;
 }
 
+/* The order an IN list's literals are searched in: INTEGERs by value,
+ * plain TEXTs by their bytes (equal when the interpreter's are), NULLs
+ * last. */
+static int in_order(const db_value_t *a, const db_value_t *b)
+{
+    size_t n;
+    int c;
+    if (a->type == DB_NULL || b->type == DB_NULL) return (a->type == DB_NULL) - (b->type == DB_NULL);
+    if (a->type == DB_INTEGER)
+        return (a->u.basic.integer > b->u.basic.integer) - (a->u.basic.integer < b->u.basic.integer);
+    n = a->u.basic.text.size < b->u.basic.text.size ? a->u.basic.text.size : b->u.basic.text.size;
+    c = n ? memcmp(a->u.basic.text.data, b->u.basic.text.data, n) : 0;
+    if (c) return c < 0 ? -1 : 1;
+    return (a->u.basic.text.size > b->u.basic.text.size) - (a->u.basic.text.size < b->u.basic.text.size);
+}
+
+static int compare_in_items(const void *a, const void *b)
+{
+    return in_order(&((const db_instruction_t *)a)->value, &((const db_instruction_t *)b)->value);
+}
+
+/* x IN (literals): all INTEGERs, or all TEXTs without padding or a
+ * collation, each its own type (none widened), NULLs among them. They
+ * are sorted in place, as no comparison of them can fail and the
+ * outcome is the same in any order, for fast_in to search: operand[1]
+ * the first, operand[2] those not NULL, kind[0] whether one is. */
+static size_t fast_in_list(db_program_t *p, db_instruction_t *code, size_t end, size_t *node)
+{
+    db_instruction_t *ins;
+    db_fast_term_t *term;
+    size_t start, first, count, k, known;
+    int type, nulls;
+    ins = code + end - 1;
+    if (ins->index < 2 || end - 1 < ins->index || p->fast_count == DB_FAST_TERMS) return DB_NONE;
+    start = end - 1 - ins->index;
+    if (!fast_leaf_op((int)code[start].op)) return DB_NONE;
+    first = start + 1;
+    count = ins->index - 1;
+    type = DB_NULL;
+    nulls = 0;
+    for (k = 0; k < count; k++) {
+        const db_instruction_t *item;
+        item = code + first + k;
+        if (item->op != OP_LITERAL) return DB_NONE;
+        if (item->value.type == DB_NULL) {
+            nulls = 1;
+            continue;
+        }
+        if ((item->value.type != DB_INTEGER && item->value.type != DB_TEXT) ||
+            item->result_type != (int)item->value.type || (type != DB_NULL && (int)item->value.type != type) ||
+            (item->value.type == DB_TEXT && (item->value.u.basic.integer || item->value.zone)))
+            return DB_NONE;
+        type = (int)item->value.type;
+    }
+    if (type == DB_NULL) return DB_NONE;
+    qsort(code + first, count, sizeof(*code), compare_in_items);
+    for (known = 0; known < count && code[first + known].value.type != DB_NULL; known++) {}
+    *node = p->fast_count;
+    term = &p->fast[p->fast_count++];
+    term->op = OP_IN;
+    term->operand[0] = start;
+    term->operand[1] = first;
+    term->operand[2] = known;
+    term->kind[0] = (unsigned char)nulls;
+    term->wild = code[start].op == OP_OUTER || code[start].op == OP_VARIABLE;
+    term->computed = 0;
+    term->like_shape = LIKE_OTHER;
+    return start;
+}
+
 /* Recognize the predicate ending just before end: AND, OR and NOT over
  * comparisons of leaves. Return the code position where it starts, or
  * DB_NONE when the shape is not fast; *node is its term. */
@@ -1451,6 +1521,7 @@ static size_t fast_parse(db_program_t *p, size_t end, size_t *node)
             return pos;
         }
     }
+    if (ins->op == OP_IN) return fast_in_list(p, (db_instruction_t *)ds_vec_data(&p->code), end, node);
     if (ins->op >= OP_EQ && ins->op <= OP_GE) arity = 2;
     else if (ins->op == OP_LIKE && ins->index == 2) arity = 2;
     else if (ins->op == OP_BETWEEN || ins->op == OP_BETWEEN_SYMMETRIC) arity = 3;
@@ -1633,6 +1704,27 @@ static int fast_text(db_stmt_t *s, const db_parameter_t *params, const db_instru
     return t->op == OP_EQ ? eq : !eq;
 }
 
+/* x IN the literals fast_in_list sorted: a search for x's value, of
+ * their type; -1 for another. */
+static int fast_in(const db_instruction_t *code, const db_fast_term_t *t, const db_value_t *a)
+{
+    size_t lo, hi, mid;
+    int c;
+    if (a->type == DB_NULL) return 2;
+    if (a->type != code[t->operand[1]].value.type || (a->type == DB_TEXT && (a->u.basic.integer || a->zone)))
+        return -1;
+    lo = 0;
+    hi = t->operand[2];
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        c = in_order(a, &code[t->operand[1] + mid].value);
+        if (!c) return 1;
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return t->kind[0] ? 2 : 0;
+}
+
 /* Two INTEGERs here; any other term in db_fast_term_rest. */
 static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instruction_t *code,
                      const db_fast_term_t *t, const db_value_t *row)
@@ -1645,6 +1737,7 @@ static int fast_term(db_stmt_t *s, const db_parameter_t *params, const db_instru
                fast_arithmetic(s, params, code, t, row);
     ia = code + t->operand[0];
     a = FAST_VALUE(s, params, ia, row);
+    if (t->op == OP_IN) return fast_in(code, t, a);
     if (t->op >= OP_EQ && t->op <= OP_GE && a->type == DB_INTEGER) {
         ib = code + t->operand[1];
         b = FAST_VALUE(s, params, ib, row);
@@ -2169,6 +2262,13 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
  * fast shapes and terms read the row, constants and parameters only, with
  * no subquery to run; so does its prefilter. Examines p (the caller's
  * thread, before any worker starts). */
+size_t db_test_cost(db_program_t *p)
+{
+    if (!p) return 0;
+    if (!p->fast_state) fast_examine(p);
+    return p->fast_state == 1 ? 3 * p->fast_count : ds_vec_size(&p->code);
+}
+
 int db_fast_pure(db_program_t *p)
 {
     size_t i;

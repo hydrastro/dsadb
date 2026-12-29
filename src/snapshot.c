@@ -4693,7 +4693,7 @@ static unsigned long seek_limit(const db_stmt_t *s)
 {
     unsigned long rows, test;
     rows = s->table->disk->secondary.layout.rows;
-    test = s->predicate ? (unsigned long)ds_vec_size(&s->predicate->code) : 0;
+    test = (unsigned long)db_test_cost(s->predicate);
     return rows / (DB_SEEK_ROW_COST + test) * (DB_SCAN_ROW_COST + test);
 }
 

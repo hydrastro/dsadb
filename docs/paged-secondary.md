@@ -233,15 +233,16 @@ reading it. When they are more rows than a scan would read in the time
 the seek reads them, the statement scans instead: a row read through
 its posting costs about four of a scan's, and both test the WHERE on
 the rows they read (build options `DB_SEEK_ROW_COST`, 24, and
-`DB_SCAN_ROW_COST`, 6, in a WHERE instruction's cost). On the table
-above (best of five; EXPLAIN shows the plan, the run decides):
+`DB_SCAN_ROW_COST`, 6, in a WHERE instruction's cost; a predicate the
+fast filters take costs three a term). On the table above (best of
+five; EXPLAIN shows the plan, the run decides):
 
 | query | scan ms | with postings ms |
 |---|---:|---:|
 | `sum(id)` where n = 5 (12,987 rows) | 56.3 | 17.3 |
 | where n < 40 (519,481 rows) | 55.4 | 56.4, a scan |
 | where the TEXT is one user's (200 rows) | 87.8 | 0.70 |
-| where n IN thirty values (389,610 rows) | 290.5 | 161.5 |
+| where n IN thirty values (389,610 rows) | 59.1 | 55.5, a scan |
 
 ## Counts
 

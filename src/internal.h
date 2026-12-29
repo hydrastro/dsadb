@@ -3966,6 +3966,9 @@ db_status_t db_transaction_snapshot(db_t *db);
 /* Two-phase commit (twophase.c). */
 /* Parallel scans (parallel.c) and the fast filters' thread-safe part. */
 int db_fast_pure(db_program_t *p);
+/* What testing a row against p costs, in instructions: a fast
+ * predicate's terms at three each, else p's length. */
+size_t db_test_cost(db_program_t *p);
 int db_fast_decide(db_stmt_t *s, db_program_t *p, const db_value_t *row);
 void db_parallel_filter(db_stmt_t *s, const db_table_t *t, const db_row_slot_t *slots, size_t total);
 int db_parallel_valid(const db_stmt_t *s, const db_table_t *t, const db_row_slot_t *slots, size_t total);

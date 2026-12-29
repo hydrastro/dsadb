@@ -515,7 +515,10 @@ exactly against a DECIMAL: `amount > 500.25` in a DECIMAL(10,2), not
 `amount > 500.255`, which stays on rows), and `=`, `<>`, `<`, `<=`, `>`, `>=` and `BETWEEN`
 between a string column and strings (equality by code; an ordering by a
 table of the codes that pass, made once per query from the dictionary;
-a string no row holds matches nothing, at once), and `IS [NOT] NULL`,
+a string no row holds matches nothing, at once), `IN` and `NOT IN` a list
+of such constants or parameters (a table of the keys when they span
+65,536 or fewer, a sorted list searched past that, a string column's
+codes; with a NULL in the list no row is FALSE), and `IS [NOT] NULL`,
 joined by AND, OR and NOT, nested (a conjunction narrows one mask of the
 rows for which each term is TRUE; with OR or NOT each operand is a pair
 of masks, TRUE and FALSE, combined as three-valued logic combines them);
@@ -1272,7 +1275,16 @@ The engine side:
   comparisons, BETWEEN [SYMMETRIC], IS [NOT] NULL of columns, parameters,
   outer references and literals runs without the expression interpreter
   while its operands are INTEGERs; anything else uses the interpreter as
-  before, with the same results.
+  before, with the same results. An IN list of INTEGER literals, or of
+  TEXT ones without padding or a collation, is one such term: its
+  literals are sorted once and searched for each row's value (another
+  type goes to the interpreter). On a million resident rows, `SUM(id)`
+  where an INTEGER is in a list of thirty took 255.6 ms and now 32.3 (2.5
+  where the [column mirror](#column-mirrors-aggregates-a-column-at-a-time)
+  answers; SQLite 48.7), where a TEXT is in thirty strings 356.5 ms and
+  now 33.3 (1.3; SQLite 81.8). `tests/in_lists.py` compares random lists
+  of numbers, strings and NULLs, under AND, OR and NOT, with the
+  interpreter, sqlite3 and the mirror.
 - A single COUNT, SUM, MIN or MAX of an INTEGER column, or COUNT(*), over
   one resident table reads the candidate rows directly, also under a
   WHERE, key ranges, point lookups and index probes.
