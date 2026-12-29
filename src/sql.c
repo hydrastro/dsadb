@@ -19795,7 +19795,7 @@ static int scalar_call_follows(const parser_t *p)
     parser_t look;
     if (p->token != TK_NAME) return 0;
     if (!p->quoted && (keyword(p, "generate_series") || keyword(p, "generate_dates") || keyword(p, "lateral") ||
-                       keyword(p, "table") || keyword(p, "only") ||
+                       keyword(p, "table") || keyword(p, "only") || keyword(p, "graph_table") ||
                        (p->end - p->start >= 3 && !strncmp(p->sql + p->start, "pg_", 3))))
         return 0;
     look = *p;
