@@ -2,6 +2,14 @@
 #include "jsonb.h"
 #include <stdio.h>
 
+/* DEFAULT for a column whose default is an expression (a marked NULL,
+ * DB_DEFAULT_EXPRESSION): its value for this row. */
+db_status_t db_default_marked(db_stmt_t *s, const db_column_t *col, db_value_t *v)
+{
+    if (v->type != DB_NULL || v->zone != DB_DEFAULT_EXPRESSION || !db_expression_default(col)) return DB_OK;
+    return db_computed_default(s, col, v);
+}
+
 int db_can_assign_type(int source, int target)
 {
     /* A datetime is stored with or without a time zone by converting
@@ -700,6 +708,8 @@ db_status_t db_updated_row(db_stmt_t *stmt, db_edit_t *edit, const unsigned char
         /* SET generated = DEFAULT: computed below. */
         if (generated && db_is_generated(t, targets[i].column)) continue;
         status = db_eval(stmt, programs[i], edit->before, &values[targets[i].column]);
+        if (status == DB_OK)
+            status = db_default_marked(stmt, &columns[targets[i].column], &values[targets[i].column]);
         if (status != DB_OK) return status;
     }
     /* FOR PORTION OF: the row keeps the part of its period inside the bounds. */
@@ -844,6 +854,7 @@ static db_status_t mutate_in_place(db_stmt_t *stmt, size_t pos, size_t end)
         cells = stmt->update_cells + n * count;
         for (i = 0; i < count; i++) {
             status = db_eval(stmt, programs[i], row, &value);
+            if (status == DB_OK) status = db_default_marked(stmt, &columns[targets[i].column], &value);
             if (status == DB_OK) status = db_copy_cell(stmt->db, &columns[targets[i].column], &value, &cells[i]);
             if (status != DB_OK) {
                 for (k = 0; k < i; k++) db_value_release(stmt->db, &cells[k]);
@@ -1013,6 +1024,9 @@ db_status_t db_upsert_image(db_stmt_t *s, db_change_t *change, db_edit_t *edit, 
     memset(set, 0, sizeof(set));
     for (assignment = s->upsert; assignment; assignment = assignment->next) {
         status = db_eval(s, assignment->program, input, &values[assignment->dst]);
+        if (status == DB_OK)
+            status = db_default_marked(s, (db_column_t *)ds_vec_at(&s->table->columns, assignment->dst),
+                                       &values[assignment->dst]);
         if (status != DB_OK) return status;
         change->assigned[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));
         set[assignment->dst / 8] |= (unsigned char)(1 << (assignment->dst % 8));

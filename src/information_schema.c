@@ -454,6 +454,11 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
     char *next;
     size_t i, bytes;
     if (!col->has_default) return DB_OK;
+    if (db_expression_default(col)) {
+        /* The expression as written: now() + interval '1 day'. */
+        *out = text_value(col->sequence);
+        return DB_OK;
+    }
     if (db_sequence_default(col)) {
         /* NEXT VALUE FOR "schema"."name", quotes doubled. */
         const char *c;

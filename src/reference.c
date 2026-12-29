@@ -1010,25 +1010,33 @@ static db_status_t acted_row(db_t *db, db_table_t *child, const db_foreign_key_t
                              const db_value_t *before, const db_value_t *new_key, db_stmt_t *rules,
                              db_value_t **out)
 {
-    db_value_t values[DB_MAX_COLUMNS], *row;
+    db_value_t values[DB_MAX_COLUMNS], computed[DB_MAX_COLUMNS], *row;
     db_column_t *col;
     size_t i, j, width;
     db_status_t status;
     width = ds_vec_size(&child->columns);
     memcpy(values, before, width * sizeof(*values));
+    status = DB_OK;
     for (j = 0; j < fk->count; j++) {
         col = (db_column_t *)ds_vec_at(&child->columns, fk->columns[j]);
+        db_value_clear(&computed[j]);
         if (action == REF_CASCADE) values[fk->columns[j]] = new_key[j];
         else if (action == REF_SET_DEFAULT && col->has_default && !col->clock_default)
             values[fk->columns[j]] = col->default_value;
-        else db_value_clear(&values[fk->columns[j]]);
+        else if (action == REF_SET_DEFAULT && db_expression_default(col) && status == DB_OK) {
+            /* now() + interval '1 day' and its kin: computed for the row. */
+            status = db_default_text_value(db, child->name, col, &computed[j]);
+            values[fk->columns[j]] = computed[j];
+        } else db_value_clear(&values[fk->columns[j]]);
     }
-    row = (db_value_t *)db_calloc(db, width, sizeof(*row));
-    if (!row) return db_alloc_error(db);
-    for (i = 0; i < width; i++) {
+    row = status == DB_OK ? (db_value_t *)db_calloc(db, width, sizeof(*row)) : NULL;
+    if (!row && status == DB_OK) status = db_alloc_error(db);
+    for (i = 0; status == DB_OK && i < width; i++) {
         status = db_copy_cell(db, (db_column_t *)ds_vec_at(&child->columns, i), &values[i], &row[i]);
-        if (status != DB_OK) { db_row_destroy(db, row, width); return status; }
+        if (status != DB_OK) db_row_destroy(db, row, width);
     }
+    for (j = 0; j < fk->count; j++) db_value_release(db, &computed[j]);
+    if (status != DB_OK) return status;
     if (rules) {
         status = ds_vec_size(&rules->generated) ? db_generate(rules, row) : DB_OK;
         if (status == DB_OK && DB_HAS_CHECKS(rules)) status = db_check_row(rules, row);

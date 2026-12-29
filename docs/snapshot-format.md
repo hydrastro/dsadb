@@ -329,6 +329,18 @@ and a u32 length from 1 to 1,048,576 followed by the expression source.
 The column cannot be the primary key or the identity column. Older readers
 reject the bit.
 
+### Expression defaults
+
+A column whose default is an expression to compute for each row (`DEFAULT
+now() + interval '1 day'`) carries no default flags. Its text is a
+generated column entry of its table (bit 25) whose position byte has bit
+7 set; such entries follow the generated columns', in increasing column
+order, and the column has no other default. WAL tag 21 adds such a
+column: tag 9's parts with the column's flags clear, the cell existing
+rows received (NULL for an empty table), then a u32 length and the text.
+Tag 11's SET DEFAULT writes clock flag byte 4 for it, then the length and
+the text. Older readers reject the three.
+
 ### Sequences and identity columns (0.56.0)
 
 A table record with width byte zero followed by a column count of zero is

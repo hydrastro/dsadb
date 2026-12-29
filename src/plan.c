@@ -3553,10 +3553,97 @@ generated:
     return db_fail(s->db, DB_CONSTRAINT, 0, "a generated column takes only DEFAULT");
 }
 
+static db_stmt_rare_t *stmt_rare(db_stmt_t *s);
+
+/* The statement's programs back to mark: those compiled since go. */
+static void drop_programs(db_stmt_t *s, size_t mark)
+{
+    size_t i;
+    for (i = mark; i < ds_vec_size(&s->programs); i++)
+        ds_vec_destroy(&(*(db_program_t **)ds_vec_at(&s->programs, i))->code);
+    ds_vec_resize(&s->programs, mark, NULL);
+}
+
+/* The target's expression defaults parsed, before the statement's stack
+ * is sized: each as written, and CAST to its column's type. */
+static db_status_t parse_defaults(db_stmt_t *s)
+{
+    db_stmt_rare_t *rare;
+    db_column_t *col;
+    db_sql_text_t b;
+    size_t i;
+    db_status_t status;
+    for (i = 0; i < ds_vec_size(&s->table->columns); i++) {
+        col = (db_column_t *)ds_vec_at(&s->table->columns, i);
+        if (!db_expression_default(col)) continue;
+        rare = stmt_rare(s);
+        if (!rare) return db_alloc_error(s->db);
+        if (!rare->default_trees) {
+            rare->default_trees = (db_expr_t **)db_arena_alloc(s, 2 * DB_MAX_COLUMNS * sizeof(db_expr_t *));
+            rare->default_programs = (db_program_t **)db_arena_alloc(s, DB_MAX_COLUMNS * sizeof(db_program_t *));
+            if (!rare->default_trees || !rare->default_programs) return db_alloc_error(s->db);
+        }
+        status = db_parse_expression(s, s->table->name, col->sequence, &rare->default_trees[2 * i]);
+        if (status != DB_OK) return status;
+        memset(&b, 0, sizeof(b));
+        b.db = s->db;
+        db_sql_put(&b, "CAST((");
+        db_sql_put(&b, col->sequence);
+        db_sql_put(&b, ") AS ");
+        db_sql_column_type(&b, col);
+        db_sql_put(&b, ")");
+        if (b.failed || !b.data) {
+            db_free(s->db, b.data);
+            return db_alloc_error(s->db);
+        }
+        status = db_parse_expression(s, s->table->name, b.data, &rare->default_trees[2 * i + 1]);
+        db_free(s->db, b.data);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
+/* The expression defaults compiled: as written when the column takes its
+ * type as an INSERT assigns it, else CAST (now() for a DATE column, as
+ * PostgreSQL assigns it). */
+static db_status_t compile_defaults(db_stmt_t *s)
+{
+    db_stmt_rare_t *rare;
+    db_column_t *col;
+    db_program_t **out;
+    size_t i, mark;
+    db_status_t status;
+    rare = s->rare;
+    if (!rare || !rare->default_trees) return DB_OK;
+    for (i = 0; i < ds_vec_size(&s->table->columns); i++) {
+        col = (db_column_t *)ds_vec_at(&s->table->columns, i);
+        if (!db_expression_default(col) || !rare->default_trees[2 * i]) continue;
+        out = &rare->default_programs[i];
+        mark = ds_vec_size(&s->programs);
+        status = program_new(s, rare->default_trees[2 * i], out, 0, 0);
+        if (status != DB_OK) return status;
+        if ((*out)->type == DB_NULL || (*out)->type == DB_UNKNOWN || db_can_store_type((*out)->type, col->type))
+            continue;
+        drop_programs(s, mark);
+        status = program_new(s, rare->default_trees[2 * i + 1], out, 0, 0);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
+}
+
 static db_status_t bind_default(db_stmt_t *s, db_expr_t *expr, size_t slot)
 {
     db_column_t *column;
     column = (db_column_t *)ds_vec_at(&s->table->columns, slot);
+    if (db_expression_default(column)) {
+        /* DEFAULT: a marked NULL the write replaces with the expression's
+         * value (db_computed_default), computed for each row. */
+        expr->op = OP_LITERAL;
+        db_value_clear(&expr->value);
+        expr->value.zone = DB_DEFAULT_EXPRESSION;
+        s->uses_clock = 1;
+        return DB_OK;
+    }
     if (db_sequence_default(column)) {
         /* The sequence's next value, as NEXTVAL would give it. */
         expr->op = OP_NEXTVAL;
@@ -6643,6 +6730,10 @@ static db_status_t parse_checks(db_stmt_t *s, db_expr_t **exprs)
     db_check_t *check;
     size_t i, n;
     db_status_t status;
+    if (s->kind == ST_INSERT || s->kind == ST_UPDATE || s->kind == ST_MERGE) {
+        status = parse_defaults(s);
+        if (status != DB_OK) return status;
+    }
     n = ds_vec_size(&s->table->checks);
     for (i = 0; i < n; i++) {
         check = (db_check_t *)ds_vec_at(&s->table->checks, i);
@@ -6855,7 +6946,8 @@ static db_status_t base_checks(db_stmt_t *s, db_expr_t **exprs)
         generated_inputs(&g);
         if (ds_vec_push(&s->generated, &g) != DS_OK) return db_alloc_error(s->db);
     }
-    return DB_OK;
+    /* The expression defaults the rows it writes may take. */
+    return compile_defaults(s);
 }
 
 /* The base table's rules, then WITH CHECK OPTION: each view's condition

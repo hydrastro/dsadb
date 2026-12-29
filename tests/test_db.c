@@ -5180,7 +5180,12 @@ static void test_syntax_extras(void)
         "RETURNING merge_action(), u.id, u.x",
         /* Functions that change data: a query over the table they change. */
         "SELECT sweep_bump(id), a FROM t WHERE id < 4 ORDER BY id",
-        "SELECT sweep_note('x'), sweep_two('y')"
+        "SELECT sweep_note('x'), sweep_two('y')",
+        /* Defaults of any expression: an upsert's proposed row, SET DEFAULT, MERGE. */
+        "INSERT INTO sweep_def (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET t = DEFAULT, d = DEFAULT",
+        "UPDATE sweep_def SET n = DEFAULT, t = DEFAULT WHERE id = 1",
+        "MERGE INTO sweep_def USING (VALUES (1)) AS s (k) ON sweep_def.id = s.k WHEN MATCHED THEN "
+        "UPDATE SET t = DEFAULT WHEN NOT MATCHED THEN INSERT (id) VALUES (s.k)"
     };
     db_config_init(&config);
     db = open_db(&config);
@@ -5286,6 +5291,10 @@ static void test_syntax_extras(void)
                 "UPDATE sweep_log SET m = v WHERE id = 1 RETURNING id $$");
     execute(db, "CREATE FUNCTION sweep_two(v TEXT) RETURNS BIGINT LANGUAGE sql AS $$ UPDATE sweep_log SET m = v "
                 "WHERE id = 1; DELETE FROM sweep_log WHERE id = 99; SELECT COUNT(*) FROM sweep_log $$");
+    execute(db, "CREATE SEQUENCE sweep_seq");
+    execute(db, "CREATE TABLE sweep_def (id INTEGER PRIMARY KEY, n BIGINT DEFAULT nextval('sweep_seq') * 2, "
+                "t TEXT DEFAULT 'v' || CAST(nextval('sweep_seq') AS TEXT) || REPEAT('x', 40), d DATE DEFAULT now())");
+    execute(db, "INSERT INTO sweep_def (id) VALUES (1)");
     failures = 0;
     for (i = 0; i < sizeof(sweeps) / sizeof(sweeps[0]); i++) failures += allocation_sweep(db, &fault, sweeps[i]);
     strcpy(sql, "SELECT ");

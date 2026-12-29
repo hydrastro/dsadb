@@ -127,6 +127,20 @@ functions validate UTF-8 and propagate NULL.
   Numeric, text, boolean and NULL literals are supported. Defaults are
   converted to their column type at table creation and persisted in snapshots
   and WAL. An explicit NULL is subject to the column's nullability.
+- A default may also be any other expression, as in PostgreSQL:
+  `expires TIMESTAMPTZ DEFAULT now() + INTERVAL '30 days'`,
+  `created_at TIMESTAMPTZ DEFAULT timezone('utc', now())`,
+  `code INTEGER DEFAULT nextval('s') * 10`, `token TEXT DEFAULT
+  md5(random()::text)`, `owner TEXT DEFAULT current_user`. An expression
+  whose value is fixed is computed once, at CREATE; any other is kept as
+  written and computed for each row that takes it, when an INSERT omits
+  the column, a VALUES or SET has `DEFAULT`, an upsert's or MERGE's row
+  does, and cast to the column's type where an INSERT would not assign its
+  type (`now()` for a DATE column). It reads no column, subquery,
+  aggregate or window (PostgreSQL's 0A000, 42803 and 42P20), and its type
+  must convert to the column's (42804). ADD COLUMN gives existing rows its
+  value computed once; PostgreSQL computes a volatile one for each row. A
+  domain's default stays a fixed value.
 - `COUNT` returns BIGINT, as do `SUM` of INTEGER (and SMALLINT) values and
   `COUNT_IF`, as PostgreSQL's `count` and `sum` of `int4`: a sum past the
   INTEGER range goes on, and a count past it too. `SUM` of BIGINT stays

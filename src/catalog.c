@@ -447,6 +447,20 @@ static db_status_t change_type(db_t *db, db_table_t *t, db_column_change_t *c, c
         return db_fail(db, DB_TYPE, 0, "current time default must match column type");
     if (db_sequence_default(col) && !db_is_numeric(definition->type))
         return db_fail(db, DB_TYPE, 0, "a sequence default needs a numeric column");
+    if (db_expression_default(col)) {
+        /* The expression stays: its value must convert to the new type. */
+        db_column_t probe;
+        probe = *col;
+        probe.type = definition->type;
+        probe.char_limit = definition->char_limit;
+        probe.fixed_char = definition->fixed_char;
+        probe.precision = definition->precision;
+        probe.scale = definition->scale;
+        probe.smallint = definition->smallint;
+        probe.cardinality = definition->cardinality;
+        status = db_default_check(db, &probe);
+        if (status != DB_OK) return status;
+    }
     next = *col;
     next.type = definition->type;
     next.char_limit = definition->char_limit;
@@ -686,6 +700,9 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
                 c->column.sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
                 if (!c->column.sequence) status = db_alloc_error(db);
             }
+        } else if (status == DB_OK && db_expression_default(definition)) {
+            c->column.sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
+            if (!c->column.sequence) status = db_alloc_error(db);
         }
         if (status == DB_OK && definition->domain) {
             c->column.domain = db_copy(db, definition->domain, strlen(definition->domain));
@@ -782,6 +799,17 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             if (db_sequence_default(definition)) {
                 if (!db_is_numeric(col->type)) status = db_fail(db, DB_TYPE, 0, "a sequence default needs a numeric column");
                 else {
+                    sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
+                    if (!sequence) status = db_alloc_error(db);
+                }
+            } else if (db_expression_default(definition)) {
+                /* SET DEFAULT now() + interval '1 day': checked against the column's type. */
+                db_column_t probe;
+                probe = *col;
+                probe.clock_default = 4;
+                probe.sequence = definition->sequence;
+                status = db_default_check(db, &probe);
+                if (status == DB_OK) {
                     sequence = db_copy(db, definition->sequence, strlen(definition->sequence));
                     if (!sequence) status = db_alloc_error(db);
                 }
@@ -902,7 +930,7 @@ void db_undo_columns(db_t *db, db_change_t *change)
         if (!col->domain_default && col->default_value.u.basic.text.data != c->column.default_value.u.basic.text.data)
             db_value_release(db, &col->default_value);
         /* SET DEFAULT's sequence, not the one the column had. */
-        if (db_sequence_default(col) && (!db_sequence_default(&c->column) || col->sequence != c->column.sequence))
+        if (db_text_default(col) && (!db_text_default(&c->column) || col->sequence != c->column.sequence))
             db_free(db, col->sequence);
         *col = c->column;
         c->column.default_value.type = DB_NULL;
@@ -936,7 +964,7 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
                 free_rows(db, &c->rows, added_width - 1, 0);
                 db_free(db, c->column.name);
                 db_free(db, c->column.domain);
-                if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
+                if (db_text_default(&c->column)) db_free(db, c->column.sequence);
                 if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             }
         } else {
@@ -945,7 +973,7 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
                 free_rows(db, &c->rows, c->index, 0);
                 db_free(db, c->column.name);
                 db_free(db, c->column.domain);
-                if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
+                if (db_text_default(&c->column)) db_free(db, c->column.sequence);
                 if (c->action == 8) db_free(db, c->generated.text);
                 if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
             } else free_rows(db, &c->rows, 0, 1);
@@ -954,8 +982,9 @@ void db_finish_columns(db_t *db, db_change_t *change, int commit)
     } else if (commit && (c->action == 1 || c->action == 2)) {
         /* The replaced or dropped default now belongs to the change alone. */
         if (!c->column.domain_default) db_value_release(db, &c->column.default_value);
-        if (db_sequence_default(&c->column)) db_free(db, c->column.sequence);
+        if (db_text_default(&c->column)) db_free(db, c->column.sequence);
     } else if (c->action == 6) db_free(db, c->generated.text);
+    if (c->fill_owned) db_value_release(db, &c->fill);
     db_free(db, c);
     change->shape = NULL;
 }

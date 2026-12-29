@@ -210,8 +210,10 @@ db_status_t db_prepare_sql(db_t *db, const char *sql, db_stmt_t **out);
 
 #define DB_NONE ((size_t)-1)
 #define DB_MAX_COLUMNS 64
-/* A NULL literal's zone: DEFAULT for an INTEGER primary key, numbered. */
+/* A NULL literal's zone: DEFAULT for an INTEGER primary key, numbered;
+ * DEFAULT for a column whose default is an expression, computed. */
 #define DB_DEFAULT_KEY 1
+#define DB_DEFAULT_EXPRESSION 2
 #define DB_MAX_CHECKS 64
 #define DB_UNKNOWN 31
 /* Internal: the (Y, X) argument pair of a binary set function, as two
@@ -2086,6 +2088,7 @@ typedef struct db_column_change {
                                     * DROP: 8 of a generated column, its expression kept. */
     db_generated_t generated;      /* DROP EXPRESSION: the expression, and where it was listed. */
     size_t generated_at;
+    int fill_owned;                /* ADD with an expression default: fill's text is the change's. */
 } db_column_change_t;
 
 /* Size classes of reused blocks: 16-byte steps up to 512 bytes. */
@@ -2739,6 +2742,11 @@ typedef struct db_stmt_rare {
     char *notify_channel, *notify_payload;
     /* MERGE ... RETURNING: the action of the row returned (merge_action()). */
     int merge_action;
+    /* INSERT, UPDATE and MERGE: the target's expression defaults parsed
+     * (each as written, then CAST to its column's type), then compiled, by
+     * column; NULL for a column without one. */
+    struct db_expr **default_trees;
+    struct db_program **default_programs;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -3400,6 +3408,22 @@ db_status_t db_uuid_value(db_stmt_t *s, db_value_t *out);
 /* clock_default 3: a version 1 UUID per row (uuid_generate_v1mc). */
 #define db_uuid_time_default(col) ((col)->clock_default == 3)
 #define db_sequence_default(col) ((col)->clock_default == 2)
+/* clock_default 4: any other expression, PostgreSQL's DEFAULT now() +
+ * interval '1 day' or timezone('utc', now()), its text in sequence; the
+ * statements that write the table compile it (db_default_program). */
+#define db_expression_default(col) ((col)->clock_default == 4)
+/* The column owns text in sequence: a sequence's name or an expression. */
+#define db_text_default(col) ((col)->clock_default == 2 || (col)->clock_default == 4)
+/* An expression default's value for a row of the statement's table, from
+ * the program the statement compiled, else from the text run alone. */
+db_status_t db_expression_value(db_stmt_t *s, const db_column_t *col, db_value_t *out);
+/* A value v of the write for col: a marked DEFAULT becomes the default's value. */
+db_status_t db_default_marked(db_stmt_t *s, const db_column_t *col, db_value_t *v);
+/* The value of an expression default's text, cast to the column's type
+ * (owned by out), and whether the text compiles to a type the column
+ * takes (DB_NULL a type the statement does not know yet). */
+db_status_t db_default_text_value(db_t *db, const char *owner, const db_column_t *col, db_value_t *out);
+db_status_t db_default_check(db_t *db, const db_column_t *col);
 /* A hidden column: the stored value of an index's expression (index.c's
  * expression indexes), named ".ix<n>". Statements cannot name it, and
  * SELECT *, INSERT without a column list, information_schema, SHOW

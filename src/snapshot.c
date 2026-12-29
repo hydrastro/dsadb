@@ -596,6 +596,9 @@ static size_t collated_columns(const db_table_t *table)
  * (uuid_generate_v1mc). */
 static int default_flags(const db_column_t *col)
 {
+    /* An expression default: none here, its text with the table's
+     * generated columns' (bit 7 of the column) or in its own record. */
+    if (db_expression_default(col)) return 0;
     if (db_sequence_default(col) || db_uuid_time_default(col)) return COLUMN_CLOCK_DEFAULT | COLUMN_DEFAULT;
     return col->clock_default ? COLUMN_CLOCK_DEFAULT : col->has_default ? COLUMN_DEFAULT : 0;
 }
@@ -1305,7 +1308,7 @@ static unsigned long write_paged_rows(snapshot_stream_t *s, db_table_t *table, s
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
-    size_t i, width, live, checks, uniques, foreigns;
+    size_t i, width, live, checks, uniques, foreigns, expressions;
     db_column_t *col;
     db_unique_t *u;
     db_foreign_key_t *fk;
@@ -1336,8 +1339,11 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
         fk = *(db_foreign_key_t **)ds_vec_at(&table->foreign_keys, i);
         if (!creation || !fk->separate_wal) foreigns++;
     }
+    expressions = 0;
+    for (i = 0; i < width; i++)
+        if (db_expression_default((db_column_t *)ds_vec_at(&table->columns, i))) expressions++;
     extras = checks || uniques || table->identity ||
-             ds_vec_size(&table->generated) || foreigns ||
+             ds_vec_size(&table->generated) || expressions || foreigns ||
              ds_vec_size(&table->indexes) || table->primary_name || table->period_name ||
              collated_columns(table);
     live = slots ? slots - table->holes : 0;
@@ -1379,7 +1385,8 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     if (extras) {
         size_t j;
         write_u32(s, checks | (uniques << 16) |
-                     (table->identity ? 1UL << 24 : 0) | (ds_vec_size(&table->generated) ? 1UL << 25 : 0) |
+                     (table->identity ? 1UL << 24 : 0) |
+                     (ds_vec_size(&table->generated) || expressions ? 1UL << 25 : 0) |
                      (foreigns ? 1UL << 26 : 0) |
                      (ds_vec_size(&table->indexes) ? 1UL << 27 : 0) | (table->primary_name ? 1UL << 28 : 0) |
                      (table->period_name ? 1UL << 29 : 0) | (collated_columns(table) ? 1UL << 30 : 0) |
@@ -1404,14 +1411,22 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
             write_byte(s, table->identity_always);
             write_sequence_state(s, table->identity);
         }
-        if (ds_vec_size(&table->generated)) {
+        if (ds_vec_size(&table->generated) || expressions) {
             db_generated_t *g;
-            write_byte(s, (int)ds_vec_size(&table->generated));
+            write_byte(s, (int)(ds_vec_size(&table->generated) + expressions));
             for (i = 0; i < ds_vec_size(&table->generated); i++) {
                 g = (db_generated_t *)ds_vec_at(&table->generated, i);
                 write_byte(s, (int)g->column);
                 write_u32(s, strlen(g->text));
                 write_bytes(s, g->text, strlen(g->text));
+            }
+            /* Then the expression defaults' texts, bit 7 on the column. */
+            for (i = 0; i < width; i++) {
+                col = (db_column_t *)ds_vec_at(&table->columns, i);
+                if (!db_expression_default(col)) continue;
+                write_byte(s, (int)i | 128);
+                write_u32(s, strlen(col->sequence));
+                write_bytes(s, col->sequence, strlen(col->sequence));
             }
         }
         if (foreigns) {
@@ -5793,12 +5808,16 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         if (!generated_count || generated_count > (size_t)width) corrupt(s);
         for (k = 0; s->status == DB_OK && k < generated_count; k++) {
             unsigned long size;
+            size_t column;
+            /* Bit 7: an expression default's text, after the generated columns. */
             generated[k].column = (size_t)read_byte(s);
+            column = generated[k].column & 127;
             size = read_u32(s);
             if (s->status != DB_OK) break;
-            if (generated[k].column >= (size_t)width || (k && generated[k].column <= generated[k-1].column) ||
-                !size || size > CHECK_TEXT_LIMIT || cols[generated[k].column].primary ||
-                (has_identity & 1 && generated[k].column == identity_column)) { corrupt(s); break; }
+            if (column >= (size_t)width || (k && generated[k].column <= generated[k-1].column) ||
+                !size || size > CHECK_TEXT_LIMIT || (column == generated[k].column && cols[column].primary) ||
+                (column != generated[k].column && cols[column].has_default) ||
+                (has_identity & 1 && column == identity_column)) { corrupt(s); break; }
             generated[k].text = (char *)db_alloc(s->db, size + 1);
             if (!generated[k].text) { s->status = db_alloc_error(s->db); break; }
             generated_loaded = k + 1;
@@ -5867,6 +5886,16 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         if (s->status == DB_OK) rebase_table(s, name, width, rows, ids);
         return;
     }
+    for (k = 0; s->status == DB_OK && k < generated_loaded; k++) {
+        size_t column, j2;
+        if (!(generated[k].column & 128)) continue;
+        column = generated[k].column & 127;
+        /* No column is generated and has a default. */
+        for (j2 = 0; j2 < k; j2++) if (generated[j2].column == column) corrupt(s);
+        cols[column].has_default = 1;
+        cols[column].clock_default = 4;
+        cols[column].sequence = generated[k].text;
+    }
     if (s->status == DB_OK)
         s->status = db_create_table(s->db, name, cols, (size_t)width, checks, check_count, &table);
     for (i = 0; s->status == DB_OK && i < (int)unique_count; i++)
@@ -5899,6 +5928,7 @@ static void read_table(snapshot_stream_t *s, db_snapshot_visitor_t *visitor)
         table->identity_always = identity_always;
     }
     for (k = 0; s->status == DB_OK && k < generated_loaded; k++) {
+        if (generated[k].column & 128) continue;
         if (ds_vec_push(&table->generated, &generated[k]) != DS_OK) s->status = db_alloc_error(s->db);
         else generated[k].text = NULL;
     }
@@ -6103,10 +6133,18 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
     db_column_t *col;
     c = entry->shape;
     col = (db_column_t *)ds_vec_at(&entry->table->columns, c->index);
-    /* Tag 15: ADD COLUMN with a generation expression, after tag 9's parts. */
-    write_byte(s, entry->kind == ST_ADD_COLUMN ? (c->action == 7 ? 15 : 9) : entry->kind == ST_DROP_COLUMN ? 10 : 11);
+    /* Tag 15: ADD COLUMN with a generation expression, after tag 9's parts;
+     * tag 21: with an expression default, the value existing rows got and
+     * the expression's text. */
+    write_byte(s, entry->kind == ST_ADD_COLUMN ? (c->action == 7 ? 15 : db_expression_default(&c->column) ? 21 : 9) :
+                  entry->kind == ST_DROP_COLUMN ? 10 : 11);
     write_name(s, entry->name);
-    if (entry->kind == ST_ADD_COLUMN) {
+    if (entry->kind == ST_ADD_COLUMN && db_expression_default(&c->column)) {
+        write_column_def(s, &c->column, c->column.name);
+        write_cell(s, &c->column, &c->fill);
+        write_u32(s, strlen(c->column.sequence));
+        write_bytes(s, c->column.sequence, strlen(c->column.sequence));
+    } else if (entry->kind == ST_ADD_COLUMN) {
         write_column_def(s, &c->column, c->column.name);
         if (c->column.clock_default) write_cell(s, &c->column, &c->fill);
         else if (c->column.has_default) write_cell(s, &c->column, &c->column.default_value);
@@ -6126,15 +6164,37 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
         }
         write_byte(s, c->action);
         if (c->action == 1) {
+            /* 4: an expression default, its text. */
             write_byte(s, col->clock_default);
             if (!col->clock_default) write_cell(s, col, &col->default_value);
+            else if (db_expression_default(col)) {
+                write_u32(s, strlen(col->sequence));
+                write_bytes(s, col->sequence, strlen(col->sequence));
+            }
         } else if (c->action == 5) write_column_def(s, col, col->name);
     }
 }
 
+/* An expression default's text (tags 11 and 21), allocated. */
+static char *read_default_text(snapshot_stream_t *s)
+{
+    unsigned long size;
+    char *text;
+    size = read_u32(s);
+    if (s->status == DB_OK && (!size || size > CHECK_TEXT_LIMIT)) corrupt(s);
+    if (s->status != DB_OK) return NULL;
+    text = (char *)db_alloc(s->db, size + 1);
+    if (!text) { s->status = db_alloc_error(s->db); return NULL; }
+    read_bytes(s, text, size);
+    text[size] = '\0';
+    if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
+    if (s->status != DB_OK) { db_free(s->db, text); return NULL; }
+    return text;
+}
+
 static void read_column_change(snapshot_stream_t *s, int tag)
 {
-    char table[64], column[64], domain[64], sequence[64], *generated;
+    char table[64], column[64], domain[64], sequence[64], *generated, *expression;
     db_column_t def, *target;
     db_change_t change;
     db_value_t fill;
@@ -6148,11 +6208,22 @@ static void read_column_change(snapshot_stream_t *s, int tag)
     memset(&change, 0, sizeof(change));
     memset(&def, 0, sizeof(def));
     db_value_clear(&fill);
-    generated = NULL;
-    change.kind = tag == 9 || tag == 15 ? ST_ADD_COLUMN : tag == 10 ? ST_DROP_COLUMN : ST_ALTER_COLUMN;
+    generated = expression = NULL;
+    change.kind = tag == 9 || tag == 15 || tag == 21 ? ST_ADD_COLUMN : tag == 10 ? ST_DROP_COLUMN : ST_ALTER_COLUMN;
     action = 0;
     read_name(s, table);
-    if (tag == 9 || tag == 15) {
+    if (tag == 21) {
+        /* ADD COLUMN with an expression default: the rows' value, the text. */
+        read_column_def(s, &def, column, domain, sequence);
+        if (s->status == DB_OK && def.has_default) corrupt(s);
+        if (s->status == DB_OK) read_cell(s, &def, &fill);
+        if (s->status == DB_OK) expression = read_default_text(s);
+        if (s->status == DB_OK) {
+            def.has_default = 1;
+            def.clock_default = 4;
+            def.sequence = expression;
+        }
+    } else if (tag == 9 || tag == 15) {
         read_column_def(s, &def, column, domain, sequence);
         if (s->status == DB_OK && def.has_default)
             read_cell(s, &def, def.clock_default ? &fill : &def.default_value);
@@ -6205,8 +6276,12 @@ static void read_column_change(snapshot_stream_t *s, int tag)
             else {
                 def.type = target->type;
                 def.clock_default = read_byte(s);
-                if (s->status == DB_OK && def.clock_default > 1) corrupt(s);
+                if (s->status == DB_OK && def.clock_default > 1 && def.clock_default != 4) corrupt(s);
                 if (!def.clock_default) read_cell(s, target, &def.default_value);
+                else if (s->status == DB_OK && def.clock_default == 4) {
+                    expression = read_default_text(s);
+                    def.sequence = expression;
+                }
             }
         }
     }
@@ -6232,8 +6307,8 @@ static void read_column_change(snapshot_stream_t *s, int tag)
             if (change.kind == ST_ADD_COLUMN ? target != NULL || width == DB_MAX_COLUMNS : target == NULL)
                 corrupt(s);
             else if ((change.kind == ST_ALTER_COLUMN && target &&
-                      (action == 2 || (action == 1 && !def.clock_default)) &&
-                      !target->clock_default && !target->domain) ||
+                      (action == 2 || (action == 1 && (!def.clock_default || db_expression_default(&def)))) &&
+                      (!target->clock_default || db_expression_default(target)) && !target->domain) ||
                      (change.kind != ST_ALTER_COLUMN && !(*found)->disk->slots &&
                       !(*found)->disk->base_slots && !(*found)->holes && !ds_vec_size(&(*found)->rows))) {
                 /* A literal DEFAULT affects future writes, not stored
@@ -6270,6 +6345,7 @@ static void read_column_change(snapshot_stream_t *s, int tag)
             s->db->paged_layout_changed = 1;
     }
     db_free(s->db, generated);
+    db_free(s->db, expression);
     if (s->status == DB_OK) db_release_change(s->db, &change, 1);
     else if (s->status == DB_NOT_FOUND || s->status == DB_CONSTRAINT || s->status == DB_STATE)
         s->status = db_fail(s->db, DB_CORRUPT, 0, "invalid stored column change");
@@ -8364,7 +8440,7 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
             else if (tag == 3 || tag == 4) read_edits(&s, tag == 3 ? ST_UPDATE : ST_DELETE);
             else if (tag >= 5 && tag <= 7) read_schema_edit(&s, tag);
             else if (tag == 8) read_truncate(&s);
-            else if ((tag >= 9 && tag <= 11) || tag == 15) read_column_change(&s, tag);
+            else if ((tag >= 9 && tag <= 11) || tag == 15 || tag == 21) read_column_change(&s, tag);
             else if (tag == 12) read_sequence_change(&s);
             else if (tag == 13 || tag == 14) read_constraint_change(&s, tag);
             else if (tag == 16) {

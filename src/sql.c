@@ -97,6 +97,7 @@ typedef struct parser {
     enum token_kind token;
     unsigned long number;
     int quoted, in_conflict;
+    unsigned long session_reads;   /* CURRENT_USER and its kin read: the session's, not fixed. */
     int correlate;                 /* The next nested query may read outer rows. */
     grouping_t grouping;
     db_status_t status;
@@ -3715,7 +3716,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "hex", OP_HEX, 1, 1 }, { "unhex", OP_UNHEX, 1, 1 },
         { "make_date", OP_MAKE_DATE, 3, 3 }, { "make_time", OP_MAKE_TIME, 3, 4 },
         { "make_timestamp", OP_MAKE_TIMESTAMP, 2, 6 }, { "make_timestamptz", OP_MAKE_TIMESTAMPTZ, 6, 7 },
-        { "date_trunc", OP_DATE_TRUNC, 2, 2 },
+        { "date_trunc", OP_DATE_TRUNC, 2, 2 }, { "timezone", OP_AT_ZONE, 2, 2 },
         { "date_bin", OP_DATE_BIN, 3, 3 }, { "time_bucket", OP_TIME_BUCKET, 2, 3 },
         { "justify_hours", OP_JUSTIFY_HOURS, 1, 1 }, { "justify_days", OP_JUSTIFY_DAYS, 1, 1 },
         { "date", OP_SQLITE_DATE, 0, DB_NONE }, { "time", OP_SQLITE_TIME, 0, DB_NONE },
@@ -4261,6 +4262,17 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         }
         /* The function forms of the trims take a set of characters. */
         if (expr->op == OP_TRIM || expr->op == OP_LTRIM || expr->op == OP_RTRIM) expr->value.u.basic.integer = 1;
+        if (expr->op == OP_AT_ZONE && p->status == DB_OK) {
+            /* PostgreSQL's timezone(zone, datetime): datetime AT TIME ZONE zone. */
+            db_expr_t *zone;
+            zone = expr->left;
+            expr->left = zone->next;
+            expr->left->next = zone;
+            zone->next = NULL;
+            db_value_clear(&expr->value);
+            expr->value.u.basic.integer = p->stmt->db->settings[DB_SETTING_AT_TIME_ZONE] != 0;
+            p->stmt->db->resolved_names++;
+        }
         return 1;
     }
     return 0;
@@ -5367,6 +5379,7 @@ static db_expr_t *prefix(parser_t *p)
          * AUTHORIZATION) and role (SET ROLE), one catalog and schema. */
         const char *user;
         user = p->stmt->db->session_user ? p->stmt->db->session_user : "dsadb";
+        p->session_reads++;
         /* The value is the session's when the statement is prepared: SET
          * SCHEMA, SESSION AUTHORIZATION or ROLE prepares it again. */
         p->stmt->db->resolved_names++;
@@ -6357,7 +6370,7 @@ static int fixed_tree(const db_expr_t *e, size_t depth)
     if (e->op == OP_LITERAL) return 1;
     if (e->op < OP_NEG || e->op == OP_SUBQUERY || e->op == OP_NEXTVAL || e->op == OP_CURRVAL ||
         e->op == OP_SETVAL || e->op == OP_RANDOM || e->op == OP_UUID || e->op == OP_CALL || e->op == OP_SAMPLE ||
-        e->op == OP_ADVISORY || e->op == OP_RAISE_ERROR ||
+        e->op == OP_ADVISORY || e->op == OP_RAISE_ERROR || e->op == OP_CURRENT_SETTING ||
         (e->op == OP_CONTRIB && db_contrib_volatile((int)e->value.u.basic.integer)))
         return 0;
     for (arg = e->left; arg; arg = arg->next)
@@ -6388,27 +6401,105 @@ static db_status_t folded_row(db_t *db, const db_batch_t *b, size_t r, void *use
     return DB_OK;
 }
 
+/* Whether text is one parenthesized expression: its first parenthesis
+ * closes at its end, quotes skipped. */
+static int enclosed(const char *text, size_t n)
+{
+    size_t i, depth;
+    char quote;
+    if (n < 2 || text[0] != '(' || text[n - 1] != ')') return 0;
+    depth = 0;
+    for (i = 0; i < n; i++) {
+        if (text[i] == '\'' || text[i] == '"') {
+            quote = text[i];
+            for (i++; i < n && !(text[i] == quote && (i + 1 >= n || text[i + 1] != quote)); i++)
+                if (text[i] == quote) i++;
+            if (i >= n) return 0;
+            continue;
+        }
+        if (text[i] == '(') depth++;
+        else if (text[i] == ')' && !--depth) return i == n - 1;
+    }
+    return 0;
+}
+
+/* What a DEFAULT expression may not read, as PostgreSQL has it (0A000):
+ * NULL when it reads none of them. */
+static const char *default_refusal(const db_expr_t *e, size_t depth)
+{
+    const db_expr_t *arg;
+    const char *why;
+    if (!e || depth > 256) return NULL;
+    if (e->op == OP_COLUMN || e->op == OP_SET_FIELD || e->op == OP_STAR || e->op == OP_ROW_ID ||
+        e->op == OP_ROW_START || e->op == OP_OUTER)
+        return "cannot use column reference in DEFAULT expression";
+    if (e->op == OP_SUBQUERY) return "cannot use subquery in DEFAULT expression";
+    if (e->op == OP_AGG || e->op == OP_GROUP) return "aggregate functions are not allowed in DEFAULT expressions";
+    if (e->op == OP_WINDOW || e->op == OP_SLOT || e->op == OP_OUTPUT)
+        return "window functions are not allowed in DEFAULT expressions";
+    if (e->op == OP_PARAM || e->op == OP_VARIABLE || e->op == OP_DEFAULT)
+        return "a DEFAULT expression reads no parameter, variable or DEFAULT";
+    for (arg = e->left; arg; arg = arg->next)
+        if ((why = default_refusal(arg, depth + 1)) != NULL) return why;
+    return e->right ? default_refusal(e->right, depth + 1) : NULL;
+}
+
 /* DEFAULT with an expression of literals, operators, casts and functions
  * whose value is fixed, as PostgreSQL writes defaults ('x'::character
- * varying, (0)::numeric, '{}'::text[]): its value, computed here once. */
-static void folded_default(parser_t *p, db_column_t *column)
+ * varying, (0)::numeric, '{}'::text[]): its value, computed here once.
+ * Any other expression (now() + interval '1 day', timezone('utc', now()),
+ * random(), current_user) is kept as text and computed for each row, as
+ * PostgreSQL computes it; a domain's default is fixed. */
+static void folded_default(parser_t *p, db_column_t *column, int domain)
 {
     db_t *db;
     db_expr_t *e;
     db_sql_text_t b;
     folded_t f;
     size_t start, end;
+    unsigned long reads;
+    const char *why;
     db_status_t status;
     db = p->stmt->db;
     start = p->start;
+    reads = p->session_reads;
     e = expression(p, 0);
     if (!e || p->status != DB_OK) return;
-    if (!fixed_tree(e, 0)) {
-        p->status = db_fail(db, DB_SYNTAX, start, "a column default must be a constant, CURRENT_TIMESTAMP or "
-                            "another datetime value function, a UUID function or a sequence's next value");
+    end = p->token == TK_END ? p->size : p->start;
+    if (!fixed_tree(e, 0) || p->session_reads != reads) {
+        if (domain) {
+            p->status = db_fail(db, DB_SYNTAX, start, "a domain's default must be a constant, CURRENT_TIMESTAMP "
+                                "or another datetime value function, or a UUID function");
+            return;
+        }
+        if ((why = default_refusal(e, 0)) != NULL) {
+            /* PostgreSQL's codes: grouping error, windowing error, else not supported. */
+            p->status = db_fail_state(db, why[0] == 'a' ? "42803" : why[0] == 'w' ? "42P20" : "0A000", DB_SYNTAX,
+                                      start, why);
+            return;
+        }
+        while (end > start && (p->sql[end - 1] == ' ' || p->sql[end - 1] == '\t' || p->sql[end - 1] == '\n' ||
+                               p->sql[end - 1] == '\r'))
+            end--;
+        /* Kept without the parentheses around it all, which a dump adds. */
+        while (enclosed(p->sql + start, end - start)) {
+            start++;
+            end--;
+            while (start < end && (p->sql[start] == ' ' || p->sql[start] == '\t' || p->sql[start] == '\n' ||
+                                   p->sql[start] == '\r'))
+                start++;
+            while (end > start && (p->sql[end - 1] == ' ' || p->sql[end - 1] == '\t' ||
+                                   p->sql[end - 1] == '\n' || p->sql[end - 1] == '\r'))
+                end--;
+        }
+        column->sequence = db_arena_copy(p->stmt, p->sql + start, end - start);
+        if (!column->sequence) { p->status = db_alloc_error(db); return; }
+        column->clock_default = 4;
+        db_value_clear(&column->default_value);
+        p->status = db_default_check(db, column);
+        if (p->status != DB_OK) db->error.offset = start;
         return;
     }
-    end = p->token == TK_END ? p->size : p->start;
     memset(&b, 0, sizeof(b));
     b.db = db;
     db_sql_put(&b, "SELECT ");
@@ -6542,18 +6633,26 @@ static int literal_default(parser_t *p, db_column_t *column)
         expect(p, TK_LPAREN);
         expect(p, TK_RPAREN);
     } else if (now_call(p)) {
+        parser_t look;
+        look = *p;
+        advance(&look);
+        advance(&look);
+        advance(&look);
+        /* now() + interval '1 day': the whole expression, read again. */
+        if (continues_expression(&look)) { *p = look; return 1; }
         if (column->type != DB_TIMESTAMP && db_zoneless(column->type) != DB_TIMESTAMP) {
+            /* now() for a DATE column: an expression, cast as PostgreSQL assigns it. */
+            if (column->type != DB_NULL) return 0;
             parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
         }
         column->clock_default = 1;
-        advance(p);
-        advance(p);
-        advance(p);
+        *p = look;
     } else if (clock_keyword(p) != DB_NULL) {
         /* With or without a zone, the column's own type decides (Oracle's
-         * SYSDATE for a date too). */
+         * SYSDATE for a date too); another type takes it as an expression. */
         if (db_zoneless(column->type) != db_zoneless(clock_keyword(p)) &&
             !(keyword(p, "sysdate") && column->type == DB_DATE)) {
+            if (column->type != DB_NULL) return 0;
             parse_fail(p,DB_TYPE,"current time default must match column type"); return 1;
         }
         column->clock_default = 1;
@@ -6638,9 +6737,18 @@ static void default_clause(parser_t *p, db_column_t *column, int domain)
     if (column->has_default) { parse_fail(p, DB_SYNTAX, "duplicate DEFAULT clause"); return; }
     column->has_default = 1;
     start = *p;
-    if (sequence_default(p, column, domain)) return;
+    if (sequence_default(p, column, domain)) {
+        if (p->status == DB_OK && continues_expression(p)) {
+            /* nextval('s') * 10: an expression default. */
+            *p = start;
+            column->clock_default = 0;
+            column->sequence = NULL;
+            folded_default(p, column, domain);
+        }
+        return;
+    }
     if (!literal_default(p, column)) {
-        if (p->status == DB_OK) folded_default(p, column);
+        if (p->status == DB_OK) folded_default(p, column, domain);
         return;
     }
     if (p->status == DB_OK && continues_expression(p)) {
@@ -6648,7 +6756,7 @@ static void default_clause(parser_t *p, db_column_t *column, int domain)
         *p = start;
         column->clock_default = 0;
         db_value_clear(&column->default_value);
-        folded_default(p, column);
+        folded_default(p, column, domain);
     }
 }
 

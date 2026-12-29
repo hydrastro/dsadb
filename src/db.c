@@ -260,7 +260,7 @@ void db_table_destroy(db_t *db, db_table_t *table)
         column = (db_column_t *)ds_vec_at(&table->columns, i);
         db_free(db, column->name);
         db_free(db, column->domain);
-        if (db_sequence_default(column)) db_free(db, column->sequence);
+        if (db_text_default(column)) db_free(db, column->sequence);
         if (!column->domain_default) db_value_release(db, &column->default_value);
     }
     db_disk_drop(db, table);
@@ -2398,9 +2398,9 @@ db_status_t db_make_table(db_t *db, const char *name, const db_column_t *columns
         column.name = db_copy(db, columns[i].name, strlen(columns[i].name));
         if (column.name == NULL) goto failed;
         if (columns[i].domain) column.domain = db_copy(db, columns[i].domain, strlen(columns[i].domain));
-        if (db_sequence_default(&columns[i]))
+        if (db_text_default(&columns[i]))
             column.sequence = db_copy(db, columns[i].sequence, strlen(columns[i].sequence));
-        if ((columns[i].domain && !column.domain) || (db_sequence_default(&columns[i]) && !column.sequence) ||
+        if ((columns[i].domain && !column.domain) || (db_text_default(&columns[i]) && !column.sequence) ||
             ds_vec_push(&table->columns, &column) != DS_OK) {
             db_free(db, column.name);
             db_free(db, column.domain);
@@ -2538,8 +2538,115 @@ int db_reserve_keys(db_t *db, db_table_t *t, size_t needed)
     return reserve_keys(db, t, needed);
 }
 
+/* SELECT CAST((text) AS type) for an expression default. */
+static db_status_t default_select(db_t *db, const db_column_t *col, int cast, db_sql_text_t *b)
+{
+    memset(b, 0, sizeof(*b));
+    b->db = db;
+    db_sql_put(b, cast ? "SELECT CAST((" : "SELECT (");
+    db_sql_put(b, col->sequence);
+    db_sql_put(b, ")");
+    if (cast) {
+        db_sql_put(b, " AS ");
+        db_sql_column_type(b, col);
+        db_sql_put(b, ")");
+    }
+    if (b->failed || !b->data) {
+        db_free(db, b->data);
+        b->data = NULL;
+        return db_alloc_error(db);
+    }
+    return DB_OK;
+}
+
+static db_status_t default_row(db_t *db, const db_batch_t *b, size_t r, void *user)
+{
+    db_value_t *out, v;
+    db_status_t status;
+    out = (db_value_t *)user;
+    status = db_vector_cell(db, &b->columns[0], r, &v);
+    if (status != DB_OK) return status;
+    if (db_is_string(v.type)) {
+        char *copy;
+        copy = db_copy(db, v.u.basic.text.data, v.u.basic.text.size);
+        if (!copy) return db_alloc_error(db);
+        v.u.basic.text.data = copy;
+    }
+    db_value_release(db, out);
+    *out = v;
+    return DB_OK;
+}
+
+db_status_t db_default_text_value(db_t *db, const char *owner, const db_column_t *col, db_value_t *out)
+{
+    db_sql_text_t b;
+    db_scope_t scope;
+    db_status_t status;
+    db_value_clear(out);
+    status = default_select(db, col, 1, &b);
+    if (status != DB_OK) return status;
+    if (owner) db_scope_enter(db, &scope, owner);
+    status = db_sql_run_text(db, &b, 0, default_row, out);
+    if (owner) db_scope_leave(db, &scope);
+    db_free(db, b.data);
+    if (status != DB_OK) db_value_release(db, out);
+    return status;
+}
+
+db_status_t db_default_check(db_t *db, const db_column_t *col)
+{
+    db_sql_text_t b;
+    db_stmt_t *probe;
+    db_status_t status;
+    int type;
+    status = default_select(db, col, 0, &b);
+    if (status != DB_OK) return status;
+    probe = NULL;
+    status = db_prepare(db, b.data, &probe);
+    db_free(db, b.data);
+    if (status == DB_OK && col->type != DB_NULL) {
+        type = (int)db_column_type(probe, 0);
+        if (type != DB_NULL && !db_can_store_type(type, (int)col->type) &&
+            db_convert_allowed(probe, type, col) != DB_OK) {
+            db_clear_error(db);
+            status = db_fail_state(db, "42804", DB_TYPE, 0, "the default expression's type does not convert to "
+                                   "the column's type");
+        }
+    }
+    db_finalize(probe);
+    return status;
+}
+
+db_status_t db_expression_value(db_stmt_t *s, const db_column_t *col, db_value_t *out)
+{
+    const db_column_t *first;
+    db_value_t owned;
+    size_t i, width;
+    db_status_t status;
+    if (s->rare && s->rare->default_programs && s->table) {
+        first = (const db_column_t *)ds_vec_data(&s->table->columns);
+        width = ds_vec_size(&s->table->columns);
+        for (i = 0; i < width && col != first + i; i++) continue;
+        if (i < width && s->rare->default_programs[i]) return db_eval(s, s->rare->default_programs[i], NULL, out);
+    }
+    /* No program for it here: the text alone, its value kept by the statement. */
+    status = db_default_text_value(s->db, s->table ? s->table->name : NULL, col, &owned);
+    if (status != DB_OK) return status;
+    *out = owned;
+    if (db_is_string(owned.type)) {
+        char *kept;
+        kept = (char *)db_text_alloc(s, owned.u.basic.text.size + 1);
+        if (kept) memcpy(kept, owned.u.basic.text.data, owned.u.basic.text.size);
+        out->u.basic.text.data = kept;
+        db_value_release(s->db, &owned);
+        if (!kept) return db_alloc_error(s->db);
+    }
+    return DB_OK;
+}
+
 db_status_t db_computed_default(db_stmt_t *s, const db_column_t *col, db_value_t *out)
 {
+    if (db_expression_default(col)) return db_expression_value(s, col, out);
     if (db_sequence_default(col)) {
         db_table_t **found;
         const char *key;
@@ -2771,6 +2878,8 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
             /* A generated column's DEFAULT: computed below, NOT NULL then. */
             if (ds_vec_size(&table->generated) && db_is_generated(table, slot)) continue;
+            status = db_default_marked(stmt, column, &value);
+            if (status != DB_OK) goto done;
             if (stmt->default_key && slot == table->primary && value.type == DB_NULL &&
                 value.zone == DB_DEFAULT_KEY) {
                 /* After every key stored so far, this statement's included. */
@@ -6350,6 +6459,8 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
     db_column_t *definition;
     db_table_t **found;
     db_value_t fill;
+    int owned;
+    owned = 0;
     definition = ds_vec_size(&stmt->columns) ? (db_column_t *)ds_vec_at(&stmt->columns, 0) : NULL;
     if (stmt->kind == ST_DROP_COLUMN) {
         found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
@@ -6367,6 +6478,16 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         status = db_computed_default(stmt, definition, &fill);
         if (status != DB_OK) return status;
     }
+    else if (definition && db_expression_default(definition) && stmt->kind == ST_ADD_COLUMN) {
+        /* Existing rows take the expression's value, computed once now. */
+        db_status_t status;
+        found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
+        if (found && !(*found)->view_text && ds_vec_size(&(*found)->rows) != (*found)->holes) {
+            status = db_default_text_value(stmt->db, stmt->table_name, definition, &fill);
+            if (status != DB_OK) return status;
+            owned = 1;
+        }
+    }
     else if (definition && definition->has_default && stmt->kind == ST_ADD_COLUMN)
         fill = definition->default_value;
     if (definition && definition->domain && stmt->kind == ST_ADD_COLUMN) {
@@ -6379,17 +6500,21 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         key = definition->domain;
         domain = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
         found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &stmt->table_name);
-        if (!domain) return db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown domain");
-        if (found && !(*found)->view_text && ds_vec_size(&(*found)->rows) != (*found)->holes) {
+        status = domain ? DB_OK : db_fail(stmt->db, DB_NOT_FOUND, 0, "unknown domain");
+        if (status == DB_OK && found && !(*found)->view_text && ds_vec_size(&(*found)->rows) != (*found)->holes) {
             status = db_copy_cell(stmt->db, definition, &fill, &cell);
-            if (status != DB_OK) return status;
-            status = db_domain_rules(stmt->db, *domain, &rules);
             if (status == DB_OK) {
-                status = db_domain_check(rules, &cell);
-                db_finalize(rules);
+                status = db_domain_rules(stmt->db, *domain, &rules);
+                if (status == DB_OK) {
+                    status = db_domain_check(rules, &cell);
+                    db_finalize(rules);
+                }
+                db_value_release(stmt->db, &cell);
             }
-            db_value_release(stmt->db, &cell);
-            if (status != DB_OK) return status;
+        }
+        if (status != DB_OK) {
+            if (owned) db_value_release(stmt->db, &fill);
+            return status;
         }
     }
     if (!definition || !definition->clock_default || stmt->kind != ST_ADD_COLUMN) db_value_clear(&fill);
@@ -6397,6 +6522,8 @@ static db_status_t alter_table_columns(db_stmt_t *stmt, db_change_t *record)
         db_status_t status;
         status = db_alter_columns(stmt->db, record, stmt->table_name, stmt->old_column, definition,
                                   stmt->alter_action, fill.type != DB_NULL ? &fill : NULL);
+        if (owned && status == DB_OK && record->shape) record->shape->fill_owned = 1;
+        else if (owned) db_value_release(stmt->db, &fill);
         if (status == DB_OK && stmt->kind == ST_ADD_COLUMN && ds_vec_size(&stmt->generated_defs)) {
             status = db_add_generated(stmt->db, record,
                                       ((db_generated_def_t *)ds_vec_at(&stmt->generated_defs, 0))->text);
@@ -6465,15 +6592,20 @@ static db_status_t merge_row(db_stmt_t *s, const db_merge_clause_t *c, const db_
     width = ds_vec_size(&t->columns);
     *out = NULL;
     memset(set, 0, sizeof(set));
+    /* The columns the clause names take their values below, a DEFAULT's
+     * computed once (a sequence's next value, a random number). */
+    for (i = 0; !before && i < c->count; i++) set[c->targets[i]] = 2;
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&t->columns, i);
         if (before) values[i] = before[i];
+        else if (set[i] == 2) db_value_clear(&values[i]);
         else if (col->clock_default) {
             status = db_computed_default(s, col, &values[i]);
             if (status != DB_OK) return status;
         } else if (col->has_default) values[i] = col->default_value;
         else db_value_clear(&values[i]);
     }
+    memset(set, 0, sizeof(set));
     for (i = 0; i < c->count; i++) {
         if (c->defaults[i]) {
             /* DEFAULT: the column's default; identity and keys are generated below. */

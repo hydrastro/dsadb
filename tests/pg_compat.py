@@ -217,9 +217,12 @@ def expression_defaults(dsadb):
     for part in ('"p" TEXT ARRAY DEFAULT CAST(ARRAY[] AS TEXT ARRAY)', '"q" INTEGER ARRAY DEFAULT CAST(ARRAY[1, 2] AS INTEGER ARRAY)',
                  '"j" INTEGER DEFAULT 2', '"r" TIMESTAMP(6) DEFAULT LOCALTIMESTAMP'):
         check(part in shown, True, part)
-    for sql in ["CREATE TABLE x (a TIMESTAMP DEFAULT CURRENT_TIMESTAMP + INTERVAL '1' DAY)",
-                "CREATE TABLE x (a DOUBLE PRECISION DEFAULT random())", "CREATE TABLE x (a INTEGER DEFAULT (SELECT 1))"]:
-        case(db, sql, "a column default must be a constant")
+    # Any other expression is computed for each row, as PostgreSQL computes it.
+    case(db, "CREATE TABLE x (a TIMESTAMP DEFAULT CURRENT_TIMESTAMP + INTERVAL '1' DAY, "
+             "r DOUBLE PRECISION DEFAULT random())", [])
+    case(db, "INSERT INTO x DEFAULT VALUES", [])
+    case(db, "SELECT a > LOCALTIMESTAMP, r >= 0 AND r < 1 FROM x", [(True, True)])
+    case(db, "CREATE TABLE x2 (a INTEGER DEFAULT (SELECT 1))", "cannot use subquery in DEFAULT expression")
     case(db, "ALTER TABLE d ALTER COLUMN b SET DEFAULT 'zz'::varchar", [])
     case(db, "ALTER TABLE d ALTER COLUMN p SET DEFAULT '{q,\"r s\"}'", [])
     case(db, "INSERT INTO d (a) VALUES ('second')", [])
@@ -1284,6 +1287,75 @@ def recursive_reads(dsadb):
     db.close()
 
 
+def computed_defaults(dsadb, work):
+    """DEFAULT of any expression, computed for each row as PostgreSQL
+    computes it: omitted columns, DEFAULT in VALUES, UPDATE SET, upserts
+    and MERGE; ADD COLUMN, SET and DROP DEFAULT; what may not be read; the
+    expressions kept across reopening. Each result PostgreSQL 17's."""
+    db = dsadb.connect()
+    case(db, "CREATE SEQUENCE xs", [])
+    case(db, "CREATE TABLE xd (id int PRIMARY KEY, n bigint DEFAULT nextval('xs') * 10, t text DEFAULT 'v' || "
+             "nextval('xs'), d date DEFAULT now(), e date DEFAULT CURRENT_DATE + 7, "
+             "u text DEFAULT upper(current_user))", [])
+    case(db, "INSERT INTO xd (id) VALUES (1), (2)", [])
+    case(db, "INSERT INTO xd VALUES (3, DEFAULT, 'given', DEFAULT, DEFAULT, DEFAULT), "
+             "(4, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)", [])
+    case(db, "SELECT id, n, t, d = current_date, e - current_date FROM xd ORDER BY id",
+         [(1, 10, "v2", True, 7), (2, 30, "v4", True, 7), (3, 50, "given", True, 7), (4, 60, "v7", True, 7)])
+    case(db, "UPDATE xd SET n = DEFAULT, t = DEFAULT WHERE id = 1", [])
+    case(db, "INSERT INTO xd (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET t = DEFAULT", [])
+    case(db, "MERGE INTO xd USING (VALUES (5), (1)) AS s(k) ON xd.id = s.k WHEN NOT MATCHED THEN INSERT (id) "
+             "VALUES (s.k) WHEN MATCHED THEN UPDATE SET n = DEFAULT", [])
+    case(db, "MERGE INTO xd USING (VALUES (6)) AS s(k) ON xd.id = s.k WHEN NOT MATCHED THEN INSERT VALUES "
+             "(s.k, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)", [])
+    case(db, "SELECT id, n, t FROM xd ORDER BY id", [(1, 150, "v9"), (2, 30, "v12"), (3, 50, "given"), (4, 60, "v7"),
+                                                    (5, 130, "v14"), (6, 160, "v17")])
+    # Existing rows take the value computed once; later rows, the new default.
+    case(db, "ALTER TABLE xd ADD COLUMN w int DEFAULT length('abcd') * 2", [])
+    case(db, "ALTER TABLE xd ALTER COLUMN w SET DEFAULT 1 + floor(random())::int", [])
+    case(db, "INSERT INTO xd (id) VALUES (7)", [])
+    case(db, "SELECT id, w FROM xd WHERE id IN (1, 7) ORDER BY id", [(1, 8), (7, 1)])
+    case(db, "ALTER TABLE xd ALTER COLUMN t DROP DEFAULT", [])
+    case(db, "INSERT INTO xd (id) VALUES (8)", [])
+    case(db, "SELECT t IS NULL, u = upper(current_user) FROM xd WHERE id = 8", [(True, True)])
+    case(db, "SELECT column_default FROM information_schema.columns WHERE table_name = 'xd' AND column_name = 'n'",
+         [("nextval('xs') * 10",)])
+    case(db, "CREATE TABLE xz (created_at timestamptz DEFAULT timezone('utc'::text, now()) NOT NULL, "
+             "expires timestamptz DEFAULT now() + '30 days'::interval)", [])
+    case(db, "INSERT INTO xz DEFAULT VALUES", [])
+    case(db, "SELECT expires - now() > interval '29 days' FROM xz", [(True,)])
+    case(db, "CREATE TABLE xe (a int DEFAULT (SELECT 1))", "cannot use subquery in DEFAULT expression")
+    case(db, "CREATE TABLE xe (a int, b int DEFAULT a)", "cannot use column reference in DEFAULT expression")
+    case(db, "CREATE TABLE xe (a int DEFAULT count(*))", "aggregate functions are not allowed in DEFAULT expressions")
+    case(db, "CREATE TABLE xe (a int DEFAULT no_such_function(1))", "unknown SQL function")
+    case(db, "CREATE TABLE xe (a int DEFAULT now() + interval '1 day')", "does not convert to the column's type")
+    db.close()
+    # Kept as written, through the log and a snapshot, and a dump read again.
+    path = os.path.join(work, "expression_defaults")
+    db = dsadb.connect(live=path)
+    case(db, "CREATE SEQUENCE ys", [])
+    case(db, "CREATE TABLE yd (id int DEFAULT ((nextval('ys') + 100)), a timestamptz DEFAULT now() + interval "
+             "'1 day', g int GENERATED ALWAYS AS (id * 2) STORED, h text DEFAULT 'plain')", [])
+    case(db, "INSERT INTO yd (h) VALUES ('one')", [])
+    case(db, "ALTER TABLE yd ADD COLUMN b text DEFAULT 'b' || nextval('ys')", [])
+    case(db, "ALTER TABLE yd ALTER COLUMN h SET DEFAULT 'h' || nextval('ys')", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "INSERT INTO yd DEFAULT VALUES", [])
+    case(db, "SELECT id, a > now(), g, h, b FROM yd ORDER BY id", [(101, True, 202, "one", "b2"),
+                                                                  (103, True, 206, "h4", "b5")])
+    shown = db.execute("SHOW CREATE TABLE yd")[0][1]
+    check("\"id\" INTEGER DEFAULT (nextval('ys') + 100)" in shown, True, shown)
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "VACUUM", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    case(db, "INSERT INTO yd (id) VALUES (1)", [])
+    case(db, "SELECT id, h, b FROM yd WHERE id = 1", [(1, "h6", "b7")])
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -1672,6 +1744,7 @@ def main():
         merge_returning(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
+        computed_defaults(dsadb, work)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
