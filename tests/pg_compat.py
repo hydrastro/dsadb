@@ -1698,6 +1698,36 @@ def constraint_renames(dsadb, work):
         db.close()
 
 
+def empty_select_lists(dsadb):
+    """PostgreSQL's SELECT of no columns: rows of nothing, which EXISTS
+    (SELECT FROM ...) and count(*) read. Results PostgreSQL 17's."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE e (id int PRIMARY KEY, v int)", [])
+    case(db, "INSERT INTO e VALUES (1, 10), (2, 20)", [])
+    case(db, "SELECT FROM e", [(), ()])
+    case(db, "SELECT FROM e WHERE id = 1", [()])
+    case(db, "SELECT count(*) FROM (SELECT FROM e) s", [(2,)])
+    case(db, "SELECT EXISTS (SELECT FROM e WHERE v > 15), EXISTS (SELECT FROM e WHERE v > 25)", [(True, False)])
+    case(db, "SELECT id FROM e WHERE EXISTS (SELECT FROM e b WHERE b.v = e.v * 2) OR id = 2", [(1,), (2,)])
+    case(db, "SELECT", [()])
+    case(db, "SELECT FROM e GROUP BY v", [(), ()])
+    case(db, "SELECT FROM e UNION ALL SELECT FROM e", [(), (), (), ()])
+    case(db, "SELECT FROM e ORDER BY v DESC LIMIT 1", [()])
+    case(db, "SELECT DISTINCT FROM e", "SELECT DISTINCT needs a select list")
+    # EXPLAIN of a change: its plan, nothing written.
+    case(db, "EXPLAIN UPDATE e SET v = 1 WHERE id = 1", [("UPDATE | SEARCH USING INTEGER PRIMARY KEY",)])
+    case(db, "EXPLAIN DELETE FROM e WHERE v > 5", [("DELETE | SCAN TABLE",)])
+    case(db, "EXPLAIN INSERT INTO e VALUES (3, 30)", [("INSERT VALUES",)])
+    case(db, "EXPLAIN INSERT INTO e SELECT id + 10, v FROM e", [("INSERT SELECT",)])
+    case(db, "EXPLAIN MERGE INTO e USING (VALUES (1)) s(k) ON e.id = s.k WHEN MATCHED THEN DELETE", [("MERGE",)])
+    case(db, "CREATE TABLE members (team int, member text, PRIMARY KEY (team, member))", [])
+    case(db, "EXPLAIN DELETE FROM members WHERE team = 1 AND member IN ('a', 'b', 'c')",
+         [("DELETE | SEARCH USING UNIQUE KEY members_pkey MULTI-PROBE",)])
+    case(db, "EXPLAIN ANALYZE DELETE FROM e", "EXPLAIN ANALYZE of INSERT, UPDATE, DELETE or MERGE is not supported")
+    case(db, "SELECT * FROM e ORDER BY id", [(1, 10), (2, 20)])
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -2094,6 +2124,7 @@ def main():
         migration_transactions(dsadb, work)
         alter_table_forms(dsadb)
         constraint_renames(dsadb, work)
+        empty_select_lists(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

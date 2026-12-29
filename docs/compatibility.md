@@ -173,7 +173,12 @@ session's, as its temporary tables are: never stored, gone with the
 connection, and a temporary view may read a temporary table (a stored
 view may not; PostgreSQL makes such a view temporary). `ORDER BY x USING
 <` sorts ascending and `USING >` descending, and `char 'c'` and `name
-'n'` are typed literals.
+'n'` are typed literals. PostgreSQL's `SELECT FROM t` (no select list)
+gives rows of no columns, which `EXISTS (SELECT FROM ...)` and
+`count(*)` read (a server sends such a result as a command's); SELECT
+DISTINCT needs a list. `EXPLAIN` takes INSERT, UPDATE, DELETE and MERGE,
+giving the plan of the change and the rows it reads and writing nothing;
+EXPLAIN ANALYZE of one is 0A000.
 tests/compat.py compares 3,600 writes with SQLite and the date
 functions, TO_HEX and TOP with Python.
 

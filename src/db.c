@@ -10873,6 +10873,18 @@ static int keyed_inputs_cheap(db_stmt_t *s, size_t i)
 
 static db_status_t execute_statement(db_stmt_t *stmt)
 {
+    if (stmt && stmt->explain_only && stmt->kind != ST_SELECT) {
+        /* EXPLAIN of INSERT, UPDATE, DELETE or MERGE: its plan, written
+         * nothing. */
+        db_status_t status;
+        restart_cursor(stmt);
+        db_clear_error(stmt->db);
+        status = batch_create(stmt);
+        if (status != DB_OK) return status;
+        stmt->position = 0;
+        stmt->state = ST_RUNNING;
+        return DB_OK;
+    }
     if (stmt && stmt->point_columns && stmt->binding_types_valid && stmt->vectors &&
         !stmt->limit_parameter && !stmt->offset_parameter) {
         db_value_t key;

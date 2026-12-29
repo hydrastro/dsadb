@@ -328,6 +328,8 @@ static void *arena_alloc(db_stmt_t *stmt, db_chunk_t **head, size_t size)
     db_chunk_t *chunk;
     void *pointer;
     size_t capacity;
+    /* An empty array (a query of no columns) is a place too. */
+    if (!size) size = 1;
     chunk = *head;
     pointer = NULL;
     if (chunk != NULL)

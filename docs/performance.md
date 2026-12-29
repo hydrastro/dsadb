@@ -225,7 +225,7 @@ EXPLAIN SELECT * FROM orders WHERE status IN ('new', 'held');
                                                        -- IN-LIST RANGE USING INDEX orders_status
 CREATE TABLE members (team INTEGER, member TEXT, PRIMARY KEY (team, member));
 EXPLAIN DELETE FROM members WHERE team = ? AND member IN (?, ?, ?);
-                            -- SEARCH USING UNIQUE KEY members_pkey MULTI-PROBE
+                            -- DELETE | SEARCH USING UNIQUE KEY members_pkey MULTI-PROBE
 EXPLAIN SELECT * FROM customer WHERE name LIKE ? || '%';
                                                        -- PREFIX RANGE USING INDEX customer_name
 EXPLAIN SELECT max(placed_at) FROM orders;             -- SCAN TABLE | MIN/MAX FROM INDEX

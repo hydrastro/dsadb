@@ -3346,7 +3346,7 @@ static db_status_t describe_plan(db_stmt_t *s)
         const char *name;
         char *text;
         name = s->unique_probe ? s->unique_probe->name : s->index_probe->name;
-        text = (char *)db_arena_alloc(s, strlen(name) + 32);
+        text = (char *)db_arena_alloc(s, strlen(name) + 48);
         if (!text) return db_alloc_error(s->db);
         sprintf(text, "SEARCH USING %s %s%s", s->unique_probe ? "UNIQUE KEY" : "INDEX", name,
                 s->rare && s->rare->in_values ? " MULTI-PROBE" : "");
@@ -3444,9 +3444,14 @@ static db_status_t describe_plan(db_stmt_t *s)
     for (i = keyed = 0; i < ds_vec_size(&s->joins); i++)
         if (((db_join_t *)ds_vec_at(&s->joins, i))->keyed) keyed = 1;
     if (keyed) n += strlen(KEYED_PLAN);
+    /* EXPLAIN UPDATE or DELETE names the change before the rows it reads
+     * (db_explain of the change itself, the rows alone). */
+    n += strlen("DELETE | ");
     s->plan = (char *)db_arena_alloc(s, n);
     if (!s->plan) return db_alloc_error(s->db);
-    strcpy(s->plan, access);
+    strcpy(s->plan, !s->explain_only ? "" : s->kind == ST_UPDATE ? "UPDATE | " :
+                    s->kind == ST_DELETE ? "DELETE | " : "");
+    strcat(s->plan, access);
     if (s->join_order_note) strcat(s->plan, s->join_order_note);
     if (s->pushdown) strcat(s->plan, PUSHED_PLAN);
     if (keyed) strcat(s->plan, KEYED_PLAN);

@@ -22589,6 +22589,13 @@ static char *figure_name(parser_t *p, size_t start, size_t end)
 static void projection_list(parser_t *p)
 {
     db_projection_t projection;
+    if (p->status == DB_OK && (keyword(p, "from") || keyword(p, "where") || p->token == TK_END ||
+                               p->token == TK_SEMI || p->token == TK_RPAREN)) {
+        /* PostgreSQL's SELECT FROM t: rows of no columns, as EXISTS
+         * (SELECT FROM ...) reads them. */
+        if (p->stmt->distinct) parse_fail(p, DB_SYNTAX, "SELECT DISTINCT needs a select list");
+        return;
+    }
     while (p->status == DB_OK) {
         int srf;
         memset(&projection, 0, sizeof(projection));
@@ -29749,10 +29756,17 @@ static void parse_statement(parser_t *pp)
             }
         } else if (take_keyword(&p, "analyze") || take_keyword(&p, "analyse")) analyze = 1;
         take_keyword(&p, "verbose");
+        if (analyze && (keyword(&p, "insert") || keyword(&p, "update") || keyword(&p, "delete") ||
+                        keyword(&p, "merge"))) {
+            p.status = db_fail_state(stmt->db, "0A000", DB_SYNTAX, p.start,
+                                     "EXPLAIN ANALYZE of INSERT, UPDATE, DELETE or MERGE is not supported");
+            return;
+        }
         if (analyze) p.status = db_prepare_profile(stmt);
         else stmt->explain_only = 1;
         if (p.status != DB_OK) return;
-        if (!starts_query(&p) && !keyword(&p, "values") && p.token != TK_LPAREN)
+        if (!starts_query(&p) && !keyword(&p, "values") && p.token != TK_LPAREN && !keyword(&p, "insert") &&
+            !keyword(&p, "update") && !keyword(&p, "delete") && !keyword(&p, "merge"))
             { p.status = db_fail(stmt->db, DB_SYNTAX, p.start, "EXPLAIN requires a query"); return; }
     }
     if (!stmt->explain_only && starts_query(&p) && outfile_statement(&p)) {}
@@ -30328,14 +30342,14 @@ static void parse_statement(parser_t *pp)
     }
     else if (!stmt->explain_only && keyword(&p, "declare") && declare_temporary(&p)) {}
     else if (!stmt->explain_only && take_keyword(&p, "declare")) declare_cursor(&p);
-    else if (!stmt->explain_only && (keyword(&p, "insert") || keyword(&p, "replace"))) insert_statement(&p);
-    else if (!stmt->explain_only && take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
+    else if (keyword(&p, "insert") || (!stmt->explain_only && keyword(&p, "replace"))) insert_statement(&p);
+    else if (take_keyword(&p, "update")) modify_rows(&p, ST_UPDATE);
     else if (!stmt->explain_only && take_keyword(&p, "call")) call_statement(&p);
     else if (!stmt->explain_only && keyword(&p, "do") &&
              (followed_by(&p, TK_STRING, NULL) || followed_by(&p, TK_END, "language")))
         do_statement(&p);
-    else if (!stmt->explain_only && take_keyword(&p, "merge")) merge_statement(&p);
-    else if (!stmt->explain_only && take_keyword(&p, "delete")) {
+    else if (take_keyword(&p, "merge")) merge_statement(&p);
+    else if (take_keyword(&p, "delete")) {
         /* MySQL's modifiers; IGNORE turns errors into warnings there. */
         take_keyword(&p, "low_priority");
         take_keyword(&p, "quick");
