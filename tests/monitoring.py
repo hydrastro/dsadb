@@ -70,7 +70,7 @@ def tables_and_indexes(db):
     db.execute("SELECT count(*) FROM t WHERE v LIKE '%1%'")
     check(db.execute("SELECT indexrelname, idx_scan, last_idx_scan IS NOT NULL, idx_tup_read = idx_scan "
                      "FROM pg_stat_user_indexes ORDER BY indexrelname"),
-          [("pk_t", 3, True, True), ("t_n", 2, True, True), ("t_v", 1, True, True)], "per index")
+          [("t_n", 2, True, True), ("t_pkey", 3, True, True), ("t_v", 1, True, True)], "per index")
     check(db.execute("SELECT seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, last_seq_scan IS NOT NULL, "
                      "last_idx_scan IS NOT NULL FROM pg_stat_user_tables WHERE relname = 't'"),
           [(1, 200, 6, 6, True, True)], "scans by kind")
@@ -80,7 +80,7 @@ def tables_and_indexes(db):
         check(db.execute("SELECT heap_blks_read, heap_blks_hit, idx_blks_hit, toast_blks_read FROM pg_statio_user_tables "
                          "WHERE relname = 't'"), [(0, 206, 6, None)], "pg_statio_user_tables")
     check(db.execute("SELECT indexrelname, idx_blks_read, idx_blks_hit FROM pg_statio_user_indexes "
-                     "ORDER BY 1"), [("pk_t", 0, 3), ("t_n", 0, 2), ("t_v", 0, 1)], "pg_statio_user_indexes")
+                     "ORDER BY 1"), [("t_n", 0, 2), ("t_pkey", 0, 3), ("t_v", 0, 1)], "pg_statio_user_indexes")
     check(db.execute("SELECT count(*) FROM pg_stat_user_indexes s JOIN pg_class c ON c.oid = s.indexrelid "
                      "JOIN pg_class r ON r.oid = s.relid AND r.relname = 't'"), [(3,)], "oids join pg_class")
     db.execute("ANALYZE t")

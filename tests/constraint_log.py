@@ -192,7 +192,7 @@ def probe(engine):
             "JOIN information_schema.referential_constraints r USING (constraint_name) "
             "WHERE NOT EXISTS (SELECT 1 FROM information_schema.key_column_usage p "
             "WHERE p.constraint_name = r.unique_constraint_name AND p.table_name = k.table_name) "
-            "AND r.unique_constraint_name <> 'pk_' || k.table_name"):
+            "AND r.unique_constraint_name <> k.table_name || '_pkey'"):
         engine.run("BEGIN")
         result = engine.run('INSERT INTO "%s" (id, "%s") VALUES (100, 999)' % (table, column))
         engine.run("ROLLBACK")

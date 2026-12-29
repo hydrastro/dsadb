@@ -1637,6 +1637,21 @@ that the call fits with its defaults. `parameter_default` in
 `information_schema.parameters`, `pronargdefaults` and `proargdefaults`
 in `pg_proc`, and `pg_get_function_arguments` show them.
 
+PostgreSQL's VARIADIC last parameter, an array (`f(sep text, VARIADIC
+parts text[])`), takes the arguments from its place on as the array's
+elements: `f('-', 'a', 'b')`; `f('-', VARIADIC ARRAY['a', 'b'])` passes
+an array as it is, also by name (`VARIADIC parts => ...`).
+`pg_proc.provariadic` holds the element type and
+`pg_get_function_arguments` shows the keyword. A VARIADIC parameter that
+is not an array or not the last is refused (42P13). The built-in
+functions of any number of arguments take a VARIADIC array where
+PostgreSQL's do: `format(f, VARIADIC a)`, `concat(VARIADIC a)`,
+`concat_ws(sep, VARIADIC a)` and `json[b]_build_object` and `_array`; a
+NULL array gives NULL, or no arguments to format. PostgreSQL's names of
+the parameters of `make_interval`, `make_date`, `make_time`,
+`make_timestamp[tz]` and the `jsonb_path_*` functions (`vars`, `silent`)
+name their arguments too, the left-out ones taking their defaults.
+
 ## Triggers
 
 ```sql
@@ -2052,25 +2067,34 @@ A primary key (E141-03) may have any columns of any comparable types:
 one INTEGER or BIGINT column is the table's integer key, as before, and
 any other key is kept as a UNIQUE map flagged as the primary key. Its
 columns are NOT NULL; `CONSTRAINT name` names either kind (default
-`pk_table`). `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY (columns)`
-checks that the table has no primary key and no NULLs in the columns, and
-makes them NOT NULL (undone with the change); DROP CONSTRAINT removes such
-a key and leaves the columns NOT NULL. A key added on one INTEGER or
-BIGINT column becomes the table's integer key, as CREATE TABLE makes it:
-its map reads the rows by key, so point lookups, ranges (`ADAPTIVE
-PRIMARY KEY RANGE`) and key order serve the tables that pgbench and
-pg_restore load first and key afterwards. A duplicate among the rows
-refuses it; the log keeps it as the key it is, a rollback undoes it, and
-replicas follow. DROP CONSTRAINT drops an integer key too, unless a
-foreign key needs it, and a rollback brings it back whole.
-`REFERENCES table` without columns references the primary key, whatever
-its width, and the information schema reports `PRIMARY KEY` with the
-key's name.
+`table_pkey`, as PostgreSQL names it). `ALTER TABLE ... ADD [CONSTRAINT
+name] PRIMARY KEY (columns)` checks that the table has no primary key
+and no NULLs in the columns, and makes them NOT NULL (undone with the
+change); DROP CONSTRAINT removes such a key and leaves the columns NOT
+NULL. A key added on one INTEGER or BIGINT column becomes the table's
+integer key, as CREATE TABLE makes it: its map reads the rows by key, so
+point lookups, ranges (`ADAPTIVE PRIMARY KEY RANGE`) and key order serve
+the tables that pgbench and pg_restore load first and key afterwards. A
+duplicate among the rows refuses it; the log keeps it as the key it is,
+a rollback undoes it, and replicas follow. DROP CONSTRAINT drops an
+integer key too, unless a foreign key needs it, and a rollback brings it
+back whole. `REFERENCES table` without columns references the primary
+key, whatever its width, and the information schema reports `PRIMARY
+KEY` with the key's name.
 
-`ON CONFLICT (columns)` names the integer key or any UNIQUE constraint or
-UNIQUE index over exactly those columns, in any order; `DO UPDATE` without
-a target uses the primary key. As in PostgreSQL, rows with NULL in the
-target never conflict, and another key the row violates is an error.
+`ON CONFLICT (columns)` names the integer key or any UNIQUE constraint
+or UNIQUE index over exactly those columns, in any order; `DO UPDATE`
+without a target uses the primary key. As in PostgreSQL, rows with NULL
+in the target never conflict, and another key the row violates is an
+error. `ON CONFLICT ON CONSTRAINT name` names the primary key
+(`table_pkey` unless named) or a UNIQUE constraint; a CHECK or FOREIGN
+KEY constraint there is refused (42809), an unknown name too (42704). A
+target may hold expressions, `ON CONFLICT (lower(email))`, for a UNIQUE
+index on one written alike (case, spacing and outer parentheses aside),
+and a WHERE condition, `ON CONFLICT (k) WHERE live`, for a partial
+UNIQUE index with that condition, which a target without it does not
+name (42P10, as PostgreSQL refuses). A collation or operator class after
+a part is read and left aside.
 
 ## Application-time periods and WITHOUT OVERLAPS
 

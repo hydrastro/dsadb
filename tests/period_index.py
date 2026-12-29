@@ -75,7 +75,7 @@ def exercise(kind, period, seed, limit):
                     db.execute(sql % name, *args)
                     outcomes.append(None)
                 except dsadb.Error as error:
-                    outcomes.append(str(error).replace('pk_t', 'pk').replace('pk_u', 'pk'))
+                    outcomes.append(str(error).replace('t_pkey', 'pk').replace('u_pkey', 'pk'))
             check(outcomes[0], outcomes[1], ('write outcome', sql))
 
         def row():

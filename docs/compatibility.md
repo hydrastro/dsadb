@@ -794,7 +794,9 @@ in simple and extended query modes. It starts a disposable server.
 
 - `~~` and `~~*` are LIKE and ILIKE. Their negations are `!~~` and
   `!~~*`. The same operators work inside `OPERATOR(pg_catalog.~~)`
-  and its variants, as used for JDBC metadata patterns.
+  and its variants, as used for JDBC metadata patterns. `x [NOT] LIKE
+  ANY (patterns)` and `ALL`, ILIKE too, test x against each element of
+  an array or each row of a query, NULLs as `= ANY` treats them.
 - `pg_settings`, `SHOW` and `current_setting` report `max_index_keys`
   as the build's column limit.
   For a foreign key, `pg_constraint.conindid` identifies the referenced

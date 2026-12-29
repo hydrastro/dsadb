@@ -164,7 +164,7 @@ EXPAND_CASES = [
      "i.indisprimary  ) result where  result.A_ATTNUM = (result.KEYS).x  ORDER BY result.table_name, "
      "result.pk_name, result.key_seq",
      "table_cat\ttable_schem\ttable_name\tcolumn_name\tkey_seq\tpk_name",
-     ["NULL\tpublic\tea\ta\t1\tpk_ea", "NULL\tpublic\tea\tb\t2\tpk_ea"]),
+     ["NULL\tpublic\tea\ta\t1\tea_pkey", "NULL\tpublic\tea\tb\t2\tea_pkey"]),
     # getIndexInfo's columns.
     ("SELECT tmp.INDEX_NAME, tmp.ORDINAL_POSITION, trim(both '\"' from pg_catalog.pg_get_indexdef(tmp.CI_OID, "
      "tmp.ORDINAL_POSITION, false)) AS COLUMN_NAME FROM (SELECT NOT i.indisunique AS NON_UNIQUE, "
@@ -173,12 +173,12 @@ EXPAND_CASES = [
      "   JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid)   JOIN pg_catalog.pg_class ci ON "
      "(ci.oid = i.indexrelid) WHERE true  AND ct.relname = E'ea') AS tmp ORDER BY NON_UNIQUE, INDEX_NAME, "
      "ORDINAL_POSITION", "index_name\tordinal_position\tcolumn_name",
-     ["pk_ea\t1\ta", "pk_ea\t2\tb", "ea_c\t1\tc", "ea_c\t2\tb", "ea_h\t1\tc"]),
+     ["ea_pkey\t1\ta", "ea_pkey\t2\tb", "ea_c\t1\tc", "ea_c\t2\tb", "ea_h\t1\tc"]),
     # getIndexInfo whole: a btree's columns ascending, a hash index's none.
     (GET_INDEX_INFO, "table_cat\ttable_schem\ttable_name\tnon_unique\tindex_qualifier\tindex_name\ttype\t"
      "ordinal_position\tcolumn_name\tasc_or_desc\tcardinality\tpages\tfilter_condition",
-     ["NULL\tpublic\tea\tFALSE\tNULL\tpk_ea\t3\t1\ta\tA\t0\t1\tNULL",
-      "NULL\tpublic\tea\tFALSE\tNULL\tpk_ea\t3\t2\tb\tA\t0\t1\tNULL",
+     ["NULL\tpublic\tea\tFALSE\tNULL\tea_pkey\t3\t1\ta\tA\t0\t1\tNULL",
+      "NULL\tpublic\tea\tFALSE\tNULL\tea_pkey\t3\t2\tb\tA\t0\t1\tNULL",
       "NULL\tpublic\tea\tTRUE\tNULL\tea_h\t2\t1\tc\tNULL\t0\t1\tNULL",
       "NULL\tpublic\tea\tTRUE\tNULL\tea_c\t3\t1\tc\tA\t0\t1\tNULL",
       "NULL\tpublic\tea\tTRUE\tNULL\tea_c\t3\t2\tb\tA\t0\t1\tNULL"]),

@@ -525,7 +525,7 @@ def rules(folder):
         [("shop", "item", "BASE TABLE"), ("shop", "revenue", "VIEW"), ("shop", "sale", "BASE TABLE")]
     assert db.execute("SELECT constraint_schema, table_name, constraint_name FROM "
                       "information_schema.table_constraints WHERE table_schema = 'shop' ORDER BY 2, 3") == \
-        [("shop", "item", "item_price_check"), ("shop", "item", "pk_item"), ("shop", "sale", "sale_item_id_fkey")]
+        [("shop", "item", "item_pkey"), ("shop", "item", "item_price_check"), ("shop", "sale", "sale_item_id_fkey")]
     assert db.execute("SELECT constraint_schema, unique_constraint_schema FROM "
                       "information_schema.referential_constraints") == [("shop", "shop")]
     assert db.execute("SELECT trigger_schema, trigger_name, event_object_schema, event_object_table "
@@ -541,7 +541,7 @@ def rules(folder):
                       "information_schema.triggers WHERE trigger_name = 'watch'") == [("public", "shop", "item")]
     assert db.execute("SELECT constraint_schema, unique_constraint_schema, unique_constraint_name FROM "
                       "information_schema.referential_constraints WHERE constraint_schema = 'public'") == \
-        [("public", "shop", "pk_item")]
+        [("public", "shop", "item_pkey")]
     db.execute("DROP TABLE pub_ref")
     db.execute("DROP TRIGGER watch")
     db.execute("CREATE SCHEMA types")

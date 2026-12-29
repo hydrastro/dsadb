@@ -815,7 +815,7 @@ typedef struct db_table {
      * snapshot or the live store. on_commit_delete empties it at COMMIT. */
     int temporary, on_commit_delete;
     size_t primary;
-    char *primary_name;            /* The INTEGER primary key's declared name, or NULL: pk_table. */
+    char *primary_name;            /* The INTEGER primary key's declared name, or NULL: table_pkey. */
     char *period_name;             /* The application-time period (PERIOD FOR), or NULL. */
     size_t period_start, period_end;
     db_keymap_t index;             /* Eight-byte signed key -> size_t row position. */
@@ -1165,6 +1165,12 @@ typedef struct db_expr {
     int star_column;
 } db_expr_t;
 #define DB_UNTYPED_LITERAL ((size_t)-2)
+/* The value.zone of a call of format, concat, concat_ws or
+ * json[b]_build_object or _array whose last argument is PostgreSQL's
+ * VARIADIC array: its elements are the arguments (scalar.c). */
+#define DB_VARIADIC_LAST 0x5ead
+#define db_variadic_op(op) ((op) == OP_FORMAT || (op) == OP_CONCAT || (op) == OP_CONCAT_WS || \
+                            (op) == OP_JSONB_BUILD_OBJECT || (op) == OP_JSONB_BUILD_ARRAY)
 /* OP_ELEMENT_AT's value (an INTEGER) over an int2vector column's text. */
 #define DB_VECTOR_TEXT_AT 22
 /* A quoted string's value as a type t: numbers keep their own exactness. */
@@ -4410,6 +4416,9 @@ db_status_t db_statement_new(db_t *db, db_stmt_t **out);
 db_status_t db_parse(db_stmt_t *stmt, const char *sql, size_t size);
 db_status_t db_parse_expression(db_stmt_t *stmt, const char *owner, const char *text, db_expr_t **out);
 size_t db_sql_group_end(const char *text, size_t size);
+/* Whether two expressions are written alike, spacing, case of names and
+ * outer parentheses aside (sql.c). */
+int db_sql_same_text(const char *a, size_t an, const char *b, size_t bn);
 int db_text_mentions(db_stmt_t *stmt, const char *text, const char *name);
 db_status_t db_compile(db_stmt_t *stmt);
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound);
@@ -4664,6 +4673,7 @@ typedef struct db_signature {
     size_t defaults;
     const char *default_text[DB_MAX_COLUMNS];
     size_t default_size[DB_MAX_COLUMNS];
+    size_t variadic;               /* The VARIADIC parameter's position plus one, or 0. */
 } db_signature_t;
 /* pg_language's oid of plpgsql (pg_catalog.c). */
 #define DB_PG_PLPGSQL_OID 13583

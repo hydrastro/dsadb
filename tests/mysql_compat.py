@@ -509,7 +509,7 @@ id	total
 3	5.50
 constraint_name	constraint_type
 fk_user	FOREIGN KEY
-pk_orders	PRIMARY KEY
+orders_pkey	PRIMARY KEY
 standard_again
 4
 OK 1

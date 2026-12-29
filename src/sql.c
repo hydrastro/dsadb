@@ -235,6 +235,9 @@ typedef struct function_def {
     size_t defaults_from;
     size_t default_start[DB_MAX_COLUMNS], default_end[DB_MAX_COLUMNS];
     size_t type_start[DB_MAX_COLUMNS], type_end[DB_MAX_COLUMNS]; /* Each parameter's type's span. */
+    /* PostgreSQL's VARIADIC last parameter, an array: its position plus
+     * one, or 0. A call's arguments from there on are its elements. */
+    size_t variadic;
 } function_def_t;
 static void procedure_signature(parser_t *p, function_def_t *def);
 
@@ -782,6 +785,55 @@ size_t db_sql_group_end(const char *text, size_t size)
         if (p.status != DB_OK || p.token == TK_END) return 0;
         if (p.token == TK_LPAREN) depth++;
         if (p.token == TK_RPAREN && !--depth) return p.end;
+    }
+}
+
+/* Text without the spaces around it or parentheses enclosing it all. */
+static void bare_text(const char **text, size_t *size)
+{
+    for (;;) {
+        while (*size && space((unsigned char)(*text)[0])) { (*text)++; (*size)--; }
+        while (*size && space((unsigned char)(*text)[*size - 1])) (*size)--;
+        if (*size < 2 || (*text)[0] != '(' || db_sql_group_end(*text, *size) != *size) return;
+        (*text)++;
+        *size -= 2;
+    }
+}
+
+/* Whether two expressions are written alike: the same tokens, names
+ * compared as identifiers (an unquoted one folded to lower case), however
+ * they are spaced, and outer parentheses aside. */
+int db_sql_same_text(const char *a, size_t an, const char *b, size_t bn)
+{
+    parser_t x, y;
+    size_t i, xn, yn;
+    const char *xs, *ys;
+    int xf, yf;
+    bare_text(&a, &an);
+    bare_text(&b, &bn);
+    memset(&x, 0, sizeof(x));
+    memset(&y, 0, sizeof(y));
+    x.sql = a;
+    x.size = an;
+    y.sql = b;
+    y.size = bn;
+    for (;;) {
+        advance(&x);
+        advance(&y);
+        if (x.status != DB_OK || y.status != DB_OK || x.token != y.token) return 0;
+        if (x.token == TK_END) return 1;
+        xs = a + x.start;
+        xn = x.end - x.start;
+        ys = b + y.start;
+        yn = y.end - y.start;
+        xf = x.token == TK_NAME && !x.quoted;
+        yf = y.token == TK_NAME && !y.quoted;
+        if (x.token == TK_NAME && x.quoted && xn >= 2 && xs[0] == '"') { xs++; xn -= 2; }
+        if (y.token == TK_NAME && y.quoted && yn >= 2 && ys[0] == '"') { ys++; yn -= 2; }
+        if (xn != yn) return 0;
+        for (i = 0; i < xn; i++)
+            if ((xf ? lower_ascii((unsigned char)xs[i]) : (unsigned char)xs[i]) !=
+                (yf ? lower_ascii((unsigned char)ys[i]) : (unsigned char)ys[i])) return 0;
     }
 }
 
@@ -3693,6 +3745,122 @@ static void sql_json_serialize(parser_t *p, db_expr_t *expr)
 }
 
 static int named_argument(const parser_t *p);
+static void named_separator(parser_t *p);
+
+/* A built-in function's arguments, PostgreSQL's VARIADIC array for those
+ * of any number among them: format (after the format), concat_ws (after
+ * the separator), concat and json[b]_build_object and _array. */
+static void spread_arg_list(parser_t *p, db_expr_t *expr, db_expr_t **tail)
+{
+    size_t fixed;
+    expect(p, TK_LPAREN);
+    while (p->status == DB_OK) {
+        if (keyword(p, "variadic") && !p->quoted && !followed_by(p, TK_COMMA, NULL) &&
+            !followed_by(p, TK_RPAREN, NULL)) {
+            fixed = expr->op == OP_FORMAT || expr->op == OP_CONCAT_WS;
+            if (!db_variadic_op(expr->op) || expr->index != fixed) {
+                p->status = db_fail_state(p->stmt->db, "42883", DB_NOT_FOUND, p->start,
+                                          "the function takes no VARIADIC argument there");
+                return;
+            }
+            advance(p);
+            add_arg(expr, tail, expression(p, 0));
+            expr->value.zone = DB_VARIADIC_LAST;
+            break;
+        }
+        add_arg(expr, tail, expression(p, 0));
+        if (p->status != DB_OK || p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+}
+
+/* Built-in functions that take arguments by name (name => value), as
+ * PostgreSQL's do: their parameters' names, and what one left out is
+ * ('.' needed, 'z' zero, 'f' FALSE, 'j' an empty JSON object). */
+static const struct {
+    const char *function, *names[7], *defaults;
+} named_builtins[] = {
+    { "make_date", {"year", "month", "day"}, "..." },
+    { "make_time", {"hour", "min", "sec"}, "..." },
+    { "make_timestamp", {"year", "month", "mday", "hour", "min", "sec"}, "......" },
+    { "make_timestamptz", {"year", "month", "mday", "hour", "min", "sec", "timezone"}, "......." },
+    { "jsonb_path_exists", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_match", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_query_first", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_query_array", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_exists_tz", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_match_tz", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_query_first_tz", {"target", "path", "vars", "silent"}, "..jf" },
+    { "jsonb_path_query_array_tz", {"target", "path", "vars", "silent"}, "..jf" }
+};
+
+/* The arguments of a built-in function of named_builtins, by position
+ * and then by name; a left-out one before the last given takes its
+ * default. Return 0 for another function. */
+static int builtin_arguments(parser_t *p, db_expr_t *expr, db_expr_t **tail)
+{
+    db_expr_t *given[7];
+    const char *const *names;
+    const char *defaults;
+    char *name;
+    size_t f, at, k, top;
+    int named;
+    for (f = 0; f < sizeof(named_builtins) / sizeof(named_builtins[0]); f++)
+        if (!strcmp(named_builtins[f].function, expr->name)) break;
+    if (f == sizeof(named_builtins) / sizeof(named_builtins[0])) return 0;
+    names = named_builtins[f].names;
+    defaults = named_builtins[f].defaults;
+    memset(given, 0, sizeof(given));
+    named = 0;
+    top = 0;
+    expect(p, TK_LPAREN);
+    for (k = 0; p->status == DB_OK && p->token != TK_RPAREN; k++) {
+        if (named_argument(p)) {
+            name = identifier(p);
+            if (!name) return 1;
+            for (at = 0; at < 7 && names[at] && strcmp(names[at], name); at++) {}
+            if (at == 7 || !names[at]) {
+                p->status = db_fail_state(p->stmt->db, "42883", DB_NOT_FOUND, p->start,
+                                          "the function has no parameter of that name");
+                return 1;
+            }
+            named_separator(p);
+            named = 1;
+        } else if (named) {
+            parse_fail(p, DB_SYNTAX, "a positional argument follows a named one");
+            return 1;
+        } else at = k;
+        if (at >= 7 || !names[at]) { parse_fail(p, DB_SYNTAX, "wrong scalar function argument count"); return 1; }
+        if (given[at]) { parse_fail(p, DB_SYNTAX, "an argument is given twice"); return 1; }
+        given[at] = expression(p, 0);
+        if (!given[at]) return 1;
+        if (at + 1 > top) top = at + 1;
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    for (k = 0; k < top && p->status == DB_OK; k++) {
+        if (!given[k]) {
+            if (defaults[k] == '.') {
+                p->status = db_fail_state(p->stmt->db, "42883", DB_NOT_FOUND, expr->offset,
+                                          "a call leaves out an argument the function needs");
+                return 1;
+            }
+            given[k] = node(p, OP_LITERAL, expr->offset);
+            if (!given[k]) return 1;
+            db_value_clear(&given[k]->value);
+            if (defaults[k] == 'j') {
+                given[k]->value.type = DB_TEXT;
+                given[k]->value.u.basic.text.data = "{}";
+                given[k]->value.u.basic.text.size = 2;
+                given[k]->untyped = 1;
+            } else given[k]->value.type = defaults[k] == 'f' ? DB_BOOLEAN : DB_INTEGER;
+        }
+        add_arg(expr, tail, given[k]);
+    }
+    return 1;
+}
 
 static int scalar_call(parser_t *p, db_expr_t *expr)
 {
@@ -3899,8 +4067,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
                 if (!name) return 1;
                 for (at = 0; at < 7 && strcmp(names[at], name); at++) {}
                 if (at == 7) { parse_fail(p, DB_NOT_FOUND, "make_interval has no argument of that name"); return 1; }
-                expect(p, TK_EQ);
-                expect(p, TK_GT);
+                named_separator(p);
                 named = 1;
             } else if (named) {
                 parse_fail(p, DB_SYNTAX, "a positional argument follows a named one"); return 1;
@@ -4248,7 +4415,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
                 return 1;
             }
         }
-        arg_list(p, expr, &tail);
+        if (!builtin_arguments(p, expr, &tail)) spread_arg_list(p, expr, &tail);
         if (expr->index < funcs[i].lo || expr->index > funcs[i].hi)
             parse_fail(p, DB_SYNTAX, "wrong scalar function argument count");
         if (expr->op >= OP_SQLITE_DATE && expr->op <= OP_SQLITE_STRFTIME) {
@@ -6133,11 +6300,33 @@ static db_expr_t *expression_with(parser_t *p, db_expr_t *first, int minimum)
         offset = p->start;
         advance(p);
         right = NULL;
-        if (op >= OP_EQ && op <= OP_GE && (keyword(p,"any") || keyword(p,"some") || keyword(p,"all"))) {
-            int all;
+        if (((op >= OP_EQ && op <= OP_GE) || op == OP_LIKE || op == OP_ILIKE) &&
+            (keyword(p,"any") || keyword(p,"some") || keyword(p,"all"))) {
+            int all, like;
             all = keyword(p,"all");
+            like = op == OP_LIKE || op == OP_ILIKE;
             look = *p;
             advance(&look);
+            if (look.token == TK_LPAREN && like) {
+                /* x [NOT] LIKE ANY (array | query): each element or row
+                 * a pattern, NOT the test of each (negative, scalar.c). */
+                int query;
+                advance(&look);
+                query = starts_query(&look) || (keyword(&look, "values") && has_set_operator(&look));
+                *p = look;
+                parent = node(p, all ? OP_ALL_ARRAY : OP_ANY_ARRAY, offset);
+                if (!parent) break;
+                parent->value.u.basic.integer = negative ? -(long)op : (long)op;
+                tail = NULL;
+                add_arg(parent, &tail, left);
+                if (query) add_arg(parent, &tail, subquery(p, SOURCE_ARRAY, NULL, OP_EQ, offset));
+                else {
+                    add_arg(parent, &tail, expression(p, 0));
+                    expect(p, TK_RPAREN);
+                }
+                left = parent;
+                continue;
+            }
             if (look.token == TK_LPAREN) {
                 advance(&look);
                 if (starts_query(&look) || (keyword(&look, "values") && has_set_operator(&look))) {
@@ -6885,7 +7074,16 @@ static void function_signature(parser_t *p, function_def_t *def)
     expect(p, TK_LPAREN);
     while (p->status == DB_OK && p->token != TK_RPAREN) {
         if (def->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many function parameters"); return; }
-        take_keyword(p, "in");
+        if (def->variadic) {
+            p->status = db_fail_state(p->stmt->db, "42P13", DB_SYNTAX, p->start,
+                                      "VARIADIC parameter must be the last input parameter");
+            return;
+        }
+        if (!take_keyword(p, "in") && keyword(p, "variadic") && !followed_by(p, TK_COMMA, NULL) &&
+            !followed_by(p, TK_RPAREN, NULL)) {
+            advance(p);
+            def->variadic = def->count + 1;
+        }
         def->names[def->count] = identifier(p);
         if (p->status != DB_OK) return;
         for (i = 0; i < def->count; i++)
@@ -6896,6 +7094,11 @@ static void function_signature(parser_t *p, function_def_t *def)
         column_type(p, &def->types[def->count]);
         def->type_end[def->count] = p->start;
         def->types[def->count].name = def->names[def->count];
+        if (p->status == DB_OK && def->variadic == def->count + 1 && !db_is_collection(def->types[def->count].type)) {
+            p->status = db_fail_state(p->stmt->db, "42P13", DB_TYPE, def->type_start[def->count],
+                                      "VARIADIC parameter must be an array");
+            return;
+        }
         parameter_default(p, def, 1);
         if (p->status != DB_OK) return;
         def->count++;
@@ -7255,6 +7458,7 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         out->deterministic = def->deterministic;
         out->volatility = def->volatility;
         out->plpgsql = def->plpgsql;
+        out->variadic = def->variadic;
         /* A procedure that states none may do anything. */
         out->access = def->access ? def->access : def->procedure ? "MODIFIES SQL DATA" : "CONTAINS SQL";
     }
@@ -7319,6 +7523,7 @@ typedef struct call_args {
     char *names[DB_MAX_COLUMNS];
     size_t count;
     int named;
+    int spread;                    /* f(..., VARIADIC array): the array is the VARIADIC parameter's. */
 } call_args_t;
 
 /* Whether the name token is followed by => or :=: a named argument. */
@@ -7346,6 +7551,12 @@ static void argument_name(parser_t *p, char **names, size_t n)
     if (!names[n]) return;
     for (i = 0; i < n; i++)
         if (names[i] && !strcmp(names[i], names[n])) { parse_fail(p, DB_SYNTAX, "an argument is named twice"); return; }
+    named_separator(p);
+}
+
+/* The => or := after an argument's name. */
+static void named_separator(parser_t *p)
+{
     if (p->token == TK_COLON) advance(p);
     else expect(p, TK_EQ);
     if (p->token == TK_GT && p->sql[p->start - 1] == '=') advance(p);
@@ -7359,10 +7570,17 @@ static void routine_arguments(parser_t *p, db_expr_t *expr, call_args_t *a)
     tail = NULL;
     a->count = 0;
     a->named = 0;
+    a->spread = 0;
     expect(p, TK_LPAREN);
     if (p->token == TK_RPAREN) { advance(p); return; }
     while (p->status == DB_OK) {
         if (a->count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many arguments"); return; }
+        if (a->spread) { parse_fail(p, DB_SYNTAX, "a VARIADIC argument must be the last"); return; }
+        if (keyword(p, "variadic") && !p->quoted && !followed_by(p, TK_COMMA, NULL) &&
+            !followed_by(p, TK_RPAREN, NULL)) {
+            advance(p);
+            a->spread = 1;
+        }
         argument_name(p, a->names, a->count);
         if (p->status != DB_OK) return;
         a->named |= a->names[a->count] != NULL;
@@ -7383,17 +7601,35 @@ static void routine_arguments(parser_t *p, db_expr_t *expr, call_args_t *a)
 static int bind_arguments(parser_t *p, db_expr_t *expr, const function_def_t *def, const char *text,
                           const call_args_t *a)
 {
-    db_expr_t *slots[DB_MAX_COLUMNS], *tail;
+    db_expr_t *slots[DB_MAX_COLUMNS], *tail, *elements;
     db_scope_t scope;
     parser_t d;
-    size_t j, k;
-    if (a->count > def->count) return 0;
+    size_t j, k, count;
+    count = a->count;
+    if (a->spread && (!def->variadic || (!a->names[count - 1] && count != def->variadic) ||
+                      (a->names[count - 1] && strcmp(a->names[count - 1], def->names[def->variadic - 1]))))
+        return 0;
+    elements = NULL;
+    if (def->variadic && !a->spread) {
+        /* f(a, x, y, ...): the VARIADIC parameter's array of x, y, .... */
+        for (k = 0; k < count && !a->names[k]; k++) {}
+        if (k != count || count < def->variadic) return 0;
+        elements = node(p, OP_ARRAY, a->args[def->variadic - 1]->offset);
+        if (!elements) return 1;
+        tail = NULL;
+        for (k = def->variadic - 1; k < count; k++) {
+            a->args[k]->next = NULL;
+            add_arg(elements, &tail, a->args[k]);
+        }
+        count = def->variadic;
+    }
+    if (count > def->count) return 0;
     for (j = 0; j < def->count; j++) slots[j] = NULL;
-    for (k = 0; k < a->count; k++) {
+    for (k = 0; k < count; k++) {
         j = k;
         if (a->names[k]) for (j = 0; j < def->count && strcmp(def->names[j], a->names[k]); j++) {}
         if (j == def->count || slots[j]) return 0;
-        slots[j] = a->args[k];
+        slots[j] = elements && k == count - 1 ? elements : a->args[k];
     }
     for (j = 0; j < def->count; j++)
         if (!slots[j] && (def->defaults_from == DB_NONE || j < def->defaults_from)) return 0;
@@ -7448,6 +7684,8 @@ static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, 
         return NULL;
     }
     if (def->table) { *misfit = 1; return NULL; }
+    /* A VARIADIC function's arguments make its array (bind_arguments). */
+    if (!a && def->variadic) { *misfit = 2; return NULL; }
     if (a && !bind_arguments(p, expr, def, q.sql, a)) { *misfit = 2; return NULL; }
     if (p->status != DB_OK) return NULL;
     if (expr->index != def->count) { *misfit = 2; return NULL; }
@@ -7546,12 +7784,12 @@ static int function_call(parser_t *p, db_expr_t *expr)
     a = (call_args_t *)db_arena_alloc(p->stmt, sizeof(*a));
     if (!a) { p->status = db_alloc_error(p->stmt->db); return 1; }
     a->count = 0;
-    a->named = 0;
+    a->named = a->spread = 0;
     if (p->token == TK_LPAREN) routine_arguments(p, expr, a);
     if (p->status != DB_OK) return 1;
     first = last = NULL;
     tables = 0;
-    for (i = 0; !a->named && i < count; i++) {
+    for (i = 0; !a->named && !a->spread && i < count; i++) {
         call = routine_call(p, expr, entries[i], &misfit, NULL);
         if (p->status != DB_OK) return 1;
         if (!call) {
@@ -12911,6 +13149,73 @@ static void insert_rows(parser_t *p)
 static void conflict_update(parser_t *p);
 static void merge_statement(parser_t *p);
 
+/* A text of the statement's after a two-byte tag, for conflict_columns. */
+static char *tagged_span(parser_t *p, const char *tag, size_t begin, size_t end)
+{
+    char *text;
+    while (end > begin && space((unsigned char)p->sql[end - 1])) end--;
+    text = (char *)db_arena_alloc(p->stmt, end - begin + 3);
+    if (!text) { p->status = db_alloc_error(p->stmt->db); return NULL; }
+    memcpy(text, tag, 2);
+    memcpy(text + 2, p->sql + begin, end - begin);
+    text[end - begin + 2] = '\0';
+    return text;
+}
+
+/* ON CONFLICT's target: ON CONSTRAINT name, or (part, ...) [WHERE
+ * condition] where a part is a column or an expression, with a collation
+ * or an operator class after it. conflict_columns has a column by its
+ * name, an expression as ".e" and its text, the condition (last) as ".w"
+ * and its text, and a constraint as ".c" and its name: no column's name
+ * begins with '.'. conflict_target (plan.c) finds the key they name. */
+static void conflict_target_clause(parser_t *p)
+{
+    char **items, *name;
+    size_t count, begin;
+    items = (char **)db_arena_alloc(p->stmt, (DB_MAX_COLUMNS + 1) * sizeof(char *));
+    if (!items) { p->status = db_alloc_error(p->stmt->db); return; }
+    p->stmt->conflict_columns = items;
+    if (take_keyword(p, "on")) {
+        expect_keyword(p, "constraint");
+        name = identifier(p);
+        if (!name) return;
+        items[0] = (char *)db_arena_alloc(p->stmt, strlen(name) + 3);
+        if (!items[0]) { p->status = db_alloc_error(p->stmt->db); return; }
+        sprintf(items[0], ".c%s", name);
+        p->stmt->conflict_count = 1;
+        return;
+    }
+    expect(p, TK_LPAREN);
+    for (count = 0; p->status == DB_OK; ) {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many conflict target columns"); return; }
+        if (p->token == TK_NAME && !followed_by(p, TK_LPAREN, NULL) && !followed_by(p, TK_DOT, NULL)) {
+            items[count++] = identifier(p);
+        } else {
+            begin = p->start;
+            if (!expression(p, 0)) return;
+            items[count++] = tagged_span(p, ".e", begin, p->token == TK_END ? p->size : p->start);
+        }
+        if (p->status == DB_OK && take_keyword(p, "collate")) {
+            identifier(p);
+            if (p->status == DB_OK && p->token == TK_DOT) { advance(p); identifier(p); }
+        }
+        if (p->status == DB_OK && p->token == TK_NAME) {
+            /* An operator class, [schema.]name. */
+            identifier(p);
+            if (p->status == DB_OK && p->token == TK_DOT) { advance(p); identifier(p); }
+        }
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    if (p->status == DB_OK && take_keyword(p, "where")) {
+        begin = p->start;
+        if (!expression(p, 0)) return;
+        items[count++] = tagged_span(p, ".w", begin, p->token == TK_END ? p->size : p->start);
+    }
+    p->stmt->conflict_count = count;
+}
+
 static void conflict_clause(parser_t *p)
 {
     if (p->status == DB_OK && p->stmt->view_table && keyword(p, "on"))
@@ -12926,11 +13231,7 @@ static void conflict_clause(parser_t *p)
             return;
         }
         expect_keyword(p, "conflict");
-        if (p->token == TK_LPAREN) {
-            p->stmt->conflict_columns = (char **)db_arena_alloc(p->stmt, DB_MAX_COLUMNS * sizeof(char *));
-            if (!p->stmt->conflict_columns) { p->status = db_alloc_error(p->stmt->db); return; }
-            p->stmt->conflict_count = name_list(p, p->stmt->conflict_columns, "conflict target", NULL);
-        }
+        if (p->token == TK_LPAREN || keyword(p, "on")) conflict_target_clause(p);
         expect_keyword(p, "do");
         if (take_keyword(p, "nothing")) p->stmt->skip_conflict = 1;
         else conflict_update(p);

@@ -391,7 +391,7 @@ SELECT 'back';
     check(out, "             Table \"public.customers\"\n Column |  Type   | Collation | Nullable | Default \n"
                "--------+---------+-----------+----------+---------\n id     | integer |           | not null | \n"
                " name   | text    |           | not null | \n city   | text    |           |          | 'Rome'\n"
-               "Indexes:\n    \"pk_customers\" PRIMARY KEY, btree (id)\n"
+               "Indexes:\n    \"customers_pkey\" PRIMARY KEY, btree (id)\n"
                "    \"customers_name_key\" UNIQUE CONSTRAINT, btree (name)\n\n", "\\d")
     rc, out, err = shell(db, "-c", "\\d nope")
     check((rc, err), (0, "Did not find any relation named \"nope\".\n"), "\\d of nothing")

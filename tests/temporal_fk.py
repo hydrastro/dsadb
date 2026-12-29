@@ -350,11 +350,11 @@ def fixed_cases(dsadb, work):
     q("DELETE FROM c WHERE cid = 3")
     # Referencing the primary key without naming its columns.
     q("ALTER TABLE c ADD CONSTRAINT c_fk FOREIGN KEY (pid, PERIOD valid) REFERENCES p")
-    texts = dict(q("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('c_fk', 'pk_p')"))
+    texts = dict(q("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('c_fk', 'p_pkey')"))
     check(texts.get("c_fk") == "FOREIGN KEY (pid, PERIOD valid) REFERENCES p(id, PERIOD valid)", texts)
-    check(texts.get("pk_p") == "PRIMARY KEY (id, valid WITHOUT OVERLAPS)", texts)
+    check(texts.get("p_pkey") == "PRIMARY KEY (id, valid WITHOUT OVERLAPS)", texts)
     # The referenced key cannot go while the constraint uses it.
-    raises(lambda: q("ALTER TABLE p DROP CONSTRAINT pk_p"), ("referenced", "foreign key", "depend"))
+    raises(lambda: q("ALTER TABLE p DROP CONSTRAINT p_pkey"), ("referenced", "foreign key", "depend"))
     # A gap in the parent fails its delete; the deleted part of a parent
     # used by no child does not.
     raises(lambda: q("DELETE FROM p FOR PORTION OF valid FROM %s TO %s WHERE id = 1" % (lit(9), lit(11))),

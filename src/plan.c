@@ -6358,7 +6358,7 @@ static void default_constraint_name(char *base, const char *table, char **column
     size_t j, length, room;
     table = db_bare_name(table);
     if (!strcmp(kind, "pk")) {
-        sprintf(base, "pk_%.56s", table);
+        sprintf(base, "%.54s_pkey", table);
         return;
     }
     sprintf(base, "%.24s", table);
@@ -6373,15 +6373,58 @@ static void default_constraint_name(char *base, const char *table, char **column
     strcat(base, kind);
 }
 
-/* ON CONFLICT (columns) names the INTEGER primary key or a UNIQUE map
- * over exactly those columns. DO UPDATE without it takes the primary key. */
+/* Whether a hidden key column's expression or condition is the text. */
+static int written_as(const db_text_t *part, const char *text)
+{
+    return part->data && text && db_sql_same_text(part->data, part->size, text, strlen(text));
+}
+
+/* ON CONFLICT ON CONSTRAINT name: the primary key or a UNIQUE constraint. */
+static db_status_t conflict_constraint(db_stmt_t *s, const char *name)
+{
+    db_table_t *t;
+    db_unique_t *u;
+    char pk[72], message[200];
+    size_t i;
+    t = s->table;
+    if (t->primary != DB_NONE) {
+        db_primary_name(t, pk);
+        if (!strcmp(pk, name)) {
+            s->conflict_unique = 0;
+            return DB_OK;
+        }
+    }
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+        u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
+        if (u->index || strcmp(u->name, name)) continue;
+        if (u->overlaps)
+            return db_fail_state(s->db, "0A000", DB_CONSTRAINT, 0,
+                                 "ON CONFLICT is not supported with a WITHOUT OVERLAPS constraint");
+        s->conflict_unique = i + 1;
+        return DB_OK;
+    }
+    if (db_has_constraint(t, name))
+        return db_fail_state(s->db, "42809", DB_CONSTRAINT, 0,
+                             "constraint in ON CONFLICT clause has no associated index");
+    sprintf(message, "constraint \"%.63s\" for table \"%.63s\" does not exist", name, db_bare_name(t->name));
+    return db_fail_state(s->db, "42704", DB_NOT_FOUND, 0, message);
+}
+
+/* ON CONFLICT's target (conflict_columns, sql.c) names the INTEGER primary
+ * key or a UNIQUE map whose key is exactly its columns and expressions:
+ * an expression matches a key's written alike, and a UNIQUE index with a
+ * WHERE condition is one only for a target with that condition. DO UPDATE
+ * without a target takes the primary key. */
 static db_status_t conflict_target(db_stmt_t *s)
 {
     db_table_t *t;
     db_unique_t *u;
     db_column_t *column;
+    db_text_t expr, condition;
     unsigned char wanted[DB_MAX_COLUMNS];
-    size_t i, j, k;
+    const char *item, *where, *exprs[DB_MAX_COLUMNS];
+    size_t i, j, k, m, plain, expr_count, covered;
+    int matched;
     t = s->table;
     if (!s->conflict_count) {
         u = db_unique_primary(t);
@@ -6393,28 +6436,53 @@ static db_status_t conflict_target(db_stmt_t *s)
         return DB_OK;
     }
     memset(wanted, 0, sizeof(wanted));
+    where = NULL;
+    plain = expr_count = 0;
     for (j = 0; j < s->conflict_count; j++) {
+        item = s->conflict_columns[j];
+        if (item[0] == '.' && item[1] == 'c') return conflict_constraint(s, item + 2);
+        if (item[0] == '.' && item[1] == 'w') { where = item + 2; continue; }
+        if (item[0] == '.' && item[1] == 'e') { exprs[expr_count++] = item + 2; continue; }
         for (k = 0; k < ds_vec_size(&t->columns); k++) {
             column = (db_column_t *)ds_vec_at(&t->columns, k);
-            if (!strcmp(column->name, s->conflict_columns[j])) break;
+            if (!strcmp(column->name, item) && !db_hidden_column(column)) break;
         }
         if (k == ds_vec_size(&t->columns)) return db_fail(s->db, DB_NOT_FOUND, 0, "unknown conflict target column");
+        if (!wanted[k]) plain++;
         wanted[k] = 1;
     }
-    if (s->conflict_count == 1 && t->primary != DB_NONE && wanted[t->primary]) {
+    if (plain == 1 && !expr_count && t->primary != DB_NONE && wanted[t->primary]) {
         s->conflict_unique = 0;
         return DB_OK;
     }
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
-        if (u->count != s->conflict_count || u->overlaps) continue;
-        for (j = 0; j < u->count && wanted[u->columns[j]]; j++) {}
-        if (j == u->count) {
+        if (u->overlaps) continue;
+        matched = 1;
+        covered = 0;
+        for (j = 0; j < u->count && matched; j++) {
+            column = (db_column_t *)ds_vec_at(&t->columns, u->columns[j]);
+            if (!db_hidden_column(column)) {
+                matched = wanted[u->columns[j]];
+                covered++;
+                continue;
+            }
+            /* An index's expression, or the TRUE of its condition. */
+            if (db_index_hidden_part(t, u->columns[j], &expr, &condition)) {
+                for (m = 0; m < expr_count && !written_as(&expr, exprs[m]); m++) {}
+                matched = m < expr_count;
+                covered++;
+            }
+            if (matched && condition.data && !written_as(&condition, where)) matched = 0;
+            if (!expr.data && !condition.data) matched = 0;
+        }
+        if (matched && covered == plain + expr_count) {
             s->conflict_unique = i + 1;
             return DB_OK;
         }
     }
-    return db_fail(s->db, DB_CONSTRAINT, 0, "no PRIMARY KEY or UNIQUE constraint matches the conflict target");
+    return db_fail_state(s->db, "42P10", DB_CONSTRAINT, 0,
+                         "there is no unique or exclusion constraint matching the ON CONFLICT specification");
 }
 
 /* Resolve UNIQUE columns and name the constraints table_col_key. */

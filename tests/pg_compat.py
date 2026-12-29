@@ -550,7 +550,7 @@ def jdbc_keys(dsadb):
          "AND p.attrelid=con.confrelid AND p.attnum=con.confkey[pos.n] "
          "AND f.attrelid=con.conrelid AND f.attnum=con.conkey[pos.n] ORDER BY con.conname, pos.n",
          [("fk_ab", "pk_pp", "x", "a", 1, "c", "r"), ("fk_ab", "pk_pp", "y", "b", 2, "c", "r"),
-          ("fk_c", "uq_pp", "z", "c", 1, "a", "a"), ("fk_v", "pk_single_key", "id", "v", 1, "a", "a")])
+          ("fk_c", "uq_pp", "z", "c", 1, "a", "a"), ("fk_v", "single_key_pkey", "id", "v", 1, "a", "a")])
     case(db, "SELECT q.a[0], q.a[1], q.a[3] FROM (SELECT confkey AS a FROM pg_constraint WHERE conname='fk_ab') q",
          [(None, 1, None)])
     case(db, "SELECT (ARRAY[1])[2]", "position out of range")
@@ -633,7 +633,7 @@ def replica_identity(dsadb, cli, work):
     case(db, "DROP INDEX ri_a", [])
     case(db, catalog, [("other", "n", None), ("plain", "f", None), ("ri2", "n", None)])
     case(db, "ALTER TABLE ri2 REPLICA IDENTITY DEFAULT", [])
-    case(db, "SELECT pg_get_replica_identity_index('ri2'::regclass)::regclass", [("pk_ri2",)])
+    case(db, "SELECT pg_get_replica_identity_index('ri2'::regclass)::regclass", [("ri2_pkey",)])
     case(db, "DROP TABLE plain", [])
     case(db, catalog, [("other", "n", None), ("ri2", "d", None)])
     db.close()
@@ -1449,6 +1449,93 @@ def out_parameters(dsadb):
     db.close()
 
 
+def conflict_targets(dsadb):
+    """ON CONFLICT ON CONSTRAINT name (PostgreSQL's table_pkey for a
+    primary key), a target of index expressions and one with a WHERE
+    condition for a partial UNIQUE index, as PostgreSQL 17 reads them."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE u (id int PRIMARY KEY, email text UNIQUE, n int DEFAULT 0)", [])
+    case(db, "SELECT conname FROM pg_constraint WHERE conrelid = 'u'::regclass ORDER BY 1",
+         [("u_email_key",), ("u_pkey",)])
+    case(db, "INSERT INTO u (id, email) VALUES (1, 'a@x') ON CONFLICT ON CONSTRAINT u_pkey DO UPDATE "
+             "SET n = u.n + 1", [])
+    case(db, "INSERT INTO u (id, email) VALUES (1, 'a@x') ON CONFLICT ON CONSTRAINT u_pkey DO UPDATE "
+             "SET n = u.n + 1", [])
+    case(db, "INSERT INTO u (id, email) VALUES (2, 'a@x') ON CONFLICT ON CONSTRAINT u_email_key DO NOTHING", [])
+    case(db, "SELECT id, n FROM u", [(1, 1)])
+    case(db, "INSERT INTO u VALUES (2, 'b') ON CONFLICT ON CONSTRAINT nope DO NOTHING",
+         'constraint "nope" for table "u" does not exist')
+    case(db, "CREATE UNIQUE INDEX u_lower ON u (lower(email))", [])
+    case(db, "INSERT INTO u (id, email) VALUES (3, 'A@X') ON CONFLICT (lower(email)) DO UPDATE SET n = u.n + 10",
+         [])
+    case(db, "INSERT INTO u (id, email) VALUES (3, 'A@X') ON CONFLICT ((LOWER( \"email\" ))) DO UPDATE "
+             "SET n = u.n + 10", [])
+    case(db, "SELECT id, email, n FROM u", [(1, "a@x", 21)])
+    case(db, "INSERT INTO u (id, email) VALUES (3, 'A@X') ON CONFLICT (upper(email)) DO NOTHING",
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+    case(db, "CREATE TABLE w (id int, k int, live bool)", [])
+    case(db, "CREATE UNIQUE INDEX w_k ON w (k) WHERE live", [])
+    case(db, "INSERT INTO w VALUES (1, 5, true)", [])
+    case(db, "INSERT INTO w VALUES (2, 5, true) ON CONFLICT (k) WHERE live DO UPDATE SET id = excluded.id", [])
+    case(db, "INSERT INTO w VALUES (3, 5, true) ON CONFLICT (k) DO NOTHING",
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+    case(db, "INSERT INTO w VALUES (4, 5, false) ON CONFLICT (k) WHERE live DO NOTHING", [])
+    case(db, "SELECT * FROM w ORDER BY id", [(2, 5, True), (4, 5, False)])
+    case(db, "CREATE TABLE c (a int, b int CHECK (b > 0), CONSTRAINT c_ab UNIQUE (a, b))", [])
+    case(db, "INSERT INTO c VALUES (1, 1) ON CONFLICT ON CONSTRAINT c_b_check DO NOTHING",
+         "constraint in ON CONFLICT clause has no associated index")
+    case(db, "INSERT INTO c VALUES (1, 1) ON CONFLICT (b, a) DO NOTHING", [])
+    case(db, "INSERT INTO c VALUES (1, 1) ON CONFLICT ON CONSTRAINT c_ab DO UPDATE SET b = 2 RETURNING *", [(1, 2)])
+    case(db, "CREATE TABLE k2 (a int, b text, PRIMARY KEY (a, b))", [])
+    case(db, "INSERT INTO k2 VALUES (1, 'x') ON CONFLICT ON CONSTRAINT k2_pkey DO NOTHING", [])
+    case(db, "INSERT INTO k2 VALUES (1, 'x') ON CONFLICT ON CONSTRAINT k2_pkey DO NOTHING", [])
+    case(db, "ALTER TABLE k2 DROP CONSTRAINT k2_pkey", [])
+    case(db, "SELECT count(*) FROM k2", [(1,)])
+    db.close()
+
+
+def variadic_calls(dsadb):
+    """Named arguments of built-in functions, LIKE ANY and ALL of an
+    array or a query, and VARIADIC: a function's VARIADIC parameter and
+    VARIADIC arrays in calls of it and of format, concat, concat_ws and
+    json_build_object. Results PostgreSQL 17's."""
+    db = dsadb.connect()
+    case(db, "SELECT make_interval(days => 3)::text, make_interval(years := 1)::text, "
+             "make_date(year => 2024, month => 2, day => 3)", [("3 days", "1 year", "2024-02-03")])
+    case(db, "SELECT jsonb_path_query_array('[1,2,3]', '$[*] ? (@ > $min)', vars => '{\"min\": 1}')::text, "
+             "jsonb_path_exists('{\"a\": 1}', '$.b.c', silent => true), "
+             "jsonb_path_match('{\"a\": 1}', '$.a == 1', silent => true)", [("[2, 3]", False, True)])
+    case(db, "SELECT make_date(year => 2024, day => 3)", "a call leaves out an argument the function needs")
+    case(db, "SELECT 'abc' LIKE ANY (ARRAY['x%', 'a%']), 'abc' ILIKE ALL (ARRAY['A%', '%C']), "
+             "'abc' NOT LIKE ANY (ARRAY['a%', 'b%']), 'abc' NOT LIKE ALL (ARRAY['a%', 'b%'])",
+         [(True, True, True, False)])
+    case(db, "SELECT 'abc' LIKE ANY (ARRAY[NULL, 'z']), 'abc' LIKE ANY (ARRAY[NULL, 'a%']), "
+             "'abc' LIKE ALL (ARRAY[]::text[]), 'abc' LIKE ANY (SELECT 'a%')", [(None, True, True, True)])
+    case(db, "SELECT x FROM (VALUES ('apple'), ('banana'), ('cherry')) v(x) WHERE x LIKE ANY "
+             "(ARRAY['%an%', 'ch%']) ORDER BY 1", [("banana",), ("cherry",)])
+    case(db, "CREATE FUNCTION vsum(VARIADIC xs int[]) RETURNS int LANGUAGE sql AS $$ SELECT sum(x)::int "
+             "FROM unnest(xs) x $$", [])
+    case(db, "SELECT vsum(1, 2, 3), vsum(VARIADIC ARRAY[4, 5]), vsum(7), vsum(VARIADIC xs => ARRAY[1, 2])",
+         [(6, 9, 7, 3)])
+    case(db, "CREATE FUNCTION joinall(sep text, VARIADIC parts text[]) RETURNS text LANGUAGE plpgsql AS $$ "
+             "BEGIN RETURN array_to_string(parts, sep); END $$", [])
+    case(db, "SELECT joinall('-', 'a', 'b', 'c'), joinall(',', VARIADIC ARRAY['x', 'y']), joinall('+', 'solo')",
+         [("a-b-c", "x,y", "solo")])
+    case(db, "SELECT pg_get_function_arguments(oid), provariadic = 23 FROM pg_proc WHERE proname = 'vsum'",
+         [("VARIADIC xs integer[]", True)])
+    case(db, "CREATE FUNCTION bad(VARIADIC a int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
+         "VARIADIC parameter must be an array")
+    case(db, "SELECT format('%s|%s', VARIADIC ARRAY[1, 2]), format('x', VARIADIC NULL::text[]), "
+             "concat(VARIADIC ARRAY['b', NULL, 'c']), concat(VARIADIC NULL::text[]), "
+             "concat_ws(',', VARIADIC ARRAY[1, NULL, 3])", [("1|2", "x", "bc", None, "1,3")])
+    case(db, "SELECT jsonb_build_object(VARIADIC ARRAY['a', '1', 'b', '2'])::text, "
+             "jsonb_build_array(VARIADIC ARRAY[1, 2, 3])::text", [('{"a": "1", "b": "2"}', "[1, 2, 3]")])
+    case(db, "SELECT json_build_object(VARIADIC ARRAY['a', 'b', 'c'])",
+         "argument list must have even number of elements")
+    case(db, "SELECT concat(VARIADIC 'x')", "VARIADIC argument must be an array")
+    db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -1840,6 +1927,8 @@ def main():
         computed_defaults(dsadb, work)
         statement_forms(dsadb, work)
         out_parameters(dsadb)
+        conflict_targets(dsadb)
+        variadic_calls(dsadb)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

@@ -148,7 +148,7 @@ class Temporal:
         if any(r[2] >= r[3] for r in rows):
             return ["must start before it ends"]
         found = []
-        for key, name in ((0, "pk_t"), (1, "t_n_key")):
+        for key, name in ((0, "t_pkey"), (1, "t_n_key")):
             groups = collections.defaultdict(list)
             for r in rows:
                 if r[key] is not None:
@@ -244,13 +244,13 @@ def fixed(library):
          "PRIMARY KEY (id, validity WITHOUT OVERLAPS))", [])
     case("SELECT * FROM information_schema.periods", [("dsadb", "public", "c", "validity", "vf", "vt")])
     case("SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'c'",
-         [("pk_c", "PRIMARY KEY")])
+         [("c_pkey", "PRIMARY KEY")])
     case("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'c'",
          [("id", "NO"), ("vf", "NO"), ("vt", "NO"), ("amount", "YES")])
     case("INSERT INTO c VALUES (1, TIMESTAMP '2020-01-01 00:00:00', TIMESTAMP '2020-01-01 12:00:00', 1), "
          "(1, TIMESTAMP '2020-01-01 12:00:00', TIMESTAMP '2020-01-02 00:00:00', 2)", [])
     case("INSERT INTO c VALUES (1, TIMESTAMP '2020-01-01 11:59:59', TIMESTAMP '2020-01-01 12:00:00', 3)",
-         "overlapping periods of one key violate PRIMARY KEY constraint pk_c")
+         "overlapping periods of one key violate PRIMARY KEY constraint c_pkey")
     case("INSERT INTO c VALUES (1, TIMESTAMP '2020-01-03 00:00:00', TIMESTAMP '2020-01-03 00:00:00', 3)",
          "period validity must start before it ends")
     case("INSERT INTO c VALUES (1, NULL, TIMESTAMP '2020-01-03 00:00:00', 3)", "NOT NULL constraint failed")
@@ -337,7 +337,7 @@ def fixed(library):
     case("CREATE TABLE refs (room INTEGER REFERENCES booking)", "a foreign key cannot reference a WITHOUT OVERLAPS key")
     case("CREATE TABLE refs (room INTEGER REFERENCES booking (room))", "not a PRIMARY KEY or UNIQUE constraint")
     case("INSERT INTO booking VALUES (1, DATE '2020-01-01', DATE '2020-01-02') ON CONFLICT (room) DO NOTHING",
-         "no PRIMARY KEY or UNIQUE constraint matches the conflict target")
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
     case("INSERT INTO booking VALUES (1, DATE '2020-01-01', DATE '2020-01-02') ON CONFLICT DO UPDATE SET room = 2",
          "DO UPDATE needs a conflict target or a primary key")
     case("INSERT INTO booking VALUES (1, DATE '2020-01-01', DATE '2020-01-03') ON CONFLICT DO NOTHING",

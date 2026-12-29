@@ -1890,6 +1890,13 @@ static db_status_t proc_rows(db_t *db, db_table_t *view)
         v[5] = real(100.0);
         v[6] = real(sig->table ? 1000.0 : 0.0);
         v[7] = integer(0);
+        if (sig->variadic) {
+            /* provariadic: the VARIADIC array's element type. */
+            db_column_t element;
+            element = sig->types[sig->variadic - 1];
+            element.type = db_element_type(element.type);
+            v[7] = integer(db_pg_type_oid(&element, &typmod));
+        }
         v[8] = text("-");
         v[9] = text(sig->procedure ? "p" : "f");
         v[10] = v[11] = boolean(0);
@@ -2032,6 +2039,7 @@ static db_status_t function_text(db_t *db, long oid, int result, char *out, size
             if (i) strcat(out, ", ");
             if (sig->procedure && sig->modes[i] == 2) strcat(out, "OUT ");
             if (sig->procedure && sig->modes[i] == 3) strcat(out, "INOUT ");
+            if (sig->variadic == i + 1) strcat(out, "VARIADIC ");
             if (sig->names[i][0] && !db_unnamed_parameter(sig->names[i], i)) {
                 put_ident(out, sig->names[i]);
                 strcat(out, " ");

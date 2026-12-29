@@ -219,7 +219,7 @@ def partial_unique(dsadb):
     case(db, "INSERT INTO p VALUES (7, 'B', TRUE)", "duplicate key violates UNIQUE constraint p_lower")
     case(db, "INSERT INTO p VALUES (0, 'B', TRUE)", [])
     case(db, "SELECT index_name, column_name, ordinal_position FROM information_schema.indexes "
-             "WHERE table_name = 'p' AND index_name <> 'pk_p' ORDER BY 1, 3",
+             "WHERE table_name = 'p' AND index_name <> 'p_pkey' ORDER BY 1, 3",
          [("p_live", "code", 1), ("p_lower", None, 1)])
     shown = db.execute("SHOW CREATE TABLE p")[0][1]
     check('CREATE UNIQUE INDEX "p_live" ON "p" (code) WHERE NOT gone' in shown, True, shown)

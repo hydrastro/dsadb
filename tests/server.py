@@ -1205,10 +1205,10 @@ def catalog(psycopg, program, root):
                 "WHERE conrelid = 'orders'::regclass ORDER BY contype, conname"),
               [("orders_total_check", "c", "CHECK (total >= 0)"),
                ("orders_customer_fkey", "f", "FOREIGN KEY (customer) REFERENCES customers(id) ON DELETE CASCADE"),
-               ("pk_orders", "p", "PRIMARY KEY (id)")], "pg_constraint")
+               ("orders_pkey", "p", "PRIMARY KEY (id)")], "pg_constraint")
         check(q("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'customers' ORDER BY 1"),
               [("customers_email_key", "CREATE UNIQUE INDEX customers_email_key ON customers USING btree (email)"),
-               ("pk_customers", "CREATE UNIQUE INDEX pk_customers ON customers USING btree (id)")], "pg_indexes")
+               ("customers_pkey", "CREATE UNIQUE INDEX customers_pkey ON customers USING btree (id)")], "pg_indexes")
         check(q("SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = 'customers'::regclass"),
               [("CURRENT_DATE",)], "pg_attrdef")
         check(q("SELECT obj_description('customers'::regclass, 'pg_class'), "
@@ -1254,7 +1254,7 @@ def catalog(psycopg, program, root):
             "\\dt": ["customers | table", "orders    | table"],
             "\\d": ["big_orders | view", "tickets    | sequence"],
             "\\d customers": ['Table "public.customers"', "email   | character varying(100)",
-                               '"pk_customers" PRIMARY KEY, btree (id)', "Referenced by:",
+                               '"customers_pkey" PRIMARY KEY, btree (id)', "Referenced by:",
                                'TABLE "orders" CONSTRAINT "orders_customer_fkey"'],
             "\\d orders": ["Check constraints:", '"orders_total_check" CHECK (total >= 0)',
                             "Foreign-key constraints:", '"orders_customer" btree (customer)'],
@@ -2997,7 +2997,7 @@ def pg_dump_round_trip(program, root):
         check(run.returncode, 0, run.stderr)
         dumped = subprocess.run([pg_dump, "-p", str(first.port)] + base, capture_output=True, text=True, timeout=60)
         check(dumped.returncode, 0, dumped.stderr)
-        for piece in ("CREATE TABLE public.t", "ADD CONSTRAINT pk_t PRIMARY KEY (id)", "FOREIGN KEY (t_id)",
+        for piece in ("CREATE TABLE public.t", "ADD CONSTRAINT t_pkey PRIMARY KEY (id)", "FOREIGN KEY (t_id)",
                       "ADD GENERATED ALWAYS AS IDENTITY", "CREATE VIEW public.v AS", "COMMENT ON COLUMN public.t.name",
                       "setval('public.s', 5, true)", "CREATE FUNCTION public.add1(x integer)", "COPY public.t"):
             check(piece in dumped.stdout, True, ("pg_dump wrote", piece))

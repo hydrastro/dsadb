@@ -104,6 +104,18 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
     size_t i, first;
     int type, test, actual;
     op = ins->op;
+    if (ins->value.zone == DB_VARIADIC_LAST && db_variadic_op(op)) {
+        /* f(..., VARIADIC array): the array's elements, of any type. */
+        actual = (int)args[ins->index - 1].u.basic.integer;
+        if (actual != DB_NULL && actual != DB_UNKNOWN && !db_is_collection(actual))
+            return db_fail_state(s->db, "42804", DB_TYPE, ins->offset, "VARIADIC argument must be an array");
+        if (op == OP_FORMAT || op == OP_CONCAT_WS) {
+            actual = (int)args[0].u.basic.integer;
+            if (actual != DB_TEXT && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
+        }
+        *out = op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY ? DB_JSONB : DB_TEXT;
+        return DB_OK;
+    }
     if (op == OP_COLLATE || op == OP_ENUM) {
         /* COLLATE applies to character strings (11.4, 6.31), and an
          * enumerated type's labels are strings. */
@@ -1375,6 +1387,37 @@ static db_status_t zoned_as_local(db_stmt_t *stmt, const db_instruction_t *ins, 
     return db_zone_from_local(stmt->db, out, db_session_minutes_for(stmt->db, out), ins->offset, out);
 }
 
+/* f(..., VARIADIC array): f of the arguments before the array and its
+ * elements. A NULL array is no elements to format, and NULL otherwise. */
+static db_status_t spread_call(db_stmt_t *stmt, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
+{
+    db_instruction_t one;
+    db_value_t *elements, *all;
+    size_t fixed, count;
+    db_status_t status;
+    fixed = ins->index - 1;
+    if (args[fixed].type == DB_NULL && ins->op != OP_FORMAT) return DB_OK;
+    status = db_collection_unpack(stmt->db, &args[fixed], &elements, &count);
+    if (status != DB_OK) return status;
+    all = (db_value_t *)db_alloc(stmt->db, (fixed + count + 1) * sizeof(*all));
+    if (!all) {
+        db_free(stmt->db, elements);
+        return db_alloc_error(stmt->db);
+    }
+    if (fixed) memcpy(all, args, fixed * sizeof(*all));
+    if (count) memcpy(all + fixed, elements, count * sizeof(*all));
+    one = *ins;
+    one.index = fixed + count;
+    one.value.zone = 0;
+    if (ins->op == OP_JSONB_BUILD_OBJECT && count % 2)
+        status = db_fail_state(stmt->db, "22023", DB_TYPE, ins->offset,
+                               "argument list must have even number of elements");
+    else status = db_scalar(stmt, &one, all, out);
+    db_free(stmt->db, all);
+    db_free(stmt->db, elements);
+    return status;
+}
+
 db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
                       const db_value_t *args, db_value_t *out)
 {
@@ -1386,6 +1429,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     db = stmt->db;
     op = ins->op;
     db_value_clear(out);
+    if (ins->value.zone == DB_VARIADIC_LAST && db_variadic_op(op)) return spread_call(stmt, ins, args, out);
     if (reads_local_time(op))
         for (i = 0; i < ins->index; i++)
             if (db_has_zone(args[i].type)) return zoned_as_local(stmt, ins, args, out);
@@ -1675,7 +1719,21 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
             db_value_clear(&test);
             if (args[0].type == DB_NULL || elements[i].type == DB_NULL) unknown = 1;
             else {
-                status = db_apply(db, (db_op_t)ins->value.u.basic.integer, args, &elements[i], ins->offset, &test);
+                long test_op;
+                test_op = ins->value.u.basic.integer;
+                if (test_op < 0 || test_op == OP_LIKE || test_op == OP_ILIKE) {
+                    /* x [NOT] LIKE ANY (patterns): negative for NOT. */
+                    db_instruction_t one;
+                    db_value_t pair[2];
+                    one = *ins;
+                    one.op = (db_op_t)(test_op < 0 ? -test_op : test_op);
+                    one.index = 2;
+                    pair[0] = args[0];
+                    pair[1] = elements[i];
+                    status = collated_like(stmt, &one, pair, &test);
+                    if (status == DB_OK && test_op < 0 && test.type == DB_BOOLEAN)
+                        test.u.basic.integer = !test.u.basic.integer;
+                } else status = db_apply(db, (db_op_t)test_op, args, &elements[i], ins->offset, &test);
                 if (status != DB_OK) break;
                 if (test.type == DB_NULL) unknown = 1;
                 else if (test.u.basic.integer == wanted) break;

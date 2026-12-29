@@ -224,14 +224,11 @@ db_status_t db_check_overlaps(db_t *db, size_t mark)
     return status;
 }
 
-/* The INTEGER primary key's name: declared, or pk_table. */
+/* The INTEGER primary key's name: declared, or table_pkey as PostgreSQL names it. */
 void db_primary_name(const db_table_t *t, char *out)
 {
     if (t->primary_name) strcpy(out, t->primary_name);
-    else {
-        strcpy(out, "pk_");
-        strcat(out, db_bare_name(t->name));
-    }
+    else sprintf(out, "%.54s_pkey", db_bare_name(t->name));
 }
 
 /* The integrity check: each map holds exactly the keys of the stored rows. */

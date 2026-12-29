@@ -5891,7 +5891,7 @@ static void test_constraint_changes(void)
     expect_error(db, "INSERT INTO p VALUES (3, 30, 5)", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CONSTRAINT big CHECK (v > 5)", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CONSTRAINT pv CHECK (v > 0)", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE p ADD CONSTRAINT pk_p CHECK (v > 0)", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p ADD CONSTRAINT p_pkey CHECK (v > 0)", DB_CONSTRAINT);
     /* A CHECK's subquery (F671) is checked over the rows there are. */
     expect_error(db, "ALTER TABLE p ADD CHECK (v > (SELECT 1000))", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p ADD CHECK (v)", DB_TYPE);
@@ -5899,7 +5899,7 @@ static void test_constraint_changes(void)
     expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(u, v)", DB_CONSTRAINT);
     execute(db, "INSERT INTO c VALUES (3, 9, NULL)");
     expect_error(db, "ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p", DB_CONSTRAINT);
-    expect_error(db, "ALTER TABLE p DROP CONSTRAINT pk_p", DB_CONSTRAINT);
+    expect_error(db, "ALTER TABLE p DROP CONSTRAINT p_pkey", DB_CONSTRAINT);
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT missing", DB_NOT_FOUND);
     expect_error(db, "ALTER TABLE p DROP CONSTRAINT pu CASCADE", DB_SYNTAX);
     execute(db, "ALTER TABLE p DROP CONSTRAINT IF EXISTS missing");
@@ -6742,9 +6742,9 @@ static void test_deferred_constraints(void)
     execute(db, "SET CONSTRAINTS ALL DEFERRED");
     execute(db, "INSERT INTO b VALUES (6, 6)");
     execute(db, "COMMIT");
-    expect_error(db, "BEGIN; SET CONSTRAINTS pk_a DEFERRED", DB_SYNTAX);
+    expect_error(db, "BEGIN; SET CONSTRAINTS a_pkey DEFERRED", DB_SYNTAX);
     execute(db, "BEGIN");
-    expect_error(db, "SET CONSTRAINTS pk_a DEFERRED", DB_NOT_FOUND);
+    expect_error(db, "SET CONSTRAINTS a_pkey DEFERRED", DB_NOT_FOUND);
     execute(db, "ROLLBACK");
     scalar(db, "SELECT CAST(COUNT(*) AS INT) FROM a", DB_INTEGER, 3);
     /* A failed allocation during the COMMIT check rolls back too. */

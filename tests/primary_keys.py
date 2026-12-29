@@ -155,13 +155,13 @@ def fixed(library):
     nullable = "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = '%s'"
     # Declarations.
     case("CREATE TABLE t (a INTEGER, b TEXT, c DATE, PRIMARY KEY (b, a))", [])
-    case(constraints % "t", [("pk_t", "PRIMARY KEY")])
-    case(keys % "t", [("pk_t", "b", 1), ("pk_t", "a", 2)])
+    case(constraints % "t", [("t_pkey", "PRIMARY KEY")])
+    case(keys % "t", [("t_pkey", "b", 1), ("t_pkey", "a", 2)])
     case(nullable % "t", [("a", "NO"), ("b", "NO"), ("c", "YES")])
     case("INSERT INTO t VALUES (1, 'x', NULL), (2, 'x', NULL), (1, 'y', NULL)", [])
-    case("INSERT INTO t VALUES (1, 'x', NULL)", "duplicate key violates PRIMARY KEY constraint pk_t")
+    case("INSERT INTO t VALUES (1, 'x', NULL)", "duplicate key violates PRIMARY KEY constraint t_pkey")
     case("INSERT INTO t VALUES (NULL, 'x', NULL)", "NOT NULL constraint failed")
-    case("UPDATE t SET a = 2 WHERE b = 'x' AND a = 1", "duplicate key violates PRIMARY KEY constraint pk_t")
+    case("UPDATE t SET a = 2 WHERE b = 'x' AND a = 1", "duplicate key violates PRIMARY KEY constraint t_pkey")
     case("UPDATE t SET a = a + 10", [])
     case("SELECT a, b FROM t ORDER BY b, a", [(11, "x"), (12, "x"), (11, "y")])
     case("CREATE TABLE d (day DATE CONSTRAINT days PRIMARY KEY, note TEXT)", [])
@@ -180,7 +180,7 @@ def fixed(library):
     case("CREATE TABLE wide (%s, k TEXT, PRIMARY KEY (k))" % many, "too many UNIQUE constraints")
     case("CREATE TABLE wide (%s, k INTEGER PRIMARY KEY)" % many, [])
     case("CREATE TABLE dec (k DECIMAL(6, 2) PRIMARY KEY)", [])
-    case("INSERT INTO dec VALUES (1.5), (1.50)", "PRIMARY KEY constraint pk_dec")
+    case("INSERT INTO dec VALUES (1.5), (1.50)", "PRIMARY KEY constraint dec_pkey")
     for sql, error in [
             ("CREATE TABLE bad (a INTEGER PRIMARY KEY, b TEXT PRIMARY KEY)", "multiple primary keys"),
             ("CREATE TABLE bad (a TEXT, PRIMARY KEY (a), PRIMARY KEY (a))", "multiple primary keys"),
@@ -203,7 +203,7 @@ def fixed(library):
     case("INSERT INTO child VALUES ('x', 11), (NULL, 99)", [])
     case("INSERT INTO child VALUES ('x', 99)", "violates foreign key")
     case("SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints "
-         "WHERE constraint_name LIKE 'child%'", [("child_b_a_fkey", "pk_t")])
+         "WHERE constraint_name LIKE 'child%'", [("child_b_a_fkey", "t_pkey")])
     case("CREATE TABLE narrow (a INTEGER REFERENCES t)", "foreign key and primary key widths differ")
     case("CREATE TABLE keyless (a INTEGER)", [])
     case("CREATE TABLE narrow (a INTEGER REFERENCES keyless)", "referenced table has no primary key")
@@ -213,13 +213,13 @@ def fixed(library):
     case("DELETE FROM t WHERE a = 11 AND b = 'x'", [])
     case("SELECT * FROM child", [(None, 99)])
     # Dropping and adding a primary key.
-    case("ALTER TABLE t DROP CONSTRAINT pk_t", "a foreign key references this PRIMARY KEY")
+    case("ALTER TABLE t DROP CONSTRAINT t_pkey", "a foreign key references this PRIMARY KEY")
     case("DROP TABLE child", [])
-    case("ALTER TABLE t DROP CONSTRAINT pk_t", [])
+    case("ALTER TABLE t DROP CONSTRAINT t_pkey", [])
     case(constraints % "t", [])
     case(nullable % "t", [("a", "NO"), ("b", "NO"), ("c", "YES")])
     case("INSERT INTO t VALUES (12, 'x', NULL)", [])
-    case("ALTER TABLE t ADD PRIMARY KEY (a, b)", "PRIMARY KEY constraint pk_t")
+    case("ALTER TABLE t ADD PRIMARY KEY (a, b)", "PRIMARY KEY constraint t_pkey")
     case("DELETE FROM t WHERE a = 12 AND b = 'x' AND c IS NULL AND ROW_ID() = (SELECT MAX(ROW_ID()) FROM t)", [])
     case("ALTER TABLE t ALTER COLUMN c SET DEFAULT DATE '2000-01-01'", [])
     case("ALTER TABLE t ADD CONSTRAINT tk PRIMARY KEY (c)", "primary key column c contains NULL values")
@@ -239,12 +239,12 @@ def fixed(library):
     case("ROLLBACK", [])
     case(nullable % "t", [("a", "NO"), ("b", "NO"), ("c", "YES")])
     case("ALTER TABLE t ADD PRIMARY KEY (a, b)", [])
-    case(constraints % "t", [("pk_t", "PRIMARY KEY")])
+    case(constraints % "t", [("t_pkey", "PRIMARY KEY")])
     case("ALTER TABLE t ALTER COLUMN b DROP NOT NULL", "primary key columns are NOT NULL")
     case("ALTER TABLE t ALTER COLUMN c DROP NOT NULL", [])
     case("ALTER TABLE t ADD PRIMARY KEY (zz)", "unknown PRIMARY KEY column")
     case("ALTER TABLE t ADD PRIMARY KEY (a, a)", "duplicate PRIMARY KEY column")
-    case("ALTER TABLE t ADD CONSTRAINT pk_t UNIQUE (c)", "duplicate constraint name")
+    case("ALTER TABLE t ADD CONSTRAINT t_pkey UNIQUE (c)", "duplicate constraint name")
     # The table's own INTEGER key drops as any key does (refs_n holds this
     # one), and comes back with a rollback.
     case("ALTER TABLE n DROP CONSTRAINT n_key", "a foreign key references this PRIMARY KEY")
@@ -266,12 +266,12 @@ def fixed(library):
     case("INSERT INTO u VALUES (1, 5, 'q', 0) ON CONFLICT (id) DO UPDATE SET n = 7", [])
     case("SELECT * FROM u ORDER BY id", [(1, 1, "x", 7), (2, None, "y", 0), (3, None, "y", 0)])
     case("INSERT INTO u VALUES (4, 1, 'x', 0) ON CONFLICT (a) DO UPDATE SET n = 1",
-         "no PRIMARY KEY or UNIQUE constraint matches the conflict target")
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
     case("INSERT INTO u VALUES (4, 1, 'x', 0) ON CONFLICT (a, b, n) DO UPDATE SET n = 1",
-         "no PRIMARY KEY or UNIQUE constraint matches the conflict target")
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
     case("INSERT INTO u VALUES (4, 1, 'x', 0) ON CONFLICT (nope) DO NOTHING", "unknown conflict target column")
     case("INSERT INTO u VALUES (1, 1, 'x', 0) ON CONFLICT (id, a) DO UPDATE SET n = 1",
-         "no PRIMARY KEY or UNIQUE constraint matches the conflict target")
+         "there is no unique or exclusion constraint matching the ON CONFLICT specification")
     case("CREATE TABLE free (a INTEGER, b INTEGER)", [])
     case("INSERT INTO free VALUES (1, 1) ON CONFLICT DO UPDATE SET b = 2",
          "DO UPDATE needs a conflict target or a primary key")
@@ -316,12 +316,12 @@ def live(library):
                     "ALTER TABLE c ADD CONSTRAINT c_key PRIMARY KEY (k)"]:
             assert e.run(sql) == [], sql
         state = e.run(checks)
-        assert state == [("a", "pk_a", "PRIMARY KEY"), ("b", "b_id", "PRIMARY KEY"),
+        assert state == [("a", "a_pkey", "PRIMARY KEY"), ("b", "b_id", "PRIMARY KEY"),
                          ("c", "c_key", "PRIMARY KEY")], state
         for step in range(3):
             reopen()
             assert e.run(checks) == state
-            expect(e, "INSERT INTO a VALUES (1, 'p')", "PRIMARY KEY constraint pk_a")
+            expect(e, "INSERT INTO a VALUES (1, 'p')", "PRIMARY KEY constraint a_pkey")
             expect(e, "INSERT INTO c VALUES (NULL, 2)", "NOT NULL constraint failed")
             expect(e, "INSERT INTO c VALUES ('k', 2)", "PRIMARY KEY constraint c_key")
             assert e.run("INSERT INTO c VALUES ('k', 3) ON CONFLICT (k) DO UPDATE SET v = c.v + excluded.v") == []
