@@ -996,6 +996,15 @@ undo, TRUNCATE, VACUUM and column changes, rebuilt when a database opens,
 and listed in `information_schema.table_constraints` and
 `key_column_usage`. Columns in a UNIQUE constraint cannot be dropped.
 
+As in PostgreSQL, a table's UNIQUE or PRIMARY KEY constraint, and a
+UNIQUE index, may name covering columns, `UNIQUE (a) INCLUDE (b, c)`:
+they stay outside the key, which alone is unique, and the default name
+joins them too (`t_a_b_c_key`, a repeated name numbered as `b1`).
+`pg_get_constraintdef`, `pg_index` (`indnatts`, `indkey`),
+`pg_get_indexdef` and dumps show them. As every column of a row is at
+hand, they make no read faster here; a plain index's INCLUDE columns are
+checked and not kept.
+
 ## MERGE
 
 ```sql

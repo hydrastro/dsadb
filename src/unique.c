@@ -57,12 +57,21 @@ db_status_t db_unique_violation(db_t *db, const db_unique_t *u)
 db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
                           size_t count, int flags)
 {
+    return db_unique_add_including(db, t, name, columns, count, NULL, 0, flags);
+}
+
+db_status_t db_unique_add_including(db_t *db, db_table_t *t, const char *name, const size_t *columns,
+                                    size_t count, const size_t *include, size_t include_count, int flags)
+{
     db_unique_t *u;
     db_status_t status;
     u = (db_unique_t *)db_calloc(db, 1, sizeof(*u));
     if (!u) return db_alloc_error(db);
     u->count = count;
     memcpy(u->columns, columns, count * sizeof(*columns));
+    if (include_count > DB_MAX_COLUMNS) include_count = DB_MAX_COLUMNS;
+    if (include_count) memcpy(u->include, include, include_count * sizeof(*include));
+    u->include_count = include_count;
     u->nulls_not_distinct = flags & 1;
     u->index = (flags >> 1) & 1;
     u->primary = (flags >> 2) & 1;
@@ -953,6 +962,7 @@ int db_unique_uses(const db_table_t *t, size_t column)
     for (i = 0; i < ds_vec_size(&t->uniques); i++) {
         u = *(db_unique_t **)ds_vec_at((ds_vec_t *)&t->uniques, i);
         for (j = 0; j < u->count; j++) if (u->columns[j] == column) return 1;
+        for (j = 0; j < u->include_count; j++) if (u->include[j] == column) return 1;
     }
     return 0;
 }
@@ -966,5 +976,7 @@ void db_unique_shift(db_table_t *t, size_t column, int delta)
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         for (j = 0; j < u->count; j++)
             if (u->columns[j] >= column + (delta < 0)) u->columns[j] = (size_t)((long)u->columns[j] + delta);
+        for (j = 0; j < u->include_count; j++)
+            if (u->include[j] >= column + (delta < 0)) u->include[j] = (size_t)((long)u->include[j] + delta);
     }
 }

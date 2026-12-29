@@ -414,6 +414,10 @@ typedef struct db_unique {
     int collated;
     unsigned long stat_scans;      /* pg_stat_user_indexes: probes of this key. */
     double stat_last_scan;
+    /* INCLUDE (columns): a covering key's other columns, outside the key,
+     * kept to show and dump (a row keeps every column at hand anyway). */
+    size_t include[DB_MAX_COLUMNS];
+    size_t include_count;
 } db_unique_t;
 /* Put a unique constraint's collations on the key cells of a probe. */
 void db_unique_tag(const db_unique_t *u, db_value_t *key);
@@ -1938,6 +1942,11 @@ typedef struct db_unique_def {
      * secondary index), 2 a UNIQUE INDEX or KEY (a UNIQUE index). */
     int index_kind;
     int method;                    /* An index's USING: DB_METHOD_*. */
+    /* INCLUDE (columns) of a UNIQUE or PRIMARY KEY constraint or a UNIQUE
+     * index: their names, then their columns. */
+    char *include[DB_MAX_COLUMNS];
+    size_t include_index[DB_MAX_COLUMNS];
+    size_t include_count;
 } db_unique_def_t;
 
 /* MERGE runs one query, `source LEFT JOIN target ON condition`, whose
@@ -5339,6 +5348,10 @@ int db_schema_edit(db_kind_t kind);
 int db_column_edit(db_kind_t kind);
 db_status_t db_unique_add(db_t *db, db_table_t *t, const char *name, const size_t *columns,
                           size_t count, int flags);
+/* The same with INCLUDE columns, flag 64 (DB_UNIQUE_INCLUDE) when any. */
+db_status_t db_unique_add_including(db_t *db, db_table_t *t, const char *name, const size_t *columns,
+                                    size_t count, const size_t *include, size_t include_count, int flags);
+#define DB_UNIQUE_INCLUDE 64
 db_unique_t *db_unique_primary(const db_table_t *t);
 size_t *db_unique_find(db_unique_t *u, const db_value_t *row);
 int db_has_overlaps(const db_table_t *t);

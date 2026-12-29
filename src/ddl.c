@@ -219,6 +219,14 @@ static void put_columns(db_sql_text_t *b, const db_table_t *t, const size_t *col
     db_sql_put(b, ")");
 }
 
+/* A key's " INCLUDE (columns)", when it has any. */
+static void put_include(db_sql_text_t *b, const db_table_t *t, const db_unique_t *u)
+{
+    if (!u->include_count) return;
+    db_sql_put(b, " INCLUDE ");
+    put_columns(b, t, u->include, u->include_count);
+}
+
 static int expression_index(const db_table_t *t, const size_t *columns, size_t count)
 {
     size_t i;
@@ -537,6 +545,7 @@ static db_status_t table_ddl(db_t *db, const char *key, const db_table_t *t, db_
             put_name(b, t->period_name);
             db_sql_put(b, " WITHOUT OVERLAPS)");
         } else put_columns(b, t, u->columns, u->count);
+        put_include(b, t, u);
         if (u->deferrable) db_sql_put(b, u->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
     }
     for (i = 0; i < ds_vec_size(&t->checks); i++) {
@@ -609,6 +618,7 @@ indexes:
         db_sql_put(b, " ");
         status = put_index_parts(db, b, t, u->name, u->columns, u->count, 0);
         if (status != DB_OK) return status;
+        put_include(b, t, u);
         if (u->nulls_not_distinct) db_sql_put(b, " NULLS NOT DISTINCT");
         if (!(parts & DB_DDL_TABLE)) db_sql_put(b, ";\n");
     }

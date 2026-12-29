@@ -3227,9 +3227,10 @@ static db_status_t journal_create(db_stmt_t *s, db_change_t *change, int journal
                      db_alloc_error(s->db);
             if (status == DB_OK) ds_vec_push(&change->table->indexes, &ix);
         } else
-        status = db_unique_add(s->db, change->table, u->name, u->index, u->count,
-                               u->nulls_not_distinct | (u->primary << 2) | (u->overlaps ? 8 : 0) |
-                               (u->index_kind == 2 ? 2 : 0) | (u->deferrable << 4) | (u->initially_deferred << 5));
+        status = db_unique_add_including(s->db, change->table, u->name, u->index, u->count, u->include_index,
+                                         u->include_count, u->nulls_not_distinct | (u->primary << 2) |
+                                         (u->overlaps ? 8 : 0) | (u->index_kind == 2 ? 2 : 0) |
+                                         (u->deferrable << 4) | (u->initially_deferred << 5));
         if (status != DB_OK && !s->insert_source) {
             ds_rh_map_remove(&s->db->catalog, &change->table->name, NULL);
             db_table_destroy(s->db, change->table);
@@ -7794,6 +7795,7 @@ static db_status_t cascade_column(db_stmt_t *stmt)
         db_unique_t *u;
         u = *(db_unique_t **)ds_vec_at(&t->uniques, i);
         for (uses = 0, j = 0; j < u->count; j++) if (u->columns[j] == column) uses = 1;
+        for (j = 0; j < u->include_count; j++) if (u->include[j] == column) uses = 1;
         if (!uses || u->primary) continue;
         record = push_change(db);
         if (!record) { status = db_alloc_error(db); break; }

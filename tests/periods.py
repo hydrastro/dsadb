@@ -539,7 +539,8 @@ def corrupt(library):
             (b"\x02ku\x08", b"\x02ku\x0a"),              # WITHOUT OVERLAPS on an index
             (b"\x02ku\x08", b"\x02ku\x0e"),              # ... and the primary key
             (b"\x02ku\x08", b"\x02ku\x18"),              # ... DEFERRABLE
-            (b"\x02ku\x08", b"\x02ku\x48"),              # an unknown flag
+            (b"\x02ku\x08", b"\x02ku\x48"),              # INCLUDE columns past the table
+            (b"\x02ku\x08", b"\x02ku\x88"),              # an unknown flag
             (b"\x00\x00\x01\x20\x02ku", b"\x00\x00\x01\x60\x02ku"),  # an unknown section
         ]
         for old, new in variants:

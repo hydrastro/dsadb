@@ -262,6 +262,15 @@ Neither goes with bit 1 (an index). A deferrable PRIMARY KEY on one
 INTEGER column is stored as a UNIQUE entry with bits 2 and 4. Older
 readers reject both bits.
 
+### INCLUDE columns of UNIQUE keys
+
+Bit 6 of a UNIQUE entry's flag byte (table records and WAL tag 13) marks
+a key with INCLUDE columns: after its column positions come a count byte
+(1 to 64) and the INCLUDE columns' positions, each below the table width
+(they may repeat, and may be key columns too). A PRIMARY KEY on one
+INTEGER column with INCLUDE columns is stored as a UNIQUE entry with bits
+2 and 6. Older readers reject the bit.
+
 ### Deferrable foreign keys (0.63.0)
 
 Bit 7 of a foreign key's action byte (in table records and WAL tag 13)

@@ -248,6 +248,8 @@ typedef struct relation {
     db_text_t expression, predicate;
     size_t expression_at;          /* The one expression key, if present. */
     int nulls_not_distinct;
+    const size_t *include;          /* INCLUDE columns, after the key's (pg_index's indnatts). */
+    size_t include_count;
     long table_oid;
     const db_index_t *ix;           /* A secondary index's own: its method and structures. */
     const db_unique_t *u;           /* A UNIQUE index's or key's own. */
@@ -319,6 +321,8 @@ static void index_at(db_table_t *t, size_t k, relation_t *r)
         r->columns = u->columns;
         r->count = u->count;
         r->nulls_not_distinct = u->nulls_not_distinct;
+        r->include = u->include;
+        r->include_count = u->include_count;
     } else {
         db_index_t *ix;
         ix = *(db_index_t **)ds_vec_at(&t->indexes, k - ds_vec_size(&t->uniques));
@@ -484,6 +488,22 @@ static long method_oid(const relation_t *r)
     return oids[r->ix ? r->ix->options.method : DB_METHOD_BTREE];
 }
 
+/* An index's " INCLUDE (columns)", as pg_get_indexdef writes it. */
+static void include_text(db_sql_text_t *b, const relation_t *r)
+{
+    char name[320];
+    size_t i;
+    if (!r->include_count) return;
+    db_sql_put(b, " INCLUDE (");
+    for (i = 0; i < r->include_count; i++) {
+        if (i) db_sql_put(b, ", ");
+        name[0] = '\0';
+        put_ident(name, column_name(r->table, r->include[i]));
+        db_sql_put(b, name);
+    }
+    db_sql_put(b, ")");
+}
+
 /* Preserve the parts as written even for long expressions. */
 static db_status_t index_definition(db_t *db, const relation_t *r, char **out)
 {
@@ -526,11 +546,13 @@ static db_status_t index_definition(db_t *db, const relation_t *r, char **out)
             db_sql_put(&b, db_vector_metric_name(r->ix->options.metric));
         }
         db_sql_put(&b, ")");
+        include_text(&b, r);
         if (r->predicate.data) {
             db_sql_put(&b, " WHERE ");
             db_sql_add(&b, r->predicate.data, r->predicate.size);
         }
     }
+    if (parts) include_text(&b, r);
     db_free(db, parts);
     if (r->nulls_not_distinct) db_sql_put(&b, " NULLS NOT DISTINCT");
     if (r->ix) {
@@ -636,6 +658,10 @@ static void constraint_definition(const constraint_t *c, char *out, size_t capac
         column_list(c->table, c->index.columns, c->index.count, out);
         if (c->index.u && c->index.u->overlaps && c->table->period_name)
             period_suffix(out, c->table->period_name, " WITHOUT OVERLAPS)");
+        if (c->index.include_count) {
+            strcat(out, " INCLUDE ");
+            column_list(c->table, c->index.include, c->index.include_count, out);
+        }
         if (c->index.u && c->index.u->deferrable)
             strcat(out, c->index.u->initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE");
     } else if (c->type == 'f') {
@@ -1505,7 +1531,8 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         nulls(v, 21);
         v[0] = integer(r.oid);
         v[1] = integer(r.table_oid);
-        v[2] = v[3] = integer((long)r.count);
+        v[2] = integer((long)(r.count + r.include_count));
+        v[3] = integer((long)r.count);
         v[4] = boolean(r.unique);
         v[5] = boolean(r.nulls_not_distinct);
         v[6] = boolean(r.primary);
@@ -1518,6 +1545,8 @@ static db_status_t index_rows(db_t *db, db_table_t *view)
         key[0] = '\0';
         for (i = 0; i < r.count; i++)
             sprintf(key + strlen(key), i ? " %ld" : "%ld", i == r.expression_at ? 0L : attnum(r.table, r.columns[i]));
+        for (i = 0; i < r.include_count && r.count + i < DB_MAX_COLUMNS; i++)
+            sprintf(key + strlen(key), " %ld", attnum(r.table, r.include[i]));
         v[15] = text(key);
         /* indcollation, indclass and indoption: a 0 for each key column
          * (no collation or operator class of PostgreSQL's; ascending, as

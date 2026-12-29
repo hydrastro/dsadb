@@ -2794,6 +2794,82 @@ def deferrable_keys(dsadb, cli, work):
     db.close()
 
 
+def include_keys(dsadb, cli, work):
+    """UNIQUE and PRIMARY KEY constraints and UNIQUE indexes with INCLUDE
+    (columns), as PostgreSQL's dumps write covering keys: the key alone is
+    unique, the names PostgreSQL 17 makes, pg_get_constraintdef, pg_index
+    and pg_get_indexdef, after a reopening, a checkpoint and a dump."""
+    def state(db, sql, code, text=None):
+        try:
+            db.execute(sql)
+            raise AssertionError(sql)
+        except dsadb.Error as e:
+            check(e.sqlstate, code, sql)
+            if text:
+                check(text in str(e), True, (sql, str(e)))
+    path = os.path.join(work, "include_keys")
+    db = dsadb.connect(live=path)
+    q = db.execute
+    q("CREATE TABLE u (a integer, b integer, c text, d integer, UNIQUE (a) INCLUDE (b), "
+      "CONSTRAINT u_pk PRIMARY KEY (c) INCLUDE (a, b), UNIQUE NULLS NOT DISTINCT (b, a) INCLUDE (c, d))")
+    q("CREATE TABLE w2 (a integer, b integer, UNIQUE (a, b) INCLUDE (b))")
+    q("CREATE TABLE v (id integer, x integer, y integer, PRIMARY KEY (id) INCLUDE (x))")
+    q("ALTER TABLE v ADD CONSTRAINT v_y UNIQUE (y) INCLUDE (y)")
+    q("ALTER TABLE v ADD UNIQUE (y) INCLUDE (x)")
+    q("CREATE UNIQUE INDEX vx ON v (x) INCLUDE (y, id)")
+    q("INSERT INTO u VALUES (1, 1, 'x', 1), (2, 1, 'y', 1)")
+    state(db, "INSERT INTO u VALUES (1, 2, 'z', 2)", "23505", "u_a_b_key")
+    state(db, "ALTER TABLE v ADD UNIQUE (y) INCLUDE (nope)", "42703", 'column "nope" named in key does not exist')
+    state(db, "CREATE INDEX ON v (y) INCLUDE (nope)", "42703", 'column "nope" does not exist')
+    state(db, "CREATE TABLE bad (a integer UNIQUE INCLUDE (a))", "42601")
+    catalogs = [
+        ("SELECT conname, conkey, contype, pg_get_constraintdef(oid) FROM pg_constraint "
+         "WHERE conrelid IN ('u'::regclass, 'w2'::regclass, 'v'::regclass) ORDER BY conname",
+         [("u_a_b_key", [1], "u", "UNIQUE (a) INCLUDE (b)"),
+          ("u_b_a_c_d_key", [2, 1], "u", "UNIQUE NULLS NOT DISTINCT (b, a) INCLUDE (c, d)"),
+          ("u_pk", [3], "p", "PRIMARY KEY (c) INCLUDE (a, b)"),
+          ("v_pkey", [1], "p", "PRIMARY KEY (id) INCLUDE (x)"),
+          ("v_y", [3], "u", "UNIQUE (y) INCLUDE (y)"),
+          ("v_y_x_key", [3], "u", "UNIQUE (y) INCLUDE (x)"),
+          ("w2_a_b_b1_key", [1, 2], "u", "UNIQUE (a, b) INCLUDE (b)")]),
+        ("SELECT c.relname, i.indnatts, i.indnkeyatts, i.indkey::text FROM pg_index i "
+         "JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid IN ('u'::regclass, 'v'::regclass) ORDER BY 1",
+         [("u_a_b_key", 2, 1, "1 2"), ("u_b_a_c_d_key", 4, 2, "2 1 3 4"), ("u_pk", 3, 1, "3 1 2"),
+          ("v_pkey", 2, 1, "1 2"), ("v_y", 2, 1, "3 3"), ("v_y_x_key", 2, 1, "3 2"), ("vx", 3, 1, "2 3 1")]),
+        ("SELECT indexname, indexdef FROM pg_indexes WHERE indexname IN ('u_b_a_c_d_key', 'vx') ORDER BY 1",
+         [("u_b_a_c_d_key", "CREATE UNIQUE INDEX u_b_a_c_d_key ON u USING btree (b, a) INCLUDE (c, d) "
+                            "NULLS NOT DISTINCT"),
+          ("vx", "CREATE UNIQUE INDEX vx ON v USING btree (x) INCLUDE (y, id)")]),
+        ("SELECT constraint_name, column_name FROM information_schema.key_column_usage WHERE table_name = 'u' "
+         "ORDER BY 1, ordinal_position", [("u_a_b_key", "a"), ("u_b_a_c_d_key", "b"), ("u_b_a_c_d_key", "a"),
+                                          ("u_pk", "c")])]
+    for sql, want in catalogs:
+        case(db, sql, want)
+    db.close()
+    # Kept by the store's log, its checkpoint and its dump.
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    state(db, "INSERT INTO u VALUES (2, 9, 'q', 3)", "23505", "u_a_b_key")
+    case(db, "CHECKPOINT", [])
+    db.close()
+    db = dsadb.connect(live=path)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    db.close()
+    out = subprocess.run([cli, path, "--dump"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check(out.returncode, 0, out.stderr)
+    check('UNIQUE ("a") INCLUDE ("b")' in out.stdout, True, out.stdout)
+    check('PRIMARY KEY ("id") INCLUDE ("x")' in out.stdout, True, out.stdout)
+    restored = os.path.join(work, "include_keys_restored")
+    load_out = subprocess.run([cli, restored], input=out.stdout, capture_output=True, text=True)
+    check(load_out.returncode, 0, load_out.stdout + load_out.stderr)
+    db = dsadb.connect(live=restored)
+    for sql, want in catalogs:
+        case(db, sql, want)
+    db.close()
+
+
 def main():
     dsadb = load(sys.argv[1])
     cli = sys.argv[2]
@@ -2837,6 +2913,7 @@ def main():
         input_checks(dsadb)
         newer_functions(dsadb)
         deferrable_keys(dsadb, cli, work)
+        include_keys(dsadb, cli, work)
         parameter_defaults(dsadb)
         drivers(dsadb)
         jdbc_keys(dsadb)

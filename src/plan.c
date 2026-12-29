@@ -6634,14 +6634,57 @@ static db_status_t conflict_target(db_stmt_t *s)
                          "there is no unique or exclusion constraint matching the ON CONFLICT specification");
 }
 
+/* A key's INCLUDE names: each a column of columns (repeated, or a key
+ * column too, as PostgreSQL allows), 42703 for another (what PostgreSQL
+ * says for a constraint's, or for an index's). */
+static db_status_t include_columns(db_stmt_t *s, db_unique_def_t *u, const ds_vec_t *columns, int constraint)
+{
+    size_t i, k;
+    char message[120];
+    for (i = 0; i < u->include_count; i++) {
+        for (k = 0; k < ds_vec_size(columns); k++)
+            if (!strcmp(((const db_column_t *)ds_vec_at((ds_vec_t *)columns, k))->name, u->include[i])) break;
+        if (k == ds_vec_size(columns)) {
+            sprintf(message, constraint ? "column \"%.63s\" named in key does not exist" :
+                    "column \"%.63s\" does not exist", u->include[i]);
+            return db_fail_state(s->db, "42703", DB_NOT_FOUND, u->offset, message);
+        }
+        u->include_index[i] = k;
+    }
+    return DB_OK;
+}
+
+/* The names a key's default name joins: its columns', then its INCLUDE
+ * columns', a name already there numbered (PostgreSQL's b1, b2). */
+static size_t key_name_parts(db_stmt_t *s, const db_unique_def_t *u, char **parts)
+{
+    char numbered[80], *name;
+    size_t i, j, n;
+    unsigned long k;
+    for (n = 0; n < u->count; n++) parts[n] = u->columns[n];
+    for (i = 0; i < u->include_count && n < DB_MAX_COLUMNS; i++) {
+        name = u->include[i];
+        for (k = 1; name; k++) {
+            for (j = 0; j < n && strcmp(parts[j], name); j++) {}
+            if (j == n) break;
+            sprintf(numbered, "%.63s%lu", u->include[i], k);
+            name = db_arena_copy(s, numbered, strlen(numbered));
+        }
+        if (!name) break;
+        parts[n++] = name;
+    }
+    return n;
+}
+
 /* Resolve UNIQUE columns and name the constraints table_col_key. */
 static db_status_t create_uniques(db_stmt_t *s)
 {
     db_unique_def_t *u;
     db_column_t *column;
-    char base[64], name[64];
-    size_t i, j, k, n;
+    char base[64], name[64], *parts[DB_MAX_COLUMNS];
+    size_t i, j, k, n, parts_count;
     unsigned long suffix;
+    db_status_t status;
     for (i = 0; i < ds_vec_size(&s->unique_defs); i++) {
         u = (db_unique_def_t *)ds_vec_at(&s->unique_defs, i);
         for (j = 0; j < u->count; j++) {
@@ -6658,6 +6701,9 @@ static db_status_t create_uniques(db_stmt_t *s)
                                    u->index_kind == 1 ? "duplicate index column" : "duplicate UNIQUE column");
             u->index[j] = k;
         }
+        status = include_columns(s, u, &s->columns, 1);
+        if (status != DB_OK) return status;
+        parts_count = key_name_parts(s, u, parts);
         if (u->index_kind) {
             /* MySQL's index names belong to their table; here indexes
              * share one name space, so a taken name gets a number. */
@@ -6685,7 +6731,7 @@ static db_status_t create_uniques(db_stmt_t *s)
                 return db_fail(s->db, DB_CONSTRAINT, u->offset, "duplicate constraint name");
             continue;
         }
-        default_constraint_name(base, s->table_name, u->columns, u->count, u->primary ? "pk" : "key");
+        default_constraint_name(base, s->table_name, parts, parts_count, u->primary ? "pk" : "key");
         n = strlen(base);
         strcpy(name, base);
         for (suffix = 1; constraint_name_taken(s, name, ds_vec_size(&s->unique_defs)); suffix++) {
@@ -6859,13 +6905,17 @@ static db_status_t compile_index(db_stmt_t *s)
     if (s->index_unique ? ds_vec_size(&t->uniques) == DB_MAX_UNIQUES : ds_vec_size(&t->indexes) == DB_MAX_INDEXES)
         return db_fail(s->db, DB_LIMIT, def->offset, "too many indexes on the table");
     status = alter_columns_index(s, def->columns, def->index, def->count, def->offset, "index");
+    if (status == DB_OK) status = include_columns(s, def, &t->columns, 0);
     if (status != DB_OK) return status;
     if (def->name) {
         if (index_name_taken(s, def->name) && !s->if_not_exists)
             return db_fail(s->db, DB_CONSTRAINT, def->offset, "index name already exists");
         return DB_OK;
     }
-    default_constraint_name(base, s->table_name, def->columns, def->count, "idx");
+    {
+        char *parts[DB_MAX_COLUMNS];
+        default_constraint_name(base, s->table_name, parts, key_name_parts(s, def, parts), "idx");
+    }
     n = strlen(base);
     strcpy(candidate, base);
     for (suffix = 1; index_name_taken(s, candidate); suffix++) {
@@ -6924,8 +6974,14 @@ static db_status_t compile_constraint(db_stmt_t *s)
             return db_fail(s->db, DB_CONSTRAINT, u->offset, "WITHOUT OVERLAPS needs another key column");
         status = alter_columns_index(s, u->columns, u->index, u->count, u->offset,
                                      u->primary ? "PRIMARY KEY" : "UNIQUE");
-        return status == DB_OK ? alter_constraint_name(s, &u->name, u->columns, u->count, u->primary ? "pk" : "key",
-                                                       u->offset) : status;
+        if (status == DB_OK) status = include_columns(s, u, &t->columns, 1);
+        if (status == DB_OK) {
+            char *parts[DB_MAX_COLUMNS];
+            size_t n;
+            n = key_name_parts(s, u, parts);
+            status = alter_constraint_name(s, &u->name, parts, n, u->primary ? "pk" : "key", u->offset);
+        }
+        return status;
     }
     f = (db_foreign_key_def_t *)ds_vec_at(&s->foreign_key_defs, 0);
     if (ds_vec_size(&t->foreign_keys) == DB_MAX_FOREIGN_KEYS)

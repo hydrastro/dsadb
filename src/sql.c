@@ -11068,7 +11068,7 @@ static int identity_alteration(parser_t *p)
 
 static void unique_constraint(parser_t *p, char *name, char *column);
 static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps,
-                        int deferral);
+                        int deferral, char **include, size_t include_count);
 
 /* [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in either order:
  * INITIALLY DEFERRED alone makes the constraint DEFERRABLE, as in SQL
@@ -11126,6 +11126,23 @@ static size_t name_list(parser_t *p, char **names, const char *what, char **over
     expect(p, TK_RPAREN);
     return count;
 }
+/* A key's INCLUDE (columns), PostgreSQL's covering columns, after its
+ * own columns: their names (a name may repeat), 0 without the clause. */
+static size_t include_list(parser_t *p, char **names)
+{
+    size_t count;
+    if (p->status != DB_OK || !take_keyword(p, "include")) return 0;
+    expect(p, TK_LPAREN);
+    for (count = 0; p->status == DB_OK; ) {
+        if (count == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many INCLUDE columns"); return 0; }
+        names[count++] = identifier(p);
+        if (p->token != TK_COMMA) break;
+        advance(p);
+    }
+    expect(p, TK_RPAREN);
+    return p->status == DB_OK ? count : 0;
+}
+
 static void foreign_key(parser_t *p, char *name, char *column);
 
 /* CREATE [UNIQUE] INDEX [[IF NOT EXISTS] name] ON table [USING HASH]
@@ -11396,34 +11413,10 @@ static void create_index(parser_t *p)
     if (p->status != DB_OK) return;
     parts_end = p->start;
     index_options(p);
-    if (take_keyword(p, "include")) {
-        /* INCLUDE (columns): a covering index's payload. Every column of a
-         * row is at hand already, so the columns are only checked. */
-        const char *key;
-        db_table_t **found;
-        db_column_t *col;
-        char *name;
-        size_t i, offset;
-        key = p->stmt->table_name;
-        found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
-        expect(p, TK_LPAREN);
-        while (p->status == DB_OK) {
-            offset = p->start;
-            name = identifier(p);
-            if (p->status != DB_OK) return;
-            for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++) {
-                col = (db_column_t *)ds_vec_at(&(*found)->columns, i);
-                if (!strcmp(col->name, name)) break;
-            }
-            if (found && i == ds_vec_size(&(*found)->columns)) {
-                p->status = db_fail(p->stmt->db, DB_NOT_FOUND, offset, "unknown column");
-                return;
-            }
-            if (p->token != TK_COMMA) break;
-            advance(p);
-        }
-        expect(p, TK_RPAREN);
-    }
+    /* INCLUDE (columns): a covering index's payload, outside its key. A
+     * row has every column at hand already: a UNIQUE index keeps them to
+     * show and dump, another index only checks them (compile_index). */
+    def.include_count = include_list(p, def.include);
     if (p->status == DB_OK && take_keyword(p, "nulls")) {
         /* PostgreSQL's NULLS [NOT] DISTINCT of a UNIQUE index (F292's). */
         def.nulls_not_distinct = take_keyword(p, "not");
@@ -11533,17 +11526,19 @@ static void add_constraint(parser_t *p)
     else if (take_keyword(p, "unique")) unique_constraint(p, name, NULL);
     else if (take_keyword(p, "foreign")) foreign_key(p, name, NULL);
     else if (keyword(p, "primary")) {
-        char *columns[DB_MAX_COLUMNS], *overlaps;
-        size_t count, offset;
+        char *columns[DB_MAX_COLUMNS], *overlaps, *include[DB_MAX_COLUMNS];
+        size_t count, offset, included;
         int deferrable, deferred;
         offset = p->start;
         overlaps = NULL;
         advance(p);
         expect_keyword(p, "key");
         count = name_list(p, columns, "PRIMARY KEY", &overlaps);
+        included = include_list(p, include);
         deferrable = deferred = 0;
         deferral_clause(p, &deferrable, &deferred);
-        if (p->status == DB_OK) primary_key(p, name, columns, count, offset, overlaps, deferrable | deferred << 1);
+        if (p->status == DB_OK)
+            primary_key(p, name, columns, count, offset, overlaps, deferrable | deferred << 1, include, included);
     } else parse_fail(p, DB_SYNTAX, "expected CHECK, UNIQUE, PRIMARY KEY or FOREIGN KEY");
     if (p->status == DB_OK && keyword(p, "not") && followed_by(p, TK_END, "valid")) {
         if (!checked) {
@@ -12153,12 +12148,15 @@ static void period_definition(parser_t *p)
 }
 
 /* A PRIMARY KEY other than one INTEGER column: a UNIQUE so flagged. */
-/* deferral: 1 DEFERRABLE, 2 INITIALLY DEFERRED as well. */
+/* deferral: 1 DEFERRABLE, 2 INITIALLY DEFERRED as well; include, its
+ * INCLUDE columns' names. */
 static void primary_key(parser_t *p, char *name, char **columns, size_t count, size_t offset, char *overlaps,
-                        int deferral)
+                        int deferral, char **include, size_t include_count)
 {
     db_unique_def_t def;
     memset(&def, 0, sizeof(def));
+    if (include_count) memcpy(def.include, include, include_count * sizeof(*include));
+    def.include_count = include_count;
     def.name = name;
     def.offset = offset;
     def.primary = 1;
@@ -12201,7 +12199,10 @@ static void unique_constraint(parser_t *p, char *name, char *column)
         expect_keyword(p, "distinct");
     }
     if (column) def.columns[def.count++] = column;
-    else def.count = name_list(p, def.columns, "UNIQUE", &def.overlaps);
+    else {
+        def.count = name_list(p, def.columns, "UNIQUE", &def.overlaps);
+        def.include_count = include_list(p, def.include);
+    }
     if (p->status != DB_OK) return;
     unique_tail(p, &def);
     if (p->status != DB_OK) return;
@@ -12598,7 +12599,7 @@ static void table_parameters(parser_t *p, int reset)
                 for (i = 0; i < ds_vec_size(&p->stmt->columns); i++)
                     if (!strcmp(((db_column_t *)ds_vec_at(&p->stmt->columns, i))->name, columns[k]))
                         ((db_column_t *)ds_vec_at(&p->stmt->columns, i))->not_null = 1;
-            primary_key(p, NULL, columns, count, offset, NULL, 0);
+            primary_key(p, NULL, columns, count, offset, NULL, 0, NULL, 0);
         } else if (keyword(p, "partition_key") || keyword(p, "clustering_order")) {
             /* The key layout (key_layout.c), read once the table exists. */
             int partition;
@@ -12958,7 +12959,10 @@ static void create_table(parser_t *p)
     size_t i, j, primary_count, primary_offset, auto_offset;
     int primary, primary_deferrable, primary_deferred, deferrable, deferred;
     char *primary_columns[DB_MAX_COLUMNS], *primary_constraint, *primary_overlaps, *constraint, *auto_column;
+    char *primary_include[DB_MAX_COLUMNS];
+    size_t primary_included;
     parser_t look;
+    primary_included = 0;
     primary_count = primary_offset = auto_offset = 0;
     primary_deferrable = primary_deferred = 0;
     primary_constraint = primary_overlaps = auto_column = NULL;
@@ -13088,6 +13092,7 @@ static void create_table(parser_t *p)
                 primary = 1;
                 primary_constraint = constraint;
                 primary_count = name_list(p, primary_columns, "PRIMARY KEY", &primary_overlaps);
+                primary_included = include_list(p, primary_include);
                 primary_deferrable = primary_deferred = 0;
                 deferral_clause(p, &primary_deferrable, &primary_deferred);
                 if (p->token != TK_COMMA) break;
@@ -13245,7 +13250,7 @@ static void create_table(parser_t *p)
                 if ((column.type == DB_INTEGER || column.type == DB_BIGINT) && !deferrable) {
                     column.primary = 1;
                     p->stmt->primary_name = constraint;
-                } else primary_key(p, constraint, &column.name, 1, offset, NULL, deferrable | deferred << 1);
+                } else primary_key(p, constraint, &column.name, 1, offset, NULL, deferrable | deferred << 1, NULL, 0);
             } else {
                 if (constraint) parse_fail(p, DB_SYNTAX, "expected a column constraint");
                 break;
@@ -13268,17 +13273,18 @@ static void create_table(parser_t *p)
         }
         if (i == ds_vec_size(&p->stmt->columns)) { parse_fail(p, DB_NOT_FOUND, "unknown primary key column"); return; }
         previous->not_null = 1;
-        if (primary_count == 1 && !primary_overlaps && !primary_deferrable &&
+        /* A key with INCLUDE columns keeps them in its UNIQUE map's key. */
+        if (primary_count == 1 && !primary_overlaps && !primary_deferrable && !primary_included &&
             (previous->type == DB_INTEGER || previous->type == DB_BIGINT)) {
             previous->primary = 1;
             p->stmt->primary_name = primary_constraint;
         } else if (j == primary_count - 1)
             primary_key(p, primary_constraint, primary_columns, primary_count, primary_offset, primary_overlaps,
-                        primary_deferrable | primary_deferred << 1);
+                        primary_deferrable | primary_deferred << 1, primary_include, primary_included);
     }
     if (p->status == DB_OK && primary && !primary_count && primary_overlaps)
         primary_key(p, primary_constraint, primary_columns, 0, primary_offset, primary_overlaps,
-                    primary_deferrable | primary_deferred << 1);
+                    primary_deferrable | primary_deferred << 1, primary_include, primary_included);
     if (p->status == DB_OK && auto_column) {
         for (i = 0; i < ds_vec_size(&p->stmt->columns); i++) {
             previous = (db_column_t *)ds_vec_at(&p->stmt->columns, i);
