@@ -5906,7 +5906,11 @@ static void test_constraint_changes(void)
     expect_error(db, "ALTER TABLE p ADD PRIMARY KEY (u)", DB_CONSTRAINT);
     execute(db, "BEGIN");
     execute(db, "CREATE TABLE fresh(a INT)");
-    expect_error(db, "ALTER TABLE fresh ADD CHECK (a > 0)", DB_STATE);
+    execute(db, "ALTER TABLE fresh ADD CHECK (a > 0)");
+    expect_error(db, "INSERT INTO fresh VALUES (0)", DB_CONSTRAINT);
+    execute(db, "ALTER TABLE fresh ADD COLUMN b INT, ADD CONSTRAINT fresh_b UNIQUE (b)");
+    execute(db, "INSERT INTO fresh VALUES (1, 1)");
+    expect_error(db, "INSERT INTO fresh VALUES (2, 1)", DB_CONSTRAINT);
     execute(db, "ROLLBACK");
     /* A prepared write sees a new CHECK only after it is prepared again. */
     s = prepare(db, "INSERT INTO p VALUES (?, ?, ?)");

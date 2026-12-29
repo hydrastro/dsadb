@@ -263,6 +263,7 @@ static db_status_t add_unique(db_stmt_t *s, db_change_t *change)
         ds_vec_destroy(&change->items);
         return status;
     }
+    u->separate_wal = 1;
     ds_vec_push(&change->items, &u);
     change->constraint = DB_CONSTRAINT_UNIQUE;
     primary_not_null(t, u, change);
@@ -338,15 +339,12 @@ static db_status_t add_identity(db_stmt_t *s, db_change_t *change)
     return DB_OK;
 }
 
+/* A table the transaction created takes constraints too: one added after
+ * its CREATE has its own record (separate_wal), and the table's key and
+ * identity, and what a DROP removes of its CREATE, are in the CREATE's
+ * record as the transaction ends (folded, snapshot.c). */
 db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
 {
-    db_status_t status;
-    const db_check_def_t *check;
-    check = ds_vec_size(&s->check_defs) ? (const db_check_def_t *)ds_vec_at(&s->check_defs, 0) : NULL;
-    if (!ds_vec_size(&s->foreign_key_defs) && (!check || !db_check_has_plain_index(s->table, check->name))) {
-        status = refuse_new_table(s->db, s->table);
-        if (status != DB_OK) return status;
-    }
     change->table = s->table;
     change->name = s->table->name;
     if (s->identity_add) return add_identity(s, change);
@@ -360,9 +358,6 @@ db_status_t db_add_constraint(db_stmt_t *s, db_change_t *change)
 db_status_t db_drop_foreign_key(db_t *db, db_table_t *t, size_t index, db_change_t *change)
 {
     db_foreign_key_t *fk;
-    db_status_t status;
-    status = refuse_new_table(db, t);
-    if (status != DB_OK) return status;
     ds_vec_init(&change->items, sizeof(db_foreign_key_t *), &db->context);
     if (ds_vec_reserve(&change->items, 1) != DS_OK) return db_alloc_error(db);
     fk = foreign_at(t, index);
@@ -376,6 +371,53 @@ db_status_t db_drop_foreign_key(db_t *db, db_table_t *t, size_t index, db_change
     return DB_OK;
 }
 
+/* ALTER COLUMN c DROP IDENTITY: an ordinary column again, NOT NULL and
+ * its values kept; the change keeps the identity's generator, its place
+ * and ALWAYS (restart_identity) for undo, and the column's name for its
+ * record. */
+static db_status_t drop_identity(db_stmt_t *s, db_change_t *change)
+{
+    db_t *db;
+    db_table_t *t;
+    db_column_t *col;
+    char message[200];
+    size_t i;
+    db = s->db;
+    t = s->table;
+    for (i = 0; i < ds_vec_size(&t->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, i))->name, s->identity_target)) break;
+    if (i == ds_vec_size(&t->columns)) {
+        sprintf(message, "column \"%.63s\" of relation \"%.63s\" does not exist", s->identity_target,
+                db_bare_name(t->name));
+        return db_fail_state(db, "42703", DB_NOT_FOUND, 0, message);
+    }
+    col = (db_column_t *)ds_vec_at(&t->columns, i);
+    if (!t->identity || t->identity_column != i) {
+        sprintf(message, "column \"%.63s\" of relation \"%.63s\" is not an identity column", col->name,
+                db_bare_name(t->name));
+        return db_fail_state(db, "55000", DB_STATE, 0, message);
+    }
+    if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
+    ds_vec_init(&change->items, sizeof(db_sequence_t *), &db->context);
+    change->old_name = db_copy(db, col->name, strlen(col->name));
+    if (!change->old_name || ds_vec_reserve(&change->items, 1) != DS_OK) {
+        db_free(db, change->old_name);
+        change->old_name = NULL;
+        ds_vec_destroy(&change->items);
+        return db_alloc_error(db);
+    }
+    ds_vec_push(&change->items, &t->identity);
+    change->constraint = DB_CONSTRAINT_IDENTITY;
+    change->first = i;
+    change->restart_identity = t->identity_always;
+    db_sequence_range_drop(db, t);
+    t->identity = NULL;
+    t->identity_column = 0;
+    t->identity_always = 0;
+    t->version = ++db->layout_epoch;
+    return DB_OK;
+}
+
 db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
 {
     db_t *db;
@@ -383,13 +425,17 @@ db_status_t db_drop_constraint(db_stmt_t *s, db_change_t *change)
     const char *name;
     char pk[72];
     size_t i;
-    db_status_t status;
     db = s->db;
     t = s->table;
     name = s->constraint_name;
-    status = refuse_new_table(db, t);
-    if (status != DB_OK) return status;
     change->table = t;
+    change->name = t->name;
+    if (s->identity_add < 0) return drop_identity(s, change);
+    if (s->new_name) {
+        /* RENAME CONSTRAINT: the entry becomes a rename's. */
+        change->kind = ST_RENAME_COLUMN;
+        return db_rename_constraint(db, change, t->name, name, s->new_name, s->index_unique);
+    }
     change->name = t->name;
     for (i = 0; i < ds_vec_size(&t->checks); i++) {
         db_check_t check;
@@ -658,6 +704,13 @@ void db_undo_constraint(db_t *db, db_change_t *change)
         t->identity = NULL;
         t->identity_column = 0;
         t->identity_always = 0;
+    } else if (change->constraint == DB_CONSTRAINT_IDENTITY) {
+        /* DROP IDENTITY undone: the generator back where it was. */
+        t->identity = *(db_sequence_t **)ds_vec_at(&change->items, 0);
+        t->identity_column = change->first;
+        t->identity_always = change->restart_identity;
+        ds_vec_clear(&change->items);
+        t->version = ++db->layout_epoch;
     } else if (change->constraint == DB_CONSTRAINT_KEY) {
         size_t i;
         if (change->kind == ST_ADD_CONSTRAINT) {
@@ -717,6 +770,14 @@ void db_undo_constraint(db_t *db, db_change_t *change)
 /* COMMIT frees what DROP removed; the table owns what ADD added. */
 void db_finish_constraint(db_t *db, db_change_t *change, int commit)
 {
+    if (change->kind == ST_DROP_CONSTRAINT && change->constraint == DB_CONSTRAINT_IDENTITY) {
+        if (commit && change->items.data && ds_vec_size(&change->items))
+            db_free(db, *(db_sequence_t **)ds_vec_at(&change->items, 0));
+        if (change->items.data) ds_vec_destroy(&change->items);
+        db_free(db, change->old_name);
+        change->old_name = NULL;
+        return;
+    }
     if (change->kind == ST_ADD_CONSTRAINT && change->constraint == DB_CONSTRAINT_KEY) {
         db_free(db, change->new_name);
         change->new_name = NULL;
@@ -745,6 +806,151 @@ void db_finish_constraint(db_t *db, db_change_t *change, int commit)
     else if (change->constraint == DB_CONSTRAINT_INDEX)
         db_index_free(db, *(db_index_t **)ds_vec_at(&change->items, 0));
     else db_foreign_key_free(db, *(db_foreign_key_t **)ds_vec_at(&change->items, 0));
+}
+
+/* The name a rename of kind sets: the key's, a CHECK's, a UNIQUE's, a
+ * foreign key's or an index's; NULL for none of that name. */
+static char **renamed_name(db_table_t *t, int kind, const char *name, int indexes)
+{
+    size_t i;
+    db_unique_t *u;
+    if (kind == DB_CONSTRAINT_CHECK || kind < 0)
+        for (i = 0; i < ds_vec_size(&t->checks); i++)
+            if (!strcmp(check_at(t, i)->name, name)) return &((db_check_t *)ds_vec_at(&t->checks, i))->name;
+    if (kind == DB_CONSTRAINT_UNIQUE || kind < 0)
+        for (i = 0; i < ds_vec_size(&t->uniques); i++) {
+            u = unique_at(t, i);
+            if ((!u->index || indexes) && !strcmp(u->name, name)) return &u->name;
+        }
+    if (kind == DB_CONSTRAINT_FOREIGN || kind < 0)
+        for (i = 0; i < ds_vec_size(&t->foreign_keys); i++)
+            if (!strcmp(foreign_at(t, i)->name, name)) return &foreign_at(t, i)->name;
+    if ((kind == DB_CONSTRAINT_INDEX || kind < 0) && indexes)
+        for (i = 0; i < ds_vec_size(&t->indexes); i++)
+            if (!strcmp(secondary_at(t, i)->name, name)) return &secondary_at(t, i)->name;
+    return NULL;
+}
+
+/* The kind of the constraint or index renamed_name found at *slot. */
+static int renamed_kind(const db_table_t *t, char **slot)
+{
+    size_t i;
+    for (i = 0; i < ds_vec_size(&t->checks); i++)
+        if (&((db_check_t *)ds_vec_at((ds_vec_t *)&t->checks, i))->name == slot) return DB_CONSTRAINT_CHECK;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++) if (&unique_at(t, i)->name == slot) return DB_CONSTRAINT_UNIQUE;
+    for (i = 0; i < ds_vec_size(&t->foreign_keys); i++)
+        if (&foreign_at(t, i)->name == slot) return DB_CONSTRAINT_FOREIGN;
+    return DB_CONSTRAINT_INDEX;
+}
+
+/* Whether the UNIQUE map or index renamed_name found keys a hidden column:
+ * an expression's or a WHERE condition's, whose record (exprindex.c)
+ * names the index. */
+static int renamed_on_expression(const db_table_t *t, char **slot)
+{
+    size_t i, j, count;
+    const size_t *columns;
+    columns = NULL;
+    count = 0;
+    for (i = 0; i < ds_vec_size(&t->uniques); i++)
+        if (&unique_at(t, i)->name == slot) { columns = unique_at(t, i)->columns; count = unique_at(t, i)->count; }
+    for (i = 0; i < ds_vec_size(&t->indexes); i++)
+        if (&secondary_at(t, i)->name == slot) {
+            columns = secondary_at(t, i)->columns;
+            count = secondary_at(t, i)->count;
+        }
+    for (j = 0; columns && j < count; j++)
+        if (db_hidden_column((db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[j]))) return 1;
+    return 0;
+}
+
+db_status_t db_rename_constraint(db_t *db, db_change_t *change, const char *table, const char *old,
+                                 const char *replacement, int indexes)
+{
+    db_table_t **found, *t;
+    char **slot, pk[72], message[200];
+    const char *key;
+    key = table;
+    found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+    if (!found) return db_fail(db, DB_NOT_FOUND, 0, "unknown table");
+    t = *found;
+    if (t->view_text) return db_fail(db, DB_TYPE, 0, "a view has no constraints");
+    change->table = t;
+    change->name = t->name;
+    change->first = DB_NONE;
+    if (strlen(replacement) > 63) return db_fail(db, DB_LIMIT, 0, "identifiers must contain 1 to 63 bytes");
+    slot = NULL;
+    if (t->primary != DB_NONE) db_primary_name(t, pk);
+    if (!(t->primary != DB_NONE && !strcmp(pk, old))) {
+        slot = renamed_name(t, -1, old, indexes);
+        if (!slot) {
+            sprintf(message, "constraint \"%.63s\" for table \"%.63s\" does not exist", old, db_bare_name(t->name));
+            return db_fail_state(db, "42704", DB_NOT_FOUND, 0, message);
+        }
+    }
+    /* A key's or index's name is one of the indexes' names, which all
+     * tables share here; a CHECK's or foreign key's, its table's. */
+    if (strcmp(old, replacement) &&
+        (db_has_constraint(t, replacement) || renamed_name(t, -1, replacement, 1) ||
+         ((!slot || renamed_kind(t, slot) == DB_CONSTRAINT_UNIQUE || renamed_kind(t, slot) == DB_CONSTRAINT_INDEX) &&
+          db_index_name_used(db, replacement)))) {
+        sprintf(message, "constraint \"%.63s\" for relation \"%.63s\" already exists", replacement,
+                db_bare_name(t->name));
+        return db_fail_state(db, "42710", DB_CONSTRAINT, 0, message);
+    }
+    if (slot && (renamed_kind(t, slot) == DB_CONSTRAINT_UNIQUE || renamed_kind(t, slot) == DB_CONSTRAINT_INDEX) &&
+        renamed_on_expression(t, slot))
+        return db_fail_state(db, "0A000", DB_SYNTAX, 0,
+                             "renaming an index on an expression or with a WHERE condition is not supported");
+    change->new_name = db_copy(db, replacement, strlen(replacement));
+    if (!change->new_name) return db_alloc_error(db);
+    if (!slot) {
+        /* The table's INTEGER key: its declared name, NULL for table_pkey. */
+        change->constraint = DB_CONSTRAINT_KEY;
+        change->old_name = t->primary_name;
+        t->primary_name = change->new_name;
+    } else {
+        change->constraint = renamed_kind(t, slot);
+        change->old_name = *slot;
+        *slot = change->new_name;
+    }
+    t->version = ++db->layout_epoch;
+    return DB_OK;
+}
+
+void db_undo_constraint_rename(db_t *db, db_change_t *change)
+{
+    db_table_t *t;
+    char **slot;
+    t = change->table;
+    if (change->constraint == DB_CONSTRAINT_KEY) t->primary_name = change->old_name;
+    else {
+        slot = renamed_name(t, change->constraint, change->new_name, 1);
+        if (slot) *slot = change->old_name;
+    }
+    t->version = ++db->layout_epoch;
+}
+
+db_status_t db_replay_constraint_rename(db_t *db, db_table_t *t, int kind, const char *old, const char *replacement)
+{
+    char **slot, *copy;
+    if (kind == DB_CONSTRAINT_KEY) {
+        if (t->primary == DB_NONE) return db_fail(db, DB_CORRUPT, 0, "a stored key rename names no key");
+        copy = db_copy(db, replacement, strlen(replacement));
+        if (!copy) return db_alloc_error(db);
+        db_free(db, t->primary_name);
+        t->primary_name = copy;
+        t->version = ++db->layout_epoch;
+        return DB_OK;
+    }
+    slot = renamed_name(t, kind, old, 1);
+    if (!slot) return DB_OK;
+    copy = db_copy(db, replacement, strlen(replacement));
+    if (!copy) return db_alloc_error(db);
+    db_free(db, *slot);
+    *slot = copy;
+    t->version = ++db->layout_epoch;
+    return DB_OK;
 }
 
 /* Log replay of tag 13. */

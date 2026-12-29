@@ -11450,6 +11450,62 @@ static void type_using(parser_t *p, const db_column_t *column)
                                   "ALTER COLUMN ... TYPE USING takes the column, or the column cast to the new type");
 }
 
+/* ALTER TABLE name action, action, ...: each action an ALTER TABLE name
+ * action of its own, run in order, all or nothing (drop_list, db.c), as
+ * PostgreSQL runs several actions of one statement. Commas inside
+ * parentheses or brackets are an action's own. One action is left to
+ * the caller. */
+static void alter_actions(parser_t *p, size_t name_begin, size_t name_end)
+{
+    parser_t look;
+    size_t depth, count, begin, i, n, bounds[2 * DB_MAX_COLUMNS];
+    char **texts;
+    look = *p;
+    depth = count = 0;
+    begin = look.start;
+    while (look.status == DB_OK && look.token != TK_END && look.token != TK_SEMI) {
+        if (look.token == TK_LPAREN || look.token == TK_LBRACKET) depth++;
+        else if ((look.token == TK_RPAREN || look.token == TK_RBRACKET) && depth) depth--;
+        else if (!depth && look.token == TK_COMMA) {
+            if (count == DB_MAX_COLUMNS - 1) { parse_fail(p, DB_LIMIT, "too many ALTER TABLE actions"); return; }
+            bounds[2 * count] = begin;
+            bounds[2 * count + 1] = look.start;
+            count++;
+            advance(&look);
+            begin = look.start;
+            continue;
+        }
+        advance(&look);
+    }
+    if (look.status != DB_OK || !count) return;
+    bounds[2 * count] = begin;
+    bounds[2 * count + 1] = look.token == TK_END ? look.size : look.start;
+    count++;
+    texts = (char **)db_arena_alloc(p->stmt, count * sizeof(char *));
+    if (!texts) { p->status = db_alloc_error(p->stmt->db); return; }
+    for (i = 0; i < count; i++) {
+        while (bounds[2 * i + 1] > bounds[2 * i] && space((unsigned char)p->sql[bounds[2 * i + 1] - 1]))
+            bounds[2 * i + 1]--;
+        if (bounds[2 * i + 1] == bounds[2 * i]) {
+            p->status = db_fail(p->stmt->db, DB_SYNTAX, bounds[2 * i], "expected an ALTER TABLE action");
+            return;
+        }
+        n = 12 + (name_end - name_begin) + 1 + (bounds[2 * i + 1] - bounds[2 * i]);
+        texts[i] = (char *)db_arena_alloc(p->stmt, n + 1);
+        if (!texts[i]) { p->status = db_alloc_error(p->stmt->db); return; }
+        memcpy(texts[i], "ALTER TABLE ", 12);
+        memcpy(texts[i] + 12, p->sql + name_begin, name_end - name_begin);
+        texts[i][12 + name_end - name_begin] = ' ';
+        memcpy(texts[i] + 13 + name_end - name_begin, p->sql + bounds[2 * i], bounds[2 * i + 1] - bounds[2 * i]);
+        texts[i][n] = '\0';
+    }
+    p->stmt->kind = ST_DROP_LIST;
+    p->stmt->drop_verb = "ALTER TABLE";
+    p->stmt->drop_list = texts;
+    p->stmt->drop_list_count = count;
+    *p = look;
+}
+
 static void alter_columns(parser_t *p)
 {
     db_column_t column;
@@ -11611,6 +11667,47 @@ static void alter_columns(parser_t *p)
     take_keyword(p, "column");
     p->stmt->old_column = identifier(p);
     column.name = p->stmt->old_column;
+    if (p->status == DB_OK &&
+        ((keyword(p, "set") && (followed_by(p, TK_END, "storage") || followed_by(p, TK_END, "compression") ||
+                                followed_by(p, TK_END, "statistics") || followed_by(p, TK_LPAREN, NULL))) ||
+         (keyword(p, "reset") && followed_by(p, TK_LPAREN, NULL)))) {
+        /* PostgreSQL's SET STORAGE, SET COMPRESSION, SET STATISTICS and
+         * SET or RESET (attribute options) of a column, as pg_dump writes
+         * them: hints of its storage and planner, which keep their own
+         * here. The column is checked. */
+        const char *key;
+        db_table_t **found;
+        size_t i, depth;
+        advance(p);
+        if (take_keyword(p, "storage") || take_keyword(p, "compression")) {
+            if (p->token == TK_NAME) advance(p);
+            else parse_fail(p, DB_SYNTAX, "expected a storage or compression name");
+        } else if (take_keyword(p, "statistics")) {
+            if (p->token == TK_MINUS) advance(p);
+            if (p->token == TK_NUMBER) advance(p);
+            else if (!take_keyword(p, "default")) parse_fail(p, DB_SYNTAX, "expected a statistics target");
+        } else {
+            for (depth = 0; p->status == DB_OK && p->token != TK_END && p->token != TK_SEMI; advance(p)) {
+                if (p->token == TK_LPAREN) depth++;
+                else if (p->token == TK_RPAREN && !--depth) { advance(p); break; }
+            }
+        }
+        if (p->status != DB_OK) return;
+        key = p->stmt->table_name;
+        found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+        for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, column.name)) break;
+        if (found && i == ds_vec_size(&(*found)->columns)) {
+            char message[200];
+            sprintf(message, "column \"%.63s\" of relation \"%.63s\" does not exist", column.name,
+                    db_bare_name((*found)->name));
+            p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, 0, message);
+            return;
+        }
+        p->stmt->kind = ST_MAINTENANCE;
+        p->stmt->cursor_flags = 4;
+        return;
+    }
     if (keyword(p, "add") && followed_by(p, TK_END, "generated")) {
         /* ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]:
          * the column becomes the identity, as pg_dump writes identities. */
@@ -11696,6 +11793,17 @@ static void alter_columns(parser_t *p)
         }
     } else {
         expect_keyword(p, "drop");
+        if (take_keyword(p, "identity")) {
+            /* DROP IDENTITY [IF EXISTS]: an ordinary column again. */
+            if (take_keyword(p, "if")) {
+                expect_keyword(p, "exists");
+                p->stmt->if_exists = 1;
+            }
+            p->stmt->kind = ST_DROP_CONSTRAINT;
+            p->stmt->identity_add = -1;
+            p->stmt->identity_target = p->stmt->old_column;
+            return;
+        }
         if (take_keyword(p, "default")) p->stmt->alter_action = 2;
         else if (take_keyword(p, "expression")) {
             /* DROP EXPRESSION (11.22): a generated column becomes ordinary. */
@@ -29927,17 +30035,35 @@ static void parse_statement(parser_t *pp)
                 if (stmt->sequence_def) sequence_options(&p, stmt->sequence_def, 1, 0);
             }
         } else {
-        int foreign;
+        int foreign, if_exists;
+        size_t name_begin, name_end;
         foreign = take_keyword(&p, "foreign");
         expect_keyword(&p, "table");
-        if (foreign && take_keyword(&p, "if")) {
+        if_exists = 0;
+        if (take_keyword(&p, "if")) {
             expect_keyword(&p, "exists");
-            stmt->if_exists = 1;
+            if (foreign) stmt->if_exists = 1;
+            else if_exists = 1;
         }
         /* PostgreSQL's ONLY: the table's partitions are views of it here. */
         take_keyword(&p, "only");
+        name_begin = p.start;
         stmt->table_name = relation_name(&p, NULL);
-        if (p.status == DB_OK && owner_to_follows(&p)) {
+        name_end = p.token == TK_END ? p.size : p.start;
+        if (p.status == DB_OK && if_exists && !foreign) {
+            /* IF EXISTS of a table that does not exist: nothing to do. */
+            const char *key;
+            key = stmt->table_name;
+            if (!ds_rh_map_get(&stmt->db->catalog, &key)) {
+                while (p.status == DB_OK && p.token != TK_END && p.token != TK_SEMI) advance(&p);
+                stmt->kind = ST_MAINTENANCE;
+                stmt->cursor_flags = 3;
+            }
+        }
+        if (p.status == DB_OK && stmt->kind != ST_MAINTENANCE && !foreign) alter_actions(&p, name_begin, name_end);
+        if (p.status == DB_OK && stmt->kind == ST_DROP_LIST) {
+            /* Several actions, each its own ALTER TABLE (alter_actions). */
+        } else if (p.status == DB_OK && owner_to_follows(&p)) {
             const char *key;
             db_table_t **found;
             key = stmt->table_name;
@@ -29951,8 +30077,8 @@ static void parse_statement(parser_t *pp)
             sprintf(message, "\"%.60s\" is not a foreign table", db_bare_name(stmt->table_name));
             p.status = db_fail_state(stmt->db, "42809", DB_TYPE, p.start, message);
         }
-        if (p.status != DB_OK || stmt->kind == ST_MAINTENANCE) {
-            /* Failed, or OWNER TO read. */
+        if (p.status != DB_OK || stmt->kind == ST_MAINTENANCE || stmt->kind == ST_DROP_LIST) {
+            /* Failed, OWNER TO read, or several actions. */
         } else if (foreign && keyword(&p, "options")) {
             advance(&p);
             foreign_table_options(&p);
@@ -29997,6 +30123,37 @@ static void parse_statement(parser_t *pp)
                 if (p.status == DB_OK) stmt->new_name = identifier(&p);
             }
         }
+        else if ((keyword(&p, "cluster") && followed_by(&p, TK_END, "on")) ||
+                 (keyword(&p, "set") && (followed_by(&p, TK_END, "without") || followed_by(&p, TK_END, "logged") ||
+                                         followed_by(&p, TK_END, "unlogged")))) {
+            /* PostgreSQL's CLUSTER ON index, SET WITHOUT CLUSTER, SET
+             * LOGGED and SET UNLOGGED, as pg_dump writes them: a table here
+             * keeps its own order, and every one is logged. */
+            if (take_keyword(&p, "cluster")) {
+                size_t at;
+                char *index;
+                advance(&p);
+                at = p.start;
+                index = identifier(&p);
+                if (p.status == DB_OK) {
+                    /* An index, or the key's (pg_dump's CLUSTER ON t_pkey). */
+                    db_table_t *owner, **found;
+                    db_unique_t *u;
+                    const char *key;
+                    key = stmt->table_name;
+                    found = (db_table_t **)ds_rh_map_get(&stmt->db->catalog, &key);
+                    if (!db_index_named(stmt->db, index, &owner, &u) && !u &&
+                        !(found && db_has_constraint(*found, index)))
+                        p.status = db_fail_state(stmt->db, "42704", DB_NOT_FOUND, at, "unknown index");
+                }
+            } else {
+                advance(&p);
+                if (take_keyword(&p, "without")) expect_keyword(&p, "cluster");
+                else advance(&p);
+            }
+            stmt->kind = ST_MAINTENANCE;
+            stmt->cursor_flags = 4;
+        }
         else if ((keyword(&p, "set") || keyword(&p, "reset")) &&
                  (followed_by(&p, TK_LPAREN, NULL) || followed_by(&p, TK_END, "access"))) {
             /* SET (parameter = value, ...), RESET (parameter, ...), SET
@@ -30034,7 +30191,16 @@ static void parse_statement(parser_t *pp)
         else {
         expect_keyword(&p, "rename");
         if (take_keyword(&p, "to")) stmt->kind = ST_RENAME_TABLE;
-        else {
+        else if (keyword(&p, "constraint") || (keyword(&p, "index") && !followed_by(&p, TK_END, "to"))) {
+            /* RENAME CONSTRAINT old TO new, and MySQL's RENAME INDEX (a
+             * UNIQUE index's or a key's): DROP CONSTRAINT's statement,
+             * which renames (db_rename_constraint). */
+            stmt->index_unique = keyword(&p, "index");
+            advance(&p);
+            stmt->kind = ST_DROP_CONSTRAINT;
+            stmt->constraint_name = identifier(&p);
+            expect_keyword(&p, "to");
+        } else {
             stmt->kind = ST_RENAME_COLUMN;
             take_keyword(&p, "column");
             stmt->old_column = identifier(&p);

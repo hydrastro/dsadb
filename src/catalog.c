@@ -71,6 +71,7 @@ void db_undo_schema(db_t *db, db_change_t *change)
         table->detached = 0;
         if (db_is_trigger(table)) db->has_triggers = 1;
     } else if (change->kind == ST_RENAME_TABLE) rename_table(db, table, change->old_name);
+    else if (change->first == DB_NONE) db_undo_constraint_rename(db, change);
     else {
         column = (db_column_t *)ds_vec_at(&table->columns, change->first);
         column->name = change->old_name;
@@ -594,6 +595,7 @@ db_status_t db_add_generated(db_t *db, db_change_t *change, const char *text)
     }
     c->action = 7;
     c->generated_at = ds_vec_size(&t->generated) - 1;
+    c->generated_text = stored.text;
     t->version = ++db->layout_epoch;
     rules = NULL;
     status = db_rules_statement(db, t, &rules);
@@ -633,9 +635,44 @@ static int new_empty_expression_index(db_t *db, const db_table_t *t, const db_ch
     return created;
 }
 
-/* ADD COLUMN, DROP COLUMN and ALTER COLUMN on a table that no other entry
- * of the current transaction touches. Statements prepared earlier must be
- * prepared again: the table's layout version changes. */
+/* Whether a column change may follow the transaction's other changes to
+ * its table. Each column change's record says what it did, as the change
+ * left its column, and a table the transaction created is written as it
+ * ends, its column changes in it (snapshot.c). What may not come before
+ * is a change of rows, whose records hold rows of the layout they had,
+ * and before DROP COLUMN of a table that was there, an added constraint
+ * or index, whose record names columns by place. */
+static int column_change_allowed(db_t *db, const db_table_t *t, const db_change_t *change)
+{
+    const db_change_t *other;
+    size_t i;
+    int created;
+    created = 0;
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        other = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (other != change && other->table == t && other->kind == ST_CREATE) created = 1;
+    }
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        other = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (other == change || other->table != t) continue;
+        switch (other->kind) {
+        case ST_CREATE: case ST_DROP_CONSTRAINT: case ST_ADD_COLUMN: case ST_DROP_COLUMN: case ST_ALTER_COLUMN:
+        case ST_RENAME_COLUMN:
+            continue;
+        case ST_ADD_CONSTRAINT:
+            if (change->kind == ST_DROP_COLUMN && !created) return 0;
+            continue;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ADD COLUMN, DROP COLUMN and ALTER COLUMN, after no change of the table's
+ * rows in the current transaction (column_change_allowed). Statements
+ * prepared earlier must be prepared again: the table's layout version
+ * changes. */
 db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, const char *column_name,
                              const db_column_t *definition, int action, const db_value_t *clock_fill)
 {
@@ -654,14 +691,8 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
     if (db_is_assertion(t)) return db_fail(db, DB_TYPE, 0, "an assertion is not a table");
     if (t->view_text) return db_fail(db, DB_CONSTRAINT, 0, "views cannot be altered or truncated");
     if (t->disk) return db_fail(db, DB_STATE, 0, "paged database is read-only");
-    if (!new_empty_expression_index(db, t, change, definition))
-        for (i = 0; i < ds_vec_size(&db->journal); i++) {
-            db_change_t *other;
-            other = (db_change_t *)ds_vec_at(&db->journal, i);
-            /* A dropped constraint or index leaves the rows alone. */
-            if (other != change && other->table == t && other->kind != ST_DROP_CONSTRAINT)
-                return db_fail(db, DB_STATE, 0, "alter columns before other changes to the table in a transaction");
-        }
+    if (!new_empty_expression_index(db, t, change, definition) && !column_change_allowed(db, t, change))
+        return db_fail(db, DB_STATE, 0, "alter a table's columns before its rows in a transaction");
     width = ds_vec_size(&t->columns);
     col = NULL;
     for (i = 0; i < width; i++) {
@@ -778,6 +809,8 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
     } else if (action == 5 || action == 6) {
         status = action == 5 ? change_type(db, t, c, definition) : drop_expression(db, t, c);
         if (status != DB_OK) { db_free(db, c); return status; }
+        c->after = *(db_column_t *)ds_vec_at(&t->columns, c->index);
+        c->has_after = 1;
         change->shape = c;
         return DB_OK;
     } else {
@@ -878,6 +911,10 @@ db_status_t db_alter_columns(db_t *db, db_change_t *change, const char *name, co
             }
             col->not_null = 0;
         }
+    }
+    if (change->kind == ST_ALTER_COLUMN) {
+        c->after = *(db_column_t *)ds_vec_at(&t->columns, c->index);
+        c->has_after = 1;
     }
     change->shape = c;
     t->version = ++db->layout_epoch;

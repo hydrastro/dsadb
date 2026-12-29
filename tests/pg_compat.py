@@ -1536,6 +1536,168 @@ def variadic_calls(dsadb):
     db.close()
 
 
+def migration_transactions(dsadb, work):
+    """Migrations as Django and Rails run them, in one transaction: several
+    column changes of a table, a created table's column renames, drops and
+    constraints, and ALTER TABLE of several actions, all kept across
+    reopening; a column change after the transaction changed the table's
+    rows is refused. PostgreSQL 17 takes each of these."""
+    path = os.path.join(work, "migrations")
+    db = dsadb.connect(live=path)
+    for sql in ["BEGIN",
+                "CREATE TABLE app_item (id int PRIMARY KEY, name text CHECK (name <> ''), kind int)",
+                "ALTER TABLE app_item ADD COLUMN slug varchar(50) NOT NULL DEFAULT 'x'",
+                "ALTER TABLE app_item RENAME COLUMN kind TO category",
+                "ALTER TABLE app_item ADD COLUMN tmp int DEFAULT 7",
+                "ALTER TABLE app_item DROP COLUMN tmp",
+                "CREATE INDEX app_item_slug ON app_item (slug)",
+                "ALTER TABLE app_item ADD CONSTRAINT app_item_slug_uniq UNIQUE (slug)",
+                "ALTER TABLE app_item ADD CONSTRAINT app_item_cat_pos CHECK (category > 0)",
+                "ALTER TABLE app_item DROP CONSTRAINT app_item_name_check",
+                "ALTER TABLE app_item ALTER COLUMN category SET DEFAULT 3",
+                "INSERT INTO app_item (id, name, slug) VALUES (1, '', 'a')",
+                "COMMIT",
+                "CREATE TABLE app_user (id int PRIMARY KEY, n int, s text)",
+                "INSERT INTO app_user VALUES (1, 10, 's1'), (2, 20, 's2')",
+                "BEGIN",
+                "ALTER TABLE app_user ADD COLUMN x int DEFAULT 5",
+                "ALTER TABLE app_user ALTER COLUMN n SET DEFAULT 99",
+                "ALTER TABLE app_user ALTER COLUMN n SET NOT NULL",
+                "ALTER TABLE app_user DROP COLUMN s",
+                "ALTER TABLE app_user ALTER COLUMN x TYPE bigint",
+                "ALTER TABLE app_user RENAME COLUMN x TO xx",
+                "ALTER TABLE app_user ALTER COLUMN xx DROP DEFAULT",
+                "CREATE INDEX app_user_xx ON app_user (xx)",
+                "ALTER TABLE app_user ADD COLUMN y text DEFAULT 'yy'",
+                "INSERT INTO app_user (id) VALUES (3)",
+                "COMMIT",
+                "BEGIN",
+                "ALTER TABLE app_user ADD COLUMN r int DEFAULT 1",
+                "SAVEPOINT s1",
+                "ALTER TABLE app_user ADD COLUMN q int DEFAULT 2",
+                "ALTER TABLE app_user DROP COLUMN r",
+                "ROLLBACK TO SAVEPOINT s1",
+                "ALTER TABLE app_user ADD COLUMN t int DEFAULT 4, ADD COLUMN o text DEFAULT 'o', "
+                "ALTER COLUMN t SET NOT NULL",
+                "COMMIT"]:
+        case(db, sql, [])
+    case(db, "BEGIN", [])
+    case(db, "INSERT INTO app_user (id) VALUES (4)", [])
+    case(db, "ALTER TABLE app_user ADD COLUMN late int", "alter a table's columns before its rows in a transaction")
+    case(db, "ROLLBACK", [])
+    case(db, "ALTER TABLE app_user ADD COLUMN u int, DROP COLUMN nope", "unknown column")
+    checks = [("SELECT * FROM app_item", [(1, "", 3, "a")]),
+              ("SELECT * FROM app_user ORDER BY id", [(1, 10, 5, "yy", 1, 4, "o"), (2, 20, 5, "yy", 1, 4, "o"),
+                                                       (3, 99, None, "yy", 1, 4, "o")]),
+              ("SELECT table_name, column_name, column_default IS NOT NULL, is_nullable FROM "
+               "information_schema.columns WHERE table_name LIKE 'app_%' ORDER BY table_name, ordinal_position",
+               [("app_item", "id", False, "NO"), ("app_item", "name", False, "YES"),
+                ("app_item", "category", True, "YES"), ("app_item", "slug", True, "NO"),
+                ("app_user", "id", False, "NO"), ("app_user", "n", True, "NO"), ("app_user", "xx", False, "YES"),
+                ("app_user", "y", True, "YES"), ("app_user", "r", True, "YES"),
+                ("app_user", "t", True, "NO"), ("app_user", "o", True, "YES")]),
+              ("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'app_item'::regclass ORDER BY 1",
+               [("app_item_cat_pos", "c"), ("app_item_pkey", "p"), ("app_item_slug_uniq", "u")]),
+              ("SELECT indexname FROM pg_indexes WHERE tablename LIKE 'app_%' ORDER BY 1",
+               [("app_item_pkey",), ("app_item_slug",), ("app_item_slug_uniq",), ("app_user_pkey",),
+                ("app_user_xx",)])]
+    for sql, want in checks:
+        case(db, sql, want)
+    db.close()
+    for _ in range(2):
+        db = dsadb.connect(live=path)
+        for sql, want in checks:
+            case(db, sql, want)
+        case(db, "INSERT INTO app_item (id, name, slug) VALUES (2, 'b', 'a')", "duplicate key")
+        case(db, "INSERT INTO app_item (id, name, slug, category) VALUES (2, 'b', 'b', 0)", "app_item_cat_pos")
+        case(db, "INSERT INTO app_user (id, n) VALUES (9, NULL)", "NOT NULL")
+        db.close()
+
+
+def alter_table_forms(dsadb):
+    """ALTER TABLE as pg_dump and migrations write it: IF EXISTS, storage
+    and planner hints (left aside here), CLUSTER ON, SET LOGGED and
+    UNLOGGED. PostgreSQL 17 takes each of these."""
+    db = dsadb.connect()
+    case(db, "CREATE TABLE t (id int PRIMARY KEY, a text, b int)", [])
+    case(db, "CREATE INDEX t_a ON t (a)", [])
+    for sql in ["ALTER TABLE t ALTER COLUMN a SET STORAGE EXTERNAL",
+                "ALTER TABLE ONLY t ALTER COLUMN a SET STORAGE MAIN",
+                "ALTER TABLE t ALTER COLUMN b SET (n_distinct = 10)", "ALTER TABLE t ALTER COLUMN b RESET (n_distinct)",
+                "ALTER TABLE t ALTER COLUMN a SET COMPRESSION pglz", "ALTER TABLE t ALTER COLUMN b SET STATISTICS 500",
+                "ALTER TABLE t ALTER COLUMN b SET STATISTICS -1", "ALTER TABLE t CLUSTER ON t_a",
+                "ALTER TABLE t CLUSTER ON t_pkey", "ALTER TABLE t SET WITHOUT CLUSTER", "ALTER TABLE t SET UNLOGGED",
+                "ALTER TABLE t SET LOGGED", "ALTER TABLE IF EXISTS nope ADD COLUMN x int, ADD COLUMN y int",
+                "ALTER TABLE IF EXISTS ONLY t ADD COLUMN c int",
+                "ALTER TABLE t ADD COLUMN d numeric(10, 2) DEFAULT 1.5, ADD COLUMN e int[] DEFAULT ARRAY[1, 2]"]:
+        case(db, sql, [])
+    case(db, "ALTER TABLE t ALTER COLUMN zz SET STORAGE PLAIN", 'column "zz" of relation "t" does not exist')
+    case(db, "ALTER TABLE t CLUSTER ON nope", "unknown index")
+    case(db, "SELECT d, e FROM t", [])
+    case(db, "INSERT INTO t (id) VALUES (1)", [])
+    case(db, "SELECT c, d, e FROM t", [(None, decimal.Decimal("1.50"), [1, 2])])
+    case(db, "ALTER TABLE t DROP COLUMN c,", "expected an ALTER TABLE action")
+    # DROP IDENTITY: an ordinary NOT NULL column again, as Django's
+    # migrations make an AutoField an IntegerField.
+    case(db, "CREATE TABLE ai (id int GENERATED ALWAYS AS IDENTITY, v text)", [])
+    case(db, "INSERT INTO ai (v) VALUES ('a'), ('b')", [])
+    case(db, "ALTER TABLE ai ALTER COLUMN id DROP IDENTITY", [])
+    case(db, "ALTER TABLE ai ALTER COLUMN id DROP IDENTITY", 'column "id" of relation "ai" is not an identity column')
+    case(db, "ALTER TABLE ai ALTER COLUMN id DROP IDENTITY IF EXISTS", [])
+    case(db, "ALTER TABLE ai ALTER COLUMN nope DROP IDENTITY", 'column "nope" of relation "ai" does not exist')
+    case(db, "INSERT INTO ai VALUES (10, 'c')", [])
+    case(db, "SELECT column_name, is_identity, is_nullable FROM information_schema.columns WHERE table_name = 'ai' "
+             "ORDER BY ordinal_position", [("id", "NO", "NO"), ("v", "NO", "YES")])
+    case(db, "SELECT * FROM ai ORDER BY id", [(1, "a"), (2, "b"), (10, "c")])
+    db.close()
+
+
+def constraint_renames(dsadb, work):
+    """ALTER TABLE ... RENAME CONSTRAINT and ALTER INDEX ... RENAME TO of a
+    key or UNIQUE index (Rails' rename_table renames t_pkey so), kept
+    across reopening, a referenced key included. The names, messages and
+    states are PostgreSQL 17's."""
+    path = os.path.join(work, "renames")
+    db = dsadb.connect(live=path)
+    for sql in ["CREATE TABLE p (id int PRIMARY KEY, a int CONSTRAINT a_pos CHECK (a > 0), b int UNIQUE, c int)",
+                "CREATE TABLE ch (id int PRIMARY KEY, pid int REFERENCES p)",
+                "CREATE UNIQUE INDEX p_c_idx ON p (c)", "CREATE INDEX p_a_idx ON p (a)",
+                "ALTER TABLE p RENAME CONSTRAINT a_pos TO a_positive",
+                "ALTER TABLE p RENAME CONSTRAINT p_b_key TO p_b_unique",
+                "ALTER TABLE ch RENAME CONSTRAINT ch_pid_fkey TO ch_parent", "ALTER INDEX p_pkey RENAME TO p_key",
+                "ALTER INDEX p_c_idx RENAME TO p_c_uniq", "ALTER INDEX p_a_idx RENAME TO p_a_index",
+                "BEGIN", "ALTER TABLE p RENAME CONSTRAINT a_positive TO a_tmp", "ROLLBACK",
+                "BEGIN", "ALTER TABLE p ADD CONSTRAINT c_small CHECK (c < 100)",
+                "ALTER TABLE p RENAME CONSTRAINT c_small TO c_lt", "ALTER TABLE p ADD CONSTRAINT p_cb UNIQUE (c, b)",
+                "ALTER TABLE p RENAME CONSTRAINT p_cb TO p_cb2", "ALTER TABLE p RENAME CONSTRAINT p_cb2 TO p_cb3",
+                "COMMIT", "BEGIN", "CREATE TABLE n (id int PRIMARY KEY, v int CHECK (v > 0))",
+                "ALTER TABLE n RENAME CONSTRAINT n_v_check TO n_v", "ALTER TABLE n RENAME CONSTRAINT n_pkey TO n_key",
+                "COMMIT", "ALTER TABLE p RENAME TO p2", "ALTER INDEX p_key RENAME TO p2_pkey"]:
+        case(db, sql, [])
+    case(db, "ALTER TABLE p2 RENAME CONSTRAINT nope TO x", 'constraint "nope" for table "p2" does not exist')
+    case(db, "ALTER TABLE p2 RENAME CONSTRAINT a_positive TO p_b_unique",
+         'constraint "p_b_unique" for relation "p2" already exists')
+    checks = [("SELECT conrelid::regclass::text, conname, contype FROM pg_constraint WHERE conrelid::regclass::text "
+               "IN ('p2', 'ch', 'n') ORDER BY 1, 2",
+               [("ch", "ch_parent", "f"), ("ch", "ch_pkey", "p"), ("n", "n_key", "p"), ("n", "n_v", "c"),
+                ("p2", "a_positive", "c"), ("p2", "c_lt", "c"), ("p2", "p2_pkey", "p"), ("p2", "p_b_unique", "u"),
+                ("p2", "p_cb3", "u")]),
+              ("SELECT tablename, indexname FROM pg_indexes WHERE tablename IN ('p2', 'ch', 'n') ORDER BY 1, 2",
+               [("ch", "ch_pkey"), ("n", "n_key"), ("p2", "p2_pkey"), ("p2", "p_a_index"), ("p2", "p_b_unique"),
+                ("p2", "p_c_uniq"), ("p2", "p_cb3")])]
+    for sql, want in checks:
+        case(db, sql, want)
+    db.close()
+    for _ in range(2):
+        db = dsadb.connect(live=path)
+        for sql, want in checks:
+            case(db, sql, want)
+        case(db, "INSERT INTO p2 VALUES (1, 0, 1, 1)", "a_positive")
+        case(db, "INSERT INTO ch VALUES (1, 99)", "ch_parent")
+        case(db, "INSERT INTO n VALUES (1, 0)", "n_v")
+        db.close()
+
+
 def merge_returning(dsadb):
     """PostgreSQL 17's MERGE ... RETURNING and merge_action(): the example
     of its documentation, MERGE as a WITH query, and the delta tables
@@ -1929,6 +2091,9 @@ def main():
         out_parameters(dsadb)
         conflict_targets(dsadb)
         variadic_calls(dsadb)
+        migration_transactions(dsadb, work)
+        alter_table_forms(dsadb)
+        constraint_renames(dsadb, work)
         set_functions(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)

@@ -2095,6 +2095,12 @@ typedef struct db_column_change {
     db_generated_t generated;      /* DROP EXPRESSION: the expression, and where it was listed. */
     size_t generated_at;
     int fill_owned;                /* ADD with an expression default: fill's text is the change's. */
+    /* What the change's log record says, as the change left it: a later
+     * change of the table in the transaction may change or move it. An
+     * ALTER's column (borrowed, has_after), an ADD's expression. */
+    db_column_t after;
+    int has_after;
+    const char *generated_text;
 } db_column_change_t;
 
 /* Size classes of reused blocks: 16-byte steps up to 512 bytes. */
@@ -3075,7 +3081,7 @@ struct db_stmt {
     int identity_always, overriding; /* CREATE TABLE identity; INSERT OVERRIDING SYSTEM (1) / USER (2) VALUE */
     size_t identity_column;        /* CREATE TABLE: identity column, or DB_NONE. */
     char *identity_target;         /* ALTER TABLE ... ALTER COLUMN c RESTART: the column. */
-    int identity_add;              /* ALTER COLUMN c ADD GENERATED ... AS IDENTITY. */
+    int identity_add;              /* ALTER COLUMN c ADD GENERATED ... AS IDENTITY; -1 DROP IDENTITY. */
     ds_vec_t sequences;            /* db_table_t * of sequences the statement's expressions use. */
     ds_vec_t definitions;          /* db_table_t * of views and functions expanded by the parser. */
     int alter_action;              /* ALTER COLUMN: SET/DROP DEFAULT, SET/DROP NOT NULL. */
@@ -5274,6 +5280,18 @@ db_status_t db_edit_schema(db_t *db, db_change_t *change, const char *name,
 db_status_t db_truncate_table(db_t *db, db_change_t *change);
 void db_finish_truncate(db_t *db, db_change_t *change, int commit);
 void db_undo_schema(db_t *db, db_change_t *change);
+/* ALTER TABLE ... RENAME CONSTRAINT old TO new, and ALTER INDEX of a UNIQUE
+ * or plain index RENAME TO (indexes): a RENAME COLUMN entry whose first is
+ * DB_NONE and constraint the kind renamed (constraint.c, WAL tag 22). */
+db_status_t db_rename_constraint(db_t *db, db_change_t *change, const char *table, const char *old,
+                                 const char *replacement, int indexes);
+void db_undo_constraint_rename(db_t *db, db_change_t *change);
+/* Whether an index or a key, UNIQUE or other constraint has the name (the
+ * indexes' names are all tables', exprindex.c). */
+int db_index_name_used(db_t *db, const char *name);
+/* Log replay of tag 22: a constraint named old (or the key) takes the new
+ * name; none so named is a rename an earlier record already made. */
+db_status_t db_replay_constraint_rename(db_t *db, db_table_t *t, int kind, const char *old, const char *replacement);
 db_status_t db_create_table(db_t *db, const char *name, const db_column_t *columns,
                             size_t width, const db_check_t *checks, size_t check_count,
                             db_table_t **out);

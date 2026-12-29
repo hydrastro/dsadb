@@ -563,8 +563,12 @@ static const char *parent_name_at(snapshot_stream_t *s, const db_table_t *table,
     return fk->parent->name;
 }
 
+static int folded(db_t *db, size_t at);
+
 /* The parent's column positions when `entry` was journaled: undo, last
- * first, the renumbering by later DROP COLUMNs of the parent. */
+ * first, the renumbering by later DROP COLUMNs of the parent. A parent the
+ * transaction created has its columns as they end in its CREATE record,
+ * its drops folded into it. */
 static void parent_columns_at(snapshot_stream_t *s, const db_foreign_key_t *fk, const db_change_t *entry,
                               size_t *out)
 {
@@ -576,7 +580,7 @@ static void parent_columns_at(snapshot_stream_t *s, const db_foreign_key_t *fk, 
     n = ds_vec_size(&s->db->journal);
     start = (size_t)(entry - first) + 1;
     for (i = n; i-- > start;) {
-        if (first[i].kind != ST_DROP_COLUMN || first[i].table != fk->parent) continue;
+        if (first[i].kind != ST_DROP_COLUMN || first[i].table != fk->parent || folded(s->db, i)) continue;
         for (j = 0; j < fk->count; j++) if (out[j] >= first[i].first) out[j]++;
     }
 }
@@ -1305,6 +1309,25 @@ static void write_index_entry(snapshot_stream_t *s, db_table_t *table,
 static unsigned long write_paged_rows(snapshot_stream_t *s, db_table_t *table, size_t live,
                                        int explicit_ids, index_builder_t *builder);
 
+/* Whether a later change of the transaction changes or renames columns of
+ * the table creation made: folded into its record, which then has the
+ * columns as they end (folded). */
+static int columns_changed_after(db_t *db, const db_change_t *creation)
+{
+    const db_change_t *entry;
+    size_t i;
+    int after;
+    after = 0;
+    for (i = 0; i < ds_vec_size(&db->journal); i++) {
+        entry = (const db_change_t *)ds_vec_at(&db->journal, i);
+        if (entry == creation) after = 1;
+        else if (after && entry->table == creation->table &&
+                 (db_column_edit(entry->kind) || (entry->kind == ST_RENAME_COLUMN && entry->first != DB_NONE)))
+            return 1;
+    }
+    return 0;
+}
+
 static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, int full_image,
                         db_change_t *creation)
 {
@@ -1313,7 +1336,7 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     db_unique_t *u;
     db_foreign_key_t *fk;
     db_check_t *check;
-    int explicit_ids, packed, unindexed, extras;
+    int explicit_ids, packed, unindexed, extras, original_names;
     unsigned long descriptor[6], at;
     index_builder_t builder;
     size_t start;
@@ -1357,11 +1380,14 @@ static void write_table(snapshot_stream_t *s, db_table_t *table, size_t slots, i
     explicit_ids = full_image && table->last_id != live;
     write_name(s, creation ? creation->name : table->name);
     write_byte(s, (int)width | (explicit_ids ? 128 : 0));
+    original_names = creation && !columns_changed_after(s->db, creation);
     for (i = 0; i < width; i++) {
         col = (db_column_t *)ds_vec_at(&table->columns, i);
-        /* Names of original columns are kept at CREATE; a fresh table's
-         * expression indexes can append hidden columns before any rows. */
-        write_name(s, creation && i < ds_vec_size(&creation->items) ?
+        /* Names of original columns are kept at CREATE, which RENAME COLUMN
+         * records follow; a fresh table's expression indexes can append
+         * hidden columns before any rows. Column changes folded into it
+         * leave the columns as they end. */
+        write_name(s, original_names && i < ds_vec_size(&creation->items) ?
                    *(char **)ds_vec_at(&creation->items, i) : col->name);
         write_byte(s, col->type | (col->domain ? COLUMN_DOMAIN : 0));
         write_byte(s, col->not_null | (col->primary << 1) |
@@ -6132,7 +6158,8 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
     db_column_change_t *c;
     db_column_t *col;
     c = entry->shape;
-    col = (db_column_t *)ds_vec_at(&entry->table->columns, c->index);
+    /* The column as the change left it (catalog.c). */
+    col = c->has_after ? &c->after : (db_column_t *)ds_vec_at(&entry->table->columns, c->index);
     /* Tag 15: ADD COLUMN with a generation expression, after tag 9's parts;
      * tag 21: with an expression default, the value existing rows got and
      * the expression's text. */
@@ -6150,7 +6177,8 @@ static void write_column_change(snapshot_stream_t *s, db_change_t *entry)
         else if (c->column.has_default) write_cell(s, &c->column, &c->column.default_value);
         if (c->action == 7) {
             const char *text;
-            text = ((db_generated_t *)ds_vec_at(&entry->table->generated, c->generated_at))->text;
+            text = c->generated_text ? c->generated_text :
+                   ((db_generated_t *)ds_vec_at(&entry->table->generated, c->generated_at))->text;
             write_u32(s, strlen(text));
             write_bytes(s, text, strlen(text));
         }
@@ -6190,6 +6218,25 @@ static char *read_default_text(snapshot_stream_t *s)
     if (s->status == DB_OK && memchr(text, 0, size)) corrupt(s);
     if (s->status != DB_OK) { db_free(s->db, text); return NULL; }
     return text;
+}
+
+/* Tag 22: RENAME CONSTRAINT (db_replay_constraint_rename). */
+static void read_constraint_rename(snapshot_stream_t *s)
+{
+    char table[64], old[64], replacement[64];
+    db_table_t **found;
+    const char *key;
+    int kind;
+    read_name(s, table);
+    kind = read_byte(s);
+    read_name(s, old);
+    read_name(s, replacement);
+    if (s->status != DB_OK) return;
+    key = table;
+    found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
+    if (!found || (*found)->view_text || (*found)->sequence || kind > DB_CONSTRAINT_KEY ||
+        kind == DB_CONSTRAINT_IDENTITY) { corrupt(s); return; }
+    s->status = db_replay_constraint_rename(s->db, *found, kind, old, replacement);
 }
 
 static void read_column_change(snapshot_stream_t *s, int tag)
@@ -6382,7 +6429,12 @@ static void write_constraint_change(snapshot_stream_t *s, db_change_t *entry)
                                        db_index_options_tuned(&(*(db_index_t **)ds_vec_at(&entry->items, 0))->options) ?
                                        DB_CONSTRAINT_TUNED : 0));
     if (entry->constraint == DB_CONSTRAINT_IDENTITY) {
-        /* ADD GENERATED ... AS IDENTITY: the column, ALWAYS, the state. */
+        /* ADD GENERATED ... AS IDENTITY: the column, ALWAYS, the state;
+         * DROP IDENTITY: the column. */
+        if (!add) {
+            write_name(s, entry->old_name);
+            return;
+        }
         write_name(s, ((db_column_t *)ds_vec_at(&entry->table->columns, entry->first))->name);
         write_byte(s, entry->table->identity_always);
         write_sequence_state(s, entry->table->identity);
@@ -6441,6 +6493,26 @@ static int appended_expression_column(const db_change_t *entry)
     return shape->action == 7 && !strncmp(shape->column.name, ".ix", 3);
 }
 
+/* What the CREATE of a table the transaction created holds as it ends
+ * (write_table): its key and identity, and a dropped constraint that was
+ * in the CREATE rather than added by a record of its own. */
+static int in_creation(const db_change_t *entry)
+{
+    ds_vec_t *items;
+    if (entry->kind == ST_ADD_CONSTRAINT)
+        return entry->constraint == DB_CONSTRAINT_KEY || entry->constraint == DB_CONSTRAINT_IDENTITY;
+    if (entry->kind != ST_DROP_CONSTRAINT) return 0;
+    items = (ds_vec_t *)&entry->items;
+    if (entry->constraint == DB_CONSTRAINT_KEY || entry->constraint == DB_CONSTRAINT_IDENTITY) return 1;
+    if (!ds_vec_size(items)) return 0;
+    switch (entry->constraint) {
+    case DB_CONSTRAINT_CHECK: return !((db_check_t *)ds_vec_at(items, 0))->separate_wal;
+    case DB_CONSTRAINT_UNIQUE: return !(*(db_unique_t **)ds_vec_at(items, 0))->separate_wal;
+    case DB_CONSTRAINT_FOREIGN: return !(*(db_foreign_key_t **)ds_vec_at(items, 0))->separate_wal;
+    default: return 0;
+    }
+}
+
 static int added_unique_expression_index(const db_change_t *entry)
 {
     db_unique_t *u;
@@ -6456,8 +6528,11 @@ static int folded(db_t *db, size_t at)
     size_t i;
     entry = (db_change_t *)ds_vec_at(&db->journal, at);
     if (!db_persistent_change(entry)) return 1;
+    /* A table the transaction created is written with its columns as it
+     * ends (write_table): their changes and renames are in it. */
     if (!((entry->kind == ST_ADD_CONSTRAINT || entry->kind == ST_DROP_CONSTRAINT) &&
-          entry->constraint == DB_CONSTRAINT_INDEX) &&
+          entry->constraint == DB_CONSTRAINT_INDEX) && !db_column_edit(entry->kind) &&
+        !(entry->kind == ST_RENAME_COLUMN && entry->first != DB_NONE) && !in_creation(entry) &&
         !appended_expression_column(entry) && !added_unique_expression_index(entry)) return 0;
     for (i = 0; i < at; i++) {
         other = (db_change_t *)ds_vec_at(&db->journal, i);
@@ -6547,6 +6622,14 @@ static void write_changes(snapshot_stream_t *s, unsigned char *changes, size_t s
             write_name(s, entry->name);
             write_byte(s, table->sequence ? 0 : 1 + table->identity_always);
             write_sequence_state(s, table->sequence ? table->sequence : table->identity);
+        } else if (entry->kind == ST_RENAME_COLUMN && entry->first == DB_NONE) {
+            /* Tag 22: a constraint's or index's rename, its kind and the
+             * old and new names (the key's own new name twice). */
+            write_byte(s, 22);
+            write_name(s, entry->name);
+            write_byte(s, entry->constraint);
+            write_name(s, entry->old_name ? entry->old_name : entry->new_name);
+            write_name(s, entry->new_name);
         } else if (db_schema_edit(entry->kind)) {
             write_byte(s, entry->kind == ST_DROP ? 5 : entry->kind == ST_RENAME_TABLE ? 6 : 7);
             write_name(s, entry->name);
@@ -7177,6 +7260,21 @@ static void read_constraint_change(snapshot_stream_t *s, int tag)
     key = table;
     found = (db_table_t **)ds_rh_map_get(&s->db->catalog, &key);
     if (!found || (*found)->view_text || (*found)->sequence || kind > DB_CONSTRAINT_IDENTITY) { corrupt(s); return; }
+    if (kind == DB_CONSTRAINT_IDENTITY && tag == 14) {
+        /* DROP IDENTITY of the named column. */
+        db_table_t *t;
+        t = *found;
+        for (j = 0; j < ds_vec_size(&t->columns); j++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, j))->name, name)) break;
+        if (!t->identity || t->identity_column != j) { corrupt(s); return; }
+        db_sequence_range_drop(s->db, t);
+        db_free(s->db, t->identity);
+        t->identity = NULL;
+        t->identity_column = 0;
+        t->identity_always = 0;
+        t->version = ++s->db->layout_epoch;
+        return;
+    }
     if (kind == DB_CONSTRAINT_IDENTITY) {
         db_table_t *t;
         db_sequence_t identity;
@@ -8443,6 +8541,7 @@ static db_status_t replay_store_from(db_t *db, ds_page_store_t *wal, int countin
             else if ((tag >= 9 && tag <= 11) || tag == 15 || tag == 21) read_column_change(&s, tag);
             else if (tag == 12) read_sequence_change(&s);
             else if (tag == 13 || tag == 14) read_constraint_change(&s, tag);
+            else if (tag == 22) read_constraint_rename(&s);
             else if (tag == 16) {
                 unsigned long high, low;
                 high = read_u32(&s);

@@ -3367,6 +3367,11 @@ static db_status_t drop_list(db_stmt_t *stmt)
     status = DB_OK;
     for (i = 0; i < stmt->drop_list_count && status == DB_OK; i++) {
         b.size = 0;
+        if (!strcmp(stmt->drop_verb, "ALTER TABLE")) {
+            /* ALTER TABLE's actions, each its statement's (sql.c). */
+            status = db_sql_run(stmt->db, stmt->drop_list[i], 0, NULL, NULL);
+            continue;
+        }
         if (!strcmp(stmt->drop_verb, "TRUNCATE")) {
             db_sql_put(&b, "TRUNCATE TABLE ");
             db_sql_qualified(&b, stmt->drop_list[i]);
@@ -7110,8 +7115,15 @@ static db_status_t written_changes(db_stmt_t *stmt)
         (stmt->kind == ST_ADD_COLUMN)) return DB_OK;
     if (stmt->kind == ST_TRUNCATE && !ds_vec_size(&stmt->table->rows) &&
         (!stmt->restart_identity || !stmt->table->last_id)) return DB_OK;
-    if (stmt->kind == ST_DROP_CONSTRAINT && stmt->if_exists &&
-        !db_has_constraint(stmt->table, stmt->constraint_name)) return DB_OK;
+    if (stmt->kind == ST_DROP_CONSTRAINT && stmt->identity_add < 0 && stmt->if_exists) {
+        /* DROP IDENTITY IF EXISTS: nothing to do for an ordinary column. */
+        size_t i;
+        for (i = 0; i < ds_vec_size(&stmt->table->columns); i++)
+            if (!strcmp(((db_column_t *)ds_vec_at(&stmt->table->columns, i))->name, stmt->identity_target)) break;
+        if (i < ds_vec_size(&stmt->table->columns) && !(stmt->table->identity && stmt->table->identity_column == i))
+            return DB_OK;
+    } else if (stmt->kind == ST_DROP_CONSTRAINT && stmt->if_exists &&
+               !db_has_constraint(stmt->table, stmt->constraint_name)) return DB_OK;
     if (stmt->kind == ST_ALTER_COLUMN && stmt->alter_action == 6 && stmt->if_exists) {
         /* DROP EXPRESSION IF EXISTS: nothing to do for an ordinary column. */
         db_table_t **owner;
@@ -11109,7 +11121,8 @@ static const char *standby_refuses(db_stmt_t *stmt)
     case ST_MERGE: return "MERGE";
     case ST_TRUNCATE: return "TRUNCATE TABLE";
     case ST_CREATE: return "CREATE TABLE";
-    case ST_DROP: case ST_DROP_LIST: return "DROP TABLE";
+    case ST_DROP: return "DROP TABLE";
+    case ST_DROP_LIST: return !strcmp(stmt->drop_verb, "ALTER TABLE") ? "ALTER TABLE" : "DROP TABLE";
     case ST_VACUUM: return "VACUUM";
     case ST_AUTHORIZATION: return "GRANT";
     case ST_COMMENT: return "COMMENT";

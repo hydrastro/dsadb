@@ -187,6 +187,11 @@ static int name_taken(db_t *db, const char *name)
 }
 
 
+int db_index_name_used(db_t *db, const char *name)
+{
+    return name_taken(db, name);
+}
+
 /* CREATE INDEX's USING and WITH, as the statement gave them, for the
  * index the expression's statement makes. */
 static void put_index_options(db_sql_text_t *b, const db_stmt_t *s, int before_parts)
@@ -499,6 +504,25 @@ db_status_t db_index_expression_text(db_t *db, const char *name, char **out)
  * structures SET or RESET names, or under its new name. Its rows are
  * linked again from the table; an expression index keeps its hidden
  * column and its definition (renamed with it). */
+/* ALTER INDEX of a UNIQUE index or a key RENAME TO: ALTER TABLE ... RENAME
+ * INDEX, which renames it in place (db_rename_constraint). */
+static db_status_t rename_index(db_t *db, const db_table_t *t, const db_stmt_t *s)
+{
+    db_sql_text_t b;
+    db_status_t status;
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "ALTER TABLE ");
+    put_key(&b, t->name);
+    db_sql_put(&b, " RENAME INDEX ");
+    db_sql_quoted(&b, s->constraint_name, '"');
+    db_sql_put(&b, " TO ");
+    db_sql_quoted(&b, s->new_name, '"');
+    status = db_sql_run_text(db, &b, 0, NULL, NULL);
+    db_free(db, b.data);
+    return status;
+}
+
 db_status_t db_alter_index(db_stmt_t *s)
 {
     db_t *db;
@@ -514,15 +538,31 @@ db_status_t db_alter_index(db_stmt_t *s)
     db = s->db;
     ix = db_index_named(db, s->constraint_name, &t, &u);
     if (!ix && !u) {
-        if (name_taken(db, s->constraint_name))
+        if (name_taken(db, s->constraint_name)) {
+            /* A key's or UNIQUE constraint's index: RENAME TO renames the
+             * constraint, as PostgreSQL's does. */
+            size_t cursor;
+            const void *k;
+            void *v;
+            cursor = 0;
+            t = NULL;
+            while (!t && ds_rh_map_next(&db->catalog, &cursor, &k, &v))
+                if (db_has_constraint(*(db_table_t **)v, s->constraint_name)) t = *(db_table_t **)v;
+            if (t && s->new_name && !(s->index_given & 3) && !s->index_reset) return rename_index(db, t, s);
             return db_fail_state(db, "0A000", DB_SYNTAX, 0,
                                  "the index of a UNIQUE constraint or primary key is the constraint's");
+        }
         if (s->if_exists) return DB_OK;
         return db_fail_state(db, "42704", DB_NOT_FOUND, 0, "unknown index");
     }
     status = db_check_owner(db, t->name);
     if (status != DB_OK) return status;
     if (u) {
+        int expression;
+        expression = 0;
+        for (i = 0; i < u->count; i++)
+            if (db_hidden_column((db_column_t *)ds_vec_at(&t->columns, u->columns[i]))) expression = 1;
+        if (s->new_name && !expression && !(s->index_given & 3) && !s->index_reset) return rename_index(db, t, s);
         if (s->new_name || (s->index_given & 3) || s->index_reset)
             return db_fail_state(db, "0A000", DB_SYNTAX, 0,
                                  "a UNIQUE index is its constraint's: its keys follow unique_map, its name the "

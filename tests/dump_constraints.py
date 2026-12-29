@@ -350,8 +350,12 @@ def colliding_checks(cli, work):
     atomic_restore(cli, failed, backup, "file", fails="23514")
     assert run(cli, *args, "-e", "SELECT id FROM sentinel").endswith(b"12\n")
     assert run(cli, *args, "-e", "SELECT * FROM check_order", fails="42P01") == b""
+    # A table created in the transaction takes the CHECK, kept as it
+    # reopens.
     run(cli, *args, sql="""BEGIN; CREATE TABLE ordinary_check(id INT);
-        ALTER TABLE ordinary_check ADD CONSTRAINT invalid_here CHECK (id>0); COMMIT;""", fails="55000")
+        ALTER TABLE ordinary_check ADD CONSTRAINT invalid_here CHECK (id>0); COMMIT;""")
+    run(cli, *args, "-e", "INSERT INTO ordinary_check VALUES (0)", fails="23514")
+    assert b"invalid_here" in run(cli, *args, "--dump")
 
 
 def colliding_subquery_check(cli, work):
