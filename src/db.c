@@ -4340,6 +4340,7 @@ static db_status_t stream_recursive(db_stmt_t *s, db_derived_t *d, db_stmt_t *ar
 struct db_lazy_recursion {
     ds_vec_t working;              /* The table's rows own these. */
     db_map_t seen;                 /* UNION: the rows so far. */
+    size_t width;                  /* The rows' width, which seen's hash reads. */
     int running;                   /* An iteration runs: no reader asks for more. */
 };
 
@@ -4440,8 +4441,9 @@ static db_status_t lazy_begin(db_stmt_t *s, db_derived_t *d)
     width = ds_vec_size(&d->table->columns);
     z = (struct db_lazy_recursion *)db_calloc(s->db, 1, sizeof(*z));
     if (!z) return db_alloc_error(s->db);
+    z->width = width;
     if (!d->union_all) {
-        status = db_tuple_map(s, &z->seen, &width, 0, DB_MAP_ROLE_DISTINCT);
+        status = db_tuple_map(s, &z->seen, &z->width, 0, DB_MAP_ROLE_DISTINCT);
         if (status != DB_OK) { db_free(s->db, z); return status; }
     }
     ds_vec_init(&z->working, sizeof(db_row_slot_t), &s->db->context);
