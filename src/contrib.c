@@ -1,12 +1,13 @@
 /* Functions of PostgreSQL's contrib modules, built in: pg_trgm's
  * trigrams (similarity, word_similarity, strict_word_similarity,
  * show_trgm, the % and <-> operators on text), unaccent, fuzzystrmatch's
- * levenshtein, soundex and difference, pgcrypto's digest, hmac and
- * gen_random_bytes, and uuid-ossp's generators and namespaces. Each gives
- * what the module gives: trigrams are made as pg_trgm makes them (words
- * of letters and digits, lower-cased, two spaces before and one after,
- * a trigram of other characters folded by PostgreSQL's legacy CRC-32),
- * so the numbers match its. */
+ * levenshtein, soundex and difference, pgcrypto's digest, hmac,
+ * gen_random_bytes, crypt and gen_salt (crypt.c), and uuid-ossp's
+ * generators and namespaces. Each gives what the module gives: trigrams
+ * are made as pg_trgm makes them (words of letters and digits,
+ * lower-cased, two spaces before and one after, a trigram of other
+ * characters folded by PostgreSQL's legacy CRC-32), so the numbers match
+ * its. */
 #include "internal.h"
 
 #include <stdio.h>
@@ -53,7 +54,8 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"network_supeq", CONTRIB_INET_SUPERNET_EQ, 2, 2, DB_BOOLEAN},
     {"network_overlap", CONTRIB_INET_OVERLAP, 2, 2, DB_BOOLEAN},
     {"sha224", CONTRIB_SHA224, 1, 1, DB_BINARY}, {"sha384", CONTRIB_SHA384, 1, 1, DB_BINARY},
-    {"sha512", CONTRIB_SHA512, 1, 1, DB_BINARY}
+    {"sha512", CONTRIB_SHA512, 1, 1, DB_BINARY},
+    {"crypt", CONTRIB_CRYPT, 2, 2, DB_TEXT}, {"gen_salt", CONTRIB_GEN_SALT, 1, 2, DB_TEXT}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -81,7 +83,8 @@ int db_contrib_volatile(int code)
 {
     if (code >= BUILTIN_FIRST) return db_builtin_volatile(code);
     return code == CONTRIB_RANDOM_BYTES || code == CONTRIB_UUID_V1 || code == CONTRIB_UUID_V1MC ||
-           code == CONTRIB_SET_LIMIT || code == CONTRIB_SHOW_LIMIT || code == CONTRIB_TRGM_MATCH;
+           code == CONTRIB_SET_LIMIT || code == CONTRIB_SHOW_LIMIT || code == CONTRIB_TRGM_MATCH ||
+           code == CONTRIB_GEN_SALT;
 }
 
 /* The result's type; arguments of other types fail (42883). */
@@ -101,7 +104,8 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
         if (code == CONTRIB_SET_LIMIT || (code == CONTRIB_INET_SET_MASKLEN && i == 1)) text_like = db_is_numeric(type);
         else if ((code == CONTRIB_LEVENSHTEIN || code == CONTRIB_LEVENSHTEIN_LE) && i >= 2)
             text_like = type == DB_INTEGER || type == DB_BIGINT;
-        else if (code == CONTRIB_RANDOM_BYTES) text_like = type == DB_INTEGER || type == DB_BIGINT;
+        else if (code == CONTRIB_RANDOM_BYTES || (code == CONTRIB_GEN_SALT && i == 1))
+            text_like = type == DB_INTEGER || type == DB_BIGINT;
         if (!text_like)
             return db_fail_state(db, "42883", DB_TYPE, offset, "function does not exist for these argument types");
     }
@@ -996,6 +1000,13 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         k = digest_named(&name);
         digest_run(k, (const unsigned char *)args[0].u.basic.text.data, args[0].u.basic.text.size, sum);
         return binary_result(s, sum, k->size, out);
+    }
+    case CONTRIB_CRYPT: return db_crypt(s, &args[0].u.basic.text, &args[1].u.basic.text, out);
+    case CONTRIB_GEN_SALT: {
+        long rounds;
+        rounds = 0;
+        if (ins->index == 2 && !db_value_long(&args[1], &rounds)) rounds = -1;
+        return db_gen_salt(s, &args[0].u.basic.text, ins->index == 2, rounds, out);
     }
     case CONTRIB_UUID_V3: case CONTRIB_UUID_V5:
         return uuid_named(s, code == CONTRIB_UUID_V3 ? 3 : 5, &args[0].u.basic.text, &args[1].u.basic.text, out);

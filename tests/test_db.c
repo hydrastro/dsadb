@@ -5160,7 +5160,11 @@ static void test_syntax_extras(void)
         "'\xc3\xa9', 'LATIN1'), 'LATIN1'), get_bit(set_bit(convert_to(y, 'UTF8'), 1, 1), 1), "
         "uuid_extract_version(uuidv7()), CAST(UPPER(gen_random_uuid()) AS uuid) IS NOT NULL, unistr('\\0061' || y), "
         "to_bin(id), to_oct(id), pg_size_bytes(CAST(id AS VARCHAR(3)) || ' kB'), crc32c(y), "
-        "int8send(CAST(id AS BIGINT)), length(timeofday()), clock_timestamp() IS NOT NULL FROM h WHERE id < 4"
+        "int8send(CAST(id AS BIGINT)), length(timeofday()), clock_timestamp() IS NOT NULL FROM h WHERE id < 4",
+        /* pgcrypto's crypt and gen_salt (crypt.c). */
+        "SELECT crypt(y, '$2a$04$CCCCCCCCCCCCCCCCCCCCC.'), crypt(y, '$1$abc'), crypt(y, '$5$rounds=1000$abc'), "
+        "crypt(y, '$6$rounds=1000$abc'), length(gen_salt('bf', 4)), length(gen_salt('sha512crypt')) FROM h "
+        "WHERE id < 3"
     };
     db_config_init(&config);
     db = open_db(&config);

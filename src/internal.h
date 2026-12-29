@@ -4077,7 +4077,9 @@ enum {
     CONTRIB_INET_SAME_FAMILY, CONTRIB_INET_MERGE, CONTRIB_INET_SUBNET, CONTRIB_INET_SUBNET_EQ,
     CONTRIB_INET_SUPERNET, CONTRIB_INET_SUPERNET_EQ, CONTRIB_INET_OVERLAP,
     /* PostgreSQL 11's sha224, sha384 and sha512 of bytea, beside digest. */
-    CONTRIB_SHA224, CONTRIB_SHA384, CONTRIB_SHA512
+    CONTRIB_SHA224, CONTRIB_SHA384, CONTRIB_SHA512,
+    /* pgcrypto's password hashing (crypt.c). */
+    CONTRIB_CRYPT, CONTRIB_GEN_SALT
 };
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
@@ -4435,6 +4437,10 @@ void db_md5_digest(const unsigned char *data, size_t size, unsigned char out[16]
 void db_sha1_digest(const unsigned char *data, size_t size, unsigned char out[20]);
 void db_sha256_digest(const unsigned char *data, size_t size, unsigned char out[32]);
 void db_sha512_digest(const unsigned char *data, size_t size, unsigned char *out, size_t out_size);
+void db_sha512_compress(unsigned long h[16], const unsigned char *block);
+/* crypt.c: pgcrypto's crypt() and gen_salt() (bcrypt, md5crypt, SHA-crypt). */
+db_status_t db_crypt(db_stmt_t *s, const db_text_t *password, const db_text_t *salt, db_value_t *out);
+db_status_t db_gen_salt(db_stmt_t *s, const db_text_t *type, int rounded, long rounds, db_value_t *out);
 /* Pages of an encrypted store that failed their tag (live.c). */
 unsigned long db_store_seal_failures(const db_t *db);
 /* A live store whose pages are compressed (pack.c). */

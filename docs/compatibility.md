@@ -323,8 +323,15 @@ The functions of PostgreSQL's common contrib modules are built in, as if
 - fuzzystrmatch: `levenshtein` (with costs too), `levenshtein_less_equal`,
   `soundex` and `difference`, over characters, at most 255 each.
 - pgcrypto: `digest(data, type)` and `hmac(data, key, type)` with md5,
-  sha1, sha224, sha256, sha384 and sha512, and `gen_random_bytes(n)`.
-  Not here: `crypt`, `gen_salt` and the PGP functions.
+  sha1, sha224, sha256, sha384 and sha512, and `gen_random_bytes(n)`;
+  `crypt(password, salt)` and `gen_salt(type [, rounds])` with bcrypt
+  (`bf`: `$2a$`, rounds 4 to 31, 6 by default; `$2b$` and `$2y$` hashes
+  of other systems check too, `$2x$` with its old bug), md5crypt (`md5`,
+  `$1$`) and PostgreSQL 18's sha256crypt and sha512crypt (`$5$`, `$6$`,
+  rounds 1000 to 999999999, 5000 by default), each hash as libc's
+  crypt() makes it, so `crypt(password, hash) = hash` checks a password
+  hashed anywhere. A statement timeout stops a long hash. Not here: the
+  DES-based `des` and `xdes`, and the PGP functions.
 - uuid-ossp: `uuid_generate_v1`, `uuid_generate_v1mc` (time-ordered, with
   a random multicast node), `uuid_generate_v3`, `uuid_generate_v4`,
   `uuid_generate_v5` and the namespaces `uuid_nil`, `uuid_ns_dns`,

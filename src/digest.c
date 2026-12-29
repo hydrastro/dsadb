@@ -324,6 +324,22 @@ static void sha512_block(w64_t h[8], const unsigned char *b)
     for (i = 0; i < 8; i++) h[i] = w64_add(h[i], v[i]);
 }
 
+/* A block into SHA-512's state, as 16 halves (high first) of its words. */
+void db_sha512_compress(unsigned long h[16], const unsigned char *block)
+{
+    w64_t w[8];
+    int i;
+    for (i = 0; i < 8; i++) {
+        w[i].hi = h[2 * i];
+        w[i].lo = h[2 * i + 1];
+    }
+    sha512_block(w, block);
+    for (i = 0; i < 8; i++) {
+        h[2 * i] = w[i].hi;
+        h[2 * i + 1] = w[i].lo;
+    }
+}
+
 /* SHA-512, or SHA-384 (its own start, its first 48 bytes) when out_size
  * is 48. */
 void db_sha512_digest(const unsigned char *data, size_t size, unsigned char *out, size_t out_size)
