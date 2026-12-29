@@ -657,7 +657,7 @@ enum {
     PGF_TXID_IF_ASSIGNED, PGF_STAT_RESET, PGF_STAT_RESET_SHARED, PGF_STAT_RESET_TABLE,
     PGF_LEDGER_DIGEST, PGF_LEDGER_VERIFY, PGF_ACLDEFAULT, PGF_FUNCTION_SQLBODY, PGF_REPLICA_IDENTITY_INDEX,
     PGF_HAS_TABLE, PGF_HAS_SCHEMA, PGF_HAS_DATABASE, PGF_HAS_ROLE, PGF_TRIGGER_DEPTH, PGF_FUNCTION_IDENTITY,
-    PGF_NOTIFY, PGF_TRIGGERDEF
+    PGF_NOTIFY, PGF_TRIGGERDEF, PGF_TABLE_SIZE, PGF_TOTAL_SIZE
 };
 /* A pg_catalog function's code for name with args arguments, or -1; its result type. */
 int db_pg_function(const char *name, size_t args);
@@ -4233,6 +4233,12 @@ enum {
  * (stored) or as a computed value (sizes.c); pg_size_pretty's text. */
 db_status_t db_pg_column_size(db_stmt_t *s, const db_value_t *v, int stored, db_value_t *out);
 db_status_t db_pg_size_pretty(db_stmt_t *s, const db_value_t *v, db_value_t *out);
+/* PostgreSQL's pages of a table and of a B-tree index of it, estimated
+ * from the rows: bytes (sizes.c). */
+long db_pg_heap_bytes(db_t *db, const struct db_table *t, long *toast);
+long db_pg_index_bytes(db_t *db, const struct db_table *t, const size_t *columns, size_t count,
+                       const size_t *include, size_t include_count);
+long db_pg_fsm_bytes(long heap_bytes);
 /* Whether text is a type's name and nothing else, as CAST (x AS name)
  * reads it (sql.c): DB_OK, or the error (42601, or the type's 42704). */
 db_status_t db_type_name_check(db_t *db, const char *text, size_t size);

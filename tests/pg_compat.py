@@ -1954,6 +1954,42 @@ def rows_from(dsadb):
     db.close()
 
 
+def relation_sizes(dsadb):
+    """pg_relation_size, pg_table_size, pg_indexes_size and
+    pg_total_relation_size by name or oid: the bytes of PostgreSQL 17's
+    pages for the same rows, the forks, sequences, views, indexes and the
+    errors, as PostgreSQL 17 answers them."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE t (id integer PRIMARY KEY, v text)")
+    q("CREATE TABLE e (id integer)")
+    sizes = ("SELECT pg_relation_size('t'), pg_table_size('t'), pg_indexes_size('t'), pg_total_relation_size('t'), "
+             "pg_relation_size('t_pkey'), pg_relation_size('t', 'fsm'), pg_relation_size('t', 'vm')")
+    case(db, sizes, [(0, 8192, 8192, 16384, 8192, 0, 0)])
+    case(db, "SELECT pg_relation_size('e'), pg_table_size('e'), pg_indexes_size('e'), pg_total_relation_size('e')",
+         [(0, 0, 0, 0)])
+    q("INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 10000) g")
+    case(db, sizes, [(1417216, 1449984, 245760, 1695744, 245760, 24576, 0)])
+    case(db, "SELECT pg_relation_size(oid) FROM pg_class WHERE relname = 't'", [(1417216,)])
+    case(db, "SELECT pg_relation_size('t'::regclass, 'main'), pg_size_pretty(pg_total_relation_size('t'))",
+         [(1417216, "1656 kB")])
+    case(db, "SELECT pg_relation_size('\"t\"'), pg_relation_size('public.t'), pg_relation_size('T')",
+         [(1417216, 1417216, 1417216)])
+    q("CREATE TABLE nulls (a integer, b integer, c text)")
+    q("INSERT INTO nulls SELECT CASE WHEN g % 2 = 0 THEN g END, g, NULL FROM generate_series(1, 9000) g")
+    case(db, "SELECT pg_relation_size('nulls')", [(327680,)])
+    q("CREATE SEQUENCE sq")
+    q("CREATE VIEW vv AS SELECT 1")
+    case(db, "SELECT pg_relation_size('sq'), pg_table_size('sq'), pg_total_relation_size('sq'), "
+             "pg_relation_size('vv'), pg_total_relation_size('vv')", [(8192, 8192, 8192, 0, 0)])
+    case(db, "SELECT pg_indexes_size('t_pkey'), pg_total_relation_size('t_pkey'), pg_table_size('t_pkey')",
+         [(0, 245760, 245760)])
+    case(db, "SELECT pg_relation_size('t', NULL), pg_relation_size(NULL::regclass)", [(None, None)])
+    case(db, "SELECT pg_relation_size('t', 'bogus')", "invalid fork name")
+    case(db, "SELECT pg_relation_size('nope')", 'relation "nope" does not exist')
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -2932,6 +2968,7 @@ def main():
         merge_by_source(dsadb)
         statement_trigger_events(dsadb)
         rows_from(dsadb)
+        relation_sizes(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

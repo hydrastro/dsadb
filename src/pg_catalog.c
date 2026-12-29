@@ -3475,9 +3475,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"pg_collation_is_visible", PGF_IS_VISIBLE, 1, 1, DB_BOOLEAN},
     {"pg_relation_is_publishable", PGF_FALSE, 1, 1, DB_BOOLEAN},
     {"pg_partition_ancestors", PGF_SAME, 1, 1, DB_INTEGER},
-    {"pg_table_size", PGF_RELATION_SIZE, 1, 1, DB_BIGINT},
+    {"pg_table_size", PGF_TABLE_SIZE, 1, 1, DB_BIGINT},
     {"pg_relation_size", PGF_RELATION_SIZE, 1, 2, DB_BIGINT},
-    {"pg_total_relation_size", PGF_RELATION_SIZE, 1, 1, DB_BIGINT},
+    {"pg_total_relation_size", PGF_TOTAL_SIZE, 1, 1, DB_BIGINT},
     {"pg_indexes_size", PGF_INDEXES_SIZE, 1, 1, DB_BIGINT},
     {"pg_size_pretty", PGF_SIZE_PRETTY, 1, 1, DB_TEXT},
     {"pg_get_statisticsobjdef_columns", PGF_NULL_TEXT, 1, 1, DB_TEXT},
@@ -3627,12 +3627,18 @@ static long oid_argument(const db_value_t *v)
     return v->u.basic.integer;
 }
 
-static long size_estimate(const relation_t *r)
+/* A relation's pages as PostgreSQL's would be (sizes.c): a table's heap
+ * (its TOAST relation's too in *toast), an index's B-tree, a sequence's
+ * page, a view's none. */
+static long size_estimate(db_t *db, const relation_t *r, long *toast)
 {
-    long width, rows;
-    rows = rows_of(r->table);
-    width = r->kind == 'i' ? 16 + 8 * (long)r->count : 24 + 8 * (long)visible_count(r->table);
-    return 8192L * ((rows * width + 8191L) / 8192L + 1);
+    if (toast) *toast = 0;
+    if (r->kind == 'i') {
+        return db_pg_index_bytes(db, r->table, r->columns, r->count, r->include, r->include_count);
+    }
+    if (r->kind == 'S') return 8192L;
+    if (r->kind == 'v' || r->kind == 'f') return 0;
+    return db_pg_heap_bytes(db, r->table, toast);
 }
 
 /* A text argument as a C string (cut at size - 1 bytes). */
@@ -3730,6 +3736,34 @@ static int relation_key_named(db_t *db, const char *name, char *out, size_t size
         }
     }
     return 0;
+}
+
+/* The relation a text names, as the regclass of it: a table, view,
+ * sequence or index of the name (quoted, or folded to lower case; under
+ * public. or not); 42P01 for none. */
+static db_status_t relation_named(db_t *db, const db_value_t *v, relation_t *r)
+{
+    char name[200], key[200], folded[200], message[260];
+    const char *bare;
+    walk_t w;
+    size_t i, n;
+    int quoted;
+    text_copy(v, name, sizeof(name));
+    if (relation_key_named(db, name, key, sizeof(key))) {
+        memset(&w, 0, sizeof(w));
+        while (relation_next(db, &w, r))
+            if (r->kind != 'i' && r->table && !strcmp(r->table->name, key)) return DB_OK;
+    }
+    bare = !strncmp(name, "public.", 7) ? name + 7 : name;
+    quoted = bare[0] == '"';
+    for (i = n = 0; bare[i] && n + 1 < sizeof(folded); i++)
+        if (bare[i] != '"') folded[n++] = (char)(!quoted && bare[i] >= 'A' && bare[i] <= 'Z' ? bare[i] + 32 : bare[i]);
+    folded[n] = '\0';
+    memset(&w, 0, sizeof(w));
+    while (relation_next(db, &w, r))
+        if (r->kind == 'i' && r->index_name && !strcmp(r->index_name, folded)) return DB_OK;
+    sprintf(message, "relation \"%.200s\" does not exist", name);
+    return db_fail_state(db, "42P01", DB_NOT_FOUND, 0, message);
 }
 
 /* A schema's name by its oid (namespace_oid). */
@@ -3905,16 +3939,40 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
     case PGF_SAME:
         *out = integer(oid);
         return DB_OK;
-    case PGF_RELATION_SIZE: case PGF_INDEXES_SIZE: {
-        long total;
+    case PGF_RELATION_SIZE: case PGF_INDEXES_SIZE: case PGF_TABLE_SIZE: case PGF_TOTAL_SIZE: {
+        /* pg_relation_size(r [, fork]): a fork's pages (a heap's free
+         * space map, as its pages make it; the visibility map, made by
+         * PostgreSQL's VACUUM, and the init fork, 0); pg_table_size, with
+         * its free space map and its TOAST relation's; pg_indexes_size,
+         * its indexes'; pg_total_relation_size, all of them. */
+        long total, toast, fsm;
         walk_t w;
-        if (!relation_by_oid(db, oid, &r)) return DB_OK;
-        total = code == PGF_INDEXES_SIZE ? 0 : size_estimate(&r);
-        if (code == PGF_INDEXES_SIZE) {
+        toast = fsm = 0;
+        if (args[0].type == DB_TEXT) {
+            db_status_t status;
+            status = relation_named(db, &args[0], &r);
+            if (status != DB_OK) return status;
+        } else if (!relation_by_oid(db, oid, &r)) return DB_OK;
+        if (code == PGF_RELATION_SIZE && ins->index > 1) {
+            char fork[16];
+            text_copy(&args[1], fork, sizeof(fork));
+            if (strcmp(fork, "main") && strcmp(fork, "fsm") && strcmp(fork, "vm") && strcmp(fork, "init"))
+                return db_fail_state(db, "22023", DB_ERROR, 0, "invalid fork name");
+            if (strcmp(fork, "main")) {
+                total = !strcmp(fork, "fsm") && r.kind != 'i' && r.kind != 'S' ?
+                        db_pg_fsm_bytes(size_estimate(db, &r, NULL)) : 0;
+                *out = bigint(total);
+                return DB_OK;
+            }
+        }
+        total = code == PGF_INDEXES_SIZE ? 0 : size_estimate(db, &r, &toast);
+        if (r.kind != 'i' && r.kind != 'S') fsm = db_pg_fsm_bytes(total);
+        if (code != PGF_RELATION_SIZE && code != PGF_INDEXES_SIZE) total += toast + fsm;
+        if ((code == PGF_INDEXES_SIZE || code == PGF_TOTAL_SIZE) && r.kind != 'i') {
             relation_t k;
             memset(&w, 0, sizeof(w));
             while (relation_next(db, &w, &k))
-                if (k.kind == 'i' && k.table == r.table) total += size_estimate(&k);
+                if (k.kind == 'i' && k.table == r.table) total += size_estimate(db, &k, NULL);
         }
         *out = bigint(total);
         return DB_OK;

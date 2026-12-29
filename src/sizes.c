@@ -219,6 +219,186 @@ db_status_t db_pg_column_size(db_stmt_t *s, const db_value_t *v, int stored, db_
     return DB_OK;
 }
 
+/* ---- relation sizes ------------------------------------------------------ */
+
+/* PostgreSQL's 8 kB pages hold a relation: a 24-byte page header, a 4-byte
+ * line pointer per tuple, tuples 8-aligned. A heap tuple has a 23-byte
+ * header and a NULL bitmap when a cell is NULL; a value over 2,000 bytes
+ * goes to the TOAST relation, an 18-byte pointer staying. A B-tree tuple
+ * has an 8-byte header; its pages a 16-byte special space, its leaves
+ * filled to 90% (the fillfactor), its inner levels over them, and a
+ * metapage. The sizes are those pages', from the rows: an even sample of
+ * 10,000 of a larger table, the pages scaled to all of its rows. */
+#define PG_PAGE 8192L
+#define PG_SAMPLE 10000UL
+#define PG_TOAST 2000L
+
+/* A cell stored from at: where it ends, aligned unless a short varlena;
+ * its out-of-line bytes to toast. */
+static long cell_at(db_t *db, const db_column_t *column, const db_value_t *v, long at, long *toast)
+{
+    long size;
+    int width, align;
+    width = fixed_width((int)v->type, &align);
+    if (column->smallint) width = align = 2;
+    if (width) return ((at + align - 1) & ~(long)(align - 1)) + width;
+    size = v->type == DB_DECIMAL ? value_numeric(v) : v->type == DB_JSONB ? jsonb_bytes(v) :
+           db_is_collection(v->type) ? array_bytes(db, v) : (long)v->u.basic.text.size;
+    if (size > PG_TOAST) {
+        *toast += size;
+        return at + 18;
+    }
+    if (size <= 126) return at + 1 + size;
+    return ((at + 3) & ~3L) + 4 + size;
+}
+
+/* A row's heap tuple, its line pointer with it. */
+static long heap_tuple(db_t *db, const db_table_t *t, const db_value_t *row, long *toast)
+{
+    const db_column_t *column;
+    size_t i, columns, nulls;
+    long at;
+    for (i = columns = nulls = 0; i < ds_vec_size((ds_vec_t *)&t->columns); i++) {
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (db_hidden_column(column)) continue;
+        columns++;
+        nulls += row[i].type == DB_NULL;
+    }
+    at = 23 + (nulls ? (long)(columns + 7) / 8 : 0);
+    at = (at + 7) & ~7L;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->columns); i++) {
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (db_hidden_column(column) || row[i].type == DB_NULL) continue;
+        at = cell_at(db, column, &row[i], at, toast);
+    }
+    return ((at + 7) & ~7L) + 4;
+}
+
+/* A B-tree tuple of a row's key and INCLUDE cells, its line pointer with it. */
+static long index_tuple(db_t *db, const db_table_t *t, const db_value_t *row, const size_t *columns, size_t count,
+                        const size_t *include, size_t include_count)
+{
+    long at, toast;
+    size_t i, nulls;
+    toast = 0;
+    for (i = nulls = 0; i < count + include_count; i++)
+        nulls += row[i < count ? columns[i] : include[i - count]].type == DB_NULL;
+    at = 8 + (nulls ? 4 : 0);
+    for (i = 0; i < count + include_count; i++) {
+        size_t c;
+        c = i < count ? columns[i] : include[i - count];
+        if (row[c].type == DB_NULL) continue;
+        at = cell_at(db, (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, c), &row[c], at, &toast);
+    }
+    return ((at + 7) & ~7L) + 4;
+}
+
+static size_t live_rows(const db_table_t *t)
+{
+    return ds_vec_size((ds_vec_t *)&t->rows) - t->holes;
+}
+
+/* The pages tuples of the sampled rows fill, in turn, room bytes to a
+ * page, scaled to all the table's rows. */
+static long sampled_pages(db_t *db, const db_table_t *t, long room, const size_t *columns, size_t count,
+                          const size_t *include, size_t include_count, long *toast)
+{
+    db_row_holder_t held;
+    const db_value_t *row;
+    size_t slots, step, i, sampled, rows;
+    long pages, left, need;
+    double scaled;
+    rows = live_rows(t);
+    slots = ds_vec_size((ds_vec_t *)&t->rows);
+    if (!rows || t->disk) return 0;
+    step = slots > PG_SAMPLE ? slots / PG_SAMPLE : 1;
+    memset(&held, 0, sizeof(held));
+    pages = 1;
+    left = room;
+    for (i = sampled = 0; i < slots; i += step) {
+        row = db_row_peek(db, (db_table_t *)t, db_slot((db_table_t *)t, i), &held);
+        if (!row) continue;
+        need = columns ? index_tuple(db, t, row, columns, count, include, include_count) :
+                         heap_tuple(db, t, row, toast);
+        if (need > left && left < room) {
+            pages++;
+            left = room;
+        }
+        left -= need;
+        sampled++;
+    }
+    db_row_holder_release(db, &held);
+    if (!sampled) return 0;
+    scaled = (double)pages * (double)rows / (double)sampled;
+    if (toast) *toast = (long)((double)*toast * (double)rows / (double)sampled);
+    return (long)ceil(scaled);
+}
+
+/* Whether a table has a varlena column: PostgreSQL then gives it a TOAST
+ * relation, whose index's metapage is there however few its rows. */
+static int toastable(const db_table_t *t)
+{
+    const db_column_t *column;
+    size_t i;
+    int align;
+    for (i = 0; i < ds_vec_size((ds_vec_t *)&t->columns); i++) {
+        column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
+        if (!db_hidden_column(column) && !column->smallint && !fixed_width((int)column->type, &align)) return 1;
+    }
+    return 0;
+}
+
+/* A table's heap, in bytes, and its TOAST relation's (with its index) in
+ * *toast; a table that is not resident: its rows at their columns'
+ * widths, as written. */
+long db_pg_heap_bytes(db_t *db, const db_table_t *t, long *toast)
+{
+    long pages, out_of_line;
+    out_of_line = 0;
+    pages = sampled_pages(db, t, PG_PAGE - 24, NULL, 0, NULL, 0, &out_of_line);
+    if (!pages && live_rows(t) && t->disk) {
+        long width;
+        width = 24 + 8 * (long)ds_vec_size((ds_vec_t *)&t->columns) + 4;
+        pages = ((long)live_rows(t) * width + PG_PAGE - 25) / (PG_PAGE - 24);
+    }
+    /* TOAST's chunks, four to a page, and a leaf of its index for them. */
+    if (toast) {
+        *toast = toastable(t) ? PG_PAGE : 0;
+        if (out_of_line) *toast += (((out_of_line + 1995) / 1996 + 3) / 4 + 1) * PG_PAGE;
+    }
+    return pages * PG_PAGE;
+}
+
+/* A heap's free space map: none for at most 4 pages, else a root, a
+ * middle page and a leaf for each 4,069 heap pages, as PostgreSQL makes
+ * it as a heap grows. */
+long db_pg_fsm_bytes(long heap_bytes)
+{
+    long pages;
+    pages = heap_bytes / PG_PAGE;
+    return pages <= 4 ? 0 : (2 + (pages + 4068) / 4069) * PG_PAGE;
+}
+
+/* A B-tree index of a table, in bytes: its metapage and the leaves of
+ * its keys and INCLUDE cells, with their inner levels. */
+long db_pg_index_bytes(db_t *db, const db_table_t *t, const size_t *columns, size_t count, const size_t *include,
+                       size_t include_count)
+{
+    long leaves, level, pages, room;
+    room = (PG_PAGE - 24 - 16) * 9 / 10;
+    leaves = sampled_pages(db, t, room, columns, count, include, include_count, NULL);
+    if (!leaves && live_rows(t) && t->disk)
+        leaves = ((long)live_rows(t) * (16 + 8 * (long)(count + include_count)) + room - 1) / room;
+    pages = 1 + leaves;
+    /* Inner levels: a downlink each for the pages below (as wide as a
+     * leaf tuple, about), up to one root. */
+    for (level = leaves; level > 1; ) {
+        level = (level + 255) / 256;
+        pages += level;
+    }
+    return pages * PG_PAGE;
+}
+
 /* ---- pg_size_pretty ------------------------------------------------------ */
 
 /* The count in bytes below 10240 of them, else in the largest of kB, MB,

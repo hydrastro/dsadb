@@ -714,6 +714,19 @@ and `oid::regclass`, `regtype`, `regnamespace`, `OPERATOR(pg_catalog.~)`,
 an array column compared with `'{...}'`, and functions in FROM (`FROM
 generate_series(1, n) s` names its value `s` too).
 
+`pg_relation_size(relation [, fork])`, `pg_table_size`, `pg_indexes_size`
+and `pg_total_relation_size` take a relation's name or oid (42P01 for no
+such relation) and answer the bytes PostgreSQL's pages would take: a
+table's heap (tuple headers, NULL bitmaps, aligned cells, line pointers,
+values over 2,000 bytes in its TOAST relation), its free space map once
+it passes 4 pages, a B-tree for each index and key (90% full leaves,
+INCLUDE columns in them, a metapage), 8 kB for a sequence and nothing
+for a view. They are estimated from the rows, from an even sample of
+10,000 of a larger table, and match PostgreSQL's for uncompressed rows;
+PostgreSQL compresses long values and dedups an index's repeated keys,
+which these sizes leave out, and its visibility map (made by VACUUM) is
+0 here.
+
 `pg_stat_statements` counts each statement an application prepares (the
 server's simple queries by shape, so `WHERE id = 1` and `WHERE id = 2`
 are one): `calls`, `rows`, `total_exec_time`, `min_exec_time`,

@@ -124,7 +124,8 @@ int db_reader_refuses_function(int code)
     case PGF_SWITCH_WAL: case PGF_PROMOTE: case PGF_REPLAY_PAUSE: case PGF_REPLAY_RESUME: case PGF_REPLAY_PAUSED:
     case PGF_REPLAY_PAUSE_STATE: case PGF_RELOAD_CONF: case PGF_DATABASE_SIZE: case PGF_START_TIME:
     case PGF_TXID_CURRENT: case PGF_TXID_IF_ASSIGNED: case PGF_STAT_RESET: case PGF_STAT_RESET_SHARED:
-    case PGF_STAT_RESET_TABLE: case PGF_RELATION_SIZE: case PGF_INDEXES_SIZE:
+    case PGF_STAT_RESET_TABLE: case PGF_RELATION_SIZE: case PGF_INDEXES_SIZE: case PGF_TABLE_SIZE:
+    case PGF_TOTAL_SIZE:
         return 1;
     default:
         return 0;
