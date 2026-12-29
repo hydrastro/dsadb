@@ -169,10 +169,13 @@ def fragments(db):
     error(db, "SELECT JSON_QUERY('[1,2]','$[*]' EMPTY OBJECT ON EMPTY ERROR ON ERROR)", "22034")
     for path in ("$.a[*].b", "$[*][*]", "$.*", "$[1 to 5]", "$[-1]"):
         error(db, f"SELECT JSON_QUERY('[]',{quote(path)} EMPTY ARRAY ON ERROR)", "22023")
-    for clause in ("WITH CONDITIONAL", "WITHOUT WITH WRAPPER", "OMIT QUOTES", "RETURNING JSON",
+    for clause in ("WITH CONDITIONAL", "WITHOUT WITH WRAPPER", "WITH WRAPPER OMIT QUOTES", "RETURNING INTEGER",
                    "EMPTY OBJECT ON EMPTY NULL ON EMPTY", "NULL ON ERROR NULL ON EMPTY",
                    "EMPTY OBJECT ON ERROR ERROR ON ERROR"):
         assert db.run(f"SELECT JSON_QUERY('[]','$' {clause})")[0] == "error", clause
+    # PostgreSQL's OMIT QUOTES and RETURNING json (the text) and jsonb.
+    check(db, """SELECT JSON_QUERY('{"a":"x\\ty"}','$.a' OMIT QUOTES), JSON_QUERY('[1]','$' RETURNING JSON),
+          JSON_QUERY('{"a":"x"}','$.a' RETURNING JSONB OMIT QUOTES)""", [("x\ty", "[1]", None)])
     for func in ("JSON_VALUE", "JSON_EXISTS"):
         error(db, f"SELECT {func}('[1]','$[*]')", "22023")
     check(db, "SELECT JSON_QUERY('{}','$" + ".a" * 63 + "[*]')", [(None,)])

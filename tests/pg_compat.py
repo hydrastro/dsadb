@@ -1990,6 +1990,27 @@ def relation_sizes(dsadb):
     db.close()
 
 
+def json_query_types(dsadb):
+    """JSON_QUERY's result type as PostgreSQL 17's: jsonb for a jsonb
+    document and for RETURNING jsonb, text for RETURNING text or json;
+    OMIT QUOTES, and no QUOTES clause beside a wrapper."""
+    db = dsadb.connect()
+    case(db, "SELECT pg_typeof(JSON_QUERY('{\"a\":[1,2]}'::jsonb, '$.a')), JSON_QUERY('{\"a\":[1,2]}'::jsonb, '$.a'), "
+             "pg_typeof(JSON_QUERY('{\"a\":[1,2]}', '$.a' RETURNING jsonb)), "
+             "pg_typeof(JSON_QUERY('{\"a\":[1,2]}'::jsonb, '$.a' RETURNING text)), "
+             "JSON_QUERY('{\"a\":[1,2]}'::jsonb, '$.a' RETURNING text)",
+         [("jsonb", "[1, 2]", "jsonb", "text", "[1,2]")])
+    case(db, "SELECT JSON_QUERY('{\"a\":1}'::jsonb, '$.b' EMPTY ARRAY ON EMPTY), "
+             "pg_typeof(JSON_QUERY('{\"a\":1}'::jsonb, '$.b' EMPTY OBJECT ON EMPTY)), "
+             "JSON_QUERY('{\"a\":1}'::jsonb, '$.b')", [("[]", "jsonb", None)])
+    case(db, "SELECT JSON_QUERY('{\"a\":\"x\"}', '$.a' RETURNING text OMIT QUOTES), "
+             "JSON_QUERY('{\"a\":\"x\"}', '$.a' RETURNING jsonb OMIT QUOTES), "
+             "JSON_QUERY('{\"a\":[1]}', '$.a' RETURNING text OMIT QUOTES ON SCALAR STRING)", [("x", None, "[1]")])
+    case(db, "SELECT JSON_QUERY('{\"a\":\"x\"}', '$.a' WITH WRAPPER OMIT QUOTES)",
+         "SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used")
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -2969,6 +2990,7 @@ def main():
         statement_trigger_events(dsadb)
         rows_from(dsadb)
         relation_sizes(dsadb)
+        json_query_types(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

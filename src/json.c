@@ -525,6 +525,31 @@ static db_status_t json_query_text(db_stmt_t *s, const db_instruction_t *ins,
     return DB_OK;
 }
 
+/* OMIT QUOTES: a string item's characters, its escapes decoded. */
+static db_status_t json_query_unquoted(db_stmt_t *s, const json_result_t *found, db_value_t *out)
+{
+    json_input_t in;
+    unsigned char bytes[4];
+    char *copy;
+    size_t length;
+    int count;
+    copy = (char *)db_text_alloc(s, found->raw.size + 1);
+    if (!copy) return db_alloc_error(s->db);
+    json_set_input(&in, &found->raw);
+    in.pos = 1;
+    length = 0;
+    while ((count = json_character(&in, bytes)) > 0) {
+        memcpy(copy + length, bytes, (size_t)count);
+        length += (size_t)count;
+    }
+    copy[length] = 0;
+    db_value_clear(out);
+    out->type = DB_TEXT;
+    out->u.basic.text.data = copy;
+    out->u.basic.text.size = length;
+    return DB_OK;
+}
+
 static db_status_t json_query_result(db_stmt_t *s, const db_instruction_t *ins,
                                      json_walk_t *walk, const json_result_t *found, db_value_t *out)
 {
@@ -532,6 +557,8 @@ static db_status_t json_query_result(db_stmt_t *s, const db_instruction_t *ins,
     json_result_t first;
     int wrap;
     wrap = (ins->value.zone & DB_JSON_WRAP) != 0;
+    if (!walk->all_elements && !wrap && found->kind == '"' && (ins->value.zone & DB_JSON_OMIT_QUOTES))
+        return json_query_unquoted(s, found, out);
     if (!walk->all_elements) return json_query_text(s, ins, &found->raw, wrap, out);
     if (found->kind != '[') return json_empty(s->db, ins, out);
 
@@ -965,6 +992,32 @@ db_status_t db_json_function(db_stmt_t *s, const db_instruction_t *ins,
     json_result_t found;
     size_t ignored;
     db_value_t read[4];
+    if (ins->op == OP_JSON_QUERY && ins->result_type == DB_JSONB) {
+        /* The item's JSON text, then its document (PostgreSQL's jsonb). */
+        db_instruction_t text;
+        db_value_t document;
+        db_status_t status;
+        char *copy;
+        text = *ins;
+        text.result_type = DB_TEXT;
+        status = db_json_function(s, &text, args, out);
+        if (status != DB_OK || out->type != DB_TEXT) return status;
+        status = db_jsonb_value(s->db, out->u.basic.text.data, out->u.basic.text.size, ins->offset, &document);
+        /* An item that is no JSON (OMIT QUOTES's text): as ON ERROR says. */
+        if (status == DB_TYPE && !(ins->value.zone & DB_JSON_ERROR)) {
+            db_clear_error(s->db);
+            db_value_clear(out);
+            return DB_OK;
+        }
+        if (status != DB_OK) return status;
+        copy = (char *)db_text_alloc(s, document.u.basic.text.size ? document.u.basic.text.size : 1);
+        if (copy) memcpy(copy, document.u.basic.text.data, document.u.basic.text.size);
+        db_free(s->db, (void *)document.u.basic.text.data);
+        if (!copy) return db_alloc_error(s->db);
+        document.u.basic.text.data = copy;
+        *out = document;
+        return DB_OK;
+    }
     if (args[0].type == DB_JSONB && ins->index <= 4) {
         db_status_t status;
         memcpy(read, args, ins->index * sizeof(*args));

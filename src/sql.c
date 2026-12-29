@@ -3619,7 +3619,10 @@ static void sql_json_call(parser_t *p, db_expr_t *expr)
     }
     if (expr->op == OP_JSON_QUERY) {
         if (take_keyword(p, "returning")) {
-            expect_keyword(p, "text");
+            /* text and json are the item's JSON text; jsonb its document. */
+            expr->value.zone |= DB_JSON_TYPED;
+            if (take_keyword(p, "jsonb")) expr->value.type = DB_JSONB;
+            else if (!take_keyword(p, "json")) expect_keyword(p, "text");
             if (take_keyword(p, "format")) expect_keyword(p, "json");
         }
         if (take_keyword(p, "with")) {
@@ -3634,7 +3637,13 @@ static void sql_json_call(parser_t *p, db_expr_t *expr)
             take_keyword(p, "array");
             expect_keyword(p, "wrapper");
         }
-        if (take_keyword(p, "keep")) {
+        if (take_keyword(p, "keep") || (keyword(p, "omit") && (expr->value.zone |= DB_JSON_OMIT_QUOTES) &&
+                                        take_keyword(p, "omit"))) {
+            if (expr->value.zone & (DB_JSON_WRAP | DB_JSON_WRAP_CONDITIONAL)) {
+                p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start,
+                                          "SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used");
+                return;
+            }
             expect_keyword(p, "quotes");
             if (keyword(p, "on")) {
                 parser_t look;

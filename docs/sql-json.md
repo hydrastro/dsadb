@@ -44,6 +44,11 @@ SELECT body IS JSON OBJECT WITH UNIQUE KEYS FROM events;
   JSON null is the text null; a missing item defaults to SQL NULL.
   Text return and KEEP QUOTES are the defaults; they can be made explicit
   with RETURNING TEXT [FORMAT JSON] and KEEP QUOTES [ON SCALAR STRING].
+  As in PostgreSQL, a jsonb document's item is jsonb, as is any with
+  RETURNING jsonb (RETURNING json is the text); OMIT QUOTES [ON SCALAR
+  STRING] gives a string item's characters, its escapes decoded (as jsonb
+  such text is no JSON: NULL, or 22P02 under ERROR ON ERROR). A wrapper
+  takes neither QUOTES clause (42601).
 - JSON_QUERY additionally allows one terminal [*], such as $.readings[*],
   to select all direct elements of an array. A non-array or empty array at
   that step is an empty result. WITHOUT [ARRAY] WRAPPER, the default,

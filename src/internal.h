@@ -1106,6 +1106,11 @@ typedef enum db_op {
 #define DB_JSON_OBJECT_ERROR 128
 #define DB_JSON_ARRAY_EMPTY 256
 #define DB_JSON_OBJECT_EMPTY 512
+/* JSON_QUERY ... RETURNING: its type as written; without it, a jsonb
+ * document's query is jsonb (PostgreSQL's), a text one's text. */
+#define DB_JSON_TYPED 1024
+/* JSON_QUERY ... OMIT QUOTES [ON SCALAR STRING]: a string item's text. */
+#define DB_JSON_OMIT_QUOTES 2048
 #define DB_JSON_OP(op) ((op) >= OP_JSON_VALUE && (op) <= OP_JSON_REMOVE)
 #define DB_DOC_OP(op) ((op) >= OP_DOC_RANK && (op) <= OP_DOC_ARRAY_UPDATE)
 #define DB_JSONB_OP(op) ((op) >= OP_JSONB_GET && (op) <= OP_TO_JSONB)
