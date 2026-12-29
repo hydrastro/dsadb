@@ -340,8 +340,23 @@ The functions of PostgreSQL's common contrib modules are built in, as if
   ligatures, strokes, symbols and quotes that unaccent's rules spell out
   (`Æ` AE, `ß` ss, `Ł` L, `ﬁ` fi, `“` "). Its `unaccent` dictionary is the
   only one.
-- fuzzystrmatch: `levenshtein` (with costs too), `levenshtein_less_equal`,
-  `soundex` and `difference`, over characters, at most 255 each.
+- fuzzystrmatch: `levenshtein` (with costs too) and
+  `levenshtein_less_equal`, over characters, at most 255 each (an empty
+  string's distance whole). Past its bound `levenshtein_less_equal`
+  gives the larger distance the module gives (it fills only the band
+  of the matrix that can still end within the bound, so a tight bound
+  is fast); a distance outside integer range fails (22003). The
+  phonetic codes: `soundex` and `difference` (H and W part letters as
+  vowels do, as in the module: `Ashcraft` is A226), `metaphone(text,
+  n)` (at most n phonemes, 1 to 255), `dmetaphone` and `dmetaphone_alt`
+  (Double Metaphone's primary and alternate code, four characters
+  each) and `daitch_mokotoff` (a `text[]` of every six-digit
+  Daitch-Mokotoff code, in the module's order; NULL without a coded
+  letter). They read the text as the module does in a UTF-8 database
+  with the C character type: soundex and both metaphones see ASCII
+  letters only, Daitch-Mokotoff also Latin-1 letters (as their ASCII
+  letter) and the chart's Ą, Ę and Ţ. An expression index on any of
+  them works as on any immutable function.
 - pgcrypto: `digest(data, type)` and `hmac(data, key, type)` with md5,
   sha1, sha224, sha256, sha384 and sha512, and `gen_random_bytes(n)`;
   `crypt(password, salt)` and `gen_salt(type [, rounds])` with bcrypt

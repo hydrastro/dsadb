@@ -1,7 +1,7 @@
 /* Functions of PostgreSQL's contrib modules, built in: pg_trgm's
  * trigrams (similarity, word_similarity, strict_word_similarity,
  * show_trgm, the % and <-> operators on text), unaccent, fuzzystrmatch's
- * levenshtein, soundex and difference, pgcrypto's digest, hmac,
+ * levenshtein and its phonetic codes (phonetic.c), pgcrypto's digest, hmac,
  * gen_random_bytes, crypt and gen_salt (crypt.c), and uuid-ossp's
  * generators and namespaces. Each gives what the module gives: trigrams
  * are made as pg_trgm makes them (words of letters and digits,
@@ -27,6 +27,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; } fun
     {"levenshtein_less_equal", CONTRIB_LEVENSHTEIN_LE, 3, 6, DB_INTEGER},
     {"soundex", CONTRIB_SOUNDEX, 1, 1, DB_TEXT},
     {"difference", CONTRIB_DIFFERENCE, 2, 2, DB_INTEGER},
+    {"metaphone", CONTRIB_METAPHONE, 2, 2, DB_TEXT}, {"dmetaphone", CONTRIB_DMETAPHONE, 1, 1, DB_TEXT},
+    {"dmetaphone_alt", CONTRIB_DMETAPHONE_ALT, 1, 1, DB_TEXT},
+    {"daitch_mokotoff", CONTRIB_DAITCH_MOKOTOFF, 1, 1, DB_ARRAY + DB_TEXT},
     {"digest", CONTRIB_DIGEST, 2, 2, DB_BINARY},
     {"hmac", CONTRIB_HMAC, 3, 3, DB_BINARY},
     {"gen_random_bytes", CONTRIB_RANDOM_BYTES, 1, 1, DB_BINARY},
@@ -103,9 +106,10 @@ db_status_t db_contrib_type(db_t *db, int code, const db_value_t *args, size_t c
                                         type == DB_BINARY) || (code >= CONTRIB_SHA224 && type == DB_BINARY);
         if (code == CONTRIB_SET_LIMIT || (code == CONTRIB_INET_SET_MASKLEN && i == 1)) text_like = db_is_numeric(type);
         else if ((code == CONTRIB_LEVENSHTEIN || code == CONTRIB_LEVENSHTEIN_LE) && i >= 2)
-            text_like = type == DB_INTEGER || type == DB_BIGINT;
+            text_like = type == DB_INTEGER;
         else if (code == CONTRIB_RANDOM_BYTES || (code == CONTRIB_GEN_SALT && i == 1))
             text_like = type == DB_INTEGER || type == DB_BIGINT;
+        else if (code == CONTRIB_METAPHONE && i == 1) text_like = type == DB_INTEGER;
         if (!text_like)
             return db_fail_state(db, "42883", DB_TYPE, offset, "function does not exist for these argument types");
     }
@@ -541,24 +545,97 @@ static db_status_t show_trgm(db_stmt_t *s, const db_text_t *text, db_value_t *ou
 
 #define MAX_LEVENSHTEIN 255
 
-/* Characters' code points of text into out (at most MAX_LEVENSHTEIN). */
-static int code_points(const db_text_t *text, unsigned long *out, size_t *count)
+/* The text's code points into out, at most room of them: how many
+ * characters it has, counted on past room. */
+static long code_points(const db_text_t *text, unsigned long *out, long room)
 {
-    size_t at, n;
-    for (at = n = 0; at < text->size; n++) {
-        if (n == MAX_LEVENSHTEIN) return 0;
-        out[n] = db_utf8_next(text, &at);
+    const unsigned char *p;
+    unsigned long c;
+    size_t at;
+    long n;
+    p = (const unsigned char *)text->data;
+    for (at = 0, n = 0; at < text->size; n++) {
+        if (p[at] < 0x80) c = p[at++];
+        else c = db_utf8_next(text, &at);
+        if (n < room) out[n] = c;
     }
-    *count = n;
-    return 1;
+    return n;
 }
 
-static db_status_t levenshtein(db_t *db, const db_value_t *args, size_t count, int bounded, db_value_t *out)
+/* What making the rest of both as long costs from a cell net columns
+ * right of where they would be (insertions), or left (deletions). */
+static long residual(long net, long ins, long del)
+{
+    return net > 0 ? net * ins : -net * del;
+}
+
+/* The distance from s to t, the matrix filled a row (a character of t)
+ * at a time. With a limit of 0 or more only the band of columns whose
+ * cells can still end within it is filled: a limit no path meets gives
+ * the limit and one, one every path meets fills it all, else the band
+ * narrows row by row, its closing giving the limit and one, and a
+ * distance past the limit from the band stays what it is. */
+static long edit_distance(const unsigned long *s, long m, const unsigned long *t, long n, long ins, long del,
+                          long sub, long limit)
+{
+    long rows[2][MAX_LEVENSHTEIN + 1], *prev, *curr, *swap;
+    long i, j, start, stop;
+    prev = rows[0];
+    curr = rows[1];
+    start = 0;
+    stop = m + 1;
+    if (limit >= 0) {
+        long grow, fewest, most, first;
+        grow = n - m;
+        fewest = residual(grow, ins, del);
+        if (fewest > limit) return limit + 1;
+        if (ins + del < sub) sub = ins + del;
+        most = fewest + sub * (m < n ? m : n);
+        if (limit >= most) limit = -1;
+        else if (ins + del > 0) {
+            first = (grow < 0 ? -grow : 0) + (limit - fewest) / (ins + del) + 1;
+            stop = first < m + 1 ? first : m + 1;
+        }
+    }
+    for (i = start; i < stop; i++) prev[i] = i * del;
+    for (j = 1; j <= n; j++) {
+        if (stop < m + 1) prev[stop++] = limit + 1;
+        if (start == 0) {
+            curr[0] = j * ins;
+            i = 1;
+        } else i = start;
+        for (; i < stop; i++) {
+            long a, b, c;
+            a = prev[i] + ins;
+            b = curr[i - 1] + del;
+            c = prev[i - 1] + (s[i - 1] == t[j - 1] ? 0 : sub);
+            curr[i] = a < b ? (a < c ? a : c) : (b < c ? b : c);
+        }
+        swap = prev;
+        prev = curr;
+        curr = swap;
+        if (limit >= 0) {
+            long even;
+            even = j - (n - m);        /* the column where the rest of both are as long */
+            while (stop > 0 && prev[stop - 1] + residual(stop - 1 - even, ins, del) > limit) stop--;
+            while (start < stop && prev[start] + residual(start - even, ins, del) > limit) {
+                prev[start] = curr[start] = limit + 1;
+                start++;
+            }
+            if (start >= stop) return limit + 1;
+        }
+    }
+    return prev[m];
+}
+
+/* levenshtein(s, t [, ins, del, sub]) and levenshtein_less_equal(...,
+ * limit) as fuzzystrmatch gives them: an empty string's distance whole,
+ * else at most 255 characters each (22023); outside integer range 22003. */
+static db_status_t levenshtein(db_t *db, const db_value_t *args, size_t count, int bounded, size_t offset,
+                               db_value_t *out)
 {
     unsigned long s[MAX_LEVENSHTEIN], t[MAX_LEVENSHTEIN];
-    long previous[MAX_LEVENSHTEIN + 1], current[MAX_LEVENSHTEIN + 1];
-    long ins, del, sub, limit;
-    size_t m, n, i, j;
+    long ins, del, sub, limit, m, n, result;
     ins = del = sub = 1;
     limit = -1;
     if (count >= 5) {
@@ -567,63 +644,19 @@ static db_status_t levenshtein(db_t *db, const db_value_t *args, size_t count, i
         sub = (long)db_to_double(&args[4]);
     }
     if (bounded) limit = (long)db_to_double(&args[count - 1]);
-    if (!code_points(&args[0].u.basic.text, s, &m) || !code_points(&args[1].u.basic.text, t, &n))
-        return db_fail_state(db, "22023", DB_RANGE, 0, "levenshtein argument exceeds maximum length of 255 characters");
-    for (j = 0; j <= n; j++) previous[j] = (long)j * ins;
-    for (i = 1; i <= m; i++) {
-        current[0] = (long)i * del;
-        for (j = 1; j <= n; j++) {
-            long a, b, c;
-            a = previous[j] + del;
-            b = current[j - 1] + ins;
-            c = previous[j - 1] + (s[i - 1] == t[j - 1] ? 0 : sub);
-            current[j] = a < b ? (a < c ? a : c) : (b < c ? b : c);
-        }
-        memcpy(previous, current, (n + 1) * sizeof(long));
-    }
+    m = code_points(&args[0].u.basic.text, s, MAX_LEVENSHTEIN);
+    n = code_points(&args[1].u.basic.text, t, MAX_LEVENSHTEIN);
+    if (!m) result = n * ins;
+    else if (!n) result = m * del;
+    else if (m > MAX_LEVENSHTEIN || n > MAX_LEVENSHTEIN)
+        return db_fail_state(db, "22023", DB_RANGE, offset,
+                             "levenshtein argument exceeds maximum length of 255 characters");
+    else result = edit_distance(s, m, t, n, ins, del, sub, limit);
+    if (result < -2147483647L - 1 || result > 2147483647L)
+        return db_fail_state(db, "22003", DB_RANGE, offset, "levenshtein distance out of range");
     out->type = DB_INTEGER;
-    out->u.basic.integer = bounded && previous[n] > limit ? limit + 1 : previous[n];
+    out->u.basic.integer = result;
     return DB_OK;
-}
-
-/* American soundex: the first letter, then the codes of the next letters
- * (vowels, h and w separate nothing but vowels do), four characters. */
-static void soundex(const db_text_t *text, char out[5])
-{
-    static const char codes[] = "01230120022455012623010202";
-    size_t at, n;
-    char last, code;
-    unsigned long c;
-    at = 0;
-    n = 0;
-    last = 0;
-    while (at < text->size) {
-        c = (unsigned char)text->data[at++];
-        if (c >= 'a' && c <= 'z') c -= 32;
-        if (c < 'A' || c > 'Z') continue;
-        code = codes[c - 'A'];
-        if (!n) {
-            out[n++] = (char)c;
-            last = code;
-            continue;
-        }
-        if (code == '0') {
-            /* A vowel parts letters of one code; H and W do not. */
-            if (c != 'H' && c != 'W') last = 0;
-            continue;
-        }
-        if (code != last) {
-            out[n++] = code;
-            if (n == 4) break;
-        }
-        last = code;
-    }
-    if (!n) {
-        out[0] = '\0';
-        return;
-    }
-    while (n < 4) out[n++] = '0';
-    out[4] = '\0';
 }
 
 /* ---- pgcrypto ------------------------------------------------------------- */
@@ -947,22 +980,35 @@ db_status_t db_contrib_call(db_stmt_t *s, const db_instruction_t *ins, const db_
         if ((code == CONTRIB_LEVENSHTEIN && ins->index != 2 && ins->index != 5) ||
             (code == CONTRIB_LEVENSHTEIN_LE && ins->index != 3 && ins->index != 6))
             return db_fail_state(db, "42883", DB_TYPE, ins->offset, "function does not exist for these arguments");
-        return levenshtein(db, args, ins->index, code == CONTRIB_LEVENSHTEIN_LE, out);
+        return levenshtein(db, args, ins->index, code == CONTRIB_LEVENSHTEIN_LE, ins->offset, out);
     case CONTRIB_SOUNDEX: {
         char code4[5];
-        soundex(&args[0].u.basic.text, code4);
+        db_soundex(&args[0].u.basic.text, code4);
         return text_result(s, code4, out);
     }
     case CONTRIB_DIFFERENCE: {
+        /* The places where the codes agree, the empty code's too. */
         char a[5], b[5];
         int same;
-        soundex(&args[0].u.basic.text, a);
-        soundex(&args[1].u.basic.text, b);
-        for (i = 0, same = 0; i < 4; i++) same += a[i] && a[i] == b[i];
+        db_soundex(&args[0].u.basic.text, a);
+        db_soundex(&args[1].u.basic.text, b);
+        for (i = 0, same = 0; i < 4; i++) same += a[i] == b[i];
         out->type = DB_INTEGER;
         out->u.basic.integer = same;
         return DB_OK;
     }
+    case CONTRIB_METAPHONE: {
+        char phonemes[256];
+        status = db_metaphone(db, &args[0].u.basic.text, db_to_double(&args[1]), ins->offset, phonemes);
+        if (status != DB_OK) return status;
+        return text_result(s, phonemes, out);
+    }
+    case CONTRIB_DMETAPHONE: case CONTRIB_DMETAPHONE_ALT: {
+        char primary[5], alternate[5];
+        db_double_metaphone(&args[0].u.basic.text, primary, alternate);
+        return text_result(s, code == CONTRIB_DMETAPHONE ? primary : alternate, out);
+    }
+    case CONTRIB_DAITCH_MOKOTOFF: return db_daitch_mokotoff(s, &args[0].u.basic.text, out);
     case CONTRIB_DIGEST: case CONTRIB_HMAC: {
         const digest_kind_t *k;
         unsigned char sum[64];

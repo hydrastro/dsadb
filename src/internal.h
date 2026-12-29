@@ -4214,7 +4214,9 @@ enum {
     /* PostgreSQL 11's sha224, sha384 and sha512 of bytea, beside digest. */
     CONTRIB_SHA224, CONTRIB_SHA384, CONTRIB_SHA512,
     /* pgcrypto's password hashing (crypt.c). */
-    CONTRIB_CRYPT, CONTRIB_GEN_SALT
+    CONTRIB_CRYPT, CONTRIB_GEN_SALT,
+    /* fuzzystrmatch's other phonetic codes (phonetic.c). */
+    CONTRIB_METAPHONE, CONTRIB_DMETAPHONE, CONTRIB_DMETAPHONE_ALT, CONTRIB_DAITCH_MOKOTOFF
 };
 int db_contrib_function(const char *name, size_t args);
 int db_contrib_named(const char *name);
@@ -4271,6 +4273,14 @@ db_status_t db_inet_cast(db_stmt_t *s, int kind, const db_value_t *in, size_t of
 db_status_t db_inet_function(db_stmt_t *s, int code, const db_value_t *args, size_t offset, db_value_t *out);
 db_status_t db_inet_compare_op(db_t *db, int which, const db_value_t *a, const db_value_t *b, size_t offset,
                                db_value_t *out);
+/* phonetic.c: fuzzystrmatch's soundex (the empty string for text without
+ * a letter), metaphone (at most most phonemes, 22023 and 2200F for the
+ * module's limits), Double Metaphone's two codes and Daitch-Mokotoff
+ * soundex's codes (a text array, NULL without a coded character). */
+void db_soundex(const db_text_t *text, char out[5]);
+db_status_t db_metaphone(db_t *db, const db_text_t *text, double most, size_t offset, char out[256]);
+void db_double_metaphone(const db_text_t *text, char primary[5], char alternate[5]);
+db_status_t db_daitch_mokotoff(db_stmt_t *s, const db_text_t *text, db_value_t *out);
 /* string.c's UTF-8 and unaccent, for contrib.c. */
 unsigned long db_utf8_next(const db_text_t *text, size_t *at);
 size_t db_utf8_put(unsigned long c, char *out);

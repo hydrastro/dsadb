@@ -891,7 +891,7 @@ def contrib_functions(dsadb):
     case(db, "SELECT levenshtein(repeat('a', 256), 'a')", "maximum length of 255 characters")
     case(db, "SELECT soundex('Robert'), soundex('Rupert'), soundex('Tymczak'), soundex('Pfister'), "
              "soundex('Ashcraft'), difference('Robert', 'Rupert'), difference('Ann', 'Andrew'), soundex('')",
-         [("R163", "R163", "T522", "P236", "A261", 4, 2, "")])
+         [("R163", "R163", "T522", "P236", "A226", 4, 2, "")])
     case(db, "SELECT encode(digest('abc', 'md5'), 'hex'), encode(digest('abc', 'sha1'), 'hex'), "
              "encode(digest('abc', 'SHA224'), 'hex'), encode(digest(CAST('abc' AS bytea), 'sha256'), 'hex')",
          [("900150983cd24fb0d6963f7d28e17f72", "a9993e364706816aba3e25717850c26c9cd0d89d",
@@ -2011,6 +2011,70 @@ def json_query_types(dsadb):
     db.close()
 
 
+def fuzzystrmatch_codes(dsadb):
+    """fuzzystrmatch's phonetic codes and distances as PostgreSQL 17 gives
+    them: soundex (H and W part letters as vowels do), metaphone with its
+    limits, dmetaphone and dmetaphone_alt, daitch_mokotoff's codes in the
+    module's order, and levenshtein_less_equal's distances past the bound."""
+    db = dsadb.connect()
+    case(db, "SELECT soundex('Ashcraft'), soundex('Tymczak'), soundex('Ab1b'), soundex('ab b'), soundex('Lloyd'), "
+             "difference('', ''), difference('', 'x'), difference('Ashcraft', 'Ashcroft')",
+         [("A226", "T522", "A100", "A110", "L300", 4, 0, 4)])
+    case(db, "SELECT metaphone('Thompson', 10), metaphone('knight', 4), metaphone('Schmidt', 6), "
+             "metaphone('Xavier', 8), metaphone('Wright', 5), metaphone('Aeschylus', 6), metaphone('Christina', 6)",
+         [("0MPSN", "NFT", "SKMTT", "SFR", "RFT", "ESKLS", "KRSTN")])
+    case(db, "SELECT metaphone('Schwartz', 6), metaphone('Dodge', 4), metaphone('laugh', 4), "
+             "metaphone('campaign', 6), metaphone('Ägypten', 6), metaphone('Taxes', 3), metaphone('', 0)",
+         [("XWRTS", "TJ", "LF", "KMPN", "JPTN", "TKS", "")])
+    for sql, state in (("SELECT metaphone('abc', 0)", "2200F"), ("SELECT metaphone('abc', 256)", "22023"),
+                       ("SELECT metaphone(repeat('a', 256), 4)", "22023"),
+                       ("SELECT metaphone('abc', 4::bigint)", "42883")):
+        try:
+            db.execute(sql)
+            check("no error", state, sql)
+        except Exception as e:
+            check(e.sqlstate, state, sql)
+    case(db, "SELECT dmetaphone('Schmidt'), dmetaphone_alt('Schmidt'), dmetaphone('Jackson'), "
+             "dmetaphone_alt('Jackson'), dmetaphone('Caesar'), dmetaphone_alt('Michael'), dmetaphone('Accident'), "
+             "dmetaphone('Ghislane'), dmetaphone('Hugh')",
+         [("XMT", "SMT", "JKSN", "AKSN", "SSR", "MXL", "AKST", "JLN", "H")])
+    case(db, "SELECT dmetaphone('Laughlin'), dmetaphone('Cagney'), dmetaphone_alt('Tagliaro'), "
+             "dmetaphone_alt('Gerhard'), dmetaphone_alt('Biaggi'), dmetaphone('San Jacinto'), "
+             "dmetaphone_alt('Cabrillo'), dmetaphone_alt('Rogier'), dmetaphone('Island')",
+         [("LFLN", "KKN", "TLR", "JRRT", "PK", "SNHS", "KPR", "RJR", "ALNT")])
+    case(db, "SELECT dmetaphone_alt('Sugar'), dmetaphone('Schooner'), dmetaphone_alt('Resnais'), "
+             "dmetaphone_alt('Filipowicz'), dmetaphone('Breaux'), dmetaphone('Zhao'), dmetaphone_alt('Arnow'), "
+             "dmetaphone_alt('Wasserman'), dmetaphone_alt('Czerny'), dmetaphone('сок'), dmetaphone('')",
+         [("SKR", "SKNR", "RSNS", "FLPF", "PR", "J", "ARNF", "FSRM", "XRN", "N", "")])
+    case(db, "SELECT daitch_mokotoff('Schwarzenegger'), daitch_mokotoff('Jablonski'), daitch_mokotoff('Rzeszow'), "
+             "daitch_mokotoff('Szczecin'), daitch_mokotoff('Hirschfeld')",
+         [(["479465", "474659"], ["178645", "478645"], ["944700", "447000"], ["256000", "246000"],
+           ["594578", "594783", "545783", "547830"])])
+    case(db, "SELECT daitch_mokotoff('Ąbc'), daitch_mokotoff('Ţepeș'), daitch_mokotoff('Müller'), "
+             "daitch_mokotoff('SJCK'), daitch_mokotoff('Yitzchak'), daitch_mokotoff('123'), "
+             "pg_typeof(daitch_mokotoff('x'))",
+         [(["750000", "740000"], ["370000", "470000"], ["689000"], ["450000", "440000"], ["145500", "145000"],
+           None, "text[]")])
+    case(db, "SELECT daitch_mokotoff('JJJJJJ')",
+         [(["100000", "140000", "144000", "144400", "400000", "440000", "444000"],)])
+    case(db, "SELECT levenshtein_less_equal('abc', '', 1), levenshtein_less_equal('abcdefgh', 'ab', -1), "
+             "levenshtein_less_equal('', 'a', 2147483647, 1, 1, 5), levenshtein_less_equal('abcdef', 'xyzuvw', 1), "
+             "levenshtein('', repeat('b', 256))", [(3, 6, 2147483647, 2, 256)])
+    case(db, "SELECT levenshtein('GUMBO', 'GAMBOL', 2000000000, 2000000000, 2000000000)",
+         "levenshtein distance out of range")
+    q = db.execute
+    q("CREATE TABLE people (name text)")
+    q("INSERT INTO people VALUES ('Smith'), ('Smyth'), ('Schmidt'), ('Jones'), ('Snyder'), ('Schneider')")
+    q("CREATE INDEX people_sound ON people (dmetaphone(name))")
+    check(sorted(n for (n,) in q("SELECT name FROM people WHERE dmetaphone(name) IN (dmetaphone('Smith'), "
+                                 "dmetaphone_alt('Smith')) OR dmetaphone_alt(name) IN (dmetaphone('Smith'), "
+                                 "dmetaphone_alt('Smith'))")),
+          ["Schmidt", "Smith", "Smyth"], "sounds like Smith")
+    check(sorted(n for (n,) in q("SELECT name FROM people WHERE daitch_mokotoff(name) && daitch_mokotoff('Snider')")),
+          ["Schneider", "Snyder"], "Daitch-Mokotoff overlap")
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -2991,6 +3055,7 @@ def main():
         rows_from(dsadb)
         relation_sizes(dsadb)
         json_query_types(dsadb)
+        fuzzystrmatch_codes(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)
