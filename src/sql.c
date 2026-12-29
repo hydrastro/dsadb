@@ -12152,6 +12152,11 @@ static void primary_key(parser_t *p, char *name, char **columns, size_t count, s
     def.primary = 1;
     def.deferrable = deferral & 1;
     def.initially_deferred = (deferral >> 1) & 1;
+    if (def.deferrable && overlaps) {
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, offset,
+                                  "a WITHOUT OVERLAPS key cannot be DEFERRABLE");
+        return;
+    }
     def.overlaps = overlaps;
     def.count = count;
     memcpy(def.columns, columns, count * sizeof(*columns));
@@ -12161,10 +12166,14 @@ static void primary_key(parser_t *p, char *name, char **columns, size_t count, s
     if (ds_vec_push(&p->stmt->unique_defs, &def) != DS_OK) p->status = db_alloc_error(p->stmt->db);
 }
 
-/* After a UNIQUE key's columns: its deferral. */
+/* After a UNIQUE key's columns: its deferral, which a WITHOUT OVERLAPS
+ * key, checked after each statement, cannot have. */
 static void unique_tail(parser_t *p, db_unique_def_t *def)
 {
     deferral_clause(p, &def->deferrable, &def->initially_deferred);
+    if (p->status == DB_OK && def->deferrable && def->overlaps)
+        p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, def->offset,
+                                  "a WITHOUT OVERLAPS key cannot be DEFERRABLE");
 }
 
 /* UNIQUE [NULLS [NOT] DISTINCT] [(columns)]; a column constraint names its

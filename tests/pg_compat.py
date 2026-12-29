@@ -2448,6 +2448,8 @@ def deferrable_keys(dsadb, cli, work):
     case(db, "CREATE TABLE g (id integer, CONSTRAINT gu UNIQUE (id) INITIALLY DEFERRED)", [])
     state(db, "CREATE TABLE h (id integer UNIQUE NOT DEFERRABLE INITIALLY DEFERRED)", "42601",
           "constraint declared INITIALLY DEFERRED must be DEFERRABLE")
+    state(db, "CREATE TABLE ov (k integer, s date, e date, PERIOD FOR p (s, e), "
+              "UNIQUE (k, p WITHOUT OVERLAPS) DEFERRABLE)", "0A000", "a WITHOUT OVERLAPS key cannot be DEFERRABLE")
     # A key that may wait decides no conflict, and no foreign key names it.
     for sql in ("INSERT INTO e VALUES (5, 'y') ON CONFLICT (id) DO NOTHING",
                 "INSERT INTO e VALUES (5, 'y') ON CONFLICT DO NOTHING",

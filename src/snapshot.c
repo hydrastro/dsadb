@@ -303,7 +303,7 @@ static void write_u32(snapshot_stream_t *s, size_t n)
 /* A UNIQUE key's flags byte: 1 NULLS NOT DISTINCT, 2 a UNIQUE index, 4
  * the primary key, 8 WITHOUT OVERLAPS, 16 DEFERRABLE, 32 INITIALLY
  * DEFERRED. An index is none of the others but the first; INITIALLY
- * DEFERRED is DEFERRABLE. */
+ * DEFERRED is DEFERRABLE; a WITHOUT OVERLAPS key is not deferrable. */
 static int unique_flags(const db_unique_t *u)
 {
     return u->nulls_not_distinct | (u->index << 1) | (u->primary << 2) | (u->overlaps << 3) | (u->deferrable << 4) |
@@ -312,7 +312,8 @@ static int unique_flags(const db_unique_t *u)
 
 static int unique_flags_valid(int flags)
 {
-    return flags >= 0 && flags <= 63 && !((flags & 2) && (flags & 60)) && !((flags & 32) && !(flags & 16));
+    return flags >= 0 && flags <= 63 && !((flags & 2) && (flags & 60)) && !((flags & 32) && !(flags & 16)) &&
+           !((flags & 8) && (flags & 16));
 }
 
 static void write_byte(snapshot_stream_t *s, int n)
