@@ -3676,7 +3676,7 @@ def newer_functions(dsadb):
     """PostgreSQL 16's and 17's random(min, max), array_shuffle,
     array_sample, width_bucket(operand, thresholds), date_trunc(field,
     timestamptz, zone), jsonb_set_lax, json_scalar, pg_column_size and
-    pg_size_pretty, as PostgreSQL 17 answers them."""
+    pg_size_pretty, and setseed, as PostgreSQL 17 answers them."""
     def state(db, sql, code, text=None):
         try:
             db.execute(sql)
@@ -3698,6 +3698,17 @@ def newer_functions(dsadb):
     draws = db.execute("SELECT random(0.00, 0.03) FROM generate_series(1, 300)")
     check(set(v for (v,) in draws), {decimal.Decimal(x) for x in ("0.00", "0.01", "0.02", "0.03")},
           "random(0.00, 0.03) at scale 2")
+    # setseed: the same numbers after the same seed.
+    case(db, "SELECT setseed(0.5), setseed(-1), setseed(1), setseed(NULL)", [("", "", "", None)])
+    db.execute("SELECT setseed(0.25)")
+    first = db.execute("SELECT random(), random(1, 1000), gen_random_uuid() FROM generate_series(1, 3)")
+    db.execute("SELECT setseed(0.25)")
+    check(db.execute("SELECT random(), random(1, 1000), gen_random_uuid() FROM generate_series(1, 3)"), first,
+          "setseed repeats the numbers")
+    db.execute("SELECT setseed(-0.25)")
+    check(db.execute("SELECT random(), random(1, 1000), gen_random_uuid() FROM generate_series(1, 3)") != first, True,
+          "another seed, other numbers")
+    state(db, "SELECT setseed(1.5)", "22023", "setseed parameter 1.5 is out of allowed range [-1,1]")
     case(db, "SELECT array_shuffle(ARRAY[1]), array_shuffle(ARRAY[]::int[]), array_shuffle(NULL::int[]), "
              "pg_typeof(array_shuffle(ARRAY['a','b']))", [([1], [], None, "text[]")])
     case(db, "SELECT array_sample(ARRAY[1,2,3], 0), array_sample(ARRAY[1,2,3], 3) @> ARRAY[1,2,3], "

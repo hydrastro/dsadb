@@ -66,7 +66,9 @@ static const struct { const char *name; int code; size_t lo, hi; int type; const
     {"jsonb_set_lax", BUILTIN_JSONB_SET_LAX, 3, 5, DB_JSONB, "aaaat"},
     {"pg_column_size", BUILTIN_COLUMN_SIZE, 1, 1, DB_INTEGER, "a"},
     /* pg_column_size of a column, as it lies in its row (sql.c). */
-    {" pg_column_size stored", BUILTIN_COLUMN_SIZE_STORED, 1, 1, DB_INTEGER, "a"}
+    {" pg_column_size stored", BUILTIN_COLUMN_SIZE_STORED, 1, 1, DB_INTEGER, "a"},
+    /* void: an empty string here. */
+    {"setseed", BUILTIN_SETSEED, 1, 1, DB_TEXT, "a"}
 };
 
 #define FUNCTION_COUNT (sizeof(functions) / sizeof(functions[0]))
@@ -95,7 +97,7 @@ int db_builtin_volatile(int code)
     return code == BUILTIN_CLOCK_TIMESTAMP || code == BUILTIN_TIMEOFDAY || code == BUILTIN_UUIDV7 ||
            code == BUILTIN_MERGE_ACTION || (code >= BUILTIN_TO_REGCLASS && code <= BUILTIN_TO_REGPROC) ||
            code == BUILTIN_INPUT_IS_VALID || code == BUILTIN_INPUT_ERROR || code == BUILTIN_RANDOM_RANGE ||
-           code == BUILTIN_ARRAY_SHUFFLE || code == BUILTIN_ARRAY_SAMPLE;
+           code == BUILTIN_ARRAY_SHUFFLE || code == BUILTIN_ARRAY_SAMPLE || code == BUILTIN_SETSEED;
 }
 
 static int known_type(int type)
@@ -1487,6 +1489,22 @@ db_status_t db_builtin_call(db_stmt_t *s, const db_instruction_t *ins, const db_
     case BUILTIN_TO_BIN: case BUILTIN_TO_OCT: return to_base(s, &args[0], code == BUILTIN_TO_BIN ? 1 : 3, out);
     case BUILTIN_SIZE_BYTES: return size_bytes(s, &args[0].u.basic.text, ins->offset, out);
     case BUILTIN_RANDOM_RANGE: return random_range(s, ins, args, out);
+    case BUILTIN_SETSEED: {
+        /* setseed (seed): random() and the UUIDs from the seed on. */
+        char message[120];
+        double seed;
+        if (!db_is_numeric(args[0].type)) {
+            return db_fail_state(db, "42883", DB_TYPE, ins->offset,
+                                 "function setseed takes a double precision seed");
+        }
+        seed = db_to_double(&args[0]);
+        if (!(seed >= -1.0 && seed <= 1.0)) {
+            sprintf(message, "setseed parameter %.6g is out of allowed range [-1,1]", seed);
+            return db_fail_state(db, "22023", DB_RANGE, ins->offset, message);
+        }
+        db_random_seed(db, seed);
+        return text_result(s, "", out);
+    }
     case BUILTIN_ARRAY_SHUFFLE: case BUILTIN_ARRAY_SAMPLE:
         return array_draw(s, ins, args, code == BUILTIN_ARRAY_SAMPLE, out);
     case BUILTIN_WIDTH_BUCKET: return bucket_of(s, ins, args, out);

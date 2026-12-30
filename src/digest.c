@@ -420,6 +420,24 @@ unsigned long db_random32(db_t *db)
     return next32(db);
 }
 
+void db_random_seed(db_t *db, double seed)
+{
+    unsigned long *s, z, w;
+    int i;
+    s = db->random_state;
+    /* The seed as a 31-bit integer, as PostgreSQL scales it. */
+    w = W32((unsigned long)(long)(seed * 2147483647.0) ^ 0x6A09E667UL);
+    for (i = 0; i < 4; i++) {
+        w = W32(w + 0x9E3779B9UL);
+        z = w;
+        z = W32((z ^ (z >> 16)) * 0x85EBCA6BUL);
+        z = W32((z ^ (z >> 13)) * 0xC2B2AE35UL);
+        s[i] = W32(z ^ (z >> 16));
+    }
+    if (!(s[0] | s[1] | s[2] | s[3])) s[0] = 1;
+    db->random_seeded = 1;
+}
+
 /* A version 4 UUID's 36 characters and a terminating NUL. */
 void db_uuid_format(db_t *db, char *out)
 {

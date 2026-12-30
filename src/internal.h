@@ -4512,7 +4512,8 @@ enum {
     BUILTIN_INT2SEND, BUILTIN_INT4SEND, BUILTIN_INT8SEND, BUILTIN_UUID_IN, BUILTIN_MERGE_ACTION,
     BUILTIN_INPUT_IS_VALID, BUILTIN_INPUT_ERROR, BUILTIN_COLLATION_FOR, BUILTIN_RANDOM_RANGE,
     BUILTIN_ARRAY_SHUFFLE, BUILTIN_ARRAY_SAMPLE, BUILTIN_WIDTH_BUCKET, BUILTIN_DATE_TRUNC_ZONE,
-    BUILTIN_JSONB_SET_LAX, BUILTIN_COLUMN_SIZE, BUILTIN_COLUMN_SIZE_STORED, BUILTIN_SIZE_PRETTY
+    BUILTIN_JSONB_SET_LAX, BUILTIN_COLUMN_SIZE, BUILTIN_COLUMN_SIZE_STORED, BUILTIN_SIZE_PRETTY,
+    BUILTIN_SETSEED
 };
 /* pg_column_size of a value, as PostgreSQL stores it: in a row's column
  * (stored) or as a computed value (sizes.c); pg_size_pretty's text. */
@@ -4896,6 +4897,9 @@ int db_store_compressed(const db_t *db);
 void db_pbkdf2_sha256(const unsigned char *password, size_t size, const unsigned char *salt, size_t salt_size,
                       unsigned long rounds, unsigned char out[32]);
 unsigned long db_random32(db_t *db);
+/* PostgreSQL's setseed: the generator's state from a seed in [-1, 1], so
+ * the numbers after it are the same each time (digest.c). */
+void db_random_seed(db_t *db, double seed);
 /* A password's stored form: a SCRAM-SHA-256 verifier (or the verifier or
  * md5 hash given as the password, kept as it is). */
 db_status_t db_password_verifier(db_t *db, const char *password, char *out, size_t capacity);

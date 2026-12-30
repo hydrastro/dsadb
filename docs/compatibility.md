@@ -462,7 +462,9 @@ their errors and SQLSTATEs too (`src/builtins.c`):
   thresholds)` (how many of the sorted thresholds the operand reaches;
   22004 for a NULL one), `date_trunc(field, timestamptz, zone)` (truncated
   where the zone keeps its clocks), `jsonb_set_lax` (its four treatments of
-  a NULL value) and `json_scalar`.
+  a NULL value) and `json_scalar`; and `setseed`, after which RANDOM(),
+  `random(min, max)` and the UUIDs repeat their numbers (22023 for a
+  seed outside [-1, 1]).
 - `pg_column_size`: the bytes PostgreSQL gives the value, fixed widths,
   varlenas with a 4-byte header computed and a 1-byte one for a short
   column in its row, NUMERIC's base-10000 digits, and jsonb's and arrays'
@@ -814,8 +816,7 @@ array_prepend do; a quoted string beside an array reads as one
 (`ARRAY[1] || '{2,3}'`). array_append, array_prepend and array_cat take
 a NULL array as empty, as in PostgreSQL; `a || b` of two arrays gives
 NULL when either is (SQL:2023 6.37), where PostgreSQL gives the other.
-Not done: array_shuffle and array_sample, slices on the left of `SET`,
-and arrays of arrays.
+Not done: slices on the left of `SET`, and arrays of arrays.
 
 ## SHOW CREATE TABLE
 
