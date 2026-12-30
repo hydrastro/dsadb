@@ -90,7 +90,7 @@ db_status_t db_ordered_add(db_stmt_t *s, db_aggregate_t *agg, const db_value_t *
     db_ordered_run_t *run;
     db_status_t status;
     o = agg->ordered;
-    if (value->type == DB_NULL && ((agg->kind != AGG_ARRAY_AGG && agg->kind != AGG_JSONB_AGG) ||
+    if (value->type == DB_NULL && ((agg->kind != AGG_ARRAY_AGG && !DB_DOCUMENT_ARRAY_AGG(agg->kind)) ||
                                    inputs[o->count].type == DB_NULL))
         return DB_OK;
     if (!o->run) {
@@ -247,8 +247,9 @@ static db_status_t finish_collection(db_stmt_t *s, db_aggregate_t *agg, db_value
     return db_collector_finish(s->db, &c, type, out);
 }
 
-/* jsonb_agg's array of the group's values, or jsonb_object_agg's object
- * of its pairs, in their order. */
+/* jsonb_agg's or json_agg's array of the group's values, or
+ * jsonb_object_agg's or json_object_agg's object of its pairs, in their
+ * order. */
 static db_status_t finish_jsonb(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out)
 {
     db_ordered_t *o;
@@ -260,7 +261,10 @@ static db_status_t finish_jsonb(db_stmt_t *s, db_aggregate_t *agg, db_value_t *o
     o = agg->ordered;
     db_value_clear(&previous);
     first = 1;
-    db_jsonb_builder_start(s->db, &b, agg->kind == AGG_JSONB_OBJECT_AGG);
+    db_jsonb_builder_start(s->db, &b, agg->kind);
+    /* A composite argument's row type; a json one as the JSON it is. */
+    b.shape = agg->shape;
+    b.verbatim = agg->argument && agg->argument->small == DB_SMALL_PG + DB_PG_JSON;
     while ((status = db_sort_next_record(&o->run->sort, &row)) == DB_ROW) {
         const db_value_t *value;
         value = &row[o->count + 1];
@@ -509,7 +513,7 @@ static db_status_t finish_one(db_stmt_t *s, db_aggregate_t *agg, db_value_t *out
     if (status == DB_OK) {
         if (agg->kind == AGG_LISTAGG) status = finish_listagg(s, o, out);
         else if (agg->kind >= AGG_ARRAY_AGG && agg->kind <= AGG_INTERSECTION) status = finish_collection(s, agg, out);
-        else if (agg->kind == AGG_JSONB_AGG || agg->kind == AGG_JSONB_OBJECT_AGG) status = finish_jsonb(s, agg, out);
+        else if (DB_DOCUMENT_AGG(agg->kind)) status = finish_jsonb(s, agg, out);
         else if (agg->kind == AGG_MODE) status = finish_mode(s, o, out);
         else if (DB_HYPOTHETICAL(agg->kind)) status = finish_hypothetical(s, agg, out);
         else status = finish_percentile(s, agg, out);

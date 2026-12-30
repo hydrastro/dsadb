@@ -462,14 +462,20 @@ static void put_columns(pl_t *pl, int side)
     }
 }
 
+static void put_key(pl_t *pl, const char *key);
+
 /* to_jsonb(NEW) and OLD's, a JSONB object of the row's columns, and
- * to_json(NEW) and row_to_json(NEW), a JSON one in their order; NULL
- * where the trigger has no such row. */
+ * to_json(NEW) and row_to_json(NEW), a JSON one in their order, of the
+ * table's row type as row_to_json writes it; NULL where the trigger has
+ * no such row. A column an expression index keeps is none of them. */
 static int put_row_json(pl_t *pl, size_t k)
 {
     db_plpgsql_trigger_t *t;
+    db_table_t **entry;
+    char key[140];
+    const char *name;
     size_t i;
-    int side, jsonb;
+    int side, jsonb, first;
     if (!(is(pl, k, "to_jsonb") || is(pl, k, "to_json") || is(pl, k, "row_to_json")) || !punct(pl, k + 1, '(') ||
         !(is(pl, k + 2, "new") || is(pl, k + 2, "old")) || !punct(pl, k + 3, ')'))
         return 0;
@@ -481,9 +487,32 @@ static int put_row_json(pl_t *pl, size_t k)
         return 1;
     }
     put(pl, side ? "CASE WHEN \"tg_op\" <> 'DELETE' THEN " : "CASE WHEN \"tg_op\" <> 'INSERT' THEN ");
+    /* A base table's row type names the json object's members. */
+    key[0] = '\0';
+    if (t->schema && strcmp(t->schema, "public") && strlen(t->schema) < 64 && strlen(t->table) < 64)
+        sprintf(key, "%.63s.%.63s", t->schema, t->table);
+    else if (strlen(t->table) < 64) sprintf(key, "%.63s", t->table);
+    name = key;
+    entry = key[0] ? (db_table_t **)ds_rh_map_get(&pl->db->catalog, &name) : NULL;
+    if (!jsonb && entry && db_composite_shape(pl->db, key) == *entry) {
+        put(pl, "row_to_json(CAST(ROW(");
+        for (i = 0, first = 1; i < t->count; i++) {
+            if (t->columns[i][0] == '.') continue;
+            if (!first) put(pl, ", ");
+            first = 0;
+            put_name(pl, side ? "new" : "old", t->columns[i]);
+            t->used[side][i / 8] |= (unsigned char)(1 << (i % 8));
+        }
+        put(pl, ") AS ");
+        put_key(pl, key);
+        put(pl, ")) END");
+        return 1;
+    }
     put(pl, jsonb ? "jsonb_build_object(" : "JSON_OBJECT(");
-    for (i = 0; i < t->count; i++) {
-        if (i) put(pl, ", ");
+    for (i = 0, first = 1; i < t->count; i++) {
+        if (t->columns[i][0] == '.') continue;
+        if (!first) put(pl, ", ");
+        first = 0;
         put_literal(pl, t->columns[i]);
         put(pl, jsonb ? ", " : " VALUE ");
         put_name(pl, side ? "new" : "old", t->columns[i]);

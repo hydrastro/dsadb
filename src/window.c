@@ -333,6 +333,9 @@ db_status_t db_bind_window(db_stmt_t *s, db_expr_t *expr)
             break;
         }
         status = window_input(s, arg, &w.arg_slot[w.arg_count], &w.args[w.arg_count]);
+        /* jsonb_agg's and json_agg's composite values: their row type's names. */
+        if (status == DB_OK && !w.arg_count && w.fn == WIN_AGGREGATE && DB_DOCUMENT_ARRAY_AGG(w.aggregate))
+            w.shape = db_program_shape(s, w.args[0]);
         w.arg_count++;
     }
     if (status == DB_OK && expr->right)
@@ -1061,8 +1064,11 @@ static db_status_t collect_frame(window_ctx_t *c, const db_window_t *w, const fr
     db_value_clear(out);
     text->size = 0;
     memset(&collector, 0, sizeof(collector));
-    if (w->aggregate == AGG_JSONB_AGG || w->aggregate == AGG_JSONB_OBJECT_AGG)
-        db_jsonb_builder_start(c->s->db, &builder, w->aggregate == AGG_JSONB_OBJECT_AGG);
+    if (DB_DOCUMENT_AGG(w->aggregate)) {
+        db_jsonb_builder_start(c->s->db, &builder, w->aggregate);
+        builder.shape = w->shape;
+        builder.verbatim = w->arg_count && w->args[0] && w->args[0]->small == DB_SMALL_PG + DB_PG_JSON;
+    }
     kept = 0;
     status = DB_OK;
     for (i = 0; i < f->pieces && status == DB_OK; i++) {
@@ -1086,7 +1092,7 @@ static db_status_t collect_frame(window_ctx_t *c, const db_window_t *w, const fr
             if (DB_INTERRUPTED(c->s->db)) status = DB_CANCELLED;
         }
     }
-    if (w->aggregate == AGG_JSONB_AGG || w->aggregate == AGG_JSONB_OBJECT_AGG) {
+    if (DB_DOCUMENT_AGG(w->aggregate)) {
         if (status != DB_OK || !kept) {
             db_jsonb_builder_drop(&builder);
             return status;
@@ -1152,8 +1158,7 @@ static db_status_t aggregate_partition(window_ctx_t *c, const db_window_t *w)
     int valid;
     db_status_t status;
     if (w->aggregate == AGG_COUNT || w->aggregate == AGG_COUNT_IF) return count_partition(c, w);
-    if (w->aggregate == AGG_LISTAGG || w->aggregate == AGG_ARRAY_AGG || w->aggregate == AGG_JSONB_AGG ||
-        w->aggregate == AGG_JSONB_OBJECT_AGG)
+    if (w->aggregate == AGG_LISTAGG || w->aggregate == AGG_ARRAY_AGG || DB_DOCUMENT_AGG(w->aggregate))
         return collect_partition(c, w);
     if ((w->aggregate == AGG_MIN || w->aggregate == AGG_MAX) && w->exclude == EXCLUDE_NO_OTHERS)
         return extreme_partition(c, w);

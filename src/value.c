@@ -27,9 +27,9 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
         *out = DB_INTEGER;
         return DB_OK;
     }
-    if (kind == AGG_JSONB_AGG || kind == AGG_JSONB_OBJECT_AGG) {
+    if (DB_DOCUMENT_AGG(kind)) {
         if (result == DB_PAIR) return db_fail(db, DB_TYPE, offset, "invalid aggregate input");
-        *out = DB_JSONB;
+        *out = kind == AGG_JSON_AGG || kind == AGG_JSON_OBJECT_AGG ? DB_TEXT : DB_JSONB;
         return DB_OK;
     }
     if (kind == AGG_ARRAY_AGG || kind == AGG_COLLECT) {
@@ -576,9 +576,10 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
         }
         return DB_OK;
     }
-    if (DB_JSONB_OP(ins->op)) {
+    if (DB_JSONB_OP(ins->op) || ins->op == OP_JSON_OBJECT_ARRAYS) {
         /* Documents and paths where JSONB's operators take them: an
-         * untyped string read as one, a parameter wanting one. */
+         * untyped string read as one, a parameter wanting one (and
+         * json_object's text[]). */
         for (k = 0; k < ins->index; k++) {
             size_t root;
             int wanted;
@@ -854,7 +855,8 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
     case OP_CAST: case OP_TRY_CAST: case OP_JSON_VALUE:
         if (ins->value.u.cast.pg_type) return DB_SMALL_PG + ins->value.u.cast.pg_type;
         return ins->value.u.cast.smallint != 0;
-    case OP_JSON_IN:
+    case OP_JSON_IN: case OP_TO_JSON: case OP_ROW_TO_JSON: case OP_JSON_BUILD_OBJECT: case OP_JSON_BUILD_ARRAY:
+    case OP_JSON_OBJECT_ARRAYS:
         return result == DB_TEXT ? DB_SMALL_PG + DB_PG_JSON : DB_SMALL_NO;
     case OP_UUID:
         return result == DB_TEXT ? DB_SMALL_PG + DB_PG_UUID : DB_SMALL_NO;
@@ -880,11 +882,14 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
     case OP_AGG: {
         const db_aggregate_t *a;
         a = (const db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
+        if (a->kind == AGG_JSON_AGG || a->kind == AGG_JSON_OBJECT_AGG) return DB_SMALL_PG + DB_PG_JSON;
         return small_aggregate(a->kind) && a->argument ? known_small(a->argument->small) : DB_SMALL_NO;
     }
     case OP_WINDOW: {
         const db_window_t *w;
         w = ins->value.u.window;
+        if (w && w->fn == WIN_AGGREGATE && (w->aggregate == AGG_JSON_AGG || w->aggregate == AGG_JSON_OBJECT_AGG))
+            return DB_SMALL_PG + DB_PG_JSON;
         if (!w || !w->arg_count || !w->args[0]) return DB_SMALL_NO;
         small = known_small(w->args[0]->small);
         if (small == DB_SMALL_NO) return DB_SMALL_NO;
@@ -928,6 +933,28 @@ static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first,
     default:
         return DB_SMALL_NO;
     }
+}
+
+/* The json and jsonb builders' operands of type json (jsonb_sql.c), from
+ * their types: value.zone for the one of to_json, row_to_json,
+ * array_to_json and to_jsonb, bit k of value.u.basic.integer for operand k
+ * of the others. */
+static void json_operands(db_stmt_t *s, db_instruction_t *ins, size_t first, size_t arity)
+{
+    unsigned long mask;
+    size_t k;
+    if (ins->op == OP_TO_JSONB || ins->op == OP_TO_JSON || ins->op == OP_ROW_TO_JSON) {
+        ins->value.zone = (short)(arity && s->stack[first].zone == DB_SMALL_PG + DB_PG_JSON);
+        return;
+    }
+    if (ins->op != OP_JSONB_BUILD_OBJECT && ins->op != OP_JSONB_BUILD_ARRAY && ins->op != OP_JSONB_PAIR &&
+        ins->op != OP_JSON_BUILD_OBJECT && ins->op != OP_JSON_BUILD_ARRAY && ins->op != OP_JSON_PAIR)
+        return;
+    if (ins->value.zone == DB_VARIADIC_LAST) return;
+    mask = 0;
+    for (k = 0; k < arity && k < sizeof(long) * 8 - 1; k++)
+        if (s->stack[first + k].zone == DB_SMALL_PG + DB_PG_JSON) mask |= 1UL << k;
+    ins->value.u.basic.integer = (long)mask;
 }
 
 /* The operators whose SMALLINT result db_check_program marks for the
@@ -1016,6 +1043,7 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             }
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
+            json_operands(stmt, ins, top, arity);
             /* pg_typeof names its argument's declared type, a NULL's too,
              * SMALLINT's and the PostgreSQL types' kept as text as well. */
             if (ins->op == OP_PG_TYPEOF) {

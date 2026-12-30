@@ -1190,8 +1190,20 @@ typedef enum db_op {
      * record (one operand; value.u.relation the type's shape, value.zone
      * the field's position, value.type its type); a record IS NULL (value
      * 1) or IS NOT NULL (0), which read its fields (8.8). */
-    OP_RECORD, OP_RECORD_CAST, OP_RECORD_FIELD, OP_RECORD_NULL
+    OP_RECORD, OP_RECORD_CAST, OP_RECORD_FIELD, OP_RECORD_NULL,
+    /* PostgreSQL's json results (jsonb_sql.c): text in the order and the
+     * layout its json functions write. to_json (one operand); row_to_json
+     * and array_to_json (a record or an array, [pretty]); json_build_object
+     * and json_build_array (index operands); json_object of text arrays
+     * (one, or keys and values); and json_object_agg's key and value as
+     * the "key" : value its object takes. Like to_jsonb and the jsonb
+     * builders, each writes an operand of type json as the JSON it is, not
+     * as a string: value.zone 1 when the one operand of to_json,
+     * row_to_json, array_to_json or to_jsonb is json, else bit k of
+     * value.u.basic.integer for operand k (db_check_program sets them). */
+    OP_TO_JSON, OP_ROW_TO_JSON, OP_JSON_BUILD_OBJECT, OP_JSON_BUILD_ARRAY, OP_JSON_OBJECT_ARRAYS, OP_JSON_PAIR
 } db_op_t;
+#define DB_JSON_BUILD_OP(op) ((op) >= OP_TO_JSON && (op) <= OP_JSON_PAIR)
 
 #define DB_JSON_ERROR 1
 #define DB_JSON_EMPTY 2
@@ -1246,12 +1258,18 @@ typedef enum db_aggregate_kind { AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_EVERY
     /* PostgreSQL's jsonb_agg (NULLs kept, as null) and jsonb_object_agg
      * (its key and value as one pair document), ORDER BY as ARRAY_AGG's. */
     AGG_JSONB_AGG, AGG_JSONB_OBJECT_AGG,
+    /* json_agg and json_object_agg: the same, as json text in the order
+     * and layout PostgreSQL's write (jsonb_sql.c). */
+    AGG_JSON_AGG, AGG_JSON_OBJECT_AGG,
     /* Hypothetical set functions (T612): the rank of a row of the direct
      * arguments among the group's rows, which sort with it. */
     AGG_HYPOTHETICAL_RANK, AGG_HYPOTHETICAL_DENSE_RANK, AGG_HYPOTHETICAL_PERCENT_RANK,
     AGG_HYPOTHETICAL_CUME_DIST
 } db_aggregate_kind_t;
 #define DB_PAIR_AGGREGATE(kind) ((kind) >= AGG_COVAR_POP && (kind) <= AGG_REGR_SXY)
+#define DB_DOCUMENT_ARRAY_AGG(kind) ((kind) == AGG_JSONB_AGG || (kind) == AGG_JSON_AGG)
+#define DB_DOCUMENT_OBJECT_AGG(kind) ((kind) == AGG_JSONB_OBJECT_AGG || (kind) == AGG_JSON_OBJECT_AGG)
+#define DB_DOCUMENT_AGG(kind) (DB_DOCUMENT_ARRAY_AGG(kind) || DB_DOCUMENT_OBJECT_AGG(kind))
 #define DB_ORDERED_AGGREGATE(kind) ((kind) >= AGG_LISTAGG)
 #define DB_HYPOTHETICAL(kind) ((kind) >= AGG_HYPOTHETICAL_RANK)
 /* AVG and the statistical aggregates keep a db_average_t beside their slot. */
@@ -1313,7 +1331,8 @@ enum { DB_SMALL_NO, DB_SMALL_YES, DB_SMALL_ANY };
  * is and the other is or adapts. */
 int db_small_meet(int a, int b);
 #define db_variadic_op(op) ((op) == OP_FORMAT || (op) == OP_CONCAT || (op) == OP_CONCAT_WS || \
-                            (op) == OP_JSONB_BUILD_OBJECT || (op) == OP_JSONB_BUILD_ARRAY)
+                            (op) == OP_JSONB_BUILD_OBJECT || (op) == OP_JSONB_BUILD_ARRAY || \
+                            (op) == OP_JSON_BUILD_OBJECT || (op) == OP_JSON_BUILD_ARRAY)
 /* OP_ELEMENT_AT's value (an INTEGER) over an int2vector column's text. */
 #define DB_VECTOR_TEXT_AT 22
 /* A quoted string's value as a type t: numbers keep their own exactness. */
@@ -1403,6 +1422,9 @@ typedef struct db_window {
     db_window_fn_t fn;
     db_aggregate_kind_t aggregate;
     struct db_program *args[3];    /* Phase-one programs, for typing. */
+    /* jsonb_agg's and json_agg's: the row type naming a composite
+     * argument's members (db_program_shape). */
+    const struct db_table *shape;
     struct db_program *filter;
     size_t arg_slot[3], arg_count;
     size_t filter_slot;            /* DB_NONE without FILTER. */
@@ -1552,6 +1574,9 @@ typedef struct db_aggregate {
      * whose ordered view's edge answers it (plan.c). */
     struct db_index *edge_index;
     const db_expr_t *argument_tree; /* While planning. */
+    /* jsonb_agg and json_agg: the row type that names the members of a
+     * composite argument's objects, NULL for f1, f2, ... (plan.c). */
+    const struct db_table *shape;
 } db_aggregate_t;
 
 /* A term of a bitmap OR: equality keys (an IN list's too) or a range
@@ -5372,6 +5397,9 @@ const db_column_t *db_field_at(const db_table_t *shape, size_t i);
  * object of its name, so that its name is the row type's key. */
 db_table_t *db_row_shape(db_t *db, db_table_t *relation);
 int db_named_row_type(db_t *db, const db_table_t *relation);
+/* The fields of the record a program yields, if a plan knows them (a
+ * composite type's, a table's, a FROM item's), or NULL (plan.c). */
+db_table_t *db_program_shape(db_stmt_t *s, const struct db_program *program);
 /* PL/pgSQL's assignment of a row to a variable of a composite type (the
  * column's domain): its values into the fields in order, a field past them
  * NULL, a value past them unused, each converted as CAST does where store

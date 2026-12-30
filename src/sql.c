@@ -3805,11 +3805,40 @@ static db_expr_t *sql_json_constructor_value(parser_t *p)
     return format;
 }
 
+/* At json_object's "(": PostgreSQL's json_object (text[]) or json_object
+ * (keys text[], values text[]), one or two values with nothing between,
+ * not SQL/JSON's JSON_OBJECT of keys and values; 1 if it was one. */
+static int json_object_arrays(parser_t *p, db_expr_t *expr)
+{
+    parser_t look;
+    db_expr_t *tail;
+    look = *p;
+    advance(&look);
+    if (look.status != DB_OK || look.token == TK_RPAREN || sql_json_key_prefix(&look)) return 0;
+    (void)expression(&look, 0);
+    if (look.status != DB_OK || (look.token != TK_RPAREN && look.token != TK_COMMA)) {
+        db_clear_error(p->stmt->db);
+        return 0;
+    }
+    expr->op = OP_JSON_OBJECT_ARRAYS;
+    expr->index = 0;
+    expr->left = tail = NULL;
+    advance(p);
+    add_arg(expr, &tail, expression(p, 0));
+    if (p->status == DB_OK && p->token == TK_COMMA) {
+        advance(p);
+        add_arg(expr, &tail, expression(p, 0));
+    }
+    expect(p, TK_RPAREN);
+    return 1;
+}
+
 static void sql_json_construct(parser_t *p, db_expr_t *expr, int object)
 {
     db_expr_t *tail;
     int prefixed;
     tail = NULL;
+    if (object && json_object_arrays(p, expr)) return;
     expr->op = object ? OP_JSON_OBJECT : OP_JSON_ARRAY;
     expr->value.type = DB_TEXT;
     expr->value.zone = object ? DB_JSON_KEEP_NULLS : 0;
@@ -4055,8 +4084,8 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "json_extract_path", OP_JSONB_EXTRACT_PATH, 2, 64 },
         { "json_extract_path_text", OP_JSONB_EXTRACT_PATH_TEXT, 2, 64 },
         { "json_strip_nulls", OP_JSONB_STRIP_NULLS, 1, 1 },
-        { "json_build_object", OP_JSONB_BUILD_OBJECT, 0, 64 }, { "json_build_array", OP_JSONB_BUILD_ARRAY, 0, 64 },
-        { "to_json", OP_TO_JSONB, 1, 1 }, { "row_to_json", OP_TO_JSONB, 1, 1 },
+        { "json_build_object", OP_JSON_BUILD_OBJECT, 0, 64 }, { "json_build_array", OP_JSON_BUILD_ARRAY, 0, 64 },
+        { "to_json", OP_TO_JSON, 1, 1 }, { "row_to_json", OP_ROW_TO_JSON, 1, 2 },
         { "l2_distance", OP_L2_DISTANCE, 2, 2 }, { "cosine_distance", OP_COSINE_DISTANCE, 2, 2 },
         { "inner_product", OP_INNER_PRODUCT, 2, 2 }, { "negative_inner_product", OP_NEG_INNER_PRODUCT, 2, 2 },
         { "l1_distance", OP_L1_DISTANCE, 2, 2 }, { "vector_dims", OP_VECTOR_DIMS, 1, 1 },
@@ -4114,7 +4143,7 @@ static int scalar_call(parser_t *p, db_expr_t *expr)
         { "arraycontains", OP_ARRAY_CONTAINS, 2, 2 }, { "arraycontained", OP_ARRAY_CONTAINED, 2, 2 },
         { "arrayoverlap", OP_ARRAY_OVERLAP, 2, 2 }, { "array_positions", OP_ARRAY_POSITIONS, 2, 2 },
         { "array_fill", OP_ARRAY_FILL, 2, 3 }, { "array_reverse", OP_ARRAY_REVERSE, 1, 1 },
-        { "array_sort", OP_ARRAY_SORT, 1, 3 }, { "array_to_json", OP_TO_JSONB, 1, 1 },
+        { "array_sort", OP_ARRAY_SORT, 1, 3 }, { "array_to_json", OP_ROW_TO_JSON, 1, 2 },
         { "array_replace", OP_ARRAY_REPLACE, 3, 3 },
         { "round", OP_ROUND, 1, 2 }, { "trunc", OP_TRUNC, 1, 2 },
         { "truncate", OP_TRUNC, 1, 2 }, { "floor", OP_FLOOR, 1, 1 },
@@ -5261,21 +5290,22 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
     keys = NULL;
     listagg = expr->aggregate == AGG_LISTAGG;
     median = !strcmp(expr->name, "median");
-    if (expr->aggregate >= AGG_ARRAY_AGG && expr->aggregate <= AGG_JSONB_OBJECT_AGG) {
+    if (expr->aggregate >= AGG_ARRAY_AGG && expr->aggregate <= AGG_JSON_OBJECT_AGG) {
         /* ARRAY_AGG (value [ORDER BY keys]), COLLECT (value), FUSION and
          * INTERSECTION (multiset): the order is the keys', else the rows'.
-         * jsonb_agg (value [ORDER BY keys]) as ARRAY_AGG, and
-         * jsonb_object_agg (key, value [ORDER BY keys]) of pairs. */
+         * jsonb_agg and json_agg (value [ORDER BY keys]) as ARRAY_AGG, and
+         * jsonb_object_agg and json_object_agg (key, value [ORDER BY keys])
+         * of pairs. */
         int ordered;
         ordered = expr->aggregate == AGG_ARRAY_AGG || expr->aggregate >= AGG_JSONB_AGG;
-        if (expr->aggregate == AGG_JSONB_AGG || expr->aggregate == AGG_ARRAY_AGG) {
+        if (DB_DOCUMENT_ARRAY_AGG(expr->aggregate) || expr->aggregate == AGG_ARRAY_AGG) {
             expr->distinct = take_keyword(p, "distinct");
             if (!expr->distinct) take_keyword(p, "all");
         }
         value = expression(p, 0);
-        if (expr->aggregate == AGG_JSONB_OBJECT_AGG && value) {
+        if (DB_DOCUMENT_OBJECT_AGG(expr->aggregate) && value) {
             db_expr_t *pair, *tail;
-            pair = node(p, OP_JSONB_PAIR, expr->offset);
+            pair = node(p, expr->aggregate == AGG_JSON_OBJECT_AGG ? OP_JSON_PAIR : OP_JSONB_PAIR, expr->offset);
             if (!pair) return;
             tail = NULL;
             add_arg(pair, &tail, value);
@@ -5301,7 +5331,7 @@ static void ordered_aggregate(parser_t *p, db_expr_t *expr)
         extra = node(p, OP_LITERAL, expr->offset);
         if (p->status != DB_OK || !value || !extra) return;
         extra->value.type = DB_NULL;
-        if (expr->aggregate == AGG_ARRAY_AGG || expr->aggregate == AGG_JSONB_AGG) {
+        if (expr->aggregate == AGG_ARRAY_AGG || DB_DOCUMENT_ARRAY_AGG(expr->aggregate)) {
             extra->value.type = DB_INTEGER;
             extra->value.u.basic.integer = 1;
         }
@@ -5951,11 +5981,10 @@ static db_expr_t *prefix(parser_t *p)
              * range.c's end makes one multirange or range (range_end). */
             else if (!strcmp(expr->name, "range_agg") || !strcmp(expr->name, "range_intersect_agg"))
                 expr->aggregate = AGG_ARRAY_AGG;
-            /* json_agg and json_object_agg: their jsonb twins. */
-            else if (!strcmp(expr->name, "jsonb_agg") || !strcmp(expr->name, "json_agg"))
-                expr->aggregate = AGG_JSONB_AGG;
-            else if (!strcmp(expr->name, "jsonb_object_agg") || !strcmp(expr->name, "json_object_agg"))
-                expr->aggregate = AGG_JSONB_OBJECT_AGG;
+            else if (!strcmp(expr->name, "jsonb_agg")) expr->aggregate = AGG_JSONB_AGG;
+            else if (!strcmp(expr->name, "jsonb_object_agg")) expr->aggregate = AGG_JSONB_OBJECT_AGG;
+            else if (!strcmp(expr->name, "json_agg")) expr->aggregate = AGG_JSON_AGG;
+            else if (!strcmp(expr->name, "json_object_agg")) expr->aggregate = AGG_JSON_OBJECT_AGG;
             else if (!strcmp(expr->name, "collect")) expr->aggregate = AGG_COLLECT;
             else if (!strcmp(expr->name, "fusion")) expr->aggregate = AGG_FUSION;
             else if (!strcmp(expr->name, "intersection")) expr->aggregate = AGG_INTERSECTION;

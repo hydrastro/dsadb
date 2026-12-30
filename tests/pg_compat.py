@@ -707,21 +707,24 @@ def changing_with(dsadb):
 
 def json_rows(dsadb):
     """A FROM item's name in to_json, to_jsonb, row_to_json, json_agg and
-    jsonb_agg: its rows as objects of their columns."""
+    jsonb_agg: its rows as objects of their columns, json's in the order
+    and layout PostgreSQL writes them, jsonb's as documents."""
     db = dsadb.connect()
     case(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, n NUMERIC(5,2), d DATE, j JSONB)", [])
     case(db, "INSERT INTO t VALUES (1, 'x', 1.5, DATE '2024-01-02', '{\"a\": [1]}'), (2, NULL, NULL, NULL, NULL)", [])
-    one = '{"b": "x", "d": "2024-01-02", "j": {"a": [1]}, "n": 1.50, "id": 1}'
-    two = '{"b": null, "d": null, "j": null, "n": null, "id": 2}'
+    one = '{"id":1,"b":"x","n":1.50,"d":"2024-01-02","j":{"a": [1]}}'
+    two = '{"id":2,"b":null,"n":null,"d":null,"j":null}'
+    one_b = '{"b": "x", "d": "2024-01-02", "j": {"a": [1]}, "n": 1.50, "id": 1}'
+    two_b = '{"b": null, "d": null, "j": null, "n": null, "id": 2}'
     case(db, "SELECT to_json(t) FROM t ORDER BY id", [(one,), (two,)])
-    case(db, "SELECT to_jsonb(t), row_to_json(t) FROM t WHERE id = 2", [(two, two)])
-    case(db, "SELECT json_agg(t) FROM t", [("[%s, %s]" % (one, two),)])
-    case(db, "SELECT jsonb_agg(t ORDER BY id DESC) FROM t", [("[%s, %s]" % (two, one),)])
+    case(db, "SELECT to_jsonb(t), row_to_json(t) FROM t WHERE id = 2", [(two_b, two)])
+    case(db, "SELECT json_agg(t) FROM t", [("[%s, \n %s]" % (one, two),)])
+    case(db, "SELECT jsonb_agg(t ORDER BY id DESC) FROM t", [("[%s, %s]" % (two_b, one_b),)])
     case(db, "SELECT json_agg(t) FILTER (WHERE id = 1), json_agg(t) FILTER (WHERE id > 5) FROM t",
          [("[%s]" % one, None)])
     case(db, "SELECT b, json_agg(t) FROM t GROUP BY b ORDER BY b", [(None, "[%s]" % two), ("x", "[%s]" % one)])
     case(db, "SELECT json_agg(x) FROM (SELECT id, b FROM t ORDER BY id) AS x",
-         [('[{"b": "x", "id": 1}, {"b": null, "id": 2}]',)])
+         [('[{"id":1,"b":"x"}, \n {"id":2,"b":null}]',)])
     case(db, "SELECT to_json(a) FROM t AS a JOIN t AS c ON a.id = c.id WHERE c.id = 1", [(one,)])
     case(db, "SELECT u.id, (SELECT json_agg(t) FROM t WHERE t.id = u.id) FROM t AS u ORDER BY 1",
          [(1, "[%s]" % one), (2, "[%s]" % two)])
@@ -730,6 +733,133 @@ def json_rows(dsadb):
     case(db, "INSERT INTO w VALUES (5, 'q')", [])
     case(db, "SELECT to_json(w) FROM w", [("5",)])
     case(db, "SELECT to_json(nothing) FROM t", "unknown column")
+    db.close()
+
+
+def json_layouts(dsadb):
+    """PostgreSQL's json functions: to_json, row_to_json and array_to_json
+    (pretty too), json_build_object, json_build_array, json_object of text
+    arrays, json_agg and json_object_agg give json text in their order and
+    layout, a json value inside written as it is, jsonb's as jsonb writes
+    it, composite values named by their type, and PostgreSQL's errors. The
+    expected values are PostgreSQL 17's."""
+    db = dsadb.connect()
+    case(db, 'CREATE TABLE jt (id integer, n text, j json, b jsonb, d numeric, t timestamp, f boolean, a integer[])',
+         [])
+    case(db, ('INSERT INTO jt VALUES (1, \'one\', \'{"z" :  1, "a":[1, 2]}\', \'{"z": 1, "a": [1, 2]}\', 1.50, '
+              "'2024-01-02 03:04:05', true, ARRAY[1,2]), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"),
+         [])
+    case(db, 'SELECT row_to_json(jt) FROM jt ORDER BY id',
+         [(('{"id":1,"n":"one","j":{"z" :  1, "a":[1, 2]},"b":{"a": [1, 2], "z": 1},"d":1.50,'
+            '"t":"2024-01-02T03:04:05","f":true,"a":[1,2]}'),),
+          ('{"id":2,"n":null,"j":null,"b":null,"d":null,"t":null,"f":null,"a":null}',)])
+    case(db, 'SELECT row_to_json(jt, true) FROM jt WHERE id = 1',
+         [(('{"id":1,\n "n":"one",\n "j":{"z" :  1, "a":[1, 2]},\n "b":{"a": [1, 2], "z": 1},\n "d":1.50,\n '
+            '"t":"2024-01-02T03:04:05",\n "f":true,\n "a":[1,2]}'),)])
+    case(db, 'SELECT json_agg(jt ORDER BY id) FROM jt',
+         [(('[{"id":1,"n":"one","j":{"z" :  1, "a":[1, 2]},"b":{"a": [1, 2], "z": 1},"d":1.50,'
+            '"t":"2024-01-02T03:04:05","f":true,"a":[1,2]}, \n {"id":2,"n":null,"j":null,"b":null,"d":null,"t":null,'
+            '"f":null,"a":null}]'),)])
+    case(db, 'SELECT json_agg(id ORDER BY id), json_agg(n ORDER BY id), json_agg(j ORDER BY id) FROM jt',
+         [('[1, 2]', '["one", null]', '[{"z" :  1, "a":[1, 2]}, null]')])
+    case(db, 'SELECT json_object_agg(id, n ORDER BY id), json_object_agg(id, j ORDER BY id) FROM jt',
+         [('{ "1" : "one", "2" : null }', '{ "1" : {"z" :  1, "a":[1, 2]}, "2" : null }')])
+    case(db, ("SELECT json_build_object('b', 1, 'a', 'x', 'c', NULL, 'd', true, 'e', 1.5, 'f', ARRAY[1,2], 'g', "
+              '\'{"q": 1}\'::json, \'h\', \'{"q": 1}\'::jsonb)'),
+         [('{"b" : 1, "a" : "x", "c" : null, "d" : true, "e" : 1.5, "f" : [1,2], "g" : {"q": 1}, "h" : {"q": 1}}',)])
+    case(db, ('SELECT json_build_array(1, \'x\', NULL, true, ARRAY[\'a\',\'b\'], \'{"q":  1}\'::json), '
+              'json_build_object(), json_build_array()'),
+         [('[1, "x", null, true, ["a","b"], {"q":  1}]', '{}', '[]')])
+    case(db, ("SELECT to_json('x'::text), to_json(1), to_json(1.50), to_json(true), to_json(NULL::text), "
+              "to_json(ARRAY[1,2]), to_json('2024-01-02 03:04:05'::timestamp)"),
+         [('"x"', '1', '1.50', 'true', None, '[1,2]', '"2024-01-02T03:04:05"')])
+    case(db, ("SELECT array_to_json(ARRAY[1,2]), array_to_json(ARRAY['a',NULL]), array_to_json(ARRAY[1,2], true), "
+              'array_to_json(ARRAY[1], NULL)'),
+         [('[1,2]', '["a",null]', '[1,\n 2]', None)])
+    case(db, ('SELECT json_object(\'{a,1,b,2}\'), json_object(\'{a,b}\', \'{1,2}\'), json_object(\'{a, b, "c d"}\', '
+              "'{1, NULL, 3}'), json_object('{}')"),
+         [('{"a" : "1", "b" : "2"}', '{"a" : "1", "b" : "2"}', '{"a" : "1", "b" : null, "c d" : "3"}', '{}')])
+    case(db, "SELECT row_to_json(ROW(1, 'x', NULL)), to_json(ROW(2, 'y'))",
+         [('{"f1":1,"f2":"x","f3":null}', '{"f1":2,"f2":"y"}')])
+    case(db, ('SELECT pg_typeof(row_to_json(ROW(1)))::text, pg_typeof(json_agg(1))::text, '
+              "pg_typeof(json_build_object())::text, pg_typeof(to_json(1))::text, pg_typeof(json_object('{}'))::text"),
+         [('json', 'json', 'json', 'json', 'json')])
+    case(db, 'SELECT to_json(\'a"b\\c\'::text), json_build_object(\'k"\', E\'v\\n\')',
+         [('"a\\"b\\\\c"', '{"k\\"" : "v\\n"}')])
+    case(db, 'SELECT json_agg(x) FROM (SELECT 1 AS a UNION ALL SELECT 2) x',
+         [('[{"a":1}, \n {"a":2}]',)])
+    case(db, "SELECT json_object_agg(k, v) FROM (VALUES ('b', 1), ('a', 2), ('b', 3)) s (k, v)",
+         [('{ "b" : 1, "a" : 2, "b" : 3 }',)])
+    case(db, 'CREATE TYPE jp AS (a integer, b text, j json)',
+         [])
+    case(db, 'CREATE TABLE jq (id integer, p jp, arr integer[])',
+         [])
+    case(db, ('INSERT INTO jq VALUES (1, ROW(1, \'x\', \'{"k" : [1]}\'), ARRAY[1,2]), (2, NULL, ARRAY[3]), (3, '
+              'ROW(NULL, NULL, NULL), NULL)'),
+         [])
+    case(db, 'SELECT row_to_json(jq, true) FROM jq WHERE id = 1',
+         [('{"id":1,\n "p":{"a":1,"b":"x","j":{"k" : [1]}},\n "arr":[1,2]}',)])
+    case(db, "SELECT json_build_object('r', ROW(1, 'x'), 'p', p, 'n', NULL::jp) FROM jq WHERE id = 1",
+         [('{"r" : {"f1":1,"f2":"x"}, "p" : {"a":1,"b":"x","j":{"k" : [1]}}, "n" : null}',)])
+    case(db, 'SELECT json_agg(p ORDER BY id), json_agg(arr ORDER BY id), json_agg(NULL::integer) FROM jq',
+         [('[{"a":1,"b":"x","j":{"k" : [1]}}, null, \n {"a":null,"b":null,"j":null}]',
+           '[[1,2], \n [3], null]',
+           '[null, null, null]')])
+    case(db, 'SELECT json_agg(id) FROM jq WHERE false',
+         [(None,)])
+    case(db, 'SELECT json_object_agg(id, p ORDER BY id) FROM jq',
+         [('{ "1" : {"a":1,"b":"x","j":{"k" : [1]}}, "2" : null, "3" : {"a":null,"b":null,"j":null} }',)])
+    case(db, ('SELECT json_build_object(\'a\', \'{"x" : 1}\'::json, \'b\', \'{"x" : 1}\'::jsonb, \'c\', '
+              '\'text\'::text, \'d\', \' {"x":1} \'::json)'),
+         [('{"a" : {"x" : 1}, "b" : {"x": 1}, "c" : "text", "d" :  {"x":1} }',)])
+    case(db, ('SELECT jsonb_build_object(\'a\', \'{"x" : 1}\'::json)::text, to_jsonb(\'{"x" : [1, 2]}\'::json)::text, '
+              'jsonb_agg(\'{"y":2}\'::json)::text'),
+         [('{"a": {"x": 1}}', '{"x": [1, 2]}', '[{"y": 2}]')])
+    case(db, 'SELECT row_to_json(q) FROM (SELECT 1 AS "a b", \'x\' AS "c""d") q',
+         [('{"a b":1,"c\\"d":"x"}',)])
+    case(db, "SELECT json_build_object(VARIADIC ARRAY['a', 'b']), json_build_array(VARIADIC ARRAY[1, 2])",
+         [('{"a" : "b"}', '[1, 2]')])
+    case(db, "SELECT json_build_object('c', coalesce(j, '{}'::json)) FROM jt ORDER BY id",
+         [('{"c" : {"z" :  1, "a":[1, 2]}}',), ('{"c" : {}}',)])
+    case(db, ("SELECT json_agg(x ORDER BY a DESC) FILTER (WHERE a > 0) FROM (VALUES (1, 'p'), (2, 'q'), (0, 'r')) AS "
+              'x (a, b)'),
+         [('[{"a":2,"b":"q"}, \n {"a":1,"b":"p"}]',)])
+    case(db, 'SELECT json_agg(x) OVER (ORDER BY id) FROM jq x WHERE id < 3 ORDER BY id',
+         [('[{"id":1,"p":{"a":1,"b":"x","j":{"k" : [1]}},"arr":[1,2]}]',),
+          ('[{"id":1,"p":{"a":1,"b":"x","j":{"k" : [1]}},"arr":[1,2]}, \n {"id":2,"p":null,"arr":[3]}]',)])
+    case(db, 'SELECT pg_typeof(json_agg(x) OVER ())::text FROM jq x LIMIT 1',
+         [('json',)])
+    case(db, "SELECT json_build_object('a', 1, 'b')",
+         'argument list must have even number of elements')
+    case(db, 'SELECT json_build_object(NULL, 1)',
+         'null value not allowed for object key')
+    case(db, 'SELECT json_build_object(ARRAY[1], 1)',
+         'key value must be scalar, not array, composite, or json')
+    case(db, "SELECT json_build_object('{}'::json, 1)",
+         'key value must be scalar, not array, composite, or json')
+    case(db, 'SELECT json_object_agg(NULL::text, 1)',
+         'null value not allowed for object key')
+    case(db, "SELECT json_object('{a}')",
+         'array must have even number of elements')
+    case(db, "SELECT json_object('{NULL, 1}')",
+         'null value not allowed for object key')
+    case(db, "SELECT json_object(ARRAY['a', 'b'], ARRAY['1'])",
+         'mismatched array dimensions')
+    case(db, 'SELECT row_to_json(1)',
+         'a json function takes no argument of this type')
+    case(db, "SELECT array_to_json('x'::text)",
+         'a json function takes no argument of this type')
+    case(db, "SELECT json_build_object('a', 'nope'::text::json)",
+         'invalid input syntax for type json')
+    # A trigger's row (to_json (NEW) and row_to_json (NEW)).
+    case(db, "CREATE TABLE ja (id integer PRIMARY KEY, n text, j json)", [])
+    case(db, "CREATE TABLE jlog (t text)", [])
+    case(db, "CREATE FUNCTION jtrg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO jlog VALUES "
+             "(row_to_json(NEW)::text || to_json(NEW)::text || to_jsonb(NEW)::text); RETURN NEW; END $$", [])
+    case(db, "CREATE TRIGGER ja1 AFTER INSERT ON ja FOR EACH ROW EXECUTE FUNCTION jtrg()", [])
+    case(db, "INSERT INTO ja VALUES (1, 'one', '{\"a\" : 1}')", [])
+    case(db, "SELECT t FROM jlog",
+         [('{"id":1,"n":"one","j":{"a" : 1}}{"id":1,"n":"one","j":{"a" : 1}}{"j": {"a": 1}, "n": "one", "id": 1}',)])
     db.close()
 
 
@@ -748,7 +878,7 @@ def json_values(dsadb):
                 "INSERT INTO j (id, b) SELECT 5, c FROM j WHERE id = 3"):
         case(db, sql, [])
     case(db, "SELECT id, a, b, c, d FROM j ORDER BY id",
-         [(1, '{"x": 1}', '{"x": 1}', '{"x": 1}', "[]"),
+         [(1, '{"x" : 1}', '{"x": 1}', '{"x" : 1}', "[]"),
           (2, '{"n": 2, "tags": ["p", "q"]}', '{"n": 2, "tags": ["p", "q"]}', None, None),
           (3, None, None, '{"z": 3}', None), (4, '"s"', None, None, None), (5, None, '{"z": 3}', None, None)])
     case(db, "INSERT INTO j (id, d) VALUES (6, json_build_object('x', 1))", "VARCHAR character limit exceeded")
@@ -765,7 +895,7 @@ def json_values(dsadb):
     case(db, "CREATE FUNCTION doc(n int) RETURNS json RETURN json_build_object('n', n)", [])
     case(db, "CREATE FUNCTION doc2(n int) RETURNS json LANGUAGE plpgsql AS $$ DECLARE v json; BEGIN "
              "v := json_build_object('m', n); RETURN v; END $$", [])
-    case(db, "SELECT doc(3), doc(4)->>'n', doc2(5)", [('{"n": 3}', "4", '{"m": 5}')])
+    case(db, "SELECT doc(3), doc(4)->>'n', doc2(5)", [('{"n" : 3}', "4", '{"m" : 5}')])
     case(db, "SELECT b = c FROM j WHERE id = 1", "comparison operands have different types")
     db.close()
 
@@ -2721,7 +2851,7 @@ def array_functions(dsadb):
             ("array_sort(ARRAY[3,NULL,1,2], false, true)", [None, 1, 2, 3]),
             ("array_sort(ARRAY[3,NULL,1,2], true, false)", [3, 2, 1, None]),
             ("array_sort(ARRAY['b','a','c'])", ["a", "b", "c"]),
-            ("array_to_json(ARRAY[1,2])", "[1, 2]")):
+            ("array_to_json(ARRAY[1,2])", "[1,2]")):
         case(db, "SELECT " + sql, [(want,)])
     case(db, "SELECT 'abc'[1:2]", "only an array has slices")
     case(db, "SELECT array_fill(7, ARRAY[2,2])", "one dimension")
@@ -4432,6 +4562,7 @@ def main():
         sequence_defaults(dsadb)
         changing_with(dsadb)
         json_rows(dsadb)
+        json_layouts(dsadb)
         json_values(dsadb)
         migrations(dsadb)
         structure_sample(dsadb, cli, work)

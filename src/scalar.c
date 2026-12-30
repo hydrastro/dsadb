@@ -148,7 +148,7 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         *out = DB_TEXT;
         return DB_OK;
     }
-    if (DB_JSONB_OP(op)) return db_jsonb_type(s, ins, args, out);
+    if (DB_JSONB_OP(op) || DB_JSON_BUILD_OP(op)) return db_jsonb_type(s, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_type(s, ins, args, out);
     if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_type(s, ins, args, out);
     if (DB_JSON_OP(op)) {
@@ -1422,7 +1422,11 @@ static db_status_t spread_call(db_stmt_t *stmt, const db_instruction_t *ins, con
     one = *ins;
     one.index = fixed + count;
     one.value.zone = 0;
-    if (ins->op == OP_JSONB_BUILD_OBJECT && count % 2)
+    /* The elements are no json operands (db_check_program's marks). */
+    if (ins->op == OP_JSONB_BUILD_OBJECT || ins->op == OP_JSONB_BUILD_ARRAY || ins->op == OP_JSON_BUILD_OBJECT ||
+        ins->op == OP_JSON_BUILD_ARRAY)
+        one.value.u.basic.integer = 0;
+    if ((ins->op == OP_JSONB_BUILD_OBJECT || ins->op == OP_JSON_BUILD_OBJECT) && count % 2)
         status = db_fail_state(stmt->db, "22023", DB_TYPE, ins->offset,
                                "argument list must have even number of elements");
     else status = db_scalar(stmt, &one, all, out);
@@ -1463,7 +1467,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
             if (db_has_zone(args[i].type)) return zoned_as_local(stmt, ins, args, out);
     if (DB_JSON_OP(op)) return db_json_function(stmt, ins, args, out);
     if (DB_DOC_OP(op)) return db_doc_function(stmt, ins, args, out);
-    if (DB_JSONB_OP(op)) return db_jsonb_function(stmt, ins, args, out);
+    if (DB_JSONB_OP(op) || DB_JSON_BUILD_OP(op)) return db_jsonb_function(stmt, ins, args, out);
     if (op >= OP_RECORD && op <= OP_RECORD_NULL) return db_record_function(stmt, ins, args, out);
     if (op == OP_COLLATE) {
         /* expr COLLATE name: the value under the collation. */

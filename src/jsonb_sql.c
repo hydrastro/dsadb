@@ -24,6 +24,9 @@ int db_jsonb_argument(int op, size_t k)
     switch (op) {
     case OP_JSONB_BUILD_OBJECT: case OP_JSONB_BUILD_ARRAY: case OP_TO_JSONB: case OP_JSONB_PAIR:
         return DB_NULL;
+    case OP_JSON_OBJECT_ARRAYS:
+        /* json_object's keys and values: text[]. */
+        return DB_ARRAY + DB_TEXT;
     case OP_JSONB_CONTAINS: case OP_JSONB_CONTAINED: case OP_JSONB_CONCAT:
         return DB_JSONB;
     case OP_JSONB_PATH: case OP_JSONB_PATH_TEXT: case OP_JSONB_DELETE_PATH: case OP_JSONB_EXISTS_ANY:
@@ -63,6 +66,11 @@ static int loose(int actual, int wanted)
     return actual == wanted || actual == DB_NULL || actual == DB_UNKNOWN;
 }
 
+static int known_type(int type)
+{
+    return type != DB_NULL && type != DB_UNKNOWN;
+}
+
 /* An argument of op at k that is no document or path. */
 static int other_argument(int op, size_t k, int actual)
 {
@@ -85,11 +93,34 @@ static int other_argument(int op, size_t k, int actual)
     }
 }
 
+/* The json functions' operands and their text results. */
+static db_status_t json_build_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
+{
+    size_t i;
+    int actual;
+    if (ins->op == OP_JSON_BUILD_OBJECT && ins->index % 2)
+        return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "argument list must have even number of elements");
+    for (i = 0; i < ins->index; i++) {
+        actual = (int)args[i].u.basic.integer;
+        if (actual == DB_PAIR) goto mismatch;
+        if (ins->op == OP_ROW_TO_JSON && !i && known_type(actual) && actual != DB_RECORD &&
+            !db_is_collection(actual))
+            goto mismatch;
+        if (ins->op == OP_ROW_TO_JSON && i == 1 && !loose(actual, DB_BOOLEAN)) goto mismatch;
+        if (ins->op == OP_JSON_OBJECT_ARRAYS && known_type(actual) && !db_is_array(actual)) goto mismatch;
+    }
+    *out = DB_TEXT;
+    return DB_OK;
+mismatch:
+    return db_fail_state(s->db, "42883", DB_TYPE, ins->offset, "a json function takes no argument of this type");
+}
+
 db_status_t db_jsonb_type(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, int *out)
 {
     size_t i;
     int op, actual, wanted;
     op = ins->op;
+    if (DB_JSON_BUILD_OP(op)) return json_build_type(s, ins, args, out);
     if (op == OP_JSONB_BUILD_OBJECT && ins->index % 2)
         return db_fail_state(s->db, "22023", DB_TYPE, ins->offset, "argument list must have even number of elements");
     for (i = 0; i < ins->index; i++) {
@@ -172,14 +203,40 @@ static void comma(jbuild_t *b, int *first)
     *first = 0;
 }
 
-/* A value of a document, in its document form. */
+/* A value of a document, in its document form (in json text, as jsonb's
+ * output writes it, as PostgreSQL's json functions do). */
 static void put_value(jbuild_t *b, const db_jsonb_t *v)
 {
     size_t n;
-    n = db_jsonb_text(v, DB_JSONB_TEXT_DOCUMENT, NULL, 0);
+    int form;
+    form = b->json ? DB_JSONB_TEXT_SQL : DB_JSONB_TEXT_DOCUMENT;
+    n = db_jsonb_text(v, form, NULL, 0);
     if (!reserve(b, n)) return;
-    (void)db_jsonb_text(v, DB_JSONB_TEXT_DOCUMENT, b->data + b->size, n);
+    (void)db_jsonb_text(v, form, b->data + b->size, n);
     b->size += n;
+}
+
+/* A value of type json: the JSON it is, as it is written, spaces around
+ * it too (22P02 if it is no JSON). */
+static void put_json(jbuild_t *b, const char *s, size_t n)
+{
+    int valid;
+    if (b->failed) return;
+    valid = db_json_valid(b->db, s, n);
+    if (valid <= 0) {
+        if (!valid) b->invalid = 1;
+        b->failed = 1;
+        return;
+    }
+    put(b, s, n);
+}
+
+/* The separator before a member or an element: "," in json text's nested
+ * values and in documents, ",\n " at a pretty value's top level. */
+static void member_comma(jbuild_t *b, int *first, int pretty)
+{
+    if (!*first) put(b, pretty ? ",\n " : ",", pretty ? 3 : 1);
+    *first = 0;
 }
 
 /* A JSON string, escaped as PostgreSQL's escape_json does. */
@@ -244,7 +301,21 @@ static db_status_t finish(db_stmt_t *s, jbuild_t *b, size_t offset, db_value_t *
     size_t size;
     if (b->failed) {
         drop(b);
+        if (b->invalid) return db_fail_state(s->db, "22P02", DB_TYPE, offset, "invalid input syntax for type json");
         return db_alloc_error(s->db);
+    }
+    if (b->json) {
+        /* json text: as written, in the statement's text memory. */
+        copy = (char *)db_text_alloc(s, b->size + 1);
+        if (copy && b->size) memcpy(copy, b->data, b->size);
+        drop(b);
+        if (!copy) return db_alloc_error(s->db);
+        copy[size = b->size] = '\0';
+        db_value_clear(out);
+        out->type = DB_TEXT;
+        out->u.basic.text.data = copy;
+        out->u.basic.text.size = size;
+        return DB_OK;
     }
     status = db_jsonb_value(s->db, b->data ? b->data : "", b->size, offset, &made);
     drop(b);
@@ -841,17 +912,20 @@ static void record_value(jbuild_t *b, const db_value_t *v, const db_table_t *sha
     db_value_t field;
     char name[32];
     size_t offset, i, at;
-    int first;
+    int first, pretty;
     if (depth > DB_JSONB_MAX_DEPTH) {
         b->failed = 1;
         return;
     }
+    /* row_to_json's pretty form: a line for each of the top's members. */
+    pretty = b->pretty;
+    b->pretty = 0;
     first = 1;
     put(b, "{", 1);
     offset = at = 0;
     for (i = 0; db_record_field(v, &offset, &field); i++) {
         c = shape ? db_field_next(shape, &at) : NULL;
-        comma(b, &first);
+        member_comma(b, &first, pretty);
         if (c) put_string(b, c->name, strlen(c->name));
         else {
             sprintf(name, "f%lu", (unsigned long)i + 1);
@@ -860,6 +934,8 @@ static void record_value(jbuild_t *b, const db_value_t *v, const db_table_t *sha
         put(b, ":", 1);
         if (field.type == DB_RECORD)
             record_value(b, &field, c && c->domain ? db_composite_shape(b->db, c->domain) : NULL, depth + 1);
+        else if (field.type == DB_TEXT && c && c->pg_type == DB_PG_JSON)
+            put_json(b, field.u.basic.text.data, field.u.basic.text.size);
         else sql_value(b, &field);
     }
     put(b, "}", 1);
@@ -895,15 +971,18 @@ static void sql_value(jbuild_t *b, const db_value_t *v)
     if (db_is_collection(v->type)) {
         db_value_t *elements;
         size_t count, i;
-        int first;
+        int first, pretty;
         if (db_collection_unpack(b->db, v, &elements, &count) != DB_OK) {
             b->failed = 1;
             return;
         }
+        /* array_to_json's pretty form: a line for each top element. */
+        pretty = b->pretty;
+        b->pretty = 0;
         first = 1;
         put(b, "[", 1);
         for (i = 0; i < count; i++) {
-            comma(b, &first);
+            member_comma(b, &first, pretty);
             sql_value(b, &elements[i]);
         }
         put(b, "]", 1);
@@ -937,47 +1016,127 @@ static const char *sql_key(jbuild_t *b, const db_value_t *v)
 
 /* ---- the functions ---------------------------------------------------------------- */
 
+/* Whether a builder's operand k is of type json (db_check_program). */
+static int json_operand(const db_instruction_t *ins, size_t k)
+{
+    if (ins->op == OP_TO_JSONB || ins->op == OP_TO_JSON || ins->op == OP_ROW_TO_JSON) return !k && ins->value.zone == 1;
+    return k < sizeof(long) * 8 - 1 && ((unsigned long)ins->value.u.basic.integer >> k) & 1;
+}
+
+/* An operand as JSON: a json one as the JSON it is. */
+static void operand_value(jbuild_t *b, const db_instruction_t *ins, const db_value_t *args, size_t k)
+{
+    if (args[k].type == DB_TEXT && json_operand(ins, k))
+        put_json(b, args[k].u.basic.text.data, args[k].u.basic.text.size);
+    else sql_value(b, &args[k]);
+}
+
 static db_status_t build(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     jbuild_t b;
     const char *refusal;
     char message[64];
     size_t i;
-    int op, first;
+    int op, first, object, json;
     op = ins->op;
     builder(s, &b);
-    if (op == OP_TO_JSONB) {
+    if (op == OP_TO_JSONB || op == OP_TO_JSON || op == OP_ROW_TO_JSON) {
         /* A composite value's type (plan.c). */
         b.shape = ins->value.u.relation;
-        sql_value(&b, &args[0]);
+        b.json = op != OP_TO_JSONB;
+        b.pretty = op == OP_ROW_TO_JSON && ins->index > 1 && args[1].type == DB_BOOLEAN && args[1].u.basic.integer;
+        operand_value(&b, ins, args, 0);
         return finish(s, &b, ins->offset, out);
     }
+    /* json_build_object's "key" : value, ... and json_build_array's
+     * value, ...; jsonb's documents as they read. */
+    json = op == OP_JSON_BUILD_OBJECT || op == OP_JSON_BUILD_ARRAY;
+    object = op == OP_JSONB_BUILD_OBJECT || op == OP_JSON_BUILD_OBJECT;
+    b.json = json;
     first = 1;
-    put(&b, op == OP_JSONB_BUILD_OBJECT ? "{" : "[", 1);
+    put(&b, object ? "{" : "[", 1);
     for (i = 0; i < ins->index; i++) {
-        if (op == OP_JSONB_BUILD_ARRAY) {
-            comma(&b, &first);
-            sql_value(&b, &args[i]);
+        if (!object) {
+            if (!first) put(&b, ", ", json ? 2 : 1);
+            first = 0;
+            operand_value(&b, ins, args, i);
             continue;
         }
         if (i % 2) {
-            put(&b, ":", 1);
-            sql_value(&b, &args[i]);
+            if (json) put(&b, " : ", 3);
+            else put(&b, ":", 1);
+            operand_value(&b, ins, args, i);
             continue;
         }
-        comma(&b, &first);
+        if (!first) put(&b, ", ", json ? 2 : 1);
+        first = 0;
         if (args[i].type == DB_NULL) {
             drop(&b);
+            if (json)
+                return db_fail_state(s->db, "22004", DB_TYPE, ins->offset, "null value not allowed for object key");
             sprintf(message, "argument %lu: key must not be null", (unsigned long)i + 1);
             return refuse(s, ins, message);
         }
-        refusal = sql_key(&b, &args[i]);
+        refusal = args[i].type == DB_TEXT && json_operand(ins, i) ?
+                  "key value must be scalar, not array, composite, or json" : sql_key(&b, &args[i]);
         if (refusal) {
             drop(&b);
             return refuse(s, ins, refusal);
         }
     }
-    put(&b, op == OP_JSONB_BUILD_OBJECT ? "}" : "]", 1);
+    put(&b, object ? "}" : "]", 1);
+    return finish(s, &b, ins->offset, out);
+}
+
+/* json_object (text[]) of keys and values in turn, or json_object (keys,
+ * values): an object of strings and nulls, "key" : "value", ... */
+static db_status_t object_of_arrays(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args,
+                                    db_value_t *out)
+{
+    jbuild_t b;
+    db_value_t *keys, *values;
+    size_t count, values_count, i, step;
+    db_status_t status;
+    status = db_collection_unpack(s->db, &args[0], &keys, &count);
+    if (status != DB_OK) return status;
+    values = NULL;
+    values_count = 0;
+    if (ins->index > 1) {
+        status = db_collection_unpack(s->db, &args[1], &values, &values_count);
+        if (status != DB_OK) {
+            db_free(s->db, keys);
+            return status;
+        }
+    }
+    status = DB_OK;
+    if (ins->index > 1 && values_count != count)
+        status = db_fail_state(s->db, "2202E", DB_RANGE, ins->offset, "mismatched array dimensions");
+    else if (ins->index == 1 && count % 2)
+        status = db_fail_state(s->db, "2202E", DB_RANGE, ins->offset, "array must have even number of elements");
+    step = ins->index > 1 ? 1 : 2;
+    builder(s, &b);
+    b.json = 1;
+    put(&b, "{", 1);
+    for (i = 0; status == DB_OK && i < count; i += step) {
+        const db_value_t *value;
+        value = ins->index > 1 ? &values[i] : &keys[i + 1];
+        if (keys[i].type == DB_NULL) {
+            status = db_fail_state(s->db, "22004", DB_TYPE, ins->offset, "null value not allowed for object key");
+            break;
+        }
+        if (i) put(&b, ", ", 2);
+        put_string(&b, keys[i].u.basic.text.data, keys[i].u.basic.text.size);
+        put(&b, " : ", 3);
+        if (value->type == DB_NULL) puts_(&b, "null");
+        else put_string(&b, value->u.basic.text.data, value->u.basic.text.size);
+    }
+    put(&b, "}", 1);
+    db_free(s->db, keys);
+    db_free(s->db, values);
+    if (status != DB_OK) {
+        drop(&b);
+        return status;
+    }
     return finish(s, &b, ins->offset, out);
 }
 
@@ -1124,33 +1283,44 @@ static db_status_t item(db_stmt_t *s, const db_instruction_t *ins, const db_json
 }
 
 /* jsonb_object_agg's (key, value): one member. */
+/* jsonb_object_agg's key and value as a document of one member; json_object_agg's
+ * as the text "key" : value its object takes. */
 static db_status_t pair(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *args, db_value_t *out)
 {
     jbuild_t b;
     const char *refusal;
+    int json;
+    json = ins->op == OP_JSON_PAIR;
+    if (args[0].type == DB_NULL && json)
+        return db_fail_state(s->db, "22004", DB_TYPE, ins->offset, "null value not allowed for object key");
     if (args[0].type == DB_NULL) return refuse(s, ins, "field name must not be null");
     builder(s, &b);
-    put(&b, "{", 1);
-    refusal = sql_key(&b, &args[0]);
+    b.json = json;
+    if (!json) put(&b, "{", 1);
+    refusal = args[0].type == DB_TEXT && json_operand(ins, 0) ?
+              "key value must be scalar, not array, composite, or json" : sql_key(&b, &args[0]);
     if (refusal) {
         drop(&b);
         return refuse(s, ins, refusal);
     }
-    put(&b, ":", 1);
-    sql_value(&b, &args[1]);
-    put(&b, "}", 1);
+    if (json) put(&b, " : ", 3);
+    else put(&b, ":", 1);
+    operand_value(&b, ins, args, 1);
+    if (!json) put(&b, "}", 1);
     return finish(s, &b, ins->offset, out);
 }
 
 /* ---- jsonb_agg and jsonb_object_agg ---------------------------------------------- */
 
-void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int object)
+void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int kind)
 {
     memset(b, 0, sizeof(*b));
     b->db = db;
-    b->object = object;
+    b->object = DB_DOCUMENT_OBJECT_AGG(kind);
+    b->json = kind == AGG_JSON_AGG || kind == AGG_JSON_OBJECT_AGG;
     b->first = 1;
-    put(b, object ? "{" : "[", 1);
+    if (b->object && b->json) put(b, "{ ", 2);
+    else put(b, b->object ? "{" : "[", 1);
 }
 
 void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v)
@@ -1158,9 +1328,24 @@ void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v)
     db_jsonb_t root, x;
     db_text_t key;
     size_t i, n;
+    if (b->json) {
+        /* json_agg's value, ... (a line for each composite or array after
+         * the first), json_object_agg's "key" : value, ... */
+        if (!b->first) {
+            put(b, ", ", 2);
+            if (!b->object && (v->type == DB_RECORD || db_is_collection(v->type))) put(b, "\n ", 2);
+        }
+        b->first = 0;
+        if (b->object) {
+            if (v->type == DB_TEXT) put(b, v->u.basic.text.data, v->u.basic.text.size);
+        } else if (v->type == DB_TEXT && b->verbatim) put_json(b, v->u.basic.text.data, v->u.basic.text.size);
+        else sql_value(b, v);
+        return;
+    }
     if (!b->object) {
         comma(b, &b->first);
-        sql_value(b, v);
+        if (v->type == DB_TEXT && b->verbatim) put_json(b, v->u.basic.text.data, v->u.basic.text.size);
+        else sql_value(b, v);
         return;
     }
     /* A pair document's members (the one), later keys over earlier. */
@@ -1184,10 +1369,22 @@ void db_jsonb_builder_drop(db_jsonb_builder_t *b)
 db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out)
 {
     db_status_t status;
-    put(b, b->object ? "}" : "]", 1);
-    if (b->failed) {
+    if (b->object && b->json) put(b, " }", 2);
+    else put(b, b->object ? "}" : "]", 1);
+    if (b->failed || (b->json && !reserve(b, 1))) {
         drop(b);
+        if (b->invalid) return db_fail_state(b->db, "22P02", DB_TYPE, 0, "invalid input syntax for type json");
         return db_alloc_error(b->db);
+    }
+    if (b->json) {
+        /* The text built, the result's own. */
+        db_value_clear(out);
+        b->data[b->size] = '\0';
+        out->type = DB_TEXT;
+        out->u.basic.text.data = b->data;
+        out->u.basic.text.size = b->size;
+        b->data = NULL;
+        return DB_OK;
     }
     status = db_jsonb_value(b->db, b->data, b->size, 0, out);
     drop(b);
@@ -1399,12 +1596,15 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
     int op;
     op = ins->op;
     db_value_clear(out);
-    if (op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY) return build(s, ins, args, out);
-    if (op == OP_JSONB_PAIR) return pair(s, ins, args, out);
+    if (op == OP_JSONB_BUILD_OBJECT || op == OP_JSONB_BUILD_ARRAY || op == OP_JSON_BUILD_OBJECT ||
+        op == OP_JSON_BUILD_ARRAY)
+        return build(s, ins, args, out);
+    if (op == OP_JSONB_PAIR || op == OP_JSON_PAIR) return pair(s, ins, args, out);
     /* NULL in, NULL out. */
     for (i = 0; i < ins->index; i++)
         if (args[i].type == DB_NULL) return DB_OK;
-    if (op == OP_TO_JSONB) return build(s, ins, args, out);
+    if (op == OP_TO_JSONB || op == OP_TO_JSON || op == OP_ROW_TO_JSON) return build(s, ins, args, out);
+    if (op == OP_JSON_OBJECT_ARRAYS) return object_of_arrays(s, ins, args, out);
     if (op == OP_JSON_IN) return json_in(s, ins, &args[0], out);
     if (op >= OP_JSONB_PATH_EXISTS && op <= OP_JSONPATH_IN) return db_jsonpath_function(s, ins, args, out);
     if (args[0].type == DB_TEXT && json_text_reader(op)) {

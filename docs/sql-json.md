@@ -350,12 +350,54 @@ SELECT body || '{"seen": true}', jsonb_typeof(body -> 'score') FROM events;
 | `to_json(t)`, `to_jsonb(t)`, `row_to_json(t)`, `json_agg(t)`, `jsonb_agg(t)` | `t` a FROM item (a table, an alias, a derived table) with no column of that name: its row as an object of its columns, as PostgreSQL turns a row into JSON |
 | `jsonb_object_agg(k, v [ORDER BY ...])` | The group's pairs as an object, a later key replacing an earlier one |
 
+A json value (a column, a parameter, `x::json`) inside any of these
+builders is the JSON it is, not a string: `jsonb_build_object('a',
+'{"x": 1}'::json)` is `{"a": {"x": 1}}`, as in PostgreSQL. A value of a
+composite type or a table's row type is an object of its fields, named
+by the type.
+
 ```sql
 SELECT e.id, t.value FROM events e, jsonb_array_elements_text(e.body -> 'tags') AS t;   -- 1 | a, 1 | b
 SELECT key, value FROM jsonb_each('{"b": 1, "a": [2]}') WITH ORDINALITY;               -- a | [2], b | 1
 INSERT INTO items SELECT * FROM jsonb_to_recordset($1) AS r(id INTEGER, name TEXT, tags JSONB);
 SELECT jsonb_object_agg(id, body -> 'user' ORDER BY id) FROM events;                  -- {"1": "ada"}
 ```
+
+### json results
+
+PostgreSQL's json functions give json text, in the order and the layout
+PostgreSQL writes it, where the jsonb ones give documents (one member a
+key, sorted). The results are of type json (`pg_typeof`, the server's
+type oid).
+
+| Function | Result |
+|---|---|
+| `to_json(v)` | `v` as JSON: a record `{"a":1,"b":"x"}`, an array `[1,2]` |
+| `row_to_json(record [, pretty])`, `array_to_json(array [, pretty])` | The same; pretty puts each top member or element on a line (`,\n `) |
+| `json_build_object(k, v, ...)`, `json_build_array(v, ...)` | `{"k" : v, "k2" : v2}` and `[v, v2]`, keys in their order, repeated keys kept |
+| `json_object(text[])`, `json_object(keys text[], values text[])` | `{"a" : "1", "b" : null}`: keys and values in turn, or two arrays (2202E when they differ) |
+| `json_agg(v [ORDER BY ...])` | `[v, v2]`, a line for each record or array after the first (`, \n `); NULL for no rows |
+| `json_object_agg(k, v [ORDER BY ...])` | `{ "k" : v, "k2" : v2 }`, every pair kept |
+
+Inside them, records and arrays are compact (`{"a":1}`, `[1,2]`), a json
+value is written as it is (its spaces too), a jsonb one as jsonb's text
+(`{"a": [1, 2]}`), datetimes in ISO 8601 and strings escaped as
+PostgreSQL's escape_json does. A trigger's `to_json(NEW)` and
+`row_to_json(NEW)` are its table's row. A NULL or composite key fails
+with PostgreSQL's 22004 or 22023, and a json value that is no JSON
+with 22P02.
+
+```sql
+SELECT json_agg(t ORDER BY id) FROM t;
+    -- [{"id":1,"b":"x"}, \n {"id":2,"b":null}]
+SELECT json_build_object('id', 1, 'tags', ARRAY['p', 'q']);
+    -- {"id" : 1, "tags" : ["p","q"]}
+SELECT json_object_agg(k, v) FROM kv;      -- { "b" : 1, "a" : 2 }
+```
+
+Not yet: `->` and the other reads of a json value give jsonb's text of
+what they find, where PostgreSQL gives the json text as written, and a
+json array of two dimensions or more (QL73).
 
 ### jsonpath
 

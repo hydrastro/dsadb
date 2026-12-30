@@ -441,6 +441,8 @@ static db_status_t bind_ordered(db_stmt_t *s, db_expr_t *expr, db_aggregate_t *a
     return DB_OK;
 }
 
+static db_table_t *instruction_shape(db_stmt_t *s, const db_instruction_t *ins);
+
 static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
 {
     db_aggregate_t aggregate, *other;
@@ -459,10 +461,13 @@ static db_status_t bind_aggregate(db_stmt_t *s, db_expr_t *expr, size_t depth)
     aggregate.fast = 0;
     aggregate.fast_column = 0;
     aggregate.edge_index = NULL;
+    aggregate.shape = NULL;
     aggregate.argument_tree = expr->left;
     if (expr->left) {
         status = program_new(s, expr->left, &aggregate.argument, 0, depth + 1);
         if (status != DB_OK) return status;
+        /* jsonb_agg's and json_agg's composite values: their row type's names. */
+        if (DB_DOCUMENT_ARRAY_AGG(aggregate.kind)) aggregate.shape = db_program_shape(s, aggregate.argument);
     }
     status = bind_predicate(s, expr->right, &aggregate.filter, 0, depth + 1);
     if (status != DB_OK) return status;
@@ -1185,6 +1190,12 @@ static db_table_t *instruction_shape(db_stmt_t *s, const db_instruction_t *ins)
 
 static db_table_t *expr_shape(db_stmt_t *s, const db_expr_t *expr, size_t depth);
 
+db_table_t *db_program_shape(db_stmt_t *s, const db_program_t *program)
+{
+    if (!program || !ds_vec_size((ds_vec_t *)&program->code)) return NULL;
+    return instruction_shape(s, (const db_instruction_t *)ds_vec_back((ds_vec_t *)&program->code));
+}
+
 /* The composite type of what expr yields, read before it is emitted: a
  * column is bound to a copy to find out. */
 static const char *expr_composite(db_stmt_t *s, const db_expr_t *expr, size_t depth)
@@ -1428,11 +1439,37 @@ static db_status_t emit_field(db_stmt_t *s, db_program_t *program, db_expr_t *ex
     return DB_OK;
 }
 
+/* An operand of a json or jsonb builder just emitted that is a record of
+ * a known row type: as to_json or to_jsonb of it, whose members its fields
+ * name (as PostgreSQL's builders name a composite value's). */
+static db_status_t named_record(db_stmt_t *s, db_program_t *program, int json)
+{
+    db_instruction_t ins;
+    const db_instruction_t *root;
+    db_table_t *shape;
+    const char *key;
+    db_status_t status;
+    root = (const db_instruction_t *)ds_vec_back(&program->code);
+    shape = instruction_shape(s, root);
+    if (!shape) return DB_OK;
+    key = instruction_composite(s, root);
+    if (key && (status = hold_composite(s, key)) != DB_OK) return status;
+    memset(&ins, 0, sizeof(ins));
+    ins.result_type = DB_UNKNOWN;
+    ins.op = json ? OP_TO_JSON : OP_TO_JSONB;
+    ins.index = 1;
+    ins.offset = root->offset;
+    ins.value.u.relation = shape;
+    return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
+}
+
 static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *expr,
                              size_t depth, int allow_aggregates)
 {
     db_instruction_t ins;
     db_status_t status;
+    size_t first_root;
+    first_root = DB_NONE;
     if (expr->op == OP_RECORD_FIELD) return emit_field(s, program, expr, depth, allow_aggregates);
     if ((((expr->op >= OP_EQ && expr->op <= OP_GE) || expr->op == OP_DISTINCT || expr->op == OP_NOT_DISTINCT) &&
          expr->left && expr->right && !expr->left->next) || (expr->op == OP_IN && expr->left && !expr->right)) {
@@ -1534,6 +1571,14 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
             status = emit(s, program, arg, depth + 1, allow_aggregates);
             if (status != DB_OK) return status;
             if (expr->op == OP_EXTENDED_CASE && arg == expr->left) s->case_operand = ds_vec_size(&program->code) - 1;
+            if (arg == expr->left) first_root = ds_vec_size(&program->code) - 1;
+            if (expr->op == OP_JSON_BUILD_OBJECT || expr->op == OP_JSON_BUILD_ARRAY ||
+                expr->op == OP_JSONB_BUILD_OBJECT || expr->op == OP_JSONB_BUILD_ARRAY || expr->op == OP_JSON_PAIR ||
+                expr->op == OP_JSONB_PAIR) {
+                status = named_record(s, program, expr->op == OP_JSON_BUILD_OBJECT ||
+                                                  expr->op == OP_JSON_BUILD_ARRAY || expr->op == OP_JSON_PAIR);
+                if (status != DB_OK) return status;
+            }
         }
         if (expr->op == OP_MAX_CARDINALITY || expr->op == OP_ARRAY_ASSIGN) {
             /* A column's declared maximum (S403), which also bounds the
@@ -1600,11 +1645,14 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
     ins.index = expr->op == OP_LITERAL && expr->untyped && expr->value.type == DB_TEXT ? DB_UNTYPED_LITERAL :
                 expr->index;
     ins.offset = expr->offset;
-    if (expr->op == OP_TO_JSONB && ds_vec_size(&program->code)) {
+    if ((expr->op == OP_TO_JSONB || expr->op == OP_TO_JSON || expr->op == OP_ROW_TO_JSON) &&
+        first_root < ds_vec_size(&program->code)) {
         /* A value of a composite type: its fields name its members. */
         const char *key;
-        key = instruction_composite(s, (const db_instruction_t *)ds_vec_back(&program->code));
-        ins.value.u.relation = instruction_shape(s, (const db_instruction_t *)ds_vec_back(&program->code));
+        const db_instruction_t *root;
+        root = (const db_instruction_t *)ds_vec_at(&program->code, first_root);
+        key = instruction_composite(s, root);
+        ins.value.u.relation = instruction_shape(s, root);
         if (key && (status = hold_composite(s, key)) != DB_OK) return status;
     }
     if (expr->op == OP_PG_TYPEOF && ds_vec_size(&program->code)) {

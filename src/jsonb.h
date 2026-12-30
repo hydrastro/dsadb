@@ -79,8 +79,10 @@ db_status_t db_jsonb_function(db_stmt_t *s, const db_instruction_t *ins, const d
 int db_jsonb_argument(int op, size_t k);
 /* jsonb_agg's array or jsonb_object_agg's object, built from its inputs
  * in order: SQL values as to_jsonb writes them, or pair documents whose
- * members are added (a later key replaces an earlier one). The finished
- * document is db_alloc'd. */
+ * members are added (a later key replaces an earlier one). json_agg's
+ * and json_object_agg's are json text, in PostgreSQL's layout, of values
+ * and of the pairs' "key" : value texts (OP_JSON_PAIR). The finished
+ * value is db_alloc'd. */
 typedef struct db_jsonb_builder {
     db_t *db;
     char *data;
@@ -89,8 +91,17 @@ typedef struct db_jsonb_builder {
     /* A composite value's type, whose fields name its members (to_jsonb
      * of a value of a composite type); NULL: f1, f2, ... */
     const struct db_table *shape;
+    /* json text, not a document: written as built, in PostgreSQL's json
+     * layout (jsonb_sql.c); pretty, the top level's members or elements
+     * a line each (row_to_json and array_to_json's pretty). */
+    int json, pretty;
+    /* The values added are of type json: written as the JSON they are. */
+    int verbatim;
+    /* A json value that was no JSON (22P02). */
+    int invalid;
 } db_jsonb_builder_t;
-void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int object);
+/* kind: AGG_JSONB_AGG, AGG_JSONB_OBJECT_AGG, AGG_JSON_AGG or AGG_JSON_OBJECT_AGG. */
+void db_jsonb_builder_start(db_t *db, db_jsonb_builder_t *b, int kind);
 void db_jsonb_builder_add(db_jsonb_builder_t *b, const db_value_t *v);
 void db_jsonb_builder_drop(db_jsonb_builder_t *b);
 db_status_t db_jsonb_builder_finish(db_jsonb_builder_t *b, db_value_t *out);
