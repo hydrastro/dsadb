@@ -4120,9 +4120,13 @@ db_status_t db_pg_function_call(db_stmt_t *s, const db_instruction_t *ins, const
          * nextval default's sequence. */
         const char *name;
         db_table_t **found;
+        char text[200], key[200];
         size_t i;
         if (args[0].type != DB_TEXT || args[1].type != DB_TEXT) return DB_OK;
-        name = args[0].u.basic.text.data;
+        /* The table as regclass reads it (quoted, or folded); the column
+         * as written. */
+        text_copy(&args[0], text, sizeof(text));
+        name = relation_key_named(db, text, key, sizeof(key)) ? key : args[0].u.basic.text.data;
         if (!strncmp(name, "public.", 7)) name += 7;
         found = (db_table_t **)ds_rh_map_get(&db->catalog, &name);
         if (!found) return DB_OK;

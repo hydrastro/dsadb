@@ -106,7 +106,8 @@ def rules():
     same(db, "DESCRIBE t", [("id", "integer", "NO", None, "PRIMARY KEY", None, None),
                             ("name", "character varying(20)", "NO", "'x'", "UNIQUE", None, None),
                             ("price", "decimal(8, 2)", "YES", None, None, None, None)])
-    same(db, "DESC u", [("id", "integer", "NO", None, "PRIMARY KEY", "identity by default", None),
+    # A SERIAL is PostgreSQL's: its sequence's next value is the default.
+    same(db, "DESC u", [("id", "integer", "NO", "nextval('u_id_seq'::regclass)", "PRIMARY KEY", None, None),
                         ("t_id", "integer", "YES", None, "FOREIGN KEY", None, None),
                         ("at", "timestamp without time zone", "YES", None, None, None, None)])
     same(db, "SHOW COLUMNS FROM t LIKE 'p%'", [("price", "decimal(8, 2)", "YES", None, None, None, None)])
@@ -141,8 +142,10 @@ def rules():
     fails(db, "CREATE TABLE b (id INTEGER AUTO_INCREMENT AUTO_INCREMENT PRIMARY KEY)", "42601")
     db.execute("CREATE TABLE c (id BIGINT AUTO_INCREMENT, v INTEGER, PRIMARY KEY (id))")
     same(db, "INSERT INTO c (v) VALUES (1) RETURNING id", [(1,)])
-    # SERIAL: an identity column BY DEFAULT.
-    fails(db, "CREATE TABLE d (n BIGSERIAL, m SMALLSERIAL)", "42000")
+    # SERIAL: a sequence of its own, any number in a table.
+    db.execute("CREATE TABLE dd (n BIGSERIAL, m SMALLSERIAL)")
+    same(db, "INSERT INTO dd DEFAULT VALUES RETURNING n, m", [(1, 1)])
+    db.execute("DROP TABLE dd")
     db.execute("CREATE TABLE d (n BIGSERIAL, m VARCHAR(3))")
     db.execute("CREATE TABLE d2 (n SMALLSERIAL PRIMARY KEY, m VARCHAR(3))")
     same(db, "INSERT INTO d2 (m) VALUES ('a') RETURNING n", [(1,)])
@@ -151,8 +154,8 @@ def rules():
     db.execute("CREATE TABLE e (n SERIAL, m INTEGER)")
     same(db, "INSERT INTO e (m) VALUES (1), (2) RETURNING n", [(1,), (2,)])
     same(db, "INSERT INTO e VALUES (DEFAULT, 3) RETURNING n", [(3,)])
-    same(db, "SELECT data_type, is_identity FROM information_schema.columns WHERE table_name = 'e' "
-             "AND column_name = 'n'", [("integer", "YES")])
+    same(db, "SELECT data_type, is_identity, column_default FROM information_schema.columns WHERE table_name = 'e' "
+             "AND column_name = 'n'", [("integer", "NO", "nextval('e_n_seq'::regclass)")])
     # ON DUPLICATE KEY UPDATE, VALUES(column) the proposed value.
     db.execute("CREATE TABLE s (k VARCHAR(5) PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2))")
     db.execute("INSERT INTO s (k, n) VALUES ('a', 1) ON DUPLICATE KEY UPDATE n = s.n + VALUES(n)")

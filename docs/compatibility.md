@@ -35,8 +35,13 @@ with its objects. AUTO_INCREMENT (MySQL) and AUTOINCREMENT (SQLite) name
 the numbering an INTEGER or BIGINT primary key has already; elsewhere
 they are 42601. DEFAULT for such a key numbers the row as leaving it out
 does; NULL is still 23502. SERIAL, BIGSERIAL and SMALLSERIAL (also
-serial4, serial8 and serial2) are identity columns BY DEFAULT, as in
-PostgreSQL. PostgreSQL's system types are column types too: bool,
+serial4, serial8 and serial2) are PostgreSQL's: a sequence
+table_column_seq (AS integer, bigint or smallint; seq1, seq2 ... when
+the name is taken), the column NOT NULL DEFAULT nextval of it, and the
+sequence OWNED BY the column, so it goes with the column or table,
+TRUNCATE ... RESTART IDENTITY restarts it and a table has any number of
+them; in a GLOBAL or LOCAL TEMPORARY table one is an identity column BY
+DEFAULT. PostgreSQL's system types are column types too: bool,
 bpchar(n) (CHAR(n)), oid and xid (INTEGER), xid8 (BIGINT) and name (a
 text, without the 63-byte bound). INSERT IGNORE and INSERT OR IGNORE
 skip rows whose key is taken (ON CONFLICT DO NOTHING); REPLACE and

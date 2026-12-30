@@ -11830,10 +11830,14 @@ static char *column_constraint_text(parser_t *p, const char *name, const char *c
 typedef struct added_column {
     size_t from, cut[2 * DB_MAX_CHECKS];
     const char *put[DB_MAX_CHECKS];
-    char *before[4], *after[DB_MAX_CHECKS];
+    char *prelude, *before[4], *after[DB_MAX_CHECKS];
     size_t cuts, befores, afters;
     int fill;
 } added_column_t;
+
+static void serial_sequence(parser_t *p, const char *table_key, const char *column, char **taken, size_t count,
+                            char key[160]);
+static void sequence_argument(db_sql_text_t *b, const char *key);
 
 /* Where the current token starts: the end of what came before. */
 static size_t token_start(const parser_t *p)
@@ -11917,11 +11921,13 @@ static void added_column_list(parser_t *p, added_column_t *a, size_t to, const c
     }
     if (to > at) db_sql_add(&b, p->sql + at, to - at);
     if (tail) db_sql_put(&b, tail);
-    texts = (char **)db_arena_alloc(p->stmt, (1 + a->befores + 1 + a->afters) * sizeof(char *));
-    if (texts && !b.failed) texts[0] = db_arena_copy(p->stmt, b.data, b.size);
+    texts = (char **)db_arena_alloc(p->stmt, (2 + a->befores + 1 + a->afters) * sizeof(char *));
+    count = 0;
+    if (texts && a->prelude) texts[count++] = a->prelude;
+    if (texts && !b.failed) texts[count] = db_arena_copy(p->stmt, b.data, b.size);
     db_free(p->stmt->db, b.data);
-    if (!texts || b.failed || !texts[0]) { p->status = db_alloc_error(p->stmt->db); return; }
-    count = 1;
+    if (!texts || b.failed || !texts[count]) { p->status = db_alloc_error(p->stmt->db); return; }
+    count++;
     if (p->stmt->if_column) {
         const char *key;
         db_table_t **found;
@@ -11929,7 +11935,12 @@ static void added_column_list(parser_t *p, added_column_t *a, size_t to, const c
         found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
         for (i = 0; found && i < ds_vec_size(&(*found)->columns); i++)
             if (!strcmp(((db_column_t *)ds_vec_at(&(*found)->columns, i))->name, column)) break;
-        if (found && i < ds_vec_size(&(*found)->columns)) a->befores = a->afters = a->fill = 0;
+        if (found && i < ds_vec_size(&(*found)->columns)) {
+            /* The ADD COLUMN alone: it says the column is there. */
+            texts[0] = texts[count - 1];
+            count = 1;
+            a->befores = a->afters = a->fill = 0;
+        }
     }
     for (i = 0; i < a->befores; i++) texts[count++] = a->before[i];
     if (a->fill && !(texts[count++] = table_action(p, "UPDATE", column, NULL, 0))) return;
@@ -11964,15 +11975,27 @@ static void add_column_action(parser_t *p, db_column_t *column)
     column->name = identifier(p);
     if (keyword(p, "serial") || keyword(p, "bigserial") || keyword(p, "smallserial") || keyword(p, "serial4") ||
         keyword(p, "serial8") || keyword(p, "serial2")) {
-        /* PostgreSQL's SERIAL, as CREATE TABLE's: an integer identity
-         * column BY DEFAULT, NOT NULL. */
+        /* PostgreSQL's SERIAL, as CREATE TABLE's (serial_list): a
+         * sequence, the column NOT NULL with its default, the sequence
+         * OWNED BY it. */
         serial = keyword(p, "bigserial") || keyword(p, "serial8") ? " bigint" :
                  keyword(p, "smallserial") || keyword(p, "serial2") ? " smallint" : " integer";
         begin = p->start;
         advance(p);
         cut_span(p, &a, begin, token_start(p), serial);
         column->type = serial[1] == 'b' ? DB_BIGINT : DB_INTEGER;
-        identity = "BY DEFAULT AS IDENTITY";
+        column->smallint = serial[1] == 's';
+        {
+            /* A standard temporary table's: an identity column BY DEFAULT. */
+            const char *k;
+            db_table_t **t;
+            k = p->stmt->table_name;
+            t = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &k);
+            if (t && ((*t)->temporary == 1 || (*t)->temporary == 2)) {
+                identity = "BY DEFAULT AS IDENTITY";
+                serial = NULL;
+            }
+        }
     } else column_type(p, column);
     while (p->status == DB_OK) {
         if (keyword(p, "constraint") || keyword(p, "primary") || keyword(p, "check") || keyword(p, "unique") ||
@@ -12094,8 +12117,15 @@ static void add_column_action(parser_t *p, db_column_t *column)
         p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start, message);
         return;
     }
+    if (serial && (column->has_default || identity || ds_vec_size(&p->stmt->generated_defs))) {
+        char message[200];
+        sprintf(message, "multiple default values specified for column \"%.63s\" of table \"%.63s\"", column->name,
+                db_bare_name(p->stmt->table_name));
+        p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start, message);
+        return;
+    }
     rows = 0;
-    if (db_sequence_default(column) || identity) {
+    if (db_sequence_default(column) || identity || serial) {
         const char *key;
         db_table_t **found;
         key = p->stmt->table_name;
@@ -12113,8 +12143,66 @@ static void add_column_action(parser_t *p, db_column_t *column)
         }
     }
     tail = NULL;
-    if (identity) {
-        /* Added with zeros, NOT NULL, then an identity column-> */
+    if (serial) {
+        /* The sequence first, then the column with its default (the rows
+         * there numbered by the fill), then the sequence OWNED BY it. */
+        char key[160];
+        db_sql_text_t b;
+        int temporary;
+        char *argument;
+        serial_sequence(p, p->stmt->table_name, column->name, NULL, 0, key);
+        {
+            /* A TEMP table's sequence is the session's too. */
+            const char *k;
+            db_table_t **t;
+            k = p->stmt->table_name;
+            t = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &k);
+            temporary = t && (*t)->temporary == 3;
+        }
+        memset(&b, 0, sizeof(b));
+        b.db = p->stmt->db;
+        db_sql_put(&b, temporary ? "CREATE TEMPORARY SEQUENCE " : "CREATE SEQUENCE ");
+        if (temporary) db_sql_quoted(&b, db_bare_name(key), '"');
+        else db_sql_qualified(&b, key);
+        db_sql_put(&b, " AS");
+        db_sql_put(&b, serial);
+        a.prelude = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+        b.size = 0;
+        db_sql_put(&b, "DEFAULT nextval(");
+        sequence_argument(&b, temporary ? db_bare_name(key) : key);
+        db_sql_put(&b, ")");
+        argument = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+        b.size = 0;
+        /* A TEMP table's sequence goes with the session (serial_list). */
+        if (!temporary) {
+            db_sql_put(&b, "ALTER SEQUENCE ");
+            db_sql_qualified(&b, key);
+            db_sql_put(&b, " OWNED BY ");
+            db_sql_qualified(&b, p->stmt->table_name);
+            db_sql_put(&b, ".");
+            db_sql_quoted(&b, column->name, '"');
+            a.before[a.befores] = b.failed ? NULL : db_arena_copy(p->stmt, b.data, b.size);
+        }
+        db_free(p->stmt->db, b.data);
+        if (!a.prelude || !argument || (!temporary && !a.before[a.befores])) {
+            p->status = db_alloc_error(p->stmt->db);
+            return;
+        }
+        if (!temporary) a.befores++;
+        if (rows) {
+            if (!(a.before[a.befores++] = table_action(p, "SET ", column->name, argument, strlen(argument)))) return;
+            a.fill = 1;
+            tail = " DEFAULT 0 NOT NULL";
+        } else {
+            char *text;
+            text = (char *)db_arena_alloc(p->stmt, strlen(argument) + 12);
+            if (!text) { p->status = db_alloc_error(p->stmt->db); return; }
+            strcpy(text, " NOT NULL ");
+            strcat(text, argument);
+            tail = text;
+        }
+    } else if (identity) {
+        /* Added with zeros, NOT NULL, then an identity column. */
         if (!(a.before[a.befores++] = table_action(p, "DROP DEFAULT", column->name, NULL, 0))) return;
         if (!(a.before[a.befores++] = table_action(p, "ADD GENERATED ", column->name, identity,
                                                    strlen(identity))))
@@ -13579,6 +13667,142 @@ static void partition_by(parser_t *p)
 static void foreign_table_tail(parser_t *p);
 static void foreign_refuse(parser_t *p, const char *verb);
 
+/* PostgreSQL's name for a SERIAL column's sequence (ChooseRelationName):
+ * table_column_seq, the longer of the two names cut (at a character's
+ * start) until it fits 63 bytes, and seq1, seq2 ... while the name is
+ * taken in the table's schema or by another serial of the statement.
+ * The key (schema.name, or name in public) into key. */
+static void serial_sequence(parser_t *p, const char *table_key, const char *column, char **taken, size_t count,
+                            char key[160])
+{
+    const char *table;
+    char label[32], name[64];
+    size_t schema, a, b, avail, i;
+    unsigned long pass;
+    table = db_bare_name(table_key);
+    schema = db_schema_length(table_key);
+    for (pass = 0;; pass++) {
+        if (pass) sprintf(label, "seq%lu", pass);
+        else strcpy(label, "seq");
+        avail = 63 - strlen(label) - 2;
+        a = strlen(table);
+        b = strlen(column);
+        while (a + b > avail) {
+            if (a > b) a--;
+            else b--;
+        }
+        while (a && ((unsigned char)table[a] & 0xC0) == 0x80) a--;
+        while (b && ((unsigned char)column[b] & 0xC0) == 0x80) b--;
+        memcpy(name, table, a);
+        name[a] = '_';
+        memcpy(name + a + 1, column, b);
+        sprintf(name + a + 1 + b, "_%s", label);
+        if (schema) {
+            memcpy(key, table_key, schema + 1);
+            strcpy(key + schema + 1, name);
+        } else strcpy(key, name);
+        {
+            const char *k;
+            k = key;
+            if (ds_rh_map_contains(&p->stmt->db->catalog, &k)) continue;
+        }
+        for (i = 0; i < count && strcmp(taken[i], key); i++) {}
+        if (i == count) return;
+    }
+}
+
+/* nextval('name'::regclass)'s argument for a key: the parts quoted as
+ * regclass writes them, then the single quotes doubled. */
+static void sequence_argument(db_sql_text_t *b, const char *key)
+{
+    char quoted[2 * 160 + 8];
+    size_t schema, n, i;
+    schema = db_schema_length(key);
+    n = 0;
+    if (schema && (schema != 6 || memcmp(key, "public", 6))) {
+        n = db_quote_ident(key, schema, quoted);
+        quoted[n++] = '.';
+    }
+    n += db_quote_ident(db_bare_name(key), strlen(db_bare_name(key)), quoted + n);
+    db_sql_put(b, "'");
+    for (i = 0; i < n; i++) {
+        if (quoted[i] == '\'') db_sql_add(b, "'", 1);
+        db_sql_add(b, quoted + i, 1);
+    }
+    db_sql_put(b, "'");
+}
+
+/* CREATE TABLE with SERIAL columns, as PostgreSQL makes them: for each a
+ * sequence AS its type, the column NOT NULL DEFAULT nextval of it, then
+ * the sequence OWNED BY the column (dropped with it); a list of actions
+ * as alter_actions makes, all or nothing. body is the text after TABLE. */
+static void serial_list(parser_t *p, size_t body, const size_t *spans, const char *const *types,
+                        char *const *columns, size_t count)
+{
+    db_sql_text_t b;
+    char **texts, *keys[32], key[160];
+    size_t i, at, end, n;
+    const char *found_key;
+    texts = (char **)db_arena_alloc(p->stmt, (2 * count + 1) * sizeof(char *));
+    if (!texts) { p->status = db_alloc_error(p->stmt->db); return; }
+    for (i = 0; i < count; i++) {
+        serial_sequence(p, p->stmt->table_name, columns[i], keys, i, key);
+        keys[i] = db_arena_copy(p->stmt, key, strlen(key));
+        if (!keys[i]) { p->status = db_alloc_error(p->stmt->db); return; }
+    }
+    /* IF NOT EXISTS of a table there already: the statement says so and
+     * makes nothing, its serials neither. */
+    found_key = p->stmt->table_name;
+    if (p->stmt->if_not_exists && ds_rh_map_contains(&p->stmt->db->catalog, &found_key)) return;
+    memset(&b, 0, sizeof(b));
+    b.db = p->stmt->db;
+    n = 0;
+    for (i = 0; i < count; i++) {
+        b.size = 0;
+        db_sql_put(&b, p->stmt->temporary ? "CREATE TEMPORARY SEQUENCE " : "CREATE SEQUENCE ");
+        if (p->stmt->temporary) db_sql_quoted(&b, db_bare_name(keys[i]), '"');
+        else db_sql_qualified(&b, keys[i]);
+        db_sql_put(&b, " AS ");
+        db_sql_put(&b, types[i]);
+        if (b.failed || !(texts[n++] = db_arena_copy(p->stmt, b.data, b.size))) goto failed;
+    }
+    b.size = 0;
+    db_sql_put(&b, p->stmt->temporary ? "CREATE TEMPORARY TABLE " : "CREATE TABLE ");
+    end = p->token == TK_END ? p->size : p->start;
+    for (at = body, i = 0; i < count; i++) {
+        db_sql_add(&b, p->sql + at, spans[2 * i] - at);
+        db_sql_put(&b, types[i]);
+        db_sql_put(&b, " NOT NULL DEFAULT nextval(");
+        /* A TEMP table's sequence by its bare name: the session's first. */
+        sequence_argument(&b, p->stmt->temporary ? db_bare_name(keys[i]) : keys[i]);
+        db_sql_put(&b, ") ");
+        at = spans[2 * i + 1];
+    }
+    if (end > at) db_sql_add(&b, p->sql + at, end - at);
+    if (b.failed || !(texts[n++] = db_arena_copy(p->stmt, b.data, b.size))) goto failed;
+    /* A TEMP table's sequence goes with the session, not linked: the
+     * links are rows of a table that outlives it. */
+    for (i = 0; !p->stmt->temporary && i < count; i++) {
+        b.size = 0;
+        db_sql_put(&b, "ALTER SEQUENCE ");
+        db_sql_qualified(&b, keys[i]);
+        db_sql_put(&b, " OWNED BY ");
+        db_sql_qualified(&b, p->stmt->table_name);
+        db_sql_put(&b, ".");
+        db_sql_quoted(&b, columns[i], '"');
+        if (b.failed || !(texts[n++] = db_arena_copy(p->stmt, b.data, b.size))) goto failed;
+    }
+    db_free(p->stmt->db, b.data);
+    p->stmt->kind = ST_DROP_LIST;
+    p->stmt->drop_verb = "ALTER TABLE";
+    p->stmt->drop_list = texts;
+    p->stmt->drop_list_count = n;
+    return;
+failed:
+    db_free(p->stmt->db, b.data);
+    p->status = db_alloc_error(p->stmt->db);
+}
+
 static void create_table(parser_t *p)
 {
     db_column_t column;
@@ -13588,14 +13812,22 @@ static void create_table(parser_t *p)
     char *primary_columns[DB_MAX_COLUMNS], *primary_constraint, *primary_overlaps, *constraint, *auto_column;
     char *primary_include[DB_MAX_COLUMNS];
     size_t primary_included;
+    /* SERIAL columns: the spans of their types, their types and names
+     * (serial_list); serial_now while one's clauses are read. */
+    size_t serial_span[2 * 32], serials, body;
+    const char *serial_type[32];
+    char *serial_column[32];
+    int serial_now;
     parser_t look;
     primary_included = 0;
+    serials = 0;
     primary_count = primary_offset = auto_offset = 0;
     primary_deferrable = primary_deferred = 0;
     primary_constraint = primary_overlaps = auto_column = NULL;
     p->stmt->kind = ST_CREATE;
     p->stmt->identity_column = DB_NONE;
     expect_keyword(p, "table");
+    body = p->start;
     if (keyword(p, "if")) {
         look = *p;
         advance(&look);
@@ -13787,13 +14019,30 @@ static void create_table(parser_t *p)
         }
         memset(&column, 0, sizeof(column));
         column.name = identifier(p);
+        serial_now = 0;
         if (keyword(p, "serial") || keyword(p, "bigserial") || keyword(p, "smallserial") || keyword(p, "serial4") ||
             keyword(p, "serial8") || keyword(p, "serial2")) {
-            /* PostgreSQL's SERIAL: an integer identity column BY DEFAULT. */
+            /* PostgreSQL's SERIAL: a sequence and the column's default
+             * (serial_list); an identity column BY DEFAULT in a standard
+             * temporary or foreign table. */
             column.type = keyword(p, "bigserial") || keyword(p, "serial8") ? DB_BIGINT : DB_INTEGER;
             column.smallint = keyword(p, "smallserial") || keyword(p, "serial2");
-            advance(p);
-            identity_generator(p, &column, 0);
+            if ((!p->stmt->temporary || p->stmt->temporary == 3) && !p->stmt->foreign_table &&
+                !p->stmt->explain_only && column.name) {
+                if (serials == sizeof(serial_type) / sizeof(serial_type[0])) {
+                    parse_fail(p, DB_LIMIT, "too many SERIAL columns");
+                    return;
+                }
+                serial_span[2 * serials] = p->start;
+                advance(p);
+                serial_span[2 * serials + 1] = p->token == TK_END ? p->size : p->start;
+                serial_type[serials] = column.smallint ? "smallint" : column.type == DB_BIGINT ? "bigint" : "integer";
+                serial_column[serials++] = column.name;
+                column.not_null = serial_now = 1;
+            } else {
+                advance(p);
+                identity_generator(p, &column, 0);
+            }
         } else if (keyword(p, "enum")) {
             /* MySQL's ENUM ('label', ...): a VARCHAR(63) whose values are
              * the labels, checked by CHECK (column IN (...)). */
@@ -13893,6 +14142,16 @@ static void create_table(parser_t *p)
             }
         }
         if (p->status != DB_OK) break;
+        if (serial_now && (column.has_default || p->stmt->identity_column == ds_vec_size(&p->stmt->columns) ||
+                           (ds_vec_size(&p->stmt->generated_defs) &&
+                            ((db_generated_def_t *)ds_vec_back(&p->stmt->generated_defs))->column ==
+                            ds_vec_size(&p->stmt->columns)))) {
+            char message[200];
+            sprintf(message, "multiple default values specified for column \"%.63s\" of table \"%.63s\"",
+                    column.name, db_bare_name(p->stmt->table_name));
+            p->status = db_fail_state(p->stmt->db, "42601", DB_SYNTAX, p->start, message);
+            return;
+        }
         add_column(p, &column);
         if (p->status != DB_OK) return;
         if (p->token != TK_COMMA) break;
@@ -13968,6 +14227,7 @@ static void create_table(parser_t *p)
             p->status = db_alloc_error(p->stmt->db);
     }
     if (p->status == DB_OK) system_versioning(p);
+    if (p->status == DB_OK && serials) serial_list(p, body, serial_span, serial_type, serial_column, serials);
 }
 
 static db_expr_t *write_expression(parser_t *p)

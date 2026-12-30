@@ -2931,6 +2931,9 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     const db_vector_t *vector;
     size_t source_row, default_count;
     size_t defaults[DB_MAX_COLUMNS];
+    /* A sequence default's sequence, found once for the statement's rows
+     * (a SERIAL's: DROP SEQUENCE refuses one a default draws from). */
+    db_table_t *drawn[DB_MAX_COLUMNS];
     unsigned char supplied[DB_MAX_COLUMNS];
     db_key_t key, next_key;
     size_t staged, mark;
@@ -2960,7 +2963,17 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
     omitted = 0;
     for (j = 0; j < width; j++) {
         column = (db_column_t *)ds_vec_at(&table->columns, j);
-        if (!supplied[j] && column->has_default) defaults[default_count++] = j;
+        if (!supplied[j] && column->has_default) {
+            drawn[default_count] = NULL;
+            if (db_sequence_default(column)) {
+                db_table_t **found;
+                const char *key;
+                key = column->sequence;
+                found = (db_table_t **)ds_rh_map_get(&db->catalog, &key);
+                if (found && (*found)->sequence) drawn[default_count] = *found;
+            }
+            defaults[default_count++] = j;
+        }
         /* A NOT NULL column left without a value: a BEFORE trigger
          * may yet fill it. */
         else if (!supplied[j] && column->not_null && !(stmt->auto_key && j == table->primary) &&
@@ -3011,7 +3024,10 @@ static db_status_t insert_rows(db_stmt_t *stmt, db_table_t *table, db_change_t *
         for (j = 0; j < default_count; j++) {
             slot = defaults[j];
             column = (db_column_t *)ds_vec_at(&table->columns, slot);
-            if (column->clock_default) {
+            if (drawn[j]) {
+                status = db_sequence_next(db, drawn[j], drawn[j]->sequence, &value);
+                if (status != DB_OK) goto done;
+            } else if (column->clock_default) {
                 status = db_computed_default(stmt, column, &value);
                 if (status != DB_OK) goto done;
             } else value = column->default_value;

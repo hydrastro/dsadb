@@ -1087,27 +1087,26 @@ The column takes PostgreSQL's column constraints too, CHECK, UNIQUE,
 PRIMARY KEY and REFERENCES, named or not: each is added after the
 column, as `ADD CONSTRAINT` would add it for the table, so a constraint
 the existing rows fail refuses the whole statement. A sequence default
-(`DEFAULT nextval('s')`), SERIAL and `GENERATED {ALWAYS | BY DEFAULT}
-AS IDENTITY [(options)]` number the existing rows in their order, as
+(`DEFAULT nextval('s')`), SERIAL and `GENERATED {ALWAYS | BY DEFAULT} AS
+IDENTITY [(options)]` number the existing rows in their order, as
 PostgreSQL does: the column is added, gets its default or becomes an
 identity column, then an `UPDATE ... SET c = DEFAULT` fills the rows.
 That fill is a change of the table's rows, so a later column change in
 the same transaction is refused (below); a table with triggers, which
-the fill would fire, takes an identity column only empty. A table has
-one identity column, and SERIAL is one (BY DEFAULT), as in CREATE
-TABLE. `DROP
-COLUMN` refuses the primary key, the last column and columns a CHECK
-constraint mentions. `SET NOT NULL` checks the existing rows. Each
-change is atomic and journaled: it rolls back with its transaction or
-savepoint, is written to the WAL and replays on open. A transaction may
-change a table's columns any number of times, as migrations do, before
-it changes the table's rows: after an INSERT, UPDATE or DELETE of the
-table it refuses a column change (55000). A table the transaction
-created takes column changes, renames and constraint changes too, and an
-existing table DROP COLUMN only before the transaction adds a constraint
-or index to it. Statements prepared before a column change report
-`DB_STATE` and must be prepared again; views over the table report a
-mismatch if a column they read is gone.
+the fill would fire, takes an identity column or a SERIAL only empty. A
+SERIAL gets its own sequence, as in CREATE TABLE; a table has one
+identity column. `DROP COLUMN` refuses the primary key, the last column
+and columns a CHECK constraint mentions. `SET NOT NULL` checks the
+existing rows. Each change is atomic and journaled: it rolls back with
+its transaction or savepoint, is written to the WAL and replays on open.
+A transaction may change a table's columns any number of times, as
+migrations do, before it changes the table's rows: after an INSERT,
+UPDATE or DELETE of the table it refuses a column change (55000). A
+table the transaction created takes column changes, renames and
+constraint changes too, and an existing table DROP COLUMN only before
+the transaction adds a constraint or index to it. Statements prepared
+before a column change report `DB_STATE` and must be prepared again;
+views over the table report a mismatch if a column they read is gone.
 
 One ALTER TABLE takes several actions, separated by commas (`ALTER TABLE
 t ADD COLUMN a int, ALTER COLUMN b SET NOT NULL, DROP CONSTRAINT c`):
@@ -2334,10 +2333,9 @@ INCLUDE columns, methods and structures, under the names PostgreSQL
 gives copies (`b_pkey`, `b_x_key`, `b_z_excl`, an index's `b_x_y_idx`);
 indexes on expressions or with a WHERE condition and WITHOUT OVERLAPS
 keys are not copied. A second primary key is PostgreSQL's 42P16. Foreign
-keys are not copied, as in PostgreSQL. A SERIAL column is an identity
-column here, so IDENTITY gives the copy a generator of its own where
-PostgreSQL's copy shares the serial's sequence through its default. The
-source is read when the statement is prepared.
+keys are not copied, as in PostgreSQL. A SERIAL column's copy shares
+its sequence through its default, as PostgreSQL's does. The source is
+read when the statement is prepared.
 
 `COMMIT` and `ROLLBACK` take `AND [NO] CHAIN` (T261): with CHAIN a new
 transaction starts at once with the same access mode, and SET CONSTRAINTS

@@ -36,11 +36,18 @@ static db_table_t *entry(db_t *db, const char *key)
     return found ? *found : NULL;
 }
 
-/* "schema"."name", or "name" for a key of public. */
+/* "schema"."name", or "name" for a key of public; pg_temp."name" for
+ * one of the session's temporary namespace (pg_temp_<id> is no name a
+ * statement takes). */
 static void put_key(db_sql_text_t *b, const char *key)
 {
     size_t n;
     n = db_schema_length(key);
+    if (n > 8 && !strncmp(key, "pg_temp_", 8)) {
+        db_sql_put(b, "pg_temp.");
+        db_sql_quoted(b, db_bare_name(key), '"');
+        return;
+    }
     if (n) {
         char schema[64];
         memcpy(schema, key, n < 63 ? n : 63);
@@ -113,6 +120,8 @@ int db_owned_need(db_stmt_t *s)
     switch (s->kind) {
     case ST_DROP: case ST_RENAME_TABLE: case ST_RENAME_COLUMN: case ST_DROP_COLUMN:
         return s->table_name != NULL && present(s->db);
+    case ST_TRUNCATE:
+        return s->restart_identity && s->table_name != NULL && present(s->db);
     default:
         return 0;
     }
@@ -174,6 +183,41 @@ static db_status_t drop_owned(db_stmt_t *s, const char *column)
     return status;
 }
 
+/* TRUNCATE ... RESTART IDENTITY: the sequences owned by the table's
+ * columns (a SERIAL's) restart too, as PostgreSQL's do, in the
+ * transaction. */
+static db_status_t restart_owned(db_stmt_t *s)
+{
+    db_t *db;
+    names_t n;
+    db_sql_text_t b;
+    db_table_t *seq;
+    db_status_t status;
+    size_t i;
+    db = s->db;
+    n.db = db;
+    ds_vec_init(&n.keys, sizeof(char *), &db->context);
+    memset(&b, 0, sizeof(b));
+    b.db = db;
+    db_sql_put(&b, "SELECT sequence FROM " HIDDEN_OWNED " WHERE kind = 'S' AND owner = ");
+    db_sql_quoted(&b, s->table_name, '\'');
+    status = db_sql_run_text(db, &b, 1, name_row, &n);
+    for (i = 0; status == DB_OK && i < ds_vec_size(&n.keys); i++) {
+        const char *key;
+        key = *(char **)ds_vec_at(&n.keys, i);
+        seq = entry(db, key);
+        if (!seq || !seq->sequence) continue;
+        db_sql_put(&b, "ALTER SEQUENCE ");
+        put_key(&b, key);
+        db_sql_put(&b, " RESTART");
+        status = db_sql_run_text(db, &b, 1, NULL, NULL);
+    }
+    for (i = 0; i < ds_vec_size(&n.keys); i++) db_free(db, *(char **)ds_vec_at(&n.keys, i));
+    ds_vec_destroy(&n.keys);
+    db_free(db, b.data);
+    return status;
+}
+
 /* After the statement changed a table, a column or a sequence: the links
  * follow, and owned sequences go with their table or column. */
 db_status_t db_owned_follow(db_stmt_t *s)
@@ -211,6 +255,8 @@ db_status_t db_owned_follow(db_stmt_t *s)
         return status;
     }
     switch (s->kind) {
+    case ST_TRUNCATE:
+        return restart_owned(s);
     case ST_DROP:
         if (s->drop_schema) {
             /* Its objects went with it: the links of keys "schema." ... */
