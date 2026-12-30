@@ -178,6 +178,21 @@ def a_filter(rng, x):
     ))
 
 
+def subquery(rng, prefix, count, aliases):
+    """A subquery of WHERE over one of the tables, correlated or not: the
+    joined rows move with it."""
+    t = "%s%d" % (prefix, rng.randrange(count))
+    x = rng.choice(aliases)
+    kind = rng.randrange(4)
+    if kind == 0:
+        return "EXISTS (SELECT 1 FROM %s s WHERE s.a = %s.b)" % (t, x)
+    if kind == 1:
+        return "NOT EXISTS (SELECT 1 FROM %s s WHERE s.id = %s.d AND s.c <> %s.c)" % (t, x, x)
+    if kind == 2:
+        return "%s.a IN (SELECT s.b FROM %s s WHERE s.c = 'w1')" % (x, t)
+    return "%s.b < (SELECT max(s.a) FROM %s s WHERE s.d = %s.id)" % (x, t, x)
+
+
 def random_query(rng, prefix, count):
     """Tables in a random written order, each joined to an earlier one by
     an equality (in its ON, or in WHERE after a comma), with filters and
@@ -200,6 +215,8 @@ def random_query(rng, prefix, count):
     for i in range(count):
         if rng.random() < 0.5:
             where.append(a_filter(rng, aliases[i]))
+    if rng.random() < 0.3:
+        where.append(subquery(rng, prefix, count, aliases))
     # LEFT JOINs after them now and then, which keep their place; a WHERE
     # condition on one filters after the join.
     lefts = []
@@ -226,6 +243,14 @@ def compare(db, rng, prefix, count, queries, reordered):
             if limit == 8 and "JOIN ORDER BY COST" in db.execute("EXPLAIN " + agg + mark)[0][0]:
                 reordered[0] += 1
         check(answers[0], answers[1], agg)
+        # Grouped rows under a LIMIT: the joins move too.
+        grouped = ("SELECT %s.c, count(*), sum(CAST(%s.a AS BIGINT))%s GROUP BY %s.c ORDER BY 2 DESC, 1 LIMIT 3" %
+                   (aliases[0], aliases[-1], text, aliases[0]))
+        tops = []
+        for limit in (1, 8):
+            db.execute("SET join_collapse_limit = %d" % limit)
+            tops.append(db.execute(grouped + " /* %d */" % limit))
+        check(tops[0], tops[1], grouped)
         if answers[0][0][0] <= 3000:
             rows = []
             for limit in (1, 8):

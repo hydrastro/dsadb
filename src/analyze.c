@@ -53,6 +53,7 @@
 #define COST_BUILD 1.5
 #define COST_PAIR 0.5
 #define COST_ROW 0.05
+#define COST_FETCH 1.0                 /* A row a probe reads past the first, as a scan's row. */
 
 /* ---- statistics -------------------------------------------------------- */
 
@@ -1109,12 +1110,16 @@ static double card(const reorder_t *r, unsigned long mask)
 }
 
 /* Joining item j to the tables of prefix (rows of them): a probe of its
- * key, a hash table built on its column, or a scan for each row. */
+ * key, a hash table built on its column, or a scan for each row. A probe
+ * reads the rows of its key, its own conditions read after: so many per
+ * row before as the column has rows to a value. */
 static double step_cost(const reorder_t *r, unsigned long prefix, double rows, size_t j)
 {
     size_t i;
     int keyed, indexed;
+    double fanout, each;
     keyed = indexed = 0;
+    fanout = -1;
     for (i = 0; i < r->count; i++) {
         const conjunct_t *c;
         size_t column;
@@ -1125,9 +1130,13 @@ static double step_cost(const reorder_t *r, unsigned long prefix, double rows, s
         else if (c->right_column != DB_NONE) column = c->right_column;
         else continue;
         keyed = 1;
-        if (indexed_column(r->items[j].table, column)) indexed = 1;
+        if (indexed_column(r->items[j].table, column)) {
+            indexed = 1;
+            each = r->items[j].rows / distinct_of(&r->items[j], column);
+            if (fanout < 0 || each < fanout) fanout = each;
+        }
     }
-    if (indexed) return rows * COST_PROBE;
+    if (indexed) return rows * (COST_PROBE + (fanout > 1 ? fanout - 1 : 0) * COST_FETCH);
     if (keyed) return r->items[j].rows * COST_BUILD + rows * COST_PROBE;
     return rows * r->items[j].rows * COST_PAIR + r->items[j].rows;
 }
@@ -1408,9 +1417,26 @@ db_status_t db_reorder_joins(db_stmt_t *s)
     limit = (size_t)s->db->settings[DB_SETTING_JOIN_COLLAPSE_LIMIT];
     if (s->reordered || s->kind != ST_SELECT || limit < 2 || !ds_vec_size(&s->joins) || !s->table_name ||
         s->info || s->left_derived || s->series || s->sample_filter || s->left_refs || s->compound ||
-        s->instead || s->has_named_joins || s->preserves_right || s->sources || s->limit != DB_NONE ||
-        s->limit_parameter || s->offset || s->offset_parameter || s->percent)
+        s->instead || s->has_named_joins || s->preserves_right || s->percent)
         return DB_OK;
+    /* A LIMIT or OFFSET may stop the joins early, in their order, unless
+     * the rows are grouped first. */
+    if ((s->limit != DB_NONE || s->limit_parameter || s->offset || s->offset_parameter) &&
+        !ds_vec_size(&s->groups) && !s->group_all && !s->empty_group && !s->having)
+        return DB_OK;
+    /* Subqueries of expressions read the joined rows by their names, as
+     * they would in any order; a FROM item's own query stops the moving
+     * tables below. */
+    {
+        const db_derived_t *d;
+        for (d = s->sources; d; d = d->next)
+            if (d->kind == SOURCE_TABLE && !d->exists) {
+                size_t k;
+                for (k = 0; k < ds_vec_size(&s->joins); k++)
+                    if (((db_join_t *)ds_vec_at(&s->joins, k))->derived == d) break;
+                if (k == ds_vec_size(&s->joins)) return DB_OK;
+            }
+    }
     joins = (db_join_t *)ds_vec_data(&s->joins);
     /* The inner and comma joins of base tables first, any LEFT JOINs after. */
     for (prefix = 0; prefix < ds_vec_size(&s->joins); prefix++)

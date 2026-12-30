@@ -2861,20 +2861,36 @@ static db_status_t assign_filter(db_stmt_t *s, db_expr_t *expr)
 /* Place safe WHERE conjuncts after the earliest complete input prefix.
  * OR and tuple comparisons move as units. Retain the original execution
  * order for expressions that may throw, and for right-preserving joins. */
+static size_t conjuncts_of(db_expr_t *e, db_expr_t **out, size_t room);
+
 static db_status_t plan_join_filters(db_stmt_t *s)
 {
-    size_t i;
+    db_expr_t *conjuncts[64];
+    size_t i, count, stage;
     db_join_t *join;
     db_status_t status;
-    if (!s->where || !ds_vec_size(&s->joins) || s->preserves_right ||
-        filter_stage(s, s->where) == DB_NONE || !has_early_filter(s, s->where)) return DB_OK;
+    if (!s->where || !ds_vec_size(&s->joins) || s->preserves_right) return DB_OK;
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (join->on && filter_stage(s, join->on) == DB_NONE) return DB_OK;
     }
-    status = assign_filter(s, s->where);
-    if (status == DB_OK) s->predicate = NULL;
-    return status;
+    if (filter_stage(s, s->where) != DB_NONE) {
+        if (!has_early_filter(s, s->where)) return DB_OK;
+        status = assign_filter(s, s->where);
+        if (status == DB_OK) s->predicate = NULL;
+        return status;
+    }
+    /* A conjunct no stage reads (a subquery's): WHERE stays whole after
+     * the joins, and the conjuncts of the tables before the last join
+     * filter there first too. */
+    count = conjuncts_of(s->where, conjuncts, 64);
+    for (i = 0; i < count; i++) {
+        stage = filter_stage(s, conjuncts[i]);
+        if (stage == DB_NONE || stage >= ds_vec_size(&s->joins)) continue;
+        status = assign_filter(s, conjuncts[i]);
+        if (status != DB_OK) return status;
+    }
+    return DB_OK;
 }
 
 /* Every conjunct must hold. A lookup can narrow candidates while the
@@ -7112,6 +7128,23 @@ static db_status_t plan_auto_index(db_stmt_t *s, db_expr_t *expr)
         s->auto_columns[s->auto_extra] = column->index;
         s->auto_values[s->auto_extra++] = outer;
         return DB_OK;
+    }
+    /* An ordered index led by the column, or a composite key led by it,
+     * whose companion the range then makes, serves it without a build. */
+    if (!s->table->disk && view_column(s, column->index)) {
+        size_t i;
+        for (i = 0; i < readable_count(s->table); i++) {
+            const db_index_t *ix;
+            ix = readable_at(s->table, i);
+            if (ix->count && ix->columns[0] == column->index && ordered_index(ix)) return DB_OK;
+        }
+        for (i = 0; i < ds_vec_size(&s->table->uniques); i++) {
+            const db_unique_t *u;
+            u = *(const db_unique_t **)ds_vec_at(&s->table->uniques, i);
+            if (u->count >= 2 && !u->overlaps && u->columns[0] == column->index &&
+                ds_vec_size(&s->table->rows) - s->table->holes >= COMPANION_ROWS)
+                return DB_OK;
+        }
     }
     if (outer->op != OP_OUTER) {
         status = program_new(s, outer, &s->auto_program, 0, 0);

@@ -420,16 +420,33 @@ built once) or scanned for each of their rows without one; the cost model
 counts those row operations from each table's rows (exact: they are in
 memory), the selectivity of its own conditions (most common values and the
 histogram, else PostgreSQL's defaults) and, for each equality between two
-tables, 1 / the larger number of distinct values. A dynamic program over
+tables, 1 / the larger number of distinct values. A probe counts the rows
+of its key it reads (the table's rows over the column's distinct values),
+since the table's own conditions read them after: joining 2,000 parts
+first to 60,000 order lines by an index on the part, where a range of
+ship dates keeps one line in 80, reads every line and lost to reading
+the lines first (25 ms to 11 ms). A dynamic program over
 the subsets of tables (Selinger et al., System R) finds the order up to
 12 tables, a greedy choice past that. The order changes only when it costs
 under half the written order and that is at least 10,000 row operations,
 so small queries keep their plans. LEFT JOINs after the inner and comma
 joins keep their place while the tables before them move (their input is
-the same rows whatever the order); LIMIT, LATERAL, USING, NATURAL, RIGHT
-and FULL joins and derived tables keep the written order. ON conditions go to the first
+the same rows whatever the order); LIMIT (but over grouped rows), LATERAL,
+USING, NATURAL, RIGHT and FULL joins and derived tables keep the written
+order. Subqueries in WHERE and the select list read the joined rows by
+their names, so they move with them: a WHERE that holds one still filters
+each table by its own conditions before the next join, then runs whole
+after the last. ON conditions go to the first
 join where all their tables are; `SELECT *` lists the columns in the order
-written; `EXPLAIN` names the order.
+written; `EXPLAIN` names the order. A correlated subquery's equality with
+the outer row reads an ordered index led by its column, or the prefix of
+a composite key (its companion), before building an automatic index.
+
+Over 60,000 order lines, `bench/decision.py`'s Q21 (suppliers of one
+nation whose lines kept orders waiting, with EXISTS and NOT EXISTS over
+the lines of the same order) went from 50 ms to 4 ms (PostgreSQL 6 ms),
+Q17 (a correlated average per part) from 12 ms to 0.2 ms, and Q5 (six
+tables) from 38 ms to 11 ms.
 
 What it buys: three tables of 3,000 rows written as a cross join first
 (`FROM t1, t2, t3 WHERE t1.k = t3.k AND t2.k = t3.k2`) ran in 339 ms, and
