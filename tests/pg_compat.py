@@ -88,9 +88,15 @@ def sequence_defaults(dsadb):
              "WHEN NOT MATCHED THEN INSERT (v) VALUES (src.v)", [])
     case(db, "SELECT id FROM a WHERE v = 'm'", [(19,)])
     case(db, "SELECT currval('s'), currval('public.s')", [(19, 19)])
-    # How the default reads back.
+    # How the default reads back: as PostgreSQL's catalogs show it.
     case(db, "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'b' ORDER BY 1",
-         [("id", 'NEXT VALUE FOR "s"'), ("v", None), ("w", 'NEXT VALUE FOR "x"."Odd""Name"')])
+         [("id", "nextval('s'::regclass)"), ("v", None), ("w", """nextval('x."Odd""Name"'::regclass)""")])
+    case(db, "CREATE SEQUENCE \"it's\"", [])
+    case(db, "CREATE TABLE q (n INTEGER DEFAULT nextval('\"it''s\"'))", [])
+    case(db, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'q'::regclass",
+         [("""nextval('"it''s"'::regclass)""",)])
+    case(db, "DROP TABLE q", [])
+    case(db, "DROP SEQUENCE \"it's\"", [])
     shown = db.execute("SHOW CREATE TABLE b")[0][1]
     check('"id" BIGINT DEFAULT NEXT VALUE FOR "s"' in shown, True, shown)
     # The sequence must exist and the column hold numbers.

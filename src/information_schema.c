@@ -463,26 +463,40 @@ static db_status_t default_value(db_t *db, const db_column_t *col, db_value_t *o
         return DB_OK;
     }
     if (db_sequence_default(col)) {
-        /* NEXT VALUE FOR "schema"."name", quotes doubled. */
-        const char *c;
-        size_t n;
+        /* PostgreSQL's nextval('name'::regclass): the name as regclass
+         * writes it (quoted where it must be, its schema but public's),
+         * its single quotes doubled. Django and other tools look for it. */
+        const char *c, *name;
+        size_t n, schema, i, at;
+        char *quoted;
         n = strlen(col->sequence);
-        *owned = (char *)db_alloc(db, 16 + 2 * n + 6);
-        if (!*owned) return db_alloc_error(db);
+        schema = db_schema_length(col->sequence);
+        name = schema ? col->sequence + schema + 1 : col->sequence;
+        quoted = (char *)db_alloc(db, 2 * n + 8);
+        *owned = (char *)db_alloc(db, 4 * n + 32);
+        if (!quoted || !*owned) {
+            db_free(db, quoted);
+            db_free(db, *owned);
+            *owned = NULL;
+            return db_alloc_error(db);
+        }
+        at = 0;
+        if (schema && (schema != 6 || memcmp(col->sequence, "public", 6))) {
+            at = db_quote_ident(col->sequence, schema, quoted);
+            quoted[at++] = '.';
+        }
+        at += db_quote_ident(name, strlen(name), quoted + at);
         next = *owned;
-        memcpy(next, "NEXT VALUE FOR \"", 16);
-        next += 16;
-        for (c = col->sequence; *c; c++) {
-            if (*c == '"') *next++ = '"';
-            if (c == col->sequence + db_schema_length(col->sequence) && db_schema_length(col->sequence)) {
-                memcpy(next, "\".\"", 3);
-                next += 3;
-                continue;
-            }
+        memcpy(next, "nextval('", 9);
+        next += 9;
+        for (i = 0, c = quoted; i < at; i++, c++) {
+            if (*c == '\'') *next++ = '\'';
             *next++ = *c;
         }
-        *next++ = '"';
+        memcpy(next, "'::regclass)", 12);
+        next += 12;
         *next = '\0';
+        db_free(db, quoted);
         out->type = DB_TEXT;
         out->u.basic.text.data = *owned;
         out->u.basic.text.size = (size_t)(next - *owned);

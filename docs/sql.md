@@ -1411,7 +1411,11 @@ with `DB_RANGE`. CREATE, ALTER and DROP SEQUENCE are transactional, but
 values handed out are not returned by ROLLBACK. Sequences are listed in
 `information_schema.sequences`; they cannot be read as tables or used in
 CHECK constraints, and a prepared statement whose sequence is dropped
-reports `DB_STATE`.
+reports `DB_STATE`. A column's sequence default reads back as
+PostgreSQL's catalogs show it, `nextval('t_id_seq'::regclass)` (in
+`information_schema.columns.column_default` and `pg_get_expr` of
+`pg_attrdef`), which tools such as Django's inspectdb look for; SHOW
+CREATE TABLE and dumps write the standard `NEXT VALUE FOR`.
 
 An identity column (T174) is an integer column with its own generator:
 `GENERATED ALWAYS AS IDENTITY` accepts only `DEFAULT` unless an INSERT
