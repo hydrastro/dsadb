@@ -246,6 +246,9 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         if (d->kind == SOURCE_ARRAY || d->kind == SOURCE_MULTISET) {
             if (db_is_collection(type))
                 return db_fail(s->db, DB_TYPE, ins->offset, "a collection's elements cannot be collections");
+            if (type == DB_RECORD)
+                return db_fail_state(s->db, "0A000", DB_UNSUPPORTED, ins->offset,
+                                     "arrays of composite types are not supported");
             *out = (d->kind == SOURCE_ARRAY ? DB_ARRAY : DB_MULTISET) + (type == DB_UNKNOWN ? DB_NULL : type);
             return DB_OK;
         }

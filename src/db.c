@@ -2435,6 +2435,7 @@ void db_finalize(db_stmt_t *stmt)
     db_vector_texts_free(stmt);
     db_free(db, stmt->index_slots);
     if (stmt->rare) db_free(db, stmt->rare->list_slots);
+    if (stmt->rare && stmt->rare->shapes) db_table_destroy(db, stmt->rare->shapes);
     db_free(db, stmt->like_bounds);
     db_free(db, stmt->bound_text[0]);
     db_free(db, stmt->bound_text[1]);
@@ -4054,13 +4055,13 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
             ((ins - 1)->op == OP_COLUMN || (ins - 1)->op == OP_CAST || (ins - 1)->op == OP_JSON_VALUE)) ins--;
     }
     in = NULL;
-    if (ins->op == OP_RECORD_CAST) {
-        /* A value of the composite type. */
-        out->domain = ins->value.u.relation->name;
+    if (ins->op == OP_RECORD_CAST || (ins->op == OP_RECORD && ins->value.u.relation)) {
+        /* A value of the composite type, or of a table's row type. */
+        out->domain = db_named_row_type(s->db, ins->value.u.relation) ? ins->value.u.relation->name : NULL;
         return 0;
     }
     if (ins->op == OP_RECORD_FIELD)
-        in = (db_column_t *)ds_vec_at(&ins->value.u.relation->columns, (size_t)ins->value.zone);
+        in = (db_column_t *)db_field_at(ins->value.u.relation, (size_t)ins->value.zone);
     if (ins->op == OP_COLUMN) in = input_column(s, ins->index);
     if (ins->op == OP_SUBQUERY && ins->value.u.query->kind == SOURCE_SCALAR)
         in = (db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
@@ -4078,7 +4079,8 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
         out->scale = in->scale;
         /* A column of a domain is of the domain, as in PostgreSQL (the
          * new table copies the name), and a field of a composite type's. */
-        if (ins->op == OP_COLUMN || (ins->op == OP_RECORD_FIELD && in->type == DB_RECORD)) out->domain = in->domain;
+        if (ins->op == OP_COLUMN || ((ins->op == OP_RECORD_FIELD || ins->op == OP_CALL) && in->type == DB_RECORD))
+            out->domain = in->domain;
         if (out->type == DB_DECIMAL && !out->precision) {
             out->precision = DB_PRECISION;
             return 1;

@@ -2,8 +2,9 @@
 blocks with variables, IF, CASE, every kind of loop with labels, EXIT and
 CONTINUE, SELECT ... INTO (STRICT), FOUND, PERFORM, RAISE and its
 conditions, ASSERT, exception handlers with SQLERRM and SQLSTATE, cursors,
-EXECUTE and GET DIAGNOSTICS, and trigger functions with NEW, OLD, the TG_
-variables and RETURN NULL, each against what PostgreSQL gives."""
+EXECUTE and GET DIAGNOSTICS, trigger functions with NEW, OLD, the TG_
+variables and RETURN NULL, and assignments of values of other types and
+of rows, each against what PostgreSQL gives."""
 import decimal
 import importlib.util
 import os
@@ -385,6 +386,52 @@ def records(run, fails):
           "record variable cannot be part of multiple-item INTO list")
 
 
+def assignments(run, fails):
+    """PL/pgSQL's assignment: a value of another type converts to the
+    variable's (an integer into a text variable, '8' into an integer
+    one); SELECT ... INTO fills the targets in order, a target past the
+    columns NULL and a column past the targets unused; a variable of a
+    composite type takes a row field by field the same way, from :=, a
+    default or SELECT INTO; a record variable alone is the row it took.
+    The expected values are PostgreSQL 17's."""
+    run("CREATE FUNCTION as_text() RETURNS text LANGUAGE plpgsql AS $$ DECLARE t text; n integer; d date; "
+        "BEGIN t := 5; SELECT '7' INTO n; d := '2024-02-29'; RETURN t || '/' || (n + 1) || '/' || (d + 1); END $$")
+    run("SELECT as_text()", [("5/8/2024-03-01",)])
+    run("CREATE FUNCTION as_pad() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a integer; b integer; c text; "
+        "BEGIN SELECT 1 INTO a, b; SELECT 2, 'x', 'unused' INTO b, c; "
+        "RETURN a || ',' || coalesce(b::text, 'null') || ',' || c; END $$")
+    run("SELECT as_pad()", [("1,2,x",)])
+    run("CREATE FUNCTION as_found() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a integer; b text; "
+        "BEGIN SELECT 4 INTO STRICT a, b; IF FOUND THEN RETURN a || coalesce(b, '-'); END IF; RETURN 'no'; END $$")
+    run("SELECT as_found()", [("4-",)])
+    run("CREATE FUNCTION as_bad() RETURNS integer LANGUAGE plpgsql AS $$ DECLARE n integer; "
+        "BEGIN n := 'x'; RETURN n; END $$")
+    fails("SELECT as_bad()", "22018")
+    run("CREATE TYPE as_pair AS (a integer, b text)")
+    run("CREATE TYPE as_tpair AS (a text, b text)")
+    run("CREATE TABLE as_t (id integer PRIMARY KEY, p as_pair)")
+    run("INSERT INTO as_t VALUES (1, ROW(1, 'x'))")
+    run("CREATE FUNCTION as_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r as_pair := ROW(3, 'd'); "
+        "s as_pair; u as_tpair; BEGIN s := ROW(1, 'x', 3); u := ROW(5, 6); "
+        "RETURN r::text || s::text || u::text; END $$")
+    run("SELECT as_row()", [("(3,d)(1,x)(5,6)",)])
+    run("CREATE FUNCTION as_short() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r as_pair; "
+        "BEGIN r := ROW(1); RETURN r::text; END $$")
+    run("SELECT as_short()", [("(1,)",)])
+    run("CREATE FUNCTION as_once() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r as_pair; n integer := 0; "
+        "BEGIN r := ROW(n + 1, 'q'); r := ROW(r.a + 10, r.b || r.a); RETURN r::text; END $$")
+    run("SELECT as_once()", [("(11,q1)",)])
+    run("CREATE FUNCTION as_into() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r as_pair; u as_tpair; "
+        "BEGIN SELECT 8 INTO r; SELECT p INTO u FROM as_t WHERE id = 1; RETURN r::text || u::text; END $$")
+    run("SELECT as_into()", [('(8,)("(1,x)",)',)])
+    run("CREATE FUNCTION as_whole() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; "
+        "BEGIN SELECT id, p INTO r FROM as_t WHERE id = 1; RETURN r::text; END $$")
+    run("SELECT as_whole()", [('(1,"(1,x)")',)])
+    run("CREATE FUNCTION as_wrong() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r as_pair; "
+        "BEGIN SELECT p INTO r FROM as_t WHERE id = 1; RETURN r::text; END $$")
+    fails("SELECT as_wrong()", "22018")
+
+
 def stored(dsadb, path, holder, run):
     """A trigger function kept with the database, and as its dump makes it."""
     holder[0] = dsadb.connect(live=path)
@@ -730,6 +777,9 @@ def main():
     holder[0].close()
     holder[0] = dsadb.connect()
     records(run, fails)
+    holder[0].close()
+    holder[0] = dsadb.connect()
+    assignments(run, fails)
     holder[0].close()
     work = tempfile.mkdtemp(prefix="dsadb-plpgsql-")
     try:

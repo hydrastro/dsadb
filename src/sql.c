@@ -2448,6 +2448,34 @@ static void column_collation(parser_t *p, db_column_t *column, size_t offset)
     column->collation = collation;
 }
 
+static void depend(parser_t *p, db_table_t *object);
+
+/* A table named where a type goes in CAST: its row type, as PostgreSQL
+ * has one for each table (its visible columns), and the statement depends
+ * on the table; else NULL, the parser where it was. */
+static db_table_t *table_rowtype(parser_t *p)
+{
+    parser_t look;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    int qualified;
+    if (p->status != DB_OK || p->token != TK_NAME) return NULL;
+    look = *p;
+    name = qualified_name(&look, NULL, &qualified);
+    if (look.status == DB_OK && name && !qualified) name = resolve_name(&look, name);
+    if (look.status != DB_OK || !name) {
+        db_clear_error(p->stmt->db);
+        return NULL;
+    }
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || db_is_domain(*found) || db_composite_shape(p->stmt->db, (*found)->name) != *found) return NULL;
+    *p = look;
+    depend(p, *found);
+    return p->status == DB_OK ? *found : NULL;
+}
+
 /* The target of CAST (x AS type) or x::type into expr, an OP_CAST or
  * OP_TRY_CAST node whose operand is parsed: the type, then the closing
  * parenthesis when close is set. A domain makes expr OP_DOMAIN over the
@@ -2628,7 +2656,8 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         /* A uuid, json or address array: their texts' (the PostgreSQL
          * type, its elements' input). */
         column_type(p, &target);
-    else if (!scalar_target_type(p,&target) && !(domain = domain_type(p, &target)) && p->status == DB_OK) {
+    else if (!scalar_target_type(p,&target) && !(domain = table_rowtype(p)) &&
+             !(domain = domain_type(p, &target)) && p->status == DB_OK) {
         char *name;
         size_t n;
         if (p->token == TK_NAME && (name = token_text(p, &n)) != NULL) {
@@ -2639,9 +2668,9 @@ static void cast_target(parser_t *p, db_expr_t *expr, int close)
         } else parse_fail(p,DB_SYNTAX,"expected CAST target type");
     }
 made:
-    if (domain && db_is_composite(domain) && p->status == DB_OK) {
-        /* A composite type: text read as its record literal, a record
-         * as its fields (record.c). */
+    if (domain && (db_is_composite(domain) || !db_is_domain(domain)) && p->status == DB_OK) {
+        /* A composite type or a table's row type: text read as its
+         * record literal, a record as its fields (record.c). */
         if (expr->op == OP_TRY_CAST) { parse_fail(p, DB_TYPE, "TRY_CAST cannot target a composite type"); return; }
         if (close) expect(p, TK_RPAREN);
         expr->op = OP_RECORD_CAST;
@@ -7596,6 +7625,12 @@ db_status_t db_function_signature(db_t *db, const char *text, db_signature_t *ou
         out->returns = def->returns;
         out->returns.name = NULL;
         out->returns.domain = NULL;
+        if (def->returns.type == DB_RECORD && def->returns.domain &&
+            strlen(def->returns.domain) < sizeof(out->returns_type)) {
+            /* A composite type's name, which its oid and fields need. */
+            strcpy(out->returns_type, def->returns.domain);
+            out->returns.domain = out->returns_type;
+        }
         out->result_sets = def->result_sets;
         out->table = def->table;
         out->table_count = def->table_count;
@@ -7860,7 +7895,8 @@ static db_call_t *routine_call(parser_t *p, db_expr_t *expr, db_table_t *entry, 
     call->psm = def->compound;
     call->writes = call->psm && db_routine_writes(def->access, def->volatility, def->plpgsql, def->deterministic);
     call->result = def->returns;
-    call->result.domain = NULL;
+    /* A composite type's name stays: its fields are read through it. */
+    if (call->result.type != DB_RECORD) call->result.domain = NULL;
     call->result.name = "result";
     if (call->psm) {
         /* Run by routine.c at each call, compiled once per execution of
@@ -8862,6 +8898,76 @@ static int unnamed_parameters(parser_t *p, size_t open, size_t close)
     return found;
 }
 
+/* The name at at in the text: a composite type's. */
+static int names_composite(const parser_t *p, size_t at)
+{
+    parser_t q;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    int qualified;
+    if (at == DB_NONE) return 0;
+    q = *p;
+    q.position = at;
+    q.status = DB_OK;
+    advance(&q);
+    if (q.status != DB_OK || q.token != TK_NAME) return 0;
+    name = qualified_name(&q, NULL, &qualified);
+    if (q.status == DB_OK && name && !qualified) name = resolve_name(&q, name);
+    if (q.status != DB_OK || !name) {
+        db_clear_error(p->stmt->db);
+        return 0;
+    }
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    return found && db_is_composite(*found);
+}
+
+/* Whether text[0, n) is SELECT items alone, no FROM or other clause; the
+ * number of its items then (0 otherwise). */
+static size_t bare_select(parser_t *p, const char *text, size_t n)
+{
+    static const char *const clauses[] = {"from", "where", "group", "having", "window", "order", "limit",
+                                          "offset", "fetch", "union", "intersect", "except", "into", "for",
+                                          "distinct", "all", NULL};
+    parser_t q;
+    size_t depth, items, k;
+    int item_start, dotted;
+    memset(&q, 0, sizeof(q));
+    q.stmt = p->stmt;
+    q.sql = text;
+    q.size = n;
+    advance(&q);
+    if (q.status != DB_OK || !keyword(&q, "select")) return 0;
+    advance(&q);
+    items = 1;
+    depth = 0;
+    item_start = 1;
+    dotted = 0;
+    if (q.token == TK_END) return 0;
+    while (q.status == DB_OK && q.token != TK_END) {
+        /* A star that starts an item or follows a dot (t.*) is one; others multiply. */
+        if (!depth && q.token == TK_STAR && (item_start || dotted)) return 0;
+        dotted = q.token == TK_DOT;
+        item_start = 0;
+        if (q.token == TK_LPAREN || q.token == TK_LBRACKET) depth++;
+        else if ((q.token == TK_RPAREN || q.token == TK_RBRACKET) && depth) depth--;
+        else if (!depth && q.token == TK_COMMA) {
+            items++;
+            item_start = 1;
+        } else if (!depth && q.token == TK_NAME && !q.quoted) {
+            for (k = 0; clauses[k] && !keyword(&q, clauses[k]); k++) {}
+            if (clauses[k]) return 0;
+        }
+        advance(&q);
+    }
+    if (q.status != DB_OK) {
+        db_clear_error(p->stmt->db);
+        return 0;
+    }
+    return items;
+}
+
 /* A LANGUAGE sql function's body, as PostgreSQL runs it: its statements in
  * order, the last one's first row its value (its rows, for SETOF), a
  * change's by its RETURNING. One query is the body to inline, the first
@@ -8871,9 +8977,13 @@ static void sql_function_body(parser_t *p, text_buffer_t *b, const char *body, i
                               size_t type_at, size_t type_end)
 {
     size_t starts[256], ends[256], count, i, n, depth;
-    int kinds[256], returning[256];
-    const char *at;
+    int kinds[256], returning[256], composite;
+    const char *at, *row;
     parser_t q;
+    /* Of a composite type: the row its query gives (CAST takes its fields,
+     * or the one value of the type it holds). */
+    composite = !rows && names_composite(p, type_at);
+    row = composite ? "RETURN (SELECT \"dsadb q\" FROM (" : "RETURN (SELECT * FROM (";
     at = body;
     while (*at && space((unsigned char)*at)) at++;
     n = strlen(at);
@@ -8908,9 +9018,21 @@ static void sql_function_body(parser_t *p, text_buffer_t *b, const char *body, i
     }
     if (q.status != DB_OK) { p->status = q.status; return; }
     if (!count) { parse_fail(p, DB_SYNTAX, "expected a function body"); return; }
+    if (count == 1 && kinds[0] == 1 && !is_void && !rows) {
+        /* SELECT items alone: their value (the row of them for a
+         * composite type), with no query to run. */
+        size_t items;
+        items = bare_select(p, at + starts[0], ends[0] - starts[0]);
+        if (items == 1 || (items > 1 && composite)) {
+            text_put(b, items > 1 ? "RETURN (ROW(" : "RETURN (");
+            text_add(b, at + starts[0] + 6, ends[0] - starts[0] - 6);
+            text_put(b, items > 1 ? "))" : ")");
+            return;
+        }
+    }
     if (count == 1 && kinds[0] == 1 && !is_void) {
         /* RETURN (query), inlined where it is called. */
-        text_put(b, rows ? "RETURN (" : "RETURN (SELECT * FROM (");
+        text_put(b, rows ? "RETURN (" : row);
         text_add(b, at + starts[0], ends[0] - starts[0]);
         text_put(b, rows ? ")" : ") AS \"dsadb q\" FETCH FIRST 1 ROW ONLY)");
         return;
@@ -8942,7 +9064,7 @@ static void sql_function_body(parser_t *p, text_buffer_t *b, const char *body, i
             text_add(b, at + starts[i], ends[i] - starts[i]);
             text_put(b, kinds[i] == 1 ? "; " : ") SELECT * FROM \"dsadb change\"; ");
         } else if (kinds[i] == 1) {
-            text_put(b, "RETURN (SELECT * FROM (");
+            text_put(b, row);
             text_add(b, at + starts[i], ends[i] - starts[i]);
             text_put(b, ") AS \"dsadb q\" FETCH FIRST 1 ROW ONLY); ");
         } else {
@@ -9696,6 +9818,7 @@ static void nested_query(parser_t *p, db_stmt_t **out, int arm)
         /* A function body: its parameters are this statement's, by name. */
         function_def_t *def;
         db_parameter_t slot;
+        const char *domain;
         size_t i;
         def = p->pending_function;
         p->pending_function = NULL;
@@ -9709,7 +9832,13 @@ static void nested_query(parser_t *p, db_stmt_t **out, int arm)
             (*out)->function_names[i] = db_arena_copy(*out, def->names[i], strlen(def->names[i]));
             (*out)->function_types[i] = def->types[i];
             (*out)->function_types[i].name = (*out)->function_names[i];
-            if (!(*out)->function_names[i]) p->status = db_alloc_error(outer->db);
+            /* A composite parameter's type, whose fields the body reads. */
+            domain = def->types[i].domain;
+            (*out)->function_types[i].domain = def->types[i].type == DB_RECORD && domain ?
+                                                db_arena_copy(*out, domain, strlen(domain)) : NULL;
+            if (!(*out)->function_names[i] ||
+                (def->types[i].type == DB_RECORD && def->types[i].domain && !(*out)->function_types[i].domain))
+                p->status = db_alloc_error(outer->db);
         }
         (*out)->function_count = def->count;
         (*out)->function_name = db_arena_copy(*out, def->name, strlen(def->name));
@@ -10816,7 +10945,18 @@ static void alter_type(parser_t *p)
     if (!def) { p->status = db_alloc_error(p->stmt->db); return; }
     p->status = db_domain_parse(p->stmt, (*found)->name, (*found)->view_text, def);
     if (p->status != DB_OK) return;
-    if (!def->labels) { parse_fail(p, DB_TYPE, "the type is not an enumerated type"); return; }
+    if (!def->labels) {
+        char message[160];
+        if (keyword(p, "add") && followed_by(p, TK_NAME, "value")) {
+            /* PostgreSQL's 42809. */
+            sprintf(message, "%.63s is not an enum", db_bare_name((*found)->name));
+            p->status = db_fail_state(p->stmt->db, "42809", DB_TYPE, p->start, message);
+        } else if (db_is_composite(*found))
+            p->status = db_fail_state(p->stmt->db, "0A000", DB_UNSUPPORTED, p->start,
+                                      "ALTER TYPE of a composite type's attributes is not supported yet");
+        else parse_fail(p, DB_TYPE, "the type is not an enumerated type");
+        return;
+    }
     expect_keyword(p, "add");
     expect_keyword(p, "value");
     exists = 0;
@@ -14568,17 +14708,60 @@ typedef struct assignment {
     parser_t mark;                 /* The row subquery's opening parenthesis. */
     db_derived_t *first;           /* Its first copy, whose parameters bind. */
     db_expr_t *subscript;          /* SET a[i] = v: the position. */
+    char *field;                   /* SET c.f = v: c's field f (a composite type's). */
+    size_t field_offset;
 } assignment_t;
+
+/* The table SET assigns columns of. */
+static db_table_t *assigned_table(parser_t *p)
+{
+    const db_stmt_t *s;
+    db_table_t **found;
+    const char *key;
+    s = p->merge_target ? p->merge_target : p->stmt;
+    if (s->table) return s->table;
+    key = s->table_name;
+    found = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+    return found ? *found : NULL;
+}
+
+/* A column of the assigned table, by name. */
+static const db_column_t *assigned_column(parser_t *p, const char *name)
+{
+    db_table_t *t;
+    size_t i;
+    t = assigned_table(p);
+    for (i = 0; t && name && i < ds_vec_size(&t->columns); i++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&t->columns, i))->name, name))
+            return (const db_column_t *)ds_vec_at(&t->columns, i);
+    return NULL;
+}
 
 /* A SET target's column. MySQL's and SQL Server's t.c, or alias.c, name
  * the target table's column c. */
-static char *assignment_column(parser_t *p)
+static char *assignment_column(parser_t *p, assignment_t *row)
 {
     char *name;
     const char *table, *bare;
     const db_stmt_t *s;
+    const db_column_t *c;
     name = identifier(p);
     if (!name || p->status != DB_OK || p->token != TK_DOT) return name;
+    c = assigned_column(p, name);
+    if (c && row) {
+        /* SET c.f = v: a field of c, a column of a composite type. */
+        advance(p);
+        row->field_offset = p->start;
+        row->field = identifier(p);
+        if (p->status == DB_OK && c->type != DB_RECORD) {
+            char message[240];
+            sprintf(message, "cannot assign to field \"%.63s\" of column \"%.63s\" because its type %.30s is "
+                    "not a composite type", row->field, name, db_pg_type_text((int)c->type));
+            p->status = db_fail_state(p->stmt->db, "42804", DB_TYPE, row->field_offset, message);
+            return NULL;
+        }
+        return name;
+    }
     s = p->merge_target ? p->merge_target : p->stmt;
     table = s->table_name;
     bare = table ? strrchr(table, '.') : NULL;
@@ -14601,7 +14784,7 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     memset(row, 0, sizeof(*row));
     if (p->token != TK_LPAREN) {
         offsets[0] = p->start;
-        names[0] = assignment_column(p);
+        names[0] = assignment_column(p, row);
         if (p->status == DB_OK && p->token == TK_LBRACKET) {
             advance(p);
             row->subscript = expression(p, 0);
@@ -14615,7 +14798,7 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
     while (p->status == DB_OK) {
         if (n == DB_MAX_COLUMNS) { parse_fail(p, DB_LIMIT, "too many assignments"); return 0; }
         offsets[n] = p->start;
-        names[n++] = assignment_column(p);
+        names[n++] = assignment_column(p, NULL);
         if (p->token != TK_COMMA) break;
         advance(p);
     }
@@ -14631,6 +14814,81 @@ static size_t assignment_targets(parser_t *p, assignment_t *row, char **names, s
 }
 
 /* SET a[i] = v (14.15): the array a with element i replaced by v. */
+/* SET c.f = v, of a column c of a composite type: c's record with f's
+ * field v and the others as they are (PostgreSQL's field assignment). A
+ * second assignment to c's fields goes into the first one's record. */
+static db_expr_t *field_assignment(parser_t *p, assignment_t *row, char *name, db_expr_t *value, size_t offset,
+                                   db_expr_t *earlier)
+{
+    const db_column_t *c, *f;
+    db_table_t *shape, **entry;
+    db_expr_t *cast, *record, *arg, *tail, *read, *column, **slot;
+    char message[320], *qualifier;
+    size_t i, k, width;
+    const char *key;
+    if (!row->field || !value || p->status != DB_OK) return value;
+    c = assigned_column(p, name);
+    if (!c) return value;
+    key = c->domain;
+    entry = key ? (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key) : NULL;
+    shape = entry && db_is_composite(*entry) ? db_composite_shape(p->stmt->db, key) : NULL;
+    if (!shape) {
+        p->status = db_fail(p->stmt->db, DB_CORRUPT, offset, "unknown composite type of a column");
+        return NULL;
+    }
+    width = ds_vec_size(&shape->columns);
+    for (k = 0; k < width; k++)
+        if (!strcmp(((db_column_t *)ds_vec_at(&shape->columns, k))->name, row->field)) break;
+    if (k == width) {
+        sprintf(message, "cannot assign to field \"%.63s\" of column \"%.63s\" because there is no such column "
+                "in data type %.40s", row->field, name, db_bare_name(key));
+        p->status = db_fail_state(p->stmt->db, "42703", DB_NOT_FOUND, row->field_offset, message);
+        return NULL;
+    }
+    if (earlier && earlier->op == OP_RECORD_CAST && earlier->name && !strcmp(earlier->name, "dsadb fields")) {
+        /* The column's earlier field assignment: this field's value there. */
+        for (i = 0, slot = &earlier->left->left; *slot && i < k; i++) slot = &(*slot)->next;
+        if (!*slot) return NULL;
+        value->next = (*slot)->next;
+        *slot = value;
+        return earlier;
+    }
+    record = node(p, OP_RECORD, offset);
+    cast = node(p, OP_RECORD_CAST, offset);
+    if (!record || !cast) return NULL;
+    {
+        /* The changed row's column, by the table's name or alias. */
+        const db_stmt_t *target;
+        target = p->merge_target ? p->merge_target : p->stmt;
+        qualifier = target->target_alias ? target->target_alias : target->alias ? target->alias :
+                    target->table_name ? (char *)db_bare_name(target->table_name) : NULL;
+    }
+    tail = NULL;
+    for (i = 0; i < width; i++) {
+        f = (const db_column_t *)ds_vec_at(&shape->columns, i);
+        if (i == k) arg = value;
+        else {
+            read = node(p, OP_RECORD_FIELD, offset);
+            column = node(p, OP_COLUMN, offset);
+            if (!read || !column) return NULL;
+            column->name = name;
+            column->qualifier = qualifier;
+            read->name = f->name;
+            read->left = column;
+            read->index = 1;
+            arg = read;
+        }
+        add_arg(record, &tail, arg);
+    }
+    cast->name = "dsadb fields";
+    cast->index = 1;
+    cast->left = record;
+    cast->value.type = DB_RECORD;
+    cast->value.u.relation = *entry;
+    depend(p, *entry);
+    return cast;
+}
+
 static db_expr_t *element_assignment(parser_t *p, assignment_t *row, char *name, db_expr_t *value, size_t offset)
 {
     db_expr_t *assign, *column, *tail;
@@ -15338,12 +15596,20 @@ static void modify_rows(parser_t *p, db_kind_t kind)
             assignment_t row;
             n = assignment_targets(p, &row, names, offsets);
             for (i = 0; i < n && p->status == DB_OK; i++) {
+                db_expr_t *earlier;
+                size_t k;
                 target.offset = offsets[i]; target.column = DB_NONE;
                 target.name = names[i];
                 expr = row.query ? row_field(p, &row, i, n) :
                        assigned_value(p, &row, i) ? write_expression(p) : NULL;
                 expr = element_assignment(p, &row, names[i], expr, offsets[i]);
+                earlier = NULL;
+                for (k = 0; row.field && k < ds_vec_size(&p->stmt->targets); k++)
+                    if (!strcmp(((db_target_t *)ds_vec_at(&p->stmt->targets, k))->name, names[i]))
+                        earlier = *(db_expr_t **)ds_vec_at(&p->stmt->write_exprs, k);
+                expr = field_assignment(p, &row, names[i], expr, offsets[i], earlier);
                 if (p->status != DB_OK) break;
+                if (earlier && expr == earlier) continue;
                 if (ds_vec_size(&p->stmt->targets) == DB_MAX_COLUMNS) {
                     parse_fail(p, DB_LIMIT, "too many assignments"); break;
                 }
@@ -21428,10 +21694,42 @@ static int scalar_call_follows(const parser_t *p)
     return look.status == DB_OK && look.token == TK_LPAREN;
 }
 
+/* Whether the routine called at at returns a composite type. */
+static int call_composite(parser_t *p, size_t at)
+{
+    parser_t q;
+    db_signature_t *sig;
+    db_table_t **found;
+    const char *key;
+    char *name;
+    int qualified, composite;
+    q = *p;
+    q.position = at;
+    q.status = DB_OK;
+    advance(&q);
+    name = q.token == TK_NAME ? qualified_name(&q, NULL, &qualified) : NULL;
+    if (q.status == DB_OK && name && !qualified) name = resolve_name(&q, name);
+    if (q.status != DB_OK || !name) {
+        db_clear_error(p->stmt->db);
+        return 0;
+    }
+    key = name;
+    found = (db_table_t **)ds_rh_map_get(&p->stmt->db->catalog, &key);
+    if (!found || !db_is_function(*found)) return 0;
+    sig = (db_signature_t *)db_alloc(p->stmt->db, sizeof(*sig));
+    if (!sig) return 0;
+    composite = db_function_signature(p->stmt->db, (*found)->view_text, sig) == DB_OK &&
+                sig->returns.type == DB_RECORD;
+    db_clear_error(p->stmt->db);
+    db_free(p->stmt->db, sig);
+    return composite;
+}
+
 /* PostgreSQL's scalar function in FROM, name (args) [WITH ORDINALITY]
  * [[AS] alias [(column)]]: a row of its one value, its column named as the
- * column list says, else as the alias, else as the function; its arguments
- * read the FROM items before it, as LATERAL does. */
+ * column list says, else as the alias, else as the function; a composite
+ * value's fields its columns, as PostgreSQL's. Its arguments read the
+ * FROM items before it, as LATERAL does. */
 static db_derived_t *scalar_call_source(parser_t *p, char **alias_out)
 {
     parser_t q, look;
@@ -21472,11 +21770,20 @@ static db_derived_t *scalar_call_source(parser_t *p, char **alias_out)
     column = n ? names[0] : alias ? alias : function;
     memset(&b, 0, sizeof(b));
     b.db = p->stmt->db;
-    text_put(&b, "(SELECT ");
-    text_add(&b, p->sql + call_start, call_end - call_start);
-    text_put(&b, " AS \"");
-    for (; *column; column++) text_add(&b, *column == '"' ? "\"\"" : column, *column == '"' ? 2 : 1);
-    text_put(&b, ordinality ? "\", CAST(1 AS BIGINT) AS ordinality)" : "\")");
+    if (call_composite(p, call_start)) {
+        /* Its fields, of the one call. */
+        text_put(&b, ordinality ? "(SELECT (\"dsadb s\".\"dsadb r\").*, \"dsadb s\".ordinality FROM (SELECT " :
+                 "(SELECT (\"dsadb s\".\"dsadb r\").* FROM (SELECT ");
+        text_add(&b, p->sql + call_start, call_end - call_start);
+        text_put(&b, ordinality ? " AS \"dsadb r\", CAST(1 AS BIGINT) AS ordinality) AS \"dsadb s\")" :
+                 " AS \"dsadb r\") AS \"dsadb s\")");
+    } else {
+        text_put(&b, "(SELECT ");
+        text_add(&b, p->sql + call_start, call_end - call_start);
+        text_put(&b, " AS \"");
+        for (; *column; column++) text_add(&b, *column == '"' ? "\"\"" : column, *column == '"' ? 2 : 1);
+        text_put(&b, ordinality ? "\", CAST(1 AS BIGINT) AS ordinality)" : "\")");
+    }
     if (b.failed) { db_free(p->stmt->db, b.data); p->status = db_alloc_error(p->stmt->db); return NULL; }
     q = *p;
     q.sql = db_arena_copy(p->stmt, b.data, b.size);
@@ -26125,6 +26432,11 @@ static void merge_action(parser_t *p, db_merge_clause_t *clause)
                 clause->names[clause->named++] = names[i];
                 value = row.query ? row_field(p, &row, i, n) :
                         assigned_value(p, &row, i) ? merge_value(p, clause) : NULL;
+                if (row.field) {
+                    /* SET c.f = v: c's record with f's value v. */
+                    value = field_assignment(p, &row, names[i], value, offsets[i], NULL);
+                    if (p->status != DB_OK) return;
+                }
                 column = merge_column(p, value);
                 if (column == DB_NONE) return;
                 clause->count++;
@@ -26560,6 +26872,18 @@ static void conflict_update(parser_t *p)
             assign->expr = row.query ? row_field(p, &row, i, n) :
                            assigned_value(p, &row, i) ? write_expression(p) : NULL;
             assign->expr = element_assignment(p, &row, names[i], assign->expr, offsets[i]);
+            if (row.field) {
+                /* SET c.f: into an earlier assignment's record of c's fields. */
+                db_upsert_set_t *before;
+                db_expr_t *earlier, *made;
+                earlier = NULL;
+                for (before = p->stmt->upsert; before && before != assign; before = before->next)
+                    if (!strcmp(before->target, names[i])) earlier = before->expr;
+                made = field_assignment(p, &row, names[i], assign->expr, offsets[i], earlier);
+                if (p->status != DB_OK) return;
+                if (earlier && made == earlier) continue;
+                assign->expr = made;
+            }
             *next = assign;
             next = &assign->next;
         }

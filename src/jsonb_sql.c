@@ -840,7 +840,7 @@ static void record_value(jbuild_t *b, const db_value_t *v, const db_table_t *sha
     const db_column_t *c;
     db_value_t field;
     char name[32];
-    size_t offset, i;
+    size_t offset, i, at;
     int first;
     if (depth > DB_JSONB_MAX_DEPTH) {
         b->failed = 1;
@@ -848,10 +848,9 @@ static void record_value(jbuild_t *b, const db_value_t *v, const db_table_t *sha
     }
     first = 1;
     put(b, "{", 1);
-    offset = 0;
+    offset = at = 0;
     for (i = 0; db_record_field(v, &offset, &field); i++) {
-        c = shape && i < ds_vec_size((ds_vec_t *)&shape->columns) ?
-            (const db_column_t *)ds_vec_at((ds_vec_t *)&shape->columns, i) : NULL;
+        c = shape ? db_field_next(shape, &at) : NULL;
         comma(b, &first);
         if (c) put_string(b, c->name, strlen(c->name));
         else {

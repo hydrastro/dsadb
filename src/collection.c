@@ -537,6 +537,9 @@ db_status_t db_collection_type(db_stmt_t *s, const db_instruction_t *ins, const 
             type = (int)args[i].u.basic.integer;
             if (db_is_collection(type))
                 return db_fail(s->db, DB_TYPE, ins->offset, "a collection's elements cannot be collections");
+            if (type == DB_RECORD)
+                return db_fail_state(s->db, "0A000", DB_UNSUPPORTED, ins->offset,
+                                     "arrays of composite types are not supported");
             if (type == DB_UNKNOWN) continue;
             if (!db_unify_types(&element, type))
                 return db_fail(s->db, DB_TYPE, ins->offset, "collection elements have different types");

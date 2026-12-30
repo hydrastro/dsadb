@@ -406,6 +406,51 @@ size_t db_record_pg_text(const db_text_t *view, char *out, size_t room)
 
 /* ---- assignment and casts --------------------------------------------- */
 
+const db_column_t *db_field_next(const db_table_t *shape, size_t *at)
+{
+    const db_column_t *c;
+    while (*at < ds_vec_size((ds_vec_t *)&shape->columns)) {
+        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&shape->columns, (*at)++);
+        if (!db_hidden_column(c)) return c;
+    }
+    return NULL;
+}
+
+const db_column_t *db_field_at(const db_table_t *shape, size_t i)
+{
+    const db_column_t *c;
+    size_t at;
+    at = 0;
+    while ((c = db_field_next(shape, &at)) != NULL && i) i--;
+    return c;
+}
+
+int db_named_row_type(db_t *db, const db_table_t *relation)
+{
+    db_table_t **entry;
+    const char *key;
+    key = relation->name;
+    entry = key ? (db_table_t **)ds_rh_map_get(&db->catalog, &key) : NULL;
+    return entry && *entry == relation;
+}
+
+db_table_t *db_row_shape(db_t *db, db_table_t *relation)
+{
+    db_table_t *shape;
+    if (!relation) return NULL;
+    if (!db_named_row_type(db, relation)) return relation;
+    shape = db_composite_shape(db, relation->name);
+    return shape ? shape : relation;
+}
+
+size_t db_field_count(const db_table_t *shape)
+{
+    size_t at, n;
+    at = n = 0;
+    while (db_field_next(shape, &at)) n++;
+    return n;
+}
+
 /* A record as the composite type's: as many fields, each as its column
  * takes it (a string as that column reads text, as PostgreSQL reads an
  * unknown literal), in arena's text memory or owned without one. */
@@ -414,9 +459,9 @@ static db_status_t coerce(db_t *db, db_stmt_t *arena, const db_table_t *shape, c
 {
     db_value_t field, *stored;
     db_column_t c;
-    size_t width, count, i, offset;
+    size_t width, count, i, offset, at;
     db_status_t status;
-    width = ds_vec_size((ds_vec_t *)&shape->columns);
+    width = db_field_count(shape);
     count = db_record_count(source);
     if (count != width) {
         char message[120];
@@ -427,13 +472,13 @@ static db_status_t coerce(db_t *db, db_stmt_t *arena, const db_table_t *shape, c
     stored = (db_value_t *)db_calloc(db, width + 1, sizeof(*stored));
     if (!stored) return db_alloc_error(db);
     status = DB_OK;
-    offset = 0;
+    offset = at = 0;
     for (i = 0; i < width && status == DB_OK; i++) {
         if (!db_record_field(source, &offset, &field)) {
             status = db_fail(db, DB_CORRUPT, 0, "malformed record value");
             break;
         }
-        c = *(const db_column_t *)ds_vec_at((ds_vec_t *)&shape->columns, i);
+        c = *db_field_next(shape, &at);
         c.not_null = c.primary = c.has_default = c.clock_default = 0;
         if (field.type == DB_TEXT && c.type != DB_TEXT)
             status = db_text_input(db, &c, field.u.basic.text.data, field.u.basic.text.size, &stored[i]);
@@ -488,6 +533,41 @@ db_status_t db_record_assign(db_t *db, const db_column_t *column, const db_value
     return DB_OK;
 }
 
+db_status_t db_record_fill(db_stmt_t *scratch, const db_column_t *column, const db_value_t *source,
+                           db_value_t *target)
+{
+    db_t *db;
+    db_table_t *shape;
+    db_value_t field, *stored;
+    db_column_t c;
+    size_t width, i, offset, at;
+    db_status_t status;
+    db = scratch->db;
+    db_value_clear(target);
+    shape = column->domain ? db_composite_shape(db, column->domain) : NULL;
+    if (!shape) return db_fail(db, DB_CORRUPT, 0, "unknown composite type of a variable");
+    width = db_field_count(shape);
+    stored = (db_value_t *)db_calloc(db, width + 1, sizeof(*stored));
+    if (!stored) return db_alloc_error(db);
+    status = DB_OK;
+    offset = at = 0;
+    for (i = 0; i < width && status == DB_OK && db_record_field(source, &offset, &field); i++) {
+        c = *db_field_next(shape, &at);
+        c.not_null = c.primary = c.has_default = c.clock_default = 0;
+        if (field.type == DB_TEXT && c.type != DB_TEXT)
+            status = db_text_input(db, &c, field.u.basic.text.data, field.u.basic.text.size, &stored[i]);
+        else status = db_copy_cell(db, &c, &field, &stored[i]);
+        if (status == DB_TYPE && field.type != DB_RECORD) {
+            db_clear_error(db);
+            status = db_convert_value(scratch, &c, &field, &stored[i]);
+        }
+    }
+    if (status == DB_OK) status = db_record_pack(db, NULL, stored, width, target);
+    for (i = 0; i < width; i++) db_value_release(db, &stored[i]);
+    db_free(db, stored);
+    return status;
+}
+
 db_status_t db_record_cast(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *source, db_value_t *out)
 {
     const db_table_t *type;
@@ -497,17 +577,27 @@ db_status_t db_record_cast(db_stmt_t *s, const db_instruction_t *ins, const db_v
     db_value_clear(out);
     if (source->type == DB_NULL) return DB_OK;
     type = ins->value.u.relation;
-    shape = db_composite_shape(s->db, type->name);
+    shape = db_row_shape(s->db, (db_table_t *)type);
     if (!shape) return db_fail(s->db, DB_CORRUPT, ins->offset, "unknown composite type");
     if (source->type == DB_TEXT) {
         memset(&column, 0, sizeof(column));
         column.type = DB_RECORD;
         column.domain = type->name;
         status = db_record_literal(s->db, s, &column, source->u.basic.text.data, source->u.basic.text.size, out);
-    } else if (source->type == DB_RECORD) status = coerce(s->db, s, shape, type->name, source, out);
+    } else if (source->type == DB_RECORD) {
+        db_value_t inner;
+        size_t offset;
+        offset = 0;
+        /* A row of one value of a record (a query's one column of the type,
+         * as a LANGUAGE sql function's body gives it): that record. */
+        if (db_record_count(source) == 1 && db_field_count(shape) != 1 &&
+            db_record_field(source, &offset, &inner) && inner.type == DB_RECORD)
+            source = &inner;
+        status = coerce(s->db, s, shape, type->name, source, out);
+    }
     else {
         char message[120];
-        sprintf(message, "cannot cast a value of type %.20s to %.63s", db_pg_type_text((int)source->type),
+        sprintf(message, "cannot cast type %.20s to %.63s", db_pg_type_text((int)source->type),
                 db_bare_name(type->name));
         status = db_fail_state(s->db, "42846", DB_TYPE, ins->offset, message);
     }

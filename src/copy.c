@@ -738,7 +738,7 @@ static db_status_t record_field(db_stmt_t *scratch, db_stmt_t *arena, const db_c
     db_column_t field;
     db_value_t *items;
     char *piece;
-    size_t i, at, n, width;
+    size_t i, at, n, width, next;
     db_status_t status;
     int quoted;
     db = scratch->db;
@@ -748,8 +748,8 @@ static db_status_t record_field(db_stmt_t *scratch, db_stmt_t *arena, const db_c
         if (col->domain) return db_fail(db, DB_CORRUPT, 0, "unknown composite type of a column");
         return db_fail_state(db, "0A000", DB_UNSUPPORTED, 0, "input of anonymous composite types is not implemented");
     }
-    width = ds_vec_size(&shape->columns);
-    at = 0;
+    width = db_field_count(shape);
+    at = next = 0;
     while (at < size && record_space((unsigned char)text[at])) at++;
     if (at == size || text[at] != '(') return malformed_record(db, text, size, "Missing left parenthesis.");
     at++;
@@ -762,6 +762,7 @@ static db_status_t record_field(db_stmt_t *scratch, db_stmt_t *arena, const db_c
     }
     status = DB_OK;
     for (i = 0; i < width && status == DB_OK; i++) {
+        field = *db_field_next(shape, &next);
         if (i) {
             if (at < size && text[at] == ',') at++;
             else {
@@ -792,7 +793,6 @@ static db_status_t record_field(db_stmt_t *scratch, db_stmt_t *arena, const db_c
             } else piece[n++] = ch;
         }
         if (status != DB_OK) break;
-        field = *(const db_column_t *)ds_vec_at(&shape->columns, i);
         field.not_null = field.primary = field.has_default = field.clock_default = 0;
         piece[n] = '\0';
         status = convert_field(scratch, &field, piece, n, &items[i]);

@@ -69,6 +69,7 @@ typedef struct run {
     char keybuf[72];
     db_routine_t routine;          /* What r points to, for a cached function. */
     size_t into_changes;           /* The rows row_into's statement changed. */
+    db_stmt_t *scratch;            /* PL/pgSQL's conversions in assignments (assign). */
 } run_t;
 
 enum { LEAVING = 1, ITERATING, EXITING, RETURNING };
@@ -105,7 +106,9 @@ static db_status_t frame_grow(run_t *x, size_t count)
 static db_status_t own(db_t *db, const db_value_t *value, db_value_t *out);
 
 /* Store assignment (9.2) to a variable of its declared type; a record's
- * field takes the value as it is. */
+ * field takes the value as it is. PL/pgSQL converts a value of another
+ * type as CAST does (PostgreSQL's assignment casts, else the type's input
+ * from the value's text), where store assignment refuses it. */
 static db_status_t assign(run_t *x, const db_psm_var_t *v, const db_value_t *value)
 {
     db_value_t cell;
@@ -116,6 +119,23 @@ static db_status_t assign(run_t *x, const db_psm_var_t *v, const db_value_t *val
         if (status != DB_OK) return status;
     } else {
         status = db_copy_cell(x->db, &v->type, value, &cell);
+        if (status == DB_TYPE && x->r->plpgsql) {
+            db_value_t text;
+            db_clear_error(x->db);
+            status = x->scratch ? DB_OK : db_statement_new(x->db, &x->scratch);
+            /* A row into a variable of a composite type: field by field.
+             * A record into another type converts from its text, as the
+             * type's input reads it. */
+            if (status == DB_OK && value->type == DB_RECORD && v->type.type == DB_RECORD && v->type.domain)
+                status = db_record_fill(x->scratch, &v->type, value, &cell);
+            else {
+                if (status == DB_OK && value->type == DB_RECORD) {
+                    status = db_record_text_value(x->scratch, value, &text);
+                    value = &text;
+                }
+                if (status == DB_OK) status = db_convert_value(x->scratch, &v->type, value, &cell);
+            }
+        }
         if (status != DB_OK) return status;
     }
     db_value_release(x->db, &x->frame.values[v->slot]);
@@ -638,7 +658,9 @@ static db_status_t prepare_node(run_t *x, db_psm_t *n)
         status = prepare_text(x, n->scope, sql, &n->stmt);
         count = n->target_count;
         if (status == DB_OK && n->flag) status = into_targets(x, n, n->stmt, room, &targets, &count);
-        if (status == DB_OK && db_column_count(n->stmt) != count)
+        /* PL/pgSQL's SELECT INTO: a target past the row's values is NULL,
+         * a value past the targets unused (row_into). */
+        if (status == DB_OK && db_column_count(n->stmt) != count && !(n->flag && x->r->plpgsql))
             status = db_fail(x->db, DB_SYNTAX, 0, "SET needs one value per variable");
         if (status == DB_OK) status = access_check(x, n->stmt, 1);
         return status;
@@ -870,9 +892,11 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
     if (rows == 1) {
         const db_batch_t *more;
         db_status_t next;
-        /* Values of the first batch stay readable until the next one. */
+        /* Values of the first batch stay readable until the next one. A
+         * target past the row's values (PL/pgSQL's) is NULL. */
         for (i = 0; i < count; i++) {
-            status = db_vector_cell(x->db, &batch->columns[i], 0, &value);
+            db_value_clear(&value);
+            status = i < batch->column_count ? db_vector_cell(x->db, &batch->columns[i], 0, &value) : DB_OK;
             if (status == DB_OK) status = assign(x, targets[i], &value);
             if (status != DB_OK) { db_reset(s); return status; }
         }
@@ -882,7 +906,8 @@ static db_status_t row_into(run_t *x, db_stmt_t *s, db_psm_var_t **targets, size
         else if (next != DB_DONE) { db_reset(s); return next; }
     } else if (empty_is_null == 3) {
         for (i = 0; i < count; i++) {
-            status = db_vector_cell(x->db, &batch->columns[i], 0, &value);
+            db_value_clear(&value);
+            status = i < batch->column_count ? db_vector_cell(x->db, &batch->columns[i], 0, &value) : DB_OK;
             if (status == DB_OK) status = assign(x, targets[i], &value);
             if (status != DB_OK) { db_reset(s); return status; }
         }
@@ -1637,6 +1662,8 @@ static void run_free(run_t *x)
     db_free(x->db, x->frame.types);
     db_result_sets_free(x->db, x->results);
     x->results = NULL;
+    db_finalize(x->scratch);
+    x->scratch = NULL;
 }
 
 /* The procedure's result sets go to its CALL statement in the order their

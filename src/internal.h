@@ -2983,6 +2983,9 @@ typedef struct db_stmt_rare {
      * keys, whose column comments the new table takes (comment.c). */
     char *like_comments[4];
     size_t like_comment_count;
+    /* Row types the plan made of record variables' fields (plan.c), each
+     * the next one's ->shape: finalizing destroys them. */
+    struct db_table *shapes;
 } db_stmt_rare_t;
 
 #define DB_PERIOD_INDEX(s) ((s)->rare ? (s)->rare->period_index : (db_index_t *)NULL)
@@ -5031,6 +5034,7 @@ typedef struct db_signature {
     const char *default_text[DB_MAX_COLUMNS];
     size_t default_size[DB_MAX_COLUMNS];
     size_t variadic;               /* The VARIADIC parameter's position plus one, or 0. */
+    char returns_type[128];        /* A composite result's type (returns.domain then points here). */
 } db_signature_t;
 /* pg_language's oid of plpgsql (pg_catalog.c). */
 #define DB_PG_PLPGSQL_OID 13583
@@ -5354,6 +5358,26 @@ unsigned long db_record_hash(const db_value_t *v);
  * text column as its text), the result owned; and CAST to one (ins an
  * OP_RECORD_CAST), in the statement's text memory. */
 db_status_t db_record_assign(db_t *db, const db_column_t *column, const db_value_t *source, db_value_t *target);
+/* A row type's fields (db_composite_shape): a composite type's, or a
+ * table's columns but the hidden ones. The next from *at (0 first), NULL
+ * after the last; how many there are. */
+const db_column_t *db_field_next(const db_table_t *shape, size_t *at);
+size_t db_field_count(const db_table_t *shape);
+/* The i-th field of a row type's shape, or NULL. */
+const db_column_t *db_field_at(const db_table_t *shape, size_t i);
+/* The fields of a record a plan knows (an OP_RECORD's or OP_RECORD_CAST's
+ * relation): a catalog object's row type (db_composite_shape; a view's
+ * columns), or a statement's own table, a FROM item's or a record
+ * variable's (plan.c); NULL for none. Whether relation is the catalog's
+ * object of its name, so that its name is the row type's key. */
+db_table_t *db_row_shape(db_t *db, db_table_t *relation);
+int db_named_row_type(db_t *db, const db_table_t *relation);
+/* PL/pgSQL's assignment of a row to a variable of a composite type (the
+ * column's domain): its values into the fields in order, a field past them
+ * NULL, a value past them unused, each converted as CAST does where store
+ * assignment refuses it (scratch's memory). */
+db_status_t db_record_fill(db_stmt_t *scratch, const db_column_t *column, const db_value_t *source,
+                           db_value_t *target);
 db_status_t db_record_cast(db_stmt_t *s, const db_instruction_t *ins, const db_value_t *source, db_value_t *out);
 /* A record as PostgreSQL's text, in the statement's text memory. */
 db_status_t db_record_text_value(db_stmt_t *s, const db_value_t *record, db_value_t *out);

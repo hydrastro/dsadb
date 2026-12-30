@@ -671,9 +671,10 @@ static db_status_t outer_reference(db_stmt_t *s, db_expr_t *expr)
 static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
 {
     size_t i;
-    if (expr->qualifier && strcmp(expr->qualifier, db_bare_name(s->function_name))) return DB_NOT_FOUND;
-    for (i = 0; i < s->function_count; i++)
-        if (!strcmp(s->function_names[i], expr->name)) break;
+    i = s->function_count;
+    if (!expr->qualifier || !strcmp(expr->qualifier, db_bare_name(s->function_name)))
+        for (i = 0; i < s->function_count; i++)
+            if (!strcmp(s->function_names[i], expr->name)) break;
     if (i == s->function_count && expr->name[0] == '$' && !expr->qualifier) {
         /* $n: the n-th parameter (PostgreSQL). */
         const char *c;
@@ -681,6 +682,35 @@ static db_status_t function_parameter(db_stmt_t *s, db_expr_t *expr)
         n = 0;
         for (c = expr->name + 1; *c >= '0' && *c <= '9' && n <= s->function_count; c++) n = n * 10 + (size_t)(*c - '0');
         if (!*c && n >= 1 && n <= s->function_count) i = n - 1;
+    }
+    if (i == s->function_count && expr->qualifier && s->function_count) {
+        /* v.f of a parameter v of a composite type: v's field f, as
+         * PostgreSQL reads one (argname.fieldname). */
+        db_expr_t *parameter;
+        for (i = 0; i < s->function_count; i++)
+            if (!strcmp(s->function_names[i], expr->qualifier)) break;
+        if (i == s->function_count && expr->qualifier[0] == '$') {
+            /* $n.f */
+            const char *c;
+            size_t n;
+            n = 0;
+            for (c = expr->qualifier + 1; *c >= '0' && *c <= '9' && n <= s->function_count; c++)
+                n = n * 10 + (size_t)(*c - '0');
+            if (!*c && n >= 1 && n <= s->function_count) i = n - 1;
+        }
+        if (i == s->function_count || s->function_types[i].type != DB_RECORD) return DB_NOT_FOUND;
+        parameter = (db_expr_t *)db_arena_alloc(s, sizeof(*parameter));
+        if (!parameter) return db_alloc_error(s->db);
+        parameter->op = OP_PARAM;
+        parameter->offset = expr->offset;
+        parameter->index = i;
+        db_clear_error(s->db);
+        expr->op = OP_RECORD_FIELD;
+        expr->qualifier = NULL;
+        expr->left = parameter;
+        expr->index = 1;
+        db_value_clear(&expr->value);
+        return DB_OK;
     }
     if (i == s->function_count) return DB_NOT_FOUND;
     db_clear_error(s->db);
@@ -699,6 +729,72 @@ static int variable_named(const db_psm_var_t *v, const char *label, const db_exp
     return !strcmp(v->name, expr->name) && (!expr->qualifier || (label[0] && !strcmp(label, expr->qualifier)));
 }
 
+static db_expr_t *new_node(db_stmt_t *s, int op, const db_expr_t *like);
+
+/* A variable to read, a value of a routine's frame. */
+static void read_variable(db_expr_t *expr, const db_psm_var_t *v)
+{
+    expr->op = OP_VARIABLE;
+    expr->index = v->slot;
+    db_value_clear(&expr->value);
+    expr->value.u.variable.type = (int)v->type.type;
+    expr->value.u.variable.scale = v->type.scale;
+    expr->value.u.variable.smallint = (unsigned char)v->type.smallint;
+    expr->value.u.variable.pg_type = v->type.pg_type;
+}
+
+static db_stmt_rare_t *stmt_rare(db_stmt_t *s);
+
+/* Room on the type stack, made for the nodes the statement had then, for
+ * those a rewrite adds as it binds (a record of a row's fields): no
+ * program is being typed while one is emitted. */
+static db_status_t stack_room(db_stmt_t *s)
+{
+    if (!s->stack) return DB_OK;
+    db_free(s->db, s->stack);
+    s->stack = (db_value_t *)db_calloc(s->db, s->nodes + 1, sizeof(db_value_t));
+    return s->stack ? DB_OK : db_alloc_error(s->db);
+}
+
+/* A record variable alone, as PL/pgSQL reads it: the ROW of its fields,
+ * which it keeps (routine.c), of a row type the statement keeps of their
+ * names and types. */
+static db_status_t record_variable(db_stmt_t *s, db_expr_t *expr, db_psm_t *record)
+{
+    db_column_t fields[DB_MAX_COLUMNS];
+    db_stmt_rare_t *rare;
+    db_table_t *shape;
+    db_expr_t *field, **tail;
+    db_status_t status;
+    size_t i;
+    db_clear_error(s->db);
+    if (record->kind == PSM_VARIABLE) record->flag = 1;
+    if (record->column_count > DB_MAX_COLUMNS) return db_fail(s->db, DB_LIMIT, expr->offset, "too many columns");
+    tail = &expr->left;
+    *tail = NULL;
+    for (i = 0; i < record->column_count; i++) {
+        field = new_node(s, OP_VARIABLE, expr);
+        if (!field) return db_alloc_error(s->db);
+        read_variable(field, &record->columns[i]);
+        *tail = field;
+        tail = &field->next;
+        fields[i] = record->columns[i].type;
+        fields[i].name = record->columns[i].name;
+    }
+    rare = stmt_rare(s);
+    if (!rare) return db_alloc_error(s->db);
+    status = db_make_table(s->db, "record", fields, record->column_count, &shape);
+    if (status != DB_OK) return status;
+    shape->shape = rare->shapes;
+    rare->shapes = shape;
+    expr->op = OP_RECORD;
+    expr->index = record->column_count;
+    expr->name = expr->qualifier = NULL;
+    db_value_clear(&expr->value);
+    expr->value.u.relation = shape;
+    return stack_room(s);
+}
+
 static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
 {
     const db_psm_var_t *v, *found;
@@ -711,8 +807,15 @@ static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
             continue;
         }
         if (v->loop->kind == PSM_VARIABLE) {
-            /* A record's fields, named r.field: those of the row it took. */
+            /* A record's fields, named r.field: those of the row it took;
+             * r alone, the ROW of them. */
             char why[160];
+            if (!expr->qualifier && !strcmp(expr->name, v->label) && v->loop->columns)
+                return record_variable(s, expr, v->loop);
+            if (!expr->qualifier && !strcmp(expr->name, v->label)) {
+                sprintf(why, "record \"%.60s\" is not assigned yet", v->label);
+                return db_fail_state(s->db, "55000", DB_STATE, expr->offset, why);
+            }
             if (!expr->qualifier || strcmp(expr->qualifier, v->label)) continue;
             if (!v->loop->columns) {
                 sprintf(why, "record \"%.60s\" is not assigned yet", v->label);
@@ -725,18 +828,34 @@ static db_status_t routine_variable(db_stmt_t *s, db_expr_t *expr)
             sprintf(why, "record \"%.60s\" has no field \"%.60s\"", v->label, expr->name);
             return db_fail_state(s->db, "42703", DB_ERROR, expr->offset, why);
         }
+        /* A FOR loop's row alone, by the loop's name. */
+        if (!expr->qualifier && v->label[0] && !strcmp(expr->name, v->label) && v->loop->columns)
+            return record_variable(s, expr, v->loop);
         for (j = 0; j < v->loop->column_count && !found; j++)
             if (variable_named(&v->loop->columns[j], v->label, expr)) found = &v->loop->columns[j];
     }
+    if (!found && expr->qualifier) {
+        /* v.f of a variable v of a composite type: v's field f. */
+        db_expr_t *variable;
+        for (v = s->routine_scope; v; v = v->outer)
+            if (!v->loop && !strcmp(v->name, expr->qualifier) && v->type.type == DB_RECORD && v->type.domain) break;
+        if (!v) return DB_NOT_FOUND;
+        variable = (db_expr_t *)db_arena_alloc(s, sizeof(*variable));
+        if (!variable) return db_alloc_error(s->db);
+        variable->op = OP_COLUMN;
+        variable->offset = expr->offset;
+        variable->name = expr->qualifier;
+        db_clear_error(s->db);
+        expr->op = OP_RECORD_FIELD;
+        expr->qualifier = NULL;
+        expr->left = variable;
+        expr->index = 1;
+        db_value_clear(&expr->value);
+        return DB_OK;
+    }
     if (!found) return DB_NOT_FOUND;
     db_clear_error(s->db);
-    expr->op = OP_VARIABLE;
-    expr->index = found->slot;
-    db_value_clear(&expr->value);
-    expr->value.u.variable.type = (int)found->type.type;
-    expr->value.u.variable.scale = found->type.scale;
-    expr->value.u.variable.smallint = (unsigned char)found->type.smallint;
-    expr->value.u.variable.pg_type = found->type.pg_type;
+    read_variable(expr, found);
     return DB_OK;
 }
 
@@ -1023,34 +1142,48 @@ static const db_column_t *pg_subscript_column(const db_stmt_t *s, size_t slot)
     return c && c->pg_subscript ? c : NULL;
 }
 
-/* The column a slot reads: the statement's table's or a join's. */
-static const db_column_t *slot_column(const db_stmt_t *s, size_t slot)
-{
-    const db_join_t *join;
-    size_t i;
-    if (s->table && slot < ds_vec_size((ds_vec_t *)&s->table->columns))
-        return (const db_column_t *)ds_vec_at((ds_vec_t *)&s->table->columns, slot);
-    for (i = 0; i < ds_vec_size((ds_vec_t *)&s->joins); i++) {
-        join = (const db_join_t *)ds_vec_at((ds_vec_t *)&s->joins, i);
-        if (slot >= join->start && slot - join->start < join->width)
-            return (const db_column_t *)ds_vec_at((ds_vec_t *)&join->table->columns, slot - join->start);
-    }
-    return NULL;
-}
-
 /* The composite type (its catalog key) of the value an instruction
  * yields, when it is known: a column of one, a cast to one, a field of
  * one that is one. */
-static const char *instruction_composite(const db_stmt_t *s, const db_instruction_t *ins)
+static const char *instruction_composite(db_stmt_t *s, const db_instruction_t *ins)
 {
     const db_column_t *c;
-    if (ins->op == OP_RECORD_CAST) return ins->value.u.relation->name;
+    if (ins->op == OP_RECORD_CAST || (ins->op == OP_RECORD && ins->value.u.relation))
+        return db_named_row_type(s->db, ins->value.u.relation) ? ins->value.u.relation->name : NULL;
     c = NULL;
-    if (ins->op == OP_RECORD_FIELD)
-        c = (const db_column_t *)ds_vec_at((ds_vec_t *)&ins->value.u.relation->columns, (size_t)ins->value.zone);
-    else if (ins->op == OP_COLUMN) c = slot_column(s, ins->index);
+    if (ins->op == OP_RECORD_FIELD && ins->value.u.relation)
+        c = db_field_at(ins->value.u.relation, (size_t)ins->value.zone);
+    else if (ins->op == OP_COLUMN) c = db_slot_column(s, ins->index);
+    else if (ins->op == OP_PARAM && s->function_count && ins->index < s->function_count)
+        c = &s->function_types[ins->index];
+    else if (ins->op == OP_VARIABLE) {
+        /* A routine's variable, by its slot. */
+        const db_psm_var_t *v;
+        for (v = s->routine_scope; v && (v->loop || v->slot != ins->index); v = v->outer) {}
+        c = v ? &v->type : NULL;
+    }
+    else if (ins->op == OP_CALL && ins->value.u.call)
+        /* A function's declared result. */
+        c = ins->value.u.call->psm ? &ins->value.u.call->result :
+            ins->value.u.call->body && ins->value.u.call->body->table &&
+            ds_vec_size(&ins->value.u.call->body->table->columns) ?
+            (const db_column_t *)ds_vec_at(&ins->value.u.call->body->table->columns, 0) : NULL;
     return c && c->type == DB_RECORD ? c->domain : NULL;
 }
+
+/* The fields of the record an instruction yields: its row type's, or
+ * those of a FROM item's row or of a record variable's; NULL if not
+ * known. */
+static db_table_t *instruction_shape(db_stmt_t *s, const db_instruction_t *ins)
+{
+    const char *key;
+    if ((ins->op == OP_RECORD_CAST || ins->op == OP_RECORD) && ins->value.u.relation)
+        return db_row_shape(s->db, ins->value.u.relation);
+    key = instruction_composite(s, ins);
+    return key ? db_composite_shape(s->db, key) : NULL;
+}
+
+static db_table_t *expr_shape(db_stmt_t *s, const db_expr_t *expr, size_t depth);
 
 /* The composite type of what expr yields, read before it is emitted: a
  * column is bound to a copy to find out. */
@@ -1058,17 +1191,14 @@ static const char *expr_composite(db_stmt_t *s, const db_expr_t *expr, size_t de
 {
     const db_column_t *c;
     db_table_t *shape;
-    const char *key;
     size_t i;
     if (!expr || depth > 32) return NULL;
-    if (expr->op == OP_RECORD_CAST) return expr->value.u.relation->name;
+    if (expr->op == OP_RECORD_CAST || (expr->op == OP_RECORD && expr->value.u.relation))
+        return db_named_row_type(s->db, expr->value.u.relation) ? expr->value.u.relation->name : NULL;
     if (expr->op == OP_RECORD_FIELD && strcmp(expr->name, "*")) {
-        key = expr_composite(s, expr->left, depth + 1);
-        shape = key ? db_composite_shape(s->db, key) : NULL;
-        for (i = 0; shape && i < ds_vec_size(&shape->columns); i++) {
-            c = (const db_column_t *)ds_vec_at(&shape->columns, i);
+        shape = expr_shape(s, expr->left, depth + 1);
+        for (i = 0; shape && (c = db_field_next(shape, &i)) != NULL;)
             if (!strcmp(c->name, expr->name)) return c->type == DB_RECORD ? c->domain : NULL;
-        }
         return NULL;
     }
     if (expr->op == OP_COLUMN) {
@@ -1080,10 +1210,78 @@ static const char *expr_composite(db_stmt_t *s, const db_expr_t *expr, size_t de
             s->db->error = saved;
             return NULL;
         }
-        c = slot_column(s, copy.index);
+        c = db_slot_column(s, copy.index);
         return c && c->type == DB_RECORD ? c->domain : NULL;
     }
+    if (expr->op == OP_PARAM && s->function_count && expr->index < s->function_count)
+        return s->function_types[expr->index].type == DB_RECORD ? s->function_types[expr->index].domain : NULL;
     return NULL;
+}
+
+/* The fields of the record expr yields, read before it is emitted. */
+static db_table_t *expr_shape(db_stmt_t *s, const db_expr_t *expr, size_t depth)
+{
+    const char *key;
+    if (expr && (expr->op == OP_RECORD_CAST || expr->op == OP_RECORD) && expr->value.u.relation)
+        return db_row_shape(s->db, expr->value.u.relation);
+    key = expr_composite(s, expr, depth);
+    return key ? db_composite_shape(s->db, key) : NULL;
+}
+
+static db_expr_t *new_node(db_stmt_t *s, int op, const db_expr_t *like);
+
+/* A FROM item named where a value goes (t, or t.* in an expression): its
+ * row as a record of its visible columns, PostgreSQL's whole-row
+ * reference, of the table's row type when it is a base table. 1 when
+ * expr became one. */
+static int whole_row(db_stmt_t *s, db_expr_t *expr)
+{
+    db_table_t *table, **entry;
+    db_expr_t *field, **tail;
+    const db_column_t *c;
+    const char *alias, *name;
+    size_t source, i, count, start;
+    name = expr->op == OP_STAR ? expr->qualifier : expr->name;
+    if (!name) return 0;
+    table = s->table;
+    alias = s->alias;
+    start = 0;
+    for (source = 0; table; source++) {
+        const db_join_t *join;
+        if (alias && !strcmp(alias, name)) break;
+        if (source == ds_vec_size(&s->joins)) return 0;
+        join = (const db_join_t *)ds_vec_at(&s->joins, source);
+        table = join->table;
+        alias = join->hidden ? NULL : join->alias;
+        start = join->start;
+    }
+    if (!table) return 0;
+    tail = &expr->left;
+    *tail = NULL;
+    for (i = count = 0; i < ds_vec_size(&table->columns); i++) {
+        c = (const db_column_t *)ds_vec_at(&table->columns, i);
+        if (db_hidden_column(c)) continue;
+        /* Each column by its slot, bound already: names may repeat. */
+        field = new_node(s, OP_COLUMN, expr);
+        if (!field) return -1;
+        field->index = start + i;
+        field->value.type = c->type;
+        field->collation = c->type == DB_TEXT ? c->collation : 0;
+        field->labels = c->type != DB_TEXT ? NULL : c->labels ? c->labels :
+                        c->domain ? db_enum_labels(s->db, c->domain) : NULL;
+        *tail = field;
+        tail = &field->next;
+        count++;
+    }
+    /* Its fields: a base table's row type, else the FROM item's own
+     * columns (a query's, a view's), named as it names them. */
+    entry = (db_table_t **)ds_rh_map_get(&s->db->catalog, &table->name);
+    expr->op = OP_RECORD;
+    expr->index = count;
+    expr->name = expr->qualifier = NULL;
+    db_value_clear(&expr->value);
+    expr->value.u.relation = entry && *entry == table && table->sequence ? NULL : table;
+    return stack_room(s) == DB_OK ? 1 : -1;
 }
 
 /* A composite type a plan reads: replacing or dropping it prepares the
@@ -1158,7 +1356,7 @@ static db_status_t emit_field(db_stmt_t *s, db_program_t *program, db_expr_t *ex
     db_table_t *shape;
     const char *key;
     char message[200];
-    size_t i, width;
+    size_t i, width, at;
     db_status_t status;
     if (!strcmp(expr->name, "*"))
         return db_fail_state(s->db, "0A000", DB_TYPE, expr->offset, "(record).* is read as a whole select item");
@@ -1175,7 +1373,7 @@ static db_status_t emit_field(db_stmt_t *s, db_program_t *program, db_expr_t *ex
     status = emit(s, program, expr->left, depth + 1, allow_aggregates);
     if (status != DB_OK) return status;
     key = instruction_composite(s, (const db_instruction_t *)ds_vec_back(&program->code));
-    shape = key ? db_composite_shape(s->db, key) : NULL;
+    shape = instruction_shape(s, (const db_instruction_t *)ds_vec_back(&program->code));
     if (key && !shape)
         return s->db->error.code ? s->db->error.code : db_fail(s->db, DB_CORRUPT, 0, "unreadable composite type");
     memset(&ins, 0, sizeof(ins));
@@ -1200,16 +1398,17 @@ static db_status_t emit_field(db_stmt_t *s, db_program_t *program, db_expr_t *ex
         ins.value.u.basic.text.size = strlen(expr->name);
         return ds_vec_push(&program->code, &ins) == DS_OK ? DB_OK : db_alloc_error(s->db);
     }
-    width = ds_vec_size(&shape->columns);
-    for (i = 0; i < width; i++) {
-        c = (const db_column_t *)ds_vec_at(&shape->columns, i);
+    width = db_field_count(shape);
+    for (i = at = 0; i < width; i++) {
+        c = db_field_next(shape, &at);
         if (!strcmp(c->name, expr->name)) break;
     }
     if (i == width) {
-        sprintf(message, "column \"%.63s\" not found in data type %.63s", expr->name, db_bare_name(key));
+        sprintf(message, "column \"%.63s\" not found in data type %.63s", expr->name,
+                key ? db_bare_name(key) : "record");
         return db_fail_state(s->db, "42703", DB_NOT_FOUND, expr->offset, message);
     }
-    status = hold_composite(s, key);
+    status = key ? hold_composite(s, key) : DB_OK;
     if (status != DB_OK) return status;
     ins.op = OP_RECORD_FIELD;
     ins.index = 1;
@@ -1274,8 +1473,14 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         }
     }
 
-    if (expr->op == OP_STAR)
+    if (expr->op == OP_STAR) {
+        int made;
+        /* t.* in an expression: t's row (PostgreSQL's). */
+        made = expr->qualifier ? whole_row(s, expr) : 0;
+        if (made < 0) return s->db->error.code;
+        if (made) return emit_node(s, program, expr, depth, allow_aggregates);
         return db_fail(s->db, DB_SYNTAX, expr->offset, "wildcard requires a select-list item");
+    }
     if (expr->op == OP_WINDOW) {
         if (!s->window_phase)
             return db_fail(s->db, DB_TYPE, expr->offset, "window function unavailable in this expression");
@@ -1358,12 +1563,30 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         }
         if (expr->op == OP_COLUMN || expr->op == OP_ROW_ID) {
             status = expr->op == OP_ROW_ID ? bind_row_id(s, expr) : bind_column(s, expr);
-            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->function_count)
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->function_count) {
                 status = function_parameter(s, expr);
+                if (status == DB_OK && expr->op == OP_RECORD_FIELD)
+                    return emit_field(s, program, expr, depth, allow_aggregates);
+            }
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && !expr->qualifier) {
+                /* No column of the name: a FROM item's whole row, if one is named so. */
+                int made;
+                made = whole_row(s, expr);
+                if (made < 0) return s->db->error.code;
+                if (made) {
+                    db_clear_error(s->db);
+                    return emit_node(s, program, expr, depth, allow_aggregates);
+                }
+            }
             if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->correlated_scope)
                 status = outer_reference(s, expr);
-            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->routine_scope)
+            if (status == DB_NOT_FOUND && expr->op == OP_COLUMN && s->routine_scope) {
                 status = routine_variable(s, expr);
+                if (status == DB_OK && expr->op == OP_RECORD_FIELD)
+                    return emit_field(s, program, expr, depth, allow_aggregates);
+                if (status == DB_OK && expr->op == OP_RECORD)
+                    return emit_node(s, program, expr, depth, allow_aggregates);
+            }
             if (status != DB_OK) return status;
             if (expr->op == OP_COLUMN) {
                 mark_page_column(s, expr->index);
@@ -1381,7 +1604,7 @@ static db_status_t emit_node(db_stmt_t *s, db_program_t *program, db_expr_t *exp
         /* A value of a composite type: its fields name its members. */
         const char *key;
         key = instruction_composite(s, (const db_instruction_t *)ds_vec_back(&program->code));
-        ins.value.u.relation = key ? db_composite_shape(s->db, key) : NULL;
+        ins.value.u.relation = instruction_shape(s, (const db_instruction_t *)ds_vec_back(&program->code));
         if (key && (status = hold_composite(s, key)) != DB_OK) return status;
     }
     if (expr->op == OP_PG_TYPEOF && ds_vec_size(&program->code)) {
@@ -1869,15 +2092,14 @@ static db_status_t expand_fields(db_stmt_t *s, ds_vec_t *out, const db_projectio
     const char *key;
     size_t i;
     key = expr_composite(s, p->expr->left, 0);
-    shape = key ? db_composite_shape(s->db, key) : NULL;
+    shape = expr_shape(s, p->expr->left, 0);
     if (!shape) {
         if (key)
             return s->db->error.code ? s->db->error.code : db_fail(s->db, DB_CORRUPT, 0, "unreadable composite type");
         return db_fail_state(s->db, "42809", DB_TYPE, p->expr->offset,
                              "(record).* reads a value of a composite type");
     }
-    for (i = 0; i < ds_vec_size(&shape->columns); i++) {
-        c = (const db_column_t *)ds_vec_at(&shape->columns, i);
+    for (i = 0; (c = db_field_next(shape, &i)) != NULL;) {
         field = (db_expr_t *)db_arena_alloc(s, sizeof(*field));
         if (!field) return db_alloc_error(s->db);
         *field = *p->expr;

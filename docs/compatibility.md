@@ -547,9 +547,20 @@ join, of some columns or of aggregates, `FETCH c INTO r`, `EXECUTE ...
 INTO r` and `RETURNING ... INTO r`, its fields named as the query names
 its columns (`r.count` after `SELECT count(*) INTO r`), NULLs when there
 is no row. A record that `SELECT * INTO` or `RETURNING * INTO` fill
-from one table takes that table's row type. `RETURN` casts its value to
-the function's type, as an assignment does (`RETURN r.id` of an integer
-in a function that returns text). As in PostgreSQL, a record read
+from one table takes that table's row type. A record alone is its row
+(`r::text`, `to_jsonb(r)`, `r IS NULL`), and so is a FOR loop's row.
+`RETURN` casts its value to the function's type, as an assignment does
+(`RETURN r.id` of an integer in a function that returns text).
+
+An assignment (`:=`, `SELECT ... INTO`, a default, `FETCH`) converts a
+value of another type as PostgreSQL's PL/pgSQL does, where SQL/PSM's
+store assignment refuses it: `t := 5` into a text variable, `n := '8'`
+into an integer one, a record into a text variable as its text.
+`SELECT ... INTO` fills its targets in order: a target past the
+query's columns is NULL, and a column past the targets is not used. A
+variable of a composite type takes a row field by field the same way,
+from `:=`, a default or `SELECT ... INTO`. As in PostgreSQL, a record
+read
 before it is assigned fails with 55000, a field it has not with 42703
 (here as the function is made, as dsadb compiles the body then), and a
 record in a list of targets with 42601. A record keeps the columns of
@@ -557,9 +568,9 @@ the row the statements that read it were compiled for: one that takes a
 row of other columns after a statement read it is refused (0A000),
 where PostgreSQL plans the statements again. Not done yet: INOUT
 parameters of a function, a function's row in a select list (`SELECT
-pair(1)`), assigning a record's field (`r.x := 1`), a whole record as a
-value (`row_to_json(r)`, `r IS NULL`), and cursor arguments and `OPEN
-... FOR`.
+pair(1)`), assigning a record's field (`r.x := 1`), a composite
+variable that was never assigned reads as a row of NULLs rather than
+NULL, and cursor arguments and `OPEN ... FOR`.
 
 ### Functions that change data
 

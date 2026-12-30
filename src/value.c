@@ -35,6 +35,8 @@ db_status_t db_aggregate_type(db_t *db, db_aggregate_kind_t kind, int result,
     if (kind == AGG_ARRAY_AGG || kind == AGG_COLLECT) {
         if (db_is_collection(result) || result == DB_PAIR)
             return db_fail(db, DB_TYPE, offset, "a collection's elements cannot be collections");
+        if (result == DB_RECORD)
+            return db_fail_state(db, "0A000", DB_UNSUPPORTED, offset, "arrays of composite types are not supported");
         *out = (kind == AGG_ARRAY_AGG ? DB_ARRAY : DB_MULTISET) + (result == DB_UNKNOWN ? DB_NULL : result);
         return DB_OK;
     }

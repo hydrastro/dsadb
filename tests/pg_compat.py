@@ -4076,6 +4076,100 @@ def composite_types(dsadb, cli, work):
     db.close()
 
 
+def composite_routines(dsadb):
+    """Composite values in changes, rows and routines, as PostgreSQL 17
+    has them: SET c.f = v in UPDATE, ON CONFLICT and MERGE (two fields of
+    one column in one SET), a FROM item's whole row (t, t.* in an
+    expression) of its row type, a table's row type as a CAST names it,
+    functions that return or take a composite type (SQL and PL/pgSQL;
+    f(x) in FROM gives its fields), and PL/pgSQL variables of a composite
+    or a table's row type, or records, alone."""
+    db = dsadb.connect()
+    case(db, "CREATE TYPE pair AS (a integer, b text)", [])
+    case(db, "CREATE TABLE ct (id integer PRIMARY KEY, p pair, q pair, n text)", [])
+    case(db, "INSERT INTO ct VALUES (1, ROW(1, 'x'), NULL, 'one'), (2, NULL, ROW(5, 'v'), NULL)", [])
+    case(db, "UPDATE ct SET p.b = 'w' WHERE id = 1", [])
+    case(db, "UPDATE ct SET p.a = 7 WHERE id = 2", [])
+    case(db, "SELECT id, p::text, q::text FROM ct ORDER BY id", [(1, "(1,w)", None), (2, "(7,)", "(5,v)")])
+    case(db, "UPDATE ct SET p.a = (p).a + 1, p.b = 'both', q.a = 9 WHERE id = 1", [])
+    case(db, "SELECT id, p::text, q::text FROM ct ORDER BY id", [(1, "(2,both)", "(9,)"), (2, "(7,)", "(5,v)")])
+    case(db, "UPDATE ct SET p.z = 1",
+         'cannot assign to field "z" of column "p" because there is no such column in data type pair')
+    case(db, "UPDATE ct SET id.z = 1",
+         'cannot assign to field "z" of column "id" because its type integer is not a composite type')
+    case(db, "INSERT INTO ct VALUES (1, ROW(0, 'c'), NULL, NULL) ON CONFLICT (id) DO UPDATE SET q.b = (excluded.p).b",
+         [])
+    case(db, "MERGE INTO ct t USING (VALUES (2, 'merged')) s (k, v) ON t.id = s.k "
+             "WHEN MATCHED THEN UPDATE SET p.b = s.v", [])
+    case(db, "SELECT id, p::text, q::text FROM ct ORDER BY id",
+         [(1, "(2,both)", "(9,c)"), (2, "(7,merged)", "(5,v)")])
+    # Whole rows.
+    case(db, "SELECT ct::text FROM ct ORDER BY id", [('(1,"(2,both)","(9,c)",one)',), ('(2,"(7,merged)","(5,v)",)',)])
+    case(db, "SELECT (ct.*)::text FROM ct WHERE id = 2", [('(2,"(7,merged)","(5,v)",)',)])
+    case(db, "SELECT (ct).n, ((ct).p).b, pg_typeof(ct)::text FROM ct ORDER BY id",
+         [("one", "both", "ct"), (None, "merged", "ct")])
+    case(db, "SELECT to_jsonb(ct) FROM ct WHERE id = 1",
+         [('{"n": "one", "p": {"a": 2, "b": "both"}, "q": {"a": 9, "b": "c"}, "id": 1}',)])
+    case(db, "SELECT x::text, pg_typeof(x)::text FROM (SELECT 1 AS a, 'q' AS b) x", [("(1,q)", "record")])
+    case(db, "SELECT (SELECT q FROM (SELECT 1, 'f') AS q)::text", [("(1,f)",)])
+    case(db, "SELECT a.id FROM ct a JOIN ct b ON a = b ORDER BY 1", [(1,), (2,)])
+    case(db, "SELECT count(DISTINCT ct) FROM ct WHERE ct IS NOT NULL", [(1,)])
+    case(db, "UPDATE ct SET n = 'uno' WHERE id = 1 RETURNING ct::text", [('(1,"(2,both)","(9,c)",uno)',)])
+    # Functions.
+    case(db, "CREATE FUNCTION mkpair(x integer) RETURNS pair LANGUAGE sql AS $$ SELECT x, 'f'::text $$", [])
+    case(db, "CREATE FUNCTION mkq(x integer) RETURNS pair LANGUAGE sql AS $$ SELECT x, 'q' FROM ct LIMIT 1 $$", [])
+    case(db, "CREATE FUNCTION f2(x integer) RETURNS pair LANGUAGE sql AS $$ SELECT ROW(x, 'g')::pair $$", [])
+    case(db, "CREATE FUNCTION f5(v pair) RETURNS integer LANGUAGE sql AS $$ SELECT (v).a * 10 $$", [])
+    case(db, "CREATE FUNCTION f9(v pair) RETURNS text LANGUAGE sql RETURN v.b", [])
+    case(db, "SELECT mkpair(5)::text, (mkpair(6)).b, pg_typeof(mkpair(1))::text, mkq(3)::text, f2(4)::text",
+         [("(5,f)", "f", "pair", "(3,q)", "(4,g)")])
+    case(db, "SELECT f5(p), f9(p) FROM ct ORDER BY id", [(20, "both"), (70, "merged")])
+    case(db, "SELECT * FROM mkpair(7)", [(7, "f")])
+    case(db, "SELECT m.b, m.a FROM mkpair(8) m", [("f", 8)])
+    case(db, "SELECT * FROM mkpair(9) AS m (x, y)", [(9, "f")])
+    case(db, "SELECT * FROM mkpair(10) WITH ORDINALITY", [(10, "f", 1)])
+    case(db, "SELECT ct.id, m.* FROM ct, mkpair(ct.id * 10) m ORDER BY 1", [(1, 10, "f"), (2, 20, "f")])
+    case(db, "CREATE FUNCTION p1(x integer) RETURNS pair LANGUAGE plpgsql AS $$ DECLARE r pair; "
+             "BEGIN r := ROW(x, 'pl'); RETURN r; END $$", [])
+    case(db, "CREATE FUNCTION p2(k integer) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r pair; "
+             "BEGIN SELECT (p).* INTO r FROM ct WHERE id = k; RETURN (r).b || r.a; END $$", [])
+    case(db, "CREATE FUNCTION p3(k integer) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r ct; "
+             "BEGIN SELECT * INTO r FROM ct WHERE id = k; RETURN r.n || r.id; END $$", [])
+    case(db, "CREATE FUNCTION p4(v pair) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN v.b; END $$", [])
+    case(db, "SELECT p1(4)::text, (p1(5)).b, p2(2), p3(1), p4(ROW(3, 'arg')::pair)",
+         [("(4,pl)", "pl", "merged7", "uno1", "arg")])
+    case(db, "ALTER TYPE pair ADD VALUE 'x'", "pair is not an enum")
+    # A table's row type: CAST names it, its hidden columns (an index's
+    # expression) no field.
+    case(db, "CREATE TABLE ex (id integer PRIMARY KEY, n text)", [])
+    case(db, "CREATE INDEX ex_lower ON ex (lower(n))", [])
+    case(db, "INSERT INTO ex VALUES (1, 'One')", [])
+    case(db, "ALTER TABLE ex ADD COLUMN z integer DEFAULT 7", [])
+    case(db, "SELECT (ROW(2, 'x', 3)::ex)::text, ('(3,y,)'::ex).n, pg_typeof(ROW(2, 'x', 3)::ex)::text",
+         [("(2,x,3)", "y", "ex")])
+    case(db, "SELECT ex::text, (ex).z, to_jsonb(ex)::text FROM ex", [("(1,One,7)", 7, '{"n": "One", "z": 7, "id": 1}')])
+    case(db, "SELECT * FROM (SELECT (ROW(2, 'x', 3)::ex).*) q", [(2, "x", 3)])
+    case(db, "SELECT ROW(2)::ex", "cannot cast type record to ex")
+    case(db, "SELECT CAST(1 AS ex)", "cannot cast type integer to ex")
+    case(db, "CREATE FUNCTION e3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r ex; BEGIN r := ROW(5, 'five', 6); "
+             "RETURN r::text || r.n || to_jsonb(r)::text || pg_typeof(r)::text; END $$", [])
+    case(db, "SELECT e3()", [('(5,five,6)five{"n": "five", "z": 6, "id": 5}ex',)])
+    # The rows of queries and WITH: their fields named as their columns.
+    case(db, "SELECT (x).a, (x).b, pg_typeof(x)::text FROM (SELECT 1 AS a, 'q' AS b) x", [(1, "q", "record")])
+    case(db, "WITH w AS (SELECT 1 AS a, 'q' AS b) SELECT to_jsonb(w)::text, (w).a FROM w", [('{"a": 1, "b": "q"}', 1)])
+    case(db, "SELECT (y.ex).id, (y.ex).n FROM (SELECT ex FROM ex) y", [(1, "One")])
+    case(db, "SELECT (x).z FROM (SELECT 1 AS a) x", 'column "z" not found in data type record')
+    # Record variables alone, a FOR loop's row too.
+    case(db, "CREATE FUNCTION w1() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; t text := ''; BEGIN "
+             "SELECT id, n INTO r FROM ex; t := r::text || to_jsonb(r)::text || (r IS NULL)::text; "
+             "FOR r IN SELECT id * 2 AS d FROM ex LOOP t := t || r::text; END LOOP; RETURN t; END $$", [])
+    case(db, "SELECT lower(w1())", [('(1,one){"n": "one", "id": 1}false(2)',)])
+    # No arrays of composite types yet.
+    case(db, "SELECT array_agg(x) FROM (SELECT 1 AS a) x", "arrays of composite types are not supported")
+    case(db, "SELECT ARRAY[ROW(1, 'x')]", "arrays of composite types are not supported")
+    case(db, "SELECT ARRAY(SELECT x FROM (SELECT 1 AS a) x)", "arrays of composite types are not supported")
+
+
 def column_changes_after_rows(dsadb, work):
     """A migration's transaction: add a column, fill it, then SET NOT NULL
     and the defaults, after the table's rows changed, as PostgreSQL
@@ -4390,6 +4484,7 @@ def main():
         drop_dependents(dsadb, work)
         column_changes_after_rows(dsadb, work)
         composite_types(dsadb, cli, work)
+        composite_routines(dsadb)
         integrity_errors(dsadb, cli, work)
         added_column_constraints(dsadb)
         serial_columns(dsadb, work)

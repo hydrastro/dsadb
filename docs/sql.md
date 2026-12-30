@@ -4065,11 +4065,46 @@ uses (2BP01, with the column in the detail). The errors are
 PostgreSQL 17's. Live databases, snapshots and dumps keep the types,
 the columns and their values.
 
-Not yet: arrays of composite types (0A000), assigning one field
-(`UPDATE t SET p.b = ...`), a table's row as a value (`SELECT t FROM
-t`), functions that return a composite type, `ALTER TYPE ... ADD
-ATTRIBUTE`, domains over composite types and `DROP TYPE ... CASCADE`.
-tests/pg_compat.py compares the behaviour with PostgreSQL 17.
+```sql
+UPDATE ct SET p.b = 'w', p.a = (p).a + 1 WHERE id = 1;   -- fields of p
+SELECT ct FROM ct;                                  -- each row as a record
+SELECT (ct.*)::text, pg_typeof(ct) FROM ct;         -- (1,"(2,w)"), ct
+CREATE FUNCTION mkpair(x integer) RETURNS pair LANGUAGE sql
+    AS $$ SELECT x, 'f'::text $$;
+SELECT * FROM mkpair(7);                            -- the columns a and b
+CREATE FUNCTION tag(v pair) RETURNS text LANGUAGE sql RETURN v.b;
+```
+
+`SET c.f = value` assigns one field of a composite column, in UPDATE,
+INSERT ... ON CONFLICT DO UPDATE and MERGE. The other fields keep
+their values, and several fields of one column can be set at once.
+A FROM item's name where a value goes, or `t.*` inside an expression,
+is that item's row as a record (PostgreSQL's whole-row reference). A
+table's row record has the table's row type, so `(t).c`,
+`pg_typeof(t)` and `to_jsonb(t)` know its columns. A query's or a
+WITH query's row has fields named as its columns (`(x).a`), and
+`pg_typeof` calls it `record`.
+
+Each table has a row type of its columns, as in PostgreSQL: CAST
+names it (`ROW (2, 'x')::t`, `'(2,x)'::t`), and so do PL/pgSQL
+variables of it. A column that an index on an expression keeps is no
+field. A table's row type is not yet a column type.
+
+Functions return and take composite types. A LANGUAGE sql body's
+last query makes the row from its columns. In FROM, such a function
+gives one column for each field, with `WITH ORDINALITY` and column
+aliases too. `v.f` and `(v).f` read a field of a parameter. In
+PL/pgSQL, a variable can be of a composite type or of a table's row
+type (`DECLARE r pair;`, `DECLARE r t;`, with a default too). Its
+fields are `r.f`, `r := value` assigns it, and `SELECT ... INTO r`
+fills it. A bare `SELECT expression` body is now run as the
+expression alone, with no query.
+
+Not yet: arrays of composite types (0A000 from `ARRAY[ROW (...)]`,
+`ARRAY (query)` and `array_agg`), `ALTER TYPE ... ADD ATTRIBUTE` and
+the other attribute changes (0A000), domains over composite types and
+`DROP TYPE ... CASCADE`. tests/pg_compat.py compares the behaviour
+with PostgreSQL 17.
 
 ## Vectors
 

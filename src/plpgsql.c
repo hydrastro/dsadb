@@ -367,6 +367,58 @@ static void put_name(pl_t *pl, const char *side, const char *name)
     put(pl, "\"");
 }
 
+/* n bytes of a name in double quotes, quotes doubled. */
+static void put_quoted(pl_t *pl, const char *name, size_t n)
+{
+    size_t i;
+    put(pl, "\"");
+    for (i = 0; i < n; i++) put_n(pl, name[i] == '"' ? "\"\"" : name + i, 1 + (name[i] == '"'));
+    put(pl, "\"");
+}
+
+/* A catalog key (name or schema.name) as a quoted, qualified name. */
+static void put_key(pl_t *pl, const char *key)
+{
+    const char *dot;
+    dot = strchr(key, '.');
+    if (dot) {
+        put_quoted(pl, key, (size_t)(dot - key));
+        put(pl, ".");
+        key = dot + 1;
+    }
+    put_quoted(pl, key, strlen(key));
+}
+
+/* Whether a row type's fields are a composite type's (CREATE TYPE AS),
+ * not a table's. */
+static int composite_rowtype(const pl_t *pl, const db_table_t *t)
+{
+    db_table_t **entry;
+    const char *key;
+    key = t->name;
+    entry = (db_table_t **)ds_rh_map_get(&pl->db->catalog, &key);
+    return entry && db_is_composite(*entry);
+}
+
+/* Whether a row type is a table's that CAST names (a view's is not). */
+static int table_rowtype(pl_t *pl, const db_table_t *t)
+{
+    return db_composite_shape(pl->db, t->name) == t;
+}
+
+static size_t table_width(const db_table_t *t);
+static const char *table_column(const db_table_t *t, size_t i);
+
+/* The fields "r.c" of a variable r of a row type, a list. */
+static void put_targets_of(pl_t *pl, const char *name, const db_table_t *t)
+{
+    size_t i;
+    for (i = 0; i < table_width(t); i++) {
+        if (i) put(pl, ", ");
+        put_name(pl, name, table_column(t, i));
+    }
+}
+
 static void put_literal(pl_t *pl, const char *text)
 {
     put(pl, "'");
@@ -565,12 +617,23 @@ static size_t put_rowtype_token(pl_t *pl, size_t k, size_t to, const db_table_t 
         put_name(pl, name, field);
         return 3;
     }
-    put(pl, "ROW(");
-    for (i = 0; i < table_width(t); i++) {
-        if (i) put(pl, ", ");
-        put_name(pl, name, table_column(t, i));
+    {
+        /* r alone: the ROW of its fields, of r's row type when CAST names
+         * it (so (r).f reads a field, and its fields have their names). */
+        int typed;
+        typed = composite_rowtype(pl, t) || table_rowtype(pl, t);
+        put(pl, typed ? "CAST(ROW(" : "ROW(");
+        for (i = 0; i < table_width(t); i++) {
+            if (i) put(pl, ", ");
+            put_name(pl, name, table_column(t, i));
+        }
+        put(pl, ")");
+        if (typed) {
+            put(pl, " AS ");
+            put_key(pl, t->name);
+            put(pl, ")");
+        }
     }
-    put(pl, ")");
     return 1;
 }
 
@@ -761,14 +824,25 @@ static const db_table_t *var_rowtype(const pl_t *pl, size_t k)
     return NULL;
 }
 
+/* A row type's fields: a composite type's, or a table's visible columns. */
 static size_t table_width(const db_table_t *t)
 {
-    return ds_vec_size((ds_vec_t *)&t->columns);
+    return db_field_count(t);
+}
+
+static const db_column_t *table_field(const db_table_t *t, size_t i)
+{
+    const db_column_t *c;
+    size_t at;
+    at = 0;
+    do c = db_field_next(t, &at);
+    while (c && i--);
+    return c;
 }
 
 static const char *table_column(const db_table_t *t, size_t i)
 {
-    return ((const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i))->name;
+    return table_field(t, i)->name;
 }
 
 /* The table or view [schema.]name at token k names (the default schema
@@ -805,6 +879,7 @@ static const db_table_t *table_named(pl_t *pl, size_t k, size_t *end, int qualif
     for (i = 0; i < 2; i++) {
         if (!keys[i]) continue;
         found = (db_table_t **)ds_rh_map_get(&pl->db->catalog, &keys[i]);
+        if (found && qualified == 2 && db_is_composite(*found)) return db_composite_shape(pl->db, (*found)->name);
         if (found && !(*found)->sequence && !db_is_function(*found) && !db_is_trigger(*found) &&
             !db_is_domain(*found) && !db_is_assertion(*found) && !db_is_schema(*found) && !db_is_module(*found))
             return *found;
@@ -817,13 +892,14 @@ static const db_table_t *find_table(pl_t *pl, size_t k, size_t *end)
     return table_named(pl, k, end, 1);
 }
 
-/* A column's type as a declaration writes it: its domain's base type. */
+/* A column's type as a declaration writes it: its domain's base type, a
+ * composite type's name. */
 static void put_column_type(pl_t *pl, const db_column_t *column)
 {
     db_sql_text_t b;
     db_column_t base;
     base = *column;
-    base.domain = NULL;
+    if (base.type != DB_RECORD) base.domain = NULL;
     memset(&b, 0, sizeof(b));
     b.db = pl->db;
     db_sql_column_type(&b, &base);
@@ -832,19 +908,42 @@ static void put_column_type(pl_t *pl, const db_column_t *column)
     db_free(pl->db, b.data);
 }
 
-/* A variable of a row type: its fields "r.c" declared, one a column. */
-static void declare_rowtype(pl_t *pl, size_t k, const db_table_t *t)
+/* A variable of a row type: its fields "r.c" declared, one a column. A
+ * composite type's variable also has "r.", of the type: the whole value
+ * its default (the tokens from to to, if any) or an assignment computes
+ * once (routine.c fills it as PL/pgSQL does), the fields then its. */
+static void declare_rowtype(pl_t *pl, size_t k, const db_table_t *t, size_t from, size_t to)
 {
     char name[64];
     size_t i;
+    int composite;
     declare_var(pl, k, 2);
     if (pl->nvars && pl->record[pl->nvars - 1] == 2) pl->rowtype[pl->nvars - 1] = t;
     name_of(pl, k, name, sizeof(name));
+    composite = composite_rowtype(pl, t);
+    if (composite) {
+        put(pl, "DECLARE ");
+        put_name(pl, name, "");
+        put(pl, " ");
+        put_key(pl, t->name);
+        if (from < to) {
+            put(pl, " DEFAULT (");
+            put_span(pl, from, to);
+            put(pl, ")");
+        }
+        put(pl, ";\n");
+    }
     for (i = 0; i < table_width(t); i++) {
         put(pl, "DECLARE ");
         put_name(pl, name, table_column(t, i));
         put(pl, " ");
-        put_column_type(pl, (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i));
+        put_column_type(pl, table_field(t, i));
+        if (composite && from < to) {
+            put(pl, " DEFAULT (");
+            put_name(pl, name, "");
+            put(pl, ").");
+            put_quoted(pl, table_column(t, i), strlen(table_column(t, i)));
+        }
         put(pl, ";\n");
     }
 }
@@ -975,7 +1074,7 @@ static void declarations(pl_t *pl)
                 return;
             }
             if (!punct(pl, k, ';')) { unsupported(pl, k, "a row type variable takes no default"); return; }
-            declare_rowtype(pl, name, t);
+            declare_rowtype(pl, name, t, 0, 0);
             pl->at = k;
             expect_semi(pl);
             continue;
@@ -999,7 +1098,7 @@ static void declarations(pl_t *pl)
                 fail(pl, end + 1, "42703", "%TYPE names no column of the table");
                 return;
             }
-            column = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, c);
+            column = table_field(t, c);
             declare_var(pl, name, 0);
             put(pl, "DECLARE ");
             put_span(pl, name, name + 1);
@@ -1018,6 +1117,24 @@ static void declarations(pl_t *pl)
             continue;
         }
         if (i < k) { unsupported(pl, i, "%TYPE and %ROWTYPE name a table here"); return; }
+        {
+            /* A composite type, or a table's row type: its fields "r.c". */
+            const db_table_t *t;
+            size_t end;
+            t = table_named(pl, type, &end, 2);
+            if (t && end == k) {
+                /* A composite type's variable takes a default, as the
+                 * value's fields. */
+                semi = k;
+                if ((is(pl, k, "default") || op(pl, k, ":=") || op(pl, k, "=")) && composite_rowtype(pl, t))
+                    semi = scan_to(pl, k + 1, NULL, NULL);
+                if (!punct(pl, semi, ';')) { unsupported(pl, k, "a row type variable takes no default"); return; }
+                declare_rowtype(pl, name, t, semi > k ? k + 1 : 0, semi > k ? semi : 0);
+                pl->at = semi;
+                expect_semi(pl);
+                continue;
+            }
+        }
         if (k == type + 1 && is(pl, type, "record")) {
             /* A record filled from one table's rows only takes its row type. */
             char rname[64];
@@ -1026,7 +1143,7 @@ static void declarations(pl_t *pl)
             for (b = 0; b < pl->nbound && strcmp(pl->bound[b], rname); b++) {}
             semi = scan_to(pl, k, NULL, NULL);
             if (semi != k) { unsupported(pl, k, "a record variable takes no default"); return; }
-            if (b < pl->nbound && pl->bound_table[b]) declare_rowtype(pl, name, pl->bound_table[b]);
+            if (b < pl->nbound && pl->bound_table[b]) declare_rowtype(pl, name, pl->bound_table[b], 0, 0);
             else {
                 /* Any other: SQL/PSM's record here, the columns of the
                  * first row the function compiles for it (routine.c). */
@@ -1895,37 +2012,33 @@ static void cursor_statement(pl_t *pl)
     pl->at = semi + 1;
 }
 
-/* SELECT ... INTO [STRICT] t, ... ...: the first row, or NULLs. */
+/* SELECT ... INTO [STRICT] t, ... ...: the first row, or NULLs. One
+ * target takes the first column; more take the columns in order, a
+ * target past them NULL and a column past them unused (routine.c), as
+ * PostgreSQL's. */
 static void select_into(pl_t *pl, size_t k, size_t into, size_t semi)
 {
-    size_t t, targets[32][2], n, after, i, count;
-    int strict, record;
-    char column[48];
+    size_t t, targets[32][2], n, after;
+    int strict, record, single;
     t = into + 1;
     strict = is(pl, t, "strict");
     if (strict) t++;
     after = read_targets(pl, t, targets, 32, &n);
     if (pl->failed || !record_alone(pl, targets, n)) return;
     record = n == 1 && targets[0][1] == targets[0][0] + 1 && var_kind(pl, targets[0][0]) == 1;
-    count = record ? 2 : target_count(pl, targets, n);
-    put(pl, count == 1 && !strict && !pl->found ? "SET " : "SET (");
+    single = !record && target_count(pl, targets, n) == 1 && !strict && !pl->found;
+    put(pl, single ? "SET " : "SET (");
+    if (strict || pl->found) put(pl, "\"found rows\", ");
     put_targets(pl, targets, n);
-    if (strict || pl->found) put(pl, ", \"found rows\"");
-    put(pl, count == 1 && !strict && !pl->found ? " = (SELECT \"into\".\"1\"" : ") = (SELECT \"into\".*");
-    if (strict || pl->found) put(pl, ", COUNT(*) OVER ()");
+    put(pl, single ? " = (SELECT \"into\".\"1\"" :
+        strict || pl->found ? ") = (SELECT COUNT(*) OVER (), \"into\".*" : ") = (SELECT \"into\".*");
     put(pl, " FROM (");
     put_span(pl, k, into);
     if (after < semi) {
         put(pl, " ");
         put_span(pl, after, semi);
     }
-    /* A record takes the columns as the query names them. */
-    put(pl, record ? ") AS \"into\"" : ") AS \"into\" (");
-    for (i = 0; !record && i < count; i++) {
-        sprintf(column, "%s\"%lu\"", i ? ", " : "", (unsigned long)i + 1);
-        put(pl, column);
-    }
-    put(pl, record ? " LIMIT 1);" : ") LIMIT 1);");
+    put(pl, single ? ") AS \"into\" (\"1\") LIMIT 1);" : ") AS \"into\" LIMIT 1);");
     if (strict || pl->found) put(pl, " SET \"found rows\" = COALESCE(\"found rows\", 0);");
     if (strict) {
         put(pl, " IF \"found rows\" = 0 THEN SET \"raise text\" = 'query returned no rows';");
@@ -2021,6 +2134,48 @@ static int assignment(pl_t *pl)
     if (!op(pl, k, ":=") && !op(pl, k, "=")) return 0;
     semi = scan_to(pl, k + 1, NULL, NULL);
     if (!punct(pl, semi, ';') || semi == k + 1) { syntax(pl, semi); return 1; }
+    if (k == pl->at + 1 && var_rowtype(pl, pl->at)) {
+        /* r := value, r of a composite type: the value as the type, once,
+         * then each field from it. */
+        const db_table_t *t;
+        char name[64];
+        size_t i;
+        t = var_rowtype(pl, pl->at);
+        name_of(pl, pl->at, name, sizeof(name));
+        if (!composite_rowtype(pl, t)) {
+            /* Of a table's row type: the value as it, in a query. */
+            if (!table_rowtype(pl, t)) {
+                unsupported(pl, pl->at, "assigning a whole row of this row type is not supported");
+                return 1;
+            }
+            put(pl, "SET (");
+            put_targets_of(pl, name, t);
+            put(pl, ") = (SELECT (\"into\".\"1\").* FROM (SELECT CAST((");
+            put_span(pl, k + 1, semi);
+            put(pl, ") AS ");
+            put_key(pl, t->name);
+            put(pl, ")) AS \"into\" (\"1\"));");
+            pl->at = semi + 1;
+            return 1;
+        }
+        put(pl, "SET ");
+        put_name(pl, name, "");
+        put(pl, " = (");
+        put_span(pl, k + 1, semi);
+        put(pl, "); SET (");
+        put_targets_of(pl, name, t);
+        put(pl, ") = (");
+        for (i = 0; i < table_width(t); i++) {
+            if (i) put(pl, ", ");
+            put(pl, "(");
+            put_name(pl, name, "");
+            put(pl, ").");
+            put_quoted(pl, table_column(t, i), strlen(table_column(t, i)));
+        }
+        put(pl, ");");
+        pl->at = semi + 1;
+        return 1;
+    }
     put(pl, "SET ");
     put_span(pl, pl->at, k);
     put(pl, " = ");

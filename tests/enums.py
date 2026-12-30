@@ -125,7 +125,7 @@ def rules(folder):
     fails(db, "SELECT * FROM paint WHERE c = m", "42883")
     # A composite type is no enumerated type (tests/pg_compat.py's composite_types).
     db.execute("CREATE TYPE pair AS (a INTEGER)")
-    fails(db, "ALTER TYPE pair ADD VALUE 'x'", "42804")
+    fails(db, "ALTER TYPE pair ADD VALUE 'x'", "42809")
     db.execute("DROP TYPE pair")
     fails(db, "CREATE TYPE dup AS ENUM ('a', 'a')", "42710")
     db.execute("DROP TABLE paint")
