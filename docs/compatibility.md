@@ -733,8 +733,8 @@ call's item, and a call inside another's arguments.
 `generate_series` reads the FROM items before it (`FROM t,
 generate_series(t.starts, t.ends, '1 day')`): its type is that of its
 bounds once theirs are known, dates and timestamps too, a BIGINT bound
-or step making a BIGINT series and a text step an interval, as in
-PostgreSQL.
+or step making a BIGINT series, a NUMERIC one a NUMERIC series and a
+text step an interval, as in PostgreSQL.
 
 STRING_TO_TABLE, REGEXP_SPLIT_TO_TABLE, REGEXP_MATCHES and
 GENERATE_SUBSCRIPTS(array, dimension [, reverse]) are FROM items too,

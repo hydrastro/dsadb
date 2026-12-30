@@ -458,9 +458,12 @@ for `BOOL_OR`.
 `GENERATE_SERIES(start, stop[, step])` and `GENERATE_DATES(start, stop[, days])`
 stream a single INTEGER or DATE column named `value` as the first FROM source.
 The stop is inclusive. A negative step walks backwards, NULL produces an empty
-series, and zero raises a range error. Bounds can contain arguments bound with
+series, and zero is PostgreSQL's 22023. Bounds can contain arguments bound with
 the C API. Add `WITH ORDINALITY` for a one-based BIGINT column. An alias can
-rename either column.
+rename either column. A BIGINT bound or step makes a BIGINT series, and a
+NUMERIC one a NUMERIC series, as in PostgreSQL: the start as it is, then
+each value the last plus the step, with the larger of their scales
+(`generate_series(1.0, 2.0, 0.25)` gives 1.0, 1.25, 1.50, 1.75, 2.00).
 
 ```sql
 SELECT day, n

@@ -12198,12 +12198,49 @@ static int interval_sign(const db_value_t *v)
  * as many times as it is within the bound; before an infinite bound, the
  * end of the years a datetime has is an error, as PostgreSQL's (later)
  * is. */
+/* GENERATE_SERIES of NUMERIC bounds or step (PostgreSQL's numeric
+ * series): the start as it is, then each value the last plus the step,
+ * with the larger of their scales. */
+static db_status_t start_numeric_series(db_stmt_t *s, db_series_t *g)
+{
+    db_value_t v[3], zero;
+    db_status_t rc;
+    size_t i;
+    int empty;
+    empty = 0;
+    db_value_clear(&v[2]);
+    v[2].type = DB_INTEGER;
+    v[2].u.basic.integer = 1;
+    for (i = 0; i < 3 && g->program[i]; i++) {
+        rc = db_eval(s, g->program[i], NULL, &v[i]);
+        if (rc != DB_OK) return rc;
+        if (v[i].type == DB_NULL) empty = 1;
+        else if (!db_is_numeric(v[i].type) || v[i].type == DB_DOUBLE)
+            return db_fail(s->db, DB_TYPE, 0, "invalid series argument type");
+    }
+    g->done = empty;
+    if (empty) return DB_OK;
+    for (i = 0; i < 3; i++) db_widen(&v[i], DB_DECIMAL);
+    db_value_clear(&zero);
+    zero.type = DB_INTEGER;
+    db_widen(&zero, DB_DECIMAL);
+    g->direction = db_compare_values(&v[2], &zero);
+    if (!g->direction) return db_fail_state(s->db, "22023", DB_RANGE, 0, "step size cannot equal zero");
+    g->value = v[0];
+    g->limit = v[1];
+    g->interval = v[2];
+    g->done = g->direction > 0 ? db_compare_values(&g->value, &g->limit) > 0 :
+                                 db_compare_values(&g->value, &g->limit) < 0;
+    return DB_OK;
+}
+
 static db_status_t start_temporal_series(db_stmt_t *s, db_series_t *g)
 {
     db_value_t v[3], next;
     db_status_t rc;
     size_t i;
     int empty;
+    if (g->type == DB_DECIMAL) return start_numeric_series(s, g);
     empty = 0;
     db_value_clear(&v[2]);
     v[2].type = DB_INTEGER;

@@ -2965,6 +2965,38 @@ def select_list_calls(dsadb):
     db.close()
 
 
+def numeric_series(dsadb):
+    """generate_series of NUMERIC bounds or step, as PostgreSQL's: the
+    start as it is, then each value the last plus the step with the larger
+    of their scales; in FROM, in a select list, over a FROM item's columns
+    and after grouping."""
+    D = decimal.Decimal
+    db = dsadb.connect()
+    case(db, "SELECT * FROM generate_series(1.0, 2.0, 0.25)",
+         [(D("1.0"),), (D("1.25"),), (D("1.50"),), (D("1.75"),), (D("2.00"),)])
+    case(db, "SELECT generate_series(1.5, 3.5, 0.5)", [(D("1.5"),), (D("2.0"),), (D("2.5"),), (D("3.0"),), (D("3.5"),)])
+    case(db, "SELECT * FROM generate_series(1, 3.5)", [(D("1"),), (D("2"),), (D("3"),)])
+    case(db, "SELECT generate_series(1, 2, 0.333)", [(D("1"),), (D("1.333"),), (D("1.666"),), (D("1.999"),)])
+    case(db, "SELECT generate_series(5.5, 1, -1.25)", [(D("5.5"),), (D("4.25"),), (D("3.00"),), (D("1.75"),)])
+    case(db, "SELECT * FROM generate_series(1.5, 3) WITH ORDINALITY", [(D("1.5"), 1), (D("2.5"), 2)])
+    case(db, "SELECT x, generate_series(x, x + 1, 0.5) FROM (VALUES (1.5), (10.25)) t(x) ORDER BY 1, 2",
+         [(D("1.5"), D("1.5")), (D("1.5"), D("2.0")), (D("1.5"), D("2.5")), (D("10.25"), D("10.25")),
+          (D("10.25"), D("10.75")), (D("10.25"), D("11.25"))])
+    case(db, "SELECT t.x, g FROM (VALUES (1.5), (2.0)) t(x), generate_series(t.x, 3, 0.75) AS g ORDER BY 1, 2",
+         [(D("1.5"), D("1.5")), (D("1.5"), D("2.25")), (D("1.5"), D("3.00")), (D("2.0"), D("2.0")),
+          (D("2.0"), D("2.75"))])
+    case(db, "SELECT sum(g), count(*), min(g), max(g) FROM generate_series(0.01, 100, 0.01) AS g",
+         [(D("500050.00"), 10000, D("0.01"), D("100.00"))])
+    case(db, "SELECT generate_series(min(x), max(x), 0.5) FROM (VALUES (1.0), (2.0)) t(x)",
+         [(D("1.0"),), (D("1.5"),), (D("2.0"),)])
+    case(db, "SELECT generate_series(12345678901234567890.5, 12345678901234567892, 1)",
+         [(D("12345678901234567890.5"),), (D("12345678901234567891.5"),)])
+    case(db, "SELECT generate_series(1.5, NULL::numeric), generate_series(3, 1, 0.5)", [])
+    case(db, "SELECT generate_series(0.1, 0.3, 0.1) = 0.3", [(False,), (False,), (True,)])
+    case(db, "SELECT * FROM generate_series(1.5, 3.5, 0.0)", "step size cannot equal zero")
+    db.close()
+
+
 def array_sets(dsadb):
     """PostgreSQL's a @> b, a <@ b and a && b on arrays, as sets of their
     elements: NULL elements equal none, an empty array is in any other."""
@@ -5525,6 +5557,7 @@ def main():
         parenthesized_joins(dsadb)
         set_functions(dsadb)
         select_list_calls(dsadb)
+        numeric_series(dsadb)
         array_sets(dsadb)
         array_functions(dsadb)
         operators(dsadb)

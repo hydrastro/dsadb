@@ -8115,6 +8115,16 @@ void db_series_settle(db_stmt_t *s)
     size_t i;
     if (s->series->type == DB_UNKNOWN) s->series->type = DB_INTEGER;
     type = s->series->program[0]->type;
+    for (i = 0; s->series->type == DB_INTEGER && type != DB_DATE && db_zoneless(type) != DB_TIMESTAMP && i < 3 &&
+                s->series->program[i]; i++)
+        if (s->series->program[i]->type == DB_DECIMAL) {
+            /* A NUMERIC bound or step makes a NUMERIC series, as in
+             * PostgreSQL, stepped by value as a datetime's is. */
+            s->series->type = DB_DECIMAL;
+            ((db_column_t *)ds_vec_at(&s->table->columns, 0))->type = DB_DECIMAL;
+            s->series->temporal = 1;
+            return;
+        }
     if (s->series->type != DB_INTEGER || (type != DB_DATE && type != DB_TIMESTAMP && type != DB_TIMESTAMP_TZ)) {
         /* A BIGINT bound or step makes a BIGINT series, as in PostgreSQL. */
         for (i = 0; s->series->type == DB_INTEGER && i < 3 && s->series->program[i]; i++)
