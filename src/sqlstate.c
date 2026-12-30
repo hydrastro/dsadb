@@ -332,10 +332,11 @@ db_status_t db_violation(db_t *db, const char *sqlstate, const char *message, co
                          const db_table_t *t, const char *column, const char *detail)
 {
     db_fail_state(db, sqlstate, DB_CONSTRAINT, 0, message);
+    /* The names first, whole; the detail is cut to the room left. */
     put_field(&db->error, 'n', constraint, 1);
+    if (t) relation_fields(&db->error, t);
     put_field(&db->error, 'c', column, 1);
     put_field(&db->error, 'D', detail, 0);
-    if (t) relation_fields(&db->error, t);
     return DB_CONSTRAINT;
 }
 
@@ -367,6 +368,20 @@ static size_t cell_text(db_t *db, const db_value_t *v, char *out, size_t room)
     return n;
 }
 
+/* Text into out (room bytes) at *n, cut to leave keep bytes and the
+ * NUL after it; 0 when not a byte of it fits. */
+static int put_part(char *out, size_t room, size_t *n, const char *text, size_t keep)
+{
+    size_t m;
+    if (*n + keep + 1 >= room) return 0;
+    m = strlen(text);
+    if (m > room - 1 - keep - *n) m = room - 1 - keep - *n;
+    memcpy(out + *n, text, m);
+    *n += m;
+    out[*n] = '\0';
+    return 1;
+}
+
 void db_key_detail(db_t *db, const db_table_t *t, const size_t *columns, size_t count, const db_value_t *row,
                    const db_value_t *key, char *out, size_t room)
 {
@@ -374,22 +389,23 @@ void db_key_detail(db_t *db, const db_table_t *t, const size_t *columns, size_t 
     const db_column_t *c;
     char cell[96];
     if (room < 16) { if (room) out[0] = '\0'; return; }
-    strcpy(out, "Key (");
-    n = 5;
-    for (i = 0; i < count && n + 4 < room; i++) {
+    n = 0;
+    put_part(out, room, &n, "Key (", 1);
+    for (i = 0; i < count; i++) {
         c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, columns[i]);
-        n += (size_t)sprintf(out + n, "%s%.*s", i ? ", " : "", (int)(room - n - 4 > 63 ? 63 : room - n - 4), c->name);
+        /* The names whole, or no detail. */
+        if ((i && !put_part(out, room, &n, ", ", 4)) || n + strlen(c->name) + 4 >= room) {
+            out[0] = '\0';
+            return;
+        }
+        put_part(out, room, &n, c->name, 3);
     }
-    if (n + 4 >= room) { out[0] = '\0'; return; }
-    strcpy(out + n, ")=(");
-    n += 3;
-    for (i = 0; i < count && n + 2 < room; i++) {
-        if (i) { out[n++] = ','; out[n++] = ' '; }
+    put_part(out, room, &n, ")=(", 1);
+    for (i = 0; i < count; i++) {
         cell_text(db, row ? &row[columns[i]] : &key[i], cell, sizeof(cell));
-        n += (size_t)sprintf(out + n, "%.*s", (int)(room - n - 2), cell);
+        if ((i && !put_part(out, room, &n, ", ", 1)) || !put_part(out, room, &n, cell, 1)) break;
     }
-    if (n + 1 < room) out[n++] = ')';
-    out[n < room ? n : room - 1] = '\0';
+    put_part(out, room, &n, ")", 0);
 }
 
 void db_row_detail(db_t *db, const db_table_t *t, const db_value_t *row, char *out, size_t room)
@@ -398,17 +414,15 @@ void db_row_detail(db_t *db, const db_table_t *t, const db_value_t *row, char *o
     const db_column_t *c;
     char cell[96];
     if (room < 32) { if (room) out[0] = '\0'; return; }
-    strcpy(out, "Failing row contains (");
-    n = strlen(out);
-    for (i = k = 0; i < ds_vec_size((ds_vec_t *)&t->columns) && n + 3 < room; i++) {
+    n = 0;
+    put_part(out, room, &n, "Failing row contains (", 2);
+    for (i = k = 0; i < ds_vec_size((ds_vec_t *)&t->columns); i++) {
         c = (const db_column_t *)ds_vec_at((ds_vec_t *)&t->columns, i);
         if (db_hidden_column(c)) continue;
-        if (k++) { out[n++] = ','; out[n++] = ' '; }
         cell_text(db, &row[i], cell, sizeof(cell));
-        n += (size_t)sprintf(out + n, "%.*s", (int)(room - n - 3), cell);
+        if ((k++ && !put_part(out, room, &n, ", ", 2)) || !put_part(out, room, &n, cell, 2)) break;
     }
-    if (n + 2 < room) { out[n++] = ')'; out[n++] = '.'; }
-    out[n < room ? n : room - 1] = '\0';
+    put_part(out, room, &n, ").", 0);
 }
 
 db_status_t db_key_violation(db_t *db, const db_table_t *t, const char *name, const size_t *columns,

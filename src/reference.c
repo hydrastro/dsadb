@@ -604,7 +604,7 @@ static db_status_t child_violation(db_t *db, const db_foreign_key_t *fk, const d
     else sprintf(message, "insert or update violates foreign key constraint \"%.63s\"", fk->name);
     detail[0] = '\0';
     if (child && key && fk->parent) {
-        db_key_detail(db, child, fk->columns, fk->count, NULL, key, detail, sizeof(detail) - 96);
+        db_key_detail(db, child, fk->columns, fk->count, NULL, key, detail, sizeof(detail) - 100);
         if (detail[0])
             sprintf(detail + strlen(detail), " is not present in table \"%.63s\".", db_bare_name(fk->parent->name));
     }
@@ -621,7 +621,7 @@ static db_status_t parent_violation(db_t *db, const db_foreign_key_t *fk, const 
             "\"%.40s\"", fk->parent ? db_bare_name(fk->parent->name) : "", fk->name, db_bare_name(child->name));
     detail[0] = '\0';
     if (key && fk->parent) {
-        db_key_detail(db, fk->parent, fk->parent_columns, fk->count, NULL, key, detail, sizeof(detail) - 96);
+        db_key_detail(db, fk->parent, fk->parent_columns, fk->count, NULL, key, detail, sizeof(detail) - 100);
         if (detail[0])
             sprintf(detail + strlen(detail), " is still referenced from table \"%.63s\".", db_bare_name(child->name));
     }

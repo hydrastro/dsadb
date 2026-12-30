@@ -3793,6 +3793,21 @@ def integrity_errors(dsadb, cli, work):
           ("23505", 'duplicate key value violates unique constraint "d_u_key"', "Key (u)=(5) already exists.",
            "d_u_key", "d", "ie", None), "a deferred key at COMMIT")
     check(fails("SELECT 1 / 0")[2:], (None, None, None, None, None), "no fields for other errors")
+    # A long row or key: the detail is cut, the names kept whole.
+    db.execute("CREATE TABLE ie.w (a TEXT, b TEXT, c TEXT, d TEXT, e INTEGER CHECK (e > 0), PRIMARY KEY (a, b, c, d))")
+    for n in (7, 30, 31, 32, 33, 60, 300):
+        long = "x" * n
+        for e in (0, 1, 1):
+            try:
+                db.execute("INSERT INTO ie.w VALUES ('%s', '%s', '%s', '%s', %d)" % (long, long, long, long, e))
+                continue
+            except dsadb.Error as error:
+                got = error
+            check((got.constraint, got.table, got.schema), ("w_e_check" if e == 0 else "w_pkey", "w", "ie"),
+                  ("names kept", n, e))
+            check(got.detail.startswith("Failing row contains (" if e == 0 else "Key (a, b, c, d)=("), True,
+                  ("a detail", n, got.detail))
+            check(len(got.detail) < 192, True, ("a cut detail", n, len(got.detail)))
     script = "CREATE TABLE t (id INTEGER PRIMARY KEY);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\n"
     done = subprocess.run([cli], input=script.encode(), capture_output=True)
     check('violates unique constraint "t_pkey"\nDETAIL:  Key (id)=(1) already exists.\n' in done.stderr.decode(),
