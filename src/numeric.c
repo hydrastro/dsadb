@@ -106,6 +106,31 @@ static void divide(const magnitude_t *a, const magnitude_t *b, magnitude_t *q, m
     trim(q);
 }
 
+/* a times a small number k (k < 100), in place. */
+static void times_small(magnitude_t *a, unsigned k)
+{
+    unsigned v, carry;
+    int i;
+    carry = 0;
+    for (i = 0; i < a->n; i++) {
+        v = a->d[i] * k + carry;
+        a->d[i] = (unsigned char)(v % 10);
+        carry = v / 10;
+    }
+    while (carry) {
+        a->d[a->n++] = (unsigned char)(carry % 10);
+        carry /= 10;
+    }
+    trim(a);
+}
+
+/* A machine word's digits. */
+static void from_word(magnitude_t *a, unsigned long v)
+{
+    a->n = 0;
+    for (; v; v /= 10) a->d[a->n++] = (unsigned char)(v % 10);
+}
+
 int (db_is_wide)(int type) { return type == DB_BIGINT || type == DB_DECIMAL; }
 int (db_is_numeric)(int type) { return type == DB_INTEGER || db_is_wide(type) || type == DB_DOUBLE; }
 
@@ -366,23 +391,96 @@ db_status_t db_parse_double(db_t *db, const char *text, size_t size, size_t offs
     return db_double_value(db, parse_real(buffer), offset, out);
 }
 
+/* A digit of base (2, 8, 10 or 16), or -1. */
+static int base_digit(int c, int base)
+{
+    int v;
+    v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    return v < base ? v : -1;
+}
+
+/* An underscore between two digits of base at str[i] (SQL:2023 T662,
+ * PostgreSQL 16's input), which reads as nothing. */
+static int digit_break(const char *str, size_t size, size_t i, int base)
+{
+    return str[i] == '_' && i > 0 && i + 1 < size && base_digit((unsigned char)str[i + 1], base) >= 0 &&
+           (base_digit((unsigned char)str[i - 1], base) >= 0 ||
+            (base != 10 && i >= 2 && str[i - 2] == '0'));
+}
+
 db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
                             db_type_t type, size_t offset, db_value_t *out)
 {
-    magnitude_t a;
+    return db_parse_exact(db, str, size, negative, type, type == DB_DECIMAL, offset, out);
+}
+
+db_status_t db_parse_exact(db_t *db, const char *str, size_t size, int negative, db_type_t type, int exponents,
+                           size_t offset, db_value_t *out)
+{
+    magnitude_t a, d;
     size_t i;
-    int point, digits, scale, digit;
+    int point, digits, scale, digit, base;
+    long exponent;
     i = 0; a.n = point = digits = scale = 0;
     if (size && (str[0] == '-' || str[0] == '+')) { negative ^= str[0] == '-'; i++; }
-    for (; i < size; i++) {
-        if (str[i] == '.' && type == DB_DECIMAL && !point) { point = 1; continue; }
-        if (str[i] < '0' || str[i] > '9') break;
-        digits = 1; digit = str[i]-'0';
-        if (point && ++scale > DB_PRECISION) goto range;
-        if (a.n == DB_PRECISION) goto range;
-        shift(&a, 1);
-        if (!a.n && digit) a.n = 1;
-        a.d[0] = (unsigned char)digit;
+    base = 10;
+    if (i + 2 < size && str[i] == '0') {
+        /* 0x, 0o and 0b integers (SQL:2023 T661, PostgreSQL 16). */
+        base = str[i + 1] == 'x' || str[i + 1] == 'X' ? 16 : str[i + 1] == 'o' || str[i + 1] == 'O' ? 8 :
+               str[i + 1] == 'b' || str[i + 1] == 'B' ? 2 : 10;
+        if (base != 10) i += 2;
+    }
+    if (base != 10) {
+        for (; i < size; i++) {
+            if (digit_break(str, size, i, base)) continue;
+            digit = base_digit((unsigned char)str[i], base);
+            if (digit < 0) break;
+            digits = 1;
+            times_small(&a, (unsigned)base);
+            from_word(&d, (unsigned long)digit);
+            add(&a, &d);
+            if (a.n > DB_PRECISION) goto range;
+        }
+    } else {
+        for (; i < size; i++) {
+            if (str[i] == '.' && type == DB_DECIMAL && !point) { point = 1; continue; }
+            if (digits && digit_break(str, size, i, 10)) continue;
+            if (str[i] < '0' || str[i] > '9') break;
+            digits = 1; digit = str[i]-'0';
+            if (point && ++scale > DB_PRECISION) goto range;
+            if (a.n == DB_PRECISION) goto range;
+            shift(&a, 1);
+            if (!a.n && digit) a.n = 1;
+            a.d[0] = (unsigned char)digit;
+        }
+        if (digits && i + 1 < size && (str[i] == 'e' || str[i] == 'E') && exponents) {
+            /* PostgreSQL's numeric input: an exponent, which moves the scale. */
+            int minus, any;
+            i++;
+            minus = str[i] == '-';
+            if (str[i] == '-' || str[i] == '+') i++;
+            for (exponent = 0, any = 0; i < size; i++) {
+                if (any && digit_break(str, size, i, 10)) continue;
+                if (str[i] < '0' || str[i] > '9') break;
+                any = 1;
+                if (exponent < 1000) exponent = exponent * 10 + (str[i] - '0');
+            }
+            if (!any) digits = 0;
+            if (minus) exponent = -exponent;
+            if (scale - exponent < 0) {
+                if (a.n && a.n + exponent - scale > DB_PRECISION) goto range;
+                shift(&a, (int)(exponent - scale));
+                scale = 0;
+            } else if (scale - exponent > DB_PRECISION) {
+                /* Digits past a decimal's 38 places round away. */
+                int drop, up;
+                drop = (int)(scale - exponent) - DB_PRECISION;
+                up = drop <= a.n && a.d[drop - 1] >= 5;
+                shift(&a, -drop);
+                if (up) increment(&a);
+                scale = DB_PRECISION;
+            } else scale -= (int)exponent;
+        }
     }
     if (!digits || i != size) return db_fail(db, DB_TYPE, offset, "invalid exact numeric literal");
     if (type == DB_BIGINT && !fits_bigint(&a, negative)) goto range;
@@ -795,31 +893,6 @@ db_status_t db_average_add(db_t *db, db_average_t *avg, const db_value_t *value,
     memcpy(avg->digits, sum.d, (size_t)sum.n);
     avg->count++;
     return DB_OK;
-}
-
-/* a times a small number k (k < 100), in place. */
-static void times_small(magnitude_t *a, unsigned k)
-{
-    unsigned v, carry;
-    int i;
-    carry = 0;
-    for (i = 0; i < a->n; i++) {
-        v = a->d[i] * k + carry;
-        a->d[i] = (unsigned char)(v % 10);
-        carry = v / 10;
-    }
-    while (carry) {
-        a->d[a->n++] = (unsigned char)(carry % 10);
-        carry /= 10;
-    }
-    trim(a);
-}
-
-/* A machine word's digits. */
-static void from_word(magnitude_t *a, unsigned long v)
-{
-    a->n = 0;
-    for (; v; v /= 10) a->d[a->n++] = (unsigned char)(v % 10);
 }
 
 /* Words of 32 bits each, the most significant first, as digits. */

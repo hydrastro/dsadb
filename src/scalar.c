@@ -2203,11 +2203,12 @@ bad_boolean:
             args = &parsed;
         }
         if (args->type == DB_TEXT) {
-            status = db_parse_number(db,args->u.basic.text.data,args->u.basic.text.size,0,
-                                     DB_DECIMAL,ins->offset,&parsed);
-            if (status != DB_OK) return status;
+            /* An integer's text takes no exponent, as PostgreSQL's. */
+            status = db_parse_exact(db, args->u.basic.text.data, args->u.basic.text.size, 0, DB_DECIMAL,
+                                    target.type == DB_DECIMAL, ins->offset, &parsed);
+            if (status != DB_OK && status != DB_RANGE) return status;
             args = &parsed;
-            status = db_numeric_assign(db, &target, args, out);
+            if (status == DB_OK) status = db_numeric_assign(db, &target, args, out);
             if (status == DB_RANGE && (target.type == DB_INTEGER || target.type == DB_BIGINT)) {
                 /* PostgreSQL's words for its integer types' input. */
                 char message[200];

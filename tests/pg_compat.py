@@ -2334,6 +2334,46 @@ def numeric_statistics(dsadb):
            "double precision", "integer", "bigint")])
     db.close()
 
+
+def integer_input(dsadb):
+    """A string read as an exact number takes PostgreSQL 16's forms: 0x,
+    0o and 0b integers and underscores between digits, in casts, quoted
+    literals beside columns and inserts, with PostgreSQL's range errors;
+    a decimal's text takes an exponent; misplaced underscores and digits
+    of another base fail."""
+    db = dsadb.connect()
+    q = db.execute
+    case(db, "SELECT '0x1F'::int, '-0x1F'::int, '0X1f'::int, ' 0x1F '::int, '0o17'::int, '0O17'::int, "
+             "'0b101'::int, '0B101'::int, '+0x1F'::int, '+1_0'::int",
+         [(31, -31, 31, 31, 15, 15, 5, 5, 31, 10)])
+    case(db, "SELECT '1_000'::int, '1_000_000'::bigint, '-1_0'::smallint, '0x_1F'::int, '0x1_F'::int, "
+             "'0x7FFFFFFF'::int, '-0x80000000'::int, '0x7FFF'::smallint, '-0x8000'::smallint, "
+             "'0x7FFFFFFFFFFFFFFF'::bigint, '-0x8000000000000000'::bigint",
+         [(1000, 1000000, -10, 31, 31, 2147483647, -2147483648, 32767, -32768, 9223372036854775807,
+           -9223372036854775808)])
+    case(db, "SELECT '1_000'::numeric::text, '1_000.000_1'::numeric::text, '0x1F'::numeric::text, "
+             "'-0b11'::numeric::text, '1_0e1_0'::numeric::text, '1.50e1'::numeric::text, "
+             "'0xFFFFFFFFFFFFFFFFFFFF'::numeric::text, '0x00000000000000000000001'::int",
+         [("1000", "1000.0001", "31", "-3", "100000000000", "15.0", "1208925819614629174706175", 1)])
+    for sql in ("SELECT '1__000'::int", "SELECT '_1000'::int", "SELECT '1000_'::int", "SELECT '0x'::int",
+                "SELECT '0x1G'::int", "SELECT '0b102'::int", "SELECT '0o18'::int", "SELECT '0x1F.8'::numeric",
+                "SELECT '1_000'::float8"):
+        case(db, sql, "invalid")
+    for sql, want in (("SELECT '0x80000000'::int", 'value "0x80000000" is out of range for type integer'),
+                      ("SELECT '0x8000'::smallint", 'value "0x8000" is out of range for type smallint'),
+                      ("SELECT '0x8000000000000000'::bigint",
+                       'value "0x8000000000000000" is out of range for type bigint')):
+        case(db, sql, want)
+    case(db, "SELECT pg_input_is_valid('0x1F', 'integer'), pg_input_is_valid('1__0', 'integer'), "
+             "pg_input_is_valid('0b2', 'bigint')", [(True, False, False)])
+    q("CREATE TABLE z (i int, b bigint, n numeric, s smallint)")
+    q("INSERT INTO z VALUES ('0x1F', '0b101', '1_000.5', '-0x8000'), ('1_000', '0x7FFFFFFFFFFFFFFF', '0xFF', '0o17')")
+    case(db, "SELECT i, b, n::text, s FROM z ORDER BY i",
+         [(31, 5, "1000.5", -32768), (1000, 9223372036854775807, "255", 15)])
+    case(db, "SELECT count(*) FROM z WHERE i = '0x1F' OR i = '1_000'", [(2,)])
+    case(db, "INSERT INTO z (i) VALUES ('0x80000000')", "out of range")
+    db.close()
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -3318,6 +3358,7 @@ def main():
         before_trigger_writes(dsadb)
         smallint_types(dsadb)
         numeric_statistics(dsadb)
+        integer_input(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

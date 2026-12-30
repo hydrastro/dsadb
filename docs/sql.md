@@ -1137,6 +1137,16 @@ includes a newline are one literal. `U&'…'` (F393) accepts `\XXXX` and
 assigning an exact value with a fraction to INTEGER, SMALLINT or BIGINT
 rounds half away from zero, as DECIMAL already did.
 
+A string read as an exact number takes these forms too, as PostgreSQL
+16's input does: `CAST('0x1F' AS INTEGER)` is 31, `'-0o17'::bigint` is
+-15, `'0b101'` beside an INTEGER is 5 and `'1_000'::numeric` is 1000,
+in casts, quoted literals, parameters' text and COPY. A DECIMAL's text
+also takes an exponent, with underscores in it as well
+(`'1_0e1_0'::numeric`). An underscore must stand between digits (or just
+after the prefix); a DOUBLE's text takes neither form, as PostgreSQL's.
+A string past an integer type's range fails with PostgreSQL's words,
+`value "0x80000000" is out of range for type integer` (22003).
+
 `CREATE OR REPLACE VIEW` replaces a view's query and columns in one
 statement, journaled as a drop and a create; a view cannot be replaced by
 a definition that reads it, directly or through other views.

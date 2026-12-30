@@ -3699,6 +3699,9 @@ int db_is_wide(int type);
 void db_widen(db_value_t *value, int type);
 db_status_t db_parse_number(db_t *db, const char *str, size_t size, int negative,
                             db_type_t type, size_t offset, db_value_t *out);
+/* ... with an exponent or not: an integer type's text takes none. */
+db_status_t db_parse_exact(db_t *db, const char *str, size_t size, int negative, db_type_t type, int exponents,
+                           size_t offset, db_value_t *out);
 void db_bitwise(db_op_t op, const db_value_t *left, const db_value_t *right, db_value_t *out);
 size_t db_format_number(const db_value_t *value, char *out);
 db_status_t db_numeric_assign(db_t *db, const db_column_t *column,

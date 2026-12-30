@@ -151,6 +151,24 @@ db_status_t db_bytea_input(db_t *db, const char *s, size_t n, char *out, size_t 
     return DB_OK;
 }
 
+/* 0x1F, 0o17, 0b101 and 1_000 (PostgreSQL 16's integer input, SQL:2023
+ * T661 and T662): an INTEGER, a BIGINT, or past it a DECIMAL. */
+static db_status_t special_integer(db_t *db, const char *at, size_t size, int negative, size_t offset,
+                                   db_value_t *out)
+{
+    db_status_t status;
+    long v;
+    status = db_parse_number(db, at, size, negative, DB_BIGINT, offset, out);
+    if (status == DB_RANGE) status = db_parse_number(db, at, size, negative, DB_DECIMAL, offset, out);
+    if (status != DB_OK) return status;
+    if (out->type == DB_BIGINT && db_value_long(out, &v) && v >= DB_INTEGER_MIN && v <= DB_INTEGER_MAX) {
+        db_value_clear(out);
+        out->type = DB_INTEGER;
+        out->u.basic.integer = v;
+    }
+    return DB_OK;
+}
+
 /* A quoted string's value as type: a number reads as the literal it
  * spells, so '1.50' stays exact; other types as CAST reads text. */
 db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_value_t *out, size_t offset)
@@ -188,6 +206,14 @@ db_status_t db_untyped_value(db_t *db, const db_value_t *text, int type, db_valu
         while (end > at && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n' || end[-1] == '\r')) end--;
         negative = at < end && *at == '-';
         if (at < end && (*at == '-' || *at == '+')) at++;
+        if (type != DB_DOUBLE && end - at > 2 && at[0] == '0' && strchr("xXoObB", at[1]))
+            return special_integer(db, at, (size_t)(end - at), negative, offset, out);
+        if (type != DB_DOUBLE && memchr(at, '_', (size_t)(end - at))) {
+            /* 1_000: an exact number, as PostgreSQL 16 reads one. */
+            for (c = at; c < end && *c != '.' && *c != 'e' && *c != 'E'; c++) {}
+            if (c == end) return special_integer(db, at, (size_t)(end - at), negative, offset, out);
+            return db_parse_number(db, at, (size_t)(end - at), negative, DB_DECIMAL, offset, out);
+        }
         dot = exponent = digits = 0;
         for (c = at; c < end; c++) {
             if (*c >= '0' && *c <= '9') digits++;
