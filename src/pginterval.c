@@ -89,12 +89,23 @@ static int fits32(long v)
     return v >= I32_MIN && v <= I32_MAX;
 }
 
-/* Division toward zero, whatever the compiler's / does with negatives. */
+/* Division toward zero, whatever the compiler's / does with negatives
+ * (C89 may round a negative quotient either way), without negating a. */
 static long tdiv(long a, long b)
 {
-    long q;
-    q = (a < 0 ? -a : a) / (b < 0 ? -b : b);
-    return (a < 0) != (b < 0) ? -q : q;
+    long q, r;
+    q = a / b;
+    r = a % b;
+    if (r != 0 && (r < 0) != (a < 0)) q++;
+    return q;
+}
+
+/* a's remainder after division rounding down by b > 0: 0 to b - 1. */
+static long floor_rem(long a, long b)
+{
+    long r;
+    r = a % b;
+    return r < 0 ? r + b : r;
 }
 
 static long trem(long a, long b)
@@ -163,7 +174,7 @@ static void normalized(const db_value_t *v, long *days, long *micros)
     long months, d, t;
     db_pgi_of(v, &months, &d, &t);
     *days = months * DAYS_PER_MONTH + d + fdiv(t, USECS_PER_DAY);
-    *micros = t - fdiv(t, USECS_PER_DAY) * USECS_PER_DAY;
+    *micros = floor_rem(t, USECS_PER_DAY);
 }
 
 int db_pgi_compare(const db_value_t *a, const db_value_t *b)
@@ -1061,7 +1072,7 @@ db_status_t db_pgi_move(db_t *db, db_value_t *when, long months, long days, long
     if (micros) {
         long total;
         carry = fdiv(micros, USECS_PER_DAY);
-        total = (micros - carry * USECS_PER_DAY) + when->u.temporal.second * USECS_PER_SEC +
+        total = floor_rem(micros, USECS_PER_DAY) + when->u.temporal.second * USECS_PER_SEC +
                 when->u.temporal.microsecond;
         carry += fdiv(total, USECS_PER_DAY);
         total -= fdiv(total, USECS_PER_DAY) * USECS_PER_DAY;
