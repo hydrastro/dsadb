@@ -137,7 +137,7 @@ db_status_t db_copy_cell(db_t *db, const db_column_t *column,
         return db_fail(db, DB_TYPE, 0, "assigned value has wrong type");
     if (column->smallint && source->type == DB_INTEGER &&
         (source->u.basic.integer < -32768L || source->u.basic.integer > 32767L))
-        return db_fail(db, DB_RANGE, 0, "SMALLINT out of range");
+        return db_fail(db, DB_RANGE, 0, "smallint out of range");
     if (source->type == DB_BINARY) {
         /* Store assignment (9.2): excess X'00' octets are cut, anything
          * else is right truncation; BINARY(n) pads with X'00'. */

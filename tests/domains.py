@@ -507,7 +507,7 @@ def fixed(library):
         ("CREATE DOMAIN sm AS SMALLINT CHECK (VALUE <> 0)", []),
         ("CREATE DOMAIN money AS DECIMAL(6,2) DEFAULT 0.5", []),
         ("CREATE TABLE m (id INTEGER PRIMARY KEY, s sm, v money)", []),
-        ("INSERT INTO m VALUES (1, 40000, 1)", "SMALLINT"),
+        ("INSERT INTO m VALUES (1, 40000, 1)", "smallint out of range"),
         ("INSERT INTO m VALUES (1, 4, 1.236)", []),
         ("INSERT INTO m (id) VALUES (2)", []),
         ("SELECT CAST(v AS TEXT) FROM m ORDER BY id", [("1.24",), ("0.50",)]),

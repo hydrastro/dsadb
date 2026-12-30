@@ -725,8 +725,10 @@ UPDATE orders SET shipped = '2024-03-01 10:00:00' WHERE id IN ('7', '8');
 A quoted string with no type of its own takes the type of what it meets,
 as PostgreSQL's unknown-typed literals do: compared with a number,
 BOOLEAN, datetime or interval column or expression (=, <, IN, BETWEEN,
-and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number, or
-assigned to such a column in INSERT, UPDATE, upserts and DEFAULT. Beside
+and COALESCE, NULLIF, GREATEST, LEAST), in arithmetic with a number
+(also MOD, `&`, `|`, `#`, `<<` and `>>` with an integer), as a CASE
+result beside such results, or assigned to such a column in INSERT,
+UPDATE, upserts and DEFAULT. Beside a SMALLINT it is a SMALLINT. Beside
 `x = ANY (...)` or `x <> ALL (...)`, a string in PostgreSQL's array text
 (`'{1,2}'`) is an array of x's type, so `id = ANY ('{1,2}')` probes the
 key for each element; a parameter there wants that array. So it is
@@ -918,7 +920,8 @@ in simple and extended query modes. It starts a disposable server.
   (25P01, "there is no transaction in progress"); with `AND CHAIN` it is
   an error, as in PostgreSQL. The library itself refuses both.
 - Result columns are typed on the wire as PostgreSQL types them: `int2`
-  for SMALLINT (and its MIN and MAX), `int8` for COUNT, SUM of integers,
+  for SMALLINT and the expressions that keep it
+  ([SMALLINT](sql.md#smallint)), `int8` for COUNT, SUM of integers,
   ROW_NUMBER, RANK and DENSE_RANK (INTEGER inside the engine), `varchar`
   and `bpchar` with their declared lengths, and `numeric` with its
   precision and scale (none when unconstrained); binary results use the

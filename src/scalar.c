@@ -906,7 +906,11 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
         else if (op == OP_TRIM || op == OP_LTRIM || op == OP_RTRIM) *out = DB_TEXT;
         else *out = DB_INTEGER;
     } else if (op == OP_ANY_VALUES || op == OP_ALL_VALUES || op == OP_IN || op == OP_BETWEEN || op == OP_BETWEEN_SYMMETRIC) *out = DB_BOOLEAN;
-    else if (op == OP_NULLIF) *out = (int)args[0].u.basic.integer;
+    else if (op == OP_NULLIF) {
+        /* The first argument's type; a NULL's is the other's, as PostgreSQL resolves it. */
+        *out = (int)args[0].u.basic.integer;
+        if ((*out == DB_NULL || *out == DB_UNKNOWN) && ins->index == 2) *out = (int)args[1].u.basic.integer;
+    }
     else *out = type;
     return DB_OK;
 mismatch:
@@ -1427,9 +1431,11 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
     size_t i, start, end;
     int unknown, cmp;
     db_value_t lower, upper, trimmed;
+    const db_value_t *written;
     db_t *db;
     db = stmt->db;
     op = ins->op;
+    written = args;
     db_value_clear(out);
     if (ins->value.zone == DB_VARIADIC_LAST && db_variadic_op(op)) return spread_call(stmt, ins, args, out);
     if (reads_local_time(op))
@@ -1543,6 +1549,9 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         if (base < 0 || (size_t)base >= sizeof(names) / sizeof(names[0])) base = 0;
         out->type = DB_TEXT;
         out->u.basic.text.data = db_is_collection(type) ? arrays[base] : names[base];
+        /* A SMALLINT expression's, as db_check_program found it. */
+        if (ins->value.zone == DB_SMALL_RESULT && base == DB_INTEGER)
+            out->u.basic.text.data = db_is_collection(type) ? "smallint[]" : "smallint";
         out->u.basic.text.size = strlen(out->u.basic.text.data);
         return DB_OK;
     }
@@ -1859,7 +1868,7 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         if (r>(unsigned long)DB_INTEGER_MAX) goto numeric_range;
         out->type=DB_INTEGER; out->u.basic.integer=(long)r; return DB_OK;
 numeric_range:
-        return db_fail(db,DB_RANGE,ins->offset,"INTEGER result exceeds range");
+        return db_fail(db,DB_RANGE,ins->offset,"integer out of range");
     }
     if ((op == OP_SHIFT_LEFT || op == OP_SHIFT_RIGHT) && ins->result_type == DB_BOOLEAN)
         return db_inet_compare_op(db, op == OP_SHIFT_LEFT ? DB_INET_SUBNET : DB_INET_SUPERNET, &args[0], &args[1],
@@ -2195,6 +2204,17 @@ bad_boolean:
                                      DB_DECIMAL,ins->offset,&parsed);
             if (status != DB_OK) return status;
             args = &parsed;
+            status = db_numeric_assign(db, &target, args, out);
+            if (status == DB_RANGE && (target.type == DB_INTEGER || target.type == DB_BIGINT)) {
+                /* PostgreSQL's words for its integer types' input. */
+                char message[200];
+                sprintf(message, "value \"%.*s\" is out of range for type %s",
+                        written->u.basic.text.size > 100 ? 100 : (int)written->u.basic.text.size,
+                        written->u.basic.text.data,
+                        target.type == DB_BIGINT ? "bigint" : target.smallint ? "smallint" : "integer");
+                return db_fail(db, DB_RANGE, ins->offset, message);
+            }
+            return status;
         }
         return db_numeric_assign(db,&target,args,out);
     }

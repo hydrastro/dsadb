@@ -531,6 +531,15 @@ unsigned long db_numeric_hash(const db_value_t *v)
     return double_hash(digits_double(v, &a, neg, scale));
 }
 
+/* A value past c's range: PostgreSQL's words for its integer types. */
+static db_status_t assign_range(db_t *db, const db_column_t *c)
+{
+    if (c->type == DB_BIGINT) return db_fail(db, DB_RANGE, 0, "bigint out of range");
+    if (c->type == DB_INTEGER)
+        return db_fail(db, DB_RANGE, 0, c->smallint ? "smallint out of range" : "integer out of range");
+    return db_fail(db, DB_RANGE, 0, "numeric assignment outside column range");
+}
+
 /* Exact targets round a DOUBLE half away from zero, like ROUND. */
 static db_status_t assign_double(db_t *db, const db_column_t *c, const db_value_t *v, db_value_t *out)
 {
@@ -541,7 +550,7 @@ static db_status_t assign_double(db_t *db, const db_column_t *c, const db_value_
     int places;
     value = v->u.real;
     places = c->type == DB_DECIMAL ? c->scale : 0;
-    if (fabs(value) >= 1e38) return db_fail(db, DB_RANGE, 0, "numeric assignment outside column range");
+    if (fabs(value) >= 1e38) return assign_range(db, c);
     if (c->type == DB_DECIMAL && !c->precision) {
         /* Unconstrained: fifteen significant digits, as PostgreSQL turns
          * a double into numeric. */
@@ -629,7 +638,7 @@ db_status_t db_numeric_assign(db_t *db, const db_column_t *c,
     }
     return DB_OK;
 range:
-    return db_fail(db,DB_RANGE,0,"numeric assignment outside column range");
+    return assign_range(db, c);
 }
 
 db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
@@ -689,8 +698,9 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *x,
     while (scale && (r.n > DB_PRECISION || scale > DB_PRECISION) && (!r.n || !r.d[0])) {
         shift(&r,-1); scale--;
     }
-    if (r.n > DB_PRECISION || scale > DB_PRECISION ||
-        (type == DB_BIGINT && !fits_bigint(&r,neg)))
+    if (type == DB_BIGINT && (r.n > DB_PRECISION || !fits_bigint(&r,neg)))
+        return db_fail(db,DB_RANGE,offset,"bigint out of range");
+    if (r.n > DB_PRECISION || scale > DB_PRECISION)
         return db_fail(db,DB_RANGE,offset,"numeric arithmetic overflow");
     pack(out,type,&r,neg,scale);
     return DB_OK;

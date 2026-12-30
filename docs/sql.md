@@ -99,7 +99,7 @@ while type and NOT NULL errors still abort the statement. DEFAULT VALUES applies
 | `BIGINT` | Signed 64-bit integer, including either endpoint. |
 | `DECIMAL(p,s)` | Exact decimal with 1–38 digits and scale 0–p. |
 | `DOUBLE PRECISION`, `FLOAT`, `REAL` | Finite IEEE 754 binary64. |
-| `SMALLINT` | Signed integers from −32768 to 32767, stored in two bytes in snapshots and WAL. Arithmetic uses the engine's checked 32-bit INTEGER operations. |
+| `SMALLINT` | Signed integers from −32768 to 32767, stored in two bytes in snapshots and WAL. A type of its own in expressions ([below](#smallint)). |
 
 Character widths range from 1 through 2147483647, subject to the connection's
 memory budget. Text columns all use the public `DB_TEXT` vector type.
@@ -110,6 +110,30 @@ VARCHAR and TEXT operands retain their trailing spaces. Thus a CHAR(3) value
 containing `'A  '` compares equal to the literal `'A'`. Selecting a CHAR
 column returns its padded value. The C API exposes SMALLINT through
 `DB_INTEGER`, including for primary keys and parameter binding.
+
+### SMALLINT
+
+SMALLINT is a type of its own, as in PostgreSQL. Its values are INTEGERs
+inside the engine, but the type stays with them:
+
+- `+`, `-`, `*`, `/`, `%`, unary `-` and `+`, `ABS`, `MOD`, `&`, `|`,
+  `#`, `~`, `<<` and `>>` of SMALLINTs give a SMALLINT. A quoted literal
+  or NULL beside a SMALLINT is one too. A SMALLINT beside an INTEGER
+  literal or column gives an INTEGER (`a + 1`), and beside BIGINT,
+  DECIMAL or DOUBLE PRECISION gives that type.
+- A result past SMALLINT's range fails with 22003 (`smallint out of
+  range`), as PostgreSQL's `int2` operators do: `32767::smallint +
+  1::smallint` fails, `32767::smallint + 1` is 32768. `<<` keeps the
+  low sixteen bits, so `1::smallint << 15` is −32768.
+- `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `ARRAY[...]`,
+  `UNION` and the like, and `VALUES` rows, are SMALLINT when all their
+  values are. `MIN`, `MAX`, `BIT_AND`, `BIT_OR`, `BIT_XOR`, `MODE`,
+  `PERCENTILE_DISC`, `ANY_VALUE`, `ARRAY_AGG`, `LAG`, `LEAD`,
+  `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` of a SMALLINT keep it.
+  `SUM` gives BIGINT and `AVG` DECIMAL.
+- `pg_typeof` names it `smallint` (`smallint[]` for an array), a table
+  made by `CREATE TABLE AS` and a view's column take it, and the server
+  describes such a result column as `int2`.
 
 `SUBSTRING(text FROM start FOR count)` uses one-based character positions.
 Omit FOR to take the suffix or omit FROM to take the prefix. Positions before

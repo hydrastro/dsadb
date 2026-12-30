@@ -12,6 +12,7 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
             p = (db_projection_t *)ds_vec_at(&node->input->projections, i);
             node->types[i] = node->input->values_query ? p->values_type : p->program->type;
             node->collations[i] = (unsigned char)(node->input->values_query ? 0 : db_program_collation(p->program));
+            node->smallints[i] = (unsigned char)db_result_small(node->input, i);
         }
         return DB_OK;
     }
@@ -25,6 +26,10 @@ db_status_t db_set_types(db_stmt_t *s, db_set_t *node)
         node->types[i] = node->left->types[node->left_map ? node->left_map[i] : i];
         if (!db_unify_types(&node->types[i], node->right->types[node->right_map ? node->right_map[i] : i]))
             return db_fail(s->db, DB_TYPE, 0, "incompatible set operation column types");
+        /* SMALLINT when both operands' columns are, as PostgreSQL's. */
+        node->smallints[i] = (unsigned char)db_small_meet(
+            node->left->smallints[node->left_map ? node->left_map[i] : i],
+            node->right->smallints[node->right_map ? node->right_map[i] : i]);
     }
     return DB_OK;
 }

@@ -2551,19 +2551,30 @@ static db_status_t plan_equality(db_stmt_t *s, db_join_t *join, db_expr_t *expr)
 /* Each outer reference of a LATERAL query reads the joined prefix: the
  * left input and earlier joins, never this join or later ones. */
 /* The current type of the input row's slot-th column. */
-int db_slot_type(db_stmt_t *s, size_t slot)
+const db_column_t *db_slot_column(db_stmt_t *s, size_t slot)
 {
     db_join_t *join;
-    size_t i;
+    size_t i, width;
     if (s->table && slot < s->left_width && slot < ds_vec_size(&s->table->columns))
-        return (int)((db_column_t *)ds_vec_at(&s->table->columns, slot))->type;
+        return (const db_column_t *)ds_vec_at(&s->table->columns, slot);
     for (i = 0; i < ds_vec_size(&s->joins); i++) {
         join = (db_join_t *)ds_vec_at(&s->joins, i);
         if (join->table && slot >= join->start && slot < join->start + join->width &&
             slot - join->start < ds_vec_size(&join->table->columns))
-            return (int)((db_column_t *)ds_vec_at(&join->table->columns, slot - join->start))->type;
+            return (const db_column_t *)ds_vec_at(&join->table->columns, slot - join->start);
     }
-    return DB_UNKNOWN;
+    /* An upsert's excluded row follows the table's (bind_column). */
+    width = s->table ? ds_vec_size(&s->table->columns) : 0;
+    if (s->kind == ST_INSERT && s->upsert && slot >= width && slot - width < width)
+        return (const db_column_t *)ds_vec_at(&s->table->columns, slot - width);
+    return NULL;
+}
+
+int db_slot_type(db_stmt_t *s, size_t slot)
+{
+    const db_column_t *c;
+    c = db_slot_column(s, slot);
+    return c ? (int)c->type : DB_UNKNOWN;
 }
 
 /* A derived table that is not LATERAL may still read enclosing queries
@@ -2599,6 +2610,7 @@ static db_status_t bind_left_refs(db_stmt_t *s)
         if (status != DB_OK) return status;
         db_value_clear(&types[k]);
         types[k].u.basic.integer = s->left_programs[k]->type;
+        types[k].zone = (short)s->left_programs[k]->small;
     }
     db_correlate_types(s->left_derived, types);
     return DB_OK;
@@ -2624,6 +2636,7 @@ static db_status_t bind_arm_refs(db_stmt_t *s)
             if (status != DB_OK) return status;
             db_value_clear(&types[k]);
             types[k].u.basic.integer = d->arm_programs[k]->type;
+            types[k].zone = (short)d->arm_programs[k]->small;
         }
         db_correlate_types(d, types);
     }
@@ -2651,6 +2664,7 @@ static db_status_t bind_lateral(db_stmt_t *s, db_join_t *join)
         }
         db_value_clear(&types[k]);
         types[k].u.basic.integer = join->lateral[k]->type;
+        types[k].zone = (short)join->lateral[k]->small;
     }
     db_correlate_types(join->derived, types);
     /* Re-materialized rows replace earlier ones, as with paged input. */

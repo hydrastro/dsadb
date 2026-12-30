@@ -1198,10 +1198,24 @@ typedef struct db_expr {
     int star_column;
 } db_expr_t;
 #define DB_UNTYPED_LITERAL ((size_t)-2)
+/* ... and such a literal db_check_program gave the type it met. */
+#define DB_COERCED_LITERAL ((size_t)-3)
 /* The value.zone of a call of format, concat, concat_ws or
  * json[b]_build_object or _array whose last argument is PostgreSQL's
  * VARIADIC array: its elements are the arguments (scalar.c). */
 #define DB_VARIADIC_LAST 0x5ead
+/* SMALLINT arithmetic (db_check_program): the value.zone of a negation,
+ * +, -, *, /, ABS or << of SMALLINTs, whose INTEGER result must fit
+ * SMALLINT (<< keeps its low sixteen bits), as PostgreSQL's int2
+ * operators. */
+#define DB_SMALL_RESULT 0x7a11
+/* What db_check_program knows of an INTEGER (or INTEGER array) result:
+ * not SMALLINT, SMALLINT, or a NULL or a quoted literal, which takes the
+ * type it meets, as PostgreSQL's unknown literals do. */
+enum { DB_SMALL_NO, DB_SMALL_YES, DB_SMALL_ANY };
+/* Two operands' common answer: SMALLINT when one is and the other is or
+ * adapts. */
+int db_small_meet(int a, int b);
 #define db_variadic_op(op) ((op) == OP_FORMAT || (op) == OP_CONCAT || (op) == OP_CONCAT_WS || \
                             (op) == OP_JSONB_BUILD_OBJECT || (op) == OP_JSONB_BUILD_ARRAY)
 /* OP_ELEMENT_AT's value (an INTEGER) over an int2vector column's text. */
@@ -1350,6 +1364,9 @@ typedef struct db_program {
     int type;
     int condition;
     int lazy;
+    /* Its result is SMALLINT: DB_SMALL_YES, or DB_SMALL_ANY for a NULL or
+     * a quoted literal (db_check_program). */
+    int small;
     /* A WHERE with subqueries: its conjuncts without one, tested first
      * (db_test), so a row they reject runs no subquery. */
     struct db_program *prefilter;
@@ -1368,7 +1385,7 @@ typedef struct db_program {
      * a parameter (1) or a literal's code position (2); the outcome when
      * the left side is less, equal or greater; shape 5's operator. Small,
      * as every program carries them. */
-    unsigned char simple_kind[3], simple_pass[3], simple_arith;
+    unsigned char simple_kind[3], simple_pass[3], simple_arith, simple_small;
     unsigned int simple_leaf[3];
     size_t fast_leaf_count;
     size_t fast_leaves[DB_FAST_TERMS];
@@ -1898,6 +1915,7 @@ typedef struct db_outer_ref {
     char *qualifier;
     size_t offset;
     int type;
+    int small;                     /* Its type is SMALLINT (db_correlate_types). */
     int period_part;               /* A period's start or end, as in db_expr_t. */
     db_value_t value;              /* Owned copy of the current outer value. */
 } db_outer_ref_t;
@@ -2754,6 +2772,7 @@ typedef struct db_set {
     size_t width;
     int *types;
     unsigned char collations[DB_MAX_COLUMNS]; /* Columns compare and dedupe under them. */
+    unsigned char smallints[DB_MAX_COLUMNS];  /* Each column's DB_SMALL_*, as its operands'. */
     /* Execution state. Each leaf holds at most one borrowed input batch. */
     const db_batch_t *batch;
     size_t position;
@@ -4543,6 +4562,11 @@ db_status_t db_execute_at(db_stmt_t *stmt, const db_temporal_t *clock);
 db_status_t db_vector_cell(db_t *db, const db_vector_t *v, size_t i, db_value_t *out);
 void db_correlate_types(db_derived_t *d, const db_value_t *types);
 int db_slot_type(db_stmt_t *s, size_t slot);
+/* The column a slot of the statement's row holds, NULL when unknown. */
+const db_column_t *db_slot_column(db_stmt_t *s, size_t slot);
+/* The DB_SMALL_* of a query's result column i: its expression's, or what
+ * the expressions of its VALUES rows meet in. */
+int db_result_small(db_stmt_t *s, size_t i);
 void db_drop_auto_index(db_stmt_t *s);
 void db_clear_sources(db_stmt_t *stmt);
 db_status_t db_subquery(db_stmt_t *s, db_derived_t *d, const db_value_t *argument,

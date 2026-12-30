@@ -90,7 +90,7 @@ def check(seed, edges):
             if error is not None and "node limit" in str(error):
                 continue           # four copies of a large expression: over DSADB's statement limit
             if error is not None:
-                if "INTEGER overflow" in str(error) or "integer aggregate overflow" in str(error) or \
+                if "integer out of range" in str(error) or "integer aggregate overflow" in str(error) or \
                         "INTEGER range" in str(error):
                     if not edges and lite_error is None and "SUM" not in sql:
                         raise SystemExit("unexpected overflow: %s %r" % (sql, values))

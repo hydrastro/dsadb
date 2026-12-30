@@ -197,6 +197,21 @@ def wire_types(psycopg, server):
     cur.execute("SELECT count(*), sum(i), min(s), max(s) FROM wire_t")
     check(cur.fetchall(), [(2, -4, -7, 2)], "binary aggregates")
     check([d.type_code for d in cur.description], [20, 20, 21, 21], "aggregate types")
+    # SMALLINT's operators keep it, as PostgreSQL's int2 ones; beside an
+    # INTEGER it is INTEGER; past its range it fails.
+    sql = ("SELECT s + s, -s, abs(s), s * 2::smallint, s + 1, coalesce(s, s), CASE WHEN i > 0 THEN s ELSE -s END "
+           "FROM wire_t ORDER BY i")
+    for binary in (False, True):
+        cur = conn.cursor(binary=binary)
+        cur.execute(sql)
+        check([(d.type_code, d.internal_size) for d in cur.description], [(21, 2)] * 4 + [(23, 4)] + [(21, 2)] * 2,
+              ("SMALLINT expressions", binary))
+        check(cur.fetchall(), [(-14, 7, 7, -14, -6, -7, 7), (4, -2, 2, 4, 3, 2, 2)], ("their values", binary))
+    try:
+        conn.execute("SELECT s * 30000::smallint FROM wire_t")
+        check("ran", "an error", "SMALLINT past its range")
+    except psycopg.Error as e:
+        check((e.sqlstate, e.diag.message_primary), ("22003", "smallint out of range"), "SMALLINT past its range")
     conn.execute("DROP TABLE wire_t")
     conn.close()
 

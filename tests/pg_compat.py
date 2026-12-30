@@ -2181,6 +2181,113 @@ def before_trigger_writes(dsadb):
     db.close()
 
 
+def smallint_types(dsadb):
+    """SMALLINT is a type of its own, as in PostgreSQL 17: its operators
+    and the functions and aggregates that keep their argument's type give
+    SMALLINT, which pg_typeof names, a new table's column keeps, and whose
+    range an operation past it fails (22003); << keeps the low sixteen
+    bits; a SMALLINT beside an INTEGER is INTEGER; and casts past an
+    integer type's range fail with PostgreSQL's words."""
+    db = dsadb.connect()
+    q = db.execute
+    q("CREATE TABLE s (a smallint, b int2, c integer, d bigint, e numeric, f float8, x smallint[])")
+    q("INSERT INTO s VALUES (1, 2, 3, 4, 5.5, 6.5, '{1,2}'), (-7, 30000, 10, 11, 12, 13, '{3}')")
+    first = "FROM s WHERE a = 1"
+
+    def types(exprs, want):
+        case(db, "SELECT %s %s" % (", ".join("pg_typeof(%s)" % e for e in exprs), first), [tuple(want)])
+
+    types(["a", "a + b", "a - b", "a * b", "a / b", "a % b", "-a", "+a", "abs(a)", "@ a"], ["smallint"] * 10)
+    types(["a & b", "a | b", "a # b", "~a", "a << 2", "a >> 1", "mod(a, b)", "a + '1'", "'1' + a", "a + NULL"],
+          ["smallint"] * 10)
+    types(["a + 1", "a + c", "a + d", "a + e", "a + f", "mod(a, 2)", "a::int", "c::smallint", "c::int2 + c::int2"],
+          ["integer", "integer", "bigint", "numeric", "double precision", "integer", "integer", "smallint",
+           "smallint"])
+    types(["CASE WHEN a > 0 THEN a ELSE b END", "CASE WHEN a > 0 THEN a ELSE c END", "CASE WHEN a > 0 THEN a END",
+           "CASE a WHEN 1 THEN b ELSE NULL END", "CASE WHEN a > 0 THEN a ELSE 0 END"],
+          ["smallint", "integer", "smallint", "smallint", "integer"])
+    types(["coalesce(a, b)", "coalesce(a, 0)", "nullif(a, b)", "nullif(a, 1)", "greatest(a, b)", "least(a, b, c)",
+           "ARRAY[a, b]", "x", "x[1]", "(SELECT max(a) FROM s)"],
+          ["smallint", "integer", "smallint", "smallint", "smallint", "integer", "smallint[]", "smallint[]",
+           "smallint", "smallint"])
+    case(db, "SELECT pg_typeof(max(a)), pg_typeof(min(a)), pg_typeof(sum(a)), pg_typeof(avg(a)), "
+             "pg_typeof(count(a)), pg_typeof(bit_and(a)), pg_typeof(bit_or(a)), pg_typeof(bit_xor(a)), "
+             "pg_typeof(any_value(a)), pg_typeof(array_agg(a)), pg_typeof(max(a) + max(b)) FROM s",
+         [("smallint", "smallint", "bigint", "numeric", "bigint", "smallint", "smallint", "smallint", "smallint",
+           "smallint[]", "smallint")])
+    case(db, "SELECT pg_typeof(mode() WITHIN GROUP (ORDER BY a)), "
+             "pg_typeof(percentile_disc(0.5) WITHIN GROUP (ORDER BY a)) FROM s", [("smallint", "smallint")])
+    case(db, "SELECT pg_typeof(lag(a) OVER ()), pg_typeof(first_value(a) OVER ()), pg_typeof(max(a) OVER ()), "
+             "pg_typeof(sum(a) OVER ()), pg_typeof(lag(a, 1, 0) OVER ()) " + first,
+         [("smallint", "smallint", "smallint", "bigint", "integer")])
+    case(db, "SELECT pg_typeof(x), pg_typeof(x + x) FROM (SELECT a FROM s UNION SELECT b FROM s) t(x) LIMIT 1",
+         [("smallint", "smallint")])
+    case(db, "SELECT pg_typeof(x) FROM (SELECT a FROM s UNION SELECT c FROM s) t(x) LIMIT 1", [("integer",)])
+    case(db, "SELECT pg_typeof(x) FROM (VALUES (1::smallint), (NULL), (2::smallint)) t(x) LIMIT 1", [("smallint",)])
+    case(db, "SELECT pg_typeof(x), x FROM (SELECT a FROM s UNION ALL SELECT 1) t(x) ORDER BY 2",
+         [("integer", -7), ("integer", 1), ("integer", 1)])
+    case(db, "SELECT pg_typeof(u), u FROM s, unnest(x) u ORDER BY u", [("smallint", 1), ("smallint", 2),
+                                                                         ("smallint", 3)])
+    case(db, "SELECT pg_typeof(y), y FROM (SELECT a + b AS y FROM s) t ORDER BY y", [("smallint", 3),
+                                                                                     ("smallint", 29993)])
+    # The type a new table or view takes.
+    q("CREATE TABLE t2 AS SELECT a + b AS x, -a AS y, max(a) OVER () AS z, coalesce(a, b) AS w, a + 1 AS v FROM s")
+    q("CREATE VIEW v2 AS SELECT a * b AS x, a & b AS y, ARRAY[a] AS z FROM s")
+    case(db, "SELECT attrelid::regclass::text, attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+             "WHERE attrelid IN ('t2'::regclass, 'v2'::regclass) AND attnum > 0 ORDER BY 1, attnum",
+         [("t2", "x", "smallint"), ("t2", "y", "smallint"), ("t2", "z", "smallint"), ("t2", "w", "smallint"),
+          ("t2", "v", "integer"), ("v2", "x", "smallint"), ("v2", "y", "smallint"), ("v2", "z", "smallint[]")])
+    # Its range.
+    case(db, "SELECT a + b, a - b, b / 2, a * 2::smallint FROM s ORDER BY a",
+         [(29993, -30007, 15000, -14), (3, -1, 1, 2)])
+    for sql in ("SELECT 32767::smallint + 1::smallint", "SELECT (-32768)::smallint - 1::smallint",
+                "SELECT 200::smallint * 200::smallint", "SELECT (-32768)::smallint / (-1)::smallint",
+                "SELECT -((-32768)::smallint)", "SELECT abs((-32768)::smallint)", "SELECT a * b FROM s",
+                "SELECT (SELECT max(b) FROM s) + (SELECT max(b) FROM s)", "SELECT 16384::smallint * 2::smallint",
+                "SELECT sum(b + b) FROM s", "SELECT count(*) FROM s WHERE a * b > 0",
+                "SELECT max(CASE WHEN a < 0 THEN b + b END) FROM s"):
+        case(db, sql, "smallint out of range")
+    case(db, "SELECT (-32768)::smallint % (-1)::smallint, 30000::smallint + 30000, b + b + 0 FROM s ORDER BY a",
+         "smallint out of range")
+    case(db, "SELECT (-32768)::smallint % (-1)::smallint, 30000::smallint + 30000, b + 0 + b FROM s ORDER BY a",
+         [(0, 60000, 60000), (0, 60000, 4)])
+    case(db, "SELECT 1::smallint << 15, 1::smallint << 16, (-1)::smallint >> 3, 16384::smallint << 1, "
+             "3::smallint << 31, pg_typeof(1::smallint << 1::smallint)", [(-32768, 0, -1, -32768, 0, "smallint")])
+    case(db, "SELECT 1 << 31, 1 << 32, -1 >> 40", [(-2147483648, 1, -1)])
+    # Integer types' ranges, in PostgreSQL's words.
+    for sql, want in (("SELECT 32768::smallint", "smallint out of range"),
+                      ("SELECT CAST(70000 AS smallint)", "smallint out of range"),
+                      ("SELECT 32767.6::smallint", "smallint out of range"),
+                      ("SELECT 1e5::float8::smallint", "smallint out of range"),
+                      ("SELECT '32768'::smallint", 'value "32768" is out of range for type smallint'),
+                      ("SELECT CAST(' -32769 ' AS int2)", 'value " -32769 " is out of range for type smallint'),
+                      ("SELECT 2147483648::int", "integer out of range"),
+                      ("SELECT '2147483648'::int", 'value "2147483648" is out of range for type integer'),
+                      ("SELECT 99999999999999999999::bigint", "bigint out of range"),
+                      ("SELECT '99999999999999999999'::bigint",
+                       'value "99999999999999999999" is out of range for type bigint'),
+                      ("SELECT 2147483647 + 1", "integer out of range"),
+                      ("SELECT 2147483647 * 2", "integer out of range"),
+                      ("SELECT -(-2147483647 - 1)", "integer out of range"),
+                      ("SELECT abs(-2147483647 - 1)", "integer out of range"),
+                      ("SELECT 9223372036854775807::bigint + 1", "bigint out of range"),
+                      ("SELECT 9223372036854775807::bigint * 2", "bigint out of range"),
+                      ("INSERT INTO s (a) VALUES (32768)", "smallint out of range"),
+                      ("SELECT * FROM pg_input_error_info('42000', 'smallint')",
+                       [('value "42000" is out of range for type smallint', None, None, "22003")])):
+        case(db, sql, want)
+    case(db, "SELECT '-32768'::smallint, 32767::int2, '+7'::smallint", [(-32768, 32767, 7)])
+    # Quoted literals and NULLs beside integers take their type.
+    case(db, "SELECT pg_typeof(a & '3'), pg_typeof('3' | a), pg_typeof('1' << 1), pg_typeof(mod(a, '2')), "
+             "pg_typeof(mod('2', a)), pg_typeof(CASE WHEN a > 0 THEN a ELSE '1' END), pg_typeof(nullif(NULL, a)), "
+             "pg_typeof(nullif(NULL, c)), pg_typeof(NULL << 1), pg_typeof(a << NULL), '3' | a, c & '6', mod(c, '2') "
+             + first, [("smallint", "smallint", "integer", "smallint", "smallint", "smallint", "smallint", "integer",
+                        "integer", "smallint", 3, 2, 1)])
+    case(db, "SELECT CASE WHEN false THEN 1 ELSE '2' END + 1, pg_typeof(CASE WHEN true THEN '2' ELSE 1 END), "
+             "i << '10.0.0.0/8' FROM (SELECT '10.1.2.3'::inet AS i) t", [(3, "integer", True)])
+    db.close()
+
+
 def statement_trigger_events(dsadb):
     """A statement trigger for several events fires once for each event a
     MERGE's clauses or an upsert can cause, in PostgreSQL 17's order
@@ -2729,7 +2836,7 @@ def input_checks(dsadb):
     # Its error, as CAST raises it: NULLs for a valid value.
     case(db, "SELECT * FROM pg_input_error_info('42', 'integer')", [(None, None, None, None)])
     case(db, "SELECT * FROM pg_input_error_info('42000000000', 'integer')",
-         [("numeric assignment outside column range", None, None, "22003")])
+         [('value "42000000000" is out of range for type integer', None, None, "22003")])
     case(db, "SELECT message, sql_error_code FROM pg_input_error_info('abcdef', 'varchar(3)')",
          [("VARCHAR character limit exceeded", "22001")])
     case(db, "SELECT sql_error_code FROM pg_input_error_info('$.', 'jsonpath')", [("42601",)])
@@ -3163,6 +3270,7 @@ def main():
         json_query_types(dsadb)
         fuzzystrmatch_codes(dsadb)
         before_trigger_writes(dsadb)
+        smallint_types(dsadb)
         type_names(dsadb)
         recursive_reads(dsadb)
         computed_defaults(dsadb, work)

@@ -3918,6 +3918,27 @@ static unsigned char decimal_scale(db_stmt_t *s, db_instruction_t *ins)
     return 0;
 }
 
+int db_result_small(db_stmt_t *s, size_t i)
+{
+    db_projection_t *p;
+    db_program_t *program;
+    size_t width, k;
+    int small;
+    width = ds_vec_size(&s->projections);
+    if (i >= width) return DB_SMALL_NO;
+    p = (db_projection_t *)ds_vec_at(&s->projections, i);
+    if (s->values_query && ds_vec_size(&s->programs) > width) {
+        /* VALUES: what its rows' expressions meet in. */
+        small = DB_SMALL_ANY;
+        for (k = i; k < ds_vec_size(&s->programs); k += width) {
+            program = *(db_program_t **)ds_vec_at(&s->programs, k);
+            small = db_small_meet(small, program->small);
+        }
+        return small;
+    }
+    return p->program ? p->program->small : DB_SMALL_NO;
+}
+
 /* Return true for a decimal whose final scale depends on the result rows.
  * Recompute on each execution because a bound parameter can change type. */
 static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
@@ -3935,6 +3956,9 @@ static int result_column(db_stmt_t *s, size_t i, db_column_t *out)
     out->name = name;
     p = (db_projection_t *)ds_vec_at(&s->projections, i);
     out->type = (db_type_t)(s->values_query ? p->values_type : p->program->type);
+    /* A SMALLINT expression's column is SMALLINT, as PostgreSQL's. */
+    if ((out->type == DB_INTEGER || out->type == DB_ARRAY + DB_INTEGER) && db_result_small(s, i) == DB_SMALL_YES)
+        out->smallint = 1;
     if (out->type == DB_DECIMAL) out->precision = DB_PRECISION;
     if (db_zoneless(out->type) == DB_TIME || db_zoneless(out->type) == DB_TIMESTAMP) out->precision = 6;
     /* A collection made by an expression keeps its elements' fractions:
@@ -4043,17 +4067,9 @@ void db_result_wire(db_stmt_t *s, size_t i, db_column_t *out, int *bigint)
     ins = (db_instruction_t *)ds_vec_back(&p->program->code);
     if (ins->op == OP_AGG) {
         const db_aggregate_t *a;
-        const db_instruction_t *arg;
         a = (const db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
         *bigint = a->kind == AGG_COUNT || a->kind == AGG_COUNT_IF || a->kind == AGG_REGR_COUNT ||
                   (a->kind == AGG_SUM && a->argument && a->argument->type == DB_INTEGER);
-        /* MIN and MAX of a SMALLINT column are SMALLINT. */
-        if ((a->kind == AGG_MIN || a->kind == AGG_MAX) && a->argument && ds_vec_size(&a->argument->code)) {
-            const db_column_t *in;
-            arg = (const db_instruction_t *)ds_vec_back(&a->argument->code);
-            in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
-            if (in && in->smallint) out->smallint = 1;
-        }
     } else if (ins->op == OP_WINDOW && ins->value.u.window) {
         const db_window_t *w;
         w = ins->value.u.window;
@@ -4061,14 +4077,6 @@ void db_result_wire(db_stmt_t *s, size_t i, db_column_t *out, int *bigint)
                   (w->fn == WIN_AGGREGATE && (w->aggregate == AGG_COUNT || w->aggregate == AGG_COUNT_IF ||
                                               (w->aggregate == AGG_SUM && w->args[0] &&
                                                w->args[0]->type == DB_INTEGER)));
-        if (w->fn == WIN_AGGREGATE && (w->aggregate == AGG_MIN || w->aggregate == AGG_MAX) && w->args[0] &&
-            ds_vec_size(&w->args[0]->code)) {
-            const db_instruction_t *arg;
-            const db_column_t *in;
-            arg = (const db_instruction_t *)ds_vec_back(&w->args[0]->code);
-            in = arg->op == OP_COLUMN ? input_column(s, arg->index) : NULL;
-            if (in && in->smallint) out->smallint = 1;
-        }
     }
 }
 
@@ -5379,6 +5387,7 @@ static void retype_nested(db_stmt_t *q)
         for (k = 0; k < q->left_derived->correlated; k++) {
             db_value_clear(&types[k]);
             types[k].u.basic.integer = q->left_programs[k]->type;
+            types[k].zone = (short)q->left_programs[k]->small;
         }
         db_correlate_types(q->left_derived, types);
         (void)recheck_programs(q);
@@ -5389,6 +5398,7 @@ static void retype_nested(db_stmt_t *q)
         for (k = 0; k < join->derived->correlated; k++) {
             db_value_clear(&types[k]);
             types[k].u.basic.integer = join->lateral[k]->type;
+            types[k].zone = (short)join->lateral[k]->small;
         }
         db_correlate_types(join->derived, types);
         (void)recheck_programs(q);
@@ -5432,6 +5442,8 @@ static void retype_correlated(db_derived_t *d)
             column->type = (db_type_t)type;
             if (type == DB_DECIMAL) column->precision = 0;
             if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
+            column->smallint = (type == DB_INTEGER || type == DB_ARRAY + DB_INTEGER) &&
+                               db_result_small(q, i) == DB_SMALL_YES;
         }
     }
 }
@@ -5454,6 +5466,7 @@ static void retype_compound(db_derived_t *d)
         for (k = 0; k < a->correlated; k++) {
             db_value_clear(&types[k]);
             types[k].u.basic.integer = a->arm_programs[k]->type;
+            types[k].zone = (short)a->arm_programs[k]->small;
         }
         db_correlate_types(a, types);
     }
@@ -5468,6 +5481,8 @@ static void retype_compound(db_derived_t *d)
             column->type = (db_type_t)type;
             if (type == DB_DECIMAL) column->precision = 0;
             if (db_is_temporal(type) && type != DB_DATE) column->precision = 6;
+            column->smallint = (type == DB_INTEGER || type == DB_ARRAY + DB_INTEGER) &&
+                               db_result_small(q, i) == DB_SMALL_YES;
         }
     }
 }
@@ -5476,15 +5491,18 @@ void db_correlate_types(db_derived_t *d, const db_value_t *types)
 {
     db_outer_ref_t *ref;
     size_t i;
-    int type, changed;
+    int type, small, changed;
     /* A table function's columns are declared; its arguments' types settle. */
     if (d->call_args) { db_correlate_types(d->call_args, types); return; }
     changed = 0;
     for (i = 0; i < d->correlated; i++) {
         ref = (db_outer_ref_t *)ds_vec_at(&d->query->outer_refs, i);
         type = (int)types[i].u.basic.integer;
-        if (type == DB_NULL || type == ref->type) continue;
+        /* The type stack's zone: whether it is SMALLINT (db_check_program). */
+        small = types[i].zone == DB_SMALL_YES;
+        if (type == DB_NULL || (type == ref->type && small == ref->small)) continue;
         ref->type = type;
+        ref->small = small;
         d->query->binding_types_valid = 0;
         changed = 1;
     }

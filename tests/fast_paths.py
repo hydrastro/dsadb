@@ -421,7 +421,7 @@ def latency_paths(dsadb, rng):
     db.execute("INSERT INTO big VALUES (1, 2147483647, 5), (2, -2147483648, 6), (3, 5, 3000000000)")
     try:
         db.execute("SELECT COUNT(*) FROM big WHERE x + x > 0")
-        raise AssertionError("INTEGER overflow passed")
+        raise AssertionError("integer overflow passed")
     except dsadb.Error:
         pass
     assert db.execute("SELECT id FROM big WHERE x + y > 0 ORDER BY id") == [(1,), (3,)]

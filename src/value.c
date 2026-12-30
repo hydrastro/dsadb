@@ -358,10 +358,18 @@ static db_status_t coerce_at(db_stmt_t *stmt, db_program_t *program, size_t root
     }
     if (status != DB_OK) return status;
     ins->value = typed;
-    ins->index = 0;
+    /* Still of the type it met when the program is checked again. */
+    ins->index = DB_COERCED_LITERAL;
     ins->result_type = typed.type;
     *slot = typed.type;
     return DB_OK;
+}
+
+/* A CASE's operand i of n that is one of its results (THEN or ELSE). */
+static int case_result(db_op_t op, size_t i, size_t n)
+{
+    if (op == OP_CASE) return i % 2 == 1 || i == n - 1;
+    return i > 0 && (i % 2 == 0 || i == n - 1);
 }
 
 /* A variadic operator's operands, on the stack from first: IN, BETWEEN,
@@ -528,6 +536,48 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
                 }
             }
     }
+    if ((ins->op == OP_MOD || (ins->op >= OP_BITAND && ins->op <= OP_SHIFT_RIGHT && ins->op != OP_BITNOT)) &&
+        ins->index == 2) {
+        /* MOD, &, |, #, << and >>: a quoted string beside an integer reads
+         * as one, as PostgreSQL's unknown literal does (a shift's operands
+         * as INTEGER). */
+        for (k = 0; k < 2; k++) {
+            int slot;
+            type = (int)stmt->stack[first + 1 - k].u.basic.integer;
+            if ((type != DB_INTEGER && type != DB_BIGINT) || (int)stmt->stack[first + k].u.basic.integer != DB_TEXT ||
+                !untyped_at(program, stmt->stack[first + k].u.basic.text.size))
+                continue;
+            if (ins->op == OP_SHIFT_LEFT || ins->op == OP_SHIFT_RIGHT) type = DB_INTEGER;
+            status = coerce_at(stmt, program, stmt->stack[first + k].u.basic.text.size, type, &slot);
+            if (status != DB_OK) return status;
+            stmt->stack[first + k].u.basic.integer = slot;
+        }
+        return DB_OK;
+    }
+    if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE || ins->op == OP_EXTENDED_CASE) {
+        /* CASE's results: an untyped string beside a result of a type a
+         * string converts to reads as that type, as PostgreSQL's unknown
+         * literal does. */
+        n = ins->index;
+        anchor = DB_NULL;
+        for (k = 0; k < n && anchor == DB_NULL; k++) {
+            if (!case_result(ins->op, k, n)) continue;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            if (untyped_at(program, stmt->stack[first + k].u.basic.text.size)) continue;
+            if (type == DB_TEXT) break;
+            if (coercible(type) && !db_is_array(type)) anchor = type;
+        }
+        for (k = 0; anchor != DB_NULL && k < n; k++) {
+            if (!case_result(ins->op, k, n)) continue;
+            type = (int)stmt->stack[first + k].u.basic.integer;
+            if (type == DB_TEXT && untyped_at(program, stmt->stack[first + k].u.basic.text.size)) {
+                int slot;
+                status = coerce_at(stmt, program, stmt->stack[first + k].u.basic.text.size, anchor, &slot);
+                if (status != DB_OK) return status;
+                stmt->stack[first + k].u.basic.integer = slot;
+            }
+        }
+    }
     if (ins->op == OP_CASE || ins->op == OP_SIMPLE_CASE) {
         /* CASE's results: an untyped string beside an array result reads
          * as PostgreSQL's array text ('{}'), as the result's type. */
@@ -580,13 +630,118 @@ static db_status_t coerce_operands(db_stmt_t *stmt, db_program_t *program, const
     return DB_OK;
 }
 
+int db_small_meet(int a, int b)
+{
+    if (a == DB_SMALL_ANY) return b;
+    if (b == DB_SMALL_ANY) return a;
+    return a == DB_SMALL_YES && b == DB_SMALL_YES ? DB_SMALL_YES : DB_SMALL_NO;
+}
+
+/* Aggregates of SMALLINTs that are SMALLINT, as PostgreSQL's. */
+static int small_aggregate(db_aggregate_kind_t kind)
+{
+    return kind == AGG_MIN || kind == AGG_MAX || (kind >= AGG_BIT_AND && kind <= AGG_BIT_XOR) ||
+           kind == AGG_PERCENTILE_DISC || kind == AGG_MODE || kind == AGG_ARRAY_AGG;
+}
+
+/* Whether ins, whose operands are on the type stack from first, gives a
+ * SMALLINT (DB_SMALL_*) of its INTEGER type result. PostgreSQL's int2
+ * operators and functions keep SMALLINT; a column, cast, parameter,
+ * subquery or function call of the type is one; aggregates and windows
+ * that return their argument keep it; and CASE, COALESCE, GREATEST,
+ * LEAST and ARRAY are SMALLINT when all their results are or adapt. */
+static int result_small(db_stmt_t *s, const db_instruction_t *ins, size_t first, size_t arity, int result)
+{
+    const db_value_t *x;
+    const db_column_t *c;
+    size_t k;
+    int small;
+    x = s->stack + first;
+    if (ins->op == OP_LITERAL)
+        return ins->value.type == DB_NULL || ins->index == DB_UNTYPED_LITERAL || ins->index == DB_COERCED_LITERAL ?
+               DB_SMALL_ANY : DB_SMALL_NO;
+    if (result == DB_NULL) return DB_SMALL_ANY;
+    if (result != DB_INTEGER && result != DB_ARRAY + DB_INTEGER) return DB_SMALL_NO;
+    switch (ins->op) {
+    case OP_COLUMN:
+        c = db_slot_column(s, ins->index);
+        return c && c->smallint && (int)c->type == result;
+    case OP_CAST: case OP_TRY_CAST: case OP_JSON_VALUE:
+        return ins->value.u.cast.smallint != 0;
+    case OP_PARAM:
+        if (!s->function_count) return DB_SMALL_NO;
+        c = &s->function_types[ins->index];
+        return c->smallint && (int)c->type == result;
+    case OP_GROUP:
+        return ((db_group_key_t *)ds_vec_at(&s->groups, ins->index))->program->small == DB_SMALL_YES;
+    case OP_SLOT: case OP_OUTPUT:
+        return ins->value.u.program->small == DB_SMALL_YES;
+    case OP_OUTER:
+        return ((const db_outer_ref_t *)ds_vec_at(&s->outer_refs, ins->index))->small;
+    case OP_SET_FIELD:
+        return s->compound && ins->index < s->compound->width &&
+               s->compound->smallints[ins->index] == DB_SMALL_YES;
+    case OP_AGG: {
+        const db_aggregate_t *a;
+        a = (const db_aggregate_t *)ds_vec_at(&s->aggregates, ins->index);
+        return small_aggregate(a->kind) && a->argument && a->argument->small == DB_SMALL_YES;
+    }
+    case OP_WINDOW: {
+        const db_window_t *w;
+        w = ins->value.u.window;
+        if (!w || !w->arg_count || !w->args[0] || w->args[0]->small != DB_SMALL_YES) return DB_SMALL_NO;
+        if (w->fn == WIN_LAG || w->fn == WIN_LEAD)
+            return w->arg_count < 3 || db_small_meet(DB_SMALL_YES, w->args[2]->small) == DB_SMALL_YES;
+        return w->fn == WIN_FIRST_VALUE || w->fn == WIN_LAST_VALUE || w->fn == WIN_NTH_VALUE ||
+               w->fn == WIN_LOCF || (w->fn == WIN_AGGREGATE && small_aggregate(w->aggregate));
+    }
+    case OP_SUBQUERY:
+        if (ins->value.u.query->kind != SOURCE_SCALAR || ins->value.u.query->row_width) return DB_SMALL_NO;
+        c = (const db_column_t *)ds_vec_at(&ins->value.u.query->table->columns, ins->value.u.query->field);
+        return c->smallint && (int)c->type == result;
+    case OP_CALL:
+        c = &ins->value.u.call->result;
+        return c->smallint && (int)c->type == result;
+    case OP_NULLIF:
+        /* The first operand's, a NULL's the other's. */
+        return arity == 2 && x[0].zone == DB_SMALL_ANY ? x[1].zone : arity ? x[0].zone : DB_SMALL_NO;
+    case OP_SHIFT_LEFT: case OP_SHIFT_RIGHT:
+        /* What it shifts: its count is any INTEGER, and a quoted string or
+         * NULL shifted is an INTEGER, as PostgreSQL resolves it. */
+        return arity && x[0].zone == DB_SMALL_YES;
+    case OP_NEG: case OP_POS: case OP_ABS: case OP_BITNOT: case OP_ELEMENT_AT: case OP_ELEMENT_OR_NULL:
+        return arity ? x[0].zone : DB_SMALL_NO;
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_REM:
+    case OP_MOD: case OP_BITAND: case OP_BITOR: case OP_BITXOR:
+    case OP_COALESCE: case OP_GREATEST: case OP_LEAST: case OP_ARRAY:
+        small = DB_SMALL_ANY;
+        for (k = 0; k < arity; k++) small = db_small_meet(small, x[k].zone);
+        return small;
+    case OP_CASE: case OP_SIMPLE_CASE: case OP_EXTENDED_CASE:
+        small = DB_SMALL_ANY;
+        for (k = 0; k < arity; k++)
+            if (case_result(ins->op, k, arity)) small = db_small_meet(small, x[k].zone);
+        return small;
+    default:
+        return DB_SMALL_NO;
+    }
+}
+
+/* The operators whose SMALLINT result db_check_program marks for the
+ * interpreters to check (DB_SMALL_RESULT). */
+static int small_checked(db_op_t op)
+{
+    return op == OP_NEG || op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_ABS ||
+           op == OP_SHIFT_LEFT;
+}
+
 db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
 {
     size_t i;
     size_t top, arity, j, child;
     int a;
     int b;
-    int result;
+    int result, small;
     db_instruction_t *ins;
     db_parameter_t *parameter;
     db_aggregate_t *aggregate;
@@ -645,8 +800,12 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
             if (status != DB_OK) return status;
             status = db_scalar_type(stmt, ins, &stmt->stack[top], &result);
             if (status != DB_OK) return status;
-            /* pg_typeof names its argument's declared type, a NULL's too. */
-            if (ins->op == OP_PG_TYPEOF) ins->value.u.basic.integer = stmt->stack[top].u.basic.integer;
+            /* pg_typeof names its argument's declared type, a NULL's too,
+             * SMALLINT's as well. */
+            if (ins->op == OP_PG_TYPEOF) {
+                ins->value.u.basic.integer = stmt->stack[top].u.basic.integer;
+                ins->value.zone = (short)(stmt->stack[top].zone == DB_SMALL_YES ? DB_SMALL_RESULT : 0);
+            }
         } else if (ins->op == OP_LITERAL || ins->op == OP_CLOCK || ins->op == OP_ROW_START) result = ins->value.type;
         else if (ins->op == OP_SET_FIELD) result = stmt->compound->types[ins->index];
         else if (ins->op == OP_COLUMN || ins->op == OP_ROW_ID) {
@@ -764,12 +923,17 @@ db_status_t db_check_program(db_stmt_t *stmt, db_program_t *program, int bound)
                          a == DB_BIGINT || b == DB_BIGINT ? DB_BIGINT : DB_INTEGER;
             }
         }
+        small = result_small(stmt, ins, top, arity, result);
+        if (small_checked(ins->op))
+            ins->value.zone = (short)(small == DB_SMALL_YES && result == DB_INTEGER ? DB_SMALL_RESULT : 0);
         ins->result_type = result;
         stmt->stack[top].u.basic.text.size = i;
+        stmt->stack[top].zone = (short)small;
         stmt->stack[top++].u.basic.integer = result;
     }
     if (top != 1) return db_fail(stmt->db, DB_ERROR, 0, "invalid expression program");
     program->type = (int)stmt->stack[0].u.basic.integer;
+    program->small = stmt->stack[0].zone;
     if (program->condition && !accepts(program->type, DB_BOOLEAN))
         return db_fail(stmt->db, DB_TYPE, 0, "predicate requires BOOLEAN");
     return DB_OK;
@@ -844,7 +1008,23 @@ static db_status_t arithmetic(db_t *db, db_op_t op, long a, long b,
     }
     return DB_OK;
 overflow:
-    return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
+    return db_fail(db, DB_RANGE, offset, "integer out of range");
+}
+
+/* A SMALLINT operator's INTEGER result (DB_SMALL_RESULT): PostgreSQL's
+ * range error, or the low sixteen bits << keeps, as int2shl does. */
+static db_status_t small_result(db_t *db, const db_instruction_t *ins, db_value_t *v)
+{
+    unsigned long bits;
+    if (v->type != DB_INTEGER) return DB_OK;
+    if (ins->op == OP_SHIFT_LEFT) {
+        bits = (unsigned long)v->u.basic.integer & 0xFFFFUL;
+        v->u.basic.integer = bits >= 0x8000UL ? (long)bits - 0x10000L : (long)bits;
+        return DB_OK;
+    }
+    if (v->u.basic.integer < -32768L || v->u.basic.integer > 32767L)
+        return db_fail(db, DB_RANGE, ins->offset, "smallint out of range");
+    return DB_OK;
 }
 
 /* Strip the fixed-width operand's U+0020 padding for both ordering and hashing. */
@@ -1173,7 +1353,7 @@ db_status_t db_apply(db_t *db, db_op_t op, const db_value_t *a,
         out->type = DB_BOOLEAN; out->u.basic.integer = !a->u.basic.integer;
     } else if (op == OP_NEG || op == OP_POS) {
         if (op == OP_NEG && a->u.basic.integer == DB_INTEGER_MIN)
-            return db_fail(db, DB_RANGE, offset, "INTEGER overflow");
+            return db_fail(db, DB_RANGE, offset, "integer out of range");
         out->type = DB_INTEGER;
         out->u.basic.integer = op == OP_NEG ? -a->u.basic.integer : a->u.basic.integer;
     } else if ((op == OP_EQ || op == OP_NE) && db_is_collection(a->type)) {
@@ -1611,7 +1791,9 @@ static int fast_compute(db_stmt_t *s, const db_parameter_t *params, const db_ins
         break;
     default: return -1;
     }
-    if (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX) return -1;
+    /* Past SMALLINT's range: an INTEGER's, or the interpreter's error. */
+    if ((r < -32768L || r > 32767L) && (r < DB_INTEGER_MIN || r > DB_INTEGER_MAX || ins->value.zone == DB_SMALL_RESULT))
+        return -1;
     *out = r;
     return 1;
 }
@@ -2019,6 +2201,7 @@ static void fast_examine(db_program_t *p)
                 simple_leaf(p, code, t->operand[1 - k], 2) && code[at].op <= 255) {
                 p->fast_simple = 5;
                 p->simple_arith = (unsigned char)code[at].op;
+                p->simple_small = code[at].value.zone == DB_SMALL_RESULT;
                 simple_outcomes(p, t->op);
                 if (k) {
                     /* leaf op computed: the computed value compares mirrored. */
@@ -2254,7 +2437,8 @@ db_status_t db_test(db_stmt_t *s, db_program_t *p, const db_value_t *row)
                 break;
             default: break;
             }
-            if (ok && r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX) {
+            if (ok && ((r >= -32768L && r <= 32767L) ||
+                       (r >= DB_INTEGER_MIN && r <= DB_INTEGER_MAX && !p->simple_small))) {
                 b = z->u.basic.integer;
                 return p->simple_pass[(r > b) - (r < b) + 1] ? DB_ROW : DB_DONE;
             }
@@ -2633,6 +2817,7 @@ static db_status_t eval_node(db_stmt_t *s, const db_program_t *p, const db_value
     if (ins->op == OP_COALESCE) { db_value_clear(out); return DB_OK; }
     status = ins->op >= OP_ABS ? db_scalar(s, ins, args, out) :
              db_apply(s->db, ins->op, args, &args[n-1], ins->offset, out);
+    if (status == DB_OK && ins->value.zone == DB_SMALL_RESULT) status = small_result(s->db, ins, out);
     if (status == DB_OK && out->type == DB_TEXT) out->zone = result_collation(ins, args, n, out->zone);
     return status;
 }
@@ -2738,7 +2923,7 @@ static int integer_apply(db_stmt_t *s, const db_instruction_t *ins, long *v, uns
             return 0;
         } else if (ins->op == OP_NEG) {
             if (a == DB_INTEGER_MIN) {
-                *status = db_fail(s->db, DB_RANGE, ins->offset, "INTEGER overflow");
+                *status = db_fail(s->db, DB_RANGE, ins->offset, "integer out of range");
                 return 1;
             }
             v[0] = -a;
@@ -2796,11 +2981,15 @@ static int integer_apply(db_stmt_t *s, const db_instruction_t *ins, long *v, uns
         if (t[0] == DB_BOOLEAN) return 0;
         if (t[0] == DB_INTEGER && a < 0) {
             if (a == DB_INTEGER_MIN) {
-                *status = db_fail(s->db, DB_RANGE, ins->offset, "INTEGER overflow");
+                *status = db_fail(s->db, DB_RANGE, ins->offset, "integer out of range");
                 return 1;
             }
             v[0] = -a;
         }
+    }
+    if (ins->value.zone == DB_SMALL_RESULT && t[0] == DB_INTEGER && (v[0] < -32768L || v[0] > 32767L)) {
+        *status = db_fail(s->db, DB_RANGE, ins->offset, "smallint out of range");
+        return 1;
     }
     return t[0] == DB_NULL || (int)t[0] == ins->result_type;
 }
@@ -2853,6 +3042,8 @@ static int integer_range(db_stmt_t *s, const db_instruction_t *code, size_t firs
                 break;
             default: r = 0; done = 0; break;
             }
+            /* Past SMALLINT's range integer_apply raises the error. */
+            if (done && (r < -32768L || r > 32767L) && ins->value.zone == DB_SMALL_RESULT) done = 0;
             if (done) {
                 top--;
                 v[top - 1] = r;
@@ -2968,7 +3159,9 @@ enum {
     RC_CHECK, RC_CMP_JUMP, RC_LEAF,
     /* Two INTEGERs whose result has the operator's declared type, inline;
      * other operands as RC_BINARY. */
-    RC_ADD, RC_SUB, RC_MUL, RC_DIV, RC_REM, RC_EQ, RC_NE, RC_LT, RC_LE, RC_GT, RC_GE,
+    RC_ADD, RC_SUB, RC_MUL, RC_DIV, RC_REM,
+    RC_ADD16, RC_SUB16, RC_MUL16, RC_DIV16, /* ... of SMALLINTs (DB_SMALL_RESULT): within its range. */
+    RC_EQ, RC_NE, RC_LT, RC_LE, RC_GT, RC_GE,
     RC_NULLIF,                     /* NULLIF of INTEGERs, as integer_apply computes it. */
     RC_AND2, RC_OR2,               /* AND and OR of BOOLEANs (or NULL), as integer_apply computes them. */
     /* A comparison of two INTEGERs that jumps when it is not TRUE; other
@@ -3123,13 +3316,15 @@ static db_reg_operand_t reg_operator(db_reg_build_t *b, size_t pc, const db_reg_
     } else if (n == 2 && ins->op >= OP_EQ && ins->op <= OP_GE && ins->result_type == DB_BOOLEAN)
         code = (unsigned char)(RC_EQ + (ins->op - OP_EQ));
     else if (n == 2 && ins->result_type == DB_INTEGER) {
+        int small;
+        small = ins->value.zone == DB_SMALL_RESULT;
         switch (ins->op) {
 #if LONG_MAX > 2147483647L
-        case OP_ADD: code = RC_ADD; break;
-        case OP_SUB: code = RC_SUB; break;
-        case OP_MUL: code = RC_MUL; break;
+        case OP_ADD: code = small ? RC_ADD16 : RC_ADD; break;
+        case OP_SUB: code = small ? RC_SUB16 : RC_SUB; break;
+        case OP_MUL: code = small ? RC_MUL16 : RC_MUL; break;
 #endif
-        case OP_DIV: code = RC_DIV; break;
+        case OP_DIV: code = small ? RC_DIV16 : RC_DIV; break;
         case OP_REM: code = RC_REM; break;
         case OP_MOD: if (ins->index == 2) code = RC_REM; break;
         case OP_NULLIF: if (ins->index == 2) code = RC_NULLIF; break;
@@ -3544,6 +3739,31 @@ db_status_t db_reg_run(db_stmt_t *s, const db_program_t *p, const void *compiled
             if (!TRUNCATING_DIVISION || b == 0 || b == -1) break;
             REG_PUT(op, a % b, DB_INTEGER);
             continue;
+#if LONG_MAX > 2147483647L
+        case RC_ADD16:
+            REG_INTS(op);
+            r = a + b;
+            if (r < -32768L || r > 32767L) break;
+            REG_PUT(op, r, DB_INTEGER);
+            continue;
+        case RC_SUB16:
+            REG_INTS(op);
+            r = a - b;
+            if (r < -32768L || r > 32767L) break;
+            REG_PUT(op, r, DB_INTEGER);
+            continue;
+        case RC_MUL16:
+            REG_INTS(op);
+            r = a * b;
+            if (r < -32768L || r > 32767L) break;
+            REG_PUT(op, r, DB_INTEGER);
+            continue;
+#endif
+        case RC_DIV16:
+            REG_INTS(op);
+            if (!TRUNCATING_DIVISION || b == 0 || (a == -32768L && b == -1)) break;
+            REG_PUT(op, a / b, DB_INTEGER);
+            continue;
         case RC_NULLIF:
             x = REG_AT(&op->a);
             y = REG_AT(&op->b);
@@ -3864,6 +4084,7 @@ db_status_t db_eval_program(db_stmt_t *stmt, const db_program_t *program,
                 top -= 1;
                 status = db_apply(stmt->db, ins->op, &stmt->stack[top], &stmt->stack[top], ins->offset, &result);
             }
+            if (status == DB_OK && ins->value.zone == DB_SMALL_RESULT) status = small_result(stmt->db, ins, &result);
             if (status != DB_OK) return status;
             if (result.type == DB_TEXT)
                 result.zone = result_collation(ins, &stmt->stack[top],

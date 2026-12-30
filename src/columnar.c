@@ -864,8 +864,9 @@ static int compile(const db_stmt_t *s, const db_program_t *p, term_t *terms, siz
             break;
         case OP_ADD: case OP_SUB:
             /* Keep computed integers local to this run. The term stores
-             * their encoded value, never a pointer into this stack. */
-            if (top < 2 || stack[top - 2].kind != 1 || stack[top - 1].kind != 1 ||
+             * their encoded value, never a pointer into this stack. A
+             * SMALLINT sum is checked by the interpreter. */
+            if (top < 2 || stack[top - 2].kind != 1 || stack[top - 1].kind != 1 || ins->value.zone == DB_SMALL_RESULT ||
                 !db_integer_offset(ins->op, stack[top - 2].constant, stack[top - 1].constant, &offsets[top - 2]))
                 return 0;
             stack[top - 2].constant = &offsets[top - 2];

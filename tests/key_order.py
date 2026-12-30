@@ -327,7 +327,7 @@ def bounds(dsadb):
             try:
                 db.execute(sql, (lo, 2147483647))
             except dsadb.Error as e:
-                assert "INTEGER overflow" in str(e), e
+                assert "integer out of range" in str(e), e
             else:
                 raise AssertionError("a failed bound must leave the overflow to the row predicate")
 
