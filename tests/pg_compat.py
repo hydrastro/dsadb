@@ -3081,6 +3081,56 @@ def numeric_power(dsadb):
          [(None, None), (decimal.Decimal("6.25"), decimal.Decimal("0.4"))])
     case(db, "SELECT CAST(power(?, 2) AS TEXT), CAST(power(2.5, ?) AS TEXT)", [("6.25", "6.2500000000000000")],
          [2.5, 2])
+    # Exact powers on a midpoint of the last place round away from zero.
+    for sql, want in (
+            ("power(812.25, 3.5)", "15272636665.570313"), ("power(756.25, 3.5)", "11894025268.554688"),
+            ("power(2.0, -23)", "0.0000001192092895507813"), ("power(6.25, 0.5)", "2.5000000000000000"),
+            ("power(1.0201, 0.5)", "1.0100000000000000")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    db.close()
+
+
+def numeric_math(dsadb):
+    """sqrt, exp, ln and log of a numeric are PostgreSQL's numeric ones, at
+    its scales (log(b, x) of integers too); |/ stays a double; the
+    errors read as PostgreSQL's."""
+    db = dsadb.connect()
+    for sql, want in (
+            ("sqrt(2.0)", "1.414213562373095"), ("sqrt(100.0)", "10.000000000000000"),
+            ("sqrt(0.0001)", "0.01000000000000000"), ("sqrt(123456789.123)", "11111.11106609056"),
+            ("sqrt(1.23456789012345678901234)", "1.11111110611111109936111"), ("sqrt(0.0)", "0.000000000000000"),
+            ("sqrt(10000000000000000000000.0)", "100000000000.00000"),
+            ("sqrt(2.00000000000000000000)", "1.41421356237309504880"),
+            ("ln(2.0)", "0.6931471805599453"), ("ln(10.0)", "2.3025850929940457"), ("ln(1.0)", "0.0000000000000000"),
+            ("ln(0.5)", "-0.6931471805599453"), ("ln(1000000.0)", "13.815510557964274"),
+            ("ln(1.0000001)", "0.00000009999999500000033"), ("ln(2.00000000000000000000)", "0.69314718055994530942"),
+            ("ln(0.000001)", "-13.815510557964274"),
+            ("exp(1.0)", "2.7182818284590452"), ("exp(0.0)", "1.0000000000000000"), ("exp(2.5)", "12.182493960703473"),
+            ("exp(-2.5)", "0.08208499862389880"), ("exp(10.0)", "22026.465794806717"),
+            ("exp(50.0)", "5184705528587072464087.5"), ("exp(-50.0)", "0.0000000000000000000001928749847963918"),
+            ("exp(1.00000000000000000000)", "2.71828182845904523536"), ("exp(0.5)", "1.6487212707001281"),
+            ("log(100.0)", "2.0000000000000000"), ("log(2.0)", "0.3010299956639812"),
+            ("log(0.001)", "-3.0000000000000000"),
+            ("log10(100.0)", "2.0000000000000000"), ("log(2.0, 64.0)", "6.0000000000000000"),
+            ("log(10.0, 1000.0)", "3.0000000000000000"), ("log(2.0, 3.0)", "1.5849625007211562"),
+            ("log(1.5, 2.25)", "2.0000000000000000"), ("log(2, 64)", "6.0000000000000000"),
+            ("sqrt(2)", "1.4142135623730951"), ("ln(2)", "0.6931471805599453"), ("exp(1)", "2.718281828459045"),
+            ("|/ 16.0", "4")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    for sql, want in (
+            ("pg_typeof(sqrt(2.0))", "numeric"), ("pg_typeof(sqrt(2))", "double precision"),
+            ("pg_typeof(ln(2.0))", "numeric"), ("pg_typeof(exp(1))", "double precision"),
+            ("pg_typeof(log(2, 64))", "numeric"), ("pg_typeof(|/ 16.0)", "double precision")):
+        case(db, "SELECT CAST(" + sql + " AS TEXT)", [(want,)])
+    for sql, want in (
+            ("ln(0.0)", "cannot take logarithm of zero"), ("ln(-1.0)", "cannot take logarithm of a negative number"),
+            ("ln(0)", "cannot take logarithm of zero"), ("sqrt(-1.0)", "cannot take square root of a negative number"),
+            ("sqrt(-1)", "cannot take square root of a negative number"), ("log(1.0, 2.0)", "division by zero"),
+            ("log(0.0, 2.0)", "cannot take logarithm of zero")):
+        case(db, "SELECT " + sql, want)
+    case(db, "SELECT CAST(sum(ln(x)) AS TEXT), CAST(sum(sqrt(x)) AS TEXT) FROM "
+             "(SELECT CAST(g AS NUMERIC(10,2)) / 4 AS x FROM generate_series(1, 400) AS s(g)) AS v",
+         [("1445.98295353528514054431", "2671.56376522076327507116")])
     db.close()
 
 
@@ -5095,6 +5145,7 @@ def main():
         array_functions(dsadb)
         operators(dsadb)
         numeric_power(dsadb)
+        numeric_math(dsadb)
         numeric_results(dsadb)
         json_records(dsadb)
         json_populate(dsadb)

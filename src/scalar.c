@@ -481,6 +481,16 @@ db_status_t db_scalar_type(db_stmt_t *s, const db_instruction_t *ins,
             if (!db_is_numeric(actual) && actual != DB_NULL && actual != DB_UNKNOWN) goto mismatch;
         }
         *out = op == OP_PAIR ? DB_PAIR : DB_DOUBLE;
+        /* PostgreSQL's numeric sqrt, exp, ln and log: of a DECIMAL a
+         * DECIMAL (|/ is DOUBLE PRECISION's alone), and log(b, x) of
+         * exact numbers, its only form. */
+        if ((op == OP_SQRT || op == OP_EXP || op == OP_LN || op == OP_LOG10 || op == OP_LOG) &&
+            ins->value.type != DB_DOUBLE) {
+            type = (int)args[0].u.basic.integer;
+            actual = ins->index == 2 ? (int)args[1].u.basic.integer : type;
+            if (ins->index == 1 ? type == DB_DECIMAL : type != DB_DOUBLE && actual != DB_DOUBLE)
+                *out = DB_DECIMAL;
+        }
         return DB_OK;
     }
     if (op == OP_POWER) {
@@ -1851,6 +1861,24 @@ db_status_t db_scalar(db_stmt_t *stmt, const db_instruction_t *ins,
         for (i = 0; i < ins->index; i++)
             if (args[i].type == DB_NULL) { db_value_clear(out); return DB_OK; }
         return db_regexp_array(stmt, ins, args, out);
+    }
+    if ((op == OP_SQRT || op == OP_EXP || op == OP_LN || op == OP_LOG10 || op == OP_LOG) &&
+        ins->result_type == DB_DECIMAL) {
+        db_value_t exact[2];
+        db_column_t decimal;
+        db_status_t rc;
+        memset(&decimal, 0, sizeof(decimal));
+        decimal.type = DB_DECIMAL;
+        for (i = 0; i < ins->index && i < 2; i++) {
+            exact[i] = args[i];
+            if (args[i].type == DB_DOUBLE) {
+                /* A DOUBLE bound where a DECIMAL was planned: its fifteen
+                 * digits, as PostgreSQL casts one to numeric. */
+                rc = db_numeric_assign(db, &decimal, &args[i], &exact[i]);
+                if (rc != DB_OK) return rc;
+            } else if (!db_is_numeric(args[i].type)) return db_math_function(db, ins, args, out);
+        }
+        return db_numeric_math(db, op, exact, (int)ins->index, ins->offset, out);
     }
     if (op >= OP_SQRT && op <= OP_PI) return db_math_function(db, ins, args, out);
     if (op == OP_RANDOM || op == OP_UUID || op == OP_MD5 || op == OP_SHA256 || op == OP_SHA1 || op == OP_CRC32)

@@ -88,6 +88,7 @@ static const sqlstate_rule_t rules[] = {
     { DB_RANGE, "width_bucket", "2201G" },
     { DB_RANGE, "logarithm", "2201E" },
     { DB_RANGE, "sqrt", "2201F" },
+    { DB_RANGE, "square root", "2201F" },
     { DB_RANGE, "power", "2201F" },
     { DB_RANGE, "raised to a", "2201F" },
     { DB_RANGE, "tablesample", "2202H" },

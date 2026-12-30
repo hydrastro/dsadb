@@ -5649,6 +5649,7 @@ static db_expr_t *prefix(parser_t *p)
         if (!expr) return NULL;
         tail = NULL;
         add_arg(expr, &tail, child);
+        expr->value.type = DB_DOUBLE;    /* a DOUBLE PRECISION, whatever it reads */
         return expr;
     }
     if (p->token == TK_AT) {

@@ -889,8 +889,6 @@ typedef struct wide {
     int negative, inexact;
 } wide_t;
 
-static const char ln10_text[] = "230258509299404568401799145468436420760110148862877297603332790";
-static const char ln2_text[] = "693147180559945309417232121458176568075500134360255254120680009";
 
 static void w_trim(wide_t *w)
 {
@@ -929,19 +927,6 @@ static void w_from(wide_t *w, const magnitude_t *a, int scale, int negative)
     w_trim(w);
 }
 
-/* A constant from its digits, `whole` of them before the point. */
-static void w_constant(wide_t *w, const char *digits, int whole)
-{
-    int n, i;
-    n = (int)strlen(digits);
-    for (i = 0; i < n; i++) w->m.d[i] = (unsigned char)(digits[n - 1 - i] - '0');
-    w->m.n = n;
-    w->s = n - whole;
-    w->negative = 0;
-    w->inexact = 1;
-    w_trim(w);
-}
-
 /* The power of ten just above w's leading digit. */
 static long w_top(const wide_t *w)
 {
@@ -973,45 +958,6 @@ static void w_mul(const wide_t *a, const wide_t *b, wide_t *r)
     t.inexact = a->inexact || b->inexact;
     w_trim(&t);
     *r = t;
-}
-
-/* a / b (b nonzero), its quotient a digit past WORK and truncated. */
-static void w_div(const wide_t *a, const wide_t *b, wide_t *r)
-{
-    magnitude_t num, rem;
-    wide_t t;
-    int k;
-    num = a->m;
-    k = WORK + 1 + b->m.n - num.n;
-    if (k < 0) k = 0;
-    shift(&num, k);
-    divide(&num, &b->m, &t.m, &rem);
-    t.s = a->s + k - b->s;
-    t.negative = a->negative != b->negative;
-    t.inexact = a->inexact || b->inexact || rem.n != 0;
-    w_trim(&t);
-    *r = t;
-}
-
-/* w / k for a small k. */
-static void w_div_small(wide_t *w, unsigned k)
-{
-    unsigned long rem;
-    int i, grow;
-    if (!w->m.n) return;
-    grow = WORK + 2 - w->m.n;
-    if (grow > 0) {
-        shift(&w->m, grow);
-        w->s += grow;
-    }
-    rem = 0;
-    for (i = w->m.n; i-- > 0;) {
-        rem = rem * 10 + w->m.d[i];
-        w->m.d[i] = (unsigned char)(rem / k);
-        rem %= k;
-    }
-    if (rem) w->inexact = 1;
-    w_trim(w);
 }
 
 /* w at scale s, the digits below 10^-s dropped. */
@@ -1074,92 +1020,6 @@ static void w_round(wide_t *w, long places)
     w->s = places;
     if (up) increment(&w->m);
     w_trim(w);
-}
-
-/* ln x, x > 0: x = r 2^k 10^e with r within a factor of the square root
- * of 2 from 1, and ln r = 2 atanh z for z = (r - 1) / (r + 1), at most
- * 0.18, whose series of odd powers gains over 1.5 digits a term. */
-static void w_ln(const wide_t *x, wide_t *out)
-{
-    wide_t r, one, num, den, z, z2, term, part, sum, c;
-    double lead;
-    long e;
-    int k, i;
-    r = *x;
-    e = (long)r.m.n - 1 - r.s;
-    r.s = r.m.n - 1;
-    r.negative = 0;
-    lead = w_double(&r);
-    k = lead < 1.4142135623730951 ? 0 : lead < 2.8284271247461903 ? 1 : lead < 5.6568542494923806 ? 2 : 3;
-    for (i = 0; i < k; i++) {
-        times_small(&r.m, 5);
-        r.s++;
-    }
-    w_trim(&r);
-    w_set(&one, 1, 1);
-    w_add(&r, &one, &num);
-    one.negative = 0;
-    w_add(&r, &one, &den);
-    w_div(&num, &den, &z);
-    w_mul(&z, &z, &z2);
-    sum = term = z;
-    for (i = 3; term.m.n; i += 2) {
-        w_mul(&term, &z2, &term);
-        part = term;
-        w_div_small(&part, (unsigned)i);
-        if (!part.m.n || w_top(&part) < w_top(&sum) - WORK - 2) break;
-        w_add(&sum, &part, &sum);
-    }
-    w_add(&sum, &sum, &sum);
-    if (k) {
-        w_constant(&c, ln2_text, 0);
-        w_set(&part, (unsigned long)k, 0);
-        w_mul(&c, &part, &c);
-        w_add(&sum, &c, &sum);
-    }
-    if (e) {
-        w_constant(&c, ln10_text, 1);
-        w_set(&part, (unsigned long)(e < 0 ? -e : e), e < 0);
-        w_mul(&c, &part, &c);
-        w_add(&sum, &c, &sum);
-    }
-    *out = sum;
-}
-
-/* e^v for |v| up to a few hundred: v = n ln 10 + t, e^t from its series
- * at t / 1024, squared ten times. */
-static void w_exp(const wide_t *v, wide_t *out)
-{
-    wide_t t, c, part, term, sum;
-    long n;
-    int i;
-    w_set(&sum, 1, 0);
-    if (!v->m.n) {
-        *out = sum;
-        return;
-    }
-    n = (long)floor(w_double(v) / 2.302585092994046 + 0.5);
-    t = *v;
-    if (n) {
-        w_constant(&c, ln10_text, 1);
-        w_set(&part, (unsigned long)(n < 0 ? -n : n), n > 0);
-        w_mul(&c, &part, &c);
-        w_add(&t, &c, &t);
-    }
-    w_set(&part, 9765625UL, 0);
-    w_mul(&t, &part, &t);
-    if (t.m.n) t.s += 10;
-    term = sum;
-    for (i = 1; t.m.n; i++) {
-        w_mul(&term, &t, &term);
-        w_div_small(&term, (unsigned)i);
-        if (!term.m.n || w_top(&term) < w_top(&sum) - WORK - 2) break;
-        w_add(&sum, &term, &sum);
-    }
-    for (i = 0; i < 10; i++) w_mul(&sum, &sum, &sum);
-    sum.s -= n;
-    sum.inexact = 1;
-    *out = sum;
 }
 
 /* |base|^e by squaring. */
@@ -1243,14 +1103,587 @@ static db_status_t w_result(db_t *db, const wide_t *r, int scale, size_t offset,
     return DB_OK;
 }
 
+/* The places w_result rounds r to for `scale`. */
+static int w_places(const wide_t *r, int scale)
+{
+    long top;
+    int places;
+    top = r->m.n ? w_top(r) : 0;
+    places = scale < DB_PRECISION ? scale : DB_PRECISION;
+    if (top > 0 && top + places > DB_PRECISION) places = DB_PRECISION - (int)top;
+    return places;
+}
+
+/* The transcendental functions of DECIMALs run on base-10000 limbs, least
+ * significant first, a value being the sum of d[i] 10000^(i + e). A call
+ * keeps the limbs its result's digits need and some guard digits, at most
+ * DF_KEEP, so the column sums of a product fit 32 bits. */
+#define DF_LIMBS 34
+#define DF_KEEP 14
+
+typedef struct dfloat {
+    unsigned short d[DF_LIMBS];
+    int n;
+    long e;
+    int negative;
+} dfloat_t;
+
+static void df_norm(dfloat_t *x, int keep)
+{
+    int drop;
+    while (x->n && !x->d[x->n - 1]) x->n--;
+    if (!x->n) {
+        x->e = 0;
+        x->negative = 0;
+        return;
+    }
+    drop = x->n > keep ? x->n - keep : 0;
+    while (!x->d[drop]) drop++;
+    if (drop) {
+        memmove(x->d, x->d + drop, (size_t)(x->n - drop) * sizeof(x->d[0]));
+        x->n -= drop;
+        x->e += drop;
+    }
+}
+
+static void df_set(dfloat_t *x, unsigned long v, int negative)
+{
+    for (x->n = 0; v; v /= 10000UL) x->d[x->n++] = (unsigned short)(v % 10000UL);
+    x->e = 0;
+    x->negative = negative;
+    df_norm(x, DF_LIMBS);
+}
+
+/* a * 10^-scale, scale from 0 up. */
+static void df_from(dfloat_t *x, const magnitude_t *a, int scale, int negative)
+{
+    unsigned v;
+    int pad, i, j, at;
+    pad = (4 - scale % 4) % 4;
+    x->n = (a->n + pad + 3) / 4;
+    for (i = 0; i < x->n; i++) {
+        for (v = 0, j = 3; j >= 0; j--) {
+            at = 4 * i + j - pad;
+            v = v * 10 + (at >= 0 && at < a->n ? a->d[at] : 0);
+        }
+        x->d[i] = (unsigned short)v;
+    }
+    x->e = -(long)((scale + pad) / 4);
+    x->negative = negative;
+    df_norm(x, DF_LIMBS);
+}
+
+/* Its leading limbs as a double. */
+static double df_double(const dfloat_t *x)
+{
+    double v;
+    int i, from;
+    from = x->n > 4 ? x->n - 4 : 0;
+    for (v = 0, i = x->n; i-- > from;) v = v * 10000.0 + x->d[i];
+    v *= pow(10000.0, (double)(x->e + from));
+    return x->negative ? -v : v;
+}
+
+/* About fifteen digits of v, a start for Newton's steps. */
+static void df_from_double(dfloat_t *x, double v)
+{
+    double w;
+    long k;
+    x->negative = v < 0;
+    if (v < 0) v = -v;
+    x->n = 0;
+    x->e = 0;
+    if (!(v > 0.0) || !finite_real(v)) return;
+    for (k = 0; v >= 1e15; k++) v /= 10000.0;
+    for (; v < 1e11; k--) v *= 10000.0;
+    for (w = floor(v); w >= 1.0; w = floor(w / 10000.0)) x->d[x->n++] = (unsigned short)fmod(w, 10000.0);
+    x->e = k;
+    df_norm(x, DF_LIMBS);
+}
+
+/* The product to `keep` limbs: only the columns from two below the kept
+ * ones, the rest carrying less than a unit into the lowest computed. */
+static void df_mul(const dfloat_t *a, const dfloat_t *b, dfloat_t *r, int keep)
+{
+    unsigned long acc[DF_LIMBS], carry, ai;
+    dfloat_t t;
+    int i, j, n, low, from;
+    if (!a->n || !b->n) {
+        r->n = 0;
+        r->e = 0;
+        r->negative = 0;
+        return;
+    }
+    n = a->n + b->n;
+    low = n - keep - 2 > 0 ? n - keep - 2 : 0;
+    for (i = low; i < n; i++) acc[i] = 0;
+    for (i = 0; i < a->n; i++)
+        if ((ai = a->d[i]) != 0)
+            for (j = (from = low - i) > 0 ? from : 0; j < b->n; j++) acc[i + j] += ai * b->d[j];
+    for (carry = 0, i = low; i < n; i++) {
+        carry += acc[i];
+        t.d[i - low] = (unsigned short)(carry % 10000UL);
+        carry /= 10000UL;
+    }
+    t.n = n - low;
+    t.e = a->e + b->e + low;
+    t.negative = a->negative != b->negative;
+    df_norm(&t, keep);
+    *r = t;
+}
+
+/* x times a small k (below 400000). */
+static void df_mul_small(dfloat_t *x, unsigned long k)
+{
+    unsigned long carry;
+    int i;
+    for (carry = 0, i = 0; i < x->n; i++) {
+        carry += x->d[i] * k;
+        x->d[i] = (unsigned short)(carry % 10000UL);
+        carry /= 10000UL;
+    }
+    for (; carry; carry /= 10000UL) x->d[x->n++] = (unsigned short)(carry % 10000UL);
+    df_norm(x, DF_LIMBS);
+}
+
+/* ln 10 and ln 2 to 68 places, in limbs from the lowest. */
+static const unsigned short df_ln10[18] = {
+    6757, 9009, 3327, 7603, 7729, 8628, 148, 6011, 4207, 8436, 4546, 7991, 8401, 456, 2994, 8509, 3025, 2
+};
+static const unsigned short df_ln2[17] = {
+    9339, 94, 680, 5412, 2552, 4360, 13, 755, 6568, 5817, 1214, 7232, 941, 9453, 559, 4718, 6931
+};
+
+/* |ln(j / 16)| for j from 11 to 23 to 68 places (the sign: j below 16
+ * is negative), in limbs from the lowest. */
+static const unsigned short df_lnj[13][17] = {
+    { 4300, 3288, 4152, 4126, 6038, 3503, 9368, 4802, 6972, 6757, 9078, 6984, 9360, 4106, 9441, 9344, 3746 },
+    { 4929, 6853, 6665, 5650, 7610, 897, 971, 5035, 7431, 9382, 59, 9219, 2743, 7809, 2451, 8207, 2876 },
+    { 1011, 5273, 3674, 6, 8139, 2680, 3259, 4967, 7667, 6738, 442, 5441, 161, 2445, 4778, 3936, 2076 },
+    { 4260, 8785, 2649, 7390, 9045, 3498, 1567, 5894, 9974, 3134, 6209, 6343, 2314, 5226, 2624, 3139, 1335 },
+    { 6190, 8128, 5377, 4283, 7538, 5349, 862, 1289, 2928, 8399, 9156, 2923, 7167, 5711, 1137, 3852, 645 },
+    { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { 872, 6999, 4517, 7081, 7237, 5144, 247, 2862, 263, 4042, 1320, 606, 4258, 4348, 1816, 2462, 606 },
+    { 9481, 6387, 7348, 4110, 7331, 2564, 8071, 684, 1705, 7052, 1094, 8794, 5453, 3834, 5656, 8303, 1177 },
+    { 3572, 1984, 5240, 205, 1078, 3858, 7872, 9353, 7264, 5514, 9460, 98, 2234, 6592, 6926, 5025, 1718 },
+    { 8739, 8724, 1287, 1367, 72, 5548, 108, 3746, 4503, 983, 903, 6295, 5576, 2097, 1314, 4355, 2231 },
+    { 150, 4456, 1364, 2371, 5896, 9963, 7474, 9825, 9161, 3299, 4945, 1669, 5883, 6417, 5483, 3371, 2719 },
+    { 5039, 6806, 6527, 1285, 6514, 856, 645, 5952, 9595, 9059, 2135, 247, 1581, 5346, 1118, 5373, 3184 },
+    { 942, 3395, 5915, 2551, 4147, 7399, 7977, 1403, 9846, 7748, 3459, 7824, 5313, 3684, 3689, 549, 3629 }
+};
+
+/* One of them, times a small k, to `keep` limbs. */
+static void df_constant(dfloat_t *x, int ten, unsigned long k, int keep)
+{
+    x->n = ten ? 18 : 17;
+    memcpy(x->d, ten ? df_ln10 : df_ln2, (size_t)x->n * sizeof(x->d[0]));
+    x->e = -17;
+    x->negative = 0;
+    df_norm(x, keep + 1);
+    df_mul_small(x, k);
+    df_norm(x, keep);
+}
+
+/* x / k for a small k (below 400000), to `keep` limbs. */
+static void df_div_small(dfloat_t *x, unsigned long k, int keep)
+{
+    unsigned long rem;
+    int i, grow;
+    if (!x->n) return;
+    grow = keep + 1 - x->n;
+    if (grow > 0) {
+        memmove(x->d + grow, x->d, (size_t)x->n * sizeof(x->d[0]));
+        memset(x->d, 0, (size_t)grow * sizeof(x->d[0]));
+        x->n += grow;
+        x->e -= grow;
+    }
+    for (rem = 0, i = x->n; i-- > 0;) {
+        rem = rem * 10000UL + x->d[i];
+        x->d[i] = (unsigned short)(rem / k);
+        rem %= k;
+    }
+    df_norm(x, keep);
+}
+
+/* a + b, signed: at the finer limb, unless that is more than keep + 2
+ * limbs below the larger one's top. */
+static void df_add(const dfloat_t *a, const dfloat_t *b, dfloat_t *r, int keep)
+{
+    long x[DF_LIMBS + 1], y[DF_LIMBS + 1], top, low, pos, v, carry;
+    dfloat_t t;
+    int i, width, cmp;
+    if (!a->n || !b->n) {
+        *r = a->n ? *a : *b;
+        df_norm(r, keep);
+        return;
+    }
+    top = a->e + a->n > b->e + b->n ? a->e + a->n : b->e + b->n;
+    low = a->e < b->e ? a->e : b->e;
+    if (top - low > keep + 2) low = top - (keep + 2);
+    width = (int)(top - low);
+    for (i = 0; i <= width; i++) x[i] = y[i] = 0;
+    for (i = 0; i < a->n; i++)
+        if ((pos = a->e + i - low) >= 0) x[pos] = a->d[i];
+    for (i = 0; i < b->n; i++)
+        if ((pos = b->e + i - low) >= 0) y[pos] = b->d[i];
+    t.negative = a->negative;
+    if (a->negative == b->negative) {
+        for (carry = 0, i = 0; i <= width; i++) {
+            v = x[i] + y[i] + carry;
+            carry = v >= 10000L;
+            t.d[i] = (unsigned short)(carry ? v - 10000L : v);
+        }
+    } else {
+        for (cmp = 0, i = width; i-- > 0 && !cmp;) cmp = x[i] < y[i] ? -1 : x[i] > y[i];
+        if (cmp < 0) {
+            for (i = 0; i < width; i++) {
+                v = x[i];
+                x[i] = y[i];
+                y[i] = v;
+            }
+            t.negative = b->negative;
+        }
+        for (carry = 0, i = 0; i <= width; i++) {
+            v = x[i] - y[i] - carry;
+            carry = v < 0;
+            t.d[i] = (unsigned short)(carry ? v + 10000L : v);
+        }
+    }
+    t.n = width + 1;
+    t.e = low;
+    df_norm(&t, keep);
+    *r = t;
+}
+
+/* a / b: 1 / b from a double, each Newton step y (2 - b y) doubling its
+ * digits. */
+static void df_div(const dfloat_t *a, const dfloat_t *b, dfloat_t *r, int keep)
+{
+    dfloat_t y, t, two;
+    int digits;
+    df_from_double(&y, 1.0 / df_double(b));
+    df_set(&two, 2, 0);
+    for (digits = 15; digits < 4 * keep + 4; digits *= 2) {
+        df_mul(b, &y, &t, keep + 1);
+        t.negative = !t.negative;
+        df_add(&two, &t, &t, keep + 1);
+        df_mul(&y, &t, &y, keep + 1);
+    }
+    df_mul(a, &y, r, keep);
+}
+
+/* sqrt x, x > 0: 1 / sqrt x from a double, each step y (3 - x y^2) / 2
+ * doubling its digits, then x y. */
+static void df_sqrt(const dfloat_t *x, dfloat_t *r, int keep)
+{
+    dfloat_t y, t, three;
+    int digits;
+    df_from_double(&y, 1.0 / sqrt(df_double(x)));
+    df_set(&three, 3, 0);
+    for (digits = 15; digits < 4 * keep - 4; digits *= 2) {
+        df_mul(&y, &y, &t, keep + 1);
+        df_mul(x, &t, &t, keep + 1);
+        t.negative = !t.negative;
+        df_add(&three, &t, &t, keep + 1);
+        df_mul(&y, &t, &y, keep + 1);
+        df_div_small(&y, 2UL, keep + 1);
+    }
+    df_mul(x, &y, r, keep);
+}
+
+static const unsigned long df_tens[4] = { 1UL, 10UL, 100UL, 1000UL };
+
+/* ln x, x > 0. Beyond a factor of the square root of 2 from 1, x = r 2^k
+ * 10^t with r that near 1 (times 5^k, a shift of decimal digits); then
+ * ln u = 2 atanh z for z = (u - 1) / (u + 1), a series of odd powers. */
+static void df_ln(const dfloat_t *x, dfloat_t *out, int keep)
+{
+    dfloat_t r, one, num, den, z, z2, term, part, sum, c, cut;
+    double v;
+    long ten, s, q;
+    unsigned top;
+    int k, i, j, width;
+    r = *x;
+    r.negative = 0;
+    k = 0;
+    ten = 0;
+    v = df_double(&r);
+    if (v < 0.70710678118654752 || v > 1.4142135623730950) {
+        top = r.d[r.n - 1];
+        ten = 4 * (r.e + r.n - 1) + (top >= 1000 ? 3 : top >= 100 ? 2 : top >= 10 ? 1 : 0);
+        v /= pow(10.0, (double)ten);
+        k = v < 1.4142135623730950 ? 0 : v < 2.8284271247461901 ? 1 : v < 5.6568542494923802 ? 2 : 3;
+        s = ten + k;
+        q = s >= 0 ? (s + 3) / 4 : -((-s) / 4);
+        df_mul_small(&r, (k == 0 ? 1UL : k == 1 ? 5UL : k == 2 ? 25UL : 125UL) * df_tens[4 * q - s]);
+        r.e -= q;
+        df_norm(&r, keep + 1);
+    }
+    /* u = r j / 16 within 0.045 of 1, so the series gains 3.3 digits a
+     * term, and ln r = ln u - ln(j / 16). */
+    j = (int)floor(16.0 / df_double(&r) + 0.5);
+    if (j < 11) j = 11;
+    if (j > 23) j = 23;
+    if (j != 16) {
+        df_mul_small(&r, (unsigned long)j * 625UL);
+        r.e -= 1;
+        df_norm(&r, keep + 1);
+    }
+    df_set(&one, 1UL, 1);
+    df_add(&r, &one, &num, keep + 1);
+    one.negative = 0;
+    df_add(&r, &one, &den, keep + 1);
+    df_div(&num, &den, &z, keep + 1);
+    df_mul(&z, &z, &z2, keep + 1);
+    sum = term = z;
+    for (i = 3; term.n; i += 2) {
+        /* A term needs the limbs from its top to the sum's last. */
+        width = keep + 2 - (int)(sum.e + sum.n - term.e - term.n);
+        if (width < 2) width = 2;
+        cut = z2;
+        df_norm(&cut, width);
+        df_mul(&term, &cut, &term, width);
+        part = term;
+        df_div_small(&part, (unsigned long)i, width);
+        if (!part.n || part.e + part.n < sum.e + sum.n - keep - 2) break;
+        df_add(&sum, &part, &sum, keep + 1);
+    }
+    df_add(&sum, &sum, &sum, keep + 1);
+    if (k) {
+        df_constant(&c, 0, (unsigned long)k, keep + 2);
+        df_add(&sum, &c, &sum, keep + 1);
+    }
+    if (ten) {
+        df_constant(&c, 1, (unsigned long)(ten < 0 ? -ten : ten), keep + 2);
+        c.negative = ten < 0;
+        df_add(&sum, &c, &sum, keep + 1);
+    }
+    if (j != 16) {
+        c.n = 17;
+        memcpy(c.d, df_lnj[j - 11], sizeof(df_lnj[0]));
+        c.e = -17;
+        c.negative = j > 16;
+        df_norm(&c, keep + 2);
+        df_add(&sum, &c, &sum, keep + 1);
+    }
+    df_norm(&sum, keep);
+    *out = sum;
+}
+
+/* e^v, |v| up to a few thousand: v = n ln 10 + t, e^t from its series at
+ * t / 1024, squared ten times, then n decimal digits up. */
+static void df_exp(const dfloat_t *v, dfloat_t *out, int keep)
+{
+    dfloat_t t, c, term, sum, cut;
+    long n, q;
+    int i, width;
+    df_set(&sum, 1UL, 0);
+    if (!v->n) {
+        *out = sum;
+        return;
+    }
+    n = (long)floor(df_double(v) / 2.302585092994046 + 0.5);
+    t = *v;
+    df_norm(&t, keep + 1);
+    if (n) {
+        df_constant(&c, 1, (unsigned long)(n < 0 ? -n : n), keep + 2);
+        c.negative = n > 0;
+        df_add(&t, &c, &t, keep + 1);
+    }
+    /* t / 1024 = t 5^10 / 10^10. */
+    df_mul_small(&t, 3125UL);
+    df_mul_small(&t, 3125UL);
+    df_mul_small(&t, 100UL);
+    if (t.n) t.e -= 3;
+    df_norm(&t, keep + 1);
+    for (term = sum, i = 1; t.n; i++) {
+        width = keep + 2 - (int)(sum.e + sum.n - term.e - term.n);
+        if (width < 2) width = 2;
+        cut = t;
+        df_norm(&cut, width);
+        df_mul(&term, &cut, &term, width);
+        df_div_small(&term, (unsigned long)i, width);
+        if (!term.n || term.e + term.n < sum.e + sum.n - keep - 2) break;
+        df_add(&sum, &term, &sum, keep + 1);
+    }
+    for (i = 0; i < 10; i++) df_mul(&sum, &sum, &sum, keep + 1);
+    q = n >= 0 ? n / 4 : -((-n + 3) / 4);
+    df_mul_small(&sum, df_tens[n - 4 * q]);
+    sum.e += q;
+    df_norm(&sum, keep);
+    *out = sum;
+}
+
+/* x as decimal digits, to round as a DECIMAL. */
+static void df_wide(const dfloat_t *x, wide_t *w)
+{
+    unsigned v;
+    int i, j;
+    for (i = 0; i < x->n; i++)
+        for (v = x->d[i], j = 0; j < 4; j++, v /= 10) w->m.d[4 * i + j] = (unsigned char)(v % 10);
+    w->m.n = 4 * x->n;
+    w->s = -4L * x->e;
+    w->negative = x->negative;
+    w->inexact = 1;
+    trim(&w->m);
+}
+
+/* The limbs for a result of `scale` places whose leading digit is about
+ * 10^weight, with ten guard digits. */
+static int df_keep(double weight, int scale)
+{
+    int digits;
+    digits = scale + 1 + (weight > -2000 && weight < 2000 ? (int)floor(weight) : 0);
+    if (digits > DB_PRECISION) digits = DB_PRECISION;
+    if (digits < 1) digits = 1;
+    digits = (digits + 10 + 3) / 4 + 1;
+    return digits > DF_KEEP ? DF_KEEP : digits;
+}
+
+/* The decimal weight of ln x PostgreSQL estimates for its scales: for x
+ * from 0.9 to 1.1 that of x - 1 (0 for 1), else (int) log10 |ln x|. */
+static int ln_weight(const magnitude_t *a, int scale)
+{
+    wide_t x, t;
+    int near;
+    w_from(&x, a, scale, 0);
+    w_set(&t, 9, 1);
+    t.s = 1;
+    w_add(&x, &t, &t);
+    near = !t.negative;
+    w_set(&t, 11, 1);
+    t.s = 1;
+    w_add(&x, &t, &t);
+    if (near && (t.negative || !t.m.n)) {
+        w_set(&t, 1, 1);
+        w_add(&x, &t, &t);
+        return t.m.n ? (int)(w_top(&t) - 1) : 0;
+    }
+    return (int)log10(fabs(log(w_double(&x))));
+}
+
+/* a^e exactly, or 0 when it passes what a magnitude holds. */
+static int exact_power(const magnitude_t *a, unsigned long e, magnitude_t *out)
+{
+    magnitude_t acc, b, t;
+    int room;
+    room = (int)sizeof(acc.d) - 2;
+    from_word(&acc, 1UL);
+    b = *a;
+    while (e) {
+        if (e & 1) {
+            if (acc.n + b.n > room) return 0;
+            multiply(&acc, &b, &t);
+            acc = t;
+        }
+        e >>= 1;
+        if (e) {
+            if (2 * b.n > room) return 0;
+            multiply(&b, &b, &t);
+            b = t;
+        }
+    }
+    *out = acc;
+    return 1;
+}
+
+/* Where x^y lies from t, all exact and positive (y as its digits, sy of
+ * them places, negative ny): -1 below, 0 at it, 1 above, by the integers
+ * x^p and t^q for y = p / q; 2 when they are too long to compare. */
+static int power_side(const magnitude_t *x, int sx, const magnitude_t *y, int sy, int ny,
+                      const magnitude_t *t, int st)
+{
+    magnitude_t xp, tq, left, right;
+    unsigned long p, q, a, b, g;
+    int i, room;
+    room = (int)sizeof(left.d) - 2;
+    if (y->n > 9 || sy > 9) return 2;
+    for (p = 0, i = y->n; i-- > 0;) p = p * 10 + y->d[i];
+    for (q = 1, i = 0; i < sy; i++) q *= 10;
+    for (a = p, b = q; b;) {
+        g = a % b;
+        a = b;
+        b = g;
+    }
+    p /= a;
+    q /= a;
+    if (q > 64 || !exact_power(x, p, &xp) || !exact_power(t, q, &tq)) return 2;
+    if (!ny) {
+        /* x^p 10^(st q) against t^q 10^(sx p). */
+        a = (unsigned long)st * q;
+        b = (unsigned long)sx * p;
+        g = a < b ? a : b;
+        if (xp.n + (long)(a - g) > room || tq.n + (long)(b - g) > room) return 2;
+        left = xp;
+        right = tq;
+        shift(&left, (int)(a - g));
+        shift(&right, (int)(b - g));
+        i = compare(&left, &right);
+        return i < 0 ? -1 : i > 0;
+    }
+    /* 1 against t^q x^p, that is 10^(sx p + st q) against their product. */
+    if (xp.n + tq.n > room) return 2;
+    multiply(&xp, &tq, &left);
+    a = (unsigned long)sx * p + (unsigned long)st * q;
+    if ((long)a + 1 > room) return 2;
+    from_word(&right, 1UL);
+    shift(&right, (int)a);
+    i = compare(&right, &left);
+    return i < 0 ? -1 : i > 0;
+}
+
+/* Near a midpoint of the last place the rounding takes, an exact power
+ * can sit right on it (812.25 ^ 3.5, 2 ^ -23): x^p against the
+ * midpoint's q-th power settles the side, and t becomes the midpoint or
+ * a hair below it. */
+static void settle_midpoint(wide_t *t, int scale, const magnitude_t *x, int sx, const magnitude_t *y, int sy,
+                            int ny)
+{
+    magnitude_t mid;
+    long places, drop, i;
+    int digit, side;
+    places = w_places(t, scale);
+    drop = t->s - places;
+    if (drop < 2 || drop > t->m.n) return;
+    digit = t->m.d[drop - 1];
+    if (digit != 4 && digit != 5) return;
+    for (i = drop - 1; i-- > 0 && i >= drop - 8;)
+        if (t->m.d[i] != (digit == 4 ? 9 : 0)) return;
+    mid = t->m;
+    shift(&mid, -(int)drop);
+    shift(&mid, 1);
+    if (!mid.n) mid.n = 1;
+    mid.d[0] = 5;
+    side = power_side(x, sx, y, sy, ny, &mid, (int)places + 1);
+    if (side == 2) return;
+    if (side < 0) {
+        shift(&mid, 1);
+        mid.d[1] = 4;
+        mid.d[0] = 9;
+    }
+    w_from(t, &mid, (int)places + 1 + (side < 0), 0);
+}
+
+/* A working number as limbs. */
+static void df_from_wide(dfloat_t *x, const wide_t *w)
+{
+    magnitude_t m;
+    m = w->m;
+    if (w->s < 0) {
+        shift(&m, (int)-w->s);
+        df_from(x, &m, 0, w->negative);
+    } else df_from(x, &m, (int)w->s, w->negative);
+}
+
 db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y, size_t offset,
                              db_value_t *out)
 {
     magnitude_t a, b;
-    wide_t base, power, one, l, t;
-    double big, weight;
-    long places;
-    int na, nb, sa, sb, integral, odd, small, near, i;
+    wide_t base, power, l, t;
+    dfloat_t dx, dy, dl, dr;
+    double big, weight, rough;
+    long places, i;
+    int na, nb, sa, sb, integral, odd, small, scale, keep;
     unpack(x, &a, &na, &sa);
     unpack(y, &b, &nb, &sb);
     trim(&a);
@@ -1271,37 +1704,41 @@ db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y,
     }
     if (na && !integral)
         return db_fail(db, DB_RANGE, offset, "a negative number raised to a non-integer power yields a complex result");
-    w_from(&base, &a, sa, 0);
     if (small) {
         weight = leading_log10(&a, sa) * (nb ? -big : big);
         if (weight > DB_PRECISION + 1) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+        scale = power_scale(weight, sa, sb);
         if (weight < -(DB_PRECISION + 2)) w_set(&power, 0, 0);
         else {
+            w_from(&base, &a, sa, 0);
             w_power(&base, (unsigned long)big, &power);
             if (nb) {
-                w_set(&one, 1, 0);
-                w_div(&one, &power, &power);
+                df_from_wide(&dx, &power);
+                df_set(&dy, 1UL, 0);
+                df_div(&dy, &dx, &dr, df_keep(weight, scale));
+                df_wide(&dr, &power);
+                settle_midpoint(&power, scale, &a, sa, &b, sb, nb);
             }
         }
         power.negative = na && odd && power.m.n;
-        return w_result(db, &power, power_scale(weight, sa, sb), offset, out);
+        return w_result(db, &power, scale, offset, out);
     }
-    w_ln(&base, &l);
+    df_from(&dx, &a, sa, 0);
+    df_from(&dy, &b, sb, nb);
+    rough = df_double(&dy) * log10(df_double(&dx));
+    if (rough > DB_PRECISION + 2) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+    if (rough < -(DB_PRECISION + 4)) {
+        w_set(&power, 0, 0);
+        return w_result(db, &power, DB_PRECISION, offset, out);
+    }
+    keep = df_keep(rough, power_scale(rough, sa, sb)) + 1;
+    if (keep > DF_KEEP) keep = DF_KEEP;
+    df_ln(&dx, &dl, keep);
     /* The scale comes from a run at about eight digits: ln x rounded to
-     * 8 - w places, w the decimal weight of ln x (for x from 0.9 to 1.1
-     * that of x - 1), times y rounded alike, times log10 e. */
-    w_set(&t, 9, 1);
-    t.s = 1;
-    w_add(&base, &t, &t);
-    near = !t.negative;
-    w_set(&t, 11, 1);
-    t.s = 1;
-    w_add(&base, &t, &t);
-    if (near && (t.negative || !t.m.n)) {
-        w_set(&one, 1, 1);
-        w_add(&base, &one, &t);
-        places = t.m.n ? 8 - (w_top(&t) - 1) : 8;
-    } else places = 8 - (long)(int)log10(fabs(w_double(&l)));
+     * 8 - w places, w the decimal weight of ln x, times y rounded alike,
+     * times log10 e. */
+    df_wide(&dl, &l);
+    places = 8 - ln_weight(&a, sa);
     t = l;
     w_round(&t, places);
     w_from(&power, &b, sb, nb);
@@ -1309,13 +1746,97 @@ db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y,
     w_round(&t, places);
     weight = w_double(&t) * 0.434294481903252;
     if (weight > DB_PRECISION + 1) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
-    if (weight < -(DB_PRECISION + 2)) w_set(&t, 0, 0);
-    else {
-        w_mul(&l, &power, &t);
-        w_exp(&t, &t);
+    scale = power_scale(weight, sa, sb);
+    if (weight < -(DB_PRECISION + 2)) {
+        w_set(&t, 0, 0);
+        return w_result(db, &t, scale, offset, out);
     }
+    if (df_keep(weight, scale) >= keep && keep < DF_KEEP) {
+        keep = df_keep(weight, scale) + 1;
+        if (keep > DF_KEEP) keep = DF_KEEP;
+        df_ln(&dx, &dl, keep);
+    }
+    df_mul(&dl, &dy, &dr, keep);
+    df_exp(&dr, &dr, keep);
+    df_wide(&dr, &t);
+    settle_midpoint(&t, scale, &a, sa, &b, sb, nb);
     t.negative = na && odd && t.m.n;
-    return w_result(db, &t, power_scale(weight, sa, sb), offset, out);
+    return w_result(db, &t, scale, offset, out);
+}
+
+/* PostgreSQL's numeric sqrt, exp, ln, log10 and log(b, x), each rounded
+ * half away from zero to the scale PostgreSQL picks for it: 16
+ * significant digits at least by the weight it estimates, and no fewer
+ * places than an argument has. */
+db_status_t db_numeric_math(db_t *db, db_op_t op, const db_value_t *args, int count, size_t offset,
+                            db_value_t *out)
+{
+    magnitude_t a, b;
+    dfloat_t x, base, r, c;
+    wide_t w;
+    double weight;
+    int na, sa, nb, sb, scale, w4, first, wx, wb;
+    unpack(&args[count - 1], &a, &na, &sa);
+    trim(&a);
+    nb = sb = 0;
+    if (op == OP_SQRT) {
+        if (na && a.n) return db_fail(db, DB_RANGE, offset, "cannot take square root of a negative number");
+        /* Half the argument's weight in base 10000, in decimal digits. */
+        base10000(&a, sa, &w4, &first);
+        scale = power_scale(2.0 * w4 + 1, sa, 0);
+        w_set(&w, 0UL, 0);
+        if (a.n) {
+            df_from(&x, &a, sa, 0);
+            weight = log10(df_double(&x)) / 2;
+            df_sqrt(&x, &r, df_keep(weight, scale));
+            df_wide(&r, &w);
+        }
+        return w_result(db, &w, scale, offset, out);
+    }
+    if (op == OP_EXP) {
+        df_from(&x, &a, sa, na);
+        weight = df_double(&x) * 0.434294481903252;
+        if (weight > DB_PRECISION + 1) return db_fail(db, DB_RANGE, offset, "numeric arithmetic overflow");
+        scale = power_scale(weight, sa, 0);
+        w_set(&w, 0UL, 0);
+        if (weight >= -(DB_PRECISION + 2)) {
+            df_exp(&x, &r, df_keep(weight, scale));
+            df_wide(&r, &w);
+        }
+        return w_result(db, &w, scale, offset, out);
+    }
+    /* Logarithms: of a base first, as PostgreSQL takes them. */
+    wb = 0;
+    if (count == 2) {
+        unpack(&args[0], &b, &nb, &sb);
+        trim(&b);
+        if (!b.n) return db_fail(db, DB_RANGE, offset, "cannot take logarithm of zero");
+        if (nb) return db_fail(db, DB_RANGE, offset, "cannot take logarithm of a negative number");
+        wb = ln_weight(&b, sb);
+    }
+    if (!a.n) return db_fail(db, DB_RANGE, offset, "cannot take logarithm of zero");
+    if (na) return db_fail(db, DB_RANGE, offset, "cannot take logarithm of a negative number");
+    wx = ln_weight(&a, sa);
+    scale = power_scale(op == OP_LN ? wx : wx - wb, sa, sb);
+    df_from(&x, &a, sa, 0);
+    weight = log(df_double(&x));
+    if (op != OP_LN) {
+        if (count == 2) {
+            df_from(&base, &b, sb, 0);
+            weight /= log(df_double(&base));
+        } else weight /= 2.302585092994046;
+    }
+    weight = weight != 0.0 && finite_real(weight) ? log10(fabs(weight)) : 0.0;
+    df_ln(&x, &r, df_keep(weight, scale) + 1);
+    if (op != OP_LN) {
+        if (count == 2) {
+            df_ln(&base, &c, df_keep(weight, scale) + 1);
+            if (!c.n) return db_fail(db, DB_RANGE, offset, "division by zero");
+        } else df_constant(&c, 1, 1UL, df_keep(weight, scale) + 2);
+        if (r.n) df_div(&r, &c, &r, df_keep(weight, scale));
+    }
+    df_wide(&r, &w);
+    return w_result(db, &w, scale, offset, out);
 }
 
 /* Positive places retain at most the input scale. Negative places round
@@ -2121,7 +2642,7 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
     y = ins->index > 1 ? db_to_double(&args[1]) : 0.0;
     switch (ins->op) {
     case OP_SQRT:
-        if (x < 0) return db_fail(db, DB_RANGE, ins->offset, "SQRT of a negative number");
+        if (x < 0) return db_fail(db, DB_RANGE, ins->offset, "cannot take square root of a negative number");
         r = sqrt(x);
         break;
     case OP_CBRT:
@@ -2138,12 +2659,16 @@ db_status_t db_math_function(db_t *db, const db_instruction_t *ins, const db_val
         if (r == 0.0) return db_fail(db, DB_RANGE, ins->offset, "value out of range: underflow");
         break;
     case OP_LN: case OP_LOG10:
-        if (x <= 0) return db_fail(db, DB_RANGE, ins->offset, "logarithm of a non-positive number");
+        if (x <= 0)
+            return db_fail(db, DB_RANGE, ins->offset, x == 0 ? "cannot take logarithm of zero" :
+                           "cannot take logarithm of a negative number");
         r = ins->op == OP_LN ? log(x) : log10(x);
         break;
     case OP_LOG:
         if (ins->index == 1) {
-            if (x <= 0) return db_fail(db, DB_RANGE, ins->offset, "logarithm of a non-positive number");
+            if (x <= 0)
+                return db_fail(db, DB_RANGE, ins->offset, x == 0 ? "cannot take logarithm of zero" :
+                               "cannot take logarithm of a negative number");
             r = log10(x);
         } else {
             if (x <= 0 || y <= 0 || x == 1.0)

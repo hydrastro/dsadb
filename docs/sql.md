@@ -830,7 +830,7 @@ alike. `tests/mixed_keys.py` checks these paths against a model.
 
 | Function | Result |
 | --- | --- |
-| `SQRT`, `CBRT`, `EXP`, `LN`, `LOG10`, `LOG(x)`, `LOG(base, x)` | Roots, exponential and logarithms |
+| `SQRT`, `CBRT`, `EXP`, `LN`, `LOG10`, `LOG(x)`, `LOG(base, x)` | Roots, exponential and logarithms: a DECIMAL of a DECIMAL (but `CBRT`), as PostgreSQL's numeric ones |
 | `SIN`, `COS`, `TAN`, `COT`, `ASIN`, `ACOS`, `ATAN`, `ATAN2(y, x)` | Trigonometry in radians |
 | `DEGREES`, `RADIANS`, `PI()` | Angle conversion |
 | `POWER(x, y)` | A DECIMAL where a DECIMAL meets no DOUBLE, else a DOUBLE |
@@ -847,14 +847,23 @@ float8: with an exponent below 10^-4 and from 10^15 up (`1.234e-05`,
 `1e+15`), plainly between. Bind with `db_bind_double`.
 
 A DECIMAL power is PostgreSQL's numeric one: an integral exponent that
-fits 32 bits by repeated squaring, any other as exp(y ln x), carried to
-over 50 significant digits and rounded half away from zero to at least 16
-significant digits, never fewer places than either operand has
-(`POWER(2.5, -2)` is 0.1600000000000000, `POWER(2, 3.5)` is
-11.313708498984760, `POWER(1.000001, 100000)` is 1.1051708628171399).
-Zero to a negative power and a negative number to a fractional one fail
-(2201F); a result past the 38 digits a DECIMAL holds keeps fewer places,
-and past them in its integer part it fails (22003).
+fits 32 bits by repeated squaring, any other as exp(y ln x), rounded half
+away from zero to at least 16 significant digits, never fewer places than
+either operand has (`POWER(2.5, -2)` is 0.1600000000000000, `POWER(2,
+3.5)` is 11.313708498984760, `POWER(1.000001, 100000)` is
+1.1051708628171399). `SQRT`, `EXP`, `LN`, `LOG10` and `LOG(x)` of a
+DECIMAL, and `LOG(base, x)` of exact numbers, are PostgreSQL's numeric
+ones too, each at the scale PostgreSQL picks for it (`SQRT(2.0)` is
+1.414213562373095, `LN(2.0)` 0.6931471805599453, `LOG(2, 64)`
+6.0000000000000000); of other numbers they stay DOUBLE PRECISION, as `|/`
+always is. They run on base-10000 limbs carried a few digits past what the
+result shows, so they cost what PostgreSQL's do or less, and an exact power
+sitting on the midpoint of its last place (`POWER(812.25, 3.5)`) is told
+apart from a near one by exact integer powers. Zero to a negative power,
+a negative number to a fractional one and the square root of a negative
+number fail (2201F), as a logarithm of zero or less does (2201E); a result
+past the 38 digits a DECIMAL holds keeps fewer places, and past them in
+its integer part it fails (22003).
 The statistical aggregates of DOUBLEs use Welford's algorithm. Of exact
 values (SMALLINT, INTEGER, BIGINT, DECIMAL) they are exact, as PostgreSQL's
 numeric ones: the count n, the sum and the sum of squares give

@@ -3871,6 +3871,8 @@ db_status_t db_numeric_op(db_t *db, db_op_t op, const db_value_t *a,
                           const db_value_t *b, size_t offset, db_value_t *out);
 db_status_t db_numeric_power(db_t *db, const db_value_t *x, const db_value_t *y, size_t offset,
                              db_value_t *out);
+db_status_t db_numeric_math(db_t *db, db_op_t op, const db_value_t *args, int count, size_t offset,
+                            db_value_t *out);
 db_status_t db_round_even(db_t *db, double value, size_t offset, db_value_t *out);
 db_status_t db_round_places(db_t *db, db_op_t op, const db_value_t *value, long places, size_t offset,
                             db_value_t *out);
